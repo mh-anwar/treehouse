@@ -477,6 +477,19 @@ def add_to_shared(cfg, name):
     except KeyError:
         return
     run(["gpasswd", "-a", name, cfg["SHARED_GROUP"]], check=False, stdout=subprocess.DEVNULL)
+    add_to_kvm(cfg, name)
+
+
+def add_to_kvm(cfg, name):
+    """VMs (QEMU) need rw /dev/kvm (root:kvm 0660), else they run in software emulation, 5-10x slower.
+    sharedbox-tune apply does the same for every account at install and boot; this covers new accounts."""
+    if str(cfg.get("TUNE_KVM", "auto")).strip().lower() in ("0", "no", "off") or not os.path.exists("/dev/kvm"):
+        return
+    try:
+        grp.getgrnam("kvm")
+    except KeyError:
+        return
+    run(["gpasswd", "-a", name, "kvm"], check=False, stdout=subprocess.DEVNULL)
 
 
 # ---------- Telegram (sbtelegram.py): linking from the dashboard, the bot itself ----------

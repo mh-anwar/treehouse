@@ -776,11 +776,172 @@ def apply_earlyoom(install=False):
         + (" (updated)" if changed else "")
 
 
+# ---------- speed: VMs, CPU side-channel mitigations, open files ----------
+
+def sb_module():
+    sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", HERE))
+    import sbcommon as sb
+    return sb
+
+
+def box_accounts():
+    """Every account that runs agents here: the admins (owner included) and the friends."""
+    try:
+        sb = sb_module()
+        cfg = sb.load_config()
+        names = list(sb.admin_users(cfg)) + list(sb.friend_users())
+        own = sb.owner_account(cfg)
+        if own:
+            names.append(own.pw_name)
+    except Exception:
+        return []
+    import pwd
+    out = []
+    for n in names:
+        try:
+            pwd.getpwnam(n)
+        except KeyError:
+            continue
+        if n not in out:
+            out.append(n)
+    return out
+
+
+# /dev/kvm is root:kvm 0660 on most distros, so without the group QEMU falls back to software emulation (TCG):
+# measured on a treehouse box, OS-image boot tests took minutes at 2-3 cores each instead of seconds.
+KVM_DEV = "/dev/kvm"
+
+
+def kvm_members():
+    import grp
+    try:
+        return set(grp.getgrnam("kvm").gr_mem)
+    except KeyError:
+        return None
+
+
+def check_kvm():
+    if not os.path.exists(KVM_DEV):
+        return []
+    members = kvm_members()
+    missing = [u for u in box_accounts() if members is None or u not in members]
+    return [finding("virtual machines use the CPU's hardware support (kvm group)", not missing,
+                    "missing: " + ", ".join(missing) if missing else "every account", "every account",
+                    "without it QEMU emulates the CPU in software, 5-10x slower, and each VM burns 2-3 cores; "
+                    "accounts get it at the next sign-in (running sessions keep their old groups)", "treehouse")]
+
+
+def apply_kvm():
+    if tune_setting("TUNE_KVM") in ("0", "no", "off"):
+        return "kvm: off (TUNE_KVM=0)"
+    if not os.path.exists(KVM_DEV):
+        return "kvm: no /dev/kvm on this machine (no hardware virtualization, or it's off in the BIOS), skipped"
+    if kvm_members() is None:
+        subprocess.run(["groupadd", "--system", "kvm"], capture_output=True)
+    added = [u for u in box_accounts() if u not in (kvm_members() or set())
+             and subprocess.run(["gpasswd", "-a", u, "kvm"], capture_output=True).returncode == 0]
+    return "kvm: every account can use it" + (f" (added {', '.join(added)})" if added else "")
+
+
+# CPU side-channel mitigations (Spectre/Meltdown/MDS...): on CPUs before ~2019 (Intel Haswell..Coffee Lake) the
+# kernel's software workarounds cost ~5-15% on syscall- and file-heavy work, which is what agents do all day (git,
+# npm, tsc, test runners). Treehouse accounts are trusted friends on hardware the owner controls, so the default
+# trades cross-account side-channel protection for that speed. TUNE_CPU_MITIGATIONS=on keeps the kernel default.
+# Kernel command line only: it takes effect at the next restart (treehouse never restarts a machine for it).
+GRUB_DROPIN = "/etc/default/grub.d/99-treehouse-no-mitigations.cfg"
+GRUB_BODY = (f"{MANAGED}: CPU side-channel mitigations off for speed (TUNE_CPU_MITIGATIONS in "
+             "/etc/sharedbox/sharedbox.conf; =on removes this file).\n"
+             'GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT mitigations=off"\n')
+
+
+def mitigations_wanted_off():
+    return tune_setting("TUNE_CPU_MITIGATIONS", "off") in ("off", "0", "no")
+
+
+def check_mitigations():
+    booted = "mitigations=off" in read("/proc/cmdline").split()
+    if not mitigations_wanted_off():
+        return [finding("CPU side-channel mitigations", True, "on (TUNE_CPU_MITIGATIONS=on)", "on", "", "treehouse")]
+    if booted:
+        return [finding("CPU side-channel mitigations off (speed)", True, "off", "off", "", "treehouse")]
+    if os.path.exists(GRUB_DROPIN):
+        return [finding("CPU side-channel mitigations off (speed)", True, "set; applies at the next restart", "off",
+                        "the kernel reads it only at boot; never restart a machine just for this", "treehouse")]
+    return [finding("CPU side-channel mitigations off (speed)", False, "on",
+                    "off (kernel option mitigations=off)",
+                    "their software workarounds cost ~5-15% on git, npm and test runs on older Intel CPUs; "
+                    "treehouse sets it on Debian/Ubuntu GRUB machines, elsewhere add mitigations=off to the "
+                    "kernel command line by hand", "treehouse")]
+
+
+def update_grub():
+    import shutil
+    for cmd in (["update-grub"], ["grub-mkconfig", "-o", "/boot/grub/grub.cfg"]):
+        if shutil.which(cmd[0]):
+            return subprocess.run(cmd, capture_output=True, text=True).returncode == 0
+    return False
+
+
+def apply_mitigations():
+    v = virt()
+    if v and subprocess.run(["systemd-detect-virt", "--container", "-q"]).returncode == 0:
+        return f"cpu mitigations: inside a container ({v}), skipped"
+    if not mitigations_wanted_off():
+        if os.path.exists(GRUB_DROPIN) and read(GRUB_DROPIN).startswith(MANAGED):
+            os.unlink(GRUB_DROPIN)
+            return "cpu mitigations: back on from the next restart" + ("" if update_grub() else
+                                                                       " (update-grub FAILED)")
+        return "cpu mitigations: on (TUNE_CPU_MITIGATIONS=on)"
+    if not os.path.isdir("/etc/default/grub.d"):
+        return "cpu mitigations: not a Debian-style GRUB setup, skipped (add mitigations=off to the kernel line)"
+    if not write_if_changed(GRUB_DROPIN, GRUB_BODY):
+        return "cpu mitigations: off" + ("" if "mitigations=off" in read("/proc/cmdline") else
+                                         " from the next restart")
+    ok = update_grub()
+    return "cpu mitigations: off from the next restart" + ("" if ok else " (update-grub FAILED: boot menu unchanged)")
+
+
+# Open files: systemd's default soft limit is 1024, too low for dev servers, file watchers, test runners and big
+# builds ("EMFILE: too many open files"). 65536 is what Docker and most dev setups use; the hard limit stays 524288.
+NOFILE_SOFT, NOFILE_HARD = 65536, 524288
+NOFILE_FILES = {
+    "/etc/systemd/system.conf.d/60-sharedbox-nofile.conf":
+        f"{MANAGED}: open-file limit for services (T3, servers)\n[Manager]\n"
+        f"DefaultLimitNOFILE={NOFILE_SOFT}:{NOFILE_HARD}\n",
+    "/etc/systemd/user.conf.d/60-sharedbox-nofile.conf":
+        f"{MANAGED}: open-file limit for each account's own services\n[Manager]\n"
+        f"DefaultLimitNOFILE={NOFILE_SOFT}:{NOFILE_HARD}\n",
+    "/etc/security/limits.d/60-sharedbox-nofile.conf":
+        f"{MANAGED}: open-file limit for sign-ins (ssh)\n*    soft nofile {NOFILE_SOFT}\n"
+        f"*    hard nofile {NOFILE_HARD}\n",
+}
+
+
+def check_nofile():
+    import resource
+    soft = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+    shipped = all(os.path.exists(p) for p in NOFILE_FILES)
+    ok = soft == resource.RLIM_INFINITY or soft >= NOFILE_SOFT
+    return [finding("open-file limit (this session)", ok or shipped,
+                    f"{soft}" + ("" if ok or not shipped else "; set, new sessions get it"), f"{NOFILE_SOFT}+",
+                    "1024 makes dev servers, file watchers and test runners fail with 'too many open files'; "
+                    "services and sign-ins started after the setting get the new limit", "treehouse")]
+
+
+def apply_nofile():
+    changed = [p for p, body in NOFILE_FILES.items() if write_if_changed(p, body)]
+    return f"open files: {NOFILE_SOFT} for new sessions and services" + \
+        (f" (wrote {', '.join(changed)})" if changed else "")
+
+
+CHECKS += [check_kvm, check_mitigations, check_nofile]
+
+
 def cmd_apply(a):
     if os.geteuid() != 0:
         sys.exit("sharedbox-tune apply: needs root (install.sh and sharedbox-tune.service run it)")
     steps = (apply_swap, apply_zswap, apply_watchdog,   # swap first: zswap only does anything with swap
-             lambda: apply_earlyoom(install=a.install))
+             lambda: apply_earlyoom(install=a.install), apply_kvm, apply_mitigations, apply_nofile)
     for step in steps:
         try:
             print(step())

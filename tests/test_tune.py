@@ -112,5 +112,63 @@ class Swap(unittest.TestCase):
         self.assertEqual(self.cmds, [])
 
 
+class SpeedSettings(unittest.TestCase):
+    """kvm group, CPU mitigations, open-file limits: what apply writes and runs (no root: paths and commands faked)."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.cmds = []
+        self.saved = (tune.subprocess.run, tune.box_accounts, tune.kvm_members, tune.tune_setting, tune.GRUB_DROPIN,
+                      tune.NOFILE_FILES, tune.read, tune.virt)
+        tune.subprocess.run = lambda cmd, **k: (self.cmds.append(cmd), tune.subprocess.CompletedProcess(cmd, 0, "", ""))[1]
+        tune.box_accounts = lambda: ["owner", "friend"]
+        tune.virt = lambda: ""
+        self.setting = {}
+        tune.tune_setting = lambda key, default="auto": self.setting.get(key, default)
+        os.makedirs(os.path.join(self.tmp, "grub.d"))
+        tune.GRUB_DROPIN = os.path.join(self.tmp, "grub.d", "99-treehouse-no-mitigations.cfg")
+        tune.NOFILE_FILES = {os.path.join(self.tmp, "a", "nofile.conf"): "x\n"}
+
+    def tearDown(self):
+        (tune.subprocess.run, tune.box_accounts, tune.kvm_members, tune.tune_setting, tune.GRUB_DROPIN,
+         tune.NOFILE_FILES, tune.read, tune.virt) = self.saved
+
+    @unittest.skipUnless(os.path.exists("/dev/kvm"), "needs /dev/kvm")
+    def test_kvm_adds_only_missing_accounts(self):
+        tune.kvm_members = lambda: {"owner"}
+        self.assertIn("added friend", tune.apply_kvm())
+        self.assertEqual(self.cmds, [["gpasswd", "-a", "friend", "kvm"]])
+        self.setting["TUNE_KVM"] = "0"
+        self.assertIn("off", tune.apply_kvm())
+
+    def test_mitigations_dropin_written_then_removed(self):
+        real_isdir = tune.os.path.isdir
+        tune.os.path.isdir = lambda p: True if p == "/etc/default/grub.d" else real_isdir(p)
+        try:
+            self.assertIn("next restart", tune.apply_mitigations())
+            body = open(tune.GRUB_DROPIN).read()
+            self.assertTrue(body.startswith(tune.MANAGED))
+            self.assertIn('mitigations=off"', body)
+            n = len(self.cmds)
+            tune.apply_mitigations()   # unchanged: no second update-grub
+            self.assertEqual(len(self.cmds), n)
+            self.setting["TUNE_CPU_MITIGATIONS"] = "on"
+            self.assertIn("back on", tune.apply_mitigations())
+            self.assertFalse(os.path.exists(tune.GRUB_DROPIN))
+        finally:
+            tune.os.path.isdir = real_isdir
+
+    def test_mitigations_keeps_a_file_it_did_not_write(self):
+        with open(tune.GRUB_DROPIN, "w") as f:
+            f.write("# mine\n")
+        self.setting["TUNE_CPU_MITIGATIONS"] = "on"
+        tune.apply_mitigations()
+        self.assertTrue(os.path.exists(tune.GRUB_DROPIN))
+
+    def test_nofile_files_written_once(self):
+        self.assertIn("wrote", tune.apply_nofile())
+        self.assertNotIn("wrote", tune.apply_nofile())
+
+
 if __name__ == "__main__":
     unittest.main()
