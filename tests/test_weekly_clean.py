@@ -141,17 +141,20 @@ class Home(unittest.TestCase):
 
 
 class Docker(unittest.TestCase):
-    def test_only_build_cache_and_dangling_images(self):
+    def test_only_safe_docker_prunes(self):
         cmds = sbweekly.docker_commands("/run/user/1000/docker.sock")
-        self.assertEqual(len(cmds), 2)
+        self.assertEqual(len(cmds), 4)
         flat = [a for args, _ in cmds for a in args]
-        for bad in ("volume", "volumes", "--volumes", "-a", "--all", "container", "containers", "system", "rm",
-                    "rmi", "network"):
+        for bad in ("volume", "volumes", "--volumes", "system", "rm", "rmi", "network", "kill", "stop"):
             self.assertNotIn(bad, flat)
-        (b, _), (i, _) = cmds
+        (b, _), (c, _), (a, _), (i, _) = cmds
         self.assertEqual(b[2:4], ["builder", "prune"])
         self.assertIn("until=168h", b)
-        self.assertEqual(i[2:], ["image", "prune", "--force"])  # no -a: untagged (dangling) images only
+        self.assertEqual(c[2:4], ["container", "prune"])   # stopped only, by definition of prune
+        self.assertIn("until=720h", c)
+        self.assertEqual(a[2:5], ["image", "prune", "--all"])
+        self.assertIn("until=720h", a)                       # never an image newer than 30 days
+        self.assertEqual(i[2:], ["image", "prune", "--force"])  # untagged (dangling) images
         self.assertEqual(b[:2], ["-H", "unix:///run/user/1000/docker.sock"])
 
     def test_missing_socket_never_starts_a_daemon(self):

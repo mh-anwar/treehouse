@@ -8,8 +8,9 @@ Two halves:
                    journal trim to JOURNAL_KEEP_DAYS / JOURNAL_MAX_SIZE.
 
 Never touched, by construction and re-checked before every deletion (safe_target):
-  - Docker volumes, tagged images and containers (only `builder prune --filter until=` and `image prune` without
-    -a, which removes untagged images only; see docker_commands)
+  - Docker volumes (database data), running containers, and anything used in the last 30 days: only build cache
+    unused for 7 days, stopped containers and unused images older than 30 days, and untagged images
+    (see docker_commands)
   - ~/keep, ~/.claude, ~/.codex, ~/.t3, and anything inside a git repository
   - anything outside the fixed list of cache folders below, and anything reached through a symlink
 
@@ -59,6 +60,7 @@ ALLOWED = tuple(r for r, *_ in DIR_TARGETS + AGED_TARGETS) + (PLAYWRIGHT, UV_DIR
 
 DOCKER_BIN = ("/usr/bin/docker", "/usr/local/bin/docker", "/bin/docker")
 BUILD_CACHE_AGE = "168h"   # build cache unused for 7 days
+STALE_AGE = "720h"         # stopped containers / unused images created more than 30 days ago
 
 
 # ---------- the guard ----------
@@ -187,12 +189,19 @@ def docker_bin():
 
 
 def docker_commands(sock):
-    """The only two Docker commands the weekly pass ever runs, against the daemon at `sock`:
-    build cache unused for 7 days, and dangling (untagged) images. No -a/--all, no volumes, no containers, no
-    `system prune`. Tested in tests/test_weekly_clean.py."""
+    """The only Docker commands the weekly pass ever runs, against the daemon at `sock`: build cache unused for
+    7 days, stopped containers created over 30 days ago (named volumes stay, so a `supabase start` or
+    `compose up` recreates them with their data), unused images over 30 days old (any tag: they re-download
+    or rebuild; an image a container still uses is never removed), and dangling images. Never volumes, never
+    running containers, no `system prune`. Without the image rule, old tagged images piled up for good.
+    Tested in tests/test_weekly_clean.py."""
     base = ["-H", f"unix://{sock}"]
     return [
         (base + ["builder", "prune", "--force", "--filter", f"until={BUILD_CACHE_AGE}"], "Docker build cache"),
+        (base + ["container", "prune", "--force", "--filter", f"until={STALE_AGE}"],
+         "Docker containers stopped and over 30 days old"),
+        (base + ["image", "prune", "--all", "--force", "--filter", f"until={STALE_AGE}"],
+         "Docker images unused and over 30 days old"),
         (base + ["image", "prune", "--force"], "Docker dangling images"),
     ]
 
@@ -242,7 +251,7 @@ def docker_pass(sock, dry, label):
     rows = []
     if dry:
         build, dangling = _docker_estimate(exe, sock)
-        for (args, reason), n in zip(docker_commands(sock), (build, dangling)):
+        for (args, reason), n in zip(docker_commands(sock), (build, 0, 0, dangling)):
             rows.append({"path": f"{label}: docker {' '.join(args[2:])}", "bytes": n, "reason": reason, "est": 1})
         return rows
     for args, reason in docker_commands(sock):

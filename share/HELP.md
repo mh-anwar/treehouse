@@ -50,9 +50,10 @@ account is retried a few hours later). It only clears what rebuilds itself:
 - uv cache (`uv cache prune`; cleared when over this machine's cap), npm `_cacache`, Go build cache, sccache, pip and
   node-gyp caches, Chrome caches and headless Chrome leftovers older than a day, `pnpm store prune`
 - old Playwright builds (the newest of each browser stays)
-- your Docker daemon (only if it's running): build cache unused for 7 days and untagged (dangling) images
-Never touched: Docker volumes, tagged images and containers, `~/keep`, anything in a git repo, `~/.claude`,
-`~/.codex`, `~/.t3`. A cache whose tool is running right now (npm, go, pip, chrome, ...) waits for next week.
+- your Docker daemon (only if it's running): build cache unused for 7 days, untagged images, and stopped
+  containers and unused images over 30 days old (they re-download or rebuild)
+Never touched: Docker volumes (database data), running containers, images in use, `~/keep`, anything in a git
+repo, `~/.claude`, `~/.codex`, `~/.t3`. A cache whose tool is running right now (npm, go, pip, chrome, ...) waits for next week.
 - `box clean --dry-run` shows what it would free in your account now; `box clean` does it. Run it when the user
   asks for space back or you're near the disk budget, never in the middle of someone's install or build.
 - Docker sizes in a dry run are estimates (build cache: an upper bound, Docker can't filter its estimate by age).
