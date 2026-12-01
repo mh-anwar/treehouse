@@ -1583,6 +1583,10 @@ def t3_write_units(host, env):
     t3 += [f"Environment={k}={sd_escape(v)}" for k, v in env.items()]
     t3 += ["ExecStart=/usr/local/bin/t3 serve",
            f"ExecStartPost=/bin/bash -c '{sd_escape(ready)}'",  # started = answering (first start downloads T3)
+           # T3 marks its agent slice CPUWeight=10 (servers get 100): under any contention agents got ~9% of the
+           # CPU, ~2% with several busy jobs. Agents are the work here, so they get equal weight.
+           f"ExecStartPost=-/usr/bin/systemctl --user set-property --runtime {T3_AGENTS_SLICE} "
+           f"CPUWeight={T3_AGENTS_WEIGHT} IOWeight={T3_AGENTS_WEIGHT}",
            "TimeoutStartSec=330", "SuccessExitStatus=130 143 SIGTERM", "Restart=on-failure", "RestartSec=5", ""]
     proxy = ["[Unit]", "Description=T3 Code wake-up proxy", f"Requires={T3_UNIT}", f"After={T3_UNIT}",
              f"BindsTo={T3_UNIT}", "", "[Service]", f"ExecStart={PROXYD} {host}:{inner}", ""]
@@ -2132,7 +2136,26 @@ def t3_tick(plan, now=None):
     return out
 
 
+T3_AGENTS_SLICE = "app-t3code.slice"
+T3_AGENTS_WEIGHT = 100
+
+
+def t3_agents_weight():
+    """Re-assert equal CPU weight for T3's agents (T3 may lower it again after a restart we didn't start)."""
+    r = sctl("show", T3_AGENTS_SLICE, "-p", "CPUWeight", "--value", capture=True)
+    now = (r.stdout or "").strip()
+    if now and now not in (str(T3_AGENTS_WEIGHT), "[not set]"):
+        sctl("set-property", "--runtime", T3_AGENTS_SLICE, f"CPUWeight={T3_AGENTS_WEIGHT}",
+             f"IOWeight={T3_AGENTS_WEIGHT}", capture=True)
+        return True
+    return False
+
+
 def cmd_t3_tick(a):
+    try:
+        t3_agents_weight()
+    except OSError:
+        pass
     try:
         plan = json.loads(sys.stdin.read() or "{}")
     except ValueError:

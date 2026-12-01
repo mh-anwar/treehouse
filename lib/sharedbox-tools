@@ -644,6 +644,118 @@ def agent_status():
 
 # ---------- uv ----------
 
+# ---------- Node.js: one current major for everyone (TOOLS_NODE) ----------
+# Distro Node lags (Ubuntu 26.04 ships 22 + npm 9.2). Measured on one machine, same repo, Node 24 + npm 11 vs the
+# distro's: vitest -25%, cold tsc -17%, `npm ci` -25%, `node -e 0` 3x and `npm --version` 5x faster. Agents start
+# node/npm dozens of times per task. The official build goes to /opt/sharedbox/node/v<ver> (sha256 checked against
+# nodejs.org's SHASUMS256.txt), `current` points at it, and /usr/local/bin/{node,npm,npx,corepack} (ahead of
+# /usr/bin in every PATH) follow `current`. Root's global npm installs keep their own --prefix /usr/local.
+
+NODE_ROOT = "/opt/sharedbox/node"
+NODE_ARCH = {"x86_64": "x64", "amd64": "x64", "aarch64": "arm64", "arm64": "arm64"}
+NODE_BINS = ("node", "npm", "npx", "corepack")
+NODE_MAX = 200 << 20
+
+
+def node_major(cfg):
+    m = (cfg.get("TOOLS_NODE") or "").strip()
+    return m if m.isdigit() and m != "0" else ""
+
+
+def node_latest(major):
+    arch = NODE_ARCH.get(platform.machine().lower())
+    if not arch:
+        raise RuntimeError(f"no Node.js build for this CPU ({platform.machine()})")
+    base = f"https://nodejs.org/dist/latest-v{major}.x/"
+    with http_get(base + "SHASUMS256.txt") as r:
+        text = r.read(1 << 20).decode("utf-8", "replace")
+    m = re.search(rf"^([0-9a-f]{{64}})\s+(node-v({major}\.\d+\.\d+)-linux-{arch}\.tar\.xz)$", text, re.M)
+    if not m:
+        raise RuntimeError(f"no linux-{arch} build of Node {major} in {base}SHASUMS256.txt")
+    return m.group(3), base + m.group(2), m.group(1)
+
+
+def node_link(dry):
+    """/usr/local/bin/<bin> -> NODE_ROOT/current/bin/<bin>; never replaces a file someone else put there."""
+    for b in NODE_BINS:
+        dst, want = f"/usr/local/bin/{b}", f"{NODE_ROOT}/current/bin/{b}"
+        if os.path.islink(dst) and os.readlink(dst) == want:
+            continue
+        if os.path.lexists(dst) and not (os.path.islink(dst) and os.readlink(dst).startswith(NODE_ROOT)):
+            print(f"    note: {dst} exists and isn't ours; left alone", file=sys.stderr)
+            continue
+        if dry:
+            print(f"    would link {dst} -> {want}")
+            continue
+        tmp = f"{dst}.sbtmp"
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+        os.symlink(want, tmp)
+        os.replace(tmp, dst)
+
+
+def node_install(cfg, dry):
+    major = node_major(cfg)
+    if not major:
+        return "Node.js: the distro's (TOOLS_NODE is empty)"
+    ver, url, sha = node_latest(major)
+    final = f"{NODE_ROOT}/v{ver}"
+    if not os.path.exists(os.path.join(final, ".sharedbox-complete")):
+        if dry:
+            print(f"    would download {url} (sha256 checked) into {final}")
+            return f"Node.js {ver} (dry run)"
+        os.makedirs(NODE_ROOT, mode=0o755, exist_ok=True)
+        tmp = f"{final}.tmp-{os.getpid()}"
+        shutil.rmtree(tmp, ignore_errors=True)
+        os.makedirs(tmp, mode=0o755)
+        try:
+            txz = os.path.join(tmp, ".download.tar.xz")
+            h, size = hashlib.sha256(), 0
+            with http_get(url, timeout=600) as r, open(txz, "wb") as f:
+                for chunk in iter(lambda: r.read(1 << 20), b""):
+                    size += len(chunk)
+                    if size > NODE_MAX:
+                        raise RuntimeError(f"Node {ver}: download larger than {NODE_MAX >> 20} MB")
+                    h.update(chunk)
+                    f.write(chunk)
+            if not hmac.compare_digest(h.hexdigest(), sha):
+                raise RuntimeError(f"Node {ver}: checksum mismatch, download refused")
+            top = f"node-v{ver}-linux-{NODE_ARCH[platform.machine().lower()]}"
+            with tarfile.open(txz, "r:xz") as tf:
+                if any(not (m.name == top or m.name.startswith(top + "/")) for m in tf.getmembers()):
+                    raise RuntimeError(f"Node {ver}: unexpected paths in the archive")
+                tf.extractall(tmp, filter="data")
+            os.unlink(txz)
+            src = os.path.join(tmp, top)
+            r = subprocess.run([os.path.join(src, "bin", "node"), "--version"], capture_output=True, text=True,
+                               timeout=60)
+            if r.returncode != 0 or r.stdout.strip() != f"v{ver}":
+                raise RuntimeError(f"Node {ver}: `node --version` said {(r.stdout or r.stderr).strip()[:80]!r}")
+            open(os.path.join(src, ".sharedbox-complete"), "w").close()
+            subprocess.run(["chmod", "-R", "a+rX,go-w", src], check=False)
+            shutil.rmtree(final, ignore_errors=True)
+            os.rename(src, final)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+    if dry:
+        node_link(dry)
+        return f"Node.js {ver}"
+    cur = os.path.join(NODE_ROOT, "current")
+    if not (os.path.islink(cur) and os.readlink(cur) == final):
+        tmp = cur + ".sbtmp"
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+        os.symlink(final, tmp)
+        os.replace(tmp, cur)
+    node_link(dry)
+    # keep the current and the one before it (running processes may still load files from it)
+    olds = sorted((d for d in os.listdir(NODE_ROOT) if re.fullmatch(r"v\d+\.\d+\.\d+", d) and
+                   os.path.join(NODE_ROOT, d) != final), key=lambda d: vkey(d[1:]))
+    for d in olds[:-1]:
+        shutil.rmtree(os.path.join(NODE_ROOT, d), ignore_errors=True)
+    return f"Node.js {ver} (official build; /usr/local/bin/node)"
+
+
 def uv_install(dry):
     if dry:
         print("    would install uv + uvx into /usr/local/bin (astral.sh installer)")
@@ -789,8 +901,14 @@ def cmd_install(cfg, a):
     log(f"{'apt' if distro.current() == 'debian' else 'system'} packages"
         + ("" if distro.current() == "debian" else f" ({distro.package_manager() or 'unsupported distro'})"))
     pkgs_ok = pkg_install(sorted(set(pkgs)), dry)
-    log(f"coding agents (npm + vendor manifests, versioned under {sb.AGENTS_DIR})")
     errors = []
+    if node_major(cfg):
+        log("Node.js")
+        try:
+            print("    " + node_install(cfg, dry))
+        except Exception as e:  # noqa: BLE001 - no network: the distro's node keeps working
+            errors.append(f"Node.js: {e}")
+    log(f"coding agents (npm + vendor manifests, versioned under {sb.AGENTS_DIR})")
     sync_agents(cfg, dry, errors)
     t3_policy(cfg, dry)
     npm_install(npm_extras_pinned(), dry, scripts=False)
@@ -816,6 +934,8 @@ def cmd_update(cfg, a):
     sync_agents(cfg, False, errors)
     t3_policy(cfg, False)
     steps = [("npm extras", lambda: npm_install(npm_extras_pinned(), False, scripts=False))]  # stay pinned
+    if node_major(cfg):
+        steps.insert(0, ("Node.js", lambda: print("    " + node_install(cfg, False))))
     if shutil.which("uv") and os.path.dirname(shutil.which("uv")) == "/usr/local/bin":
         steps.append(("uv", lambda: uv_install(False)))
     for label, fn in steps:
