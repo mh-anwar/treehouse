@@ -51,7 +51,9 @@ Every treehouse box should feel fast even when everyone is busy, and what one bo
 - A setting that helps every box ships in the repo, never only on one machine: kernel settings in
   `etc/sysctl-*.conf` (one comment per setting saying why; install.sh installs every file there), runtime steps
   in `sharedbox-tune apply` (runs at install and every boot), and a matching check in `sharedbox-tune` CHECKS so
-  `box tune` reports it. Must be safe live: no network restart, no reboot, nothing that drops security.
+  `box tune` reports it. Must be safe live: no network restart, no reboot, nothing that drops security. One deliberate exception:
+  `TUNE_CPU_MITIGATIONS=off` (default) trades CPU side-channel protection between accounts for ~5-15% on
+  older Intel CPUs, because accounts are trusted friends; it is a setting, and only applies at the next restart.
 - Machine-specific findings (desktop services, swap size, CPU power mode) are "owner" checks: suggestions only.
 - Nothing turns off things people may use to save resources (no Docker naps). The one idle timer is T3's sleep
   above: it never fires while anything runs, and the next visit wakes T3 in a few seconds.
