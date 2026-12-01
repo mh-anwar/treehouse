@@ -145,6 +145,9 @@ class SpeedSettings(unittest.TestCase):
         real_isdir = tune.os.path.isdir
         tune.os.path.isdir = lambda p: True if p == "/etc/default/grub.d" else real_isdir(p)
         try:
+            self.assertIn("on (", tune.apply_mitigations())   # default: the kernel's protections stay on
+            self.assertFalse(os.path.exists(tune.GRUB_DROPIN))
+            self.setting["TUNE_CPU_MITIGATIONS"] = "off"
             self.assertIn("next restart", tune.apply_mitigations())
             body = open(tune.GRUB_DROPIN).read()
             self.assertTrue(body.startswith(tune.MANAGED))
@@ -168,6 +171,59 @@ class SpeedSettings(unittest.TestCase):
     def test_nofile_files_written_once(self):
         self.assertIn("wrote", tune.apply_nofile())
         self.assertNotIn("wrote", tune.apply_nofile())
+
+
+class AuditSettings(unittest.TestCase):
+    """ssh login message, connection reuse, test workers, kvm rule (paths faked, no root)."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.saved = (tune.PAM_SSHD, tune.SSH_MUX, tune.SSHD_CONF, tune.AGENT_ENV_D, tune.AGENT_PROFILE,
+                      tune.ssh_mux_body, tune.tune_setting, tune.KVM_RULE, tune.KVM_DEV, tune.subprocess.run)
+        j = lambda n: os.path.join(self.tmp, n)  # noqa: E731
+        tune.PAM_SSHD, tune.SSH_MUX, tune.SSHD_CONF = j("pam-sshd"), j("cfg.d/mux.conf"), j("sshd.d/s.conf")
+        tune.AGENT_ENV_D, tune.AGENT_PROFILE, tune.KVM_RULE = j("env.d/a.conf"), j("profile.d/a.sh"), j("k.rules")
+        tune.KVM_DEV = j("nokvm")
+        tune.tune_setting = lambda key, default="auto": default
+        tune.subprocess.run = lambda cmd, **k: tune.subprocess.CompletedProcess(cmd, 0, "", "")
+
+    def tearDown(self):
+        (tune.PAM_SSHD, tune.SSH_MUX, tune.SSHD_CONF, tune.AGENT_ENV_D, tune.AGENT_PROFILE,
+         tune.ssh_mux_body, tune.tune_setting, tune.KVM_RULE, tune.KVM_DEV, tune.subprocess.run) = self.saved
+
+    def test_pam_motd_gets_noupdate_once_and_other_lines_kept(self):
+        pam = ("@include common-auth\nsession    optional     pam_motd.so  motd=/run/motd.dynamic\n"
+               "session    optional     pam_motd.so noupdate\n")
+        with open(tune.PAM_SSHD, "w") as f:
+            f.write(pam)
+        tune.ssh_mux_body = lambda: ""
+        self.assertIn("no login-message rebuild", tune.apply_ssh())
+        text = open(tune.PAM_SSHD).read()
+        self.assertIn("motd=/run/motd.dynamic noupdate\n", text)
+        self.assertIn("@include common-auth", text)
+        self.assertNotIn("login-message", tune.apply_ssh())  # second run: nothing left to change
+        self.assertTrue(tune.check_ssh()[0]["ok"])
+
+    def test_mux_written_for_fleet_and_removed_without_one(self):
+        tune.ssh_mux_body = lambda: tune.MANAGED + "\nHost a 100.1.1.1\n    ControlMaster auto\n"
+        self.assertIn("connection reuse", tune.apply_ssh())
+        self.assertIn("ControlMaster auto", open(tune.SSH_MUX).read())
+        tune.ssh_mux_body = lambda: ""
+        tune.apply_ssh()
+        self.assertFalse(os.path.exists(tune.SSH_MUX))
+
+    def test_agent_env_half_the_cores_and_off_switch(self):
+        tune.apply_agent_env()
+        n = str(tune.test_workers())
+        self.assertIn(f"VITEST_MAX_FORKS={n}", open(tune.AGENT_ENV_D).read())
+        self.assertIn(f"export VITEST_MAX_FORKS=${{VITEST_MAX_FORKS:-{n}}}", open(tune.AGENT_PROFILE).read())
+        tune.tune_setting = lambda key, default="auto": "0" if key == "TUNE_TEST_WORKERS" else default
+        tune.apply_agent_env()
+        self.assertFalse(os.path.exists(tune.AGENT_ENV_D))
+
+    def test_kvm_rule(self):
+        self.assertIn("rule written", tune.apply_kvm_rule())
+        self.assertIn('MODE="0666"', open(tune.KVM_RULE).read())
 
 
 if __name__ == "__main__":

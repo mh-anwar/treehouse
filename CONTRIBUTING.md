@@ -26,7 +26,7 @@ uv run --no-project --with playwright python tests/e2e_browser.py . --shots /tmp
 sudo ./install.sh            # dry run: read what it would do
 ```
 
-Then test on a throwaway VM (Ubuntu 24.04 or Arch/Omarchy) with `--apply`, and walk through the
+Then test on a throwaway VM (Ubuntu 24.04 or Arch) with `--apply`, and walk through the
 join page with a second Tailscale account.
 
 ## Commits and PRs

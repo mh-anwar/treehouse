@@ -439,7 +439,7 @@ UPGRADE_TIME=$(conf_get APT_UPGRADE_TIME); UPGRADE_TIME=${UPGRADE_TIME:-03:00}
 if [[ $DISTRO_FAMILY == arch ]]; then
     say "updates: Arch has NO automatic security updates, and sharedbox doesn't add any (unattended"
     say "  full upgrades can break Arch). Update by hand regularly: read archlinux.org/news, then"
-    say "  $(command -v omarchy-update >/dev/null && echo 'omarchy-update (as yourself)' || echo 'sudo pacman -Syu'), and reboot after kernel updates."
+    say "  sudo pacman -Syu, and reboot after kernel updates."
     say "  The weekly health email lists pending updates and says when a reboot is needed."
     command -v checkupdates >/dev/null \
         || warn "checkupdates not found, so the report can't count pending updates: pacman -S --needed pacman-contrib"
@@ -498,5 +498,9 @@ if [[ $PUBLIC_MODE != cloudflare || -z $PUBLIC_URL ]]; then
     say "  sudo bash $SHARE/cloudflare-setup.sh"
 elif [[ $APPLY == 1 ]]; then
     say "public invites: box invite --email friend@example.com (check: sudo sharedbox-admin cloudflare status)"
+fi
+if [[ $(conf_get TUNE_CPU_MITIGATIONS) != off ]] && grep -qs '^Mitigation' /sys/devices/system/cpu/vulnerabilities/{meltdown,mds,mmio_stale_data,retbleed}; then
+    say "speed option: this CPU pays ~5-15% on git, npm and test runs for its side-channel protections. On a machine"
+    say "  shared only with people you trust, set TUNE_CPU_MITIGATIONS=off in ${ETC}/sharedbox.conf and re-run (applies at the next restart)."
 fi
 [[ $APPLY == 1 ]] || say "dry run only. Re-run with --apply to install."

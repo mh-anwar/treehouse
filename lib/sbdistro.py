@@ -1,9 +1,9 @@
-"""Distro layer: the few things sharedbox does differently on Debian/Ubuntu (apt) and Arch/Omarchy (pacman).
+"""Distro layer: the few things sharedbox does differently on Debian/Ubuntu (apt) and Arch (pacman).
 
 Stdlib only, safe to import unprivileged (nothing runs at import time). Root tools call the
 package functions; the audit and health report call the read-only ones.
 
-Families: "debian" (ID/ID_LIKE debian or ubuntu), "arch" (arch, omarchy and Arch derivatives),
+Families: "debian" (ID/ID_LIKE debian or ubuntu), "arch" (Arch and its derivatives),
 everything else is "unknown": read-only checks return "not supported" and package changes raise
 Unsupported with a message the installer shows.
 
@@ -29,7 +29,7 @@ import time
 
 OS_RELEASE = "/etc/os-release"
 DEBIAN_IDS = ("debian", "ubuntu")
-ARCH_IDS = ("arch", "omarchy", "archarm", "manjaro", "endeavouros", "garuda", "cachyos")
+ARCH_IDS = ("arch", "archarm", "manjaro", "endeavouros", "garuda", "cachyos")
 PACMAN_SYNC = "/var/lib/pacman/sync"
 PACMAN_LOCK = "/var/lib/pacman/db.lck"
 PACMAN_LOG = "/var/log/pacman.log"
@@ -158,7 +158,7 @@ def _unsupported(fam, what):
     osr = os_release()
     return Unsupported(f"don't know how to {what} on {pretty_name(osr)} (ID={osr.get('ID', '?')}, "
                        f"ID_LIKE={osr.get('ID_LIKE', '')}). Supported: Debian/Ubuntu (apt) and "
-                       "Arch/Omarchy (pacman). Install packages yourself with your package manager.")
+                       "Arch (pacman). Install packages yourself with your package manager.")
 
 
 # ---------------------------------------------------------------- names
@@ -644,9 +644,8 @@ def auto_updates(fam=None):
         return {"enabled": on, "how": "unattended-upgrades",
                 "fix": "" if on else "dpkg-reconfigure -plow unattended-upgrades"}
     if fam == "arch":
-        how = "omarchy-update (as your own user)" if shutil.which("omarchy-update") else "sudo pacman -Syu"
         return {"enabled": None, "how": "manual on Arch (sharedbox does not auto-upgrade)",
-                "fix": f"read https://archlinux.org/news, then run {how}; reboot if the kernel changed"}
+                "fix": "read https://archlinux.org/news, then run sudo pacman -Syu; reboot if the kernel changed"}
     return {"enabled": None, "how": "unknown", "fix": ""}
 
 

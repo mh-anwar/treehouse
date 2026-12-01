@@ -174,15 +174,49 @@ def check_services():
     return out
 
 
+def governor_wanted():
+    """TUNE_CPU_GOVERNOR: performance (default: CPUs answer at full clock, no ramp-up on each short agent command;
+    measured up to ~10% on 30 ms commands, a few watts more at idle on a desktop CPU), or a governor name, or off."""
+    return tune_setting("TUNE_CPU_GOVERNOR", "performance")
+
+
+def cpu_governors():
+    return sorted(glob.glob("/sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_governor"))
+
+
 def check_cpu():
     gov = read("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
     epp = read("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")
     if not gov:
         return []
-    slow = gov == "powersave" and epp in ("power", "balance_power")
-    return [finding("CPU power mode", not slow, gov + (f" / {epp}" if epp else ""),
-                    "schedutil, or powersave with balance_performance",
-                    "a battery-saving mode makes every build and agent turn slower", "owner")]
+    want = governor_wanted()
+    avail = read("/sys/devices/system/cpu/cpu0/cpufreq/scaling_available_governors").split()
+    if want in ("0", "no", "off") or want not in avail:
+        slow = gov == "powersave" and epp in ("power", "balance_power")
+        return [finding("CPU power mode", not slow, gov + (f" / {epp}" if epp else ""),
+                        "schedutil, or powersave with balance_performance",
+                        "a battery-saving mode makes every build and agent turn slower", "owner")]
+    return [finding("CPU power mode", gov == want, gov, want,
+                    "short agent commands (node, git, npm) run at full clock instead of waiting for the CPU to "
+                    "ramp up; up to ~10% on 30 ms commands", "treehouse")]
+
+
+def apply_governor():
+    want = governor_wanted()
+    if want in ("0", "no", "off"):
+        return "CPU power mode: left alone (TUNE_CPU_GOVERNOR=off)"
+    files = cpu_governors()
+    if not files:
+        return "CPU power mode: no cpufreq here (VM or container), skipped"
+    if want not in read(files[0].replace("scaling_governor", "scaling_available_governors")).split():
+        return f"CPU power mode: {want} not offered by this CPU driver, left alone"
+    n = 0
+    for f in files:
+        if read(f) != want:
+            with open(f, "w") as fh:
+                fh.write(want)
+            n += 1
+    return f"CPU power mode: {want}" + (f" (set on {n} CPUs)" if n else "")
 
 
 def check_network():
@@ -588,6 +622,7 @@ HAND_MADE = {
     "/etc/modules-load.d/watchdog.conf": ["iTCO_wdt"],
     "/etc/modprobe.d/zz-watchdog-allow.conf": ["install iTCO_wdt /sbin/modprobe --ignore-install iTCO_wdt"],
     "/etc/systemd/system.conf.d/watchdog.conf": ["[Manager]", "RuntimeWatchdogSec=60s", "RebootWatchdogSec=5min"],
+    "/etc/sysctl.d/90-oom-protect.conf": ["vm.min_free_kbytes = 262144", "vm.watermark_scale_factor = 200"],
     "/etc/sysctl.d/90-no-freeze.conf": ["kernel.panic = 10", "kernel.panic_on_oops = 1", "kernel.softlockup_panic = 1",
                                         "kernel.hardlockup_panic = 1"],
 }
@@ -846,7 +881,8 @@ def apply_kvm():
 # CPU side-channel mitigations (Spectre/Meltdown/MDS...): on CPUs before ~2019 (Intel Haswell..Coffee Lake) the
 # kernel's software workarounds cost ~5-15% on syscall- and file-heavy work, which is what agents do all day (git,
 # npm, tsc, test runners). Treehouse accounts are trusted friends on hardware the owner controls, so the default
-# trades cross-account side-channel protection for that speed. TUNE_CPU_MITIGATIONS=on keeps the kernel default.
+# trades cross-account side-channel protection for that speed. Default on (kernel's protections kept): a machine
+# shared only with trusted people sets TUNE_CPU_MITIGATIONS=off, and `box tune` + install.sh tell the owner so.
 # Kernel command line only: it takes effect at the next restart (treehouse never restarts a machine for it).
 GRUB_DROPIN = "/etc/default/grub.d/99-treehouse-no-mitigations.cfg"
 GRUB_BODY = (f"{MANAGED}: CPU side-channel mitigations off for speed (TUNE_CPU_MITIGATIONS in "
@@ -855,13 +891,28 @@ GRUB_BODY = (f"{MANAGED}: CPU side-channel mitigations off for speed (TUNE_CPU_M
 
 
 def mitigations_wanted_off():
-    return tune_setting("TUNE_CPU_MITIGATIONS", "off") in ("off", "0", "no")
+    return tune_setting("TUNE_CPU_MITIGATIONS", "on") in ("off", "0", "no")
+
+
+def cpu_mitigated():
+    """True when the kernel runs costly software workarounds on this CPU (older Intel: PTI, MDS buffer clears)."""
+    return any(read(f"/sys/devices/system/cpu/vulnerabilities/{v}").startswith("Mitigation")
+               for v in ("meltdown", "mds", "mmio_stale_data", "retbleed"))
+
+
+MITIGATIONS_TIP = ("on a machine shared only with people you trust, turning them off makes git, npm and test runs "
+                   "~5-15% faster on this CPU (TUNE_CPU_MITIGATIONS=off in /etc/sharedbox/sharedbox.conf, then "
+                   "`sudo sharedbox-tune apply`; takes effect at the next restart). Off means accounts here could "
+                   "in principle read each other's memory through CPU side channels")
 
 
 def check_mitigations():
     booted = "mitigations=off" in read("/proc/cmdline").split()
     if not mitigations_wanted_off():
-        return [finding("CPU side-channel mitigations", True, "on (TUNE_CPU_MITIGATIONS=on)", "on", "", "treehouse")]
+        if cpu_mitigated() and not booted:
+            return [finding("CPU side-channel protections (speed option)", False, "on", "your call",
+                            MITIGATIONS_TIP, "owner")]
+        return []
     if booted:
         return [finding("CPU side-channel mitigations off (speed)", True, "off", "off", "", "treehouse")]
     if os.path.exists(GRUB_DROPIN):
@@ -934,14 +985,216 @@ def apply_nofile():
         (f" (wrote {', '.join(changed)})" if changed else "")
 
 
-CHECKS += [check_kvm, check_mitigations, check_nofile]
+# /dev/kvm open to every account (what upstream systemd ships): the kvm group alone doesn't reach rootless Docker
+# containers or sessions that started before the account joined it.
+KVM_RULE = "/etc/udev/rules.d/65-sharedbox-kvm.rules"
+KVM_RULE_BODY = f'{MANAGED}: every account may run hardware-accelerated VMs\nKERNEL=="kvm", GROUP="kvm", MODE="0666"\n'
+
+
+def apply_kvm_rule():
+    if tune_setting("TUNE_KVM") in ("0", "no", "off"):
+        return "kvm rule: off (TUNE_KVM=0)"
+    changed = write_if_changed(KVM_RULE, KVM_RULE_BODY)
+    if changed:
+        subprocess.run(["udevadm", "control", "--reload"], capture_output=True)
+    if os.path.exists(KVM_DEV):
+        os.chmod(KVM_DEV, 0o666)
+    return "kvm: /dev/kvm open to every account" + (" (rule written)" if changed else "")
+
+
+# Test runners start one worker per core by default, per agent: 3 agents testing at once on 8 cores ran 21 workers
+# and each run took 47 s; with 2-3 workers each, 36 s (-24%) and 3.6 GB more RAM left. Half the cores per run.
+AGENT_ENV_D = "/etc/environment.d/60-sharedbox-agents.conf"
+AGENT_PROFILE = "/etc/profile.d/60-sharedbox-agents.sh"
+
+
+def test_workers():
+    return max(1, (os.cpu_count() or 2) // 2)
+
+
+def agent_env():
+    n = test_workers()
+    return {"VITEST_MAX_THREADS": n, "VITEST_MAX_FORKS": n, "VITEST_MIN_THREADS": 1, "VITEST_MIN_FORKS": 1}
+
+
+def apply_agent_env():
+    if tune_setting("TUNE_TEST_WORKERS") in ("0", "no", "off"):
+        for p in (AGENT_ENV_D, AGENT_PROFILE):
+            if read(p, "").startswith(MANAGED):
+                os.unlink(p)
+        return "test workers: no cap (TUNE_TEST_WORKERS=0)"
+    env = agent_env()
+    a = write_if_changed(AGENT_ENV_D, f"{MANAGED}: test runners use half the cores per run\n"
+                         + "".join(f"{k}={v}\n" for k, v in env.items()))
+    b = write_if_changed(AGENT_PROFILE, f"{MANAGED}: test runners use half the cores per run\n"
+                         + "".join(f"export {k}=${{{k}:-{v}}}\n" for k, v in env.items()))
+    return f"test workers: {env['VITEST_MAX_FORKS']} per run for new sessions" + (" (updated)" if a or b else "")
+
+
+def check_agent_env():
+    want = str(test_workers())
+    now = os.environ.get("VITEST_MAX_FORKS", "")
+    shipped = read(AGENT_ENV_D, "").startswith(MANAGED)
+    off = tune_setting("TUNE_TEST_WORKERS") in ("0", "no", "off")
+    return [finding("test runners share the CPU (workers per run)", off or now == want or shipped,
+                    now or ("set, new sessions get it" if shipped else "one per core"), f"{want} (half the cores)",
+                    "with one worker per core per agent, a few agents testing at once oversubscribe the CPU 3x: "
+                    "every run gets slower and RAM fills", "treehouse")]
+
+
+# SSH between this owner's machines: reuse one connection (a fresh login is ~170 ms, a reused one ~9 ms; lanes and
+# federation make thousands a day), skip regenerating the login message on every login (54 ms each), and accept
+# bursts (MaxStartups 10:30:100 drops 30% of new connections past 10 at once). sshd reads its part at its next
+# start; treehouse never restarts sshd.
+SSH_MUX = "/etc/ssh/ssh_config.d/60-sharedbox-mux.conf"
+SSHD_CONF = "/etc/ssh/sshd_config.d/60-sharedbox-sessions.conf"
+SSHD_BODY = f"{MANAGED}: accept bursts of logins between machines\nMaxStartups 50:30:200\nMaxSessions 50\n"
+PAM_SSHD = "/etc/pam.d/sshd"
+PAM_MOTD_RE = re.compile(r"^(session\s+optional\s+pam_motd\.so\s+motd=/run/motd\.dynamic)\s*$", re.M)
+
+
+def ssh_mux_body():
+    try:
+        sb = sb_module()
+        fleet = sb.boxes(sb.load_config())
+    except Exception:
+        fleet = {}
+    hosts = [h for name, ip in fleet.items() for h in (name, ip)]
+    if not hosts:
+        return ""
+    return (f"{MANAGED}: one reused connection per machine of this owner's (BOXES)\n"
+            f"Host {' '.join(hosts)}\n    ControlMaster auto\n    ControlPath ~/.ssh/cm-%C\n"
+            "    ControlPersist 10m\n")
+
+
+def apply_ssh():
+    done = []
+    body = ssh_mux_body()
+    if body:
+        if write_if_changed(SSH_MUX, body):
+            done.append("connection reuse")
+    elif read(SSH_MUX, "").startswith(MANAGED):
+        os.unlink(SSH_MUX)
+    if os.path.isdir(os.path.dirname(SSHD_CONF)) and write_if_changed(SSHD_CONF, SSHD_BODY):
+        done.append("login bursts (from sshd's next start)")
+    pam = read(PAM_SSHD, None)
+    if pam is not None and PAM_MOTD_RE.search(pam):
+        new = PAM_MOTD_RE.sub(r"\1 noupdate", pam)
+        tmp = PAM_SSHD + ".sbtmp"
+        with open(tmp, "w") as f:
+            f.write(new + ("" if new.endswith("\n") else "\n"))
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, PAM_SSHD)
+        done.append("no login-message rebuild")
+    return "ssh: " + (", ".join(done) if done else "set")
+
+
+def check_ssh():
+    out = []
+    pam = read(PAM_SSHD, "")
+    if pam:
+        out.append(finding("ssh logins skip rebuilding the login message", not PAM_MOTD_RE.search(pam),
+                           "rebuilds it" if PAM_MOTD_RE.search(pam) else "skipped", "skipped",
+                           "update-motd runs ~54 ms of scripts on every ssh login, including machine-to-machine ones",
+                           "treehouse"))
+    if ssh_mux_body():
+        out.append(finding("ssh reuses connections between your machines", read(SSH_MUX, "") == ssh_mux_body().strip(),
+                           "yes" if read(SSH_MUX, "") else "no", "yes",
+                           "a fresh login costs ~170 ms, a reused connection ~9 ms", "treehouse"))
+    return out
+
+
+# ssh and Tailscale are the last things the kernel may kill: the machine stays reachable through a memory crunch.
+OOM_KEEP = ("ssh.service", "tailscaled.service")
+
+
+def apply_oom_keep():
+    changed = [u for u in OOM_KEEP if write_if_changed(f"/etc/systemd/system/{u}.d/60-sharedbox-oom.conf",
+                                                       f"{MANAGED}\n[Service]\nOOMScoreAdjust=-900\n")]
+    if changed:
+        subprocess.run(["systemctl", "daemon-reload"], capture_output=True)
+    return "ssh/tailscale kept alive under memory pressure" + (" (from their next start)" if changed else "")
+
+
+# MGLRU thrashing guard: when RAM is full, keep pages used in the last second resident and let the OOM killer act
+# instead of the whole machine crawling for minutes (kernel docs, admin-guide/mm/multigen_lru). Runtime only: set at
+# every boot by sharedbox-tune.service.
+LRU_TTL = "/sys/kernel/mm/lru_gen/min_ttl_ms"
+LRU_TTL_MS = 1000
+
+
+def apply_lru_ttl():
+    if not os.path.exists(LRU_TTL):
+        return "thrashing guard: no MGLRU in this kernel, skipped"
+    if read(LRU_TTL) != str(LRU_TTL_MS):
+        with open(LRU_TTL, "w") as f:
+            f.write(str(LRU_TTL_MS))
+    return f"thrashing guard: MGLRU min_ttl_ms={read(LRU_TTL)}"
+
+
+def check_lru_ttl():
+    if not os.path.exists(LRU_TTL):
+        return []
+    now = read(LRU_TTL)
+    return [finding("thrashing guard (MGLRU min_ttl_ms)", now == str(LRU_TTL_MS), now, str(LRU_TTL_MS),
+                    "when RAM fills, the machine stops a big job within seconds instead of crawling for minutes",
+                    "treehouse")]
+
+
+# Disk flush latency: every fsync (Postgres, sqlite in T3, git hooks, package managers, dpkg) waits for it. The
+# same SATA SSD model measured 1.7-2.3 ms on two machines and 6.3 ms on a third. A short probe, at most once a day.
+FLUSH_CACHE = os.path.expanduser("~/.cache/treehouse/flush.json")
+FLUSH_SLOW_MS = 4.0
+
+
+def flush_ms(n=40):
+    import tempfile
+    import time
+    d = "/var/tmp" if os.access("/var/tmp", os.W_OK) else tempfile.gettempdir()
+    fd, path = tempfile.mkstemp(dir=d, prefix=".treehouse-flush-")
+    try:
+        buf = b"x" * 8192
+        t = time.monotonic()
+        for i in range(n):
+            os.pwrite(fd, buf, i * 8192)
+            os.fdatasync(fd)
+        return (time.monotonic() - t) * 1000 / n
+    finally:
+        os.close(fd)
+        os.unlink(path)
+
+
+def check_flush():
+    import time
+    cached = read_json_file(FLUSH_CACHE)
+    if time.time() - cached.get("ts", 0) < 86400 and "ms" in cached:
+        ms = cached["ms"]
+    else:
+        try:
+            ms = flush_ms()
+        except OSError:
+            return []
+        try:
+            os.makedirs(os.path.dirname(FLUSH_CACHE), exist_ok=True)
+            with open(FLUSH_CACHE, "w") as f:
+                json.dump({"ts": int(time.time()), "ms": round(ms, 2)}, f)
+        except OSError:
+            pass
+    return [finding("disk flush time (every database and package save waits for it)", ms < FLUSH_SLOW_MS,
+                    f"{ms:.1f} ms", f"under {FLUSH_SLOW_MS:.0f} ms",
+                    "a healthy SATA SSD flushes in ~2 ms. If it stays slow: trim it (fstrim -v /), check SMART, "
+                    "update the SSD's firmware, or move Docker's data to another disk", "owner")]
+
+
+CHECKS += [check_kvm, check_mitigations, check_nofile, check_agent_env, check_ssh, check_lru_ttl, check_flush]
 
 
 def cmd_apply(a):
     if os.geteuid() != 0:
         sys.exit("sharedbox-tune apply: needs root (install.sh and sharedbox-tune.service run it)")
     steps = (apply_swap, apply_zswap, apply_watchdog,   # swap first: zswap only does anything with swap
-             lambda: apply_earlyoom(install=a.install), apply_kvm, apply_mitigations, apply_nofile)
+             lambda: apply_earlyoom(install=a.install), apply_kvm, apply_kvm_rule, apply_mitigations, apply_nofile,
+             apply_agent_env, apply_ssh, apply_oom_keep, apply_lru_ttl, apply_governor)
     for step in steps:
         try:
             print(step())
