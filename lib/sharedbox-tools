@@ -658,7 +658,8 @@ NODE_MAX = 200 << 20
 
 
 def node_major(cfg):
-    m = (cfg.get("TOOLS_NODE") or "").strip()
+    # machines installed before TOOLS_NODE existed don't have the line: they get the default too
+    m = str(cfg.get("TOOLS_NODE", "24")).strip()
     return m if m.isdigit() and m != "0" else ""
 
 
