@@ -58,3 +58,13 @@ on their own laptop, does ~all of it; the human only clicks a link or types a co
 - Agent rules stay lean (`share/AGENTS.md`, ~1k tokens, loaded every session); details go in
   `share/HELP.md` (`box help <topic>`), read on demand.
 - Before shipping, walk the flow as a non-technical friend and as their agent.
+
+## Install numbers
+
+Installs are counted by downloads of the empty files on the `install-counter` release (`install` once per
+machine on its first successful install, `install-failed` on a failed `--apply`):
+
+    gh api repos/mh-anwar/treehouse/releases/tags/install-counter --jq '.assets[] | "\(.name): \(.download_count)"'
+
+Clones over the last 14 days: `gh api repos/mh-anwar/treehouse/traffic/clones --jq '.count, .uniques'`.
+Failed installs and other agent reports arrive as issues titled `[agent report] ...`.

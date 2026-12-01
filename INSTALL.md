@@ -17,9 +17,10 @@ or a browser click. Keep your messages short and plain.
 - **Don't break a live machine.** Don't restart or edit sshd, tailscaled, networking or the firewall, and
   don't reboot. The installer already promises this; keep the promise in your own commands too.
 - Show the dry run's summary before applying, and wait for the owner's OK.
-- **If treehouse itself fails** (installer error, a `box` command crashing), report it upstream and keep
-  going: `python3 ~/treehouse/lib/sbreport.py "what you ran, what happened" --log <log file>`. It removes
-  personal details and files a GitHub issue, or gives the owner a prefilled link to click.
+- **If treehouse itself fails:** `install.sh` reports its own failures to the treehouse project (a GitHub issue
+  with personal details removed, or a prefilled link it prints). Pass the link it prints on to the owner in one
+  line ("Reported this treehouse bug: <link>"), then keep going. For other treehouse failures (a `box` command
+  crashing), run `python3 ~/treehouse/lib/sbreport.py "what you ran, what happened" --log <log file>` yourself.
 
 ## 0. Where are you?
 Run `hostnamectl; cat /etc/os-release; id; systemctl --version | head -1; python3 --version`.
