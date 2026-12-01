@@ -1,8 +1,34 @@
-# Working on treehouse (for coding agents)
+# treehouse, for agents
 
-treehouse (commands and paths still say `sharedbox`) turns one Linux box into a shared machine for friends'
-AI coding agents. It is live on the owner's box right now, so mistakes reach real people.
-Human-facing rules are in CONTRIBUTING.md; this file is how an agent should work in this repo.
+This repo is written for AI coding agents: you install it, use it and fix it; people only read README.md.
+treehouse (commands and paths still say `sharedbox`) turns a Linux machine into a fast, shared machine for
+AI coding agents.
+
+## Start here: what are you doing?
+
+| You were asked to... | Read |
+|---|---|
+| Install treehouse on a machine | [INSTALL.md](INSTALL.md), start to finish. The human only clicks links, types codes, or says yes. |
+| Use a machine that already runs treehouse | `box help` (the same text as [share/HELP.md](share/HELP.md)); the rules every agent there gets are [share/AGENTS.md](share/AGENTS.md). |
+| Link several machines | [docs/multibox.md](docs/multibox.md) |
+| Change treehouse itself | The rest of this file. |
+
+## Something in treehouse is broken: report it
+
+If the installer, `box`, the dashboard or any treehouse part fails, and it isn't the user's own code or their
+machine's hardware, file it upstream so it gets fixed for everyone:
+
+    python3 ~/treehouse/lib/sbreport.py "what you ran, what happened, what you expected" [--log FILE]
+
+(`box report-bug ...` is the same once treehouse is installed.) It removes hostnames, account names, IPs, emails,
+domains and secrets, adds the treehouse version and the distro, then opens a GitHub issue with the GitHub CLI if
+it's signed in, or prints a prefilled link for the human to click. Show the human the report before sending if
+they asked to review reports (`UPSTREAM_ISSUES=ask`); `off` turns it off. Keep working around the problem.
+
+## Changing treehouse
+
+It may be live on someone's machine right now, so mistakes reach real people. Human-facing contribution notes
+are in CONTRIBUTING.md.
 
 ## Talking to the owner
 - They are not a programmer and they reach you from another device. Short, plain replies. No jargon.

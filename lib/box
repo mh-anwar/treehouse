@@ -3097,6 +3097,17 @@ def cmd_issue(a):
         print("already logged in the last 10 minutes; not repeated.")
 
 
+def cmd_report_bug(a):
+    """A bug in treehouse itself: report it upstream (lib/sbreport.py scrubs and sends it)."""
+    args = [sys.executable, "-I", os.path.join(sb.LIB_DIR, "sbreport.py"), *a.text]
+    for flag, val in (("--log", a.log), ("--title", a.title)):
+        if val:
+            args += [flag, val]
+    args += ["--dry-run"] if a.dry_run else []
+    args += ["--send"] if a.send else []
+    sys.exit(subprocess.run(args).returncode)
+
+
 def cmd_issues(a):
     rows = read_my_issues(time.time() - a.days * 86400)
     if a.json:
@@ -5363,6 +5374,11 @@ def build_parser():
     x = s.add_parser("issue", help="note what about the machine slowed you down, for the owner; on|off for this account")
     x.add_argument("--kind", "-k", default="other", choices=sb.ISSUE_KINDS)
     x.add_argument("text", nargs="+"); x.set_defaults(fn=cmd_issue)
+    x = s.add_parser("report-bug", help="a bug in treehouse itself: report it to the treehouse project (scrubbed)")
+    x.add_argument("text", nargs="+")
+    x.add_argument("--log"); x.add_argument("--title")
+    x.add_argument("--dry-run", action="store_true"); x.add_argument("--send", action="store_true")
+    x.set_defaults(fn=cmd_report_bug)
     x = s.add_parser("issues", help="what this account's agents noted with box issue")
     x.add_argument("--days", type=int, default=14)
     x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_issues)

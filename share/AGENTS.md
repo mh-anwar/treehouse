@@ -50,5 +50,7 @@ You run on **{host}**, a remote Linux machine, as user `{user}`. Topic details: 
 ## Report what slows you down
 When something about **this machine** blocks you or costs you more than ~5 minutes, log one line once and keep going:
 `box issue --kind <slow|broken|missing|limit|confusing|other> "<what> | <workaround> | <cost>"`. Not for bugs in the user's code. No secrets.
+A bug in treehouse itself (installer, `box`, the dashboard, its services): `box report-bug "<what you ran, what
+happened, what you expected>" [--log FILE]` reports it to the treehouse project with personal details removed.
 
 {notices}
