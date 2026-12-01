@@ -5,26 +5,19 @@ Turn a spare Linux computer into a fast machine for AI coding agents that you an
 1. **It makes the machine faster for agents.** It tunes Linux for how coding agents actually work: tests run
    about 25% faster, three agents testing at once each finish sooner with less memory, and a busy machine
    doesn't freeze. Numbers [below](#what-it-tunes).
-2. **You use it from anywhere.** Open your agents in the T3 app or a browser on your laptop or phone, through
-   Tailscale or a public link where only people you invited can sign in.
+2. **You use it from anywhere, and your agents keep working.** Open your agents in the T3 app or a browser on
+   your laptop or phone, through Tailscale or a public link where only people you invited can sign in. They run
+   on the machine, so they don't stop when your laptop sleeps, closes or runs out of battery.
 3. **You can share it with friends.** Each friend gets their own account, the same fair limits as you, their own
    agents (Claude Code, Codex, opencode, Antigravity) and their own T3. No VPN or SSH keys needed on their side.
 
 ## Get started
 
-On the computer you want to turn into a treehouse machine, open Claude Code or Codex and paste this:
+On the machine, open Claude Code or Codex and paste this:
 
 ```text
-Install treehouse on this machine for me. Do every step yourself and keep your messages short and plain.
-
-1. Clone it: git clone https://github.com/mh-anwar/treehouse ~/treehouse
-2. Read ~/treehouse/INSTALL.md and follow it from start to finish. It covers the checks, the few
-   questions to ask me, Tailscale, the dry run (sudo ./install.sh), the install
-   (sudo ./install.sh --apply --admins <my account>), the public link, `box tune`, and the first invite.
-3. Show me what the dry run will do and wait for my OK before installing.
-4. I should only have to click a link, type a code, or approve something. Never ask me for a password or
-   token in chat; if sudo needs my password, give me one short line to type.
-5. When it's done, give me my dashboard link and a message I can send to my first friend.
+Set up treehouse on this machine for me: https://github.com/mh-anwar/treehouse
+Clone it to ~/treehouse and follow its AGENTS.md. I should only have to click a link, type a code, or say yes.
 ```
 
 Your agent asks you a few questions (which accounts are yours, an email for alerts, how friends connect), sends
@@ -50,8 +43,6 @@ restarts the machine. `./uninstall.sh` reverses it.
 
 ## What it tunes
 
-Measured on a fleet of four Intel Haswell machines, November 2026.
-
 | Change | Result |
 |---|---|
 | Node 24 instead of the distro's Node 22 | Tests 25% faster, type checks 17%, installs 25%. Node starts 3x and npm 5x faster. |
@@ -68,12 +59,7 @@ Measured on a fleet of four Intel Haswell machines, November 2026.
 
 ## Requirements
 
-- Linux with systemd, cgroup v2 and Python 3.12 or newer. Tested on Ubuntu 24.04; Debian and Arch are
-  supported but newer, so please [open an issue](../../issues) with anything that breaks.
-- An account with sudo on that machine, for the install.
-- Tailscale on the machine. Friends don't need it if you use the public link.
-- For the public link: a domain on Cloudflare (the free plan works). Friends sign in with an email code, only
-  emails you invited get through, and nothing on the machine listens on the internet.
+A machine with Linux on it. Give treehouse to your agent (above) and it sets up the rest.
 
 ## More
 
