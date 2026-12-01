@@ -1025,7 +1025,9 @@ def sudo_mode():
         groups = {grp.getgrgid(g).gr_name for g in os.getgroups()}
     except (KeyError, OSError):
         groups = set()
-    if not groups & {"sudo", "wheel", "admin"} or not shutil.which("sudo"):
+    # a sudoers.d grant (e.g. the owner's account) isn't a group: admins and the owner always ask sudo itself
+    trusted = ME.pw_name in sb.admin_users(CFG) or ME.pw_name == (getattr(sb.owner_account(CFG), "pw_name", ""))
+    if not (groups & {"sudo", "wheel", "admin"} or trusted) or not shutil.which("sudo"):
         return "no"
     try:
         r = subprocess.run(["sudo", "-n", "true"], capture_output=True, timeout=10, stdin=subprocess.DEVNULL)

@@ -847,7 +847,8 @@ def apply_kvm():
 # CPU side-channel mitigations (Spectre/Meltdown/MDS...): on CPUs before ~2019 (Intel Haswell..Coffee Lake) the
 # kernel's software workarounds cost ~5-15% on syscall- and file-heavy work, which is what agents do all day (git,
 # npm, tsc, test runners). Treehouse accounts are trusted friends on hardware the owner controls, so the default
-# trades cross-account side-channel protection for that speed. TUNE_CPU_MITIGATIONS=on keeps the kernel default.
+# trades cross-account side-channel protection for that speed. Default on (kernel's protections kept): a machine
+# shared only with trusted people sets TUNE_CPU_MITIGATIONS=off, and `box tune` + install.sh tell the owner so.
 # Kernel command line only: it takes effect at the next restart (treehouse never restarts a machine for it).
 GRUB_DROPIN = "/etc/default/grub.d/99-treehouse-no-mitigations.cfg"
 GRUB_BODY = (f"{MANAGED}: CPU side-channel mitigations off for speed (TUNE_CPU_MITIGATIONS in "
@@ -856,13 +857,28 @@ GRUB_BODY = (f"{MANAGED}: CPU side-channel mitigations off for speed (TUNE_CPU_M
 
 
 def mitigations_wanted_off():
-    return tune_setting("TUNE_CPU_MITIGATIONS", "off") in ("off", "0", "no")
+    return tune_setting("TUNE_CPU_MITIGATIONS", "on") in ("off", "0", "no")
+
+
+def cpu_mitigated():
+    """True when the kernel runs costly software workarounds on this CPU (older Intel: PTI, MDS buffer clears)."""
+    return any(read(f"/sys/devices/system/cpu/vulnerabilities/{v}").startswith("Mitigation")
+               for v in ("meltdown", "mds", "mmio_stale_data", "retbleed"))
+
+
+MITIGATIONS_TIP = ("on a machine shared only with people you trust, turning them off makes git, npm and test runs "
+                   "~5-15% faster on this CPU (TUNE_CPU_MITIGATIONS=off in /etc/sharedbox/sharedbox.conf, then "
+                   "`sudo sharedbox-tune apply`; takes effect at the next restart). Off means accounts here could "
+                   "in principle read each other's memory through CPU side channels")
 
 
 def check_mitigations():
     booted = "mitigations=off" in read("/proc/cmdline").split()
     if not mitigations_wanted_off():
-        return [finding("CPU side-channel mitigations", True, "on (TUNE_CPU_MITIGATIONS=on)", "on", "", "treehouse")]
+        if cpu_mitigated() and not booted:
+            return [finding("CPU side-channel protections (speed option)", False, "on", "your call",
+                            MITIGATIONS_TIP, "owner")]
+        return []
     if booted:
         return [finding("CPU side-channel mitigations off (speed)", True, "off", "off", "", "treehouse")]
     if os.path.exists(GRUB_DROPIN):
@@ -1066,7 +1082,32 @@ def apply_oom_keep():
     return "ssh/tailscale kept alive under memory pressure" + (" (from their next start)" if changed else "")
 
 
-CHECKS += [check_kvm, check_mitigations, check_nofile, check_agent_env, check_ssh]
+# MGLRU thrashing guard: when RAM is full, keep pages used in the last second resident and let the OOM killer act
+# instead of the whole machine crawling for minutes (kernel docs, admin-guide/mm/multigen_lru). Runtime only: set at
+# every boot by sharedbox-tune.service.
+LRU_TTL = "/sys/kernel/mm/lru_gen/min_ttl_ms"
+LRU_TTL_MS = 1000
+
+
+def apply_lru_ttl():
+    if not os.path.exists(LRU_TTL):
+        return "thrashing guard: no MGLRU in this kernel, skipped"
+    if read(LRU_TTL) != str(LRU_TTL_MS):
+        with open(LRU_TTL, "w") as f:
+            f.write(str(LRU_TTL_MS))
+    return f"thrashing guard: MGLRU min_ttl_ms={read(LRU_TTL)}"
+
+
+def check_lru_ttl():
+    if not os.path.exists(LRU_TTL):
+        return []
+    now = read(LRU_TTL)
+    return [finding("thrashing guard (MGLRU min_ttl_ms)", now == str(LRU_TTL_MS), now, str(LRU_TTL_MS),
+                    "when RAM fills, the machine stops a big job within seconds instead of crawling for minutes",
+                    "treehouse")]
+
+
+CHECKS += [check_kvm, check_mitigations, check_nofile, check_agent_env, check_ssh, check_lru_ttl]
 
 
 def cmd_apply(a):
@@ -1074,7 +1115,7 @@ def cmd_apply(a):
         sys.exit("sharedbox-tune apply: needs root (install.sh and sharedbox-tune.service run it)")
     steps = (apply_swap, apply_zswap, apply_watchdog,   # swap first: zswap only does anything with swap
              lambda: apply_earlyoom(install=a.install), apply_kvm, apply_kvm_rule, apply_mitigations, apply_nofile,
-             apply_agent_env, apply_ssh, apply_oom_keep)
+             apply_agent_env, apply_ssh, apply_oom_keep, apply_lru_ttl)
     for step in steps:
         try:
             print(step())

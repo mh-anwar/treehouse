@@ -145,6 +145,9 @@ class SpeedSettings(unittest.TestCase):
         real_isdir = tune.os.path.isdir
         tune.os.path.isdir = lambda p: True if p == "/etc/default/grub.d" else real_isdir(p)
         try:
+            self.assertIn("on (", tune.apply_mitigations())   # default: the kernel's protections stay on
+            self.assertFalse(os.path.exists(tune.GRUB_DROPIN))
+            self.setting["TUNE_CPU_MITIGATIONS"] = "off"
             self.assertIn("next restart", tune.apply_mitigations())
             body = open(tune.GRUB_DROPIN).read()
             self.assertTrue(body.startswith(tune.MANAGED))

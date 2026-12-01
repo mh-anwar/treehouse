@@ -499,4 +499,8 @@ if [[ $PUBLIC_MODE != cloudflare || -z $PUBLIC_URL ]]; then
 elif [[ $APPLY == 1 ]]; then
     say "public invites: box invite --email friend@example.com (check: sudo sharedbox-admin cloudflare status)"
 fi
+if [[ $(conf_get TUNE_CPU_MITIGATIONS) != off ]] && grep -qs '^Mitigation' /sys/devices/system/cpu/vulnerabilities/{meltdown,mds,mmio_stale_data,retbleed}; then
+    say "speed option: this CPU pays ~5-15% on git, npm and test runs for its side-channel protections. On a machine"
+    say "  shared only with people you trust, set TUNE_CPU_MITIGATIONS=off in ${ETC}/sharedbox.conf and re-run (applies at the next restart)."
+fi
 [[ $APPLY == 1 ]] || say "dry run only. Re-run with --apply to install."
