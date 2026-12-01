@@ -43,6 +43,45 @@ do_() {
 # ---------- preflight (read-only) ----------
 say "preflight"
 [[ $EUID == 0 ]] || { echo "run with sudo" >&2; exit 1; }
+
+# ---------- if the install fails: report it upstream ----------
+# Everything below is logged. On a failure, lib/sbreport.py files a GitHub issue on the treehouse repo (as the
+# person who ran sudo, with their GitHub CLI; or prints a prefilled link), scrubbed of hostnames, accounts, IPs,
+# emails, domains and secrets. UPSTREAM_ISSUES=off in sharedbox.conf (or SHAREDBOX_NO_REPORT=1) turns it off.
+UPSTREAM_REPO=mh-anwar/treehouse
+INSTALL_LOG=$(mktemp /tmp/treehouse-install.XXXXXX.log)
+chmod 644 "$INSTALL_LOG"
+exec > >(tee -a "$INSTALL_LOG") 2>&1
+on_exit() {
+    local rc=$?
+    [[ $rc == 0 || -n ${SHAREDBOX_NO_REPORT:-} ]] && { rm -f "$INSTALL_LOG"; return; }
+    [[ $APPLY == 1 ]] && count_install install-failed
+    local mode="--apply"; [[ $APPLY == 1 ]] || mode="(dry run)"
+    local who=${SUDO_USER:-root} line=${FAILED_LINE:-?}
+    local desc="install.sh $mode failed with exit code $rc near line $line: $(tail -n 3 "$INSTALL_LOG" | tr '\n' ' ')"
+    echo
+    say "the install failed; reporting it to the treehouse project (personal details removed):"
+    if [[ $who != root ]]; then
+        runuser -u "$who" -- env HOME="$(getent passwd "$who" | cut -d: -f6)" SHAREDBOX_CONF="$ETC/sharedbox.conf" \
+            python3 -I "$SRC/lib/sbreport.py" \
+            "$desc" --log "$INSTALL_LOG" --title "install.sh failed: exit $rc near line $line" || true
+    else
+        SHAREDBOX_CONF="$ETC/sharedbox.conf" python3 -I "$SRC/lib/sbreport.py" "$desc" --log "$INSTALL_LOG" \
+            --title "install.sh failed: exit $rc near line $line" || true
+    fi
+    say "full log: $INSTALL_LOG"
+}
+trap 'FAILED_LINE=$LINENO' ERR
+trap on_exit EXIT
+
+# How many machines run treehouse: a plain download of an empty file from the repo's "install-counter"
+# release (GitHub counts downloads per file; nothing else is sent). Once per machine on the first successful
+# install ("install"), and on a failed --apply ("install-failed"). Updates don't count.
+count_install() {
+    command -v curl >/dev/null || return 0
+    curl -fsSL --max-time 5 -o /dev/null \
+        "https://github.com/$UPSTREAM_REPO/releases/download/install-counter/$1" 2>/dev/null || true
+}
 command -v systemctl >/dev/null || { echo "systemd required" >&2; exit 1; }
 python3 -c 'import sys; sys.exit(sys.version_info < (3, 12))' \
     || { echo "python >= 3.12 required" >&2; exit 1; }
@@ -502,5 +541,8 @@ fi
 if [[ $(conf_get TUNE_CPU_MITIGATIONS) != off ]] && grep -qs '^Mitigation' /sys/devices/system/cpu/vulnerabilities/{meltdown,mds,mmio_stale_data,retbleed}; then
     say "speed option: this CPU pays ~5-15% on git, npm and test runs for its side-channel protections. On a machine"
     say "  shared only with people you trust, set TUNE_CPU_MITIGATIONS=off in ${ETC}/sharedbox.conf and re-run (applies at the next restart)."
+fi
+if [[ $APPLY == 1 && ! -e $STATE/install-counted ]]; then
+    count_install install && touch "$STATE/install-counted"
 fi
 [[ $APPLY == 1 ]] || say "dry run only. Re-run with --apply to install."

@@ -71,6 +71,12 @@ A machine with Linux on it. Give treehouse to your agent (above) and it sets up 
 - [CONTRIBUTING.md](CONTRIBUTING.md): plain Python and bash, nothing to build. Commands and paths still use the
   project's old name, `sharedbox`.
 
+## What it sends
+
+On the first install, the installer downloads one empty file from this repo, so the project can count installs.
+If treehouse fails, your agent reports the bug here as a GitHub issue, with names, addresses and secrets removed
+(`UPSTREAM_ISSUES=off` in the settings turns that off). Nothing else leaves your machine.
+
 ## License
 
 [MIT](LICENSE)
