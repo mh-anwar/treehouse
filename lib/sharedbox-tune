@@ -174,15 +174,49 @@ def check_services():
     return out
 
 
+def governor_wanted():
+    """TUNE_CPU_GOVERNOR: performance (default: CPUs answer at full clock, no ramp-up on each short agent command;
+    measured up to ~10% on 30 ms commands, a few watts more at idle on a desktop CPU), or a governor name, or off."""
+    return tune_setting("TUNE_CPU_GOVERNOR", "performance")
+
+
+def cpu_governors():
+    return sorted(glob.glob("/sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_governor"))
+
+
 def check_cpu():
     gov = read("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
     epp = read("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")
     if not gov:
         return []
-    slow = gov == "powersave" and epp in ("power", "balance_power")
-    return [finding("CPU power mode", not slow, gov + (f" / {epp}" if epp else ""),
-                    "schedutil, or powersave with balance_performance",
-                    "a battery-saving mode makes every build and agent turn slower", "owner")]
+    want = governor_wanted()
+    avail = read("/sys/devices/system/cpu/cpu0/cpufreq/scaling_available_governors").split()
+    if want in ("0", "no", "off") or want not in avail:
+        slow = gov == "powersave" and epp in ("power", "balance_power")
+        return [finding("CPU power mode", not slow, gov + (f" / {epp}" if epp else ""),
+                        "schedutil, or powersave with balance_performance",
+                        "a battery-saving mode makes every build and agent turn slower", "owner")]
+    return [finding("CPU power mode", gov == want, gov, want,
+                    "short agent commands (node, git, npm) run at full clock instead of waiting for the CPU to "
+                    "ramp up; up to ~10% on 30 ms commands", "treehouse")]
+
+
+def apply_governor():
+    want = governor_wanted()
+    if want in ("0", "no", "off"):
+        return "CPU power mode: left alone (TUNE_CPU_GOVERNOR=off)"
+    files = cpu_governors()
+    if not files:
+        return "CPU power mode: no cpufreq here (VM or container), skipped"
+    if want not in read(files[0].replace("scaling_governor", "scaling_available_governors")).split():
+        return f"CPU power mode: {want} not offered by this CPU driver, left alone"
+    n = 0
+    for f in files:
+        if read(f) != want:
+            with open(f, "w") as fh:
+                fh.write(want)
+            n += 1
+    return f"CPU power mode: {want}" + (f" (set on {n} CPUs)" if n else "")
 
 
 def check_network():
@@ -1107,7 +1141,52 @@ def check_lru_ttl():
                     "treehouse")]
 
 
-CHECKS += [check_kvm, check_mitigations, check_nofile, check_agent_env, check_ssh, check_lru_ttl]
+# Disk flush latency: every fsync (Postgres, sqlite in T3, git hooks, package managers, dpkg) waits for it. The
+# same SATA SSD model measured 1.7-2.3 ms on two machines and 6.3 ms on a third. A short probe, at most once a day.
+FLUSH_CACHE = os.path.expanduser("~/.cache/treehouse/flush.json")
+FLUSH_SLOW_MS = 4.0
+
+
+def flush_ms(n=40):
+    import tempfile
+    import time
+    d = "/var/tmp" if os.access("/var/tmp", os.W_OK) else tempfile.gettempdir()
+    fd, path = tempfile.mkstemp(dir=d, prefix=".treehouse-flush-")
+    try:
+        buf = b"x" * 8192
+        t = time.monotonic()
+        for i in range(n):
+            os.pwrite(fd, buf, i * 8192)
+            os.fdatasync(fd)
+        return (time.monotonic() - t) * 1000 / n
+    finally:
+        os.close(fd)
+        os.unlink(path)
+
+
+def check_flush():
+    import time
+    cached = read_json_file(FLUSH_CACHE)
+    if time.time() - cached.get("ts", 0) < 86400 and "ms" in cached:
+        ms = cached["ms"]
+    else:
+        try:
+            ms = flush_ms()
+        except OSError:
+            return []
+        try:
+            os.makedirs(os.path.dirname(FLUSH_CACHE), exist_ok=True)
+            with open(FLUSH_CACHE, "w") as f:
+                json.dump({"ts": int(time.time()), "ms": round(ms, 2)}, f)
+        except OSError:
+            pass
+    return [finding("disk flush time (every database and package save waits for it)", ms < FLUSH_SLOW_MS,
+                    f"{ms:.1f} ms", f"under {FLUSH_SLOW_MS:.0f} ms",
+                    "a healthy SATA SSD flushes in ~2 ms. If it stays slow: trim it (fstrim -v /), check SMART, "
+                    "update the SSD's firmware, or move Docker's data to another disk", "owner")]
+
+
+CHECKS += [check_kvm, check_mitigations, check_nofile, check_agent_env, check_ssh, check_lru_ttl, check_flush]
 
 
 def cmd_apply(a):
@@ -1115,7 +1194,7 @@ def cmd_apply(a):
         sys.exit("sharedbox-tune apply: needs root (install.sh and sharedbox-tune.service run it)")
     steps = (apply_swap, apply_zswap, apply_watchdog,   # swap first: zswap only does anything with swap
              lambda: apply_earlyoom(install=a.install), apply_kvm, apply_kvm_rule, apply_mitigations, apply_nofile,
-             apply_agent_env, apply_ssh, apply_oom_keep, apply_lru_ttl)
+             apply_agent_env, apply_ssh, apply_oom_keep, apply_lru_ttl, apply_governor)
     for step in steps:
         try:
             print(step())

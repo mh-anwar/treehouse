@@ -7,7 +7,7 @@ Areas: network exposure, sshd, privileged groups/sudo, home isolation, SSH key a
 changes, setuid inventory, world-writable system paths, package integrity (dpkg --verify / pacman -Qkk),
 live compromise indicators (processes from /tmp or memfd, reverse shells, miners), kernel
 hardening, pending (security) updates and reboot-required.
-Distro differences (Debian/Ubuntu vs Arch/Omarchy) live in sbdistro.
+Distro differences (Debian/Ubuntu vs Arch) live in sbdistro.
 """
 
 import glob
@@ -90,7 +90,7 @@ class Audit:
     # ------------------------------------------------------------------ network
     def firewall_active(self):
         """Name of the active host firewall, or None. Works without any of these installed:
-        ufw (Ubuntu, Omarchy), nftables, iptables (nft or legacy backend), firewalld."""
+        ufw (Ubuntu, some Arch setups), nftables, iptables (nft or legacy backend), firewalld."""
         rc, out = run(["ufw", "status"])
         if rc == 0 and out.startswith("Status: active"):
             return "ufw"

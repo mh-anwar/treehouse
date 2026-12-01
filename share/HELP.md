@@ -270,8 +270,8 @@ Typical waste:
   started and forgot.
 - Waiting on the disk: every save that must reach the disk (database commits, `git commit`, package installs) waits
   for it, and some machines have slow disks (measure: a few ms per sync is slow). For throwaway local test databases
-  the wait isn't needed: Postgres `ALTER SYSTEM SET synchronous_commit = off;` then `SELECT pg_reload_conf();` (a
-  crash loses the last second of writes, never corrupts). Only on databases the user treats as scratch; ask first
+  the wait isn't needed: Postgres `ALTER SYSTEM SET synchronous_commit = off;` then `SELECT pg_reload_conf();` (~15x
+  more commits per second, measured; a crash loses the last second of writes, never corrupts). Only on databases the user treats as scratch; ask first
   otherwise.
 - Agent helpers (MCP servers) start with every agent session, one copy per session: launched as `npx -y PKG@latest`
   or `uvx PKG@latest` they ask the registry for a new version each time (~0.5-1.5 s, measured). Pin a version, and

@@ -439,7 +439,7 @@ UPGRADE_TIME=$(conf_get APT_UPGRADE_TIME); UPGRADE_TIME=${UPGRADE_TIME:-03:00}
 if [[ $DISTRO_FAMILY == arch ]]; then
     say "updates: Arch has NO automatic security updates, and sharedbox doesn't add any (unattended"
     say "  full upgrades can break Arch). Update by hand regularly: read archlinux.org/news, then"
-    say "  $(command -v omarchy-update >/dev/null && echo 'omarchy-update (as yourself)' || echo 'sudo pacman -Syu'), and reboot after kernel updates."
+    say "  sudo pacman -Syu, and reboot after kernel updates."
     say "  The weekly health email lists pending updates and says when a reboot is needed."
     command -v checkupdates >/dev/null \
         || warn "checkupdates not found, so the report can't count pending updates: pacman -S --needed pacman-contrib"
