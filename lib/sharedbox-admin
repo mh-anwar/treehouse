@@ -224,6 +224,7 @@ def create_user(cfg, name, key, login=None, ts_id=None, node=None, email=None):
     # start their T3 Code now (first start downloads it), so the join page's button is quick
     run(["systemctl", "start", f"user@{uid}.service"], check=False)
     box_portal(pw, ["t3-start"])
+    t3_https()
     sb.log_event("user_created", name, login=login, ports=f"{lo}-{hi}")
     return rec, None
 
@@ -960,6 +961,16 @@ def box_portal(pw, args, input_text=None):
     return {"ok": False, "error": "internal error; ask the owner"}
 
 
+def t3_https():
+    """Make sure every T3 here is served over https on the Tailscale name (sharedbox-janitor t3-https). Cheap when
+    nothing is missing; never fails the caller."""
+    try:
+        subprocess.run(["/usr/local/sbin/sharedbox-janitor", "t3-https"], capture_output=True, timeout=120,
+                       stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
 def owner_t3_user(cfg):
     return sb.owner_account(cfg)
 
@@ -1228,6 +1239,8 @@ def handle_portal(cfg, rid, req):
         return handle_team(name, pw, req)
     if action == "status":
         return box_portal(pw, ["status"])
+    if action in ("t3", "t3app", "t3app-all"):
+        t3_https()  # pairing links use the https address once it is served
     if action == "t3":
         return box_portal(pw, ["t3-pair"])
     if action == "t3app":  # the same pairing, labelled for the T3 app on their laptop (the dashboard's setup prompt)

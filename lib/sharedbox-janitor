@@ -207,7 +207,9 @@ def t3_https_pass(cfg, users):
     from Tailscale): https://<machine>.<tailnet>.ts.net:<sb.t3_https_port(port)> proxies to the T3 port (the socket
     that wakes T3). The T3 app's Remote link and T3's links between machines need https or a *.ts.net name; the
     pairing links `box t3` hands out use this address once it answers. Needs HTTPS enabled for the tailnet; does
-    nothing without it. Only adds or repairs this machine's T3 entries; never touches anything else served."""
+    nothing without it. Only adds or repairs this machine's T3 entries; never touches anything else served.
+    Event-driven, not on the tick: Tailscale keeps the config across restarts, so it only needs to run when
+    something changes (`sharedbox-janitor t3-https`: install/update, a new account, a pairing request)."""
     st = sb.tailscale_status()
     name, ip = sb.ts_https_name(st), sb.tailscale_ip4()
     serve = sb.tailscale_serve_status()
@@ -377,10 +379,6 @@ def cmd_tick(cfg, a):
             t3_pass(cfg, users)
         except Exception as e:  # noqa: BLE001 - the rest of the tick must still run
             print(f"t3: {e!r}", file=sys.stderr)
-        try:
-            t3_https_pass(cfg, users)
-        except Exception as e:  # noqa: BLE001 - the rest of the tick must still run
-            print(f"t3 https: {e!r}", file=sys.stderr)
     if not a.dry_run:
         refresh_presence(cfg, users)
         refresh_rules(cfg, users, state)
@@ -767,6 +765,8 @@ def main():
     x = s.add_parser("weekly"); x.add_argument("--dry-run", action="store_true"); x.add_argument("--force", action="store_true")
     x.add_argument("--user"); x.set_defaults(fn=cmd_weekly)
     x = s.add_parser("reboot"); x.add_argument("--dry-run", action="store_true"); x.set_defaults(fn=cmd_reboot)
+    # T3 over https (t3_https_pass): run at each install/update, when an account is created, and before a pairing link
+    s.add_parser("t3-https").set_defaults(fn=lambda cfg, a: t3_https_pass(cfg, sb.friend_users()))
     a = p.parse_args()
     a.fn(cfg, a)
 
