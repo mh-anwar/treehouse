@@ -202,6 +202,41 @@ def t3_pass(cfg, users):
     sb.write_json(sb.T3_STATE, {"ts": int(time.time()), "target": target, "channel": sb.t3_channel(cfg),
                                 "accounts": out}, mode=0o644)
 
+def t3_https_pass(cfg, users):
+    """Serve every account's T3 over https on this machine's Tailscale name (`tailscale serve`, a real certificate
+    from Tailscale): https://<machine>.<tailnet>.ts.net:<sb.t3_https_port(port)> proxies to the T3 port (the socket
+    that wakes T3). The T3 app's Remote link and T3's links between machines need https or a *.ts.net name; the
+    pairing links `box t3` hands out use this address once it answers. Needs HTTPS enabled for the tailnet; does
+    nothing without it. Only adds or repairs this machine's T3 entries; never touches anything else served."""
+    st = sb.tailscale_status()
+    name, ip = sb.ts_https_name(st), sb.tailscale_ip4()
+    serve = sb.tailscale_serve_status()
+    if not name or not ip or serve is None:
+        return
+    web = serve.get("Web") or {}
+    for acct, pw in sorted(t3_accounts(cfg, users).items()):
+        own = sb.owner_account(cfg)
+        if own and own.pw_uid == pw.pw_uid:
+            port = sb.cfg_int(cfg, "OWNER_T3_PORT") if str(cfg.get("OWNER_T3_PORT") or "").strip().isdigit() else 3773
+        else:
+            port = sb.port_range(cfg, pw.pw_uid)[0]
+        hp, want = sb.t3_https_port(port), f"http://{ip}:{port}"
+        if hp > 65535:
+            continue
+        cur = (((web.get(f"{name}:{hp}") or {}).get("Handlers") or {}).get("/") or {}).get("Proxy")
+        if cur == want:
+            continue
+        if cur is None and str(hp) in (serve.get("TCP") or {}):
+            continue  # that port is already served for something else
+        r = subprocess.run(["tailscale", "serve", "--bg", f"--https={hp}", want], capture_output=True, text=True,
+                           timeout=60, stdin=subprocess.DEVNULL)
+        if r.returncode == 0:
+            sb.log_event("t3_https", acct, url=f"https://{name}:{hp}/")
+            print(f"{acct}: T3 over https at https://{name}:{hp}/")
+        else:
+            print(f"{acct}: tailscale serve failed: {(r.stderr or r.stdout).strip()[-300:]!r}", file=sys.stderr)
+
+
 def heal_provision():
     """If the request handler's path unit ever ends up failed (it once hit systemd's start limit under a burst of
     retries), nothing on the machine answers joins, logins or `box shared` until root resets it: do that here."""
@@ -342,6 +377,10 @@ def cmd_tick(cfg, a):
             t3_pass(cfg, users)
         except Exception as e:  # noqa: BLE001 - the rest of the tick must still run
             print(f"t3: {e!r}", file=sys.stderr)
+        try:
+            t3_https_pass(cfg, users)
+        except Exception as e:  # noqa: BLE001 - the rest of the tick must still run
+            print(f"t3 https: {e!r}", file=sys.stderr)
     if not a.dry_run:
         refresh_presence(cfg, users)
         refresh_rules(cfg, users, state)

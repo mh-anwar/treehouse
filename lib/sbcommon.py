@@ -1096,6 +1096,42 @@ def tailscale_status():
     return d if isinstance(d, dict) else None
 
 
+def t3_https_port(port):
+    """The https port Tailscale serves an account's T3 on (`tailscale serve`, janitor tick): the owner's 3773 ->
+    13773, a friend's 20000+ block -> 40000+ (clear of every friend block). The T3 app and T3's links between
+    machines refuse plain http to a bare 100.x address, and a browser on an https page can't fetch http at all."""
+    return port + 10000 if port < 10000 else port + 20000
+
+
+def ts_https_name(status=None):
+    """This machine's MagicDNS name when the tailnet can issue it an https certificate (HTTPS on in the admin
+    console), else "". `status` is `tailscale status --json` (read when omitted)."""
+    st = status if status is not None else tailscale_status()
+    name = str(((st or {}).get("Self") or {}).get("DNSName") or "").rstrip(".")
+    return name if name and name in ((st or {}).get("CertDomains") or ()) else ""
+
+
+def tailscale_serve_status():
+    """`tailscale serve status --json` as a dict ({} when nothing is served, None when it can't be read)."""
+    try:
+        r = subprocess.run(["tailscale", "serve", "status", "--json"], capture_output=True, text=True, timeout=10)
+        d = json.loads(r.stdout or "{}") if r.returncode == 0 else None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+    return d if isinstance(d, dict) else None
+
+
+def t3_https_origin(port, status=None, serve=None):
+    """https://<name>.ts.net:<https port> when Tailscale serves this T3 port over https now, else ""."""
+    name = ts_https_name(status)
+    serve = serve if serve is not None else tailscale_serve_status()
+    if not name or not serve:
+        return ""
+    hp = t3_https_port(port)
+    h = (((serve.get("Web") or {}).get(f"{name}:{hp}") or {}).get("Handlers") or {}).get("/") or {}
+    return f"https://{name}:{hp}" if str(h.get("Proxy") or "").endswith(f":{port}") else ""
+
+
 def tailscale_whois(ip):
     """Return {'login','id','node'} for a tailnet peer IP, or None."""
     try:
