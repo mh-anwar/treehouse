@@ -207,6 +207,10 @@ account. SSH goes through the public site (Cloudflare), so the laptop needs no T
   fix for what didn't). `box t3 app-link --prompt` (or "only this machine" on Home) is the same for this machine
   alone; `--all --json` lists the links and each machine's problem. Always works without either: T3 in the browser
   (Home, Open T3).
+- Pairing links use the machine's https Tailscale address (`https://<machine>.<tailnet>.ts.net:13773` for the
+  owner, the T3 port + 20000 for a friend) when the tailnet has HTTPS on: the T3 app and T3's links between machines
+  refuse plain http to a `100.x` address. Give the human the WHOLE link to paste into Host (it fills the code too),
+  never the `t3code://` one there.
 - From nothing: their laptop's agent can start from the SSH prompt above ("Copy terminal prompt" under Terminal
   access on the dashboard, or /_box/connect.md). Its last step runs `ssh treehouse box t3 app-link --all --prompt` and follows it, so one paste
   ends with the T3 app connected to all their machines.

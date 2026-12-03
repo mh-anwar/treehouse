@@ -1594,9 +1594,17 @@ def t3_live_env(host, env):
 
 
 def public_t3_url(url, host, port):
-    """`t3 pair` prints T3's own port; people connect to the public one."""
+    """`t3 pair` prints T3's own port; people connect to the public one: its https address on the machine's
+    Tailscale name when the janitor serves it (sb.t3_https_origin: the T3 app and T3's links between machines refuse
+    plain http to a bare 100.x address), else http on the Tailscale IP."""
     u = urllib.parse.urlsplit(url)
-    return urllib.parse.urlunsplit(u._replace(netloc=f"{host}:{port}")) if u.netloc else url
+    if not u.netloc:
+        return url
+    https = sb.t3_https_origin(port)
+    if https:
+        h = urllib.parse.urlsplit(https)
+        return urllib.parse.urlunsplit(u._replace(scheme=h.scheme, netloc=h.netloc))
+    return urllib.parse.urlunsplit(u._replace(netloc=f"{host}:{port}"))
 
 
 T3_SKEW = "ServerOwnsDatabaseError"  # `t3 pair` from a newer T3 than the server that's still running
@@ -1786,11 +1794,12 @@ def cmd_t3(a):
         print(f"""
 The T3 Code app pairing link (works once, for 30 minutes). Give it to the human to open ON THE LAPTOP
 that has the T3 Code app (https://t3.codes) and Tailscale; the app asks "Add the backend at
-http://{host}:{port}?" and they click Confirm:
+{sbconnect.app_origin(url)}?" and they click Confirm:
 
   {link}
 
-If it doesn't open the app: in the T3 app, Settings, Environments, Add environment, pick Remote link, paste this into Host:
+If it doesn't open the app: in the T3 app, Settings, Environments, Add environment, pick Remote link, paste this
+whole link into Host (it fills in the pairing code too):
 
   {url}
 
@@ -4571,8 +4580,8 @@ def fed_link_peer(peer, ip, home, notes):
                           f"git config --global user.email >/dev/null || git config --global user.email {q(email)}",
                     timeout=30)
     # T3: link the other box's T3 into this one (each box does this, so the link goes both ways)
-    if shutil.which("t3") and is_friend():
-        lo = ports()[0]
+    if shutil.which("t3") and t3_ports():  # friends, and the owner once their T3 runs under `box t3`
+        lo = t3_ports()[0]
         url = f"http://{ts_dns_name(ip) or ip}:{lo}"
         try:
             envs = json.loads(subprocess.run(["t3", "environment", "list", "--json"], env=user_env(),

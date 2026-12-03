@@ -528,6 +528,8 @@ if [[ $APPLY == 1 ]]; then
     fi
     # push the new agent rules into every account now, not at the next 6-hourly janitor run
     systemctl start --no-block sharedbox-janitor.service || true
+    # serve every T3 over https on the Tailscale name (pairing and machine-to-machine links need it)
+    sharedbox-janitor t3-https || true
     say "refreshing every user's agent rules (janitor run started)"
     say "next: share this machine with friends in the Tailscale admin console, then send them the text from:"
     say "  sudo sharedbox-admin invite"

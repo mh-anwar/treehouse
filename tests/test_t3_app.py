@@ -9,6 +9,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+import unittest.mock
 import urllib.parse
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -30,6 +31,16 @@ def tearDownModule():
 
 
 class T3Urls(unittest.TestCase):
+    def setUp(self):  # no Tailscale https here unless a test says so
+        patcher = unittest.mock.patch.object(box.sb, "t3_https_origin", return_value="")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_https_origin_when_served(self):
+        with unittest.mock.patch.object(box.sb, "t3_https_origin", return_value="https://m.tn.ts.net:13773"):
+            self.assertEqual(box.public_t3_url("http://100.64.0.5:3774/pair#token=abc", "100.64.0.5", 3773),
+                             "https://m.tn.ts.net:13773/pair#token=abc")
+
     def test_public_port_rewrite(self):
         # `t3 pair` prints T3's own (inner) port; people connect to the block's first port on the Tailscale IP
         got = box.public_t3_url("http://100.64.0.5:31009/pair#token=abc", "100.64.0.5", 31000)
@@ -205,3 +216,24 @@ class PairVersionSkew(unittest.TestCase):
     def test_other_failures_untouched(self):
         (url, why), restarts = self.run_pair([(None, "something else")], busy=False)
         self.assertEqual((url, why, restarts), (None, "", 0))
+
+
+class T3Https(unittest.TestCase):
+    ST = {"Self": {"DNSName": "m.tn.ts.net."}, "CertDomains": ["m.tn.ts.net"]}
+
+    def test_ports_clear_of_friend_blocks(self):
+        self.assertEqual(box.sb.t3_https_port(3773), 13773)
+        self.assertEqual(box.sb.t3_https_port(20000), 40000)
+        self.assertEqual(box.sb.t3_https_port(29900), 49900)
+
+    def test_name_needs_https_on_the_tailnet(self):
+        self.assertEqual(box.sb.ts_https_name(self.ST), "m.tn.ts.net")
+        self.assertEqual(box.sb.ts_https_name({"Self": {"DNSName": "m.tn.ts.net."}}), "")
+        self.assertEqual(box.sb.ts_https_name({}), "")
+
+    def test_origin_only_when_served_to_that_port(self):
+        serve = {"Web": {"m.tn.ts.net:13773": {"Handlers": {"/": {"Proxy": "http://100.64.0.5:3773"}}}}}
+        self.assertEqual(box.sb.t3_https_origin(3773, self.ST, serve), "https://m.tn.ts.net:13773")
+        self.assertEqual(box.sb.t3_https_origin(20000, self.ST, serve), "")
+        self.assertEqual(box.sb.t3_https_origin(3773, {}, serve), "")
+        self.assertEqual(box.sb.t3_https_origin(3773, self.ST, {}), "")
