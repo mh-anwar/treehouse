@@ -357,7 +357,7 @@ class AgentLayerOptimizations(unittest.TestCase):
     def test_agent_caches_and_off_switch(self):
         self.assertIn("updated", tune.apply_agent_caches())
         self.assertIn("NODE_COMPILE_CACHE=${HOME}/.cache/node-compile-cache", open(tune.CACHE_ENV_D).read())
-        self.assertIn("UV_LINK_MODE", open(tune.CACHE_PROFILE).read())
+        self.assertIn("NODE_COMPILE_CACHE", open(tune.CACHE_PROFILE).read())
         self.assertTrue(tune.check_agent_caches()[0]["ok"])
         self.setting["TUNE_AGENT_CACHES"] = "0"
         tune.apply_agent_caches()
@@ -391,8 +391,10 @@ class AgentLayerOptimizations(unittest.TestCase):
         self.assertTrue(tune.check_docker_pasta()[0]["ok"])
 
     def test_earlyoom_protects_live_agent_comms_and_kvm_vhost(self):
-        for comm in ("antigravity", "MainThread", "sharedbox-gate", "cloudflared", "rootlesskit"):
+        for comm in ("antigravity", "MainThread", "sharedbox-gate", "sharedbox-netgu", "t3-resource-mon",
+                     "cloudflared", "rootlesskit", "pasta.*", "clang[+][+]", "g[+][+]"):
             self.assertIn(comm, tune.EARLYOOM_ARGS)
+        self.assertNotIn("\\+", tune.EARLYOOM_ARGS)
         tune.subprocess.run = lambda cmd, **k: tune.subprocess.CompletedProcess(cmd, 0, "", "")
         tune.apply_kvm_rule()
         body = open(tune.KVM_RULE).read()

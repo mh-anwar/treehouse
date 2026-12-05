@@ -409,7 +409,7 @@ def run(bot, api, info_path, poll=10, log=print):
     offset = None
     # At boot DNS/network may take a few seconds to come up; retry briefly instead of exiting into RestartSec=30.
     me = None
-    for attempt in range(6):
+    for attempt in range(4):
         try:
             me = api("getMe", {})
             _save(info_path, {"username": me.get("username"), "ok": True, "checked": int(time.time())}, 0o644)
@@ -421,7 +421,7 @@ def run(bot, api, info_path, poll=10, log=print):
                 {"command": "help", "description": "What I can do"}]})
             break
         except Exception as e:  # noqa: BLE001
-            if attempt < 5 and isinstance(e, OSError):
+            if attempt < 3 and isinstance(e, OSError) and not isinstance(e, TimeoutError):
                 time.sleep(2)
                 continue
             _save(info_path, {"ok": False, "error": str(e)[:200], "checked": int(time.time())}, 0o644)

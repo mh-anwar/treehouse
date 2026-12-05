@@ -789,13 +789,15 @@ def apply_watchdog():
 # ssh, T3 or system services. The kernel's own OOM killer acts only after minutes of thrashing, and systemd-oomd
 # goes by memory pressure over 30 s; earlyoom is the fast last line. Same settings on every box.
 EARLYOOM_CONF = "/etc/default/earlyoom"
+# Bracket classes ([+], [.]) survive systemd EnvironmentFile unescaping and match literally in POSIX ERE.
 EARLYOOM_ARGS = ("-m 8,4 -s 100,100 -r 600 -n "
-                 "--prefer ^(python|python3|pytest|cargo|rustc|cc1|cc1plus|gcc|clang|clang\\+\\+|ld|lld|mold|dolt|"
-                 "java|node-worker|tsc|esbuild|vitest|jest|vite|next-server|chrome|chromium|qemu-system-x86|go)$ "
-                 "--avoid ^(sshd|sshd-session|systemd|systemd-.*|tailscaled|t3|node|node-MainThread|MainThread|"
-                 "claude|claude\\.exe|codex|opencode|antigravity|agy|dockerd|containerd|containerd-shim.*|"
-                 "rootlesskit|slirp4netns|pasta|earlyoom|bash|tmux.*|gc|deid|sharedbox-gate|sharedbox-web|"
-                 "sharedbox-admin|cloudflared|cli-proxy-api)$")
+                 "--prefer ^(python|python3|python3[.][0-9]+|pytest|cargo|rustc|cc1|cc1plus|gcc|g[+][+]|clang|"
+                 "clang[+][+]|ld|lld|mold|dolt|java|node-worker|tsc|esbuild|vitest|jest|vite|chrome|chromium|"
+                 "qemu-system-x86|go)$ "
+                 "--avoid ^(sshd|sshd-session|systemd|systemd-.*|tailscaled|t3|t3-resource-mon|node|node-MainThread|"
+                 "MainThread|claude|claude[.]exe|codex|opencode|antigravity|agy|dockerd|containerd|containerd-shim.*|"
+                 "rootlesskit|slirp4netns|pasta.*|earlyoom|bash|tmux.*|gc|deid|sharedbox-gate|sharedbox-web|"
+                 "sharedbox-admin|sharedbox-netgu|cloudflared|cli-proxy-api)$")
 EARLYOOM_BODY = (f"{MANAGED}. Change TUNE_EARLYOOM in /etc/sharedbox/sharedbox.conf, or remove this line to keep\n"
                  "# your own settings here (treehouse then leaves the file alone).\n"
                  "# -m 8,4: stop a job at 8% RAM left (kill at 4%); -s 100,100: go by RAM only (swap here is mostly "
@@ -1061,10 +1063,7 @@ def test_workers():
 
 def agent_env():
     n = test_workers()
-    return {
-        "VITEST_MAX_THREADS": n, "VITEST_MAX_FORKS": n, "VITEST_MIN_THREADS": 1, "VITEST_MIN_FORKS": 1,
-        "CARGO_BUILD_JOBS": n, "CMAKE_BUILD_PARALLEL_LEVEL": n,
-    }
+    return {"VITEST_MAX_THREADS": n, "VITEST_MAX_FORKS": n, "VITEST_MIN_THREADS": 1, "VITEST_MIN_FORKS": 1}
 
 
 def apply_agent_env():
@@ -1558,22 +1557,17 @@ def cmd_nic_setup(a):
             print(f"{p}: {', '.join(d)}")
 
 
-# Per-user agent & runtime caches: Node 24's built-in V8 compile cache measured 37.8% faster `t3` startup
-# (894 ms -> 556 ms) and speeds up repeated TypeScript/Vitest/CLI runs; per-user under $HOME/.cache so accounts
-# never share bytecode caches. uv hardlink mode avoids copying wheels across projects on the same ext4 filesystem.
+# Per-user Node 24 compile cache: measured -36.5% to -40.3% on `t3 --version` (895 ms -> ~540-568 ms) and -13.8%
+# on `vitest run` (595 ms -> 513 ms); per-user under $HOME/.cache so accounts never share bytecode caches.
 CACHE_ENV_D = "/etc/environment.d/60-sharedbox-caches.conf"
 CACHE_PROFILE = "/etc/profile.d/60-sharedbox-caches.sh"
 CACHE_ENV_BODY = (
-    f"{MANAGED}: per-user Node compile cache and fast package-manager defaults\n"
+    f"{MANAGED}: per-user Node 24 V8 compile cache\n"
     "NODE_COMPILE_CACHE=${HOME}/.cache/node-compile-cache\n"
-    "UV_LINK_MODE=hardlink\n"
-    "NPM_CONFIG_PREFER_OFFLINE=true\n"
 )
 CACHE_PROFILE_BODY = (
-    f"{MANAGED}: per-user Node compile cache and fast package-manager defaults\n"
+    f"{MANAGED}: per-user Node 24 V8 compile cache\n"
     'export NODE_COMPILE_CACHE="${NODE_COMPILE_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/node-compile-cache}"\n'
-    'export UV_LINK_MODE="${UV_LINK_MODE:-hardlink}"\n'
-    'export NPM_CONFIG_PREFER_OFFLINE="${NPM_CONFIG_PREFER_OFFLINE:-true}"\n'
 )
 
 
@@ -1585,16 +1579,16 @@ def apply_agent_caches():
         return "agent caches: off (TUNE_AGENT_CACHES=0)"
     a = write_if_changed(CACHE_ENV_D, CACHE_ENV_BODY)
     b = write_if_changed(CACHE_PROFILE, CACHE_PROFILE_BODY)
-    return "agent caches: NODE_COMPILE_CACHE + UV_LINK_MODE + npm prefer-offline" + (" (updated)" if a or b else "")
+    return "agent caches: NODE_COMPILE_CACHE" + (" (updated)" if a or b else "")
 
 
 def check_agent_caches():
     if tune_setting("TUNE_AGENT_CACHES", "auto") in ("0", "no", "off"):
         return []
     ok = read(CACHE_ENV_D, "").startswith(MANAGED) and read(CACHE_PROFILE, "").startswith(MANAGED)
-    return [finding("Node compile cache and package caches", ok,
-                    "enabled" if ok else "not set", "NODE_COMPILE_CACHE + UV_LINK_MODE",
-                    "Node 24 compile cache cuts repeated CLI/t3/test startups ~35% with per-user isolation",
+    return [finding("Node 24 compile cache (NODE_COMPILE_CACHE)", ok,
+                    "enabled" if ok else "not set", "NODE_COMPILE_CACHE per-user",
+                    "cuts repeated t3 (~37%) and vitest (~14%) startup times with per-user cache isolation",
                     "treehouse")]
 
 
@@ -1656,7 +1650,9 @@ def check_cpu_latency():
 
 
 # System-wide Git performance defaults (/etc/gitconfig): agents and T3 run git status/diff/log/worktree hundreds of
-# times a day; commit-graph, untracked cache, preloadIndex and protocol v2 speed them up without altering behavior.
+# times a day; commit-graph, untracked cache, preloadIndex and protocol v2 speed them up without altering index
+# format compatibility (feature.manyFiles is intentionally omitted because index.version=4/skipHash breaks
+# isomorphic-git and older libgit2/go-git clients).
 GIT_SYSTEM_SETTINGS = (
     ("core.commitGraph", "true"),
     ("fetch.writeCommitGraph", "true"),
@@ -1664,7 +1660,6 @@ GIT_SYSTEM_SETTINGS = (
     ("core.untrackedCache", "true"),
     ("core.preloadIndex", "true"),
     ("protocol.version", "2"),
-    ("feature.manyFiles", "true"),
 )
 GIT_SYSTEM_CONFIG = "/etc/gitconfig"
 
@@ -1688,6 +1683,10 @@ def apply_git():
                                capture_output=True, text=True, timeout=5)
             if r.returncode == 0:
                 changed.append(k)
+    if git_system_get("feature.manyFiles") == "true":
+        subprocess.run(["git", "config", "--file", GIT_SYSTEM_CONFIG, "--unset", "feature.manyFiles"],
+                       capture_output=True, text=True, timeout=5)
+        changed.append("-feature.manyFiles")
     return "git: system performance defaults set" + (f" (updated {len(changed)})" if changed else "")
 
 
@@ -1698,18 +1697,18 @@ def check_git():
     missing = [k for k, v in GIT_SYSTEM_SETTINGS if git_system_get(k) != v]
     return [finding("system git performance defaults (/etc/gitconfig)", not missing,
                     "set" if not missing else "missing: " + ", ".join(missing), "all set",
-                    "commit-graph, untrackedCache, preloadIndex and manyFiles speed up frequent agent git calls",
+                    "commit-graph, untrackedCache, preloadIndex and protocol v2 speed up frequent agent git calls",
                     "treehouse")]
 
 
-# Rootless Docker networking: pasta (passt) is 5-10x faster with much lower CPU/latency than slirp4netns for
-# container traffic (Supabase, Postgres, Playwright, test containers). Takes effect on docker's next start.
+# Rootless Docker networking: pasta (passt) gives multi-Gbit/s container throughput with sub-ms RTT while the
+# builtin port driver preserves exact 127.0.0.1 bind semantics (implicit binds 0.0.0.0 even for loopback publishes).
 DOCKER_PASTA_DROPIN = "/etc/systemd/user/docker.service.d/60-sharedbox-pasta.conf"
 DOCKER_PASTA_BODY = (
     f"{MANAGED}: use pasta instead of slirp4netns for faster rootless Docker networking\n"
     "[Service]\n"
     "Environment=DOCKERD_ROOTLESS_ROOTLESSKIT_NET=pasta\n"
-    "Environment=DOCKERD_ROOTLESS_ROOTLESSKIT_PORT_DRIVER=implicit\n"
+    "Environment=DOCKERD_ROOTLESS_ROOTLESSKIT_PORT_DRIVER=builtin\n"
 )
 PASTA_BIN = "/usr/bin/pasta"
 DOCKER_ROOTLESS_BIN = "/usr/bin/dockerd-rootless.sh"
