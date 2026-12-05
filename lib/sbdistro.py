@@ -47,6 +47,7 @@ DEB_TO_ARCH = {
     "pipx": "python-pipx", "ripgrep": "ripgrep", "fd-find": "fd", "jq": "jq", "unzip": "unzip",
     "zip": "zip", "sqlite3": "sqlite", "htop": "htop", "nodejs": "nodejs", "npm": "npm",
     "golang-go": "go", "golang": "go", "rustup": "rustup",
+    "mold": "mold", "lld": "lld", "ccache": "ccache", "passt": "passt",
     # TOOLS_APT_BROWSER (atk and at-spi2-atk are part of at-spi2-core on Arch; libgbm is in mesa)
     "libnss3": "nss", "libatk1.0-0": "at-spi2-core", "libatk1.0-0t64": "at-spi2-core",
     "libatk-bridge2.0-0": "at-spi2-core", "libatk-bridge2.0-0t64": "at-spi2-core",

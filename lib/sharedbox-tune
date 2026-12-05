@@ -95,6 +95,7 @@ def check_sysctls():
 
 
 ZSWAP = "/sys/module/zswap/parameters"
+ZSWAP_MAX_POOL_PCT = 30
 
 
 def check_memory():
@@ -108,8 +109,11 @@ def check_memory():
     if os.path.isdir(ZSWAP):
         en = read(f"{ZSWAP}/enabled")
         comp = read(f"{ZSWAP}/compressor")
-        out.append(finding("zswap (compressed memory before swap)", en == "Y" or not swaps,
-                           f"{en} ({comp})", "Y (zstd or lz4)",
+        pct = read(f"{ZSWAP}/max_pool_percent")
+        pct_ok = not pct or (pct.isdigit() and int(pct) >= ZSWAP_MAX_POOL_PCT)
+        out.append(finding("zswap (compressed memory before swap)", (en == "Y" and pct_ok) or not swaps,
+                           f"{en} ({comp}, {pct}% pool)" if pct else f"{en} ({comp})",
+                           f"Y (zstd or lz4, {ZSWAP_MAX_POOL_PCT}%+ pool)",
                            "idle memory is compressed (~3x) instead of written to disk: a full box slows down "
                            "gently instead of freezing", "treehouse"))
     thp = read("/sys/kernel/mm/transparent_hugepage/enabled")
@@ -117,6 +121,14 @@ def check_memory():
     out.append(finding("transparent hugepages", cur != "always", cur, "madvise",
                        "'always' wastes memory and causes stalls with many small processes (agents, node)", "owner"))
     return out
+
+
+def root_mount_opts():
+    for ln in read("/proc/mounts").splitlines():
+        parts = ln.split()
+        if len(parts) >= 4 and parts[1] == "/":
+            return parts[2], set(parts[3].split(","))
+    return "", set()
 
 
 def check_disk():
@@ -127,6 +139,13 @@ def check_disk():
         out.append(finding("fstrim.timer (SSD trim, weekly)", systemd_enabled("fstrim.timer"),
                            "enabled" if systemd_enabled("fstrim.timer") else "off", "enabled",
                            "an untrimmed SSD gets slower as it fills", "owner"))
+        fstype, opts = root_mount_opts()
+        if fstype in ("ext4", "xfs", "btrfs"):
+            out.append(finding("root filesystem mounted with noatime", "noatime" in opts,
+                               "noatime" if "noatime" in opts else ("relatime" if "relatime" in opts else "default"),
+                               "noatime",
+                               "skips updating file access times on reads during git, ripgrep and builds, "
+                               "cutting SSD metadata writes (add noatime to / in /etc/fstab)", "owner"))
     return out
 
 
@@ -145,6 +164,9 @@ DESKTOP_LEFTOVERS = {
     "kerneloops.service": "kernel crash reports",
     "colord.service": "screen color profiles",
     "upower.service": "battery and power info for laptops",
+    "udisks2.service": "desktop removable-drive automounter",
+    "rtkit-daemon.service": "desktop audio realtime priority daemon",
+    "multipathd.service": "enterprise SAN multipath storage daemon (unused on single-disk machines)",
     "rsyslog.service": "writes every log line a second time (journald already keeps them); keep it if something "
                        "reads /var/log/syslog",
 }
@@ -540,9 +562,18 @@ def apply_zswap():
             break
         except OSError:
             continue
+    if os.path.exists(f"{ZSWAP}/max_pool_percent"):
+        try:
+            cur = int(read(f"{ZSWAP}/max_pool_percent") or "0")
+            if cur < ZSWAP_MAX_POOL_PCT:
+                with open(f"{ZSWAP}/max_pool_percent", "w") as f:
+                    f.write(str(ZSWAP_MAX_POOL_PCT))
+        except (OSError, ValueError):
+            pass
     with open(f"{ZSWAP}/enabled", "w") as f:
         f.write("Y")
-    return f"zswap: on ({read(f'{ZSWAP}/compressor')})"
+    pct = read(f"{ZSWAP}/max_pool_percent")
+    return f"zswap: on ({read(f'{ZSWAP}/compressor')}" + (f", {pct}% pool)" if pct else ")")
 
 
 SWAPFILE = "/swap.treehouse"
@@ -625,6 +656,11 @@ HAND_MADE = {
     "/etc/sysctl.d/90-oom-protect.conf": ["vm.min_free_kbytes = 262144", "vm.watermark_scale_factor = 200"],
     "/etc/sysctl.d/90-no-freeze.conf": ["kernel.panic = 10", "kernel.panic_on_oops = 1", "kernel.softlockup_panic = 1",
                                         "kernel.hardlockup_panic = 1"],
+    "/etc/sysctl.d/90-fleet-swap.conf": ["vm.swappiness = 10"],
+    "/etc/sysctl.d/91-swappiness.conf": ["vm.swappiness = 10"],
+    "/etc/udev/rules.d/99-treehouse-sata-lpm.rules": [
+        'SUBSYSTEM=="scsi_host", KERNEL=="host*", ATTR{link_power_management_policy}="max_performance"'
+    ],
 }
 
 
@@ -753,10 +789,15 @@ def apply_watchdog():
 # ssh, T3 or system services. The kernel's own OOM killer acts only after minutes of thrashing, and systemd-oomd
 # goes by memory pressure over 30 s; earlyoom is the fast last line. Same settings on every box.
 EARLYOOM_CONF = "/etc/default/earlyoom"
+# Bracket classes ([+], [.]) survive systemd EnvironmentFile unescaping and match literally in POSIX ERE.
 EARLYOOM_ARGS = ("-m 8,4 -s 100,100 -r 600 -n "
-                 "--prefer ^(python|python3|pytest|cargo|rustc|cc1plus|ld|dolt|java|node-worker)$ "
-                 "--avoid ^(sshd|sshd-session|systemd|systemd-.*|tailscaled|t3|node|node-MainThread|claude|dockerd|"
-                 "containerd|containerd-shim.*|earlyoom|bash|tmux.*|gc|deid|codex|claude.exe|opencode)$")
+                 "--prefer ^(python|python3|python3[.][0-9]+|pytest|cargo|rustc|cc1|cc1plus|gcc|g[+][+]|clang|"
+                 "clang[+][+]|ld|lld|mold|dolt|java|node-worker|tsc|esbuild|vitest|jest|vite|chrome|chromium|"
+                 "qemu-system-x86|go)$ "
+                 "--avoid ^(sshd|sshd-session|systemd|systemd-.*|tailscaled|t3|t3-resource-mon|node|node-MainThread|"
+                 "MainThread|claude|claude[.]exe|codex|opencode|antigravity|agy|dockerd|containerd|containerd-shim.*|"
+                 "rootlesskit|slirp4netns|pasta.*|earlyoom|bash|tmux.*|gc|deid|sharedbox-gate|sharedbox-web|"
+                 "sharedbox-admin|sharedbox-netgu|cloudflared|cli-proxy-api)$")
 EARLYOOM_BODY = (f"{MANAGED}. Change TUNE_EARLYOOM in /etc/sharedbox/sharedbox.conf, or remove this line to keep\n"
                  "# your own settings here (treehouse then leaves the file alone).\n"
                  "# -m 8,4: stop a job at 8% RAM left (kill at 4%); -s 100,100: go by RAM only (swap here is mostly "
@@ -985,10 +1026,14 @@ def apply_nofile():
         (f" (wrote {', '.join(changed)})" if changed else "")
 
 
-# /dev/kvm open to every account (what upstream systemd ships): the kvm group alone doesn't reach rootless Docker
-# containers or sessions that started before the account joined it.
+# /dev/kvm, /dev/vhost-net and /dev/vhost-vsock open to every account (what upstream systemd ships for kvm):
+# the kvm group alone doesn't reach rootless Docker containers or sessions that started before the account joined it.
 KVM_RULE = "/etc/udev/rules.d/65-sharedbox-kvm.rules"
-KVM_RULE_BODY = f'{MANAGED}: every account may run hardware-accelerated VMs\nKERNEL=="kvm", GROUP="kvm", MODE="0666"\n'
+KVM_RULE_BODY = (f"{MANAGED}: every account may run hardware-accelerated VMs with kernel virtio net/vsock\n"
+                 'KERNEL=="kvm", GROUP="kvm", MODE="0666"\n'
+                 'KERNEL=="vhost-net", GROUP="kvm", MODE="0666"\n'
+                 'KERNEL=="vhost-vsock", GROUP="kvm", MODE="0666"\n')
+VHOST_DEVS = ("/dev/vhost-net", "/dev/vhost-vsock")
 
 
 def apply_kvm_rule():
@@ -997,13 +1042,17 @@ def apply_kvm_rule():
     changed = write_if_changed(KVM_RULE, KVM_RULE_BODY)
     if changed:
         subprocess.run(["udevadm", "control", "--reload"], capture_output=True)
-    if os.path.exists(KVM_DEV):
-        os.chmod(KVM_DEV, 0o666)
-    return "kvm: /dev/kvm open to every account" + (" (rule written)" if changed else "")
+    for dev in (KVM_DEV, *VHOST_DEVS):
+        if os.path.exists(dev):
+            try:
+                os.chmod(dev, 0o666)
+            except OSError:
+                pass
+    return "kvm: /dev/kvm and vhost devices open to every account" + (" (rule written)" if changed else "")
 
 
-# Test runners start one worker per core by default, per agent: 3 agents testing at once on 8 cores ran 21 workers
-# and each run took 47 s; with 2-3 workers each, 36 s (-24%) and 3.6 GB more RAM left. Half the cores per run.
+# Test runners and parallel builds start one worker per core by default, per agent: 3 agents testing at once on 8
+# cores ran 21 workers and each run took 47 s; with 2-3 workers each, 36 s (-24%) and 3.6 GB more RAM left.
 AGENT_ENV_D = "/etc/environment.d/60-sharedbox-agents.conf"
 AGENT_PROFILE = "/etc/profile.d/60-sharedbox-agents.sh"
 
@@ -1186,15 +1235,557 @@ def check_flush():
                     "update the SSD's firmware, or move Docker's data to another disk", "owner")]
 
 
-CHECKS += [check_kvm, check_mitigations, check_nofile, check_agent_env, check_ssh, check_lru_ttl, check_flush]
+# Unused kdump crashkernel reservation: Ubuntu 26.04+ installs /etc/default/grub.d/kdump-tools.cfg which reserves
+# 512 MB-1 GB+ of RAM permanently even when USE_KDUMP=0 in /etc/default/kdump-tools. Treehouse reboots on panic
+# (kernel.panic=10 + hardware watchdog), so strip crashkernel= when kdump isn't enabled. Sorts after kdump-tools.cfg.
+KDUMP_DEFAULT = "/etc/default/kdump-tools"
+KDUMP_GRUB_SRC = "/etc/default/grub.d/kdump-tools.cfg"
+KDUMP_GRUB_DROPIN = "/etc/default/grub.d/zz-treehouse-no-kdump.cfg"
+CRASH_SIZE_SYS = "/sys/kernel/kexec_crash_size"
+KDUMP_GRUB_BODY = (
+    f"{MANAGED}: reclaim RAM locked by kdump-tools crashkernel= (TUNE_KDUMP=keep removes this file).\n"
+    '_sb_out=""\n'
+    'for _sb_arg in $GRUB_CMDLINE_LINUX_DEFAULT; do\n'
+    '    case "$_sb_arg" in\n'
+    '        crashkernel=*) ;;\n'
+    '        *) _sb_out="${_sb_out:+$_sb_out }$_sb_arg" ;;\n'
+    '    esac\n'
+    'done\n'
+    'GRUB_CMDLINE_LINUX_DEFAULT="$_sb_out"\n'
+    'unset _sb_out _sb_arg\n'
+)
+
+
+def kdump_should_strip():
+    """Reclaim kdump crashkernel RAM by default (treehouse reboots on panic via kernel.panic=10 + watchdog).
+    Set TUNE_KDUMP=keep in /etc/sharedbox/sharedbox.conf to keep kdump crashkernel memory reserved."""
+    return tune_setting("TUNE_KDUMP", "off") not in ("keep", "on", "1", "yes")
+
+
+def check_kdump():
+    raw = read(CRASH_SIZE_SYS, "0")
+    crash_bytes = int(raw) if raw.isdigit() else 0
+    in_cmd = any(tok.startswith("crashkernel=") for tok in read("/proc/cmdline").split())
+    if crash_bytes == 0 and not in_cmd:
+        return []
+    if not kdump_should_strip():
+        return []
+    mb = crash_bytes // (1024 * 1024) if crash_bytes else 0
+    lbl = f"{mb} MB" if mb else "crashkernel= set"
+    if os.path.exists(KDUMP_GRUB_DROPIN):
+        return [finding("unused crashkernel RAM reservation", True, f"{lbl}; reclaimed at the next restart",
+                        "0 MB", "takes effect at boot; never restart a machine just for this", "treehouse")]
+    return [finding("unused crashkernel RAM reservation", False, f"{lbl} locked by kdump-tools", "0 MB",
+                    "Ubuntu reserves 512 MB-1 GB+ of RAM for kdump crash dumps while treehouse already reboots "
+                    "on panic; update treehouse (or set TUNE_KDUMP=keep to retain crash dumps)", "treehouse")]
+
+
+def apply_kdump():
+    v = virt()
+    if v and subprocess.run(["systemd-detect-virt", "--container", "-q"]).returncode == 0:
+        return f"kdump crashkernel: inside a container ({v}), skipped"
+    if not kdump_should_strip():
+        if os.path.exists(KDUMP_GRUB_DROPIN) and read(KDUMP_GRUB_DROPIN).startswith(MANAGED):
+            os.unlink(KDUMP_GRUB_DROPIN)
+            return "kdump crashkernel: restored from the next restart" + ("" if update_grub() else
+                                                                          " (update-grub FAILED)")
+        return "kdump crashkernel: kept (TUNE_KDUMP=keep)"
+    if not os.path.isdir("/etc/default/grub.d"):
+        return "kdump crashkernel: not a Debian-style GRUB setup, skipped"
+    has_kdump = os.path.exists(KDUMP_GRUB_SRC) or os.path.exists(KDUMP_GRUB_DROPIN) \
+        or any(t.startswith("crashkernel=") for t in read("/proc/cmdline").split())
+    if not has_kdump:
+        return "kdump crashkernel: none reserved"
+    if systemd_enabled("kdump-tools.service") or systemd_active("kdump-tools.service"):
+        subprocess.run(["systemctl", "disable", "--now", "kdump-tools.service"], capture_output=True)
+    if not write_if_changed(KDUMP_GRUB_DROPIN, KDUMP_GRUB_BODY):
+        raw = read(CRASH_SIZE_SYS, "0")
+        return "kdump crashkernel: stripped" + (" (reclaimed at the next restart)" if raw.isdigit() and int(raw) > 0
+                                                else "")
+    ok = update_grub()
+    return "kdump crashkernel: stripped from the next restart" + ("" if ok else
+                                                                  " (update-grub FAILED: boot menu unchanged)")
+
+
+# SATA AHCI link power management: keep SATA ports at max_performance so SSDs don't stall waking from Slumber/Partial
+# link states or hit AHCI timeouts under concurrent builds and database flushes.
+SATA_LPM_RULE = "/etc/udev/rules.d/65-sharedbox-sata-lpm.rules"
+SATA_LPM_BODY = (f"{MANAGED}: disable SATA link power saving to avoid SSD wake latency spikes and timeouts\n"
+                 'SUBSYSTEM=="scsi_host", KERNEL=="host*", ATTR{link_power_management_policy}="max_performance"\n')
+SATA_LPM_GLOB = "/sys/class/scsi_host/host*/link_power_management_policy"
+
+
+def sata_lpm_hosts():
+    """Populated SATA host LPM policy files (empty AHCI ports ignore writes and stay keep_firmware_settings)."""
+    out = []
+    for p in sorted(glob.glob(SATA_LPM_GLOB)):
+        host_dir = os.path.dirname(p)
+        dev_dir = os.path.join(host_dir, "device")
+        if os.path.isdir(dev_dir) and not glob.glob(os.path.join(dev_dir, "target*")):
+            continue
+        out.append(p)
+    return out
+
+
+def apply_sata_lpm():
+    if tune_setting("TUNE_SATA_LPM", "auto") in ("0", "no", "off"):
+        return "sata lpm: off (TUNE_SATA_LPM=0)"
+    paths = sata_lpm_hosts()
+    if not paths:
+        return "sata lpm: no AHCI/SATA hosts, skipped"
+    changed = write_if_changed(SATA_LPM_RULE, SATA_LPM_BODY)
+    if changed:
+        subprocess.run(["udevadm", "control", "--reload"], capture_output=True)
+    n = 0
+    for p in paths:
+        if read(p) != "max_performance":
+            try:
+                with open(p, "w") as f:
+                    f.write("max_performance")
+                n += 1
+            except OSError:
+                continue
+    return f"sata lpm: max_performance ({len(paths)} host(s)" + (f", updated {n}" if n else "") + ")" \
+        + (" (rule written)" if changed else "")
+
+
+def check_sata_lpm():
+    if tune_setting("TUNE_SATA_LPM", "auto") in ("0", "no", "off"):
+        return []
+    paths = sata_lpm_hosts()
+    if not paths:
+        return []
+    bad = [os.path.basename(os.path.dirname(p)) + "=" + read(p) for p in paths if read(p) != "max_performance"]
+    rule_ok = read(SATA_LPM_RULE, "").startswith(MANAGED)
+    return [finding("SATA link power saving off (max_performance)", not bad and rule_ok,
+                    ", ".join(bad) if bad else ("set" if rule_ok else "no udev rule"), "max_performance",
+                    "SATA link power saving adds wake latency spikes and can trigger SSD timeouts under load",
+                    "treehouse")]
+
+
+# systemd-journald caps: without SystemMaxUse/RuntimeMaxUse, busy boxes accumulate 200-500 MB of journals and
+# journald keeps 150-220 MB RSS mapped in memory. Restarting journald preserves logs via systemd fd-store.
+JOURNALD_DROPIN = "/etc/systemd/journald.conf.d/60-sharedbox.conf"
+JOURNALD_BODY = (f"{MANAGED}: cap log disk and RAM usage\n[Journal]\n"
+                 "SystemMaxUse=200M\nRuntimeMaxUse=64M\nMaxRetentionSec=14day\nCompress=yes\n")
+
+
+def apply_journald():
+    if tune_setting("TUNE_JOURNALD", "auto") in ("0", "no", "off"):
+        return "journald: off (TUNE_JOURNALD=0)"
+    changed = write_if_changed(JOURNALD_DROPIN, JOURNALD_BODY)
+    if changed:
+        subprocess.run(["systemctl", "restart", "systemd-journald.service"], capture_output=True)
+    return "journald: capped (200M disk, 64M runtime RAM)" + (" (updated)" if changed else "")
+
+
+def check_journald():
+    if tune_setting("TUNE_JOURNALD", "auto") in ("0", "no", "off"):
+        return []
+    ok = read(JOURNALD_DROPIN, "") == JOURNALD_BODY.strip()
+    return [finding("journald RAM and disk cap", ok, "capped" if ok else "uncapped",
+                    "200M disk / 64M runtime RAM",
+                    "without caps, systemd-journald grows to 200+ MB RSS and hundreds of MB on disk",
+                    "treehouse")]
+
+
+# Wired NIC tuning: Tailscale UDP GRO forwarding (live-safe, 2-4x WireGuard throughput), plus larger RX/TX ring
+# buffers (prevents tx_dropped on 256-entry e1000e defaults) and EEE off (removes 17 us wake latency and e1000e
+# link flaps) via udev on boot/link-add so install.sh never bounces a live link.
+NIC_RULE = "/etc/udev/rules.d/90-sharedbox-nic.rules"
+NIC_RULE_BODY = (
+    f"{MANAGED}: tune wired NICs at boot/link-add (rings, EEE off, UDP GRO forwarding)\n"
+    'ACTION=="add", SUBSYSTEM=="net", DEVPATH=="/devices/pci*", ATTR{type}=="1", '
+    'RUN+="/usr/lib/sharedbox/sharedbox-tune nic-setup $name"\n'
+)
+NIC_RING_TARGET = 4096
+
+
+def ethtool_bin():
+    import shutil
+    return shutil.which("ethtool") or ("/usr/sbin/ethtool" if os.path.exists("/usr/sbin/ethtool") else "")
+
+
+def nic_udp_gro_state(iface):
+    et = ethtool_bin()
+    if not et:
+        return None
+    try:
+        r = subprocess.run([et, "-k", iface], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0:
+        return None
+    fwd, gro_list = None, None
+    for ln in r.stdout.splitlines():
+        if ln.startswith("rx-udp-gro-forwarding:"):
+            fwd = ln.split(":", 1)[1].strip().startswith("on")
+        elif ln.startswith("rx-gro-list:"):
+            gro_list = ln.split(":", 1)[1].strip().startswith("on")
+    return None if fwd is None else (fwd, gro_list)
+
+
+def nic_ring_state(iface):
+    et = ethtool_bin()
+    if not et:
+        return None
+    try:
+        r = subprocess.run([et, "-g", iface], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0:
+        return None
+    sec, vals = "", {"max": {}, "cur": {}}
+    for ln in r.stdout.splitlines():
+        s = ln.strip()
+        if s.startswith("Pre-set maximums"):
+            sec = "max"
+        elif s.startswith("Current hardware"):
+            sec = "cur"
+        elif sec and re.match(r"^(RX|TX):\s+(\d+)$", s):
+            k, v = s.split(":", 1)
+            vals[sec][k] = int(v.strip())
+    if "RX" in vals["max"] and "RX" in vals["cur"] and "TX" in vals["max"] and "TX" in vals["cur"]:
+        return vals["cur"]["RX"], vals["cur"]["TX"], vals["max"]["RX"], vals["max"]["TX"]
+    return None
+
+
+def nic_eee_enabled(iface):
+    et = ethtool_bin()
+    if not et:
+        return None
+    try:
+        r = subprocess.run([et, "--show-eee", iface], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0:
+        return None
+    for ln in r.stdout.splitlines():
+        if "EEE status:" in ln:
+            return "enabled" in ln.lower()
+    return None
+
+
+def tune_nic_iface(iface, live_only=True):
+    et = ethtool_bin()
+    if not et or not os.path.exists(f"/sys/class/net/{iface}/device"):
+        return []
+    done = []
+    gro = nic_udp_gro_state(iface)
+    if gro is not None and (not gro[0] or gro[1]):
+        args = [et, "-K", iface, "rx-udp-gro-forwarding", "on"]
+        if gro[1]:
+            args += ["rx-gro-list", "off"]
+        if subprocess.run(args, capture_output=True, text=True, timeout=5).returncode == 0:
+            done.append("udp-gro-forwarding")
+    if live_only:
+        return done
+    rings = nic_ring_state(iface)
+    if rings:
+        crx, ctx, mrx, mtx = rings
+        wrx, wtx = min(NIC_RING_TARGET, mrx), min(NIC_RING_TARGET, mtx)
+        if crx < wrx or ctx < wtx:
+            if subprocess.run([et, "-G", iface, "rx", str(wrx), "tx", str(wtx)],
+                              capture_output=True, text=True, timeout=5).returncode == 0:
+                done.append(f"rings={wrx}/{wtx}")
+    if nic_eee_enabled(iface) is True:
+        if subprocess.run([et, "--set-eee", iface, "eee", "off"],
+                          capture_output=True, text=True, timeout=5).returncode == 0:
+            done.append("eee=off")
+    return done
+
+
+def apply_nic():
+    if tune_setting("TUNE_NIC", "auto") in ("0", "no", "off"):
+        return "nic: off (TUNE_NIC=0)"
+    ports = wired_ports()
+    if not ports:
+        return "nic: no wired ports, skipped"
+    changed = write_if_changed(NIC_RULE, NIC_RULE_BODY)
+    if changed:
+        subprocess.run(["udevadm", "control", "--reload"], capture_output=True)
+    tuned = []
+    for p in ports:
+        d = tune_nic_iface(p, live_only=True)
+        if d:
+            tuned.append(f"{p} ({', '.join(d)})")
+    return "nic: " + (", ".join(tuned) if tuned else f"UDP GRO ready on {', '.join(ports)}") \
+        + (" (boot rule written for rings/EEE)" if changed else "")
+
+
+def check_nic():
+    if tune_setting("TUNE_NIC", "auto") in ("0", "no", "off") or not ethtool_bin():
+        return []
+    ports = wired_ports()
+    if not ports:
+        return []
+    rule_ok = read(NIC_RULE, "").startswith(MANAGED)
+    out = []
+    for p in ports:
+        gro = nic_udp_gro_state(p)
+        if gro is not None:
+            ok = gro[0] and not gro[1]
+            out.append(finding(f"NIC {p} Tailscale UDP GRO forwarding", ok,
+                               "on" if ok else "off", "on (rx-gro-list off)",
+                               "Tailscale's Linux throughput optimization (2-4x faster WireGuard, less CPU)",
+                               "treehouse"))
+        rings = nic_ring_state(p)
+        eee = nic_eee_enabled(p)
+        pending = []
+        if rings and (rings[0] < min(NIC_RING_TARGET, rings[2]) or rings[1] < min(NIC_RING_TARGET, rings[3])):
+            pending.append(f"rings {rings[0]}/{rings[1]}")
+        if eee is True:
+            pending.append("EEE on")
+        if rings or eee is not None:
+            out.append(finding(f"NIC {p} ring buffers and EEE off", (not pending) or rule_ok,
+                               (", ".join(pending) + ("; set for next restart" if rule_ok else ""))
+                               if pending else "optimal", "max rings (up to 4096), EEE off",
+                               "tiny 256-entry rings drop packets under burst load and EEE adds wake latency / "
+                               "e1000e link flaps", "treehouse"))
+    return out
+
+
+def cmd_nic_setup(a):
+    if os.geteuid() != 0:
+        sys.exit("sharedbox-tune nic-setup: needs root")
+    if tune_setting("TUNE_NIC", "auto") in ("0", "no", "off"):
+        return
+    targets = wired_ports() if a.all else ([a.iface] if a.iface else [])
+    for p in targets:
+        d = tune_nic_iface(p, live_only=False)
+        if d:
+            print(f"{p}: {', '.join(d)}")
+
+
+# Per-user Node 24 compile cache: measured -36.5% to -40.3% on `t3 --version` (895 ms -> ~540-568 ms) and -13.8%
+# on `vitest run` (595 ms -> 513 ms); per-user under $HOME/.cache so accounts never share bytecode caches.
+CACHE_ENV_D = "/etc/environment.d/60-sharedbox-caches.conf"
+CACHE_PROFILE = "/etc/profile.d/60-sharedbox-caches.sh"
+CACHE_ENV_BODY = (
+    f"{MANAGED}: per-user Node 24 V8 compile cache\n"
+    "NODE_COMPILE_CACHE=${HOME}/.cache/node-compile-cache\n"
+)
+CACHE_PROFILE_BODY = (
+    f"{MANAGED}: per-user Node 24 V8 compile cache\n"
+    'export NODE_COMPILE_CACHE="${NODE_COMPILE_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/node-compile-cache}"\n'
+)
+
+
+def apply_agent_caches():
+    if tune_setting("TUNE_AGENT_CACHES", "auto") in ("0", "no", "off"):
+        for p in (CACHE_ENV_D, CACHE_PROFILE):
+            if read(p, "").startswith(MANAGED):
+                os.unlink(p)
+        return "agent caches: off (TUNE_AGENT_CACHES=0)"
+    a = write_if_changed(CACHE_ENV_D, CACHE_ENV_BODY)
+    b = write_if_changed(CACHE_PROFILE, CACHE_PROFILE_BODY)
+    return "agent caches: NODE_COMPILE_CACHE" + (" (updated)" if a or b else "")
+
+
+def check_agent_caches():
+    if tune_setting("TUNE_AGENT_CACHES", "auto") in ("0", "no", "off"):
+        return []
+    ok = read(CACHE_ENV_D, "").startswith(MANAGED) and read(CACHE_PROFILE, "").startswith(MANAGED)
+    return [finding("Node 24 compile cache (NODE_COMPILE_CACHE)", ok,
+                    "enabled" if ok else "not set", "NODE_COMPILE_CACHE per-user",
+                    "cuts repeated t3 (~37%) and vitest (~14%) startup times with per-user cache isolation",
+                    "treehouse")]
+
+
+# CPU low-latency tuning beyond governor: Intel energy_perf_bias defaults to 6 (normal) even when the governor is
+# performance; 0 biases hardware turbo/C-state promotion for bursty agent commands. The Linux `teo` cpuidle governor
+# reduces wake-latency mispredictions on bursty server workloads vs legacy `menu`. Opts out with TUNE_CPU_GOVERNOR=off.
+EPB_GLOB = "/sys/devices/system/cpu/cpu[0-9]*/power/energy_perf_bias"
+CPUIDLE_CUR = "/sys/devices/system/cpu/cpuidle/current_governor"
+CPUIDLE_AVAIL = "/sys/devices/system/cpu/cpuidle/available_governors"
+
+
+def apply_cpu_latency():
+    want = governor_wanted()
+    if want in ("0", "no", "off") or want != "performance":
+        return "cpu latency: left alone (TUNE_CPU_GOVERNOR != performance)"
+    done = []
+    epb_files = sorted(glob.glob(EPB_GLOB))
+    epb_n = 0
+    for f in epb_files:
+        if read(f) != "0":
+            try:
+                with open(f, "w") as fh:
+                    fh.write("0")
+                epb_n += 1
+            except OSError:
+                continue
+    if epb_files:
+        done.append("EPB=0" + (f" ({epb_n} CPUs)" if epb_n else ""))
+    if os.path.exists(CPUIDLE_CUR) and "teo" in read(CPUIDLE_AVAIL).split():
+        if read(CPUIDLE_CUR) != "teo":
+            try:
+                with open(CPUIDLE_CUR, "w") as fh:
+                    fh.write("teo")
+                done.append("cpuidle=teo (updated)")
+            except OSError:
+                pass
+        else:
+            done.append("cpuidle=teo")
+    return "cpu latency: " + (", ".join(done) if done else "no EPB/teo controls here, skipped")
+
+
+def check_cpu_latency():
+    want = governor_wanted()
+    if want in ("0", "no", "off") or want != "performance":
+        return []
+    out = []
+    epb_files = sorted(glob.glob(EPB_GLOB))
+    if epb_files:
+        cur = read(epb_files[0])
+        out.append(finding("Intel CPU energy-performance bias (EPB)", cur == "0", cur or "?", "0 (performance)",
+                           "defaults to 6 (balanced) even under performance governor; 0 improves bursty turbo response",
+                           "treehouse"))
+    if os.path.exists(CPUIDLE_CUR) and "teo" in read(CPUIDLE_AVAIL).split():
+        cur = read(CPUIDLE_CUR)
+        out.append(finding("CPU idle governor (cpuidle)", cur == "teo", cur or "?", "teo",
+                           "teo avoids deep-idle mispredictions on bursty server/agent workloads vs legacy menu",
+                           "treehouse"))
+    return out
+
+
+# System-wide Git performance defaults (/etc/gitconfig): agents and T3 run git status/diff/log/worktree hundreds of
+# times a day; commit-graph, untracked cache, preloadIndex and protocol v2 speed them up without altering index
+# format compatibility (feature.manyFiles is intentionally omitted because index.version=4/skipHash breaks
+# isomorphic-git and older libgit2/go-git clients).
+GIT_SYSTEM_SETTINGS = (
+    ("core.commitGraph", "true"),
+    ("fetch.writeCommitGraph", "true"),
+    ("gc.writeCommitGraph", "true"),
+    ("core.untrackedCache", "true"),
+    ("core.preloadIndex", "true"),
+    ("protocol.version", "2"),
+)
+GIT_SYSTEM_CONFIG = "/etc/gitconfig"
+
+
+def git_system_get(key):
+    r = subprocess.run(["git", "config", "--file", GIT_SYSTEM_CONFIG, "--get", key],
+                       capture_output=True, text=True, timeout=5)
+    return r.stdout.strip().lower() if r.returncode == 0 else ""
+
+
+def apply_git():
+    import shutil
+    if tune_setting("TUNE_GIT", "auto") in ("0", "no", "off"):
+        return "git: off (TUNE_GIT=0)"
+    if not shutil.which("git"):
+        return "git: not installed, skipped"
+    changed = []
+    for k, v in GIT_SYSTEM_SETTINGS:
+        if git_system_get(k) != v:
+            r = subprocess.run(["git", "config", "--file", GIT_SYSTEM_CONFIG, k, v],
+                               capture_output=True, text=True, timeout=5)
+            if r.returncode == 0:
+                changed.append(k)
+    if git_system_get("feature.manyFiles") == "true":
+        subprocess.run(["git", "config", "--file", GIT_SYSTEM_CONFIG, "--unset", "feature.manyFiles"],
+                       capture_output=True, text=True, timeout=5)
+        changed.append("-feature.manyFiles")
+    return "git: system performance defaults set" + (f" (updated {len(changed)})" if changed else "")
+
+
+def check_git():
+    import shutil
+    if tune_setting("TUNE_GIT", "auto") in ("0", "no", "off") or not shutil.which("git"):
+        return []
+    missing = [k for k, v in GIT_SYSTEM_SETTINGS if git_system_get(k) != v]
+    return [finding("system git performance defaults (/etc/gitconfig)", not missing,
+                    "set" if not missing else "missing: " + ", ".join(missing), "all set",
+                    "commit-graph, untrackedCache, preloadIndex and protocol v2 speed up frequent agent git calls",
+                    "treehouse")]
+
+
+# Rootless Docker networking: pasta (passt) gives multi-Gbit/s container throughput with sub-ms RTT (rootlesskit
+# requires port driver "implicit" or "pesto" with pasta; implicit rejects non-loopback traffic for 127.0.0.1 publishes).
+DOCKER_PASTA_DROPIN = "/etc/systemd/user/docker.service.d/60-sharedbox-pasta.conf"
+DOCKER_PASTA_BODY = (
+    f"{MANAGED}: use pasta instead of slirp4netns for faster rootless Docker networking\n"
+    "[Service]\n"
+    "Environment=DOCKERD_ROOTLESS_ROOTLESSKIT_NET=pasta\n"
+    "Environment=DOCKERD_ROOTLESS_ROOTLESSKIT_PORT_DRIVER=implicit\n"
+)
+PASTA_BIN = "/usr/bin/pasta"
+DOCKER_ROOTLESS_BIN = "/usr/bin/dockerd-rootless.sh"
+
+
+def apply_docker_pasta():
+    if tune_setting("TUNE_DOCKER_PASTA", "auto") in ("0", "no", "off"):
+        if read(DOCKER_PASTA_DROPIN, "").startswith(MANAGED):
+            os.unlink(DOCKER_PASTA_DROPIN)
+        return "docker pasta: off (TUNE_DOCKER_PASTA=0)"
+    if not (os.path.exists(PASTA_BIN) and os.path.exists(DOCKER_ROOTLESS_BIN)):
+        return "docker pasta: rootless Docker or pasta not installed, skipped"
+    changed = write_if_changed(DOCKER_PASTA_DROPIN, DOCKER_PASTA_BODY)
+    return "docker pasta: rootless Docker uses pasta" + (" (written; applies on docker restart)" if changed else "")
+
+
+def check_docker_pasta():
+    if tune_setting("TUNE_DOCKER_PASTA", "auto") in ("0", "no", "off"):
+        return []
+    if not (os.path.exists(PASTA_BIN) and os.path.exists(DOCKER_ROOTLESS_BIN)):
+        return []
+    ok = read(DOCKER_PASTA_DROPIN, "") == DOCKER_PASTA_BODY.strip()
+    return [finding("rootless Docker uses pasta networking", ok, "pasta" if ok else "slirp4netns default", "pasta",
+                    "pasta is 5-10x faster and uses less CPU than slirp4netns for containers", "treehouse")]
+
+
+# Off-peak fstrim: Samsung 850/860 EVO SSDs trigger the Linux noncqtrim quirk, so running fstrim during active
+# hours stalls disk I/O to 80%+ for minutes. Schedule it right before the Sunday 04:00 maintenance window.
+FSTRIM_DROPIN = "/etc/systemd/system/fstrim.timer.d/60-sharedbox-offpeak.conf"
+FSTRIM_BODY = (
+    f"{MANAGED}: run SSD trim right before Sunday 04:00 maintenance so noncqtrim drives don't stall active agents\n"
+    "[Timer]\n"
+    "OnCalendar=\n"
+    "OnCalendar=Sun *-*-* 03:30:00\n"
+    "RandomizedDelaySec=10min\n"
+)
+
+
+def apply_fstrim_schedule():
+    if tune_setting("TUNE_FSTRIM", "auto") in ("0", "no", "off"):
+        return "fstrim schedule: off (TUNE_FSTRIM=0)"
+    ssd = any(read(f"{d}/queue/rotational") == "0" for d in glob.glob("/sys/block/*")
+              if not os.path.basename(d).startswith(("loop", "sr", "zram", "ram")))
+    if not ssd or not systemd_enabled("fstrim.timer"):
+        return "fstrim schedule: no SSD or fstrim.timer disabled, skipped"
+    changed = write_if_changed(FSTRIM_DROPIN, FSTRIM_BODY)
+    if changed:
+        subprocess.run(["systemctl", "daemon-reload"], capture_output=True)
+    return "fstrim schedule: Sun 03:30 off-peak" + (" (updated)" if changed else "")
+
+
+def check_fstrim_schedule():
+    if tune_setting("TUNE_FSTRIM", "auto") in ("0", "no", "off"):
+        return []
+    ssd = any(read(f"{d}/queue/rotational") == "0" for d in glob.glob("/sys/block/*")
+              if not os.path.basename(d).startswith(("loop", "sr", "zram", "ram")))
+    if not ssd or not systemd_enabled("fstrim.timer"):
+        return []
+    ok = read(FSTRIM_DROPIN, "") == FSTRIM_BODY.strip()
+    return [finding("SSD fstrim scheduled off-peak (Sun 03:30)", ok, "off-peak" if ok else "default Mon 00:00",
+                    "Sun 03:30", "non-queued TRIM on SATA SSDs stalls disk I/O for minutes if it runs during work",
+                    "treehouse")]
+
+
+CHECKS += [check_kvm, check_mitigations, check_kdump, check_sata_lpm, check_journald, check_nic,
+           check_nofile, check_agent_env, check_agent_caches, check_cpu_latency, check_git,
+           check_docker_pasta, check_fstrim_schedule, check_ssh, check_lru_ttl, check_flush]
 
 
 def cmd_apply(a):
     if os.geteuid() != 0:
         sys.exit("sharedbox-tune apply: needs root (install.sh and sharedbox-tune.service run it)")
     steps = (apply_swap, apply_zswap, apply_watchdog,   # swap first: zswap only does anything with swap
-             lambda: apply_earlyoom(install=a.install), apply_kvm, apply_kvm_rule, apply_mitigations, apply_nofile,
-             apply_agent_env, apply_ssh, apply_oom_keep, apply_lru_ttl, apply_governor)
+             lambda: apply_earlyoom(install=a.install), apply_kvm, apply_kvm_rule, apply_mitigations, apply_kdump,
+             apply_sata_lpm, apply_journald, apply_nic, apply_nofile, apply_agent_env, apply_agent_caches,
+             apply_cpu_latency, apply_git, apply_docker_pasta, apply_fstrim_schedule, apply_ssh, apply_oom_keep,
+             apply_lru_ttl, apply_governor)
     for step in steps:
         try:
             print(step())
@@ -1212,6 +1803,10 @@ def main():
     x = s.add_parser("apply")
     x.add_argument("--install", action="store_true", help="may install packages (earlyoom); install.sh passes it")
     x.set_defaults(fn=cmd_apply)
+    x = s.add_parser("nic-setup")
+    x.add_argument("iface", nargs="?", default="")
+    x.add_argument("--all", action="store_true")
+    x.set_defaults(fn=cmd_nic_setup)
     a = p.parse_args()
     a.fn(a)
 

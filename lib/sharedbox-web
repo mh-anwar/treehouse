@@ -4532,6 +4532,11 @@ def main():
     bind = CFG["WEB_BIND"]
     SELF_IP = sb.tailscale_ip4()
     if bind == "tailscale":
+        # At boot tailscaled can take a few seconds to publish its IP; wait briefly instead of exiting into RestartSec=10.
+        deadline = time.monotonic() + 15
+        while not SELF_IP and time.monotonic() < deadline:
+            time.sleep(0.5)
+            SELF_IP = sb.tailscale_ip4()
         bind = SELF_IP
         if not bind:
             sys.exit("tailscale IP not available yet")  # systemd restarts us

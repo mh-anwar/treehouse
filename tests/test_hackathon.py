@@ -1,7 +1,6 @@
 """`box hackathon check` (lib/sbhackathon.py) and the `box swarm` passthrough. Stdlib only, no network:
     python3 -m unittest discover -s tests -v"""
 
-import json
 import os
 import stat
 import subprocess

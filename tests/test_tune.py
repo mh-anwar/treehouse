@@ -226,5 +226,181 @@ class AuditSettings(unittest.TestCase):
         self.assertIn('MODE="0666"', open(tune.KVM_RULE).read())
 
 
+class FleetOptimizations(unittest.TestCase):
+    """kdump crashkernel strip, SATA LPM, journald cap, wired NIC tuning (paths and commands faked)."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.cmds = []
+        self.saved = (
+            tune.subprocess.run, tune.tune_setting, tune.virt, tune.read,
+            tune.KDUMP_DEFAULT, tune.KDUMP_GRUB_SRC, tune.KDUMP_GRUB_DROPIN, tune.CRASH_SIZE_SYS,
+            tune.SATA_LPM_RULE, tune.SATA_LPM_GLOB, tune.JOURNALD_DROPIN, tune.NIC_RULE,
+            tune.wired_ports, tune.ethtool_bin, tune.os.path.isdir,
+        )
+        j = lambda n: os.path.join(self.tmp, n)  # noqa: E731
+        self.setting = {}
+        tune.tune_setting = lambda key, default="auto": self.setting.get(key, default)
+        tune.virt = lambda: ""
+        tune.KDUMP_DEFAULT = j("kdump-tools")
+        tune.KDUMP_GRUB_SRC = j("grub.d/kdump-tools.cfg")
+        tune.KDUMP_GRUB_DROPIN = j("grub.d/zz-treehouse-no-kdump.cfg")
+        tune.CRASH_SIZE_SYS = j("kexec_crash_size")
+        tune.SATA_LPM_RULE = j("udev/65-sharedbox-sata-lpm.rules")
+        tune.SATA_LPM_GLOB = j("scsi/host*/link_power_management_policy")
+        tune.JOURNALD_DROPIN = j("journald.conf.d/60-sharedbox.conf")
+        tune.NIC_RULE = j("udev/90-sharedbox-nic.rules")
+        os.makedirs(j("grub.d"))
+        real_isdir = tune.os.path.isdir
+        tune.os.path.isdir = lambda p: True if p == "/etc/default/grub.d" else real_isdir(p)
+        tune.subprocess.run = lambda cmd, **k: (self.cmds.append(cmd), tune.subprocess.CompletedProcess(cmd, 0, "", ""))[1]
+
+    def tearDown(self):
+        (
+            tune.subprocess.run, tune.tune_setting, tune.virt, tune.read,
+            tune.KDUMP_DEFAULT, tune.KDUMP_GRUB_SRC, tune.KDUMP_GRUB_DROPIN, tune.CRASH_SIZE_SYS,
+            tune.SATA_LPM_RULE, tune.SATA_LPM_GLOB, tune.JOURNALD_DROPIN, tune.NIC_RULE,
+            tune.wired_ports, tune.ethtool_bin, tune.os.path.isdir,
+        ) = self.saved
+
+    def test_kdump_stripped_by_default_and_kept_when_opted_in(self):
+        open(tune.KDUMP_GRUB_SRC, "w").write('GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT crashkernel=512M"\n')
+        open(tune.CRASH_SIZE_SYS, "w").write(str(512 * 1024 * 1024))
+        self.assertIn("stripped", tune.apply_kdump())
+        self.assertTrue(os.path.exists(tune.KDUMP_GRUB_DROPIN))
+        self.assertIn("crashkernel=*", open(tune.KDUMP_GRUB_DROPIN).read())
+        self.assertTrue(tune.check_kdump()[0]["ok"])
+
+        self.setting["TUNE_KDUMP"] = "keep"
+        self.assertIn("restored", tune.apply_kdump())
+        self.assertFalse(os.path.exists(tune.KDUMP_GRUB_DROPIN))
+
+    def test_sata_lpm_sets_all_hosts_and_rule(self):
+        for h in ("host0", "host1"):
+            d = os.path.join(self.tmp, "scsi", h)
+            os.makedirs(d)
+            open(os.path.join(d, "link_power_management_policy"), "w").write("keep_firmware_settings\n")
+        self.assertIn("updated 2", tune.apply_sata_lpm())
+        self.assertTrue(os.path.exists(tune.SATA_LPM_RULE))
+        self.assertTrue(tune.check_sata_lpm()[0]["ok"])
+
+    def test_journald_cap_written_once(self):
+        self.assertIn("updated", tune.apply_journald())
+        self.assertIn("SystemMaxUse=200M", open(tune.JOURNALD_DROPIN).read())
+        self.assertNotIn("updated", tune.apply_journald())
+        self.assertTrue(tune.check_journald()[0]["ok"])
+
+    def test_nic_live_and_full_tuning(self):
+        tune.wired_ports = lambda: ["eno1"]
+        tune.ethtool_bin = lambda: "/usr/sbin/ethtool"
+        real_exists = tune.os.path.exists
+        tune.os.path.exists = lambda p: True if p == "/sys/class/net/eno1/device" else real_exists(p)
+        try:
+            def fake_run(cmd, **k):
+                self.cmds.append(cmd)
+                if cmd[1] == "-k":
+                    return tune.subprocess.CompletedProcess(cmd, 0, "rx-udp-gro-forwarding: off\nrx-gro-list: on\n", "")
+                if cmd[1] == "-g":
+                    return tune.subprocess.CompletedProcess(
+                        cmd, 0, "Pre-set maximums:\nRX: 4096\nTX: 4096\nCurrent hardware settings:\nRX: 256\nTX: 256\n", ""
+                    )
+                if cmd[1] == "--show-eee":
+                    return tune.subprocess.CompletedProcess(cmd, 0, "EEE status: enabled - active\n", "")
+                return tune.subprocess.CompletedProcess(cmd, 0, "", "")
+
+            tune.subprocess.run = fake_run
+            msg = tune.apply_nic()
+            self.assertIn("udp-gro-forwarding", msg)
+            self.assertTrue(os.path.exists(tune.NIC_RULE))
+            # Live apply must NOT touch rings or EEE (no link drop)
+            self.assertFalse(any(c[1] in ("-G", "--set-eee") for c in self.cmds if len(c) > 1))
+
+            done = tune.tune_nic_iface("eno1", live_only=False)
+            self.assertIn("rings=4096/4096", done)
+            self.assertIn("eee=off", done)
+        finally:
+            tune.os.path.exists = real_exists
+
+
+class AgentLayerOptimizations(unittest.TestCase):
+    """Per-user Node compile cache, Intel EPB + cpuidle teo, system git perf, rootless Docker pasta,
+    off-peak fstrim, extended earlyoom and vhost udev rules (paths and commands faked)."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.saved = (
+            tune.subprocess.run, tune.tune_setting, tune.systemd_enabled,
+            tune.CACHE_ENV_D, tune.CACHE_PROFILE, tune.EPB_GLOB, tune.CPUIDLE_CUR, tune.CPUIDLE_AVAIL,
+            tune.GIT_SYSTEM_CONFIG, tune.DOCKER_PASTA_DROPIN, tune.PASTA_BIN, tune.DOCKER_ROOTLESS_BIN,
+            tune.FSTRIM_DROPIN, tune.KVM_RULE, tune.KVM_DEV, tune.VHOST_DEVS,
+        )
+        j = lambda n: os.path.join(self.tmp, n)  # noqa: E731
+        self.setting = {}
+        tune.tune_setting = lambda key, default="auto": self.setting.get(key, default)
+        tune.CACHE_ENV_D, tune.CACHE_PROFILE = j("env.d/caches.conf"), j("profile.d/caches.sh")
+        tune.EPB_GLOB = j("cpu/cpu*/power/energy_perf_bias")
+        tune.CPUIDLE_CUR, tune.CPUIDLE_AVAIL = j("cpuidle/current_governor"), j("cpuidle/available_governors")
+        tune.GIT_SYSTEM_CONFIG = j("gitconfig")
+        tune.DOCKER_PASTA_DROPIN = j("systemd/user/docker.service.d/60-sharedbox-pasta.conf")
+        tune.PASTA_BIN, tune.DOCKER_ROOTLESS_BIN = j("bin/pasta"), j("bin/dockerd-rootless.sh")
+        tune.FSTRIM_DROPIN = j("systemd/system/fstrim.timer.d/60-sharedbox-offpeak.conf")
+        tune.KVM_RULE, tune.KVM_DEV, tune.VHOST_DEVS = j("udev/kvm.rules"), j("dev/kvm"), (j("dev/vhost-net"),)
+
+    def tearDown(self):
+        (
+            tune.subprocess.run, tune.tune_setting, tune.systemd_enabled,
+            tune.CACHE_ENV_D, tune.CACHE_PROFILE, tune.EPB_GLOB, tune.CPUIDLE_CUR, tune.CPUIDLE_AVAIL,
+            tune.GIT_SYSTEM_CONFIG, tune.DOCKER_PASTA_DROPIN, tune.PASTA_BIN, tune.DOCKER_ROOTLESS_BIN,
+            tune.FSTRIM_DROPIN, tune.KVM_RULE, tune.KVM_DEV, tune.VHOST_DEVS,
+        ) = self.saved
+
+    def test_agent_caches_and_off_switch(self):
+        self.assertIn("updated", tune.apply_agent_caches())
+        self.assertIn("NODE_COMPILE_CACHE=${HOME}/.cache/node-compile-cache", open(tune.CACHE_ENV_D).read())
+        self.assertIn("NODE_COMPILE_CACHE", open(tune.CACHE_PROFILE).read())
+        self.assertTrue(tune.check_agent_caches()[0]["ok"])
+        self.setting["TUNE_AGENT_CACHES"] = "0"
+        tune.apply_agent_caches()
+        self.assertFalse(os.path.exists(tune.CACHE_ENV_D))
+
+    def test_cpu_latency_epb_and_teo(self):
+        os.makedirs(os.path.join(self.tmp, "cpu/cpu0/power"))
+        os.makedirs(os.path.join(self.tmp, "cpuidle"))
+        epb = os.path.join(self.tmp, "cpu/cpu0/power/energy_perf_bias")
+        open(epb, "w").write("6\n")
+        open(tune.CPUIDLE_AVAIL, "w").write("ladder menu teo\n")
+        open(tune.CPUIDLE_CUR, "w").write("menu\n")
+        msg = tune.apply_cpu_latency()
+        self.assertIn("EPB=0", msg)
+        self.assertIn("cpuidle=teo", msg)
+        self.assertEqual(open(epb).read().strip(), "0")
+        self.assertEqual(open(tune.CPUIDLE_CUR).read().strip(), "teo")
+        self.assertTrue(all(f["ok"] for f in tune.check_cpu_latency()))
+
+    def test_git_system_perf_defaults(self):
+        self.assertIn("updated", tune.apply_git())
+        self.assertTrue(tune.check_git()[0]["ok"])
+        self.assertNotIn("updated", tune.apply_git())
+
+    def test_docker_pasta_dropin(self):
+        os.makedirs(os.path.join(self.tmp, "bin"))
+        open(tune.PASTA_BIN, "w").close()
+        open(tune.DOCKER_ROOTLESS_BIN, "w").close()
+        self.assertIn("written", tune.apply_docker_pasta())
+        self.assertIn("DOCKERD_ROOTLESS_ROOTLESSKIT_NET=pasta", open(tune.DOCKER_PASTA_DROPIN).read())
+        self.assertTrue(tune.check_docker_pasta()[0]["ok"])
+
+    def test_earlyoom_protects_live_agent_comms_and_kvm_vhost(self):
+        for comm in ("antigravity", "MainThread", "sharedbox-gate", "sharedbox-netgu", "t3-resource-mon",
+                     "cloudflared", "rootlesskit", "pasta.*", "clang[+][+]", "g[+][+]"):
+            self.assertIn(comm, tune.EARLYOOM_ARGS)
+        self.assertNotIn("\\+", tune.EARLYOOM_ARGS)
+        tune.subprocess.run = lambda cmd, **k: tune.subprocess.CompletedProcess(cmd, 0, "", "")
+        tune.apply_kvm_rule()
+        body = open(tune.KVM_RULE).read()
+        self.assertIn('KERNEL=="vhost-net"', body)
+        self.assertIn('KERNEL=="vhost-vsock"', body)
+
+
 if __name__ == "__main__":
     unittest.main()

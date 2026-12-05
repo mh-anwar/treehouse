@@ -6,5 +6,6 @@ After=network.target
 Type=oneshot
 ExecStart=/usr/lib/sharedbox/sharedbox-netguard tick
 SyslogIdentifier=sharedbox-netguard
+LogLevelMax=warning
 # restarting networkd/tailscaled and a USB re-plug take a while; a stuck command must not block the next tick forever
 TimeoutStartSec=5min
