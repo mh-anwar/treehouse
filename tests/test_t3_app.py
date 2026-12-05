@@ -31,15 +31,33 @@ def tearDownModule():
 
 
 class T3Urls(unittest.TestCase):
-    def setUp(self):  # no Tailscale https here unless a test says so
-        patcher = unittest.mock.patch.object(box.sb, "t3_https_origin", return_value="")
-        patcher.start()
-        self.addCleanup(patcher.stop)
+    def setUp(self):  # no Tailscale https/MagicDNS here unless a test says so
+        for attr in ("t3_https_origin", "ts_dns_name"):
+            p = unittest.mock.patch.object(box.sb, attr, return_value="")
+            p.start()
+            self.addCleanup(p.stop)
 
     def test_https_origin_when_served(self):
         with unittest.mock.patch.object(box.sb, "t3_https_origin", return_value="https://m.tn.ts.net:13773"):
             self.assertEqual(box.public_t3_url("http://100.64.0.5:3774/pair#token=abc", "100.64.0.5", 3773),
                              "https://m.tn.ts.net:13773/pair#token=abc")
+
+    def test_magicdns_fallback_without_https(self):
+        with unittest.mock.patch.object(box.sb, "ts_dns_name", return_value="m.tn.ts.net"):
+            self.assertEqual(box.public_t3_url("http://100.64.0.5:3774/pair#token=abc", "100.64.0.5", 3773),
+                             "http://m.tn.ts.net:3773/pair#token=abc")
+
+    def test_pair_passes_base_dir_and_surfaces_error(self):
+        seen = {}
+        def fake_run(cmd, **kw):
+            seen["cmd"] = cmd
+            return unittest.mock.Mock(stdout="", stderr="ERROR: NoRunningServerError\n")
+        with unittest.mock.patch.object(box.subprocess, "run", side_effect=fake_run):
+            url, why = box.t3_pair_run("100.64.0.5", {}, "5m", "lbl", {"T3CODE_HOME": "/tmp/custom-t3"})
+        self.assertIsNone(url)
+        self.assertIn("NoRunningServerError", why)
+        self.assertIn("--base-dir", seen["cmd"])
+        self.assertIn("/tmp/custom-t3", seen["cmd"])
 
     def test_public_port_rewrite(self):
         # `t3 pair` prints T3's own (inner) port; people connect to the block's first port on the Tailscale IP
