@@ -233,7 +233,7 @@ class PairVersionSkew(unittest.TestCase):
 
     def test_other_failures_untouched(self):
         (url, why), restarts = self.run_pair([(None, "something else")], busy=False)
-        self.assertEqual((url, why, restarts), (None, "", 0))
+        self.assertEqual((url, why, restarts), (None, "something else", 0))
 
 
 class T3Https(unittest.TestCase):
