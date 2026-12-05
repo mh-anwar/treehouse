@@ -42,6 +42,26 @@ class NestedCaches(unittest.TestCase):
         self.assertNotIn("ms-playwright", gone)
         self.assertTrue(os.path.isdir(os.path.join(self.home, ".cache", "ms-playwright", "chromium-1254")))
 
+    def test_nested_claude_tmp_prunes_only_stale_projects(self):
+        tmp = tempfile.mkdtemp(prefix="sbtmp-")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        cdir = os.path.join(tmp, f"claude-{os.getuid()}")
+        for name, age in (("-old-proj", 5), ("-active-proj", 0)):
+            d = os.path.join(cdir, name)
+            os.makedirs(d)
+            f = os.path.join(d, "blob")
+            open(f, "w").write("x" * 1000)
+            t = time.time() - age * DAY
+            os.utime(f, (t, t))
+            os.utime(d, (t, t))
+        os.utime(cdir, (time.time(), time.time()))
+        plan = {"cache_ttl_days": 7, "tmp_ttl_days": 2, "tmp_dirs": [tmp]}
+        rows = sbclean.clean_caches(plan, self.home, time.time(), set(), False, False)
+        gone = {os.path.basename(r["path"]) for r in rows}
+        self.assertIn("-old-proj", gone)
+        self.assertNotIn("-active-proj", gone)
+        self.assertTrue(os.path.isdir(os.path.join(cdir, "-active-proj")))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -226,5 +226,101 @@ class AuditSettings(unittest.TestCase):
         self.assertIn('MODE="0666"', open(tune.KVM_RULE).read())
 
 
+class FleetOptimizations(unittest.TestCase):
+    """kdump crashkernel strip, SATA LPM, journald cap, wired NIC tuning (paths and commands faked)."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.cmds = []
+        self.saved = (
+            tune.subprocess.run, tune.tune_setting, tune.virt, tune.read,
+            tune.KDUMP_DEFAULT, tune.KDUMP_GRUB_SRC, tune.KDUMP_GRUB_DROPIN, tune.CRASH_SIZE_SYS,
+            tune.SATA_LPM_RULE, tune.SATA_LPM_GLOB, tune.JOURNALD_DROPIN, tune.NIC_RULE,
+            tune.wired_ports, tune.ethtool_bin, tune.os.path.isdir,
+        )
+        j = lambda n: os.path.join(self.tmp, n)  # noqa: E731
+        self.setting = {}
+        tune.tune_setting = lambda key, default="auto": self.setting.get(key, default)
+        tune.virt = lambda: ""
+        tune.KDUMP_DEFAULT = j("kdump-tools")
+        tune.KDUMP_GRUB_SRC = j("grub.d/kdump-tools.cfg")
+        tune.KDUMP_GRUB_DROPIN = j("grub.d/zz-treehouse-no-kdump.cfg")
+        tune.CRASH_SIZE_SYS = j("kexec_crash_size")
+        tune.SATA_LPM_RULE = j("udev/65-sharedbox-sata-lpm.rules")
+        tune.SATA_LPM_GLOB = j("scsi/host*/link_power_management_policy")
+        tune.JOURNALD_DROPIN = j("journald.conf.d/60-sharedbox.conf")
+        tune.NIC_RULE = j("udev/90-sharedbox-nic.rules")
+        os.makedirs(j("grub.d"))
+        real_isdir = tune.os.path.isdir
+        tune.os.path.isdir = lambda p: True if p == "/etc/default/grub.d" else real_isdir(p)
+        tune.subprocess.run = lambda cmd, **k: (self.cmds.append(cmd), tune.subprocess.CompletedProcess(cmd, 0, "", ""))[1]
+
+    def tearDown(self):
+        (
+            tune.subprocess.run, tune.tune_setting, tune.virt, tune.read,
+            tune.KDUMP_DEFAULT, tune.KDUMP_GRUB_SRC, tune.KDUMP_GRUB_DROPIN, tune.CRASH_SIZE_SYS,
+            tune.SATA_LPM_RULE, tune.SATA_LPM_GLOB, tune.JOURNALD_DROPIN, tune.NIC_RULE,
+            tune.wired_ports, tune.ethtool_bin, tune.os.path.isdir,
+        ) = self.saved
+
+    def test_kdump_stripped_by_default_and_kept_when_opted_in(self):
+        open(tune.KDUMP_GRUB_SRC, "w").write('GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT crashkernel=512M"\n')
+        open(tune.CRASH_SIZE_SYS, "w").write(str(512 * 1024 * 1024))
+        self.assertIn("stripped", tune.apply_kdump())
+        self.assertTrue(os.path.exists(tune.KDUMP_GRUB_DROPIN))
+        self.assertIn("crashkernel=*", open(tune.KDUMP_GRUB_DROPIN).read())
+        self.assertTrue(tune.check_kdump()[0]["ok"])
+
+        self.setting["TUNE_KDUMP"] = "keep"
+        self.assertIn("restored", tune.apply_kdump())
+        self.assertFalse(os.path.exists(tune.KDUMP_GRUB_DROPIN))
+
+    def test_sata_lpm_sets_all_hosts_and_rule(self):
+        for h in ("host0", "host1"):
+            d = os.path.join(self.tmp, "scsi", h)
+            os.makedirs(d)
+            open(os.path.join(d, "link_power_management_policy"), "w").write("keep_firmware_settings\n")
+        self.assertIn("updated 2", tune.apply_sata_lpm())
+        self.assertTrue(os.path.exists(tune.SATA_LPM_RULE))
+        self.assertTrue(tune.check_sata_lpm()[0]["ok"])
+
+    def test_journald_cap_written_once(self):
+        self.assertIn("updated", tune.apply_journald())
+        self.assertIn("SystemMaxUse=200M", open(tune.JOURNALD_DROPIN).read())
+        self.assertNotIn("updated", tune.apply_journald())
+        self.assertTrue(tune.check_journald()[0]["ok"])
+
+    def test_nic_live_and_full_tuning(self):
+        tune.wired_ports = lambda: ["eno1"]
+        tune.ethtool_bin = lambda: "/usr/sbin/ethtool"
+        real_exists = tune.os.path.exists
+        tune.os.path.exists = lambda p: True if p == "/sys/class/net/eno1/device" else real_exists(p)
+        try:
+            def fake_run(cmd, **k):
+                self.cmds.append(cmd)
+                if cmd[1] == "-k":
+                    return tune.subprocess.CompletedProcess(cmd, 0, "rx-udp-gro-forwarding: off\nrx-gro-list: on\n", "")
+                if cmd[1] == "-g":
+                    return tune.subprocess.CompletedProcess(
+                        cmd, 0, "Pre-set maximums:\nRX: 4096\nTX: 4096\nCurrent hardware settings:\nRX: 256\nTX: 256\n", ""
+                    )
+                if cmd[1] == "--show-eee":
+                    return tune.subprocess.CompletedProcess(cmd, 0, "EEE status: enabled - active\n", "")
+                return tune.subprocess.CompletedProcess(cmd, 0, "", "")
+
+            tune.subprocess.run = fake_run
+            msg = tune.apply_nic()
+            self.assertIn("udp-gro-forwarding", msg)
+            self.assertTrue(os.path.exists(tune.NIC_RULE))
+            # Live apply must NOT touch rings or EEE (no link drop)
+            self.assertFalse(any(c[1] in ("-G", "--set-eee") for c in self.cmds if len(c) > 1))
+
+            done = tune.tune_nic_iface("eno1", live_only=False)
+            self.assertIn("rings=4096/4096", done)
+            self.assertIn("eee=off", done)
+        finally:
+            tune.os.path.exists = real_exists
+
+
 if __name__ == "__main__":
     unittest.main()

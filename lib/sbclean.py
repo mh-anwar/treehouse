@@ -496,6 +496,7 @@ def clean_caches(plan, home, now, cwds, over, dry):
 
     # 2. /tmp and /var/tmp leftovers owned by me
     me = os.getuid()
+    claude_dir = f"claude-{me}"
     for t in plan.get("tmp_dirs", ["/tmp", "/var/tmp"]):
         try:
             entries = list(os.scandir(t))
@@ -506,6 +507,20 @@ def clean_caches(plan, home, now, cwds, over, dry):
                 continue
             st = _lstat(e.path)
             if not st or st.st_uid != me or stat.S_ISSOCK(st.st_mode):
+                continue
+            # Claude Code nests every project's scratchpad under one /tmp/claude-<uid> folder, so the parent stays
+            # hot while any session runs; judge each child folder on its own so dead scratchpads don't sit in tmpfs RAM.
+            if e.name == claude_dir and stat.S_ISDIR(st.st_mode):
+                try:
+                    children = list(os.scandir(e.path))
+                except OSError:
+                    continue
+                for c in children:
+                    cst = _lstat(c.path)
+                    if not cst or cst.st_uid != me or stat.S_ISSOCK(cst.st_mode):
+                        continue
+                    if now - last_used(c.path) > tmp_ttl and not _inside(c.path, cwds):
+                        rm(c.path, "tmp")
                 continue
             if now - last_used(e.path) > tmp_ttl and not _inside(e.path, cwds):
                 rm(e.path, "tmp")
