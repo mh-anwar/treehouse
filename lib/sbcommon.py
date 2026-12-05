@@ -1103,11 +1103,17 @@ def t3_https_port(port):
     return port + 10000 if port < 10000 else port + 20000
 
 
+def ts_dns_name(status=None):
+    """This machine's Tailscale MagicDNS name (<host>.<tailnet>.ts.net), or ""."""
+    st = status if status is not None else tailscale_status()
+    return str(((st or {}).get("Self") or {}).get("DNSName") or "").rstrip(".")
+
+
 def ts_https_name(status=None):
     """This machine's MagicDNS name when the tailnet can issue it an https certificate (HTTPS on in the admin
     console), else "". `status` is `tailscale status --json` (read when omitted)."""
     st = status if status is not None else tailscale_status()
-    name = str(((st or {}).get("Self") or {}).get("DNSName") or "").rstrip(".")
+    name = ts_dns_name(st)
     return name if name and name in ((st or {}).get("CertDomains") or ()) else ""
 
 

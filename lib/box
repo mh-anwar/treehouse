@@ -1595,8 +1595,8 @@ def t3_live_env(host, env):
 
 def public_t3_url(url, host, port):
     """`t3 pair` prints T3's own port; people connect to the public one: its https address on the machine's
-    Tailscale name when the janitor serves it (sb.t3_https_origin: the T3 app and T3's links between machines refuse
-    plain http to a bare 100.x address), else http on the Tailscale IP."""
+    Tailscale name when served (sb.t3_https_origin), else http on the MagicDNS name (*.ts.net, which T3 0.1.13+
+    accepts for machine-to-machine links unlike a bare 100.x IPv4), else http on the Tailscale IP."""
     u = urllib.parse.urlsplit(url)
     if not u.netloc:
         return url
@@ -1604,7 +1604,8 @@ def public_t3_url(url, host, port):
     if https:
         h = urllib.parse.urlsplit(https)
         return urllib.parse.urlunsplit(u._replace(scheme=h.scheme, netloc=h.netloc))
-    return urllib.parse.urlunsplit(u._replace(netloc=f"{host}:{port}"))
+    dns = sb.ts_dns_name()
+    return urllib.parse.urlunsplit(u._replace(netloc=f"{dns or host}:{port}"))
 
 
 T3_SKEW = "ServerOwnsDatabaseError"  # `t3 pair` from a newer T3 than the server that's still running
@@ -1612,8 +1613,9 @@ T3_SKEW = "ServerOwnsDatabaseError"  # `t3 pair` from a newer T3 than the server
 
 def t3_pair_once(ttl, label, run_env):
     """(pairing URL or None, t3's output) from one `t3 pair`."""
-    r = subprocess.run(["t3", "pair", "--ttl", ttl, "--label", label], env=run_env, capture_output=True, text=True,
-                       errors="replace", timeout=60, stdin=subprocess.DEVNULL)
+    base_dir = run_env.get("T3CODE_HOME") or os.path.join(HOME, ".t3")
+    r = subprocess.run(["t3", "pair", "--base-dir", base_dir, "--ttl", ttl, "--label", label], env=run_env,
+                       capture_output=True, text=True, errors="replace", timeout=60, stdin=subprocess.DEVNULL)
     url = next((ln.split(":", 1)[1].strip() for ln in r.stdout.splitlines() if ln.startswith("Pairing URL:")), None)
     return url, r.stderr + r.stdout
 
@@ -1624,7 +1626,7 @@ def t3_pair_run(host, env, ttl, label, run_env):
     turn is running, restart T3 on the installed version and try once more; never under a working agent."""
     url, out = t3_pair_once(ttl, label, run_env)
     if url or T3_SKEW not in out:
-        return url, ""
+        return url, "" if url else t3_error_line(out)
     if t3_db_state()[0]:
         return None, ("Your T3 on this machine is still running an older version, and an agent is working in it right now. It "
                       "moves to the new version when it next restarts: try again once the agent has finished.")
