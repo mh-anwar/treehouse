@@ -322,5 +322,83 @@ class FleetOptimizations(unittest.TestCase):
             tune.os.path.exists = real_exists
 
 
+class AgentLayerOptimizations(unittest.TestCase):
+    """Per-user Node compile cache, Intel EPB + cpuidle teo, system git perf, rootless Docker pasta,
+    off-peak fstrim, extended earlyoom and vhost udev rules (paths and commands faked)."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.saved = (
+            tune.subprocess.run, tune.tune_setting, tune.systemd_enabled,
+            tune.CACHE_ENV_D, tune.CACHE_PROFILE, tune.EPB_GLOB, tune.CPUIDLE_CUR, tune.CPUIDLE_AVAIL,
+            tune.GIT_SYSTEM_CONFIG, tune.DOCKER_PASTA_DROPIN, tune.PASTA_BIN, tune.DOCKER_ROOTLESS_BIN,
+            tune.FSTRIM_DROPIN, tune.KVM_RULE, tune.KVM_DEV, tune.VHOST_DEVS,
+        )
+        j = lambda n: os.path.join(self.tmp, n)  # noqa: E731
+        self.setting = {}
+        tune.tune_setting = lambda key, default="auto": self.setting.get(key, default)
+        tune.CACHE_ENV_D, tune.CACHE_PROFILE = j("env.d/caches.conf"), j("profile.d/caches.sh")
+        tune.EPB_GLOB = j("cpu/cpu*/power/energy_perf_bias")
+        tune.CPUIDLE_CUR, tune.CPUIDLE_AVAIL = j("cpuidle/current_governor"), j("cpuidle/available_governors")
+        tune.GIT_SYSTEM_CONFIG = j("gitconfig")
+        tune.DOCKER_PASTA_DROPIN = j("systemd/user/docker.service.d/60-sharedbox-pasta.conf")
+        tune.PASTA_BIN, tune.DOCKER_ROOTLESS_BIN = j("bin/pasta"), j("bin/dockerd-rootless.sh")
+        tune.FSTRIM_DROPIN = j("systemd/system/fstrim.timer.d/60-sharedbox-offpeak.conf")
+        tune.KVM_RULE, tune.KVM_DEV, tune.VHOST_DEVS = j("udev/kvm.rules"), j("dev/kvm"), (j("dev/vhost-net"),)
+
+    def tearDown(self):
+        (
+            tune.subprocess.run, tune.tune_setting, tune.systemd_enabled,
+            tune.CACHE_ENV_D, tune.CACHE_PROFILE, tune.EPB_GLOB, tune.CPUIDLE_CUR, tune.CPUIDLE_AVAIL,
+            tune.GIT_SYSTEM_CONFIG, tune.DOCKER_PASTA_DROPIN, tune.PASTA_BIN, tune.DOCKER_ROOTLESS_BIN,
+            tune.FSTRIM_DROPIN, tune.KVM_RULE, tune.KVM_DEV, tune.VHOST_DEVS,
+        ) = self.saved
+
+    def test_agent_caches_and_off_switch(self):
+        self.assertIn("updated", tune.apply_agent_caches())
+        self.assertIn("NODE_COMPILE_CACHE=${HOME}/.cache/node-compile-cache", open(tune.CACHE_ENV_D).read())
+        self.assertIn("UV_LINK_MODE", open(tune.CACHE_PROFILE).read())
+        self.assertTrue(tune.check_agent_caches()[0]["ok"])
+        self.setting["TUNE_AGENT_CACHES"] = "0"
+        tune.apply_agent_caches()
+        self.assertFalse(os.path.exists(tune.CACHE_ENV_D))
+
+    def test_cpu_latency_epb_and_teo(self):
+        os.makedirs(os.path.join(self.tmp, "cpu/cpu0/power"))
+        os.makedirs(os.path.join(self.tmp, "cpuidle"))
+        epb = os.path.join(self.tmp, "cpu/cpu0/power/energy_perf_bias")
+        open(epb, "w").write("6\n")
+        open(tune.CPUIDLE_AVAIL, "w").write("ladder menu teo\n")
+        open(tune.CPUIDLE_CUR, "w").write("menu\n")
+        msg = tune.apply_cpu_latency()
+        self.assertIn("EPB=0", msg)
+        self.assertIn("cpuidle=teo", msg)
+        self.assertEqual(open(epb).read().strip(), "0")
+        self.assertEqual(open(tune.CPUIDLE_CUR).read().strip(), "teo")
+        self.assertTrue(all(f["ok"] for f in tune.check_cpu_latency()))
+
+    def test_git_system_perf_defaults(self):
+        self.assertIn("updated", tune.apply_git())
+        self.assertTrue(tune.check_git()[0]["ok"])
+        self.assertNotIn("updated", tune.apply_git())
+
+    def test_docker_pasta_dropin(self):
+        os.makedirs(os.path.join(self.tmp, "bin"))
+        open(tune.PASTA_BIN, "w").close()
+        open(tune.DOCKER_ROOTLESS_BIN, "w").close()
+        self.assertIn("written", tune.apply_docker_pasta())
+        self.assertIn("DOCKERD_ROOTLESS_ROOTLESSKIT_NET=pasta", open(tune.DOCKER_PASTA_DROPIN).read())
+        self.assertTrue(tune.check_docker_pasta()[0]["ok"])
+
+    def test_earlyoom_protects_live_agent_comms_and_kvm_vhost(self):
+        for comm in ("antigravity", "MainThread", "sharedbox-gate", "cloudflared", "rootlesskit"):
+            self.assertIn(comm, tune.EARLYOOM_ARGS)
+        tune.subprocess.run = lambda cmd, **k: tune.subprocess.CompletedProcess(cmd, 0, "", "")
+        tune.apply_kvm_rule()
+        body = open(tune.KVM_RULE).read()
+        self.assertIn('KERNEL=="vhost-net"', body)
+        self.assertIn('KERNEL=="vhost-vsock"', body)
+
+
 if __name__ == "__main__":
     unittest.main()

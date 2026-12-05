@@ -65,6 +65,7 @@ KNOWN = [
     ("opencode", "opencode"), ("node", "Node.js"), ("npm", "npm"), ("python3", "Python"),
     ("uv", "uv"), ("pipx", "pipx"), ("git", "git"), ("gh", "GitHub CLI"), ("tmux", "tmux"),
     ("rg", "ripgrep"), ("fdfind", "fd"), ("jq", "jq"), ("sqlite3", "sqlite3"), ("gcc", "gcc"),
+    ("mold", "mold"), ("ld.lld", "lld"), ("ccache", "ccache"),
     ("make", "make"), ("java", "Java"), ("go", "Go"), ("rustup", "rustup"),
     ("sdkmanager", "Android SDK"), ("xvfb-run", "Xvfb"), ("antigravity", "Antigravity CLI"),
 ]
@@ -780,6 +781,101 @@ def uv_install(dry):
               "`sudo sharedbox-tools install`", file=sys.stderr)
 
 
+# ---------- GitHub CLI (gh): official release ahead of lagging distro packages ----------
+GH_ROOT = "/opt/sharedbox/gh"
+GH_ARCH = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}
+GH_MAX = 100 << 20
+
+
+def gh_latest():
+    arch = GH_ARCH.get(platform.machine().lower())
+    if not arch:
+        raise RuntimeError(f"no gh build for this CPU ({platform.machine()})")
+    with http_get("https://api.github.com/repos/cli/cli/releases/latest", timeout=60) as r:
+        data = json.loads(r.read(1 << 20) or b"{}")
+    tag = str(data.get("tag_name") or "").lstrip("v")
+    if not VERSION_RE.fullmatch(tag):
+        raise RuntimeError(f"unexpected gh release tag: {tag!r}")
+    tar_name = f"gh_{tag}_linux_{arch}.tar.gz"
+    chk_name = f"gh_{tag}_checksums.txt"
+    assets = {a.get("name"): a.get("browser_download_url") for a in (data.get("assets") or [])}
+    tar_url, chk_url = assets.get(tar_name), assets.get(chk_name)
+    if not (tar_url and chk_url and tar_url.startswith("https://") and chk_url.startswith("https://")):
+        raise RuntimeError(f"gh {tag}: missing {tar_name} or {chk_name}")
+    with http_get(chk_url, timeout=60) as r:
+        chks = r.read(1 << 18).decode("utf-8", "replace")
+    m = re.search(rf"^([0-9a-f]{{64}})\s+{re.escape(tar_name)}$", chks, re.M)
+    if not m:
+        raise RuntimeError(f"gh {tag}: no sha256 for {tar_name}")
+    return tag, tar_url, m.group(1), arch
+
+
+def gh_install(cfg, dry):
+    if str(cfg.get("TOOLS_GH", "1")).strip().lower() in ("0", "no", "off", ""):
+        return "gh: the distro's (TOOLS_GH=0)"
+    ver, url, sha, arch = gh_latest()
+    final = f"{GH_ROOT}/v{ver}"
+    if not os.path.exists(os.path.join(final, ".sharedbox-complete")):
+        if dry:
+            print(f"    would download {url} (sha256 checked) into {final}")
+            return f"gh {ver} (dry run)"
+        os.makedirs(GH_ROOT, mode=0o755, exist_ok=True)
+        tmp = f"{final}.tmp-{os.getpid()}"
+        shutil.rmtree(tmp, ignore_errors=True)
+        os.makedirs(tmp, mode=0o755)
+        try:
+            tgz = os.path.join(tmp, ".download.tar.gz")
+            h, size = hashlib.sha256(), 0
+            with http_get(url, timeout=300) as r, open(tgz, "wb") as f:
+                for chunk in iter(lambda: r.read(1 << 20), b""):
+                    size += len(chunk)
+                    if size > GH_MAX:
+                        raise RuntimeError(f"gh {ver}: download larger than {GH_MAX >> 20} MB")
+                    h.update(chunk)
+                    f.write(chunk)
+            if not hmac.compare_digest(h.hexdigest(), sha):
+                raise RuntimeError(f"gh {ver}: checksum mismatch, download refused")
+            top = f"gh_{ver}_linux_{arch}"
+            with tarfile.open(tgz, "r:gz") as tf:
+                if any(not (m.name == top or m.name.startswith(top + "/")) for m in tf.getmembers()):
+                    raise RuntimeError(f"gh {ver}: unexpected paths in archive")
+                tf.extractall(tmp, filter="data")
+            os.unlink(tgz)
+            src = os.path.join(tmp, top)
+            bin_path = os.path.join(src, "bin", "gh")
+            r = subprocess.run([bin_path, "--version"], capture_output=True, text=True, timeout=30)
+            if r.returncode != 0 or ver not in (r.stdout + r.stderr):
+                raise RuntimeError(f"gh {ver}: `gh --version` failed: {(r.stdout or r.stderr).strip()[:80]!r}")
+            open(os.path.join(src, ".sharedbox-complete"), "w").close()
+            subprocess.run(["chmod", "-R", "a+rX,go-w", src], check=False)
+            shutil.rmtree(final, ignore_errors=True)
+            os.rename(src, final)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+    if dry:
+        return f"gh {ver}"
+    cur = os.path.join(GH_ROOT, "current")
+    if not (os.path.islink(cur) and os.readlink(cur) == final):
+        tmp_l = cur + ".sbtmp"
+        if os.path.lexists(tmp_l):
+            os.unlink(tmp_l)
+        os.symlink(final, tmp_l)
+        os.replace(tmp_l, cur)
+    dst, want = "/usr/local/bin/gh", f"{GH_ROOT}/current/bin/gh"
+    if not (os.path.islink(dst) and os.readlink(dst) == want):
+        if not os.path.lexists(dst) or (os.path.islink(dst) and os.readlink(dst).startswith(GH_ROOT)):
+            tmp_b = dst + ".sbtmp"
+            if os.path.lexists(tmp_b):
+                os.unlink(tmp_b)
+            os.symlink(want, tmp_b)
+            os.replace(tmp_b, dst)
+    olds = sorted((d for d in os.listdir(GH_ROOT) if re.fullmatch(r"v\d+\.\d+\.\d+", d) and
+                   os.path.join(GH_ROOT, d) != final), key=lambda d: vkey(d[1:]))
+    for d in olds[:-1]:
+        shutil.rmtree(os.path.join(GH_ROOT, d), ignore_errors=True)
+    return f"gh {ver} (official build; /usr/local/bin/gh)"
+
+
 # ---------- android ----------
 
 def android_install(cfg, dry):
@@ -916,6 +1012,12 @@ def cmd_install(cfg, a):
     if cfg.get("TOOLS_UV", "1") == "1" and (dry or not shutil.which("uv")):
         log("uv")
         uv_install(dry)
+    if str(cfg.get("TOOLS_GH", "1")).strip().lower() not in ("0", "no", "off", ""):
+        log("GitHub CLI (gh)")
+        try:
+            print("    " + gh_install(cfg, dry))
+        except Exception as e:  # noqa: BLE001 - no network: distro gh keeps working
+            errors.append(f"gh: {e}")
     if cfg.get("TOOLS_ANDROID", "0") == "1":
         android_install(cfg, dry)
     if not dry:
@@ -939,6 +1041,8 @@ def cmd_update(cfg, a):
         steps.insert(0, ("Node.js", lambda: print("    " + node_install(cfg, False))))
     if shutil.which("uv") and os.path.dirname(shutil.which("uv")) == "/usr/local/bin":
         steps.append(("uv", lambda: uv_install(False)))
+    if str(cfg.get("TOOLS_GH", "1")).strip().lower() not in ("0", "no", "off", ""):
+        steps.append(("GitHub CLI (gh)", lambda: print("    " + gh_install(cfg, False))))
     for label, fn in steps:
         log(label)
         try:

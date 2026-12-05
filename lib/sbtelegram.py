@@ -407,18 +407,25 @@ def read_token(path):
 def run(bot, api, info_path, poll=10, log=print):
     """Forever: long-poll for updates (handle each), push new messages between polls."""
     offset = None
-    try:
-        me = api("getMe", {})
-        _save(info_path, {"username": me.get("username"), "ok": True, "checked": int(time.time())}, 0o644)
-        api("setMyCommands", {"commands": [
-            {"command": "inbox", "description": "Your open messages"},
-            {"command": "where", "description": "Where someone is"},
-            {"command": "away", "description": "Set your status, e.g. in class till 3pm"},
-            {"command": "back", "description": "Clear your status"},
-            {"command": "help", "description": "What I can do"}]})
-    except Exception as e:  # noqa: BLE001
-        _save(info_path, {"ok": False, "error": str(e)[:200], "checked": int(time.time())}, 0o644)
-        raise
+    # At boot DNS/network may take a few seconds to come up; retry briefly instead of exiting into RestartSec=30.
+    me = None
+    for attempt in range(6):
+        try:
+            me = api("getMe", {})
+            _save(info_path, {"username": me.get("username"), "ok": True, "checked": int(time.time())}, 0o644)
+            api("setMyCommands", {"commands": [
+                {"command": "inbox", "description": "Your open messages"},
+                {"command": "where", "description": "Where someone is"},
+                {"command": "away", "description": "Set your status, e.g. in class till 3pm"},
+                {"command": "back", "description": "Clear your status"},
+                {"command": "help", "description": "What I can do"}]})
+            break
+        except Exception as e:  # noqa: BLE001
+            if attempt < 5 and isinstance(e, OSError):
+                time.sleep(2)
+                continue
+            _save(info_path, {"ok": False, "error": str(e)[:200], "checked": int(time.time())}, 0o644)
+            raise
     log(f"telegram: running as @{me.get('username')}")
     while True:
         try:

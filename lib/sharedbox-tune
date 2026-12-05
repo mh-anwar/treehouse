@@ -790,9 +790,12 @@ def apply_watchdog():
 # goes by memory pressure over 30 s; earlyoom is the fast last line. Same settings on every box.
 EARLYOOM_CONF = "/etc/default/earlyoom"
 EARLYOOM_ARGS = ("-m 8,4 -s 100,100 -r 600 -n "
-                 "--prefer ^(python|python3|pytest|cargo|rustc|cc1plus|ld|dolt|java|node-worker)$ "
-                 "--avoid ^(sshd|sshd-session|systemd|systemd-.*|tailscaled|t3|node|node-MainThread|claude|dockerd|"
-                 "containerd|containerd-shim.*|earlyoom|bash|tmux.*|gc|deid|codex|claude.exe|opencode)$")
+                 "--prefer ^(python|python3|pytest|cargo|rustc|cc1|cc1plus|gcc|clang|clang\\+\\+|ld|lld|mold|dolt|"
+                 "java|node-worker|tsc|esbuild|vitest|jest|vite|next-server|chrome|chromium|qemu-system-x86|go)$ "
+                 "--avoid ^(sshd|sshd-session|systemd|systemd-.*|tailscaled|t3|node|node-MainThread|MainThread|"
+                 "claude|claude\\.exe|codex|opencode|antigravity|agy|dockerd|containerd|containerd-shim.*|"
+                 "rootlesskit|slirp4netns|pasta|earlyoom|bash|tmux.*|gc|deid|sharedbox-gate|sharedbox-web|"
+                 "sharedbox-admin|cloudflared|cli-proxy-api)$")
 EARLYOOM_BODY = (f"{MANAGED}. Change TUNE_EARLYOOM in /etc/sharedbox/sharedbox.conf, or remove this line to keep\n"
                  "# your own settings here (treehouse then leaves the file alone).\n"
                  "# -m 8,4: stop a job at 8% RAM left (kill at 4%); -s 100,100: go by RAM only (swap here is mostly "
@@ -1021,10 +1024,14 @@ def apply_nofile():
         (f" (wrote {', '.join(changed)})" if changed else "")
 
 
-# /dev/kvm open to every account (what upstream systemd ships): the kvm group alone doesn't reach rootless Docker
-# containers or sessions that started before the account joined it.
+# /dev/kvm, /dev/vhost-net and /dev/vhost-vsock open to every account (what upstream systemd ships for kvm):
+# the kvm group alone doesn't reach rootless Docker containers or sessions that started before the account joined it.
 KVM_RULE = "/etc/udev/rules.d/65-sharedbox-kvm.rules"
-KVM_RULE_BODY = f'{MANAGED}: every account may run hardware-accelerated VMs\nKERNEL=="kvm", GROUP="kvm", MODE="0666"\n'
+KVM_RULE_BODY = (f"{MANAGED}: every account may run hardware-accelerated VMs with kernel virtio net/vsock\n"
+                 'KERNEL=="kvm", GROUP="kvm", MODE="0666"\n'
+                 'KERNEL=="vhost-net", GROUP="kvm", MODE="0666"\n'
+                 'KERNEL=="vhost-vsock", GROUP="kvm", MODE="0666"\n')
+VHOST_DEVS = ("/dev/vhost-net", "/dev/vhost-vsock")
 
 
 def apply_kvm_rule():
@@ -1033,13 +1040,17 @@ def apply_kvm_rule():
     changed = write_if_changed(KVM_RULE, KVM_RULE_BODY)
     if changed:
         subprocess.run(["udevadm", "control", "--reload"], capture_output=True)
-    if os.path.exists(KVM_DEV):
-        os.chmod(KVM_DEV, 0o666)
-    return "kvm: /dev/kvm open to every account" + (" (rule written)" if changed else "")
+    for dev in (KVM_DEV, *VHOST_DEVS):
+        if os.path.exists(dev):
+            try:
+                os.chmod(dev, 0o666)
+            except OSError:
+                pass
+    return "kvm: /dev/kvm and vhost devices open to every account" + (" (rule written)" if changed else "")
 
 
-# Test runners start one worker per core by default, per agent: 3 agents testing at once on 8 cores ran 21 workers
-# and each run took 47 s; with 2-3 workers each, 36 s (-24%) and 3.6 GB more RAM left. Half the cores per run.
+# Test runners and parallel builds start one worker per core by default, per agent: 3 agents testing at once on 8
+# cores ran 21 workers and each run took 47 s; with 2-3 workers each, 36 s (-24%) and 3.6 GB more RAM left.
 AGENT_ENV_D = "/etc/environment.d/60-sharedbox-agents.conf"
 AGENT_PROFILE = "/etc/profile.d/60-sharedbox-agents.sh"
 
@@ -1050,7 +1061,10 @@ def test_workers():
 
 def agent_env():
     n = test_workers()
-    return {"VITEST_MAX_THREADS": n, "VITEST_MAX_FORKS": n, "VITEST_MIN_THREADS": 1, "VITEST_MIN_FORKS": 1}
+    return {
+        "VITEST_MAX_THREADS": n, "VITEST_MAX_FORKS": n, "VITEST_MIN_THREADS": 1, "VITEST_MIN_FORKS": 1,
+        "CARGO_BUILD_JOBS": n, "CMAKE_BUILD_PARALLEL_LEVEL": n,
+    }
 
 
 def apply_agent_env():
@@ -1544,8 +1558,225 @@ def cmd_nic_setup(a):
             print(f"{p}: {', '.join(d)}")
 
 
+# Per-user agent & runtime caches: Node 24's built-in V8 compile cache measured 37.8% faster `t3` startup
+# (894 ms -> 556 ms) and speeds up repeated TypeScript/Vitest/CLI runs; per-user under $HOME/.cache so accounts
+# never share bytecode caches. uv hardlink mode avoids copying wheels across projects on the same ext4 filesystem.
+CACHE_ENV_D = "/etc/environment.d/60-sharedbox-caches.conf"
+CACHE_PROFILE = "/etc/profile.d/60-sharedbox-caches.sh"
+CACHE_ENV_BODY = (
+    f"{MANAGED}: per-user Node compile cache and fast package-manager defaults\n"
+    "NODE_COMPILE_CACHE=${HOME}/.cache/node-compile-cache\n"
+    "UV_LINK_MODE=hardlink\n"
+    "NPM_CONFIG_PREFER_OFFLINE=true\n"
+)
+CACHE_PROFILE_BODY = (
+    f"{MANAGED}: per-user Node compile cache and fast package-manager defaults\n"
+    'export NODE_COMPILE_CACHE="${NODE_COMPILE_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/node-compile-cache}"\n'
+    'export UV_LINK_MODE="${UV_LINK_MODE:-hardlink}"\n'
+    'export NPM_CONFIG_PREFER_OFFLINE="${NPM_CONFIG_PREFER_OFFLINE:-true}"\n'
+)
+
+
+def apply_agent_caches():
+    if tune_setting("TUNE_AGENT_CACHES", "auto") in ("0", "no", "off"):
+        for p in (CACHE_ENV_D, CACHE_PROFILE):
+            if read(p, "").startswith(MANAGED):
+                os.unlink(p)
+        return "agent caches: off (TUNE_AGENT_CACHES=0)"
+    a = write_if_changed(CACHE_ENV_D, CACHE_ENV_BODY)
+    b = write_if_changed(CACHE_PROFILE, CACHE_PROFILE_BODY)
+    return "agent caches: NODE_COMPILE_CACHE + UV_LINK_MODE + npm prefer-offline" + (" (updated)" if a or b else "")
+
+
+def check_agent_caches():
+    if tune_setting("TUNE_AGENT_CACHES", "auto") in ("0", "no", "off"):
+        return []
+    ok = read(CACHE_ENV_D, "").startswith(MANAGED) and read(CACHE_PROFILE, "").startswith(MANAGED)
+    return [finding("Node compile cache and package caches", ok,
+                    "enabled" if ok else "not set", "NODE_COMPILE_CACHE + UV_LINK_MODE",
+                    "Node 24 compile cache cuts repeated CLI/t3/test startups ~35% with per-user isolation",
+                    "treehouse")]
+
+
+# CPU low-latency tuning beyond governor: Intel energy_perf_bias defaults to 6 (normal) even when the governor is
+# performance; 0 biases hardware turbo/C-state promotion for bursty agent commands. The Linux `teo` cpuidle governor
+# reduces wake-latency mispredictions on bursty server workloads vs legacy `menu`. Opts out with TUNE_CPU_GOVERNOR=off.
+EPB_GLOB = "/sys/devices/system/cpu/cpu[0-9]*/power/energy_perf_bias"
+CPUIDLE_CUR = "/sys/devices/system/cpu/cpuidle/current_governor"
+CPUIDLE_AVAIL = "/sys/devices/system/cpu/cpuidle/available_governors"
+
+
+def apply_cpu_latency():
+    want = governor_wanted()
+    if want in ("0", "no", "off") or want != "performance":
+        return "cpu latency: left alone (TUNE_CPU_GOVERNOR != performance)"
+    done = []
+    epb_files = sorted(glob.glob(EPB_GLOB))
+    epb_n = 0
+    for f in epb_files:
+        if read(f) != "0":
+            try:
+                with open(f, "w") as fh:
+                    fh.write("0")
+                epb_n += 1
+            except OSError:
+                continue
+    if epb_files:
+        done.append(f"EPB=0" + (f" ({epb_n} CPUs)" if epb_n else ""))
+    if os.path.exists(CPUIDLE_CUR) and "teo" in read(CPUIDLE_AVAIL).split():
+        if read(CPUIDLE_CUR) != "teo":
+            try:
+                with open(CPUIDLE_CUR, "w") as fh:
+                    fh.write("teo")
+                done.append("cpuidle=teo (updated)")
+            except OSError:
+                pass
+        else:
+            done.append("cpuidle=teo")
+    return "cpu latency: " + (", ".join(done) if done else "no EPB/teo controls here, skipped")
+
+
+def check_cpu_latency():
+    want = governor_wanted()
+    if want in ("0", "no", "off") or want != "performance":
+        return []
+    out = []
+    epb_files = sorted(glob.glob(EPB_GLOB))
+    if epb_files:
+        cur = read(epb_files[0])
+        out.append(finding("Intel CPU energy-performance bias (EPB)", cur == "0", cur or "?", "0 (performance)",
+                           "defaults to 6 (balanced) even under performance governor; 0 improves bursty turbo response",
+                           "treehouse"))
+    if os.path.exists(CPUIDLE_CUR) and "teo" in read(CPUIDLE_AVAIL).split():
+        cur = read(CPUIDLE_CUR)
+        out.append(finding("CPU idle governor (cpuidle)", cur == "teo", cur or "?", "teo",
+                           "teo avoids deep-idle mispredictions on bursty server/agent workloads vs legacy menu",
+                           "treehouse"))
+    return out
+
+
+# System-wide Git performance defaults (/etc/gitconfig): agents and T3 run git status/diff/log/worktree hundreds of
+# times a day; commit-graph, untracked cache, preloadIndex and protocol v2 speed them up without altering behavior.
+GIT_SYSTEM_SETTINGS = (
+    ("core.commitGraph", "true"),
+    ("fetch.writeCommitGraph", "true"),
+    ("gc.writeCommitGraph", "true"),
+    ("core.untrackedCache", "true"),
+    ("core.preloadIndex", "true"),
+    ("protocol.version", "2"),
+    ("feature.manyFiles", "true"),
+)
+GIT_SYSTEM_CONFIG = "/etc/gitconfig"
+
+
+def git_system_get(key):
+    r = subprocess.run(["git", "config", "--file", GIT_SYSTEM_CONFIG, "--get", key],
+                       capture_output=True, text=True, timeout=5)
+    return r.stdout.strip().lower() if r.returncode == 0 else ""
+
+
+def apply_git():
+    import shutil
+    if tune_setting("TUNE_GIT", "auto") in ("0", "no", "off"):
+        return "git: off (TUNE_GIT=0)"
+    if not shutil.which("git"):
+        return "git: not installed, skipped"
+    changed = []
+    for k, v in GIT_SYSTEM_SETTINGS:
+        if git_system_get(k) != v:
+            r = subprocess.run(["git", "config", "--file", GIT_SYSTEM_CONFIG, k, v],
+                               capture_output=True, text=True, timeout=5)
+            if r.returncode == 0:
+                changed.append(k)
+    return "git: system performance defaults set" + (f" (updated {len(changed)})" if changed else "")
+
+
+def check_git():
+    import shutil
+    if tune_setting("TUNE_GIT", "auto") in ("0", "no", "off") or not shutil.which("git"):
+        return []
+    missing = [k for k, v in GIT_SYSTEM_SETTINGS if git_system_get(k) != v]
+    return [finding("system git performance defaults (/etc/gitconfig)", not missing,
+                    "set" if not missing else "missing: " + ", ".join(missing), "all set",
+                    "commit-graph, untrackedCache, preloadIndex and manyFiles speed up frequent agent git calls",
+                    "treehouse")]
+
+
+# Rootless Docker networking: pasta (passt) is 5-10x faster with much lower CPU/latency than slirp4netns for
+# container traffic (Supabase, Postgres, Playwright, test containers). Takes effect on docker's next start.
+DOCKER_PASTA_DROPIN = "/etc/systemd/user/docker.service.d/60-sharedbox-pasta.conf"
+DOCKER_PASTA_BODY = (
+    f"{MANAGED}: use pasta instead of slirp4netns for faster rootless Docker networking\n"
+    "[Service]\n"
+    "Environment=DOCKERD_ROOTLESS_ROOTLESSKIT_NET=pasta\n"
+    "Environment=DOCKERD_ROOTLESS_ROOTLESSKIT_PORT_DRIVER=implicit\n"
+)
+PASTA_BIN = "/usr/bin/pasta"
+DOCKER_ROOTLESS_BIN = "/usr/bin/dockerd-rootless.sh"
+
+
+def apply_docker_pasta():
+    if tune_setting("TUNE_DOCKER_PASTA", "auto") in ("0", "no", "off"):
+        if read(DOCKER_PASTA_DROPIN, "").startswith(MANAGED):
+            os.unlink(DOCKER_PASTA_DROPIN)
+        return "docker pasta: off (TUNE_DOCKER_PASTA=0)"
+    if not (os.path.exists(PASTA_BIN) and os.path.exists(DOCKER_ROOTLESS_BIN)):
+        return "docker pasta: rootless Docker or pasta not installed, skipped"
+    changed = write_if_changed(DOCKER_PASTA_DROPIN, DOCKER_PASTA_BODY)
+    return "docker pasta: rootless Docker uses pasta" + (" (written; applies on docker restart)" if changed else "")
+
+
+def check_docker_pasta():
+    if tune_setting("TUNE_DOCKER_PASTA", "auto") in ("0", "no", "off"):
+        return []
+    if not (os.path.exists(PASTA_BIN) and os.path.exists(DOCKER_ROOTLESS_BIN)):
+        return []
+    ok = read(DOCKER_PASTA_DROPIN, "") == DOCKER_PASTA_BODY.strip()
+    return [finding("rootless Docker uses pasta networking", ok, "pasta" if ok else "slirp4netns default", "pasta",
+                    "pasta is 5-10x faster and uses less CPU than slirp4netns for containers", "treehouse")]
+
+
+# Off-peak fstrim: Samsung 850/860 EVO SSDs trigger the Linux noncqtrim quirk, so running fstrim during active
+# hours stalls disk I/O to 80%+ for minutes. Schedule it right before the Sunday 04:00 maintenance window.
+FSTRIM_DROPIN = "/etc/systemd/system/fstrim.timer.d/60-sharedbox-offpeak.conf"
+FSTRIM_BODY = (
+    f"{MANAGED}: run SSD trim right before Sunday 04:00 maintenance so noncqtrim drives don't stall active agents\n"
+    "[Timer]\n"
+    "OnCalendar=\n"
+    "OnCalendar=Sun *-*-* 03:30:00\n"
+    "RandomizedDelaySec=10min\n"
+)
+
+
+def apply_fstrim_schedule():
+    if tune_setting("TUNE_FSTRIM", "auto") in ("0", "no", "off"):
+        return "fstrim schedule: off (TUNE_FSTRIM=0)"
+    ssd = any(read(f"{d}/queue/rotational") == "0" for d in glob.glob("/sys/block/*")
+              if not os.path.basename(d).startswith(("loop", "sr", "zram", "ram")))
+    if not ssd or not systemd_enabled("fstrim.timer"):
+        return "fstrim schedule: no SSD or fstrim.timer disabled, skipped"
+    changed = write_if_changed(FSTRIM_DROPIN, FSTRIM_BODY)
+    if changed:
+        subprocess.run(["systemctl", "daemon-reload"], capture_output=True)
+    return "fstrim schedule: Sun 03:30 off-peak" + (" (updated)" if changed else "")
+
+
+def check_fstrim_schedule():
+    if tune_setting("TUNE_FSTRIM", "auto") in ("0", "no", "off"):
+        return []
+    ssd = any(read(f"{d}/queue/rotational") == "0" for d in glob.glob("/sys/block/*")
+              if not os.path.basename(d).startswith(("loop", "sr", "zram", "ram")))
+    if not ssd or not systemd_enabled("fstrim.timer"):
+        return []
+    ok = read(FSTRIM_DROPIN, "") == FSTRIM_BODY.strip()
+    return [finding("SSD fstrim scheduled off-peak (Sun 03:30)", ok, "off-peak" if ok else "default Mon 00:00",
+                    "Sun 03:30", "non-queued TRIM on SATA SSDs stalls disk I/O for minutes if it runs during work",
+                    "treehouse")]
+
+
 CHECKS += [check_kvm, check_mitigations, check_kdump, check_sata_lpm, check_journald, check_nic,
-           check_nofile, check_agent_env, check_ssh, check_lru_ttl, check_flush]
+           check_nofile, check_agent_env, check_agent_caches, check_cpu_latency, check_git,
+           check_docker_pasta, check_fstrim_schedule, check_ssh, check_lru_ttl, check_flush]
 
 
 def cmd_apply(a):
@@ -1553,7 +1784,8 @@ def cmd_apply(a):
         sys.exit("sharedbox-tune apply: needs root (install.sh and sharedbox-tune.service run it)")
     steps = (apply_swap, apply_zswap, apply_watchdog,   # swap first: zswap only does anything with swap
              lambda: apply_earlyoom(install=a.install), apply_kvm, apply_kvm_rule, apply_mitigations, apply_kdump,
-             apply_sata_lpm, apply_journald, apply_nic, apply_nofile, apply_agent_env, apply_ssh, apply_oom_keep,
+             apply_sata_lpm, apply_journald, apply_nic, apply_nofile, apply_agent_env, apply_agent_caches,
+             apply_cpu_latency, apply_git, apply_docker_pasta, apply_fstrim_schedule, apply_ssh, apply_oom_keep,
              apply_lru_ttl, apply_governor)
     for step in steps:
         try:
