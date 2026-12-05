@@ -1622,7 +1622,7 @@ def apply_cpu_latency():
             except OSError:
                 continue
     if epb_files:
-        done.append(f"EPB=0" + (f" ({epb_n} CPUs)" if epb_n else ""))
+        done.append("EPB=0" + (f" ({epb_n} CPUs)" if epb_n else ""))
     if os.path.exists(CPUIDLE_CUR) and "teo" in read(CPUIDLE_AVAIL).split():
         if read(CPUIDLE_CUR) != "teo":
             try:
