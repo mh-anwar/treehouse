@@ -1701,14 +1701,14 @@ def check_git():
                     "treehouse")]
 
 
-# Rootless Docker networking: pasta (passt) gives multi-Gbit/s container throughput with sub-ms RTT while the
-# builtin port driver preserves exact 127.0.0.1 bind semantics (implicit binds 0.0.0.0 even for loopback publishes).
+# Rootless Docker networking: pasta (passt) gives multi-Gbit/s container throughput with sub-ms RTT (rootlesskit
+# requires port driver "implicit" or "pesto" with pasta; implicit rejects non-loopback traffic for 127.0.0.1 publishes).
 DOCKER_PASTA_DROPIN = "/etc/systemd/user/docker.service.d/60-sharedbox-pasta.conf"
 DOCKER_PASTA_BODY = (
     f"{MANAGED}: use pasta instead of slirp4netns for faster rootless Docker networking\n"
     "[Service]\n"
     "Environment=DOCKERD_ROOTLESS_ROOTLESSKIT_NET=pasta\n"
-    "Environment=DOCKERD_ROOTLESS_ROOTLESSKIT_PORT_DRIVER=builtin\n"
+    "Environment=DOCKERD_ROOTLESS_ROOTLESSKIT_PORT_DRIVER=implicit\n"
 )
 PASTA_BIN = "/usr/bin/pasta"
 DOCKER_ROOTLESS_BIN = "/usr/bin/dockerd-rootless.sh"
