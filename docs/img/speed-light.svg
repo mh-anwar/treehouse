@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="292" viewBox="0 0 880 292" role="img" aria-label="treehouse speedups, measured before and after">
+<style>text{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif}</style>
+<rect x="0.5" y="0.5" width="279" height="135" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
+<text x="22" y="60" font-size="44" font-weight="700" letter-spacing="-1" fill="#1a7f37">19x</text>
+<text x="22" y="92" font-size="16" font-weight="600" fill="#1f2328">faster SSH between machines</text>
+<text x="22" y="115" font-size="13" fill="#59636e">170 ms to 9 ms per command</text>
+<rect x="300.5" y="0.5" width="279" height="135" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
+<text x="322" y="60" font-size="44" font-weight="700" letter-spacing="-1" fill="#1a7f37">6.2x</text>
+<text x="322" y="92" font-size="16" font-weight="600" fill="#1f2328">faster VM boot</text>
+<text x="322" y="115" font-size="13" fill="#59636e">4.37 s to 0.70 s with KVM</text>
+<rect x="600.5" y="0.5" width="279" height="135" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
+<text x="622" y="60" font-size="44" font-weight="700" letter-spacing="-1" fill="#1a7f37">5x</text>
+<text x="622" y="92" font-size="16" font-weight="600" fill="#1f2328">faster npm start</text>
+<text x="622" y="115" font-size="13" fill="#59636e">Node 24 vs the distro&#x27;s Node 22</text>
+<rect x="0.5" y="156.5" width="279" height="135" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
+<text x="22" y="216" font-size="44" font-weight="700" letter-spacing="-1" fill="#1a7f37">1.6x</text>
+<text x="22" y="248" font-size="16" font-weight="600" fill="#1f2328">faster T3 startup</text>
+<text x="22" y="271" font-size="13" fill="#59636e">894 ms to 556 ms, compile cache</text>
+<rect x="300.5" y="156.5" width="279" height="135" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
+<text x="322" y="216" font-size="44" font-weight="700" letter-spacing="-1" fill="#1a7f37">25%</text>
+<text x="322" y="248" font-size="16" font-weight="600" fill="#1f2328">faster test runs</text>
+<text x="322" y="271" font-size="13" fill="#59636e">vitest and npm ci on Node 24</text>
+<rect x="600.5" y="156.5" width="279" height="135" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
+<text x="622" y="216" font-size="44" font-weight="700" letter-spacing="-1" fill="#1a7f37">3.6 GB</text>
+<text x="622" y="248" font-size="16" font-weight="600" fill="#1f2328">less RAM, 3 agents testing</text>
+<text x="622" y="271" font-size="13" fill="#59636e">and each run 47 s to 36 s</text>
+</svg>
