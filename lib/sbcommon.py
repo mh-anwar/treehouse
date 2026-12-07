@@ -211,6 +211,9 @@ DEFAULTS = {
     # the owner's "Update treehouse" button installs the latest commit of UPDATE_BRANCH from this git checkout
     "UPDATE_SOURCE": "",
     "UPDATE_BRANCH": "main",
+    # every night ~02:30 install origin/UPDATE_BRANCH of UPDATE_SOURCE when it moved forward: tested first, checked
+    # after, the previous version put back if anything fails (lib/sharedbox-update). 0 = only the button
+    "AUTO_UPDATE": "1",
     # serve group servers on the public site (/s/NAME/)? Off: any member can edit a group server's code, and on the
     # same site as everyone's T3 Code a malicious script there could act as whoever opens it. Tailnet links only.
     "SHARED_PUBLIC_LINKS": "no",

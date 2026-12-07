@@ -1,0 +1,11 @@
+[Unit]
+Description=sharedbox: install a newer treehouse if there is one (checked before, checked after, put back on failure)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=HOME=/root
+ExecStart=/usr/lib/sharedbox/sharedbox-update --auto
+Nice=10
+TimeoutStartSec=1h
