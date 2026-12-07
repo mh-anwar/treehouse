@@ -27,8 +27,9 @@ restarts the machine. `./uninstall.sh` reverses it.
 
 ## What you get
 
-**Zero upkeep.** Security fixes and agents update every night. It cleans up, repairs its own network, recovers
-from freezes and restarts twice a week. You hear from it only when something needs you.
+**Zero upkeep.** Every night it updates itself, the agents and the security fixes, and undoes any update
+that breaks something. It cleans up, repairs its own network, recovers from freezes and restarts twice a week.
+You hear from it only when something needs you.
 
 | | |
 |---|---|

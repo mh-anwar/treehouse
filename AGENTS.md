@@ -107,4 +107,7 @@ Every treehouse box should feel fast even when everyone is busy, and what one bo
 - The agent account has no sudo; never ask for root. To deploy: push to main, `git pull` the checkout in
   `UPDATE_SOURCE` (see /etc/sharedbox/sharedbox.conf), then `box friends update` (or the owner's "Update
   treehouse" button). It installs that checkout's committed main; check `/var/lib/sharedbox/update.json`.
+  Every machine also installs origin/main by itself each night (~02:30, `sharedbox-update --auto`, AUTO_UPDATE):
+  only forward, unit tests must pass first (as nobody), and if the install or the after-check fails, the version
+  before is put back. So whatever reaches main ships to every machine the next night: keep main green.
   Changes to the installer itself that need root beyond that still go through the owner.
