@@ -2,9 +2,9 @@
 """sharedbox-update: install a newer committed treehouse from UPDATE_SOURCE (a git checkout) as root.
 
   sharedbox-update [BY]     the owner's "Update treehouse" button / `box friends update`: install UPDATE_BRANCH
-  sharedbox-update --auto   nightly (sharedbox-autoupdate.timer): fetch UPDATE_SOURCE's origin and install
-                            origin/UPDATE_BRANCH when it moved forward. AUTO_UPDATE=0 turns it off; it never runs
-                            in hackathon mode.
+  sharedbox-update --auto   nightly (sharedbox-autoupdate.timer): fetch UPDATE_SOURCE's origin and install the
+                            newest release (a vX.Y.Z tag; UPDATE_FOLLOW=branch: origin/UPDATE_BRANCH instead) when
+                            it moved forward. AUTO_UPDATE=0 turns it off; it never runs in hackathon mode.
 
 Every update is all or nothing:
   1. checked first: the new version is unpacked to a temporary folder, its scripts must parse and its unit tests
@@ -34,6 +34,8 @@ LOG = os.path.join(sb.STATE_DIR, "update.log")
 HEALTH_WAIT = 90        # seconds the dashboard gets to come back after an install
 TEST_TIMEOUT = 900      # the unit suite takes ~1.5 min on a busy machine
 FETCH_TIMEOUT = 180
+RELEASES = "refs/treehouse-releases/"   # origin's release tags, fetched here so the owner's own tags are untouched
+RELEASE_RE = re.compile(r"^v\d+\.\d+\.\d+$")   # finished releases only: no v2.1.0-rc1, no install-counter
 
 
 class UpdateError(RuntimeError):
@@ -66,18 +68,40 @@ def is_checkout(src):
     return bool(src) and (os.path.isdir(os.path.join(src, ".git")) or os.path.isfile(os.path.join(src, ".git")))
 
 
+def follow_releases(cfg):
+    return (cfg.get("UPDATE_FOLLOW") or "releases").strip().lower() != "branch"
+
+
 def fetch_as_owner(src, branch):
-    """git fetch origin BRANCH as the checkout's owner (root never writes into someone's repo). Only the remote
-    tracking ref moves: the owner's own branches and working tree are never touched."""
+    """git fetch origin BRANCH and its release tags as the checkout's owner (root never writes into someone's repo).
+    Only origin/BRANCH and refs/treehouse-releases/ move: the owner's branches, tags and working tree are never
+    touched."""
     st = os.stat(src)
     pw = pwd.getpwuid(st.st_uid)
     env = {"HOME": pw.pw_dir, "USER": pw.pw_name, "LOGNAME": pw.pw_name, "PATH": "/usr/local/bin:/usr/bin:/bin",
            "GIT_TERMINAL_PROMPT": "0"}
     r = subprocess.run(["setpriv", f"--reuid={pw.pw_uid}", f"--regid={pw.pw_gid}", "--init-groups", "--reset-env",
-                        "--", "git", "-C", src, "fetch", "--quiet", "origin", branch],
+                        "--", "git", "-C", src, "fetch", "--quiet", "--no-tags", "origin", branch,
+                        f"+refs/tags/v*:{RELEASES}v*"],
                        env=env, cwd=src, capture_output=True, text=True, timeout=FETCH_TIMEOUT)
     if r.returncode != 0:
         raise UpdateError("couldn't get the newest treehouse: " + (r.stderr or "").strip()[-200:])
+
+
+def newest_release(src):
+    """(tag, commit) of the newest finished release fetched from origin, or ('', '')."""
+    out = git(src, "for-each-ref", "--sort=-version:refname", "--format=%(refname:lstrip=2)", RELEASES, check=False)
+    for tag in out.splitlines():
+        if RELEASE_RE.match(tag):
+            return tag, git(src, "rev-parse", "--verify", f"{RELEASES}{tag}^{{commit}}")
+    return "", ""
+
+
+def release_at(src, commit):
+    """The release tag that points at COMMIT, or ''."""
+    out = git(src, "for-each-ref", "--sort=-version:refname", "--points-at", commit,
+              "--format=%(refname:lstrip=2)", RELEASES, check=False)
+    return next((t for t in out.splitlines() if RELEASE_RE.match(t)), "")
 
 
 def unpack(src, commit, into):
@@ -239,10 +263,15 @@ def main():
             raise UpdateError("UPDATE_SOURCE isn't a git checkout")
         if auto:
             fetch_as_owner(src, branch)
-            ref = f"origin/{branch}"
+        if auto and follow_releases(cfg):
+            ref, target = newest_release(src)
+            if not target:
+                status(checked=int(time.time()))
+                print("no treehouse release to install yet")
+                return
         else:
-            ref = branch
-        target = git(src, "rev-parse", "--verify", ref + "^{commit}")
+            ref = f"origin/{branch}" if auto else branch
+            target = git(src, "rev-parse", "--verify", ref + "^{commit}")
         prev = installed_commit(src, st)
         if auto:
             if prev == target:
@@ -251,7 +280,7 @@ def main():
                 return
             if prev and subprocess.run(["git", "-c", "safe.directory=*", "-C", src, "merge-base", "--is-ancestor",
                                         prev, target]).returncode != 0:
-                # only ever forward: a rewritten or older branch waits for the owner's button
+                # only ever forward: an older release, or a rewritten branch, waits for the owner's button
                 status(checked=int(time.time()))
                 print(f"{ref} ({target[:12]}) doesn't follow the installed {prev[:12]}; not installing it by itself")
                 return
@@ -261,6 +290,7 @@ def main():
         sys.exit(1)
 
     subject = git(src, "log", "-1", "--format=%s", target, check=False)
+    version = release_at(src, target)
     status(state="running", started=int(time.time()), by=by, error="", target=target[:12])
     try:
         install(cfg, src, target)
@@ -281,15 +311,15 @@ def main():
                    error=f"{why}; putting {prev[:12]} back also failed: {str(e2)[:200]}")
             sb.log_event("treehouse_update_failed", by, commit=target[:12], error=why[:200], rollback="failed")
             sys.exit(1)
-        status(state="rolled_back", finished=int(time.time()), error=why, failed_commit=target[:12],
-               commit=prev[:12], commit_full=prev)
+        status(state="rolled_back", finished=int(time.time()), error=why, failed_commit=version or target[:12],
+               commit=prev[:12], commit_full=prev, version=release_at(src, prev))
         sb.log_event("treehouse_update_rolled_back", by, commit=target[:12], back_to=prev[:12], error=why[:200])
         sys.exit(1)
 
     sync_rules(cfg)
     status(state="done", finished=int(time.time()), checked=int(time.time()), commit=target[:12],
-           commit_full=target, subject=subject[:120], failed_commit="")
-    sb.log_event("treehouse_updated", by, commit=target[:12])
+           commit_full=target, subject=subject[:120], failed_commit="", version=version)
+    sb.log_event("treehouse_updated", by, commit=target[:12], version=version)
 
 
 if __name__ == "__main__":

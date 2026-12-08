@@ -40,6 +40,20 @@ join page with a second Tailscale account.
   "owner's choice", "as requested", "per X" or similar in PRs, commit messages or code comments, and never quote
   someone's prompts or reactions.
 
+## Releases
+
+Every machine installs the newest release by itself the night it comes out (`sharedbox-update --auto`), so a
+release is what ships; merging to main alone reaches no machine. Make one when a tested batch has landed on main,
+roughly weekly:
+
+- Version `vMAJOR.MINOR.PATCH`: major when people must notice (a feature removed, a new requirement, settings
+  converted), minor for new features, patch for fixes only. Pre-releases (`v2.1.0-rc1`) are never auto-installed.
+- Release from main after CI is green: `gh release create vX.Y.Z --target main --title "treehouse X.Y.Z"
+  --notes-file NOTES.md`.
+- Notes are for people, not agents: what's new with measured numbers first, then what changed or was removed and
+  what to do about it. Plain words, no commit hashes or config keys.
+- Never move or delete a published tag; a bad release is fixed by the next patch release.
+
 ## Words people read
 
 Use the glossary in [docs/glossary.md](docs/glossary.md) (generated from `GLOSSARY` in lib/sbcommon.py) for every

@@ -1691,13 +1691,14 @@ def update_section(btn, slot=None):
         line = (f"<span style='color:var(--bad)'>The update to <code>{e(str(st.get('failed_commit') or '?'))}</code> "
                 f"failed its checks, so the version before was put back:</span> {e(str(st.get('error') or '?'))}")
     elif state == "done":
-        line = (f"Version <code>{e(str(st.get('commit') or '?')[:12])}</code>, installed "
+        ver = str(st.get("version") or "").removeprefix("v")
+        line = (f"Version {e(ver) if ver else '<code>' + e(str(st.get('commit') or '?')[:12]) + '</code>'}, installed "
                 f"{e(ago_text(st.get('finished', 0)))}.")
     else:
         line = "Installs the newest treehouse on this machine and refreshes everyone's agent rules."
     if (CFG.get("AUTO_UPDATE") or "1").strip().lower() not in ("0", "no", "off", "false") and state != "running":
-        line += (" New versions also install by themselves every night around 02:30: each is tested first, and the"
-                 " version before is put back if anything fails.")
+        line += (" New releases also install by themselves the night they come out, around 02:30: each is tested"
+                 " first, and the version before is put back if anything fails.")
     line += (" Installing restarts the dashboard and treehouse's own services for about a minute; nobody's servers, "
              "agents or T3 stop.")
     if not (CFG.get("UPDATE_SOURCE") or "").strip():

@@ -1,4 +1,4 @@
-"""Nightly self-update (lib/sharedbox-update --auto): only forward, tested before, put back on failure.
+"""Nightly self-update (lib/sharedbox-update --auto): newest release, only forward, tested before, put back on failure.
 Stdlib only; a throwaway git repo stands in for UPDATE_SOURCE. No root, no network, nothing installed."""
 
 import importlib.machinery
@@ -28,7 +28,7 @@ def git(repo, *args):
                           env=env).stdout.strip()
 
 
-class AutoUpdate(unittest.TestCase):
+class UpdateCase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="sbupd-")
         self.repo = os.path.join(self.tmp, "treehouse")
@@ -42,7 +42,8 @@ class AutoUpdate(unittest.TestCase):
             git(self.repo, "commit", "-q", "-m", f"c{i}")
             self.commits.append(git(self.repo, "rev-parse", "HEAD"))
         self.a, self.b, self.c = self.commits
-        self.cfg = {"UPDATE_SOURCE": self.repo, "UPDATE_BRANCH": "main", "AUTO_UPDATE": "1", "HACKATHON": ""}
+        self.cfg = {"UPDATE_SOURCE": self.repo, "UPDATE_BRANCH": "main", "AUTO_UPDATE": "1", "HACKATHON": "",
+                    "UPDATE_FOLLOW": "branch"}
         self.installs, self.fail_on = [], {}
         self._orig = (upd.STATUS, upd.sb.load_config, upd.fetch_as_owner, upd.install, upd.sync_rules,
                       sb.log_event, sys.argv)
@@ -80,6 +81,18 @@ class AutoUpdate(unittest.TestCase):
 
     def state(self):
         return sb.read_json(upd.STATUS, {})
+
+    def release(self, tag, commit, annotated=False):
+        if annotated:  # as a fetched annotated tag looks: a tag object, peeled to its commit
+            obj = git(self.repo, "tag", "-a", "-m", tag, "tmp-" + tag, commit) or git(
+                self.repo, "rev-parse", "tmp-" + tag)
+            git(self.repo, "update-ref", upd.RELEASES + tag, obj)
+        else:
+            git(self.repo, "update-ref", upd.RELEASES + tag, commit)
+
+
+class AutoUpdate(UpdateCase):
+    """UPDATE_FOLLOW=branch: every new commit of origin/main."""
 
     def test_installs_newer_origin(self):
         self.installed(self.a)
@@ -157,6 +170,61 @@ class AutoUpdate(unittest.TestCase):
         self.cfg["UPDATE_SOURCE"] = ""
         self.assertEqual(self.run_auto(), 0)
         self.assertEqual(self.installs, [])
+
+
+class Releases(UpdateCase):
+    """The default: only finished vX.Y.Z releases install by themselves, never a bare commit on main."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg["UPDATE_FOLLOW"] = "releases"
+        self.origin_at(self.c)  # main is ahead of every release
+
+    def test_installs_newest_release_not_main(self):
+        self.installed(self.a)
+        self.release("v1.0.0", self.a)
+        self.release("v1.1.0", self.b)
+        self.assertEqual(self.run_auto(), 0)
+        self.assertEqual(self.installs, [(self.b, True)])
+        self.assertEqual(self.state()["version"], "v1.1.0")
+        self.assertEqual(self.state()["commit_full"], self.b)
+
+    def test_no_release_yet_installs_nothing(self):
+        self.installed(self.a)
+        self.assertEqual(self.run_auto(), 0)
+        self.assertEqual(self.installs, [])
+
+    def test_prereleases_and_other_tags_skipped(self):
+        self.installed(self.a)
+        self.release("v1.1.0", self.b)
+        self.release("v1.2.0-rc1", self.c)
+        self.release("vnext", self.c)
+        self.run_auto()
+        self.assertEqual(self.installs, [(self.b, True)])
+
+    def test_version_order_not_text_order(self):
+        self.installed(self.a)
+        self.release("v1.9.0", self.b)
+        self.release("v1.10.0", self.c, annotated=True)
+        self.run_auto()
+        self.assertEqual(self.installs, [(self.c, True)])
+        self.assertEqual(self.state()["version"], "v1.10.0")
+
+    def test_never_back_to_an_older_release(self):
+        self.installed(self.c)  # the button installed main, past the newest release
+        self.release("v1.1.0", self.b)
+        self.assertEqual(self.run_auto(), 0)
+        self.assertEqual(self.installs, [])
+        self.assertEqual(self.state()["commit_full"], self.c)
+
+    def test_failed_release_named_by_version(self):
+        self.installed(self.a)
+        self.release("v1.0.0", self.a)
+        self.release("v1.1.0", self.b)
+        self.fail_on[self.b] = upd.UpdateError("the dashboard didn't answer after the update")
+        self.assertEqual(self.run_auto(), 1)
+        st = self.state()
+        self.assertEqual((st["state"], st["failed_commit"], st["version"]), ("rolled_back", "v1.1.0", "v1.0.0"))
 
 
 class Preflight(unittest.TestCase):
