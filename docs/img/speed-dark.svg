@@ -9,19 +9,19 @@
 <text x="322" y="92" font-size="16" font-weight="600" fill="#e6edf3">faster VM boot</text>
 <text x="322" y="115" font-size="13" fill="#9198a1">4.37 s to 0.70 s with KVM</text>
 <rect x="600.5" y="0.5" width="279" height="135" rx="10" fill="#161b22" stroke="#30363d"/>
-<text x="622" y="60" font-size="44" font-weight="700" letter-spacing="-1" fill="#3fb950">5x</text>
-<text x="622" y="92" font-size="16" font-weight="600" fill="#e6edf3">faster npm start</text>
-<text x="622" y="115" font-size="13" fill="#9198a1">Node 24 vs the distro&#x27;s Node 22</text>
+<text x="622" y="60" font-size="44" font-weight="700" letter-spacing="-1" fill="#3fb950">8x</text>
+<text x="622" y="92" font-size="16" font-weight="600" fill="#e6edf3">faster shell start</text>
+<text x="622" y="115" font-size="13" fill="#9198a1">160 ms to 19 ms per agent command</text>
 <rect x="0.5" y="156.5" width="279" height="135" rx="10" fill="#161b22" stroke="#30363d"/>
 <text x="22" y="216" font-size="44" font-weight="700" letter-spacing="-1" fill="#3fb950">1.6x</text>
 <text x="22" y="248" font-size="16" font-weight="600" fill="#e6edf3">faster T3 startup</text>
 <text x="22" y="271" font-size="13" fill="#9198a1">894 ms to 556 ms, compile cache</text>
 <rect x="300.5" y="156.5" width="279" height="135" rx="10" fill="#161b22" stroke="#30363d"/>
-<text x="322" y="216" font-size="44" font-weight="700" letter-spacing="-1" fill="#3fb950">25%</text>
-<text x="322" y="248" font-size="16" font-weight="600" fill="#e6edf3">faster test runs</text>
-<text x="322" y="271" font-size="13" fill="#9198a1">vitest and npm ci on Node 24</text>
+<text x="322" y="216" font-size="44" font-weight="700" letter-spacing="-1" fill="#3fb950">1.3x</text>
+<text x="322" y="248" font-size="16" font-weight="600" fill="#e6edf3">faster tests, 3 agents at once</text>
+<text x="322" y="271" font-size="13" fill="#9198a1">47 s to 36 s each run</text>
 <rect x="600.5" y="156.5" width="279" height="135" rx="10" fill="#161b22" stroke="#30363d"/>
 <text x="622" y="216" font-size="44" font-weight="700" letter-spacing="-1" fill="#3fb950">3.6 GB</text>
 <text x="622" y="248" font-size="16" font-weight="600" fill="#e6edf3">less RAM, 3 agents testing</text>
-<text x="622" y="271" font-size="13" fill="#9198a1">and each run 47 s to 36 s</text>
+<text x="622" y="271" font-size="13" fill="#9198a1">test workers capped at half the cores</text>
 </svg>

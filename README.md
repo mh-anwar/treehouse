@@ -1,10 +1,15 @@
 # treehouse
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/speed-dark.svg">
+  <img alt="19x faster SSH between machines, 6.2x faster VM boot, 8x faster shell start, 1.6x faster T3 startup, 1.3x faster tests with 3 agents at once, 3.6 GB less RAM with 3 agents testing" src="docs/img/speed-light.svg">
+</picture>
+
 Turn a spare Linux computer into a fast machine for AI coding agents that you and your friends can use from anywhere.
 
 1. **It makes the machine faster for agents.** It tunes Linux for how coding agents actually work: SSH between
-   your machines is 19x faster, VMs boot 6x faster, tests run 25% faster, and three agents testing at once use
-   3.6 GB less memory. A busy machine doesn't freeze. Numbers [below](#what-it-tunes).
+   your machines is 19x faster, every agent command starts 8x faster, and three agents testing at once each
+   finish sooner with 3.6 GB less memory. A busy machine doesn't freeze. More [below](#what-it-tunes).
 2. **You use it from anywhere, and your agents keep working.** Open your agents in the T3 app or a browser on
    your laptop or phone, through Tailscale or a public link where only people you invited can sign in. They run
    on the machine, so they don't stop when your laptop sleeps, closes or runs out of battery.
@@ -42,12 +47,7 @@ You hear from it only when something needs you.
 
 ## What it tunes
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/img/speed-dark.svg">
-  <img alt="19x faster SSH between machines, 6.2x faster VM boot, 5x faster npm start, 1.6x faster T3 startup, 25% faster test runs, 3.6 GB less RAM with 3 agents testing" src="docs/img/speed-light.svg">
-</picture>
-
-Measured before and after. Built for how agents work:
+The numbers at the top are measured before and after. Built for how agents work:
 
 | Boost | What changed |
 |---|---|
