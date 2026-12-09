@@ -2,9 +2,9 @@
 
 Turn a spare Linux computer into a fast machine for AI coding agents that you and your friends can use from anywhere.
 
-1. **It makes the machine faster for agents.** It tunes Linux for how coding agents actually work: tests run
-   about 25% faster, three agents testing at once each finish sooner with less memory, and a busy machine
-   doesn't freeze. Numbers [below](#what-it-tunes).
+1. **It makes the machine faster for agents.** It tunes Linux for how coding agents actually work: SSH between
+   your machines is 19x faster, VMs boot 6x faster, tests run 25% faster, and three agents testing at once use
+   3.6 GB less memory. A busy machine doesn't freeze. Numbers [below](#what-it-tunes).
 2. **You use it from anywhere, and your agents keep working.** Open your agents in the T3 app or a browser on
    your laptop or phone, through Tailscale or a public link where only people you invited can sign in. They run
    on the machine, so they don't stop when your laptop sleeps, closes or runs out of battery.
@@ -27,35 +27,36 @@ restarts the machine. `./uninstall.sh` reverses it.
 
 ## What you get
 
+**Zero upkeep.** Every night it updates itself, the agents and the security fixes, and undoes any update
+that breaks something. It cleans up, repairs its own network, recovers from freezes and restarts twice a week.
+You hear from it only when something needs you.
+
 | | |
 |---|---|
-| Dashboard | Live CPU and memory per person, disk use, running servers and sign-ins. |
-| T3 for everyone | Each account has its own T3, in the browser or the T3 app, asleep when unused and back in seconds. |
-| Agents ready to go | Claude Code, Codex, opencode, Antigravity, Node, Python, Go, Rust and browser libraries, updated nightly. Sign-ins are a link and a code. |
-| Agents that know the rules | Every agent is told the machine's limits, ports and cleanup rules, and uses the `box` command to do setup itself (`box help` lists the topics). |
-| Fair limits | Everyone, you included, gets 16 GB of memory guaranteed and can use more while it's free. CPU is shared equally. |
-| Cleanup that never loses work | Caches are cleared when unused. A project is archived only when it's untouched for 20 days and fully pushed, and can be restored for 14 days. |
-| Several machines | Link your machines: friends get the same account on each, `box run` sends a heavy command to the least busy one, and projects can live on all of them. See [docs/multibox.md](docs/multibox.md). |
-| Group servers | Bots and game servers the whole group owns and can restart (`box shared`). |
-| Alerts | A weekly health email, urgent alerts, and Telegram messages on your phone. |
-| Terminal access | Friends' own laptop agents can set up `ssh treehouse` and VS Code Remote-SSH, through the public link. |
-| Solo mode | Just you, no friends: everything above minus invites. |
+| T3 for everyone | Your own T3 in the browser or the T3 app, for you and each friend. |
+| Agents ready to go | Claude Code, Codex, opencode, Antigravity and the usual languages. Sign-ins are a link and a code. |
+| Fair limits | 16 GB of memory guaranteed each, more while it's free. CPU shared equally. |
+| Never loses work | Projects are archived only when untouched for 20 days and fully pushed. |
+| Several machines | Link them: same accounts everywhere, heavy jobs go to the least busy one. [More](docs/multibox.md) |
+| Dashboard and alerts | Live use per person, email and Telegram alerts. |
 
 ## What it tunes
 
-| Change | Result |
-|---|---|
-| Node 24 instead of the distro's Node 22 | Tests 25% faster, type checks 17%, installs 25%. Node starts 3x and npm 5x faster. |
-| Agents get equal CPU priority | T3 had set them to background priority, which gave them about 9% of the CPU under load, down to 2%. |
-| Test runners use half the cores per run | Three agents testing at once: 47 s down to 36 s each, 3.6 GB less memory. |
-| SSH connections between your machines are reused | 170 ms down to 9 ms per command. |
-| VMs use hardware acceleration | VMs boot 6.2x faster. |
-| Disk writes are flushed in small steps | No multi-second stalls during big installs. |
-| Memory protection | earlyoom, compressed memory (zswap), a guard against thrashing, and a watchdog that restarts a frozen machine. |
-| Open-file limit 65536 | Large projects and many dev servers don't run out of open files. |
-| Optional: CPU side-channel protections off | About 5-15% faster on older Intel. Off by default (protections stay on); only for a machine shared with people you trust. |
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/speed-dark.svg">
+  <img alt="19x faster SSH between machines, 6.2x faster VM boot, 5x faster npm start, 1.6x faster T3 startup, 25% faster test runs, 3.6 GB less RAM with 3 agents testing" src="docs/img/speed-light.svg">
+</picture>
 
-`box tune` shows what's set and what's left to improve on your machine.
+Measured before and after. Built for how agents work:
+
+| Boost | What changed |
+|---|---|
+| **Fair CPU** | T3 ran agents at background priority (9% of the CPU, down to 2%, on a busy machine). Now they get an equal share. |
+| **Agents survive** | When memory runs out, the biggest build or test stops first, never your agents. |
+| **No stalls** | Disk writes are flushed in small steps, so big installs don't freeze the machine. |
+| **Up to 1 GB RAM back** | An unused crash-dump reserve is removed and system logs are capped. |
+
+`box tune` shows what's set on your machine and what's left to improve.
 
 ## Requirements
 

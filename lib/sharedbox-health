@@ -463,6 +463,11 @@ def problems(cfg, g, findings):
         p.append(("red", f"{x['user']}'s `box serve` service {x['name']} is down and won't restart: {x['why']}"
                          + (" (fix: `box serve rm` it, then `box serve add` it again from a lasting folder)"
                             if x.get("folder_gone") else " (`box serve logs " + x["name"] + "` says why)")))
+    up = sb.read_json(os.path.join(sb.STATE_DIR, "update.json"), {}) or {}
+    if up.get("state") in ("failed", "rolled_back") and time.time() - float(up.get("finished") or 0) < 2 * 86400:
+        p.append(("red", ("treehouse's update to " + str(up.get("failed_commit") or "?") + " failed its checks; the "
+                          "version before was put back: " if up["state"] == "rolled_back" else
+                          "treehouse's last update failed: ") + str(up.get("error") or "?")[:200]))
     lb = g.get("last_boot") or {}
     if lb.get("reason") in RESTART_WHY and time.time() - lb.get("boot_ts", 0) < 2 * 86400:
         p.append(("red", f"the box restarted by itself at {lb['when']}: {RESTART_WHY[lb['reason']]}"))

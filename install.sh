@@ -382,6 +382,12 @@ do_ systemctl enable --now sharedbox-provision.path sharedbox-requests.path shar
 # federation (same accounts on every box in BOXES): a signing key once, then a 5-minute timer that does nothing
 # until another box is trusted (sharedbox-admin fed-trust; docs/multibox.md)
 do_ "$LIB/sharedbox-admin" fed-init
+# nightly self-update (sharedbox-update --auto): only with UPDATE_SOURCE set; AUTO_UPDATE=0 keeps the button only
+if [[ $(conf_get AUTO_UPDATE) =~ ^(0|no|off|false)$ ]]; then
+    do_ systemctl disable --now sharedbox-autoupdate.timer 2>/dev/null || true
+else
+    do_ systemctl enable --now sharedbox-autoupdate.timer
+fi
 do_ systemctl enable --now sharedbox-fed.timer
 # network self-recovery, part 2: net-guard checks the network every 30 s and fixes it step by step (links,
 # Wi-Fi supplicant, networkd + tailscaled, a USB re-plug of a wedged dongle; a reboot only after 20 min with no

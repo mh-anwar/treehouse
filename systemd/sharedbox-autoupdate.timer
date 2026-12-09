@@ -1,0 +1,11 @@
+[Unit]
+Description=sharedbox: install a newer treehouse every night (AUTO_UPDATE)
+
+[Timer]
+# before the 03:00 security updates and the 04:00 restart; spread so linked machines don't update together
+OnCalendar=*-*-* 02:30
+RandomizedDelaySec=20min
+Persistent=false
+
+[Install]
+WantedBy=timers.target

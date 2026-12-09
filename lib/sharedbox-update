@@ -1,11 +1,26 @@
 #!/usr/bin/python3 -I
-"""sharedbox-update: install the latest committed treehouse from UPDATE_SOURCE (a git checkout) as root.
+"""sharedbox-update: install a newer committed treehouse from UPDATE_SOURCE (a git checkout) as root.
 
-Started detached by sharedbox-admin (the owner's dashboard button / `box friends update`), so it may restart the
-web and gate services that asked for it. Writes /var/lib/sharedbox/update.json for the dashboard.
+  sharedbox-update [BY]     the owner's "Update treehouse" button / `box friends update`: install UPDATE_BRANCH
+  sharedbox-update --auto   nightly (sharedbox-autoupdate.timer): fetch UPDATE_SOURCE's origin and install the
+                            newest release (a vX.Y.Z tag; UPDATE_FOLLOW=branch: origin/UPDATE_BRANCH instead) when
+                            it moved forward. AUTO_UPDATE=0 turns it off; it never runs in hackathon mode.
+
+Every update is all or nothing:
+  1. checked first: the new version is unpacked to a temporary folder, its scripts must parse and its unit tests
+     must pass (run as nobody) before anything on the machine changes;
+  2. installed with install.sh --apply --no-tools;
+  3. checked after: the dashboard must answer and treehouse's own services must be running;
+  4. if step 2 or 3 fails, the version that was installed before is installed again by the same steps.
+
+Writes /var/lib/sharedbox/update.json for the dashboard (state running | done | failed | rolled_back | current).
+Exits non-zero when an update failed, so the unit shows as failed and the hourly health check emails the owner.
 """
+import glob
 import os
+import pwd
 import re
+import socket
 import subprocess
 import sys
 import tempfile
@@ -15,6 +30,20 @@ sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", "/usr/lib/sharedbox"))
 import sbcommon as sb  # noqa: E402
 
 STATUS = os.path.join(sb.STATE_DIR, "update.json")
+LOG = os.path.join(sb.STATE_DIR, "update.log")
+HEALTH_WAIT = 90        # seconds the dashboard gets to come back after an install
+TEST_TIMEOUT = 900      # the unit suite takes ~1.5 min on a busy machine
+FETCH_TIMEOUT = 180
+RELEASES = "refs/treehouse-releases/"   # origin's release tags, fetched here so the owner's own tags are untouched
+RELEASE_RE = re.compile(r"^v\d+\.\d+\.\d+$")   # finished releases only: no v2.1.0-rc1, no install-counter
+
+
+class UpdateError(RuntimeError):
+    pass
+
+
+class NothingChanged(UpdateError):
+    """Failed before install.sh ran: the machine is exactly as it was."""
 
 
 def status(**kw):
@@ -23,48 +52,274 @@ def status(**kw):
     sb.write_json(STATUS, cur, mode=0o644)
 
 
+def auto_on(cfg):
+    return (cfg.get("AUTO_UPDATE") or "1").strip().lower() not in ("0", "no", "off", "false")
+
+
+def git(src, *args, check=True):
+    r = subprocess.run(["git", "-c", "safe.directory=*", "-C", src, *args], capture_output=True, text=True,
+                       timeout=FETCH_TIMEOUT)
+    if check and r.returncode != 0:
+        raise UpdateError(f"git {args[0]}: " + (r.stderr or r.stdout).strip()[-200:])
+    return r.stdout.strip()
+
+
+def is_checkout(src):
+    return bool(src) and (os.path.isdir(os.path.join(src, ".git")) or os.path.isfile(os.path.join(src, ".git")))
+
+
+def follow_releases(cfg):
+    return (cfg.get("UPDATE_FOLLOW") or "releases").strip().lower() != "branch"
+
+
+def fetch_as_owner(src, branch):
+    """git fetch origin BRANCH and its release tags as the checkout's owner (root never writes into someone's repo).
+    Only origin/BRANCH and refs/treehouse-releases/ move: the owner's branches, tags and working tree are never
+    touched."""
+    st = os.stat(src)
+    pw = pwd.getpwuid(st.st_uid)
+    env = {"HOME": pw.pw_dir, "USER": pw.pw_name, "LOGNAME": pw.pw_name, "PATH": "/usr/local/bin:/usr/bin:/bin",
+           "GIT_TERMINAL_PROMPT": "0"}
+    r = subprocess.run(["setpriv", f"--reuid={pw.pw_uid}", f"--regid={pw.pw_gid}", "--init-groups", "--reset-env",
+                        "--", "git", "-C", src, "fetch", "--quiet", "--no-tags", "origin", branch,
+                        f"+refs/tags/v*:{RELEASES}v*"],
+                       env=env, cwd=src, capture_output=True, text=True, timeout=FETCH_TIMEOUT)
+    if r.returncode != 0:
+        raise UpdateError("couldn't get the newest treehouse: " + (r.stderr or "").strip()[-200:])
+
+
+def newest_release(src):
+    """(tag, commit) of the newest finished release fetched from origin, or ('', '')."""
+    out = git(src, "for-each-ref", "--sort=-version:refname", "--format=%(refname:lstrip=2)", RELEASES, check=False)
+    for tag in out.splitlines():
+        if RELEASE_RE.match(tag):
+            return tag, git(src, "rev-parse", "--verify", f"{RELEASES}{tag}^{{commit}}")
+    return "", ""
+
+
+def release_at(src, commit):
+    """The release tag that points at COMMIT, or ''."""
+    out = git(src, "for-each-ref", "--sort=-version:refname", "--points-at", commit,
+              "--format=%(refname:lstrip=2)", RELEASES, check=False)
+    return next((t for t in out.splitlines() if RELEASE_RE.match(t)), "")
+
+
+def unpack(src, commit, into):
+    arch = subprocess.run(["git", "-c", "safe.directory=*", "-C", src, "archive", commit], capture_output=True,
+                          check=True).stdout
+    subprocess.run(["tar", "-x", "-C", into], input=arch, check=True)
+
+
+def python_scripts(root):
+    """Every Python file in lib/: the *.py modules and the extensionless sharedbox-* / box executables."""
+    out = []
+    for f in sorted(glob.glob(os.path.join(root, "lib", "*"))):
+        if f.endswith(".py"):
+            out.append(f)
+        elif os.path.isfile(f):
+            with open(f, "rb") as fh:
+                if b"python" in fh.readline():
+                    out.append(f)
+    return out
+
+
+def preflight(root):
+    """Check the unpacked version before anything changes: shell and Python parse, unit tests pass."""
+    for sh in ("install.sh", "uninstall.sh"):
+        r = subprocess.run(["bash", "-n", os.path.join(root, sh)], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise NothingChanged(f"{sh} has a syntax error: {r.stderr.strip()[-200:]}")
+    for f in python_scripts(root):
+        try:
+            with open(f, encoding="utf-8") as fh:
+                compile(fh.read(), f, "exec")
+        except (SyntaxError, UnicodeDecodeError) as e:
+            raise NothingChanged(f"{os.path.basename(f)} doesn't parse: {e}") from None
+    if not os.path.isdir(os.path.join(root, "tests")):
+        return
+    os.chmod(root, 0o755)  # the tests run as nobody, never as root
+    r = subprocess.run(["setpriv", "--reuid=65534", "--regid=65534", "--clear-groups", "--reset-env", "--",
+                        "env", "HOME=/nonexistent", "PATH=/usr/local/bin:/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE=1",
+                        "python3", "-m", "unittest", "discover", "-s", "tests", "-q"],
+                       cwd=root, capture_output=True, text=True, timeout=TEST_TIMEOUT)
+    if r.returncode != 0:
+        tail = [ln for ln in (r.stderr or r.stdout).strip().splitlines() if ln.strip()][-3:]
+        raise NothingChanged("its tests failed, so nothing was changed: " + " / ".join(tail)[-300:])
+
+
+def run_install(root):
+    with open(LOG, "w") as f:
+        r = subprocess.run([os.path.join(root, "install.sh"), "--apply", "--no-tools"], cwd=root, stdout=f,
+                           stderr=subprocess.STDOUT, timeout=1800)
+    if r.returncode != 0:
+        with open(LOG) as f:
+            tail = " / ".join(f.read().strip().splitlines()[-4:])
+        raise UpdateError("install failed: " + re.sub(r"\x1b\[[0-9;]*m", "", tail)[-400:])
+
+
+def web_answers(cfg):
+    port = sb.cfg_int(cfg, "WEB_PORT")
+    bind = cfg.get("WEB_BIND") or "tailscale"
+    host = sb.tailscale_ip4() if bind == "tailscale" else ("127.0.0.1" if bind in ("0.0.0.0", "") else bind)
+    if not host:
+        return True  # no tailnet address to try; the unit check below still has to pass
+    try:
+        with socket.create_connection((host, port), timeout=5) as s:
+            s.sendall(b"GET / HTTP/1.0\r\nHost: treehouse\r\n\r\n")
+            return s.recv(12).startswith(b"HTTP/")
+    except OSError:
+        return False
+
+
+def unit_active(unit):
+    return subprocess.run(["systemctl", "is-active", "--quiet", unit]).returncode == 0
+
+
+def unit_enabled(unit):
+    return subprocess.run(["systemctl", "is-enabled", "--quiet", unit]).returncode == 0
+
+
+def healthy(cfg):
+    """After an install: treehouse's own services run and the dashboard answers. Returns '' or what's wrong."""
+    deadline = time.monotonic() + HEALTH_WAIT
+    units = ["sharedbox-web.service"] + [u for u in ("sharedbox-gate.service", "sharedbox-telegram.service")
+                                         if unit_enabled(u)]
+    wrong = "not checked"
+    while time.monotonic() < deadline:
+        down = [u.removesuffix(".service") for u in units if not unit_active(u)]
+        if down:
+            wrong = "not running after the update: " + ", ".join(down)
+        elif not web_answers(cfg):
+            wrong = "the dashboard didn't answer after the update"
+        elif subprocess.run(["/usr/local/bin/box", "help"], capture_output=True, timeout=30).returncode != 0:
+            wrong = "the box command fails after the update"
+        else:
+            return ""
+        time.sleep(3)
+    return wrong
+
+
+def install(cfg, src, commit, test=True):
+    """Unpack COMMIT, check it, install it, check the machine. Raises UpdateError with what went wrong."""
+    with tempfile.TemporaryDirectory(prefix="treehouse-update-") as tmp:
+        try:
+            unpack(src, commit, tmp)
+            if test:
+                preflight(tmp)
+        except (subprocess.SubprocessError, OSError) as e:
+            raise NothingChanged(f"couldn't check the new version: {e}") from None
+        run_install(tmp)
+    wrong = healthy(cfg)
+    if wrong:
+        raise UpdateError(wrong)
+
+
+def sync_rules(cfg):
+    """Every account's agents get the new rules now, not at the next janitor pass."""
+    users = list((sb.registry().get("users") or {}).keys()) + sorted(sb.admin_users(cfg))
+    for u in dict.fromkeys(users):
+        try:
+            pw = pwd.getpwnam(u)
+        except KeyError:
+            continue
+        env = {"HOME": pw.pw_dir, "USER": u, "LOGNAME": u, "PATH": "/usr/local/bin:/usr/bin:/bin"}
+        subprocess.run(["setpriv", f"--reuid={pw.pw_uid}", f"--regid={pw.pw_gid}", "--init-groups", "--reset-env",
+                        "--", "/usr/local/bin/box", "_sync-rules"], env=env, cwd=pw.pw_dir, capture_output=True,
+                       timeout=120, check=False)
+
+
+def installed_commit(src, st):
+    """The full commit installed now, from update.json (older versions kept a short one), or ''."""
+    c = str(st.get("commit_full") or st.get("commit") or "").strip()
+    if not c:
+        return ""
+    return git(src, "rev-parse", "--verify", "--quiet", c + "^{commit}", check=False)
+
+
 def main():
     cfg = sb.load_config()
+    auto = "--auto" in sys.argv[1:]
+    args = [a for a in sys.argv[1:] if a != "--auto"]
+    by = "auto" if auto else (args[0] if args else "?")
     src, branch = (cfg.get("UPDATE_SOURCE") or "").strip(), (cfg.get("UPDATE_BRANCH") or "main").strip()
-    by = sys.argv[1] if len(sys.argv) > 1 else "?"
-    status(state="running", started=int(time.time()), by=by, error="")
-    git = ["git", "-c", "safe.directory=*", "-C", src]
+    st = sb.read_json(STATUS, {}) or {}
+
+    if auto:
+        if not auto_on(cfg):
+            print("automatic updates are off (AUTO_UPDATE)")
+            return
+        if not is_checkout(src):
+            print("automatic updates need UPDATE_SOURCE (a git checkout of treehouse)")
+            return
+        if cfg.get("HACKATHON") == "1":
+            print("hackathon mode: no automatic update tonight")
+            return
+    if st.get("state") == "running" and time.time() - float(st.get("started") or 0) < 3600:
+        print("an update is already running")
+        return
+
     try:
-        if not src or not os.path.isdir(os.path.join(src, ".git")) and not os.path.isfile(os.path.join(src, ".git")):
-            raise RuntimeError("UPDATE_SOURCE isn't a git checkout")
-        commit = subprocess.run(git + ["rev-parse", "--short", branch], capture_output=True, text=True,
-                                check=True).stdout.strip()
-        subject = subprocess.run(git + ["log", "-1", "--format=%s", branch], capture_output=True, text=True,
-                                 check=True).stdout.strip()
-        with tempfile.TemporaryDirectory(prefix="treehouse-update-") as tmp:
-            arch = subprocess.run(git + ["archive", branch], capture_output=True, check=True).stdout
-            subprocess.run(["tar", "-x", "-C", tmp], input=arch, check=True)
-            log = os.path.join(sb.STATE_DIR, "update.log")
-            with open(log, "w") as f:
-                r = subprocess.run([os.path.join(tmp, "install.sh"), "--apply", "--no-tools"], cwd=tmp, stdout=f,
-                                   stderr=subprocess.STDOUT, timeout=1800)
-            if r.returncode != 0:
-                with open(log) as f:
-                    raise RuntimeError("install failed: " + re.sub(r"\x1b\[[0-9;]*m", "", " / ".join(
-                        f.read().strip().splitlines()[-4:]))[-400:])
-        # every account's agents get the new rules now, not at the next janitor pass
-        users = list((sb.registry().get("users") or {}).keys()) + sorted(sb.admin_users(cfg))
-        for u in dict.fromkeys(users):
-            try:
-                import pwd
-                pw = pwd.getpwnam(u)
-            except KeyError:
-                continue
-            env = {"HOME": pw.pw_dir, "USER": u, "LOGNAME": u, "PATH": "/usr/local/bin:/usr/bin:/bin"}
-            subprocess.run(["setpriv", f"--reuid={pw.pw_uid}", f"--regid={pw.pw_gid}", "--init-groups", "--reset-env",
-                            "--", "/usr/local/bin/box", "_sync-rules"], env=env, cwd=pw.pw_dir, capture_output=True,
-                           timeout=120, check=False)
-        status(state="done", finished=int(time.time()), commit=commit, subject=subject[:120])
-        sb.log_event("treehouse_updated", by, commit=commit)
-    except Exception as e:  # noqa: BLE001 - always leave a readable status for the dashboard
-        status(state="failed", finished=int(time.time()), error=str(e)[:400])
+        if not is_checkout(src):
+            raise UpdateError("UPDATE_SOURCE isn't a git checkout")
+        if auto:
+            fetch_as_owner(src, branch)
+        if auto and follow_releases(cfg):
+            ref, target = newest_release(src)
+            if not target:
+                status(checked=int(time.time()))
+                print("no treehouse release to install yet")
+                return
+        else:
+            ref = f"origin/{branch}" if auto else branch
+            target = git(src, "rev-parse", "--verify", ref + "^{commit}")
+        prev = installed_commit(src, st)
+        if auto:
+            if prev == target:
+                status(checked=int(time.time()))
+                print(f"already on {target[:12]}")
+                return
+            if prev and subprocess.run(["git", "-c", "safe.directory=*", "-C", src, "merge-base", "--is-ancestor",
+                                        prev, target]).returncode != 0:
+                # only ever forward: an older release, or a rewritten branch, waits for the owner's button
+                status(checked=int(time.time()))
+                print(f"{ref} ({target[:12]}) doesn't follow the installed {prev[:12]}; not installing it by itself")
+                return
+    except (UpdateError, subprocess.SubprocessError, OSError) as e:
+        status(state="failed", finished=int(time.time()), by=by, error=str(e)[:400])
         sb.log_event("treehouse_update_failed", by, error=str(e)[:200])
         sys.exit(1)
+
+    subject = git(src, "log", "-1", "--format=%s", target, check=False)
+    version = release_at(src, target)
+    status(state="running", started=int(time.time()), by=by, error="", target=target[:12])
+    try:
+        install(cfg, src, target)
+    except (UpdateError, subprocess.SubprocessError, OSError) as e:
+        why = str(e)[:400]
+        if isinstance(e, NothingChanged):
+            status(state="failed", finished=int(time.time()), error=why)
+            sb.log_event("treehouse_update_failed", by, commit=target[:12], error=why[:200])
+            sys.exit(1)
+        if not prev or prev == target:
+            status(state="failed", finished=int(time.time()), error=why + " (no earlier version to put back)")
+            sb.log_event("treehouse_update_failed", by, commit=target[:12], error=why[:200])
+            sys.exit(1)
+        try:
+            install(cfg, src, prev, test=False)
+        except (UpdateError, subprocess.SubprocessError, OSError) as e2:
+            status(state="failed", finished=int(time.time()),
+                   error=f"{why}; putting {prev[:12]} back also failed: {str(e2)[:200]}")
+            sb.log_event("treehouse_update_failed", by, commit=target[:12], error=why[:200], rollback="failed")
+            sys.exit(1)
+        status(state="rolled_back", finished=int(time.time()), error=why, failed_commit=version or target[:12],
+               commit=prev[:12], commit_full=prev, version=release_at(src, prev))
+        sb.log_event("treehouse_update_rolled_back", by, commit=target[:12], back_to=prev[:12], error=why[:200])
+        sys.exit(1)
+
+    sync_rules(cfg)
+    status(state="done", finished=int(time.time()), checked=int(time.time()), commit=target[:12],
+           commit_full=target, subject=subject[:120], failed_commit="", version=version)
+    sb.log_event("treehouse_updated", by, commit=target[:12], version=version)
 
 
 if __name__ == "__main__":

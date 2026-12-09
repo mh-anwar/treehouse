@@ -250,7 +250,9 @@ Only on the owner's own accounts; the machine does the work, no sudo. Add `--jso
 - `box friends issues [--days N]`: what everyone's agents logged with `box issue`, most widespread first.
 - `box friends boxes "NAME=IP NAME=IP"`: the owner's treehouse machines (Tailscale IPs, this one included), shown
   in everyone's Machines tab. Run the same line on every machine; `box friends boxes` shows it.
-- `box friends update`: install the newest treehouse on this machine (the Settings tab's button does the same).
+- `box friends update`: install the newest treehouse on this machine now (the Settings tab's button does the same).
+  New releases also install by themselves the night they come out (around 02:30): each is tested first and the
+  one before is put back if anything fails.
 
 @@ lean
 Memory and CPU are shared and fill up fast once several people are busy, so waste counts even on a quiet day.
