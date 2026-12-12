@@ -2318,6 +2318,14 @@ def check_jobs():
 CHECKS += [check_jobs]
 
 
+def apply_policy_rc_d():
+    """A package-request run cut off by a restart leaves its policy-rc.d behind (sbcommon.remove_stale_policy_rc_d)."""
+    sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", HERE))
+    import sbcommon as sb
+    return ("package installs: removed a leftover that blocked service restarts" if sb.remove_stale_policy_rc_d()
+            else "package installs: nothing left over")
+
+
 def cmd_apply(a):
     if os.geteuid() != 0:
         sys.exit("sharedbox-tune apply: needs root (install.sh and sharedbox-tune.service run it)")
@@ -2326,7 +2334,7 @@ def cmd_apply(a):
              apply_sata_lpm, apply_journald, apply_nic, apply_nofile, apply_agent_env, apply_agent_caches,
              apply_cpu_latency, apply_git, apply_docker_pasta, apply_fstrim_schedule, apply_ssh, apply_oom_keep,
              apply_lru_ttl, apply_governor, apply_thp_defrag, apply_snap, apply_jobs, apply_updates,
-             apply_wifi_power, apply_t3_browser, apply_hand_made_setup)
+             apply_wifi_power, apply_t3_browser, apply_hand_made_setup, apply_policy_rc_d)
     for step in steps:
         try:
             print(step())

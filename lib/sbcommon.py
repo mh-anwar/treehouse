@@ -1639,4 +1639,25 @@ def pkg_busy(proc="/proc", locks=None):
                         return True
                 except ValueError:
                     pass
+
+
+# Requested packages are installed with this policy-rc.d in place, so they never start system services
+# (sharedbox-admin req_install).
+POLICY_RC_D = "/usr/sbin/policy-rc.d"
+POLICY_RC_D_BODY = "#!/bin/sh\n# sharedbox: a requested package is being installed; don't start its services\nexit 101\n"
+
+
+def remove_stale_policy_rc_d(path=None):
+    """Remove our policy-rc.d if a run was cut off (restart, OOM kill, timeout) before it cleaned up: left in place
+    it stops dpkg from starting or restarting any service, including the ssh and Tailscale restarts security updates
+    do. Only the file with our exact content goes. Called before every request install and by sharedbox-tune apply
+    (every boot)."""
+    path = path or POLICY_RC_D
+    try:
+        with open(path) as f:
+            if f.read() == POLICY_RC_D_BODY:
+                os.unlink(path)
+                return True
+    except OSError:
+        pass
     return False

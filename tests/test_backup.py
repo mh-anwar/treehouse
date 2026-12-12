@@ -139,7 +139,7 @@ class Backup(unittest.TestCase):
         with open(os.path.join(hd, "env"), "w") as f:
             f.write(f"RESTIC_REPOSITORY={self.repo}\nRESTIC_PASSWORD_FILE={pw}\n")
         with open(os.path.join(hd, "excludes"), "w") as f:
-            f.write("/home/*/.cache\n/srv/backups/prod\n" + self.repo + "\n")
+            f.write("/home/*/.cache\n/srv/backups/prod\n/home/*/.t3/worktrees\n" + self.repo + "\n")
         units = [os.path.join(hd, "treehouse-backup.service"), os.path.join(hd, "treehouse-backup.timer")]
         script = os.path.join(hd, "treehouse-backup")
         for p in units + [script]:
@@ -154,6 +154,8 @@ class Backup(unittest.TestCase):
         extra = rd(bk.EXTRA_EXCLUDES)
         self.assertIn("/srv/backups/prod", extra)
         self.assertNotIn("/home/*/.cache", extra)   # already a default
+        self.assertNotIn(".t3/worktrees", extra)     # unpushed agent work: always backed up
+        self.assertNotIn("/home/*/.t3/worktrees", bk.EXCLUDES)
         self.assertFalse(any(os.path.exists(p) for p in units + [script]))
         self.assertIn(["systemctl", "disable", "--now", "treehouse-backup.timer"], calls)
 

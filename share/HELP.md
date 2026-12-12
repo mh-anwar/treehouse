@@ -50,8 +50,9 @@ account is retried a few hours later). It only clears what rebuilds itself:
 - uv cache (`uv cache prune`; cleared when over this machine's cap), npm `_cacache`, Go build cache, sccache, pip and
   node-gyp caches, Chrome caches and headless Chrome leftovers older than a day, `pnpm store prune`
 - old Playwright builds (the newest of each browser stays)
-- your Docker daemon (only if it's running): build cache unused for 7 days, untagged images, and stopped
-  containers and unused images over 30 days old (they re-download or rebuild)
+- your Docker daemon (only if it's running): build cache unused for 7 days, untagged images, images built over 30
+  days ago that no container uses (they re-download or rebuild), and containers stopped over 30 days ago that hold
+  no data (no volume, not a database)
 Never touched: Docker volumes (database data), running containers, images in use, `~/keep`, anything in a git
 repo, `~/.claude`, `~/.codex`, `~/.t3`. A cache whose tool is running right now (npm, go, pip, chrome, ...) waits for next week.
 - `box clean --dry-run` shows what it would free in your account now; `box clean` does it. Run it when the user

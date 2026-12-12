@@ -21,6 +21,7 @@ Every function returns rows {"path", "bytes", "reason"} (+ "error"); bytes is wh
 would be (an estimate where the tool can't say in advance: "est" is then set).
 """
 
+import json
 import os
 import re
 import stat
@@ -190,8 +191,9 @@ def docker_bin():
 
 def docker_commands(sock):
     """The only Docker commands the weekly pass ever runs, against the daemon at `sock`: build cache unused for
-    7 days, unused images over 30 days old (any tag: they re-download
-    or rebuild; an image a container still uses is never removed), and dangling images. Never volumes, never
+    7 days, unused images built over 30 days ago (Docker only knows when an image was built, not when it was
+    pulled or last used, so an old pinned image nothing uses goes too; it re-downloads or rebuilds; an image a container
+    still uses, even a stopped one, is never removed), and dangling images. Never volumes, never
     running containers, no `system prune`. Without the image rule, old tagged images piled up for good.
     Tested in tests/test_weekly_clean.py."""
     base = ["-H", f"unix://{sock}"]
@@ -204,7 +206,8 @@ def docker_commands(sock):
 
 
 def stale_containers(lines, now=None):
-    """IDs of stopped containers created over 30 days ago that hold no volume, from `docker ps -a` lines
+    """Candidates (narrowed by long_stopped): stopped containers created over 30 days ago that hold no volume, from
+    `docker ps -a` lines
     "ID<TAB>CreatedAt<TAB>Mounts". One with a volume is kept: it's usually a database that treehouse stopped for
     being idle (sbdbidle.py) or someone stopped, and removing it would cut it off from its data (an anonymous
     volume can't be found again; even a named one needs the original command). `docker container prune` can't
@@ -223,6 +226,32 @@ def stale_containers(lines, now=None):
             continue
         if now - created > limit:
             out.append(parts[0].strip())
+    return out
+
+
+def long_stopped(info, now=None):
+    """Of `docker inspect` output for the candidates above, the IDs stopped (or never started) over 30 days ago that
+    aren't a database: creation age alone says nothing about when a container was last used, and a database run
+    without a volume keeps its data inside its own container."""
+    import datetime
+    from sbrunning import DB_RE
+    now = now or time.time()
+    limit = int(STALE_AGE.rstrip("h")) * 3600
+    out = []
+    for c in info if isinstance(info, list) else []:
+        st, cfg = c.get("State") or {}, c.get("Config") or {}
+        if DB_RE.search(f"{cfg.get('Image') or ''} {c.get('Name') or ''}"):
+            continue
+        when = st.get("FinishedAt") or ""
+        if when.startswith("0001-"):            # never ran: judge by when it was made
+            when = c.get("Created") or ""
+        try:
+            t = datetime.datetime.strptime(when.split(".")[0].rstrip("Z"), "%Y-%m-%dT%H:%M:%S").replace(
+                tzinfo=datetime.timezone.utc).timestamp()
+        except ValueError:
+            continue
+        if now - t > limit and c.get("Id"):
+            out.append(c["Id"])
     return out
 
 
@@ -273,18 +302,24 @@ def docker_pass(sock, dry, label):
                                "status=created", "--filter", "status=dead", "--format",
                                "{{.ID}}\t{{.CreatedAt}}\t{{.Mounts}}"], 120)
     stale = stale_containers(out.splitlines()) if rc == 0 else []
+    if stale:
+        rc, out, _ = _docker(exe, ["-H", f"unix://{sock}", "inspect", *stale], 120)
+        try:
+            stale = long_stopped(json.loads(out)) if rc == 0 else []
+        except ValueError:
+            stale = []
     if dry:
         build, dangling = _docker_estimate(exe, sock)
         for (args, reason), n in zip(docker_commands(sock), (build, 0, dangling)):
             rows.append({"path": f"{label}: docker {' '.join(args[2:])}", "bytes": n, "reason": reason, "est": 1})
         if stale:
             rows.append({"path": f"{label}: docker rm ({len(stale)} containers)", "bytes": 0, "est": 1,
-                         "reason": "Docker containers stopped, over 30 days old, holding no data"})
+                         "reason": "Docker containers stopped over 30 days ago, holding no data"})
         return rows
     if stale:
         rc, out, err = _docker(exe, ["-H", f"unix://{sock}", "container", "rm", *stale])
         row = {"path": f"{label}: docker rm ({len(stale)} containers)", "bytes": 0,
-               "reason": "Docker containers stopped, over 30 days old, holding no data"}
+               "reason": "Docker containers stopped over 30 days ago, holding no data"}
         if rc != 0:
             row["error"] = (err or out).strip()[-200:]
         rows.append(row)
