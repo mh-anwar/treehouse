@@ -98,6 +98,39 @@ ZSWAP = "/sys/module/zswap/parameters"
 ZSWAP_MAX_POOL_PCT = 30
 
 
+THP_DEFRAG = "/sys/kernel/mm/transparent_hugepage/defrag"
+
+
+def thp_defrag_now():
+    v = read(THP_DEFRAG)
+    return v.split("[")[1].split("]")[0] if "[" in v else v
+
+
+def apply_thp_defrag():
+    """THP defrag=defer: a program that asks for huge pages (MADV_HUGEPAGE: JVMs, some databases, V8 builds) gets
+    them from background compaction instead of stalling in direct compaction. Measured on fragmented memory, 3 GB
+    of MADV_HUGEPAGE faults: madvise 236-833 compaction stalls, worst fault 6.7-8.5 ms; defer 0 stalls, worst
+    0.9 ms. (`defer+madvise` behaves like madvise for madvised memory, so it doesn't help.)"""
+    if tune_setting("TUNE_THP_DEFRAG", "auto") in ("0", "no", "off"):
+        return "THP defrag: left alone (TUNE_THP_DEFRAG=0)"
+    if "defer" not in read(THP_DEFRAG).replace("[", " ").replace("]", " ").split():
+        return "THP defrag: no transparent hugepages here, skipped"
+    if thp_defrag_now() != "defer":
+        with open(THP_DEFRAG, "w") as f:
+            f.write("defer")
+        return "THP defrag: defer (updated)"
+    return "THP defrag: defer"
+
+
+def check_thp_defrag():
+    if tune_setting("TUNE_THP_DEFRAG", "auto") in ("0", "no", "off") or not read(THP_DEFRAG):
+        return []
+    cur = thp_defrag_now()
+    return [finding("huge pages come from background compaction (THP defrag)", cur == "defer", cur, "defer",
+                    "with madvise, programs asking for huge pages stall in direct compaction (up to ~8 ms per "
+                    "fault on fragmented memory); defer hands that to kcompactd", "treehouse")]
+
+
 def check_memory():
     out = []
     swaps = [ln.split()[0] for ln in read("/proc/swaps").splitlines()[1:] if ln.split()]
@@ -1193,7 +1226,7 @@ def check_lru_ttl():
 # Disk flush latency: every fsync (Postgres, sqlite in T3, git hooks, package managers, dpkg) waits for it. The
 # same SATA SSD model measured 1.7-2.3 ms on two machines and 6.3 ms on a third. A short probe, at most once a day.
 FLUSH_CACHE = os.path.expanduser("~/.cache/treehouse/flush.json")
-FLUSH_SLOW_MS = 4.0
+FLUSH_SLOW_MS = 5.0
 
 
 def flush_ms(n=40):
@@ -1203,6 +1236,11 @@ def flush_ms(n=40):
     fd, path = tempfile.mkstemp(dir=d, prefix=".treehouse-flush-")
     try:
         buf = b"x" * 8192
+        # Pre-fill and sync first, then time overwrites: appending grows the file, so every fdatasync also commits
+        # the ext4 journal (a second device flush) and a healthy SATA SSD read 5-6 ms instead of its real ~2.5 ms
+        for i in range(n):
+            os.pwrite(fd, buf, i * 8192)
+        os.fsync(fd)
         t = time.monotonic()
         for i in range(n):
             os.pwrite(fd, buf, i * 8192)
@@ -1231,8 +1269,9 @@ def check_flush():
             pass
     return [finding("disk flush time (every database and package save waits for it)", ms < FLUSH_SLOW_MS,
                     f"{ms:.1f} ms", f"under {FLUSH_SLOW_MS:.0f} ms",
-                    "a healthy SATA SSD flushes in ~2 ms. If it stays slow: trim it (fstrim -v /), check SMART, "
-                    "update the SSD's firmware, or move Docker's data to another disk", "owner")]
+                    "a healthy SATA SSD flushes in ~2-3 ms. If it stays slow: check "
+                    "what saves constantly (an idle database container fsyncs many times a second, `box running`), "
+                    "check SMART, trim it (fstrim -v /), update the SSD's firmware", "owner")]
 
 
 # Unused kdump crashkernel reservation: Ubuntu 26.04+ installs /etc/default/grub.d/kdump-tools.cfg which reserves
@@ -1827,7 +1866,7 @@ def check_fstrim_schedule():
 
 CHECKS += [check_kvm, check_mitigations, check_kdump, check_sata_lpm, check_journald, check_nic,
            check_nofile, check_agent_env, check_agent_caches, check_cpu_latency, check_git,
-           check_docker_pasta, check_fstrim_schedule, check_ssh, check_lru_ttl, check_flush]
+           check_docker_pasta, check_fstrim_schedule, check_ssh, check_lru_ttl, check_flush, check_thp_defrag]
 
 
 # Snap: Ubuntu ships snapd and seeds a few snaps nobody on a shared server uses (the core bases, snapd itself,
@@ -1965,7 +2004,7 @@ def cmd_apply(a):
              lambda: apply_earlyoom(install=a.install), apply_kvm, apply_kvm_rule, apply_mitigations, apply_kdump,
              apply_sata_lpm, apply_journald, apply_nic, apply_nofile, apply_agent_env, apply_agent_caches,
              apply_cpu_latency, apply_git, apply_docker_pasta, apply_fstrim_schedule, apply_ssh, apply_oom_keep,
-             apply_lru_ttl, apply_governor, apply_snap)
+             apply_lru_ttl, apply_governor, apply_thp_defrag, apply_snap)
     for step in steps:
         try:
             print(step())
