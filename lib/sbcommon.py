@@ -94,7 +94,7 @@ DEFAULTS = {
     "MEMORY_HIGH": "infinity",
     "MEMORY_MAX": "auto",
     "MEMORY_RESERVE": "3G",
-    "MEMORY_SWAP_MAX": "1G",
+    "MEMORY_SWAP_MAX": "4G",
     "OOM_PRESSURE_LIMIT": "80%",
     "OOM_PRESSURE_SECONDS": "30",
     "TASKS_MAX": "2048",
