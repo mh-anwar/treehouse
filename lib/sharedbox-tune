@@ -1310,8 +1310,11 @@ def apply_kdump():
 # SATA AHCI link power management: keep SATA ports at max_performance so SSDs don't stall waking from Slumber/Partial
 # link states or hit AHCI timeouts under concurrent builds and database flushes.
 SATA_LPM_RULE = "/etc/udev/rules.d/65-sharedbox-sata-lpm.rules"
+# Written through a shell that ignores the error: empty ports refuse the write ("Operation not supported"), and an
+# ATTR{}= assignment would log that as an error on every boot.
 SATA_LPM_BODY = (f"{MANAGED}: disable SATA link power saving to avoid SSD wake latency spikes and timeouts\n"
-                 'SUBSYSTEM=="scsi_host", KERNEL=="host*", ATTR{link_power_management_policy}="max_performance"\n')
+                 'SUBSYSTEM=="scsi_host", KERNEL=="host*", TEST=="link_power_management_policy", '
+                 'RUN+="/bin/sh -c \'echo max_performance > /sys%p/link_power_management_policy 2>/dev/null || :\'"\n')
 SATA_LPM_GLOB = "/sys/class/scsi_host/host*/link_power_management_policy"
 
 
@@ -1392,11 +1395,13 @@ def check_journald():
 # Wired NIC tuning: Tailscale UDP GRO forwarding (live-safe, 2-4x WireGuard throughput), plus larger RX/TX ring
 # buffers (prevents tx_dropped on 256-entry e1000e defaults) and EEE off (removes 17 us wake latency and e1000e
 # link flaps) via udev on boot/link-add so install.sh never bounces a live link.
+# TEST=: the boot image (initramfs) copies rules from /etc/udev/rules.d but not treehouse itself, so without it the
+# rule logs "Failed to find and pin callout binary" on every boot; it runs again from the real root moments later.
 NIC_RULE = "/etc/udev/rules.d/90-sharedbox-nic.rules"
 NIC_RULE_BODY = (
-    f"{MANAGED}: tune wired NICs at boot/link-add (rings, EEE off, UDP GRO forwarding)\n"
+    f"{MANAGED}: tune wired NICs at boot/link-add (rings, EEE off, UDP GRO forwarding, fq queue)\n"
     'ACTION=="add", SUBSYSTEM=="net", DEVPATH=="/devices/pci*", ATTR{type}=="1", '
-    'RUN+="/usr/lib/sharedbox/sharedbox-tune nic-setup $name"\n'
+    'TEST=="/usr/lib/sharedbox/sharedbox-tune", RUN+="/usr/lib/sharedbox/sharedbox-tune nic-setup $name"\n'
 )
 NIC_RING_TARGET = 4096
 
@@ -1466,11 +1471,51 @@ def nic_eee_enabled(iface):
     return None
 
 
+def tc_bin():
+    import shutil
+    return shutil.which("tc") or next((p for p in ("/usr/sbin/tc", "/sbin/tc") if os.path.exists(p)), "")
+
+
+def nic_qdiscs(iface):
+    """Queue disciplines on a port, e.g. ['pfifo_fast'] or ['mq', 'fq', 'fq', ...]; None if tc can't tell."""
+    tc = tc_bin()
+    if not tc:
+        return None
+    try:
+        r = subprocess.run([tc, "qdisc", "show", "dev", iface], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0:
+        return None
+    return [ln.split()[1] for ln in r.stdout.splitlines() if ln.startswith("qdisc ") and len(ln.split()) > 1]
+
+
+def nic_qdisc_stale(iface):
+    """True when the port still has the kernel's old built-in queue (pfifo_fast) although treehouse sets fq.
+
+    Ubuntu's boot image brings the wired port up before net.core.default_qdisc=fq can apply (systemd-sysctl
+    there logs "Couldn't write 'fq'"), and a port keeps the queue it got when it first came up, so fq (per-flow
+    fairness and pacing for BBR) never reached the wired port. Only pfifo_fast counts: a queue someone chose
+    (cake, fq_codel for traffic shaping) is left alone."""
+    want = read("/proc/sys/net/core/default_qdisc")
+    q = nic_qdiscs(iface)
+    return bool(q) and bool(want) and want != "pfifo_fast" and "pfifo_fast" in q
+
+
 def tune_nic_iface(iface, live_only=True):
     et = ethtool_bin()
     if not et or not os.path.exists(f"/sys/class/net/{iface}/device"):
         return []
     done = []
+    # Replace the root queue with the default (a multi-queue port gets a fresh mq, whose per-queue children are the
+    # default). Live-safe: the link stays up; only packets queued at that instant are dropped and TCP resends them.
+    # (`tc qdisc del ... root` can't be used: the kernel refuses to delete its built-in handle-0 queue.)
+    if nic_qdisc_stale(iface):
+        want = read("/proc/sys/net/core/default_qdisc")
+        root = ["handle", "1:", "mq"] if (nic_qdiscs(iface) or [""])[0] == "mq" else [want]
+        if subprocess.run([tc_bin(), "qdisc", "replace", "dev", iface, "root"] + root, capture_output=True,
+                          text=True, timeout=5).returncode == 0:
+            done.append("queue=" + want)
     gro = nic_udp_gro_state(iface)
     if gro is not None and (not gro[0] or gro[1]):
         args = [et, "-K", iface, "rx-udp-gro-forwarding", "on"]
@@ -1529,6 +1574,13 @@ def check_nic():
                                "on" if ok else "off", "on (rx-gro-list off)",
                                "Tailscale's Linux throughput optimization (2-4x faster WireGuard, less CPU)",
                                "treehouse"))
+        if nic_qdiscs(p) is not None:
+            stale = nic_qdisc_stale(p)
+            out.append(finding(f"NIC {p} queue discipline", not stale, "pfifo_fast" if stale else "default (fq)",
+                               "fq (net.core.default_qdisc)",
+                               "the port came up during early boot with the old pfifo_fast queue, before fq could "
+                               "apply: no per-flow fairness, so one big transfer delays SSH and T3 traffic. "
+                               "Treehouse switches it at every boot", "treehouse"))
         rings = nic_ring_state(p)
         eee = nic_eee_enabled(p)
         pending = []
