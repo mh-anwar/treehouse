@@ -21,6 +21,13 @@ once per NET_GUARD_REBOOT_EVERY_HOURS (6), never while apt/dpkg runs; the reason
 `box telemetry`. With the box up on a cable, a Wi-Fi link that stays dead is restarted in the background (at most
 every 30 min) so it is ready to take over. Plain code, no agent.
 
+Machines wake each other: while another treehouse machine (BOXES) is online and on the same LAN, its network
+card's address is remembered; when it drops off Tailscale for NET_GUARD_WAKE_AFTER_MIN (3), every machine that
+remembers it sends a Wake-on-LAN packet on that LAN every 5 minutes until it's back. That brings back a machine
+that was switched off or lost power (with Wake-on-LAN allowed in its BIOS), which nothing on the machine itself
+can do. Wired ports get Wake-on-LAN (magic packet) switched on at every boot. NET_GUARD_WAKE_PEERS=0 turns it off;
+a machine meant to stay off: unplug it, or set it there before shutting it down.
+
 Every action goes to the journal (identifier sharedbox-netguard, lines "net-guard: ACTION ..." that telemetry turns
 into net_guard events) and to /var/lib/sharedbox/events.jsonl. State: /var/lib/sharedbox/net-guard.json.
 """
@@ -54,7 +61,10 @@ SYS_NET = "/sys/class/net"
 SYS_USB = "/sys/bus/usb/devices"
 
 DEFAULTS = {"NET_GUARD": "1", "NET_GUARD_RECONFIGURE_MIN": "2", "NET_GUARD_RESTART_MIN": "5",
-            "NET_GUARD_REBOOT_MIN": "20", "NET_GUARD_REBOOT_EVERY_HOURS": "6"}
+            "NET_GUARD_REBOOT_MIN": "20", "NET_GUARD_REBOOT_EVERY_HOURS": "6", "NET_GUARD_WAKE_PEERS": "1",
+            "NET_GUARD_WAKE_AFTER_MIN": "3"}
+WAKE_EVERY_S = 5 * 60           # a machine that stays offline gets a Wake-on-LAN packet this often
+LEARN_EVERY_S = 60 * 60         # how often an online peer's LAN address is looked up again
 REPEAT_RESTART_S = 15 * 60      # while still down, networkd/tailscaled are restarted again this often
 WIFI_FIX_EVERY_S = 30 * 60      # background repair of a dead Wi-Fi link while the cable carries the box
 WIFI_SETUP_WAIT_S = 90          # wifi-setup: how long the moved Wi-Fi gets to come back before it's rolled back
@@ -85,6 +95,7 @@ def config():
         try:
             loaded = sb.load_config()
             cfg.update({k: v for k, v in loaded.items() if k.startswith("NET_GUARD")})
+            cfg["_boxes"] = sb.boxes(loaded)
         except Exception:  # noqa: BLE001 - a broken conf must not stop the guard: defaults
             pass
 
@@ -94,8 +105,10 @@ def config():
         except (TypeError, ValueError):
             return float(DEFAULTS[k])
     on = str(cfg.get("NET_GUARD", "1")).strip().lower() not in ("0", "no", "off", "false")
+    wake = str(cfg.get("NET_GUARD_WAKE_PEERS", "1")).strip().lower() not in ("0", "no", "off", "false")
     return {"on": on, "t1": num("NET_GUARD_RECONFIGURE_MIN") * 60, "t2": num("NET_GUARD_RESTART_MIN") * 60,
-            "t3": num("NET_GUARD_REBOOT_MIN") * 60, "reboot_every": num("NET_GUARD_REBOOT_EVERY_HOURS") * 3600}
+            "t3": num("NET_GUARD_REBOOT_MIN") * 60, "reboot_every": num("NET_GUARD_REBOOT_EVERY_HOURS") * 3600,
+            "wake": wake, "wake_after": num("NET_GUARD_WAKE_AFTER_MIN") * 60, "_boxes": cfg.get("_boxes") or {}}
 
 
 def load_state(path=STATE):
@@ -483,6 +496,166 @@ def log(st, name, detail, down=None):
         sb.log_event("net_guard", action=name, detail=detail)
 
 
+# ---------------------------------------------------------------- machines wake each other (Wake-on-LAN)
+
+def fleet_peers(boxes):
+    """{name: {online, ts_ips, addrs}} for the other treehouse machines (BOXES) Tailscale knows."""
+    if not boxes or not shutil.which("tailscale"):
+        return {}
+    rc, out = run(["tailscale", "status", "--json"], 10)
+    try:
+        st = json.loads(out) if rc == 0 and out.strip().startswith("{") else {}
+    except ValueError:
+        return {}
+    by_ip = {ip: name for name, ip in boxes.items()}
+    peers = {}
+    for p in (st.get("Peer") or {}).values():
+        name = next((by_ip[ip] for ip in p.get("TailscaleIPs") or [] if ip in by_ip), None)
+        if name:
+            addrs = [a for a in [p.get("CurAddr") or ""] + list(p.get("Addrs") or []) if a]
+            peers[name] = {"online": bool(p.get("Online")), "addrs": [a.rsplit(":", 1)[0] for a in addrs]}
+    return peers
+
+
+def local_subnets():
+    """[(iface, network, ipv4 broadcast)] of this machine's LAN addresses, IPv4 and global IPv6 (wired and Wi-Fi).
+    The broadcast is the interface's IPv4 one: the magic packet goes out as an IPv4 broadcast on that link."""
+    import ipaddress
+    rc, out = run(["ip", "-o", "addr", "show"], 10)
+    nets, brd = [], {}
+    for ln in out.splitlines() if rc == 0 else []:
+        p = ln.split()
+        if len(p) < 4 or p[1] == "lo" or p[1].startswith(("tailscale", "docker", "br-", "veth")):
+            continue
+        try:
+            iface = ipaddress.ip_interface(p[3])
+        except ValueError:
+            continue
+        if iface.version == 4 and iface.network.prefixlen < 32:
+            brd.setdefault(p[1], str(iface.network.broadcast_address))
+        if iface.network.prefixlen < iface.max_prefixlen and not iface.ip.is_link_local:
+            nets.append((p[1], iface.network))
+    return [(i, n, brd[i]) for i, n in nets if i in brd]
+
+
+def neigh_mac(ip, iface):
+    """The link-layer address the kernel knows for ip on iface (ARP or IPv6 neighbour table), or None."""
+    rc, out = run(["ip", "neigh", "show", "to", ip, "dev", iface], 5)
+    m = re.search(r"lladdr ([0-9a-fA-F:]{17})", out if rc == 0 else "")
+    return m.group(1).lower() if m and m.group(1) != "00:00:00:00:00:00" else None
+
+
+def learn_peer(addrs, subnets):
+    """(lan ip, mac, iface, broadcast) of a peer reachable on one of our LANs, or None."""
+    import ipaddress
+    for a in addrs:
+        try:
+            ip = ipaddress.ip_address(a.strip("[]"))
+        except ValueError:
+            continue
+        for iface, net, brd in subnets:
+            if ip.version == net.version and ip in net:
+                mac = neigh_mac(str(ip), iface)
+                if not mac:   # one ping fills the neighbour table
+                    run(["ping", "-c", "1", "-W", "1", "-I", iface, str(ip)], 5)
+                    mac = neigh_mac(str(ip), iface)
+                if mac:
+                    return str(ip), mac, iface, brd
+    return None
+
+
+def magic_packet(mac):
+    raw = bytes.fromhex(mac.replace(":", "").replace("-", ""))
+    if len(raw) != 6:
+        raise ValueError(f"not a MAC address: {mac}")
+    return b"\xff" * 6 + raw * 16
+
+
+def send_magic(mac, iface, brd):
+    import socket
+    pkt = magic_packet(mac)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        try:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, iface.encode())
+        except OSError:
+            pass
+        for dst in {brd, "255.255.255.255"}:
+            for port in (9, 7):
+                s.sendto(pkt, (dst, port))
+
+
+def wake_pass(st, cfg, now, peers=None, subnets=None, send=send_magic):
+    """Remember online peers' LAN addresses; wake the ones that stay offline. Returns [(peer, detail)] for the log."""
+    if not cfg.get("wake") or st.get("down_since"):
+        return []   # off, or our own network is down: no point shouting into it
+    peers = fleet_peers(cfg.get("_boxes") or {}) if peers is None else peers
+    known = st.setdefault("peers", {})
+    out = []
+    subnets = local_subnets() if subnets is None and any(p["online"] for p in peers.values()) else subnets
+    for name, p in sorted(peers.items()):
+        rec = known.get(name) or {}
+        if p["online"]:
+            if rec.get("offline_since"):
+                out.append((name, f"back online after {dur(now - rec['offline_since'])}"
+                            + (f", {rec.get('wakes', 0)} wake packet(s) sent" if rec.get("wakes") else "")))
+            rec.pop("offline_since", None)
+            rec.pop("wakes", None)
+            rec.pop("last_wake", None)
+            stale = not rec.get("mac") or now - rec.get("learned", 0) >= LEARN_EVERY_S
+            if stale and subnets:   # a peer not on our LAN costs nothing: no subnet matches, no ping
+                got = learn_peer(p["addrs"], subnets)
+                if got:
+                    rec.update(ip=got[0], mac=got[1], iface=got[2], brd=got[3])
+                rec["learned"] = now
+            known[name] = rec
+            continue
+        if not rec.get("mac"):
+            continue    # never seen on our LAN: nothing we can wake
+        rec.setdefault("offline_since", now)
+        if now - rec["offline_since"] >= cfg.get("wake_after", 180) and ("last_wake" not in rec or now - rec["last_wake"] >= WAKE_EVERY_S):
+            try:
+                send(rec["mac"], rec["iface"], rec["brd"])
+                rec["wakes"] = rec.get("wakes", 0) + 1
+                if rec["wakes"] == 1:
+                    out.append((name, f"offline for {dur(now - rec['offline_since'])}: sending Wake-on-LAN to "
+                                      f"{rec['mac']} on {rec['iface']} every {WAKE_EVERY_S // 60} min"))
+            except (OSError, ValueError) as e:
+                out.append((name, f"Wake-on-LAN failed: {e}"))
+            rec["last_wake"] = now
+        known[name] = rec
+    return out
+
+
+def ethtool_bin():
+    return shutil.which("ethtool") or next((p for p in ("/usr/sbin/ethtool", "/sbin/ethtool") if os.path.exists(p)),
+                                           None)
+
+
+def enable_wol(st, boot_id):
+    """Wake-on-LAN (magic packet) on every wired port that supports it, once per boot: drivers reset it.
+    Records {iface: "on" | "unsupported" | "failed"} in the state for `box tune` (reading it needs root)."""
+    exe = ethtool_bin()
+    if st.get("wol_boot") == boot_id or not exe:
+        return
+    res = {}
+    for d in sorted(glob.glob(os.path.join(SYS_NET, "en*")) + glob.glob(os.path.join(SYS_NET, "eth*"))):
+        iface = os.path.basename(d)
+        if not os.path.exists(os.path.join(d, "device")):
+            continue
+        rc, out = run([exe, iface], 10)
+        sup = re.search(r"Supports Wake-on:\s*(\S+)", out or "")
+        cur = re.search(r"^\s*Wake-on:\s*(\S+)", out or "", re.M)
+        if not sup or "g" not in sup.group(1):
+            res[iface] = "unsupported"
+        elif cur and "g" in cur.group(1):
+            res[iface] = "on"
+        else:
+            rc, _ = run([exe, "-s", iface, "wol", "g"], 10)
+            res[iface] = "on" if rc == 0 else "failed"
+    st["wol_boot"], st["wol"] = boot_id, res
+
+
 def cmd_tick(a):
     if os.geteuid() != 0:
         sys.exit("sharedbox-netguard tick: needs root (sharedbox-netguard.timer runs it)")
@@ -511,6 +684,15 @@ def cmd_tick(a):
             save_state(st)
         if name not in ("recovered", "reboot_blocked"):
             act(name, obs)
+    if cfg["wake"]:
+        try:
+            enable_wol(st, obs.get("boot_id"))
+            for peer, detail in wake_pass(st, cfg, now):
+                print(f"net-guard: wake {peer}: {detail}", flush=True)
+                if sb is not None:
+                    sb.log_event("net_guard", action="wake_peer", detail=f"{peer}: {detail}")
+        except Exception as e:  # noqa: BLE001 - waking others must never break our own network repair
+            print(f"net-guard: wake pass: {e!r}", file=sys.stderr)
     save_state(st)
 
 
@@ -522,7 +704,8 @@ def status():
     routes = default_routes()
     addrs = ipv4_addrs()
     rc, _ = run(["systemctl", "is-active", "--quiet", "sharedbox-netguard.timer"], 10)
-    out = {"timer": rc == 0, "on": config()["on"], "wifi": wifi_configured(),
+    cfg = config()
+    out = {"timer": rc == 0, "on": cfg["on"], "wake": cfg["wake"], "wifi": wifi_configured(),
            "pinned": netplan_wifi_units(), "links": {}, "state": st}
     for n, ln in links.items():
         out["links"][n] = {"kind": ln["kind"], "carrier": ln["carrier"], "ipv4": addrs.get(n, []),
@@ -544,6 +727,14 @@ def cmd_status(a):
               + (f", {', '.join(ln['ipv4'])}" if ln["ipv4"] else "")
               + (f", route metric {ln['metric']}" if ln["metric"] is not None else ""))
     st = s["state"]
+    if s["wake"]:
+        wol = st.get("wol") or {}
+        print("Wake-on-LAN here: " + (", ".join(f"{k} {v}" for k, v in sorted(wol.items())) or "not set yet"))
+        for name, rec in sorted((st.get("peers") or {}).items()):
+            print(f"  can wake {name}: {rec['mac']} on {rec['iface']}" if rec.get("mac") else
+                  f"  {name}: not on this machine's LAN")
+    else:
+        print("Machines waking each other: off here (NET_GUARD_WAKE_PEERS=0)")
     if st.get("down_since"):
         print(f"Down since {time.strftime('%Y-%m-%d %H:%M', time.localtime(st['down_since']))}: {st.get('links')}")
     la = st.get("last_action")

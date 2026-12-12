@@ -340,6 +340,27 @@ def check_netguard(status=None, now=None):
                    "at the keyboard: it re-applies the network, restarts networkd/Tailscale, re-plugs the dongle, and "
                    "reboots only after 20 min with no working link", "treehouse")]
     st = s.get("state") or {}
+    if s.get("wake", True) and s["timer"]:
+        wol = st.get("wol")
+        bad = sorted(k for k, v in (wol or {}).items() if v == "failed")
+        out.append(finding("Wake-on-LAN on the network port", not bad,
+                           "set within a minute" if wol is None else
+                           (", ".join(f"{k} {v}" for k, v in sorted(wol.items())) or "no wired port"),
+                           "on (set at every boot)",
+                           "another machine on the same LAN can switch this one on after a power cut or shutdown"
+                           + (f"; setting it failed on {', '.join(bad)}" if bad else ""), "treehouse"))
+        peers = st.get("peers") or {}
+        if peers:
+            can = sorted(n for n, r in peers.items() if r.get("mac"))
+            out.append(finding("machines wake each other", True, ("can wake " + ", ".join(can)) if can else
+                               "no other machine on this LAN", "the other machines on this LAN",
+                               "a machine that drops off gets a Wake-on-LAN packet every 5 min until it's back",
+                               "treehouse"))
+        out.append(finding("power on after a power cut (BIOS)", True, "can't be read from the machine",
+                           "BIOS: after power loss = Power On; Wake on LAN = On; deep sleep (HP 'S5 Maximum Power "
+                           "Savings', Dell 'Deep Sleep Control') = Off",
+                           "a machine that is off can't fix itself: the BIOS has to turn it back on after a power cut "
+                           "and keep the network card listening for the other machines' wake packet", "owner"))
     if s["wifi"] == "netplan":
         ws = st.get("wifi_setup") or {}
         why = ("a different or replaced USB dongle gets no Wi-Fi, because the config names one dongle's MAC "
