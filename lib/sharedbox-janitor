@@ -715,10 +715,17 @@ def cmd_weekly(cfg, a):
 
 # ---------- scheduled reboot ----------
 
+REBOOT_REQUIRED = "/var/run/reboot-required"
+
+
 def cmd_reboot(cfg, a):
-    """The SCHEDULED_REBOOT_DAYS reboot. While a friend's agent is mid-turn (claude/codex/opencode using CPU) it
-    waits, up to REBOOT_WAIT_MAX, then reboots anyway with 5 minutes' warning. Reboots that security updates
-    need are unattended-upgrades' and never wait here."""
+    """The SCHEDULED_REBOOT_DAYS reboot, and (--if-required, every night) the restart an installed update needs.
+    While a friend's agent is mid-turn (claude/codex/opencode using CPU) it waits, up to REBOOT_WAIT_MAX, then
+    reboots anyway with 5 minutes' warning. unattended-upgrades' own reboot is off (sharedbox-tune apply_updates):
+    it restarted at once, mid-turn or not."""
+    if getattr(a, "if_required", False) and not os.path.exists(REBOOT_REQUIRED):
+        print("no update needs a restart")
+        return
     if cfg.get("HACKATHON") == "1":
         print("hackathon mode is on: skipping the scheduled reboot")
         return
@@ -746,7 +753,8 @@ def cmd_reboot(cfg, a):
             break
         time.sleep(60)
     sched = sb.reboot_schedule_text(cfg)
-    msg = (f"{sb.brand(cfg)}: scheduled reboot in 5 minutes" + (f"; it reboots {sched}" if sched else "")
+    what = "restart for updates" if getattr(a, "if_required", False) else "scheduled reboot"
+    msg = (f"{sb.brand(cfg)}: {what} in 5 minutes" + (f"; it reboots {sched}" if sched else "")
            + ". Your servers (box serve) and T3 Code come back by themselves.")
     cmd = ["/sbin/shutdown", "-r", "+5", msg]
     if a.dry_run:
@@ -754,7 +762,8 @@ def cmd_reboot(cfg, a):
         return
     sb.write_json(sb.REBOOT_STATE, {"state": "rebooting", "since": int(start), "ts": int(time.time()),
                                     "waited": int(time.time() - start)}, mode=0o644)
-    sb.log_event("reboot_scheduled", None, waited_min=int((time.time() - start) // 60))
+    sb.log_event("reboot_scheduled", None, waited_min=int((time.time() - start) // 60),
+                 why="updates" if getattr(a, "if_required", False) else "schedule")
     sys.exit(subprocess.run(cmd).returncode)
 
 
@@ -771,7 +780,9 @@ def main():
         x = s.add_parser(n); x.add_argument("--dry-run", action="store_true"); x.set_defaults(fn=cmd_tick)
     x = s.add_parser("weekly"); x.add_argument("--dry-run", action="store_true"); x.add_argument("--force", action="store_true")
     x.add_argument("--user"); x.set_defaults(fn=cmd_weekly)
-    x = s.add_parser("reboot"); x.add_argument("--dry-run", action="store_true"); x.set_defaults(fn=cmd_reboot)
+    x = s.add_parser("reboot"); x.add_argument("--dry-run", action="store_true")
+    x.add_argument("--if-required", action="store_true", help="only if an installed update needs a restart")
+    x.set_defaults(fn=cmd_reboot)
     # T3 over https (t3_https_pass): run at each install/update, when an account is created, and before a pairing link
     s.add_parser("t3-https").set_defaults(fn=lambda cfg, a: t3_https_pass(cfg, sb.friend_users()))
     a = p.parse_args()

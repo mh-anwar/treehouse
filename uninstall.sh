@@ -14,7 +14,7 @@ if [[ ${1:-} == --remove-users ]]; then
 fi
 
 systemctl disable --now sharedbox-cloudflared.service sharedbox-gate.service sharedbox-web.service sharedbox-provision.path sharedbox-requests.path \
-    sharedbox-janitor.timer sharedbox-tick.timer sharedbox-fed.timer sharedbox-guard.timer sharedbox-t3-naps.timer sharedbox-tools-update.timer sharedbox-autoupdate.timer sharedbox-reboot.timer \
+    sharedbox-janitor.timer sharedbox-tick.timer sharedbox-fed.timer sharedbox-guard.timer sharedbox-t3-naps.timer sharedbox-tools-update.timer sharedbox-autoupdate.timer sharedbox-reboot.timer sharedbox-update-reboot.timer \
     sharedbox-trap.service sharedbox-canary.service 2>/dev/null || true
 # files of retired features (decoy-port trap, canary tripwire): only the canary's own unchanged decoys
 python3 -I "$(dirname "$0")/lib/sbretired.py" /etc/sharedbox/sharedbox.conf /var/lib/sharedbox || true
@@ -62,7 +62,7 @@ if systemctl cat apt-daily-upgrade.timer >/dev/null 2>&1; then
     systemctl restart apt-daily.timer apt-daily-upgrade.timer 2>/dev/null || true   # back to Ubuntu's schedule
 fi
 # box tuning: back to the kernel's defaults at the next reboot (nothing is changed on the running system)
-rm -f /etc/sysctl.d/60-sharedbox-*.conf /etc/modules-load.d/sharedbox-bbr.conf
+rm -f /etc/sysctl.d/60-sharedbox-*.conf /etc/modules-load.d/sharedbox-bbr.conf /etc/apt/apt.conf.d/60-sharedbox-updates /etc/modprobe.d/60-sharedbox-wifi.conf
 if [[ -e /swap.treehouse ]]; then swapoff /swap.treehouse 2>/dev/null && rm -f /swap.treehouse; fi
 rm -rf /usr/lib/sharedbox /usr/share/sharedbox
 rm -f /usr/local/bin/box /usr/local/sbin/sharedbox-admin /usr/local/sbin/sharedbox-janitor /usr/local/sbin/sharedbox-tools \
