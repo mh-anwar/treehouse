@@ -2174,6 +2174,119 @@ def apply_hand_made_setup():
 
 CHECKS += [check_updates, check_t3_browser]
 
+
+# Heavy jobs can't take the machine or the agents down with them (bin/sharedbox-docker, -heavy, -agent-guard):
+# - `docker` (/usr/local/bin, ahead of /usr/bin): test/build containers wait for one of DOCKER_JOB_SLOTS (auto: one per
+#   6 GB of RAM) and get a memory ceiling (DOCKER_JOB_MEM, auto: a quarter of the RAM), so twenty parallel test
+#   containers queue instead of freezing the machine. Databases and services are never limited.
+# - `heavy -- CMD`: a build or test suite in its own group (heavy.slice): it is what stops when memory runs out.
+# - agent-guard: agent sessions get oom_score_adj -500, so the kernel stops a runaway job before the agent.
+LOCAL_BIN = "/usr/local/bin"
+REAL_DOCKER = "/usr/bin/docker"
+OLD_JOBS = {  # what the hand-installed version (boxcap) left; replaced by the files above
+    "lib": "/usr/local/lib/boxcap", "conf": "/etc/boxcap.conf", "guard": "/etc/systemd/system/agent-guard.service",
+}
+OLD_JOBS_DROPINS = "/etc/systemd/system/user@*.service.d/90-boxcap.conf"
+JOBS_LOCK = "/run/lock/treehouse-docker-jobs.lock"
+
+
+def job_links():
+    return {"docker": os.path.join(HERE, "sharedbox-docker"), "heavy": os.path.join(HERE, "sharedbox-heavy")}
+
+
+def link_ok(name, target):
+    p = os.path.join(LOCAL_BIN, name)
+    return os.path.islink(p) and os.readlink(p) == target
+
+
+def apply_jobs():
+    done = []
+    try:
+        sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", HERE))
+        import sbcommon as sb
+    except Exception:
+        sb = None
+    # the job limit the hand-installed version had keeps applying
+    old = read(OLD_JOBS["conf"], "")
+    m = re.search(r"^BOXCAP_SLOTS=(\d+)", old, re.M)
+    conf_text = read(getattr(sb, "CONF_PATH", "/etc/sharedbox/sharedbox.conf"), "") if sb is not None else ""
+    if m and sb is not None and not re.search(r"^DOCKER_JOB_SLOTS=", conf_text, re.M):
+        sb.set_config({"DOCKER_JOB_SLOTS": m.group(1)})
+        done.append(f"kept the job limit of {m.group(1)}")
+    for name, target in job_links().items():
+        p = os.path.join(LOCAL_BIN, name)
+        if name == "docker" and not os.path.exists(REAL_DOCKER):
+            continue
+        cur = os.readlink(p) if os.path.islink(p) else None
+        if os.path.lexists(p) and cur is None:
+            done.append(f"{p} is someone's own file: left alone")
+            continue
+        if cur != target and (cur is None or "boxcap" in cur or cur.startswith(HERE) or not os.path.exists(p)):
+            tmp = p + ".treehouse-new"
+            if os.path.lexists(tmp):
+                os.unlink(tmp)
+            os.symlink(target, tmp)
+            os.replace(tmp, p)
+            done.append(f"{name} linked")
+    # the old agent-guard unit goes; ours takes over
+    if os.path.exists(OLD_JOBS["guard"]):
+        subprocess.run(["systemctl", "disable", "--now", "agent-guard.service"], capture_output=True)
+        os.unlink(OLD_JOBS["guard"])
+        done.append("old agent-guard replaced")
+    for f in glob.glob(OLD_JOBS_DROPINS):
+        os.unlink(f)
+        done.append(f"removed {f}")
+    if os.path.exists(OLD_JOBS["conf"]):
+        os.unlink(OLD_JOBS["conf"])
+    if os.path.isdir(OLD_JOBS["lib"]) and not any(os.path.realpath(os.path.join(LOCAL_BIN, n)).startswith(
+            OLD_JOBS["lib"]) for n in ("docker", "heavy")):
+        import shutil
+        shutil.rmtree(OLD_JOBS["lib"], ignore_errors=True)
+    if os.path.isdir(os.path.dirname(JOBS_LOCK)) and not os.path.exists(JOBS_LOCK):
+        fd = os.open(JOBS_LOCK, os.O_CREAT | os.O_WRONLY, 0o644)
+        os.close(fd)
+        os.chmod(JOBS_LOCK, 0o644)   # everyone opens it read-only for flock
+    subprocess.run(["systemctl", "daemon-reload"], capture_output=True)
+    r = subprocess.run(["systemctl", "enable", "--now", "sharedbox-agent-guard.service"], capture_output=True)
+    if r.returncode:
+        done.append("agent-guard didn't start (journalctl -u sharedbox-agent-guard)")
+    return "heavy jobs: " + (", ".join(done) or "set")
+
+
+def job_slots():
+    try:
+        sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", HERE))
+        import sbcommon as sb
+        return sb.docker_job_slots(sb.load_config())
+    except Exception:
+        return 1
+
+
+def check_jobs():
+    out = []
+    links = job_links()
+    if os.path.exists(REAL_DOCKER):
+        slots = job_slots()
+        out.append(finding("test/build containers take turns", link_ok("docker", links["docker"]),
+                           (f"up to {slots} at once" if slots else "no limit (DOCKER_JOB_SLOTS=0)")
+                           if link_ok("docker", links["docker"]) else "not set up",
+                           f"{LOCAL_BIN}/docker -> {links['docker']}",
+                           "dozens of parallel test containers queue instead of freezing the machine; databases "
+                           "and servers are never limited", "treehouse"))
+    out.append(finding("`heavy` command", link_ok("heavy", links["heavy"]), "installed" if link_ok(
+        "heavy", links["heavy"]) else "missing", f"{LOCAL_BIN}/heavy",
+        "a build or test suite run with `heavy -- CMD` is what stops when memory runs out, never the agent",
+        "treehouse"))
+    r = subprocess.run(["systemctl", "is-active", "--quiet", "sharedbox-agent-guard.service"], capture_output=True)
+    out.append(finding("agent-guard", r.returncode == 0, "running" if r.returncode == 0 else "not running",
+                       "running (sharedbox-agent-guard.service)",
+                       "agent sessions are the last thing the kernel stops when memory runs out", "treehouse"))
+    return out
+
+
+CHECKS += [check_jobs]
+
+
 def cmd_apply(a):
     if os.geteuid() != 0:
         sys.exit("sharedbox-tune apply: needs root (install.sh and sharedbox-tune.service run it)")
@@ -2181,8 +2294,8 @@ def cmd_apply(a):
              lambda: apply_earlyoom(install=a.install), apply_kvm, apply_kvm_rule, apply_mitigations, apply_kdump,
              apply_sata_lpm, apply_journald, apply_nic, apply_nofile, apply_agent_env, apply_agent_caches,
              apply_cpu_latency, apply_git, apply_docker_pasta, apply_fstrim_schedule, apply_ssh, apply_oom_keep,
-             apply_lru_ttl, apply_governor, apply_thp_defrag, apply_snap, apply_updates, apply_wifi_power,
-             apply_t3_browser, apply_hand_made_setup)
+             apply_lru_ttl, apply_governor, apply_thp_defrag, apply_snap, apply_jobs, apply_updates,
+             apply_wifi_power, apply_t3_browser, apply_hand_made_setup)
     for step in steps:
         try:
             print(step())

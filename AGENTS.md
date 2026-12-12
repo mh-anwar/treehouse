@@ -60,9 +60,10 @@ are in CONTRIBUTING.md.
   wakes it), and starts it for scheduled tasks. It also ends expired `box boost`s and refreshes agent rules,
   and stops database stacks nobody used for DB_IDLE_STOP_HOURS (lib/sbdbidle.py: no outside connection, no agent
   writing in that project, no agent mid-turn there; containers and data are kept, `docker start` brings them back).
-- Owner rule: nothing may make agents slower. Equal limits for everyone (owner included), no CPU caps, no naps of
-  anything in use (T3's idle sleep only fires with no client and no work), no build throttling; unpushed work is
-  never archived or deleted.
+- Owner rule: nothing may make agents slower, and no machine may freeze. Equal limits for everyone (owner included),
+  no CPU caps, no naps of anything in use (T3's idle sleep only fires with no client and no work); unpushed work is
+  never archived or deleted. The one queue: test/build containers take turns (DOCKER_JOB_SLOTS, bin/sharedbox-docker),
+  because a pile of parallel containers freezes the whole machine; databases and servers are never limited.
 
 ## Checking a change
 Run only what the change needs:

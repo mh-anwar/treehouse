@@ -14,9 +14,9 @@ jobs:
       - name: ruff (syntax + pyflakes)
         run: uvx ruff check --select E9,F lib/*.py lib/box lib/sharedbox-* tests/
       - name: bash syntax
-        run: bash -n install.sh uninstall.sh
+        run: bash -n install.sh uninstall.sh bin/*
       - name: shellcheck
-        run: shellcheck -S error install.sh uninstall.sh
+        run: shellcheck -S error install.sh uninstall.sh bin/*
       - name: unit tests (stdlib, no box needed)
         run: python3 -m unittest discover -s tests
         timeout-minutes: 5
