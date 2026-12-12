@@ -94,6 +94,26 @@ class Updates(Patched):
         self.assertEqual(called, [])
 
 
+    def test_restart_waits_for_the_owners_agents_and_package_installs(self):
+        from unittest import mock
+        events, out = [], []
+        cfg = dict(jan.sb.DEFAULTS, HACKATHON="", REBOOT_HOLD_UNTIL="")
+        dry = type("A", (), {"dry_run": True, "if_required": False})()
+        with mock.patch.object(jan.sb, "limited_accounts", lambda c: {"owner": (1000, None), "amy": (2001, {})}), \
+                mock.patch.object(jan.sb, "busy_agents", lambda uids, seconds=0: {9: (1000, "claude")}), \
+                mock.patch.object(jan.sb, "pkg_busy", lambda: False), \
+                mock.patch.object(jan.sb, "log_event", lambda *a, **k: events.append((a, k))), \
+                mock.patch("builtins.print", lambda *a, **k: out.append(" ".join(map(str, a)))):
+            jan.cmd_reboot(cfg, dry)
+        self.assertEqual(events[0][1].get("users"), ["owner"])     # the owner isn't a friend, and still counts
+        out.clear()
+        with mock.patch.object(jan.sb, "limited_accounts", lambda c: {"owner": (1000, None)}), \
+                mock.patch.object(jan.sb, "busy_agents", lambda uids, seconds=0: {}), \
+                mock.patch.object(jan.sb, "pkg_busy", lambda: True), \
+                mock.patch("builtins.print", lambda *a, **k: out.append(" ".join(map(str, a)))):
+            jan.cmd_reboot(cfg, dry)
+        self.assertTrue(any("package install" in o for o in out))
+
 class SmallSettings(Patched):
     def test_sshd_closes_dead_sessions(self):
         self.assertIn("ClientAliveInterval 20", tune.SSHD_BODY)

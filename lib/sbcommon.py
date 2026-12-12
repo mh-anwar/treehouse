@@ -1599,3 +1599,44 @@ def migrate_user_state():
             if os.path.isfile(path) and not os.path.islink(path) and not os.path.exists(os.path.join(dest, filename)):
                 os.replace(path, os.path.join(dest, filename))
     shutil.rmtree(old)
+
+
+PKG_COMMS = {"dpkg", "apt", "apt-get", "aptitude", "unattended-upgr", "pacman", "apt.systemd.dai"}
+PKG_LOCKS = ("/var/lib/dpkg/lock-frontend", "/var/lib/dpkg/lock", "/var/lib/pacman/db.lck")
+
+
+def _read_text(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def pkg_busy(proc="/proc", locks=None):
+    """An apt/dpkg/pacman run in progress (a reboot now could leave half-installed packages): a package manager
+    process, or a lock on its database held (/proc/locks). Net-guard and the scheduled reboot both wait for it."""
+    try:
+        pids = [p for p in os.listdir(proc) if p.isdigit()]
+    except OSError:
+        pids = []
+    for p in pids:
+        if _read_text(os.path.join(proc, p, "comm")) in PKG_COMMS:
+            return True
+    inodes = set()
+    for lk in (PKG_LOCKS if locks is None else locks):
+        try:
+            inodes.add(os.stat(lk).st_ino)
+        except OSError:
+            pass
+    for line in _read_text(os.path.join(proc, "locks")).splitlines():
+        parts = line.split()
+        # "1: POSIX  ADVISORY  WRITE 1234 08:02:131090 0 EOF" (ino is the third field of maj:min:ino)
+        for f in parts:
+            if f.count(":") == 2:
+                try:
+                    if int(f.rsplit(":", 1)[1]) in inodes:
+                        return True
+                except ValueError:
+                    pass
+    return False
