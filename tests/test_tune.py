@@ -402,5 +402,27 @@ class AgentLayerOptimizations(unittest.TestCase):
         self.assertIn('KERNEL=="vhost-vsock"', body)
 
 
+class ThpDefrag(unittest.TestCase):
+    def setUp(self):
+        self.saved = (tune.THP_DEFRAG, tune.tune_setting)
+        tune.THP_DEFRAG = os.path.join(tempfile.mkdtemp(), "defrag")
+        tune.tune_setting = lambda key, default="auto": default
+
+    def tearDown(self):
+        tune.THP_DEFRAG, tune.tune_setting = self.saved
+
+    def test_defer_set_once(self):
+        with open(tune.THP_DEFRAG, "w") as f:
+            f.write("always defer defer+madvise [madvise] never\n")
+        self.assertFalse(tune.check_thp_defrag()[0]["ok"])
+        self.assertIn("updated", tune.apply_thp_defrag())
+        with open(tune.THP_DEFRAG) as f:
+            self.assertEqual(f.read(), "defer")
+        with open(tune.THP_DEFRAG, "w") as f:  # what the kernel shows afterwards
+            f.write("always [defer] defer+madvise madvise never\n")
+        self.assertTrue(tune.check_thp_defrag()[0]["ok"])
+        self.assertNotIn("updated", tune.apply_thp_defrag())
+
+
 if __name__ == "__main__":
     unittest.main()

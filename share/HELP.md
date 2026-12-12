@@ -331,7 +331,9 @@ Machines are often out of reach, so the network comes back by itself; nobody nee
 @@ docker
 Docker runs rootless here: your own Docker daemon, under your account and your limits. No sudo, no docker group.
 - First time only: `dockerd-rootless-setuptool.sh install` (sets up a user service), then
-  `systemctl --user enable --now docker`. Check with `docker info` (it should say `rootless`).
+  `systemctl --user enable --now docker`. Before the first container, write `{{"log-driver": "local"}}` to
+  `~/.config/docker/daemon.json`: Docker's default log never rotates (a chatty database logs ~85 MB a day forever);
+  `local` keeps 100 MB per container, compressed. Applies to containers created after a Docker restart. Check with `docker info` (it should say `rootless`).
 - Every shell/agent session: `export DOCKER_HOST=unix:///run/user/$(id -u)/docker.sock` (put it in `~/.bashrc`).
 - Published ports must be in your range ({ports}); bind them on `0.0.0.0` like any server. Ports under 1024 don't work.
 - Images live in `~/.local/share/docker` and count toward your disk budget. Prune (`docker image prune`) only when
