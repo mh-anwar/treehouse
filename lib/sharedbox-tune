@@ -1349,8 +1349,11 @@ def apply_kdump():
 # SATA AHCI link power management: keep SATA ports at max_performance so SSDs don't stall waking from Slumber/Partial
 # link states or hit AHCI timeouts under concurrent builds and database flushes.
 SATA_LPM_RULE = "/etc/udev/rules.d/65-sharedbox-sata-lpm.rules"
+# Written through a shell that ignores the error: empty ports refuse the write ("Operation not supported"), and an
+# ATTR{}= assignment would log that as an error on every boot.
 SATA_LPM_BODY = (f"{MANAGED}: disable SATA link power saving to avoid SSD wake latency spikes and timeouts\n"
-                 'SUBSYSTEM=="scsi_host", KERNEL=="host*", ATTR{link_power_management_policy}="max_performance"\n')
+                 'SUBSYSTEM=="scsi_host", KERNEL=="host*", TEST=="link_power_management_policy", '
+                 'RUN+="/bin/sh -c \'echo max_performance > /sys%p/link_power_management_policy 2>/dev/null || :\'"\n')
 SATA_LPM_GLOB = "/sys/class/scsi_host/host*/link_power_management_policy"
 
 
@@ -1431,11 +1434,13 @@ def check_journald():
 # Wired NIC tuning: Tailscale UDP GRO forwarding (live-safe, 2-4x WireGuard throughput), plus larger RX/TX ring
 # buffers (prevents tx_dropped on 256-entry e1000e defaults) and EEE off (removes 17 us wake latency and e1000e
 # link flaps) via udev on boot/link-add so install.sh never bounces a live link.
+# TEST=: the boot image (initramfs) copies rules from /etc/udev/rules.d but not treehouse itself, so without it the
+# rule logs "Failed to find and pin callout binary" on every boot; it runs again from the real root moments later.
 NIC_RULE = "/etc/udev/rules.d/90-sharedbox-nic.rules"
 NIC_RULE_BODY = (
-    f"{MANAGED}: tune wired NICs at boot/link-add (rings, EEE off, UDP GRO forwarding)\n"
+    f"{MANAGED}: tune wired NICs at boot/link-add (rings, EEE off, UDP GRO forwarding, fq queue)\n"
     'ACTION=="add", SUBSYSTEM=="net", DEVPATH=="/devices/pci*", ATTR{type}=="1", '
-    'RUN+="/usr/lib/sharedbox/sharedbox-tune nic-setup $name"\n'
+    'TEST=="/usr/lib/sharedbox/sharedbox-tune", RUN+="/usr/lib/sharedbox/sharedbox-tune nic-setup $name"\n'
 )
 NIC_RING_TARGET = 4096
 
@@ -1505,11 +1510,51 @@ def nic_eee_enabled(iface):
     return None
 
 
+def tc_bin():
+    import shutil
+    return shutil.which("tc") or next((p for p in ("/usr/sbin/tc", "/sbin/tc") if os.path.exists(p)), "")
+
+
+def nic_qdiscs(iface):
+    """Queue disciplines on a port, e.g. ['pfifo_fast'] or ['mq', 'fq', 'fq', ...]; None if tc can't tell."""
+    tc = tc_bin()
+    if not tc:
+        return None
+    try:
+        r = subprocess.run([tc, "qdisc", "show", "dev", iface], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0:
+        return None
+    return [ln.split()[1] for ln in r.stdout.splitlines() if ln.startswith("qdisc ") and len(ln.split()) > 1]
+
+
+def nic_qdisc_stale(iface):
+    """True when the port still has the kernel's old built-in queue (pfifo_fast) although treehouse sets fq.
+
+    Ubuntu's boot image brings the wired port up before net.core.default_qdisc=fq can apply (systemd-sysctl
+    there logs "Couldn't write 'fq'"), and a port keeps the queue it got when it first came up, so fq (per-flow
+    fairness and pacing for BBR) never reached the wired port. Only pfifo_fast counts: a queue someone chose
+    (cake, fq_codel for traffic shaping) is left alone."""
+    want = read("/proc/sys/net/core/default_qdisc")
+    q = nic_qdiscs(iface)
+    return bool(q) and bool(want) and want != "pfifo_fast" and "pfifo_fast" in q
+
+
 def tune_nic_iface(iface, live_only=True):
     et = ethtool_bin()
     if not et or not os.path.exists(f"/sys/class/net/{iface}/device"):
         return []
     done = []
+    # Replace the root queue with the default (a multi-queue port gets a fresh mq, whose per-queue children are the
+    # default). Live-safe: the link stays up; only packets queued at that instant are dropped and TCP resends them.
+    # (`tc qdisc del ... root` can't be used: the kernel refuses to delete its built-in handle-0 queue.)
+    if nic_qdisc_stale(iface):
+        want = read("/proc/sys/net/core/default_qdisc")
+        root = ["handle", "1:", "mq"] if (nic_qdiscs(iface) or [""])[0] == "mq" else [want]
+        if subprocess.run([tc_bin(), "qdisc", "replace", "dev", iface, "root"] + root, capture_output=True,
+                          text=True, timeout=5).returncode == 0:
+            done.append("queue=" + want)
     gro = nic_udp_gro_state(iface)
     if gro is not None and (not gro[0] or gro[1]):
         args = [et, "-K", iface, "rx-udp-gro-forwarding", "on"]
@@ -1568,6 +1613,13 @@ def check_nic():
                                "on" if ok else "off", "on (rx-gro-list off)",
                                "Tailscale's Linux throughput optimization (2-4x faster WireGuard, less CPU)",
                                "treehouse"))
+        if nic_qdiscs(p) is not None:
+            stale = nic_qdisc_stale(p)
+            out.append(finding(f"NIC {p} queue discipline", not stale, "pfifo_fast" if stale else "default (fq)",
+                               "fq (net.core.default_qdisc)",
+                               "the port came up during early boot with the old pfifo_fast queue, before fq could "
+                               "apply: no per-flow fairness, so one big transfer delays SSH and T3 traffic. "
+                               "Treehouse switches it at every boot", "treehouse"))
         rings = nic_ring_state(p)
         eee = nic_eee_enabled(p)
         pending = []
@@ -1817,6 +1869,134 @@ CHECKS += [check_kvm, check_mitigations, check_kdump, check_sata_lpm, check_jour
            check_docker_pasta, check_fstrim_schedule, check_ssh, check_lru_ttl, check_flush, check_thp_defrag]
 
 
+# Snap: Ubuntu ships snapd and seeds a few snaps nobody on a shared server uses (the core bases, snapd itself,
+# hwctl). snapd keeps a daemon, a squashfs loop mount per snap revision (two of each are kept), AppArmor profiles
+# and its own refresh timers, and `snap` commands hang when its socket is off. Treehouse installs its agents and
+# tools without snaps. TUNE_SNAP: auto (default) removes snapd when only those seeded snaps are installed;
+# remove = remove snapd and every snap; keep = leave it. Removed snapd is pinned so apt doesn't bring it back
+# (packages that are only snap wrappers, like Ubuntu's chromium-browser, then refuse to install: install the .deb
+# or Playwright's browser instead).
+SNAP_DIR = "/var/lib/snapd/snaps"
+SNAP_SEEDED = re.compile(r"^(core\d*|snapd|bare|hwctl)$")
+SNAP_PIN = "/etc/apt/preferences.d/60-sharedbox-no-snapd"
+SNAP_PIN_BODY = (f"Explanation: {MANAGED.lstrip('# ')}: snap isn't used on this machine (TUNE_SNAP in "
+                 "/etc/sharedbox/sharedbox.conf; keep removes this file)\n"
+                 "Package: snapd\nPin: release a=*\nPin-Priority: -10\n")
+APT_ENV = {"DEBIAN_FRONTEND": "noninteractive", "PATH": "/usr/sbin:/usr/bin:/sbin:/bin"}
+
+
+def snap_setting():
+    v = tune_setting("TUNE_SNAP", "auto")
+    return {"0": "keep", "no": "keep", "off": "keep", "1": "remove", "yes": "remove"}.get(v, v)
+
+
+def snapd_installed():
+    try:
+        r = subprocess.run(["dpkg-query", "-W", "-f=${Status}", "snapd"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return r.returncode == 0 and r.stdout.strip().endswith(" installed")
+
+
+def installed_snaps():
+    """Snap names from the files snapd keeps (name_revision.snap): works with snapd stopped, where `snap list`
+    hangs."""
+    try:
+        files = os.listdir(SNAP_DIR)
+    except OSError:
+        return []
+    return sorted({f.rsplit("_", 1)[0] for f in files if f.endswith(".snap") and "_" in f})
+
+
+def snap_user_snaps():
+    return [n for n in installed_snaps() if not SNAP_SEEDED.match(n)]
+
+
+def apt_purge_plan(pkg):
+    """Packages `apt-get purge pkg` would take with it (besides pkg), or None if apt can't say."""
+    try:
+        r = subprocess.run(["apt-get", "-s", "purge", pkg], capture_output=True, text=True, timeout=120, env=APT_ENV)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0:
+        return None
+    return [ln.split()[1] for ln in r.stdout.splitlines() if ln.startswith(("Purg ", "Remv ")) and ln.split()[1] != pkg]
+
+
+def apt_keep_dependencies(metas):
+    """Mark what removed metapackages pulled in as manually installed, so a later `apt autoremove` doesn't treat
+    the rest of the server (openssh, cron, ...) as unused once the metapackage is gone."""
+    deps = set()
+    for m in metas:
+        try:
+            r = subprocess.run(["apt-cache", "depends", "--installed", "--no-suggests", "--no-conflicts",
+                                "--no-breaks", "--no-replaces", "--no-enhances", m],
+                               capture_output=True, text=True, timeout=60, env=APT_ENV)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        for ln in r.stdout.splitlines():
+            parts = ln.split()
+            if len(parts) == 2 and parts[0].rstrip(":") in ("Depends", "PreDepends", "Recommends") \
+                    and not parts[1].startswith("<"):
+                deps.add(parts[1])
+    deps.discard("snapd")
+    if deps:
+        subprocess.run(["apt-mark", "manual", *sorted(deps)], capture_output=True, text=True, env=APT_ENV)
+    return deps
+
+
+def apply_snap():
+    want = snap_setting()
+    if want == "keep":
+        if read(SNAP_PIN, "") == SNAP_PIN_BODY.strip():
+            os.unlink(SNAP_PIN)
+        return "snap: kept (TUNE_SNAP=keep)"
+    if not snapd_installed():
+        write_if_changed(SNAP_PIN, SNAP_PIN_BODY)
+        return "snap: not installed"
+    extra = snap_user_snaps()
+    if extra and want != "remove":
+        return f"snap: kept, these snaps are installed: {', '.join(extra)} (TUNE_SNAP=remove removes them)"
+    plan = apt_purge_plan("snapd")
+    if plan is None:
+        return "snap: apt couldn't plan removing snapd (dpkg busy?), will retry at the next boot"
+    metas = [p for p in plan if p.startswith("ubuntu-")]
+    others = [p for p in plan if p not in metas]
+    if others:
+        return f"snap: kept, removing snapd would also remove {', '.join(others)}"
+    apt_keep_dependencies(metas)
+    r = subprocess.run(["apt-get", "-y", "-o", "DPkg::Lock::Timeout=120", "purge", "snapd"],
+                       capture_output=True, text=True, env=APT_ENV)
+    if r.returncode != 0 or snapd_installed():
+        return f"snap: removing snapd failed: {(r.stderr or r.stdout).strip()[-200:]}"
+    write_if_changed(SNAP_PIN, SNAP_PIN_BODY)
+    gone = installed_snaps()
+    return "snap: removed snapd" + (f" and {', '.join(sorted(set(extra)))}" if extra else "") \
+        + (f"; leftover snap files: {', '.join(gone)}" if gone else "")
+
+
+def check_snap():
+    if not os.path.exists("/usr/bin/dpkg-query"):
+        return []
+    want = snap_setting()
+    if want == "keep" or not snapd_installed():
+        return []
+    extra = snap_user_snaps()
+    if extra and want != "remove":
+        return [finding("snap (Ubuntu's second package system)", False, "snaps installed: " + ", ".join(extra),
+                        "removed",
+                        "snapd runs a daemon, mounts every snap revision and refreshes on its own schedule; "
+                        "treehouse removes it by itself only when nothing but Ubuntu's seeded snaps is installed. "
+                        "If nobody uses these, set TUNE_SNAP=remove", "owner")]
+    return [finding("snap removed", False, "installed", "removed (TUNE_SNAP)",
+                    "unused here: a daemon, loop mounts and AppArmor profiles for snaps nobody runs, and `snap` "
+                    "commands hang when its socket is off. Removed at the next treehouse update or restart",
+                    "treehouse")]
+
+
+CHECKS += [check_snap]
+
+
 def cmd_apply(a):
     if os.geteuid() != 0:
         sys.exit("sharedbox-tune apply: needs root (install.sh and sharedbox-tune.service run it)")
@@ -1824,7 +2004,7 @@ def cmd_apply(a):
              lambda: apply_earlyoom(install=a.install), apply_kvm, apply_kvm_rule, apply_mitigations, apply_kdump,
              apply_sata_lpm, apply_journald, apply_nic, apply_nofile, apply_agent_env, apply_agent_caches,
              apply_cpu_latency, apply_git, apply_docker_pasta, apply_fstrim_schedule, apply_ssh, apply_oom_keep,
-             apply_lru_ttl, apply_governor, apply_thp_defrag)
+             apply_lru_ttl, apply_governor, apply_thp_defrag, apply_snap)
     for step in steps:
         try:
             print(step())
