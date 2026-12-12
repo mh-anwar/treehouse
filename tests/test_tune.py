@@ -402,5 +402,71 @@ class AgentLayerOptimizations(unittest.TestCase):
         self.assertIn('KERNEL=="vhost-vsock"', body)
 
 
+class Snap(unittest.TestCase):
+    """snapd removal: only seeded snaps -> removed and pinned; other snaps -> kept unless TUNE_SNAP=remove; never
+    when apt would take real packages with it (apt faked)."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.saved = (tune.subprocess.run, tune.tune_setting, tune.SNAP_DIR, tune.SNAP_PIN)
+        self.setting, self.cmds, self.installed = {}, [], True
+        self.plan = "Purg ubuntu-server-minimal [1.5]\nPurg snapd [2.78]\n"
+        tune.tune_setting = lambda key, default="auto": self.setting.get(key, default)
+        tune.SNAP_DIR = os.path.join(self.tmp, "snaps")
+        tune.SNAP_PIN = os.path.join(self.tmp, "prefs", "60-sharedbox-no-snapd")
+        os.makedirs(tune.SNAP_DIR)
+        for f in ("core24_2307.snap", "snapd_28332.snap", "hwctl_146.snap", "hwctl_131.snap"):
+            open(os.path.join(tune.SNAP_DIR, f), "w").close()
+        os.mkdir(os.path.join(tune.SNAP_DIR, "partial"))
+
+        def fake_run(cmd, **k):
+            self.cmds.append(cmd)
+            ok = lambda out="": tune.subprocess.CompletedProcess(cmd, 0, out, "")  # noqa: E731
+            if cmd[0] == "dpkg-query":
+                return ok("install ok installed" if self.installed else "deinstall ok config-files")
+            if cmd[:2] == ["apt-get", "-s"]:
+                return ok(self.plan)
+            if cmd[0] == "apt-cache":
+                return ok("ubuntu-server-minimal\n  Depends: openssh-server\n  Depends: <virtual-x>\n"
+                          "  Recommends: snapd\n  Suggests: foo\n")
+            if cmd[0] == "apt-get" and "purge" in cmd:
+                self.installed = False
+            return ok()
+        tune.subprocess.run = fake_run
+
+    def tearDown(self):
+        tune.subprocess.run, tune.tune_setting, tune.SNAP_DIR, tune.SNAP_PIN = self.saved
+
+    def test_seeded_snaps_only_removed_and_pinned(self):
+        self.assertEqual(tune.installed_snaps(), ["core24", "hwctl", "snapd"])
+        self.assertFalse(tune.check_snap()[0]["ok"])
+        self.assertIn("removed snapd", tune.apply_snap())
+        self.assertIn(["apt-mark", "manual", "openssh-server"], self.cmds)  # the server stays installed
+        self.assertIn("Pin-Priority: -10", open(tune.SNAP_PIN).read())
+        self.assertEqual(tune.check_snap(), [])
+        self.assertEqual(tune.apply_snap(), "snap: not installed")
+
+    def test_other_snaps_kept_unless_remove(self):
+        open(os.path.join(tune.SNAP_DIR, "canonical-livepatch_428.snap"), "w").close()
+        self.assertIn("kept", tune.apply_snap())
+        self.assertEqual(tune.check_snap()[0]["kind"], "owner")
+        self.assertFalse(any("purge" in c and "-s" not in c for c in self.cmds))
+        self.setting["TUNE_SNAP"] = "remove"
+        self.assertIn("canonical-livepatch", tune.apply_snap())
+        self.assertFalse(self.installed)
+
+    def test_never_when_apt_would_remove_real_packages(self):
+        self.plan += "Remv apparmor [4.1]\n"
+        self.assertIn("would also remove apparmor", tune.apply_snap())
+        self.assertTrue(self.installed)
+
+    def test_keep_removes_our_pin(self):
+        os.makedirs(os.path.dirname(tune.SNAP_PIN))
+        open(tune.SNAP_PIN, "w").write(tune.SNAP_PIN_BODY)
+        self.setting["TUNE_SNAP"] = "keep"
+        self.assertIn("kept", tune.apply_snap())
+        self.assertFalse(os.path.exists(tune.SNAP_PIN))
+
+
 if __name__ == "__main__":
     unittest.main()
