@@ -322,6 +322,38 @@ class FleetOptimizations(unittest.TestCase):
             tune.os.path.exists = real_exists
 
 
+    def test_nic_stale_queue_replaced_with_default(self):
+        tune.wired_ports = lambda: ["eno1"]
+        tune.ethtool_bin = lambda: "/usr/sbin/ethtool"
+        real_exists, real_read, real_tc = tune.os.path.exists, tune.read, tune.tc_bin
+        tune.os.path.exists = lambda p: True if p == "/sys/class/net/eno1/device" else real_exists(p)
+        tune.read = lambda p, d="": "fq" if p == "/proc/sys/net/core/default_qdisc" else real_read(p, d)
+        tune.tc_bin = lambda: "/usr/sbin/tc"
+        qdisc = {"eno1": "qdisc pfifo_fast 0: root refcnt 2 bands 3\n"}
+        try:
+            def fake_run(cmd, **k):
+                self.cmds.append(cmd)
+                if cmd[1:3] == ["qdisc", "show"]:
+                    return tune.subprocess.CompletedProcess(cmd, 0, qdisc["eno1"], "")
+                if cmd[1:3] == ["qdisc", "replace"]:
+                    qdisc["eno1"] = "qdisc fq 8001: root refcnt 2\n"
+                return tune.subprocess.CompletedProcess(cmd, 0, "", "")
+
+            tune.subprocess.run = fake_run
+            q = next(r for r in tune.check_nic() if "queue" in r["name"])
+            self.assertFalse(q["ok"])
+            self.assertIn("queue=fq", tune.apply_nic())
+            self.assertIn(["/usr/sbin/tc", "qdisc", "replace", "dev", "eno1", "root", "fq"], self.cmds)
+            self.assertTrue(next(r for r in tune.check_nic() if "queue" in r["name"])["ok"])
+            # a queue someone chose on purpose is left alone
+            qdisc["eno1"] = "qdisc cake 8001: root refcnt 2\n"
+            self.cmds.clear()
+            tune.apply_nic()
+            self.assertFalse(any(c[1:3] == ["qdisc", "replace"] for c in self.cmds))
+        finally:
+            tune.os.path.exists, tune.read, tune.tc_bin = real_exists, real_read, real_tc
+
+
 class AgentLayerOptimizations(unittest.TestCase):
     """Per-user Node compile cache, Intel EPB + cpuidle teo, system git perf, rootless Docker pasta,
     off-peak fstrim, extended earlyoom and vhost udev rules (paths and commands faked)."""
