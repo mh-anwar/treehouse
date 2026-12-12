@@ -26,7 +26,7 @@ You run on **{host}**, a remote Linux machine, as user `{user}`. Topic details: 
 ## Files
 - Each project is a git repo directly in your home (`~/<name>`). One untouched for {project_ttl} days is archived
   (`box restore NAME` within {archive_days} days), but only when it's fully backed up: everything committed, every
-  branch pushed, no stash. Push often: nothing is backed up. `~/keep/` is never touched; servers' code goes in
+  branch pushed, no stash. Push often: {backup_note}. `~/keep/` is never touched; servers' code goes in
   `~/services/<name>/`. `box help files`.
   The same project on all the user's machines (for T3's load balancing): `box help projects`.
 

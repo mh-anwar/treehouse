@@ -1,0 +1,244 @@
+#!/usr/bin/python3 -I
+"""Hourly backups of the machine to a second drive (restic), off until BACKUP_DIR is set.
+
+BACKUP_DIR is the restic repository folder, on another drive than the system: a backup on the same drive is lost
+with it, so it refuses (and when the drive isn't mounted, the folder is on the system drive: it waits). Backed up:
+/home, /root, /etc, /srv, /usr/local, /var/lib/sharedbox, /var/lib/tailscale, /var/spool/cron (+ BACKUP_PATHS),
+without what rebuilds itself (caches, node_modules, build outputs, Docker images and containers, worktrees, swap).
+Docker volumes are left out too: a database's files copied while it runs aren't a usable backup.
+Snapshots kept: 24 hourly, 7 daily, 4 weekly, 3 monthly (pruned once a day, at 05:00). The repository password is
+generated once into /etc/sharedbox/backup-pass (root only): without it the backup can't be read, so the drive alone
+leaks nothing, and losing the file loses the backup.
+
+    sharedbox-backup run [--prune]     one backup (the hourly sharedbox-backup.timer)
+    sharedbox-backup status [--json]   last backup, its size, the repository
+    sharedbox-backup adopt             take over a hand-made restic setup (/etc/treehouse-backup) if there is one
+Runs as root, at idle priority (sharedbox-backup.service)."""
+
+import argparse
+import json
+import os
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", os.path.dirname(os.path.abspath(__file__))))
+import sbcommon as sb  # noqa: E402
+
+PASS_FILE = "/etc/sharedbox/backup-pass"
+EXTRA_EXCLUDES = "/etc/sharedbox/backup-excludes"
+STATE = "/var/lib/sharedbox/backup.json"
+CACHE = "/var/cache/restic"
+PATHS = ["/home", "/root", "/etc", "/srv", "/usr/local", "/var/lib/sharedbox", "/var/lib/tailscale", "/var/spool/cron"]
+EXCLUDES = [
+    "/home/*/.cache", "/root/.cache", "/home/*/.local/share/Trash", "/home/*/.npm", "/home/*/.local/share/pnpm",
+    "/home/*/.bun/install/cache", "/home/*/.cargo/registry", "/home/*/.rustup", "/home/*/go/pkg/mod",
+    "/home/*/.nvm/versions", "/home/*/snap", "/home/*/.t3/runtime", "/home/*/.t3/worktrees",
+    "/home/*/.local/share/docker", "/var/lib/docker", "/var/lib/containerd", "/swap.img", "/swap.treehouse",
+    "node_modules", ".next", ".turbo", ".venv", "__pycache__", "target", "dist", "build", "*.sock",
+]
+KEEP = ["--keep-hourly", "24", "--keep-daily", "7", "--keep-weekly", "4", "--keep-monthly", "3"]
+HAND = {"env": "/etc/treehouse-backup/env", "excludes": "/etc/treehouse-backup/excludes",
+        "units": ["/etc/systemd/system/treehouse-backup.service", "/etc/systemd/system/treehouse-backup.timer"],
+        "script": "/usr/local/sbin/treehouse-backup", "timer": "treehouse-backup.timer"}
+
+
+def config(cfg=None):
+    cfg = sb.load_config(sb.CONF_PATH) if cfg is None else cfg
+    extra = [p for p in str(cfg.get("BACKUP_PATHS") or "").split() if p.startswith("/")]
+    return {"repo": str(cfg.get("BACKUP_DIR") or "").strip(), "paths": PATHS + extra}
+
+
+def same_drive_as_system(path):
+    """True if path (or the nearest folder of it that exists) is on the system drive: either set up wrong, or the
+    backup drive isn't mounted and its mount point is an empty folder on /."""
+    p = path
+    while p and not os.path.exists(p):
+        p = os.path.dirname(p)
+    try:
+        return os.stat(p or "/").st_dev == os.stat("/").st_dev
+    except OSError:
+        return True
+
+
+def restic_env(repo):
+    return dict(os.environ, RESTIC_REPOSITORY=repo, RESTIC_PASSWORD_FILE=PASS_FILE, RESTIC_CACHE_DIR=CACHE)
+
+
+def save(state):
+    sb.write_json(STATE, state, mode=0o644)
+
+
+def load():
+    try:
+        with open(STATE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def excludes(repo):
+    lines = EXCLUDES + [repo]
+    try:
+        with open(EXTRA_EXCLUDES) as f:
+            lines += [ln.strip() for ln in f if ln.strip() and not ln.startswith("#")]
+    except OSError:
+        pass
+    return lines
+
+
+def cmd_run(a, cfg=None, run=subprocess.run, now=None):
+    c = config(cfg)
+    now = now or time.time()
+    st = load()
+    if not c["repo"]:
+        print("backups are off (BACKUP_DIR is empty)")
+        return 0
+    restic = shutil.which("restic")
+    if not restic:
+        return fail(st, now, "restic isn't installed (re-run the treehouse installer)")
+    if same_drive_as_system(c["repo"]):
+        return fail(st, now, f"{c['repo']} is on the system drive (or the backup drive isn't mounted)")
+    env = restic_env(c["repo"])
+    if not os.path.exists(os.path.join(c["repo"], "config")):
+        if os.path.exists(c["repo"]) and os.listdir(c["repo"]):
+            return fail(st, now, f"{c['repo']} holds other files and no restic repository: use an empty folder")
+        if not os.path.exists(PASS_FILE):
+            fd = os.open(PASS_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w") as f:
+                f.write(secrets.token_urlsafe(48) + "\n")
+        os.makedirs(c["repo"], mode=0o700, exist_ok=True)
+        r = run([restic, "init"], env=env, capture_output=True, text=True)
+        if r.returncode:
+            return fail(st, now, f"restic init failed: {(r.stderr or '').strip()[-200:]}")
+    elif not os.path.exists(PASS_FILE):
+        return fail(st, now, f"{PASS_FILE} is missing: the repository at {c['repo']} can't be opened without it")
+    with tempfile.NamedTemporaryFile("w", prefix="sb-backup-excl-", delete=False) as f:
+        f.write("\n".join(excludes(c["repo"])) + "\n")
+        excl = f.name
+    try:
+        paths = [p for p in c["paths"] if os.path.exists(p)]
+        r = run([restic, "backup", "--one-file-system", "--exclude-caches", "--exclude-file", excl, "--tag", "hourly",
+                 "--compression", "auto", "--quiet", "--json", *paths], env=env, capture_output=True, text=True)
+    finally:
+        os.unlink(excl)
+    if r.returncode not in (0, 3):   # 3: some files vanished or were unreadable; the snapshot was still made
+        return fail(st, now, f"restic backup failed ({r.returncode}): {(r.stderr or '').strip()[-200:]}")
+    summary = {}
+    for ln in (r.stdout or "").splitlines():
+        try:
+            j = json.loads(ln)
+        except ValueError:
+            continue
+        if j.get("message_type") == "summary":
+            summary = j
+    st.update(last_ok=int(now), last_try=int(now), error="", repo=c["repo"],
+              added=summary.get("data_added", 0), files=summary.get("total_files_processed", 0),
+              partial=r.returncode == 3)
+    if a.prune or time.localtime(now).tm_hour == 5:
+        p = run([restic, "forget", "--tag", "hourly", *KEEP, "--prune", "--quiet"], env=env, capture_output=True,
+                text=True)
+        st["pruned"] = int(now) if p.returncode == 0 else st.get("pruned")
+    save(st)
+    print(f"backup done: {summary.get('total_files_processed', '?')} files, "
+          f"{summary.get('data_added', 0) / 1e6:.0f} MB new")
+    return 0
+
+
+def fail(st, now, why):
+    first = not st.get("error")
+    st.update(last_try=int(now), error=why)
+    save(st)
+    if first:
+        sb.log_event("backup_failed", None, why=why)
+    print(f"backup: {why}", file=sys.stderr)
+    return 1
+
+
+def cmd_status(a):
+    c, st = config(), load()
+    if a.json:
+        print(json.dumps({**st, "on": bool(c["repo"]), "repo": c["repo"]}))
+        return 0
+    if not c["repo"]:
+        print("backups: off (set BACKUP_DIR to a folder on a second drive)")
+        return 0
+    last = st.get("last_ok")
+    print(f"backups: hourly to {c['repo']}; last " + (time.strftime("%Y-%m-%d %H:%M", time.localtime(last))
+                                                       if last else "never") + (f"; failing: {st['error']}"
+                                                                                if st.get("error") else ""))
+    return 0
+
+
+def read_env(path):
+    out = {}
+    try:
+        with open(path) as f:
+            for ln in f:
+                k, sep, v = ln.strip().partition("=")
+                if sep and not k.startswith("#"):
+                    out[k] = v.strip().strip('"')
+    except OSError:
+        pass
+    return out
+
+
+def cmd_adopt(a, run=subprocess.run):
+    """A hand-made restic setup (/etc/treehouse-backup) becomes this one: same repository and password, its extra
+    excludes kept, its timer, units and script removed. Only when BACKUP_DIR is empty or names the same repository."""
+    env = read_env(HAND["env"])
+    repo, pw = env.get("RESTIC_REPOSITORY", ""), env.get("RESTIC_PASSWORD_FILE", "")
+    if not repo or not pw or not os.path.exists(pw):
+        print("nothing to adopt")
+        return 0
+    cur = config()["repo"]
+    if cur and os.path.realpath(cur) != os.path.realpath(repo):
+        print(f"BACKUP_DIR is {cur}, the hand-made backup uses {repo}: both left as they are")
+        return 0
+    if os.path.exists(PASS_FILE):
+        with open(PASS_FILE) as f1, open(pw) as f2:
+            if f1.read().strip() != f2.read().strip():
+                print(f"{PASS_FILE} differs from the hand-made backup's password: left as it is")
+                return 1
+    else:
+        shutil.copyfile(pw, PASS_FILE)
+        os.chmod(PASS_FILE, 0o600)
+    try:
+        with open(HAND["excludes"]) as f:
+            extra = [ln.strip() for ln in f if ln.strip() and ln.strip() not in EXCLUDES and ln.strip() != repo
+                     and not ln.startswith("#")]
+    except OSError:
+        extra = []
+    if extra and not os.path.exists(EXTRA_EXCLUDES):
+        with open(EXTRA_EXCLUDES, "w") as f:
+            f.write("# kept from the hand-made backup's excludes\n" + "\n".join(extra) + "\n")
+    if not cur:
+        sb.set_config({"BACKUP_DIR": repo})
+    run(["systemctl", "disable", "--now", HAND["timer"]], capture_output=True)
+    for p in HAND["units"] + [HAND["script"]]:
+        if os.path.exists(p):
+            os.unlink(p)
+    run(["systemctl", "daemon-reload"], capture_output=True)
+    print(f"adopted the hand-made backup at {repo}")
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="sharedbox-backup")
+    s = ap.add_subparsers(dest="cmd", required=True)
+    x = s.add_parser("run")
+    x.add_argument("--prune", action="store_true")
+    x = s.add_parser("status")
+    x.add_argument("--json", action="store_true")
+    s.add_parser("adopt")
+    a = ap.parse_args()
+    if a.cmd != "status" and os.geteuid() != 0:
+        sys.exit("sharedbox-backup: run as root")
+    sys.exit({"run": cmd_run, "status": cmd_status, "adopt": cmd_adopt}[a.cmd](a))
+
+
+if __name__ == "__main__":
+    main()

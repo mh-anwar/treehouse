@@ -1,0 +1,10 @@
+[Unit]
+Description=sharedbox: hourly backup to a second drive (BACKUP_DIR)
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=300
+Persistent=true
+
+[Install]
+WantedBy=timers.target
