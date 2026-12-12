@@ -588,7 +588,10 @@ def cmd_check(a):
 def apply_zswap():
     if not os.path.isdir(ZSWAP) or not read("/proc/swaps").splitlines()[1:]:
         return "zswap: no swap, skipped"
-    for comp in ("zstd", "lz4", "lzo-rle", "lzo"):
+    # zstd packs ~2.6:1 vs lz4's ~1.8:1, but on a 2-core/4-thread CPU it cost 2.6x the CPU under memory pressure
+    # (31 s vs 12 s system time, 36 s vs 17 s wall for the same workload): small CPUs use lz4
+    order = ("zstd", "lz4", "lzo-rle", "lzo") if (os.cpu_count() or 1) > 4 else ("lz4", "zstd", "lzo-rle", "lzo")
+    for comp in order:
         try:
             with open(f"{ZSWAP}/compressor", "w") as f:
                 f.write(comp)
@@ -823,12 +826,17 @@ def apply_watchdog():
 # goes by memory pressure over 30 s; earlyoom is the fast last line. Same settings on every box.
 EARLYOOM_CONF = "/etc/default/earlyoom"
 # Bracket classes ([+], [.]) survive systemd EnvironmentFile unescaping and match literally in POSIX ERE.
+# Not in --avoid: node, node-MainThread, MainThread. Node 24 renames its main thread, so every Node program (dev
+# servers, `vercel dev`, build daemons) shows up as MainThread; avoiding it made the 1-1.5 GB processes that fill
+# a machine unkillable, and earlyoom spent ~500 kills on small processes (other people's servers included) while
+# the machine thrashed into a watchdog reset. Agents and T3 keep their own names (claude, codex, t3, ...); T3's
+# 16-50 MB `t3.mjs` launcher is named MainThread but earlyoom takes the biggest process first.
 EARLYOOM_ARGS = ("-m 8,4 -s 100,100 -r 600 -n "
                  "--prefer ^(python|python3|python3[.][0-9]+|pytest|cargo|rustc|cc1|cc1plus|gcc|g[+][+]|clang|"
                  "clang[+][+]|ld|lld|mold|dolt|java|node-worker|tsc|esbuild|vitest|jest|vite|chrome|chromium|"
                  "qemu-system-x86|go)$ "
-                 "--avoid ^(sshd|sshd-session|systemd|systemd-.*|tailscaled|t3|t3-resource-mon|node|node-MainThread|"
-                 "MainThread|claude|claude[.]exe|codex|opencode|antigravity|agy|dockerd|containerd|containerd-shim.*|"
+                 "--avoid ^(sshd|sshd-session|systemd|systemd-.*|tailscaled|t3|t3-resource-mon|"
+                 "claude|claude[.]exe|codex|opencode|antigravity|agy|dockerd|containerd|containerd-shim.*|"
                  "rootlesskit|slirp4netns|pasta.*|earlyoom|bash|tmux.*|gc|deid|sharedbox-gate|sharedbox-web|"
                  "sharedbox-admin|sharedbox-netgu|cloudflared|cli-proxy-api)$")
 EARLYOOM_BODY = (f"{MANAGED}. Change TUNE_EARLYOOM in /etc/sharedbox/sharedbox.conf, or remove this line to keep\n"
@@ -1191,8 +1199,14 @@ OOM_KEEP = ("ssh.service", "tailscaled.service")
 
 
 def apply_oom_keep():
+    # OOMScoreAdjust steers the kernel's OOM killer and earlyoom; systemd-oomd ignores it and picks a cgroup by its
+    # own rules, so it's told to leave these two alone explicitly (ManagedOOMPreference=omit)
+    # ssh gets no OOMScoreAdjust: sshd protects itself (-1000) and hands the unit's value down to every login, so
+    # -900 there made anything started over SSH (builds, tests, other machines' jobs) outlive T3's agents
     changed = [u for u in OOM_KEEP if write_if_changed(f"/etc/systemd/system/{u}.d/60-sharedbox-oom.conf",
-                                                       f"{MANAGED}\n[Service]\nOOMScoreAdjust=-900\n")]
+                                                       f"{MANAGED}\n[Service]\n"
+                                                       + ("" if u == "ssh.service" else "OOMScoreAdjust=-900\n")
+                                                       + "ManagedOOMPreference=omit\n")]
     if changed:
         subprocess.run(["systemctl", "daemon-reload"], capture_output=True)
     return "ssh/tailscale kept alive under memory pressure" + (" (from their next start)" if changed else "")

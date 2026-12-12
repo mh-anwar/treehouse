@@ -423,7 +423,10 @@ class AgentLayerOptimizations(unittest.TestCase):
         self.assertTrue(tune.check_docker_pasta()[0]["ok"])
 
     def test_earlyoom_protects_live_agent_comms_and_kvm_vhost(self):
-        for comm in ("antigravity", "MainThread", "sharedbox-gate", "sharedbox-netgu", "t3-resource-mon",
+        avoid = tune.EARLYOOM_ARGS.split("--avoid ", 1)[1]
+        for comm in ("node", "node-MainThread", "MainThread"):  # every Node program; must stay killable
+            self.assertNotIn(f"|{comm}|", avoid)
+        for comm in ("antigravity", "t3|", "claude|", "sharedbox-gate", "sharedbox-netgu", "t3-resource-mon",
                      "cloudflared", "rootlesskit", "pasta.*", "clang[+][+]", "g[+][+]"):
             self.assertIn(comm, tune.EARLYOOM_ARGS)
         self.assertNotIn("\\+", tune.EARLYOOM_ARGS)
