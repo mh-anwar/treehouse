@@ -118,10 +118,24 @@ class Decide(unittest.TestCase):
         # LAN fine, internet/Tailscale down: rebooting this box can't fix the ISP
         out, st = self.run_outage(1500, obs(path_ok=True, ts="down"))
         flat = [a for _, acts in out for a in acts]
-        self.assertEqual(flat.count("reconfigure"), 1)
-        self.assertIn("restart", flat)
+        # only Tailscale is down: the working local network is left alone, only tailscaled restarts
+        self.assertNotIn("reconfigure", flat)
+        self.assertNotIn("restart", flat)
+        self.assertIn("ts_restart", flat)
         self.assertNotIn("reboot", flat)
         self.assertIn("router answers", st["blocked"])
+
+    def test_actions_reach_the_journal(self):
+        import io
+        from unittest import mock
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, {"JOURNAL_STREAM": "8:1"}), mock.patch("sys.stdout", buf):
+            ng.log({}, "restart", "down 5m")
+        self.assertTrue(buf.getvalue().startswith("<4>net-guard: restart"))
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch("sys.stdout", buf):
+            ng.journal_notice("net-guard: x")
+        self.assertEqual(buf.getvalue(), "net-guard: x\n")
 
     def test_reboot_off(self):
         out, _ = ng.decide(obs(path_ok=False, ts="down"), {"boot_id": "b1", "down_since": 1}, 99_999,

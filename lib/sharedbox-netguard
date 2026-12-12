@@ -16,7 +16,8 @@ route's gateway answers a ping, and Tailscale. The box is "down" when no gateway
 is offline. While down, after NET_GUARD_RECONFIGURE_MIN (2): links up + `networkctl reconfigure`, Wi-Fi supplicant
 restarted, `networkctl reload`. After NET_GUARD_RESTART_MIN (5), then every 15 min: systemd-networkd and tailscaled
 restarted, and a dongle whose USB device is there but whose network interface vanished is re-plugged in software
-(USB `authorized` 0 -> 1). After NET_GUARD_REBOOT_MIN (20), only if no gateway answers on any link: reboot, at most
+(USB `authorized` 0 -> 1). When a gateway answers and only Tailscale is offline, only tailscaled is restarted (at
+NET_GUARD_RESTART_MIN, then every 15 min): the local network works, so it is left alone. After NET_GUARD_REBOOT_MIN (20), only if no gateway answers on any link: reboot, at most
 once per NET_GUARD_REBOOT_EVERY_HOURS (6), never while apt/dpkg runs; the reason is kept for `box tune` and
 `box telemetry`. With the box up on a cable, a Wi-Fi link that stays dead is restarted in the background (at most
 every 30 min) so it is ready to take over. Plain code, no agent.
@@ -343,7 +344,7 @@ def describe(obs):
 def decide(obs, st, now, cfg):
     """(actions, new state). obs: observe()'s dict (only path_ok, ts, wifi_expected, wifi_ok, dongle_state,
     pkg_busy, boot_id are used). Actions: list of (name, detail); names: recovered, reconfigure, restart,
-    usb_reset, reboot, reboot_blocked, wifi_fix."""
+    ts_restart, usb_reset, reboot, reboot_blocked, wifi_fix."""
     st = dict(st)
     acts = []
     if st.get("boot_id") != obs.get("boot_id"):   # a new boot: an outage from before it doesn't count
@@ -370,7 +371,10 @@ def decide(obs, st, now, cfg):
     st["down_since"] = st.get("down_since") or now
     down = now - st["down_since"]
     steps = list(st.get("steps") or [])
-    if cfg["t1"] and down >= cfg["t1"] and "reconfigure" not in steps:
+    # a gateway answers, only Tailscale is offline (its servers unreachable, or tailscaled stuck): restarting this
+    # machine's network can't help and drops every connection on it, so only tailscaled is restarted
+    ts_only = bool(obs["path_ok"])
+    if cfg["t1"] and down >= cfg["t1"] and "reconfigure" not in steps and not ts_only:
         acts.append(("reconfigure", f"down {dur(down)}"))
         steps.append("reconfigure")
     reboot = False
@@ -393,12 +397,13 @@ def decide(obs, st, now, cfg):
     last = st.get("last_restart") or 0
     if not reboot and cfg["t2"] and down >= cfg["t2"] and (last < st["down_since"]
                                                            or now - last >= REPEAT_RESTART_S):
-        acts.append(("restart", f"down {dur(down)}"))
-        if obs.get("dongle_state") == "no_netdev":
+        name = "ts_restart" if ts_only else "restart"
+        acts.append((name, f"{'Tailscale offline' if ts_only else 'down'} {dur(down)}"))
+        if obs.get("dongle_state") == "no_netdev" and not ts_only:
             acts.append(("usb_reset", "the dongle is on USB but has no network interface"))
         st["last_restart"] = now
-        if "restart" not in steps:
-            steps.append("restart")
+        if name not in steps:
+            steps.append(name)
     if reboot:
         acts.append(("reboot", f"no working network for {dur(down)}"))
         st["last_reboot"] = {"ts": now, "down_s": int(down)}
@@ -472,6 +477,9 @@ def act(name, obs):
                 restart_wifi(n)
         if unit_exists("tailscaled.service"):
             systemctl("restart", "tailscaled.service")
+    elif name == "ts_restart":
+        if unit_exists("tailscaled.service"):
+            systemctl("restart", "tailscaled.service")
     elif name == "wifi_fix":
         for n, ln in links.items():
             if ln["kind"] == "wifi":
@@ -486,9 +494,15 @@ def act(name, obs):
         systemctl("reboot")
 
 
+def journal_notice(msg):
+    """A line that reaches the journal (and so `box telemetry`): the unit drops anything below warning to keep the
+    minute-by-minute ticks quiet, so under systemd the line carries the warning level prefix (<4>)."""
+    print(("<4>" if os.environ.get("JOURNAL_STREAM") else "") + msg, flush=True)
+
+
 def log(st, name, detail, down=None):
     tag = f" [down {int(down)}s]" if down is not None else ""
-    print(f"net-guard: {name}{tag} {detail}", flush=True)
+    journal_notice(f"net-guard: {name}{tag} {detail}")
     rec = {"ts": int(time.time()), "action": name, "detail": detail}
     st["last_action"] = rec
     st["history"] = (st.get("history") or [])[-(HISTORY - 1):] + [rec]
@@ -688,7 +702,7 @@ def cmd_tick(a):
         try:
             enable_wol(st, obs.get("boot_id"))
             for peer, detail in wake_pass(st, cfg, now):
-                print(f"net-guard: wake {peer}: {detail}", flush=True)
+                journal_notice(f"net-guard: wake {peer}: {detail}")
                 if sb is not None:
                     sb.log_event("net_guard", action="wake_peer", detail=f"{peer}: {detail}")
         except Exception as e:  # noqa: BLE001 - waking others must never break our own network repair

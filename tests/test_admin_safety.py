@@ -1,5 +1,5 @@
-"""Removing a friend with "keep a copy of their files": if the copy can't be made, nothing is deleted.
-Stdlib only; no root (every command is faked)."""
+"""Root-side safety: removing a friend with "keep a copy" deletes nothing if the copy fails, and a policy-rc.d
+left by a cut-off package install is cleaned up (only ours). Stdlib only; no root (every command is faked)."""
 
 import importlib.machinery
 import importlib.util
@@ -59,6 +59,20 @@ class ArchiveFirst(unittest.TestCase):
         calls, _err, left = self.remove(1)
         self.assertIn("userdel", calls)
         self.assertEqual(len(left), 1)
+
+
+class PolicyRcD(unittest.TestCase):
+    def test_only_our_leftover_goes(self):
+        d = tempfile.mkdtemp()
+        p = os.path.join(d, "policy-rc.d")
+        with open(p, "w") as f:
+            f.write(adm.sb.POLICY_RC_D_BODY)
+        self.assertTrue(adm.sb.remove_stale_policy_rc_d(p))
+        self.assertFalse(os.path.exists(p))
+        with open(p, "w") as f:
+            f.write("#!/bin/sh\nexit 101\n")          # someone else's (a chroot, a container build): kept
+        self.assertFalse(adm.sb.remove_stale_policy_rc_d(p))
+        self.assertTrue(os.path.exists(p))
 
 
 if __name__ == "__main__":
