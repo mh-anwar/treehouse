@@ -4,7 +4,8 @@
 BACKUP_DIR is the restic repository folder, on another drive than the system: a backup on the same drive is lost
 with it, so it refuses (and when the drive isn't mounted, the folder is on the system drive: it waits). Backed up:
 /home, /root, /etc, /srv, /usr/local, /var/lib/sharedbox, /var/lib/tailscale, /var/spool/cron (+ BACKUP_PATHS),
-without what rebuilds itself (caches, node_modules, build outputs, Docker images and containers, worktrees, swap).
+without what rebuilds itself (caches, node_modules, build outputs, Docker images and containers, swap). T3
+worktrees are included: they hold agents' work that isn't pushed yet.
 Docker volumes are left out too: a database's files copied while it runs aren't a usable backup.
 Snapshots kept: 24 hourly, 7 daily, 4 weekly, 3 monthly (pruned once a day, at 05:00). The repository password is
 generated once into /etc/sharedbox/backup-pass (root only): without it the backup can't be read, so the drive alone
@@ -36,10 +37,13 @@ PATHS = ["/home", "/root", "/etc", "/srv", "/usr/local", "/var/lib/sharedbox", "
 EXCLUDES = [
     "/home/*/.cache", "/root/.cache", "/home/*/.local/share/Trash", "/home/*/.npm", "/home/*/.local/share/pnpm",
     "/home/*/.bun/install/cache", "/home/*/.cargo/registry", "/home/*/.rustup", "/home/*/go/pkg/mod",
-    "/home/*/.nvm/versions", "/home/*/snap", "/home/*/.t3/runtime", "/home/*/.t3/worktrees",
+    "/home/*/.nvm/versions", "/home/*/snap", "/home/*/.t3/runtime",
     "/home/*/.local/share/docker", "/var/lib/docker", "/var/lib/containerd", "/swap.img", "/swap.treehouse",
     "node_modules", ".next", ".turbo", ".venv", "__pycache__", "target", "dist", "build", "*.sock",
 ]
+# T3 worktrees hold agents' work that isn't committed or pushed yet: always backed up (their build outputs and
+# node_modules are left out above). An old setup's exclude for them is not carried over.
+NEVER_EXCLUDED = {"/home/*/.t3/worktrees", "/home/*/.t3/worktrees/", "/home/*/.t3"}
 KEEP = ["--keep-hourly", "24", "--keep-daily", "7", "--keep-weekly", "4", "--keep-monthly", "3"]
 HAND = {"env": "/etc/treehouse-backup/env", "excludes": "/etc/treehouse-backup/excludes",
         "units": ["/etc/systemd/system/treehouse-backup.service", "/etc/systemd/system/treehouse-backup.timer"],
@@ -209,7 +213,7 @@ def cmd_adopt(a, run=subprocess.run):
     try:
         with open(HAND["excludes"]) as f:
             extra = [ln.strip() for ln in f if ln.strip() and ln.strip() not in EXCLUDES and ln.strip() != repo
-                     and not ln.startswith("#")]
+                     and ln.strip() not in NEVER_EXCLUDED and not ln.startswith("#")]
     except OSError:
         extra = []
     if extra and not os.path.exists(EXTRA_EXCLUDES):
