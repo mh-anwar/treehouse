@@ -1,0 +1,138 @@
+#!/bin/bash
+# treehouse's `docker` (installed as /usr/local/bin/docker, ahead of /usr/bin/docker in every PATH): test and build
+# containers wait for a free slot and get a memory ceiling, so a pile of parallel jobs can't freeze the machine.
+#
+# Only `docker run` / `docker create` (and `docker container run|create`) of JOB containers are touched: foreground
+# runs, or detached with --rm. Databases and other services (detached without --rm, or with a restart policy) and
+# every other docker command pass straight through. For job containers, flags the caller didn't give get defaults:
+#   --memory DOCKER_JOB_MEM (auto: a quarter of the RAM, at least 4g)   --memory-swap = --memory
+#   --oom-score-adj 900 (when memory runs out, the job goes before anything else)
+#   --cgroup-parent heavy.slice (with `heavy` commands: system Docker's jobs together get 60% of RAM soft, 75% hard)
+# A --memory above DOCKER_JOB_MEM is lowered to it. Then it waits until fewer than DOCKER_JOB_SLOTS job containers
+# run on the machine, every account's counted (auto: one per 6 GB of RAM, at least 1; 0 = no limit).
+# Settings: /etc/sharedbox/sharedbox.conf. TREEHOUSE_DOCKER_JOBS=off (or BOXCAP_OFF=1) skips it all for one command;
+# TREEHOUSE_DOCKER_EXPRESS=1 (or BOXCAP_EXPRESS=1) lets a check of a few minutes use up to 2 slots beyond the limit.
+
+REAL=${TREEHOUSE_REAL_DOCKER:-/usr/bin/docker}
+CONF=${TREEHOUSE_CONF:-/etc/sharedbox/sharedbox.conf}
+CG=${TREEHOUSE_CGROUP_ROOT:-/sys/fs/cgroup}
+SLICE=heavy.slice   # shared with `heavy`; a dash in a slice name would mean nesting
+[ -n "${BOXCAP_OFF:-}" ] || [ "${TREEHOUSE_DOCKER_JOBS:-}" = off ] && exec "$REAL" "$@"
+[ -x "$REAL" ] || { echo "docker: $REAL not found (install Docker: box help docker)" >&2; exit 127; }
+# rootless Docker: its socket when nothing says otherwise and the system one isn't ours to use
+if [ -z "${DOCKER_HOST:-}" ] && [ -S "/run/user/$(id -u)/docker.sock" ] && [ ! -w /var/run/docker.sock ]; then
+  export DOCKER_HOST="unix:///run/user/$(id -u)/docker.sock"
+fi
+
+case "${1:-}" in
+  run|create) pre=("$1"); shift ;;
+  container) case "${2:-}" in run|create) pre=("$1" "$2"); shift 2 ;; *) exec "$REAL" "$@" ;; esac ;;
+  *) exec "$REAL" "$@" ;;
+esac
+
+conf() { sed -n "s/^$1=[\"']\{0,1\}\([^\"' #]*\).*/\1/p" "$CONF" 2>/dev/null | tail -1; }
+mem_kb=$(awk '/MemTotal/{print $2}' /proc/meminfo)
+SLOTS=${TREEHOUSE_DOCKER_SLOTS:-$(conf DOCKER_JOB_SLOTS)}
+case "$SLOTS" in ''|auto) SLOTS=$(( mem_kb / 6291456 )); [ "$SLOTS" -lt 1 ] && SLOTS=1 ;; esac
+[[ "$SLOTS" =~ ^[0-9]+$ ]] || SLOTS=1
+MEM=${TREEHOUSE_DOCKER_MEM:-$(conf DOCKER_JOB_MEM)}
+case "$MEM" in ''|auto) g=$(( mem_kb / 4194304 )); [ "$g" -lt 4 ] && g=4; MEM=${g}g ;; esac
+
+# options up to the image name: note the ones that matter
+BOOL_LONG=" --detach --interactive --tty --rm --init --privileged --read-only --publish-all --no-healthcheck --oom-kill-disable --disable-content-trust --quiet --help --sig-proxy --use-api-socket "
+args=("$@"); i=0; n=${#args[@]}
+detach= rm= restart= mem= swap= cgp= adj= cidfile= memat=()
+while [ $i -lt $n ]; do
+  a=${args[$i]}
+  case "$a" in
+    --) break ;;
+    --*=*) k=${a%%=*}; v=${a#*=}; vi=$i; vf=eq ;;
+    --*) k=$a; vf=sep; if [[ "$BOOL_LONG" == *" $k "* ]]; then v=1; else i=$((i+1)); v=${args[$i]}; fi; vi=$i ;;
+    -?*)
+      if [[ "${a:1}" =~ ^[ditPq]+$ ]]; then [[ "$a" == *d* ]] && detach=1; i=$((i+1)); continue; fi
+      k=${a:0:2}; if [ ${#a} -gt 2 ]; then v=${a:2}; vf=att; else i=$((i+1)); v=${args[$i]}; vf=sep; fi; vi=$i ;;
+    *) break ;;  # the image
+  esac
+  case "$k" in
+    -d|--detach) [ "$v" != false ] && detach=1 ;;
+    --rm) [ "$v" != false ] && rm=1 ;;
+    --restart) restart=$v ;;
+    -m|--memory) mem=$v; memat+=("$vi:$vf:$k") ;;
+    --memory-swap) swap=$v; memat+=("$vi:$vf:$k") ;;
+    --cgroup-parent) cgp=$v ;;
+    --oom-score-adj) adj=$v ;;
+    --cidfile) cidfile=$v ;;
+  esac
+  i=$((i+1))
+done
+
+# databases and other services are left alone
+if { [ -n "$detach" ] && [ -z "$rm" ]; } || { [ -n "$restart" ] && [ "$restart" != no ]; }; then
+  exec "$REAL" "${pre[@]}" "$@"
+fi
+
+tobytes() {  # 4g / 4096m / 1.5G / 512M / bytes -> bytes
+  awk -v v="$1" 'BEGIN{n=v+0; u=tolower(substr(v,length(v))); m=1
+    if(u=="k")m=1024; else if(u=="m")m=1048576; else if(u=="g")m=1073741824; printf "%d", n*m}'
+}
+extra=(--label treehouse.job=1)
+if [ -n "$mem" ] && [ "$(tobytes "$mem")" -gt "$(tobytes "$MEM")" ]; then
+  echo "docker: --memory $mem is more than a test or build container may use on this machine; using $MEM" >&2
+  for e in "${memat[@]}"; do  # rewrite the caller's own --memory/--memory-swap values in place
+    IFS=: read -r ix f k <<< "$e"
+    case $f in eq) args[$ix]="$k=$MEM" ;; att) args[$ix]="$k$MEM" ;; *) args[$ix]=$MEM ;; esac
+  done
+  set -- "${args[@]}"
+  mem=$MEM; [ -z "$swap" ] && extra+=(--memory-swap "$MEM")
+  swap=$MEM
+fi
+[ -z "$mem" ] && { mem=$MEM; extra+=(--memory "$mem"); }
+[ -z "$swap" ] && extra+=(--memory-swap "$mem")
+[ -z "$cgp" ] && extra+=(--cgroup-parent "$SLICE")
+[ -z "$adj" ] && extra+=(--oom-score-adj 900)
+
+# create never starts anything: no slot needed. 0 slots: no limit.
+if [ "${pre[-1]}" = create ] || [ "$SLOTS" -eq 0 ]; then exec "$REAL" "${pre[@]}" "${extra[@]}" "$@"; fi
+
+# job containers running on the whole machine, every account's: the container scopes in any heavy.slice
+count() {
+  local c=0 d
+  for d in "$CG/$SLICE"/docker-*.scope "$CG"/user.slice/user-*.slice/user@*.service/"$SLICE"/docker-*.scope; do
+    [ -d "$d" ] && c=$((c+1))
+  done
+  echo $c
+}
+
+LIMIT=$SLOTS
+if [ -n "${BOXCAP_EXPRESS:-}${TREEHOUSE_DOCKER_EXPRESS:-}" ]; then LIMIT=$((SLOTS + 2)); fi
+LOCK=${TREEHOUSE_DOCKER_LOCK:-/run/lock/treehouse-docker-jobs.lock}
+# root makes the shared lock at boot (sharedbox-tune apply); read-only is enough for flock and avoids the kernel's
+# protected_regular refusal of other people's files in /run/lock
+{ exec 8<"$LOCK"; } 2>/dev/null || exec 8>>"${TMPDIR:-/tmp}/treehouse-docker-jobs-$(id -u).lock"
+flock -w 600 8
+waited=0
+while [ "$(count)" -ge "$LIMIT" ]; do
+  [ $waited -eq 0 ] && echo "docker: $LIMIT test/build containers already run on $(hostname); waiting for one to finish (TREEHOUSE_DOCKER_EXPRESS=1 for a check of a few minutes)" >&2
+  flock -u 8; sleep $((3 + RANDOM % 5)); waited=1; flock -w 600 8
+done
+
+if [ -n "$detach" ]; then  # detached --rm job: returns once started
+  "$REAL" "${pre[@]}" "${extra[@]}" "$@" 8>&-; rc=$?
+  sleep 1; flock -u 8; exit $rc
+fi
+
+# foreground: hold the lock until the container runs (others then count it), then wait for it
+tmpcid=
+if [ -z "$cidfile" ]; then tmpcid=$(mktemp -u "${TMPDIR:-/tmp}/treehouse-cid.XXXXXX"); extra+=(--cidfile "$tmpcid"); cidfile=$tmpcid; fi
+"$REAL" "${pre[@]}" "${extra[@]}" "$@" 0<&0 8>&- &
+pid=$!
+trap 'kill -TERM $pid 2>/dev/null' TERM INT HUP
+for _ in $(seq 1 240); do  # up to ~2 min (an image pull) before letting others in anyway
+  kill -0 $pid 2>/dev/null || break
+  if [ -s "$cidfile" ] && [ "$("$REAL" inspect -f '{{.State.Running}}' "$(cat "$cidfile")" 2>/dev/null)" != false ]; then break; fi
+  sleep 0.5
+done
+flock -u 8; exec 8>&-
+while :; do wait $pid; rc=$?; kill -0 $pid 2>/dev/null || break; done
+[ -n "$tmpcid" ] && rm -f "$tmpcid"
+exit $rc

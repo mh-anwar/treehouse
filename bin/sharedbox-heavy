@@ -1,0 +1,22 @@
+#!/bin/bash
+# heavy: run a heavy command (a test suite, a build, a big download or data job) in its own group, so when memory
+# runs out it is THIS job that stops, never the agent session that started it, and the agent's own quick commands
+# (git, ls, the next tool call) keep their speed while it runs.
+#   heavy [-m MEMMAX] [-w CPUWEIGHT] [--] CMD [ARGS...]
+# Defaults: -m a quarter of the RAM (at least 4G), -w 50 (half the CPU share of a normal program when the CPU is
+# busy; all of it when it isn't). Output, exit code and Ctrl-C behave as if CMD ran directly.
+mem_kb=$(awk '/MemTotal/{print $2}' /proc/meminfo); g=$(( mem_kb / 4194304 )); [ "$g" -lt 4 ] && g=4
+MEM=${HEAVY_MEM:-${g}G}; W=${HEAVY_WEIGHT:-50}
+while [ $# -gt 0 ]; do case "$1" in
+  -m) MEM=$2; shift 2 ;; -w) W=$2; shift 2 ;; --) shift; break ;; -h|--help) sed -n 2,7p "$0"; exit 0 ;; *) break ;;
+esac; done
+[ $# -eq 0 ] && { sed -n 5,7p "$0" >&2; exit 2; }
+export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+if [ -z "${TREEHOUSE_HEAVY_PLAIN:-}" ] && systemd-run --user --scope --quiet --collect --slice=heavy.slice \
+     -p MemoryMax="$MEM" -p CPUWeight="$W" -- true 2>/dev/null; then
+  exec systemd-run --user --scope --quiet --collect --slice=heavy.slice -p MemoryMax="$MEM" -p CPUWeight="$W" \
+     -- /bin/bash -c 'echo 900 > /proc/self/oom_score_adj 2>/dev/null; exec "$@"' heavy "$@"
+fi
+# no systemd user manager here (a cron job, a container): still the first to go when memory runs out, lower priority
+echo 900 > /proc/self/oom_score_adj 2>/dev/null
+exec nice -n 10 "$@"

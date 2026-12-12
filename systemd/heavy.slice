@@ -1,0 +1,9 @@
+[Unit]
+Description=treehouse: test and build containers of system Docker (and other heavy jobs), all together
+
+[Slice]
+MemoryHigh=60%
+MemoryMax=75%
+CPUWeight=30
+ManagedOOMMemoryPressure=kill
+ManagedOOMMemoryPressureLimit=60%
