@@ -2043,6 +2043,37 @@ def check_snap():
 CHECKS += [check_snap]
 
 
+# Backups (lib/sharedbox-backup, BACKUP_DIR): an owner choice, since it needs a second drive.
+BACKUP_STATE = "/var/lib/sharedbox/backup.json"
+
+
+def check_backup(now=None):
+    import time
+    try:
+        sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", HERE))
+        import sbcommon as sb
+        repo = str(sb.load_config(sb.CONF_PATH).get("BACKUP_DIR") or "").strip()
+    except Exception:
+        return []
+    if not repo:
+        return [finding("backups", False, "off", "hourly, to a folder on a second drive (BACKUP_DIR)",
+                        "a dead drive takes every account's unpushed work, the settings and the databases' folders "
+                        "with it; any spare drive in the machine is enough", "owner")]
+    try:
+        with open(BACKUP_STATE) as f:
+            st = json.load(f)
+    except (OSError, ValueError):
+        st = {}
+    now = now or time.time()
+    age = now - st.get("last_ok", 0)
+    ok = age < 3 * 3600 and not st.get("error")
+    last = time.strftime("%Y-%m-%d %H:%M", time.localtime(st["last_ok"])) if st.get("last_ok") else "never"
+    return [finding("backups", ok, f"last {last}" + (f"; failing: {st['error']}" if st.get("error") else ""),
+                    f"hourly to {repo}", "an hourly copy of homes and settings on the second drive", "treehouse")]
+
+
+CHECKS += [check_backup]
+
 
 # Distro updates (Debian/Ubuntu unattended-upgrades). APT_UPDATES=all (default) also installs the -updates pocket
 # (bug and performance fixes) next to -security; security = security only. UPDATE_REBOOT=night (default): an update

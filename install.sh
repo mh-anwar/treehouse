@@ -148,7 +148,7 @@ say "files"
 do_ install -d -m 755 "$LIB" "$SHARE" "$ETC"
 for f in sbcommon.py sbclean.py sbweekly.py sbmail.py sbaudit.py sbdistro.py sbqr.py sbaccess.py sbcloudflare.py sbshared.py sbconnect.py sbteam.py sbmulti.py sbfed.py sbrunning.py sbmsg.py sbwhere.py sbtelegram.py sbprojects.py sbme.py sbtelemetry.py sbreport.py sbhackathon.py sbdbidle.py; do do_ install -m 644 "$SRC/lib/$f" "$LIB/$f"; done
 for f in box sharedbox-admin sharedbox-janitor sharedbox-web sharedbox-tools sharedbox-health sharedbox-update \
-         sharedbox-gate sharedbox-tune sharedbox-netguard; do
+         sharedbox-gate sharedbox-tune sharedbox-backup sharedbox-netguard; do
     do_ install -m 755 "$SRC/lib/$f" "$LIB/$f"
 done
 # shell helpers (bin/: not Python, so they stay out of lib/'s lint and compile checks)
@@ -391,6 +391,21 @@ else
     do_ systemctl enable --now sharedbox-autoupdate.timer
 fi
 do_ systemctl enable --now sharedbox-fed.timer
+# backups to a second drive (sharedbox-backup): off until BACKUP_DIR is set. A hand-made restic setup in
+# /etc/treehouse-backup is taken over first (same repository and password; its timer and script go).
+do_ "$LIB/sharedbox-backup" adopt || warn "the hand-made backup wasn't taken over (see sharedbox-backup adopt)"
+if [[ -n $(conf_get BACKUP_DIR) ]]; then
+    if ! command -v restic >/dev/null; then
+        case $DISTRO_FAMILY in
+            arch) do_ pacman -S --needed --noconfirm restic || warn "restic not installed: backups can't run" ;;
+            unknown) warn "install restic: backups can't run without it" ;;
+            *) do_ apt-get install -y --no-install-recommends restic || warn "restic not installed: backups can't run" ;;
+        esac
+    fi
+    do_ systemctl enable --now sharedbox-backup.timer
+else
+    do_ systemctl disable --now sharedbox-backup.timer 2>/dev/null || true
+fi
 # network self-recovery, part 2: net-guard checks the network every 30 s and fixes it step by step (links,
 # Wi-Fi supplicant, networkd + tailscaled, a USB re-plug of a wedged dongle; a reboot only after 20 min with no
 # working link, at most every 6 h, never during apt/dpkg). NET_GUARD=0 turns it off.
