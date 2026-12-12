@@ -143,19 +143,26 @@ class Home(unittest.TestCase):
 class Docker(unittest.TestCase):
     def test_only_safe_docker_prunes(self):
         cmds = sbweekly.docker_commands("/run/user/1000/docker.sock")
-        self.assertEqual(len(cmds), 4)
+        self.assertEqual(len(cmds), 3)
         flat = [a for args, _ in cmds for a in args]
-        for bad in ("volume", "volumes", "--volumes", "system", "rm", "rmi", "network", "kill", "stop"):
+        for bad in ("volume", "volumes", "--volumes", "system", "rm", "rmi", "network", "kill", "stop", "container"):
             self.assertNotIn(bad, flat)
-        (b, _), (c, _), (a, _), (i, _) = cmds
+        (b, _), (a, _), (i, _) = cmds
         self.assertEqual(b[2:4], ["builder", "prune"])
         self.assertIn("until=168h", b)
-        self.assertEqual(c[2:4], ["container", "prune"])   # stopped only, by definition of prune
-        self.assertIn("until=720h", c)
         self.assertEqual(a[2:5], ["image", "prune", "--all"])
         self.assertIn("until=720h", a)                       # never an image newer than 30 days
         self.assertEqual(i[2:], ["image", "prune", "--force"])  # untagged (dangling) images
         self.assertEqual(b[:2], ["-H", "unix:///run/user/1000/docker.sock"])
+
+    def test_stopped_containers_with_data_are_kept(self):
+        now = time.mktime(time.strptime("2026-12-12 12:00", "%Y-%m-%d %H:%M"))
+        lines = ["aaa\t2026-10-01 10:00:00 -0500 EST\t",                  # old, no volume: removed
+                 "bbb\t2026-10-01 10:00:00 -0500 EST\tmongo_data",        # old, a volume: kept (an idle DB)
+                 "ccc\t2026-10-01 10:00:00 -0500 EST\t3f9c1d0e,/srv/x",   # anonymous volume/bind: kept
+                 "ddd\t2026-12-01 10:00:00 -0500 EST\t",                  # newer than 30 days: kept
+                 "garbage"]
+        self.assertEqual(sbweekly.stale_containers(lines, now), ["aaa"])
 
     def test_missing_socket_never_starts_a_daemon(self):
         with mock.patch.object(sbweekly, "_docker") as run:

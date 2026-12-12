@@ -1039,6 +1039,26 @@ def t3_idle_text():
     except ValueError:
         h = 0
     return "never (T3_IDLE_STOP_HOURS=0 on this machine)" if h <= 0 else f"{h:g} hour" + ("" if h == 1 else "s")
+def db_idle_hours():
+    try:
+        return max(0.0, float(CFG.get("DB_IDLE_STOP_HOURS", "2") or 0))
+    except ValueError:
+        return 2.0
+
+
+def db_idle_text():
+    h = db_idle_hours()
+    return "never (DB_IDLE_STOP_HOURS=0 on this machine)" if h <= 0 else f"{h:g} hour" + ("" if h == 1 else "s")
+
+
+def db_idle_rule():
+    """The AGENTS.md sentence about idle databases, or nothing where they never stop."""
+    if db_idle_hours() <= 0:
+        return ""
+    return (f" Databases\n  nobody used for {db_idle_text()} stop by themselves, data kept: if one is down, start it "
+            "(`docker start NAME`).")
+
+
 def machine_name():
     """This machine's name as people see it: its name in BOXES (the dashboard and the other machines use it), else
     the hostname."""
@@ -1066,7 +1086,7 @@ def rule_fields(tl="", extras=(), nt=""):
         oom_seconds=CFG.get("OOM_PRESSURE_SECONDS", "30"),
         boost_mem=size_text(lim["MEMORY_MAX"]), boost_hours=CFG["BOOST_HOURS"],  # old templates only
         disk=f"{lim['DISK_BUDGET_GB']} GB", ports=f"{r[0]}-{r[1]}", t3_ports=f"{r[0]} and {r[1]}",
-        t3_quiet=CFG.get("T3_RESTART_QUIET_MIN") or "20", t3_idle=t3_idle_text(),
+        t3_quiet=CFG.get("T3_RESTART_QUIET_MIN") or "20", t3_idle=t3_idle_text(), db_idle=db_idle_text(), db_idle_rule=db_idle_rule(),
         ports_line=(f"Ports: **{r[0]}-{r[1]}** only (the first and last are the user's T3)." if r != (0, 0) else
                     "Ports: no fixed range for this account; check `ss -ltn` and pick a free one."),
         project_ttl=CFG["PROJECT_TTL_DAYS"], warn=CFG["WARN_DAYS"],
