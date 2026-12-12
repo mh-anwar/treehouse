@@ -36,6 +36,7 @@ You run on **{host}**, a remote Linux machine, as user `{user}`. Topic details: 
   it must never stop (bots, things people rely on). `box help servers`. Docker works rootless: `box help docker`.
 - Don't wrap commands in `timeout`: a long build, test or ssh gets killed and hides what happened. Run anything slow in
   the background (your agent's background mode) and check on it. Use a timeout only when truly needed (e.g. a hang check).
+  Builds and test suites: `heavy -- CMD`, so running out of memory stops the job, not you (`box help memory`).
 - Waiting: let the background job notify you (or use your agent's monitor tool); never `sleep`/`until ...; do sleep`
   loops in the foreground. They were a fifth of all agent command time here.
 - Don't stop the user's servers, databases or containers on your own; they may come back any minute.{db_idle_rule}

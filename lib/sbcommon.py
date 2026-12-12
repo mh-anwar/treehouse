@@ -230,6 +230,7 @@ DEFAULTS = {
     # database containers nobody used for this long (no outside connection, no agent working on their project)
     # are stopped (lib/sbdbidle.py); 0 = never
     "DB_IDLE_STOP_HOURS": "2",
+    "DOCKER_JOB_SLOTS": "auto", "DOCKER_JOB_MEM": "auto",
     # a T3 on an older version than the box's restarts once nothing has run in it for this many minutes
     "T3_RESTART_QUIET_MIN": "20",
     # the owner's T3 under `box t3`: sb-t3.socket holds the public port (OWNER_T3_PORT, else 3773) and T3 itself
@@ -606,6 +607,32 @@ def auto_memory_max(cfg):
     reserve = parse_size(cfg.get("MEMORY_RESERVE") or "3G") or 0
     step = 256 << 20
     return max(1 << 30, (total - reserve) // step * step)
+
+
+def mem_total_bytes():
+    for line in (_read("/proc/meminfo") or "").splitlines():
+        if line.startswith("MemTotal:"):
+            return int(line.split()[1]) * 1024
+    return 0
+
+
+def docker_job_slots(cfg, total=None):
+    """Test/build containers that may run at once on the machine (bin/sharedbox-docker, which computes the same):
+    DOCKER_JOB_SLOTS, auto = one per 6 GB of RAM, at least 1; 0 = no limit."""
+    v = str(cfg.get("DOCKER_JOB_SLOTS") or "auto").strip().lower()
+    if v.isdigit():
+        return int(v)
+    total = mem_total_bytes() if total is None else total
+    return max(1, total // (6 << 30))
+
+
+def docker_job_mem(cfg, total=None):
+    """Memory ceiling of one test/build container, e.g. "7g": DOCKER_JOB_MEM, auto = a quarter of the RAM, >= 4g."""
+    v = str(cfg.get("DOCKER_JOB_MEM") or "auto").strip().lower()
+    if v != "auto" and parse_size(v):
+        return v
+    total = mem_total_bytes() if total is None else total
+    return f"{max(4, total // (4 << 30))}g"
 
 
 def user_slice_low(cfg):
@@ -1572,3 +1599,44 @@ def migrate_user_state():
             if os.path.isfile(path) and not os.path.islink(path) and not os.path.exists(os.path.join(dest, filename)):
                 os.replace(path, os.path.join(dest, filename))
     shutil.rmtree(old)
+
+
+PKG_COMMS = {"dpkg", "apt", "apt-get", "aptitude", "unattended-upgr", "pacman", "apt.systemd.dai"}
+PKG_LOCKS = ("/var/lib/dpkg/lock-frontend", "/var/lib/dpkg/lock", "/var/lib/pacman/db.lck")
+
+
+def _read_text(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def pkg_busy(proc="/proc", locks=None):
+    """An apt/dpkg/pacman run in progress (a reboot now could leave half-installed packages): a package manager
+    process, or a lock on its database held (/proc/locks). Net-guard and the scheduled reboot both wait for it."""
+    try:
+        pids = [p for p in os.listdir(proc) if p.isdigit()]
+    except OSError:
+        pids = []
+    for p in pids:
+        if _read_text(os.path.join(proc, p, "comm")) in PKG_COMMS:
+            return True
+    inodes = set()
+    for lk in (PKG_LOCKS if locks is None else locks):
+        try:
+            inodes.add(os.stat(lk).st_ino)
+        except OSError:
+            pass
+    for line in _read_text(os.path.join(proc, "locks")).splitlines():
+        parts = line.split()
+        # "1: POSIX  ADVISORY  WRITE 1234 08:02:131090 0 EOF" (ino is the third field of maj:min:ino)
+        for f in parts:
+            if f.count(":") == 2:
+                try:
+                    if int(f.rsplit(":", 1)[1]) in inodes:
+                        return True
+                except ValueError:
+                    pass
+    return False

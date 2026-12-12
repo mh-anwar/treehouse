@@ -14,7 +14,7 @@ if [[ ${1:-} == --remove-users ]]; then
 fi
 
 systemctl disable --now sharedbox-cloudflared.service sharedbox-gate.service sharedbox-web.service sharedbox-provision.path sharedbox-requests.path \
-    sharedbox-janitor.timer sharedbox-tick.timer sharedbox-fed.timer sharedbox-guard.timer sharedbox-t3-naps.timer sharedbox-tools-update.timer sharedbox-autoupdate.timer sharedbox-reboot.timer sharedbox-backup.timer \
+    sharedbox-janitor.timer sharedbox-tick.timer sharedbox-fed.timer sharedbox-guard.timer sharedbox-t3-naps.timer sharedbox-tools-update.timer sharedbox-autoupdate.timer sharedbox-reboot.timer sharedbox-update-reboot.timer sharedbox-backup.timer \
     sharedbox-trap.service sharedbox-canary.service 2>/dev/null || true
 # files of retired features (decoy-port trap, canary tripwire): only the canary's own unchanged decoys
 python3 -I "$(dirname "$0")/lib/sbretired.py" /etc/sharedbox/sharedbox.conf /var/lib/sharedbox || true
@@ -24,7 +24,7 @@ rm -f /var/lib/sharedbox/canary.jsonl /var/lib/sharedbox/canary-planted.json
 rm -rf /var/lib/sharedbox/agent-pins
 # network self-recovery: the Wi-Fi goes back to netplan first. Exit 3 = kept on treehouse's any-dongle config,
 # because netplan's config names another dongle and there's no cable (the box would go offline); those files stay.
-systemctl disable --now sharedbox-netguard.timer 2>/dev/null || true
+systemctl disable --now sharedbox-netguard.timer sharedbox-agent-guard.service 2>/dev/null || true
 KEEP_WIFI=0
 if [[ -x /usr/lib/sharedbox/sharedbox-netguard ]]; then
     rc=0
@@ -46,6 +46,7 @@ for u in /etc/systemd/system/sb-shared-*.service; do
 done
 rm -f /etc/systemd/system/sb-shared-*.service /etc/systemd/system/sharedbox-shared.slice
 rm -f /etc/systemd/system/sharedbox-*.{service,timer,path}
+rm -f /etc/systemd/system/heavy.slice /run/lock/treehouse-docker-jobs.lock
 rm -rf /etc/systemd/system/sharedbox-gate.service.d
 if [[ $KEEP_WIFI == 1 && -e /run/sharedbox-wifi@.service.keep ]]; then
     mv /run/sharedbox-wifi@.service.keep /etc/systemd/system/sharedbox-wifi@.service
@@ -62,9 +63,13 @@ if systemctl cat apt-daily-upgrade.timer >/dev/null 2>&1; then
     systemctl restart apt-daily.timer apt-daily-upgrade.timer 2>/dev/null || true   # back to Ubuntu's schedule
 fi
 # box tuning: back to the kernel's defaults at the next reboot (nothing is changed on the running system)
-rm -f /etc/sysctl.d/60-sharedbox-*.conf /etc/modules-load.d/sharedbox-bbr.conf
+rm -f /etc/sysctl.d/60-sharedbox-*.conf /etc/modules-load.d/sharedbox-bbr.conf /etc/apt/apt.conf.d/60-sharedbox-updates /etc/modprobe.d/60-sharedbox-wifi.conf
 if [[ -e /swap.treehouse ]]; then swapoff /swap.treehouse 2>/dev/null && rm -f /swap.treehouse; fi
 rm -rf /usr/lib/sharedbox /usr/share/sharedbox
+# test/build container limit and `heavy`: only our own links go (someone's own file there stays)
+for n in docker heavy; do
+    [[ $(readlink "/usr/local/bin/$n" 2>/dev/null) == /usr/lib/sharedbox/* ]] && rm -f "/usr/local/bin/$n"
+done
 rm -f /usr/local/bin/box /usr/local/sbin/sharedbox-admin /usr/local/sbin/sharedbox-janitor /usr/local/sbin/sharedbox-tools \
     /etc/profile.d/sharedbox.sh
 echo "if you turned on the public front door: sudo tailscale funnel --https=443 off   (not done here; tailscaled is never touched)"

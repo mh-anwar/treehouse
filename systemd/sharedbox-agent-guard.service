@@ -1,0 +1,15 @@
+[Unit]
+Description=treehouse agent-guard: agent sessions are the last thing stopped when memory runs out
+
+[Service]
+ExecStart=/usr/lib/sharedbox/sharedbox-agent-guard
+OOMScoreAdjust=-900
+ManagedOOMPreference=omit
+Nice=10
+CPUWeight=20
+MemoryMax=64M
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

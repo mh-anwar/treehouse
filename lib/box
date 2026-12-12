@@ -492,13 +492,16 @@ def cmd_ports(a):
     print("in use: " + (", ".join(map(str, used)) or "none"))
 
 
-# ---------- heavy (kept so old scripts keep working: just runs the command) ----------
+# ---------- heavy: same as the `heavy` command (bin/sharedbox-heavy) ----------
 
 def cmd_heavy(a):
     cmd = a.cmd[1:] if a.cmd and a.cmd[0] == "--" else a.cmd
     if not cmd:
         sys.exit("usage: box heavy -- COMMAND...")
+    wrapper = os.path.join(os.path.dirname(os.path.realpath(__file__)), "sharedbox-heavy")
     try:
+        if os.access(wrapper, os.X_OK):
+            os.execv(wrapper, [wrapper, "--"] + cmd)
         os.execvp(cmd[0], cmd)
     except FileNotFoundError:
         sys.exit(f"box heavy: command not found: {cmd[0]}")
@@ -1089,6 +1092,7 @@ def rule_fields(tl="", extras=(), nt=""):
         t3_quiet=CFG.get("T3_RESTART_QUIET_MIN") or "20", t3_idle=t3_idle_text(), db_idle=db_idle_text(), db_idle_rule=db_idle_rule(),
         backup_note=("the hourly backup to this machine's second drive is no substitute"
                      if str(CFG.get("BACKUP_DIR") or "").strip() else "nothing is backed up"),
+        docker_jobs=(sb.docker_job_slots(CFG) or "any number of"), docker_job_mem=sb.docker_job_mem(CFG),
         ports_line=(f"Ports: **{r[0]}-{r[1]}** only (the first and last are the user's T3)." if r != (0, 0) else
                     "Ports: no fixed range for this account; check `ss -ltn` and pick a free one."),
         project_ttl=CFG["PROJECT_TTL_DAYS"], warn=CFG["WARN_DAYS"],
@@ -5419,7 +5423,7 @@ def build_parser():
     x = s.add_parser("status"); x.add_argument("--agent", action="store_true")
     x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_status)
     s.add_parser("ports", help="your port range, and which ports are in use").set_defaults(fn=cmd_ports)
-    x = s.add_parser("heavy"); x.add_argument("cmd", nargs=argparse.REMAINDER)  # old scripts: just runs CMD
+    x = s.add_parser("heavy"); x.add_argument("cmd", nargs=argparse.REMAINDER)  # = `heavy -- CMD`
     x.set_defaults(fn=cmd_heavy)
     x = s.add_parser("boost", help=argparse.SUPPRESS)  # gone (limits are dynamic); explains that
     x.add_argument("--why"); x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_boost)
