@@ -1090,6 +1090,8 @@ def rule_fields(tl="", extras=(), nt=""):
         boost_mem=size_text(lim["MEMORY_MAX"]), boost_hours=CFG["BOOST_HOURS"],  # old templates only
         disk=f"{lim['DISK_BUDGET_GB']} GB", ports=f"{r[0]}-{r[1]}", t3_ports=f"{r[0]} and {r[1]}",
         t3_quiet=CFG.get("T3_RESTART_QUIET_MIN") or "20", t3_idle=t3_idle_text(), db_idle=db_idle_text(), db_idle_rule=db_idle_rule(),
+        backup_note=("the hourly backup to this machine's second drive is no substitute"
+                     if str(CFG.get("BACKUP_DIR") or "").strip() else "nothing is backed up"),
         docker_jobs=(sb.docker_job_slots(CFG) or "any number of"), docker_job_mem=sb.docker_job_mem(CFG),
         ports_line=(f"Ports: **{r[0]}-{r[1]}** only (the first and last are the user's T3)." if r != (0, 0) else
                     "Ports: no fixed range for this account; check `ss -ltn` and pick a free one."),

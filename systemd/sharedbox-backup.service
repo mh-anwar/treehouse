@@ -1,0 +1,14 @@
+[Unit]
+Description=sharedbox: hourly backup to a second drive (restic; BACKUP_DIR)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/sharedbox/sharedbox-backup run
+# never ahead of people's work
+Nice=19
+IOSchedulingClass=idle
+CPUWeight=10
+IOWeight=10
+CPUQuota=150%
+MemoryHigh=2G
+MemoryMax=4G
