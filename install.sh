@@ -498,12 +498,8 @@ elif [[ $UPGRADE_TIME != off ]] && systemctl cat apt-daily-upgrade.timer >/dev/n
     do_ sh -c "printf '# sharedbox: nightly, ahead of the auto-reboot time\n[Timer]\nOnCalendar=\nOnCalendar=*-*-* $UPGRADE_TIME\nRandomizedDelaySec=10min\n' > /etc/systemd/system/apt-daily-upgrade.timer.d/sharedbox.conf"
     do_ systemctl daemon-reload
     do_ systemctl restart apt-daily.timer apt-daily-upgrade.timer
-    REBOOT_AT=$(apt-config dump 2>/dev/null | sed -n 's/^Unattended-Upgrade::Automatic-Reboot-Time "\(.*\)";/\1/p' | tail -1)
-    if apt-config dump 2>/dev/null | grep -qx 'Unattended-Upgrade::Automatic-Reboot "true";'; then
-        say "apt: auto-reboot is ON at ${REBOOT_AT:-now} when an update needs it (not managed by sharedbox)"
-    else
-        say "apt: auto-reboot is off. Updates that need a reboot wait until you reboot by hand"
-    fi
+    # unattended-upgrades' own reboot is turned off by sharedbox-tune (apply_updates): treehouse restarts for
+    # updates itself, below, after agents are done
 fi
 
 # ---------- scheduled reboots ----------
@@ -524,6 +520,20 @@ else
     say "scheduled reboots: off"
     do_ systemctl disable --now sharedbox-reboot.timer 2>/dev/null || true
     do_ rm -f /etc/systemd/system/sharedbox-reboot.timer
+fi
+# updates that need a restart get it the same night at REBOOT_TIME (a minute after the scheduled reboot's slot),
+# through the same wait-for-agents path. UPDATE_REBOOT=off: they wait for the next scheduled reboot.
+if [[ $(conf_get UPDATE_REBOOT) == off ]]; then
+    say "restarts for updates: at the next scheduled reboot"
+    do_ systemctl disable --now sharedbox-update-reboot.timer 2>/dev/null || true
+    do_ rm -f /etc/systemd/system/sharedbox-update-reboot.timer
+else
+    UR_FIRE=$(date -d "$RB_TIME 4 min ago" +%H:%M)
+    say "restarts for updates: nightly at $RB_TIME when an update needs one, once agents are done"
+    do_ sh -c "printf '[Unit]\nDescription=sharedbox: nightly restart if an update needs one ($RB_TIME)\n\n[Timer]\nOnCalendar=*-*-* $UR_FIRE\nPersistent=false\n\n[Install]\nWantedBy=timers.target\n' > /etc/systemd/system/sharedbox-update-reboot.timer"
+    do_ systemctl daemon-reload
+    do_ systemctl enable sharedbox-update-reboot.timer
+    do_ systemctl restart sharedbox-update-reboot.timer
 fi
 
 if [[ $APPLY == 1 ]]; then

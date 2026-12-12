@@ -1159,7 +1159,10 @@ def check_agent_env():
 # start; treehouse never restarts sshd.
 SSH_MUX = "/etc/ssh/ssh_config.d/60-sharedbox-mux.conf"
 SSHD_CONF = "/etc/ssh/sshd_config.d/60-sharedbox-sessions.conf"
-SSHD_BODY = f"{MANAGED}: accept bursts of logins between machines\nMaxStartups 50:30:200\nMaxSessions 50\n"
+SSHD_BODY = (f"{MANAGED}: accept bursts of logins between machines\nMaxStartups 50:30:200\nMaxSessions 50\n"
+             "# a session whose other end vanished (laptop closed, network gone) ends after 2 minutes instead of\n"
+             "# holding its processes and the agent's ssh connection for hours\nClientAliveInterval 20\n"
+             "ClientAliveCountMax 6\n")
 PAM_SSHD = "/etc/pam.d/sshd"
 PAM_MOTD_RE = re.compile(r"^(session\s+optional\s+pam_motd\.so\s+motd=/run/motd\.dynamic)\s*$", re.M)
 
@@ -1187,7 +1190,7 @@ def apply_ssh():
     elif read(SSH_MUX, "").startswith(MANAGED):
         os.unlink(SSH_MUX)
     if os.path.isdir(os.path.dirname(SSHD_CONF)) and write_if_changed(SSHD_CONF, SSHD_BODY):
-        done.append("login bursts (from sshd's next start)")
+        done.append("login bursts and dead-session cleanup (from sshd's next start)")
     pam = read(PAM_SSHD, None)
     if pam is not None and PAM_MOTD_RE.search(pam):
         new = PAM_MOTD_RE.sub(r"\1 noupdate", pam)
@@ -1216,7 +1219,14 @@ def check_ssh():
 
 
 # ssh and Tailscale are the last things the kernel may kill: the machine stays reachable through a memory crunch.
-OOM_KEEP = ("ssh.service", "tailscaled.service")
+# System Docker's daemons too (where installed): losing dockerd takes every container's networking and logs with it.
+# Containers don't inherit this: Docker sets each container's own score (0, or 900 for test/build jobs).
+OOM_KEEP = ("ssh.service", "tailscaled.service", "docker.service", "containerd.service")
+UNIT_DIRS = ("/etc/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system")
+
+
+def unit_installed(unit):
+    return any(os.path.exists(os.path.join(d, unit)) for d in UNIT_DIRS)
 
 
 def apply_oom_keep():
@@ -1224,13 +1234,14 @@ def apply_oom_keep():
     # own rules, so it's told to leave these two alone explicitly (ManagedOOMPreference=omit)
     # ssh gets no OOMScoreAdjust: sshd protects itself (-1000) and hands the unit's value down to every login, so
     # -900 there made anything started over SSH (builds, tests, other machines' jobs) outlive T3's agents
-    changed = [u for u in OOM_KEEP if write_if_changed(f"/etc/systemd/system/{u}.d/60-sharedbox-oom.conf",
+    changed = [u for u in OOM_KEEP if unit_installed(u)
+               and write_if_changed(f"/etc/systemd/system/{u}.d/60-sharedbox-oom.conf",
                                                        f"{MANAGED}\n[Service]\n"
                                                        + ("" if u == "ssh.service" else "OOMScoreAdjust=-900\n")
                                                        + "ManagedOOMPreference=omit\n")]
     if changed:
         subprocess.run(["systemctl", "daemon-reload"], capture_output=True)
-    return "ssh/tailscale kept alive under memory pressure" + (" (from their next start)" if changed else "")
+    return "ssh, Tailscale, Docker kept alive under memory pressure" + (" (from their next start)" if changed else "")
 
 
 # MGLRU thrashing guard: when RAM is full, keep pages used in the last second resident and let the OOM killer act
@@ -2033,6 +2044,137 @@ CHECKS += [check_snap]
 
 
 
+# Distro updates (Debian/Ubuntu unattended-upgrades). APT_UPDATES=all (default) also installs the -updates pocket
+# (bug and performance fixes) next to -security; security = security only. UPDATE_REBOOT=night (default): an update
+# that needs a restart gets one the same night at REBOOT_TIME, through the scheduled reboot's path, which waits for
+# agents that are mid-turn (up to 2 hours); unattended-upgrades' own reboot is switched off because it restarts at
+# once, mid-turn or not. off: such updates wait for the next scheduled reboot.
+APT_UPDATES_CONF = "/etc/apt/apt.conf.d/60-sharedbox-updates"
+UU_CONF = "/etc/apt/apt.conf.d/50unattended-upgrades"
+
+
+def apt_updates_body(updates, reboot):
+    body = (f"// {MANAGED.lstrip('# ')}: APT_UPDATES={updates}, UPDATE_REBOOT={reboot} (/etc/sharedbox/sharedbox.conf)\n"
+            "// restarts that updates need: sharedbox-update-reboot.timer, which waits for agents mid-turn\n"
+            'Unattended-Upgrade::Automatic-Reboot "false";\n')
+    if updates == "all":
+        body += 'Unattended-Upgrade::Allowed-Origins {\n\t"${distro_id}:${distro_codename}-updates";\n};\n'
+    return body
+
+
+def update_settings():
+    u = tune_setting("APT_UPDATES", "all")
+    r = tune_setting("UPDATE_REBOOT", "night")
+    return (u if u in ("all", "security") else "all"), (r if r in ("night", "off") else "night")
+
+
+def apply_updates():
+    if not os.path.exists(UU_CONF):
+        return "updates: no unattended-upgrades here, skipped"
+    updates, reboot = update_settings()
+    changed = write_if_changed(APT_UPDATES_CONF, apt_updates_body(updates, reboot))
+    return (f"updates: security{' + bug fixes' if updates == 'all' else ''}, restarts "
+            + ("at night once agents are done" if reboot == "night" else "at the scheduled reboot")
+            + (" (updated)" if changed else ""))
+
+
+def check_updates():
+    if not os.path.exists(UU_CONF):
+        return []
+    updates, reboot = update_settings()
+    ok = read(APT_UPDATES_CONF, "") == apt_updates_body(updates, reboot).strip()
+    return [finding("update restarts wait for agents", ok, "set" if ok else "not set", APT_UPDATES_CONF,
+                    "unattended-upgrades restarts the machine right after an update, killing agents mid-turn; "
+                    "treehouse restarts it at night once they're done", "treehouse")]
+
+
+# Realtek USB Wi-Fi (rtw88: RTL8821CU, RTL8822BU, ...): its deep power saving drops the link every few minutes on a
+# machine that is always on. Takes effect the next time the driver loads (re-plug or restart).
+WIFI_MODPROBE = "/etc/modprobe.d/60-sharedbox-wifi.conf"
+WIFI_MODPROBE_BODY = f"{MANAGED}: Realtek USB Wi-Fi keeps its link (no deep power saving)\noptions rtw88_core disable_lps_deep=y\n"
+
+
+def kernel_module_exists(name):
+    rel = os.uname().release
+    for root in (f"/lib/modules/{rel}", f"/usr/lib/modules/{rel}"):
+        for _dirpath, _dirs, files in os.walk(os.path.join(root, "kernel", "drivers", "net", "wireless")):
+            if any(f.split(".")[0] == name for f in files):
+                return True
+    return False
+
+
+def apply_wifi_power():
+    if not kernel_module_exists("rtw88_core"):
+        return "Realtek Wi-Fi power saving: no rtw88 driver, skipped"
+    return "Realtek Wi-Fi: deep power saving off" + (" (from the next driver load)"
+                                                    if write_if_changed(WIFI_MODPROBE, WIFI_MODPROBE_BODY) else "")
+
+
+# T3's built-in browser (chrome-headless-shell, under ~/.t3/tools) needs a user namespace for Chrome's sandbox; Ubuntu
+# (kernel.apparmor_restrict_unprivileged_userns=1) only allows that to programs with an AppArmor profile. Same profile
+# T3's own `t3 browser setup` writes (it needs root, which agents don't have).
+T3_BROWSER_PROFILE = "/etc/apparmor.d/t3-chrome-headless-shell"
+T3_BROWSER_BODY = ("# Written by treehouse (same as `t3 browser setup`): lets T3 Code's headless browser use Chrome's "
+                   "sandbox.\nabi <abi/4.0>,\ninclude <tunables/global>\n\n"
+                   "profile t3-chrome-headless-shell /**/tools/chrome-headless-shell/*/*/chrome-headless-shell "
+                   "flags=(unconfined) {\n  userns,\n\n  include if exists <local/t3-chrome-headless-shell>\n}\n")
+USERNS_RESTRICT = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns"
+
+
+def apply_t3_browser():
+    if read(USERNS_RESTRICT) != "1" or not os.path.isdir(os.path.dirname(T3_BROWSER_PROFILE)):
+        return "T3 browser: nothing to allow here"
+    if os.path.exists(T3_BROWSER_PROFILE) and "chrome-headless-shell" in read(T3_BROWSER_PROFILE):
+        return "T3 browser: sandbox allowed"
+    write_if_changed(T3_BROWSER_PROFILE, T3_BROWSER_BODY)
+    r = subprocess.run(["apparmor_parser", "-r", T3_BROWSER_PROFILE], capture_output=True, text=True)
+    return "T3 browser: sandbox allowed" + ("" if r.returncode == 0 else f" (loads at the next restart: {r.stderr.strip()[:80]})")
+
+
+def check_t3_browser():
+    if read(USERNS_RESTRICT) != "1":
+        return []
+    ok = "chrome-headless-shell" in read(T3_BROWSER_PROFILE, "")
+    return [finding("T3's browser can use its sandbox", ok, "allowed" if ok else "blocked by AppArmor",
+                    T3_BROWSER_PROFILE, "T3's built-in browser (page previews, screenshots) fails to start without it",
+                    "treehouse")]
+
+
+# Files an earlier hand setup wrote that treehouse now manages under its own names (exact copies only; anything
+# edited since is left alone). OOM: sshd's -900 was handed down to every SSH login; oomd on system.slice could stop
+# the dashboard or dockerd, and swap is earlyoom's job.
+HAND_MADE_SETUP = {
+    **{f"/etc/systemd/system/{u}.service.d/{n}": ["[Service]", "OOMScoreAdjust=-900"]
+       for u in ("ssh", "tailscaled", "docker", "containerd") for n in ("90-oom-protect.conf", "oom-protect.conf")},
+    "/etc/systemd/system/system.slice.d/90-oom-protect.conf": ["[Slice]", "ManagedOOMMemoryPressure=kill",
+                                                               "ManagedOOMMemoryPressureLimit=80%"],
+    "/etc/systemd/system/-.slice.d/90-oom-protect.conf": ["[Slice]", "ManagedOOMSwap=kill"],
+    "/etc/systemd/system/user-.slice.d/50-limits.conf": ["[Slice]", "MemoryHigh=20G", "MemoryMax=24G",
+                                                         "TasksMax=4096"],
+    "/etc/apt/apt.conf.d/52auto-reboot": ['Unattended-Upgrade::Automatic-Reboot "true";',
+                                          'Unattended-Upgrade::Automatic-Reboot-Time "04:00";'],
+    "/etc/apt/apt.conf.d/52-treehouse-updates": [
+        "// Managed for fleet maintenance: install distro -updates (bugfix/perf) alongside -security",
+        "Unattended-Upgrade::Allowed-Origins {", '"${distro_id}:${distro_codename}-updates";', "};"],
+    "/etc/ssh/sshd_config.d/50-keepalive.conf": ["ClientAliveInterval 20", "ClientAliveCountMax 6"],
+    "/etc/modprobe.d/rtw88-nolps.conf": ["options rtw88_core disable_lps_deep=y"],
+}
+
+
+def apply_hand_made_setup():
+    # each one only goes once treehouse's own copy is in place (the steps above run first)
+    keep = {p: w for p, w in HAND_MADE_SETUP.items()
+            if not (p.startswith("/etc/apt/") and not os.path.exists(APT_UPDATES_CONF))
+            and not (p.startswith("/etc/modprobe.d/") and not os.path.exists(WIFI_MODPROBE))}
+    gone = remove_hand_made(keep)
+    if any(p.startswith("/etc/systemd/") for p in gone):
+        subprocess.run(["systemctl", "daemon-reload"], capture_output=True)
+    return "hand setups: " + (f"replaced {len(gone)} file(s) treehouse now manages" if gone else "none left")
+
+
+CHECKS += [check_updates, check_t3_browser]
+
+
 # Heavy jobs can't take the machine or the agents down with them (bin/sharedbox-docker, -heavy, -agent-guard):
 # - `docker` (/usr/local/bin, ahead of /usr/bin): test/build containers wait for one of DOCKER_JOB_SLOTS (auto: one per
 #   6 GB of RAM) and get a memory ceiling (DOCKER_JOB_MEM, auto: a quarter of the RAM), so twenty parallel test
@@ -2160,7 +2302,8 @@ def cmd_apply(a):
              lambda: apply_earlyoom(install=a.install), apply_kvm, apply_kvm_rule, apply_mitigations, apply_kdump,
              apply_sata_lpm, apply_journald, apply_nic, apply_nofile, apply_agent_env, apply_agent_caches,
              apply_cpu_latency, apply_git, apply_docker_pasta, apply_fstrim_schedule, apply_ssh, apply_oom_keep,
-             apply_lru_ttl, apply_governor, apply_thp_defrag, apply_snap, apply_jobs, apply_policy_rc_d)
+             apply_lru_ttl, apply_governor, apply_thp_defrag, apply_snap, apply_jobs, apply_updates,
+             apply_wifi_power, apply_t3_browser, apply_hand_made_setup, apply_policy_rc_d)
     for step in steps:
         try:
             print(step())

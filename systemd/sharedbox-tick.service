@@ -4,3 +4,8 @@ Description=sharedbox tick: note what systemd-oomd stopped, end old boosts, wake
 [Service]
 Type=oneshot
 ExecStart=/usr/lib/sharedbox/sharedbox-janitor tick
+# housekeeping: never ahead of people's work for the CPU or the disk (it used up to ~4 s per run on a 2-core machine)
+Nice=10
+CPUWeight=20
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7

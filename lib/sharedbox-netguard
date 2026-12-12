@@ -70,7 +70,6 @@ REPEAT_RESTART_S = 15 * 60      # while still down, networkd/tailscaled are rest
 WIFI_FIX_EVERY_S = 30 * 60      # background repair of a dead Wi-Fi link while the cable carries the box
 WIFI_SETUP_WAIT_S = 90          # wifi-setup: how long the moved Wi-Fi gets to come back before it's rolled back
 HISTORY = 30                    # actions kept in the state file
-PKG_COMMS = {"dpkg", "apt", "apt-get", "aptitude", "unattended-upgr", "pacman", "apt.systemd.dai"}
 PKG_LOCKS = ("/var/lib/dpkg/lock-frontend", "/var/lib/dpkg/lock", "/var/lib/pacman/db.lck")
 
 
@@ -232,30 +231,7 @@ def tailscale_state():
 
 def pkg_busy(proc="/proc"):
     """An apt/dpkg/pacman run in progress (a reboot now could leave half-installed packages)."""
-    try:
-        pids = [p for p in os.listdir(proc) if p.isdigit()]
-    except OSError:
-        pids = []
-    for p in pids:
-        if read(os.path.join(proc, p, "comm")) in PKG_COMMS:
-            return True
-    inodes = set()
-    for lk in PKG_LOCKS:
-        try:
-            inodes.add(os.stat(lk).st_ino)
-        except OSError:
-            pass
-    for line in read(os.path.join(proc, "locks")).splitlines():
-        parts = line.split()
-        # "1: POSIX  ADVISORY  WRITE 1234 08:02:131090 0 EOF" (ino is the third field of maj:min:ino)
-        for f in parts:
-            if f.count(":") == 2:
-                try:
-                    if int(f.rsplit(":", 1)[1]) in inodes:
-                        return True
-                except ValueError:
-                    pass
-    return False
+    return sb.pkg_busy(proc, PKG_LOCKS) if sb else False
 
 
 def wifi_configured():

@@ -40,6 +40,7 @@ WEEKLY_STATE = os.path.join(sb.STATE_DIR, "weekly-clean.json")
 PASS_TIMEOUT = 900          # per user; a friend must not stall the whole run
 PASS_MAX_OUT = 4 << 20      # reply cap; root never buffers more than this from a friend
 REBOOT_WAIT_MAX = 2 * 3600  # a scheduled reboot waits at most this long for agents to finish their turn
+PKG_WAIT_MAX = 3600      # a package install still running when the agents' wait ends gets this much more
 
 
 def du(path):
@@ -715,10 +716,18 @@ def cmd_weekly(cfg, a):
 
 # ---------- scheduled reboot ----------
 
+REBOOT_REQUIRED = "/var/run/reboot-required"
+
+
 def cmd_reboot(cfg, a):
-    """The SCHEDULED_REBOOT_DAYS reboot. While a friend's agent is mid-turn (claude/codex/opencode using CPU) it
-    waits, up to REBOOT_WAIT_MAX, then reboots anyway with 5 minutes' warning. Reboots that security updates
-    need are unattended-upgrades' and never wait here."""
+    """The SCHEDULED_REBOOT_DAYS reboot, and (--if-required, every night) the restart an installed update needs.
+    While any account's agent (a friend's or the owner's) is mid-turn (claude/codex/opencode using CPU) it waits, up
+    to REBOOT_WAIT_MAX, then reboots anyway with 5 minutes' warning; it also waits for a package install to finish
+    (up to PKG_WAIT_MAX more). unattended-upgrades' own reboot is off (sharedbox-tune apply_updates):
+    it restarted at once, mid-turn or not."""
+    if getattr(a, "if_required", False) and not os.path.exists(REBOOT_REQUIRED):
+        print("no update needs a restart")
+        return
     if cfg.get("HACKATHON") == "1":
         print("hackathon mode is on: skipping the scheduled reboot")
         return
@@ -727,12 +736,24 @@ def cmd_reboot(cfg, a):
         return
     start = time.time()
     deadline = start + REBOOT_WAIT_MAX
-    uids = {rec["uid"]: n for n, rec in sb.friend_users().items()}
-    told = False
+    uids = {uid: n for n, (uid, _rec) in sb.limited_accounts(cfg).items()}  # every account, the owner's too
+    told = pkg_told = False
     while True:
         busy = sb.busy_agents(set(uids), seconds=5) if uids else {}
-        if not busy or time.time() >= deadline:
+        pkg = sb.pkg_busy()
+        now = time.time()
+        # agents get up to REBOOT_WAIT_MAX; a package install is never cut (it'd leave the system half-upgraded),
+        # within one more hour
+        if not (busy and now < deadline) and not (pkg and now < deadline + PKG_WAIT_MAX):
             break
+        if pkg and not busy:
+            if not pkg_told:
+                print("waiting for a package install to finish", flush=True)
+                pkg_told = True
+            if a.dry_run:
+                break
+            time.sleep(30)
+            continue
         users = sorted({uids.get(u, "?") for u, _ in busy.values()})
         if not told:
             sb.log_event("reboot_postponed", None, users=users, until=int(deadline))
@@ -746,7 +767,8 @@ def cmd_reboot(cfg, a):
             break
         time.sleep(60)
     sched = sb.reboot_schedule_text(cfg)
-    msg = (f"{sb.brand(cfg)}: scheduled reboot in 5 minutes" + (f"; it reboots {sched}" if sched else "")
+    what = "restart for updates" if getattr(a, "if_required", False) else "scheduled reboot"
+    msg = (f"{sb.brand(cfg)}: {what} in 5 minutes" + (f"; it reboots {sched}" if sched else "")
            + ". Your servers (box serve) and T3 Code come back by themselves.")
     cmd = ["/sbin/shutdown", "-r", "+5", msg]
     if a.dry_run:
@@ -754,7 +776,8 @@ def cmd_reboot(cfg, a):
         return
     sb.write_json(sb.REBOOT_STATE, {"state": "rebooting", "since": int(start), "ts": int(time.time()),
                                     "waited": int(time.time() - start)}, mode=0o644)
-    sb.log_event("reboot_scheduled", None, waited_min=int((time.time() - start) // 60))
+    sb.log_event("reboot_scheduled", None, waited_min=int((time.time() - start) // 60),
+                 why="updates" if getattr(a, "if_required", False) else "schedule")
     sys.exit(subprocess.run(cmd).returncode)
 
 
@@ -771,7 +794,9 @@ def main():
         x = s.add_parser(n); x.add_argument("--dry-run", action="store_true"); x.set_defaults(fn=cmd_tick)
     x = s.add_parser("weekly"); x.add_argument("--dry-run", action="store_true"); x.add_argument("--force", action="store_true")
     x.add_argument("--user"); x.set_defaults(fn=cmd_weekly)
-    x = s.add_parser("reboot"); x.add_argument("--dry-run", action="store_true"); x.set_defaults(fn=cmd_reboot)
+    x = s.add_parser("reboot"); x.add_argument("--dry-run", action="store_true")
+    x.add_argument("--if-required", action="store_true", help="only if an installed update needs a restart")
+    x.set_defaults(fn=cmd_reboot)
     # T3 over https (t3_https_pass): run at each install/update, when an account is created, and before a pairing link
     s.add_parser("t3-https").set_defaults(fn=lambda cfg, a: t3_https_pass(cfg, sb.friend_users()))
     a = p.parse_args()
