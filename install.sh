@@ -151,6 +151,8 @@ for f in box sharedbox-admin sharedbox-janitor sharedbox-web sharedbox-tools sha
          sharedbox-gate sharedbox-tune sharedbox-netguard; do
     do_ install -m 755 "$SRC/lib/$f" "$LIB/$f"
 done
+# shell helpers (bin/: not Python, so they stay out of lib/'s lint and compile checks)
+for f in sharedbox-docker sharedbox-heavy sharedbox-agent-guard; do do_ install -m 755 "$SRC/bin/$f" "$LIB/$f"; done
 do_ install -m 644 "$SRC/share/AGENTS.md" "$SHARE/AGENTS.md"
 do_ install -m 644 "$SRC/share/HELP.md" "$SHARE/HELP.md"
 do_ install -m 755 "$SRC/share/cloudflare-setup.sh" "$SHARE/cloudflare-setup.sh"

@@ -69,9 +69,13 @@ repo, `~/.claude`, `~/.codex`, `~/.t3`. A cache whose tool is running right now 
 - `box running [--json]`: everything running for this user, biggest first: containers (grouped by compose project,
   so a Supabase stack is one line), databases, `box serve` servers, agent sessions, terminals, with RAM, age and
   average CPU. The user's page {portal} shows the same list with Stop buttons.
-- Databases and containers stay up until someone stops them (nothing stops them when idle). If one that nothing
-  uses has been up for days, tell the user in a line; don't stop it yourself. Stopped containers stay stopped across
-  reboots until started again (`docker start NAME`, `supabase start`, `docker compose up -d`).
+- Database stacks nobody used for {db_idle} stop by themselves, data kept (`box help docker`); other containers stay
+  up until someone stops them. If one that nothing uses has been up for days, tell the user in a line; don't stop it
+  yourself. Stopped containers stay stopped across reboots until started again (`docker start NAME`, `supabase
+  start`, `docker compose up -d`).
+- Heavy work: run builds, test suites and data jobs as `heavy -- CMD` (e.g. `heavy -- npm test`). It runs in its own
+  group: if memory runs out, that job stops, not your agent session, and your quick commands stay fast meanwhile.
+  Output and exit code are unchanged.
 
 @@ git
 Faster clones and CI. Measured on this machine (ruff, a medium repo): full clone 17 s / 245 MB, blobless 9 s / 68 MB,
@@ -345,6 +349,11 @@ Docker runs rootless here: your own Docker daemon, under your account and your l
   the stack and no agent working on their project; the data stays. Need it again: `docker start NAME`,
   `supabase start` or `docker compose start`. If the user wants one always on, add its container or stack name
   on its own line to `~/.config/treehouse/keep-running`.
+- Test and build containers (`docker run` in the foreground, or `-d --rm`) take turns: at most {docker_jobs} run at
+  once on the machine, everyone's counted, each with at most {docker_job_mem} of RAM; the next one waits (the
+  command says so) and starts by itself. Databases and servers (`-d` without `--rm`, or `--restart`) are never limited.
+  A check of a few minutes may jump the queue: `TREEHOUSE_DOCKER_EXPRESS=1 docker run ...`. Don't work around the
+  limit; split the work or ask the user.
 - Containers that should outlive your session: `--restart unless-stopped` (the user service starts after reboots).
 - `docker compose` works the same way.
 
