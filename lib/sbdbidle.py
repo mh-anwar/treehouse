@@ -17,13 +17,17 @@ A stopped database keeps all its data (`docker stop`, never rm); `docker start N
 Keep one running anyway: put its container or stack name on a line in ~/.config/treehouse/keep-running.
 
 Root runs it from the janitor tick. It never starts a Docker daemon: rootless daemons are only asked when their
-socket exists, the system daemon only when docker.service is already running (its socket would start it).
+socket exists, the system daemon only when docker.service is already running (its socket would start it). On the
+system Docker it only touches stacks whose compose/Supabase folder is in a treehouse account's home, judged by that
+account's agents and keep list: other containers there (a home server's own apps, a plain `docker run`) are never
+stopped.
 """
 
 import json
 import os
 import re
 import socket
+import stat
 import struct
 import subprocess
 import time
@@ -244,12 +248,51 @@ def _ts(s):
         return 0.0
 
 
-def keep_list(home):
+def keep_list(home, uid=None):
+    """Names on ~/.config/treehouse/keep-running. Root reads it, so: a regular file owned by the account (uid), never
+    through a symlink, never a FIFO or device that would hang the tick, at most 64 KB."""
+    path = os.path.join(home, KEEP_FILE)
     try:
-        with open(os.path.join(home, KEEP_FILE)) as f:
-            return {ln.strip() for ln in f if ln.strip() and not ln.startswith("#")}
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
         return set()
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or (uid is not None and st.st_uid != uid) or st.st_size > 65536:
+            return set()
+        data = os.read(fd, 65536).decode("utf-8", "replace")
+    except OSError:
+        return set()
+    finally:
+        os.close(fd)
+    return {ln.strip() for ln in data.splitlines() if ln.strip() and not ln.startswith("#")}
+
+
+def own_socket(path, uid):
+    """An account's rootless Docker socket, only if it really is that: a socket (not a symlink to another daemon's)
+    owned by the account."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISSOCK(st.st_mode) and st.st_uid == uid
+
+
+def stack_owner(members, accts):
+    """The account whose home holds the stack's compose/Supabase folder, or None. On the system Docker only these
+    stacks are treehouse's to stop: anything else there (a home server's own apps, a plain `docker run`) is left
+    alone, since nothing says who started it."""
+    for m in members:
+        for lab in WORKDIR_LABELS:
+            wd = (m.get("labels") or {}).get(lab) or ""
+            if not wd.startswith("/"):
+                continue
+            wd = os.path.realpath(wd)
+            for pw in accts.values():
+                home = os.path.realpath(pw.pw_dir)
+                if home not in ("/", "") and (wd == home or wd.startswith(home + "/")):
+                    return pw
+    return None
 
 
 # ---------- the decision (pure: tested in tests/test_db_idle.py) ----------
@@ -301,26 +344,27 @@ def run(cfg, users, now=None, dry=False):
     now = now or time.time()
     since = now - hours * 3600
     accts = accounts(cfg, users)
-    daemons = []  # (account or "" for the system daemon, socket, uids whose agents count, homes for keep lists)
+    daemons = []  # (account or "" for the system daemon, socket, the account's passwd entry or None)
     for name, pw in accts.items():
         sock = f"/run/user/{pw.pw_uid}/docker.sock"
-        if os.path.exists(sock):
-            daemons.append((name, sock, {pw.pw_uid}, [pw.pw_dir]))
+        if own_socket(sock, pw.pw_uid):
+            daemons.append((name, sock, pw))
     if os.path.exists("/var/run/docker.sock") and system_docker_running():
-        daemons.append(("", "/var/run/docker.sock", {pw.pw_uid for pw in accts.values()},
-                        [pw.pw_dir for pw in accts.values()]))
+        daemons.append(("", "/var/run/docker.sock", None))
     state = sb.read_json(STATE, {}) or {}
     seen, actions = {}, []
-    for acct, sock, uids, homes in daemons:
+    for acct, sock, pw0 in daemons:
         found = stacks(exe, sock)
         if not found:
             continue
-        keep = set().union(*(keep_list(h) for h in homes))
-        owners = [pw for pw in accts.values() if pw.pw_uid in uids]
         for stack, members in sorted(found.items()):
+            pw = pw0 or stack_owner(members, accts)
+            if pw is None:
+                continue
+            uids, keep = {pw.pw_uid}, keep_list(pw.pw_dir, pw.pw_uid)
             key = f"{acct or 'system'}/{stack}"
             keys = stack_keys(stack, members)
-            agent_at = max((last_agent_write(pw.pw_dir, keys, since) for pw in owners), default=0.0)
+            agent_at = last_agent_write(pw.pw_dir, keys, since)
             rec, stop = decide(state.get(key) or {}, stack, members, outside_clients(members), agent_at, now,
                                hours, keep)
             seen[key] = rec
@@ -334,7 +378,7 @@ def run(cfg, users, now=None, dry=False):
             idle_h = round((now - rec["used"]) / 3600, 1)
             if rc == 0:
                 seen.pop(key, None)
-                sb.log_event("db_idle_stopped", acct or "system", stack=stack, idle_h=idle_h,
+                sb.log_event("db_idle_stopped", pw.pw_name, stack=stack, idle_h=idle_h,
                              containers=len(members))
                 actions.append((acct, stack, f"stopped after {idle_h:g} h unused"))
             else:

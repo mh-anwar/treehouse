@@ -99,5 +99,83 @@ class Clients(unittest.TestCase):
         self.assertIsNone(d.outside_clients(host))                # shares the machine's network: can't tell
 
 
+class Scope(unittest.TestCase):
+    """Root only stops what a treehouse account started, and never trusts paths the account controls."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        import pwd
+        me = pwd.getpwuid(os.getuid())
+        self.home = os.path.join(self.d, "home", "amy")
+        os.makedirs(os.path.join(self.home, ".config", "treehouse"))
+        self.pw = pwd.struct_passwd(("amy", "x", me.pw_uid, me.pw_gid, "", self.home, "/bin/bash"))
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def test_system_docker_only_stops_stacks_from_an_account_home(self):
+        accts = {"amy": self.pw}
+        mine = [member(labels={"com.docker.compose.project.working_dir": os.path.join(self.home, "app")})]
+        homeserver = [member(labels={"com.docker.compose.project.working_dir": "/opt/immich"})]
+        plain = [member()]
+        self.assertEqual(d.stack_owner(mine, accts), self.pw)
+        self.assertIsNone(d.stack_owner(homeserver, accts))
+        self.assertIsNone(d.stack_owner(plain, accts))
+        trick = [member(labels={"com.docker.compose.project.working_dir": self.home + "x/app"})]
+        self.assertIsNone(d.stack_owner(trick, accts))           # /home/amyx is not under /home/amy
+
+        found = {"app": mine, "immich": homeserver, "pg": plain}
+        stopped = []
+        old = time.time() - 10 * H
+        with mock.patch.object(d, "docker_bin", lambda: "/usr/bin/docker"), \
+                mock.patch.object(d, "accounts", lambda cfg, users: accts), \
+                mock.patch.object(d, "own_socket", lambda p, uid: False), \
+                mock.patch.object(d.os.path, "exists", lambda p: p == "/var/run/docker.sock"), \
+                mock.patch.object(d, "system_docker_running", lambda: True), \
+                mock.patch.object(d, "stacks", lambda exe, sock: found), \
+                mock.patch.object(d, "outside_clients", lambda m: 0), \
+                mock.patch.object(d, "last_agent_write", lambda *a: 0.0), \
+                mock.patch.object(d, "busy_here", lambda *a: False), \
+                mock.patch.object(d.sb, "read_json", lambda *a: {f"system/{k}": {"used": old} for k in found}), \
+                mock.patch.object(d, "_docker", lambda exe, sock, args, timeout=60: stopped.append(args) or (0, "", "")), \
+                mock.patch.object(d.sb, "write_json", lambda *a, **k: None), \
+                mock.patch.object(d.sb, "log_event", lambda *a, **k: None):
+            acts = d.run({"DB_IDLE_STOP_HOURS": "2"}, [])
+        self.assertEqual([a[1] for a in acts], ["app"])
+        self.assertEqual(len(stopped), 1)
+
+    def test_socket_must_be_the_accounts_own(self):
+        import socket as so
+        sock = os.path.join(self.d, "docker.sock")
+        s = so.socket(so.AF_UNIX)
+        s.bind(sock)
+        self.addCleanup(s.close)
+        self.assertTrue(d.own_socket(sock, os.getuid()))
+        self.assertFalse(d.own_socket(sock, os.getuid() + 1))    # someone else's
+        link = os.path.join(self.d, "link.sock")
+        os.symlink(sock, link)
+        self.assertFalse(d.own_socket(link, os.getuid()))        # a symlink to another daemon's socket
+        self.assertFalse(d.own_socket(os.path.join(self.d, "none"), os.getuid()))
+
+    def test_keep_file_is_read_safely(self):
+        keep = os.path.join(self.home, d.KEEP_FILE)
+        with open(keep, "w") as f:
+            f.write("# mine\npg\n\nmongo\n")
+        self.assertEqual(d.keep_list(self.home, os.getuid()), {"pg", "mongo"})
+        self.assertEqual(d.keep_list(self.home, os.getuid() + 1), set())   # not the account's own file
+        os.unlink(keep)
+        os.mkfifo(keep)                                                   # would hang a plain open()
+        self.assertEqual(d.keep_list(self.home, os.getuid()), set())
+        os.unlink(keep)
+        other = os.path.join(self.d, "other")
+        with open(other, "w") as f:
+            f.write("pg\n")
+        os.symlink(other, keep)
+        self.assertEqual(d.keep_list(self.home, os.getuid()), set())
+        os.unlink(keep)
+        self.assertEqual(d.keep_list(self.home, os.getuid()), set())
+
+
 if __name__ == "__main__":
     unittest.main()

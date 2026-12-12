@@ -164,6 +164,17 @@ class Docker(unittest.TestCase):
                  "garbage"]
         self.assertEqual(sbweekly.stale_containers(lines, now), ["aaa"])
 
+    def test_only_long_stopped_non_databases_go(self):
+        now = time.time()
+        old, new = "2026-01-01T00:00:00.1Z", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 86400))
+        info = [{"Id": "a", "Name": "/x", "Config": {"Image": "node:20"}, "State": {"FinishedAt": old}},
+                {"Id": "b", "Name": "/pg", "Config": {"Image": "postgres:16"}, "State": {"FinishedAt": old}},
+                {"Id": "c", "Name": "/y", "Config": {"Image": "node:20"}, "State": {"FinishedAt": new}},
+                {"Id": "d", "Name": "/z", "Config": {"Image": "alpine"}, "Created": old,
+                 "State": {"FinishedAt": "0001-01-01T00:00:00Z"}}]
+        # a database keeps its data in its container without a volume; c was made long ago but ran yesterday
+        self.assertEqual(sbweekly.long_stopped(info, now), ["a", "d"])
+
     def test_missing_socket_never_starts_a_daemon(self):
         with mock.patch.object(sbweekly, "_docker") as run:
             self.assertEqual(sbweekly.docker_pass("/nonexistent/docker.sock", False, "x"), [])

@@ -1849,8 +1849,16 @@ def friend_remove(cfg, name, archive=False, by="root"):
         dest = os.path.join(sb.STATE_DIR, "archive")
         os.makedirs(dest, mode=0o700, exist_ok=True)
         out = os.path.join(dest, f"{name}-{time.strftime('%Y%m%d-%H%M%S')}.tar.gz")
-        run(["tar", "--one-file-system", "-czf", out, "-C", os.path.dirname(pw.pw_dir),
-             os.path.basename(pw.pw_dir)], check=False)
+        t = run(["tar", "--one-file-system", "-czf", out, "-C", os.path.dirname(pw.pw_dir),
+                 os.path.basename(pw.pw_dir)], check=False, capture_output=True, text=True)
+        if t.returncode > 1:  # 1 = a file changed while it was read: the copy is still made; 2 = it failed
+            try:
+                os.unlink(out)
+            except OSError:
+                pass
+            run(["gpasswd", "-a", name, cfg["SSH_GROUP"]], check=False, stdout=subprocess.DEVNULL)
+            raise FriendError(f"The copy of {name}'s files could not be made ({t.stderr.strip()[-200:]}), so "
+                              f"{name} was not removed. Their sessions were stopped; nothing was deleted.")
     run(["crontab", "-r", "-u", name], check=False, stderr=subprocess.DEVNULL)
     kill_stragglers(name)
     r = run(["userdel", "-r", name], check=False, capture_output=True, text=True)
