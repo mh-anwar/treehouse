@@ -227,6 +227,9 @@ DEFAULTS = {
     # a T3 Code with no client connected and no agent work for this many hours goes to sleep (its socket stays, so
     # the next visit wakes it in a few seconds). Never during hackathon mode or while anything runs. 0 = never.
     "T3_IDLE_STOP_HOURS": "3",
+    # database containers nobody used for this long (no outside connection, no agent working on their project)
+    # are stopped (lib/sbdbidle.py); 0 = never
+    "DB_IDLE_STOP_HOURS": "2",
     # a T3 on an older version than the box's restarts once nothing has run in it for this many minutes
     "T3_RESTART_QUIET_MIN": "20",
     # the owner's T3 under `box t3`: sb-t3.socket holds the public port (OWNER_T3_PORT, else 3773) and T3 itself

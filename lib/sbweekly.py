@@ -190,20 +190,40 @@ def docker_bin():
 
 def docker_commands(sock):
     """The only Docker commands the weekly pass ever runs, against the daemon at `sock`: build cache unused for
-    7 days, stopped containers created over 30 days ago (named volumes stay, so a `supabase start` or
-    `compose up` recreates them with their data), unused images over 30 days old (any tag: they re-download
+    7 days, unused images over 30 days old (any tag: they re-download
     or rebuild; an image a container still uses is never removed), and dangling images. Never volumes, never
     running containers, no `system prune`. Without the image rule, old tagged images piled up for good.
     Tested in tests/test_weekly_clean.py."""
     base = ["-H", f"unix://{sock}"]
     return [
         (base + ["builder", "prune", "--force", "--filter", f"until={BUILD_CACHE_AGE}"], "Docker build cache"),
-        (base + ["container", "prune", "--force", "--filter", f"until={STALE_AGE}"],
-         "Docker containers stopped and over 30 days old"),
         (base + ["image", "prune", "--all", "--force", "--filter", f"until={STALE_AGE}"],
          "Docker images unused and over 30 days old"),
         (base + ["image", "prune", "--force"], "Docker dangling images"),
     ]
+
+
+def stale_containers(lines, now=None):
+    """IDs of stopped containers created over 30 days ago that hold no volume, from `docker ps -a` lines
+    "ID<TAB>CreatedAt<TAB>Mounts". One with a volume is kept: it's usually a database that treehouse stopped for
+    being idle (sbdbidle.py) or someone stopped, and removing it would cut it off from its data (an anonymous
+    volume can't be found again; even a named one needs the original command). `docker container prune` can't
+    tell them apart, so the weekly pass removes containers one by one instead."""
+    import datetime
+    now = now or time.time()
+    limit = int(STALE_AGE.rstrip("h")) * 3600
+    out = []
+    for ln in lines:
+        parts = ln.split("\t")
+        if len(parts) < 3 or parts[2].strip():
+            continue
+        try:
+            created = datetime.datetime.strptime(" ".join(parts[1].split()[:3]), "%Y-%m-%d %H:%M:%S %z").timestamp()
+        except ValueError:
+            continue
+        if now - created > limit:
+            out.append(parts[0].strip())
+    return out
 
 
 def _sock_ok(sock):
@@ -249,11 +269,25 @@ def docker_pass(sock, dry, label):
     if rc != 0:
         return []  # daemon not answering: leave it alone
     rows = []
+    rc, out, _ = _docker(exe, ["-H", f"unix://{sock}", "ps", "-a", "--filter", "status=exited", "--filter",
+                               "status=created", "--filter", "status=dead", "--format",
+                               "{{.ID}}\t{{.CreatedAt}}\t{{.Mounts}}"], 120)
+    stale = stale_containers(out.splitlines()) if rc == 0 else []
     if dry:
         build, dangling = _docker_estimate(exe, sock)
-        for (args, reason), n in zip(docker_commands(sock), (build, 0, 0, dangling)):
+        for (args, reason), n in zip(docker_commands(sock), (build, 0, dangling)):
             rows.append({"path": f"{label}: docker {' '.join(args[2:])}", "bytes": n, "reason": reason, "est": 1})
+        if stale:
+            rows.append({"path": f"{label}: docker rm ({len(stale)} containers)", "bytes": 0, "est": 1,
+                         "reason": "Docker containers stopped, over 30 days old, holding no data"})
         return rows
+    if stale:
+        rc, out, err = _docker(exe, ["-H", f"unix://{sock}", "container", "rm", *stale])
+        row = {"path": f"{label}: docker rm ({len(stale)} containers)", "bytes": 0,
+               "reason": "Docker containers stopped, over 30 days old, holding no data"}
+        if rc != 0:
+            row["error"] = (err or out).strip()[-200:]
+        rows.append(row)
     for args, reason in docker_commands(sock):
         rc, out, err = _docker(exe, args)
         m = TOTAL_RE.search(out)

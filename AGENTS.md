@@ -57,7 +57,9 @@ are in CONTRIBUTING.md.
   those accounts: restarts T3 onto the box's version (T3_CHANNEL, stable by default; /etc/t3code/policy.json makes
   T3 refuse nightlies) once nothing has run in it for T3_RESTART_QUIET_MIN, puts it to sleep after
   T3_IDLE_STOP_HOURS with no client and no work (never in hackathon mode or with scheduled tasks on; the socket
-  wakes it), and starts it for scheduled tasks. It also ends expired `box boost`s and refreshes agent rules.
+  wakes it), and starts it for scheduled tasks. It also ends expired `box boost`s and refreshes agent rules,
+  and stops database stacks nobody used for DB_IDLE_STOP_HOURS (lib/sbdbidle.py: no outside connection, no agent
+  writing in that project, no agent mid-turn there; containers and data are kept, `docker start` brings them back).
 - Owner rule: nothing may make agents slower. Equal limits for everyone (owner included), no CPU caps, no naps of
   anything in use (T3's idle sleep only fires with no client and no work), no build throttling; unpushed work is
   never archived or deleted.
@@ -81,8 +83,8 @@ Every treehouse box should feel fast even when everyone is busy, and what one bo
   `TUNE_CPU_MITIGATIONS=off` trades CPU side-channel protection between accounts for ~5-15% on older Intel CPUs.
   Default is on (protections kept); install.sh and `box tune` offer the option, and it applies at the next restart.
 - Machine-specific findings (desktop services, swap size, CPU power mode) are "owner" checks: suggestions only.
-- Nothing turns off things people may use to save resources (no Docker naps). The one idle timer is T3's sleep
-  above: it never fires while anything runs, and the next visit wakes T3 in a few seconds.
+- Nothing turns off things people may use to save resources. The two idle timers are T3's sleep and the
+  database idle stop above: neither fires while anything uses it, and both keep everything needed to come back.
 
 ## Words (docs/glossary.md)
 - One word per thing, everywhere people read: machine (never "box" in prose), server, group server, database or
