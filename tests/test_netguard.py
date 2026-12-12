@@ -305,6 +305,17 @@ class TuneChecks(unittest.TestCase):
         self.assertIn("Wi-Fi config: any USB dongle", lines)
         self.assertIn("route metric 600", lines)
 
+    def test_wake_on_lan_findings(self):
+        s = self.status()
+        s["state"] = {"wol": {"eno1": "failed"}, "peers": {"b": {"mac": "aa:bb:cc:dd:ee:ff"}, "c": {}}}
+        res = self.by_name(tune.check_netguard(s))
+        self.assertFalse(res["Wake-on-LAN on the network port"]["ok"])
+        self.assertIn("can wake b", res["machines wake each other"]["now"])
+        s["state"]["wol"] = {"eno1": "on"}
+        self.assertTrue(self.by_name(tune.check_netguard(s))["Wake-on-LAN on the network port"]["ok"])
+        s["wake"] = False
+        self.assertNotIn("machines wake each other", self.by_name(tune.check_netguard(s)))
+
     def test_pinned_wifi_and_failed_setup(self):
         st = {"wifi_setup": {"ok": False, "why": "the Wi-Fi didn't come back"}}
         r = self.by_name(tune.check_netguard(self.status(wifi="netplan", pinned=["wlxe84e"], state=st)))
@@ -381,6 +392,103 @@ class Shipped(unittest.TestCase):
         conf = self.read("etc", "sharedbox.conf")
         for k in ng.DEFAULTS:
             self.assertIn(f"#{k}={ng.DEFAULTS[k]}", conf)
+
+
+class PeerWake(unittest.TestCase):
+    """Machines wake each other: learn a peer's LAN MAC while it's online, send magic packets once it's gone."""
+    CFG = {"wake": True, "wake_after": 180.0}
+    NETS = [("eno1", __import__("ipaddress").ip_network("10.0.0.0/24"), "10.0.0.255")]
+
+    def setUp(self):
+        self.sent = []
+        self.orig = ng.learn_peer
+        ng.learn_peer = lambda addrs, subnets: ("10.0.0.5", "aa:bb:cc:dd:ee:ff", "eno1", "10.0.0.255") \
+            if any(a.startswith("10.0.0.") for a in addrs) else None
+
+    def tearDown(self):
+        ng.learn_peer = self.orig
+
+    def tick(self, st, now, online, addrs=("10.0.0.5",)):
+        peers = {"other": {"online": online, "addrs": list(addrs)}}
+        return ng.wake_pass(st, self.CFG, now, peers=peers, subnets=self.NETS,
+                            send=lambda *a: self.sent.append((now,) + a))
+
+    def test_learns_then_wakes_on_a_schedule(self):
+        st = {}
+        self.tick(st, 0, True)
+        self.assertEqual(st["peers"]["other"]["mac"], "aa:bb:cc:dd:ee:ff")
+        self.tick(st, 60, False)                 # just went away: wait
+        self.tick(st, 200, False)                # 140 s offline: still waiting
+        self.assertEqual(self.sent, [])
+        out = self.tick(st, 260, False)          # 200 s: first packet
+        self.assertEqual(self.sent, [(260, "aa:bb:cc:dd:ee:ff", "eno1", "10.0.0.255")])
+        self.assertIn("Wake-on-LAN", out[0][1])
+        self.tick(st, 320, False)                # within 5 min: no repeat
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.tick(st, 560, False), [])   # repeats quietly
+        self.assertEqual(len(self.sent), 2)
+        out = self.tick(st, 600, True)
+        self.assertIn("back online", out[0][1])
+        self.assertNotIn("offline_since", st["peers"]["other"])
+
+    def test_never_wakes_what_it_never_saw_on_the_lan(self):
+        st = {}
+        self.tick(st, 0, True, addrs=("203.0.113.9",))    # online, but not on our LAN
+        self.tick(st, 1000, False)
+        self.assertEqual(self.sent, [])
+        self.tick(st, 0, False)                            # unknown, offline from the start
+        self.assertEqual(self.sent, [])
+
+    def test_quiet_while_own_network_is_down_or_off(self):
+        st = {}
+        self.tick(st, 0, True)
+        st["down_since"] = 100
+        self.tick(st, 1000, False)
+        self.assertEqual(self.sent, [])
+        st["down_since"] = None
+        self.CFG = dict(self.CFG, wake=False)
+        self.tick(st, 2000, False)
+        self.assertEqual(self.sent, [])
+
+    def test_magic_packet(self):
+        pkt = ng.magic_packet("AA:BB:CC:DD:EE:FF")
+        self.assertEqual(len(pkt), 102)
+        self.assertEqual(pkt[:6], b"\xff" * 6)
+        self.assertEqual(pkt[6:12], bytes.fromhex("aabbccddeeff"))
+        with self.assertRaises(ValueError):
+            ng.magic_packet("aa:bb")
+
+    def test_neighbour_lookup(self):
+        orig = ng.run
+        table = {"10.0.0.5": "10.0.0.5 dev eno1 lladdr AA:BB:CC:DD:EE:FF REACHABLE",
+                 "2001:db8::5": "2001:db8::5 dev eno1 lladdr 11:22:33:44:55:66 STALE",
+                 "10.0.0.6": "10.0.0.6 dev eno1 FAILED"}
+        ng.run = lambda cmd, timeout=30: (0, table.get(cmd[4], "")) if cmd[:2] == ["ip", "neigh"] else (0, "")
+        try:
+            self.assertEqual(ng.neigh_mac("10.0.0.5", "eno1"), "aa:bb:cc:dd:ee:ff")
+            self.assertIsNone(ng.neigh_mac("10.0.0.6", "eno1"))
+            import ipaddress
+            nets = [("eno1", ipaddress.ip_network("10.0.0.0/24"), "10.0.0.255"),
+                    ("eno1", ipaddress.ip_network("2001:db8::/64"), "10.0.0.255")]
+            self.assertEqual(self.orig(["[2001:db8::5]"], nets), ("2001:db8::5", "11:22:33:44:55:66", "eno1",
+                                                                 "10.0.0.255"))
+            self.assertIsNone(self.orig(["192.0.2.1"], nets))
+        finally:
+            ng.run = orig
+
+    def test_only_treehouse_machines_count(self):
+        import json as _json
+        status = {"Peer": {"a": {"TailscaleIPs": ["100.64.0.2"], "Online": False, "CurAddr": "",
+                                 "Addrs": ["10.0.0.5:41641"]},
+                           "b": {"TailscaleIPs": ["100.64.0.9"], "Online": False, "Addrs": ["10.0.0.7:41641"]}}}
+        orig_run, orig_which = ng.run, ng.shutil.which
+        ng.run = lambda cmd, timeout=30: (0, _json.dumps(status))
+        ng.shutil.which = lambda x: "/usr/bin/" + x
+        try:
+            peers = ng.fleet_peers({"me": "100.64.0.1", "other": "100.64.0.2"})
+        finally:
+            ng.run, ng.shutil.which = orig_run, orig_which
+        self.assertEqual(peers, {"other": {"online": False, "addrs": ["10.0.0.5"]}})
 
 
 if __name__ == "__main__":
