@@ -380,6 +380,13 @@ def cmd_tick(cfg, a):
         except Exception as e:  # noqa: BLE001 - the rest of the tick must still run
             print(f"t3: {e!r}", file=sys.stderr)
     if not a.dry_run:
+        try:
+            import sbdbidle
+            for acct, stack, what in sbdbidle.run(cfg, users):
+                print(f"{acct or 'system Docker'}: database {stack}: {what}")
+        except Exception as e:  # noqa: BLE001 - the rest of the tick must still run
+            print(f"db idle: {e!r}", file=sys.stderr)
+    if not a.dry_run:
         refresh_presence(cfg, users)
         refresh_rules(cfg, users, state)
         sb.write_json(TICK_STATE, state, mode=0o600)

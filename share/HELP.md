@@ -340,7 +340,11 @@ Docker runs rootless here: your own Docker daemon, under your account and your l
   the user asks or you're over budget. Never `docker system prune` (it deletes stopped databases' containers) and never
   anything with `--volumes` (it deletes their data). The weekly cleanup already clears old build cache and untagged
   images (`box help clean`).
-- Never stop a database yourself because a task seems done; the user decides that.
+- Never stop a database yourself because a task seems done; the user decides that. Treehouse stops database
+  containers (and their whole Supabase or compose stack) after {db_idle} with nothing connected from outside
+  the stack and no agent working on their project; the data stays. Need it again: `docker start NAME`,
+  `supabase start` or `docker compose start`. If the user wants one always on, add its container or stack name
+  on its own line to `~/.config/treehouse/keep-running`.
 - Containers that should outlive your session: `--restart unless-stopped` (the user service starts after reboots).
 - `docker compose` works the same way.
 
