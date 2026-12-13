@@ -55,7 +55,7 @@ RAW_DIR = "raw"
 RAW_PRESET = 1            # xz -1: ~3.7x on real transcripts (gzip: ~2.4x; repeated base64 screenshots sit further
                           # apart than gzip's 32 KB window), ~15 MB/s on one core
 SCHEMA_VERSION = 2
-PARSER_VERSION = 2        # bump when parsing changes: every file is parsed again once
+PARSER_VERSION = 3        # bump when parsing changes: every file is parsed again once
 TOOL_IN_MAX = 2000
 TOOL_OUT_MAX = 500
 TOOL_FULL_MAX = 256 * 1024  # full tool input/output kept (compressed) up to this many characters
@@ -395,6 +395,7 @@ def parse_codex(path):
     calls = {}
     seq = 0
     reasoned = False      # saw readable reasoning in response_items (the record of truth)
+    meta_seen = False
     ev_reasoning = []     # reasoning seen only in event_msgs: used when the response_items had none
     with open(path, errors="replace") as f:
         for line in f:
@@ -411,8 +412,16 @@ def parse_codex(path):
             if ty in ("session_meta", "turn_context"):
                 s["cwd"] = s["cwd"] or p.get("cwd")
                 s["model"] = p.get("model") or s["model"]
-                if ty == "session_meta" and p.get("id"):
+                # Only the first session_meta names this file's session: a helper agent's file (Codex
+                # subagent) goes on with a copy of its parent's history, parent's session_meta included.
+                if ty == "session_meta" and p.get("id") and not meta_seen:
+                    meta_seen = True
                     s["session"] = p["id"]
+                    src = p.get("source")
+                    spawn = ((src.get("subagent") or {}).get("thread_spawn") or {}) \
+                        if isinstance(src, dict) and isinstance(src.get("subagent"), dict) else {}
+                    if spawn.get("parent_thread_id"):
+                        s["parent"] = spawn["parent_thread_id"]
             if ty == "compacted" or pt == "context_compacted":
                 s["compactions"] += 1
             if pt == "turn_aborted":

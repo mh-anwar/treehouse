@@ -254,6 +254,23 @@ class FullHistoryTest(unittest.TestCase):
         self.assertEqual([m["role"] for m in s["messages"]], ["user", "thinking", "thinking", "assistant"])
         self.assertEqual(s["messages"][1]["text"], "Old style thought")
 
+    def test_codex_subagent_keeps_its_own_id(self):
+        # A Codex helper agent's file starts with its own session_meta, then a copy of its parent's history
+        # (parent's session_meta included). It must stay its own session, linked to the parent.
+        spawn = {"subagent": {"thread_spawn": {"parent_thread_id": "cx1", "depth": 1}}}
+        lines = [{"type": "session_meta", "timestamp": "2026-11-21T11:01:00.000Z",
+                  "payload": {"id": "cxsub", "cwd": "/home/x/p2", "source": spawn}}] + codex_lines()
+        sub = os.path.join(os.path.dirname(self.cx), "rollout-cxsub.jsonl")
+        write(sub, lines)
+        s = sbme.parse(sub)
+        self.assertEqual((s["session"], s.get("parent")), ("cxsub", "cx1"))
+        self.assertEqual(sbme.parse(self.cx).get("parent"), None)
+        sbme.ingest(self.home, "boxa")
+        cols, rows = sbme.sql(self.home, "SELECT parent, prompts FROM sessions WHERE id='boxa:codex:cxsub'")
+        self.assertEqual([tuple(r) for r in rows], [("cx1", 1)])
+        cols, rows = sbme.sql(self.home, "SELECT count(*) FROM sessions WHERE agent='codex'")
+        self.assertEqual(rows[0][0], 2)                     # parent kept as its own row, not overwritten
+
     def test_search_leaves_thinking_out_unless_asked(self):
         sbme.ingest(self.home, "boxa")
         self.assertEqual(sbme.search(self.home, "zebra"), [])
