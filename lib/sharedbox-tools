@@ -1063,39 +1063,48 @@ def account_updates(cfg, dry):
         except KeyError:
             continue
         for kind in kinds:
-            plan = account_plan(kind, pw.pw_dir)
-            if not plan:
-                continue
-            what, rule, cmds = plan
-            running = busy_with(procs.get(uid, []), rule)
-            if running:
-                print(f"    {name} {kind}: skipped, {running} is running (tried again next night)")
-                continue
-            for cmd in cmds:
-                exe = _account_bin(pw, cmd[0])
-                if not exe:
-                    break
-                if dry:
-                    print(f"    would run as {name}: {' '.join(cmd)} ({what})")
-                    continue
-                env = {"HOME": pw.pw_dir, "USER": pw.pw_name, "LOGNAME": pw.pw_name, "NO_COLOR": "1",
-                       "PATH": f"{pw.pw_dir}/.cargo/bin:{pw.pw_dir}/.local/bin:/usr/local/bin:/usr/bin:/bin"}
-                try:
-                    r = subprocess.run(["setpriv", f"--reuid={uid}", f"--regid={pw.pw_gid}", "--init-groups",
-                                        "--", exe, *cmd[1:]], capture_output=True, text=True, env=env,
-                                       cwd=pw.pw_dir, timeout=ACCOUNT_TIMEOUT, stdin=subprocess.DEVNULL)
-                except subprocess.TimeoutExpired:
-                    print(f"    {name}: {' '.join(cmd)} timed out after {ACCOUNT_TIMEOUT}s", file=sys.stderr)
-                    break
-                if r.returncode:
-                    print(f"    {name}: {' '.join(cmd)} failed: {(r.stderr or r.stdout).strip()[-300:]}",
-                          file=sys.stderr)
-                    continue
-                changed = updated_lines(kind, r.stdout + r.stderr)
-                print(f"    {name}: {' '.join(cmd[:2])}: " + ("; ".join(changed) or "up to date"))
-                if changed:
-                    sb.log_event("account_tools_updated", name, kind=kind, what=ACCOUNT_WORDS[kind],
-                                 changes=changed[:10])
+            try:
+                update_account_kind(name, pw, kind, procs, dry)
+            except Exception as e:  # noqa: BLE001 - one account's trouble must not stop the others
+                print(f"    {name} {kind}: error: {e}", file=sys.stderr)
+
+
+def update_account_kind(name, pw, kind, procs, dry):
+    """One kind's commands as one account (see account_updates)."""
+    uid = pw.pw_uid
+    plan = account_plan(kind, pw.pw_dir)
+    if not plan:
+        return
+    what, rule, cmds = plan
+    running = busy_with(procs.get(uid, []), rule)
+    if running:
+        print(f"    {name} {kind}: skipped, {running} is running (tried again next night)")
+        return
+    for cmd in cmds:
+        exe = _account_bin(pw, cmd[0])
+        if not exe:
+            break
+        if dry:
+            print(f"    would run as {name}: {' '.join(cmd)} ({what})")
+            continue
+        env = {"HOME": pw.pw_dir, "USER": pw.pw_name, "LOGNAME": pw.pw_name, "NO_COLOR": "1",
+               "PATH": f"{pw.pw_dir}/.cargo/bin:{pw.pw_dir}/.local/bin:/usr/local/bin:/usr/bin:/bin"}
+        try:
+            r = subprocess.run(["setpriv", f"--reuid={uid}", f"--regid={pw.pw_gid}", "--init-groups",
+                                "--", exe, *cmd[1:]], capture_output=True, text=True, env=env,
+                               cwd=pw.pw_dir, timeout=ACCOUNT_TIMEOUT, stdin=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired:
+            print(f"    {name}: {' '.join(cmd)} timed out after {ACCOUNT_TIMEOUT}s", file=sys.stderr)
+            break
+        if r.returncode:
+            print(f"    {name}: {' '.join(cmd)} failed: {(r.stderr or r.stdout).strip()[-300:]}",
+                  file=sys.stderr)
+            continue
+        changed = updated_lines(kind, r.stdout + r.stderr)
+        print(f"    {name}: {' '.join(cmd[:2])}: " + ("; ".join(changed) or "up to date"))
+        if changed:
+            sb.log_event("account_tools_updated", name, toolchain=kind, what=ACCOUNT_WORDS[kind],
+                         changes=changed[:10])
 
 
 def updated_lines(kind, out):
