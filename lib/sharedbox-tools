@@ -2,8 +2,8 @@
 """sharedbox-tools: system-wide toolchain for friends and their agents (root).
 
   sharedbox-tools install [--dry-run]    install everything enabled in sharedbox.conf
-  sharedbox-tools update                 update the coding agents (+ Node, uv, gh, and everyone's Rust
-                                         toolchains); system packages are left to
+  sharedbox-tools update                 update the coding agents (+ Node, Go, uv, gh, and every account's
+                                         Rust, uv and pipx tools); system packages are left to
                                          unattended-upgrades (Debian/Ubuntu) or the owner's pacman -Syu (Arch)
   sharedbox-tools add pkg|npm NAME...    install extra packages and remember them (e.g. for `box request`s)
   sharedbox-tools remove pkg|npm NAME... uninstall packages (also remove them from TOOLS_* in sharedbox.conf)
@@ -679,13 +679,13 @@ def node_latest(major):
     return m.group(3), base + m.group(2), m.group(1)
 
 
-def node_link(dry):
-    """/usr/local/bin/<bin> -> NODE_ROOT/current/bin/<bin>; never replaces a file someone else put there."""
-    for b in NODE_BINS:
-        dst, want = f"/usr/local/bin/{b}", f"{NODE_ROOT}/current/bin/{b}"
+def link_bins(root, bins, dry):
+    """/usr/local/bin/<bin> -> root/current/bin/<bin>; never replaces a file someone else put there."""
+    for b in bins:
+        dst, want = f"/usr/local/bin/{b}", f"{root}/current/bin/{b}"
         if os.path.islink(dst) and os.readlink(dst) == want:
             continue
-        if os.path.lexists(dst) and not (os.path.islink(dst) and os.readlink(dst).startswith(NODE_ROOT)):
+        if os.path.lexists(dst) and not (os.path.islink(dst) and os.readlink(dst).startswith(root)):
             print(f"    note: {dst} exists and isn't ours; left alone", file=sys.stderr)
             continue
         if dry:
@@ -698,43 +698,43 @@ def node_link(dry):
         os.replace(tmp, dst)
 
 
-def node_install(cfg, dry):
-    major = node_major(cfg)
-    if not major:
-        return "Node.js: the distro's (TOOLS_NODE is empty)"
-    ver, url, sha = node_latest(major)
-    final = f"{NODE_ROOT}/v{ver}"
+def release_install(label, root, ver, url, sha, top, max_bytes, check, bins, dry):
+    """An official release tarball (sha256 checked) unpacked into root/v<ver>; `root/current` switched to it
+    atomically and /usr/local/bin/<bins> linked to `current`. `top` is the archive's only top folder; `check`
+    (path inside it, args, predicate on stdout) must pass before it's used. The version before is kept (running
+    processes may still load files from it), older ones go."""
+    final = f"{root}/v{ver}"
     if not os.path.exists(os.path.join(final, ".sharedbox-complete")):
         if dry:
             print(f"    would download {url} (sha256 checked) into {final}")
-            return f"Node.js {ver} (dry run)"
-        os.makedirs(NODE_ROOT, mode=0o755, exist_ok=True)
+            return False
+        os.makedirs(root, mode=0o755, exist_ok=True)
         tmp = f"{final}.tmp-{os.getpid()}"
         shutil.rmtree(tmp, ignore_errors=True)
         os.makedirs(tmp, mode=0o755)
         try:
-            txz = os.path.join(tmp, ".download.tar.xz")
+            arc = os.path.join(tmp, ".download")
             h, size = hashlib.sha256(), 0
-            with http_get(url, timeout=600) as r, open(txz, "wb") as f:
+            with http_get(url, timeout=600) as r, open(arc, "wb") as f:
                 for chunk in iter(lambda: r.read(1 << 20), b""):
                     size += len(chunk)
-                    if size > NODE_MAX:
-                        raise RuntimeError(f"Node {ver}: download larger than {NODE_MAX >> 20} MB")
+                    if size > max_bytes:
+                        raise RuntimeError(f"{label} {ver}: download larger than {max_bytes >> 20} MB")
                     h.update(chunk)
                     f.write(chunk)
             if not hmac.compare_digest(h.hexdigest(), sha):
-                raise RuntimeError(f"Node {ver}: checksum mismatch, download refused")
-            top = f"node-v{ver}-linux-{NODE_ARCH[platform.machine().lower()]}"
-            with tarfile.open(txz, "r:xz") as tf:
+                raise RuntimeError(f"{label} {ver}: checksum mismatch, download refused")
+            with tarfile.open(arc, "r:*") as tf:
                 if any(not (m.name == top or m.name.startswith(top + "/")) for m in tf.getmembers()):
-                    raise RuntimeError(f"Node {ver}: unexpected paths in the archive")
+                    raise RuntimeError(f"{label} {ver}: unexpected paths in the archive")
                 tf.extractall(tmp, filter="data")
-            os.unlink(txz)
+            os.unlink(arc)
             src = os.path.join(tmp, top)
-            r = subprocess.run([os.path.join(src, "bin", "node"), "--version"], capture_output=True, text=True,
-                               timeout=60)
-            if r.returncode != 0 or r.stdout.strip() != f"v{ver}":
-                raise RuntimeError(f"Node {ver}: `node --version` said {(r.stdout or r.stderr).strip()[:80]!r}")
+            rel, args, ok = check
+            r = subprocess.run([os.path.join(src, rel), *args], capture_output=True, text=True, timeout=60)
+            if r.returncode != 0 or not ok(r.stdout.strip()):
+                raise RuntimeError(f"{label} {ver}: `{os.path.basename(rel)} {' '.join(args)}` said "
+                                   f"{(r.stdout or r.stderr).strip()[:80]!r}")
             open(os.path.join(src, ".sharedbox-complete"), "w").close()
             subprocess.run(["chmod", "-R", "a+rX,go-w", src], check=False)
             shutil.rmtree(final, ignore_errors=True)
@@ -742,22 +742,89 @@ def node_install(cfg, dry):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
     if dry:
-        node_link(dry)
-        return f"Node.js {ver}"
-    cur = os.path.join(NODE_ROOT, "current")
+        link_bins(root, bins, dry)
+        return True
+    cur = os.path.join(root, "current")
     if not (os.path.islink(cur) and os.readlink(cur) == final):
         tmp = cur + ".sbtmp"
         if os.path.lexists(tmp):
             os.unlink(tmp)
         os.symlink(final, tmp)
         os.replace(tmp, cur)
-    node_link(dry)
-    # keep the current and the one before it (running processes may still load files from it)
-    olds = sorted((d for d in os.listdir(NODE_ROOT) if re.fullmatch(r"v\d+\.\d+\.\d+", d) and
-                   os.path.join(NODE_ROOT, d) != final), key=lambda d: vkey(d[1:]))
+    link_bins(root, bins, dry)
+    olds = sorted((d for d in os.listdir(root) if re.fullmatch(r"v\d+\.\d+\.\d+", d) and
+                   os.path.join(root, d) != final), key=lambda d: vkey(d[1:]))
     for d in olds[:-1]:
-        shutil.rmtree(os.path.join(NODE_ROOT, d), ignore_errors=True)
-    return f"Node.js {ver} (official build; /usr/local/bin/node)"
+        shutil.rmtree(os.path.join(root, d), ignore_errors=True)
+    return True
+
+
+def node_install(cfg, dry):
+    major = node_major(cfg)
+    if not major:
+        return "Node.js: the distro's (TOOLS_NODE is empty)"
+    ver, url, sha = node_latest(major)
+    top = f"node-v{ver}-linux-{NODE_ARCH[platform.machine().lower()]}"
+    if not release_install("Node", NODE_ROOT, ver, url, sha, top, NODE_MAX,
+                           ("bin/node", ["--version"], lambda out: out == f"v{ver}"), NODE_BINS, dry):
+        return f"Node.js {ver} (dry run)"
+    return f"Node.js {ver}" if dry else f"Node.js {ver} (official build; /usr/local/bin/node)"
+
+
+# ---------- Go: the official toolchain for everyone (TOOLS_GO) ----------
+# Distro Go lags its own release line: Ubuntu 26.04's golang-go sat four security releases behind go.dev on one
+# machine. The official build goes to /opt/sharedbox/go/v<ver> (sha256 from go.dev's release list) and
+# /usr/local/bin/{go,gofmt} follow `current`, ahead of /usr/bin, the same way as Node. Go finds its GOROOT through
+# the symlinks, and a module that needs a newer Go still downloads it itself (GOTOOLCHAIN=auto).
+
+GO_ROOT = "/opt/sharedbox/go"
+GO_ARCH = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}
+GO_BINS = ("go", "gofmt")
+GO_MAX = 300 << 20
+GO_LIST = "https://go.dev/dl/?mode=json&include=all"
+
+
+def go_line(cfg):
+    """'latest', a release line like '1.26', or '' (keep the distro's Go)."""
+    v = str(cfg.get("TOOLS_GO", "latest")).strip().lower()
+    if v in ("", "0", "no", "off"):
+        return ""
+    return v if v == "latest" or re.fullmatch(r"1\.\d+", v) else ""
+
+
+def go_latest(line, releases):
+    """(version, url, sha256) of the newest stable linux archive in `line` from go.dev's release list."""
+    arch = GO_ARCH.get(platform.machine().lower())
+    if not arch:
+        raise RuntimeError(f"no Go build for this CPU ({platform.machine()})")
+    best = None
+    for rel in releases:
+        m = re.fullmatch(r"go(1\.(\d+)(?:\.(\d+))?)", str(rel.get("version", "")))
+        if not (m and rel.get("stable")) or (line != "latest" and not (m.group(1) + ".").startswith(line + ".")):
+            continue
+        f = next((f for f in rel.get("files", []) if f.get("os") == "linux" and f.get("arch") == arch
+                  and f.get("kind") == "archive" and re.fullmatch(r"[0-9a-f]{64}", str(f.get("sha256", "")))), None)
+        key = (int(m.group(2)), int(m.group(3) or 0))
+        if f and (best is None or key > best[0]):
+            best = (key, m.group(1), "https://go.dev/dl/" + f["filename"], f["sha256"])
+    if not best:
+        raise RuntimeError(f"no stable linux-{arch} Go {line} in go.dev's release list")
+    return best[1:]
+
+
+def go_install(cfg, dry):
+    line = go_line(cfg)
+    if not line:
+        return "Go: the distro's (TOOLS_GO is off)"
+    with http_get(GO_LIST) as r:
+        releases = json.loads(r.read(16 << 20))
+    ver, url, sha = go_latest(line, releases)
+    full = ver if ver.count(".") == 2 else ver + ".0"   # go1.27 is the first 1.27 release; its folder is v1.27.0
+    if not release_install("Go", GO_ROOT, full, url, sha, "go", GO_MAX,
+                           ("bin/go", ["version"], lambda out: out.startswith(f"go version go{ver} ")), GO_BINS,
+                           dry):
+        return f"Go {ver} (dry run)"
+    return f"Go {ver}" if dry else f"Go {ver} (official build; /usr/local/bin/go)"
 
 
 def uv_install(dry):
@@ -878,80 +945,167 @@ def gh_install(cfg, dry):
     return f"gh {ver} (official build; /usr/local/bin/gh)"
 
 
-# ---------- Rust: each account's own rustup toolchains (TOOLS_RUST) ----------
-# rustup keeps toolchains per account (~/.rustup), so nothing system-wide ever moves them forward: a toolchain
-# installed once stays on that release for good. Every night `rustup update` runs AS each account that has a
-# channel toolchain (stable, beta, nightly). Pinned ones (1.85.0, nightly-2026-01-01, rust-toolchain.toml
-# versions) are left alone by rustup itself. An account with cargo or rustc running is skipped until the next
-# night, so a build never has its toolchain swapped underneath it.
+# ---------- each account's own toolchains (TOOLS_ACCOUNT_UPDATES) ----------
+# Some toolchains live in each account's home, so nothing system-wide ever moves them forward: installed once,
+# they stay on that release for good. Every night the update runs AS each account that has them:
+#   rust  `rustup update`: channel toolchains (stable, beta, nightly). Pinned ones (1.85.0, nightly-2026-01-01,
+#         rust-toolchain.toml versions) are left alone by rustup itself.
+#   uv    `uv tool upgrade --all` (within each tool's own constraints) and `uv python upgrade` (newest patch of
+#         each installed minor version; the 3.x link moves, so venvs built on it follow).
+#   pipx  `pipx upgrade-all`.
+# A kind is skipped for an account while something it would replace is running (cargo/rustc/rustup; a program
+# from a uv tool or pipx venv) and tried again the next night, so nothing is swapped underneath a running build.
+# uv's Pythons don't count: an upgrade adds the new patch next to the old one, which stays for what runs on it.
 
+ACCOUNT_KINDS = ("rust", "uv", "pipx")
+ACCOUNT_WORDS = {"rust": "Rust toolchains", "uv": "uv tools and Pythons", "pipx": "pipx tools"}
 RUST_CHANNEL = re.compile(r"(stable|beta|nightly)-(?!\d{4}-\d\d-\d\d-)")
-RUST_BUSY = ("cargo", "rustc")
-RUSTUP_TIMEOUT = 1800   # per account; a stuck download must not hold the whole nightly update
+ACCOUNT_TIMEOUT = 1800   # per command; a stuck download must not hold the whole nightly update
+
+
+def account_kinds(cfg):
+    v = cfg.get("TOOLS_ACCOUNT_UPDATES", " ".join(ACCOUNT_KINDS))
+    return [k for k in str(v).split() if k in ACCOUNT_KINDS]
 
 
 def rust_channels(home):
     """Channel toolchains (stable-x86_64-unknown-linux-gnu, ...) in this home's default ~/.rustup."""
+    return sorted(n for n in _listdir(os.path.join(home, ".rustup", "toolchains")) if RUST_CHANNEL.match(n))
+
+
+def _listdir(path):
     try:
-        names = os.listdir(os.path.join(home, ".rustup", "toolchains"))
+        return [n for n in os.listdir(path) if not n.startswith(".")]
     except OSError:
         return []
-    return sorted(n for n in names if RUST_CHANNEL.match(n))
 
 
-def rust_busy_uids():
-    """uids with a cargo or rustc process running."""
-    out = set()
+def account_plan(kind, home):
+    """(what it updates, busy rule, [commands]) for this home, or None when it has nothing of `kind`. The busy rule
+    is (process names, folders): the kind waits while the account runs a process with one of those names, or one
+    whose program or script lies in one of those folders. A command's first word is looked up in the account's
+    own bin folders first, then the system's."""
+    if kind == "rust":
+        chans = rust_channels(home)
+        return chans and (", ".join(chans), ({"cargo", "rustc", "rustup"}, ()),
+                          [["rustup", "update", "--no-self-update"]])
+    if kind == "uv":
+        uvdir = os.path.join(home, ".local", "share", "uv")
+        tools = _listdir(os.path.join(uvdir, "tools"))
+        pys = [n for n in _listdir(os.path.join(uvdir, "python")) if re.match(r"cpython-\d+\.\d+\.\d+-", n)]
+        cmds = ([["uv", "tool", "upgrade", "--all"]] if tools else []) + \
+               ([["uv", "python", "upgrade"]] if pys else [])
+        return cmds and (f"{len(tools)} uv tools, {len(pys)} uv Pythons",
+                         (set(), (os.path.join(uvdir, "tools"),) if tools else ()), cmds)
+    if kind == "pipx":
+        venvs = os.path.join(home, ".local", "share", "pipx", "venvs")
+        n = len(_listdir(venvs))
+        return n and (f"{n} pipx tools", (set(), (venvs,)), [["pipx", "upgrade-all"]])
+    return None
+
+
+def account_processes():
+    """{uid: [(name, [paths])]}: every process's name, and its program, first two arguments as given and as
+    resolved (a venv's python is a symlink out of the venv; a console script's shebang names the venv)."""
+    out = {}
     for pid in os.listdir("/proc"):
         if not pid.isdigit():
             continue
         try:
+            uid = os.stat(f"/proc/{pid}").st_uid
             with open(f"/proc/{pid}/comm") as f:
-                if f.read().strip() not in RUST_BUSY:
-                    continue
-            out.add(os.stat(f"/proc/{pid}").st_uid)
+                comm = f.read().strip()
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                argv = [a.decode(errors="replace") for a in f.read(8192).split(b"\0")[:2] if a]
+            paths = [a for a in argv if a.startswith("/")]
+            paths += [os.path.realpath(a) for a in paths]
+            try:
+                paths.append(os.readlink(f"/proc/{pid}/exe"))
+            except OSError:
+                pass
         except OSError:
-            pass
+            continue
+        out.setdefault(uid, []).append((comm, paths))
     return out
 
 
-def rust_update(cfg, dry):
-    """`rustup update` as every account with a channel toolchain. One account's failure is reported and skipped:
-    its ~/.rustup is that account's own, so it doesn't fail the machine's tools update."""
-    busy = rust_busy_uids()
+def busy_with(procs, rule):
+    """The first running thing the busy rule matches, else None."""
+    names, folders = rule
+    for comm, paths in procs:
+        if comm in names:
+            return comm
+        for p in paths:
+            if any(p.startswith(d.rstrip("/") + "/") for d in folders):
+                return os.path.basename(p)
+    return None
+
+
+def _account_bin(pw, name):
+    """The account's own copy (a rustup-init or uv installer install, owned by it), else the system's."""
+    for d in (os.path.join(pw.pw_dir, ".cargo", "bin"), os.path.join(pw.pw_dir, ".local", "bin")):
+        p = os.path.join(d, name)
+        if os.path.isfile(p) and os.access(p, os.X_OK) and os.stat(p).st_uid == pw.pw_uid:
+            return p
+    return shutil.which(name, path="/usr/local/bin:/usr/bin:/bin")
+
+
+def account_updates(cfg, dry):
+    """Each kind's commands as every account that has something of it. One account's failure is reported and
+    skipped: its home is its own, so it doesn't fail the machine's tools update."""
+    kinds = account_kinds(cfg)
+    if not kinds:
+        return
+    procs = account_processes()
     for name, (uid, _rec) in sorted(sb.limited_accounts(cfg).items()):
         try:
             pw = pwd.getpwuid(uid)
         except KeyError:
             continue
-        chans = rust_channels(pw.pw_dir)
-        if not chans:
-            continue
-        if uid in busy:
-            print(f"    {name}: skipped, cargo or rustc is running (tried again next night)")
-            continue
-        own = os.path.join(pw.pw_dir, ".cargo", "bin", "rustup")   # a rustup-init install updates itself
-        rustup = own if os.access(own, os.X_OK) else shutil.which("rustup")
-        if not rustup:
-            continue
-        cmd = ["setpriv", f"--reuid={uid}", f"--regid={pw.pw_gid}", "--init-groups", "--reset-env", "--",
-               rustup, "update", "--no-self-update"]
-        if dry:
-            print(f"    would run as {name}: rustup update ({', '.join(chans)})")
-            continue
-        try:
-            r = subprocess.run(cmd, capture_output=True, text=True, cwd=pw.pw_dir, timeout=RUSTUP_TIMEOUT)
-        except subprocess.TimeoutExpired:
-            print(f"    {name}: rustup update timed out after {RUSTUP_TIMEOUT}s", file=sys.stderr)
-            continue
-        lines = [l.strip() for l in (r.stdout + r.stderr).splitlines()
-                 if l.strip() and RUST_CHANNEL.match(l.strip()) and (" updated " in l or " unchanged " in l)]
-        if r.returncode:
-            print(f"    {name}: rustup update failed: {(r.stderr or r.stdout).strip()[-300:]}", file=sys.stderr)
-        else:
-            print(f"    {name}: " + ("; ".join(lines) or "up to date"))
-            if any(" updated " in l for l in lines):
-                sb.log_event("rust_updated", name, toolchains=[l for l in lines if " updated " in l][:5])
+        for kind in kinds:
+            plan = account_plan(kind, pw.pw_dir)
+            if not plan:
+                continue
+            what, rule, cmds = plan
+            running = busy_with(procs.get(uid, []), rule)
+            if running:
+                print(f"    {name} {kind}: skipped, {running} is running (tried again next night)")
+                continue
+            for cmd in cmds:
+                exe = _account_bin(pw, cmd[0])
+                if not exe:
+                    break
+                if dry:
+                    print(f"    would run as {name}: {' '.join(cmd)} ({what})")
+                    continue
+                env = {"HOME": pw.pw_dir, "USER": pw.pw_name, "LOGNAME": pw.pw_name, "NO_COLOR": "1",
+                       "PATH": f"{pw.pw_dir}/.cargo/bin:{pw.pw_dir}/.local/bin:/usr/local/bin:/usr/bin:/bin"}
+                try:
+                    r = subprocess.run(["setpriv", f"--reuid={uid}", f"--regid={pw.pw_gid}", "--init-groups",
+                                        "--", exe, *cmd[1:]], capture_output=True, text=True, env=env,
+                                       cwd=pw.pw_dir, timeout=ACCOUNT_TIMEOUT, stdin=subprocess.DEVNULL)
+                except subprocess.TimeoutExpired:
+                    print(f"    {name}: {' '.join(cmd)} timed out after {ACCOUNT_TIMEOUT}s", file=sys.stderr)
+                    break
+                if r.returncode:
+                    print(f"    {name}: {' '.join(cmd)} failed: {(r.stderr or r.stdout).strip()[-300:]}",
+                          file=sys.stderr)
+                    continue
+                changed = updated_lines(kind, r.stdout + r.stderr)
+                print(f"    {name}: {' '.join(cmd[:2])}: " + ("; ".join(changed) or "up to date"))
+                if changed:
+                    sb.log_event("account_tools_updated", name, kind=kind, what=ACCOUNT_WORDS[kind],
+                                 changes=changed[:10])
+
+
+def updated_lines(kind, out):
+    """The lines of a command's output that say something was upgraded."""
+    lines = [l.strip() for l in out.splitlines() if l.strip()]
+    if kind == "rust":
+        return [l for l in lines if RUST_CHANNEL.match(l) and " updated " in l]
+    if kind == "uv":
+        return [l for l in lines if re.match(r"(Updated|Upgraded|Installed Python) ", l) or " -> " in l]
+    return [l for l in lines if l.startswith("upgraded package")]
 
 
 # ---------- android ----------
@@ -1083,6 +1237,12 @@ def cmd_install(cfg, a):
             print("    " + node_install(cfg, dry))
         except Exception as e:  # noqa: BLE001 - no network: the distro's node keeps working
             errors.append(f"Node.js: {e}")
+    if go_line(cfg):
+        log("Go")
+        try:
+            print("    " + go_install(cfg, dry))
+        except Exception as e:  # noqa: BLE001 - no network: the distro's go keeps working
+            errors.append(f"Go: {e}")
     log(f"coding agents (npm + vendor manifests, versioned under {sb.AGENTS_DIR})")
     sync_agents(cfg, dry, errors)
     t3_policy(cfg, dry)
@@ -1117,12 +1277,15 @@ def cmd_update(cfg, a):
     steps = [("npm extras", lambda: npm_install(npm_extras_pinned(), False, scripts=False))]  # stay pinned
     if node_major(cfg):
         steps.insert(0, ("Node.js", lambda: print("    " + node_install(cfg, False))))
+    if go_line(cfg):
+        steps.append(("Go", lambda: print("    " + go_install(cfg, False))))
     if shutil.which("uv") and os.path.dirname(shutil.which("uv")) == "/usr/local/bin":
         steps.append(("uv", lambda: uv_install(False)))
     if str(cfg.get("TOOLS_GH", "1")).strip().lower() not in ("0", "no", "off", ""):
         steps.append(("GitHub CLI (gh)", lambda: print("    " + gh_install(cfg, False))))
-    if str(cfg.get("TOOLS_RUST", "1")).strip().lower() not in ("0", "no", "off", ""):
-        steps.append(("Rust (everyone's rustup toolchains)", lambda: rust_update(cfg, False)))
+    if account_kinds(cfg):
+        steps.append(("each account's own toolchains (" + " ".join(account_kinds(cfg)) + ")",
+                      lambda: account_updates(cfg, False)))
     for label, fn in steps:
         log(label)
         try:

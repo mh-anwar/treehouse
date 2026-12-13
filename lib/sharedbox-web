@@ -1473,6 +1473,7 @@ EVENT_TEXT = {
     "cf_access": "{email} can now sign in as {user}",
     "owner_paired": "{user} opened T3 in a new browser",
     "tools_updated": "coding agents were updated",
+    "account_tools_updated": "{user}'s {what} were updated to their newest versions",
     "boxes_set": "{user} set the list of machines: {boxes}",
     "tools_added": "installed {packages}",
     "tools_removed": "removed {packages}",
