@@ -69,6 +69,15 @@ DEB_TO_ARCH = {
     "texlive-fonts-recommended": "texlive-fontsrecommended", "latexmk": "texlive-binextra",
     "fonts-noto-core": "noto-fonts", "fonts-noto-color-emoji": "noto-fonts-emoji", "fonts-dejavu-core": "ttf-dejavu",
     "default-mysql-client": "mariadb-clients", "poppler-utils": "poppler",
+    "texlive-xetex": "texlive-xetex", "graphviz": "graphviz", "fonts-noto-cjk": "noto-fonts-cjk",
+    "sqlite-utils": "sqlite-utils", "maven": "maven", "ruby-full": "ruby",
+    "php-cli": "php", "dotnet-sdk-10.0": "dotnet-sdk", "elixir": "elixir", "erlang": "erlang", "lua5.4": "lua",
+    "nasm": "nasm", "valgrind": "valgrind", "clangd": "clang", "clang-format": "clang", "clang-tidy": "clang",
+    "gopls": "gopls", "qemu-system-x86": "qemu-system-x86", "qemu-utils": "qemu-img", "just": "just",
+    "hyperfine": "hyperfine", "git-delta": "git-delta", "bat": "bat", "fzf": "fzf", "du-dust": "dust", "sd": "sd",
+    "xh": "xh", "shfmt": "shfmt", "sccache": "sccache", "entr": "entr", "parallel": "parallel", "pv": "pv",
+    "socat": "socat", "miller": "miller", "jc": "jc", "gitleaks": "gitleaks", "mkcert": "mkcert", "age": "age",
+    "inotify-tools": "inotify-tools",
     # TOOLS_APT_BROWSER (atk and at-spi2-atk are part of at-spi2-core on Arch; libgbm is in mesa)
     "libnss3": "nss", "libatk1.0-0": "at-spi2-core", "libatk1.0-0t64": "at-spi2-core",
     "libatk-bridge2.0-0": "at-spi2-core", "libatk-bridge2.0-0t64": "at-spi2-core",
@@ -94,16 +103,21 @@ DEB_TO_ARCH = {
     "systemd": "systemd", "tailscale": "tailscale", "pacman-contrib": "pacman-contrib",
 }
 
-# The base every treehouse machine installs (sharedbox-tools install, and topped up by the nightly update), so every
-# machine in BOXES offers agents the same tools. Debian names; translated with DEB_TO_ARCH on Arch. A name the
-# distro doesn't have is skipped with a note, never failing the rest. Lives in code, not sharedbox.conf, so a
-# machine installed long ago still gets new additions. ~1.2 GB on a fresh Ubuntu 26.04. TOOLS_BASE=0 turns it off;
-# TOOLS_APT in sharedbox.conf adds to it.
-BASE_PACKAGES = {
+# What every treehouse machine installs (sharedbox-tools install, topped up by the nightly update), so every machine
+# in BOXES offers agents the same tools. Two profiles (TOOLS_PROFILE): "minimal" = the first groups below, "full"
+# (recommended, the default) = all of them, ~3.2 GB on a fresh Ubuntu 26.04; "off" = only TOOLS_APT. Debian names,
+# translated with DEB_TO_ARCH on Arch; a name the distro doesn't have is skipped with a note, never failing the rest.
+# In code, not sharedbox.conf, so machines installed long ago still get additions. TOOLS_APT adds to it.
+# Where two tools do the same job, the list picks the faster modern one (xh over httpie, delta for diffs, sccache);
+# modern tools that aren't distro packages are in sharedbox-tools (MODERN_NPM, MODERN_UV).
+MINIMAL_PACKAGES = {
     "command line": "git gh tmux curl wget rsync tree file lsof strace gdb bc jq ripgrep fd-find unzip zip 7zip "
                     "xz-utils zstd htop sqlite3 shellcheck patchelf bind9-dnsutils netcat-openbsd acl",
     "builds": "build-essential pkg-config cmake ninja-build clang mold lld ccache protobuf-compiler",
     "languages": "python3-dev python3-venv python3-pip pipx python3-pytest nodejs npm golang-go rustup",
+    "rootless containers": "passt",
+}
+FULL_PACKAGES = {
     "headers for native modules": "libssl-dev libffi-dev zlib1g-dev libsqlite3-dev libbz2-dev libreadline-dev "
                                   "liblzma-dev libncurses-dev libxml2-dev libxslt1-dev libyaml-dev libpq-dev",
     "desktop apps (Tauri, GTK, WebKit)": "libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libayatana-appindicator3-dev "
@@ -114,18 +128,25 @@ BASE_PACKAGES = {
     "media and documents": "ffmpeg imagemagick poppler-utils ghostscript qpdf pandoc tesseract-ocr "
                            "libimage-exiftool-perl libreoffice-writer-nogui libreoffice-calc-nogui "
                            "libreoffice-impress-nogui texlive-latex-recommended texlive-latex-extra "
-                           "texlive-fonts-recommended latexmk",
-    "fonts (screenshots)": "fonts-noto-core fonts-noto-color-emoji fonts-dejavu-core fonts-liberation",
-    "database clients": "postgresql-client redis-tools default-mysql-client",
-    "rootless containers": "passt",
+                           "texlive-fonts-recommended texlive-xetex latexmk graphviz",
+    "fonts (screenshots)": "fonts-noto-core fonts-noto-color-emoji fonts-noto-cjk fonts-dejavu-core fonts-liberation",
+    "database clients": "postgresql-client redis-tools default-mysql-client sqlite-utils",
+    "more languages": "default-jdk-headless maven ruby-full php-cli dotnet-sdk-10.0 elixir erlang lua5.4 nasm",
+    "debugging and editors' language servers": "valgrind clangd clang-format clang-tidy gopls",
+    "virtual machines": "qemu-system-x86 qemu-utils",
+    "modern command line": "just hyperfine git-delta bat fzf du-dust sd xh shfmt sccache entr parallel pv socat "
+                           "miller jc gitleaks mkcert age inotify-tools",
 }
+PROFILES = ("full", "minimal", "off")
 
 
-def base_packages():
-    """BASE_PACKAGES as one list of Debian names, in order, no duplicates."""
+def base_packages(profile="full"):
+    """The profile's packages as one list of Debian names, in order, no duplicates."""
+    groups = {"full": [MINIMAL_PACKAGES, FULL_PACKAGES], "minimal": [MINIMAL_PACKAGES]}.get(profile, [])
     out = []
-    for names in BASE_PACKAGES.values():
-        out += [n for n in names.split() if n not in out]
+    for g in groups:
+        for names in g.values():
+            out += [n for n in names.split() if n not in out]
     return out
 
 

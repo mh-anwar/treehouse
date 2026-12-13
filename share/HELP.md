@@ -221,9 +221,14 @@ account. SSH goes through the public site (Cloudflare), so the laptop needs no T
   ends with the T3 app connected to all their machines.
 
 @@ requests
-- Already on every machine: build tools and headers (gcc, clang, cmake, ninja, mold, the usual -dev libraries),
-  Python/Node/Go/Rust, pytest, Tauri/GTK/WebKit, Playwright's libraries, ffmpeg, ImageMagick, LaTeX, LibreOffice,
-  pandoc, poppler, tesseract, Noto fonts with emoji, psql/mysql/redis clients, gdb, strace, shellcheck.
+- Already on every machine (full profile): build tools and headers (gcc, clang, cmake, ninja, mold, sccache, the
+  usual -dev libraries), Python/Node/Go/Rust/Java/Ruby/PHP/.NET/Elixir, pytest, Tauri/GTK/WebKit, Playwright's
+  libraries, ffmpeg, ImageMagick, LaTeX, LibreOffice, pandoc, poppler, tesseract, graphviz, QEMU, Noto fonts with
+  emoji and CJK, psql/mysql/redis clients, gdb, valgrind, strace, shellcheck, just, hyperfine, delta, xh, fzf.
+- Faster modern tools, preinstalled; prefer them in new projects and for quick checks: **Biome** (format + lint,
+  instead of ESLint + Prettier), **oxlint** (ESLint's rules, 50-100x faster), **pnpm**, **Bun**, **ast-grep**
+  (structural search/rewrite), **ruff** (instead of flake8/black/isort), **ty** (instead of mypy/pyright). In an
+  existing project, use what it already uses.
 - A system package (apt/pacman) you can't install into your home: `box install PKG [PKG...] --why "<why>"`
   (the same as `box request install`). No sudo, no approval: most install within a minute (the command waits and
   says so), and the other machines install them too within a few minutes, so your work can move between machines.

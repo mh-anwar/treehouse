@@ -141,8 +141,10 @@ DEFAULTS = {
     "TOOLS_MANIFEST": "google/antigravity=https://antigravity-cli-auto-updater-974169037036.us-central1.run.app"
                       "/manifests/linux_{arch}.json#antigravity,agy",
     "TOOLS_ANDROID": "0",
-    # the shared base package list (sbdistro.BASE_PACKAGES) on every machine; 0 = only TOOLS_APT
-    "TOOLS_BASE": "1",
+    # preinstalled packages (sbdistro.MINIMAL_PACKAGES/FULL_PACKAGES): full (recommended, ~3.2 GB), minimal, off
+    "TOOLS_PROFILE": "full",
+    # full profile: modern tools that aren't distro packages (Biome, oxlint, pnpm, Bun, ast-grep, ruff, ty); 0 = skip
+    "TOOLS_MODERN": "1",
     # machines in BOXES install the system packages the others installed on request (`box install`), so agents
     # find the same tools on every machine; REQUEST_NEVER still applies. 0 = this machine doesn't copy them
     "FED_PACKAGES": "1",

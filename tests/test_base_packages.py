@@ -46,12 +46,54 @@ class BaseList(unittest.TestCase):
         with patch.object(tools.distro, "current", return_value="debian"), \
                 patch.object(tools, "pkg_extras", return_value=["restic"]):
             on = tools.system_packages({"TOOLS_APT": "git mine", "TOOLS_BROWSER_DEPS": "0"})
-            off = tools.system_packages({"TOOLS_APT": "git mine", "TOOLS_BROWSER_DEPS": "0", "TOOLS_BASE": "0"})
+            off = tools.system_packages({"TOOLS_APT": "git mine", "TOOLS_BROWSER_DEPS": "0", "TOOLS_PROFILE": "off"})
         self.assertIn("libgtk-3-dev", on)
         self.assertIn("mine", on)
         self.assertIn("restic", on)
         self.assertEqual(on.count("git"), 1)
         self.assertEqual(off, ["git", "mine", "restic"])
+
+    def test_profiles(self):
+        full, minimal = sbdistro.base_packages("full"), sbdistro.base_packages("minimal")
+        self.assertTrue(set(minimal) < set(full))
+        self.assertIn("git", minimal)
+        self.assertNotIn("libgtk-3-dev", minimal)
+        self.assertEqual(sbdistro.base_packages("off"), [])
+        self.assertEqual(tools.profile({}), "full")
+        self.assertEqual(tools.profile({"TOOLS_PROFILE": "Minimal"}), "minimal")
+        self.assertEqual(tools.profile({"TOOLS_PROFILE": "typo"}), "full")
+        with patch.object(tools.distro, "current", return_value="debian"), \
+                patch.object(tools, "pkg_extras", return_value=[]):
+            m = tools.system_packages({"TOOLS_PROFILE": "minimal", "TOOLS_BROWSER_DEPS": "0"})
+        self.assertEqual(m, minimal)
+
+    def test_modern_tools_only_in_full(self):
+        self.assertTrue(tools.modern_on({}))
+        self.assertFalse(tools.modern_on({"TOOLS_PROFILE": "minimal"}))
+        self.assertFalse(tools.modern_on({"TOOLS_MODERN": "0"}))
+
+    def test_modern_install_commands(self):
+        ran = []
+        with patch.object(tools, "run", side_effect=lambda cmd, dry, env=None, check=True: ran.append((cmd, env)) or 0), \
+                patch.object(tools.shutil, "which", side_effect=lambda b: "/usr/local/bin/" + b), \
+                patch.object(tools.os, "makedirs"):
+            out = tools.modern_install({}, False, update=True)
+        self.assertIn("@biomejs/biome@latest", ran[0][0])
+        self.assertNotIn("--ignore-scripts", ran[0][0])
+        uv = [c for c, e in ran if "tool" in c]
+        self.assertEqual([c[-1] for c in uv], tools.MODERN_UV)
+        self.assertIn("--upgrade", uv[0])
+        self.assertEqual(uv[0][uv[0].index("--python") + 1], "/usr/bin/python3")
+        env = [e for c, e in ran if "tool" in c][0]
+        self.assertEqual((env["UV_TOOL_DIR"], env["UV_TOOL_BIN_DIR"]), (tools.UV_TOOLS_DIR, "/usr/local/bin"))
+        self.assertIn("ruff", out)
+
+    def test_modern_install_reports_missing(self):
+        with patch.object(tools, "run", return_value=0), \
+                patch.object(tools.shutil, "which", side_effect=lambda b: None if b == "bun" else "/x/" + b), \
+                patch.object(tools.os, "makedirs"):
+            with self.assertRaisesRegex(RuntimeError, "bun"):
+                tools.modern_install({}, False)
 
     def test_top_up_installs_only_missing(self):
         calls = []
@@ -59,10 +101,10 @@ class BaseList(unittest.TestCase):
                 patch.object(tools, "pkg_extras", return_value=[]), \
                 patch.object(tools.distro, "installed_set", return_value={"git", "curl"}), \
                 patch.object(tools.distro, "install", side_effect=lambda p, dry: calls.append(p)):
-            msg = tools.pkg_top_up({"TOOLS_APT": "git curl", "TOOLS_BROWSER_DEPS": "0", "TOOLS_BASE": "0"})
+            msg = tools.pkg_top_up({"TOOLS_APT": "git curl", "TOOLS_BROWSER_DEPS": "0", "TOOLS_PROFILE": "off"})
             self.assertEqual(msg, "all installed")
             self.assertEqual(calls, [])
-            tools.pkg_top_up({"TOOLS_APT": "git curl jq", "TOOLS_BROWSER_DEPS": "0", "TOOLS_BASE": "0"})
+            tools.pkg_top_up({"TOOLS_APT": "git curl jq", "TOOLS_BROWSER_DEPS": "0", "TOOLS_PROFILE": "off"})
         self.assertEqual(calls, [["jq"]])
 
     def test_top_up_reports_failure(self):
@@ -73,7 +115,7 @@ class BaseList(unittest.TestCase):
                 patch.object(tools.distro, "installed_set", return_value={"git"}), \
                 patch.object(tools.distro, "install", side_effect=boom):
             with self.assertRaises(RuntimeError):
-                tools.pkg_top_up({"TOOLS_APT": "git jq", "TOOLS_BROWSER_DEPS": "0", "TOOLS_BASE": "0"})
+                tools.pkg_top_up({"TOOLS_APT": "git jq", "TOOLS_BROWSER_DEPS": "0", "TOOLS_PROFILE": "off"})
 
 
 class AptRetry(unittest.TestCase):
