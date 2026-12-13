@@ -25,8 +25,11 @@ import sbrunning  # noqa: E402
 
 BEGIN = "<!-- sharedbox:begin (managed automatically; edits inside this block are overwritten) -->"
 END = "<!-- sharedbox:end -->"
-AGENT_FILES = [".claude/CLAUDE.md", ".codex/AGENTS.md", ".gemini/GEMINI.md",
-               ".config/opencode/AGENTS.md", "AGENTS.md"]
+AGENT_FILES = [".claude/CLAUDE.md", ".codex/AGENTS.md", ".gemini/GEMINI.md", ".config/opencode/AGENTS.md"]
+# ~/AGENTS.md used to get the rules too, but Claude Code and opencode also read AGENTS.md in every folder above a
+# project, so every session under the home folder loaded them twice (~1.5k tokens). Every agent has its own file
+# above; the old block is taken out of these (and the file removed when nothing else is in it).
+RETIRED_AGENT_FILES = ["AGENTS.md"]
 
 CFG = sb.load_config()
 BRAND = sb.brand(CFG)
@@ -991,8 +994,8 @@ def render_rules(notices=()):
     with open(os.path.join(sb.SHARE_DIR, "AGENTS.md")) as f:
         tpl = f.read()
     tv = tools()
-    order = ["claude", "codex", "gemini", "antigravity", "opencode", "node", "python3", "uv", "pipx", "git", "gh",
-             "tmux", "rg", "fdfind", "jq", "sqlite3", "gcc", "java", "go", "rustup", "xvfb-run"]
+    order = ["node", "python3", "uv", "go", "rustup", "java", "gcc", "git", "gh", "rg", "fdfind", "jq", "sqlite3",
+             "tmux", "xvfb-run"]
     tl = ", ".join(f"{tv[k]['label']} {tv[k]['version']}".strip() for k in order if k in tv) \
         or "run `box agents` to see what's installed"
     sdk = CFG["ANDROID_SDK_ROOT"]
@@ -1004,27 +1007,19 @@ def render_rules(notices=()):
                    "or `box request` it. ")
     extras = []
     if "xvfb-run" in tv:
-        extras.append("- Headless browsers work without root (Playwright/Selenium/Puppeteer): install into your home "
-                      "and launch with `--no-sandbox`. `box help browsers` before setting one up.")
+        extras.append("- Headless browsers (Playwright/Selenium/Puppeteer): install into your home, launch with "
+                      "`--no-sandbox`; `box help browsers` first.")
     if android:
         extras.append(android.lstrip("\n"))
-    if ME.pw_name in sb.admin_users(CFG) and sb.public_mode(CFG) == "cloudflare":
-        extras.append("- This is the OWNER's account. Invite a friend: `box invite --email <their email> "
-                      "--note \"<who>\"` (no sudo), then give the owner the message it prints. It creates the account "
-                      "and lets that email through Cloudflare, so the friend just signs in with it. "
-                      "Manage friends and their requests with `box friends` (no sudo; `box help friends`).")
-    elif ME.pw_name in sb.admin_users(CFG):
-        extras.append("- This is the OWNER's account. To invite a friend, run `box invite --note \"<who>\"` "
-                      "(no sudo needed) and give the owner the message it prints, or send it yourself if they "
-                      "asked you to. `box invite --json` gives `username`, `link`, `expires`. "
-                      "Manage friends and their requests with `box friends` (no sudo; `box help friends`).")
     if ME.pw_name in sb.admin_users(CFG):
-        extras.append("- The machine's own efficiency (kernel, memory, disk, network): `box tune` (read-only). Run it at setup, "
-                      "after updates, and when the machine itself feels slow; `box help tune` for finding more and getting "
-                      "fixes into treehouse so every machine gets them.")
+        invite = ("`box invite --email <their email> --note \"<who>\"` (lets that email through Cloudflare)"
+                  if sb.public_mode(CFG) == "cloudflare" else "`box invite --note \"<who>\"` (`--json` for the link)")
+        extras.append(f"- This is the OWNER's account. Invite a friend: {invite}, then give the owner the message it "
+                      "prints. Friends and their requests: `box friends` (`box help friends`). The machine's own "
+                      "efficiency: `box tune` (read-only; at setup, after updates, when it feels slow).")
     if "gh" in tv:
-        extras.append("- GitHub: `gh` is installed. If `gh auth status` fails, log the user in yourself "
-                      "(`box help logins`). Clones and CI: `box help git` (blobless clones, faster workflows).")
+        extras.append("- GitHub: `gh` is installed; if `gh auth status` fails, sign the user in yourself "
+                      "(`box help logins`). Clones and CI: `box help git`.")
     nt = ""
     if notices:
         nt = "## Current notices (updated by the janitor)\n" + "\n".join(f"- {n}" for n in notices)
@@ -1060,6 +1055,12 @@ def db_idle_rule():
         return ""
     return (f" Databases\n  nobody used for {db_idle_text()} stop by themselves, data kept: if one is down, start it "
             "(`docker start NAME`).")
+
+
+def check_slots_text():
+    import sbcheckq
+    n = sbcheckq.slots(CFG, os.cpu_count())
+    return str(n) if n else "any number of"
 
 
 def machine_name():
@@ -1108,19 +1109,21 @@ def rule_fields(tl="", extras=(), nt=""):
         shared_public=(f"\n- Public link (behind this site's sign-in, for every member): `{sb.public_url(CFG)}/s/NAME/`."
                        f" {BASE_PATH_NOTE}" if sb.public_url(CFG) and sb.cfg_bool(CFG, "SHARED_PUBLIC_LINKS") else ""),
         connect=connect_text(),
+        check_slots=check_slots_text(), check_hold=CFG.get("CHECK_HOLD_MAX_MIN") or "30",
+        hackathon_rule=("\n- Hackathon mode is on: at its start, run `box hackathon check --fix` (`box help hackathon`)."
+                        if CFG.get("HACKATHON") == "1" else ""),
         shared_ports="{}-{}".format(sb.cfg_int(CFG, "SHARED_PORT_BASE"),
                                     sb.cfg_int(CFG, "SHARED_PORT_BASE") + sb.cfg_int(CFG, "SHARED_PORT_COUNT") - 1))
 
 
-NO_SUDO = ("## No sudo, ever\n- Never run `sudo`/`apt`/`pacman` or ask anyone for root. Install into your home: "
-           "`npm i -g X`, `uv tool install X`,\n  `pipx install X`, `cargo install X`, `go install X@latest`. System "
-           "packages: `box install PKG` (no approval needed, ~1 min,\n  and every machine gets it).")
+NO_SUDO = ("## No sudo, ever\n- Never run `sudo`/`apt`/`pacman` or ask anyone for root. Tools go in your home "
+           "(`npm i -g X`, `uv tool install X`,\n  `pipx install X`, `cargo install X`, `go install X@latest`); system "
+           "packages: `box install PKG` (no approval, ~1 min, every machine gets it).")
 HAS_SUDO = ("## Installing software (this account has sudo)\n- `{user}` can use `sudo` without a password on {host}. "
-            "User tools still go in your home (`npm i -g X`,\n  `uv tool install X`, `pipx install X`, `cargo install X`, "
-            "`go install X@latest`); system packages: `box install PKG` (every machine gets it, unlike `sudo apt`);\n"
-            "  use `sudo` for machine setup the task really needs. Never use "
-            "it to change other people's accounts, SSH, the firewall, networking or the kernel unless the user\n  asked, "
-            "and say what you ran.")
+            "Tools go in your home (`npm i -g X`, `uv tool install X`,\n  `pipx install X`, `cargo install X`, "
+            "`go install X@latest`); system packages: `box install PKG` (every machine gets it, unlike `sudo apt`).\n"
+            "  `sudo` only for machine setup the task needs; never for other people's accounts, SSH, the firewall,\n"
+            "  networking or the kernel unless the user asked. Say what you ran.")
 
 
 def sudo_mode():
@@ -1305,6 +1308,22 @@ def sync_agent_files(notices=()):
             os.makedirs(os.path.dirname(p), exist_ok=True)
             with open(p, "w") as f:
                 f.write(new)
+    for rel in RETIRED_AGENT_FILES:
+        p = os.path.join(HOME, rel)
+        try:
+            with open(p) as f:
+                cur = f.read()
+        except OSError:
+            continue
+        b, e_ = cur.find(BEGIN), cur.find(END)
+        if b == -1 or e_ < b:
+            continue
+        rest = (cur[:b] + cur[e_ + len(END):]).strip()
+        if rest:
+            with open(p, "w") as f:
+                f.write(rest + "\n")
+        else:
+            os.unlink(p)
 
 
 def cmd_t3_wake(a):

@@ -1,0 +1,196 @@
+"""The check queue (lib/sbcheckq.py): which programs are heavy checks, and who runs next. Pure logic, no root."""
+import os
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(__file__))
+import sbtestenv  # noqa: E402,F401
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "lib"))
+import sbcheckq as q  # noqa: E402
+
+NM = "/home/a/proj/node_modules"
+
+
+class Classify(unittest.TestCase):
+    def c(self, line, env=None):
+        return q.classify(line.split(), env)
+
+    def test_js_checks(self):
+        cases = {
+            f"node {NM}/.bin/vitest run": "vitest",
+            f"node {NM}/vitest/vitest.mjs run src/a.test.ts": "vitest",
+            f"node {NM}/.bin/vitest": "vitest",                      # no TTY: runs once
+            f"/usr/local/bin/node {NM}/typescript/bin/tsc --noEmit -p .": "tsc",
+            f"node {NM}/.bin/tsc -b": "tsc",
+            f"node {NM}/@typescript/native-preview/bin/tsgo.js --noEmit": "tsgo",
+            f"node --max-old-space-size=8192 {NM}/eslint/bin/eslint.js .": "eslint",
+            f"node {NM}/@playwright/test/cli.js test --project=chromium": "playwright",
+            f"node {NM}/next/dist/bin/next build": "next build",
+            f"node {NM}/vite/bin/vite.js build": "vite build",
+            f"node {NM}/jest/bin/jest.js --ci": "jest",
+            f"node -r ts-node/register {NM}/mocha/bin/mocha.js": "mocha",
+            "bun test": "bun test",
+            "tsgo --noEmit": "tsgo",
+        }
+        for line, want in cases.items():
+            self.assertEqual(self.c(line), want, line)
+
+    def test_not_checks(self):
+        for line in [
+            f"node {NM}/.bin/vitest --watch", f"node {NM}/.bin/vitest dev", f"node {NM}/.bin/vitest --ui",
+            f"node {NM}/.bin/tsc --watch", f"node {NM}/.bin/tsc -w", f"node {NM}/.bin/tsc --version",
+            f"node {NM}/next/dist/bin/next dev", f"node {NM}/next/dist/bin/next start",
+            f"node {NM}/vite/bin/vite.js", f"node {NM}/vite/bin/vite.js preview",
+            f"node {NM}/@playwright/test/cli.js install chromium", f"node {NM}/@playwright/test/cli.js show-report",
+            f"node {NM}/.bin/eslint --version", "node server.js", "node", "node -e 1", "bun run dev", "bun x vite",
+            "/opt/sharedbox/agents/claude-code/current/bin/claude", "codex exec hi", "git status", "rg foo",
+            f"node {NM}/.bin/biome check .", f"node {NM}/.bin/oxlint .", "bun test --watch",
+        ]:
+            self.assertIsNone(self.c(line), line)
+
+    def test_python_rust_go(self):
+        cases = {
+            "python3 -m pytest -q tests": "pytest",
+            "/home/a/.venv/bin/python3.12 -m pytest": "pytest",
+            "python -m unittest discover -s tests": "unittest",
+            "/home/a/.venv/bin/python /home/a/.venv/bin/pytest -x": "pytest",
+            "pytest -n auto": "pytest",
+            "cargo test --workspace": "cargo test",
+            "cargo +nightly build --release": "cargo build",
+            "cargo clippy --all-targets": "cargo clippy",
+            "cargo nextest run": "cargo nextest",
+            "go test ./...": "go test",
+            "go build ./cmd/x": "go build",
+        }
+        for line, want in cases.items():
+            self.assertEqual(self.c(line), want, line)
+        for line in ["python3 -m pytest --collect-only", "python3 -m http.server", "python3 app.py", "cargo run",
+                     "cargo fmt", "cargo --version", "go run .", "go mod tidy", "pytest --version", "go version",
+                     "python3 -m pytest --version", "cargo nextest list"]:
+            self.assertIsNone(self.c(line), line)
+
+    def test_env_marks(self):
+        self.assertEqual(self.c("bash ./build.sh", {"TREEHOUSE_CHECKQ": "job"}), "heavy bash")
+        self.assertIsNone(self.c(f"node {NM}/.bin/vitest run", {"TREEHOUSE_CHECKQ": "off"}))
+
+    def test_slots(self):
+        self.assertEqual(q.slots({}, 8), 4)
+        self.assertEqual(q.slots({}, 2), 2)
+        self.assertEqual(q.slots({"CHECK_SLOTS": "auto"}, 32), 16)
+        self.assertEqual(q.slots({"CHECK_SLOTS": "0"}, 8), 0)
+        self.assertEqual(q.slots({"CHECK_SLOTS": "3"}, 8), 3)
+
+
+class QueueOrder(unittest.TestCase):
+    def test_fills_then_waits_then_admits_fairly(self):
+        Q = q.Queue(2)
+        self.assertEqual(Q.add(1, 1000, "vitest", 0), "run")
+        self.assertEqual(Q.add(2, 1000, "tsc", 1), "run")
+        self.assertEqual(Q.add(3, 1000, "eslint", 2), "wait")   # same account as the two running
+        self.assertEqual(Q.add(4, 2000, "pytest", 3), "wait")   # another account, later
+        self.assertEqual(Q.position(3), 1)
+        self.assertEqual(Q.position(4), 2)
+        self.assertEqual(Q.gone(1, 10), [4])                     # fewest running first: account 2000
+        self.assertEqual(Q.gone(2, 11), [3])
+        self.assertEqual(sorted(Q.running), [3, 4])
+        self.assertEqual(Q.running[4]["waited"], 7)
+
+    def test_no_jumping_the_line(self):
+        Q = q.Queue(1)
+        Q.add(1, 1000, "a", 0)
+        Q.add(2, 1000, "b", 1)
+        Q.running.clear()       # a slot frees but nobody was admitted yet
+        self.assertEqual(Q.add(3, 1000, "c", 2), "wait")         # waits behind 2
+        self.assertEqual(Q.admit(3), [2])
+
+    def test_hold_max(self):
+        Q = q.Queue(1, hold_max_s=100)
+        Q.add(1, 1000, "cargo build", 0)
+        self.assertEqual(Q.add(2, 1000, "vitest", 50), "wait")
+        self.assertEqual(Q.admit(99), [])
+        self.assertEqual(Q.admit(100), [2])                      # 1 stopped holding its slot
+
+    def test_off_and_release(self):
+        Q = q.Queue(0)
+        self.assertEqual(Q.add(1, 1000, "x", 0), "run")
+        Q = q.Queue(1)
+        Q.add(1, 1000, "a", 0)
+        Q.add(2, 1000, "b", 0)
+        Q.release(2, 5)
+        self.assertIn(2, Q.running)
+        self.assertEqual(Q.snapshot(5)["holding"], 2)
+
+    def test_snapshot_has_no_commands(self):
+        Q = q.Queue(1)
+        Q.add(1, 1000, "vitest", 0)
+        snap = Q.snapshot(3)
+        self.assertEqual(snap["running"], [{"pid": 1, "uid": 1000, "what": "vitest", "for_s": 3}])
+
+
+class ProcReaders(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.proc = self.tmp.name
+        os.makedirs(f"{self.proc}/42")
+        with open(f"{self.proc}/42/cmdline", "wb") as f:
+            f.write(b"node\0/x/node_modules/.bin/vitest\0run\0")
+        with open(f"{self.proc}/42/environ", "wb") as f:
+            f.write(b"PATH=/bin\0TREEHOUSE_CHECKQ=job\0SECRET=x\0")
+        with open(f"{self.proc}/42/status", "w") as f:
+            f.write("Name:\tnode\nState:\tT (stopped)\nPPid:\t7\nUid:\t1002\t1002\t1002\t1002\n"
+                    "SigPnd:\t0000000000000000\nShdPnd:\t0000000000004000\n")
+        with open(f"{self.proc}/42/cgroup", "w") as f:
+            f.write("0::/user.slice/user-1002.slice/user@1002.service/app.slice/x.scope\n")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_readers(self):
+        self.assertEqual(q.read_argv(42, self.proc), ["node", "/x/node_modules/.bin/vitest", "run"])
+        self.assertEqual(q.read_env(42, proc=self.proc), {"TREEHOUSE_CHECKQ": "job"})
+        st = q.read_status(42, self.proc)
+        self.assertEqual((st["uid"], st["ppid"], st["state"]), (1002, 7, "T"))
+        self.assertTrue(q.wants_to_die(st["pending"]))           # bit 15 = SIGTERM
+        self.assertFalse(q.wants_to_die(1 << 16))                # SIGSTKFLT: not a stop request
+        self.assertFalse(q.in_container(42, self.proc))
+        self.assertIsNone(q.read_argv(99, self.proc))
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class Moving(unittest.TestCase):
+    def test_kind(self):
+        cases = {"npm test": "test", "pnpm run typecheck": "pure", "pnpm lint --fix": None, "npx tsc --noEmit": "pure",
+                 "npx -y tsc -b": None, "npx eslint .": "pure", "npx eslint --fix .": None, "cargo clippy": "pure",
+                 "cargo build": None, "pytest -x": "test", "npm run build": None, "bunx vitest run": "test",
+                 "python3 train.py": None, "pnpm exec vitest run": "test", "go vet ./...": "pure", "": None}
+        for line, want in cases.items():
+            self.assertEqual(q.kind(line.split()), want, line)
+
+    def test_queue_full(self):
+        self.assertFalse(q.queue_full(None, 100))
+        self.assertFalse(q.queue_full({"ts": 10, "slots": 2, "holding": 2, "waiting": []}, 100))   # stale
+        self.assertTrue(q.queue_full({"ts": 90, "slots": 2, "holding": 2, "waiting": []}, 100))
+        self.assertTrue(q.queue_full({"ts": 90, "slots": 2, "holding": 1, "waiting": [{}]}, 100))
+        self.assertFalse(q.queue_full({"ts": 90, "slots": 2, "holding": 1, "waiting": []}, 100))
+        self.assertEqual(q.checks_summary({"ts": 90, "slots": 4, "holding": 3, "waiting": [{}, {}]}, 100),
+                         {"slots": 4, "holding": 3, "waiting": 2})
+        self.assertIsNone(q.checks_summary({"ts": 10, "slots": 4}, 100))
+
+    def test_score_and_prep(self):
+        import sbmulti
+        base = {"ncpu": 8, "load1": 1.0, "level": "calm", "mem": 40, "disk_free": 50}
+        self.assertEqual(sbmulti.score(base), 7.0)
+        self.assertEqual(sbmulti.score({**base, "checks": {"slots": 4, "holding": 4, "waiting": 0}}), 0.0)
+        self.assertEqual(sbmulti.score({**base, "checks": {"slots": 4, "holding": 2, "waiting": 1}}), 2.0)
+        self.assertEqual(sbmulti.score({**base, "checks": None}), 7.0)
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(sbmulti.auto_prep(d), "")
+            open(os.path.join(d, "package-lock.json"), "w").close()
+            self.assertIn("npm ci", sbmulti.auto_prep(d))
+            open(os.path.join(d, "pnpm-lock.yaml"), "w").close()
+            self.assertIn("pnpm install --frozen-lockfile", sbmulti.auto_prep(d))

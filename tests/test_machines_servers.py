@@ -243,6 +243,31 @@ class Rules(unittest.TestCase):
         self.assertIn("No sudo, ever", box.rule_fields()["sudo_section"])
 
 
+class RuleFiles(unittest.TestCase):
+    def test_rules_not_in_home_agents_md(self):
+        """~/AGENTS.md is read by Claude Code and opencode on top of their own files: the rules went in twice."""
+        home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, home)
+        for k, v in (("HOME", home), ("render_rules", lambda notices=(): "RULES\n"), ("team_rules", lambda: "")):
+            self.addCleanup(setattr, box, k, getattr(box, k))
+            setattr(box, k, v)
+        old = f"{box.BEGIN}\nOLD RULES\n{box.END}\n"
+        with open(os.path.join(home, "AGENTS.md"), "w") as f:
+            f.write(old)
+        os.makedirs(os.path.join(home, "keep"))
+        with open(os.path.join(home, "keep", "AGENTS.md"), "w") as f:
+            f.write(old)
+        box.sync_agent_files()
+        self.assertFalse(os.path.exists(os.path.join(home, "AGENTS.md")))          # only our block: removed
+        self.assertIn("RULES", read(os.path.join(home, ".claude", "CLAUDE.md")))
+        self.assertIn("RULES", read(os.path.join(home, ".codex", "AGENTS.md")))
+        with open(os.path.join(home, "AGENTS.md"), "w") as f:
+            f.write(old + "\n# my own notes\n")
+        box.sync_agent_files()
+        self.assertEqual(read(os.path.join(home, "AGENTS.md")), "# my own notes\n")  # the user's text is kept
+        self.assertEqual(read(os.path.join(home, "keep", "AGENTS.md")), old)         # never outside the home's own
+
+
 class Netplan(unittest.TestCase):
     def test_wired_ports_get_dhcp_without_a_mac(self):
         text = read(os.path.join(ROOT, "etc", "netplan-wired.yaml"))

@@ -40,12 +40,18 @@ import urllib.request
 API_TIMEOUT = 3
 SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=15",
             "-o", "ServerAliveCountMax=4", "-o", "StrictHostKeyChecking=accept-new"]
-LOCKFILES = ("package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lockb", "uv.lock", "poetry.lock",
+LOCKFILES = ("package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lockb", "bun.lock", "uv.lock", "poetry.lock",
              "requirements.txt", "requirements-dev.txt", "Pipfile.lock", "Cargo.lock", "go.sum", "Gemfile.lock",
              "composer.lock")
 # never copied when the folder isn't a git repo (no .gitignore to go by); rebuilt on the other side instead
 NONGIT_EXCLUDES = ("node_modules", ".venv", "venv", "__pycache__", "target", ".next", ".cache", "dist", "build",
                    ".pytest_cache", ".mypy_cache", ".turbo", ".gradle")
+# --prep auto (the default): install the project's dependencies on the other machine, picked by its lockfile
+AUTO_PREP = [("pnpm-lock.yaml", "pnpm install --frozen-lockfile --prefer-offline"),
+             ("bun.lock", "bun install --frozen-lockfile"), ("bun.lockb", "bun install --frozen-lockfile"),
+             ("package-lock.json", "npm ci --prefer-offline --no-audit --no-fund"),
+             ("yarn.lock", "corepack yarn install --immutable || yarn install --frozen-lockfile"),
+             ("uv.lock", "uv sync --frozen"), ("poetry.lock", "poetry install --no-interaction")]
 REMOTE_BEAT = 1.5   # another machine must have this many times our free capacity...
 REMOTE_MIN = 1.0    # ...and at least this many free (speed-weighted) cores more, to be worth a sync
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -70,11 +76,20 @@ def speeds(cfg):
 
 def local_summary(sb, name):
     """This machine's numbers, in the same shape as a peer's /api/box answer."""
+    import sbcheckq
     b = sb.box_load()
     mem = round(100 * (1 - b["mem_avail"] / b["mem_total"]), 1) if b["mem_total"] else None
     free = round(100 * b["disk_free"] / b["disk_total"], 1) if b.get("disk_total") else None
     return {"v": 1, "name": name, "ncpu": b["ncpu"], "load1": round(b["loadavg"][0], 2), "level": b["level"],
-            "mem": mem, "disk_free": free}
+            "mem": mem, "disk_free": free, "checks": sbcheckq.checks_summary(sbcheckq.read_state())}
+
+
+def auto_prep(root):
+    """The dependency install for --prep auto, from the project's lockfile ("" when there's none to run)."""
+    for name, cmd in AUTO_PREP:
+        if os.path.exists(os.path.join(root, name)):
+            return cmd
+    return ""
 
 
 def fetch_box(ip, port, timeout=API_TIMEOUT):
@@ -104,6 +119,10 @@ def score(d, speed=1.0):
     free *= {"busy": 0.3, "moderate": 0.7}.get(d.get("level"), 1.0)
     if isinstance(d.get("disk_free"), (int, float)) and d["disk_free"] < 5:
         free = 0.0
+    c = d.get("checks")
+    if isinstance(c, dict) and c.get("slots"):  # a full check queue: a new check would only wait there
+        open_slots = c["slots"] - (c.get("holding") or 0) - (c.get("waiting") or 0)
+        free = 0.0 if open_slots <= 0 else min(free, open_slots * ncpu / c["slots"] * speed)
     return round(free, 2)
 
 
@@ -216,9 +235,12 @@ def cmd_boxes(sb, cfg, user, home, as_json=False):
         if not d:
             print(f"  {r['name']:<14} {r['ip']:<16} down: {r['why']}")
             continue
+        c = d.get("checks") if isinstance(d.get("checks"), dict) else None
+        cq = (f"checks {c.get('holding', 0)}/{c['slots']}" + (f" +{c['waiting']} waiting" if c.get("waiting") else "")
+              + "  ") if c and c.get("slots") else ""
         print(f"  {r['name'] + tag:<20} {d.get('ncpu', '?')} cpus  load {d.get('load1', '?'):<5} "
               f"{d.get('level', ''):<9} mem {d.get('mem', '?')}%  disk free {d.get('disk_free', '?')}%  "
-              f"room {r['score']}" + ("" if r["ok"] else f"  ({r['why']})"))
+              f"{cq}room {r['score']}" + ("" if r["ok"] else f"  ({r['why']})"))
     print(f"best place for heavy work now: {best}" + (" (here)" if best == me else
                                                       "  ->  box run --anywhere -- CMD"))
 
@@ -285,7 +307,9 @@ def remote_script(rel, sub, cmd, env=None, prep="", key=""):
                   "fi"]
     # a background job in a non-interactive sh gets stdin from /dev/null, so hand ssh's stdin to the watcher as fd 3
     lines += ["exec 3<&0",
-              f"setsid env SHAREDBOX_REMOTE=1 {envs} sh -c {q(shlex.join(cmd))} </dev/null 3<&- &",
+              # through that machine's `heavy` when it has one: its check queue and memory group
+              'H=$(command -v heavy || true)',
+              f"setsid env SHAREDBOX_REMOTE=1 {envs} $H sh -c {q(shlex.join(cmd))} </dev/null 3<&- &",
               "p=$!",
               "( cat <&3; kill -TERM -$p ) >/dev/null 2>&1 &",  # no output fds: ssh closes when CMD ends
               "w=$!",
@@ -298,6 +322,9 @@ def remote_script(rel, sub, cmd, env=None, prep="", key=""):
 def run_local(cmd, why, box_bin):
     if why:
         print(f"box run: running here ({why})", file=sys.stderr, flush=True)
+    if os.environ.get("TREEHOUSE_HEAVY_HERE") == "1":  # came from `heavy`: back to it, so it takes a slot here
+        os.environ.pop("TREEHOUSE_CHECKQ", None)
+        os.execvp(box_bin, [box_bin, "heavy", "--", *cmd])
     os.execvp(cmd[0], cmd)
 
 
@@ -378,6 +405,8 @@ def cmd_run(sb, cfg, user, home, a, box_bin):
         ready[name] = (dest, rel) if not err else None
         if err:
             print(f"box run: {name}: {err}; its shards run here", file=sys.stderr, flush=True)
+    if a.prep == "auto":
+        a.prep = auto_prep(root)
     key = prep_key(root, a.prep) if a.prep else ""
 
     def one(i, name, prefix):
@@ -534,7 +563,8 @@ def add_parsers(s, sb, cfg, user, home, box_bin):
     g.add_argument("--anywhere", action="store_true", help="the default: pick the machine with the most room")
     g.add_argument("--on", metavar="NAME", help="this machine by name")
     x.add_argument("--shards", type=int, default=1, help="split into N runs (env BOX_SHARD/BOX_SHARDS)")
-    x.add_argument("--prep", default="", help="setup run there only when lockfiles change, e.g. 'npm ci'")
+    x.add_argument("--prep", default="auto", help="setup run there only when lockfiles change (default auto: the "
+                   "lockfile's install, e.g. pnpm install / npm ci / uv sync; '' for none)")
     x.add_argument("--back", action="append", default=[], help="path to copy back afterwards (repeatable)")
     x.add_argument("--git", action="store_true", help="also sync .git (for commands that need history)")
     x.add_argument("cmd", nargs="...")

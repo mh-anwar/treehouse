@@ -77,6 +77,17 @@ repo, `~/.claude`, `~/.codex`, `~/.t3`. A cache whose tool is running right now 
 - Heavy work: run builds, test suites and data jobs as `heavy -- CMD` (e.g. `heavy -- npm test`). It runs in its own
   group: if memory runs out, that job stops, not your agent session, and your quick commands stay fast meanwhile.
   Output and exit code are unchanged.
+- Checks take turns: at most {check_slots} test runs, type checks, lints and builds run at once on the machine
+  (vitest, jest, playwright test, tsc, eslint, next/vite build, pytest, cargo build/test/check/clippy, go test/build,
+  anything under `heavy`), whoever started them and however. A new one over that is paused before it does any
+  work, prints `[treehouse] ... waits its turn (#N in line)`, and starts by itself when a slot frees (the account with
+  the fewest running checks first). It isn't hung: leave it, or run it in the background and do other work.
+  Watch modes and dev servers don't count; a check stops holding its slot after {check_hold} minutes.
+- Other machines: when this one's slots are full, `heavy` runs type checks and lints that change no file
+  (`tsc --noEmit`, `eslint` without `--fix`, `pnpm typecheck`/`lint`, `cargo check`/`clippy`, `go vet`) on the
+  machine with free slots (`box run`: the project is copied there, its dependencies installed once, output streamed
+  back). `heavy --anywhere -- CMD` moves test runs too: only for tests that don't need this machine's databases or
+  servers. Builds stay here (their output belongs here). `box boxes` shows every machine's slots.
 
 @@ git
 Faster clones and CI. Measured on this machine (ruff, a medium repo): full clone 17 s / 245 MB, blobless 9 s / 68 MB,

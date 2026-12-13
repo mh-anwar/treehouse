@@ -1,0 +1,317 @@
+#!/usr/bin/python3 -I
+"""sharedbox-checkq: heavy checks take turns on this machine (root service; logic and rationale in sbcheckq.py).
+
+  sharedbox-checkq                 run the queue (sharedbox-checkq.service)
+  sharedbox-checkq --observe       only log what it would queue (changes nothing)
+  sharedbox-checkq --only-test     only touch processes with TREEHOUSE_CHECKQ_TEST=1 in their environment
+
+It hears every program start from the kernel (the proc connector, so nothing is missed between polls; /proc is
+polled every second when that isn't available). A new check over CHECK_SLOTS is stopped (SIGSTOP) before it does
+any work and continued (SIGCONT) when a slot frees: the account with the fewest running checks first, then the
+oldest. Its stderr, when it's a pipe or a terminal, gets one line saying it waits and one when it starts. A waiting
+check that is sent HUP/INT/QUIT/TERM is continued at once so it can exit. The state is in /run/sharedbox/checkq.json
+(no names or commands of other accounts: uid and the tool's name only). CHECK_SLOTS=0 turns the queue off.
+"""
+
+import os
+import select
+import signal
+import socket
+import stat
+import struct
+import sys
+import threading
+import time
+
+sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", "/usr/lib/sharedbox"))
+import sbcommon as sb  # noqa: E402
+import sbcheckq as q  # noqa: E402
+
+STATE = "/run/sharedbox/checkq.json"
+NETLINK_CONNECTOR = 11
+CN_IDX_PROC = 1
+PROC_CN_MCAST_LISTEN = 1
+PROC_EVENT_EXEC = 0x00000002
+PROC_EVENT_EXIT = 0x80000000
+MIN_UID = 1000
+HOST = socket.gethostname()
+
+
+def log(msg):
+    print(time.strftime("%H:%M:%S ") + msg, flush=True)
+
+
+def connector():
+    """A netlink socket subscribed to process events, or None (no CAP_NET_ADMIN, no kernel support)."""
+    try:
+        s = socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM, NETLINK_CONNECTOR)
+        s.bind((os.getpid(), CN_IDX_PROC))
+        op = struct.pack("=I", PROC_CN_MCAST_LISTEN)
+        cn = struct.pack("=IIIIHH", CN_IDX_PROC, 1, 0, 0, len(op), 0) + op
+        nl = struct.pack("=IHHII", 16 + len(cn), 3, 0, 0, os.getpid()) + cn   # NLMSG_DONE
+        s.send(nl)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20)
+        return s
+    except OSError as e:
+        log(f"proc connector unavailable ({e}); polling /proc every second")
+        return None
+
+
+def events(s):
+    """[(kind, pid)] from one netlink read: ("exec", pid) / ("exit", pid). Threads are skipped."""
+    try:
+        data = s.recv(65536)
+    except BlockingIOError:
+        return []
+    except OSError as e:  # ENOBUFS: the kernel dropped events while we were slow; the next poll catches up
+        log(f"proc connector: {e}")
+        return [("resync", 0)]
+    out = []
+    off = 0
+    while off + 16 <= len(data):
+        ln = struct.unpack_from("=I", data, off)[0]
+        if ln < 16:
+            break
+        base = off + 16 + 20   # nlmsghdr + cn_msg
+        if base + 16 <= off + ln:
+            what = struct.unpack_from("=I", data, base)[0]
+            if what in (PROC_EVENT_EXEC, PROC_EVENT_EXIT):
+                pid, tgid = struct.unpack_from("=ii", data, base + 16)
+                if pid == tgid:
+                    out.append(("exec" if what == PROC_EVENT_EXEC else "exit", tgid))
+        off += (ln + 3) & ~3
+    return out
+
+
+def tell(pid, text):
+    """One line on the process's stderr, only when that's a pipe or a terminal (never a file: root mustn't append to
+    files through someone's fd, and an fd opened read-only is refused by the flags check)."""
+    fd_path = f"/proc/{pid}/fd/2"
+    try:
+        target = os.readlink(fd_path)
+        if not (target.startswith("pipe:") or target.startswith("/dev/pts/")):
+            return
+        with open(f"/proc/{pid}/fdinfo/2") as f:
+            flags = int(next(ln for ln in f if ln.startswith("flags:")).split()[1], 8)
+        if flags & os.O_ACCMODE == os.O_RDONLY:
+            return
+        fd = os.open(fd_path, os.O_WRONLY | os.O_APPEND | os.O_NONBLOCK | os.O_NOCTTY)
+        try:
+            if stat.S_ISFIFO(os.fstat(fd).st_mode) or stat.S_ISCHR(os.fstat(fd).st_mode):
+                os.write(fd, (f"[treehouse] {text}\n").encode())
+        finally:
+            os.close(fd)
+    except (OSError, StopIteration, ValueError):
+        pass
+
+
+class Daemon:
+    def __init__(self, observe=False, only_test=False):
+        cfg = sb.load_config()
+        self.queue = q.Queue(q.slots(cfg, os.cpu_count()), sb.cfg_int(cfg, "CHECK_HOLD_MAX_MIN") * 60 or 1800)
+        self.observe, self.only_test = observe, only_test
+        self.wrote = 0.0
+        self.peers_line = ""
+
+    def watch_peers(self):
+        """Every 30 s: which other machine (BOXES) has a free check slot, for the waiting message."""
+        import sbmulti
+        cfg = sb.load_config()
+        port = cfg.get("WEB_PORT", "8090")
+        me = sb.tailscale_ip4()
+        while True:
+            try:
+                self.peers_line = self.peer_line(sbmulti, cfg, port, me)
+            except Exception as e:  # noqa: BLE001 - the hint is optional; never stop the queue over it
+                log(f"peers: {e!r}")
+            time.sleep(30)
+
+    @staticmethod
+    def peer_line(sbmulti, cfg, port, me):
+        if True:
+            free = []
+            for name, ip in sb.boxes(cfg).items():
+                if ip == me:
+                    continue
+                d, _ = sbmulti.fetch_box(ip, port)
+                c = (d or {}).get("checks")
+                if isinstance(c, dict) and c.get("slots"):
+                    n = c["slots"] - (c.get("holding") or 0) - (c.get("waiting") or 0)
+                    if n > 0:
+                        free.append((n, name))
+            if not free:
+                return ""
+            n, name = max(free)
+            return (f" {name} has {n} free: `heavy --anywhere -- CMD` runs checks that don't need this machine's "
+                    "databases or servers there.")
+
+    def owner_of_check(self, pid):
+        """Is an ancestor already a tracked check (then this process is part of it)?"""
+        p = pid
+        for _ in range(32):
+            st = q.read_status(p)
+            if not st or st.get("ppid", 0) <= 1:
+                return False
+            p = st["ppid"]
+            if self.queue.tracked(p):
+                return True
+        return False
+
+    def on_exec(self, pid, now):
+        if self.queue.tracked(pid) or not self.queue.slots:
+            return
+        st = q.read_status(pid)
+        if not st or st["uid"] < MIN_UID:
+            return
+        argv = q.read_argv(pid)
+        if not argv:
+            return
+        env = q.read_env(pid)
+        if self.only_test and env.get("TREEHOUSE_CHECKQ_TEST") != "1":
+            return
+        what = q.classify(argv, env)
+        if not what or q.in_container(pid) or self.owner_of_check(pid):
+            return
+        verdict = self.queue.add(pid, st["uid"], what, now)
+        if verdict == "wait":
+            if self.observe:
+                log(f"would queue {pid} uid {st['uid']} {what} (#{self.queue.position(pid)})")
+                self.queue.release(pid, now)
+                return
+            try:
+                os.kill(pid, signal.SIGSTOP)
+            except ProcessLookupError:
+                self.queue.gone(pid, now)
+                return
+            n = len(self.queue.counted(now))
+            tell(pid, f"{n} checks already run on {HOST}; this {what} waits its turn (#{self.queue.position(pid)} in "
+                      "line) and starts by itself. Don't stop it; do other work meanwhile."
+                      + self.peers_line)
+            log(f"queued {pid} uid {st['uid']} {what} (#{self.queue.position(pid)})")
+        else:
+            log(f"running {pid} uid {st['uid']} {what}")
+        self.write_state(now)
+
+    def resume(self, pids, now):
+        for pid in pids:
+            rec = self.queue.running.get(pid) or {}
+            try:
+                os.kill(pid, signal.SIGCONT)
+            except ProcessLookupError:
+                self.queue.gone(pid, now)
+                continue
+            tell(pid, f"starting {rec.get('what', 'the check')} now (waited {int(rec.get('waited', 0))} s)")
+            log(f"resumed {pid} after {int(rec.get('waited', 0))} s")
+
+    def on_exit(self, pid, now):
+        if self.queue.tracked(pid):
+            self.resume(self.queue.gone(pid, now), now)
+            self.write_state(now)
+
+    def tick(self, now):
+        """Every second: drop the dead (missed exit events), let killed waiters go, admit anyone a slot freed for
+        (a check that outlived CHECK_HOLD_MAX_MIN stops holding one)."""
+        for pid in list(self.queue.running) + list(self.queue.waiting):
+            if not os.path.exists(f"/proc/{pid}"):
+                self.queue.gone(pid, now)
+        for pid in list(self.queue.waiting):
+            st = q.read_status(pid)
+            if st and q.wants_to_die(st["pending"]):
+                self.queue.release(pid, now)
+                try:
+                    os.kill(pid, signal.SIGCONT)
+                except ProcessLookupError:
+                    pass
+                log(f"let {pid} go: it was told to stop while waiting")
+        self.resume(self.queue.admit(now), now)
+        if now - self.wrote >= 5:
+            self.write_state(now)
+
+    def scan(self, now):
+        """Polling fallback (and resync after dropped events): look at every process once."""
+        for d in os.listdir("/proc"):
+            if d.isdigit():
+                self.on_exec(int(d), now)
+
+    def write_state(self, now):
+        self.wrote = now
+        snap = self.queue.snapshot(now)
+        snap["ts"] = int(time.time())
+        try:
+            os.makedirs(os.path.dirname(STATE), exist_ok=True)
+            sb.write_json(STATE, snap, mode=0o644)
+        except OSError:
+            pass
+
+    def release_all(self):
+        """On shutdown nothing stays stopped."""
+        for pid in list(self.queue.waiting):
+            try:
+                os.kill(pid, signal.SIGCONT)
+            except ProcessLookupError:
+                pass
+        self.queue.waiting.clear()
+
+    def recover(self):
+        """A previous run that died without cleaning up (SIGKILL, OOM) may have left checks stopped: continue
+        every process its state file lists as waiting."""
+        snap = q.read_state(STATE) or {}
+        for r in snap.get("waiting") or []:
+            pid = r.get("pid") if isinstance(r, dict) else None
+            st = q.read_status(pid) if isinstance(pid, int) else None
+            if st and st.get("state") == "T" and st.get("uid") == r.get("uid"):
+                try:
+                    os.kill(pid, signal.SIGCONT)
+                    log(f"continued {pid}, left stopped by an earlier run")
+                except ProcessLookupError:
+                    pass
+
+    def run(self):
+        self.recover()
+        if len(sb.boxes(sb.load_config())) > 1:
+            threading.Thread(target=self.watch_peers, daemon=True).start()
+        s = connector()
+        if s:
+            s.setblocking(False)
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+        log(f"{self.queue.slots} slots{' (observe only)' if self.observe else ''}"
+            f"{' (test processes only)' if self.only_test else ''}")
+        last = 0.0
+        try:
+            while True:
+                now = time.monotonic()
+                if s:
+                    r, _, _ = select.select([s], [], [], 1.0)
+                    if r:
+                        for kind, pid in events(s):
+                            now = time.monotonic()
+                            if kind == "exec":
+                                self.on_exec(pid, now)
+                            elif kind == "exit":
+                                self.on_exit(pid, now)
+                            else:
+                                self.scan(now)
+                else:
+                    time.sleep(1.0)
+                    self.scan(time.monotonic())
+                now = time.monotonic()
+                if now - last >= 1.0:
+                    self.tick(now)
+                    last = now
+        finally:
+            self.release_all()
+            self.write_state(time.monotonic())
+
+
+def main():
+    if os.geteuid() != 0:
+        sys.exit("sharedbox-checkq: must run as root")
+    args = sys.argv[1:]
+    if any(a in ("-h", "--help") for a in args):
+        print(__doc__)
+        return
+    Daemon(observe="--observe" in args, only_test="--only-test" in args).run()
+
+
+if __name__ == "__main__":
+    main()

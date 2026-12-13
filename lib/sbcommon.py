@@ -239,6 +239,10 @@ DEFAULTS = {
     # are stopped (lib/sbdbidle.py); 0 = never
     "DB_IDLE_STOP_HOURS": "2",
     "DOCKER_JOB_SLOTS": "auto", "DOCKER_JOB_MEM": "auto",
+    # heavy checks (test runs, type checks, lints, builds) that may run at once on the machine; more wait their turn
+    # (lib/sharedbox-checkq). auto = half the cores, at least 2; 0 = no queue. A check holds its slot at most
+    # CHECK_HOLD_MAX_MIN minutes (long builds and hung runs can't block the queue)
+    "CHECK_SLOTS": "auto", "CHECK_HOLD_MAX_MIN": "30",
     # a T3 on an older version than the box's restarts once nothing has run in it for this many minutes
     "T3_RESTART_QUIET_MIN": "20",
     # the owner's T3 under `box t3`: sb-t3.socket holds the public port (OWNER_T3_PORT, else 3773) and T3 itself

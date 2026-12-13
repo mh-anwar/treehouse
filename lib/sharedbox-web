@@ -33,6 +33,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", "/usr/lib/sharedbox"))
 import sbcommon as sb  # noqa: E402
+import sbcheckq  # noqa: E402
 import sbconnect  # noqa: E402
 import sbrunning  # noqa: E402
 import sbwhere  # noqa: E402
@@ -1752,6 +1753,7 @@ def box_summary():
          "t3": "" if not t3.isdigit() else PUBLIC + "/_box/app" if PUBLIC else f"http://{ip}:{t3}"}
     # every account's T3 Code version and state (the janitor tick's t3.json): the owner's Machines card shows drift
     t3s = sb.read_json(sb.T3_STATE, {}) or {}
+    d["checks"] = sbcheckq.checks_summary(sbcheckq.read_state())
     d["t3_target"] = str(t3s.get("target") or sb.t3_box_version())
     d["t3_accounts"] = {n: {"v": str(r.get("version") or ""), "s": str(r.get("state") or "")}
                         for n, r in (t3s.get("accounts") or {}).items() if isinstance(r, dict)}
@@ -1802,6 +1804,11 @@ def clean_summary(d):
     for k in ("dashboard", "t3"):
         u = d.get(k)
         out[k] = safe_url(u) if isinstance(u, str) and len(u) <= 300 else ""
+    c = d.get("checks")
+    out["checks"] = ({k: int(c[k]) for k in ("slots", "holding", "waiting")}
+                     if isinstance(c, dict) and all(isinstance(c.get(k), int) and not isinstance(c.get(k), bool)
+                                                    and 0 <= c[k] <= 10000 for k in ("slots", "holding", "waiting"))
+                     else None)
     tv = d.get("t3_target")
     out["t3_target"] = tv if isinstance(tv, str) and sb.T3_VERSION_RE.fullmatch(tv) else ""
     acc = d.get("t3_accounts")
