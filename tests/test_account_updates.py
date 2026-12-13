@@ -67,7 +67,8 @@ class AccountUpdates(unittest.TestCase):
                 patch.object(tools.pwd, "getpwuid", side_effect=lambda u: self.homes[u]), \
                 patch.object(tools, "account_processes", return_value=busy), \
                 patch.object(tools.shutil, "which", side_effect=lambda n, path=None: f"/usr/bin/{n}"), \
-                patch.object(tools.sb, "log_event", side_effect=lambda *a, **k: self.events.append((a, k))), \
+                patch.object(tools.sb, "log_event", autospec=True,
+                             side_effect=lambda *a, **k: self.events.append((a, k))), \
                 patch.object(tools.subprocess, "run", side_effect=fake_run):
             tools.account_updates(cfg or {}, False)
         return [(c[1], c[5:]) for c in calls]   # (--reuid=..., [exe, args...])
@@ -95,6 +96,11 @@ class AccountUpdates(unittest.TestCase):
         self.assertEqual(tools.busy_with([server, venv_py], uv_rule), "python")
         self.assertEqual(tools.busy_with([native], uv_rule), "ruff")
         self.assertEqual(tools.busy_with([("rustc", [])], tools.account_plan("rust", home)[1]), "rustc")
+
+    def test_one_accounts_error_does_not_stop_the_others(self):
+        with patch.object(tools, "updated_lines", side_effect=[RuntimeError("boom")] + [[]] * 10):
+            calls = self.run_updates(busy={})
+        self.assertIn(("--reuid=2002", ["/usr/bin/pipx", "upgrade-all"]), calls)
 
     def test_kinds_can_be_turned_off(self):
         self.assertEqual(self.run_updates(busy={}, cfg={"TOOLS_ACCOUNT_UPDATES": "pipx"}),
