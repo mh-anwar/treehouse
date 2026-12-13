@@ -1,0 +1,14 @@
+[Unit]
+Description=treehouse check queue: test runs, type checks, lints and builds take turns (CHECK_SLOTS)
+
+[Service]
+ExecStart=/usr/lib/sharedbox/sharedbox-checkq
+OOMScoreAdjust=-900
+ManagedOOMPreference=omit
+CPUWeight=200
+MemoryMax=128M
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

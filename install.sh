@@ -151,9 +151,9 @@ command -v setfacl >/dev/null || warn "setfacl not found (package acl): files fr
 # ---------- files ----------
 say "files"
 do_ install -d -m 755 "$LIB" "$SHARE" "$ETC"
-for f in sbcommon.py sbclean.py sbweekly.py sbmail.py sbaudit.py sbdistro.py sbqr.py sbaccess.py sbcloudflare.py sbshared.py sbconnect.py sbteam.py sbmulti.py sbfed.py sbrunning.py sbmsg.py sbwhere.py sbtelegram.py sbprojects.py sbme.py sbtelemetry.py sbreport.py sbhackathon.py sbdbidle.py; do do_ install -m 644 "$SRC/lib/$f" "$LIB/$f"; done
+for f in sbcommon.py sbclean.py sbweekly.py sbmail.py sbaudit.py sbdistro.py sbqr.py sbaccess.py sbcloudflare.py sbshared.py sbconnect.py sbteam.py sbmulti.py sbfed.py sbrunning.py sbmsg.py sbwhere.py sbtelegram.py sbprojects.py sbme.py sbtelemetry.py sbreport.py sbhackathon.py sbdbidle.py sbcheckq.py; do do_ install -m 644 "$SRC/lib/$f" "$LIB/$f"; done
 for f in box sharedbox-admin sharedbox-janitor sharedbox-web sharedbox-tools sharedbox-health sharedbox-update \
-         sharedbox-gate sharedbox-tune sharedbox-backup sharedbox-netguard; do
+         sharedbox-gate sharedbox-tune sharedbox-backup sharedbox-checkq sharedbox-netguard; do
     do_ install -m 755 "$SRC/lib/$f" "$LIB/$f"
 done
 # shell helpers (bin/: not Python, so they stay out of lib/'s lint and compile checks)
@@ -395,6 +395,10 @@ fi
 # shared servers: slice limits, folder owners, SHARED_GROUP = friends + admins (never starts/stops a server)
 do_ systemctl enable --now sharedbox-provision.path sharedbox-requests.path sharedbox-janitor.timer \
     sharedbox-tools-update.timer sharedbox-tick.timer
+# check queue: test runs, type checks, lints and builds take turns (CHECK_SLOTS). A restart continues anything it
+# had paused, then picks up the new code.
+do_ systemctl enable sharedbox-checkq.service
+do_ systemctl restart sharedbox-checkq.service || warn "the check queue didn't start (journalctl -u sharedbox-checkq)"
 # federation (same accounts on every box in BOXES): a signing key once, then a 5-minute timer that does nothing
 # until another box is trusted (sharedbox-admin fed-trust; docs/multibox.md)
 do_ "$LIB/sharedbox-admin" fed-init

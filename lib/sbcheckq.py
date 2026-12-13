@@ -1,0 +1,381 @@
+"""The check queue's logic (lib/sharedbox-checkq runs it as root): which processes are heavy checks, and who runs next.
+
+Dozens of agents each starting a full type check, test suite or build at the same moment froze machines (load
+100-260 on 8 cores, the memory guard stopping half of them, agents rerunning what was stopped). Asking agents to
+use `heavy` wasn't enough: over two weeks ~12% of checks went through it. So the queue is automatic: every new
+program is classified when it starts (exec), and a check that would exceed CHECK_SLOTS on the machine is paused
+right there, before it does any work, and resumed when a slot frees. Its stderr gets one line saying so.
+
+A check is the top process of a test run, type check, lint or build (vitest, jest, mocha, playwright test, tsc,
+tsgo, eslint, next/vite/webpack build, bun test, pytest, python -m unittest, cargo build/test/check/clippy/nextest/
+bench, go build/test/vet) or anything started with `heavy`. Watch modes, dev servers, --version/--help are not.
+Processes started by a check (vitest's workers, cargo's rustc) are part of it. Containers have their own queue
+(bin/sharedbox-docker), system accounts and TREEHOUSE_CHECKQ=off are left alone.
+
+Stdlib only; no I/O except the small /proc readers at the bottom, which take the proc root as an argument.
+"""
+
+import os
+import re
+
+# argv[0] basenames that run scripts: the script decides what it is
+SCRIPT_RUNNERS = re.compile(r"^(node|nodejs|node\d+|bun|deno)$")
+NODE_OPTS_WITH_VALUE = {"-r", "--require", "--import", "--loader", "--experimental-loader", "-C", "--conditions",
+                        "--env-file", "--input-type", "--title"}
+PYTHON = re.compile(r"^python(\d(\.\d+)?)?$")
+NEVER = {"--version", "-v", "-V", "--help", "-h", "--init", "--showConfig", "--listFiles", "--list"}
+WATCH = {"--watch", "-w", "--watchAll", "--ui", "serve", "dev", "watch", "start", "preview", "--serve"}
+# script basename (without .js/.mjs/.cjs) -> (label, subcommand needed or None)
+JS_TOOLS = {
+    "vitest": ("vitest", None), "jest": ("jest", None), "jest-cli": ("jest", None), "mocha": ("mocha", None),
+    "_mocha": ("mocha", None), "tsc": ("tsc", None), "tsgo": ("tsgo", None), "eslint": ("eslint", None),
+    "playwright": ("playwright", "test"), "next": ("next build", "build"), "vite": ("vite build", "build"),
+    "webpack": ("webpack", None), "webpack-cli": ("webpack", None), "nx": ("nx", None), "turbo": ("turbo", None),
+}
+# paths inside packages that are the CLI itself (node_modules/<pkg>/<path>)
+JS_PATHS = [
+    (re.compile(r"/vitest/(vitest\.mjs|dist/cli)"), "vitest", None),
+    (re.compile(r"/jest(-cli)?/bin/jest"), "jest", None),
+    (re.compile(r"/typescript/bin/tsc$"), "tsc", None),
+    (re.compile(r"/@typescript/native-preview/bin/tsgo"), "tsgo", None),
+    (re.compile(r"/eslint/bin/eslint"), "eslint", None),
+    (re.compile(r"/@playwright/test/cli\.js$|/playwright(-core)?/cli\.js$"), "playwright", "test"),
+    (re.compile(r"/next/dist/bin/next$"), "next build", "build"),
+    (re.compile(r"/vite/bin/vite\.js$"), "vite build", "build"),
+    (re.compile(r"/mocha/bin/(_)?mocha"), "mocha", None),
+]
+NATIVE = {
+    "tsgo": ("tsgo", None),
+    "cargo": ("cargo", {"build", "b", "test", "t", "check", "c", "clippy", "nextest", "bench"}),
+    "go": ("go", {"build", "test", "vet"}),
+    "pytest": ("pytest", None), "py.test": ("pytest", None),
+}
+
+
+def _script(args):
+    """First argument after an interpreter's own options: the script (or None)."""
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            return (i + 1, args[i + 1]) if i + 1 < len(args) else (None, None)
+        if a in NODE_OPTS_WITH_VALUE:
+            i += 2
+            continue
+        if a.startswith("-"):
+            i += 1
+            continue
+        return i, a
+    return None, None
+
+
+def _quiet(rest):
+    return any(a in NEVER for a in rest[:6])
+
+
+def _watching(rest):
+    return any(a in WATCH or a.startswith("--watch") for a in rest)
+
+
+def classify(argv, env=None):
+    """A label ("vitest", "cargo test", ...) when argv starts a heavy check, else None. env: the process's
+    environment as a dict, when known (TREEHOUSE_CHECKQ=job marks anything as a check, =off as none)."""
+    env = env or {}
+    mark = str(env.get("TREEHOUSE_CHECKQ") or "").lower()
+    if mark == "off":
+        return None
+    if mark == "job":
+        return "heavy " + os.path.basename(argv[0]) if argv else "heavy"
+    if not argv:
+        return None
+    exe = os.path.basename(argv[0])
+    args = argv[1:]
+    if SCRIPT_RUNNERS.match(exe):
+        if exe == "bun" and args[:1] == ["test"]:
+            return None if _watching(args[1:]) else "bun test"
+        i, script = _script(args)
+        if script is None:
+            return None
+        rest = args[i + 1:]
+        if _quiet(rest):
+            return None
+        hit = None
+        for rx, label, sub in JS_PATHS:
+            if rx.search(script):
+                hit = (label, sub)
+                break
+        if not hit:
+            base = re.sub(r"\.(c|m)?js$", "", os.path.basename(script))
+            hit = JS_TOOLS.get(base)
+        if not hit:
+            return None
+        label, sub = hit
+        if sub is not None:
+            first = next((a for a in rest if not a.startswith("-")), None)
+            return label if first == sub else None
+        if _watching(rest):
+            return None
+        if label == "vitest" and rest[:1] and rest[0] in ("bench", "list", "init"):
+            return None
+        return label
+    if PYTHON.match(exe):
+        if "-m" in args:
+            mod = args[args.index("-m") + 1] if args.index("-m") + 1 < len(args) else ""
+            rest = args[args.index("-m") + 2:]
+            if mod in ("pytest", "unittest") and not _quiet(rest) and "--collect-only" not in rest:
+                return mod
+            return None
+        i, script = _script(args)
+        if script and os.path.basename(script) in ("pytest", "py.test") and not _quiet(args[i + 1:]):
+            return "pytest"
+        return None
+    if exe in NATIVE:
+        label, subs = NATIVE[exe]
+        if _quiet(args):
+            return None
+        if subs is None:
+            return None if _watching(args) else label
+        first = next((a for a in args if not a.startswith("-") and not a.startswith("+")), None)
+        if first in subs and not _watching(args):
+            if exe == "cargo" and first == "nextest" and "run" not in args:
+                return None
+            return f"{label} {first}"
+    return None
+
+
+# package.json scripts agents run as `npm test`, `pnpm run typecheck`, `bun run lint`...
+PM = {"npm", "pnpm", "yarn", "bun"}
+SCRIPT_KIND = [(re.compile(r"^(typecheck|type-check|types|tsc|check-types|lint|eslint)(:.*)?$"), "pure"),
+               (re.compile(r"^(test|tests|unit|vitest|jest|e2e|check|ci|verify)(:.*)?$"), "test")]
+
+
+def kind(argv):
+    """How a command given to `heavy` may move to another machine:
+      "pure"  type checks and lints that change no file: move by themselves when this machine's queue is full;
+      "test"  test runs: only with `heavy --anywhere` (they may need this machine's databases or servers);
+      None    everything else (builds write output here; data jobs, servers): always here."""
+    if not argv:
+        return None
+    exe = os.path.basename(argv[0])
+    args = argv[1:]
+    if exe in ("npx", "pnpx", "bunx") or (exe in PM and args[:1] in (["exec"], ["dlx"], ["x"])):
+        rest = args[1:] if exe in PM else args
+        while rest and rest[0].startswith("-"):   # npx -y tsc ...: options before the tool's name
+            rest = rest[1:]
+        if not rest:
+            return None
+        argv = ["node", f"/node_modules/.bin/{os.path.basename(rest[0])}", *rest[1:]]
+    elif exe in PM:
+        rest = args[1:] if args[:1] == ["run"] else args
+        name = rest[0] if rest else ""
+        if "--fix" in rest or "--write" in rest:
+            return None
+        for rx, k in SCRIPT_KIND:
+            if rx.match(name):
+                return k
+        return None
+    label = classify(argv)
+    if label in ("tsc", "tsgo"):
+        return "pure" if ("--noEmit" in argv or "--noemit" in argv) else None
+    if label == "eslint":
+        return None if "--fix" in argv else "pure"
+    if label in ("cargo check", "cargo c", "cargo clippy", "go vet"):
+        return "pure"
+    if label in ("vitest", "jest", "mocha", "playwright", "bun test", "pytest", "unittest", "cargo test", "cargo t",
+                 "cargo nextest", "go test"):
+        return "test"
+    return None
+
+
+def default_slots(ncpu):
+    """CHECK_SLOTS=auto: half the cores, at least 2 (a 4-core machine still runs a check and a build at once)."""
+    return max(2, (ncpu or 2) // 2)
+
+
+def slots(cfg, ncpu):
+    v = str(cfg.get("CHECK_SLOTS") or "auto").strip().lower()
+    if v.isdigit():
+        return int(v)
+    return default_slots(ncpu)
+
+
+class Queue:
+    """Running and waiting checks. Times are monotonic seconds; pids are ints. The daemon calls add() on exec,
+    gone() on exit, tick() every second; each returns the pids to stop / resume."""
+
+    def __init__(self, n_slots, hold_max_s=1800):
+        self.slots = n_slots
+        self.hold_max = hold_max_s
+        self.running = {}   # pid -> {"uid", "what", "since"}
+        self.waiting = {}   # pid -> {"uid", "what", "since"}
+
+    def counted(self, now):
+        """Running checks that still hold a slot (a check counts for hold_max at most: long builds, misread
+        watchers and hung runs can't block the queue forever)."""
+        return [p for p, r in self.running.items() if now - r["since"] < self.hold_max]
+
+    def tracked(self, pid):
+        return pid in self.running or pid in self.waiting
+
+    def add(self, pid, uid, what, now):
+        """A new check. Returns "run" or "wait" (the caller stops it)."""
+        if self.tracked(pid):
+            return "run" if pid in self.running else "wait"
+        rec = {"uid": uid, "what": what, "since": now}
+        if not self.slots or (len(self.counted(now)) < self.slots and not self.waiting):
+            self.running[pid] = rec
+            return "run"
+        self.waiting[pid] = rec
+        return "wait"
+
+    def gone(self, pid, now):
+        self.running.pop(pid, None)
+        self.waiting.pop(pid, None)
+        return self.admit(now)
+
+    def release(self, pid, now):
+        """A waiting check that must run now anyway (it was sent a signal to stop): counts as running."""
+        rec = self.waiting.pop(pid, None)
+        if rec:
+            rec["since"] = now
+            self.running[pid] = rec
+
+    def admit(self, now):
+        """Waiting checks that get a free slot now: the account with the fewest running checks first, then the
+        oldest. Returns their pids (the caller resumes them)."""
+        out = []
+        while self.waiting and (not self.slots or len(self.counted(now)) < self.slots):
+            busy = {}
+            for p in self.counted(now):
+                busy[self.running[p]["uid"]] = busy.get(self.running[p]["uid"], 0) + 1
+            pid = min(self.waiting, key=lambda p: (busy.get(self.waiting[p]["uid"], 0), self.waiting[p]["since"], p))
+            rec = self.waiting.pop(pid)
+            rec["waited"] = now - rec["since"]
+            rec["since"] = now
+            self.running[pid] = rec
+            out.append(pid)
+        return out
+
+    def position(self, pid):
+        order = sorted(self.waiting, key=lambda p: (self.waiting[p]["since"], p))
+        return order.index(pid) + 1 if pid in self.waiting else 0
+
+    def snapshot(self, now):
+        def rows(d):
+            return [{"pid": p, "uid": r["uid"], "what": r["what"], "for_s": int(now - r["since"])}
+                    for p, r in sorted(d.items(), key=lambda kv: kv[1]["since"])]
+        return {"slots": self.slots, "running": rows(self.running), "waiting": rows(self.waiting),
+                "holding": len(self.counted(now))}
+
+
+# ---------- /proc readers (proc root as an argument, for tests) ----------
+
+def read_argv(pid, proc="/proc"):
+    try:
+        with open(f"{proc}/{pid}/cmdline", "rb") as f:
+            raw = f.read(8192)
+    except OSError:
+        return None
+    return [a.decode("utf-8", "replace") for a in raw.split(b"\0") if a] or None
+
+
+def read_env(pid, keys=("TREEHOUSE_CHECKQ", "TREEHOUSE_CHECKQ_TEST"), proc="/proc"):
+    try:
+        with open(f"{proc}/{pid}/environ", "rb") as f:
+            raw = f.read(65536)
+    except OSError:
+        return {}
+    out = {}
+    for item in raw.split(b"\0"):
+        k, _, v = item.partition(b"=")
+        k = k.decode("utf-8", "replace")
+        if k in keys:
+            out[k] = v.decode("utf-8", "replace")
+    return out
+
+
+def read_status(pid, proc="/proc"):
+    """{"uid", "ppid", "pending" (signal mask, int), "state"} or None."""
+    try:
+        with open(f"{proc}/{pid}/status") as f:
+            text = f.read()
+    except OSError:
+        return None
+    out = {"pending": 0}
+    for ln in text.splitlines():
+        k, _, v = ln.partition(":")
+        v = v.strip()
+        if k == "Uid":
+            out["uid"] = int(v.split()[0])
+        elif k == "PPid":
+            out["ppid"] = int(v)
+        elif k in ("SigPnd", "ShdPnd"):
+            out["pending"] |= int(v, 16)
+        elif k == "State":
+            out["state"] = v[:1]
+    return out if "uid" in out else None
+
+
+STOP_SIGNALS = (1, 2, 3, 9, 15)   # HUP INT QUIT KILL TERM: someone wants it gone, so let it run and go
+
+
+def wants_to_die(pending):
+    return any(pending & (1 << (s - 1)) for s in STOP_SIGNALS)
+
+
+def in_container(pid, proc="/proc"):
+    try:
+        with open(f"{proc}/{pid}/cgroup") as f:
+            cg = f.read()
+    except OSError:
+        return False
+    return "docker-" in cg or "libpod-" in cg
+
+
+STATE = "/run/sharedbox/checkq.json"
+
+
+def queue_full(snap, now_ts, max_age=60):
+    """From the daemon's state file: every slot held, or someone already waiting. A stale or missing file (the
+    queue isn't running) is never full."""
+    if not isinstance(snap, dict) or now_ts - (snap.get("ts") or 0) > max_age or not snap.get("slots"):
+        return False
+    return bool(snap.get("waiting")) or (snap.get("holding") or 0) >= snap["slots"]
+
+
+def checks_summary(snap, now_ts=None):
+    """The queue's numbers for other machines (/api/box): {"slots", "holding", "waiting"}, or None when it isn't
+    running. No accounts or commands."""
+    import time
+    now_ts = time.time() if now_ts is None else now_ts
+    if not isinstance(snap, dict) or now_ts - (snap.get("ts") or 0) > 60 or not snap.get("slots"):
+        return None
+    return {"slots": int(snap["slots"]), "holding": int(snap.get("holding") or 0),
+            "waiting": len(snap.get("waiting") or [])}
+
+
+def read_state(path=STATE):
+    import json
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def main(argv):
+    """`sbcheckq.py kind CMD...` prints pure|test|none; `sbcheckq.py full` exits 0 when this machine's queue is
+    full (for bin/sharedbox-heavy)."""
+    import time
+    if argv[:1] == ["kind"]:
+        print(kind(argv[1:]) or "none")
+        return 0
+    if argv[:1] == ["full"]:
+        return 0 if queue_full(read_state(), time.time()) else 1
+    print(main.__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    import sys
+    sys.exit(main(sys.argv[1:]))
