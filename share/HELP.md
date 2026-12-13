@@ -165,7 +165,7 @@ Headless browsers work without root (system libraries are installed). Never ask 
 - Always launch with `--no-sandbox` (this kernel blocks Chrome's sandbox for normal users) and headless
   (`--headless=new` for Selenium); add `--disable-dev-shm-usage`. `xvfb-run` if something insists on a display.
 - Reuse one browser and close pages; leaked Chrome processes eat your RAM limit.
-- If Chrome still won't start, `ldd <chrome> | grep "not found"` and `box request install` those exact packages.
+- If Chrome still won't start, `ldd <chrome> | grep "not found"` and `box install` those exact packages.
 
 @@ skills
 This machine has a catalog of agent skills: `box skills` lists, `box skills show NAME` prints one. None are active until
@@ -221,9 +221,18 @@ account. SSH goes through the public site (Cloudflare), so the laptop needs no T
   ends with the T3 app connected to all their machines.
 
 @@ requests
-- A system package (apt/pacman) you can't install into your home: `box request install PKG [PKG...] --why "<why>"`.
-  Most are installed automatically within a minute (the command waits and says so). Use the distro's package
-  name; check it first (`apt-cache policy PKG` / `pacman -Si PKG`).
+- Already on every machine (full profile): build tools and headers (gcc, clang, cmake, ninja, mold, sccache, the
+  usual -dev libraries), Python/Node/Go/Rust/Java/Ruby/PHP/.NET/Elixir, pytest, Tauri/GTK/WebKit, Playwright's
+  libraries, ffmpeg, ImageMagick, LaTeX, LibreOffice, pandoc, poppler, tesseract, graphviz, QEMU, Noto fonts with
+  emoji and CJK, psql/mysql/redis clients, gdb, valgrind, strace, shellcheck, just, hyperfine, delta, xh, fzf.
+- Faster modern tools, preinstalled; prefer them in new projects and for quick checks: **Biome** (format + lint,
+  instead of ESLint + Prettier), **oxlint** (ESLint's rules, 50-100x faster), **pnpm**, **Bun**, **ast-grep**
+  (structural search/rewrite), **ruff** (instead of flake8/black/isort), **ty** (instead of mypy/pyright). In an
+  existing project, use what it already uses.
+- A system package (apt/pacman) you can't install into your home: `box install PKG [PKG...] --why "<why>"`
+  (the same as `box request install`). No sudo, no approval: most install within a minute (the command waits and
+  says so), and the other machines install them too within a few minutes, so your work can move between machines.
+  Use the distro's package name; check it first (`apt-cache policy PKG` / `pacman -Si PKG`).
 - Servers and daemons install too, but their system service stays off: run the program as yourself (in your
   home, on your own port, `box serve add` to keep it up). A few kinds (hacking/sniffing tools, privileged
   container/VM engines, mail servers, huge installs) are sent to the owner to approve: when it says "sent to the

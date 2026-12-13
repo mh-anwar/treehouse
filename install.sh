@@ -4,6 +4,8 @@
 #   sudo ./install.sh                    dry run: print what would happen, change nothing
 #   sudo ./install.sh --apply            install
 #   sudo ./install.sh --apply --admins alice,bob
+#   sudo ./install.sh --apply --tools full      preinstalled tools: full (default, recommended, ~3.2 GB of common
+#                                               dev tools) or minimal (git, build tools, Python/Node/Go/Rust)
 #   sudo ./install.sh --apply --no-tools   skip installing agents/toolchains (sharedbox-tools install later)
 #   sudo ./install.sh --apply --mail-to you@gmail.com   where weekly health reports + alerts go
 #
@@ -18,14 +20,17 @@ set -euo pipefail
 APPLY=0
 ADMINS=""
 TOOLS=1
+PROFILE=""
 MAIL_TO=""
 while [[ $# -gt 0 ]]; do
     case $1 in
         --apply) APPLY=1 ;;
         --admins) ADMINS=$2; shift ;;
         --no-tools) TOOLS=0 ;;
+        --tools) PROFILE=$2; shift
+                 [[ $PROFILE == full || $PROFILE == minimal ]] || { echo "--tools: full or minimal" >&2; exit 2; } ;;
         --mail-to) MAIL_TO=$2; shift ;;
-        -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
     shift
@@ -218,7 +223,13 @@ fi
 if [[ ! -e $ETC/sharedbox.conf ]]; then
     do_ install -m 644 "$SRC/etc/sharedbox.conf" "$ETC/sharedbox.conf"
     if [[ -n $ADMINS ]]; then do_ sed -i "s/^ADMIN_USERS=.*/ADMIN_USERS=$ADMINS/" "$ETC/sharedbox.conf"; fi
+    if [[ -n $PROFILE ]]; then do_ sed -i "s/^TOOLS_PROFILE=.*/TOOLS_PROFILE=$PROFILE/" "$ETC/sharedbox.conf"; fi
 else
+    if [[ -n $PROFILE ]]; then  # an explicit choice on a re-run: set it (appended when the old conf lacks the key)
+        if grep -q '^TOOLS_PROFILE=' "$ETC/sharedbox.conf"; then
+            do_ sed -i "s/^TOOLS_PROFILE=.*/TOOLS_PROFILE=$PROFILE/" "$ETC/sharedbox.conf"
+        else do_ sh -c "echo 'TOOLS_PROFILE=$PROFILE' >> '$ETC/sharedbox.conf'"; fi
+    fi
     say "keeping existing $ETC/sharedbox.conf (new settings use built-in defaults; see $SRC/etc/sharedbox.conf)"
     # v2 (2026-11): equal limits, no naps/throttles, 20-day archive. Old boxes wrote the v1 numbers into the conf
     # explicitly, which would override the new defaults, so rewrite them once (marker: $ETC/.v2-limits).
@@ -318,6 +329,9 @@ if [[ $TOOLS == 1 ]]; then
         say "tools: coding agents, toolchains, browser libs (pacman -S --needed only: no -Sy, no system upgrade, no AUR)"
     else
         say "tools: coding agents, toolchains, browser libs (apt install only, no system upgrade)"
+    fi
+    if [[ ${PROFILE:-$(conf_get TOOLS_PROFILE)} == minimal ]]; then say "  profile: minimal (git, build tools, Python/Node/Go/Rust)"
+    else say "  profile: full (~3.2 GB: build headers, Tauri/GTK/WebKit, media and documents, more languages, modern tools)"
     fi
     if [[ $APPLY == 1 ]]; then "$LIB/sharedbox-tools" install || warn "some tools failed; rerun: sudo sharedbox-tools install"
     else PYTHONDONTWRITEBYTECODE=1 SHAREDBOX_LIB="$SRC/lib" SHAREDBOX_CONF="$SRC/etc/sharedbox.conf" python3 -I "$SRC/lib/sharedbox-tools" install --dry-run \

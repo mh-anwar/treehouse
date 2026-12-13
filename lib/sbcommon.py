@@ -17,6 +17,7 @@ import time
 import sbrunning
 
 CONF_PATH = os.environ.get("SHAREDBOX_CONF", "/etc/sharedbox/sharedbox.conf")
+TOOLS_LOCAL = "/etc/sharedbox/tools.local"   # sharedbox-tools' extra packages ("apt NAME" / "pkg NAME" / "npm NAME@V")
 STATE_DIR = os.environ.get("SHAREDBOX_STATE", "/var/lib/sharedbox")
 SHARE_DIR = os.environ.get("SHAREDBOX_SHARE", "/usr/share/sharedbox")
 LIB_DIR = os.environ.get("SHAREDBOX_LIB", "/usr/lib/sharedbox")
@@ -140,6 +141,13 @@ DEFAULTS = {
     "TOOLS_MANIFEST": "google/antigravity=https://antigravity-cli-auto-updater-974169037036.us-central1.run.app"
                       "/manifests/linux_{arch}.json#antigravity,agy",
     "TOOLS_ANDROID": "0",
+    # preinstalled packages (sbdistro.MINIMAL_PACKAGES/FULL_PACKAGES): full (recommended, ~3.2 GB), minimal, off
+    "TOOLS_PROFILE": "full",
+    # full profile: modern tools that aren't distro packages (Biome, oxlint, pnpm, Bun, ast-grep, ruff, ty); 0 = skip
+    "TOOLS_MODERN": "1",
+    # machines in BOXES install the system packages the others installed on request (`box install`), so agents
+    # find the same tools on every machine; REQUEST_NEVER still applies. 0 = this machine doesn't copy them
+    "FED_PACKAGES": "1",
     "ANDROID_SDK_ROOT": "/opt/android-sdk",
     # `box request install PKG`: install a requested system package right away (no owner needed) when it's in
     # the distro's repos, not installed yet, matches none of REQUEST_DENY (globs, also checked against every

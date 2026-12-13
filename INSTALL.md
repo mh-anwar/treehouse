@@ -49,6 +49,9 @@ Run `hostnamectl; cat /etc/os-release; id; systemctl --version | head -1; python
    Tailscale self-signup at `/join`, where the account is created right away (there is no approval step).
    Invites always work. With the Cloudflare login it defaults to `closed` when unset. Without Cloudflare,
    `box invite` sends friends to `/join`, so that setup needs `open`.
+5. **Preinstalled tools:** "full" (recommended: ~3.2 GB of common dev tools, so agents rarely stop to install
+   anything) or "minimal" (git, build tools, Python/Node/Go/Rust). No answer, or "whatever you think": full.
+   Anything else installs later in about a minute with `box install PKG`, no admin needed.
 
 ## 2. Prerequisites
 - `git`: install it with the system package manager if missing (`apt-get install -y git` or
@@ -72,7 +75,7 @@ archives git projects untouched for 20 days in *friends'* homes, and only once t
 for 14 days); every account, the owner's included, gets the same limits (16 GB RAM, no CPU cap); and the scheduled reboot is twice a week (Wed and Sun at 04:00; it waits up to 2
 hours for agents that are mid-turn). Then ask for the OK, and run:
 ```
-sudo ./install.sh --apply --admins <admins> [--mail-to <email>]
+sudo ./install.sh --apply --admins <admins> --tools <full|minimal> [--mail-to <email>]
 ```
 Then write the owner's answer to "who can join" (question 4) into the config, so it doesn't depend on a default:
 `sudo sed -i 's/^#\?JOIN_MODE=.*/JOIN_MODE=<closed|open>/' /etc/sharedbox/sharedbox.conf && sudo systemctl restart sharedbox-web`

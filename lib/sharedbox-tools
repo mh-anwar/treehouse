@@ -3,7 +3,8 @@
 
   sharedbox-tools install [--dry-run]    install everything enabled in sharedbox.conf
   sharedbox-tools update                 update the coding agents (+ Node, Go, uv, gh, and every account's
-                                         Rust, uv and pipx tools); system packages are left to
+                                         Rust, uv and pipx tools) and installs any system package of the
+                                         list that's missing; upgrading system packages is left to
                                          unattended-upgrades (Debian/Ubuntu) or the owner's pacman -Syu (Arch)
   sharedbox-tools add pkg|npm NAME...    install extra packages and remember them (e.g. for `box request`s)
   sharedbox-tools remove pkg|npm NAME... uninstall packages (also remove them from TOOLS_* in sharedbox.conf)
@@ -45,7 +46,7 @@ import sbcommon as sb  # noqa: E402
 import sbdistro as distro  # noqa: E402
 
 TOOLS_JSON = os.path.join(sb.STATE_DIR, "tools.json")
-EXTRA = "/etc/sharedbox/tools.local"   # lines: "apt NAME" (Debian) / "pkg NAME" (Arch) / "npm NAME@VERSION" (pinned at `add`)
+EXTRA = sb.TOOLS_LOCAL   # lines: "apt NAME" (Debian) / "pkg NAME" (Arch) / "npm NAME@VERSION" (pinned at `add`)
 ANDROID_REPO = "https://dl.google.com/android/repository/"
 NPM_PREFIX = "/usr/local"
 # registry packages only (no git/url/file specs), optional version
@@ -116,13 +117,63 @@ def system_packages(cfg):
     replace the translated Debian lists when set."""
     arch = distro.current() == "arch"
     base = words(cfg, "TOOLS_PACMAN") if arch and words(cfg, "TOOLS_PACMAN") else words(cfg, "TOOLS_APT")
-    pkgs = list(base)
+    pkgs = distro.base_packages(profile(cfg)) + list(base)
     if cfg.get("TOOLS_BROWSER_DEPS", "1") == "1":
         pkgs += (words(cfg, "TOOLS_PACMAN_BROWSER") if arch and words(cfg, "TOOLS_PACMAN_BROWSER")
                  else words(cfg, "TOOLS_APT_BROWSER"))
     if cfg.get("TOOLS_ANDROID", "0") == "1":
         pkgs += ["openjdk-21-jdk-headless"]
     return distro.native_names(pkgs) + pkg_extras()
+
+
+def profile(cfg):
+    """TOOLS_PROFILE: full (default, recommended), minimal or off (see sbdistro.MINIMAL_PACKAGES/FULL_PACKAGES)."""
+    p = str(cfg.get("TOOLS_PROFILE") or "full").strip().lower()
+    return p if p in distro.PROFILES else "full"
+
+
+# ---------- modern tools that aren't distro packages (full profile), updated nightly ----------
+# Opinionated: where a much faster tool does the same job, every machine has it, so agents reach for it first.
+# npm (into /usr/local, like the npm extras): Biome (formatter + linter, replaces ESLint + Prettier, ~20x faster),
+# oxlint (ESLint-compatible rules, 50-100x faster), pnpm (content-addressed store: installs share files across the
+# machine's many checkouts), Bun (runtime, bundler, test runner), ast-grep (structural search and rewrite).
+# pnpm stays on the major the agents store is built with (pnpm()); a project's packageManager field still gets its
+# own version (pnpm switches by itself).
+MODERN_NPM = ["pnpm@10", "@biomejs/biome", "oxlint", "bun", "@ast-grep/cli"]
+# uv tools, system-wide (venvs in /opt/sharedbox/uv-tools on the distro's Python, commands in /usr/local/bin):
+# ruff (linter + formatter, replaces flake8/black/isort), ty (type checker, much faster than mypy/pyright).
+MODERN_UV = ["ruff", "ty"]
+UV_TOOLS_DIR = "/opt/sharedbox/uv-tools"
+
+
+def modern_on(cfg):
+    return profile(cfg) == "full" and str(cfg.get("TOOLS_MODERN", "1")).strip().lower() not in ("0", "no", "off", "")
+
+
+def uv_tool_env():
+    return dict(os.environ, UV_TOOL_DIR=UV_TOOLS_DIR, UV_TOOL_BIN_DIR="/usr/local/bin",
+                UV_PYTHON_DOWNLOADS="never", UV_CACHE_DIR="/root/.cache/uv")
+
+
+def modern_install(cfg, dry, update=False):
+    """MODERN_NPM at @latest (they're owner-picked, so their install scripts run, like the agents') and MODERN_UV.
+    update=True: upgrade what's there. Returns a one-line summary; raises if something failed."""
+    npm_install(MODERN_NPM, dry, latest=True, scripts=True)
+    uv = shutil.which("uv")
+    failed = []
+    if not uv:
+        failed.append("uv tools (uv missing)")
+    else:
+        if not dry:
+            os.makedirs(UV_TOOLS_DIR, mode=0o755, exist_ok=True)
+        for t in MODERN_UV:
+            cmd = [uv, "tool", "install", "--python", "/usr/bin/python3"] + (["--upgrade"] if update else []) + [t]
+            if run(cmd, dry, env=uv_tool_env(), check=False) != 0:
+                failed.append(t)
+    missing = [] if dry else [b for b in ("pnpm", "biome", "oxlint", "bun", "ast-grep") if not shutil.which(b)]
+    if failed or missing:
+        raise RuntimeError("not installed: " + " ".join(failed + missing))
+    return "modern tools: " + " ".join(npm_name(p) for p in MODERN_NPM + MODERN_UV)
 
 
 def pkg_install(pkgs, dry):
@@ -132,6 +183,26 @@ def pkg_install(pkgs, dry):
     except distro.Unsupported as e:
         print(f"    error: {e}\n    skipped: {' '.join(pkgs)}", file=sys.stderr)
         return False
+    except subprocess.CalledProcessError as e:
+        print(f"    error: could not install: {' '.join(e.cmd[-20:]) if isinstance(e.cmd, list) else e.cmd}",
+              file=sys.stderr)
+        return False
+
+
+def pkg_top_up(cfg, dry=False):
+    """Nightly: install whatever of the system list (base, TOOLS_APT, requested extras) isn't installed, so a
+    machine picks up new base packages and nothing removed by hand stays missing. Upgrades nothing."""
+    have = distro.installed_set()
+    if not have:
+        return "can't list installed packages; skipped"
+    missing = [p for p in dict.fromkeys(system_packages(cfg)) if p not in have]
+    if distro.current() == "arch":  # groups (base-devel) aren't in `pacman -Qq`
+        missing = [p for p in missing if not distro.installed(p)]
+    if not missing:
+        return "all installed"
+    if not pkg_install(missing, dry):
+        raise RuntimeError(f"some of {len(missing)} missing packages didn't install")
+    return f"installed what was missing: {' '.join(missing[:30])}" + (" ..." if len(missing) > 30 else "")
 
 
 # ---------- npm agents ----------
@@ -1265,6 +1336,12 @@ def cmd_install(cfg, a):
             print("    " + gh_install(cfg, dry))
         except Exception as e:  # noqa: BLE001 - no network: distro gh keeps working
             errors.append(f"gh: {e}")
+    if modern_on(cfg):
+        log("modern tools (Biome, oxlint, pnpm, Bun, ast-grep, ruff, ty)")
+        try:
+            print("    " + modern_install(cfg, dry))
+        except Exception as e:  # noqa: BLE001 - one missing tool doesn't stop the install
+            errors.append(f"modern tools: {e}")
     if cfg.get("TOOLS_ANDROID", "0") == "1":
         android_install(cfg, dry)
     if not dry:
@@ -1284,6 +1361,9 @@ def cmd_update(cfg, a):
     sync_agents(cfg, False, errors)
     t3_policy(cfg, False)
     steps = [("npm extras", lambda: npm_install(npm_extras_pinned(), False, scripts=False))]  # stay pinned
+    steps.append(("system packages (anything missing)", lambda: print("    " + pkg_top_up(cfg))))
+    if modern_on(cfg):
+        steps.append(("modern tools", lambda: print("    " + modern_install(cfg, False, update=True))))
     if node_major(cfg):
         steps.insert(0, ("Node.js", lambda: print("    " + node_install(cfg, False))))
     if go_line(cfg):
@@ -1387,10 +1467,12 @@ def cmd_remove(cfg, a):
     else:
         conf = distro.native_names(words(cfg, "TOOLS_APT") + words(cfg, "TOOLS_APT_BROWSER")
                                    + words(cfg, "TOOLS_PACMAN") + words(cfg, "TOOLS_PACMAN_BROWSER"))
+    if a.kind != "npm":
+        conf = list(conf) + distro.native_names(distro.base_packages(profile(cfg)))
     listed = [n for n in names if n in conf]
     if listed:
-        print(f"note: {' '.join(listed)} is still listed in {sb.CONF_PATH}; remove it there "
-              "or the next install/update will bring it back", file=sys.stderr)
+        print(f"note: {' '.join(listed)} is still listed in {sb.CONF_PATH} or the TOOLS_PROFILE list; the "
+              "next install/update brings it back unless you remove it there (or set TOOLS_PROFILE=minimal/off)", file=sys.stderr)
     write_status()
     sb.log_event("tools_removed", None, packages=" ".join(a.names))
 
