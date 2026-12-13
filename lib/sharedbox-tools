@@ -3,7 +3,8 @@
 
   sharedbox-tools install [--dry-run]    install everything enabled in sharedbox.conf
   sharedbox-tools update                 update the coding agents (+ Node, Go, uv, gh, and every account's
-                                         Rust, uv and pipx tools); system packages are left to
+                                         Rust, uv and pipx tools) and installs any system package of the
+                                         list that's missing; upgrading system packages is left to
                                          unattended-upgrades (Debian/Ubuntu) or the owner's pacman -Syu (Arch)
   sharedbox-tools add pkg|npm NAME...    install extra packages and remember them (e.g. for `box request`s)
   sharedbox-tools remove pkg|npm NAME... uninstall packages (also remove them from TOOLS_* in sharedbox.conf)
@@ -45,7 +46,7 @@ import sbcommon as sb  # noqa: E402
 import sbdistro as distro  # noqa: E402
 
 TOOLS_JSON = os.path.join(sb.STATE_DIR, "tools.json")
-EXTRA = "/etc/sharedbox/tools.local"   # lines: "apt NAME" (Debian) / "pkg NAME" (Arch) / "npm NAME@VERSION" (pinned at `add`)
+EXTRA = sb.TOOLS_LOCAL   # lines: "apt NAME" (Debian) / "pkg NAME" (Arch) / "npm NAME@VERSION" (pinned at `add`)
 ANDROID_REPO = "https://dl.google.com/android/repository/"
 NPM_PREFIX = "/usr/local"
 # registry packages only (no git/url/file specs), optional version
@@ -116,13 +117,18 @@ def system_packages(cfg):
     replace the translated Debian lists when set."""
     arch = distro.current() == "arch"
     base = words(cfg, "TOOLS_PACMAN") if arch and words(cfg, "TOOLS_PACMAN") else words(cfg, "TOOLS_APT")
-    pkgs = list(base)
+    pkgs = (distro.base_packages() if base_on(cfg) else []) + list(base)
     if cfg.get("TOOLS_BROWSER_DEPS", "1") == "1":
         pkgs += (words(cfg, "TOOLS_PACMAN_BROWSER") if arch and words(cfg, "TOOLS_PACMAN_BROWSER")
                  else words(cfg, "TOOLS_APT_BROWSER"))
     if cfg.get("TOOLS_ANDROID", "0") == "1":
         pkgs += ["openjdk-21-jdk-headless"]
     return distro.native_names(pkgs) + pkg_extras()
+
+
+def base_on(cfg):
+    """TOOLS_BASE (default on): the shared base list (sbdistro.BASE_PACKAGES) on every machine."""
+    return str(cfg.get("TOOLS_BASE", "1")).strip().lower() not in ("0", "no", "off", "")
 
 
 def pkg_install(pkgs, dry):
@@ -132,6 +138,26 @@ def pkg_install(pkgs, dry):
     except distro.Unsupported as e:
         print(f"    error: {e}\n    skipped: {' '.join(pkgs)}", file=sys.stderr)
         return False
+    except subprocess.CalledProcessError as e:
+        print(f"    error: could not install: {' '.join(e.cmd[-20:]) if isinstance(e.cmd, list) else e.cmd}",
+              file=sys.stderr)
+        return False
+
+
+def pkg_top_up(cfg, dry=False):
+    """Nightly: install whatever of the system list (base, TOOLS_APT, requested extras) isn't installed, so a
+    machine picks up new base packages and nothing removed by hand stays missing. Upgrades nothing."""
+    have = distro.installed_set()
+    if not have:
+        return "can't list installed packages; skipped"
+    missing = [p for p in dict.fromkeys(system_packages(cfg)) if p not in have]
+    if distro.current() == "arch":  # groups (base-devel) aren't in `pacman -Qq`
+        missing = [p for p in missing if not distro.installed(p)]
+    if not missing:
+        return "all installed"
+    if not pkg_install(missing, dry):
+        raise RuntimeError(f"some of {len(missing)} missing packages didn't install")
+    return f"installed what was missing: {' '.join(missing[:30])}" + (" ..." if len(missing) > 30 else "")
 
 
 # ---------- npm agents ----------
@@ -1284,6 +1310,7 @@ def cmd_update(cfg, a):
     sync_agents(cfg, False, errors)
     t3_policy(cfg, False)
     steps = [("npm extras", lambda: npm_install(npm_extras_pinned(), False, scripts=False))]  # stay pinned
+    steps.append(("system packages (anything missing)", lambda: print("    " + pkg_top_up(cfg))))
     if node_major(cfg):
         steps.insert(0, ("Node.js", lambda: print("    " + node_install(cfg, False))))
     if go_line(cfg):
@@ -1387,10 +1414,12 @@ def cmd_remove(cfg, a):
     else:
         conf = distro.native_names(words(cfg, "TOOLS_APT") + words(cfg, "TOOLS_APT_BROWSER")
                                    + words(cfg, "TOOLS_PACMAN") + words(cfg, "TOOLS_PACMAN_BROWSER"))
+    if a.kind != "npm" and base_on(cfg):
+        conf = list(conf) + distro.native_names(distro.base_packages())
     listed = [n for n in names if n in conf]
     if listed:
-        print(f"note: {' '.join(listed)} is still listed in {sb.CONF_PATH}; remove it there "
-              "or the next install/update will bring it back", file=sys.stderr)
+        print(f"note: {' '.join(listed)} is still listed in {sb.CONF_PATH} or the base list (TOOLS_BASE); the "
+              "next install/update brings it back unless you remove it there (or set TOOLS_BASE=0)", file=sys.stderr)
     write_status()
     sb.log_event("tools_removed", None, packages=" ".join(a.names))
 

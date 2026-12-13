@@ -20,7 +20,8 @@ You run on **{host}**, a remote Linux machine, as user `{user}`. Topic details: 
 - {ports_line}
 
 {sudo_section}
-- Preinstalled: {tools}. Don't install your own copies of the coding agents or run their self-updaters.
+- Preinstalled: {tools}; also build headers, Tauri/GTK/WebKit, ffmpeg, ImageMagick, LaTeX, LibreOffice (`box help requests`).
+  Don't install your own copies of the coding agents or run their self-updaters.
 {extras}
 
 ## Files

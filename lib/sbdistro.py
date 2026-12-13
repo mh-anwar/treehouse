@@ -48,6 +48,27 @@ DEB_TO_ARCH = {
     "zip": "zip", "sqlite3": "sqlite", "htop": "htop", "nodejs": "nodejs", "npm": "npm",
     "golang-go": "go", "golang": "go", "rustup": "rustup",
     "mold": "mold", "lld": "lld", "ccache": "ccache", "passt": "passt",
+    # BASE_PACKAGES
+    "wget": "wget", "rsync": "rsync", "tree": "tree", "file": "file", "lsof": "lsof", "strace": "strace",
+    "gdb": "gdb", "bc": "bc", "7zip": "7zip", "p7zip-full": "7zip", "bind9-dnsutils": "bind", "xz-utils": "xz", "zstd": "zstd", "shellcheck": "shellcheck",
+    "patchelf": "patchelf", "acl": "acl", "ninja-build": "ninja", "clang": "clang",
+    "protobuf-compiler": "protobuf", "python3-pytest": "python-pytest", "libbz2-dev": "bzip2",
+    "libreadline-dev": "readline", "liblzma-dev": "xz", "libncurses-dev": "ncurses", "libxml2-dev": "libxml2",
+    "libxslt1-dev": "libxslt", "libyaml-dev": "libyaml", "libpq-dev": "postgresql-libs",
+    "libwebkit2gtk-4.1-dev": "webkit2gtk-4.1", "libgtk-3-dev": "gtk3", "librsvg2-dev": "librsvg",
+    "libayatana-appindicator3-dev": "libayatana-appindicator", "libsoup-3.0-dev": "libsoup3",
+    "libjavascriptcoregtk-4.1-dev": "webkit2gtk-4.1", "libdbus-1-dev": "dbus", "webkitgtk-webdriver": "webkit2gtk-4.1",
+    "libgtk-4-1": "gtk4", "libgraphene-1.0-0": "graphene", "libevent-2.1-7t64": "libevent",
+    "libgstreamer-plugins-bad1.0-0": "gst-plugins-bad-libs", "libflite1": "flite", "libavif16": "libavif",
+    "libmanette-0.2-0": "libmanette", "libx264-165": "x264", "libwoff1": "woff2", "libopus0": "opus",
+    "libhyphen0": "hyphen", "libenchant-2-2": "enchant", "libsecret-1-0": "libsecret", "gstreamer1.0-libav": "gst-libav",
+    "ghostscript": "ghostscript", "qpdf": "qpdf", "pandoc": "pandoc-cli", "tesseract-ocr": "tesseract",
+    "libimage-exiftool-perl": "perl-image-exiftool", "libreoffice-writer-nogui": "libreoffice-fresh",
+    "libreoffice-calc-nogui": "libreoffice-fresh", "libreoffice-impress-nogui": "libreoffice-fresh",
+    "texlive-latex-recommended": "texlive-latexrecommended", "texlive-latex-extra": "texlive-latexextra",
+    "texlive-fonts-recommended": "texlive-fontsrecommended", "latexmk": "texlive-binextra",
+    "fonts-noto-core": "noto-fonts", "fonts-noto-color-emoji": "noto-fonts-emoji", "fonts-dejavu-core": "ttf-dejavu",
+    "default-mysql-client": "mariadb-clients", "poppler-utils": "poppler",
     # TOOLS_APT_BROWSER (atk and at-spi2-atk are part of at-spi2-core on Arch; libgbm is in mesa)
     "libnss3": "nss", "libatk1.0-0": "at-spi2-core", "libatk1.0-0t64": "at-spi2-core",
     "libatk-bridge2.0-0": "at-spi2-core", "libatk-bridge2.0-0t64": "at-spi2-core",
@@ -72,6 +93,41 @@ DEB_TO_ARCH = {
     "procps": "procps-ng", "passwd": "shadow", "util-linux": "util-linux", "coreutils": "coreutils",
     "systemd": "systemd", "tailscale": "tailscale", "pacman-contrib": "pacman-contrib",
 }
+
+# The base every treehouse machine installs (sharedbox-tools install, and topped up by the nightly update), so every
+# machine in BOXES offers agents the same tools. Debian names; translated with DEB_TO_ARCH on Arch. A name the
+# distro doesn't have is skipped with a note, never failing the rest. Lives in code, not sharedbox.conf, so a
+# machine installed long ago still gets new additions. ~1.2 GB on a fresh Ubuntu 26.04. TOOLS_BASE=0 turns it off;
+# TOOLS_APT in sharedbox.conf adds to it.
+BASE_PACKAGES = {
+    "command line": "git gh tmux curl wget rsync tree file lsof strace gdb bc jq ripgrep fd-find unzip zip 7zip "
+                    "xz-utils zstd htop sqlite3 shellcheck patchelf bind9-dnsutils netcat-openbsd acl",
+    "builds": "build-essential pkg-config cmake ninja-build clang mold lld ccache protobuf-compiler",
+    "languages": "python3-dev python3-venv python3-pip pipx python3-pytest nodejs npm golang-go rustup",
+    "headers for native modules": "libssl-dev libffi-dev zlib1g-dev libsqlite3-dev libbz2-dev libreadline-dev "
+                                  "liblzma-dev libncurses-dev libxml2-dev libxslt1-dev libyaml-dev libpq-dev",
+    "desktop apps (Tauri, GTK, WebKit)": "libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libayatana-appindicator3-dev "
+                                         "libsoup-3.0-dev libjavascriptcoregtk-4.1-dev libdbus-1-dev webkitgtk-webdriver",
+    "Playwright WebKit": "libgtk-4-1 libgraphene-1.0-0 libevent-2.1-7t64 libgstreamer-plugins-bad1.0-0 libflite1 "
+                         "libavif16 libmanette-0.2-0 libx264-165 libwoff1 libopus0 libhyphen0 libenchant-2-2 "
+                         "libsecret-1-0 gstreamer1.0-libav",
+    "media and documents": "ffmpeg imagemagick poppler-utils ghostscript qpdf pandoc tesseract-ocr "
+                           "libimage-exiftool-perl libreoffice-writer-nogui libreoffice-calc-nogui "
+                           "libreoffice-impress-nogui texlive-latex-recommended texlive-latex-extra "
+                           "texlive-fonts-recommended latexmk",
+    "fonts (screenshots)": "fonts-noto-core fonts-noto-color-emoji fonts-dejavu-core fonts-liberation",
+    "database clients": "postgresql-client redis-tools default-mysql-client",
+    "rootless containers": "passt",
+}
+
+
+def base_packages():
+    """BASE_PACKAGES as one list of Debian names, in order, no duplicates."""
+    out = []
+    for names in BASE_PACKAGES.values():
+        out += [n for n in names.split() if n not in out]
+    return out
+
 
 # binaries install.sh needs -> package that provides them, per family
 TOOL_PACKAGES = {
@@ -300,8 +356,14 @@ def install(pkgs, dry=False, fam=None):
         if not pkgs:
             return
         env = dict(os.environ, DEBIAN_FRONTEND="noninteractive", NEEDRESTART_MODE="l")
-        _run(["apt-get", "install", "-y", "--no-install-recommends", "-o", "DPkg::Lock::Timeout=300",
-              "-o", "Dpkg::Options::=--force-confold"] + pkgs, dry, env=env)
+        cmd = ["apt-get", "install", "-y", "--no-install-recommends", "-o", "DPkg::Lock::Timeout=300",
+               "-o", "Dpkg::Options::=--force-confold"]
+        if _run(cmd + pkgs, dry, env=env, check=len(pkgs) == 1) == 0 or dry:
+            return
+        # one held or broken package fails the whole transaction: install the rest one by one
+        failed = [p for p in pkgs if _run(cmd + [p], False, env=env, check=False) != 0]
+        if failed:
+            raise subprocess.CalledProcessError(100, cmd + failed)
         return
     if fam != "arch":
         raise _unsupported(fam, "install packages")

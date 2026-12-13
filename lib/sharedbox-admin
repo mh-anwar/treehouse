@@ -2190,6 +2190,7 @@ def tune_service(op, unit, by):
 
 REQ_DB = os.path.join(sb.STATE_DIR, "requests-db.json")
 REQ_LOCK = os.path.join(sb.STATE_DIR, ".requests.lock")
+PKG_INSTALL_LOCK = os.path.join(sb.STATE_DIR, ".pkg-install.lock")  # request installs and fed-sync's take turns
 REQ_WORKER_LOCK = os.path.join(sb.STATE_DIR, ".requests-worker.lock")
 REQ_OPEN = ("new", "queued", "installing", "approved", "waiting")
 REQ_KEEP_DAYS = 30
@@ -2414,7 +2415,13 @@ def req_install(names):
     A requested package never starts or enables a system service: friends can't manage system services, and a
     root daemon on a shared box (a database, a web server) is everyone's problem. On Debian/Ubuntu policy-rc.d
     stops maintainer scripts from starting them; afterwards every unit the newly installed packages ship is
-    disabled and stopped (Arch never enables any). The note tells the agent to run it as itself."""
+    disabled and stopped (Arch never enables any). The note tells the agent to run it as itself.
+    One install at a time (the request worker and fed-sync both call this; policy-rc.d is shared)."""
+    with _Locked(PKG_INSTALL_LOCK):
+        return _req_install(names)
+
+
+def _req_install(names):
     d = sbdistro()
     before = d.installed_set()
     ours = False
@@ -3073,7 +3080,7 @@ def fed_sync(cfg, a=None):
         host_key = open("/etc/ssh/ssh_host_ed25519_key.pub").read()
     except OSError:
         host_key = ""
-    doc = sbfed.build_roster(me, my_role, users, time.time_ns() // 1_000_000, now, host_key)
+    doc = sbfed.build_roster(me, my_role, users, time.time_ns() // 1_000_000, now, host_key, fed_local_packages())
     os.makedirs(os.path.dirname(FED_ROSTER), exist_ok=True)
     sb.write_json(FED_ROSTER, sbfed.wire(doc, FED_KEY), mode=0o644)
     # 2. the other boxes' rosters (signed, newer than the last one seen)
@@ -3130,6 +3137,59 @@ def fed_sync(cfg, a=None):
             if r.get("notes"):
                 fed_log(st, f"{name}: " + "; ".join(r["notes"])[:300])
     sb.write_json(FED_STATE, st, mode=0o600)
+    # 5. the system packages the other machines installed on request, so every machine has the same tools.
+    #    Last, because it can take minutes; state is saved again afterwards.
+    if sb.cfg_bool(cfg, "FED_PACKAGES"):
+        fed_packages(cfg, st, docs, now)
+        sb.write_json(FED_STATE, st, mode=0o600)
+
+
+def fed_local_packages():
+    """This machine's requested system packages (tools.local), native names, for the roster."""
+    d = sbdistro()
+    fam = d.current()
+    if fam not in sbfed.PKG_FAMILIES:
+        return None
+    try:
+        with open(sb.TOOLS_LOCAL) as f:
+            names = [ln.split()[1] for ln in f if len(ln.split()) == 2 and ln.split()[0] in ("apt", "pkg")]
+    except OSError:
+        names = []
+    return {"family": fam, "names": d.native_names(names)}
+
+
+def fed_packages(cfg, st, docs, now):
+    d = sbdistro()
+    fam = d.current()
+    if fam not in sbfed.PKG_FAMILIES:
+        return
+    have = d.installed_set()
+    if not have:
+        return
+    failed = st.setdefault("pkg_failed", {})
+    never = [g for g in re.split(r"[\s,]+", cfg.get("REQUEST_NEVER") or "") if g]
+    todo, blocked = sbfed.plan_packages(docs, fam, have, failed, now, never)
+    if fam == "arch":  # groups aren't in `pacman -Qq`
+        todo = [p for p in todo if not d.installed(p)]
+    for p in blocked:
+        if not failed.get(p):
+            fed_log(st, f"not copying {p} from the other machines: REQUEST_NEVER")
+        failed[p] = now
+    if not todo:
+        return
+    ok, note = req_install(todo)
+    left = [p for p in todo if not d.installed(p)]
+    for p in left:
+        failed[p] = now
+    for p in todo:
+        if p not in left:
+            failed.pop(p, None)
+    done = [p for p in todo if p not in left]
+    if done:
+        fed_log(st, f"installed what the other machines have: {' '.join(done)[:300]}")
+        sb.log_event("fed_packages", None, packages=" ".join(done)[:300])
+    if left:
+        fed_log(st, f"couldn't install {' '.join(left)[:200]} (tried again tomorrow): {note[:200]}")
 
 
 def fed_status(cfg, a):

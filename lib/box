@@ -1114,10 +1114,11 @@ def rule_fields(tl="", extras=(), nt=""):
 
 NO_SUDO = ("## No sudo, ever\n- Never run `sudo`/`apt`/`pacman` or ask anyone for root. Install into your home: "
            "`npm i -g X`, `uv tool install X`,\n  `pipx install X`, `cargo install X`, `go install X@latest`. System "
-           "packages: `box request install PKG --why \"<why>\"`.")
+           "packages: `box install PKG` (no approval needed, ~1 min,\n  and every machine gets it).")
 HAS_SUDO = ("## Installing software (this account has sudo)\n- `{user}` can use `sudo` without a password on {host}. "
             "User tools still go in your home (`npm i -g X`,\n  `uv tool install X`, `pipx install X`, `cargo install X`, "
-            "`go install X@latest`); use `sudo` for system packages and machine setup the task\n  really needs. Never use "
+            "`go install X@latest`); system packages: `box install PKG` (every machine gets it, unlike `sudo apt`);\n"
+            "  use `sudo` for machine setup the task really needs. Never use "
             "it to change other people's accounts, SSH, the firewall, networking or the kernel unless the user\n  asked, "
             "and say what you ran.")
 
@@ -2581,6 +2582,20 @@ def cmd_request(a):
               "Meanwhile, most tools install into your home folder without asking: "
               "`npm i -g X`, `uv tool install X`, `pipx install X`, `cargo install X`, `go install X`.")
 
+
+
+def cmd_install(a):
+    """`box install PKG...` = `box request install PKG...`: most packages install within a minute, with no sudo and
+    nobody's approval, and the other machines in BOXES install them too (fed-sync)."""
+    if not a.packages:
+        print("usage: box install PKG [PKG...] [--why \"what it's for\"]\n\n"
+              "Installs system packages (the distro's names; check with `apt-cache policy PKG` / `pacman -Si PKG`)\n"
+              "for everyone, usually within a minute, with no admin rights or approval needed. The other machines\n"
+              "install them too within a few minutes. Already on every machine: build tools and headers,\n"
+              "Python/Node/Go/Rust, Tauri/GTK/WebKit, Playwright's libraries, ffmpeg, ImageMagick, LaTeX,\n"
+              "LibreOffice, pandoc, tesseract, fonts, database clients (`box help requests`).")
+        return
+    cmd_request(argparse.Namespace(text=["install", *a.packages], why=a.why, json=a.json, wait=a.wait))
 
 
 # ---------- invite (box owner/admins, no sudo) ----------
@@ -5486,6 +5501,11 @@ def build_parser():
     x.add_argument("--json", action="store_true", help="versions, or app-link --all: as JSON (links and per-machine problems)")
     x.set_defaults(fn=cmd_t3)
     s.add_parser("welcome", help="the first-time welcome text for this account").set_defaults(fn=cmd_welcome)
+    x = s.add_parser("install", help="install system packages (apt/pacman) on every machine; no sudo or approval")
+    x.add_argument("packages", nargs="*"); x.add_argument("--why", help="what it's for (shown to the owner)")
+    x.add_argument("--json", action="store_true")
+    x.add_argument("--wait", type=int, help="seconds to wait for the outcome (default 240)")
+    x.set_defaults(fn=cmd_install)
     x = s.add_parser("request", help="ask for a system package (install PKG...), anything else, or: status")
     x.add_argument("text", nargs="*"); x.add_argument("--why", help="what it's for (shown to the owner)")
     x.add_argument("--json", action="store_true")
