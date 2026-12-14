@@ -25,7 +25,9 @@ or a browser click. Keep your messages short and plain.
 ## 0. Where are you?
 Run `hostnamectl; cat /etc/os-release; id; systemctl --version | head -1; python3 --version`.
 - If you are **not** on the server (e.g. you're on the owner's laptop), ask for the server's SSH address,
-  check `ssh <server> true` works, and run every command below over `ssh <server> '…'`.
+  check `ssh <server> true` works, and run every command below over `ssh <server> '…'`. When the install is
+  done, offer to make the laptop itself faster with [docs/laptop.md](docs/laptop.md) (suggestions only, light
+  checks, nothing changed without a yes).
 - Supported: Ubuntu 22.04+/Debian 12+ (tested) and Arch (newer, report what breaks). It needs
   systemd, cgroup v2 (`stat -fc %T /sys/fs/cgroup` prints `cgroup2fs`) and Python ≥ 3.12. If one is
   missing, stop and tell the owner plainly.
@@ -166,3 +168,4 @@ Finish with a short summary:
 - the dashboard link (`http://<tailscale-name>:8090/`)
 - how to invite more friends (`box invite`, or just ask an agent to do it)
 - that `./uninstall.sh` reverses everything
+- if you ran from their laptop: what [docs/laptop.md](docs/laptop.md) would change on it, and what each costs

@@ -11,6 +11,7 @@ AI coding agents.
 | Install treehouse on a machine | [INSTALL.md](INSTALL.md), start to finish. The human only clicks links, types codes, or says yes. |
 | Use a machine that already runs treehouse | `box help` (the same text as [share/HELP.md](share/HELP.md)); the rules every agent there gets are [share/AGENTS.md](share/AGENTS.md). |
 | Link several machines | [docs/multibox.md](docs/multibox.md) |
+| Make the owner's own laptop faster | [docs/laptop.md](docs/laptop.md) (suggest, change only after a yes; add what you learn) |
 | Change treehouse itself | The rest of this file. |
 
 ## Something in treehouse is broken: report it
