@@ -964,8 +964,9 @@ def vulns_view(rep, me, admin):
             continue
         g = groups.setdefault((f["eco"], f["name"], f["version"]), {
             "eco": f["eco"], "name": f["name"], "version": f["version"], "severity": f["severity"],
-            "exploited": False, "ids": [], "fixed": [], "where": {}})
+            "exploited": False, "elsewhere": "", "ids": [], "fixed": [], "where": {}})
         g["exploited"] |= bool(f.get("exploited"))
+        g["elsewhere"] = g["elsewhere"] or f.get("exploited_elsewhere") or ""
         if rank.get(f["severity"], 4) < rank.get(g["severity"], 4):
             g["severity"] = f["severity"]
         g["ids"].append(next((x for x in [f["id"], *(f.get("aliases") or [])] if str(x).startswith("CVE-")), f["id"]))
@@ -1003,6 +1004,9 @@ def cmd_vulns(a):
         print(f"\n  {r['name']} {r['version']} ({r['eco']}): {tag}, {len(r['ids'])} advisor"
               + ("y" if len(r["ids"]) == 1 else "ies") + f": {', '.join(r['ids'][:3])}"
               + (" ..." if len(r["ids"]) > 3 else ""))
+        if r["elsewhere"] and not r["exploited"]:
+            print(f"    attacks are reported on {r['elsewhere']}, a different program with the same bug number;"
+                  " not this one")
         for o, t, h in r["where"][:4]:
             print(f"    {'machine' if o == 'machine' else o + ' (own)'}: {t}: {h}")
     rest = len(rows) - len(shown[:a.limit])
