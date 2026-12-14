@@ -13,6 +13,7 @@ ARCHIVED.txt), `box restore NAME` puts one back, and archives are deleted ARCHIV
 when the user is over the disk budget).
 """
 
+import glob
 import json
 import os
 import re
@@ -322,6 +323,171 @@ def backed_up(path):
     return True
 
 
+# ---------- agents' worktrees ----------
+# Coding agents make a git worktree per task (Claude Code's subagents and workflows in <repo>/.claude/worktrees/, T3's
+# threads in ~/.t3/worktrees/<project>/, Codex in ~/.codex/worktrees/). They keep one whenever the agent committed in
+# it, and nothing removes them later, so a busy project collects dozens of full copies (each with its own
+# node_modules). One is removed only when nothing in it exists anywhere else: see worktree_verdict().
+WORKTREE_GLOBS = (".t3/worktrees/*/*", ".codex/worktrees/*/*", "*/.claude/worktrees/*", "*/*/.claude/worktrees/*",
+                  "*/*/*/.claude/worktrees/*")
+T3_THREAD_KEEP_DAYS = 30   # a T3 worktree also stays while its thread was used this recently (it may be reopened)
+IN_PROGRESS = ("MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG")
+
+
+def find_worktrees(home):
+    out = []
+    for pat in WORKTREE_GLOBS:
+        for p in sorted(glob.glob(os.path.join(home, pat))):
+            if _is_real_dir(p) and os.path.isfile(os.path.join(p, ".git")):
+                out.append(p)
+    return out
+
+
+def t3_recent_worktrees(home, now, days=T3_THREAD_KEEP_DAYS):
+    """Worktree paths of T3 threads (not deleted) used in the last `days`; None when T3's database can't be read
+    (then every T3 worktree is kept)."""
+    import sqlite3
+    db = os.path.join(home, ".t3", "userdata", "statev2.sqlite")
+    if not os.path.exists(db):
+        return set()
+    cutoff = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(now - days * DAY))
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)
+        try:
+            rows = con.execute("SELECT payload_json FROM orchestration_v2_projection_threads "
+                               "WHERE deleted_at IS NULL AND updated_at >= ?", (cutoff,)).fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return None
+    out = set()
+    for (pj,) in rows:
+        try:
+            wt = json.loads(pj).get("worktreePath")
+        except (ValueError, AttributeError):
+            continue
+        if isinstance(wt, str) and wt:
+            out.add(os.path.normpath(wt))
+    return out
+
+
+def worktree_verdict(path, now, idle_days, cwds, t3_recent):
+    """(remove?, why). Removed only when ALL hold, and kept at the first doubt: nothing running in it; not locked;
+    no merge/rebase/cherry-pick half done; a remote; no changed or untracked files; ignored files only build output
+    (an .env or local data keeps it); every commit of its HEAD on a remote; for T3, its thread unused for
+    T3_THREAD_KEEP_DAYS; and nothing in it touched for idle_days."""
+    if _inside(path, cwds):
+        return False, "in use by a running program"
+    try:
+        with open(os.path.join(path, ".git")) as f:
+            gitdir = f.read().strip().removeprefix("gitdir:").strip()
+        gitdir = os.path.normpath(os.path.join(path, gitdir))
+        if not os.path.isdir(gitdir):
+            return False, "its git link is broken"
+        if os.path.exists(os.path.join(gitdir, "locked")):
+            return False, "locked"
+        if any(os.path.exists(os.path.join(gitdir, x)) for x in IN_PROGRESS):
+            return False, "a merge, rebase or cherry-pick is half done"
+        if not _git(path, "remote").split():
+            return False, "the repo has no remote"
+        if _git(path, "status", "--porcelain", "--untracked-files=all").strip():
+            return False, "changed or new files that aren't committed"
+        main = os.path.dirname(os.path.normpath(os.path.join(path, _git(path, "rev-parse", "--git-common-dir").strip())))
+        for line in _git(path, "status", "--porcelain", "--ignored=matching", "--untracked-files=all").splitlines():
+            rel = line[3:].strip().strip('"')
+            if line.startswith("!! ") and not _regenerable(rel) and not _wt_regenerable(rel) \
+                    and not _same_file(os.path.join(path, rel), os.path.join(main, rel)):
+                return False, f"ignored files that aren't build output ({rel[:60]})"
+        ahead = _git(path, "rev-list", "--count", "HEAD", "--not", "--remotes").strip()
+        if ahead != "0":
+            return False, f"{ahead} commit(s) that aren't on any remote"
+    except (OSError, subprocess.SubprocessError, RuntimeError) as e:
+        return False, f"couldn't check it ({str(e)[:80]})"
+    if "/.t3/worktrees/" in path + "/":
+        if t3_recent is None:
+            return False, "T3's thread list couldn't be read"
+        if os.path.normpath(path) in t3_recent:
+            return False, f"its T3 thread was used in the last {T3_THREAD_KEEP_DAYS} days"
+    newest = max(_last_edit(path), *(_mtime(os.path.join(gitdir, x)) for x in ("index", "HEAD", "logs/HEAD")))
+    idle = (now - newest) / DAY
+    if idle < idle_days:
+        return False, f"used {idle:.0f} day(s) ago"
+    return True, f"clean, every commit on a remote, unused for {idle:.0f} days"
+
+
+WORKTREE_REGENERABLE = {".wxt", ".output", ".react-router", "playwright-report", "test-results", ".svelte-kit",
+                        ".nuxt", ".vercel", "next-env.d.ts"}   # framework build output that shows up in agents' worktrees
+
+
+def _wt_regenerable(rel):
+    return any(x in WORKTREE_REGENERABLE for x in rel.split("/") if x)
+
+
+def _same_file(a, b):
+    """An ignored file the agent copied from the main checkout (an .env.local) is no loss when it's byte-for-byte
+    the same as the one still there. Directories and anything different count as different."""
+    import filecmp
+    try:
+        return os.path.isfile(a) and not os.path.islink(a) and os.path.isfile(b) and filecmp.cmp(a, b, shallow=False)
+    except OSError:
+        return False
+
+
+def _last_edit(path):
+    """Newest change (mtime) of any file or folder in a worktree, build output left out. Not atime: searches and
+    scans across the home read every file, and a program running in it is caught by the in-use check instead."""
+    newest, stack = 0.0, [path]
+    while stack:
+        d = stack.pop()
+        try:
+            with os.scandir(d) as it:
+                for e in it:
+                    if e.name == ".git" or e.name in REGENERABLE or e.name in WORKTREE_REGENERABLE:
+                        continue
+                    try:
+                        st = e.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    newest = max(newest, st.st_mtime)
+                    if stat.S_ISDIR(st.st_mode):
+                        stack.append(e.path)
+        except OSError:
+            pass
+    return newest
+
+
+def _mtime(p):
+    try:
+        return os.stat(p).st_mtime
+    except OSError:
+        return 0.0
+
+
+def clean_worktrees(home, now, idle_days, cwds, dry, report_kept=False):
+    """Remove the agents' worktrees worktree_verdict() clears, with `git worktree remove` (which itself refuses a
+    worktree with changes). [{"path", "bytes", "reason"}] removed (+ kept ones with report_kept)."""
+    out = []
+    if idle_days <= 0:
+        return out
+    t3_recent = t3_recent_worktrees(home, now)
+    for path in find_worktrees(home):
+        ok, why = worktree_verdict(path, now, idle_days, cwds, t3_recent)
+        if not ok:
+            if report_kept:
+                out.append({"path": path, "bytes": 0, "kept": True, "reason": why})
+            continue
+        size = tree_size(path)
+        if not dry:
+            try:
+                common = os.path.normpath(os.path.join(path, _git(path, "rev-parse", "--git-common-dir").strip()))
+                _git(os.path.dirname(common), "worktree", "remove", path)
+            except (OSError, subprocess.SubprocessError, RuntimeError) as e:
+                out.append({"path": path, "bytes": 0, "reason": "agent worktree", "error": str(e)[:200]})
+                continue
+        out.append({"path": path, "bytes": size, "reason": "agent worktree: " + why})
+    return out
+
+
 def find_projects(home):
     """[(name, path)]: git repos directly in ~ (not dot folders, not HOME_SKIP), then ones in ~/projects/."""
     out, seen = [], set()
@@ -569,6 +735,7 @@ def run_pass(plan):
         return n
 
     deleted += clean_caches(plan, home, now, cwds, over, dry)
+    deleted += clean_worktrees(home, now, plan.get("worktree_idle_days", 7), cwds, dry)
 
     # 3. projects
     projects = []

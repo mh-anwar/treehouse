@@ -568,6 +568,7 @@ def cmd_run(cfg, a):
                 "tmp_ttl_days": sb.cfg_int(cfg, "TMP_TTL_DAYS"),
                 "warn_days": sb.cfg_int(cfg, "WARN_DAYS"),
                 "archive_days": sb.cfg_int(cfg, "ARCHIVE_DAYS"),
+                "worktree_idle_days": int(cfg.get("WORKTREE_IDLE_DAYS", "7") or 0) * scale,
                 "dry_run": a.dry_run, "box": box,
             }
             rep = user_pass(pw, plan)
