@@ -12,7 +12,8 @@ Sources (read-only):
 - Claude Code: ~/.claude/projects/*/*.jsonl, their subagents/*.jsonl (and tool-results/ files, raw archive only)
 - Codex: ~/.codex/sessions/YYYY/MM/DD/*.jsonl and ~/.codex/archived_sessions/*.jsonl
 - T3 Code: ~/.t3/userdata/statev2.sqlite: every thread's title, provider and link (table t3_threads), and the
-  messages of threads run by providers that have no transcript here (OpenCode, Antigravity, ...).
+  whole thread of providers that have no transcript here (OpenCode, Antigravity, ...): prompts, replies,
+  reasoning, commands and their output, tool calls, file edits, searches, subagents (T3's turn items).
 
 What is stored (agents.db):
 - messages: user prompts and assistant replies in full; the model's reasoning as role 'thinking' (Claude Code
@@ -21,7 +22,7 @@ What is stored (agents.db):
 - tool_calls: name, a readable input (first 2,000 characters of the command / path / query), the output's first
   500 characters (full-text searchable through SQL LIKE), how long it took, whether it failed.
 - tool_blobs: the full tool input (JSON) and full output, zlib-compressed, up to 256 KB each before compression,
-  only when they don't fit in tool_calls already. `box me sql` has unz(blob) to read them.
+  whenever they hold more than tool_calls does. `box me sql` has unz(blob) to read them.
 - sessions: box, agent, model, folder, title, start/end, active time, counts, tokens.
 - raw/: xz copies of every transcript file at its path relative to the home folder (raw/claude/projects/...,
   raw/codex/sessions/...), refreshed when the source's size or mtime changes, never deleted when the source goes.
@@ -55,11 +56,11 @@ RAW_DIR = "raw"
 RAW_PRESET = 1            # xz -1: ~3.7x on real transcripts (gzip: ~2.4x; repeated base64 screenshots sit further
                           # apart than gzip's 32 KB window), ~15 MB/s on one core
 SCHEMA_VERSION = 2
-PARSER_VERSION = 4        # bump when parsing changes: every file is parsed again once
+PARSER_VERSION = 5        # bump when parsing changes: every file is parsed again once
 TOOL_IN_MAX = 2000
 TOOL_OUT_MAX = 500
 TOOL_FULL_MAX = 256 * 1024  # full tool input/output kept (compressed) up to this many characters
-FULL_IN_SLACK = 100       # store the full input only when it adds more than this over the readable one
+T3_ITEMS_VERSION = 1      # bump when ingest_t3 reads T3 threads differently: every T3 thread is read again once
 ACTIVE_GAP = 300          # gaps shorter than this count as active time
 FRESH_S = 20              # files written in the last FRESH_S seconds wait for the next pass
 NICE = ("nice", "-n", "15", "ionice", "-c", "3")
@@ -217,6 +218,11 @@ def migrate(con):
         with con:
             con.execute("UPDATE files SET size=-1")
             con.execute("INSERT OR REPLACE INTO meta VALUES('parser', ?)", (str(PARSER_VERSION),))
+    row = con.execute("SELECT v FROM meta WHERE k='t3_items'").fetchone()
+    if not row or int(row[0]) < T3_ITEMS_VERSION:
+        with con:
+            con.execute("DELETE FROM meta WHERE k LIKE 't3_since:%'")
+            con.execute("INSERT OR REPLACE INTO meta VALUES('t3_items', ?)", (str(T3_ITEMS_VERSION),))
     con.execute("INSERT OR REPLACE INTO meta VALUES('schema', ?)", (str(SCHEMA_VERSION),))
     con.commit()
 
@@ -282,12 +288,14 @@ def _desc(inp):
 
 
 def _tool(seq, ts, name, inp):
-    """A tool call: readable input for tool_calls, plus the full input when it says meaningfully more."""
+    """A tool call: readable input for tool_calls, plus the full input whenever it says anything more (a timeout,
+    an offset, the rest of an edit)."""
     desc = _desc(inp)
     full = inp if isinstance(inp, str) else json.dumps(inp, ensure_ascii=False)
     tc = {"seq": seq, "ts": ts, "name": name, "input": desc, "output": "", "dur_s": None, "is_error": 0,
           "full_in": None, "in_len": len(full), "full_out": None, "out_len": 0}
-    if full != desc and (desc.endswith("…") or len(full) > len(desc) + FULL_IN_SLACK):
+    only = isinstance(inp, dict) and len(inp) == 1 and next(iter(inp.values())) == desc   # nothing more to say
+    if full != desc and not only:
         tc["full_in"] = full[:TOOL_FULL_MAX]
     return tc
 
@@ -655,6 +663,96 @@ def _t3_rows(t3, since):
          WHERE t.updated_at > ? ORDER BY t.updated_at""", (since,)).fetchall()
 
 
+def _t3_item_call(seq, t, ty, p):
+    """One T3 work item (a provider's tool call, as T3 records it for every provider) -> a tool call, or None."""
+    if ty == "command_execution":
+        tc = _tool(seq, t, "command", {"command": p.get("input") or p.get("title") or ""})
+        out = p.get("output")
+        bad = p.get("exitCode") not in (None, 0)
+    elif ty == "dynamic_tool":
+        tc = _tool(seq, t, p.get("toolName") or "tool", p.get("input") if p.get("input") is not None else "")
+        out = p.get("output")
+        bad = False
+    elif ty == "file_change":
+        inp = {k: v for k, v in p.items() if k in ("fileName", "oldStr", "newStr", "content", "diff", "changes")}
+        tc = _tool(seq, t, "file_change", {"file_path": p.get("fileName") or "", **inp})
+        out = p.get("output")
+        bad = False
+    elif ty in ("file_search", "web_search"):
+        q = p.get("pattern") or " | ".join(x for x in (p.get("patterns") or []) if isinstance(x, str))
+        tc = _tool(seq, t, ty, {"pattern": q or p.get("title") or ""})
+        out = "\n".join((r.get("preview") or r.get("url") or r.get("fileName") or "") if isinstance(r, dict) else str(r)
+                        for r in (p.get("results") or []))
+        bad = False
+    elif ty == "subagent":
+        tc = _tool(seq, t, "subagent", {"description": p.get("title") or "", "prompt": p.get("prompt") or ""})
+        out = p.get("result") or p.get("output") or p.get("childThreadId")
+        bad = False
+    else:
+        return None
+    if out is not None:
+        _set_output(tc, out if isinstance(out, str) else json.dumps(out, ensure_ascii=False))
+    tc["is_error"] = 1 if bad or p.get("status") == "failed" else 0
+    t0, t1 = _ts(p.get("startedAt")), _ts(p.get("completedAt"))
+    if t0 and t1:
+        tc["dur_s"] = round(max(0.0, t1 - t0), 1)
+    return tc
+
+
+def _t3_thread_items(t3, tid, s):
+    """A thread of a provider whose own transcripts we don't read: T3's turn items in order: prompts, replies,
+    reasoning, commands with their output, tool calls, file edits, searches, subagents, errors. Falls back to the
+    plain message list on a T3 without turn items."""
+    try:
+        rows = t3.execute("SELECT type, payload_json FROM orchestration_v2_projection_turn_items "
+                          "WHERE thread_id=? AND json_valid(payload_json) ORDER BY ordinal, turn_item_id",
+                          (tid,)).fetchall()
+    except sqlite3.Error:
+        rows = []
+    seq = 0
+    for ty, pj in rows:
+        try:
+            p = json.loads(pj)
+        except ValueError:
+            continue
+        if not isinstance(p, dict):
+            continue
+        t = _ts(p.get("startedAt") or p.get("updatedAt"))
+        if t:
+            s["times"].append(t)
+        role = {"user_message": "user", "assistant_message": "assistant", "reasoning": "thinking"}.get(ty)
+        if role:
+            tx = p.get("text")
+            if isinstance(tx, str) and tx.strip():
+                seq += 1
+                s["messages"].append({"seq": seq, "ts": t, "role": role, "text": tx})
+            continue
+        if ty == "error":       # kept as a reply, marked, so a search finds it next to the turn it ended
+            tx = p.get("message") or p.get("text") or json.dumps(p.get("failure") or p.get("error") or "")
+            seq += 1
+            s["messages"].append({"seq": seq, "ts": t, "role": "assistant", "text": f"[error] {tx}"})
+            continue
+        if ty == "run_interrupt_request":
+            s["interrupts"] += 1
+            continue
+        tc = _t3_item_call(seq + 1, t, ty, p)
+        if tc:
+            seq += 1
+            s["tools"].append(tc)
+    if rows:
+        return
+    msgs = t3.execute(
+        "SELECT role, created_at, CASE WHEN json_valid(payload_json) THEN "
+        "json_extract(payload_json, '$.text') END FROM orchestration_v2_projection_messages "
+        "WHERE thread_id=? ORDER BY created_at, message_id", (tid,)).fetchall()
+    for i, (role, at, text) in enumerate(msgs, 1):
+        t = _ts(at)
+        if t:
+            s["times"].append(t)
+        if role in ("user", "assistant") and isinstance(text, str) and text.strip():
+            s["messages"].append({"seq": i, "ts": t, "role": role, "text": text})
+
+
 def ingest_t3(con, home, box, deadline=None):
     """T3 Code's own thread store: titles/links of every thread (t3_threads) and, for providers whose transcripts we
     don't read (OpenCode, Antigravity, ...), the thread's messages as a session (agent = provider). Read-only and
@@ -685,20 +783,11 @@ def ingest_t3(con, home, box, deadline=None):
             sid = f"{box}:{agent}:{native if prov in T3_COVERED and native else tid}"
             with con:
                 if prov not in T3_COVERED:
-                    msgs = t3.execute(
-                        "SELECT role, created_at, CASE WHEN json_valid(payload_json) THEN "
-                        "json_extract(payload_json, '$.text') END FROM orchestration_v2_projection_messages "
-                        "WHERE thread_id=? ORDER BY created_at, message_id", (tid,)).fetchall()
                     s = {"agent": agent, "session": tid, "messages": [], "tools": [], "title": title, "cwd": cwd,
                          "model": None, "interrupts": 0, "compactions": 0, "out_tokens": 0, "cache_read_tokens": 0,
                          "times": []}
-                    for i, (role, at, text) in enumerate(msgs, 1):
-                        t = _ts(at)
-                        if t:
-                            s["times"].append(t)
-                        if role in ("user", "assistant") and isinstance(text, str) and text.strip():
-                            s["messages"].append({"seq": i, "ts": t, "role": role, "text": text})
-                    if s["messages"]:
+                    _t3_thread_items(t3, tid, s)
+                    if s["messages"] or s["tools"]:
                         store(con, box, f"t3:{tid}", summarize(s))
                         rep["sessions"] += 1
                 con.execute("INSERT OR REPLACE INTO t3_threads VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",

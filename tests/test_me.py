@@ -246,7 +246,7 @@ class FullHistoryTest(unittest.TestCase):
         w, ls, cat = s["tools"]
         self.assertEqual(w["input"], "/home/x/q/mod.py")
         self.assertIn("return 1", json.loads(w["full_in"])["content"])
-        self.assertIsNone(ls["full_in"])                    # only a short description more: not worth a blob
+        self.assertIn('"description"', ls["full_in"])         # every field kept, even a short description
         self.assertIsNone(ls["full_out"])
         self.assertEqual(len(cat["output"]), sbme.TOOL_OUT_MAX + 1)
         self.assertEqual(cat["out_len"], len(LONG))
@@ -255,10 +255,10 @@ class FullHistoryTest(unittest.TestCase):
         cols, rows = sbme.sql(self.home, "SELECT t.name, b.out_len, unz(b.output_z), unz(b.input_z) FROM tool_calls t "
                                          "JOIN tool_blobs b ON b.sid=t.sid AND b.seq=t.seq "
                                          "WHERE t.sid='boxa:claude:s2' ORDER BY t.seq")
-        self.assertEqual([r[0] for r in rows], ["Write", "Bash"])
-        self.assertEqual(rows[1][1], len(LONG))
-        self.assertEqual(rows[1][2], LONG[:sbme.TOOL_FULL_MAX])
-        self.assertIsNone(rows[1][3])
+        self.assertEqual([r[0] for r in rows], ["Write", "Bash", "Bash"])   # ls: its description; cat: output
+        self.assertEqual(rows[2][1], len(LONG))
+        self.assertEqual(rows[2][2], LONG[:sbme.TOOL_FULL_MAX])
+        self.assertIsNone(rows[2][3])                         # cat: its command was the whole input
         self.assertLess(os.path.getsize(sbme.db_path(self.home)), 400_000)   # compressed, not 340 KB+ raw
 
     def test_codex_reasoning(self):
@@ -300,7 +300,7 @@ class FullHistoryTest(unittest.TestCase):
         self.assertEqual(len(sbme.search(self.home, "walrus", thinking=True)), 1)
         st = sbme.stats(self.home)
         self.assertEqual(st["thinking"], 3)                 # claude s2, its subagent, codex
-        self.assertEqual(st["full_tool_io"], 3)             # Write input, cat output, exec input+output
+        self.assertEqual(st["full_tool_io"], 4)             # Write input, ls description, cat output, exec input+output
 
     def test_raw_archive(self):
         import lzma
@@ -380,7 +380,7 @@ class FullHistoryTest(unittest.TestCase):
                 old.append(json.dumps(d))
             con.close()
             st = sbme.stats(other)
-            self.assertEqual((st["thinking"], st["full_tool_io"]), (3, 3))
+            self.assertEqual((st["thinking"], st["full_tool_io"]), (3, 4))
             cols, rows = sbme.sql(other, "SELECT unz(output_z) FROM tool_blobs WHERE sid='boxb:claude:s2' "
                                           "AND output_z IS NOT NULL")
             self.assertEqual(rows[0][0], LONG[:sbme.TOOL_FULL_MAX])
@@ -491,6 +491,66 @@ class FullHistoryTest(unittest.TestCase):
         with open(os.path.join(ud, "statev2.sqlite"), "w") as f:            # a T3 we don't understand: skipped
             f.write("not sqlite")
         self.assertEqual(sbme.ingest(self.home, "boxa")["errors"], 0)
+
+
+    def test_t3_turn_items(self):
+        """Providers without a transcript here: the whole thread from T3's turn items, in order, with reasoning,
+        commands and output, tool calls, edits and searches; a T3 ingested before turn items is read again once."""
+        import sqlite3
+        ud = os.path.join(self.home, ".t3/userdata")
+        os.makedirs(ud)
+        t3 = sqlite3.connect(os.path.join(ud, "statev2.sqlite"))
+        t3.executescript("""
+            CREATE TABLE orchestration_v2_projection_threads(thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT,
+              default_provider TEXT, created_at TEXT, updated_at TEXT, archived_at TEXT, deleted_at TEXT,
+              payload_json TEXT);
+            CREATE TABLE orchestration_v2_projection_provider_threads(provider_thread_id TEXT PRIMARY KEY,
+              thread_id TEXT, provider TEXT, updated_at TEXT, payload_json TEXT);
+            CREATE TABLE projection_projects(project_id TEXT PRIMARY KEY, title TEXT, workspace_root TEXT);
+            CREATE TABLE orchestration_v2_projection_turn_items(turn_item_id TEXT PRIMARY KEY, thread_id TEXT,
+              ordinal INTEGER, type TEXT, status TEXT, updated_at TEXT, payload_json TEXT);
+            INSERT INTO orchestration_v2_projection_threads VALUES
+              ('th3', NULL, 'Fix the build', 'antigravity', '2026-11-22T10:00:00Z', '2026-11-22T10:05:00Z',
+               NULL, NULL, '{}');
+        """)
+        items = [
+            ("user_message", {"text": "fix the walrus build", "startedAt": "2026-11-22T10:00:00Z"}),
+            ("reasoning", {"text": "The lockfile is stale.", "startedAt": "2026-11-22T10:00:01Z"}),
+            ("command_execution", {"input": "npm ci", "output": "ERR lockfile", "exitCode": 1, "status": "completed",
+                                   "startedAt": "2026-11-22T10:00:02Z", "completedAt": "2026-11-22T10:00:05Z"}),
+            ("file_change", {"fileName": "/w/package.json", "oldStr": "1.0", "newStr": "1.1", "status": "completed",
+                             "startedAt": "2026-11-22T10:00:06Z"}),
+            ("dynamic_tool", {"toolName": "read_file", "input": {"path": "/w/a.ts"}, "output": "export {}",
+                              "status": "completed", "startedAt": "2026-11-22T10:00:07Z"}),
+            ("file_search", {"pattern": "*.ts", "results": [{"fileName": "/w", "preview": "/w/a.ts"}],
+                             "startedAt": "2026-11-22T10:00:08Z"}),
+            ("checkpoint", {"startedAt": "2026-11-22T10:00:09Z"}),
+            ("assistant_message", {"text": "Fixed the lockfile.", "startedAt": "2026-11-22T10:00:10Z"}),
+        ]
+        t3.executemany("INSERT INTO orchestration_v2_projection_turn_items VALUES(?, 'th3', ?, ?, 'completed', '', ?)",
+                       [(f"i{n}", n, ty, json.dumps(p)) for n, (ty, p) in enumerate(items)])
+        t3.commit()
+        t3.close()
+        sbme.ingest(self.home, "boxa")
+        sid = "boxa:antigravity:th3"
+        cols, rows = sbme.sql(self.home, f"SELECT seq, role, text FROM messages WHERE sid='{sid}' ORDER BY seq")
+        self.assertEqual(rows, [(1, "user", "fix the walrus build"), (2, "thinking", "The lockfile is stale."),
+                                (7, "assistant", "Fixed the lockfile.")])
+        cols, rows = sbme.sql(self.home, f"SELECT seq, name, input, output, is_error, dur_s FROM tool_calls "
+                                         f"WHERE sid='{sid}' ORDER BY seq")
+        self.assertEqual([r[:5] for r in rows], [(3, "command", "npm ci", "ERR lockfile", 1),
+                                                 (4, "file_change", "/w/package.json", "", 0),
+                                                 (5, "read_file", '{"path": "/w/a.ts"}', "export {}", 0),
+                                                 (6, "file_search", "*.ts", "/w/a.ts", 0)])
+        self.assertEqual(rows[0][5], 3.0)
+        cols, rows = sbme.sql(self.home, f"SELECT unz(b.input_z) FROM tool_blobs b WHERE sid='{sid}' AND seq=4")
+        self.assertEqual(json.loads(rows[0][0])["newStr"], "1.1")                   # the edit itself is kept
+        con = sbme.connect(sbme.db_path(self.home))                                 # an older db: T3 read again
+        con.execute("UPDATE meta SET v='0' WHERE k='t3_items'")
+        con.commit()
+        sbme.migrate(con)
+        con.close()
+        self.assertEqual(sbme.ingest(self.home, "boxa")["t3"], {"threads": 1, "sessions": 1})
 
 
 if __name__ == "__main__":
