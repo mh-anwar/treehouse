@@ -81,6 +81,27 @@ class MeTest(unittest.TestCase):
         self.assertEqual(s["wall_s"], 20.0)
         self.assertEqual(s["out_tokens"], 40)
 
+    def test_parse_claude_queued_and_workflow_parent(self):
+        """Prompts typed while the agent is busy exist only as queued_command attachments; harness notifications
+        queued the same way are not prompts; a later replay of the same text isn't stored twice."""
+        t = "2026-11-21T10:01:{:02d}.000Z"
+        q = lambda i, prompt, **kw: {"type": "attachment", "timestamp": t.format(i),
+                                     "attachment": {"type": "queued_command", "prompt": prompt, **kw}}
+        write(self.cl, claude_lines() + [
+            q(1, "also check the logs"),
+            q(2, [{"type": "image", "source": {}}, {"type": "text", "text": "what is this screenshot"}]),
+            q(3, "<task-notification>done</task-notification>", origin={"kind": "task-notification"}),
+            {"type": "user", "timestamp": t.format(4), "message": {"content": "also check the logs"}},
+            {"type": "user", "timestamp": t.format(5), "message": {"content": "<pasted_content>a log</pasted_content>"}},
+        ])
+        s = sbme.parse(self.cl)
+        users = [m["text"] for m in s["messages"] if m["role"] == "user"]
+        self.assertEqual(users, ["Please fix the gate", "also check the logs", "what is this screenshot",
+                                 "<pasted_content>a log</pasted_content>"])
+        wf = os.path.join(self.home, ".claude/projects/-home-x-proj/s1/subagents/workflows/wf_1/agent-a.jsonl")
+        write(wf, claude_lines())
+        self.assertEqual(sbme.parse(wf)["parent"], "s1")
+
     def test_parse_codex(self):
         s = sbme.parse(self.cx)
         self.assertEqual((s["agent"], s["session"], s["model"]), ("codex", "cx1", "gpt-6"))

@@ -55,7 +55,7 @@ RAW_DIR = "raw"
 RAW_PRESET = 1            # xz -1: ~3.7x on real transcripts (gzip: ~2.4x; repeated base64 screenshots sit further
                           # apart than gzip's 32 KB window), ~15 MB/s on one core
 SCHEMA_VERSION = 2
-PARSER_VERSION = 3        # bump when parsing changes: every file is parsed again once
+PARSER_VERSION = 4        # bump when parsing changes: every file is parsed again once
 TOOL_IN_MAX = 2000
 TOOL_OUT_MAX = 500
 TOOL_FULL_MAX = 256 * 1024  # full tool input/output kept (compressed) up to this many characters
@@ -306,8 +306,8 @@ def _new(agent, path):
 
 def parse_claude(path):
     s = _new("claude", path)
-    if os.sep + "subagents" + os.sep in path:
-        s["parent"] = os.path.basename(os.path.dirname(os.path.dirname(path)))
+    if os.sep + "subagents" + os.sep in path:   # <session>/subagents/[workflows/wf_*/]agent-*.jsonl
+        s["parent"] = os.path.basename(path.split(os.sep + "subagents" + os.sep)[0])
         s["agent"] = "claude-sub"
     calls = {}
     seq = 0
@@ -371,10 +371,38 @@ def parse_claude(path):
                         tx = x.get("text") or ""
                         if "[Request interrupted" in tx:
                             s["interrupts"] += 1
-                        elif tx.strip() and not e.get("isMeta") and not tx.lstrip().startswith("<"):
-                            seq += 1
-                            s["messages"].append({"seq": seq, "ts": t, "role": "user", "text": tx})
+                        elif tx.strip() and not e.get("isMeta") and _is_prompt(tx):
+                            seq = _add_prompt(s, seq, t, tx)
+            elif ty == "attachment" and isinstance(e.get("attachment"), dict) \
+                    and e["attachment"].get("type") == "queued_command":
+                # a prompt typed while the agent was busy: stored only as this attachment, never as a user entry
+                a = e["attachment"]
+                pr = a.get("prompt")
+                tx = pr if isinstance(pr, str) else "\n".join(
+                    x.get("text") or "" for x in pr if isinstance(x, dict) and x.get("type") == "text") \
+                    if isinstance(pr, list) else ""
+                if t:
+                    s["times"].append(t)
+                if tx.strip() and not a.get("origin") and _is_prompt(tx):
+                    seq = _add_prompt(s, seq, t, tx)
     return s
+
+
+def _is_prompt(tx):
+    """A person's prompt, not harness text (<task-notification>, <command-name>, <local-command-stdout>, ...); a
+    pasted block counts: people paste text."""
+    tx = tx.lstrip()
+    return not tx.startswith("<") or tx.startswith("<pasted_content")
+
+
+def _add_prompt(s, seq, t, tx):
+    """Append a user prompt unless the same text was just stored (a queued prompt later replayed as a user entry)."""
+    recent = [m["text"] for m in s["messages"][-6:] if m["role"] == "user"]
+    if tx in recent:
+        return seq
+    seq += 1
+    s["messages"].append({"seq": seq, "ts": t, "role": "user", "text": tx})
+    return seq
 
 
 _ERR_RE = re.compile(r"(exit code|Process exited with code) [1-9]|^Error:|Script failed", re.I | re.M)
