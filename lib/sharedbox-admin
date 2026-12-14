@@ -1022,7 +1022,7 @@ OWNER_PORTAL_ACTIONS = ("status", "serve-ls", "shared-ls", "serve-ctl", "serve-l
 OWNER_PORTAL_ACTIONS += ("hackathon",)  # the dashboard's Settings tab: same as `box hackathon on|off`
 OWNER_PORTAL_ACTIONS += ("login", "code", "check", "peer-login", "peer-check")  # the owner's Account tab logins
 # the Account tab's per-machine AI accounts: sign in / sign out on one machine, and the code for a sign-in there
-OWNER_PORTAL_ACTIONS += ("peer-code", "logout", "peer-logout")
+OWNER_PORTAL_ACTIONS += ("peer-code", "logout", "peer-logout", "account-share")
 # the buttons that finish a job on its own tab: server descriptions, "still need it?", "keep this project", problem
 # reports on/off (as the owner's own account, like a friend), and the Friends tab's pause/resume/remove/revoke
 OWNER_PORTAL_ACTIONS += ("serve-describe", "shared-describe", "running-ok", "project-keep", "issues")
@@ -1221,6 +1221,13 @@ def handle_portal(cfg, rid, req):
         fields = ("op", "id", "text", "to", "title", "context", "level", "due", "status", "until", "clear", "private")
         payload = {k: req[k] for k in fields if k in req and isinstance(req[k], (str, bool, int))}
         return box_portal(pw, [action], input_text=json.dumps(payload))
+    if action == "account-share":  # one machine's subscription for one provider (box login KEY --share-with)
+        box, choice = req.get("box"), req.get("choice")
+        if key not in ACCOUNT_KEYS or not isinstance(choice, str) \
+                or not (choice in ("all", "none") or sb.BOX_NAME_RE.fullmatch(choice)) \
+                or box is not None and not (isinstance(box, str) and sb.BOX_NAME_RE.fullmatch(box)):
+            return {"ok": False, "error": "unknown machine"}
+        return box_portal(pw, ["account-share", key, f"{choice}:{box or ''}"])
     if action in ("peer-login", "peer-check", "peer-code", "peer-logout", "logout"):
         # another of this person's machines (all of them, or `box`: one), or signing out here. `box _portal` checks
         # the machine against its own list of connected machines again.

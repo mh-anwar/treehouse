@@ -218,7 +218,8 @@ g.VERIFIER = FakeVerifier()
 ACCOUNTS = {  # what `box _portal status` would say for each account
     "alice": {"boxes": {"oakbox": {"ssh": True, "logins": {"claude": True, "gh": True, "t3connect": False,
                                                                  "codex": False, "antigravity": False},
-                                        "accounts": {"claude": "alice.work@example.com"}, "claude_own": True},
+                                        "accounts": {"claude": "alice.work@example.com"}, "claude_own": True,
+                                        "account_groups": {"claude": "oakbox"}},
                         "elmbox": {"ssh": False, "logins": {}}},
               "accounts": {"claude": "alice@example.com", "antigravity": "alice@gmail.example"},
               "logins": {"claude": True, "codex": False, "gh": False, "t3connect": False, "antigravity": True},
@@ -1508,7 +1509,7 @@ def boxes_card(browser):
         # her per-machine AI accounts: a different Claude account on oakbox, and Sign in there
         s.page.goto(url("/_box/me?tab=account"))
         acct = s.page.locator("#accounts").inner_text() if s.page.locator("#accounts").count() else ""
-        for m in ("alice@example.com", "alice.work@example.com", "This machine's own account", "Not connected yet"):
+        for m in ("alice@example.com", "alice.work@example.com", "Its own account", "Not connected yet"):
             if m not in acct:
                 fail("alice", where, f"AI accounts table lacks {m!r}")
         if width == 1280:

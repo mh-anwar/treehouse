@@ -2307,6 +2307,10 @@ def cmd_t3_tick(a):
         t3_agents_weight()
     except OSError:
         pass
+    try:  # ChatGPT / Google sign-ins shared between machines: the newest to the rest of the group
+        account_tick()
+    except Exception:  # noqa: BLE001 - never in the way of T3's tick
+        pass
     try:
         plan = json.loads(sys.stdin.read() or "{}")
     except ValueError:
@@ -3428,8 +3432,9 @@ def portal_logout(key):
             os.unlink(f)
         except FileNotFoundError:
             pass
-    if key == "claude":
-        claude_own(True)
+    # a group of its own, with a fresh name: no machine that shared this one copies its sign-in back
+    if account_group(key) != me_box():
+        set_account_group(key, f"{me_box()}-{int(time.time()) % 100000}")
     if key == "antigravity":
         try:
             os.unlink(AGY_CHECK)
@@ -3439,16 +3444,299 @@ def portal_logout(key):
     return {"ok": True, "message": f"Signed out of {label} on {me_box()}. You can sign in again with any account."}
 
 
-def claude_own(on):
-    if on:
-        os.makedirs(os.path.dirname(CLAUDE_OWN), mode=0o700, exist_ok=True)
-        with open(CLAUDE_OWN, "w") as f:
-            f.write(str(int(time.time())) + "\n")
-    else:
+# AI subscriptions per machine (Claude, ChatGPT, Google): machines in the same group for a provider share one sign-in,
+# copied between them (the newest wins); different groups use different subscriptions. Claude starts in one shared
+# group ("") as before; ChatGPT and Google start with a group of their own on each machine (they were never copied,
+# and a machine may be signed in to a different account). "Same as oakbox" puts a machine in oakbox's group.
+# What is copied: Claude's one-year token (`claude setup-token`), Codex's ~/.codex/auth.json, Antigravity's token
+# file. Codex's refresh token rotates when used: the machine that refreshes first gets the new one and the tick copies
+# it to the rest of the group within ~10 minutes (Codex re-reads auth.json when it changes, same account only).
+# CLAUDE_OWN stays as the marker older treehouse versions read for "not in the shared Claude group".
+ACCOUNTS_CONF = os.path.join(HOME, ".config", "treehouse", "accounts.json")
+GROUP_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
+CODEX_AUTH = os.path.join(HOME, ".codex", "auth.json")
+ACCOUNT_FILES = {"claude": os.path.join(HOME, ".config", "treehouse", "claude-token"), "codex": CODEX_AUTH, "antigravity": AGY_TOKEN}
+ACCOUNT_MAX = 64 << 10
+
+
+def _accounts_conf():
+    c = sb.read_json(ACCOUNTS_CONF, {}) or {}
+    return c if isinstance(c, dict) else {}
+
+
+def account_group(key, conf=None):
+    g = ((conf or _accounts_conf()).get("groups") or {}).get(key)
+    if isinstance(g, str) and (g == "" or GROUP_RE.fullmatch(g)):
+        return g
+    if key == "claude":
+        return me_box() if os.path.exists(CLAUDE_OWN) else ""
+    return me_box()
+
+
+def claude_group():
+    return account_group("claude")
+
+
+def _file_hash(path):
+    import hashlib
+    try:
+        with open(path, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        return ""
+
+
+def account_age(key):
+    """How new this machine's sign-in is (seconds since the epoch), 0 without one. Right after a machine moves group
+    its sign-in counts as the oldest (the group's own wins) until it changes. Codex: its last_refresh."""
+    path = ACCOUNT_FILES[key]
+    try:
+        mt = int(os.path.getmtime(path))
+    except OSError:
+        return 0
+    stale = (_accounts_conf().get("stale") or {}).get(key)
+    if stale and stale == _file_hash(path):
+        return 1
+    if key == "codex":
         try:
-            os.unlink(CLAUDE_OWN)
+            with open(path) as f:
+                ts = str((json.load(f) or {}).get("last_refresh") or "")
+            import datetime
+            return int(datetime.datetime.fromisoformat(ts[:26].rstrip("Z") + "+00:00").timestamp()) if ts else mt
+        except (OSError, ValueError, AttributeError):
+            return mt
+    return mt
+
+
+def set_account_group(key, g):
+    """Move this machine to group g ("" = shared) for one provider."""
+    conf = _accounts_conf()
+    old = account_group(key, conf)
+    conf.setdefault("groups", {})[key] = g
+    if g != old:
+        conf.setdefault("stale", {})[key] = _file_hash(ACCOUNT_FILES[key])
+    os.makedirs(os.path.dirname(ACCOUNTS_CONF), mode=0o700, exist_ok=True)
+    sb.write_json(ACCOUNTS_CONF, conf, mode=0o600)
+    if key == "claude":  # older machines read only this marker
+        if g:
+            with open(CLAUDE_OWN, "w") as f:
+                f.write(str(int(time.time())) + "\n")
+        else:
+            try:
+                os.unlink(CLAUDE_OWN)
+            except FileNotFoundError:
+                pass
+    fed_nudge()
+
+
+def set_claude_group(g):
+    set_account_group("claude", g)
+
+
+def claude_own(on):
+    """Signed in or out for this machine only: it leaves the shared group (a named group it's in is kept when
+    signing in, so a new sign-in there reaches the machines sharing it)."""
+    if on and (not claude_group() or not os.path.exists(CLAUDE_TOKEN)):
+        set_claude_group(me_box())
+
+
+def claude_token_info():
+    """For machines on an older treehouse (they ask only about Claude)."""
+    g = claude_group()
+    return {"ok": True, "mtime": account_age("claude"), "own": bool(g), "group": g}
+
+
+def accounts_info():
+    """Every provider's group and how new its sign-in is here (never the sign-in itself)."""
+    return {"ok": True, "accounts": {k: {"group": account_group(k), "age": account_age(k)} for k in ACCOUNT_FILES}}
+
+
+def account_read(key):
+    try:
+        with open(ACCOUNT_FILES[key]) as f:
+            text = f.read(ACCOUNT_MAX + 1)
+    except OSError:
+        return ""
+    if not account_valid(key, text):
+        return ""
+    return text.strip() if key == "claude" else text
+
+
+def account_valid(key, text):
+    if not isinstance(text, str) or not text or len(text) > ACCOUNT_MAX:
+        return False
+    if key == "claude":
+        return bool(CLAUDE_TOKEN_RE.fullmatch(text.strip()))
+    try:
+        d = json.loads(text)
+    except ValueError:
+        return False
+    if key == "codex":
+        return isinstance(d, dict) and isinstance(d.get("tokens"), dict) and bool(d["tokens"].get("refresh_token"))
+    return isinstance(d, dict) and isinstance(d.get("token"), dict)
+
+
+def account_write(key, text, age):
+    """Take a sign-in from another machine in the same group (0600, atomically), dated as it was there."""
+    if key == "claude":
+        return save_claude_token(text.strip(), mtime=age)
+    path = ACCOUNT_FILES[key]
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    tmp = path + ".treehouse-tmp"
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        f.write(text)
+    os.utime(tmp, (age, age))
+    os.replace(tmp, path)
+    if key == "antigravity":
+        try:
+            os.unlink(AGY_CHECK)
         except FileNotFoundError:
             pass
+    return True
+
+
+def account_put(req):
+    """`box _portal account-put`: another machine's newer sign-in for a group this machine is in."""
+    key = req.get("key") if isinstance(req, dict) else None
+    if key not in ACCOUNT_FILES:
+        return {"ok": False, "error": "bad request"}
+    age = int(req.get("age") or 0)
+    if str(req.get("group") or "") != account_group(key) or age <= account_age(key) or age > time.time() + 600:
+        return {"ok": True, "kept": True}
+    if not account_valid(key, req.get("text")):
+        return {"ok": False, "error": "bad sign-in"}
+    account_write(key, req["text"], age)
+    conf = _accounts_conf()
+    if (conf.get("stale") or {}).pop(key, None):
+        sb.write_json(ACCOUNTS_CONF, conf, mode=0o600)
+    return {"ok": True}
+
+
+def peer_accounts(peer):
+    """{key: {"group", "age"}} on another machine; an older treehouse answers only for Claude."""
+    info = fed_remote_json(peer, "box _portal accounts-info", timeout=60)
+    if info.get("ok") and isinstance(info.get("accounts"), dict):
+        return {k: v for k, v in info["accounts"].items() if k in ACCOUNT_FILES and isinstance(v, dict)}
+    old = fed_remote_json(peer, "box _portal claude-token-info", timeout=60)
+    if not old.get("ok"):
+        return None
+    g = old["group"] if isinstance(old.get("group"), str) else (peer if old.get("own") else "")
+    return {"claude": {"group": g, "age": int(old.get("mtime") or 0), "old": True}}
+
+
+def account_push(peers, notes=None, keys=None, infos=None):
+    """Copy this machine's sign-ins to the peers in the same group that have an older one (or none)."""
+    mine = {}
+    for k in keys or ACCOUNT_FILES:
+        text = account_read(k)
+        if text:
+            mine[k] = (text, account_group(k), account_age(k))
+    if not mine:
+        return
+    for peer in peers:
+        there = (infos or {}).get(peer) or peer_accounts(peer)
+        for k, (text, g, age) in mine.items():
+            v = (there or {}).get(k)
+            if not v or str(v.get("group")) != g or int(v.get("age") or 0) >= age:
+                continue
+            if v.get("old"):  # an older treehouse: its own Claude-only call
+                r = fed_remote_json(peer, "box _portal claude-token-put",
+                                    json.dumps({"token": text.strip(), "mtime": age, "group": g}), timeout=60)
+            else:
+                r = fed_remote_json(peer, "box _portal account-put",
+                                    json.dumps({"key": k, "text": text, "age": age, "group": g}), timeout=60)
+            if r.get("ok") and not r.get("kept") and notes is not None:
+                notes.append(f"{ACCOUNT_LABELS[k]} sign-in copied to {peer}")
+
+
+def claude_push(peers, notes=None):
+    account_push(peers, notes, keys=("claude",))
+
+
+ACCOUNT_LABELS = {"claude": "Claude", "codex": "ChatGPT", "antigravity": "Google (Antigravity)"}
+
+
+def account_groups(key):
+    """{machine: {"group", "signed_in", "age"}} for one provider, this machine and every connected one, asked now."""
+    here = me_box()
+    age = account_age(key)
+    out = {here: {"group": account_group(key), "signed_in": portal_logged_in(key), "age": age}}
+    for peer in sorted(fed_peers()):
+        v = (peer_accounts(peer) or {}).get(key)
+        if v is not None:
+            out[peer] = {"group": str(v.get("group") or ""), "signed_in": bool(v.get("age")),
+                         "age": int(v.get("age") or 0), "old": bool(v.get("old"))}
+    return out
+
+
+def account_share(key, choice, box=None):
+    """Put `box` (default: this machine) on a subscription for one provider: choice "all" (the shared one), "none"
+    (its own), or another machine's name (the same one as that machine). Then copy that group's sign-in there now."""
+    label = ACCOUNT_LABELS[key]
+    here = me_box()
+    box = box or here
+    groups = account_groups(key)
+    if box not in groups:
+        return {"ok": False, "error": f"{box} isn't connected to this machine yet. Machines connect by themselves "
+                                      "within a few minutes; try again later."}
+    if groups[box].get("old") and key != "claude":
+        return {"ok": False, "error": f"{box} needs a treehouse update first."}
+    if choice == "all":
+        g = ""
+    elif choice == "none":  # a group of its own: named after it, unless others already use that name
+        g = box if not any(v["group"] == box for m, v in groups.items() if m != box) else \
+            f"{box}-{int(time.time()) % 100000}"
+    elif choice in groups and choice != box:
+        g = groups[choice]["group"]
+    else:
+        return {"ok": False, "error": f"say all, none or the name of another machine ({', '.join(sorted(groups))})"}
+    if box == here:
+        set_account_group(key, g)
+    elif groups[box].get("old"):
+        r = fed_remote_json(box, f"box _portal claude-group-set {shlex.quote(g or '-')}", timeout=60)
+    else:
+        r = fed_remote_json(box, f"box _portal account-group-set {key} {shlex.quote(g or '-')}", timeout=60)
+    if box != here and not r.get("ok"):
+        return {"ok": False, "error": str(r.get("error") or f"{box} didn't answer.")[:300]}
+    if groups[box]["group"] != g:
+        groups[box]["group"], groups[box]["age"] = g, min(groups[box]["age"], 1)
+    # the newest sign-in in that group copies itself to the rest now (here, or by asking the machine that has it)
+    holders = sorted((v["age"], m) for m, v in groups.items() if v["group"] == g and v["age"] > 1)
+    src = holders[-1][1] if holders else ""
+    if src == here:
+        account_push([m for m in groups if m != here], keys=(key,))
+    elif src:
+        fed_remote_json(src, f"box _portal account-push {key}", timeout=300)
+    st = sb.read_json(FED_STATE, {}) or {}  # the dashboard shows the new groups now, not after the next link pass
+    known = [m for m in groups if m != here and isinstance((st.get("peers") or {}).get(m), dict)]
+    for m in known:
+        st["peers"][m].setdefault("account_groups", {})[key] = groups[m]["group"]
+        if key == "claude":
+            st["peers"][m].update(claude_group=groups[m]["group"], claude_own=bool(groups[m]["group"]))
+    if known:
+        sb.write_json(FED_STATE, st, mode=0o600)
+    mates = sorted(m for m, v in groups.items() if v["group"] == g and m != box)
+    msg = f"{box} now uses " + (f"the same {label} subscription as {', '.join(mates)}." if mates else
+                                f"its own {label} subscription." if g else f"the shared {label} subscription.")
+    if src and src != box:
+        msg += f" Its sign-in was copied from {src}."
+    elif not src and groups[box]["signed_in"]:
+        msg += f" It keeps the sign-in it has; sign out of {label} on {box} and in again to use another account."
+    elif not src:
+        msg += f" Nobody there is signed in yet: sign in to {label} on {box}."
+    return {"ok": True, "message": msg, "groups": {m: v["group"] for m, v in groups.items()}}
+
+
+def account_tick(st_path=None):
+    """From the janitor's tick, about every 10 minutes: copy ChatGPT / Google sign-ins to the machines sharing them
+    (Codex rotates its refresh token, so the group must get the new one soon). Claude goes with the link pass."""
+    if len(sb.boxes(CFG)) < 2:
+        return
+    peers = (sb.read_json(FED_STATE, {}) or {}).get("peers") or {}
+    keys = [k for k in ("codex", "antigravity") if account_read(k) and any(  # someone shares it (as last seen)
+        isinstance(v, dict) and (v.get("account_groups") or {}).get(k) == account_group(k) for v in peers.values())]
+    if keys:
+        account_push(sorted(fed_peers()), keys=keys)
 
 
 def user_env():
@@ -3504,9 +3792,20 @@ def portal_status():
     # this person's other boxes and which logins are done there (from the last federation pass / approvals)
     st = sb.read_json(FED_STATE, {}) or {}
     out["accounts"] = {k: login_account(k) for k in ACCOUNT_KEYS if (out["logins"].get(k) or {}).get("ok")}
-    out["claude_own"] = os.path.exists(CLAUDE_OWN)
+    out["account_groups"] = {k: account_group(k) for k in ACCOUNT_FILES}
+    out["claude_group"] = out["account_groups"]["claude"]
+    out["claude_own"] = bool(out["claude_group"])
+
+    def peer_groups(p, v):  # an older machine says only whether Claude is its own; the others were never shared
+        g = dict(v.get("account_groups") or {}) if isinstance(v.get("account_groups"), dict) else {}
+        g.setdefault("claude", v["claude_group"] if isinstance(v.get("claude_group"), str) else
+                     (p if v.get("claude_own") else ""))
+        for k in ACCOUNT_FILES:
+            g.setdefault(k, p)
+        return {k: str(x) for k, x in g.items() if k in ACCOUNT_FILES}
     out["boxes"] = {p: {"ssh": bool(v.get("ssh")), "logins": dict(v.get("logins") or {}),
-                        "accounts": dict(v.get("accounts") or {}), "claude_own": bool(v.get("claude_own"))}
+                        "accounts": dict(v.get("accounts") or {}), "claude_own": bool(v.get("claude_own")),
+                        "account_groups": peer_groups(p, v)}
                     for p, v in (st.get("peers") or {}).items() if isinstance(v, dict)}
     out["boxes_checked"] = int(st.get("ts") or 0)
     out["box"] = st.get("self") or socket.gethostname().split(".")[0]
@@ -3863,7 +4162,7 @@ def portal_login_wait(key, seconds):
             if key == "t3connect":
                 # T3 links "on next start": restart this account's T3 Code so its relay comes up
                 sctl("restart", "--no-block", T3_UNIT, capture=True)
-            if key in ("gh", "t3connect"):
+            if key in ("gh", "t3connect", "codex", "antigravity"):
                 fed_nudge()  # the other machines: copy GitHub, offer the T3 app there too
             tmux("kill-session", "-t", key)
             mark_setup_done(key)
@@ -4378,18 +4677,43 @@ def cmd_portal(a):
                 and sb.BOX_NAME_RE.fullmatch(a.arg):
             out = (portal_peer_code(a.key, a.arg, sys.stdin.read(4096)) if a.action == "peer-code"
                    else portal_peer_logout(a.key, a.arg))
-        elif a.action == "claude-token-info":  # federation: how new is this machine's copy (never the token itself)
-            out = {"ok": True, "mtime": int(os.path.getmtime(CLAUDE_TOKEN)) if os.path.exists(CLAUDE_TOKEN) else 0,
-                   "own": os.path.exists(CLAUDE_OWN)}
+        elif a.action == "claude-token-info":  # federation, machines on an older treehouse (never the token itself)
+            out = claude_token_info()
+        elif a.action == "accounts-info":  # federation: every provider's group and sign-in age here
+            out = accounts_info()
+        elif a.action == "account-put":  # federation: a newer sign-in from a machine in the same group
+            try:
+                req = json.loads(sys.stdin.read(ACCOUNT_MAX * 2) or "{}")
+            except ValueError:
+                req = {}
+            out = account_put(req)
+        elif a.action == "claude-group-set" and a.key and (a.key == "-" or GROUP_RE.fullmatch(a.key)):
+            set_claude_group("" if a.key == "-" else a.key)  # an older machine's request
+            out = {"ok": True}
+        elif a.action == "account-group-set" and a.key in ACCOUNT_FILES and a.arg \
+                and (a.arg == "-" or GROUP_RE.fullmatch(a.arg)):
+            set_account_group(a.key, "" if a.arg == "-" else a.arg)  # another machine's account_share
+            out = {"ok": True}
+        elif a.action == "account-push" and a.key in ACCOUNT_FILES:  # this machine has the group's newest sign-in
+            notes = []
+            account_push(sorted(fed_peers()), notes, keys=(a.key,))
+            out = {"ok": True, "notes": notes}
+        elif a.action == "claude-push":
+            notes = []
+            claude_push(sorted(fed_peers()), notes)
+            out = {"ok": True, "notes": notes}
+        elif a.action == "account-share" and a.key in ACCOUNT_FILES and a.arg:  # dashboard: one machine's subscription
+            choice, _, box = a.arg.partition(":")
+            out = account_share(a.key, choice, box if sb.BOX_NAME_RE.fullmatch(box) else None)
         elif a.action == "claude-token-put":  # federation: a newer token from another of this person's boxes
             try:
                 req = json.loads(sys.stdin.read(4096) or "{}")
             except ValueError:
                 req = {}
             mt = int(req.get("mtime") or 0) if isinstance(req, dict) else 0
-            have = int(os.path.getmtime(CLAUDE_TOKEN)) if os.path.exists(CLAUDE_TOKEN) else 0
-            if os.path.exists(CLAUDE_OWN):  # this machine keeps its own Claude account
-                out = {"ok": True, "kept": True}
+            have = account_age("claude")
+            if (req.get("group") or "" if isinstance(req, dict) else None) != claude_group():
+                out = {"ok": True, "kept": True}  # another Claude subscription: not for this machine
             elif not isinstance(req, dict) or not CLAUDE_TOKEN_RE.fullmatch(str(req.get("token") or "")):
                 out = {"ok": False, "error": "bad token"}
             elif mt <= have or mt > time.time() + 600:
@@ -4636,16 +4960,9 @@ def fed_link_peer(peer, ip, home, notes):
                 out["gh"] = r.returncode == 0
                 if r.returncode == 0:
                     notes.append(f"GitHub login copied to {peer}")
-    # Claude: the one-year token (doesn't rotate). The newest copy wins: whichever box has a newer one pushes it.
-    mine = "" if os.path.exists(CLAUDE_OWN) else fed_read(CLAUDE_TOKEN).strip()
-    if mine:
-        info = fed_remote_json(peer, "box _portal claude-token-info", timeout=60)
-        mt = int(os.path.getmtime(CLAUDE_TOKEN))
-        if info.get("ok") and not info.get("own") and int(info.get("mtime") or 0) < mt:
-            r = fed_remote_json(peer, "box _portal claude-token-put", json.dumps({"token": mine, "mtime": mt}),
-                                timeout=60)
-            if r.get("ok"):
-                notes.append(f"Claude login copied to {peer}")
+    # AI sign-ins, copied only between machines in the same group for that provider (account_group); the newest
+    # copy wins: whichever machine has a newer one pushes it.
+    account_push([peer], notes)
     if home:
         name, email = git_ident()
         if name and email:
@@ -4684,6 +5001,11 @@ def fed_link_peer(peer, ip, home, notes):
     out["accounts"] = {k: v for k, v in acc.items() if k in ACCOUNT_KEYS and isinstance(v, str)
                        and (EMAIL_RE.fullmatch(v) or v == "an API key")}
     out["claude_own"] = bool(st.get("claude_own"))
+    if isinstance(st.get("claude_group"), str):
+        out["claude_group"] = st["claude_group"]
+    if isinstance(st.get("account_groups"), dict):
+        out["account_groups"] = {k: v for k, v in st["account_groups"].items() if k in ACCOUNT_FILES
+                                 and isinstance(v, str) and (v == "" or GROUP_RE.fullmatch(v))}
     return out
 
 
@@ -5349,21 +5671,35 @@ def cmd_login(a):
     """The dashboard's login buttons (Claude, ChatGPT, GitHub, Google for Antigravity, the T3 app), as commands.
     Start prints a link (and for some a code to type there); for Claude/Antigravity the page then shows a code that
     goes back in with --code (read from stdin). --check waits a few seconds for a finished login."""
-    if not a.key:
+    if not a.key or a.key in ACCOUNT_FILES and getattr(a, "machines", False):
         rows = {k: {"label": PORTAL_LOGINS[k][0], "ok": bool(portal_logged_in(k))} for k in LOGIN_KEYS
                 if shutil.which(PORTAL_LOGINS[k][1][0])}
         for k, r in rows.items():
             if r["ok"] and k in ACCOUNT_KEYS + ("gh",):
                 r["account"] = login_account(k)
+        groups = account_groups(a.key) if a.key and len(sb.boxes(CFG)) > 1 else {}
         if a.json:
-            print(json.dumps({"ok": True, "logins": rows}))
+            print(json.dumps({"ok": True, "logins": rows,
+                              "machines": {m: {"group": v["group"], "signed_in": v["signed_in"]}
+                                           for m, v in groups.items()}}))
         else:
             for k, r in rows.items():
                 print(f"  {k:<12} {r['label']:<22} " + (("logged in" + (f" as {r['account']}" if r.get("account") else ""))
                                                          if r["ok"] else "not yet: box login " + k))
+            if groups:
+                print(f"{ACCOUNT_LABELS[a.key]} subscriptions (machines in one group share a sign-in):")
+                for g in dict.fromkeys(v["group"] for v in groups.values()):
+                    ms = sorted(m for m, v in groups.items() if v["group"] == g)
+                    print(f"  {g or 'shared'}: " + ", ".join(
+                        m + ("" if groups[m]["signed_in"] else " (not signed in)") for m in ms))
+                print(f"Move one: box login {a.key} --share-with all|none|MACHINE [--on MACHINE]")
             print("Other machines: box login KEY --on MACHINE (each machine can have its own account).")
         return
     a.on, a.logout = getattr(a, "on", None), getattr(a, "logout", False)
+    if getattr(a, "share_with", None):
+        if a.key not in ACCOUNT_FILES:
+            sys.exit(f"box login: --share-with is for {', '.join(ACCOUNT_FILES)}")
+        return emit(account_share(a.key, a.share_with, a.on), a.json)
     if a.on or a.logout:
         if a.key not in ACCOUNT_KEYS + (PEER_LOGINS if not a.logout else ()):
             sys.exit(f"box login: --on / --logout work for: {', '.join(ACCOUNT_KEYS)}" + ("" if a.logout else ", t3connect"))
@@ -5620,6 +5956,11 @@ def build_parser():
                                                    "account; Claude then stops copying between machines there)")
     x.add_argument("--logout", action="store_true", help="claude/codex/antigravity: sign out here (or --on MACHINE), "
                                                          "to sign in with a different account")
+    x.add_argument("--share-with", metavar="all|none|MACHINE",
+                   help="claude/codex/antigravity: which subscription this machine (or --on MACHINE) uses: all = the "
+                        "shared one, none = its own, MACHINE = the same as that machine; the sign-in is copied now")
+    x.add_argument("--machines", action="store_true",
+                   help="claude/codex/antigravity: which machines share which subscription")
     x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_login)
     x = s.add_parser("teammates", help="let a teammate's agents work in your T3: ls, allow NAME --access LEVEL, "
                                        "stop NAME")
