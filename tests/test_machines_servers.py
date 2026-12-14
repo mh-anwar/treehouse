@@ -367,6 +367,36 @@ class GuardHook(unittest.TestCase):
         self.assertEqual(read(p), "{not json")                                    # a broken file is left alone
 
 
+class RulesReport(unittest.TestCase):
+    def test_counts_what_the_guard_would_refuse(self):
+        import time
+        import sbme
+        home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, home)
+        self.addCleanup(setattr, box, "HOME", box.HOME)
+        box.HOME = home
+        os.makedirs(os.path.dirname(sbme.db_path(home)), exist_ok=True)
+        con = sbme.connect(sbme.db_path(home))
+        now = time.time()
+        con.execute("INSERT INTO sessions(id, agent) VALUES ('oakbox:claude:1', 'claude'), ('oakbox:codex:2', 'codex')")
+        con.executemany("INSERT INTO tool_calls(sid, ts, name, input, output) VALUES (?, ?, ?, ?, ?)", [
+            ("oakbox:claude:1", now, "Bash", "pkill -f server.py; npm start", "Exit code 144"),
+            ("oakbox:codex:2", now, "exec", "nohup ./run.sh &", ""),
+            ("oakbox:claude:1", now, "Bash", "ls -la", ""),
+            ("oakbox:claude:1", now - 30 * 86400, "Bash", "pkill -f old.py", "Exit code 144"),  # too old
+        ])
+        con.execute("INSERT INTO messages(sid, ts, role, text) VALUES ('oakbox:claude:1', ?, 'assistant', "
+                    "'Open http://localhost:3000')", (now,))
+        con.commit()
+        con.close()
+        r = box.rules_report(7)
+        self.assertTrue(r["guard"])
+        self.assertEqual(r["shell_commands"], 3)
+        self.assertEqual(r["breaks"]["pkill -f (kills its own shell)"], {"claude": 1})
+        self.assertEqual(r["breaks"]["nohup/setsid/disown (hidden processes)"], {"codex": 1})
+        self.assertEqual((r["shells_killed_themselves"], r["localhost_links"]), (1, 1))
+
+
 class Netplan(unittest.TestCase):
     def test_wired_ports_get_dhcp_without_a_mac(self):
         text = read(os.path.join(ROOT, "etc", "netplan-wired.yaml"))

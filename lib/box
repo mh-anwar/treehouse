@@ -1587,7 +1587,75 @@ def cmd_rules_import(a):
     print(json.dumps({"ok": True, "changed": changed}))
 
 
+def load_cmd_guard():
+    """bin/sharedbox-cmd-guard as a module (installed next to box, or in the repo's bin/), or None."""
+    import importlib.machinery
+    import importlib.util
+    here = os.path.dirname(os.path.realpath(__file__))
+    for p in (os.path.join(here, "sharedbox-cmd-guard"), os.path.join(here, "..", "bin", "sharedbox-cmd-guard"),
+              GUARD_HOOK):
+        if os.path.exists(p):
+            loader = importlib.machinery.SourceFileLoader("cmd_guard", p)
+            mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("cmd_guard", loader))
+            loader.exec_module(mod)
+            return mod
+    return None
+
+
+def rules_report(days):
+    """How often agents broke the machine rules in the last `days` days, from ~/me/agents.db (every machine, every
+    agent). The guard's own checks run over the shell commands agents ran, so the report counts exactly what it would
+    refuse; plus shells that killed themselves and `localhost` links given to a user who isn't at this machine.
+    A rule nobody breaks is a candidate to drop from the always-loaded text; one broken often wants enforcing."""
+    import sbme
+    guard = load_cmd_guard()
+    since = time.time() - days * 86400
+    con = sbme.connect(sbme.db_path(HOME), readonly=True)
+    try:
+        shells = con.execute("SELECT s.agent, t.input FROM tool_calls t JOIN sessions s ON s.id=t.sid "
+                             "WHERE t.ts > ? AND t.name IN ('Bash', 'exec', 'shell', 'exec_command', 'local_shell')",
+                             (since,)).fetchall()
+        killed = con.execute("SELECT count(*) FROM tool_calls WHERE ts > ? AND (input LIKE '%pkill%' OR input LIKE "
+                             "'%pgrep%') AND (output LIKE 'Exit code 143%' OR output LIKE 'Exit code 144%')",
+                             (since,)).fetchone()[0]
+        local = con.execute("SELECT count(*) FROM messages WHERE ts > ? AND role='assistant' AND "
+                            "(text LIKE '%http://localhost%' OR text LIKE '%http://127.0.0.1%')", (since,)).fetchone()[0]
+    finally:
+        con.close()
+    names = {"pkill": "pkill -f (kills its own shell)", "pgrep": "pgrep -f into kill (kills its own shell)",
+             "nohup": "nohup/setsid/disown (hidden processes)", "Don't wrap": "timeout around a test or build",
+             "Don't poll": "polling a background task's output"}
+    counts = {v: {} for v in names.values()}
+    for agent, cmd in shells:
+        why = guard.decide({"command": cmd or ""}) if guard else None
+        if why:
+            key = next((v for k, v in names.items() if why.lstrip("`").startswith(k)), None)
+            if key:
+                counts[key][agent] = counts[key].get(agent, 0) + 1
+    return {"days": days, "shell_commands": len(shells), "breaks": counts, "shells_killed_themselves": killed,
+            "localhost_links": local, "guard": bool(guard)}
+
+
 def cmd_rules(a):
+    if a.op == "report":
+        try:
+            r = rules_report(a.days)
+        except Exception as e:  # noqa: BLE001
+            sys.exit(f"box rules report: no agent history to read yet ({e}). `box me ingest` builds it.")
+        if a.json:
+            print(json.dumps(r))
+            return
+        print(f"Machine rules broken in the last {r['days']} days, over {r['shell_commands']} shell commands "
+              "(all your machines, ~/me):")
+        for name, by in r["breaks"].items():
+            total = sum(by.values())
+            detail = ", ".join(f"{k} {n}" for k, n in sorted(by.items(), key=lambda kv: -kv[1]))
+            print(f"  {total:5}  {name}" + (f"  ({detail})" if detail else ""))
+        print(f"  {r['shells_killed_themselves']:5}  shells that killed themselves (exit 143/144 after pkill/pgrep)")
+        print(f"  {r['localhost_links']:5}  localhost links in replies (the user isn't at this machine)")
+        if not r["guard"]:
+            print("(the command guard isn't installed here, so the first five can't be counted)")
+        return
     if a.op == "sync":
         res = own_rules_sync(projects_peers())
         if a.json:
@@ -5662,8 +5730,10 @@ def build_parser():
     x = s.add_parser("restore", help="put an archived project back in ~ (lists them without NAME)")
     x.add_argument("name", nargs="?"); x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_restore)
     x = s.add_parser("rules", help="the rules your agents are given here; sync: copy your own rules "
-                     "(~/.sharedbox/rules.md) to all your machines now (box help rules)")
-    x.add_argument("op", nargs="?", default="show", choices=["show", "sync"])
+                     "(~/.sharedbox/rules.md) to all your machines now; report: how often agents broke them "
+                     "(box help rules)")
+    x.add_argument("op", nargs="?", default="show", choices=["show", "sync", "report"])
+    x.add_argument("--days", type=int, default=7, help="report: how far back")
     x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_rules)
     s.add_parser("_rules-export").set_defaults(fn=cmd_rules_export)  # another of your machines, over SSH
     s.add_parser("_rules-import").set_defaults(fn=cmd_rules_import)  # another of your machines, over SSH

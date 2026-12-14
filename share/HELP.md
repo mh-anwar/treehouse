@@ -524,6 +524,8 @@ Every agent here (Claude, Codex, Gemini, opencode) loads the same rules from its
 - Text written after the `sharedbox:end` marker stays in that one file on that one machine: move it into
   `~/.sharedbox/rules.md` instead. Keep the file short: every agent session loads all of it.
 - Some rules are checked as commands run, not only written down (Claude Code): `box help guard`.
+- `box rules report [--days N]`: how often agents on all the user's machines broke the rules (from `~/me`). A rule
+  nobody breaks can leave the always-loaded text; one broken often is worth enforcing.
 
 @@ settings
 Everything on the user's dashboard ({portal}) has a command, so when they ask you for it, do it (add `--json` to read
