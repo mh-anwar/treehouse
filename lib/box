@@ -1010,6 +1010,38 @@ def cmd_vulns(a):
         print(f"\n  {rest} more" + ("" if a.all else " (medium, low or unknown; --all lists them)"))
 
 
+def cmd_worktrees(a):
+    """The agents' leftover git worktrees and what the regular cleanup (sharedbox-janitor run) does with each
+    (lib/sbclean.py): `box worktrees` lists, `box worktrees clean` removes the cleared ones now (same rules)."""
+    import sbclean
+    days = int(CFG.get("WORKTREE_IDLE_DAYS", "7") or 0)
+    if days <= 0:
+        print("Removing agents' worktrees is off on this machine.")
+        return
+    rows = sbclean.clean_worktrees(HOME, time.time(), days, sbclean.my_paths(), dry=a.op != "clean", report_kept=True)
+    if a.json:
+        print(json.dumps(rows))
+        return
+    gone = [r for r in rows if not r.get("kept") and not r.get("error")]
+    kept = [r for r in rows if r.get("kept")]
+    verb = "Removed" if a.op == "clean" else "Would remove"
+    print(f"{verb} {len(gone)} of {len(rows)} agent worktrees ({sb.human(sum(r['bytes'] for r in gone))}); "
+          f"kept {len(kept)}.")
+    for r in gone:
+        print(f"  {'removed' if a.op == 'clean' else 'remove'}  {r['path'].replace(HOME, '~')}  {sb.human(r['bytes'])}")
+    for r in rows:
+        if r.get("error"):
+            print(f"  failed  {r['path'].replace(HOME, '~')}: {r['error']}")
+    reasons = {}
+    for r in kept:
+        reasons.setdefault(re.sub(r"\d+", "N", r["reason"]), []).append(r)
+    for why, rs in sorted(reasons.items(), key=lambda kv: -len(kv[1])):
+        print(f"  kept {len(rs):3}: {rs[0]['reason'] if len(rs) == 1 else why}")
+        if a.verbose:
+            for r in rs:
+                print(f"           {r['path'].replace(HOME, '~')}: {r['reason']}")
+
+
 def cmd_restore(a):
     import sbclean
     days = sb.cfg_int(CFG, "ARCHIVE_DAYS")
@@ -6317,6 +6349,11 @@ def build_parser():
     x.add_argument("--all", action="store_true", help="medium and low ones too")
     x.add_argument("--limit", type=int, default=30); x.add_argument("--json", action="store_true")
     x.set_defaults(fn=cmd_vulns)
+    x = s.add_parser("worktrees", help="agents' leftover git worktrees and why each is kept; clean: remove the ones "
+                     "that are fully pushed and unused now (box help clean)")
+    x.add_argument("op", nargs="?", default="ls", choices=["ls", "clean"])
+    x.add_argument("-v", "--verbose", action="store_true"); x.add_argument("--json", action="store_true")
+    x.set_defaults(fn=cmd_worktrees)
     x = s.add_parser("restore", help="put an archived project back in ~ (lists them without NAME)")
     x.add_argument("name", nargs="?"); x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_restore)
     x = s.add_parser("rules", help="the rules your agents are given here; sync: copy your own rules "

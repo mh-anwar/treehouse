@@ -59,6 +59,11 @@ account is retried a few hours later). It only clears what rebuilds itself:
   no data (no volume, not a database)
 Never touched: Docker volumes (database data), running containers, images in use, `~/keep`, anything in a git
 repo, `~/.claude`, `~/.codex`, `~/.t3`. A cache whose tool is running right now (npm, go, pip, chrome, ...) waits for next week.
+- One exception: the git worktrees agents leave behind (`<repo>/.claude/worktrees/`, `~/.t3/worktrees/`,
+  `~/.codex/worktrees/`). One goes only when nothing in it exists anywhere else: nothing running in it, no changed or
+  new files, ignored files only build output or copies of the main checkout's (`.env` and the like keep it), every
+  commit on a remote, unused for a week (a T3 worktree: its thread unused for 30 days). Its branch stays.
+  `box worktrees` shows what happens to each and why; `box worktrees clean` does it now.
 - `box clean --dry-run` shows what it would free in your account now; `box clean` does it. Run it when the user
   asks for space back or you're near the disk budget, never in the middle of someone's install or build.
 - Docker sizes in a dry run are estimates (build cache: an upper bound, Docker can't filter its estimate by age).
