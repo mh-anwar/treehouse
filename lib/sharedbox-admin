@@ -1023,6 +1023,7 @@ OWNER_PORTAL_ACTIONS += ("hackathon",)  # the dashboard's Settings tab: same as 
 OWNER_PORTAL_ACTIONS += ("login", "code", "check", "peer-login", "peer-check")  # the owner's Account tab logins
 # the Account tab's per-machine AI accounts: sign in / sign out on one machine, and the code for a sign-in there
 OWNER_PORTAL_ACTIONS += ("peer-code", "logout", "peer-logout")
+OWNER_PORTAL_ACTIONS += ("skills-repo",)  # the Account tab's "Your skills" (box skills repo)
 # the buttons that finish a job on its own tab: server descriptions, "still need it?", "keep this project", problem
 # reports on/off (as the owner's own account, like a friend), and the Friends tab's pause/resume/remove/revoke
 OWNER_PORTAL_ACTIONS += ("serve-describe", "shared-describe", "running-ok", "project-keep", "issues")
@@ -1221,6 +1222,11 @@ def handle_portal(cfg, rid, req):
         fields = ("op", "id", "text", "to", "title", "context", "level", "due", "status", "until", "clear", "private")
         payload = {k: req[k] for k in fields if k in req and isinstance(req[k], (str, bool, int))}
         return box_portal(pw, [action], input_text=json.dumps(payload))
+    if action == "skills-repo":  # the person's GitHub skills repo on every machine, or off (box skills repo)
+        import sbskillsrepo
+        if not isinstance(key, str) or not (key == "off" or sbskillsrepo.parse_repo(key) == key):
+            return {"ok": False, "error": "That isn't a GitHub repo."}
+        return box_portal(pw, ["skills-repo", key])
     if action in ("peer-login", "peer-check", "peer-code", "peer-logout", "logout"):
         # another of this person's machines (all of them, or `box`: one), or signing out here. `box _portal` checks
         # the machine against its own list of connected machines again.

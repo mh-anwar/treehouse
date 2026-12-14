@@ -2488,6 +2488,11 @@ def cmd_t3_tick(a):
         t3_agents_weight()
     except OSError:
         pass
+    try:  # the person's own skills repo: pulled about once an hour (lib/sbskillsrepo.py)
+        if skills_repo_conf()["repo"]:
+            skills_repo_sync()
+    except Exception:  # noqa: BLE001 - never in the way of T3's tick
+        pass
     try:
         plan = json.loads(sys.stdin.read() or "{}")
     except ValueError:
@@ -3202,6 +3207,155 @@ def cmd_skills(a):
         print(res.get("message", "done"))
 
 
+# ---------- the person's own skills repo on GitHub, on every machine (lib/sbskillsrepo.py) ----------
+
+def skills_repo_paths():
+    import sbskillsrepo as sr
+    return (os.path.join(HOME, sr.CONF_REL), os.path.join(HOME, sr.CLONE_REL), os.path.join(HOME, sr.STATE_REL))
+
+
+def skills_repo_conf():
+    conf = sb.read_json(skills_repo_paths()[0], {}) or {}
+    return {"repo": str(conf.get("repo") or ""), "ts": int(conf.get("ts") or 0)} if isinstance(conf, dict) else \
+        {"repo": "", "ts": 0}
+
+
+def skills_git(*args, timeout=120):
+    env = dict(user_env(), GIT_TERMINAL_PROMPT="0", GIT_ASKPASS="/bin/false")
+    return subprocess.run(["git", *args], env=env, capture_output=True, text=True, timeout=timeout,
+                          stdin=subprocess.DEVNULL)
+
+
+def skills_repo_sync(force=False):
+    """Clone or pull the chosen repo (about hourly unless force) and link its skills. Returns the state record."""
+    import sbskillsrepo as sr
+    conf_p, clone, state_p = skills_repo_paths()
+    conf = skills_repo_conf()
+    st = sb.read_json(state_p, {}) or {}
+    if not conf["repo"]:
+        return {"repo": ""}
+    if not force and st.get("repo") == conf["repo"] and time.time() - int(st.get("ts") or 0) < sr.PULL_EVERY:
+        return st
+    url = f"https://github.com/{conf['repo']}.git"
+    err = ""
+    try:
+        if os.path.isdir(os.path.join(clone, ".git")):
+            origin = skills_git("-C", clone, "remote", "get-url", "origin").stdout.strip()
+            if origin != url:
+                dirty = skills_git("-C", clone, "status", "--porcelain").stdout.strip() or \
+                    skills_git("-C", clone, "log", "--oneline", "@{u}..").stdout.strip()
+                if dirty:
+                    err = (f"the copy of {origin.removeprefix('https://github.com/').removesuffix('.git')} here has "
+                           f"changes that aren't on GitHub yet ({clone}); push or remove them first")
+                else:
+                    sr.unlink_all(HOME, clone)
+                    shutil.rmtree(clone)
+        if not err and not os.path.isdir(os.path.join(clone, ".git")):
+            os.makedirs(os.path.dirname(clone), exist_ok=True)
+            r = skills_git("clone", "-q", url, clone, timeout=300)
+            if r.returncode:
+                err = (f"couldn't copy {conf['repo']} from GitHub" + (
+                    ": it's private or doesn't exist, and this machine isn't signed in to GitHub (box login gh)"
+                    if not gh_ok() else ": " + (r.stderr.strip().splitlines() or ["no answer"])[-1][:200]))
+        elif not err:
+            r = skills_git("-C", clone, "pull", "--ff-only", "-q", timeout=120)
+            if r.returncode:
+                err = "couldn't update it (" + (r.stderr.strip().splitlines() or ["no answer"])[-1][:160] + \
+                    "); the skills here stay as they were"
+    except (OSError, subprocess.TimeoutExpired) as ex:
+        err = f"couldn't update it ({type(ex).__name__})"
+    skills = sr.find_skills(clone) if os.path.isdir(clone) else {}
+    add, drop, conflicts = sr.plan_links(HOME, clone, skills)
+    sr.apply_links(add, drop)
+    st = {"repo": conf["repo"], "ts": int(time.time()), "ok": not err, "error": err, "skills": sorted(skills),
+          "conflicts": conflicts}
+    os.makedirs(os.path.dirname(state_p), exist_ok=True)
+    sb.write_json(state_p, st, mode=0o600)
+    return st
+
+
+def skills_repo_set(repo, ts=None):
+    """Choose the repo here ("" = off) and sync now. Returns the state record."""
+    import sbskillsrepo as sr
+    conf_p, clone, state_p = skills_repo_paths()
+    os.makedirs(os.path.dirname(conf_p), mode=0o700, exist_ok=True)
+    sb.write_json(conf_p, {"repo": repo, "ts": int(ts or time.time())}, mode=0o600)
+    if not repo:
+        n = sr.unlink_all(HOME, clone)
+        try:
+            os.unlink(state_p)
+        except FileNotFoundError:
+            pass
+        return {"repo": "", "removed": n}
+    return skills_repo_sync(force=True)
+
+
+def skills_repo_push(peers):
+    """Copy the choice to the other machines whose choice is older; {machine: their state or error}.
+    changed=True where it was copied just now."""
+    conf = skills_repo_conf()
+    out = {}
+    for peer in peers:
+        info = fed_remote_json(peer, "box _portal skills-repo-info", timeout=60)
+        if not info.get("ok"):
+            out[peer] = {"error": "needs a treehouse update" if info.get("error") == "unknown action" else
+                         str(info.get("error") or "no answer")}
+            continue
+        if int(info.get("ts") or 0) >= conf["ts"]:
+            out[peer] = info.get("state") if isinstance(info.get("state"), dict) else {}
+            continue
+        r = fed_remote_json(peer, "box _portal skills-repo-put", json.dumps(conf), timeout=400)
+        out[peer] = dict(r["state"], changed=not r.get("kept")) if isinstance(r.get("state"), dict) else \
+            {"error": str(r.get("error") or "no answer")}
+    return out
+
+
+def skills_repo_text(st, where="here"):
+    if not st.get("repo"):
+        return f"{where}: " + (st["error"] if st.get("error") else "off")
+    if st.get("error"):
+        line = f"{where}: {st['error']}"
+    else:
+        line = f"{where}: {len(st.get('skills') or [])} skills ({', '.join(st.get('skills') or []) or 'none found'})"
+    if st.get("conflicts"):
+        line += "; left alone because you have your own with that name: " + ", ".join(st["conflicts"])
+    return line
+
+
+def cmd_skills_repo(a):
+    """box skills repo [OWNER/NAME | off | sync] [--here]"""
+    import sbskillsrepo as sr
+    arg = (a.name or "").strip()
+    if not arg or arg == "sync":
+        st = skills_repo_sync(force=arg == "sync") if skills_repo_conf()["repo"] else {"repo": ""}
+        if a.json:
+            print(json.dumps(dict(st, ok=not st.get("error"))))
+            return
+        if not st.get("repo"):
+            print("No skills repo yet. Set one: box skills repo OWNER/NAME (e.g. your GitHub name/skills)")
+            return
+        print(f"Skills from github.com/{st['repo']}, linked for Claude Code, Codex and opencode in every project.")
+        print("  " + skills_repo_text(st))
+        return
+    repo = "" if arg == "off" else sr.parse_repo(arg)
+    if repo is None:
+        sys.exit(f"box skills repo: {arg!r} isn't a GitHub repo (OWNER/NAME, github.com/OWNER/NAME, or off)")
+    st = skills_repo_set(repo)
+    others = {} if a.here else skills_repo_push(sorted(fed_peers()))
+    res = {"ok": not st.get("error"), "repo": repo, "here": st, "machines": others}
+    if a.json:
+        print(json.dumps(res))
+    else:
+        print(("Skills repo off; its skills were removed (your own skills stay)." if not repo else
+               f"Skills from github.com/{repo}, linked for Claude Code, Codex and opencode in every project; "
+               "updated about every hour. New agent sessions pick them up."))
+        print("  " + skills_repo_text(st, me_box()))
+        for m, r in others.items():
+            print("  " + skills_repo_text(r, m))
+    if not res["ok"]:
+        sys.exit(1)
+
+
 def pack_skill(src):
     """A skill directory as a JSON request (text files only, size-capped)."""
     src = os.path.abspath(os.path.expanduser(src or ""))
@@ -3689,6 +3843,8 @@ def portal_status():
     out["boxes"] = {p: {"ssh": bool(v.get("ssh")), "logins": dict(v.get("logins") or {}),
                         "accounts": dict(v.get("accounts") or {}), "claude_own": bool(v.get("claude_own"))}
                     for p, v in (st.get("peers") or {}).items() if isinstance(v, dict)}
+    sk = skills_repo_conf()  # the Account tab's "Your skills"
+    out["skills_repo"] = {"repo": sk["repo"], "state": sb.read_json(skills_repo_paths()[2], {}) or {}}
     out["boxes_checked"] = int(st.get("ts") or 0)
     out["box"] = st.get("self") or socket.gethostname().split(".")[0]
     out["running_ok"] = running_ok_keys()
@@ -4559,6 +4715,36 @@ def cmd_portal(a):
                 and sb.BOX_NAME_RE.fullmatch(a.arg):
             out = (portal_peer_code(a.key, a.arg, sys.stdin.read(4096)) if a.action == "peer-code"
                    else portal_peer_logout(a.key, a.arg))
+        elif a.action == "skills-repo-info":  # federation: which skills repo here, chosen when
+            out = dict(skills_repo_conf(), ok=True, state=sb.read_json(skills_repo_paths()[2], {}) or {})
+        elif a.action == "skills-repo-put":  # federation: a newer choice from another of this person's machines
+            import sbskillsrepo as sr
+            try:
+                req = json.loads(sys.stdin.read(4096) or "{}")
+            except ValueError:
+                req = {}
+            repo = str(req.get("repo") or "") if isinstance(req, dict) else ""
+            ts = int(req.get("ts") or 0) if isinstance(req, dict) else 0
+            if repo and sr.parse_repo(repo) != repo or not 0 < ts < time.time() + 600:
+                out = {"ok": False, "error": "bad request"}
+            elif ts <= skills_repo_conf()["ts"]:
+                out = {"ok": True, "kept": True, "state": sb.read_json(skills_repo_paths()[2], {}) or {}}
+            else:
+                out = {"ok": True, "state": skills_repo_set(repo, ts)}
+        elif a.action == "skills-repo" and a.key:  # the dashboard's "Your skills": a repo, or off
+            import sbskillsrepo as sr
+            repo = "" if a.key == "off" else sr.parse_repo(a.key)
+            if repo is None:
+                out = {"ok": False, "error": "That isn't a GitHub repo. Write it as name/skills or paste its link."}
+            else:
+                st = skills_repo_set(repo)
+                others = skills_repo_push(sorted(fed_peers()))
+                ready = [me_box()] + [m for m, r in others.items() if r.get("repo") and not r.get("error")]
+                out = {"ok": not st.get("error"), "here": st, "machines": others,
+                       "message": ("Your skills repo is off; its skills were removed (your own stay)." if not repo
+                                   else f"{len(st.get('skills') or [])} skills from {repo} are ready on "
+                                   + ", ".join(ready) + ". New agent sessions pick them up."),
+                       "error": st.get("error") or ""}
         elif a.action == "claude-token-info":  # federation: how new is this machine's copy (never the token itself)
             out = {"ok": True, "mtime": int(os.path.getmtime(CLAUDE_TOKEN)) if os.path.exists(CLAUDE_TOKEN) else 0,
                    "own": os.path.exists(CLAUDE_OWN)}
@@ -4873,6 +5059,11 @@ def fed_link_peer(peer, ip, home, notes):
                                 timeout=60)
             if r.get("ok"):
                 notes.append(f"Claude login copied to {peer}")
+    # the skills repo chosen on any machine: the newest choice wins (each machine pulls it itself)
+    if skills_repo_conf()["ts"]:
+        for m, r in skills_repo_push([peer]).items():
+            if r.get("changed"):
+                notes.append(f"skills repo set up on {m}")
     if home:
         name, email = git_ident()
         if name and email:
@@ -5839,11 +6030,13 @@ def build_parser():
     x.add_argument("--days", type=int, default=7); x.add_argument("--json", action="store_true")
     x.add_argument("--all", action="store_true"); x.add_argument("--why", help="decline: the reason they see")
     x.set_defaults(fn=cmd_friends)
-    x = s.add_parser("skills", help="extra abilities for agents: ls, show NAME, add NAME, rm NAME; (owner) share DIR, unshare NAME")
-    x.add_argument("action", nargs="?", default="ls", choices=["ls", "show", "add", "rm", "share", "unshare"])
+    x = s.add_parser("skills", help="extra abilities for agents: ls, show NAME, add NAME, rm NAME; repo OWNER/NAME|off|sync "
+                                    "(your own GitHub skills repo on every machine); (owner) share DIR, unshare NAME")
+    x.add_argument("action", nargs="?", default="ls", choices=["ls", "show", "add", "rm", "share", "unshare", "repo"])
     x.add_argument("name", nargs="?"); x.add_argument("--json", action="store_true")
-    x.set_defaults(fn=lambda a: (a.action != "ls" and not a.name and sys.exit(f"box skills {a.action}: which skill?"))
-                   or cmd_skills(a))
+    x.add_argument("--here", action="store_true", help="repo: this machine only (not your other machines)")
+    x.set_defaults(fn=lambda a: cmd_skills_repo(a) if a.action == "repo" else
+                   (a.action != "ls" and not a.name and sys.exit(f"box skills {a.action}: which skill?")) or cmd_skills(a))
     x = s.add_parser("telegram", help="phone alerts: status, link, test, notify LEVEL, unlink; (owner) setup, off")
     x.add_argument("op", nargs="?", choices=TG_OPS); x.add_argument("level", nargs="?")
     x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_telegram)
