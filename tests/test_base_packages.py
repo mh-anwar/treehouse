@@ -75,25 +75,114 @@ class BaseList(unittest.TestCase):
     def test_modern_install_commands(self):
         ran = []
         with patch.object(tools, "run", side_effect=lambda cmd, dry, env=None, check=True: ran.append((cmd, env)) or 0), \
-                patch.object(tools.shutil, "which", side_effect=lambda b: "/usr/local/bin/" + b), \
-                patch.object(tools.os, "makedirs"):
+                patch.object(tools.shutil, "which", side_effect=lambda b, **k: "/usr/local/bin/" + b), \
+                patch.object(tools.os, "makedirs"), patch.object(tools, "unshadow"), \
+                patch.object(tools, "smoke", return_value=[]) as smoke, \
+                patch.object(tools, "modern_cutoff", return_value="2030-01-01T00:00:00Z"):
             out = tools.modern_install({}, False, update=True)
-        self.assertIn("@biomejs/biome@latest", ran[0][0])
-        self.assertNotIn("--ignore-scripts", ran[0][0])
+        npm = [c for c, e in ran if c[0] == "npm"]
+        # bun and ast-grep keep their install scripts (they place the platform's binary); the rest never run any
+        self.assertEqual([("--ignore-scripts" in c, [a for a in c if "@" in a[1:]]) for c in npm],
+                         [(False, ["bun@1", "@ast-grep/cli@0"]), (True, ["pnpm@10", "@biomejs/biome@2", "oxlint@1"])])
+        self.assertTrue(all("--before=2030-01-01T00:00:00Z" in c for c in npm))
+        self.assertFalse(any("latest" in a for c in npm for a in c))
         uv = [c for c, e in ran if "tool" in c]
         self.assertEqual([c[-1] for c in uv], tools.MODERN_UV)
         self.assertIn("--upgrade", uv[0])
+        self.assertEqual(uv[0][uv[0].index("--exclude-newer") + 1], "2030-01-01T00:00:00Z")
         self.assertEqual(uv[0][uv[0].index("--python") + 1], "/usr/bin/python3")
         env = [e for c, e in ran if "tool" in c][0]
         self.assertEqual((env["UV_TOOL_DIR"], env["UV_TOOL_BIN_DIR"]), (tools.UV_TOOLS_DIR, "/usr/local/bin"))
-        self.assertIn("ruff", out)
+        self.assertEqual(smoke.call_args[0][0], list(tools.MODERN_BINS + tools.MODERN_UV_BINS))
+        self.assertIn("duckdb-cli", out)
 
-    def test_modern_install_reports_missing(self):
-        with patch.object(tools, "run", return_value=0), \
-                patch.object(tools.shutil, "which", side_effect=lambda b: None if b == "bun" else "/x/" + b), \
-                patch.object(tools.os, "makedirs"):
-            with self.assertRaisesRegex(RuntimeError, "bun"):
+    def test_modern_cutoff_is_days_back(self):
+        self.assertEqual(tools.modern_cutoff(1_000_000 + 3 * 86400), "1970-01-12T13:46:40Z")
+
+    def test_modern_install_reports_failures(self):
+        common = dict(dry=False)
+        with patch.object(tools.shutil, "which", side_effect=lambda b, **k: "/x/" + b), \
+                patch.object(tools.os, "makedirs"), patch.object(tools, "unshadow"):
+            # npm failing leaves the old files in place, so only the exit code tells
+            with patch.object(tools, "run", side_effect=lambda cmd, *a, **k: 1 if cmd[0] == "npm" else 0), \
+                    patch.object(tools, "smoke", return_value=[]):
+                with self.assertRaisesRegex(RuntimeError, "npm \\(bun"):
+                    tools.modern_install({}, **common)
+                with patch.object(tools, "npm_extras_pinned", return_value=["left-pad@1.3.0"]):
+                    with self.assertRaisesRegex(RuntimeError, "npm install failed"):
+                        tools.npm_extras_install(False)
+            with patch.object(tools, "run", return_value=0), \
+                    patch.object(tools, "smoke", return_value=["bun (`--version` exit 1: boom)"]):
+                with self.assertRaisesRegex(RuntimeError, "bun"):
+                    tools.modern_install({}, **common)
+
+    def test_modern_install_without_uv(self):
+        with patch.object(tools, "run", return_value=0), patch.object(tools, "unshadow"), \
+                patch.object(tools.shutil, "which", side_effect=lambda b, **k: None if b == "uv" else "/x/" + b), \
+                patch.object(tools, "smoke", return_value=[]) as smoke:
+            tools.modern_install({"TOOLS_UV": "0"}, False)  # uv turned off: skipped, not a nightly failure
+            self.assertEqual(smoke.call_args[0][0], list(tools.MODERN_BINS))
+            tools.modern_install({}, True)  # a dry run on a fresh machine: uv comes later in the same install
+            with self.assertRaisesRegex(RuntimeError, "uv missing"):
                 tools.modern_install({}, False)
+
+    def test_smoke_runs_each_command(self):
+        with patch.object(tools.shutil, "which", side_effect=lambda b, path=None: None if b == "gone" else "/x/" + b), \
+                patch.object(tools.os, "geteuid", return_value=1000), \
+                patch.object(tools.subprocess, "run",
+                             side_effect=lambda cmd, **k: subprocess.CompletedProcess(
+                                 cmd, int(cmd[0] == "/x/bad"), "", "no")):
+            self.assertEqual(tools.smoke(["ok", "bad", "gone"], False),
+                             ["bad (`--version` exit 1: no)", "gone (missing)"])
+        self.assertEqual(tools.smoke(["gone"], True), [])
+
+    def test_unshadow_removes_npm_and_uv_links_that_hide_system_commands(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            pre, uvd, sysbin, opt = (os.path.join(d, x) for x in ("local", "uv-tools", "usrbin", "opt"))
+            pkg = os.path.join(pre, "lib", "node_modules", "@ast-grep", "cli")
+            for x in (pkg, os.path.join(pre, "bin"), sysbin, os.path.join(uvd, "t", "bin"), opt):
+                os.makedirs(x)
+            for f in (os.path.join(pkg, "sg"), os.path.join(pkg, "ast-grep"), os.path.join(uvd, "t", "bin", "cal"),
+                      os.path.join(opt, "npm"), os.path.join(sysbin, "sg"), os.path.join(sysbin, "cal"),
+                      os.path.join(sysbin, "npm"), os.path.join(sysbin, "box")):
+                Path(f).write_text("")
+            bin_ = os.path.join(pre, "bin")
+            os.symlink("../lib/node_modules/@ast-grep/cli/sg", os.path.join(bin_, "sg"))
+            os.symlink("../lib/node_modules/@ast-grep/cli/ast-grep", os.path.join(bin_, "ast-grep"))
+            os.symlink(os.path.join(uvd, "t", "bin", "cal"), os.path.join(bin_, "cal"))
+            os.symlink(os.path.join(opt, "npm"), os.path.join(bin_, "npm"))  # a deliberate override: stays
+            Path(bin_, "box").write_text("")  # not a link: stays
+            with patch.object(tools, "NPM_PREFIX", pre), patch.object(tools, "UV_TOOLS_DIR", uvd), \
+                    patch.object(tools, "SYSTEM_BIN_DIRS", (sysbin,)):
+                self.assertEqual(tools.unshadow(dry=True), ["cal", "sg"])
+                self.assertTrue(os.path.lexists(os.path.join(bin_, "sg")))
+                self.assertEqual(tools.unshadow(dry=False), ["cal", "sg"])
+            self.assertEqual(sorted(os.listdir(bin_)), ["ast-grep", "box", "npm"])
+
+    def test_node_npmrc(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            tools.node_npmrc(d)
+            self.assertIn("prefix=${HOME}/.local", Path(d, "etc", "npmrc").read_text())
+            tools.node_npmrc(d)  # already right: untouched
+    def test_debian_name_links(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            usr, local, other = (os.path.join(d, x) for x in ("usr", "local", "sbin"))
+            for x in (usr, local, other):
+                os.makedirs(x)
+            Path(usr, "fdfind").write_text("")
+            Path(usr, "batcat").write_text("")
+            Path(other, "bat").write_text("")  # something else already answers to `bat`: leave it alone
+            real_join = os.path.join
+            with patch.object(tools, "SHIM_DIR", local), patch.object(tools, "SYSTEM_BIN_DIRS", (other,)), \
+                    patch.object(tools.os.path, "join",
+                                 side_effect=lambda a, *b: real_join(usr if a == "/usr/bin" else a, *b)):
+                self.assertEqual(tools.debian_name_links(dry=False), ["fd -> fdfind"])
+                self.assertEqual(tools.debian_name_links(dry=False), [])  # already there
+            self.assertEqual(os.readlink(real_join(local, "fd")), real_join(usr, "fdfind"))
+            self.assertFalse(os.path.lexists(real_join(local, "bat")))
 
     def test_top_up_installs_only_missing(self):
         calls = []

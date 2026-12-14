@@ -17,9 +17,8 @@ You run on **{host}**, a remote Linux machine, as user `{user}`. Details: `box h
 - {ports_line}
 
 {sudo_section}
-- Preinstalled: {tools}; also build headers, Tauri/GTK/WebKit, ffmpeg, ImageMagick, LaTeX, LibreOffice, and fast
-  modern tools (Biome, oxlint, pnpm, Bun, ruff, ty): prefer them in new projects (`box help requests`). Don't
-  install your own copies of the coding agents or run their self-updaters.
+- Preinstalled: {tools}{more_tools}
+  Don't install your own copies of the coding agents or run their self-updaters.
 {extras}
 
 ## Tests, type checks and builds

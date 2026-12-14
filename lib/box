@@ -1079,6 +1079,17 @@ def machines_text():
             + ". Their hardware differs, so check before you move work there.")
 
 
+def more_tools_text():
+    """The rest of the rules' "Preinstalled:" line: only what this machine's tools profile really installs."""
+    if sb.tools_profile(CFG) != "full":
+        return "."
+    if not sb.modern_tools_on(CFG):
+        return "; also build headers, Tauri/GTK/WebKit, ffmpeg, ImageMagick, LaTeX, LibreOffice, yq."
+    return ("; also build headers, Tauri/GTK/WebKit, ffmpeg, ImageMagick, LaTeX, LibreOffice, yq, and fast\n"
+            "  modern tools (Biome, oxlint, pnpm, Bun, ast-grep, ruff, ty): prefer them in new projects (`box help "
+            "requests`).\n  Also DuckDB (SQL on CSV/Parquet/JSON files), actionlint and typos.")
+
+
 def rule_fields(tl="", extras=(), nt=""):
     """Values for the {placeholders} in AGENTS.md (always loaded) and HELP.md (`box help`, on demand)."""
     lim = my_limits()
@@ -1094,6 +1105,7 @@ def rule_fields(tl="", extras=(), nt=""):
         backup_note=("the hourly backup to this machine's second drive is no substitute"
                      if str(CFG.get("BACKUP_DIR") or "").strip() else "nothing is backed up"),
         docker_jobs=(sb.docker_job_slots(CFG) or "any number of"), docker_job_mem=sb.docker_job_mem(CFG),
+        more_tools=more_tools_text(),
         ports_line=(f"Ports: **{r[0]}-{r[1]}** only (the first and last are the user's T3)." if r != (0, 0) else
                     "Ports: no fixed range for this account; check `ss -ltn` and pick a free one."),
         project_ttl=CFG["PROJECT_TTL_DAYS"], warn=CFG["WARN_DAYS"],

@@ -77,7 +77,7 @@ DEB_TO_ARCH = {
     "hyperfine": "hyperfine", "git-delta": "git-delta", "bat": "bat", "fzf": "fzf", "du-dust": "dust", "sd": "sd",
     "xh": "xh", "shfmt": "shfmt", "sccache": "sccache", "entr": "entr", "parallel": "parallel", "pv": "pv",
     "socat": "socat", "miller": "miller", "jc": "jc", "gitleaks": "gitleaks", "mkcert": "mkcert", "age": "age",
-    "inotify-tools": "inotify-tools",
+    "inotify-tools": "inotify-tools", "yq": "yq",
     # TOOLS_APT_BROWSER (atk and at-spi2-atk are part of at-spi2-core on Arch; libgbm is in mesa)
     "libnss3": "nss", "libatk1.0-0": "at-spi2-core", "libatk1.0-0t64": "at-spi2-core",
     "libatk-bridge2.0-0": "at-spi2-core", "libatk-bridge2.0-0t64": "at-spi2-core",
@@ -135,7 +135,7 @@ FULL_PACKAGES = {
     "debugging and editors' language servers": "valgrind clangd clang-format clang-tidy gopls",
     "virtual machines": "qemu-system-x86 qemu-utils",
     "modern command line": "just hyperfine git-delta bat fzf du-dust sd xh shfmt sccache entr parallel pv socat "
-                           "miller jc gitleaks mkcert age inotify-tools",
+                           "miller jc gitleaks mkcert age inotify-tools yq",
 }
 PROFILES = ("full", "minimal", "off")
 

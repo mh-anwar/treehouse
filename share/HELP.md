@@ -235,11 +235,14 @@ account. SSH goes through the public site (Cloudflare), so the laptop needs no T
 - Already on every machine (full profile): build tools and headers (gcc, clang, cmake, ninja, mold, sccache, the
   usual -dev libraries), Python/Node/Go/Rust/Java/Ruby/PHP/.NET/Elixir, pytest, Tauri/GTK/WebKit, Playwright's
   libraries, ffmpeg, ImageMagick, LaTeX, LibreOffice, pandoc, poppler, tesseract, graphviz, QEMU, Noto fonts with
-  emoji and CJK, psql/mysql/redis clients, gdb, valgrind, strace, shellcheck, just, hyperfine, delta, xh, fzf.
+  emoji and CJK, psql/mysql/redis clients, gdb, valgrind, strace, shellcheck, just, hyperfine, delta, xh, fzf,
+  fd, bat, yq (jq for YAML/TOML).
 - Faster modern tools, preinstalled; prefer them in new projects and for quick checks: **Biome** (format + lint,
   instead of ESLint + Prettier), **oxlint** (ESLint's rules, 50-100x faster), **pnpm**, **Bun**, **ast-grep**
-  (structural search/rewrite), **ruff** (instead of flake8/black/isort), **ty** (instead of mypy/pyright). In an
-  existing project, use what it already uses.
+  (structural search/rewrite; `ast-grep`, not `sg`), **ruff** (instead of flake8/black/isort), **ty** (instead of
+  mypy/pyright). In an existing project, use what it already uses. Also **DuckDB** (`duckdb`: SQL straight on
+  CSV/Parquet/JSON files), **actionlint** (checks GitHub Actions files) and **typos** (spell checker for code).
+- `npm install -g X` installs into your own `~/.local` (no sudo needed).
 - A system package (apt/pacman) you can't install into your home: `box install PKG [PKG...] --why "<why>"`
   (the same as `box request install`). No sudo, no approval: most install within a minute (the command waits and
   says so), and the other machines install them too within a few minutes, so your work can move between machines.

@@ -143,7 +143,8 @@ DEFAULTS = {
     "TOOLS_ANDROID": "0",
     # preinstalled packages (sbdistro.MINIMAL_PACKAGES/FULL_PACKAGES): full (recommended, ~3.2 GB), minimal, off
     "TOOLS_PROFILE": "full",
-    # full profile: modern tools that aren't distro packages (Biome, oxlint, pnpm, Bun, ast-grep, ruff, ty); 0 = skip
+    # full profile: modern tools that aren't distro packages (Biome, oxlint, pnpm, Bun, ast-grep, ruff, ty, DuckDB,
+    # actionlint, typos); 0 = skip
     "TOOLS_MODERN": "1",
     # machines in BOXES install the system packages the others installed on request (`box install`), so agents
     # find the same tools on every machine; REQUEST_NEVER still applies. 0 = this machine doesn't copy them
@@ -521,6 +522,18 @@ def read_json(path, default=None):
             return json.load(f)
     except (FileNotFoundError, json.JSONDecodeError):
         return default
+
+
+def tools_profile(cfg):
+    """TOOLS_PROFILE: full (default, recommended), minimal or off (sbdistro.MINIMAL_PACKAGES/FULL_PACKAGES)."""
+    p = str(cfg.get("TOOLS_PROFILE") or "full").strip().lower()
+    return p if p in ("full", "minimal", "off") else "full"
+
+
+def modern_tools_on(cfg):
+    """The modern tools outside the distro (sharedbox-tools MODERN_NPM/MODERN_UV): full profile and TOOLS_MODERN."""
+    off = str(cfg.get("TOOLS_MODERN", "1")).strip().lower() in ("0", "no", "off", "")
+    return tools_profile(cfg) == "full" and not off
 
 
 def write_json(path, data, mode=0o644, owner=None):
