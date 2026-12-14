@@ -1225,6 +1225,8 @@ TOPIC_LINES = {  # `box help`: one line per topic (a test checks every topic has
     "where": "where someone is, and your own status",
     "me": "the user's own agent history (~/me)",
     "telemetry": "what the machine did minute by minute",
+    "guard": "shell commands Claude Code refuses here, and why",
+    "rules": "the rules every agent gets, and the user's own rules on all their machines",
     "settings": "everything on the dashboard, as commands",
     "words": "the words treehouse uses with people",
     "commands": "every box command, one line each",
@@ -1300,7 +1302,7 @@ def updates_text():
 
 
 def sync_agent_files(notices=()):
-    block = f"{BEGIN}\n{render_rules(notices)}{team_rules()}\n{END}"
+    block = f"{BEGIN}\n{render_rules(notices)}{team_rules()}{own_rules_section()}\n{END}"
     for rel in AGENT_FILES:
         p = os.path.join(HOME, rel)
         try:
@@ -1486,8 +1488,187 @@ def cmd_tune(a):
              + (["--json"] if a.json else []))
 
 
+def own_rules_path():
+    return os.path.join(HOME, ".sharedbox", "rules.md")
+
+
+OWN_RULES_MAX = 16_000  # bytes: it's loaded in every agent session, so a runaway file must not swamp them
+
+
+def own_rules_read():
+    """(text, mtime) of the user's own rules file, or (None, 0) when there isn't one."""
+    try:
+        with open(own_rules_path()) as f:
+            return f.read(), os.stat(own_rules_path()).st_mtime
+    except OSError:
+        return None, 0
+
+
+def own_rules_section():
+    """The user's own rules for the managed agent block ("" when they have none). They live in one file,
+    ~/.sharedbox/rules.md, copied to all their machines, so every agent (Claude, Codex, Gemini, opencode) on every
+    machine gets the same text and nobody keeps several files in step by hand."""
+    text, _ = own_rules_read()
+    text = (text or "").strip()
+    if not text:
+        return ""
+    if len(text.encode()) > OWN_RULES_MAX:
+        text = text.encode()[:OWN_RULES_MAX].decode(errors="ignore").rsplit("\n", 1)[0] + \
+            f"\n(cut at {OWN_RULES_MAX // 1000} KB: the rest of ~/.sharedbox/rules.md is not loaded)"
+    return ("\n\n## The user's own rules\nFrom `~/.sharedbox/rules.md`, the same on all their machines; change them "
+            "there, never here (`box help rules`).\n\n" + text + "\n")
+
+
+def own_rules_write(text, mtime):
+    """Put this text in the rules file with the given time (the time of the edit it came from), atomically."""
+    os.makedirs(os.path.dirname(own_rules_path()), mode=0o700, exist_ok=True)
+    tmp = f"{own_rules_path()}.tmp-{os.getpid()}"
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        f.write(text)
+    os.utime(tmp, (mtime, mtime))
+    os.replace(tmp, own_rules_path())
+
+
+def own_rules_sync(peers):
+    """Make the rules file the same on all this person's machines: the most recently edited copy wins (an emptied
+    file counts as an edit; a machine with no file yet just receives). Then refresh this machine's agent files.
+    Returns {machine: "same" | "sent" | "received" | error text}."""
+    text, mtime = own_rules_read()
+    there = {}
+    for name, dest in peers.items():
+        r = fed_remote_json(dest, "box _rules-export", timeout=60)
+        if not r.get("ok"):
+            there[name] = {"error": "needs a treehouse update" if "invalid choice" in str(r.get("error")) else
+                           str(r.get("error") or "no answer")}
+        else:
+            there[name] = r
+    out = {}
+    newest = max((r for r in there.values() if r.get("text") is not None and "error" not in r),
+                 key=lambda r: r.get("mtime") or 0, default=None)
+    if newest and (text is None or newest["mtime"] > mtime) and newest["text"] != text:
+        own_rules_write(newest["text"], newest["mtime"])
+        text, mtime = newest["text"], newest["mtime"]
+        for name, r in there.items():
+            if r is newest:
+                out[name] = "received"
+    for name, r in there.items():
+        if name in out:
+            continue
+        if "error" in r:
+            out[name] = r["error"]
+        elif text is None or r.get("text") == text:
+            out[name] = "same" if r.get("text") == text else "has rules, this machine none"
+        else:
+            p = fed_remote_json(peers[name], "box _rules-import", json.dumps({"text": text, "mtime": mtime}), timeout=60)
+            out[name] = "sent" if p.get("changed") else ("same" if p.get("ok") else str(p.get("error") or "no answer"))
+    sync_agent_files(rule_notices())
+    return out
+
+
+def cmd_rules_export(a):
+    """Another of this person's machines asks for the rules file (`box rules sync`, the ~15-minute tick)."""
+    text, mtime = own_rules_read()
+    print(json.dumps({"ok": True, "text": text, "mtime": mtime}))
+
+
+def cmd_rules_import(a):
+    """Another of this person's machines sends a newer rules file. Kept only if it really is newer."""
+    try:
+        req = json.loads(sys.stdin.read(OWN_RULES_MAX * 4))
+        text, mtime = str(req["text"]), float(req["mtime"])
+    except (ValueError, KeyError, TypeError):
+        print(json.dumps({"ok": False, "error": "bad request"}))
+        return
+    cur, cur_m = own_rules_read()
+    changed = cur != text and (cur is None or mtime > cur_m)
+    if changed:
+        own_rules_write(text, mtime)
+        sync_agent_files(rule_notices())
+    print(json.dumps({"ok": True, "changed": changed}))
+
+
+def load_cmd_guard():
+    """lib/sharedbox-cmd-guard as a module (next to box, installed or in the repo), or None."""
+    import importlib.machinery
+    import importlib.util
+    here = os.path.dirname(os.path.realpath(__file__))
+    for p in (os.path.join(here, "sharedbox-cmd-guard"), GUARD_HOOK):
+        if os.path.exists(p):
+            loader = importlib.machinery.SourceFileLoader("cmd_guard", p)
+            mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("cmd_guard", loader))
+            loader.exec_module(mod)
+            return mod
+    return None
+
+
+def rules_report(days):
+    """How often agents broke the machine rules in the last `days` days, from ~/me/agents.db (every machine, every
+    agent). The guard's own checks run over the shell commands agents ran, so the report counts exactly what it would
+    refuse; plus shells that killed themselves and `localhost` links given to a user who isn't at this machine.
+    A rule nobody breaks is a candidate to drop from the always-loaded text; one broken often wants enforcing."""
+    import sbme
+    guard = load_cmd_guard()
+    since = time.time() - days * 86400
+    con = sbme.connect(sbme.db_path(HOME), readonly=True)
+    try:
+        shells = con.execute("SELECT s.agent, t.input FROM tool_calls t JOIN sessions s ON s.id=t.sid "
+                             "WHERE t.ts > ? AND t.name IN ('Bash', 'exec', 'shell', 'exec_command', 'local_shell')",
+                             (since,)).fetchall()
+        killed = con.execute("SELECT count(*) FROM tool_calls WHERE ts > ? AND (input LIKE '%pkill%' OR input LIKE "
+                             "'%pgrep%') AND (output LIKE 'Exit code 143%' OR output LIKE 'Exit code 144%')",
+                             (since,)).fetchone()[0]
+        local = con.execute("SELECT count(*) FROM messages WHERE ts > ? AND role='assistant' AND "
+                            "(text LIKE '%http://localhost%' OR text LIKE '%http://127.0.0.1%')", (since,)).fetchone()[0]
+    finally:
+        con.close()
+    names = {"pkill": "pkill -f (kills its own shell)", "pgrep": "pgrep -f into kill (kills its own shell)",
+             "nohup": "nohup/setsid/disown (hidden processes)", "Don't wrap": "timeout around a test or build",
+             "Don't poll": "polling a background task's output"}
+    counts = {v: {} for v in names.values()}
+    for agent, cmd in shells:
+        why = guard.decide({"command": cmd or ""}) if guard else None
+        if why:
+            key = next((v for k, v in names.items() if why.lstrip("`").startswith(k)), None)
+            if key:
+                counts[key][agent] = counts[key].get(agent, 0) + 1
+    return {"days": days, "shell_commands": len(shells), "breaks": counts, "shells_killed_themselves": killed,
+            "localhost_links": local, "guard": bool(guard)}
+
+
 def cmd_rules(a):
-    print(render_rules())
+    if a.op == "report":
+        try:
+            r = rules_report(a.days)
+        except Exception as e:  # noqa: BLE001
+            sys.exit(f"box rules report: no agent history to read yet ({e}). `box me ingest` builds it.")
+        if a.json:
+            print(json.dumps(r))
+            return
+        print(f"Machine rules broken in the last {r['days']} days, over {r['shell_commands']} shell commands "
+              "(all your machines, ~/me):")
+        for name, by in r["breaks"].items():
+            total = sum(by.values())
+            detail = ", ".join(f"{k} {n}" for k, n in sorted(by.items(), key=lambda kv: -kv[1]))
+            print(f"  {total:5}  {name}" + (f"  ({detail})" if detail else ""))
+        print(f"  {r['shells_killed_themselves']:5}  shells that killed themselves (exit 143/144 after pkill/pgrep)")
+        print(f"  {r['localhost_links']:5}  localhost links in replies (the user isn't at this machine)")
+        if not r["guard"]:
+            print("(the command guard isn't installed here, so the first five can't be counted)")
+        return
+    if a.op == "sync":
+        res = own_rules_sync(projects_peers())
+        if a.json:
+            print(json.dumps({"ok": True, "machines": res}))
+            return
+        text, _ = own_rules_read()
+        print(f"Your own rules ({own_rules_path()}): " + ("none yet" if text is None else f"{len(text.encode())} bytes")
+              + "; this machine's agent files are up to date.")
+        for name, st in res.items():
+            print(f"  {name}: {st}")
+        if not res:
+            print("  (this is your only machine)")
+        return
+    print(render_rules() + team_rules() + own_rules_section())
 
 
 # ---------- T3 Code (web UI for agents) ----------
@@ -2307,6 +2488,11 @@ def cmd_t3_tick(a):
         t3_agents_weight()
     except OSError:
         pass
+    try:  # the person's own skills repo: pulled about once an hour (lib/sbskillsrepo.py)
+        if skills_repo_conf()["repo"]:
+            skills_repo_sync()
+    except Exception:  # noqa: BLE001 - never in the way of T3's tick
+        pass
     try:  # ChatGPT / Google sign-ins shared between machines: the newest to the rest of the group
         account_tick()
     except Exception:  # noqa: BLE001 - never in the way of T3's tick
@@ -3023,6 +3209,155 @@ def cmd_skills(a):
         if not res.get("ok"):
             sys.exit(res.get("error", "failed"))
         print(res.get("message", "done"))
+
+
+# ---------- the person's own skills repo on GitHub, on every machine (lib/sbskillsrepo.py) ----------
+
+def skills_repo_paths():
+    import sbskillsrepo as sr
+    return (os.path.join(HOME, sr.CONF_REL), os.path.join(HOME, sr.CLONE_REL), os.path.join(HOME, sr.STATE_REL))
+
+
+def skills_repo_conf():
+    conf = sb.read_json(skills_repo_paths()[0], {}) or {}
+    return {"repo": str(conf.get("repo") or ""), "ts": int(conf.get("ts") or 0)} if isinstance(conf, dict) else \
+        {"repo": "", "ts": 0}
+
+
+def skills_git(*args, timeout=120):
+    env = dict(user_env(), GIT_TERMINAL_PROMPT="0", GIT_ASKPASS="/bin/false")
+    return subprocess.run(["git", *args], env=env, capture_output=True, text=True, timeout=timeout,
+                          stdin=subprocess.DEVNULL)
+
+
+def skills_repo_sync(force=False):
+    """Clone or pull the chosen repo (about hourly unless force) and link its skills. Returns the state record."""
+    import sbskillsrepo as sr
+    conf_p, clone, state_p = skills_repo_paths()
+    conf = skills_repo_conf()
+    st = sb.read_json(state_p, {}) or {}
+    if not conf["repo"]:
+        return {"repo": ""}
+    if not force and st.get("repo") == conf["repo"] and time.time() - int(st.get("ts") or 0) < sr.PULL_EVERY:
+        return st
+    url = f"https://github.com/{conf['repo']}.git"
+    err = ""
+    try:
+        if os.path.isdir(os.path.join(clone, ".git")):
+            origin = skills_git("-C", clone, "remote", "get-url", "origin").stdout.strip()
+            if origin != url:
+                dirty = skills_git("-C", clone, "status", "--porcelain").stdout.strip() or \
+                    skills_git("-C", clone, "log", "--oneline", "@{u}..").stdout.strip()
+                if dirty:
+                    err = (f"the copy of {origin.removeprefix('https://github.com/').removesuffix('.git')} here has "
+                           f"changes that aren't on GitHub yet ({clone}); push or remove them first")
+                else:
+                    sr.unlink_all(HOME, clone)
+                    shutil.rmtree(clone)
+        if not err and not os.path.isdir(os.path.join(clone, ".git")):
+            os.makedirs(os.path.dirname(clone), exist_ok=True)
+            r = skills_git("clone", "-q", url, clone, timeout=300)
+            if r.returncode:
+                err = (f"couldn't copy {conf['repo']} from GitHub" + (
+                    ": it's private or doesn't exist, and this machine isn't signed in to GitHub (box login gh)"
+                    if not gh_ok() else ": " + (r.stderr.strip().splitlines() or ["no answer"])[-1][:200]))
+        elif not err:
+            r = skills_git("-C", clone, "pull", "--ff-only", "-q", timeout=120)
+            if r.returncode:
+                err = "couldn't update it (" + (r.stderr.strip().splitlines() or ["no answer"])[-1][:160] + \
+                    "); the skills here stay as they were"
+    except (OSError, subprocess.TimeoutExpired) as ex:
+        err = f"couldn't update it ({type(ex).__name__})"
+    skills = sr.find_skills(clone) if os.path.isdir(clone) else {}
+    add, drop, conflicts = sr.plan_links(HOME, clone, skills)
+    sr.apply_links(add, drop)
+    st = {"repo": conf["repo"], "ts": int(time.time()), "ok": not err, "error": err, "skills": sorted(skills),
+          "conflicts": conflicts}
+    os.makedirs(os.path.dirname(state_p), exist_ok=True)
+    sb.write_json(state_p, st, mode=0o600)
+    return st
+
+
+def skills_repo_set(repo, ts=None):
+    """Choose the repo here ("" = off) and sync now. Returns the state record."""
+    import sbskillsrepo as sr
+    conf_p, clone, state_p = skills_repo_paths()
+    os.makedirs(os.path.dirname(conf_p), mode=0o700, exist_ok=True)
+    sb.write_json(conf_p, {"repo": repo, "ts": int(ts or time.time())}, mode=0o600)
+    if not repo:
+        n = sr.unlink_all(HOME, clone)
+        try:
+            os.unlink(state_p)
+        except FileNotFoundError:
+            pass
+        return {"repo": "", "removed": n}
+    return skills_repo_sync(force=True)
+
+
+def skills_repo_push(peers):
+    """Copy the choice to the other machines whose choice is older; {machine: their state or error}.
+    changed=True where it was copied just now."""
+    conf = skills_repo_conf()
+    out = {}
+    for peer in peers:
+        info = fed_remote_json(peer, "box _portal skills-repo-info", timeout=60)
+        if not info.get("ok"):
+            out[peer] = {"error": "needs a treehouse update" if info.get("error") == "unknown action" else
+                         str(info.get("error") or "no answer")}
+            continue
+        if int(info.get("ts") or 0) >= conf["ts"]:
+            out[peer] = info.get("state") if isinstance(info.get("state"), dict) else {}
+            continue
+        r = fed_remote_json(peer, "box _portal skills-repo-put", json.dumps(conf), timeout=400)
+        out[peer] = dict(r["state"], changed=not r.get("kept")) if isinstance(r.get("state"), dict) else \
+            {"error": str(r.get("error") or "no answer")}
+    return out
+
+
+def skills_repo_text(st, where="here"):
+    if not st.get("repo"):
+        return f"{where}: " + (st["error"] if st.get("error") else "off")
+    if st.get("error"):
+        line = f"{where}: {st['error']}"
+    else:
+        line = f"{where}: {len(st.get('skills') or [])} skills ({', '.join(st.get('skills') or []) or 'none found'})"
+    if st.get("conflicts"):
+        line += "; left alone because you have your own with that name: " + ", ".join(st["conflicts"])
+    return line
+
+
+def cmd_skills_repo(a):
+    """box skills repo [OWNER/NAME | off | sync] [--here]"""
+    import sbskillsrepo as sr
+    arg = (a.name or "").strip()
+    if not arg or arg == "sync":
+        st = skills_repo_sync(force=arg == "sync") if skills_repo_conf()["repo"] else {"repo": ""}
+        if a.json:
+            print(json.dumps(dict(st, ok=not st.get("error"))))
+            return
+        if not st.get("repo"):
+            print("No skills repo yet. Set one: box skills repo OWNER/NAME (e.g. your GitHub name/skills)")
+            return
+        print(f"Skills from github.com/{st['repo']}, linked for Claude Code, Codex and opencode in every project.")
+        print("  " + skills_repo_text(st))
+        return
+    repo = "" if arg == "off" else sr.parse_repo(arg)
+    if repo is None:
+        sys.exit(f"box skills repo: {arg!r} isn't a GitHub repo (OWNER/NAME, github.com/OWNER/NAME, or off)")
+    st = skills_repo_set(repo)
+    others = {} if a.here else skills_repo_push(sorted(fed_peers()))
+    res = {"ok": not st.get("error"), "repo": repo, "here": st, "machines": others}
+    if a.json:
+        print(json.dumps(res))
+    else:
+        print(("Skills repo off; its skills were removed (your own skills stay)." if not repo else
+               f"Skills from github.com/{repo}, linked for Claude Code, Codex and opencode in every project; "
+               "updated about every hour. New agent sessions pick them up."))
+        print("  " + skills_repo_text(st, me_box()))
+        for m, r in others.items():
+            print("  " + skills_repo_text(r, m))
+    if not res["ok"]:
+        sys.exit(1)
 
 
 def pack_skill(src):
@@ -3807,6 +4142,8 @@ def portal_status():
                         "accounts": dict(v.get("accounts") or {}), "claude_own": bool(v.get("claude_own")),
                         "account_groups": peer_groups(p, v)}
                     for p, v in (st.get("peers") or {}).items() if isinstance(v, dict)}
+    sk = skills_repo_conf()  # the Account tab's "Your skills"
+    out["skills_repo"] = {"repo": sk["repo"], "state": sb.read_json(skills_repo_paths()[2], {}) or {}}
     out["boxes_checked"] = int(st.get("ts") or 0)
     out["box"] = st.get("self") or socket.gethostname().split(".")[0]
     out["running_ok"] = running_ok_keys()
@@ -4677,6 +5014,36 @@ def cmd_portal(a):
                 and sb.BOX_NAME_RE.fullmatch(a.arg):
             out = (portal_peer_code(a.key, a.arg, sys.stdin.read(4096)) if a.action == "peer-code"
                    else portal_peer_logout(a.key, a.arg))
+        elif a.action == "skills-repo-info":  # federation: which skills repo here, chosen when
+            out = dict(skills_repo_conf(), ok=True, state=sb.read_json(skills_repo_paths()[2], {}) or {})
+        elif a.action == "skills-repo-put":  # federation: a newer choice from another of this person's machines
+            import sbskillsrepo as sr
+            try:
+                req = json.loads(sys.stdin.read(4096) or "{}")
+            except ValueError:
+                req = {}
+            repo = str(req.get("repo") or "") if isinstance(req, dict) else ""
+            ts = int(req.get("ts") or 0) if isinstance(req, dict) else 0
+            if repo and sr.parse_repo(repo) != repo or not 0 < ts < time.time() + 600:
+                out = {"ok": False, "error": "bad request"}
+            elif ts <= skills_repo_conf()["ts"]:
+                out = {"ok": True, "kept": True, "state": sb.read_json(skills_repo_paths()[2], {}) or {}}
+            else:
+                out = {"ok": True, "state": skills_repo_set(repo, ts)}
+        elif a.action == "skills-repo" and a.key:  # the dashboard's "Your skills": a repo, or off
+            import sbskillsrepo as sr
+            repo = "" if a.key == "off" else sr.parse_repo(a.key)
+            if repo is None:
+                out = {"ok": False, "error": "That isn't a GitHub repo. Write it as name/skills or paste its link."}
+            else:
+                st = skills_repo_set(repo)
+                others = skills_repo_push(sorted(fed_peers()))
+                ready = [me_box()] + [m for m, r in others.items() if r.get("repo") and not r.get("error")]
+                out = {"ok": not st.get("error"), "here": st, "machines": others,
+                       "message": ("Your skills repo is off; its skills were removed (your own stay)." if not repo
+                                   else f"{len(st.get('skills') or [])} skills from {repo} are ready on "
+                                   + ", ".join(ready) + ". New agent sessions pick them up."),
+                       "error": st.get("error") or ""}
         elif a.action == "claude-token-info":  # federation, machines on an older treehouse (never the token itself)
             out = claude_token_info()
         elif a.action == "accounts-info":  # federation: every provider's group and sign-in age here
@@ -4786,6 +5153,48 @@ def sync_claude_hook():
     open(CLAUDE_HOOK_MARK, "a").close()
 
 
+GUARD_HOOK = "/usr/lib/sharedbox/sharedbox-cmd-guard"  # lib/sharedbox-cmd-guard: refuses a few self-defeating commands
+
+
+def sync_guard_hook():
+    """Claude Code gets the command guard (a PreToolUse hook on Bash), once, merged into ~/.claude/settings.json
+    without touching anything else. Same rules as sync_claude_hook: a file that isn't valid JSON is left alone, and
+    if the user removes the hook it stays removed. Codex isn't given one: its hooks need a person to trust them first."""
+    mark = os.path.join(HOME, ".sharedbox", "guard-hook-added")
+    if os.path.exists(mark):
+        return
+    path = os.path.join(HOME, ".claude", "settings.json")
+    try:
+        with open(path) as f:
+            cfg = json.load(f)
+    except FileNotFoundError:
+        cfg = {}
+    except (OSError, ValueError):
+        return
+    if not isinstance(cfg, dict) or not isinstance(cfg.setdefault("hooks", {}), dict):
+        return
+    pre = cfg["hooks"].setdefault("PreToolUse", [])
+    if not isinstance(pre, list):
+        return
+    have = any(isinstance(g, dict) and isinstance(g.get("hooks"), list) and
+               any(isinstance(h, dict) and str(h.get("command", "")).startswith(GUARD_HOOK) for h in g["hooks"])
+               for g in pre)
+    if not have:
+        pre.append({"matcher": "Bash", "hooks": [{"type": "command", "command": GUARD_HOOK}]})
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.tmp-{os.getpid()}"
+        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            json.dump(cfg, f, indent=2)
+            f.write("\n")
+        try:
+            os.chmod(tmp, os.stat(path).st_mode & 0o777)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+    os.makedirs(os.path.dirname(mark), exist_ok=True)
+    open(mark, "a").close()
+
+
 LEGACY_HOOK = "box _auto-issues"  # an early session-start hook; `box status --agent` does the same work now
 
 
@@ -4865,6 +5274,10 @@ def sync_hooks():
         sync_claude_hook()
     except OSError:
         pass  # a broken ~/.claude must never stop rules from syncing
+    try:
+        sync_guard_hook()
+    except OSError:
+        pass
     try:
         sync_t3_project_dir()
     except OSError:
@@ -4963,6 +5376,11 @@ def fed_link_peer(peer, ip, home, notes):
     # AI sign-ins, copied only between machines in the same group for that provider (account_group); the newest
     # copy wins: whichever machine has a newer one pushes it.
     account_push([peer], notes)
+    # the skills repo chosen on any machine: the newest choice wins (each machine pulls it itself)
+    if skills_repo_conf()["ts"]:
+        for m, r in skills_repo_push([peer]).items():
+            if r.get("changed"):
+                notes.append(f"skills repo set up on {m}")
     if home:
         name, email = git_ident()
         if name and email:
@@ -5307,6 +5725,10 @@ def cmd_me_tick(a):
         if peers:
             import sbmulti
             sbme.pull(HOME, peers, sbmulti.SSH_OPTS)
+        try:
+            own_rules_sync(peers)
+        except Exception as e:  # noqa: BLE001 - the rules copy never stops the history pass
+            print(f"rules: {e!r}", file=sys.stderr)
         ran = True
     try:
         telemetry_tick()
@@ -5833,7 +6255,14 @@ def build_parser():
     x.set_defaults(fn=cmd_clean)
     x = s.add_parser("restore", help="put an archived project back in ~ (lists them without NAME)")
     x.add_argument("name", nargs="?"); x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_restore)
-    s.add_parser("rules", help="the rules your agents are given here (box help has the details)").set_defaults(fn=cmd_rules)
+    x = s.add_parser("rules", help="the rules your agents are given here; sync: copy your own rules "
+                     "(~/.sharedbox/rules.md) to all your machines now; report: how often agents broke them "
+                     "(box help rules)")
+    x.add_argument("op", nargs="?", default="show", choices=["show", "sync", "report"])
+    x.add_argument("--days", type=int, default=7, help="report: how far back")
+    x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_rules)
+    s.add_parser("_rules-export").set_defaults(fn=cmd_rules_export)  # another of your machines, over SSH
+    s.add_parser("_rules-import").set_defaults(fn=cmd_rules_import)  # another of your machines, over SSH
     x = s.add_parser("hackathon", help="develop freely until a set time: open installs; check [--fix]: every machine ready")
     x.add_argument("op", nargs="?", choices=["status", "on", "off", "check"])
     x.add_argument("--until", help='local end time, "YYYY-MM-DD HH:MM"')
@@ -5937,11 +6366,13 @@ def build_parser():
     x.add_argument("--days", type=int, default=7); x.add_argument("--json", action="store_true")
     x.add_argument("--all", action="store_true"); x.add_argument("--why", help="decline: the reason they see")
     x.set_defaults(fn=cmd_friends)
-    x = s.add_parser("skills", help="extra abilities for agents: ls, show NAME, add NAME, rm NAME; (owner) share DIR, unshare NAME")
-    x.add_argument("action", nargs="?", default="ls", choices=["ls", "show", "add", "rm", "share", "unshare"])
+    x = s.add_parser("skills", help="extra abilities for agents: ls, show NAME, add NAME, rm NAME; repo OWNER/NAME|off|sync "
+                                    "(your own GitHub skills repo on every machine); (owner) share DIR, unshare NAME")
+    x.add_argument("action", nargs="?", default="ls", choices=["ls", "show", "add", "rm", "share", "unshare", "repo"])
     x.add_argument("name", nargs="?"); x.add_argument("--json", action="store_true")
-    x.set_defaults(fn=lambda a: (a.action != "ls" and not a.name and sys.exit(f"box skills {a.action}: which skill?"))
-                   or cmd_skills(a))
+    x.add_argument("--here", action="store_true", help="repo: this machine only (not your other machines)")
+    x.set_defaults(fn=lambda a: cmd_skills_repo(a) if a.action == "repo" else
+                   (a.action != "ls" and not a.name and sys.exit(f"box skills {a.action}: which skill?")) or cmd_skills(a))
     x = s.add_parser("telegram", help="phone alerts: status, link, test, notify LEVEL, unlink; (owner) setup, off")
     x.add_argument("op", nargs="?", choices=TG_OPS); x.add_argument("level", nargs="?")
     x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_telegram)

@@ -268,6 +268,135 @@ class RuleFiles(unittest.TestCase):
         self.assertEqual(read(os.path.join(home, "keep", "AGENTS.md")), old)         # never outside the home's own
 
 
+class OwnRules(unittest.TestCase):
+    """~/.sharedbox/rules.md: in every agent file, and the same on all the person's machines (newest edit wins)."""
+
+    def setUp(self):
+        self.homes = {n: tempfile.mkdtemp() for n in ("birchbox", "oakbox", "elmbox")}
+        for h in self.homes.values():
+            self.addCleanup(shutil.rmtree, h)
+        for k, v in (("HOME", self.homes["birchbox"]), ("render_rules", lambda notices=(): "RULES\n"),
+                     ("team_rules", lambda: ""), ("rule_notices", lambda *a: []),
+                     ("fed_remote_json", self.remote)):
+            self.addCleanup(setattr, box, k, getattr(box, k))
+            setattr(box, k, v)
+
+    def remote(self, dest, cmd, input_text=None, timeout=0):
+        """Another machine answering over SSH: the same functions, run in its home."""
+        import contextlib
+        import io
+        here, box.HOME = box.HOME, self.homes[dest]
+        old_in, sys.stdin = sys.stdin, io.StringIO(input_text or "")
+        try:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                {"box _rules-export": box.cmd_rules_export, "box _rules-import": box.cmd_rules_import}[cmd](None)
+            return json.loads(out.getvalue())
+        finally:
+            box.HOME, sys.stdin = here, old_in
+
+    def write(self, name, text, mtime):
+        p = os.path.join(self.homes[name], ".sharedbox", "rules.md")
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w") as f:
+            f.write(text)
+        os.utime(p, (mtime, mtime))
+
+    def rules(self, name):
+        try:
+            return read(os.path.join(self.homes[name], ".sharedbox", "rules.md"))
+        except OSError:
+            return None
+
+    def test_in_every_agent_file_inside_the_block(self):
+        self.write("birchbox", "## Quirks\n- dd is not GNU dd\n", 1000)
+        box.sync_agent_files()
+        for rel in box.AGENT_FILES:
+            text = read(os.path.join(box.HOME, rel))
+            self.assertIn("- dd is not GNU dd", text, rel)
+            self.assertLess(text.index("dd is not"), text.index(box.END), rel)  # managed: never a second copy
+        box.sync_agent_files()
+        self.assertEqual(read(os.path.join(box.HOME, ".claude", "CLAUDE.md")).count("dd is not"), 1)
+
+    def test_newest_copy_wins_on_every_machine(self):
+        peers = {"oakbox": "oakbox", "elmbox": "elmbox"}
+        self.write("birchbox", "old\n", 1000)
+        self.write("oakbox", "new\n", 2000)                       # edited later on another machine; elmbox has none
+        res = box.own_rules_sync(peers)
+        self.assertEqual(res, {"oakbox": "received", "elmbox": "sent"})
+        self.assertEqual([self.rules(n) for n in ("birchbox", "oakbox", "elmbox")], ["new\n"] * 3)
+        self.assertIn("new", read(os.path.join(box.HOME, ".codex", "AGENTS.md")))  # this machine's files refreshed
+        self.assertIn("new", read(os.path.join(self.homes["elmbox"], ".gemini", "GEMINI.md")))  # and theirs
+        self.write("birchbox", "", 3000)                            # emptied here: the empty file wins too
+        box.own_rules_sync(peers)
+        self.assertEqual([self.rules(n) for n in ("oakbox", "elmbox")], ["", ""])
+        self.assertNotIn("own rules", read(os.path.join(box.HOME, ".claude", "CLAUDE.md")))
+
+    def test_an_older_copy_is_never_taken(self):
+        self.write("oakbox", "newer\n", 2000)
+        r = self.remote("oakbox", "box _rules-import", json.dumps({"text": "older\n", "mtime": 1000}))
+        self.assertEqual((r["changed"], self.rules("oakbox")), (False, "newer\n"))
+
+
+class GuardHook(unittest.TestCase):
+    def test_added_once_and_never_put_back(self):
+        home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, home)
+        self.addCleanup(setattr, box, "HOME", box.HOME)
+        box.HOME = home
+        p = os.path.join(home, ".claude", "settings.json")
+        os.makedirs(os.path.dirname(p))
+        with open(p, "w") as f:
+            json.dump({"theme": "dark", "hooks": {"PreToolUse": [{"matcher": "Edit", "hooks": []}]}}, f)
+        box.sync_guard_hook()
+        box.sync_guard_hook()
+        cfg = json.loads(read(p))
+        self.assertEqual(cfg["theme"], "dark")                                    # nothing else touched
+        pre = cfg["hooks"]["PreToolUse"]
+        self.assertEqual([g["matcher"] for g in pre], ["Edit", "Bash"])           # once
+        self.assertEqual(pre[1]["hooks"][0]["command"], box.GUARD_HOOK)
+        cfg["hooks"]["PreToolUse"] = pre[:1]                                      # the user takes it out
+        with open(p, "w") as f:
+            json.dump(cfg, f)
+        box.sync_guard_hook()
+        self.assertEqual(len(json.loads(read(p))["hooks"]["PreToolUse"]), 1)       # and it stays out
+        with open(p, "w") as f:
+            f.write("{not json")
+        os.unlink(os.path.join(home, ".sharedbox", "guard-hook-added"))
+        box.sync_guard_hook()
+        self.assertEqual(read(p), "{not json")                                    # a broken file is left alone
+
+
+class RulesReport(unittest.TestCase):
+    def test_counts_what_the_guard_would_refuse(self):
+        import time
+        import sbme
+        home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, home)
+        self.addCleanup(setattr, box, "HOME", box.HOME)
+        box.HOME = home
+        os.makedirs(os.path.dirname(sbme.db_path(home)), exist_ok=True)
+        con = sbme.connect(sbme.db_path(home))
+        now = time.time()
+        con.execute("INSERT INTO sessions(id, agent) VALUES ('oakbox:claude:1', 'claude'), ('oakbox:codex:2', 'codex')")
+        con.executemany("INSERT INTO tool_calls(sid, ts, name, input, output) VALUES (?, ?, ?, ?, ?)", [
+            ("oakbox:claude:1", now, "Bash", "pkill -f server.py; npm start", "Exit code 144"),
+            ("oakbox:codex:2", now, "exec", "nohup ./run.sh &", ""),
+            ("oakbox:claude:1", now, "Bash", "ls -la", ""),
+            ("oakbox:claude:1", now - 30 * 86400, "Bash", "pkill -f old.py", "Exit code 144"),  # too old
+        ])
+        con.execute("INSERT INTO messages(sid, ts, role, text) VALUES ('oakbox:claude:1', ?, 'assistant', "
+                    "'Open http://localhost:3000')", (now,))
+        con.commit()
+        con.close()
+        r = box.rules_report(7)
+        self.assertTrue(r["guard"])
+        self.assertEqual(r["shell_commands"], 3)
+        self.assertEqual(r["breaks"]["pkill -f (kills its own shell)"], {"claude": 1})
+        self.assertEqual(r["breaks"]["nohup/setsid/disown (hidden processes)"], {"codex": 1})
+        self.assertEqual((r["shells_killed_themselves"], r["localhost_links"]), (1, 1))
+
+
 class Netplan(unittest.TestCase):
     def test_wired_ports_get_dhcp_without_a_mac(self):
         text = read(os.path.join(ROOT, "etc", "netplan-wired.yaml"))

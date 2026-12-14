@@ -212,7 +212,7 @@ def submit_join(ip, who, username, key, email=""):
 def portal_call(ip, who, action, **kw):
     # logins wait ~25 s for a code; T3's very first start downloads it
     wait = {"status": 30, "t3": 240, "t3app": 240, "t3app-all": 290, "peer-login": 200, "peer-check": 120,
-            "account-share": 300}.get(action, 90)
+            "skills-repo": 600, "account-share": 300}.get(action, 90)
     if who.get("cf_jwt"):  # cloudflare mode: root re-verifies the Access token itself
         return spool_call(dict({"action": action, "cf_jwt": who["cf_jwt"]}, **kw), wait=wait)
     return spool_call(dict({"action": action, "ip": ip, "ts_id": who["id"]}, **kw), wait=wait)
@@ -406,6 +406,7 @@ background:var(--panel);padding:0 4px;border-radius:3px;line-height:1.3}.plot .y
 .mach .mv small{font-size:13px;color:var(--mut);font-weight:400}.mach .m .bar{margin-top:6px}.mach .m .sub{margin-top:4px;font-size:12px}
 .mach .mw{margin-top:16px;padding-top:12px;border-top:1px solid var(--line);font-size:14px}.mach .mf{margin-top:8px}
 @media(max-width:620px){.mach .ms{grid-template-columns:repeat(2,minmax(0,1fr))}}
+form.skrepo .row{display:flex;gap:8px;align-items:center}form.skrepo input{flex:1;min-width:0;max-width:360px}
 form.acsh{display:flex;flex-wrap:wrap;align-items:center;gap:4px 6px;margin:8px 0 0}form.acsh label{margin:0;flex-basis:100%}
 form.acsh select{width:auto;max-width:calc(100% - 64px);text-overflow:ellipsis;padding:4px 8px;font-size:13px}
 table.acct th[scope=row]{font-size:14px;color:var(--fg);font-weight:600;white-space:nowrap}table.acct td{min-width:150px;overflow-wrap:anywhere}
@@ -1444,6 +1445,7 @@ OWNER_ACTIONS = ("serve-ctl", "serve-logs", "shared-ctl", "shared-logs", "runnin
                  "msg", "where", "telegram", "telegram-setup", "restore", "projects",
                  "login", "code", "check", "peer-login", "peer-check",  # the owner's own AI / GitHub logins
                  "peer-code", "logout", "peer-logout", "account-share",  # per-machine AI accounts (Account tab)
+                 "skills-repo",  # the Account tab's "Your skills"
                  "serve-describe", "shared-describe", "running-ok", "project-keep", "issues",  # finish a job in place
                  "friend-suspend", "friend-resume", "friend-remove", "invite-revoke")  # the Friends tab
 REQUEST_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,120}")
@@ -2254,7 +2256,7 @@ TAB_ALIAS = {"boxes": "machines"}  # old ?tab= links (the owner-only Boxes tab b
 HASH_TAB = {"start": "home", "app": "home", "people": "home", "activity": "home", "needs": "home",
             "messages": "messages", "servers": "servers", "shared": "servers", "running": "servers", "logs": "servers", "running-all": "running",
             "account": "account", "dash": "account", "team": "account", "telegram": "account", "peers": "account",
-            "archive": "account", "more": "account", "projects": "account",
+            "archive": "account", "more": "account", "projects": "account", "skills": "account",
             "admin": "admin", "friends": "people", "invite": "people", "requests": "requests", "boxes": "machines",
             "machines": "machines",
             "settings": "settings", "hackathon": "settings", "telegram-setup": "settings", "update": "settings",
@@ -2265,7 +2267,7 @@ VIEW_PLACE = {"running-ctl": ("servers", "running"), "serve-ctl": ("servers", "s
               "serve-logs": ("servers", "servers"), "shared-ctl": ("servers", "shared"),
               "shared-logs": ("servers", "shared"), "msg": ("messages", "messages"), "where": ("home", "people"),
               "telegram": ("account", "account"), "peer-login": ("account", "accounts"),
-              "ai-account": ("account", "accounts"), "team": ("account", "team"),
+              "ai-account": ("account", "accounts"), "skills": ("account", "skills"), "team": ("account", "team"),
               "restore": ("account", "archive"), "projects": ("account", "projects"), "boost": ("account", "dash"), "add-key": ("account", "more"),
               "invite": ("people", "invite"), "hackathon": ("settings", "hackathon"),
               "serve-describe": ("servers", "servers"), "shared-describe": ("servers", "shared"),
@@ -2538,6 +2540,7 @@ def owner_page(ip, who, name, rec, result=None, rng="24h", tab="", card="", pre=
                                  f"<li><span class='k'>{k}</span><span class='d'>{d}</span>"
                                  + (f"<span class='a'>{a}</span>" if a else "") + "</li>" for k, d, a in rows)
                              + "</ul></section></div>")
+            parts.append(skills_section(st, tok, base, btn, slot))
             parts.append(projects_section(st, tok, base, slot))
             try:
                 parts.append("<div class='blk' id='dash' data-card='dash'><h2>Usage</h2><section class='sec'>"
@@ -3312,6 +3315,44 @@ PROJECT_STATE = {"cloned": ("ok", "copied"), "updated": ("ok", "updated"), "curr
                  "skipped": ("warn", "left alone"), "error": ("bad", "failed")}
 
 
+def skills_section(st, tok, base, btn, slot=None):
+    """"Your skills": the person's own GitHub skills repo, linked for every agent in every project on every machine
+    (box skills repo, lib/sbskillsrepo.py)."""
+    e = html.escape
+    sk = st.get("skills_repo")
+    if not isinstance(sk, dict):
+        return ""
+    repo = str(sk.get("repo") or "")
+    state = sk.get("state") if isinstance(sk.get("state"), dict) else {}
+    lines = []
+    if repo and state.get("repo") == repo:
+        names = [str(n) for n in state.get("skills") or []]
+        if state.get("error"):
+            lines.append(f"<p class='bad' style='margin:0 0 8px'>{e(str(state['error']))}</p>")
+        lines.append(f"<p style='margin:0 0 8px'><span class='dot{' ok' if names and not state.get('error') else ''}'>"
+                     f"</span>{len(names)} skill{'' if len(names) == 1 else 's'} from "
+                     f"<a href='https://github.com/{e(repo)}'>{e(repo)}</a>"
+                     + (f": {e(', '.join(names))}" if names else "") + ".</p>")
+        if state.get("conflicts"):
+            lines.append("<p class='sub' style='margin:0 0 8px'>Not linked because you already have a skill with that "
+                         f"name: {e(', '.join(str(c) for c in state['conflicts']))}. Yours is kept.</p>")
+    elif repo:
+        lines.append(f"<p class='mut' style='margin:0 0 8px'>Setting up {e(repo)}…</p>")
+    off = ask(btn, "skills-repo", "Turn off", "Agents on all your machines stop seeing the skills from this repo. "
+              "Skills of your own are kept.", "off", go="Turn off", link=True) if repo else ""
+    form = (f"<form method='post' action='{base}/me' class='skrepo'>{hidden(tok, action='skills-repo')}"
+            "<label for='sk-repo'>GitHub repo with your skills</label><div class='row'>"
+            f"<input id='sk-repo' name='key' required maxlength='200' placeholder='yourname/skills' value='{e(repo)}' "
+            "autocomplete='off' spellcheck='false'>"
+            f"<button class='sm{' secondary' if repo else ''}'>{'Update' if repo else 'Use these skills'}</button>"
+            "</div></form>")
+    return ("<div class='blk' id='skills' data-card='skills'><h2>Your skills</h2><section class='sec'>"
+            + (slot or NO_SLOT)("skills") + "".join(lines) + form
+            + "<p class='sub' style='margin:8px 0 0'>Each folder with a SKILL.md in that repo becomes a skill for "
+            "Claude Code, Codex and opencode, in every project on every one of your machines. Changes you push to it "
+            "arrive within an hour. " + off + "</p></section></div>")
+
+
 def projects_section(st, tok, base, slot=None):
     """"Projects on all your machines" (lib/sbprojects.py): git repos in ~ with a remote, each with an on/off button;
     per other machine what the last sync did. Only shown when the person has more than one machine."""
@@ -3620,6 +3661,7 @@ def account_tab(who, name, rec, st, logins, tg, team, where, tok, base, btn, slo
     if acct:
         parts.append("<div class='blk' id='account' data-card='account'><h2>Connections</h2><section class='sec'>"
                      + slot("account") + "<ul class='rows'>" + "".join(acct) + "</ul></section></div>")
+    parts.append(skills_section(st, tok, base, btn, slot))
     parts.append(projects_section(st, tok, base, slot))
     parts.append(team_section(team, display_names(where), tok, base, slot))
     parts.append(archive_notice(name, tok, base, slot))
@@ -4121,6 +4163,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self.after_post(ip, who, name, rec, {"ok": False, "error": "no such project", "_view": "projects"})
             res = portal_call(ip, who, "projects", key=key, op=op)
             return self.after_post(ip, who, name, rec, dict(res, _view="projects", _busy=op == "on"))
+        if action == "skills-repo":  # "Your skills": the person's GitHub skills repo on every machine, or off
+            import sbskillsrepo
+            repo = "off" if key == "off" else sbskillsrepo.parse_repo(key[:200])
+            if not repo:
+                return self.after_post(ip, who, name, rec, {"ok": False, "_view": "skills", "error":
+                                       "That isn't a GitHub repo. Write it as yourname/skills or paste its link."})
+            res = portal_call(ip, who, "skills-repo", key=repo)
+            return self.after_post(ip, who, name, rec, dict(res, _view="skills"))
         if action == "account-share":  # one machine's subscription for one provider: shared, its own, or another's
             box, choice = form.get("box", ""), form.get("choice", "")
             if key not in ACCOUNT_LABEL or not (choice in ("all", "none") or sb.BOX_NAME_RE.fullmatch(choice)) \

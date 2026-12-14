@@ -187,6 +187,11 @@ This machine has a catalog of agent skills: `box skills` lists, `box skills show
 installed. Suggest one only when it clearly helps, ask the user, and only after they agree run `box skills add NAME`
 (live in the next session); `box skills rm NAME` takes it out again. Never install one unasked. Owner only:
 `box skills share DIR` publishes one of your own skills to the catalog, `box skills unshare NAME` withdraws it.
+The user's own skills repo on GitHub (folders with a SKILL.md, e.g. github.com/NAME/skills): when they give you one,
+run `box skills repo NAME/skills`. It's copied to this account and linked for Claude Code, Codex and opencode in
+every project, on all their machines (`--here` for this one only); pushes to it arrive within an hour (`box skills
+repo sync` now). A skill of their own with the same name is never replaced. `box skills repo` shows what's linked,
+`box skills repo off` removes it everywhere. Private repos need GitHub signed in (`box help logins`).
 
 @@ updates
 The coding agents (`claude`, `codex`, `opencode`, `t3`, Google's `antigravity` / `agy`) are installed by the owner
@@ -505,6 +510,32 @@ involved); only process names and numbers are stored, never command lines, promp
   `~/me/telemetry.db` (table plan_usage) and sends them a `box msg` (Telegram relays it) at 80% and 90%.
   `box telemetry usage now` checks once; `off` stops it.
 
+@@ guard
+Claude Code here checks each shell command before it runs (`/usr/lib/sharedbox/sharedbox-cmd-guard`, a hook in
+`~/.claude/settings.json`) and refuses the few that defeat themselves on this machine, saying what to do instead:
+- `pkill -f PATTERN`, or `pgrep -f PATTERN` into `kill`: the pattern is also in your own shell's command line, so the
+  shell kills itself. Use `pkill -f '[s]erver.py'` (brackets around the first letter) or kill by PID.
+- `nohup`, `setsid`, `disown`: hidden processes nobody can see or stop, gone after the nightly restart. Servers:
+  `box serve add`; long jobs: your Bash tool's background mode.
+- `timeout` around a test or build: checks wait their turn here, and `timeout` kills them in the queue.
+- A loop that polls a background task's output file: you're told when it ends; the loop only blocks the chat.
+When a case really needs one of these, add the comment `# treehouse: ok` to the command. The user can remove the
+hook from `~/.claude/settings.json`; it isn't put back. Codex, Gemini and opencode have no guard: the rules say the same.
+
+@@ rules
+Every agent here (Claude, Codex, Gemini, opencode) loads the same rules from its own file (`~/.claude/CLAUDE.md`,
+`~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md`, `~/.config/opencode/AGENTS.md`). treehouse writes the part between its
+`sharedbox:begin`/`sharedbox:end` markers; edits there are overwritten. `box rules` prints what they get.
+- The user's own rules ("always do X", "never Y", quirks of their machines): put them in `~/.sharedbox/rules.md`
+  (plain Markdown, `##` headings). treehouse adds it to every agent file on this machine and copies it to all the
+  user's machines within ~15 minutes; `box rules sync` does both now. The most recently edited copy wins, so edit
+  one machine at a time; to clear the rules, empty the file (a deleted file comes back from the other machines).
+- Text written after the `sharedbox:end` marker stays in that one file on that one machine: move it into
+  `~/.sharedbox/rules.md` instead. Keep the file short: every agent session loads all of it.
+- Some rules are checked as commands run, not only written down (Claude Code): `box help guard`.
+- `box rules report [--days N]`: how often agents on all the user's machines broke the rules (from `~/me`). A rule
+  nobody breaks can leave the always-loaded text; one broken often is worth enforcing.
+
 @@ settings
 Everything on the user's dashboard ({portal}) has a command, so when they ask you for it, do it (add `--json` to read
 results). Never send them to the page for something listed here.
@@ -518,6 +549,7 @@ results). Never send them to the page for something listed here.
   `box shared`, `box running`; `box running stop KEY` only when the user asks.
 - AI accounts on each machine: `box login KEY --on MACHINE`, `box login KEY --logout [--on MACHINE]`; which
   subscription each machine uses: `box login KEY --share-with all|none|MACHINE [--on MACHINE]`.
+- Your skills (a GitHub skills repo on every machine): `box skills repo NAME/skills|off|sync`.
 - Projects on all your machines: `box projects everywhere NAME on|off`. Archived projects: `box restore [NAME]`.
 - Teammates' agents in your T3: `box teammates ls`, `box teammates allow NAME --access read-only|approval-required|
   full-access`, `box teammates stop NAME`.

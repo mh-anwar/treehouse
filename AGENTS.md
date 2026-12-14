@@ -11,6 +11,7 @@ AI coding agents.
 | Install treehouse on a machine | [INSTALL.md](INSTALL.md), start to finish. The human only clicks links, types codes, or says yes. |
 | Use a machine that already runs treehouse | `box help` (the same text as [share/HELP.md](share/HELP.md)); the rules every agent there gets are [share/AGENTS.md](share/AGENTS.md). |
 | Link several machines | [docs/multibox.md](docs/multibox.md) |
+| Make the owner's own laptop faster | [docs/laptop.md](docs/laptop.md) (suggest, change only after a yes; add what you learn) |
 | Change treehouse itself | The rest of this file. |
 
 ## Something in treehouse is broken: report it
@@ -115,8 +116,9 @@ Every treehouse box should feel fast even when everyone is busy, and what one bo
 - The agent account has no sudo; never ask for root. To deploy: push to main, `git pull` the checkout in
   `UPDATE_SOURCE` (see /etc/sharedbox/sharedbox.conf), then `box friends update` (or the owner's "Update
   treehouse" button). It installs that checkout's committed main; check `/var/lib/sharedbox/update.json`.
-  Every machine also installs the newest GitHub release by itself each night (~02:30, `sharedbox-update --auto`,
-  AUTO_UPDATE): only forward, unit tests must pass first (as nobody), and if the install or the after-check fails,
-  the version before is put back. So a release ships to every machine the next night; main alone ships nowhere.
-  Making a release: CONTRIBUTING.md.
+  Every machine also installs the newest stable GitHub release by itself each night (~02:30, `sharedbox-update
+  --auto`, AUTO_UPDATE): only forward, unit tests must pass first (as nobody), and if the install or the
+  after-check fails, the version before is put back. So a stable release ships to every machine the next night;
+  main alone ships nowhere. Nightly pre-releases of main are made automatically and reach only machines with
+  UPDATE_FOLLOW=nightly; stable releases are made by a person. Releases: CONTRIBUTING.md.
   Changes to the installer itself that need root beyond that still go through the owner.
