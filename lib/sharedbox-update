@@ -4,7 +4,8 @@
   sharedbox-update [BY]     the owner's "Update treehouse" button / `box friends update`: install UPDATE_BRANCH
   sharedbox-update --auto   nightly (sharedbox-autoupdate.timer): fetch UPDATE_SOURCE's origin and install the
                             newest release (a vX.Y.Z tag; UPDATE_FOLLOW=branch: origin/UPDATE_BRANCH instead) when
-                            it moved forward. AUTO_UPDATE=0 turns it off; it never runs in hackathon mode.
+                            it moved forward; UPDATE_FOLLOW=nightly: the newest release including nightly test
+                            releases (vX.Y.Z-nightly.YYYYMMDD.N). AUTO_UPDATE=0 turns it off; it never runs in hackathon mode.
 
 Every update is all or nothing:
   1. checked first: the new version is unpacked to a temporary folder, its scripts must parse and its unit tests
@@ -35,7 +36,8 @@ HEALTH_WAIT = 90        # seconds the dashboard gets to come back after an insta
 TEST_TIMEOUT = 900      # the unit suite takes ~1.5 min on a busy machine
 FETCH_TIMEOUT = 180
 RELEASES = "refs/treehouse-releases/"   # origin's release tags, fetched here so the owner's own tags are untouched
-RELEASE_RE = re.compile(r"^v\d+\.\d+\.\d+$")   # finished releases only: no v2.1.0-rc1, no install-counter
+RELEASE_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")   # stable releases: no v2.1.0-rc1, no install-counter
+NIGHTLY_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)-nightly\.(\d{8})\.(\d+)$")   # .github/release.py nightly
 
 
 class UpdateError(RuntimeError):
@@ -68,8 +70,21 @@ def is_checkout(src):
     return bool(src) and (os.path.isdir(os.path.join(src, ".git")) or os.path.isfile(os.path.join(src, ".git")))
 
 
-def follow_releases(cfg):
-    return (cfg.get("UPDATE_FOLLOW") or "releases").strip().lower() != "branch"
+def follow(cfg):
+    """What --auto installs: 'releases' (stable only, the default), 'nightly' (stable and nightly) or 'branch'."""
+    v = (cfg.get("UPDATE_FOLLOW") or "releases").strip().lower()
+    return v if v in ("branch", "nightly") else "releases"
+
+
+def version_key(tag, nightly=False):
+    """Sort key for a release tag (a stable X.Y.Z after every X.Y.Z-nightly), or None if it isn't one."""
+    m = RELEASE_RE.match(tag)
+    if m:
+        return tuple(map(int, m.groups())) + (1, 0, 0)
+    m = NIGHTLY_RE.match(tag) if nightly else None
+    if m:
+        return tuple(map(int, m.groups()[:3])) + (0,) + tuple(map(int, m.groups()[3:]))
+    return None
 
 
 def fetch_as_owner(src, branch):
@@ -88,20 +103,21 @@ def fetch_as_owner(src, branch):
         raise UpdateError("couldn't get the newest treehouse: " + (r.stderr or "").strip()[-200:])
 
 
-def newest_release(src):
-    """(tag, commit) of the newest finished release fetched from origin, or ('', '')."""
-    out = git(src, "for-each-ref", "--sort=-version:refname", "--format=%(refname:lstrip=2)", RELEASES, check=False)
-    for tag in out.splitlines():
-        if RELEASE_RE.match(tag):
-            return tag, git(src, "rev-parse", "--verify", f"{RELEASES}{tag}^{{commit}}")
-    return "", ""
+def newest_release(src, nightly=False):
+    """(tag, commit) of the newest stable release fetched from origin (NIGHTLY: or nightly), or ('', '')."""
+    out = git(src, "for-each-ref", "--format=%(refname:lstrip=2)", RELEASES, check=False)
+    tags = [t for t in out.splitlines() if version_key(t, nightly)]
+    if not tags:
+        return "", ""
+    tag = max(tags, key=lambda t: version_key(t, nightly))
+    return tag, git(src, "rev-parse", "--verify", f"{RELEASES}{tag}^{{commit}}")
 
 
 def release_at(src, commit):
-    """The release tag that points at COMMIT, or ''."""
-    out = git(src, "for-each-ref", "--sort=-version:refname", "--points-at", commit,
-              "--format=%(refname:lstrip=2)", RELEASES, check=False)
-    return next((t for t in out.splitlines() if RELEASE_RE.match(t)), "")
+    """The release tag that points at COMMIT (a stable one before a nightly), or ''."""
+    out = git(src, "for-each-ref", "--points-at", commit, "--format=%(refname:lstrip=2)", RELEASES, check=False)
+    tags = [t for t in out.splitlines() if version_key(t, nightly=True)]
+    return max(tags, key=lambda t: version_key(t, nightly=True)) if tags else ""
 
 
 def unpack(src, commit, into):
@@ -263,8 +279,8 @@ def main():
             raise UpdateError("UPDATE_SOURCE isn't a git checkout")
         if auto:
             fetch_as_owner(src, branch)
-        if auto and follow_releases(cfg):
-            ref, target = newest_release(src)
+        if auto and follow(cfg) != "branch":
+            ref, target = newest_release(src, nightly=follow(cfg) == "nightly")
             if not target:
                 status(checked=int(time.time()))
                 print("no treehouse release to install yet")
