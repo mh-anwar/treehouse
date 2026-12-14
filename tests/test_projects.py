@@ -88,7 +88,7 @@ class Boxes(unittest.TestCase):
     def sync(self, force=True):
         # box A lists with the real cloneable() check: give the repo a GitHub-looking URL in the list, and let the
         # fake box clone from the local bare repo it really points at
-        return p.sync(self.a, {"minastirith": "minastirith"}, self.remote_local, git, now=NOW, force=force)
+        return p.sync(self.a, {"oakbox": "oakbox"}, self.remote_local, git, now=NOW, force=force)
 
     def remote_local(self, dest, req):
         for x in req["projects"]:
@@ -151,8 +151,8 @@ class Boxes(unittest.TestCase):
         self.assertTrue(p.set_choice(self.a, "app", True, repos=p.list_repos(self.a, git))[0])
 
     def state(self, name="app"):
-        s = p.summary(self.a, ["minastirith"], git)
-        return next(r for r in s["projects"] if r["name"] == name)["boxes"]["minastirith"]
+        s = p.summary(self.a, ["oakbox"], git)
+        return next(r for r in s["projects"] if r["name"] == name)["boxes"]["oakbox"]
 
     def test_nothing_chosen_does_nothing(self):
         out = self.sync()
@@ -170,7 +170,7 @@ class Boxes(unittest.TestCase):
         self.assertEqual(self.t3, [(copy, "app")])
         st = self.state()
         self.assertEqual((st["state"], st["t3"]), ("cloned", True))
-        self.assertEqual(p.summary(self.a, ["minastirith"], git)["boxes"]["minastirith"]["last_sync"], NOW)
+        self.assertEqual(p.summary(self.a, ["oakbox"], git)["boxes"]["oakbox"]["last_sync"], NOW)
 
     def test_later_syncs_fast_forward_a_clean_copy_and_add_to_t3_only_once(self):
         self.choose()
@@ -253,26 +253,26 @@ class Boxes(unittest.TestCase):
         self.assertFalse(out["ran"])
         self.assertEqual(self.calls, [])
         self.assertTrue(os.path.isdir(os.path.join(self.b, "app", ".git")))
-        self.assertFalse(next(r for r in p.summary(self.a, ["minastirith"], git)["projects"])["everywhere"])
+        self.assertFalse(next(r for r in p.summary(self.a, ["oakbox"], git)["projects"])["everywhere"])
 
     def test_sync_runs_when_due_or_right_after_the_choice_changed(self):
         self.choose()
         self.sync(force=False)
         self.assertEqual(len(self.calls), 1)
         os.utime(p.choice_path(self.a), (NOW - 100, NOW - 100))  # choice older than the last sync
-        p.sync(self.a, {"minastirith": "m"}, self.remote_local, git, now=NOW + 60)
+        p.sync(self.a, {"oakbox": "m"}, self.remote_local, git, now=NOW + 60)
         self.assertEqual(len(self.calls), 1)  # not due yet
-        p.sync(self.a, {"minastirith": "m"}, self.remote_local, git, now=NOW + p.SYNC_EVERY)
+        p.sync(self.a, {"oakbox": "m"}, self.remote_local, git, now=NOW + p.SYNC_EVERY)
         self.assertEqual(len(self.calls), 2)
 
     def test_an_unreachable_box_is_reported_and_keeps_its_last_results(self):
         self.choose()
         self.sync()
-        p.sync(self.a, {"minastirith": "m"}, lambda d, r: {"ok": False, "error": "Can't log in to that box"}, git,
+        p.sync(self.a, {"oakbox": "m"}, lambda d, r: {"ok": False, "error": "Can't log in to that box"}, git,
                now=NOW + 1, force=True)
-        s = p.summary(self.a, ["minastirith"], git)
-        self.assertEqual(s["boxes"]["minastirith"]["error"], "Can't log in to that box")
-        self.assertEqual(s["projects"][0]["boxes"]["minastirith"]["state"], "cloned")
+        s = p.summary(self.a, ["oakbox"], git)
+        self.assertEqual(s["boxes"]["oakbox"]["error"], "Can't log in to that box")
+        self.assertEqual(s["projects"][0]["boxes"]["oakbox"]["state"], "cloned")
 
     def test_a_failed_clone_is_an_error_and_leaves_nothing_behind(self):
         res = p.apply_all(self.b, {"projects": [{"name": "app", "url": os.path.join(self.hub, "nope.git")}]}, git,
@@ -296,7 +296,7 @@ class Boxes(unittest.TestCase):
 
     def test_t3_failure_is_reported_and_retried_next_time(self):
         self.choose()
-        p.sync(self.a, {"minastirith": "m"},
+        p.sync(self.a, {"oakbox": "m"},
                lambda d, r: p.apply_all(self.b, dict(r, projects=[dict(x, url=self.origin) for x in r["projects"]]),
                                         git, lambda path, n: (False, "T3 isn't installed on this box."), allow=ANY),
                git, now=NOW, force=True)

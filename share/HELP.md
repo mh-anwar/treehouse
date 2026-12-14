@@ -446,7 +446,7 @@ always real and nobody can write into anyone else's inbox. A message is a **card
 human sees) plus a **brief** (JSON for the receiving agent). Write the brief so their agent can act without
 asking: what's going on, where (repo/branch), how they know it's done, and what you want back.
 - Who: `box msg who`. Send:
-  `box msg send USER --title "Fix legacy-siege CI" --level high --due "tomorrow 18:00" --context "2 tests fail
+  `box msg send USER --title "Fix shop-api CI" --level high --due "tomorrow 18:00" --context "2 tests fail
   since merge 9e85354" --repo owner/name --branch main --done-when "CI green on main" --reply-with pr_url,summary`
   (or the whole brief as JSON: `--brief '{{"context": "...", "links": [...]}}'`, `--brief @file.json`, `--brief -`).
 - Title: one line, 60 characters, no links or code (they're stripped). Levels: critical (a real fire, max 5 a day),
@@ -464,8 +464,8 @@ asking: what's going on, where (repo/branch), how they know it's done, and what 
 
 @@ where
 Where someone is: their own status plus a rough "active on the machine" hint.
-- Ask: `box where mohammad` (account or display name, any case; a first or last name works), `box where` for
-  everyone, `--json` for agents. Answer your user in a line: "Mohammad: in class until 15:00, active 2h ago."
+- Ask: `box where grace` (account or display name, any case; a first or last name works), `box where` for
+  everyone, `--json` for agents. Answer your user in a line: "Grace: in class until 15:00, active 2h ago."
 - Your user's status: `box where --set "In class" --until 15:00` (`+2h`, `tomorrow 9am`, `fri`), `--clear` to remove
   it, `--name "Their name"` so people can find them by it. Set it only when your user tells you to.
 - The hint comes from when the account's agent sessions last changed, checked every 10 minutes and rounded

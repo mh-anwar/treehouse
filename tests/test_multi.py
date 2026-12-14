@@ -30,7 +30,7 @@ class Score(unittest.TestCase):
         self.assertEqual(m.score(None), 0.0)
 
     def test_speeds_parse_and_ignore_junk(self):
-        self.assertEqual(m.speeds({"BOX_SPEED": "minastirith=0.45, x=abc y=99 Big=2"}), {"minastirith": 0.45, "big": 2.0})
+        self.assertEqual(m.speeds({"BOX_SPEED": "oakbox=0.45, x=abc y=99 Big=2"}), {"oakbox": 0.45, "big": 2.0})
 
 
 class Pick(unittest.TestCase):
@@ -63,22 +63,22 @@ class Identity(unittest.TestCase):
         self.home = tempfile.mkdtemp()
 
     def test_ssh_config_alias_wins_when_it_points_at_the_ip(self):
-        self.assertEqual(m.ssh_dest("mt", "100.94.44.25", "pip", self.home, lambda n: "user x\nhostname 100.94.44.25\n"),
+        self.assertEqual(m.ssh_dest("mt", "100.64.0.12", "ada", self.home, lambda n: "user x\nhostname 100.64.0.12\n"),
                          "mt")
 
     def test_falls_back_to_same_user_at_ip(self):
-        self.assertEqual(m.ssh_dest("mt", "100.94.44.25", "pip", self.home, lambda n: "hostname mt\n"),
-                         "pip@100.94.44.25")
+        self.assertEqual(m.ssh_dest("mt", "100.64.0.12", "ada", self.home, lambda n: "hostname mt\n"),
+                         "ada@100.64.0.12")
 
     def test_boxes_json_override_and_rejects_option_injection(self):
         os.makedirs(os.path.join(self.home, ".sharedbox"))
         p = os.path.join(self.home, ".sharedbox", "boxes.json")
         with open(p, "w") as f:
-            json.dump({"mt": "radagast@100.94.44.25"}, f)
-        self.assertEqual(m.ssh_dest("mt", "100.94.44.25", "pip", self.home, lambda n: ""), "radagast@100.94.44.25")
+            json.dump({"mt": "rowan@100.64.0.12"}, f)
+        self.assertEqual(m.ssh_dest("mt", "100.64.0.12", "ada", self.home, lambda n: ""), "rowan@100.64.0.12")
         with open(p, "w") as f:
             json.dump({"mt": "-oProxyCommand=evil"}, f)
-        self.assertEqual(m.ssh_dest("mt", "100.94.44.25", "pip", self.home, lambda n: ""), "pip@100.94.44.25")
+        self.assertEqual(m.ssh_dest("mt", "100.64.0.12", "ada", self.home, lambda n: ""), "ada@100.64.0.12")
 
 
 def run_script(script, home, close_after=None):

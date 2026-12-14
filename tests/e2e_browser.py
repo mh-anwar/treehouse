@@ -103,7 +103,7 @@ with open(os.path.join(TMP, "sharedbox.conf"), "w") as f:
             f"OWNER_T3_USER={ME}\nADMIN_USERS={ME}\nSHARED_PUBLIC_LINKS=yes\nBRAND=treehouse\n"
             "UPDATE_SOURCE=https://github.com/example/treehouse\n"
             "SSH_HOST=treehouse-ssh.test.io\nCF_SSH_APP_ID=sshapp12345\n"
-            f"BOXES=treebox={TS_IP} minastirith=100.64.0.6 krishbox=100.64.0.7\n")
+            f"BOXES=treebox={TS_IP} oakbox=100.64.0.6 elmbox=100.64.0.7\n")
 sock_dir = tempfile.mkdtemp(prefix="sbw-", dir="/tmp" if len(TMP) > 60 else None)  # AF_UNIX path limit
 os.environ.update(SHAREDBOX_CONF=os.path.join(TMP, "sharedbox.conf"), SHAREDBOX_LIB=os.path.join(WT, "lib"),
                   SHAREDBOX_STATE=STATE, SHAREDBOX_WEB_SOCK=os.path.join(sock_dir, "gate.sock"),
@@ -216,10 +216,10 @@ class FakeVerifier:
 g.VERIFIER = FakeVerifier()
 
 ACCOUNTS = {  # what `box _portal status` would say for each account
-    "alice": {"boxes": {"minastirith": {"ssh": True, "logins": {"claude": True, "gh": True, "t3connect": False,
+    "alice": {"boxes": {"oakbox": {"ssh": True, "logins": {"claude": True, "gh": True, "t3connect": False,
                                                                  "codex": False, "antigravity": False},
                                         "accounts": {"claude": "alice.work@example.com"}, "claude_own": True},
-                        "krishbox": {"ssh": False, "logins": {}}},
+                        "elmbox": {"ssh": False, "logins": {}}},
               "accounts": {"claude": "alice@example.com", "antigravity": "alice@gmail.example"},
               "logins": {"claude": True, "codex": False, "gh": False, "t3connect": False, "antigravity": True},
               "servers": [{"name": "blog", "state": "running", "port": str(PORT_OF["alice"] + 3),
@@ -232,38 +232,38 @@ ACCOUNTS = {  # what `box _portal status` would say for each account
             "servers": [], "ssh": False},
     "carol": {"logins": {"claude": False, "codex": False, "gh": False, "t3connect": False}, "servers": [], "ssh": False},
     "dave": {"logins": {"claude": False, "codex": True, "gh": True, "t3connect": False}, "servers": [], "ssh": False,
-             "boxes": {"minastirith": {"ssh": True, "logins": {"codex": False}}},  # ChatGPT here, not there yet
+             "boxes": {"oakbox": {"ssh": True, "logins": {"codex": False}}},  # ChatGPT here, not there yet
              "t3_asleep": True},  # his T3 went to sleep (no client, no work): the start card says it wakes on open
     "erin": {"logins": {"claude": True, "codex": False, "gh": False, "t3connect": False}, "servers": [], "ssh": False,
              "no_t3": True},  # T3 Code isn't installed for her: the start card says so
     ME: {"logins": {"claude": True, "codex": False, "gh": True, "t3connect": False, "antigravity": False},
          "accounts": {"claude": "owner@x.io", "gh": "owner-gh"},
-         "boxes": {"minastirith": {"ssh": True, "logins": {"claude": True, "codex": True, "antigravity": False},
+         "boxes": {"oakbox": {"ssh": True, "logins": {"claude": True, "codex": True, "antigravity": False},
                                    "accounts": {"claude": "owner@x.io", "codex": "owner.chatgpt@x.io"}},
-                   "krishbox": {"ssh": True, "logins": {"claude": False, "codex": False, "antigravity": False}}},
+                   "elmbox": {"ssh": True, "logins": {"claude": False, "codex": False, "antigravity": False}}},
          "servers": [{"name": "site", "state": "running", "port": "8080", "about": "The owner's portfolio site",
                       "importance": "safe-to-stop", "hackathon": "pause", "by": ME, "agent": "Codex"}], "ssh": True},
 }
 PROJECTS = {  # what `box _portal status` says under "projects" (lib/sbprojects.py summary), per account
     "alice": {"ok": True, "every": 1800, "last_sync": NOW - 300, "missing": [],
-              "boxes": {"minastirith": {"last_sync": NOW - 300, "error": ""},
-                        "krishbox": {"last_sync": NOW - 300, "error": "Not connected yet. Your boxes connect to each other by themselves within a few minutes; if this stays for a day, the owner can fix it."}},
+              "boxes": {"oakbox": {"last_sync": NOW - 300, "error": ""},
+                        "elmbox": {"last_sync": NOW - 300, "error": "Not connected yet. Your boxes connect to each other by themselves within a few minutes; if this stays for a day, the owner can fix it."}},
               "projects": [
                   {"name": "blog", "url": "https://github.com/alice/blog.git", "available": True, "why": "",
-                   "everywhere": True, "boxes": {"minastirith": {"state": "current", "note": "", "t3": True},
-                                                 "krishbox": {"state": "waiting", "note": ""}}},
+                   "everywhere": True, "boxes": {"oakbox": {"state": "current", "note": "", "t3": True},
+                                                 "elmbox": {"state": "waiting", "note": ""}}},
                   {"name": "game-jam-2026-final-version", "url": "git@github.com:alice/game-jam.git", "available": True,
                    "why": "", "everywhere": True,
-                   "boxes": {"minastirith": {"state": "skipped", "note": "Has uncommitted changes there; not updated.",
-                                             "t3": True}, "krishbox": {"state": "waiting", "note": ""}}},
+                   "boxes": {"oakbox": {"state": "skipped", "note": "Has uncommitted changes there; not updated.",
+                                             "t3": True}, "elmbox": {"state": "waiting", "note": ""}}},
                   {"name": "notes", "url": "https://github.com/alice/notes", "available": True, "why": "",
                    "everywhere": False, "boxes": {}},
                   {"name": "scratch", "url": "", "available": False, "why": "No remote yet. Push it to GitHub first.",
                    "everywhere": False, "boxes": {}}]},
     ME: {"ok": True, "every": 1800, "last_sync": None, "missing": [],
-         "boxes": {"minastirith": {"last_sync": None, "error": ""}},
+         "boxes": {"oakbox": {"last_sync": None, "error": ""}},
          "projects": [{"name": "treehouse", "url": "https://github.com/owner/treehouse.git", "available": True, "why": "",
-                       "everywhere": True, "boxes": {"minastirith": {"state": "waiting", "note": ""}}}]},
+                       "everywhere": True, "boxes": {"oakbox": {"state": "waiting", "note": ""}}}]},
 }
 G = 1 << 30
 M = 1 << 20
@@ -278,7 +278,7 @@ RUNNING = {  # what `box _portal status` says under "running" (lib/sbrunning.py)
          "about": "Alice's blog about the hackathon, read by the whole class"},
         {"key": "u:sb-t3.service", "kind": "t3", "name": "T3", "detail": "node", "mem": 180 * M,
          "age": 86400, "pids": 4, "stop": "t3", "cpu_usec": 1000},
-        {"key": "c:3e184558f4de", "kind": "database", "name": "legacy-siege-mongo-with-a-really-long-container-name",
+        {"key": "c:3e184558f4de", "kind": "database", "name": "shop-api-mongo-with-a-really-long-container-name",
          "detail": "mongodb-atlas-local:8.0", "mem": 120 * M, "age": 600, "pids": 30, "stop": "containers",
          "cpu_usec": 600 * 300_000},
         {"key": "u:tmux-spawn-1.scope", "kind": "terminal", "name": "tmux terminal", "detail": "tmux, bash",
@@ -287,7 +287,7 @@ RUNNING = {  # what `box _portal status` says under "running" (lib/sbrunning.py)
          "mem": 260 * M, "age": None, "pids": 9, "stop": None, "cpu_usec": 0},
     ],
 }
-RUNNING[ME] = [dict(x, name=x["name"].replace("shop-db", "uoft-index")) for x in RUNNING["alice"]] + [
+RUNNING[ME] = [dict(x, name=x["name"].replace("shop-db", "notes-index")) for x in RUNNING["alice"]] + [
     {"key": f"u:sb-s{i}.service", "kind": "server", "name": f"small-server-{i}", "detail": "python3", "mem": (9 - i) * M,
      "age": 3600 * i, "pids": 1, "stop": "server", "cpu_usec": 0, "exec": f"/usr/bin/python3 -m http.server 90{i}"}
     for i in range(1, 6)]
@@ -644,8 +644,8 @@ def _fake_root(req):
         PAIR_TOKENS.add(tok)
         return {"ok": True, "ts_login": "", "expires": "2026-11-28 10:00 UTC", "machines": [
             {"box": "treebox", "pair_url": f"http://{TS_IP}:{port}/pair#token={tok}", "apps": []},
-            {"box": "minastirith", "pair_url": f"http://100.64.0.6:{port}/pair#token={tok[::-1]}", "apps": []},
-            {"box": "krishbox", "error": "krishbox is offline or not reachable from this machine"}]}
+            {"box": "oakbox", "pair_url": f"http://100.64.0.6:{port}/pair#token={tok[::-1]}", "apps": []},
+            {"box": "elmbox", "error": "elmbox is offline or not reachable from this machine"}]}
     if action == "add-key":
         k, err = sb.validate_pubkey(req.get("sshkey", ""))
         return {"ok": False, "error": err} if err else {"ok": True, "key_added": True}
@@ -745,13 +745,13 @@ class PeerBox(BaseHTTPRequestHandler):  # another treehouse box answering /api/b
         pass
 
     def do_GET(self):
-        data = json.dumps({"v": 1, "name": "minastirith", "version": "abc1234", "ncpu": 8, "load1": 1.25,
+        data = json.dumps({"v": 1, "name": "oakbox", "version": "abc1234", "ncpu": 8, "load1": 1.25,
                            "level": "calm", "mem": 42.0, "disk_free": 81.0, "dashboard": "http://100.64.0.6:8090/",
                            "t3": "", "cpu": 23.0, "mem_used_b": 13 * 2**30, "mem_total_b": 31 * 2**30,
                            "disk_free_b": 370 * 2**30, "disk_total_b": 456 * 2**30, "people": ["alice", "dave"],
                            "t3_target": "0.1.13", "t3_accounts": {"alice": {"v": "0.1.12", "s": "running"},
                                                                  "dave": {"v": "0.1.13", "s": "asleep"},
-                                                                 "radagast": {"v": "0.1.9", "s": "legacy"}}}).encode()
+                                                                 "rowan": {"v": "0.1.9", "s": "legacy"}}}).encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
@@ -1385,9 +1385,9 @@ def start_cards(browser):
     # several machines (BOXES): one prompt for all of them by default, one link per machine, the dead one explained
     prompt = page.locator("#app-prompt").input_value() if page.locator("#app-prompt").count() else ""
     port = PORT_OF["alice"]
-    for must in ("each of my treehouse machines (treebox, minastirith, krishbox)",
-                 f"- treebox: http://{TS_IP}:{port}\n", f"- minastirith: http://100.64.0.6:{port}\n",
-                 "krishbox: no pairing link (krishbox is offline or not reachable from this machine)",
+    for must in ("each of my treehouse machines (treebox, oakbox, elmbox)",
+                 f"- treebox: http://{TS_IP}:{port}\n", f"- oakbox: http://100.64.0.6:{port}\n",
+                 "elmbox: no pairing link (elmbox is offline or not reachable from this machine)",
                  "report one line per machine", f"{PUBLIC}/_box/me"):
         if must not in prompt:
             fail("alice", "setup prompt for all machines", f"missing {must!r}")
@@ -1482,9 +1482,9 @@ def boxes_card(browser):
         else:
             this, peer, gone = texts
             for row, musts in ((this, ["treebox", "Online", "(this machine)"]),
-                               (peer, ["minastirith", "Online", "23% busy", "13 GB", "of 31 GB", "86 GB", "1.2",
+                               (peer, ["oakbox", "Online", "23% busy", "13 GB", "of 31 GB", "86 GB", "1.2",
                                        "8 cores", "Alice", "dave", "abc1234", "Open its dashboard"]),
-                               (gone, ["krishbox", "Offline", "doesn't answer"])):
+                               (gone, ["elmbox", "Offline", "doesn't answer"])):
                 for m in musts:
                     if m not in row:
                         fail("owner", where, f"card lacks {m!r}: {row!r}")
@@ -1500,23 +1500,23 @@ def boxes_card(browser):
             s.page.screenshot(path=os.path.join(SHOTS, f"alice-machines-{width}-light.png"), full_page=True)
         inspect(s, where)
         body = s.page.locator("#machines").inner_text() if s.page.locator("#machines").count() else ""
-        for m in ("treebox", "minastirith", "krishbox", "Memory", "Using it now"):
+        for m in ("treebox", "oakbox", "elmbox", "Memory", "Using it now"):
             if m not in body:
                 fail("alice", where, f"lacks {m!r}")
         if s.page.locator("#machines a[href*='3773']").count() or "treehouse version" in body:
             fail("alice", where, "a friend sees the owner's links or versions")
-        # her per-machine AI accounts: a different Claude account on minastirith, and Sign in there
+        # her per-machine AI accounts: a different Claude account on oakbox, and Sign in there
         s.page.goto(url("/_box/me?tab=account"))
         acct = s.page.locator("#accounts").inner_text() if s.page.locator("#accounts").count() else ""
         for m in ("alice@example.com", "alice.work@example.com", "This machine's own account", "Not connected yet"):
             if m not in acct:
                 fail("alice", where, f"AI accounts table lacks {m!r}")
         if width == 1280:
-            row = s.page.locator("#accounts tr", has_text="minastirith")
+            row = s.page.locator("#accounts tr", has_text="oakbox")
             press(s.page, row.locator("button", has_text="Sign in").last)
             out = s.page.locator("#accounts [data-out]").inner_text()
-            if "Sign in to" not in out or "minastirith" not in out or not stayed(s.page):
-                fail("alice", where, f"Sign in on minastirith didn't show its steps in place: {out!r}")
+            if "Sign in to" not in out or "oakbox" not in out or not stayed(s.page):
+                fail("alice", where, f"Sign in on oakbox didn't show its steps in place: {out!r}")
         s.drain(where)
         s.close()
 
@@ -1570,7 +1570,7 @@ def running_card(browser):
     where = "owner running tab"
     inspect(s, where)
     t = s.page.locator(".runall").inner_text() if s.page.locator(".runall").count() else ""
-    for must in ("alice", "bob", "uoft-index", "Nothing running", "People's programs use", "Protected from automatic stops",
+    for must in ("alice", "bob", "notes-index", "Nothing running", "People's programs use", "Protected from automatic stops",
                  "No description yet. Started with"):
         if must not in t:
             fail("owner", where, f"tab lacks {must!r}")
@@ -1584,7 +1584,7 @@ def running_card(browser):
         return panel.inner_text(), panel.locator("button")
     # someone else's database: the panel names whose it is, the result shows in the card, no jump
     s.page.evaluate("window.scrollTo(0, 400)")
-    row = s.page.locator(".runall li", has_text="shop-db")  # alice's (the owner's copy is called uoft-index)
+    row = s.page.locator(".runall li", has_text="shop-db")  # alice's (the owner's copy is called notes-index)
     said, go = stop_says(row)
     if "This is alice's" not in said:
         fail("owner", where, f"Stop on alice's database didn't say whose it is: {said!r}")
@@ -1609,7 +1609,7 @@ def running_card(browser):
     s.drain(where)
     # the Machines tab and the per-machine AI accounts
     for tab, musts in (("machines", ("Machines", "Online", "CPU", "Memory", "Disk", "Load", "Using it now")),
-                       ("account", ("AI accounts on each machine", "minastirith", "krishbox",
+                       ("account", ("AI accounts on each machine", "oakbox", "elmbox",
                                     "owner.chatgpt@x.io", "Sign in"))):
         s.page.goto(url(f"/_box/me?tab={tab}"))
         inspect(s, f"owner {tab} tab")

@@ -80,9 +80,9 @@ class RequestLoop(unittest.TestCase):
             json.dump(data, f)
 
     def put(self, state, pkg="webkit2gtk-driver"):
-        rid = f"pippin-{int(time.time())}-1"
+        rid = f"ada-{int(time.time())}-1"
         adm.req_update(lambda db: db["requests"].__setitem__(rid, dict(
-            id=rid, user="pippin", kind="install", packages=[pkg], ts=int(time.time()),
+            id=rid, user="ada", kind="install", packages=[pkg], ts=int(time.time()),
             state=state)))
         return rid
 
@@ -141,12 +141,12 @@ class RequestLoop(unittest.TestCase):
 
     # ---- REQUEST_OPEN_USERS: a hackathon opens requests for some users, never past REQUEST_NEVER
 
-    def opened(self, pkg="postgresql", sim=(True, ["postgresql"], ""), user="pippin", until=""):
+    def opened(self, pkg="postgresql", sim=(True, ["postgresql"], ""), user="ada", until=""):
         self.distro = FakeDistro(sim)
         self.installs = []
         adm.req_install = lambda names: self.installs.append(names) or (True, "")
         rid = self.put("new", pkg)
-        self.run_worker(REQUEST_DENY="postgresql sudo", REQUEST_MAX_DEPS="1", REQUEST_OPEN_USERS="krish " + user,
+        self.run_worker(REQUEST_DENY="postgresql sudo", REQUEST_MAX_DEPS="1", REQUEST_OPEN_USERS="kai " + user,
                         REQUEST_OPEN_UNTIL=until)
         return adm.req_db()["requests"][rid]
 
@@ -232,14 +232,14 @@ class QuietInstall(unittest.TestCase):
 
 class Hackathon(unittest.TestCase):
     def cfg(self, until, **kw):
-        c = dict(adm.sb.DEFAULTS, ADMIN_USERS="pippin", HACKATHON_UNTIL=until, **kw)
+        c = dict(adm.sb.DEFAULTS, ADMIN_USERS="ada", HACKATHON_UNTIL=until, **kw)
         return adm.sb.apply_hackathon(c)
 
     def test_on_overlays_and_opens_requests(self):
-        c = self.cfg("2999-01-01 00:00", HACKATHON_USERS="krish")
+        c = self.cfg("2999-01-01 00:00", HACKATHON_USERS="kai")
         self.assertEqual(c["HACKATHON"], "1")
-        self.assertEqual(c["REQUEST_OPEN_USERS"].split(), ["pippin", "krish"])
-        self.assertTrue(adm.open_for(c, "krish"))
+        self.assertEqual(c["REQUEST_OPEN_USERS"].split(), ["ada", "kai"])
+        self.assertTrue(adm.open_for(c, "kai"))
         self.assertFalse(adm.open_for(c, "dave"))
 
     def test_past_or_bad_time_is_off(self):

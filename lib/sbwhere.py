@@ -1,9 +1,9 @@
 """Presence (`box where`): where is someone, in their own words, plus a coarse "active on the machine" hint.
 
   box where                         everyone
-  box where mohammad                one person, by account or display name
+  box where grace                one person, by account or display name
   box where --set "In class" --until 15:00     your status (--clear to remove it)
-  box where --name "Mohammad"       the name people (and their agents) ask for
+  box where --name "Grace"       the name people (and their agents) ask for
   box where --private / --public    hide or show the automatic activity hint
 
 STATE_DIR/presence.json (root-owned, 0644, readable by every account):
@@ -275,7 +275,7 @@ def add_parsers(s, sb, cfg, user, request):
     x.add_argument("--set", metavar="TEXT", help="your status, a few words (\"In class\", \"Asleep\")")
     x.add_argument("--until", metavar="WHEN", help="when it ends: 15:00, +2h, tomorrow 9am, fri")
     x.add_argument("--clear", action="store_true", help="remove your status")
-    x.add_argument("--name", help="your display name, what people ask for (\"Mohammad\")")
+    x.add_argument("--name", help="your display name, what people ask for (\"Grace\")")
     g = x.add_mutually_exclusive_group()
     g.add_argument("--private", action="store_true", help="hide whether you're active on the machine")
     g.add_argument("--public", action="store_true", help="show it again")

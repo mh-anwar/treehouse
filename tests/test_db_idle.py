@@ -48,26 +48,26 @@ class Decide(unittest.TestCase):
 
 class Keys(unittest.TestCase):
     def test_project_folder_and_name_tie_transcripts_to_a_stack(self):
-        keys = d.stack_keys("uoft-index", [member("supabase_db_uoft-index",
-                                                  labels={"com.supabase.cli.workdir": "/home/a/services/uoft_db"})])
-        self.assertIn("-home-a-services-uoft-db", keys)
-        self.assertIn("uoft-db", keys)
-        self.assertIn("uoft-index", keys)
-        keys = d.stack_keys("legacy-siege-mongo", [member("legacy-siege-mongo")])
-        self.assertIn("legacy-siege", keys)
+        keys = d.stack_keys("notes-index", [member("supabase_db_notes-index",
+                                                  labels={"com.supabase.cli.workdir": "/home/a/services/notes_db"})])
+        self.assertIn("-home-a-services-notes-db", keys)
+        self.assertIn("notes-db", keys)
+        self.assertIn("notes-index", keys)
+        keys = d.stack_keys("shop-api-mongo", [member("shop-api-mongo")])
+        self.assertIn("shop-api", keys)
         self.assertNotIn("db", d.stack_keys("db", [member("db")]))  # too short to match anything safely
 
     def test_last_agent_write_only_counts_matching_projects(self):
         home = tempfile.mkdtemp()
         base = os.path.join(home, ".claude", "projects")
-        for name, age in (("-home-a-legacy-siege-x", 3 * H), ("-home-a-other", 60)):
+        for name, age in (("-home-a-shop-api-x", 3 * H), ("-home-a-other", 60)):
             os.makedirs(os.path.join(base, name))
             f = os.path.join(base, name, "s.jsonl")
             open(f, "w").close()
             t = time.time() - age
             os.utime(f, (t, t))
         now = time.time()
-        got = d.last_agent_write(home, {"legacy-siege"}, now - 2 * H)
+        got = d.last_agent_write(home, {"shop-api"}, now - 2 * H)
         self.assertAlmostEqual(got, now - 3 * H, delta=5)        # the busy "other" project doesn't count
         self.assertEqual(d.last_agent_write(home, {"nothing-here"}, now - 2 * H), 0.0)
 

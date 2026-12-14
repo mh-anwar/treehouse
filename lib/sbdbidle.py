@@ -8,7 +8,7 @@ when, for DB_IDLE_STOP_HOURS in a row:
     containers talking to each other, healthchecks and loopback don't count), checked every tick (10 min), and
   - no agent of that account worked on the database's project (Claude Code transcripts, the T3 app's included, are
     kept per project folder: the stack's folder from its compose/Supabase label, else its name, e.g.
-    legacy-siege-mongo -> folders with "legacy-siege"), and
+    shop-api-mongo -> folders with "shop-api"), and
   - no agent of that account is mid-turn in that project right now, and the machine isn't in hackathon mode.
 Other projects' agents don't count: an account with agents busy all day elsewhere still gets its idle databases
 stopped.

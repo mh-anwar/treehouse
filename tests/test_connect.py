@@ -97,15 +97,15 @@ def base_routes(ingress=None, dns=(), apps=()):
 
 class SSHHostname(unittest.TestCase):
     def test_default_stays_under_the_free_certificate(self):
-        self.assertEqual(cf.ssh_hostname({}, "treehouse.anwar.app", "anwar.app"), "treehouse-ssh.anwar.app")
+        self.assertEqual(cf.ssh_hostname({}, "treehouse.example.net", "example.net"), "treehouse-ssh.example.net")
         self.assertEqual(cf.ssh_hostname({}, "example.com", "example.com"), "ssh.example.com")
 
     def test_config_wins_and_off(self):
-        self.assertEqual(cf.ssh_hostname({"SSH_HOST": "SSH.Treehouse.anwar.app"}, "treehouse.anwar.app", "anwar.app"),
-                         "ssh.treehouse.anwar.app")
-        self.assertEqual(cf.ssh_hostname({"SSH_HOST": "off"}, "treehouse.anwar.app", "anwar.app"), "")
+        self.assertEqual(cf.ssh_hostname({"SSH_HOST": "SSH.Treehouse.example.net"}, "treehouse.example.net", "example.net"),
+                         "ssh.treehouse.example.net")
+        self.assertEqual(cf.ssh_hostname({"SSH_HOST": "off"}, "treehouse.example.net", "example.net"), "")
         with self.assertRaises(cf.CFError):
-            cf.ssh_hostname({"SSH_HOST": "not a host"}, "treehouse.anwar.app", "anwar.app")
+            cf.ssh_hostname({"SSH_HOST": "not a host"}, "treehouse.example.net", "example.net")
 
 
 class Ingress(unittest.TestCase):
@@ -831,7 +831,7 @@ class Boxes(unittest.TestCase):
 
 class AppLink(unittest.TestCase):
     def test_round_trip(self):
-        for pair in ("http://100.105.248.23:20100/pair#token=AbC-12_x", "http://100.64.0.5:31000/pair#token=a%2Bb&c=d"):
+        for pair in ("http://100.64.0.11:20100/pair#token=AbC-12_x", "http://100.64.0.5:31000/pair#token=a%2Bb&c=d"):
             link = sbconnect.t3_app_link(pair)
             u = urllib.parse.urlsplit(link)
             self.assertEqual((u.scheme, u.netloc), ("t3code", "pair"))
@@ -840,13 +840,13 @@ class AppLink(unittest.TestCase):
         self.assertEqual(sbconnect.t3_app_link(""), "")
 
     def test_prompt(self):
-        pair = "http://100.105.248.23:20100/pair#token=tok"
+        pair = "http://100.64.0.11:20100/pair#token=tok"
         p = sbconnect.app_prompt(pair, "https://treehouse.example.com/_box/me")
-        self.assertIn("t3code://pair?pairingUrl=http%3A%2F%2F100.105.248.23%3A20100", p)
+        self.assertIn("t3code://pair?pairingUrl=http%3A%2F%2F100.64.0.11%3A20100", p)
         # reachability = T3's own unauthenticated descriptor, past any HTTP proxy (a proxy's 403 isn't "reachable")
-        self.assertIn("curl -s --noproxy '*' --max-time 15 http://100.105.248.23:20100/.well-known/t3/environment", p)
+        self.assertIn("curl -s --noproxy '*' --max-time 15 http://100.64.0.11:20100/.well-known/t3/environment", p)
         self.assertIn("environmentId", p)
-        self.assertIn("Add the backend at http://100.105.248.23:20100? Click Confirm.", p)
+        self.assertIn("Add the backend at http://100.64.0.11:20100? Click Confirm.", p)
         self.assertIn("Settings, Environments, Add environment, pick Remote link, and paste this into Host: " + pair, p)
         self.assertIn("Start-Process", p)
         self.assertIn("If it still times out, stop and tell me", p)
@@ -858,8 +858,8 @@ class AppLink(unittest.TestCase):
         self.assertNotIn("paired with my T3 earlier", p)
 
     def test_prompt_invariants(self):
-        pair = "http://100.105.248.23:20100/pair#token=tok"
-        p = sbconnect.app_prompt(pair, "https://t.example.com/_box/me", "sietchtabr")
+        pair = "http://100.64.0.11:20100/pair#token=tok"
+        p = sbconnect.app_prompt(pair, "https://t.example.com/_box/me", "birchbox")
         # an app that already works: stop before touching anything
         self.assertLess(p.index("0. Already working?"), p.index("1. Look, read-only"))
         self.assertIn("If yes, stop: it's done, change nothing.", p)
@@ -878,18 +878,18 @@ class AppLink(unittest.TestCase):
         self.assertIn("reopen the same link (a refused link isn't used up)", p)
         # the owner is only asked to share when this account can't see the box, with the login that will be used
         self.assertIn("Only when this account can't see the machine and no share is waiting for me, add this for the "
-                      "owner: \"Please share sietchtabr with my Tailscale account <login>.\"", p)
+                      "owner: \"Please share birchbox with my Tailscale account <login>.\"", p)
         self.assertIn("--reset", p)  # forbidden, not suggested
         self.assertIn("never use --reset or --force-reauth", p)
         # every address is the IP (or a public site), never the box's name
         for url in re.findall(r"[a-z0-9]+://[^\s'\")]+", p):
-            self.assertNotIn("sietchtabr", urllib.parse.urlsplit(url).netloc, url)
+            self.assertNotIn("birchbox", urllib.parse.urlsplit(url).netloc, url)
         for cmd in re.findall(r"curl [^\n(]*|tailscale ping [^\n.]*|'t3code://[^']*'", p):
-            self.assertNotIn("sietchtabr", cmd)
+            self.assertNotIn("birchbox", cmd)
 
     def test_prompt_facts(self):
-        pair = "http://100.105.248.23:20100/pair#token=tok"
-        p = sbconnect.app_prompt(pair, "https://t.example.com/_box/me", "sietchtabr", ts_login="sam@github",
+        pair = "http://100.64.0.11:20100/pair#token=tok"
+        p = sbconnect.app_prompt(pair, "https://t.example.com/_box/me", "birchbox", ts_login="sam@github",
                                  ts_mode="reverse", apps=[dict(os="macOS", ip="100.68.1.2", version="0.1.9",
                                                                last="2026-11-12")], expires="2026-11-14 18:42 UTC")
         self.assertIn("NOT shared with the Tailscale account sam@github", p)
@@ -907,10 +907,10 @@ class AppLink(unittest.TestCase):
                            ("none", "That's normal if Tailscale isn't set up on any computer yet"),
                            ("", "may have shared the machine with the Tailscale account x@y (not confirmed)")):
             self.assertIn(text, sbconnect.app_prompt(pair, "d", ts_login="x@y", ts_mode=mode))
-        for q in (p, sbconnect.app_prompt(pair, "d", "sietchtabr")):
+        for q in (p, sbconnect.app_prompt(pair, "d", "birchbox")):
             self.assertIsNone(re.search(r"\{[^}]*\}", q))
             self.assertNotIn("invite", q)
-            self.assertIsNone(re.search(r"//sietchtabr|@sietchtabr", q))  # addresses use the IP
+            self.assertIsNone(re.search(r"//birchbox|@birchbox", q))  # addresses use the IP
             self.assertIsNone(re.search(r"\bsudo\b|\b(None|null|undefined|NaN)\b|Error:|Exception", q))
             self.assertTrue(q.isascii())
 
@@ -993,23 +993,23 @@ class YourBoxes(unittest.TestCase):
         return f"<button data-a='{action}' data-k='{key}'>{label}</button>"
 
     def test_table_names_the_account_on_each_machine(self):
-        st = {"box": "sietchtabr", "accounts": {"claude": "me@x.io"}, "boxes_checked": 1, "boxes": {
-            "minastirith": {"ssh": True, "logins": {"claude": True, "codex": False, "antigravity": True},
+        st = {"box": "birchbox", "accounts": {"claude": "me@x.io"}, "boxes_checked": 1, "boxes": {
+            "oakbox": {"ssh": True, "logins": {"claude": True, "codex": False, "antigravity": True},
                             "accounts": {"claude": "work@y.io", "antigravity": "g@z.io"}, "claude_own": True},
-            "krishbox": {"ssh": False, "logins": {}}}}
+            "elmbox": {"ssh": False, "logins": {}}}}
         logins = {"claude": {"ok": True}, "codex": {"ok": False}, "antigravity": {"ok": False}}
         self.addCleanup(setattr, self.web, "HOST", self.web.HOST)
-        self.web.HOST = "sietchtabr"  # this machine's name (no BOXES here): the first row, whatever status says
+        self.web.HOST = "birchbox"  # this machine's name (no BOXES here): the first row, whatever status says
         page = self.web.ai_accounts_section(st, logins, self.btn, "tok", "/_box")
         rows = {m.group(1): m.group(0) for m in re.finditer(r"<tr><th scope='row'>([a-z]+).*?</tr>", page, re.S)}
-        self.assertEqual(list(rows), ["sietchtabr", "krishbox", "minastirith"])  # this one first, then by name
-        self.assertIn("me@x.io", rows["sietchtabr"])
-        self.assertIn("work@y.io", rows["minastirith"])  # a different Claude account on that machine
-        self.assertIn("This machine's own account", rows["minastirith"])
-        self.assertIn("data-a='login' data-k='codex'", rows["sietchtabr"])       # sign in here
-        self.assertIn("data-a='peer-login' data-k='codex'", rows["minastirith"])  # sign in there
-        self.assertIn("data-a='peer-logout' data-k='claude'", rows["minastirith"])
-        self.assertIn("Not connected yet", rows["krishbox"])
+        self.assertEqual(list(rows), ["birchbox", "elmbox", "oakbox"])  # this one first, then by name
+        self.assertIn("me@x.io", rows["birchbox"])
+        self.assertIn("work@y.io", rows["oakbox"])  # a different Claude account on that machine
+        self.assertIn("This machine's own account", rows["oakbox"])
+        self.assertIn("data-a='login' data-k='codex'", rows["birchbox"])       # sign in here
+        self.assertIn("data-a='peer-login' data-k='codex'", rows["oakbox"])  # sign in there
+        self.assertIn("data-a='peer-logout' data-k='claude'", rows["oakbox"])
+        self.assertIn("Not connected yet", rows["elmbox"])
         self.assertIn("<th>ChatGPT</th>", page)
 
     def test_single_machine_and_nothing_installed(self):
@@ -1021,15 +1021,15 @@ class YourBoxes(unittest.TestCase):
 
     def test_peer_card(self):
         res = {"ok": True, "key": "t3connect", "boxes": [
-            {"box": "minastirith", "done": False, "url": "https://accounts.t3.codes/device?user_code=WXYZ-1234",
+            {"box": "oakbox", "done": False, "url": "https://accounts.t3.codes/device?user_code=WXYZ-1234",
              "code": "WXYZ-1234"},
-            {"box": "krishbox", "done": True},
+            {"box": "elmbox", "done": True},
             {"box": "old", "done": False, "error": "no answer"},
             {"box": "evil", "url": "javascript:alert(1)"}]}
         page = self.web.peer_card(res, "tok", "/_box")
         self.assertIn("Set up the T3 app on your other machines", page)
         self.assertIn("href='https://accounts.t3.codes/device?user_code=WXYZ-1234'", page)
-        self.assertIn("Open the sign-in page for minastirith", page)
+        self.assertIn("Open the sign-in page for oakbox", page)
         self.assertIn("WXYZ-1234", page)
         self.assertIn("no answer", page)
         self.assertNotIn("javascript:", page)

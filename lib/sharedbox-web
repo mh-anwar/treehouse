@@ -2804,7 +2804,7 @@ def portal_bundle(ip, who):
 
 
 def display_names(where):
-    """account -> the name people use ("Mohammad"), from `box where` data."""
+    """account -> the name people use ("Grace"), from `box where` data."""
     return {p.get("user"): p.get("name") or p.get("user") for p in (where or {}).get("people") or []
             if isinstance(p, dict) and p.get("user")}
 

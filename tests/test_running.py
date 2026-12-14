@@ -40,14 +40,14 @@ class Running(unittest.TestCase):
         self.cg(f"{um}/app.slice/docker.service", 200, ["rootlesskit", "dockerd"])
         self.cg(f"{um}/app.slice/t3code.service", 1700, ["node"])
         self.cg(f"{um}/app.slice/sb-blog.service", 220, ["node"])
-        self.cg(f"{um}/app.slice/sb-gascity.service", 900, ["dolt", "gc"])
+        self.cg(f"{um}/app.slice/sb-citysim.service", 900, ["dolt", "gc"])
         self.cg(f"{um}/app.slice/app-t3code.slice/app-t3code-agents.slice/app-t3code-agents-1.slice/"
                 "t3code-claude-1234abcd.scope", 8000, ["claude", "python"])
         self.cg(f"{um}/app.slice/tmux-spawn-11111111-2222.scope", 50, ["tmux", "bash"])
         for k, (proj, name, image, mem, comm) in {
-                "a": ("uoft", "supabase_db_uoft", "public.ecr.aws/supabase/postgres:17", 95, "postgres"),
-                "b": ("uoft", "supabase_rest_uoft", "public.ecr.aws/supabase/postgrest:v16", 24, "postgrest"),
-                "c": ("", "legacy-mongo", "mongodb/mongodb-atlas-local:8.0", 1400, "mongod"),
+                "a": ("notes", "supabase_db_notes", "public.ecr.aws/supabase/postgres:17", 95, "postgres"),
+                "b": ("notes", "supabase_rest_notes", "public.ecr.aws/supabase/postgrest:v16", 24, "postgrest"),
+                "c": ("", "shop-mongo", "mongodb/mongodb-atlas-local:8.0", 1400, "mongod"),
                 "d": ("", "", "", 30, "nginx")}.items():  # d: no metadata readable
             self.cg(f"{um}/user.slice/docker-{CID[k]}.scope", mem, [comm])
             if name:
@@ -85,15 +85,15 @@ class Running(unittest.TestCase):
 
     def test_everything_is_found_and_classified(self):
         it = self.items()
-        self.assertEqual(it["uoft"]["kind"], "database")            # compose project = one item
-        self.assertEqual(it["uoft"]["detail"], "Supabase · 2 containers")
-        self.assertEqual(it["uoft"]["mem"], (95 + 24) * M)
-        self.assertEqual(sorted(it["uoft"]["ids"]), sorted([CID["a"], CID["b"]]))
-        self.assertEqual(it["legacy-mongo"]["kind"], "database")
-        self.assertEqual(it["legacy-mongo"]["stop"], "containers")
+        self.assertEqual(it["notes"]["kind"], "database")            # compose project = one item
+        self.assertEqual(it["notes"]["detail"], "Supabase · 2 containers")
+        self.assertEqual(it["notes"]["mem"], (95 + 24) * M)
+        self.assertEqual(sorted(it["notes"]["ids"]), sorted([CID["a"], CID["b"]]))
+        self.assertEqual(it["shop-mongo"]["kind"], "database")
+        self.assertEqual(it["shop-mongo"]["stop"], "containers")
         self.assertEqual(it[CID["d"][:12]]["kind"], "container")    # no readable metadata: still listed
         self.assertEqual((it["blog"]["kind"], it["blog"]["stop"]), ("server", "server"))
-        self.assertEqual(it["gascity"]["kind"], "database")         # a server running dolt
+        self.assertEqual(it["citysim"]["kind"], "database")         # a server running dolt
         self.assertEqual((it["Claude session"]["kind"], it["Claude session"]["stop"]), ("agent", None))
         # T3 Code: stoppable only from the owner's All running tab (the person's own card shows no Stop for it)
         self.assertEqual((it["T3"]["kind"], it["T3"]["stop"]), ("t3", "t3"))
@@ -102,7 +102,7 @@ class Running(unittest.TestCase):
         bg = it["Background"]
         self.assertEqual(bg["mem"], 201 * M)                         # docker engine + init, never stoppable
         self.assertIsNone(bg["stop"])
-        self.assertEqual(it["legacy-mongo"]["age"], 90_000)
+        self.assertEqual(it["shop-mongo"]["age"], 90_000)
         names = [i["name"] for i in r.running(self.UID, self.home)]
         self.assertEqual(names[0], "Claude session")                 # biggest first, background last
         self.assertEqual(names[-1], "Background")
@@ -125,7 +125,7 @@ class Running(unittest.TestCase):
 
     def test_find_only_returns_stoppable_live_items(self):
         items = r.running(self.UID, self.home)
-        self.assertEqual(r.find(items, "c:uoft")["ids"].__len__(), 2)
+        self.assertEqual(r.find(items, "c:notes")["ids"].__len__(), 2)
         self.assertEqual(r.find(items, "u:sb-blog.service")["stop"], "server")
         self.assertEqual(r.find(items, "u:t3code.service")["stop"], "t3")
         for bad in ("u:session-7.scope", "c:nope", "u:../../etc", "-rf", "", None, 5,
@@ -134,7 +134,7 @@ class Running(unittest.TestCase):
 
     def test_worth_mentioning_skips_agents_and_plumbing(self):
         names = {i["name"] for i in r.worth_mentioning(r.running(self.UID, self.home, now=1_000_000 + 90_000))}
-        self.assertTrue({"uoft", "legacy-mongo", "gascity"} <= names)
+        self.assertTrue({"notes", "shop-mongo", "citysim"} <= names)
         self.assertFalse(names & {"Claude session", "T3", "Background", "SSH login"})
         self.assertNotIn("tmux terminal", names)  # small
 

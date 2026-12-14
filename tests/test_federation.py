@@ -27,7 +27,7 @@ def fake_key(tag="a", kind="ssh-ed25519"):
     return f"{kind} {base64.b64encode(blob).decode()} {tag}@box"
 
 
-def roster(box="sietchtabr", role="primary", users=None, serial=5, ts=NOW):
+def roster(box="birchbox", role="primary", users=None, serial=5, ts=NOW):
     return f.build_roster(box, role, users or {}, serial, ts)
 
 
@@ -75,15 +75,15 @@ class Roster(unittest.TestCase):
         self.assertEqual(list(d["users"]), ["dave"])
         self.assertEqual(len(d["users"]["dave"]["keys"]), 1)
         self.assertEqual(d["users"]["dave"]["limits"], {"MEMORY_MAX": "9G"})
-        self.assertEqual(d["users"]["dave"]["home"], "sietchtabr")
+        self.assertEqual(d["users"]["dave"]["home"], "birchbox")
 
     def test_check_refuses_replay_wrong_box_and_future(self):
         d = roster(serial=10)
-        self.assertEqual(f.check_roster(d, "sietchtabr", 9, NOW), (True, ""))
-        self.assertTrue(f.check_roster(d, "sietchtabr", 10, NOW)[0])  # same one again: harmless
-        self.assertFalse(f.check_roster(d, "sietchtabr", 11, NOW)[0])
-        self.assertFalse(f.check_roster(d, "minastirith", 0, NOW)[0])
-        self.assertFalse(f.check_roster(roster(ts=NOW + 3600), "sietchtabr", 0, NOW)[0])
+        self.assertEqual(f.check_roster(d, "birchbox", 9, NOW), (True, ""))
+        self.assertTrue(f.check_roster(d, "birchbox", 10, NOW)[0])  # same one again: harmless
+        self.assertFalse(f.check_roster(d, "birchbox", 11, NOW)[0])
+        self.assertFalse(f.check_roster(d, "oakbox", 0, NOW)[0])
+        self.assertFalse(f.check_roster(roster(ts=NOW + 3600), "birchbox", 0, NOW)[0])
 
     def test_stale_roster_is_not_fresh(self):
         self.assertTrue(f.fresh(roster(), NOW + 3600))
@@ -101,7 +101,7 @@ class PlanAccounts(unittest.TestCase):
         self.assertEqual(self.plan({"dave": u(2000, "suspended")}), [])
 
     def test_uid_conflicts_are_reported_never_forced(self):
-        self.assertEqual(self.plan({"dave": u(2000)}, passwd={"radagast": 2000})[0][0], "conflict")
+        self.assertEqual(self.plan({"dave": u(2000)}, passwd={"rowan": 2000})[0][0], "conflict")
         self.assertEqual(self.plan({"dave": u(2000)}, passwd={"gid:2000": "docker"})[0][0], "conflict")
         self.assertEqual(self.plan({"dave": u(2000)}, passwd={"dave": 1000})[0][0], "conflict")
         self.assertEqual(self.plan({"dave": u(500)})[0][0], "conflict")
@@ -111,35 +111,35 @@ class PlanAccounts(unittest.TestCase):
         self.assertEqual(p[0][0], "conflict")
 
     def test_suspend_resume_follow_upstream(self):
-        local = {"dave": {"uid": 2000, "status": "active", "home_box": "sietchtabr"}}
+        local = {"dave": {"uid": 2000, "status": "active", "home_box": "birchbox"}}
         self.assertEqual(self.plan({"dave": u(2000, "suspended")}, local)[0][:2], ("suspend", "dave"))
         local["dave"]["status"] = "suspended"
         self.assertEqual(self.plan({"dave": u(2000)}, local)[0][:2], ("resume", "dave"))
 
     def test_removed_upstream_is_suspended_not_deleted(self):
-        local = {"krish": {"uid": 2001, "status": "active", "home_box": "sietchtabr"}}
+        local = {"kai": {"uid": 2001, "status": "active", "home_box": "birchbox"}}
         p = self.plan({}, local)
-        self.assertEqual(p, [("suspend", "krish", "removed on sietchtabr (home kept here)")])
+        self.assertEqual(p, [("suspend", "kai", "removed on birchbox (home kept here)")])
         self.assertFalse(any(a in ("delete", "remove") for a, _, _ in p))
 
     def test_limits_follow_upstream(self):
-        local = {"dave": {"uid": 2000, "status": "active", "home_box": "sietchtabr", "limits": {}}}
+        local = {"dave": {"uid": 2000, "status": "active", "home_box": "birchbox", "limits": {}}}
         self.assertEqual(self.plan({"dave": u(2000, limits={"MEMORY_MAX": "9G"})}, local),
                          [("limits", "dave", {"MEMORY_MAX": "9G"})])
 
     def test_users_homed_elsewhere_are_ignored(self):
-        self.assertEqual(self.plan({"dave": u(2000, home="minastirith")}), [])
+        self.assertEqual(self.plan({"dave": u(2000, home="oakbox")}), [])
 
 
 class MergeKeys(unittest.TestCase):
     def test_only_same_uid_active_and_recent(self):
         k1, k2, k3 = fake_key("1"), fake_key("2"), fake_key("3")
-        docs = {"a": roster("a", users={"dave": u(2000, keys=[k1]), "krish": u(2001, keys=[k2])}),
+        docs = {"a": roster("a", users={"dave": u(2000, keys=[k1]), "kai": u(2001, keys=[k2])}),
                 "b": roster("b", users={"dave": u(2000, keys=[k1, k3])}),
                 "old": roster("old", users={"dave": u(2000, keys=[fake_key("4")])}, ts=NOW - 30 * 86400)}
-        out = f.merge_keys({"dave": 2000, "krish": 9999}, docs, NOW)
+        out = f.merge_keys({"dave": 2000, "kai": 9999}, docs, NOW)
         self.assertEqual(out["dave"], [k1, k3])
-        self.assertEqual(out["krish"], [])
+        self.assertEqual(out["kai"], [])
 
     def test_present_on(self):
         docs = {"a": roster("a", users={"dave": u(2000)}), "b": roster("b", users={"dave": u(2000, "suspended")})}
@@ -148,16 +148,16 @@ class MergeKeys(unittest.TestCase):
 
 class SshAndT3(unittest.TestCase):
     def test_ssh_config_skips_self(self):
-        lines = f.ssh_config_lines({"sietchtabr": "100.105.248.23", "minastirith": "100.94.44.25"},
-                                   "sietchtabr", "dave")
-        self.assertIn("Host minastirith", lines)
+        lines = f.ssh_config_lines({"birchbox": "100.64.0.11", "oakbox": "100.64.0.12"},
+                                   "birchbox", "dave")
+        self.assertIn("Host oakbox", lines)
         self.assertIn("  User dave", lines)
-        self.assertNotIn("Host sietchtabr", lines)
+        self.assertNotIn("Host birchbox", lines)
 
     def test_known_hosts_from_rosters(self):
-        d = f.build_roster("minastirith", "secondary", {}, 1, NOW, host_key=fake_key("host"))
-        self.assertEqual(f.known_hosts_lines({"minastirith": "100.94.44.25"}, {"minastirith": d}),
-                         ["minastirith,100.94.44.25 " + f.key_id(fake_key("host"))])
+        d = f.build_roster("oakbox", "secondary", {}, 1, NOW, host_key=fake_key("host"))
+        self.assertEqual(f.known_hosts_lines({"oakbox": "100.64.0.12"}, {"oakbox": d}),
+                         ["oakbox,100.64.0.12 " + f.key_id(fake_key("host"))])
 
     def test_pair_token(self):
         self.assertEqual(f.pair_token("http://1.2.3.4:20000/pair#token=ABC123"), "ABC123")
@@ -165,7 +165,7 @@ class SshAndT3(unittest.TestCase):
         self.assertEqual(f.pair_token("http://x/"), "")
 
     def test_link_due(self):
-        url = "http://100.94.44.25:20000"
+        url = "http://100.64.0.12:20000"
         later = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(NOW + 20 * 86400))
         soon = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(NOW + 2 * 86400))
         self.assertFalse(f.link_due([{"urls": [url + "/"], "expiresAt": later}], url, NOW))
@@ -191,13 +191,13 @@ class Signing(unittest.TestCase):
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key], check=True)
         signers = os.path.join(d, "allowed")
         with open(key + ".pub") as pub, open(signers, "w") as fh:
-            fh.write(f.signer_line("sietchtabr", pub.read()) + "\n")
+            fh.write(f.signer_line("birchbox", pub.read()) + "\n")
         w = f.wire(roster(users={"dave": u(2000)}), key)
-        doc, why = f.unwire(w, signers, "sietchtabr")
+        doc, why = f.unwire(w, signers, "birchbox")
         self.assertEqual((doc or {}).get("users", {}).get("dave", {}).get("uid"), 2000, why)
-        self.assertIsNone(f.unwire(w, signers, "minastirith")[0])  # signed by another box's identity
+        self.assertIsNone(f.unwire(w, signers, "oakbox")[0])  # signed by another box's identity
         bad = dict(w, doc=w["doc"].replace("2000", "2999"))
-        self.assertIsNone(f.unwire(bad, signers, "sietchtabr")[0])
+        self.assertIsNone(f.unwire(bad, signers, "birchbox")[0])
 
 
 if __name__ == "__main__":

@@ -278,11 +278,11 @@ class OwnerTelegramSetup(unittest.TestCase):
         try:
             admin.telegram_setup = lambda cfg, token, by="root": seen.append(("setup", token, by)) or {"ok": True}
             admin.telegram_off = lambda cfg, by="root": seen.append(("off", by))
-            self.assertTrue(admin.friends_action({}, "pippin", {"action": "telegram-setup", "token": "t"})["ok"])
-            self.assertTrue(admin.friends_action({}, "pippin", {"action": "telegram-setup", "op": "off"})["ok"])
+            self.assertTrue(admin.friends_action({}, "ada", {"action": "telegram-setup", "token": "t"})["ok"])
+            self.assertTrue(admin.friends_action({}, "ada", {"action": "telegram-setup", "op": "off"})["ok"])
         finally:
             admin.telegram_setup, admin.telegram_off = real
-        self.assertEqual(seen, [("setup", "t", "pippin"), ("off", "pippin")])
+        self.assertEqual(seen, [("setup", "t", "ada"), ("off", "ada")])
         self.assertIn("telegram-setup", admin.FRIENDS_ACTIONS)
 
 
