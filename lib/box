@@ -952,6 +952,64 @@ def cmd_weekly_clean(a):
 
 # ---------- restore (archived projects) ----------
 
+def vulns_view(rep, me, admin):
+    """Findings grouped per installed package, the worst first; someone other than the owner sees the machine's own
+    tools and theirs. [{name, version, eco, severity, exploited, ids, fixed, where: [(owner, tool, hint)]}]"""
+    import sbvulns
+    rank = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "UNKNOWN": 4}
+    groups = {}
+    for f in rep.get("findings") or []:
+        used = [(o, t) for o, t in f.get("used_by") or [] if admin or o in ("machine", me)]
+        if not used:
+            continue
+        g = groups.setdefault((f["eco"], f["name"], f["version"]), {
+            "eco": f["eco"], "name": f["name"], "version": f["version"], "severity": f["severity"],
+            "exploited": False, "ids": [], "fixed": [], "where": {}})
+        g["exploited"] |= bool(f.get("exploited"))
+        if rank.get(f["severity"], 4) < rank.get(g["severity"], 4):
+            g["severity"] = f["severity"]
+        g["ids"].append(next((x for x in [f["id"], *(f.get("aliases") or [])] if str(x).startswith("CVE-")), f["id"]))
+        g["fixed"] = sorted(set(g["fixed"]) | set(f.get("fixed") or []), key=sbvulns.vkey)
+        for o, t in used:
+            g["where"][(o, t)] = sbvulns.fix_hint(f, o, t)
+    out = []
+    for g in groups.values():
+        g["where"] = [(o, t, h) for (o, t), h in sorted(g["where"].items())]
+        g["ids"] = sorted(set(g["ids"]))
+        out.append(g)
+    out.sort(key=lambda g: (not g["exploited"], rank.get(g["severity"], 4), g["name"]))
+    return out
+
+
+def cmd_vulns(a):
+    """Known security holes in the coding agents, the machine's global tools and the accounts' own global tools,
+    from the nightly check (sharedbox-tools vulns: OSV.dev + CISA's list of holes being exploited right now)."""
+    rep = sb.read_json(os.path.join(sb.STATE_DIR, "vulns.json"), {}) or {}
+    admin = ME.pw_name in sb.admin_users(CFG)
+    rows = vulns_view(rep, ME.pw_name, admin)
+    if a.json:
+        print(json.dumps({"checked": rep.get("checked"), "ok": rep.get("ok"), "error": rep.get("error", ""),
+                          "packages": rep.get("packages"), "holes": rows}))
+        return
+    if not rep:
+        print("No security check has run on this machine yet; it runs every night after the tools update.")
+        return
+    when = time.strftime("%Y-%m-%d %H:%M", time.localtime(rep.get("checked") or 0))
+    print(f"Security check of installed tools, {when}: {rep.get('packages', '?')} packages, "
+          f"{len(rows)} with known holes" + ("" if rep.get("ok", True) else f" (last try failed: {rep.get('error')})"))
+    shown = rows if a.all else [r for r in rows if r["exploited"] or r["severity"] in ("CRITICAL", "HIGH")]
+    for r in shown[:a.limit]:
+        tag = "EXPLOITED NOW" if r["exploited"] else r["severity"].lower()
+        print(f"\n  {r['name']} {r['version']} ({r['eco']}): {tag}, {len(r['ids'])} advisor"
+              + ("y" if len(r["ids"]) == 1 else "ies") + f": {', '.join(r['ids'][:3])}"
+              + (" ..." if len(r["ids"]) > 3 else ""))
+        for o, t, h in r["where"][:4]:
+            print(f"    {'machine' if o == 'machine' else o + ' (own)'}: {t}: {h}")
+    rest = len(rows) - len(shown[:a.limit])
+    if rest > 0:
+        print(f"\n  {rest} more" + ("" if a.all else " (medium, low or unknown; --all lists them)"))
+
+
 def cmd_restore(a):
     import sbclean
     days = sb.cfg_int(CFG, "ARCHIVE_DAYS")
@@ -1226,6 +1284,7 @@ TOPIC_LINES = {  # `box help`: one line per topic (a test checks every topic has
     "me": "the user's own agent history (~/me)",
     "telemetry": "what the machine did minute by minute",
     "guard": "shell commands Claude Code refuses here, and why",
+    "vulns": "the nightly check for known security holes in installed tools",
     "rules": "the rules every agent gets, and the user's own rules on all their machines",
     "settings": "everything on the dashboard, as commands",
     "words": "the words treehouse uses with people",
@@ -6253,6 +6312,11 @@ def build_parser():
     x.add_argument("--dry-run", action="store_true"); x.add_argument("--json", action="store_true")
     x.add_argument("-v", "--verbose", action="store_true", help="every folder, not one line per kind")
     x.set_defaults(fn=cmd_clean)
+    x = s.add_parser("vulns", help="known security holes in the agents and installed tools, from the nightly check "
+                     "(box help vulns)")
+    x.add_argument("--all", action="store_true", help="medium and low ones too")
+    x.add_argument("--limit", type=int, default=30); x.add_argument("--json", action="store_true")
+    x.set_defaults(fn=cmd_vulns)
     x = s.add_parser("restore", help="put an archived project back in ~ (lists them without NAME)")
     x.add_argument("name", nargs="?"); x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_restore)
     x = s.add_parser("rules", help="the rules your agents are given here; sync: copy your own rules "
