@@ -510,6 +510,16 @@ involved); only process names and numbers are stored, never command lines, promp
   `~/me/telemetry.db` (table plan_usage) and sends them a `box msg` (Telegram relays it) at 80% and 90%.
   `box telemetry usage now` checks once; `off` stops it.
 
+@@ vulns
+Every night, after the agents and tools update, the machine checks what it runs for known security holes: the
+coding agents and T3, the machine's global npm/Python/Go tools, and each account's own global tools (`npm -g`,
+`uv tool`, `pipx`, `go install`, `cargo install`). Projects aren't scanned: their dependencies are checked in their
+own repos (GitHub's alerts, Dependabot). Sources: OSV.dev, and CISA's list of holes being exploited right now.
+- `box vulns` lists the worst (being exploited, critical, high) with what to run to fix each; `--all`, `--json`.
+- The owner gets an alert at once for any hole being exploited right now; critical ones show in the reports.
+- Fixes: the machine's own tools update every night, so a hole there waits for its maker's fix. Your own tools:
+  run the command `box vulns` shows (`npm i -g NAME@latest`, `uv tool upgrade NAME`, ...).
+
 @@ guard
 Claude Code here checks each shell command before it runs (`/usr/lib/sharedbox/sharedbox-cmd-guard`, a hook in
 `~/.claude/settings.json`) and refuses the few that defeat themselves on this machine, saying what to do instead:

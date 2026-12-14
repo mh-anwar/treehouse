@@ -478,6 +478,7 @@ def problems(cfg, g, findings):
         p.append(("yellow", "coding agent update failed: " + "; ".join(lu.get("errors") or ["?"])[:300]))
     elif lu and time.time() - lu.get("ts", 0) > 3 * 86400:
         p.append(("yellow", "coding agents haven't updated in 3+ days (sharedbox-tools-update.timer)"))
+    p += vuln_problems()
     if g["disk_errors"]:
         # No count in the text: the hourly alert dedups on the message, so a changing count
         # re-sent the same alert every hour. Name the devices instead (a new device = new alert).
@@ -496,6 +497,37 @@ def problems(cfg, g, findings):
     nmed = sum(1 for f in findings if f["sev"] == "medium")
     if nmed:
         p.append(("yellow", f"{nmed} medium security finding(s)"))
+    return p
+
+
+def vuln_problems(now=None):
+    """Known security holes in the agents and global tools (sharedbox-tools vulns, nightly; lib/sbvulns.py):
+    one red alert per package with a hole that's being exploited right now (CISA's list), the critical ones as one
+    yellow line for the reports. Package names, not counts, so a message stays the same while nothing changes."""
+    now = now or time.time()
+    v = sb.read_json(os.path.join(sb.STATE_DIR, "vulns.json"), {}) or {}
+    if not v:
+        return []
+    p = []
+    if now - float(v.get("checked") or 0) > 3 * 86400:
+        p.append(("yellow", "the nightly security check of installed tools hasn't run in 3+ days"
+                  + (f" ({v['error']})" if v.get("error") else "")))
+    seen = set()
+    for f in v.get("findings") or []:
+        k = (f.get("name"), f.get("version"))
+        if not f.get("exploited") or k in seen:
+            continue
+        seen.add(k)
+        where = sorted({("machine" if o == "machine" else o) + ": " + t for o, t in f.get("used_by") or []})
+        cve = ([a for a in [f.get("id"), *(f.get("aliases") or [])] if str(a).startswith("CVE-")] or [f.get("id")])[0]
+        p.append(("red", f"security hole being exploited right now ({cve}) in {f['name']} {f['version']}, used by "
+                         + ", ".join(where[:3]) + (f"; fixed in {f['fixed'][0]}" if f.get("fixed") else "")
+                         + " (`box vulns`)"))
+    crit = sorted({f["name"] for f in v.get("findings") or [] if f.get("severity") == "CRITICAL"
+                   and not f.get("exploited")})
+    if crit:
+        p.append(("yellow", "critical security holes in installed tools: " + ", ".join(crit[:8])
+                  + (" and more" if len(crit) > 8 else "") + " (`box vulns`)"))
     return p
 
 

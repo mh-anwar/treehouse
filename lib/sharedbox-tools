@@ -10,6 +10,8 @@
   sharedbox-tools remove pkg|npm NAME... uninstall packages (also remove them from TOOLS_* in sharedbox.conf)
                                          `pkg` = the system package manager (apt or pacman); `apt` still works
   sharedbox-tools status                 installed versions (also written to /var/lib/sharedbox/tools.json)
+  sharedbox-tools vulns                  known security holes in the agents and global tools now (also nightly,
+                                         after `update`; /var/lib/sharedbox/vulns.json, `box vulns`)
 
 Only installs packages. It never upgrades the whole system, restarts services, or touches the network config.
 
@@ -1498,6 +1500,32 @@ def cmd_install(cfg, a):
         sys.exit(1)
 
 
+def vuln_scan(cfg):
+    """Known security holes in the agents, global tools and each account's global tools (lib/sbvulns.py), after
+    the updates, so it shows what they didn't fix. Never fails the update. VULN_SCAN=0 turns it off."""
+    if str(cfg.get("VULN_SCAN", "1")).strip().lower() in ("0", "no", "off", "false"):
+        return "off (VULN_SCAN=0)"
+    import sbvulns
+    homes = {}
+    for name, (uid, _rec) in sorted(sb.limited_accounts(cfg).items()):
+        try:
+            homes[name] = pwd.getpwuid(uid).pw_dir
+        except KeyError:
+            continue
+    r = sbvulns.run(homes, sb.STATE_DIR)
+    if not r.get("ok"):
+        sb.log_event("vuln_scan_failed", None, error=r.get("error"))
+        return "failed: " + str(r.get("error"))
+    sb.log_event("vuln_scan", None, packages=r.get("packages"), findings=len(r.get("findings") or []),
+                 exploited=r.get("exploited"), critical=r.get("critical"))
+    return (f"{r.get('packages')} packages checked: {len(r.get('findings') or [])} known holes, "
+            f"{r.get('critical')} critical, {r.get('exploited')} being exploited ({r.get('seconds')} s)")
+
+
+def cmd_vulns(cfg, a):
+    print(vuln_scan(cfg))
+
+
 def cmd_update(cfg, a):
     """Every step runs even if an earlier one fails; failures go to tools.json + events and the exit code."""
     errors = []
@@ -1530,6 +1558,11 @@ def cmd_update(cfg, a):
             errors.append(f"{label}: {e}")
     write_status({"ts": started, "ok": not errors, "errors": errors[:20]})
     sb.log_event("tools_updated" if not errors else "tools_update_failed", None, errors=errors[:20])
+    log("known security holes in what's installed (OSV.dev + CISA's exploited list)")
+    try:
+        print("    " + vuln_scan(cfg))
+    except Exception:  # noqa: BLE001 - the scan never fails the update
+        traceback.print_exc()
     if errors:
         print("update finished with errors:\n" + "\n".join(f"  - {e}" for e in errors), file=sys.stderr)
         sys.exit(1)
@@ -1650,6 +1683,7 @@ def main():
     x = s.add_parser("remove"); x.add_argument("kind", choices=["pkg", "apt", "npm"])
     x.add_argument("names", nargs="+"); x.set_defaults(fn=cmd_remove)
     s.add_parser("status").set_defaults(fn=cmd_status)
+    s.add_parser("vulns").set_defaults(fn=cmd_vulns)
     a = p.parse_args()
     a.fn(cfg, a)
 
