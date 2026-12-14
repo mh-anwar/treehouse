@@ -501,6 +501,17 @@ involved); only process names and numbers are stored, never command lines, promp
   `~/me/telemetry.db` (table plan_usage) and sends them a `box msg` (Telegram relays it) at 80% and 90%.
   `box telemetry usage now` checks once; `off` stops it.
 
+@@ rules
+Every agent here (Claude, Codex, Gemini, opencode) loads the same rules from its own file (`~/.claude/CLAUDE.md`,
+`~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md`, `~/.config/opencode/AGENTS.md`). treehouse writes the part between its
+`sharedbox:begin`/`sharedbox:end` markers; edits there are overwritten. `box rules` prints what they get.
+- The user's own rules ("always do X", "never Y", quirks of their machines): put them in `~/.sharedbox/rules.md`
+  (plain Markdown, `##` headings). treehouse adds it to every agent file on this machine and copies it to all the
+  user's machines within ~15 minutes; `box rules sync` does both now. The most recently edited copy wins, so edit
+  one machine at a time; to clear the rules, empty the file (a deleted file comes back from the other machines).
+- Text written after the `sharedbox:end` marker stays in that one file on that one machine: move it into
+  `~/.sharedbox/rules.md` instead. Keep the file short: every agent session loads all of it.
+
 @@ settings
 Everything on the user's dashboard ({portal}) has a command, so when they ask you for it, do it (add `--json` to read
 results). Never send them to the page for something listed here.
