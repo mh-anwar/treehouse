@@ -49,6 +49,8 @@ TOOLS_JSON = os.path.join(sb.STATE_DIR, "tools.json")
 EXTRA = sb.TOOLS_LOCAL   # lines: "apt NAME" (Debian) / "pkg NAME" (Arch) / "npm NAME@VERSION" (pinned at `add`)
 ANDROID_REPO = "https://dl.google.com/android/repository/"
 NPM_PREFIX = "/usr/local"
+# the system's own commands; an npm package's command of the same name in NPM_PREFIX/bin would come first in PATH
+SYSTEM_BIN_DIRS = ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
 # registry packages only (no git/url/file specs), optional version
 NPM_SPEC = re.compile(r"(@[a-zA-Z0-9][\w.-]*/)?[a-zA-Z0-9][\w.-]*(@[\w.-]+)?")
 SHIM_DIR = "/usr/local/bin"
@@ -136,7 +138,8 @@ def profile(cfg):
 # Opinionated: where a much faster tool does the same job, every machine has it, so agents reach for it first.
 # npm (into /usr/local, like the npm extras): Biome (formatter + linter, replaces ESLint + Prettier, ~20x faster),
 # oxlint (ESLint-compatible rules, 50-100x faster), pnpm (content-addressed store: installs share files across the
-# machine's many checkouts), Bun (runtime, bundler, test runner), ast-grep (structural search and rewrite).
+# machine's many checkouts), Bun (runtime, bundler, test runner), ast-grep (structural search and rewrite; run it as
+# `ast-grep`: its `sg` alias is removed by npm_unshadow because it would hide the system's `sg`).
 # pnpm stays on the major the agents store is built with (pnpm()); a project's packageManager field still gets its
 # own version (pnpm switches by itself).
 MODERN_NPM = ["pnpm@10", "@biomejs/biome", "oxlint", "bun", "@ast-grep/cli"]
@@ -158,9 +161,8 @@ def uv_tool_env():
 def modern_install(cfg, dry, update=False):
     """MODERN_NPM at @latest (they're owner-picked, so their install scripts run, like the agents') and MODERN_UV.
     update=True: upgrade what's there. Returns a one-line summary; raises if something failed."""
-    npm_install(MODERN_NPM, dry, latest=True, scripts=True)
+    failed = [] if npm_install(MODERN_NPM, dry, latest=True, scripts=True) else ["npm packages (npm failed)"]
     uv = shutil.which("uv")
-    failed = []
     if not uv:
         failed.append("uv tools (uv missing)")
     else:
@@ -174,6 +176,26 @@ def modern_install(cfg, dry, update=False):
     if failed or missing:
         raise RuntimeError("not installed: " + " ".join(failed + missing))
     return "modern tools: " + " ".join(npm_name(p) for p in MODERN_NPM + MODERN_UV)
+
+
+# Debian/Ubuntu rename these commands to avoid old clashes; everywhere else (and in every README) they are fd and bat
+DEBIAN_NAMES = {"fd": "fdfind", "bat": "batcat"}
+
+
+def debian_name_links(dry):
+    """/usr/local/bin/fd -> /usr/bin/fdfind and bat -> batcat (as Debian's own README suggests), only when nothing
+    called fd or bat exists yet, so no other program is hidden."""
+    made = []
+    for want, have in DEBIAN_NAMES.items():
+        src, dst = os.path.join("/usr/bin", have), os.path.join(SHIM_DIR, want)
+        if not os.path.exists(src) or any(os.path.lexists(os.path.join(d, want)) for d in SYSTEM_BIN_DIRS + (SHIM_DIR,)):
+            continue
+        if not dry:
+            os.symlink(src, dst)
+        made.append(f"{want} -> {have}")
+    if made:
+        print(f"    usual names: {', '.join(made)}")
+    return made
 
 
 def pkg_install(pkgs, dry):
@@ -208,15 +230,51 @@ def pkg_top_up(cfg, dry=False):
 # ---------- npm agents ----------
 
 def npm_install(pkgs, dry, latest=False, scripts=True):
-    """scripts=False for extras: requested by friends, so no install scripts run as root."""
+    """scripts=False for extras: requested by friends, so no install scripts run as root. Returns False when npm
+    failed: one bad package fails the whole `npm install`, and the old versions stay, so `which` can't tell."""
     if not pkgs:
-        return
+        return True
     if not shutil.which("npm") and not dry:
         print("    npm missing; skipping npm packages", file=sys.stderr)
-        return
+        return False
     spec = [p + "@latest" if latest and "@" not in p[1:] else p for p in pkgs]
-    run(["npm", "install", "-g", "--prefix", NPM_PREFIX, "--no-fund", "--no-audit"]
-        + ([] if scripts else ["--ignore-scripts"]) + spec, dry, check=False)
+    rc = run(["npm", "install", "-g", "--prefix", NPM_PREFIX, "--no-fund", "--no-audit"]
+             + ([] if scripts else ["--ignore-scripts"]) + spec, dry, check=False)
+    npm_unshadow(pkgs, dry)
+    return dry or not rc
+
+
+def npm_extras_install(dry):
+    """Friends' pinned npm extras; raises when npm failed, so the update reports it."""
+    if not npm_install(npm_extras_pinned(), dry, scripts=False):
+        raise RuntimeError("npm install failed (see the npm output above)")
+
+
+def npm_unshadow(pkgs, dry):
+    """Remove an npm package's command link from NPM_PREFIX/bin when the system already has a command of that name:
+    /usr/local/bin comes first in PATH, so it would replace a different program for everyone (@ast-grep/cli's `sg`
+    hid the system's `sg`, switch group). Runs after every npm install, so an update that brings a link back loses it
+    again. Returns the names removed."""
+    removed = []
+    for spec in pkgs:
+        name = npm_name(spec)
+        pj = sb.read_json(os.path.join(NPM_PREFIX, "lib", "node_modules", name, "package.json"), {}) or {}
+        bins = pj.get("bin")
+        if isinstance(bins, str):
+            bins = {name.rsplit("/", 1)[-1]: bins}
+        for b in bins if isinstance(bins, dict) else {}:
+            if not isinstance(b, str) or not b or "/" in b or b.startswith("."):
+                continue
+            link = os.path.join(NPM_PREFIX, "bin", b)
+            if not os.path.islink(link) or "node_modules" not in os.readlink(link):
+                continue
+            if any(os.path.lexists(os.path.join(d, b)) for d in SYSTEM_BIN_DIRS):
+                if not dry:
+                    os.unlink(link)
+                removed.append(b)
+    if removed:
+        print(f"    removed npm command(s) that would hide the system's: {' '.join(removed)}")
+    return removed
 
 
 def npm_name(spec):
@@ -1310,6 +1368,7 @@ def cmd_install(cfg, a):
     log(f"{'apt' if distro.current() == 'debian' else 'system'} packages"
         + ("" if distro.current() == "debian" else f" ({distro.package_manager() or 'unsupported distro'})"))
     pkgs_ok = pkg_install(sorted(set(pkgs)), dry)
+    debian_name_links(dry)
     errors = []
     if node_major(cfg):
         log("Node.js")
@@ -1326,7 +1385,10 @@ def cmd_install(cfg, a):
     log(f"coding agents (npm + vendor manifests, versioned under {sb.AGENTS_DIR})")
     sync_agents(cfg, dry, errors)
     t3_policy(cfg, dry)
-    npm_install(npm_extras_pinned(), dry, scripts=False)
+    try:
+        npm_extras_install(dry)
+    except RuntimeError as e:
+        errors.append(f"npm extras: {e}")
     if cfg.get("TOOLS_UV", "1") == "1" and (dry or not shutil.which("uv")):
         log("uv")
         uv_install(dry)
@@ -1360,8 +1422,9 @@ def cmd_update(cfg, a):
     log("coding agents")
     sync_agents(cfg, False, errors)
     t3_policy(cfg, False)
-    steps = [("npm extras", lambda: npm_install(npm_extras_pinned(), False, scripts=False))]  # stay pinned
-    steps.append(("system packages (anything missing)", lambda: print("    " + pkg_top_up(cfg))))
+    steps = [("npm extras", lambda: npm_extras_install(False))]  # stay pinned
+    steps.append(("system packages (anything missing)",
+                  lambda: print("    " + pkg_top_up(cfg)) or debian_name_links(False)))
     if modern_on(cfg):
         steps.append(("modern tools", lambda: print("    " + modern_install(cfg, False, update=True))))
     if node_major(cfg):
