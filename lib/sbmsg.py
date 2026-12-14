@@ -578,7 +578,7 @@ def recipients(sb, cfg):
 
 
 def aliases(sb):
-    """user -> extra lowercase names to match (never shown): GitHub login, email name. 'KrishNalam@github' -> krishnalam."""
+    """user -> extra lowercase names to match (never shown): GitHub login, email name. 'KaiTanaka@github' -> kaitanaka."""
     out = {}
     for n, r in sb.friend_users().items():
         al = set()
@@ -591,7 +591,7 @@ def aliases(sb):
 
 
 def resolve(sb, cfg, query):
-    """An account for a name a person or agent used ("krish", "Mohammad", "theclockkeeper")."""
+    """An account for a name a person or agent used ("kai", "Grace", "nightowl")."""
     import sbwhere
     people = recipients(sb, cfg)
     if query in people:

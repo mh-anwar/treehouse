@@ -67,7 +67,7 @@ class Memory(unittest.TestCase):
 
     def test_system_slice_with_old_cache(self):
         M = 1 << 20
-        # nar-shaddaa's system.slice: anon 190M, kernel 390M (mostly dentry cache), file cache 4.6G
+        # a 16G box's system.slice: anon 190M, kernel 390M (mostly dentry cache), file cache 4.6G
         d = self.cg({"anon": 190 * M, "file": 4700 * M, "kernel": 390 * M, "shmem": 4 * M,
                      "slab_reclaimable": 330 * M}, 5300 * M)
         used, cache = sbrunning.mem_split(d)
@@ -214,9 +214,9 @@ class StopAnything(unittest.TestCase):
         items = [{"key": "u:sb-t3.service", "kind": "t3", "name": "T3", "stop": "t3", "mem": 1},
                  {"key": "u:sb-bot.service", "kind": "server", "name": "bot", "stop": "server", "mem": 1, "keep": True,
                   "about": "Study group bot"}]
-        theirs = "".join(web.run_rows(items, btn, "mk30", "owner"))
-        self.assertIn("This is mk30&#x27;s T3. Their open chats disconnect", theirs.replace("\\u2019", "'"))
-        self.assertIn("mk30 marked it keep running", theirs)
+        theirs = "".join(web.run_rows(items, btn, "jo42", "owner"))
+        self.assertIn("This is jo42&#x27;s T3. Their open chats disconnect", theirs.replace("\\u2019", "'"))
+        self.assertIn("jo42 marked it keep running", theirs)
         self.assertNotIn("confirm(", theirs)  # said in the page, never a browser pop-up
         self.assertIn("name='force' value='1'", theirs)
         self.assertIn("running-stop-any", theirs)
@@ -232,8 +232,8 @@ class Rules(unittest.TestCase):
         self.assertIn("{sudo_section}", tpl)
         self.assertNotIn("## No sudo, ever", tpl)
         self.assertIn("## No sudo, ever", box.NO_SUDO)
-        has = box.HAS_SUDO.format(user="radagast", host="minastirith")
-        self.assertIn("`radagast` can use `sudo` without a password on minastirith", has)
+        has = box.HAS_SUDO.format(user="rowan", host="oakbox")
+        self.assertIn("`rowan` can use `sudo` without a password on oakbox", has)
         self.assertNotIn("Never run `sudo`", has)
         old = box.sudo_mode
         self.addCleanup(setattr, box, "sudo_mode", old)

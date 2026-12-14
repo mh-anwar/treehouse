@@ -103,6 +103,11 @@ Every treehouse box should feel fast even when everyone is busy, and what one bo
 
 ## Shipping
 - Commit with an area prefix (`web:`, `box:`, `admin:`, ...). Push only when asked.
+- **This repo is public: nothing about any real install.** No real machine names, hostnames, IPs, domains,
+  account names, people's names, friends, hardware, or project names from the machine you're on, in code,
+  comments, tests, docs, commits or PRs. Use made-up examples: boxes `birchbox`/`oakbox`, people `alice`/`bob`/
+  `ada`, IPs `100.64.0.x`, domain `example.net`. Design notes describe the general case ("a slower box on
+  Wi-Fi"), not the owner's current setup.
 - PR descriptions are the record future agents search: what changed (a before -> after table for UI), why, what
   was removed, how it was tested, known limits. State each decision with its technical or product reason. Never
   attribute it to a person ("the owner wanted", "owner's choice", "as requested", "per the owner") in PRs,

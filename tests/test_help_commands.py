@@ -108,7 +108,7 @@ class EveryDocumentedCommandParses(unittest.TestCase):
     def test_quoted_labels_and_messages_exist(self):
         """A label or message the help quotes ("AI accounts on each machine") must be one the code really shows."""
         examples = {"Telegram bot for the study group", "Discord bot that reminds the study group about deadlines",
-                    "run X on my treehouse machine", "Mohammad: in class until 15:00, active 2h ago.",
+                    "run X on my treehouse machine", "Grace: in class until 15:00, active 2h ago.",
                     "active on the machine"}
         code = "".join(read(os.path.join("lib", f)) for f in os.listdir(LIB)
                        if os.path.isfile(os.path.join(LIB, f))).lower()

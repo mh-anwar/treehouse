@@ -112,7 +112,7 @@ class DeliverTest(unittest.TestCase):
         return sbmsg.list_dir(os.path.join(self.root, user))
 
     def test_send_files_message_and_sent_copy(self):
-        res = self.send("alice", to="bob", title="Fix legacy-siege CI", level="high", due=int(self.now + 3600))
+        res = self.send("alice", to="bob", title="Fix shop-api CI", level="high", due=int(self.now + 3600))
         self.assertTrue(res["ok"])
         [m] = self.inbox("bob")
         self.assertEqual((m["from"], m["to"], m["level"], m["thread"]), ("alice", "bob", "high", m["id"]))
@@ -224,8 +224,8 @@ class CliTest(unittest.TestCase):
             return {"ok": False, "error": str(e)}
 
     def test_round_trip(self):
-        code, out = self.box("alice", "send", "bob", "--title", "Fix legacy-siege CI", "--level", "high",
-                             "--due", "+2h", "--context", "2 tests fail", "--repo", "x/legacy-siege",
+        code, out = self.box("alice", "send", "bob", "--title", "Fix shop-api CI", "--level", "high",
+                             "--due", "+2h", "--context", "2 tests fail", "--repo", "x/shop-api",
                              "--done-when", "CI green", "--reply-with", "pr_url,summary", "--json")
         self.assertEqual(code, 0, out)
         mid = json.loads(out)["id"]
@@ -244,13 +244,13 @@ class CliTest(unittest.TestCase):
         self.assertIn("seen just now", out)
         self.assertEqual(sbmsg.unread_count("bob", os.path.join(self.home, "bob")), (1, 0))
         code, out = self.box("bob", "done", mid, "--context", "fixed the flaky test", "--brief",
-                             '{"pr_url": "https://github.com/x/legacy-siege/pull/41"}')
+                             '{"pr_url": "https://github.com/x/shop-api/pull/41"}')
         self.assertEqual(code, 0, out)
         self.assertEqual(sbmsg.unread_count("bob", os.path.join(self.home, "bob")), (0, 0))
         code, out = self.box("alice", "sent")
         self.assertIn("bob: done", out)
         code, out = self.box("alice", "inbox")
-        self.assertIn("Done: Fix legacy-siege CI", out)
+        self.assertIn("Done: Fix shop-api CI", out)
 
     def test_helpful_errors(self):
         code, out = self.box("alice", "send", "bob", "--title", "hi")
@@ -290,20 +290,20 @@ class PeopleTest(unittest.TestCase):
             return [self.owner, "gandalf"]
 
     def setUp(self):
-        self.sb = self.FakeSb({"theclockkeeper": {"login": "KrishNalam@github", "email": "dev.k@example.com"},
-                               "davehooda": {"login": "davehooda9@gmail.com"}, "gone": {"status": "removed"},
-                               "mk30": {"login": "cloudflare"}}, "pippin")
+        self.sb = self.FakeSb({"nightowl": {"login": "KaiTanaka@github", "email": "dev.k@example.com"},
+                               "daveb": {"login": "dave9@example.com"}, "gone": {"status": "removed"},
+                               "jo42": {"login": "cloudflare"}}, "ada")
 
     def test_recipients_are_people_not_admin_tools(self):
-        self.assertEqual(sbmsg.recipients(self.sb, {}), ["davehooda", "mk30", "pippin", "theclockkeeper"])
+        self.assertEqual(sbmsg.recipients(self.sb, {}), ["ada", "daveb", "jo42", "nightowl"])
 
     def test_resolve_by_github_login_and_display_name(self):
         import sbwhere
         real = sbwhere.load
-        sbwhere.load = lambda p=None: {"pippin": {"name": "Mohammad Anwar"}}
+        sbwhere.load = lambda p=None: {"ada": {"name": "Grace Hopper"}}
         try:
-            for q, want in (("krish", "theclockkeeper"), ("KrishNalam", "theclockkeeper"), ("mohammad", "pippin"),
-                            ("Anwar", "pippin"), ("dave", "davehooda"), ("mk30", "mk30")):
+            for q, want in (("kai", "nightowl"), ("KaiTanaka", "nightowl"), ("grace", "ada"),
+                            ("Hopper", "ada"), ("dave", "daveb"), ("jo42", "jo42")):
                 self.assertEqual(sbmsg.resolve(self.sb, {}, q), want, q)
             with self.assertRaises(sbmsg.MsgError):
                 sbmsg.resolve(self.sb, {}, "cloudflare")  # a login method, not a name
@@ -311,7 +311,7 @@ class PeopleTest(unittest.TestCase):
                 sbmsg.resolve(self.sb, {}, "nobody")
             self.assertIn("box msg who", str(e.exception))
             with self.assertRaises(sbmsg.MsgError) as e:
-                sbmsg.resolve(self.sb, {}, "d")  # davehooda and dev.k (Krish's email) both start with d
+                sbmsg.resolve(self.sb, {}, "d")  # daveb and dev.k (Kai's email) both start with d
             self.assertIn("could be", str(e.exception))
         finally:
             sbwhere.load = real

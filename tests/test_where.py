@@ -29,14 +29,14 @@ class WhereTest(unittest.TestCase):
         return sbwhere.handle(user, req, now=self.now, p=self.p, as_root=False)
 
     def test_set_find_describe(self):
-        self.set("pippin", name="Mohammad Anwar")
-        res = self.set("pippin", status="In class", until=int(self.now + 3600))
-        self.assertIn("Mohammad Anwar (pippin): In class, until", res["message"])
+        self.set("ada", name="Grace Hopper")
+        res = self.set("ada", status="In class", until=int(self.now + 3600))
+        self.assertIn("Grace Hopper (ada): In class, until", res["message"])
         d = sbwhere.load(self.p)
-        people = ["pippin", "theclockkeeper"]
-        for q in ("mohammad", "Mohammad Anwar", "anwar", "pippin", "PIP"):
-            self.assertEqual(sbwhere.find(q, people, d), ["pippin"], q)
-        self.assertEqual(sbwhere.find("krish", people, d), [])
+        people = ["ada", "nightowl"]
+        for q in ("grace", "Grace Hopper", "hopper", "ada", "AD"):
+            self.assertEqual(sbwhere.find(q, people, d), ["ada"], q)
+        self.assertEqual(sbwhere.find("kai", people, d), [])
 
     def test_status_expires_and_clears(self):
         self.set("bob", status="Asleep", until=int(self.now + 60))

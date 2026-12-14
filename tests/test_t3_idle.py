@@ -370,7 +370,7 @@ class Versions(unittest.TestCase):
         web = load("web_t3idle", os.path.join(LIB, "sharedbox-web"))
         d = web.clean_summary({"v": 1, "t3_target": "0.1.13", "t3_accounts": {
             "alice": {"v": "0.1.13", "s": "asleep"}, "bob": {"v": "0.1.12", "s": "running"},
-            "pippin": {"v": "0.1.14-nightly.20261128.5372", "s": "legacy"}, "../x": {"v": "1.0.0", "s": "running"},
+            "ada": {"v": "0.1.14-nightly.20261128.5372", "s": "legacy"}, "../x": {"v": "1.0.0", "s": "running"},
             "eve": {"v": "<script>", "s": "pwned"}}})
         self.assertNotIn("../x", d["t3_accounts"])
         self.assertEqual(d["t3_accounts"]["eve"], {"v": "", "s": ""})

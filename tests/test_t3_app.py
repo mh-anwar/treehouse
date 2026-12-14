@@ -158,29 +158,29 @@ class Fleet(unittest.TestCase):
             return box.subprocess.CompletedProcess([], rc, out, err)
         orig, box.fed_ssh = box.fed_ssh, fake_ssh
         try:
-            return box.fleet_peer_link("minastirith", "minastirith", {"email": "k@x"}), calls
+            return box.fleet_peer_link("oakbox", "oakbox", {"email": "k@x"}), calls
         finally:
             box.fed_ssh = orig
 
     def test_new_peer(self):
-        pair = "http://100.94.44.25:20300/pair#token=T"
+        pair = "http://100.64.0.12:20300/pair#token=T"
         row, calls = self.peer({"box _portal t3-app-here": (0, '{"ok": true, "pair_url": "%s", "ts_mode": "sharee", '
                                                                '"ts_login": "k@github", "apps": []}\n' % pair, "")})
         self.assertEqual(calls, ["box _portal t3-app-here"])
         self.assertEqual((row["pair_url"], row["ts_mode"], row["ts_login"]), (pair, "sharee", "k@github"))
 
     def test_older_peer_falls_back(self):
-        pair = "http://100.94.44.25:20300/pair#token=T"
+        pair = "http://100.64.0.12:20300/pair#token=T"
         row, calls = self.peer({"box _portal t3-app-here": (0, '{"ok": false, "error": "unknown action"}\n', ""),
                                 "box _portal t3-pair app": (0, '{"ok": true, "pair_url": "%s"}\n' % pair, "")})
         self.assertEqual(calls, ["box _portal t3-app-here", "box _portal t3-pair app"])
         self.assertEqual((row["pair_url"], row["ts_mode"]), (pair, ""))
 
     def test_unreachable_peer_says_why(self):
-        row, _ = self.peer({"box _portal t3-app-here": (255, "", "frodo@100.94.44.25: Permission denied (publickey).")})
+        row, _ = self.peer({"box _portal t3-app-here": (255, "", "frodo@100.64.0.12: Permission denied (publickey).")})
         self.assertNotIn("pair_url", row)
         self.assertIn("isn't connected to this machine yet", row["error"])
-        row, _ = self.peer({"box _portal t3-app-here": (255, "", "ssh: connect to host 100.94.44.25: No route")})
+        row, _ = self.peer({"box _portal t3-app-here": (255, "", "ssh: connect to host 100.64.0.12: No route")})
         self.assertIn("offline or not reachable", row["error"])
         row, _ = self.peer({"box _portal t3-app-here": (0, '{"ok": false, "error": "T3 is still starting"}\n', "")})
         self.assertEqual(row["error"], "T3 is still starting")
@@ -189,11 +189,11 @@ class Fleet(unittest.TestCase):
 class FedT3Link(unittest.TestCase):
     def test_magicdns_name_for_peer_links(self):
         orig = box.sb.tailscale_status
-        box.sb.tailscale_status = lambda: {"Peer": {"a": {"TailscaleIPs": ["100.94.44.25", "fd7a:115c:a1e0::1"],
-                                                          "DNSName": "minastirith.tail-x.ts.net."}}}
+        box.sb.tailscale_status = lambda: {"Peer": {"a": {"TailscaleIPs": ["100.64.0.12", "fd7a:115c:a1e0::1"],
+                                                          "DNSName": "oakbox.tail-x.ts.net."}}}
         try:
-            self.assertEqual(box.ts_dns_name("100.94.44.25"), "minastirith.tail-x.ts.net")
-            self.assertEqual(box.ts_dns_name("100.94.44.26"), "")
+            self.assertEqual(box.ts_dns_name("100.64.0.12"), "oakbox.tail-x.ts.net")
+            self.assertEqual(box.ts_dns_name("100.64.0.13"), "")
         finally:
             box.sb.tailscale_status = orig
 

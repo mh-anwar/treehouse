@@ -92,18 +92,18 @@ class RebootHold(unittest.TestCase):
         self.addCleanup(setattr, adm, "run", orig_run)
         sb.pending_shutdown = lambda: time.time() + 3600
 
-        bad = adm.reboot_hold_set(sb.load_config(), {"op": "on", "until": "2000-01-01 00:00"}, "pippin")
+        bad = adm.reboot_hold_set(sb.load_config(), {"op": "on", "until": "2000-01-01 00:00"}, "ada")
         self.assertFalse(bad["ok"])
 
         until = time.strftime("%Y-%m-%d %H:%M", time.localtime(time.time() + 12 * 3600))
-        res = adm.reboot_hold_set(sb.load_config(), {"op": "on", "until": until}, "pippin")
+        res = adm.reboot_hold_set(sb.load_config(), {"op": "on", "until": until}, "ada")
         self.assertTrue(res["ok"])
         self.assertTrue(res["active"])
         self.assertTrue(res["cancelled"])
         self.assertIn(["/sbin/shutdown", "-c"], runs)
         self.assertTrue(os.path.exists(self.apt_file))
 
-        off = adm.reboot_hold_set(sb.load_config(), {"op": "off"}, "pippin")
+        off = adm.reboot_hold_set(sb.load_config(), {"op": "off"}, "ada")
         self.assertTrue(off["ok"])
         self.assertFalse(off["active"])
         self.assertFalse(os.path.exists(self.apt_file))

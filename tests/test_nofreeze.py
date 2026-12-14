@@ -262,7 +262,7 @@ class Checks(unittest.TestCase):
 class BootReason(unittest.TestCase):
     def test_reasons(self):
         clean = {"MESSAGE": "Journal stopped", "SYSLOG_IDENTIFIER": "systemd-journald"}
-        mid = {"MESSAGE": "Accepted publickey for pippin", "SYSLOG_IDENTIFIER": "sshd"}
+        mid = {"MESSAGE": "Accepted publickey for ada", "SYSLOG_IDENTIFIER": "sshd"}
         self.assertEqual(health.boot_reason("32", clean, []), "watchdog")   # WDIOF_CARDRESET wins
         self.assertEqual(health.boot_reason("0", mid, ["/var/lib/systemd/pstore/x/dmesg.txt"]), "panic")
         self.assertEqual(health.boot_reason("0", clean, []), "clean")
@@ -283,8 +283,8 @@ def base_g(**kw):
 class HealthProblems(unittest.TestCase):
     def test_treehouse_units_and_box_services_are_urgent(self):
         g = base_g(failed_units=["sharedbox-janitor.service", "cups.service"],
-                   stopped_services=[{"user": "pippin", "name": "agent-guard", "folder_gone": True,
-                                      "why": "its folder /home/pippin/.t3/worktrees/x no longer exists"}])
+                   stopped_services=[{"user": "ada", "name": "agent-guard", "folder_gone": True,
+                                      "why": "its folder /home/ada/.t3/worktrees/x no longer exists"}])
         p = health.problems(sbtestenv_cfg(), g, [])
         red = [m for l, m in p if l == "red"]
         self.assertTrue(any("sharedbox-janitor" in m for m in red))

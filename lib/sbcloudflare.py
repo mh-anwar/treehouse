@@ -168,7 +168,7 @@ def find_account(c, cfg, host=None):
 
 
 def team_names(host):
-    """Candidate Zero Trust team names, from the hostname's domain (anwar.app -> anwar, anwar-treehouse, ...)."""
+    """Candidate Zero Trust team names, from the hostname's domain (example.net -> example, example-treehouse, ...)."""
     base = re.sub(r"[^a-z0-9-]", "-", host.split(".")[-2] if host.count(".") >= 1 else host).strip("-")[:40] or "team"
     return [base, f"{base}-treehouse", f"{base}-box"] + [f"{base}-treehouse-{secrets.token_hex(2)}" for _ in range(3)]
 
@@ -239,7 +239,7 @@ def ssh_hostname(cfg, host, zone):
     """The SSH hostname (cloudflared access ssh -> tunnel -> sshd on localhost:22). SSH_HOST wins when set
     ("off" = no SSH through Cloudflare). Otherwise one that Cloudflare's free Universal SSL certificate covers
     (apex + one level of subdomain): ssh.<host> when <host> is the zone itself, else <first label>-ssh.<rest>
-    (treehouse.anwar.app -> treehouse-ssh.anwar.app; ssh.treehouse.anwar.app would need a paid certificate)."""
+    (treehouse.example.net -> treehouse-ssh.example.net; ssh.treehouse.example.net would need a paid certificate)."""
     want = (cfg.get("SSH_HOST") or "").strip().lower()
     if want == "off":
         return ""
