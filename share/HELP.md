@@ -501,6 +501,18 @@ involved); only process names and numbers are stored, never command lines, promp
   `~/me/telemetry.db` (table plan_usage) and sends them a `box msg` (Telegram relays it) at 80% and 90%.
   `box telemetry usage now` checks once; `off` stops it.
 
+@@ guard
+Claude Code here checks each shell command before it runs (`/usr/lib/sharedbox/sharedbox-cmd-guard`, a hook in
+`~/.claude/settings.json`) and refuses the few that defeat themselves on this machine, saying what to do instead:
+- `pkill -f PATTERN`, or `pgrep -f PATTERN` into `kill`: the pattern is also in your own shell's command line, so the
+  shell kills itself. Use `pkill -f '[s]erver.py'` (brackets around the first letter) or kill by PID.
+- `nohup`, `setsid`, `disown`: hidden processes nobody can see or stop, gone after the nightly restart. Servers:
+  `box serve add`; long jobs: your Bash tool's background mode.
+- `timeout` around a test or build: checks wait their turn here, and `timeout` kills them in the queue.
+- A loop that polls a background task's output file: you're told when it ends; the loop only blocks the chat.
+When a case really needs one of these, add the comment `# treehouse: ok` to the command. The user can remove the
+hook from `~/.claude/settings.json`; it isn't put back. Codex, Gemini and opencode have no guard: the rules say the same.
+
 @@ rules
 Every agent here (Claude, Codex, Gemini, opencode) loads the same rules from its own file (`~/.claude/CLAUDE.md`,
 `~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md`, `~/.config/opencode/AGENTS.md`). treehouse writes the part between its
@@ -511,6 +523,7 @@ Every agent here (Claude, Codex, Gemini, opencode) loads the same rules from its
   one machine at a time; to clear the rules, empty the file (a deleted file comes back from the other machines).
 - Text written after the `sharedbox:end` marker stays in that one file on that one machine: move it into
   `~/.sharedbox/rules.md` instead. Keep the file short: every agent session loads all of it.
+- Some rules are checked as commands run, not only written down (Claude Code): `box help guard`.
 
 @@ settings
 Everything on the user's dashboard ({portal}) has a command, so when they ask you for it, do it (add `--json` to read

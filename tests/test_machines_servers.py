@@ -338,6 +338,35 @@ class OwnRules(unittest.TestCase):
         self.assertEqual((r["changed"], self.rules("oakbox")), (False, "newer\n"))
 
 
+class GuardHook(unittest.TestCase):
+    def test_added_once_and_never_put_back(self):
+        home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, home)
+        self.addCleanup(setattr, box, "HOME", box.HOME)
+        box.HOME = home
+        p = os.path.join(home, ".claude", "settings.json")
+        os.makedirs(os.path.dirname(p))
+        with open(p, "w") as f:
+            json.dump({"theme": "dark", "hooks": {"PreToolUse": [{"matcher": "Edit", "hooks": []}]}}, f)
+        box.sync_guard_hook()
+        box.sync_guard_hook()
+        cfg = json.loads(read(p))
+        self.assertEqual(cfg["theme"], "dark")                                    # nothing else touched
+        pre = cfg["hooks"]["PreToolUse"]
+        self.assertEqual([g["matcher"] for g in pre], ["Edit", "Bash"])           # once
+        self.assertEqual(pre[1]["hooks"][0]["command"], box.GUARD_HOOK)
+        cfg["hooks"]["PreToolUse"] = pre[:1]                                      # the user takes it out
+        with open(p, "w") as f:
+            json.dump(cfg, f)
+        box.sync_guard_hook()
+        self.assertEqual(len(json.loads(read(p))["hooks"]["PreToolUse"]), 1)       # and it stays out
+        with open(p, "w") as f:
+            f.write("{not json")
+        os.unlink(os.path.join(home, ".sharedbox", "guard-hook-added"))
+        box.sync_guard_hook()
+        self.assertEqual(read(p), "{not json")                                    # a broken file is left alone
+
+
 class Netplan(unittest.TestCase):
     def test_wired_ports_get_dhcp_without_a_mac(self):
         text = read(os.path.join(ROOT, "etc", "netplan-wired.yaml"))

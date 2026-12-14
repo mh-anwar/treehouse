@@ -1,0 +1,80 @@
+#!/usr/bin/python3 -S
+"""cmd-guard: a Claude Code PreToolUse hook (Bash) for the few machine rules agents keep breaking even though their
+rule file says so. Each one has a measured cost on a shared machine, and each has an easy right way, which the
+refusal names. Everything else passes untouched; this never rewrites a command.
+
+  pkill -f / pgrep -f | kill  the pattern is also in the agent's own shell command line, so the shell kills itself
+                              (exit 143/144) and the tool call dies with no output. The [x]yz trick avoids it.
+  nohup / setsid / disown     a hidden background process: nobody can see or stop it from the dashboard, and it dies
+                              at the nightly restart. Servers: `box serve add`; long jobs: the Bash tool's background
+                              mode.
+  timeout around a check      checks wait their turn in the machine's queue, so `timeout` kills them while they wait.
+  a loop polling a background
+  task's output file          the agent is told when a background task ends; the loop only blocks the chat.
+
+`# treehouse: ok` anywhere in the command lets it run anyway (for the rare case the rule doesn't fit).
+Input: the hook's JSON on stdin. Output: nothing (allowed) or a deny decision. Never fails closed: any error allows.
+Stdlib only, no site packages (-S): it runs before every shell command, so it has to start in a few milliseconds."""
+
+import json
+import re
+import sys
+
+OVERRIDE = "treehouse: ok"
+# a command word: at the start, or after ; & | ( ` $( newline, or after then/do/else
+CMD = r"(?:^|[;&|(`\n]|\$\(|\b(?:then|do|else)\s)\s*"
+CHECKS = (r"heavy|npm|pnpm|yarn|bun|bunx|npx|pytest|cargo|go|make|gradle|\./gradlew|mvn|tsc|vitest|jest|uv|"
+          r"python[\d.]*\s+-m\s+(?:pytest|unittest)|docker\s+(?:build|compose|run)")
+
+RULES = (
+    (re.compile(CMD + r"pkill(?![^;&|\n]*\s-[a-zA-Z]*P)\s+(?:[^;&|\n]*\s)?(?:-[a-zA-Z0-9]*f[a-zA-Z0-9]*|--full)\s+(?:[^;&|\n]*\s)?['\"]?(?!\[)[^\s'\"]"),
+     "`pkill -f PATTERN` also matches this tool call's own shell (its command line contains PATTERN), so the shell "
+     "kills itself and the call fails with no output. Put brackets around the first letter so the pattern can't "
+     "match itself: `pkill -f '[s]erver.py'`, or kill by PID (`kill $(cat app.pid)`, `lsof -ti :PORT | xargs -r kill`)."),
+    (re.compile(CMD + r"pgrep\s+(?:[^;&|\n]*\s)?(?:-[a-zA-Z0-9]*f[a-zA-Z0-9]*|--full)\s+(?:[^;&|\n]*\s)?['\"]?(?!\[)[^\s'\"]"
+                r"[^\n]*\bkill\b"),
+     "`pgrep -f PATTERN` piped into kill also finds this tool call's own shell (its command line contains PATTERN), "
+     "so the shell kills itself. Use `pgrep -f '[s]erver.py'` (brackets around the first letter), or kill by PID "
+     "(`kill $(cat app.pid)`, `lsof -ti :PORT | xargs -r kill`)."),
+    (re.compile(CMD + r"(?:sudo\s+)?(?:nohup|setsid|disown)\b"),
+     "nohup/setsid/disown start a hidden process: nobody can see or stop it on the dashboard, and it is gone after "
+     "the nightly restart. A server: `box serve add NAME --about \"...\" --safe-to-stop -- CMD` (`box help servers`). "
+     "A long job: run it with your Bash tool's background mode (run_in_background) and you'll be told when it ends."),
+    (re.compile(CMD + r"timeout\s+(?:-\S+\s+)*[\d.]+[smhd]?\s+(?:env\s+\S+=\S+\s+)*(?:[\w.~-]*/)*(?:" + CHECKS + r")\b"),
+     "Don't wrap tests or builds in `timeout`: checks take turns on this machine, and `timeout` kills one while it "
+     "waits in line. Run it without `timeout`; if it may take over a minute, use your Bash tool's background mode."),
+)
+POLL = re.compile(r"\b(?:until|while)\b[^\n]*?/tasks/[^\s'\"]+\.output[^\n]*?\bsleep\b"
+                  r"|\b(?:until|while)\b[^\n]*?\bsleep\b[^\n]*?/tasks/[^\s'\"]+\.output", re.S)
+POLL_WHY = ("Don't poll a background task's output in a loop: you are told when a background task ends, and the "
+            "loop only blocks the chat. End your turn or do other work; read the output file when told it finished.")
+
+
+def decide(tool_input):
+    cmd = str(tool_input.get("command") or "")
+    if not cmd or OVERRIDE in cmd:
+        return None
+    for rx, why in RULES:
+        if rx.search(cmd):
+            return why
+    if not tool_input.get("run_in_background") and POLL.search(cmd):
+        return POLL_WHY
+    return None
+
+
+def main():
+    try:
+        ev = json.load(sys.stdin)
+        if ev.get("tool_name") != "Bash":
+            return
+        why = decide(ev.get("tool_input") or {})
+    except Exception:  # noqa: BLE001 - a broken guard must never block the agent
+        return
+    if why:
+        why += f" (If this case really needs it, add the comment `# {OVERRIDE}` to the command.)"
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                                 "permissionDecisionReason": why}}))
+
+
+if __name__ == "__main__":
+    main()
