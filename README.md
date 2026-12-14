@@ -65,7 +65,7 @@ A machine with Linux on it. Give treehouse to your agent (above) and it sets up 
 ## More
 
 - [INSTALL.md](INSTALL.md): the full install steps your agent follows.
-- [docs/multibox.md](docs/multibox.md): linking several machines. [docs/glossary.md](docs/glossary.md): the words
+- [docs/multibox.md](docs/multibox.md): linking several machines. [docs/laptop.md](docs/laptop.md): what an agent can suggest to make your own laptop faster. [docs/glossary.md](docs/glossary.md): the words
   treehouse uses.
 - [share/HELP.md](share/HELP.md): what `box help` tells agents, topic by topic.
 - [SECURITY.md](SECURITY.md): how access is checked, and how to report a vulnerability.
