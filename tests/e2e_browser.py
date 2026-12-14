@@ -221,6 +221,9 @@ ACCOUNTS = {  # what `box _portal status` would say for each account
                                         "accounts": {"claude": "alice.work@example.com"}, "claude_own": True},
                         "elmbox": {"ssh": False, "logins": {}}},
               "accounts": {"claude": "alice@example.com", "antigravity": "alice@gmail.example"},
+              "skills_repo": {"repo": "alice/skills", "state": {"repo": "alice/skills", "ok": True, "error": "",
+                                                                "skills": ["council", "pickup", "release-notes"],
+                                                                "conflicts": ["pickup"]}},
               "logins": {"claude": True, "codex": False, "gh": False, "t3connect": False, "antigravity": True},
               "servers": [{"name": "blog", "state": "running", "port": str(PORT_OF["alice"] + 3),
                            "about": "Alice's blog about the hackathon, read by the whole class", "keep": True,
@@ -586,7 +589,15 @@ def _fake_root(req):
                 "boxes_checked": NOW - 240,
                 "servers": [dict(s) for s in acct["servers"]],
                 "running": [dict(i) for i in RUNNING.get(name, [])],
-                **({"projects": json.loads(json.dumps(PROJECTS[name]))} if name in PROJECTS else {})}
+                **({"projects": json.loads(json.dumps(PROJECTS[name]))} if name in PROJECTS else {}),
+                **({"skills_repo": json.loads(json.dumps(acct["skills_repo"]))} if "skills_repo" in acct else {})}
+    if action == "skills-repo":  # "Your skills": a GitHub repo on every machine, or off
+        if key == "off":
+            acct["skills_repo"] = {"repo": "", "state": {}}
+            return {"ok": True, "message": "Your skills repo is off; its skills were removed (your own stay)."}
+        acct["skills_repo"] = {"repo": key, "state": {"repo": key, "ok": True, "error": "", "skills": ["council"],
+                                                      "conflicts": []}}
+        return {"ok": True, "message": f"1 skills from {key} are ready on treebox. New agent sessions pick them up."}
     if action == "projects":  # "Projects on all your boxes": on/off
         pj = PROJECTS.get(name) or {"projects": []}
         r = next((r for r in pj["projects"] if r["name"] == key), None)
@@ -1511,6 +1522,9 @@ def boxes_card(browser):
         for m in ("alice@example.com", "alice.work@example.com", "This machine's own account", "Not connected yet"):
             if m not in acct:
                 fail("alice", where, f"AI accounts table lacks {m!r}")
+        sk = s.page.locator("#skills").inner_text() if s.page.locator("#skills").count() else ""
+        if "3 skills from alice/skills" not in sk or "Yours is kept" not in sk:
+            fail("alice", where, f"Your skills card lacks the repo's skills: {sk[:200]!r}")
         if width == 1280:
             row = s.page.locator("#accounts tr", has_text="oakbox")
             press(s.page, row.locator("button", has_text="Sign in").last)
