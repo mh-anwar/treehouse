@@ -212,7 +212,7 @@ def submit_join(ip, who, username, key, email=""):
 def portal_call(ip, who, action, **kw):
     # logins wait ~25 s for a code; T3's very first start downloads it
     wait = {"status": 30, "t3": 240, "t3app": 240, "t3app-all": 290, "peer-login": 200, "peer-check": 120,
-            "skills-repo": 600}.get(action, 90)
+            "skills-repo": 600, "account-share": 300}.get(action, 90)
     if who.get("cf_jwt"):  # cloudflare mode: root re-verifies the Access token itself
         return spool_call(dict({"action": action, "cf_jwt": who["cf_jwt"]}, **kw), wait=wait)
     return spool_call(dict({"action": action, "ip": ip, "ts_id": who["id"]}, **kw), wait=wait)
@@ -407,6 +407,8 @@ background:var(--panel);padding:0 4px;border-radius:3px;line-height:1.3}.plot .y
 .mach .mw{margin-top:16px;padding-top:12px;border-top:1px solid var(--line);font-size:14px}.mach .mf{margin-top:8px}
 @media(max-width:620px){.mach .ms{grid-template-columns:repeat(2,minmax(0,1fr))}}
 form.skrepo .row{display:flex;gap:8px;align-items:center}form.skrepo input{flex:1;min-width:0;max-width:360px}
+form.acsh{display:flex;flex-wrap:wrap;align-items:center;gap:4px 6px;margin:8px 0 0}form.acsh label{margin:0;flex-basis:100%}
+form.acsh select{width:auto;max-width:calc(100% - 64px);text-overflow:ellipsis;padding:4px 8px;font-size:13px}
 table.acct th[scope=row]{font-size:14px;color:var(--fg);font-weight:600;white-space:nowrap}table.acct td{min-width:150px;overflow-wrap:anywhere}
 @media(max-width:560px){.tw:has(table.fr){margin:0;overflow:visible}table.fr{min-width:0!important}table.fr thead{display:none}
 table.fr tr{display:block;border-bottom:1px solid var(--line);padding:10px 0}table.fr tr:last-child{border:0}
@@ -1442,7 +1444,7 @@ OWNER_ACTIONS = ("serve-ctl", "serve-logs", "shared-ctl", "shared-logs", "runnin
                  "request-approve", "request-done", "request-decline", "self-update", "invite", "boost", "hackathon",
                  "msg", "where", "telegram", "telegram-setup", "restore", "projects",
                  "login", "code", "check", "peer-login", "peer-check",  # the owner's own AI / GitHub logins
-                 "peer-code", "logout", "peer-logout",  # per-machine AI accounts (Account tab)
+                 "peer-code", "logout", "peer-logout", "account-share",  # per-machine AI accounts (Account tab)
                  "skills-repo",  # the Account tab's "Your skills"
                  "serve-describe", "shared-describe", "running-ok", "project-keep", "issues",  # finish a job in place
                  "friend-suspend", "friend-resume", "friend-remove", "invite-revoke")  # the Friends tab
@@ -3141,7 +3143,42 @@ def ai_accounts_section(st, logins, btn, tok, base, slot=None):
     acc_here = st.get("accounts") or {}
     peers = {b: v for b, v in (st.get("boxes") or {}).items() if isinstance(v, dict)}
     multi = bool(peers)
+    # which subscription each machine uses, per provider: machines in one group share a sign-in ("" = shared)
+    def groups_of(k):
+        out = {here: str((st.get("account_groups") or {}).get(k, st.get("claude_group") or "" if k == "claude"
+                                                                 else here))}
+        for b, v in peers.items():
+            if v.get("ssh"):
+                ag = v.get("account_groups") if isinstance(v.get("account_groups"), dict) else {}
+                out[b] = str(ag.get(k, (v.get("claude_group") or "") if k == "claude" else b))
+        return out
+    groups = {k: groups_of(k) for k in keys}
 
+    def share_form(k, b, is_here):
+        gs = groups[k]
+        g = gs.get(b, "")
+        others = {}  # one "Same as ..." per other group, named by its machines
+        for m, mg in sorted(gs.items()):
+            if m != b and mg != g:
+                others.setdefault(mg, []).append(m)
+        mates = sorted(m for m, mg in gs.items() if m != b and mg == g)
+        shared = others.pop("", None)  # the shared group has its own entry
+        if not g:
+            cur = "all"
+        elif mates:
+            cur = mates[0]
+            others[g] = mates
+        else:
+            cur = "none"
+        opts = [("all", "Shared account" + (f" ({', '.join(shared)})" if shared else ""))] \
+            + [(ms[0], "Same as " + ", ".join(ms)) for ms in others.values()] + [("none", "Its own account")]
+        sel = "".join(f"<option value='{e(v)}'{' selected' if v == cur else ''}>{e(t)}</option>" for v, t in opts)
+        box_f = "" if is_here else f'<input type="hidden" name="box" value="{e(b)}">'
+        fid = f"ash-{k}-" + re.sub(r"[^a-z0-9-]", "", b)
+        return (f"<form method='post' action='{base}/me' class='acsh'>{hidden(tok, action='account-share', key=k)}"
+                f"{box_f}<label class='sub' for='{fid}'>Subscription</label><select id='{fid}' name='choice'>{sel}"
+                f"</select><button class='sm secondary' aria-label='Use this {e(ACCOUNT_LABEL[k])} subscription on "
+                f"{e(b)}'>Use</button></form>")
 
     def cell(k, b, is_here, ok, who, own):
         m = re.fullmatch(r"<td( class='mut')?>(.*)</td>", _cell(k, b, is_here, ok, who, own), re.S)
@@ -3154,17 +3191,16 @@ def ai_accounts_section(st, logins, btn, tok, base, slot=None):
         box_f = "" if is_here else f'<input type="hidden" name="box" value="{e(b)}">'
         if ok:
             name = e(who) if who else "Signed in"
-            note = ""
-            if k == "claude" and multi:
-                note = ("<div class='sub'>This machine's own account</div>" if own else
-                        "<div class='sub'>Shared across your machines</div>")
+            note = share_form(k, b, is_here) if multi else ""
             out_btn = ask(btn, "logout" if is_here else "peer-logout", f"Sign out of {label} on {b}",
                           f"Agents on {e(b)} stop using this {e(label)} account until you sign in again, maybe with a "
                           "different one.", k, box_f, go="Sign out", link=True)
             return f"<td><span class='dot ok'></span>{name}{note}<div class='sub'>{out_btn}</div></td>"
         verb = btn("login" if is_here else "peer-login", "Sign in", k, extra=box_f, primary=False, small=True,
                    attrs=f" aria-label='Sign in to {label} on {e(b)}'")
-        return f"<td><span class='dot'></span><span class='mut'>Not signed in</span><div style='margin-top:6px'>{verb}</div></td>"
+        share = share_form(k, b, is_here) if multi else ""
+        return (f"<td><span class='dot'></span><span class='mut'>Not signed in</span><div style='margin-top:6px'>{verb}"
+                f"</div>{share}</td>")
 
     trs = []
     trs.append(f"<tr><th scope='row'>{e(here)}<div class='sub'>this machine</div></th>" + "".join(
@@ -3181,9 +3217,9 @@ def ai_accounts_section(st, logins, btn, tok, base, slot=None):
             for k in keys) + "</tr>")
     checked = st.get("boxes_checked") or 0
     foot = ["Each machine keeps its own sign-ins, so you can use a different account on each one."]
-    if multi and "claude" in keys:
-        foot.append("A Claude sign-in is shared with your other machines unless a machine has its own. Signing in "
-                    "or out of Claude on one machine here gives that machine its own sign-in.")
+    if multi:
+        foot.append("Machines on the same subscription share one sign-in: sign in on one and the others get it. "
+                    "Signing out on one machine here gives that machine its own.")
     if "antigravity" in keys:
         foot.append("Gemini runs through Antigravity, Google's coding agent. To use it inside T3, turn on Antigravity in "
                     "T3's Settings, Providers, and sign in there "
@@ -4135,6 +4171,13 @@ class Handler(BaseHTTPRequestHandler):
                                        "That isn't a GitHub repo. Write it as yourname/skills or paste its link."})
             res = portal_call(ip, who, "skills-repo", key=repo)
             return self.after_post(ip, who, name, rec, dict(res, _view="skills"))
+        if action == "account-share":  # one machine's subscription for one provider: shared, its own, or another's
+            box, choice = form.get("box", ""), form.get("choice", "")
+            if key not in ACCOUNT_LABEL or not (choice in ("all", "none") or sb.BOX_NAME_RE.fullmatch(choice)) \
+                    or box and not sb.BOX_NAME_RE.fullmatch(box):
+                return self.after_post(ip, who, name, rec, {"ok": False, "error": "unknown machine", "_view": "ai-account"})
+            res = portal_call(ip, who, "account-share", key=key, choice=choice, **({"box": box} if box else {}))
+            return self.after_post(ip, who, name, rec, dict(res, _view="ai-account"))
         if action in ("peer-login", "peer-check", "peer-code", "peer-logout", "logout"):
             # the T3 app / ChatGPT on all this person's other machines, or one AI account on one machine (box)
             box = form.get("box", "")

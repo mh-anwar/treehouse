@@ -995,7 +995,8 @@ class YourBoxes(unittest.TestCase):
     def test_table_names_the_account_on_each_machine(self):
         st = {"box": "birchbox", "accounts": {"claude": "me@x.io"}, "boxes_checked": 1, "boxes": {
             "oakbox": {"ssh": True, "logins": {"claude": True, "codex": False, "antigravity": True},
-                            "accounts": {"claude": "work@y.io", "antigravity": "g@z.io"}, "claude_own": True},
+                            "accounts": {"claude": "work@y.io", "antigravity": "g@z.io"}, "claude_own": True,
+                            "account_groups": {"claude": "oakbox", "codex": "birchbox"}},
             "elmbox": {"ssh": False, "logins": {}}}}
         logins = {"claude": {"ok": True}, "codex": {"ok": False}, "antigravity": {"ok": False}}
         self.addCleanup(setattr, self.web, "HOST", self.web.HOST)
@@ -1005,7 +1006,14 @@ class YourBoxes(unittest.TestCase):
         self.assertEqual(list(rows), ["birchbox", "elmbox", "oakbox"])  # this one first, then by name
         self.assertIn("me@x.io", rows["birchbox"])
         self.assertIn("work@y.io", rows["oakbox"])  # a different Claude account on that machine
-        self.assertIn("This machine's own account", rows["oakbox"])
+        # subscription per machine and provider: oakbox has its own Claude, birchbox can join it ("Same as oakbox")
+        self.assertIn("<option value='none' selected>Its own account</option>", rows["oakbox"])
+        self.assertIn("<option value='all' selected>Shared account</option>", rows["birchbox"])
+        self.assertIn("<option value='oakbox'>Same as oakbox</option>", rows["birchbox"])
+        self.assertIn('name="box" value="oakbox"', rows["oakbox"])
+        # ChatGPT: oakbox is on this machine's subscription
+        self.assertIn("<option value='oakbox' selected>Same as oakbox</option>", rows["birchbox"])
+        self.assertIn('name="key" value="codex"', rows["birchbox"])
         self.assertIn("data-a='login' data-k='codex'", rows["birchbox"])       # sign in here
         self.assertIn("data-a='peer-login' data-k='codex'", rows["oakbox"])  # sign in there
         self.assertIn("data-a='peer-logout' data-k='claude'", rows["oakbox"])
@@ -1017,7 +1025,7 @@ class YourBoxes(unittest.TestCase):
         page = self.web.ai_accounts_section({"box": "solo", "boxes": {}}, {"codex": {"ok": True}}, self.btn, "t", "")
         self.assertIn(self.web.here_name(), page)  # the page's one name for this machine, whatever status says
         self.assertNotIn("solo", page)
-        self.assertNotIn("Shared across your machines", page)
+        self.assertNotIn("Subscription", page)
 
     def test_peer_card(self):
         res = {"ok": True, "key": "t3connect", "boxes": [

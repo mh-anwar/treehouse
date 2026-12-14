@@ -19,8 +19,12 @@ Each machine keeps its own sign-ins, and the user may use a different account on
 - `box login KEY --on MACHINE` signs in on another of their machines (prints that machine's link; for Claude and
   Antigravity finish with `printf %s CODE | box login KEY --on MACHINE --code`). `box login KEY --logout [--on
   MACHINE]` signs out there so another account can sign in.
-- A Claude sign-in is copied to the user's machines that don't have their own; signing in or out of Claude for one
-  machine (`--on`, `--logout`) makes that machine keep its own account. ChatGPT and Antigravity are never copied.
+- Subscriptions (claude, codex, antigravity): machines in one group share a sign-in for that provider (copied
+  between them; the newest wins). Claude starts shared by all machines, ChatGPT and Google start with each machine
+  on its own. For two machines on one subscription and a third on another: `box login KEY --machines` shows the
+  groups; `box login KEY --share-with all|none|MACHINE [--on MACHINE]` moves a machine to the shared one, its own,
+  or the same one as MACHINE, and copies that group's sign-in there at once. Signing out on one machine gives it
+  its own again.
   `box login codex --other-boxes` starts ChatGPT (or the T3 app) on every other machine at once.
 - Antigravity inside T3: T3 keeps its own sign-in; the user turns it on in T3's Settings > Providers > Antigravity
   and signs in there once more.
@@ -543,7 +547,8 @@ results). Never send them to the page for something listed here.
 - Messages and status: `box msg` (`box help msg`), `box where --set "..."`, `box where --private|--public`.
 - Servers and what's running: `box serve` (with `describe`, `keep NAME on|off`, `hackathon NAME pause|keep`),
   `box shared`, `box running`; `box running stop KEY` only when the user asks.
-- AI accounts on each machine: `box login KEY --on MACHINE`, `box login KEY --logout [--on MACHINE]`.
+- AI accounts on each machine: `box login KEY --on MACHINE`, `box login KEY --logout [--on MACHINE]`; which
+  subscription each machine uses: `box login KEY --share-with all|none|MACHINE [--on MACHINE]`.
 - Your skills (a GitHub skills repo on every machine): `box skills repo NAME/skills|off|sync`.
 - Projects on all your machines: `box projects everywhere NAME on|off`. Archived projects: `box restore [NAME]`.
 - Teammates' agents in your T3: `box teammates ls`, `box teammates allow NAME --access read-only|approval-required|

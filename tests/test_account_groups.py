@@ -1,0 +1,193 @@
+"""AI subscriptions across machines (Claude, ChatGPT, Google): a sign-in is copied only between machines in the same
+group for that provider, and `box login KEY --share-with` moves a machine between groups. Other machines are faked
+(no SSH).
+    python3 -m unittest tests.test_account_groups -v"""
+
+import argparse
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from unittest import mock
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "lib"))
+import sbtestenv  # noqa: E402,F401  (first: shared conf/state for the run)
+
+TMP = tempfile.mkdtemp(prefix="sbaccounts-")
+_home, os.environ["HOME"] = os.environ.get("HOME"), TMP
+loader = importlib.machinery.SourceFileLoader("box_account_groups", os.path.join(ROOT, "lib", "box"))
+box = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+_argv, sys.argv = sys.argv, ["box"]
+loader.exec_module(box)
+sys.argv = _argv
+if _home is not None:
+    os.environ["HOME"] = _home
+
+TOK = "sk-ant-oat01-" + "a" * 40
+OLD = "sk-ant-oat01-" + "b" * 40
+
+
+def codex(rt, refreshed):
+    return json.dumps({"auth_mode": "chatgpt", "OPENAI_API_KEY": None, "last_refresh": refreshed,
+                       "tokens": {"id_token": "x", "access_token": "y", "refresh_token": rt, "account_id": "acc"}})
+
+
+class Fleet:
+    """Other machines as box sees them over SSH: {name: {key: {"group", "age", "text"}}}; old=True: an older treehouse
+    that only knows Claude ("own")."""
+
+    def __init__(self, **machines):
+        self.m = machines
+        self.calls = []
+
+    def __call__(self, peer, cmd, input_text=None, timeout=120):
+        self.calls.append((peer, cmd))
+        p = self.m[peer]
+        parts = cmd.split()
+        act = parts[2]
+        if act == "accounts-info":
+            if p.get("old"):
+                return {"ok": False, "error": "unknown action"}
+            return {"ok": True, "accounts": {k: {"group": v["group"], "age": v["age"]}
+                                             for k, v in p.items() if k != "old"}}
+        if act == "claude-token-info":
+            c = p["claude"]
+            return {"ok": True, "mtime": c["age"], "own": bool(c["group"])}
+        if act in ("account-put", "claude-token-put"):
+            req = json.loads(input_text)
+            k = req.get("key", "claude")
+            v = p[k]
+            age = req.get("age", req.get("mtime"))
+            mine = v["group"] if not p.get("old") else ("x" if v["group"] else "")
+            if mine != req.get("group", "") or age <= v["age"]:
+                return {"ok": True, "kept": True}
+            v.update(text=req.get("text", req.get("token")), age=age)
+            return {"ok": True}
+        if act == "account-group-set":
+            v = p[parts[3]]
+            g = "" if parts[4] == "-" else parts[4]
+            if g != v["group"]:
+                v.update(group=g, age=min(v["age"], 1))
+            return {"ok": True}
+        if act == "account-push":
+            k = parts[3]
+            for q, other in self.m.items():
+                o = other.get(k)
+                if q != peer and o and o["group"] == p[k]["group"] and o["age"] < p[k]["age"]:
+                    o.update(text=p[k]["text"], age=p[k]["age"])
+            return {"ok": True}
+        return {"ok": False, "error": "unknown action"}
+
+
+def acct(group="", age=0, text=None):
+    return {"group": group, "age": age, "text": text}
+
+
+class AccountGroups(unittest.TestCase):
+    def setUp(self):
+        for f in (*box.ACCOUNT_FILES.values(), box.ACCOUNTS_CONF, box.CLAUDE_OWN, box.FED_STATE):
+            if os.path.exists(f):
+                os.unlink(f)
+        for p in (mock.patch.object(box, "me_box", return_value="birchbox"), mock.patch.object(box, "fed_nudge")):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def fleet(self, **machines):
+        f = Fleet(**machines)
+        for p in (mock.patch.object(box, "fed_remote_json", f),
+                  mock.patch.object(box, "fed_peers", return_value={m: "" for m in machines}),
+                  mock.patch.object(box, "portal_logged_in", return_value=True)):
+            p.start()
+            self.addCleanup(p.stop)
+        return f
+
+    def write(self, key, text, age):
+        box.account_write(key, text, age)
+
+    def test_defaults_claude_shared_others_own(self):
+        self.assertEqual(box.account_group("claude"), "")
+        self.assertEqual(box.account_group("codex"), "birchbox")
+        self.assertEqual(box.account_group("antigravity"), "birchbox")
+
+    def test_claude_push_only_within_the_group(self):
+        self.write("claude", TOK, 2000)
+        f = self.fleet(oakbox={"claude": acct("", 1000, OLD)},          # shared, older: gets it
+                       elmbox={"claude": acct("elmbox", 0)},            # its own: never
+                       ashbox={"claude": acct("", 3000, OLD)},          # newer already: kept
+                       yewbox={"claude": acct("yewbox", 0), "old": True})  # older treehouse with its own
+        notes = []
+        box.account_push(sorted(f.m), notes)
+        self.assertEqual(f.m["oakbox"]["claude"]["text"], TOK)
+        self.assertIsNone(f.m["elmbox"]["claude"]["text"])
+        self.assertEqual(f.m["ashbox"]["claude"]["text"], OLD)
+        self.assertIsNone(f.m["yewbox"]["claude"]["text"])
+        self.assertEqual(notes, ["Claude sign-in copied to oakbox"])
+
+    def test_chatgpt_two_machines_on_one_subscription_one_on_another(self):
+        self.write("codex", codex("rt-1", "2026-12-01T00:00:00Z"), 5)
+        f = self.fleet(oakbox={"codex": acct("oakbox", 0)},
+                       elmbox={"codex": acct("elmbox", 1_800_000_000, codex("rt-e", "2027-01-15T00:00:00Z"))})
+        # by default nothing is copied: every machine has its own ChatGPT account
+        box.account_push(sorted(f.m))
+        self.assertIsNone(f.m["oakbox"]["codex"]["text"])
+        # oakbox uses the same subscription as this machine: our sign-in goes there at once
+        os.makedirs(os.path.dirname(box.FED_STATE), exist_ok=True)
+        box.sb.write_json(box.FED_STATE, {"peers": {"oakbox": {"ssh": True}, "elmbox": {"ssh": True}}})
+        res = box.account_share("codex", "birchbox", "oakbox")
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(f.m["oakbox"]["codex"]["group"], "birchbox")
+        self.assertIn("rt-1", f.m["oakbox"]["codex"]["text"])
+        self.assertNotIn("rt-1", f.m["elmbox"]["codex"]["text"])  # elmbox keeps its own
+        # this machine refreshes (Codex rotated the refresh token): the tick copies the new one to oakbox
+        self.write("codex", codex("rt-2", "2026-12-10T00:00:00Z"), 6)
+        with mock.patch.object(box.sb, "boxes", return_value={"birchbox": "", "oakbox": "", "elmbox": ""}):
+            box.account_tick()
+        self.assertIn("rt-2", f.m["oakbox"]["codex"]["text"])
+        # a sign-in from elmbox's subscription is refused here
+        out = box.account_put({"key": "codex", "group": "elmbox", "age": 2_000_000_000, "text": codex("rt-e", "x")})
+        self.assertTrue(out.get("kept"))
+
+    def test_joining_a_group_takes_its_sign_in(self):
+        self.write("antigravity", json.dumps({"token": {"refresh_token": "mine"}}), 2000)
+        f = self.fleet(oakbox={"antigravity": acct("oakbox", 9000, json.dumps({"token": {"refresh_token": "oak"}}))})
+        res = box.account_share("antigravity", "oakbox")
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(box.account_group("antigravity"), "oakbox")
+        self.assertEqual(box.account_age("antigravity"), 1)  # ours is now the oldest in that group
+        self.assertIn(("oakbox", "box _portal account-push antigravity"), f.calls)
+        self.assertIn("copied from oakbox", res["message"])
+        # oakbox's push arrives: taken, and no longer marked stale
+        self.assertEqual(box.account_put({"key": "antigravity", "group": "oakbox", "age": 9000,
+                                          "text": json.dumps({"token": {"refresh_token": "oak"}})}), {"ok": True})
+        self.assertEqual(box.account_age("antigravity"), 9000)
+
+    def test_sign_out_leaves_the_group(self):
+        self.write("claude", TOK, 2000)
+        box.portal_logout("claude")
+        g = box.account_group("claude")
+        self.assertTrue(g.startswith("birchbox-"), g)
+        self.assertTrue(os.path.exists(box.CLAUDE_OWN))  # older machines don't copy into it either
+
+    def test_older_machine_asking_for_claude(self):
+        self.write("claude", OLD, 1000)
+        box.set_account_group("claude", "elmbox")
+
+        def put(req):
+            out = io.StringIO()
+            with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(req))), redirect_stdout(out):
+                box.cmd_portal(argparse.Namespace(action="claude-token-put", key=None, arg=None))
+            return json.loads(out.getvalue())
+        self.assertTrue(put({"token": TOK, "mtime": 9000})["kept"])  # no group = shared
+        self.assertNotIn("kept", put({"token": TOK, "mtime": 9000, "group": "elmbox"}))
+        self.assertEqual(box.fed_read(box.CLAUDE_TOKEN).strip(), TOK)
+
+
+if __name__ == "__main__":
+    unittest.main()
