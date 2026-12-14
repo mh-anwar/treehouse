@@ -153,11 +153,11 @@ say "files"
 do_ install -d -m 755 "$LIB" "$SHARE" "$ETC"
 for f in sbcommon.py sbclean.py sbweekly.py sbmail.py sbaudit.py sbdistro.py sbqr.py sbaccess.py sbcloudflare.py sbshared.py sbconnect.py sbteam.py sbmulti.py sbfed.py sbrunning.py sbmsg.py sbwhere.py sbtelegram.py sbprojects.py sbme.py sbtelemetry.py sbreport.py sbhackathon.py sbdbidle.py sbcheckq.py; do do_ install -m 644 "$SRC/lib/$f" "$LIB/$f"; done
 for f in box sharedbox-admin sharedbox-janitor sharedbox-web sharedbox-tools sharedbox-health sharedbox-update \
-         sharedbox-gate sharedbox-tune sharedbox-backup sharedbox-checkq sharedbox-netguard; do
+         sharedbox-gate sharedbox-tune sharedbox-backup sharedbox-checkq sharedbox-netguard sharedbox-cmd-guard; do
     do_ install -m 755 "$SRC/lib/$f" "$LIB/$f"
 done
 # shell helpers (bin/: not Python, so they stay out of lib/'s lint and compile checks)
-for f in sharedbox-docker sharedbox-heavy sharedbox-agent-guard sharedbox-cmd-guard; do do_ install -m 755 "$SRC/bin/$f" "$LIB/$f"; done
+for f in sharedbox-docker sharedbox-heavy sharedbox-agent-guard; do do_ install -m 755 "$SRC/bin/$f" "$LIB/$f"; done
 do_ install -m 644 "$SRC/share/AGENTS.md" "$SHARE/AGENTS.md"
 do_ install -m 644 "$SRC/share/HELP.md" "$SHARE/HELP.md"
 do_ install -m 755 "$SRC/share/cloudflare-setup.sh" "$SHARE/cloudflare-setup.sh"
