@@ -1588,12 +1588,11 @@ def cmd_rules_import(a):
 
 
 def load_cmd_guard():
-    """bin/sharedbox-cmd-guard as a module (installed next to box, or in the repo's bin/), or None."""
+    """lib/sharedbox-cmd-guard as a module (next to box, installed or in the repo), or None."""
     import importlib.machinery
     import importlib.util
     here = os.path.dirname(os.path.realpath(__file__))
-    for p in (os.path.join(here, "sharedbox-cmd-guard"), os.path.join(here, "..", "bin", "sharedbox-cmd-guard"),
-              GUARD_HOOK):
+    for p in (os.path.join(here, "sharedbox-cmd-guard"), GUARD_HOOK):
         if os.path.exists(p):
             loader = importlib.machinery.SourceFileLoader("cmd_guard", p)
             mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("cmd_guard", loader))
@@ -4644,7 +4643,7 @@ def sync_claude_hook():
     open(CLAUDE_HOOK_MARK, "a").close()
 
 
-GUARD_HOOK = "/usr/lib/sharedbox/sharedbox-cmd-guard"  # bin/sharedbox-cmd-guard: refuses a few self-defeating commands
+GUARD_HOOK = "/usr/lib/sharedbox/sharedbox-cmd-guard"  # lib/sharedbox-cmd-guard: refuses a few self-defeating commands
 
 
 def sync_guard_hook():

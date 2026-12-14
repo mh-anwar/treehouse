@@ -1,4 +1,4 @@
-"""bin/sharedbox-cmd-guard: refuses the few commands that defeat themselves on a shared machine, lets everything
+"""lib/sharedbox-cmd-guard: refuses the few commands that defeat themselves on a shared machine, lets everything
 else through. Cases are shapes agents really ran."""
 
 import importlib.machinery
@@ -9,7 +9,7 @@ import subprocess
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PATH = os.path.join(ROOT, "bin", "sharedbox-cmd-guard")
+PATH = os.path.join(ROOT, "lib", "sharedbox-cmd-guard")
 loader = importlib.machinery.SourceFileLoader("cmd_guard", PATH)
 guard = importlib.util.module_from_spec(importlib.util.spec_from_loader("cmd_guard", loader))
 loader.exec_module(guard)
