@@ -1225,6 +1225,7 @@ TOPIC_LINES = {  # `box help`: one line per topic (a test checks every topic has
     "where": "where someone is, and your own status",
     "me": "the user's own agent history (~/me)",
     "telemetry": "what the machine did minute by minute",
+    "rules": "the rules every agent gets, and the user's own rules on all their machines",
     "settings": "everything on the dashboard, as commands",
     "words": "the words treehouse uses with people",
     "commands": "every box command, one line each",
@@ -1300,7 +1301,7 @@ def updates_text():
 
 
 def sync_agent_files(notices=()):
-    block = f"{BEGIN}\n{render_rules(notices)}{team_rules()}\n{END}"
+    block = f"{BEGIN}\n{render_rules(notices)}{team_rules()}{own_rules_section()}\n{END}"
     for rel in AGENT_FILES:
         p = os.path.join(HOME, rel)
         try:
@@ -1486,8 +1487,120 @@ def cmd_tune(a):
              + (["--json"] if a.json else []))
 
 
+def own_rules_path():
+    return os.path.join(HOME, ".sharedbox", "rules.md")
+
+
+OWN_RULES_MAX = 16_000  # bytes: it's loaded in every agent session, so a runaway file must not swamp them
+
+
+def own_rules_read():
+    """(text, mtime) of the user's own rules file, or (None, 0) when there isn't one."""
+    try:
+        with open(own_rules_path()) as f:
+            return f.read(), os.stat(own_rules_path()).st_mtime
+    except OSError:
+        return None, 0
+
+
+def own_rules_section():
+    """The user's own rules for the managed agent block ("" when they have none). They live in one file,
+    ~/.sharedbox/rules.md, copied to all their machines, so every agent (Claude, Codex, Gemini, opencode) on every
+    machine gets the same text and nobody keeps several files in step by hand."""
+    text, _ = own_rules_read()
+    text = (text or "").strip()
+    if not text:
+        return ""
+    if len(text.encode()) > OWN_RULES_MAX:
+        text = text.encode()[:OWN_RULES_MAX].decode(errors="ignore").rsplit("\n", 1)[0] + \
+            f"\n(cut at {OWN_RULES_MAX // 1000} KB: the rest of ~/.sharedbox/rules.md is not loaded)"
+    return ("\n\n## The user's own rules\nFrom `~/.sharedbox/rules.md`, the same on all their machines; change them "
+            "there, never here (`box help rules`).\n\n" + text + "\n")
+
+
+def own_rules_write(text, mtime):
+    """Put this text in the rules file with the given time (the time of the edit it came from), atomically."""
+    os.makedirs(os.path.dirname(own_rules_path()), mode=0o700, exist_ok=True)
+    tmp = f"{own_rules_path()}.tmp-{os.getpid()}"
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        f.write(text)
+    os.utime(tmp, (mtime, mtime))
+    os.replace(tmp, own_rules_path())
+
+
+def own_rules_sync(peers):
+    """Make the rules file the same on all this person's machines: the most recently edited copy wins (an emptied
+    file counts as an edit; a machine with no file yet just receives). Then refresh this machine's agent files.
+    Returns {machine: "same" | "sent" | "received" | error text}."""
+    text, mtime = own_rules_read()
+    there = {}
+    for name, dest in peers.items():
+        r = fed_remote_json(dest, "box _rules-export", timeout=60)
+        if not r.get("ok"):
+            there[name] = {"error": "needs a treehouse update" if "invalid choice" in str(r.get("error")) else
+                           str(r.get("error") or "no answer")}
+        else:
+            there[name] = r
+    out = {}
+    newest = max((r for r in there.values() if r.get("text") is not None and "error" not in r),
+                 key=lambda r: r.get("mtime") or 0, default=None)
+    if newest and (text is None or newest["mtime"] > mtime) and newest["text"] != text:
+        own_rules_write(newest["text"], newest["mtime"])
+        text, mtime = newest["text"], newest["mtime"]
+        for name, r in there.items():
+            if r is newest:
+                out[name] = "received"
+    for name, r in there.items():
+        if name in out:
+            continue
+        if "error" in r:
+            out[name] = r["error"]
+        elif text is None or r.get("text") == text:
+            out[name] = "same" if r.get("text") == text else "has rules, this machine none"
+        else:
+            p = fed_remote_json(peers[name], "box _rules-import", json.dumps({"text": text, "mtime": mtime}), timeout=60)
+            out[name] = "sent" if p.get("changed") else ("same" if p.get("ok") else str(p.get("error") or "no answer"))
+    sync_agent_files(rule_notices())
+    return out
+
+
+def cmd_rules_export(a):
+    """Another of this person's machines asks for the rules file (`box rules sync`, the ~15-minute tick)."""
+    text, mtime = own_rules_read()
+    print(json.dumps({"ok": True, "text": text, "mtime": mtime}))
+
+
+def cmd_rules_import(a):
+    """Another of this person's machines sends a newer rules file. Kept only if it really is newer."""
+    try:
+        req = json.loads(sys.stdin.read(OWN_RULES_MAX * 4))
+        text, mtime = str(req["text"]), float(req["mtime"])
+    except (ValueError, KeyError, TypeError):
+        print(json.dumps({"ok": False, "error": "bad request"}))
+        return
+    cur, cur_m = own_rules_read()
+    changed = cur != text and (cur is None or mtime > cur_m)
+    if changed:
+        own_rules_write(text, mtime)
+        sync_agent_files(rule_notices())
+    print(json.dumps({"ok": True, "changed": changed}))
+
+
 def cmd_rules(a):
-    print(render_rules())
+    if a.op == "sync":
+        res = own_rules_sync(projects_peers())
+        if a.json:
+            print(json.dumps({"ok": True, "machines": res}))
+            return
+        text, _ = own_rules_read()
+        print(f"Your own rules ({own_rules_path()}): " + ("none yet" if text is None else f"{len(text.encode())} bytes")
+              + "; this machine's agent files are up to date.")
+        for name, st in res.items():
+            print(f"  {name}: {st}")
+        if not res:
+            print("  (this is your only machine)")
+        return
+    print(render_rules() + team_rules() + own_rules_section())
 
 
 # ---------- T3 Code (web UI for agents) ----------
@@ -4985,6 +5098,10 @@ def cmd_me_tick(a):
         if peers:
             import sbmulti
             sbme.pull(HOME, peers, sbmulti.SSH_OPTS)
+        try:
+            own_rules_sync(peers)
+        except Exception as e:  # noqa: BLE001 - the rules copy never stops the history pass
+            print(f"rules: {e!r}", file=sys.stderr)
         ran = True
     try:
         telemetry_tick()
@@ -5497,7 +5614,12 @@ def build_parser():
     x.set_defaults(fn=cmd_clean)
     x = s.add_parser("restore", help="put an archived project back in ~ (lists them without NAME)")
     x.add_argument("name", nargs="?"); x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_restore)
-    s.add_parser("rules", help="the rules your agents are given here (box help has the details)").set_defaults(fn=cmd_rules)
+    x = s.add_parser("rules", help="the rules your agents are given here; sync: copy your own rules "
+                     "(~/.sharedbox/rules.md) to all your machines now (box help rules)")
+    x.add_argument("op", nargs="?", default="show", choices=["show", "sync"])
+    x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_rules)
+    s.add_parser("_rules-export").set_defaults(fn=cmd_rules_export)  # another of your machines, over SSH
+    s.add_parser("_rules-import").set_defaults(fn=cmd_rules_import)  # another of your machines, over SSH
     x = s.add_parser("hackathon", help="develop freely until a set time: open installs; check [--fix]: every machine ready")
     x.add_argument("op", nargs="?", choices=["status", "on", "off", "check"])
     x.add_argument("--until", help='local end time, "YYYY-MM-DD HH:MM"')

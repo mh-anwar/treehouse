@@ -1,6 +1,7 @@
 # Machine rules ({host})
 
 You run on **{host}**, a remote Linux machine, as user `{user}`. Details: `box help <topic>` (`box help` lists them).
+A rule the user wants kept for every agent goes in `~/.sharedbox/rules.md` (`box help rules`).
 
 ## The user is not at this machine
 - They use their own device: give `http://{ip}:<port>` URLs (never `localhost`) and make servers listen on `0.0.0.0`.
