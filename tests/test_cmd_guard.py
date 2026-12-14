@@ -26,6 +26,8 @@ DENY = [
     "cd web && timeout 240 npm test",
     "until grep -q '^done' /tmp/claude-1000/x/tasks/b1.output; do sleep 10; done; cat /tmp/claude-1000/x/tasks/b1.output",
     "while kill -0 4242 2>/dev/null; do sleep 5; done; head -80 /tmp/claude-1000/x/tasks/b7.output",
+    "cat > run.sh <<'EOF'\nnode app.js\nEOF\nnohup ./run.sh &",                      # after the body: a command
+    "python3 - <<-PY\n\tprint(1)\n\tPY\npkill -f 'node app'",
 ]
 ALLOW = [
     "pkill -f '[s]erver.py'",
@@ -39,6 +41,8 @@ ALLOW = [
     "echo 'use setsid carefully' > notes.txt",
     "pkill -f server.py  # treehouse: ok",
     "",
+    "cat > NOTES.md <<'EOF'\n- hide processes with `nohup`, or `pkill -f` yourself\nEOF\necho ok",
+    "git commit -q -F - <<EOF\nguard: refuse nohup and timeout npm test\nEOF",
 ]
 
 
