@@ -6,7 +6,11 @@ alerts and Dependabot); here it's the software every agent session on the machin
 Two free sources, no keys:
 - OSV.dev (api.osv.dev): which installed package versions have a published advisory (npm, PyPI, Go, crates.io).
 - CISA's Known Exploited Vulnerabilities list: the small set being exploited right now. A finding whose CVE is on
-  it is "exploited" and alerts at once.
+  it is "exploited" and alerts at once, unless CISA's entry is about another maker's program: one CVE can cover the
+  original library and an independent port (Google's C Brotli and a Go rewrite), and attacks on the first say
+  nothing about the second. A package with an owner in its name (a Go module's GitHub account, an npm scope, a
+  Maven group) counts as exploited only when that owner matches CISA's vendor or product; otherwise the finding
+  keeps its own severity and notes `exploited_elsewhere`.
 
 Advisory databases lag: an exploited CVE can be on CISA's list before any advisory names the package (OSV may only
 have the CVE record, with the fixed versions as text). So every recent KEV entry whose product is the name of an
@@ -344,6 +348,35 @@ def norm(s):
     return re.sub(r"[^a-z0-9]+", "", str(s).lower())
 
 
+CODE_HOSTS = {"github.com", "gitlab.com", "bitbucket.org", "codeberg.org", "git.sr.ht"}
+
+
+def pkg_owner(eco, name):
+    """Who publishes a package, when its name says so: a Go module's account or domain, an npm scope, a Maven group.
+    None for names without an owner (most npm, PyPI and crates packages)."""
+    if eco == "Go" and "/" in name:
+        parts = name.split("/")
+        if parts[0] in CODE_HOSTS and len(parts) > 1:
+            return parts[1]
+        labels = parts[0].split(".")
+        return labels[-2] if len(labels) >= 2 else None
+    if eco == "npm" and name.startswith("@") and "/" in name:
+        return name[1:].split("/")[0]
+    if eco == "Maven" and ":" in name:
+        return name.split(":")[0]
+    return None
+
+
+def kev_applies(entry, eco, name):
+    """Whether CISA's exploited entry is about this package rather than another maker's program with the same bug
+    (see the module doc). Without an owner in the package's name, or without a vendor in the entry: yes."""
+    owner = norm(pkg_owner(eco, name) or "")
+    vendor, product = norm(entry.get("vendorProject") or ""), norm(entry.get("product") or "")
+    if not owner or not vendor:
+        return True
+    return vendor in owner or owner in vendor or bool(product) and product in owner
+
+
 def scan(inv, kev, cache_dir, fetch=http_json, now=None):
     """Findings, most urgent first: [{eco, name, version, id, aliases, severity, exploited, summary, fixed,
     used_by: [[owner, tool], ...]}]."""
@@ -356,10 +389,16 @@ def scan(inv, kev, cache_dir, fetch=http_json, now=None):
             ids = {vid, *(rec.get("aliases") or [])}
             cves = sorted(i for i in ids if i.startswith("CVE-"))
             seen.update((c, eco, name, ver) for c in cves)
-            findings.append({"eco": eco, "name": name, "version": ver, "id": vid, "aliases": sorted(ids - {vid}),
-                             "severity": severity(rec), "exploited": any(c in kev for c in cves),
-                             "summary": (rec.get("summary") or rec.get("details") or "")[:200],
-                             "fixed": fixed_for(rec, eco, name, ver), "used_by": inv[key]})
+            listed = [kev[c] for c in cves if c in kev]
+            here = [e for e in listed if kev_applies(e, eco, name)]
+            f = {"eco": eco, "name": name, "version": ver, "id": vid, "aliases": sorted(ids - {vid}),
+                 "severity": severity(rec), "exploited": bool(here),
+                 "summary": (rec.get("summary") or rec.get("details") or "")[:200],
+                 "fixed": fixed_for(rec, eco, name, ver), "used_by": inv[key]}
+            if listed and not here:
+                e = listed[0]
+                f["exploited_elsewhere"] = " ".join(x for x in (e.get("vendorProject"), e.get("product")) if x)
+            findings.append(f)
     # exploited CVEs no advisory ties to a package yet: the KEV product is an installed package's name
     by_name = {}
     for k in inv:
@@ -369,7 +408,7 @@ def scan(inv, kev, cache_dir, fetch=http_json, now=None):
         if str(e.get("dateAdded") or "") < cutoff:
             continue
         keys = by_name.get(norm(e.get("product"))) or []
-        keys = [k for k in keys if (cve, *k) not in seen]
+        keys = [k for k in keys if (cve, *k) not in seen and kev_applies(e, k[0], k[1])]
         if not keys:
             continue
         try:

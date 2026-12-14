@@ -113,6 +113,24 @@ class Scan(unittest.TestCase):
         sbvulns.scan(inv, {}, self.d, fake)                                           # the record comes from the cache
         self.assertEqual(sum(u.startswith(sbvulns.OSV_VULN) for u in fake.calls), 1)
 
+    def test_cisa_entry_for_another_makers_program_is_not_exploited_here(self):
+        """One CVE covers the original C library (on CISA's list) and an independent Go port (a memory-use bug):
+        the port's finding keeps its own severity and only notes where the attacks are."""
+        inv = {("Go", "github.com/someone/brotli", "v1.1.2"): [("ada", "go install scanner")],
+               ("npm", "@vitejs/plugin-x", "1.0.0"): [("ada", "npm -g x")]}
+        fake = Fake(batch={("Go", "github.com/someone/brotli", "v1.1.2"): ["GO-2099-1"],
+                           ("npm", "@vitejs/plugin-x", "1.0.0"): ["GHSA-cccc"]},
+                    vulns={"GO-2099-1": {"id": "GO-2099-1", "aliases": ["CVE-2099-5"], "summary": "excess memory"},
+                           "GHSA-cccc": {"id": "GHSA-cccc", "aliases": ["CVE-2099-6"], "summary": "rce"}})
+        kev = {"CVE-2099-5": {"cveID": "CVE-2099-5", "vendorProject": "Google", "product": "Brotli"},
+               "CVE-2099-6": {"cveID": "CVE-2099-6", "vendorProject": "Vitejs", "product": "Vite"}}
+        f = {x["name"]: x for x in sbvulns.scan(inv, kev, self.d, fake)}
+        self.assertFalse(f["github.com/someone/brotli"]["exploited"])
+        self.assertEqual(f["github.com/someone/brotli"]["exploited_elsewhere"], "Google Brotli")
+        self.assertTrue(f["@vitejs/plugin-x"]["exploited"])                        # the scope is the vendor
+        self.assertTrue(sbvulns.kev_applies({"vendorProject": "Google", "product": "Brotli"}, "PyPI", "brotli"))
+        self.assertTrue(sbvulns.kev_applies({"vendorProject": "Go", "product": "net"}, "Go", "golang.org/x/net"))
+
     def test_exploited_cve_no_advisory_ties_to_a_package_is_found_by_name_and_version_text(self):
         """CISA lists it before any advisory names the npm package; OSV only has the CVE with ranges as text."""
         today = time.strftime("%Y-%m-%d")
