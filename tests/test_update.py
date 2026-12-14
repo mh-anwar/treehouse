@@ -227,6 +227,41 @@ class Releases(UpdateCase):
         self.assertEqual((st["state"], st["failed_commit"], st["version"]), ("rolled_back", "v1.1.0", "v1.0.0"))
 
 
+
+class Nightly(UpdateCase):
+    """UPDATE_FOLLOW=nightly: the newest release, nightly test releases included; a stable one beats its nightlies."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg["UPDATE_FOLLOW"] = "nightly"
+        self.origin_at(self.c)
+
+    def test_installs_newest_nightly(self):
+        self.installed(self.a)
+        self.release("v1.0.0", self.a)
+        self.release("v1.1.0-nightly.20260101.4", self.b)
+        self.release("v1.1.0-nightly.20260102.5", self.c)
+        self.run_auto()
+        self.assertEqual(self.installs, [(self.c, True)])
+        self.assertEqual(self.state()["version"], "v1.1.0-nightly.20260102.5")
+
+    def test_stable_after_its_nightlies(self):
+        self.installed(self.a)
+        self.release("v1.1.0-nightly.20260101.4", self.b)
+        self.release("v1.1.0", self.c)
+        self.release("v1.1.0-nightly.20260102.5", self.c)
+        self.run_auto()
+        self.assertEqual(self.installs, [(self.c, True)])
+        self.assertEqual(self.state()["version"], "v1.1.0")
+
+    def test_releases_mode_skips_nightlies(self):
+        self.cfg["UPDATE_FOLLOW"] = "releases"
+        self.installed(self.a)
+        self.release("v1.0.0", self.b)
+        self.release("v1.1.0-nightly.20260101.4", self.c)
+        self.run_auto()
+        self.assertEqual(self.installs, [(self.b, True)])
+
 class Preflight(unittest.TestCase):
     def setUp(self):
         self.root = tempfile.mkdtemp(prefix="sbpre-")

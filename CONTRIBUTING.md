@@ -42,14 +42,21 @@ join page with a second Tailscale account.
 
 ## Releases
 
-Every machine installs the newest release by itself the night it comes out (`sharedbox-update --auto`), so a
-release is what ships; merging to main alone reaches no machine. Make one when a tested batch has landed on main,
-roughly weekly:
+Every machine installs the newest stable release by itself the night it comes out (`sharedbox-update --auto`),
+so a stable release is what ships; merging to main alone reaches no machine. Two kinds:
 
-- Version `vMAJOR.MINOR.PATCH`: major when people must notice (a feature removed, a new requirement, settings
-  converted), minor for new features, patch for fixes only. Pre-releases (`v2.1.0-rc1`) are never auto-installed.
-- Release from main after CI is green: `gh release create vX.Y.Z --target main --title "treehouse X.Y.Z"
-  --notes-file NOTES.md`.
+- **Nightly (automatic).** `.github/workflows/nightly.yml` runs every night before machines update. When main
+  moved since the newest release and main's checks passed, it publishes a GitHub pre-release
+  `vX.Y.Z-nightly.YYYYMMDD.N` (X.Y.Z = the next minor after the newest stable), notes listing each pull request.
+  Only machines with `UPDATE_FOLLOW=nightly` install nightlies; they test what the next stable will be.
+  `gh workflow run nightly` makes one now.
+- **Stable (by hand).** Made by a person when a nightly has run well. Version `vMAJOR.MINOR.PATCH`: major when
+  people must notice (a feature removed, a new requirement, settings converted), minor for new features, patch
+  for fixes only. Other pre-releases (`v2.1.0-rc1`) are never installed by themselves.
+- Making a stable one: `python3 .github/release.py notes <nightly tag>` prints every pull request since the last
+  stable as a draft; rewrite it per the next point, then `gh release create vX.Y.Z --target <that nightly's
+  commit> --title "treehouse X.Y.Z" --notes-file NOTES.md`. A pull request body may carry a `## Release note`
+  section in plain words; the draft uses it in place of the title.
 - Notes are for people, not agents: what's new with measured numbers first, then what changed or was removed and
   what to do about it. Plain words, no commit hashes or config keys.
 - Never move or delete a published tag; a bad release is fixed by the next patch release.
