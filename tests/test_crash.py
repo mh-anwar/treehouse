@@ -113,6 +113,19 @@ class Plan(unittest.TestCase):
         self.assertEqual(sc.plan(self.inc(a=now), old, now), "a")  # came back after a week
         self.assertIsNone(sc.plan(self.inc(a=now - week - 20), old, now))  # not seen since its run: done
 
+    def test_same_crash_on_two_machines_is_one_incident(self):
+        def copy(host, first, last, count, tb):
+            return sc.render({"schema": 1, "service": "box", "host": host, "first_seen": first, "last_seen": last,
+                              "count": count, "exit": "RuntimeError", "dedupe_key": "0123456789abcdef"},
+                             {"Traceback": tb})
+        out = sc.combine([copy("birchbox", "2026-01-02T10:00:00+0000", "2026-01-03T10:00:00+0000", 2, "old"),
+                          copy("oakbox", "2026-01-01T09:00:00+0000", "2026-01-04T08:00:00+0000", 3, "newest")])
+        fm, secs = sc.parse(out)
+        self.assertEqual((fm["host"], fm["count"], fm["first_seen"], fm["last_seen"]),
+                         ("birchbox, oakbox", "5", "2026-01-01T09:00:00+0000", "2026-01-04T08:00:00+0000"))
+        self.assertEqual(secs["Traceback"], "newest")
+        self.assertEqual(sc.combine(["not an incident"]), "")
+
     def test_prompt_keeps_one_thread_quiet(self):
         p = sc.prompt("/home/ada/.local/state/treehouse/incidents/abc", "/home/ada/treehouse",
                       "/home/ada/.local/share/treehouse/crash-review/RULES.md")
