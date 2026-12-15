@@ -134,7 +134,7 @@ def iso(ts):
 
 def render(fm, sections):
     """incident.md: frontmatter, then the skill's sections in order ("(nothing)" when empty)."""
-    head = "".join(f"{k}: {fm[k]}\n" for k in ("schema", "service", "host", "repo", "version", "first_seen",
+    head = "".join(f"{k}: {fm.get(k, '')}\n" for k in ("schema", "service", "host", "repo", "version", "first_seen",
                                                 "last_seen", "count", "exit", "mode", "dedupe_key"))
     body = "".join(f"\n## {name}\n\n{(sections.get(name) or '').strip() or '(nothing)'}\n"
                    for name in ("Journal", "Log tail", "Context", "Traceback"))
@@ -176,6 +176,27 @@ def merge(existing_text, rec, host, version, repo_root):
     secs = {"Journal": rec.get("journal") or secs.get("Journal", ""), "Log tail": secs.get("Log tail", ""),
             "Context": "\n".join(context), "Traceback": rec.get("traceback") or secs.get("Traceback", "")}
     return key, render(fm, secs)
+
+
+def _when(stamp):
+    try:
+        return time.mktime(time.strptime(str(stamp)[:19], "%Y-%m-%dT%H:%M:%S"))
+    except (ValueError, OverflowError):
+        return 0
+
+
+def combine(texts):
+    """One incident.md from the copies of one crash on several machines (an iterable of incident.md texts): the
+    newest copy's details, every machine in `host`, the counts added up, the earliest first_seen. "" if none."""
+    copies = [(fm, secs) for fm, secs in map(parse, texts) if re.fullmatch(r"[0-9a-f]{16}", fm.get("dedupe_key", ""))]
+    if not copies:
+        return ""
+    copies.sort(key=lambda c: _when(c[0].get("last_seen")))
+    fm, secs = dict(copies[-1][0]), copies[-1][1]
+    fm["host"] = ", ".join(sorted({h.strip() for c in copies for h in (c[0].get("host") or "?").split(",")}))
+    fm["count"] = sum(int(c[0]["count"]) if str(c[0].get("count", "")).isdigit() else 1 for c in copies)
+    fm["first_seen"] = min((c[0].get("first_seen") or fm["last_seen"] for c in copies), key=_when)
+    return render(fm, secs)
 
 
 def read_drop(path, limit=MAX_TEXT * 2 + 4096):

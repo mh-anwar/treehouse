@@ -2698,17 +2698,13 @@ def crash_tick(now=None):
         return crash_ship(state)
     home = crash_home()
     for key, fm in crash_incidents(sbcrash.INCIDENTS).items():  # this machine's own, from root's tick
-        dst = os.path.join(home, key, "incident.md")
         try:
-            if os.path.getmtime(dst) >= fm["last_seen_ts"]:
+            if os.path.getmtime(crash_copy_path(key, fm.get("host"))) >= fm["last_seen_ts"]:
                 continue
         except OSError:
             pass
         with open(os.path.join(fm["dir"], "incident.md")) as f:
-            text = f.read(200000)
-        os.makedirs(os.path.dirname(dst), mode=0o700, exist_ok=True)
-        with open(dst, "w") as f:
-            f.write(text)
+            crash_store(f.read(200000))
     key = sbcrash.plan(crash_incidents(home), state, now)
     if not key:
         return {"ok": True, "started": ""}
@@ -2761,11 +2757,49 @@ def crash_put(text):
     key = str(fm.get("dedupe_key") or "")
     if fm.get("schema") != str(sbcrash.SCHEMA) or not re.fullmatch(r"[0-9a-f]{16}", key) or len(text) > 200000:
         return {"ok": False, "error": "not an incident"}
-    d = os.path.join(crash_home(), key)
-    os.makedirs(d, mode=0o700, exist_ok=True)
-    with open(os.path.join(d, "incident.md"), "w") as f:
-        f.write(text)
+    crash_store(text)
     return {"ok": True}
+
+
+def crash_copy_path(key, host):
+    """Where one machine's copy of an incident is kept, next to the combined incident.md."""
+    host = re.sub(r"[^A-Za-z0-9._-]", "_", str(host or ""))[:64].strip(".") or "unknown"
+    return os.path.join(crash_home(), key, "hosts", f"{host}.md")
+
+
+def crash_store(text):
+    """Keep one machine's copy of an incident and rebuild incident.md from every machine's copy, so the same crash
+    on two machines is one incident with both counted (rewritten only when it changes: its mtime says "seen")."""
+    fm, _ = sbcrash.parse(text)
+    key = fm.get("dedupe_key", "")
+    if not re.fullmatch(r"[0-9a-f]{16}", key):
+        return False
+    main = os.path.join(crash_home(), key, "incident.md")
+    hosts = os.path.dirname(crash_copy_path(key, "x"))
+    if not os.path.isdir(hosts) and os.path.exists(main):  # from before copies were kept per machine
+        with open(main) as f:
+            old = f.read(200000)
+        os.makedirs(hosts, mode=0o700, exist_ok=True)
+        with open(crash_copy_path(key, sbcrash.parse(old)[0].get("host")), "w") as f:
+            f.write(old)
+    os.makedirs(hosts, mode=0o700, exist_ok=True)
+    with open(crash_copy_path(key, fm.get("host")), "w") as f:
+        f.write(text)
+    texts = []
+    for n in sorted(os.listdir(hosts)):
+        if n.endswith(".md"):
+            with open(os.path.join(hosts, n)) as f:
+                texts.append(f.read(200000))
+    new = sbcrash.combine(texts)
+    try:
+        with open(main) as f:
+            if f.read(200000) == new:
+                return False
+    except OSError:
+        pass
+    with open(main, "w") as f:
+        f.write(new)
+    return True
 
 
 def cmd_crash(a):
