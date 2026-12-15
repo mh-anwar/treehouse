@@ -2738,7 +2738,11 @@ def crash_tick(now=None):
     if not src or not isinstance(crash_t3("thread", "list", "--project", src, "--json"), list):
         return {"ok": True, "fixer": False}  # a checkout only for nightly updates: crashes are fetched from here
     home = crash_home()
-    for key, fm in crash_incidents(sbcrash.INCIDENTS).items():  # this machine's own, from root's tick
+    view = crash_link_view(state)  # what the agent did about T3 links, for every machine's dashboard
+    crash_link_keep(view)
+    here = crash_incidents(sbcrash.INCIDENTS)
+    seen = {sbcrash.host_name(): set(here)}  # each machine that answered: the incidents it has now
+    for key, fm in here.items():  # this machine's own, from root's tick
         try:
             if os.path.getmtime(crash_copy_path(key, fm.get("host"))) >= fm["last_seen_ts"]:
                 continue
@@ -2747,14 +2751,24 @@ def crash_tick(now=None):
         with open(os.path.join(fm["dir"], "incident.md")) as f:
             crash_store(f.read(200000))
     for peer in sorted(fed_peers()):  # the person's other machines (only the owner reads their incidents)
-        got = fed_remote_json(peer, "box _portal crash-list", timeout=60)
+        got = fed_remote_json(peer, "box _portal crash-list", json.dumps({"links": view}), timeout=60)
+        keys = set()
         for text in got.get("incidents") or [] if isinstance(got, dict) else []:
             if isinstance(text, str) and len(text) <= 200000:
                 crash_store(text)
+                keys.add(sbcrash.parse(text)[0].get("dedupe_key", ""))
+        if isinstance(got, dict) and got.get("ok") and isinstance(got.get("host"), str):  # older ones don't say
+            seen[got["host"]] = keys
+    if crash_links_gone(seen, state):
+        os.makedirs(os.path.dirname(crash_state_path()), exist_ok=True)
+        sb.write_json(crash_state_path(), state, mode=0o600)
     key = sbcrash.plan(crash_incidents(home), state, now)
     if not key:
         return {"ok": True, "started": ""}
-    msg = sbcrash.prompt(os.path.join(home, key), src, os.path.join(HOME, sbcrash.RULES_REL, "RULES.md"))
+    import sblinkfix
+    rules = "T3-LINKS.md" if crash_incidents(home)[key].get("mode") == sblinkfix.MODE else "RULES.md"
+    msg = (sblinkfix.prompt if rules == "T3-LINKS.md" else sbcrash.prompt)(
+        os.path.join(home, key), src, os.path.join(HOME, sbcrash.RULES_REL, rules))
     tid = crash_thread(state, src)
     if tid:
         got = crash_t3("thread", "send", tid, msg, "--json")
@@ -2766,15 +2780,21 @@ def crash_tick(now=None):
     if not tid or isinstance(got, dict) and got.get("error"):
         return {"ok": False, "error": str(got.get("error") if isinstance(got, dict) else "no answer")}
     state["thread"] = tid
-    state["runs"] = [r for r in state.get("runs") or [] if now - int(r.get("ts") or 0) < 30 * 86400] + \
+    links = {k for k, fm in crash_incidents(home).items() if fm.get("mode") == sblinkfix.MODE}
+    state["runs"] = [r for r in state.get("runs") or []  # a link incident's run stays while it's open: sent once
+                     if now - int(r.get("ts") or 0) < 30 * 86400 or r.get("key") in links] + \
         [{"key": key, "ts": int(now)}]
     os.makedirs(os.path.dirname(crash_state_path()), exist_ok=True)
     sb.write_json(crash_state_path(), state, mode=0o600)
     return {"ok": True, "started": key, "thread": tid}
 
 
-def crash_list():
-    """federation: this machine's incidents (root's folders, readable by the owner), for the machine that fixes."""
+def crash_list(req=None):
+    """federation: this machine's incidents (root's folders, readable by the owner), for the machine that fixes.
+    req: what that machine says about T3 link incidents ({"links": {key: {sent, result}}}), kept here for root's
+    tick to show on this machine's dashboards (lib/sblinkfix.py)."""
+    if isinstance(req, dict) and isinstance(req.get("links"), dict):
+        crash_link_keep(req["links"])
     out = []
     for fm in crash_incidents(sbcrash.INCIDENTS).values():
         try:
@@ -2782,7 +2802,72 @@ def crash_list():
                 out.append(f.read(200000))
         except OSError:
             continue
-    return {"ok": True, "incidents": out}
+    return {"ok": True, "incidents": out, "host": sbcrash.host_name()}
+
+
+def crash_link_view(state):
+    """{key: {sent, result}} for the T3 link incidents the fixing machine has: when the agent got each, and its
+    verdict once report.md says one."""
+    import sblinkfix
+    incs = crash_incidents(crash_home())
+    reports = {}
+    for k, fm in incs.items():
+        try:
+            with open(os.path.join(fm["dir"], "report.md")) as f:
+                reports[k] = f.read(20000)
+        except OSError:
+            pass
+    return sblinkfix.agent_view(incs, state.get("runs") or [], reports)
+
+
+def crash_link_keep(links):
+    """Keep the fixing machine's word on T3 link incidents in this (the owner's) account; root's tick reads it."""
+    import sblinkfix
+    clean = {}
+    for k, v in list(links.items())[:500]:
+        if re.fullmatch(r"[0-9a-f]{16}", str(k)) and isinstance(v, dict):
+            clean[k] = {"sent": int(v.get("sent") or 0) if str(v.get("sent") or 0).isdigit() else 0,
+                        "result": sblinkfix.printable(v.get("result"), 240)}
+    p = os.path.join(HOME, sblinkfix.AGENT_REL)
+    if clean == (sb.read_json(p, None) or {}) and os.path.exists(p):
+        return
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    sb.write_json(p, clean, mode=0o644)
+
+
+def crash_links_gone(seen, state):
+    """T3 link incidents whose links work again: drop each machine's copy once that machine answered without it,
+    and the incident (and its runs, so it's sent again if it comes back) once no machine has it."""
+    import sblinkfix
+    answered = {os.path.basename(crash_copy_path("x", h)): keys for h, keys in seen.items()}  # by copy file name
+    changed = False
+    for key, fm in crash_incidents(crash_home()).items():
+        if fm.get("mode") != sblinkfix.MODE:
+            continue
+        hosts = os.path.dirname(crash_copy_path(key, "x"))
+        try:
+            copies = [n for n in os.listdir(hosts) if n.endswith(".md")]
+        except OSError:
+            copies = []
+        left = []
+        for n in copies:
+            if n in answered and key not in answered[n]:
+                os.unlink(os.path.join(hosts, n))
+            else:
+                left.append(n)
+        if left:
+            if len(left) < len(copies):
+                texts = []
+                for n in sorted(left):
+                    with open(os.path.join(hosts, n)) as f:
+                        texts.append(f.read(200000))
+                with open(os.path.join(fm["dir"], "incident.md"), "w") as f:
+                    f.write(sbcrash.combine(texts))
+            continue
+        shutil.rmtree(fm["dir"], ignore_errors=True)
+        state["runs"] = [r for r in state.get("runs") or [] if r.get("key") != key]
+        changed = True
+    return changed
 
 
 def crash_copy_path(key, host):
@@ -2884,6 +2969,12 @@ def cmd_crash(a):
             verdict = m.group(1).strip()[:120] if m else "report written"
         except OSError:
             pass
+        if fm.get("mode") == "link":  # lib/sblinkfix.py: count = accounts, last_seen = the last failed try
+            sent = any(r.get("key") == key for r in state.get("runs") or [])
+            print(f"  T3 links failing for {fm.get('count')} account(s), seen from {fm.get('host')}: "
+                  f"{fm.get('exit')}; last try {fm.get('last_seen')} [{key}]"
+                  + (f": {verdict}" if verdict else ": the agent has it" if sent else ""))
+            continue
         print(f"  {fm.get('service')} {fm.get('exit')} x{fm.get('count')}, last {fm.get('last_seen')} on "
               f"{fm.get('host')} [{key}]" + (f": {verdict}" if verdict else ""))
 
@@ -3273,6 +3364,7 @@ FRIENDS_USAGE = """usage: box friends [--json]                      list friends
        box friends requests approve|done|decline ID [--why TEXT]
                                                  approve = install it (even one on the never-install list); done = handled it
        box friends issues [--days N]             what everyone's agents logged with `box issue`
+       box friends relink NAME [MACHINE]         link NAME's T3 with their other machines now (only their T3 links)
        box friends boxes ["NAME=IP NAME=IP"]     your treehouse boxes for the dashboard's Boxes card (same line
                                                  on every machine; Tailscale IPs; "" clears it)"""
 
@@ -3300,6 +3392,8 @@ def cmd_friends(a):
         fail("only the owner's accounts can manage friends. Ask the owner.")
     act, args = a.action or "list", list(a.args or [])
     need = {"remove": 1, "suspend": 1, "resume": 1, "email": 2}
+    if act == "relink" and len(args) not in (1, 2):
+        fail(FRIENDS_USAGE)
     if act == "invites":  # unused invite links; `box friends invites cancel ID` stops one working
         if args and (args[0] != "cancel" or len(args) != 2):
             fail("usage: box friends invites [cancel ID]")
@@ -3333,6 +3427,9 @@ def cmd_friends(a):
         req["days"] = a.days
     elif act == "boxes":
         req["boxes"] = args[0]
+    elif act == "relink":
+        req.update(name=args[0], box=args[1] if len(args) > 1 else "")
+        wait = 660
     elif act == "invites" and args:
         req = {"action": "friends-invite-cancel", "id": args[1]}
     res = admin_request(req, wait)
@@ -4691,6 +4788,10 @@ def portal_status():
         _, _, env = t3_env()
         out["t3"] = {"url": f"http://{host}:{r[0]}/", "running": t3_up(host, env)}
         out["t3"]["app"] = t3_app_paired()  # the start card leads with "Open T3" once the app has connected
+        mine = ((sb.read_json(sb.T3_STATE, {}) or {}).get("accounts") or {}).get(ME.pw_name) or {}
+        out["t3"]["state"] = str(mine.get("state") or "") if isinstance(mine, dict) else ""  # root's last tick
+        out["t3"]["version"] = t3_running_version() or (str(mine.get("version") or "") if isinstance(mine, dict)
+                                                         else "")
         out["t3_id"] = t3_env_id()  # the federation pass spots machines copied from one another (fed_link_t3)
     name, email = git_ident()
     out["git"] = {"name": name, "email": email}
@@ -4718,6 +4819,7 @@ def portal_status():
     out["boxes_checked"] = int(st.get("ts") or 0)
     out["box"] = st.get("self") or socket.gethostname().split(".")[0]
     out["running_ok"] = running_ok_keys()
+    out["t3_links"] = t3_links_view()  # the Machines tab: T3 links to other machines that keep failing
     out["issues_on"] = issues_on()
     if len(sb.boxes(CFG)) > 1:  # the Account tab's "Projects on all your machines" (lib/sbprojects.py)
         try:
@@ -5595,7 +5697,11 @@ def cmd_portal(a):
             out = (portal_peer_code(a.key, a.arg, sys.stdin.read(4096)) if a.action == "peer-code"
                    else portal_peer_logout(a.key, a.arg))
         elif a.action == "crash-list":  # federation: the machine that fixes crashes fetches this one's
-            out = crash_list() if is_t3_owner() else {"ok": False, "error": "only the owner"}
+            try:
+                req = json.loads("" if sys.stdin.isatty() else sys.stdin.read(1 << 20) or "{}")
+            except ValueError:
+                req = {}
+            out = crash_list(req) if is_t3_owner() else {"ok": False, "error": "only the owner"}
         elif a.action == "skills-repo-hook" and a.key in ("check", "pull"):  # GitHub's message, from root
             import sbskillsrepo as sr
             msg = skills_repo_hook_msg()
@@ -6060,13 +6166,31 @@ def fed_link_t3(peer, ip, st, notes, me, force):
         else:
             ok, err = False, f"no pairing code: {str(pr.get('error', ''))[:100]}"
             notes.append(f"T3 on {peer} didn't give a pairing code: {pr.get('error', '')[:100]}")
-    links[peer] = sbfed.link_ok(url, sbfed.link_expiry(envs, url), peer_id) if ok else \
-        sbfed.link_failed(mem, url, now, err, peer_id)
+    if ok:
+        links[peer] = sbfed.link_ok(url, sbfed.link_expiry(envs, url), peer_id)
+    else:  # both sides' T3 as it was, for the agent that looks at links that keep failing (lib/sblinkfix.py)
+        there = st.get("t3") if isinstance(st.get("t3"), dict) else {}
+        links[peer] = sbfed.link_failed(
+            mem, url, now, err, peer_id,
+            here={"state": "running" if t3_up(host, env) else "asleep", "version": t3_running_version(), "id": mine},
+            there={"state": there.get("state") or ("running" if there.get("running") else ""),
+                   "version": str(there.get("version") or ""), "id": peer_id})
     try:
         sb.write_json(T3_LINKS, links, mode=0o600)
     except OSError:
         pass
     return ok
+
+
+def t3_links_view(now=None):
+    """This account's T3 links that are failing, with what the fixing agent did about them (lib/sblinkfix.py):
+    {machine: {fails, since, why, next_try, due, filed, sent, result}}."""
+    import sblinkfix
+    links = sb.read_json(T3_LINKS, {}) or {}
+    if not isinstance(links, dict) or not any(isinstance(v, dict) and v.get("fails") for v in links.values()):
+        return {}
+    return sblinkfix.own_view(links, me_box(), list(sb.boxes(CFG)), sb.read_json(sblinkfix.STATUS, {}) or {},
+                              now or time.time())
 
 
 def t3_id_renew_pending():
@@ -6235,10 +6359,19 @@ def cmd_fed_user(a):
     elif a.action == "link":
         notes, peers = [], {}
         for peer, ip in (req.get("peers") or {}).items():
-            if sb.BOX_NAME_RE.fullmatch(str(peer)) and sb.BOX_IP_RE.fullmatch(str(ip)):
-                peers[peer] = fed_link_peer(peer, ip, bool(req.get("home")), notes, str(req.get("self") or ""),
-                                            bool(req.get("force")))
-        sb.write_json(FED_STATE, {"ts": int(time.time()), "self": req.get("self"), "peers": peers}, mode=0o600)
+            if not (sb.BOX_NAME_RE.fullmatch(str(peer)) and sb.BOX_IP_RE.fullmatch(str(ip))):
+                continue
+            if req.get("only_t3"):  # `box friends relink`: T3 links only, nothing else in the account
+                if fed_ssh(peer, "true", timeout=20).returncode != 0:
+                    notes.append(f"can't ssh to {peer}")
+                elif shutil.which("t3") and t3_ports():
+                    fed_link_t3(peer, ip, fed_remote_json(peer, "box _portal status", timeout=60), notes,
+                                str(req.get("self") or ""), True)
+                continue
+            peers[peer] = fed_link_peer(peer, ip, bool(req.get("home")), notes, str(req.get("self") or ""),
+                                        bool(req.get("force")))
+        if not req.get("only_t3"):
+            sb.write_json(FED_STATE, {"ts": int(time.time()), "self": req.get("self"), "peers": peers}, mode=0o600)
         print(json.dumps({"ok": True, "notes": notes}))
     else:
         print(json.dumps({"ok": False, "error": "unknown action"}))
@@ -7085,7 +7218,7 @@ def build_parser():
     x = s.add_parser("friends", help="(owner) list, remove, suspend/resume friends; emails, invites, requests, issues, update")
     x.add_argument("action", nargs="?", default="list",
                    choices=["list", "remove", "suspend", "resume", "email", "access", "requests", "issues",
-                            "update", "boxes", "invites"])
+                            "update", "boxes", "invites", "relink"])
     x.add_argument("args", nargs="*"); x.add_argument("--archive", action="store_true")
     x.add_argument("--days", type=int, default=7); x.add_argument("--json", action="store_true")
     x.add_argument("--all", action="store_true"); x.add_argument("--why", help="decline: the reason they see")

@@ -44,6 +44,9 @@ watcher.
 
 ## Input: the incident folder
 
+An incident with `mode: link` is a T3 link between two treehouse machines that keeps failing:
+follow `T3-LINKS.md` next to this file for it instead of the procedure below.
+
 `<dir>/incident.md` starts with this frontmatter (schema 1):
 
 ```yaml

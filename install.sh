@@ -167,7 +167,8 @@ do_ install -m 644 "$SRC/share/skills-follow.py" "$SHARE/skills-follow.py"
 # crash-review rules for every crash watcher (lib/sbcrash.py, a laptop's watchdog); copied to each account's
 # ~/.local/share/treehouse/crash-review by the T3 tick, and to the laptop by skills-follow.py
 do_ install -d -m 755 "$SHARE/crash-review"
-do_ install -m 644 "$SRC/share/crash-review/RULES.md" "$SRC/share/crash-review/dedupe_key.py" "$SHARE/crash-review/"
+do_ install -m 644 "$SRC/share/crash-review/RULES.md" "$SRC/share/crash-review/dedupe_key.py" \
+    "$SRC/share/crash-review/T3-LINKS.md" "$SHARE/crash-review/"
 do_ rm -rf "$SHARE/skel"
 do_ cp -r "$SRC/share/skel" "$SHARE/skel"
 do_ chmod -R u=rwX,go=rX "$SHARE/skel"

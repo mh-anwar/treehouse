@@ -168,7 +168,10 @@ run` mirrors are caches.
 - T3's linked-environment polling may wake a friend's socket-activated T3 on the other box now and then; watch
   memory on oakbox after the first day.
 - `t3 environment link` is a T3 CLI surface that may change; a failed link is logged (`fed-status`) and
-  retried, nothing else depends on it.
+  retried, nothing else depends on it. A link that fails twice in a row (or for a day) becomes an incident
+  for the crash-fixing agent (lib/sblinkfix.py, rules in share/crash-review/T3-LINKS.md): one per pair of
+  boxes and kind of error, sent once, removed when the links work again. Its state shows on the Machines tab
+  and in `box boxes`.
 - The owner's own accounts are not mirrored (they may have different names on each box): the owner keeps
   an `ssh oakbox` alias.
 - A friend's files on B are separate: an agent that edits on B must push to git (said in `box help boxes`).

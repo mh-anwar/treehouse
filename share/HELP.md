@@ -299,6 +299,8 @@ Only on the owner's own accounts; the machine does the work, no sudo. Add `--jso
 - `box friends issues [--days N]`: what everyone's agents logged with `box issue`, most widespread first.
 - `box friends boxes "NAME=IP NAME=IP"`: the owner's treehouse machines (Tailscale IPs, this one included), shown
   in everyone's Machines tab. Run the same line on every machine; `box friends boxes` shows it.
+- `box friends relink NAME [MACHINE]`: link NAME's T3 with their T3 on their other machines (or one) now, skipping
+  the wait after failed tries; only their T3 links change.
 - `box friends update`: install the newest treehouse on this machine now (the Settings tab's button does the same).
   New releases also install by themselves the night they come out (around 02:30): each is tested first and the
   one before is put back if anything fails.
@@ -546,8 +548,14 @@ if it came back.
 - `box crash agent PROVIDER MODEL` picks the agent (e.g. `codex gpt-6.3-astra`); `box crash agent default` uses
   T3's default. `box crash off` stops new fixes (crashes are still recorded); `box crash on`.
 - `box crash test` crashes `box` on purpose, to check the whole path.
+- T3 links between your machines go to the same thread when one keeps failing (twice in a row, or for a day): one
+  report per pair of machines and kind of error, with every account it hits, sent once (again only if the error
+  changes or it comes back after working). The agent fixes the machines when it can, changing nothing in friends'
+  accounts but their T3 links (`box friends relink NAME [MACHINE]` links them again now), and opens a PR when
+  treehouse caused it. Everyone sees it on the Machines tab and in `box boxes`: failing, an agent looking at it, or
+  what it found.
 - The rules every crash watcher follows (incident format, dedupe key, report, limits) ship with treehouse in
-  `~/.local/share/treehouse/crash-review/` (`RULES.md`, `dedupe_key.py`); the laptop's skills follower copies them
+  `~/.local/share/treehouse/crash-review/` (`RULES.md`, `dedupe_key.py`, `T3-LINKS.md`); the laptop's skills follower copies them
   too (`box crash rules`).
 
 @@ guard

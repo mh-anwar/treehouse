@@ -355,12 +355,16 @@ def link_ok(url, expires, peer_id):
     return {"url": url, "expires": int(expires or 0), "fails": 0, "peer_id": peer_id or ""}
 
 
-def link_failed(mem, url, now, why, peer_id):
+def link_failed(mem, url, now, why, peer_id, here=None, there=None):
+    """The record after a failed try: `since` the first failure in this row, `at` this try, and what each side's
+    T3 looked like (here/there: {state, version, id}), which sblinkfix hands to the fixing agent."""
     mem = mem if isinstance(mem, dict) and mem.get("url") == url else {}
     fails = int(mem.get("fails") or 0) + 1
     wait = LINK_RETRY_S[min(fails, len(LINK_RETRY_S)) - 1]
+    since = int(mem.get("since") or 0) if mem.get("fails") else 0
     return {"url": url, "expires": int(mem.get("expires") or 0), "fails": fails, "next_try": int(now + wait),
-            "peer_id": peer_id or "", "why": str(why)[:200]}
+            "since": since or int(now), "at": int(now), "peer_id": peer_id or "", "why": str(why)[:200],
+            "here": dict(here or {}), "there": dict(there or {})}
 
 
 def renews_t3_id(me, peer):
