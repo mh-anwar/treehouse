@@ -3281,7 +3281,8 @@ def fed_sync(cfg, a=None):
             nudged = False
         if peers and (changed or force or nudged or now - st["linked"].get(name, 0) > sbfed.LINK_EVERY):
             home = (friends.get(name) or {}).get("home_box") or me
-            r = user_json(pw, ["link"], {"peers": peers, "self": me, "home": home == me}, timeout=600)
+            r = user_json(pw, ["link"], {"peers": peers, "self": me, "home": home == me, "force": force},
+                          timeout=600)
             st["linked"][name] = now
             if r.get("notes"):
                 fed_log(st, f"{name}: " + "; ".join(r["notes"])[:300])

@@ -5,7 +5,8 @@
   sharedbox-janitor tick [--dry-run]                 every 10 min: note what systemd-oomd stopped, end old boosts, T3 Code (restart
                                                      onto the box's version when idle, sleep when unused, wake for
                                                      scheduled tasks), hackathon on/off, rule refresh,
-                                                     projects kept on all of a person's boxes (as that person)
+                                                     projects kept on all of a person's boxes (as that person),
+                                                     hourly: agent scratch in /tmp nothing changed for hours
   sharedbox-janitor weekly [--dry-run] [--user NAME] [--force]
                                                      the weekly safe cleanup (caches that rebuild themselves, old
                                                      Playwright builds, Docker build cache + dangling images, journal
@@ -393,11 +394,58 @@ def cmd_tick(cfg, a):
         except Exception as e:  # noqa: BLE001 - the rest of the tick must still run
             print(f"db idle: {e!r}", file=sys.stderr)
     if not a.dry_run:
+        try:
+            scratch_pass(cfg, users, state)
+        except Exception as e:  # noqa: BLE001 - the rest of the tick must still run
+            print(f"scratch: {e!r}", file=sys.stderr)
         refresh_presence(cfg, users)
         refresh_rules(cfg, users, state)
         sb.write_json(TICK_STATE, state, mode=0o600)
         me_history(cfg, users)
         projects_everywhere(cfg, users)
+
+
+SCRATCH_EVERY = 3600  # the agent scratch pass runs at most this often
+
+
+def scratch_pass(cfg, users, state, now=None, base="/tmp"):
+    """Agent scratch in /tmp (RAM on most machines) that nothing changed for SCRATCH_CLEAN_HOURS: deleted AS each
+    account that has some (friends, admins, the owner; `box _scratch-pass`, lib/sbclean.py clean_scratch)."""
+    hours = float(cfg.get("SCRATCH_CLEAN_HOURS") or 0)
+    now = now or time.time()
+    if hours <= 0 or now - float(state.get("scratch_ts") or 0) < SCRATCH_EVERY:
+        return
+    state["scratch_ts"] = int(now)
+    names = set(users) | set(sb.admin_users(cfg))
+    owner = sb.owner_account(cfg)
+    if owner:
+        names.add(owner.pw_name)
+    try:
+        pnpm_uid = os.lstat(os.path.join(base, ".pnpm-store")).st_uid
+    except OSError:
+        pnpm_uid = None
+    for name in sorted(names):
+        try:
+            pw = pwd.getpwnam(name)
+        except KeyError:
+            continue
+        try:
+            has = os.lstat(os.path.join(base, f"claude-{pw.pw_uid}")).st_uid == pw.pw_uid
+        except OSError:
+            has = False
+        if not (has or pnpm_uid == pw.pw_uid) or pw.pw_uid == 0:
+            continue
+        try:
+            rep = user_pass(pw, {"hours": hours}, "_scratch-pass",
+                            check=lambda r: isinstance(r, dict) and isinstance(r.get("deleted"), list)
+                            and _is_int(r.get("freed")))
+        except Exception as e:  # one account's trouble must not stop the others
+            print(f"{name}: scratch pass error: {str(e)[-300:]!r}", file=sys.stderr)
+            continue
+        if rep["deleted"]:
+            print(f"{name}: agent scratch cleared: {len(rep['deleted'])} items, {sb.human(rep['freed'])}")
+            if rep["freed"] > 50 << 20:
+                sb.log_event("scratch_cleared", name, bytes=rep["freed"], items=len(rep["deleted"]))
 
 
 def me_history(cfg, users):

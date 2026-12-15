@@ -305,18 +305,67 @@ def pair_token(url):
     return ""
 
 
-def link_due(envs, url, now, days=RELINK_DAYS):
-    """True unless `t3 environment list --json` already has a link to `url` that's good for > `days` days."""
+def link_expiry(envs, url):
+    """When `t3 environment list --json`'s link to `url` expires (epoch), or 0: no link, or no date we can read."""
     origin = url.rstrip("/")
     for e in envs or []:
         if not isinstance(e, dict) or origin not in [str(x).rstrip("/") for x in e.get("urls") or []]:
             continue
         try:
-            exp = time.mktime(time.strptime(str(e.get("expiresAt"))[:19], "%Y-%m-%dT%H:%M:%S")) - time.timezone
+            return time.mktime(time.strptime(str(e.get("expiresAt"))[:19], "%Y-%m-%dT%H:%M:%S")) - time.timezone
         except ValueError:
-            return True
-        return exp - now < days * 86400
-    return True
+            return 0
+    return 0
+
+
+def link_due(envs, url, now, days=RELINK_DAYS):
+    """True unless `t3 environment list --json` already has a link to `url` that's good for > `days` days."""
+    return link_expiry(envs, url) - now < days * 86400
+
+
+# Every T3 call of a link pass (listing links here, a pairing code there, linking) starts a sleeping T3, on both
+# machines. So each account remembers per other machine when its link expires and how linking went
+# (~/.sharedbox/t3-links.json), and a pass:
+#   - leaves T3 alone while it sleeps and the remembered link is good for more than RELINK_DAYS;
+#   - after a failed link, waits LINK_RETRY_S before the next try (a day, a day, then a week), unless the other
+#     machine's T3 now answers with another identity (the likely fix, see below) or the pass is forced.
+# A machine cloned from another starts with the same T3 identity (~/.t3/userdata/environment-id) in every account;
+# T3 then refuses to link it ("That address is this environment" between the two, "answers as <other>, which is
+# already linked at another address" on a third). Both sides see it in the pass; the one whose name sorts later
+# gives its T3 a new identity while that T3 is stopped (renews_t3_id).
+LINK_RETRY_S = (86400, 86400, 7 * 86400)
+T3_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+def link_skip(mem, url, now, asleep, peer_id, force=False, days=RELINK_DAYS):
+    """Why this pass leaves one machine's T3 link alone ("" = ask T3). mem: what t3-links.json remembers about that
+    machine ({url, expires, fails, next_try, peer_id}); peer_id: its T3 identity now ("" if it didn't say)."""
+    mem = mem if isinstance(mem, dict) else {}
+    if mem.get("url") != url:
+        return ""  # never linked at this address: nothing known yet
+    if (mem.get("fails") and not force and now < float(mem.get("next_try") or 0)
+            and not (peer_id and mem.get("peer_id") and peer_id != mem["peer_id"])):
+        return "retry later"
+    if asleep and not mem.get("fails") and float(mem.get("expires") or 0) - now > days * 86400:
+        return "linked"
+    return ""
+
+
+def link_ok(url, expires, peer_id):
+    return {"url": url, "expires": int(expires or 0), "fails": 0, "peer_id": peer_id or ""}
+
+
+def link_failed(mem, url, now, why, peer_id):
+    mem = mem if isinstance(mem, dict) and mem.get("url") == url else {}
+    fails = int(mem.get("fails") or 0) + 1
+    wait = LINK_RETRY_S[min(fails, len(LINK_RETRY_S)) - 1]
+    return {"url": url, "expires": int(mem.get("expires") or 0), "fails": fails, "next_try": int(now + wait),
+            "peer_id": peer_id or "", "why": str(why)[:200]}
+
+
+def renews_t3_id(me, peer):
+    """Two machines whose T3s share one identity: the one whose name sorts later renews its own (both agree)."""
+    return str(me) > str(peer)
 
 
 def link_argv(url, token, access="full-access"):

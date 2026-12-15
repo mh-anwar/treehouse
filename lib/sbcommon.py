@@ -242,10 +242,13 @@ DEFAULTS = {
     "T3_CHANNEL": "stable",
     # a T3 Code with no client connected and no agent work for this many hours goes to sleep (its socket stays, so
     # the next visit wakes it in a few seconds). Never during hackathon mode or while anything runs. 0 = never.
-    "T3_IDLE_STOP_HOURS": "3",
+    "T3_IDLE_STOP_HOURS": "1",
     # database containers nobody used for this long (no outside connection, no agent working on their project)
     # are stopped (lib/sbdbidle.py); 0 = never
     "DB_IDLE_STOP_HOURS": "2",
+    # agent scratch in /tmp (RAM): a Claude Code session's scratch folder nothing changed in for this many hours is
+    # deleted (a /tmp/.pnpm-store after 12 hours with no pnpm running); the janitor tick, hourly. 0 = never
+    "SCRATCH_CLEAN_HOURS": "4",
     "DOCKER_JOB_SLOTS": "auto", "DOCKER_JOB_MEM": "auto",
     # heavy checks (test runs, type checks, lints, builds) that may run at once on the machine; more wait their turn
     # (lib/sharedbox-checkq). auto = half the cores, at least 2; 0 = no queue. A check holds its slot at most
