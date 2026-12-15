@@ -217,8 +217,15 @@ class SetupSSH(unittest.TestCase):
         self.assertEqual(up["SSH_HOST"], "box-ssh.example.com")
         self.assertEqual(up["CF_SSH_APP_ID"], "sshapp1")
         apps = c.posts(f"/accounts/{A}/access/apps")
-        self.assertEqual(sorted(a["domain"] for a in apps), ["box-ssh.example.com", "box.example.com"])
-        self.assertTrue(all(a["policies"][0]["id"] == "policy12345" for a in apps))
+        self.assertEqual(sorted(a["domain"] for a in apps),
+                         ["box-ssh.example.com", "box.example.com", "box.example.com/_hook/github"])
+        hook = [a for a in apps if a["domain"].endswith("/_hook/github")]
+        self.assertTrue(all(a["policies"][0]["id"] == "policy12345" for a in apps if a not in hook))
+        # GitHub's webhook path: its own app, on a bypass policy for everyone, never the friends' allow-list
+        bypass = [p for p in c.posts(f"/accounts/{A}/access/policies") if p["decision"] == "bypass"]
+        self.assertEqual([(p["name"], p["include"]) for p in bypass],
+                         [(cf.hook_policy_name("box.example.com"), [{"everyone": {}}])])
+        self.assertNotEqual(hook[0]["policies"][0]["id"], "policy12345")
         hosts = [r.get("hostname") for r in c.puts(TCONF)[0]["config"]["ingress"]]
         self.assertEqual(hosts, ["box-ssh.example.com", "box.example.com", None])
 
