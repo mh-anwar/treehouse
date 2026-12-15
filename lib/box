@@ -19,6 +19,7 @@ import urllib.parse
 
 sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", "/usr/lib/sharedbox"))
 import sbcommon as sb  # noqa: E402
+import sbcrash  # noqa: E402
 import sbconnect  # noqa: E402
 import sbdistro  # noqa: E402
 import sbrunning  # noqa: E402
@@ -1321,6 +1322,7 @@ TOPIC_LINES = {  # `box help`: one line per topic (a test checks every topic has
     "telemetry": "what the machine did minute by minute",
     "guard": "shell commands Claude Code refuses here, and why",
     "vulns": "the nightly check for known security holes in installed tools",
+    "crashes": "crashes in treehouse itself and the one agent thread that fixes them",
     "rules": "the rules every agent gets, and the user's own rules on all their machines",
     "settings": "everything on the dashboard, as commands",
     "words": "the words treehouse uses with people",
@@ -2597,17 +2599,235 @@ def cmd_t3_tick(a):
             repo = skills_repo_guess()
             if repo:  # ts=1: any choice the person makes, on any machine, wins over this guess
                 skills_repo_set(repo, ts=1)
-    except Exception:  # noqa: BLE001 - never in the way of T3's tick
-        pass
+    except Exception as ex:  # noqa: BLE001 - never in the way of T3's tick
+        sbcrash.note("box", ex, "skills repo, in the T3 tick")
     try:  # ChatGPT / Google sign-ins shared between machines: the newest to the rest of the group
         account_tick()
-    except Exception:  # noqa: BLE001 - never in the way of T3's tick
-        pass
+    except Exception as ex:  # noqa: BLE001 - never in the way of T3's tick
+        sbcrash.note("box", ex, "shared sign-ins, in the T3 tick")
+    try:  # crashes in treehouse itself: the rules for every watcher; one agent thread fixes them (owner only)
+        sbcrash.sync_rules(sb.SHARE_DIR, HOME)
+        if is_t3_owner():
+            crash_tick()
+    except Exception as ex:  # noqa: BLE001 - never in the way of T3's tick
+        sbcrash.note("box", ex, "crash fixes, in the T3 tick")
     try:
         plan = json.loads(sys.stdin.read() or "{}")
     except ValueError:
         plan = {}
     print(json.dumps(t3_tick(plan if isinstance(plan, dict) else {})))
+
+
+# ---------- crashes in treehouse itself, fixed by one agent thread (lib/sbcrash.py) ----------
+
+def crash_state_path():
+    return os.path.join(HOME, sbcrash.STATE_REL)
+
+
+def crash_home():
+    return os.path.join(HOME, sbcrash.HOME_INCIDENTS_REL)
+
+
+def crash_source():
+    """treehouse's source checkout on this machine (UPDATE_SOURCE), where fixes are made; "" if there's none."""
+    src = (CFG.get("UPDATE_SOURCE") or "").strip()
+    return src if src and os.path.isdir(os.path.join(src, ".git")) else ""
+
+
+def crash_incidents(root):
+    """{key: frontmatter + last_seen_ts (the file's mtime) + dir} of the incident folders under root."""
+    out = {}
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return out
+    for n in names:
+        if not re.fullmatch(r"[0-9a-f]{16}", n):
+            continue
+        p = os.path.join(root, n, "incident.md")
+        try:
+            with open(p) as f:
+                fm, _ = sbcrash.parse(f.read(200000))
+            out[n] = dict(fm, last_seen_ts=int(os.path.getmtime(p)), dir=os.path.dirname(p))
+        except OSError:
+            continue
+    return out
+
+
+def crash_t3(*args, timeout=120):
+    """`t3 ...` as this account against its running T3; the last JSON line of the answer, else {"error": ...}."""
+    try:
+        r = subprocess.run(["t3", *args], env=user_env(), capture_output=True, text=True, timeout=timeout,
+                           stdin=subprocess.DEVNULL, cwd=HOME)
+    except (OSError, subprocess.TimeoutExpired) as ex:
+        return {"error": type(ex).__name__}
+    for line in reversed((r.stdout or "").strip().splitlines()):
+        try:
+            got = json.loads(line)
+        except ValueError:
+            continue
+        return got if r.returncode == 0 or isinstance(got, dict) and got.get("error") else {"error": "failed"}
+    try:
+        return json.loads(r.stdout)
+    except ValueError:
+        return {"error": (r.stderr.strip().splitlines() or ["no answer"])[-1][:200]}
+
+
+def crash_thread(state, src):
+    """The one "Crashes on <machine>" thread's id, or "" when there's none yet (or it was archived)."""
+    tid = str(state.get("thread") or "")
+    if tid:
+        got = crash_t3("thread", "show", tid, "--json")
+        th = got.get("thread") if isinstance(got, dict) else None
+        if isinstance(th, dict) and not th.get("archivedAt"):
+            return tid
+    got = crash_t3("thread", "list", "--project", src, "--json")
+    for th in got if isinstance(got, list) else []:
+        if isinstance(th, dict) and th.get("title") == sbcrash.thread_title(me_box()) and not th.get("archivedAt"):
+            return str(th.get("threadId") or "")
+    return ""
+
+
+def crash_tick(now=None):
+    """The owner's tick: hand new crashes to the one crash thread (this machine has the source), or send them to
+    the machine that has it. Returns what it did, for `box crash`."""
+    now = now or time.time()
+    state = sb.read_json(crash_state_path(), {}) or {}
+    src = crash_source()
+    if not src:
+        return crash_ship(state)
+    home = crash_home()
+    for key, fm in crash_incidents(sbcrash.INCIDENTS).items():  # this machine's own, from root's tick
+        dst = os.path.join(home, key, "incident.md")
+        try:
+            if os.path.getmtime(dst) >= fm["last_seen_ts"]:
+                continue
+        except OSError:
+            pass
+        with open(os.path.join(fm["dir"], "incident.md")) as f:
+            text = f.read(200000)
+        os.makedirs(os.path.dirname(dst), mode=0o700, exist_ok=True)
+        with open(dst, "w") as f:
+            f.write(text)
+    key = sbcrash.plan(crash_incidents(home), state, now)
+    if not key:
+        return {"ok": True, "started": ""}
+    msg = sbcrash.prompt(os.path.join(home, key), src, os.path.join(HOME, sbcrash.RULES_REL, "RULES.md"))
+    tid = crash_thread(state, src)
+    if tid:
+        got = crash_t3("thread", "send", tid, msg, "--json")
+    else:
+        pick = ["--provider", state["provider"], "--model", state["model"]] \
+            if state.get("provider") and state.get("model") else []
+        got = crash_t3("thread", "start", "--title", sbcrash.thread_title(me_box()), *pick, src, msg, "--json")
+        tid = str(got.get("threadId") or "") if isinstance(got, dict) else ""
+    if not tid or isinstance(got, dict) and got.get("error"):
+        return {"ok": False, "error": str(got.get("error") if isinstance(got, dict) else "no answer")}
+    state["thread"] = tid
+    state["runs"] = [r for r in state.get("runs") or [] if now - int(r.get("ts") or 0) < 30 * 86400] + \
+        [{"key": key, "ts": int(now)}]
+    os.makedirs(os.path.dirname(crash_state_path()), exist_ok=True)
+    sb.write_json(crash_state_path(), state, mode=0o600)
+    return {"ok": True, "started": key, "thread": tid}
+
+
+def crash_ship(state):
+    """No source here: send this machine's incidents (new or seen again) to the machine that fixes them."""
+    shipped = state.get("shipped") or {}
+    sent = []
+    for key, fm in crash_incidents(sbcrash.INCIDENTS).items():
+        stamp = f"{fm.get('count')}@{fm.get('last_seen')}"
+        if shipped.get(key) == stamp:
+            continue
+        with open(os.path.join(fm["dir"], "incident.md")) as f:
+            text = f.read(200000)
+        for peer in sorted(fed_peers()):
+            if fed_remote_json(peer, "box _portal crash-put", json.dumps({"text": text}), timeout=60).get("ok"):
+                shipped[key] = stamp
+                sent.append(key)
+                break
+    if sent:
+        state["shipped"] = {k: v for k, v in shipped.items() if k in crash_incidents(sbcrash.INCIDENTS)}
+        os.makedirs(os.path.dirname(crash_state_path()), exist_ok=True)
+        sb.write_json(crash_state_path(), state, mode=0o600)
+    return {"ok": True, "shipped": sent}
+
+
+def crash_put(text):
+    """federation: another of this person's machines sends an incident; kept only where the source is."""
+    if not crash_source():
+        return {"ok": False, "error": "no treehouse source here"}
+    fm, _ = sbcrash.parse(text if isinstance(text, str) else "")
+    key = str(fm.get("dedupe_key") or "")
+    if fm.get("schema") != str(sbcrash.SCHEMA) or not re.fullmatch(r"[0-9a-f]{16}", key) or len(text) > 200000:
+        return {"ok": False, "error": "not an incident"}
+    d = os.path.join(crash_home(), key)
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    with open(os.path.join(d, "incident.md"), "w") as f:
+        f.write(text)
+    return {"ok": True}
+
+
+def cmd_crash(a):
+    """box crash [list | agent PROVIDER MODEL | agent default | on | off | test]"""
+    state = sb.read_json(crash_state_path(), {}) or {}
+    save = lambda: (os.makedirs(os.path.dirname(crash_state_path()), exist_ok=True),  # noqa: E731
+                    sb.write_json(crash_state_path(), state, mode=0o600))
+    if a.op == "rules":  # the crash-review rules, for a laptop's watcher (share/skills-follow.py)
+        out = {}
+        for n in sbcrash.RULES_FILES:
+            try:
+                with open(os.path.join(sb.SHARE_DIR, "crash-review", n)) as f:
+                    out[n] = f.read()
+            except OSError:
+                pass
+        print(json.dumps(out))
+        return
+    if a.op == "test":  # a real crash of `box`, through the same path as any other
+        raise RuntimeError("box crash test: a deliberate crash to check that crashes are recorded and fixed")
+    if a.op == "agent":
+        if a.args == ["default"] or not a.args:
+            state.pop("provider", None)
+            state.pop("model", None)
+        elif len(a.args) == 2:
+            state["provider"], state["model"] = a.args
+        else:
+            sys.exit("box crash agent PROVIDER MODEL (e.g. claudeAgent claude-opus-5-5, codex gpt-6.3-astra), or "
+                     "default (T3's default for the project)")
+        save()
+        print("Crash fixes use " + (f"{state['provider']} {state['model']}" if state.get("provider") else
+                                    "T3's default agent for the project") + " (from the next new crash thread).")
+        return
+    if a.op in ("on", "off"):
+        state["off"] = a.op == "off"
+        save()
+        print("Crash fixes are " + ("off: crashes are still recorded, no agent starts." if state["off"] else "on."))
+        return
+    here = crash_incidents(sbcrash.INCIDENTS)
+    mine = crash_incidents(crash_home())
+    allk = dict(here, **mine)
+    if a.json:
+        print(json.dumps({"incidents": allk, "state": state, "source": crash_source()}))
+        return
+    src = crash_source()
+    print(("Crashes in treehouse are fixed here by one agent thread, \"" + sbcrash.thread_title(me_box()) + "\""
+           if src else "Crashes in treehouse here are sent to your machine with treehouse's source, which fixes them")
+          + (" (off: `box crash on`)." if state.get("off") else ".")
+          + (f" Agent: {state['provider']} {state['model']}." if state.get("provider") else " Agent: T3's default."))
+    if not allk:
+        print("  No crashes recorded.")
+    for key, fm in sorted(allk.items(), key=lambda kv: -kv[1]["last_seen_ts"]):
+        rep_p = os.path.join(fm["dir"], "report.md")
+        verdict = ""
+        try:
+            with open(rep_p) as f:
+                body = f.read(20000)
+            m = re.search(r"Verdict\**\s*[-:]*\s*\n*(.+)", body)
+            verdict = m.group(1).strip()[:120] if m else "report written"
+        except OSError:
+            pass
+        print(f"  {fm.get('service')} {fm.get('exit')} x{fm.get('count')}, last {fm.get('last_seen')} on "
+              f"{fm.get('host')} [{key}]" + (f": {verdict}" if verdict else ""))
 
 
 def t3_versions(a):
@@ -5305,6 +5525,12 @@ def cmd_portal(a):
                 and sb.BOX_NAME_RE.fullmatch(a.arg):
             out = (portal_peer_code(a.key, a.arg, sys.stdin.read(4096)) if a.action == "peer-code"
                    else portal_peer_logout(a.key, a.arg))
+        elif a.action == "crash-put":  # federation: an incident from another of this person's machines
+            try:
+                req = json.loads(sys.stdin.read(400000) or "{}")
+            except ValueError:
+                req = {}
+            out = crash_put(req.get("text") if isinstance(req, dict) else None)
         elif a.action == "skills-repo-hook" and a.key in ("check", "pull"):  # GitHub's message, from root
             import sbskillsrepo as sr
             msg = skills_repo_hook_msg()
@@ -6694,6 +6920,10 @@ def build_parser():
     x.add_argument("--timeout", type=int, help="repo wait: give up after this many seconds (default 25 minutes)")
     x.set_defaults(fn=lambda a: cmd_skills_repo(a) if a.action == "repo" else
                    (a.action != "ls" and not a.name and sys.exit(f"box skills {a.action}: which skill?")) or cmd_skills(a))
+    x = s.add_parser("crash", help="crashes in treehouse itself and the agent thread that fixes them: list, agent "
+                                   "PROVIDER MODEL|default, on, off, test")
+    x.add_argument("op", nargs="?", default="list", choices=["list", "agent", "on", "off", "test", "rules"])
+    x.add_argument("args", nargs="*"); x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_crash)
     x = s.add_parser("telegram", help="phone alerts: status, link, test, notify LEVEL, unlink; (owner) setup, off")
     x.add_argument("op", nargs="?", choices=TG_OPS); x.add_argument("level", nargs="?")
     x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_telegram)
@@ -6745,6 +6975,7 @@ def build_parser():
 
 
 def main():
+    sbcrash.crash_hook("box")
     if sys.argv[1:2] == ["swarm"]:  # pass every argument through untouched (options included)
         return cmd_swarm(argparse.Namespace(rest=sys.argv[2:]))
     if sys.argv[1:2] == ["team"]:  # argparse's REMAINDER drops leading options (--team, -h): hand over raw argv

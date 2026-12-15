@@ -164,6 +164,10 @@ do_ install -m 644 "$SRC/share/AGENTS.md" "$SHARE/AGENTS.md"
 do_ install -m 644 "$SRC/share/HELP.md" "$SHARE/HELP.md"
 do_ install -m 755 "$SRC/share/cloudflare-setup.sh" "$SHARE/cloudflare-setup.sh"
 do_ install -m 644 "$SRC/share/skills-follow.py" "$SHARE/skills-follow.py"
+# crash-review rules for every crash watcher (lib/sbcrash.py, a laptop's watchdog); copied to each account's
+# ~/.local/share/treehouse/crash-review by the T3 tick, and to the laptop by skills-follow.py
+do_ install -d -m 755 "$SHARE/crash-review"
+do_ install -m 644 "$SRC/share/crash-review/RULES.md" "$SRC/share/crash-review/dedupe_key.py" "$SHARE/crash-review/"
 do_ rm -rf "$SHARE/skel"
 do_ cp -r "$SRC/share/skel" "$SHARE/skel"
 do_ chmod -R u=rwX,go=rX "$SHARE/skel"
@@ -304,6 +308,8 @@ do_ install -d -m 1733 "$STATE/admin"
 do_ install -d -m 711 "$STATE/admin-replies"
 # `box shared`: friends and admins drop requests, root acts (only on files owned by them)
 do_ install -d -m 1733 "$STATE/shared-drop"
+# crashes in treehouse itself (lib/sbcrash.py): any program drops a record, root's tick turns them into incidents
+do_ install -d -m 1733 "$STATE/crashes"
 do_ install -d -m 711 "$STATE/shared-replies"
 [[ -e $STATE/shared.json ]] || do_ sh -c "echo '{}' > $STATE/shared.json"
 # shared servers' code: members only (it may hold the servers' secrets); the janitor never looks here

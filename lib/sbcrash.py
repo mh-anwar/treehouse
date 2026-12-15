@@ -1,0 +1,341 @@
+"""Crashes in treehouse itself, and agents that fix them.
+
+Capture (every machine, always on, nothing leaves the machine):
+  * a Python program of treehouse dies with an exception (sys.excepthook, `crash_hook()`), or a part of a routine
+    pass catches one it shouldn't have had (`note()`): a small record goes into DROP (1733: anyone may drop,
+    nobody but root may read), so friends' `box` runs count too;
+  * a sharedbox-* systemd unit is in the failed state (the janitor's tick asks systemd).
+Root's tick turns them into incident folders in INCIDENTS, one per crash (its dedupe key), readable by the owner.
+
+Fix (only the owner, only on a machine with treehouse's source checkout, UPDATE_SOURCE): the owner's tick copies
+new incidents into their home and hands each to ONE standing T3 thread, "Crashes on <machine>" (`t3 thread send`;
+started once, on the provider and model they chose with `box crash agent`), with the prompt "Use the crash-review
+skill on <folder>". Queued messages run one after another, so one agent works at a time. It fixes the crash in
+a git worktree of its own, runs the tests and opens a PR; it never merges or deploys. Each reply ends with a
+summary of every crash so far and the agent settles the thread, so the inbox shows at most that one thread, and
+only when the person must act. The person's other machines send their incidents to that machine over federation
+SSH. Limits (`plan()`): at most FIXES_PER_DAY a day, the same crash at most once a week.
+
+The incident format and dedupe key are those of the crash-review skill (schema 1), so the person's laptop watcher
+and treehouse agree. Pure logic plus small helpers that take their paths explicitly, so it's unit-testable.
+Stdlib only.
+"""
+
+import hashlib
+import json
+import os
+import re
+import socket
+import time
+import traceback
+
+DROP = "/var/lib/sharedbox/crashes"           # 1733: one JSON file per crash, written by whoever crashed
+INCIDENTS = "/var/lib/sharedbox/incidents"    # root's: <key>/incident.md, group-readable by the owner
+STATE_REL = ".sharedbox/crash-state.json"     # the owner's: dispatched keys, running thread, settings
+RULES_FILES = ("RULES.md", "dedupe_key.py")   # share/crash-review: the rules every crash watcher follows
+RULES_REL = ".local/share/treehouse/crash-review"  # each account's copy (and the laptop's, by skills-follow.py)
+HOME_INCIDENTS_REL = ".local/state/treehouse/incidents"  # the owner's copies, where the agent writes report.md
+REPO = "mh-anwar/treehouse"
+SCHEMA = 1
+FIXES_PER_DAY = 3
+SAME_KEY_EVERY = 7 * 86400
+KEEP = 30 * 86400           # incidents nobody has seen again for this long are dropped
+MAX_DROP_FILES = 200        # per pass; a crash loop can't fill the disk or stall the tick
+MAX_TEXT = 20000
+
+_FRAME = re.compile(r'File "([^"]+)", line \d+, in (\S+)')
+_VENDORED = ("/.venv/", "/venv/", "/site-packages/", "/node_modules/", "/dist-packages/")
+_SKIP = (KeyboardInterrupt, SystemExit, BrokenPipeError)
+
+
+# ---------- the crash-review dedupe key (schema 1; share/crash-review/dedupe_key.py gives the same keys) ----------
+
+def _clean(s):
+    s = re.sub(r"0x[0-9a-fA-F]+|\b\d{4,}\b|:\d+\b", "", s or "")  # addresses, PIDs, :line numbers
+    s = re.sub(r"/tmp/\S+|/proc/\S+", "", s)                       # temp paths
+    return s.strip()
+
+
+def top_frame(traceback_text, repo_root):
+    """Innermost frame whose file is under repo_root (not a vendored dependency), as repo-relative file:function."""
+    root = repo_root.rstrip("/") + "/"
+    hits = [(f[len(root):], fn) for f, fn in _FRAME.findall(traceback_text or "")
+            if f.startswith(root) and not any(v in f for v in _VENDORED)]
+    return f"{hits[-1][0]}:{hits[-1][1]}" if hits else ""
+
+
+def dedupe_key(service, exit_or_exc, frame=""):
+    raw = "|".join(_clean(x) for x in (service, exit_or_exc, frame))
+    return hashlib.sha256(raw.encode()).hexdigest()[:16]
+
+
+# ---------- capture ----------
+
+def record_from_exception(service, exc, user="", where=""):
+    """The drop record for an exception (its traceback attached)."""
+    tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    return {"service": service, "exit": type(exc).__name__, "traceback": tb[-MAX_TEXT:], "where": where,
+            "user": user, "ts": int(time.time())}
+
+
+def drop(rec, drop_dir=DROP):
+    """Leave a crash record for root's tick. Never raises: it runs while something is already going wrong."""
+    try:
+        name = f"{int(time.time() * 1000)}-{os.getpid()}-{os.urandom(3).hex()}.json"
+        fd = os.open(os.path.join(drop_dir, name), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(rec, f)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def note(service, exc, where="", drop_dir=DROP):
+    """An exception a routine pass caught and carried on from: record it as a crash all the same."""
+    if not isinstance(exc, _SKIP):
+        drop(record_from_exception(service, exc, _me(), where), drop_dir)
+
+
+def crash_hook(service, drop_dir=DROP):
+    """Record any exception that ends this program (then let Python print it as usual)."""
+    import sys
+    prev = sys.excepthook
+
+    def hook(t, v, tb):
+        if not issubclass(t, _SKIP):
+            try:
+                drop(record_from_exception(service, v.with_traceback(tb), _me()), drop_dir)
+            except Exception:  # noqa: BLE001
+                pass
+        prev(t, v, tb)
+    sys.excepthook = hook
+
+
+def _me():
+    try:
+        import pwd
+        return pwd.getpwuid(os.getuid()).pw_name
+    except (KeyError, ImportError):
+        return str(os.getuid())
+
+
+def valid_record(rec):
+    s = lambda v, n: isinstance(v, str) and len(v) <= n  # noqa: E731
+    return (isinstance(rec, dict) and s(rec.get("service"), 80) and rec["service"]
+            and re.fullmatch(r"[A-Za-z0-9_.@-]{1,80}", rec["service"]) and s(rec.get("exit"), 120)
+            and s(rec.get("traceback", ""), MAX_TEXT + 100) and s(rec.get("where", ""), 200)
+            and s(rec.get("user", ""), 64) and isinstance(rec.get("ts"), int))
+
+
+# ---------- incident folders (crash-review schema 1) ----------
+
+def iso(ts):
+    return time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(ts))
+
+
+def render(fm, sections):
+    """incident.md: frontmatter, then the skill's sections in order ("(nothing)" when empty)."""
+    head = "".join(f"{k}: {fm[k]}\n" for k in ("schema", "service", "host", "repo", "version", "first_seen",
+                                                "last_seen", "count", "exit", "mode", "dedupe_key"))
+    body = "".join(f"\n## {name}\n\n{(sections.get(name) or '').strip() or '(nothing)'}\n"
+                   for name in ("Journal", "Log tail", "Context", "Traceback"))
+    return f"---\n{head}---\n" + body
+
+
+def parse(text):
+    """(frontmatter dict, sections dict) of an incident.md; ({}, {}) if it isn't one."""
+    m = re.match(r"---\n(.*?)\n---\n(.*)", text or "", re.S)
+    if not m:
+        return {}, {}
+    fm = {}
+    for ln in m.group(1).splitlines():
+        k, sep, v = ln.partition(":")
+        if sep:
+            fm[k.strip()] = v.strip()
+    secs, cur = {}, None
+    for ln in m.group(2).splitlines():
+        if ln.startswith("## "):
+            cur = ln[3:].strip()
+            secs[cur] = []
+        elif cur:
+            secs[cur].append(ln)
+    return fm, {k: "\n".join(v).strip() for k, v in secs.items()}
+
+
+def merge(existing_text, rec, host, version, repo_root):
+    """(key, incident.md text): a new incident for `rec`, or the existing one counted again."""
+    frame = top_frame(rec.get("traceback", ""), repo_root)
+    key = dedupe_key(rec["service"], rec["exit"], frame)
+    fm, secs = parse(existing_text) if existing_text else ({}, {})
+    if fm.get("dedupe_key") != key:
+        fm, secs = {}, {}
+    count = int(fm.get("count") or 0) + 1 if str(fm.get("count") or "0").isdigit() else 1
+    context = [f"user: {rec.get('user') or '?'}"] + ([f"caught in: {rec['where']}"] if rec.get("where") else [])
+    fm = {"schema": SCHEMA, "service": rec["service"], "host": host, "repo": REPO, "version": version or "unknown",
+          "first_seen": fm.get("first_seen") or iso(rec["ts"]), "last_seen": iso(rec["ts"]), "count": count,
+          "exit": rec["exit"] or "unknown", "mode": "fix", "dedupe_key": key}
+    secs = {"Journal": rec.get("journal") or secs.get("Journal", ""), "Log tail": secs.get("Log tail", ""),
+            "Context": "\n".join(context), "Traceback": rec.get("traceback") or secs.get("Traceback", "")}
+    return key, render(fm, secs)
+
+
+def read_drop(path, limit=MAX_TEXT * 2 + 4096):
+    """(text, owner uid) of one dropped file, or (None, None): a regular file with one link, never through a
+    symlink, never blocking on a FIFO. Anyone may drop, so the owner uid (not the record) says who it was."""
+    import stat
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return None, None
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > limit:
+            return None, None
+        return f.read(limit).decode(errors="replace"), st.st_uid
+
+
+def collect(drop_dir, incidents_dir, host, version, repo_root, owner_gid=None, name_of=None):
+    """Root's tick: turn dropped records into incident folders. name_of(uid) -> account name (the record's own
+    "user" isn't trusted). Returns the keys touched."""
+    touched = []
+    try:
+        names = sorted(n for n in os.listdir(drop_dir) if n.endswith(".json"))[:MAX_DROP_FILES]
+    except OSError:
+        return touched
+    for n in names:
+        p = os.path.join(drop_dir, n)
+        raw, uid = read_drop(p)
+        try:
+            os.unlink(p)
+        except OSError:
+            continue
+        try:
+            rec = json.loads(raw or "")
+        except ValueError:
+            continue
+        if not valid_record(rec):
+            continue
+        rec["user"] = (name_of(uid) if name_of else "") or str(uid)
+        touched.append(write_incident(incidents_dir, rec, host, version, repo_root, owner_gid))
+    return touched
+
+
+def write_incident(incidents_dir, rec, host, version, repo_root, owner_gid=None):
+    """Create or update `<incidents_dir>/<key>/incident.md`. Returns the key."""
+    old = ""
+    frame = top_frame(rec.get("traceback", ""), repo_root)
+    key = dedupe_key(rec["service"], rec["exit"], frame)
+    d = os.path.join(incidents_dir, key)
+    try:
+        with open(os.path.join(d, "incident.md")) as f:
+            old = f.read()
+    except OSError:
+        pass
+    key, text = merge(old, rec, host, version, repo_root)
+    os.makedirs(d, mode=0o750, exist_ok=True)
+    tmp = os.path.join(d, ".incident.md.tmp")
+    with open(tmp, "w") as f:
+        f.write(text)
+    os.chmod(tmp, 0o640)
+    if owner_gid is not None:
+        os.chown(d, 0, owner_gid)
+        os.chown(tmp, 0, owner_gid)
+    os.replace(tmp, os.path.join(d, "incident.md"))
+    return key
+
+
+def unit_record(unit, result, journal_tail, ts=None):
+    """A failed sharedbox-* systemd unit as a drop record (no traceback: the journal says why)."""
+    return {"service": unit.removesuffix(".service"), "exit": result or "failed", "traceback": "",
+            "journal": journal_tail[-MAX_TEXT:], "where": "systemd unit failed", "user": "root",
+            "ts": int(ts or time.time())}
+
+
+def prune(incidents_dir, now=None):
+    """Drop incident folders whose crash hasn't come back for KEEP."""
+    import shutil
+    now = now or time.time()
+    try:
+        names = os.listdir(incidents_dir)
+    except OSError:
+        return
+    for n in names:
+        p = os.path.join(incidents_dir, n, "incident.md")
+        try:
+            if now - os.path.getmtime(p) > KEEP:
+                shutil.rmtree(os.path.join(incidents_dir, n))
+        except OSError:
+            pass
+
+
+# ---------- dispatch (the owner's tick) ----------
+
+def plan(incidents, state, now):
+    """The one incident to hand to the crash thread now, or None. incidents: {key: frontmatter with
+    last_seen_ts}; state: the owner's crash-state.json. FIXES_PER_DAY a day, the same key at most once per
+    SAME_KEY_EVERY, and only incidents seen again since their last run (a fixed bug that stays away stays done).
+    One per tick; the thread runs them one after another."""
+    if state.get("off"):
+        return None
+    runs = state.get("runs") or []
+    if sum(1 for r in runs if now - int(r.get("ts") or 0) < 86400) >= FIXES_PER_DAY:
+        return None
+    last = {}
+    for r in runs:
+        last[r.get("key")] = max(last.get(r.get("key"), 0), int(r.get("ts") or 0))
+    best = None
+    for key, fm in sorted(incidents.items()):
+        seen = fm.get("last_seen_ts") or 0
+        if key in last and (now - last[key] < SAME_KEY_EVERY or seen <= last[key]):
+            continue
+        if best is None or seen > best[1]:
+            best = (key, seen)
+    return best[0] if best else None
+
+
+def thread_title(host):
+    return f"Crashes on {host}"
+
+
+def sync_rules(share_dir, home):
+    """Copy share/crash-review into ~/.local/share/treehouse/crash-review where it differs. Returns the files
+    written."""
+    dst = os.path.join(home, RULES_REL)
+    done = []
+    for n in RULES_FILES:
+        try:
+            with open(os.path.join(share_dir, "crash-review", n)) as f:
+                new = f.read()
+        except OSError:
+            continue
+        p = os.path.join(dst, n)
+        try:
+            with open(p) as f:
+                if f.read() == new:
+                    continue
+        except OSError:
+            pass
+        os.makedirs(dst, exist_ok=True)
+        with open(p + ".tmp", "w") as f:
+            f.write(new)
+        os.replace(p + ".tmp", p)
+        done.append(n)
+    return done
+
+
+def prompt(incident_dir, source, rules):
+    """What the crash thread gets for one incident: the rules do the rest; the fallback is enough without them."""
+    return (f"Follow the crash-review rules in {rules} for the incident in {incident_dir} (mode: fix; the code is "
+            f"{source}).\n\n"
+            "If that file is missing: read incident.md there and find why treehouse crashed (quote the "
+            "evidence). Fix it in a new git worktree of that checkout (`git worktree add`, never in the checkout "
+            "itself), run the checks its CLAUDE.md asks for, and open a PR ready for review. Never merge, never "
+            "deploy, stop processes only by PID. Follow CLAUDE.md: the repo is public, so no machine names, IPs, "
+            "account or people's names. Write report.md in that folder with the sections Verdict, Evidence, Will "
+            "it happen again?, Fix (with the PR link).\n\n"
+            "End your reply with \"All crashes so far\": one line per crash this thread has handled (service, count, "
+            "last seen, verdict, PR link or open), open ones first. Then settle this thread (t3_thread_organize, "
+            "action settle) unless the person must decide or do something.")
+
+
+def host_name():
+    return socket.gethostname()

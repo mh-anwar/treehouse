@@ -755,6 +755,8 @@ def process_spool(cfg):
             result = fn(cfg, rid, req)
         except Exception as e:  # one bad request must not wedge the path unit
             print(f"request {rid}: {e!r}", file=sys.stderr)
+            import sbcrash
+            sbcrash.note("sharedbox-admin", e, f"request {str(req.get('action') or 'join')[:40]}")
             result = {"ok": False, "error": "internal error; ask the owner"}
         sb.write_json(os.path.join(sb.SPOOL, f"res-{rid}.json"), result, mode=0o640,
                       owner=(0, svc.pw_gid))
@@ -3282,6 +3284,8 @@ def fed_status(cfg, a):
 def main():
     if os.geteuid() != 0:
         die("must run as root")
+    import sbcrash
+    sbcrash.crash_hook("sharedbox-admin")
     cfg = sb.load_config()
     p = argparse.ArgumentParser(prog="sharedbox-admin", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
