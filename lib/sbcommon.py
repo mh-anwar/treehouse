@@ -153,8 +153,15 @@ DEFAULTS = {
     # `box request install PKG`: install a requested system package right away (no owner needed) when it's in
     # the distro's repos, not installed yet, matches none of REQUEST_DENY (globs, also checked against every
     # package it would pull in) and pulls in at most REQUEST_MAX_DEPS new packages; at most REQUEST_DAILY_LIMIT
-    # auto-installed packages per friend per day. Everything else is emailed to the owner to approve.
+    # auto-installed packages per friend per day. Everything else goes to the request agent (below).
     "REQUEST_AUTO_INSTALL": "yes",
+    # the request agent (lib/sbreqagent.py): a headless Claude, run as the owner's account with read-only tools,
+    # decides every request the rules above don't settle (free-text ones too): does it, says it's already done,
+    # declines it, or asks the owner. Root runs what it asks for only after a fixed blocklist, in a locked-down
+    # unit. At most REQUEST_AGENT_DAILY reviews a day; past that, or when it can't run, the owner is emailed.
+    "REQUEST_AGENT": "yes",
+    "REQUEST_AGENT_MODEL": "opus",
+    "REQUEST_AGENT_DAILY": "30",
     # vetted third-party packages (sbdistro.VETTED: Google Chrome) may add their vendor repo by themselves
     "REQUEST_VETTED_SOURCES": "yes",
     # needs the owner's OK instead of installing right away: privileged container/VM

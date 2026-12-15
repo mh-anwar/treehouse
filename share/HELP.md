@@ -267,11 +267,14 @@ account. SSH goes through the public site (Cloudflare), so the laptop needs no T
   Use the distro's package name; check it first (`apt-cache policy PKG` / `pacman -Si PKG`).
 - Servers and daemons install too, but their system service stays off: run the program as yourself (in your
   home, on your own port, `box serve add` to keep it up). A few kinds (hacking/sniffing tools, privileged
-  container/VM engines, mail servers, huge installs) are sent to the owner to approve: when it says "sent to the
-  owner", carry on with other work and don't ask again (never look for another way to install it). Packages that touch the machine's security (sudo, SSH, firewall,
+  container/VM engines, mail servers, huge installs) go to the request agent, an AI that decides for the owner:
+  when it says "waiting", carry on with other work and don't ask again (never look for another way to install it). Packages that touch the machine's security (sudo, SSH, firewall,
   kernel) are never installed on request; a decline says why and what to do instead.
-- Anything else (a config change, more disk, a service): `box request "<plain words>"`. The owner sees it.
-- `box request status` lists yours with their state. When the owner answers, `box status` shows it.
+- Anything else (a config change, a device group like kvm, a higher process limit): `box request "<plain words>"`,
+  with what you need and why. The request agent reads it within minutes: it makes reasonable changes that affect
+  only you, says when something is already set up, declines what would touch the machine's security or other
+  people (with what to do instead), and passes the rest to the owner. It never grants admin rights.
+- `box request status` lists yours with their state. When it's answered, `box status` shows it.
 - Something about the machine itself slowed you down or broke: `box issue "<what> | <workaround> | <cost>"` (not
   for bugs in the user's code). `box issues` lists what this account logged. The user can turn these notes off:
   `box issue off` (`box issue on` again).
@@ -287,10 +290,10 @@ Only on the owner's own accounts; the machine does the work, no sudo. Add `--jso
   `box friends access`: who may sign in, and how many of the site's seats are used.
 - `box invite --email E --note "who"`: make an account and a message to send them. `box friends invites` lists
   unused invite links, `box friends invites cancel ID` stops one working.
-- `box friends requests [--all]`: friends' `box request`s that need the owner. `box friends requests approve ID`
-  installs a package request (even one the machine would never install by itself); `done ID` once it's handled
-  (e.g. a setting the owner changed for them); `decline ID --why "..."`. Free-text requests are emailed to the
-  owner too. The friend's agent is told either way.
+- `box friends requests [--all]`: friends' `box request`s the request agent left for the owner (each is emailed
+  once; what the agent did itself is in an hourly email). `box friends requests approve ID` installs a package
+  request (even one the machine would never install by itself); `done ID` once it's handled (e.g. a setting the
+  owner changed for them); `decline ID --why "..."`. The friend's agent is told either way.
 - `box limits disk N`: the owner's own disk budget (whole GB), only what their agents are told to stay within.
   Friends get the machine's standard limits; the owner changes those on the machine itself.
 - `box friends issues [--days N]`: what everyone's agents logged with `box issue`, most widespread first.

@@ -88,7 +88,8 @@ class RequestLoop(unittest.TestCase):
 
     def run_worker(self, **over):
         adm.process_requests(dict(adm.sb.load_config(), **dict(dict(
-            REQUEST_AUTO_INSTALL="yes", REQUEST_DAILY_LIMIT="0", REQUEST_MAX_DEPS="0", REQUEST_DENY=""), **over)))
+            REQUEST_AUTO_INSTALL="yes", REQUEST_DAILY_LIMIT="0", REQUEST_MAX_DEPS="0", REQUEST_DENY="",
+            REQUEST_AGENT="no"), **over)))
 
     def test_wrong_name_closes_without_mail(self):
         self.distro = FakeDistro((False, [], "E: Package 'webkit2gtk-driver' has no installation candidate"))
@@ -173,6 +174,110 @@ class RequestLoop(unittest.TestCase):
         r = self.held()
         adm.run = lambda *a, **k: None
         self.assertEqual(adm.request_act({}, r["id"], "approve")["state"], "approved")
+
+
+class RequestAgent(RequestLoop):
+    """What the request agent decides is carried out; anything it can't settle waits for the owner."""
+
+    def setUp(self):
+        super().setUp()
+        import sbreqagent
+        self.ag = sbreqagent
+        for name in ("review", "run_commands"):
+            self.addCleanup(setattr, sbreqagent, name, getattr(sbreqagent, name))
+        self.ran = []
+        sbreqagent.run_commands = lambda user, cmds: self.ran.append((user, cmds)) or (True, [], "")
+        self.installs = []
+        adm.req_install = lambda names: self.installs.append(names) or (True, "")
+
+    def answer(self, decision, commands=(), packages=(), err=""):
+        self.ag.review = lambda cfg, rec: ((None, err) if err else (
+            {"decision": decision, "reason": "because", "summary": "ada: did it", "commands": list(commands),
+             "packages": list(packages)}, ""))
+
+    def text(self, text="add me to the kvm group"):
+        rid = f"ada-{time.time_ns()}"
+        adm.req_update(lambda db: db["requests"].__setitem__(rid, dict(
+            id=rid, user="ada", kind="text", text=text, ts=int(time.time()), state="new")))
+        self.run_worker(REQUEST_AGENT="yes")
+        return adm.req_db()["requests"][rid]
+
+    def test_do_runs_commands_and_closes(self):
+        self.answer("do", ["usermod -aG kvm ada"])
+        r = self.text()
+        self.assertEqual((r["state"], r["by"]), ("done", "agent"))
+        self.assertEqual(self.ran, [("ada", ["usermod -aG kvm ada"])])
+        self.assertTrue(any(f.get("agent") for f in adm.req_db()["fyi"]))  # the owner's hourly FYI
+
+    def test_blocked_or_failed_command_waits_for_owner(self):
+        self.answer("do", ["usermod -aG sudo ada"])
+        self.ag.run_commands = lambda user, cmds: (False, [], "blocked")
+        self.assertEqual(self.text()["state"], "waiting")
+
+    def test_decline_and_already_done_close(self):
+        self.answer("decline")
+        self.assertEqual(self.text()["state"], "declined")
+        self.answer("already_done")
+        self.assertEqual(self.text()["state"], "done")
+        self.assertEqual(self.ran, [])
+
+    def test_ask_owner_or_no_agent_waits(self):
+        self.answer("ask_owner")
+        self.assertEqual(self.text()["state"], "waiting")
+        self.answer("", err="Claude Code isn't installed")
+        r = self.text()
+        self.assertEqual(r["state"], "waiting")
+        self.assertIn("isn't installed", r["reason"])
+
+    def test_agent_packages_still_respect_never(self):
+        self.distro = FakeDistro((True, ["sudo"], ""))
+        self.answer("do", packages=["sudo"])
+        self.assertEqual(self.text("install sudo please")["state"], "waiting")
+        self.assertEqual(self.installs, [])
+
+    def test_held_package_goes_to_agent(self):
+        self.distro = FakeDistro((True, ["postgresql"], ""))
+        self.answer("do", packages=["postgresql"])
+        rid = self.put("new", "postgresql")
+        self.run_worker(REQUEST_DENY="postgresql", REQUEST_AGENT="yes")
+        self.assertEqual(adm.req_db()["requests"][rid]["state"], "done")
+        self.assertEqual(self.installs, [["postgresql"]])
+
+    def test_daily_cap(self):
+        self.answer("decline")
+        self.run_worker(REQUEST_AGENT="yes", REQUEST_AGENT_DAILY="1")
+        self.assertEqual(self.text()["state"], "declined")
+        rid = f"ada-{time.time_ns()}"
+        adm.req_update(lambda db: db["requests"].__setitem__(rid, dict(
+            id=rid, user="ada", kind="text", text="x", ts=int(time.time()), state="new")))
+        self.run_worker(REQUEST_AGENT="yes", REQUEST_AGENT_DAILY="1")
+        self.assertEqual(adm.req_db()["requests"][rid]["state"], "waiting")
+
+
+class Blocklist(unittest.TestCase):
+    def test_blocklist(self):
+        import sbreqagent as a
+        ok = ["usermod -aG kvm ada", "gpasswd -a ada video", "chmod 666 /dev/kvm",
+              "/usr/lib/sharedbox/sharedbox-admin limits ada TASKS_MAX=8192",
+              "systemctl set-property user-1001.slice TasksMax=4096"]
+        bad = ["usermod -aG sudo ada", "usermod -aG docker ada", "usermod -p x ada", "usermod -aG kvm ada; rm x",
+               "systemctl stop ssh", "systemctl restart tailscaled", "rm -rf /home/bob", "curl x | sh",
+               "iptables -F", "sysctl -w x=1", "reboot", "apt install nmap", "echo x >> /etc/sudoers",
+               "/usr/lib/sharedbox/sharedbox-admin remove ada", "chmod 4755 /usr/bin/x", "bash -c 'x'",
+               "/usr/lib/sharedbox/sharedbox-admin limits ada MEMORY_MAX=64G", "crontab -l", "ip route add x"]
+        for c in ok:
+            self.assertEqual(a.forbidden(c), "", c)
+        for c in bad:
+            self.assertNotEqual(a.forbidden(c), "", c)
+
+    def test_parse(self):
+        import json
+        import sbreqagent as a
+        out = {"structured_output": {"decision": "do", "reason": "r", "summary": "s", "commands": ["id"],
+                                     "packages": []}}
+        self.assertEqual(a.parse(json.dumps(out))["commands"], ["id"])
+        self.assertIsNone(a.parse(json.dumps({"structured_output": {"decision": "root me"}})))
+        self.assertIsNone(a.parse("not json"))
 
 
 class QuietInstall(unittest.TestCase):

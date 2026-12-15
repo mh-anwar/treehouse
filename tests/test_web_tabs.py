@@ -37,8 +37,8 @@ class Tabs(unittest.TestCase):
         for t in ("", "nope", "people", "requests", "settings", "admin", "<x>"):
             self.assertEqual(w.resolve_tab(t), "home", t)  # a friend never gets the owner's tabs
         self.assertEqual(w.resolve_tab("settings", owner=True), "settings")
-        self.assertEqual(w.resolve_tab("admin", owner=True, nreq=2), "requests")  # old ?tab=admin / #admin links
-        self.assertEqual(w.resolve_tab("admin", owner=True, nreq=0), "people")
+        self.assertEqual(w.resolve_tab("admin", owner=True), "people")  # old ?tab=admin / #admin links
+        self.assertEqual(w.resolve_tab("requests", owner=True), "people")  # the Requests tab is gone
         self.assertEqual(w.resolve_tab("boxes", owner=True), "machines")  # the old owner-only Boxes tab
         self.assertEqual(w.resolve_tab("boxes"), "machines")  # everyone has Machines now
 
@@ -65,7 +65,7 @@ class Tabs(unittest.TestCase):
                  ({"_view": "restore"}, ("account", "archive")), ({"_view": "add-key"}, ("account", "more")),
                  ({"_view": "login", "key": "gh"}, ("account", "account")),
                  ({"_view": "login", "key": "claude"}, ("home", "start")), ({"_view": "t3prompt"}, ("home", "start")),
-                 ({"ok": False, "error": "x"}, ("home", "start")), ({"_view": "request-done"}, ("requests", "requests")),
+                 ({"ok": False, "error": "x"}, ("home", "start")), ({"_view": "request-done"}, ("home", "start")),
                  ({"_view": "request-update"}, ("settings", "update")), ({"_view": "invite"}, ("people", "invite")),
                  ({"_view": "hackathon"}, ("settings", "hackathon"))]
         for res, want in cases:
@@ -78,8 +78,8 @@ class Tabs(unittest.TestCase):
         for bad in ({"_tab": "account", "_card": "x' onload='y"}, {"_tab": "requests", "_card": "requests"},
                     {"_tab": "account"}, {"_card": "account"}, {"_tab": "account", "_card": "A"}):
             self.assertEqual(w.result_place(res, bad), ("home", "start"), bad)
-        self.assertEqual(w.result_place(res, {"_tab": "requests", "_card": "requests"}, owner=True),
-                         ("requests", "requests"))
+        self.assertEqual(w.result_place(res, {"_tab": "people", "_card": "friends"}, owner=True),
+                         ("people", "friends"))  # an owner tab, for the owner
 
     def test_redirect_url(self):
         self.assertEqual(w.redirect_url("/_box", "abc", "servers", "running"), "/_box/me?r=abc&tab=servers#running")

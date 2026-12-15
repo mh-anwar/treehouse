@@ -3053,7 +3053,8 @@ def my_requests():
 def request_line(r):
     what = ("install " + " ".join(r.get("packages") or []) if r.get("kind") == "install" else r.get("text") or "")
     state = {"sent": "sent, not picked up yet", "new": "received", "queued": "queued", "installing": "installing",
-             "approved": "approved by the owner, installing", "waiting": "waiting for the owner",
+             "approved": "approved by the owner, installing", "reviewing": "the request agent is looking at it",
+             "waiting": "waiting for the owner",
              "installed": "installed", "done": "done", "declined": "declined"}.get(r.get("state"), r.get("state"))
     return (f"{fmt_ts(r['ts']) if r.get('ts') else '?'}  [{state}] {sb.printable(what)}"
             + (f"  ({sb.printable(r['reason'])})" if r.get("reason") else ""))
@@ -3102,13 +3103,13 @@ def cmd_request(a):
     os.makedirs(os.path.dirname(REQ_SENT), exist_ok=True)
     sb.write_json(REQ_SENT, sent, mode=0o600)
     rec = None
-    if pkgs:  # most package requests are installed within a minute: wait for the outcome
-        deadline = time.time() + (a.wait if a.wait is not None else 240)
-        while time.time() < deadline:
-            rec = next((r for r in my_requests() if r.get("id") == rid), None)
-            if rec and rec.get("state") in REQ_FINAL + ("waiting",):
-                break
-            time.sleep(2)
+    # most requests are settled within a minute (installed, or answered by the request agent): wait for it
+    deadline = time.time() + (a.wait if a.wait is not None else 240)
+    while time.time() < deadline:
+        rec = next((r for r in my_requests() if r.get("id") == rid), None)
+        if rec and rec.get("state") in REQ_FINAL + ("waiting",):
+            break
+        time.sleep(2)
     rec = rec or {"id": rid, "state": "sent"}
     if a.json:
         print(json.dumps({"ok": True, "id": rid, "request": rec}))
@@ -3116,16 +3117,16 @@ def cmd_request(a):
     st = rec.get("state")
     if st == "installed":
         print(f"installed: {' '.join(pkgs)}" + (f" ({rec['reason']})" if rec.get("reason") else ""))
+    elif st == "done":
+        print("done" + (f": {rec['reason']}" if rec.get("reason") else ""))
     elif st == "waiting":
-        print(f"sent to the owner (not installed automatically: {rec.get('reason') or 'needs their OK'}). "
-              "Your agent sees the answer in `box status` and `box request status`.")
+        print(f"waiting for the owner ({rec.get('reason') or 'needs their OK'}). Carry on with other work; your agent "
+              "sees the answer in `box status` and `box request status`.")
     elif st == "declined":
-        print(("not installed" if rec.get("by") == "auto" else "the owner declined it")
+        print(("not installed" if rec.get("by") == "auto" else "declined")
               + (f": {rec['reason']}" if rec.get("reason") else ""))
-    elif pkgs:
-        print("request received, still working on it; check `box request status` in a minute.")
     else:
-        print("request sent to the owner; you'll see the answer in `box status` / `box request status`. "
+        print("request received, still being looked at; check `box request status` in a few minutes. "
               "Meanwhile, most tools install into your home folder without asking: "
               "`npm i -g X`, `uv tool install X`, `pipx install X`, `cargo install X`, `go install X`.")
 
@@ -5212,8 +5213,17 @@ def serve_op(op, u):
 
 def portal_serve_ctl(name, op):
     name = portal_own_server(name)
-    if not name or op not in PORTAL_SERVER_OPS:
+    if not name or op not in PORTAL_SERVER_OPS + ("rm",):
         return {"ok": False, "error": "no such server"}
+    if op == "rm":  # the dashboard's Remove: same as `box serve rm NAME` (the unit goes, the files stay)
+        u = f"sb-{name}.service"
+        sctl("disable", "--now", u, capture=True)
+        try:
+            os.unlink(os.path.join(UNIT_DIR, u))
+        except FileNotFoundError:
+            pass
+        sctl("daemon-reload", capture=True)
+        return {"ok": True, "name": name, "op": op, "state": "removed", "message": f"{name}: removed"}
     r = serve_op(op, f"sb-{name}.service")
     if r.returncode != 0:
         return {"ok": False, "error": f"{op} {name} failed: " + (r.stderr or r.stdout or "").strip()[-300:]}

@@ -1066,11 +1066,10 @@ def handle_owner_pair(cfg, rid, req):
 # what the owner's /_box/me page may do as the owner's own account: the dashboard's server controls, and the same
 # AI / GitHub logins friends get (login, code, check, peer-login, peer-check: checked below exactly as for a friend).
 # Their SSH keys and T3 Code are their own business, set up on the box itself.
-REQUEST_PORTAL_ACTIONS = ("request-approve", "request-done", "request-decline")
 OWNER_PORTAL_ACTIONS = ("status", "serve-ls", "shared-ls", "serve-ctl", "serve-logs", "shared-ctl", "serve-set",
                         "shared-logs", "self-update", "invite", "boost", "running-stop",
                         "running-all", "running-stop-any", "telegram", "telegram-setup",
-                        "msg", "where", "restore", "projects") + REQUEST_PORTAL_ACTIONS
+                        "msg", "where", "restore", "projects")
 OWNER_PORTAL_ACTIONS += ("hackathon",)  # the dashboard's Settings tab: same as `box hackathon on|off`
 OWNER_PORTAL_ACTIONS += ("login", "code", "check", "peer-login", "peer-check")  # the owner's Account tab logins
 # the Account tab's per-machine AI accounts: sign in / sign out on one machine, and the code for a sign-in there
@@ -1241,11 +1240,6 @@ def handle_portal(cfg, rid, req):
             return {"ok": True, "invite_message": res.get("message", ""), "invite_user": res.get("username") or ""}
         if req.get("action") in OWNER_FRIEND_ACTIONS:  # the Friends and Settings tabs' buttons
             return owner_friend_act(cfg, name, req)
-        if req.get("action") in REQUEST_PORTAL_ACTIONS:  # the dashboard's buttons on a friend's `box request`
-            try:
-                return request_act(cfg, str(req.get("key") or "")[:200], req["action"][8:], by=name)
-            except FriendError as e:
-                return {"ok": False, "error": str(e)}
         rec = {}
     else:
         rec = sb.friend_users()[name]
@@ -1355,7 +1349,7 @@ def handle_portal(cfg, rid, req):
         if action.endswith("-logs"):
             return box_portal(pw, [action, key])
         op = req.get("op")
-        if op not in ("start", "stop", "restart"):
+        if op not in ("start", "stop", "restart") + (("rm",) if action == "serve-ctl" else ()):
             return {"ok": False, "error": "unknown action"}
         return box_portal(pw, [action, key, op])
     if key not in PORTAL_KEYS:
@@ -2258,15 +2252,17 @@ def tune_service(op, unit, by):
 # Friends drop REQUESTS/<id>.txt (free text) or <id>.json ({"install": [...], "why": ...}); the file's owner is
 # who asked. sharedbox-requests.service (its .path unit watches the drop) moves each into REQ_DB (root-only) and
 # deletes the file, then: a package request that passes every REQUEST_* check is installed right away (with
-# `sharedbox-tools add pkg`, so it survives reinstalls); anything else waits for the owner, who gets one email
-# per request and Approve / Done / Decline on the dashboard (or `box friends requests ...`). Every outcome goes
-# into the friend's agent notices and their own status file (`box request status`).
+# `sharedbox-tools add pkg`, so it survives reinstalls); anything else (every free-text request too) goes to the
+# request agent (lib/sbreqagent.py), which does it, closes it as already done, declines it, or leaves it for the
+# owner, who gets one email per request and answers through their agent (`box friends requests ...`). Every
+# outcome goes into the friend's agent notices and their own status file (`box request status`); what the agent
+# did reaches the owner in the hourly FYI email.
 
 REQ_DB = os.path.join(sb.STATE_DIR, "requests-db.json")
 REQ_LOCK = os.path.join(sb.STATE_DIR, ".requests.lock")
 PKG_INSTALL_LOCK = os.path.join(sb.STATE_DIR, ".pkg-install.lock")  # request installs and fed-sync's take turns
 REQ_WORKER_LOCK = os.path.join(sb.STATE_DIR, ".requests-worker.lock")
-REQ_OPEN = ("new", "queued", "installing", "approved", "waiting")
+REQ_OPEN = ("new", "queued", "installing", "approved", "reviewing", "waiting")
 REQ_KEEP_DAYS = 30
 REQ_INSTALL_TIMEOUT = 1800
 FYI_EVERY = 3600
@@ -2427,10 +2423,11 @@ def open_for(cfg, user):
         return False  # a typo closes it rather than opening it forever
 
 
-def req_check(cfg, rec, db, owner_ok=False):
+def req_check(cfg, rec, db, owner_ok=False, keep_never=False):
     """Decide a package request: ("install", native names, "") / ("installed", [], why) / ("waiting", [], why) /
     ("unknown", [], why) when a named package doesn't exist (closed without bothering the owner).
-    The owner's approval (owner_ok) skips REQUEST_DENY, the dependency cap and the daily limit, nothing else."""
+    The owner's approval (owner_ok) skips REQUEST_DENY, the dependency cap and the daily limit, nothing else;
+    keep_never (the request agent's yes) still checks REQUEST_NEVER, which only the owner may override."""
     d = sbdistro()
     opened = not owner_ok and sb.cfg_bool(cfg, "REQUEST_AUTO_INSTALL") and open_for(cfg, rec.get("user"))
     if opened:
@@ -2460,7 +2457,7 @@ def req_check(cfg, rec, db, owner_ok=False):
                 return "unknown", [], (f"no such package in the distro's repos ({err}); check the exact name "
                                        "(apt-cache search / pacman -Ss) and request that instead")
             return "waiting", [], f"not installable from the distro's repos: {err}"
-        if not owner_ok or opened:
+        if not owner_ok or opened or keep_never:
             # the box's own security: closed right away (the owner can still approve one by hand)
             never = denied(cfg, list(dict.fromkeys(missing + list(new))), "REQUEST_NEVER")
             if never:
@@ -2563,8 +2560,11 @@ def req_finish(cfg, rid, state, reason="", by=None, installed=None, auto=None):
     what = req_summary(r)
     msg = {"installed": (f"{' '.join(r.get('packages') or [])} is installed now (your `box request`)"
                          + (f"; {reason}" if reason else "") + "."),
-           "done": f"The owner marked your `box request` as done: {what}",
+           "done": (f"Your `box request` is done: {what}" + (f" ({reason})" if reason else "")
+                    if by == "agent" else f"The owner marked your `box request` as done: {what}"),
            "declined": (f"Your `box request` was not installed: {what} ({reason})" if by == "auto" else
+                        f"Your `box request` was declined: {what}" + (f" ({reason})" if reason else "")
+                        if by == "agent" else
                         f"The owner declined your `box request`: {what}" + (f" ({reason})" if reason else "")),
            "failed": f"Your `box request` ({what}) failed: {reason}. The owner has been told."}.get(state)
     if msg and r.get("user") in sb.friend_users():
@@ -2607,8 +2607,7 @@ def write_request_views(cfg, db=None):
 
 
 def req_link(cfg):
-    pub = sb.public_url(cfg)
-    return f"{pub}/_box/me?tab=requests#requests" if pub else "ask your agent: box friends requests"
+    return "ask your agent: box friends requests"
 
 
 def req_mail_owner(cfg):
@@ -2631,27 +2630,33 @@ def req_mail_owner(cfg):
         lines = []
         for r in todo:
             lines.append(f"{r['user']} asked (box request): {req_summary(r)}\n"
-                         + (f"  Why it wasn't installed automatically: {r['reason']}\n" if r.get("reason") else "")
+                         + (f"  Why it wasn't done automatically: {r['reason']}\n" if r.get("reason") else "")
                          + f"  {'Approve installs it' if r.get('kind') == 'install' else 'Your agent can do it'}"
                          f" (ask your agent: \"handle {r['user']}'s request {r['id']}\"), or Done / Decline.\n")
         extra = f" (+{len(todo) - 1} more)" if len(todo) > 1 else ""
         try:
             sbmail.send(cfg, f"{todo[0]['user']} asked: {req_summary(todo[0])[:60]}{extra}",
-                        "\n".join(lines) + f"\nApprove / Done / Decline: {link}\n")
+                        "\n".join(lines) + f"\nTo answer, {link}\n")
         except Exception as e:  # noqa: BLE001 - mail trouble never blocks the provisioner
             print(f"request mail failed: {e!r}", file=sys.stderr)
     if fyi:
         def line(f):
             when = time.strftime('%a %H:%M', time.localtime(f['ts']))
+            if f.get("agent"):
+                return f"- {f['user']} ({when}): {f.get('summary') or f.get('outcome')}"
             if f.get("outcome") == "declined":
                 return f"- {f['user']}: NOT installed {' '.join(f['packages'])} ({when}): {f.get('why', '')}"
             return f"- {f['user']}: installed {' '.join(f['packages'])} ({when})"
         lines = [line(f) for f in fyi]
-        n_in = sum(len(f['packages']) for f in fyi if f.get("outcome") != "declined")
-        n_out = sum(1 for f in fyi if f.get("outcome") == "declined")
+        n_in = sum(len(f.get('packages') or []) for f in fyi if f.get("outcome") != "declined" and not f.get("agent"))
+        n_out = sum(1 for f in fyi if f.get("outcome") == "declined" and not f.get("agent"))
+        n_ag = sum(1 for f in fyi if f.get("agent"))
+        subj = ", ".join(x for x in (f"installed {n_in} requested package(s)" if n_in else "",
+                                     f"declined {n_out}" if n_out else "",
+                                     f"the request agent handled {n_ag}" if n_ag else "") if x)
         try:
-            sbmail.send(cfg, f"FYI: installed {n_in} requested package(s)" + (f", declined {n_out}" if n_out else ""),
-                        "Handled automatically for `box request install` (the rules):\n"
+            sbmail.send(cfg, f"FYI: {subj}",
+                        "Handled automatically for `box request` (the rules and the request agent):\n"
                         + "\n".join(lines) + "\n\nNothing to do. Undo an install: sudo sharedbox-tools remove pkg NAME\n"
                         "Want one that was declined? Ask your agent to approve it: box friends requests --all\n")
         except Exception as e:  # noqa: BLE001
@@ -2685,7 +2690,8 @@ def process_requests(cfg):
             for r in sorted(work, key=lambda r: r.get("ts", 0)):
                 owner_ok = r["state"] == "approved"
                 if r.get("kind") != "install":
-                    req_update(lambda db, rid=r["id"]: db["requests"][rid].update(state="waiting"))
+                    req_agent(cfg, r)
+                    write_request_views(cfg)
                     continue
                 verdict, names, why = req_check(cfg, r, req_db(), owner_ok)
                 if verdict == "installed":
@@ -2699,9 +2705,9 @@ def process_requests(cfg):
                         # once. Putting it back to "waiting" re-emailed them on every approve, forever.
                         req_finish(cfg, r["id"], "declined", f"approved, but it can't be installed: {why}", by="auto")
                         req_mail_failed(cfg, r, why)
-                    else:
-                        req_update(lambda db, rid=r["id"], why=why: db["requests"][rid].update(
-                            state="waiting", reason=why))
+                    else:  # the rules don't settle it: the request agent decides
+                        req_update(lambda db, rid=r["id"], why=why: db["requests"][rid].update(reason=why))
+                        req_agent(cfg, dict(r, reason=why))
                 else:
                     req_update(lambda db, rid=r["id"]: db["requests"][rid].update(state="installing"))
                     write_request_views(cfg)
@@ -2718,6 +2724,75 @@ def process_requests(cfg):
                 write_request_views(cfg)
         write_request_views(cfg)
         req_mail_owner(cfg)
+
+
+def req_agent_runs_today(db):
+    cut = time.time() - 86400
+    return sum(1 for r in db["requests"].values() if r.get("agent_ts", 0) > cut)
+
+
+def req_agent(cfg, r):
+    """Hand one request to the request agent and carry out its answer. Anything it can't settle waits for the
+    owner (state "waiting", emailed once by req_mail_owner), exactly as without the agent."""
+    import sbreqagent
+    rid = r["id"]
+
+    def wait(why):
+        req_update(lambda db: db["requests"][rid].update(state="waiting", reason=why[:300], mailed=0,
+                                                         updated=int(time.time())))
+
+    if not sb.cfg_bool(cfg, "REQUEST_AGENT"):
+        return wait(r.get("reason") or "the request agent is off")
+    cap = sb.cfg_int(cfg, "REQUEST_AGENT_DAILY")
+    if cap and req_agent_runs_today(req_db()) >= cap:
+        return wait(f"the request agent already reviewed {cap} requests today")
+    req_update(lambda db: db["requests"][rid].update(state="reviewing", agent_ts=int(time.time()),
+                                                     updated=int(time.time())))
+    write_request_views(cfg)
+    ans, err = sbreqagent.review(cfg, r)
+    if not ans:
+        sb.log_event("request_agent_failed", r.get("user"), id=rid, why=err[:200])
+        return wait(err)
+    req_update(lambda db: db["requests"][rid].update(agent=ans))
+    sb.log_event("request_agent", r.get("user"), id=rid, decision=ans["decision"], summary=ans["summary"][:200])
+    dec, reason = ans["decision"], ans["reason"]
+    if dec == "ask_owner":
+        return wait(f"the request agent asks you: {reason}")
+    if dec in ("already_done", "decline"):
+        req_finish(cfg, rid, "done" if dec == "already_done" else "declined", reason, by="agent")
+        return req_fyi_agent(r, ans, "already done" if dec == "already_done" else "declined")
+    installed = []
+    if ans["packages"]:
+        verdict, names, why = req_check(cfg, dict(r, packages=ans["packages"]), req_db(), owner_ok=True,
+                                        keep_never=True)
+        if verdict in ("waiting", "unknown"):
+            return wait(f"the request agent wanted to install {' '.join(ans['packages'])}, but {why}")
+        if verdict == "install":
+            req_update(lambda db: db["requests"][rid].update(state="installing"))
+            write_request_views(cfg)
+            ok, note = req_install(names)
+            if not ok:
+                return wait(f"the request agent's install failed: {note}")
+            installed = names
+    if ans["commands"]:
+        ok, ran, why = sbreqagent.run_commands(r.get("user"), ans["commands"])
+        req_update(lambda db: db["requests"][rid].update(ran=ran))
+        sb.log_event("request_agent_ran", r.get("user"), id=rid, ok=ok,
+                     commands=" ; ".join(c["cmd"] for c in ran)[:400], **({"why": why[:200]} if why else {}))
+        if not ok:
+            return wait(f"the request agent's change didn't go through ({why}); its plan: {ans['summary']}")
+    req_finish(cfg, rid, "done", reason, by="agent", installed=installed or None)
+    req_fyi_agent(r, ans, "done")
+
+
+def req_fyi_agent(r, ans, outcome):
+    """A line in the owner's hourly FYI email: what the request agent decided and did."""
+    cmds = "; ".join(ans.get("commands") or [])
+    pk = " ".join(ans.get("packages") or [])
+    line = f"{outcome}: {ans.get('summary') or req_summary(r)[:120]}" + (f" [ran: {cmds[:200]}]" if cmds else "") \
+        + (f" [installed: {pk}]" if pk else "")
+    req_update(lambda db: db["fyi"].append({"user": r.get("user"), "agent": True, "outcome": outcome,
+                                            "summary": line[:400], "ts": int(time.time())}))
 
 
 def request_act(cfg, rid, op, by="root", reason=""):

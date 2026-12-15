@@ -182,18 +182,14 @@ write("events.jsonl", "\n".join(json.dumps(e) for e in [
     {"ts": NOW - 8000, "kind": "cf_access", "user": "alice", "email": "alice@x.io"},
     {"ts": NOW - 7000, "kind": "invite_created", "user": "box", "email": "bob@x.io"},
     {"ts": NOW - 6000, "kind": "shared_restart", "user": "alice", "server": "web"},
+    {"ts": NOW - 21 * 86400, "kind": "hackathon_on"},
+    {"ts": NOW - 19 * 86400, "kind": "hackathon_off"},
     {"ts": NOW - 5000, "kind": "tools_updated"},
     {"ts": NOW - 4000, "kind": "skill_shared", "user": "alice", "skill": "deploy"},
     {"ts": NOW - 3000, "kind": "balance", "cpu_busy": True},
     {"ts": NOW - 2000, "kind": "owner_paired", "user": "bob"},
     {"ts": NOW - 1000, "kind": "something_new", "user": "alice", "detail": "x"},
 ]) + "\n")
-write("requests.json", {"requests": [
-    {"id": "r-1", "user": "alice", "kind": "install", "packages": ["ffmpeg"], "why": "video bot", "ts": NOW - 3600,
-     "state": "waiting", "reason": "not on the auto-install list"},
-    {"id": "r-2", "user": "bob", "kind": "other", "text": "Please open port 25\nfor my mail bot.\n\nThanks!", "ts": NOW - 600,
-     "state": "new"},
-]})
 write("shared.json", {s_["name"]: {"port": SHARED_BASE + i, "cmd": ["node", "server.js"]}
                      for i, s_ in enumerate([{"name": "web"}, {"name": "down"}])})
 INVITE_TOK = "I" * 43
@@ -246,7 +242,16 @@ ACCOUNTS = {  # what `box _portal status` would say for each account
                                    "accounts": {"claude": "owner@x.io", "codex": "owner.chatgpt@x.io"}},
                    "elmbox": {"ssh": True, "logins": {"claude": False, "codex": False, "antigravity": False}}},
          "servers": [{"name": "site", "state": "running", "port": "8080", "about": "The owner's portfolio site",
-                      "importance": "safe-to-stop", "hackathon": "pause", "by": ME, "agent": "Codex"}], "ssh": True},
+                      "importance": "safe-to-stop", "hackathon": "pause", "by": ME, "agent": "Codex"},
+                     # enough servers for the filter and sort bar; "voicehub" was made during a hackathon
+                     {"name": "voicehub", "state": "running", "about": "Voice-built apps hub from the hackathon",
+                      "keep": True, "importance": "important", "by": ME, "agent": "Claude Code",
+                      "created": time.strftime("%Y-%m-%d %H:%M", time.localtime(NOW - 20 * 86400))},
+                     {"name": "notes-api", "state": "running", "port": "8081", "about": "Notes API for the phone app",
+                      "by": ME, "created": time.strftime("%Y-%m-%d %H:%M", time.localtime(NOW - 2 * 86400))},
+                     {"name": "old-demo", "state": "failed", "exec": "/usr/bin/node demo.js"},
+                     {"name": "watcher", "state": "stopped", "about": "Watches the release feed", "by": ME,
+                      "created": time.strftime("%Y-%m-%d %H:%M", time.localtime(NOW - 40 * 86400))}], "ssh": True},
 }
 PROJECTS = {  # what `box _portal status` says under "projects" (lib/sbprojects.py summary), per account
     "alice": {"ok": True, "every": 1800, "last_sync": NOW - 300, "missing": [],
@@ -386,7 +391,7 @@ def _fake_root(req):
         PAIR_TOKENS.add(tok)
         return {"ok": True, "pair_url": f"http://{TS_IP}:{OWNER_T3_PORT}/pair#token={tok}"}
     if owner and action not in ("status", "shared-ls", "serve-ctl", "serve-logs", "shared-ctl", "shared-logs",
-                                "request-approve", "request-done", "request-decline", "self-update", "invite",
+                                "self-update", "invite",
                                 "boost", "hackathon", "running-stop", "running-all", "msg", "where", "telegram",
                                 "telegram-setup", "restore", "projects", "running-stop-any", "serve-set", "login",
                                 "code", "check", "peer-login", "peer-check", "peer-code", "logout", "peer-logout"):
@@ -625,22 +630,6 @@ def _fake_root(req):
     if action in ("serve-logs", "shared-logs"):
         return {"ok": True, "name": key, "lines": [f"2026-11-11T10:00:0{i}+00:00 box node[12{i}]: line {i} <b>x</b>"
                                                    for i in range(8)]}
-    if action.startswith("request-"):
-        db = json.load(open(os.path.join(STATE, "requests.json")))
-        r = next((r for r in db["requests"] if r["id"] == key), None)
-        if not r:
-            return {"ok": False, "error": f"no request {key} (see: box friends requests)"}
-        op = action[8:]
-        db["requests"] = [x for x in db["requests"] if x["id"] != key] if op != "approve" else db["requests"]
-        if op == "approve":
-            r["state"] = "approved"
-        write("requests.json", db)
-        if op == "approve":
-            return {"ok": True, "id": key, "user": r["user"], "state": "approved",
-                    "message": f"approved: installing {' '.join(r.get('packages') or [])} for {r['user']} now; "
-                               "their agent is told when it's done"}
-        return {"ok": True, "id": key, "user": r["user"], "state": op,
-                "message": f"{'declined' if op == 'decline' else 'closed'} {r['user']}'s request; their agent will see it"}
     if action in ("t3", "t3app"):
         if acct.get("no_t3"):
             return {"ok": False, "error": "T3 Code isn't installed on this box yet. Ask the owner."}
@@ -1256,31 +1245,6 @@ def logout_hrefs(browser):
         s.close()
 
 
-def owner_requests(browser):
-    s = Session(browser, "owner", "tok-owner")
-    page = s.page
-    page.goto(url("/_box/me"))
-    for label in ("Approve", "Mark handled", "Decline"):
-        page.goto(url("/_box/me?tab=requests"))
-        ask = page.locator("#requests details.cf > summary", has_text=label)
-        if ask.count():  # says what it does first: open the panel, check it says something, press its button
-            ask.first.click()
-            panel = page.locator("#requests details.cf[open] .cfb").first
-            if len(panel.inner_text().strip()) < 40:
-                fail("owner", f"request {label}", f"the panel doesn't say what happens: {panel.inner_text()!r}")
-            b = panel.locator("button")
-        else:
-            b = page.locator("#requests button:visible", has_text=label)
-        if not b.count():
-            continue
-        press(page, b.first)
-        inspect(s, f"request {label}")
-        if not page.locator("#requests .note.ok").count():
-            fail("owner", f"request {label}", page.inner_text("body")[:200])
-    s.drain("owner requests")
-    s.close()
-
-
 FRIEND_TAB_PAGES = ["/_box/me", "/_box/me?tab=messages", "/_box/me?tab=servers", "/_box/me?tab=machines",
                     "/_box/me?tab=account"]
 SHOT_PAGES = {
@@ -1288,7 +1252,7 @@ SHOT_PAGES = {
     "bob": ["/_box/me?welcome=1", "/_box/me"],
     "dave": ["/_box/me", "/_box/me?tab=account"],
     "erin": ["/_box/me"],
-    "owner": FRIEND_TAB_PAGES + [f"/_box/me?tab={t}" for t in ("machines", "people", "running", "requests", "settings",
+    "owner": FRIEND_TAB_PAGES + [f"/_box/me?tab={t}" for t in ("machines", "people", "running", "settings",
                                                                 "events")],
     "stranger": ["/", f"/i/{INVITE_TOK}", "/_box/nope"],
 }
@@ -1763,8 +1727,8 @@ def in_place(browser):
     s = Session(browser, "owner (in place)", "tok-owner")
     page = s.page
     page.goto(url("/_box/me?tab=admin"))
-    if page.locator("nav.tabs a[aria-current]").get_attribute("data-tab") != "requests":
-        fail("owner", "tabs", "?tab=admin (old links) doesn't open Requests while some are open")
+    if page.locator("nav.tabs a[aria-current]").get_attribute("data-tab") != "people":
+        fail("owner", "tabs", "?tab=admin (old links) doesn't open Friends")
     if page.locator("nav.tabs .tsep").count() != 1:
         fail("owner", "tabs", "the admin tabs aren't in the same bar after one divider")
     page.goto(url("/_box/me?tab=people"))
@@ -1875,7 +1839,6 @@ def main():
         flow_apps(browser)
         flow_invite(browser)
         logout_hrefs(browser)
-        owner_requests(browser)
         depth = 1 if QUICK else 3
         crawl(browser, "alice", "tok-alice", depth=depth)
         crawl(browser, "bob", "tok-bob", depth=depth)
