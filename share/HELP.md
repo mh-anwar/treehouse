@@ -549,7 +549,7 @@ if it came back.
   T3's default. `box crash off` stops new fixes (crashes are still recorded); `box crash on`.
 - `box crash test` crashes `box` on purpose, to check the whole path.
 - T3 links between your machines go to the same thread when one keeps failing (twice in a row, or for a day): one
-  report per pair of machines and kind of error, with every account it hits, sent once (again only if the error
+  report per pair of machines and kind of error, with every account it hits, at most 3 a day of their own, sent once (again only if the error
   changes or it comes back after working). The agent fixes the machines when it can, changing nothing in friends'
   accounts but their T3 links (`box friends relink NAME [MACHINE]` links them again now), and opens a PR when
   treehouse caused it. Everyone sees it on the Machines tab and in `box boxes`: failing, an agent looking at it, or
