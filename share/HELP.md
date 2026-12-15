@@ -192,8 +192,8 @@ This machine has a catalog of agent skills: `box skills` lists, `box skills show
 installed. Suggest one only when it clearly helps, ask the user, and only after they agree run `box skills add NAME`
 (live in the next session); `box skills rm NAME` takes it out again. Never install one unasked. Owner only:
 `box skills share DIR` publishes one of your own skills to the catalog, `box skills unshare NAME` withdraws it.
-The user's own skills repo on GitHub (folders with a SKILL.md, e.g. github.com/NAME/skills): when they give you one,
-run `box skills repo NAME/skills`. It's copied to this account and linked for Claude Code, Codex and opencode in
+The user's own skills repo on GitHub (folders with a SKILL.md, e.g. github.com/NAME/skills): a repo named `skills`
+under their GitHub sign-in is linked by itself within a day; for any other, run `box skills repo NAME/REPO`. It's copied to this account and linked for Claude Code, Codex and opencode in
 every project, on all their machines (`--here` for this one only). On a machine with a public address it also adds a
 GitHub webhook to the repo (their own GitHub sign-in), so a push arrives within seconds on every machine; without
 one, within an hour (`box skills repo sync` now). A skill of their own with the same name is never replaced. `box

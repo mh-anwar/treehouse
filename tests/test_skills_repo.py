@@ -27,6 +27,14 @@ class ParseRepo(unittest.TestCase):
             self.assertIsNone(sr.parse_repo(bad), bad)
 
 
+class HasSkills(unittest.TestCase):
+    def test_where_find_skills_looks(self):
+        for layout in ("bro/SKILL.md", "skills/bro/SKILL.md", "plugin/skills/bro/SKILL.md"):
+            self.assertTrue(sr.has_skills(["README.md", layout]), layout)
+        for layout in ("SKILL.md", "a/b/SKILL.md", ".github/x/SKILL.md", "bro/skill.md", "docs/a/b/c/SKILL.md"):
+            self.assertFalse(sr.has_skills(["README.md", layout]), layout)
+
+
 class Links(unittest.TestCase):
     def setUp(self):
         self.home = tempfile.mkdtemp(prefix="sbskills-")

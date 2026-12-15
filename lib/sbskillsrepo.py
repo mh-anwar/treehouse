@@ -11,7 +11,8 @@ share/skills-follow.py) and pulls when it returns. Without a working hook, the t
 one, once a day as a safety net for a message that never arrived (GitHub doesn't resend). Pulls are fast-forward
 only (a copy with changes of its own is left alone) and the links follow: new skills appear, deleted ones go. A
 skill of the person's own with the same name is never touched. The choice of repo is copied to the person's other
-machines by federation (the newest choice wins).
+machines by federation (the newest choice wins). Until a repo is chosen (or turned off), each machine's tick looks
+about once a day for the person's own github.com/LOGIN/skills (their GitHub sign-in) and links it if it has skills.
 
 Pure logic plus small helpers that take their paths explicitly, so it's unit-testable. Stdlib only.
 """
@@ -35,6 +36,8 @@ NAME_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}", re.I)  # a skill folder's nam
 REPO_RE = re.compile(r"(?:(?:https?://)?(?:www\.)?github\.com[/:])?([A-Za-z0-9][A-Za-z0-9-]{0,38})/([A-Za-z0-9._-]{1,100}?)"
                      r"(?:\.git)?/?")
 MAX_SKILLS = 200
+AUTO_REL = ".sharedbox/skills-repo-auto.json"  # when the tick last looked for the person's own LOGIN/skills
+AUTO_EVERY = 86400           # nothing chosen yet: look for it about once a day
 
 
 def parse_repo(text):
@@ -49,6 +52,18 @@ def parse_repo(text):
     if not m or m.group(2) in (".", ".."):
         return None
     return f"{m.group(1)}/{m.group(2)}"
+
+
+def has_skills(paths):
+    """Whether a repo's file list (GitHub's tree paths) has a skill where find_skills looks for one."""
+    for p in paths:
+        parts = p.split("/")
+        if parts[-1] != "SKILL.md" or any(x.startswith(".") for x in parts):
+            continue
+        if len(parts) == 2 or (len(parts) == 3 and parts[0] == "skills") or (len(parts) == 4 and parts[1] == "skills"):
+            if NAME_RE.fullmatch(parts[-2]):
+                return True
+    return False
 
 
 def find_skills(root):
