@@ -1639,6 +1639,22 @@ def _read_text(path):
         return ""
 
 
+# Package-manager helpers that run all the time and install nothing themselves. unattended-upgrade-shutdown
+# (--wait-for-signal, from unattended-upgrades.service) is up from boot to shutdown and its comm is the same
+# "unattended-upgr" as the real unattended-upgrade; counting it made every reboot wait its full limit. A real
+# install it might start still shows up as dpkg/apt and the dpkg lock.
+PKG_IDLE_HELPERS = {"unattended-upgrade-shutdown"}
+
+
+def _pkg_idle_helper(proc, pid):
+    try:
+        with open(os.path.join(proc, pid, "cmdline"), "rb") as f:
+            args = f.read().split(b"\0")
+    except OSError:
+        return False
+    return any(os.path.basename(a.decode(errors="replace")) in PKG_IDLE_HELPERS for a in args[:2])
+
+
 def pkg_busy(proc="/proc", locks=None):
     """An apt/dpkg/pacman run in progress (a reboot now could leave half-installed packages): a package manager
     process, or a lock on its database held (/proc/locks). Net-guard and the scheduled reboot both wait for it."""
@@ -1647,7 +1663,7 @@ def pkg_busy(proc="/proc", locks=None):
     except OSError:
         pids = []
     for p in pids:
-        if _read_text(os.path.join(proc, p, "comm")) in PKG_COMMS:
+        if _read_text(os.path.join(proc, p, "comm")) in PKG_COMMS and not _pkg_idle_helper(proc, p):
             return True
     inodes = set()
     for lk in (PKG_LOCKS if locks is None else locks):

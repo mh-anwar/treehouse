@@ -259,6 +259,15 @@ class Parsing(unittest.TestCase):
             write(os.path.join(d, "456/comm"), "dpkg\n")
             self.assertTrue(ng.pkg_busy(d))
             os.remove(os.path.join(d, "456/comm"))
+            # unattended-upgrades.service's shutdown helper runs from boot to shutdown: not an install
+            write(os.path.join(d, "77/comm"), "unattended-upgr\n")
+            write(os.path.join(d, "77/cmdline"), "/usr/bin/python3\0/usr/share/unattended-upgrades/"
+                                                 "unattended-upgrade-shutdown\0--wait-for-signal\0")
+            self.assertFalse(ng.pkg_busy(d))
+            write(os.path.join(d, "78/comm"), "unattended-upgr\n")   # the real run (same truncated comm)
+            write(os.path.join(d, "78/cmdline"), "/usr/bin/python3\0/usr/bin/unattended-upgrade\0")
+            self.assertTrue(ng.pkg_busy(d))
+            os.remove(os.path.join(d, "78/comm"))
             lock = os.path.join(d, "lock-frontend")
             write(lock, "")
             ino = os.stat(lock).st_ino

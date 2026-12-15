@@ -114,6 +114,15 @@ class Updates(Patched):
             jan.cmd_reboot(cfg, dry)
         self.assertTrue(any("package install" in o for o in out))
 
+    def test_reboot_units_outlast_the_longest_wait(self):
+        # systemd must not kill the wait (agents, then a package install) just before it would reboot
+        import re
+        longest = jan.REBOOT_WAIT_MAX + jan.PKG_WAIT_MAX
+        for unit in ("sharedbox-reboot.service", "sharedbox-update-reboot.service"):
+            body = open(os.path.join(ROOT, "systemd", unit)).read()
+            h, m = re.search(r"^TimeoutStartSec=(\d+)h(?:(\d+)min)?$", body, re.M).groups()
+            self.assertGreaterEqual(int(h) * 3600 + int(m or 0) * 60, longest + 15 * 60, unit)
+
 class SmallSettings(Patched):
     def test_sshd_closes_dead_sessions(self):
         self.assertIn("ClientAliveInterval 20", tune.SSHD_BODY)
