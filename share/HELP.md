@@ -534,12 +534,13 @@ own repos (GitHub's alerts, Dependabot). Sources: OSV.dev, and CISA's list of ho
 
 @@ crashes
 When treehouse itself crashes (one of its programs, `box` included, or a treehouse service that failed), the machine
-records it in a crash report; nothing leaves your machines. On the owner's machine with treehouse's source, ONE
+records it in a crash report; nothing leaves your machines. On the owner's machine where treehouse's source is a T3
+project, ONE
 T3 thread, "Crashes on <machine>", gets each new crash: its agent finds the cause, fixes it in a worktree of its
 own, runs the tests and opens a PR signed as a self-heal (title `self-heal(...)`, label `self-heal`). It never
-merges or deploys. Each reply ends with a summary of every crash so
-far, and the thread settles itself, so it only shows in the inbox when the owner has to decide something. The
-other machines send their crash reports to that one. At most 3 a day; the same crash at most once a week, and only
+merges or deploys. Each reply ends with a summary of every crash so far, and the thread settles itself, so it
+only shows in the inbox when the owner has to decide something. That machine fetches the other machines' crash
+reports; the same crash on several machines is one report. At most 3 a day; the same crash at most once a week, and only
 if it came back.
 - `box crash` lists the crashes and what the agent found; `--json`.
 - `box crash agent PROVIDER MODEL` picks the agent (e.g. `codex gpt-6.3-astra`); `box crash agent default` uses

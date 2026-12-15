@@ -2689,13 +2689,14 @@ def crash_thread(state, src):
 
 
 def crash_tick(now=None):
-    """The owner's tick: hand new crashes to the one crash thread (this machine has the source), or send them to
-    the machine that has it. Returns what it did, for `box crash`."""
+    """The owner's tick. On the machine that fixes (treehouse's source checkout is a T3 project here): gather this
+    machine's crashes and every other machine's (`_portal crash-list`), then hand the next one to the one crash
+    thread. Anywhere else nothing: that machine fetches these. Returns what it did, for `box crash`."""
     now = now or time.time()
     state = sb.read_json(crash_state_path(), {}) or {}
     src = crash_source()
-    if not src:
-        return crash_ship(state)
+    if not src or not isinstance(crash_t3("thread", "list", "--project", src, "--json"), list):
+        return {"ok": True, "fixer": False}  # a checkout only for nightly updates: crashes are fetched from here
     home = crash_home()
     for key, fm in crash_incidents(sbcrash.INCIDENTS).items():  # this machine's own, from root's tick
         try:
@@ -2705,6 +2706,11 @@ def crash_tick(now=None):
             pass
         with open(os.path.join(fm["dir"], "incident.md")) as f:
             crash_store(f.read(200000))
+    for peer in sorted(fed_peers()):  # the person's other machines (only the owner reads their incidents)
+        got = fed_remote_json(peer, "box _portal crash-list", timeout=60)
+        for text in got.get("incidents") or [] if isinstance(got, dict) else []:
+            if isinstance(text, str) and len(text) <= 200000:
+                crash_store(text)
     key = sbcrash.plan(crash_incidents(home), state, now)
     if not key:
         return {"ok": True, "started": ""}
@@ -2727,38 +2733,16 @@ def crash_tick(now=None):
     return {"ok": True, "started": key, "thread": tid}
 
 
-def crash_ship(state):
-    """No source here: send this machine's incidents (new or seen again) to the machine that fixes them."""
-    shipped = state.get("shipped") or {}
-    sent = []
-    for key, fm in crash_incidents(sbcrash.INCIDENTS).items():
-        stamp = f"{fm.get('count')}@{fm.get('last_seen')}"
-        if shipped.get(key) == stamp:
+def crash_list():
+    """federation: this machine's incidents (root's folders, readable by the owner), for the machine that fixes."""
+    out = []
+    for fm in crash_incidents(sbcrash.INCIDENTS).values():
+        try:
+            with open(os.path.join(fm["dir"], "incident.md")) as f:
+                out.append(f.read(200000))
+        except OSError:
             continue
-        with open(os.path.join(fm["dir"], "incident.md")) as f:
-            text = f.read(200000)
-        for peer in sorted(fed_peers()):
-            if fed_remote_json(peer, "box _portal crash-put", json.dumps({"text": text}), timeout=60).get("ok"):
-                shipped[key] = stamp
-                sent.append(key)
-                break
-    if sent:
-        state["shipped"] = {k: v for k, v in shipped.items() if k in crash_incidents(sbcrash.INCIDENTS)}
-        os.makedirs(os.path.dirname(crash_state_path()), exist_ok=True)
-        sb.write_json(crash_state_path(), state, mode=0o600)
-    return {"ok": True, "shipped": sent}
-
-
-def crash_put(text):
-    """federation: another of this person's machines sends an incident; kept only where the source is."""
-    if not crash_source():
-        return {"ok": False, "error": "no treehouse source here"}
-    fm, _ = sbcrash.parse(text if isinstance(text, str) else "")
-    key = str(fm.get("dedupe_key") or "")
-    if fm.get("schema") != str(sbcrash.SCHEMA) or not re.fullmatch(r"[0-9a-f]{16}", key) or len(text) > 200000:
-        return {"ok": False, "error": "not an incident"}
-    crash_store(text)
-    return {"ok": True}
+    return {"ok": True, "incidents": out}
 
 
 def crash_copy_path(key, host):
@@ -5569,12 +5553,8 @@ def cmd_portal(a):
                 and sb.BOX_NAME_RE.fullmatch(a.arg):
             out = (portal_peer_code(a.key, a.arg, sys.stdin.read(4096)) if a.action == "peer-code"
                    else portal_peer_logout(a.key, a.arg))
-        elif a.action == "crash-put":  # federation: an incident from another of this person's machines
-            try:
-                req = json.loads(sys.stdin.read(400000) or "{}")
-            except ValueError:
-                req = {}
-            out = crash_put(req.get("text") if isinstance(req, dict) else None)
+        elif a.action == "crash-list":  # federation: the machine that fixes crashes fetches this one's
+            out = crash_list() if is_t3_owner() else {"ok": False, "error": "only the owner"}
         elif a.action == "skills-repo-hook" and a.key in ("check", "pull"):  # GitHub's message, from root
             import sbskillsrepo as sr
             msg = skills_repo_hook_msg()
