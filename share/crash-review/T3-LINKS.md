@@ -65,6 +65,10 @@ Never stop processes by name; never restart the owner's own T3 (this thread runs
 
 ## Output: report.md
 
+Write it in the incident folder. Once every link in the incident works again, the folder moves to
+`resolved/<dedupe_key>/` next to it (after your report is there, or an hour after you got it); if
+the folder is gone, write it there.
+
 Same sections as RULES.md: **Verdict**, **Evidence**, **Will it happen again?**, **Fix** (what
 you ran, the PR link if any). The first sentence of the Verdict is shown on the dashboard of the
 people whose links these are: plain words, no account or people's names, no commands, e.g.

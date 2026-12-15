@@ -2835,10 +2835,15 @@ def crash_link_keep(links):
     sb.write_json(p, clean, mode=0o644)
 
 
-def crash_links_gone(seen, state):
-    """T3 link incidents whose links work again: drop each machine's copy once that machine answered without it,
-    and the incident (and its runs, so it's sent again if it comes back) once no machine has it."""
+LINK_REPORT_WAIT = 3600  # a recovered link incident stays where it is this long after it was sent, until report.md
+
+
+def crash_links_gone(seen, state, now=None):
+    """T3 link incidents whose links work again: drop each machine's copy once that machine answered without it.
+    Once no machine has it, the folder moves to incidents/resolved/<key> (report.md kept) and its runs go, so it's
+    sent again if it comes back; not while the agent sent it may still be writing its report (LINK_REPORT_WAIT)."""
     import sblinkfix
+    now = now or time.time()
     answered = {os.path.basename(crash_copy_path("x", h)): keys for h, keys in seen.items()}  # by copy file name
     changed = False
     for key, fm in crash_incidents(crash_home()).items():
@@ -2864,9 +2869,24 @@ def crash_links_gone(seen, state):
                 with open(os.path.join(fm["dir"], "incident.md"), "w") as f:
                     f.write(sbcrash.combine(texts))
             continue
-        shutil.rmtree(fm["dir"], ignore_errors=True)
+        sent = max((int(r.get("ts") or 0) for r in state.get("runs") or [] if r.get("key") == key), default=0)
+        if sent and now - sent < LINK_REPORT_WAIT and not os.path.exists(os.path.join(fm["dir"], "report.md")):
+            continue  # fixed so fast the agent is still at it: its report goes in this folder
+        done = os.path.join(crash_home(), "resolved", key)
+        shutil.rmtree(done, ignore_errors=True)
+        os.makedirs(os.path.dirname(done), exist_ok=True)
+        os.replace(fm["dir"], done)
+        for p in (os.path.join(done, "incident.md"), done):  # when it was resolved: kept sbcrash.KEEP from then
+            os.utime(p, (now, now))
         state["runs"] = [r for r in state.get("runs") or [] if r.get("key") != key]
         changed = True
+    try:  # resolved ones are kept a while, for `box crash` and for anyone looking back
+        for n in os.listdir(os.path.join(crash_home(), "resolved")):
+            p = os.path.join(crash_home(), "resolved", n)
+            if now - os.path.getmtime(p) > sbcrash.KEEP:
+                shutil.rmtree(p, ignore_errors=True)
+    except OSError:
+        pass
     return changed
 
 
@@ -2976,6 +2996,16 @@ def cmd_crash(a):
                   + (f": {verdict}" if verdict else ": the agent has it" if sent else ""))
             continue
         print(f"  {fm.get('service')} {fm.get('exit')} x{fm.get('count')}, last {fm.get('last_seen')} on "
+              f"{fm.get('host')} [{key}]" + (f": {verdict}" if verdict else ""))
+    import sblinkfix
+    done = crash_incidents(os.path.join(crash_home(), "resolved"))  # T3 link incidents that work again
+    for key, fm in sorted(done.items(), key=lambda kv: -kv[1]["last_seen_ts"])[:10]:
+        try:
+            with open(os.path.join(fm["dir"], "report.md")) as f:
+                verdict = sblinkfix.verdict(f.read(20000))
+        except OSError:
+            verdict = ""
+        print(f"  Working again {fmt_ts(fm['last_seen_ts'])}: T3 links for {fm.get('count')} account(s), seen from "
               f"{fm.get('host')} [{key}]" + (f": {verdict}" if verdict else ""))
 
 
