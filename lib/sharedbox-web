@@ -154,11 +154,6 @@ def api_state():
                 r["status"] = reg[key].get("status", "active")
             r["history"] = list(history.get(key, []))[-180:]
             out_rows.append(r)
-    requests = 0
-    try:  # root keeps the open ones here (friends' request files are picked up within seconds)
-        requests = len((sb.read_json(os.path.join(sb.STATE_DIR, "requests.json"), {}) or {}).get("requests") or [])
-    except (OSError, AttributeError):
-        pass
     tv = (sb.read_json(sb.TOOLS_JSON, {}) or {}).get("tools", {})
     events = [e for e in sb.recent_events(40) if e.get("kind") != "janitor_error"]
     box = sb.box_load()
@@ -166,7 +161,6 @@ def api_state():
     box["disk_total"], box["disk_free"] = disk if disk else (0, 0)
     return {"host": here_name(), "time": int(time.time()), "box": box, "rows": out_rows,
             "janitor_ran": usage.get("generated"), "join_mode": CFG["JOIN_MODE"], "friends": len(sb.friend_users()),
-            "open_requests": requests,
             "agents": [f"{tv[k]['label']} {tv[k]['version']}" for k in ("claude", "codex", "gemini", "antigravity",
                                                                           "opencode") if k in tv],
             "events": events[::-1]}
@@ -389,7 +383,8 @@ background:var(--panel);padding:0 4px;border-radius:3px;line-height:1.3}.plot .y
 .dot.ok{background:var(--ok)}.dot.bad{background:var(--bad)}.dot.warn{background:var(--warn)}
 .srv{display:grid;gap:0}.srv>.item{display:flex;flex-direction:column;gap:4px;padding:16px 0;border-bottom:1px solid var(--line);min-width:0}
 .srv>.item:first-child{padding-top:0}.srv>.item:last-child{border:0;padding-bottom:0}.srv .sub{overflow-wrap:anywhere}
-.srv .acts{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}.srv .desc{font-size:14px;margin:2px 0}
+.srv .acts{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}.srv>.item[hidden]{display:none}
+.srvbar{display:flex;flex-wrap:wrap;gap:8px 12px;margin:0 0 16px}.srvbar .seg{flex-wrap:wrap}.srv .desc{font-size:14px;margin:2px 0}
 /* the Running card: one row per container / server / agent, biggest first */
 .run{list-style:none;padding:0;margin:0}.run li{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:4px 16px;align-items:center;padding:12px 0;border-bottom:1px solid var(--line)}
 .run li:last-child{border:0;padding-bottom:0}.run li:first-child{padding-top:0}.run .nm{min-width:0;overflow-wrap:anywhere}
@@ -524,7 +519,7 @@ async function tick(){
  <div class="card"><h3>Memory in use</h3><div class="big">${H(memUsed)} <span class="sub">/ ${H(b.mem_total)}</span></div>${bar(pct(memUsed,b.mem_total))}</div>
  <div class="card"><h3>Disk</h3><div class="big">${b.disk_total?H(diskUsed):'–'} <span class="sub">/ ${b.disk_total?H(b.disk_total):'not measured yet'}</span></div>${bar(pct(diskUsed,b.disk_total))}</div>
  <div class="card"><h3>Friends</h3><div class="big">${s.friends}</div>
-  <div class="sub">${s.join_mode=='open'?'Anyone on your Tailscale network can join':'Join by invite only'}${s.open_requests?` · <b style="color:var(--warn)">${s.open_requests} request${s.open_requests>1?'s':''}</b>`:''}</div></div>
+  <div class="sub">${s.join_mode=='open'?'Anyone on your Tailscale network can join':'Join by invite only'}</div></div>
  <div class="card"><h3>Agents installed</h3><div class="sub" style="font-size:13px;color:var(--fg)">${s.agents.map(esc).join('<br>')||'–'}</div></div>`;
  const order={admin:0,friend:1,group:2,system:3};
  const rows=s.rows.sort((a,b)=>order[a.kind]-order[b.kind]||(b.cpu_pct||0)-(a.cpu_pct||0));
@@ -1231,6 +1226,71 @@ def running_all_section(ip, who, btn=None, viewer=None, slot=None):
     return "".join(out)
 
 
+SRV_OLD = 7 * 86400  # running this long since it was made: near the top of "Worth a look first"
+SRV_FILTERS = (("all", "All"), ("running", "Running"), ("stopped", "Stopped"), ("failed", "Errors"),
+               ("hackathon", "Made in a hackathon"), ("nodesc", "No description"))
+SRV_SORTS = (("look", "Worth a look first"), ("mem", "Most memory"), ("old", "Oldest"), ("new", "Newest"),
+             ("name", "Name"))
+
+
+def hackathon_periods(now=None):
+    """[(start, end)] when hackathon mode was on, from the activity log (an open one ends now)."""
+    out, start = [], None
+    for ev in sb.recent_events(20000):
+        k, ts = ev.get("kind"), ev.get("ts")
+        if not isinstance(ts, (int, float)):
+            continue
+        if k == "hackathon_on" and start is None:
+            start = ts
+        elif k == "hackathon_off" and start is not None:
+            out.append((start, ts))
+            start = None
+    if start is not None:
+        out.append((start, now or time.time()))
+    return out
+
+
+def server_facts(s, running, periods, now=None):
+    """What the Servers tab sorts and filters on, for one server: state group, made (ts), memory, made in a
+    hackathon, described, and its "worth a look" rank (lower = nearer the top)."""
+    now = now or time.time()
+    try:
+        made = time.mktime(time.strptime(str(s.get("created") or ""), "%Y-%m-%d %H:%M"))
+    except ValueError:
+        made = 0
+    it = running.get(str(s.get("name")))
+    mem = int((it or {}).get("mem") or 0)
+    if not made and it and isinstance(it.get("age"), (int, float)):
+        made = now - it["age"]  # no record of when it was made: running since is the best guess
+    stt = str(s.get("state") or "")
+    group = "running" if stt == "running" else "failed" if stt == "failed" else "stopped"
+    hack = bool(made) and any(a <= made <= b for a, b in periods)
+    old = group == "running" and made and now - made >= SRV_OLD
+    rank = (0 if group == "running" and hack else 1 if old else 2 if group == "failed" else
+            3 if group == "running" else 4 if hack else 5)
+    return {"group": group, "made": int(made), "mem": mem, "hack": hack, "desc": bool(s.get("about")),
+            "rank": rank}
+
+
+SRV_JS = """(function(){var c=document.currentScript.closest('[data-card=servers]');if(!c)return;
+var L=c.querySelector('.srv[data-sortable]');if(!L)return;
+function get(k,d){try{return localStorage.getItem('srv-'+k)||d}catch(e){return d}}
+function put(k,v){try{localStorage.setItem('srv-'+k,v)}catch(e){}}
+function apply(){var f=get('f','all'),o=get('o','look'),items=[].slice.call(L.children);
+items.sort(function(a,b){var A=a.dataset,B=b.dataset;
+if(o==='mem')return B.mem-A.mem||A.rank-B.rank;if(o==='old')return(A.made||9e9)-(B.made||9e9);
+if(o==='new')return B.made-A.made;if(o==='name')return A.name<B.name?-1:A.name>B.name?1:0;
+return A.rank-B.rank||(A.made||9e9)-(B.made||9e9)});
+var n=0;items.forEach(function(i){var d=i.dataset,ok=f==='all'||(f==='hackathon'?d.hack==='1':
+f==='nodesc'?d.desc==='0':d.group===f);i.hidden=!ok;if(ok)n++;L.appendChild(i)});
+c.querySelectorAll('[data-sf]').forEach(function(a){a.classList.toggle('on',a.dataset.sf===f)});
+c.querySelectorAll('[data-so]').forEach(function(a){a.classList.toggle('on',a.dataset.so===o)});
+var e=c.querySelector('[data-srv-empty]');if(e)e.hidden=n>0}
+c.addEventListener('click',function(ev){var a=ev.target.closest('[data-sf],[data-so]');if(!a)return;
+ev.preventDefault();if(a.dataset.sf)put('f',a.dataset.sf);if(a.dataset.so)put('o',a.dataset.so);apply()});
+apply()})();"""
+
+
 def servers_section(st, shared, btn, base="", own_public=True, slot=None):
     """Your own `box serve` servers and the group's shared ones (two cards), with start/stop/restart and logs.
     own_public=False (the owner): the gate only opens friends' port blocks at /p/PORT, so no public links.
@@ -1254,6 +1314,11 @@ def servers_section(st, shared, btn, base="", own_public=True, slot=None):
         else:
             b.append(btn(f"{kind}-ctl", "Start", n, '<input type="hidden" name="op" value="start">', small=True))
         b.append(btn(f"{kind}-logs", "View logs", n, primary=False, small=True))
+        if kind == "serve":
+            b.append(ask(btn, "serve-ctl", "Remove", f"{e(n)} stops for good and leaves this list. Its files stay "
+                         "where they are" + (f" (<code>{e(sb.printable(str(s['workdir']))[:120])}</code>)"
+                                             if s.get("workdir") else "") + ", so an agent can set it up again later.",
+                         n, '<input type="hidden" name="op" value="rm">', go=f"Remove {n}"))
         return '<div class="acts">' + "".join(b) + more + "</div>"
 
     def switches(s):
@@ -1339,13 +1404,48 @@ def servers_section(st, shared, btn, base="", own_public=True, slot=None):
         out.append("<p class='mut' style='margin:0'>Nothing running yet. Ask your agent to keep an app running, like "
                    "\"put my site online\". It shows up here with a link.</p>")
     else:
-        out.append('<div class="srv">' + "".join(
-            f'<div class="item"><div><b>{e(s["name"])}</b> <span class="sub">· {state(s)}'
-            f'{" · port " + e(str(s["port"])) if s.get("port") else ""}</span>'
-            + '</div>'
+        now = time.time()
+        running = {str(i.get("name")): i for i in st.get("running") or []
+                   if isinstance(i, dict) and i.get("kind") == "server"}
+        periods = hackathon_periods(now)
+        rows = [(s, server_facts(s, running, periods, now)) for s in mine
+                if isinstance(s, dict) and SERVER_RE.fullmatch(str(s.get("name", "")))]
+        rows.sort(key=lambda r: (r[1]["rank"], r[1]["made"] or 9e9, str(r[0]["name"])))
+
+        def why(f):
+            """The short line that says why it's near the top: how long it has run, memory, a hackathon."""
+            bits = []
+            if f["group"] == "running" and f["made"]:
+                bits.append(f"Running · made {e(ago_text(f['made']))}")
+            elif f["made"]:
+                bits.append(f"Made {e(ago_text(f['made']))}")
+            if f["mem"]:
+                bits.append(f"{e(size(f['mem']))} of memory")
+            if f["hack"]:
+                bits.append("<span class='pill warn'>Made during hackathon mode</span>")
+            return f'<div class="sub">{" · ".join(bits)}</div>' if bits else ""
+
+        if len(rows) > 3:
+            count = {k: sum(1 for _, f in rows if k == "all" or (f["hack"] if k == "hackathon" else
+                                                                  not f["desc"] if k == "nodesc" else f["group"] == k))
+                     for k, _ in SRV_FILTERS}
+            out.append("<div class='srvbar'><div class='seg' role='group' aria-label='Show'>" + "".join(
+                f'<a href="#servers" data-sf="{k}" class="{"on" if k == "all" else ""}">{e(t)} {count[k]}</a>'
+                for k, t in SRV_FILTERS if count[k] or k == "all") + "</div>"
+                "<div class='seg' role='group' aria-label='Sort'>" + "".join(
+                f'<a href="#servers" data-so="{k}" class="{"on" if k == "look" else ""}">{e(t)}</a>'
+                for k, t in SRV_SORTS) + "</div></div>")
+        out.append('<div class="srv" data-sortable>' + "".join(
+            f'<div class="item" data-name="{e(str(s["name"]).lower())}" data-group="{f["group"]}" '
+            f'data-made="{f["made"]}" data-mem="{f["mem"]}" data-hack="{int(f["hack"])}" '
+            f'data-desc="{int(f["desc"])}" data-rank="{f["rank"]}"><div><b>{e(s["name"])}</b> <span class="sub">· '
+            f'{state(s)}{" · port " + e(str(s["port"])) if s.get("port") else ""}</span>'
+            + '</div>' + why(f)
             + facts(s) + f'<div class="sub">{link(s.get("port"), public=own_public)}</div>{acts("serve", s)}'
             '</div>'
-            for s in mine if isinstance(s, dict) and SERVER_RE.fullmatch(str(s.get("name", "")))) + "</div>")
+            for s, f in rows) + "</div>"
+            "<p class='mut' data-srv-empty hidden style='margin:0'>None of your servers match.</p>"
+            f"<script>{SRV_JS}</script>")
         out.append("<p class='sub' style='margin:12px 0 0'>" + ("Only you can open these links, after signing in like on "
                    "this page." if PUBLIC and own_public else "These links work on your devices that have Tailscale "
                    "(the private network these machines use).") + "</p>")
@@ -1441,14 +1541,13 @@ def tok_of(btn):
 
 OWNER_ACTIONS = ("serve-ctl", "serve-logs", "shared-ctl", "shared-logs", "running-stop", "running-stop-any",  # root
                  "serve-set",  # allows only these
-                 "request-approve", "request-done", "request-decline", "self-update", "invite", "boost", "hackathon",
+                 "self-update", "invite", "boost", "hackathon",
                  "msg", "where", "telegram", "telegram-setup", "restore", "projects",
                  "login", "code", "check", "peer-login", "peer-check",  # the owner's own AI / GitHub logins
                  "peer-code", "logout", "peer-logout", "account-share",  # per-machine AI accounts (Account tab)
                  "skills-repo",  # the Account tab's "Your skills"
                  "serve-describe", "shared-describe", "running-ok", "project-keep", "issues",  # finish a job in place
                  "friend-suspend", "friend-resume", "friend-remove", "invite-revoke")  # the Friends tab
-REQUEST_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,120}")
 
 
 def last_active(rows, name, step, floor=0.05):
@@ -1634,55 +1733,6 @@ def own_events(name, n=8):
             if len(out) >= n:
                 break
     return out
-
-
-REQUESTS_JSON = os.path.join(sb.STATE_DIR, "requests.json")  # root writes it: open `box request`s
-REQUEST_STATE_TEXT = {"new": "just in", "queued": "queued", "installing": "installing…",
-                      "approved": "approved, installing…", "waiting": "needs you"}
-
-
-def requests_section(btn=None, slot=None):
-    """Friends' open `box request`s with Approve / Done / Decline (owner only), as one card."""
-    e = html.escape
-    reqs = [r for r in (sb.read_json(REQUESTS_JSON, {}) or {}).get("requests") or [] if isinstance(r, dict)]
-    head = "<div class='blk' id='requests' data-card='requests'><h2>Requests</h2><section class='sec'>" + (slot or NO_SLOT)("requests")
-    if not reqs:
-        return head + "<p class='mut' style='margin:0'>No open requests.</p></section></div>"
-    out = [head]
-    trs = []
-    for r in reqs:
-        rid = str(r.get("id") or "")
-        if r.get("kind") == "install":
-            what = "install <b>" + e(" ".join(map(str, r.get("packages") or []))) + "</b>" \
-                + (f" <span class='mut'>for {e(str(r['why']))}</span>" if r.get("why") else "")
-        else:
-            what = (f"<span style='white-space:pre-wrap;overflow-wrap:anywhere'>"
-                    f"{e(''.join(c if c.isprintable() or c == chr(10) else ' ' for c in str(r.get('text') or '')).strip()[:600])}"
-                    "</span>")
-        why = f"<div class='sub'>{e(str(r['reason']))}</div>" if r.get("reason") else ""
-        acts = ""
-        if btn and r.get("state") in ("waiting", "new", "queued"):
-            decline_q = f"The request closes as declined, and {r.get('user')}'s agent is told you said no."
-            pk = e(" ".join(map(str, r.get("packages") or [])))
-            acts = ((ask(btn, "request-approve", "Approve", f"Installs <b>{pk}</b> for everyone on this machine, from "
-                         "the system's official package source, with the rights of the machine's administrator. "
-                         f"Everyone can use it afterwards; {e(str(r.get('user')))}'s agent is told.", rid,
-                         go=f"Install {pk}", danger=False) + " " if r.get("kind") == "install" else "")
-                    + btn("request-done", "Mark handled", rid, small=True, primary=False) + " "
-                    + ask(btn, "request-decline", "Decline", e(decline_q), rid, go="Decline it"))
-        note = ("" if r.get("kind") == "install" else
-                f"<div class='sub'>If you agree, do what it asks, then press Mark handled. Or Decline it. "
-                f"{e(str(r.get('user')))}'s agent is told either way.</div>")
-        trs.append(f"<tr><td><b>{e(str(r.get('user') or '?'))}</b></td><td>{what}{why}{note}</td>"
-                   f"<td class='num'>{e(ago_text(r.get('ts', 0)))}</td>"
-                   f"<td><span class='pill {'warn' if r.get('state') == 'waiting' else ''}'>"
-                   f"{e(REQUEST_STATE_TEXT.get(r.get('state'), str(r.get('state'))))}</span></td>"
-                   f"<td style='white-space:nowrap'>{acts}</td></tr>")
-    out.append('<div class="tw"><table style="min-width:620px"><thead><tr><th>Who</th><th>Asked for</th><th>When</th>'
-               '<th>State</th><th></th></tr></thead><tbody>' + "".join(trs) + "</tbody></table></div>")
-    out.append("<p class='sub' style='margin:16px 0 0'>Mark handled closes a request you dealt with yourself. Their "
-               "agent is told either way.</p></section></div>")
-    return "".join(out)
 
 
 def update_section(btn, slot=None):
@@ -2154,7 +2204,7 @@ def open_invites(btn):
 EVENT_PLACE = {"user_created": "people#friends", "user_removed": "people#friends", "user_suspended": "people#friends",
                "user_resumed": "people#friends", "invite_created": "people#invite", "invite_used": "people#friends",
                "invite_revoked": "people#invite", "cf_access": "people#friends", "tools_updated": "settings#update",
-               "tools_added": "requests", "tools_removed": "requests", "skill_shared": "home",
+               "tools_added": "settings#update", "tools_removed": "settings#update", "skill_shared": "home",
                "shared_created": "servers#shared", "shared_described": "servers#shared", "shared_set": "servers#shared",
                "shared_start": "servers#shared", "shared_stop": "servers#shared", "shared_restart": "servers#shared",
                "shared_removed": "servers#shared", "oom_kill": "running", "running_stopped": "running",
@@ -2249,7 +2299,7 @@ def hackathon_section(btn, slot=None, pause=None):
 
 FRIEND_TABS = (("home", "Home"), ("messages", "Messages"), ("servers", "Servers"), ("machines", "Machines"),
                ("account", "Account"))
-ADMIN_TABS = (("people", "Friends"), ("running", "All running"), ("requests", "Requests"), ("settings", "Settings"),
+ADMIN_TABS = (("people", "Friends"), ("running", "All running"), ("settings", "Settings"),
               ("events", "Activity"))
 TAB_ALIAS = {"boxes": "machines"}  # old ?tab= links (the owner-only Boxes tab became everyone's Machines tab)
 # old links and bookmarks to /_box/me#something: which tab that card lives on now (the page's script moves there)
@@ -2257,7 +2307,7 @@ HASH_TAB = {"start": "home", "app": "home", "people": "home", "activity": "home"
             "messages": "messages", "servers": "servers", "shared": "servers", "running": "servers", "logs": "servers", "running-all": "running",
             "account": "account", "dash": "account", "team": "account", "telegram": "account", "peers": "account",
             "archive": "account", "more": "account", "projects": "account", "skills": "account",
-            "admin": "admin", "friends": "people", "invite": "people", "requests": "requests", "boxes": "machines",
+            "admin": "admin", "friends": "people", "invite": "people", "requests": "people", "boxes": "machines",
             "machines": "machines",
             "settings": "settings", "hackathon": "settings", "telegram-setup": "settings", "update": "settings",
             "events": "events"}
@@ -2282,11 +2332,11 @@ def page_tabs(owner=False):
     return FRIEND_TABS + (ADMIN_TABS if owner else ())
 
 
-def resolve_tab(tab, owner=False, nreq=0):
-    """The tab to show for ?tab=: unknown or someone else's tab -> Home. "admin" (old links to the owner's admin
-    area) -> Requests when some are open, else Friends. "boxes" -> Machines."""
-    if owner and tab == "admin":
-        return "requests" if nreq else "people"
+def resolve_tab(tab, owner=False):
+    """The tab to show for ?tab=: unknown or someone else's tab -> Home. "admin" and "requests" (old links to the
+    owner's admin area; friends' requests are handled by an agent now) -> Friends. "boxes" -> Machines."""
+    if owner and tab in ("admin", "requests"):
+        return "people"
     tab = TAB_ALIAS.get(tab, tab)
     return tab if tab in dict(page_tabs(owner)) else "home"
 
@@ -2297,8 +2347,6 @@ def place_of(res, owner=False):
     view, key = str((res or {}).get("_view") or ""), str((res or {}).get("key") or "")
     if view in VIEW_PLACE:
         return VIEW_PLACE[view]
-    if view.startswith("request-"):
-        return "requests", "requests"
     if view in ("login", "code", "check") and (key == "gh" or owner):
         return "account", "account"
     return "home", "start"
@@ -2400,8 +2448,8 @@ def pending_archive(name):
     return rows or [{"name": str(p)} for p in u.get("pending_deletions") or [] if PROJECT_RE.fullmatch(str(p))]
 
 
-def needs_items(base, msg, st, name, nreq=0, btn=None):
-    """Home's "Needs you": new messages, open requests (owner), servers that crashed, what the machine stopped when
+def needs_items(base, msg, st, name, btn=None):
+    """Home's "Needs you": new messages, servers that crashed, what the machine stopped when
     memory ran out, big things left running for days (Keep it / Stop it right here), projects about to be archived
     (Keep it). Each is (what, the buttons that answer it)."""
     e = html.escape
@@ -2411,9 +2459,6 @@ def needs_items(base, msg, st, name, nreq=0, btn=None):
     if new:
         out.append((f"<b>{plural(len(new), 'new message')}</b><div class='sub'>{e(str(new[0].get('title') or ''))[:120]}</div>",
                     link_btn(f"{base}/me?tab=messages", "Read")))
-    if nreq:
-        out.append((f"<b>{plural(nreq, 'request')}</b> from friends waiting for you",
-                    link_btn(f"{base}/me?tab=requests", "Open requests")))
     failed = [str(s.get("name")) for s in st.get("servers") or [] if isinstance(s, dict) and s.get("state") == "failed"
               and SERVER_RE.fullmatch(str(s.get("name", "")))]
     if failed:
@@ -2494,12 +2539,11 @@ def owner_page(ip, who, name, rec, result=None, rng="24h", tab="", card="", pre=
     if result and not card:
         ptab, card = place_of(result, owner=True)
         tab = tab or ptab
-    nreq = len([r for r in (sb.read_json(REQUESTS_JSON, {}) or {}).get("requests") or [] if isinstance(r, dict)])
     tabs = page_tabs(True)
-    tab = resolve_tab(tab, True, nreq)
+    tab = resolve_tab(tab, True)
     res_html = result_html(result, btn, tok, base)
     slot = Slot(card, res_html)
-    out = [tab_bar(base, tabs, tab, {"messages": (unread_count(msg), ""), "requests": (nreq, "warn")}, owner=True)]
+    out = [tab_bar(base, tabs, tab, {"messages": (unread_count(msg), "")}, owner=True)]
     parts = []
     try:
         if tab == "home":
@@ -2513,7 +2557,7 @@ def owner_page(ip, who, name, rec, result=None, rng="24h", tab="", card="", pre=
             parts.append("<section class='start' id='start' data-card='start'>" + slot("start") + "".join(start)
                          + "</section>")
             parts.append(hackathon_banner(name))
-            parts.append(needs_section(needs_items(base, msg, st, name, nreq, btn), slot))
+            parts.append(needs_section(needs_items(base, msg, st, name, btn=btn), slot))
             parts.append(people_section(where, name, tok, base, slot))
             try:
                 parts.append(activity_section(name, owner=True, where=where))
@@ -2551,8 +2595,6 @@ def owner_page(ip, who, name, rec, result=None, rng="24h", tab="", card="", pre=
             parts.append("<p class='sub adm'>Only you, the owner, see this tab.</p>")
             if tab == "people":
                 parts.append(box_section(btn=btn, slot=slot, where=where))
-            elif tab == "requests":
-                parts.append(requests_section(btn, slot))
             elif tab == "running":
                 parts.append(running_all_section(ip, who, btn, name, slot))
             elif tab == "settings":
@@ -3775,7 +3817,7 @@ def portal_result(res, btn, base=""):
                 "serve-set", "running-any", "serve-describe", "shared-describe", "running-ok", "project-keep",
                 "issues", "friend", "invite-revoke"):
         return notice(e(sb.printable(str(res.get("message") or "Done."))[:300]))
-    if view.endswith("-ctl") or view.startswith("request-"):
+    if view.endswith("-ctl") or view == "request-update":
         msg = res.get("message") or f"{res.get('key', '')}: done"
         busy = view == "request-update"  # the update has only started; a check mark would claim it's done
         return notice(e(sb.printable(msg)[:300]), "busy" if busy else "ok")
@@ -4061,11 +4103,6 @@ class Handler(BaseHTTPRequestHandler):
         if who.get("owner") and action == "self-update":
             res = portal_call(ip, who, "self-update")
             return self.after_post(ip, who, name, rec, dict(res, _view="request-update"))
-        if who.get("owner") and action.startswith("request-"):
-            if not REQUEST_ID_RE.fullmatch(key):
-                return self.after_post(ip, who, name, rec, {"ok": False, "error": "no such request"})
-            res = portal_call(ip, who, action, key=key)
-            return self.after_post(ip, who, name, rec, dict(res, _view=action))
         if action == "running-stop":  # the Running card's Stop (root and `box _portal` check the key again)
             if not sbrunning.KEY_RE.match(key):
                 return self.after_post(ip, who, name, rec, {"ok": False, "error": "That isn't running any more."})
@@ -4120,7 +4157,7 @@ class Handler(BaseHTTPRequestHandler):
         if action in ("serve-ctl", "serve-logs", "shared-ctl", "shared-logs"):
             op = form.get("op", "")
             if not SERVER_RE.fullmatch(key) or (action.startswith("serve-") and key == "t3") \
-                    or (action.endswith("-ctl") and op not in SERVER_OPS):
+                    or (action.endswith("-ctl") and op not in SERVER_OPS + (("rm",) if action == "serve-ctl" else ())):
                 return self.after_post(ip, who, name, rec, {"ok": False, "error": "unknown server"})
             res = portal_call(ip, who, action, key=key, **({"op": op} if action.endswith("-ctl") else {}))
             return self.after_post(ip, who, name, rec, dict(res, _view=action, key=key))
