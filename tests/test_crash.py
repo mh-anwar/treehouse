@@ -1,0 +1,153 @@
+"""Crashes in treehouse itself (lib/sbcrash.py): the crash-review skill's dedupe key, records dropped by a crashing
+program becoming incident folders (counted again, never trusting what the record says about who crashed), and
+which incident the one crash thread gets next (a day's limit, once a week per crash, only crashes seen again).
+    python3 -m unittest tests.test_crash -v"""
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "lib"))
+import sbcrash as sc  # noqa: E402
+
+TB = """Traceback (most recent call last):
+  File "/usr/lib/sharedbox/box", line 6731, in main
+    a.fn(a)
+  File "/usr/lib/sharedbox/box", line 3426, in cmd_skills_repo
+    import sbskillsrepo as sr
+  File "/usr/lib/python3/dist-packages/x.py", line 3, in load
+ModuleNotFoundError: No module named 'sbskillsrepo'
+"""
+
+
+def read(p):
+    with open(p) as f:
+        return f.read()
+
+
+def write(p, text):
+    with open(p, "w") as f:
+        f.write(text)
+
+
+class Key(unittest.TestCase):
+    def test_same_as_the_skill(self):
+        self.assertEqual(sc.dedupe_key("clipd", "SIGTERM"), "3c5b0b15b3747fba")  # the skill's own vector
+
+    def test_frame_and_noise(self):
+        self.assertEqual(sc.top_frame(TB, "/usr/lib/sharedbox"), "box:cmd_skills_repo")  # not the dependency
+        self.assertEqual(sc.top_frame(TB, "/elsewhere"), "")
+        a = sc.dedupe_key("box", "ModuleNotFoundError", "box:cmd_skills_repo")
+        self.assertEqual(a, sc.dedupe_key("box", "ModuleNotFoundError", "box:cmd_skills_repo:3426"))  # line no
+        self.assertNotEqual(a, sc.dedupe_key("box", "KeyError", "box:cmd_skills_repo"))
+
+
+class Capture(unittest.TestCase):
+    def setUp(self):
+        self.drop = tempfile.mkdtemp(prefix="sbcrash-drop-")
+        self.inc = tempfile.mkdtemp(prefix="sbcrash-inc-")
+
+    def boom(self):
+        try:
+            raise ValueError("no")
+        except ValueError as e:
+            return e
+
+    def test_note_collect_count(self):
+        sc.note("box", self.boom(), "a test", drop_dir=self.drop)
+        sc.note("box", KeyboardInterrupt(), drop_dir=self.drop)  # not a crash
+        self.assertEqual(len(os.listdir(self.drop)), 1)
+        path = os.path.join(self.drop, os.listdir(self.drop)[0])
+        rec = json.loads(read(path))
+        rec["user"] = "root"  # a record may claim anything
+        write(path, json.dumps(rec))
+        keys = sc.collect(self.drop, self.inc, "birchbox", "abc123", "/nowhere", name_of=lambda uid: "ada")
+        self.assertEqual(len(keys), 1)
+        self.assertEqual(os.listdir(self.drop), [])
+        sc.note("box", self.boom(), "a test", drop_dir=self.drop)
+        self.assertEqual(sc.collect(self.drop, self.inc, "birchbox", "abc123", "/nowhere", name_of=lambda u: "ada"),
+                         keys)
+        fm, secs = sc.parse(read(os.path.join(self.inc, keys[0], "incident.md")))
+        self.assertEqual((fm["schema"], fm["service"], fm["host"], fm["count"], fm["exit"], fm["mode"],
+                          fm["dedupe_key"]), ("1", "box", "birchbox", "2", "ValueError", "fix", keys[0]))
+        self.assertIn("user: ada", secs["Context"])  # from the file's owner, not the record
+        self.assertIn("ValueError: no", secs["Traceback"])
+        self.assertEqual(secs["Journal"], "(nothing)")
+
+    def test_bad_drops_are_skipped(self):
+        write(os.path.join(self.drop, "a.json"), "not json")
+        write(os.path.join(self.drop, "b.json"), json.dumps({"service": "../x", "exit": "E", "ts": 1}))
+        os.symlink("/etc/passwd", os.path.join(self.drop, "c.json"))
+        self.assertEqual(sc.collect(self.drop, self.inc, "h", "", "/"), [])
+        self.assertEqual(os.listdir(self.inc), [])
+
+    def test_failed_unit(self):
+        rec = sc.unit_record("sharedbox-web.service", "exit-code", "line 1\nline 2")
+        key = sc.write_incident(self.inc, rec, "birchbox", "", "/usr/lib/sharedbox")
+        fm, secs = sc.parse(read(os.path.join(self.inc, key, "incident.md")))
+        self.assertEqual((fm["service"], fm["exit"]), ("sharedbox-web", "exit-code"))
+        self.assertIn("line 2", secs["Journal"])
+
+
+class Plan(unittest.TestCase):
+    NOW = 2_000_000_000
+
+    def inc(self, **seen):
+        return {k: {"last_seen_ts": v} for k, v in seen.items()}
+
+    def test_order_and_limits(self):
+        now = self.NOW
+        self.assertEqual(sc.plan(self.inc(a=now - 50, b=now - 10), {}, now), "b")  # the newest first
+        self.assertIsNone(sc.plan(self.inc(a=now), {"off": True}, now))
+        three = [{"key": k, "ts": now - 100} for k in "xyz"]
+        self.assertIsNone(sc.plan(self.inc(a=now), {"runs": three}, now))  # a day's limit
+        self.assertEqual(sc.plan(self.inc(a=now), {"runs": [dict(r, ts=now - 90000) for r in three]}, now), "a")
+
+    def test_same_crash(self):
+        now = self.NOW
+        week = sc.SAME_KEY_EVERY
+        self.assertIsNone(sc.plan(self.inc(a=now), {"runs": [{"key": "a", "ts": now - 3600}]}, now))
+        old = {"runs": [{"key": "a", "ts": now - week - 10}]}
+        self.assertEqual(sc.plan(self.inc(a=now), old, now), "a")  # came back after a week
+        self.assertIsNone(sc.plan(self.inc(a=now - week - 20), old, now))  # not seen since its run: done
+
+    def test_prompt_keeps_one_thread_quiet(self):
+        p = sc.prompt("/home/ada/.local/state/treehouse/incidents/abc", "/home/ada/treehouse",
+                      "/home/ada/.local/share/treehouse/crash-review/RULES.md")
+        for must in ("Follow the crash-review rules in /home/ada/.local/share/treehouse/crash-review/RULES.md",
+                     "git worktree add", "Never merge, never deploy", "All crashes so far",
+                     "settle this thread"):
+            self.assertIn(must, p)
+        self.assertEqual(sc.thread_title("birchbox"), "Crashes on birchbox")
+
+
+class Rules(unittest.TestCase):
+    SHARE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "share")
+
+    def test_shipped_key_matches(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("dk", os.path.join(self.SHARE, "crash-review", "dedupe_key.py"))
+        dk = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(dk)
+        for args in (("clipd", "SIGTERM", ""), ("box", "ModuleNotFoundError", "box:cmd_skills_repo:3426"),
+                     ("sb-api-3000", "0x7f00 exit 1", "/tmp/x/a.py:f")):
+            self.assertEqual(dk.dedupe_key(*args), sc.dedupe_key(*args), args)
+        self.assertEqual(dk.top_frame(TB, "/usr/lib/sharedbox"), sc.top_frame(TB, "/usr/lib/sharedbox"))
+
+    def test_rules_are_public_safe_and_versioned(self):
+        text = read(os.path.join(self.SHARE, "crash-review", "RULES.md"))
+        self.assertTrue(text.startswith("---\nversion: 1\n---\n"))
+        for word in ("All crashes so far", "Crashes on <host>", "settle", "Never merge, never deploy",
+                     "systemd-run --user --scope"):
+            self.assertIn(word, text)
+
+    def test_sync(self):
+        home = tempfile.mkdtemp(prefix="sbcrash-home-")
+        self.assertEqual(sc.sync_rules(self.SHARE, home), list(sc.RULES_FILES))
+        self.assertEqual(sc.sync_rules(self.SHARE, home), [])  # unchanged: nothing written
+
+
+if __name__ == "__main__":
+    unittest.main()

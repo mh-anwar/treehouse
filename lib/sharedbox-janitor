@@ -373,6 +373,11 @@ def cmd_tick(cfg, a):
                     print(f"{what}: {done}")
             except Exception as e:  # noqa: BLE001 - one part never stops the rest
                 print(f"{what}: {e!r}", file=sys.stderr)
+    if not a.dry_run:
+        try:
+            crash_pass(cfg)
+        except Exception as e:  # noqa: BLE001 - the rest of the tick must still run
+            print(f"crashes: {e!r}", file=sys.stderr)
     state = sb.read_json(TICK_STATE, {}) or {}
     users = sb.friend_users()
     if not a.dry_run:
@@ -782,10 +787,57 @@ def cmd_reboot(cfg, a):
     sys.exit(subprocess.run(cmd).returncode)
 
 
+CRASH_UNITS_STATE = os.path.join(sb.STATE_DIR, "crash-units.json")
+
+
+def crash_pass(cfg):
+    """Crashes in treehouse itself (lib/sbcrash.py): failed sharedbox-* units and the records programs dropped
+    become incident folders the owner's account can read; its own tick starts an agent to fix them."""
+    import sbcrash
+    own = sb.owner_account(cfg)
+    gid = own.pw_gid if own else None
+    os.makedirs(sbcrash.INCIDENTS, mode=0o750, exist_ok=True)
+    if gid is not None:
+        os.chown(sbcrash.INCIDENTS, 0, gid)
+    version = str((sb.read_json(os.path.join(sb.STATE_DIR, "update.json"), {}) or {}).get("commit_full") or "")
+    seen = sb.read_json(CRASH_UNITS_STATE, {}) or {}
+    out = subprocess.run(["systemctl", "list-units", "--failed", "--plain", "--no-legend", "--type=service",
+                          "sharedbox-*"], capture_output=True, text=True, timeout=30).stdout
+    failed = {}
+    for ln in out.splitlines():
+        unit = (ln.split() or [""])[0]
+        if not re.fullmatch(r"sharedbox-[A-Za-z0-9_.@-]+\.service", unit):
+            continue
+        show = subprocess.run(["systemctl", "show", unit, "-p", "Result", "-p", "InactiveEnterTimestampMonotonic"],
+                              capture_output=True, text=True, timeout=30).stdout
+        props = dict(x.split("=", 1) for x in show.splitlines() if "=" in x)
+        when = props.get("InactiveEnterTimestampMonotonic", "")
+        failed[unit] = when
+        if seen.get(unit) == when:
+            continue  # this failure is recorded already
+        journal = subprocess.run(["journalctl", "-u", unit, "-n", "40", "--no-pager", "-o", "short-iso"],
+                                 capture_output=True, text=True, timeout=30).stdout
+        sbcrash.write_incident(sbcrash.INCIDENTS, sbcrash.unit_record(unit, props.get("Result"), journal),
+                               sbcrash.host_name(), version, sb.LIB_DIR, gid)
+    sb.write_json(CRASH_UNITS_STATE, failed, mode=0o600)
+
+    def name_of(uid):
+        try:
+            return pwd.getpwuid(uid).pw_name
+        except KeyError:
+            return ""
+    for key in sbcrash.collect(sbcrash.DROP, sbcrash.INCIDENTS, sbcrash.host_name(), version, sb.LIB_DIR, gid,
+                               name_of):
+        print(f"crash recorded: {key}")
+    sbcrash.prune(sbcrash.INCIDENTS)
+
+
 def main():
     if os.geteuid() != 0:
         sys.exit("sharedbox-janitor: must run as root")
     cfg = sb.load_config()
+    import sbcrash
+    sbcrash.crash_hook("sharedbox-janitor")
     p = argparse.ArgumentParser(prog="sharedbox-janitor", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     s = p.add_subparsers(dest="cmd", required=True)

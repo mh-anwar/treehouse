@@ -529,6 +529,22 @@ own repos (GitHub's alerts, Dependabot). Sources: OSV.dev, and CISA's list of ho
 - Fixes: the machine's own tools update every night, so a hole there waits for its maker's fix. Your own tools:
   run the command `box vulns` shows (`npm i -g NAME@latest`, `uv tool upgrade NAME`, ...).
 
+@@ crashes
+When treehouse itself crashes (one of its programs, `box` included, or a treehouse service that failed), the machine
+records it in a crash report; nothing leaves your machines. On the owner's machine with treehouse's source, ONE
+T3 thread, "Crashes on <machine>", gets each new crash: its agent finds the cause, fixes it in a worktree of its
+own, runs the tests and opens a PR. It never merges or deploys. Each reply ends with a summary of every crash so
+far, and the thread settles itself, so it only shows in the inbox when the owner has to decide something. The
+other machines send their crash reports to that one. At most 3 a day; the same crash at most once a week, and only
+if it came back.
+- `box crash` lists the crashes and what the agent found; `--json`.
+- `box crash agent PROVIDER MODEL` picks the agent (e.g. `codex gpt-6.3-astra`); `box crash agent default` uses
+  T3's default. `box crash off` stops new fixes (crashes are still recorded); `box crash on`.
+- `box crash test` crashes `box` on purpose, to check the whole path.
+- The rules every crash watcher follows (incident format, dedupe key, report, limits) ship with treehouse in
+  `~/.local/share/treehouse/crash-review/` (`RULES.md`, `dedupe_key.py`); the laptop's skills follower copies them
+  too (`box crash rules`).
+
 @@ guard
 Claude Code here checks each shell command before it runs (`/usr/lib/sharedbox/sharedbox-cmd-guard`, a hook in
 `~/.claude/settings.json`) and refuses the few that defeat themselves on this machine, saying what to do instead:

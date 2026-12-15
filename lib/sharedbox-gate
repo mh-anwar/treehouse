@@ -872,6 +872,8 @@ async def main():
 
 
 if __name__ == "__main__":
+    import sbcrash
+    sbcrash.crash_hook("sharedbox-gate")
     try:
         asyncio.run(main())
     except KeyboardInterrupt:

@@ -133,6 +133,34 @@ def wait(host, since, timeout):
     return None
 
 
+def rules(host, home):
+    """The crash-review rules treehouse ships, into ~/.local/share/treehouse/crash-review (a laptop's crash
+    watcher reads them there). Best effort: an older machine without `box crash rules` just answers nothing."""
+    r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20", host, "box crash rules"],
+                       capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+    try:
+        files = json.loads((r.stdout.strip().splitlines() or ["{}"])[-1])
+    except ValueError:
+        return
+    dst = os.path.join(home, ".local", "share", "treehouse", "crash-review")
+    for name in ("RULES.md", "dedupe_key.py"):
+        text = files.get(name) if isinstance(files, dict) else None
+        if not isinstance(text, str) or not text:
+            continue
+        p = os.path.join(dst, name)
+        try:
+            with open(p) as f:
+                if f.read() == text:
+                    continue
+        except OSError:
+            pass
+        os.makedirs(dst, exist_ok=True)
+        with open(p + ".tmp", "w") as f:
+            f.write(text)
+        os.replace(p + ".tmp", p)
+        log(f"crash-review rules: updated {name}")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--host", required=True, help="USER@MACHINE: a treehouse machine with your skills repo set up")
@@ -151,6 +179,10 @@ def main():
             backoff = min(backoff * 2, 600)
             continue
         backoff = 30
+        try:  # the machine answered: it may ship newer crash-review rules (they come with treehouse updates)
+            rules(a.host, home)
+        except (OSError, subprocess.SubprocessError):
+            pass
         repo = str(out.get("repo") or "")
         if not REPO_RE.fullmatch(repo):
             log("no skills repo is set up on the machine (box skills repo OWNER/NAME)")
