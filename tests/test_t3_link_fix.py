@@ -141,8 +141,13 @@ class Fixer(unittest.TestCase):
         state = {"runs": [{"key": k, "ts": NOW}]}
         self.assertFalse(box.crash_links_gone({"birchbox": set()}, state))  # oakbox didn't answer: kept
         self.assertEqual(os.listdir(os.path.join(tmp, k, "hosts")), ["oakbox.md"])
-        self.assertTrue(box.crash_links_gone({"birchbox": set(), "oakbox": {"ffffffffffffffff"}}, state))
-        self.assertEqual((os.listdir(tmp), state["runs"]), ([], []))  # gone, and sent again if it comes back
+        gone = {"birchbox": set(), "oakbox": {"ffffffffffffffff"}}
+        self.assertFalse(box.crash_links_gone(gone, state, NOW + 60))  # fixed at once: the agent is still writing
+        with open(os.path.join(tmp, k, "report.md"), "w") as f:
+            f.write("## Verdict\nFixed.\n")
+        self.assertTrue(box.crash_links_gone(gone, state, NOW + 120))
+        self.assertEqual((os.listdir(tmp), state["runs"]), (["resolved"], []))  # sent again if it comes back
+        self.assertTrue(os.path.exists(os.path.join(tmp, "resolved", k, "report.md")))  # the report is kept
 
 
 if __name__ == "__main__":
