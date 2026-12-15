@@ -127,6 +127,26 @@ class DbWork(unittest.TestCase):
         self.assertIn("a scheduled task is due", work)
         self.assertAlmostEqual(last_work, self.now - 60, delta=2)
 
+    def test_finished_one_time_task_doesnt_keep_t3_awake(self):
+        con = sqlite3.connect(":memory:")
+        self.addCleanup(con.close)
+        con.execute("CREATE TABLE scheduled_tasks(task_id TEXT, enabled INTEGER, next_run_at TEXT, schedule_json TEXT)")
+        self.assertFalse(box.t3_tasks_on(con))
+        con.execute("""INSERT INTO scheduled_tasks VALUES ('done', 1, NULL, '{"type":"once","runAt":"x"}')""")
+        con.execute("""INSERT INTO scheduled_tasks VALUES ('off', 0, ?, '{"type":"interval"}')""", (iso(self.now),))
+        self.assertFalse(box.t3_tasks_on(con))  # ran already: T3 never fires it again
+        con.execute("""INSERT INTO scheduled_tasks VALUES ('hook', 1, NULL, '{"type":"webhook"}')""")
+        self.assertTrue(box.t3_tasks_on(con))  # arrives through T3's relay connection: needs T3 up
+        con.execute("DELETE FROM scheduled_tasks WHERE task_id = 'hook'")
+        con.execute("""INSERT INTO scheduled_tasks VALUES ('soon', 1, ?, '{"type":"once","runAt":"x"}')""",
+                    (iso(self.now + 600),))
+        self.assertTrue(box.t3_tasks_on(con))
+        old = sqlite3.connect(":memory:")  # a layout without schedule_json: any enabled task counts
+        self.addCleanup(old.close)
+        old.execute("CREATE TABLE scheduled_tasks(task_id TEXT, enabled INTEGER, next_run_at TEXT)")
+        old.execute("INSERT INTO scheduled_tasks VALUES ('t', 1, NULL)")
+        self.assertTrue(box.t3_tasks_on(old))
+
     def test_crash_leftovers_dont_count(self):
         # a "running" row last touched two days ago is from a crash: it must not keep T3 awake forever
         self.con.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('c', 'running', ?, NULL)",
@@ -184,6 +204,8 @@ class Tick(unittest.TestCase):
         if args[0] == "restart":
             self.st["version"] = "0.1.13"
         out = "active" if args[0] == "is-active" and args[1] == box.T3_SOCKET and self.st["socket"] == "active" else ""
+        if args[:2] == ("is-active", box.T3_UNIT):
+            out = "active" if self.st["up"] else "inactive"
         return type("R", (), {"returncode": 0, "stdout": out, "stderr": ""})()
 
     def tick(self, **plan):
@@ -223,6 +245,35 @@ class Tick(unittest.TestCase):
         out = self.tick()
         self.assertEqual((out["action"], out["clients"]), ("", 1))
         self.assertEqual(self.acted("stop"), [])
+
+    def test_copied_identity_is_renewed_only_while_t3_is_stopped(self):
+        home = tempfile.mkdtemp(dir=TMP)
+        ud = os.path.join(home, "userdata")
+        os.makedirs(ud)
+        path, old = os.path.join(ud, "environment-id"), "00000000-1111-2222-3333-444444444444"
+        with open(path, "w") as f:
+            f.write(old + "\n")
+        os.chmod(path, 0o664)
+        self.addCleanup(os.environ.pop, "T3CODE_HOME", None)
+        os.environ["T3CODE_HOME"] = home
+        self.addCleanup(setattr, box, "T3_ID_RENEW", box.T3_ID_RENEW)
+        box.T3_ID_RENEW = os.path.join(home, "t3-id-renew")
+        self.assertFalse(box.t3_id_renew(old))  # T3 is running: it reads the file only when it starts
+        self.assertEqual(box.t3_env_id(), old)
+        self.st["version"] = "0.1.13"
+        self.assertEqual(self.tick()["action"], "asleep")  # the tick renews it once T3 sleeps
+        self.st["up"] = False
+        self.tick()
+        new = box.t3_env_id()
+        self.assertTrue(new and new != old)
+        with open(path) as f:
+            self.assertEqual(f.read(), new + "\n")
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o664)
+        bak = [n for n in os.listdir(ud) if n.startswith("environment-id.bak-")]
+        with open(os.path.join(ud, bak[0])) as f:
+            self.assertEqual(f.read(), old + "\n")
+        self.assertFalse(os.path.exists(box.T3_ID_RENEW))
+        self.assertFalse(box.t3_id_renew(old))  # already renewed: nothing more
 
     def test_sleeps_after_idle_hours(self):
         self.st["version"] = "0.1.13"

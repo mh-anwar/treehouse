@@ -704,6 +704,130 @@ def clean_caches(plan, home, now, cwds, over, dry):
     return deleted
 
 
+# ---------- agent scratch in /tmp (the janitor tick, hourly) ----------
+# /tmp is in RAM on most machines, and Claude Code keeps a scratch folder per agent session in
+# /tmp/claude-<uid>/<project>/<session>/: gigabytes between restarts. A session's folder (or a loose file there)
+# goes once nothing in it was changed for SCRATCH_CLEAN_HOURS (change time counts too: a freshly unpacked archive
+# keeps its old dates) and no process of the account has it open or works in it. A shared /tmp/.pnpm-store goes
+# after SCRATCH_PNPM_HOURS untouched while no pnpm runs.
+
+SCRATCH_PNPM = "/tmp/.pnpm-store"
+SCRATCH_PNPM_HOURS = 12
+
+
+def _changed_since(path, cutoff):
+    """Was anything in this tree (itself included) changed at or after `cutoff`? Stops at the first sign. A folder
+    that can't be read counts as changed (never delete what wasn't looked at)."""
+    st = _lstat(path)
+    if st is None:
+        return False
+    if max(st.st_mtime, st.st_ctime) >= cutoff:
+        return True
+    stack = [path] if stat.S_ISDIR(st.st_mode) else []
+    while stack:
+        d = stack.pop()
+        try:
+            with os.scandir(d) as it:
+                for e in it:
+                    try:
+                        st = e.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if max(st.st_mtime, st.st_ctime) >= cutoff:
+                        return True
+                    if stat.S_ISDIR(st.st_mode):
+                        stack.append(e.path)
+        except OSError:
+            return True
+    return False
+
+
+def _remove_tree(path):
+    """remove(), after making every folder in it writable (unpacked node trees, Go modules come read-only)."""
+    me = os.getuid()
+    for d, subdirs, _ in os.walk(path):
+        for n in subdirs:
+            p = os.path.join(d, n)
+            st = _lstat(p)
+            if st and stat.S_ISDIR(st.st_mode) and st.st_uid == me and st.st_mode & 0o700 != 0o700:
+                try:
+                    os.chmod(p, st.st_mode | 0o700)
+                except OSError:
+                    pass
+    return remove(path, False)
+
+
+def _pnpm_running():
+    """Any pnpm on the machine (anyone's: /proc command lines are readable)."""
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                argv = f.read(4096).split(b"\0")[:3]
+        except OSError:
+            continue
+        if any(os.path.basename(a).split(b".")[0] == b"pnpm" for a in argv):
+            return True
+    return False
+
+
+def clean_scratch(plan, now=None, base="/tmp", pnpm=SCRATCH_PNPM):
+    """Delete this account's stale agent scratch (see above). plan: {"hours": SCRATCH_CLEAN_HOURS}. Rows deleted."""
+    hours = float(plan.get("hours") or 0)
+    if hours <= 0:
+        return []
+    now, me = now or time.time(), os.getuid()
+    cutoff = now - hours * 3600
+    in_use = my_paths()
+    deleted = []
+
+    def rm(path, why):
+        try:
+            deleted.append({"path": path, "bytes": _remove_tree(path), "reason": why})
+        except OSError as e:
+            deleted.append({"path": path, "bytes": 0, "reason": why, "error": str(e)[:200]})
+
+    def mine(p, want_dir=None):
+        st = _lstat(p)
+        return st is not None and st.st_uid == me and (want_dir is None or stat.S_ISDIR(st.st_mode) == want_dir) \
+            and not stat.S_ISLNK(st.st_mode)
+
+    root = os.path.join(base, f"claude-{me}")
+    try:
+        tops = sorted(os.scandir(root), key=lambda e: e.name) if mine(root, True) else []
+    except OSError:
+        tops = []
+    for top in tops:
+        if not mine(top.path):
+            continue
+        if not mine(top.path, True):  # a loose file next to the project folders
+            if not _changed_since(top.path, cutoff) and not _inside(top.path, in_use):
+                rm(top.path, "agent scratch")
+            continue
+        try:
+            kids = list(os.scandir(top.path))
+        except OSError:
+            continue
+        for k in kids:  # one agent session's folder (or a loose file) each
+            if mine(k.path) and not _changed_since(k.path, cutoff) and not _inside(k.path, in_use):
+                rm(k.path, "agent scratch")
+        try:  # a project folder left empty and untouched (one just emptied here waits for the next pass)
+            if not os.listdir(top.path) and not _changed_since(top.path, cutoff):
+                os.rmdir(top.path)
+        except OSError:
+            pass
+    pcut = now - max(hours, SCRATCH_PNPM_HOURS) * 3600
+    if mine(pnpm, True) and not _changed_since(pnpm, pcut) and not _inside(pnpm, in_use) and not _pnpm_running():
+        rm(pnpm, "pnpm store in /tmp")
+    return deleted
+
+
+def run_scratch_pass(plan):
+    deleted = clean_scratch(plan)
+    return {"deleted": deleted, "freed": sum(d["bytes"] for d in deleted)}
+
+
 def run_cache_pass(plan):
     """Owner accounts: caches, tmp leftovers and old T3 versions only. Their projects are never archived and they
     have no enforced budget, but caches that nothing uses still go."""

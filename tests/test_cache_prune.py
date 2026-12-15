@@ -65,3 +65,50 @@ class NestedCaches(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AgentScratch(unittest.TestCase):
+    """/tmp/claude-<uid>/<project>/<session>/ (tmpfs = RAM): a session nothing changed in for hours goes."""
+
+    def setUp(self):
+        self.base = tempfile.mkdtemp(prefix="sbscratch-")
+        self.addCleanup(shutil.rmtree, self.base, ignore_errors=True)
+        self.root = os.path.join(self.base, f"claude-{os.getuid()}")
+        self.now = time.time() + 5 * 3600  # everything made below is 5 hours old by then (change time included)
+        self.pnpm_running = False
+        saved = sbclean._pnpm_running
+        sbclean._pnpm_running = lambda: self.pnpm_running
+        self.addCleanup(setattr, sbclean, "_pnpm_running", saved)
+
+    def make(self, rel, body="x" * 100):
+        p = os.path.join(self.root, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w") as f:
+            f.write(body)
+        return p
+
+    def test_stale_sessions_go_fresh_ones_stay(self):
+        self.make("-home-ada-proj/old-session/scratchpad/notes.txt")
+        ro = os.path.dirname(self.make("-home-ada-proj/old-session/pkg/node/lib/index.js"))
+        os.chmod(ro, 0o555)  # unpacked trees come read-only
+        os.chmod(os.path.dirname(ro), 0o555)
+        fresh = self.make("-home-ada-proj/busy-session/scratchpad/deep/out.log")
+        os.utime(fresh, (self.now - 3600, self.now - 3600))  # written an hour ago, deep inside
+        self.make("loose.sh")
+        self.make("-home-ada-gone/s1/x.txt")
+        pnpm = os.path.join(self.base, ".pnpm-store")
+        os.makedirs(os.path.join(pnpm, "v10"))
+        self.pnpm_running = True
+        rows = sbclean.clean_scratch({"hours": 4}, self.now, self.base, pnpm)
+        self.assertEqual(sorted(os.path.relpath(r["path"], self.root) for r in rows),
+                         ["-home-ada-gone/s1", "-home-ada-proj/old-session", "loose.sh"])
+        self.assertFalse(any(r.get("error") for r in rows))
+        self.assertTrue(os.path.exists(fresh))
+        self.assertTrue(os.path.isdir(pnpm))  # 5 hours old, and pnpm runs
+        self.pnpm_running = False
+        later = self.now + 8 * 3600
+        rows = sbclean.clean_scratch({"hours": 4}, later, self.base, pnpm)
+        gone = {os.path.relpath(r["path"], self.base) for r in rows}
+        self.assertIn(".pnpm-store", gone)
+        self.assertFalse(os.path.exists(os.path.join(self.root, "-home-ada-gone")))  # emptied project folder too
+        self.assertEqual(sbclean.clean_scratch({"hours": 0}, later + 86400, self.base, pnpm), [])

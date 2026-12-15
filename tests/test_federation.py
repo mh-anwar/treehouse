@@ -173,6 +173,27 @@ class SshAndT3(unittest.TestCase):
         self.assertTrue(f.link_due([{"urls": ["http://other"], "expiresAt": later}], url, NOW))
         self.assertTrue(f.link_due([], url, NOW))
 
+    def test_link_pass_spares_sleeping_t3_and_backs_off(self):
+        url = "http://100.64.0.12:20000"
+        a, b = "00000000-1111-2222-3333-444444444444", "ffffffff-1111-2222-3333-444444444444"
+        good = f.link_ok(url, NOW + 20 * 86400, a)
+        self.assertEqual(f.link_skip(good, url, NOW, True, a), "linked")  # asleep, link good for weeks: no T3 call
+        self.assertEqual(f.link_skip(good, url, NOW, False, a), "")       # awake: asking T3 costs nothing
+        self.assertEqual(f.link_skip(good, url, NOW + 15 * 86400, True, a), "")  # due within RELINK_DAYS
+        self.assertEqual(f.link_skip({}, url, NOW, True, a), "")          # nothing remembered yet
+        mem, waits = good, []
+        for _ in range(4):
+            mem = f.link_failed(mem, url, NOW, "That address is this environment.", a)
+            waits.append(mem["next_try"] - NOW)
+        self.assertEqual(waits, [86400, 86400, 7 * 86400, 7 * 86400])
+        self.assertEqual(f.link_skip(mem, url, NOW + 3600, True, a), "retry later")
+        self.assertEqual(f.link_skip(mem, url, NOW + 3600, False, a), "retry later")  # awake: still wakes the other
+        self.assertEqual(f.link_skip(mem, url, NOW + 8 * 86400, True, a), "")
+        self.assertEqual(f.link_skip(mem, url, NOW + 3600, True, b), "")  # it has a new identity: try now
+        self.assertEqual(f.link_skip(mem, url, NOW + 3600, True, a, force=True), "")
+        self.assertTrue(f.renews_t3_id("oakbox", "birchbox"))
+        self.assertFalse(f.renews_t3_id("birchbox", "oakbox"))
+
     def test_link_argv(self):
         self.assertEqual(f.link_argv("http://h:1", "T")[:5], ["t3", "environment", "link", "http://h:1",
                                                               "--pairing-code"])
