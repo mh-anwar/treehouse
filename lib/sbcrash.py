@@ -7,14 +7,15 @@ Capture (every machine, always on, nothing leaves the machine):
   * a sharedbox-* systemd unit is in the failed state (the janitor's tick asks systemd).
 Root's tick turns them into incident folders in INCIDENTS, one per crash (its dedupe key), readable by the owner.
 
-Fix (only the owner, only on a machine with treehouse's source checkout, UPDATE_SOURCE): the owner's tick copies
-new incidents into their home and hands each to ONE standing T3 thread, "Crashes on <machine>" (`t3 thread send`;
+Fix (only the owner, only on the machine whose treehouse source checkout, UPDATE_SOURCE, is a T3 project there;
+elsewhere UPDATE_SOURCE is just the nightly update's checkout): the owner's tick copies this machine's new
+incidents into their home, fetches the other machines' over federation SSH (`box _portal crash-list`; one copy
+per machine, combined into one incident per crash), and hands each and hands each to ONE standing T3 thread, "Crashes on <machine>" (`t3 thread send`;
 started once, on the provider and model they chose with `box crash agent`), with a prompt that points it at the
 incident folder and the crash-review rules (share/crash-review/RULES.md, copied into each home). Queued messages run one after another, so one agent works at a time. It fixes the crash in
 a git worktree of its own, runs the tests and opens a PR; it never merges or deploys. Each reply ends with a
 summary of every crash so far and the agent settles the thread, so the inbox shows at most that one thread, and
-only when the person must act. The person's other machines send their incidents to that machine over federation
-SSH. Limits (`plan()`): at most FIXES_PER_DAY a day, the same crash at most once a week.
+only when the person must act. Limits (`plan()`): at most FIXES_PER_DAY a day, the same crash at most once a week.
 
 The incident format and dedupe key (schema 1) are defined in share/crash-review/, which treehouse ships to every
 account and the laptop follower copies, so every crash watcher agrees. Pure logic plus small helpers that take their paths explicitly, so it's unit-testable.
