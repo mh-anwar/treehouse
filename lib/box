@@ -2783,7 +2783,7 @@ def crash_tick(now=None):
     links = {k for k, fm in crash_incidents(home).items() if fm.get("mode") == sblinkfix.MODE}
     state["runs"] = [r for r in state.get("runs") or []  # a link incident's run stays while it's open: sent once
                      if now - int(r.get("ts") or 0) < 30 * 86400 or r.get("key") in links] + \
-        [{"key": key, "ts": int(now)}]
+        [dict({"key": key, "ts": int(now)}, **({"mode": "link"} if key in links else {}))]
     os.makedirs(os.path.dirname(crash_state_path()), exist_ok=True)
     sb.write_json(crash_state_path(), state, mode=0o600)
     return {"ok": True, "started": key, "thread": tid}

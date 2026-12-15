@@ -296,12 +296,15 @@ def plan(incidents, state, now):
     last_seen_ts}; state: the owner's crash-state.json. FIXES_PER_DAY a day, the same key at most once per
     SAME_KEY_EVERY, and only incidents seen again since their last run (a fixed bug that stays away stays done).
     A T3 link incident (mode "link", lib/sblinkfix.py) is sent once: its key changes with the error, and its runs
-    are dropped when it recovers. One per tick; the thread runs them one after another."""
+    are dropped when it recovers. Link incidents have their own FIXES_PER_DAY (runs say mode "link"). One per tick;
+    the thread runs them one after another."""
     if state.get("off"):
         return None
     runs = state.get("runs") or []
-    if sum(1 for r in runs if now - int(r.get("ts") or 0) < 86400) >= FIXES_PER_DAY:
-        return None
+    used = {}  # crashes and T3 link incidents each get FIXES_PER_DAY: a burst of one never holds up the other
+    for r in runs:
+        if now - int(r.get("ts") or 0) < 86400:
+            used[r.get("mode") == "link"] = used.get(r.get("mode") == "link", 0) + 1
     last = {}
     for r in runs:
         last[r.get("key")] = max(last.get(r.get("key"), 0), int(r.get("ts") or 0))
@@ -309,6 +312,8 @@ def plan(incidents, state, now):
     for key, fm in sorted(incidents.items()):
         seen = fm.get("last_seen_ts") or 0
         if key in last and (fm.get("mode") == "link" or now - last[key] < SAME_KEY_EVERY or seen <= last[key]):
+            continue
+        if used.get(fm.get("mode") == "link", 0) >= FIXES_PER_DAY:
             continue
         if best is None or seen > best[1]:
             best = (key, seen)

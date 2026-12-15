@@ -106,7 +106,10 @@ class Pass(unittest.TestCase):
         with open(p) as f:
             fm = dict(sbcrash.parse(f.read())[0], last_seen_ts=NOW)
         sent = {"runs": [{"key": k, "ts": NOW}]}
-        self.assertEqual(sbcrash.plan({k: fm}, {}, NOW), k)
+        crashes = {"runs": [{"key": c * 16, "ts": NOW - 60} for c in "abc"]}  # the crash fixes' day is used up
+        self.assertEqual(sbcrash.plan({k: fm}, crashes, NOW), k)
+        links = {"runs": [{"key": c * 16, "ts": NOW - 60, "mode": "link"} for c in "abc"]}
+        self.assertIsNone(sbcrash.plan({k: fm}, links, NOW))  # links have their own day
         self.assertIsNone(sbcrash.plan({k: dict(fm, last_seen_ts=NOW + 9 * 86400)}, sent, NOW + 9 * 86400))
         # the fixing machine's word comes back; the friend's view finds it by the same key
         os.makedirs(os.path.dirname(os.path.join(self.owner_home, lf.AGENT_REL)))

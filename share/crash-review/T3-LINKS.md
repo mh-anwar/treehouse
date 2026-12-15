@@ -6,7 +6,8 @@ version: 1
 
 Shipped with treehouse (share/crash-review/, copied to `~/.local/share/treehouse/crash-review/`).
 The crash thread (`Crashes on <host>`, see RULES.md next to this file) gets these incidents too: the
-same thread, the same limits, the same end-of-turn summary and settling.
+same thread, the same end-of-turn summary and settling. Link incidents have their own limit of
+3 a day, so they never hold up crash fixes (or the other way round).
 
 ## What the incident is
 
