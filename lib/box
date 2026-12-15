@@ -2593,6 +2593,10 @@ def cmd_t3_tick(a):
                     hook = skills_repo_hook_ensure(st["repo"])
                 if hook.get("ok") and hook.get("seen"):  # and keeps the other machines on a daily pull too
                     skills_repo_nudge(sorted(fed_peers()))
+        elif not os.path.exists(skills_repo_paths()[0]):  # never chosen ("off" is a choice): their own LOGIN/skills
+            repo = skills_repo_guess()
+            if repo:  # ts=1: any choice the person makes, on any machine, wins over this guess
+                skills_repo_set(repo, ts=1)
     except Exception:  # noqa: BLE001 - never in the way of T3's tick
         pass
     try:  # ChatGPT / Google sign-ins shared between machines: the newest to the rest of the group
@@ -3514,6 +3518,27 @@ def skills_repo_wait(since, limit):
             return {"ok": True, "repo": st.get("repo") or skills_repo_conf()["repo"], "commit": st.get("commit") or "",
                     "skills": st.get("skills") or []}
         time.sleep(2)
+
+
+def skills_repo_guess():
+    """github.com/LOGIN/skills (LOGIN: this account's GitHub sign-in) when it has skills, else "". Asks GitHub
+    about once a day."""
+    import sbskillsrepo as sr
+    auto_p = os.path.join(HOME, sr.AUTO_REL)
+    if not gh_ok() or time.time() - int((sb.read_json(auto_p, {}) or {}).get("ts") or 0) < sr.AUTO_EVERY:
+        return ""
+    os.makedirs(os.path.dirname(auto_p), exist_ok=True)
+    sb.write_json(auto_p, {"ts": int(time.time())}, mode=0o600)
+
+    def gh(*args):
+        r = subprocess.run(["gh", "api", *args], env=user_env(), capture_output=True, text=True, timeout=60,
+                           stdin=subprocess.DEVNULL)
+        return r.stdout.strip() if not r.returncode else ""
+    login = gh("user", "--jq", ".login")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}", login):
+        return ""
+    paths = gh(f"repos/{login}/skills/git/trees/HEAD?recursive=1", "--jq", ".tree[].path")
+    return f"{login}/skills" if sr.has_skills(paths.splitlines()) else ""
 
 
 def skills_repo_set(repo, ts=None):
