@@ -275,6 +275,26 @@ def run_tests():
     check("client-sent X-Sharedbox-App/Direct stripped", c == 200 and "x-sharedbox-app" not in hd
           and "x-sharedbox-direct" not in hd, (c, hd))
 
+    # ---- GitHub's webhook: the one path without an Access token; POST only, small, few headers ----
+    gh = ["X-GitHub-Event: push", "X-Hub-Signature-256: sha256=00", "Content-Type: application/json",
+          "Cookie: t3_session_1=secret", "X-Sharedbox-Cf-Email: owner@x.io"]
+    c, h, b = req("/_hook/github", None, "POST", gh, b'{"zen": 1}')
+    hd = json.loads(b)["headers"] if c == 200 else {}
+    check("webhook without a token reaches web, marked, only GitHub's headers",
+          hd.get("x-sharedbox-hook") == "1" and hd.get("x-github-event") == "push"
+          and hd.get("x-hub-signature-256") == "sha256=00" and "cookie" not in hd
+          and "x-sharedbox-cf-email" not in hd and "x-sharedbox-cf-jwt" not in hd, (c, hd))
+    c, h, b = req("/_hook/github", None)
+    check("webhook path: GET -> 405", c == 405, c)
+    c, h, b = req("/_hook/github", None, "POST", gh + [f"Content-Length: {(1 << 20) + 1}"])
+    check("webhook path: over 1 MiB -> 413", c == 413, c)
+    for path in ("/_hook/github/x", "/_hook/githubx", "/_box/me", "/"):
+        c, h, b = req(path, None, "POST", gh + ["X-Sharedbox-Hook: 1"], b"{}")
+        check(f"no token elsewhere ({path}) -> 403 even with a forged hook header", c == 403, c)
+    c, h, b = req("/_box/me", "A", "POST", ["X-Sharedbox-Hook: 1"], b"{}")
+    hd = json.loads(b)["headers"] if c == 200 else {}
+    check("client-sent X-Sharedbox-Hook stripped on other paths", c == 200 and "x-sharedbox-hook" not in hd, (c, hd))
+
 
 
 class UnixHTTP(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
@@ -284,6 +304,10 @@ class UnixHTTP(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
 class WebEcho(BaseHTTPRequestHandler):  # stands in for sharedbox-web on its unix socket: echoes the headers
     def log_message(self, *a):
         pass
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        self.do_GET()
 
     def do_GET(self):
         body = json.dumps({"headers": {k.lower(): v for k, v in self.headers.items()}}).encode()

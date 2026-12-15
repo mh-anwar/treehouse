@@ -375,6 +375,36 @@ def ensure_app(c, acct, host, policy_id, idps, hours, log):
     return app["id"], app["aud"]
 
 
+def hook_policy_name(host):
+    return f"treehouse {host} webhooks"
+
+
+def ensure_hook_bypass(c, acct, host, log=print):
+    """Let GitHub's push messages (sb.HOOK_PATH) past Access: an app for that one path with a "bypass" policy.
+    Nothing else changes: the gate still demands an Access token on every other path, takes only POSTs of at most
+    1 MiB on this one (rate-limited), and the account's own `box` checks GitHub's signature before acting.
+    Idempotent; returns the app's id."""
+    domain = host + sb.HOOK_PATH
+    name = hook_policy_name(host)
+    found = [p for p in c.all(f"/accounts/{acct}/access/policies", need="access") if p.get("name") == name]
+    if found:
+        pid = found[0]["id"]
+    else:
+        pid = c.call("POST", f"/accounts/{acct}/access/policies",
+                     {"name": name, "decision": "bypass", "include": [{"everyone": {}}]}, need="access")[0]["id"]
+        log(f"Access policy '{name}': created {pid} (bypass, for GitHub's webhook only)")
+    body = {"name": f"treehouse {host} webhooks", "domain": domain, "type": "self_hosted",
+            "app_launcher_visible": False, "policies": [{"id": pid, "precedence": 1}]}
+    apps = [a for a in c.all(f"/accounts/{acct}/access/apps", need="access")
+            if a.get("type") == "self_hosted" and str(a.get("domain", "")).lower() == domain.lower()]
+    if apps:
+        app = c.call("PUT", f"/accounts/{acct}/access/apps/{apps[0]['id']}", body, need="access")[0]
+    else:
+        app = c.call("POST", f"/accounts/{acct}/access/apps", body, need="access")[0]
+        log(f"Access app for {domain}: created {app['id']} (GitHub's webhook)")
+    return app["id"]
+
+
 def tunnel_token(c, acct, tid):
     tok = c.get(f"/accounts/{acct}/cfd_tunnel/{tid}/token", need="tunnel")
     if not isinstance(tok, str) or not re.fullmatch(r"[A-Za-z0-9+/=_-]{40,4096}", tok):
@@ -426,6 +456,10 @@ def setup(cfg, c, host, owners, log=print):
     pid = ensure_policy(c, acct, host, owners, hours, log)
     app_id, aud = ensure_app(c, acct, host, pid, idps, hours, log)
     ssh_updates = ssh_pieces(c, acct, zone, ssh_host, tid, pid, idps, hours, log)
+    try:  # a problem here never blocks the website: skills repos then pull hourly instead
+        ensure_hook_bypass(c, acct, host, log)
+    except CFError as e:
+        log(f"webhook path not opened ({e}); skills repos will pull hourly")
     updates = {"PUBLIC_URL": f"https://{host}", "PUBLIC_MODE": "cloudflare", "CF_ACCOUNT_ID": acct,
                "CF_TEAM_DOMAIN": team, "CF_ACCESS_AUD": aud, "CF_TUNNEL_ID": tid, "CF_ACCESS_APP_ID": app_id,
                "CF_ACCESS_POLICY_ID": pid, "CF_OWNER_EMAILS": ",".join(owners), **ssh_updates}

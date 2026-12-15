@@ -4452,6 +4452,30 @@ class GateHandler(Handler):
             return path[6:], None
         return "landing", path
 
+    def hook_post(self):
+        """GitHub's push message for someone's skills repo (sb.HOOK_PATH). Only the gate's hook path sets
+        X-Sharedbox-Hook (it strips every client copy). Nothing is trusted here: root finds the accounts that
+        chose this repo, and each one's own `box` checks GitHub's signature with its secret before pulling."""
+        if self.headers.get("X-Sharedbox-Hook") != "1":
+            return self.send(404, "not found", "text/plain")
+        event = (self.headers.get("X-GitHub-Event") or "")[:40]
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = -1
+        if not 0 <= n <= 1 << 20:
+            return self.send(413, "too large", "text/plain")
+        body = self.rfile.read(n).decode(errors="replace")
+        if event not in ("push", "ping"):
+            return self.send(202, "ignored", "text/plain")
+        res = spool_call({"action": "gh-hook", "event": event, "body": body,
+                          "sig": (self.headers.get("X-Hub-Signature-256") or "")[:100],
+                          "delivery": (self.headers.get("X-GitHub-Delivery") or "")[:64]}, wait=8)
+        if res.get("ok"):
+            return self.send(202, res.get("message") or "ok", "text/plain")
+        return self.send(401 if res.get("error") == "bad signature" else 503,
+                         res.get("error") or "not now", "text/plain")
+
     def do_GET(self):
         if urllib.parse.urlsplit(self.path).path in AGENT_GET:
             return self.agent_get(urllib.parse.urlsplit(self.path).path)
@@ -4558,6 +4582,8 @@ class GateHandler(Handler):
     def do_POST(self):
         if urllib.parse.urlsplit(self.path).path == AGENT_KEY_PATH:
             return self.agent_post()
+        if urllib.parse.urlsplit(self.path).path == sb.HOOK_PATH:
+            return self.hook_post()
         kind, arg = self.route()
         try:
             n = int(self.headers.get("Content-Length") or 0)

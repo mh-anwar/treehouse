@@ -13,6 +13,10 @@ Without PUBLIC_MODE=cloudflare (legacy Tailscale Funnel settings included) the g
   /s/NAME/...       a group server (box shared), for any signed-in friend or the owner      \\  reverse proxy with
   /p/PORT/...       one of the signed-in friend's own `box serve` ports (their range), or a  > the prefix stripped
                     group server's port                                                    /  (X-Forwarded-Prefix)
+  /_hook/github     GitHub's push messages for people's skills repos: the one path without an Access token (its own
+                    Access "bypass" app). POST only, size- and rate-limited, a few GitHub headers passed on;
+                    sharedbox-web hands it to root, and the account's own `box` checks GitHub's signature with its
+                    secret before anything happens (lib/sbskillsrepo.py)
   anything else     an account: reverse proxy (HTTP + WebSocket) to that friend's own T3 Code
                     no account: a landing page ("ask your friend for an invite")
 
@@ -45,6 +49,8 @@ IDLE_TIMEOUT = 75             # keep-alive: waiting for the next request
 CONNECT_TIMEOUT = 10
 RESPONSE_TIMEOUT = 600        # backend: time to the response head (T3 may long-poll)
 MAX_CONNS = 2048
+HOOK_MAX_BODY = 1 << 20       # a GitHub webhook delivery (push events of a skills repo are a few KB)
+HOOK_HEADERS = ("content-type", "user-agent", "x-github-event", "x-github-delivery", "x-hub-signature-256")
 REGISTRY_CACHE_SECS = 5        # revocation takes effect within this long (open WebSockets: WS_RECHECK)
 WS_RECHECK = 30
 
@@ -532,26 +538,37 @@ async def handle_request(reader, writer, head, peer):
     set_cookie = []
     if has_cookie(headers, OPEN_COOKIE) and target.split("?", 1)[0] == "/":
         set_cookie.append(f"{OPEN_COOKIE}=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax")
+    hook = path == sb.HOOK_PATH
+    if hook and (method != "POST" or upgrade):
+        await respond(writer, 405, page("Not here", "This address only takes messages from GitHub."))
+        return False
+    if hook and (rate_limited("hook:" + client_ip, 60) or rate_limited("hook:*", 600)):
+        await respond(writer, 429, page("Slow down", "Too many messages. Try again in a few minutes."))
+        return False
+    if hook and (framing != "length" or length > HOOK_MAX_BODY):
+        await respond(writer, 413, page("Too large", "That message is too large."))
+        return False
     cf_jwt = claims = None
     import sbaccess
-    cf_jwt = sbaccess.token_from_headers(headers)
-    claims = await cf_claims(cf_jwt)
-    if not claims:
+    if not hook:
+        cf_jwt = sbaccess.token_from_headers(headers)
+        claims = await cf_claims(cf_jwt)
+    if not claims and not hook:
         await respond(writer, 403, page("Not allowed", "Open this box through its Cloudflare login page: "
                                         f"<a href='{PUBLIC}/'>{PUBLIC}/</a>."))
         return False
-    user = cf_identity(claims["email"])
+    user = cf_identity(claims["email"]) if claims else None
     sess = ((user, None, None) if user else None)
     other_cookies = "; ".join(p.strip() for v in values(headers, "cookie") for p in v.split(";")
                               if p.strip() and p.strip().partition("=")[0] not in (COOKIE, "CF_Authorization"))
     kind = reserved(target.split("?", 1)[0])
-    app = None if kind else app_route(target)
+    app = None if kind or hook else app_route(target)
     fwd_target, prefix, app_kind = target, None, None
 
     if kind == "token" and (rate_limited("tok:" + client_ip, 30) or rate_limited("tok:*", 600)):
         await respond(writer, 429, page("Slow down", "Too many tries. Wait a few minutes and try again."))
         return False
-    if kind:
+    if kind or hook:
         dest = ("unix", WEB_SOCK)
     elif app:
         app_kind, key, prefix, rest = app
@@ -605,8 +622,12 @@ async def handle_request(reader, writer, head, peer):
     out = [(n, v) for n, v in headers
            if n.lower() not in STRIP and not n.lower().startswith(STRIP_PREFIXES)
            and not (n.lower().startswith(("cf-access-", "cf-connecting-")))]
+    if hook:  # only what the signature check needs; the gate's own marker says which path this came in on
+        out = [(n, v) for n, v in out if n.lower() in HOOK_HEADERS] + [("X-Sharedbox-Hook", "1")]
     out.insert(0, ("Host", PUBLIC_HOST))
-    if to_web:
+    if hook:
+        out.append(("X-Sharedbox-Client-IP", client_ip))
+    elif to_web:
         out.append(("X-Sharedbox-Client-IP", client_ip))
         # sharedbox-web never sees cookies; it only needs to know about this one (client copies are stripped above)
         if has_cookie(headers, DIRECT_COOKIE):

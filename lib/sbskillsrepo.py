@@ -3,13 +3,22 @@
 The repo is cloned once per account into CLONE (outside ~, so the janitor never archives it as a project) and each
 skill in it (a folder with a SKILL.md, at the top or under skills/ or */skills/) is linked into the folders the
 agents read for every project: ~/.claude/skills (Claude Code, opencode) and ~/.agents/skills (Codex, opencode).
-The janitor's tick pulls it about once an hour (fast-forward only: a copy with changes of its own is left alone)
-and the links follow: new skills appear, deleted ones go. A skill of the person's own with the same name is never
-touched. The choice of repo is copied to the person's other machines by federation (the newest choice wins).
+A push reaches the machines through a GitHub webhook: on a machine with a public address, choosing the repo also
+makes a hook on it (the person's own GitHub sign-in) that posts to HOOK_PATH there with a secret only this account
+knows (SECRET_REL). The account's `box` checks GitHub's signature, pulls, and tells the person's other machines to
+pull too (federation, over SSH); their laptop holds one SSH connection open (`box skills repo wait`,
+share/skills-follow.py) and pulls when it returns. Without a working hook, the tick pulls about once an hour; with
+one, once a day as a safety net for a message that never arrived (GitHub doesn't resend). Pulls are fast-forward
+only (a copy with changes of its own is left alone) and the links follow: new skills appear, deleted ones go. A
+skill of the person's own with the same name is never touched. The choice of repo is copied to the person's other
+machines by federation (the newest choice wins).
 
 Pure logic plus small helpers that take their paths explicitly, so it's unit-testable. Stdlib only.
 """
 
+import hashlib
+import hmac
+import json
 import os
 import re
 
@@ -17,7 +26,11 @@ CONF_REL = ".config/treehouse/skills-repo.json"     # {"repo": "owner/name", "ts
 CLONE_REL = ".local/share/treehouse/skills-repo"
 STATE_REL = ".sharedbox/skills-repo-state.json"     # last pull: ts, ok, error, skills, conflicts
 LINK_DIRS = (".claude/skills", ".agents/skills")
-PULL_EVERY = 3600
+SECRET_REL = ".config/treehouse/skills-hook-secret"  # the webhook's secret: this account's alone (0600)
+PULL_EVERY = 3600            # no webhook: the tick pulls about this often
+PULL_EVERY_HOOKED = 86400    # a webhook brings pushes: the tick's pull is only a safety net
+HOOK_FRESH = 8 * 86400       # a peer's nudge counts as "a webhook is working" for this long (they come daily)
+WAIT_MAX = 25 * 60           # `box skills repo wait` returns by itself after this long (the laptop asks again)
 NAME_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}", re.I)  # a skill folder's name
 REPO_RE = re.compile(r"(?:(?:https?://)?(?:www\.)?github\.com[/:])?([A-Za-z0-9][A-Za-z0-9-]{0,38})/([A-Za-z0-9._-]{1,100}?)"
                      r"(?:\.git)?/?")
@@ -134,3 +147,61 @@ def unlink_all(home, clone):
                 os.unlink(p)
                 n += 1
     return n
+
+
+# ---------- the webhook (lib/sharedbox-gate HOOK_PATH -> sharedbox-admin handle_gh_hook -> box _portal) ----------
+
+def hook_url(public_url):
+    """Where GitHub posts on this machine, or "" when it has no public address."""
+    return public_url.rstrip("/") + "/_hook/github" if public_url and public_url.startswith("https://") else ""
+
+
+def hook_repo(body):
+    """"owner/name" a GitHub push/ping message is about, else None (nothing in it is trusted yet)."""
+    try:
+        doc = json.loads(body)
+        name = doc["repository"]["full_name"]
+    except (ValueError, TypeError, KeyError):
+        return None
+    return name if isinstance(name, str) and parse_repo(name) == name else None
+
+
+def signature_ok(secret, body, sig):
+    """GitHub's X-Hub-Signature-256 ("sha256=<hex>") over the raw body, with the hook's secret."""
+    if not secret or not isinstance(sig, str) or not sig.startswith("sha256="):
+        return False
+    want = hmac.new(secret.encode(), body.encode(), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(want, sig[7:].strip().lower())
+
+
+def push_matters(event, body):
+    """A ping (the hook was just made) or a push to the default branch; pushes to other branches change nothing."""
+    if event == "ping":
+        return True
+    try:
+        doc = json.loads(body)
+        return doc.get("ref") == "refs/heads/" + str((doc.get("repository") or {}).get("default_branch") or "")
+    except (ValueError, AttributeError):
+        return False
+
+
+def pull_every(state, now):
+    """How long the tick waits between pulls: a day while a webhook brings pushes here (made, and a message from
+    GitHub has come through it, or another machine's nudged us lately), else an hour."""
+    hook = state.get("hook") or {}
+    hooked = bool(hook.get("ok") and hook.get("seen")) or now - int(state.get("nudged") or 0) < HOOK_FRESH
+    return PULL_EVERY_HOOKED if hooked else PULL_EVERY
+
+
+def hook_body(url, secret):
+    """The GitHub API body that makes (or fixes) our hook."""
+    return {"name": "web", "active": True, "events": ["push"],
+            "config": {"url": url, "content_type": "json", "secret": secret, "insecure_ssl": "0"}}
+
+
+def find_hook(hooks, url):
+    """Our hook among the repo's (GET /repos/R/hooks), by its URL; None if there isn't one."""
+    for h in hooks if isinstance(hooks, list) else []:
+        if isinstance(h, dict) and (h.get("config") or {}).get("url") == url:
+            return h
+    return None
