@@ -220,12 +220,30 @@ def survey(sb, cfg, user, home, check_ssh=True):
     return rows, self_name
 
 
+def t3_link_trouble(sb, home, me, names, now=None):
+    """Your T3 links from here that keep failing, and what the fixing agent made of them (lib/sblinkfix.py)."""
+    import sblinkfix
+    links = sb.read_json(os.path.join(home, ".sharedbox", "t3-links.json"), {}) or {}
+    return sblinkfix.own_view(links, me, names, sb.read_json(sblinkfix.STATUS, {}) or {}, now or time.time())
+
+
+def ago(ts, now=None):
+    d = max(0, (now or time.time()) - float(ts or 0))
+    for unit, n in (("d", 86400), ("h", 3600), ("m", 60)):
+        if d >= n:
+            return f"{int(d // n)}{unit} ago"
+    return "just now"
+
+
 def cmd_boxes(sb, cfg, user, home, as_json=False):
+    import sblinkfix
     rows, me = survey(sb, cfg, user, home)
     best = pick(rows, me)
+    links = t3_link_trouble(sb, home, me, [r["name"] for r in rows])
     if as_json:
         print(json.dumps({"here": me, "best": best, "boxes": [
-            {k: r[k] for k in ("name", "ip", "here", "ok", "why", "score")} | {"load": r["data"]} for r in rows]}))
+            {k: r[k] for k in ("name", "ip", "here", "ok", "why", "score")} | {"load": r["data"]} for r in rows],
+            "t3_links": links}))
         return
     if len(rows) == 1:
         print(f"only this machine ({me}). The owner lists more with: box friends boxes \"NAME=IP NAME=IP\"")
@@ -243,6 +261,8 @@ def cmd_boxes(sb, cfg, user, home, as_json=False):
               f"{cq}room {r['score']}" + ("" if r["ok"] else f"  ({r['why']})"))
     print(f"best place for heavy work now: {best}" + (" (here)" if best == me else
                                                       "  ->  box run --anywhere -- CMD"))
+    for peer, v in links.items():
+        print(sblinkfix.line(peer, v, ago) + (f" Last error: {v['why']}" if v.get("why") else ""))
 
 
 # ---------- sync + run ----------

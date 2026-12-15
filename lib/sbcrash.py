@@ -33,7 +33,7 @@ import traceback
 DROP = "/var/lib/sharedbox/crashes"           # 1733: one JSON file per crash, written by whoever crashed
 INCIDENTS = "/var/lib/sharedbox/incidents"    # root's: <key>/incident.md, group-readable by the owner
 STATE_REL = ".sharedbox/crash-state.json"     # the owner's: dispatched keys, running thread, settings
-RULES_FILES = ("RULES.md", "dedupe_key.py")   # share/crash-review: the rules every crash watcher follows
+RULES_FILES = ("RULES.md", "dedupe_key.py", "T3-LINKS.md")  # share/crash-review: the rules (T3-LINKS.md: links)
 RULES_REL = ".local/share/treehouse/crash-review"  # each account's copy (and the laptop's, by skills-follow.py)
 HOME_INCIDENTS_REL = ".local/state/treehouse/incidents"  # the owner's copies, where the agent writes report.md
 REPO = "mh-anwar/treehouse"
@@ -295,7 +295,8 @@ def plan(incidents, state, now):
     """The one incident to hand to the crash thread now, or None. incidents: {key: frontmatter with
     last_seen_ts}; state: the owner's crash-state.json. FIXES_PER_DAY a day, the same key at most once per
     SAME_KEY_EVERY, and only incidents seen again since their last run (a fixed bug that stays away stays done).
-    One per tick; the thread runs them one after another."""
+    A T3 link incident (mode "link", lib/sblinkfix.py) is sent once: its key changes with the error, and its runs
+    are dropped when it recovers. One per tick; the thread runs them one after another."""
     if state.get("off"):
         return None
     runs = state.get("runs") or []
@@ -307,7 +308,7 @@ def plan(incidents, state, now):
     best = None
     for key, fm in sorted(incidents.items()):
         seen = fm.get("last_seen_ts") or 0
-        if key in last and (now - last[key] < SAME_KEY_EVERY or seen <= last[key]):
+        if key in last and (fm.get("mode") == "link" or now - last[key] < SAME_KEY_EVERY or seen <= last[key]):
             continue
         if best is None or seen > best[1]:
             best = (key, seen)

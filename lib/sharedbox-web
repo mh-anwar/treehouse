@@ -1569,6 +1569,7 @@ def allowed_emails():
 EVENT_TEXT = {
     # kind -> sentence; {user} is the actor (bold), other {fields} come from the event
     "user_created": "{user} joined this machine",
+    "t3_relink": "{user} tried {account}'s T3 links again: {result}",
     "user_removed": "{user}'s account was removed",
     "user_suspended": "{user} was suspended",
     "user_resumed": "{user} was resumed",
@@ -1967,9 +1968,9 @@ def machine_rows(allowed=None):
     return out
 
 
-def machines_tab(owner, allowed, where, base):
+def machines_tab(owner, allowed, where, base, links=None):
     try:
-        return (machines_section(owner, allowed, display_names(where))
+        return (machines_section(owner, allowed, display_names(where), links)
                 + f"<p class='sub'>Which Claude, ChatGPT and Google Gemini accounts are signed in on each machine: "
                   f"<a href='{base}/me?tab=account#account'>Account</a>.</p>")
     except Exception as ex:  # noqa: BLE001 - a bad peer answer must never take the page down
@@ -2007,9 +2008,30 @@ OFFLINE_WHY = {"not reachable": "It doesn't answer. It may be turned off, asleep
                "gave an answer this machine doesn't understand": "It answered in a way this machine doesn't understand."}
 
 
-def machines_section(owner=False, allowed=None, names=None):
+def link_lines(name, here, owner, links):
+    """A machine card's T3 link trouble (lib/sblinkfix.py). A friend: their own link with that machine (links:
+    `box _portal status`'s t3_links). The owner: every account's, as this machine's tick published them."""
+    import sblinkfix
+    if not owner:
+        v = (links or {}).get(name)
+        return [sblinkfix.line(name, v, ago_text)] if isinstance(v, dict) and not here else []
+    out = []
+    for v in (sb.read_json(sblinkfix.STATUS, {}) or {}).values():
+        ms = v.get("machines") if isinstance(v, dict) else None
+        if here or not isinstance(ms, list) or name not in ms:
+            continue
+        n = int(v.get("accounts") or 0)
+        head = (f"T3 links from {here_name()} to {name} keep failing for {n} account{'s' if n != 1 else ''}.")
+        tail = (f" An agent looked at it: {v['result']}" if v.get("result") else
+                " An agent is looking at it." if v.get("sent") else " It's been reported; an agent will look at it.")
+        out.append(head + tail)
+    return out[:4]
+
+
+def machines_section(owner=False, allowed=None, names=None, links=None):
     """The Machines tab: one card per machine this viewer has an account on, with live CPU, memory (in use, not
-    cache), disk, load and who is active. The owner also sees the treehouse version and links to each machine."""
+    cache), disk, load and who is active. The owner also sees the treehouse version and links to each machine.
+    T3 links with a machine that keep failing show on its card (link_lines)."""
     e = html.escape
     names = names or {}
     rows = machine_rows(allowed)
@@ -2074,8 +2096,14 @@ def machines_section(owner=False, allowed=None, names=None):
             extra += t3_versions_line(d, names)
         body = (f'<div class="ms">{cpu}{mem}{disk}{load}</div>'
                 f'<div class="mw"><span class="sub">Using it now:</span> {who}</div>') if st["state"] == "online" else ""
+        try:
+            lk = link_lines(name, here, owner, links)
+        except Exception as ex:  # noqa: BLE001 - never in the way of the card
+            print(f"machines links: {ex!r}", file=sys.stderr, flush=True)
+            lk = []
+        lk = "".join(f"<div class='mf sub'><span class='dot warn'></span>{e(x)}</div>" for x in lk)
         cards.append(f'<div class="mach card"><div class="mh"><h3>{e(name)}</h3><div class="mst">{state}</div></div>'
-                     f'{off_note}{body}{extra}</div>')
+                     f'{off_note}{body}{extra}{lk}</div>')
     n = len(rows)
     intro = ("The computers your account is on. Your agents run on the machine you open T3 on; each has its own "
              "memory and disk, and your files stay on that machine." if not owner else
@@ -3655,7 +3683,8 @@ def portal_page(ip, who, name, rec, result=None, welcome=False, rng="24h", tab="
             # what's using memory right now, with Stop buttons (lib/sbrunning.py): right under the servers it includes
             parts.append(running_section(name, rec, st, btn, slot))
         elif tab == "machines":
-            parts.append(machines_tab(False, {str(b) for b in (st.get("boxes") or {})}, where, base))
+            parts.append(machines_tab(False, {str(b) for b in (st.get("boxes") or {})}, where, base,
+                                      st.get("t3_links") if isinstance(st.get("t3_links"), dict) else {}))
         else:
             parts += account_tab(who, name, rec, st, logins, tg, team, where, tok, base, btn, slot, rng,
                                  ai, ai_ok, on_tailnet, gate, more_open=card == "more" and bool(result),

@@ -1843,7 +1843,7 @@ REQUEST_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,120}")
 FRIENDS_ACTIONS = ("friends-list", "friends-remove", "friends-suspend", "friends-resume", "friends-email",
                    "friends-access", "friends-requests", "friends-request", "friends-issues",
                    "friends-update", "tune-service", "hackathon", "reboot-hold", "friends-boxes", "telegram-setup",
-                   "friends-invites", "friends-invite-cancel")
+                   "friends-invites", "friends-invite-cancel", "friends-relink")
 
 
 def friend_record(cfg, name):
@@ -2125,6 +2125,8 @@ def friends_action(cfg, by, req):
             return reboot_hold_set(cfg, req, by)
         if act == "friends-boxes":
             return boxes_set(str(req.get("boxes") or "")[:2000], by)
+        if act == "friends-relink":
+            return t3_relink(cfg, name, str(req.get("box") or "")[:64], by)
         if act == "tune-service":
             return tune_service(str(req.get("op") or ""), str(req.get("unit") or "")[:80], by=by)
         if act == "telegram-setup":  # `box telegram setup|off`: the Settings tab's Telegram bot
@@ -3126,6 +3128,40 @@ def fed_state():
 def fed_log(st, text):
     st["log"] = (st.get("log") or [])[-49:] + [f"{time.strftime('%Y-%m-%d %H:%M')} {text}"]
     print(text)
+
+
+def t3_relink(cfg, name, box, by):
+    """`box friends relink NAME [MACHINE]`: link this friend's T3 with their T3 on their other machines (or one) now,
+    as they would in their own link pass, skipping its wait after failures. Only the T3 step runs (no sign-ins,
+    skills or git identity), so it changes nothing in the account but its T3 link state. The fixing agent uses it
+    to check a fix (lib/sblinkfix.py)."""
+    _, rec = friend_record(cfg, name)
+    if rec.get("status", "active") != "active":
+        raise FriendError(f"{name} is suspended; their T3 links wait until they're back")
+    boxes, me, now = sb.boxes(cfg), fed_me(cfg), time.time()
+    if len(boxes) < 2 or me not in boxes:
+        raise FriendError("this machine isn't linked with other machines")
+    pw = pwd.getpwnam(name)
+    st = fed_state()
+    docs = {p: d for p, d in st["docs"].items() if p in boxes}
+    peers = {p: boxes[p] for p in sbfed.present_on(docs, name, pw.pw_uid, now) if p in boxes}
+    if box:
+        if box not in peers:
+            raise FriendError(f"{name} has no account on {box} that this machine knows of" if box in boxes else
+                              f"{sb.printable(box)} isn't one of the machines (see: box friends boxes)")
+        peers = {box: peers[box]}
+    if not peers:
+        raise FriendError(f"{name} has no account on the other machines yet")
+    home = rec.get("home_box") or me
+    r = user_json(pw, ["link"], {"peers": peers, "self": me, "home": home == me, "force": True, "only_t3": True},
+                  timeout=600)
+    links = sb.read_json(os.path.join(pw.pw_dir, ".sharedbox", "t3-links.json"), {}) or {}
+    res = {p: ("linked" if isinstance(links.get(p), dict) and not links[p].get("fails") else
+               "failed: " + sb.printable(str((links.get(p) or {}).get("why") or r.get("error") or "no answer"))[:200])
+           for p in peers}
+    sb.log_event("t3_relink", by, account=name, result=", ".join(f"{p} {v.split(':')[0]}" for p, v in res.items()))
+    return {"ok": True, "links": res, "notes": r.get("notes") or [],
+            "message": f"T3 links for {name} on {me}: " + "; ".join(f"{p} {v}" for p, v in res.items()) + "."}
 
 
 def user_json(pw, args, payload=None, timeout=120):

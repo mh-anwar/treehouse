@@ -383,6 +383,11 @@ def cmd_tick(cfg, a):
     users = sb.friend_users()
     if not a.dry_run:
         try:
+            link_pass(cfg, users)
+        except Exception as e:  # noqa: BLE001 - the rest of the tick must still run
+            print(f"T3 links: {e!r}", file=sys.stderr)
+    if not a.dry_run:
+        try:
             t3_pass(cfg, users)
         except Exception as e:  # noqa: BLE001 - the rest of the tick must still run
             print(f"t3: {e!r}", file=sys.stderr)
@@ -878,6 +883,86 @@ def crash_pass(cfg):
                                name_of):
         print(f"crash recorded: {key}")
     sbcrash.prune(sbcrash.INCIDENTS)
+
+
+def read_owned_json(path, uid, limit=1 << 20):
+    """A JSON file in an account's home, read as root: a regular file that account owns, never through a link."""
+    import sbcrash
+    text, owner = sbcrash.read_drop(path, limit)
+    if text is None or owner != uid:
+        return None
+    try:
+        return json.loads(text)
+    except ValueError:
+        return None
+
+
+def link_pass(cfg, users, now=None):
+    """T3 links that keep failing (lib/sblinkfix.py): each account's ~/.sharedbox/t3-links.json -> one incident per
+    pair of machines and kind of error, for the owner's crash-fixing agent; incidents whose links all work again
+    are removed. Then the agent's word on them (the owner's copy) is published for the dashboards."""
+    import socket
+
+    import sbcrash
+    import sbfed
+    import sblinkfix
+    now = now or time.time()
+    boxes = sb.boxes(cfg)
+    me = sbfed.self_name(boxes, sb.tailscale_ip4(), socket.gethostname()) if len(boxes) > 1 else ""
+    t3 = (sb.read_json(sb.T3_STATE, {}) or {}).get("accounts") or {}
+    accounts = {}
+    for name, rec in (users if me else {}).items():
+        if rec.get("status", "active") != "active":
+            continue
+        links = read_owned_json(os.path.join(rec["home"], ".sharedbox", "t3-links.json"), rec["uid"])
+        if isinstance(links, dict):
+            accounts[name] = {"links": links, "t3": t3.get(name) if isinstance(t3.get(name), dict) else {}}
+    incs = sblinkfix.gather(accounts, me, list(boxes), now) if me else {}
+    own = sb.owner_account(cfg)
+    gid = own.pw_gid if own and os.geteuid() == 0 else None  # the owner's group reads them (crash_pass sets it up)
+    version = str((sb.read_json(os.path.join(sb.STATE_DIR, "update.json"), {}) or {}).get("commit_full") or "")
+    os.makedirs(sbcrash.INCIDENTS, mode=0o750, exist_ok=True)
+    for k, inc in incs.items():
+        text = sblinkfix.incident_text(k, inc, sbcrash.host_name(), version, sbcrash.REPO, sbcrash.render)
+        d = os.path.join(sbcrash.INCIDENTS, k)
+        p = os.path.join(d, "incident.md")
+        try:
+            with open(p) as f:
+                if f.read() == text:
+                    continue  # unchanged: its time stays the time the link last failed
+        except OSError:
+            pass
+        os.makedirs(d, mode=0o750, exist_ok=True)
+        tmp = os.path.join(d, ".incident.md.tmp")
+        with open(tmp, "w") as f:
+            f.write(text)
+        os.chmod(tmp, 0o640)
+        if gid is not None:
+            os.chown(d, 0, gid)
+            os.chown(tmp, 0, gid)
+        os.replace(tmp, p)
+        print(f"T3 link incident {k}: {len(inc['accounts'])} account(s), {inc['machines'][0]} and "
+              f"{inc['machines'][1]}: {inc['error']}")
+    try:
+        names = os.listdir(sbcrash.INCIDENTS)
+    except OSError:
+        names = []
+    for n in names:  # links that work again: their incident goes (the fixing machine drops its copy too)
+        if n in incs or not re.fullmatch(r"[0-9a-f]{16}", n):
+            continue
+        try:
+            with open(os.path.join(sbcrash.INCIDENTS, n, "incident.md")) as f:
+                fm, _ = sbcrash.parse(f.read(200000))
+        except OSError:
+            continue
+        if fm.get("mode") == sblinkfix.MODE:
+            import shutil
+            shutil.rmtree(os.path.join(sbcrash.INCIDENTS, n), ignore_errors=True)
+            print(f"T3 link incident {n}: the links work again")
+    agent = read_owned_json(os.path.join(own.pw_dir, sblinkfix.AGENT_REL), own.pw_uid) if own else None
+    new = sblinkfix.status(incs, agent)
+    if new != (sb.read_json(sblinkfix.STATUS, None)):
+        sb.write_json(sblinkfix.STATUS, new, mode=0o644)
 
 
 def main():
