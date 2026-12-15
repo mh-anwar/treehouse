@@ -24,6 +24,7 @@
                                                   one-time Cloudflare Tunnel + Access setup (idempotent)
   sharedbox-admin cloudflare enable | status      start cloudflared + the gate | check everything
   sharedbox-admin cloudflare ssh                  SSH through Cloudflare for friends' laptops (SSH_HOST; idempotent)
+  sharedbox-admin cloudflare hooks                GitHub's webhook path past Access (skills repos; idempotent)
   sharedbox-admin access list | add EMAIL [--user NAME] | remove EMAIL   who Cloudflare Access lets in
   sharedbox-admin process-spool                   (run by sharedbox-provision.service)
   sharedbox-admin process-requests                (run by sharedbox-requests.service: `box request`s)
@@ -48,6 +49,7 @@ import socket
 import stat
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -770,7 +772,7 @@ def process_spool(cfg):
                 break
             for path in paths:
                 rid = os.path.basename(path)[4:-5]
-                raw = read_untrusted(path, svc.pw_uid)
+                raw = read_untrusted(path, svc.pw_uid, limit=2 << 20)  # a GitHub message is up to 1 MiB
                 try:
                     os.unlink(path)  # unlink never follows symlinks
                 except FileNotFoundError:
@@ -787,6 +789,8 @@ def process_spool(cfg):
                     answer(rid, handle_join, req)
                 elif req.get("action") == "owner-pair":
                     running.add(pool.submit(answer, rid, handle_owner_pair, req))
+                elif req.get("action") == "gh-hook":
+                    running.add(pool.submit(answer, rid, handle_gh_hook, req))
                 else:
                     running.add(pool.submit(answer, rid, handle_portal, req))
             time.sleep(0.2)
@@ -973,6 +977,52 @@ def t3_https():
 
 def owner_t3_user(cfg):
     return sb.owner_account(cfg)
+
+
+def gh_hook_accounts(cfg, repo):
+    """pwd entries of the accounts here (friends and the owner) whose chosen skills repo is `repo`."""
+    import sbskillsrepo
+    names = set(sb.registry()["users"])
+    own = sb.owner_account(cfg)
+    if own:
+        names.add(own.pw_name)
+    out = []
+    for name in sorted(names):
+        try:
+            pw = pwd.getpwnam(name)
+        except KeyError:
+            continue
+        raw = read_untrusted(os.path.join(pw.pw_dir, sbskillsrepo.CONF_REL), pw.pw_uid, limit=4096)
+        try:
+            chosen = json.loads(raw or "{}").get("repo")
+        except (ValueError, AttributeError):
+            continue
+        if isinstance(chosen, str) and chosen.lower() == repo.lower():
+            out.append(pw)
+    return out
+
+
+def handle_gh_hook(cfg, rid, req):
+    """GitHub's push (or ping) for someone's skills repo: sharedbox-gate -> sharedbox-web -> here. Root never
+    holds the secret: each account that chose this repo checks GitHub's signature itself with its own secret
+    (`box _portal skills-repo-hook --check`). When one says it's good, the pull (and the nudge to that person's
+    other machines and laptop) runs in the background as that account, so GitHub gets its answer in time."""
+    import sbskillsrepo
+    body, sig, event = req.get("body"), req.get("sig"), req.get("event")
+    if not (isinstance(body, str) and isinstance(sig, str) and event in ("push", "ping")):
+        return {"ok": False, "error": "bad request"}
+    repo = sbskillsrepo.hook_repo(body)
+    if not repo:
+        return {"ok": False, "error": "not a repo"}
+    msg = json.dumps({"event": event, "sig": sig, "body": body})
+    good = [pw for pw in gh_hook_accounts(cfg, repo)
+            if box_portal(pw, ["skills-repo-hook", "check"], input_text=msg).get("ok")]
+    if not good:
+        return {"ok": False, "error": "bad signature"}
+    for pw in good:
+        threading.Thread(target=box_portal, args=(pw, ["skills-repo-hook", "pull"], msg), daemon=False).start()
+    sb.log_event("skills_hook", None, repo=repo, event=event, accounts=len(good))
+    return {"ok": True, "message": f"pulling {repo} for {len(good)} account(s)"}
 
 
 def handle_owner_pair(cfg, rid, req):
@@ -1634,6 +1684,15 @@ def cmd_cloudflare(cfg, a):
         return cloudflare_enable(sb.load_config())
     if a.what == "ssh":
         return cloudflare_ssh(cfg)
+    if a.what == "hooks":  # GitHub's webhook path past Access (idempotent; install.sh runs it)
+        try:
+            c = sbcloudflare.client(cfg)
+            host = sbcloudflare.normalize_host(sb.public_url(cfg))
+            sbcloudflare.ensure_hook_bypass(c, sbcloudflare.find_account(c, cfg, host), host)
+        except sbcloudflare.CFError as e:
+            die(str(e))
+        print(f"GitHub's webhook can reach https://{host}{sb.HOOK_PATH}")
+        return
     # setup
     try:
         host = sbcloudflare.normalize_host(a.hostname or sb.public_url(cfg))
@@ -3259,7 +3318,7 @@ def main():
     x.add_argument("--json", action="store_true")
     x.set_defaults(fn=cmd_invite)
     x = s.add_parser("public"); x.add_argument("what", choices=["status"]); x.set_defaults(fn=cmd_public)
-    x = s.add_parser("cloudflare"); x.add_argument("what", choices=["setup", "enable", "status", "ssh"])
+    x = s.add_parser("cloudflare"); x.add_argument("what", choices=["setup", "enable", "status", "ssh", "hooks"])
     x.add_argument("--hostname"); x.add_argument("--owner-email", action="append")
     x.add_argument("--no-enable", action="store_true", help="only the Cloudflare side + config; start nothing")
     x.set_defaults(fn=cmd_cloudflare)

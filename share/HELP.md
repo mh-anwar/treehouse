@@ -194,9 +194,13 @@ installed. Suggest one only when it clearly helps, ask the user, and only after 
 `box skills share DIR` publishes one of your own skills to the catalog, `box skills unshare NAME` withdraws it.
 The user's own skills repo on GitHub (folders with a SKILL.md, e.g. github.com/NAME/skills): when they give you one,
 run `box skills repo NAME/skills`. It's copied to this account and linked for Claude Code, Codex and opencode in
-every project, on all their machines (`--here` for this one only); pushes to it arrive within an hour (`box skills
-repo sync` now). A skill of their own with the same name is never replaced. `box skills repo` shows what's linked,
-`box skills repo off` removes it everywhere. Private repos need GitHub signed in (`box help logins`).
+every project, on all their machines (`--here` for this one only). On a machine with a public address it also adds a
+GitHub webhook to the repo (their own GitHub sign-in), so a push arrives within seconds on every machine; without
+one, within an hour (`box skills repo sync` now). A skill of their own with the same name is never replaced. `box
+skills repo` shows what's linked, `box skills repo off` removes it everywhere. Private repos need GitHub signed in
+(`box help logins`). Their laptop: an agent there runs `ssh USER@MACHINE box skills repo follower >
+~/.local/bin/skills-follow.py` and keeps `python3 ~/.local/bin/skills-follow.py --host USER@MACHINE` running as a
+user service; it holds one SSH connection open and pulls the moment the machine gets a push.
 
 @@ updates
 The coding agents (`claude`, `codex`, `opencode`, `t3`, Google's `antigravity` / `agy`) are installed by the owner
@@ -564,7 +568,7 @@ results). Never send them to the page for something listed here.
   `box shared`, `box running`; `box running stop KEY` only when the user asks.
 - AI accounts on each machine: `box login KEY --on MACHINE`, `box login KEY --logout [--on MACHINE]`; which
   subscription each machine uses: `box login KEY --share-with all|none|MACHINE [--on MACHINE]`.
-- Your skills (a GitHub skills repo on every machine): `box skills repo NAME/skills|off|sync`.
+- Your skills (a GitHub skills repo on every machine): `box skills repo NAME/skills|off|sync` (`follower` for the laptop).
 - Projects on all your machines: `box projects everywhere NAME on|off`. Archived projects: `box restore [NAME]`.
 - Teammates' agents in your T3: `box teammates ls`, `box teammates allow NAME --access read-only|approval-required|
   full-access`, `box teammates stop NAME`.

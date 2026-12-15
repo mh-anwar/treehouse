@@ -1223,6 +1223,7 @@ def tailscale_whois(ip):
 # ---------- public front door (sharedbox-gate) ----------
 
 TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{43}")  # secrets.token_urlsafe(32)
+HOOK_PATH = "/_hook/github"  # GitHub's push messages (skills repos): the gate's one path without an Access token
 LEGACY_SESSION_COOKIE = "__Host-sbgate"  # stripped at the proxy boundary; never authenticates requests
 
 

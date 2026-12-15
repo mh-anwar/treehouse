@@ -151,7 +151,8 @@ command -v setfacl >/dev/null || warn "setfacl not found (package acl): files fr
 # ---------- files ----------
 say "files"
 do_ install -d -m 755 "$LIB" "$SHARE" "$ETC"
-for f in sbcommon.py sbclean.py sbweekly.py sbmail.py sbaudit.py sbdistro.py sbqr.py sbaccess.py sbcloudflare.py sbshared.py sbconnect.py sbteam.py sbmulti.py sbfed.py sbrunning.py sbmsg.py sbwhere.py sbtelegram.py sbprojects.py sbme.py sbtelemetry.py sbreport.py sbhackathon.py sbdbidle.py sbcheckq.py sbvulns.py; do do_ install -m 644 "$SRC/lib/$f" "$LIB/$f"; done
+# every module in lib/ (a list here once missed a new one, and `box` failed on import)
+for f in "$SRC"/lib/sb*.py; do do_ install -m 644 "$f" "$LIB/$(basename "$f")"; done
 for f in box sharedbox-admin sharedbox-janitor sharedbox-web sharedbox-tools sharedbox-health sharedbox-update \
          sharedbox-gate sharedbox-tune sharedbox-backup sharedbox-checkq sharedbox-netguard; do
     do_ install -m 755 "$SRC/lib/$f" "$LIB/$f"
@@ -162,6 +163,7 @@ do_ install -m 755 "$SRC/lib/sharedbox-cmd-guard" "$LIB/sharedbox-cmd-guard"  # 
 do_ install -m 644 "$SRC/share/AGENTS.md" "$SHARE/AGENTS.md"
 do_ install -m 644 "$SRC/share/HELP.md" "$SHARE/HELP.md"
 do_ install -m 755 "$SRC/share/cloudflare-setup.sh" "$SHARE/cloudflare-setup.sh"
+do_ install -m 644 "$SRC/share/skills-follow.py" "$SHARE/skills-follow.py"
 do_ rm -rf "$SHARE/skel"
 do_ cp -r "$SRC/share/skel" "$SHARE/skel"
 do_ chmod -R u=rwX,go=rX "$SHARE/skel"
@@ -478,6 +480,8 @@ fi
 if [[ -n $PUBLIC_URL && $PUBLIC_MODE == cloudflare && -e $CF_ENV ]] && command -v cloudflared >/dev/null; then
     do_ systemctl enable sharedbox-cloudflared.service
     do_ systemctl restart sharedbox-cloudflared.service
+    # GitHub's webhook for skills repos past Access (one path; idempotent); without it they pull hourly
+    do_ timeout 60 "$LIB/sharedbox-admin" cloudflare hooks || warn "GitHub's webhook path isn't open yet; skills repos pull hourly"
 elif [[ $PUBLIC_MODE != cloudflare || -z $PUBLIC_URL ]]; then
     if systemctl is-enabled -q sharedbox-cloudflared.service 2>/dev/null; then
         do_ systemctl disable --now sharedbox-cloudflared.service
