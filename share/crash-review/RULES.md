@@ -89,6 +89,27 @@ it). Never re-implement it.
    own agent rules (CLAUDE.md / AGENTS.md) first: a public repo may forbid
    real machine names, IPs, account or people's names in code, commits and
    PRs (treehouse does), so describe the crash in general terms there.
+6. **Sign the fix as a self-heal**, so people can tell at a glance that the
+   software fixed itself and can find every such fix later:
+   - Commit title and PR title: `self-heal(<area>): <what now works>`, e.g.
+     `self-heal(reboot): the nightly restart no longer waits on an idle
+     update helper`. One commit, or squash before opening the PR: with one
+     commit, a squash merge takes its title as the merge title.
+   - Commit message body ends with these trailers, which every merge keeps:
+
+         Self-healed: <dedupe_key>
+         Healed-by: <agent and model>
+
+   - PR description opens with this block, then the repo's usual sections:
+
+         > **Self-heal.** One of our machines caught this crash and an agent
+         > fixed it before anyone asked.
+         >
+         > Crash `<dedupe_key>` · <service> · seen <count> times, last <date>
+         > · cause: <one line> · fixed by <agent and model>
+
+   - Add the `self-heal` label if the repo has one (`gh label list`); don't
+     create labels yourself.
 
 Always: stop processes only by a PID you saved, never by program name
 (`killall python3` / `pkill node` takes down every daemon - it caused the
