@@ -404,12 +404,18 @@ def read_token(path):
     return tok if re.fullmatch(r"\d{5,15}:[A-Za-z0-9_-]{30,64}", tok) else None
 
 
-def run(bot, api, info_path, poll=10, log=print):
+BOOT_NET_WAIT = 120   # s: how long startup keeps retrying while the network (DNS) is still coming up
+
+
+def run(bot, api, info_path, poll=10, log=print, sleep=time.sleep, clock=time.monotonic):
     """Forever: long-poll for updates (handle each), push new messages between polls."""
     offset = None
-    # At boot DNS/network may take a few seconds to come up; retry briefly instead of exiting into RestartSec=30.
+    # Right after a reboot, name lookups can fail for well over 10 s even though network-online.target is
+    # reached. A network error (OSError: DNS, refused, unreachable) is retried with backoff for BOOT_NET_WAIT;
+    # anything else (a bad token: RuntimeError) and a timeout (already waited) fail at once.
     me = None
-    for attempt in range(4):
+    start, wait = clock(), 2
+    while True:
         try:
             me = api("getMe", {})
             _save(info_path, {"username": me.get("username"), "ok": True, "checked": int(time.time())}, 0o644)
@@ -421,8 +427,11 @@ def run(bot, api, info_path, poll=10, log=print):
                 {"command": "help", "description": "What I can do"}]})
             break
         except Exception as e:  # noqa: BLE001
-            if attempt < 3 and isinstance(e, OSError) and not isinstance(e, TimeoutError):
-                time.sleep(2)
+            if (isinstance(e, OSError) and not isinstance(e, TimeoutError)
+                    and clock() - start + wait <= BOOT_NET_WAIT):
+                log(f"telegram: network not ready yet ({e}), trying again in {wait} s")
+                sleep(wait)
+                wait = min(wait * 2, 15)
                 continue
             _save(info_path, {"ok": False, "error": str(e)[:200], "checked": int(time.time())}, 0o644)
             raise
