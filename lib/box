@@ -5104,7 +5104,9 @@ def portal_login_start(key, console=False):
     label, cmd, paste = PORTAL_LOGINS[key]
     if not shutil.which(cmd[0]):
         return {"ok": False, "error": f"{label} isn't installed on this machine. Ask the owner."}
-    if portal_logged_in(key, fresh=True):  # never let a cached "signed in" block signing in again
+    # never let a cached "signed in" block signing in again. Claude counts as signed in only with the one-year
+    # token: an ordinary `claude auth login` (~/.claude/.credentials.json) is never copied to the other machines.
+    if (account_read(key) if key == "claude" and not console else portal_logged_in(key, fresh=True)):
         if key == "gh":
             gh_finish()
         mark_setup_done(key)
@@ -5188,15 +5190,23 @@ def claude_token_from_screen(key="claude"):
     m = CLAUDE_TOKEN_RE.search(login_screen(key))
     if m and save_claude_token(m.group(0)):
         fed_nudge()
+    return bool(m)
+
+
+def login_finished(key, screen):
+    """Has this sign-in finished? Claude: only once setup-token printed its token, or (an Anthropic Console login,
+    which prints none) once the login itself exited. Checking ~/.claude/.credentials.json alone would end a new
+    sign-in on a machine signed in the ordinary way before its token appears, and lose it: the code is single-use."""
+    if key == "claude" and tmux("has-session", "-t", key).returncode == 0:
+        return claude_token_from_screen() or ("[login exited" in screen and portal_logged_in(key))
+    return portal_logged_in(key)
 
 
 def portal_login_wait(key, seconds):
     label = PORTAL_LOGINS[key][0]
     deadline = time.time() + seconds
     while time.time() < deadline:
-        if key == "claude":
-            claude_token_from_screen()
-        if portal_logged_in(key):
+        if login_finished(key, login_screen(key)):
             if key == "gh":
                 gh_finish()
             if key == "t3connect":
@@ -5210,10 +5220,10 @@ def portal_login_wait(key, seconds):
         if "[login exited" in login_screen(key):
             break
         time.sleep(1)
-    if portal_logged_in(key):
+    screen = login_screen(key)
+    if login_finished(key, screen):
         mark_setup_done(key)
         return {"ok": True, "done": True}
-    screen = login_screen(key)
     if "[login exited" in screen:  # it's over (failed or cancelled): clean it up; a pending one keeps waiting
         tmux("kill-session", "-t", key)
     return {"ok": False, "error": f"{label} login hasn't finished: " + tail(screen)}
