@@ -1,0 +1,16 @@
+[Unit]
+Description=sharedbox Wi-Fi standby check: Wi-Fi back on when the cable stops working (does nothing unless on standby)
+# no After=network.target: at boot it must run before anything waits for the network (it lifts a standby saved
+# from before the restart)
+DefaultDependencies=no
+After=local-fs.target systemd-rfkill.service
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/sharedbox/sharedbox-wifi-guard check
+SyslogIdentifier=sharedbox-netguard
+LogLevelMax=warning
+# lifting the standby waits up to 20 s for the Wi-Fi to reconnect, then restarts its supplicant
+TimeoutStartSec=2min

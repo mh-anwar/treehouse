@@ -154,7 +154,7 @@ do_ install -d -m 755 "$LIB" "$SHARE" "$ETC"
 # every module in lib/ (a list here once missed a new one, and `box` failed on import)
 for f in "$SRC"/lib/sb*.py; do do_ install -m 644 "$f" "$LIB/$(basename "$f")"; done
 for f in box sharedbox-admin sharedbox-janitor sharedbox-web sharedbox-tools sharedbox-health sharedbox-update \
-         sharedbox-gate sharedbox-tune sharedbox-backup sharedbox-checkq sharedbox-netguard; do
+         sharedbox-gate sharedbox-tune sharedbox-backup sharedbox-checkq sharedbox-netguard sharedbox-wifi-guard; do
     do_ install -m 755 "$SRC/lib/$f" "$LIB/$f"
 done
 # shell helpers (bin/: not Python, so they stay out of lib/'s lint and compile checks)
@@ -442,6 +442,10 @@ if [[ $(conf_get NET_GUARD) =~ ^(0|no|off|false)$ ]]; then
 else
     do_ systemctl enable --now sharedbox-netguard.timer
 fi
+# Wi-Fi standby's own check (sharedbox-wifi-guard, every 15 s and 5 s after boot): brings the Wi-Fi back the moment
+# the cable stops working, net-guard stops renewing the standby, or after a restart. Always on, also with NET_GUARD=0:
+# it does nothing (no pings) unless the Wi-Fi is on standby, and it is what makes a standby safe to leave behind.
+do_ systemctl enable --now sharedbox-wifi-guard.timer
 # Then the Wi-Fi moves from netplan's MAC-named config to the any-dongle one. On a Wi-Fi-only box this is the one step
 # that briefly drops the link, so it runs as its own unit (an install over SSH losing its session can't stop it
 # halfway) and puts netplan's config back by itself if the Wi-Fi isn't working again within 90 s.

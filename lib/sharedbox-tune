@@ -415,6 +415,17 @@ def check_netguard(status=None, now=None):
                            "any dongle (/etc/systemd/network/80-sharedbox-wifi.network)", why, "treehouse"))
     elif s["wifi"] == "treehouse":
         out.append(finding("Wi-Fi works with any USB dongle", True, "any dongle", "any dongle", "", "treehouse"))
+    label = s.get("standby_label")
+    if label:
+        ended = s.get("standby_ended") or {}
+        why = ("while a cable works the Wi-Fi radio is switched off (less power, less radio noise); it comes back "
+               "on by itself within about 15-30 s when the cable stops working, Tailscale goes offline, or the "
+               "machine restarts")
+        if ended.get("ts") and now - ended["ts"] < NETGUARD_RECENT_S and ended.get("by") != "hand":
+            why += f". Last time it came back: {time.strftime('%Y-%m-%d %H:%M', time.localtime(ended['ts']))}, " \
+                   f"{ended.get('why')}"
+        out.append(finding("Wi-Fi standby while the cable works", True, label,
+                           "on standby with a working cable, in use without one", why, "treehouse"))
     metrics = {k: [ln["metric"] for ln in s["links"].values() if ln["kind"] == k and ln["metric"] is not None]
                for k in ("wired", "wifi")}
     if metrics["wired"] and metrics["wifi"]:
@@ -450,6 +461,8 @@ def network_lines(s):
     w = {"treehouse": "any USB dongle", "": "not configured"}.get(s["wifi"]) \
         or "pinned to " + ", ".join(s["pinned"]) + " (MAC-named; another dongle gets no Wi-Fi)"
     lines.append(f"  Wi-Fi config: {w}")
+    if s.get("standby_label"):
+        lines.append(f"  {s['standby_label']}")
     st = s.get("state") or {}
     g = "on" if s["timer"] else ("off (NET_GUARD=0)" if not s["on"] else "not running")
     la = st.get("last_action")
