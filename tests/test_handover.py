@@ -1477,7 +1477,7 @@ class AccountsDuringAHandOver(TwoMachines):
             with self.assertRaises(adm.FriendError) as e:
                 adm.friend_suspend(cfg, "dave")
             _, err = adm.create_user(cfg, "eve", "", email="eve@example.net")
-        self.assertIn("box machines main --abandon --force oakbox", str(e.exception))
+        self.assertIn("box machines main oakbox --abandon --force", str(e.exception))
         self.assertIn("has to be redone on oakbox", str(e.exception))
         self.assertNotIn("--force", err)   # only for locking someone out
 
@@ -1801,18 +1801,18 @@ class Abandon(TwoMachines):
                 a.fn(a)
         run(["machines", "main", "--abandon"])
         for argv, why in ((["machines", "main", "--abandon", "--force"], "usage"),
-                          (["machines", "main", "--abandon", "--force", "oakbox"], "redone on oakbox")):
+                          (["machines", "main", "oakbox", "--abandon", "--force"], "redone on oakbox")):
             with self.assertRaises(SystemExit) as e:   # forced: the name, and a yes to what it costs
                 run(argv)
             self.assertIn(why, str(e.exception.code))
-        run(["machines", "main", "--abandon", "--force", "oakbox", "--yes"])
+        run(["machines", "main", "oakbox", "--abandon", "--force", "--yes"])
         self.assertEqual([r for r in sent if r.get("op") != "list"],
                          [{"action": "machines", "op": "abandon"},
                           {"action": "machines", "op": "abandon", "force": True, "box": "oakbox"}])
 
     def test_box_says_what_stopping_to_ask_costs(self):
         box = load_box()
-        a = box.build_parser().parse_args(["machines", "main", "--abandon", "--force", "oakbox"])
+        a = box.build_parser().parse_args(["machines", "main", "oakbox", "--abandon", "--force"])
         with mock.patch.object(box.sb, "admin_users", lambda cfg: [box.ME.pw_name]), \
                 mock.patch.object(box, "admin_request", lambda req, wait: {"ok": True, "watched": ["oakbox"],
                                                                            "waiting": ""}), \

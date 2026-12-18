@@ -225,8 +225,8 @@ def account_changes_paused(lockout=False):
                    f"accounts can't change here. box machines shows where it stands; if {to} is gone for good, the "
                    "owner can give the hand-over up with box machines main --abandon.")
             if lockout and (hs.get("asked") or hs.get("accepted")):
-                msg += (f" To lock someone out now while {to} can't be reached: box machines main --abandon --force "
-                        f"{to}, then try again. If {to} took over after all, this machine steps down when {to} is "
+                msg += (f" To lock someone out now while {to} can't be reached: box machines main "
+                        f"{to} --abandon --force, then try again. If {to} took over after all, this machine steps down when {to} is "
                         f"back, and every account change made here meanwhile, this one too, has to be redone on {to}.")
             return msg
         return (f"The main machine is moving to {to} right now, so accounts can't change here. Try again in a few "

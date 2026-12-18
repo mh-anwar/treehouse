@@ -528,7 +528,7 @@ the request (it never gives up while NAME can't be reached). Until then, every a
 copy from before, and this machine follows it afterwards, so a change made here would be undone. To suspend someone
 right away, do it on NAME once it is the main machine. If NAME is gone for good, `box machines main --abandon` on
 this machine drops the hand-over and keeps this machine the main one; it needs NAME's own word that it didn't take
-over. Only when NAME can't be reached and was already asked does `box machines main --abandon --force NAME` give it
+over. Only when NAME can't be reached and was already asked does `box machines main NAME --abandon --force` give it
 up without that, after the owner's yes: if NAME did take over and comes back, this machine becomes a secondary then
 and every account change made here meanwhile has to be redone on NAME (box machines lists them). Until NAME answers,
 this machine starts no new hand-over; the same command again with NAME, with no hand-over waiting, stops asking it,

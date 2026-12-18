@@ -1854,7 +1854,7 @@ def machines_main(a):
         if a.force:  # only for a machine gone for good: name it and say yes to what it costs
             name = (a.key or "").lower()
             if not name:
-                sys.exit("usage: box machines main --abandon --force NAME (the machine the hand-over went to)")
+                sys.exit("usage: box machines main NAME --abandon --force (the machine the hand-over went to)")
             lost = (f"This machine stays the main one without {name}'s word that it didn't take over. If {name} did, "
                     f"and comes back, this machine steps down then, and every account change made here meanwhile "
                     f"has to be redone on {name}. No new hand-over starts until {name} answers.")
@@ -1866,7 +1866,7 @@ def machines_main(a):
             if not a.yes:
                 if a.json or not sys.stdin.isatty():
                     sys.exit(f"Nothing changed. {lost} Tell the person; with their yes, run: box machines main "
-                             f"--abandon --force {name} --yes")
+                             f"{name} --abandon --force --yes")
                 print(lost)
                 if input(f"Give up the hand-over to {name}? Type its name to confirm: ").strip().lower() != name:
                     sys.exit("Nothing changed.")
@@ -1880,7 +1880,7 @@ def machines_main(a):
         print(res.get("message"))
         return
     if not a.key:
-        sys.exit("usage: box machines main NAME  |  box machines main --abandon [--force NAME]")
+        sys.exit("usage: box machines main NAME  |  box machines main --abandon  |  box machines main NAME --abandon --force")
     name = a.key.lower()
     if not a.yes:
         if a.json or not sys.stdin.isatty():

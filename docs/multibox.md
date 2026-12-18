@@ -366,7 +366,7 @@ NAME` (`box machines main NAME` for the owner), run on the primary:
    proof NAME didn't take over: NAME's own main-check answer (failed, or no record while a secondary), or, when NAME
    can't be reached and was never asked, a roster from NAME newer than the hand-over's start showing a secondary
    without it (an older roster proves nothing). `--abandon --force` (NAME gone for good) skips that proof, never an
-   answer or roster saying NAME took over. It names the machine (`--abandon --force NAME`) and `box` asks for a yes
+   answer or roster saying NAME took over. It names the machine (`box machines main NAME --abandon --force`) and `box` asks for a yes
    that says what is lost; plain refusals don't suggest it. When NAME didn't answer, abandoning writes the hand-over
    (id, digest, invites) to `fed/handover-abandoned.json` (the last 5); either way it clears `to`/`hid` from the state,
    so the roster stops saying it was handed over. Every fed-sync, before publishing, asks NAME about each one
@@ -375,10 +375,10 @@ NAME` (`box machines main NAME` for the owner), run on the primary:
    `main_handover_abandoned_but_taken` with the accounts changed here since, and `box machines`. If NAME says it never
    took it, it is forgotten. If this machine can't step down any more (not the main one), the entry is kept. While
    any is unanswered, `handover_not_ready` refuses a new hand-over (it could make two main machines); with no
-   hand-over waiting, `--abandon --force NAME` again stops asking NAME, only while NAME can't be asked and its last
+   hand-over waiting, `main NAME --abandon --force` again stops asking NAME, only while NAME can't be asked and its last
    roster shows neither the main role nor that hand-over (if NAME answers, the next sync settles it); `box` asks for
    a yes saying that two main machines would not be fixed automatically. A suspend or removal refused after a long
-   wait (`PAUSE_LONG_S`, NAME already asked) names `--abandon --force NAME` and its cost. `public_invite` re-checks the
+   wait (`PAUSE_LONG_S`, NAME already asked) names `main NAME --abandon --force` and its cost. `public_invite` re-checks the
    pause and mints under the account lock (taking the email off the allow list again if refused), so an invite is
    either in the package or not made. An aborted removal puts the account back in the SSH group only if it is
    active.

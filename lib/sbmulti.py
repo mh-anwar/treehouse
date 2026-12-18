@@ -578,7 +578,7 @@ def add_parsers(s, sb, cfg, user, home, box_bin, main_fn=None, roles_fn=None):
     x.add_argument("op", nargs="?", default="status", choices=["status", "setup", "login", "main"])
     x.add_argument("key", nargs="?", help="login: claude | codex | gh; main: the machine")
     x.add_argument("--yes", action="store_true", help="main: only after the person said yes")
-    x.add_argument("--force", action="store_true", help="main: even if the two machines run different versions; with --abandon NAME: the new machine "
+    x.add_argument("--force", action="store_true", help="main: even if the two machines run different versions; with main NAME --abandon: the new machine "
                         "is gone for good (it is still asked; if it took over, this machine steps down then)")
     x.add_argument("--abandon", action="store_true",
                    help="main: give up a hand-over whose new machine is gone for good (refused if it may have taken over)")
