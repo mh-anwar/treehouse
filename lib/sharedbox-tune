@@ -419,7 +419,7 @@ def check_netguard(status=None, now=None):
     if label:
         ended = s.get("standby_ended") or {}
         why = ("while a cable works the Wi-Fi radio is switched off (less power, less radio noise); it comes back "
-               "on by itself within about 15-30 s when the cable stops working, Tailscale goes offline, or the "
+               "on by itself within about 30-60 s when the cable stops working, Tailscale goes offline, or the "
                "machine restarts")
         if ended.get("ts") and now - ended["ts"] < NETGUARD_RECENT_S and ended.get("by") != "hand":
             why += f". Last time it came back: {time.strftime('%Y-%m-%d %H:%M', time.localtime(ended['ts']))}, " \

@@ -44,7 +44,7 @@ def write(path, text):
 def obs(wired=True, ts="ok", lease=None, radios=None, **kw):
     o = {"wired_ok": wired, "wired_why": "cable on eno1 works" if wired else "eno1: no cable", "path_ok": True,
          "ts": ts, "wifi_conf": "treehouse", "radios": [dict(RADIO)] if radios is None else radios,
-         "lease": lease, "ended": None, "boot_id": "b1", "guard_timer": True}
+         "lease": lease, "ended": None, "boot_id": "b1", "guard_ok": True}
     o.update(kw)
     return o
 
@@ -88,6 +88,37 @@ class LeaseReason(unittest.TestCase):
         self.assertIn("hasn't confirmed", g.lease_reason(lease(renewed=1000), 1000 + g.LEASE_S + 1, "b1", "auto"))
         self.assertIsNone(g.lease_reason(lease(renewed=1000), 1000 + g.LEASE_S - 1, "b1", "auto"))
         self.assertIn("clock went back", g.lease_reason(lease(renewed=5000), 4000, "b1", "auto"))
+
+    def test_tailscale_verdict_odd_output(self):
+        for out in ("null", "[]", "42", '"Running"', json.dumps({"BackendState": "Running"}),
+                    json.dumps({"BackendState": "Running", "Self": None}),
+                    json.dumps({"BackendState": "Running", "Self": {}}),
+                    json.dumps({"BackendState": "Running", "Self": {"Online": "yes"}}),
+                    json.dumps({"BackendState": ["Running"]})):
+            ok, detail = g.tailscale_verdict(0, out)
+            self.assertFalse(ok, out)
+        self.assertEqual(g.tailscale_verdict(0, json.dumps({"BackendState": "Running"})), (False, "Tailscale is offline"))
+
+    def test_lease_reason_odd_records(self):
+        for lz in ({"boot_id": "b1", "renewed": "x"}, {"boot_id": "b1", "renewed": [1]},
+                   {"boot_id": "b1", "renewed": {"a": 1}}, {"boot_id": "b1"}):
+            self.assertEqual(g.lease_reason(lz, 2000, "b1", "auto"), "the standby record is unreadable", lz)
+        self.assertEqual(g.lease_reason(["x"], 2000, "b1", "auto"), "the standby record is unreadable")
+
+    def test_json_list(self):
+        self.assertEqual(g.json_list(0, '[{"a": 1}, 2, "x", null]'), [{"a": 1}])
+        for rc, out in ((0, "null"), (0, "{}"), (0, "nonsense"), (1, "[{}]"), (0, None)):
+            self.assertEqual(g.json_list(rc, out), [])
+
+    def test_standby_mode_agrees_with_netguard(self):
+        for v, want in (("off", "off"), ("off # trial", "off"), ("'OFF'", "off"), ('"0"', "off"), ("auto", "auto"),
+                        ("", "auto"), ("auto # off later", "auto")):
+            self.assertEqual(g.standby_mode(v), want, v)
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(g, "CONF", os.path.join(d, "c")):
+            write(g.CONF, "WIFI_STANDBY=off   # testing\n")
+            self.assertEqual(g.setting(), "off")
+            import sbcommon
+            self.assertEqual(ng.wifiguard().standby_mode(sbcommon.load_config(g.CONF)["WIFI_STANDBY"]), "off")
 
     def test_tailscale_verdict(self):
         ok = json.dumps({"BackendState": "Running", "Self": {"Online": True}})
@@ -148,11 +179,19 @@ class DecideStandby(unittest.TestCase):
         acts, _ = ng.decide_standby(obs(ts="n/a", lease=lease()), self.on_state(), 10_000, CFG)
         self.assertEqual(acts, [("wifi_resume", "Tailscale isn't running or signed in")])
 
-    def test_needs_the_guard_timer(self):
-        self.assertEqual(self.ticks(3600, obs(guard_timer=False))[0], [])
-        acts, st = ng.decide_standby(obs(guard_timer=False, lease=lease()), self.on_state(), 10_000, CFG)
-        self.assertEqual(acts, [("wifi_resume", "the Wi-Fi standby check (sharedbox-wifi-guard.timer) isn't running")])
+    def test_needs_proof_the_checker_works(self):
+        """Timer inactive or no fresh heartbeat (guard_ok False): no standby, and one in place is lifted."""
+        self.assertEqual(self.ticks(3600, obs(guard_ok=False))[0], [])
+        acts, st = ng.decide_standby(obs(guard_ok=False, lease=lease()), self.on_state(), 10_000, CFG)
+        self.assertEqual(acts, [("wifi_resume", "the Wi-Fi standby check (sharedbox-wifi-guard) isn't running or "
+                                                "hasn't finished one recently")])
         self.assertFalse(st["wifi_standby"]["on"])
+
+    def test_tailscale_verdict_of_the_checker_is_used(self):
+        # net-guard's own state says ok, the checker's stricter verdict (Self.Online missing) says no
+        acts, _ = ng.decide_standby(obs(ts_ok=False, ts_why="Tailscale is offline", lease=lease()),
+                                    self.on_state(), 10_000, CFG)
+        self.assertEqual(acts, [("wifi_resume", "Tailscale is offline")])
 
     def test_one_bad_tick_restarts_the_wait(self):
         st = {}
@@ -268,7 +307,8 @@ class FakeSys(unittest.TestCase):
         self.p = {k: os.path.join(d, v) for k, v in (
             ("SYS_RFKILL", "sys/class/rfkill"), ("SYS_NET", "sys/class/net"), ("SAVED_RFKILL", "saved"),
             ("LEASE", "state/wifi-standby.json"), ("ENDED", "state/wifi-standby-ended.json"), ("LOCK", "lock"),
-            ("BOOT_ID", "boot_id"), ("WPA_CONF", "wpa.conf"), ("CONF", "sharedbox.conf"))}
+            ("BOOT_ID", "boot_id"), ("WPA_CONF", "wpa.conf"), ("CONF", "sharedbox.conf"),
+            ("HEARTBEAT", "run/heartbeat"), ("NETPLAN_UNITS", "run/generator.late"))}
         self.patches = [mock.patch.object(g, k, v) for k, v in self.p.items()]
         for x in self.patches:
             x.start()
@@ -324,7 +364,7 @@ class FakeSys(unittest.TestCase):
             self.assertEqual(f.read().strip(), "0")
         with open(os.path.join(self.p["SAVED_RFKILL"], "pci-0000:00:14.0-usb-0:14:1.0:bluetooth")) as f:
             self.assertEqual(f.read().strip(), "1")            # not Wi-Fi: not ours
-        rs = g.resume("the cable stopped working: eno1: no cable", "guard", wait=False, quiet=True)
+        rs = g.resume("the cable stopped working: eno1: no cable", "guard", quiet=True)
         self.assertEqual(sorted(r["id"] for r in rs), ["rfkill1", "rfkill2"])
         self.assertEqual((self.soft("rfkill1"), self.soft("rfkill2")), ("0", "0"))
         self.assertIsNone(g.read_lease())
@@ -347,14 +387,96 @@ class FakeSys(unittest.TestCase):
         return calls
 
     def test_check_without_lease_does_nothing(self):
-        write(os.path.join(self.p["SYS_RFKILL"], "rfkill1", "soft"), "1\n")   # switched off by hand
-        self.assertEqual(self.check(), [])                                   # no pings either
+        # Wi-Fi not run by treehouse, never on standby, radio switched off by hand: nothing, not even pings
+        write(os.path.join(self.p["SYS_RFKILL"], "rfkill1", "soft"), "1\n")
+        self.assertEqual(self.check(), [])
         self.assertEqual(self.soft("rfkill1"), "1")
+        os.remove(os.path.join(self.p["SYS_RFKILL"], "rfkill1", "soft"))
+        write(os.path.join(self.p["SYS_RFKILL"], "rfkill1", "soft"), "0\n")
+        self.assertEqual(self.check(), [])                 # nothing blocked: nothing to check
+
+    def test_no_records_blocked_radio_dead_cable(self):
+        """Treehouse runs the Wi-Fi, no lease and no ended file (both lost), a radio blocked: unblocked as soon as
+        the cable doesn't work; with a working cable it is someone's choice and stays off."""
+        write(self.p["WPA_CONF"], "network={}\n")
+        write(os.path.join(self.p["SYS_RFKILL"], "rfkill1", "soft"), "1\n")
+        self.assertEqual(self.check(), [1])
+        self.assertEqual(self.soft("rfkill1"), "1")
+        with mock.patch.object(g, "log"):
+            self.assertEqual(self.check(wired=(False, "eno1: no cable")), [1])
+        self.assertEqual(self.soft("rfkill1"), "0")
+        # netplan's Wi-Fi counts as treehouse's to watch too
+        os.remove(self.p["WPA_CONF"])
+        write(os.path.join(self.p["NETPLAN_UNITS"], "netplan-wpa-wlp2s0.service"), "[Unit]\n")
+        self.assertTrue(g.wifi_managed())
+
+    def test_checker_crash_leaves_wifi_on(self):
+        g.standby("x")
+        with mock.patch.object(g, "log") as lg:
+            with mock.patch.object(g.os, "geteuid", return_value=0), \
+                    mock.patch.object(g, "check_wired", side_effect=AttributeError("'list' object has no attribute")):
+                self.assertEqual(g.cmd_check(None), 1)
+        self.assertEqual(self.soft("rfkill1"), "0")
+        self.assertIsNone(g.read_lease())
+        self.assertFalse(os.path.exists(self.p["HEARTBEAT"]))       # no proof of a working check
+        self.assertIn("check failed", lg.call_args_list[-1][0][0])
+        # resume itself failing too: the sysfs fallback still unblocks; SystemExit is re-raised after unblocking
+        g.standby("x")
+        with mock.patch.object(g, "log"), mock.patch.object(g.os, "geteuid", return_value=0), \
+                mock.patch.object(g, "check_wired", side_effect=SystemExit(3)), \
+                mock.patch.object(g, "resume", side_effect=OSError("disk full")):
+            with self.assertRaises(SystemExit):
+                g.cmd_check(None)
+        self.assertEqual(self.soft("rfkill1"), "0")
+
+    def test_garbage_records_dont_crash_the_check(self):
+        g.write_json(g.LEASE, {"renewed": "x", "since": [1], "boot_id": "b1"})
+        with mock.patch.object(g, "log"):
+            self.check()
+        self.assertEqual(self.soft("rfkill1"), "0")
+        self.assertEqual(g.read_json(g.ENDED)["why"], "the standby record is unreadable")
+        g.write_json(g.ENDED, {"ts": "yesterday"})
+        write(self.p["WPA_CONF"], "network={}\n")
+        write(os.path.join(self.p["SYS_RFKILL"], "rfkill1", "soft"), "1\n")
+        with mock.patch.object(g, "log"):
+            self.check(wired=(False, "eno1: no cable"))
+        self.assertEqual(self.soft("rfkill1"), "0")
+
+    def test_heartbeat(self):
+        self.assertEqual(self.check(), [])
+        self.assertTrue(g.heartbeat_fresh(__import__("time").time(), "b1"))
+        hb = g.read_json(g.HEARTBEAT)
+        self.assertFalse(g.heartbeat_fresh(hb["ts"] + g.HEARTBEAT_FRESH_S + 1, "b1"))   # stale
+        self.assertFalse(g.heartbeat_fresh(hb["ts"] - 10, "b1"))                           # clock went back
+        self.assertFalse(g.heartbeat_fresh(hb["ts"], "b2"))                                # another boot
+        os.remove(g.HEARTBEAT)
+        self.assertFalse(g.heartbeat_fresh(hb["ts"], "b1"))
+
+    def test_stale_heartbeat_means_no_standby(self):
+        self.check()
+        now = g.read_json(g.HEARTBEAT)["ts"]
+        with mock.patch.object(ng, "guard_timer_active", return_value=True):
+            self.assertTrue(ng.guard_works(g, now + 10, "b1"))
+            self.assertFalse(ng.guard_works(g, now + g.HEARTBEAT_FRESH_S + 5, "b1"))   # checker stopped finishing
+        with mock.patch.object(ng, "guard_timer_active", return_value=False):
+            self.assertFalse(ng.guard_works(g, now + 10, "b1"))                         # timer stopped
+        acts, _ = ng.decide_standby(obs(guard_ok=ng.guard_works(g, now + 600, "b1")), {"wifi_standby": {
+            "boot_id": "b1", "ok_since": 1}}, 10_000, CFG)
+        self.assertEqual(acts, [])
+
+    def test_resume_writes_ended_before_removing_the_lease(self):
+        g.standby("x")
+        seen = []
+        real = g.remove
+        with mock.patch.object(g, "remove", side_effect=lambda p: seen.append(os.path.exists(g.ENDED)) or real(p)), \
+                mock.patch.object(g, "log"):
+            g.resume("x", "guard")
+        self.assertEqual(seen, [True])
 
     def test_check_unblocks_a_restored_block_right_after_the_end(self):
         g.standby("x")
         with mock.patch.object(g, "log"):
-            g.resume("the machine restarted", "guard", wait=False)
+            g.resume("the machine restarted", "guard")
             # systemd-rfkill restores the block it saved for a dongle that enumerated late
             write(os.path.join(self.p["SYS_RFKILL"], "rfkill1", "soft"), "1\n")
             self.assertEqual(self.check(), [])
@@ -398,22 +520,32 @@ class FakeSys(unittest.TestCase):
             write(self.p["BOOT_ID"], "b1\n")
             write(self.p["CONF"], "")
 
-    def test_resume_restarts_a_supplicant_that_doesnt_reconnect(self):
+    def test_a_check_restarts_a_supplicant_that_doesnt_reconnect(self):
         g.standby("x")
         write(os.path.join(self.p["SYS_NET"], "wlp2s0", "carrier"), "0\n")
         write(self.p["WPA_CONF"], "network={}\n")
         ran = []
-        with mock.patch.object(g, "CONNECT_WAIT_S", 0), mock.patch.object(g, "log"), \
-                mock.patch.object(g, "run", side_effect=lambda cmd, timeout=30: ran.append(cmd) or (0, "")):
-            g.resume("x", "guard")
-        self.assertIn(["systemctl", "restart", "sharedbox-wifi@wlp2s0.service"], ran)
+        fake = (lambda cmd, timeout=30: ran.append(cmd) or (0, ""))
+        with mock.patch.object(g, "log"), mock.patch.object(g, "run", side_effect=fake):
+            g.resume("the cable stopped working", "guard")
+            self.assertEqual(ran, [])                          # resume never waits or restarts
+            self.check()                                       # right after: too early
+            self.assertEqual(ran, [])
+            ended = g.read_json(g.ENDED)
+            ended["ts"] -= g.CONNECT_WAIT_S
+            g.write_json(g.ENDED, ended)
+            self.check()
+            self.assertIn(["systemctl", "restart", "--no-block", "sharedbox-wifi@wlp2s0.service"], ran)
+            n = len(ran)
+            self.check()                                       # only once
+            self.assertEqual(len(ran), n)
 
 
     # lost records, failed unblocks, Tailscale, and the live cable check
 
     def test_lease_lost_while_blocked_and_cable_dead(self):
         g.standby("x")
-        g.resume("x", "guard", wait=False, quiet=True)
+        g.resume("x", "guard", quiet=True)
         ended = g.read_json(g.ENDED)
         ended["ts"] -= g.RECHECK_AFTER_END_S + 60     # long after
         g.write_json(g.ENDED, ended)
@@ -433,7 +565,7 @@ class FakeSys(unittest.TestCase):
     def test_resume_that_fails_keeps_the_lease(self):
         g.standby("x")
         with mock.patch.object(g, "set_soft", return_value=False), mock.patch.object(g, "log") as lg:
-            done = g.resume("the cable stopped working", "guard", wait=False)
+            done = g.resume("the cable stopped working", "guard")
         self.assertEqual(done, [])
         self.assertEqual(self.soft("rfkill1"), "1")
         self.assertIsNotNone(g.read_lease())               # kept: the next check tries again
@@ -445,7 +577,7 @@ class FakeSys(unittest.TestCase):
         self.assertIsNone(g.read_lease())
 
     def test_resume_without_anything_to_do_is_a_noop(self):
-        self.assertEqual(g.resume("x", "net-guard", wait=False), [])
+        self.assertEqual(g.resume("x", "net-guard"), [])
         self.assertFalse(os.path.exists(self.p["ENDED"]))
 
     def test_check_lifts_when_tailscale_is_offline(self):
@@ -530,7 +662,7 @@ class TickOrder(unittest.TestCase):
             def read_lease(self):
                 return lease()
 
-            def resume(self, why, by, quiet=False, wait=True):
+            def resume(self, why, by, quiet=False):
                 calls.append(("resume", why))
 
             def renew(self):
@@ -567,8 +699,8 @@ class TickResumed(unittest.TestCase):
             def read_lease(self):
                 return None
 
-            def resume(self, why, by, quiet=False, wait=True):
-                calls.append(("resume", why, by, wait))
+            def resume(self, why, by, quiet=False):
+                calls.append(("resume", why, by))
                 return []
 
         o = obs(lease=None, ended={"ts": 9990, "why": "the cable stopped working", "by": "guard"}, links={},
@@ -582,7 +714,7 @@ class TickResumed(unittest.TestCase):
                 mock.patch.object(ng, "save_state"), mock.patch.object(ng, "journal_notice"), \
                 mock.patch.object(ng.time, "time", return_value=10_000):
             ng.cmd_tick(None)
-        self.assertEqual(calls, [("resume", "the cable stopped working", "net-guard", False)])
+        self.assertEqual(calls, [("resume", "the cable stopped working", "net-guard")])
 
 
 class TuneWording(unittest.TestCase):
@@ -629,8 +761,9 @@ class Shipped(unittest.TestCase):
 
     def test_guard_is_standalone(self):
         src = self.read("lib", "sharedbox-wifi-guard")
-        self.assertNotIn("import sb", src)            # no treehouse module: a bug there can't stop it
-        self.assertNotIn("sbcommon", src)
+        imports = [ln for ln in src.splitlines() if ln.startswith(("import ", "from "))]
+        stdlib = {"argparse", "fcntl", "glob", "json", "os", "subprocess", "sys", "time"}
+        self.assertEqual({ln.split()[1].split(".")[0] for ln in imports} - stdlib, set())   # no treehouse module
 
     def test_install_uninstall(self):
         inst = self.read("install.sh")
@@ -645,6 +778,12 @@ class Shipped(unittest.TestCase):
         self.assertLess(i_off, i_stop)
         self.assertLess(i_stop, i_res)
         self.assertNotIn("rm -f /var/lib/sharedbox/wifi-standby.json", un)
+        # a radio still blocked after resume: one direct retry, then stop with the checker running again
+        i_check = un.index("if wifi_blocked; then\n    echo \"WARNING")
+        self.assertLess(i_res, i_check)
+        self.assertLess(i_check, un.index("rm -f /etc/systemd/system/sharedbox-*.{service,timer,path}"))
+        self.assertLess(i_check, un.index("rm -rf /usr/lib/sharedbox"))
+        self.assertIn("systemctl enable --now sharedbox-wifi-guard.timer", un)
         # the guard's timer starts before net-guard's
         self.assertLess(inst.index("enable --now sharedbox-wifi-guard.timer"),
                         inst.index("enable --now sharedbox-netguard.timer"))

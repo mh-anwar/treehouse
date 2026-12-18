@@ -31,10 +31,11 @@ purpose (`box shutdown`, the dashboard's Turn off; lib/sbpower.py) is left off u
 NET_GUARD_WAKE_PEERS=0 turns the automatic waking off.
 
 Wi-Fi standby: once a wired port has had a cable, an IPv4 address, its own default route and a gateway that answers,
-with Tailscale online and sharedbox-wifi-guard.timer active, for WIFI_STANDBY_AFTER_MIN (2) without a break, every
-Wi-Fi radio is soft-blocked (rfkill: the driver powers it off; the supplicant keeps running and reconnects by itself
-when the block is lifted). The tick lifts it when the network is down, Tailscale isn't online, the guard's timer
-stops, or WIFI_STANDBY=off. The quick check of the cable and Tailscale, every 15 s, is sharedbox-wifi-guard's (its
+with Tailscale online and proof the independent checker works (sharedbox-wifi-guard.timer active and its heartbeat
+under a minute old), for WIFI_STANDBY_AFTER_MIN (2) without a break, every Wi-Fi radio is soft-blocked (rfkill: the
+driver powers it off; the supplicant keeps running and reconnects by itself when the block is lifted). The tick lifts
+it when the network is down, Tailscale isn't online, that proof is missing, or WIFI_STANDBY=off; it never waits for
+the Wi-Fi to reconnect (the checker restarts a supplicant that hasn't, 50 s later). The quick check of the cable and Tailscale, every 15 s, is sharedbox-wifi-guard's (its
 own timer, its own small file, so a bug or crash here can only leave the Wi-Fi on): see that file. Each time a
 standby ends because something failed, the next one waits longer (x5, x15, x30, at most 1 h) for 6 h, so a flaky
 cable can't switch the Wi-Fi on and off all day.
@@ -122,8 +123,13 @@ def config():
     return {"on": on, "t1": num("NET_GUARD_RECONFIGURE_MIN") * 60, "t2": num("NET_GUARD_RESTART_MIN") * 60,
             "t3": num("NET_GUARD_REBOOT_MIN") * 60, "reboot_every": num("NET_GUARD_REBOOT_EVERY_HOURS") * 3600,
             "wake": wake, "wake_after": num("NET_GUARD_WAKE_AFTER_MIN") * 60, "_boxes": cfg.get("_boxes") or {},
-            "standby": "off" if str(cfg.get("WIFI_STANDBY", "auto")).strip().lower() in ("0", "no", "off", "false")
-            else "auto", "standby_after": num("WIFI_STANDBY_AFTER_MIN") * 60}
+            "standby": standby_mode(cfg.get("WIFI_STANDBY", "auto")), "standby_after": num("WIFI_STANDBY_AFTER_MIN") * 60}
+
+
+def standby_mode(value):
+    """The checker's own parser (so both always agree); without the checker: off (no standby without it anyway)."""
+    g = wifiguard()
+    return g.standby_mode(value) if g else "off"
 
 
 _GUARD = []
@@ -321,7 +327,8 @@ def observe(st):
         dongle_state = ""
     conf = wifi_configured()
     ts = tailscale_state()
-    standby = {"wired_ok": False, "wired_why": "", "radios": [], "lease": None, "ended": None, "guard_timer": False}
+    standby = {"wired_ok": False, "wired_why": "", "radios": [], "lease": None, "ended": None, "guard_ok": False,
+               "ts_ok": False, "ts_why": ""}
     g = wifiguard()
     try:
         if g:
@@ -329,8 +336,10 @@ def observe(st):
                                             routes=[{"gateway": r["gateway"], "ok": r["ok"]}
                                                     for r in ln.get("routes", [])])
                                        for n, ln in links.items() if ln["kind"] == "wired"])
+            ts_ok, ts_why = g.check_tailscale()   # the checker's own, stricter verdict: both sides agree
             standby.update(wired_ok=ok, wired_why=why, radios=g.radios(), lease=g.read_lease(),
-                           ended=read_json(g.ENDED), guard_timer=guard_timer_active())
+                           ended=read_json(g.ENDED), ts_ok=ts_ok, ts_why=ts_why,
+                           guard_ok=guard_works(g, time.time(), read("/proc/sys/kernel/random/boot_id")))
     except Exception as e:  # noqa: BLE001 - never stops the repair; with wired_ok False nothing goes on standby
         print(f"net-guard: Wi-Fi standby: {e!r}", file=sys.stderr)
     return {**standby, "links": links, "path_ok": any(r["ok"] for r in routes) or ts == "ok", "ts": ts,
@@ -340,6 +349,11 @@ def observe(st):
             "wifi_ok": any(ln["gw_ok"] or (ln["carrier"] and ln["ipv4"]) for ln in wifi_links.values()),
             "dongle": dongle, "dongle_state": dongle_state, "pkg_busy": pkg_busy(),
             "boot_id": read("/proc/sys/kernel/random/boot_id")}
+
+
+def guard_works(g, now, boot):
+    """Proof the independent checker works: its timer is active and a check finished within the last minute."""
+    return guard_timer_active() and g.heartbeat_fresh(now, boot)
 
 
 def guard_timer_active():
@@ -487,17 +501,17 @@ def decide_standby(obs, st, now, cfg):
         why_not = "no gateway answers"
     elif obs.get("ts") == "down":
         why_not = "Tailscale went offline"
-    elif obs.get("ts") != "ok":
+    elif not obs.get("ts_ok", obs.get("ts") == "ok"):
         # Tailscale is the way in from outside: without it running and online, no standby
-        why_not = "Tailscale isn't running or signed in"
+        why_not = obs.get("ts_why") or "Tailscale isn't running or signed in"
     else:
         why_not = None
     if cfg.get("standby") == "off":
         not_allowed = "Wi-Fi standby is turned off in the settings"
     elif not obs.get("wifi_conf"):
         not_allowed = "no Wi-Fi config any more"
-    elif not obs.get("guard_timer"):
-        not_allowed = "the Wi-Fi standby check (sharedbox-wifi-guard.timer) isn't running"
+    elif not obs.get("guard_ok"):
+        not_allowed = "the Wi-Fi standby check (sharedbox-wifi-guard) isn't running or hasn't finished one recently"
     else:
         not_allowed = None
     allowed = not not_allowed
@@ -591,7 +605,7 @@ def apply_standby(st, name, detail, obs):
         return None
     if name == "wifi_resumed":
         # the checker (or a restart) ended it; make sure no Wi-Fi radio is still blocked (a no-op when none is)
-        g.resume(detail, "net-guard", wait=False, quiet=True)
+        g.resume(detail, "net-guard", quiet=True)
         return None
     return None
 
@@ -956,7 +970,7 @@ def cmd_tick(a):
             print(f"net-guard: Wi-Fi standby: {e!r}", file=sys.stderr)
             try:
                 if g.read_lease():
-                    g.resume(f"net-guard hit an error ({type(e).__name__})", "net-guard", wait=False)
+                    g.resume(f"net-guard hit an error ({type(e).__name__})", "net-guard")
             except Exception:  # noqa: BLE001
                 pass
     was_down = bool(st.get("down_since")) and st.get("boot_id") == obs.get("boot_id")

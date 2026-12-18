@@ -12,5 +12,6 @@ Type=oneshot
 ExecStart=/usr/lib/sharedbox/sharedbox-wifi-guard check
 SyslogIdentifier=sharedbox-netguard
 LogLevelMax=warning
-# lifting the standby waits up to 20 s for the Wi-Fi to reconnect, then restarts its supplicant
-TimeoutStartSec=2min
+# a check never waits for the Wi-Fi to reconnect (a later check restarts the supplicant, without blocking); the pings
+# and `tailscale status` take seconds. The unblocking always comes first, so a check killed for overrunning has done it
+TimeoutStartSec=5min
