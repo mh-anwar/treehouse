@@ -13,6 +13,8 @@ Never touched, by construction and re-checked before every deletion (safe_target
     (see docker_commands)
   - ~/keep, ~/.claude, ~/.codex, ~/.t3, and anything inside a git repository
   - anything outside the fixed list of cache folders below, and anything reached through a symlink
+One more thing goes, by its own rules (mirror_targets): copies of projects that `box run` on another machine keeps
+here (~/.sharedbox/mirror/), once unused for MIRROR_KEEP_DAYS and not in use.
 
 Nothing here stops a running program: a cache whose tool is running right now (npm, go, pip, chrome, ...) is left
 for next week. A Docker daemon that isn't running is never started.
@@ -177,6 +179,79 @@ def select_targets(home, now=None, running=frozenset(), in_use=frozenset()):
     if sbclean._is_real_dir(pw):
         out += [(p, "old Playwright build") for p in playwright_old_builds(pw) if not sbclean._inside(p, in_use)]
     return [(p, r) for p, r in out if safe_target(p, home) is None]
+
+
+# ---------- box run mirrors ----------
+
+MIRROR_DIR = os.path.join(".sharedbox", "mirror")
+MIRROR_RE = re.compile(r"^[A-Za-z0-9._-]{1,40}-[0-9a-f]{10}$")   # sbmulti.mirror_rel: <folder name>-<10 hex>
+MIRROR_REASON = "box run copy of a project, unused"
+
+
+def mirror_last_used(path, now):
+    """When a mirror was last used: its stamps next to it (`.used`, touched by every `box run` there since this
+    existed; `.prep`), else the newest file in it (mirrors from before the stamp). Walks the tree only when no stamp
+    is recent enough to decide."""
+    stamps = [sbclean._lstat(path + ext) for ext in (".used", ".prep")]
+    newest = max([st.st_mtime for st in stamps if st is not None] or [0.0])
+    return newest if now - newest < 2 * DAY else max(newest, sbclean.last_used(path))
+
+
+def mirror_targets(home, keep_days, now=None, in_use=frozenset()):
+    """(path, reason) of `box run` mirrors (~/.sharedbox/mirror/<name>-<hash>) unused for keep_days, with their stamp
+    files. A mirror is only a copy: the project's own machine or git has the real one, and the next `box run` copies
+    it again. Never: one in use (a process running in it or with a file open there), a symlink, anything that isn't
+    named like a mirror, or anything when keep_days is 0."""
+    now = time.time() if now is None else now
+    base = os.path.join(home, MIRROR_DIR)
+    if keep_days <= 0 or not sbclean._is_real_dir(os.path.join(home, ".sharedbox")) or not sbclean._is_real_dir(base):
+        return []
+    out = []
+    for e in _children(base):
+        stem = e.name.removesuffix(".used").removesuffix(".prep")
+        if stem != e.name and MIRROR_RE.match(stem) and sbclean._lstat(os.path.join(base, stem)) is None:
+            st = sbclean._lstat(e.path)  # a stamp whose mirror is gone
+            if st is not None and stat.S_ISREG(st.st_mode) and now - st.st_mtime > keep_days * DAY:
+                out.append((e.path, MIRROR_REASON))
+            continue
+        if not MIRROR_RE.match(e.name) or not sbclean._is_real_dir(e.path) or sbclean._inside(e.path, in_use):
+            continue
+        if now - mirror_last_used(e.path, now) <= keep_days * DAY:
+            continue
+        out.append((e.path, MIRROR_REASON))
+        out += [(e.path + ext, MIRROR_REASON) for ext in (".used", ".prep")
+                if (st := sbclean._lstat(e.path + ext)) is not None and stat.S_ISREG(st.st_mode)]
+    return out
+
+
+def mirror_safe(path, home):
+    """The last check before a mirror is deleted (safe_target's job for caches; a mirror may hold a .git, so it has
+    its own): directly in ~/.sharedbox/mirror, named like one, nothing on the way a symlink."""
+    base = os.path.join(os.path.normpath(home), MIRROR_DIR)
+    path = os.path.normpath(path)
+    name = os.path.basename(path)
+    stem = name.removesuffix(".used").removesuffix(".prep")
+    if os.path.dirname(path) != base or not MIRROR_RE.match(stem):
+        return "not a box run copy"
+    for p in (os.path.dirname(base), base, path):
+        st = sbclean._lstat(p)
+        if st is None:
+            return "gone"
+        if stat.S_ISLNK(st.st_mode):
+            return "reached through a symlink"
+    return None
+
+
+def mirror_pass(home, plan, dry, in_use):
+    rows = []
+    for path, reason in mirror_targets(home, float(plan.get("mirror_keep_days", 7) or 0), in_use=in_use):
+        if mirror_safe(path, home):
+            continue
+        try:
+            rows.append({"path": path, "bytes": sbclean.remove(path, dry), "reason": reason})
+        except OSError as e:
+            rows.append({"path": path, "bytes": 0, "reason": reason, "error": str(e)[:200]})
+    return rows
 
 
 # ---------- docker ----------
@@ -375,14 +450,16 @@ def run_user(plan):
     home = os.path.expanduser("~")
     dry = bool(plan.get("dry_run"))
     running = running_tools()
+    in_use = sbclean.my_paths()
     rows = []
-    for path, reason in select_targets(home, running=running, in_use=sbclean.my_paths()):
+    for path, reason in select_targets(home, running=running, in_use=in_use):
         if safe_target(path, home):  # checked again right before deleting
             continue
         try:
             rows.append({"path": path, "bytes": sbclean.remove(path, dry), "reason": reason})
         except OSError as e:
             rows.append({"path": path, "bytes": 0, "reason": reason, "error": str(e)[:200]})
+    rows += mirror_pass(home, plan, dry, in_use)
     rows += native_pruners(home, plan, running, dry)
     rows += docker_pass(f"/run/user/{os.getuid()}/docker.sock", dry, "your Docker")
     return {"deleted": rows, "freed": sum(r["bytes"] for r in rows), "dry_run": dry}
@@ -465,13 +542,17 @@ def due(cfg, last, now=None):
 
 
 def plan_from(cfg, dry):
-    return {"dry_run": bool(dry), "uv_clean_gb": float(cfg.get("UV_CACHE_CLEAN_GB") or 10),
+    try:
+        keep = max(0.0, float(cfg.get("MIRROR_KEEP_DAYS", 7)))
+    except (TypeError, ValueError):
+        keep = 7.0
+    return {"dry_run": bool(dry), "uv_clean_gb": float(cfg.get("UV_CACHE_CLEAN_GB") or 10), "mirror_keep_days": keep,
             "journal_keep_days": int(cfg.get("JOURNAL_KEEP_DAYS") or 40),
             "journal_max_size": str(cfg.get("JOURNAL_MAX_SIZE") or "5G")}
 
 
 REASONS = ({r for _, r, _ in DIR_TARGETS} | {r for _, r, _ in AGED_TARGETS}
-           | {"old Playwright build", "uv cache (over the size cap)", "uv cache prune", "pnpm store prune",
+           | {MIRROR_REASON, "old Playwright build", "uv cache (over the size cap)", "uv cache prune", "pnpm store prune",
               "Docker build cache", "Docker dangling images", "journal trim"})
 
 

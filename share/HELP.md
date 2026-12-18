@@ -496,6 +496,13 @@ AI sign-ins are per machine (each may have its own account): `box boxes setup` l
 `box login claude --on NAME` prints a link (`box help logins`). The user only clicks the link.
 Files are NOT shared between machines: push to git, use `box run`, or keep a project on every machine
 (`box help projects`).
+Agents themselves: when {host} is struggling (memory pressure, load per core, little free memory or many agents
+running), new T3 threads and delegates should start on a machine with room. `box pick` says whether {host} is
+struggling and, if so, which machine to use and its T3 environmentId (`--json` for scripts). Pass that id as
+`target.environmentId` (delegate_task, create_threads) or `environmentId` (t3_thread_launch). The other machine
+works from its own copy, so push what the new agent needs first; projectId is per machine (leave it out or look it
+up there). In Claude Code a hook does the asking: a new thread or delegate without an environmentId is refused once,
+with the machine to use, while {host} is struggling; repeat the same call unchanged to run it here anyway.
 
 @@ power
 Owner only: turning the machines on and off from another one. Treehouse never turns a machine off by itself.

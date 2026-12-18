@@ -78,6 +78,9 @@ DEFAULTS = {
     # primary: accounts are made here (invites, public site). secondary: copies the primary's accounts (same
     # uid, limits, keys) every 5 minutes, refuses invites (sharedbox-admin fed-sync; docs/multibox.md)
     "BOX_ROLE": "primary",
+    # agent balancing (lib/sbbalance.py): thresholds for "this machine is struggling"; etc/sharedbox.conf explains
+    "BALANCE": "1", "BALANCE_MEM_PSI": "10", "BALANCE_LOAD_PER_CORE": "1.5", "BALANCE_MIN_FREE_GB": "auto",
+    "BALANCE_MAX_AGENTS": "auto", "BALANCE_CALM": "0.7", "BALANCE_CALM_MIN": "10",
     # per-friend port block: PORT_BASE + index*PORT_BLOCK .. +PORT_BLOCK-1
     "PORT_BASE": "20000",
     "PORT_BLOCK": "100",
@@ -111,6 +114,8 @@ DEFAULTS = {
     "WEEKLY_CLEAN": "1",
     "WEEKLY_CLEAN_DAY": "Sun",
     "UV_CACHE_CLEAN_GB": "10",
+    # `box run` project copies here (~/.sharedbox/mirror/) unused this many days go in the weekly clean; 0 = never
+    "MIRROR_KEEP_DAYS": "7",
     "JOURNAL_KEEP_DAYS": "40",
     "JOURNAL_MAX_SIZE": "5G",
     "TMP_TTL_DAYS": "2",

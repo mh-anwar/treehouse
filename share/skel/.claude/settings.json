@@ -16,6 +16,12 @@
         "hooks": [
           { "type": "command", "command": "/usr/lib/sharedbox/sharedbox-cmd-guard" }
         ]
+      },
+      {
+        "matcher": "mcp__.*__(delegate_task|t3_thread_launch|create_threads)",
+        "hooks": [
+          { "type": "command", "command": "box _balance-hook" }
+        ]
       }
     ]
   }
