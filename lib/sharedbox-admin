@@ -210,13 +210,21 @@ def accounts_locked(fn):
     return locked
 
 
+PAUSE_LONG_S = 600  # a hand-over waiting longer than this is stuck on the other machine, not just running
+
+
 def account_changes_paused():
     """While this machine hands the main role over, its accounts must not change (the new main machine took a copy
     of them): a finished sentence for whoever asked, or ""."""
     hs = handover_state()
     if hs.get("pending") or hs.get("stepping"):
-        return (f"The main machine is moving to {hs.get('to') or 'another machine'} right now, so accounts can't "
-                "change here. Try again in a few minutes.")
+        to = hs.get("to") or "another machine"
+        if not hs.get("stepping") and time.time() - float(hs.get("started") or hs.get("at") or 0) > PAUSE_LONG_S:
+            return (f"The main machine has been moving to {to} for a while and {to} hasn't confirmed it yet, so "
+                    f"accounts can't change here. box machines shows where it stands; if {to} is gone for good, the "
+                    "owner can give the hand-over up with box machines main --abandon.")
+        return (f"The main machine is moving to {to} right now, so accounts can't change here. Try again in a few "
+                "minutes.")
     return ""
 
 
@@ -1599,14 +1607,17 @@ def invite_account(cfg, days=None, note=None, by=None, email=None, username=None
     if err:
         raise InviteError(f"couldn't allow {email} in Cloudflare Access: {err}")
     # an invite is the owner's approval, so JOIN_MODE doesn't apply; MAX_USERS does (inside create_user)
-    rec, err = create_user(cfg, username, "", login="cloudflare", email=email or None)
+    with account_lock():  # the record is finished in one go: a sign-up or a hand-over package never sees half of it
+        rec, err = create_user(cfg, username, "", login="cloudflare", email=email or None)
+        if not err:
+            reg = sb.registry()
+            if username in reg["users"]:  # first visit to / goes to the portal (log in to an AI) instead of T3
+                reg["users"][username].update(welcome=True, invited_by=by or "root",
+                                              **({"note": note} if note else {}))
+                save_registry(reg)
     if err:
         cf_access(cfg, remove=[email], quiet=True)
         raise InviteError(f"couldn't create the account {username}: {err}")
-    reg = sb.registry()
-    if username in reg["users"]:  # first visit to / goes to the portal (log in to an AI) instead of T3
-        reg["users"][username].update(welcome=True, invited_by=by or "root", **({"note": note} if note else {}))
-        save_registry(reg)
     hello = ("Hey! I've set you up on my coding machine. You get your own AI coding agent (Claude, ChatGPT or Google Antigravity) "
              "that\nbuilds things for you in your browser and keeps running when you close your laptop. "
              "Works on your phone too.\n" + SUBSCRIPTION_LINE)
@@ -2015,15 +2026,17 @@ FRIENDS_ACTIONS = ("friends-list", "friends-remove", "friends-suspend", "friends
                    "friends-invites", "friends-invite-cancel", "friends-relink", "power", "backup", "machines")
 
 
-def friend_record(cfg, name, changing=True):
-    """(registry, record) of a friend account, refusing anything that is one of the owner's own accounts."""
+def friend_record(cfg, name, changing=True, safety=False):
+    """(registry, record) of a friend account, refusing anything that is one of the owner's own accounts. safety:
+    suspend and remove, which go through even while a hand-over waits (the step-down names them, to redo on the new
+    main machine): shutting an account out must never wait on another machine."""
     name = str(name or "").strip()
     if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", name):
         raise FriendError(f"{sb.printable(name)[:40]!r} isn't a username")
     owner = sb.owner_account(cfg)
     if name == "root" or name in sb.admin_users(cfg) or (owner and owner.pw_name == name):
         raise FriendError(f"{name} is one of the owner's own accounts; those can't be changed from here")
-    if changing and account_changes_paused():
+    if changing and not safety and account_changes_paused():
         raise FriendError(account_changes_paused())
     reg = sb.registry()
     rec = reg["users"].get(name)
@@ -2037,7 +2050,7 @@ def friend_record(cfg, name, changing=True):
 
 @accounts_locked
 def friend_suspend(cfg, name, by="root"):
-    reg, rec = friend_record(cfg, name)
+    reg, rec = friend_record(cfg, name, safety=True)
     run(["gpasswd", "-d", name, cfg["SSH_GROUP"]], check=False, stdout=subprocess.DEVNULL)
     # no more editing shared servers' code either (the servers themselves keep running)
     run(["gpasswd", "-d", name, cfg["SHARED_GROUP"]], check=False, stdout=subprocess.DEVNULL,
@@ -2075,9 +2088,11 @@ def friend_resume(cfg, name, by="root"):
     return {"ok": True, "username": name, "status": "active", "warnings": warnings, "message": f"resumed {name}"}
 
 
-@accounts_locked
 def friend_remove(cfg, name, archive=False, by="root"):
-    reg, rec = friend_record(cfg, name)
+    """Stop the account, copy its home (archive), delete it. The copy and the deletion can take minutes, so they run
+    outside the account lock (sign-ups and other changes go on meanwhile; the record keeps the name and uid taken
+    until the end); only the registry write at the end takes it."""
+    reg, rec = friend_record(cfg, name, safety=True)
     try:
         pw = pwd.getpwnam(name)
     except KeyError:
@@ -2118,9 +2133,10 @@ def friend_remove(cfg, name, archive=False, by="root"):
         err = cf_access(cfg, remove=[rec["email"]])
         if err:
             warnings.append(f"Cloudflare Access not updated: {err}")
-    reg = sb.registry()  # re-read: stop/kill took a while
-    reg["users"].pop(name, None)
-    save_registry(reg)
+    with account_lock():
+        reg = sb.registry()  # re-read: stop/kill took a while
+        reg["users"].pop(name, None)
+        save_registry(reg)
     sb.log_event("user_removed", name, by=by, archive=out)
     return {"ok": True, "username": name, "archive": out, "warnings": warnings,
             "message": f"removed {name}" + (f" (home archived to {out})" if out else "")}
@@ -3055,6 +3071,8 @@ def cmd_limits(cfg, a):
     if not a.settings:
         print(json.dumps(sb.user_limits(cfg, rec), indent=2))
         return
+    if account_changes_paused():
+        die(account_changes_paused())
     allowed = set(MANAGED_PROPS) | {"DISK_BUDGET_GB"}
     for s in a.settings:
         k, _, v = s.partition("=")
@@ -3444,9 +3462,11 @@ def fed_sync(cfg, a=None):
         return  # one machine, or federation not set up (fed-init): nothing to do
     if handover_recover(cfg):  # a hand-over a crash or reboot left half done: finished or undone first
         cfg = sb.load_config()
-    if handover_state().get("pending"):  # ask the new main machine before publishing a role (step 1)
+    if handover_state().get("pending") or handover_abandoned():  # ask the new main machine before publishing a role
         st0 = fed_state()
-        fed_finish_handover(cfg, st0, fed_me(cfg), time.time(), sb.friend_users())
+        if handover_state().get("pending"):
+            fed_finish_handover(cfg, st0, fed_me(cfg), time.time(), sb.friend_users())
+        fed_watch_abandoned(cfg, st0, fed_me(cfg), time.time(), sb.friend_users())
         sb.write_json(FED_STATE, st0, mode=0o600)
         cfg = sb.load_config()
     me, my_role, now = fed_me(cfg), sbfed.role(cfg), time.time()
@@ -3694,6 +3714,7 @@ HANDOVER_FILE = os.path.join(sb.STATE_DIR, sbfed.HANDOVER_REL)
 HANDOVER_STATE = os.path.join(sb.STATE_DIR, sbfed.HANDOVER_STATE_REL)
 HANDOVER_RUN = os.path.join(sb.STATE_DIR, "fed", "handover-run.json")
 HANDOVER_HISTORY = os.path.join(sb.STATE_DIR, "fed", "handover-history.json")
+HANDOVER_ABANDONED = os.path.join(sb.STATE_DIR, "fed", "handover-abandoned.json")
 RUN_STOPPED = ("The hand-over stopped before it finished (the machine may have restarted). box machines shows where "
                "things stand: if it had already asked the other machine, this machine settles it at its next sync.")
 FED_LOCK = os.path.join(sb.STATE_DIR, "fed", ".lock")
@@ -3779,6 +3800,7 @@ def installed_commit():
 BACKUP_FILES = ("REGISTRY", "SHARED_JSON", "CONF_PATH")
 BACKUPS_KEEP = 5          # hand-over backup folders kept (they hold the friends' emails; root only)
 HISTORY_KEEP = 20         # hand-overs this machine took that it still recognises (public ids only)
+ABANDONED_KEEP = 5        # hand-overs given up here that every sync still watches for (the other machine may come back)
 
 
 def handover_backup(label):
@@ -3870,7 +3892,9 @@ def skill_digest(files):
 
 def users_digest(users):
     """{name: hash of the record}: what the package carried, to compare at step-down."""
-    return {n: sb.token_hash(json.dumps(r, sort_keys=True)) for n, r in (users or {}).items() if isinstance(r, dict)}
+    # "welcome" is cleared by the friend's first visit (the portal), not by anyone changing the account
+    return {n: sb.token_hash(json.dumps({k: v for k, v in r.items() if k != "welcome"}, sort_keys=True))
+            for n, r in (users or {}).items() if isinstance(r, dict)}
 
 
 def handover_package(cfg, me, to, hid, now):
@@ -4020,12 +4044,16 @@ def fed_handover(cfg, to, by, force=False):
             gid = 0
         sb.write_json(HANDOVER_FILE, w, mode=0o640, owner=(0, gid))
         try:
+            # from here `to` may have the request (an answer can be lost): --abandon then needs its own word
+            save_handover_state(dict(handover_state(), asked=int(time.time())))
             res = power_ask(cfg, to, "take-main", {"id": hid}, by, timeout=TAKE_ASK_S)
             if res.get("refused"):
                 save_handover_state(before)
                 err = str(res.get("error") or "no reason").removeprefix(f"{to}: ")
                 return {"ok": False, "error": f"{to} didn't take over: {err}. Nothing changed: {me} is still the "
                                               "main machine."}
+            if res.get("ok"):
+                save_handover_state(dict(handover_state(), accepted=int(time.time())))
             deadline = time.time() + HANDOVER_WAIT_S
             h = {}
             while time.time() < deadline:
@@ -4399,10 +4427,19 @@ def fed_finish_handover(cfg, st, me, now, friends):
         return sbfed.role(sb.load_config())
 
 
-def machines_abandon(cfg, by):
+def handover_abandoned():
+    h = sb.read_json(HANDOVER_ABANDONED, []) or []
+    return [x for x in h if isinstance(x, dict) and sbfed.ID_RE.fullmatch(str(x.get("hid") or ""))] \
+        if isinstance(h, list) else []
+
+
+def machines_abandon(cfg, by, force=False):
     """`box machines main --abandon` (owner): give up a hand-over whose new machine is gone for good, so this one
-    stays the main machine and can hand over again. Refused while the new machine (or its recent roster) shows it
-    as a main machine or as having this hand-over: then it may have taken over."""
+    stays the main machine and can hand over again. Without force it needs proof the new machine didn't take over:
+    its own answer (failed, or no record while a secondary), or, if the take-main was never sent, a roster of it from
+    after the hand-over started showing a secondary without it. force (the new machine is gone for good) skips the
+    proof, never an answer or roster saying it took over. Either way every sync keeps asking (fed_watch_abandoned):
+    if it turns up having taken over, this machine steps down then."""
     with fed_lock(30) as got:
         if not got:
             return {"ok": False, "error": "This machine is busy with a hand-over or a sync. Try again in a minute."}
@@ -4413,23 +4450,86 @@ def machines_abandon(cfg, by):
         if hs.get("stepping"):
             return {"ok": False, "error": f"{hs.get('to')} took over; this machine is finishing stepping down."}
         to, pub = hs.get("to"), sbfed.public_id(hs.get("hid"))
+        started = float(hs.get("started") or hs.get("at") or 0)
+        forced = (" If you are sure it is gone for good, run box machines main --abandon --force: this machine "
+                  f"stays the main one, and if {to} ever comes back having taken over, this machine steps down then.")
         chk = power_ask(cfg, to, "main-check", by=by, timeout=20)
+        h = take_status(chk, pub) if chk.get("ok") else {}
         if chk.get("ok"):
-            if take_status(chk, pub) or chk.get("role") == "primary":
+            if not (h.get("state") == "failed" or (not h and chk.get("role") == "secondary")):
                 return {"ok": False, "error": f"{to} answers and is a main machine or has this hand-over, so it may "
                                               "have taken over. Nothing changed; the next sync settles it."}
         else:
-            d = fed_state()["docs"].get(to)
-            rh = (d or {}).get("handover") or {}
-            if sbfed.fresh(d, now) and (d.get("role") == "primary" or (rh.get("from") == me and rh.get("id") == pub)):
-                return {"ok": False, "error": f"{to} can't be reached, but its roster from the last two days shows it "
-                                              "as a main machine or as having this hand-over. Nothing changed."}
-        save_handover_state({k: v for k, v in hs.items() if k != "pending"} | {"abandoned": int(now), "by": by})
+            d = fed_state()["docs"].get(to) or {}
+            rh = d.get("handover") or {}
+            if d.get("role") == "primary" or (rh.get("from") == me and rh.get("id") == pub):
+                return {"ok": False, "error": f"{to} can't be reached, and its last roster shows it as a main machine "
+                                              "or as having this hand-over. Nothing changed."}
+            if not force and (hs.get("asked") or hs.get("accepted")):
+                return {"ok": False, "error": f"{to} can't be reached, and it was asked to take over, so it may be the "
+                                              "main machine now. Nothing changed; the next sync settles it once "
+                                              f"{to} answers." + forced}
+            if not force and int(d.get("ts") or 0) <= started:  # a roster from before it proves nothing
+                return {"ok": False, "error": f"{to} can't be reached and nothing from it arrived since the hand-over "
+                                              "started, so it may have taken over. Nothing changed." + forced}
+        watch = handover_abandoned()[-(ABANDONED_KEEP - 1):] + [
+            {k: hs[k] for k in ("to", "hid", "at", "started", "users", "invites", "left_out") if k in hs}
+            | {"abandoned": int(now), "by": by, "forced": bool(force and not chk.get("ok"))}]
+        sb.write_json(HANDOVER_ABANDONED, watch, mode=0o600)
+        save_handover_state({"abandoned": int(now), "by": by})  # no "to": rosters stop saying it is handed over
         with contextlib.suppress(OSError):
             os.unlink(HANDOVER_FILE)
-        sb.log_event("main_handover_abandoned", by, to=to)
+        sb.log_event("main_handover_abandoned", by, to=to, forced=bool(force))
         return {"ok": True, "message": f"The hand-over to {to} is given up. {me} stays the main machine and can hand "
-                                       "over again."}
+                                       f"over again. If {to} turns out to have taken over after all, this machine "
+                                       "steps down at its next sync."}
+
+
+def fed_watch_abandoned(cfg, st, me, now, friends):
+    """Each fed-sync: a hand-over given up here (--abandon) whose new machine turns up having taken it (its
+    main-check, or its roster when it can't be asked) is completed: this machine steps down, loudly, since two main
+    machines would leave every other machine following neither. One it says it never took is forgotten."""
+    watch = handover_abandoned()
+    if not watch:
+        return sbfed.role(sb.load_config())
+    with fed_lock(30) as got:
+        if not got:
+            return sbfed.role(sb.load_config())
+        keep = []
+        for w in handover_abandoned():
+            to, pub = w.get("to"), sbfed.public_id(w["hid"])
+            chk = power_ask(cfg, to, "main-check", by="fed-sync", timeout=20)
+            h = take_status(chk, pub) if chk.get("ok") else {}
+            taken = None
+            if h.get("state") == "done":
+                taken = [n for n in h.get("taken") or [] if isinstance(n, str)]
+            elif not chk.get("ok"):
+                d = st["docs"].get(to)
+                rh = (d or {}).get("handover") or {}
+                if sbfed.fresh(d, now) and d.get("role") == "primary" and rh.get("from") == me and rh.get("id") == pub:
+                    taken = [n for n, u in (d.get("users") or {}).items() if isinstance(u, dict)
+                             and u.get("home") == to and (friends.get(n) or {}).get("uid") == u.get("uid")]
+            if taken is None:
+                if chk.get("ok") and (h.get("state") == "failed" or (not h and chk.get("role") == "secondary")):
+                    continue  # it never took it: nothing left to watch
+                keep.append(w)
+                continue
+            hs = handover_state()
+            if sbfed.role(sb.load_config()) != "primary" or hs.get("pending") or hs.get("stepping"):
+                fed_log(st, f"{to} took the main role after all, from the hand-over given up here, but this machine "
+                            "has moved on since (another hand-over): see box machines")
+                sb.log_event("main_handover_abandoned_but_taken", "fed-sync", to=to, stepped_down=False)
+                continue
+            save_handover_state({k: w[k] for k in ("to", "hid", "at", "started", "users", "invites", "left_out")
+                                 if k in w} | {"pending": True, "asked": int(w.get("abandoned") or 0)})
+            fed_step_down(sb.load_config(), to, taken, "fed-sync")
+            fed_log(st, f"{to} took the main role after all (the hand-over given up here with --abandon had reached "
+                        f"it): this machine is a secondary now. Account changes made here since then are not on {to}; "
+                        "redo them there")
+            sb.log_event("main_handover_abandoned_but_taken", "fed-sync", to=to, stepped_down=True)
+        if keep != watch:
+            sb.write_json(HANDOVER_ABANDONED, keep, mode=0o600)
+        return sbfed.role(sb.load_config())
 
 
 def machines_overview(cfg):
@@ -4530,7 +4630,7 @@ def machines_action(cfg, by, req):
     if op == "main-status":
         return machines_main_status(cfg, str(req.get("run") or "")[:32])
     if op == "abandon":
-        return machines_abandon(cfg, by)
+        return machines_abandon(cfg, by, bool(req.get("force")))
     return {"ok": False, "error": "unknown request"}
 
 

@@ -524,9 +524,14 @@ The hand-over runs in the background on both machines; `box machines main` follo
 refuses or fails, nothing changes. If NAME hasn't finished in time, this machine stays the main one and asks NAME at
 every sync; it steps down only once NAME says it took over, and gives up only when NAME says it failed or never got
 the request (it never gives up while NAME can't be reached). Until then, account changes on this machine (sign-ups,
-invites, suspending, access, limits) are refused with "try again in a few minutes". If NAME is gone for good,
-`box machines main --abandon` on this machine drops the hand-over and keeps this machine the main one (refused while
-NAME answers or recently said it is a main machine). A machine that is turned off, runs out of memory or
+invites, resuming, access, limits) are refused with "try again in a few minutes"; suspending and removing a friend
+still work (redo them on NAME afterwards: the step-down names them). If NAME is gone for good,
+`box machines main --abandon` on this machine drops the hand-over and keeps this machine the main one. It needs
+NAME's own word that it didn't take over; when NAME can't be reached and was already asked, only
+`box machines main --abandon --force` gives it up (ask the owner first: NAME may be the main machine already). Either
+way this machine keeps checking: if NAME turns out to have taken over, this machine becomes a secondary at its next
+sync, and account changes made here meanwhile have to be redone on NAME. A machine that is turned off, runs out of
+memory or
 restarts in the middle finishes or undoes its part at its next sync, so the two always end with one main machine. As
 an agent: run it without `--yes`, tell the person what moves, and only after their yes run
 `box machines main NAME --yes`.

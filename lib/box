@@ -1850,7 +1850,7 @@ def machines_main(a):
     if ME.pw_name not in sb.admin_users(CFG):
         sys.exit("box machines main: only the owner can change which machine is the main one.")
     if getattr(a, "abandon", False):
-        res = admin_request({"action": "machines", "op": "abandon"}, 60)
+        res = admin_request({"action": "machines", "op": "abandon", **({"force": True} if a.force else {})}, 60)
         if a.json:
             print(json.dumps(res))
             sys.exit(0 if res.get("ok") else 1)
@@ -1859,7 +1859,7 @@ def machines_main(a):
         print(res.get("message"))
         return
     if not a.key:
-        sys.exit("usage: box machines main NAME  |  box machines main --abandon")
+        sys.exit("usage: box machines main NAME  |  box machines main --abandon [--force]")
     name = a.key.lower()
     if not a.yes:
         if a.json or not sys.stdin.isatty():

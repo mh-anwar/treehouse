@@ -33,7 +33,7 @@ class ArchiveFirst(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, tar_rc, "", "tar: /home/amy: Cannot open")
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
-        with mock.patch.object(adm, "friend_record", lambda cfg, n: ({"users": {}}, {"uid": 4321})), \
+        with mock.patch.object(adm, "friend_record", lambda cfg, n, **kw: ({"users": {}}, {"uid": 4321})), \
                 mock.patch.object(adm.pwd, "getpwnam", lambda n: pw), \
                 mock.patch.object(adm, "run", fake_run), \
                 mock.patch.object(adm, "stop_everything", lambda n: None), \
