@@ -35,6 +35,7 @@ sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", "/usr/lib/sharedbox"))
 import sbcommon as sb  # noqa: E402
 import sbcheckq  # noqa: E402
 import sbconnect  # noqa: E402
+import sbpower  # noqa: E402
 import sbrunning  # noqa: E402
 import sbwhere  # noqa: E402
 
@@ -1547,7 +1548,8 @@ OWNER_ACTIONS = ("serve-ctl", "serve-logs", "shared-ctl", "shared-logs", "runnin
                  "peer-code", "logout", "peer-logout", "account-share",  # per-machine AI accounts (Account tab)
                  "skills-repo",  # the Account tab's "Your skills"
                  "serve-describe", "shared-describe", "running-ok", "project-keep", "issues",  # finish a job in place
-                 "friend-suspend", "friend-resume", "friend-remove", "invite-revoke")  # the Friends tab
+                 "friend-suspend", "friend-resume", "friend-remove", "invite-revoke",  # the Friends tab
+                 "power")  # the Machines tab's Turn on / Turn off
 
 
 def last_active(rows, name, step, floor=0.05):
@@ -1968,9 +1970,9 @@ def machine_rows(allowed=None):
     return out
 
 
-def machines_tab(owner, allowed, where, base, links=None):
+def machines_tab(owner, allowed, where, base, links=None, btn=None, slot=None):
     try:
-        return (machines_section(owner, allowed, display_names(where), links)
+        return (machines_section(owner, allowed, display_names(where), links, btn=btn, slot=slot)
                 + f"<p class='sub'>Which Claude, ChatGPT and Google Gemini accounts are signed in on each machine: "
                   f"<a href='{base}/me?tab=account#account'>Account</a>.</p>")
     except Exception as ex:  # noqa: BLE001 - a bad peer answer must never take the page down
@@ -2028,13 +2030,66 @@ def link_lines(name, here, owner, links):
     return out[:4]
 
 
-def machines_section(owner=False, allowed=None, names=None, links=None):
+def power_hold(power, name):
+    """Who turned this machine off on purpose ("?" if not known), or "" (lib/sbpower.py)."""
+    if not sbpower.hold_active(power.get("holds") or {}, power.get("machines") or {}, name):
+        return ""
+    return str(((power.get("holds") or {}).get(name) or {}).get("by") or "?")
+
+
+def power_controls(btn, name, here, state, power):
+    """A machine card's Turn on / Turn off (the owner's only; treehouse never turns a machine off by itself).
+    Turn off first asks what runs there (power-ask), and the confirmation card says it before anything happens."""
+    e = html.escape
+    rep = (power.get("machines") or {}).get(name)
+    if state == "online":
+        return ("<div class='mf'>" + btn("power", "Turn off", name, extra="<input type='hidden' name='op' value='ask'>",
+                                         small=True, primary=False) + "</div>")
+    if state != "offline":
+        return ""
+    macs, why = sbpower.wake_target(rep) if rep else ([], "")
+    if rep is None:
+        return ("<div class='mf sub'>It can be turned on from here once it has run this treehouse version for a few "
+                "minutes; until then, use its power button.</div>")
+    if not macs:
+        return f"<div class='mf sub'>It can't be turned on over the network: {e(why)}. Use its power button.</div>"
+    note = f"<div class='sub' style='margin-top:6px'>It may not work: {e(why)}.</div>" if why else ""
+    return ("<div class='mf'>" + btn("power", "Turn on", name, extra="<input type='hidden' name='op' value='wake'>",
+                                     small=True) + note + "</div>")
+
+
+def power_confirm_card(res, btn):
+    """Turn off, second step: what runs on that machine for every account, the warnings, then the button."""
+    e = html.escape
+    box = str(res.get("box") or "")
+    accts = res.get("accounts") or []
+    rows = []
+    for a in accts[:20]:
+        items = ", ".join(f"{e(sbrunning.KIND_LABEL.get(i.get('kind'), str(i.get('kind') or '')).lower())} "
+                          f"{e(sb.printable(str(i.get('name') or ''))[:60])}" for i in a.get("items") or [])
+        more = f" and {a['more']} more" if a.get("more") else ""
+        rows.append(f"<li><b>{e(str(a.get('user') or '?'))}</b>: {items}{more}</li>")
+    running = (f"<p>Running on {e(box)} now:</p><ul style='margin:0 0 10px'>{''.join(rows)}</ul>" if rows else
+               f"<p>Nothing of anyone's is running on {e(box)} now.</p>")
+    lines = [f"{b[:1].upper() + b[1:]} is running there: wait for it to finish if you can."
+             for b in res.get("busy") or []] + [str(w) for w in res.get("warnings") or []]
+    warn = "".join(f"<p><span class='dot warn'></span>{e(w)}</p>" for w in lines)
+    return (f"<div class='cfb'><p><b>Turn off {e(box)}?</b></p>{running}{warn}"
+            "<p class='sub'>Everything there stops cleanly and files are kept. Servers and databases start again "
+            "when it's turned on; agent sessions don't.</p><div class='cfa'>"
+            + btn("power", f"Turn off {box}", box, extra="<input type='hidden' name='op' value='off'>", small=True,
+                  danger=True)
+            + "<a href='?tab=machines#machines' class='cfx'>Cancel</a></div></div>")
+
+
+def machines_section(owner=False, allowed=None, names=None, links=None, btn=None, slot=None):
     """The Machines tab: one card per machine this viewer has an account on, with live CPU, memory (in use, not
-    cache), disk, load and who is active. The owner also sees the treehouse version and links to each machine.
-    T3 links with a machine that keep failing show on its card (link_lines)."""
+    cache), disk, load and who is active. The owner also sees the treehouse version and links to each machine,
+    and Turn on / Turn off (power_controls). T3 links with a machine that keep failing show on its card."""
     e = html.escape
     names = names or {}
     rows = machine_rows(allowed)
+    power = sbpower.read_power(os.path.join(sb.STATE_DIR, sbpower.POWER_REL)) if owner and btn else {}
     cards = []
     for name, ip, here, d, st in rows:
         off_note = ""
@@ -2047,6 +2102,9 @@ def machines_section(owner=False, allowed=None, names=None, links=None):
         else:
             seen = f"Last seen {ago_text(st['seen'])}. " if st.get("seen") else ""
             why = OFFLINE_WHY.get(st["why"], st["why"][:1].upper() + st["why"][1:] + ".")
+            hold = power_hold(power, name)
+            if hold and st["why"] == "not reachable":
+                why = f"Turned off on purpose{' by ' + hold if hold != '?' else ''}; it stays off until it's turned on."
             state = '<span class="dot bad"></span>Offline'
             off_note = (f"<p class='sub' style='margin:8px 0 0'>{e(seen)}{e(why)} Nothing on {e(here_name())} is "
                         "affected: your files, servers and agents here keep working.</p>")
@@ -2102,14 +2160,16 @@ def machines_section(owner=False, allowed=None, names=None, links=None):
             print(f"machines links: {ex!r}", file=sys.stderr, flush=True)
             lk = []
         lk = "".join(f"<div class='mf sub'><span class='dot warn'></span>{e(x)}</div>" for x in lk)
+        pw = power_controls(btn, name, here, st["state"], power) if owner and btn else ""
         cards.append(f'<div class="mach card"><div class="mh"><h3>{e(name)}</h3><div class="mst">{state}</div></div>'
-                     f'{off_note}{body}{extra}{lk}</div>')
+                     f'{off_note}{body}{extra}{lk}{pw}</div>')
     n = len(rows)
     intro = ("The computers your account is on. Your agents run on the machine you open T3 on; each has its own "
              "memory and disk, and your files stay on that machine." if not owner else
              "Every treehouse machine you run. Friends see the ones they have an account on.")
-    return ("<div class='blk' id='machines'><h2>Machines <span class='sub' style='font-weight:400'>"
+    return ("<div class='blk' id='machines' data-card='machines'><h2>Machines <span class='sub' style='font-weight:400'>"
             f"{plural(n, 'machine')}, updated every 30 seconds</span></h2><p class='sub' style='margin-top:-4px'>{intro}</p>"
+            + ((slot or NO_SLOT)("machines") if owner and btn else "")
             + "<div class='mgrid'>" + "".join(cards) + "</div><p class='sub'>Numbers here are for the whole machine, everyone together; your own "
             "use is on the Account tab. Memory counts what programs really hold, not the cache the system frees by "
             f"itself. The state word is {LEVEL_SCALE}.</p></div>")
@@ -2351,7 +2411,8 @@ VIEW_PLACE = {"running-ctl": ("servers", "running"), "serve-ctl": ("servers", "s
               "serve-describe": ("servers", "servers"), "shared-describe": ("servers", "shared"),
               "running-ok": ("home", "needs"), "project-keep": ("home", "needs"), "issues": ("account", "account"),
               "friend": ("people", "friends"), "invite-revoke": ("people", "invite"),
-              "telegram-setup": ("settings", "telegram-setup"), "request-update": ("settings", "update")}
+              "telegram-setup": ("settings", "telegram-setup"), "request-update": ("settings", "update"),
+              "power": ("machines", "machines"), "power-ask": ("machines", "machines")}
 CARD_RE = re.compile(r"[a-z][a-z-]{0,30}")
 
 
@@ -2435,6 +2496,8 @@ def result_html(res, btn, tok, base):
         return telegram_link_card(res, tok, base)
     if view == "peer-login" and res.get("ok"):
         return peer_card(res, tok, base)
+    if view == "power-ask" and res.get("ok"):
+        return power_confirm_card(res, btn)
     return portal_result(res, btn, base)
 
 
@@ -2599,7 +2662,7 @@ def owner_page(ip, who, name, rec, result=None, rng="24h", tab="", card="", pre=
             parts.append(servers_section(st, shared, btn, base, own_public=False, slot=slot))
             parts.append(running_section(name, rec, st, btn, slot))
         elif tab == "machines":
-            parts.append(machines_tab(True, None, where, base))
+            parts.append(machines_tab(True, None, where, base, btn=btn, slot=slot))
         elif tab == "account":
             logins = st.get("logins") or {}
             rows = [r for r in [owner_app_row(st, logins, btn, base)] + owner_login_rows(st, logins, btn)
@@ -3840,11 +3903,16 @@ def portal_result(res, btn, base=""):
         return logs_card(res, btn, base)
     if view == "boost":  # older pages: boosts are gone, root explains why
         return notice(e(str(res.get("message") or "Memory limits are automatic now.")))
+    if view == "power":  # turning on or off has only started: in progress, not a check mark
+        msg = sb.printable(str(res.get("message") or "Done."))[:300]
+        if res.get("_busy") and "wake signal" in msg:
+            msg += " It usually takes a minute or two to start; its card shows Online when it's back."
+        return notice(e(msg), "busy" if res.get("_busy") else "ok")
     if view == "projects":  # "Keep on all machines" only queues the first copy: in progress, not a check mark
         return notice(e(sb.printable(str(res.get("message") or "Done."))[:300]), "busy" if res.get("_busy") else "ok")
     if view in ("hackathon", "msg", "where", "telegram", "telegram-setup", "restore", "team", "ai-account",
                 "serve-set", "running-any", "serve-describe", "shared-describe", "running-ok", "project-keep",
-                "issues", "friend", "invite-revoke"):
+                "issues", "friend", "invite-revoke", "power"):
         return notice(e(sb.printable(str(res.get("message") or "Done."))[:300]))
     if view.endswith("-ctl") or view == "request-update":
         msg = res.get("message") or f"{res.get('key', '')}: done"
@@ -4006,8 +4074,34 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.send(404, page("not found", "<p>not found</p>"))
 
+    def peer_power(self):
+        """Root on another machine (BOXES) asks this one to report what runs here, turn off, send a wake signal or
+        note a machine turned off on purpose (lib/sbpower.py). This process only passes the signed request to root,
+        which checks the signature, the sender's address, the time and the nonce."""
+        ip = self.client_address[0]
+        if not peer_allowed(ip):
+            return self.send(403, '{"error": "not a box in BOXES"}', "application/json")
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = -1
+        if not 0 <= n <= 16384:
+            return self.send(413, '{"error": "too large"}', "application/json")
+        try:
+            wire = json.loads(self.rfile.read(n) or b"{}")
+        except ValueError:
+            return self.send(400, '{"error": "bad request"}', "application/json")
+        if not isinstance(wire, dict):
+            return self.send(400, '{"error": "bad request"}', "application/json")
+        res = spool_call({"action": "peer-power", "wire": {"doc": str(wire.get("doc") or "")[:16000],
+                                                           "sig": str(wire.get("sig") or "")[:4000]},
+                          "ip": ip}, wait=60)
+        self.send(200, json.dumps(res), "application/json")
+
     def do_POST(self):
         path = urllib.parse.urlsplit(self.path).path
+        if path == "/api/peer/power":
+            return self.peer_power()
         if path not in ("/join", "/me"):
             return self.send(404, "not found", "text/plain")
         host = self.headers.get("Host")
@@ -4167,6 +4261,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self.after_post(ip, who, name, rec, {"ok": False, "error": "unknown action", "_view": "issues"})
             res = portal_call(ip, who, "issues", op=op)
             return self.after_post(ip, who, name, rec, dict(res, _view="issues"))
+        if who.get("owner") and action == "power":  # the Machines tab's Turn on / Turn off (lib/sbpower.py)
+            op = form.get("op", "")
+            if op not in ("ask", "off", "wake") or not sb.BOX_NAME_RE.fullmatch(key):
+                return self.after_post(ip, who, name, rec, {"ok": False, "error": "unknown machine", "_view": "power"})
+            res = portal_call(ip, who, "power", op="status" if op == "ask" else op, box=key)
+            if op == "ask":
+                return self.after_post(ip, who, name, rec, dict(res, _view="power-ask", box=key))
+            return self.after_post(ip, who, name, rec, dict(res, _view="power", _busy=bool(res.get("ok"))
+                                                            and not res.get("online")))
         if who.get("owner") and action in ("friend-suspend", "friend-resume", "friend-remove", "invite-revoke"):
             ok = re.fullmatch(r"[0-9a-f]{12,128}", key) if action == "invite-revoke" else \
                 re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", key)

@@ -1331,7 +1331,8 @@ TOPIC_LINES = {  # `box help`: one line per topic (a test checks every topic has
     "requests": "asking the owner for a program or a change; problem reports",
     "friends": "(owner) friends, invites, requests, the machine list",
     "lean": "finding and fixing wasted memory and CPU",
-    "tune": "how efficient the machine itself is",
+    "tune": "how efficient the machine itself is, and its BIOS settings for a server",
+    "power": "(owner) turning machines on and off from another one",
     "network": "how the machine recovers its network by itself",
     "docker": "rootless Docker for your account",
     "hackathon": "hackathon mode: what changes while it's on",
@@ -1578,6 +1579,109 @@ def tune_shell(home=None):
                        "Your files are back as they were.")
     return True, (f"Shell start: {before_ms:.0f} ms -> {after_ms:.0f} ms (every command an agent runs pays this). "
                   f"Same Node: {after_node or 'none'}. Changed: {', '.join('~/' + f for f in files)}; backup in {backup}.")
+
+
+# ---------- turning the owner's machines on and off (lib/sbpower.py; owner only) ----------
+
+def power_owner_only(what):
+    if ME.pw_name not in sb.admin_users(CFG):
+        sys.exit(f"box {what}: only the owner can turn machines on and off.")
+
+
+def power_is_online(name):
+    """Does Tailscale see this machine (a name in BOXES) online now?"""
+    ip = sb.boxes(CFG).get(name)
+    st = sb.tailscale_status() or {}
+    return bool(ip) and any(p.get("Online") and ip in (p.get("TailscaleIPs") or ())
+                            for p in (st.get("Peer") or {}).values())
+
+
+def cmd_power(a):
+    """`box power`: every machine, on or off, and whether it can be turned on over the network."""
+    power_owner_only("power")
+    res = admin_request({"action": "power", "op": "list"}, 60)
+    if a.json or not res.get("ok"):
+        print(json.dumps(res)) if a.json else sys.exit(res.get("error") or "that didn't work")
+        return
+    for m in res.get("machines") or []:
+        state = "on" if m["online"] else ("off (turned off on purpose)" if m.get("held") else "off")
+        tags = [t for t, on in (("this machine", m["here"]), ("main machine", m["hub"])) if on]
+        if m["can_wake"] and m["senders"]:
+            wake = "can be turned on from " + ", ".join(m["senders"])
+        elif m["can_wake"]:
+            wake = "no machine that's on shares its network, so only its power button turns it on"
+        else:
+            wake = f"can't be turned on over the network: {m['wake_why'] or 'it never reported its network card'}"
+        print(f"{m['name']}: {state}" + (f" ({', '.join(tags)})" if tags else "") + f". {wake[:1].upper() + wake[1:]}.")
+    print("\nbox wake NAME turns one on; box shutdown NAME turns one off (it shows what runs there first).")
+
+
+def cmd_wake(a):
+    """`box wake NAME`: send it the wake signal (from a machine on its network), then wait until it's back."""
+    power_owner_only("wake")
+    res = admin_request({"action": "power", "op": "wake", "box": a.name}, 90)
+    if not res.get("ok"):
+        if a.json:
+            print(json.dumps(res))
+            sys.exit(1)
+        sys.exit(res.get("error") or "that didn't work")
+    if res.get("online") or a.no_wait:
+        print(json.dumps(res) if a.json else res.get("message"))
+        return
+    if not a.json:
+        print(res.get("message") + f" Waiting up to {a.wait // 60} min for it to come back...", flush=True)
+    t0 = time.time()
+    while time.time() - t0 < a.wait:
+        time.sleep(5)
+        if power_is_online(a.name):
+            took = int(time.time() - t0)
+            msg = f"{a.name} is on (answered after {took // 60} min {took % 60} s)."
+            print(json.dumps(dict(res, online=True, after_s=took, message=msg)) if a.json else msg)
+            return
+    msg = (f"{a.name} hasn't come back after {a.wait // 60} min. It may need Wake-on-LAN allowed in its BIOS, a "
+           "cable in its wired port, or its power button.")
+    if a.json:
+        print(json.dumps(dict(res, ok=False, online=False, error=msg)))
+        sys.exit(1)
+    sys.exit(msg)
+
+
+def cmd_shutdown(a):
+    """`box shutdown NAME`: show what runs there for every account and the warnings, ask, then turn it off cleanly."""
+    power_owner_only("shutdown")
+    st = admin_request({"action": "power", "op": "status", "box": a.name}, 60)
+    if not st.get("ok"):
+        sys.exit(st.get("error") or "that didn't work")
+    accts = st.get("accounts") or []
+    if a.json and not a.yes:
+        print(json.dumps(st))
+        return
+    if not a.json:
+        if accts:
+            print(f"Running on {a.name} now:")
+            for ac in accts:
+                items = ", ".join(f"{sbrunning.KIND_LABEL.get(i['kind'], i['kind']).lower()} {i['name']}"
+                                  for i in ac["items"])
+                print(f"  {ac['user']}: {items}" + (f" and {ac['more']} more" if ac.get("more") else ""))
+        else:
+            print(f"Nothing of anyone's is running on {a.name} now.")
+        for b in st.get("busy") or []:
+            print(f"Warning: {b} is running there; wait for it to finish if you can.")
+        for w in st.get("warnings") or []:
+            print(f"Warning: {w}")
+    if not a.yes:
+        if not sys.stdin.isatty():
+            sys.exit(f"Nothing was turned off. Show the person the list above; with their yes, run: "
+                     f"box shutdown {a.name} --yes")
+        if input(f"Turn off {a.name}? Type its name to confirm: ").strip().lower() != a.name:
+            sys.exit("Nothing was turned off.")
+    res = admin_request({"action": "power", "op": "off", "box": a.name}, 90)
+    if a.json:
+        print(json.dumps(dict(res, running=accts, warnings=st.get("warnings") or [])))
+        sys.exit(0 if res.get("ok") else 1)
+    if not res.get("ok"):
+        sys.exit(res.get("error") or "that didn't work")
+    print(res.get("message") + f" Turn it on again with: box wake {a.name}")
 
 
 def cmd_tune_shell():
@@ -7165,6 +7269,20 @@ def build_parser():
     x.add_argument("--hours", type=float, help="or: hold for this many hours (default 24)")
     x.add_argument("--json", action="store_true")
     x.set_defaults(fn=cmd_reboot)
+    x = s.add_parser("power", help="(owner) every machine, on or off, and whether it can be turned on remotely")
+    x.add_argument("--json", action="store_true")
+    x.set_defaults(fn=cmd_power)
+    x = s.add_parser("wake", help="(owner) turn a machine on over the network, then wait until it's back")
+    x.add_argument("name", type=str.lower)
+    x.add_argument("--wait", type=int, default=300, help="seconds to wait for it (default 300)")
+    x.add_argument("--no-wait", action="store_true", help="send the wake signal and return")
+    x.add_argument("--json", action="store_true")
+    x.set_defaults(fn=cmd_wake)
+    x = s.add_parser("shutdown", help="(owner) turn a machine off cleanly; shows what runs there first and asks")
+    x.add_argument("name", type=str.lower)
+    x.add_argument("--yes", action="store_true", help="agents: only after the person said yes to the list")
+    x.add_argument("--json", action="store_true")
+    x.set_defaults(fn=cmd_shutdown)
     x = s.add_parser("tune", help="how efficient the machine itself is (kernel, memory, disk, network); read-only")
     x.add_argument("op", nargs="?", help="shell (speed up your shell start) | disable|enable NAME (owner only)")
     x.add_argument("unit", nargs="?")

@@ -55,6 +55,7 @@ DASHBOARD = {
     "running-stop-any": "running", "serve-set": "serve", "serve-describe": "serve", "shared-describe": "shared",
     "running-ok": "running", "project-keep": "projects", "issues": "issue", "friend-suspend": "friends",
     "friend-resume": "friends", "friend-remove": "friends", "invite-revoke": "friends",
+    "power": "power",  # Turn on / Turn off: box power, box wake NAME, box shutdown NAME
 }
 
 

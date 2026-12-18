@@ -363,6 +363,15 @@ A frozen box restarts by itself: `box tune` shows the hardware watchdog (systemd
 board after a minute), kernel panic/lockup -> reboot settings, earlyoom (stops the biggest heavy job before RAM runs
 out, never agents) and why the box last restarted. If it says the box restarted by itself, tell the user.
 The network heals itself too (`box help network`).
+BIOS settings for a server: where Linux can change the BIOS (most HP, Dell and Lenovo business machines from about
+2018 on), treehouse sets what a machine nobody sits at needs: turn on after a power cut, Wake-on-LAN (and the deep
+off state that blocks it off), hardware virtualization, no prompt at startup after a disk or memory change, UEFI-only
+start (only when the system already starts that way; Secure Boot is left as it is), and the sound card, speaker,
+microphone, card reader and boot beeps off. The network card, USB, M.2 and SATA are never touched. Changes take
+effect at the next restart; treehouse never restarts for them. With a BIOS password set it only reports; a setting
+the BIOS refuses is reported and not retried for 30 days. Older machines can't be changed from Linux: `box tune`
+then shows nothing about the BIOS. The owner can choose report-only or off (FIRMWARE_TUNE=report|off in
+sharedbox.conf; default auto).
 
 @@ network
 Machines are often out of reach, so the network comes back by itself; nobody needs to be at the keyboard.
@@ -448,6 +457,20 @@ AI sign-ins are per machine (each may have its own account): `box boxes setup` l
 `box login claude --on NAME` prints a link (`box help logins`). The user only clicks the link.
 Files are NOT shared between machines: push to git, use `box run`, or keep a project on every machine
 (`box help projects`).
+
+@@ power
+Owner only: turning the machines on and off from another one. Treehouse never turns a machine off by itself.
+- `box power` lists every machine: on or off, and whether it can be turned on over the network (and from where).
+- `box wake NAME` turns one on with Wake-on-LAN, sent from a machine on the same network (this one, or another that
+  is on), then waits until it answers (`--no-wait`, `--wait SECONDS`, `--json`). It needs a cable in that machine's
+  wired port (Wi-Fi can't wake a machine) and Wake-on-LAN allowed in its BIOS (`box help tune`).
+- `box shutdown NAME` shows what runs there for every account and warns when it's the main machine (the public
+  dashboard, sign-ups and invites stop) or when nothing would be left on to turn the others back on; then it asks.
+  As an agent: run it without `--yes`, show the person the list and warnings, and only after their yes run
+  `box shutdown NAME --yes`. It turns off cleanly about 15 seconds later.
+- The owner's dashboard has the same: Turn on / Turn off on each machine's card (Machines tab).
+- A machine turned off this way stays off: the other machines don't wake it (they do wake one that drops off by
+  itself, like after a power cut) until it's turned on again.
 
 @@ projects
 Projects on all the user's machines: the same git repo in the same folder (`~/<name>`) on every machine they have, so the
@@ -610,5 +633,6 @@ Owner only (their Settings and admin tabs): Telegram bot `box telegram setup` (p
 never as an argument; the user creates the bot in Telegram with /newbot and sends you the token through a private
 secret prompt if your app has one) and `box telegram off`; hackathon mode `box hackathon on --hours N [--users a,b]`
 / `off`; update treehouse `box friends update`; invite `box invite --email E --note "who"`, unused invite links
-`box friends invites [cancel ID]`; friends' requests and accounts `box friends ...`; reboots `box reboot hold|resume`.
+`box friends invites [cancel ID]`; friends' requests and accounts `box friends ...`; reboots `box reboot hold|resume`;
+turning machines on and off `box power`, `box wake NAME`, `box shutdown NAME` (`box help power`).
 Every other command, one line each: `box help commands`.

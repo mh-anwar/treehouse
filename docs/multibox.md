@@ -189,6 +189,24 @@ project from its remote, or fetches and fast-forwards a copy that is clean and h
 else at that path is skipped and reported, never overwritten or deleted; off only stops the syncing. Each copy is
 registered in that person's T3 there with `t3 project add PATH --title NAME` (once; "already exists" counts).
 
+## Turning machines on and off (lib/sbpower.py)
+
+The owner turns any machine on or off from another one: `box power` (list), `box wake NAME`, `box shutdown NAME`,
+and Turn on / Turn off on each card of the dashboard's Machines tab. Treehouse never turns a machine off by itself.
+- Each machine puts its wired ports (MACs, cable or not) and IPv4 LANs in its signed roster; fed-sync writes every
+  machine's last report to `/var/lib/sharedbox/fed/power.json` (0644), so the others still know it once it's off.
+- Turn on = a Wake-on-LAN magic packet, sent from a machine on the same LAN (the one asked if it is, else another
+  that is on, asked by its root). Wake-on-LAN must be allowed in the BIOS (sharedbox-tune sets it where Linux can
+  reach the BIOS) and on the wired port (net-guard, every boot). Wi-Fi can't wake a machine.
+- Turn off: root on the asking machine sends a request signed with its roster key (ssh-keygen -Y, namespace
+  `treehouse-power`; allowed_signers lines get that namespace added) to the target's sharedbox-web
+  (`POST /api/peer/power`, BOXES addresses only), which hands it to sharedbox-admin: signature by the named machine,
+  sent from its BOXES address, addressed here, at most 2 minutes old, nonce not seen before. The target first tells
+  every machine that is on that it's being turned off on purpose (a "hold"), then powers off cleanly 15 s later.
+- Holds stop net-guard's automatic waking (it wakes a machine that drops off by itself, e.g. after a power cut). A
+  hold is carried in the rosters (so a machine that was off at the time learns it) and ends by itself once the held
+  machine publishes a newer roster, i.e. it came back on; `box wake` clears it at once on the asking machine.
+
 ## Next
 
 **Janitor**: prune `~/.sharedbox/mirror/*` untouched for 7 days (core agent's area). Mirrors are caches:
