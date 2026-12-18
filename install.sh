@@ -504,19 +504,27 @@ else
     do_ systemctl disable --now sharedbox-gate.service 2>/dev/null || true
 fi
 # one tunnel connector for the whole fleet: two machines running one would split every request between them, so
-# the guard refuses while another machine runs it (its roster says so, or Cloudflare lists a live connector)
+# the guard refuses while another machine runs it (its roster says so, or Cloudflare lists a live connector).
+# Guard answers: 0 go ahead, 1 another machine runs it, 2 couldn't tell (the connector is left as it is)
+CF_GUARD=0
 if [[ -n $PUBLIC_URL && $PUBLIC_MODE == cloudflare && -e $CF_ENV ]] && command -v cloudflared >/dev/null \
-        && { [[ $APPLY != 1 ]] || "$LIB/sharedbox-admin" cloudflare guard "${TAKE_OVER[@]}"; }; then
+        && [[ $APPLY == 1 ]]; then
+    "$LIB/sharedbox-admin" cloudflare guard "${TAKE_OVER[@]}" || CF_GUARD=$?
+fi
+if [[ -n $PUBLIC_URL && $PUBLIC_MODE == cloudflare && -e $CF_ENV ]] && command -v cloudflared >/dev/null \
+        && (( CF_GUARD == 0 )); then
     do_ systemctl enable sharedbox-cloudflared.service
     do_ systemctl restart sharedbox-cloudflared.service
     # GitHub's webhook for skills repos past Access (one path; idempotent); without it they pull hourly
     do_ timeout 60 "$LIB/sharedbox-admin" cloudflare hooks || warn "GitHub's webhook path isn't open yet; skills repos pull hourly"
-elif [[ -n $PUBLIC_URL && $PUBLIC_MODE == cloudflare && -e $CF_ENV ]] && command -v cloudflared >/dev/null; then
+elif [[ -n $PUBLIC_URL && $PUBLIC_MODE == cloudflare && -e $CF_ENV ]] && (( CF_GUARD == 1 )); then
     warn "public site: not started on this machine because another machine runs it (see above; --take-over-public-site takes it over)"
     # and not at the next boot either: an enabled unit would start a second connector then
     if systemctl is-enabled -q sharedbox-cloudflared.service 2>/dev/null; then
         do_ systemctl disable --now sharedbox-cloudflared.service
     fi
+elif [[ -n $PUBLIC_URL && $PUBLIC_MODE == cloudflare && -e $CF_ENV ]] && (( CF_GUARD != 0 )); then
+    warn "public site: couldn't check whether another machine runs it, so it is left as it is here; run the installer again"
 elif [[ $PUBLIC_MODE != cloudflare || -z $PUBLIC_URL ]]; then
     if systemctl is-enabled -q sharedbox-cloudflared.service 2>/dev/null; then
         do_ systemctl disable --now sharedbox-cloudflared.service

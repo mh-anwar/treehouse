@@ -579,6 +579,8 @@ def add_parsers(s, sb, cfg, user, home, box_bin, main_fn=None, roles_fn=None):
     x.add_argument("key", nargs="?", help="login: claude | codex | gh; main: the machine")
     x.add_argument("--yes", action="store_true", help="main: only after the person said yes")
     x.add_argument("--force", action="store_true", help="main: even if the two machines run different versions")
+    x.add_argument("--abandon", action="store_true",
+                   help="main: give up a hand-over whose new machine is gone for good (refused if it may have taken over)")
     x.add_argument("--on", metavar="NAME", help="login: which machine")
     x.add_argument("--code", help="login: the code the browser showed (Claude)")
     x.add_argument("--wait", action="store_true", help="login: wait for a device login to finish")

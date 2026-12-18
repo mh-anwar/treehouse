@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -172,7 +173,9 @@ class Package(unittest.TestCase):
         h = adm.roster_handover(hs)
         self.assertEqual(h["id"], f.public_id(HID))
         self.assertNotEqual(h["id"], HID)
-        self.assertIsNone(adm.roster_handover(dict(hs, pending=True)))       # nothing while it runs
+        # while it runs: "handing over", so no machine reads this one as the main machine still
+        self.assertEqual(adm.roster_handover(dict(hs, pending=True)),
+                         {"to": "oakbox", "at": NOW, "id": f.public_id(HID), "pending": True})
         self.assertIsNone(adm.roster_handover({"from": "x", "hid": HID, "at": NOW, "state": "taking"}))
 
     def test_public_sites(self):
@@ -249,15 +252,53 @@ class TunnelGuard(unittest.TestCase):
                 mock.patch.object(adm, "fed_me", lambda c: "birchbox"), \
                 mock.patch.object(sbcloudflare, "client", lambda cfg: None), \
                 mock.patch.object(sbcloudflare, "tunnel_connectors", tc), \
-                mock.patch.object(adm, "own_connector_ids", lambda: set(own)), \
+                mock.patch.object(adm, "own_connector_ids", lambda: None if own is None else set(own)), \
                 contextlib.redirect_stderr(io.StringIO()):
             return adm.public_guard(cfg)
 
-    def test_cloudflares_answer_wins(self):
+    def test_both_count(self):
         now = int(time.time())
         docs = {"oakbox": roster("oakbox", "primary", ts=now, public="tun1")}
-        self.assertEqual(self.guard(docs, conns=[]), "")  # the roster says so, Cloudflare sees no connector
+        # oakbox's connector is reconnecting: Cloudflare lists none for a moment, its roster still counts
+        self.assertIn("oakbox runs", self.guard(docs, conns=[]))
         self.assertIn("running connector", self.guard({}, conns=[{"id": "c9", "origin_ips": ["198.51.100.1"]}]))
+        self.assertEqual(self.guard({}, conns=[]), "")
+
+    def test_not_knowing_never_switches_the_public_site_off(self):
+        conn = [{"id": "11111111-2222-3333-4444-555555555555", "origin_ips": ["198.51.100.1"]}]
+        with self.assertRaises(adm.GuardUnknown):  # its own log unreadable: can't tell its connector from another's
+            self.guard({}, conns=conn, own=None)
+        self.assertEqual(self.guard({}, conns=[], own=None), "")  # nothing listed: nothing to tell apart
+        for boom in (adm.GuardUnknown("log unreadable"), RuntimeError("bug")):
+            def raise_(cfg, e=boom):
+                raise e
+            with mock.patch.object(adm, "public_guard", raise_), contextlib.redirect_stdout(io.StringIO()) as out, \
+                    self.assertRaises(SystemExit) as ex:
+                adm.cmd_cloudflare_guard({}, type("A", (), {"take_over": False})())
+            self.assertEqual(ex.exception.code, 2)
+            self.assertIn("leaving it as it is", out.getvalue())
+        with mock.patch.object(adm, "public_guard", lambda cfg: "oakbox runs the public site"), \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as ex:
+            adm.cmd_cloudflare_guard({}, type("A", (), {"take_over": False})())
+        self.assertEqual(ex.exception.code, 1)
+
+    def test_own_connector_ids_read_since_this_boot(self):
+        seen = []
+
+        def fake(cmd, **kw):
+            seen.append(cmd)
+            return type("R", (), {"returncode": 0, "stdout": "INF Generated Connector ID: "
+                                                             "11111111-2222-3333-4444-555555555555\n"})()
+        with mock.patch.object(adm, "run", fake):
+            self.assertEqual(adm.own_connector_ids(), {"11111111-2222-3333-4444-555555555555"})
+        self.assertIn("-b", seen[0])
+        self.assertFalse(any(str(x).startswith("--since") for x in seen[0]))  # a connector up for days still counts
+        with mock.patch.object(adm, "run", lambda cmd, **kw: type("R", (), {"returncode": 1, "stdout": ""})()):
+            self.assertIsNone(adm.own_connector_ids())
+        def gone(cmd, **kw):
+            raise OSError("no journalctl")
+        with mock.patch.object(adm, "run", gone):
+            self.assertIsNone(adm.own_connector_ids())
 
     def test_this_machines_own_connector_that_just_stopped_isnt_another_machine(self):
         mine = {"id": "11111111-2222-3333-4444-555555555555", "origin_ips": ["198.51.100.1"]}
@@ -284,6 +325,12 @@ class TunnelGuard(unittest.TestCase):
         self.assertIn("--take-over-public-site) TAKE_OVER=(--take-over)", text)
         refused = text[text.index("not started on this machine because another machine runs it"):]
         self.assertLess(refused.index("disable --now sharedbox-cloudflared.service"), refused.index("\nelif"))
+        # exit 2 (couldn't tell) neither starts nor disables it
+        self.assertIn("(( CF_GUARD == 0 ))", text)
+        unknown = text[text.index("(( CF_GUARD != 0 ))"):]
+        unknown = unknown[:unknown.index("\nelif")]
+        self.assertNotIn("systemctl", unknown)
+        self.assertIn("left as it is", unknown)
 
 
 class SharedPorts(unittest.TestCase):
@@ -413,7 +460,7 @@ class TwoMachines(unittest.TestCase):
             with open(conf, "w") as fh:
                 fh.write(f"BOXES={self.BOXES}\n" + ("BOX_ROLE=secondary\n" if name == "oakbox" else ""))
             self.m[name] = {"dir": d, "key": key, "conf": conf, "passwd": {}, "events": [], "jobs": [],
-                            "running": set(), "gecos": {}}
+                            "running": set()}
         for name in self.m:  # each trusts the other's key
             lines = []
             for o in self.m:
@@ -434,10 +481,18 @@ class TwoMachines(unittest.TestCase):
                                     any(un == unit for un, _ in self.here()["jobs"])),
                   mock.patch.object(adm, "_sleep", lambda s: time.sleep(0.01)),
                   mock.patch.object(sbshared, "ensure_base", lambda cfg: False),
-                  mock.patch.object(sbshared, "_sctl", lambda *a: (True, "")),
+                  mock.patch.object(sbshared, "_sctl", lambda *a: self.kill_point() or (True, "")),
                   mock.patch.object(sbshared, "listening_ports", lambda: set()),
                   mock.patch.object(sbpower, "post", self.post),
                   mock.patch.object(f, "fetch_handover", self.fetch),
+                  # what fed_sync itself needs (the rest of it runs for real): rosters come from the other machine
+                  mock.patch.object(f, "fetch", self.fetch_roster),
+                  mock.patch.object(adm, "user_json", lambda pw, args, payload=None, timeout=120: {"ok": True}),
+                  mock.patch.object(adm, "fed_autotrust", lambda *a: None),
+                  mock.patch.object(adm, "fed_power", lambda *a: None),
+                  mock.patch.object(adm, "fed_local_packages", lambda: None),
+                  mock.patch.object(adm, "fed_packages", lambda *a: None),
+                  mock.patch.object(sbpower, "self_report", lambda: None),
                   mock.patch.object(sb, "log_event", lambda kind, user=None, **kw: self.here()["events"].append(kind))):
             p.start()
             self.addCleanup(p.stop)
@@ -447,8 +502,8 @@ class TwoMachines(unittest.TestCase):
         b, o = self.m["birchbox"], self.m["oakbox"]
         b["passwd"] = {"dave": 2000, "kai": 2001}
         o["passwd"] = {"dave": 2000}
-        b["gecos"] = {"dave": "sharedbox", "kai": "sharedbox"}
-        o["gecos"] = {"dave": "sharedbox copy from birchbox"}
+        self.put(b, "gecos.json", {"dave": "sharedbox", "kai": "sharedbox"})
+        self.put(o, "gecos.json", {"dave": "sharedbox copy from birchbox"})
         self.put(b, "users.json", {"users": {
             "dave": {"uid": 2000, "status": "active", "email": "dave@example.net", "created": 1},
             "kai": {"uid": 2001, "status": "suspended", "email": "kai@example.net", "created": 2}}})
@@ -488,6 +543,18 @@ class TwoMachines(unittest.TestCase):
     def here(self):
         return self.m[self.cur[-1]]
 
+    def kill_point(self):
+        """Called before every durable change (CrashSafety kills there)."""
+
+    def gecos(self, m):
+        if isinstance(m, str):
+            m = self.m[m]
+        try:
+            with open(os.path.join(m["dir"], "gecos.json")) as fh:
+                return json.load(fh)
+        except FileNotFoundError:
+            return {}
+
     def state(self, name):
         try:
             return self.get(name, os.path.join("fed", "handover-state.json"))
@@ -496,11 +563,15 @@ class TwoMachines(unittest.TestCase):
 
     def fake_run(self, m):
         def run(cmd, check=True, **kw):
+            self.kill_point()  # every command (usermod, systemctl, systemd-run) changes something
             m["events"].append(" ".join(cmd))
             if cmd[0] == "systemd-run":
                 m["jobs"].append((cmd[cmd.index("--unit") + 1], cmd[-1]))
             if cmd[:2] == ["usermod", "-c"]:
-                m["gecos"][cmd[3]] = cmd[2]
+                g = self.gecos(m)
+                g[cmd[3]] = cmd[2]
+                with open(os.path.join(m["dir"], "gecos.json"), "w") as fh:
+                    json.dump(g, fh)
             return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
         return run
 
@@ -509,7 +580,8 @@ class TwoMachines(unittest.TestCase):
         """Run as machine `name`: its paths, key, config and accounts."""
         m, d = self.m[name], self.m[name]["dir"]
         cfg = REAL_LOAD(m["conf"])
-        pw = lambda n, uid: type("P", (), {"pw_name": n, "pw_uid": uid, "pw_gecos": m["gecos"].get(n, "")})()  # noqa: E731
+        pw = lambda n, uid: type("P", (), {"pw_name": n, "pw_uid": uid, "pw_gecos": self.gecos(m).get(n, ""),  # noqa: E731
+                                           "pw_dir": os.path.join(d, "home", n)})()
 
         def getpwnam(n):
             if n not in m["passwd"]:
@@ -528,6 +600,8 @@ class TwoMachines(unittest.TestCase):
             "HANDOVER_FILE": os.path.join(d, "fed", "handover.json"),
             "HANDOVER_STATE": os.path.join(d, "fed", "handover-state.json"), "FED_LOCK": os.path.join(d, "fed", ".lock"),
             "HANDOVER_RUN": os.path.join(d, "fed", "handover-run.json"),
+            "HANDOVER_HISTORY": os.path.join(d, "fed", "handover-history.json"),
+            "ACCOUNT_LOCK": os.path.join(d, ".accounts.lock"), "POWER_FILE": os.path.join(d, "fed", "power.json"),
             "POWER_NONCES": os.path.join(d, "fed", "nonces.json"), "fed_me": lambda c: name,
             "run": self.fake_run(m), "installed_commit": lambda: m.get("commit", "abc123")}.items()]
         patches += [mock.patch.object(sbshared, "LOCK", os.path.join(d, ".shared.lock")),
@@ -587,6 +661,21 @@ class TwoMachines(unittest.TestCase):
                 mock.patch.dict(WEB.CFG, {"BOXES": self.BOXES}):
             body = WEB.handover_body(self.IPS[self.cur[-1]], hid)
         return (json.loads(body), "") if body else (None, "nothing offered (the hand-over ended?)")
+
+    def fetch_roster(self, ip, port, timeout=None):
+        """sbfed.fetch: the other machine's published roster (as its web server serves it)."""
+        name = next((n for n, a in self.IPS.items() if a == ip), None)
+        if name is None or self.m[name].get("down"):
+            return None, "not reachable"
+        try:
+            return self.get(name, os.path.join("fed", "roster.json")), ""
+        except FileNotFoundError:
+            return None, "no roster"
+
+    def sync(self, name):
+        """One real fed-sync on `name`."""
+        with self.on(name) as cfg:
+            adm.fed_sync(cfg)
 
     def roster_of(self, name):
         return json.loads(self.get(name, os.path.join("fed", "roster.json"))["doc"])
@@ -792,7 +881,7 @@ class HandOver(TwoMachines):
         self.assertTrue(res.get("unconfirmed"), res)
         self.assertTrue(self.state("birchbox").get("pending"))
         self.assertNotIn("BOX_ROLE=secondary", self.conf("birchbox"))
-        self.assertIsNone(adm.roster_handover(self.state("birchbox")))  # nothing published while it runs
+        self.assertTrue(adm.roster_handover(self.state("birchbox"))["pending"])  # "handing over" while it runs
         self.assertEqual(self.finish()[0], "primary")  # still taking over: nothing decided
         self.assertTrue(self.state("birchbox").get("pending"))
         # oakbox's job runs late but still gets the package (as if it had fetched it before birchbox withdrew it)
@@ -882,48 +971,61 @@ class HandOver(TwoMachines):
             os.unlink(path)
             self.assertIsNone(WEB.handover_body("100.64.0.2", HID))
 
+KILLED, NO_KILL = 17, 3
+
+
 @unittest.skipUnless(shutil.which("ssh-keygen"), "needs ssh-keygen")
 class CrashSafety(TwoMachines):
-    """A machine killed before any one of its durable writes during a hand-over, at every such point on birchbox and
-    on oakbox: after both come back and sync, exactly one is the main machine, nothing is left pending, and each
-    machine's files match that outcome (all of the hand-over, or none of it)."""
+    """A machine killed before any one of its durable changes during a hand-over, at every such point on birchbox and
+    on oakbox, then both run real fed-syncs: exactly one is the main machine, nothing is left pending, the rosters a
+    third machine reads agree, and each machine's files match that outcome (all of the hand-over, or none of it).
 
-    WRITES = ((sb, "write_json"), (sb, "set_config"), (adm, "set_comment"), (adm, "gate_delete"),
-              (adm, "share_skill"), (adm, "handover_backup"), (adm, "handover_restore"), (adm, "fed_resign_roster"),
-              (sbshared, "_write"),
-              (sbshared, "_write_dropin"))
+    Kill points are found, not listed: every os.replace / os.rename / os.unlink / os.rmdir / shutil.rmtree and every
+    command (usermod, systemctl, systemd-run, daemon-reload) is one, so a new write can't be missed. Two kinds of
+    kill: an exception nothing catches (the other machine carries on), and a real one (os._exit in a child process:
+    no finally block, no with-exit runs; flocks are released as on a real kill). Recovery itself is killed too, at
+    every point, from every distinct half-done state."""
+
+    PRIMITIVES = ((os, "replace"), (os, "rename"), (os, "unlink"), (os, "rmdir"), (shutil, "rmtree"))
 
     def setUp(self):
         super().setUp()
-        self.arm, self.count = None, 0
-        for mod, name in self.WRITES:
+        self.arm, self.count, self.hard = None, 0, False
+        for mod, name in self.PRIMITIVES:
             p = mock.patch.object(mod, name, self.counted(getattr(mod, name)))
             p.start()
             self.addCleanup(p.stop)
         p = mock.patch.object(adm, "JOB_GRACE_S", 0)
         p.start()
         self.addCleanup(p.stop)
+        for _ in range(2):  # the steady state the machines are in before anyone hands over
+            self.sync("oakbox")
+            self.sync("birchbox")
         self.snap = os.path.join(tempfile.mkdtemp(prefix="sbhandover-snap-"), "s")
         self.addCleanup(shutil.rmtree, os.path.dirname(self.snap), True)
         shutil.copytree(self.tmp, self.snap)
-        self.gecos0 = {n: dict(m["gecos"]) for n, m in self.m.items()}
         self.before = {n: self.files(n) for n in self.m}
 
+    def kill_point(self):
+        if self.arm and self.cur and self.cur[-1] == self.arm[0]:
+            self.count += 1
+            if self.count == self.arm[1]:
+                self.arm = None
+                if self.hard:
+                    os._exit(KILLED)
+                raise Crash()
+
     def counted(self, fn):
-        def write(*a, **kw):
-            if self.arm and self.cur and self.cur[-1] == self.arm[0]:
-                self.count += 1
-                if self.count == self.arm[1]:
-                    self.arm = None
-                    raise Crash()
+        def change(*a, **kw):
+            self.kill_point()
             return fn(*a, **kw)
-        return write
+        return change
 
     def reset(self):
         shutil.rmtree(self.tmp)
         shutil.copytree(self.snap, self.tmp)
-        for n, m in self.m.items():
-            m.update(events=[], jobs=[], running=set(), gecos=dict(self.gecos0[n]))
+        for m in self.m.values():
+            m.update(events=[], jobs=[], running=set())
         self.arm, self.count = None, 0
 
     def files(self, name):
@@ -935,65 +1037,83 @@ class CrashSafety(TwoMachines):
                 with open(os.path.join(d, rel)) as fh:
                     out[rel] = json.load(fh)
             except FileNotFoundError:
-                out[rel] = None
+                out[rel] = {} if rel == "shared.json" else None  # no group servers either way
         out["role"] = f.role(REAL_LOAD(self.m[name]["conf"]))
         for sub in ("gate/invites", "skills", "systemd"):
             out[sub] = sorted(os.path.relpath(os.path.join(r, x), os.path.join(d, sub))
-                              for r, ds, fs in os.walk(os.path.join(d, sub)) for x in ds + fs)
-        out["gecos"] = dict(self.m[name]["gecos"])
+                              for r, ds, fs in os.walk(os.path.join(d, sub)) for x in ds + fs
+                              if not x.startswith(".tmp-"))  # a real kill mid-write leaves an inert temp file
+        out["gecos"] = self.gecos(name)
         return out
 
+    def killed(self, fn, side, n, hard):
+        """Run fn with `side` killed before its n-th change. True if the kill happened."""
+        if not hard:
+            self.arm, self.count = (side, n), 0
+            try:
+                fn()
+            except Crash:
+                pass
+            crashed, self.arm = self.arm is None, None
+            return crashed
+        pid = os.fork()
+        if pid == 0:  # the child is the machines; a kill ends it on the spot
+            code = 4
+            try:
+                self.hard, self.arm, self.count = True, (side, n), 0
+                fn()
+                code = NO_KILL
+            finally:
+                os._exit(code)
+        _, status = os.waitpid(pid, 0)
+        code = os.waitstatus_to_exitcode(status)
+        self.assertIn(code, (KILLED, NO_KILL), f"the child failed ({code}) with {side} killed at {n}")
+        return code == KILLED
+
     def hand_over_via_job(self):
-        """What box machines main does: start the job, which runs at once (and may be killed)."""
+        """What box machines main does: the admin daemon starts the job, which runs at once."""
         try:
             with self.on("birchbox") as cfg:
                 res = adm.machines_main_start(cfg, "ada", "oakbox", False)
-        except Crash:  # before the job started: box gets no answer and nothing ran
-            return None
-        self.assertTrue(res.get("running"), res)
+        except Crash:
+            return
         try:
             self.jobs("birchbox")
         except Crash:
             self.m["birchbox"]["jobs"].clear()
-            self.m["birchbox"]["running"].clear()
             with self.on("birchbox") as cfg:  # box machines main is told it stopped, never "running" forever
-                st = adm.machines_main_status(cfg, res["run"])
-            self.assertFalse(st.get("running"), st)
-            return None
-        with self.on("birchbox") as cfg:
-            return adm.machines_main_status(cfg, res["run"])
+                self.assertFalse(adm.machines_main_status(cfg, res["run"]).get("running"))
 
-    def settle(self):
-        """Both machines are back; each runs a few fed-syncs (the hand-over parts of them)."""
+    def settle(self, rounds=2):
+        """Both machines are back (nothing of theirs still runs) and run real fed-syncs. A sync a kill stops is
+        simply stopped (the machine restarts)."""
         for m in self.m.values():
             m["jobs"].clear()
             m["running"].clear()
-        friends = {"dave": {"uid": 2000}, "kai": {"uid": 2001}}
-        for _ in range(3):
-            with self.on("oakbox") as cfg:
-                adm.handover_recover(cfg)
-            with self.on("birchbox") as cfg:
-                adm.handover_recover(cfg)
-                if adm.handover_state().get("pending"):
-                    adm.fed_finish_handover(cfg, adm.fed_state(), "birchbox", time.time(), friends)
+        for _ in range(rounds):
+            for name in ("oakbox", "birchbox"):
+                try:
+                    self.sync(name)
+                except Crash:
+                    pass
 
-    def published(self, name):
-        """The roster fed-sync would publish for `name` now."""
-        with self.on(name):
-            reg = sb.registry()["users"]
-            users = {n: u(r["uid"], r.get("status", "active"), home=r.get("home_box") or name)
-                     for n, r in reg.items() if n in self.m[name]["passwd"]}
-            return f.build_roster(name, f.role(sb.load_config()), users, time.time_ns() // 1_000_000,
-                                  int(time.time()), handover=adm.roster_handover(adm.handover_state()))
+    def signature(self):
+        """The half-done state a kill left: what the journals say, and the roles."""
+        ha, hb = self.state("birchbox"), self.state("oakbox")
+        return (bool(ha.get("pending")), bool(ha.get("stepping")), ha.get("to") and not ha.get("pending"),
+                hb.get("state"), bool(hb.get("switched")), self.files("birchbox")["role"],
+                self.files("oakbox")["role"], os.path.exists(os.path.join(self.m["birchbox"]["dir"], "fed",
+                                                                          "handover.json")))
 
     def converged(self, label):
+        self.settle()
         a, b = self.files("birchbox"), self.files("oakbox")
         ha, hb = self.state("birchbox"), self.state("oakbox")
         self.assertFalse(ha.get("pending") or ha.get("stepping"), (label, ha))
         self.assertFalse(adm.taking_over(hb), (label, hb))
         self.assertFalse(os.path.exists(os.path.join(self.m["birchbox"]["dir"], "fed", "handover.json")), label)
         self.assertEqual(sorted([a["role"], b["role"]]), ["primary", "secondary"], label)
-        docs = {"birchbox": self.published("birchbox"), "oakbox": self.published("oakbox")}
+        docs = {"birchbox": self.roster_of("birchbox"), "oakbox": self.roster_of("oakbox")}
         main = "oakbox" if b["role"] == "primary" else "birchbox"
         self.assertEqual(f.primaries(docs, time.time()), [main], label)  # a third machine sees one main machine
         plan = f.plan_accounts(docs[main], {"dave": {"uid": 2000, "status": "active", "home_box": "birchbox"}},
@@ -1003,7 +1123,7 @@ class CrashSafety(TwoMachines):
             self.assertEqual(a, self.before["birchbox"], label)
             self.assertNotIn(("rehome", "dave", "birchbox"), plan, label)
         else:  # all of it
-            self.assertEqual(hb.get("state"), "done", label)
+            self.assertEqual((hb.get("state"), bool(hb.get("switched"))), ("done", True), label)
             self.assertEqual(b["users.json"]["users"]["dave"]["email"], "dave@example.net", label)
             self.assertNotIn("home_box", b["users.json"]["users"]["dave"], label)
             self.assertIn("folio", b["shared.json"], label)
@@ -1017,60 +1137,330 @@ class CrashSafety(TwoMachines):
             self.assertEqual(plan[0], ("rehome", "dave", "birchbox"), label)
         return main
 
-    def test_a_kill_at_any_point_on_either_machine_ends_in_one_main_machine(self):
-        res = self.hand_over_via_job()  # a clean run first
-        self.assertTrue(res.get("ok"), res)
-        self.assertEqual(self.converged("no crash"), "oakbox")
-        seen, points = set(), {}
+    def sweep(self, hard):
+        """Every kill point of the hand-over on each machine; returns {signature: (side, n)} of the half-done states."""
+        seen, states, points = set(), {}, {}
         for side in ("birchbox", "oakbox"):
             n = 1
             while True:
                 self.reset()
-                self.arm, self.count = (side, n), 0
-                self.hand_over_via_job()
-                crashed = self.arm is None
-                self.arm = None
-                self.settle()
-                seen.add(self.converged(f"{side} killed before write {n}"))
+                crashed = self.killed(self.hand_over_via_job, side, n, hard)
+                states.setdefault(self.signature(), (side, n))
+                seen.add(self.converged(f"{'hard' if hard else 'soft'}: {side} killed before change {n}"))
                 if not crashed:
                     break
                 n += 1
             points[side] = n - 1
-        self.assertGreater(points["birchbox"], 5, points)  # the runs really went through the writes
-        self.assertGreater(points["oakbox"], 8, points)
+        self.assertGreater(points["birchbox"], 10, points)  # the runs really went through the changes
+        self.assertGreater(points["oakbox"], 15, points)
         self.assertEqual(seen, {"birchbox", "oakbox"})  # early kills undo it, late ones finish it
+        return states
+
+    def test_a_kill_at_any_point_on_either_machine_ends_in_one_main_machine(self):
+        self.hand_over_via_job()  # a clean run first
+        self.assertEqual(self.converged("no kill"), "oakbox")
+        self.sweep(hard=False)
+
+    def test_a_real_kill_skips_every_finally_block_and_still_ends_in_one_main_machine(self):
+        self.sweep(hard=True)
 
     def test_a_kill_during_recovery_is_recovered_too(self):
-        # oakbox is killed half way through taking over, then again at each point of undoing that
-        n = 1
-        while True:
-            self.reset()
-            self.run_jobs = False   # birchbox stops waiting; oakbox's job runs afterwards and is killed half way
-            self.hand_over_via_job()
-            hs = self.state("birchbox")
-            with self.on("birchbox") as cfg:  # as if oakbox's job had fetched the package before birchbox withdrew it
-                sb.write_json(adm.HANDOVER_FILE, f.wire(adm.handover_package(cfg, "birchbox", "oakbox", hs["hid"],
-                                                                             hs["at"])[0], adm.FED_KEY))
-            self.arm, self.count = ("oakbox", 5), 0
-            with contextlib.suppress(Crash):
-                self.jobs("oakbox")
-            self.assertIsNone(self.arm)
-            self.m["oakbox"]["running"].clear()
-            self.assertEqual(self.state("oakbox").get("state"), "applying")
-            self.arm, self.count = ("oakbox", n), 0
-            try:
-                with self.on("oakbox") as cfg:
-                    adm.handover_recover(cfg)
-            except Crash:
-                pass
-            crashed = self.arm is None
-            self.arm = None
-            self.settle()
-            self.assertEqual(self.converged(f"recovery killed before write {n}"), "birchbox")
-            if not crashed:
-                break
-            n += 1
-        self.assertGreater(n, 2)
+        # from every distinct half-done state: recovery (the syncs, the main-checks they make) killed at every point
+        states = self.sweep(hard=False)
+        self.assertGreater(len(states), 5, states)
+        for sig, (side, n) in sorted(states.items(), key=str):
+            for victim in ("birchbox", "oakbox"):
+                k = 1
+                while True:
+                    self.reset()
+                    self.killed(self.hand_over_via_job, side, n, False)
+                    crashed = self.killed(lambda: self.settle(rounds=1), victim, k, False)
+                    self.converged(f"{side} killed at {n}, then {victim} killed in recovery at {k}")
+                    if not crashed:
+                        break
+                    k += 1
+
+
+@unittest.skipUnless(shutil.which("ssh-keygen"), "needs ssh-keygen")
+class AfterTheHandOver(TwoMachines):
+    """What happens to a hand-over the old main machine didn't hear about in time."""
+
+    def take_over_unheard(self):
+        """oakbox took over; birchbox's job died before it heard (it is still pending)."""
+        def deaf(cfg, to, taken, by, notes=()):
+            raise Crash()
+        with mock.patch.object(adm, "fed_step_down", deaf), contextlib.suppress(Crash):
+            self.handover()
+        self.assertTrue(self.state("birchbox").get("pending"))
+        self.assertIn("BOX_ROLE=primary", self.conf("oakbox"))
+
+    def test_the_new_machine_handed_on_meanwhile_and_the_old_one_still_steps_down(self):
+        self.take_over_unheard()
+        # oakbox then handed the role on to elmbox: its state is about that one now, and it is a secondary
+        hs = self.state("oakbox")
+        self.put(self.m["oakbox"], os.path.join("fed", "handover-state.json"),
+                 {"to": "elmbox", "hid": "e" * 32, "at": int(time.time()), "done": int(time.time()), "taken": []})
+        with open(self.m["oakbox"]["conf"], "a") as fh:
+            fh.write("BOX_ROLE=secondary\n")
+        role, st = self.finish()
+        self.assertEqual(role, "secondary")   # it recognises its hand-over in oakbox's history and steps down
+        self.assertFalse(self.state("birchbox").get("pending"))
+        self.assertIn("took the main role", " ".join(st["log"]))
+        self.assertEqual(self.get("birchbox", "users.json")["users"]["dave"]["home_box"], "oakbox")
+        self.assertEqual(hs["state"], "done")
+
+    def test_the_role_came_back_to_the_new_machine_and_the_old_one_still_steps_down(self):
+        self.take_over_unheard()
+        self.put(self.m["oakbox"], os.path.join("fed", "handover-state.json"),
+                 {"from": "elmbox", "hid": "e" * 32, "state": "done", "switched": 1, "at": 1, "taken": []})
+        self.assertEqual(self.finish()[0], "secondary")
+        self.assertFalse(self.state("birchbox").get("pending"))
+
+    def test_a_pending_machine_asks_before_it_publishes_a_role(self):
+        self.take_over_unheard()
+        published, real = [], sb.write_json
+
+        def record(path, data, *a, **kw):
+            if os.path.basename(path) == "roster.json":
+                published.append(json.loads(data["doc"])["role"])
+            return real(path, data, *a, **kw)
+        with mock.patch.object(sb, "write_json", record):
+            self.sync("birchbox")   # its first sync after coming back
+        self.assertEqual(published[0], "secondary")  # not "primary" first and stepping down later in the run
+        self.assertEqual(self.roster_of("birchbox")["role"], "secondary")
+        self.assertEqual(self.roster_of("birchbox")["handover"]["to"], "oakbox")
+        self.assertNotIn("pending", self.roster_of("birchbox")["handover"])
+
+    def test_while_pending_its_roster_says_so_and_a_third_machine_follows_only_the_new_one(self):
+        self.take_over_unheard()
+        self.m["oakbox"]["down"] = True   # birchbox can't reach oakbox, but a third machine reads both rosters
+        self.sync("birchbox")
+        rb = self.roster_of("birchbox")
+        self.assertEqual((rb["role"], rb["handover"]["to"], rb["handover"]["pending"]), ("primary", "oakbox", True))
+        docs = {"birchbox": rb, "oakbox": self.roster_of("oakbox")}
+        self.assertEqual(f.primaries(docs, time.time()), ["oakbox"])
+        plan = f.plan_accounts(docs["oakbox"], {"dave": {"uid": 2000, "status": "active", "home_box": "birchbox"}},
+                               {"dave": 2000}, 2000, 2999, docs)
+        self.assertNotIn(("rehome", "dave", "birchbox"), plan)  # not before birchbox says it handed over
+
+    def test_no_record_from_a_main_machine_is_never_taken_as_never_reached(self):
+        self.run_jobs = False
+        self.handover()   # pending; oakbox's job never ran
+        self.m["oakbox"]["jobs"].clear()
+        self.put(self.m["oakbox"], os.path.join("fed", "handover-state.json"), {})
+        with open(self.m["oakbox"]["conf"], "a") as fh:
+            fh.write("BOX_ROLE=primary\n")    # oakbox is a main machine (set by hand) without a record of it
+        role, st = self.finish(time.time() + 7200)
+        self.assertEqual(role, "primary")
+        self.assertTrue(self.state("birchbox").get("pending"))
+        self.assertIn("a main machine without a record of this hand-over", " ".join(st["log"]))
+
+    def test_no_answer_is_logged_as_no_answer_and_no_record_as_no_record(self):
+        self.run_jobs = False
+        self.handover()
+        self.m["oakbox"]["jobs"].clear()
+        self.m["oakbox"]["down"] = True
+        _, st = self.finish(time.time() + 7200)
+        self.assertIn("oakbox can't be reached", " ".join(st["log"]))
+        self.m["oakbox"]["down"] = False
+        self.put(self.m["oakbox"], os.path.join("fed", "handover-state.json"), {})
+        _, st = self.finish()
+        self.assertIn("it has no record of the request", " ".join(st["log"]))
+
+
+@unittest.skipUnless(shutil.which("ssh-keygen"), "needs ssh-keygen")
+class AccountsDuringAHandOver(TwoMachines):
+    def pending(self):
+        self.run_jobs = False
+        self.handover()
+        self.assertTrue(self.state("birchbox").get("pending"))
+
+    def test_account_changes_are_refused_on_the_old_machine_while_pending(self):
+        self.pending()
+        with self.on("birchbox") as cfg:
+            rec, err = adm.create_user(cfg, "eve", "", email="eve@example.net")
+            self.assertIsNone(rec)
+            self.assertIn("Try again in a few minutes", err)
+            with self.assertRaises(adm.FriendError) as e:
+                adm.friend_suspend(cfg, "dave")
+            self.assertIn("moving to oakbox", str(e.exception))
+            with self.assertRaises(adm.InviteError):
+                adm.invite_account(cfg, None, "x", by="ada", email="eve@example.net")
+            self.assertIn("Try again", adm.friends_action(cfg, "ada", {"action": "friends-invite-cancel",
+                                                                       "id": "a" * 16})["error"])
+        self.assertNotIn("eve", self.get("birchbox", "users.json")["users"])
+
+    def test_a_change_made_anyway_is_named_at_step_down(self):
+        self.pending()
+        users = self.get("birchbox", "users.json")
+        users["users"]["dave"]["limits"] = {"MEMORY_MAX": "8G"}   # by hand, past the refusal
+        self.put(self.m["birchbox"], "users.json", users)
+        hs = self.state("birchbox")
+        with self.on("birchbox") as cfg:
+            sb.write_json(adm.HANDOVER_FILE, f.wire(adm.handover_package(cfg, "birchbox", "oakbox", hs["hid"],
+                                                                         hs["at"])[0], adm.FED_KEY))
+        self.jobs("oakbox")
+        with self.on("birchbox") as cfg:
+            st = adm.fed_state()
+            self.assertEqual(adm.fed_finish_handover(cfg, st, "birchbox", time.time(), {"dave": {"uid": 2000}}),
+                             "secondary")
+        self.assertIn("main_handover_changed_since", self.m["birchbox"]["events"])
+        with self.on("birchbox") as cfg:  # and the step-down's result names it
+            hs2 = dict(self.state("birchbox"), stepping=True, pending=True, changed_since=["dave"])
+            adm.save_handover_state(hs2)
+            res = adm.fed_step_down(cfg, "oakbox", ["dave"], "ada")
+        self.assertTrue(any("accounts changed here after oakbox took its copy" in n and "dave" in n
+                            for n in res["notes"]), res["notes"])
+
+    def test_the_undo_keeps_what_changed_meanwhile(self):
+        # oakbox is killed half way through taking over; before it recovers, a friend's record arrives, a setting
+        # changes, and someone makes a group server and a skill with the names the hand-over added
+        self.run_jobs = False
+        self.handover()
+        hs = self.state("birchbox")
+        with self.on("birchbox") as cfg:
+            sb.write_json(adm.HANDOVER_FILE, f.wire(adm.handover_package(cfg, "birchbox", "oakbox", hs["hid"],
+                                                                         hs["at"])[0], adm.FED_KEY))
+        with mock.patch.object(adm, "gate_dirs", side_effect=Crash()), contextlib.suppress(Crash):
+            self.jobs("oakbox")   # killed after the records, servers and skills, before the invites
+        self.m["oakbox"]["running"].clear()
+        self.assertEqual(self.state("oakbox")["state"], "applying")
+        with self.on("oakbox"):
+            with adm.account_lock():
+                reg = sb.registry()
+                reg["users"]["eve"] = {"uid": 2005, "status": "active", "home_box": "birchbox"}
+                adm.save_registry(reg)
+            sb.set_config({"DB_IDLE_STOP_HOURS": "5"})
+            shared = sbshared.registry()
+            shared["folio"] = dict(shared["folio"], updated_by="dave")   # dave took the name over meanwhile
+            sbshared.save(shared)
+            with open(os.path.join(sb.SKILLS_SHARED, "council", "SKILL.md"), "a") as fh:
+                fh.write("dave's edit\n")
+        with self.on("oakbox") as cfg:
+            self.assertEqual(adm.handover_recover(cfg), "undone")
+        o = self.get("oakbox", "users.json")["users"]
+        self.assertIn("eve", o)                                   # kept
+        self.assertEqual(o["dave"].get("home_box"), "birchbox")   # the take-over's change undone
+        self.assertNotIn("email", o["dave"])
+        self.assertIn("DB_IDLE_STOP_HOURS=5", self.conf("oakbox"))
+        self.assertNotIn("BOX_ROLE=primary", self.conf("oakbox"))
+        self.assertIn("folio", self.get("oakbox", "shared.json"))   # dave's now: kept
+        self.assertTrue(os.path.exists(os.path.join(self.m["oakbox"]["dir"], "skills", "council")))  # edited: kept
+        self.assertEqual(self.gecos("oakbox")["dave"], "sharedbox copy from birchbox")
+
+    def test_the_undo_removes_what_is_still_the_hand_overs(self):
+        self.run_jobs = False
+        self.handover()
+        hs = self.state("birchbox")
+        with self.on("birchbox") as cfg:
+            sb.write_json(adm.HANDOVER_FILE, f.wire(adm.handover_package(cfg, "birchbox", "oakbox", hs["hid"],
+                                                                         hs["at"])[0], adm.FED_KEY))
+        real = adm.save_handover_state
+
+        def no_done(hs):  # killed after every change, just before "done" is recorded
+            if hs.get("state") == "done":
+                raise Crash()
+            real(hs)
+        with mock.patch.object(adm, "save_handover_state", no_done), contextlib.suppress(Crash):
+            self.jobs("oakbox")
+        self.m["oakbox"]["running"].clear()
+        self.assertEqual(self.state("oakbox")["state"], "applying")
+        with self.on("oakbox") as cfg:
+            self.assertEqual(adm.handover_recover(cfg), "undone")
+        d = self.m["oakbox"]["dir"]
+        self.assertFalse(os.path.exists(os.path.join(d, "shared.json")) and
+                         "folio" in self.get("oakbox", "shared.json"))
+        self.assertEqual(os.listdir(os.path.join(d, "systemd")), [])
+        self.assertFalse(os.path.exists(os.path.join(d, "skills", "council")))
+        self.assertEqual(os.listdir(os.path.join(d, "gate", "invites")), [])
+        self.assertEqual(self.gecos("oakbox")["dave"], "sharedbox copy from birchbox")
+
+    def test_recovery_waits_for_a_sign_up_that_holds_the_account_records(self):
+        # a sign-up (read-modify-write of users.json under the account lock) runs while oakbox recovers
+        self.run_jobs = False
+        self.handover()
+        hs = self.state("birchbox")
+        with self.on("birchbox") as cfg:
+            sb.write_json(adm.HANDOVER_FILE, f.wire(adm.handover_package(cfg, "birchbox", "oakbox", hs["hid"],
+                                                                         hs["at"])[0], adm.FED_KEY))
+        with mock.patch.object(adm, "gate_dirs", side_effect=Crash()), contextlib.suppress(Crash):
+            self.jobs("oakbox")
+        self.m["oakbox"]["running"].clear()
+        read, go, out = threading.Event(), threading.Event(), {}
+        with self.on("oakbox") as cfg:
+            def sign_up():
+                with adm.account_lock():
+                    reg = sb.registry()
+                    read.set()
+                    go.wait(5)
+                    reg["users"]["eve"] = {"uid": 2005, "status": "active"}
+                    adm.save_registry(reg)
+
+            def recover():
+                read.wait(5)
+                out["r"] = adm.handover_recover(cfg)
+            t1, t2 = threading.Thread(target=sign_up), threading.Thread(target=recover)
+            t1.start()
+            t2.start()
+            read.wait(5)
+            time.sleep(0.2)
+            self.assertNotIn("r", out)   # recovery waits for the account records
+            go.set()
+            t1.join(10)
+            t2.join(10)
+        self.assertEqual(out["r"], "undone")
+        o = self.get("oakbox", "users.json")["users"]
+        self.assertIn("eve", o)
+        self.assertEqual(o["dave"].get("home_box"), "birchbox")
+
+
+@unittest.skipUnless(shutil.which("ssh-keygen"), "needs ssh-keygen")
+class Abandon(TwoMachines):
+    def pending_and_gone(self):
+        self.run_jobs = False
+        self.handover()
+        self.m["oakbox"]["jobs"].clear()
+        self.m["oakbox"]["down"] = True
+
+    def abandon(self):
+        with self.on("birchbox") as cfg:
+            return adm.machines_action(cfg, "ada", {"op": "abandon"})
+
+    def test_refused_while_the_new_machine_answers_with_the_hand_over(self):
+        self.run_jobs = False
+        self.handover()
+        self.assertIn("may have taken over", self.abandon()["error"])
+        self.assertTrue(self.state("birchbox").get("pending"))
+
+    def test_refused_while_a_recent_roster_shows_the_new_machine_as_main(self):
+        self.pending_and_gone()
+        st = self.get("birchbox", os.path.join("fed", "state.json"))
+        st["docs"]["oakbox"] = dict(st["docs"]["oakbox"], role="primary", ts=int(time.time()) - 3600)
+        self.put(self.m["birchbox"], os.path.join("fed", "state.json"), st)
+        self.assertIn("roster from the last two days", self.abandon()["error"])
+        self.assertTrue(self.state("birchbox").get("pending"))
+
+    def test_given_up_when_the_new_machine_is_gone_for_good(self):
+        self.pending_and_gone()
+        st = self.get("birchbox", os.path.join("fed", "state.json"))
+        st["docs"]["oakbox"] = dict(st["docs"]["oakbox"], ts=int(time.time()) - 30 * 86400)   # a month ago
+        self.put(self.m["birchbox"], os.path.join("fed", "state.json"), st)
+        res = self.abandon()
+        self.assertTrue(res["ok"], res)
+        self.assertFalse(self.state("birchbox").get("pending"))
+        with self.on("birchbox") as cfg:
+            self.assertEqual(adm.handover_not_ready(cfg, "birchbox", "oakbox"), "")   # it can hand over again
+        self.assertIn("No hand-over is waiting", self.abandon()["error"])
+
+    def test_box_command(self):
+        box = load_box()
+        a = box.build_parser().parse_args(["machines", "main", "--abandon"])
+        sent = []
+        with mock.patch.object(box.sb, "admin_users", lambda cfg: [box.ME.pw_name]), \
+                mock.patch.object(box, "admin_request", lambda req, wait: sent.append(req) or
+                                  {"ok": True, "message": "given up"}), contextlib.redirect_stdout(io.StringIO()):
+            a.fn(a)
+        self.assertEqual(sent, [{"action": "machines", "op": "abandon"}])
 
 
 @unittest.skipUnless(shutil.which("ssh-keygen"), "needs ssh-keygen")
@@ -1115,11 +1505,21 @@ class StuckOrSlowJobs(TwoMachines):
             self.assertIn("oakbox is the main machine now", st["message"])
             self.assertIn("isn't known", adm.machines_action(cfg, "ada", {"op": "main-status", "run": "x"})["error"])
 
+    def test_a_run_left_running_by_a_reboot_is_cleared(self):
+        with self.on("birchbox") as cfg:
+            adm.machines_main_start(cfg, "ada", "oakbox", False)
+        self.m["birchbox"]["jobs"].clear()   # the reboot: the job is gone
+        with self.on("birchbox") as cfg, mock.patch.object(adm, "JOB_GRACE_S", 0):
+            adm.handover_recover(cfg)
+            run = adm.handover_run()
+        self.assertEqual(run["state"], "finished")
+        self.assertIn("stopped before it finished", run["result"]["error"])
+
     def test_a_dropped_hand_over_removes_the_package(self):
         self.run_jobs = False
         self.handover()
         with self.on("birchbox"):
-            sb.write_json(adm.HANDOVER_FILE, {"doc": "{}", "sig": "x"})  # left behind by a crash
+            sb.write_json(adm.HANDOVER_FILE, {"doc": "{}", "sig": "x"})  # left behind by a kill
         self.m["oakbox"]["jobs"] = []   # oakbox's job died before it began
         self.put(self.m["oakbox"], os.path.join("fed", "handover-state.json"),
                  dict(self.state("oakbox"), started=int(time.time()) - 3600))
@@ -1135,38 +1535,25 @@ class StuckOrSlowJobs(TwoMachines):
         self.assertTrue(any("council/logo.png" in n for n in res["notes"]), res["notes"])
 
     def test_done_but_not_switched_is_finished_not_undone(self):
-        def broken(me):
-            raise Crash()
-        with mock.patch.object(adm, "take_switch", broken):
+        with mock.patch.object(adm, "take_switch", side_effect=Crash()), contextlib.suppress(Crash):
             res = self.handover()   # oakbox recorded done, then was killed before switching its role
+            self.assertTrue(res.get("unconfirmed"), res)   # main-check says "applying" until it switched
         self.assertNotIn("BOX_ROLE=primary", self.conf("oakbox"))
-        self.assertTrue(res.get("unconfirmed"), res)   # main-check says "applying" until it switched
         with self.on("oakbox") as cfg:
             self.assertEqual(adm.handover_recover(cfg), "switched")
         self.assertIn("BOX_ROLE=primary", self.conf("oakbox"))
         self.assertEqual(self.finish()[0], "secondary")
 
-    def test_undo_removes_what_the_take_over_created_and_puts_comments_back(self):
-        os.unlink(os.path.join(self.m["oakbox"]["dir"], "users.json"))  # oakbox had no registry file before
-        self.put(self.m["oakbox"], "users.json", {"users": {"dave": {"uid": 2000, "status": "active",
-                                                                     "home_box": "birchbox"}}})
-        self.assertFalse(os.path.exists(os.path.join(self.m["oakbox"]["dir"], "shared.json")))
-
-        def broken(cfg, servers, by=""):
-            real_write = sbshared._write
-            real_write(os.path.join(sbshared.SYSTEMD_DIR, sbshared.unit("folio")), "x")
-            os.makedirs(os.path.join(sbshared.SYSTEMD_DIR, sbshared.unit("folio") + ".d"), exist_ok=True)
-            with open(os.path.join(sbshared.SYSTEMD_DIR, sbshared.unit("folio") + ".d", "50-keep-running.conf"),
-                      "w") as fh:
-                fh.write("x")
-            sbshared.save({"folio": {"port": 19001}})
-            raise OSError("disk full")
-        with mock.patch.object(sbshared, "adopt", broken):
-            res = self.handover()
-        self.assertIn("put everything back", res["error"])
-        self.assertFalse(os.path.exists(os.path.join(self.m["oakbox"]["dir"], "shared.json")))  # it created it
-        self.assertEqual(os.listdir(os.path.join(self.m["oakbox"]["dir"], "systemd")), [])  # unit and drop-in
-        self.assertEqual(self.m["oakbox"]["gecos"]["dave"], "sharedbox copy from birchbox")
+    def test_old_backups_are_pruned(self):
+        fed = os.path.join(self.m["birchbox"]["dir"], "fed")
+        for i in range(8):
+            os.makedirs(os.path.join(fed, f"handover-backup-2026010{i}-000000-x"))
+            os.utime(os.path.join(fed, f"handover-backup-2026010{i}-000000-x"), (i, i))
+        with self.on("birchbox"):
+            adm.handover_backup("y")
+        left = sorted(n for n in os.listdir(fed) if n.startswith("handover-backup-"))
+        self.assertEqual(len(left), adm.BACKUPS_KEEP)
+        self.assertTrue(any(n.endswith("-y") for n in left))
 
 
 if __name__ == "__main__":

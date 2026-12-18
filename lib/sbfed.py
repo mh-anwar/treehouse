@@ -294,13 +294,17 @@ def public_id(hid):
 
 
 def clean_handover(h):
-    """The roster's "handover" field: {"to"|"from": box, "at": ts, "id": public_id}, or None."""
+    """The roster's "handover" field: {"to"|"from": box, "at": ts, "id": public_id}, or None. A main machine that is
+    still waiting for the new one's answer says {"to": box, "pending": true, ...}."""
     if not isinstance(h, dict) or not ID_RE.fullmatch(str(h.get("id") or "")):
         return None
     side = "to" if "to" in h else "from"
     if not NAME_RE.fullmatch(str(h.get(side) or "")) or not isinstance(h.get("at"), (int, float)):
         return None
-    return {side: h[side], "at": int(h["at"]), "id": h["id"]}
+    out = {side: h[side], "at": int(h["at"]), "id": h["id"]}
+    if side == "to" and h.get("pending") is True:
+        out["pending"] = True
+    return out
 
 
 def handed_over(old, new_doc, old_doc=None):
@@ -312,7 +316,7 @@ def handed_over(old, new_doc, old_doc=None):
     if not isinstance(old_doc, dict) or old_doc.get("role") != "secondary":
         return False
     oh, nh = old_doc.get("handover") or {}, new_doc.get("handover") or {}
-    if oh.get("to") != new_doc.get("box"):
+    if oh.get("to") != new_doc.get("box") or oh.get("pending"):
         return False
     return not (nh.get("from") == old and nh.get("id") and oh.get("id") and nh["id"] != oh["id"])
 
@@ -334,7 +338,14 @@ def superseded(p, d, claims, now):
     """Is main machine p's claim (its roster d) taken over by another main machine q's roster? Believed only while p
     is silent since: q says it took over from p at a time no later than now (plus clock skew), p's newest roster is
     no newer than that (both times are p's clock: q records the package's time), and p hasn't been heard from for
-    OFFLINE_S. While p keeps publishing as the main machine, both count (nobody is followed)."""
+    OFFLINE_S. While p keeps publishing as the main machine, both count (nobody is followed), except when p's own
+    roster says it is handing the role to q (pending, with the same id q says it took): then q's claim wins, as p
+    steps down as soon as it hears from q."""
+    ph = d.get("handover") or {}
+    if ph.get("pending") and ph.get("to") in claims and ph.get("to") != p:
+        qh = claims[ph["to"]].get("handover") or {}
+        if qh.get("from") == p and qh.get("id") == ph.get("id"):
+            return True
     if now - int(d.get("ts") or 0) <= OFFLINE_S:
         return False
     for q, o in claims.items():

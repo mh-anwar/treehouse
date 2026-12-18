@@ -9,6 +9,7 @@ Stdlib only. The read side is safe to import unprivileged; the write side assume
 
 import argparse
 import fcntl
+import glob
 import grp
 import os
 import pwd
@@ -486,6 +487,51 @@ def adopt(cfg, servers, by="handover"):
         if units:
             _sctl("daemon-reload")
     return added, notes
+
+
+def forget_adopted(names, marker):
+    """Undo adopt() for the servers in `names` that it added with updated_by == marker: their registry entries,
+    unit files and drop-ins. A server of the same name someone made meanwhile (another updated_by) is kept. A unit
+    file without a registry entry is adopt's own (it writes units before it saves the registry). Returns the names
+    removed."""
+    gone = []
+    os.makedirs(os.path.dirname(LOCK), exist_ok=True)
+    with open(LOCK, "a") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        reg = registry()
+        units = False
+        for name in names:
+            if not NAME_RE.match(str(name)):
+                continue
+            rec = reg.get(name)
+            if rec is not None and (not isinstance(rec, dict) or rec.get("updated_by") != marker):
+                continue
+            if rec is not None:
+                del reg[name]
+                gone.append(name)
+            u = os.path.join(SYSTEMD_DIR, unit(name))
+            # its drop-in folder is adopt's alone (no registry entry is left to rewrite it), half-written files too
+            for path in [u, os.path.join(u + ".d", "50-keep-running.conf")] + glob.glob(os.path.join(u + ".d", ".tmp-sb-*")):
+                try:
+                    os.unlink(path)
+                    units = True
+                except FileNotFoundError:
+                    pass
+            try:
+                os.rmdir(u + ".d")
+            except OSError:
+                pass
+        for tmp in glob.glob(os.path.join(SYSTEMD_DIR, ".tmp-sb-*")):  # left by a writer killed mid-write (a
+            try:                                                       # live one is done within a second)
+                if time.time() - os.lstat(tmp).st_mtime > 60:
+                    os.unlink(tmp)
+            except OSError:
+                pass
+        if gone:
+            save(reg)
+        if units:
+            _sctl("daemon-reload")
+    return gone
 
 
 def _write_dropin(u):
