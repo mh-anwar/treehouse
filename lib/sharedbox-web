@@ -2074,7 +2074,7 @@ def power_confirm_card(res, btn):
     lines = [f"{b[:1].upper() + b[1:]} is running there: wait for it to finish if you can."
              for b in res.get("busy") or []] + [str(w) for w in res.get("warnings") or []]
     warn = "".join(f"<p><span class='dot warn'></span>{e(w)}</p>" for w in lines)
-    return (f"<div class='cfb'><p><b>Turn off {e(box)}?</b></p>{running}{warn}"
+    return (f"<div class='cfb' style='margin-bottom:16px'><p><b>Turn off {e(box)}?</b></p>{running}{warn}"
             "<p class='sub'>Everything there stops cleanly and files are kept. Servers and databases start again "
             "when it's turned on; agent sessions don't.</p><div class='cfa'>"
             + btn("power", f"Turn off {box}", box, extra="<input type='hidden' name='op' value='off'>", small=True,
