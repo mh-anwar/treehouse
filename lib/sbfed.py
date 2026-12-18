@@ -160,8 +160,8 @@ def build_roster(box, box_role, users, serial, now, host_key="", packages=None, 
     h = clean_handover(handover)
     if h:
         doc["handover"] = h
-    if public:
-        doc["public"] = True
+    if public:  # the tunnel id it runs (True when it doesn't know it)
+        doc["public"] = public if isinstance(public, str) and re.fullmatch(r"[A-Za-z0-9-]{1,64}", public) else True
     return doc
 
 
@@ -279,13 +279,22 @@ HANDOVER_REL = "fed/handover.json"        # under STATE_DIR, root:<web user> 064
 HANDOVER_STATE_REL = "fed/handover-state.json"   # under STATE_DIR, root 0600: this machine's last hand-over
 HANDOVER_MAX_BYTES = 16 << 20
 HANDOVER_TTL = 600        # a package older than this is refused
-HANDOVER_PENDING_S = 3600 # an unconfirmed hand-over the other machine never took is dropped after this
+HANDOVER_PENDING_S = 3600 # an unconfirmed hand-over: after this, the old main machine asks the new one directly
+OFFLINE_S = 900           # a machine whose newest roster is older than this is taken to be off (3 missed syncs)
+PUBLIC_FRESH_S = 900      # a roster's "public" (it runs the public site) counts only this long
 ID_RE = re.compile(r"[0-9a-f]{32}")
 SHARED_RE = re.compile(r"[a-z][a-z0-9-]{0,31}")
 
 
+def public_id(hid):
+    """What rosters show of a hand-over id. The id itself is the key to the package while the hand-over runs (only
+    root on the two machines knows it); rosters are readable by every account, so they carry a hash of it."""
+    import hashlib
+    return hashlib.sha256(("treehouse-handover:" + str(hid)).encode()).hexdigest()[:32]
+
+
 def clean_handover(h):
-    """The roster's "handover" field: {"to"|"from": box, "at": ts, "id": hex}, or None."""
+    """The roster's "handover" field: {"to"|"from": box, "at": ts, "id": public_id}, or None."""
     if not isinstance(h, dict) or not ID_RE.fullmatch(str(h.get("id") or "")):
         return None
     side = "to" if "to" in h else "from"
@@ -295,36 +304,55 @@ def clean_handover(h):
 
 
 def handed_over(old, new_doc, old_doc=None):
-    """Did machine `old` hand the main role to the machine whose roster is new_doc? Either side's signed roster
-    says so: the new main machine's ("from": old) or the old one's ("to": new, and it is a secondary now)."""
+    """Did machine `old` hand the main role to the machine whose roster is new_doc? Only `old`'s own signed roster
+    can say so: it is a secondary now that says "to": new (and, when both carry one, the same hand-over id). The new
+    main machine's "from" alone is never enough: any linked machine could claim it."""
     if not isinstance(new_doc, dict) or new_doc.get("role") != "primary":
         return False
-    h = new_doc.get("handover") or {}
-    if h.get("from") == old:
-        return True
     if not isinstance(old_doc, dict) or old_doc.get("role") != "secondary":
         return False
-    return (old_doc.get("handover") or {}).get("to") == new_doc.get("box")
+    oh, nh = old_doc.get("handover") or {}, new_doc.get("handover") or {}
+    if oh.get("to") != new_doc.get("box"):
+        return False
+    return not (nh.get("from") == old and nh.get("id") and oh.get("id") and nh["id"] != oh["id"])
 
 
-def public_sites(docs, now, me=""):
-    """The other machines whose fresh roster says they run the public site's tunnel connector."""
-    return sorted(p for p, d in docs.items() if p != me and isinstance(d, dict) and d.get("public") and fresh(d, now))
+def public_sites(docs, now, me="", tunnel=""):
+    """The other machines whose recent roster (PUBLIC_FRESH_S) says they run the public site's tunnel connector
+    for this tunnel (rosters name it; a bare true from an older version counts for any tunnel)."""
+    out = []
+    for p, d in docs.items():
+        pub = d.get("public") if isinstance(d, dict) and p != me else None
+        if not pub or now - int(d.get("ts") or 0) > PUBLIC_FRESH_S:
+            continue
+        if pub is True or not tunnel or pub == tunnel:
+            out.append(p)
+    return sorted(out)
+
+
+def superseded(p, d, claims, now):
+    """Is main machine p's claim (its roster d) taken over by another main machine q's roster? Believed only while p
+    is silent since: q says it took over from p at a time no later than now (plus clock skew), p's newest roster is
+    no newer than that (both times are p's clock: q records the package's time), and p hasn't been heard from for
+    OFFLINE_S. While p keeps publishing as the main machine, both count (nobody is followed)."""
+    if now - int(d.get("ts") or 0) <= OFFLINE_S:
+        return False
+    for q, o in claims.items():
+        if q == p:
+            continue
+        h = o.get("handover") or {}
+        at = h.get("at")
+        if h.get("from") == p and isinstance(at, int) and at <= now + SKEW and int(d.get("ts") or 0) <= at:
+            return True
+    return False
 
 
 def primaries(docs, now):
-    """The machines (peer names) that are the main one per their fresh rosters. A claim another fresh main
-    machine's roster says it took over ("handover": {"from": that machine, "at" >= that roster's time}) no longer
-    counts, so a main machine that was turned off right after handing over doesn't leave two. More than one name:
-    the machines disagree, and nobody follows either (fed_sync)."""
+    """The machines (peer names) that are the main one per their fresh rosters, minus claims another main machine
+    took over while that machine was off (superseded), so a main machine turned off right after handing over
+    doesn't leave two. More than one name: the machines disagree, and nobody follows either (fed_sync)."""
     claims = {p: d for p, d in docs.items() if isinstance(d, dict) and d.get("role") == "primary" and fresh(d, now)}
-    out = []
-    for p, d in claims.items():
-        if not any(((o.get("handover") or {}).get("from") == p and
-                    int((o.get("handover") or {}).get("at") or 0) >= int(d.get("ts") or 0))
-                   for q, o in claims.items() if q != p):
-            out.append(p)
-    return sorted(out)
+    return sorted(p for p, d in claims.items() if not superseded(p, d, claims, now))
 
 
 def build_handover(frm, to, users, shared, skills, invites, now, hid):
@@ -354,18 +382,22 @@ def check_handover(doc, frm, me, now, hid):
     return True, ""
 
 
-def merge_handover(users, local, passwd, uid_lo, uid_hi):
-    """What this machine's account records become when it takes the main role.
+def merge_handover(users, local, passwd, uid_lo, uid_hi, frm):
+    """What this machine's account records become when it takes the main role from `frm`.
 
-    users: the old main machine's records; local: this machine's; passwd: {name: uid} here.
+    users: frm's records; local: this machine's; passwd: {name: uid} here.
     Returns (records, taken, skipped, problems). records: the complete new registry "users" (this machine's
     records not in the package are kept as they are); taken: the friends whose home is now this machine; skipped:
-    suspended friends that were never copied here (they stay on the old machine); problems: reasons to refuse the
-    whole hand-over (an active friend not copied here yet, a uid that differs, a name that isn't a copy)."""
+    friends that stay where they are (suspended ones never copied here, and records frm itself only holds as copies
+    from elsewhere); problems: reasons to refuse the whole hand-over (an active friend not copied here yet, a uid
+    that differs, an account here that isn't a copy from frm)."""
     out = {n: dict(r) for n, r in local.items()}
     taken, skipped, problems = [], [], []
     for name, rec in sorted(users.items()):
         uid = rec.get("uid")
+        if rec.get("home_box") not in (None, "", frm):
+            skipped.append(name)  # frm's copy of someone homed elsewhere: not frm's to hand over
+            continue
         if not NAME_RE.fullmatch(name) or not isinstance(uid, int) or not uid_lo <= uid <= uid_hi:
             problems.append(f"{name}: not a friend account (uid {uid})")
             continue
@@ -382,6 +414,9 @@ def merge_handover(users, local, passwd, uid_lo, uid_hi):
             continue
         if name not in local:
             problems.append(f"{name} is an account here that isn't a copy of the friend's")
+            continue
+        if local[name].get("home_box") != frm:
+            problems.append(f"{name} here is not a copy from {frm}")
             continue
         new = {k: v for k, v in rec.items() if k != "home_box"}
         new["uid"] = uid
@@ -604,18 +639,18 @@ def fetch(ip, port, timeout=5):
         return None, "not reachable"
 
 
-def fetch_handover(ip, port, timeout=60):
-    """The signed hand-over package the main machine at ip offers this machine (GET /api/peer/handover, served
-    only to the machine it is meant for, only while the hand-over runs): (wire, why)."""
+def fetch_handover(ip, port, hid, timeout=60):
+    """The signed hand-over package the main machine at ip offers this machine (GET /api/peer/handover?id=HID,
+    served only to the machine it is meant for, with the hand-over's secret id, while the hand-over runs)."""
     try:
-        with _OPENER.open(f"http://{ip}:{port}/api/peer/handover", timeout=timeout) as r:
+        url = f"http://{ip}:{port}/api/peer/handover?" + urllib.parse.urlencode({"id": hid})
+        with _OPENER.open(url, timeout=timeout) as r:
             body = r.read(HANDOVER_MAX_BYTES + 1)
         if len(body) > HANDOVER_MAX_BYTES:
             return None, "too big"
         return json.loads(body), ""
     except urllib.error.HTTPError as ex:
-        return None, {403: "it isn't meant for this machine", 404: "nothing offered (the hand-over ended?)"}.get(
-            ex.code, f"error {ex.code}")
+        return None, "nothing offered (the hand-over ended?)" if ex.code == 404 else f"error {ex.code}"
     except Exception:  # noqa: BLE001 - refused, timeout, bad JSON
         return None, "not reachable"
 

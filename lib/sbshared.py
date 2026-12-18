@@ -272,14 +272,31 @@ def save(reg):
     sb.write_json(sb.SHARED_JSON, reg, mode=0o644)
 
 
-def _free_port(cfg, reg, want=None, keep=None):
+def listening_ports(paths=("/proc/net/tcp", "/proc/net/tcp6")):
+    """TCP ports something on this machine listens on (any account, any address)."""
+    out = set()
+    for p in paths:
+        try:
+            with open(p) as f:
+                next(f, None)
+                for line in f:
+                    parts = line.split()
+                    if len(parts) > 3 and parts[3] == "0A":
+                        out.add(int(parts[1].rsplit(":", 1)[1], 16))
+        except (OSError, ValueError):
+            continue
+    return out
+
+
+def _free_port(cfg, reg, want=None, keep=None, busy=()):
     lo, hi = port_range(cfg)
-    used = {r.get("port") for n, r in reg.items() if n != keep}
+    used = {r.get("port") for n, r in reg.items() if n != keep} | set(busy)
     if want is not None:
         if not isinstance(want, int) or isinstance(want, bool) or not lo <= want <= hi:
             return None, f"port must be in the shared range {lo}-{hi}"
         if want in used:
-            return None, f"port {want} is taken by another shared server"
+            return None, (f"port {want} is taken by another shared server" if want not in busy else
+                          f"port {want} is in use on this machine")
         return want, None
     p = next((p for p in range(lo, hi + 1) if p not in used), None)
     return (p, None) if p else (None, f"no free port left in {lo}-{hi}")
@@ -429,8 +446,9 @@ def adopt(cfg, servers, by="handover"):
     machine's registry with the same port, command and description. A server whose command is set gets its unit
     file, neither enabled nor started: its code is still on the old machine, so it starts when someone copies the
     folder over and runs `box shared start NAME`. A server already here keeps this machine's record; a port taken
-    here gets a free one. Returns (added, notes)."""
+    here (by a group server, or anything listening on it) gets a free one. Returns (added, notes)."""
     added, notes = [], []
+    busy = listening_ports()  # something here (anyone's server) may already listen on the old machine's port
     os.makedirs(os.path.dirname(LOCK), exist_ok=True)
     with open(LOCK, "a") as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)
@@ -440,9 +458,10 @@ def adopt(cfg, servers, by="handover"):
             if not NAME_RE.match(name) or not isinstance(rec, dict) or name in reg:
                 continue
             cmd = rec.get("cmd") if isinstance(rec.get("cmd"), list) else []
-            port, err = _free_port(cfg, reg, rec.get("port") if isinstance(rec.get("port"), int) else None)
+            port, err = _free_port(cfg, reg, rec.get("port") if isinstance(rec.get("port"), int) else None,
+                                   busy=busy)
             if err:
-                port, err = _free_port(cfg, reg)
+                port, err = _free_port(cfg, reg, busy=busy)
                 if err:
                     notes.append(f"{name}: {err}")
                     continue

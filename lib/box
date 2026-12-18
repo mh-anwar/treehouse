@@ -1859,7 +1859,7 @@ def machines_main(a):
               "servers' folders and the public site are moved by hand afterwards (box help machines).")
         if input(f"Make {name} the main machine? Type its name to confirm: ").strip().lower() != name:
             sys.exit("Nothing changed.")
-    res = admin_request({"action": "machines", "op": "main", "box": name, "force": bool(a.force)}, 300)
+    res = admin_request({"action": "machines", "op": "main", "box": name, "force": bool(a.force)}, 420)
     if a.json:
         print(json.dumps(res))
         sys.exit(0 if res.get("ok") else 1)
@@ -2841,7 +2841,8 @@ def t3_tick(plan, now=None):
         sb.write_json(T3_TICK_STATE, st, mode=0o600)
 
     if not is_friend() and os.path.exists(T3_MANAGED_MARK):
-        if not is_t3_owner() and not os.path.exists(T3_RETIRED_MARK):
+        own = sb.owner_account(CFG)  # only a real, different owner account here takes the port over
+        if own is not None and own.pw_uid != ME.pw_uid and not os.path.exists(T3_RETIRED_MARK):
             return t3_retire(out, owner_t3_ports()[0])
         if is_t3_owner() and os.path.exists(T3_RETIRED_MARK):  # the owner account again: its T3 comes back
             os.unlink(T3_RETIRED_MARK)

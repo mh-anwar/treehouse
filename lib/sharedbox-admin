@@ -1662,23 +1662,32 @@ def tunnel_running():
     return r.returncode == 0
 
 
+def public_tunnel(cfg):
+    """What this machine's roster says about the public site: the tunnel id its running connector serves (so a
+    machine with another tunnel isn't blocked), or None when its connector isn't running."""
+    return (cfg.get("CF_TUNNEL_ID") or True) if tunnel_running() else None
+
+
 def public_guard(cfg):
-    """Why this machine must not start the public site's tunnel connector now ("" = it may): another machine in
-    BOXES says in its roster that it runs it, or Cloudflare lists live connectors while this machine's is off.
-    Two connectors for one tunnel split every request between two machines' front doors."""
+    """Why this machine must not start the public site's tunnel connector now ("" = it may). When Cloudflare can be
+    asked, its list of live connectors decides (it sees every machine, inside BOXES or not); without a token or
+    API access, the other machines' recent rosters (PUBLIC_FRESH_S) for the same tunnel do. Two connectors for one
+    tunnel split every request between two machines' front doors."""
     import sbcloudflare
     if tunnel_running():
         return ""
-    boxes, now = sb.boxes(cfg), time.time()
-    docs = {p: d for p, d in fed_state()["docs"].items() if p in boxes} if len(boxes) > 1 else {}
-    peers = sbfed.public_sites(docs, now, fed_me(cfg) if boxes else "")
     conns = None
-    if not peers and cfg.get("CF_ACCOUNT_ID") and cfg.get("CF_TUNNEL_ID"):
+    if cfg.get("CF_ACCOUNT_ID") and cfg.get("CF_TUNNEL_ID"):
         try:
             conns = sbcloudflare.tunnel_connectors(sbcloudflare.client(cfg), cfg["CF_ACCOUNT_ID"], cfg["CF_TUNNEL_ID"])
         except sbcloudflare.CFError as e:  # no token or no API: the machines' own rosters are the check
             print(f"public site guard: couldn't ask Cloudflare ({str(e).splitlines()[0][:200]})", file=sys.stderr)
-    return sbcloudflare.live_elsewhere(False, peers, conns)
+    if conns is not None:
+        return sbcloudflare.live_elsewhere(False, [], conns)
+    boxes, now = sb.boxes(cfg), time.time()
+    docs = {p: d for p, d in fed_state()["docs"].items() if p in boxes} if len(boxes) > 1 else {}
+    peers = sbfed.public_sites(docs, now, fed_me(cfg) if boxes else "", cfg.get("CF_TUNNEL_ID") or "")
+    return sbcloudflare.live_elsewhere(False, peers, None)
 
 
 def cmd_cloudflare_guard(cfg, a):
@@ -1686,7 +1695,8 @@ def cmd_cloudflare_guard(cfg, a):
     why = public_guard(cfg)
     if why and not a.take_over:
         print(f"not starting the public site here: {why}. Turn it off there first (clear its public site settings "
-              "and run the installer), or start it here anyway with: sharedbox-admin cloudflare enable --take-over")
+              "and run the installer), or take it over here: the installer with --take-over-public-site, or "
+              "sharedbox-admin cloudflare enable --take-over")
         sys.exit(1)
     if why:
         print(f"taking the public site over although {why}")
@@ -1843,7 +1853,8 @@ def cmd_cloudflare_status(cfg, a):
     now = time.time()
     boxes = sb.boxes(cfg)
     if len(boxes) > 1:
-        others = sbfed.public_sites({p: d for p, d in fed_state()["docs"].items() if p in boxes}, now, fed_me(cfg))
+        others = sbfed.public_sites({p: d for p, d in fed_state()["docs"].items() if p in boxes}, now, fed_me(cfg),
+                                    cfg.get("CF_TUNNEL_ID") or "")
         line(not others, "other machines running the public site: " + (", ".join(others) or "none"))
     live = sum(1 for _, r in sb.gate_records("invites") if float(r.get("expires", 0) or 0) > now)
     print(f"  invites: {live} open")
@@ -3359,7 +3370,7 @@ def fed_sync(cfg, a=None):
             sbpower.write_power(POWER_FILE, cur.get("machines") or {}, my_holds)
     hs = handover_state()
     doc = sbfed.build_roster(me, my_role, users, time.time_ns() // 1_000_000, now, host_key, fed_local_packages(),
-                             power, my_holds, None if hs.get("pending") else hs, public=tunnel_running())
+                             power, my_holds, roster_handover(hs), public=public_tunnel(cfg))
     os.makedirs(os.path.dirname(FED_ROSTER), exist_ok=True)
     with fed_lock(120) as got:  # a hand-over may have changed the role since this run started: then it wrote it
         if not got or sbfed.role(sb.load_config()) != my_role or handover_state() != hs:
@@ -3394,8 +3405,10 @@ def fed_sync(cfg, a=None):
         my_role = fed_finish_handover(cfg, st, hs, me, now, friends)
     # 3. a secondary copies the primary's accounts (fresh rosters only: a box that's been down for days
     #    never suspends anyone). Two machines that both say they are the main one: follow neither, and say so.
-    if fed_follow(cfg, st, my_role, {p: d for p, d in st["docs"].items() if p in boxes and p != me}, now):
-        friends = sb.friend_users()
+    with fed_lock(300) as got:  # a hand-over must not change the role while accounts are copied
+        if got and sbfed.role(sb.load_config()) == my_role and \
+                fed_follow(cfg, st, my_role, {p: d for p, d in st["docs"].items() if p in boxes and p != me}, now):
+            friends = sb.friend_users()
     # 4. keys + ssh config + pinned host keys, then (as the user) T3 links, gh token, git identity
     docs = {p: d for p, d in st["docs"].items() if p in boxes}
     local_uids = {n: r["uid"] for n, r in friends.items() if r.get("status", "active") == "active"}
@@ -3543,19 +3556,30 @@ def fed_status(cfg, a):
 
 
 # ---------- moving the main role to another machine (`box machines main NAME`; lib/sbfed.py) ----------
+# The old main machine (A) asks the new one (B) with a signed take-main request. B only checks and accepts it
+# (well inside the web server's 60-second wait for root's answer), then a separate root job (`sharedbox-admin
+# fed-take-main`, started with systemd-run) fetches the package, takes it and records how it went. A follows that
+# with signed main-check requests and steps down only once B says it took this hand-over.
 
 HANDOVER_FILE = os.path.join(sb.STATE_DIR, sbfed.HANDOVER_REL)
 HANDOVER_STATE = os.path.join(sb.STATE_DIR, sbfed.HANDOVER_STATE_REL)
 FED_LOCK = os.path.join(sb.STATE_DIR, "fed", ".lock")
-HANDOVER_LEFT = ("Left to do by hand (box help machines): copy the friends' home folders and the group servers' "
-                 "folders to {to} and start the group servers there; move the public site, email and Telegram "
-                 "settings to {to} and run the installer on both machines; check that the owner's T3 runs on {to}.")
+HANDOVER_WAIT_S = 240     # how long `box machines main` follows the take-over before it reports "not confirmed yet"
+HANDOVER_POLL_S = 3
+TAKE_ASK_S = 45           # the take-main request: below sharedbox-web's 60-second wait for root
+HANDOVER_LEFT = ("Left to do by hand (box help machines): move the public site, email and Telegram settings to {to} "
+                 "now and run the installer on both machines (until then friends still sign in here, but invites "
+                 "and sign-ups only work once the public site is on {to}); copy the friends' home folders and the "
+                 "group servers' folders to {to} and start the group servers there; check that the owner's T3 runs "
+                 "on {to}. To undo, run box machines main {me} on {to}: restoring the backups by hand leaves the "
+                 "other machines' copies pointing at {to}.")
+_sleep = time.sleep       # tests replace it
 
 
 @contextlib.contextmanager
 def fed_lock(wait=60):
-    """One of fed-sync's roster write and a hand-over at a time (their role must not change under each other).
-    Yields False when the other one held it for `wait` seconds."""
+    """One of fed-sync's roster write and account copying, and a hand-over, at a time (their role must not change
+    under each other). Yields False when the other one held it for `wait` seconds."""
     os.makedirs(os.path.dirname(FED_LOCK), exist_ok=True)
     with open(FED_LOCK, "a") as f:
         deadline = time.time() + wait
@@ -3567,7 +3591,7 @@ def fed_lock(wait=60):
                 if time.time() >= deadline:
                     yield False
                     return
-                time.sleep(0.5)
+                _sleep(0.5)
         try:
             yield True
         finally:
@@ -3579,22 +3603,50 @@ def handover_state():
     return st if isinstance(st, dict) else {}
 
 
+def roster_handover(hs):
+    """What this machine's roster says about its last hand-over: never the secret id, nothing while it runs."""
+    if hs.get("pending") or not sbfed.ID_RE.fullmatch(str(hs.get("hid") or "")):
+        return None
+    if hs.get("to"):
+        return {"to": hs["to"], "at": int(hs.get("at") or 0), "id": sbfed.public_id(hs["hid"])}
+    if hs.get("from") and hs.get("state") == "done":
+        return {"from": hs["from"], "at": int(hs.get("at") or 0), "id": sbfed.public_id(hs["hid"])}
+    return None
+
+
 def installed_commit():
     st = sb.read_json(os.path.join(sb.STATE_DIR, "update.json"), {}) or {}
     return str(st.get("commit_full") or st.get("commit") or "")
+
+
+BACKUP_FILES = ("REGISTRY", "SHARED_JSON", "CONF_PATH")
 
 
 def handover_backup(label):
     """Copies of what a hand-over changes, kept in fed/handover-backup-<time>-<label>/ (root only)."""
     d = os.path.join(sb.STATE_DIR, "fed", f"handover-backup-{time.strftime('%Y%m%d-%H%M%S')}-{label}")
     os.makedirs(d, mode=0o700, exist_ok=True)
-    for src in (sb.REGISTRY, sb.SHARED_JSON, sb.CONF_PATH, FED_ROSTER, HANDOVER_STATE):
+    for src in [getattr(sb, k) for k in BACKUP_FILES] + [FED_ROSTER]:
         try:
             with open(src, "rb") as fi, open(os.path.join(d, os.path.basename(src)), "wb") as fo:
                 fo.write(fi.read())
         except OSError:
             pass
     return d
+
+
+def handover_restore(d):
+    """Put back what handover_backup saved (a take-over that failed half way)."""
+    for src in [getattr(sb, k) for k in BACKUP_FILES] + [FED_ROSTER]:
+        saved = os.path.join(d, os.path.basename(src))
+        if os.path.exists(saved):
+            with open(saved, "rb") as fi:
+                data = fi.read()
+            tmp = src + ".restore"
+            with open(tmp, "wb") as fo:
+                fo.write(data)
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, src)
 
 
 def fed_resign_roster(role, handover, home="", names=()):
@@ -3624,6 +3676,11 @@ def fed_sync_soon():
 
 def set_comment(name, text):
     run(["usermod", "-c", text, name], check=False, capture_output=True)
+
+
+def followed_primaries(cfg, now):
+    boxes, me = sb.boxes(cfg), fed_me(cfg)
+    return sbfed.primaries({p: d for p, d in fed_state()["docs"].items() if p in boxes and p != me}, now)
 
 
 def handover_package(cfg, me, to, hid, now):
@@ -3657,16 +3714,38 @@ def handover_package(cfg, me, to, hid, now):
 
 
 def main_check_here(cfg):
-    """What the machine that would hand over the main role needs to know about this one first."""
+    """What the machine that hands over the main role needs to know about this one: before (role, version, the
+    friend copies here and where they come from, which main machine it follows) and during (how the take-over
+    it asked for is going: never the secret id, only its public form)."""
     cfg = sb.load_config()
-    return {"ok": True, "machine": fed_me(cfg), "role": sbfed.role(cfg), "commit": installed_commit(),
-            "accounts": {n: r["uid"] for n, r in sb.friend_users().items()},
-            "pending": bool(handover_state().get("pending"))}
+    hs = handover_state()
+    reg = sb.registry().get("users") or {}
+    out = {"ok": True, "machine": fed_me(cfg), "role": sbfed.role(cfg), "commit": installed_commit(),
+           "accounts": {n: r["uid"] for n, r in sb.friend_users().items()},
+           "homes": {n: str((reg.get(n) or {}).get("home_box") or "") for n in reg},
+           "follows": followed_primaries(cfg, time.time()), "pending": bool(hs.get("pending"))}
+    if hs.get("from") and sbfed.ID_RE.fullmatch(str(hs.get("hid") or "")):
+        state, error = hs.get("state") or "", str(hs.get("error") or "")[:500]
+        if state == "taking" and out["role"] != "primary" and \
+                time.time() - float(hs.get("started") or 0) > 2 * sbfed.HANDOVER_TTL:
+            # the job stopped without an outcome (the machine went down): its package has expired, so it can't
+            # finish any more; this machine is still a secondary, so nothing was taken
+            state, error = "failed", "the take-over stopped without finishing"
+        out["handover"] = {"from": hs["from"], "id": sbfed.public_id(hs["hid"]), "state": state,
+                           "error": error, "started": int(hs.get("started") or 0),
+                           "taken": list(hs.get("taken") or []), "notes": list(hs.get("notes") or [])[:20]}
+    return out
+
+
+def take_status(chk, pub):
+    """The take-over B reports in a main-check answer, if it is the one with public id `pub`."""
+    h = chk.get("handover") if isinstance(chk.get("handover"), dict) else {}
+    return h if h.get("id") == pub else {}
 
 
 def fed_handover(cfg, to, by, force=False):
     """On the main machine: hand the main role to `to` (see HELP.md, "machines"). Nothing changes here unless `to`
-    took the package; if its answer is lost, this machine finds out from `to`'s roster at its next fed-sync."""
+    says it took the package; if that can't be confirmed, this machine keeps asking at every fed-sync."""
     cfg = sb.load_config()
     boxes, me, now = sb.boxes(cfg), fed_me(cfg), time.time()
     to = str(to or "").strip().lower()
@@ -3674,68 +3753,98 @@ def fed_handover(cfg, to, by, force=False):
         return {"ok": False, "error": "This machine isn't linked with other machines."}
     if to not in boxes:
         return {"ok": False, "error": f"{to or 'That'} isn't one of your machines ({', '.join(boxes)})."}
-    if sbfed.role(cfg) != "primary":
-        mains = sbfed.primaries({p: d for p, d in fed_state()["docs"].items() if p in boxes}, now)
-        return {"ok": False, "error": "This machine isn't the main machine" + (
-            f"; {mains[0]} is. Run it there." if len(mains) == 1 else ".")}
-    if to == me:
-        return {"ok": False, "error": f"{me} is already the main machine."}
-    hs = handover_state()
-    if hs.get("pending") and now - float(hs.get("at") or 0) < sbfed.HANDOVER_PENDING_S and not force:
-        return {"ok": False, "error": f"A hand-over to {hs.get('to')} isn't confirmed yet. This machine checks at "
-                                      "every sync (every 5 minutes); see box machines."}
+
+    def not_ready(cfg):
+        if sbfed.role(cfg) != "primary":
+            mains = followed_primaries(cfg, time.time())
+            return "This machine isn't the main machine" + (f"; {mains[0]} is. Run it there." if len(mains) == 1
+                                                            else ".")
+        if to == me:
+            return f"{me} is already the main machine."
+        if handover_state().get("pending"):  # --force never skips this: two hand-overs at once make two mains
+            return (f"A hand-over to {handover_state().get('to')} isn't confirmed yet. This machine asks it at every "
+                    "sync (every 5 minutes); see box machines.")
+        return ""
+    why = not_ready(cfg)
+    if why:
+        return {"ok": False, "error": why}
     chk = power_ask(cfg, to, "main-check", by=by, timeout=30)
     if not chk.get("ok"):
         err = str(chk.get("error") or "no answer").removeprefix(f"{to}: ")
         return {"ok": False, "error": f"Couldn't reach {to} ({err}). Nothing changed."}
     if chk.get("role") != "secondary":
         return {"ok": False, "error": f"{to} says it is a main machine too. Nothing changed. See box machines."}
+    if chk.get("follows") != [me]:
+        return {"ok": False, "error": f"{to} doesn't follow this machine as the main one (it follows "
+                                      f"{', '.join(chk.get('follows') or []) or 'none'}). Nothing changed."}
     mine, theirs = installed_commit(), str(chk.get("commit") or "")
-    if not force and (not mine or mine != theirs):
+    if not force and (not mine or mine != theirs):  # --force skips only this check
         return {"ok": False, "error": f"{to} runs another treehouse version ({theirs[:12] or 'unknown'}; this machine "
                                       f"{mine[:12] or 'unknown'}). Update both to the same version first. Nothing "
                                       "changed."}
     accounts = chk.get("accounts") if isinstance(chk.get("accounts"), dict) else {}
+    homes = chk.get("homes") if isinstance(chk.get("homes"), dict) else {}
     lo, hi = sb.cfg_int(cfg, "FRIEND_UID_MIN"), sb.cfg_int(cfg, "FRIEND_UID_MAX")
-    _, _, _, problems = sbfed.merge_handover(sb.registry().get("users") or {}, {n: {} for n in accounts},
-                                             accounts, lo, hi)
+    _, _, _, problems = sbfed.merge_handover(sb.registry().get("users") or {},
+                                             {n: {"home_box": homes.get(n) or None} for n in accounts},
+                                             accounts, lo, hi, me)
     if problems:
         return {"ok": False, "error": f"{to} can't take over yet: " + "; ".join(problems[:5]) + ". Nothing changed."}
     hid = secrets.token_hex(16)
+    pub = sbfed.public_id(hid)
     with fed_lock(90) as got:
         if not got:
             return {"ok": False, "error": "This machine is busy syncing with the others. Try again in a minute."}
-        w = sbfed.wire(handover_package(cfg, me, to, hid, now), FED_KEY)
+        why = not_ready(sb.load_config())  # a second `box machines main` may have run while this one checked
+        if why:
+            return {"ok": False, "error": why}
+        before = handover_state()
+        doc = handover_package(cfg, me, to, hid, now)
+        w = sbfed.wire(doc, FED_KEY)
         try:
             gid = grp.getgrnam(cfg["SERVICE_USER"]).gr_gid
         except KeyError:
             gid = 0
-        sb.write_json(HANDOVER_STATE, {"to": to, "at": int(now), "id": hid, "pending": True}, mode=0o600)
+        sb.write_json(HANDOVER_STATE, {"to": to, "at": doc["ts"], "hid": hid, "pending": True, "started": int(now),
+                                       "invites": sorted(doc["invites"])}, mode=0o600)
         sb.write_json(HANDOVER_FILE, w, mode=0o640, owner=(0, gid))
         try:
-            res = power_ask(cfg, to, "take-main", {"id": hid}, by, timeout=90)
+            res = power_ask(cfg, to, "take-main", {"id": hid}, by, timeout=TAKE_ASK_S)
+            if res.get("refused"):
+                sb.write_json(HANDOVER_STATE, before, mode=0o600)
+                err = str(res.get("error") or "no reason").removeprefix(f"{to}: ")
+                return {"ok": False, "error": f"{to} didn't take over: {err}. Nothing changed: {me} is still the "
+                                              "main machine."}
+            deadline = time.time() + HANDOVER_WAIT_S
+            h = {}
+            while time.time() < deadline:
+                chk = power_ask(cfg, to, "main-check", by=by, timeout=20)
+                h = take_status(chk, pub) if chk.get("ok") else {}
+                if h.get("state") in ("done", "failed"):
+                    break
+                _sleep(HANDOVER_POLL_S)
         finally:
             with contextlib.suppress(OSError):
                 os.unlink(HANDOVER_FILE)
-        if res.get("ok"):
-            return fed_step_down(cfg, to, hid, [n for n in res.get("taken") or [] if isinstance(n, str)], by,
-                                 notes=[str(x)[:300] for x in res.get("notes") or []][:20])
-        err = str(res.get("error") or "no answer").removeprefix(f"{to}: ")
-        if res.get("refused"):
-            sb.write_json(HANDOVER_STATE, hs, mode=0o600)
-            return {"ok": False, "error": f"{to} didn't take over: {err}. Nothing changed: {me} is still the main "
-                                          "machine."}
-        sb.log_event("main_handover_unconfirmed", by, to=to, error=err[:200])
+        if h.get("state") == "done":
+            return fed_step_down(cfg, to, [n for n in h.get("taken") or [] if isinstance(n, str)], by,
+                                 notes=[str(x)[:300] for x in h.get("notes") or []][:20])
+        if h.get("state") == "failed":
+            sb.write_json(HANDOVER_STATE, before, mode=0o600)
+            return {"ok": False, "error": f"{to} didn't take over: {h.get('error') or 'no reason'}. Nothing changed: "
+                                          f"{me} is still the main machine."}
+        sb.log_event("main_handover_unconfirmed", by, to=to)
         return {"ok": False, "unconfirmed": True,
-                "error": f"No clear answer from {to} ({err}). If it took over, {me} notices "
-                         "at its next sync (within 5 minutes) and becomes a secondary by itself; if it didn't, "
-                         f"{me} stays the main machine. box machines shows which."}
+                "error": f"{to} hasn't confirmed the take-over yet. {me} stays the main machine and asks {to} at "
+                         f"every sync (every 5 minutes): if {to} took over, {me} becomes a secondary by itself; if it "
+                         "didn't, nothing changes. box machines shows which."}
 
 
-def fed_step_down(cfg, to, hid, taken, by, notes=()):
+def fed_step_down(cfg, to, taken, by, notes=()):
     """This machine handed the main role to `to`, which took the friends in `taken`: their copies here now come
-    from `to`, and this machine becomes a secondary."""
+    from `to`, the invites that moved there are gone here, and this machine becomes a secondary."""
     me, now = fed_me(cfg), int(time.time())
+    hs = handover_state()
     handover_backup(f"handed-to-{to}")
     reg = sb.registry()
     for n in taken:
@@ -3743,107 +3852,186 @@ def fed_step_down(cfg, to, hid, taken, by, notes=()):
             reg["users"][n]["home_box"] = to
             set_comment(n, f"sharedbox copy from {to}")
     save_registry(reg)
+    moved = set(hs.get("invites") or [])  # they live on `to` now: a later hand-back must not bring old ones back
+    gate_delete("invites", lambda h, r: h in moved)
     sb.set_config({"BOX_ROLE": "secondary"})
-    sb.write_json(HANDOVER_STATE, {"to": to, "at": now, "id": hid, "taken": list(taken)}, mode=0o600)
-    fed_resign_roster("secondary", {"to": to, "at": now, "id": hid}, to, taken)
+    done = {"to": to, "at": int(hs.get("at") or now), "hid": hs.get("hid"), "taken": list(taken), "done": now}
+    sb.write_json(HANDOVER_STATE, done, mode=0o600)
+    fed_resign_roster("secondary", roster_handover(done), to, taken)
     fed_sync_soon()
     sb.log_event("main_handed_over", by, to=to, friends=len(taken))
     msg = (f"{to} is the main machine now and {me} is a secondary. {len(taken)} friend account(s) now have their "
            f"home on {to}, with their emails, the group servers, the shared skills and open invites. The other "
-           f"machines follow {to} within 5 minutes. " + HANDOVER_LEFT.format(to=to))
+           f"machines follow {to} within 5 minutes. " + HANDOVER_LEFT.format(to=to, me=me))
+    if tunnel_running():
+        msg += f" This machine still runs the public site: move it to {to} now."
     return {"ok": True, "message": msg, "taken": list(taken), "notes": list(notes)}
 
 
 def fed_take_main(cfg, frm, args, by):
-    """On the machine that becomes the main one: fetch `frm`'s signed package, take its records, become primary."""
+    """On the machine asked to become the main one (signed take-main request from `frm`): check, record it and
+    start the take-over job; answer at once (the job may take longer than the web server waits)."""
     def refuse(msg):
         return {"ok": False, "refused": True, "error": msg}
 
     cfg = sb.load_config()
-    boxes, me, now = sb.boxes(cfg), fed_me(cfg), time.time()
+    me, now = fed_me(cfg), time.time()
     hid = str(args.get("id") or "")
     if not sbfed.ID_RE.fullmatch(hid):
         return refuse("not a hand-over request")
-    hs = handover_state()
     if sbfed.role(cfg) == "primary":
-        if hs.get("from") == frm and hs.get("id") == hid:  # the answer got lost and it asks again
-            return {"ok": True, "taken": hs.get("taken") or [], "machine": me}
         return refuse(f"{me} is a main machine already")
-    with fed_lock(20) as got:
+    if followed_primaries(cfg, now) != [frm]:
+        return refuse(f"{me} doesn't follow {frm} as the main machine")
+    hs = handover_state()
+    if hs.get("state") == "taking" and now - float(hs.get("started") or 0) < sbfed.HANDOVER_TTL:
+        return refuse(f"{me} is taking over from {hs.get('from')} already")
+    sb.write_json(HANDOVER_STATE, {"from": frm, "hid": hid, "state": "taking", "started": int(now), "by": by},
+                  mode=0o600)
+    r = run(["systemd-run", "--quiet", "--collect", "--unit", f"sharedbox-take-main-{int(now)}",
+             "--description", f"treehouse: becoming the main machine (from {frm})",
+             sys.executable, "-I", os.path.join(sb.LIB_DIR, "sharedbox-admin"), "fed-take-main"],
+            check=False, capture_output=True, text=True, timeout=30)
+    if getattr(r, "returncode", 1) != 0:
+        sb.write_json(HANDOVER_STATE, dict(handover_state(), state="failed", error="couldn't start the job"),
+                      mode=0o600)
+        return refuse(f"{me} couldn't start taking over")
+    return {"ok": True, "accepted": True, "machine": me}
+
+
+def cmd_fed_take_main(cfg, a):
+    """The take-over job (started by fed_take_main): reads what to do from the hand-over state, never argv."""
+    res = fed_take_main_run(cfg)
+    print(json.dumps(res))
+
+
+def fed_take_main_run(cfg):
+    """Fetch the package, check it, take its records and become the main machine. Anything that fails after the
+    first change puts every file back as it was, and the old main machine is told it failed (main-check)."""
+    hs = handover_state()
+    if hs.get("state") != "taking" or not sbfed.ID_RE.fullmatch(str(hs.get("hid") or "")):
+        return {"ok": False, "error": "nothing to take"}
+    frm, hid = hs["from"], hs["hid"]
+
+    def finish(state, **kw):
+        sb.write_json(HANDOVER_STATE, dict(handover_state(), state=state, ended=int(time.time()), **kw), mode=0o600)
+        if state == "failed":
+            sb.log_event("main_take_failed", hs.get("by"), frm=frm, error=str(kw.get("error"))[:200])
+        return {"ok": state == "done", **kw}
+
+    cfg = sb.load_config()
+    boxes, me = sb.boxes(cfg), fed_me(cfg)
+    with fed_lock(300) as got:
         if not got:
-            return refuse(f"{me} is busy syncing with the others; try again in a minute")
-        w, why = sbfed.fetch_handover(boxes[frm], cfg.get("WEB_PORT", "8090"))
+            return finish("failed", error=f"{me} was busy syncing with the others; try again in a minute")
+        now = time.time()
+        if sbfed.role(cfg) == "primary" or followed_primaries(cfg, now) != [frm]:
+            return finish("failed", error=f"{me} no longer follows {frm} as the main machine")
+        w, why = sbfed.fetch_handover(boxes.get(frm, ""), cfg.get("WEB_PORT", "8090"), hid)
         doc = None
         if w is not None:
             doc, why = sbfed.unwire(w, FED_SIGNERS, frm, max_bytes=sbfed.HANDOVER_MAX_BYTES)
         if doc is None:
-            return refuse(f"couldn't get the package from {frm}: {why}")
+            return finish("failed", error=f"couldn't get the package from {frm}: {why}")
         ok, why = sbfed.check_handover(doc, frm, me, now, hid)
         if not ok:
-            return refuse(why)
+            return finish("failed", error=why)
         reg = sb.registry()
         local = {n: r for n, r in (reg.get("users") or {}).items() if isinstance(r, dict)}
         passwd = {p.pw_name: p.pw_uid for p in pwd.getpwall()}
         lo, hi = sb.cfg_int(cfg, "FRIEND_UID_MIN"), sb.cfg_int(cfg, "FRIEND_UID_MAX")
-        records, taken, skipped, problems = sbfed.merge_handover(doc["users"], local, passwd, lo, hi)
+        records, taken, skipped, problems = sbfed.merge_handover(doc["users"], local, passwd, lo, hi, frm)
         if problems:
-            return refuse("; ".join(problems[:5]))
-        handover_backup(f"took-from-{frm}")
-        reg["users"] = records
-        save_registry(reg)
-        for n in taken:
-            set_comment(n, "sharedbox")
+            return finish("failed", error="; ".join(problems[:5]))
+        backup = handover_backup(f"took-from-{frm}")
+        made = {"skills": [], "invites": [], "units": []}
         notes = []
         try:
+            reg["users"] = records
+            save_registry(reg)
+            for n in taken:
+                set_comment(n, "sharedbox")
             added, more = sbshared.adopt(cfg, doc["shared"], by=f"{frm} (hand-over)")
+            made["units"] = added
             notes += more
-        except (OSError, RuntimeError, KeyError, subprocess.SubprocessError) as e:
-            notes.append(f"group servers: {e}")
-        for name, sk in sorted(doc["skills"].items()):
-            if not isinstance(sk, dict) or os.path.exists(os.path.join(sb.SKILLS_SHARED, str(name))):
-                continue
-            try:
+            for name, sk in sorted(doc["skills"].items()):
+                if not isinstance(sk, dict) or os.path.exists(os.path.join(sb.SKILLS_SHARED, str(name))):
+                    continue
                 r = share_skill({"action": "share-skill", "name": name, "files": sk.get("files")},
-                                str(sk.get("by") or by)[:32])
-            except (ValueError, TypeError, OSError, RuntimeError, subprocess.SubprocessError) as e:
-                r = {"ok": False, "error": str(e)}
-            if not r.get("ok"):
-                notes.append(f"skill {name}: {r.get('error')}")
-        gid = gate_dirs()
-        for h, rec in doc["invites"].items():
-            if (re.fullmatch(r"[0-9a-f]{64}", str(h)) and isinstance(rec, dict) and rec.get("hash") == h
-                    and float(rec.get("expires") or 0) > now and not os.path.exists(sb.gate_path("invites", h))):
-                sb.write_json(sb.gate_path("invites", h), rec, mode=0o640, owner=(0, gid))
-        sb.set_config({"BOX_ROLE": "primary"})
-        at = int(now)
-        sb.write_json(HANDOVER_STATE, {"from": frm, "at": at, "id": hid, "taken": taken, "skipped": skipped},
-                      mode=0o600)
-        fed_resign_roster("primary", {"from": frm, "at": at, "id": hid}, me, taken)
+                                str(sk.get("by") or "hand-over")[:32])
+                if r.get("ok"):
+                    made["skills"].append(name)
+                else:
+                    notes.append(f"skill {name}: {r.get('error')}")
+            gid = gate_dirs()
+            for h, rec in doc["invites"].items():
+                if (re.fullmatch(r"[0-9a-f]{64}", str(h)) and isinstance(rec, dict) and rec.get("hash") == h
+                        and float(rec.get("expires") or 0) > now and not os.path.exists(sb.gate_path("invites", h))):
+                    sb.write_json(sb.gate_path("invites", h), rec, mode=0o640, owner=(0, gid))
+                    made["invites"].append(h)
+            sb.set_config({"BOX_ROLE": "primary"})
+            done = dict(handover_state(), state="done", at=int(doc["ts"]), taken=taken, skipped=skipped,
+                        notes=notes, ended=int(time.time()))
+            sb.write_json(HANDOVER_STATE, done, mode=0o600)
+            fed_resign_roster("primary", roster_handover(done), me, taken)
+        except Exception as e:  # noqa: BLE001 - whatever broke, this machine goes back to how it was
+            handover_undo(backup, made)
+            return finish("failed", error=f"{me} couldn't finish taking over and put everything back ({e})")
     fed_sync_soon()
-    sb.log_event("main_taken", by, frm=frm, friends=len(taken), skipped=len(skipped))
+    sb.log_event("main_taken", hs.get("by"), frm=frm, friends=len(taken), skipped=len(skipped))
     if skipped:
-        notes.append(f"suspended friends never copied here stay on {frm}: {', '.join(skipped)[:200]}")
-    return {"ok": True, "taken": taken, "skipped": skipped, "notes": notes, "machine": me}
+        notes.append(f"friends that stay on {frm} (suspended and never copied here): {', '.join(skipped)[:200]}")
+    return {"ok": True, "taken": taken, "skipped": skipped, "notes": notes}
+
+
+def handover_undo(backup, made):
+    """Undo a take-over that failed half way: the saved files, and the skills, invites and unit files it added."""
+    handover_restore(backup)
+    for name in made.get("skills") or []:
+        subprocess.run(["rm", "-rf", "--one-file-system", os.path.join(sb.SKILLS_SHARED, name)], check=False)
+    for h in made.get("invites") or []:
+        with contextlib.suppress(OSError):
+            os.unlink(sb.gate_path("invites", h))
+    for name in made.get("units") or []:
+        with contextlib.suppress(OSError):
+            os.unlink(os.path.join(sbshared.SYSTEMD_DIR, sbshared.unit(name)))
 
 
 def fed_finish_handover(cfg, st, hs, me, now, friends):
-    """A hand-over whose answer was lost: `to`'s roster says whether it took over. Returns the role now."""
-    to = hs.get("to")
-    d = st["docs"].get(to)
-    h = (d or {}).get("handover") or {}
-    if sbfed.fresh(d, now) and d.get("role") == "primary" and h.get("from") == me and h.get("id") == hs.get("id"):
-        taken = [n for n, u in (d.get("users") or {}).items()
-                 if isinstance(u, dict) and u.get("home") == to and (friends.get(n) or {}).get("uid") == u.get("uid")]
+    """A hand-over this machine started that isn't confirmed yet. Asks the new machine (main-check); its roster
+    is the fallback when it can't be asked. Steps down only when it took this hand-over; drops the hand-over only
+    when it says it failed, or that it never started it and is still a secondary. Returns the role now."""
+    to, pub = hs.get("to"), sbfed.public_id(hs.get("hid"))
+    chk = power_ask(cfg, to, "main-check", by="fed-sync", timeout=20)
+    h = take_status(chk, pub) if chk.get("ok") else {}
+    taken = None
+    if h.get("state") == "done":
+        taken = [n for n in h.get("taken") or [] if isinstance(n, str)]
+    elif not chk.get("ok"):
+        d = st["docs"].get(to)
+        rh = (d or {}).get("handover") or {}
+        if sbfed.fresh(d, now) and d.get("role") == "primary" and rh.get("from") == me and rh.get("id") == pub:
+            taken = [n for n, u in (d.get("users") or {}).items()
+                     if isinstance(u, dict) and u.get("home") == to and (friends.get(n) or {}).get("uid") == u.get("uid")]
+    if taken is not None:
         with fed_lock(120) as got:
             if got:
-                fed_step_down(cfg, to, hs["id"], taken, "fed-sync")
-                fed_log(st, f"{to} took the main role (confirmed by its roster): this machine is a secondary now")
+                fed_step_down(cfg, to, taken, "fed-sync")
+                fed_log(st, f"{to} took the main role (it confirmed): this machine is a secondary now")
                 return "secondary"
         return "primary"
-    if now - float(hs.get("at") or 0) > sbfed.HANDOVER_PENDING_S:
+    never = chk.get("ok") and not h and chk.get("role") == "secondary" and \
+        now - float(hs.get("started") or hs.get("at") or 0) > sbfed.HANDOVER_PENDING_S
+    if h.get("state") == "failed" or never:
         sb.write_json(HANDOVER_STATE, {k: v for k, v in hs.items() if k != "pending"} | {"dropped": int(now)},
                       mode=0o600)
-        fed_log(st, f"{to} never took the main role: this machine stays the main one")
+        fed_log(st, f"{to} didn't take the main role ({h.get('error') or 'it never started'}): this machine stays "
+                    "the main one")
+    elif now - float(hs.get("started") or hs.get("at") or 0) > sbfed.HANDOVER_PENDING_S and \
+            st["applied"].get("handover-stuck") != hs.get("hid"):
+        st["applied"]["handover-stuck"] = hs.get("hid")
+        fed_log(st, f"the hand-over to {to} is still not confirmed after an hour "
+                    f"({'it is still taking over' if h else chk.get('error') or 'no answer'}); see box machines")
     return "primary"
 
 
@@ -4194,6 +4382,7 @@ def main():
     x = s.add_parser("fed-trust"); x.add_argument("line"); x.set_defaults(fn=fed_trust)
     x = s.add_parser("fed-sync"); x.add_argument("--force", action="store_true"); x.set_defaults(fn=fed_sync)
     s.add_parser("fed-status").set_defaults(fn=fed_status)
+    s.add_parser("fed-take-main").set_defaults(fn=cmd_fed_take_main)  # the job fed_take_main starts
     x = s.add_parser("fed-handover", help="hand the main role to another machine (box machines main NAME)")
     x.add_argument("--to", required=True); x.add_argument("--force", action="store_true")
     x.set_defaults(fn=cmd_fed_handover)

@@ -291,35 +291,58 @@ friends by email through `users.json`), every copy's `home_box` still names the 
 primary every secondary used to apply both rosters. So the move is one command, `sharedbox-admin fed-handover --to
 NAME` (`box machines main NAME` for the owner), run on the primary:
 1. Preflight, read-only: NAME is in BOXES and answers a signed `main-check` (power request namespace), is a
-   secondary, runs the same installed commit (`update.json`; `--force` skips that), and already has a copy of every
-   active friend with the same uid (`sbfed.merge_handover` on the uids it reports).
-2. Under the fed lock (fed-sync's roster write takes it too, and re-checks the role, so a sync running at the same
-   time never republishes the old role): a package (`sbfed.build_handover`: `users.json` records, `shared.json`,
-   the skills catalog as the files `box skills share` sends, open invite records) is signed with the roster key and
-   written to `/var/lib/sharedbox/fed/handover.json` (root:web user 0640). sharedbox-web serves it at
-   `GET /api/peer/handover` only to the address of the machine named in it. A pending marker
-   (`fed/handover-state.json`) is written, then a signed `take-main` request asks NAME to take it.
-3. NAME fetches the package, verifies the signature for the old primary's name, checks kind, sender, recipient, id
-   and age (10 min), merges the records (refusing the whole thing on a uid mismatch or an active friend it has no copy
-   of; suspended friends never copied stay on the old machine), backs up what it replaces
-   (`fed/handover-backup-*`), adds group servers (unit files written, not enabled or started: the code is still on
-   the old machine), shared skills (through `share_skill`, same checks) and invites, sets `BOX_ROLE=primary`,
-   records `{"from": old, "at", "id"}`, re-signs its roster at once and starts a fed-sync.
-4. The old primary sets `home_box=NAME` on the friends NAME took, `BOX_ROLE=secondary`, records `{"to": NAME, ...}`,
-   re-signs its roster and starts a fed-sync. An answer that never arrives (timeout) leaves the marker pending:
-   each fed-sync then looks at NAME's roster and steps down only if NAME says it took this hand-over id; after an
-   hour without that, the marker is dropped and nothing changed. An explicit refusal clears it at once.
-5. Every other secondary: both rosters carry `handover`. `sbfed.primaries` drops a primary claim that another fresh
-   primary's roster says it took over (`from` = that machine, `at` >= that roster's time), so an old primary turned
-   off right after the hand-over doesn't leave two. `plan_accounts` gets the peers' rosters and turns a copy whose
-   `home_box` handed the role to the upstream primary into a `rehome` (registry and passwd comment), not a conflict.
-   Two primaries that neither supersedes: no secondary follows either; fed-sync logs it once, `fed-status` and
-   `box machines` show it.
+   secondary, follows exactly this machine (`followed_primaries`), runs the same installed commit (`update.json`;
+   `--force` skips that check and nothing else) and already has a copy of every active friend with the same uid whose
+   `home_box` is this machine (`sbfed.merge_handover` on the uids and homes it reports). A pending hand-over is
+   always refused, with or without `--force`.
+2. Under the fed lock (fed-sync's roster write and its account copying take it too, and re-check the role, so a sync
+   never republishes the old role or copies accounts mid-hand-over; the role and pending mark are re-checked after
+   the lock is taken): a package (`sbfed.build_handover`: `users.json` records, `shared.json`, the skills catalog as
+   the files `box skills share` sends, open invite records) carrying a fresh 128-bit secret id is signed with the
+   roster key and written to `/var/lib/sharedbox/fed/handover.json` (root:web user 0640). sharedbox-web serves it at
+   `GET /api/peer/handover?id=ID` only when the id matches (`hmac.compare_digest`) and the caller's address is
+   NAME's; every refusal is the same 404, so the endpoint tells nothing to anyone else (any account on NAME shares
+   its address; only root there gets the id). The pending marker (`fed/handover-state.json`, 0600) holds the id, and
+   `at` is the package's timestamp (this machine's clock, so both sides compare times from one clock). Rosters
+   carry only `sbfed.public_id(id)`, a hash, and nothing at all while the hand-over is pending.
+3. A signed `take-main` asks NAME to take it. NAME refuses unless it is a secondary following exactly the sender, and
+   unless no other take-over is running; it writes `state: taking` and starts `sharedbox-admin fed-take-main` with
+   `systemd-run` (the id goes in its root-only state file, never on a command line), then answers at once, well
+   within sharedbox-web's 60 s wait. The job, under the fed lock: fetches the package (16 MiB cap), verifies the
+   signature for the sender's name, checks kind, sender, recipient, id and age (10 min), merges the records
+   (refusing the whole thing on a uid mismatch, an active friend it has no copy of, or a local record whose
+   `home_box` is not the sender; suspended friends never copied stay on the old machine), backs up `users.json`,
+   `shared.json` and the config (`fed/handover-backup-*`), then adds group servers (unit files written, not enabled
+   or started; ports anything listens on here are avoided), shared skills (through `share_skill`, same checks) and
+   invites, sets `BOX_ROLE=primary`, records `{"from", "at", "id", "state": "done"}`, re-signs its roster and starts
+   a fed-sync. Any error after the backup puts the backup back, removes the skills and invites it added, and records
+   `state: failed` with the reason.
+4. The old primary polls `main-check` (every 3 s, up to 4 min). On `done` it sets `home_box=NAME` on the friends NAME
+   took, deletes the moved invites (`gate_delete`), sets `BOX_ROLE=secondary`, records `{"to": NAME, ...}`, re-signs
+   its roster and starts a fed-sync; the result says to move the public site now and that `box machines main OLD`
+   on NAME is the only clean undo. On `failed`, the marker is cleared and nothing changed. Otherwise the marker stays
+   pending, and every fed-sync asks NAME's `main-check`: done steps down, failed or "a secondary that never started
+   this hand-over, an hour on" drops the marker (B reports a take-over still "taking" after 20 min, twice the
+   package lifetime, as failed while it is a secondary: its job died without an outcome). While NAME can't be asked, NAME's roster (with this id's hash and
+   `from` = this machine) can still settle it as done, but nothing is ever dropped without NAME's answer.
+5. Every other secondary: `sbfed.primaries` drops primary P's claim only when P has been silent for 15 min, another
+   fresh primary's roster says it took over from P, that `at` is not in the future (plus clock skew), and P's newest
+   roster is no newer than `at`, so a rogue `from` claim can't hide a live primary. `plan_accounts` gets the peers'
+   rosters and turns a copy whose `home_box` is the old primary into a `rehome` (registry and passwd comment) only
+   when the old primary's own roster says it handed the role to the upstream primary (ids must match). Two primaries
+   that neither supersedes: no secondary follows either; fed-sync logs it once, `fed-status` and `box machines`
+   show it.
+Undo: `box machines main OLD` on NAME. Restoring the `handover-backup-*` files by hand only changes one machine;
+every third machine's copies already point at NAME and won't move back.
 Not moved: homes, group servers' folders, the public site's config and token files, mail and Telegram settings,
-the owner's own services. Those are copies of files and settings the agent makes by hand (rsync while the friends'
-sessions are stopped), then the installer on both machines. The public site guard (`sharedbox-admin cloudflare
-guard`, run by install.sh before it starts the tunnel connector) refuses while another machine's roster says
-`public: true` or Cloudflare lists live connectors for the tunnel and this machine's own is off; `cloudflare enable
---take-over` overrides. The crash-fixing agent runs only on the primary, so it follows the role. When the owner
-account changes on a machine, the old owner's sb-t3 (t3-managed mark) is stopped and disabled by its own tick
+the owner's own services. The public site, mail and Telegram should move right away (until then invites and
+sign-ups fail); the rest are copies of files the agent makes by hand (rsync while the friends' sessions are
+stopped), then the installer on both machines. The public site guard (`sharedbox-admin cloudflare guard`, run by
+install.sh before it starts the tunnel connector) asks Cloudflare for the tunnel's live connectors first and its
+answer wins (connectors from another machine: refused; none: allowed). Only when Cloudflare can't be asked does it
+fall back to the rosters: another machine's roster from the last 15 minutes whose `public` names this tunnel id
+(or `true` from an older version). On a refusal the installer disables an already enabled connector unit.
+`install.sh --take-over-public-site` and `cloudflare enable --take-over` override. The crash-fixing agent runs only
+on the primary, so it follows the role. When the owner
+account changes on a machine to another account that exists there, the old owner's sb-t3 (t3-managed mark) is stopped and disabled by its own tick
 (t3-retired mark, data kept), so the new owner's T3 can take the owner's T3 port.

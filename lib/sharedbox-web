@@ -1945,15 +1945,22 @@ def peers_loop():
 HANDOVER_FILE = os.path.join(sb.STATE_DIR, "fed", "handover.json")
 
 
-def handover_body(ip):
+def handover_body(ip, hid):
     """The hand-over package root wrote while it hands the main role to another machine (lib/sbfed.py), if `ip` is
-    that machine's address in BOXES; else None. Signed by root, so this process only passes it on."""
+    that machine's address in BOXES and `hid` is the hand-over's id (only root on both machines knows it: any
+    account on that machine shares its address); else None. Signed by root, so this process only passes it on."""
+    import hmac
     ip = ip[7:] if ip.startswith("::ffff:") else ip
+    if not isinstance(hid, str) or not re.fullmatch(r"[0-9a-f]{32}", hid):
+        return None
     try:
         with open(HANDOVER_FILE) as f:
             body = f.read((16 << 20) + 1)
-        to = json.loads(json.loads(body).get("doc") or "{}").get("to")
+        doc = json.loads(json.loads(body).get("doc") or "{}")
+        to, want = doc.get("to"), str(doc.get("id") or "")
     except (OSError, ValueError, AttributeError):
+        return None
+    if not hmac.compare_digest(want.encode(), hid.encode()):
         return None
     return body if to and sb.boxes(CFG).get(to) == ip else None
 
@@ -4103,10 +4110,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(404, '{"error": "no roster (sharedbox-admin fed-init)"}', "application/json")
             self.send(200, body, "application/json")
         elif path == "/api/peer/handover":  # the main role moving (sbfed): the signed package, to its machine only
-            body = handover_body(self.client_address[0])
-            if body is None:
-                return self.send(404 if not os.path.exists(HANDOVER_FILE) else 403,
-                                 '{"error": "nothing for this machine"}', "application/json")
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            body = handover_body(self.client_address[0], (q.get("id") or [""])[0])
+            if body is None:  # one answer for every refusal: nothing tells a caller whether one is running
+                return self.send(404, '{"error": "nothing offered"}', "application/json")
             self.send(200, body, "application/json")
         elif path in ("/join", "/me"):
             ip, who = self.ident()

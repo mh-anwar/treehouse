@@ -170,8 +170,11 @@ def t3_accounts(cfg, users):
 
 def former_owners(cfg, own, users):
     """Accounts whose T3 ran as the owner's (box t3's t3-managed mark) but aren't the owner any more, and whose
-    tick hasn't stopped that T3 yet (no t3-retired mark)."""
+    tick hasn't stopped that T3 yet (no t3-retired mark). None while the configured owner account doesn't exist
+    here: settings copied from another machine must never shut the real owner's T3 down."""
     out = []
+    if own is None:
+        return out
     for pw in pwd.getpwall():
         if pw.pw_uid < 1000 or pw.pw_name in users or (own and pw.pw_uid == own.pw_uid):
             continue

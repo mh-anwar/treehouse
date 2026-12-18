@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIB = os.path.join(ROOT, "lib")
@@ -417,6 +418,9 @@ class JanitorPass(unittest.TestCase):
         open(os.path.join(old.pw_dir, ".sharedbox", "t3-retired"), "w").close()  # done: no more ticks for it
         self.assertEqual(janitor.former_owners({}, self.pws["owner"], {}), [])
         self.assertEqual(janitor.former_owners({}, old, {}), [])  # the owner itself never is one
+        os.unlink(os.path.join(old.pw_dir, ".sharedbox", "t3-retired"))
+        # the configured owner account doesn't exist here (settings from another machine): nobody gives anything up
+        self.assertEqual(janitor.former_owners({}, None, {}), [])
         self.assertTrue(janitor.valid_t3_reply({"state": "off", "version": "", "action": "retired", "why": "x",
                                                 "clients": 0, "idle_min": 0, "busy": []}))
 
@@ -434,6 +438,12 @@ class OwnerChange(unittest.TestCase):
                      "is_friend": lambda: False, "t3_ports": lambda: box.owner_t3_ports() if self.st["owner"] else None}.items():
             self.addCleanup(setattr, box, k, getattr(box, k))
             setattr(box, k, v)
+        # the configured owner: this account while st["owner"], else another real account; None: no such account
+        self.owner_pw = type("PW", (), {"pw_name": "newowner", "pw_uid": box.ME.pw_uid + 1})()
+        p = mock.patch.object(box.sb, "owner_account",
+                              lambda cfg: box.ME if self.st["owner"] else self.owner_pw)
+        p.start()
+        self.addCleanup(p.stop)
         open(box.T3_MANAGED_MARK, "w").close()
 
     def test_old_owner_gives_the_port_up_once(self):
@@ -452,6 +462,13 @@ class OwnerChange(unittest.TestCase):
         self.calls.clear()
         self.tick()
         self.assertIn(("enable", "--now", box.T3_SOCKET), self.calls)
+        self.assertFalse(os.path.exists(box.T3_RETIRED_MARK))
+
+    def test_never_retired_while_the_configured_owner_account_is_missing_here(self):
+        self.owner_pw = None   # e.g. settings copied from a machine whose owner has another account name
+        out = self.tick()
+        self.assertNotEqual(out["action"], "retired")
+        self.assertNotIn(("disable", "--now", box.T3_SOCKET), self.calls)
         self.assertFalse(os.path.exists(box.T3_RETIRED_MARK))
 
     def test_a_friend_or_the_owner_is_never_retired(self):
