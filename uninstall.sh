@@ -24,13 +24,14 @@ rm -f /var/lib/sharedbox/canary.jsonl /var/lib/sharedbox/canary-planted.json
 rm -rf /var/lib/sharedbox/agent-pins
 # network self-recovery: the Wi-Fi goes back to netplan first. Exit 3 = kept on treehouse's any-dongle config,
 # because netplan's config names another dongle and there's no cable (the box would go offline); those files stay.
-systemctl disable --now sharedbox-netguard.timer sharedbox-agent-guard.service sharedbox-checkq.service 2>/dev/null || true
-# Wi-Fi standby: Wi-Fi back on before its check goes away (nothing would lift the standby after this)
+systemctl disable --now sharedbox-netguard.timer sharedbox-wifi-guard.timer sharedbox-agent-guard.service \
+    sharedbox-checkq.service 2>/dev/null || true
+# Wi-Fi standby: with both timers off, wait for a tick or check still running (stop waits for a running oneshot), so
+# none can put the Wi-Fi on standby after this; then Wi-Fi back on (nothing would lift a standby after this)
+systemctl stop sharedbox-netguard.service sharedbox-wifi-guard.service 2>/dev/null || true
 if [[ -x /usr/lib/sharedbox/sharedbox-wifi-guard ]]; then
     /usr/lib/sharedbox/sharedbox-wifi-guard resume --no-wait --why "treehouse is being removed" || true
 fi
-systemctl disable --now sharedbox-wifi-guard.timer 2>/dev/null || true
-rm -f /var/lib/sharedbox/wifi-standby.json
 KEEP_WIFI=0
 if [[ -x /usr/lib/sharedbox/sharedbox-netguard ]]; then
     rc=0

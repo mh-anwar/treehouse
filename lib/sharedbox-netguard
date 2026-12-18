@@ -31,12 +31,13 @@ purpose (`box shutdown`, the dashboard's Turn off; lib/sbpower.py) is left off u
 NET_GUARD_WAKE_PEERS=0 turns the automatic waking off.
 
 Wi-Fi standby: once a wired port has had a cable, an IPv4 address, its own default route and a gateway that answers,
-with Tailscale (when signed in) online, for WIFI_STANDBY_AFTER_MIN (2) without a break, every Wi-Fi radio is
-soft-blocked (rfkill: the driver powers it off; the supplicant keeps running and reconnects by itself when the block
-is lifted). The tick lifts it when the network is down, Tailscale goes offline or WIFI_STANDBY=off. The quick check
-of the cable, every 15 s, is sharedbox-wifi-guard's (its own timer, its own small file, so a bug or crash here can
-only leave the Wi-Fi on): see that file. Each time a standby ends because something failed, the next one waits
-longer (x5, x15, x30, at most 1 h) for 6 h, so a flaky cable can't switch the Wi-Fi on and off all day.
+with Tailscale online and sharedbox-wifi-guard.timer active, for WIFI_STANDBY_AFTER_MIN (2) without a break, every
+Wi-Fi radio is soft-blocked (rfkill: the driver powers it off; the supplicant keeps running and reconnects by itself
+when the block is lifted). The tick lifts it when the network is down, Tailscale isn't online, the guard's timer
+stops, or WIFI_STANDBY=off. The quick check of the cable and Tailscale, every 15 s, is sharedbox-wifi-guard's (its
+own timer, its own small file, so a bug or crash here can only leave the Wi-Fi on): see that file. Each time a
+standby ends because something failed, the next one waits longer (x5, x15, x30, at most 1 h) for 6 h, so a flaky
+cable can't switch the Wi-Fi on and off all day.
 
 Every action goes to the journal (identifier sharedbox-netguard, lines "net-guard: ACTION ..." that telemetry turns
 into net_guard events) and to /var/lib/sharedbox/events.jsonl. State: /var/lib/sharedbox/net-guard.json.
@@ -159,10 +160,17 @@ def save_state(st, path=STATE):
     tmp = path + ".tmp"
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(tmp, "w") as f:
+        with open(tmp, "w") as f:   # atomic and durable: a power cut never leaves an empty state file
             json.dump(st, f, indent=1, sort_keys=True)
+            f.flush()
+            os.fsync(f.fileno())
         os.chmod(tmp, 0o644)
         os.replace(tmp, path)
+        fd = os.open(os.path.dirname(path), os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
     except OSError as e:
         print(f"net-guard: can't save {path}: {e}", file=sys.stderr)
 
@@ -313,7 +321,7 @@ def observe(st):
         dongle_state = ""
     conf = wifi_configured()
     ts = tailscale_state()
-    standby = {"wired_ok": False, "wired_why": "", "radios": [], "lease": None, "ended": None}
+    standby = {"wired_ok": False, "wired_why": "", "radios": [], "lease": None, "ended": None, "guard_timer": False}
     g = wifiguard()
     try:
         if g:
@@ -322,7 +330,7 @@ def observe(st):
                                                     for r in ln.get("routes", [])])
                                        for n, ln in links.items() if ln["kind"] == "wired"])
             standby.update(wired_ok=ok, wired_why=why, radios=g.radios(), lease=g.read_lease(),
-                           ended=read_json(g.ENDED))
+                           ended=read_json(g.ENDED), guard_timer=guard_timer_active())
     except Exception as e:  # noqa: BLE001 - never stops the repair; with wired_ok False nothing goes on standby
         print(f"net-guard: Wi-Fi standby: {e!r}", file=sys.stderr)
     return {**standby, "links": links, "path_ok": any(r["ok"] for r in routes) or ts == "ok", "ts": ts,
@@ -332,6 +340,11 @@ def observe(st):
             "wifi_ok": any(ln["gw_ok"] or (ln["carrier"] and ln["ipv4"]) for ln in wifi_links.values()),
             "dongle": dongle, "dongle_state": dongle_state, "pkg_busy": pkg_busy(),
             "boot_id": read("/proc/sys/kernel/random/boot_id")}
+
+
+def guard_timer_active():
+    """sharedbox-wifi-guard's own timer is running: without it nothing independent would lift a standby."""
+    return run(["systemctl", "is-active", "--quiet", "sharedbox-wifi-guard.timer"], 10)[0] == 0
 
 
 def read_json(path):
@@ -474,9 +487,20 @@ def decide_standby(obs, st, now, cfg):
         why_not = "no gateway answers"
     elif obs.get("ts") == "down":
         why_not = "Tailscale went offline"
+    elif obs.get("ts") != "ok":
+        # Tailscale is the way in from outside: without it running and online, no standby
+        why_not = "Tailscale isn't running or signed in"
     else:
         why_not = None
-    allowed = cfg.get("standby") != "off" and bool(obs.get("wifi_conf"))
+    if cfg.get("standby") == "off":
+        not_allowed = "Wi-Fi standby is turned off in the settings"
+    elif not obs.get("wifi_conf"):
+        not_allowed = "no Wi-Fi config any more"
+    elif not obs.get("guard_timer"):
+        not_allowed = "the Wi-Fi standby check (sharedbox-wifi-guard.timer) isn't running"
+    else:
+        not_allowed = None
+    allowed = not not_allowed
     acts = []
     if lease and lease.get("boot_id") != obs.get("boot_id"):
         # from before a restart: the guard lifts it 5 s after boot; still here means the guard didn't run
@@ -491,8 +515,7 @@ def decide_standby(obs, st, now, cfg):
                 fb.append(now)
             ws.update(on=False, ok_since=None)
         elif not allowed:
-            acts.append(("wifi_resume", "Wi-Fi standby is turned off in the settings" if cfg.get("standby") == "off"
-                         else "no Wi-Fi config any more"))
+            acts.append(("wifi_resume", not_allowed))
             ws.update(on=False, ok_since=None)
         elif why_not:
             acts.append(("wifi_resume", why_not))
@@ -507,7 +530,7 @@ def decide_standby(obs, st, now, cfg):
             ws.update(on=True, since=lease.get("since") or now)
             acts.append(("wifi_hold", ""))
         else:
-            acts.append(("wifi_resume", why_not or "Wi-Fi standby is turned off in the settings"))
+            acts.append(("wifi_resume", why_not or not_allowed))
             ws.update(on=False, ok_since=None)
     else:
         ws["ok_since"] = (ws.get("ok_since") or now) if not why_not else None
@@ -515,7 +538,7 @@ def decide_standby(obs, st, now, cfg):
         if allowed and ws["ok_since"] and now - ws["ok_since"] >= wait \
                 and any(not r["soft"] and not r["hard"] for r in radios):
             acts.append(("wifi_standby", f"{obs.get('wired_why')} for {dur(now - ws['ok_since'])}"
-                                         + (", Tailscale online" if obs.get("ts") == "ok" else "")))
+                                         + ", Tailscale online"))
             ws.update(on=True, since=now)
     ws["fallbacks"] = fb
     ws["wait_s"] = int(standby_wait(cfg, fb))
@@ -565,6 +588,10 @@ def apply_standby(st, name, detail, obs):
         return None
     if name == "wifi_resume":
         g.resume(detail, "net-guard", quiet=True)
+        return None
+    if name == "wifi_resumed":
+        # the checker (or a restart) ended it; make sure no Wi-Fi radio is still blocked (a no-op when none is)
+        g.resume(detail, "net-guard", wait=False, quiet=True)
         return None
     return None
 
@@ -918,6 +945,7 @@ def cmd_tick(a):
             for name, detail in sacts:
                 if name == "wifi_resumed":
                     log(st, "wifi_resume", detail, journal=False)   # the guard has logged it already
+                    apply_standby(st, name, detail, obs)
                     continue
                 if name == "wifi_resume":
                     log(st, name, f"Wi-Fi back on ({detail})")   # first: the reconnect wait comes after

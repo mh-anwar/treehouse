@@ -8,23 +8,32 @@
   sharedbox-wifi-guard status [--json] anyone: the Wi-Fi radios, whether they're on standby, and why
 
 Who does what. net-guard (sharedbox-netguard tick, every 60 s) decides when to put the Wi-Fi on standby: a wired port
-has had a cable, an IPv4 address, its own default route and a gateway that answers, and Tailscale (when signed in) was
-online, for WIFI_STANDBY_AFTER_MIN (2) without a break. It then writes a lease (/var/lib/sharedbox/wifi-standby.json)
-and soft-blocks every Wi-Fi radio (rfkill: the driver powers the radio off, nothing can bring the link up by mistake,
-and the supplicant keeps running and reconnects by itself when the block is lifted). net-guard renews the lease every
-tick while it still wants the standby, and lifts it itself when Tailscale goes offline or the network is down.
+has had a cable, an IPv4 address, its own default route and a gateway that answers, Tailscale is online, and this
+check's timer is active, for WIFI_STANDBY_AFTER_MIN (2) without a break. It then writes a lease
+(/var/lib/sharedbox/wifi-standby.json) and soft-blocks every Wi-Fi radio (rfkill: the driver powers the radio off,
+nothing can bring the link up by mistake, and the supplicant keeps running and reconnects by itself when the block is
+lifted). net-guard renews the lease every tick while it still wants the standby (blocking again any Wi-Fi radio found
+unblocked, a replugged dongle or one someone switched on), and lifts it itself when Tailscale or the network fails.
 
 This file is the other half, kept apart on purpose: stdlib only, no treehouse modules, its own timer. Each check with
 a lease in place lifts the standby when the cable has no carrier, no address, no default route, or its gateway stops
-answering; when net-guard hasn't renewed the lease for LEASE_S (it crashed, was stopped or turned off); when
-WIFI_STANDBY=off; or when the lease is from before a restart. So a net-guard bug can at worst leave the Wi-Fi on,
-never off. Without a lease it does nothing (no pings), so a radio someone switched off by hand stays off.
+answering; when Tailscale isn't online (`tailscale status`); when net-guard hasn't renewed the lease for LEASE_S (it
+crashed, was stopped or turned off) or the clock went back; when WIFI_STANDBY=off; or when the lease is from before a
+restart. So a net-guard bug can at worst leave the Wi-Fi on, never off. Lifting unblocks every soft-blocked Wi-Fi
+radio, also one someone switched off by hand: being reachable comes first. The lease is only removed once no Wi-Fi
+radio is still blocked, so a failed unblock is retried at the next check.
+
+Without a lease a check does nothing (no pings) unless a Wi-Fi radio is soft-blocked on a machine that has used the
+standby (the ended file exists): then the record may have been lost, and the radio is unblocked if the cable doesn't
+work. A radio someone switched off by hand on a machine with a working cable stays off.
 
 Restarts: systemd-rfkill saves each radio's block in /var/lib/systemd/rfkill and puts it back at boot. Every check
 with a lease (and every renewal) writes those files back to "unblocked", and the first check after boot (5 s in)
 lifts a lease from the boot before, so after a restart the Wi-Fi comes up as usual whether or not the cable works.
 For 5 min after a standby ends, a check also unblocks a Wi-Fi radio found blocked again: that is systemd-rfkill
 putting back a state it saved during the standby (a dongle that enumerated late at boot), not a person.
+
+The lease and the ended file are written atomically and durably (temp file, fsync, rename, folder fsync).
 
 Every action goes to the journal (identifier sharedbox-netguard, "net-guard: wifi_resume ...") and the reason to
 /var/lib/sharedbox/wifi-standby-ended.json, which net-guard reads to log it and to slow down the next standby.
@@ -52,7 +61,8 @@ BOOT_ID = "/proc/sys/kernel/random/boot_id"
 
 LEASE_S = 5 * 60          # net-guard renews every 60 s; this long without a renewal and the standby is lifted
 RECHECK_AFTER_END_S = 5 * 60   # after a standby ends, a Wi-Fi radio found blocked is unblocked again for this long
-CONNECT_WAIT_S = 20       # after lifting the block: this long for the supplicant to associate before it's restarted
+CONNECT_WAIT_S = 50       # after lifting the block: this long for the supplicant to associate before it's restarted
+                          # (a scan over every band plus association and the 4-way handshake can take 20-30 s)
 
 
 def read(path, default=""):
@@ -82,16 +92,16 @@ def boot_id():
 
 def setting():
     """WIFI_STANDBY from sharedbox.conf: 'auto' (default) or 'off'. Read here directly, without treehouse's modules."""
+    v = "auto"
     try:
         with open(CONF) as f:
-            for line in f:
+            for line in f:   # the last line wins, as in treehouse's own config reader
                 m = re.match(r"\s*WIFI_STANDBY\s*=\s*[\"']?([A-Za-z0-9]*)", line)
                 if m:
-                    v = m.group(1).lower()
-                    return "off" if v in ("off", "0", "no", "false") else "auto"
+                    v = "off" if m.group(1).lower() in ("off", "0", "no", "false") else "auto"
     except OSError:
         pass
-    return "auto"
+    return v
 
 
 # ---------------------------------------------------------------- radios (rfkill)
@@ -168,12 +178,36 @@ def read_lease():
 
 
 def write_json(path, d):
+    """Atomic and durable: temp file, fsync, rename, fsync the folder (a power cut never leaves an empty file)."""
+    d_ = os.path.dirname(path)
+    os.makedirs(d_, exist_ok=True)
     tmp = path + ".tmp"
-    os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(tmp, "w") as f:
         json.dump(d, f, indent=1, sort_keys=True)
+        f.flush()
+        os.fsync(f.fileno())
     os.chmod(tmp, 0o644)
     os.replace(tmp, path)
+    fsync_dir(d_)
+
+
+def fsync_dir(d):
+    try:
+        fd = os.open(d, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def remove(path):
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        return
+    fsync_dir(os.path.dirname(path))
 
 
 class Locked:
@@ -263,6 +297,28 @@ def check_wired():
     return wired_verdict(wired_links())
 
 
+def tailscale_verdict(rc, out):
+    """(ok, detail) from `tailscale status --json --peers=false`. Pure. A standby needs Tailscale online (that is the
+    way in from outside); anything else (not installed, not answering, signed out, stopped, offline) is not ok."""
+    if rc != 0 and not (out or "").strip().startswith("{"):
+        return False, "Tailscale isn't answering"
+    try:
+        st = json.loads(out)
+    except ValueError:
+        return False, "Tailscale isn't answering"
+    be = st.get("BackendState", "")
+    if be != "Running":
+        return False, f"Tailscale is {be or 'not running'}"
+    if not (st.get("Self") or {}).get("Online", True):
+        return False, "Tailscale is offline"
+    return True, "Tailscale online"
+
+
+def check_tailscale():
+    rc, out = run(["tailscale", "status", "--json", "--peers=false"], 10)
+    return tailscale_verdict(rc, out)
+
+
 def lease_reason(lease, now, boot, mode):
     """Why a standby must end without looking at the cable (cheap checks), or None. Pure."""
     if not lease:
@@ -272,6 +328,8 @@ def lease_reason(lease, now, boot, mode):
     if mode == "off":
         return "Wi-Fi standby is turned off in the settings"
     age = now - float(lease.get("renewed") or lease.get("since") or 0)
+    if age < 0:
+        return "the clock went back since net-guard last confirmed the standby"
     if age > LEASE_S:
         return f"net-guard hasn't confirmed the standby for {int(age // 60)} min"
     return None
@@ -315,25 +373,38 @@ def renew():
     return blocked
 
 
+def unblock_all():
+    """Saved states first (a radio that appears from now on, a dongle still enumerating at boot, starts unblocked),
+    then every soft-blocked Wi-Fi radio. Returns (radios unblocked, radios still blocked after reading them back)."""
+    reset_saved()
+    rs = [r for r in radios() if r["soft"]]
+    for r in rs:
+        set_soft(r["id"], False)
+    left = [r for r in radios() if r["soft"]]
+    return [r for r in rs if r["id"] not in {x["id"] for x in left}], left
+
+
 def resume(why, by, wait=True, quiet=False):
-    """Wi-Fi back: every soft-blocked Wi-Fi radio unblocked, saved states unblocked, the lease gone, the reason kept.
-    Then wait up to CONNECT_WAIT_S for the link and restart a supplicant that didn't reconnect. Returns the radios."""
+    """Wi-Fi back: every soft-blocked Wi-Fi radio unblocked (one switched off by hand too: being reachable comes
+    first) and the saved states unblocked. The lease goes only once no Wi-Fi radio is still blocked; while one is,
+    it stays, so the checker keeps trying. Then wait up to CONNECT_WAIT_S for the link and restart a supplicant that
+    didn't reconnect. Returns the radios unblocked. Nothing to do (no lease, nothing blocked): returns []."""
     with Locked():
         lease = read_lease()
-        reset_saved()     # first: a radio that appears from now on (a dongle still enumerating at boot) starts on
-        rs = [r for r in radios() if r["soft"]]
-        for r in rs:
-            set_soft(r["id"], False)
-        try:
-            os.remove(LEASE)
-        except FileNotFoundError:
-            pass
-        write_json(ENDED, {"ts": int(time.time()), "why": why, "by": by,
-                           "since": (lease or {}).get("since"), "boot_id": (lease or {}).get("boot_id")})
-    ifaces = sorted({i for r in rs for i in r["ifaces"]})
-    if not quiet:
-        names = ", ".join(r["phy"] + (f" ({', '.join(r['ifaces'])})" if r["ifaces"] else "") for r in rs)
-        log(f"wifi_resume Wi-Fi back on ({why}); radios: {names or 'none were off'}")
+        done, left = unblock_all()
+        if not lease and not done and not left:
+            return []
+        if left:
+            log(f"wifi_resume couldn't unblock {', '.join(r['phy'] for r in left)} ({why}); trying again at the "
+                "next check")
+        else:
+            remove(LEASE)
+            write_json(ENDED, {"ts": int(time.time()), "why": why, "by": by,
+                               "since": (lease or {}).get("since"), "boot_id": boot_id()})
+    ifaces = sorted({i for r in done for i in r["ifaces"]})
+    if not quiet and done:
+        names = ", ".join(r["phy"] + (f" ({', '.join(r['ifaces'])})" if r["ifaces"] else "") for r in done)
+        log(f"wifi_resume Wi-Fi back on ({why}); radios: {names}")
     if wait and ifaces:
         deadline = time.time() + CONNECT_WAIT_S
         while time.time() < deadline and not any(read(f"{SYS_NET}/{i}/carrier") == "1" for i in ifaces):
@@ -346,7 +417,7 @@ def resume(why, by, wait=True, quiet=False):
                 run(["networkctl", "reconfigure", i], 30)
                 log(f"wifi_resume {i} hadn't reconnected {CONNECT_WAIT_S} s after the standby ended: restarted "
                     f"{unit or 'its network config'}")
-    return rs
+    return done
 
 
 # ---------------------------------------------------------------- commands
@@ -357,19 +428,7 @@ def cmd_check(a):
     lease = read_lease()
     now = time.time()
     if not lease:
-        # nothing on standby: nothing to check, no pings. Except just after a standby ended: a Wi-Fi radio blocked
-        # now is systemd-rfkill putting back the state it saved during the standby (a dongle that enumerated late
-        # at boot, or was plugged in again), not a person
-        ended = read_json(ENDED) or {}
-        if now - float(ended.get("ts") or 0) < RECHECK_AFTER_END_S:
-            rs = [r for r in radios() if r["soft"] and not r["hard"]]
-            if rs:
-                with Locked():
-                    reset_saved()
-                    for r in rs:
-                        set_soft(r["id"], False)
-                log("wifi_resume Wi-Fi radio blocked again right after the standby ended (the system's saved "
-                    "switch state): unblocked " + ", ".join(r["phy"] for r in rs))
+        no_lease_check(now)
         return 0
     reset_saved()
     why = lease_reason(lease, now, boot_id(), setting())
@@ -377,10 +436,40 @@ def cmd_check(a):
         ok, detail = check_wired()
         if not ok:
             why = f"the cable stopped working: {detail}"
+    if not why:
+        ok, detail = check_tailscale()
+        if not ok:
+            why = detail
     if why:
         # after a restart the normal boot brings the Wi-Fi up: no waiting on it, no supplicant restart this early
         resume(why, "guard", wait=why != "the machine restarted")
     return 0
+
+
+def no_lease_check(now):
+    """No standby on record. Nothing to do (no pings) unless a Wi-Fi radio is soft-blocked on a machine that has used
+    the standby: then it may be one the record was lost for (a lease removed or never written, a state file gone).
+    - Within RECHECK_AFTER_END_S of a standby ending: unblocked (systemd-rfkill putting back a state it saved during
+      the standby, for a dongle that enumerated late at boot).
+    - Later: unblocked if the cable doesn't work: being reachable comes before a radio someone switched off."""
+    rs = [r for r in radios() if r["soft"] and not r["hard"]]
+    ended = read_json(ENDED)
+    if not rs or ended is None:
+        return
+    age = now - float(ended.get("ts") or 0)
+    if 0 <= age < RECHECK_AFTER_END_S:
+        why = "blocked again right after the standby ended (the system's saved switch state)"
+    else:
+        ok, detail = check_wired()
+        if ok:
+            return
+        why = f"blocked with no standby on record while the cable doesn't work: {detail}"
+    with Locked():
+        done, left = unblock_all()
+    if done:
+        log("wifi_resume Wi-Fi radio " + why + ": unblocked " + ", ".join(r["phy"] for r in done))
+    if left:
+        log("wifi_resume couldn't unblock " + ", ".join(r["phy"] for r in left))
 
 
 def cmd_resume(a):

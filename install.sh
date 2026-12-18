@@ -434,6 +434,11 @@ if [[ -n $(conf_get BACKUP_DIR) ]]; then
 else
     do_ systemctl disable --now sharedbox-backup.timer 2>/dev/null || true
 fi
+# Wi-Fi standby's own check (sharedbox-wifi-guard, every 15 s and 5 s after boot): brings the Wi-Fi back the moment
+# the cable or Tailscale stops working, net-guard stops renewing the standby, or after a restart. Always on, also with
+# NET_GUARD=0: it does nothing (no pings) unless the Wi-Fi is on standby. Started before net-guard, which never
+# starts a standby while this timer isn't active.
+do_ systemctl enable --now sharedbox-wifi-guard.timer
 # network self-recovery, part 2: net-guard checks the network every 30 s and fixes it step by step (links,
 # Wi-Fi supplicant, networkd + tailscaled, a USB re-plug of a wedged dongle; a reboot only after 20 min with no
 # working link, at most every 6 h, never during apt/dpkg). NET_GUARD=0 turns it off.
@@ -442,10 +447,6 @@ if [[ $(conf_get NET_GUARD) =~ ^(0|no|off|false)$ ]]; then
 else
     do_ systemctl enable --now sharedbox-netguard.timer
 fi
-# Wi-Fi standby's own check (sharedbox-wifi-guard, every 15 s and 5 s after boot): brings the Wi-Fi back the moment
-# the cable stops working, net-guard stops renewing the standby, or after a restart. Always on, also with NET_GUARD=0:
-# it does nothing (no pings) unless the Wi-Fi is on standby, and it is what makes a standby safe to leave behind.
-do_ systemctl enable --now sharedbox-wifi-guard.timer
 # Then the Wi-Fi moves from netplan's MAC-named config to the any-dongle one. On a Wi-Fi-only box this is the one step
 # that briefly drops the link, so it runs as its own unit (an install over SSH losing its session can't stop it
 # halfway) and puts netplan's config back by itself if the Wi-Fi isn't working again within 90 s.
