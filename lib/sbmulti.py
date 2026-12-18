@@ -569,12 +569,16 @@ def cmd_boxes_setup(sb, cfg, user, home, box_bin):
             print(f"  {k} isn't logged in there yet: box boxes login {k} --on {name}")
 
 
-def add_parsers(s, sb, cfg, user, home, box_bin):
-    """The argparse hook lib/box calls: `box boxes` and `box run`."""
+def add_parsers(s, sb, cfg, user, home, box_bin, main_fn=None, roles_fn=None):
+    """The argparse hook lib/box calls: `box boxes` and `box run`. main_fn: `box machines main NAME` (the owner moves
+    the main role); roles_fn: the owner's line about which machine is the main one, after the status."""
     x = s.add_parser("boxes", aliases=["machines"],
-                     help="load on each of the owner's machines and the best place for heavy work (also: box machines)")
-    x.add_argument("op", nargs="?", default="status", choices=["status", "setup", "login"])
-    x.add_argument("key", nargs="?", help="login: claude | codex | gh")
+                     help="load on each of the owner's machines and the best place for heavy work (also: box machines; "
+                          "owner: main NAME makes NAME the main machine)")
+    x.add_argument("op", nargs="?", default="status", choices=["status", "setup", "login", "main"])
+    x.add_argument("key", nargs="?", help="login: claude | codex | gh; main: the machine")
+    x.add_argument("--yes", action="store_true", help="main: only after the person said yes")
+    x.add_argument("--force", action="store_true", help="main: even if the two machines run different versions")
     x.add_argument("--on", metavar="NAME", help="login: which machine")
     x.add_argument("--code", help="login: the code the browser showed (Claude)")
     x.add_argument("--wait", action="store_true", help="login: wait for a device login to finish")
@@ -585,7 +589,11 @@ def add_parsers(s, sb, cfg, user, home, box_bin):
             return cmd_boxes_login(sb, cfg, user, home, a)
         if a.op == "setup":
             return cmd_boxes_setup(sb, cfg, user, home, box_bin)
-        return cmd_boxes(sb, cfg, user, home, a.json)
+        if a.op == "main":
+            return main_fn(a) if main_fn else sys.exit("box machines main: not available here")
+        cmd_boxes(sb, cfg, user, home, a.json)
+        if roles_fn and not a.json:
+            roles_fn(a)
     x.set_defaults(fn=boxes_fn)
     x = s.add_parser("run", help="run a heavy command on the least busy machine (falls back to here)")
     g = x.add_mutually_exclusive_group()

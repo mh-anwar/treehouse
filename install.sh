@@ -500,11 +500,16 @@ else
     [[ -z $PUBLIC_URL ]] || warn "public access disabled: PUBLIC_URL is set but PUBLIC_MODE isn't cloudflare (sudo bash $SHARE/cloudflare-setup.sh)"
     do_ systemctl disable --now sharedbox-gate.service 2>/dev/null || true
 fi
-if [[ -n $PUBLIC_URL && $PUBLIC_MODE == cloudflare && -e $CF_ENV ]] && command -v cloudflared >/dev/null; then
+# one tunnel connector for the whole fleet: two machines running one would split every request between them, so
+# the guard refuses while another machine runs it (its roster says so, or Cloudflare lists a live connector)
+if [[ -n $PUBLIC_URL && $PUBLIC_MODE == cloudflare && -e $CF_ENV ]] && command -v cloudflared >/dev/null \
+        && { [[ $APPLY != 1 ]] || "$LIB/sharedbox-admin" cloudflare guard; }; then
     do_ systemctl enable sharedbox-cloudflared.service
     do_ systemctl restart sharedbox-cloudflared.service
     # GitHub's webhook for skills repos past Access (one path; idempotent); without it they pull hourly
     do_ timeout 60 "$LIB/sharedbox-admin" cloudflare hooks || warn "GitHub's webhook path isn't open yet; skills repos pull hourly"
+elif [[ -n $PUBLIC_URL && $PUBLIC_MODE == cloudflare && -e $CF_ENV ]] && command -v cloudflared >/dev/null; then
+    warn "public site: not started on this machine because another machine runs it (see above)"
 elif [[ $PUBLIC_MODE != cloudflare || -z $PUBLIC_URL ]]; then
     if systemctl is-enabled -q sharedbox-cloudflared.service 2>/dev/null; then
         do_ systemctl disable --now sharedbox-cloudflared.service

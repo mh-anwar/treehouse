@@ -283,3 +283,43 @@ On its first `fed-sync`, a box pins the key of every BOXES peer it doesn't trust
 over Tailscale, which authenticates which machine owns an IP). Pinned keys are never replaced automatically; a
 changed key is logged in `fed-status` and needs `sharedbox-admin fed-trust '<line>'` by hand. The manual
 fed-key / fed-trust steps above are only needed for that case. Still set `BOX_ROLE=secondary` on secondaries.
+
+### Moving the main role (`box machines main NAME`)
+Flipping `BOX_ROLE` by hand on two machines is not enough: the roster has no emails (the public front door matches
+friends by email through `users.json`), every copy's `home_box` still names the old primary (so the others report
+"a local account here, not a copy" conflicts and stop following suspends and limits), and while both machines say
+primary every secondary used to apply both rosters. So the move is one command, `sharedbox-admin fed-handover --to
+NAME` (`box machines main NAME` for the owner), run on the primary:
+1. Preflight, read-only: NAME is in BOXES and answers a signed `main-check` (power request namespace), is a
+   secondary, runs the same installed commit (`update.json`; `--force` skips that), and already has a copy of every
+   active friend with the same uid (`sbfed.merge_handover` on the uids it reports).
+2. Under the fed lock (fed-sync's roster write takes it too, and re-checks the role, so a sync running at the same
+   time never republishes the old role): a package (`sbfed.build_handover`: `users.json` records, `shared.json`,
+   the skills catalog as the files `box skills share` sends, open invite records) is signed with the roster key and
+   written to `/var/lib/sharedbox/fed/handover.json` (root:web user 0640). sharedbox-web serves it at
+   `GET /api/peer/handover` only to the address of the machine named in it. A pending marker
+   (`fed/handover-state.json`) is written, then a signed `take-main` request asks NAME to take it.
+3. NAME fetches the package, verifies the signature for the old primary's name, checks kind, sender, recipient, id
+   and age (10 min), merges the records (refusing the whole thing on a uid mismatch or an active friend it has no copy
+   of; suspended friends never copied stay on the old machine), backs up what it replaces
+   (`fed/handover-backup-*`), adds group servers (unit files written, not enabled or started: the code is still on
+   the old machine), shared skills (through `share_skill`, same checks) and invites, sets `BOX_ROLE=primary`,
+   records `{"from": old, "at", "id"}`, re-signs its roster at once and starts a fed-sync.
+4. The old primary sets `home_box=NAME` on the friends NAME took, `BOX_ROLE=secondary`, records `{"to": NAME, ...}`,
+   re-signs its roster and starts a fed-sync. An answer that never arrives (timeout) leaves the marker pending:
+   each fed-sync then looks at NAME's roster and steps down only if NAME says it took this hand-over id; after an
+   hour without that, the marker is dropped and nothing changed. An explicit refusal clears it at once.
+5. Every other secondary: both rosters carry `handover`. `sbfed.primaries` drops a primary claim that another fresh
+   primary's roster says it took over (`from` = that machine, `at` >= that roster's time), so an old primary turned
+   off right after the hand-over doesn't leave two. `plan_accounts` gets the peers' rosters and turns a copy whose
+   `home_box` handed the role to the upstream primary into a `rehome` (registry and passwd comment), not a conflict.
+   Two primaries that neither supersedes: no secondary follows either; fed-sync logs it once, `fed-status` and
+   `box machines` show it.
+Not moved: homes, group servers' folders, the public site's config and token files, mail and Telegram settings,
+the owner's own services. Those are copies of files and settings the agent makes by hand (rsync while the friends'
+sessions are stopped), then the installer on both machines. The public site guard (`sharedbox-admin cloudflare
+guard`, run by install.sh before it starts the tunnel connector) refuses while another machine's roster says
+`public: true` or Cloudflare lists live connectors for the tunnel and this machine's own is off; `cloudflare enable
+--take-over` overrides. The crash-fixing agent runs only on the primary, so it follows the role. When the owner
+account changes on a machine, the old owner's sb-t3 (t3-managed mark) is stopped and disabled by its own tick
+(t3-retired mark, data kept), so the new owner's T3 can take the owner's T3 port.

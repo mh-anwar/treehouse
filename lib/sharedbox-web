@@ -1942,6 +1942,22 @@ def peers_loop():
         time.sleep(PEER_EVERY)
 
 
+HANDOVER_FILE = os.path.join(sb.STATE_DIR, "fed", "handover.json")
+
+
+def handover_body(ip):
+    """The hand-over package root wrote while it hands the main role to another machine (lib/sbfed.py), if `ip` is
+    that machine's address in BOXES; else None. Signed by root, so this process only passes it on."""
+    ip = ip[7:] if ip.startswith("::ffff:") else ip
+    try:
+        with open(HANDOVER_FILE) as f:
+            body = f.read((16 << 20) + 1)
+        to = json.loads(json.loads(body).get("doc") or "{}").get("to")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return body if to and sb.boxes(CFG).get(to) == ip else None
+
+
 def peer_allowed(ip):
     ip = ip[7:] if ip.startswith("::ffff:") else ip
     with peers_lock:
@@ -4085,6 +4101,12 @@ class Handler(BaseHTTPRequestHandler):
                     body = f.read(256 << 10)
             except OSError:
                 return self.send(404, '{"error": "no roster (sharedbox-admin fed-init)"}', "application/json")
+            self.send(200, body, "application/json")
+        elif path == "/api/peer/handover":  # the main role moving (sbfed): the signed package, to its machine only
+            body = handover_body(self.client_address[0])
+            if body is None:
+                return self.send(404 if not os.path.exists(HANDOVER_FILE) else 403,
+                                 '{"error": "nothing for this machine"}', "application/json")
             self.send(200, body, "application/json")
         elif path in ("/join", "/me"):
             ip, who = self.ident()

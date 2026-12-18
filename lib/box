@@ -1824,6 +1824,52 @@ def cmd_shutdown(a):
     print(res.get("message") + f" Turn it on again with: box wake {a.name}")
 
 
+def machines_roles(a):
+    """After `box boxes`/`box machines` (the owner only): which machine is the main one, and any disagreement."""
+    if ME.pw_name not in sb.admin_users(CFG) or len(sb.boxes(CFG)) < 2:
+        return
+    try:
+        res = admin_request({"action": "machines", "op": "list"}, 10)
+    except SystemExit:
+        return
+    if not res.get("ok"):
+        return
+    mains = [m["name"] for m in res.get("machines") or [] if m.get("main")]
+    print("main machine: " + (", ".join(mains) or "none known") + ". box machines main NAME moves that role "
+          "(box help machines).")
+    for k in ("warning", "pending"):
+        if res.get(k):
+            print(res[k])
+
+
+def machines_main(a):
+    """`box machines main NAME`: hand the main role to NAME (says what moves, asks, then does it)."""
+    if ME.pw_name not in sb.admin_users(CFG):
+        sys.exit("box machines main: only the owner can change which machine is the main one.")
+    if not a.key:
+        sys.exit("usage: box machines main NAME")
+    name = a.key.lower()
+    if not a.yes:
+        if a.json or not sys.stdin.isatty():
+            sys.exit(f"Nothing changed. Tell the person what this does (box help machines: {name} becomes the main "
+                     "machine; friends' accounts, invites, group servers and shared skills move there; homes and the "
+                     f"public site are moved by hand); with their yes, run: box machines main {name} --yes")
+        print(f"{name} becomes the main machine: friends' accounts (with their emails), open invites, group servers "
+              "and shared skills move there, and this machine becomes a secondary. Friends' home folders, group "
+              "servers' folders and the public site are moved by hand afterwards (box help machines).")
+        if input(f"Make {name} the main machine? Type its name to confirm: ").strip().lower() != name:
+            sys.exit("Nothing changed.")
+    res = admin_request({"action": "machines", "op": "main", "box": name, "force": bool(a.force)}, 300)
+    if a.json:
+        print(json.dumps(res))
+        sys.exit(0 if res.get("ok") else 1)
+    if not res.get("ok"):
+        sys.exit(res.get("error") or "that didn't work")
+    print(res.get("message"))
+    for n in res.get("notes") or []:
+        print("Note: " + sb.printable(n))
+
+
 def cmd_tune_shell():
     ok, msg = tune_shell()
     if not ok:
@@ -2043,6 +2089,9 @@ T3_MANAGED_MARK = os.path.join(HOME, ".sharedbox", "t3-managed")  # the owner's 
 T3_OLD_DROPIN = os.path.join(UNIT_DIR, T3_OLD + ".d", "sb-managed.conf")
 T3_OWNER_JSON = os.path.join(HOME, ".sharedbox", "t3-owner.json")  # {"listen": "all"|"tailscale", "moved": ts}
 T3_TICK_STATE = os.path.join(HOME, ".sharedbox", "t3-tick.json")   # last time work/clients were seen (the tick)
+# The owner account changed (OWNER_T3_USER, or the first ADMIN_USERS): this account's T3 held the owner's port, which
+# the new owner's T3 needs, so the tick stops and disables it here (its data is kept). Back to being the owner: on.
+T3_RETIRED_MARK = os.path.join(HOME, ".sharedbox", "t3-retired")
 T3_BACKUP = os.path.join(HOME, ".t3", "sb-backup", "statev2-before-move.sqlite")
 PROXYD = "/usr/lib/systemd/systemd-socket-proxyd"
 
@@ -2665,6 +2714,18 @@ def t3_stage(db):
     return ver, ""
 
 
+def t3_retire(out, port):
+    """This account was the owner's and isn't any more: its T3 gives the owner's port up. Stopped and disabled, so
+    it doesn't come back at boot; ~/.t3 and everything else stays. The mark keeps t3code.service off too."""
+    sctl("disable", "--now", T3_SOCKET, capture=True)
+    sctl("stop", T3_PROXY, T3_UNIT, capture=True)
+    os.makedirs(os.path.dirname(T3_RETIRED_MARK), exist_ok=True)
+    sb.write_json(T3_RETIRED_MARK, {"at": int(time.time()), "port": port}, mode=0o600)
+    out.update(state="off", action="retired",
+               why=f"no longer the owner's account: its T3 gave up port {port} for the owner's T3 (data kept)")
+    return out
+
+
 def t3_move_owner(plan):
     """The owner's one-time move from t3code.service to sb-t3 (see the comment above). Returns "" or the problem;
     on a problem t3code.service is running again."""
@@ -2779,6 +2840,13 @@ def t3_tick(plan, now=None):
         os.makedirs(os.path.dirname(T3_TICK_STATE), exist_ok=True)
         sb.write_json(T3_TICK_STATE, st, mode=0o600)
 
+    if not is_friend() and os.path.exists(T3_MANAGED_MARK):
+        if not is_t3_owner() and not os.path.exists(T3_RETIRED_MARK):
+            return t3_retire(out, owner_t3_ports()[0])
+        if is_t3_owner() and os.path.exists(T3_RETIRED_MARK):  # the owner account again: its T3 comes back
+            os.unlink(T3_RETIRED_MARK)
+            sctl("enable", "--now", T3_SOCKET, capture=True)
+            out.update(action="woke", why="this is the owner's account again")
     if is_t3_owner() and not t3_ports():  # still T3's own t3code.service
         if not t3_old_installed():
             return out
@@ -2973,10 +3041,14 @@ def crash_thread(state, src):
 
 
 def crash_tick(now=None):
-    """The owner's tick. On the machine that fixes (treehouse's source checkout is a T3 project here): gather this
-    machine's crashes and every other machine's (`_portal crash-list`), then hand the next one to the one crash
-    thread. Anywhere else nothing: that machine fetches these. Returns what it did, for `box crash`."""
+    """The owner's tick. On the machine that fixes (the main machine, when treehouse's source checkout is a T3
+    project there): gather this machine's crashes and every other machine's (`_portal crash-list`), then hand the
+    next one to the one crash thread. Anywhere else nothing: that machine fetches these. Returns what it did, for
+    `box crash`."""
     now = now or time.time()
+    import sbfed
+    if sbfed.role(CFG) != "primary":  # only the main machine fixes: two would each open a crash thread
+        return {"ok": True, "fixer": False, "why": "only the main machine fixes crashes"}
     state = sb.read_json(crash_state_path(), {}) or {}
     src = crash_source()
     if not src or not isinstance(crash_t3("thread", "list", "--project", src, "--json"), list):
@@ -7569,7 +7641,8 @@ def build_parser():
     sbwhere.add_parsers(s, sb, CFG, ME.pw_name, lambda req: shared_request(req, 30))
     # ---- multi-box (lib/sbmulti.py): `box boxes`, `box run --anywhere` ----
     import sbmulti  # noqa: E402
-    sbmulti.add_parsers(s, sb, CFG, ME.pw_name, HOME, os.path.abspath(sys.argv[0]))
+    sbmulti.add_parsers(s, sb, CFG, ME.pw_name, HOME, os.path.abspath(sys.argv[0]), main_fn=machines_main,
+                        roles_fn=machines_roles)
     import sbbalance  # noqa: E402  (`box pick`, the agent-balancing hook)
     sbbalance.add_parsers(s, sb, CFG, ME.pw_name, HOME)
     # ---- end multi-box ----

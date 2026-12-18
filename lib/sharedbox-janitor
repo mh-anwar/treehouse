@@ -137,7 +137,7 @@ def valid_reply(rep):
 # which accounts' agents used CPU in one shared sample) and records the answers in t3.json and the event log.
 
 T3_EVENTS = {"asleep": "t3_asleep", "restarted": "t3_restarted", "restart-failed": "t3_restart_failed",
-             "woke": "t3_woke", "moved": "t3_moved", "move-failed": "t3_move_failed"}
+             "woke": "t3_woke", "moved": "t3_moved", "move-failed": "t3_move_failed", "retired": "t3_retired"}
 T3_STATES = ("none", "running", "asleep", "off", "legacy")
 
 
@@ -163,6 +163,21 @@ def t3_accounts(cfg, users):
     if own and own.pw_name not in out and any(os.path.exists(os.path.join(own.pw_dir, ".config", "systemd", "user", u))
                                               for u in ("sb-t3.socket", "t3code.service")):
         out[own.pw_name] = own
+    for pw in former_owners(cfg, own, users):  # their T3 still holds the owner's port: their tick gives it up
+        out.setdefault(pw.pw_name, pw)
+    return out
+
+
+def former_owners(cfg, own, users):
+    """Accounts whose T3 ran as the owner's (box t3's t3-managed mark) but aren't the owner any more, and whose
+    tick hasn't stopped that T3 yet (no t3-retired mark)."""
+    out = []
+    for pw in pwd.getpwall():
+        if pw.pw_uid < 1000 or pw.pw_name in users or (own and pw.pw_uid == own.pw_uid):
+            continue
+        sbdir = os.path.join(pw.pw_dir, ".sharedbox")
+        if os.path.exists(os.path.join(sbdir, "t3-managed")) and not os.path.exists(os.path.join(sbdir, "t3-retired")):
+            out.append(pw)
     return out
 
 

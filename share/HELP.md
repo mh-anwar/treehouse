@@ -504,6 +504,27 @@ isolation "shared" (the default) and create_threads work in this checkout, so th
 from its own copy, so push what the new agent needs first; projectId is per machine (leave it out or look it up
 there). In Claude Code a hook does the asking: while {host} is struggling, a new thread or worktree delegate without an
 environmentId is refused once per session, with the machine to use; make the call again to run it here anyway.
+Changing the main machine (owner only). One machine is the main one: invites and sign-ups happen there, it keeps
+the friends' full account records (with the emails the public site signs them in by), the group servers, the
+shared skills and open invites, and it alone runs the agent that fixes treehouse crashes. `box machines` (for the
+owner) ends with which machine is the main one, and warns when two say they are: then the others follow neither.
+`box machines main NAME`, run on the main machine, moves the role to NAME:
+1. It checks that NAME answers, is a secondary, runs the same treehouse version (`--force` skips this) and already
+   has a copy of every active friend's account with the same user number. Nothing changes if any check fails.
+2. It signs a package with the records above, offers it to NAME only, and asks NAME to take it. NAME checks the
+   signature, keeps a backup of what it replaces, takes the records (friends' homes are now on NAME), adds the
+   group servers (not started), shared skills and invites, and becomes the main machine.
+3. Then this machine becomes a secondary whose friend accounts are copies from NAME (backup kept too). The other
+   machines see both rosters within 5 minutes and move their copies to NAME by themselves.
+If NAME refuses, nothing changes. If its answer is lost, this machine looks at NAME's roster at every sync and
+steps down by itself only if NAME really took over. As an agent: run it without `--yes`, tell the person what moves,
+and only after their yes run `box machines main NAME --yes`.
+It moves roles and records, not files or services. By hand afterwards, with the friends' sessions stopped:
+copy their home folders and the group servers' folders to NAME (then `box shared start SERVER` there); move the
+public site, email and Telegram settings and their token files to NAME, clear them on the old machine and run the
+installer on both (the public site refuses to start on NAME while the old machine still runs it); make sure the
+owner's T3 and the owner's own servers run on NAME. When the owner account on a machine changes, the old owner's
+T3 gives up the owner's T3 port by itself at the next tick (its data is kept).
 
 @@ power
 Owner only: turning the machines on and off from another one. Treehouse never turns a machine off by itself.

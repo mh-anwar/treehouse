@@ -424,6 +424,51 @@ def _handle(cfg, user, action, name, req):
 KEEP_DROPIN = "[Service]\nRestart=always\nManagedOOMPreference=omit\nOOMScoreAdjust=0\n"
 
 
+def adopt(cfg, servers, by="handover"):
+    """The main role moved here (sharedbox-admin fed-handover): the old main machine's group servers join this
+    machine's registry with the same port, command and description. A server whose command is set gets its unit
+    file, neither enabled nor started: its code is still on the old machine, so it starts when someone copies the
+    folder over and runs `box shared start NAME`. A server already here keeps this machine's record; a port taken
+    here gets a free one. Returns (added, notes)."""
+    added, notes = [], []
+    os.makedirs(os.path.dirname(LOCK), exist_ok=True)
+    with open(LOCK, "a") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        reg = registry()
+        units = False
+        for name, rec in sorted((servers or {}).items()):
+            if not NAME_RE.match(name) or not isinstance(rec, dict) or name in reg:
+                continue
+            cmd = rec.get("cmd") if isinstance(rec.get("cmd"), list) else []
+            port, err = _free_port(cfg, reg, rec.get("port") if isinstance(rec.get("port"), int) else None)
+            if err:
+                port, err = _free_port(cfg, reg)
+                if err:
+                    notes.append(f"{name}: {err}")
+                    continue
+                notes.append(f"{name}: port {rec.get('port')} is taken here, so it has port {port} now")
+            desc, derr = check_desc(rec.get("desc"))
+            new = {"port": port, "cmd": [], "desc": desc if not derr else "", "created_by": str(rec.get("created_by")
+                   or by)[:32], "created": int(rec.get("created") or time.time()), "updated_by": by,
+                   "updated": int(time.time())}
+            if cmd and not check_cmd(cmd):
+                exe, err = resolve_exe(cfg, name, cmd[0])
+                if err:
+                    notes.append(f"{name}: {err}; set its command again with box shared set")
+                else:
+                    ensure_base(cfg)
+                    _write(os.path.join(SYSTEMD_DIR, unit(name)), render_unit(cfg, name, [exe] + cmd[1:], port))
+                    _write_dropin(unit(name))
+                    new["cmd"] = list(cmd)
+                    units = True
+            reg[name] = new
+            added.append(name)
+        save(reg)
+        if units:
+            _sctl("daemon-reload")
+    return added, notes
+
+
 def _write_dropin(u):
     """/etc/systemd/system/U.d/50-keep-running.conf (True if it changed). Takes effect at daemon-reload; never
     restarts the server."""
