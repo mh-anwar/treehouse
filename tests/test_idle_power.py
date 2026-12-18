@@ -195,6 +195,48 @@ class SataPorts(FakeTree):
         self.assertIn("off", tune.apply_sata_lpm())
         self.assertEqual(tune.check_sata_lpm(), [])
 
+    def test_save_mode_lowers_every_port_and_replaces_a_hand_written_rule(self):
+        self.host(0, "sda", parts=(1, 2))
+        self.host(1, "sr0", optical=True)
+        self.mounts(("8:2", "/", "ext4", "/dev/sda2"))   # the system disk: in use, saves power anyway
+        self.put("udev/65-sharedbox-sata-lpm.rules", 'SUBSYSTEM=="scsi_host", RUN+="echo med_power_with_dipm"\n')
+        self.setting["TUNE_SATA_LPM"] = "save"
+        msg = tune.apply_sata_lpm()
+        self.assertIn("2 port(s) at med_power_with_dipm", msg)
+        self.assertIn("rule written", msg)
+        self.assertEqual((self.policy(0), self.policy(1)), ("med_power_with_dipm", "med_power_with_dipm"))
+        rule = self.get("udev/65-sharedbox-sata-lpm.rules")
+        self.assertTrue(rule.startswith(tune.MANAGED))
+        self.assertIn("echo med_power_with_dipm > /sys%p/link_power_management_policy", rule)
+        self.assertNotIn(["systemctl", "enable", "--now", tune.SATA_WATCH_UNIT], self.cmds)
+        res = tune.check_sata_lpm()
+        self.assertTrue(res[0]["ok"])
+        self.assertEqual((res[1]["ok"], res[1]["now"]), (True, "none"))
+        self.assertNotIn("rule written", tune.apply_sata_lpm())   # idempotent
+        # back to auto: the rule goes back to full speed at start, and the system disk's port is raised
+        self.setting["TUNE_SATA_LPM"] = "auto"
+        self.assertFalse(tune.check_sata_lpm()[0]["ok"])
+        tune.apply_sata_lpm()
+        self.assertNotIn("med_power_with_dipm", self.get("udev/65-sharedbox-sata-lpm.rules"))
+        self.assertEqual((self.policy(0), self.policy(1)), ("max_performance", "med_power_with_dipm"))
+
+    def test_save_mode_reports_link_errors(self):
+        self.host(0, "sda", parts=(1,))
+        self.setting["TUNE_SATA_LPM"] = "save"
+        log = ("ata1: SATA link up 6.0 Gbps (SStatus 133 SControl 300)\n"
+               "ata1.00: exception Emask 0x10 SAct 0x0 SErr 0x40000 action 0x6 frozen\n"
+               "ata1: SError: { CommWake }\n"
+               "ata1: hard resetting link\n")
+        self.fake_run = lambda cmd, **kw: tune.subprocess.CompletedProcess(cmd, 0, log, "")
+        tune.subprocess.run = self.fake_run
+        res = [r for r in tune.check_sata_lpm() if "link errors" in r["name"]][0]
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["kind"], "owner")
+        self.assertTrue(res["now"].startswith("3, first: ata1.00: exception"), res["now"])
+        tune.subprocess.run = lambda cmd, **kw: tune.subprocess.CompletedProcess(
+            cmd, 1, "", "No journal files were opened due to insufficient permissions.")
+        self.assertEqual([r for r in tune.check_sata_lpm() if "link errors" in r["name"]], [])
+
     def test_raise_happens_before_lowering(self):
         self.nvme_root()
         self.host(0, "sda", parts=(1,), policy="max_performance")

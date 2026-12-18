@@ -1474,7 +1474,10 @@ def apply_kdump():
 # nothing in use behind it (no disk, only an optical drive, or a disk with nothing mounted, no swap and no LVM/md/
 # dm-crypt on it, like an old system disk kept as a fallback) gets med_power_with_dipm: its link sleeps, which on
 # most Intel chipsets is what lets the package reach its deeper idle states (PC6 and below). When unsure, it stays
-# at max_performance. TUNE_SATA_LPM: auto (that), performance (every port max_performance), 0 (leave alone).
+# at max_performance. TUNE_SATA_LPM: auto (that), save (every populated port med_power_with_dipm, disks in use too:
+# on some older chipsets the system disk's link is the only thing keeping the package out of PC7; check mode then
+# watches the kernel log for libata link errors, the risk of it), performance (every port max_performance),
+# 0 (leave alone).
 SATA_LPM_RULE = "/etc/udev/rules.d/65-sharedbox-sata-lpm.rules"
 # A port that appears (boot, hotplug) starts at max_performance: when unsure, full speed. `sharedbox-tune apply`
 # and the watcher (sharedbox-sata-watch.service) lower only ports with nothing in use. Written through a shell that
@@ -1483,6 +1486,11 @@ SATA_LPM_RULE = "/etc/udev/rules.d/65-sharedbox-sata-lpm.rules"
 SATA_LPM_BODY = (f"{MANAGED}: SATA ports start at full link speed (sharedbox-tune lowers idle ones)\n"
                  'SUBSYSTEM=="scsi_host", KERNEL=="host*", TEST=="link_power_management_policy", '
                  'RUN+="/bin/sh -c \'echo max_performance > /sys%p/link_power_management_policy 2>/dev/null || :\'"\n')
+SATA_LPM_SAVE_BODY = (f"{MANAGED}: SATA link power saving on every port (TUNE_SATA_LPM=save)\n"
+                      'SUBSYSTEM=="scsi_host", KERNEL=="host*", TEST=="link_power_management_policy", '
+                      'RUN+="/bin/sh -c \'echo med_power_with_dipm > /sys%p/link_power_management_policy '
+                      '2>/dev/null || :\'"\n')
+SATA_LINK_ERR = re.compile(r"ata\d+(\.\d+)?: (SError|exception|hard resetting link|failed command)")
 SYS = "/sys"
 PROC = "/proc"
 DEV_ROOT = ""   # tests put /dev paths under a fake root
@@ -1494,7 +1502,11 @@ NO_BACKING_DEV = ("autofs", "zfs")   # mounts whose disks /proc/self/mountinfo c
 
 def sata_lpm_mode():
     v = tune_setting("TUNE_SATA_LPM", "auto")
-    return "off" if v in ("0", "no", "off") else ("performance" if v in ("performance", "max_performance") else "auto")
+    if v in ("0", "no", "off"):
+        return "off"
+    if v in ("save", SATA_IDLE_POLICY):
+        return "save"
+    return "performance" if v in ("performance", "max_performance") else "auto"
 
 
 def sata_lpm_hosts():
@@ -1579,8 +1591,9 @@ def sata_lpm_plan():
     out = []
     for p in sata_lpm_hosts():
         cur = read(p)
-        if mode == "performance":
-            out.append((p, cur, "max_performance", "TUNE_SATA_LPM=performance"))
+        if mode in ("performance", "save"):
+            out.append((p, cur, "max_performance" if mode == "performance" else SATA_IDLE_POLICY,
+                        f"TUNE_SATA_LPM={mode}"))
             continue
         why = sata_port_use(os.path.dirname(p), use)
         if why:
@@ -1614,7 +1627,8 @@ def apply_sata_lpm():
         return "sata lpm: off (TUNE_SATA_LPM=0)"
     if not sata_lpm_hosts():
         return "sata lpm: no AHCI/SATA hosts, skipped"
-    changed = write_if_changed(SATA_LPM_RULE, SATA_LPM_BODY)
+    # save: the same file gets the power-saving rule (it replaces a hand-written one at that path too)
+    changed = write_if_changed(SATA_LPM_RULE, SATA_LPM_SAVE_BODY if mode == "save" else SATA_LPM_BODY)
     if changed:
         subprocess.run(["udevadm", "control", "--reload"], capture_output=True)
     n = sata_lpm_sync()
@@ -1622,22 +1636,54 @@ def apply_sata_lpm():
     idle = sum(w == SATA_IDLE_POLICY for _p, _c, w, _y in plan)
     if mode == "auto":
         subprocess.run(["systemctl", "enable", "--now", SATA_WATCH_UNIT], capture_output=True)
+    if mode == "save":
+        return (f"sata lpm: {idle} port(s) at {SATA_IDLE_POLICY} (TUNE_SATA_LPM=save)" + (f", updated {n}" if n else "")
+                + (" (rule written)" if changed else ""))
     return (f"sata lpm: {len(plan) - idle} port(s) in use at max_performance, {idle} idle at {SATA_IDLE_POLICY}"
             + (f", updated {n}" if n else "") + (" (rule written)" if changed else ""))
 
 
+def sata_link_errors():
+    """libata link errors in the kernel log since boot: [lines], or None when this account can't read it."""
+    try:
+        r = subprocess.run(["journalctl", "-k", "-b", "-q", "--no-pager", "-o", "cat"], capture_output=True,
+                           text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0 or (not r.stdout.strip() and "permission" in (r.stderr or "").lower()):
+        return None
+    return [ln.strip() for ln in r.stdout.splitlines() if SATA_LINK_ERR.search(ln)]
+
+
 def check_sata_lpm():
-    if sata_lpm_mode() == "off":
+    mode = sata_lpm_mode()
+    if mode == "off":
         return []
     plan = sata_lpm_plan()
     if not plan:
         return []
     bad = [f"{os.path.basename(os.path.dirname(p))}={cur} (want {want}: {why})"
            for p, cur, want, why in plan if read(p) != want]
-    rule_ok = read(SATA_LPM_RULE, "").startswith(MANAGED)
-    out = [finding("SATA link power: full speed for disks in use, power saving for idle ports", not bad and rule_ok,
-                   "; ".join(bad) if bad else ("set" if rule_ok else "no udev rule"),
-                   "max_performance where a disk is in use, " + SATA_IDLE_POLICY + " elsewhere",
+    rule = read(SATA_LPM_RULE, "")
+    rule_ok = rule.startswith(MANAGED) and ((SATA_IDLE_POLICY in rule) == (mode == "save"))
+    if mode == "save":
+        out = [finding("SATA link power saving on every port (trial)", not bad and rule_ok,
+                       "; ".join(bad) if bad else ("set" if rule_ok else "udev rule missing or not treehouse's"),
+                       f"{SATA_IDLE_POLICY} everywhere",
+                       "lets older chipsets reach their deepest package idle state; watch for link errors",
+                       "treehouse")]
+        errs = sata_link_errors()
+        if errs is not None:
+            out.append(finding("SATA link errors since boot (with power saving on disks in use)", not errs,
+                               f"{len(errs)}, first: {errs[0][:120]}" if errs else "none", "none",
+                               "link errors with power saving on mean a disk doesn't cope with it: go back to "
+                               "TUNE_SATA_LPM=auto (full speed for disks in use)", "owner"))
+        return out
+    perf = mode == "performance"
+    out = [finding("SATA link power saving off (max_performance)" if perf else
+                   "SATA link power: full speed for disks in use, power saving for idle ports", not bad and rule_ok,
+                   "; ".join(bad) if bad else ("set" if rule_ok else "udev rule missing or not treehouse's"),
+                   "max_performance" + ("" if perf else " where a disk is in use, " + SATA_IDLE_POLICY + " elsewhere"),
                    "link power saving on a disk in use adds wake latency spikes and can trigger SSD timeouts; on an "
                    "idle port it lets the CPU package reach its deeper idle states", "treehouse")]
     if sata_lpm_mode() == "auto" and any(w == SATA_IDLE_POLICY for _p, _c, w, _y in plan):

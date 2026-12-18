@@ -372,7 +372,10 @@ off, the CPU power mode). What treehouse sets at every boot:
   of a command starting, deep sleep between commands. Older CPUs keep the performance mode. Measure a change with
   `sharedbox-tune bench` (a 30 ms command after idle and back to back).
 - SATA ports with a disk in use run at full link speed; ports with nothing in use (an empty DVD drive, a spare
-  disk nobody mounted) save power. A disk mounted later goes back to full speed within a second.
+  disk nobody mounted) save power. A disk mounted later goes back to full speed within a second. On older
+  chipsets the system disk's link alone can keep the CPU out of its deepest idle state; the owner can choose power
+  saving on every port (TUNE_SATA_LPM=save), and `box tune` then reports SATA link errors since boot: if any show
+  up, tell the owner (the disk doesn't cope; back to auto).
 - A monitor plugged into a server blanks after 5 minutes without a key press; any key wakes it. Never touched
   while a desktop runs.
 - USB controllers and the Intel management engine sleep when unused; keyboards and mice are left alone, and the USB
