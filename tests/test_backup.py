@@ -824,7 +824,8 @@ class Serve(Base):
 
     def test_files_left_by_a_root_restic_are_given_back(self):
         """restic forget/prune run by hand as root leaves root's 0600 files in a repository; rest-server can't read
-        them. Apply and every keeper prune give back anything that isn't the server's account's."""
+        them. Apply, and every keeper prune (before restic and after a prune), give back anything that isn't the server's
+        account's."""
         bk.serve_apply(self.run)
         bk.serve_allow("oakbox", run=self.run)
         repo = os.path.join(self.dir, "oakbox")
@@ -843,8 +844,41 @@ class Serve(Base):
         self.owned.clear()
         now = time.time()
         self.arrive(self.history(now))
-        self.prune_at(now)                                      # after a prune that removed something: again
-        self.assertEqual(self.owned, [repo])
+        self.prune_at(now)                  # the fake doesn't chown, so: before restic, and again after the prune
+        self.assertEqual(self.owned, [repo, repo])
+
+    def test_root_files_are_given_back_before_restic_runs(self):
+        """A root restic run by hand leaves files the server's account can't read, so restic run as that account
+        fails before it could give them back afterwards: the daily prune and box backup forget give back FIRST."""
+        self.prune_setup()
+        now = time.time()
+        self.arrive(self.history(now, days=2))
+        repo = os.path.join(self.dir, "oakbox")
+        other = next((g for g in os.getgroups() if g != os.getgid()), None)
+        if other is None:
+            self.skipTest("no second group to give one file")
+        os.makedirs(os.path.join(repo, "index"), exist_ok=True)
+        open(os.path.join(repo, "index", "abc"), "w").close()
+        os.chown(os.path.join(repo, "index", "abc"), -1, other)
+        order = []
+        bk.own_tree = lambda path, uid, gid: order.append(("own", len(self.run.calls)))
+        self.run.rc["snapshots"] = 1                       # restic can't read the repository yet
+        self.run.calls.clear()
+        bk.serve_prune(self.run, now=now)
+        self.assertTrue(order and order[0] == ("own", 0), order)   # before any restic call, even though it failed
+        self.run.rc.pop("snapshots")
+        order.clear()
+        self.run.calls.clear()
+        bk.admin({"op": "forget", "name": "oakbox", "ids": ["0" * 8]}, "ada", self.run)
+        self.assertEqual(order[0], ("own", 0), order)
+
+    def test_reset_records_is_refused_while_snapshots_are_set_aside(self):
+        self.prune_setup()
+        now = time.time()
+        self.arrive(self.history(now, days=2) + [(now, [(f"f{0:063x}", now + 5 * 86400, ("hourly",))])])
+        self.prune_at(now)
+        with self.assertRaisesRegex(ValueError, "oakbox: 1"):
+            bk.reset_records("ada")
 
     def test_box_backup_forget_removes_snapshots_a_person_chose(self):
         self.prune_setup()

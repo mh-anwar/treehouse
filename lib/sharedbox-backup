@@ -958,9 +958,18 @@ def save_seen(seen, st=None):
 
 def reset_records(by=None):
     """`box backup serve reset-records` (owner, after looking): the records file, if any, is set aside (never
-    deleted) and the next check starts again, taking what is there as the baseline."""
+    deleted) and the next check starts again, taking what is there as the baseline. Refused while any machine has
+    snapshots set aside as dated wrongly: a new baseline would take those at their word (fakes could then fill the
+    daily/weekly/monthly places), so they are removed first with `box backup forget`."""
     with serve_lock():
         st = serve_state()
+        odd = {n: len((m.get("prune") or {}).get("odd_ids") or ()) for n, m in (st.get("machines") or {}).items()}
+        odd = {n: c for n, c in odd.items() if c}
+        if odd:
+            raise ValueError("some snapshots are set aside as dated wrongly ("
+                             + ", ".join(f"{n}: {c}" for n, c in sorted(odd.items()))
+                             + "); a new start would take them at their word. Remove them first with "
+                               "box backup forget MACHINE ID... (box backup lists the IDs), then reset.")
         aside = ""
         if os.path.lexists(SEEN_FILE):
             aside = f"{SEEN_FILE}.set-aside-{int(time.time())}"
@@ -1164,6 +1173,7 @@ def drop_records(name, ids):
 def prune_one(name, rec, mine, run, now):
     res = {"ts": int(now), "forgot": 0, "odd": 0, "odd_from": None, "odd_to": None, "untagged": 0, "warning": "",
            "error": ""}
+    give_back(rec, run)   # before restic: files a root run left behind stop the server's account from reading
     snaps, err = list_snapshots(rec, run)
     if err or snaps is None:
         res["error"] = err or "couldn't list the snapshots"
@@ -1195,12 +1205,12 @@ def prune_one(name, rec, mine, run, now):
             res["error"] = err
             return res, False
         res["forgot"] = len(forget)
-        give_back(rec, run)
+        give_back(rec, run)   # and after, in case the prune itself left anything
     return res, bool(forget)
 
 
 def give_back(rec, run=subprocess.run):
-    """After restic ran on a repository: anything in it that isn't the server's account's (a root run by hand)
+    """Before and after restic runs on a repository: anything in it that isn't the server's account's (a root run by hand)
     is given back, or rest-server can't read it."""
     uid, gid = serve_ids(run)
     if needs_owning(rec["repo"], uid, gid):
@@ -1217,6 +1227,7 @@ def serve_forget(name, ids, run=subprocess.run, by=None):
     ids = [str(i).strip().lower() for i in ids or []]
     if not ids or len(ids) > 1000 or any(not re.fullmatch(r"[0-9a-f]{8,64}", i) for i in ids):
         raise ValueError("give snapshot IDs (8 to 64 hex characters each, as restic snapshots shows them)")
+    give_back(rec, run)   # first, or a root run's files make the prune fail after the forget succeeded
     try:
         _r, err = serve_restic(rec, ["forget", *RETRY_LOCK, *ids], run, timeout=7200)
         if not err:
