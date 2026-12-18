@@ -127,10 +127,12 @@ def own_keys(authorized_text):
 
 # ---------- roster ----------
 
-def build_roster(box, box_role, users, serial, now, host_key="", packages=None):
+def build_roster(box, box_role, users, serial, now, host_key="", packages=None, power=None, holds=None):
     """users: {name: {uid, status, home, limits, keys}}. Keys are cleaned here; bad entries dropped.
     packages: {"family": "debian"|"arch", "names": [...]}: system packages installed on request here (tools.local),
-    so the other machines install them too and agents find the same tools everywhere."""
+    so the other machines install them too and agents find the same tools everywhere.
+    power: this machine's wired ports and LANs (sbpower.self_report), so the others can turn it on after it's off;
+    holds: {box: {at, by}} machines turned off on purpose, so a machine that was off at the time learns it too."""
     out = {}
     for name, u in sorted(users.items()):
         if not NAME_RE.fullmatch(name) or not isinstance(u.get("uid"), int):
@@ -144,6 +146,13 @@ def build_roster(box, box_role, users, serial, now, host_key="", packages=None):
     if packages and packages.get("family") in PKG_FAMILIES:
         names = [n for n in dict.fromkeys(packages.get("names") or []) if isinstance(n, str) and PKG_RE.fullmatch(n)]
         doc["packages"] = {"family": packages["family"], "names": names[:MAX_PACKAGES]}
+    if power is not None:
+        import sbpower
+        doc["power"] = sbpower.clean_report(power)
+    if holds:
+        doc["holds"] = {n: {"at": int(h.get("at") or 0), "by": str(h.get("by") or "")[:64],
+                            **({"cleared": int(h["cleared"])} if isinstance(h.get("cleared"), (int, float)) else {})}
+                        for n, h in list(holds.items())[:32] if isinstance(h, dict) and NAME_RE.fullmatch(str(n))}
     return doc
 
 
@@ -378,34 +387,36 @@ def link_argv(url, token, access="full-access"):
 
 # ---------- signing (ssh-keygen -Y) ----------
 
-def sign(data, key_path):
-    r = subprocess.run(["ssh-keygen", "-q", "-Y", "sign", "-f", key_path, "-n", NAMESPACE], input=data,
+def sign(data, key_path, namespace=NAMESPACE):
+    r = subprocess.run(["ssh-keygen", "-q", "-Y", "sign", "-f", key_path, "-n", namespace], input=data,
                        capture_output=True, timeout=30)
     if r.returncode != 0:
         raise RuntimeError("ssh-keygen sign failed: " + r.stderr.decode(errors="replace")[-200:])
     return r.stdout.decode()
 
 
-def verify(data, sig, signers_path, identity):
+def verify(data, sig, signers_path, identity, namespace=NAMESPACE):
     with tempfile.NamedTemporaryFile("w", suffix=".sig") as f:
         f.write(sig)
         f.flush()
-        r = subprocess.run(["ssh-keygen", "-Y", "verify", "-f", signers_path, "-I", identity, "-n", NAMESPACE,
+        r = subprocess.run(["ssh-keygen", "-Y", "verify", "-f", signers_path, "-I", identity, "-n", namespace,
                             "-s", f.name], input=data, capture_output=True, timeout=30)
     return r.returncode == 0
 
 
-def wire(doc, key_path):
+def wire(doc, key_path, namespace=NAMESPACE):
     data = encode(doc)
-    return {"doc": data.decode(), "sig": sign(data, key_path)}
+    return {"doc": data.decode(), "sig": sign(data, key_path, namespace)}
 
 
-def unwire(w, signers_path, identity):
-    """(doc, why) from a peer's /api/peer/roster answer."""
+def unwire(w, signers_path, identity, namespace=NAMESPACE):
+    """(doc, why) from a peer's /api/peer/roster answer (or a signed power request: namespace treehouse-power)."""
     if not isinstance(w, dict) or not isinstance(w.get("doc"), str) or not isinstance(w.get("sig"), str):
         return None, "not a signed roster"
     data = w["doc"].encode()
-    if not verify(data, w["sig"], signers_path, identity):
+    if len(data) > MAX_BYTES:
+        return None, "too big"
+    if not verify(data, w["sig"], signers_path, identity, namespace):
         return None, "bad signature (or this machine doesn't trust that machine's key yet: sharedbox-admin fed-trust)"
     try:
         return json.loads(data), ""
@@ -413,11 +424,24 @@ def unwire(w, signers_path, identity):
         return None, "bad JSON"
 
 
+# A trusted machine's key signs its roster and, since power requests, its requests to turn machines on and off
+# (lib/sbpower.py). Older allowed_signers lines name only the roster namespace: upgrade_signers adds the other.
+SIGNER_NAMESPACES = NAMESPACE + ",treehouse-power"
+
+
 def signer_line(name, pubkey):
     k = clean_key(pubkey)
     if not k or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}", name or ""):
         return None
-    return f'{name} namespaces="{NAMESPACE}" {key_id(k)}'
+    return f'{name} namespaces="{SIGNER_NAMESPACES}" {key_id(k)}'
+
+
+def upgrade_signers(text):
+    """allowed_signers with every line we wrote (namespaces="treehouse-roster") also trusted for power requests.
+    Lines in any other shape are kept as they are."""
+    old = f'namespaces="{NAMESPACE}" '
+    return "".join(ln.replace(old, f'namespaces="{SIGNER_NAMESPACES}" ', 1) if f" {old}" in ln else ln
+                   for ln in (text or "").splitlines(keepends=True))
 
 
 def fetch_key(ip, port, timeout=5):

@@ -133,6 +133,14 @@ def write(rel, obj):
         f.write(obj if isinstance(obj, str) else json.dumps(obj))
 
 
+# what fed-sync knows for turning machines on and off (lib/sbpower.py): elmbox (off) can be woken from here
+os.makedirs(os.path.join(STATE, "fed"), exist_ok=True)
+_lan = [{"iface": "eno1", "net": "10.0.0.0/24", "brd": "10.0.0.255"}]
+write("fed/power.json", {"v": 1, "holds": {}, "machines": {
+    n: {"wired": [{"iface": "eno1", "mac": f"aa:bb:cc:00:00:0{i}", "carrier": True}], "lan": _lan,
+        "role": "primary" if n == "treebox" else "secondary", "ts": NOW - 60}
+    for i, n in enumerate(("treebox", "oakbox", "elmbox"))}})
+
 # every account's T3 Code on this box (the janitor tick's t3.json): one on the box's version, one asleep
 write("t3.json", {"ts": NOW - 120, "target": "0.1.13", "channel": "stable", "accounts": {
     "alice": {"state": "running", "version": "0.1.13", "clients": 1, "idle_min": 0, "busy": []},
@@ -394,8 +402,31 @@ def _fake_root(req):
                                 "self-update", "invite",
                                 "boost", "hackathon", "running-stop", "running-all", "msg", "where", "telegram",
                                 "telegram-setup", "restore", "projects", "running-stop-any", "serve-set", "login",
-                                "code", "check", "peer-login", "peer-check", "peer-code", "logout", "peer-logout"):
+                                "code", "check", "peer-login", "peer-check", "peer-code", "logout", "peer-logout",
+                                "power"):
         return {"ok": False, "error": "not available for the owner's account"}
+    if action == "power":  # root: Turn on / Turn off (lib/sbpower.py); nothing is really turned off here
+        if not owner:
+            return {"ok": False, "error": "not the owner"}
+        box = str(req.get("box") or "")
+        if req.get("op") == "off" and not req.get("force"):  # no other machine could be told to leave it off
+            ROOT_LOG.append(("power", "off-refused", box))
+            return {"ok": False, "unconfirmed": True, "box": box, "told": [],
+                    "error": f"{box} was not turned off: elmbox is on, but none could be told to leave it off, so it "
+                             "would turn it on again within minutes. Try again in a minute, or turn it off anyway."}
+        ROOT_LOG.append(("power", req.get("op"), box))
+        if req.get("op") == "status":
+            return {"ok": True, "machine": box, "busy": [], "uptime": 3600,
+                    "accounts": [{"user": "alice", "mem": 1 << 30, "more": 0,
+                                  "items": [{"kind": "server", "name": "api", "detail": ""},
+                                            {"kind": "agent", "name": "claude", "detail": ""}]}],
+                    "warnings": [f"After this, no machine that's on shares a network with {box}, so only a power "
+                                 "button can turn it on."]}
+        if req.get("op") == "off":
+            return {"ok": True, "message": f"{box} turns off in about 15 seconds."}
+        if req.get("op") == "wake":
+            return {"ok": True, "message": f"Sent {box} the wake signal from treebox.", "via": "treebox"}
+        return {"ok": False, "error": "unknown request"}
     if action == "boost":  # root: boosts are gone (dynamic memory), it only explains
         return {"ok": True, "until": 0, "message": "Boosts aren't needed any more."}
     if action == "running-all":  # root: every account's Running list
@@ -1466,6 +1497,39 @@ def boxes_card(browser):
                         fail("owner", where, f"card lacks {m!r}: {row!r}")
         if not s.page.locator("#machines a[href='http://100.64.0.6:8090/']").count():
             fail("owner", where, "no link to the other machine's dashboard")
+        if len(texts) == 3:
+            if "Turn off" not in texts[1] or "Turn on" in texts[1]:
+                fail("owner", where, f"an online machine's card has no Turn off: {texts[1]!r}")
+            if "Turn on" not in texts[2] or "Turn off" in texts[2]:
+                fail("owner", where, f"an offline machine's card has no Turn on: {texts[2]!r}")
+        if width == 1280:
+            # Turn off asks first: what runs there and the warnings, then the real button; nothing happens before
+            press(s.page, cards.nth(1).locator("button", has_text="Turn off"))
+            out = s.page.locator("#machines [data-out]").inner_text()
+            for m in ("Turn off oakbox?", "alice", "api", "only a power button"):
+                if m not in out:
+                    fail("owner", where, f"Turn off's question lacks {m!r}: {out!r}")
+            if ("power", "off", "oakbox") in ROOT_LOG:
+                fail("owner", where, "Turn off acted before the owner confirmed")
+            if SHOTS:
+                s.page.screenshot(path=os.path.join(SHOTS, f"owner-machines-turnoff-{width}-{scheme}.png"),
+                                  full_page=True)
+            press(s.page, s.page.locator("#machines [data-out] button", has_text="Turn off oakbox"))
+            out = s.page.locator("#machines [data-out]").inner_text()
+            # no machine that's on could be told: refused, with the reason and a Turn off anyway
+            if "was not turned off" not in out or ("power", "off", "oakbox") in ROOT_LOG:
+                fail("owner", where, f"an unconfirmed Turn off wasn't refused: {out!r}")
+            press(s.page, s.page.locator("#machines [data-out] button", has_text="Turn off oakbox anyway"))
+            out = s.page.locator("#machines [data-out]").inner_text()
+            if "turns off in about 15 seconds" not in out or ("power", "off", "oakbox") not in ROOT_LOG:
+                fail("owner", where, f"confirmed Turn off didn't turn it off: {out!r}")
+            if s.page.locator("#machines [data-out] .note.ok").count():
+                fail("owner", where, "a check mark for a turn-off that has only started")
+            cards = s.page.locator("#machines .mach")
+            press(s.page, cards.nth(2).locator("button", has_text="Turn on"))
+            out = s.page.locator("#machines [data-out]").inner_text()
+            if "wake signal" not in out or "minute or two" not in out or ("power", "wake", "elmbox") not in ROOT_LOG:
+                fail("owner", where, f"Turn on didn't say it was sent: {out!r}")
         s.drain(where)
         s.close()
     for width in (1280, 390):
@@ -1481,6 +1545,8 @@ def boxes_card(browser):
                 fail("alice", where, f"lacks {m!r}")
         if s.page.locator("#machines a[href*='3773']").count() or "treehouse version" in body:
             fail("alice", where, "a friend sees the owner's links or versions")
+        if s.page.locator("#machines button", has_text="Turn").count():
+            fail("alice", where, "a friend sees Turn on / Turn off")
         # her per-machine AI accounts: a different Claude account on oakbox, and Sign in there
         s.page.goto(url("/_box/me?tab=account"))
         acct = s.page.locator("#accounts").inner_text() if s.page.locator("#accounts").count() else ""

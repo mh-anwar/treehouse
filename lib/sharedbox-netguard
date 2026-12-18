@@ -26,8 +26,9 @@ Machines wake each other: while another treehouse machine (BOXES) is online and 
 card's address is remembered; when it drops off Tailscale for NET_GUARD_WAKE_AFTER_MIN (3), every machine that
 remembers it sends a Wake-on-LAN packet on that LAN every 5 minutes until it's back. That brings back a machine
 that was switched off or lost power (with Wake-on-LAN allowed in its BIOS), which nothing on the machine itself
-can do. Wired ports get Wake-on-LAN (magic packet) switched on at every boot. NET_GUARD_WAKE_PEERS=0 turns it off;
-a machine meant to stay off: unplug it, or set it there before shutting it down.
+can do. Wired ports get Wake-on-LAN (magic packet) switched on at every boot. A machine the owner turned off on
+purpose (`box shutdown`, the dashboard's Turn off; lib/sbpower.py) is left off until it's turned on again.
+NET_GUARD_WAKE_PEERS=0 turns the automatic waking off.
 
 Every action goes to the journal (identifier sharedbox-netguard, lines "net-guard: ACTION ..." that telemetry turns
 into net_guard events) and to /var/lib/sharedbox/events.jsonl. State: /var/lib/sharedbox/net-guard.json.
@@ -575,10 +576,50 @@ def send_magic(mac, iface, brd):
                 s.sendto(pkt, (dst, port))
 
 
-def wake_pass(st, cfg, now, peers=None, subnets=None, send=send_magic):
-    """Remember online peers' LAN addresses; wake the ones that stay offline. Returns [(peer, detail)] for the log."""
+POWER = os.path.join(STATE_DIR, "fed", "power.json")   # lib/sbpower.py: wake addresses, machines off on purpose
+FED_KEY = "/etc/sharedbox/fed/box_ed25519"
+
+
+def power_state(path=None):
+    """(power.json, whether its holds are current): written by fed-sync since this boot, or no federation here
+    (then there are no holds to wait for). Before that, a machine the owner turned off could look like one that
+    dropped off, so nobody is woken until fed-sync has run once."""
+    path = path or POWER
+    try:
+        with open(path) as f:
+            d = json.load(f)
+        mtime = os.path.getmtime(path)
+    except (OSError, ValueError):
+        d, mtime = {}, 0
+    btime = next((int(ln.split()[1]) for ln in read("/proc/stat").splitlines() if ln.startswith("btime ")), 0)
+    current = not os.path.exists(FED_KEY) or mtime >= btime
+    return (d if isinstance(d, dict) else {}), current
+
+
+def held(power, name, now):
+    """Turned off on purpose by the owner (`box shutdown`, the dashboard's Turn off) and not back on since."""
+    try:
+        import sbpower
+    except ImportError as e:  # can't tell a held machine from one that dropped off: wake nobody (fail closed)
+        print(f"net-guard: can't read the power holds ({e}); not waking {name}", file=sys.stderr, flush=True)
+        return True
+    return sbpower.hold_active(power.get("holds") or {}, power.get("machines") or {}, name, now)
+
+
+def wake_macs(rec, power, name):
+    """The address net-guard learned on the LAN, plus the wired ports that machine reported itself (what it
+    answered from may be a Wi-Fi adapter, which can't wake it)."""
+    rep = (power.get("machines") or {}).get(name) or {}
+    wired = [w.get("mac") for w in rep.get("wired") or [] if isinstance(w, dict) and w.get("mac")]
+    return list(dict.fromkeys(wired + [rec["mac"]]))
+
+
+def wake_pass(st, cfg, now, peers=None, subnets=None, send=send_magic, power=None):
+    """Remember online peers' LAN addresses; wake the ones that stay offline, except machines the owner turned off
+    on purpose. Returns [(peer, detail)] for the log. power: (power.json, current) as power_state() gives it."""
     if not cfg.get("wake") or st.get("down_since"):
         return []   # off, or our own network is down: no point shouting into it
+    power, current = power_state() if power is None else power
     peers = fleet_peers(cfg.get("_boxes") or {}) if peers is None else peers
     known = st.setdefault("peers", {})
     out = []
@@ -590,6 +631,7 @@ def wake_pass(st, cfg, now, peers=None, subnets=None, send=send_magic):
                 out.append((name, f"back online after {dur(now - rec['offline_since'])}"
                             + (f", {rec.get('wakes', 0)} wake packet(s) sent" if rec.get("wakes") else "")))
             rec.pop("offline_since", None)
+            rec.pop("held", None)
             rec.pop("wakes", None)
             rec.pop("last_wake", None)
             stale = not rec.get("mac") or now - rec.get("learned", 0) >= LEARN_EVERY_S
@@ -603,9 +645,20 @@ def wake_pass(st, cfg, now, peers=None, subnets=None, send=send_magic):
         if not rec.get("mac"):
             continue    # never seen on our LAN: nothing we can wake
         rec.setdefault("offline_since", now)
+        if held(power, name, now):
+            if not rec.get("held"):
+                out.append((name, "turned off on purpose: not waking it"))
+            rec["held"] = True
+            known[name] = rec
+            continue
+        rec.pop("held", None)
+        if not current:
+            known[name] = rec
+            continue    # fed-sync hasn't said yet whether it was turned off on purpose
         if now - rec["offline_since"] >= cfg.get("wake_after", 180) and ("last_wake" not in rec or now - rec["last_wake"] >= WAKE_EVERY_S):
             try:
-                send(rec["mac"], rec["iface"], rec["brd"])
+                for mac in wake_macs(rec, power, name):
+                    send(mac, rec["iface"], rec["brd"])
                 rec["wakes"] = rec.get("wakes", 0) + 1
                 if rec["wakes"] == 1:
                     out.append((name, f"offline for {dur(now - rec['offline_since'])}: sending Wake-on-LAN to "
@@ -721,7 +774,8 @@ def cmd_status(a):
         wol = st.get("wol") or {}
         print("Wake-on-LAN here: " + (", ".join(f"{k} {v}" for k, v in sorted(wol.items())) or "not set yet"))
         for name, rec in sorted((st.get("peers") or {}).items()):
-            print(f"  can wake {name}: {rec['mac']} on {rec['iface']}" if rec.get("mac") else
+            print(f"  can wake {name}: {rec['mac']} on {rec['iface']}"
+                  + (" (turned off on purpose: left off)" if rec.get("held") else "") if rec.get("mac") else
                   f"  {name}: not on this machine's LAN")
     else:
         print("Machines waking each other: off here (NET_GUARD_WAKE_PEERS=0)")
