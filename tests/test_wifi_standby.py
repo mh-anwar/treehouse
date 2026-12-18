@@ -464,6 +464,56 @@ class FakeSys(unittest.TestCase):
             "boot_id": "b1", "ok_since": 1}}, 10_000, CFG)
         self.assertEqual(acts, [])
 
+    def hold_lock(self):
+        import fcntl
+        f = open(g.LOCK, "a+")
+        fcntl.flock(f, fcntl.LOCK_EX)
+        self.addCleanup(f.close)
+        return f
+
+    def test_unblock_comes_before_a_stuck_lock(self):
+        g.standby("x")
+        self.hold_lock()                      # something else holds the lock and never lets go
+        seen = []
+        real_enter = g.Locked.__enter__
+
+        def enter(lk):
+            seen.append(self.soft("rfkill1"))  # what the radio looks like when the lock is first tried
+            return real_enter(lk)
+        with mock.patch.object(g, "LOCK_WAIT_S", 0.3), mock.patch.object(g.Locked, "__enter__", enter), \
+                mock.patch.object(g, "log"):
+            done = g.resume("the cable stopped working", "guard")
+        self.assertEqual(seen, ["0"])                            # unblocked before the lock was tried
+        self.assertEqual([r["id"] for r in done], ["rfkill1"])
+        self.assertIsNone(g.read_lease())                        # went on without the lock
+        self.assertEqual(g.read_json(g.ENDED)["why"], "the cable stopped working")
+
+    def test_standby_gives_up_on_a_busy_lock(self):
+        self.hold_lock()
+        with mock.patch.object(g, "LOCK_WAIT_S", 0.3):
+            self.assertEqual(g.standby("x"), [])
+            self.assertIsNone(g.renew())
+        self.assertEqual(self.soft("rfkill1"), "0")              # nothing blocked
+        self.assertIsNone(g.read_lease())
+
+    def test_sigterm_runs_the_catch_all(self):
+        import signal
+        g.standby("x")
+        before = signal.getsignal(signal.SIGTERM)
+        self.addCleanup(signal.signal, signal.SIGTERM, before)
+
+        def killed():
+            os.kill(os.getpid(), signal.SIGTERM)                 # the unit's timeout, or `systemctl stop`
+            return True, "x"
+        with mock.patch.object(g, "log"), mock.patch.object(g.os, "geteuid", return_value=0), \
+                mock.patch.object(g, "check_wired", side_effect=killed):
+            with self.assertRaises(SystemExit) as cm:
+                g.cmd_check(None)
+        self.assertEqual(cm.exception.code, 128 + signal.SIGTERM)
+        self.assertEqual(self.soft("rfkill1"), "0")
+        self.assertIsNone(g.read_lease())
+        self.assertFalse(os.path.exists(self.p["HEARTBEAT"]))
+
     def test_resume_writes_ended_before_removing_the_lease(self):
         g.standby("x")
         seen = []
@@ -759,10 +809,19 @@ class Shipped(unittest.TestCase):
         self.assertIn("/usr/lib/sharedbox/sharedbox-wifi-guard check", svc)
         self.assertIn("SyslogIdentifier=sharedbox-netguard", svc)
 
+    def test_guard_unit_has_a_shell_fallback(self):
+        svc = self.read("systemd", "sharedbox-wifi-guard.service")
+        line = next(ln for ln in svc.splitlines() if ln.startswith("ExecStopPost="))
+        self.assertIn('"$$SERVICE_RESULT" = success', line)           # $$: the shell expands it, not systemd
+        self.assertIn("/sys/class/rfkill/rfkill*", line)
+        self.assertIn('= wlan ] && echo 0 > $$d/soft', line)
+        self.assertNotIn(" $d", line)
+        self.assertIn("TimeoutStartSec=5min", svc)
+
     def test_guard_is_standalone(self):
         src = self.read("lib", "sharedbox-wifi-guard")
         imports = [ln for ln in src.splitlines() if ln.startswith(("import ", "from "))]
-        stdlib = {"argparse", "fcntl", "glob", "json", "os", "subprocess", "sys", "time"}
+        stdlib = {"argparse", "fcntl", "glob", "json", "os", "signal", "subprocess", "sys", "time"}
         self.assertEqual({ln.split()[1].split(".")[0] for ln in imports} - stdlib, set())   # no treehouse module
 
     def test_install_uninstall(self):

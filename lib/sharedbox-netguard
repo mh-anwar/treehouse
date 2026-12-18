@@ -592,6 +592,9 @@ def apply_standby(st, name, detail, obs):
             ws.update(on=False, ok_since=None)
             return None
         done = g.standby(detail)
+        if not g.read_lease():       # the lock stayed busy: nothing was blocked; try again next tick
+            ws.update(on=False)
+            return None
         return f"{detail}; radios off: " + (", ".join(r["phy"] + (f" ({', '.join(r['ifaces'])})" if r["ifaces"] else "")
                                                       for r in done) or "none")
     if name == "wifi_hold":

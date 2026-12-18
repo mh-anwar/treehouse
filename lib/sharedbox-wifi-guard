@@ -49,6 +49,7 @@ import fcntl
 import glob
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -161,7 +162,7 @@ def set_soft(rid, blocked):
             f.write("1" if blocked else "0")
         return True
     except OSError as e:
-        print(f"wifi-guard: can't {'block' if blocked else 'unblock'} {rid}: {e}", file=sys.stderr)
+        log(f"wifi_guard can't {'block' if blocked else 'unblock'} {rid}: {e}")
         return False
 
 
@@ -237,16 +238,49 @@ def remove(path):
     fsync_dir(os.path.dirname(path))
 
 
+LOCK_WAIT_S = 10          # how long to try for the lock before going on without it (lifting) or giving up (standby)
+
+
+class LockBusy(Exception):
+    pass
+
+
 class Locked:
-    """One standby change at a time (net-guard's tick and this check may run together)."""
+    """One standby change at a time (net-guard's tick and this check may run together). Never waits forever: tries
+    for LOCK_WAIT_S. Then a standby or renewal gives up (raises LockBusy: nothing is blocked), while lifting goes on
+    without the lock (unblocking without it is always safe)."""
+    def __init__(self, required=False):
+        self.required = required
+        self.f = None
+
     def __enter__(self):
-        self.f = open(LOCK, "a+")
-        fcntl.flock(self.f, fcntl.LOCK_EX)
+        if self.f is not None:      # already held (taken before the `with`, to give up early when busy)
+            return self
+        deadline = time.monotonic() + LOCK_WAIT_S
+        try:
+            f = open(LOCK, "a+")
+        except OSError:
+            f = None
+        while f is not None:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.f = f
+                return self
+            except OSError:
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.1)
+        if f is not None:
+            f.close()
+        if self.required:
+            raise LockBusy(LOCK)
+        log(f"wifi_guard {LOCK} still held after {LOCK_WAIT_S} s: going on without it")
         return self
 
     def __exit__(self, *a):
-        fcntl.flock(self.f, fcntl.LOCK_UN)
-        self.f.close()
+        if self.f is not None:
+            fcntl.flock(self.f, fcntl.LOCK_UN)
+            self.f.close()
 
 
 # ---------------------------------------------------------------- is the cable working? (pure + live)
@@ -391,9 +425,14 @@ def supplicant_unit(iface):
 
 
 def standby(why):
-    """Lease first (so the check knows), then block every Wi-Fi radio. Returns the radios blocked."""
+    """Lease first (so the check knows), then block every Wi-Fi radio. Returns the radios blocked (none if the lock
+    stayed busy: then nothing is changed)."""
     done = []
-    with Locked():
+    try:
+        lk = Locked(required=True).__enter__()
+    except LockBusy:
+        return done
+    with lk:
         now = time.time()
         old = read_lease() or {}
         write_json(LEASE, {"since": old.get("since") or now, "renewed": now, "boot_id": boot_id(), "why": why})
@@ -407,8 +446,12 @@ def standby(why):
 def renew():
     """net-guard still wants the standby: renew the lease, block a radio that came back unblocked (a dongle plugged
     in again is a new radio), keep the saved states unblocked. Returns the radios blocked now, or None if the lease is
-    gone (lifted meanwhile: net-guard then sees that on its next tick)."""
-    with Locked():
+    gone (lifted meanwhile: net-guard then sees that on its next tick) or the lock stayed busy."""
+    try:
+        lk = Locked(required=True).__enter__()
+    except LockBusy:
+        return None
+    with lk:
         lease = read_lease()
         if not lease or lease.get("boot_id") != boot_id():
             return None
@@ -419,10 +462,9 @@ def renew():
     return blocked
 
 
-def unblock_all():
-    """Saved states first (a radio that appears from now on, a dongle still enumerating at boot, starts unblocked),
-    then every soft-blocked Wi-Fi radio. Returns (radios unblocked, radios still blocked after reading them back)."""
-    reset_saved()
+def unblock_radios():
+    """Every soft-blocked Wi-Fi radio unblocked through sysfs: nothing else, nothing that can wait on a lock or a
+    disk. Returns (radios unblocked, radios still blocked after reading them back)."""
     rs = [r for r in radios() if r["soft"]]
     for r in rs:
         set_soft(r["id"], False)
@@ -430,16 +472,25 @@ def unblock_all():
     return [r for r in rs if r["id"] not in {x["id"] for x in left}], left
 
 
+def unblock_all():
+    """The radios first (sysfs), then the saved states (a radio that appears from now on, a dongle still
+    enumerating at boot, starts unblocked)."""
+    done, left = unblock_radios()
+    reset_saved()
+    return done, left
+
+
 def resume(why, by, quiet=False):
     """Wi-Fi back: every soft-blocked Wi-Fi radio unblocked (one switched off by hand too: being reachable comes
-    first) and the saved states unblocked, before anything else. Only when no Wi-Fi radio is still blocked: the
+    first) through sysfs before anything else (before the lock and any file), then the saved states. Only when no Wi-Fi radio is still blocked: the
     ended file is written, then the lease removed (in that order: a crash between them leaves a lease, which the next
     check lifts again, never a blocked radio with no record). While one is still blocked the lease stays and the next
     check tries again. Never waits: a check restarts a supplicant that hasn't reconnected CONNECT_WAIT_S after the
     end (kick_if_needed). Returns the radios unblocked; nothing to do (no lease, nothing blocked): []."""
+    done, left = unblock_radios()      # first: before the lock, the files, anything that can wait
     with Locked():
+        reset_saved()
         lease = read_lease()
-        done, left = unblock_all()
         if not lease and not done and not left:
             return []
         if left:
@@ -503,7 +554,7 @@ def write_heartbeat(now):
             json.dump({"ts": now, "boot_id": boot_id()}, f)
         os.replace(tmp, HEARTBEAT)
     except OSError as e:   # no heartbeat: net-guard lifts the standby and starts no new one (the safe side)
-        print(f"wifi-guard: can't write {HEARTBEAT}: {e}", file=sys.stderr)
+        log(f"wifi_guard can't write {HEARTBEAT}: {e}")
 
 
 def heartbeat_fresh(now, boot):
@@ -519,17 +570,21 @@ def cmd_check(a):
     if os.geteuid() != 0:
         sys.exit("sharedbox-wifi-guard check: needs root (sharedbox-wifi-guard.timer runs it)")
     now = time.time()
+    # SIGTERM (the unit's timeout, `systemctl stop`, shutdown) becomes SystemExit, so the catch-all below runs; a
+    # SIGKILL or a broken interpreter is covered by the unit's ExecStopPost
+    signal.signal(signal.SIGTERM, on_sigterm)
     try:
         check_once(now)
     except BaseException as e:  # noqa: BLE001 - whatever went wrong, the Wi-Fi ends up on
         why = f"the Wi-Fi standby check failed ({type(e).__name__}: {str(e)[:120]})"
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)   # a second SIGTERM must not cut the unblocking short
         try:
-            resume(why, "guard")
+            left = emergency_unblock()       # first: sysfs only
+            log(f"wifi_resume {why}; every Wi-Fi radio unblocked" + (f" except {left}" if left else ""))
         except BaseException:  # noqa: BLE001
             pass
         try:
-            left = emergency_unblock()
-            log(f"wifi_resume {why}; every Wi-Fi radio unblocked" + (f" except {left}" if left else ""))
+            resume(why, "guard")             # then the records
         except BaseException:  # noqa: BLE001
             pass
         if isinstance(e, SystemExit):
@@ -539,13 +594,17 @@ def cmd_check(a):
     return 0
 
 
+def on_sigterm(signum, frame):
+    raise SystemExit(128 + signum)
+
+
 def check_once(now):
-    """One check: unblocking and the lease always come first; the slower checks (pings, Tailscale) after."""
+    """One check. The cheap reasons (restart, setting, stale or unreadable lease) before the slow ones (pings,
+    Tailscale); when the standby ends, resume() unblocks the radios through sysfs before touching any file."""
     lease = read_lease()
     if not lease:
         no_lease_check(now)
         return
-    reset_saved()
     why = lease_reason(lease, now, boot_id(), setting())
     if not why:
         ok, detail = check_wired()
@@ -557,6 +616,8 @@ def check_once(now):
             why = detail
     if why:
         resume(why, "guard")
+    else:
+        reset_saved()
 
 
 def no_lease_check(now):
@@ -577,8 +638,9 @@ def no_lease_check(now):
             ok, detail = check_wired()
             why = None if ok else f"blocked with no standby on record while the cable doesn't work: {detail}"
         if why:
+            done, left = unblock_radios()        # first, before the lock and any file
             with Locked():
-                done, left = unblock_all()
+                reset_saved()
             if done:
                 log("wifi_resume Wi-Fi radio " + why + ": unblocked " + ", ".join(r["phy"] for r in done))
             if left:
