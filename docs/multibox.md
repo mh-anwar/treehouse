@@ -375,7 +375,13 @@ NAME` (`box machines main NAME` for the owner), run on the primary:
    `main_handover_abandoned_but_taken` with the accounts changed here since, and `box machines`. If NAME says it never
    took it, it is forgotten. If this machine can't step down any more (not the main one), the entry is kept. While
    any is unanswered, `handover_not_ready` refuses a new hand-over (it could make two main machines); with no
-   hand-over waiting, `--abandon --force NAME` again stops asking NAME.
+   hand-over waiting, `--abandon --force NAME` again stops asking NAME, only while NAME can't be asked and its last
+   roster shows neither the main role nor that hand-over (if NAME answers, the next sync settles it); `box` asks for
+   a yes saying that two main machines would not be fixed automatically. A suspend or removal refused after a long
+   wait (`PAUSE_LONG_S`, NAME already asked) names `--abandon --force NAME` and its cost. `public_invite` re-checks the
+   pause and mints under the account lock (taking the email off the allow list again if refused), so an invite is
+   either in the package or not made. An aborted removal puts the account back in the SSH group only if it is
+   active.
    On the old primary the hand-over itself runs as a job too: the admin daemon's `machines main` only checks and
    starts `sharedbox-admin fed-handover-job` (state in `fed/handover-run.json`), and `box machines main` follows it
    with `machines main-status` requests for up to 11 minutes (above the worst case of about 7), so joins, dashboard

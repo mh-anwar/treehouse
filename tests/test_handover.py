@@ -1468,6 +1468,55 @@ class AccountsDuringAHandOver(TwoMachines):
         with self.on("birchbox") as cfg:
             self.assertIn("dave", adm.machines_overview(cfg)["notes"])
 
+    def test_a_long_wait_names_the_forced_way_out_for_a_lockout(self):
+        self.pending()
+        hs = self.state("birchbox")
+        self.put(self.m["birchbox"], os.path.join("fed", "handover-state.json"),
+                 dict(hs, started=hs["started"] - 3600))
+        with self.on("birchbox") as cfg, self.no_system():
+            with self.assertRaises(adm.FriendError) as e:
+                adm.friend_suspend(cfg, "dave")
+            _, err = adm.create_user(cfg, "eve", "", email="eve@example.net")
+        self.assertIn("box machines main --abandon --force oakbox", str(e.exception))
+        self.assertIn("has to be redone on oakbox", str(e.exception))
+        self.assertNotIn("--force", err)   # only for locking someone out
+
+    def test_an_invite_minted_while_the_package_is_built_is_refused(self):
+        removed = []
+        inv = os.path.join(self.m["birchbox"]["dir"], "gate", "invites")
+        before = sorted(os.listdir(inv))
+
+        def cf_access(cfg, add=(), remove=(), quiet=False):
+            if add:
+                self.run_jobs = False
+                self.handover()   # the hand-over starts while Cloudflare is asked
+            removed.extend(remove)
+        with self.on("birchbox") as cfg, mock.patch.object(sb, "public_url", lambda c: "https://example.net"), \
+                mock.patch.object(adm, "cf_access", cf_access), self.assertRaises(adm.InviteError) as e:
+            adm.public_invite(cfg, None, "x", by="ada", email="eve@example.net")
+        self.assertIn("moving to oakbox", str(e.exception))
+        self.assertEqual(sorted(os.listdir(inv)), before)   # nothing minted that the package doesn't have
+        self.assertEqual(removed, ["eve@example.net"])   # off the allow list again
+
+    def test_an_aborted_removal_keeps_a_suspended_account_out(self):
+        users = self.get("birchbox", "users.json")
+        users["users"]["dave"]["status"] = "suspended"
+        self.put(self.m["birchbox"], "users.json", users)
+        seen = []
+        with self.on("birchbox") as cfg, self.no_system():
+            real = adm.run
+
+            def run(cmd, **kw):
+                seen.append(" ".join(cmd))
+                if cmd[0] == "tar":
+                    self.handover()
+                    open(cmd[cmd.index("-czf") + 1], "w").close()
+                return real(cmd, **kw)
+            self.run_jobs = False
+            with mock.patch.object(adm, "run", run), self.assertRaises(adm.FriendError):
+                adm.friend_remove(cfg, "dave", archive=True)
+        self.assertFalse(any(c.startswith("gpasswd -a dave") for c in seen), seen)
+
     def test_a_long_wait_says_what_to_do(self):
         self.pending()
         hs = self.state("birchbox")
@@ -1757,8 +1806,33 @@ class Abandon(TwoMachines):
                 run(argv)
             self.assertIn(why, str(e.exception.code))
         run(["machines", "main", "--abandon", "--force", "oakbox", "--yes"])
-        self.assertEqual(sent, [{"action": "machines", "op": "abandon"},
-                                {"action": "machines", "op": "abandon", "force": True, "box": "oakbox"}])
+        self.assertEqual([r for r in sent if r.get("op") != "list"],
+                         [{"action": "machines", "op": "abandon"},
+                          {"action": "machines", "op": "abandon", "force": True, "box": "oakbox"}])
+
+    def test_box_says_what_stopping_to_ask_costs(self):
+        box = load_box()
+        a = box.build_parser().parse_args(["machines", "main", "--abandon", "--force", "oakbox"])
+        with mock.patch.object(box.sb, "admin_users", lambda cfg: [box.ME.pw_name]), \
+                mock.patch.object(box, "admin_request", lambda req, wait: {"ok": True, "watched": ["oakbox"],
+                                                                           "waiting": ""}), \
+                mock.patch.object(box.sys.stdin, "isatty", lambda: False), self.assertRaises(SystemExit) as e:
+            a.fn(a)
+        self.assertIn("two machines will say they are the main one", str(e.exception.code))
+        self.assertIn("nothing fixes it automatically", str(e.exception.code))
+
+    def test_stopping_to_ask_is_refused_while_the_machine_answers_or_took_over(self):
+        self.pending_and_gone()
+        self.assertTrue(self.abandon(force=True)["ok"])
+        self.m["oakbox"]["down"] = False   # back and reachable: the next sync settles it with its answer
+        self.assertIn("next sync settles it", self.abandon(force=True)["error"])
+        self.m["oakbox"]["down"] = True
+        self.set_roster(role="primary", ts=int(time.time()))   # can't be reached, but its roster says it is main
+        self.assertIn("next sync settles it", self.abandon(force=True)["error"])
+        self.assertEqual(len(self.watched()), 1)
+        self.set_roster(role="secondary")
+        self.assertTrue(self.abandon(force=True)["ok"])   # only while it can't be asked and shows nothing
+        self.assertEqual(self.watched(), [])
 
     def test_the_answer_to_take_main_was_lost(self):
         # take-main reached oakbox (it is taking over) but its answer never came back; oakbox can't be reached now

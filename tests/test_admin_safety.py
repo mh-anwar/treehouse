@@ -21,7 +21,7 @@ _loader.exec_module(adm)
 
 
 class ArchiveFirst(unittest.TestCase):
-    def remove(self, tar_rc):
+    def remove(self, tar_rc, status="active"):
         state = tempfile.mkdtemp()
         pw = pwd.struct_passwd(("amy", "x", 4321, 4321, "", "/home/amy", "/bin/bash"))
         calls = []
@@ -33,7 +33,7 @@ class ArchiveFirst(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, tar_rc, "", "tar: /home/amy: Cannot open")
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
-        with mock.patch.object(adm, "friend_record", lambda cfg, n, **kw: ({"users": {}}, {"uid": 4321})), \
+        with mock.patch.object(adm, "friend_record", lambda cfg, n, **kw: ({"users": {}}, {"uid": 4321, "status": status})), \
                 mock.patch.object(adm.pwd, "getpwnam", lambda n: pw), \
                 mock.patch.object(adm, "run", fake_run), \
                 mock.patch.object(adm, "stop_everything", lambda n: None), \
@@ -54,6 +54,11 @@ class ArchiveFirst(unittest.TestCase):
         self.assertNotIn("userdel", calls)
         self.assertEqual(left, [])                                   # the broken half-copy is gone
         self.assertEqual(calls.count("gpasswd"), 2)                  # taken out of the SSH group, then put back
+
+    def test_failed_copy_keeps_a_suspended_account_out(self):
+        calls, err, _left = self.remove(2, status="suspended")
+        self.assertIn("was not removed", err)
+        self.assertEqual(calls.count("gpasswd"), 1)                  # taken out, not put back
 
     def test_file_changed_while_copying_still_counts(self):
         calls, _err, left = self.remove(1)

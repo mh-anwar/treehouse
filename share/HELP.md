@@ -531,7 +531,10 @@ this machine drops the hand-over and keeps this machine the main one; it needs N
 over. Only when NAME can't be reached and was already asked does `box machines main --abandon --force NAME` give it
 up without that, after the owner's yes: if NAME did take over and comes back, this machine becomes a secondary then
 and every account change made here meanwhile has to be redone on NAME (box machines lists them). Until NAME answers,
-this machine starts no new hand-over; the same command again with NAME, with no hand-over waiting, stops asking it.
+this machine starts no new hand-over; the same command again with NAME, with no hand-over waiting, stops asking it,
+only while NAME can't be reached and shows no sign of having taken over (then two machines may say they are the main
+one, and nothing fixes that by itself). When someone must be locked out during a long wait, the refusal names the
+forced command and what it costs.
 A machine that is turned off, runs out of memory or
 restarts in the middle finishes or undoes its part at its next sync, so the two always end with one main machine. As
 an agent: run it without `--yes`, tell the person what moves, and only after their yes run

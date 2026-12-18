@@ -1858,6 +1858,11 @@ def machines_main(a):
             lost = (f"This machine stays the main one without {name}'s word that it didn't take over. If {name} did, "
                     f"and comes back, this machine steps down then, and every account change made here meanwhile "
                     f"has to be redone on {name}. No new hand-over starts until {name} answers.")
+            ov = admin_request({"action": "machines", "op": "list"}, 60)
+            if name in (ov.get("watched") or []) and ov.get("waiting") != name:  # stop asking about an earlier one
+                lost = (f"This machine stops asking {name} about the hand-over given up earlier. If {name} took over, "
+                        "two machines will say they are the main one, the others follow neither, and nothing fixes "
+                        "it automatically.")
             if not a.yes:
                 if a.json or not sys.stdin.isatty():
                     sys.exit(f"Nothing changed. {lost} Tell the person; with their yes, run: box machines main "

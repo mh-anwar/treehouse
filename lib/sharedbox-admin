@@ -213,16 +213,22 @@ def accounts_locked(fn):
 PAUSE_LONG_S = 600  # a hand-over waiting longer than this is stuck on the other machine, not just running
 
 
-def account_changes_paused():
+def account_changes_paused(lockout=False):
     """While this machine hands the main role over, its accounts must not change (the new main machine took a copy
-    of them): a finished sentence for whoever asked, or ""."""
+    of them): a finished sentence for whoever asked, or "". lockout: a suspend or removal, which may not wait: after
+    a long wait it names the one way out and what it costs."""
     hs = handover_state()
     if hs.get("pending") or hs.get("stepping"):
         to = hs.get("to") or "another machine"
         if not hs.get("stepping") and time.time() - float(hs.get("started") or hs.get("at") or 0) > PAUSE_LONG_S:
-            return (f"The main machine has been moving to {to} for a while and {to} hasn't confirmed it yet, so "
-                    f"accounts can't change here. box machines shows where it stands; if {to} is gone for good, the "
-                    "owner can give the hand-over up with box machines main --abandon.")
+            msg = (f"The main machine has been moving to {to} for a while and {to} hasn't confirmed it yet, so "
+                   f"accounts can't change here. box machines shows where it stands; if {to} is gone for good, the "
+                   "owner can give the hand-over up with box machines main --abandon.")
+            if lockout and (hs.get("asked") or hs.get("accepted")):
+                msg += (f" To lock someone out now while {to} can't be reached: box machines main --abandon --force "
+                        f"{to}, then try again. If {to} took over after all, this machine steps down when {to} is "
+                        f"back, and every account change made here meanwhile, this one too, has to be redone on {to}.")
+            return msg
         return (f"The main machine is moving to {to} right now, so accounts can't change here. Try again in a few "
                 "minutes.")
     return ""
@@ -1659,7 +1665,11 @@ def public_invite(cfg, days=None, note=None, by=None, email=None):
     if err:
         raise InviteError(f"couldn't allow {email} in Cloudflare Access: {err}")
     fields["email"] = email
-    tok, h = gate_mint("invites", days * 86400, note=sb.printable(note or "")[:120], by=by or "root", **fields)
+    with account_lock():  # a hand-over package is built under this lock: an invite is in it, or refused
+        if account_changes_paused():
+            cf_access(cfg, remove=[email], quiet=True)
+            raise InviteError(account_changes_paused())
+        tok, h = gate_mint("invites", days * 86400, note=sb.printable(note or "")[:120], by=by or "root", **fields)
     sb.log_event("invite_created", by, invite=h[:12], note=note or "", email=fields.get("email"))
     return (f"""Hey! I've set you up on my coding machine. You get your own AI coding agent (Claude, ChatGPT or Google Antigravity) that
 builds things for you in your browser and keeps running when you close your laptop. Works on your phone too.
@@ -2026,7 +2036,7 @@ FRIENDS_ACTIONS = ("friends-list", "friends-remove", "friends-suspend", "friends
                    "friends-invites", "friends-invite-cancel", "friends-relink", "power", "backup", "machines")
 
 
-def friend_record(cfg, name, changing=True):
+def friend_record(cfg, name, changing=True, lockout=False):
     """(registry, record) of a friend account, refusing anything that is one of the owner's own accounts, and any
     change while a hand-over waits: the new main machine has a copy from before it, and this machine follows that
     copy afterwards (a suspend or removal made here now would be undone)."""
@@ -2037,7 +2047,7 @@ def friend_record(cfg, name, changing=True):
     if name == "root" or name in sb.admin_users(cfg) or (owner and owner.pw_name == name):
         raise FriendError(f"{name} is one of the owner's own accounts; those can't be changed from here")
     if changing and account_changes_paused():
-        raise FriendError(account_changes_paused())
+        raise FriendError(account_changes_paused(lockout))
     reg = sb.registry()
     rec = reg["users"].get(name)
     if not isinstance(rec, dict):
@@ -2050,7 +2060,7 @@ def friend_record(cfg, name, changing=True):
 
 @accounts_locked
 def friend_suspend(cfg, name, by="root"):
-    reg, rec = friend_record(cfg, name)
+    reg, rec = friend_record(cfg, name, lockout=True)
     run(["gpasswd", "-d", name, cfg["SSH_GROUP"]], check=False, stdout=subprocess.DEVNULL)
     # no more editing shared servers' code either (the servers themselves keep running)
     run(["gpasswd", "-d", name, cfg["SHARED_GROUP"]], check=False, stdout=subprocess.DEVNULL,
@@ -2093,7 +2103,7 @@ def friend_remove(cfg, name, archive=False, by="root"):
     lock (sign-ups and other changes go on meanwhile); the deletion runs under it, after checking again that no
     hand-over started meanwhile: a package made during the copy still has the account, and the new main machine
     would bring it back."""
-    reg, rec = friend_record(cfg, name)
+    reg, rec = friend_record(cfg, name, lockout=True)
     try:
         pw = pwd.getpwnam(name)
     except KeyError:
@@ -2114,7 +2124,8 @@ def friend_remove(cfg, name, archive=False, by="root"):
                 os.unlink(out)
             except OSError:
                 pass
-            run(["gpasswd", "-a", name, cfg["SSH_GROUP"]], check=False, stdout=subprocess.DEVNULL)
+            if rec.get("status", "active") == "active":  # a suspended one stays out
+                run(["gpasswd", "-a", name, cfg["SSH_GROUP"]], check=False, stdout=subprocess.DEVNULL)
             raise FriendError(f"The copy of {name}'s files could not be made ({t.stderr.strip()[-200:]}), so "
                               f"{name} was not removed. Their sessions were stopped; nothing was deleted.")
     with account_lock():
@@ -2127,8 +2138,9 @@ def _friend_delete(cfg, name, rec, pw, out, warnings, by):
         if out:
             with contextlib.suppress(OSError):
                 os.unlink(out)
-        run(["gpasswd", "-a", name, cfg["SSH_GROUP"]], check=False, stdout=subprocess.DEVNULL)
-        raise FriendError(f"{name} was not removed: " + account_changes_paused() + " Their sessions were stopped; "
+        if rec.get("status", "active") == "active":  # a suspended one stays out
+            run(["gpasswd", "-a", name, cfg["SSH_GROUP"]], check=False, stdout=subprocess.DEVNULL)
+        raise FriendError(f"{name} was not removed: " + account_changes_paused(True) + " Their sessions were stopped; "
                           "nothing was deleted.")
     run(["crontab", "-r", "-u", name], check=False, stderr=subprocess.DEVNULL)
     kill_stragglers(name)
@@ -4469,7 +4481,15 @@ def machines_abandon(cfg, by, force=False, name=""):
         name = str(name or "").strip().lower()
         if not hs.get("pending"):
             watched = [w for w in handover_abandoned() if w.get("to") == name]
-            if force and watched:
+            if force and watched:  # only while it can't be asked: if it answers, the next sync settles it
+                chk = power_ask(cfg, name, "main-check", by=by, timeout=20)
+                d = fed_state()["docs"].get(name) or {}
+                rh = d.get("handover") or {}
+                took = d.get("role") == "primary" or any(
+                    rh.get("from") == me and rh.get("id") == sbfed.public_id(w["hid"]) for w in watched)
+                if chk.get("ok") or took:
+                    return {"ok": False, "error": f"{name} answers, or its last roster shows it took the main role, "
+                                                  "so the next sync settles it with its answer. Nothing changed."}
                 sb.write_json(HANDOVER_ABANDONED, [w for w in handover_abandoned() if w.get("to") != name], mode=0o600)
                 sb.log_event("main_handover_abandoned_forgotten", by, to=name)
                 return {"ok": True, "message": f"This machine no longer asks {name} about the hand-over given up "
@@ -4607,6 +4627,8 @@ def machines_overview(cfg):
     if hs.get("to") and hs.get("done") and hs.get("notes"):
         notes = f"After the hand-over to {hs['to']}: " + "; ".join(map(str, hs["notes"]))
     return {"ok": True, "machines": rows, "here": me, "warning": warn, "pending": pending, "notes": notes,
+            "waiting": hs.get("to") if hs.get("pending") else "",
+            "watched": sorted({str(w.get("to")) for w in handover_abandoned()}),
             "last": {k: hs.get(k) for k in ("to", "from", "at") if hs.get(k)}}
 
 
