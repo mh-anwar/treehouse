@@ -1,0 +1,21 @@
+[Unit]
+Description=sharedbox Wi-Fi standby check: Wi-Fi back on when the cable stops working (does nothing unless on standby)
+# no After=network.target: at boot it must run before anything waits for the network (it lifts a standby saved
+# from before the restart)
+DefaultDependencies=no
+After=local-fs.target systemd-rfkill.service
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/sharedbox/sharedbox-wifi-guard check
+SyslogIdentifier=sharedbox-netguard
+LogLevelMax=warning
+# a check never waits for the Wi-Fi to reconnect (a later check restarts the supplicant, without blocking); the pings
+# and `tailscale status` take seconds. When a standby ends the radios are unblocked through sysfs before any lock or
+# file, and a SIGTERM (this timeout, `systemctl stop`, shutdown) runs the check's catch-all, which unblocks them too
+TimeoutStartSec=5min
+# the last line of defence, for a check that died past its catch-all (SIGKILL, a broken python3): unless it ended in
+# success, every Wi-Fi radio is unblocked straight through sysfs. $$ so the shell, not systemd, expands the variables
+ExecStopPost=/bin/sh -c '[ "$$SERVICE_RESULT" = success ] || for d in /sys/class/rfkill/rfkill*; do [ "$$(cat $$d/type 2>/dev/null)" = wlan ] && echo 0 > $$d/soft; done; true'

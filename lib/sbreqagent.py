@@ -80,7 +80,7 @@ FORBIDDEN = [
      r"nftables|iptables|cron|apt|pacman|sharedbox|default/grub|modprobe\.d|sysctl|tailscale)", "system settings"),
     (r"/root\b|/var/lib/sharedbox|/usr/lib/sharedbox(?!/sharedbox-admin\s+limits\s)|/etc/t3code|/opt/sharedbox", "treehouse's own files"),
     (r"\bsharedbox-admin\b(?!\s+limits\s)|\b(sharedbox-tools|sharedbox-update|sharedbox-tune|sharedbox-netguard|"
-     r"sharedbox-janitor)\b", "treehouse's own commands"),
+     r"sharedbox-wifi-guard|sharedbox-janitor)\b", "treehouse's own commands"),
     (r"\b(apt|apt-get|aptitude|dpkg|pacman|snap|flatpak|pip|npm)\s+(-\S+\s+)*(install|remove|purge|-i|-S|-R|"
      r"add-repository)\b|add-apt-repository", "installing software (use the packages list)"),
     (r"\b(python3?|perl|ruby|node|bash|sh|zsh|eval|exec)\b\s+-[ce]\b", "running inline scripts"),
