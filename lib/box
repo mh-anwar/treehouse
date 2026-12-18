@@ -1842,6 +1842,9 @@ def machines_roles(a):
             print(res[k])
 
 
+HANDOVER_FOLLOW_S = 660  # above the hand-over's worst case (checks 30 s + lock 90 s + ask 45 s + follow 260 s)
+
+
 def machines_main(a):
     """`box machines main NAME`: hand the main role to NAME (says what moves, asks, then does it)."""
     if ME.pw_name not in sb.admin_users(CFG):
@@ -1859,7 +1862,17 @@ def machines_main(a):
               "servers' folders and the public site are moved by hand afterwards (box help machines).")
         if input(f"Make {name} the main machine? Type its name to confirm: ").strip().lower() != name:
             sys.exit("Nothing changed.")
-    res = admin_request({"action": "machines", "op": "main", "box": name, "force": bool(a.force)}, 420)
+    res = admin_request({"action": "machines", "op": "main", "box": name, "force": bool(a.force)}, 60)
+    if res.get("running"):  # the hand-over runs as its own job on this machine; follow it
+        rid, deadline = res.get("run"), time.time() + HANDOVER_FOLLOW_S
+        if not a.json:
+            print(f"Moving the main role to {name}. This can take a few minutes.", flush=True)
+        while res.get("running") and time.time() < deadline:
+            time.sleep(3)
+            res = admin_request({"action": "machines", "op": "main-status", "run": rid}, 60)
+        if res.get("running"):
+            res = {"ok": False, "error": f"The hand-over to {name} is still running. box machines shows when it is "
+                                         "done."}
     if a.json:
         print(json.dumps(res))
         sys.exit(0 if res.get("ok") else 1)
