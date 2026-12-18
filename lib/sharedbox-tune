@@ -2620,6 +2620,59 @@ def check_pci_pm():
                     "treehouse")]
 
 
+# Tailscale keeps itself current (`tailscale set --auto-update`): security fixes for the one way into every
+# machine land without anyone running an update. Setting it restarts nothing; when an update lands later,
+# tailscale's own updater restarts tailscaled, which drops this machine's Tailscale connections for a few seconds.
+# TUNE_TAILSCALE_AUTOUPDATE: auto (on) or off (leave it as it is). Skipped when tailscale isn't installed or signed in.
+def tailscale_prefs():
+    """tailscale's prefs (`tailscale debug prefs`, any account), or None when it isn't installed or signed in."""
+    tool = shutil_which("tailscale")
+    if not tool:
+        return None
+    try:
+        r = subprocess.run([tool, "debug", "prefs"], capture_output=True, text=True, timeout=15)
+        prefs = json.loads(r.stdout) if r.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if not isinstance(prefs, dict) or prefs.get("LoggedOut"):
+        return None
+    return prefs
+
+
+def tailscale_autoupdate_on(prefs):
+    return bool((prefs.get("AutoUpdate") or {}).get("Apply"))
+
+
+def tailscale_autoupdate_wanted():
+    return tune_setting("TUNE_TAILSCALE_AUTOUPDATE", "auto") not in ("0", "no", "off")
+
+
+def apply_tailscale_autoupdate():
+    if not tailscale_autoupdate_wanted():
+        return "Tailscale auto-update: left alone (TUNE_TAILSCALE_AUTOUPDATE=off)"
+    prefs = tailscale_prefs()
+    if prefs is None:
+        return "Tailscale auto-update: skipped (tailscale not installed or not signed in)"
+    if tailscale_autoupdate_on(prefs):
+        return "Tailscale auto-update: on"
+    r = subprocess.run([shutil_which("tailscale"), "set", "--auto-update"], capture_output=True, text=True, timeout=30)
+    if r.returncode:
+        return "Tailscale auto-update: tailscale refused it: " + (r.stderr or r.stdout).strip()[:120]
+    return "Tailscale auto-update: on (set)"
+
+
+def check_tailscale_autoupdate():
+    if not tailscale_autoupdate_wanted():
+        return []
+    prefs = tailscale_prefs()
+    if prefs is None:
+        return []
+    on = tailscale_autoupdate_on(prefs)
+    return [finding("Tailscale updates itself", on, "on" if on else "off", "on",
+                    "security fixes for the way into every machine land by themselves; each update drops this "
+                    "machine's Tailscale for a few seconds while tailscaled restarts", "treehouse")]
+
+
 # ---------- power report (read-only; `box tune` and `sharedbox-tune power`) ----------
 POWER_CACHE = "/var/lib/sharedbox/power.json"    # the last sample root took, shown to everyone else
 POWER_SECS = 5
@@ -2885,7 +2938,8 @@ def cmd_bench(a):
 CHECKS += [check_kvm, check_mitigations, check_kdump, check_sata_lpm, check_journald, check_nic,
            check_nofile, check_agent_env, check_agent_caches, check_cpu_latency, check_git,
            check_docker_pasta, check_fstrim_schedule, check_ssh, check_lru_ttl, check_flush, check_thp_defrag,
-           check_firmware, check_console_blank, check_pci_pm]
+           check_firmware, check_console_blank, check_pci_pm,
+           check_tailscale_autoupdate]
 
 
 # Snap: Ubuntu ships snapd and seeds a few snaps nobody on a shared server uses (the core bases, snapd itself,
@@ -3308,7 +3362,7 @@ def cmd_apply(a):
              apply_cpu_latency, apply_git, apply_docker_pasta, apply_fstrim_schedule, apply_ssh, apply_oom_keep,
              apply_lru_ttl, apply_governor, apply_thp_defrag, apply_snap, apply_jobs, apply_updates,
              apply_wifi_power, apply_t3_browser, apply_hand_made_setup, apply_policy_rc_d, apply_firmware,
-             apply_console_blank, apply_pci_pm)
+             apply_console_blank, apply_pci_pm, apply_tailscale_autoupdate)
     for step in steps:
         try:
             print(step())

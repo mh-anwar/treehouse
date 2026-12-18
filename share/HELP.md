@@ -388,6 +388,9 @@ off, the CPU power mode). What treehouse sets at every boot:
 Each has a setting in sharedbox.conf for the owner (TUNE_CPU_GOVERNOR, TUNE_SATA_LPM, TUNE_CONSOLE_BLANK,
 TUNE_PCI_PM, TUNE_POWER_REPORT). Not changed by treehouse, only reported: PCIe link power saving and BIOS power
 options (suggest them to the owner).
+Tailscale updates itself on every machine (treehouse turns on Tailscale's own auto-update; the owner can turn it
+off with TUNE_TAILSCALE_AUTOUPDATE=off). When an update lands, tailscaled restarts and that machine's Tailscale
+connections drop for a few seconds, then come back by themselves; an agent session over Tailscale may need to reconnect.
 BIOS settings for a server: where Linux can change the BIOS (most HP and Dell business machines and Lenovo
 ThinkCentres from about 2018 on; consumer Lenovo IdeaCentres expose only a serial-port setting, so nothing there),
 treehouse sets what a machine nobody sits at needs: back to its last state after a power cut (a machine that was on

@@ -527,5 +527,59 @@ class PowerReport(FakeTree):
         self.assertEqual(s["watts"], 0.0)
 
 
+
+class TailscaleAutoUpdate(FakeTree):
+    """`tailscale debug prefs` faked: on when off, nothing when on, off switch, skipped without tailscale or sign-in."""
+
+    def setUp(self):
+        super().setUp()
+        self.prefs = {"AutoUpdate": {"Check": True, "Apply": False}, "LoggedOut": False, "WantRunning": True}
+        self.set_rc = 0
+        p = mock.patch.object(tune, "shutil_which", lambda name: f"/usr/bin/{name}")
+        p.start()
+        self.addCleanup(p.stop)
+
+    def fake_run(self, cmd, **kw):
+        self.cmds.append(cmd)
+        if cmd[1:3] == ["debug", "prefs"]:
+            return tune.subprocess.CompletedProcess(cmd, 0, json.dumps(self.prefs), "")
+        if cmd[1:3] == ["set", "--auto-update"]:
+            if not self.set_rc:
+                self.prefs["AutoUpdate"]["Apply"] = True
+            return tune.subprocess.CompletedProcess(cmd, self.set_rc, "", "auto-updates are not supported here")
+        return tune.subprocess.CompletedProcess(cmd, 0, "", "")
+
+    def sets(self):
+        return [c for c in self.cmds if c[1:2] == ["set"]]
+
+    def test_turned_on_when_off(self):
+        self.assertFalse(tune.check_tailscale_autoupdate()[0]["ok"])
+        self.assertEqual(tune.apply_tailscale_autoupdate(), "Tailscale auto-update: on (set)")
+        self.assertEqual(self.sets(), [["/usr/bin/tailscale", "set", "--auto-update"]])
+        self.assertTrue(tune.check_tailscale_autoupdate()[0]["ok"])
+        self.assertEqual(tune.apply_tailscale_autoupdate(), "Tailscale auto-update: on")   # nothing run again
+        self.assertEqual(len(self.sets()), 1)
+        self.assertFalse([c for c in self.cmds if "restart" in c or "systemctl" in c[0]])   # never restarts it
+
+    def test_refused_is_reported(self):
+        self.set_rc = 1
+        self.assertIn("refused it: auto-updates are not supported", tune.apply_tailscale_autoupdate())
+        self.assertFalse(tune.check_tailscale_autoupdate()[0]["ok"])
+
+    def test_off_switch(self):
+        self.setting["TUNE_TAILSCALE_AUTOUPDATE"] = "off"
+        self.assertIn("left alone", tune.apply_tailscale_autoupdate())
+        self.assertEqual(tune.check_tailscale_autoupdate(), [])
+        self.assertEqual(self.sets(), [])
+
+    def test_skipped_quietly_without_tailscale_or_sign_in(self):
+        self.prefs["LoggedOut"] = True
+        self.assertIn("skipped", tune.apply_tailscale_autoupdate())
+        self.assertEqual(tune.check_tailscale_autoupdate(), [])
+        tune.shutil_which = lambda name: None
+        self.assertIn("skipped", tune.apply_tailscale_autoupdate())
+        self.assertEqual(tune.check_tailscale_autoupdate(), [])
+        self.assertEqual(self.sets(), [])
+
 if __name__ == "__main__":
     unittest.main()
