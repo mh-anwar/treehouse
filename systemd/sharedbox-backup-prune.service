@@ -4,9 +4,9 @@ Description=sharedbox: forget and prune the backups this machine keeps for other
 [Service]
 Type=oneshot
 # Root only to read the repository passwords (/etc/sharedbox/backup-serve); restic itself runs as sbbackup
-# (setpriv), so the folder keeps one owner. The folder is made writable by the drop-in `box backup serve` writes.
+# (setpriv), so the folder keeps one owner; CAP_CHOWN gives back files a root restic run by hand left behind. The folder is made writable by the drop-in `box backup serve` writes.
 ExecStart=/usr/lib/sharedbox/sharedbox-backup serve prune
-CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_DAC_READ_SEARCH
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_DAC_READ_SEARCH CAP_CHOWN
 NoNewPrivileges=yes
 ProtectSystem=strict
 ReadWritePaths=-/var/cache/restic-serve /var/lib/sharedbox

@@ -504,17 +504,30 @@ the owner's machines:
    snapshot on KEEPER.
 - MACHINE can only add snapshots, never delete or change them, so a machine that is broken into can't wipe its
   own backups. Every 10 minutes KEEPER notes (root only) which snapshots have arrived, and daily it thins out old
-  ones (24 hourly, 7 daily, 4 weekly, 3 monthly, by when they arrived), counting only snapshots dated no more than
-  a day before KEEPER's previous look and no more than an hour after it first saw them, and never forgetting
+  ones (24 hourly, 7 daily, 4 weekly, 3 monthly, by when they arrived), counting only snapshots dated no earlier
+  than the snapshot before them and no more than an hour after KEEPER first saw them, and never forgetting
   anything that arrived in the last 14 days. Snapshots dated far from when they arrived (in the future, or
   backdated) are kept and never counted, and `box tune` on KEEPER says how many and their dates, for a person to
   look at; so it does for snapshots without the hourly tag, which are never thinned out. Snapshots already there
   when KEEPER first looks are taken at their word (unless dated in the future). If KEEPER's notes can't be read
   or trusted, nothing is noted or thinned out until a person has looked (`box tune` says so).
 - `box backup deny MACHINE` stops it sending more (its backups stay and are still thinned out). `box backup` on
-  KEEPER lists each machine it keeps backups for and its newest snapshot; `box tune` there warns when one stops
-  arriving, when pruning fails, or when KEEPER's Tailscale address changed (then: `box backup serve` there and
-  `box backup to KEEPER` again on each machine).
+  KEEPER lists each machine it keeps backups for, its newest snapshot, and the IDs of any dated wrongly; `box tune`
+  there warns when one stops arriving, when pruning fails, or when KEEPER's Tailscale address changed (then:
+  `box backup serve` there and `box backup to KEEPER` again on each machine).
+- Snapshots dated wrongly or without the hourly tag are never removed by themselves. Once a person has looked:
+  `box backup forget MACHINE ID...` on KEEPER (IDs as `box backup` shows them). If KEEPER's notes of when backups
+  arrived are lost or damaged, `box tune` says so; after looking, `box backup serve reset-records` starts them
+  again (a damaged file is set aside, not deleted).
+- Restoring from KEEPER (on KEEPER, as root; reading only, nothing in the backups changes), with MACHINE, FOLDER
+  (`box backup serve`'s folder) and a target folder on a drive with room:
+  `sudo sh -c 'jq -r .repo_password /etc/sharedbox/backup-serve/MACHINE.json | restic -r FOLDER/MACHINE --no-lock
+  --no-cache --password-command /usr/bin/cat restore latest --target /srv/restore-MACHINE --include /home/NAME/x'`
+  (`snapshots` instead of `restore ...` lists them; leave out `--include` for everything; files land under the
+  target with their full path). Copy what's needed to MACHINE with `rsync -a` over SSH.
+- Rebuilding a dead MACHINE: install treehouse on the new one under the same name, restore everything on KEEPER
+  as above, copy `/home` (and anything else wanted from `/etc`) across with `rsync -a`, then `box backup to KEEPER`
+  on it: it carries on in the same repository.
 - The repository password for a folder is in a root-only file on that machine; for another machine, both ends keep
   it in root-only files. Without it a backup can't be read.
 

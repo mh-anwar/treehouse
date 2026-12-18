@@ -488,8 +488,9 @@ def cmd_adopt(a, run=subprocess.run):
 # it FIRST SAW each snapshot ID (a check every 10 minutes, of its own, and at every prune):
 # - baseline: the first time a repository is seen with no records at all (serving set up on an existing one), its
 #   snapshots are recorded as baseline and the times they claim are trusted, unless later than when they were seen;
-# - after that, a snapshot is plausible only if the time it claims is no more than a day before the look that came
-#   before it arrived, and no more than an hour after it was first seen (an honest hourly backup always is);
+# - after that, snapshots are judged in the order they arrived: plausible only if the time one claims is no
+#   earlier than the newest earlier trusted one's (honest backups never overlap; for the first: when the machine
+#   was allowed), and no later than an hour after it was first seen (see judge);
 # - the usual rules (24 hourly, 7 daily, 4 weekly, 3 monthly) run over baseline and plausible snapshots, sorted into
 #   hours, days, weeks and months by when they were first seen (baseline: by the time they claim), and nothing
 #   first seen in the last KEEP_DAYS days is forgotten;
@@ -497,7 +498,8 @@ def cmd_adopt(a, run=subprocess.run):
 #   count and dates, for a person to look at.
 # A listing that fails, or a folder that isn't there (an unmounted drive), changes no record; a record goes only
 # when this machine forgot that snapshot itself. A records file that is there but can't be read or trusted stops
-# all recording and pruning (and is never overwritten) until a person looks; a missing one is a fresh start, logged.
+# all recording and pruning (and is never overwritten) until a person looks; so does a missing one once records were
+# kept (`box backup serve reset-records`); before that, a missing one is a fresh start, logged.
 
 SERVE_STATE = "/var/lib/sharedbox/backup-serve.json"   # what `box tune` reads: listen address, per machine (no secrets)
 SEEN_FILE = "/var/lib/sharedbox/backup-serve-seen.json"   # root 0600: {v, machines: {name: {checked, ids: {id: ...}}}}
@@ -586,6 +588,20 @@ def take_folder(d, uid, gid):
             f.write("Other machines' backups (treehouse: box backup serve).\n")
     os.chown(d, uid, gid)
     os.chmod(d, 0o700)
+
+
+def needs_owning(path, uid, gid):
+    """Whether anything in the tree isn't (uid, gid): a root restic run by hand leaves root's 0600 files, which
+    rest-server (as the server's account) can't read. Stops at the first one."""
+    for root, dirs, files in os.walk(path):
+        for n in [root] + [os.path.join(root, x) for x in dirs + files]:
+            try:
+                info = os.lstat(n)
+            except OSError:
+                continue
+            if (info.st_uid, info.st_gid) != (uid, gid):
+                return True
+    return False
 
 
 def own_tree(path, uid, gid):
@@ -772,12 +788,9 @@ def serve_apply(run=subprocess.run, ip=None):
                          "address")
     ms = machines()
     for rec in ms.values():
-        # written by root before, or copied in with cp -r: every file must be the server's, or it can't write
-        try:
-            info = os.stat(rec["repo"])
-        except OSError:
-            continue
-        if (info.st_uid, info.st_gid) != (uid, gid):
+        # written by root before, copied in with cp -r, or restic run by hand as root: every file must be the
+        # server's, or it can't read or write
+        if os.path.isdir(rec["repo"]) and needs_owning(rec["repo"], uid, gid):
             own_tree(rec["repo"], uid, gid)
     listen = f"{ip}:{serve_port()}"
     with serve_lock():
@@ -918,6 +931,9 @@ def load_seen():
     try:
         fd = os.open(SEEN_FILE, os.O_RDONLY | os.O_NOFOLLOW)
     except FileNotFoundError:
+        if serve_state().get("records_kept"):
+            return None, (f"{SEEN_FILE} is missing, though records were kept before (look into it; then "
+                          "box backup serve reset-records starts them again)"), False
         return new_seen(), "", True
     except OSError as e:
         return None, f"{SEEN_FILE} can't be read ({e.strerror})", False
@@ -934,8 +950,28 @@ def load_seen():
     return data, "", False
 
 
-def save_seen(seen):
+def save_seen(seen, st=None):
     sb.write_json(SEEN_FILE, seen, mode=0o600)
+    if st is not None:
+        st["records_kept"] = True   # from now on a missing file is a problem, not a fresh start
+
+
+def reset_records(by=None):
+    """`box backup serve reset-records` (owner, after looking): the records file, if any, is set aside (never
+    deleted) and the next check starts again, taking what is there as the baseline."""
+    with serve_lock():
+        st = serve_state()
+        aside = ""
+        if os.path.lexists(SEEN_FILE):
+            aside = f"{SEEN_FILE}.set-aside-{int(time.time())}"
+            os.rename(SEEN_FILE, aside)
+        st["records_kept"] = False
+        st["records_problem"] = ""
+        save_serve_state(st)
+    sb.log_event("backup_records_reset", by, set_aside=aside)
+    return {"ok": True, "message": "The records of when backups arrived start again at the next check (every "
+                                   "snapshot there now is taken at its word)."
+                                   + (f" The old file is kept as {aside}." if aside else "")}
 
 
 def records_problem(st, problem):
@@ -1004,8 +1040,9 @@ def _refresh(st, seen, now, fresh=False):
         ids = snapshot_ids(rec["repo"]) if mounted else None
         if record_seen(seen, name, ids, now):
             mine = seen["machines"][name]["ids"]
-            m.update(newest=max((v["seen"] for i, v in mine.items() if i in ids), default=None), snapshots=len(ids),
-                     unreadable="")
+            odd = set((m.get("prune") or {}).get("odd_ids") or ())
+            m.update(newest=max((v["seen"] for i, v in mine.items() if i in ids and i not in odd), default=None),
+                     snapshots=len(ids), unreadable="")
         else:
             m["unreadable"] = "the backup folder isn't there or can't be read (is the drive mounted?)"
     for gone in set(ms) - set(current):
@@ -1027,30 +1064,43 @@ def serve_refresh(now=None):
         records_problem(st, problem)
         if seen is not None:
             _refresh(st, seen, now, fresh)
-            save_seen(seen)
+            save_seen(seen, st)
         save_serve_state(st)
     return st
 
 
-def judge(snaps, mine):
+def judge(snaps, mine, since=None):
     """(trusted snapshots, implausible ones). Each trusted one gets `slot`, the time it's sorted into hours, days,
-    weeks and months by. Baseline: the claimed time is trusted (and is the slot), unless it's later than when it
-    was first seen (+ CLOCK_SKEW). Others: plausible when the claimed time is within [the look before it arrived -
-    BACKDATE_OK, first seen + CLOCK_SKEW]; their slot is when they were first seen, so a backdated one can't take
-    the place of a real snapshot in a period that had already ended."""
-    trusted, odd = [], []
+    weeks and months by: when it was first seen, so a backdated one can't take the place of a real snapshot in a
+    period that had already ended (baseline: the time it claims). Snapshots are judged in the order they arrived:
+    - baseline: trusted, unless it claims a time later than when it was first seen (+ CLOCK_SKEW);
+    - others: plausible when the claimed time is no later than first seen + CLOCK_SKEW and no earlier than the
+      newest earlier trusted snapshot's claimed time (honest backups never overlap; a long first backup is fine),
+      or, for the first one, than `since` (when the machine was allowed). Without either: the look before it
+      arrived - BACKDATE_OK.
+    CLOCK_SKEW of slack both ways, for clocks that drift."""
+    rows = []
     for s in snaps:
-        claimed = parse_time(s.get("time"))
         r = mine.get(s.get("id"))
-        if r is None:          # arrived since the records were brought up to date: judged next time
-            continue
+        if r is not None:      # else: arrived since the records were brought up to date, judged next time
+            rows.append((r, s, parse_time(s.get("time"))))
+    rows.sort(key=lambda x: (x[0]["seen"], x[2] if x[2] is not None else float("inf")))
+    trusted, odd, last = [], [], None
+    for r, s, claimed in rows:
         seen = r["seen"]
-        if claimed is None:
-            odd.append(dict(s, claimed=None, seen=seen))
-        elif r.get("base") and claimed <= seen + CLOCK_SKEW:
+        if claimed is None or claimed > seen + CLOCK_SKEW:
+            odd.append(dict(s, claimed=claimed, seen=seen))
+            continue
+        if r.get("base"):
             trusted.append(dict(s, claimed=claimed, seen=seen, slot=claimed))
-        elif not r.get("base") and (r.get("prev") or seen) - BACKDATE_OK <= claimed <= seen + CLOCK_SKEW:
+            last = claimed if last is None else max(last, claimed)
+            continue
+        lower = last if last is not None else since if since is not None and since <= seen else None
+        if lower is None:
+            lower = (r.get("prev") or seen) - BACKDATE_OK
+        if claimed >= lower - CLOCK_SKEW:
             trusted.append(dict(s, claimed=claimed, seen=seen, slot=seen))
+            last = claimed if last is None else max(last, claimed)
         else:
             odd.append(dict(s, claimed=claimed, seen=seen))
     return trusted, odd
@@ -1078,7 +1128,12 @@ def plan_forget(trusted, now, days):
                     break
                 seen_.append(k)
                 keep.add(s["id"])
-        forget += [s["id"] for s in group if s["id"] not in keep and now - s["seen"] > days * 86400]
+            if len(seen_) < n:       # like restic: a rule that runs out of periods keeps the oldest snapshot
+                keep.add(group[-1]["id"])
+        # snapshots that arrived in the same check as a kept one can't be told apart by arrival: all are kept
+        kept_slots = {s["slot"] for s in group if s["id"] in keep and s["slot"] == s["seen"]}
+        forget += [s["id"] for s in group if s["id"] not in keep and s["slot"] not in kept_slots
+                   and now - s["seen"] > days * 86400]
     return forget
 
 
@@ -1113,14 +1168,16 @@ def prune_one(name, rec, mine, run, now):
     if err or snaps is None:
         res["error"] = err or "couldn't list the snapshots"
         return res, False
-    trusted, odd = judge(snaps, mine)
+    trusted, odd = judge(snaps, mine, rec.get("ts"))
     res["untagged"] = sum("hourly" not in (x.get("tags") or []) for x in snaps)
     if odd:
         times = [x["claimed"] for x in odd if x.get("claimed")]
-        res.update(odd=len(odd), odd_from=int(min(times)) if times else None, odd_to=int(max(times)) if times else None)
+        res.update(odd=len(odd), odd_from=int(min(times)) if times else None, odd_to=int(max(times)) if times else None,
+                   odd_ids=sorted(x["id"] for x in odd)[:1000])
         res["warning"] = (f"{len(odd)} snapshot(s) dated far from when they arrived"
                           + (f" ({fmt(min(times))} to {fmt(max(times))})" if times else "")
-                          + f": kept and never counted. {name} may be broken into, or its clock is wrong; have a look")
+                          + f": kept and never counted. {name} may be broken into, or its clock is wrong; have a look "
+                            f"(box backup forget {name} ID... removes the ones that aren't wanted)")
     forget = plan_forget(trusted, now, keep_days())
     for i in range(0, len(forget), 200):
         chunk = forget[i:i + 200]
@@ -1138,7 +1195,47 @@ def prune_one(name, rec, mine, run, now):
             res["error"] = err
             return res, False
         res["forgot"] = len(forget)
+        give_back(rec, run)
     return res, bool(forget)
+
+
+def give_back(rec, run=subprocess.run):
+    """After restic ran on a repository: anything in it that isn't the server's account's (a root run by hand)
+    is given back, or rest-server can't read it."""
+    uid, gid = serve_ids(run)
+    if needs_owning(rec["repo"], uid, gid):
+        own_tree(rec["repo"], uid, gid)
+
+
+def serve_forget(name, ids, run=subprocess.run, by=None):
+    """`box backup forget MACHINE ID...` (owner, on the keeping machine): forget those snapshots of MACHINE and
+    prune, as the server's account with the password on stdin, then give the files back to it. For snapshots
+    `box tune` reports as dated wrongly or without the hourly tag, after a person has looked."""
+    rec = machines().get(name)
+    if not rec:
+        raise ValueError(f"{name} doesn't send backups here")
+    ids = [str(i).strip().lower() for i in ids or []]
+    if not ids or len(ids) > 1000 or any(not re.fullmatch(r"[0-9a-f]{8,64}", i) for i in ids):
+        raise ValueError("give snapshot IDs (8 to 64 hex characters each, as restic snapshots shows them)")
+    try:
+        _r, err = serve_restic(rec, ["forget", *RETRY_LOCK, *ids], run, timeout=7200)
+        if not err:
+            _r, err = serve_restic(rec, ["prune", *RETRY_LOCK, "--quiet"], run, timeout=6 * 3600)
+    finally:
+        give_back(rec, run)
+    if err:
+        raise ValueError(err)
+    with serve_lock():   # forgotten here: their records go (IDs may be short, as restic shows them)
+        seen, _problem, _fresh = load_seen()
+        if seen is not None:
+            mine = seen["machines"].get(name, {}).get("ids", {})
+            for sid in [x for x in mine if x.startswith(tuple(ids))]:
+                if not os.path.exists(os.path.join(rec["repo"], "snapshots", sid)):
+                    mine.pop(sid)
+            save_seen(seen)
+    sb.log_event("backup_serve_forget", by, machine=name, count=len(ids))
+    return {"ok": True, "message": f"Forgot {len(ids)} snapshot(s) of {name}; the space is freed. box tune clears "
+                                   "its warning after the next daily prune."}
 
 
 def serve_prune(run=subprocess.run, now=None):
@@ -1155,7 +1252,7 @@ def serve_prune(run=subprocess.run, now=None):
         records_problem(st, problem)
         if seen is not None:
             _refresh(st, seen, now, fresh)
-            save_seen(seen)
+            save_seen(seen, st)
         save_serve_state(st)
     if seen is None:
         print(f"backup: nothing is pruned: {problem}", file=sys.stderr)
@@ -1312,6 +1409,10 @@ def admin(req, by=None, run=subprocess.run):
             return serve_off(run)
         if op == "allow":
             return serve_allow(name, run)
+        if op == "forget":
+            return serve_forget(name, req.get("ids") or [], run, by)
+        if op == "reset-records":
+            return reset_records(by)
         if op == "deny":
             return serve_deny(name, run)
         if op == "key":

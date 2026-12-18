@@ -760,8 +760,8 @@ class Serve(Base):
         self.tearDown()
         self.setUp()
         rc, gone, p = run(True)
-        self.assertEqual((rc, p["odd"]), (0, 0))                   # within the window: it counts...
-        self.assertEqual(gone - {"f" * 64}, ref)                   # ...but no real snapshot is lost for it
+        self.assertEqual((rc, p["odd"]), (0, 1))                   # older than the backup before it: set aside
+        self.assertEqual(gone, ref)                                # no real snapshot is lost for it
 
     def test_a_long_gap_between_looks_doesnt_make_honest_backups_odd(self):
         """The check didn't run for 30 hours (the machine was down): the backups made meanwhile are judged against
@@ -822,18 +822,114 @@ class Serve(Base):
         st = bk.serve_refresh(now + 600)
         self.assertEqual(st["machines"]["oakbox"]["unreadable"], "")
 
-    def test_judge_window_is_a_day_before_the_look_before_to_an_hour_after_first_seen(self):
-        seen = 1_900_000_000
-        mine = {c: {"seen": seen, "prev": seen - 600, "base": False} for c in "abcd"}
-        mine["f"] = {"seen": seen, "prev": seen - 30 * 3600, "base": False}   # no look for 30 h before it
+    def test_files_left_by_a_root_restic_are_given_back(self):
+        """restic forget/prune run by hand as root leaves root's 0600 files in a repository; rest-server can't read
+        them. Apply and every keeper prune give back anything that isn't the server's account's."""
+        bk.serve_apply(self.run)
+        bk.serve_allow("oakbox", run=self.run)
+        repo = os.path.join(self.dir, "oakbox")
+        os.makedirs(os.path.join(repo, "index"), exist_ok=True)
+        deep = os.path.join(repo, "index", "abc")
+        open(deep, "w").close()
+        me = (os.getuid(), os.getgid())
+        self.assertFalse(bk.needs_owning(repo, *me))
+        other = next((g for g in os.getgroups() if g != os.getgid()), None)
+        if other is None:
+            self.skipTest("no second group to give one file")
+        os.chown(deep, -1, other)                               # one file deep inside isn't the server's
+        self.assertTrue(bk.needs_owning(repo, *me))
+        bk.serve_apply(self.run)
+        self.assertEqual(self.owned, [repo])
+        self.owned.clear()
+        now = time.time()
+        self.arrive(self.history(now))
+        self.prune_at(now)                                      # after a prune that removed something: again
+        self.assertEqual(self.owned, [repo])
+
+    def test_box_backup_forget_removes_snapshots_a_person_chose(self):
+        self.prune_setup()
+        now = time.time()
+        fakes = [(f"f{i:063x}", now + (i + 1) * 86400, ("hourly",)) for i in range(3)]
+        self.arrive(self.history(now, days=2) + [(now, fakes)])
+        self.prune_at(now)
+        self.run.calls.clear()
+        self.run.inputs.clear()
+        res = bk.admin({"op": "forget", "name": "oakbox", "ids": ["f" + "0" * 7, "f" + "0" * 62 + "1"]}, "ada",
+                       self.run)
+        self.assertTrue(res["ok"], res)
+        restic = [(c, i) for c, i in zip(self.run.calls, self.run.inputs) if c[0] != "systemctl"]
+        self.assertEqual([c[1] for c, _i in restic], ["forget", "prune"])
+        self.assertEqual(restic[0][0][2:], ["--retry-lock", "30m", "f0000000", "f" + "0" * 62 + "1"])
+        pw = json.loads(rd(os.path.join(bk.SERVE_ETC, "oakbox.json")))["repo_password"]
+        self.assertEqual({i for _c, i in restic}, {pw})              # password on stdin, as the server's account
+        self.assertEqual(self.events.count("backup_serve_forget"), 1)
+        for bad in ([], ["zz"], ["f0"], ["; rm -rf /"]):
+            self.assertFalse(bk.admin({"op": "forget", "name": "oakbox", "ids": bad}, "ada", self.run)["ok"], bad)
+        self.assertFalse(bk.admin({"op": "forget", "name": "elmbox", "ids": ["f0000000"]}, "ada", self.run)["ok"])
+
+    def test_newest_snapshot_ignores_ones_dated_wrongly(self):
+        self.prune_setup()
+        now = time.time()
+        self.arrive(self.history(now, days=2) + [(now + 600, [("f" * 64, now + 9 * 86400, ("hourly",))])])
+        self.prune_at(now + 600)
+        st = bk.serve_refresh(now + 1200)
+        self.assertEqual(st["machines"]["oakbox"]["newest"], int(now))
+
+    def test_missing_records_after_they_were_kept_wait_for_a_person(self):
+        """A records file that disappears after records were kept isn't a fresh start (that would take every
+        snapshot there, backdated fakes included, at its word) until the owner resets it."""
+        self.prune_setup()
+        now = time.time()
+        self.arrive(self.history(now, days=20))
+        os.unlink(bk.SEEN_FILE)
+        fakes = [(f"b{i:063x}", now - (15 + i) * 86400, ("hourly",)) for i in range(5)]
+        self.arrive([(now + 600, fakes)])
+        self.assertFalse(os.path.exists(bk.SEEN_FILE))
+        self.assertIn("is missing", json.loads(rd(bk.SERVE_STATE))["records_problem"])
+        rc, gone, _p = self.prune_at(now + 20 * 86400)
+        self.assertEqual((rc, gone), (1, set()))
+        self.assertEqual(self.events.count("backup_records_started"), 0)
+        res = bk.admin({"op": "reset-records"}, "ada", self.run)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(self.events.count("backup_records_reset"), 1)
+        st = bk.serve_refresh(now + 1200)
+        self.assertEqual(st["records_problem"], "")
+        self.assertTrue(all(r["base"] for r in ids().values()))
+        # a bad file is set aside, never deleted
+        with open(bk.SEEN_FILE, "w") as f:
+            f.write("{")
+        os.chmod(bk.SEEN_FILE, 0o600)
+        res = bk.admin({"op": "reset-records"}, "ada", self.run)
+        self.assertIn("set-aside", res["message"])
+        aside = [f for f in os.listdir(os.path.dirname(bk.SEEN_FILE)) if ".set-aside-" in f]
+        self.assertEqual(len(aside), 1)
+
+    def test_judge_trusts_snapshots_in_arrival_order_never_older_than_the_one_before(self):
+        T = 1_900_000_000
         iso = lambda t: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))  # noqa: E731
-        snaps = [{"id": "a", "time": iso(seen - 600 - 86400)}, {"id": "b", "time": iso(seen + 3600)},
-                 {"id": "c", "time": iso(seen - 600 - 86400 - 60)}, {"id": "d", "time": iso(seen + 3600 + 60)},
-                 {"id": "e", "time": iso(seen)},          # e: not noted yet, judged next time
-                 {"id": "f", "time": iso(seen - 50 * 3600)}]
-        trusted, odd = bk.judge(snaps, mine)
-        self.assertEqual(([s["id"] for s in trusted], [s["id"] for s in odd]), (["a", "b", "f"], ["c", "d"]))
-        self.assertEqual({s["slot"] for s in trusted}, {seen})   # sorted into periods by when they arrived
+
+        def go(rows, since=None):
+            """rows: (id, claimed, seen, prev). -> (trusted ids, odd ids)"""
+            mine = {i: {"seen": seen, "prev": prev, "base": False} for i, _c, seen, prev in rows}
+            trusted, odd = bk.judge([{"id": i, "time": iso(c)} for i, c, _s, _p in rows], mine, since)
+            return [x["id"] for x in trusted], [x["id"] for x in odd]
+        # a first backup that ran 30 hours, then hourly ones: all count (allowed at T)
+        self.assertEqual(go([("a", T + 600, T + 31 * 3600, T), ("b", T + 31 * 3600, T + 32 * 3600, T)], since=T),
+                         (["a", "b"], []))
+        # dated before the machine was allowed (beyond the clock slack): set aside
+        self.assertEqual(go([("a", T - 2 * 3600, T + 600, T)], since=T), ([], ["a"]))
+        # older than the newest trusted one before it: set aside, even within a day; then honest ones go on
+        rows = [("a", T, T + 600, T), ("b", T - 2 * 3600, T + 1200, T + 600), ("c", T + 3600, T + 4200, T + 1200)]
+        self.assertEqual(go(rows, since=T - 60), (["a", "c"], ["b"]))
+        # dated later than an hour after it arrived: set aside; exactly an hour: counts
+        self.assertEqual(go([("a", T + 3600, T, None), ("b", T + 7200 + 60, T + 3600, T)], since=T - 60),
+                         (["a"], ["b"]))
+        # no allow time (an old record) and nothing before: a day before the look before it
+        self.assertEqual(go([("a", T - 600 - 86400, T, T - 600)]), (["a"], []))
+        self.assertEqual(go([("a", T - 600 - 86400 - 3600 - 60, T, T - 600)]), ([], ["a"]))
+        mine = {"a": {"seen": T, "prev": None, "base": False}}
+        trusted, _odd = bk.judge([{"id": "a", "time": iso(T - 60)}, {"id": "z", "time": iso(T)}], mine, T - 600)
+        self.assertEqual([(x["id"], x["slot"]) for x in trusted], [("a", T)])   # z: not noted yet; slot: arrival
 
     def test_every_keeper_restic_call_gets_the_password_on_stdin(self):
         now = time.time()
@@ -868,6 +964,17 @@ class Serve(Base):
         st = json.loads(rd(bk.SERVE_STATE))["machines"]["oakbox"]
         self.assertEqual((p["ok"], p["forgot"]), (True, len(forgotten)))
         self.assertEqual(st["newest"], int(now))
+
+    def test_plan_keeps_the_oldest_until_a_rule_has_all_its_periods_and_ties_by_arrival(self):
+        """Like restic: while a machine has fewer than 3 months, the monthly rule keeps its oldest snapshot. And
+        snapshots that arrived in the same check as a kept one are kept with it."""
+        now = time.mktime((2030, 6, 30, 12, 0, 0, 0, 0, -1))
+        trusted = [{"id": f"{h:064x}", "claimed": now - h * 3600, "seen": now - h * 3600, "slot": now - h * 3600,
+                    "hostname": "oakbox", "tags": ["hourly"]} for h in range(24 * 40)]
+        oldest = trusted[-1]["id"]
+        self.assertNotIn(oldest, bk.plan_forget(trusted, now, 0))
+        twin = dict(trusted[0], id="e" * 64, claimed=trusted[0]["claimed"] - 60)   # same check as the newest
+        self.assertNotIn("e" * 64, bk.plan_forget(trusted + [twin], now + 60, 0))
 
     def test_plan_keeps_the_policy_by_claimed_time(self):
         now = time.mktime((2030, 6, 30, 12, 0, 0, 0, 0, -1))
@@ -1158,6 +1265,18 @@ class BoxKey(unittest.TestCase):
         self.assertIn('wipe=op == "key"', body)                   # the reply holding the key is emptied once read
         ar = src[src.index("def admin_request("):src.index("# ---------- issues")]
         self.assertIn('open(reply, "w").close()', ar)
+
+    def test_status_shows_odd_and_untagged_counts_and_the_odd_ids(self):
+        src = rd(os.path.join(LIB, "box"))
+        body = src[src.index("def backup_status_text("):src.index("def cmd_reboot(")]
+        ns = {"fmt_ts": lambda t: "then"}
+        exec(body, ns)
+        text = ns["backup_status_text"]({"on": False, "serving": {"dir": "/m", "machines": [
+            {"name": "oakbox", "allowed": True, "last": 1, "prune": {"odd": 2, "untagged": 1,
+                                                                    "odd_ids": ["a" * 64, "b" * 64]}}]}})
+        self.assertIn("2 dated wrongly, 1 without the hourly tag", text)
+        self.assertIn("aaaaaaaa bbbbbbbb", text)
+        self.assertIn("box backup forget", rd(os.path.join(LIB, "sharedbox-tune")))
 
     def test_source_says_how_to_recover_from_a_keeper_address_change(self):
         self.assertIn("if its address changed: box backup to", rd(os.path.join(LIB, "sharedbox-backup")))

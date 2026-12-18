@@ -2401,7 +2401,8 @@ def check_backup_serve(now=None, active=None, ip=None):
     if st.get("records_problem"):
         out.append(finding("backup arrival records", False, st["records_problem"], "readable, root's, 0600",
                            "nothing is noted or thinned out until a person has looked at the file (never deleted "
-                           "by treehouse: it's the only record of when each backup arrived)", "treehouse"))
+                           "by treehouse: it's the only record of when each backup arrived); then: box backup serve "
+                           "reset-records", "treehouse"))
     checked = st.get("checked")
     if st.get("machines") and (not checked or now - checked > 3600):
         out.append(finding("backup arrival check", False,
@@ -2424,13 +2425,14 @@ def check_backup_serve(now=None, active=None, ip=None):
             out.append(finding(f"backups of {name}", False, p.get("warning") or f"{p['odd']} odd snapshot(s)",
                                "every snapshot dated close to when it arrived",
                                "those snapshots are kept and never counted; it may be broken into, or its clock is "
-                               "wrong", "treehouse"))
+                               f"wrong. Once looked at: box backup forget {name} ID... (box backup lists them)",
+                               "treehouse"))
         if p.get("untagged"):
             out.append(finding(f"untagged backups of {name}", False,
                                f"{p['untagged']} snapshot(s) without the hourly tag",
                                "every snapshot made by the hourly backup",
-                               "those are never thinned out, so they only grow (and share the quota); remove them "
-                               "by hand if they aren't wanted", "treehouse"))
+                               "those are never thinned out, so they only grow (and share the quota); if they aren't "
+                               f"wanted: box backup forget {name} ID...", "treehouse"))
         if p.get("error"):
             out.append(finding(f"pruning of {name}", False, f"prune failing: {p['error']}",
                                "old snapshots forgotten daily", "its backups only grow until the drive is full",

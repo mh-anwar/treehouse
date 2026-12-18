@@ -399,14 +399,20 @@ def cmd_backup(a):
         req = {"action": "backup", "op": "status"}
     elif op == "serve" and arg == "off":
         req = {"action": "backup", "op": "serve-off"}
+    elif op == "serve" and arg == "reset-records":
+        req = {"action": "backup", "op": "reset-records"}
     elif op == "serve":
         if arg:
-            sys.exit("usage: box backup serve [--dir FOLDER] [--port N]  |  box backup serve off")
+            sys.exit("usage: box backup serve [--dir FOLDER] [--port N]  |  box backup serve off|reset-records")
         req = {"action": "backup", "op": "serve", "dir": a.dir or "", "port": a.port or 0}
     elif op in ("allow", "deny"):
         if not arg:
             sys.exit(f"usage: box backup {op} MACHINE")
         req = {"action": "backup", "op": op, "name": arg}
+    elif op == "forget":
+        if not arg or not a.ids:
+            sys.exit("usage: box backup forget MACHINE SNAPSHOT-ID... (on the machine that keeps its backups)")
+        req = {"action": "backup", "op": "forget", "name": arg, "ids": a.ids}
     elif op == "key":
         # Only for `box backup to` on the other machine, over SSH: the key is a secret, so it never goes to a
         # terminal or (without the flag `box backup to` passes) to an agent's output.
@@ -422,8 +428,8 @@ def cmd_backup(a):
         key = fetch_backup_key(arg)
         req = {"action": "backup", "op": "to", "name": arg, "key": key}
     else:
-        sys.exit("usage: box backup [status|serve [off]|allow MACHINE|deny MACHINE|to MACHINE]")
-    res = admin_request(req, 600 if op in ("serve", "to", "allow") else 180, wipe=op == "key")
+        sys.exit("usage: box backup [status|serve [off]|allow MACHINE|deny MACHINE|forget MACHINE ID...|to MACHINE]")
+    res = admin_request(req, 600 if op in ("serve", "to", "allow", "forget") else 180, wipe=op == "key")
     if not res.get("ok"):
         sys.exit(res.get("error", "that didn't work"))
     if op == "key":
@@ -488,8 +494,16 @@ def backup_status_text(d):
             state = "" if m.get("allowed") else " (not allowed any more; kept)"
             p = m.get("prune") or {}
             note = p.get("error") or p.get("warning") or m.get("unreadable")
+            counts = ", ".join(x for x in (f"{p['odd']} dated wrongly" if p.get("odd") else "",
+                                           f"{p['untagged']} without the hourly tag" if p.get("untagged") else "")
+                               if x)
             out.append(f"  {m.get('name')}: newest snapshot {when(m.get('last'))}{state}"
+                       + (f" ({counts}; kept, never thinned out)" if counts else "")
                        + (f". {note[:1].upper()}{note[1:]}" if note else ""))
+            if p.get("odd_ids"):
+                ids = [i[:8] for i in p["odd_ids"]]
+                out.append(f"    dated wrongly: {' '.join(ids[:20])}" + (f" (+{len(ids) - 20} more)" if len(ids) > 20
+                                                                          else ""))
     return "\n".join(out)
 
 
@@ -7395,8 +7409,9 @@ def build_parser():
     x.set_defaults(fn=cmd_hackathon)
     x = s.add_parser("backup", help="where this machine's hourly backup goes; (owner) serve, allow MACHINE, "
                      "to MACHINE: backups to another machine (box help backup)")
-    x.add_argument("op", nargs="?", choices=["status", "serve", "allow", "deny", "key", "to"])
-    x.add_argument("arg", nargs="?", help="a machine's name (or `off` after serve)")
+    x.add_argument("op", nargs="?", choices=["status", "serve", "allow", "deny", "forget", "key", "to"])
+    x.add_argument("arg", nargs="?", help="a machine's name (or `off`/`reset-records` after serve)")
+    x.add_argument("ids", nargs="*", help="forget: the snapshot IDs")
     x.add_argument("--dir", help="serve: the folder, on this machine's second drive, for other machines' backups")
     x.add_argument("--port", type=int, help="serve: the port (default 8484)")
     x.add_argument("--raw", action="store_true", help=argparse.SUPPRESS)  # `key`: only `box backup to` over SSH
