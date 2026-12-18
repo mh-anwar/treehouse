@@ -493,8 +493,8 @@ end). The rest is owner only. The backup goes either to a folder on this machine
 the owner's machines:
 1. On the machine that keeps them (KEEPER; a second drive there is best): `box backup serve --dir FOLDER` (a new
    or empty folder on that drive, apart from KEEPER's own backups). It runs restic's backup server on KEEPER's
-   Tailscale address only, using at most half of that drive (or 90% of what is free, if less) for all the machines
-   it keeps together. `box backup serve off` stops it, keeping everything.
+   Tailscale address only, using at most 90% of half that drive (or of what is free, if less) for all the
+   machines it keeps together. The folder can't be changed while it keeps machines' backups. `box backup serve off` stops it, keeping everything.
 2. Still on KEEPER: `box backup allow MACHINE`, for each machine whose backups it takes. Each gets a repository
    of its own; the first backup sends everything.
 3. On MACHINE: `box backup to KEEPER`. It fetches MACHINE's key from KEEPER over SSH by itself (the key is a
@@ -502,12 +502,12 @@ the owner's machines:
    hourly backup there. Backups made before stay where they were. `box backup` on MACHINE then shows the newest
    snapshot on KEEPER.
 - MACHINE can only add snapshots, never delete or change them, so a machine that is broken into can't wipe its
-  own backups. KEEPER thins out old ones daily by when each snapshot arrived, never by the date MACHINE wrote into
-  it, and keeps everything from the last 14 days. Snapshots dated later than they arrived are kept and never
-  counted, and `box tune` on KEEPER says so, for a person to look at.
-- Moving or copying KEEPER's folder: only with `rsync -a` (it keeps file times, which say when each snapshot
-  arrived). After a copy that lost them, KEEPER thins out nothing for those machines and `box tune` says so; once
-  a person has checked, `box backup accept MACHINE` on KEEPER lets those snapshots count from when they were made.
+  own backups. KEEPER notes (root only) when it first saw each snapshot, and thins out old ones daily (24 hourly,
+  7 daily, 4 weekly, 3 monthly), counting only snapshots whose date is within a day before, or an hour after, when
+  KEEPER first saw them, and never forgetting anything that arrived in the last 14 days. Snapshots dated far from
+  when they arrived (in the future, or backdated) are kept and never counted, and `box tune` on KEEPER says how
+  many and their dates, for a person to look at. Snapshots already there when KEEPER first looks (or after its
+  notes are lost) are taken at their word.
 - `box backup deny MACHINE` stops it sending more (its backups stay and are still thinned out). `box backup` on
   KEEPER lists each machine it keeps backups for and its newest snapshot; `box tune` there warns when one stops
   arriving, when pruning fails, or when KEEPER's Tailscale address changed (then: `box backup serve` there and

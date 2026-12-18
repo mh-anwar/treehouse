@@ -2405,17 +2405,15 @@ def check_backup_serve(now=None, active=None, ip=None):
         newest = m.get("newest")
         fresh = bool(newest) and now - newest < BACKUP_SERVE_STALE_HOURS * 3600
         when = time.strftime("%Y-%m-%d %H:%M", time.localtime(newest)) if newest else "never"
-        if p.get("unclear") or m.get("times_problem"):
-            out.append(finding(f"backup times of {name}", False, p.get("error") or m.get("times_problem"),
-                               "each snapshot's arrival time known",
-                               f"nothing of it is thinned out until a person has looked: box backup accept {name}",
-                               "treehouse"))
-        if p.get("future"):
-            out.append(finding(f"backups of {name}", False, p.get("warning") or "snapshots dated in the future",
-                               "no snapshot dated later than it arrived",
+        if m.get("unreadable"):
+            out.append(finding(f"backup folder of {name}", False, m["unreadable"], "readable",
+                               "nothing is noted or thinned out while it can't be read", "treehouse"))
+        if p.get("odd"):
+            out.append(finding(f"backups of {name}", False, p.get("warning") or f"{p['odd']} odd snapshot(s)",
+                               "every snapshot dated close to when it arrived",
                                "those snapshots are kept and never counted; it may be broken into, or its clock is "
                                "wrong", "treehouse"))
-        if p.get("error") and not p.get("unclear"):
+        if p.get("error"):
             out.append(finding(f"pruning of {name}", False, f"prune failing: {p['error']}",
                                "old snapshots forgotten daily", "its backups only grow until the drive is full",
                                "treehouse"))

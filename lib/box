@@ -403,7 +403,7 @@ def cmd_backup(a):
         if arg:
             sys.exit("usage: box backup serve [--dir FOLDER] [--port N]  |  box backup serve off")
         req = {"action": "backup", "op": "serve", "dir": a.dir or "", "port": a.port or 0}
-    elif op in ("allow", "deny", "accept"):
+    elif op in ("allow", "deny"):
         if not arg:
             sys.exit(f"usage: box backup {op} MACHINE")
         req = {"action": "backup", "op": op, "name": arg}
@@ -422,7 +422,7 @@ def cmd_backup(a):
         key = fetch_backup_key(arg)
         req = {"action": "backup", "op": "to", "name": arg, "key": key}
     else:
-        sys.exit("usage: box backup [status|serve [off]|allow MACHINE|deny MACHINE|accept MACHINE|to MACHINE]")
+        sys.exit("usage: box backup [status|serve [off]|allow MACHINE|deny MACHINE|to MACHINE]")
     res = admin_request(req, 600 if op in ("serve", "to", "allow") else 180, wipe=op == "key")
     if not res.get("ok"):
         sys.exit(res.get("error", "that didn't work"))
@@ -485,7 +485,7 @@ def backup_status_text(d):
         for m in sv.get("machines") or []:
             state = "" if m.get("allowed") else " (not allowed any more; kept)"
             p = m.get("prune") or {}
-            note = p.get("error") or p.get("warning") or m.get("times_problem")
+            note = p.get("error") or p.get("warning") or m.get("unreadable")
             out.append(f"  {m.get('name')}: newest snapshot {when(m.get('last'))}{state}"
                        + (f". {note[:1].upper()}{note[1:]}" if note else ""))
     return "\n".join(out)
@@ -7393,7 +7393,7 @@ def build_parser():
     x.set_defaults(fn=cmd_hackathon)
     x = s.add_parser("backup", help="where this machine's hourly backup goes; (owner) serve, allow MACHINE, "
                      "to MACHINE: backups to another machine (box help backup)")
-    x.add_argument("op", nargs="?", choices=["status", "serve", "allow", "deny", "accept", "key", "to"])
+    x.add_argument("op", nargs="?", choices=["status", "serve", "allow", "deny", "key", "to"])
     x.add_argument("arg", nargs="?", help="a machine's name (or `off` after serve)")
     x.add_argument("--dir", help="serve: the folder, on this machine's second drive, for other machines' backups")
     x.add_argument("--port", type=int, help="serve: the port (default 8484)")

@@ -2,8 +2,9 @@
 repository and its password once, never overwrites a password or another folder, keeps partial snapshots, prunes
 once a day, takes over a hand-made restic setup), to another machine (rest: with root-only credentials, never
 pruned from the source; sftp:), keeping other machines' backups (`box backup serve`: append-only rest-server on the
-Tailscale address, a repository and sign-in per machine, --reuse, daily prune there), and the `box tune` check.
-A fake restic, systemctl and rest-server; no root, no disks, no network.
+Tailscale address, a repository and sign-in per machine, daily prune there judged by when each snapshot was first
+seen), and the `box tune` check. A fake restic, systemctl and rest-server (one test runs the real restic when it is
+installed); no root, no disks, no network.
     python3 -m unittest tests.test_backup -v"""
 
 import base64
@@ -190,6 +191,7 @@ class Fake:
     def __init__(self):
         self.calls, self.envs, self.users, self.inputs, self.rc, self.err, self.out = [], [], [], [], {}, {}, {}
         self.raw = []
+        self.snapshots = []   # what `restic snapshots` lists (a forget takes them out, and their files)
         self.active = False
 
     def __call__(self, cmd, env=None, input=None, **kw):
@@ -199,7 +201,7 @@ class Fake:
             cmd = cmd[cmd.index("--") + 1:]
         self.raw.append(list(cmd))
         self.inputs.append(input)
-        if cmd[1:3] == ["--password-file", "/dev/stdin"]:   # the keeper's restic: password on stdin
+        if cmd[1:3] == ["--password-command", "/usr/bin/cat"]:   # the keeper's restic: password on stdin
             cmd = [cmd[0]] + [a for a in cmd[3:] if a != "--no-cache"]
         self.calls.append(cmd)
         self.envs.append(dict(env or {}))
@@ -215,7 +217,14 @@ class Fake:
                 os.makedirs(os.path.join(env["RESTIC_REPOSITORY"], sub), exist_ok=True)
             with open(os.path.join(env["RESTIC_REPOSITORY"], "config"), "w") as f:
                 f.write("x")
+        if verb == "forget" and not self.rc.get("forget"):
+            ids = {a for a in cmd if re.fullmatch(r"[0-9a-f]{64}", a)}
+            self.snapshots = [x for x in self.snapshots if x["id"] not in ids]
+            for i in ids:
+                os.unlink(os.path.join(env["RESTIC_REPOSITORY"], "snapshots", i))
         out = self.out.get(verb, "")
+        if verb == "snapshots" and not out:
+            out = json.dumps(self.snapshots)
         if verb == "backup" and not out:
             out = json.dumps({"message_type": "summary", "data_added": 1_000_000, "total_files_processed": 7})
         return subprocess.CompletedProcess(cmd, self.rc.get(verb, 0), out, self.err.get(verb, ""))
@@ -230,11 +239,11 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp()
         names = ("PASS_FILE", "STATE", "EXTRA_EXCLUDES", "REMOTE_FILE", "SERVE_ETC", "SERVE_DROPIN", "SERVE_STATE",
-                 "REST_SERVER", "SERVE_LIB", "SERVE_CACHE", "SEEN_FILE", "HTPASSWD", "SERVE_DROPINS",
+                 "REST_SERVER", "SERVE_LIB", "SERVE_CACHE", "SEEN_FILE", "SERVE_LOCK", "HTPASSWD", "SERVE_DROPINS",
                  "same_drive_as_system", "check_serve_dir", "serve_ids", "reachable", "this_machine", "own_tree")
         self.saved = {n: getattr(bk, n) for n in names}
         self.saved_sb = (sb.log_event, sb.CONF_PATH, sb.tailscale_ip4, bk.shutil.which)
-        for n in names[:11]:
+        for n in names[:12]:
             setattr(bk, n, os.path.join(self.d, n.lower()))
         self.owned = []
         bk.own_tree = lambda path, uid, gid: self.owned.append(path)
@@ -371,12 +380,11 @@ class Serve(Base):
     def systemctl(self):
         return [c[1:] for c in self.run.calls if c[0] == "systemctl"]
 
-    def snap(self, name, sid, claimed, arrived, tags=("hourly",), host=None):
-        """A snapshot of `name`'s repository: what restic lists (claimed time) and its file (arrival time)."""
+    def snap(self, name, sid, claimed, tags=("hourly",), host=None):
+        """A snapshot file in `name`'s repository, and what restic lists for it (the time it claims)."""
         p = os.path.join(self.dir, name, "snapshots", sid)
         os.makedirs(os.path.dirname(p), exist_ok=True)
         open(p, "w").close()
-        os.utime(p, (arrived, arrived))
         return {"id": sid, "time": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(claimed)) +
                 time.strftime("%z", time.localtime(claimed))[:3] + ":" + time.strftime("%z", time.localtime(claimed))[3:],
                 "hostname": host or name, "tags": list(tags)}
@@ -434,8 +442,8 @@ class Serve(Base):
         rec = json.loads(rd(os.path.join(bk.SERVE_ETC, "oakbox.json")))
         self.assertEqual(stat.S_IMODE(os.stat(os.path.join(bk.SERVE_ETC, "oakbox.json")).st_mode), 0o600)
         # the password goes on stdin: any process of the server's account could read the environment
-        self.assertEqual(self.run.inputs[i], rec["repo_password"] + "\n")
-        self.assertEqual(self.run.raw[i][1:3], ["--password-file", "/dev/stdin"])
+        self.assertEqual(self.run.inputs[i], rec["repo_password"])
+        self.assertEqual(self.run.raw[i][1:3], ["--password-command", "/usr/bin/cat"])
         self.assertFalse([k for k in self.run.envs[i] if k.startswith("RESTIC_PASSWORD")])
         self.assertNotIn(rec["repo_password"], " ".join(self.run.raw[i]))
         sha = base64.b64encode(hashlib.sha1(rec["password"].encode()).digest()).decode()
@@ -513,111 +521,196 @@ class Serve(Base):
     def forgotten(self):
         return {x for c in self.run.calls if c[1] == "forget" for x in c[2:] if re.fullmatch(r"[0-9a-f]{64}", x)}
 
-    def test_prune_keeps_real_history_when_fakes_claim_future_dates(self):
-        """The attack: a broken-into machine uploads 24 snapshots dated in the future so that a keep-24-hourly
-        policy keeps only them. They fill no slot and are never forgotten; real history is thinned as usual, by
-        arrival, and the last 14 days are kept; it's reported once."""
+    def arrive(self, batches):
+        """[(when the keeper's hourly check runs, [(id, claimed time, tags)])]: the snapshot files appear, then the
+        check notes them. Returns what restic would list."""
+        for at, snaps in sorted(batches, key=lambda b: b[0]):
+            self.run.snapshots += [self.snap("oakbox", sid, claimed, tags) for sid, claimed, tags in snaps]
+            bk.serve_refresh(at)
+
+    def history(self, now, days=40, p="0"):
+        """An honest machine: a backup an hour for `days` days, noted by the keeper's check every 6 hours. IDs
+        start with `p`."""
+        out = []
+        for h6 in range(days * 4, -1, -1):
+            at = now - h6 * 6 * 3600
+            out.append((at, [(f"{p}{h6:031x}{k:032x}", at - k * 3600 - 300, ("hourly",)) for k in range(6)]))
+        return out
+
+    def prune_at(self, now):
+        self.run.calls.clear()
+        rc = bk.serve_prune(self.run, now=now)
+        return rc, self.forgotten(), json.loads(rd(bk.SERVE_STATE))["machines"]["oakbox"]["prune"]
+
+    def honest(self, now):
+        """What an honest machine's history alone would lose: the reference for every attack."""
+        self.prune_setup()
+        self.arrive(self.history(now))
+        rc, gone, p = self.prune_at(now)
+        self.assertEqual((rc, p["odd"]), (0, 0))
+        self.assertTrue(gone)
+        self.tearDown()
+        self.setUp()
+        self.prune_setup()
+        return gone
+
+    def test_24_fakes_dated_in_the_future_cost_no_real_snapshot(self):
+        """A broken-into machine uploads 24 snapshots dated in the future, so that keep-24-hourly would keep only
+        them. They fill no slot and are never forgotten; the real history loses exactly what it would anyway."""
+        now = time.time()
+        ref = self.honest(now)
+        fakes = [(f"f{i:063x}", now + (i + 1) * 86400, ("hourly",)) for i in range(24)]
+        self.arrive(self.history(now) + [(now, fakes)])
+        rc, gone, p = self.prune_at(now)
+        self.assertEqual(rc, 0)
+        self.assertEqual(gone, ref)
+        self.assertEqual((p["odd"], p["ok"]), (24, True))
+        self.assertIn("24 snapshot(s) dated far from when they arrived", p["warning"])
+        self.assertEqual(self.events.count("backup_odd_snapshots"), 1)
+        self.prune_at(now + 3600)                           # reported once, not every day
+        self.assertEqual(self.events.count("backup_odd_snapshots"), 1)
+
+    def test_25_backdated_fakes_in_a_burst_cost_no_real_snapshot(self):
+        """25 snapshots claiming to be 15 to 40 days old, all sent now: they'd fill the old daily/weekly/monthly
+        slots of real ones. Dated more than a day before they arrived: never counted, never forgotten."""
+        now = time.time()
+        ref = self.honest(now)
+        fakes = [(f"b{i:063x}", now - (15 + i) * 86400, ("hourly",)) for i in range(25)]
+        self.arrive(self.history(now) + [(now, fakes)])
+        rc, gone, p = self.prune_at(now)
+        self.assertEqual((rc, gone, p["odd"]), (0, ref, 25))
+        self.assertIn(time.strftime("%Y-%m-%d", time.localtime(now - 39 * 86400)), p["warning"])   # their dates
+        # 14 days on, the honest history's own thinning goes on and the fakes are still there
+        self.arrive(self.history(now + 14 * 86400, days=14, p="a")[1:])
+        rc, gone, p = self.prune_at(now + 14 * 86400)
+        self.assertEqual((rc, p["odd"]), (0, 25))
+        self.assertFalse({x for x in gone if x[0] == "b"})
+
+    def test_a_copied_folder_or_moved_file_times_change_nothing(self):
+        """cp -r (every file gets the copy's time) or times 2 s apart: retention never looks at file times."""
+        now = time.time()
+        ref = self.honest(now)
+        self.arrive(self.history(now))
+        seen = rd(bk.SEEN_FILE)
+        snaps = os.path.join(self.dir, "oakbox", "snapshots")
+        for k, fn in enumerate(sorted(os.listdir(snaps))):
+            os.utime(os.path.join(snaps, fn), (now + 2 * k, now + 2 * k))
+        bk.serve_refresh(now)
+        self.assertEqual(rd(bk.SEEN_FILE), seen)
+        copy = os.path.join(self.d, "copy")
+        subprocess.run(["cp", "-r", os.path.join(self.dir, "oakbox"), copy], check=True)
+        os.rename(os.path.join(self.dir, "oakbox"), os.path.join(self.d, "orig"))
+        os.rename(copy, os.path.join(self.dir, "oakbox"))
+        bk.serve_refresh(now)
+        self.assertEqual(rd(bk.SEEN_FILE), seen)
+        rc, gone, p = self.prune_at(now)
+        self.assertEqual((rc, gone, p["odd"]), (0, ref, 0))
+
+    def test_an_unreadable_folder_changes_no_record(self):
+        """The drive isn't mounted, or the repository can't be read: records stay as they are, nothing is
+        forgotten, and it's said; once it's back, pruning goes on."""
         self.prune_setup()
         now = time.time()
-        real = [self.snap("oakbox", f"{i:064x}", now - i * 3 * 86400, now - i * 3 * 86400) for i in range(1, 30)]
-        fake = [self.snap("oakbox", f"f{i:063x}", now + (i + 1) * 86400, now - 60 - i * 7) for i in range(24)]
-        self.run.out["snapshots"] = json.dumps(real + fake)
-        self.assertEqual(bk.serve_prune(self.run, now=now), 0)
-        gone = self.forgotten()
-        self.assertTrue(gone)                                         # pruning goes on: the quota doesn't fill
-        self.assertFalse({x for x in gone if x[0] == "f"})            # fakes: never forgotten
-        self.assertFalse({f"{i:064x}" for i in range(1, 5)} & gone)   # real, last 14 days: kept
-        self.assertLess(len(gone), 29)                                # real history kept per the policy
-        m = json.loads(rd(bk.SERVE_STATE))["machines"]["oakbox"]["prune"]
-        self.assertEqual((m["future"], m["ok"]), (24, True))
-        self.assertIn("dated later than they arrived", m["warning"])
-        self.assertEqual(self.events.count("backup_future_snapshots"), 1)
-        bk.serve_prune(self.run, now=now)                   # reported once, not every day
-        self.assertEqual(self.events.count("backup_future_snapshots"), 1)
+        self.arrive(self.history(now))
+        seen = rd(bk.SEEN_FILE)
+        mark = os.path.join(self.dir, bk.SERVE_MARK)
+        os.rename(mark, mark + ".x")                        # unmounted: the empty mount point has no mark
+        st = bk.serve_refresh(now + 3600)
+        self.assertEqual(rd(bk.SEEN_FILE), seen)
+        self.assertIn("mounted", st["machines"]["oakbox"]["unreadable"])
+        rc, gone, p = self.prune_at(now + 3600)
+        self.assertEqual((rc, gone), (1, set()))
+        self.assertNotIn("snapshots", self.run.verbs())
+        self.assertEqual(rd(bk.SEEN_FILE), seen)
+        os.rename(mark + ".x", mark)
+        snaps = os.path.join(self.dir, "oakbox", "snapshots")
+        os.rename(snaps, snaps + ".x")                      # mounted, but the listing fails
+        bk.serve_refresh(now + 3600)
+        self.assertEqual(rd(bk.SEEN_FILE), seen)
+        os.rename(snaps + ".x", snaps)
+        self.run.rc["snapshots"] = 1                        # restic can't list: records kept too
+        rc, gone, _p = self.prune_at(now + 3600)
+        self.assertEqual((rc, gone), (1, set()))
+        self.run.rc["snapshots"] = 0
+        rc, gone, p = self.prune_at(now + 3600)
+        self.assertEqual((rc, p["ok"]), (0, True))
+        self.assertTrue(gone)
+        left = json.loads(rd(bk.SEEN_FILE))["oakbox"]
+        self.assertFalse(gone & set(left))                  # records go only for what was forgotten here
+        self.assertEqual(len(left), len(json.loads(seen)["oakbox"]) - len(gone))
 
-    def test_plan_compares_with_arrival_not_now(self):
-        now = time.time()
-        snaps = [{"id": "a" * 64, "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 86400)),
-                  "tags": ["hourly"], "hostname": "x"}]
-        _f, future = bk.plan_forget(snaps, {"a" * 64: now - 3 * 86400}, now, 14)
-        self.assertEqual(len(future), 1)          # made "yesterday" but arrived 3 days ago: dated later than arrival
-
-    def test_a_copied_folder_forgets_nothing_until_accepted(self):
-        """Copied without keeping file times (cp -r, rsync without -t, a restore): every snapshot file has one
-        time. Judging by it, 14 days later the prune would keep 1 of 129."""
+    def test_three_honest_backups_in_one_second_keep_pruning_going(self):
         self.prune_setup()
         now = time.time()
-        copied = now - 15 * 86400
-        snaps = [self.snap("oakbox", f"{h:064x}", now - (15 + h) * 86400, copied) for h in range(129)]
-        self.run.out["snapshots"] = json.dumps(snaps)
-        self.assertEqual(bk.serve_prune(self.run, now=now), 1)
-        self.assertEqual(self.forgotten(), set())
-        m = json.loads(rd(bk.SERVE_STATE))["machines"]["oakbox"]
-        self.assertTrue(m["prune"]["unclear"])
-        self.assertIn("copied or restored", m["prune"]["error"])
-        self.assertIn("box backup accept oakbox", m["prune"]["error"])
-        self.assertEqual(self.events.count("backup_times_unclear"), 1)
+        burst = [(f"c{i:063x}", now - 1, ("hourly",)) for i in range(3)]
+        self.arrive(self.history(now) + [(now, burst)])
+        rc, gone, p = self.prune_at(now)
+        self.assertEqual((rc, p["odd"], p["warning"]), (0, 0, ""))
+        self.assertTrue(gone)
+
+    def test_existing_repository_is_the_baseline(self):
+        """Serving set up on a folder that already holds snapshots (or the records lost): what is there is taken
+        at its word, and nothing is forgotten for 14 days from then; snapshots that come later are judged."""
+        self.prune_setup()
+        os.unlink(bk.SEEN_FILE)
+        now = time.time()
+        old = [(f"{h:064x}", now - h * 3600, ("hourly",)) for h in range(24 * 60)]
+        self.arrive([(now, old)])
+        rec = json.loads(rd(bk.SEEN_FILE))["oakbox"]
+        self.assertTrue(all(r["base"] for r in rec.values()))
+        rc, gone, p = self.prune_at(now)
+        self.assertEqual((rc, gone, p["odd"]), (0, set(), 0))
+        fakes = [(f"f{i:063x}", now + 30 * 86400, ("hourly",)) for i in range(3)]
+        self.arrive([(now + 3600, fakes)])
+        self.assertFalse(json.loads(rd(bk.SEEN_FILE))["oakbox"]["f" + "0" * 63]["base"])
+        rc, gone, p = self.prune_at(now + 15 * 86400)
+        self.assertEqual((rc, p["odd"]), (0, 3))
+        kept = len(old) - len(gone)
+        self.assertTrue(10 <= kept <= 38, kept)              # thinned by the times they claim
+        self.assertFalse({x for x in gone if x[0] == "f"})
+
+    def test_a_new_repository_has_no_baseline(self):
+        self.prune_setup()
+        self.assertEqual(json.loads(rd(bk.SEEN_FILE)), {"oakbox": {}})
+        now = time.time()
+        self.arrive([(now, [("f" * 64, now - 40 * 86400, ("hourly",))])])
+        self.assertFalse(json.loads(rd(bk.SEEN_FILE))["oakbox"]["f" * 64]["base"])
         self.assertEqual(stat.S_IMODE(os.stat(bk.SEEN_FILE).st_mode), 0o600)
-        # a person looked: the snapshots count from when they were made; pruning thins them out sensibly
-        res = bk.serve_accept("oakbox", self.run, now=now)
-        self.assertTrue(res["ok"], res)
-        self.run.calls.clear()
-        self.assertEqual(bk.serve_prune(self.run, now=now), 0)
-        kept = 129 - len(self.forgotten())
-        self.assertTrue(10 <= kept <= 38, kept)
 
-    def test_recorded_arrival_is_never_replaced_by_a_later_file_time(self):
-        self.prune_setup()
-        now = time.time()
-        snaps = [self.snap("oakbox", f"{h:064x}", now - h * 86400, now - h * 86400) for h in range(40)]
-        bk.serve_refresh(now)                               # the hourly check records them
-        seen = json.loads(rd(bk.SEEN_FILE))["oakbox"]
-        self.assertEqual(len(seen), 40)
-        for sid in seen:                                    # later: the folder is copied, times become "now"
-            p = os.path.join(self.dir, "oakbox", "snapshots", sid)
-            os.utime(p, (now, now))
-        self.run.out["snapshots"] = json.dumps(snaps)
-        self.assertEqual(bk.serve_prune(self.run, now=now), 1)
-        self.assertEqual(self.forgotten(), set())
-        self.assertIn("changed time", json.loads(rd(bk.SERVE_STATE))["machines"]["oakbox"]["prune"]["error"])
-        self.assertEqual(json.loads(rd(bk.SEEN_FILE))["oakbox"][f"{5:064x}"][0], round(now - 5 * 86400, 3))
-        bk.serve_accept("oakbox", self.run, now=now)        # moved times taken as they are; arrivals kept
-        self.run.calls.clear()
-        self.assertEqual(bk.serve_prune(self.run, now=now), 0)
-        self.assertTrue(self.forgotten())
+    def test_judge_window_is_a_day_before_to_an_hour_after_first_seen(self):
+        seen = 1_900_000_000
+        mine = {c: {"seen": seen, "base": False} for c in "abcd"}
+        iso = lambda t: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))  # noqa: E731
+        snaps = [{"id": "a", "time": iso(seen - 86400)}, {"id": "b", "time": iso(seen + 3600)},
+                 {"id": "c", "time": iso(seen - 86400 - 60)}, {"id": "d", "time": iso(seen + 3600 + 60)},
+                 {"id": "e", "time": iso(seen)}]          # e: not noted yet, judged next time
+        trusted, odd = bk.judge(snaps, mine, seen)
+        self.assertEqual(([s["id"] for s in trusted], [s["id"] for s in odd]), (["a", "b"], ["c", "d"]))
 
     def test_every_keeper_restic_call_gets_the_password_on_stdin(self):
-        self.prune_setup()
         now = time.time()
-        snaps = [self.snap("oakbox", f"{h:064x}", now - h * 86400, now - h * 86400) for h in range(40)]
-        self.run.out["snapshots"] = json.dumps(snaps)
-        bk.serve_prune(self.run, now=now)
+        self.prune_setup()
+        self.arrive(self.history(now))
+        self.prune_at(now)
         pw = json.loads(rd(os.path.join(bk.SERVE_ETC, "oakbox.json")))["repo_password"]
         restic = [i for i, c in enumerate(self.run.calls) if c[0] != "systemctl"]
         self.assertEqual({self.run.calls[i][1] for i in restic}, {"snapshots", "forget", "prune"})
         for i in restic:
-            self.assertEqual(self.run.inputs[i], pw + "\n")
-            self.assertEqual(self.run.raw[i][1:3], ["--password-file", "/dev/stdin"])
+            self.assertEqual(self.run.inputs[i], pw)
+            self.assertEqual(self.run.raw[i][1:3], ["--password-command", "/usr/bin/cat"])
             self.assertFalse([k for k in self.run.envs[i] if k.startswith("RESTIC_PASSWORD")])
 
-    def test_prune_judges_by_arrival_and_never_forgets_the_last_14_days(self):
-        self.prune_setup()
+    def test_prune_never_forgets_the_last_14_days_or_untagged_and_waits_for_locks(self):
         now = time.time()
-        snaps = []
-        for h in range(0, 24 * 40, 1):               # one snapshot an hour for 40 days, honestly dated
-            t = now - h * 3600
-            snaps.append(self.snap("oakbox", f"{h:064x}", t, t))
-        # backdated fakes that arrived just now: they only fill the current buckets, never push out old ones
-        snaps += [self.snap("oakbox", f"b{i:063x}", now - (60 + i) * 86400, now - 30 - i * 3) for i in range(5)]
-        snaps.append(self.snap("oakbox", "e" * 64, now - 50 * 86400, now - 50 * 86400, tags=("manual",)))
-        self.run.out["snapshots"] = json.dumps(snaps)
-        self.assertEqual(bk.serve_prune(self.run, now=now), 0)
-        forgotten = self.forgotten()
-        arrived = {s["id"]: now - int(s["id"], 16) * 3600 for s in snaps if s["id"][0] == "0"}
-        self.assertTrue(forgotten)
-        self.assertFalse({i for i in forgotten if now - arrived.get(i, now) < 14 * 86400 - 60})   # last 14 days kept
-        self.assertNotIn("e" * 64, forgotten)                                                 # untagged: kept
-        self.assertFalse({i for i in forgotten if i[0] == "b"})                               # arrived now: kept
+        self.prune_setup()
+        hist = self.history(now)
+        hist.append((now - 50 * 86400, [("e" * 64, now - 50 * 86400, ("manual",))]))
+        self.arrive(hist)
+        rc, forgotten, p = self.prune_at(now)
+        self.assertEqual(rc, 0)
+        seen = {sid: at for at, snaps in hist for sid, _c, _t in snaps}
+        self.assertFalse({i for i in forgotten if now - seen[i] < 14 * 86400})        # last 14 days kept
+        self.assertNotIn("e" * 64, forgotten)                                         # untagged: kept
         forget = next(c for c in self.run.calls if c[1] == "forget")
         self.assertEqual(forget[2:4], ["--retry-lock", "30m"])
         prune = next(c for c in self.run.calls if c[1] == "prune")
@@ -625,27 +718,20 @@ class Serve(Base):
         self.assertEqual({u for u, c in zip(self.run.users, self.run.calls) if c[0] != "systemctl"}, {bk.SERVE_USER})
         self.assertIn(["try-restart", bk.SERVE_UNIT], self.systemctl())   # the quota is recounted
         st = json.loads(rd(bk.SERVE_STATE))["machines"]["oakbox"]
-        self.assertEqual((st["prune"]["ok"], st["prune"]["forgot"]), (True, len(forgotten)))
-        self.assertGreaterEqual(st["newest"], int(now) - 60)
+        self.assertEqual((p["ok"], p["forgot"]), (True, len(forgotten)))
+        self.assertEqual(st["newest"], int(now))
 
-    def test_plan_keeps_the_policy_by_arrival(self):
+    def test_plan_keeps_the_policy_by_claimed_time(self):
         now = time.mktime((2030, 6, 30, 12, 0, 0, 0, 0, -1))
-        snaps, received = [], {}
-        for h in range(24 * 200):
-            sid = f"{h:064x}"
-            received[sid] = now - h * 3600
-            snaps.append({"id": sid, "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(received[sid])),
-                          "hostname": "oakbox", "tags": ["hourly"]})
-        forget, future = bk.plan_forget(snaps, received, now, 0)
-        kept = len(snaps) - len(forget)
-        self.assertEqual(future, [])
+        trusted = [{"id": f"{h:064x}", "claimed": now - h * 3600, "seen": now - h * 3600, "hostname": "oakbox",
+                    "tags": ["hourly"]} for h in range(24 * 200)]
+        kept = len(trusted) - len(bk.plan_forget(trusted, now, 0))
         self.assertTrue(30 <= kept <= 24 + 7 + 4 + 3, kept)       # buckets overlap: at most 38, at least 30
 
     def test_prune_failure_is_reported_once_even_without_stderr(self):
         self.prune_setup()
         now = time.time()
-        old = [self.snap("oakbox", f"{i:064x}", now - (20 + i) * 86400, now - (20 + i) * 86400) for i in range(40)]
-        self.run.out["snapshots"] = json.dumps(old)
+        self.arrive(self.history(now))
         self.run.rc["forget"] = 1
         self.assertEqual(bk.serve_prune(self.run, now=now), 1)
         self.assertIn("failed", json.loads(rd(bk.SERVE_STATE))["machines"]["oakbox"]["prune"]["error"])
@@ -673,6 +759,10 @@ class Serve(Base):
         self.assertTrue(bk.admin({"op": "allow", "name": "oakbox"}, "ada", self.run)["ok"])
         self.assertFalse(bk.admin({"op": "allow", "name": "../etc"}, "ada", self.run)["ok"])
         self.assertTrue(bk.admin({"op": "key", "name": "oakbox"}, "ada", self.run)["key"].endswith("="))
+        other = os.path.join(self.d, "elsewhere")
+        res = bk.admin({"op": "serve", "dir": other}, "ada", self.run)     # repositories are in the old folder
+        self.assertIn("already keeps backups", res["error"])
+        self.assertIn(f"BACKUP_SERVE_DIR={self.dir}\n", rd(sb.CONF_PATH))
         st = bk.admin({"op": "status"}, "ada", self.run)
         self.assertEqual([m["name"] for m in st["serving"]["machines"]], ["oakbox"])
         self.assertNotIn("password", json.dumps(st))            # status never carries a secret
@@ -703,6 +793,35 @@ class ServeFolderTakeover(Base):
         self.assertEqual(self.owned, [os.path.join(d, "oakbox")])
         self.assertTrue(json.loads(rd(os.path.join(bk.SERVE_ETC, "oakbox.json")))["owned"])
 
+    def test_serve_dir_is_checked_before_it_is_saved(self):
+        d = os.path.join(self.d, "machines")
+        os.makedirs(d)
+        open(os.path.join(d, "photo.jpg"), "w").close()
+        res = bk.admin({"op": "serve", "dir": d}, "ada", self.run)
+        self.assertIn("already holds other files", res["error"])
+        self.assertNotIn("BACKUP_SERVE_DIR", rd(sb.CONF_PATH))
+
+    def test_own_backups_never_go_inside_the_served_folder(self):
+        served = os.path.join(self.d, "drive", "machines")
+        self.conf(BACKUP_SERVE_DIR=served)
+        for repo in (served, os.path.join(served, "own"), os.path.join(self.d, "drive")):
+            self.assertEqual(bk.cmd_run(type("A", (), {"prune": False})(),
+                                        {"BACKUP_DIR": repo, "BACKUP_SERVE_DIR": served}, run=self.run), 1, repo)
+            self.assertIn("inside each other", json.loads(rd(bk.STATE))["error"])
+        self.assertFalse([c for c in self.run.calls if c[0] != "systemctl"])
+
+    def test_quota_is_90_percent_of_the_smaller_of_half_the_drive_and_free(self):
+        class V:
+            f_frsize, f_blocks = 1, 1000 << 30
+        saved = bk.os.statvfs
+        try:
+            for free, want in ((800 << 30, int((500 << 30) * 0.9)), (100 << 30, int((100 << 30) * 0.9))):
+                V.f_bavail = free
+                bk.os.statvfs = lambda d: V
+                self.assertEqual(bk.serve_max_bytes("/m", cfg={}, st={}), want)
+        finally:
+            bk.os.statvfs = saved
+
     def test_refuses_a_folder_inside_around_or_equal_to_its_own_backups(self):
         bk.check_serve_dir = self.saved["check_serve_dir"]
         own = os.path.join(self.d, "drive", "restic")
@@ -710,6 +829,47 @@ class ServeFolderTakeover(Base):
         for d in (own, os.path.join(own, "machines"), os.path.join(self.d, "drive")):
             with self.assertRaisesRegex(ValueError, "inside each other", msg=d):
                 bk.check_serve_dir(d)
+
+
+class KeeperRestic(unittest.TestCase):
+    """The keeper's exact restic command line, and that restic really takes the password that way."""
+
+    def test_exact_command_line(self):
+        got = {}
+
+        def run(cmd, env=None, input=None, **kw):
+            got.update(cmd=cmd, env=env, input=input)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        saved = bk.shutil.which
+        bk.shutil.which = lambda x: "/usr/bin/restic"
+        try:
+            bk.serve_restic({"repo": "/mnt/b/machines/oakbox", "repo_password": "pw-abc"}, ["init"], run, cache=False)
+        finally:
+            bk.shutil.which = saved
+        self.assertEqual(got["cmd"], ["setpriv", "--reuid", "sbbackup", "--regid", "sbbackup", "--clear-groups", "--",
+                                      "/usr/bin/restic", "--password-command", "/usr/bin/cat", "--no-cache", "init"])
+        self.assertEqual(got["input"], "pw-abc")
+        self.assertEqual(got["env"]["RESTIC_REPOSITORY"], "/mnt/b/machines/oakbox")
+        self.assertFalse([k for k in got["env"] if k.startswith("RESTIC_PASSWORD")])
+
+    @unittest.skipUnless(bk.shutil.which("restic") and os.path.exists(bk.PASSWORD_COMMAND), "restic isn't installed")
+    def test_real_restic_takes_the_password_this_way(self):
+        """Without setpriv (no root here), the same argv and stdin: init, list, and a wrong password refused."""
+        d = tempfile.mkdtemp()
+        saved = (bk.as_serve_user, bk.SERVE_CACHE)
+        bk.as_serve_user = lambda cmd: list(cmd)
+        bk.SERVE_CACHE = os.path.join(d, "cache")
+        try:
+            rec = {"repo": os.path.join(d, "repo"), "repo_password": "x" * 40}
+            _r, err = bk.serve_restic(rec, ["init"], cache=False, timeout=120)
+            self.assertEqual(err, "")
+            r, err = bk.serve_restic(rec, ["snapshots", "--json", "--no-lock"], timeout=120)
+            self.assertEqual((err, json.loads(r.stdout)), ("", []))
+            _r, err = bk.serve_restic(dict(rec, repo_password="y" * 40), ["snapshots", "--json"], timeout=120)
+            self.assertTrue(err)
+            self.assertNotIn("y" * 40, err)
+        finally:
+            bk.as_serve_user, bk.SERVE_CACHE = saved
 
 
 class ServeFolderAndUnits(unittest.TestCase):
@@ -771,19 +931,18 @@ class ServeTune(unittest.TestCase):
         self.state(listen="100.64.0.2:8484", machines={
             "oakbox": {"allowed": True, "newest": now - 600, "prune": {"ok": True}},
             "ashbox": {"allowed": True, "newest": now - 3 * 86400, "prune": {"ok": False, "error": "locked"}},
-            "elmbox": {"allowed": True, "newest": now - 60, "prune": {"ok": True, "future": 3,
-                                                                     "warning": "3 snapshot(s) dated later"}},
-            "ashtree": {"allowed": True, "newest": now - 60, "times_problem": "copied",
-                        "prune": {"ok": False, "unclear": True, "error": "copied; box backup accept ashtree"}},
+            "elmbox": {"allowed": True, "newest": now - 60, "prune": {"ok": True, "odd": 3,
+                                                                     "warning": "3 snapshot(s) dated far from"}},
+            "ashtree": {"allowed": True, "newest": now - 60, "unreadable": "the backup folder isn't there",
+                        "prune": {"ok": False, "error": "the backup folder isn't there"}},
             "oldbox": {"allowed": False, "newest": now - 90 * 86400}})
         r = {f["name"]: f for f in tune.check_backup_serve(now, active=True, ip="100.64.0.2")}
         self.assertTrue(r["backup server"]["ok"])
         self.assertTrue(r["newest backup of oakbox"]["ok"])
         self.assertFalse(r["newest backup of ashbox"]["ok"])
         self.assertIn("prune failing", r["pruning of ashbox"]["now"])
-        self.assertIn("dated later", r["backups of elmbox"]["now"])
-        self.assertIn("box backup accept ashtree", r["backup times of ashtree"]["why"])
-        self.assertNotIn("pruning of ashtree", r)
+        self.assertIn("dated far from", r["backups of elmbox"]["now"])
+        self.assertIn("isn't there", r["backup folder of ashtree"]["now"])
         self.assertNotIn("newest backup of oldbox", r)               # not allowed any more: no warning
         self.assertNotIn("backup server address", r)
         r = {f["name"]: f for f in tune.check_backup_serve(now, active=False, ip="100.64.0.7")}
