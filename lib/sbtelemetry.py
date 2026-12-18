@@ -355,7 +355,7 @@ HUNG_RE = re.compile(r"INFO: task (.{1,20}):(\d+) blocked for more than (\d+) se
 NETGUARD_RE = re.compile(r"^net-guard: ([a-z_]+)(?: \[down (\d+)s\])? ?(.*)$")
 # net-guard lines worth an event (not "down": the actions taken and how it ended say more)
 NETGUARD_ACTIONS = ("reconfigure", "restart", "ts_restart", "usb_reset", "reboot", "reboot_blocked", "recovered",
-                    "wifi_fix", "wifi_setup", "wifi_setup_failed")
+                    "wifi_fix", "wifi_setup", "wifi_setup_failed", "wifi_standby", "wifi_resume")
 DISK_ERR_RE = re.compile(r"(?:I/O error, dev (\w+)|EXT4-fs error \(device (\w+)\)|critical medium error, dev (\w+))")
 
 

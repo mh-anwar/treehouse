@@ -24,7 +24,36 @@ rm -f /var/lib/sharedbox/canary.jsonl /var/lib/sharedbox/canary-planted.json
 rm -rf /var/lib/sharedbox/agent-pins
 # network self-recovery: the Wi-Fi goes back to netplan first. Exit 3 = kept on treehouse's any-dongle config,
 # because netplan's config names another dongle and there's no cable (the box would go offline); those files stay.
-systemctl disable --now sharedbox-netguard.timer sharedbox-agent-guard.service sharedbox-checkq.service 2>/dev/null || true
+systemctl disable --now sharedbox-netguard.timer sharedbox-wifi-guard.timer sharedbox-agent-guard.service \
+    sharedbox-checkq.service 2>/dev/null || true
+# Wi-Fi standby: with both timers off, stop a tick or check still running (SIGTERM, and stop waits for it to end), so
+# none can put the Wi-Fi on standby after this. That is safe even mid-standby: the Wi-Fi comes back on right after.
+systemctl stop sharedbox-netguard.service sharedbox-wifi-guard.service 2>/dev/null || true
+if [[ -x /usr/lib/sharedbox/sharedbox-wifi-guard ]]; then
+    /usr/lib/sharedbox/sharedbox-wifi-guard resume --why "treehouse is being removed" || true
+fi
+# Nothing would lift a standby after this: if a Wi-Fi radio is still switched off, try once more directly, and if it
+# stays off, stop here with treehouse's Wi-Fi check running again rather than remove it and strand the machine.
+wifi_blocked() {
+    local d
+    for d in /sys/class/rfkill/rfkill*; do
+        if [[ -e $d/type && $(cat "$d/type") == wlan && $(cat "$d/soft") == 1 ]]; then return 0; fi
+    done
+    return 1
+}
+if wifi_blocked; then
+    if command -v rfkill >/dev/null 2>&1; then rfkill unblock wlan 2>/dev/null || true; fi
+    for d in /sys/class/rfkill/rfkill*; do
+        if [[ -e $d/type && $(cat "$d/type") == wlan ]]; then echo 0 > "$d/soft" 2>/dev/null || true; fi
+    done
+fi
+if wifi_blocked; then
+    echo "WARNING: a Wi-Fi radio is still switched off and could not be switched back on." >&2
+    echo "Uninstall stopped here, with treehouse's Wi-Fi check running again, so this machine isn't cut off." >&2
+    echo "Fix the radio (rfkill list), then run uninstall.sh again." >&2
+    systemctl enable --now sharedbox-wifi-guard.timer 2>/dev/null || true
+    exit 1
+fi
 KEEP_WIFI=0
 if [[ -x /usr/lib/sharedbox/sharedbox-netguard ]]; then
     rc=0

@@ -1,0 +1,10 @@
+[Unit]
+Description=sharedbox Wi-Fi standby check every 15 seconds (and 5 s after boot)
+
+[Timer]
+OnBootSec=5s
+OnUnitActiveSec=15s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

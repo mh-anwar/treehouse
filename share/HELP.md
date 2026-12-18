@@ -382,6 +382,14 @@ Machines are often out of reach, so the network comes back by itself; nobody nee
   and a dongle that is unplugged and plugged back in, or replaced, connects again within seconds.
 - With a cable and a dongle both in, traffic takes the cable (route metric 100 vs 600); pull the cable and the Wi-Fi
   takes over by itself.
+- Wi-Fi standby: once the cable has worked for 2 minutes without a break (a cable in, an address, its own route,
+  a gateway that answers, Tailscale online), the Wi-Fi radio is switched off; it saves power and radio noise. It
+  comes back on by itself within about 30-60 s when the cable stops working (pulled, no address, no route, the
+  gateway stops answering), when Tailscale goes offline, at every restart, and if net-guard itself stops; a small
+  check of its own looks every 15 s. After the cable failed, the next standby waits longer (up to 1 hour), so a
+  flaky cable doesn't switch the Wi-Fi on and off. A machine with only Wi-Fi keeps it, always.
+  `box tune` says "Wi-Fi on standby (cable works)" or "Wi-Fi in use". The owner can turn it off
+  (WIFI_STANDBY=off in sharedbox.conf; it takes effect within 15 s) or change the 2 minutes (WIFI_STANDBY_AFTER_MIN).
 - net-guard checks every minute (links, address, default route, gateway, Tailscale). While the network stays down it
   re-applies the config after 2 min, restarts the network service and Tailscale (and re-plugs a wedged dongle in
   software) after 5 min, and reboots only after 20 min with no working link, at most once every 6 hours and never
