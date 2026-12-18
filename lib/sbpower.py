@@ -408,6 +408,23 @@ def running_summary(accounts, limit=12):
     return sorted(out, key=lambda a: -a["mem"])
 
 
+APT_CHANGING = {"install", "reinstall", "upgrade", "dist-upgrade", "full-upgrade", "remove", "purge", "autoremove",
+                "autopurge", "build-dep"}
+
+
+def package_run(comm, argv):
+    """A process that is changing packages right now. Idle waiters are not: Ubuntu keeps
+    unattended-upgrade-shutdown --wait-for-signal running all the time, only to finish an upgrade at shutdown."""
+    names = [os.path.basename(a) for a in argv[:3]]
+    if comm == "dpkg" or comm == "pacman":
+        return True
+    if comm == "unattended-upgr":   # comm is cut to 15 characters: tell the two programs apart by their path
+        return "unattended-upgrade" in names
+    if comm in ("apt", "apt-get"):
+        return any(a in APT_CHANGING for a in argv[1:])
+    return False
+
+
 def busy_reasons(proc="/proc"):
     """What would be hurt by a power-off right now that isn't anyone's server: a package install in progress."""
     out = []
@@ -417,7 +434,14 @@ def busy_reasons(proc="/proc"):
         return out
     for p in pids:
         comm = _read(os.path.join(proc, p, "comm"))
-        if comm in ("dpkg", "apt", "apt-get", "unattended-upgr", "pacman") and "a package install" not in out:
+        if comm not in ("dpkg", "apt", "apt-get", "unattended-upgr", "pacman"):
+            continue
+        try:
+            with open(os.path.join(proc, p, "cmdline"), "rb") as f:
+                argv = [a.decode(errors="replace") for a in f.read().split(b"\0") if a]
+        except OSError:
+            argv = []
+        if package_run(comm, argv) and "a package install" not in out:
             out.append("a package install")
     return out
 

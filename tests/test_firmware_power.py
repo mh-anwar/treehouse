@@ -421,6 +421,26 @@ class Power(unittest.TestCase):
         self.assertEqual([a["user"] for a in out], ["cy", "ada"])
         self.assertEqual((len(out[1]["items"]), out[1]["more"]), (12, 3))
 
+    def test_busy_only_for_real_package_runs(self):
+        proc = tempfile.mkdtemp()
+
+        def proc_entry(pid, comm, *argv):
+            os.makedirs(os.path.join(proc, pid))
+            put(os.path.join(proc, pid, "comm"), comm + "\n")
+            with open(os.path.join(proc, pid, "cmdline"), "wb") as f:
+                f.write(b"\0".join(a.encode() for a in argv) + b"\0")
+        # always running on Ubuntu, only waits for shutdown; `apt list` / `apt-get check` change nothing
+        proc_entry("700", "unattended-upgr", "/usr/bin/python3",
+                   "/usr/share/unattended-upgrades/unattended-upgrade-shutdown", "--wait-for-signal")
+        proc_entry("701", "apt", "apt", "list", "--upgradable")
+        proc_entry("702", "apt-get", "apt-get", "check")
+        proc_entry("703", "bash", "bash")
+        self.assertEqual(sbpower.busy_reasons(proc), [])
+        proc_entry("800", "unattended-upgr", "/usr/bin/python3", "/usr/bin/unattended-upgrade")
+        self.assertEqual(sbpower.busy_reasons(proc), ["a package install"])
+        for comm, argv in (("apt-get", ("apt-get", "-y", "install", "jq")), ("dpkg", ("dpkg", "--configure", "-a"))):
+            self.assertTrue(sbpower.package_run(comm, list(argv)), argv)
+
 
 @unittest.skipUnless(shutil.which("ssh-keygen"), "needs ssh-keygen")
 class Signing(unittest.TestCase):

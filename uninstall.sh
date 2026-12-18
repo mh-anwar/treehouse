@@ -24,7 +24,8 @@ rm -f /var/lib/sharedbox/canary.jsonl /var/lib/sharedbox/canary-planted.json
 rm -rf /var/lib/sharedbox/agent-pins
 # network self-recovery: the Wi-Fi goes back to netplan first. Exit 3 = kept on treehouse's any-dongle config,
 # because netplan's config names another dongle and there's no cable (the box would go offline); those files stay.
-systemctl disable --now sharedbox-netguard.timer sharedbox-agent-guard.service sharedbox-checkq.service 2>/dev/null || true
+systemctl disable --now sharedbox-netguard.timer sharedbox-agent-guard.service sharedbox-checkq.service \
+    sharedbox-sata-watch.service 2>/dev/null || true
 KEEP_WIFI=0
 if [[ -x /usr/lib/sharedbox/sharedbox-netguard ]]; then
     rc=0

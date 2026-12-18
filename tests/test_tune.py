@@ -396,6 +396,7 @@ class AgentLayerOptimizations(unittest.TestCase):
         self.assertFalse(os.path.exists(tune.CACHE_ENV_D))
 
     def test_cpu_latency_epb_and_teo(self):
+        self.setting["TUNE_CPU_GOVERNOR"] = "performance"
         os.makedirs(os.path.join(self.tmp, "cpu/cpu0/power"))
         os.makedirs(os.path.join(self.tmp, "cpuidle"))
         epb = os.path.join(self.tmp, "cpu/cpu0/power/energy_perf_bias")

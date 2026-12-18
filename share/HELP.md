@@ -363,6 +363,23 @@ A frozen box restarts by itself: `box tune` shows the hardware watchdog (systemd
 board after a minute), kernel panic/lockup -> reboot settings, earlyoom (stops the biggest heavy job before RAM runs
 out, never agents) and why the box last restarted. If it says the box restarted by itself, tell the user.
 The network heals itself too (`box help network`).
+Idle power: machines wait for agents most of the day, so treehouse lets them idle deeply without slowing anything
+down. `box tune` ends with a power section: the CPU package's watts and the deepest idle state it reached (as root
+it samples 5 s, with turbostat if installed; everyone else sees root's last sample), the uncore clock, and the
+likely blockers (a monitor left on, SATA links at full speed, controllers that never sleep, PCIe link power saving
+off, the CPU power mode). What treehouse sets at every boot:
+- CPU power mode: "boost when busy" on CPUs that set their own clock (Intel HWP): full clock within milliseconds
+  of a command starting, deep sleep between commands. Older CPUs keep the performance mode. Measure a change with
+  `sharedbox-tune bench` (a 30 ms command after idle and back to back).
+- SATA ports with a disk in use run at full link speed; ports with nothing in use (an empty DVD drive, a spare
+  disk nobody mounted) save power. A disk mounted later goes back to full speed within a second.
+- A monitor plugged into a server blanks after 5 minutes without a key press; any key wakes it. Never touched
+  while a desktop runs.
+- USB controllers and the Intel management engine sleep when unused; keyboards and mice are left alone, and the USB
+  controllers stay on when the network runs over a USB adapter.
+Each has a setting in sharedbox.conf for the owner (TUNE_CPU_GOVERNOR, TUNE_SATA_LPM, TUNE_CONSOLE_BLANK,
+TUNE_PCI_PM, TUNE_POWER_REPORT). Not changed by treehouse, only reported: PCIe link power saving and BIOS power
+options (suggest them to the owner).
 BIOS settings for a server: where Linux can change the BIOS (most HP and Dell business machines and Lenovo
 ThinkCentres from about 2018 on; consumer Lenovo IdeaCentres expose only a serial-port setting, so nothing there),
 treehouse sets what a machine nobody sits at needs: back to its last state after a power cut (a machine that was on
