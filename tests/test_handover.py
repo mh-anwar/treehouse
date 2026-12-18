@@ -605,11 +605,18 @@ class TwoMachines(unittest.TestCase):
             "HANDOVER_ABANDONED": os.path.join(d, "fed", "handover-abandoned.json"),
             "ACCOUNT_LOCK": os.path.join(d, ".accounts.lock"), "POWER_FILE": os.path.join(d, "fed", "power.json"),
             "POWER_NONCES": os.path.join(d, "fed", "nonces.json"), "fed_me": lambda c: name,
-            "run": self.fake_run(m), "installed_commit": lambda: m.get("commit", "abc123")}.items()]
+            "run": self.fake_run(m), "installed_commit": lambda: m.get("commit", "abc123"),
+            # account limits are systemd drop-ins: never this machine's real ones (the paths are a backstop)
+            "write_dropins": lambda *a, **kw: None, "remove_dropins": lambda *a, **kw: None,
+            "SYSTEMD_DIR": os.path.join(d, "etc", "systemd-system")}.items()]
+        patches.append(mock.patch.object(sb, "RUNTIME_CONTROL", os.path.join(d, "etc", "systemd-control")))
         patches += [mock.patch.object(sbshared, "LOCK", os.path.join(d, ".shared.lock")),
                     mock.patch.object(sbshared, "SYSTEMD_DIR", os.path.join(d, "systemd")),
                     mock.patch.object(adm.pwd, "getpwall", lambda: [pw(n, v) for n, v in m["passwd"].items()]),
-                    mock.patch.object(adm.pwd, "getpwnam", getpwnam)]
+                    mock.patch.object(adm.pwd, "getpwnam", getpwnam),
+                    # this machine's own groups never decide anything here
+                    mock.patch.object(adm.grp, "getgrall", lambda: []),
+                    mock.patch.object(adm.grp, "getgrnam", lambda n: (_ for _ in ()).throw(KeyError(n)))]
         self.cur.append(name)
         try:
             with contextlib.ExitStack() as st:
@@ -1415,15 +1422,51 @@ class AccountsDuringAHandOver(TwoMachines):
             st.enter_context(mock.patch.object(adm, k, lambda *a, **kw: None))
         return st
 
-    def test_suspend_and_remove_go_through_while_pending(self):
+    def test_suspend_and_remove_are_refused_while_pending(self):
+        # done here they would be undone: oakbox has dave active, and this machine follows oakbox afterwards
         self.pending()
         with self.on("birchbox") as cfg, self.no_system():
-            self.assertTrue(adm.friend_suspend(cfg, "dave")["ok"])   # shutting someone out never waits
-            self.assertEqual(adm.friend_record(cfg, "dave", safety=True)[1]["status"], "suspended")
-            with self.assertRaises(adm.FriendError):
-                adm.friend_resume(cfg, "dave")
-            self.assertTrue(adm.friend_remove(cfg, "dave")["ok"])
-        self.assertNotIn("dave", self.get("birchbox", "users.json")["users"])
+            for fn in (adm.friend_suspend, adm.friend_remove):
+                with self.assertRaises(adm.FriendError) as e:
+                    fn(cfg, "dave")
+                self.assertIn("moving to oakbox", str(e.exception))
+        self.assertEqual(self.get("birchbox", "users.json")["users"]["dave"]["status"], "active")
+
+    def test_a_removal_whose_copy_overlaps_a_hand_over_deletes_nothing(self):
+        # the home copy runs outside the account lock; a package made meanwhile still has dave
+        seen = []
+        with self.on("birchbox") as cfg, self.no_system():
+            real = adm.run
+
+            def run(cmd, **kw):
+                seen.append(cmd[0])
+                if cmd[0] == "tar":
+                    self.handover()   # the hand-over starts (and waits) while the copy runs
+                    open(cmd[cmd.index("-czf") + 1], "w").close()
+                return real(cmd, **kw)
+            self.run_jobs = False
+            with mock.patch.object(adm, "run", run), self.assertRaises(adm.FriendError) as e:
+                adm.friend_remove(cfg, "dave", archive=True)
+        self.assertIn("was not removed", str(e.exception))
+        self.assertNotIn("userdel", seen)
+        self.assertIn("dave", self.get("birchbox", "users.json")["users"])
+        self.assertEqual(os.listdir(os.path.join(self.m["birchbox"]["dir"], "archive")), [])
+
+    def test_step_down_notes_are_kept_when_a_sync_steps_down(self):
+        self.pending()
+        users = self.get("birchbox", "users.json")
+        users["users"]["dave"]["limits"] = {"MEMORY_MAX": "8G"}   # by hand, past the refusal
+        self.put(self.m["birchbox"], "users.json", users)
+        hs = self.state("birchbox")
+        with self.on("birchbox") as cfg:
+            sb.write_json(adm.HANDOVER_FILE, f.wire(adm.handover_package(cfg, "birchbox", "oakbox", hs["hid"],
+                                                                         hs["at"])[0], adm.FED_KEY))
+        self.jobs("oakbox")
+        self.sync("birchbox")   # the step-down happens inside fed-sync: nobody reads its result
+        log = " ".join(self.get("birchbox", os.path.join("fed", "state.json"))["log"])
+        self.assertIn("accounts changed here after oakbox took its copy (check them on oakbox): dave", log)
+        with self.on("birchbox") as cfg:
+            self.assertIn("dave", adm.machines_overview(cfg)["notes"])
 
     def test_a_long_wait_says_what_to_do(self):
         self.pending()
@@ -1483,7 +1526,7 @@ class AccountsDuringAHandOver(TwoMachines):
         self.assertGreaterEqual(len(held), 2)
         self.assertTrue(all(held), held)   # the account and its welcome mark: one read-modify-write
 
-    def test_removal_copies_the_home_outside_the_account_lock(self):
+    def test_removal_copies_the_home_outside_the_account_lock(self):  # and deletes it under the lock
         seen = {}
         with self.on("birchbox") as cfg, self.no_system():
             real = adm.run
@@ -1494,7 +1537,7 @@ class AccountsDuringAHandOver(TwoMachines):
                 return real(cmd, **kw)
             with mock.patch.object(adm, "run", run):
                 self.assertTrue(adm.friend_remove(cfg, "dave", archive=True)["ok"])
-        self.assertEqual(seen, {"tar": 0, "userdel": 0})   # sign-ups aren't held up for minutes
+        self.assertEqual(seen, {"tar": 0, "userdel": 1})   # the copy doesn't hold sign-ups up; the deletion is checked
         self.assertNotIn("dave", self.get("birchbox", "users.json")["users"])
 
     def test_the_undo_removes_what_is_still_the_hand_overs(self):
@@ -1571,9 +1614,13 @@ class Abandon(TwoMachines):
         self.m["oakbox"]["jobs"].clear()
         self.m["oakbox"]["down"] = True
 
-    def abandon(self, force=False):
+    def abandon(self, force=False, name="oakbox"):
         with self.on("birchbox") as cfg:
-            return adm.machines_action(cfg, "ada", {"op": "abandon", **({"force": True} if force else {})})
+            return adm.machines_action(cfg, "ada", {"op": "abandon", **({"force": True, "box": name} if force else {})})
+
+    def not_ready(self):
+        with self.on("birchbox") as cfg:
+            return adm.handover_not_ready(cfg, "birchbox", "oakbox")
 
     def set_roster(self, **kw):
         st = self.get("birchbox", os.path.join("fed", "state.json"))
@@ -1621,10 +1668,16 @@ class Abandon(TwoMachines):
                          "secondary")
         res = self.abandon()
         self.assertIn("it was asked to take over", res["error"])   # (a): its own word is needed
-        self.assertIn("--abandon --force", res["error"])
+        self.assertNotIn("--force", res["error"])   # the plain refusal doesn't push anyone to force it
         self.assertTrue(self.state("birchbox").get("pending"))
+        self.assertIn("Name the machine", self.abandon(force=True, name="elmbox")["error"])
         res = self.abandon(force=True)   # the owner is sure it is gone for good
         self.assertTrue(res["ok"], res)
+        self.assertIn("oakbox hasn't answered", self.not_ready())   # no second hand-over while it may be main
+        with self.on("birchbox"), adm.account_lock():   # a change made here meanwhile
+            reg = sb.registry()
+            reg["users"]["dave"]["limits"] = {"MEMORY_MAX": "8G"}
+            adm.save_registry(reg)
         self.assertIsNone(adm.roster_handover(self.state("birchbox")))   # rosters stop saying "handed over"
         self.sync("birchbox")
         self.assertFalse(self.roster_of("birchbox").get("handover"))
@@ -1636,6 +1689,10 @@ class Abandon(TwoMachines):
             "fed", "state.json"))["log"]))
         self.assertIn("main_handover_abandoned_but_taken", " ".join(map(str, self.m["birchbox"]["events"])))
         self.assertEqual(self.watched(), [])
+        with self.on("birchbox") as cfg:   # loud: box machines names what has to be redone on oakbox
+            notes = adm.machines_overview(cfg)["notes"]
+        self.assertIn("accounts changed here after oakbox took its copy", notes)
+        self.assertIn("dave", notes)
         docs = {"birchbox": self.roster_of("birchbox"), "oakbox": self.roster_of("oakbox")}
         self.assertEqual(f.primaries(docs, time.time()), ["oakbox"])   # one main machine again
         self.assertEqual(self.get("birchbox", "users.json")["users"]["dave"]["home_box"], "oakbox")
@@ -1667,9 +1724,11 @@ class Abandon(TwoMachines):
         res = self.abandon(force=True)
         self.assertTrue(res["ok"], res)
         self.assertFalse(self.state("birchbox").get("pending"))
-        with self.on("birchbox") as cfg:
-            self.assertEqual(adm.handover_not_ready(cfg, "birchbox", "oakbox"), "")   # it can hand over again
         self.assertIn("No hand-over is waiting", self.abandon()["error"])
+        self.assertIn("hasn't answered", self.not_ready())   # still asked at every sync
+        self.assertTrue(self.abandon(force=True)["ok"])   # forced again, naming it: no longer asked
+        self.assertEqual(self.watched(), [])
+        self.assertEqual(self.not_ready(), "")   # it can hand over again
 
     def test_a_given_up_hand_over_the_new_machine_never_took_is_forgotten(self):
         self.pending_and_gone()
@@ -1683,14 +1742,56 @@ class Abandon(TwoMachines):
     def test_box_command(self):
         box = load_box()
         sent = []
-        for argv in (["machines", "main", "--abandon"], ["machines", "main", "--abandon", "--force"]):
+
+        def run(argv):
             a = box.build_parser().parse_args(argv)
             with mock.patch.object(box.sb, "admin_users", lambda cfg: [box.ME.pw_name]), \
                     mock.patch.object(box, "admin_request", lambda req, wait: sent.append(req) or
-                                      {"ok": True, "message": "given up"}), contextlib.redirect_stdout(io.StringIO()):
+                                      {"ok": True, "message": "given up"}), \
+                    mock.patch.object(box.sys.stdin, "isatty", lambda: False), contextlib.redirect_stdout(io.StringIO()):
                 a.fn(a)
+        run(["machines", "main", "--abandon"])
+        for argv, why in ((["machines", "main", "--abandon", "--force"], "usage"),
+                          (["machines", "main", "--abandon", "--force", "oakbox"], "redone on oakbox")):
+            with self.assertRaises(SystemExit) as e:   # forced: the name, and a yes to what it costs
+                run(argv)
+            self.assertIn(why, str(e.exception.code))
+        run(["machines", "main", "--abandon", "--force", "oakbox", "--yes"])
         self.assertEqual(sent, [{"action": "machines", "op": "abandon"},
-                                {"action": "machines", "op": "abandon", "force": True}])
+                                {"action": "machines", "op": "abandon", "force": True, "box": "oakbox"}])
+
+    def test_the_answer_to_take_main_was_lost(self):
+        # take-main reached oakbox (it is taking over) but its answer never came back; oakbox can't be reached now
+        # and the roster birchbox has of it, from after the start, still says secondary
+        self.run_jobs = False
+        real = adm.power_ask
+
+        def lost(cfg, to, op, *a, **kw):
+            res = real(cfg, to, op, *a, **kw)
+            return {"ok": False, "error": "timed out"} if op == "take-main" else res
+        with mock.patch.object(adm, "power_ask", lost):
+            self.handover()
+        self.assertEqual(self.state("oakbox")["state"], "taking")
+        hs = self.state("birchbox")
+        self.assertTrue(hs.get("asked") and not hs.get("accepted"))
+        self.m["oakbox"]["down"] = True
+        self.set_roster(ts=int(hs["started"]) + 60)
+        self.assertIn("it was asked to take over", self.abandon()["error"])
+        self.assertTrue(self.state("birchbox").get("pending"))
+
+    def test_a_machine_that_moved_on_keeps_asking(self):
+        self.pending_and_gone()
+        self.assertTrue(self.abandon(force=True)["ok"])
+        with open(self.m["birchbox"]["conf"], "a") as fh:
+            fh.write("BOX_ROLE=secondary\n")   # set back by hand meanwhile
+        st = self.get("birchbox", os.path.join("fed", "state.json"))
+        hs = self.watched()[0]
+        st["docs"]["oakbox"] = dict(st["docs"]["oakbox"], role="primary", ts=int(time.time()),
+                                    handover={"from": "birchbox", "id": f.public_id(hs["hid"]), "at": hs["at"]})
+        with self.on("birchbox") as cfg:   # oakbox's roster says it took it; this machine can't step down any more
+            adm.fed_watch_abandoned(cfg, st, "birchbox", time.time(), {"dave": {"uid": 2000}})
+        self.assertEqual(len(self.watched()), 1)   # kept until it can be settled, not dropped
+        self.assertIn("isn't the main one any more", " ".join(st["log"]))
 
 
 @unittest.skipUnless(shutil.which("ssh-keygen"), "needs ssh-keygen")

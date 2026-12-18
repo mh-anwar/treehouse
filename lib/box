@@ -1837,7 +1837,7 @@ def machines_roles(a):
     mains = [m["name"] for m in res.get("machines") or [] if m.get("main")]
     print("main machine: " + (", ".join(mains) or "none known") + ". box machines main NAME moves that role "
           "(box help machines).")
-    for k in ("warning", "pending"):
+    for k in ("warning", "pending", "notes"):
         if res.get(k):
             print(res[k])
 
@@ -1850,7 +1850,23 @@ def machines_main(a):
     if ME.pw_name not in sb.admin_users(CFG):
         sys.exit("box machines main: only the owner can change which machine is the main one.")
     if getattr(a, "abandon", False):
-        res = admin_request({"action": "machines", "op": "abandon", **({"force": True} if a.force else {})}, 60)
+        req = {"action": "machines", "op": "abandon"}
+        if a.force:  # only for a machine gone for good: name it and say yes to what it costs
+            name = (a.key or "").lower()
+            if not name:
+                sys.exit("usage: box machines main --abandon --force NAME (the machine the hand-over went to)")
+            lost = (f"This machine stays the main one without {name}'s word that it didn't take over. If {name} did, "
+                    f"and comes back, this machine steps down then, and every account change made here meanwhile "
+                    f"has to be redone on {name}. No new hand-over starts until {name} answers.")
+            if not a.yes:
+                if a.json or not sys.stdin.isatty():
+                    sys.exit(f"Nothing changed. {lost} Tell the person; with their yes, run: box machines main "
+                             f"--abandon --force {name} --yes")
+                print(lost)
+                if input(f"Give up the hand-over to {name}? Type its name to confirm: ").strip().lower() != name:
+                    sys.exit("Nothing changed.")
+            req.update(force=True, box=name)
+        res = admin_request(req, 60)
         if a.json:
             print(json.dumps(res))
             sys.exit(0 if res.get("ok") else 1)
@@ -1859,7 +1875,7 @@ def machines_main(a):
         print(res.get("message"))
         return
     if not a.key:
-        sys.exit("usage: box machines main NAME  |  box machines main --abandon [--force]")
+        sys.exit("usage: box machines main NAME  |  box machines main --abandon [--force NAME]")
     name = a.key.lower()
     if not a.yes:
         if a.json or not sys.stdin.isatty():

@@ -351,22 +351,31 @@ NAME` (`box machines main NAME` for the owner), run on the primary:
    never taken as "never reached": the marker stays. While NAME can't be asked, NAME's roster (with this id's hash
    and `from` = this machine) can still settle it as done, but nothing is ever dropped without NAME's answer. The log
    says which answer it got (no answer, no record, still taking over).
-   While pending or stepping down, account changes on this machine are refused with "the main machine is moving to
-   NAME right now, try again in a few minutes" (sign-ups, invites, resume, access, `limits`); after 10 minutes
-   (`PAUSE_LONG_S`) the refusal points at `box machines` and `--abandon` instead. Suspend and remove go through
-   (shutting an account out never waits on another machine). At the step-down it compares `users.json` with the
-   digest taken when the package was built (the `welcome` mark, cleared by a friend's first visit, left out) and names
-   anything that changed anyway (event `main_handover_changed_since`), so the owner can redo it on NAME.
+   While pending or stepping down, every account change on this machine is refused with "the main machine is moving
+   to NAME right now, try again in a few minutes" (sign-ups, invites, suspend, resume, remove, access, `limits`);
+   after 10 minutes (`PAUSE_LONG_S`) the refusal points at `box machines` and `--abandon` instead. Suspend and remove
+   are refused too: NAME has the account from before, and this machine follows NAME afterwards (fed-sync would
+   resume or re-create it). A removal checks again under the account lock after copying the home (which runs outside
+   it), so a package made during the copy never has an account that is then deleted here. At the step-down it
+   compares `users.json` with the digest taken when the package was built (the `welcome` mark, cleared by a friend's
+   first visit, left out) and names anything that changed anyway (a hand edit; event `main_handover_changed_since`).
+   The step-down's notes go into the final hand-over record, so `box machines` shows them, and into fed-sync's log
+   when a sync stepped down.
    The state records `asked` just before the take-main goes out and `accepted` once NAME answers it.
    `box machines main --abandon` (owner, on the old primary) drops the marker and stays the main machine only with
    proof NAME didn't take over: NAME's own main-check answer (failed, or no record while a secondary), or, when NAME
    can't be reached and was never asked, a roster from NAME newer than the hand-over's start showing a secondary
    without it (an older roster proves nothing). `--abandon --force` (NAME gone for good) skips that proof, never an
-   answer or roster saying NAME took over. Abandoning writes the hand-over (id, digest, invites) to
-   `fed/handover-abandoned.json` (the last 5) and clears `to`/`hid` from the state, so the roster stops saying it was
-   handed over. Every fed-sync, before publishing, asks NAME about each one (`fed_watch_abandoned`, main-check or
-   NAME's roster): if NAME took it after all, this machine steps down (`fed_step_down`, with the saved state) and
-   logs it loudly (event `main_handover_abandoned_but_taken`); if NAME says it never took it, it is forgotten.
+   answer or roster saying NAME took over. It names the machine (`--abandon --force NAME`) and `box` asks for a yes
+   that says what is lost; plain refusals don't suggest it. When NAME didn't answer, abandoning writes the hand-over
+   (id, digest, invites) to `fed/handover-abandoned.json` (the last 5); either way it clears `to`/`hid` from the state,
+   so the roster stops saying it was handed over. Every fed-sync, before publishing, asks NAME about each one
+   (`fed_watch_abandoned`, main-check or NAME's roster): if NAME took it after all, this machine steps down
+   (`fed_step_down`, with the saved state) and says so loudly: fed-sync's log, the event
+   `main_handover_abandoned_but_taken` with the accounts changed here since, and `box machines`. If NAME says it never
+   took it, it is forgotten. If this machine can't step down any more (not the main one), the entry is kept. While
+   any is unanswered, `handover_not_ready` refuses a new hand-over (it could make two main machines); with no
+   hand-over waiting, `--abandon --force NAME` again stops asking NAME.
    On the old primary the hand-over itself runs as a job too: the admin daemon's `machines main` only checks and
    starts `sharedbox-admin fed-handover-job` (state in `fed/handover-run.json`), and `box machines main` follows it
    with `machines main-status` requests for up to 11 minutes (above the worst case of about 7), so joins, dashboard
