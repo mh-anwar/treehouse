@@ -134,6 +134,7 @@ class SyncAndScript(unittest.TestCase):
         self.assertTrue(os.path.exists(os.path.join(home, "rel", "sub", "prepped")))
         with open(os.path.join(home, "rel.prep")) as f:
             self.assertEqual(f.read().strip(), "k1")
+        self.assertTrue(os.path.exists(os.path.join(home, "rel.used")))  # the weekly clean's "last used" stamp
         os.remove(os.path.join(home, "rel", "sub", "prepped"))
         run_script(s, home)
         self.assertFalse(os.path.exists(os.path.join(home, "rel", "sub", "prepped")), "prep re-ran with same key")

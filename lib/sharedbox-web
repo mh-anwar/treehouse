@@ -1809,6 +1809,14 @@ def box_summary():
          "people": active_people(rows),
          "dashboard": PUBLIC + "/_box/me" if PUBLIC else f"http://{ip}:{CFG['WEB_PORT']}/",
          "t3": "" if not t3.isdigit() else PUBLIC + "/_box/app" if PUBLIC else f"http://{ip}:{t3}"}
+    # agent balancing on the other machines (lib/sbbalance.py): memory pressure, free memory and how many agents run
+    d["psi_mem"] = round(b["psi_mem"], 1)
+    d["load5"] = round(b["loadavg"][1], 2)
+    d["mem_avail_b"] = b["mem_avail"]
+    try:
+        d["agents"] = len(sb.agent_processes())
+    except OSError:
+        d["agents"] = None
     # every account's T3 Code version and state (the janitor tick's t3.json): the owner's Machines card shows drift
     t3s = sb.read_json(sb.T3_STATE, {}) or {}
     d["checks"] = sbcheckq.checks_summary(sbcheckq.read_state())

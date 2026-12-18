@@ -81,7 +81,14 @@ def local_summary(sb, name):
     mem = round(100 * (1 - b["mem_avail"] / b["mem_total"]), 1) if b["mem_total"] else None
     free = round(100 * b["disk_free"] / b["disk_total"], 1) if b.get("disk_total") else None
     return {"v": 1, "name": name, "ncpu": b["ncpu"], "load1": round(b["loadavg"][0], 2), "level": b["level"],
-            "mem": mem, "disk_free": free, "checks": sbcheckq.checks_summary(sbcheckq.read_state())}
+            "mem": mem, "disk_free": free, "checks": sbcheckq.checks_summary(sbcheckq.read_state()),
+            "psi_mem": round(b["psi_mem"], 1), "load5": round(b["loadavg"][1], 2), "mem_avail_b": b["mem_avail"], "mem_total_b": b["mem_total"]}
+
+
+def self_name_of(sb, boxes):
+    """This machine's name in BOXES (by its Tailscale IP), else its short hostname."""
+    my_ip = sb.tailscale_ip4()
+    return next((n for n, ip in boxes.items() if ip == my_ip), socket.gethostname().split(".")[0])
 
 
 def auto_prep(root):
@@ -318,7 +325,9 @@ def remote_script(rel, sub, cmd, env=None, prep="", key=""):
     q = shlex.quote
     envs = " ".join(f"{k}={q(str(v))}" for k, v in (env or {}).items())
     where = rel if sub in ("", ".") else f"{rel}/{sub}"
-    lines = [f"cd ~/{q(where)} || exit 97"]
+    # the stamp next to the mirror says when it was last used: the weekly clean removes mirrors unused for
+    # MIRROR_KEEP_DAYS (lib/sbweekly.py mirror_targets)
+    lines = [f"cd ~/{q(where)} || exit 97", f"touch ~/{q(rel)}.used 2>/dev/null"]
     if prep:
         lines += [f'if [ "$(cat ~/{q(rel)}.prep 2>/dev/null)" != {q(key)} ]; then',
                   f"  echo {q('box run: preparing (' + prep[:60] + ')')} >&2",

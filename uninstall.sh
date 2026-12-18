@@ -105,6 +105,15 @@ fi
 # box tuning: back to the kernel's defaults at the next reboot (nothing is changed on the running system)
 rm -f /etc/sysctl.d/60-sharedbox-*.conf /etc/modules-load.d/sharedbox-bbr.conf /etc/apt/apt.conf.d/60-sharedbox-updates /etc/modprobe.d/60-sharedbox-wifi.conf
 if [[ -e /swap.treehouse ]]; then swapoff /swap.treehouse 2>/dev/null && rm -f /swap.treehouse; fi
+# treehouse's Claude Code hooks (command guard, agent balancing) point into what goes next: take them out of every
+# account's settings, AS that account (never root editing someone's home); everything else in the file stays
+if [[ -f /usr/lib/sharedbox/sbhooks.py ]]; then
+    while IFS=: read -r name _ uid _ _ home _; do
+        if (( uid >= 1000 && uid < 60000 )) && [[ -f $home/.claude/settings.json ]]; then
+            runuser -u "$name" -- python3 -I /usr/lib/sharedbox/sbhooks.py remove || true
+        fi
+    done < <(getent passwd)
+fi
 rm -rf /usr/lib/sharedbox /usr/share/sharedbox
 # test/build container limit and `heavy`: only our own links go (someone's own file there stays)
 for n in docker heavy; do

@@ -753,7 +753,8 @@ class Boxes(unittest.TestCase):
         self.assertEqual(set(json.loads(r["body"])), {"v", "name", "version", "ncpu", "load1", "level", "mem",
                                                       "disk_free", "dashboard", "t3", "cpu", "mem_used_b",
                                                       "mem_total_b", "disk_free_b", "disk_total_b", "people",
-                                                      "t3_target", "t3_accounts", "checks"})
+                                                      "t3_target", "t3_accounts", "checks", "psi_mem",
+                                                      "load5", "mem_avail_b", "agents"})
         # per user only the names of who's active now (the Machines tab's "Active now") and which T3 Code version
         # each account runs (the owner's Machines card), never their usage
         self.assertIsInstance(json.loads(r["body"])["people"], list)
