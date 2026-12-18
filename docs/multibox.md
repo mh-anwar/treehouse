@@ -283,3 +283,151 @@ On its first `fed-sync`, a box pins the key of every BOXES peer it doesn't trust
 over Tailscale, which authenticates which machine owns an IP). Pinned keys are never replaced automatically; a
 changed key is logged in `fed-status` and needs `sharedbox-admin fed-trust '<line>'` by hand. The manual
 fed-key / fed-trust steps above are only needed for that case. Still set `BOX_ROLE=secondary` on secondaries.
+
+### Moving the main role (`box machines main NAME`)
+Flipping `BOX_ROLE` by hand on two machines is not enough: the roster has no emails (the public front door matches
+friends by email through `users.json`), every copy's `home_box` still names the old primary (so the others report
+"a local account here, not a copy" conflicts and stop following suspends and limits), and while both machines say
+primary every secondary used to apply both rosters. So the move is one command, `sharedbox-admin fed-handover --to
+NAME` (`box machines main NAME` for the owner), run on the primary:
+1. Preflight, read-only: NAME is in BOXES and answers a signed `main-check` (power request namespace), is a
+   secondary, follows exactly this machine (`followed_primaries`), runs the same installed commit (`update.json`;
+   `--force` skips that check and nothing else) and already has a copy of every active friend with the same uid whose
+   `home_box` is this machine (`sbfed.merge_handover` on the uids and homes it reports). A pending hand-over is
+   always refused, with or without `--force`.
+2. Under the fed lock (fed-sync's roster write and its account copying take it too, and re-check the role, so a sync
+   never republishes the old role or copies accounts mid-hand-over; the role and pending mark are re-checked after
+   the lock is taken): a package (`sbfed.build_handover`: `users.json` records, `shared.json`, the skills catalog as
+   the files `box skills share` sends, open invite records) carrying a fresh 128-bit secret id is signed with the
+   roster key and written to `/var/lib/sharedbox/fed/handover.json` (root:web user 0640). sharedbox-web serves it at
+   `GET /api/peer/handover?id=ID` only when the id matches (`hmac.compare_digest`) and the caller's address is
+   NAME's; every refusal is the same 404, so the endpoint tells nothing to anyone else (any account on NAME shares
+   its address; only root there gets the id). The pending marker (`fed/handover-state.json`, 0600) holds the id, and
+   `at` is the package's timestamp (this machine's clock, so both sides compare times from one clock). Rosters
+   carry only `sbfed.public_id(id)`, a hash; while the hand-over is pending or stepping down the record says
+   `{"to": NAME, "id": hash, "pending": true}` ("handing over"), so `sbfed.handed_over` doesn't re-home anything yet
+   and `sbfed.superseded` lets a third machine follow NAME once NAME's roster says it took over from this id.
+   The package and the pending marker are built under the account lock (below), with a digest of `users.json`.
+3. A signed `take-main` asks NAME to take it. NAME first settles any take-over a crash left behind
+   (`handover_recover`), then refuses unless it is a secondary following exactly the sender and no other take-over is
+   unsettled (a live job is never replaced, however long it runs). It writes `state: taking` (with the job's unit
+   name) and starts `sharedbox-admin fed-take-main` with `systemd-run` (the id lives in its root-only state file,
+   never on a command line), then answers at once, well within sharedbox-web's 60 s wait. The job, under the fed lock:
+   fetches the package (16 MiB cap), verifies the signature for the sender's name, checks kind, sender, recipient, id
+   and age (10 min), and merges the records (refusing the whole thing on a uid mismatch, an active friend it has no
+   copy of, or a local record whose `home_box` is not the sender; suspended friends never copied stay on the old
+   machine). Then, journaled:
+   - backup of `users.json`, `shared.json` and the config (`fed/handover-backup-*`, for a person to look at; the
+     newest 5 are kept, older ones are deleted);
+   - `state: applying` with the plan, entry by entry (`take_plan`): each account record it changes (old and new),
+     the account comments it changes (old text), the group servers, skills (with a digest of their content) and
+     invites it adds (only ones not here yet), and the marker `OLD (hand-over)` the group servers are adopted with;
+   - the changes: records, comments, group servers (unit files written, not enabled or started; ports anything
+     listens on are avoided), skills (through `share_skill`), invites;
+   - `state: done` (with `taken`, `at`), the id added to `fed/handover-history.json` (the last 20 completed
+     take-overs), then `BOX_ROLE=primary`, then `switched`, then the roster is re-signed.
+   Reading the records, planning and writing them happen inside the account lock (`account_lock`: flock on
+   `.accounts.lock`, taken after the fed lock, by every read-modify-write of `users.json` in the admin daemon and the
+   web portal: sign-ups and invites (the account and its welcome mark in one go), suspend/resume/remove, access,
+   limits, fed-sync's account copying), so nothing changes them in between. Removing a friend copies and deletes
+   the home outside it (minutes for a big home; the record keeps the name and uid taken until then) and takes it
+   only for the final registry write. An error undoes it entry by entry (`handover_undo`): an account record only if it is still the one the
+   hand-over wrote, a comment only if it still says `sharedbox`, a group server only if its registry entry is still
+   the hand-over's marker (`sbshared.forget_adopted`, which also removes a unit file written before the registry and
+   half-written files), a skill only if its content digest still matches (and the half-written copy of one), invites
+   by hash. Whatever else changed meanwhile (a friend who signed up, a config setting, a friend's server or skill of
+   the same name) stays. Then it records `failed`. Every state write checks it still belongs to this job's id.
+   main-check reports `done` only once `switched` is set, and lists the completed ids from the history, so the old
+   primary still learns its hand-over finished after NAME handed the role on or got it back.
+4. The old primary polls `main-check` (every 3 s, up to 4 min). On `done` it steps down (`fed_step_down`), journaled:
+   backup, then `stepping` with the friends NAME took, then `home_box=NAME` on those friends, their comments,
+   deleting the moved invites (`gate_delete`), `BOX_ROLE=secondary`, the final `{"to": NAME, ...}` record (pending
+   cleared), the re-signed roster and a fed-sync. Each step is idempotent. The result says to move the public site now
+   and that `box machines main OLD` on NAME is the only clean undo, and names skill files that weren't text (they
+   stay). On `failed`, the marker is cleared and nothing changed. Otherwise the marker stays pending, and every
+   fed-sync (whatever the role) asks NAME's `main-check` under the fed lock, first thing, before it publishes a
+   roster: done (now, or in NAME's history) steps down; failed, or "a secondary with no record of this id" (the
+   take-main never reached it), drops the marker and deletes the package file. A main machine without a record is
+   never taken as "never reached": the marker stays. While NAME can't be asked, NAME's roster (with this id's hash
+   and `from` = this machine) can still settle it as done, but nothing is ever dropped without NAME's answer. The log
+   says which answer it got (no answer, no record, still taking over).
+   While pending or stepping down, every account change on this machine is refused with "the main machine is moving
+   to NAME right now, try again in a few minutes" (sign-ups, invites, suspend, resume, remove, access, `limits`);
+   after 10 minutes (`PAUSE_LONG_S`) the refusal points at `box machines` and `--abandon` instead. Suspend and remove
+   are refused too: NAME has the account from before, and this machine follows NAME afterwards (fed-sync would
+   resume or re-create it). A removal checks again under the account lock after copying the home (which runs outside
+   it), so a package made during the copy never has an account that is then deleted here. At the step-down it
+   compares `users.json` with the digest taken when the package was built (the `welcome` mark, cleared by a friend's
+   first visit, left out) and names anything that changed anyway (a hand edit; event `main_handover_changed_since`).
+   The step-down's notes go into the final hand-over record, so `box machines` shows them, and into fed-sync's log
+   when a sync stepped down.
+   The state records `asked` just before the take-main goes out and `accepted` once NAME answers it.
+   `box machines main --abandon` (owner, on the old primary) drops the marker and stays the main machine only with
+   proof NAME didn't take over: NAME's own main-check answer (failed, or no record while a secondary), or, when NAME
+   can't be reached and was never asked, a roster from NAME newer than the hand-over's start showing a secondary
+   without it (an older roster proves nothing). `--abandon --force` (NAME gone for good) skips that proof, never an
+   answer or roster saying NAME took over. It names the machine (`box machines main NAME --abandon --force`) and `box` asks for a yes
+   that says what is lost; plain refusals don't suggest it. When NAME didn't answer, abandoning writes the hand-over
+   (id, digest, invites) to `fed/handover-abandoned.json` (the last 5); either way it clears `to`/`hid` from the state,
+   so the roster stops saying it was handed over. Every fed-sync, before publishing, asks NAME about each one
+   (`fed_watch_abandoned`, main-check or NAME's roster): if NAME took it after all, this machine steps down
+   (`fed_step_down`, with the saved state) and says so loudly: fed-sync's log, the event
+   `main_handover_abandoned_but_taken` with the accounts changed here since, and `box machines`. If NAME says it never
+   took it, it is forgotten. If this machine can't step down any more (not the main one), the entry is kept. While
+   any is unanswered, `handover_not_ready` refuses a new hand-over (it could make two main machines); with no
+   hand-over waiting, `main NAME --abandon --force` again stops asking NAME, only while NAME can't be asked and its last
+   roster shows neither the main role nor that hand-over (if NAME answers, the next sync settles it); `box` asks for
+   a yes saying that two main machines would not be fixed automatically. A suspend or removal refused after a long
+   wait (`PAUSE_LONG_S`, NAME already asked) names `main NAME --abandon --force` and its cost. `public_invite` re-checks the
+   pause and mints under the account lock (taking the email off the allow list again if refused), so an invite is
+   either in the package or not made. An aborted removal puts the account back in the SSH group only if it is
+   active.
+   On the old primary the hand-over itself runs as a job too: the admin daemon's `machines main` only checks and
+   starts `sharedbox-admin fed-handover-job` (state in `fed/handover-run.json`), and `box machines main` follows it
+   with `machines main-status` requests for up to 11 minutes (above the worst case of about 7), so joins, dashboard
+   actions and power requests are never held up meanwhile. A run whose job died is reported as stopped.
+   Crash recovery (`handover_recover`, at every fed-sync, every main-check and before a new take-over or hand-over;
+   under the fed lock, which a dead job no longer holds): on NAME, `taking` whose unit isn't running (after a
+   minute's grace) becomes `failed` (nothing had changed); `applying` is undone from its journal and becomes
+   `failed`; `done` without `switched` is rolled forward (role switched, roster re-signed). On the old primary,
+   `stepping` is redone, and a `handover-run.json` still saying running whose job is gone (a reboot) is marked
+   stopped. tests/test_handover.py (CrashSafety) wraps the file primitives (`os.replace`, `os.rename`, `os.unlink`,
+   `os.rmdir`, `shutil.rmtree`) and the faked `systemctl`, `usermod` and `gate_delete`, so every durable change is a
+   kill point without a hand-kept list. It kills each machine before each one, during the old primary's step-down
+   redo, the new one's role switch and its undo, and during recovery itself: once by raising an exception (finally
+   blocks run) and once with `os._exit` in a forked process (they don't). The machines then run the real fed-sync and
+   must end with exactly one main machine, nothing pending, and every file matching either all of the hand-over or
+   none of it. Which files to compare comes from the whole tree of both machines against the snapshot from before
+   the run (JSON by value), so a new write anywhere is compared without a list to keep: only the run's own
+   bookkeeping (fed state, rosters, hand-over journal and history, backups, locks) may differ when nothing was handed
+   over, and only the hand-over's own files when it was. A threaded test runs a recovery against a sign-up and
+   checks both land.
+5. Every other secondary: `sbfed.primaries` drops primary P's claim only when P has been silent for 15 min, another
+   fresh primary's roster says it took over from P, that `at` is not in the future (plus clock skew), and P's newest
+   roster is no newer than `at`, so a rogue `from` claim can't hide a live primary. `plan_accounts` gets the peers'
+   rosters and turns a copy whose `home_box` is the old primary into a `rehome` (registry and passwd comment) only
+   when the old primary's own roster says it handed the role to the upstream primary (ids must match). Two primaries
+   that neither supersedes: no secondary follows either; fed-sync logs it once, `fed-status` and `box machines`
+   show it.
+Undo: `box machines main OLD` on NAME. Restoring the `handover-backup-*` files by hand only changes one machine;
+every third machine's copies already point at NAME and won't move back.
+A third machine re-homes its copies only on the old primary's own roster. If the old primary stays off after the
+hand-over, the third machine keeps reporting those friends as "not a copy from NAME" conflicts and changes nothing
+for them (suspends and limits from NAME wait) until the old primary is back and publishes its roster.
+Not moved: homes, group servers' folders, the public site's config and token files, mail and Telegram settings,
+the owner's own services. The public site, mail and Telegram should move right away (until then invites and
+sign-ups fail); the rest are copies of files the agent makes by hand (rsync while the friends' sessions are
+stopped), then the installer on both machines. The public site guard (`sharedbox-admin cloudflare guard`, run by
+install.sh before it starts the tunnel connector) refuses when either source says another machine runs it:
+Cloudflare's list of the tunnel's live connectors, or another machine's roster from the last 15 minutes whose
+`public` names this tunnel id (or `true` from an older version); the roster still says so while that machine's
+connector is briefly reconnecting and Cloudflare lists none. This machine's own connector ids since this boot
+(cloudflared's "Generated Connector ID" log lines, `journalctl -b`) are not counted: a connector that just stopped
+stays listed for about a minute, and machines behind one router share their public address, so the id, not the
+address, tells them apart. Exit 0 allows, 1 refuses (the installer disables an already enabled connector unit),
+2 means it couldn't tell (the log unreadable while Cloudflare lists connectors, or the check itself failed): the
+installer then leaves the unit as it is, so not knowing never switches the public site off.
+`install.sh --take-over-public-site` and `cloudflare enable --take-over` override. The crash-fixing agent runs only
+on the primary, so it follows the role. When the owner
+account changes on a machine to another account that exists there, the old owner's sb-t3 (t3-managed mark) is stopped and disabled by its own tick
+(t3-retired mark, data kept), so the new owner's T3 can take the owner's T3 port.

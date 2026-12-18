@@ -9,6 +9,7 @@ Stdlib only. The read side is safe to import unprivileged; the write side assume
 
 import argparse
 import fcntl
+import glob
 import grp
 import os
 import pwd
@@ -272,14 +273,31 @@ def save(reg):
     sb.write_json(sb.SHARED_JSON, reg, mode=0o644)
 
 
-def _free_port(cfg, reg, want=None, keep=None):
+def listening_ports(paths=("/proc/net/tcp", "/proc/net/tcp6")):
+    """TCP ports something on this machine listens on (any account, any address)."""
+    out = set()
+    for p in paths:
+        try:
+            with open(p) as f:
+                next(f, None)
+                for line in f:
+                    parts = line.split()
+                    if len(parts) > 3 and parts[3] == "0A":
+                        out.add(int(parts[1].rsplit(":", 1)[1], 16))
+        except (OSError, ValueError):
+            continue
+    return out
+
+
+def _free_port(cfg, reg, want=None, keep=None, busy=()):
     lo, hi = port_range(cfg)
-    used = {r.get("port") for n, r in reg.items() if n != keep}
+    used = {r.get("port") for n, r in reg.items() if n != keep} | set(busy)
     if want is not None:
         if not isinstance(want, int) or isinstance(want, bool) or not lo <= want <= hi:
             return None, f"port must be in the shared range {lo}-{hi}"
         if want in used:
-            return None, f"port {want} is taken by another shared server"
+            return None, (f"port {want} is taken by another shared server" if want not in busy else
+                          f"port {want} is in use on this machine")
         return want, None
     p = next((p for p in range(lo, hi + 1) if p not in used), None)
     return (p, None) if p else (None, f"no free port left in {lo}-{hi}")
@@ -422,6 +440,98 @@ def _handle(cfg, user, action, name, req):
 
 
 KEEP_DROPIN = "[Service]\nRestart=always\nManagedOOMPreference=omit\nOOMScoreAdjust=0\n"
+
+
+def adopt(cfg, servers, by="handover"):
+    """The main role moved here (sharedbox-admin fed-handover): the old main machine's group servers join this
+    machine's registry with the same port, command and description. A server whose command is set gets its unit
+    file, neither enabled nor started: its code is still on the old machine, so it starts when someone copies the
+    folder over and runs `box shared start NAME`. A server already here keeps this machine's record; a port taken
+    here (by a group server, or anything listening on it) gets a free one. Returns (added, notes)."""
+    added, notes = [], []
+    busy = listening_ports()  # something here (anyone's server) may already listen on the old machine's port
+    os.makedirs(os.path.dirname(LOCK), exist_ok=True)
+    with open(LOCK, "a") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        reg = registry()
+        units = False
+        for name, rec in sorted((servers or {}).items()):
+            if not NAME_RE.match(name) or not isinstance(rec, dict) or name in reg:
+                continue
+            cmd = rec.get("cmd") if isinstance(rec.get("cmd"), list) else []
+            port, err = _free_port(cfg, reg, rec.get("port") if isinstance(rec.get("port"), int) else None,
+                                   busy=busy)
+            if err:
+                port, err = _free_port(cfg, reg, busy=busy)
+                if err:
+                    notes.append(f"{name}: {err}")
+                    continue
+                notes.append(f"{name}: port {rec.get('port')} is taken here, so it has port {port} now")
+            desc, derr = check_desc(rec.get("desc"))
+            new = {"port": port, "cmd": [], "desc": desc if not derr else "", "created_by": str(rec.get("created_by")
+                   or by)[:32], "created": int(rec.get("created") or time.time()), "updated_by": by,
+                   "updated": int(time.time())}
+            if cmd and not check_cmd(cmd):
+                exe, err = resolve_exe(cfg, name, cmd[0])
+                if err:
+                    notes.append(f"{name}: {err}; set its command again with box shared set")
+                else:
+                    ensure_base(cfg)
+                    _write(os.path.join(SYSTEMD_DIR, unit(name)), render_unit(cfg, name, [exe] + cmd[1:], port))
+                    _write_dropin(unit(name))
+                    new["cmd"] = list(cmd)
+                    units = True
+            reg[name] = new
+            added.append(name)
+        save(reg)
+        if units:
+            _sctl("daemon-reload")
+    return added, notes
+
+
+def forget_adopted(names, marker):
+    """Undo adopt() for the servers in `names` that it added with updated_by == marker: their registry entries,
+    unit files and drop-ins. A server of the same name someone made meanwhile (another updated_by) is kept. A unit
+    file without a registry entry is adopt's own (it writes units before it saves the registry). Returns the names
+    removed."""
+    gone = []
+    os.makedirs(os.path.dirname(LOCK), exist_ok=True)
+    with open(LOCK, "a") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        reg = registry()
+        units = False
+        for name in names:
+            if not NAME_RE.match(str(name)):
+                continue
+            rec = reg.get(name)
+            if rec is not None and (not isinstance(rec, dict) or rec.get("updated_by") != marker):
+                continue
+            if rec is not None:
+                del reg[name]
+                gone.append(name)
+            u = os.path.join(SYSTEMD_DIR, unit(name))
+            # its drop-in folder is adopt's alone (no registry entry is left to rewrite it), half-written files too
+            for path in [u, os.path.join(u + ".d", "50-keep-running.conf")] + glob.glob(os.path.join(u + ".d", ".tmp-sb-*")):
+                try:
+                    os.unlink(path)
+                    units = True
+                except FileNotFoundError:
+                    pass
+            try:
+                os.rmdir(u + ".d")
+            except OSError:
+                pass
+        for tmp in glob.glob(os.path.join(SYSTEMD_DIR, ".tmp-sb-*")):  # left by a writer killed mid-write (a
+            try:                                                       # live one is done within a second)
+                if time.time() - os.lstat(tmp).st_mtime > 60:
+                    os.unlink(tmp)
+            except OSError:
+                pass
+        if gone:
+            save(reg)
+        if units:
+            _sctl("daemon-reload")
+    return gone
 
 
 def _write_dropin(u):

@@ -127,12 +127,16 @@ def own_keys(authorized_text):
 
 # ---------- roster ----------
 
-def build_roster(box, box_role, users, serial, now, host_key="", packages=None, power=None, holds=None):
+def build_roster(box, box_role, users, serial, now, host_key="", packages=None, power=None, holds=None,
+                 handover=None, public=False):
     """users: {name: {uid, status, home, limits, keys}}. Keys are cleaned here; bad entries dropped.
     packages: {"family": "debian"|"arch", "names": [...]}: system packages installed on request here (tools.local),
     so the other machines install them too and agents find the same tools everywhere.
     power: this machine's wired ports and LANs (sbpower.self_report), so the others can turn it on after it's off;
-    holds: {box: {at, by}} machines turned off on purpose, so a machine that was off at the time learns it too."""
+    holds: {box: {at, by}} machines turned off on purpose, so a machine that was off at the time learns it too.
+    handover: the last move of the main role this machine took part in ({"to"|"from": box, "at", "id"}), so the
+    other machines know which of two main machines is the current one (primaries) and re-home their copies.
+    public: this machine runs the public site's tunnel connector, so no other machine starts one too."""
     out = {}
     for name, u in sorted(users.items()):
         if not NAME_RE.fullmatch(name) or not isinstance(u.get("uid"), int):
@@ -153,6 +157,11 @@ def build_roster(box, box_role, users, serial, now, host_key="", packages=None, 
         doc["holds"] = {n: {"at": int(h.get("at") or 0), "by": str(h.get("by") or "")[:64],
                             **({"cleared": int(h["cleared"])} if isinstance(h.get("cleared"), (int, float)) else {})}
                         for n, h in list(holds.items())[:32] if isinstance(h, dict) and NAME_RE.fullmatch(str(n))}
+    h = clean_handover(handover)
+    if h:
+        doc["handover"] = h
+    if public:  # the tunnel id it runs (True when it doesn't know it)
+        doc["public"] = public if isinstance(public, str) and re.fullmatch(r"[A-Za-z0-9-]{1,64}", public) else True
     return doc
 
 
@@ -206,12 +215,15 @@ def fresh(doc, now):
     return isinstance(doc, dict) and now - int(doc.get("ts") or 0) <= MAX_AGE
 
 
-def plan_accounts(upstream, local, passwd, uid_lo, uid_hi):
+def plan_accounts(upstream, local, passwd, uid_lo, uid_hi, peers=None):
     """What a secondary does to match the primary's roster `upstream`. Never deletes.
 
     local:  this machine's registry records {name: {uid, status, home_box}} (only friends' accounts)
     passwd: {name: uid} of every account on this machine (plus groups' gids under the key "gid:<n>" -> name)
-    Returns [(action, name, detail)], action in create|resume|suspend|limits|conflict."""
+    peers:  the other machines' last good rosters: a copy whose home machine handed the main role to `upstream`'s
+            machine (handed_over) moves to the new main machine ("rehome", detail = the old home) instead of
+            being reported as a conflict.
+    Returns [(action, name, detail)], action in create|rehome|resume|suspend|limits|conflict."""
     box = upstream["box"]
     users = upstream.get("users") or {}
     uid_owner = {uid: n for n, uid in passwd.items() if not n.startswith("gid:")}
@@ -237,8 +249,12 @@ def plan_accounts(upstream, local, passwd, uid_lo, uid_hi):
                 out.append(("create", name, uid))
             continue
         if rec.get("home_box") != box:
-            out.append(("conflict", name, "a local account here, not a copy from " + box))
-            continue
+            old = rec.get("home_box")
+            if not old or not handed_over(old, upstream, (peers or {}).get(old)):
+                out.append(("conflict", name, "a local account here, not a copy from " + box))
+                continue
+            out.append(("rehome", name, old))
+            rec = dict(rec, home_box=box)
         if rec.get("uid") != uid:
             out.append(("conflict", name, f"uid differs (here {rec.get('uid')}, {box} {uid})"))
             continue
@@ -252,6 +268,172 @@ def plan_accounts(upstream, local, passwd, uid_lo, uid_hi):
         if rec.get("home_box") == box and name not in users and rec.get("status") == "active":
             out.append(("suspend", name, f"removed on {box} (home kept here)"))
     return out
+
+
+# ---------- moving the main role (sharedbox-admin fed-handover; `box machines main NAME`) ----------
+# The main machine (primary) signs a package with everything that only it keeps (full account records with the
+# emails the public front door matches, group servers, the skills catalog, open invites) and asks the new one to
+# take it. Both then say so in their rosters ("handover"), which is how every other machine learns it.
+
+HANDOVER_REL = "fed/handover.json"        # under STATE_DIR, root:<web user> 0640, only while a hand-over runs
+HANDOVER_STATE_REL = "fed/handover-state.json"   # under STATE_DIR, root 0600: this machine's last hand-over
+HANDOVER_MAX_BYTES = 16 << 20
+HANDOVER_TTL = 600        # a package older than this is refused
+HANDOVER_PENDING_S = 3600 # an unconfirmed hand-over: after this, the old main machine asks the new one directly
+OFFLINE_S = 900           # a machine whose newest roster is older than this is taken to be off (3 missed syncs)
+PUBLIC_FRESH_S = 900      # a roster's "public" (it runs the public site) counts only this long
+ID_RE = re.compile(r"[0-9a-f]{32}")
+SHARED_RE = re.compile(r"[a-z][a-z0-9-]{0,31}")
+
+
+def public_id(hid):
+    """What rosters show of a hand-over id. The id itself is the key to the package while the hand-over runs (only
+    root on the two machines knows it); rosters are readable by every account, so they carry a hash of it."""
+    import hashlib
+    return hashlib.sha256(("treehouse-handover:" + str(hid)).encode()).hexdigest()[:32]
+
+
+def clean_handover(h):
+    """The roster's "handover" field: {"to"|"from": box, "at": ts, "id": public_id}, or None. A main machine that is
+    still waiting for the new one's answer says {"to": box, "pending": true, ...}."""
+    if not isinstance(h, dict) or not ID_RE.fullmatch(str(h.get("id") or "")):
+        return None
+    side = "to" if "to" in h else "from"
+    if not NAME_RE.fullmatch(str(h.get(side) or "")) or not isinstance(h.get("at"), (int, float)):
+        return None
+    out = {side: h[side], "at": int(h["at"]), "id": h["id"]}
+    if side == "to" and h.get("pending") is True:
+        out["pending"] = True
+    return out
+
+
+def handed_over(old, new_doc, old_doc=None):
+    """Did machine `old` hand the main role to the machine whose roster is new_doc? Only `old`'s own signed roster
+    can say so: it is a secondary now that says "to": new (and, when both carry one, the same hand-over id). The new
+    main machine's "from" alone is never enough: any linked machine could claim it."""
+    if not isinstance(new_doc, dict) or new_doc.get("role") != "primary":
+        return False
+    if not isinstance(old_doc, dict) or old_doc.get("role") != "secondary":
+        return False
+    oh, nh = old_doc.get("handover") or {}, new_doc.get("handover") or {}
+    if oh.get("to") != new_doc.get("box") or oh.get("pending"):
+        return False
+    return not (nh.get("from") == old and nh.get("id") and oh.get("id") and nh["id"] != oh["id"])
+
+
+def public_sites(docs, now, me="", tunnel=""):
+    """The other machines whose recent roster (PUBLIC_FRESH_S) says they run the public site's tunnel connector
+    for this tunnel (rosters name it; a bare true from an older version counts for any tunnel)."""
+    out = []
+    for p, d in docs.items():
+        pub = d.get("public") if isinstance(d, dict) and p != me else None
+        if not pub or now - int(d.get("ts") or 0) > PUBLIC_FRESH_S:
+            continue
+        if pub is True or not tunnel or pub == tunnel:
+            out.append(p)
+    return sorted(out)
+
+
+def superseded(p, d, claims, now):
+    """Is main machine p's claim (its roster d) taken over by another main machine q's roster? Believed only while p
+    is silent since: q says it took over from p at a time no later than now (plus clock skew), p's newest roster is
+    no newer than that (both times are p's clock: q records the package's time), and p hasn't been heard from for
+    OFFLINE_S. While p keeps publishing as the main machine, both count (nobody is followed), except when p's own
+    roster says it is handing the role to q (pending, with the same id q says it took): then q's claim wins, as p
+    steps down as soon as it hears from q."""
+    ph = d.get("handover") or {}
+    if ph.get("pending") and ph.get("to") in claims and ph.get("to") != p:
+        qh = claims[ph["to"]].get("handover") or {}
+        if qh.get("from") == p and qh.get("id") == ph.get("id"):
+            return True
+    if now - int(d.get("ts") or 0) <= OFFLINE_S:
+        return False
+    for q, o in claims.items():
+        if q == p:
+            continue
+        h = o.get("handover") or {}
+        at = h.get("at")
+        if h.get("from") == p and isinstance(at, int) and at <= now + SKEW and int(d.get("ts") or 0) <= at:
+            return True
+    return False
+
+
+def primaries(docs, now):
+    """The machines (peer names) that are the main one per their fresh rosters, minus claims another main machine
+    took over while that machine was off (superseded), so a main machine turned off right after handing over
+    doesn't leave two. More than one name: the machines disagree, and nobody follows either (fed_sync)."""
+    claims = {p: d for p, d in docs.items() if isinstance(d, dict) and d.get("role") == "primary" and fresh(d, now)}
+    return sorted(p for p, d in claims.items() if not superseded(p, d, claims, now))
+
+
+def build_handover(frm, to, users, shared, skills, invites, now, hid):
+    """The signed package's document. users: the registry's records (as users.json has them, emails included);
+    shared: shared.json; skills: {name: {"by", "files": {relpath: {text, exec}}}} (what `box skills share` sends
+    root, so the new machine checks them the same way); invites: {sha256: record} (open ones)."""
+    return {"v": 1, "kind": "handover", "from": frm, "to": to, "ts": int(now), "id": hid,
+            "users": {n: r for n, r in (users or {}).items() if NAME_RE.fullmatch(n) and isinstance(r, dict)},
+            "shared": {n: r for n, r in (shared or {}).items() if SHARED_RE.fullmatch(n) and isinstance(r, dict)},
+            "skills": skills or {}, "invites": invites or {}}
+
+
+def check_handover(doc, frm, me, now, hid):
+    """(ok, why) for a package this machine fetched from `frm` after `frm` asked it to take hand-over `hid`."""
+    if not isinstance(doc, dict) or doc.get("v") != 1 or doc.get("kind") != "handover":
+        return False, "not a hand-over package"
+    if doc.get("from") != frm or doc.get("to") != me:
+        return False, f"made for {doc.get('to')!r} by {doc.get('from')!r}"
+    if doc.get("id") != hid or not ID_RE.fullmatch(str(hid or "")):
+        return False, "a different hand-over than the one asked for"
+    ts = doc.get("ts")
+    if not isinstance(ts, int) or ts > now + SKEW or now - ts > HANDOVER_TTL:
+        return False, "too old or from the future (clock?)"
+    for k in ("users", "shared", "skills", "invites"):
+        if not isinstance(doc.get(k), dict):
+            return False, f"no {k}"
+    return True, ""
+
+
+def merge_handover(users, local, passwd, uid_lo, uid_hi, frm):
+    """What this machine's account records become when it takes the main role from `frm`.
+
+    users: frm's records; local: this machine's; passwd: {name: uid} here.
+    Returns (records, taken, skipped, problems). records: the complete new registry "users" (this machine's
+    records not in the package are kept as they are); taken: the friends whose home is now this machine; skipped:
+    friends that stay where they are (suspended ones never copied here, and records frm itself only holds as copies
+    from elsewhere); problems: reasons to refuse the whole hand-over (an active friend not copied here yet, a uid
+    that differs, an account here that isn't a copy from frm)."""
+    out = {n: dict(r) for n, r in local.items()}
+    taken, skipped, problems = [], [], []
+    for name, rec in sorted(users.items()):
+        uid = rec.get("uid")
+        if rec.get("home_box") not in (None, "", frm):
+            skipped.append(name)  # frm's copy of someone homed elsewhere: not frm's to hand over
+            continue
+        if not NAME_RE.fullmatch(name) or not isinstance(uid, int) or not uid_lo <= uid <= uid_hi:
+            problems.append(f"{name}: not a friend account (uid {uid})")
+            continue
+        here = passwd.get(name)
+        if here is None:
+            if rec.get("status", "active") == "active":
+                problems.append(f"{name} has no account here yet (the next sync copies it; try again in a few "
+                                "minutes)")
+            else:
+                skipped.append(name)
+            continue
+        if here != uid:
+            problems.append(f"{name} has uid {here} here, {uid} there")
+            continue
+        if name not in local:
+            problems.append(f"{name} is an account here that isn't a copy of the friend's")
+            continue
+        if local[name].get("home_box") != frm:
+            problems.append(f"{name} here is not a copy from {frm}")
+            continue
+        new = {k: v for k, v in rec.items() if k != "home_box"}
+        new["uid"] = uid
+        out[name] = new
+        taken.append(name)
+    return out, taken, skipped, problems
 
 
 def merge_keys(local_uids, rosters, now):
@@ -409,12 +591,13 @@ def wire(doc, key_path, namespace=NAMESPACE):
     return {"doc": data.decode(), "sig": sign(data, key_path, namespace)}
 
 
-def unwire(w, signers_path, identity, namespace=NAMESPACE):
-    """(doc, why) from a peer's /api/peer/roster answer (or a signed power request: namespace treehouse-power)."""
+def unwire(w, signers_path, identity, namespace=NAMESPACE, max_bytes=MAX_BYTES):
+    """(doc, why) from a peer's /api/peer/roster answer (or a signed power request: namespace treehouse-power;
+    a hand-over package: max_bytes=HANDOVER_MAX_BYTES)."""
     if not isinstance(w, dict) or not isinstance(w.get("doc"), str) or not isinstance(w.get("sig"), str):
         return None, "not a signed roster"
     data = w["doc"].encode()
-    if len(data) > MAX_BYTES:
+    if len(data) > max_bytes:
         return None, "too big"
     if not verify(data, w["sig"], signers_path, identity, namespace):
         return None, "bad signature (or this machine doesn't trust that machine's key yet: sharedbox-admin fed-trust)"
@@ -463,6 +646,22 @@ def fetch(ip, port, timeout=5):
     except urllib.error.HTTPError as ex:
         return None, {403: "doesn't list this machine in BOXES", 404: "needs a treehouse update (or fed-init)"}.get(
             ex.code, f"error {ex.code}")
+    except Exception:  # noqa: BLE001 - refused, timeout, bad JSON
+        return None, "not reachable"
+
+
+def fetch_handover(ip, port, hid, timeout=60):
+    """The signed hand-over package the main machine at ip offers this machine (GET /api/peer/handover?id=HID,
+    served only to the machine it is meant for, with the hand-over's secret id, while the hand-over runs)."""
+    try:
+        url = f"http://{ip}:{port}/api/peer/handover?" + urllib.parse.urlencode({"id": hid})
+        with _OPENER.open(url, timeout=timeout) as r:
+            body = r.read(HANDOVER_MAX_BYTES + 1)
+        if len(body) > HANDOVER_MAX_BYTES:
+            return None, "too big"
+        return json.loads(body), ""
+    except urllib.error.HTTPError as ex:
+        return None, "nothing offered (the hand-over ended?)" if ex.code == 404 else f"error {ex.code}"
     except Exception:  # noqa: BLE001 - refused, timeout, bad JSON
         return None, "not reachable"
 

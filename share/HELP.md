@@ -504,6 +504,54 @@ isolation "shared" (the default) and create_threads work in this checkout, so th
 from its own copy, so push what the new agent needs first; projectId is per machine (leave it out or look it up
 there). In Claude Code a hook does the asking: while {host} is struggling, a new thread or worktree delegate without an
 environmentId is refused once per session, with the machine to use; make the call again to run it here anyway.
+Changing the main machine (owner only). One machine is the main one: invites and sign-ups happen there, it keeps
+the friends' full account records (with the emails the public site signs them in by), the group servers, the
+shared skills and open invites, and it alone runs the agent that fixes treehouse crashes. `box machines` (for the
+owner) ends with which machine is the main one, and warns when two say they are: then the others follow neither.
+`box machines main NAME`, run on the main machine, moves the role to NAME:
+1. It checks that NAME answers, is a secondary that follows this machine, runs the same treehouse version
+   (`--force` skips only this check) and already has a copy of every active friend's account, from this machine,
+   with the same user number. Nothing changes if any check fails.
+2. It signs a package with the records above, offers it only to NAME and only with a one-time secret id, and asks
+   NAME to take it. NAME answers at once and takes over in the background: it checks the signature, keeps a backup
+   of what it replaces, takes the records (friends' homes are now on NAME), adds the group servers (not started),
+   shared skills and invites, and becomes the main machine. If anything fails half way, NAME takes back what it
+   added, one entry at a time (a friend who signed up or a setting changed meanwhile stays), and stays a secondary.
+3. This machine waits up to 4 minutes for NAME to say it is done, then becomes a secondary whose friend accounts are
+   copies from NAME; the invites that moved are removed here. The other machines see both rosters within 5 minutes
+   and move their copies to NAME, only because this machine's roster says it handed the role to NAME.
+The hand-over runs in the background on both machines; `box machines main` follows it for up to 11 minutes. If NAME
+refuses or fails, nothing changes. If NAME hasn't finished in time, this machine stays the main one and asks NAME at
+every sync; it steps down only once NAME says it took over, and gives up only when NAME says it failed or never got
+the request (it never gives up while NAME can't be reached). Until then, every account change on this machine
+(sign-ups, invites, suspending, removing, access, limits) is refused with "try again in a few minutes": NAME has a
+copy from before, and this machine follows it afterwards, so a change made here would be undone. To suspend someone
+right away, do it on NAME once it is the main machine. If NAME is gone for good, `box machines main --abandon` on
+this machine drops the hand-over and keeps this machine the main one; it needs NAME's own word that it didn't take
+over. Only when NAME can't be reached and was already asked does `box machines main NAME --abandon --force` give it
+up without that, after the owner's yes: if NAME did take over and comes back, this machine becomes a secondary then
+and every account change made here meanwhile has to be redone on NAME (box machines lists them). Until NAME answers,
+this machine starts no new hand-over; the same command again with NAME, with no hand-over waiting, stops asking it,
+only while NAME can't be reached and shows no sign of having taken over (then two machines may say they are the main
+one, and nothing fixes that by itself). When someone must be locked out during a long wait, the refusal names the
+forced command and what it costs.
+A machine that is turned off, runs out of memory or
+restarts in the middle finishes or undoes its part at its next sync, so the two always end with one main machine. As
+an agent: run it without `--yes`, tell the person what moves, and only after their yes run
+`box machines main NAME --yes`.
+Right after it, move the public site, email and Telegram settings and their token files to NAME, clear them on the
+old machine and run the installer on both: until then friends still sign in through the old machine, but invites
+and sign-ups don't work. The public site refuses to start on NAME while Cloudflare or another machine's roster from
+the last 15 minutes shows the old machine still running it (if it can't tell, it leaves the public site as it is); the installer's
+`--take-over-public-site` overrides that once the old one is really off. Then, with the friends' sessions stopped,
+copy their home folders and the group servers' folders to NAME (then `box shared start SERVER` there), and make sure
+the owner's T3 and the owner's own servers run on NAME. Keep the old machine on until the others have synced: a third
+machine moves its copies of the friends' accounts to NAME only after it has seen the old machine's roster say so.
+While the old machine stays off, a third machine reports those accounts as conflicts and leaves them as they are,
+which is safe; it moves them as soon as the old machine is back. To undo, run `box machines main OLD` on NAME: that is the
+only clean way back. Restoring the backups by hand leaves every other machine's copies pointing at NAME.
+When the owner account on a machine changes to another account that exists there, the old owner's T3 gives up the
+owner's T3 port by itself at the next tick (its data is kept).
 
 @@ power
 Owner only: turning the machines on and off from another one. Treehouse never turns a machine off by itself.

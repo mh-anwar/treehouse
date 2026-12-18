@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIB = os.path.join(ROOT, "lib")
@@ -372,6 +373,7 @@ class JanitorPass(unittest.TestCase):
                    (janitor.sb, "t3_box_version", lambda: "0.1.13"),
                    (janitor.sb, "log_event", lambda kind, user=None, **kw: self.events.append((kind, user, kw))),
                    (janitor.sb, "T3_STATE", os.path.join(self.home, "t3.json")),
+                   (janitor.pwd, "getpwall", lambda: list(self.pws.values())),
                    (janitor, "user_pass", self.user_pass)]
         for obj, k, v in patches:
             self.addCleanup(setattr, obj, k, getattr(obj, k))
@@ -403,6 +405,76 @@ class JanitorPass(unittest.TestCase):
         self.assertEqual(st["accounts"]["owner"]["state"], "legacy")
         self.assertEqual(st["accounts"]["alice"]["last"]["action"], "restarted")
         self.assertEqual([(k, u) for k, u, _ in self.events], [("t3_restarted", "alice")])
+
+
+    def test_former_owner_gets_its_tick_to_give_the_port_up(self):
+        old = type("PW", (), {"pw_name": "olda", "pw_uid": 1001, "pw_dir": os.path.join(self.home, "olda")})()
+        os.makedirs(os.path.join(old.pw_dir, ".sharedbox"))
+        open(os.path.join(old.pw_dir, ".sharedbox", "t3-managed"), "w").close()
+        self.pws["olda"] = old
+        self.assertEqual([p.pw_name for p in janitor.former_owners({}, self.pws["owner"], {"alice": {}})], ["olda"])
+        janitor.t3_pass({}, {"alice": {}, "bob": {}})
+        self.assertIn("olda", [n for n, _ in self.plans])
+        open(os.path.join(old.pw_dir, ".sharedbox", "t3-retired"), "w").close()  # done: no more ticks for it
+        self.assertEqual(janitor.former_owners({}, self.pws["owner"], {}), [])
+        self.assertEqual(janitor.former_owners({}, old, {}), [])  # the owner itself never is one
+        os.unlink(os.path.join(old.pw_dir, ".sharedbox", "t3-retired"))
+        # the configured owner account doesn't exist here (settings from another machine): nobody gives anything up
+        self.assertEqual(janitor.former_owners({}, None, {}), [])
+        self.assertTrue(janitor.valid_t3_reply({"state": "off", "version": "", "action": "retired", "why": "x",
+                                                "clients": 0, "idle_min": 0, "busy": []}))
+
+
+class OwnerChange(unittest.TestCase):
+    """The owner account changed on this machine: the old owner's sb-t3 gives the owner's T3 port up (data kept),
+    and comes back if the account is the owner again."""
+
+    sctl, tick = Tick.sctl, Tick.tick
+
+    def setUp(self):
+        Tick.setUp(self)
+        d = tempfile.mkdtemp(dir=TMP)
+        for k, v in {"T3_MANAGED_MARK": os.path.join(d, "t3-managed"), "T3_RETIRED_MARK": os.path.join(d, "t3-retired"),
+                     "is_friend": lambda: False, "t3_ports": lambda: box.owner_t3_ports() if self.st["owner"] else None}.items():
+            self.addCleanup(setattr, box, k, getattr(box, k))
+            setattr(box, k, v)
+        # the configured owner: this account while st["owner"], else another real account; None: no such account
+        self.owner_pw = type("PW", (), {"pw_name": "newowner", "pw_uid": box.ME.pw_uid + 1})()
+        p = mock.patch.object(box.sb, "owner_account",
+                              lambda cfg: box.ME if self.st["owner"] else self.owner_pw)
+        p.start()
+        self.addCleanup(p.stop)
+        open(box.T3_MANAGED_MARK, "w").close()
+
+    def test_old_owner_gives_the_port_up_once(self):
+        out = self.tick()
+        self.assertEqual((out["action"], out["state"]), ("retired", "off"))
+        self.assertIn(("disable", "--now", box.T3_SOCKET), self.calls)
+        self.assertIn(("stop", box.T3_PROXY, box.T3_UNIT), self.calls)
+        self.assertTrue(os.path.exists(box.T3_RETIRED_MARK) and os.path.exists(box.T3_MANAGED_MARK))
+        self.calls.clear()
+        out = self.tick()
+        self.assertEqual((out["action"], self.calls), ("", []))  # nothing more to do; no T3 work for it
+
+    def test_owner_again_gets_its_t3_back(self):
+        self.tick()
+        self.st["owner"] = True
+        self.calls.clear()
+        self.tick()
+        self.assertIn(("enable", "--now", box.T3_SOCKET), self.calls)
+        self.assertFalse(os.path.exists(box.T3_RETIRED_MARK))
+
+    def test_never_retired_while_the_configured_owner_account_is_missing_here(self):
+        self.owner_pw = None   # e.g. settings copied from a machine whose owner has another account name
+        out = self.tick()
+        self.assertNotEqual(out["action"], "retired")
+        self.assertNotIn(("disable", "--now", box.T3_SOCKET), self.calls)
+        self.assertFalse(os.path.exists(box.T3_RETIRED_MARK))
+
+    def test_a_friend_or_the_owner_is_never_retired(self):
+        self.st["owner"] = True
+        self.assertNotEqual(self.tick()["action"], "retired")
+        self.assertFalse(os.path.exists(box.T3_RETIRED_MARK))
 
 
 class OwnerPorts(unittest.TestCase):

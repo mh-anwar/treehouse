@@ -235,6 +235,37 @@ def ensure_tunnel(c, acct, name, log):
     return t["id"]
 
 
+def tunnel_connectors(c, acct, tid):
+    """[{id, origin_ips, version, run_at}] of the connectors (cloudflared processes) that have a live connection to
+    the tunnel now. A remotely managed tunnel takes any number of them, from any machine, and splits requests
+    between them; treehouse wants one (see live_elsewhere)."""
+    out = []
+    for cl in c.get(f"/accounts/{acct}/cfd_tunnel/{tid}/connections", need="tunnel") or []:
+        if not isinstance(cl, dict):
+            continue
+        live = [x for x in cl.get("conns") or [] if isinstance(x, dict) and not x.get("is_pending_reconnect")]
+        if live:
+            out.append({"id": str(cl.get("id") or ""), "version": str(cl.get("version") or ""),
+                        "run_at": str(cl.get("run_at") or ""),
+                        "origin_ips": sorted({str(x.get("origin_ip") or "") for x in live} - {""})})
+    return out
+
+
+def live_elsewhere(running_here, peer_sites, connectors):
+    """Why this machine must not start the public site's tunnel connector, or "" when it may.
+    running_here: its own connector is running (a restart is fine); peer_sites: the other machines whose roster
+    says they run the public site; connectors: tunnel_connectors(), or None when the API couldn't be asked."""
+    if running_here:
+        return ""
+    if peer_sites:
+        return f"{', '.join(sorted(peer_sites))} runs the public site"
+    if connectors:
+        ips = sorted({ip for cl in connectors for ip in cl["origin_ips"]})
+        return (f"the tunnel already has {len(connectors)} running connector(s)"
+                + (f" (from {', '.join(ips)})" if ips else "") + ", so another machine runs the public site")
+    return ""
+
+
 def ssh_hostname(cfg, host, zone):
     """The SSH hostname (cloudflared access ssh -> tunnel -> sshd on localhost:22). SSH_HOST wins when set
     ("off" = no SSH through Cloudflare). Otherwise one that Cloudflare's free Universal SSL certificate covers

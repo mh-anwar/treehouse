@@ -723,8 +723,12 @@ class Boxes(unittest.TestCase):
         w.sb.load_config, w.peer_url, w.SELF_IP, w.OWNER_TS_ID, w.PEER_TIMEOUT = self._orig
         for x in (w.PEERS, w.BOX_LIST, w.PEER_IPS, w._box_cache):
             x.clear()
-        for s in self.servers:
-            s.close()
+        for s in self.servers:  # a server's loop is stopped first: one left polling a closed socket spins forever,
+            if hasattr(s, "serve_forever"):  # slowing every later test (and its fd number gets reused)
+                s.shutdown()
+                s.server_close()
+            else:
+                s.close()
 
     def set_boxes(self, line):
         cfg = dict(self.w.CFG, BOXES=line)
@@ -780,7 +784,7 @@ class Boxes(unittest.TestCase):
                 self.wfile.write(data)
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
-        self.servers.append(srv.socket)
+        self.servers.append(srv)
         return srv.server_port
 
     def test_dead_box_never_slows_the_page(self):
