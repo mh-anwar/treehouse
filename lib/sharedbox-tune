@@ -2,6 +2,8 @@
 """sharedbox-tune: make the box itself efficient (kernel, memory, disk, network), and say what's left.
 
   sharedbox-tune check [--json]   read-only report; any user (agents run it as `box tune`)
+  sharedbox-tune power            watts, deepest package idle state, uncore clock, likely blockers (root samples)
+  sharedbox-tune bench            short-command latency after idle and warm (compare CPU power modes)
   sharedbox-tune apply [--install] root: the runtime settings a sysctl file can't hold (swap, zswap, the
                                   hardware watchdog, earlyoom's config). Run by install.sh (with --install: may
                                   also install the earlyoom package) and at every boot (sharedbox-tune.service)
@@ -23,6 +25,7 @@ import re
 import os
 import subprocess
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SYSCTL_INSTALLED = "/etc/sysctl.d/60-sharedbox-*.conf"
@@ -229,49 +232,109 @@ def check_services():
     return out
 
 
+CPU_SYS = "/sys/devices/system/cpu"
+# "Boost when busy" on CPUs whose hardware picks its own clock (Intel HWP): powersave governor with an energy
+# preference of 64 and dynamic boost. 64 sits between performance (0) and the kernel's balance_performance (128 on
+# most models, 102-115 on newer ones): the clock still jumps to full turbo within a few ms of a command starting,
+# but cores, the uncore and the package may drop into their deep idle states between commands. hwp_dynamic_boost
+# raises the floor for a task waking from I/O wait (git, npm, a compiler reading files) so it doesn't start slow.
+BOOST_EPP = "64"
+
+
+def cpu_hwp():
+    """intel_pstate in active mode with hardware P-states (HWP): an energy_performance_preference file exists."""
+    return (read(f"{CPU_SYS}/intel_pstate/status") == "active"
+            and os.path.exists(f"{CPU_SYS}/cpu0/cpufreq/energy_performance_preference"))
+
+
+def cpu_mode():
+    """TUNE_CPU_GOVERNOR -> what to set: "boost" (HWP: powersave + EPP 64 + dynamic boost), "performance", another
+    governor name, or "off". auto (the default): boost on HWP CPUs, performance on the others (older CPUs without HWP
+    ramp up slowly from a low clock, and their idle cores already sit in deep C-states under performance). boost on a
+    CPU without HWP falls back to performance."""
+    want = tune_setting("TUNE_CPU_GOVERNOR", "auto")
+    if want in ("0", "no", "off"):
+        return "off"
+    if want in ("auto", "boost"):
+        return "boost" if cpu_hwp() else "performance"
+    return want
+
+
 def governor_wanted():
-    """TUNE_CPU_GOVERNOR: performance (default: CPUs answer at full clock, no ramp-up on each short agent command;
-    measured up to ~10% on 30 ms commands, a few watts more at idle on a desktop CPU), or a governor name, or off."""
-    return tune_setting("TUNE_CPU_GOVERNOR", "performance")
+    """The cpufreq governor treehouse sets: performance, powersave (boost mode), another name, or off."""
+    mode = cpu_mode()
+    return "powersave" if mode == "boost" else mode
 
 
 def cpu_governors():
-    return sorted(glob.glob("/sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_governor"))
+    return sorted(glob.glob(f"{CPU_SYS}/cpu[0-9]*/cpufreq/scaling_governor"))
 
 
 def check_cpu():
-    gov = read("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
-    epp = read("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")
+    gov = read(f"{CPU_SYS}/cpu0/cpufreq/scaling_governor")
+    epp = read(f"{CPU_SYS}/cpu0/cpufreq/energy_performance_preference")
     if not gov:
         return []
+    mode = cpu_mode()
     want = governor_wanted()
-    avail = read("/sys/devices/system/cpu/cpu0/cpufreq/scaling_available_governors").split()
+    avail = read(f"{CPU_SYS}/cpu0/cpufreq/scaling_available_governors").split()
     if want in ("0", "no", "off") or want not in avail:
         slow = gov == "powersave" and epp in ("power", "balance_power")
         return [finding("CPU power mode", not slow, gov + (f" / {epp}" if epp else ""),
                         "schedutil, or powersave with balance_performance",
                         "a battery-saving mode makes every build and agent turn slower", "owner")]
+    if mode == "boost":
+        boost = read(f"{CPU_SYS}/intel_pstate/hwp_dynamic_boost")
+        ok = gov == "powersave" and epp in (BOOST_EPP, "balance_performance") and boost in ("", "1")
+        return [finding("CPU power mode (boost when busy)", ok,
+                        f"{gov} / energy preference {epp or '?'}" + (" / dynamic boost off" if boost == "0" else ""),
+                        f"powersave / energy preference {BOOST_EPP} / dynamic boost on",
+                        "the CPU jumps to full clock within milliseconds of a command starting and idles in its "
+                        "deep power states between commands", "treehouse")]
     return [finding("CPU power mode", gov == want, gov, want,
                     "short agent commands (node, git, npm) run at full clock instead of waiting for the CPU to "
                     "ramp up; up to ~10% on 30 ms commands", "treehouse")]
 
 
+def write_sys(path, value):
+    """Write a sysfs value if it differs; True if written."""
+    if read(path) == value:
+        return False
+    with open(path, "w") as fh:
+        fh.write(value)
+    return True
+
+
 def apply_governor():
+    mode = cpu_mode()
     want = governor_wanted()
-    if want in ("0", "no", "off"):
+    if mode == "off":
         return "CPU power mode: left alone (TUNE_CPU_GOVERNOR=off)"
     files = cpu_governors()
     if not files:
         return "CPU power mode: no cpufreq here (VM or container), skipped"
     if want not in read(files[0].replace("scaling_governor", "scaling_available_governors")).split():
         return f"CPU power mode: {want} not offered by this CPU driver, left alone"
-    n = 0
+    n = sum(write_sys(f, want) for f in files)
+    if mode != "boost":
+        return f"CPU power mode: {want}" + (f" (set on {n} CPUs)" if n else "")
+    # the governor first: intel_pstate refuses any preference but performance under the performance governor
+    e = 0
     for f in files:
-        if read(f) != want:
-            with open(f, "w") as fh:
-                fh.write(want)
-            n += 1
-    return f"CPU power mode: {want}" + (f" (set on {n} CPUs)" if n else "")
+        epp = f.replace("scaling_governor", "energy_performance_preference")
+        try:
+            e += write_sys(epp, BOOST_EPP)
+        except OSError:   # HWP without a numeric preference (older models): the nearest named one
+            try:
+                e += write_sys(epp, "balance_performance")
+            except OSError:
+                continue
+    try:
+        write_sys(f"{CPU_SYS}/intel_pstate/hwp_dynamic_boost", "1")
+    except OSError:
+        pass
+    return (f"CPU power mode: boost when busy (powersave, energy preference {BOOST_EPP}, dynamic boost)"
+            + (f" (set on {max(n, e)} CPUs)" if n or e else ""))
 
 
 def check_network():
@@ -626,6 +689,9 @@ def cmd_check(a):
     if net:
         print("\nNetwork (`box help network`):")
         print("\n".join(net))
+    if power_report_on():
+        print("\nPower (idle; `box help tune`):")
+        print("\n".join(power_lines(take_power_sample())))
 
 
 # ---------- apply (root) ----------
@@ -662,7 +728,9 @@ SWAPFILE = "/swap.treehouse"
 
 def tune_setting(key, default="auto"):
     try:
-        sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", HERE))
+        lib = os.environ.get("SHAREDBOX_LIB", HERE)
+        if lib not in sys.path:
+            sys.path.insert(0, lib)
         import sbcommon as sb
         return str(sb.load_config().get(key, default)).strip().lower()
     except Exception:
@@ -1416,21 +1484,50 @@ def apply_kdump():
                                                                   " (update-grub FAILED: boot menu unchanged)")
 
 
-# SATA AHCI link power management: keep SATA ports at max_performance so SSDs don't stall waking from Slumber/Partial
-# link states or hit AHCI timeouts under concurrent builds and database flushes.
+# SATA AHCI link power management. A port with a disk in use stays at max_performance, so SSDs don't stall waking
+# from Slumber/Partial link states or hit AHCI timeouts under concurrent builds and database flushes. A port with
+# nothing in use behind it (no disk, only an optical drive, or a disk with nothing mounted, no swap and no LVM/md/
+# dm-crypt on it, like an old system disk kept as a fallback) gets med_power_with_dipm: its link sleeps, which on
+# most Intel chipsets is what lets the package reach its deeper idle states (PC6 and below). When unsure, it stays
+# at max_performance. TUNE_SATA_LPM: auto (that), save (every populated port med_power_with_dipm, disks in use too:
+# on some older chipsets the system disk's link is the only thing keeping the package out of PC7; check mode then
+# watches the kernel log for libata link errors, the risk of it), performance (every port max_performance),
+# 0 (leave alone).
 SATA_LPM_RULE = "/etc/udev/rules.d/65-sharedbox-sata-lpm.rules"
-# Written through a shell that ignores the error: empty ports refuse the write ("Operation not supported"), and an
-# ATTR{}= assignment would log that as an error on every boot.
-SATA_LPM_BODY = (f"{MANAGED}: disable SATA link power saving to avoid SSD wake latency spikes and timeouts\n"
+# A port that appears (boot, hotplug) starts at max_performance: when unsure, full speed. `sharedbox-tune apply`
+# and the watcher (sharedbox-sata-watch.service) lower only ports with nothing in use. Written through a shell that
+# ignores the error: empty ports refuse the write ("Operation not supported"), and an ATTR{}= assignment would log
+# that as an error on every boot.
+SATA_LPM_BODY = (f"{MANAGED}: SATA ports start at full link speed (sharedbox-tune lowers idle ones)\n"
                  'SUBSYSTEM=="scsi_host", KERNEL=="host*", TEST=="link_power_management_policy", '
                  'RUN+="/bin/sh -c \'echo max_performance > /sys%p/link_power_management_policy 2>/dev/null || :\'"\n')
-SATA_LPM_GLOB = "/sys/class/scsi_host/host*/link_power_management_policy"
+SATA_LPM_SAVE_BODY = (f"{MANAGED}: SATA link power saving on every port (TUNE_SATA_LPM=save)\n"
+                      'SUBSYSTEM=="scsi_host", KERNEL=="host*", TEST=="link_power_management_policy", '
+                      'RUN+="/bin/sh -c \'echo med_power_with_dipm > /sys%p/link_power_management_policy '
+                      '2>/dev/null || :\'"\n')
+SATA_LINK_ERR = re.compile(r"ata\d+(\.\d+)?: (SError|exception|hard resetting link|failed command)")
+SYS = "/sys"
+PROC = "/proc"
+DEV_ROOT = ""   # tests put /dev paths under a fake root
+SATA_LPM_GLOB = "class/scsi_host/host*/link_power_management_policy"   # under SYS
+SATA_IDLE_POLICY = "med_power_with_dipm"
+SATA_WATCH_UNIT = "sharedbox-sata-watch.service"
+NO_BACKING_DEV = ("autofs", "zfs")   # mounts whose disks /proc/self/mountinfo can't name: treat every port as in use
+
+
+def sata_lpm_mode():
+    v = tune_setting("TUNE_SATA_LPM", "auto")
+    if v in ("0", "no", "off"):
+        return "off"
+    if v in ("save", SATA_IDLE_POLICY):
+        return "save"
+    return "performance" if v in ("performance", "max_performance") else "auto"
 
 
 def sata_lpm_hosts():
     """Populated SATA host LPM policy files (empty AHCI ports ignore writes and stay keep_firmware_settings)."""
     out = []
-    for p in sorted(glob.glob(SATA_LPM_GLOB)):
+    for p in sorted(glob.glob(os.path.join(SYS, SATA_LPM_GLOB))):
         host_dir = os.path.dirname(p)
         dev_dir = os.path.join(host_dir, "device")
         if os.path.isdir(dev_dir) and not glob.glob(os.path.join(dev_dir, "target*")):
@@ -1439,40 +1536,247 @@ def sata_lpm_hosts():
     return out
 
 
+def _dev_of(path):
+    """A /dev path -> its kernel name (sda2, dm-0), or None if it doesn't exist."""
+    path = DEV_ROOT + path
+    try:
+        return os.path.basename(os.path.realpath(path)) if os.path.exists(path) else None
+    except OSError:
+        return None
+
+
+def block_use():
+    """What is in use right now: ({major:minor}, {kernel names}, unsure). From mountinfo (device numbers and sources),
+    /proc/swaps and mounted btrfs members. unsure: a mount whose disk can't be named, so every port counts as used."""
+    nums, names, unsure = set(), set(), False
+    for ln in read(os.path.join(PROC, "self/mountinfo")).splitlines():
+        left, _, right = ln.partition(" - ")
+        f, r = left.split(), right.split()
+        if len(f) < 3 or len(r) < 2:
+            continue
+        nums.add(f[2])
+        fstype, src = r[0], r[1]
+        if fstype in NO_BACKING_DEV and src != "systemd-1":
+            unsure = True
+        if src.startswith("/dev/"):
+            n = _dev_of(src)
+            if n is not None:
+                names.add(n)
+            elif f[2].startswith("0:"):   # no device number to go by either (/dev/root is fine: it has one)
+                unsure = True
+    for ln in read(os.path.join(PROC, "swaps")).splitlines()[1:]:
+        src = ln.split()[0] if ln.split() else ""
+        if src.startswith("/dev/"):
+            n = _dev_of(src)
+            if n is None:
+                unsure = True
+            else:
+                names.add(n)
+    for d in glob.glob(os.path.join(SYS, "fs/btrfs/*/devices/*")):
+        names.add(os.path.basename(os.path.realpath(d)) if os.path.islink(d) else os.path.basename(d))
+    return nums, names, unsure
+
+
+def sata_port_use(host_dir, use):
+    """Why the disk(s) behind a SATA port are in use ("" = nothing in use). Disk and partitions are checked by device
+    number and name against mounts and swap, and for holders (LVM, md, dm-crypt, bcache)."""
+    nums, names, unsure = use
+    if unsure:
+        return "a mount whose disk can't be told apart"
+    disks = glob.glob(os.path.join(host_dir, "device", "target*", "*", "block", "*"))
+    if not disks and glob.glob(os.path.join(host_dir, "device", "target*", "*")):
+        return "a device that isn't a disk"
+    for disk in disks:
+        parts = [disk] + [d for d in glob.glob(os.path.join(disk, "*")) if os.path.exists(os.path.join(d, "partition"))]
+        for d in parts:
+            name = os.path.basename(d)
+            if read(os.path.join(d, "dev")) in nums or name in names:
+                return f"{name} mounted or swap"
+            if glob.glob(os.path.join(d, "holders", "*")):
+                return f"{name} in LVM, RAID or encryption"
+    return ""
+
+
+def sata_lpm_plan():
+    """[(policy file, current, wanted, why)] for every populated SATA port."""
+    mode = sata_lpm_mode()
+    if mode == "off":
+        return []
+    use = block_use() if mode == "auto" else None
+    out = []
+    for p in sata_lpm_hosts():
+        cur = read(p)
+        if mode in ("performance", "save"):
+            out.append((p, cur, "max_performance" if mode == "performance" else SATA_IDLE_POLICY,
+                        f"TUNE_SATA_LPM={mode}"))
+            continue
+        why = sata_port_use(os.path.dirname(p), use)
+        if why:
+            out.append((p, cur, "max_performance", why))
+        else:
+            kinds = [os.path.basename(b) for b in glob.glob(os.path.join(os.path.dirname(p), "device", "target*",
+                                                                          "*", "block", "*"))]
+            out.append((p, cur, SATA_IDLE_POLICY, "nothing in use" + (f" ({', '.join(kinds)})" if kinds else "")))
+    return out
+
+
+def sata_lpm_sync():
+    """Bring every port to its planned policy: raise first, so a disk just mounted never waits. -> files changed."""
+    n = 0
+    plan = sorted(sata_lpm_plan(), key=lambda x: x[2] != "max_performance")
+    for p, cur, want, _why in plan:
+        if cur == want:
+            continue
+        try:
+            with open(p, "w") as f:
+                f.write(want)
+            n += 1
+        except OSError:
+            continue   # a controller without link power management refuses it: it stays as it is
+    return n
+
+
 def apply_sata_lpm():
-    if tune_setting("TUNE_SATA_LPM", "auto") in ("0", "no", "off"):
+    mode = sata_lpm_mode()
+    if mode == "off":
         return "sata lpm: off (TUNE_SATA_LPM=0)"
-    paths = sata_lpm_hosts()
-    if not paths:
+    if not sata_lpm_hosts():
         return "sata lpm: no AHCI/SATA hosts, skipped"
-    changed = write_if_changed(SATA_LPM_RULE, SATA_LPM_BODY)
+    # save: the same file gets the power-saving rule (it replaces a hand-written one at that path too)
+    changed = write_if_changed(SATA_LPM_RULE, SATA_LPM_SAVE_BODY if mode == "save" else SATA_LPM_BODY)
     if changed:
         subprocess.run(["udevadm", "control", "--reload"], capture_output=True)
-    n = 0
-    for p in paths:
-        if read(p) != "max_performance":
-            try:
-                with open(p, "w") as f:
-                    f.write("max_performance")
-                n += 1
-            except OSError:
-                continue
-    return f"sata lpm: max_performance ({len(paths)} host(s)" + (f", updated {n}" if n else "") + ")" \
-        + (" (rule written)" if changed else "")
+    n = sata_lpm_sync()
+    plan = sata_lpm_plan()
+    idle = sum(w == SATA_IDLE_POLICY for _p, _c, w, _y in plan)
+    if mode == "auto":
+        # only when needed: `enable` reloads systemd, which every boot would pay for nothing
+        enabled = subprocess.run(["systemctl", "is-enabled", "--quiet", SATA_WATCH_UNIT], capture_output=True)
+        active = subprocess.run(["systemctl", "is-active", "--quiet", SATA_WATCH_UNIT], capture_output=True)
+        if enabled.returncode != 0:
+            subprocess.run(["systemctl", "enable", "--now", SATA_WATCH_UNIT], capture_output=True)
+        elif active.returncode != 0:
+            subprocess.run(["systemctl", "start", SATA_WATCH_UNIT], capture_output=True)
+    if mode == "save":
+        return (f"sata lpm: {idle} port(s) at {SATA_IDLE_POLICY} (TUNE_SATA_LPM=save)" + (f", updated {n}" if n else "")
+                + (" (rule written)" if changed else ""))
+    return (f"sata lpm: {len(plan) - idle} port(s) in use at max_performance, {idle} idle at {SATA_IDLE_POLICY}"
+            + (f", updated {n}" if n else "") + (" (rule written)" if changed else ""))
+
+
+def sata_link_errors():
+    """libata link errors in the kernel log since boot: [lines], or None when this account can't read it."""
+    try:
+        r = subprocess.run(["journalctl", "-k", "-b", "-q", "--no-pager", "-o", "cat"], capture_output=True,
+                           text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0 or (not r.stdout.strip() and "permission" in (r.stderr or "").lower()):
+        return None
+    return [ln.strip() for ln in r.stdout.splitlines() if SATA_LINK_ERR.search(ln)]
 
 
 def check_sata_lpm():
-    if tune_setting("TUNE_SATA_LPM", "auto") in ("0", "no", "off"):
+    mode = sata_lpm_mode()
+    if mode == "off":
         return []
-    paths = sata_lpm_hosts()
-    if not paths:
+    plan = sata_lpm_plan()
+    if not plan:
         return []
-    bad = [os.path.basename(os.path.dirname(p)) + "=" + read(p) for p in paths if read(p) != "max_performance"]
-    rule_ok = read(SATA_LPM_RULE, "").startswith(MANAGED)
-    return [finding("SATA link power saving off (max_performance)", not bad and rule_ok,
-                    ", ".join(bad) if bad else ("set" if rule_ok else "no udev rule"), "max_performance",
-                    "SATA link power saving adds wake latency spikes and can trigger SSD timeouts under load",
-                    "treehouse")]
+    bad = [f"{os.path.basename(os.path.dirname(p))}={cur} (want {want}: {why})"
+           for p, cur, want, why in plan if read(p) != want]
+    rule = read(SATA_LPM_RULE, "")
+    rule_ok = rule.startswith(MANAGED) and ((SATA_IDLE_POLICY in rule) == (mode == "save"))
+    if mode == "save":
+        out = [finding("SATA link power saving on every port (trial)", not bad and rule_ok,
+                       "; ".join(bad) if bad else ("set" if rule_ok else "udev rule missing or not treehouse's"),
+                       f"{SATA_IDLE_POLICY} everywhere",
+                       "lets older chipsets reach their deepest package idle state; watch for link errors",
+                       "treehouse")]
+        errs = sata_link_errors()
+        if errs is not None:
+            out.append(finding("SATA link errors since boot (with power saving on disks in use)", not errs,
+                               f"{len(errs)}, first: {errs[0][:120]}" if errs else "none", "none",
+                               "link errors with power saving on mean a disk doesn't cope with it: go back to "
+                               "TUNE_SATA_LPM=auto (full speed for disks in use)", "owner"))
+        return out
+    perf = mode == "performance"
+    out = [finding("SATA link power saving off (max_performance)" if perf else
+                   "SATA link power: full speed for disks in use, power saving for idle ports", not bad and rule_ok,
+                   "; ".join(bad) if bad else ("set" if rule_ok else "udev rule missing or not treehouse's"),
+                   "max_performance" + ("" if perf else " where a disk is in use, " + SATA_IDLE_POLICY + " elsewhere"),
+                   "link power saving on a disk in use adds wake latency spikes and can trigger SSD timeouts; on an "
+                   "idle port it lets the CPU package reach its deeper idle states", "treehouse")]
+    if sata_lpm_mode() == "auto" and any(w == SATA_IDLE_POLICY for _p, _c, w, _y in plan):
+        r = subprocess.run(["systemctl", "is-active", "--quiet", SATA_WATCH_UNIT], capture_output=True)
+        out.append(finding("SATA ports go back to full speed when a disk is mounted", r.returncode == 0,
+                           "watching" if r.returncode == 0 else "not watching", f"{SATA_WATCH_UNIT} running",
+                           "a disk mounted later must not run with link power saving", "treehouse"))
+    return out
+
+
+def sata_watch_sources():
+    """[(file object or socket, poll mask, drain)]: mountinfo and swaps signal a change with POLLPRI (re-read to
+    rearm); kernel uevents show an LVM volume, RAID array or encrypted disk opened without a mount."""
+    import select
+    import socket
+    out = []
+    for path in ("/proc/self/mountinfo", "/proc/swaps"):
+        try:
+            f = open(path)
+            f.read()
+        except OSError:
+            continue
+        out.append((f, select.POLLPRI | select.POLLERR, lambda f=f: (f.seek(0), f.read())))
+    try:
+        uev = socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM, 15)   # NETLINK_KOBJECT_UEVENT
+        uev.bind((0, 1))
+
+        def drain_uev(uev=uev):
+            try:
+                while True:
+                    uev.recv(65536, socket.MSG_DONTWAIT)
+            except OSError:
+                pass
+        out.append((uev, select.POLLIN, drain_uev))
+    except OSError:
+        pass
+    return out
+
+
+def sata_watch_loop(sources, rounds=None, timeout_ms=300_000, debounce=0.5):
+    """Sync the SATA ports, then again after every change (a burst, such as containers starting and mounting dozens
+    of overlays, is handled once, `debounce` s after it begins) and every `timeout_ms` as a fallback."""
+    import select
+    poller = select.poll()
+    drains = {}
+    for obj, mask, drain in sources:
+        poller.register(obj, mask)
+        drains[obj.fileno()] = drain
+    sata_lpm_sync()
+    n = 0
+    while rounds is None or n < rounds:
+        n += 1
+        events = poller.poll(timeout_ms)
+        deadline = time.monotonic() + debounce
+        while True:
+            for fd, _ev in events:
+                drains[fd]()
+            left = deadline - time.monotonic()
+            if left <= 0 or not events:
+                break
+            events = poller.poll(int(left * 1000) + 1)
+        sata_lpm_sync()
+
+
+def cmd_sata_watch(a):
+    """Re-plan the SATA ports whenever mounts, swap or block devices change (and every 5 min as a fallback)."""
+    if os.geteuid() != 0:
+        sys.exit("sharedbox-tune sata-watch: needs root (sharedbox-sata-watch.service runs it)")
+    if sata_lpm_mode() != "auto" or not sata_lpm_hosts():
+        print("sata-watch: nothing to watch (TUNE_SATA_LPM isn't auto, or no SATA ports)")
+        return
+    sata_watch_loop(sata_watch_sources())
 
 
 # systemd-journald caps: without SystemMaxUse/RuntimeMaxUse, busy boxes accumulate 200-500 MB of journals and
@@ -1753,55 +2057,57 @@ def check_agent_caches():
                     "treehouse")]
 
 
-# CPU low-latency tuning beyond governor: Intel energy_perf_bias defaults to 6 (normal) even when the governor is
-# performance; 0 biases hardware turbo/C-state promotion for bursty agent commands. The Linux `teo` cpuidle governor
-# reduces wake-latency mispredictions on bursty server workloads vs legacy `menu`. Opts out with TUNE_CPU_GOVERNOR=off.
+# CPU low-latency tuning beyond the governor: Intel energy_perf_bias (EPB) defaults to 6 (normal). Under the
+# performance mode, 0 biases hardware turbo/C-state promotion for bursty agent commands. In boost mode (HWP) the
+# energy preference drives the clock, and EPB mostly steers the uncore (cache/memory fabric) clock and how eagerly
+# the package enters deep idle: 0 there pins the uncore near its maximum at idle (measured 4.5 of 4.6 GHz on an
+# idle HWP desktop), so boost mode uses 4 (balance-performance): the uncore follows load and still ramps quickly.
+# The `teo` cpuidle governor reduces wake-latency mispredictions on bursty server workloads vs legacy `menu`, in
+# both modes. Opts out with TUNE_CPU_GOVERNOR=off (or any other governor name).
 EPB_GLOB = "/sys/devices/system/cpu/cpu[0-9]*/power/energy_perf_bias"
 CPUIDLE_CUR = "/sys/devices/system/cpu/cpuidle/current_governor"
 CPUIDLE_AVAIL = "/sys/devices/system/cpu/cpuidle/available_governors"
 
 
+def epb_wanted():
+    return {"performance": "0", "boost": "4"}.get(cpu_mode())
+
+
 def apply_cpu_latency():
-    want = governor_wanted()
-    if want in ("0", "no", "off") or want != "performance":
-        return "cpu latency: left alone (TUNE_CPU_GOVERNOR != performance)"
+    epb = epb_wanted()
+    if epb is None:
+        return "cpu latency: left alone (TUNE_CPU_GOVERNOR is neither auto, boost nor performance)"
     done = []
     epb_files = sorted(glob.glob(EPB_GLOB))
     epb_n = 0
     for f in epb_files:
-        if read(f) != "0":
-            try:
-                with open(f, "w") as fh:
-                    fh.write("0")
-                epb_n += 1
-            except OSError:
-                continue
+        try:
+            epb_n += write_sys(f, epb)
+        except OSError:
+            continue
     if epb_files:
-        done.append("EPB=0" + (f" ({epb_n} CPUs)" if epb_n else ""))
+        done.append(f"EPB={epb}" + (f" ({epb_n} CPUs)" if epb_n else ""))
     if os.path.exists(CPUIDLE_CUR) and "teo" in read(CPUIDLE_AVAIL).split():
-        if read(CPUIDLE_CUR) != "teo":
-            try:
-                with open(CPUIDLE_CUR, "w") as fh:
-                    fh.write("teo")
-                done.append("cpuidle=teo (updated)")
-            except OSError:
-                pass
-        else:
-            done.append("cpuidle=teo")
+        try:
+            done.append("cpuidle=teo" + (" (updated)" if write_sys(CPUIDLE_CUR, "teo") else ""))
+        except OSError:
+            pass
     return "cpu latency: " + (", ".join(done) if done else "no EPB/teo controls here, skipped")
 
 
 def check_cpu_latency():
-    want = governor_wanted()
-    if want in ("0", "no", "off") or want != "performance":
+    epb = epb_wanted()
+    if epb is None:
         return []
     out = []
     epb_files = sorted(glob.glob(EPB_GLOB))
     if epb_files:
         cur = read(epb_files[0])
-        out.append(finding("Intel CPU energy-performance bias (EPB)", cur == "0", cur or "?", "0 (performance)",
-                           "defaults to 6 (balanced) even under performance governor; 0 improves bursty turbo response",
-                           "treehouse"))
+        why = ("defaults to 6 (balanced) even under performance governor; 0 improves bursty turbo response"
+               if epb == "0" else "0 keeps the uncore clock near its maximum even at idle; 4 lets it follow load "
+               "and still ramps quickly")
+        out.append(finding("Intel CPU energy-performance bias (EPB)", cur == epb, cur or "?",
+                           epb + (" (performance)" if epb == "0" else " (balance-performance)"), why, "treehouse"))
     if os.path.exists(CPUIDLE_CUR) and "teo" in read(CPUIDLE_AVAIL).split():
         cur = read(CPUIDLE_CUR)
         out.append(finding("CPU idle governor (cpuidle)", cur == "teo", cur or "?", "teo",
@@ -2180,10 +2486,473 @@ def apply_firmware():
     return msg + ("; the BIOS refused " + ", ".join(failed) if failed else "")
 
 
+# ---------- idle power (a machine that waits for agents most of the day) ----------
+# The CPU package only reaches its deeper idle states (PC6 and below) when the whole platform is idle: no lit
+# display, SATA links asleep, USB controllers suspended. Each item below removes one such block where nobody loses
+# anything by it; `box tune` reports watts, the deepest package state reached, and what still holds it up.
+
+# A monitor left on a text console keeps the display engine running. The console blanks (and the monitor powers
+# down) after TUNE_CONSOLE_BLANK minutes with no key pressed; any key wakes it. Never with a graphical session or
+# when the kernel line sets consoleblank= itself.
+CONSOLEBLANK = "module/kernel/parameters/consoleblank"   # under SYS, seconds; read-only, set through the console
+CONSOLE_TTY = "/dev/tty1"
+SESSIONS_DIR = "/run/systemd/sessions"
+CONSOLE_BLANK_MIN = 5
+CONSOLE_BLANK_MAX = 60   # the VESA powerdown escape takes at most 60 minutes
+TIOCLINUX, TIOCL_SETVESABLANK, VESA_POWERDOWN = 0x541C, 10, 3
+
+
+def console_blank_minutes():
+    v = tune_setting("TUNE_CONSOLE_BLANK", "auto")
+    if v in ("0", "no", "off"):
+        return 0
+    return min(int(v), CONSOLE_BLANK_MAX) if v.isdigit() else CONSOLE_BLANK_MIN
+
+
+def graphical_session():
+    """A desktop is running (a display manager, or an X11/Wayland session): its own power settings rule the screen."""
+    for f in glob.glob(os.path.join(SESSIONS_DIR, "*")):
+        if re.search(r"^TYPE=(x11|wayland|mir)$", read(f), re.M):
+            return True
+    return systemd_active("display-manager.service")
+
+
+def console_blank_skip():
+    """Why the console's blanking is left alone ("" = treehouse sets it)."""
+    if not console_blank_minutes():
+        return "TUNE_CONSOLE_BLANK=off"
+    if "consoleblank=" in read(os.path.join(PROC, "cmdline")):
+        return "set on the kernel line"
+    if not os.path.exists(CONSOLE_TTY) or not os.path.exists(os.path.join(SYS, CONSOLEBLANK)):
+        return "no text console"
+    if graphical_session():
+        return "a desktop runs here"
+    return ""
+
+
+def apply_console_blank():
+    skip = console_blank_skip()
+    if skip:
+        return f"console blanking: left alone ({skip})"
+    mins = console_blank_minutes()
+    if read(os.path.join(SYS, CONSOLEBLANK)) == str(mins * 60):
+        return f"console blanking: after {mins} min"
+    import fcntl
+    fd = os.open(CONSOLE_TTY, os.O_WRONLY | os.O_NOCTTY)
+    try:
+        os.write(fd, f"\033[9;{mins}]\033[14;{mins}]".encode())   # setterm --blank N --powerdown N
+        try:
+            fcntl.ioctl(fd, TIOCLINUX, bytes([TIOCL_SETVESABLANK, VESA_POWERDOWN]))   # --powersave powerdown
+        except OSError:
+            pass
+    finally:
+        os.close(fd)
+    return f"console blanking: after {mins} min (set)"
+
+
+def check_console_blank():
+    skip = console_blank_skip()
+    if skip:
+        return []
+    mins = console_blank_minutes()
+    cur = read(os.path.join(SYS, CONSOLEBLANK))
+    return [finding("Text console blanks when nobody types", cur == str(mins * 60),
+                    "never" if cur in ("", "0") else f"after {int(cur) // 60} min" if cur.isdigit() else cur,
+                    f"after {mins} min (any key wakes it)",
+                    "a monitor left on keeps the display engine awake, which blocks the CPU's deeper idle states",
+                    "treehouse")]
+
+
+# PCI runtime power management for USB controllers and the Intel management engine (MEI): `auto` lets them suspend
+# when nothing is plugged in or nothing talks to them; any plugged-in or used device wakes them. USB devices
+# themselves (keyboards, mice, dongles) are left alone: some drop keypresses when they autosuspend. The USB
+# controllers stay on whenever the network may run over USB: a USB network adapter is present, or a Wi-Fi config
+# exists (treehouse's any-dongle fallback, or netplan's), so a stick plugged in during a cable failure is seen at
+# once without relying on the controller's wake-up signal.
+PCI_PM_DRIVERS = {"xhci_hcd": "USB controller", "ehci-pci": "USB controller", "mei_me": "management engine"}
+WIFI_CONFIGS = ("/etc/sharedbox/wifi/wpa_supplicant.conf", "/run/netplan/wpa-*.conf",
+                "/run/systemd/system/netplan-wpa-*.service")
+
+
+def pci_driver(dev):
+    link = os.path.join(dev, "driver")
+    return os.path.basename(os.readlink(link)) if os.path.islink(link) else ""
+
+
+def usb_network():
+    return [os.path.basename(n) for n in glob.glob(os.path.join(SYS, "class/net/*"))
+            if re.search(r"/usb\d+/", os.path.realpath(os.path.join(n, "device")))]
+
+
+def wifi_fallback():
+    return any(glob.glob(g) for g in WIFI_CONFIGS)
+
+
+def pci_pm_plan():
+    """[(control file, label, current, wanted)] for the devices treehouse may let suspend; wanted None = left alone."""
+    if tune_setting("TUNE_PCI_PM", "auto") in ("0", "no", "off"):
+        return []
+    usb_net = usb_network() or wifi_fallback()
+    out = []
+    for dev in sorted(glob.glob(os.path.join(SYS, "bus/pci/devices/*"))):
+        drv = pci_driver(dev)
+        if drv not in PCI_PM_DRIVERS:
+            continue
+        ctl = os.path.join(dev, "power/control")
+        cur = read(ctl)
+        want = None if (usb_net and drv != "mei_me") else "auto"
+        out.append((ctl, f"{PCI_PM_DRIVERS[drv]} {os.path.basename(dev)} ({drv})", cur, want))
+    return out
+
+
+def apply_pci_pm():
+    plan = pci_pm_plan()
+    if not plan:
+        return "PCI power saving: nothing to set" + (" (TUNE_PCI_PM=off)" if tune_setting(
+            "TUNE_PCI_PM", "auto") in ("0", "no", "off") else "")
+    n = 0
+    for ctl, _label, cur, want in plan:
+        if want and cur == "on":
+            try:
+                n += write_sys(ctl, want)
+            except OSError:
+                continue
+    kept = [label for _c, label, _cur, want in plan if want is None]
+    return ("PCI power saving: USB controllers and management engine may sleep" + (f" (set {n})" if n else "")
+            + (f"; left on (the network may run over USB): {', '.join(kept)}" if kept else ""))
+
+
+def check_pci_pm():
+    plan = [x for x in pci_pm_plan() if x[3]]
+    if not plan:
+        return []
+    bad = [label for ctl, label, _cur, want in plan if read(ctl) == "on"]
+    return [finding("USB controllers and management engine may sleep when unused", not bad,
+                    "always on: " + ", ".join(bad) if bad else "auto", "auto",
+                    "an always-on controller blocks the CPU's deeper idle states; anything plugged in wakes it",
+                    "treehouse")]
+
+
+# Tailscale keeps itself current (`tailscale set --auto-update`): security fixes for the one way into every
+# machine land without anyone running an update. Setting it restarts nothing; when an update lands later,
+# tailscale's own updater restarts tailscaled, which drops this machine's Tailscale connections for a few seconds.
+# TUNE_TAILSCALE_AUTOUPDATE: auto (on) or off (leave it as it is). Skipped when tailscale isn't installed or signed in.
+def tailscale_prefs():
+    """tailscale's prefs (`tailscale debug prefs`, any account), or None when it isn't installed or signed in."""
+    tool = shutil_which("tailscale")
+    if not tool:
+        return None
+    try:
+        r = subprocess.run([tool, "debug", "prefs"], capture_output=True, text=True, timeout=15)
+        prefs = json.loads(r.stdout) if r.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if not isinstance(prefs, dict) or prefs.get("LoggedOut"):
+        return None
+    return prefs
+
+
+def tailscale_autoupdate_on(prefs):
+    return bool((prefs.get("AutoUpdate") or {}).get("Apply"))
+
+
+def tailscale_autoupdate_wanted():
+    return tune_setting("TUNE_TAILSCALE_AUTOUPDATE", "auto") not in ("0", "no", "off")
+
+
+def apply_tailscale_autoupdate():
+    if not tailscale_autoupdate_wanted():
+        return "Tailscale auto-update: left alone (TUNE_TAILSCALE_AUTOUPDATE=off)"
+    prefs = tailscale_prefs()
+    if prefs is None:
+        return "Tailscale auto-update: skipped (tailscale not installed or not signed in)"
+    if tailscale_autoupdate_on(prefs):
+        return "Tailscale auto-update: on"
+    r = subprocess.run([shutil_which("tailscale"), "set", "--auto-update"], capture_output=True, text=True, timeout=30)
+    if r.returncode:
+        return "Tailscale auto-update: tailscale refused it: " + (r.stderr or r.stdout).strip()[:120]
+    return "Tailscale auto-update: on (set)"
+
+
+def check_tailscale_autoupdate():
+    if not tailscale_autoupdate_wanted():
+        return []
+    prefs = tailscale_prefs()
+    if prefs is None:
+        return []
+    on = tailscale_autoupdate_on(prefs)
+    return [finding("Tailscale updates itself", on, "on" if on else "off", "on",
+                    "security fixes for the way into every machine land by themselves; each update drops this "
+                    "machine's Tailscale for a few seconds while tailscaled restarts", "treehouse")]
+
+
+# ---------- power report (read-only; `box tune` and `sharedbox-tune power`) ----------
+POWER_CACHE = "/var/lib/sharedbox/power.json"    # the last sample root took, shown to everyone else
+POWER_SECS = 5
+PKG_STATES = ("pc2", "pc3", "pc6", "pc7", "pc8", "pc9", "pc10")
+# turbostat's own column names: it refuses a name it doesn't know (exit 234, so no sample) but takes known ones
+# this CPU lacks. Note the odd spelling of PC10.
+TURBOSTAT_COLUMNS = ("PkgWatt", "UncMHz", "Pkg%pc2", "Pkg%pc3", "Pkg%pc6", "Pkg%pc7", "Pkg%pc8", "Pkg%pc9", "Pk%pc10")
+PKG_MSR = {"pc2": 0x60D, "pc3": 0x3F8, "pc6": 0x3F9, "pc7": 0x3FA, "pc8": 0x630, "pc9": 0x631, "pc10": 0x632}
+RAPL_PKG = "class/powercap/intel-rapl:0"     # under SYS
+UNCORE_DIR = "devices/system/cpu/intel_uncore_frequency"   # under SYS
+
+
+def parse_turbostat(out):
+    """turbostat --Summary output (a header line, then one line of values) -> {watts, pc2..pc10 (%), uncore}."""
+    lines = [ln.split("\t") for ln in out.strip().splitlines() if ln.strip()]
+    if len(lines) < 2:
+        return {}
+    row = dict(zip(lines[-2], lines[-1]))
+    res = {}
+    for k, v in row.items():
+        m = re.fullmatch(r"Pk?g?%(pc\d+)", k)
+        try:
+            if m:
+                res[m.group(1)] = float(v)
+            elif k == "PkgWatt":
+                res["watts"] = float(v)
+            elif k == "UncMHz":
+                res["uncore"] = float(v)
+        except ValueError:
+            continue
+    return res
+
+
+def _msr(fd, reg):
+    try:
+        return int.from_bytes(os.pread(fd, 8, reg), "little")
+    except OSError:
+        return None
+
+
+def power_sample_direct(secs):
+    """Without turbostat: watts from the RAPL energy counter, package states from the residency MSRs (if the msr
+    driver is loaded; nothing is loaded for it)."""
+    rapl = os.path.join(SYS, RAPL_PKG, "energy_uj")
+    rng = read(os.path.join(SYS, RAPL_PKG, "max_energy_range_uj"))
+    msr_fd = None
+    try:
+        msr_fd = os.open("/dev/cpu/0/msr", os.O_RDONLY)
+    except OSError:
+        pass
+
+    def snap():
+        e = read(rapl)
+        regs = {k: _msr(msr_fd, r) for k, r in PKG_MSR.items()} if msr_fd is not None else {}
+        return time.monotonic(), int(e) if e.isdigit() else None, (_msr(msr_fd, 0x10) if msr_fd is not None
+                                                                     else None), regs
+    t0, e0, tsc0, r0 = snap()
+    time.sleep(secs)
+    t1, e1, tsc1, r1 = snap()
+    if msr_fd is not None:
+        os.close(msr_fd)
+    res = {}
+    if e0 is not None and e1 is not None:
+        d = e1 - e0 if e1 >= e0 else e1 + int(rng or 0) - e0
+        res["watts"] = round(d / 1e6 / max(t1 - t0, 1e-3), 2)
+    if tsc0 is not None and tsc1 is not None and tsc1 > tsc0:
+        for k in PKG_STATES:
+            if r0.get(k) is not None and r1.get(k) is not None:
+                res[k] = round(100.0 * (r1[k] - r0[k]) / (tsc1 - tsc0), 2)
+    return res
+
+
+def power_sample(secs=POWER_SECS):
+    """Root only: a short sample (turbostat if installed). Never in a boot path: `check` and `power` only."""
+    tool = "/usr/bin/turbostat" if os.path.exists("/usr/bin/turbostat") else shutil_which("turbostat")
+    res = {}
+    if tool:
+        try:
+            r = subprocess.run([tool, "--quiet", "--Summary", "--show",
+                                ",".join(TURBOSTAT_COLUMNS),
+                                "--interval", str(secs), "--num_iterations", "1"],
+                               capture_output=True, text=True, timeout=secs + 20)
+            res = parse_turbostat(r.stdout) if r.returncode == 0 else {}
+        except (OSError, subprocess.SubprocessError):
+            res = {}
+    if not res:
+        res = power_sample_direct(secs)
+        src = "energy counters"
+    else:
+        src = "turbostat"
+    if res:
+        res.update(source=src, ts=int(time.time()), secs=secs)
+    return res
+
+
+def shutil_which(name):
+    import shutil
+    return shutil.which(name, path="/usr/sbin:/usr/bin:/sbin:/bin")
+
+
+def uncore_mhz():
+    """[(current, min, max)] in MHz per uncore domain, where the kernel shows it."""
+    out = []
+    for d in sorted(glob.glob(os.path.join(SYS, UNCORE_DIR, "*"))):
+        cur = read(os.path.join(d, "current_freq_khz"))
+        if cur.isdigit():
+            lo = read(os.path.join(d, "initial_min_freq_khz")) or read(os.path.join(d, "min_freq_khz"))
+            hi = read(os.path.join(d, "initial_max_freq_khz")) or read(os.path.join(d, "max_freq_khz"))
+            out.append((int(cur) // 1000, int(lo) // 1000 if lo.isdigit() else None,
+                        int(hi) // 1000 if hi.isdigit() else None))
+    return out
+
+
+def deepest_pkg(sample, floor=0.1):
+    """The deepest package state the sample spent at least `floor` % of the time in: (name, %) or None."""
+    best = None
+    for k in PKG_STATES:
+        if sample.get(k, 0) >= floor:
+            best = (k.upper(), sample[k])
+    return best
+
+
+def power_blockers():
+    """Read-only, any user: what is likely holding the package out of its deeper idle states."""
+    out = []
+    blank = read(os.path.join(SYS, CONSOLEBLANK))
+    lit = [os.path.basename(c).split("-", 1)[-1] for c in sorted(glob.glob(os.path.join(SYS, "class/drm/card*-*")))
+           if read(os.path.join(c, "status")) == "connected" and read(os.path.join(c, "dpms")) == "On"
+           and read(os.path.join(c, "enabled")) in ("", "enabled")]
+    if lit:
+        out.append(f"a monitor is on ({', '.join(lit)})"
+                   + ("; the console never blanks" if blank in ("", "0") else
+                      f"; the console blanks after {int(blank) // 60} min without a key press"
+                      if blank.isdigit() else ""))
+    try:
+        for p, _cur, want, why in sata_lpm_plan():
+            if read(p) == "max_performance":
+                host = os.path.basename(os.path.dirname(p))
+                out.append(f"SATA {host} at full link speed" + (f" (needed: {why})" if want == "max_performance"
+                                                                 else ""))
+    except OSError:
+        pass
+    plan = pci_pm_plan()
+    on = [label for ctl, label, _c, want in plan if read(ctl) == "on" and want]
+    kept = [label for ctl, label, _c, want in plan if read(ctl) == "on" and not want]
+    if on:
+        out.append("always on: " + ", ".join(on))
+    if kept:
+        out.append("kept on (the network may run over USB): " + ", ".join(kept))
+    aspm_off = []
+    for dev in sorted(glob.glob(os.path.join(SYS, "bus/pci/devices/*"))):
+        if read(os.path.join(dev, "link/l1_aspm")) == "0" and pci_driver(dev) != "pcieport":
+            aspm_off.append(f"{os.path.basename(dev)} ({pci_driver(dev) or 'no driver'})")
+    if aspm_off:
+        out.append("PCIe link power saving (ASPM L1) off: " + ", ".join(aspm_off))
+    gov = read(f"{CPU_SYS}/cpu0/cpufreq/scaling_governor")
+    epb = read(f"{CPU_SYS}/cpu0/power/energy_perf_bias")
+    if gov == "performance":
+        out.append("CPU power mode performance" + (" with energy bias 0" if epb == "0" else "")
+                   + " (chosen for speed: cores and uncore stay at high clocks)")
+    disabled = [read(os.path.join(st, "name")) for st in sorted(glob.glob(f"{CPU_SYS}/cpu0/cpuidle/state*"))
+                if read(os.path.join(st, "disable")) == "1"]
+    if disabled:
+        out.append("CPU idle states turned off: " + ", ".join(disabled))
+    if read(os.path.join(SYS, "module/snd_hda_intel/parameters/power_save")) == "0":
+        out.append("the sound card never sleeps")
+    return out
+
+
+def power_lines(sample=None, now=None):
+    """The `box tune` power section. sample: a fresh root sample, or None (read the last one root took)."""
+    now = now or time.time()
+    lines = []
+    s, age = sample, ""
+    if s is None:
+        s = read_json_file(POWER_CACHE)
+        if s.get("ts"):
+            mins = int((now - s["ts"]) // 60)
+            age = f" (sampled {mins} min ago)" if mins < 120 else f" (sampled {mins // 60} h ago)"
+    if s.get("watts") is not None or deepest_pkg(s):
+        deep = deepest_pkg(s)
+        lines.append(f"  - CPU package: {s['watts']:.1f} W" if s.get("watts") is not None else "  - CPU package:")
+        lines[-1] += (f", deepest idle state {deep[0]} ({deep[1]:.0f}% of the time)" if deep else
+                      ", no package idle state reached") if any(k in s for k in PKG_STATES) else ""
+        lines[-1] += f" over {s.get('secs', POWER_SECS)} s{age}"
+    else:
+        lines.append("  - watts and package idle states: only root can read them (`sharedbox-tune power` as root)")
+    unc = uncore_mhz() or ([(int(s["uncore"]), None, None)] if s.get("uncore") else [])
+    if unc:
+        lines.append("  - uncore clock: " + ", ".join(f"{c} MHz" + (f" (range {lo}-{hi})" if lo and hi else "")
+                                                     for c, lo, hi in unc))
+    blk = power_blockers()
+    lines.append("  - likely blockers: " + ("; ".join(blk) if blk else "none found"))
+    return lines
+
+
+def power_report_on():
+    return tune_setting("TUNE_POWER_REPORT", "auto") not in ("0", "no", "off")
+
+
+def take_power_sample(secs=POWER_SECS):
+    """Root: sample now and keep it for everyone else's `box tune`. Others: None (power_lines reads the cache)."""
+    if os.geteuid() != 0:
+        return None
+    s = power_sample(secs)
+    if s:
+        try:
+            os.makedirs(os.path.dirname(POWER_CACHE), exist_ok=True)
+            write_if_changed(POWER_CACHE, json.dumps(s) + "\n")
+        except OSError:
+            pass
+    return s
+
+
+def cmd_power(a):
+    print("Power (idle; `box help tune`):")
+    print("\n".join(power_lines(take_power_sample(a.secs))))
+
+
+# ---------- a quick latency benchmark for the CPU power mode ----------
+def bench_cmd():
+    for c in (["node", "-e", "0"], ["python3", "-c", "pass"], ["/bin/true"]):
+        if shutil_which(c[0]) or os.path.isabs(c[0]):
+            return c
+    return ["/bin/true"]
+
+
+def bench_runs(cmd, runs, gap):
+    out = []
+    for _ in range(runs):
+        if gap:
+            time.sleep(gap)
+        t = time.perf_counter()
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        out.append((time.perf_counter() - t) * 1000)
+    return sorted(out)
+
+
+def cmd_bench(a):
+    """The short-command latency the CPU power mode is about: a 30 ms command run after the CPU has idled (gap) and
+    back to back (warm). Run it before and after changing TUNE_CPU_GOVERNOR, on an otherwise quiet machine; the
+    last line (or --json) is the one to compare."""
+    cmd = a.cmd.split() if a.cmd else bench_cmd()
+    mode = {"governor": read(f"{CPU_SYS}/cpu0/cpufreq/scaling_governor") or "?",
+            "epp": read(f"{CPU_SYS}/cpu0/cpufreq/energy_performance_preference") or "-",
+            "epb": read(f"{CPU_SYS}/cpu0/power/energy_perf_bias") or "-"}
+    print(f"{' '.join(cmd)}: {a.runs} runs after {a.gap} s idle, then {a.runs} back to back "
+          f"(CPU mode: {mode['governor']} / energy preference {mode['epp']} / energy bias {mode['epb']})")
+    res = {"cmd": " ".join(cmd), "runs": a.runs, **mode}
+    for label, key, gap in (("after idle", "after_idle", a.gap), ("back to back", "back_to_back", 0)):
+        ms = bench_runs(cmd, a.runs, gap)
+        r = {"median_ms": round(ms[len(ms) // 2], 1), "p90_ms": round(ms[max(int(len(ms) * 0.9) - 1, 0)], 1),
+             "min_ms": round(ms[0], 1)}
+        res[key] = r
+        print(f"  {label:12s} median {r['median_ms']:6.1f} ms  p90 {r['p90_ms']:6.1f} ms  min {r['min_ms']:6.1f} ms")
+    print(f"compare: {mode['governor']}/{mode['epp']}/{mode['epb']} after-idle median {res['after_idle']['median_ms']} ms"
+          f", p90 {res['after_idle']['p90_ms']} ms; back-to-back median {res['back_to_back']['median_ms']} ms"
+          f", p90 {res['back_to_back']['p90_ms']} ms")
+    if a.json:
+        print(json.dumps(res))
+
+
 CHECKS += [check_kvm, check_mitigations, check_kdump, check_sata_lpm, check_journald, check_nic,
            check_nofile, check_agent_env, check_agent_caches, check_cpu_latency, check_git,
            check_docker_pasta, check_fstrim_schedule, check_ssh, check_lru_ttl, check_flush, check_thp_defrag,
-           check_firmware]
+           check_firmware, check_console_blank, check_pci_pm,
+           check_tailscale_autoupdate]
 
 
 # Snap: Ubuntu ships snapd and seeds a few snaps nobody on a shared server uses (the core bases, snapd itself,
@@ -2605,7 +3374,8 @@ def cmd_apply(a):
              apply_sata_lpm, apply_journald, apply_nic, apply_nofile, apply_agent_env, apply_agent_caches,
              apply_cpu_latency, apply_git, apply_docker_pasta, apply_fstrim_schedule, apply_ssh, apply_oom_keep,
              apply_lru_ttl, apply_governor, apply_thp_defrag, apply_snap, apply_jobs, apply_updates,
-             apply_wifi_power, apply_t3_browser, apply_hand_made_setup, apply_policy_rc_d, apply_firmware)
+             apply_wifi_power, apply_t3_browser, apply_hand_made_setup, apply_policy_rc_d, apply_firmware,
+             apply_console_blank, apply_pci_pm, apply_tailscale_autoupdate)
     for step in steps:
         try:
             print(step())
@@ -2623,6 +3393,18 @@ def main():
     x = s.add_parser("apply")
     x.add_argument("--install", action="store_true", help="may install packages (earlyoom); install.sh passes it")
     x.set_defaults(fn=cmd_apply)
+    x = s.add_parser("power", help="watts, package idle states and what blocks them (root samples; others see "
+                                   "the last sample)")
+    x.add_argument("--secs", type=int, default=POWER_SECS)
+    x.set_defaults(fn=cmd_power)
+    x = s.add_parser("bench", help="short-command latency after idle and warm (for the CPU power mode)")
+    x.add_argument("--runs", type=int, default=15)
+    x.add_argument("--gap", type=float, default=1.0, help="seconds of idle before each 'after idle' run")
+    x.add_argument("--cmd", default="", help="command to time (default: node -e 0)")
+    x.add_argument("--json", action="store_true")
+    x.set_defaults(fn=cmd_bench)
+    x = s.add_parser("sata-watch", help="root: keep SATA link power in step with mounts (the service runs it)")
+    x.set_defaults(fn=cmd_sata_watch)
     x = s.add_parser("nic-setup")
     x.add_argument("iface", nargs="?", default="")
     x.add_argument("--all", action="store_true")

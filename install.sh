@@ -460,6 +460,7 @@ do_ systemctl enable sharedbox-tune.service   # every boot; applied right now to
 # Also the no-freeze step: hardware watchdog armed via systemd, earlyoom; kernel panic/lockup -> reboot is in
 # etc/sysctl-nofreeze.conf above. Nothing restarts but earlyoom itself; never reboots.
 do_ "$LIB/sharedbox-tune" apply --install || warn "box tuning (sharedbox-tune apply) didn't fully apply; see \`box tune\`"
+do_ systemctl try-restart sharedbox-sata-watch.service   # runs the new code; only watches mounts, changes nothing else
 do_ systemctl restart sharedbox-janitor.timer sharedbox-tools-update.timer   # pick up schedule changes
 do_ systemctl restart sharedbox-provision.path   # pick up new watch paths (it only watches; nothing is interrupted)
 # Telegram bot: only once the owner has given it a token (dashboard Settings, or sharedbox-admin telegram setup)
