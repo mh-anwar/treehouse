@@ -32,5 +32,6 @@ IOSchedulingClass=idle
 CPUWeight=10
 IOWeight=10
 CPUQuota=150%
-MemoryHigh=2G
-MemoryMax=4G
+# raised for big repositories by the drop-in (BACKUP_SERVE_PRUNE_MEMORY_GB, default 6)
+MemoryHigh=4G
+MemoryMax=6G

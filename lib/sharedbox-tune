@@ -2389,6 +2389,15 @@ def check_backup_serve(now=None, active=None, ip=None):
                            "the machine's Tailscale address",
                            "re-run box backup serve here, then box backup to THIS-MACHINE on each machine it keeps "
                            "backups for (their keys name the old address)", "treehouse"))
+    used, cap, disk = st.get("used_bytes"), st.get("max_bytes"), st.get("disk_used_pct")
+    if used is not None and cap:
+        pct = 100 * used / cap
+        out.append(finding("backup server quota", pct < 80, f"{used / 1e9:.0f} of {cap / 1e9:.0f} GB ({pct:.0f}%)",
+                           "under 80%", "at the limit every machine's backups stop; raise it (box backup serve after "
+                           "setting a larger limit) or allow fewer machines", "treehouse"))
+    if disk is not None:
+        out.append(finding("backup drive", disk < 80, f"{disk:.0f}% used", "under 80%",
+                           "the drive also holds the backups' growth until the next prune", "treehouse"))
     for name, m in sorted((st.get("machines") or {}).items()):
         if not m.get("allowed"):
             continue
@@ -2396,12 +2405,18 @@ def check_backup_serve(now=None, active=None, ip=None):
         newest = m.get("newest")
         fresh = bool(newest) and now - newest < BACKUP_SERVE_STALE_HOURS * 3600
         when = time.strftime("%Y-%m-%d %H:%M", time.localtime(newest)) if newest else "never"
+        if p.get("unclear") or m.get("times_problem"):
+            out.append(finding(f"backup times of {name}", False, p.get("error") or m.get("times_problem"),
+                               "each snapshot's arrival time known",
+                               f"nothing of it is thinned out until a person has looked: box backup accept {name}",
+                               "treehouse"))
         if p.get("future"):
-            out.append(finding(f"backups of {name}", False, p.get("error") or "snapshots dated in the future",
+            out.append(finding(f"backups of {name}", False, p.get("warning") or "snapshots dated in the future",
                                "no snapshot dated later than it arrived",
-                               "nothing of it is pruned until a person has looked", "treehouse"))
-        elif p.get("error"):
-            out.append(finding(f"backups of {name}", False, f"prune failing: {p['error']}",
+                               "those snapshots are kept and never counted; it may be broken into, or its clock is "
+                               "wrong", "treehouse"))
+        if p.get("error") and not p.get("unclear"):
+            out.append(finding(f"pruning of {name}", False, f"prune failing: {p['error']}",
                                "old snapshots forgotten daily", "its backups only grow until the drive is full",
                                "treehouse"))
         out.append(finding(f"newest backup of {name}", fresh, when,

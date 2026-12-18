@@ -403,7 +403,7 @@ def cmd_backup(a):
         if arg:
             sys.exit("usage: box backup serve [--dir FOLDER] [--port N]  |  box backup serve off")
         req = {"action": "backup", "op": "serve", "dir": a.dir or "", "port": a.port or 0}
-    elif op in ("allow", "deny"):
+    elif op in ("allow", "deny", "accept"):
         if not arg:
             sys.exit(f"usage: box backup {op} MACHINE")
         req = {"action": "backup", "op": op, "name": arg}
@@ -422,8 +422,8 @@ def cmd_backup(a):
         key = fetch_backup_key(arg)
         req = {"action": "backup", "op": "to", "name": arg, "key": key}
     else:
-        sys.exit("usage: box backup [status|serve [off]|allow MACHINE|deny MACHINE|to MACHINE]")
-    res = admin_request(req, 600 if op in ("serve", "to", "allow") else 180)
+        sys.exit("usage: box backup [status|serve [off]|allow MACHINE|deny MACHINE|accept MACHINE|to MACHINE]")
+    res = admin_request(req, 600 if op in ("serve", "to", "allow") else 180, wipe=op == "key")
     if not res.get("ok"):
         sys.exit(res.get("error", "that didn't work"))
     if op == "key":
@@ -484,9 +484,10 @@ def backup_status_text(d):
                    f"({'running' if sv.get('active') else 'not running'}).")
         for m in sv.get("machines") or []:
             state = "" if m.get("allowed") else " (not allowed any more; kept)"
-            err = (m.get("prune") or {}).get("error")
+            p = m.get("prune") or {}
+            note = p.get("error") or p.get("warning") or m.get("times_problem")
             out.append(f"  {m.get('name')}: newest snapshot {when(m.get('last'))}{state}"
-                       + (f". Pruning: {err}" if err else ""))
+                       + (f". {note[:1].upper()}{note[1:]}" if note else ""))
     return "\n".join(out)
 
 
@@ -4325,8 +4326,9 @@ def provisioner_trouble(what):
                                             "if it keeps happening, tell the owner."))
 
 
-def admin_request(req, wait):
-    """Drop a request for root (owner-only actions without sudo) and wait for its answer."""
+def admin_request(req, wait, wipe=False):
+    """Drop a request for root (owner-only actions without sudo) and wait for its answer. wipe: the answer holds a
+    secret, so its file (this account's, 0600, in a folder only root can delete from) is emptied once read."""
     rid = f"{os.getpid()}{int(time.time() * 1000)}{os.urandom(4).hex()}"
     path = os.path.join(sb.ADMIN_DROP, f"{rid}.json")
     tmp = os.path.join(sb.ADMIN_DROP, f".{rid}.tmp")
@@ -4341,9 +4343,16 @@ def admin_request(req, wait):
     while time.time() < deadline:
         try:
             with open(reply) as f:
-                return json.load(f)
+                res = json.load(f)
         except (FileNotFoundError, ValueError):
             time.sleep(0.25)
+            continue
+        if wipe:
+            try:
+                open(reply, "w").close()   # root removes the empty file later
+            except OSError:
+                pass
+        return res
     sys.exit(provisioner_trouble(f"the machine didn't answer within {wait} seconds"))
 
 
@@ -7384,7 +7393,7 @@ def build_parser():
     x.set_defaults(fn=cmd_hackathon)
     x = s.add_parser("backup", help="where this machine's hourly backup goes; (owner) serve, allow MACHINE, "
                      "to MACHINE: backups to another machine (box help backup)")
-    x.add_argument("op", nargs="?", choices=["status", "serve", "allow", "deny", "key", "to"])
+    x.add_argument("op", nargs="?", choices=["status", "serve", "allow", "deny", "accept", "key", "to"])
     x.add_argument("arg", nargs="?", help="a machine's name (or `off` after serve)")
     x.add_argument("--dir", help="serve: the folder, on this machine's second drive, for other machines' backups")
     x.add_argument("--port", type=int, help="serve: the port (default 8484)")
