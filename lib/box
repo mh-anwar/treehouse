@@ -482,6 +482,8 @@ def backup_status_text(d):
     if sv.get("dir"):
         out.append(f"Keeping other machines' backups in {sv['dir']} at {sv.get('listen') or '?'} "
                    f"({'running' if sv.get('active') else 'not running'}).")
+        if sv.get("records_problem"):
+            out.append(f"  Nothing is noted or thinned out: {sv['records_problem']}.")
         for m in sv.get("machines") or []:
             state = "" if m.get("allowed") else " (not allowed any more; kept)"
             p = m.get("prune") or {}

@@ -15,7 +15,7 @@ fi
 
 systemctl disable --now sharedbox-cloudflared.service sharedbox-gate.service sharedbox-web.service sharedbox-provision.path sharedbox-requests.path \
     sharedbox-janitor.timer sharedbox-tick.timer sharedbox-fed.timer sharedbox-guard.timer sharedbox-t3-naps.timer sharedbox-tools-update.timer sharedbox-autoupdate.timer sharedbox-reboot.timer sharedbox-update-reboot.timer sharedbox-backup.timer \
-    sharedbox-backup-serve.service sharedbox-backup-prune.timer \
+    sharedbox-backup-serve.service sharedbox-backup-prune.timer sharedbox-backup-check.timer \
     sharedbox-trap.service sharedbox-canary.service 2>/dev/null || true
 # keeping other machines' backups: the units' drop-ins and rest-server itself go; the backups, their sign-ins
 # (/etc/sharedbox/backup-serve) and the sbbackup account stay

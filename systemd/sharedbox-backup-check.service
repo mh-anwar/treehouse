@@ -1,0 +1,34 @@
+[Unit]
+Description=sharedbox: note newly arrived backups of the machines this one keeps backups for
+
+[Service]
+Type=oneshot
+# Root only to read the root-only records of when each snapshot arrived (/var/lib/sharedbox); it lists file names
+# in the folder (CAP_DAC_READ_SEARCH: the folder is sbbackup's) and never runs restic. A folder that isn't mounted
+# is noticed by its marker file missing, and then nothing is recorded.
+ExecStart=/usr/lib/sharedbox/sharedbox-backup serve check
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/sharedbox
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+UMask=0077
+Nice=19
+IOSchedulingClass=idle
+MemoryMax=512M
+TimeoutStartSec=30min

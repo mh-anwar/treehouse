@@ -1,0 +1,9 @@
+[Unit]
+Description=sharedbox: every 10 minutes, note newly arrived backups of the machines this one keeps backups for
+
+[Timer]
+OnCalendar=*:0/10
+Persistent=true
+
+[Install]
+WantedBy=timers.target

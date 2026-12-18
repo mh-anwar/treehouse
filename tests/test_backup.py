@@ -44,6 +44,11 @@ def rd(p):
         return f.read()
 
 
+def ids(name="oakbox"):
+    """The keeper's records for `name`: {snapshot id: {seen, prev, base}}."""
+    return json.loads(rd(bk.SEEN_FILE))["machines"][name]["ids"]
+
+
 class Backup(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp()
@@ -190,13 +195,14 @@ class Fake:
 
     def __init__(self):
         self.calls, self.envs, self.users, self.inputs, self.rc, self.err, self.out = [], [], [], [], {}, {}, {}
-        self.raw = []
+        self.raw, self.locked = [], []
         self.snapshots = []   # what `restic snapshots` lists (a forget takes them out, and their files)
         self.active = False
 
     def __call__(self, cmd, env=None, input=None, **kw):
         cmd = list(cmd)
-        self.users.append(cmd[2] if cmd[0] == "setpriv" else "root")
+        self.users.append("sbbackup" if cmd[0] == "setpriv" else "root")
+        self.locked.append(self.lock_held())
         if cmd[0] == "setpriv":
             cmd = cmd[cmd.index("--") + 1:]
         self.raw.append(list(cmd))
@@ -228,6 +234,21 @@ class Fake:
         if verb == "backup" and not out:
             out = json.dumps({"message_type": "summary", "data_added": 1_000_000, "total_files_processed": 7})
         return subprocess.CompletedProcess(cmd, self.rc.get(verb, 0), out, self.err.get(verb, ""))
+
+    @staticmethod
+    def lock_held():
+        """Whether someone holds the keeper's lock right now (restic must never run under it)."""
+        import fcntl
+        if not os.path.exists(bk.SERVE_LOCK):
+            return False
+        fd = os.open(bk.SERVE_LOCK, os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return False
+        except BlockingIOError:
+            return True
+        finally:
+            os.close(fd)
 
     def verbs(self):
         return [c[1] if c[0] != "systemctl" else "systemctl " + c[1] for c in self.calls]
@@ -408,7 +429,7 @@ class Serve(Base):
             self.assertIn(f"RequiresMountsFor={self.dir}\n", rd(dropin))
             self.assertIn(f"ReadWritePaths={self.dir}\n", rd(dropin))
         sc = self.systemctl()
-        self.assertIn(["enable", bk.PRUNE_TIMER, bk.SERVE_UNIT, "sharedbox-backup.timer"], sc)
+        self.assertIn(["enable", bk.PRUNE_TIMER, bk.CHECK_TIMER, bk.SERVE_UNIT], sc)
         self.assertIn(["restart", bk.SERVE_UNIT], sc)
         self.assertEqual(json.loads(rd(bk.SERVE_STATE))["listen"], "100.64.0.2:8484")
         self.run.calls.clear()
@@ -428,7 +449,7 @@ class Serve(Base):
     def test_off_without_a_folder(self):
         self.conf(BACKUP_SERVE_DIR="")
         bk.serve_apply(self.run)
-        self.assertEqual(self.systemctl(), [["disable", "--now", bk.SERVE_UNIT, bk.PRUNE_TIMER]])
+        self.assertEqual(self.systemctl(), [["disable", "--now", bk.SERVE_UNIT, bk.PRUNE_TIMER, bk.CHECK_TIMER]])
 
     def test_allow_runs_restic_as_the_server_account_and_key_round_trip(self):
         bk.serve_apply(self.run)
@@ -635,9 +656,9 @@ class Serve(Base):
         rc, gone, p = self.prune_at(now + 3600)
         self.assertEqual((rc, p["ok"]), (0, True))
         self.assertTrue(gone)
-        left = json.loads(rd(bk.SEEN_FILE))["oakbox"]
+        left = ids()
         self.assertFalse(gone & set(left))                  # records go only for what was forgotten here
-        self.assertEqual(len(left), len(json.loads(seen)["oakbox"]) - len(gone))
+        self.assertEqual(len(left), len(json.loads(seen)["machines"]["oakbox"]["ids"]) - len(gone))
 
     def test_three_honest_backups_in_one_second_keep_pruning_going(self):
         self.prune_setup()
@@ -649,43 +670,170 @@ class Serve(Base):
         self.assertTrue(gone)
 
     def test_existing_repository_is_the_baseline(self):
-        """Serving set up on a folder that already holds snapshots (or the records lost): what is there is taken
-        at its word, and nothing is forgotten for 14 days from then; snapshots that come later are judged."""
+        """Serving set up on a folder that already holds snapshots (no records file yet): what is there is taken
+        at its word (except a date later than now), logged, and nothing is forgotten for 14 days from then;
+        snapshots that come later are judged."""
         self.prune_setup()
         os.unlink(bk.SEEN_FILE)
         now = time.time()
         old = [(f"{h:064x}", now - h * 3600, ("hourly",)) for h in range(24 * 60)]
-        self.arrive([(now, old)])
-        rec = json.loads(rd(bk.SEEN_FILE))["oakbox"]
+        future = [("d" * 64, now + 20 * 86400, ("hourly",))]          # already there, dated later than now
+        self.arrive([(now, old + future)])
+        self.assertEqual(self.events.count("backup_records_started"), 1)
+        rec = ids()
         self.assertTrue(all(r["base"] for r in rec.values()))
         rc, gone, p = self.prune_at(now)
-        self.assertEqual((rc, gone, p["odd"]), (0, set(), 0))
+        self.assertEqual((rc, gone, p["odd"]), (0, set(), 1))      # the future one isn't trusted even now
         fakes = [(f"f{i:063x}", now + 30 * 86400, ("hourly",)) for i in range(3)]
         self.arrive([(now + 3600, fakes)])
-        self.assertFalse(json.loads(rd(bk.SEEN_FILE))["oakbox"]["f" + "0" * 63]["base"])
+        self.assertFalse(ids()["f" + "0" * 63]["base"])
         rc, gone, p = self.prune_at(now + 15 * 86400)
-        self.assertEqual((rc, p["odd"]), (0, 3))
+        self.assertEqual((rc, p["odd"]), (0, 4))
         kept = len(old) - len(gone)
         self.assertTrue(10 <= kept <= 38, kept)              # thinned by the times they claim
         self.assertFalse({x for x in gone if x[0] == "f"})
 
     def test_a_new_repository_has_no_baseline(self):
         self.prune_setup()
-        self.assertEqual(json.loads(rd(bk.SEEN_FILE)), {"oakbox": {}})
+        self.assertEqual(ids(), {})
         now = time.time()
         self.arrive([(now, [("f" * 64, now - 40 * 86400, ("hourly",))])])
-        self.assertFalse(json.loads(rd(bk.SEEN_FILE))["oakbox"]["f" * 64]["base"])
+        self.assertFalse(ids()["f" * 64]["base"])
         self.assertEqual(stat.S_IMODE(os.stat(bk.SEEN_FILE).st_mode), 0o600)
 
-    def test_judge_window_is_a_day_before_to_an_hour_after_first_seen(self):
+    def test_unusable_records_stop_recording_and_pruning_and_are_never_overwritten(self):
+        """The records are the only evidence of when each backup arrived. If they were taken as missing, the next
+        check would take every snapshot there, fakes included, as the baseline."""
+        now = time.time()
+        for spoil in ("wrong mode", "not json", "not the format", "unreadable"):
+            with self.subTest(spoil):
+                self.tearDown()
+                self.setUp()
+                self.prune_setup()
+                self.arrive(self.history(now, days=20))
+                good = rd(bk.SEEN_FILE)
+                if spoil == "wrong mode":
+                    os.chmod(bk.SEEN_FILE, 0o644)
+                elif spoil == "not json":
+                    with open(bk.SEEN_FILE, "w") as f:
+                        f.write(good[:len(good) // 2])
+                elif spoil == "not the format":
+                    with open(bk.SEEN_FILE, "w") as f:
+                        json.dump({"oakbox": {}}, f)
+                else:
+                    os.chmod(bk.SEEN_FILE, 0)
+                before = os.stat(bk.SEEN_FILE)
+                fakes = [(f"f{i:063x}", now + (i + 1) * 86400, ("hourly",)) for i in range(24)]
+                self.arrive([(now + 600, fakes)])
+                st = json.loads(rd(bk.SERVE_STATE))
+                self.assertIn(bk.SEEN_FILE, st["records_problem"])
+                rc, gone, _p = self.prune_at(now + 20 * 86400)
+                self.assertEqual((rc, gone), (1, set()))
+                self.assertFalse([c for c in self.run.calls if c[0] != "systemctl"])   # restic never ran
+                after = os.stat(bk.SEEN_FILE)
+                self.assertEqual((after.st_ino, after.st_mtime_ns, after.st_mode),
+                                 (before.st_ino, before.st_mtime_ns, before.st_mode))   # never overwritten
+                self.assertEqual(self.events.count("backup_records_unusable"), 1)
+                with self.assertRaisesRegex(ValueError, "records"):
+                    bk.serve_allow("ashbox", run=self.run)
+                if spoil != "unreadable" or os.geteuid() != 0:
+                    os.chmod(bk.SEEN_FILE, 0o600)
+                    if spoil in ("not json", "not the format"):
+                        with open(bk.SEEN_FILE, "w") as f:
+                            f.write(good)
+                    self.assertEqual(bk.serve_refresh(now + 1200)["records_problem"], "")   # usable again
+
+    def test_a_backdated_fake_cannot_take_a_period_that_already_ended(self):
+        """A fake may claim up to a day before it arrived and still be counted; it's sorted into periods by when it
+        arrived, so it can't become the newest snapshot of a month (or day, week) that ended before it came."""
+        now = time.mktime((2030, 12, 1, 10, 0, 0, 0, 0, -1))        # just after November ended
+        later = now + 15 * 86400
+
+        def run(fake):
+            self.prune_setup()
+            batches = self.history(now) + self.history(later, days=15, p="a")[1:]
+            if fake:
+                batches.append((now, [("f" * 64, now - 10 * 3600 - 60, ("hourly",))]))   # "Nov 30, 23:59"
+            self.arrive(batches)
+            return self.prune_at(later)
+        _rc, ref, _p = run(False)
+        self.tearDown()
+        self.setUp()
+        rc, gone, p = run(True)
+        self.assertEqual((rc, p["odd"]), (0, 0))                   # within the window: it counts...
+        self.assertEqual(gone - {"f" * 64}, ref)                   # ...but no real snapshot is lost for it
+
+    def test_a_long_gap_between_looks_doesnt_make_honest_backups_odd(self):
+        """The check didn't run for 30 hours (the machine was down): the backups made meanwhile are judged against
+        the look before, so they count."""
+        self.prune_setup()
+        now = time.time()
+        hist = self.history(now - 31 * 3600, days=10)
+        gap = [(f"c{h:063x}", now - h * 3600, ("hourly",)) for h in range(30, -1, -1)]
+        self.arrive(hist + [(now, gap)])
+        rc, _gone, p = self.prune_at(now)
+        self.assertEqual((rc, p["odd"]), (0, 0))
+
+    def test_restic_never_runs_under_the_lock(self):
+        """A prune can take hours: the check, `box backup` and the machine's own backup must not wait for it."""
+        self.prune_setup()
+        now = time.time()
+        self.arrive(self.history(now))
+        self.run.locked.clear()
+        rc, gone, _p = self.prune_at(now)
+        self.assertEqual(rc, 0)
+        self.assertTrue(gone)
+        self.assertEqual(len(self.run.locked), len(self.run.calls))
+        self.assertFalse([c for c, held in zip(self.run.calls, self.run.locked) if held])
+
+    def test_untagged_snapshots_are_counted(self):
+        self.prune_setup()
+        now = time.time()
+        self.arrive(self.history(now, days=2) + [(now, [("e" * 64, now - 60, ("manual",))])])
+        _rc, gone, p = self.prune_at(now)
+        self.assertEqual(p["untagged"], 1)
+        self.assertNotIn("e" * 64, gone)
+
+    def test_moving_the_folder_the_way_the_message_says(self):
+        """box backup serve off, copy the folder (cp -r: root's files), box backup serve --dir NEW: the
+        repositories are found there, and every file is the server's again."""
+        bk.serve_apply(self.run)
+        bk.serve_allow("oakbox", run=self.run)
+        bk.serve_deny("oakbox", run=self.run)               # a denied machine's backups count too
+        now = time.time()
+        self.arrive(self.history(now, days=2))
+        new = os.path.join(self.d, "bigger")
+        res = bk.admin({"op": "serve", "dir": new}, "ada", self.run)   # not copied there yet: refused
+        self.assertIn(f"cp -a {self.dir} {new}", res["error"])
+        self.assertIn(f"BACKUP_SERVE_DIR={self.dir}\n", rd(sb.CONF_PATH))
+        self.assertTrue(bk.admin({"op": "serve-off"}, "ada", self.run)["ok"])
+        res = bk.admin({"op": "serve", "dir": new}, "ada", self.run)   # still refused after serve off
+        self.assertIn("To move them", res["error"])
+        subprocess.run(["cp", "-r", self.dir, new], check=True)
+        chown, ids_ = bk.os.chown, bk.serve_ids
+        try:
+            bk.os.chown = lambda *a, **k: None
+            bk.serve_ids = lambda run=None: (os.getuid() + 1, os.getgid())   # cp -r left them root's
+            self.assertTrue(bk.admin({"op": "serve", "dir": new}, "ada", self.run)["ok"])
+        finally:
+            bk.os.chown, bk.serve_ids = chown, ids_
+        self.assertIn(os.path.join(new, "oakbox"), self.owned)
+        self.assertEqual(bk.machines()["oakbox"]["repo"], os.path.join(new, "oakbox"))
+        st = bk.serve_refresh(now + 600)
+        self.assertEqual(st["machines"]["oakbox"]["unreadable"], "")
+
+    def test_judge_window_is_a_day_before_the_look_before_to_an_hour_after_first_seen(self):
         seen = 1_900_000_000
-        mine = {c: {"seen": seen, "base": False} for c in "abcd"}
+        mine = {c: {"seen": seen, "prev": seen - 600, "base": False} for c in "abcd"}
+        mine["f"] = {"seen": seen, "prev": seen - 30 * 3600, "base": False}   # no look for 30 h before it
         iso = lambda t: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))  # noqa: E731
-        snaps = [{"id": "a", "time": iso(seen - 86400)}, {"id": "b", "time": iso(seen + 3600)},
-                 {"id": "c", "time": iso(seen - 86400 - 60)}, {"id": "d", "time": iso(seen + 3600 + 60)},
-                 {"id": "e", "time": iso(seen)}]          # e: not noted yet, judged next time
-        trusted, odd = bk.judge(snaps, mine, seen)
-        self.assertEqual(([s["id"] for s in trusted], [s["id"] for s in odd]), (["a", "b"], ["c", "d"]))
+        snaps = [{"id": "a", "time": iso(seen - 600 - 86400)}, {"id": "b", "time": iso(seen + 3600)},
+                 {"id": "c", "time": iso(seen - 600 - 86400 - 60)}, {"id": "d", "time": iso(seen + 3600 + 60)},
+                 {"id": "e", "time": iso(seen)},          # e: not noted yet, judged next time
+                 {"id": "f", "time": iso(seen - 50 * 3600)}]
+        trusted, odd = bk.judge(snaps, mine)
+        self.assertEqual(([s["id"] for s in trusted], [s["id"] for s in odd]), (["a", "b", "f"], ["c", "d"]))
+        self.assertEqual({s["slot"] for s in trusted}, {seen})   # sorted into periods by when they arrived
 
     def test_every_keeper_restic_call_gets_the_password_on_stdin(self):
         now = time.time()
@@ -723,7 +871,8 @@ class Serve(Base):
 
     def test_plan_keeps_the_policy_by_claimed_time(self):
         now = time.mktime((2030, 6, 30, 12, 0, 0, 0, 0, -1))
-        trusted = [{"id": f"{h:064x}", "claimed": now - h * 3600, "seen": now - h * 3600, "hostname": "oakbox",
+        trusted = [{"id": f"{h:064x}", "claimed": now - h * 3600, "seen": now - h * 3600, "slot": now - h * 3600,
+                    "hostname": "oakbox",
                     "tags": ["hourly"]} for h in range(24 * 200)]
         kept = len(trusted) - len(bk.plan_forget(trusted, now, 0))
         self.assertTrue(30 <= kept <= 24 + 7 + 4 + 3, kept)       # buckets overlap: at most 38, at least 30
@@ -761,7 +910,7 @@ class Serve(Base):
         self.assertTrue(bk.admin({"op": "key", "name": "oakbox"}, "ada", self.run)["key"].endswith("="))
         other = os.path.join(self.d, "elsewhere")
         res = bk.admin({"op": "serve", "dir": other}, "ada", self.run)     # repositories are in the old folder
-        self.assertIn("already keeps backups", res["error"])
+        self.assertIn("To move them", res["error"])
         self.assertIn(f"BACKUP_SERVE_DIR={self.dir}\n", rd(sb.CONF_PATH))
         st = bk.admin({"op": "status"}, "ada", self.run)
         self.assertEqual([m["name"] for m in st["serving"]["machines"]], ["oakbox"])
@@ -784,14 +933,16 @@ class ServeFolderTakeover(Base):
         bk.serve_apply(self.run)                            # empty: taken, and marked
         bk.serve_allow("oakbox", run=self.run)
         bk.serve_apply(self.run)                            # ours now, with a repository in it: fine
-        # a repository written by root before (an older version): chowned to the server's account, once
-        rec = json.loads(rd(os.path.join(bk.SERVE_ETC, "oakbox.json")))
-        rec.pop("owned")
-        bk.write_secret_json(os.path.join(bk.SERVE_ETC, "oakbox.json"), rec)
-        bk.serve_apply(self.run)
-        bk.serve_apply(self.run)
+        self.assertEqual(self.owned, [])                    # already the server's: nothing walked
+        # copied in by root (cp -r), or written by root before: every file is given to the server's account
+        chown, ids_ = bk.os.chown, bk.serve_ids
+        try:
+            bk.os.chown = lambda *a, **k: None
+            bk.serve_ids = lambda run=None: (os.getuid() + 1, os.getgid())
+            bk.serve_apply(self.run)
+        finally:
+            bk.os.chown, bk.serve_ids = chown, ids_
         self.assertEqual(self.owned, [os.path.join(d, "oakbox")])
-        self.assertTrue(json.loads(rd(os.path.join(bk.SERVE_ETC, "oakbox.json")))["owned"])
 
     def test_serve_dir_is_checked_before_it_is_saved(self):
         d = os.path.join(self.d, "machines")
@@ -824,11 +975,16 @@ class ServeFolderTakeover(Base):
 
     def test_refuses_a_folder_inside_around_or_equal_to_its_own_backups(self):
         bk.check_serve_dir = self.saved["check_serve_dir"]
-        own = os.path.join(self.d, "drive", "restic")
+        own = "/mnt/drive/restic"
         self.conf(BACKUP_DIR=own)
-        for d in (own, os.path.join(own, "machines"), os.path.join(self.d, "drive")):
+        for d in (own, own + "/machines", "/mnt/drive"):
             with self.assertRaisesRegex(ValueError, "inside each other", msg=d):
                 bk.check_serve_dir(d)
+        for d in ("/", ""):                                 # a clear answer, before any overlap is worked out
+            with self.assertRaisesRegex(ValueError, "^/ can't hold backups", msg=d):
+                bk.check_serve_dir(d)
+        res = bk.admin({"op": "serve", "dir": "/"}, "ada", self.run)
+        self.assertIn("/ can't hold backups", res["error"])
 
 
 class KeeperRestic(unittest.TestCase):
@@ -840,13 +996,14 @@ class KeeperRestic(unittest.TestCase):
         def run(cmd, env=None, input=None, **kw):
             got.update(cmd=cmd, env=env, input=input)
             return subprocess.CompletedProcess(cmd, 0, "", "")
-        saved = bk.shutil.which
+        saved = bk.shutil.which, bk.serve_ids
         bk.shutil.which = lambda x: "/usr/bin/restic"
+        bk.serve_ids = lambda run=None: (991, 990)          # sbbackup's uid and its primary group
         try:
             bk.serve_restic({"repo": "/mnt/b/machines/oakbox", "repo_password": "pw-abc"}, ["init"], run, cache=False)
         finally:
-            bk.shutil.which = saved
-        self.assertEqual(got["cmd"], ["setpriv", "--reuid", "sbbackup", "--regid", "sbbackup", "--clear-groups", "--",
+            bk.shutil.which, bk.serve_ids = saved
+        self.assertEqual(got["cmd"], ["setpriv", "--reuid", "991", "--regid", "990", "--clear-groups", "--",
                                       "/usr/bin/restic", "--password-command", "/usr/bin/cat", "--no-cache", "init"])
         self.assertEqual(got["input"], "pw-abc")
         self.assertEqual(got["env"]["RESTIC_REPOSITORY"], "/mnt/b/machines/oakbox")
@@ -902,6 +1059,17 @@ class ServeFolderAndUnits(unittest.TestCase):
                      "ReadWritePaths=-/var/cache/restic-serve /var/lib/sharedbox"):
             self.assertIn(line, unit)
 
+    def test_arrival_check_runs_every_10_minutes_on_its_own(self):
+        timer = rd(os.path.join(ROOT, "systemd", "sharedbox-backup-check.timer"))
+        unit = rd(os.path.join(ROOT, "systemd", "sharedbox-backup-check.service"))
+        self.assertIn("OnCalendar=*:0/10", timer)
+        self.assertIn("ExecStart=/usr/lib/sharedbox/sharedbox-backup serve check", unit)
+        for line in ("ProtectSystem=strict", "ReadWritePaths=/var/lib/sharedbox", "CapabilityBoundingSet=CAP_DAC_READ_SEARCH",
+                     "RestrictAddressFamilies=AF_UNIX"):
+            self.assertIn(line, unit)
+        self.assertIn("sharedbox-backup-check.timer", rd(os.path.join(ROOT, "install.sh")))
+        self.assertIn("sharedbox-backup-check.timer", rd(os.path.join(ROOT, "uninstall.sh")))
+
     def test_uninstall_removes_the_binary_and_drop_ins_and_keeps_the_data(self):
         un = rd(os.path.join(ROOT, "uninstall.sh"))
         for p in ("sharedbox-backup-serve.service.d", "sharedbox-backup-prune.service.d", "/opt/sharedbox/rest-server",
@@ -948,6 +1116,19 @@ class ServeTune(unittest.TestCase):
         r = {f["name"]: f for f in tune.check_backup_serve(now, active=False, ip="100.64.0.7")}
         self.assertFalse(r["backup server"]["ok"])
         self.assertIn("box backup serve", r["backup server address"]["why"])
+
+    def test_records_problem_stale_check_and_untagged(self):
+        now = time.time()
+        self.state(listen="", checked=now - 2 * 3600, records_problem="/x/seen.json isn't valid", machines={
+            "oakbox": {"allowed": True, "newest": now - 600, "prune": {"ok": True, "untagged": 2}}})
+        r = {f["name"]: f for f in tune.check_backup_serve(now, active=True, ip="")}
+        self.assertIn("isn't valid", r["backup arrival records"]["now"])
+        self.assertFalse(r["backup arrival check"]["ok"])
+        self.assertIn("2 snapshot(s) without the hourly tag", r["untagged backups of oakbox"]["now"])
+        self.state(listen="", checked=now - 600, machines={"oakbox": {"allowed": True, "newest": now - 600,
+                                                                      "prune": {"ok": True}}})
+        r = {f["name"]: f for f in tune.check_backup_serve(now, active=True, ip="")}
+        self.assertFalse({"backup arrival records", "backup arrival check", "untagged backups of oakbox"} & set(r))
 
     def test_quota_and_drive_warn_above_80_percent(self):
         self.state(listen="", used_bytes=85 * 10**9, max_bytes=100 * 10**9, disk_used_pct=50.0)
