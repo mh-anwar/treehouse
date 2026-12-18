@@ -19,7 +19,12 @@ import sbweekly  # noqa: E402
 GB = 1 << 30
 DAY = 86400
 TH = b.thresholds({}, 8, 32 * GB)
-CALM = {"mem_psi": 0.0, "load_per_core": 0.2, "free_gb": 20.0, "agents": 3}
+CALM = {"mem_psi": 0.0, "load_per_core": 0.2, "free_gb": 20.0, "agents": 3, "ncpu": 8, "mem_total": 32 * GB}
+
+
+def sbtestenv_sb():
+    import sbcommon
+    return sbcommon
 
 
 def sig(**kw):
@@ -49,8 +54,8 @@ class Thresholds(unittest.TestCase):
 
 
 class Hysteresis(unittest.TestCase):
-    def step(self, prev, s, t):
-        return b.update_state(prev, s, TH, t, 0.7, 10)
+    def step(self, prev, s, t, boot="b1"):
+        return b.update_state(prev, s, TH, t, 0.7, 10, boot)
 
     def test_struggles_at_once_and_recovers_only_after_ten_calm_minutes(self):
         st = self.step({}, CALM, 0)
@@ -58,17 +63,18 @@ class Hysteresis(unittest.TestCase):
         st = self.step(st, sig(load_per_core=2.0), 60)
         self.assertEqual((st["struggling"], st["since"], st["why"]), (True, 60, ["load 2 per core"]))
         st = self.step(st, sig(load_per_core=1.2), 120)    # under the threshold, but over 0.7 of it: still struggling
-        self.assertTrue(st["struggling"])
-        self.assertIsNone(st["calm_since"])
+        self.assertEqual((st["struggling"], st["calm_since"], st["why"]), (True, None, ["load 1.2 per core (near its limit)"]))
         st = self.step(st, CALM, 180)                       # calm from here
-        self.assertEqual((st["struggling"], st["calm_since"]), (True, 180))
+        self.assertEqual((st["struggling"], st["calm_since"], st["since"]), (True, 180, 60))
         st = self.step(st, CALM, 180 + 9 * 60)
-        self.assertTrue(st["struggling"])
+        self.assertEqual((st["struggling"], st["why"]), (True, ["back under its limits for 9 of 10 minutes"]))
         st = self.step(st, sig(load_per_core=1.6), 180 + 9 * 60 + 30)   # a spike resets the calm clock
-        st = self.step(st, CALM, 2000)
-        st = self.step(st, CALM, 2000 + 599)
+        self.assertIsNone(st["calm_since"])
+        t = 180 + 9 * 60 + 60
+        for i in range(10):
+            st = self.step(st, CALM, t + i * 60)
         self.assertTrue(st["struggling"])
-        st = self.step(st, CALM, 2000 + 600)
+        st = self.step(st, CALM, t + 600)
         self.assertEqual((st["struggling"], st["why"]), (False, []))
 
     def test_free_memory_needs_headroom_to_count_as_calm(self):
@@ -79,6 +85,19 @@ class Hysteresis(unittest.TestCase):
         st = self.step(st, sig(free_gb=5.0), 20)
         self.assertEqual(st["calm_since"], 20)
 
+    def test_stale_reboot_and_clock_jump_judge_the_current_sample_alone(self):
+        hot = self.step({}, sig(load_per_core=3.0), 1000)
+        self.assertTrue(hot["struggling"])
+        later = self.step(hot, CALM, 1000 + DAY)                  # nobody asked for a day: not "still struggling"
+        self.assertEqual((later["struggling"], later["why"]), (False, []))
+        self.assertFalse(self.step(hot, CALM, 1100, boot="b2")["struggling"])     # rebooted since
+        self.assertFalse(self.step(hot, CALM, 500)["struggling"])                 # clock went back
+        self.assertFalse(self.step({**hot, "calm_since": 99999}, CALM, 1100)["struggling"])
+        self.assertTrue(self.step(hot, CALM, 1100)["struggling"])                 # same boot, recent: hysteresis
+        again = self.step(hot, sig(mem_psi=20), 1000 + DAY)       # stale but hot now: why is today's numbers
+        self.assertEqual((again["since"], again["why"]), (1000 + DAY, ["memory pressure 20%"]))
+        self.assertTrue(self.step(hot, CALM, 1100, boot="")["struggling"])        # boot id unreadable: kept
+
 
 class Peers(unittest.TestCase):
     def test_peer_signals_new_old_and_junk(self):
@@ -86,6 +105,7 @@ class Peers(unittest.TestCase):
                               "agents": 7})
         self.assertEqual(new, {"mem_psi": 12.5, "load_per_core": 1.5, "free_gb": 2.0, "agents": 7, "ncpu": 4,
                                "mem_total": 16 * GB})
+        self.assertEqual(b.peer_signals({"ncpu": 4, "load1": 9, "load5": 2})["load_per_core"], 0.5)  # load5 wins
         old = b.peer_signals({"ncpu": 8, "load1": 1, "mem": 75, "mem_total_b": 16 * GB})
         self.assertEqual((old["mem_psi"], old["free_gb"], old["agents"]), (None, 4.0, None))
         self.assertIsNone(b.peer_signals({"ncpu": "8"}))
@@ -108,9 +128,20 @@ class Peers(unittest.TestCase):
                  {"name": "elmbox", "score": 6.0, "signals": sig(mem_psi=30), "env": "e-elm"},   # struggling too
                  {"name": "ashbox", "score": 9.0, "signals": CALM, "env": ""},                   # no T3 link
                  {"name": "pinebox", "score": 0.0, "signals": CALM, "env": "e-pine"}]            # no room
-        self.assertEqual(b.choose("birchbox", False, peers, TH), ("birchbox", None))
-        self.assertEqual(b.choose("birchbox", True, peers, TH)[0], "oakbox")
-        self.assertEqual(b.choose("birchbox", True, peers[1:], TH), ("birchbox", None))
+        self.assertEqual(b.choose("birchbox", False, peers, {}), ("birchbox", None))
+        self.assertEqual(b.choose("birchbox", True, peers, {})[0], "oakbox")
+        self.assertEqual(b.choose("birchbox", True, peers[1:], {}), ("birchbox", None))
+
+    def test_peers_are_judged_by_their_own_size(self):
+        small = {"mem_psi": 0, "load_per_core": 0.1, "free_gb": 2.5, "agents": 7, "ncpu": 4, "mem_total": 16 * GB}
+        big = {"mem_psi": 0, "load_per_core": 0.1, "free_gb": 2.5, "agents": 7, "ncpu": 32, "mem_total": 128 * GB}
+        self.assertEqual(b.peer_reasons({}, small), [])                       # 2.5 GB free of 16 is fine for it
+        self.assertEqual(b.peer_reasons({}, big), ["2.5 GB of memory free"])  # of 128 it isn't (needs 12.8)
+        self.assertEqual(b.peer_reasons({}, {**small, "agents": 12}), ["12 agents running"])   # 3 per core of 4
+        self.assertEqual(b.peer_reasons({}, {**big, "free_gb": 50, "agents": 12}), [])
+        peers = [{"name": "smallbox", "score": 2.0, "signals": small, "env": "e-s"},
+                 {"name": "bigbox", "score": 20.0, "signals": big, "env": "e-b"}]
+        self.assertEqual(b.choose("birchbox", True, peers, {})[0], "smallbox")
 
     def test_pick_text(self):
         p = {"here": "birchbox", "struggling": True, "why": ["load 2.5 per core"], "pick": "oakbox",
@@ -124,41 +155,74 @@ class Peers(unittest.TestCase):
         self.assertIn("has room", b.pick_text({**p, "struggling": False}))
 
 
+def mem_store(d):
+    return lambda fn: fn(d)
+
+
 class Hook(unittest.TestCase):
     BUSY = {"here": "birchbox", "struggling": True, "why": ["memory pressure 20%"], "pick": "oakbox",
             "environmentId": "e-oak"}
 
-    def ev(self, tool="mcp__t3-code__delegate_task", **inp):
-        return {"session_id": "s1", "tool_name": tool, "tool_input": inp or {"task": "do it"}}
+    def ev(self, tool="mcp__t3-code__delegate_task", session="s1", **inp):
+        return {"session_id": session, "tool_name": tool,
+                "tool_input": inp or {"task": "do it", "isolation": "worktree"}}
 
-    def test_refuses_once_then_lets_the_same_call_run_here(self):
+    def test_refuses_once_per_session_and_tool_then_lets_it_run_here(self):
         seen = {}
-        why = b.hook_decide(self.ev(), lambda: self.BUSY, seen, 1000)
+        why = b.hook_decide(self.ev(), lambda: self.BUSY, mem_store(seen), 1000)
         self.assertIn('target.environmentId "e-oak"', why)
         self.assertIn("birchbox is struggling right now (memory pressure 20%)", why)
-        self.assertIsNone(b.hook_decide(self.ev(), lambda: self.BUSY, seen, 1010))           # repeated unchanged
+        self.assertIn("push it first", why)
+        reworded = self.ev(task="do it, but differently", isolation="worktree", title="new")
+        self.assertIsNone(b.hook_decide(reworded, lambda: self.BUSY, mem_store(seen), 1010))  # the agent's choice
         self.assertEqual(seen, {})
-        self.assertIsNotNone(b.hook_decide(self.ev(), lambda: self.BUSY, seen, 1020))        # a new one is asked again
-        self.assertIsNotNone(b.hook_decide(self.ev(), lambda: self.BUSY, seen, 1020 + b.RETRY_WINDOW + 1))  # stale
+        self.assertIsNotNone(b.hook_decide(self.ev(), lambda: self.BUSY, mem_store(seen), 1020))   # asked again later
+        self.assertIsNotNone(b.hook_decide(self.ev(session="s2"), lambda: self.BUSY, mem_store(seen), 1020))
+        self.assertIsNotNone(b.hook_decide(self.ev(), lambda: self.BUSY, mem_store(seen), 1020 + b.RETRY_WINDOW + 1))
 
-    def test_passes_without_asking_when_it_has_nothing_to_say(self):
+    def test_passes_without_asking_when_the_call_cant_or_needn_t_move(self):
         never = lambda: self.fail("pick_fn must not run")  # noqa: E731
-        self.assertIsNone(b.hook_decide(self.ev(task="x", target={"environmentId": "e-elm"}), never, {}, 0))
-        self.assertIsNone(b.hook_decide(self.ev("mcp__t3-code__t3_thread_launch", title="t", environmentId="e"),
-                                        never, {}, 0))
-        self.assertIsNone(b.hook_decide(self.ev("mcp__t3-code__t3_thread_list"), never, {}, 0))
-        self.assertIsNone(b.hook_decide(self.ev(), lambda: {**self.BUSY, "struggling": False}, {}, 0))
-        self.assertIsNone(b.hook_decide(self.ev(), lambda: {**self.BUSY, "pick": "birchbox"}, {}, 0))
-        self.assertIsNone(b.hook_decide(self.ev(), lambda: None, {}, 0))
+        for inp in ({"task": "x"}, {"task": "x", "isolation": "shared"},                  # T3's default: this checkout
+                    {"task": "x", "isolation": "worktree", "target": {"environmentId": "e-elm"}}):
+            self.assertIsNone(b.hook_decide(self.ev(**inp), never, mem_store({}), 0), inp)
+        launch = "mcp__t3-code__t3_thread_launch"
+        self.assertIsNone(b.hook_decide(self.ev(launch, title="t", environmentId="e"), never, mem_store({}), 0))
+        self.assertIsNone(b.hook_decide(self.ev(launch, title="t", workspaceStrategy={
+            "type": "existing_worktree", "worktreePath": "/x"}), never, mem_store({}), 0))
+        self.assertIsNone(b.hook_decide(self.ev("mcp__t3-code__create_threads", threads=[{"prompt": "a"}]), never,
+                                        mem_store({}), 0))                                  # "in this checkout"
+        self.assertIsNone(b.hook_decide(self.ev("mcp__t3-code__t3_thread_list"), never, mem_store({}), 0))
+        self.assertIsNone(b.hook_decide(self.ev(), lambda: {**self.BUSY, "struggling": False}, mem_store({}), 0))
+        self.assertIsNone(b.hook_decide(self.ev(), lambda: {**self.BUSY, "pick": "birchbox"}, mem_store({}), 0))
+        self.assertIsNone(b.hook_decide(self.ev(), lambda: None, mem_store({}), 0))
 
-    def test_tools_and_their_fields(self):
-        why = b.hook_decide(self.ev("mcp__t3-code__t3_thread_launch", title="t"), lambda: self.BUSY, {}, 0)
+    def test_new_thread_field(self):
+        why = b.hook_decide(self.ev("mcp__t3-code__t3_thread_launch", title="t",
+                                    workspaceStrategy={"type": "worktree", "baseRef": "origin/main"}),
+                            lambda: self.BUSY, mem_store({}), 0)
         self.assertIn('with environmentId "e-oak"', why)
-        some = {"threads": [{"prompt": "a", "target": {"environmentId": "e"}}, {"prompt": "b"}]}
-        why = b.hook_decide(self.ev("mcp__t3-code__create_threads", **some), lambda: self.BUSY, {}, 0)
-        self.assertIn("target.environmentId of each thread", why)
-        every = {"threads": [{"prompt": "a", "target": {"environmentId": "e"}}]}
-        self.assertIsNone(b.hook_decide(self.ev("mcp__t3-code__create_threads", **every), lambda: self.BUSY, {}, 0))
+        self.assertIn("push the commits", why)
+
+    def test_concurrent_hooks_keep_every_refusal(self):
+        import threading
+        home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, home)
+        store = b.locked_store(os.path.join(home, ".sharedbox", "balance-hook.json"))
+
+        def add(k):
+            def fn(seen):
+                n = dict(seen)
+                time.sleep(0.005)        # read-modify-write with a gap: without the lock, entries get lost
+                seen.clear()
+                seen.update(n, **{k: 1.0})
+            store(fn)
+        ts = [threading.Thread(target=add, args=(f"s{i}:delegate_task",)) for i in range(12)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        with open(os.path.join(home, ".sharedbox", "balance-hook.json")) as f:
+            self.assertEqual(len(json.load(f)), 12)
 
     def test_run_hook_prints_a_deny_and_never_fails_closed(self):
         home = tempfile.mkdtemp()
@@ -175,8 +239,8 @@ class Hook(unittest.TestCase):
             second = out.getvalue()[len(first):]
             b.run_hook(sbtestenv_sb(), {}, "alice", home, io.StringIO("{not json"))
             b.pick = lambda *a, **k: 1 / 0
-            b.run_hook(sbtestenv_sb(), {}, "alice", home, io.StringIO(json.dumps(self.ev(task="other"))))
-            b.run_hook(sbtestenv_sb(), {"BALANCE": "0"}, "alice", home, io.StringIO(json.dumps(self.ev(task="z"))))
+            b.run_hook(sbtestenv_sb(), {}, "alice", home, io.StringIO(json.dumps(self.ev(session="s9"))))
+            b.run_hook(sbtestenv_sb(), {"BALANCE": "0"}, "alice", home, io.StringIO(json.dumps(self.ev(session="s8"))))
         finally:
             sys.stdout = real
         d = json.loads(first)["hookSpecificOutput"]
@@ -184,43 +248,115 @@ class Hook(unittest.TestCase):
         self.assertEqual(out.getvalue(), first)       # the retry, bad input, an error and "off" print nothing
         self.assertEqual(second, "")
 
-    def test_matcher_covers_the_three_tools_only(self):
+    def test_matcher_covers_the_movable_tools_only(self):
         import re
         rx = re.compile(b.HOOK_MATCHER)
-        for t in ("mcp__t3-code__delegate_task", "mcp__t3__t3_thread_launch", "mcp__t3-code__create_threads"):
+        for t in ("mcp__t3-code__delegate_task", "mcp__t3__t3_thread_launch"):
             self.assertTrue(rx.fullmatch(t), t)
-        self.assertFalse(rx.fullmatch("mcp__t3-code__t3_thread_list"))
-        self.assertFalse(rx.fullmatch("Bash"))
+        for t in ("mcp__t3-code__t3_thread_list", "mcp__t3-code__create_threads", "Bash"):
+            self.assertFalse(rx.fullmatch(t), t)
 
 
-def sbtestenv_sb():
-    import sbcommon
-    return sbcommon
+class Envs(unittest.TestCase):
+    def test_a_failed_read_is_not_cached(self):
+        import types
+        home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, home)
+        sb = sbtestenv_sb()
+        calls = []
+
+        def run(code, out):
+            def f(*a, **k):
+                calls.append(1)
+                return types.SimpleNamespace(returncode=code, stdout=out)
+            return f
+        good = [{"environmentId": "e-oak", "label": "oakbox"}]
+        self.assertEqual(b.t3_envs(sb, home, 1000, run=run(1, ""))[0], [])          # T3 not answering
+        self.assertFalse(os.path.exists(os.path.join(home, b.ENVS_REL)))
+        self.assertEqual(b.t3_envs(sb, home, 1001, run=run(0, json.dumps(good)))[0], good)   # tried again at once
+        self.assertEqual(b.t3_envs(sb, home, 1002, run=run(0, "[]"))[0], good)     # cached for ENVS_TTL
+        self.assertEqual(len(calls), 2)
+        later = 1001 + b.ENVS_TTL + 1
+        self.assertEqual(b.t3_envs(sb, home, later, run=run(0, "not json"))[0], good)  # failure: last good list
+        self.assertEqual(b.t3_envs(sb, home, later + 1, run=run(0, "[]"))[0], [])      # and asked again next time
+        self.assertLessEqual(b.ENVS_TTL, 600)                                          # reachability: minutes
 
 
 class HookInstall(unittest.TestCase):
-    def test_added_once_next_to_the_guard_and_in_skel(self):
-        import importlib.machinery
-        import importlib.util
+    def setUp(self):
+        import sbhooks
+        self.h = sbhooks
+        self.home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.home)
+        self.path = os.path.join(self.home, ".claude", "settings.json")
+
+    def add_both(self):
+        self.h.add_pretool_hook(self.home, "guard-hook-added", "Bash", self.h.GUARD_HOOK)
+        self.h.add_pretool_hook(self.home, "balance-hook-added", b.HOOK_MATCHER, self.h.BALANCE_HOOK,
+                                same=("box _balance-hook",))
+
+    def pre(self):
+        with open(self.path) as f:
+            return json.load(f)["hooks"]["PreToolUse"]
+
+    def test_merged_into_existing_settings_once_and_removed_again(self):
+        os.makedirs(os.path.dirname(self.path))
+        mine = {"matcher": "Edit", "hooks": [{"type": "command", "command": "my-lint"}]}
+        with open(self.path, "w") as f:
+            json.dump({"theme": "dark", "hooks": {"PreToolUse": [mine], "Stop": [{"hooks": []}]}}, f)
+        self.add_both()
+        self.add_both()
+        self.assertEqual([(g["matcher"], g["hooks"][0]["command"]) for g in self.pre()],
+                         [("Edit", "my-lint"), ("Bash", self.h.GUARD_HOOK), (b.HOOK_MATCHER, self.h.BALANCE_HOOK)])
+        self.assertEqual(self.h.remove_ours(self.home), 2)
+        with open(self.path) as f:
+            cfg = json.load(f)
+        self.assertEqual((cfg["theme"], cfg["hooks"]["PreToolUse"], cfg["hooks"]["Stop"]), ("dark", [mine], [{"hooks": []}]))
+        self.assertEqual(self.h.remove_ours(self.home), 0)
+
+    def test_an_older_spelling_counts_and_a_broken_file_is_left_alone(self):
+        os.makedirs(os.path.dirname(self.path))
+        with open(self.path, "w") as f:
+            json.dump({"hooks": {"PreToolUse": [{"matcher": "x", "hooks": [{"command": "box _balance-hook"}]}]}}, f)
+        self.add_both()
+        self.assertEqual(len(self.pre()), 2)                        # the guard added, the balance hook not twice
+        with open(self.path, "w") as f:
+            f.write("{not json")
+        self.assertEqual(self.h.remove_ours(self.home), 0)
+        with open(self.path) as f:
+            self.assertEqual(f.read(), "{not json")
+
+    def test_a_symlinked_settings_file_stays_a_symlink(self):
+        dot = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, dot)
+        target = os.path.join(dot, "settings.json")
+        with open(target, "w") as f:
+            json.dump({"model": "x"}, f)
+        os.makedirs(os.path.dirname(self.path))
+        os.symlink(target, self.path)
+        self.add_both()
+        self.assertTrue(os.path.islink(self.path))
+        with open(target) as f:
+            self.assertEqual(len(json.load(f)["hooks"]["PreToolUse"]), 2)
+        self.h.remove_ours(self.home)
+        self.assertTrue(os.path.islink(self.path))
+        with open(target) as f:
+            self.assertEqual(json.load(f)["hooks"]["PreToolUse"], [])
+
+    def test_box_and_skel_use_the_same_absolute_commands(self):
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        sys.path.insert(0, os.path.join(root, "lib"))
-        loader = importlib.machinery.SourceFileLoader("box_balance_t", os.path.join(root, "lib", "box"))
-        spec = importlib.util.spec_from_loader("box_balance_t", loader)
-        box = importlib.util.module_from_spec(spec)
-        loader.exec_module(box)
-        home = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, home)
-        box.HOME = home
-        box.sync_guard_hook()
-        box.sync_balance_hook()
-        box.sync_balance_hook()
-        with open(os.path.join(home, ".claude", "settings.json")) as f:
-            pre = json.load(f)["hooks"]["PreToolUse"]
-        self.assertEqual([(g["matcher"], g["hooks"][0]["command"]) for g in pre],
-                         [("Bash", box.GUARD_HOOK), (b.HOOK_MATCHER, box.BALANCE_HOOK)])
         with open(os.path.join(root, "share", "skel", ".claude", "settings.json")) as f:
             skel = json.load(f)["hooks"]["PreToolUse"]
-        self.assertIn((b.HOOK_MATCHER, box.BALANCE_HOOK), [(g["matcher"], g["hooks"][0]["command"]) for g in skel])
+        got = [(g["matcher"], g["hooks"][0]["command"]) for g in skel]
+        self.assertIn((b.HOOK_MATCHER, self.h.BALANCE_HOOK), got)
+        self.assertIn(("Bash", self.h.GUARD_HOOK), got)
+        self.assertTrue(self.h.BALANCE_HOOK.startswith("/"))
+        with open(os.path.join(root, "lib", "box")) as f:
+            src = f.read()
+        self.assertIn("GUARD_HOOK = sbhooks.GUARD_HOOK", src)
+        self.assertIn("BALANCE_HOOK = sbhooks.BALANCE_HOOK", src)
+        with open(os.path.join(root, "uninstall.sh")) as f:
+            self.assertIn("sbhooks.py remove", f.read())
 
 
 def touch(path, age_days=0, data="x" * 100):
@@ -276,6 +412,19 @@ class Mirrors(unittest.TestCase):
         self.assertTrue(os.path.exists(busy) and os.path.exists(recent) and os.path.exists(odd))
         self.assertTrue(all(r["reason"] == sbweekly.MIRROR_REASON and r["reason"] in sbweekly.REASONS for r in rows))
         self.assertGreater(sum(r["bytes"] for r in rows), 0)
+
+    def test_rechecked_right_before_deleting(self):
+        p = self.mirror("app-0123456789", 20, stamp_days=20)
+        rows = sbweekly.mirror_pass(self.home, {"mirror_keep_days": 7}, False, set(),
+                                    paths_now=lambda: {os.path.join(p, "src")})   # a box run started meanwhile
+        self.assertEqual(rows, [])
+        self.assertTrue(os.path.exists(p) and os.path.exists(p + ".used"))
+        link = os.path.join(self.home, "work")                    # in use through a symlinked path
+        os.symlink(p, link)
+        self.assertEqual(sbweekly.mirror_targets(self.home, 7, in_use={os.path.join(link, "src")}), [])
+        rows = sbweekly.mirror_pass(self.home, {"mirror_keep_days": 7}, False, set(), paths_now=lambda: set())
+        self.assertFalse(os.path.exists(p) or os.path.exists(p + ".used") or os.path.exists(p + ".prep"))
+        self.assertEqual(len(rows), 3)
 
     def test_stamps_go_with_an_old_mirror(self):
         p = self.mirror("app-0123456789", 20, stamp_days=20)

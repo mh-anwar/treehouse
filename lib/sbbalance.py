@@ -2,31 +2,35 @@
 
   box pick [--json]       is this machine struggling, and where new agent threads should start (with the T3
                           environmentId of that machine, for T3's orchestration tools)
-  box _balance-hook       Claude Code PreToolUse hook on T3's thread-starting tools (delegate_task,
-                          t3_thread_launch, create_threads); see hook_decide()
+  box _balance-hook       Claude Code PreToolUse hook on T3's thread-starting tools that can start elsewhere
+                          (delegate_task with isolation "worktree", t3_thread_launch); see hook_decide()
 
 Why a hook and not a T3 setting (docs/multibox.md, "Agent balancing"): T3 has no server-side setting for the machine
 new threads start on. Its own load balancing (Settings > Environments > Load balancing) is a client setting kept in
 the browser or desktop app, off by default, and only applies to threads a person starts in a project that exists on
-several machines. What treehouse can own is the agents: every thread or delegate an agent starts goes through one of
-three T3 tools, and Claude Code lets a hook see (and refuse) each call before it runs.
+several machines. What treehouse can own is the agents: every thread or delegate an agent starts goes through a T3
+tool, and Claude Code lets a hook see (and refuse) each call before it runs. Only calls that can start on another
+machine are asked about: a delegate with isolation "shared" (T3's default) and create_threads ("new top-level threads
+in this checkout") work in this machine's checkout, which the other machine doesn't have.
 
 "Struggling" (struggle_reasons) is any of, with thresholds from sharedbox.conf:
   memory pressure   /proc/pressure/memory some avg60 >= BALANCE_MEM_PSI (%): tasks stall waiting for memory
-  load per core     load1 / cores >= BALANCE_LOAD_PER_CORE: more runnable work than cores
+  load per core     load5 / cores >= BALANCE_LOAD_PER_CORE: more runnable work than cores (5-minute average:
+                    load1 jumps with every test run that starts or ends)
   free memory       MemAvailable < BALANCE_MIN_FREE_GB (auto: 10% of RAM, at least 2 GB): a new agent's tests and
                     builds would push someone into reclaim
   agents            agent processes (claude/codex/opencode, every account) >= BALANCE_MAX_AGENTS (auto: 3 per core)
 Hysteresis (update_state): a machine starts struggling on the first sample over any threshold, and only stops after
 every signal has stayed under BALANCE_CALM (a fraction of its threshold) for BALANCE_CALM_MIN minutes, so the answer
 doesn't flap while load hovers at a threshold. The state is per account (~/.sharedbox/balance.json): each account
-samples when its agents ask.
+samples when its agents ask, so a state older than the calm window, from before a reboot or from a clock that went
+back is dropped and the current sample is judged alone. Reasons always describe the current numbers.
 
 Stdlib only. Pure functions (signals in, decisions out) so the thresholds, hysteresis, pick and hook are unit-tested
 without /proc, the network or T3.
 """
 
-import hashlib
+import fcntl
 import json
 import os
 import re
@@ -36,10 +40,12 @@ import time
 STATE_REL = os.path.join(".sharedbox", "balance.json")
 ENVS_REL = os.path.join(".sharedbox", "t3-envs.json")
 HOOK_REL = os.path.join(".sharedbox", "balance-hook.json")
-ENVS_TTL = 6 * 3600       # T3 environment ids barely change (a re-link keeps the id): refresh a few times a day
-RETRY_WINDOW = 1800       # an unchanged call repeated within this many seconds after a refusal runs here
-HOOK_TOOLS = ("delegate_task", "t3_thread_launch", "create_threads")
-HOOK_MATCHER = r"mcp__.*__(delegate_task|t3_thread_launch|create_threads)"
+ENVS_TTL = 300            # linked machines and whether each answers: read again after 5 minutes (~2 s, only while
+                          # this machine is struggling); a failed read is never cached
+RETRY_WINDOW = 1800       # after a refusal, the session's next call of that tool within this many seconds runs here
+HOOK_TOOLS = ("delegate_task", "t3_thread_launch")
+HOOK_MATCHER = r"mcp__.*__(delegate_task|t3_thread_launch)"
+BOOT_ID = "/proc/sys/kernel/random/boot_id"
 
 
 # ---------- thresholds ----------
@@ -85,7 +91,7 @@ def local_signals(sb):
     """This machine's numbers: {mem_psi, load_per_core, free_gb, agents, ncpu, mem_total}. Reads /proc only."""
     b = sb.box_load()
     ncpu = b["ncpu"] or 1
-    return {"mem_psi": round(b["psi_mem"], 1), "load_per_core": round(b["loadavg"][0] / ncpu, 2),
+    return {"mem_psi": round(b["psi_mem"], 1), "load_per_core": round(b["loadavg"][1] / ncpu, 2),
             "free_gb": round(b["mem_avail"] / (1 << 30), 1), "agents": len(sb.agent_processes()),
             "ncpu": ncpu, "mem_total": b["mem_total"]}
 
@@ -93,7 +99,7 @@ def local_signals(sb):
 def peer_signals(d):
     """The same numbers from a peer's /api/box answer (any field may be missing or odd: machines on an older treehouse
     leave out memory pressure and agents, which are then not judged; free memory then comes from the used
-    percentage). None when it isn't an answer at all."""
+    percentage; load1 stands in for load5). None when it isn't an answer at all."""
     def num(v):
         return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0 else None
     if not isinstance(d, dict) or not num(d.get("ncpu")):
@@ -103,7 +109,9 @@ def peer_signals(d):
     if free is None and total and mem is not None:
         free = total * (1 - mem / 100)
     agents = d.get("agents")
-    return {"mem_psi": num(d.get("psi_mem")), "load_per_core": round((num(d.get("load1")) or 0) / ncpu, 2),
+    load = num(d.get("load5"))
+    load = num(d.get("load1")) if load is None else load
+    return {"mem_psi": num(d.get("psi_mem")), "load_per_core": round((load or 0) / ncpu, 2),
             "free_gb": round(free / (1 << 30), 1) if free is not None else None,
             "agents": agents if isinstance(agents, int) and not isinstance(agents, bool) else None,
             "ncpu": ncpu, "mem_total": total or 0}
@@ -128,29 +136,42 @@ def struggle_reasons(sig, th, scale=1.0):
     return out
 
 
-def update_state(prev, sig, th, now, calm_frac, calm_min):
-    """One sample through the hysteresis. prev/return: {"struggling", "since", "calm_since", "why", "ts"}.
+def update_state(prev, sig, th, now, calm_frac, calm_min, boot=""):
+    """One sample through the hysteresis. prev/return: {"struggling", "since", "calm_since", "why", "ts", "boot"}.
     Over any threshold -> struggling now. Struggling, and every signal under calm_frac of its threshold for
-    calm_min minutes -> not struggling. In between: unchanged."""
+    calm_min minutes -> not struggling. In between: still struggling. A previous state older than the calm window,
+    from another boot, or from the future (the clock went back) is dropped: the current sample is judged alone.
+    "why" always describes the current numbers."""
     prev = prev if isinstance(prev, dict) else {}
+    window = max(calm_min * 60, 60)
+    ts, calm_since = prev.get("ts"), prev.get("calm_since")
+    if (not isinstance(ts, (int, float)) or now - ts > window or ts > now + 60
+            or (boot and prev.get("boot") and prev["boot"] != boot)
+            or (isinstance(calm_since, (int, float)) and calm_since > now + 60)):
+        prev = {}
+    out = {"struggling": False, "since": None, "calm_since": None, "why": [], "ts": now, "boot": boot}
     hot = struggle_reasons(sig, th)
-    st = {"struggling": bool(prev.get("struggling")), "since": prev.get("since"), "calm_since": prev.get("calm_since"),
-          "why": hot or prev.get("why") or [], "ts": now}
+    since = prev.get("since") if prev.get("struggling") and isinstance(prev.get("since"), (int, float)) else now
     if hot:
-        if not st["struggling"]:
-            st["since"] = now
-        st.update(struggling=True, calm_since=None, why=hot)
-        return st
-    if not st["struggling"]:
-        st.update(since=None, calm_since=None, why=[])
-        return st
-    if struggle_reasons(sig, th, calm_frac):  # better, but not calm yet
-        st["calm_since"] = None
-        return st
-    st["calm_since"] = st["calm_since"] or now
-    if now - st["calm_since"] >= calm_min * 60:
-        st.update(struggling=False, since=None, calm_since=None, why=[])
-    return st
+        return {**out, "struggling": True, "since": since, "why": hot}
+    if not prev.get("struggling"):
+        return out
+    near = struggle_reasons(sig, th, calm_frac)
+    if near:  # under the limits, but not by enough yet
+        return {**out, "struggling": True, "since": since, "why": [r + " (near its limit)" for r in near]}
+    calm_since = calm_since if isinstance(calm_since, (int, float)) else now
+    if now - calm_since >= calm_min * 60:
+        return out
+    return {**out, "struggling": True, "since": since, "calm_since": calm_since,
+            "why": [f"back under its limits for {int((now - calm_since) // 60)} of {calm_min:g} minutes"]}
+
+
+def boot_id():
+    try:
+        with open(BOOT_ID) as f:
+            return f.read(64).strip()
+    except OSError:
+        return ""
 
 
 def sample(sb, cfg, home, now=None):
@@ -159,7 +180,7 @@ def sample(sb, cfg, home, now=None):
     sig = local_signals(sb)
     th = thresholds(cfg, sig["ncpu"], sig["mem_total"])
     path = os.path.join(home, STATE_REL)
-    st = update_state(sb.read_json(path, {}), sig, th, now, calm_fraction(cfg), calm_minutes(cfg))
+    st = update_state(sb.read_json(path, {}), sig, th, now, calm_fraction(cfg), calm_minutes(cfg), boot_id())
     try:
         write_json(path, st)
     except OSError:
@@ -196,28 +217,30 @@ def env_map(envs, names):
     return out
 
 
-def t3_envs(sb, home, now=None, refresh=False):
-    """`t3 environment list --json`, cached ENVS_TTL in ~/.sharedbox/t3-envs.json ([] when T3 isn't there)."""
+def t3_envs(sb, home, now=None, refresh=False, run=None):
+    """`t3 environment list --json`, cached ENVS_TTL in ~/.sharedbox/t3-envs.json. A failed read is not cached: the
+    last good list is used (or [] when there's none) and the next call tries again. run: injectable for tests."""
     now = now or time.time()
     path = os.path.join(home, ENVS_REL)
     c = sb.read_json(path, {}) or {}
-    if not refresh and isinstance(c.get("envs"), list) and now - float(c.get("ts") or 0) < ENVS_TTL:
-        return c["envs"], c.get("self") or ""
-    envs, me = [], ""
+    cached = c.get("envs") if isinstance(c.get("envs"), list) else None
+    if not refresh and cached is not None and 0 <= now - float(c.get("ts") or 0) < ENVS_TTL:
+        return cached, c.get("self") or ""
     try:
-        r = subprocess.run(["t3", "environment", "list", "--json"], capture_output=True, text=True, timeout=20,
-                           stdin=subprocess.DEVNULL)
-        envs = json.loads(r.stdout or "[]") if r.returncode == 0 else []
-    except (OSError, subprocess.TimeoutExpired, ValueError):
-        envs = []
+        r = (run or subprocess.run)(["t3", "environment", "list", "--json"], capture_output=True, text=True,
+                                    timeout=20, stdin=subprocess.DEVNULL)
+        envs = json.loads(r.stdout) if r.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired, ValueError, TypeError):
+        envs = None
+    if not isinstance(envs, list):
+        return cached or [], c.get("self") or ""
+    me = ""
     try:
         base = os.environ.get("T3CODE_HOME") or os.path.join(home, ".t3")
         with open(os.path.join(base, "userdata", "environment-id")) as f:
             me = f.read(100).strip()
     except OSError:
         pass
-    if not isinstance(envs, list):
-        envs = []
     try:
         write_json(path, {"ts": now, "envs": envs, "self": me})
     except OSError:
@@ -227,14 +250,19 @@ def t3_envs(sb, home, now=None, refresh=False):
 
 # ---------- the pick ----------
 
-def choose(here, struggling, peers, th):
+def peer_reasons(cfg, sig):
+    """Why a peer is struggling, judged by its own size (free memory and agent limits depend on RAM and cores)."""
+    sig = sig or {}
+    return struggle_reasons(sig, thresholds(cfg, sig.get("ncpu") or 1, sig.get("mem_total") or 0))
+
+
+def choose(here, struggling, peers, cfg):
     """Where new agent threads should start. peers: [{"name", "score", "signals", "env"}] (score from
     sbmulti.score, env = T3 environmentId or ""). Here, unless here is struggling and a peer has a T3 link, room
     (score > 0) and isn't struggling itself; then the roomiest such peer. Returns (name, peer or None)."""
     if not struggling:
         return here, None
-    ok = [p for p in peers if p.get("env") and (p.get("score") or 0) > 0
-          and not struggle_reasons(p.get("signals") or {}, th)]
+    ok = [p for p in peers if p.get("env") and (p.get("score") or 0) > 0 and not peer_reasons(cfg, p.get("signals"))]
     best = max(ok, key=lambda p: p["score"], default=None)
     return (best["name"], best) if best else (here, None)
 
@@ -255,10 +283,10 @@ def pick(sb, cfg, user, home, now=None, refresh_envs=False):
     ids = env_map(envs, {r["name"]: r["ip"] for r in rows if not r["here"]})
     peers = [{"name": r["name"], "score": r["score"], "signals": peer_signals(r["data"]) or {},
               "env": ids.get(r["name"], ""), "why": r["why"]} for r in rows if not r["here"]]
-    name, best = choose(here, True, peers, th)
+    name, best = choose(here, True, peers, cfg)
     out.update(here=here, pick=name, environmentId=(best or {}).get("env", ""),
                peers=[{k: p[k] for k in ("name", "score", "env", "why")} |
-                      {"struggling": struggle_reasons(p["signals"], th)} for p in peers])
+                      {"struggling": peer_reasons(cfg, p["signals"])} for p in peers])
     return out
 
 
@@ -272,7 +300,8 @@ def pick_text(p):
     lines = [f"{p['here']} is struggling: {', '.join(p['why'])} (now: {now})."]
     if p["pick"] != p["here"]:
         lines.append(f"Start new agent threads and delegates on {p['pick']}: T3 environmentId {p['environmentId']}"
-                     " (delegate_task: target.environmentId; t3_thread_launch: environmentId).")
+                     " (t3_thread_launch: environmentId; delegate_task with isolation \"worktree\": "
+                     "target.environmentId).")
     else:
         lines.append("No other machine has room and a T3 link right now, so new threads start here.")
     for q in p["peers"]:
@@ -284,51 +313,74 @@ def pick_text(p):
 
 # ---------- the hook ----------
 
-def explicit_target(tool, inp):
-    """True when the call already names an environment (for create_threads: every thread does)."""
+def movable(tool, inp):
+    """True for a call that starts a new agent here but could start on another machine: a worktree delegate or a new
+    thread, with no environment named. A delegate with isolation "shared" (T3's default) works in this checkout, and a
+    thread bound to an existing worktree works in that folder: neither exists on another machine."""
     if tool == "delegate_task":
-        return bool((inp.get("target") or {}).get("environmentId"))
+        return inp.get("isolation") == "worktree" and not (inp.get("target") or {}).get("environmentId")
     if tool == "t3_thread_launch":
-        return bool(inp.get("environmentId"))
-    if tool == "create_threads":
-        ts = inp.get("threads") or []
-        return bool(ts) and all(isinstance(t, dict) and (t.get("target") or {}).get("environmentId") for t in ts)
-    return True
-
-
-def call_key(session, tool, inp):
-    return hashlib.sha1(json.dumps([session, tool, inp], sort_keys=True, default=str).encode()).hexdigest()[:20]
+        ws = inp.get("workspaceStrategy") if isinstance(inp.get("workspaceStrategy"), dict) else {}
+        return not inp.get("environmentId") and ws.get("type") != "existing_worktree"
+    return False
 
 
 def refusal(here, why, peer, env, tool):
-    field = {"delegate_task": "target.environmentId", "t3_thread_launch": "environmentId",
-             "create_threads": "target.environmentId of each thread"}[tool]
+    field = {"delegate_task": "target.environmentId", "t3_thread_launch": "environmentId"}[tool]
+    first = ("A worktree delegate starts from the parent commit, so push it first" if tool == "delegate_task" else
+             "That machine works from its own copy of the project, so push the commits the new agent needs first")
     return (f"{here} is struggling right now ({', '.join(why)}), so new agents should start on {peer}, which has "
             f"room. Call again with {field} \"{env}\". projectId is per machine: leave it out or find the project "
-            f"there with t3_project_list. That machine works from its own copy of the project, so push the commits "
-            f"the new agent needs first (`box help projects` keeps a project on every machine). A delegate with "
-            f"isolation \"shared\" works in this checkout and can't move. If it has to run here, repeat the same "
-            f"call unchanged and it will. `box pick` shows the numbers.")
+            f"there with t3_project_list. {first} (`box help projects` keeps a project on every machine). If it has "
+            f"to run here, make the same call again (no environmentId) and it will. `box pick` shows the numbers.")
 
 
-def hook_decide(event, pick_fn, seen, now):
+def _take(seen, key, now):
+    """Drop refusals older than RETRY_WINDOW; True (and forget it) when `key` was refused within it."""
+    for k in [k for k, t in seen.items() if not isinstance(t, (int, float)) or not 0 <= now - t <= RETRY_WINDOW]:
+        del seen[k]
+    return seen.pop(key, None) is not None
+
+
+def hook_decide(event, pick_fn, with_seen, now):
     """The PreToolUse decision. event: the hook's JSON. pick_fn() -> box pick's dict (only called when needed).
-    seen: {call key: time refused}, updated in place. Returns a refusal reason, or None to let the call run."""
+    with_seen(fn): runs fn on the {session/tool key: time refused} dict and saves it (locked in run_hook). A refusal
+    happens once per session and tool: the next such call within RETRY_WINDOW runs (the agent decided it has to run
+    here, perhaps reworded). Returns a refusal reason, or None to let the call run."""
     tool = str(event.get("tool_name") or "").rsplit("__", 1)[-1]
     inp = event.get("tool_input") if isinstance(event.get("tool_input"), dict) else {}
-    if tool not in HOOK_TOOLS or explicit_target(tool, inp):
+    if tool not in HOOK_TOOLS or not movable(tool, inp):
         return None
-    for k in [k for k, t in seen.items() if now - t > RETRY_WINDOW]:
-        del seen[k]
-    key = call_key(event.get("session_id") or "", tool, inp)
-    if key in seen:  # refused once, repeated unchanged: the agent decided it has to run here
-        del seen[key]
+    key = f"{event.get('session_id') or ''}:{tool}"
+    if with_seen(lambda seen: _take(seen, key, now)):
         return None
     p = pick_fn()
     if not p or not p.get("struggling") or p.get("pick") == p.get("here") or not p.get("environmentId"):
         return None
-    seen[key] = now
+    with_seen(lambda seen: seen.__setitem__(key, now))
     return refusal(p["here"], p["why"], p["pick"], p["environmentId"], tool)
+
+
+def locked_store(path):
+    """with_seen for hook_decide: read-modify-write of the JSON at `path` under an exclusive flock, so hooks of
+    several sessions at once never lose each other's entries."""
+    def with_seen(fn):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fd = os.open(path + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                with open(path) as f:
+                    seen = json.load(f)
+            except (OSError, ValueError):
+                seen = {}
+            seen = seen if isinstance(seen, dict) else {}
+            r = fn(seen)
+            write_json(path, seen)
+            return r
+        finally:
+            os.close(fd)
+    return with_seen
 
 
 def run_hook(sb, cfg, user, home, stdin):
@@ -337,11 +389,8 @@ def run_hook(sb, cfg, user, home, stdin):
         event = json.loads(stdin.read() or "{}")
         if not enabled(cfg) or not isinstance(event, dict):
             return
-        path = os.path.join(home, HOOK_REL)
-        seen = sb.read_json(path, {}) or {}
-        seen = {k: float(v) for k, v in seen.items() if isinstance(v, (int, float))}
-        why = hook_decide(event, lambda: pick(sb, cfg, user, home), seen, time.time())
-        write_json(path, seen)
+        why = hook_decide(event, lambda: pick(sb, cfg, user, home), locked_store(os.path.join(home, HOOK_REL)),
+                          time.time())
         if why:
             print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                                      "permissionDecisionReason": why}}))
@@ -354,7 +403,7 @@ def add_parsers(s, sb, cfg, user, home):
     import sys
     x = s.add_parser("pick", help="is this machine struggling, and where new agent threads and delegates should start")
     x.add_argument("--json", action="store_true")
-    x.add_argument("--refresh", action="store_true", help="read T3's linked machines again (they're kept 6 hours)")
+    x.add_argument("--refresh", action="store_true", help="read T3's linked machines again now (kept 5 minutes)")
 
     def pick_fn(a):
         p = pick(sb, cfg, user, home, refresh_envs=a.refresh)

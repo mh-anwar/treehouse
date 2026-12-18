@@ -200,25 +200,32 @@ treehouse doesn't use it directly:
   memory share; skipped at 95% CPU or 5% free memory). Turning it on in the T3 app and keeping projects on every
   machine (below) is still the right move for threads people start.
 - Agents start threads with T3's orchestration tools: `delegate_task` (`target.environmentId`), `t3_thread_launch`
-  (`environmentId`) and `create_threads` (`threads[].target.environmentId`). Without an id they start here.
+  (`environmentId`) and `create_threads` (`threads[].target.environmentId`). Without an id they start here. Only
+  two kinds can move: a new thread (`t3_thread_launch`, unless bound to an existing worktree here) and a delegate with
+  `isolation: "worktree"` (a fresh checkout from the parent commit). A `shared` delegate (T3's default) and
+  `create_threads` ("new top-level threads in this checkout") work in this machine's checkout.
 
 So treehouse owns the agent side:
-- **Struggling** = any of memory pressure (PSI some avg60) >= BALANCE_MEM_PSI (10%), load per core >=
-  BALANCE_LOAD_PER_CORE (1.5), free memory < BALANCE_MIN_FREE_GB (auto: 10% of RAM, at least 2 GB), agent processes
+- **Struggling** = any of memory pressure (PSI some avg60) >= BALANCE_MEM_PSI (10%), load5 per core >=
+  BALANCE_LOAD_PER_CORE (1.5; load1 jumps with every test run), free memory < BALANCE_MIN_FREE_GB (auto: 10% of RAM, at least 2 GB), agent processes
   (claude/codex/opencode, every account) >= BALANCE_MAX_AGENTS (auto: 3 per core). Hysteresis: struggling from the
   first sample over any threshold; recovered only after every signal stays under BALANCE_CALM (0.7) of its threshold
-  for BALANCE_CALM_MIN (10) minutes. State per account in `~/.sharedbox/balance.json`, sampled whenever asked.
+  for BALANCE_CALM_MIN (10) minutes. State per account in `~/.sharedbox/balance.json`, sampled whenever asked; a
+  state older than the calm window, from another boot (`boot_id`) or from the future (clock went back) is dropped
+  and the current sample is judged alone. Reasons always come from the current numbers.
 - **`box pick [--json]`**: here, if not struggling (no network). Otherwise it surveys the other machines (the same
-  `/api/box` call as `box boxes`, no SSH), drops those that are struggling by the same thresholds (`/api/box` now
-  also carries `psi_mem`, `mem_avail_b`, `agents`) or have no T3 link from this account, and picks the most room
-  (`sbmulti.score`). The T3 environmentId comes from `t3 environment list --json` (matched by label or URL host to
-  BOXES names; cached 6 h in `~/.sharedbox/t3-envs.json`).
-- **The hook** (`box _balance-hook`, Claude Code PreToolUse, matcher `mcp__.*__(delegate_task|t3_thread_launch|
-  create_threads)`; skel settings and `sync_hooks` add it once, like the command guard): a call without an
-  environmentId while this machine is struggling and another has room is refused once, with the machine and id to
-  use. It doesn't rewrite the call: projectId is per machine, the far side needs the project and the pushed commits,
-  and a `shared` delegate works in this checkout, so only the agent can tell whether the work can move. The same
-  call repeated unchanged within 30 minutes runs here. Any error lets the call run.
+  `/api/box` call as `box boxes`, no SSH), drops those that are struggling by the same rules sized to each of them
+  (`/api/box` now also carries `psi_mem`, `load5`, `mem_avail_b`, `agents`) or have no T3 link from this account, and
+  picks the most room (`sbmulti.score`). The T3 environmentId comes from `t3 environment list --json` (matched by
+  label or URL host to BOXES names; cached 5 min in `~/.sharedbox/t3-envs.json`; a failed read isn't cached).
+- **The hook** (`/usr/local/bin/box _balance-hook`, Claude Code PreToolUse, matcher
+  `mcp__.*__(delegate_task|t3_thread_launch)`; skel settings and `sync_hooks` add it once, like the command guard,
+  through lib/sbhooks.py; uninstall.sh takes both out again, as each account): a movable call (above) without an
+  environmentId while this machine is struggling and another has room is refused once per session and tool, with the
+  machine and id to use. The session's next such call within 30 minutes runs here (reworded or not). It doesn't
+  rewrite the call: projectId is per machine and the far side needs the project and the pushed commits, so only the
+  agent can tell whether the work can move. The refusal record is written under a file lock (concurrent sessions).
+  Any error lets the call run.
 - **Rules**: one line in every agent's rules when BOXES lists other machines, details in `box help machines`.
   Codex and other agents without the hook rely on that line.
 

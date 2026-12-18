@@ -204,6 +204,7 @@ def mirror_targets(home, keep_days, now=None, in_use=frozenset()):
     named like a mirror, or anything when keep_days is 0."""
     now = time.time() if now is None else now
     base = os.path.join(home, MIRROR_DIR)
+    in_use = set(in_use) | {os.path.realpath(p) for p in in_use}
     if keep_days <= 0 or not sbclean._is_real_dir(os.path.join(home, ".sharedbox")) or not sbclean._is_real_dir(base):
         return []
     out = []
@@ -214,7 +215,8 @@ def mirror_targets(home, keep_days, now=None, in_use=frozenset()):
             if st is not None and stat.S_ISREG(st.st_mode) and now - st.st_mtime > keep_days * DAY:
                 out.append((e.path, MIRROR_REASON))
             continue
-        if not MIRROR_RE.match(e.name) or not sbclean._is_real_dir(e.path) or sbclean._inside(e.path, in_use):
+        if (not MIRROR_RE.match(e.name) or not sbclean._is_real_dir(e.path) or sbclean._inside(e.path, in_use)
+                or sbclean._inside(os.path.realpath(e.path), in_use)):
             continue
         if now - mirror_last_used(e.path, now) <= keep_days * DAY:
             continue
@@ -242,11 +244,23 @@ def mirror_safe(path, home):
     return None
 
 
-def mirror_pass(home, plan, dry, in_use):
-    rows = []
-    for path, reason in mirror_targets(home, float(plan.get("mirror_keep_days", 7) or 0), in_use=in_use):
-        if mirror_safe(path, home):
+def mirror_pass(home, plan, dry, in_use, paths_now=None):
+    """Delete what mirror_targets picked. Right before each mirror goes, it is checked again with fresh numbers
+    (a `box run` may have started in it since the scan); if it's in use or used now, it and its stamps stay.
+    paths_now: injectable for tests (default sbclean.my_paths)."""
+    keep = float(plan.get("mirror_keep_days", 7) or 0)
+    rows, kept = [], set()
+    for path, reason in mirror_targets(home, keep, in_use=in_use):
+        stem = path.removesuffix(".used").removesuffix(".prep")
+        if mirror_safe(path, home) or stem in kept:
             continue
+        if path == stem and sbclean._is_real_dir(path):
+            fresh = (paths_now or sbclean.my_paths)()
+            fresh = set(fresh) | {os.path.realpath(p) for p in fresh}
+            if (sbclean._inside(os.path.realpath(path), fresh) or sbclean._inside(path, fresh)
+                    or time.time() - mirror_last_used(path, time.time()) <= keep * DAY):
+                kept.add(stem)
+                continue
         try:
             rows.append({"path": path, "bytes": sbclean.remove(path, dry), "reason": reason})
         except OSError as e:

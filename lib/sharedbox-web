@@ -1812,6 +1812,7 @@ def box_summary():
     # every account's T3 Code version and state (the janitor tick's t3.json): the owner's Machines card shows drift
     # agent balancing on the other machines (lib/sbbalance.py): memory pressure, free memory and how many agents run
     d["psi_mem"] = round(b["psi_mem"], 1)
+    d["load5"] = round(b["loadavg"][1], 2)
     d["mem_avail_b"] = b["mem_avail"]
     try:
         d["agents"] = len(sb.agent_processes())

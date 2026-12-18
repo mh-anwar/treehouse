@@ -82,7 +82,7 @@ def local_summary(sb, name):
     free = round(100 * b["disk_free"] / b["disk_total"], 1) if b.get("disk_total") else None
     return {"v": 1, "name": name, "ncpu": b["ncpu"], "load1": round(b["loadavg"][0], 2), "level": b["level"],
             "mem": mem, "disk_free": free, "checks": sbcheckq.checks_summary(sbcheckq.read_state()),
-            "psi_mem": round(b["psi_mem"], 1), "mem_avail_b": b["mem_avail"], "mem_total_b": b["mem_total"]}
+            "psi_mem": round(b["psi_mem"], 1), "load5": round(b["loadavg"][1], 2), "mem_avail_b": b["mem_avail"], "mem_total_b": b["mem_total"]}
 
 
 def self_name_of(sb, boxes):
