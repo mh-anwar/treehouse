@@ -1923,26 +1923,31 @@ def check_fstrim_schedule():
 
 # ---------- firmware (BIOS) settings for a server ----------
 # Linux exposes BIOS settings at /sys/class/firmware-attributes/<driver>/attributes/<name>/{current_value,
-# possible_values,type} (hp-bioscfg, dell-wmi-sysman, think-lmi; kernel docs:
+# possible_values,type} (hp-bioscfg, dell-wmi-sysman, thinklmi; kernel docs:
 # Documentation/ABI/testing/sysfs-class-firmware-attributes). Writing current_value stores the setting in the
 # BIOS; it takes effect at the next restart and treehouse never restarts the machine for it. Each vendor names
 # its settings differently, so FIRMWARE_TABLE maps what a server wants to that vendor's attribute names and
 # values: a name this machine doesn't have, or a value its possible_values doesn't list, is skipped, so an
 # unknown model is simply left alone. With a BIOS password set, writes need that password: treehouse only reports.
 # Never in the table: the network controller, USB ports, M.2 and SATA (a machine left with no disk or no network);
-# tests/test_firmware_power.py fails if an entry names one.
+# tests/test_firmware_power.py fails if an entry names one. On a laptop (DMI chassis type) nothing is written:
+# someone sits at it, so the sound and card-reader switch-offs would be wrong; it is only reported.
 FIRMWARE_ROOT = "/sys/class/firmware-attributes"
 FIRMWARE_STATE = "/var/lib/sharedbox/firmware-tune.json"   # what the firmware refused, so boots don't retry it
 FIRMWARE_RETRY_DAYS = 30
 EFI_DIR = "/sys/firmware/efi"
+CHASSIS_TYPE = "/sys/class/dmi/id/chassis_type"
+LAPTOP_CHASSIS = {8, 9, 10, 14, 31, 32}  # SMBIOS: portable, laptop, notebook, sub-notebook, convertible, detachable
 
 # (intent, what people read, [attribute names to try], [wanted values, first one possible_values lists wins], why)
 _DISABLE = ["Disable", "Disabled"]
+_POWER_LOSS_WHY = ("after an outage a machine that was on comes back by itself; one turned off on purpose stays off "
+                   "(the BIOS remembers its last state)")
 _SERVER_OFF = "a server has nobody sitting at it; turned off it is one less device to power and keep updated"
 FIRMWARE_TABLE = {
     "hp-bioscfg": [
-        ("power-loss", "turns itself on after a power cut", ["After Power Loss"], ["Power On"],
-         "after an outage the machine comes back by itself instead of waiting for someone to press the button"),
+        ("power-loss", "comes back on after a power cut", ["After Power Loss"], ["Previous State", "Power On"],
+         _POWER_LOSS_WHY),
         ("wake-on-lan", "can be turned on over the network (Wake-on-LAN)", ["Wake On LAN"],
          ["Boot to Normal Boot Order"],
          "lets the owner turn it on from the dashboard or `box wake`, and it then boots its own disk"),
@@ -1966,8 +1971,7 @@ FIRMWARE_TABLE = {
     ],
     # Dell Command | Configure names (the BIOS's own, which dell-wmi-sysman shows); values are Enabled/Disabled
     "dell-wmi-sysman": [
-        ("power-loss", "turns itself on after a power cut", ["AcPwrRcvry"], ["On"],
-         "after an outage the machine comes back by itself instead of waiting for someone to press the button"),
+        ("power-loss", "comes back on after a power cut", ["AcPwrRcvry"], ["Last", "On"], _POWER_LOSS_WHY),
         ("wake-on-lan", "can be turned on over the network (Wake-on-LAN)", ["WakeOnLan"], ["LanOnly"],
          "lets the owner turn it on from the dashboard or `box wake`"),
         ("deep-sleep", "keeps the network card listening while off", ["DeepSleepCtrl"], ["Disabled"],
@@ -1981,11 +1985,12 @@ FIRMWARE_TABLE = {
         ("microphone", "microphone off", ["Microphone"], ["Disabled"], _SERVER_OFF),
         ("card-reader", "memory card reader off", ["SdCard", "MediaCard"], ["Disabled"], _SERVER_OFF),
     ],
-    # Lenovo's WMI setting names (think-lmi); ThinkCentre says Enabled/Disabled, ThinkPad Enable/Disable, and the
-    # Wake-on-LAN values differ by generation (the first one this machine lists wins)
-    "think-lmi": [
-        ("power-loss", "turns itself on after a power cut", ["AfterPowerLoss"], ["Power On"],
-         "after an outage the machine comes back by itself instead of waiting for someone to press the button"),
+    # Lenovo's WMI setting names (thinklmi); ThinkCentre says Enabled/Disabled, ThinkPad Enable/Disable, and the
+    # Wake-on-LAN values differ by generation (the first one this machine lists wins). Consumer models (IdeaCentre)
+    # load thinklmi but expose next to nothing (a serial-port address), so this is in practice ThinkCentre-only.
+    "thinklmi": [
+        ("power-loss", "comes back on after a power cut", ["AfterPowerLoss"], ["Last State", "Power On"],
+         _POWER_LOSS_WHY),
         ("wake-on-lan", "can be turned on over the network (Wake-on-LAN)", ["WakeonLAN", "WakeOnLAN"],
          ["Boot Order", "Primary", "Automatic", "Enabled", "ACOnly", "Enable"],
          "lets the owner turn it on from the dashboard or `box wake`"),
@@ -2009,6 +2014,14 @@ def firmware_mode():
     """auto (check and set), report (check only), off (neither): FIRMWARE_TUNE in sharedbox.conf."""
     v = tune_setting("FIRMWARE_TUNE", "auto")
     return "off" if v in ("0", "no", "off") else "report" if v in ("report", "check") else "auto"
+
+
+def firmware_laptop(path=None):
+    """True on a laptop-shaped machine (DMI chassis type): someone sits at it, so BIOS settings are only reported."""
+    try:
+        return int(read(path or CHASSIS_TYPE, "0") or 0) in LAPTOP_CHASSIS
+    except ValueError:
+        return False
 
 
 def firmware_driver(root=None):
@@ -2089,6 +2102,7 @@ def check_firmware():
     if mode == "off" or not drv:
         return []  # no BIOS-settings driver here (most machines before ~2018): nothing Linux can change
     locked = firmware_locked(d)
+    laptop = firmware_laptop()
     st = firmware_state()
     pending = firmware_pending(d)
     out = []
@@ -2100,9 +2114,11 @@ def check_firmware():
             now += " (the BIOS refused the change; set it in the BIOS setup by hand)"
         elif locked and not ok:
             now += " (a BIOS password is set, so treehouse only reports this)"
+        elif laptop and not ok:
+            now += " (a laptop: treehouse only reports BIOS settings here)"
         elif mode == "report" and not ok:
             now += " (treehouse only reports BIOS settings here)"
-        kind = "owner" if (locked or refused or mode == "report") else "treehouse"
+        kind = "owner" if (locked or refused or laptop or mode == "report") else "treehouse"
         out.append(finding(f"BIOS: {p['label']}", ok, now, p["want"], p["why"], kind))
     return out
 
@@ -2126,6 +2142,8 @@ def apply_firmware():
         return f"BIOS settings: {len(plan)} differ, only reported (FIRMWARE_TUNE=report)"
     if firmware_locked(d):
         return f"BIOS settings: {len(plan)} differ, but a BIOS password is set: only reported"
+    if firmware_laptop():
+        return f"BIOS settings: {len(plan)} differ, but this is a laptop: only reported"
     st = firmware_state()
     refused = st.setdefault("refused", {})
     done, failed = [], []

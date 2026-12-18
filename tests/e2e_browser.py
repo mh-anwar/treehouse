@@ -408,8 +408,13 @@ def _fake_root(req):
     if action == "power":  # root: Turn on / Turn off (lib/sbpower.py); nothing is really turned off here
         if not owner:
             return {"ok": False, "error": "not the owner"}
-        ROOT_LOG.append(("power", req.get("op"), req.get("box")))
         box = str(req.get("box") or "")
+        if req.get("op") == "off" and not req.get("force"):  # no other machine could be told to leave it off
+            ROOT_LOG.append(("power", "off-refused", box))
+            return {"ok": False, "unconfirmed": True, "box": box, "told": [],
+                    "error": f"{box} was not turned off: elmbox is on, but none could be told to leave it off, so it "
+                             "would turn it on again within minutes. Try again in a minute, or turn it off anyway."}
+        ROOT_LOG.append(("power", req.get("op"), box))
         if req.get("op") == "status":
             return {"ok": True, "machine": box, "busy": [], "uptime": 3600,
                     "accounts": [{"user": "alice", "mem": 1 << 30, "more": 0,
@@ -1510,6 +1515,11 @@ def boxes_card(browser):
                 s.page.screenshot(path=os.path.join(SHOTS, f"owner-machines-turnoff-{width}-{scheme}.png"),
                                   full_page=True)
             press(s.page, s.page.locator("#machines [data-out] button", has_text="Turn off oakbox"))
+            out = s.page.locator("#machines [data-out]").inner_text()
+            # no machine that's on could be told: refused, with the reason and a Turn off anyway
+            if "was not turned off" not in out or ("power", "off", "oakbox") in ROOT_LOG:
+                fail("owner", where, f"an unconfirmed Turn off wasn't refused: {out!r}")
+            press(s.page, s.page.locator("#machines [data-out] button", has_text="Turn off oakbox anyway"))
             out = s.page.locator("#machines [data-out]").inner_text()
             if "turns off in about 15 seconds" not in out or ("power", "off", "oakbox") not in ROOT_LOG:
                 fail("owner", where, f"confirmed Turn off didn't turn it off: {out!r}")

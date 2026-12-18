@@ -363,15 +363,18 @@ A frozen box restarts by itself: `box tune` shows the hardware watchdog (systemd
 board after a minute), kernel panic/lockup -> reboot settings, earlyoom (stops the biggest heavy job before RAM runs
 out, never agents) and why the box last restarted. If it says the box restarted by itself, tell the user.
 The network heals itself too (`box help network`).
-BIOS settings for a server: where Linux can change the BIOS (most HP, Dell and Lenovo business machines from about
-2018 on), treehouse sets what a machine nobody sits at needs: turn on after a power cut, Wake-on-LAN (and the deep
-off state that blocks it off), hardware virtualization, no prompt at startup after a disk or memory change, UEFI-only
-start (only when the system already starts that way; Secure Boot is left as it is), and the sound card, speaker,
-microphone, card reader and boot beeps off. The network card, USB, M.2 and SATA are never touched. Changes take
-effect at the next restart; treehouse never restarts for them. With a BIOS password set it only reports; a setting
-the BIOS refuses is reported and not retried for 30 days. Older machines can't be changed from Linux: `box tune`
-then shows nothing about the BIOS. The owner can choose report-only or off (FIRMWARE_TUNE=report|off in
-sharedbox.conf; default auto).
+BIOS settings for a server: where Linux can change the BIOS (most HP and Dell business machines and Lenovo
+ThinkCentres from about 2018 on; consumer Lenovo IdeaCentres expose only a serial-port setting, so nothing there),
+treehouse sets what a machine nobody sits at needs: back to its last state after a power cut (a machine that was on
+comes back on, one turned off on purpose stays off; "Power On" only where the BIOS has no last-state choice),
+Wake-on-LAN (and the deep off state that blocks it off), hardware virtualization, no prompt at startup after a disk
+or memory change, UEFI-only start (only when the system already starts that way; Secure Boot is never changed), and
+the sound card, speaker, microphone, card reader and boot beeps off. The network card, USB, M.2 and SATA are never
+touched. Changes take effect at the next restart; treehouse never restarts for them. With a BIOS password set, or on
+a laptop, it only reports; a setting the BIOS refuses is reported and not retried for 30 days. Older machines can't
+be changed from Linux: `box tune` then shows nothing about the BIOS. On a desktop someone sits at and uses for sound
+or a card reader, set FIRMWARE_TUNE=report (only show the differences in `box tune`) or off in sharedbox.conf;
+the default is auto.
 
 @@ network
 Machines are often out of reach, so the network comes back by itself; nobody needs to be at the keyboard.
@@ -467,7 +470,9 @@ Owner only: turning the machines on and off from another one. Treehouse never tu
 - `box shutdown NAME` shows what runs there for every account and warns when it's the main machine (the public
   dashboard, sign-ups and invites stop) or when nothing would be left on to turn the others back on; then it asks.
   As an agent: run it without `--yes`, show the person the list and warnings, and only after their yes run
-  `box shutdown NAME --yes`. It turns off cleanly about 15 seconds later.
+  `box shutdown NAME --yes`. It turns off cleanly about 15 seconds later and lists the machines that were told
+  to leave it off. If other machines are on but none of them could be told, it refuses (they would wake it again
+  within minutes); `--force` turns it off anyway.
 - The owner's dashboard has the same: Turn on / Turn off on each machine's card (Machines tab).
 - A machine turned off this way stays off: the other machines don't wake it (they do wake one that drops off by
   itself, like after a power cut) until it's turned on again.

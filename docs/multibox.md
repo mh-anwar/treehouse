@@ -201,11 +201,18 @@ and Turn on / Turn off on each card of the dashboard's Machines tab. Treehouse n
 - Turn off: root on the asking machine sends a request signed with its roster key (ssh-keygen -Y, namespace
   `treehouse-power`; allowed_signers lines get that namespace added) to the target's sharedbox-web
   (`POST /api/peer/power`, BOXES addresses only), which hands it to sharedbox-admin: signature by the named machine,
-  sent from its BOXES address, addressed here, at most 2 minutes old, nonce not seen before. The target first tells
-  every machine that is on that it's being turned off on purpose (a "hold"), then powers off cleanly 15 s later.
+  sent from its BOXES address, addressed here, at most 2 minutes old, nonce not seen before (checked in that order).
+  The target first tells every machine that is on that it's being turned off on purpose (a "hold"), then powers off
+  cleanly 15 s later. If machines are on and none of them could be told (the asking machine counts as told), it
+  refuses: they would wake it again within minutes. `box shutdown --force` / "Turn off anyway" overrides that.
 - Holds stop net-guard's automatic waking (it wakes a machine that drops off by itself, e.g. after a power cut). A
-  hold is carried in the rosters (so a machine that was off at the time learns it) and ends by itself once the held
-  machine publishes a newer roster, i.e. it came back on; `box wake` clears it at once on the asking machine.
+  hold is carried in the rosters (so a machine that was off at the time learns it; times from peers are capped at
+  now + 2 min). It ends when the held machine publishes a roster more than 2 minutes newer than the hold (a roster
+  sent in the seconds before it went off, or a clock a little ahead, doesn't count) that no longer carries the hold:
+  the held machine keeps its own hold in its rosters until it has booted again, then marks it cleared. `box wake`
+  clears it at once on the asking machine. power.json and the nonce file are changed under flock.
+- After a power cut, the BIOS's last-state setting (where sharedbox-tune can set it) keeps a held machine off and
+  brings back one that was on.
 
 ## Next
 

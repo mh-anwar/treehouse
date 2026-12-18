@@ -1675,11 +1675,13 @@ def cmd_shutdown(a):
                      f"box shutdown {a.name} --yes")
         if input(f"Turn off {a.name}? Type its name to confirm: ").strip().lower() != a.name:
             sys.exit("Nothing was turned off.")
-    res = admin_request({"action": "power", "op": "off", "box": a.name}, 90)
+    res = admin_request({"action": "power", "op": "off", "box": a.name, "force": bool(a.force)}, 90)
     if a.json:
         print(json.dumps(dict(res, running=accts, warnings=st.get("warnings") or [])))
         sys.exit(0 if res.get("ok") else 1)
     if not res.get("ok"):
+        if res.get("unconfirmed"):
+            sys.exit(f"{res.get('error')} To turn it off anyway: box shutdown {a.name} --yes --force")
         sys.exit(res.get("error") or "that didn't work")
     print(res.get("message") + f" Turn it on again with: box wake {a.name}")
 
@@ -7281,6 +7283,8 @@ def build_parser():
     x = s.add_parser("shutdown", help="(owner) turn a machine off cleanly; shows what runs there first and asks")
     x.add_argument("name", type=str.lower)
     x.add_argument("--yes", action="store_true", help="agents: only after the person said yes to the list")
+    x.add_argument("--force", action="store_true",
+                   help="turn off even when no machine that's on could be told to leave it off")
     x.add_argument("--json", action="store_true")
     x.set_defaults(fn=cmd_shutdown)
     x = s.add_parser("tune", help="how efficient the machine itself is (kernel, memory, disk, network); read-only")

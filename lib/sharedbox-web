@@ -2082,6 +2082,19 @@ def power_confirm_card(res, btn):
             + "<a href='?tab=machines#machines' class='cfx'>Cancel</a></div></div>")
 
 
+def power_unconfirmed_card(res, btn):
+    """Turn off refused: no machine that's on could be told to leave it off (they'd wake it again). Say so, and
+    offer to turn it off anyway."""
+    e = html.escape
+    box = str(res.get("box") or "")
+    return (f"<div class='cfb' style='margin-bottom:16px'><p><span class='dot warn'></span>"
+            f"{e(sb.printable(str(res.get('error') or ''))[:400])}</p><div class='cfa'>"
+            + btn("power", f"Turn off {box} anyway", box,
+                  extra="<input type='hidden' name='op' value='off'><input type='hidden' name='force' value='1'>",
+                  small=True, danger=True)
+            + "<a href='?tab=machines#machines' class='cfx'>Cancel</a></div></div>")
+
+
 def machines_section(owner=False, allowed=None, names=None, links=None, btn=None, slot=None):
     """The Machines tab: one card per machine this viewer has an account on, with live CPU, memory (in use, not
     cache), disk, load and who is active. The owner also sees the treehouse version and links to each machine,
@@ -2498,6 +2511,8 @@ def result_html(res, btn, tok, base):
         return peer_card(res, tok, base)
     if view == "power-ask" and res.get("ok"):
         return power_confirm_card(res, btn)
+    if view == "power" and res.get("unconfirmed"):
+        return power_unconfirmed_card(res, btn)
     return portal_result(res, btn, base)
 
 
@@ -4265,7 +4280,8 @@ class Handler(BaseHTTPRequestHandler):
             op = form.get("op", "")
             if op not in ("ask", "off", "wake") or not sb.BOX_NAME_RE.fullmatch(key):
                 return self.after_post(ip, who, name, rec, {"ok": False, "error": "unknown machine", "_view": "power"})
-            res = portal_call(ip, who, "power", op="status" if op == "ask" else op, box=key)
+            kw = {"force": True} if op == "off" and form.get("force") == "1" else {}
+            res = portal_call(ip, who, "power", op="status" if op == "ask" else op, box=key, **kw)
             if op == "ask":
                 return self.after_post(ip, who, name, rec, dict(res, _view="power-ask", box=key))
             return self.after_post(ip, who, name, rec, dict(res, _view="power", _busy=bool(res.get("ok"))

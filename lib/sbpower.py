@@ -144,7 +144,9 @@ def _hold_times(h):
 
 def hold_kept(holds, machines, name, now=None):
     """A hold (or the note that the owner turned the machine on again) still means something: newer than that
-    machine's newest roster, and not older than HOLD_MAX_DAYS."""
+    machine's newest roster (less SKEW: a roster it published in the seconds before it went off, or a clock a little
+    ahead, doesn't end it), or that newest roster itself still carries the hold ("self": the machine was told and
+    went off with it), and not older than HOLD_MAX_DAYS."""
     h = (holds or {}).get(name)
     if not isinstance(h, dict):
         return False
@@ -152,31 +154,66 @@ def hold_kept(holds, machines, name, now=None):
     now = time.time() if now is None else now
     if now - max(at, cleared) > HOLD_MAX_DAYS * 86400:
         return False
-    return max(at, cleared) > float(((machines or {}).get(name) or {}).get("ts") or 0)
+    if h.get("self") and at > cleared:
+        return True
+    return max(at, cleared) > float(((machines or {}).get(name) or {}).get("ts") or 0) - SKEW
 
 
 def hold_active(holds, machines, name, now=None):
-    """Turned off on purpose and not back on since: the hold is newer than that machine's newest roster, and the
-    owner hasn't asked to turn it on since (cleared)."""
+    """Turned off on purpose and not back on since: the hold is kept (hold_kept), and the owner hasn't asked to
+    turn it on since (cleared)."""
     if not hold_kept(holds, machines, name, now):
         return False
     at, cleared = _hold_times(holds[name])
     return at > cleared
 
 
-def merge_holds(mine, theirs, machines, now=None):
+def merge_holds(mine, theirs, machines, now=None, own=None):
     """Holds from this machine and the peers' rosters: per machine the newest event (turned off, or turned on
-    again: `cleared`) wins; ones that machine's own newer roster ended are dropped."""
+    again: `cleared`) wins; ones that machine's own newer roster ended are dropped. Times are capped at now + SKEW
+    (a peer's clock far ahead must not make its hold win, or last, forever). own: {machine: the holds in that
+    machine's own latest roster}; a hold the machine itself still carries, un-cleared, is marked "self"."""
+    now = time.time() if now is None else now
+    cap = now + SKEW
     out = {}
     for src in [mine or {}] + list(theirs or []):
         for name, h in (src or {}).items():
             if not (isinstance(h, dict) and NAME_RE.fullmatch(str(name))):
                 continue
-            at, cleared = _hold_times(h)
+            at, cleared = (min(t, cap) for t in _hold_times(h))
             if max(at, cleared) > max(_hold_times(out.get(name) or {})):
                 out[name] = {"at": int(at), "by": str(h.get("by") or "")[:64],
                              **({"cleared": int(cleared)} if cleared else {})}
+    for name, h in out.items():
+        mh = ((own or {}).get(name) or {}).get(name)
+        if isinstance(mh, dict):
+            m_at, m_cleared = (min(t, cap) for t in _hold_times(mh))
+            at, cleared = _hold_times(h)
+            if at > cleared and m_at > m_cleared and int(m_at) >= int(at):
+                h["self"] = True
     return {n: h for n, h in out.items() if hold_kept(out, machines, n, now)}
+
+
+def boot_time(stat="/proc/stat"):
+    """When this machine started (epoch seconds), or 0."""
+    try:
+        with open(stat) as f:
+            return next((int(ln.split()[1]) for ln in f if ln.startswith("btime ")), 0)
+    except (OSError, ValueError, IndexError):
+        return 0
+
+
+def end_own_hold(holds, me, booted, now):
+    """On the held machine itself, once it has started again after the hold: its own hold is over (it came back by
+    its power button, a power cut's last-state, or a wake), so it is marked cleared and its rosters say so.
+    Returns the new holds, or None when nothing changed."""
+    h = (holds or {}).get(me)
+    if not isinstance(h, dict):
+        return None
+    at, cleared = _hold_times(h)
+    if at > cleared and at < booted:
+        return dict(holds, **{me: {"at": int(at), "by": str(h.get("by") or "")[:64], "cleared": int(now)}})
+    return None
 
 
 def read_power(path):
@@ -238,8 +275,9 @@ def off_warnings(target, machines, online, here, hub=""):
     """Plain sentences the owner reads before a machine is turned off."""
     out = []
     if is_hub(machines, target, hub):
-        out.append(f"{target} is the main machine: the public dashboard, sign-ups and invites stop while it's off. "
-                   "Turn it on again from another machine's dashboard or with its power button.")
+        out.append(f"{target} is the main machine: the public dashboard, sign-ups and invites stop while it's off, "
+                   "and with them its Turn on buttons. Turn it on again with its power button, or ask an agent on "
+                   f"another machine to run `box wake {target}`.")
     macs, why = wake_target(machines.get(target))
     if not macs:
         out.append(f"{target} can't be turned on over the network: {why}. Only its power button brings it back.")
@@ -310,7 +348,8 @@ def make_request(op, frm, to, args=None, by="", now=None):
 
 
 def check_request(doc, me, boxes, now, seen, client_ip=""):
-    """(ok, why). seen: {nonce: ts} already handled here. client_ip: who sent it (must be its BOXES address)."""
+    """(ok, why). seen: {nonce: ts} already handled here. client_ip: who sent it (must be its BOXES address; an
+    unknown address is refused)."""
     if not isinstance(doc, dict) or doc.get("v") != 1 or doc.get("kind") != "power":
         return False, "not a power request"
     if doc.get("op") not in OPS:
@@ -318,7 +357,7 @@ def check_request(doc, me, boxes, now, seen, client_ip=""):
     frm = doc.get("from")
     if frm not in boxes or frm == me:
         return False, "not from one of the other machines"
-    if client_ip and client_ip.removeprefix("::ffff:") not in (boxes[frm], "127.0.0.1", "::1"):
+    if not client_ip or client_ip.removeprefix("::ffff:") not in (boxes[frm], "127.0.0.1", "::1"):
         return False, f"sent from an address that isn't {frm}'s"
     if doc.get("to") != me:
         return False, "meant for another machine"

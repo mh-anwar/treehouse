@@ -84,14 +84,16 @@ class Firmware(unittest.TestCase):
         self.efi = os.path.join(self.tmp, "efi")
         os.makedirs(self.efi)
         self.setting = {}
-        self.orig = (tune.FIRMWARE_ROOT, tune.FIRMWARE_STATE, tune.EFI_DIR, tune.tune_setting)
+        self.orig = (tune.FIRMWARE_ROOT, tune.FIRMWARE_STATE, tune.EFI_DIR, tune.tune_setting, tune.CHASSIS_TYPE)
+        tune.CHASSIS_TYPE = os.path.join(self.tmp, "chassis_type")
+        put(tune.CHASSIS_TYPE, "3\n")  # SMBIOS 3: a desktop
         tune.FIRMWARE_ROOT = self.root
         tune.FIRMWARE_STATE = os.path.join(self.tmp, "state", "firmware-tune.json")
         tune.EFI_DIR = self.efi
         tune.tune_setting = lambda k, d="auto": self.setting.get(k, d)
 
     def tearDown(self):
-        tune.FIRMWARE_ROOT, tune.FIRMWARE_STATE, tune.EFI_DIR, tune.tune_setting = self.orig
+        tune.FIRMWARE_ROOT, tune.FIRMWARE_STATE, tune.EFI_DIR, tune.tune_setting, tune.CHASSIS_TYPE = self.orig
         shutil.rmtree(self.tmp, True)
 
     def cur(self, name):
@@ -110,7 +112,7 @@ class Firmware(unittest.TestCase):
 
     def test_plan_and_check_against_hp_names(self):
         plan = {p["attr"]: p for p in tune.firmware_plan(self.drv, "hp-bioscfg")}
-        self.assertEqual(plan["After Power Loss"]["want"], "Power On")
+        self.assertEqual(plan["After Power Loss"]["want"], "Previous State")  # a held-off machine stays off
         self.assertEqual(plan["Wake On LAN"]["want"], "Boot to Normal Boot Order")
         self.assertEqual(plan["Configure Legacy Support and Secure Boot"]["want"],
                          "Legacy Support Disable and Secure Boot Disable")
@@ -128,7 +130,7 @@ class Firmware(unittest.TestCase):
     def test_apply_writes_then_check_is_clean(self):
         msg = tune.apply_firmware()
         self.assertIn("next restart", msg)
-        self.assertEqual(self.cur("After Power Loss"), "Power On")
+        self.assertEqual(self.cur("After Power Loss"), "Previous State")
         self.assertEqual(self.cur("Prompt on Fixed Storage Change"), "Disable")
         self.assertEqual(self.cur("Embedded LAN controller"), "Enable")
         self.assertEqual(self.cur("Rear USB Ports"), "Enable")
@@ -172,7 +174,7 @@ class Firmware(unittest.TestCase):
         os.chmod(p, 0o444)
         msg = tune.apply_firmware()
         self.assertIn("refused Audio Device", msg)
-        self.assertEqual(self.cur("After Power Loss"), "Power On")  # the rest went through
+        self.assertEqual(self.cur("After Power Loss"), "Previous State")  # the rest went through
         st = json.loads(get(tune.FIRMWARE_STATE))
         self.assertIn("hp-bioscfg/Audio Device", st["refused"])
         self.assertNotIn("refused", tune.apply_firmware())  # not tried again at the next boot
@@ -198,15 +200,55 @@ class Firmware(unittest.TestCase):
             put(os.path.join(d, "attributes", name, "possible_values"), possible)
         self.assertEqual(tune.firmware_driver(self.root)[0], "dell-wmi-sysman")
         plan = {p["attr"]: p["want"] for p in tune.firmware_plan(d, "dell-wmi-sysman")}
-        self.assertEqual(plan, {"AcPwrRcvry": "On", "WakeOnLan": "LanOnly", "DeepSleepCtrl": "Disabled"})
+        self.assertEqual(plan, {"AcPwrRcvry": "Last", "WakeOnLan": "LanOnly", "DeepSleepCtrl": "Disabled"})
 
     def test_lenovo_wake_value_by_generation(self):
-        d = os.path.join(self.tmp, "lmi")
-        os.makedirs(os.path.join(d, "attributes", "WakeonLAN"))
-        put(os.path.join(d, "attributes", "WakeonLAN", "current_value"), "Disabled")
-        put(os.path.join(d, "attributes", "WakeonLAN", "possible_values"), 
-            "Disabled;Boot Order;Network Group;SATA 1")
-        self.assertEqual([p["want"] for p in tune.firmware_plan(d, "think-lmi")], ["Boot Order"])
+        shutil.rmtree(self.drv)
+        d = os.path.join(self.root, "thinklmi")  # the directory name the kernel's think-lmi driver makes
+        for name, cur, possible in (("WakeonLAN", "Disabled", "Disabled;Boot Order;Network Group;SATA 1"),
+                                    ("AfterPowerLoss", "Power Off", "Power On;Power Off;Last State")):
+            os.makedirs(os.path.join(d, "attributes", name))
+            put(os.path.join(d, "attributes", name, "current_value"), cur)
+            put(os.path.join(d, "attributes", name, "possible_values"), possible)
+        self.assertEqual(tune.firmware_driver(self.root)[0], "thinklmi")
+        self.assertEqual({p["attr"]: p["want"] for p in tune.firmware_plan(d, "thinklmi")},
+                         {"WakeonLAN": "Boot Order", "AfterPowerLoss": "Last State"})
+
+    def test_power_loss_falls_back_to_power_on(self):
+        put(os.path.join(self.drv, "attributes", "After Power Loss", "possible_values"), "Power Off;Power On\n")
+        plan = {p["attr"]: p["want"] for p in tune.firmware_plan(self.drv, "hp-bioscfg")}
+        self.assertEqual(plan["After Power Loss"], "Power On")
+
+    def test_secure_boot_never_changes(self):
+        """Legacy off keeps the Secure Boot half exactly as it is, both ways (a changed Secure Boot state makes HP
+        stop at a confirmation prompt at the next start, and could stop an unsigned kernel from booting)."""
+        p = os.path.join(self.drv, "attributes", "Configure Legacy Support and Secure Boot", "current_value")
+        for now, want in (("Legacy Support Enable and Secure Boot Disable",
+                           "Legacy Support Disable and Secure Boot Disable"),
+                          ("Legacy Support Disable and Secure Boot Enable",
+                           "Legacy Support Disable and Secure Boot Enable"),
+                          ("Legacy Support Disable and Secure Boot Disable",
+                           "Legacy Support Disable and Secure Boot Disable")):
+            put(p, now + "\n")
+            tune.apply_firmware()
+            self.assertEqual(self.cur("Configure Legacy Support and Secure Boot"), want, now)
+            self.assertEqual("Secure Boot Enable" in self.cur("Configure Legacy Support and Secure Boot"),
+                             "Secure Boot Enable" in now)
+        # a model whose list lacks the same-Secure-Boot choice: left alone, never the other Secure Boot state
+        put(os.path.join(self.drv, "attributes", "Configure Legacy Support and Secure Boot", "possible_values"),
+            "Legacy Support Enable and Secure Boot Disable;Legacy Support Disable and Secure Boot Enable\n")
+        put(p, "Legacy Support Enable and Secure Boot Disable\n")
+        self.assertNotIn("Configure Legacy Support and Secure Boot",
+                         [x["attr"] for x in tune.firmware_plan(self.drv, "hp-bioscfg")])
+
+    def test_laptop_only_reports(self):
+        for t in ("9", "10", "31"):
+            put(tune.CHASSIS_TYPE, t + "\n")
+            self.assertIn("laptop", tune.apply_firmware())
+            self.assertEqual(self.cur("Audio Device"), "Enable")
+            self.assertEqual(self.cur("After Power Loss"), "Power Off")
+            res = [r for r in tune.check_firmware() if not r["ok"]]
+            self.assertTrue(res and all(r["kind"] == "owner" and "laptop" in r["now"] for r in res))
 
 
 def report(nets=(("eno1", "10.0.0.0/24"),), wired=(("eno1", "aa:bb:cc:00:00:01", True),)):
@@ -267,6 +309,38 @@ class Power(unittest.TestCase):
         self.assertEqual(merged, {"oakbox": {"at": 900, "by": "a", "cleared": 950}})
         self.assertFalse(sbpower.hold_active(merged, machines, "oakbox", 1000))
         self.assertTrue(sbpower.hold_active({"oakbox": {"at": 990, "cleared": 950}}, machines, "oakbox", 1000))
+
+    def test_hold_survives_a_roster_sent_while_going_off_and_clock_skew(self):
+        machines = {"oakbox": {"ts": 1030}}   # a roster it sent in the 15 s before it went off, or a clock ahead
+        holds = {"oakbox": {"at": 1000, "by": "ada"}}
+        self.assertTrue(sbpower.hold_active(holds, machines, "oakbox", 1100))
+        machines["oakbox"]["ts"] = 1000 + sbpower.SKEW + 1
+        self.assertFalse(sbpower.hold_active(holds, machines, "oakbox", 1200))
+        # its own last roster still carried the hold: it was told and went off with it, so the hold stays
+        merged = sbpower.merge_holds(holds, [], machines, 1200, own={"oakbox": {"oakbox": {"at": 1000}}})
+        self.assertTrue(merged["oakbox"]["self"])
+        self.assertTrue(sbpower.hold_active(merged, machines, "oakbox", 1200))
+        # its own roster says it's on again (cleared), or doesn't carry the hold: over
+        for own in ({"oakbox": {"oakbox": {"at": 1000, "cleared": 1300}}}, {"oakbox": {}}, {}):
+            merged = sbpower.merge_holds(holds, [], machines, 1200, own=own)
+            self.assertFalse(sbpower.hold_active(merged, machines, "oakbox", 1200), own)
+
+    def test_peer_hold_times_are_capped(self):
+        merged = sbpower.merge_holds({}, [{"oakbox": {"at": 10 ** 12, "cleared": 10 ** 12}}], {}, 1000)
+        self.assertEqual(merged["oakbox"]["at"], 1000 + sbpower.SKEW)
+        self.assertEqual(merged["oakbox"]["cleared"], 1000 + sbpower.SKEW)
+        # a later real event still wins over a far-future one
+        later = sbpower.merge_holds(merged, [{"oakbox": {"at": 1000 + 2 * sbpower.SKEW}}], {}, 1000 + 2 * sbpower.SKEW)
+        self.assertTrue(sbpower.hold_active(later, {}, "oakbox", 1000 + 2 * sbpower.SKEW))
+
+    def test_own_hold_ends_after_a_restart(self):
+        holds = {"oakbox": {"at": 1000, "by": "ada"}, "elmbox": {"at": 1000}}
+        self.assertIsNone(sbpower.end_own_hold(holds, "oakbox", booted=900, now=1010))   # still going off
+        out = sbpower.end_own_hold(holds, "oakbox", booted=5000, now=5100)              # back on
+        self.assertEqual(out["oakbox"], {"at": 1000, "by": "ada", "cleared": 5100})
+        self.assertEqual(out["elmbox"], holds["elmbox"])
+        self.assertIsNone(sbpower.end_own_hold(out, "oakbox", booted=5000, now=5200))
+        self.assertIsNone(sbpower.end_own_hold({}, "oakbox", booted=5000, now=5200))
 
     def test_who_can_wake_whom(self):
         m = {"birchbox": report(), "oakbox": report(wired=(("eno1", "aa:bb:cc:00:00:02", True),)),
@@ -333,6 +407,7 @@ class Power(unittest.TestCase):
         self.assertFalse(ok(doc, now=1000 + sbpower.SKEW + 1)[0])         # too old
         self.assertFalse(ok(doc, me="birchbox")[0])                       # meant for another machine
         self.assertFalse(ok(doc, ip="100.64.0.9")[0])                     # sent from someone else's address
+        self.assertFalse(ok(doc, ip="")[0])                               # no address given: refused
         self.assertFalse(ok(dict(doc, op="reboot"))[0])
         self.assertFalse(ok(dict(doc, kind="roster"))[0])
         self.assertFalse(ok(dict(doc, **{"from": "oakbox"}))[0])          # from itself
@@ -393,6 +468,10 @@ class NetguardLeavesItOff(unittest.TestCase):
         return ng.wake_pass(st, {"wake": True, "wake_after": 180.0}, now,
                             peers={"oakbox": {"online": online, "addrs": ["10.0.0.5"]}}, subnets=self.NETS,
                             send=lambda *a: self.sent.append(a), power=power)
+
+    def test_no_sbpower_means_nobody_is_woken(self):
+        with mock.patch.dict(sys.modules, {"sbpower": None}), mock.patch("sys.stderr"):
+            self.assertTrue(ng.held({}, "oakbox", 0))
 
     def test_held_machine_is_not_woken_and_wired_mac_is_used(self):
         machines = {"oakbox": dict(report(wired=(("eno1", "aa:bb:cc:00:00:02", False),)), ts=10)}
@@ -463,6 +542,36 @@ class AdminPowerAction(unittest.TestCase):
         self.assertIn("No machine that's on", self.act("wake", "oakbox")["error"])
         self.assertIn("isn't one of your machines", self.act("wake", "nope")["error"])
 
+    def off_here(self, ask_ok, **kw):
+        self.me = "birchbox"
+        self.online = {"birchbox", "elmbox"}
+        runs = []
+        ran = mock.Mock(returncode=0, stdout="", stderr="")
+        with mock.patch.object(adm, "power_ask", lambda cfg, peer, op, args=None, by="", timeout=20:
+                               (self.calls.append((peer, op)), {"ok": ask_ok})[1]), \
+                mock.patch.object(adm.subprocess, "run", lambda cmd, **k: (runs.append(cmd), ran)[1]):
+            return adm.power_off_here(self.cfg, "ada", **kw), runs
+
+    def test_off_here_refused_when_no_peer_could_be_told(self):
+        r, runs = self.off_here(False)
+        self.assertFalse(r["ok"])
+        self.assertTrue(r["unconfirmed"])
+        self.assertIn("elmbox", r["error"])
+        self.assertEqual(runs, [])                       # nothing scheduled
+        d = sbpower.read_power(self.power_file)
+        self.assertFalse(sbpower.hold_active(d["holds"], d["machines"], "birchbox"))
+        r, runs = self.off_here(False, force=True)       # the owner said turn it off anyway
+        self.assertTrue(r["ok"])
+        self.assertIn("poweroff", runs[0])
+        r, runs = self.off_here(True)
+        self.assertEqual(r["told"], ["elmbox"])
+        self.assertIn("elmbox knows to leave it off", r["message"])
+        n = len(self.calls)
+        r, runs = self.off_here(False, asker="elmbox")   # the asking machine notes the hold itself
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["told"], ["elmbox"])
+        self.assertEqual(self.calls[n:], [])             # and isn't asked to while it waits for this answer
+
     def test_remote_off_notes_a_hold_and_list(self):
         r = self.act("off", "birchbox")
         self.assertTrue(r["ok"])
@@ -477,6 +586,54 @@ class AdminPowerAction(unittest.TestCase):
         d = sbpower.read_power(self.power_file)
         self.assertIn("cleared", d["holds"]["birchbox"])
         self.assertFalse(sbpower.hold_active(d["holds"], d["machines"], "birchbox"))
+
+
+@unittest.skipUnless(shutil.which("ssh-keygen"), "needs ssh-keygen")
+class PeerPowerEndToEnd(unittest.TestCase):
+    """handle_peer_power with a real key: the signature is checked first, then the sender's address, then the
+    nonce; a replayed request is refused."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.key = os.path.join(self.tmp, "k")
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", self.key], check=True)
+        other = os.path.join(self.tmp, "other")
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", other], check=True)
+        self.other = other
+        signers = os.path.join(self.tmp, "allowed_signers")
+        put(signers, sbfed.signer_line("birchbox", get(self.key + ".pub")) + "\n")
+        self.nonces = os.path.join(self.tmp, "fed", "power-nonces.json")
+        self.cfg = {"BOXES": "birchbox=100.64.0.1 oakbox=100.64.0.2", "BOX_ROLE": "secondary", "WEB_PORT": "8090"}
+        self.patches = [mock.patch.object(adm, "FED_SIGNERS", signers),
+                        mock.patch.object(adm, "POWER_NONCES", self.nonces),
+                        mock.patch.object(adm, "fed_me", lambda c: "oakbox"),
+                        mock.patch.object(adm, "power_status_here", lambda c: {"ok": True, "machine": "oakbox"})]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        shutil.rmtree(self.tmp, True)
+
+    def send(self, w, ip="100.64.0.1"):
+        return adm.handle_peer_power(self.cfg, "r1", {"action": "peer-power", "wire": w, "ip": ip})
+
+    def test_signature_then_address_then_nonce(self):
+        doc = sbpower.make_request("status", "birchbox", "oakbox", by="ada")
+        forged = sbfed.wire(doc, self.other, sbpower.NAMESPACE)      # signed by a key birchbox doesn't have
+        r = self.send(forged, ip="100.64.0.9")
+        self.assertIn("signature", r["error"])                         # not "address": the signature comes first
+        roster_sig = sbfed.wire(doc, self.key)                         # birchbox's key, roster namespace
+        self.assertIn("signature", self.send(roster_sig)["error"])
+        good = sbfed.wire(doc, self.key, sbpower.NAMESPACE)
+        self.assertIn("address", self.send(good, ip="100.64.0.9")["error"])
+        self.assertIn("address", self.send(good, ip="")["error"])
+        self.assertFalse(os.path.exists(self.nonces) and doc["nonce"] in json.loads(get(self.nonces)))
+        self.assertEqual(self.send(good), {"ok": True, "machine": "oakbox"})
+        self.assertIn(doc["nonce"], json.loads(get(self.nonces)))
+        self.assertIn("address", self.send(good, ip="100.64.0.9")["error"])  # address before nonce, even now
+        self.assertIn("replay", self.send(good)["error"])
 
 
 if __name__ == "__main__":

@@ -600,8 +600,9 @@ def held(power, name, now):
     """Turned off on purpose by the owner (`box shutdown`, the dashboard's Turn off) and not back on since."""
     try:
         import sbpower
-    except ImportError:
-        return False
+    except ImportError as e:  # can't tell a held machine from one that dropped off: wake nobody (fail closed)
+        print(f"net-guard: can't read the power holds ({e}); not waking {name}", file=sys.stderr, flush=True)
+        return True
     return sbpower.hold_active(power.get("holds") or {}, power.get("machines") or {}, name, now)
 
 
