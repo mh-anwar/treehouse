@@ -409,17 +409,17 @@ def running_summary(accounts, limit=12):
 
 
 APT_CHANGING = {"install", "reinstall", "upgrade", "dist-upgrade", "full-upgrade", "remove", "purge", "autoremove",
-                "autopurge", "build-dep"}
+                "autopurge", "build-dep", "satisfy", "dselect-upgrade"}
+UNATTENDED_RUN = re.compile(r"(^|/)unattended-upgrade$")
 
 
 def package_run(comm, argv):
     """A process that is changing packages right now. Idle waiters are not: Ubuntu keeps
     unattended-upgrade-shutdown --wait-for-signal running all the time, only to finish an upgrade at shutdown."""
-    names = [os.path.basename(a) for a in argv[:3]]
     if comm == "dpkg" or comm == "pacman":
         return True
-    if comm == "unattended-upgr":   # comm is cut to 15 characters: tell the two programs apart by their path
-        return "unattended-upgrade" in names
+    if comm == "unattended-upgr":   # comm is cut to 15 characters: tell the two programs apart by the command line
+        return any(UNATTENDED_RUN.search(a) for a in argv)
     if comm in ("apt", "apt-get"):
         return any(a in APT_CHANGING for a in argv[1:])
     return False

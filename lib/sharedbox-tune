@@ -715,7 +715,9 @@ SWAPFILE = "/swap.treehouse"
 
 def tune_setting(key, default="auto"):
     try:
-        sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", HERE))
+        lib = os.environ.get("SHAREDBOX_LIB", HERE)
+        if lib not in sys.path:
+            sys.path.insert(0, lib)
         import sbcommon as sb
         return str(sb.load_config().get(key, default)).strip().lower()
     except Exception:
@@ -1635,7 +1637,13 @@ def apply_sata_lpm():
     plan = sata_lpm_plan()
     idle = sum(w == SATA_IDLE_POLICY for _p, _c, w, _y in plan)
     if mode == "auto":
-        subprocess.run(["systemctl", "enable", "--now", SATA_WATCH_UNIT], capture_output=True)
+        # only when needed: `enable` reloads systemd, which every boot would pay for nothing
+        enabled = subprocess.run(["systemctl", "is-enabled", "--quiet", SATA_WATCH_UNIT], capture_output=True)
+        active = subprocess.run(["systemctl", "is-active", "--quiet", SATA_WATCH_UNIT], capture_output=True)
+        if enabled.returncode != 0:
+            subprocess.run(["systemctl", "enable", "--now", SATA_WATCH_UNIT], capture_output=True)
+        elif active.returncode != 0:
+            subprocess.run(["systemctl", "start", SATA_WATCH_UNIT], capture_output=True)
     if mode == "save":
         return (f"sata lpm: {idle} port(s) at {SATA_IDLE_POLICY} (TUNE_SATA_LPM=save)" + (f", updated {n}" if n else "")
                 + (" (rule written)" if changed else ""))
@@ -1694,54 +1702,68 @@ def check_sata_lpm():
     return out
 
 
-def cmd_sata_watch(a):
-    """Re-plan the SATA ports whenever mounts, swap or block devices change (and every 5 min as a fallback)."""
-    if os.geteuid() != 0:
-        sys.exit("sharedbox-tune sata-watch: needs root (sharedbox-sata-watch.service runs it)")
+def sata_watch_sources():
+    """[(file object or socket, poll mask, drain)]: mountinfo and swaps signal a change with POLLPRI (re-read to
+    rearm); kernel uevents show an LVM volume, RAID array or encrypted disk opened without a mount."""
     import select
     import socket
-    if sata_lpm_mode() != "auto" or not sata_lpm_hosts():
-        print("sata-watch: nothing to watch (TUNE_SATA_LPM isn't auto, or no SATA ports)")
-        return
-    poller = select.poll()
-    files = []
+    out = []
     for path in ("/proc/self/mountinfo", "/proc/swaps"):
         try:
             f = open(path)
             f.read()
-            files.append(f)
-            poller.register(f, select.POLLPRI | select.POLLERR)
         except OSError:
-            pass
-    uev = None
-    try:   # kernel uevents: an LVM volume, RAID array or encrypted disk opened on a disk shows up here, not in mounts
+            continue
+        out.append((f, select.POLLPRI | select.POLLERR, lambda f=f: (f.seek(0), f.read())))
+    try:
         uev = socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM, 15)   # NETLINK_KOBJECT_UEVENT
         uev.bind((0, 1))
-        poller.register(uev, select.POLLIN)
+
+        def drain_uev(uev=uev):
+            try:
+                while True:
+                    uev.recv(65536, socket.MSG_DONTWAIT)
+            except OSError:
+                pass
+        out.append((uev, select.POLLIN, drain_uev))
     except OSError:
-        uev = None
+        pass
+    return out
+
+
+def sata_watch_loop(sources, rounds=None, timeout_ms=300_000, debounce=0.5):
+    """Sync the SATA ports, then again after every change (a burst, such as containers starting and mounting dozens
+    of overlays, is handled once, `debounce` s after it begins) and every `timeout_ms` as a fallback."""
+    import select
+    poller = select.poll()
+    drains = {}
+    for obj, mask, drain in sources:
+        poller.register(obj, mask)
+        drains[obj.fileno()] = drain
     sata_lpm_sync()
-
-    def drain(events):
-        for fd, _ev in events:
-            for f in files:
-                if f.fileno() == fd:
-                    f.seek(0)
-                    f.read()
-            if uev is not None and uev.fileno() == fd:
-                try:
-                    while True:
-                        uev.recv(65536, socket.MSG_DONTWAIT)
-                except OSError:
-                    pass
-
-    while True:
-        drain(poller.poll(300_000))
-        # a burst (containers starting mount dozens of overlays) is handled once, half a second after it begins
-        deadline = time.monotonic() + 0.5
-        while (left := deadline - time.monotonic()) > 0:
-            drain(poller.poll(int(left * 1000) + 1))
+    n = 0
+    while rounds is None or n < rounds:
+        n += 1
+        events = poller.poll(timeout_ms)
+        deadline = time.monotonic() + debounce
+        while True:
+            for fd, _ev in events:
+                drains[fd]()
+            left = deadline - time.monotonic()
+            if left <= 0 or not events:
+                break
+            events = poller.poll(int(left * 1000) + 1)
         sata_lpm_sync()
+
+
+def cmd_sata_watch(a):
+    """Re-plan the SATA ports whenever mounts, swap or block devices change (and every 5 min as a fallback)."""
+    if os.geteuid() != 0:
+        sys.exit("sharedbox-tune sata-watch: needs root (sharedbox-sata-watch.service runs it)")
+    if sata_lpm_mode() != "auto" or not sata_lpm_hosts():
+        print("sata-watch: nothing to watch (TUNE_SATA_LPM isn't auto, or no SATA ports)")
+        return
+    sata_watch_loop(sata_watch_sources())
 
 
 # systemd-journald caps: without SystemMaxUse/RuntimeMaxUse, busy boxes accumulate 200-500 MB of journals and
@@ -2463,6 +2485,7 @@ CONSOLEBLANK = "module/kernel/parameters/consoleblank"   # under SYS, seconds; r
 CONSOLE_TTY = "/dev/tty1"
 SESSIONS_DIR = "/run/systemd/sessions"
 CONSOLE_BLANK_MIN = 5
+CONSOLE_BLANK_MAX = 60   # the VESA powerdown escape takes at most 60 minutes
 TIOCLINUX, TIOCL_SETVESABLANK, VESA_POWERDOWN = 0x541C, 10, 3
 
 
@@ -2470,7 +2493,7 @@ def console_blank_minutes():
     v = tune_setting("TUNE_CONSOLE_BLANK", "auto")
     if v in ("0", "no", "off"):
         return 0
-    return int(v) if v.isdigit() else CONSOLE_BLANK_MIN
+    return min(int(v), CONSOLE_BLANK_MAX) if v.isdigit() else CONSOLE_BLANK_MIN
 
 
 def graphical_session():
@@ -2529,9 +2552,13 @@ def check_console_blank():
 
 # PCI runtime power management for USB controllers and the Intel management engine (MEI): `auto` lets them suspend
 # when nothing is plugged in or nothing talks to them; any plugged-in or used device wakes them. USB devices
-# themselves (keyboards, mice, dongles) are left alone: some drop keypresses when they autosuspend. When the network
-# runs over a USB adapter, the USB controllers stay on, so a re-plugged adapter is seen at once.
+# themselves (keyboards, mice, dongles) are left alone: some drop keypresses when they autosuspend. The USB
+# controllers stay on whenever the network may run over USB: a USB network adapter is present, or a Wi-Fi config
+# exists (treehouse's any-dongle fallback, or netplan's), so a stick plugged in during a cable failure is seen at
+# once without relying on the controller's wake-up signal.
 PCI_PM_DRIVERS = {"xhci_hcd": "USB controller", "ehci-pci": "USB controller", "mei_me": "management engine"}
+WIFI_CONFIGS = ("/etc/sharedbox/wifi/wpa_supplicant.conf", "/run/netplan/wpa-*.conf",
+                "/run/systemd/system/netplan-wpa-*.service")
 
 
 def pci_driver(dev):
@@ -2544,11 +2571,15 @@ def usb_network():
             if re.search(r"/usb\d+/", os.path.realpath(os.path.join(n, "device")))]
 
 
+def wifi_fallback():
+    return any(glob.glob(g) for g in WIFI_CONFIGS)
+
+
 def pci_pm_plan():
     """[(control file, label, current, wanted)] for the devices treehouse may let suspend; wanted None = left alone."""
     if tune_setting("TUNE_PCI_PM", "auto") in ("0", "no", "off"):
         return []
-    usb_net = usb_network()
+    usb_net = usb_network() or wifi_fallback()
     out = []
     for dev in sorted(glob.glob(os.path.join(SYS, "bus/pci/devices/*"))):
         drv = pci_driver(dev)
@@ -2575,7 +2606,7 @@ def apply_pci_pm():
                 continue
     kept = [label for _c, label, _cur, want in plan if want is None]
     return ("PCI power saving: USB controllers and management engine may sleep" + (f" (set {n})" if n else "")
-            + (f"; left on (network over USB): {', '.join(kept)}" if kept else ""))
+            + (f"; left on (the network may run over USB): {', '.join(kept)}" if kept else ""))
 
 
 def check_pci_pm():
@@ -2593,6 +2624,9 @@ def check_pci_pm():
 POWER_CACHE = "/var/lib/sharedbox/power.json"    # the last sample root took, shown to everyone else
 POWER_SECS = 5
 PKG_STATES = ("pc2", "pc3", "pc6", "pc7", "pc8", "pc9", "pc10")
+# turbostat's own column names: it refuses a name it doesn't know (exit 234, so no sample) but takes known ones
+# this CPU lacks. Note the odd spelling of PC10.
+TURBOSTAT_COLUMNS = ("PkgWatt", "UncMHz", "Pkg%pc2", "Pkg%pc3", "Pkg%pc6", "Pkg%pc7", "Pkg%pc8", "Pkg%pc9", "Pk%pc10")
 PKG_MSR = {"pc2": 0x60D, "pc3": 0x3F8, "pc6": 0x3F9, "pc7": 0x3FA, "pc8": 0x630, "pc9": 0x631, "pc10": 0x632}
 RAPL_PKG = "class/powercap/intel-rapl:0"     # under SYS
 UNCORE_DIR = "devices/system/cpu/intel_uncore_frequency"   # under SYS
@@ -2665,7 +2699,7 @@ def power_sample(secs=POWER_SECS):
     if tool:
         try:
             r = subprocess.run([tool, "--quiet", "--Summary", "--show",
-                                "PkgWatt,UncMHz," + ",".join(f"Pkg%{k}" for k in PKG_STATES) + ",Pk%pc10",
+                                ",".join(TURBOSTAT_COLUMNS),
                                 "--interval", str(secs), "--num_iterations", "1"],
                                capture_output=True, text=True, timeout=secs + 20)
             res = parse_turbostat(r.stdout) if r.returncode == 0 else {}
@@ -2728,9 +2762,13 @@ def power_blockers():
                                                                  else ""))
     except OSError:
         pass
-    on = [label for ctl, label, _c, _w in pci_pm_plan() if read(ctl) == "on"]
+    plan = pci_pm_plan()
+    on = [label for ctl, label, _c, want in plan if read(ctl) == "on" and want]
+    kept = [label for ctl, label, _c, want in plan if read(ctl) == "on" and not want]
     if on:
         out.append("always on: " + ", ".join(on))
+    if kept:
+        out.append("kept on (the network may run over USB): " + ", ".join(kept))
     aspm_off = []
     for dev in sorted(glob.glob(os.path.join(SYS, "bus/pci/devices/*"))):
         if read(os.path.join(dev, "link/l1_aspm")) == "0" and pci_driver(dev) != "pcieport":
@@ -2822,18 +2860,24 @@ def bench_runs(cmd, runs, gap):
 
 def cmd_bench(a):
     """The short-command latency the CPU power mode is about: a 30 ms command run after the CPU has idled (gap) and
-    back to back (warm). Run it before and after changing TUNE_CPU_GOVERNOR, on an otherwise quiet machine."""
+    back to back (warm). Run it before and after changing TUNE_CPU_GOVERNOR, on an otherwise quiet machine; the
+    last line (or --json) is the one to compare."""
     cmd = a.cmd.split() if a.cmd else bench_cmd()
+    mode = {"governor": read(f"{CPU_SYS}/cpu0/cpufreq/scaling_governor") or "?",
+            "epp": read(f"{CPU_SYS}/cpu0/cpufreq/energy_performance_preference") or "-",
+            "epb": read(f"{CPU_SYS}/cpu0/power/energy_perf_bias") or "-"}
     print(f"{' '.join(cmd)}: {a.runs} runs after {a.gap} s idle, then {a.runs} back to back "
-          f"(CPU mode: {read(f'{CPU_SYS}/cpu0/cpufreq/scaling_governor') or '?'}"
-          f" / {read(f'{CPU_SYS}/cpu0/cpufreq/energy_performance_preference') or '-'})")
-    res = {}
-    for label, gap in (("after idle", a.gap), ("warm", 0)):
+          f"(CPU mode: {mode['governor']} / energy preference {mode['epp']} / energy bias {mode['epb']})")
+    res = {"cmd": " ".join(cmd), "runs": a.runs, **mode}
+    for label, key, gap in (("after idle", "after_idle", a.gap), ("back to back", "back_to_back", 0)):
         ms = bench_runs(cmd, a.runs, gap)
-        res[label] = {"median_ms": round(ms[len(ms) // 2], 1), "p90_ms": round(ms[int(len(ms) * 0.9) - 1], 1),
-                      "min_ms": round(ms[0], 1)}
-        print(f"  {label:10s} median {res[label]['median_ms']:6.1f} ms  p90 {res[label]['p90_ms']:6.1f} ms  "
-              f"min {res[label]['min_ms']:6.1f} ms")
+        r = {"median_ms": round(ms[len(ms) // 2], 1), "p90_ms": round(ms[max(int(len(ms) * 0.9) - 1, 0)], 1),
+             "min_ms": round(ms[0], 1)}
+        res[key] = r
+        print(f"  {label:12s} median {r['median_ms']:6.1f} ms  p90 {r['p90_ms']:6.1f} ms  min {r['min_ms']:6.1f} ms")
+    print(f"compare: {mode['governor']}/{mode['epp']}/{mode['epb']} after-idle median {res['after_idle']['median_ms']} ms"
+          f", p90 {res['after_idle']['p90_ms']} ms; back-to-back median {res['back_to_back']['median_ms']} ms"
+          f", p90 {res['back_to_back']['p90_ms']} ms")
     if a.json:
         print(json.dumps(res))
 

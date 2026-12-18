@@ -31,6 +31,16 @@ class Tune(unittest.TestCase):
             self.assertTrue(want[k][2], f"{k} has no comment saying why")
         self.assertEqual(want["net.ipv4.tcp_wmem"][0], "4096 65536 16777216")  # whitespace normalised
 
+    def test_shipped_conf_lines_are_comments_or_settings(self):
+        # a line that lost its "#" is read as garbage (or, worse, as a setting) on every machine
+        import re
+        with open(os.path.join(ROOT, "etc", "sharedbox.conf")) as f:
+            for n, line in enumerate(f, 1):
+                line = line.rstrip("\n")
+                ok = (not line.strip() or line.lstrip().startswith("#")
+                      or re.fullmatch(r"[A-Z][A-Z0-9_]*=.*", line))
+                self.assertTrue(ok, f"etc/sharedbox.conf:{n}: {line!r}")
+
     @unittest.skipUnless(os.path.isdir("/proc/sys/net/core"), "needs a Linux /proc/sys")
     def test_every_shipped_setting_is_a_real_kernel_key(self):
         want, _ = tune.shipped_sysctls()

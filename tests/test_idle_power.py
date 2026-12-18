@@ -7,6 +7,9 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -37,7 +40,9 @@ class FakeTree(unittest.TestCase):
                           ("SATA_LPM_RULE", os.path.join(self.root, "udev/65-sharedbox-sata-lpm.rules")),
                           ("SESSIONS_DIR", os.path.join(self.root, "run/sessions")),
                           ("CONSOLE_TTY", os.path.join(self.root, "tty1")),
-                          ("POWER_CACHE", os.path.join(self.root, "power.json"))):
+                          ("POWER_CACHE", os.path.join(self.root, "power.json")),
+                          ("WIFI_CONFIGS", (os.path.join(self.root, "etc/wifi/wpa_supplicant.conf"),
+                                            os.path.join(self.root, "run/netplan/wpa-*.conf")))):
             p = mock.patch.object(tune, name, val)
             p.start()
             self.addCleanup(p.stop)
@@ -52,9 +57,12 @@ class FakeTree(unittest.TestCase):
         self.put("proc/swaps", "Filename Type Size Used Priority\n")
         self.put("proc/cmdline", "BOOT_IMAGE=/vmlinuz root=UUID=x ro\n")
 
+    unit_rc = {"is-enabled": 1, "is-active": 1}   # the watcher isn't set up yet
+
     def fake_run(self, cmd, **kw):
         self.cmds.append(cmd)
-        return tune.subprocess.CompletedProcess(cmd, 0, "", "")
+        rc = self.unit_rc.get(cmd[1], 0) if cmd[:1] == ["systemctl"] and len(cmd) > 1 else 0
+        return tune.subprocess.CompletedProcess(cmd, rc, "", "")
 
     def put(self, rel, text=""):
         p = os.path.join(self.root, rel)
@@ -237,6 +245,45 @@ class SataPorts(FakeTree):
             cmd, 1, "", "No journal files were opened due to insufficient permissions.")
         self.assertEqual([r for r in tune.check_sata_lpm() if "link errors" in r["name"]], [])
 
+    def test_watcher_enabled_only_when_needed(self):
+        self.nvme_root()
+        self.host(0, "sda", parts=(1,))
+        self.unit_rc = {"is-enabled": 0, "is-active": 0}
+        tune.apply_sata_lpm()
+        self.assertFalse([c for c in self.cmds if c[1] in ("enable", "start")], self.cmds)
+        self.unit_rc = {"is-enabled": 0, "is-active": 3}
+        tune.apply_sata_lpm()
+        self.assertIn(["systemctl", "start", tune.SATA_WATCH_UNIT], self.cmds)
+        self.assertNotIn(["systemctl", "enable", "--now", tune.SATA_WATCH_UNIT], self.cmds)
+
+    def test_watch_loop_resyncs_on_a_mount_change(self):
+        self.nvme_root()
+        self.host(0, "sda", parts=(1, 2))
+        r, w = os.pipe()
+        src = os.fdopen(r, "rb", buffering=0)
+        self.addCleanup(src.close)
+        drained = []
+        import select
+        sources = [(src, select.POLLIN, lambda: drained.append(os.read(r, 100)))]
+        real_sync = tune.sata_lpm_sync
+        calls = []
+
+        def sync():
+            calls.append(real_sync())
+            if len(calls) == 1:   # after the start-up sync the port saves power; then sda2 gets mounted
+                self.assertEqual(self.policy(0), "med_power_with_dipm")
+                self.mounts(("259:2", "/", "ext4", "/dev/nvme0n1p2"), ("8:2", "/mnt/old", "ext4", "/dev/sda2"))
+                os.write(w, b"x")   # the pipe stands in for mountinfo's POLLPRI
+            return calls[-1]
+        with mock.patch.object(tune, "sata_lpm_sync", sync):
+            t = time.monotonic()
+            tune.sata_watch_loop(sources, rounds=1, timeout_ms=5000, debounce=0.05)
+            self.assertLess(time.monotonic() - t, 2)   # woken by the event, not the 5 s fallback
+        self.assertEqual(drained, [b"x"])
+        self.assertEqual(len(calls), 2)                 # start-up, then after the change
+        self.assertEqual(self.policy(0), "max_performance")
+        os.close(w)
+
     def test_raise_happens_before_lowering(self):
         self.nvme_root()
         self.host(0, "sda", parts=(1,), policy="max_performance")
@@ -274,6 +321,11 @@ class ConsoleBlank(FakeTree):
         self.setting["TUNE_CONSOLE_BLANK"] = "10"
         tune.apply_console_blank()
         self.assertEqual(self.get("tty1"), "\033[9;10]\033[14;10]")
+
+    def test_minutes_clamped_to_an_hour(self):
+        self.setting["TUNE_CONSOLE_BLANK"] = "600"
+        tune.apply_console_blank()
+        self.assertEqual(self.get("tty1"), "\033[9;60]\033[14;60]")
 
     def test_left_alone(self):
         for case, setup in (("off", lambda: self.setting.update(TUNE_CONSOLE_BLANK="off")),
@@ -313,10 +365,20 @@ class PciRuntimePower(FakeTree):
     def test_network_over_usb_keeps_usb_controllers_on(self):
         self.link("sys/class/net/wlx0/device", "sys/devices/pci0000:00/0000:00:14.0/usb1/1-2/1-2:1.0")
         msg = tune.apply_pci_pm()
-        self.assertIn("left on (network over USB)", msg)
+        self.assertIn("left on (the network may run over USB)", msg)
         self.assertEqual(self.ctl("0000:00:14.0"), "on")
         self.assertEqual(self.ctl("0000:00:16.0"), "auto")
         self.assertTrue(tune.check_pci_pm()[0]["ok"])
+
+    def test_wifi_fallback_config_keeps_usb_controllers_on(self):
+        for rel in ("etc/wifi/wpa_supplicant.conf", "run/netplan/wpa-wlan0.conf"):
+            with self.subTest(rel):
+                path = self.put(rel, "network={}\n")
+                self.assertIn("left on", tune.apply_pci_pm())
+                self.assertEqual(self.ctl("0000:00:14.0"), "on")
+                self.assertEqual(self.ctl("0000:00:1a.0"), "on")
+                self.assertEqual(self.ctl("0000:00:16.0"), "auto")   # the management engine still sleeps
+                os.unlink(path)
 
     def test_off(self):
         self.setting["TUNE_PCI_PM"] = "off"
@@ -357,6 +419,28 @@ class CpuMode(FakeTree):
         self.assertEqual(self.g("cpuidle/current_governor"), "teo")
         self.assertTrue(all(f["ok"] for f in tune.check_cpu() + tune.check_cpu_latency()))
 
+    def test_governor_written_before_energy_preference(self):
+        self.cpu(hwp=True)
+        order = []
+        real_open = open
+
+        def kernel(path, mode="r", *a, **k):
+            path = str(path)
+            if "w" in mode and ("scaling_governor" in path or "energy_performance_preference" in path):
+                cpu = re.search(r"/cpu(\d+)/", path).group(1)
+                order.append((cpu, os.path.basename(path)))
+                # like intel_pstate: no preference but performance while the governor is performance
+                if path.endswith("energy_performance_preference") and \
+                        self.g(f"cpu{cpu}/cpufreq/scaling_governor") == "performance":
+                    raise OSError(16, "Device or resource busy")
+            return real_open(path, mode, *a, **k)
+        with mock.patch("builtins.open", kernel):
+            tune.apply_governor()
+        for cpu in ("0", "1"):
+            self.assertLess(order.index((cpu, "scaling_governor")),
+                            order.index((cpu, "energy_performance_preference")))
+            self.assertEqual(self.g(f"cpu{cpu}/cpufreq/energy_performance_preference"), tune.BOOST_EPP)
+
     def test_auto_without_hwp_stays_performance(self):
         self.cpu(hwp=False)
         for setting in ("auto", "boost"):
@@ -396,6 +480,18 @@ class PowerReport(FakeTree):
         self.assertEqual(tune.deepest_pkg(s), ("PC3", 26.45))
         self.assertIsNone(tune.deepest_pkg({"pc2": 0.0, "watts": 3}))
         self.assertEqual(tune.parse_turbostat(""), {})
+
+    def test_turbostat_columns_are_names_turbostat_knows(self):
+        # turbostat refuses an unknown name outright (exit 234: no sample at all), e.g. "Pkg%pc10" for "Pk%pc10"
+        known = {"PkgWatt", "UncMHz", "Pkg%pc2", "Pkg%pc3", "Pkg%pc6", "Pkg%pc7", "Pkg%pc8", "Pkg%pc9", "Pk%pc10"}
+        self.assertTrue(set(tune.TURBOSTAT_COLUMNS) <= known, set(tune.TURBOSTAT_COLUMNS) - known)
+        self.assertNotIn("Pkg%pc10", tune.TURBOSTAT_COLUMNS)
+        tool = shutil.which("turbostat")
+        if tool and os.geteuid() == 0:   # its --list shows what this CPU has, under the same spellings
+            out = subprocess.run([tool, "--list"], capture_output=True, text=True, timeout=20).stdout
+            listed = {c for c in out.replace("\n", ",").split(",") if "pc" in c or c in ("PkgWatt", "UncMHz")}
+            self.assertTrue(listed <= set(tune.TURBOSTAT_COLUMNS) | {"Pkg%pc1", "CPU%pc"}, listed)
+        self.assertEqual(tune.parse_turbostat("Pkg%pc9\tPk%pc10\n1.5\t2.5\n"), {"pc9": 1.5, "pc10": 2.5})
 
     def test_blockers_and_report(self):
         self.put("sys/module/kernel/parameters/consoleblank", "0\n")

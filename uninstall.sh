@@ -24,8 +24,19 @@ rm -f /var/lib/sharedbox/canary.jsonl /var/lib/sharedbox/canary-planted.json
 rm -rf /var/lib/sharedbox/agent-pins
 # network self-recovery: the Wi-Fi goes back to netplan first. Exit 3 = kept on treehouse's any-dongle config,
 # because netplan's config names another dongle and there's no cable (the box would go offline); those files stay.
+# SATA ports back to full link speed (the kernel's safe choice) before and after the watcher stops, so none is left
+# saving power with nothing to raise it when a disk is mounted; then treehouse's udev rule goes
+sata_full_speed() {
+    for p in /sys/class/scsi_host/host*/link_power_management_policy; do
+        [[ -e $p ]] && { echo max_performance > "$p"; } 2>/dev/null || true
+    done
+}
+sata_full_speed
 systemctl disable --now sharedbox-netguard.timer sharedbox-agent-guard.service sharedbox-checkq.service \
     sharedbox-sata-watch.service 2>/dev/null || true
+sata_full_speed
+rm -f /etc/udev/rules.d/65-sharedbox-sata-lpm.rules
+udevadm control --reload 2>/dev/null || true
 KEEP_WIFI=0
 if [[ -x /usr/lib/sharedbox/sharedbox-netguard ]]; then
     rc=0

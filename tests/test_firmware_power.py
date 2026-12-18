@@ -438,8 +438,16 @@ class Power(unittest.TestCase):
         self.assertEqual(sbpower.busy_reasons(proc), [])
         proc_entry("800", "unattended-upgr", "/usr/bin/python3", "/usr/bin/unattended-upgrade")
         self.assertEqual(sbpower.busy_reasons(proc), ["a package install"])
-        for comm, argv in (("apt-get", ("apt-get", "-y", "install", "jq")), ("dpkg", ("dpkg", "--configure", "-a"))):
+        for comm, argv in (("apt-get", ("apt-get", "-y", "install", "jq")), ("dpkg", ("dpkg", "--configure", "-a")),
+                           ("apt-get", ("apt-get", "satisfy", "jq (>= 1.6)")), ("apt-get", ("apt-get", "dselect-upgrade")),
+                           # anywhere on the command line: run through an interpreter with options, or via env
+                           ("unattended-upgr", ("/usr/bin/python3", "-E", "-s", "/usr/bin/unattended-upgrade", "-d")),
+                           ("unattended-upgr", ("unattended-upgrade",))):
             self.assertTrue(sbpower.package_run(comm, list(argv)), argv)
+        for comm, argv in (("unattended-upgr", ("/usr/bin/python3", "-E",
+                                                "/usr/share/unattended-upgrades/unattended-upgrade-shutdown")),
+                           ("apt", ("apt", "show", "jq"))):
+            self.assertFalse(sbpower.package_run(comm, list(argv)), argv)
 
 
 @unittest.skipUnless(shutil.which("ssh-keygen"), "needs ssh-keygen")
