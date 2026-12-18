@@ -175,8 +175,7 @@ class Hook(unittest.TestCase):
         self.assertIn("push it first", why)
         reworded = self.ev(task="do it, but differently", isolation="worktree", title="new")
         self.assertIsNone(b.hook_decide(reworded, lambda: self.BUSY, mem_store(seen), 1010))  # the agent's choice
-        self.assertEqual(seen, {})
-        self.assertIsNotNone(b.hook_decide(self.ev(), lambda: self.BUSY, mem_store(seen), 1020))   # asked again later
+        self.assertIsNone(b.hook_decide(self.ev(), lambda: self.BUSY, mem_store(seen), 1020))  # a 2nd/3rd delegate too
         self.assertIsNotNone(b.hook_decide(self.ev(session="s2"), lambda: self.BUSY, mem_store(seen), 1020))
         self.assertIsNotNone(b.hook_decide(self.ev(), lambda: self.BUSY, mem_store(seen), 1020 + b.RETRY_WINDOW + 1))
 
@@ -313,6 +312,8 @@ class HookInstall(unittest.TestCase):
             cfg = json.load(f)
         self.assertEqual((cfg["theme"], cfg["hooks"]["PreToolUse"], cfg["hooks"]["Stop"]), ("dark", [mine], [{"hooks": []}]))
         self.assertEqual(self.h.remove_ours(self.home), 0)
+        self.add_both()                                              # reinstalled: the marks went with the hooks
+        self.assertEqual(len(self.pre()), 3)
 
     def test_an_older_spelling_counts_and_a_broken_file_is_left_alone(self):
         os.makedirs(os.path.dirname(self.path))

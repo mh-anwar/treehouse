@@ -23,7 +23,7 @@ def settings_path(home):
 def _load(path):
     """The settings dict, {} when there's no file, None when it can't be used (not JSON, not an object)."""
     try:
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             cfg = json.load(f)
     except FileNotFoundError:
         return {}
@@ -37,8 +37,8 @@ def _save(path, cfg):
     real = os.path.realpath(path)
     os.makedirs(os.path.dirname(real), exist_ok=True)
     tmp = f"{real}.tmp-{os.getpid()}"
-    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
-        json.dump(cfg, f, indent=2)
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2, ensure_ascii=False)
         f.write("\n")
     try:
         os.chmod(tmp, os.stat(real).st_mode & 0o777)
@@ -75,9 +75,17 @@ def add_pretool_hook(home, mark_name, matcher, command, same=()):
     return added
 
 
-def remove_ours(home, ours=OURS):
-    """Take treehouse's PreToolUse hooks out of the account's settings (a group left empty goes too). Returns how
-    many hooks were removed."""
+MARKS = ("guard-hook-added", "balance-hook-added")
+
+
+def remove_ours(home, ours=OURS, marks=MARKS):
+    """Take treehouse's PreToolUse hooks out of the account's settings (a group left empty goes too), and their mark
+    files, so a later reinstall adds them again. Returns how many hooks were removed."""
+    for m in marks:
+        try:
+            os.remove(os.path.join(home, ".sharedbox", m))
+        except OSError:
+            pass
     path = settings_path(home)
     cfg = _load(path)
     pre = ((cfg or {}).get("hooks") or {}).get("PreToolUse") if isinstance((cfg or {}).get("hooks"), dict) else None

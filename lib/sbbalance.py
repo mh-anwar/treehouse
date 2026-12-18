@@ -42,7 +42,7 @@ ENVS_REL = os.path.join(".sharedbox", "t3-envs.json")
 HOOK_REL = os.path.join(".sharedbox", "balance-hook.json")
 ENVS_TTL = 300            # linked machines and whether each answers: read again after 5 minutes (~2 s, only while
                           # this machine is struggling); a failed read is never cached
-RETRY_WINDOW = 1800       # after a refusal, the session's next call of that tool within this many seconds runs here
+RETRY_WINDOW = 1800       # after a refusal, the session's calls of that tool within this many seconds run here
 HOOK_TOOLS = ("delegate_task", "t3_thread_launch")
 HOOK_MATCHER = r"mcp__.*__(delegate_task|t3_thread_launch)"
 BOOT_ID = "/proc/sys/kernel/random/boot_id"
@@ -332,21 +332,24 @@ def refusal(here, why, peer, env, tool):
     return (f"{here} is struggling right now ({', '.join(why)}), so new agents should start on {peer}, which has "
             f"room. Call again with {field} \"{env}\". projectId is per machine: leave it out or find the project "
             f"there with t3_project_list. {first} (`box help projects` keeps a project on every machine). If it has "
-            f"to run here, make the same call again (no environmentId) and it will. `box pick` shows the numbers.")
+            f"to run here, make the call again (no environmentId): this session's calls run here for the "
+            f"next 30 minutes. `box pick` shows the numbers.")
 
 
 def _take(seen, key, now):
-    """Drop refusals older than RETRY_WINDOW; True (and forget it) when `key` was refused within it."""
+    """Drop refusals older than RETRY_WINDOW; True when `key` was refused within it. The entry stays, so every
+    such call in that session runs here until the window ends (several parallel delegates cost one round, not one
+    round each)."""
     for k in [k for k, t in seen.items() if not isinstance(t, (int, float)) or not 0 <= now - t <= RETRY_WINDOW]:
         del seen[k]
-    return seen.pop(key, None) is not None
+    return key in seen
 
 
 def hook_decide(event, pick_fn, with_seen, now):
     """The PreToolUse decision. event: the hook's JSON. pick_fn() -> box pick's dict (only called when needed).
     with_seen(fn): runs fn on the {session/tool key: time refused} dict and saves it (locked in run_hook). A refusal
-    happens once per session and tool: the next such call within RETRY_WINDOW runs (the agent decided it has to run
-    here, perhaps reworded). Returns a refusal reason, or None to let the call run."""
+    happens once per session and tool: every such call within RETRY_WINDOW after it runs (the agent decided it has
+    to run here, perhaps reworded, perhaps several at once). Returns a refusal reason, or None to let the call run."""
     tool = str(event.get("tool_name") or "").rsplit("__", 1)[-1]
     inp = event.get("tool_input") if isinstance(event.get("tool_input"), dict) else {}
     if tool not in HOOK_TOOLS or not movable(tool, inp):
