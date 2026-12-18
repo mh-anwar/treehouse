@@ -491,20 +491,23 @@ state, without caches, build outputs or Docker data. 24 hourly, 7 daily, 4 weekl
 `box backup` says where they go and when the last one ran (for the owner, also the newest snapshot on the other
 end). The rest is owner only. The backup goes either to a folder on this machine's second drive, or to another of
 the owner's machines:
-1. On the machine that keeps them (a second drive there is best): `box backup serve --dir FOLDER` (a folder on
-   that drive). It runs restic's backup server on that machine's Tailscale address only; `box backup serve off`
-   stops it, keeping everything.
-2. Still there: `box backup allow MACHINE`, for the machine whose backups it takes. `--reuse` puts them into the
-   keeping machine's own backups instead of a new repository: use it when MACHINE started as a copy of the keeping
-   machine (a move to new hardware), so the first backup only sends what changed.
-3. On MACHINE: `ssh KEEPER box backup key MACHINE | box backup to KEEPER` (KEEPER = the machine from step 1). The
-   key is a secret: always pipe it like this, never print it, paste it in chat or put it in a file. It checks
-   that KEEPER lets it in, then switches MACHINE's hourly backup there (the backups it made before stay where they
-   were). `box backup` on MACHINE then shows the newest snapshot on KEEPER.
+1. On the machine that keeps them (KEEPER; a second drive there is best): `box backup serve --dir FOLDER` (a
+   folder on that drive). It runs restic's backup server on KEEPER's Tailscale address only, using at most half of
+   that drive for all the machines it keeps together. `box backup serve off` stops it, keeping everything.
+2. Still on KEEPER: `box backup allow MACHINE`, for each machine whose backups it takes. Each gets a repository
+   of its own; the first backup sends everything.
+3. On MACHINE: `box backup to KEEPER`. It fetches MACHINE's key from KEEPER over SSH by itself (the key is a
+   secret: it's never shown, and there's no need to copy it), checks that KEEPER lets it in, then switches the
+   hourly backup there. Backups made before stay where they were. `box backup` on MACHINE then shows the newest
+   snapshot on KEEPER.
 - MACHINE can only add snapshots, never delete or change them, so a machine that is broken into can't wipe its
-  own backups. Old snapshots are thinned out by KEEPER once a day.
+  own backups. KEEPER thins out old ones daily by when each snapshot arrived, never by the date MACHINE wrote into
+  it, and keeps everything from the last 14 days. A machine sending snapshots dated in the future isn't thinned
+  out at all: `box tune` on KEEPER says so, for a person to look at.
 - `box backup deny MACHINE` stops it sending more (its backups stay and are still thinned out). `box backup` on
-  KEEPER lists each machine it keeps backups for and its newest snapshot.
+  KEEPER lists each machine it keeps backups for and its newest snapshot; `box tune` there warns when one stops
+  arriving, when pruning fails, or when KEEPER's Tailscale address changed (then: `box backup serve` there and
+  `box backup to KEEPER` again on each machine).
 - The repository password for a folder is in a root-only file on that machine; for another machine, both ends keep
   it in root-only files. Without it a backup can't be read.
 

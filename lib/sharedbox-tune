@@ -2346,11 +2346,70 @@ def check_backup(now=None):
         names = {v: k for k, v in sb.boxes(sb.load_config(sb.CONF_PATH)).items()}
         where = names.get(ip.group(1), repo) if ip else repo
         why = "an hourly copy of homes and settings on another machine"
-    return [finding("backups", ok, f"last {last}" + (f"; failing: {st['error']}" if st.get("error") else ""),
-                    f"hourly to {where}", why, "treehouse")]
+    out = [finding("backups", ok, f"last {last}" + (f"; failing: {st['error']}" if st.get("error") else ""),
+                   f"hourly to {where}", why, "treehouse")]
+    if st.get("prune_error"):
+        out.append(finding("backup pruning", False, f"failing: {st['prune_error']}", "old snapshots forgotten daily",
+                           "without it the backup only grows until the drive is full", "treehouse"))
+    return out
 
 
-CHECKS += [check_backup]
+# Keeping other machines' backups (`box backup serve`, BACKUP_SERVE_DIR): the server, each machine's newest
+# snapshot and last prune (/var/lib/sharedbox/backup-serve.json, written hourly and after each prune, no secrets).
+BACKUP_SERVE_STATE = "/var/lib/sharedbox/backup-serve.json"
+BACKUP_SERVE_STALE_HOURS = 36
+
+
+def check_backup_serve(now=None, active=None, ip=None):
+    import time
+    try:
+        sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", HERE))
+        import sbcommon as sb
+        d = str(sb.load_config(sb.CONF_PATH).get("BACKUP_SERVE_DIR") or "").strip()
+    except Exception:
+        return []
+    if not d:
+        return []
+    try:
+        with open(BACKUP_SERVE_STATE) as f:
+            st = json.load(f)
+    except (OSError, ValueError):
+        st = {}
+    now = now or time.time()
+    if active is None:
+        active = subprocess.run(["systemctl", "is-active", "--quiet", "sharedbox-backup-serve.service"],
+                                capture_output=True).returncode == 0
+    out = [finding("backup server", active, "running" if active else "not running",
+                   f"running (other machines' backups in {d})", "other machines can't back up here while it's down",
+                   "treehouse")]
+    ip = sb.tailscale_ip4() if ip is None else ip
+    listen_ip = str(st.get("listen") or "").rpartition(":")[0]
+    if ip and listen_ip and ip != listen_ip:
+        out.append(finding("backup server address", False, f"listens on {listen_ip}, this machine is now {ip}",
+                           "the machine's Tailscale address",
+                           "re-run box backup serve here, then box backup to THIS-MACHINE on each machine it keeps "
+                           "backups for (their keys name the old address)", "treehouse"))
+    for name, m in sorted((st.get("machines") or {}).items()):
+        if not m.get("allowed"):
+            continue
+        p = m.get("prune") or {}
+        newest = m.get("newest")
+        fresh = bool(newest) and now - newest < BACKUP_SERVE_STALE_HOURS * 3600
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(newest)) if newest else "never"
+        if p.get("future"):
+            out.append(finding(f"backups of {name}", False, p.get("error") or "snapshots dated in the future",
+                               "no snapshot dated later than it arrived",
+                               "nothing of it is pruned until a person has looked", "treehouse"))
+        elif p.get("error"):
+            out.append(finding(f"backups of {name}", False, f"prune failing: {p['error']}",
+                               "old snapshots forgotten daily", "its backups only grow until the drive is full",
+                               "treehouse"))
+        out.append(finding(f"newest backup of {name}", fresh, when,
+                           f"within {BACKUP_SERVE_STALE_HOURS} hours", f"{name} sends one every hour", "treehouse"))
+    return out
+
+
+CHECKS += [check_backup, check_backup_serve]
 
 
 # Distro updates (Debian/Ubuntu unattended-upgrades). APT_UPDATES=all (default) also installs the -updates pocket

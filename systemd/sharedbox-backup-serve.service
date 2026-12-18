@@ -3,30 +3,32 @@ Description=sharedbox: keeps other machines' backups (restic rest-server on the 
 Documentation=https://github.com/restic/rest-server
 After=network-online.target tailscaled.service
 Wants=network-online.target
-# `box backup serve` writes the address and folder (/etc/sharedbox/backup-serve/env) and the folders it may write
-# (sharedbox-backup-serve.service.d/paths.conf); it starts only once they exist
+# `box backup serve` writes the address, folder and quota (/etc/sharedbox/backup-serve/env, read by systemd before
+# the service starts) and the folder it may write, with RequiresMountsFor= it (sharedbox-backup-serve.service.d/)
 ConditionPathExists=/etc/sharedbox/backup-serve/env
 StartLimitIntervalSec=0
 
 [Service]
 EnvironmentFile=/etc/sharedbox/backup-serve/env
-# --append-only: machines can add snapshots but never delete or rewrite them (only their own stale locks), so a
-#   machine that is broken into can't wipe its backups; old snapshots are forgotten here (sharedbox-backup-prune).
+# --append-only: machines can add snapshots but never delete or rewrite them (only their own stale locks); old
+#   snapshots are forgotten by this machine (sharedbox-backup-prune), judged by when they arrived.
 # --private-repos: each machine signs in as its own name and reaches only <dir>/<its name>.
-ExecStart=/usr/local/bin/rest-server --path ${BACKUP_SERVE_DIR} --listen ${BACKUP_SERVE_LISTEN} --append-only --private-repos --htpasswd-file /etc/sharedbox/backup-serve/htpasswd
+# --max-size: for the whole folder (half the drive unless BACKUP_SERVE_MAX_GB), so no machine can fill the drive.
+ExecStart=/usr/local/bin/rest-server --path ${BACKUP_SERVE_DIR} --listen ${BACKUP_SERVE_LISTEN} --max-size ${BACKUP_SERVE_MAX_BYTES} --append-only --private-repos --htpasswd-file /var/lib/sharedbox-backup-serve/htpasswd
 # new or removed machines: rest-server rereads its sign-ins
 ExecReload=/bin/kill -HUP $MAINPID
 # Tailscale's address may come up after this does: keep trying
 Restart=always
 RestartSec=15
-# Root, with every capability dropped: it reads and writes files restic made as root (this machine's own backup
-# shares a repository with a machine copied from it, --reuse), without root's power to bypass permissions.
-User=root
+# Its own account, which owns the folder and nothing else; the repository passwords stay root-only.
+User=sbbackup
+Group=sbbackup
 CapabilityBoundingSet=
 AmbientCapabilities=
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
+InaccessiblePaths=-/etc/shadow -/etc/gshadow -/etc/sharedbox -/var/lib/sharedbox -/var/lib/tailscale -/root
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectKernelTunables=yes
@@ -35,6 +37,7 @@ ProtectKernelLogs=yes
 ProtectControlGroups=yes
 ProtectClock=yes
 ProtectHostname=yes
+ProtectProc=invisible
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 RestrictNamespaces=yes
 RestrictRealtime=yes

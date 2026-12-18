@@ -403,19 +403,26 @@ def cmd_backup(a):
         if arg:
             sys.exit("usage: box backup serve [--dir FOLDER] [--port N]  |  box backup serve off")
         req = {"action": "backup", "op": "serve", "dir": a.dir or "", "port": a.port or 0}
-    elif op in ("allow", "deny", "key"):
+    elif op in ("allow", "deny"):
         if not arg:
             sys.exit(f"usage: box backup {op} MACHINE")
-        req = {"action": "backup", "op": op, "name": arg, "reuse": bool(a.reuse)}
+        req = {"action": "backup", "op": op, "name": arg}
+    elif op == "key":
+        # Only for `box backup to` on the other machine, over SSH: the key is a secret, so it never goes to a
+        # terminal or (without the flag `box backup to` passes) to an agent's output.
+        if not a.raw or sys.stdout.isatty():
+            sys.exit(f"The key is a secret and is never shown. On {arg or 'that machine'}, run: "
+                     f"box backup to {machine_name()}  (it fetches the key itself).")
+        if not arg:
+            sys.exit("usage: box backup to MACHINE (on the machine that sends its backups)")
+        req = {"action": "backup", "op": "key", "name": arg}
     elif op == "to":
         if not arg:
-            sys.exit("usage: ssh MACHINE box backup key THIS-MACHINE | box backup to MACHINE")
-        if sys.stdin.isatty():
-            sys.exit("box backup to reads the key on its input: ssh MACHINE box backup key THIS-MACHINE | "
-                     "box backup to MACHINE")
-        req = {"action": "backup", "op": "to", "name": arg, "key": sys.stdin.readline().strip()[:2000]}
+            sys.exit("usage: box backup to MACHINE (the machine that keeps the backups)")
+        key = fetch_backup_key(arg)
+        req = {"action": "backup", "op": "to", "name": arg, "key": key}
     else:
-        sys.exit("usage: box backup [status|serve [off]|allow MACHINE [--reuse]|deny MACHINE|key MACHINE|to MACHINE]")
+        sys.exit("usage: box backup [status|serve [off]|allow MACHINE|deny MACHINE|to MACHINE]")
     res = admin_request(req, 600 if op in ("serve", "to", "allow") else 180)
     if not res.get("ok"):
         sys.exit(res.get("error", "that didn't work"))
@@ -429,6 +436,28 @@ def cmd_backup(a):
         print(backup_status_text(res))
         return
     print(res.get("message", "done"))
+
+
+def fetch_backup_key(keeper):
+    """The key KEEPER holds for this machine, fetched over SSH and kept in memory: never printed or written."""
+    if not sb.BOX_NAME_RE.fullmatch(keeper):
+        sys.exit(f"{keeper!r} isn't a machine name")
+    try:
+        r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", keeper, "box", "backup", "key",
+                            machine_name(), "--raw"], capture_output=True, text=True, timeout=180,
+                           stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        sys.exit(f"{keeper} didn't answer over SSH within 3 minutes.")
+    except OSError as e:
+        sys.exit(f"couldn't start ssh: {e}")
+    key = (r.stdout or "").strip()
+    if r.returncode or not key:
+        sys.exit(f"{keeper} didn't give this machine a backup key: "
+                 + ((r.stderr or "").strip()[-300:] or f"ssh exited with {r.returncode}")
+                 + f" (on {keeper}: box backup allow {machine_name()})")
+    if len(key) > 3500:
+        sys.exit(f"{keeper} sent something too long to be a backup key.")
+    return key
 
 
 def backup_status_text(d):
@@ -454,9 +483,10 @@ def backup_status_text(d):
         out.append(f"Keeping other machines' backups in {sv['dir']} at {sv.get('listen') or '?'} "
                    f"({'running' if sv.get('active') else 'not running'}).")
         for m in sv.get("machines") or []:
-            what = "this machine's own backups" if m.get("reused") else m.get("repo", "")
             state = "" if m.get("allowed") else " (not allowed any more; kept)"
-            out.append(f"  {m.get('name')}: {what}, newest snapshot {when(m.get('last'))}{state}")
+            err = (m.get("prune") or {}).get("error")
+            out.append(f"  {m.get('name')}: newest snapshot {when(m.get('last'))}{state}"
+                       + (f". Pruning: {err}" if err else ""))
     return "\n".join(out)
 
 
@@ -7352,14 +7382,13 @@ def build_parser():
     x.add_argument("--repo", help="check: this project instead of the ones kept on all machines")
     x.add_argument("--users", help="friends who get open package requests too (the owner always does)")
     x.set_defaults(fn=cmd_hackathon)
-    x = s.add_parser("backup", help="where this machine's hourly backup goes; (owner) serve, allow MACHINE, key "
-                     "MACHINE, to MACHINE: backups to another machine (box help backup)")
+    x = s.add_parser("backup", help="where this machine's hourly backup goes; (owner) serve, allow MACHINE, "
+                     "to MACHINE: backups to another machine (box help backup)")
     x.add_argument("op", nargs="?", choices=["status", "serve", "allow", "deny", "key", "to"])
     x.add_argument("arg", nargs="?", help="a machine's name (or `off` after serve)")
     x.add_argument("--dir", help="serve: the folder, on this machine's second drive, for other machines' backups")
     x.add_argument("--port", type=int, help="serve: the port (default 8484)")
-    x.add_argument("--reuse", action="store_true",
-                   help="allow: into this machine's own backups (a machine copied from this one only sends changes)")
+    x.add_argument("--raw", action="store_true", help=argparse.SUPPRESS)  # `key`: only `box backup to` over SSH
     x.add_argument("--json", action="store_true")
     x.set_defaults(fn=cmd_backup)
     x = s.add_parser("reboot", help="show the next reboot, or (owner) hold automatic reboots temporarily")

@@ -12,6 +12,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -184,14 +185,18 @@ class Backup(unittest.TestCase):
 
 
 class Fake:
-    """restic and systemctl: records every call with the restic environment it got."""
+    """restic and systemctl: records every call (setpriv's prefix noted and stripped) with the environment it got."""
 
     def __init__(self):
-        self.calls, self.envs, self.rc, self.err, self.out = [], [], {}, {}, {}
+        self.calls, self.envs, self.users, self.rc, self.err, self.out = [], [], [], {}, {}, {}
         self.active = False
 
     def __call__(self, cmd, env=None, **kw):
-        self.calls.append(list(cmd))
+        cmd = list(cmd)
+        self.users.append(cmd[2] if cmd[0] == "setpriv" else "root")
+        if cmd[0] == "setpriv":
+            cmd = cmd[cmd.index("--") + 1:]
+        self.calls.append(cmd)
         self.envs.append(dict(env or {}))
         if cmd[0] == "systemctl":
             if cmd[1] == "is-active":
@@ -201,6 +206,8 @@ class Fake:
             return subprocess.CompletedProcess(cmd, 0, "", "")
         verb = " ".join(cmd[1:3]) if cmd[1] == "cat" else cmd[1]
         if verb == "init" and env and env.get("RESTIC_REPOSITORY", "").startswith("/"):
+            for sub in ("", "snapshots"):
+                os.makedirs(os.path.join(env["RESTIC_REPOSITORY"], sub), exist_ok=True)
             with open(os.path.join(env["RESTIC_REPOSITORY"], "config"), "w") as f:
                 f.write("x")
         out = self.out.get(verb, "")
@@ -218,14 +225,22 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp()
         names = ("PASS_FILE", "STATE", "EXTRA_EXCLUDES", "REMOTE_FILE", "SERVE_ETC", "SERVE_DROPIN", "SERVE_STATE",
-                 "REST_SERVER", "same_drive_as_system", "check_serve_dir")
+                 "REST_SERVER", "SERVE_LIB", "SERVE_CACHE", "HTPASSWD", "SERVE_DROPINS", "same_drive_as_system",
+                 "check_serve_dir", "serve_ids", "reachable", "this_machine")
         self.saved = {n: getattr(bk, n) for n in names}
         self.saved_sb = (sb.log_event, sb.CONF_PATH, sb.tailscale_ip4, bk.shutil.which)
-        for n in names[:8]:
+        for n in names[:10]:
             setattr(bk, n, os.path.join(self.d, n.lower()))
+        bk.HTPASSWD = os.path.join(bk.SERVE_LIB, "htpasswd")
+        bk.SERVE_DROPINS = {u: os.path.join(self.d, u + ".d", "paths.conf") for u in self.saved["SERVE_DROPINS"]}
         open(bk.REST_SERVER, "w").close()
         bk.same_drive_as_system = lambda p: False
         bk.check_serve_dir = lambda d: None
+        bk.serve_ids = lambda run=None: (os.getuid(), os.getgid())
+        self.up = True
+        bk.reachable = lambda host, port, timeout=5: self.up
+        self.me = "oakbox"
+        bk.this_machine = lambda: self.me
         bk.shutil.which = lambda x: "/usr/bin/restic"
         sb.tailscale_ip4 = lambda: "100.64.0.2"
         self.events = []
@@ -267,6 +282,13 @@ class RemoteSource(Base):
         self.assertEqual((st["kind"], st["pruned_by"], st["error"]), ("rest", "target", ""))
         self.assertFalse(os.path.exists(bk.PASS_FILE))
 
+    def test_rest_fails_fast_when_the_keeper_is_down(self):
+        self.remote()
+        self.up = False
+        self.assertEqual(self.go(self.URL), 1)
+        self.assertEqual(self.run.calls, [])                    # restic never started (it would retry for minutes)
+        self.assertIn("isn't answering", json.loads(rd(bk.STATE))["error"])
+
     def test_rest_without_or_with_wrong_credentials_fails_and_secrets_are_scrubbed(self):
         self.assertEqual(self.go(self.URL), 1)
         self.assertIn("box backup to", json.loads(rd(bk.STATE))["error"])
@@ -279,7 +301,6 @@ class RemoteSource(Base):
         err = json.loads(rd(bk.STATE))["error"]
         self.assertNotIn("restpw", err)
         self.assertNotIn("repopw", err)
-        self.assertEqual(self.run.calls[0][1], "backup")
 
     def test_only_tailscale_http_rest_and_plain_sftp_addresses(self):
         for bad in ("rest:https://100.64.0.2:8484/oakbox/", "rest:http://192.168.1.5:8000/oakbox/",
@@ -297,58 +318,85 @@ class RemoteSource(Base):
         self.assertEqual(self.run.verbs(), ["cat", "init", "backup"])
         self.assertEqual(self.run.envs[0]["RESTIC_PASSWORD_FILE"], bk.PASS_FILE)
         self.assertTrue(os.path.exists(bk.PASS_FILE))
-        excl = self.run.calls[2][self.run.calls[2].index("--exclude-file") + 1]
-        self.assertFalse(os.path.exists(excl))
         self.run.calls.clear()
         self.assertEqual(self.go(repo, hour=5), 0)
         self.assertEqual(self.run.verbs(), ["backup", "forget"])
         os.unlink(bk.PASS_FILE)                 # made by this machine for that address: never silently remade
         self.assertEqual(self.go(repo), 1)
 
-    def test_status_asks_the_remote_for_its_newest_snapshot(self):
+    def test_own_prune_waits_for_locks_and_a_failure_is_reported(self):
+        os.makedirs(os.path.join(self.d, "drive"))
+        repo = os.path.join(self.d, "drive", "restic")
+        self.assertEqual(self.go(repo, hour=5), 0)
+        forget = next(c for c in self.run.calls if c[1] == "forget")
+        self.assertEqual(forget[2:4], ["--retry-lock", "30m"])
+        self.run.rc["forget"] = 1
+        self.assertEqual(self.go(repo, hour=5), 0)              # the backup itself still counts
+        self.assertIn("failed", json.loads(rd(bk.STATE))["prune_error"])
+        self.go(repo, hour=5)
+        self.assertEqual(self.events.count("backup_prune_failed"), 1)
+
+    def test_status_asks_the_remote_for_its_newest_snapshot_quickly(self):
         self.remote()
         self.conf(BACKUP_DIR=self.URL)
         self.run.out["snapshots"] = json.dumps([{"time": "2030-01-02T03:04:05.123456789+00:00", "hostname": "x"}])
         d = bk.status_data(self.run, live=True)
         self.assertEqual((d["kind"], d["where"]), ("rest", "birchbox"))
         self.assertEqual(d["remote_last"], 1893553445.123456)
-        snap = self.run.calls[0]
-        self.assertIn("--host", snap)
+        self.assertIn("--host", self.run.calls[0])
         self.assertIn("newest snapshot there", bk.status_text(d))
         self.run.rc["snapshots"] = 1
-        d = bk.status_data(self.run, live=True)
-        self.assertIn("didn't answer", bk.status_text(d))
+        self.assertIn("didn't answer", bk.status_text(bk.status_data(self.run, live=True)))
+        self.up = False
+        self.run.calls.clear()
+        self.assertIn("isn't answering", bk.status_text(bk.status_data(self.run, live=True)))
+        self.assertEqual(self.run.calls, [])                    # down: restic isn't even started
         self.assertNotIn("remote_last", bk.status_data(self.run, live=False))   # not root: the notes only
+        self.assertLessEqual(bk.REMOTE_TIMEOUT, 20)
 
 
 class Serve(Base):
     def setUp(self):
         super().setUp()
         self.dir = os.path.join(self.d, "machines")
-        self.own = os.path.join(self.d, "own", "restic")
-        os.makedirs(self.own)
-        open(os.path.join(self.own, "config"), "w").close()
-        with open(bk.PASS_FILE, "w") as f:
-            f.write("own password, chosen by hand\n")
-        self.conf(BACKUP_SERVE_DIR=self.dir, BACKUP_DIR=self.own)
+        self.conf(BACKUP_SERVE_DIR=self.dir)
 
     def systemctl(self):
         return [c[1:] for c in self.run.calls if c[0] == "systemctl"]
 
-    def test_apply_writes_address_and_starts_once(self):
+    def snap(self, name, sid, claimed, arrived, tags=("hourly",), host=None):
+        """A snapshot of `name`'s repository: what restic lists (claimed time) and its file (arrival time)."""
+        p = os.path.join(self.dir, name, "snapshots", sid)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        open(p, "w").close()
+        os.utime(p, (arrived, arrived))
+        return {"id": sid, "time": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(claimed)) +
+                time.strftime("%z", time.localtime(claimed))[:3] + ":" + time.strftime("%z", time.localtime(claimed))[3:],
+                "hostname": host or name, "tags": list(tags)}
+
+    def test_apply_writes_address_quota_and_starts_once(self):
         res = bk.serve_apply(self.run)
         self.assertTrue(res["ok"])
         self.assertEqual(stat.S_IMODE(os.stat(self.dir).st_mode), 0o700)
         env = bk.read_env(os.path.join(bk.SERVE_ETC, "env"))
-        self.assertEqual(env, {"BACKUP_SERVE_DIR": self.dir, "BACKUP_SERVE_LISTEN": "100.64.0.2:8484"})
-        self.assertEqual(stat.S_IMODE(os.stat(os.path.join(bk.SERVE_ETC, "htpasswd")).st_mode), 0o600)
-        self.assertIn(f"ReadWritePaths={self.dir}\n", rd(bk.SERVE_DROPIN))
+        self.assertEqual((env["BACKUP_SERVE_DIR"], env["BACKUP_SERVE_LISTEN"]), (self.dir, "100.64.0.2:8484"))
+        v = os.statvfs(self.dir)
+        self.assertEqual(int(env["BACKUP_SERVE_MAX_BYTES"]), max(1 << 30, v.f_blocks * v.f_frsize // 2))
+        self.assertEqual(stat.S_IMODE(os.stat(bk.HTPASSWD).st_mode), 0o640)     # readable by the server's account
+        for dropin in bk.SERVE_DROPINS.values():
+            self.assertIn(f"RequiresMountsFor={self.dir}\n", rd(dropin))
+            self.assertIn(f"ReadWritePaths={self.dir}\n", rd(dropin))
         sc = self.systemctl()
-        self.assertIn(["enable", bk.PRUNE_TIMER, bk.SERVE_UNIT], sc)
+        self.assertIn(["enable", bk.PRUNE_TIMER, bk.SERVE_UNIT, "sharedbox-backup.timer"], sc)
         self.assertIn(["restart", bk.SERVE_UNIT], sc)
+        self.assertEqual(json.loads(rd(bk.SERVE_STATE))["listen"], "100.64.0.2:8484")
         self.run.calls.clear()
         bk.serve_apply(self.run)                         # nothing changed: no restart, no reload
         self.assertFalse([c for c in self.systemctl() if c[0] in ("restart", "reload", "daemon-reload")])
+        self.conf(BACKUP_SERVE_MAX_GB="200")
+        bk.serve_apply(self.run)
+        self.assertEqual(bk.read_env(os.path.join(bk.SERVE_ETC, "env"))["BACKUP_SERVE_MAX_BYTES"], str(200 << 30))
+        self.assertIn(["restart", bk.SERVE_UNIT], self.systemctl())
 
     def test_needs_tailscale_and_never_listens_elsewhere(self):
         sb.tailscale_ip4 = lambda: None
@@ -361,28 +409,25 @@ class Serve(Base):
         bk.serve_apply(self.run)
         self.assertEqual(self.systemctl(), [["disable", "--now", bk.SERVE_UNIT, bk.PRUNE_TIMER]])
 
-    def test_allow_key_and_use_on_the_other_machine(self):
+    def test_allow_runs_restic_as_the_server_account_and_key_round_trip(self):
         bk.serve_apply(self.run)
         res = bk.serve_allow("oakbox", run=self.run)
         self.assertTrue(res["ok"], res)
-        self.assertIn("box backup key oakbox | box backup to", res["message"])
+        self.assertIn("box backup to oakbox", res["message"].replace(self.me, "oakbox"))
         repo = os.path.join(self.dir, "oakbox")
-        init = self.run.calls.index(next(c for c in self.run.calls if c[1:2] == ["init"]))
-        ienv = self.run.envs[init]
-        self.assertEqual(ienv["RESTIC_REPOSITORY"], repo)
+        i = next(i for i, c in enumerate(self.run.calls) if c[1:2] == ["init"])
+        self.assertEqual(self.run.users[i], bk.SERVE_USER)       # the folder keeps one owner
+        self.assertEqual(self.run.envs[i]["RESTIC_REPOSITORY"], repo)
         rec = json.loads(rd(os.path.join(bk.SERVE_ETC, "oakbox.json")))
         self.assertEqual(stat.S_IMODE(os.stat(os.path.join(bk.SERVE_ETC, "oakbox.json")).st_mode), 0o600)
-        self.assertEqual(ienv["RESTIC_PASSWORD"], rec["repo_password"])
-        line = rd(os.path.join(bk.SERVE_ETC, "htpasswd")).strip()
+        self.assertEqual(self.run.envs[i]["RESTIC_PASSWORD"], rec["repo_password"])
         sha = base64.b64encode(hashlib.sha1(rec["password"].encode()).digest()).decode()
-        self.assertEqual(line, f"oakbox:{{SHA}}{sha}")
+        self.assertEqual(rd(bk.HTPASSWD).strip(), f"oakbox:{{SHA}}{sha}")
         self.assertIn(["reload", bk.SERVE_UNIT], self.systemctl())   # new sign-in: SIGHUP, no restart
         key = bk.serve_key("oakbox")
-        self.assertTrue(key.startswith(bk.KEY_PREFIX))
         blob = bk.parse_key(key)
         self.assertEqual(blob["url"], "rest:http://100.64.0.2:8484/oakbox/")
-        # the other machine (oakbox) takes it: checks it opens, then stores it root-only and points BACKUP_DIR there
-        self.conf(BACKUP_DIR="")
+        # on oakbox: checks it opens, then stores it root-only and points BACKUP_DIR there
         self.run.calls.clear()
         self.run.envs.clear()
         res = bk.use_remote(key + "\n", "birchbox", self.run)
@@ -391,15 +436,24 @@ class Serve(Base):
         self.assertIn("oakbox:" + rec["password"] + "@100.64.0.2", self.run.envs[0]["RESTIC_REPOSITORY"])
         self.assertIn(f"BACKUP_DIR={blob['url']}", rd(sb.CONF_PATH))
         self.assertEqual(bk.remote_creds(blob["url"])["repo_password"], rec["repo_password"])
-        self.assertIn(["systemctl", "enable", "--now", "sharedbox-backup.timer"], self.run.calls)
 
-    def test_use_refuses_a_wrong_machine_or_a_key_that_does_not_open(self):
+    def test_use_refuses_another_machines_key_a_wrong_keeper_a_down_keeper_or_a_bad_key(self):
         bk.serve_apply(self.run)
         bk.serve_allow("oakbox", run=self.run)
         key = bk.serve_key("oakbox")
         self.conf(BACKUP_DIR="")
+        self.me = "ashbox"
+        with self.assertRaisesRegex(ValueError, "for oakbox, and this machine is ashbox"):
+            bk.use_remote(key, "birchbox", self.run)
+        self.me = "oakbox"
         with self.assertRaisesRegex(ValueError, "oakbox is 100.64.0.3"):
             bk.use_remote(key, "oakbox", self.run)
+        self.up = False
+        self.run.calls.clear()
+        with self.assertRaisesRegex(ValueError, "isn't answering"):
+            bk.use_remote(key, "birchbox", self.run)
+        self.assertEqual(self.run.calls, [])
+        self.up = True
         self.run.rc["cat config"] = 1
         with self.assertRaises(ValueError):
             bk.use_remote(key, "birchbox", self.run)
@@ -408,51 +462,110 @@ class Serve(Base):
         self.assertFalse(os.path.exists(bk.REMOTE_FILE))
         self.assertIn("BACKUP_DIR=\n", rd(sb.CONF_PATH))
 
-    def test_reuse_links_this_machines_own_repository(self):
+    def test_a_long_valid_key_is_accepted(self):
+        blob = {"url": self.URL, "user": "oakbox", "password": "p" * 200, "repo_password": "r" * 200}
+        key = bk.KEY_PREFIX + base64.urlsafe_b64encode(json.dumps(blob).encode()).decode()
+        self.assertGreater(len(key), 600)
+        self.assertEqual(bk.parse_key(key)["repo_password"], "r" * 200)
+        self.assertNotIn("[:2000]", rd(os.path.join(LIB, "sharedbox-backup")))
+
+    def test_an_existing_folder_is_never_taken_over(self):
         bk.serve_apply(self.run)
-        bk.serve_allow("oakbox", reuse=True, run=self.run)
-        link = os.path.join(self.dir, "oakbox")
-        self.assertEqual(os.readlink(link), os.path.realpath(self.own))
-        rec = json.loads(rd(os.path.join(bk.SERVE_ETC, "oakbox.json")))
-        self.assertEqual((rec["repo_password"], rec["reused"]), ("own password, chosen by hand", True))
-        self.assertEqual(bk.parse_key(bk.serve_key("oakbox"))["repo_password"], "own password, chosen by hand")
-        self.assertIn(self.dir, bk.excludes(self.own))      # other machines' backups aren't in this one's
-        self.assertNotIn("init", [c[1] for c in self.run.calls])
-        self.assertIn(f"-{os.path.realpath(self.own)}", rd(bk.SERVE_DROPIN))
-        self.assertIn(["restart", bk.SERVE_UNIT], self.systemctl())   # new writable folder: restart
-        os.mkdir(os.path.join(self.dir, "ashbox"))          # a folder already there is never taken over
+        os.makedirs(os.path.join(self.dir, "ashbox"))
         with self.assertRaisesRegex(ValueError, "already exists"):
             bk.serve_allow("ashbox", run=self.run)
+        self.assertFalse(hasattr(bk, "REUSE") or "reuse" in bk.serve_allow.__code__.co_varnames)
 
     def test_deny_keeps_data_and_drops_the_sign_in(self):
         bk.serve_apply(self.run)
         bk.serve_allow("oakbox", run=self.run)
         bk.serve_deny("oakbox", run=self.run)
-        self.assertEqual(rd(os.path.join(bk.SERVE_ETC, "htpasswd")), "")
+        self.assertEqual(rd(bk.HTPASSWD), "")
         self.assertTrue(os.path.exists(os.path.join(self.dir, "oakbox", "config")))
         with self.assertRaises(ValueError):
             bk.serve_key("oakbox")
         bk.serve_allow("oakbox", run=self.run)              # back, same repository and password
-        self.assertIn("oakbox:{SHA}", rd(os.path.join(bk.SERVE_ETC, "htpasswd")))
+        self.assertIn("oakbox:{SHA}", rd(bk.HTPASSWD))
 
-    def test_prune_here_for_every_machine_but_this_ones_own(self):
+    def prune_setup(self):
         bk.serve_apply(self.run)
         bk.serve_allow("oakbox", run=self.run)
-        bk.serve_allow("ashbox", reuse=True, run=self.run)
         self.run.calls.clear()
         self.run.envs.clear()
-        self.assertEqual(bk.serve_prune(self.run, now=100), 0)
-        forgets = [e["RESTIC_REPOSITORY"] for c, e in zip(self.run.calls, self.run.envs) if c[1] == "forget"]
-        self.assertEqual(forgets, [os.path.join(self.dir, "oakbox")])
-        f = next(c for c in self.run.calls if c[1] == "forget")
-        self.assertEqual(f[2:4], ["--tag", "hourly"])
-        self.assertIn("--prune", f)
-        st = json.loads(rd(bk.SERVE_STATE))
-        self.assertTrue(st["oakbox"]["ok"])
-        self.assertIn("own", st["ashbox"]["by"])
+        self.run.users.clear()
+
+    def test_prune_keeps_real_history_when_fakes_claim_future_dates(self):
+        """The attack: a broken-into machine uploads 24 snapshots dated in the future so that a keep-24-hourly
+        policy keeps only them. Here nothing at all is forgotten, and it's reported."""
+        self.prune_setup()
+        now = time.time()
+        real = [self.snap("oakbox", f"{i:064x}", now - i * 3 * 86400, now - i * 3 * 86400) for i in range(1, 30)]
+        fake = [self.snap("oakbox", f"f{i:063x}", now + (i + 1) * 86400, now - 60) for i in range(24)]
+        self.run.out["snapshots"] = json.dumps(real + fake)
+        self.assertEqual(bk.serve_prune(self.run, now=now), 1)
+        self.assertNotIn("forget", self.run.verbs())
+        self.assertNotIn("prune", self.run.verbs())
+        m = json.loads(rd(bk.SERVE_STATE))["machines"]["oakbox"]["prune"]
+        self.assertTrue(m["future"])
+        self.assertIn("dated in the future", m["error"])
+        self.assertEqual(self.events.count("backup_future_snapshots"), 1)
+        bk.serve_prune(self.run, now=now)                   # reported once, not every day
+        self.assertEqual(self.events.count("backup_future_snapshots"), 1)
+
+    def test_prune_judges_by_arrival_and_never_forgets_the_last_14_days(self):
+        self.prune_setup()
+        now = time.time()
+        snaps = []
+        for h in range(0, 24 * 40, 1):               # one snapshot an hour for 40 days, honestly dated
+            t = now - h * 3600
+            snaps.append(self.snap("oakbox", f"{h:064x}", t, t))
+        # backdated fakes that arrived just now: they only fill the current buckets, never push out old ones
+        snaps += [self.snap("oakbox", f"b{i:063x}", now - (60 + i) * 86400, now - 30) for i in range(5)]
+        snaps.append(self.snap("oakbox", "e" * 64, now - 50 * 86400, now - 50 * 86400, tags=("manual",)))
+        self.run.out["snapshots"] = json.dumps(snaps)
+        self.assertEqual(bk.serve_prune(self.run, now=now), 0)
+        forgotten = {a for c in self.run.calls if c[1] == "forget" for a in c[2:] if re.fullmatch(r"[0-9a-f]{64}", a)}
+        arrived = {s["id"]: now - int(s["id"], 16) * 3600 for s in snaps if s["id"][0] == "0"}
+        self.assertTrue(forgotten)
+        self.assertFalse({i for i in forgotten if now - arrived.get(i, now) <= 14 * 86400})   # last 14 days kept
+        self.assertNotIn("e" * 64, forgotten)                                                 # untagged: kept
+        self.assertFalse({i for i in forgotten if i[0] == "b"})                               # arrived now: kept
+        forget = next(c for c in self.run.calls if c[1] == "forget")
+        self.assertEqual(forget[2:4], ["--retry-lock", "30m"])
+        prune = next(c for c in self.run.calls if c[1] == "prune")
+        self.assertIn("--retry-lock", prune)
+        self.assertEqual({u for u, c in zip(self.run.users, self.run.calls) if c[0] != "systemctl"}, {bk.SERVE_USER})
+        self.assertIn(["try-restart", bk.SERVE_UNIT], self.systemctl())   # the quota is recounted
+        st = json.loads(rd(bk.SERVE_STATE))["machines"]["oakbox"]
+        self.assertEqual((st["prune"]["ok"], st["prune"]["forgot"]), (True, len(forgotten)))
+        self.assertGreaterEqual(st["newest"], int(now) - 60)
+
+    def test_plan_keeps_the_policy_by_arrival(self):
+        now = time.mktime((2030, 6, 30, 12, 0, 0, 0, 0, -1))
+        snaps, received = [], {}
+        for h in range(24 * 200):
+            sid = f"{h:064x}"
+            snaps.append({"id": sid, "time": "2030-01-01T00:00:00Z", "hostname": "oakbox", "tags": ["hourly"]})
+            received[sid] = now - h * 3600
+        forget, future = bk.plan_forget(snaps, received, now, 0)
+        kept = len(snaps) - len(forget)
+        self.assertEqual(future, [])
+        self.assertTrue(30 <= kept <= 24 + 7 + 4 + 3, kept)       # buckets overlap: at most 38, at least 30
+
+    def test_prune_failure_is_reported_once_even_without_stderr(self):
+        self.prune_setup()
+        now = time.time()
+        old = [self.snap("oakbox", f"{i:064x}", now - (20 + i) * 86400, now - (20 + i) * 86400) for i in range(40)]
+        self.run.out["snapshots"] = json.dumps(old)
         self.run.rc["forget"] = 1
-        self.assertEqual(bk.serve_prune(self.run), 1)
-        self.assertIn("backup_prune_failed", self.events)
+        self.assertEqual(bk.serve_prune(self.run, now=now), 1)
+        self.assertIn("failed", json.loads(rd(bk.SERVE_STATE))["machines"]["oakbox"]["prune"]["error"])
+        bk.serve_prune(self.run, now=now)
+        self.assertEqual(self.events.count("backup_prune_failed"), 1)
+        self.run.rc["snapshots"] = 1                        # can't even list: no forget at all
+        self.run.calls.clear()
+        self.assertEqual(bk.serve_prune(self.run, now=now), 1)
+        self.assertNotIn("forget", self.run.verbs())
 
     def test_admin_requests(self):
         self.conf(BACKUP_SERVE_DIR="")
@@ -467,27 +580,101 @@ class Serve(Base):
         st = bk.admin({"op": "status"}, "ada", self.run)
         self.assertEqual([m["name"] for m in st["serving"]["machines"]], ["oakbox"])
         self.assertNotIn("password", json.dumps(st))            # status never carries a secret
+        self.assertNotIn("password", rd(bk.SERVE_STATE))        # nor the world-readable notes
         self.assertTrue(bk.admin({"op": "serve-off"}, "ada", self.run)["ok"])
         self.assertIn("BACKUP_SERVE_DIR=\n", rd(sb.CONF_PATH))
         self.assertFalse(bk.admin({"op": "nope"}, "ada", self.run)["ok"])
 
 
-class ServeFolderAndUnit(unittest.TestCase):
-    def test_refuses_homes_temp_and_the_system_drive(self):
-        for d in ("/home/ada/b", "/root/b", "/tmp/b", "/", "relative", "/mnt/a b"):
+class ServeFolderAndUnits(unittest.TestCase):
+    def test_refuses_homes_temp_etc_and_the_system_drive(self):
+        for d in ("/home/ada/b", "/root/b", "/tmp/b", "/", "relative", "/mnt/a b", "/etc/x", "/var/lib/sharedbox/x"):
             with self.assertRaises(ValueError, msg=d):
                 bk.check_serve_dir(d)
         with self.assertRaisesRegex(ValueError, "system drive"):
             bk.check_serve_dir("/var/lib/not-a-second-drive")
 
-    def test_unit_is_append_only_private_and_unprivileged(self):
+    def test_server_is_append_only_capped_and_its_own_unprivileged_account(self):
         unit = rd(os.path.join(ROOT, "systemd", "sharedbox-backup-serve.service"))
         start = next(ln for ln in unit.splitlines() if ln.startswith("ExecStart="))
-        for flag in ("--append-only", "--private-repos", "--listen ${BACKUP_SERVE_LISTEN}", "--htpasswd-file"):
+        for flag in ("--append-only", "--private-repos", "--listen ${BACKUP_SERVE_LISTEN}",
+                     "--max-size ${BACKUP_SERVE_MAX_BYTES}", f"--htpasswd-file {bk.SERVE_LIB}/htpasswd"):
             self.assertIn(flag, start)
         self.assertNotIn("--no-auth", start)
+        self.assertIn(f"User={bk.SERVE_USER}\n", unit)
+        self.assertNotIn("User=root", unit)
+        inacc = next(ln for ln in unit.splitlines() if ln.startswith("InaccessiblePaths="))
+        for p in ("/etc/shadow", "/etc/gshadow", "/etc/sharedbox", "/root"):
+            self.assertIn(p, inacc)
         for line in ("CapabilityBoundingSet=\n", "ProtectSystem=strict", "NoNewPrivileges=yes", "ExecReload="):
             self.assertIn(line, unit)
+
+    def test_prune_service_is_sandboxed(self):
+        unit = rd(os.path.join(ROOT, "systemd", "sharedbox-backup-prune.service"))
+        for line in ("ProtectSystem=strict", "NoNewPrivileges=yes", "ProtectHome=yes", "PrivateTmp=yes",
+                     "CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_DAC_READ_SEARCH",
+                     "ReadWritePaths=-/var/cache/restic-serve /var/lib/sharedbox"):
+            self.assertIn(line, unit)
+
+    def test_uninstall_removes_the_binary_and_drop_ins_and_keeps_the_data(self):
+        un = rd(os.path.join(ROOT, "uninstall.sh"))
+        for p in ("sharedbox-backup-serve.service.d", "sharedbox-backup-prune.service.d", "/opt/sharedbox/rest-server",
+                  "/usr/local/bin/rest-server"):
+            self.assertIn(p, un)
+        self.assertNotIn("rm -rf /etc/sharedbox/backup-serve", un)
+
+
+class ServeTune(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.saved = (tune.BACKUP_SERVE_STATE, sb.CONF_PATH)
+        tune.BACKUP_SERVE_STATE = os.path.join(self.d, "backup-serve.json")
+        sb.CONF_PATH = os.path.join(self.d, "sharedbox.conf")
+        with open(sb.CONF_PATH, "w") as f:
+            f.write("BACKUP_SERVE_DIR=/mnt/b/machines\n")
+
+    def tearDown(self):
+        tune.BACKUP_SERVE_STATE, sb.CONF_PATH = self.saved
+
+    def state(self, **kw):
+        with open(tune.BACKUP_SERVE_STATE, "w") as f:
+            json.dump(kw, f)
+
+    def test_server_state_stale_machines_prune_and_future_snapshots_and_address_change(self):
+        now = time.time()
+        self.state(listen="100.64.0.2:8484", machines={
+            "oakbox": {"allowed": True, "newest": now - 600, "prune": {"ok": True}},
+            "ashbox": {"allowed": True, "newest": now - 3 * 86400, "prune": {"ok": False, "error": "locked"}},
+            "elmbox": {"allowed": True, "newest": now - 60, "prune": {"ok": False, "future": True,
+                                                                     "error": "3 snapshot(s) dated in the future"}},
+            "oldbox": {"allowed": False, "newest": now - 90 * 86400}})
+        r = {f["name"]: f for f in tune.check_backup_serve(now, active=True, ip="100.64.0.2")}
+        self.assertTrue(r["backup server"]["ok"])
+        self.assertTrue(r["newest backup of oakbox"]["ok"])
+        self.assertFalse(r["newest backup of ashbox"]["ok"])
+        self.assertIn("prune failing", r["backups of ashbox"]["now"])
+        self.assertIn("future", r["backups of elmbox"]["now"])
+        self.assertNotIn("newest backup of oldbox", r)               # not allowed any more: no warning
+        self.assertNotIn("backup server address", r)
+        r = {f["name"]: f for f in tune.check_backup_serve(now, active=False, ip="100.64.0.7")}
+        self.assertFalse(r["backup server"]["ok"])
+        self.assertIn("box backup serve", r["backup server address"]["why"])
+
+    def test_nothing_when_not_serving(self):
+        with open(sb.CONF_PATH, "w") as f:
+            f.write("BACKUP_SERVE_DIR=\n")
+        self.assertEqual(tune.check_backup_serve(active=True, ip="100.64.0.2"), [])
+
+
+class BoxKey(unittest.TestCase):
+    def test_key_never_goes_to_a_terminal_and_to_fetches_it_itself(self):
+        src = rd(os.path.join(LIB, "box"))
+        body = src[src.index("def cmd_backup("):src.index("def backup_status_text(")]
+        self.assertIn("if not a.raw or sys.stdout.isatty():", body)
+        self.assertIn('"ssh", "-o", "BatchMode=yes"', body)
+        self.assertIn('"--raw"', body)
+        self.assertNotIn("sys.stdin", body)                       # the key is never read from a person or a paste
+        self.assertNotIn("print(key", body)
 
 
 class RestServerRelease(unittest.TestCase):
