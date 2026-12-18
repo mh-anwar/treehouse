@@ -1,0 +1,13 @@
+[Unit]
+Description=sharedbox: forget and prune the backups this machine keeps for other machines (they can only add)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/sharedbox/sharedbox-backup serve prune
+Nice=19
+IOSchedulingClass=idle
+CPUWeight=10
+IOWeight=10
+CPUQuota=150%
+MemoryHigh=2G
+MemoryMax=4G

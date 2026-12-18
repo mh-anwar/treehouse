@@ -422,7 +422,7 @@ do_ systemctl enable --now sharedbox-fed.timer
 # backups to a second drive (sharedbox-backup): off until BACKUP_DIR is set. A hand-made restic setup in
 # /etc/treehouse-backup is taken over first (same repository and password; its timer and script go).
 do_ "$LIB/sharedbox-backup" adopt || warn "the hand-made backup wasn't taken over (see sharedbox-backup adopt)"
-if [[ -n $(conf_get BACKUP_DIR) ]]; then
+if [[ -n $(conf_get BACKUP_DIR) || -n $(conf_get BACKUP_SERVE_DIR) ]]; then
     if ! command -v restic >/dev/null; then
         case $DISTRO_FAMILY in
             arch) do_ pacman -S --needed --noconfirm restic || warn "restic not installed: backups can't run" ;;
@@ -430,9 +430,18 @@ if [[ -n $(conf_get BACKUP_DIR) ]]; then
             *) do_ apt-get install -y --no-install-recommends restic || warn "restic not installed: backups can't run" ;;
         esac
     fi
+fi
+if [[ -n $(conf_get BACKUP_DIR) ]]; then
     do_ systemctl enable --now sharedbox-backup.timer
 else
     do_ systemctl disable --now sharedbox-backup.timer 2>/dev/null || true
+fi
+# keeping other machines' backups (`box backup serve`, BACKUP_SERVE_DIR): rest-server on the Tailscale address,
+# append-only, plus its daily prune. Off (units disabled, data and sign-ins kept) while BACKUP_SERVE_DIR is empty.
+if [[ -n $(conf_get BACKUP_SERVE_DIR) ]]; then
+    do_ "$LIB/sharedbox-backup" serve apply || warn "the backup server for other machines didn't start (sudo sharedbox-backup serve apply)"
+else
+    do_ systemctl disable --now sharedbox-backup-serve.service sharedbox-backup-prune.timer 2>/dev/null || true
 fi
 # Wi-Fi standby's own check (sharedbox-wifi-guard, every 15 s and 5 s after boot): brings the Wi-Fi back the moment
 # the cable or Tailscale stops working, net-guard stops renewing the standby, or after a restart. Always on, also with

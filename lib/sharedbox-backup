@@ -1,30 +1,54 @@
 #!/usr/bin/python3 -I
-"""Hourly backups of the machine to a second drive (restic), off until BACKUP_DIR is set.
+"""Hourly backups of the machine (restic), to a second drive or to another treehouse machine; off until BACKUP_DIR
+is set.
 
-BACKUP_DIR is the restic repository folder, on another drive than the system: a backup on the same drive is lost
-with it, so it refuses (and when the drive isn't mounted, the folder is on the system drive: it waits). Backed up:
-/home, /root, /etc, /srv, /usr/local, /var/lib/sharedbox, /var/lib/tailscale, /var/spool/cron (+ BACKUP_PATHS),
-without what rebuilds itself (caches, node_modules, build outputs, Docker images and containers, swap). T3
-worktrees are included: they hold agents' work that isn't pushed yet.
+BACKUP_DIR is where the backups go:
+- a folder (the restic repository) on another drive than the system: a backup on the same drive is lost with it, so
+  it refuses (and when the drive isn't mounted, the folder is on the system drive: it waits). The repository
+  password is generated once into /etc/sharedbox/backup-pass (root only): without it the backup can't be read, so
+  the drive alone leaks nothing, and losing the file loses the backup.
+- `rest:http://IP:PORT/NAME/`: another treehouse machine that runs `box backup serve` (restic's rest-server over
+  Tailscale). That machine made the repository and keeps its password; `box backup to MACHINE` stores the
+  repository password and this machine's own sign-in for it in /etc/sharedbox/backup-remote (root only, never in
+  sharedbox.conf). The server only lets this machine add snapshots (append-only): it can't delete or rewrite
+  them, so a machine that is broken into can't wipe its own backups. Old snapshots are forgotten there.
+- `sftp:USER@HOST:/PATH`: any SSH server root here can reach with its own key (root's ~/.ssh). The password is
+  /etc/sharedbox/backup-pass as for a folder, and this machine prunes it itself.
+Backed up: /home, /root, /etc, /srv, /usr/local, /var/lib/sharedbox, /var/lib/tailscale, /var/spool/cron
+(+ BACKUP_PATHS), without what rebuilds itself (caches, node_modules, build outputs, Docker images and containers,
+swap). T3 worktrees are included: they hold agents' work that isn't pushed yet.
 Docker volumes are left out too: a database's files copied while it runs aren't a usable backup.
-Snapshots kept: 24 hourly, 7 daily, 4 weekly, 3 monthly (pruned once a day, at 05:00). The repository password is
-generated once into /etc/sharedbox/backup-pass (root only): without it the backup can't be read, so the drive alone
-leaks nothing, and losing the file loses the backup.
+Snapshots kept: 24 hourly, 7 daily, 4 weekly, 3 monthly, per machine (pruned once a day: at 05:00 by the machine
+itself for a folder or sftp, by sharedbox-backup-prune.timer on the machine that serves a rest: repository).
 
-    sharedbox-backup run [--prune]     one backup (the hourly sharedbox-backup.timer)
-    sharedbox-backup status [--json]   last backup, its size, the repository
-    sharedbox-backup adopt             take over a hand-made restic setup (/etc/treehouse-backup) if there is one
+Serving (the machine that keeps other machines' backups): BACKUP_SERVE_DIR is a folder on its second drive, one
+repository per machine in it (<dir>/<machine>; `--reuse` links a machine to this machine's own BACKUP_DIR
+repository instead, so a machine that was copied from this one only sends what changed). rest-server runs as
+sharedbox-backup-serve.service on this machine's Tailscale address only, with --append-only --private-repos (each
+machine signs in as its own name and reaches only its own repository). Each machine's sign-in and repository
+password stay in /etc/sharedbox/backup-serve/ (root only).
+
+    sharedbox-backup run [--prune]          one backup (the hourly sharedbox-backup.timer)
+    sharedbox-backup status [--json]        last backup, its size, where it goes (as root: the newest snapshot there)
+    sharedbox-backup adopt                  take over a hand-made restic setup (/etc/treehouse-backup) if there is one
+    sharedbox-backup to [--machine NAME]    use another machine's backup server: its key line on stdin
+    sharedbox-backup serve apply|off|status|prune|allow NAME [--reuse]|deny NAME|key NAME
 Runs as root, at idle priority (sharedbox-backup.service)."""
 
 import argparse
+import base64
+import hashlib
 import json
 import os
+import re
 import secrets
+import socket
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 
 sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", os.path.dirname(os.path.abspath(__file__))))
 import sbcommon as sb  # noqa: E402
@@ -45,6 +69,17 @@ EXCLUDES = [
 # node_modules are left out above). An old setup's exclude for them is not carried over.
 NEVER_EXCLUDED = {"/home/*/.t3/worktrees", "/home/*/.t3/worktrees/", "/home/*/.t3"}
 KEEP = ["--keep-hourly", "24", "--keep-daily", "7", "--keep-weekly", "4", "--keep-monthly", "3"]
+REMOTE_FILE = "/etc/sharedbox/backup-remote"   # rest: targets: {url, user, password, repo_password}, root 0600
+SERVE_ETC = "/etc/sharedbox/backup-serve"      # root 0700: htpasswd, env, <machine>.json
+SERVE_UNIT = "sharedbox-backup-serve.service"
+SERVE_DROPIN = "/etc/systemd/system/sharedbox-backup-serve.service.d/paths.conf"
+PRUNE_TIMER = "sharedbox-backup-prune.timer"
+REST_SERVER = "/usr/local/bin/rest-server"
+DEFAULT_PORT = 8484
+KEY_PREFIX = "treehouse-backup:"
+# rest: URLs this machine accepts: plain http on a Tailscale address (WireGuard already encrypts and authenticates
+# the link between machines, so TLS would add a certificate to look after and nothing else), one path segment.
+REST_URL_RE = re.compile(r"rest:http://(" + sb.BOX_IP_RE.pattern + r"):(\d{1,5})/([a-z0-9][a-z0-9-]{0,30})/")
 HAND = {"env": "/etc/treehouse-backup/env", "excludes": "/etc/treehouse-backup/excludes",
         "units": ["/etc/systemd/system/treehouse-backup.service", "/etc/systemd/system/treehouse-backup.timer"],
         "script": "/usr/local/sbin/treehouse-backup", "timer": "treehouse-backup.timer"}
@@ -54,6 +89,64 @@ def config(cfg=None):
     cfg = sb.load_config(sb.CONF_PATH) if cfg is None else cfg
     extra = [p for p in str(cfg.get("BACKUP_PATHS") or "").split() if p.startswith("/")]
     return {"repo": str(cfg.get("BACKUP_DIR") or "").strip(), "paths": PATHS + extra}
+
+
+def repo_kind(repo):
+    """local (a folder), rest (another machine's backup server), sftp, or None (not something this accepts)."""
+    if repo.startswith("/"):
+        return "local"
+    if repo.startswith("rest:"):
+        return "rest" if REST_URL_RE.fullmatch(repo) else None
+    if re.fullmatch(r"sftp:[A-Za-z0-9._@-]+:/?[A-Za-z0-9._/-]*", repo):
+        return "sftp"
+    return None
+
+
+def where(repo, cfg=None):
+    """What a person reads for a repository: the folder, the machine's name for a rest: one, or the sftp address."""
+    m = REST_URL_RE.fullmatch(repo)
+    if not m:
+        return repo
+    names = {ip: n for n, ip in sb.boxes(cfg if cfg is not None else sb.load_config(sb.CONF_PATH)).items()}
+    return names.get(m.group(1), m.group(1))
+
+
+def read_secret_json(path):
+    """A root-only JSON file of secrets, or {} when it's missing, unreadable or readable by others."""
+    try:
+        st = os.stat(path)
+        if st.st_mode & 0o077:
+            return {}
+        with open(path) as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_secret_json(path, data):
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    sb.write_json(path, data, mode=0o600, owner=(0, 0) if os.geteuid() == 0 else None)
+
+
+def remote_creds(repo):
+    """The sign-in and repository password for a rest: BACKUP_DIR, from REMOTE_FILE. Raises ValueError."""
+    c = read_secret_json(REMOTE_FILE)
+    if not c:
+        raise ValueError(f"{REMOTE_FILE} is missing (set it up again: box backup to MACHINE)")
+    if c.get("url") != repo:
+        raise ValueError(f"{REMOTE_FILE} is for {c.get('url') or 'another address'}, not {repo} "
+                         "(set it up again: box backup to MACHINE)")
+    if not all(isinstance(c.get(k), str) and c.get(k) for k in ("user", "password", "repo_password")):
+        raise ValueError(f"{REMOTE_FILE} is incomplete (set it up again: box backup to MACHINE)")
+    return c
+
+
+def with_auth(url, user, password):
+    """rest:http://host:port/path/ with user:password in it (passed to restic in its environment, never argv)."""
+    u = urllib.parse.urlsplit(url[len("rest:"):])
+    netloc = f"{urllib.parse.quote(user, safe='')}:{urllib.parse.quote(password, safe='')}@{u.hostname}:{u.port}"
+    return "rest:" + urllib.parse.urlunsplit((u.scheme, netloc, u.path, "", ""))
 
 
 def same_drive_as_system(path):
@@ -69,7 +162,63 @@ def same_drive_as_system(path):
 
 
 def restic_env(repo):
-    return dict(os.environ, RESTIC_REPOSITORY=repo, RESTIC_PASSWORD_FILE=PASS_FILE, RESTIC_CACHE_DIR=CACHE)
+    """restic's environment for BACKUP_DIR. A rest: repository's sign-in goes in RESTIC_REPOSITORY (older restic
+    has no RESTIC_REST_USERNAME) and its password in RESTIC_PASSWORD: both only in the environment, which only root
+    can read. Raises ValueError when a rest: repository has no credentials."""
+    env = dict(os.environ, RESTIC_CACHE_DIR=CACHE)
+    if repo_kind(repo) == "rest":
+        c = remote_creds(repo)
+        env.pop("RESTIC_PASSWORD_FILE", None)
+        env.update(RESTIC_REPOSITORY=with_auth(repo, c["user"], c["password"]), RESTIC_PASSWORD=c["repo_password"])
+        return env
+    env.pop("RESTIC_PASSWORD", None)
+    env.update(RESTIC_REPOSITORY=repo, RESTIC_PASSWORD_FILE=PASS_FILE)
+    return env
+
+
+def scrub(text, env):
+    """restic's error text without any secret from its environment."""
+    text = str(text or "")
+    for k in ("RESTIC_PASSWORD", "RESTIC_REPOSITORY"):
+        v = env.get(k) or ""
+        if k == "RESTIC_REPOSITORY":
+            m = re.search(r"//[^:/@]+:([^@]+)@", v)
+            v = m.group(1) if m else ""
+        if v:
+            text = text.replace(v, "***").replace(urllib.parse.unquote(v), "***")
+    return text
+
+
+def make_pass_file():
+    if not os.path.exists(PASS_FILE):
+        fd = os.open(PASS_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(secrets.token_urlsafe(48) + "\n")
+
+
+def parse_time(text):
+    """restic's RFC 3339 time (nanoseconds, any offset) as a Unix time, or None."""
+    m = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d+)?(Z|[+-]\d\d:\d\d)", str(text or "").strip())
+    if not m:
+        return None
+    from datetime import datetime
+    frac = (m.group(2) or ".0")[:7]
+    try:
+        return datetime.fromisoformat(m.group(1) + frac + m.group(3).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def latest_snapshot(restic, env, run=subprocess.run, host=""):
+    """Time of the newest snapshot in the repository (of `host` only, when given), or None if it can't be read."""
+    try:
+        r = run([restic, "snapshots", "--json", "--latest", "1", *(["--host", host] if host else []), "--no-lock"],
+                env=env, capture_output=True, text=True, timeout=120)
+        snaps = json.loads(r.stdout or "[]") if r.returncode == 0 else []
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    times = [t for t in (parse_time(x.get("time")) for x in snaps if isinstance(x, dict)) if t]
+    return max(times) if times else None
 
 
 def save(state):
@@ -85,7 +234,9 @@ def load():
 
 
 def excludes(repo):
-    lines = EXCLUDES + [repo]
+    # the repository itself, and other machines' backups kept here (both on another drive, which --one-file-system
+    # already skips; this also holds when someone mounts them inside a backed-up folder)
+    lines = EXCLUDES + ([repo] if repo_kind(repo) == "local" else []) + ([serve_dir()] if serve_dir() else [])
     try:
         with open(EXTRA_EXCLUDES) as f:
             lines += [ln.strip() for ln in f if ln.strip() and not ln.startswith("#")]
@@ -98,30 +249,44 @@ def cmd_run(a, cfg=None, run=subprocess.run, now=None):
     c = config(cfg)
     now = now or time.time()
     st = load()
-    if not c["repo"]:
+    repo = c["repo"]
+    if not repo:
         print("backups are off (BACKUP_DIR is empty)")
         return 0
+    kind = repo_kind(repo)
+    if not kind:
+        return fail(st, now, f"{repo} isn't a folder, a rest:http://IP:PORT/NAME/ address or an sftp: address")
     restic = shutil.which("restic")
     if not restic:
         return fail(st, now, "restic isn't installed (re-run the treehouse installer)")
-    if same_drive_as_system(c["repo"]):
-        return fail(st, now, f"{c['repo']} is on the system drive (or the backup drive isn't mounted)")
-    env = restic_env(c["repo"])
-    if not os.path.exists(os.path.join(c["repo"], "config")):
-        if os.path.exists(c["repo"]) and os.listdir(c["repo"]):
-            return fail(st, now, f"{c['repo']} holds other files and no restic repository: use an empty folder")
-        if not os.path.exists(PASS_FILE):
-            fd = os.open(PASS_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "w") as f:
-                f.write(secrets.token_urlsafe(48) + "\n")
-        os.makedirs(c["repo"], mode=0o700, exist_ok=True)
-        r = run([restic, "init"], env=env, capture_output=True, text=True)
+    if kind == "local" and same_drive_as_system(repo):
+        return fail(st, now, f"{repo} is on the system drive (or the backup drive isn't mounted)")
+    if kind == "local" and not os.path.exists(os.path.join(repo, "config")):
+        if os.path.exists(repo) and os.listdir(repo):
+            return fail(st, now, f"{repo} holds other files and no restic repository: use an empty folder")
+        make_pass_file()
+        os.makedirs(repo, mode=0o700, exist_ok=True)
+        r = run([restic, "init"], env=restic_env(repo), capture_output=True, text=True)
         if r.returncode:
             return fail(st, now, f"restic init failed: {(r.stderr or '').strip()[-200:]}")
-    elif not os.path.exists(PASS_FILE):
-        return fail(st, now, f"{PASS_FILE} is missing: the repository at {c['repo']} can't be opened without it")
+    elif kind in ("local", "sftp") and not os.path.exists(PASS_FILE):
+        if kind == "local" or st.get("made") == repo:
+            return fail(st, now, f"{PASS_FILE} is missing: the repository at {repo} can't be opened without it")
+        make_pass_file()
+    try:
+        env = restic_env(repo)
+    except ValueError as e:
+        return fail(st, now, str(e))
+    if kind == "sftp" and st.get("made") != repo:
+        # once per address: make the repository unless it's there (restic init refuses an existing one)
+        r = run([restic, "cat", "config"], env=env, capture_output=True, text=True)
+        if r.returncode:
+            r = run([restic, "init"], env=env, capture_output=True, text=True)
+            if r.returncode:
+                return fail(st, now, f"restic init at {repo} failed: {scrub(r.stderr, env).strip()[-200:]}")
+        st["made"] = repo
     with tempfile.NamedTemporaryFile("w", prefix="sb-backup-excl-", delete=False) as f:
-        f.write("\n".join(excludes(c["repo"])) + "\n")
+        f.write("\n".join(excludes(repo)) + "\n")
         excl = f.name
     try:
         paths = [p for p in c["paths"] if os.path.exists(p)]
@@ -130,7 +295,7 @@ def cmd_run(a, cfg=None, run=subprocess.run, now=None):
     finally:
         os.unlink(excl)
     if r.returncode not in (0, 3):   # 3: some files vanished or were unreadable; the snapshot was still made
-        return fail(st, now, f"restic backup failed ({r.returncode}): {(r.stderr or '').strip()[-200:]}")
+        return fail(st, now, f"restic backup failed ({r.returncode}): {scrub(r.stderr, env).strip()[-200:]}")
     summary = {}
     for ln in (r.stdout or "").splitlines():
         try:
@@ -139,10 +304,13 @@ def cmd_run(a, cfg=None, run=subprocess.run, now=None):
             continue
         if j.get("message_type") == "summary":
             summary = j
-    st.update(last_ok=int(now), last_try=int(now), error="", repo=c["repo"],
+    st.update(last_ok=int(now), last_try=int(now), error="", repo=repo, kind=kind,
               added=summary.get("data_added", 0), files=summary.get("total_files_processed", 0),
               partial=r.returncode == 3)
-    if a.prune or time.localtime(now).tm_hour == 5:
+    if kind == "rest":
+        # append-only: this machine can't forget or prune; the machine that serves the repository does it daily
+        st["pruned_by"] = "target"
+    elif a.prune or time.localtime(now).tm_hour == 5:
         p = run([restic, "forget", "--tag", "hourly", *KEEP, "--prune", "--quiet"], env=env, capture_output=True,
                 text=True)
         st["pruned"] = int(now) if p.returncode == 0 else st.get("pruned")
@@ -162,18 +330,65 @@ def fail(st, now, why):
     return 1
 
 
-def cmd_status(a):
+def status_data(run=subprocess.run, live=None):
+    """Where backups go and how the last one went. As root, a rest: or sftp: repository is also asked for this
+    machine's newest snapshot there (`remote_last`), so the answer comes from the backup, not this machine's notes."""
     c, st = config(), load()
-    if a.json:
-        print(json.dumps({**st, "on": bool(c["repo"]), "repo": c["repo"]}))
-        return 0
-    if not c["repo"]:
-        print("backups: off (set BACKUP_DIR to a folder on a second drive)")
-        return 0
-    last = st.get("last_ok")
-    print(f"backups: hourly to {c['repo']}; last " + (time.strftime("%Y-%m-%d %H:%M", time.localtime(last))
-                                                       if last else "never") + (f"; failing: {st['error']}"
-                                                                                if st.get("error") else ""))
+    repo = c["repo"]
+    out = {**st, "on": bool(repo), "repo": repo, "kind": repo_kind(repo) if repo else "", "where": where(repo)}
+    live = os.geteuid() == 0 if live is None else live
+    if repo and out["kind"] in ("rest", "sftp") and live and shutil.which("restic"):
+        try:
+            out["remote_last"] = latest_snapshot(shutil.which("restic"), restic_env(repo), run,
+                                                 host=socket.gethostname())
+        except ValueError as e:
+            out["remote_error"] = str(e)
+        if out.get("remote_last") is None and "remote_error" not in out:
+            out["remote_error"] = f"{out['where']} didn't answer"
+    if os.path.exists(os.path.join(SERVE_ETC, "env")) or serve_dir():
+        out["serving"] = serve_status(run if live else None)
+    return out
+
+
+def fmt(ts):
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)) if ts else "never"
+
+
+def status_text(d):
+    lines = []
+    if not d["repo"]:
+        lines.append("backups: off (box help backup)")
+    else:
+        to = {"local": f"to {d['repo']}", "rest": f"to {d['where']} ({d['repo']})",
+              "sftp": f"to {d['repo']}"}.get(d["kind"], f"to {d['repo']} (not an address this understands)")
+        line = f"backups: hourly {to}; last {fmt(d.get('last_ok'))}"
+        if "remote_last" in d and d["remote_last"]:
+            line += f"; newest snapshot there {fmt(d['remote_last'])}"
+        elif d.get("remote_error"):
+            line += f"; couldn't ask it for the newest snapshot: {d['remote_error']}"
+        if d.get("error"):
+            line += f"; failing: {d['error']}"
+        if d["kind"] == "rest":
+            line += f"; old snapshots are forgotten by {d['where']}"
+        lines.append(line)
+    sv = d.get("serving")
+    if sv:
+        if not sv.get("dir"):
+            lines.append("keeping other machines' backups: off")
+        else:
+            lines.append(f"keeping other machines' backups in {sv['dir']} at {sv.get('listen') or '?'} "
+                         f"({'running' if sv.get('active') else 'not running'})")
+            for m in sv.get("machines", []):
+                what = "this machine's own repository" if m.get("reused") else m.get("repo", "")
+                state = "allowed" if m.get("allowed") else "not allowed (data kept)"
+                last = f"; newest snapshot {fmt(m['last'])}" if m.get("last") else ""
+                lines.append(f"  {m['name']}: {state}, {what}{last}")
+    return "\n".join(lines)
+
+
+def cmd_status(a, run=subprocess.run):
+    d = status_data(run)
+    print(json.dumps(d) if a.json else status_text(d))
     return 0
 
 
@@ -230,6 +445,397 @@ def cmd_adopt(a, run=subprocess.run):
     return 0
 
 
+# ---------- keeping other machines' backups (`box backup serve`) ----------
+
+SERVE_STATE = "/var/lib/sharedbox/backup-serve.json"   # last prune per machine (no secrets; world-readable)
+TOOLS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sharedbox-tools")
+NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,30}")
+
+
+def serve_dir(cfg=None):
+    cfg = sb.load_config(sb.CONF_PATH) if cfg is None else cfg
+    return str(cfg.get("BACKUP_SERVE_DIR") or "").strip().rstrip("/")
+
+
+def serve_port(cfg=None):
+    cfg = sb.load_config(sb.CONF_PATH) if cfg is None else cfg
+    try:
+        p = int(str(cfg.get("BACKUP_SERVE_PORT") or DEFAULT_PORT).strip())
+    except ValueError:
+        return DEFAULT_PORT
+    return p if 1024 <= p <= 65535 else DEFAULT_PORT
+
+
+def check_serve_dir(d):
+    if not d.startswith("/") or not sb.CONF_VALUE_RE.fullmatch(d) or " " in d or "," in d:
+        raise ValueError(f"{d!r} isn't a plain folder path")
+    if d == "/" or d.startswith(("/home/", "/root", "/proc", "/sys", "/dev", "/run", "/tmp")) or d == "/home":
+        raise ValueError(f"{d} can't hold backups: use a folder on the second drive (like /mnt/backup/machines)")
+    if same_drive_as_system(d):
+        raise ValueError(f"{d} is on the system drive (or the backup drive isn't mounted): use a folder on another "
+                         "drive")
+
+
+def machines():
+    """{name: record} of every machine this one keeps backups for (root only: the records hold the secrets)."""
+    out = {}
+    try:
+        names = sorted(os.listdir(SERVE_ETC))
+    except OSError:
+        return out
+    for fn in names:
+        name = fn[:-5] if fn.endswith(".json") else ""
+        if NAME_RE.fullmatch(name):
+            rec = read_secret_json(os.path.join(SERVE_ETC, fn))
+            if rec.get("user") == name and rec.get("repo"):
+                out[name] = rec
+    return out
+
+
+def sha_htpasswd(user, password):
+    """An htpasswd line rest-server accepts. {SHA} is unsalted SHA-1: fine for a random 256-bit password (nothing
+    to guess), and it needs no bcrypt, which Python's standard library doesn't have."""
+    return f"{user}:{{SHA}}{base64.b64encode(hashlib.sha1(password.encode()).digest()).decode()}"
+
+
+def write_if_changed(path, text, mode=0o600):
+    try:
+        with open(path) as f:
+            if f.read() == text:
+                return False
+    except OSError:
+        pass
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp-")
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+        os.fchmod(f.fileno(), mode)
+    os.replace(tmp, path)
+    return True
+
+
+def ensure_restic(run=subprocess.run):
+    if shutil.which("restic"):
+        return shutil.which("restic")
+    import sbdistro
+    try:
+        sbdistro.install(["restic"])
+    except Exception as e:  # noqa: BLE001 - said in the answer below
+        raise ValueError(f"restic couldn't be installed: {e}") from e
+    if not shutil.which("restic"):
+        raise ValueError("restic couldn't be installed (try again, or re-run the treehouse installer)")
+    return shutil.which("restic")
+
+
+def serve_off(run=subprocess.run):
+    run(["systemctl", "disable", "--now", SERVE_UNIT, PRUNE_TIMER], capture_output=True)
+    return {"ok": True, "message": "This machine no longer takes other machines' backups. Their repositories "
+                                   "and sign-ins are kept: turn it on again with box backup serve."}
+
+
+def serve_apply(run=subprocess.run, ip=None):
+    """Make the running server match BACKUP_SERVE_DIR and the allowed machines: rest-server installed, its
+    address, folders and sign-ins written, the service and the daily prune on. Idempotent (install.sh runs it)."""
+    d = serve_dir()
+    if not d:
+        return serve_off(run)
+    check_serve_dir(d)
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    if not os.path.exists(REST_SERVER):
+        r = run([TOOLS, "rest-server"], capture_output=True, text=True, timeout=600)
+        if r.returncode or not os.path.exists(REST_SERVER):
+            raise ValueError("rest-server couldn't be installed: "
+                             + ((r.stderr or r.stdout or "").strip()[-200:] or "no reason given"))
+    ensure_restic(run)
+    ip = ip or sb.tailscale_ip4()
+    if not ip:
+        raise ValueError("Tailscale isn't up here, and the backup server only listens on this machine's Tailscale "
+                         "address")
+    ms = machines()
+    env_changed = write_if_changed(os.path.join(SERVE_ETC, "env"),
+                                   f"BACKUP_SERVE_DIR={d}\nBACKUP_SERVE_LISTEN={ip}:{serve_port()}\n")
+    pw_changed = write_if_changed(os.path.join(SERVE_ETC, "htpasswd"),
+                                  "".join(sha_htpasswd(n, r["password"]) + "\n" for n, r in ms.items()
+                                          if r.get("allowed")))
+    # ProtectSystem=strict leaves only these writable: the folder, and the repositories some machines' entries
+    # link to (this machine's own, with --reuse)
+    rw = [d] + ["-" + p for p in sorted({os.path.realpath(r["repo"]) for r in ms.values()})
+                if p != d and not p.startswith(d + "/")]
+    unit_changed = write_if_changed(SERVE_DROPIN, "# written by sharedbox-backup serve\n[Service]\n"
+                                                  f"ReadWritePaths={' '.join(rw)}\n", mode=0o644)
+    if unit_changed:
+        run(["systemctl", "daemon-reload"], capture_output=True)
+    run(["systemctl", "enable", PRUNE_TIMER, SERVE_UNIT], capture_output=True)
+    run(["systemctl", "start", PRUNE_TIMER], capture_output=True)
+    active = run(["systemctl", "is-active", "--quiet", SERVE_UNIT], capture_output=True).returncode == 0
+    if not active or env_changed or unit_changed:
+        r = run(["systemctl", "restart", SERVE_UNIT], capture_output=True, text=True)
+        if r.returncode:
+            raise ValueError(f"the backup server didn't start: {(r.stderr or '').strip()[-200:]}")
+    elif pw_changed:
+        run(["systemctl", "reload", SERVE_UNIT], capture_output=True)   # rest-server rereads htpasswd on SIGHUP
+    return {"ok": True, "message": f"This machine keeps other machines' backups in {d}, at {ip}:{serve_port()} "
+                                   "(only over Tailscale). Next: box backup allow MACHINE."}
+
+
+def serve_allow(name, reuse=False, run=subprocess.run):
+    d = serve_dir()
+    if not d:
+        raise ValueError("this machine doesn't keep other machines' backups yet: box backup serve --dir FOLDER first")
+    if not NAME_RE.fullmatch(name or ""):
+        raise ValueError(f"{name!r} isn't a machine name")
+    path = os.path.join(SERVE_ETC, f"{name}.json")
+    rec = read_secret_json(path)
+    if rec:
+        if reuse and not rec.get("reused"):
+            raise ValueError(f"{name} already has its own repository here ({rec['repo']}); it stays")
+        rec["allowed"] = True
+        write_secret_json(path, rec)
+        serve_apply(run)
+        return {"ok": True, "message": f"{name} may send its backups here again, into {rec['repo']}."}
+    link = os.path.join(d, name)
+    if reuse:
+        own = config()["repo"]
+        if repo_kind(own) != "local" or not os.path.exists(os.path.join(own, "config")) \
+                or not os.path.exists(PASS_FILE):
+            raise ValueError("--reuse puts it into this machine's own backups, and this machine doesn't back up to "
+                             "a folder here")
+        with open(PASS_FILE) as f:
+            repo_pw = f.read().strip()
+        repo = os.path.realpath(own)
+        if os.path.lexists(link):
+            if os.path.realpath(link) != repo:
+                raise ValueError(f"{link} already exists")
+        else:
+            os.symlink(repo, link)
+    else:
+        if os.path.lexists(link):
+            raise ValueError(f"{link} already exists: move it away first, or use --reuse")
+        restic = ensure_restic(run)
+        repo_pw = secrets.token_urlsafe(48)
+        os.makedirs(link, mode=0o700)
+        env = dict(os.environ, RESTIC_REPOSITORY=link, RESTIC_PASSWORD=repo_pw, RESTIC_CACHE_DIR=CACHE)
+        env.pop("RESTIC_PASSWORD_FILE", None)
+        r = run([restic, "init"], env=env, capture_output=True, text=True)
+        if r.returncode:
+            shutil.rmtree(link, ignore_errors=True)   # made a moment ago, empty
+            raise ValueError(f"restic init failed: {scrub(r.stderr, env).strip()[-200:]}")
+        repo = link
+    rec = {"name": name, "user": name, "password": secrets.token_urlsafe(32), "repo_password": repo_pw,
+           "repo": repo, "reused": bool(reuse), "allowed": True, "ts": int(time.time())}
+    write_secret_json(path, rec)   # straight away: a repository whose password is lost is lost
+    serve_apply(run)
+    sb.log_event("backup_serve_allow", None, machine=name, reused=bool(reuse))
+    into = "this machine's own repository" if reuse else repo
+    here = socket.gethostname()
+    return {"ok": True, "message": f"{name} may send its backups here, into {into}. Next, on {name}: "
+                                   f"ssh {here} box backup key {name} | box backup to {here}"}
+
+
+def serve_deny(name, run=subprocess.run):
+    path = os.path.join(SERVE_ETC, f"{name}.json")
+    rec = read_secret_json(path) if NAME_RE.fullmatch(name or "") else {}
+    if not rec:
+        raise ValueError(f"{name} doesn't send backups here")
+    rec["allowed"] = False
+    write_secret_json(path, rec)
+    serve_apply(run)
+    sb.log_event("backup_serve_deny", None, machine=name)
+    return {"ok": True, "message": f"{name} can't send backups here any more. Its backups stay in {rec['repo']} "
+                                   "and are still thinned out daily."}
+
+
+def serve_key(name):
+    rec = read_secret_json(os.path.join(SERVE_ETC, f"{name}.json")) if NAME_RE.fullmatch(name or "") else {}
+    if not rec.get("allowed"):
+        raise ValueError(f"{name} isn't allowed to send backups here (box backup allow {name})")
+    env = read_env(os.path.join(SERVE_ETC, "env"))
+    listen = env.get("BACKUP_SERVE_LISTEN", "")
+    if not re.fullmatch(sb.BOX_IP_RE.pattern + r":\d{1,5}", listen):
+        raise ValueError("the backup server isn't set up here (box backup serve)")
+    blob = {"url": f"rest:http://{listen}/{name}/", "user": rec["user"], "password": rec["password"],
+            "repo_password": rec["repo_password"]}
+    return KEY_PREFIX + base64.urlsafe_b64encode(json.dumps(blob, sort_keys=True).encode()).decode()
+
+
+def serve_status(run=subprocess.run):
+    d = serve_dir()
+    env = read_env(os.path.join(SERVE_ETC, "env"))
+    out = {"dir": d, "listen": env.get("BACKUP_SERVE_LISTEN", ""), "machines": [],
+           "pruned": sb.read_json(SERVE_STATE, {}) or {}}
+    if run is None:
+        return out
+    out["active"] = run(["systemctl", "is-active", "--quiet", SERVE_UNIT], capture_output=True).returncode == 0
+    restic = shutil.which("restic")
+    for name, rec in machines().items():
+        m = {k: rec.get(k) for k in ("name", "repo", "reused", "allowed")}
+        if restic and d:
+            env = dict(os.environ, RESTIC_REPOSITORY=rec["repo"], RESTIC_PASSWORD=rec["repo_password"],
+                       RESTIC_CACHE_DIR=CACHE)
+            env.pop("RESTIC_PASSWORD_FILE", None)
+            # a shared repository (--reuse) holds this machine's snapshots too: only that machine's count there
+            # (restic records the hostname, which is the treehouse machine name)
+            m["last"] = latest_snapshot(restic, env, run, host=name if rec.get("reused") else "")
+        out["machines"].append(m)
+    return out
+
+
+def serve_prune(run=subprocess.run, now=None):
+    """Daily (sharedbox-backup-prune.timer): forget and prune every machine's repository here, the same rules as a
+    machine's own (24 hourly, 7 daily, 4 weekly, 3 monthly, per machine). The machines themselves can't: the
+    server only lets them add. This machine's own repository is skipped (its own backup prunes it at 05:00, for
+    every machine in it)."""
+    restic = shutil.which("restic")
+    if not restic:
+        print("restic isn't installed", file=sys.stderr)
+        return 1
+    own = config()["repo"]
+    own = os.path.realpath(own) if repo_kind(own) == "local" else ""
+    st = sb.read_json(SERVE_STATE, {}) or {}
+    bad = 0
+    for name, rec in machines().items():
+        if os.path.realpath(rec["repo"]) == own:
+            st[name] = {"ts": int(now or time.time()), "ok": True, "by": "this machine's own backup"}
+            continue
+        env = dict(os.environ, RESTIC_REPOSITORY=rec["repo"], RESTIC_PASSWORD=rec["repo_password"],
+                   RESTIC_CACHE_DIR=CACHE)
+        env.pop("RESTIC_PASSWORD_FILE", None)
+        run([restic, "unlock"], env=env, capture_output=True, text=True)   # only locks left by a crashed run
+        r = run([restic, "forget", "--tag", "hourly", *KEEP, "--prune", "--quiet"], env=env, capture_output=True,
+                text=True)
+        err = "" if r.returncode == 0 else (scrub(r.stderr, env).strip()[-200:]
+                                            or f"restic forget failed ({r.returncode})")
+        if err and not (st.get(name) or {}).get("error"):
+            sb.log_event("backup_prune_failed", None, machine=name, why=err)
+        st[name] = {"ts": int(now or time.time()), "ok": not err, "error": err}
+        bad += bool(err)
+    sb.write_json(SERVE_STATE, st, mode=0o644)
+    return 1 if bad else 0
+
+
+# ---------- this machine backs up to another one (`box backup to MACHINE`) ----------
+
+def parse_key(line):
+    line = (line or "").strip()
+    if not line.startswith(KEY_PREFIX):
+        raise ValueError("that isn't a backup key (on the other machine: box backup key THIS-MACHINE)")
+    try:
+        blob = json.loads(base64.urlsafe_b64decode(line[len(KEY_PREFIX):].encode()))
+    except (ValueError, TypeError) as e:
+        raise ValueError("that backup key is damaged; copy it again") from e
+    ok = (isinstance(blob, dict) and REST_URL_RE.fullmatch(str(blob.get("url") or ""))
+          and NAME_RE.fullmatch(str(blob.get("user") or ""))
+          and re.fullmatch(r"[A-Za-z0-9_-]{16,200}", str(blob.get("password") or ""))
+          # a reused repository keeps its own password, which a hand-made setup may have chosen freely
+          and isinstance(blob.get("repo_password"), str) and 0 < len(blob["repo_password"]) <= 1000
+          and blob["repo_password"].isprintable())
+    if not ok:
+        raise ValueError("that backup key is damaged; copy it again")
+    return blob
+
+
+def use_remote(line, machine="", run=subprocess.run):
+    """Back up to the machine whose key line this is: checks that it answers and the repository opens, then stores
+    the credentials (root only) and points BACKUP_DIR at it. Nothing changes when the check fails."""
+    blob = parse_key(line)
+    m = REST_URL_RE.fullmatch(blob["url"])
+    known = sb.boxes(sb.load_config(sb.CONF_PATH))
+    if machine and machine in known and known[machine] != m.group(1):
+        raise ValueError(f"that key is for {m.group(1)}, but {machine} is {known[machine]}")
+    restic = ensure_restic(run)
+    env = dict(os.environ, RESTIC_REPOSITORY=with_auth(blob["url"], blob["user"], blob["password"]),
+               RESTIC_PASSWORD=blob["repo_password"], RESTIC_CACHE_DIR=CACHE)
+    env.pop("RESTIC_PASSWORD_FILE", None)
+    r = run([restic, "cat", "config", "--no-lock"], env=env, capture_output=True, text=True, timeout=120)
+    if r.returncode:
+        raise ValueError(f"{machine or m.group(1)} didn't let this machine in: {scrub(r.stderr, env).strip()[-200:]}")
+    old = config()["repo"]
+    write_secret_json(REMOTE_FILE, {"url": blob["url"], "user": blob["user"], "password": blob["password"],
+                                    "repo_password": blob["repo_password"], "machine": machine})
+    sb.set_config({"BACKUP_DIR": blob["url"]})
+    st = load()
+    st.update(error="", repo=blob["url"])
+    save(st)
+    run(["systemctl", "enable", "--now", "sharedbox-backup.timer"], capture_output=True)
+    sb.log_event("backup_target_set", None, to=machine or m.group(1))
+    note = f" The backups made so far stay in {old}." if old and old != blob["url"] else ""
+    return {"ok": True, "message": f"This machine now backs up to {machine or m.group(1)} every hour; the first "
+                                   f"backup only sends what isn't there yet.{note}"}
+
+
+def admin(req, by=None, run=subprocess.run):
+    """One `box backup` request from an owner (sharedbox-admin checks who sent it)."""
+    op = str(req.get("op") or "")
+    name = str(req.get("name") or "")[:40]
+    try:
+        if op == "status":
+            return {"ok": True, **status_data(run, live=True)}
+        if op == "serve":
+            upd = {}
+            if req.get("dir"):
+                d = str(req["dir"]).strip().rstrip("/")
+                check_serve_dir(d)
+                upd["BACKUP_SERVE_DIR"] = d
+            if req.get("port"):
+                port = int(req["port"])
+                if not 1024 <= port <= 65535:
+                    raise ValueError("the port must be between 1024 and 65535")
+                upd["BACKUP_SERVE_PORT"] = str(port)
+            if not upd.get("BACKUP_SERVE_DIR") and not serve_dir():
+                raise ValueError("say where the backups go: box backup serve --dir FOLDER (a folder on the second "
+                                 "drive)")
+            if upd:
+                sb.set_config(upd)
+            sb.log_event("backup_serve_on", by, dir=serve_dir())
+            return serve_apply(run)
+        if op == "serve-off":
+            sb.set_config({"BACKUP_SERVE_DIR": ""})
+            sb.log_event("backup_serve_off", by)
+            return serve_off(run)
+        if op == "allow":
+            return serve_allow(name, bool(req.get("reuse")), run)
+        if op == "deny":
+            return serve_deny(name, run)
+        if op == "key":
+            return {"ok": True, "key": serve_key(name)}
+        if op == "to":
+            return use_remote(str(req.get("key") or "")[:2000], name, run)
+    except (ValueError, OSError, subprocess.SubprocessError) as e:
+        return {"ok": False, "error": str(e)}
+    return {"ok": False, "error": "unknown backup request"}
+
+
+def cmd_to(a, run=subprocess.run):
+    res = use_remote(sys.stdin.readline(), a.machine or "", run)
+    print(res["message"])
+    return 0
+
+
+def cmd_serve(a, run=subprocess.run):
+    try:
+        if a.action == "apply":
+            res = serve_apply(run)
+        elif a.action == "off":
+            res = serve_off(run)
+        elif a.action == "prune":
+            return serve_prune(run)
+        elif a.action == "status":
+            print(json.dumps(serve_status(run)))
+            return 0
+        elif a.action == "allow":
+            res = serve_allow(a.name, a.reuse, run)
+        elif a.action == "deny":
+            res = serve_deny(a.name, run)
+        else:
+            print(serve_key(a.name))
+            return 0
+    except ValueError as e:
+        print(f"sharedbox-backup: {e}", file=sys.stderr)
+        return 1
+    print(res["message"])
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(prog="sharedbox-backup")
     s = ap.add_subparsers(dest="cmd", required=True)
@@ -238,10 +844,21 @@ def main():
     x = s.add_parser("status")
     x.add_argument("--json", action="store_true")
     s.add_parser("adopt")
+    x = s.add_parser("to")
+    x.add_argument("--machine", default="")
+    x = s.add_parser("serve")
+    x.add_argument("action", choices=["apply", "off", "status", "prune", "allow", "deny", "key"])
+    x.add_argument("name", nargs="?", default="")
+    x.add_argument("--reuse", action="store_true")
     a = ap.parse_args()
     if a.cmd != "status" and os.geteuid() != 0:
         sys.exit("sharedbox-backup: run as root")
-    sys.exit({"run": cmd_run, "status": cmd_status, "adopt": cmd_adopt}[a.cmd](a))
+    if a.cmd == "to":
+        try:
+            sys.exit(cmd_to(a))
+        except ValueError as e:
+            sys.exit(f"sharedbox-backup: {e}")
+    sys.exit({"run": cmd_run, "status": cmd_status, "adopt": cmd_adopt, "serve": cmd_serve}[a.cmd](a))
 
 
 if __name__ == "__main__":

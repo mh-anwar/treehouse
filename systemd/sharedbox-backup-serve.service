@@ -1,0 +1,56 @@
+[Unit]
+Description=sharedbox: keeps other machines' backups (restic rest-server on the Tailscale address; BACKUP_SERVE_DIR)
+Documentation=https://github.com/restic/rest-server
+After=network-online.target tailscaled.service
+Wants=network-online.target
+# `box backup serve` writes the address and folder (/etc/sharedbox/backup-serve/env) and the folders it may write
+# (sharedbox-backup-serve.service.d/paths.conf); it starts only once they exist
+ConditionPathExists=/etc/sharedbox/backup-serve/env
+StartLimitIntervalSec=0
+
+[Service]
+EnvironmentFile=/etc/sharedbox/backup-serve/env
+# --append-only: machines can add snapshots but never delete or rewrite them (only their own stale locks), so a
+#   machine that is broken into can't wipe its backups; old snapshots are forgotten here (sharedbox-backup-prune).
+# --private-repos: each machine signs in as its own name and reaches only <dir>/<its name>.
+ExecStart=/usr/local/bin/rest-server --path ${BACKUP_SERVE_DIR} --listen ${BACKUP_SERVE_LISTEN} --append-only --private-repos --htpasswd-file /etc/sharedbox/backup-serve/htpasswd
+# new or removed machines: rest-server rereads its sign-ins
+ExecReload=/bin/kill -HUP $MAINPID
+# Tailscale's address may come up after this does: keep trying
+Restart=always
+RestartSec=15
+# Root, with every capability dropped: it reads and writes files restic made as root (this machine's own backup
+# shares a repository with a machine copied from it, --reuse), without root's power to bypass permissions.
+User=root
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+UMask=0077
+# never ahead of people's work (the same as this machine's own backup)
+Nice=19
+IOSchedulingClass=idle
+CPUWeight=10
+IOWeight=10
+MemoryHigh=1G
+MemoryMax=2G
+
+[Install]
+WantedBy=multi-user.target

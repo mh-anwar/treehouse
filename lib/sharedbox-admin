@@ -1851,7 +1851,7 @@ REQUEST_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,120}")
 FRIENDS_ACTIONS = ("friends-list", "friends-remove", "friends-suspend", "friends-resume", "friends-email",
                    "friends-access", "friends-requests", "friends-request", "friends-issues",
                    "friends-update", "tune-service", "hackathon", "reboot-hold", "friends-boxes", "telegram-setup",
-                   "friends-invites", "friends-invite-cancel", "friends-relink", "power")
+                   "friends-invites", "friends-invite-cancel", "friends-relink", "power", "backup")
 
 
 def friend_record(cfg, name):
@@ -2137,6 +2137,8 @@ def friends_action(cfg, by, req):
             return t3_relink(cfg, name, str(req.get("box") or "")[:64], by)
         if act == "power":  # `box power|wake|shutdown`
             return power_action(cfg, by, req)
+        if act == "backup":  # `box backup`: backups to another machine, or keeping other machines' backups here
+            return backup_action(req, by)
         if act == "tune-service":
             return tune_service(str(req.get("op") or ""), str(req.get("unit") or "")[:80], by=by)
         if act == "telegram-setup":  # `box telegram setup|off`: the Settings tab's Telegram bot
@@ -2230,6 +2232,17 @@ def reboot_hold_set(cfg, req, by):
 
 
 TUNE_STATE = os.path.join(sb.STATE_DIR, "tune.json")
+
+
+def backup_action(req, by):
+    """`box backup ...` from an admin: lib/sharedbox-backup does the work (its answer may carry a backup key, a
+    secret: the reply file is readable by the admin who asked only)."""
+    import importlib.machinery
+    import importlib.util
+    loader = importlib.machinery.SourceFileLoader("sbbackup", os.path.join(sb.LIB_DIR, "sharedbox-backup"))
+    bk = importlib.util.module_from_spec(importlib.util.spec_from_loader("sbbackup", loader))
+    loader.exec_module(bk)
+    return bk.admin(req, by)
 
 
 def tune_service(op, unit, by):

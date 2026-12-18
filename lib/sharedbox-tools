@@ -9,6 +9,8 @@
   sharedbox-tools add pkg|npm NAME...    install extra packages and remember them (e.g. for `box request`s)
   sharedbox-tools remove pkg|npm NAME... uninstall packages (also remove them from TOOLS_* in sharedbox.conf)
                                          `pkg` = the system package manager (apt or pacman); `apt` still works
+  sharedbox-tools rest-server [--dry-run] install or update restic's rest-server (machines that keep other
+                                         machines' backups: `box backup serve`)
   sharedbox-tools status                 installed versions (also written to /var/lib/sharedbox/tools.json)
   sharedbox-tools vulns                  known security holes in the agents and global tools now (also nightly,
                                          after `update`; /var/lib/sharedbox/vulns.json, `box vulns`)
@@ -869,10 +871,10 @@ def node_latest(major):
     return m.group(3), base + m.group(2), m.group(1)
 
 
-def link_bins(root, bins, dry):
-    """/usr/local/bin/<bin> -> root/current/bin/<bin>; never replaces a file someone else put there."""
+def link_bins(root, bins, dry, bindir="bin"):
+    """/usr/local/bin/<bin> -> root/current/<bindir>/<bin>; never replaces a file someone else put there."""
     for b in bins:
-        dst, want = f"/usr/local/bin/{b}", f"{root}/current/bin/{b}"
+        dst, want = f"/usr/local/bin/{b}", f"{root}/current/{bindir + '/' if bindir else ''}{b}"
         if os.path.islink(dst) and os.readlink(dst) == want:
             continue
         if os.path.lexists(dst) and not (os.path.islink(dst) and os.readlink(dst).startswith(root)):
@@ -888,11 +890,11 @@ def link_bins(root, bins, dry):
         os.replace(tmp, dst)
 
 
-def release_install(label, root, ver, url, sha, top, max_bytes, check, bins, dry):
+def release_install(label, root, ver, url, sha, top, max_bytes, check, bins, dry, bindir="bin"):
     """An official release tarball (sha256 checked) unpacked into root/v<ver>; `root/current` switched to it
-    atomically and /usr/local/bin/<bins> linked to `current`. `top` is the archive's only top folder; `check`
-    (path inside it, args, predicate on stdout) must pass before it's used. The version before is kept (running
-    processes may still load files from it), older ones go."""
+    atomically and /usr/local/bin/<bins> linked to `current`/<bindir> ("" when the binaries sit at the top).
+    `top` is the archive's only top folder; `check` (path inside it, args, predicate on stdout) must pass before
+    it's used. The version before is kept (running processes may still load files from it), older ones go."""
     final = f"{root}/v{ver}"
     if not os.path.exists(os.path.join(final, ".sharedbox-complete")):
         if dry:
@@ -932,7 +934,7 @@ def release_install(label, root, ver, url, sha, top, max_bytes, check, bins, dry
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
     if dry:
-        link_bins(root, bins, dry)
+        link_bins(root, bins, dry, bindir)
         return True
     cur = os.path.join(root, "current")
     if not (os.path.islink(cur) and os.readlink(cur) == final):
@@ -941,7 +943,7 @@ def release_install(label, root, ver, url, sha, top, max_bytes, check, bins, dry
             os.unlink(tmp)
         os.symlink(final, tmp)
         os.replace(tmp, cur)
-    link_bins(root, bins, dry)
+    link_bins(root, bins, dry, bindir)
     olds = sorted((d for d in os.listdir(root) if re.fullmatch(r"v\d+\.\d+\.\d+", d) and
                    os.path.join(root, d) != final), key=lambda d: vkey(d[1:]))
     for d in olds[:-1]:
@@ -1157,6 +1159,62 @@ def gh_install(cfg, dry):
     for d in olds[:-1]:
         shutil.rmtree(os.path.join(GH_ROOT, d), ignore_errors=True)
     return f"gh {ver} (official build; /usr/local/bin/gh)"
+
+
+# ---------- rest-server: restic's own server, for machines that keep other machines' backups ----------
+# Only on a machine that serves backups (BACKUP_SERVE_DIR; `box backup serve`, lib/sharedbox-backup). No distro
+# packages it on Debian/Ubuntu, so it's the official GitHub release (sha256 from the release's SHA256SUMS), kept
+# like Node and Go: /opt/sharedbox/rest-server/v<ver>, /usr/local/bin/rest-server following `current`. The running
+# server keeps the old binary until its next restart (the nightly restarts pick the new one up).
+
+REST_SERVER_ROOT = "/opt/sharedbox/rest-server"
+REST_SERVER_MAX = 50 << 20
+REST_SERVER_ARCH = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}
+
+
+def rest_server_wanted(cfg):
+    return bool(str(cfg.get("BACKUP_SERVE_DIR") or "").strip())
+
+
+def rest_server_pick(release, sums, arch):
+    """(version, url, sha256) of the linux tarball for arch from a GitHub release and its SHA256SUMS text."""
+    tag = str(release.get("tag_name") or "").lstrip("v")
+    if not re.fullmatch(r"\d+\.\d+\.\d+", tag):
+        raise RuntimeError(f"unexpected rest-server release tag: {tag!r}")
+    name = f"rest-server_{tag}_linux_{arch}.tar.gz"
+    url = next((a.get("browser_download_url") for a in (release.get("assets") or []) if a.get("name") == name), "")
+    if not str(url).startswith("https://"):
+        raise RuntimeError(f"rest-server {tag}: no {name} in the release")
+    m = re.search(rf"^([0-9a-f]{{64}})\s+\*?{re.escape(name)}$", sums, re.M)
+    if not m:
+        raise RuntimeError(f"rest-server {tag}: no sha256 for {name}")
+    return tag, url, m.group(1)
+
+
+def rest_server_install(cfg, dry):
+    arch = REST_SERVER_ARCH.get(platform.machine().lower())
+    if not arch:
+        raise RuntimeError(f"no rest-server build for this CPU ({platform.machine()})")
+    with http_get("https://api.github.com/repos/restic/rest-server/releases/latest", timeout=60) as r:
+        rel = json.loads(r.read(1 << 20) or b"{}")
+    sums_url = next((a.get("browser_download_url") for a in (rel.get("assets") or [])
+                     if a.get("name") == "SHA256SUMS"), "")
+    if not str(sums_url).startswith("https://"):
+        raise RuntimeError("rest-server: the release has no SHA256SUMS")
+    with http_get(sums_url, timeout=60) as r:
+        sums = r.read(1 << 18).decode("utf-8", "replace")
+    ver, url, sha = rest_server_pick(rel, sums, arch)
+    top = f"rest-server_{ver}_linux_{arch}"
+    if not release_install("rest-server", REST_SERVER_ROOT, ver, url, sha, top, REST_SERVER_MAX,
+                           ("rest-server", ["--version"], lambda out: f"rest-server {ver} " in out + " "),
+                           ("rest-server",), dry, bindir=""):
+        return f"rest-server {ver} (dry run)"
+    return f"rest-server {ver}" if dry else f"rest-server {ver} (official build; /usr/local/bin/rest-server)"
+
+
+def cmd_rest_server(cfg, a):
+    """`sharedbox-tools rest-server`: install (or update) it now; `box backup serve` asks for this."""
+    print("    " + rest_server_install(cfg, a.dry_run))
 
 
 # ---------- each account's own toolchains (TOOLS_ACCOUNT_UPDATES) ----------
@@ -1491,6 +1549,12 @@ def cmd_install(cfg, a):
             errors.append(f"modern tools: {e}")
     if cfg.get("TOOLS_ANDROID", "0") == "1":
         android_install(cfg, dry)
+    if rest_server_wanted(cfg):
+        log("rest-server (this machine keeps other machines' backups)")
+        try:
+            print("    " + rest_server_install(cfg, dry))
+        except Exception as e:  # noqa: BLE001 - no network: the installed one keeps serving
+            errors.append(f"rest-server: {e}")
     if not dry:
         for k, v in sorted(write_status().items()):
             print(f"    {v['label']:<14} {v['version']}")
@@ -1546,6 +1610,8 @@ def cmd_update(cfg, a):
         steps.append(("uv", lambda: uv_install(False)))
     if str(cfg.get("TOOLS_GH", "1")).strip().lower() not in ("0", "no", "off", ""):
         steps.append(("GitHub CLI (gh)", lambda: print("    " + gh_install(cfg, False))))
+    if rest_server_wanted(cfg):
+        steps.append(("rest-server (backups of other machines)", lambda: print("    " + rest_server_install(cfg, False))))
     if account_kinds(cfg):
         steps.append(("each account's own toolchains (" + " ".join(account_kinds(cfg)) + ")",
                       lambda: account_updates(cfg, False)))
@@ -1684,6 +1750,8 @@ def main():
     x.add_argument("names", nargs="+"); x.set_defaults(fn=cmd_remove)
     s.add_parser("status").set_defaults(fn=cmd_status)
     s.add_parser("vulns").set_defaults(fn=cmd_vulns)
+    x = s.add_parser("rest-server"); x.add_argument("--dry-run", action="store_true")
+    x.set_defaults(fn=cmd_rest_server)
     a = p.parse_args()
     a.fn(cfg, a)
 

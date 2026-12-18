@@ -2339,8 +2339,15 @@ def check_backup(now=None):
     age = now - st.get("last_ok", 0)
     ok = age < 3 * 3600 and not st.get("error")
     last = time.strftime("%Y-%m-%d %H:%M", time.localtime(st["last_ok"])) if st.get("last_ok") else "never"
+    if repo.startswith("/"):
+        where, why = repo, "an hourly copy of homes and settings on the second drive"
+    else:   # rest: (another treehouse machine, `box backup to`) or sftp:
+        ip = re.search(r"//([0-9.]+):", repo)
+        names = {v: k for k, v in sb.boxes(sb.load_config(sb.CONF_PATH)).items()}
+        where = names.get(ip.group(1), repo) if ip else repo
+        why = "an hourly copy of homes and settings on another machine"
     return [finding("backups", ok, f"last {last}" + (f"; failing: {st['error']}" if st.get("error") else ""),
-                    f"hourly to {repo}", "an hourly copy of homes and settings on the second drive", "treehouse")]
+                    f"hourly to {where}", why, "treehouse")]
 
 
 CHECKS += [check_backup]
