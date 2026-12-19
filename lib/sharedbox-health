@@ -440,6 +440,22 @@ RESTART_WHY = {"watchdog": "it had frozen and the hardware watchdog reset it",
 REMIND_WEEKLY = ("`box serve` service", "the box restarted by itself")   # alerts that stay true for days
 
 
+BACKUP_STALE_S = 3 * 3600
+
+
+def backup_problems(cfg, now=None):
+    """Hourly backups that keep failing (a drive not mounted or full, a lost password file, the keeping machine off).
+    Stable text: the hourly alert sends a message once, then reminds weekly while it stays."""
+    if not str(cfg.get("BACKUP_DIR") or "").strip():
+        return []
+    st = sb.read_json(os.path.join(sb.STATE_DIR, "backup.json"), {}) or {}
+    now = now or time.time()
+    last_ok, last_try = float(st.get("last_ok") or 0), float(st.get("last_try") or 0)
+    if st.get("error") and last_try and now - (last_ok or last_try - BACKUP_STALE_S) > BACKUP_STALE_S:
+        return [("red", "backups have stopped: none has worked for over 3 hours (box tune or box backup says why)")]
+    return []
+
+
 def problems(cfg, g, findings):
     """(level, message) list; level 'red' or 'yellow'."""
     p = []
@@ -463,6 +479,7 @@ def problems(cfg, g, findings):
         p.append(("red", f"{x['user']}'s `box serve` service {x['name']} is down and won't restart: {x['why']}"
                          + (" (fix: `box serve rm` it, then `box serve add` it again from a lasting folder)"
                             if x.get("folder_gone") else " (`box serve logs " + x["name"] + "` says why)")))
+    p += backup_problems(cfg)
     up = sb.read_json(os.path.join(sb.STATE_DIR, "update.json"), {}) or {}
     if up.get("state") in ("failed", "rolled_back") and time.time() - float(up.get("finished") or 0) < 2 * 86400:
         p.append(("red", ("treehouse's update to " + str(up.get("failed_commit") or "?") + " failed its checks; the "

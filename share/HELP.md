@@ -600,20 +600,24 @@ the owner's machines:
   there warns when one stops arriving, when pruning fails, or when KEEPER's Tailscale address changed (then:
   `box backup serve` there and `box backup to KEEPER` again on each machine).
 - Snapshots dated wrongly or without the hourly tag are never removed by themselves. Once a person has looked:
-  `box backup forget MACHINE ID...` on KEEPER (IDs as `box backup` shows them). If KEEPER's notes of when backups
+  `box backup forget MACHINE ID...` on KEEPER (IDs as `box backup` shows them; it answers in seconds, and the
+  space comes back from a prune that starts at once and can take hours). If KEEPER's notes of when backups
   arrived are lost or damaged, `box tune` says so; after looking, `box backup serve reset-records` starts them
   again (a damaged file is set aside, not deleted).
 - Restoring from KEEPER (on KEEPER, as root; reading only, nothing in the backups changes), with MACHINE, FOLDER
   (`box backup serve`'s folder) and a target folder on a drive with room:
   `sudo sh -c 'jq -r .repo_password /etc/sharedbox/backup-serve/MACHINE.json | restic -r FOLDER/MACHINE --no-lock
-  --no-cache --password-command /usr/bin/cat restore latest --target /srv/restore-MACHINE --include /home/NAME/x'`
-  (`snapshots` instead of `restore ...` lists them; leave out `--include` for everything; files land under the
-  target with their full path). Copy what's needed to MACHINE with `rsync -a` over SSH.
+  --no-cache --password-command /usr/bin/cat restore latest --target /mnt/backup/restore-MACHINE --include
+  /home/NAME/x'` (a target on the second drive: KEEPER's own backup would otherwise copy it; `snapshots` instead of
+  `restore ...` lists them; leave out `--include` for everything; files land under the target with their full
+  path). Copy what's needed to MACHINE with `rsync -a` over SSH, then delete the target.
 - Rebuilding a dead MACHINE: install treehouse on the new one under the same name, restore everything on KEEPER
   as above, copy `/home` (and anything else wanted from `/etc`) across with `rsync -a`, then `box backup to KEEPER`
   on it: it carries on in the same repository.
 - The repository password for a folder is in a root-only file on that machine; for another machine, both ends keep
-  it in root-only files. Without it a backup can't be read.
+  it in root-only files. Without it a backup can't be read. KEEPER's copies of the machines' passwords only go into
+  KEEPER's own backup when that is on a local drive, never to another machine (whose root could then open every
+  repository KEEPER keeps).
 
 @@ projects
 Projects on all the user's machines: the same git repo in the same folder (`~/<name>`) on every machine they have, so the

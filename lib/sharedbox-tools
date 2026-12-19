@@ -1191,12 +1191,37 @@ def rest_server_pick(release, sums, arch):
     return tag, url, m.group(1)
 
 
+# rest-server is the security boundary of every machine kept here (--append-only, --private-repos, --max-size): it
+# follows one release line, so a new minor version (which may change what those flags mean) only arrives when
+# treehouse moves this line after a look. Like the modern tools, a release is only taken once it is MODERN_AGE_DAYS
+# old.
+REST_SERVER_LINE = "0.15"
+
+
+def rest_server_choose(releases, now=None, line=REST_SERVER_LINE):
+    """The newest published release on `line` that is old enough, from GitHub's release list; None if there's none."""
+    cutoff = modern_cutoff(now)
+    best = None
+    for rel in releases if isinstance(releases, list) else []:
+        if not isinstance(rel, dict) or rel.get("draft") or rel.get("prerelease"):
+            continue
+        tag = str(rel.get("tag_name") or "").lstrip("v")
+        m = re.fullmatch(re.escape(line) + r"\.(\d+)", tag)
+        if not m or not str(rel.get("published_at") or "9") <= cutoff:
+            continue
+        if best is None or int(m.group(1)) > best[0]:
+            best = (int(m.group(1)), rel)
+    return best[1] if best else None
+
+
 def rest_server_install(cfg, dry):
     arch = REST_SERVER_ARCH.get(platform.machine().lower())
     if not arch:
         raise RuntimeError(f"no rest-server build for this CPU ({platform.machine()})")
-    with http_get("https://api.github.com/repos/restic/rest-server/releases/latest", timeout=60) as r:
-        rel = json.loads(r.read(1 << 20) or b"{}")
+    with http_get("https://api.github.com/repos/restic/rest-server/releases?per_page=50", timeout=60) as r:
+        rel = rest_server_choose(json.loads(r.read(4 << 20) or b"[]"))
+    if not rel:
+        raise RuntimeError(f"rest-server: no release {REST_SERVER_LINE}.x that is {MODERN_AGE_DAYS}+ days old")
     sums_url = next((a.get("browser_download_url") for a in (rel.get("assets") or [])
                      if a.get("name") == "SHA256SUMS"), "")
     if not str(sums_url).startswith("https://"):
