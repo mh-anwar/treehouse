@@ -178,8 +178,7 @@ def account_lock(wait=None):
     try:
         depth = getattr(_account_held, "depth", 0)
         if depth == 0:
-            os.makedirs(os.path.dirname(ACCOUNT_LOCK), exist_ok=True)
-            f = open(ACCOUNT_LOCK, "a")
+            f = os.fdopen(sb.open_lock(ACCOUNT_LOCK), "r+")
             while True:
                 try:
                     fcntl.flock(f, fcntl.LOCK_EX | (fcntl.LOCK_NB if deadline else 0))
@@ -2511,7 +2510,7 @@ class _Locked:
 
     def __enter__(self):
         import fcntl
-        self.f = open(self.path, "a")
+        self.f = os.fdopen(sb.open_lock(self.path), "r+")
         try:
             fcntl.flock(self.f, fcntl.LOCK_EX | (0 if self.block else fcntl.LOCK_NB))
         except BlockingIOError:
@@ -3761,8 +3760,7 @@ def fed_lock(wait=60):
     """One of fed-sync's roster write and account copying, a hand-over, and recovering from a half-done one, at a
     time (their role must not change under each other). Yields False when another held it for `wait` seconds. A
     process that dies releases it (flock), which is how recovery knows a job holding it is gone."""
-    os.makedirs(os.path.dirname(FED_LOCK), exist_ok=True)
-    with open(FED_LOCK, "a") as f:
+    with os.fdopen(sb.open_lock(FED_LOCK), "r+") as f:
         deadline = time.time() + wait
         while True:
             try:
@@ -4715,8 +4713,7 @@ def power_lock(path):
     """Read-modify-write of power.json or the nonce file: one thread here and one process (fed-sync, the admin
     daemon) at a time, with flock on a lock file next to it."""
     lk = _power_threads.setdefault(path, threading.Lock())
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with lk, open(path + ".lock", "a") as f:
+    with lk, os.fdopen(sb.open_lock(path + ".lock"), "r+") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
         try:
             yield

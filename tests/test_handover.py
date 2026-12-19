@@ -1019,7 +1019,7 @@ class CrashSafety(TwoMachines):
     # every run's own bookkeeping, which changes whatever the outcome
     BOOKKEEPING = re.compile(r"[a-z]+/(fed/(state|roster|handover-state|handover-run|handover-history|"
                              r"handover-abandoned|power|nonces)\.json(\.lock)?|fed/handover-backup-[^/]+(/.*)?|"
-                             r"fed/\.lock|\.accounts\.lock|\.shared\.lock)$")
+                             r"fed/\.lock|\.accounts\.lock|\.shared\.lock|etc/\.sharedbox\.conf\.lock)$")
     # what the hand-over itself changes (compared in detail by converged)
     HANDOVER = re.compile(r"[a-z]+/(users\.json|shared\.json|gecos\.json|etc/sharedbox\.conf|"
                           r"(gate/invites|skills|systemd)/.+)$")

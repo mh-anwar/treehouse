@@ -172,6 +172,22 @@ def uv_tool_env():
                 UV_PYTHON_DOWNLOADS="never", UV_CACHE_DIR="/root/.cache/uv")
 
 
+def tighten_uv_lock():
+    """uv creates UV_TOOL_DIR/.lock world-writable (0666): the weekly security check rightly flags it, and any account
+    could hold it to stall tool updates. Only root runs uv here, so 0600."""
+    p = os.path.join(UV_TOOLS_DIR, ".lock")
+    try:
+        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return
+    try:
+        os.fchmod(fd, 0o600)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
 def modern_cutoff(now=None):
     """Newest release time modern tools may come from (npm --before, uv --exclude-newer), UTC."""
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime((now or time.time()) - MODERN_AGE_DAYS * 86400))
@@ -203,6 +219,8 @@ def modern_install(cfg, dry, update=False):
                 + (["--upgrade"] if update else []) + [t]
             if run(cmd, dry, env=uv_tool_env(), check=False) != 0:
                 failed.append(t)
+        if not dry:
+            tighten_uv_lock()
         unshadow(dry)
     failed += smoke(bins, dry)
     if failed:
@@ -745,7 +763,7 @@ def agents_lock():
     """One agent sync at a time (the nightly timer vs. an owner's `install`)."""
     import fcntl
     os.makedirs(sb.AGENTS_DIR, mode=0o755, exist_ok=True)
-    f = open(os.path.join(sb.AGENTS_DIR, ".lock"), "w")
+    f = os.fdopen(sb.open_lock(os.path.join(sb.AGENTS_DIR, ".lock")), "r+")
     try:
         fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
