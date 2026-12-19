@@ -14,6 +14,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -892,11 +893,20 @@ class Serve(Base):
                        self.run)
         self.assertTrue(res["ok"], res)
         restic = [(c, i) for c, i in zip(self.run.calls, self.run.inputs) if c[0] != "systemctl"]
-        self.assertEqual([c[1] for c, _i in restic], ["forget", "prune"])
-        self.assertEqual(restic[0][0][2:], ["--retry-lock", "30m", "f0000000", "f" + "0" * 62 + "1"])
+        # only the forget here (seconds): the prune (hours) runs in its own service, so the one-at-a-time admin
+        # request path isn't held up
+        self.assertEqual([c[1] for c, _i in restic], ["forget"])
+        self.assertEqual(restic[0][0][2:], ["--retry-lock", "2m", "f0000000", "f" + "0" * 62 + "1"])
+        self.assertIn(["systemctl", "start", "--no-block", bk.PRUNE_SERVICE], self.run.calls)
+        self.assertIn("runs now", res["message"])
         pw = json.loads(rd(os.path.join(bk.SERVE_ETC, "oakbox.json")))["repo_password"]
         self.assertEqual({i for _c, i in restic}, {pw})              # password on stdin, as the server's account
         self.assertEqual(self.events.count("backup_serve_forget"), 1)
+        self.assertTrue(json.loads(rd(bk.SERVE_STATE))["machines"]["oakbox"]["prune_wanted"])
+        self.run.calls.clear()                  # that prune: nothing is planned, but the forget wants one
+        bk.serve_prune(self.run, now=time.time() + 1)
+        self.assertIn("prune", [c[1] for c in self.run.calls if c[0] != "systemctl"])
+        self.assertNotIn("prune_wanted", json.loads(rd(bk.SERVE_STATE))["machines"]["oakbox"])
         for bad in ([], ["zz"], ["f0"], ["; rm -rf /"]):
             self.assertFalse(bk.admin({"op": "forget", "name": "oakbox", "ids": bad}, "ada", self.run)["ok"], bad)
         self.assertFalse(bk.admin({"op": "forget", "name": "elmbox", "ids": ["f0000000"]}, "ada", self.run)["ok"])
@@ -1368,6 +1378,107 @@ class TuneCheck(unittest.TestCase):
         self.assertIn("birchbox", r["want"] if "want" in r else json.dumps(r))
         self.assertIn("another machine", json.dumps(r))
 
+
+
+class RepoWalk(unittest.TestCase):
+    """Root walks repositories inside a folder the server's account owns: it must never follow a link out."""
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.outside = os.path.join(self.d, "etc")
+        os.makedirs(self.outside)
+        open(os.path.join(self.outside, "shadow"), "w").close()
+        self.repo = os.path.join(self.d, "machines", "oakbox")
+        os.makedirs(os.path.join(self.repo, "data"))
+        open(os.path.join(self.repo, "data", "ab"), "w").close()
+
+    def seen(self, path):
+        out = []
+        bk.walk_repo(path, lambda info, _chown: out.append(info.st_ino) and False)
+        return out
+
+    def test_a_repository_swapped_for_a_link_is_refused(self):
+        shutil.rmtree(self.repo)
+        os.symlink(self.outside, self.repo)
+        with self.assertRaisesRegex(ValueError, "isn't a plain folder"):
+            bk.needs_owning(self.repo, os.getuid(), os.getgid())
+        self.assertIn("isn't a plain folder", self._give_back())   # the prune reports it rather than walking
+
+    def _give_back(self):
+        saved = bk.serve_ids
+        bk.serve_ids = lambda run=None: (os.getuid(), os.getgid())
+        try:
+            return bk.give_back({"repo": self.repo})
+        finally:
+            bk.serve_ids = saved
+
+    def test_links_inside_are_never_followed(self):
+        os.symlink(self.outside, os.path.join(self.repo, "data", "evil"))
+        os.symlink(os.path.join(self.outside, "shadow"), os.path.join(self.repo, "keys"))
+        shadow = os.stat(os.path.join(self.outside, "shadow")).st_ino
+        inos = self.seen(self.repo)
+        self.assertNotIn(shadow, inos)
+        self.assertNotIn(os.stat(self.outside).st_ino, inos)
+        self.assertEqual(len(inos), 5)   # the folder, data, data/ab and the two links themselves
+
+    def test_a_missing_repository_is_nothing_to_do(self):
+        self.assertFalse(bk.needs_owning(os.path.join(self.d, "nope"), 0, 0))
+
+
+class KeeperSecretsStayLocal(unittest.TestCase):
+    def test_kept_machines_sign_ins_only_go_into_a_local_backup(self):
+        self.assertNotIn(bk.SERVE_ETC, bk.excludes("/mnt/backup/repo"))
+        self.assertIn(bk.SERVE_ETC, bk.excludes("rest:http://100.64.0.2:8484/birchbox/"))
+        self.assertIn(bk.SERVE_ETC, bk.excludes("sftp:alice@example.net:/b"))
+        for name in ("build", "dist", "target"):          # those names are often source
+            self.assertNotIn(name, bk.EXCLUDES)
+
+
+class RestServerLine(unittest.TestCase):
+    def test_follows_one_line_and_waits_three_days(self):
+        tools = load("sbtools_backup_line", os.path.join(LIB, "sharedbox-tools"))
+        now = time.mktime(time.strptime("2026-06-10", "%Y-%m-%d"))
+        rels = [{"tag_name": "v1.0.0", "published_at": "2026-01-01T00:00:00Z"},
+                {"tag_name": "v0.15.3", "published_at": "2026-06-09T00:00:00Z"},           # too new
+                {"tag_name": "v0.15.2", "published_at": "2026-05-01T00:00:00Z", "prerelease": True},
+                {"tag_name": "v0.15.1", "published_at": "2026-04-01T00:00:00Z"},
+                {"tag_name": "v0.15.0", "published_at": "2026-03-01T00:00:00Z"},
+                {"tag_name": "v0.14.9", "published_at": "2026-05-01T00:00:00Z"}]
+        self.assertEqual(tools.rest_server_choose(rels, now, line="0.15")["tag_name"], "v0.15.1")
+        self.assertIsNone(tools.rest_server_choose(rels, now, line="0.16"))
+        self.assertIsNone(tools.rest_server_choose({"message": "rate limited"}, now))
+
+
+class ForgetRequestSize(unittest.TestCase):
+    def test_a_forget_with_1000_ids_fits_the_admin_request_limit(self):
+        admin = load("sbadmin_backup_size", os.path.join(LIB, "sharedbox-admin"))
+        raw = json.dumps({"action": "backup", "op": "forget", "name": "oakbox", "ids": ["a" * 64] * 1000})
+        self.assertLessEqual(len(raw), admin.BACKUP_REQ_MAX)
+        self.assertLess(admin.BACKUP_REQ_MAX, 4 * sb.SKILL_MAX_BYTES)   # still inside what the drop reader reads
+
+
+class BackupAlert(unittest.TestCase):
+    def test_failing_backups_raise_a_red_alert_with_a_stable_text(self):
+        health = load("sbhealth_backup", os.path.join(LIB, "sharedbox-health"))
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        saved = sb.STATE_DIR
+        sb.STATE_DIR = d
+        self.addCleanup(setattr, sb, "STATE_DIR", saved)
+        now = 1_000_000
+
+        def state(**kw):
+            with open(os.path.join(d, "backup.json"), "w") as f:
+                json.dump(kw, f)
+            return health.backup_problems({"BACKUP_DIR": "/mnt/b"}, now)
+        self.assertEqual(state(last_ok=now - 600, last_try=now - 600, error=""), [])
+        self.assertEqual(state(last_ok=now - 2 * 3600, last_try=now - 60, error="the drive isn't mounted"), [])
+        a = state(last_ok=now - 4 * 3600, last_try=now - 60, error="the drive isn't mounted")
+        b = state(last_ok=now - 9 * 3600, last_try=now - 60, error="restic failed (1)")
+        self.assertEqual(a, b)
+        self.assertEqual(a[0][0], "red")
+        self.assertEqual(state(last_try=now - 60, error="restic init failed")[0][0], "red")   # never worked
+        self.assertEqual(health.backup_problems({"BACKUP_DIR": ""}, now), [])
 
 if __name__ == "__main__":
     unittest.main()

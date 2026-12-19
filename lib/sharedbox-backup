@@ -68,8 +68,11 @@ EXCLUDES = [
     "/home/*/.bun/install/cache", "/home/*/.cargo/registry", "/home/*/.rustup", "/home/*/go/pkg/mod",
     "/home/*/.nvm/versions", "/home/*/snap", "/home/*/.t3/runtime",
     "/home/*/.local/share/docker", "/var/lib/docker", "/var/lib/containerd", "/swap.img", "/swap.treehouse",
-    "node_modules", ".next", ".turbo", ".venv", "__pycache__", "target", "dist", "build", "*.sock",
+    "node_modules", ".next", ".turbo", ".venv", "__pycache__", "*.sock",
 ]
+# Not "build", "dist" or "target": a pattern without a / matches that name anywhere, and folders with those names
+# are often source (a package called build, a committed dist/ with unpushed edits). Cargo's target/ has a
+# CACHEDIR.TAG, so --exclude-caches leaves it out anyway.
 # T3 worktrees hold agents' work that isn't committed or pushed yet: always backed up (their build outputs and
 # node_modules are left out above). An old setup's exclude for them is not carried over.
 NEVER_EXCLUDED = {"/home/*/.t3/worktrees", "/home/*/.t3/worktrees/", "/home/*/.t3"}
@@ -243,6 +246,11 @@ def excludes(repo):
     # the repository itself, and other machines' backups kept here (both on another drive, which --one-file-system
     # already skips; this also holds when someone mounts them inside a backed-up folder)
     lines = EXCLUDES + ([repo] if repo_kind(repo) == "local" else []) + ([serve_dir()] if serve_dir() else [])
+    # The sign-ins and repository passwords of the machines kept here only go into a backup on a local drive: in
+    # one kept by another machine, that machine's root could read them and open every repository kept here. A
+    # kept machine still holds its own password, so the keeper's copy only matters if both are lost.
+    if repo_kind(repo) != "local":
+        lines.append(SERVE_ETC)
     try:
         with open(EXTRA_EXCLUDES) as f:
             lines += [ln.strip() for ln in f if ln.strip() and not ln.startswith("#")]
@@ -305,7 +313,9 @@ def cmd_run(a, cfg=None, run=subprocess.run, now=None):
         excl = f.name
     try:
         paths = [p for p in c["paths"] if os.path.exists(p)]
-        r = run([restic, "backup", "--one-file-system", "--exclude-caches", "--exclude-file", excl, "--tag", "hourly",
+        # a keeper's prune holds the repository's lock (for hours on a big one): wait a while rather than fail
+        wait = ["--retry-lock", "10m"] if kind == "rest" else []
+        r = run([restic, "backup", *wait, "--one-file-system", "--exclude-caches", "--exclude-file", excl, "--tag", "hourly",
                  "--compression", "auto", "--quiet", "--json", *paths], env=env, capture_output=True, text=True)
     finally:
         os.unlink(excl)
@@ -582,36 +592,68 @@ def take_folder(d, uid, gid):
     """The folder, made or taken over (check_takeover first)."""
     check_takeover(d)
     os.makedirs(d, mode=0o700, exist_ok=True)
-    mark = os.path.join(d, SERVE_MARK)
-    if not os.path.exists(mark):
-        with open(mark, "w") as f:
+    # the folder is the server account's: never write through a name it could have made a link
+    try:
+        fd = os.open(os.path.join(d, SERVE_MARK), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    except FileExistsError:
+        pass
+    else:
+        with os.fdopen(fd, "w") as f:
             f.write("Other machines' backups (treehouse: box backup serve).\n")
     os.chown(d, uid, gid)
     os.chmod(d, 0o700)
 
 
+def walk_repo(path, visit):
+    """visit(info, chown) for a repository folder and everything in it, as root, inside a folder the server's
+    account owns (it can rename and replace anything there). So: the folder must be a real directory (a link to
+    /etc is refused), the walk never follows a link (os.fwalk, follow_symlinks=False: each folder is checked to be
+    the one listed), never leaves the folder's filesystem, and chowns by name relative to the open folder without
+    following links. visit returns True to stop. Returns True when stopped, False when done or the folder is gone."""
+    try:
+        top = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return False
+    except OSError as e:
+        raise ValueError(f"{path} isn't a plain folder (a link?): its files are left as they are") from e
+    try:
+        info = os.fstat(top)
+        dev = info.st_dev
+        if visit(info, lambda u, g: os.fchown(top, u, g)):
+            return True
+        for _root, dirs, files, rfd in os.fwalk(".", dir_fd=top, follow_symlinks=False):
+            for n in list(dirs) + files:
+                try:
+                    info = os.stat(n, dir_fd=rfd, follow_symlinks=False)
+                except OSError:
+                    continue
+                if info.st_dev != dev:
+                    if n in dirs:
+                        dirs.remove(n)
+                    continue
+                if visit(info, lambda u, g, n=n, rfd=rfd: os.chown(n, u, g, dir_fd=rfd, follow_symlinks=False)):
+                    return True
+        return False
+    finally:
+        os.close(top)
+
+
 def needs_owning(path, uid, gid):
     """Whether anything in the tree isn't (uid, gid): a root restic run by hand leaves root's 0600 files, which
     rest-server (as the server's account) can't read. Stops at the first one."""
-    for root, dirs, files in os.walk(path):
-        for n in [root] + [os.path.join(root, x) for x in dirs + files]:
-            try:
-                info = os.lstat(n)
-            except OSError:
-                continue
-            if (info.st_uid, info.st_gid) != (uid, gid):
-                return True
-    return False
+    return walk_repo(path, lambda info, _chown: (info.st_uid, info.st_gid) != (uid, gid))
 
 
 def own_tree(path, uid, gid):
     """chown -R: a repository written by another account before stays writable for the server."""
-    for root, dirs, files in os.walk(path):
-        for n in [root] + [os.path.join(root, x) for x in dirs + files]:
+    def visit(info, chown):
+        if (info.st_uid, info.st_gid) != (uid, gid):
             try:
-                os.lchown(n, uid, gid)
+                chown(uid, gid)
             except OSError:
                 pass
+        return False
+    walk_repo(path, visit)
 
 
 def overlaps(a, b):
@@ -790,8 +832,9 @@ def serve_apply(run=subprocess.run, ip=None):
     for rec in ms.values():
         # written by root before, copied in with cp -r, or restic run by hand as root: every file must be the
         # server's, or it can't read or write
-        if os.path.isdir(rec["repo"]) and needs_owning(rec["repo"], uid, gid):
-            own_tree(rec["repo"], uid, gid)
+        err = give_back(rec, run)
+        if err:
+            print(f"backup: {err}", file=sys.stderr)
     listen = f"{ip}:{serve_port()}"
     with serve_lock():
         st = serve_state()
@@ -849,8 +892,12 @@ def serve_allow(name, run=subprocess.run):
         raise ValueError(f"{repo} already exists: move it away first")
     uid, gid = serve_ids(run)
     ensure_restic(run)
-    os.makedirs(repo, mode=0o700)
-    os.chown(repo, uid, gid)
+    os.mkdir(repo, mode=0o700)
+    fd = os.open(repo, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)  # the one just made, not a swap
+    try:
+        os.fchown(fd, uid, gid)
+    finally:
+        os.close(fd)
     rec = {"name": name, "user": name, "password": secrets.token_urlsafe(32), "repo_password": secrets.token_urlsafe(48),
            "repo": repo, "allowed": True, "ts": int(time.time())}
     _r, err = serve_restic(rec, ["init"], run, timeout=300, cache=False)
@@ -1170,10 +1217,14 @@ def drop_records(name, ids):
     return ""
 
 
-def prune_one(name, rec, mine, run, now):
+def prune_one(name, rec, mine, run, now, wanted=False):
+    """wanted: `box backup forget` forgot snapshots since the last prune, so prune even if nothing is planned."""
     res = {"ts": int(now), "forgot": 0, "odd": 0, "odd_from": None, "odd_to": None, "untagged": 0, "warning": "",
            "error": ""}
-    give_back(rec, run)   # before restic: files a root run left behind stop the server's account from reading
+    err = give_back(rec, run)   # before restic: a root run's files stop the server's account from reading
+    if err:
+        res["error"] = err
+        return res, False
     snaps, err = list_snapshots(rec, run)
     if err or snaps is None:
         res["error"] = err or "couldn't list the snapshots"
@@ -1199,44 +1250,57 @@ def prune_one(name, rec, mine, run, now):
         if err:
             res["error"] = err
             return res, False
-    if forget:
+    if forget or wanted:
         _r, err = serve_restic(rec, ["prune", *RETRY_LOCK, "--quiet"], run, timeout=6 * 3600)
         if err:
             res["error"] = err
             return res, False
         res["forgot"] = len(forget)
         give_back(rec, run)   # and after, in case the prune itself left anything
-    return res, bool(forget)
+    return res, bool(forget or wanted)
 
 
 def give_back(rec, run=subprocess.run):
     """Before and after restic runs on a repository: anything in it that isn't the server's account's (a root run by hand)
-    is given back, or rest-server can't read it."""
+    is given back, or rest-server can't read it. Returns a problem to report ("" when fine): a repository that
+    isn't a plain folder any more is never walked."""
     uid, gid = serve_ids(run)
-    if needs_owning(rec["repo"], uid, gid):
-        own_tree(rec["repo"], uid, gid)
+    try:
+        if needs_owning(rec["repo"], uid, gid):
+            own_tree(rec["repo"], uid, gid)
+    except ValueError as e:
+        return str(e)
+    return ""
+
+
+PRUNE_SERVICE = "sharedbox-backup-prune.service"
 
 
 def serve_forget(name, ids, run=subprocess.run, by=None):
-    """`box backup forget MACHINE ID...` (owner, on the keeping machine): forget those snapshots of MACHINE and
-    prune, as the server's account with the password on stdin, then give the files back to it. For snapshots
-    `box tune` reports as dated wrongly or without the hourly tag, after a person has looked."""
+    """`box backup forget MACHINE ID...` (owner, on the keeping machine): forget those snapshots of MACHINE as the
+    server's account with the password on stdin, then give the files back to it. For snapshots `box tune` reports
+    as dated wrongly or without the hourly tag, after a person has looked. The forget takes seconds; the prune that
+    frees the space can take hours, so it runs in the prune service, started without waiting: this answer comes
+    from the admin request path, which handles one request at a time."""
     rec = machines().get(name)
     if not rec:
         raise ValueError(f"{name} doesn't send backups here")
     ids = [str(i).strip().lower() for i in ids or []]
     if not ids or len(ids) > 1000 or any(not re.fullmatch(r"[0-9a-f]{8,64}", i) for i in ids):
         raise ValueError("give snapshot IDs (8 to 64 hex characters each, as restic snapshots shows them)")
-    give_back(rec, run)   # first, or a root run's files make the prune fail after the forget succeeded
+    err = give_back(rec, run)   # first, or a root run's files make the prune fail after the forget succeeded
+    if err:
+        raise ValueError(err)
     try:
-        _r, err = serve_restic(rec, ["forget", *RETRY_LOCK, *ids], run, timeout=7200)
-        if not err:
-            _r, err = serve_restic(rec, ["prune", *RETRY_LOCK, "--quiet"], run, timeout=6 * 3600)
+        _r, err = serve_restic(rec, ["forget", "--retry-lock", "2m", *ids], run, timeout=900)
     finally:
         give_back(rec, run)
     if err:
         raise ValueError(err)
     with serve_lock():   # forgotten here: their records go (IDs may be short, as restic shows them)
+        st = serve_state()
+        st.setdefault("machines", {}).setdefault(name, {})["prune_wanted"] = int(time.time())
+        save_serve_state(st)
         seen, _problem, _fresh = load_seen()
         if seen is not None:
             mine = seen["machines"].get(name, {}).get("ids", {})
@@ -1245,8 +1309,11 @@ def serve_forget(name, ids, run=subprocess.run, by=None):
                     mine.pop(sid)
             save_seen(seen)
     sb.log_event("backup_serve_forget", by, machine=name, count=len(ids))
-    return {"ok": True, "message": f"Forgot {len(ids)} snapshot(s) of {name}; the space is freed. box tune clears "
-                                   "its warning after the next daily prune."}
+    started = run(["systemctl", "start", "--no-block", PRUNE_SERVICE], capture_output=True).returncode == 0
+    return {"ok": True, "message": f"Forgot {len(ids)} snapshot(s) of {name}. "
+                                   + ("The space is freed by a prune that runs now (on a big repository it can take "
+                                      "hours); box tune clears its warning once it has run."
+                                      if started else "The space is freed by the next daily prune.")}
 
 
 def serve_prune(run=subprocess.run, now=None):
@@ -1276,7 +1343,8 @@ def serve_prune(run=subprocess.run, now=None):
             results[name] = {"ts": int(now), "forgot": 0, "error": before[name]["unreadable"]}
         else:
             mine = seen["machines"].get(name, {}).get("ids", {})
-            results[name], did = prune_one(name, rec, mine, run, now)
+            results[name], did = prune_one(name, rec, mine, run, now,
+                                           wanted=bool((before.get(name) or {}).get("prune_wanted")))
             pruned |= did
     with serve_lock():
         st = serve_state()
@@ -1289,6 +1357,9 @@ def serve_prune(run=subprocess.run, now=None):
                 sb.log_event("backup_prune_failed", None, machine=name, why=res["error"])
             res["ok"] = not res["error"]
             ms.setdefault(name, {})["prune"] = res
+            # a forget after this prune started wants another one
+            if res["ok"] and int(ms[name].get("prune_wanted") or 0) <= int(now):
+                ms[name].pop("prune_wanted", None)
         save_serve_state(st)
     if pruned:
         # rest-server counts the folder's size for --max-size only when it starts
