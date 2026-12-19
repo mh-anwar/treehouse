@@ -991,6 +991,24 @@ class ConnectText(unittest.TestCase):
         self.assertNotIn("ProxyCommand", t)
 
 
+
+class AppListener(unittest.TestCase):
+    def test_who_listens_on_a_port(self):
+        gate = load_script("sharedbox-gate", "sbgate_listen")
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        head = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+        v4 = os.path.join(d, "tcp")
+        with open(v4, "w") as f:
+            f.write(head + "   0: 0100007F:7919 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1002 0 1 1\n"
+                           "   1: 0240A8C0:7919 0140A8C0:D431 01 00000000:00000000 00:00000000 00000000  1003 0 2 1\n")
+        v6 = os.path.join(d, "tcp6")
+        with open(v6, "w") as f:
+            f.write(head + "   0: 00000000000000000000000000000000:7919 00000000000000000000000000000000:0000 0A "
+                           "00000000:00000000 00:00000000 00000000  1004 0 3 1\n")
+        self.assertEqual(gate.listener_uids(0x7919, (v4, v6)), {1002, 1004})   # listening only, both families
+        self.assertEqual(gate.listener_uids(80, (v4, v6)), set())
+
 if __name__ == "__main__":
     unittest.main()
 

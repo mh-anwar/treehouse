@@ -25,6 +25,7 @@ Runs unprivileged (the sharedbox user). Stdlib asyncio, no dependencies.
 
 import asyncio
 import os
+import pwd
 import re
 import sys
 import time
@@ -157,6 +158,40 @@ def app_route(target):
         return ("bad", key, None, None)
     prefix = f"/{kind}/{key}"
     return (kind, key, prefix, None if rest is None else rest + (query or ""))
+
+
+PROC_NET_TCP = ("/proc/net/tcp", "/proc/net/tcp6")
+
+
+def listener_uids(port, paths=PROC_NET_TCP):
+    """uids of the sockets listening on `port` (any address), from /proc/net/tcp*: which account's program answers."""
+    out = set()
+    for p in paths:
+        try:
+            with open(p) as f:
+                next(f, None)
+                for ln in f:
+                    c = ln.split()
+                    if len(c) > 7 and c[3] == "0A" and int(c[1].rsplit(":", 1)[1], 16) == port:
+                        out.add(int(c[7]))
+        except (OSError, ValueError):
+            continue
+    return out
+
+
+def app_owner_uid(kind, key, user, port):
+    """The account whose program may answer this app link: the group servers' account for a group server, the
+    friend for a port of their range. A link is only proxied when nothing else listens there: another account can
+    bind a port in someone's range while their server is down, and its page would run on the same origin as their
+    T3 (with their cookies)."""
+    group = shared_servers()
+    if kind == "s" or port in group.values():
+        try:
+            return pwd.getpwnam(CFG.get("SHARED_USER") or "sbshared").pw_uid
+        except KeyError:
+            return None
+    rec = users().get(user) if user and user != OWNER else None
+    return int(rec["uid"]) if rec and str(rec.get("uid", "")).isdigit() else None
 
 
 def app_port(kind, key, user, owner):
@@ -581,6 +616,12 @@ async def handle_request(reader, writer, head, peer):
         port, err = app_port(app_kind, key, user, owner)
         if err:
             await respond(writer, err[0], page(err[1], err[2]))
+            return False
+        want = app_owner_uid(app_kind, key, user, port)
+        if want is None or listener_uids(port) - {want}:
+            await respond(writer, 502, page("Not this server", f"Something other than this server answers on port "
+                                            f"{port} right now, so it isn't opened here. Start the server again "
+                                            "(<a href='/_box/me'>your page</a>), then reload."))
             return False
         if rest is None:  # /s/NAME -> /s/NAME/ so the app's relative links resolve under the prefix
             q = target.partition("?")

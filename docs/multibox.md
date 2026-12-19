@@ -80,7 +80,8 @@ key, and the remote script, run with local `sh`, including its exit code and kil
 ## Accounts across boxes
 
 **Decision: one source of truth (the primary) publishes a signed roster; every other box mirrors it with the
-same UID; per-user box-to-box SSH keys; T3 linked server-to-server; logins done on each box, not copied.**
+same UID; per-user box-to-box SSH keys; T3 linked server-to-server; AI sign-ins shared within groups of
+machines the user chooses (Claude: all machines by default), see "Credentials" below.**
 Built in `lib/sbfed.py`, `sharedbox-admin fed-*`, `box _fed-user`, `box boxes setup|login`.
 
 ### Options compared
@@ -131,18 +132,23 @@ Mirroring (a)'s *result* (same UID, groups, limits, port block) with (d)'s *tran
   over the tailnet), so it works from the public Cloudflare site with no Tailscale on the friend's laptop.
   The gate's `backend_for()` stays as it is (each friend's main T3 remains on the primary).
 
-### Credentials: why logins are not copied
+### Credentials: what is copied between machines, and how
 
 - **GitHub** (`gh`): an OAuth token that doesn't rotate and is meant to be used from many machines. Copied.
-- **Claude** (`~/.claude/.credentials.json`) and **Codex** (`~/.codex/auth.json`): short-lived access tokens
-  plus *rotating* refresh tokens. Two boxes refreshing the same token family race: the first refresh
-  invalidates the other's copy (Codex reports "refresh token already used" and logs out; Claude drops to a
-  login prompt), so a copy works for hours and then breaks one or both boxes, mid-task, unpredictably. A copy
-  also doubles where a long-lived secret lives for no gain.
-- Instead: `box boxes setup` lists what's missing on the other box, and `box boxes login claude --on
-  oakbox` runs the same device login the dashboard uses (`box _portal login-start` over the user's SSH)
-  and prints the link (and for Claude takes the code back with `--code`). The human clicks a link, as on
-  day one; the agent does the rest. Each box then refreshes its own tokens independently.
+- **AI subscriptions** (Claude, ChatGPT/Codex, Google/Antigravity) are shared within *groups*: the machines in one
+  group for a provider use one sign-in, copied between them by the tick (about every 10 minutes; the newest
+  wins); machines in different groups use different subscriptions. Claude starts with every machine in one
+  shared group; ChatGPT and Google start with each machine in a group of its own. `box login KEY --machines`
+  shows the groups, `box login KEY --share-with all|none|MACHINE` moves a machine (`none`: a sign-in of its own).
+- What is copied, and why it holds up: for Claude, the one-year token from `claude setup-token`, which doesn't
+  rotate (not `~/.claude/.credentials.json`, whose rotating refresh token would break the other copies at the
+  first refresh). For Codex, `~/.codex/auth.json`: its refresh token does rotate, so the machine that refreshes
+  first gets the new one and the tick spreads it to the rest of the group (Codex re-reads the file when it
+  changes, for the same account only). For Antigravity, its token file. Each copy is the person's own file, in
+  their own home, moved over their own SSH.
+- A machine that isn't signed in yet: `box boxes setup` lists what's missing, and `box login claude --on
+  oakbox` runs the same device login the dashboard uses over the user's SSH and prints the link (for Claude it
+  takes the code back with `--code`). The human clicks a link; the agent does the rest.
 
 ### Same rules on both boxes
 

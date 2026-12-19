@@ -1632,7 +1632,71 @@ EVENT_TEXT = {
     "hackathon_paused": "hackathon mode paused {user}'s server {server}",
     "hackathon_resumed": "{user}'s server {server} started again after hackathon mode",
     "hackathon_resume_failed": "{user}'s server {server} didn't start again after hackathon mode (tried for a day)",
+    "archived": "{user}'s idle project {project} was archived (box restore brings it back)",
+    "archive_warned": "{user} was told some idle projects will be archived soon: {projects}",
+    "backup_failed": "the hourly backup failed",
+    "backup_odd_snapshots": "{count} backups from {machine} are dated far from when they arrived",
+    "backup_prune_failed": "thinning out the backups kept here failed",
+    "backup_records_reset": "{user} started the records of arriving backups again",
+    "backup_records_started": "the records of arriving backups started",
+    "backup_records_unusable": "the records of arriving backups can't be used",
+    "backup_serve_allow": "{machine} may now send its backups here",
+    "backup_serve_deny": "{machine} can no longer send backups here",
+    "backup_serve_forget": "{user} removed {count} backups of {machine}",
+    "backup_serve_off": "{user} stopped keeping other machines' backups here",
+    "backup_serve_on": "{user} set this machine to keep other machines' backups",
+    "backup_target_set": "backups now go to {to}",
+    "boost_ended": "{user}'s memory boost ended",
+    "caches_pruned": "{user}'s caches were cleared",
+    "db_idle_stopped": "{user}'s unused database stack {stack} was stopped (data kept; docker start brings it back)",
+    "drop_junk_removed": "an unexpected file in a request folder was removed",
+    "fed_packages": "installed {packages} to match the other machines",
+    "fed_trust": "this machine now trusts {box}",
+    "invite_revoked": "{user} cancelled an invite",
+    "main_handed_over": "the main role moved to {to}",
+    "main_handover_abandoned": "{user} gave up the hand-over to {to}",
+    "main_handover_abandoned_but_taken": "{to} took the main role after the hand-over was given up",
+    "main_handover_abandoned_forgotten": "{user} stopped asking {to} about a given-up hand-over",
+    "main_handover_changed_since": "accounts changed here during the hand-over to {to}: {names}",
+    "main_handover_unconfirmed": "the hand-over to {to} isn't confirmed yet",
+    "main_take_failed": "taking over the main role failed; this machine stays a secondary",
+    "main_taken": "this machine is the main machine now",
+    "net_guard": "the network check acted: {action}",
+    "power_off": "{user} turned {box} off",
+    "power_on": "{user} turned {box} on",
+    "reboot_postponed": "the automatic restart waited for agents that were mid-turn",
+    "reboot_scheduled": "the automatic restart went ahead",
+    "request_agent": "the request agent looked at {user}'s request",
+    "request_agent_failed": "the request agent couldn't decide on {user}'s request; it went to the owner",
+    "request_agent_ran": "the request agent did what {user} asked",
+    "request_approved": "{user}'s request was approved",
+    "request_filed": "{user} sent a request: {what}",
+    "request_done": "{user}'s request is done: {what}",
+    "request_declined": "{user}'s request was declined: {what}",
+    "request_failed": "{user}'s request failed: {what}",
+    "request_units_off": "installed {packages} with their system services off",
+    "scratch_cleared": "{user}'s old scratch files were cleared",
+    "self_heal": "the machine restarted {unit} after it failed",
+    "skills_hook": "the skills repo {repo} was pulled after a push",
+    "team_removed": "{user} removed the team {team}",
+    "telegram_setup": "{user} set up the Telegram bot",
+    "telegram_unlinked": "{user} disconnected Telegram",
+    "team_repo_problem": "{user}'s team {team} has a repository problem: {why}",
+    "team_repo_replaced": "the team {team}'s repository wasn't safe to keep using, so it was set aside and an empty one put in its place ({why})",
+    "treehouse_update_warning": "a treehouse update couldn't get the newest version first and used the copy already on this machine: {warning}",
+    "treehouse_updated": "treehouse was updated to {commit}",
+    "treehouse_update_failed": "a treehouse update failed (the update panel in Settings says why)",
+    "treehouse_update_rolled_back": "a treehouse update failed its checks; the version before was put back",
+    "treehouse_update_started": "{user} started a treehouse update",
+    "tune_service": "{user} changed the machine service {unit} ({op})",
+    "user_mirrored": "{user}'s account was copied here from {home}",
+    "vuln_scan": "the security scan ran",
+    "vuln_scan_failed": "the security scan failed",
+    "weekly_clean": "the weekly cleanup ran for {user}",
+
 }
+# logged for the record (or shown elsewhere), never as a line in the activity lists: messages are private
+EVENT_INTERNAL = {"msg"}
 
 
 def event_text(ev, show_email=True):
@@ -2360,7 +2424,9 @@ EVENT_PLACE = {"user_created": "people#friends", "user_removed": "people#friends
                "telegram_linked": "settings#telegram-setup", "telegram_off": "settings#telegram-setup",
                "balance": "machines", "janitor_error": "machines", "boxes_set": "machines"}
 EVENT_ATTENTION = {"oom_kill", "over_budget", "disk_pressure", "janitor_error", "admin_drop_refused",
-                   "shared_drop_refused"}
+                   "shared_drop_refused", "backup_failed", "backup_prune_failed", "backup_records_unusable",
+                   "backup_odd_snapshots", "treehouse_update_failed", "treehouse_update_rolled_back",
+                   "main_take_failed", "main_handover_unconfirmed", "vuln_scan_failed", "request_agent_failed"}
 
 
 def events_section(n_events=40):
@@ -2368,7 +2434,7 @@ def events_section(n_events=40):
     # -- every event, newest first; runs of the same kind+user fold into one line
     evs, folded = list(reversed(sb.recent_events(200))), []
     for ev in evs:
-        if not isinstance(ev, dict):
+        if not isinstance(ev, dict) or ev.get("kind") in EVENT_INTERNAL:
             continue
         key = (ev.get("kind"), ev.get("user"))
         if folded and folded[-1][0] == key and ev.get("kind") in ("balance", "janitor_error"):

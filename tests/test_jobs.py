@@ -145,7 +145,10 @@ class Wrapper(unittest.TestCase):
 
 class Heavy(unittest.TestCase):
     def test_runs_command_and_keeps_exit_code(self):
-        env = dict(os.environ, TREEHOUSE_HEAVY_PLAIN="1")
+        # only the wrapper itself: never this machine's real check queue (a full queue paused it, and the nightly
+        # update's test run then failed) nor its installed lib
+        env = dict(os.environ, TREEHOUSE_HEAVY_PLAIN="1", TREEHOUSE_CHECKQ="off", TREEHOUSE_HEAVY_HERE="1",
+                   SHAREDBOX_LIB=os.path.join(os.path.dirname(BIN), "lib"))
         r = subprocess.run([os.path.join(BIN, "sharedbox-heavy"), "--", "sh", "-c", "echo hi; exit 3"], env=env,
                            capture_output=True, text=True, timeout=20)
         self.assertEqual((r.returncode, r.stdout.strip()), (3, "hi"))
