@@ -474,6 +474,9 @@ def drop_entries(directory, pattern="*.json"):
     return out
 
 
+BACKUP_REQ_MAX = 80_000   # `box backup forget` takes up to 1000 snapshot IDs of 64 characters
+
+
 def process_admin_drop(cfg):
     """Requests from ADMIN_USERS accounts, without sudo (`box invite`).
 
@@ -509,7 +512,8 @@ def process_admin_drop(cfg):
                 res = share_skill(req, user)
             except (ValueError, TypeError, OSError, RuntimeError) as e:
                 res = {"ok": False, "error": f"could not share the skill: {e}"}
-        elif len(raw) <= 4096 and isinstance(req, dict) and req.get("action") in FRIENDS_ACTIONS:
+        elif len(raw) <= (BACKUP_REQ_MAX if isinstance(req, dict) and req.get("action") == "backup" else 4096) \
+                and isinstance(req, dict) and req.get("action") in FRIENDS_ACTIONS:
             try:
                 res = friends_action(cfg, user, req)
             except (ValueError, TypeError, OSError, RuntimeError, subprocess.SubprocessError) as e:

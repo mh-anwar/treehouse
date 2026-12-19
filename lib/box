@@ -395,6 +395,8 @@ def cmd_backup(a):
         return
     if not owner:
         sys.exit("Only the owner can change where backups go.")
+    if a.ids and op != "forget":
+        sys.exit(f"box backup {op} takes one machine name (only forget takes several snapshot IDs)")
     if op == "status":
         req = {"action": "backup", "op": "status"}
     elif op == "serve" and arg == "off":
