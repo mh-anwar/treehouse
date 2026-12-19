@@ -87,20 +87,58 @@ def version_key(tag, nightly=False):
     return None
 
 
-def fetch_as_owner(src, branch):
-    """git fetch origin BRANCH and its release tags as the checkout's owner (root never writes into someone's repo).
-    Only origin/BRANCH and refs/treehouse-releases/ move: the owner's branches, tags and working tree are never
-    touched."""
+def git_as_owner(src, *args):
+    """git in SRC as the checkout's owner (root never writes into someone's repo)."""
     st = os.stat(src)
     pw = pwd.getpwuid(st.st_uid)
     env = {"HOME": pw.pw_dir, "USER": pw.pw_name, "LOGNAME": pw.pw_name, "PATH": "/usr/local/bin:/usr/bin:/bin",
            "GIT_TERMINAL_PROMPT": "0"}
-    r = subprocess.run(["setpriv", f"--reuid={pw.pw_uid}", f"--regid={pw.pw_gid}", "--init-groups", "--reset-env",
-                        "--", "git", "-C", src, "fetch", "--quiet", "--no-tags", "origin", branch,
-                        f"+refs/tags/v*:{RELEASES}v*"],
-                       env=env, cwd=src, capture_output=True, text=True, timeout=FETCH_TIMEOUT)
+    pre = ["setpriv", f"--reuid={pw.pw_uid}", f"--regid={pw.pw_gid}", "--init-groups", "--reset-env", "--"] \
+        if os.geteuid() == 0 else []
+    return subprocess.run(pre + ["git", "-C", src, *args], env=env if pre else dict(os.environ, **env), cwd=src,
+                          capture_output=True, text=True, timeout=FETCH_TIMEOUT)
+
+
+def fetch_as_owner(src, branch):
+    """git fetch origin BRANCH and its release tags as the checkout's owner. Only origin/BRANCH and
+    refs/treehouse-releases/ move: the owner's branches, tags and working tree are never touched."""
+    r = git_as_owner(src, "fetch", "--quiet", "--no-tags", "origin", branch, f"+refs/tags/v*:{RELEASES}v*")
     if r.returncode != 0:
         raise UpdateError("couldn't get the newest treehouse: " + (r.stderr or "").strip()[-200:])
+
+
+def is_ancestor(src, a, b):
+    return subprocess.run(["git", "-c", "safe.directory=*", "-C", src, "merge-base", "--is-ancestor", a, b],
+                          capture_output=True).returncode == 0
+
+
+def bring_up_to_date(src, branch):
+    """The button / `box friends update` installs the checkout's BRANCH. A checkout nobody pulled is behind origin
+    (a secondary machine's, after a hand-over): fetch, and fast-forward BRANCH to origin's when it is behind and
+    can be (as the owner; a checked-out branch only with no uncommitted changes to tracked files). Local commits
+    ahead of origin are kept and installed. Raises when BRANCH is behind and can't be brought up, rather than
+    install an older version. A checkout without an origin is installed as it is."""
+    if not git(src, "remote", "get-url", "origin", check=False):
+        return
+    fetch_as_owner(src, branch)
+    local = git(src, "rev-parse", "--verify", f"refs/heads/{branch}^{{commit}}", check=False)
+    remote = git(src, "rev-parse", "--verify", f"refs/remotes/origin/{branch}^{{commit}}", check=False)
+    if not local or not remote or local == remote or is_ancestor(src, remote, local):
+        return
+    if not is_ancestor(src, local, remote):
+        raise UpdateError(f"{branch} in {src} and origin's have both moved on (local commits not on origin): "
+                          "merge or reset it there first; nothing was installed")
+    head = git(src, "symbolic-ref", "--quiet", "--short", "HEAD", check=False)
+    if head == branch:
+        if git(src, "status", "--porcelain", "--untracked-files=no", check=False):
+            raise UpdateError(f"{branch} in {src} is behind origin's and has uncommitted changes, so it can't be "
+                              "brought up to date; nothing was installed (commit or drop them, then update again)")
+        r = git_as_owner(src, "merge", "--ff-only", "--quiet", f"origin/{branch}")
+    else:
+        r = git_as_owner(src, "update-ref", f"refs/heads/{branch}", remote, local)
+    if r.returncode != 0:
+        raise UpdateError(f"{branch} in {src} is behind origin's and couldn't be brought up to date: "
+                          + (r.stderr or r.stdout or "").strip()[-200:])
 
 
 def newest_release(src, nightly=False):
@@ -279,6 +317,8 @@ def main():
             raise UpdateError("UPDATE_SOURCE isn't a git checkout")
         if auto:
             fetch_as_owner(src, branch)
+        else:
+            bring_up_to_date(src, branch)
         if auto and follow(cfg) != "branch":
             ref, target = newest_release(src, nightly=follow(cfg) == "nightly")
             if not target:
@@ -289,6 +329,9 @@ def main():
             ref = f"origin/{branch}" if auto else branch
             target = git(src, "rev-parse", "--verify", ref + "^{commit}")
         prev = installed_commit(src, st)
+        if not auto and prev and prev != target and is_ancestor(src, target, prev):
+            raise UpdateError(f"{branch} ({target[:12]}) is older than the installed {prev[:12]}: not going back "
+                              f"(bring {src} up to date first)")
         if auto:
             if prev == target:
                 status(checked=int(time.time()))

@@ -262,6 +262,62 @@ class Nightly(UpdateCase):
         self.run_auto()
         self.assertEqual(self.installs, [(self.b, True)])
 
+
+class ManualUpdate(UpdateCase):
+    """The button / `box friends update`: installs the checkout's branch, brought up to date with origin first."""
+
+    def setUp(self):
+        super().setUp()
+        self.origin = os.path.join(self.tmp, "origin.git")
+        subprocess.run(["git", "clone", "-q", "--bare", self.repo, self.origin], check=True, capture_output=True)
+        self.src = os.path.join(self.tmp, "checkout")
+        subprocess.run(["git", "clone", "-q", self.origin, self.src], check=True, capture_output=True)
+        git(self.src, "reset", "-q", "--hard", self.a)          # a checkout nobody pulled: two commits behind
+        self.cfg["UPDATE_SOURCE"] = self.src
+        upd.fetch_as_owner = self._orig[2]                      # the real fetch (as this account, from a folder)
+
+    def run_manual(self):
+        sys.argv = ["sharedbox-update", "ada"]
+        try:
+            upd.main()
+            return 0
+        except SystemExit as e:
+            return e.code
+
+    def test_a_checkout_behind_origin_is_fast_forwarded_and_the_newest_installed(self):
+        self.installed(self.a)
+        self.assertEqual(self.run_manual(), 0)
+        self.assertEqual(self.installs, [(self.c, True)])
+        self.assertEqual(git(self.src, "rev-parse", "HEAD"), self.c)
+
+    def test_local_changes_stop_it_instead_of_installing_an_old_version(self):
+        self.installed(self.a)
+        with open(os.path.join(self.src, "f"), "w") as f:
+            f.write("edited")
+        self.assertEqual(self.run_manual(), 1)
+        self.assertEqual(self.installs, [])
+        self.assertIn("uncommitted changes", self.state()["error"])
+        self.assertEqual(git(self.src, "rev-parse", "HEAD"), self.a)
+
+    def test_never_back_to_an_older_commit(self):
+        self.installed(self.c)
+        git(self.src, "remote", "remove", "origin")               # nothing to bring it up to date from
+        self.assertEqual(self.run_manual(), 1)
+        self.assertEqual(self.installs, [])
+        self.assertIn("older than the installed", self.state()["error"])
+
+    def test_local_commits_ahead_of_origin_are_installed(self):
+        git(self.src, "reset", "-q", "--hard", self.c)
+        with open(os.path.join(self.src, "g"), "w") as f:
+            f.write("x")
+        git(self.src, "add", "g")
+        git(self.src, "commit", "-q", "-m", "local")
+        ahead = git(self.src, "rev-parse", "HEAD")
+        self.installed(self.c)
+        self.assertEqual(self.run_manual(), 0)
+        self.assertEqual(self.installs, [(ahead, True)])
+
+
 class Preflight(unittest.TestCase):
     def setUp(self):
         self.root = tempfile.mkdtemp(prefix="sbpre-")

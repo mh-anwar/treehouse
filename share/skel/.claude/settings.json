@@ -20,7 +20,7 @@
       {
         "matcher": "mcp__.*__(delegate_task|t3_thread_launch)",
         "hooks": [
-          { "type": "command", "command": "/usr/local/bin/box _balance-hook" }
+          { "type": "command", "command": "/usr/local/bin/box _balance-hook 2>/dev/null || true" }
         ]
       }
     ]

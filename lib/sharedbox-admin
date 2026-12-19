@@ -1807,9 +1807,13 @@ def public_guard(cfg):
     return sbcloudflare.live_elsewhere(False, peers, conns)
 
 
+GUARD_REFUSE = 10
+
+
 def cmd_cloudflare_guard(cfg, a):
-    """install.sh asks before it starts the tunnel connector: exit 0 = go ahead, 1 = another machine runs it,
-    2 = couldn't tell (leave the connector as it is)."""
+    """install.sh asks before it starts the tunnel connector: exit 0 = go ahead, GUARD_REFUSE (10) = another machine
+    runs it, anything else = couldn't tell (leave the connector as it is). Not 1 for "refuse": a crash (a failed
+    import after a half-finished update, a bad config) also exits 1, and must never switch the public site off."""
     try:
         why = public_guard(cfg)
     except Exception as e:  # noqa: BLE001 - not knowing must never switch the public site off
@@ -1819,7 +1823,7 @@ def cmd_cloudflare_guard(cfg, a):
         print(f"not starting the public site here: {why}. Turn it off there first (clear its public site settings "
               "and run the installer), or take it over here: the installer with --take-over-public-site, or "
               "sharedbox-admin cloudflare enable --take-over")
-        sys.exit(1)
+        sys.exit(GUARD_REFUSE)
     if why:
         print(f"taking the public site over although {why}")
 
@@ -3753,7 +3757,8 @@ JOB_GRACE_S = 60          # a job systemd-run just started may not show as runni
 HANDOVER_LEFT = ("Left to do by hand (box help machines): move the public site, email and Telegram settings to {to} "
                  "now and run the installer on both machines (until then friends still sign in here, but invites "
                  "and sign-ups only work once the public site is on {to}); copy the friends' home folders and the "
-                 "group servers' folders to {to} and start the group servers there; check that the owner's T3 runs "
+                 "group servers' folders to {to}, start the friends' services there and stop them here, and start the "
+                 "group servers there; check that the owner's T3 runs "
                  "on {to}. To undo, run box machines main {me} on {to}: restoring the backups by hand leaves the "
                  "other machines' copies pointing at {to}.")
 _sleep = time.sleep       # tests replace it
@@ -3812,7 +3817,7 @@ def roster_handover(hs):
         return None
     if hs.get("to") and (hs.get("pending") or hs.get("stepping")):  # still waiting: says so, so nobody re-homes yet
         return {"to": hs["to"], "at": int(hs.get("at") or 0), "id": sbfed.public_id(hs["hid"]), "pending": True}
-    if hs.get("to"):
+    if hs.get("to") and hs.get("done"):   # a dropped hand-over keeps "to" too: it must not read as one that happened
         return {"to": hs["to"], "at": int(hs.get("at") or 0), "id": sbfed.public_id(hs["hid"])}
     if hs.get("from") and hs.get("state") == "done":
         return {"from": hs["from"], "at": int(hs.get("at") or 0), "id": sbfed.public_id(hs["hid"])}

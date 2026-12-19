@@ -546,7 +546,13 @@ and sign-ups don't work. The public site refuses to start on NAME while Cloudfla
 the last 15 minutes shows the old machine still running it (if it can't tell, it leaves the public site as it is); the installer's
 `--take-over-public-site` overrides that once the old one is really off. Then, with the friends' sessions stopped,
 copy their home folders and the group servers' folders to NAME (then `box shared start SERVER` there), and make sure
-the owner's T3 and the owner's own servers run on NAME. Keep the old machine on until the others have synced: a third
+the owner's T3 and the owner's own servers run on NAME. A friend's services on NAME were read before their home
+arrived, so for each friend whose home you copied, on NAME:
+`sudo systemctl --user -M FRIEND@ daemon-reload && sudo systemctl --user -M FRIEND@ start default.target sb-t3.socket`
+(their `box serve` servers and T3 start from the copied files). On the old machine their servers would now run
+twice (two bots answering, two jobs writing): `sudo loginctl disable-linger FRIEND && sudo systemctl stop
+user@$(id -u FRIEND).service` stops them there (files are kept; their account there stays a copy they can still
+sign in to). Keep the old machine on until the others have synced: a third
 machine moves its copies of the friends' accounts to NAME only after it has seen the old machine's roster say so.
 While the old machine stays off, a third machine reports those accounts as conflicts and leaves them as they are,
 which is safe; it moves them as soon as the old machine is back. To undo, run `box machines main OLD` on NAME: that is the

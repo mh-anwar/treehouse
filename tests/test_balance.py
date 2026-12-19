@@ -344,6 +344,32 @@ class HookInstall(unittest.TestCase):
         with open(target) as f:
             self.assertEqual(json.load(f)["hooks"]["PreToolUse"], [])
 
+    def test_the_hook_command_fails_open_and_still_refuses(self):
+        """A `box` without _balance-hook (an older version put back) exits 2, which Claude Code reads as "block":
+        the command itself turns any failure into exit 0. A refusal (JSON on stdout, exit 0) still gets through."""
+        import subprocess
+        fake = os.path.join(self.home, "box")
+        for script, out in (("echo 'invalid choice' >&2; exit 2", ""),
+                            ("echo '{\"hookSpecificOutput\": {}}'; exit 0", '{"hookSpecificOutput": {}}')):
+            with open(fake, "w") as f:
+                f.write("#!/bin/sh\n" + script + "\n")
+            os.chmod(fake, 0o755)
+            cmd = self.h.BALANCE_HOOK.replace(self.h.BALANCE_HOOK_OLD.split()[0], fake)
+            r = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True)
+            self.assertEqual((r.returncode, r.stdout.strip(), r.stderr), (0, out, ""))
+
+    def test_the_old_failing_closed_spelling_is_upgraded_in_place(self):
+        os.makedirs(os.path.dirname(self.path))
+        with open(self.path, "w") as f:
+            json.dump({"hooks": {"PreToolUse": [{"matcher": b.HOOK_MATCHER, "hooks": [
+                {"type": "command", "command": self.h.BALANCE_HOOK_OLD}]}]}}, f)
+        os.makedirs(os.path.join(self.home, ".sharedbox"))
+        open(os.path.join(self.home, ".sharedbox", "balance-hook-added"), "w").close()   # added long ago
+        self.assertTrue(self.h.replace_command(self.home, self.h.BALANCE_HOOK_OLD, self.h.BALANCE_HOOK))
+        self.assertEqual(self.pre()[0]["hooks"][0]["command"], self.h.BALANCE_HOOK)
+        self.assertFalse(self.h.replace_command(self.home, self.h.BALANCE_HOOK_OLD, self.h.BALANCE_HOOK))
+        self.assertEqual(self.h.remove_ours(self.home), 1)                             # uninstall still finds it
+
     def test_box_and_skel_use_the_same_absolute_commands(self):
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         with open(os.path.join(root, "share", "skel", ".claude", "settings.json")) as f:

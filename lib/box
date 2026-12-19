@@ -6341,8 +6341,9 @@ BALANCE_HOOK = sbhooks.BALANCE_HOOK  # lib/sbbalance.py: new T3 threads go to a 
 def sync_balance_hook():
     """Claude Code gets the agent-balancing hook on T3's thread-starting tools (lib/sbbalance.py HOOK_MATCHER)."""
     import sbbalance
+    sbhooks.replace_command(HOME, sbhooks.BALANCE_HOOK_OLD, BALANCE_HOOK)   # the earlier one failed closed
     sbhooks.add_pretool_hook(HOME, "balance-hook-added", sbbalance.HOOK_MATCHER, BALANCE_HOOK,
-                             same=("box _balance-hook",))
+                             same=("box _balance-hook", sbhooks.BALANCE_HOOK_OLD))
 
 
 LEGACY_HOOK = "box _auto-issues"  # an early session-start hook; `box status --agent` does the same work now
