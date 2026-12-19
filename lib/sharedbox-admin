@@ -3311,8 +3311,15 @@ def fed_init(cfg, a=None):
         f.write(data)
     os.chmod(tmp, 0o644)
     os.replace(tmp, pub)
-    if a is not None:
-        fed_key(cfg, a)
+    # the line for the other machines, when there is one: install.sh runs this under `set -e`, and a hostname that
+    # isn't a valid machine name (over 31 characters, or with "_") must not stop the installer half way
+    line = sbfed.signer_line(fed_me(cfg), data)
+    if line and a is not None:
+        print(line)
+    elif a is not None:
+        print(f"note: this machine's name ({fed_me(cfg)!r}) isn't a valid machine name for linking machines "
+              "(lowercase letters, digits and -, at most 31 characters): set its name in BOXES before linking it",
+              file=sys.stderr)
 
 
 def fed_me(cfg):
@@ -3325,7 +3332,8 @@ def fed_key(cfg, a=None):
         die("no signing key yet: sharedbox-admin fed-init")
     line = sbfed.signer_line(fed_me(cfg), open(FED_KEY + ".pub").read())
     if not line:
-        die("this machine isn't in BOXES (its name must be a box name there)")
+        die(f"this machine's name ({fed_me(cfg)!r}) isn't in BOXES or isn't a valid machine name (lowercase "
+            "letters, digits and -, at most 31 characters): add it to BOXES under such a name")
     print(line)
 
 

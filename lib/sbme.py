@@ -56,7 +56,7 @@ RAW_DIR = "raw"
 RAW_PRESET = 1            # xz -1: ~3.7x on real transcripts (gzip: ~2.4x; repeated base64 screenshots sit further
                           # apart than gzip's 32 KB window), ~15 MB/s on one core
 SCHEMA_VERSION = 2
-PARSER_VERSION = 5        # bump when parsing changes: every file is parsed again once
+PARSER_VERSION = 6        # bump when parsing changes: every file is parsed again once
 TOOL_IN_MAX = 2000
 TOOL_OUT_MAX = 500
 TOOL_FULL_MAX = 256 * 1024  # full tool input/output kept (compressed) up to this many characters
@@ -166,8 +166,12 @@ SELECT date(started,'unixepoch','localtime') AS day, count(*) AS sessions, round
 """
 
 # sha256 of every guide text ever shipped: a file still matching one was never edited, so it is safe to refresh
+# (tests/test_me.py fails when the current texts aren't in it: add their hashes whenever they change)
 OLD_GUIDES = {"7abf33f7262628897cbc48c61dc9fd7307a93fd4841183f0e3c4fba9e8607f0b",   # AGENTS.md, schema 1
-              "366e2c7ec7d3e1d29b2c8e4e8b684ca4ec003dbd7d5be6a0512b66d208370b57"}   # queries.md, schema 1
+              "1ac62e9ae4c7449a01da7e4592dafb5e78ac5a71d984ebdf5b03e93a751c67b9",   # AGENTS.md
+              "9a45b9724efd39dd367838425fc42a049d54b24c8b3573efc3462de4ace40af3",   # AGENTS.md
+              "366e2c7ec7d3e1d29b2c8e4e8b684ca4ec003dbd7d5be6a0512b66d208370b57",   # queries.md, schema 1
+              "91047a7ab5d371ec6ed23dd0ea82deb79d555f1fe978a63f61216308a86c7bd6"}   # queries.md
 
 
 def me_dir(home=None):
@@ -413,7 +417,11 @@ def _add_prompt(s, seq, t, tx):
     return seq
 
 
-_ERR_RE = re.compile(r"(exit code|Process exited with code) [1-9]|^Error:|Script failed", re.I | re.M)
+# Codex's command results: older text ("Process exited with code 1"), now JSON chunks ("exit_code":1) or "Exit code: 1".
+# Not "^Error:": a command that succeeded can print such a line.
+_ERR_RE = re.compile(r'(exit code|Process exited with code):? [1-9]|"exit_code"\s*:\s*[1-9]|Script failed', re.I | re.M)
+# what Codex puts in as user messages that nobody typed: the rules file and its environment notes
+CODEX_INJECTED = ("# AGENTS.md instructions", "<environment_context>", "<user_instructions>")
 
 
 def _texts(items):
@@ -514,7 +522,7 @@ def parse_codex(path):
             elif pt == "message":
                 role = p.get("role")
                 txt = _text(p.get("content"))
-                if role == "user" and txt.strip() and not txt.lstrip().startswith("<"):
+                if role == "user" and txt.strip() and _is_prompt(txt) and not txt.lstrip().startswith(CODEX_INJECTED):
                     seq += 1
                     s["messages"].append({"seq": seq, "ts": t, "role": "user", "text": txt})
                 elif role == "assistant" and txt.strip():

@@ -149,5 +149,32 @@ class SwarmTest(unittest.TestCase):
             self.assertEqual(r.stdout, "start|an idea|--who|sam|")
 
 
+
+class PausedServersComeBack(unittest.TestCase):
+    def test_a_server_that_didnt_start_stays_paused_and_is_tried_again(self):
+        import json
+        import shutil
+        import subprocess
+        import tempfile
+        from unittest import mock
+        import sbcommon as sb
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        sb.write_json(os.path.join(d, sb.HACKATHON_PAUSED), {"paused": {"ada": ["sb-bot.service", "sb-web.service"]}})
+        sb.write_json(os.path.join(d, "hackathon.json"), {"active": True})
+        rc = {"sb-bot.service": 1, "sb-web.service": 0}
+
+        def run(argv, **kw):
+            return subprocess.CompletedProcess(argv, rc[argv[-1]], "", "")
+        with mock.patch.object(sb, "STATE_DIR", d), mock.patch.object(sb.os, "geteuid", lambda: 0), \
+                mock.patch.object(sb.subprocess, "run", run), mock.patch.object(sb, "log_event", lambda *a, **k: None):
+            sb.hackathon_reconcile({"HACKATHON": "0"})
+            with open(os.path.join(d, sb.HACKATHON_PAUSED)) as f:
+                self.assertEqual(json.load(f)["paused"], {"ada": ["sb-bot.service"]})   # kept for another try
+            rc["sb-bot.service"] = 0
+            self.assertIn("started 1", sb.hackathon_reconcile({"HACKATHON": "0"}))    # the next tick
+            with open(os.path.join(d, sb.HACKATHON_PAUSED)) as f:
+                self.assertEqual(json.load(f)["paused"], {})
+
 if __name__ == "__main__":
     unittest.main()

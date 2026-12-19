@@ -26,6 +26,7 @@ Stdlib only.
 """
 
 import base64
+import calendar
 import json
 import os
 import re
@@ -503,7 +504,8 @@ def link_expiry(envs, url):
         if not isinstance(e, dict) or origin not in [str(x).rstrip("/") for x in e.get("urls") or []]:
             continue
         try:
-            return time.mktime(time.strptime(str(e.get("expiresAt"))[:19], "%Y-%m-%dT%H:%M:%S")) - time.timezone
+            # UTC: mktime() - timezone was an hour off whenever local time is in daylight saving
+            return calendar.timegm(time.strptime(str(e.get("expiresAt"))[:19], "%Y-%m-%dT%H:%M:%S"))
         except ValueError:
             return 0
     return 0

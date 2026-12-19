@@ -248,5 +248,16 @@ class JanitorBusy(unittest.TestCase):
         self.assertNotIn("busy", logged)
 
 
+
+class ReasonsList(unittest.TestCase):
+    def test_every_reason_the_code_uses_is_known(self):
+        """Reasons outside REASONS are filed as "other": the Docker image prune and the container cleanup were."""
+        import re
+        with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "lib", "sbweekly.py")) as f:
+            src = f.read()
+        used = set(re.findall(r'"reason": "([^"]+)"', src)) | {r for _a, r in sbweekly.docker_commands("x")}
+        used |= {"journal over the size cap", "journal entries older than the cap"}
+        self.assertEqual(used - sbweekly.REASONS, set())
+
 if __name__ == "__main__":
     unittest.main()

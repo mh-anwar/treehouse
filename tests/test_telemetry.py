@@ -582,5 +582,17 @@ class Backfill(unittest.TestCase):
             con.close()
 
 
+
+class UsageAlertTags(unittest.TestCase):
+    def test_a_window_s_80_tag_is_never_dropped_before_its_90(self):
+        import sbtelemetry as t
+        now = {"five_hour": (92.0, "2026-12-18T15:00:00Z")}
+        old = {f"five_hour:{th}:2026-11-{d:02d}T10" for th in t.USAGE_THRESHOLDS for d in range(1, 29)}
+        send, alerted = t.usage_alerts(now, old)
+        self.assertTrue(send)
+        kept = set(t.trim_alerted(alerted, now))
+        self.assertLessEqual(len(kept), 60)
+        self.assertEqual(t.usage_alerts(now, kept)[0], [])   # nothing is sent again for this window
+
 if __name__ == "__main__":
     unittest.main()

@@ -278,6 +278,9 @@ def docker_bin():
     return None
 
 
+CONTAINERS_REASON = "Docker containers stopped over 30 days ago, holding no data"
+
+
 def docker_commands(sock):
     """The only Docker commands the weekly pass ever runs, against the daemon at `sock`: build cache unused for
     7 days, unused images built over 30 days ago (Docker only knows when an image was built, not when it was
@@ -403,12 +406,12 @@ def docker_pass(sock, dry, label):
             rows.append({"path": f"{label}: docker {' '.join(args[2:])}", "bytes": n, "reason": reason, "est": 1})
         if stale:
             rows.append({"path": f"{label}: docker rm ({len(stale)} containers)", "bytes": 0, "est": 1,
-                         "reason": "Docker containers stopped over 30 days ago, holding no data"})
+                         "reason": CONTAINERS_REASON})
         return rows
     if stale:
         rc, out, err = _docker(exe, ["-H", f"unix://{sock}", "container", "rm", *stale])
         row = {"path": f"{label}: docker rm ({len(stale)} containers)", "bytes": 0,
-               "reason": "Docker containers stopped over 30 days ago, holding no data"}
+               "reason": CONTAINERS_REASON}
         if rc != 0:
             row["error"] = (err or out).strip()[-200:]
         rows.append(row)
@@ -566,8 +569,9 @@ def plan_from(cfg, dry):
 
 
 REASONS = ({r for _, r, _ in DIR_TARGETS} | {r for _, r, _ in AGED_TARGETS}
+           | {r for _a, r in docker_commands("x")}   # the same list docker_pass runs: never out of step
            | {MIRROR_REASON, "old Playwright build", "uv cache (over the size cap)", "uv cache prune", "pnpm store prune",
-              "Docker build cache", "Docker dangling images", "journal trim"})
+              CONTAINERS_REASON, "journal trim", "journal over the size cap", "journal entries older than the cap"})
 
 
 def by_reason(rows):

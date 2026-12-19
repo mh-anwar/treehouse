@@ -432,5 +432,34 @@ class Help(unittest.TestCase):
         self.assertFalse(re.search(r"\bthe box\b", t["servers"] + t["hackathon"] + t["logins"]))
 
 
+
+class TuneShell(unittest.TestCase):
+    def test_nvm_loaded_inside_an_if_block_leaves_a_shell_that_parses(self):
+        """Only the nvm lines of `if [ -s .../nvm.sh ]; then . .../nvm.sh; fi` went, leaving an orphan `fi`."""
+        import subprocess
+        src = ('case $- in *i*) ;; *) return;; esac\nexport NVM_DIR="$HOME/.nvm"\n'
+               'if [ -s "$NVM_DIR/nvm.sh" ]; then\n  . "$NVM_DIR/nvm.sh"\nfi\n'
+               'if [ -s "$NVM_DIR/bash_completion" ]; then\n  \\. "$NVM_DIR/bash_completion"\nfi\nalias ll="ls -l"\n')
+        new, changed = box.fast_nvm_rewrite(src)
+        self.assertTrue(changed)
+        self.assertNotIn("\nfi", new.split(box.FAST_NVM_END)[1])
+        self.assertIn('alias ll="ls -l"', new)
+        with tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False) as f:
+            f.write(new)
+        self.addCleanup(os.unlink, f.name)
+        self.assertEqual(subprocess.run(["bash", "-n", f.name]).returncode, 0)
+        self.assertTrue(box.shell_syntax_ok(f.name))
+        with open(f.name, "a") as g:
+            g.write("fi\n")
+        self.assertFalse(box.shell_syntax_ok(f.name))   # tune_shell puts the files back when this fails
+
+    def test_t3_is_never_listed_as_the_users_server(self):
+        from unittest import mock
+        out = "sb-t3.service loaded active running T3\nsb-t3-proxy.service loaded active running p\n" \
+              "sb-bot.service loaded active running bot\n"
+        with mock.patch.object(box, "sctl", lambda *a, **k: type("R", (), {"stdout": out})()), \
+                mock.patch.object(box.os, "listdir", lambda d: ["sb-t3.service", "sb-t3-proxy.service", "sb-old.service"]):
+            self.assertEqual([s["name"] for s in box.list_services()], ["bot", "old"])
+
 if __name__ == "__main__":
     unittest.main()

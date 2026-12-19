@@ -364,6 +364,14 @@ def hackathon_reconcile(cfg):
     active = cfg.get("HACKATHON") == "1"
     st = read_json(path, {}) or {}
     if bool(st.get("active")) == active:
+        # off, but servers paused for it are still waiting (their start failed last time): try them again
+        if not active and os.geteuid() == 0 and (read_json(os.path.join(STATE_DIR, HACKATHON_PAUSED), {}) or {}).get(
+                "paused"):
+            try:
+                moved = hackathon_servers(cfg, False)
+            except Exception:  # noqa: BLE001 - tried again at the next tick
+                return None
+            return f"off ({moved})" if moved else None
         return None
     write_json(path, {"active": active, "ts": int(time.time()), "until": cfg.get("HACKATHON_UNTIL", "")},
                mode=0o644)
@@ -436,13 +444,20 @@ def hackathon_servers(cfg, active):
                     n += 1
         write_json(path, {"paused": paused, "ts": int(time.time())}, mode=0o644)
         return f"paused {n} server{'s' if n != 1 else ''}" if n else ""
+    left = {}   # a start that failed stays here: the next tick tries it again (hackathon_reconcile)
     for user, units in sorted((st.get("paused") or {}).items()):
         for fn in units if isinstance(units, list) else []:
             if isinstance(fn, str) and re.fullmatch(r"sb-[A-Za-z0-9][A-Za-z0-9_-]{0,39}\.service", fn):
-                if sctl(user, "start", fn).returncode == 0:
+                try:
+                    ok = sctl(user, "start", fn).returncode == 0
+                except (OSError, subprocess.SubprocessError):
+                    ok = False
+                if ok:
                     log_event("hackathon_resumed", user, server=fn[3:-8])
                     n += 1
-    write_json(path, {"paused": {}, "ts": int(time.time())}, mode=0o644)
+                else:
+                    left.setdefault(user, []).append(fn)
+    write_json(path, {"paused": left, "ts": int(time.time())}, mode=0o644)
     return f"started {n} paused server{'s' if n != 1 else ''} again" if n else ""
 
 

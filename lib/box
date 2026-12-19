@@ -725,7 +725,7 @@ def list_services():
     out = []
     for line in r.stdout.splitlines():
         parts = line.split(None, 4)
-        if len(parts) >= 4 and parts[0].startswith("sb-") and parts[0] != T3_PROXY:  # part of T3, not theirs
+        if len(parts) >= 4 and parts[0].startswith("sb-") and parts[0] not in (T3_UNIT, T3_PROXY):  # T3, not theirs
             out.append({"name": parts[0][3:-8], "state": parts[3] if parts[2] == "active" else parts[2]})
     seen = {s["name"] for s in out}
     try:  # stopped with `box serve stop` (disabled): systemd unloads it, but its unit file is still ours
@@ -734,7 +734,7 @@ def list_services():
         files = []
     for fn in files:
         n = fn[3:-8] if fn.startswith("sb-") and fn.endswith(".service") else ""
-        if n and n not in seen and fn != T3_PROXY and n not in ("t3", "t3-proxy"):
+        if n and n not in seen and fn not in (T3_UNIT, T3_PROXY):
             out.append({"name": n, "state": "stopped"})
     return out
 
@@ -1700,6 +1700,9 @@ def fast_nvm_rewrite(text, block=True):
     No eager lines = nothing to do: the text comes back as it is (an existing block stays)."""
     original = text
     text = re.sub(r"\n?" + re.escape(FAST_NVM_BEGIN) + r".*?" + re.escape(FAST_NVM_END), "", text, flags=re.S)
+    # `if [ -s "$NVM_DIR/nvm.sh" ]; then . "$NVM_DIR/nvm.sh"; fi` over several lines: the whole block goes, not
+    # only its nvm lines (an orphan `fi` breaks every interactive shell)
+    text = NVM_IF_BLOCK_RE.sub(lambda m: m.group(1) + "export NVM_DIR=x  # nvm\n", text)
     out, placed = [], False
     for ln in text.split("\n"):
         if not ln.lstrip().startswith("#") and NVM_LINE_RE.search(ln):
@@ -1711,6 +1714,19 @@ def fast_nvm_rewrite(text, block=True):
     if not placed:
         return original, False
     return "\n".join(out), True
+
+
+NVM_IF_BLOCK_RE = re.compile(r"(^|\n)[ \t]*if\b[^\n]*(?:nvm|NVM_DIR)[^\n]*\bthen[ \t]*\n"
+                             r"(?:[ \t]*(?:#[^\n]*)?\n|[^\n]*(?:nvm\.sh|NVM_DIR/bash_completion)[^\n]*\n)*"
+                             r"[ \t]*fi\b[^\n]*(?=\n|$)")
+
+
+def shell_syntax_ok(path):
+    """bash -n: the file still parses (a rewrite must never leave a shell that prints a syntax error)."""
+    try:
+        return subprocess.run(["bash", "-n", path], capture_output=True, timeout=10).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return True   # no bash to ask: nothing to compare with
 
 
 def tune_shell(home=None):
@@ -1737,6 +1753,13 @@ def tune_shell(home=None):
             first = False
             with open(os.path.join(home, name), "w") as f:
                 f.write(new)
+    broken = [n for n in originals if not shell_syntax_ok(os.path.join(home, n))]
+    if broken:
+        for name, text in originals.items():
+            with open(os.path.join(home, name), "w") as f:
+                f.write(text)
+        return False, (f"undone: the rewrite would have left {', '.join('~/' + n for n in broken)} with a syntax error "
+                       "(its nvm loading is laid out in a way this can't rewrite). Your files are back as they were.")
     after_ms, after_node = shell_probe(home)
     if after_node != before_node:
         for name, text in originals.items():

@@ -109,6 +109,37 @@ class MeTest(unittest.TestCase):
         self.assertEqual(s["errors"], 0)
         self.assertEqual(s["prompts"], 1)
 
+    def test_codex_failures_and_injected_rules(self):
+        """Current Codex reports results as JSON chunks ("exit_code":1), and injects its rules file and environment
+        as user messages: those failed commands counted as fine and those texts as prompts."""
+        t = "2026-11-21T11:00:{:02d}.000Z"
+        lines = codex_lines()[:2] + [
+            {"type": "response_item", "timestamp": t.format(1), "payload": {"type": "message", "role": "user",
+             "content": [{"type": "input_text", "text": "# AGENTS.md instructions for /home/x/p2\n\nrules"}]}},
+            {"type": "response_item", "timestamp": t.format(1), "payload": {"type": "message", "role": "user",
+             "content": [{"type": "input_text", "text": "<environment_context>cwd</environment_context>"}]}},
+            {"type": "response_item", "timestamp": t.format(1), "payload": {"type": "message", "role": "user",
+             "content": [{"type": "input_text", "text": "<pasted_content>a log</pasted_content> why?"}]}},
+            {"type": "response_item", "timestamp": t.format(2), "payload": {"type": "function_call",
+             "name": "exec_command", "call_id": "c1", "arguments": json.dumps({"cmd": "false"})}},
+            {"type": "response_item", "timestamp": t.format(3), "payload": {"type": "function_call_output",
+             "call_id": "c1", "output": json.dumps({"chunk_id": "a", "exit_code": 1, "output": ""})}},
+            {"type": "response_item", "timestamp": t.format(2), "payload": {"type": "function_call",
+             "name": "exec_command", "call_id": "c2", "arguments": json.dumps({"cmd": "cat log"})}},
+            {"type": "response_item", "timestamp": t.format(3), "payload": {"type": "function_call_output",
+             "call_id": "c2", "output": json.dumps({"exit_code": 0, "output": "Error: old line in a log"})}}]
+        p = os.path.join(self.home, ".codex/sessions/2026/11/21/rollout-x.jsonl")
+        write(p, lines)
+        s = sbme.parse(p)
+        self.assertEqual([m["text"][:16] for m in s["messages"] if m["role"] == "user"], ["<pasted_content>"])
+        self.assertEqual([tc["is_error"] for tc in s["tools"]], [1, 0])
+
+    def test_shipped_guides_are_known(self):
+        """A guide still equal to a shipped text is refreshed: the current texts must be in OLD_GUIDES, or the next
+        edit reaches nobody."""
+        self.assertIn(sbme._sha(sbme.AGENTS_MD.encode()), sbme.OLD_GUIDES)
+        self.assertIn(sbme._sha(sbme.QUERIES_MD.encode()), sbme.OLD_GUIDES)
+
     def test_ingest_incremental_search_sql(self):
         r = sbme.ingest(self.home, "boxa")
         self.assertEqual((r["parsed"], r["errors"]), (2, 0))

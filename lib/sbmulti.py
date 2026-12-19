@@ -99,12 +99,46 @@ def auto_prep(root):
     return ""
 
 
+def _num(v, kind=float):
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        raise ValueError(v)
+    return kind(v)
+
+
+def clean_box(d):
+    """A peer's answer with every field this machine uses checked: numbers are numbers, text is printable, `level`
+    one of three words. A peer that sends anything else (another version, or whatever someone made listen on its
+    web port) is "odd", never a crash of `box run` / `box boxes`. None when it can't be used."""
+    if not isinstance(d, dict) or d.get("v") != 1:
+        return None
+    try:
+        out = dict(d)
+        for k, kind in (("ncpu", int), ("load1", float), ("mem", float), ("disk_free", float)):
+            if out.get(k) is not None:
+                out[k] = _num(out[k], kind)
+        if out.get("level") not in (None, "", "calm", "moderate", "busy"):
+            out["level"] = ""
+        c = out.get("checks")
+        if c is not None:
+            if not isinstance(c, dict):
+                raise ValueError(c)
+            out["checks"] = {k: _num(v, int) for k, v in c.items() if k in ("slots", "holding", "running", "waiting")
+                             and v is not None}
+        for k, v in list(out.items()):
+            if isinstance(v, str):
+                out[k] = "".join(ch if ch.isprintable() else "?" for ch in v)[:200]   # no terminal escapes
+        return out
+    except (ValueError, TypeError):
+        return None
+
+
 def fetch_box(ip, port, timeout=API_TIMEOUT):
     """A peer's /api/box as a dict, or (None, why)."""
     try:
         with _OPENER.open(f"http://{ip}:{port}/api/box", timeout=timeout) as r:
             d = json.loads(r.read(16385))
-        if isinstance(d, dict) and d.get("v") == 1:
+        d = clean_box(d)
+        if d:
             return d, ""
         return None, "odd answer"
     except urllib.error.HTTPError as ex:
@@ -375,8 +409,15 @@ def fetch_back(dest, rel, root, paths):
         p = p.strip("/")
         if not p or ".." in p.split("/"):
             continue
-        subprocess.run(["rsync", "-az", "-e", shlex.join(["ssh", *SSH_OPTS]), f"{dest}:{rel}/{p}",
-                        os.path.join(root, os.path.dirname(p)) + "/"], stdin=subprocess.DEVNULL)
+        try:
+            r = subprocess.run(["rsync", "-az", "-e", shlex.join(["ssh", *SSH_OPTS]), f"{dest}:{rel}/{p}",
+                                os.path.join(root, os.path.dirname(p)) + "/"], stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=1800)
+            why = "" if r.returncode == 0 else (r.stderr.strip().splitlines() or [f"rsync exit {r.returncode}"])[-1]
+        except (OSError, subprocess.TimeoutExpired) as ex:
+            why = str(ex)
+        if why:
+            print(f"box run: couldn't copy back {p}: {why[:200]}", file=sys.stderr, flush=True)
 
 
 def run_remote(dest, script, prefix=None):
