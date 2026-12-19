@@ -158,6 +158,34 @@ class ProcReaders(unittest.TestCase):
         self.assertIsNone(q.read_argv(99, self.proc))
 
 
+
+class DaemonResume(unittest.TestCase):
+    def test_a_slot_freed_by_a_vanished_process_continues_the_next_one(self):
+        """gone() admits waiters (still stopped): the daemon must continue them, or a check hangs for good."""
+        import importlib.machinery
+        import importlib.util
+        from unittest import mock
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "lib", "sharedbox-checkq")
+        loader = importlib.machinery.SourceFileLoader("sbcheckqd_t", path)
+        d = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(d)
+        daemon = d.Daemon.__new__(d.Daemon)
+        daemon.queue = q.Queue(1)
+        daemon.queue.add(1, 1000, "vitest", 0)
+        daemon.queue.add(2, 1000, "tsc", 1)
+        daemon.queue.add(3, 2000, "pytest", 2)
+        sent = []
+
+        def kill(pid, sig):
+            if pid == 2:
+                raise ProcessLookupError   # gone between being admitted and continued
+            sent.append(pid)
+        with mock.patch.object(d.os, "kill", kill), mock.patch.object(d, "tell", lambda *a: None), \
+                mock.patch.object(d, "log", lambda *a: None):
+            daemon.resume(daemon.queue.gone(1, 10), 10)
+        self.assertEqual(sent, [3])
+        self.assertIn(3, daemon.queue.running)
+
 if __name__ == "__main__":
     unittest.main()
 

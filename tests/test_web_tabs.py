@@ -270,5 +270,25 @@ def load_admin():
     return mod
 
 
+
+class PrivateActivity(unittest.TestCase):
+    def test_activity_hides_people_who_chose_privacy(self):
+        """"Show when I was last active: off" holds in the Activity section too (it showed their CPU line)."""
+        import time
+        from unittest import mock
+        now = time.time()
+        rows = [{"ts": now - 600 + 60 * i, "users": {"ada": [i * 30.0, 1 << 20], "bob": [i * 30.0, 1 << 20]}}
+                for i in range(10)]
+        with mock.patch.object(w, "metrics_tail", lambda r: rows), \
+                mock.patch.object(w.sbwhere, "load", lambda: {"bob": {"private": True}}), \
+                mock.patch.object(w.sb, "friend_users", lambda: ["ada", "bob"]), \
+                mock.patch.object(w, "own_events", lambda *a, **k: []), \
+                mock.patch.object(w, "box_feed", lambda *a, **k: []):
+            seen_by_ada = w.activity_section("ada")
+            seen_by_bob = w.activity_section("bob")
+        self.assertIn("<b>ada</b>", seen_by_ada)
+        self.assertNotIn("<b>bob</b>", seen_by_ada)
+        self.assertIn("<b>bob</b>", seen_by_bob)     # their own line stays theirs
+
 if __name__ == "__main__":
     unittest.main()

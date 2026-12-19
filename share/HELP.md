@@ -41,8 +41,8 @@ Never ask for passwords or tokens in chat.
   `box restore` first.
 - `~/services/<name>/`: code for long-running servers. `~/keep/`: must-keep files. Never auto-deleted.
 - Caches (`~/.cache`, `~/.npm`, `~/.gradle/caches`, …) unused for {cache_ttl} days are deleted. Over the disk budget,
-  caches and build outputs (`node_modules`, `target/`, `.venv`, …) go right away, then archives, then the oldest
-  idle fully-pushed projects. Unpushed work is never deleted.
+  caches and build outputs (`node_modules`, `target/`, `.venv`, …) go right away, then archives (oldest first).
+  A project itself is only ever archived, never deleted straight away. Unpushed work is never deleted.
 - `/tmp` files older than {tmp_ttl} days are deleted.{scratch_note}
 - Once a week caches that rebuild themselves are cleared too (`box help clean`).
 - Paths from the user's computer (`~/Downloads`, `C:\...`) don't exist here and the clipboard isn't shared. To hand

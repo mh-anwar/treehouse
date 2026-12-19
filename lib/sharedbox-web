@@ -982,6 +982,15 @@ def machine_line(base=""):
     return " · ".join(bits) + (f' · <a href="{base}/me?tab=machines">All machines</a>' if base is not None else "")
 
 
+def private_users():
+    """Accounts that turned off "Show when I was last active" (`box where --private`): nobody else sees when they
+    were last busy, anywhere on the site."""
+    try:
+        return {u for u, r in (sbwhere.load() or {}).items() if isinstance(r, dict) and r.get("private")}
+    except Exception:  # noqa: BLE001 - no presence file yet: nobody hid anything
+        return set()
+
+
 def activity_section(name, owner=False, rng="24h", where=None):
     """Collapsed: who's around, your own activity, what happened on the machine."""
     e = html.escape
@@ -993,7 +1002,10 @@ def activity_section(name, owner=False, rng="24h", where=None):
     last = rows[-1] if rows else {}
     people = []
     users = sorted(set((last.get("users") or {}).keys()) | set(sb.friend_users()) | set(sb.admin_users(CFG)))
+    hidden = private_users() - {name}
     for n in users:
+        if n in hidden:
+            continue
         c, _ = user_series(rows, n, step)
         cb = bucket(c, t0, t1, n=120, how=avg)
         cn = last_val(c[-3:]) or 0
@@ -1834,10 +1846,7 @@ def active_people(rows, window=600):
         return []
     step = sample_step(rows)
     now = time.time()
-    try:
-        hidden = {u for u, r in (sbwhere.load() or {}).items() if isinstance(r, dict) and r.get("private")}
-    except Exception:  # noqa: BLE001 - no presence file yet: nobody hid anything
-        hidden = set()
+    hidden = private_users()
     names = set((rows[-1].get("users") or {}).keys())
     out = []
     for n in sorted(names - hidden):
@@ -4739,7 +4748,10 @@ class GateHandler(Handler):
                 return self.redirect(res["pair_url"])
             return self.send(200, portal_page("gate", who, who["name"], who["rec"], res))
         if kind == "features":
-            return self.send(200, features_page(owner=not self.who() and CF and self.cf_email() in sb.owner_emails(CFG)))
+            # who() answers for the owner too (owner=True), so "not who" never held for them: the owner got the
+            # friends' copy with a dead link
+            return self.send(200, features_page(owner=bool(who and who.get("owner")) or (
+                not who and bool(CF) and self.cf_email() in sb.owner_emails(CFG))))
         if kind == "me" and who:
             result, card = flash_get((q.get("r") or [""])[0], who["id"])  # a button's outcome, after post/redirect/get
             return self.send(200, portal_page("gate", who, who["name"], who["rec"], result, welcome="welcome" in q,

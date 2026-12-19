@@ -29,6 +29,29 @@ class Scrub(unittest.TestCase):
         self.assertIn("127.0.0.1", out)       # not personal
         self.assertIn("token=<secret>", out)  # the key name stays, the value goes
 
+    def test_more_secret_shapes(self):
+        for leak, text in (("hunter2hunter2", "client_secret=hunter2hunter2"), ("abcd1234efgh", "GH_TOKEN=abcd1234efgh"),
+                           ("shortTok123", "CF_API_TOKEN: shortTok123"), ("pw123456", "SMTP_PASSWORD=pw123456"),
+                           ("abcDEF123456789xyz", "Authorization: Bearer abcDEF123456789xyz"),
+                           ("s3cr3tpass", "postgres://admin:s3cr3tpass@db:5432/app"),
+                           ("admin:", "postgres://admin:s3cr3tpass@db:5432/app"),
+                           ("aB3/dE+fG7", "key aB3/dE+fG7hI9jK1lM3nO5pQ7rS9tU1vW3xY5zA7bC9= end"),
+                           ("eyJhbGci", "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl"),
+                           ("3c:7c:3f:aa:bb:cc", "link/ether 3c:7c:3f:aa:bb:cc brd"),
+                           ("someone/private-repo", "remote: git@github.com:someone/private-repo.git")):
+            self.assertNotIn(leak, sbreport.scrub(text, {}), text)
+        for kept in ("/usr/lib/python3/dist-packages/apt/progress/base.py", "https://github.com/mh-anwar/treehouse",
+                     "/home/<user>/.claude/settings.json"):
+            self.assertIn(kept, sbreport.scrub(kept.replace("<user>", "someone"), {}), kept)
+
+    def test_names_in_any_case_and_next_to_separators(self):
+        cfg = dict(CFG, BOXES="oakbox=100.64.0.2", PUBLIC_URL="https://Box.Example.net", BRAND="treehouse")
+        out = sbreport.scrub("OAKBOX.local oakbox-db oakbox_cache t3-oakbox box.example.NET; the treehouse installer",
+                             cfg)
+        self.assertNotIn("oakbox", out.lower())
+        self.assertNotIn("example", out.lower())
+        self.assertIn("the treehouse installer", out)   # the product's own name stays
+
     def test_title_scrubbed_before_cut(self):
         long = "x" * 90 + " ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123"
         title, _ = sbreport.build(long, cfg=CFG)
