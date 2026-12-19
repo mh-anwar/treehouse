@@ -40,7 +40,7 @@ class SetConfig(unittest.TestCase):
         cfg = sb.load_config(self.path)
         self.assertEqual((cfg["MEMORY_HIGH"], cfg["BOOST_HOURS"], cfg["MEMORY_MAX"]), ("16G", "2", sb.DEFAULTS["MEMORY_MAX"]))
         self.assertEqual(stat.S_IMODE(os.stat(self.path).st_mode), 0o640)
-        self.assertEqual([n for n in os.listdir(self.tmp) if n != "sharedbox.conf"], [])  # no temp file left
+        self.assertEqual([n for n in os.listdir(self.tmp) if n not in ("sharedbox.conf", ".sharedbox.conf.lock")], [])  # no temp file left
 
     def test_refuses_values_that_could_inject_lines(self):
         before = self.read()
@@ -120,6 +120,89 @@ class Boost(unittest.TestCase):
                       self.calls)
         self.assertEqual(sb.read_json(sb.BOOSTS), {})  # expired one ended, unknown account dropped
 
+
+
+class LockFiles(unittest.TestCase):
+    """Root's lock files: 0600, never through a symlink, and only one holder (a friend who can open one can hold it
+    forever, since flock works on a read-only handle)."""
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="sblock-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.path = os.path.join(self.tmp, "sub", ".x.lock")
+
+    def test_created_0600_and_loose_ones_tightened(self):
+        os.close(sb.open_lock(self.path))
+        self.assertEqual(stat.S_IMODE(os.stat(self.path).st_mode), 0o600)
+        os.chmod(self.path, 0o644)
+        os.close(sb.open_lock(self.path))
+        self.assertEqual(stat.S_IMODE(os.stat(self.path).st_mode), 0o600)
+
+    def test_refuses_a_symlink(self):
+        target = os.path.join(self.tmp, "target")
+        open(target, "w").close()
+        os.makedirs(os.path.dirname(self.path))
+        os.symlink(target, self.path)
+        with self.assertRaises(OSError):
+            sb.open_lock(self.path)
+
+    def test_one_holder_and_a_timeout(self):
+        import fcntl
+        import threading
+        with sb.file_lock(self.path):
+            fd = os.open(self.path, os.O_RDONLY)   # another process's handle: flock conflicts across open files
+            with self.assertRaises(BlockingIOError):
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            os.close(fd)
+            got = []
+            t = threading.Thread(target=lambda: got.append(self._try(0.2)))
+            t.start()
+            t.join()
+            self.assertEqual(got, ["busy"])
+        self.assertEqual(self._try(0), "ok")
+
+    def _try(self, wait):
+        try:
+            with sb.file_lock(self.path, wait=wait):
+                return "ok"
+        except TimeoutError:
+            return "busy"
+
+    def test_set_config_uses_a_private_lock(self):
+        conf = os.path.join(self.tmp, "sharedbox.conf")
+        sb.set_config({"BOX_ROLE": "primary"}, path=conf)
+        lock = os.path.join(self.tmp, ".sharedbox.conf.lock")
+        self.assertEqual(stat.S_IMODE(os.stat(lock).st_mode), 0o600)
+        with sb.file_lock(lock):
+            import threading
+            err = []
+            t = threading.Thread(target=lambda: err.append(self._set(conf)))
+            t.start()
+            t.join(0.3)
+            self.assertTrue(t.is_alive())   # waits for the holder
+        t.join()
+        self.assertEqual(err, [None])
+        with open(conf) as f:
+            self.assertIn("BOX_ROLE=secondary", f.read())
+
+
+    def test_no_lock_file_is_opened_the_old_way(self):
+        """open(LOCK, "a") makes a 0644 file any account can hold: root's locks go through sb.open_lock/file_lock."""
+        import glob
+        import re
+        lib = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "lib")
+        bad = []
+        for path in glob.glob(os.path.join(lib, "*")):
+            if not os.path.isfile(path):
+                continue
+            with open(path, errors="replace") as f:
+                for n, line in enumerate(f, 1):
+                    if re.search(r"\bopen\([^)]*(LOCK|lock)[^)]*,\s*\"(a|w|a\+)\"\)", line):
+                        bad.append(f"{os.path.basename(path)}:{n}")
+        # box's skills-repo lock lives in the account's own home: no other account can open it
+        self.assertEqual([b for b in bad if not b.startswith("box:")], [])
+
+    def _set(self, conf):
+        sb.set_config({"BOX_ROLE": "secondary"}, path=conf)
 
 if __name__ == "__main__":
     unittest.main()

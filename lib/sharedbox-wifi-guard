@@ -258,7 +258,7 @@ class Locked:
             return self
         deadline = time.monotonic() + LOCK_WAIT_S
         try:
-            f = open(LOCK, "a+")
+            f = os.fdopen(os.open(LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600), "r+")
         except OSError:
             f = None
         while f is not None:

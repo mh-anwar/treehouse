@@ -572,7 +572,7 @@ def ssh_status(cfg, c):
 # ---------------------------------------------------------------- the managed allow list
 
 def _lockfile():
-    return open(os.path.join(sb.STATE_DIR, ".cf-access.lock"), "a")
+    return os.fdopen(sb.open_lock(os.path.join(sb.STATE_DIR, ".cf-access.lock")), "r+")
 
 
 def policy_emails(policy):

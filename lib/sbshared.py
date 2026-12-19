@@ -317,8 +317,7 @@ def handle(cfg, user, req):
         return {"ok": False, "error": f"unknown action; one of {', '.join(ACTIONS)}"}
     if not isinstance(name, str) or not NAME_RE.match(name):
         return {"ok": False, "error": "name: 2-31 lowercase letters, digits or -, starting with a letter"}
-    os.makedirs(os.path.dirname(LOCK), exist_ok=True)
-    with open(LOCK, "a") as lk:  # the spool and the web portal may both act at once
+    with os.fdopen(sb.open_lock(LOCK), "r+") as lk:  # the spool and the web portal may both act at once
         fcntl.flock(lk, fcntl.LOCK_EX)
         return _handle(cfg, user, action, name, req)
 
@@ -450,8 +449,7 @@ def adopt(cfg, servers, by="handover"):
     here (by a group server, or anything listening on it) gets a free one. Returns (added, notes)."""
     added, notes = [], []
     busy = listening_ports()  # something here (anyone's server) may already listen on the old machine's port
-    os.makedirs(os.path.dirname(LOCK), exist_ok=True)
-    with open(LOCK, "a") as lk:
+    with os.fdopen(sb.open_lock(LOCK), "r+") as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)
         reg = registry()
         units = False
@@ -495,8 +493,7 @@ def forget_adopted(names, marker):
     file without a registry entry is adopt's own (it writes units before it saves the registry). Returns the names
     removed."""
     gone = []
-    os.makedirs(os.path.dirname(LOCK), exist_ok=True)
-    with open(LOCK, "a") as lk:
+    with os.fdopen(sb.open_lock(LOCK), "r+") as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)
         reg = registry()
         units = False
