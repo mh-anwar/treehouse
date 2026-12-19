@@ -776,7 +776,9 @@ def _cli_preflight():
     for label, tools in (("missing required tool", missing), ("missing optional tool", optional)):
         for t in tools:
             pkg = TOOL_PACKAGES.get(t, {}).get(fam)
-            cmd = install_command([pkg], fam) if pkg else None
+            # Debian/Ubuntu's archives have no tailscale package: Tailscale's own script adds its repository
+            cmd = ("curl -fsSL https://tailscale.com/install.sh | sh" if t == "tailscale" and fam == "debian"
+                   else install_command([pkg], fam) if pkg else None)
             why = f" ({OPTIONAL_TOOLS[t]})" if t in OPTIONAL_TOOLS else ""
             print(f"    {label}: {t}{why}" + (f"   install: {cmd}" if cmd else ""))
     if fam == "arch":

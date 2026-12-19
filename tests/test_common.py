@@ -64,9 +64,9 @@ class Limits(unittest.TestCase):
         cfg = dict(sb.DEFAULTS)
         lim = sb.user_limits(cfg)
         self.assertIsNone(sb.parse_size(lim["MEMORY_HIGH"]))
-        self.assertEqual(sb.memory_guaranteed(lim), 16 * G)
         total = sb.meminfo()["MemTotal"]
         mx = sb.parse_size(lim["MEMORY_MAX"])
+        self.assertEqual(sb.memory_guaranteed(lim), min(16 * G, mx))   # never above what the account may use
         self.assertLessEqual(mx, total - 3 * G)
         self.assertGreater(mx, total - 3 * G - (256 << 20))
         self.assertEqual(sb.parse_size(sb.user_limits(dict(cfg, MEMORY_RESERVE="999T"))["MEMORY_MAX"]), G)  # floor
@@ -76,7 +76,16 @@ class Limits(unittest.TestCase):
         if low > 16 * G:  # on small machines (CI runners) the one-share floor wins, by design
             self.assertLessEqual(low, mx - sb.parse_size(cfg["SHARED_MEMORY_MAX"]))
         self.assertGreaterEqual(low, 16 * G if total > 19 * G else 0)
-        self.assertEqual(sb.user_slice_low(dict(cfg, MEMORY_RESERVE="999T")), 16 * G)
+        self.assertEqual(sb.user_slice_low(dict(cfg, MEMORY_RESERVE="999T")), G)   # the share, capped at the 1G floor
+
+    def test_guarantee_never_above_the_cap_on_a_small_machine(self):
+        """16G guaranteed on an 8 GB machine (cap 4.5G there) meant nothing and protected everything equally."""
+        from unittest import mock
+        with mock.patch.object(sb, "_read", lambda p: "MemTotal:        8000000 kB\n" if p == "/proc/meminfo" else ""):
+            lim = sb.user_limits(dict(sb.DEFAULTS))
+            self.assertEqual(lim["MEMORY_LOW"], lim["MEMORY_MAX"])
+            self.assertLess(sb.parse_size(lim["MEMORY_MAX"]), 8 * G)
+            self.assertLessEqual(sb.user_slice_low(dict(sb.DEFAULTS)), sb.parse_size(lim["MEMORY_MAX"]))
 
 
 class Boost(unittest.TestCase):

@@ -127,6 +127,18 @@ class ServeMeta(unittest.TestCase):
         self.assertEqual(plain["hackathon"], "pause")
         self.assertIn("/bin/true", plain["exec"])
 
+    def test_a_port_argument_is_filled_in_by_systemd(self):
+        cmd = ["/usr/bin/python3", "-m", "http.server", "--bind", "0.0.0.0", "$PORT"]
+        line = next(ln for ln in box.serve_unit_text("web", "/w", 42005, cmd, {}).splitlines()
+                    if ln.startswith("ExecStart="))
+        self.assertEqual(line, "ExecStart=/usr/bin/python3 -m http.server --bind 0.0.0.0 ${PORT}")
+        line = next(ln for ln in box.serve_unit_text("web", "/w", 42005, ["/bin/echo", "a$b", "${PORT}"], {})
+                    .splitlines() if ln.startswith("ExecStart="))
+        self.assertEqual(line, "ExecStart=/bin/echo 'a$$b' ${PORT}")   # any other $ stays literal
+        line = next(ln for ln in box.serve_unit_text("web", "/w", None, ["/bin/echo", "$PORT"], {})
+                    .splitlines() if ln.startswith("ExecStart="))
+        self.assertEqual(line, "ExecStart=/bin/echo '$$PORT'")         # no port given: nothing to fill in
+
     def test_options_anywhere(self):
         o, cmd = box.serve_opts(["--about", "my site", "--port", "5", "--important", "--", "python3", "-m", "x"],
                                 need_cmd=True)

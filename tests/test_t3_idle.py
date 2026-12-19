@@ -506,5 +506,27 @@ class Versions(unittest.TestCase):
         self.assertIn("on every account.", same)
 
 
+
+class NewOwnerT3(unittest.TestCase):
+    """A new machine's owner never had T3's own t3code.service: their T3 runs under `box t3` from the start."""
+    def test_marked_once_only_when_there_is_nothing_to_move(self):
+        d = tempfile.mkdtemp(dir=TMP)
+        st = {"owner": True, "old": False, "t3": "/usr/local/bin/t3"}
+        for k, v in {"T3_MANAGED_MARK": os.path.join(d, "t3-managed"), "T3_RETIRED_MARK": os.path.join(d, "t3-retired"),
+                     "is_t3_owner": lambda: st["owner"], "t3_old_installed": lambda: st["old"]}.items():
+            self.addCleanup(setattr, box, k, getattr(box, k))
+            setattr(box, k, v)
+        with mock.patch.object(box.shutil, "which", lambda n: st["t3"]):
+            st["old"] = True
+            self.assertFalse(box.owner_t3_fresh())          # T3's own service is there: the tick moves it later
+            st["old"], st["owner"] = False, False
+            self.assertFalse(box.owner_t3_fresh())          # a friend's account: its T3 has its block already
+            st["owner"], st["t3"] = True, None
+            self.assertFalse(box.owner_t3_fresh())          # no T3 installed
+            st["t3"] = "/usr/local/bin/t3"
+            self.assertTrue(box.owner_t3_fresh())
+            self.assertTrue(os.path.exists(box.T3_MANAGED_MARK))
+            self.assertFalse(box.owner_t3_fresh())          # once
+
 if __name__ == "__main__":
     unittest.main()

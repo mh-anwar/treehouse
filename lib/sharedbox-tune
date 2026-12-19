@@ -19,6 +19,7 @@ etc/sysctl-*.conf or a step in `apply`), so `check` and the install agree.
 """
 
 import argparse
+import errno
 import glob
 import json
 import re
@@ -1512,6 +1513,10 @@ DEV_ROOT = ""   # tests put /dev paths under a fake root
 SATA_LPM_GLOB = "class/scsi_host/host*/link_power_management_policy"   # under SYS
 SATA_IDLE_POLICY = "med_power_with_dipm"
 SATA_WATCH_UNIT = "sharedbox-sata-watch.service"
+# ports whose controller refused a policy this boot ({host: policy}): a VM's emulated AHCI or a controller without
+# link power management answers "not supported". They are left as they are and never reported as treehouse's
+# failure. In /run: tried again after each restart.
+SATA_LPM_REFUSED = "/run/sharedbox-sata-lpm-refused.json"
 NO_BACKING_DEV = ("autofs", "zfs")   # mounts whose disks /proc/self/mountinfo can't name: treat every port as in use
 
 
@@ -1597,8 +1602,30 @@ def sata_port_use(host_dir, use):
     return ""
 
 
+def sata_lpm_refused():
+    try:
+        with open(SATA_LPM_REFUSED) as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
 def sata_lpm_plan():
-    """[(policy file, current, wanted, why)] for every populated SATA port."""
+    """[(policy file, current, wanted, why)] for every populated SATA port. A port whose controller refused the
+    wanted policy this boot is planned as it is."""
+    out = []
+    refused = sata_lpm_refused()
+    for p, cur, want, why in _sata_lpm_plan():
+        host = os.path.basename(os.path.dirname(p))
+        if want != cur and refused.get(host) == want:
+            out.append((p, cur, cur, f"its controller has no link power management ({why})"))
+        else:
+            out.append((p, cur, want, why))
+    return out
+
+
+def _sata_lpm_plan():
     mode = sata_lpm_mode()
     if mode == "off":
         return []
@@ -1624,15 +1651,29 @@ def sata_lpm_sync():
     """Bring every port to its planned policy: raise first, so a disk just mounted never waits. -> files changed."""
     n = 0
     plan = sorted(sata_lpm_plan(), key=lambda x: x[2] != "max_performance")
+    refused = sata_lpm_refused()
+    before = dict(refused)
     for p, cur, want, _why in plan:
         if cur == want:
             continue
+        host = os.path.basename(os.path.dirname(p))
         try:
             with open(p, "w") as f:
                 f.write(want)
             n += 1
+            refused.pop(host, None)
+        except OSError as e:
+            # a controller without link power management refuses it (EOPNOTSUPP, or EINVAL for a policy it
+            # doesn't know): it stays as it is, noted so the plan and the check stop asking for it
+            if e.errno in (errno.EOPNOTSUPP, errno.EINVAL):
+                refused[host] = want
+    if refused != before:
+        try:
+            fd = os.open(SATA_LPM_REFUSED, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+            with os.fdopen(fd, "w") as f:
+                json.dump(refused, f)
         except OSError:
-            continue   # a controller without link power management refuses it: it stays as it is
+            pass
     return n
 
 
@@ -3482,6 +3523,59 @@ def cmd_apply(a):
             print(f"{getattr(step, '__name__', 'step')}: {e}", file=sys.stderr)
 
 
+REVERT_KEEP = ("sharedbox",)   # under /etc: the owner's settings, which uninstall keeps
+PAM_NOUPDATE_RE = re.compile(r"^(session\s+optional\s+pam_motd\.so\s+motd=/run/motd\.dynamic) noupdate\s*$", re.M)
+
+
+def ours(path):
+    """A file `apply` wrote: its first line is treehouse's marker (apt's preference files need "Explanation:")."""
+    try:
+        with open(path, errors="replace") as f:
+            first = f.readline(512)
+    except OSError:
+        return False
+    return first.startswith((MANAGED, "Explanation: " + MANAGED[2:]))
+
+
+def revert(root="/etc", pam=PAM_SSHD):
+    """Undo `apply` for uninstall.sh: every file under /etc it wrote (first line MANAGED) goes, and the login-message
+    edit of /etc/pam.d/sshd is taken back. What the running system already uses (sysctl values, the watchdog, GRUB's
+    menu once rebuilt) goes back to the distro's defaults at the next restart. Returns the paths removed."""
+    gone = []
+    keep = {os.path.join(root, k) for k in REVERT_KEEP}
+    for d, dirs, files in os.walk(root):
+        dirs[:] = [x for x in dirs if os.path.join(d, x) not in keep and not os.path.islink(os.path.join(d, x))]
+        for n in files:
+            p = os.path.join(d, n)
+            if not os.path.islink(p) and os.path.isfile(p) and ours(p):
+                try:
+                    os.unlink(p)
+                    gone.append(p)
+                except OSError:
+                    pass
+    text = read(pam, None)
+    if text is not None and PAM_NOUPDATE_RE.search(text):
+        new = PAM_NOUPDATE_RE.sub(r"\1", text)
+        tmp = pam + ".sbtmp"
+        with open(tmp, "w") as f:
+            f.write(new + ("" if new.endswith("\n") else "\n"))
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, pam)
+        gone.append(pam + " (login-message edit)")
+    return gone
+
+
+def cmd_revert(a):
+    gone = revert()
+    if any("/grub.d/" in p for p in gone):
+        update_grub()
+    for cmd in (["systemctl", "daemon-reload"], ["udevadm", "control", "--reload"]):
+        subprocess.run(cmd, capture_output=True)
+    for p in gone:
+        print(f"removed {p}")
+    print(f"tuning: {len(gone)} change(s) taken back; the running system follows at the next restart")
+
+
 def main():
     p = argparse.ArgumentParser(prog="sharedbox-tune", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -3502,6 +3596,8 @@ def main():
     x.add_argument("--cmd", default="", help="command to time (default: node -e 0)")
     x.add_argument("--json", action="store_true")
     x.set_defaults(fn=cmd_bench)
+    x = s.add_parser("revert", help="root: take back every file apply wrote (uninstall.sh runs it)")
+    x.set_defaults(fn=cmd_revert)
     x = s.add_parser("sata-watch", help="root: keep SATA link power in step with mounts (the service runs it)")
     x.set_defaults(fn=cmd_sata_watch)
     x = s.add_parser("nic-setup")

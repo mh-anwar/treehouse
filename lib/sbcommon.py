@@ -742,7 +742,7 @@ def user_slice_low(cfg):
             total = int(line.split()[1]) * 1024
     reserve = parse_size(cfg.get("MEMORY_RESERVE") or "3G") or 0
     shared = parse_size(cfg.get("SHARED_MEMORY_MAX") or "0") or 0
-    one = parse_size(cfg.get("MEMORY_LOW") or "0") or 0
+    one = min(parse_size(cfg.get("MEMORY_LOW") or "0") or 0, auto_memory_max(cfg))
     step = 256 << 20
     return max(one, min(auto_memory_max(cfg), (total - 2 * reserve - shared) // step * step), 0)
 
@@ -754,6 +754,13 @@ def user_limits(cfg, rec=None):
         lim.update({k: v for k, v in rec.get("limits", {}).items() if k in LIMIT_KEYS})
     if str(lim.get("MEMORY_MAX", "")).strip().lower() == "auto":
         lim["MEMORY_MAX"] = f"{auto_memory_max(cfg) >> 20}M"
+    # a guarantee above what the account may use at all means nothing (16G on an 8 GB machine): at most MEMORY_MAX
+    try:
+        low, top = parse_size(lim.get("MEMORY_LOW") or ""), parse_size(lim.get("MEMORY_MAX") or "")
+    except ValueError:
+        low = top = None
+    if low and top and low > top:
+        lim["MEMORY_LOW"] = lim["MEMORY_MAX"]
     return lim
 
 

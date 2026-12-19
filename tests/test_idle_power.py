@@ -38,6 +38,7 @@ class FakeTree(unittest.TestCase):
                           ("CPUIDLE_CUR", os.path.join(self.sys, "devices/system/cpu/cpuidle/current_governor")),
                           ("CPUIDLE_AVAIL", os.path.join(self.sys, "devices/system/cpu/cpuidle/available_governors")),
                           ("SATA_LPM_RULE", os.path.join(self.root, "udev/65-sharedbox-sata-lpm.rules")),
+                          ("SATA_LPM_REFUSED", os.path.join(self.root, "run/sata-lpm-refused.json")),
                           ("SESSIONS_DIR", os.path.join(self.root, "run/sessions")),
                           ("CONSOLE_TTY", os.path.join(self.root, "tty1")),
                           ("POWER_CACHE", os.path.join(self.root, "power.json")),
@@ -130,6 +131,27 @@ class SataPorts(FakeTree):
         self.assertEqual(self.policy(2), "max_performance")
         self.assertTrue(tune.read(tune.SATA_LPM_RULE).startswith(tune.MANAGED))
         self.assertIn(["systemctl", "enable", "--now", tune.SATA_WATCH_UNIT], self.cmds)
+        self.assertTrue(tune.check_sata_lpm()[0]["ok"])
+
+    def test_a_port_that_refuses_link_power_management_is_not_reported_as_treehouses_failure(self):
+        """A VM's emulated AHCI (an empty CD drive) answers "not supported": noted for this boot, left as it is, and
+        `box tune` doesn't send an agent to fix it."""
+        import builtins
+        import errno
+        self.nvme_root()
+        self.host(1, "sr0", optical=True)
+        real_open = builtins.open
+
+        def refusing(path, mode="r", *a, **kw):
+            if "w" in mode and str(path).endswith("host1/link_power_management_policy"):
+                raise OSError(errno.EOPNOTSUPP, "Operation not supported")
+            return real_open(path, mode, *a, **kw)
+        os.makedirs(os.path.join(self.root, "run"), exist_ok=True)
+        with mock.patch("builtins.open", refusing):
+            self.assertIn("0 idle", tune.apply_sata_lpm())
+        self.assertEqual(self.policy(1), "max_performance")
+        self.assertEqual(tune.sata_lpm_refused(), {"host1": "med_power_with_dipm"})
+        self.assertIn("no link power management", self.plan()["host1"][1])
         self.assertTrue(tune.check_sata_lpm()[0]["ok"])
 
     def test_disk_mounted_later_goes_back_to_full_speed(self):

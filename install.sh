@@ -102,7 +102,11 @@ python3 -I "$SRC/lib/sbdistro.py" preflight
 for t in setpriv ssh-keygen useradd loginctl du; do
     command -v $t >/dev/null || { echo "missing tool: $t" >&2; exit 1; }
 done
-command -v tailscale >/dev/null || warn "tailscale not found. Set WEB_BIND in $ETC/sharedbox.conf to an IP"
+if ! command -v tailscale >/dev/null; then
+    warn "tailscale not found. Set WEB_BIND in $ETC/sharedbox.conf to an IP"
+elif [[ -z $(tailscale ip -4 2>/dev/null) ]]; then
+    warn "Tailscale isn't signed in yet: the dashboard only starts once it is (tailscale up), and until then its service restarts every 2 minutes"
+fi
 # sshd: never modified here, only checked. Debian names the unit ssh, Arch sshd; Ubuntu may socket-activate it.
 SSHD_UNIT=ssh; systemctl cat ssh.service >/dev/null 2>&1 || SSHD_UNIT=sshd
 systemctl is-active -q "$SSHD_UNIT.service" "$SSHD_UNIT.socket" 2>/dev/null \
@@ -149,7 +153,6 @@ getent passwd sharedbox >/dev/null || do_ useradd --system --no-create-home --ho
 getent group "$SHARED_GROUP" >/dev/null || do_ groupadd --system "$SHARED_GROUP"
 getent passwd "$SHARED_USER" >/dev/null || do_ useradd --system --no-create-home --home-dir "$SHARED_DIR" \
     --shell /usr/sbin/nologin --gid "$SHARED_GROUP" "$SHARED_USER"
-command -v setfacl >/dev/null || warn "setfacl not found (package acl): files friends add to shared servers may not be group-writable"
 
 # ---------- files ----------
 say "files"
@@ -354,6 +357,12 @@ done
 for u in $(getent group "$FRIENDS_GROUP" | cut -d: -f4 | tr ',' ' '); do
     if crontab -l -u "$u" >/dev/null 2>&1; then do_ crontab -r -u "$u"; fi
 done
+# admins' own servers (`box serve`) and T3 start at boot like friends', not at their first sign-in: linger keeps
+# their user manager running from boot (friends get it when their account is made)
+for u in $(echo "$(conf_get ADMIN_USERS)" "$ADMINS" | tr ', ' '\n\n' | sed '/^$/d' | sort -u); do
+    id -u "$u" >/dev/null 2>&1 || continue
+    [[ -e /var/lib/systemd/linger/$u ]] || do_ loginctl enable-linger "$u"
+done
 
 # ---------- tools ----------
 if [[ $TOOLS == 1 ]]; then
@@ -365,9 +374,28 @@ if [[ $TOOLS == 1 ]]; then
     if [[ ${PROFILE:-$(conf_get TOOLS_PROFILE)} == minimal ]]; then say "  profile: minimal (git, build tools, Python/Node/Go/Rust)"
     else say "  profile: full (~3.2 GB: build headers, Tauri/GTK/WebKit, media and documents, more languages, modern tools)"
     fi
+    # Debian/Ubuntu: a fresh image's package lists can be missing or stale, and then about half of the full profile
+    # is "not available". Refresh them (only the lists: nothing is upgraded) when none is from the last day.
+    if [[ $DISTRO_FAMILY == debian && -d /var/lib/apt/lists ]] \
+        && [[ -z $(find /var/lib/apt/lists -maxdepth 1 -name '*_Packages' -mmin -1440 -print -quit 2>/dev/null) ]]; then
+        do_ env DEBIAN_FRONTEND=noninteractive apt-get update -qq || warn "apt-get update failed: some tools may be skipped"
+    fi
     if [[ $APPLY == 1 ]]; then "$LIB/sharedbox-tools" install || warn "some tools failed; rerun: sudo sharedbox-tools install"
     else PYTHONDONTWRITEBYTECODE=1 SHAREDBOX_LIB="$SRC/lib" SHAREDBOX_CONF="$SRC/etc/sharedbox.conf" python3 -I "$SRC/lib/sharedbox-tools" install --dry-run \
         || echo "    would run: sharedbox-tools install"; fi
+fi
+command -v setfacl >/dev/null || warn "setfacl not found (package acl): files friends add to shared servers may not be group-writable"
+# Erlang (full profile) socket-activates epmd on every interface, so anyone on the network can list the Erlang
+# nodes here. Local only: Erlang programs on this machine reach it the same way.
+if [[ -e /usr/lib/systemd/system/epmd.socket || -e /lib/systemd/system/epmd.socket ]]; then
+    if [[ ! -e /etc/systemd/system/epmd.socket.d/60-sharedbox.conf ]]; then
+        do_ install -d -m 755 /etc/systemd/system/epmd.socket.d
+        do_ sh -c 'printf "%s\n" "# treehouse: epmd only on this machine" "[Socket]" "ListenStream=" \
+            "ListenStream=127.0.0.1:4369" > /etc/systemd/system/epmd.socket.d/60-sharedbox.conf'
+        do_ systemctl daemon-reload
+        # rebind now unless an Erlang node is using epmd (then at the next restart)
+        systemctl is-active -q epmd.service 2>/dev/null || do_ systemctl try-restart epmd.socket
+    fi
 fi
 # Retired per-user agent pins (`box updates manual`): request records and notices move from $STATE/agent-pins to
 # $STATE/user-state, and every agent launcher is rewritten to follow <pkg>/current. Idempotent; also runs with
@@ -567,13 +595,13 @@ if ! command -v smartctl >/dev/null; then
         arch) do_ pacman -S --needed --noconfirm smartmontools \
                   || warn "smartmontools not installed (stale sync db? run a full pacman -Syu); reports won't include disk health" ;;
         unknown) warn "smartmontools not installed; reports won't include disk health. Install it with your package manager" ;;
-        *) do_ apt-get install -y --no-install-recommends smartmontools \
+        *) do_ env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends smartmontools \
                || warn "smartmontools not installed; reports won't include disk health" ;;
     esac
 fi
 if [[ ! -s $(conf_get SMTP_PASSWORD_FILE || true) && ! -s $ETC/smtp-password ]]; then
-    warn "email not set up yet: set MAIL_TO in $ETC/sharedbox.conf (or --mail-to), then put a Gmail app"
-    warn "password in $ETC/smtp-password:  sudo install -m 600 /dev/stdin $ETC/smtp-password  (paste, Enter, Ctrl-D)"
+    warn "email not set up yet: set MAIL_TO in $ETC/sharedbox.conf (or --mail-to), then store a Gmail app password"
+    warn "in $ETC/smtp-password the way INSTALL.md step 4 says (a script the owner runs; never pasted into a terminal),"
     warn "then test: sudo sharedbox-health test-email"
 fi
 # ---------- nightly security updates ----------
@@ -650,7 +678,7 @@ if [[ $APPLY == 1 ]]; then
     sharedbox-janitor t3-https || true
     say "refreshing every user's agent rules (janitor run started)"
     say "next: share this machine with friends in the Tailscale admin console, then send them the text from:"
-    say "  sudo sharedbox-admin invite"
+    say "  box invite --note \"<who>\""
 fi
 if [[ $PUBLIC_MODE != cloudflare || -z $PUBLIC_URL ]]; then
     say "optional public access: set up Cloudflare Tunnel + Access:"

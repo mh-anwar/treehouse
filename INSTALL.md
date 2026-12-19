@@ -141,7 +141,8 @@ this machine → **Share…**. `box invite` prints the matching message.
 
 ## 6. Check it works
 - `systemctl is-active sharedbox-web sharedbox-tick.timer sharedbox-janitor.timer`
-- `curl -s http://$(tailscale ip -4 | head -1):8090/healthz` prints `ok`
+- `curl -s http://$(tailscale ip -4 | head -1):8090/healthz` prints `ok`. This is the real check: before
+  Tailscale is signed in the website restarts every 2 minutes and `is-active` can still say "active".
 - `sudo sharedbox-health report | head -40` reads sensibly
 - `box shared ls` runs (as the owner's account) and `sudo sharedbox-admin shared-sync` lists the friends and
   admins in `sbshared` (the group that may edit shared servers)
