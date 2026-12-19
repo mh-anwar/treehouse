@@ -540,7 +540,8 @@ A machine that is turned off, runs out of memory or
 restarts in the middle finishes or undoes its part at its next sync, so the two always end with one main machine. As
 an agent: run it without `--yes`, tell the person what moves, and only after their yes run
 `box machines main NAME --yes`.
-Right after it, move the public site, email and Telegram settings and their token files to NAME, clear them on the
+Right after it, move the public site settings (PUBLIC_*, CF_*, and OWNER_T3_PORT: without it the public site can't
+reach the owner's T3 on NAME), email and Telegram settings and their token files to NAME, clear them on the
 old machine and run the installer on both: until then friends still sign in through the old machine, but invites
 and sign-ups don't work. The public site refuses to start on NAME while Cloudflare or another machine's roster from
 the last 15 minutes shows the old machine still running it (if it can't tell, it leaves the public site as it is); the installer's

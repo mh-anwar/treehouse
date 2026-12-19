@@ -564,6 +564,11 @@ fi
 # Guard answers: 0 go ahead, 10 another machine runs it, anything else couldn't tell (the connector is left as it is:
 # a crash exits 1, and not knowing must never switch the public site off)
 CF_GUARD=0
+# the owner's sign-in on the public site opens their own T3 only when its port is set here (it's easy to leave
+# behind when the public site moves to another machine with the main role)
+if [[ -n $PUBLIC_URL && $PUBLIC_MODE == cloudflare && -n $(conf_get CF_OWNER_EMAILS) && -z $(conf_get OWNER_T3_PORT) ]]; then
+    warn "public site: the owner's T3 port isn't set, so the owner's sign-in can't open their T3 there; set OWNER_T3_PORT (usually 3773) in $ETC/sharedbox.conf and run the installer again"
+fi
 if [[ -n $PUBLIC_URL && $PUBLIC_MODE == cloudflare && -e $CF_ENV ]] && command -v cloudflared >/dev/null \
         && [[ $APPLY == 1 ]]; then
     "$LIB/sharedbox-admin" cloudflare guard "${TAKE_OVER[@]}" || CF_GUARD=$?
