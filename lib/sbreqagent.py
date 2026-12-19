@@ -16,7 +16,10 @@ import json
 import os
 import pwd
 import re
+import shutil
+import stat
 import subprocess
+import tempfile
 
 import sbcommon as sb
 
@@ -112,7 +115,7 @@ def sandbox_argv(user, cmd, timeout=600):
           "/etc/iptables", "/etc/cron.d", "/etc/crontab", "/etc/apt", "/etc/sharedbox", "/etc/sysctl.d",
           "/etc/modprobe.d", "/etc/default", "/etc/tailscale"]
     props = ["ProtectKernelTunables=yes", "ProtectKernelModules=yes", "ProtectKernelLogs=yes", "ProtectClock=yes",
-             "ProtectSystem=yes", "PrivateDevices=yes", f"RuntimeMaxSec={timeout}",
+             "ProtectSystem=yes", "PrivateDevices=yes", f"RuntimeMaxSec={timeout}", "RestrictSUIDSGID=yes",
              "CapabilityBoundingSet=~CAP_NET_ADMIN CAP_SYS_MODULE CAP_SYS_BOOT CAP_SYS_RAWIO CAP_SYS_TIME "
              "CAP_MAC_ADMIN CAP_MAC_OVERRIDE CAP_LINUX_IMMUTABLE",
              "ReadOnlyPaths=" + " ".join("-" + p for p in ro),
@@ -170,7 +173,7 @@ def owner_argv(owner, text, cfg):
               "--json-schema", json.dumps(SCHEMA), "--permission-mode", "dontAsk",
               "--allowedTools", *LOOK_TOOLS, "--disallowedTools", "Edit", "Write", "NotebookEdit", "WebFetch",
               "WebSearch", "Read", "Glob", "Grep", "Task", "Agent", "--no-session-persistence",
-              "--strict-mcp-config", "--setting-sources", "project"]  # cwd /tmp: none, so no allow list widens it
+              "--strict-mcp-config", "--setting-sources", "project"]  # cwd: an empty private folder (agent_dir)
     env = ["env", "-i", f"HOME={owner.pw_dir}", f"USER={owner.pw_name}", f"LOGNAME={owner.pw_name}",
            "PATH=/usr/local/bin:/usr/bin:/bin", "LANG=C.UTF-8", "SHAREDBOX_REQUEST_AGENT=1"]
     return ["runuser", "-u", owner.pw_name, "--"] + env + claude
@@ -199,6 +202,24 @@ def parse(stdout):
             "packages": [str(p).strip().lower() for p in (ans.get("packages") or [])[:20] if str(p).strip()]}
 
 
+AGENT_BASE = "/run/sharedbox-request-agent"
+
+
+def agent_dir(owner, base=None):
+    """An empty folder only the owner can use, for the agent's working directory. Claude Code reads project settings
+    (hooks, allow lists) and CLAUDE.md from its folder and the folders above it, so none of those may be writable by
+    another account: not /tmp, where anyone could plant /tmp/.claude/settings.json or /tmp/CLAUDE.md first."""
+    base = base or AGENT_BASE
+    os.makedirs(base, mode=0o755, exist_ok=True)
+    st = os.lstat(base)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o022:
+        raise OSError(f"{base} isn't a folder only this account can write to")
+    d = tempfile.mkdtemp(prefix="req-", dir=base)
+    if os.geteuid() == 0:
+        os.chown(d, owner.pw_uid, owner.pw_gid)
+    return d
+
+
 def review(cfg, rec, runner=subprocess.run, timeout=900):
     """Ask the agent. (answer dict, "") or (None, why it couldn't decide)."""
     owner = sb.owner_account(cfg)
@@ -206,11 +227,17 @@ def review(cfg, rec, runner=subprocess.run, timeout=900):
         return None, "no owner account to run the request agent as"
     argv = owner_argv(owner, prompt(rec, os.uname().nodename), cfg)
     try:
-        r = runner(argv, cwd="/tmp", stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+        cwd = agent_dir(owner)
+    except OSError as e:
+        return None, f"no private folder for the request agent ({e})"
+    try:
+        r = runner(argv, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
     except FileNotFoundError:
         return None, "Claude Code isn't installed"
     except subprocess.TimeoutExpired:
         return None, f"the request agent took over {timeout // 60} minutes"
+    finally:
+        shutil.rmtree(cwd, ignore_errors=True)
     ans = parse(r.stdout or "")
     if not ans:
         tail = (r.stderr or r.stdout or "").strip().splitlines()[-1:] or [""]
@@ -220,13 +247,89 @@ def review(cfg, rec, runner=subprocess.run, timeout=900):
     return ans, ""
 
 
-def run_commands(user, cmds, runner=subprocess.run):
-    """Check every command first; run them in order only if all pass. (ok, [{cmd, rc, out}], why)."""
+# The account files, checked after the commands ran: the blocklist reads command text, which quoting can get past
+# (`sed -i '/^[s]udo:/s/$/,alice/' /etc/group`). Whatever the text, the only account change a request may make is
+# the asker joining or leaving ordinary groups; anything else is put back.
+ACCOUNT_FILES = ("/etc/passwd", "/etc/shadow", "/etc/group", "/etc/gshadow")
+
+
+def account_snapshot(files=None):
+    out = {}
+    for p in files or ACCOUNT_FILES:
+        try:
+            with open(p, "rb") as f:
+                out[p] = (f.read(), os.stat(p))
+        except OSError:
+            out[p] = (None, None)
+    return out
+
+
+def _members(text):
+    """{group: (password field, gid, frozenset(members))} from /etc/group or /etc/gshadow text."""
+    out = {}
+    for ln in (text or b"").decode("utf-8", "replace").splitlines():
+        f = ln.split(":")
+        if len(f) >= 4 and f[0]:
+            out[f[0]] = (f[1], f[2], frozenset(m for m in f[3].split(",") if m))
+    return out
+
+
+def account_changes(before, after, user):
+    """What changed in the account files beyond `user` joining or leaving ordinary groups ("" when nothing)."""
+    for p in before:
+        old, new = before[p][0], after[p][0]
+        if old == new:
+            continue
+        if not p.endswith(("/group", "/gshadow")) or old is None or new is None:
+            return f"{p} changed"
+        a, b = _members(old), _members(new)
+        if set(a) != set(b):
+            return f"groups were added or removed in {p}"
+        for g in a:
+            pa, ga, ma = a[g]
+            pb, gb, mb = b[g]
+            if (pa, ga) != (pb, gb):
+                return f"group {g} was changed in {p}"
+            moved = ma ^ mb
+            if moved - {user}:
+                return f"other accounts' groups changed in {p}"
+            if moved and g in ADMIN_GROUPS:
+                return f"{user} joined or left {g}, an admin-level group"
+    return ""
+
+
+def restore_accounts(before):
+    """Put the account files back as they were (atomically, with their mode and owner)."""
+    for p, (data, st) in before.items():
+        if data is None:
+            continue
+        tmp = p + ".sbreq"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            os.fchmod(f.fileno(), st.st_mode & 0o7777)
+            if os.geteuid() == 0:
+                os.fchown(f.fileno(), st.st_uid, st.st_gid)
+        os.replace(tmp, p)
+
+
+ADMIN_GROUPS = frozenset(("root", "sudo", "wheel", "adm", "admin", "shadow", "disk", "docker", "lxd", "incus",
+                          "libvirt", "kmem", "sys", "systemd-journal", "tty", "staff"))
+
+
+def run_commands(user, cmds, runner=subprocess.run, files=None):
+    """Check every command first; run them in order only if all pass, then check the account files. (ok,
+    [{cmd, rc, out}], why)."""
     for c in cmds:
         why = forbidden(c)
         if why:
             return False, [], f"blocked `{c[:120]}`: it touches {why}"
-    done = []
+    for c in cmds:   # sharedbox-admin limits only for the asker
+        m = re.search(r"\bsharedbox-admin\s+limits\s+(\S+)", c)
+        if m and m.group(1) != user:
+            return False, [], f"blocked `{c[:120]}`: it changes another account's limits"
+    before = account_snapshot(files)
+    done, ok, why = [], True, ""
     for c in cmds:
         try:
             r = runner(sandbox_argv(user, c), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=660)
@@ -235,6 +338,11 @@ def run_commands(user, cmds, runner=subprocess.run):
             rc, out = 124, "timed out"
         done.append({"cmd": c[:500], "rc": rc, "out": sb.printable(out)})
         if rc != 0:
-            return False, done, f"`{c[:120]}` failed: {sb.printable(out)[-200:] or f'exit {rc}'}"
-    return True, done, ""
+            ok, why = False, f"`{c[:120]}` failed: {sb.printable(out)[-200:] or f'exit {rc}'}"
+            break
+    changed = account_changes(before, account_snapshot(files), user)
+    if changed:
+        restore_accounts(before)
+        return False, done, f"blocked: {changed}, which a request may never do; the account files were put back"
+    return ok, done, why
 

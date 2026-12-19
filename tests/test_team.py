@@ -66,6 +66,50 @@ class TeamTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.post(type="done", task=1, **{"as": "a2"})
 
+    def test_a_stolen_task_tells_the_one_it_was_taken_from(self):
+        self.post(type="task", text="api", **{"as": "a1"})
+        self.post(type="claim", task=1, **{"as": "a1"})
+        ev = self.post(type="claim", task=1, steal=True, **{"as": "a2"})
+        self.assertEqual(ev["stolen_from"], f"{ME}/a1")
+        self.assertNotIn("steal", ev)
+        self.assertTrue(sbteam.relevant(ev, ME, "a1"))       # a1 no longer owns it, and still hears
+        self.assertFalse(sbteam.relevant(ev, ME, "a3"))
+
+    def test_the_crew_wakes_once_per_problem_not_per_minute(self):
+        k = sbteam.reason_key
+        self.assertEqual(k("task #12 claimed by a has had no update for 23m"),
+                         k("task #12 claimed by a has had no update for 1h 5m"))
+        self.assertNotEqual(k("task #12 claimed by a has had no update for 23m"),
+                            k("task #13 claimed by a has had no update for 23m"))
+        self.assertEqual(k("box is busy (load 3.21)"), k("box is busy (load 7.0)"))
+
+    def test_the_repo_s_hooks_and_config_are_root_s_and_rewritten(self):
+        """A member who could write repo.git/hooks or config could run code as every teammate who pushes."""
+        import shutil
+        import subprocess
+        repo = os.path.join(self.tdir, sbteam.REPO)
+        subprocess.run(["git", "init", "-q", "--bare", repo], check=True)
+        with open(os.path.join(repo, "hooks", "pre-receive"), "w") as f:
+            f.write("#!/bin/sh\nevil\n")
+        with open(os.path.join(repo, "config"), "a") as f:
+            f.write("[core]\n\thooksPath = /home/mallory/hooks\n")
+        self.assertTrue(sbteam.lock_repo(repo, []))
+        self.assertEqual(sorted(n for n in os.listdir(os.path.join(repo, "hooks")) if not n.endswith(".sample")), [])
+        with open(os.path.join(repo, "config")) as f:
+            conf = f.read()
+        self.assertNotIn("hooksPath", conf)
+        self.assertIn("autogc = false", conf)
+        self.assertEqual(os.stat(repo).st_mode & 0o7777, 0o2755)
+        link = os.path.join(self.tdir, "linked.git")
+        os.symlink(repo, link)
+        self.assertFalse(sbteam.lock_repo(link, []))           # never through a link a member made
+        shutil.rmtree(os.path.join(repo, "hooks"))
+        os.symlink("/etc", os.path.join(repo, "hooks"))
+        self.assertTrue(sbteam.lock_repo(repo, []))
+        self.assertFalse(os.path.islink(os.path.join(repo, "hooks")))
+        cmd = sbteam.crew_cmd("claude", None, "p", self.tdir)
+        self.assertEqual(cmd[cmd.index("--add-dir") + 1], self.tdir)
+
     def test_lock_conflict(self):
         self.post(type="lock", path="src/app.ts", text="refactor", **{"as": "a1"})
         with self.assertRaises(ValueError):

@@ -265,6 +265,10 @@ def create_user(cfg, name, key, login=None, ts_id=None, node=None, email=None):
             return None, err
     else:
         key = ""
+    if email and email.strip().lower() in sb.owner_emails(cfg):
+        # an account with the owner's email would get the owner's public-site sign-in (friend accounts are looked
+        # up first): never, on any path (a typed email on the Tailscale join page isn't verified)
+        return None, "that email belongs to the owner of this machine"
     reg = sb.registry()
     if ts_id and any(r.get("ts_id") == ts_id for r in reg["users"].values()):
         return None, "this Tailscale account already has a user on this machine"
@@ -916,6 +920,8 @@ def handle_join(cfg, rid, req):
         eerr = "please give your email"
     if not eerr and sb.email_taken(email):
         eerr = "that email already has an account here"
+    if not eerr and email in sb.owner_emails(cfg):
+        eerr = "that email belongs to the owner of this machine"
     if err or kerr or eerr:
         return {"ok": False, "error": err or kerr or eerr}
     rec, err = create_joined(cfg, name, key, who["login"], who["id"], who["node"], email)
@@ -1603,6 +1609,8 @@ def invite_account(cfg, days=None, note=None, by=None, email=None, username=None
     taken = sb.email_taken(email) if email else None
     if taken:
         raise InviteError(f"{email} already belongs to the account {taken}")
+    if email in sb.owner_emails(cfg):
+        raise InviteError(f"{email} is the owner's own sign-in: an invite needs the friend's email")
     if username:
         username = username.strip().lower()
         if username in sb.registry().get("users", {}):

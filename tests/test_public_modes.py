@@ -62,6 +62,25 @@ class PublicModes(unittest.TestCase):
             for mode in ('closed', 'approve', 'invalid'):
                 self.assertFalse(admin.handle_join(dict(cfg, JOIN_MODE=mode), 'id', req)['ok'])
             create.assert_not_called()
+            # the owner's email typed on the join page would get the owner's public-site sign-in: refused
+            with patch.object(sb, 'owner_emails', return_value=['owner@example.com']):
+                res = admin.handle_join(cfg, 'id', dict(req, email='Owner@example.com'))
+            self.assertFalse(res['ok'])
+            self.assertIn('owner', res['error'])
+            create.assert_not_called()
+
+    def test_no_account_ever_gets_the_owner_s_email(self):
+        cfg = dict(sb.DEFAULTS)
+        with patch.object(sb, 'owner_emails', return_value=['owner@example.com']), \
+                patch.object(sb, 'validate_username', return_value=None), \
+                patch.object(admin, 'account_changes_paused', return_value=''), \
+                patch.object(admin, 'next_uid', side_effect=AssertionError('an account would be made')):
+            rec, err = admin.create_user.__wrapped__(cfg, 'mallory', '', email='owner@example.com')
+            self.assertIsNone(rec)
+            self.assertIn('owner', err)
+            with self.assertRaises(admin.InviteError):
+                admin.invite_account(dict(cfg, PUBLIC_URL='https://box.example.org', PUBLIC_MODE='cloudflare'),
+                                     email='owner@example.com')
 
     def test_public_invite_reverifies_jwt_and_bound_email(self):
         cfg = sb.load_config()

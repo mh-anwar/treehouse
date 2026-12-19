@@ -221,7 +221,10 @@ def append(tdir, ev, check=True):
             err = _check(fold(events), ev)
             if err:
                 raise ValueError(err)
-        ev.pop("steal", None)
+        if ev.pop("steal", None) and ev.get("type") == "claim":
+            prev = (fold(events)["tasks"].get(ev.get("task")) or {}).get("owner")
+            if prev and prev != ident(ev.get("by"), ev.get("as", "")):
+                ev["stolen_from"] = prev   # stored, so the one it was taken from hears about it
         stored = {"id": (events[-1]["id"] if events else 0) + 1, "ts": round(time.time(), 3), **ev}
         line = json.dumps(stored, separators=(",", ":"), ensure_ascii=False).encode() + b"\n"
         if data and not data.endswith(b"\n"):
@@ -252,8 +255,8 @@ def relevant(ev, user, label="", mode="me", my_tasks=()):
         return mine or (not to and t == "task") or (to in ("all", "everyone") and t == "msg")
     if t in ("done", "blocked", "release"):
         return ev.get("task") in my_tasks
-    if t in ("claim",) and ev.get("steal"):
-        return ev.get("task") in my_tasks
+    if t == "claim" and ev.get("stolen_from"):
+        return ev["stolen_from"] in (user, ident(user, label)) or ev.get("task") in my_tasks
     return False
 
 
@@ -444,6 +447,92 @@ def _acl(path, members, recursive=False):
         raise RuntimeError(f"setfacl failed: {r.stderr.strip()[:300]}")
 
 
+REPO_CONFIG = """[core]
+\trepositoryformatversion = 0
+\tfilemode = true
+\tbare = true
+\tsharedrepository = 1
+[receive]
+\tdenyNonFastforwards = false
+\tautogc = false
+[gc]
+\tauto = 0
+"""
+
+
+def lock_repo(repo, members):
+    """repo.git stays writable where pushes write (objects, refs), but its hooks and config are root's: a push to a
+    local path runs the hooks (and config's core.hooksPath) as the pusher, so a member who could write them could
+    run code as every teammate who pushes. git's safe.directory check exists to stop exactly that, and `box team
+    clone` adds this repo to it. The top folder becomes read-only for members, so nobody can swap hooks/ or config
+    for their own; with gc off there is never a packed-refs to rewrite there. Members can write the team folder, so
+    everything here goes through file descriptors opened without following links: a repo.git that isn't a real
+    folder of root's is left alone. hooks/ keeps only git's *.sample files, and config is written fresh."""
+    try:
+        fd = os.open(repo, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return False
+    try:
+        if os.fstat(fd).st_uid != 0 and os.geteuid() == 0:
+            return False
+        try:
+            hfd = os.open("hooks", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+        except FileNotFoundError:
+            os.mkdir("hooks", 0o755, dir_fd=fd)
+            hfd = os.open("hooks", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+        except OSError:          # a link or a file where hooks/ should be
+            os.unlink("hooks", dir_fd=fd)
+            os.mkdir("hooks", 0o755, dir_fd=fd)
+            hfd = os.open("hooks", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+        try:
+            for e in os.scandir(hfd):
+                if not e.name.endswith(".sample") or not e.is_file(follow_symlinks=False):
+                    if e.is_dir(follow_symlinks=False):
+                        shutil.rmtree(e.name, dir_fd=hfd)
+                    else:
+                        os.unlink(e.name, dir_fd=hfd)
+                    continue
+                f = os.open(e.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=hfd)
+                try:
+                    if os.geteuid() == 0:
+                        os.fchown(f, 0, 0)
+                    os.fchmod(f, 0o644)
+                finally:
+                    os.close(f)
+            _fd_acl(hfd, ["-b"])
+            if os.geteuid() == 0:
+                os.fchown(hfd, 0, 0)
+            os.fchmod(hfd, 0o755)
+        finally:
+            os.close(hfd)
+        tmp = f".config-{os.getpid()}"
+        cf = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644, dir_fd=fd)
+        with os.fdopen(cf, "w") as f:
+            f.write(REPO_CONFIG)
+        os.replace(tmp, "config", src_dir_fd=fd, dst_dir_fd=fd)
+        if os.geteuid() == 0:
+            os.fchown(fd, 0, 0)
+        os.fchmod(fd, 0o2755)
+        _fd_acl(fd, ["-m", ",".join([f"u:{m}:r-x" for m in members] + ["m::r-x"])])
+        return True
+    finally:
+        os.close(fd)
+
+
+def _fd_acl(fd, args):
+    """setfacl on an open folder (by /proc/self/fd, so never through a name someone else could swap)."""
+    subprocess.run(["setfacl", *args, "--", f"/proc/self/fd/{fd}"], pass_fds=(fd,), capture_output=True)
+
+
+def lock_all_repos(cfg=None):
+    """install.sh: teams made before lock_repo existed."""
+    base = teams_dir(cfg)
+    for name in sorted(os.listdir(base)) if os.path.isdir(base) else []:
+        import sbcommon as sb
+        m = sb.read_json(meta_path(name), {}) or {}
+        lock_repo(os.path.join(base, name, REPO), [x for x in m.get("members") or [] if isinstance(x, str)])
+
+
 def _drop_acl(path, users):
     _run(["setfacl", "-R", "-x", ",".join(f"u:{u},d:u:{u}" for u in users), "--", path])
 
@@ -523,6 +612,7 @@ def handle(cfg, user, req):
         if r.returncode == 0:
             _run(["git", "--git-dir", repo, "config", "receive.denyNonFastForwards", "false"])
             _acl(repo, members, recursive=True)
+            lock_repo(repo, members)
         meta = {"name": name, "members": members, "created_by": user, "created": int(time.time())}
     elif not meta:
         return {"ok": False, "error": f"no team called {name}"}
@@ -534,6 +624,7 @@ def handle(cfg, user, req):
             return {"ok": False, "error": f"not box users: {', '.join(bad)}" if bad else "who? --members a,b"}
         _acl(d, members, recursive=True)
         meta["members"] = list(dict.fromkeys(meta["members"] + members))
+        lock_repo(os.path.join(d, REPO), meta["members"])   # the recursive ACL just reached hooks/ and config too
     elif action == "team-remove":
         _drop_acl(d, members)
         meta["members"] = [m for m in meta["members"] if m not in members]
@@ -735,16 +826,36 @@ def crew_cmd(agent, model, prompt, tdir):
     if agent == "codex":
         return ["codex", "exec", "--skip-git-repo-check", "-C", tdir, "--sandbox", "workspace-write"] \
             + (["-m", model] if model else []) + [prompt]
-    return ["claude", "-p", prompt, "--model", model or "haiku", "--allowedTools",
+    # run from a private folder (crew_cwd), with the team folder added for reading: Claude Code takes project
+    # settings (hooks, allow lists) and CLAUDE.md from its working folder, and every member can write the team's
+    return ["claude", "-p", prompt, "--model", model or "haiku", "--add-dir", tdir, "--allowedTools",
             "Bash(box team:*)", "Bash(box status:*)", "Bash(box issues:*)", "Bash(ps:*)", "Bash(git log:*)",
             "Read", "Grep", "Glob"]
 
 
+def crew_cwd(name, role):
+    """A folder of this account's own (0700), empty of anything a teammate could plant."""
+    d = os.path.join(_state_dir(), f"{name}-{role}-cwd")
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    os.chmod(d, 0o700)
+    return d
+
+
+ACTED_KEEP_S = 3600
+
+
+def reason_key(reason):
+    """What stays the same while a problem lasts: the reason without its changing numbers (task ids and names stay:
+    "#12 has had no update for 23m" and "... for 41m" are one problem, two tasks are two)."""
+    return re.sub(r"(?<![#\w])\d[\d.]*\s*[a-z]{0,3}\b(\s+\d[\d.]*\s*[a-z]{0,3}\b)*", "N", reason)
+
+
 def run_crew(name, tdir, role, agent="claude", model=None, runner=None, max_loops=None):
     gap, per_hour, tick = CREW_DEFAULTS[role]
-    runner = runner or (lambda argv: subprocess.run(argv, cwd=tdir, capture_output=True, text=True, timeout=600,
+    cwd = tdir if agent == "codex" else crew_cwd(name, role)   # codex works in the team folder (-C, its sandbox)
+    runner = runner or (lambda argv: subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=600,
                                                     env=dict(os.environ, BOX_TEAM=name, BOX_TEAM_AS=role)))
-    since, last_run, runs, loops, acted = last_id(tdir), 0.0, [], 0, set()
+    since, last_run, runs, loops, acted = last_id(tdir), 0.0, [], 0, {}
     log = os.path.join(_state_dir(), f"{name}-{role}.log")
     while max_loops is None or loops < max_loops:
         loops += 1
@@ -756,14 +867,16 @@ def run_crew(name, tdir, role, agent="claude", model=None, runner=None, max_loop
         events, _ = read_events(tdir)
         # ignore our own posts, or every post would wake us again
         events_others = [e for e in events if e.get("as") != role]
-        reasons = [r for r in crew_triggers(role, events_others, since) if r not in acted]  # each problem once
         now = time.time()
+        acted = {k: t for k, t in acted.items() if now - t < ACTED_KEEP_S}
+        # each problem once (for an hour): by a key without the numbers that change every look ("for 23m", the load)
+        reasons = [r for r in crew_triggers(role, events_others, since) if reason_key(r) not in acted]
         runs = [t for t in runs if now - t < 3600]
         if not reasons or now - last_run < gap or len(runs) >= per_hour:
             continue  # unseen events stay unseen; they're looked at again next time
         last_run = now
         runs.append(now)
-        acted.update(reasons)
+        acted.update((reason_key(r), now) for r in reasons)
         since = events[-1]["id"] if events else since
         r = runner(crew_cmd(agent, model, crew_prompt(role, name, tdir, reasons), tdir))
         with open(log, "a") as f:

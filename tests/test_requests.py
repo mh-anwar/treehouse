@@ -5,11 +5,15 @@ instead of mailing the owner again on every approve. Stdlib only, no root, no ne
 import importlib.machinery
 import importlib.util
 import os
+import pwd
+import stat
+import subprocess
 import shutil
 import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIB = os.path.join(ROOT, "lib")
@@ -269,6 +273,85 @@ class Blocklist(unittest.TestCase):
             self.assertEqual(a.forbidden(c), "", c)
         for c in bad:
             self.assertNotEqual(a.forbidden(c), "", c)
+
+    def test_account_files_are_checked_after_the_commands_whatever_their_text(self):
+        """The blocklist reads text, which quoting gets past (`[s]udo`): the account files are compared after the
+        commands ran, and anything but the asker joining ordinary groups is put back."""
+        import shutil
+        import sbreqagent as a
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        files = {n: os.path.join(d, n) for n in ("passwd", "shadow", "group", "gshadow")}
+        base = {"passwd": "root:x:0:0::/root:/bin/sh\nada:x:1001:1001::/home/ada:/bin/sh\n",
+                "shadow": "root:*:1::::::\nada:*:1::::::\n",
+                "group": "sudo:x:27:bob\nkvm:x:108:\nada:x:1001:\n",
+                "gshadow": "sudo:!::bob\nkvm:!::\nada:!::\n"}
+
+        def reset():
+            for n, t in base.items():
+                with open(files[n], "w") as f:
+                    f.write(t)
+
+        def runner(edit):
+            def run(argv, **kw):
+                edit()
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            return run
+
+        def rewrite(name, old, new):
+            def edit():
+                with open(files[name]) as f:
+                    t = f.read()
+                with open(files[name], "w") as f:
+                    f.write(t.replace(old, new))
+            return edit
+        cmd = ["sed -i '/^[s]udo:/s/$/,ada/' /etc/group"]
+        self.assertEqual(a.forbidden(cmd[0]), "")     # the text check alone lets it through
+        for edit, ok in ((rewrite("group", "kvm:x:108:", "kvm:x:108:ada"), True),
+                         (rewrite("group", "sudo:x:27:bob", "sudo:x:27:bob,ada"), False),
+                         (rewrite("group", "kvm:x:108:", "kvm:x:108:carol"), False),
+                         (rewrite("passwd", "1001:1001", "0:0"), False),
+                         (rewrite("gshadow", "kvm:!::", "kvm:secret::"), False)):
+            reset()
+            res, _done, why = a.run_commands("ada", cmd, runner=runner(edit), files=list(files.values()))
+            self.assertEqual(res, ok, why)
+            if not ok:
+                self.assertIn("put back", why)
+                for n, t in base.items():
+                    with open(files[n]) as f:
+                        self.assertEqual(f.read(), t, n)
+
+    def test_limits_only_for_the_asker(self):
+        import sbreqagent as a
+        ok, _d, why = a.run_commands("ada", ["/usr/lib/sharedbox/sharedbox-admin limits bob TASKS_MAX=8192"],
+                                     runner=lambda *x, **k: self.fail("ran"))
+        self.assertFalse(ok)
+        self.assertIn("another account", why)
+
+    def test_the_agent_runs_in_a_private_empty_folder(self):
+        import shutil
+        import sbreqagent as a
+        base = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, base, True)
+        me = pwd.getpwuid(os.getuid())
+        d = a.agent_dir(me, base=os.path.join(base, "agents"))
+        self.assertEqual(os.listdir(d), [])
+        self.assertEqual(stat.S_IMODE(os.stat(d).st_mode), 0o700)
+        os.chmod(os.path.join(base, "agents"), 0o777)   # a folder others can write to is refused
+        with self.assertRaises(OSError):
+            a.agent_dir(me, base=os.path.join(base, "agents"))
+        seen = {}
+
+        def runner(argv, cwd=None, **kw):
+            seen["cwd"] = cwd
+            return subprocess.CompletedProcess(argv, 0, "{}", "")
+        with mock.patch.object(a, "AGENT_BASE", os.path.join(base, "fresh")), \
+                mock.patch.object(a.sb, "owner_account", lambda cfg: me):
+            a.review({}, {"id": "r1", "user": "ada", "kind": "text", "text": "x"}, runner=runner)
+        self.assertTrue(seen["cwd"].startswith(os.path.join(base, "fresh")))
+        self.assertFalse(os.path.exists(seen["cwd"]))   # removed afterwards
+        with open(os.path.join(ROOT, "systemd", "sharedbox-requests.service")) as f:
+            self.assertIn("PrivateTmp=yes", f.read())
 
     def test_parse(self):
         import json

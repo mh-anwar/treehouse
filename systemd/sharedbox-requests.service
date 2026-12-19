@@ -6,3 +6,6 @@ Type=oneshot
 ExecStart=/usr/lib/sharedbox/sharedbox-admin process-requests
 # package installs can be slow; each one is capped in sharedbox-admin too
 TimeoutStartSec=2h
+# the request agent runs as the owner from here: a /tmp of its own, so nothing another account put in the shared
+# /tmp is ever read as its settings or instructions
+PrivateTmp=yes
