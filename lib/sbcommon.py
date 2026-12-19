@@ -3,6 +3,8 @@
 Everything here is stdlib-only and safe to import from unprivileged code.
 """
 
+import contextlib
+import fcntl
 import hashlib
 import hmac
 import json
@@ -12,6 +14,7 @@ import grp
 import re
 import subprocess
 import tempfile
+import threading
 import time
 
 import sbrunning
@@ -549,6 +552,60 @@ def modern_tools_on(cfg):
     """The modern tools outside the distro (sharedbox-tools MODERN_NPM/MODERN_UV): full profile and TOOLS_MODERN."""
     off = str(cfg.get("TOOLS_MODERN", "1")).strip().lower() in ("0", "no", "off", "")
     return tools_profile(cfg) == "full" and not off
+
+
+def open_lock(path, mode=0o600):
+    """An fd for flock on `path`, created `mode` (0600) and never through a symlink. flock works on a read-only
+    handle, so a lock file other accounts can open is one they can hold forever: root's lock files must be 0600.
+    An existing file with looser bits that this process owns is tightened (fds opened before stay open: install.sh
+    replaces such files once)."""
+    d = os.path.dirname(path)
+    if d:
+        os.makedirs(d, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, mode)
+    try:
+        st = os.fstat(fd)
+        if st.st_mode & 0o7777 != mode and st.st_uid == os.geteuid():
+            os.fchmod(fd, mode)
+    except OSError:
+        os.close(fd)
+        raise
+    return fd
+
+
+_lock_threads = {}
+_lock_threads_mu = threading.Lock()
+
+
+@contextlib.contextmanager
+def file_lock(path, wait=None, poll=0.2, mode=0o600, sleep=time.sleep):
+    """Exclusive lock on `path` for this thread and this process: one thread here (flock alone doesn't keep a
+    process's threads apart) and one process at a time. wait=None waits forever; otherwise raises TimeoutError
+    after `wait` seconds (wait=0: one try). The file is made by open_lock (0600, no symlinks)."""
+    with _lock_threads_mu:
+        tl = _lock_threads.setdefault(os.path.abspath(path), threading.Lock())
+    deadline = None if wait is None else time.monotonic() + wait
+    if not tl.acquire(timeout=-1 if wait is None else max(0, wait)):
+        raise TimeoutError(f"{path} is busy")
+    try:
+        fd = open_lock(path, mode)
+        try:
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | (0 if deadline is None else fcntl.LOCK_NB))
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"{path} is busy") from None
+                    sleep(poll)
+            try:
+                yield fd
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+    finally:
+        tl.release()
 
 
 def write_json(path, data, mode=0o644, owner=None):
@@ -1305,11 +1362,18 @@ CONF_VALUE_RE = re.compile(r"[A-Za-z0-9 ._:/@,+%=-]*")
 def set_config(updates, path=None):
     """Set KEY=VALUE lines in sharedbox.conf in place: comments, order and other keys are kept. The first
     KEY= line is rewritten (later duplicates dropped, since the last one would win); new keys are appended.
-    Atomic, and the file keeps its mode and owner."""
+    Atomic, and the file keeps its mode and owner. One writer at a time (a 0600 lock file next to it): the admin
+    daemon, fed-sync and a hand-over's jobs all write it, and a lost write could leave two main machines or none."""
     path = path or CONF_PATH
     for k, v in updates.items():
         if not re.fullmatch(r"[A-Z][A-Z0-9_]*", k) or not CONF_VALUE_RE.fullmatch(str(v)):
             raise ValueError(f"refusing to write {k}: unexpected characters in the value")
+    d, base = os.path.split(path)
+    with file_lock(os.path.join(d, "." + base + ".lock"), wait=120):
+        _set_config(updates, path)
+
+
+def _set_config(updates, path):
     try:
         with open(path) as f:
             lines = f.read().splitlines()

@@ -316,6 +316,21 @@ do_ install -d -m 1733 "$STATE/shared-drop"
 do_ install -d -m 1733 "$STATE/crashes"
 do_ install -d -m 711 "$STATE/shared-replies"
 [[ -e $STATE/shared.json ]] || do_ sh -c "echo '{}' > $STATE/shared.json"
+# root's lock files are 0600 now (sbcommon.open_lock): flock works on a read-only handle, so any account that could
+# open one could hold it forever and freeze account changes. Older versions made them 0644: tighten them, and
+# replace one that another account holds right now (it then holds nothing; root's next user makes a fresh one).
+for d in "$STATE" "$STATE/fed" /opt/sharedbox/agents; do
+    [[ -d $d ]] || continue
+    while IFS= read -r -d '' f; do
+        do_ chmod 600 "$f"
+        ino=$(stat -c %i "$f") other=0
+        for pid in $(awk -v i=":$ino" '$6 ~ i"$" {print $5}' /proc/locks); do
+            [[ $(stat -c %u "/proc/$pid" 2>/dev/null) =~ ^[1-9] ]] && other=1
+        done
+        if [[ $other == 1 ]]; then do_ rm -f "$f"; fi
+    done < <(find "$d" -maxdepth 1 -name '*.lock' -type f -user root -perm /077 -print0)
+done
+[[ -f /opt/sharedbox/uv-tools/.lock ]] && do_ chmod 600 /opt/sharedbox/uv-tools/.lock
 # shared servers' code: members only (it may hold the servers' secrets); the janitor never looks here
 do_ install -d -m 750 -o root -g "$SHARED_GROUP" "$SHARED_DIR" "$SHARED_DIR/.trash"
 # the code folders belong to SHARED_USER, so git would call friends' checkouts there "dubious ownership"
