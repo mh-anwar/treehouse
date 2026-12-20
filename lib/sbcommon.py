@@ -1766,7 +1766,9 @@ def migrate_user_state():
     shutil.rmtree(old)
 
 
-PKG_COMMS = {"dpkg", "apt", "apt-get", "aptitude", "unattended-upgr", "pacman", "apt.systemd.dai"}
+# comm names are cut at 15 characters: "switch-to-confi" is NixOS's switch-to-configuration
+PKG_COMMS = {"dpkg", "apt", "apt-get", "aptitude", "unattended-upgr", "pacman", "apt.systemd.dai",
+             "nixos-rebuild", "switch-to-confi"}
 PKG_LOCKS = ("/var/lib/dpkg/lock-frontend", "/var/lib/dpkg/lock", "/var/lib/pacman/db.lck")
 
 
