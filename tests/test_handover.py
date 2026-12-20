@@ -324,7 +324,7 @@ class TunnelGuard(unittest.TestCase):
         with open(os.path.join(ROOT, "install.sh")) as fh:
             text = fh.read()
         i = text.index('cloudflare guard "${TAKE_OVER[@]}"')
-        self.assertLess(i, text.index("do_ systemctl enable sharedbox-cloudflared.service"))
+        self.assertLess(i, text.index("sb_enable sharedbox-cloudflared.service"))
         self.assertIn("--take-over-public-site) TAKE_OVER=(--take-over)", text)
         refused = text[text.index("not started on this machine because another machine runs it"):]
         self.assertLess(refused.index("disable --now sharedbox-cloudflared.service"), refused.index("\nelif"))

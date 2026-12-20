@@ -29,6 +29,13 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+if os.environ.get("SHAREDBOX_LIB", HERE) not in sys.path:
+    sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", HERE))
+try:  # where treehouse's own units and drop-ins live (/etc/systemd/system.attached on NixOS), lib/sbunits.py
+    import sbunits
+    UNIT_DIR = sbunits.unit_dir()
+except Exception:
+    sbunits, UNIT_DIR = None, "/etc/systemd/system"
 SYSCTL_INSTALLED = "/etc/sysctl.d/60-sharedbox-*.conf"
 SYSCTL_REPO = os.path.join(os.path.dirname(HERE), "etc", "sysctl-*.conf")  # running from a checkout
 
@@ -74,6 +81,8 @@ def systemd_active(unit):
 
 
 def systemd_enabled(unit):
+    if sbunits is not None and sbunits.dropin_mode():
+        return sbunits.is_enabled(unit, run=subprocess.run)
     try:
         return subprocess.run(["systemctl", "is-enabled", "--quiet", unit], timeout=10).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
@@ -1321,10 +1330,18 @@ def check_ssh():
 
 
 # ssh and Tailscale are the last things the kernel may kill: the machine stays reachable through a memory crunch.
+def enable_units(units, now=False):
+    """systemctl enable [--now] for treehouse's own units (drop-in enabling on NixOS). Returns the exit code."""
+    if sbunits is not None:
+        return sbunits.enable(units, now=now, run=subprocess.run)
+    return subprocess.run(["systemctl", "enable", *(["--now"] if now else []), *units],
+                          capture_output=True).returncode
+
+
 # System Docker's daemons too (where installed): losing dockerd takes every container's networking and logs with it.
 # Containers don't inherit this: Docker sets each container's own score (0, or 900 for test/build jobs).
 OOM_KEEP = ("ssh.service", "tailscaled.service", "docker.service", "containerd.service")
-UNIT_DIRS = ("/etc/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system")
+UNIT_DIRS = tuple(dict.fromkeys((UNIT_DIR, "/etc/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system")))
 
 
 def unit_installed(unit):
@@ -1337,7 +1354,7 @@ def apply_oom_keep():
     # ssh gets no OOMScoreAdjust: sshd protects itself (-1000) and hands the unit's value down to every login, so
     # -900 there made anything started over SSH (builds, tests, other machines' jobs) outlive T3's agents
     changed = [u for u in OOM_KEEP if unit_installed(u)
-               and write_if_changed(f"/etc/systemd/system/{u}.d/60-sharedbox-oom.conf",
+               and write_if_changed(f"{UNIT_DIR}/{u}.d/60-sharedbox-oom.conf",
                                                        f"{MANAGED}\n[Service]\n"
                                                        + ("" if u == "ssh.service" else "OOMScoreAdjust=-900\n")
                                                        + "ManagedOOMPreference=omit\n")]
@@ -1701,10 +1718,9 @@ def apply_sata_lpm():
     idle = sum(w == SATA_IDLE_POLICY for _p, _c, w, _y in plan)
     if mode == "auto":
         # only when needed: `enable` reloads systemd, which every boot would pay for nothing
-        enabled = subprocess.run(["systemctl", "is-enabled", "--quiet", SATA_WATCH_UNIT], capture_output=True)
         active = subprocess.run(["systemctl", "is-active", "--quiet", SATA_WATCH_UNIT], capture_output=True)
-        if enabled.returncode != 0:
-            subprocess.run(["systemctl", "enable", "--now", SATA_WATCH_UNIT], capture_output=True)
+        if not systemd_enabled(SATA_WATCH_UNIT):
+            enable_units([SATA_WATCH_UNIT], now=True)
         elif active.returncode != 0:
             subprocess.run(["systemctl", "start", SATA_WATCH_UNIT], capture_output=True)
     if mode == "save":
@@ -2256,7 +2272,7 @@ def check_docker_pasta():
 
 # Off-peak fstrim: Samsung 850/860 EVO SSDs trigger the Linux noncqtrim quirk, so running fstrim during active
 # hours stalls disk I/O to 80%+ for minutes. Schedule it right before the Sunday 04:00 maintenance window.
-FSTRIM_DROPIN = "/etc/systemd/system/fstrim.timer.d/60-sharedbox-offpeak.conf"
+FSTRIM_DROPIN = f"{UNIT_DIR}/fstrim.timer.d/60-sharedbox-offpeak.conf"
 FSTRIM_BODY = (
     f"{MANAGED}: run SSD trim right before Sunday 04:00 maintenance so noncqtrim drives don't stall active agents\n"
     "[Timer]\n"
@@ -3469,8 +3485,7 @@ def apply_jobs():
         os.close(fd)
         os.chmod(JOBS_LOCK, 0o644)   # everyone opens it read-only for flock
     subprocess.run(["systemctl", "daemon-reload"], capture_output=True)
-    r = subprocess.run(["systemctl", "enable", "--now", "sharedbox-agent-guard.service"], capture_output=True)
-    if r.returncode:
+    if enable_units(["sharedbox-agent-guard.service"], now=True):
         done.append("agent-guard didn't start (journalctl -u sharedbox-agent-guard)")
     return "heavy jobs: " + (", ".join(done) or "set")
 

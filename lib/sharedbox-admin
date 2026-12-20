@@ -68,12 +68,13 @@ import sbmsg  # noqa: E402
 import sbwhere  # noqa: E402
 import sbtelegram  # noqa: E402
 import sbconnect  # noqa: E402
+import sbunits  # noqa: E402
 import sbfed  # noqa: E402
 import sbrunning  # noqa: E402
 import sbpower  # noqa: E402
 import sbrecord  # noqa: E402
 
-SYSTEMD_DIR = "/etc/systemd/system"
+SYSTEMD_DIR = sbunits.unit_dir()   # /etc/systemd/system; /etc/systemd/system.attached on NixOS
 MANAGED_PROPS = {
     "CPU_WEIGHT": "CPUWeight",
     "IO_WEIGHT": "IOWeight",
@@ -279,7 +280,7 @@ def create_user(cfg, name, key, login=None, ts_id=None, node=None, email=None):
     uid = next_uid(cfg)
     gecos = f"sharedbox {login or ''}".strip()
     run(["useradd", "--create-home", "--uid", str(uid), "--user-group",
-         "--groups", cfg["FRIENDS_GROUP"], "--shell", "/bin/bash",
+         "--groups", cfg["FRIENDS_GROUP"], "--shell", sb.bash_path(),
          "--comment", gecos, "-K", "HOME_MODE=0700", name])
     run(["usermod", "-p", "*", name])  # no password; key-only login
     add_to_shared(cfg, name)  # before their user manager starts, so their sessions have the group
@@ -652,7 +653,7 @@ def telegram_setup(cfg, token, by="root"):
     os.replace(tmp, path)
     sbtelegram._save(sbtelegram.bot_info_path(sb), {"username": me.get("username"), "ok": True,
                                                     "checked": int(time.time())}, 0o644)
-    run(["systemctl", "enable", TELEGRAM_UNIT], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    sbunits.enable([TELEGRAM_UNIT])
     run(["systemctl", "restart", TELEGRAM_UNIT], check=False)
     sb.log_event("telegram_setup", by, bot=me.get("username"))
     return {"ok": True, "bot": me.get("username"),
@@ -660,8 +661,7 @@ def telegram_setup(cfg, token, by="root"):
 
 
 def telegram_off(cfg, by="root"):
-    run(["systemctl", "disable", "--now", TELEGRAM_UNIT], check=False, stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL)
+    sbunits.disable([TELEGRAM_UNIT], now=True)
     for p in (cfg["TELEGRAM_TOKEN_FILE"], sbtelegram.bot_info_path(sb)):
         try:
             os.unlink(p)
@@ -1869,7 +1869,8 @@ def cloudflare_enable(cfg, take_over=False):
                 "# from https://<team>.cloudflareaccess.com/cdn-cgi/access/certs, so it needs outbound HTTPS.\n"
                 "[Service]\nIPAddressDeny=\n")
     daemon_reload()
-    run(["systemctl", "enable", "sharedbox-cloudflared.service", "sharedbox-gate.service"])
+    if sbunits.enable(["sharedbox-cloudflared.service", "sharedbox-gate.service"]) != 0:
+        die("couldn't enable sharedbox-cloudflared and sharedbox-gate (see journalctl)")
     run(["systemctl", "restart", "sharedbox-cloudflared.service", "sharedbox-gate.service"])
     run(["systemctl", "restart", "sharedbox-web.service"], check=False)
     print("cloudflared, sharedbox-gate and sharedbox-web (re)started")
@@ -3499,7 +3500,7 @@ def mirror_create(cfg, name, uid, home_box):
         raise FriendError(f"uid {uid} outside the friends' range")
     run(["groupadd", "--gid", str(uid), name])
     run(["useradd", "--create-home", "--uid", str(uid), "--gid", str(uid), "--groups", cfg["FRIENDS_GROUP"],
-         "--shell", "/bin/bash", "--comment", f"sharedbox copy from {home_box}", "-K", "HOME_MODE=0700", name])
+         "--shell", sb.bash_path(), "--comment", f"sharedbox copy from {home_box}", "-K", "HOME_MODE=0700", name])
     run(["usermod", "-p", "*", name])
     add_to_shared(cfg, name)
     pw = pwd.getpwnam(name)

@@ -1769,6 +1769,15 @@ def migrate_user_state():
 # comm names are cut at 15 characters: "switch-to-confi" is NixOS's switch-to-configuration
 PKG_COMMS = {"dpkg", "apt", "apt-get", "aptitude", "unattended-upgr", "pacman", "apt.systemd.dai",
              "nixos-rebuild", "switch-to-confi"}
+# The login shell for accounts treehouse creates. On NixOS /bin/bash only exists through envfs, which sshd's
+# shell check doesn't accept ("shell /bin/bash does not exist"), so use the system profile's real path there.
+NIXOS_BASH = "/run/current-system/sw/bin/bash"
+
+
+def bash_path():
+    return NIXOS_BASH if os.path.exists(NIXOS_BASH) else "/bin/bash"
+
+
 PKG_LOCKS = ("/var/lib/dpkg/lock-frontend", "/var/lib/dpkg/lock", "/var/lib/pacman/db.lck")
 
 

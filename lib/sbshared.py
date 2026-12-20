@@ -21,8 +21,9 @@ import tempfile
 import time
 
 import sbcommon as sb
+import sbunits
 
-SYSTEMD_DIR = "/etc/systemd/system"
+SYSTEMD_DIR = sbunits.unit_dir()   # /etc/systemd/system; /etc/systemd/system.attached on NixOS
 SLICE = "sharedbox-shared.slice"
 NAME_RE = re.compile(r"^[a-z][a-z0-9-]{1,30}$")
 ACTIONS = ("create", "describe", "set", "start", "stop", "restart", "rm", "logs")
@@ -304,6 +305,10 @@ def _free_port(cfg, reg, want=None, keep=None, busy=()):
 
 
 def _sctl(*args):
+    if args and args[0] in ("enable", "disable") and sbunits.dropin_mode():
+        units = [a for a in args[1:] if a != "--now"]
+        rc = (sbunits.enable if args[0] == "enable" else sbunits.disable)(units, now="--now" in args)
+        return rc == 0, "" if rc == 0 else f"systemctl {args[0]} failed"
     r = _run(["systemctl", *args])
     return r.returncode == 0, (r.stderr or r.stdout).strip()[-400:]
 

@@ -264,7 +264,11 @@ def unit_active(unit):
 
 
 def unit_enabled(unit):
-    return subprocess.run(["systemctl", "is-enabled", "--quiet", unit]).returncode == 0
+    try:
+        import sbunits   # treehouse's own units are enabled by drop-ins on NixOS
+        return sbunits.is_enabled(unit)
+    except ImportError:   # an older installed lib without it
+        return subprocess.run(["systemctl", "is-enabled", "--quiet", unit]).returncode == 0
 
 
 def healthy(cfg):
