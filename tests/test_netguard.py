@@ -541,6 +541,8 @@ class WifiSetupRerun(unittest.TestCase):
                    mock.patch.object(ng, "wifi_ifaces", lambda: ["wlan0"]),
                    mock.patch.object(ng, "link_works", mock.Mock(side_effect=[True] + [False] * 50)),
                    mock.patch.object(ng, "netplan_generate", lambda: (True, "")),
+                   # what it makes of the file above; needs PyYAML, which not every python3 has (test_split_netplan)
+                   mock.patch.object(ng, "split_netplan", lambda text: (None, True)),
                    mock.patch.object(ng, "systemctl", lambda *a: started.append(a)),
                    mock.patch.object(ng, "run", lambda *a, **k: None),
                    mock.patch.object(ng, "WIFI_SETUP_WAIT_S", 0),

@@ -33,7 +33,7 @@ SERVICE = ("[Unit]\nDescription=s\n[Service]\nExecStart=/bin/true\n"
 class Classic(unittest.TestCase):
     def test_debian_and_arch_unchanged(self):
         for fam in ("debian", "arch", "unknown"):
-            self.assertEqual(sbunits.unit_dir(fam), "/etc/systemd/system")
+            self.assertEqual(sbunits.unit_dir(fam), sbunits.ETC)
             rec = Recorder()
             sbunits.enable(["a.timer", "b.service"], now=True, fam=fam, run=rec)
             sbunits.disable(["a.timer"], fam=fam, run=rec)
@@ -53,7 +53,8 @@ class NixOS(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_unit_dir(self):
-        self.assertEqual(sbunits.unit_dir("nixos"), "/etc/systemd/system.attached")
+        self.assertEqual(sbunits.unit_dir("nixos"), sbunits.ATTACHED)
+        self.assertEqual(sbtestenv.REAL_UNIT_DIRS, ("/etc/systemd/system", "/etc/systemd/system.attached"))
 
     def test_enable_writes_wants_dropins_for_every_install_target(self):
         rec = Recorder()

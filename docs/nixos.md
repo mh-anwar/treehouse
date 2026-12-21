@@ -424,6 +424,7 @@ such a machine over.
 | `recovery-initrd-ssh` | SSH into the initrd during a held boot |
 | `switch-rollback` | `treehouse-switch` to a version that cuts SSH: switched back by itself |
 | `moved-drive` | A promoted machine whose removable path holds a shim + fbx64 stand-in for the old system: with empty NVRAM it lands on the old system (the bug); after a switch, empty NVRAM boots NixOS and the firmware entry is re-created; fbx64's entry ahead of it is moved back; the old system boots from the menu; a full EFI partition leaves the old loader intact |
+| `unit-suite` | The unit suite and the gate test pass when the owner runs them on a treehouse machine, and change none of its units |
 | `convert` | An Ubuntu-like VM with treehouse data: harden, prepare (boot order and old EFI files unchanged), one-time boots return to the old system, the trial NixOS sees the same homes, host keys and accounts, promote |
 
 ## 10. Known limits

@@ -476,7 +476,8 @@ class Snap(unittest.TestCase):
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
-        self.saved = (tune.subprocess.run, tune.tune_setting, tune.SNAP_DIR, tune.SNAP_PIN)
+        self.saved = (tune.subprocess.run, tune.tune_setting, tune.SNAP_DIR, tune.SNAP_PIN, tune.DPKG_QUERY)
+        tune.DPKG_QUERY = sys.executable   # snap checks only run where dpkg is
         self.setting, self.cmds, self.installed = {}, [], True
         self.plan = "Purg ubuntu-server-minimal [1.5]\nPurg snapd [2.78]\n"
         tune.tune_setting = lambda key, default="auto": self.setting.get(key, default)
@@ -503,7 +504,7 @@ class Snap(unittest.TestCase):
         tune.subprocess.run = fake_run
 
     def tearDown(self):
-        tune.subprocess.run, tune.tune_setting, tune.SNAP_DIR, tune.SNAP_PIN = self.saved
+        tune.subprocess.run, tune.tune_setting, tune.SNAP_DIR, tune.SNAP_PIN, tune.DPKG_QUERY = self.saved
 
     def test_seeded_snaps_only_removed_and_pinned(self):
         self.assertEqual(tune.installed_snaps(), ["core24", "hwctl", "snapd"])

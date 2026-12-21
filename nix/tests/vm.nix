@@ -17,6 +17,8 @@
 #               gives bad versions another try and reboots
 #  moved-drive  a drive moved to another PC (empty NVRAM) boots NixOS, not the old system's shim on the removable
 #               path; the firmware entry is re-created; the old system stays reachable
+#  unit-suite   the unit suite (tests/) and the gate test, run by the owner on a real treehouse machine: /etc is
+#               NixOS's, programs are not in /usr/bin, and nothing in /etc/systemd may change
 let
   keyPair = name: pkgs.runCommand name { nativeBuildInputs = [ pkgs.openssh ]; } ''
     mkdir $out; ssh-keygen -q -t ed25519 -N "" -C ${name} -f $out/id
@@ -28,8 +30,17 @@ let
   initrdKey = builtins.unsafeDiscardStringContext "${initrdKeyDir}/id";
   clientPub = lib.fileContents "${clientKey}/id.pub";
 
-  base = { config, pkgs, lib, ... }: {
+  # core.nix's /usr/bin (every system program, whatever the caller's PATH). In a VM the envfs module replaces all of
+  # fileSystems, so without this the tests ran with NixOS's stock /usr/bin, which has only env and sh.
+  treehouseModule = {
     imports = [ self.nixosModules.default ];
+    fileSystems = lib.mkVMOverride {
+      "/usr/bin".options = lib.mkOverride 9 [ "bind-mount=/bin" "fallback-path=/run/treehouse-bin" "nofail" ];
+    };
+  };
+
+  base = { config, pkgs, lib, ... }: {
+    imports = [ treehouseModule ];
     virtualisation = {
       useBootLoader = true;
       useEFIBoot = true;
@@ -666,6 +677,45 @@ let
           assert landed() == "nixos"
     '';
   };
+  # The same tests lint.yml runs on Ubuntu. They must not depend on, or write to, the machine they run on; on NixOS
+  # treehouse enables units by writing files, so a test that forgets to fake that shows up only here.
+  unitSuiteTest = pkgs.testers.runNixOSTest {
+    name = "treehouse-unit-suite";
+    nodes.machine = { pkgs, ... }: {
+      imports = [ treehouseModule ];
+      virtualisation = { memorySize = 3072; cores = 4; };
+      system.switch.enable = true;
+      networking.hostName = "birchbox";   # the default, "machine", is a word the bug reports use
+      services.treehouse = {
+        enable = true;
+        owner = "ada";
+        devbox.enable = false;
+        recovery.enable = false;    # boots without a boot loader: only the running system matters here
+        rescue.enable = false;
+        memory.swapSizeGB = 0;
+        settings = { WEB_BIND = "127.0.0.1"; AUTO_UPDATE = "0"; };
+      };
+      services.smartd.enable = lib.mkForce false;
+      # what the tests otherwise skip for want of a program
+      environment.systemPackages = [
+        (lib.hiPrio (pkgs.python3.withPackages (p: [ p.pyyaml ])))
+        pkgs.git pkgs.openssl pkgs.restic pkgs.acl pkgs.grub2
+      ];
+    };
+    testScript = ''
+      machine.wait_for_unit("multi-user.target")
+      # its first run writes treehouse's own units
+      machine.wait_until_succeeds("test \"$(systemctl show -p ActiveState --value treehouse-setup.service)\" = active", timeout=600)
+      machine.succeed("cp -r ${self} /home/ada/src && chmod -R u+w /home/ada/src && chown -R ada /home/ada/src")
+      units = "find /etc/systemd/system /etc/systemd/system.attached | sort"
+      before = machine.succeed(units)
+      run = "su - ada -c 'cd src && {} 2>&1'"
+      print(machine.succeed(run.format("python3 -m unittest discover -s tests"), timeout=1500))
+      print(machine.succeed(run.format("python3 tests/e2e_gate.py ."), timeout=300))
+      after = machine.succeed(units)
+      assert after == before, f"a test changed this machine's units: {set(after.split()) ^ set(before.split())}"
+    '';
+  };
 in
 {
   vm-basics = mkTest "basics" [ "basics" ] [ "extrapkg" ];
@@ -677,4 +727,5 @@ in
   vm-all-bad = mkTest "all-bad" [ "allbad" ] [ "unreachable" ];
   vm-rescue-image = rescueImageTest;
   vm-moved-drive = movedDriveTest;
+  vm-unit-suite = unitSuiteTest;
 }

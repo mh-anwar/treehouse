@@ -2,10 +2,13 @@
 import hashlib
 import json
 from pathlib import Path
+import os
 import sys
 import tempfile
 import unittest
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import sbtestenv  # noqa: E402,F401  (first: shared conf/state for the run)
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import sbcommon as sb
 import sbretired

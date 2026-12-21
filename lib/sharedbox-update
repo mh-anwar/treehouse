@@ -348,6 +348,10 @@ NIXOS_FLAKE = os.environ.get("TREEHOUSE_FLAKE", "/etc/nixos")
 UPSTREAM = "mh-anwar/treehouse"
 
 
+def nixos():
+    return os.path.exists("/etc/NIXOS")
+
+
 def nixos_lock(flake):
     return sb.read_json(os.path.join(flake, "flake.lock"), {}) or {}
 
@@ -455,7 +459,7 @@ def main():
     by = "auto" if auto else (args[0] if args else "?")
     src, branch = (cfg.get("UPDATE_SOURCE") or "").strip(), (cfg.get("UPDATE_BRANCH") or "main").strip()
     st = sb.read_json(STATUS, {}) or {}
-    if os.path.exists("/etc/NIXOS"):
+    if nixos():
         return nixos_update(cfg, auto, by)
     if release_line() == "nixos":
         print(LINE_MSG)

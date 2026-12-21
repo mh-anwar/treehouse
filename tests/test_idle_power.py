@@ -134,6 +134,16 @@ class SataPorts(FakeTree):
         self.assertIn(["systemctl", "enable", "--now", tune.SATA_WATCH_UNIT], self.cmds)
         self.assertTrue(tune.check_sata_lpm()[0]["ok"])
 
+    def test_on_nixos_the_watcher_is_enabled_by_a_file(self):
+        attached = sbtestenv.on_nixos(self)
+        self.nvme_root()
+        self.host(0, "sda", parts=(1,), policy="max_performance")
+        self.assertIn("1 idle", tune.apply_sata_lpm())
+        self.assertTrue(os.path.exists(os.path.join(attached, "multi-user.target.d",
+                                                    f"50-sharedbox-enable-{tune.SATA_WATCH_UNIT}.conf")))
+        self.assertIn(["systemctl", "start", tune.SATA_WATCH_UNIT], self.cmds)
+        self.assertFalse([c for c in self.cmds if c[:2] == ["systemctl", "enable"]])
+
     def test_a_port_that_refuses_link_power_management_is_not_reported_as_treehouses_failure(self):
         """A VM's emulated AHCI (an empty CD drive) answers "not supported": noted for this boot, left as it is, and
         `box tune` doesn't send an agent to fix it."""

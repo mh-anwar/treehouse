@@ -10,6 +10,8 @@ import unittest
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import sbtestenv  # noqa: E402,F401  (first: shared conf/state for the run)
 sys.path.insert(0, os.path.join(ROOT, "lib"))
 import sbreport  # noqa: E402
 

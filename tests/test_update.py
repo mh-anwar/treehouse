@@ -26,6 +26,7 @@ sb = upd.sb
 # line, whose updater on any other distro only says so (LineTests below)
 LINE = upd.release_line()
 upd.release_line = lambda: ""
+upd.nixos = lambda: False
 
 
 def git(repo, *args):
@@ -392,7 +393,6 @@ class LineTests(unittest.TestCase):
         upd.release_line, upd.status = (lambda: "nixos"), (lambda **kw: None)
         try:
             with mock.patch.object(sys, "argv", ["sharedbox-update", "--auto"]), \
-                    mock.patch.object(upd.os.path, "exists", lambda p: False if p == "/etc/NIXOS" else os.path.exists(p)), \
                     contextlib.redirect_stdout(out):
                 upd.main()
         finally:
