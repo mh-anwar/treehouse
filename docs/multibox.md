@@ -216,7 +216,7 @@ treehouse doesn't use it directly:
 | Start | What the hook does |
 |---|---|
 | `t3_thread_launch` | Rewrites it: `environmentId`, that machine's `projectId`, the caller's model and mode, a worktree at the same commit. `scratch` threads too. |
-| `delegate_task`, isolation `worktree` | Rewrites it: `target.environmentId` + `projectId`. T3 starts a linked delegate's checkout from the origin's branch, not from the parent's commit, so the task text names the commit to reset to. |
+| `delegate_task`, isolation `worktree` | Rewrites it: `target.environmentId` + `projectId`. T3 starts a linked delegate's checkout from the origin's branch, not from the parent's commit, so the task text names the commit: the session checks it is there and otherwise switches to it (never a `git reset --hard`, which careful agents refuse). |
 | `delegate_task`, isolation `shared` (T3's default) | Moves (as a worktree) only for roles whose result is their answer (`research`, `review`, `test`), from a clean checkout. Everything else edits the caller's checkout and stays. |
 | `create_threads` | T3 always uses the caller's project and checkout, so a rewrite can't move it. Refused once with the exact `t3_thread_launch` calls to make; the same call again runs here. |
 | Claude's `Agent`, Codex's `spawn_agent` | Can't move: they run inside their parent's process. Only their heavy commands can run elsewhere. |

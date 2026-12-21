@@ -361,13 +361,20 @@ def choose(here, room, usable, struggling=False, warm=False, cores=0):
 
 # ---------- the rewritten call (pure) ----------
 
+def pin_text(sha, source="origin"):
+    """How a session gets to commit `sha`. A check first (its new checkout is usually there already), and a command that
+    can't discard anything: agents rightly refuse a `git reset --hard` they can't trace to the person."""
+    why = "" if source == "origin" else " It isn't pushed, so it comes from the checkout of the session that started you."
+    return (f"The task is about commit {sha}. If `git rev-parse HEAD` shows another one, run "
+            f"`git fetch -q {source} && git switch -q --detach {sha}` first; if that fails, stop and say so.{why}")
+
+
 def note_for_child(here, to, sha, dest, source="origin"):
-    pin = (f"Your checkout is new. Before anything else run `git fetch -q {source} && git reset -q --hard {sha}`, so you "
-           "work on the same commit as the session that started you; if that fails, stop and say so. " if sha else "")
-    return (f"\n\n[treehouse placed this session on {to}, which has more room than {here}. {pin}The session that "
-            f"started you is on {here} and can't see files here: put everything it needs in your final answer. If you "
-            f"commit, don't merge; end with the branch and the folder, so it can run "
-            f"`git fetch {dest}:<folder> <branch>`.]")
+    pin = pin_text(sha, source) + " " if sha else ""
+    return (f"\n\nYou work in a new folder on {to}; the session that started you works on {here}. {pin}"
+            f"That session can't see files here, so put everything it needs in your final answer. If you commit, do it on a "
+            f"branch, don't merge, and end with the branch and the folder, so it can run "
+            f"`git fetch {dest}:<folder> <branch>`.")
 
 
 def rewrite(tool, inp, plan):
@@ -417,7 +424,7 @@ def launches_instead(inp, plan):
             one["runtimeMode"] = t["runtimeMode"]
         full = rewrite("t3_thread_launch", one, {**plan, "sha": ""})
         calls.append(json.dumps(full))
-    pin = f" Add to each message: \"First run git fetch {plan['source']} && git reset --hard {plan['sha']}.\"" if plan["sha"] else ""
+    pin = f" Add to each message: \"{pin_text(plan['sha'], plan['source'])}\"" if plan["sha"] else ""
     return (f"{plan['to']} has more room than {plan['here']}, and create_threads can only start threads here. Start them "
             f"there instead: make these t3_thread_launch calls together, with your prompts as the messages.{pin}\n"
             + "\n".join(calls) + "\nIf they have to run here, make the same create_threads call again.")
@@ -693,8 +700,9 @@ def place(event, w, store, log, now):
             if why:
                 return stay(why)
         warm = shared and w.warm(tree)
-        # T3 starts a linked delegate's checkout from the origin's branch as it is there, so its commit is always named
-        sha = facts["sha"] if not launch or not facts["tip"] else ""
+        # T3 starts a linked delegate's checkout from whatever branch the project is on there (its newest commit on the
+        # origin), so its commit is always named; a launch names its base itself
+        sha = facts["sha"] if tool == "delegate_task" or not facts["tip"] else ""
         if launch and sha and not inp.get("message"):
             return stay("it starts from an older commit and has no task to say so")
     # the machines
