@@ -469,6 +469,7 @@ class QuietWatch(unittest.TestCase):
         patches += [
             mock.patch.object(recovery, "boxes", lambda cfg: {"birchbox": "100.64.0.1", "oakbox": "100.64.0.2"}),
             mock.patch.object(recovery, "me", lambda cfg: "birchbox"),
+            mock.patch.object(recovery, "nixos", lambda: False),
             mock.patch.object(recovery, "tailscale_peers", lambda bx: dict(
                 {n: {"online": n in self.online} for n in bx}, _self={"online": True})),
             mock.patch.object(recovery, "holds_now", lambda: set()),
@@ -535,6 +536,31 @@ class QuietWatch(unittest.TestCase):
         self.online.discard("oakbox")
         self.tick(45)
         self.assertEqual([k for k, _ in self.sent], ["down"])
+
+    def test_on_nixos_the_watch_ends_this_machines_own_mark(self):
+        """heal, which ends it elsewhere, never runs there: the mark kept the machine's own restarts and updates
+        waiting until its time ran out."""
+        now = self.clock[0]
+        with open(recovery.MAINT_JSON, "w") as f:
+            json.dump(rec.clean_mark({"at": now, "until": now + 24 * 3600, "why": "new disk"}, now), f)
+        up = [3600.0]
+        real_read = recovery.read
+        for name, new in (("nixos", lambda: True), ("STATE", self.tmp), ("ALERTS", os.path.join(self.tmp, "alerts")),
+                          ("boot_time", lambda: int(self.clock[0] - up[0])), ("run", lambda *a, **k: (0, "", "")),
+                          ("notify_peers", lambda *a, **k: {}),
+                          ("read", lambda p, d="": f"{up[0]} 0" if p == "/proc/uptime" else real_read(p, d))):
+            p = mock.patch.object(recovery, name, new)
+            p.start()
+            self.addCleanup(p.stop)
+        self.tick(3)
+        self.assertTrue(rec.mark_active(recovery.own_mark(self.clock[0]), self.clock[0]))    # not restarted yet
+        up[0] = 60.0
+        self.tick(3)
+        self.assertTrue(rec.mark_active(recovery.own_mark(self.clock[0]), self.clock[0]))    # just back
+        up[0] = float(rec.MAINT_SETTLE_S)
+        self.clock[0] += rec.MAINT_SETTLE_S
+        self.tick(1)
+        self.assertFalse(rec.mark_active(recovery.own_mark(self.clock[0]), self.clock[0]))
 
     def test_the_mark_survives_the_watchers_own_tailscale_blip_and_a_flap(self):
         """One tick of this machine's own `tailscale status` failing, or a one-minute Online:false flap of the peer,

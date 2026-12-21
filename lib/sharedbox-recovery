@@ -2127,6 +2127,35 @@ def nixos():
     return os.path.exists("/etc/NIXOS")
 
 
+def housekeeping(cfg, now):
+    """The small upkeep every machine needs, whatever looks after its boot chain. -> what changed."""
+    changed = []
+    # this machine's own maintenance mark: over once it's back from the work and stayed up; old marks go
+    try:
+        prune_marks(now)
+        if heal_own_mark(cfg, now):
+            changed.append("maintenance mark ended (back and up)")
+    except OSError:
+        pass
+    # recovery logins since the last time: tell the owner (login.sh can't, it's plain sh)
+    for f in sorted(glob.glob(os.path.join(STATE, "logins", "*.json")))[:50]:
+        r = read_json(f)
+        try:
+            os.remove(f)
+        except OSError:
+            continue  # login-alert took it meanwhile
+        if r:
+            login_alert(cfg, r, now)
+    # old alerts
+    for f in glob.glob(os.path.join(ALERTS, "*.json")):
+        try:
+            if now - os.path.getmtime(f) > ALERT_KEEP_S:
+                os.remove(f)
+        except OSError:
+            pass
+    return changed
+
+
 def cmd_heal(cfg, a):
     if nixos():   # sshd, the network and the boot chain are the NixOS configuration's; nothing to heal by hand
         return
@@ -2222,30 +2251,8 @@ def cmd_heal(cfg, a):
                 changed.append("put back the last network config that worked")
                 notes.append("the network was down after a config change, so the last config that worked was put "
                              f"back (the broken one is kept in {st['lkg_restored']['broken']})")
-    # 5b. this machine's own maintenance mark: over once it's back from the work and stayed up; old marks go
-    try:
-        prune_marks(now)
-        if heal_own_mark(cfg, now):
-            changed.append("maintenance mark ended (back and up)")
-    except OSError:
-        pass
-    # 6. recovery logins since the last heal: tell the owner (login.sh can't, it's plain sh)
-    for f in sorted(glob.glob(os.path.join(STATE, "logins", "*.json")))[:50]:
-        r = read_json(f)
-        try:
-            os.remove(f)
-        except OSError:
-            continue  # login-alert took it meanwhile
-        if r:
-            login_alert(cfg, r, now)
-
-    # 7. old alerts
-    for f in glob.glob(os.path.join(ALERTS, "*.json")):
-        try:
-            if now - os.path.getmtime(f) > ALERT_KEEP_S:
-                os.remove(f)
-        except OSError:
-            pass
+    # 6. marks, recovery logins, old alerts
+    changed += housekeeping(cfg, now)
     changed = [c for c in changed if c]
     st.update(ts=int(now), changed=changed[-20:], notes=notes, stage=stage)
     write_json(HEAL_JSON, st)
@@ -2481,11 +2488,13 @@ def cmd_watch(cfg, a):
         except OSError:
             pass
         return
+    now = time.time()
+    if nixos():   # heal's timer isn't on there (nothing to heal by hand), this one is
+        housekeeping(cfg, now)
     bx = boxes(cfg)
     name = me(cfg)
     if len(bx) < 2 or name not in bx:
         return
-    now = time.time()
     st = read_json(WATCH_JSON)
     ts = tailscale_peers(bx)
     online = {n for n in bx if (ts.get(n) or {}).get("online")} | {name}
