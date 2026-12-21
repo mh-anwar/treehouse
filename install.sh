@@ -18,6 +18,9 @@
 # group, a `sharedbox` system user and an `sbshared` system user/group (shared servers), runs `systemctl daemon-reload`
 # and starts its own units.
 set -euo pipefail
+# install.sh runs the checkout's Python helpers as root: never leave root-owned __pycache__ folders in
+# the (account-owned) checkout, which would block that account's own git and Python later
+export PYTHONDONTWRITEBYTECODE=1
 
 APPLY=0
 ADMINS=""
