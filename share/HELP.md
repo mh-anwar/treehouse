@@ -142,7 +142,7 @@ shallow 5 s / 18 MB.
   moves GRUB to the next entry: safe mode (generic startup image, optional mounts, fsck repairs), the previous kernel,
   rescue mode (only network, SSH, Tailscale; after 6 hours with nobody logged in it tries a normal start again), then,
   with recovery SSH on, startup-image rescue (network and recovery SSH, the disk not mounted). The owner hears which.
-  A normal start uses GRUB's own default entry; RECOVERY=off (or RECOVERY_BOOT=off) switches all of this off.
+  A normal start uses the GRUB default you chose (with none chosen, the newest kernel's own entry, never a broken hand-written one that sorts first); RECOVERY=off (or RECOVERY_BOOT=off) switches all of this off.
 - The machines watch each other: one that drops off, or doesn't come back from a restart, is probed on every path,
   woken, and repaired over recovery SSH when it answers on the LAN. Only if it still isn't back after its own
   fallbacks had their time (40 minutes) does the owner hear, once, in the main machine's inbox (and Telegram), with

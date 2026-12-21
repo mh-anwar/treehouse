@@ -138,12 +138,17 @@ if [ -n "$previous" ]; then normal_entry "$previous"; fi
 # nothing was chosen, a normal start uses the newest kernel's own entry here, which has the boot args. A chosen
 # default (GRUB_DEFAULT=saved, an id or title, grub-set-default, grub-reboot), a fallback stage or a pinned kernel
 # changes `default` first and is left alone.
+# GRUB_TOP_LEVEL (10_linux) picks the kernel the first entry starts: a choice too. GRUB_DEFAULT=saved with no
+# saved entry yet starts the first entry as well (`default` is empty then).
 nk=`basename "$newest" | sed -e 's,^[^0-9]*-,,'`
-case "x${GRUB_DEFAULT}" in
-  x|x0)
-    case " ${normal_ok} " in
-      *" ${nk} "*) echo "if [ \"\${default}\" = \"0\" ]; then set default=\"treehouse-normal-${nk}\"; fi" ;;
-    esac
-    ;;
-esac
+if [ -z "${GRUB_TOP_LEVEL}" ]; then
+  case " ${normal_ok} " in
+    *" ${nk} "*)
+      case "x${GRUB_DEFAULT}" in
+        x|x0) echo "if [ \"\${default}\" = \"0\" ]; then set default=\"treehouse-normal-${nk}\"; fi" ;;
+        xsaved) echo "if [ -z \"\${default}\" ]; then set default=\"treehouse-normal-${nk}\"; fi" ;;
+      esac
+      ;;
+  esac
+fi
 exit 0

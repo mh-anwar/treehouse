@@ -3,7 +3,7 @@
 The root program is lib/sharedbox-recovery; the design and failure model are in docs/recovery.md.
 
 Boot stages (GRUB counts attempts in grubenv `th_try`; a boot that reaches the running state clears it):
-  1 normal                 the distribution's default entry (or the pinned kernel, `th_pin`)
+  1 normal                 the chosen default entry, else the newest kernel's own (or the pinned kernel, `th_pin`)
   2 safe                   newest kernel, generic initramfs, no host-only device waits, fstab mounts optional
   3 previous kernel, safe  the same with the kernel before
   4 rescue                 safe mode, only network, SSH, Tailscale and recovery started
@@ -372,7 +372,8 @@ def grub_counter_snippet(stages=5):
     """GRUB script (after 00_header, which has loaded grubenv): count this attempt and pick the entry for it.
     Deliberately plain: no arithmetic (GRUB has none), nothing that can fail to parse on an old GRUB. stages: 4 when
     the startup-image rescue entry (stage 5, only with recovery SSH) isn't there. A normal attempt leaves `default`
-    alone (GRUB_DEFAULT, a saved entry, grub-set-default) unless a kernel is pinned."""
+    alone unless a kernel is pinned; 42_treehouse-recovery replaces an unchosen default (GRUB_DEFAULT=0, or saved
+    with nothing saved) with the newest kernel's own entry."""
     lines = ["### treehouse: boot fallback (docs/recovery.md) ###",
              'if [ -n "${have_grubenv}" ]; then',
              '  if [ -z "${boot_once}" ]; then',
