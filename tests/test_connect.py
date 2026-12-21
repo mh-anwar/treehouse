@@ -8,9 +8,12 @@ import email.parser
 import importlib.machinery
 import importlib.util
 import io
+import ipaddress
 import json
 import os
 import shutil
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -993,21 +996,45 @@ class ConnectText(unittest.TestCase):
 
 
 class AppListener(unittest.TestCase):
-    def test_who_listens_on_a_port(self):
+    def test_server_end_of_our_connection(self):
         gate = load_script("sharedbox-gate", "sbgate_listen")
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
+
+        def a(ip, port):  # /proc/net/tcp* form: 32-bit words in host byte order
+            raw = ipaddress.ip_address(ip).packed
+            return "".join("%08X" % struct.unpack("=I", raw[k:k + 4]) for k in range(0, len(raw), 4)) + ":%04X" % port
+
+        def row(local, remote, st, uid):
+            return f"   0: {local} {remote} {st} 00000000:00000000 00:00000000 00000000  {uid} 0 1 1\n"
+
         head = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
-        v4 = os.path.join(d, "tcp")
-        with open(v4, "w") as f:
-            f.write(head + "   0: 0100007F:7919 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1002 0 1 1\n"
-                           "   1: 0240A8C0:7919 0140A8C0:D431 01 00000000:00000000 00:00000000 00000000  1003 0 2 1\n")
-        v6 = os.path.join(d, "tcp6")
-        with open(v6, "w") as f:
-            f.write(head + "   0: 00000000000000000000000000000000:7919 00000000000000000000000000000000:0000 0A "
-                           "00000000:00000000 00:00000000 00000000  1004 0 3 1\n")
-        self.assertEqual(gate.listener_uids(0x7919, (v4, v6)), {1002, 1004})   # listening only, both families
-        self.assertEqual(gate.listener_uids(80, (v4, v6)), set())
+        v4, v6 = os.path.join(d, "tcp"), os.path.join(d, "tcp6")
+        with open(v4, "w") as f:   # alice (1002) listens on loopback, our end is root's, bob (1003) holds the other end
+            f.write(head + row(a("127.0.0.1", 31001), a("0.0.0.0", 0), "0A", 1002)
+                    + row(a("127.0.0.1", 40000), a("100.64.0.5", 31001), "01", 0)
+                    + row(a("100.64.0.5", 31001), a("127.0.0.1", 40000), "01", 1003)
+                    + row(a("127.0.0.1", 31001), a("127.0.0.1", 40001), "06", 0))
+        with open(v6, "w") as f:   # a dual-stack listener's not-yet-accepted connection: IPv4-mapped addresses
+            f.write(head + row(a("::ffff:127.0.0.1", 31001), a("::ffff:127.0.0.1", 40002), "01", 1002))
+        paths = (v4, v6)
+        # another account's program answers on alice's port (Tailscale address): refused even though alice listens too
+        self.assertEqual(gate.server_uid(("100.64.0.5", 31001), ("127.0.0.1", 40000), paths), 1003)
+        self.assertEqual(gate.server_uid(("127.0.0.1", 31001), ("127.0.0.1", 40002), paths), 1002)
+        self.assertIsNone(gate.server_uid(("127.0.0.1", 31001), ("127.0.0.1", 40001), paths))  # TIME_WAIT only
+        self.assertIsNone(gate.server_uid(("127.0.0.1", 31001), ("127.0.0.1", 49999), paths))  # no row: refused
+        self.assertIsNone(gate.server_uid(("127.0.0.1", 31001), ("127.0.0.1", 40002), (os.path.join(d, "x"),)))
+        self.assertIsNone(gate.server_uid(("127.0.0.1", 40000), ("127.0.0.1", 40000), paths))  # self-connect
+
+        # a real connection: the server end belongs to whoever runs the listener, here this account
+        srv = socket.socket()
+        self.addCleanup(srv.close)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        c = socket.create_connection(("127.0.0.1", srv.getsockname()[1]))
+        self.addCleanup(c.close)
+        self.assertEqual(gate.server_uid(c.getpeername(), c.getsockname()), os.getuid())
+
 
 if __name__ == "__main__":
     unittest.main()
