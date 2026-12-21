@@ -59,8 +59,9 @@ def auto_on(cfg):
 
 
 def git(src, *args, check=True):
-    r = subprocess.run(["git", "-c", "safe.directory=*", "-C", src, *args], capture_output=True, text=True,
-                       timeout=FETCH_TIMEOUT)
+    """Read-only git in SRC, as the checkout's owner like every git call here (a program the repo's config names,
+    e.g. gpg.ssh.program for a signed commit, never runs as root). Signatures are never shown or checked."""
+    r = git_as_owner(src, "-c", "log.showSignature=false", *args)
     if check and r.returncode != 0:
         raise UpdateError(f"git {args[0]}: " + (r.stderr or r.stdout).strip()[-200:])
     return r.stdout.strip()
@@ -87,20 +88,82 @@ def version_key(tag, nightly=False):
     return None
 
 
+def as_owner(src, **extra):
+    """(command prefix, env) that run a command as SRC's owner: root never writes into someone's repo, and the
+    hooks, filters and fsmonitor its config names never run as root. EXTRA: more environment variables (passed
+    after setpriv, whose --reset-env clears the environment)."""
+    uid = os.stat(src).st_uid
+    try:
+        pw = pwd.getpwuid(uid)
+    except KeyError:
+        raise OSError(f"{src} belongs to uid {uid}, which has no account here") from None
+    env = {"HOME": pw.pw_dir, "USER": pw.pw_name, "LOGNAME": pw.pw_name, "PATH": "/usr/local/bin:/usr/bin:/bin"}
+    extra = dict(extra, GIT_TERMINAL_PROMPT="0")
+    if os.geteuid() != 0:
+        return [], dict(os.environ, **env, **extra)
+    return (["setpriv", f"--reuid={pw.pw_uid}", f"--regid={pw.pw_gid}", "--init-groups", "--reset-env", "--", "env"]
+            + [f"{k}={v}" for k, v in extra.items()], env)
+
+
+def git_as_owner(src, *args):
+    """git in SRC as the checkout's owner."""
+    pre, env = as_owner(src)
+    return subprocess.run(pre + ["git", "-C", src, *args], env=env, cwd=src, capture_output=True, text=True,
+                          timeout=FETCH_TIMEOUT)
+
+
 def fetch_as_owner(src, branch):
-    """git fetch origin BRANCH and its release tags as the checkout's owner (root never writes into someone's repo).
-    Only origin/BRANCH and refs/treehouse-releases/ move: the owner's branches, tags and working tree are never
-    touched."""
-    st = os.stat(src)
-    pw = pwd.getpwuid(st.st_uid)
-    env = {"HOME": pw.pw_dir, "USER": pw.pw_name, "LOGNAME": pw.pw_name, "PATH": "/usr/local/bin:/usr/bin:/bin",
-           "GIT_TERMINAL_PROMPT": "0"}
-    r = subprocess.run(["setpriv", f"--reuid={pw.pw_uid}", f"--regid={pw.pw_gid}", "--init-groups", "--reset-env",
-                        "--", "git", "-C", src, "fetch", "--quiet", "--no-tags", "origin", branch,
-                        f"+refs/tags/v*:{RELEASES}v*"],
-                       env=env, cwd=src, capture_output=True, text=True, timeout=FETCH_TIMEOUT)
+    """git fetch origin BRANCH and its release tags as the checkout's owner. Only origin/BRANCH and
+    refs/treehouse-releases/ move: the owner's branches, tags and working tree are never touched."""
+    r = git_as_owner(src, "fetch", "--quiet", "--no-tags", "origin", branch, f"+refs/tags/v*:{RELEASES}v*")
     if r.returncode != 0:
         raise UpdateError("couldn't get the newest treehouse: " + (r.stderr or "").strip()[-200:])
+
+
+def is_ancestor(src, a, b):
+    return git_as_owner(src, "merge-base", "--is-ancestor", a, b).returncode == 0
+
+
+def bring_up_to_date(src, branch):
+    """The button / `box friends update` installs the checkout's BRANCH. A checkout nobody pulled is behind origin
+    (a secondary machine's, after a hand-over): fetch, and fast-forward BRANCH to origin's when it is behind and
+    can be (as the owner; a checked-out branch only with no uncommitted changes to tracked files). Local commits
+    ahead of origin are kept and installed. Raises when BRANCH is behind and can't be brought up, rather than
+    install an older version. A checkout without an origin, one whose fetch fails (offline, origin gone) or a BRANCH
+    origin doesn't have is installed as it is: main() still never goes older than what is installed. Returns a
+    warning for update.json when the fetch failed, else ""."""
+    if not git(src, "remote", "get-url", "origin", check=False):
+        return ""
+    try:
+        fetch_as_owner(src, branch)
+    except (UpdateError, subprocess.SubprocessError, OSError) as e:
+        warning = f"{e}; installed {branch} as it is in {src}"
+        print(warning, file=sys.stderr)
+        return warning[:400]
+    local = git(src, "rev-parse", "--verify", f"refs/heads/{branch}^{{commit}}", check=False)
+    remote = git(src, "rev-parse", "--verify", f"refs/remotes/origin/{branch}^{{commit}}", check=False)
+    if not local or not remote or local == remote or is_ancestor(src, remote, local):
+        return ""
+    if not is_ancestor(src, local, remote):
+        raise UpdateError(f"{branch} in {src} and origin's have both moved on (local commits not on origin): "
+                          "merge or reset it there first; nothing was installed")
+    head = git(src, "symbolic-ref", "--quiet", "--short", "HEAD", check=False)
+    if head == branch:
+        # as the owner, without refreshing the index: root never rewrites .git/index or runs the repo's fsmonitor
+        r = git_as_owner(src, "--no-optional-locks", "status", "--porcelain", "--untracked-files=no")
+        if r.returncode != 0:
+            raise UpdateError(f"couldn't read {src}'s state: " + (r.stderr or "").strip()[-200:])
+        if r.stdout.strip():
+            raise UpdateError(f"{branch} in {src} is behind origin's and has uncommitted changes, so it can't be "
+                              "brought up to date; nothing was installed (commit or drop them, then update again)")
+        r = git_as_owner(src, "merge", "--ff-only", "--quiet", f"origin/{branch}")
+    else:
+        # fast-forward only, and git refuses a branch checked out in another worktree of this repo
+        r = git_as_owner(src, "fetch", "--quiet", ".", f"refs/remotes/origin/{branch}:refs/heads/{branch}")
+    if r.returncode != 0:
+        raise UpdateError(f"{branch} in {src} is behind origin's and couldn't be brought up to date: "
+                          + (r.stderr or r.stdout or "").strip()[-200:])
+    return ""
 
 
 def newest_release(src, nightly=False):
@@ -121,9 +184,18 @@ def release_at(src, commit):
 
 
 def unpack(src, commit, into):
-    arch = subprocess.run(["git", "-c", "safe.directory=*", "-C", src, "archive", commit], capture_output=True,
-                          check=True).stdout
-    subprocess.run(["tar", "-x", "-C", into], input=arch, check=True)
+    """COMMIT's files into INTO: git archive runs as the checkout's owner (any filter its config names runs as
+    them, never as root) into a file root opened; root unpacks it. The owner's own ~/.gitconfig is left out, as
+    root's was before (core.autocrlf there would change what gets installed); the repo's config still applies."""
+    pre, env = as_owner(src, GIT_CONFIG_GLOBAL="/dev/null")
+    with tempfile.TemporaryFile() as arch:
+        r = subprocess.run(pre + ["git", "-C", src, "archive", commit], stdout=arch, stderr=subprocess.PIPE, env=env,
+                           cwd=src, timeout=FETCH_TIMEOUT)
+        if r.returncode != 0:
+            raise subprocess.SubprocessError(f"git archive {commit[:12]}: "
+                                             + r.stderr.decode(errors="replace").strip()[-200:])
+        arch.seek(0)
+        subprocess.run(["tar", "-x", "-C", into], stdin=arch, check=True)
 
 
 def python_scripts(root):
@@ -274,11 +346,14 @@ def main():
         print("an update is already running")
         return
 
+    warning = ""   # the button installed the checkout as it is because its fetch failed: shown with the result
     try:
         if not is_checkout(src):
             raise UpdateError("UPDATE_SOURCE isn't a git checkout")
         if auto:
             fetch_as_owner(src, branch)
+        else:
+            warning = bring_up_to_date(src, branch)
         if auto and follow(cfg) != "branch":
             ref, target = newest_release(src, nightly=follow(cfg) == "nightly")
             if not target:
@@ -289,25 +364,29 @@ def main():
             ref = f"origin/{branch}" if auto else branch
             target = git(src, "rev-parse", "--verify", ref + "^{commit}")
         prev = installed_commit(src, st)
+        if not auto and prev and prev != target and is_ancestor(src, target, prev):
+            raise UpdateError(f"{branch} ({target[:12]}) is older than the installed {prev[:12]}: not going back "
+                              f"(bring {src} up to date first)")
         if auto:
             if prev == target:
                 status(checked=int(time.time()))
                 print(f"already on {target[:12]}")
                 return
-            if prev and subprocess.run(["git", "-c", "safe.directory=*", "-C", src, "merge-base", "--is-ancestor",
-                                        prev, target]).returncode != 0:
+            if prev and not is_ancestor(src, prev, target):
                 # only ever forward: an older release, or a rewritten branch, waits for the owner's button
                 status(checked=int(time.time()))
                 print(f"{ref} ({target[:12]}) doesn't follow the installed {prev[:12]}; not installing it by itself")
                 return
     except (UpdateError, subprocess.SubprocessError, OSError) as e:
-        status(state="failed", finished=int(time.time()), by=by, error=str(e)[:400])
+        status(state="failed", finished=int(time.time()), by=by, error=str(e)[:400], warning=warning)
         sb.log_event("treehouse_update_failed", by, error=str(e)[:200])
         sys.exit(1)
 
     subject = git(src, "log", "-1", "--format=%s", target, check=False)
     version = release_at(src, target)
-    status(state="running", started=int(time.time()), by=by, error="", target=target[:12])
+    status(state="running", started=int(time.time()), by=by, error="", target=target[:12], warning=warning)
+    if warning:
+        sb.log_event("treehouse_update_warning", by, warning=warning[:200])
     try:
         install(cfg, src, target)
     except (UpdateError, subprocess.SubprocessError, OSError) as e:

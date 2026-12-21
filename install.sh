@@ -532,6 +532,10 @@ do_ systemctl restart sharedbox-provision.path   # pick up new watch paths (it o
 if [[ -e $ETC/telegram-token ]]; then
     do_ systemctl enable sharedbox-telegram.service
     do_ systemctl restart sharedbox-telegram.service || warn "the Telegram bot didn't start (journalctl -u sharedbox-telegram)"
+elif systemctl is-enabled -q sharedbox-telegram.service 2>/dev/null || systemctl is-active -q sharedbox-telegram.service 2>/dev/null; then
+    # the token went (moved to another machine with the main role): only one machine may poll the bot, and the
+    # unit's ConditionPathExists only stops the next start, not the one running now
+    do_ systemctl disable --now sharedbox-telegram.service
 fi
 do_ systemctl enable sharedbox-web.service
 do_ systemctl restart sharedbox-web.service
@@ -557,8 +561,14 @@ else
 fi
 # one tunnel connector for the whole fleet: two machines running one would split every request between them, so
 # the guard refuses while another machine runs it (its roster says so, or Cloudflare lists a live connector).
-# Guard answers: 0 go ahead, 1 another machine runs it, 2 couldn't tell (the connector is left as it is)
+# Guard answers: 0 go ahead, 10 another machine runs it, anything else couldn't tell (the connector is left as it is:
+# a crash exits 1, and not knowing must never switch the public site off)
 CF_GUARD=0
+# the owner's sign-in on the public site opens their own T3 only when its port is set here (it's easy to leave
+# behind when the public site moves to another machine with the main role)
+if [[ -n $PUBLIC_URL && $PUBLIC_MODE == cloudflare && -n $(conf_get CF_OWNER_EMAILS) && -z $(conf_get OWNER_T3_PORT) ]]; then
+    warn "public site: the owner's T3 port isn't set, so the owner's sign-in can't open their T3 there; set OWNER_T3_PORT (usually 3773) in $ETC/sharedbox.conf and run the installer again"
+fi
 if [[ -n $PUBLIC_URL && $PUBLIC_MODE == cloudflare && -e $CF_ENV ]] && command -v cloudflared >/dev/null \
         && [[ $APPLY == 1 ]]; then
     "$LIB/sharedbox-admin" cloudflare guard "${TAKE_OVER[@]}" || CF_GUARD=$?
@@ -569,7 +579,7 @@ if [[ -n $PUBLIC_URL && $PUBLIC_MODE == cloudflare && -e $CF_ENV ]] && command -
     do_ systemctl restart sharedbox-cloudflared.service
     # GitHub's webhook for skills repos past Access (one path; idempotent); without it they pull hourly
     do_ timeout 60 "$LIB/sharedbox-admin" cloudflare hooks || warn "GitHub's webhook path isn't open yet; skills repos pull hourly"
-elif [[ -n $PUBLIC_URL && $PUBLIC_MODE == cloudflare && -e $CF_ENV ]] && (( CF_GUARD == 1 )); then
+elif [[ -n $PUBLIC_URL && $PUBLIC_MODE == cloudflare && -e $CF_ENV ]] && (( CF_GUARD == 10 )); then
     warn "public site: not started on this machine because another machine runs it (see above; --take-over-public-site takes it over)"
     # and not at the next boot either: an enabled unit would start a second connector then
     if systemctl is-enabled -q sharedbox-cloudflared.service 2>/dev/null; then

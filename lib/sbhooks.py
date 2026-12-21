@@ -12,8 +12,13 @@ import os
 import sys
 
 GUARD_HOOK = "/usr/lib/sharedbox/sharedbox-cmd-guard"   # lib/sharedbox-cmd-guard: refuses self-defeating commands
-BALANCE_HOOK = "/usr/local/bin/box _balance-hook"       # lib/sbbalance.py: new agents go to a machine with room
-OURS = (GUARD_HOOK, BALANCE_HOOK, "box _balance-hook")  # what `remove` takes out (PreToolUse)
+# lib/sbbalance.py: new agents go to a machine with room. Fails open in the command itself: the hook stays in every
+# account's settings whatever treehouse version is installed, and a `box` without _balance-hook (an older version put
+# back) exits 2, which Claude Code reads as "block this call". A refusal is JSON on stdout with exit 0, so it still
+# works through `|| true`.
+BALANCE_HOOK_OLD = "/usr/local/bin/box _balance-hook"
+BALANCE_HOOK = BALANCE_HOOK_OLD + " 2>/dev/null || true"
+OURS = (GUARD_HOOK, BALANCE_HOOK_OLD, "box _balance-hook")  # what `remove` takes out (PreToolUse; prefixes)
 
 
 def settings_path(home):
@@ -73,6 +78,25 @@ def add_pretool_hook(home, mark_name, matcher, command, same=()):
     os.makedirs(os.path.dirname(mark), exist_ok=True)
     open(mark, "a").close()
     return added
+
+
+def replace_command(home, old, new):
+    """An earlier spelling of one of our hooks, exactly `old`, becomes `new` (the mark file doesn't stop this: the
+    hook is still wanted, only its command changes). Returns whether the file changed."""
+    path = settings_path(home)
+    cfg = _load(path)
+    pre = ((cfg or {}).get("hooks") or {}).get("PreToolUse") if isinstance((cfg or {}).get("hooks"), dict) else None
+    if not isinstance(pre, list):
+        return False
+    changed = False
+    for g in pre:
+        for h in (g.get("hooks") if isinstance(g, dict) and isinstance(g.get("hooks"), list) else []):
+            if isinstance(h, dict) and h.get("command") == old:
+                h["command"] = new
+                changed = True
+    if changed:
+        _save(path, cfg)
+    return changed
 
 
 MARKS = ("guard-hook-added", "balance-hook-added")

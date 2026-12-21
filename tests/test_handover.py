@@ -170,7 +170,7 @@ class Package(unittest.TestCase):
         self.assertNotIn("public", roster("oakbox", "primary"))
 
     def test_rosters_show_only_a_hash_of_the_secret_id(self):
-        hs = {"to": "oakbox", "at": NOW, "hid": HID}
+        hs = {"to": "oakbox", "at": NOW, "hid": HID, "done": NOW}
         h = adm.roster_handover(hs)
         self.assertEqual(h["id"], f.public_id(HID))
         self.assertNotEqual(h["id"], HID)
@@ -178,6 +178,8 @@ class Package(unittest.TestCase):
         self.assertEqual(adm.roster_handover(dict(hs, pending=True)),
                          {"to": "oakbox", "at": NOW, "id": f.public_id(HID), "pending": True})
         self.assertIsNone(adm.roster_handover({"from": "x", "hid": HID, "at": NOW, "state": "taking"}))
+        # dropped (the new machine failed, or never got it): "to" stays, but it never happened
+        self.assertIsNone(adm.roster_handover({"to": "oakbox", "at": NOW, "hid": HID, "dropped": NOW}))
 
     def test_public_sites(self):
         docs = {"oakbox": roster("oakbox", "primary", ts=NOW, public="tun1"),
@@ -281,7 +283,7 @@ class TunnelGuard(unittest.TestCase):
         with mock.patch.object(adm, "public_guard", lambda cfg: "oakbox runs the public site"), \
                 contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as ex:
             adm.cmd_cloudflare_guard({}, type("A", (), {"take_over": False})())
-        self.assertEqual(ex.exception.code, 1)
+        self.assertEqual(ex.exception.code, adm.GUARD_REFUSE)
 
     def test_own_connector_ids_read_since_this_boot(self):
         seen = []
@@ -326,7 +328,9 @@ class TunnelGuard(unittest.TestCase):
         self.assertIn("--take-over-public-site) TAKE_OVER=(--take-over)", text)
         refused = text[text.index("not started on this machine because another machine runs it"):]
         self.assertLess(refused.index("disable --now sharedbox-cloudflared.service"), refused.index("\nelif"))
-        # exit 2 (couldn't tell) neither starts nor disables it
+        # only the guard's own refusal (10) disables it; a crash (1) or "couldn't tell" neither starts nor disables it
+        self.assertIn("(( CF_GUARD == 10 ))", text)
+        self.assertEqual(adm.GUARD_REFUSE, 10)
         self.assertIn("(( CF_GUARD == 0 ))", text)
         unknown = text[text.index("(( CF_GUARD != 0 ))"):]
         unknown = unknown[:unknown.index("\nelif")]
@@ -708,7 +712,8 @@ class HandOver(TwoMachines):
         res = self.handover()
         self.assertTrue(res["ok"], res)
         self.assertEqual(res["taken"], ["dave"])
-        self.assertIn("move the public site, email and Telegram settings to oakbox now", res["message"])
+        self.assertIn("email and Telegram settings to oakbox now", res["message"])
+        self.assertIn("the owner's T3 port", res["message"])   # left behind, the owner lost T3 on the public site
         self.assertIn("run box machines main birchbox on oakbox", res["message"])
         # oakbox: the main machine, with the full records (emails), the group server (unit written, not started),
         # the skill, the invite; its roster says so at once
