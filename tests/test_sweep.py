@@ -81,12 +81,12 @@ class FakeProc:
         self.write_net()
         return s.read_procs({UID, OTHER}, self.root)
 
-    def run(self, state=None, now=10_000.0, t3=None, keep=frozenset(), cfg=CFG, containers=(), alive=None):
+    def run(self, state=None, now=10_000.0, t3=None, keep=frozenset(), cfg=CFG, containers=(), alive=None, boot=0):
         procs = self.procs()
         return s.account_pass(UID, "/nonexistent", procs, state or {}, now, cfg,
                               t3 if t3 is not None else {"running": True, "since": 0.0, "known": set()},
                               keep, s.tcp_table(self.root), "net:[1]", self.root, containers=containers,
-                              alive=alive, classify=sbcheckq.classify, boot=0)
+                              alive=alive, classify=sbcheckq.classify, boot=boot)
 
     def cleanup(self):
         shutil.rmtree(self.root, ignore_errors=True)
@@ -266,31 +266,101 @@ class Checks(Base):
 
 
 class JobContainers(Base):
-    def job(self, labels, image="node:24"):
-        return {"cid": "b" * 64, "name": "jolly_test", "image": image, "labels": labels, "mem": 5 << 20}
+    BOOT = 5000          # the client started 100 s after boot (tick 100*HZ); its container 10 s later
+    CLIENT = f"4242:{100 * HZ}"
+
+    def job(self, labels, image="node:24", started=5110.0):
+        return {"cid": "b" * 64, "name": "jolly_test", "image": image, "labels": labels, "mem": 5 << 20,
+                "started": started}
+
+    def run_job(self, c, state=None, now=10_000.0, alive=False, **kw):
+        return self.p.run(state or {}, now, containers=[c], alive=lambda *a: alive, boot=self.BOOT, **kw)
 
     def test_client_gone(self):
-        c = self.job({"treehouse.job": "1", "treehouse.client": "4242:777"})
-        items, state = self.p.run({}, 10_000.0, containers=[c], alive=lambda pid, st: False)
+        c = self.job({"treehouse.job": "1", "treehouse.client": self.CLIENT})
+        items, state = self.run_job(c)
         self.assertEqual([(i["rule"], i["verdict"]) for i in items], [("job-container", "auto")])
         self.assertFalse(s.ready(items[0], 10_000.0))
-        items, _ = self.p.run(state, 10_000.0 + CFG["job_orphan_min"] * 60, containers=[c],
-                              alive=lambda pid, st: False)
-        self.assertTrue(s.ready(items[0], 10_000.0 + CFG["job_orphan_min"] * 60))
+        later = 10_000.0 + CFG["job_orphan_min"] * 60
+        items, _ = self.run_job(c, state, later)
+        self.assertTrue(s.ready(items[0], later))
 
     def test_never_without_proof(self):
-        for labels, alive in (({"treehouse.job": "1", "treehouse.client": "4242:777"}, True),   # still running
-                              ({"treehouse.job": "1"}, False),                                 # no client recorded
-                              ({"treehouse.client": "4242:777"}, False),                       # not a job container
-                              ({"treehouse.job": "1", "treehouse.client": "x;rm"}, False)):     # garbage
-            items, _ = self.p.run({}, 10_000.0, containers=[self.job(labels)], alive=lambda *a, v=alive: v)
+        for labels, alive in (({"treehouse.job": "1", "treehouse.client": self.CLIENT}, True),    # still running
+                              ({"treehouse.job": "1"}, False),                                   # no client recorded
+                              ({"treehouse.client": self.CLIENT}, False),                        # not a job container
+                              ({"treehouse.job": "1", "treehouse.client": "x;rm"}, False)):       # garbage
+            items, _ = self.run_job(self.job(labels), alive=alive)
             self.assertEqual(items, [], labels)
-        items, _ = self.p.run({}, 10_000.0, containers=[self.job({"treehouse.job": "1", "treehouse.client": "1:2"},
-                                                                  image="postgres:17")], alive=lambda *a: False)
+        items, _ = self.run_job(self.job({"treehouse.job": "1", "treehouse.client": self.CLIENT}, image="postgres:17"))
         self.assertEqual([i["verdict"] for i in items], ["flag"])
-        items, _ = self.p.run({}, 10_000.0, keep={"jolly_test"}, alive=lambda *a: False,
-                              containers=[self.job({"treehouse.job": "1", "treehouse.client": "1:2"})])
+        items, _ = self.run_job(self.job({"treehouse.job": "1", "treehouse.client": self.CLIENT}), keep={"jolly_test"})
         self.assertEqual(items, [])
+
+    def test_started_again_later_belongs_to_whoever_started_it(self):
+        # `docker start web` hours after the run ended (or after a reboot): the old label is no proof any more
+        for started in (9000.0, 0.0, 4000.0):
+            c = self.job({"treehouse.job": "1", "treehouse.client": self.CLIENT}, started=started)
+            self.assertEqual(self.run_job(c)[0], [], started)
+
+
+class ReviewCases(Base):
+    """Cases an independent review found: none of these may ever be ready to stop."""
+
+    def test_an_exiting_member_cannot_hide_the_others_work(self):
+        self.p.add(20, MANAGER, "python3", scope(), cpu=0)
+        self.p.add(21, MANAGER, "worker", scope(), cpu=60_000)
+        _, state = self.p.run({}, 10_000.0)
+        shutil.rmtree(os.path.join(self.p.root, "21"))         # exits: its ticks drop out of any total
+        shutil.rmtree(os.path.join(self.p.root, "20"))
+        self.p.add(20, MANAGER, "python3", scope(), cpu=HZ * 60)  # while this one worked a whole minute
+        items, state = self.p.run(state, 10_120.0)
+        self.assertFalse(any(s.ready(i, 10_120.0 + 900) for i in items))
+        self.assertGreaterEqual(state["scopes"][next(iter(state["scopes"]))]["busy"], 10_120.0)
+
+    def test_work_in_short_lived_children_counts(self):
+        d = os.path.join(self.p.root, "20")
+        self.p.add(20, MANAGER, "loop.sh", scope())
+        _, state = self.p.run({}, 10_000.0)
+        with open(os.path.join(d, "stat")) as f:                    # its children used 30 s and exited
+            fields = f.read().split()
+        fields[15] = str(30 * HZ)                                   # cutime
+        with open(os.path.join(d, "stat"), "w") as f:
+            f.write(" ".join(fields) + "\n")
+        items, _ = self.p.run(state, 10_120.0)
+        self.assertEqual([i["verdict"] for i in items], ["flag"])
+
+    def test_a_long_gap_between_looks_counts_as_busy(self):
+        self.p.add(20, MANAGER, "sleep", scope())
+        _, state = self.p.run({}, 10_000.0)
+        items, _ = self.p.run(state, 10_000.0 + 5 * 3600)
+        self.assertFalse(s.ready(items[0], 10_000.0 + 5 * 3600))
+
+    def test_unrecognised_agent_left_by_a_t3_restart(self):
+        # T3 restarted: its agent's parent is now systemd, and nothing knows "newagent" by name
+        self.p.add(20, MANAGER, "newagent", scope("t3code-acp-1a2b3c4d.scope"))
+        items, _, _ = self.until_ready(t3={"running": True, "since": 1.0, "known": set()})
+        self.assertEqual([i["verdict"] for i in items], ["flag"])
+
+    def test_outbound_only_connections_wait_like_a_server(self):
+        self.p.add(20, MANAGER, "cloudflared", scope(), socks=[901])
+        self.p.conn(901, 41234)                                     # its own tunnel connection
+        items, now, _ = self.until_ready()
+        self.assertEqual([i["rule"] for i in items], ["leftover-server"])
+        self.assertFalse(any(s.ready(i, now) for i in items))      # 6 hours connected: never ready
+
+    def test_terminal_scopes_with_odd_names(self):
+        self.p.add(20, MANAGER, "bash", scope("t3code-terminal-abcdef-1a2b3c4d.scope"))
+        self.assertEqual(self.until_ready()[0], [])
+
+    def test_gemini_relaunched_with_node_flags_is_an_agent(self):
+        import sbagents
+        self.assertEqual(sbagents.which("node", ["node", "--max-old-space-size=8192",
+                                                 "/usr/lib/node_modules/@google/gemini-cli/dist/index.js"]), "gemini")
+        self.p.add(20, MANAGER, "node", scope("t3code-gemini-1a2b3c4d.scope"),
+                   argv=["node", "--max-old-space-size=8192", "/x/@google/gemini-cli/dist/index.js"])
+        items, _ = self.p.run({}, 99_999.0, t3={"running": True, "since": 1.0, "known": set()})
+        self.assertEqual([i["rule"] for i in items], ["orphan-session"])
 
 
 class Invariants(unittest.TestCase):

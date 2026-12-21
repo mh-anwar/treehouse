@@ -1262,8 +1262,8 @@ def cleanup_section(st, btn, slot=None):
         freed = sum(int(d.get("mem") or 0) for d in done)
         out.append(f"<p class='sub' style='margin:14px 0 0'>Stopped in the last day: {len(done)}"
                    + (f", {e(size(freed))} of memory freed" if freed else "") + ".</p>")
-    out.append("<p class='sub' style='margin:14px 0 0'>Your agent sees this too (box janitor) and never stops anything "
-               "unless you ask.</p></section></div>")
+    out.append("<p class='sub' style='margin:14px 0 0'>Your agent sees this list too and never stops anything unless "
+               "you ask.</p></section></div>")
     return "".join(out)
 
 
@@ -1301,7 +1301,7 @@ def cleanup_settings_section(btn, slot=None):
                 "From the next look (within 2 minutes), what a finished agent session left running is stopped once "
                 "it stayed unused for its waiting time: 30 minutes idle, or 2 hours with nobody connecting if it "
                 "serves a web page. It always stops it as the account it belongs to and records it. Terminals, "
-                "editors, databases, anything busy, servers people started with box serve and running agents are "
+                "editors, databases, anything busy, servers on people's Servers tab and running agents are "
                 "never stopped by it.", extra="<input type='hidden' name='op' value='act'>", go="Turn on stopping",
                 danger=False))
     return ("<div class='blk' id='cleanup-settings' data-card='cleanup-settings'><h2>Cleanup</h2><section class='sec'>"

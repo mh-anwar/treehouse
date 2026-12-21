@@ -760,8 +760,7 @@ def janitor_keep(ident):
     if name not in have:
         with open(KEEP_FILE, "a") as f:
             f.write(name + "\n")
-    return {"ok": True, "message": f"Kept: {name} won't be stopped by the cleanup (it's on your keep list, "
-                                   "~/.config/treehouse/keep-running)."}
+    return {"ok": True, "message": "Kept: the cleanup won't stop it.", "kept": name, "keep_file": KEEP_FILE}
 
 
 def _same_proc(pid, start):
@@ -787,7 +786,7 @@ def janitor_stop(ident):
         r = sctl("stop", "--", unit, capture=True)
         if r.returncode != 0:
             return {"ok": False, "error": "Couldn't stop it: " + (r.stderr or r.stdout or "").strip()[-300:]}
-        return {"ok": True, "message": f"Stopped what was left in {unit}."}
+        return {"ok": True, "message": "Stopped what that finished session left running."}
     if rule == "job-container":
         cid = it.get("cid") or ""
         if not re.fullmatch(r"[0-9a-f]{64}", cid) or not shutil.which("docker"):
@@ -867,7 +866,9 @@ def janitor_machine_text(m):
 
 def cmd_janitor(a):
     if a.op == "keep":
-        return emit(janitor_keep(a.arg or ""), a.json)
+        res = janitor_keep(a.arg or "")
+        return emit(res, a.json, text=f"{res.get('message')} ({res.get('kept')} is on your keep list, {KEEP_FILE}.)"
+                    if res.get("ok") else None)
     if a.op == "stop":
         return emit(janitor_stop(a.arg or ""), a.json)
     if a.op == "act":

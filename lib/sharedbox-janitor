@@ -1100,6 +1100,7 @@ SWEEP_SUMMARY = os.path.join(SWEEP_DIR, "summary.json")
 SWEEP_DELETED_EVERY = 1800     # the deleted-files look reads every open file of every account: at most this often
 SWEEP_NUDGE_EVERY = 3600       # a parent with uncollected zombies gets at most one reminder signal an hour
 SWEEP_LOG_KEEP = 7 * 86400
+SWEEP_MAX_ACTS = 5             # actions per pass: each may take a few minutes, and the pass has 10 (the rest wait)
 
 
 def sweep_accounts(cfg):
@@ -1189,7 +1190,8 @@ def sweep_act(cfg, sc, it, pw, state, now, ctx):
             return False, "not an agent-session scope"
         fresh = sbsweep.read_procs({uid})
         ctx2 = dict(ctx, tcp=sbsweep.tcp_table(), deleted=False)
-        items, _ = sweep_one(cfg, sc, uid, pw, fresh, (state.get("accounts") or {}).get(str(uid)) or {}, now, ctx2)
+        # judged again against the previous pass (the same interval, fresh readings)
+        items, _ = sweep_one(cfg, sc, uid, pw, fresh, (ctx.get("prev") or {}).get(str(uid)) or {}, now, ctx2)
         again = next((x for x in items if x["id"] == it["id"]), None)
         if not again or not sbsweep.ready(again, now):
             return False, "changed since it was found; left alone"
@@ -1212,8 +1214,8 @@ def sweep_act(cfg, sc, it, pw, state, now, ctx):
             return False, "its Docker can't be reached"
         fresh = sbsweep.read_procs({uid})
         cs = [c for c in sweep_containers(fresh, uid, pw.pw_dir) if c["cid"] == cid]
-        prev = ((state.get("accounts") or {}).get(str(uid)) or {}).get("jobs", {}).get(cid) or {}
-        again = sbsweep.decide_job(cs[0], prev, now, sc, proc_alive)[0] if cs else None
+        prev = ((ctx.get("prev") or {}).get(str(uid)) or {}).get("jobs", {}).get(cid) or {}
+        again = sbsweep.decide_job(cs[0], prev, now, sc, proc_alive, ctx["boot"])[0] if cs else None
         if not again or not sbsweep.ready(again, now):
             return False, "changed since it was found; left alone"
         rc, _, err = sbdbidle._docker(exe, sock, ["stop", "-t", "30", cid], timeout=120)
@@ -1224,6 +1226,15 @@ def sweep_act(cfg, sc, it, pw, state, now, ctx):
 def sbagents_scope_ok(unit):
     import sbagents
     return bool(sbagents.t3_scope_provider(unit or ""))
+
+
+def sweep_log_append(rec):
+    try:
+        fd = os.open(SWEEP_LOG, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "a") as f:
+            f.write(json.dumps(rec) + "\n")
+    except OSError as e:
+        print(f"sweep log: {e!r}", file=sys.stderr)
 
 
 def read_sweep_log(now):
@@ -1254,6 +1265,8 @@ def cmd_sweep(cfg, a):
     state = sb.read_json(state_path, {}) or {}
     if not isinstance(state, dict) or state.get("boot") != bid:  # a new boot: every waiting time starts over
         state = {"boot": bid, "accounts": {}, "nudged": {}, "deleted_ts": 0}
+    state["nudged"] = {k: v for k, v in (state.get("nudged") or {}).items()   # reminders older than a day: forgotten
+                       if isinstance(v, (int, float)) and now - v < 86400}
     found = {}
     if sc["mode"] != "off":
         procs = sbsweep.read_procs(set(accts))
@@ -1261,6 +1274,7 @@ def cmd_sweep(cfg, a):
                "deleted": now - float(state.get("deleted_ts") or 0) >= SWEEP_DELETED_EVERY}
         if ctx["deleted"]:
             state["deleted_ts"] = now
+        ctx["prev"] = dict(state.get("accounts") or {})
         new_accounts = {}
         for uid, pw in accts.items():
             try:
@@ -1274,10 +1288,13 @@ def cmd_sweep(cfg, a):
         if not ctx["deleted"]:  # keep the last deleted-files findings between their looks
             for uid, items in found.items():
                 old = (sb.read_json(os.path.join(sb.USER_STATE, accts[uid].pw_name, "janitor.json"), {}) or {})
-                items += [dict(x, _kept=True) for x in old.get("_deleted", []) if isinstance(x, dict)]
+                kept = old.get("_deleted") if isinstance(old, dict) else None
+                items += [dict(x, _kept=True) for x in kept or [] if isinstance(x, dict) and isinstance(x.get("id"), str)
+                          and x.get("rule") == "deleted-open" and x.get("verdict") == "flag"]
         state["accounts"] = new_accounts
     act = sc["mode"] == "act" and not sc["hackathon"] and not a.dry_run
     log = read_sweep_log(now)
+    acts = 0
     for uid, items in found.items():
         pw = accts[uid]
         for it in items:
@@ -1287,6 +1304,9 @@ def cmd_sweep(cfg, a):
                 if a.dry_run:
                     print(f"{pw.pw_name}: would act: {it['rule']} {it.get('unit') or it.get('cid', '')[:12]}")
                 continue
+            if acts >= SWEEP_MAX_ACTS:
+                continue   # the next pass, 2 minutes on, does the rest (each is checked again then)
+            acts += 1
             try:
                 done, what = sweep_act(cfg, sc, it, pw, state, now, ctx)
             except Exception as e:  # noqa: BLE001
@@ -1296,6 +1316,7 @@ def cmd_sweep(cfg, a):
             rec = {"ts": int(now), "user": pw.pw_name, "rule": it["rule"], "id": it["id"], "done": done,
                    "result": what, "what": it["what"], "mem": int(it.get("mem") or 0)}
             log.append(rec)
+            sweep_log_append(rec)   # at once: a pass killed later (its time limit) still has the record
             print(f"{pw.pw_name}: {it['rule']} {it.get('unit') or it.get('cid', '')[:12]}: {what}")
             if done:
                 sb.log_event("janitor_" + it["rule"].replace("-", "_"), pw.pw_name, mem=rec["mem"])
@@ -1308,9 +1329,12 @@ def cmd_sweep(cfg, a):
         if a.state:
             sb.write_json(a.state, state, mode=0o600)
         return
-    sweep_publish(sc, accts, found, log, now)
     sb.write_json(SWEEP_STATE, state, mode=0o600)
     try:
+        sweep_publish(sc, accts, found, log, now)
+    except Exception as e:  # noqa: BLE001 - the reports are best effort; state and log are already safe
+        print(f"sweep reports: {e!r}", file=sys.stderr)
+    try:  # trim: the last week, at most 2000 lines
         with open(SWEEP_LOG + ".tmp", "w") as f:
             f.writelines(json.dumps(r) + "\n" for r in log[-2000:])
         os.chmod(SWEEP_LOG + ".tmp", 0o600)

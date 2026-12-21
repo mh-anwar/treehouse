@@ -46,7 +46,11 @@ PERSONAL_RE = re.compile(r"^(tmux.*|screen|SCREEN|vim|vi|nvim|nano|emacs.*|hx|he
 MAX_FDS = 4096                     # per process, when looking for sockets and deleted files
 HZ = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
 PAGE = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
-BUSY_PCT = 1.0                     # tree CPU above this (% of one core, between two passes) = still working
+BUSY_PCT = 0.5                     # scope CPU above this (% of one core, between two passes) = still working
+MAX_GAP = 600                      # passes further apart than this (the timer stopped): can't tell, counts as busy
+# T3 providers whose agent process lib/sbagents.py recognises by name. A scope of any other provider (acp, new ones)
+# is never AUTO: if T3 restarted, its agent may still be running there unrecognised.
+AUTO_PROVIDERS = ("claude", "codex", "opencode", "gemini")
 
 
 def settings(cfg):
@@ -105,7 +109,9 @@ def read_procs(uids, proc="/proc"):
             comm = st[st.index("(") + 1:st.rindex(")")]
             f = st[st.rindex(")") + 2:].split()
             rec = {"pid": int(name), "ppid": int(f[1]), "state": f[0], "tty": int(f[4]),
-                   "cpu": int(f[11]) + int(f[12]), "start": int(f[19]), "rss": int(f[21]) * PAGE}
+                   "cpu": int(f[11]) + int(f[12]), "start": int(f[19]), "rss": int(f[21]) * PAGE,
+                   # with what its finished children used: a loop doing its work in short-lived children counts
+                   "cpu_all": int(f[11]) + int(f[12]) + int(f[13]) + int(f[14])}
         except (ValueError, IndexError):
             continue
         status = _read(f"{proc}/{name}/status", 8192) or ""
@@ -240,8 +246,19 @@ def container_labels(home, cid, uid):
     conf = c.get("Config") if isinstance(c, dict) and isinstance(c.get("Config"), dict) else {}
     labels = conf.get("Labels") if isinstance(conf.get("Labels"), dict) else {}
     name = str(c.get("Name") or "").lstrip("/") if isinstance(c, dict) else ""
+    state = c.get("State") if isinstance(c, dict) and isinstance(c.get("State"), dict) else {}
     return {"labels": {str(k): str(v) for k, v in labels.items()}, "image": sbrunning.clean(conf.get("Image"), 120),
-            "name": name if sbrunning.NAME_RE.match(name) else ""}
+            "name": name if sbrunning.NAME_RE.match(name) else "", "started": docker_time(state.get("StartedAt"))}
+
+
+def docker_time(s):
+    """Docker's RFC 3339 time (nanoseconds, Z) -> epoch seconds; 0 if unparseable."""
+    import datetime
+    try:
+        return datetime.datetime.strptime(str(s or "").split(".")[0].rstrip("Z"), "%Y-%m-%dT%H:%M:%S").replace(
+            tzinfo=datetime.timezone.utc).timestamp()
+    except ValueError:
+        return 0.0
 
 
 # ---------- facts per account (what the rules look at) ----------
@@ -287,6 +304,7 @@ def scope_facts(procs, uid, known=frozenset(), tcp=None, host_ns=None, proc="/pr
              "key": f"{uid}:{unit}:{min(p['start'] for p in members)}",
              "alive": bool(why), "why_alive": why[:4],
              "cpu": sum(p["cpu"] for p in members), "rss": sum(p["rss"] for p in members),
+             "ticks": {f"{p['pid']}:{p['start']}": p.get("cpu_all", p["cpu"]) for p in members},
              "comms": _comm_list(members), "since": min(p["start"] for p in members),
              "tty": any(p["tty"] for p in members),
              "personal": sorted({p["comm"] for p in members if PERSONAL_RE.match(p["comm"])}),
@@ -317,7 +335,9 @@ def _net(members, tcp, host_ns, proc):
             known = False   # sockets in another network namespace (a container): can't see its clients
     ports = sorted({tcp[i][1] for i in inodes if i in tcp and tcp[i][0] == "0A"})
     clients = sum(1 for st, lport, _ in tcp.values() if st == "01" and lport in ports)
-    return {"ports": ports[:20], "clients": clients, "net_known": known}
+    # its own open connections (a tunnel, ssh -R, an SSE or websocket client): it may be serving someone elsewhere
+    outbound = sum(1 for i in inodes if i in tcp and tcp[i][0] == "01")
+    return {"ports": ports[:20], "clients": clients, "outbound": outbound, "net_known": known}
 
 
 def zombie_facts(procs, uid, boot, now):
@@ -379,10 +399,25 @@ def keep_match(keep, *names):
     return any(n and n in keep for n in names)
 
 
+def scope_cpu(ticks, prev, now):
+    """CPU the scope used since the last pass, in % of one core, counting only processes there both times (one
+    that exited must not hide the others' work). None = can't tell (first pass, a long gap, or processes came or
+    went: something happened, so it counts as busy)."""
+    last, ts = prev.get("ticks"), prev.get("ts")
+    if not isinstance(last, dict) or not isinstance(ts, (int, float)) or not 0 < now - ts <= MAX_GAP:
+        return None
+    if set(last) != set(ticks):
+        return None
+    used = sum(max(0, ticks[k] - int(last[k] or 0)) for k in ticks)
+    return used / HZ / (now - ts) * 100
+
+
 def decide_scope(f, prev, now, cfg, t3, keep=frozenset()):
     """(item or None, new state) for one agent-session scope. t3: {"running": bool, "since": epoch or 0}.
     prev: {"dead": first seen dead, "cpu": [ts, ticks], "busy": last busy ts, "client": last client ts}."""
     if f["alive"]:
+        if keep_match(keep, f["unit"]):
+            return None, {}
         if f["orphaned_agent"] and t3.get("running") and now - (t3.get("since") or now) >= cfg["leftover_min"] * 60:
             return _item("orphan-session", "flag", f["uid"], f["key"],
                          f"{sbagents.label(f['provider'])} session T3 no longer runs",
@@ -392,14 +427,11 @@ def decide_scope(f, prev, now, cfg, t3, keep=frozenset()):
                          fix="If you don't need it: box janitor stop ID"), {}
         return None, {}
     st = {"dead": prev.get("dead") or now, "client": prev.get("client") or now, "busy": prev.get("busy") or now}
-    last = prev.get("cpu")
-    pct = None
-    if isinstance(last, list) and len(last) == 2 and now > last[0]:
-        pct = (f["cpu"] - last[1]) / HZ / (now - last[0]) * 100
-        if pct >= BUSY_PCT:
-            st["busy"] = now
-    st["cpu"] = [now, f["cpu"]]
-    if f.get("clients"):
+    pct = scope_cpu(f.get("ticks") or {}, prev, now)
+    if pct is None or pct >= BUSY_PCT:
+        st["busy"] = now
+    st["ticks"], st["ts"] = f.get("ticks") or {}, now
+    if f.get("clients") or f.get("outbound"):
         st["client"] = now
     if keep_match(keep, f["unit"], *f["comms"]):
         return None, st
@@ -416,12 +448,12 @@ def decide_scope(f, prev, now, cfg, t3, keep=frozenset()):
         flag_why = f"It runs a database ({', '.join(f['database'][:2])}); stopping one is your call."
     elif not f.get("net_known", True):
         flag_why = "Some of its connections can't be seen, so it may be in use."
-    elif not t3.get("running") and f["provider"] not in sbagents.AGENT_COMMS.values():
-        flag_why = "T3 isn't running, so it can't be told apart from a live session."
+    elif f["provider"] not in AUTO_PROVIDERS:
+        flag_why = "It can't be told apart from a session whose agent is still running."
     if flag_why:
         return _item("leftover", "flag", f["uid"], f["key"], what, flag_why,
                      fix="Stop it if you don't need it: box janitor stop ID", **base), st
-    if pct is not None and pct >= BUSY_PCT:
+    if pct is not None and pct >= BUSY_PCT and prev.get("ts"):
         return _item("leftover", "flag", f["uid"], f["key"], what,
                      "Its agent session ended, but it is still using CPU, so it may be doing something useful.",
                      fix="Stop it if you don't need it: box janitor stop ID", **base), st
@@ -430,17 +462,21 @@ def decide_scope(f, prev, now, cfg, t3, keep=frozenset()):
     due = max(st["dead"] + cfg["leftover_min"] * 60, st["busy"] + 600)
     ended = f"Its agent session ended {sbrunning.ago(now - st['dead'])} ago" if now > st["dead"] else \
         "Its agent session has ended"
-    if base["ports"]:
+    if base["ports"] or f.get("outbound") or st["client"] > st["dead"]:
         due = max(due, st["client"] + cfg["server_idle_h"] * 3600)
-        since = "it was first seen" if st["client"] <= st["dead"] else sbrunning.ago(now - st["client"]) + " ago"
-        why = (f"{ended}. It listens on port {', '.join(map(str, base['ports'][:3]))}; nobody has connected "
-               f"since {since}.")
+        port = (f"It listens on port {', '.join(map(str, base['ports'][:3]))}" if base["ports"] else
+                "It has connections open")
+        if f.get("clients") or f.get("outbound"):
+            why = f"{ended}. {port} and someone is connected right now, so its waiting time starts over."
+        else:
+            since = "it was first seen" if st["client"] <= st["dead"] else sbrunning.ago(now - st["client"]) + " ago"
+            why = f"{ended}. {port}; nobody has connected since {since}."
         return _item("leftover-server", "auto", f["uid"], f["key"], what, why, due=due, **base), st
     return _item("leftover", "auto", f["uid"], f["key"], what, f"{ended} and it has been idle since.", due=due,
                  **base), st
 
 
-def decide_zombies(z, now, cfg):
+def decide_zombies(z, now, cfg, uid=None):
     """An item for zombie processes under one parent, or None. They're already dead: only their parent can clear
     them. A container's first process that never collects them needs `--init`; anything else gets a nudge
     (SIGCHLD, harmless: it only reminds the parent to collect)."""
@@ -448,6 +484,11 @@ def decide_zombies(z, now, cfg):
         return None
     key = f"{z['ppid']}:{z['pstart']}"
     n = z["count"]
+    if not z["container"] and uid is not None and z.get("puid") != uid:
+        return _item("zombies", "flag", None, key,
+                     f"{n} finished process{'es' if n > 1 else ''} never collected by {z['pcomm']}",
+                     "Its parent runs as another user, so only it (or a restart) can collect them.", unit=z["unit"],
+                     count=n)
     if z["container"]:
         return _item("zombies", "flag", None, key,
                      f"{n} finished process{'es' if n > 1 else ''} never collected in a container ({z['pcomm']})",
@@ -478,14 +519,22 @@ def decide_check(c, prev, now, cfg):
                  fix="Stop it if nothing is waiting for it: box janitor stop ID"), st
 
 
-def decide_job(c, prev, now, cfg, alive):
+JOB_START_WINDOW = 3600   # a container started this long after its `docker run` began (an image pull) is still its
+
+
+def decide_job(c, prev, now, cfg, alive, boot=0):
     """(item or None, state) for a test/build container (label treehouse.job=1) whose `docker run` (label
-    treehouse.client=PID:START) is gone. alive(pid, start) -> bool."""
+    treehouse.client=PID:START) is gone. alive(pid, start) -> bool. Only a container that `docker run` itself
+    started counts: one started again later (`docker start`, a reboot) belongs to whoever did that."""
     client = c["labels"].get("treehouse.client", "")
     m = re.fullmatch(r"(\d{1,10}):(\d{1,20})", client)
     if c["labels"].get("treehouse.job") != "1" or not m:
         return None, {}
     if alive(int(m.group(1)), int(m.group(2))):
+        return None, {}
+    began = boot + int(m.group(2)) / HZ   # the client's start (this boot's clock)
+    started = float(c.get("started") or 0)
+    if not boot or not started or not began - 5 <= started <= began + JOB_START_WINDOW:
         return None, {}
     st = {"gone": prev.get("gone") or now}
     what = f"Test or build container left running: {c['name'] or c['cid'][:12]}"
@@ -529,7 +578,7 @@ def account_pass(uid, home, procs, state, now, cfg, t3, keep, tcp=None, host_ns=
             items.append(it)
     dead_units = {it["unit"] for it in items if it["rule"].startswith("leftover")}
     for z in zombie_facts(procs, uid, boot, now):
-        it = decide_zombies(z, now, cfg)
+        it = decide_zombies(z, now, cfg, uid)
         if it and z["unit"] not in dead_units:
             items.append(dict(it, uid=uid))
     if classify:
@@ -544,7 +593,8 @@ def account_pass(uid, home, procs, state, now, cfg, t3, keep, tcp=None, host_ns=
     for c in containers:
         if keep_match(keep, c["name"]):
             continue
-        it, st = decide_job(c, (state.get("jobs") or {}).get(c["cid"]) or {}, now, cfg, alive or (lambda *a: True))
+        it, st = decide_job(c, (state.get("jobs") or {}).get(c["cid"]) or {}, now, cfg, alive or (lambda *a: True),
+                            boot)
         if st:
             new["jobs"][c["cid"]] = st
         if it:

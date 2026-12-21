@@ -2415,7 +2415,7 @@ def janitor_set(cfg, req, by):
     leftover, after its waiting time) or report (only show it). The next sweep (within 2 minutes) uses it."""
     op = str(req.get("op") or "")
     if op not in ("act", "report"):
-        return {"ok": False, "error": "op must be act or report"}
+        return {"ok": False, "error": "Choose whether the cleanup may stop leftovers or only report them."}
     sb.set_config({"JANITOR_MODE": op})
     sb.log_event("janitor_mode", by, mode=op)
     return {"ok": True, "mode": op, "message": (

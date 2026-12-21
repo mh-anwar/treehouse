@@ -31,7 +31,7 @@ GUARD_COMMS = NATIVE_COMMS + ("gemini", "aider", "cursor-agent") + T3_COMMS
 
 _NAMES = "claude|codex|opencode|gemini|antigravity|agy|aider|cursor-agent"
 ARGV_RE = re.compile(r"(?:^|/)(" + _NAMES + r")(?:\.m?js|\.exe)?$")
-PKG_RE = re.compile(r"/(claude)-code/|/@openai/(codex)/|/@(opencode)/|/(opencode)-ai/|/@google/(gemini)-cli/|"
+PKG_RE = re.compile(r"/(claude)-code/|/@anthropic-ai/(claude)-agent-sdk/|/@openai/(codex)/|/@(opencode)/|/(opencode)-ai/|/@google/(gemini)-cli/|"
                     r"/google\+(antigravity)/|/anthropic-ai\+(claude)-code/|/openai\+(codex)/|/opencode\+cli/")
 # T3 names the scope of each agent session it starts after the provider: t3code-<provider>-<id>.scope
 T3_SCOPE_RE = re.compile(r"^t3code-([a-z0-9]+(?:-[a-z]+)*)-[0-9a-f]{6,}\.scope$")
@@ -44,10 +44,9 @@ def which(comm, argv=()):
     a = AGENT_COMMS.get(comm or "")
     if a:
         return a
-    for arg in list(argv)[:2]:
-        if isinstance(arg, bytes):
-            arg = arg.decode(errors="replace")
-        arg = str(arg or "")
+    words = [a.decode(errors="replace") if isinstance(a, bytes) else str(a or "") for a in list(argv)[:8]]
+    # argv[0], then the script: node/bun put their own flags first (gemini relaunches as node --max-old-space-size=...)
+    for arg in words[:1] + [w for w in words[1:] if not w.startswith("-")][:1]:
         m = ARGV_RE.search(arg)
         if m:
             return AGENT_COMMS.get(m.group(1), m.group(1))
@@ -76,7 +75,7 @@ def t3_scope_provider(unit):
     if not m:
         return None
     what = m.group(1)
-    if what == "terminal" or what.startswith("preview"):
+    if what.split("-")[0] in T3_NON_AGENT_SCOPES or what.startswith("preview"):
         return None
     return what
 
@@ -227,7 +226,7 @@ def gemini_write(home, workdirs, since):
     return newest
 
 
-def live_sessions_in(uids, keys, proc="/proc", skip=("claude",)):
+def live_sessions_in(uids, keys, proc="/proc", skip=("claude", "codex", "gemini")):
     """True if an agent session of `uids` (any agent but those in `skip`, whose own records are read instead) runs
     with its working directory in a project matching `keys`."""
     for pid in os.listdir(proc):

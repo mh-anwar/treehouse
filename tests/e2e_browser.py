@@ -620,8 +620,8 @@ def _fake_root(req):
             return {"ok": False, "error": "No finding with that id any more (box janitor lists the current ones)."}
         if req.get("op") == "stop":
             items.remove(it)
-            return {"ok": True, "message": f"Stopped what was left in {it['unit']}."}
-        return {"ok": True, "message": f"Kept: {it['unit']} won't be stopped by the cleanup."}
+            return {"ok": True, "message": "Stopped what that finished session left running."}
+        return {"ok": True, "message": "Kept: the cleanup won't stop it."}
     if action == "hackathon":  # root: sharedbox-admin hackathon_set
         if not owner:
             return {"ok": False, "error": "not the owner"}
