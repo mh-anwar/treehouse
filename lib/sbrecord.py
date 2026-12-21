@@ -48,7 +48,6 @@ MAX_LAPTOP_BYTES = 16 << 10
 MAX_RECORD_BYTES = 96 << 10   # a roster is at most 256 KiB (sbfed.MAX_BYTES)
 STALE_S = 15 * 60             # rosters come every 5 minutes: three missed = not heard from
 NAME_RE = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
-UUID_RE = re.compile(r"[0-9A-Fa-f-]{4,64}")
 # owner-only facts: identify the hardware or the network beyond what a friend needs
 PRIVATE_HW = ("serial", "board_serial", "uuid")
 DMI = {"vendor": "sys_vendor", "model": "product_name", "version": "product_version", "serial": "product_serial",
