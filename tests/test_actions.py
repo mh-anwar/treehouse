@@ -46,6 +46,31 @@ if _home is not None:
 BTN = sbwebhtml.portal_btn("tok", "/_box")
 
 
+class RefusalsShowInTheirOwnCard(unittest.TestCase):
+    def test_without_javascript(self):
+        """A refused button press comes back to the tab it was pressed on, not to Home's start card."""
+        for owner, form, place in (
+                (False, {"action": "running-stop", "key": "?"}, ("servers", "running")),
+                (False, {"action": "serve-ctl", "key": "?", "op": "stop"}, ("servers", "servers")),
+                (False, {"action": "shared-logs", "key": "?"}, ("servers", "shared")),
+                (False, {"action": "logout", "key": "?"}, ("account", "accounts")),
+                (True, {"action": "invite", "email": ""}, ("people", "invite"))):
+            handler = object.__new__(web.GateHandler)
+            handler.headers, got = {}, []
+            handler.after_post = lambda ip, who, name, rec, res, code=200, got=got: got.append(res)
+            who = {"id": f"t:{form['action']}", "name": "alice", "rec": {}, "cf_jwt": "x", "owner": owner}
+            handler.portal_post("gate", who, form)
+            self.assertFalse(got[0]["ok"])
+            self.assertEqual(sbwebpages.place_of(got[0], owner), place, form)
+
+
+class NeedsYou(unittest.TestCase):
+    def test_a_long_title_is_cut_before_escaping(self):
+        msg = {"ok": True, "messages": [{"id": "1", "title": "x" * 118 + "&&&&"}]}
+        text = sbwebpages.needs_items("/_box", msg, {}, "alice")[0][0]
+        self.assertIn("x" * 118 + "&amp;&amp;</div>", text)
+
+
 class SaysWhatHappens(unittest.TestCase):
     def test_no_browser_popups_left(self):
         self.assertNotIn("confirm(", sbtestenv.web_source())

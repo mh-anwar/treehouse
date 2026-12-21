@@ -117,6 +117,32 @@ class PublicModes(unittest.TestCase):
             redirect.assert_called_once_with('/')
             spool.assert_not_called()
 
+    def signed_in(self, path):
+        handler = object.__new__(web.GateHandler)
+        handler.path, handler.headers = path, {}
+        who = {'id': 'cf:alice', 'name': 'alice', 'rec': {}, 'cf_jwt': 'x'}
+        return handler, patch.object(handler, 'who', return_value=who)
+
+    def test_old_links_open_a_signed_in_friends_dashboard(self):
+        for path in ('/_box/logout', '/_box/gone', '/'):
+            handler, who = self.signed_in(path)
+            with who, patch.object(handler, 'redirect') as redirect:
+                handler.do_GET()
+                redirect.assert_called_once_with('/_box/me')
+
+    def test_t3_error_page_has_the_public_site_s_links(self):
+        handler, _ = self.signed_in('/_box/open')
+        handler.headers = {'X-Sharedbox-Cf-Email': 'owner@example.com'}
+        with patch.object(web, 'CF', True), patch.object(sb, 'owner_emails', return_value=['owner@example.com']), \
+                patch.object(handler, 'who', return_value=None), patch.object(handler, 'limited', return_value=False), \
+                patch.object(sbwebcore, 'spool_call', return_value={'ok': False}), \
+                patch.object(handler, 'send') as send:
+            handler.do_GET()
+        code, body = send.call_args.args
+        self.assertEqual(code, 502)
+        self.assertIn('href="/_box/me"', body)
+        self.assertNotIn('href="/join"', body)  # the Tailscale site's menu, dead links here
+
     def test_session_header_cannot_authenticate_portal(self):
         handler = object.__new__(web.GateHandler)
         handler.headers = {'X-Sharedbox-Session': 'old-secret'}

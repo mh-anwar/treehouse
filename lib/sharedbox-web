@@ -333,7 +333,8 @@ class Handler(BaseHTTPRequestHandler):
         if who.get("owner") and action == "invite":
             email, err = sb.validate_email(form.get("email", "")[:300])
             if err or not email:
-                return self.after_post(ip, who, name, rec, {"ok": False, "error": err or "type their email address"})
+                return self.after_post(ip, who, name, rec, {"ok": False, "_view": "invite",
+                                                            "error": err or "type their email address"})
             res = core.portal_call(ip, who, "invite", email=email, note=form.get("note", "")[:120])
             return self.after_post(ip, who, name, rec, dict(res, _view="invite"))
         if who.get("owner") and action == "hackathon":
@@ -359,7 +360,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.after_post(ip, who, name, rec, dict(res, _view="request-update"))
         if action == "running-stop":  # the Running card's Stop (root and `box _portal` check the key again)
             if not sbrunning.KEY_RE.match(key):
-                return self.after_post(ip, who, name, rec, {"ok": False, "error": "That isn't running any more."})
+                return self.after_post(ip, who, name, rec, {"ok": False, "error": "That isn't running any more.",
+                                                            "_view": "running-ctl"})
             res = core.portal_call(ip, who, "running-stop", key=key, **({"force": True} if form.get("force") else {}))
             return self.after_post(ip, who, name, rec, dict(res, _view="running-ctl", key=key))
         if action == "running-stop-any" and who.get("owner"):  # All running's Stop: anyone's item (root checks)
@@ -435,7 +437,7 @@ class Handler(BaseHTTPRequestHandler):
             op = form.get("op", "")
             if not SERVER_RE.fullmatch(key) or (action.startswith("serve-") and key == "t3") \
                     or (action.endswith("-ctl") and op not in SERVER_OPS + (("rm",) if action == "serve-ctl" else ())):
-                return self.after_post(ip, who, name, rec, {"ok": False, "error": "unknown server"})
+                return self.after_post(ip, who, name, rec, {"ok": False, "error": "unknown server", "_view": action})
             res = core.portal_call(ip, who, action, key=key, **({"op": op} if action.endswith("-ctl") else {}))
             return self.after_post(ip, who, name, rec, dict(res, _view=action, key=key))
         if action == "msg":  # the inbox: done, reply, clear, send
@@ -499,7 +501,7 @@ class Handler(BaseHTTPRequestHandler):
             ok = key in ACCOUNT_LABEL if action in ("peer-code", "peer-logout", "logout") else \
                 key in PEER_LABEL or key in ACCOUNT_LABEL and box
             if not ok or action in ("peer-code", "peer-logout") and not box:
-                return self.after_post(ip, who, name, rec, {"ok": False, "error": "unknown login", "_view": action})
+                return self.after_post(ip, who, name, rec, {"ok": False, "error": "unknown login", "_view": "ai-account"})
             kw = {"key": key, **({"box": box} if box else {})}
             if action == "peer-code":
                 kw["code"] = form.get("code", "")[:1000]
@@ -754,7 +756,8 @@ class GateHandler(Handler):
             res = core.spool_call({"action": "owner-pair", "cf_jwt": self.headers.get("X-Sharedbox-Cf-Jwt") or ""}, wait=60)
             if res.get("ok") and res.get("pair_url"):
                 return self.redirect(public_pair(res)["pair_url"])
-            return self.send(502, page("Couldn't open your T3", f"<p>{html.escape(res.get('error') or 'try again')}</p>"))
+            return self.send(502, page("Couldn't open your T3", f"<p>{html.escape(res.get('error') or 'try again')}</p>",
+                                       gate=True))
         if kind == "open" and who:
             # the gate sends a browser here when it has no T3 session yet: pair it and go straight in,
             # instead of leaving them on T3's "paste a pairing token" screen
@@ -774,8 +777,8 @@ class GateHandler(Handler):
             return self.send(200, portal_page("gate", who, who["name"], who["rec"], result, welcome="welcome" in q,
                                               rng=(q.get("range") or ["24h"])[0], tab=(q.get("tab") or [""])[0],
                                               card=card, pre=compose_pre(q)))
-        if kind == "landing" and who and who.get("owner"):
-            return self.redirect("/_box/me")  # the owner always has a page: their dashboard
+        if kind in ("landing", "logout") and who:  # an old link: whoever is signed in has a dashboard
+            return self.redirect("/_box/me")
         if kind == "landing" and arg not in ("/", "/_box/me", "/_box/", "/_box"):
             return self.send(404, landing(self.cf_email()))
         return self.send(200, landing(self.cf_email()))
