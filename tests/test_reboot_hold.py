@@ -15,9 +15,7 @@ LIB = os.path.join(ROOT, "lib")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sbtestenv  # noqa: E402,F401  (first: shared conf/state for the run)
 
-_adm_loader = importlib.machinery.SourceFileLoader("sbadmin_rb", os.path.join(LIB, "sharedbox-admin"))
-adm = importlib.util.module_from_spec(importlib.util.spec_from_loader("sbadmin_rb", _adm_loader))
-_adm_loader.exec_module(adm)
+adm = sbtestenv.load_admin()
 
 _jan_loader = importlib.machinery.SourceFileLoader("sbjan_rb", os.path.join(LIB, "sharedbox-janitor"))
 jan = importlib.util.module_from_spec(importlib.util.spec_from_loader("sbjan_rb", _jan_loader))

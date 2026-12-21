@@ -41,7 +41,7 @@ def load(name, rel):
 
 tune = load("sbtune_fw", "sharedbox-tune")
 ng = load("sbnetguard_pw", "sharedbox-netguard")
-adm = load("sbadmin_pw", "sharedbox-admin")
+adm = sbtestenv.load_admin()
 
 # a few attributes as an HP business desktop's hp-bioscfg shows them (names and values as the firmware gives them)
 HP_ATTRS = {

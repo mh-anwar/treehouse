@@ -21,7 +21,7 @@ def load(name):
     return mod
 
 
-admin = load('sharedbox-admin')
+admin = sbtestenv.load_admin()
 gate = load('sharedbox-gate')
 web = load('sharedbox-web')
 

@@ -2,8 +2,6 @@
 instead of mailing the owner again on every approve. Stdlib only, no root, no network:
     python3 -m unittest tests.test_requests -v"""
 
-import importlib.machinery
-import importlib.util
 import json
 import os
 import pwd
@@ -23,15 +21,7 @@ import sbtestenv  # noqa: E402,F401  (first: shared conf/state for the run)
 TMP = tempfile.mkdtemp(prefix="sbreq-")
 
 
-def load_script(name, modname):
-    loader = importlib.machinery.SourceFileLoader(modname, os.path.join(LIB, name))
-    spec = importlib.util.spec_from_loader(modname, loader)
-    mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
-    return mod
-
-
-adm = load_script("sharedbox-admin", "sbadmin_req")
+adm = sbtestenv.load_admin()
 REQ_INGEST = adm.req_ingest  # RequestLoop replaces it
 # other test modules may have loaded sbcommon with their own (now deleted) state dir: use ours
 adm.REQ_DB, adm.REQ_LOCK, adm.REQ_WORKER_LOCK = (os.path.join(TMP, n) for n in ("db.json", ".lock", ".wlock"))

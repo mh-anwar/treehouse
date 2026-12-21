@@ -271,9 +271,7 @@ class Antigravity(unittest.TestCase):
 
 
 def load_admin():
-    loader = importlib.machinery.SourceFileLoader("sbadmin_tabs", os.path.join(LIB, "sharedbox-admin"))
-    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("sbadmin_tabs", loader))
-    loader.exec_module(mod)
+    mod = sbtestenv.load_admin()
     return mod
 
 

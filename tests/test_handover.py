@@ -42,7 +42,7 @@ def load(name, rel):
     return mod
 
 
-adm = load("sbadmin_handover", "sharedbox-admin")
+adm = sbtestenv.load_admin()
 REAL_LOAD = sb.load_config
 
 
