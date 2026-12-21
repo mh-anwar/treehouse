@@ -31,19 +31,15 @@ sb = adm.sb
 class RebootHold(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="sbrb-")
-        self.apt_dir = os.path.join(self.tmp, "apt.conf.d")
-        os.makedirs(self.apt_dir)
-        self.apt_file = os.path.join(self.apt_dir, "99sharedbox-no-reboot")
         self.state_file = os.path.join(self.tmp, "reboot-hold.json")
-        self._orig = (sb.APT_NO_REBOOT, sb.REBOOT_HOLD_STATE, sb.log_event, sb.pending_shutdown)
-        sb.APT_NO_REBOOT = self.apt_file
+        self._orig = (sb.REBOOT_HOLD_STATE, sb.log_event, sb.pending_shutdown)
         sb.REBOOT_HOLD_STATE = self.state_file
         self.events = []
         sb.log_event = lambda kind, user=None, **kw: self.events.append((kind, user, kw))
         sb.pending_shutdown = lambda: None
 
     def tearDown(self):
-        sb.APT_NO_REBOOT, sb.REBOOT_HOLD_STATE, sb.log_event, sb.pending_shutdown = self._orig
+        sb.REBOOT_HOLD_STATE, sb.log_event, sb.pending_shutdown = self._orig
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def test_next_scheduled_reboot_skips_held_window(self):
@@ -61,18 +57,14 @@ class RebootHold(unittest.TestCase):
         self.assertEqual(info["at"], nxt_held)
         self.assertIsNotNone(info["hold_until"])
 
-    def test_reconcile_writes_and_cleans_apt_override(self):
+    def test_reconcile_records_each_change_once(self):
         now = time.mktime((2026, 11, 21, 16, 0, 0, 0, 0, -1))
         on = dict(sb.DEFAULTS, REBOOT_HOLD_UNTIL="2026-11-22 12:00")
         self.assertEqual(sb.reboot_hold_reconcile(on, now), "on")
-        self.assertTrue(os.path.exists(self.apt_file))
-        with open(self.apt_file) as f:
-            self.assertIn('Unattended-Upgrade::Automatic-Reboot "false";', f.read())
         self.assertIsNone(sb.reboot_hold_reconcile(on, now))  # idempotent
 
         after = time.mktime((2026, 11, 22, 12, 5, 0, 0, 0, -1))
         self.assertEqual(sb.reboot_hold_reconcile(on, after), "off")
-        self.assertFalse(os.path.exists(self.apt_file))
         self.assertIsNone(sb.reboot_hold_reconcile(on, after))
         self.assertEqual([e[0] for e in self.events], ["reboot_hold_on", "reboot_hold_off"])
 
@@ -101,12 +93,10 @@ class RebootHold(unittest.TestCase):
         self.assertTrue(res["active"])
         self.assertTrue(res["cancelled"])
         self.assertIn(["/sbin/shutdown", "-c"], runs)
-        self.assertTrue(os.path.exists(self.apt_file))
 
         off = adm.reboot_hold_set(sb.load_config(), {"op": "off"}, "ada")
         self.assertTrue(off["ok"])
         self.assertFalse(off["active"])
-        self.assertFalse(os.path.exists(self.apt_file))
 
 
 if __name__ == "__main__":

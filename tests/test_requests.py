@@ -39,29 +39,17 @@ def tearDownModule():
     shutil.rmtree(TMP, ignore_errors=True)
 
 
-class FakeDistro:
-    class Unsupported(Exception):
-        pass
-
-    VETTED = {}
-
-    def __init__(self, sim):
-        self.sim, self.installs = sim, []
-
-    def native_names(self, names):
-        return list(names)
-
-    def installed(self, p):
-        return False
-
-    def simulate_install(self, pkgs):
-        return self.sim
+def nixpkgs(*known):
+    """adm.run for `nix eval nixpkgs#NAME.name`: succeeds for these names only."""
+    def run(cmd, **k):
+        ok = "eval" not in cmd or cmd[-1].removeprefix("nixpkgs#").removesuffix(".name") in known
+        return type("R", (), {"stdout": "", "stderr": "", "returncode": 0 if ok else 1})()
+    return run
 
 
 class RequestLoop(unittest.TestCase):
     def setUp(self):
         self.mails, self.finished = [], []
-        adm.sbdistro = lambda: self.distro
         adm.req_ingest = lambda cfg: []
         adm.write_request_views = lambda cfg, db=None: None
         self.owner_mail = []
@@ -69,7 +57,9 @@ class RequestLoop(unittest.TestCase):
         adm.req_mail_failed = lambda cfg, r, why: self.mails.append(why)
         for name in ("req_install", "run"):
             self.addCleanup(setattr, adm, name, getattr(adm, name))
-        adm.auto_installed_today = lambda db, user: 0
+        adm.run = nixpkgs("postgresql", "sudo", "webkit2gtk-driver")
+        self.installs, self.install_result = [], (True, "")
+        adm.req_install = lambda names, user: self.installs.append((names, user)) or self.install_result
         adm.add_notice = lambda *a, **k: None
         for name, fake in (("friend_users", lambda: []), ("log_event", lambda *a, **k: None),
                            ("write_json", self.write_json)):  # sbcommon is shared with other test modules
@@ -92,12 +82,16 @@ class RequestLoop(unittest.TestCase):
 
     def run_worker(self, **over):
         adm.process_requests(dict(adm.sb.load_config(), **dict(dict(
-            REQUEST_AUTO_INSTALL="yes", REQUEST_DAILY_LIMIT="0", REQUEST_MAX_DEPS="0", REQUEST_DENY="",
             REQUEST_AGENT="no"), **over)))
 
+    def test_a_package_goes_into_the_askers_own_profile(self):
+        rid = self.put("new", "postgresql")
+        self.run_worker()
+        r = adm.req_db()["requests"][rid]
+        self.assertEqual((r["state"], r["auto"], self.installs), ("installed", True, [(["postgresql"], "ada")]))
+
     def test_wrong_name_closes_without_mail(self):
-        self.distro = FakeDistro((False, [], "E: Package 'webkit2gtk-driver' has no installation candidate"))
-        rid = self.put("new")
+        rid = self.put("new", "nosuchpackage")
         self.run_worker()
         r = adm.req_db()["requests"][rid]
         self.assertEqual((r["state"], r["by"]), ("declined", "auto"))
@@ -105,7 +99,7 @@ class RequestLoop(unittest.TestCase):
         self.assertEqual(self.mails, [])
 
     def test_approved_but_uninstallable_closes_and_mails_once(self):
-        self.distro = FakeDistro((False, [], "E: Unable to satisfy dependencies"))
+        self.install_result = (False, "collision between two packages")
         rid = self.put("approved")
         self.run_worker()
         r = adm.req_db()["requests"][rid]
@@ -114,70 +108,17 @@ class RequestLoop(unittest.TestCase):
         self.assertEqual(len(self.mails), 1)
 
     def test_unapproved_uninstallable_asks_owner(self):
-        self.distro = FakeDistro((False, [], "E: Unable to satisfy dependencies"))
+        self.install_result = (False, "collision between two packages")
         rid = self.put("new")
         self.run_worker()
         self.assertEqual(adm.req_db()["requests"][rid]["state"], "waiting")
-
-
-    def held(self, pkg="postgresql", sim=(True, ["postgresql"], "")):
-        """A request the auto rules hold back (REQUEST_DENY), sent to the owner."""
-        self.distro = FakeDistro(sim)
-        self.installs = []
-        adm.req_install = lambda names, **kw: self.installs.append(names) or (True, "")
-        rid = self.put("new", pkg)
-        self.run_worker(REQUEST_DENY="postgresql sudo")
-        return adm.req_db()["requests"][rid]
-
-
-    def test_rules_hold_request_for_owner(self):
-        r = self.held()
-        self.assertEqual(r["state"], "waiting")
         self.assertEqual(len(self.owner_mail), 1)
-        self.assertEqual(self.owner_mail[0]["requests"][r["id"]]["state"], "waiting")
+        self.assertEqual(adm.request_act({}, rid, "approve")["state"], "approved")
 
     def test_never_list_declines(self):
-        r = self.held(pkg="sudo", sim=(True, ["sudo"], ""))
-        self.assertEqual((r["state"], self.installs), ("declined", []))
-
-    def test_never_list_checks_dependencies(self):
-        r = self.held(sim=(True, ["postgresql", "systemd"], ""))
-        self.assertEqual(r["state"], "declined")
-
-    # ---- REQUEST_OPEN_USERS: a hackathon opens requests for some users, never past REQUEST_NEVER
-
-    def opened(self, pkg="postgresql", sim=(True, ["postgresql"], ""), user="ada", until=""):
-        self.distro = FakeDistro(sim)
-        self.installs = []
-        adm.req_install = lambda names, **kw: self.installs.append(names) or (True, "")
-        rid = self.put("new", pkg)
-        self.run_worker(REQUEST_DENY="postgresql sudo", REQUEST_MAX_DEPS="1", REQUEST_OPEN_USERS="kai " + user,
-                        REQUEST_OPEN_UNTIL=until)
-        return adm.req_db()["requests"][rid]
-
-    def test_open_user_skips_deny_and_dep_cap(self):
-        r = self.opened(sim=(True, ["postgresql", "libpq5"], ""))
-        self.assertEqual((r["state"], self.installs), ("installed", [["postgresql"]]))
-        self.assertTrue(r.get("auto"))
-
-    def test_open_user_still_blocked_by_never(self):
-        r = self.opened(pkg="sudo", sim=(True, ["sudo"], ""))
-        self.assertEqual((r["state"], self.installs), ("declined", []))
-        r = self.opened(sim=(True, ["postgresql", "systemd-timesyncd"], ""))
-        self.assertEqual((r["state"], self.installs), ("declined", []))
-
-    def test_open_window_expires(self):
-        self.opened(until="2000-01-01 00:00")
-        self.assertEqual(self.installs, [])
-        self.opened(until="2999-01-01 00:00")
-        self.assertEqual(self.installs, [["postgresql"]])
-        self.opened(until="tonight")
-        self.assertEqual(self.installs, [])  # a typo closes it
-
-    def test_owner_can_approve_a_held_request(self):
-        r = self.held()
-        adm.run = lambda *a, **k: None
-        self.assertEqual(adm.request_act({}, r["id"], "approve")["state"], "approved")
+        rid = self.put("new", "sudo")
+        self.run_worker()
+        self.assertEqual((adm.req_db()["requests"][rid]["state"], self.installs), ("declined", []))
 
 
 class RequestAgent(RequestLoop):
@@ -191,8 +132,6 @@ class RequestAgent(RequestLoop):
             self.addCleanup(setattr, sbreqagent, name, getattr(sbreqagent, name))
         self.ran = []
         sbreqagent.run_commands = lambda user, cmds, **kw: self.ran.append((user, cmds)) or (True, [], "")
-        self.installs = []
-        adm.req_install = lambda names, **kw: self.installs.append(names) or (True, "")
 
     def answer(self, decision, commands=(), packages=(), err=""):
         self.ag.review = lambda cfg, rec: ((None, err) if err else (
@@ -234,18 +173,14 @@ class RequestAgent(RequestLoop):
         self.assertIn("isn't installed", r["reason"])
 
     def test_agent_packages_still_respect_never(self):
-        self.distro = FakeDistro((True, ["sudo"], ""))
         self.answer("do", packages=["sudo"])
         self.assertEqual(self.text("install sudo please")["state"], "waiting")
         self.assertEqual(self.installs, [])
 
-    def test_held_package_goes_to_agent(self):
-        self.distro = FakeDistro((True, ["postgresql"], ""))
+    def test_agent_can_install_a_package(self):
         self.answer("do", packages=["postgresql"])
-        rid = self.put("new", "postgresql")
-        self.run_worker(REQUEST_DENY="postgresql", REQUEST_AGENT="yes")
-        self.assertEqual(adm.req_db()["requests"][rid]["state"], "done")
-        self.assertEqual(self.installs, [["postgresql"]])
+        self.assertEqual(self.text("I need a database")["state"], "done")
+        self.assertEqual(self.installs, [(["postgresql"], "ada")])
 
     def test_daily_cap(self):
         self.answer("decline")
@@ -433,59 +368,13 @@ class Blocklist(unittest.TestCase):
         self.assertIsNone(a.parse("not json"))
 
 
-class QuietInstall(unittest.TestCase):
-    """A requested package's system services are switched off; nothing else is touched."""
-
-    def setUp(self):
-        self.calls = []
-        for name in ("sbdistro", "run", "POLICY_RC_D"):
-            self.addCleanup(setattr, adm, name, getattr(adm, name))
-        self.addCleanup(setattr, adm.sb, "log_event", adm.sb.log_event)
-        adm.sb.log_event = lambda *a, **k: None
-        adm.POLICY_RC_D = os.path.join(TMP, "policy-rc.d")
-        test = self
-
-        class D(FakeDistro):
-            sets = [{"base"}, {"base", "postgresql", "postgresql-18"}]
-
-            def current(self):
-                return "debian"
-
-            def installed_set(self):
-                return self.sets.pop(0)
-
-            def installed(self, p):
-                return True
-
-            def system_units(self, pkgs):
-                test.asked = pkgs
-                return ["postgresql.service"]
-
-        adm.sbdistro = lambda: D(None)
-
-        def run(cmd, **k):
-            self.calls.append(cmd)
-            if "sharedbox-tools" in cmd[0]:
-                self.during = os.path.exists(adm.POLICY_RC_D)
-            return type("R", (), {"stdout": "", "stderr": "", "returncode": 0})()
-        adm.run = run
-
-    def test_services_off(self):
-        ok, note = adm.req_install(["postgresql"])
-        self.assertTrue(ok)
-        self.assertTrue(self.during)  # services couldn't start during the install
-        self.assertFalse(os.path.exists(adm.POLICY_RC_D))  # and the guard is gone afterwards
-        self.assertEqual(self.asked, ["postgresql", "postgresql-18"])  # only the newly installed packages
-        self.assertIn(["systemctl", "disable", "--now", "postgresql.service"], self.calls)
-        self.assertIn("run it as yourself", note)
-
-    def test_existing_policy_rc_d_left_alone(self):
-        with open(adm.POLICY_RC_D, "w") as f:
-            f.write("#!/bin/sh\nexit 0\n")
-        adm.req_install(["postgresql"])
-        with open(adm.POLICY_RC_D) as f:
-            self.assertEqual(f.read(), "#!/bin/sh\nexit 0\n")
-        os.unlink(adm.POLICY_RC_D)
+class Install(unittest.TestCase):
+    def test_runs_as_the_asker_never_as_root(self):
+        calls = []
+        with mock.patch.object(adm, "run", lambda cmd, **k: calls.append(cmd) or subprocess.CompletedProcess(cmd, 0)):
+            self.assertTrue(adm.req_install(["jq"], "ada")[0])
+            self.assertFalse(adm.req_install(["jq"], "root")[0])
+        self.assertEqual([(c[:3], c[-1]) for c in calls], [(["runuser", "-u", "ada"], "nixpkgs#jq")])
 
 
 class Hackathon(unittest.TestCase):
@@ -497,8 +386,6 @@ class Hackathon(unittest.TestCase):
         c = self.cfg("2999-01-01 00:00", HACKATHON_USERS="kai")
         self.assertEqual(c["HACKATHON"], "1")
         self.assertEqual(c["REQUEST_OPEN_USERS"].split(), ["ada", "kai"])
-        self.assertTrue(adm.open_for(c, "kai"))
-        self.assertFalse(adm.open_for(c, "dave"))
 
     def test_past_or_bad_time_is_off(self):
         for until in ("2000-01-01 00:00", "tonight", ""):

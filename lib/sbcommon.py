@@ -27,7 +27,7 @@ for _d in ("/run/wrappers/bin", "/run/current-system/sw/bin"):
 del _d
 
 CONF_PATH = os.environ.get("SHAREDBOX_CONF", "/etc/sharedbox/sharedbox.conf")
-TOOLS_LOCAL = "/etc/sharedbox/tools.local"   # sharedbox-tools' extra packages ("apt NAME" / "pkg NAME" / "npm NAME@V")
+TOOLS_LOCAL = "/etc/sharedbox/tools.local"   # sharedbox-tools' extra packages ("npm NAME@V")
 STATE_DIR = os.environ.get("SHAREDBOX_STATE", "/var/lib/sharedbox")
 SHARE_DIR = os.environ.get("SHAREDBOX_SHARE", "/usr/share/sharedbox")
 LIB_DIR = os.environ.get("SHAREDBOX_LIB", "/usr/lib/sharedbox")
@@ -64,7 +64,6 @@ CF_CERTS_CACHE = os.path.join(GATE_DIR, "cf-certs.json")  # Cloudflare Access si
 # the scheduled reboot's state while it waits for agents to finish a turn (root writes, 0644)
 REBOOT_STATE = os.path.join(STATE_DIR, "reboot.json")
 REBOOT_HOLD_STATE = os.path.join(STATE_DIR, "reboot-hold.json")
-APT_NO_REBOOT = "/etc/apt/apt.conf.d/99sharedbox-no-reboot"
 
 DEFAULTS = {
     # the name people see on pages, emails and broadcasts ("treehouse · <hostname>"). Commands, paths and
@@ -143,12 +142,10 @@ DEFAULTS = {
     "OVER_BUDGET_GRACE_HOURS": "24",
     "DISK_LOW_FREE_PCT": "20",
     "DISK_CRITICAL_FREE_PCT": "10",
-    # when the box may reboot for security updates (only told to agents; on Debian/Ubuntu the actual
-    # schedule is Unattended-Upgrade::Automatic-Reboot-Time in /etc/apt/apt.conf.d; Arch has no
-    # automatic updates, so only SCHEDULED_REBOOT_DAYS reboots it there)
+    # when the machine restarts for updates and on SCHEDULED_REBOOT_DAYS
     "REBOOT_TIME": "04:00",
     "SCHEDULED_REBOOT_DAYS": "Wed,Sun",
-    # temporary reboot hold (`box reboot hold`): skip scheduled and unattended-upgrades reboots until this
+    # temporary reboot hold (`box reboot hold`): skip scheduled and update reboots until this
     # local time ("YYYY-MM-DD HH:MM"); clears itself once past
     "REBOOT_HOLD_UNTIL": "",
     # coding agents that aren't on npm (sharedbox-tools): name=<vendor update manifest, {arch} = amd64|arm64>#binaries.
@@ -161,46 +158,24 @@ DEFAULTS = {
     # full profile: modern tools that aren't distro packages (Biome, oxlint, pnpm, Bun, ast-grep, ruff, ty, DuckDB,
     # actionlint, typos); 0 = skip
     "TOOLS_MODERN": "1",
-    # machines in BOXES install the system packages the others installed on request (`box install`), so agents
-    # find the same tools on every machine; REQUEST_NEVER still applies. 0 = this machine doesn't copy them
-    "FED_PACKAGES": "1",
     "ANDROID_SDK_ROOT": "/opt/android-sdk",
-    # `box request install PKG`: install a requested system package right away (no owner needed) when it's in
-    # the distro's repos, not installed yet, matches none of REQUEST_DENY (globs, also checked against every
-    # package it would pull in) and pulls in at most REQUEST_MAX_DEPS new packages; at most REQUEST_DAILY_LIMIT
-    # auto-installed packages per friend per day. Everything else goes to the request agent (below).
-    "REQUEST_AUTO_INSTALL": "yes",
     # the request agent (lib/sbreqagent.py): a headless Claude, run as the owner's account with read-only tools,
-    # decides every request the rules above don't settle (free-text ones too): does it, says it's already done,
+    # decides every free-text request: does it, says it's already done,
     # declines it, or asks the owner. Root runs what it asks for only after a fixed blocklist, in a locked-down
     # unit. At most REQUEST_AGENT_DAILY reviews a day; past that, or when it can't run, the owner is emailed.
     "REQUEST_AGENT": "yes",
     "REQUEST_AGENT_MODEL": "opus",
     "REQUEST_AGENT_DAILY": "30",
-    # vetted third-party packages (sbdistro.VETTED: Google Chrome) may add their vendor repo by themselves
-    "REQUEST_VETTED_SOURCES": "yes",
-    # needs the owner's OK instead of installing right away: privileged container/VM
-    # engines, mail servers, system-wide app stores, hacking/sniffing/mining/anonymizing tools. Servers and
-    # daemons are fine: a requested package never starts or enables a system service.
-    "REQUEST_DENY": ("docker* containerd* runc lxc* lxd* incus* libvirt* virtualbox* snapd flatpak postfix* exim* "
-                     "sendmail* opensmtpd* nmap masscan zmap hydra* medusa john hashcat aircrack-ng ettercap* "
-                     "bettercap* sqlmap nikto metasploit* tcpdump wireshark* tshark dsniff macchanger xmrig* "
-                     "cpuminer* ethminer* tor torsocks proxychains* firmware* linux-firmware*"),
-    # never installed on request, even for open users (the box's own security: root, logins, network,
-    # boot); also checked against every package they'd pull in. The owner can still approve one by hand.
+    # `box install PKG` puts a package into the asker's own Nix profile right away; these never (globs)
     "REQUEST_NEVER": ("sudo doas polkit* pkexec openssh-server linux linux-lts linux-zen linux-hardened "
                       "linux-image* linux-headers* linux-modules* kernel* grub* systemd systemd-* libpam* shadow "
                       "passwd login apparmor* selinux* sssd* ufw iptables* nftables firewalld network-manager* "
                       "netplan* tailscale* cloudflared wireguard* openvpn* cron cron-* cronie at"),
-    # temporarily open requests for some users (a hackathon): they skip REQUEST_DENY, REQUEST_MAX_DEPS and
-    # REQUEST_DAILY_LIMIT (not REQUEST_NEVER) until REQUEST_OPEN_UNTIL ("YYYY-MM-DD HH:MM", local; empty = no end)
     # hackathon mode (`box hackathon`): on until this local time ("YYYY-MM-DD HH:MM"); extra users besides the owner
     "HACKATHON_UNTIL": "",
     "HACKATHON_USERS": "",
     "REQUEST_OPEN_USERS": "",
     "REQUEST_OPEN_UNTIL": "",
-    "REQUEST_MAX_DEPS": "500",
-    "REQUEST_DAILY_LIMIT": "200",
     # email (weekly health report + urgent alerts)
     "MAIL_TO": "",
     # what reaches the owner right away: "all" (every report and alert, as before) or "quiet" (only emergencies
@@ -1104,25 +1079,10 @@ def reboot_hold_until(cfg, now=None):
 
 
 def reboot_hold_reconcile(cfg, now=None):
-    """Keep apt's auto-reboot override in sync with REBOOT_HOLD_UNTIL and record transitions.
+    """Record when a REBOOT_HOLD_UNTIL hold starts and ends.
     Returns "on"/"off" when state changed, else None. Called by sharedbox-admin and janitor tick."""
     until = reboot_hold_until(cfg, now)
     active = bool(until)
-    apt_dir = os.path.dirname(APT_NO_REBOOT)
-    if active:
-        if os.path.isdir(apt_dir):
-            content = ('// Temporary reboot hold managed by treehouse (REBOOT_HOLD_UNTIL); '
-                       'removed automatically when it expires.\n'
-                       'Unattended-Upgrade::Automatic-Reboot "false";\n')
-            if _read(APT_NO_REBOOT) != content:
-                with open(APT_NO_REBOOT, "w") as f:
-                    f.write(content)
-                os.chmod(APT_NO_REBOOT, 0o644)
-    else:
-        try:
-            os.unlink(APT_NO_REBOOT)
-        except FileNotFoundError:
-            pass
     st = read_json(REBOOT_HOLD_STATE, {}) or {}
     if bool(st.get("active")) == active:
         return None

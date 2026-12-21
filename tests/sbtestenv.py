@@ -23,7 +23,7 @@ with open(CONF, "w") as f:
             "CF_ACCESS_POLICY_ID=policy12345\nCF_TEAM_DOMAIN=team.cloudflareaccess.com\n"
             "CF_ACCESS_AUD=aud0123456789abcdef\nCF_OWNER_EMAILS=owner@example.com\n"
             "SSH_HOST=treehouse-ssh.example.com\nCF_SSH_APP_ID=sshapp12345\n"
-            "WEB_PORT=8090\nREQUEST_AUTO_INSTALL=yes\n")
+            "WEB_PORT=8090\n")
 os.makedirs(os.path.join(STATE, "gate"), exist_ok=True)
 os.environ.update(SHAREDBOX_CONF=CONF, SHAREDBOX_STATE=STATE, SHAREDBOX_LIB=LIB,
                   SHAREDBOX_SHARE=os.path.join(ROOT, "share"), SHAREDBOX_WEB_SOCK=os.path.join(TMP, "web.sock"))
