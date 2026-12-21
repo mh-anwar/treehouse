@@ -812,7 +812,7 @@ GATE_REFUSE = 75          # sharedbox-recovery's "not now" (anything else lets t
 
 
 def run_gate(cmd):
-    """The gate in its own process group: on a timeout the whole group (dracut, update-grub) is stopped, so nothing
+    """The gate in its own process group: on a timeout the whole group is stopped, so nothing
     it started keeps running into the restart."""
     import signal
     p = subprocess.Popen(cmd, start_new_session=True)

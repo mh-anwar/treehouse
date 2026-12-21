@@ -474,9 +474,8 @@ block there); the root filesystem may be on LVM.
 - **The old system as the fallback:** booted by the counter (stage 3) it holds its scheduled restarts for that
   boot (they would only go back into the failing NixOS) and tells the owner
   (`treehouse-nixos-fallback.service`, installed by `prepare`).
-- **On NixOS** treehouse never rebuilds GRUB's menu, startup images or anything else on /boot
-  (`sharedbox-recovery check`, `update_grub` and `sharedbox-tune` stop on NixOS); only `grub-editenv` and
-  `grub-script-check` are on the PATH. After writing to /boot, the journal is flushed (`fsfreeze`), because GRUB
+- **On NixOS** treehouse never rebuilds GRUB's menu, startup images or anything else on /boot; only
+  `grub-editenv` and `grub-script-check` are on the PATH. After writing to /boot, the journal is flushed (`fsfreeze`), because GRUB
   reads ext4 without it.
 - **Keep `UPDATE_BRANCH=release/2.4`** in `/etc/sharedbox/sharedbox.conf`: the file is shared with the old system,
   whose 2.4 updater would otherwise install main; NixOS's updater follows `nixos-v*` releases and ignores it.
