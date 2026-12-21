@@ -163,6 +163,15 @@ lib.mkIf cfg.enable (lib.mkMerge [ {
     };
     root.openssh.authorizedKeys.keys = cfg.ownerKeys;
   };
+  # Friends get this when their account is made (sbadminaccounts.py). The owner's account comes from this file, and
+  # without it their servers (`box serve`) stop when their last SSH session ends and don't start at boot.
+  systemd.services.treehouse-owner-linger = {
+    description = "treehouse: the owner's servers run without a login";
+    wantedBy = [ "multi-user.target" ];
+    after = [ "systemd-logind.service" ];
+    unitConfig.ConditionPathExists = "!/var/lib/systemd/linger/${cfg.owner}";
+    serviceConfig = { Type = "oneshot"; ExecStart = "${config.systemd.package}/bin/loginctl enable-linger ${cfg.owner}"; };
+  };
   environment.shells = [ pkgs.bashInteractive ];
   security.sudo.extraRules = lib.mkIf cfg.ownerPasswordlessSudo [
     { users = [ cfg.owner ]; commands = [ { command = "ALL"; options = [ "NOPASSWD" ]; } ]; }
