@@ -468,6 +468,11 @@ def cmd_status(a):
             auto_issues()
         except Exception:  # never break session start
             pass
+        try:
+            import sbroute
+            sbroute.session_path(CFG, HOME)
+        except Exception:  # never break session start
+            pass
     g = gather(0.1 if a.agent else 0.5)
     if a.json:
         g["advice"] = advice(g)

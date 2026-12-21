@@ -16,6 +16,9 @@ class CodeTo(unittest.TestCase):
             subprocess.run(["bash", INSTALL, "--code-to", d], check=True, capture_output=True)
             got = set(os.listdir(os.path.join(d, "lib", "sharedbox")))
             self.assertTrue(os.path.exists(os.path.join(d, "share", "sharedbox", "HELP.md")))
+            shims = os.path.join(d, "lib", "sharedbox", "route-bin")   # links to one program (lib/sbroute.py)
+            self.assertTrue(all(os.path.exists(os.path.join(shims, n)) for n in ("npm", "python3")))
+            got.discard("route-bin")
         want = {f for sub in ("lib", "bin") for f in os.listdir(os.path.join(sbtestenv.ROOT, sub)) if f != "__pycache__"}
         self.assertEqual(got, want)
 

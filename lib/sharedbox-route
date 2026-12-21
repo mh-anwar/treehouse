@@ -1,0 +1,40 @@
+#!/usr/bin/python3 -I
+"""sharedbox-route: runs a check on the machine with room (lib/sbroute.py has the design).
+  sharedbox-route run REAL CMD ARGS...        from the shims: CMD wherever it's best; REAL is the program behind it here
+  sharedbox-route wrap N W1..WN CMD ARGS...   from `heavy`: the same, but here it runs as W1..WN CMD ARGS
+  sharedbox-route learn FILE                  compare one finished run with another machine (background)
+  sharedbox-route serve                       the other machine's side, over ssh"""
+import os
+import sys
+
+sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", "/usr/lib/sharedbox"))
+
+
+def main():
+    op = sys.argv[1] if len(sys.argv) > 1 else ""
+    if op in ("run", "wrap"):
+        n = int(sys.argv[2]) if op == "wrap" else 0
+        cmd = sys.argv[3 + n:]
+        local = sys.argv[3:3 + n] + cmd if n else [sys.argv[2], *cmd[1:]]
+        try:
+            import sbroute
+        except Exception:  # noqa: BLE001 - whatever is wrong with treehouse, the command runs
+            os.execvp(local[0], local)
+        sbroute.main_run(local, cmd)
+    import sbroute
+    if op == "learn":
+        import json
+        import traceback
+        try:
+            out = sbroute.main_learn(sys.argv[2])
+        except Exception:  # noqa: BLE001 - nobody watches this one: what happened is in the file
+            out = {"why": traceback.format_exc()}
+        with open(os.path.join(os.path.dirname(sys.argv[2]), "last-comparison.json"), "w") as f:
+            json.dump(out, f)
+    elif op == "serve":
+        sbroute.main_serve()
+    else:
+        sys.exit(__doc__)
+
+
+main()

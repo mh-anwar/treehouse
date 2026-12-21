@@ -555,6 +555,7 @@ def shim_text(cfg, name, binary):
     return f'''#!/bin/sh
 {SHIM_MARK} for {name}: written by sharedbox-tools, don't edit (rewritten on every update).
 {pre}export {off}
+r=/usr/lib/sharedbox/route-bin; [ -d "$r" ] && export PATH="$r:$PATH"   # checks that move by themselves (sbroute.py)
 exec "{sb.AGENTS_DIR}/{sb.agent_slug(name)}/current/{target}" "$@"
 '''
 

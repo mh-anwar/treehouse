@@ -1,0 +1,21 @@
+#!/bin/bash
+# First on agents' PATH as npm, npx, pnpm, bun, cargo, go, python3 and uv (route-bin/): a type check, lint or test run
+# goes to sharedbox-route, which may run it on another machine (lib/sbroute.py). Everything else becomes the real
+# program right here, a few milliseconds later. TREEHOUSE_ROUTE=local CMD keeps one command here.
+n=${0##*/}; real=; R=${SHAREDBOX_LIB:-/usr/lib/sharedbox}/sharedbox-route
+IFS=:; for d in $PATH; do
+  # never itself. $0 doesn't tell: on NixOS /usr/bin/NAME is whatever comes first on the asking program's PATH
+  case $d in */route-bin|*/route-bin/) continue ;; esac
+  [ -x "$d/$n" ] && [ ! -d "$d/$n" ] && [ ! "$d/$n" -ef "$R-shim" ] && { real=$d/$n; break; }
+done; unset IFS
+[ -n "$real" ] || { echo "$n: command not found" >&2; exit 127; }
+[ -z "${TREEHOUSE_ROUTED:-}${SHAREDBOX_REMOTE:-}" ] && [ "${TREEHOUSE_ROUTE:-}" != local ] && [ ! -t 1 ] && [ -x "$R" ] &&
+case "$n $* " in
+  *"/sharedbox-route "*) ;;
+  "npm "*test*|"npm t "*|"pnpm "*test*|"bun "*test*|"npm run "*|"pnpm "*check*|"pnpm "*lint*|"pnpm "*tsc*|"pnpm "*vitest*|\
+  "pnpm "*types*|"bun run "*|"npx "*tsc*|"npx "*tsgo*|"npx "*vitest*|"npx "*jest*|"npx "*eslint*|"npx "*mocha*|\
+  "cargo "*test*|"cargo "*check*|"cargo "*clippy*|"go test "*|"go vet "*|"python3 -m unittest"*|"python3 -m pytest"*|\
+  "python3 "*" -m unittest"*|"python3 "*" -m pytest"*|"uv run "*pytest*|"uv run "*unittest*)
+    exec "$R" run "$real" "$n" "$@" ;;
+esac
+exec "$real" "$@"
