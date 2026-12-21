@@ -13,12 +13,21 @@
 # Settings: /etc/sharedbox/sharedbox.conf. TREEHOUSE_DOCKER_JOBS=off (or BOXCAP_OFF=1) skips it all for one command;
 # TREEHOUSE_DOCKER_EXPRESS=1 (or BOXCAP_EXPRESS=1) lets a check of a few minutes use up to 2 slots beyond the limit.
 
-REAL=${TREEHOUSE_REAL_DOCKER:-/usr/bin/docker}
+# The real docker: the first candidate that isn't this script. Where /usr/bin is answered from the caller's PATH
+# (envfs on NixOS), /usr/bin/docker IS this script (/usr/local/bin comes first), and exec'ing it would loop forever.
+# An exec keeps the process id: seeing our own id again means two copies of this script are exec'ing each other.
+[ "${TREEHOUSE_DOCKER_PID:-}" = "$$" ] && { echo "docker: Docker isn't installed (box help docker)" >&2; exit 127; }
+export TREEHOUSE_DOCKER_PID=$$
+self=$(readlink -f "$0" 2>/dev/null || echo "$0")
+REAL=
+for c in "${TREEHOUSE_REAL_DOCKER:-/usr/bin/docker}" /run/current-system/sw/bin/docker /bin/docker; do
+  [ -x "$c" ] && [ "$(readlink -f "$c" 2>/dev/null || echo "$c")" != "$self" ] && { REAL=$c; break; }
+done
+[ -n "$REAL" ] || { echo "docker: Docker isn't installed (box help docker)" >&2; exit 127; }
 CONF=${TREEHOUSE_CONF:-/etc/sharedbox/sharedbox.conf}
 CG=${TREEHOUSE_CGROUP_ROOT:-/sys/fs/cgroup}
 SLICE=heavy.slice   # shared with `heavy`; a dash in a slice name would mean nesting
 [ -n "${BOXCAP_OFF:-}" ] || [ "${TREEHOUSE_DOCKER_JOBS:-}" = off ] && exec "$REAL" "$@"
-[ -x "$REAL" ] || { echo "docker: $REAL not found (install Docker: box help docker)" >&2; exit 127; }
 # rootless Docker: its socket when nothing says otherwise and the system one isn't ours to use
 if [ -z "${DOCKER_HOST:-}" ] && [ -S "/run/user/$(id -u)/docker.sock" ] && [ ! -w /var/run/docker.sock ]; then
   export DOCKER_HOST="unix:///run/user/$(id -u)/docker.sock"
