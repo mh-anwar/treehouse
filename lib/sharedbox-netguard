@@ -18,7 +18,7 @@ restarted, `networkctl reload`. After NET_GUARD_RESTART_MIN (5), then every 15 m
 restarted, and a dongle whose USB device is there but whose network interface vanished is re-plugged in software
 (USB `authorized` 0 -> 1). When a gateway answers and only Tailscale is offline, only tailscaled is restarted (at
 NET_GUARD_RESTART_MIN, then every 15 min): the local network works, so it is left alone. After NET_GUARD_REBOOT_MIN (20), only if no gateway answers on any link: reboot, at most
-once per NET_GUARD_REBOOT_EVERY_HOURS (6), never while apt/dpkg runs; the reason is kept for `box tune` and
+once per NET_GUARD_REBOOT_EVERY_HOURS (6), never while a system update runs; the reason is kept for `box tune` and
 `box telemetry`. With the box up on a cable, a Wi-Fi link that stays dead is restarted in the background (at most
 every 30 min) so it is ready to take over. Plain code, no agent.
 
@@ -84,7 +84,6 @@ HISTORY = 30                    # actions kept in the state file
 FALLBACK_WINDOW_S = 6 * 3600    # standbys that ended because something failed, counted over this long...
 STANDBY_BACKOFF = (1, 5, 15, 30)  # ...make the next one wait this many times WIFI_STANDBY_AFTER_MIN
 STANDBY_WAIT_MAX_S = 3600       # (at most this long)
-PKG_LOCKS = ("/var/lib/dpkg/lock-frontend", "/var/lib/dpkg/lock", "/var/lib/pacman/db.lck")
 
 
 def read(path, default=""):
@@ -279,8 +278,8 @@ def tailscale_state():
 
 
 def pkg_busy(proc="/proc"):
-    """An apt/dpkg/pacman run in progress (a reboot now could leave half-installed packages)."""
-    return sb.pkg_busy(proc, PKG_LOCKS) if sb else False
+    """A system update or package install in progress (a reboot now could leave it half done)."""
+    return sb.pkg_busy(proc) if sb else False
 
 
 def wifi_configured():
@@ -445,7 +444,7 @@ def decide(obs, st, now, cfg):
         if obs["path_ok"]:
             why = "the router answers, so the problem is past it (rebooting this box won't fix that)"
         elif obs.get("pkg_busy"):
-            why = "a package install (apt/dpkg) is running"
+            why = "a system update or package install is running"
         elif last_rb and now - last_rb < cfg["reboot_every"]:
             why = f"net-guard already rebooted {dur(now - last_rb)} ago (at most once per " \
                   f"{dur(cfg['reboot_every'])})"

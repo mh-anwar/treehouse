@@ -1,12 +1,11 @@
-"""The "nixos" distro family (sbdistro): detection, reboot-required from the system profile, no package
-installs (a clear message instead), auto-update status and the package-manager-busy list. No root."""
+"""sbdistro: telling NixOS apart, a restart needed for the system profile's kernel, and the switch that counts as
+busy. No root."""
 import os
 from pathlib import Path
 import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(__file__))
 import sbtestenv  # noqa: E402,F401
@@ -31,23 +30,9 @@ class Family(unittest.TestCase):
     def test_detected_from_id(self):
         self.assertEqual(sbdistro.family({"ID": "nixos", "PRETTY_NAME": "NixOS 26.11 (Zokor)"}), "nixos")
 
-    def test_others_unchanged(self):
-        self.assertEqual(sbdistro.family({"ID": "ubuntu"}), "debian")
-        self.assertEqual(sbdistro.family({"ID": "cachyos", "ID_LIKE": "arch"}), "arch")
-        self.assertEqual(sbdistro.family({"ID": "plan9"}), "unknown")
-
-    def test_package_changes_say_where_packages_come_from(self):
-        with patch.object(sbdistro, "current", return_value="nixos"):
-            with self.assertRaises(sbdistro.Unsupported) as e:
-                sbdistro.install(["ripgrep"], fam="nixos")
-        self.assertIn("NixOS configuration", str(e.exception))
-        self.assertIn("environment.systemPackages", str(e.exception))
-
-    def test_no_package_history_and_sshd_unit(self):
-        self.assertEqual(sbdistro.package_history(0, fam="nixos"), [])
-        with patch.object(sbdistro, "current", return_value="nixos"):
-            self.assertEqual(sbdistro.sshd_unit(), "sshd")
-        self.assertIsNone(sbdistro.package_manager("nixos"))
+    def test_anything_else_is_other(self):
+        self.assertEqual(sbdistro.family({"ID": "ubuntu"}), "other")
+        self.assertEqual(sbdistro.family({}), "other")
 
 
 class RebootRequired(unittest.TestCase):
@@ -86,11 +71,6 @@ class RebootRequired(unittest.TestCase):
     def test_missing_paths_mean_unknown(self):
         self.assertIsNone(sbdistro.nixos_reboot_required(os.path.join(self.root, "nope"),
                                                          os.path.join(self.root, "nope2")))
-
-    def test_reboot_required_dispatches(self):
-        with patch.object(sbdistro, "nixos_reboot_required", return_value=1.5) as m:
-            self.assertEqual(sbdistro.reboot_required(fam="nixos"), 1.5)
-            m.assert_called_once()
 
 
 class PackageManagerBusy(unittest.TestCase):

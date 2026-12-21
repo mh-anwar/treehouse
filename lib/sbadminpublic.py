@@ -143,10 +143,9 @@ def cmd_cloudflare_guard(cfg, a):
 
 
 def cloudflare_enable(cfg, take_over=False):
-    """Install cloudflared, run it as a hardened unit with the tunnel token, let the gate fetch Access keys,
+    """Run cloudflared as a hardened unit with the tunnel token, let the gate fetch Access keys,
     (re)start the gate and web. Root; touches only sharedbox's own units. Refuses while another machine runs the
     tunnel's connector (public_guard), unless take_over."""
-    import sbdistro
     if not os.path.exists(cfg["CF_TUNNEL_ENV"]):
         die(f"{cfg['CF_TUNNEL_ENV']} is missing; run: sudo sharedbox-admin cloudflare setup ...")
     try:
@@ -155,8 +154,6 @@ def cloudflare_enable(cfg, take_over=False):
         why = str(e)
     if why and not take_over:
         die(f"not starting the public site here: {why}. Turn it off there first, or add --take-over.")
-    print("installing cloudflared (if needed)...", flush=True)
-    sbdistro.install_cloudflared()
     unit = os.path.join(SYSTEMD_DIR, "sharedbox-cloudflared.service")
     if not os.path.exists(unit):  # install.sh puts it there (not enabled) with the other units
         die(f"{unit} is missing; re-run install.sh --apply from the treehouse checkout")

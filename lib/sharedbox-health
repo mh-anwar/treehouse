@@ -27,7 +27,6 @@ sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", "/usr/lib/sharedbox"))
 import sbcommon as sb  # noqa: E402
 import sbagents  # noqa: E402
 import sbaudit  # noqa: E402
-import sbdistro as distro  # noqa: E402
 import sbmail  # noqa: E402
 
 HDIR = os.path.join(sb.STATE_DIR, "health")
@@ -400,7 +399,6 @@ def gather(cfg, since):
     g["ssh_accepted"] = {u: sorted(ips) for u, ips in acc.items()}
     g["ssh_failed"] = len(re.findall(r"Failed \S+ for|Invalid user|Connection closed by invalid", sshlog))
 
-    g["apt"] = apt_history(since)
     g["events"] = sb_events(since)
     g["issues"] = sb.read_issues(since)
     return g
@@ -419,11 +417,6 @@ def smart_status():
         if h:
             out[dev] = h.group(1) + (f", {wear.group(1)}% worn" if wear else "")
     return out
-
-
-def apt_history(since):
-    """Packages installed/upgraded since `since`: apt's history.log or pacman.log (sbdistro)."""
-    return distro.package_history(since)
 
 
 def sb_events(since):
@@ -631,9 +624,6 @@ def build_report(cfg, g, findings, new_ids, resolved):
     sec.append("SSH logins: " + ("; ".join(f"{u} from {', '.join(ips[:3])}" for u, ips in g["ssh_accepted"].items())
                                   or "none"))
     sec.append(f"Failed/invalid SSH attempts: {g['ssh_failed']}")
-    if g["apt"]:
-        sec.append(f"Packages updated: {len(g['apt'])} (" + ", ".join(g["apt"][:12])
-                   + (", …" if len(g["apt"]) > 12 else "") + ")")
     S.append(("Security activity", sec))
 
     iss = g.get("issues") or []

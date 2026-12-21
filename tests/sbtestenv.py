@@ -6,9 +6,9 @@ the order modules were discovered in, and could fall back to this machine's real
 /var/lib/sharedbox. Not a test module itself (no test_ prefix).
 
 The distro and the systemd unit folders are the test's too, never this machine's: without that the same test took
-the Debian path on one machine and the NixOS path on the next, and on NixOS (where units are enabled by files
+the plain systemd path on one machine and the NixOS path on the next, and on NixOS (where units are enabled by files
 treehouse writes itself, not by systemctl) it wrote into the real /etc/systemd/system.attached. Every test starts on
-"debian"; on_nixos() switches one test to NixOS."""
+"other"; on_nixos() switches one test to NixOS."""
 
 import atexit
 import glob
@@ -44,7 +44,7 @@ import sbnixremote  # noqa: E402
 import sbunits  # noqa: E402
 
 REAL_UNIT_DIRS = (sbunits.ETC, sbunits.ATTACHED)
-sbdistro._FAMILY = "debian"
+sbdistro._FAMILY = "other"
 # where a real treehouse machine says it takes part in Nix builds across machines: fed-sync would write its real keys
 sbnixremote.MARKER = os.path.join(TMP, "nix-remote.json")
 sbunits.ETC, sbunits.ATTACHED = (os.path.join(TMP, "systemd", d) for d in ("system", "system.attached"))
