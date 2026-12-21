@@ -288,6 +288,12 @@ class HookInstall(unittest.TestCase):
         self.assertIn((b.HOOK_MATCHER, self.h.BALANCE_HOOK), got)
         self.assertIn(("Bash", self.h.GUARD_HOOK), got)
         self.assertTrue(self.h.BALANCE_HOOK.startswith("/"))
+        import tomllib
+        with open(os.path.join(root, "etc", "codex-requirements.toml"), "rb") as f:
+            codex = tomllib.load(f)
+        self.assertEqual(set(codex), {"hooks"})                 # it adds our hook and restricts nothing
+        (g,) = codex["hooks"]["PreToolUse"]
+        self.assertEqual((g["matcher"], g["hooks"][0]["command"]), (b.HOOK_MATCHER, self.h.BALANCE_HOOK))
         src = sbtestenv.box_source()
         self.assertIn("GUARD_HOOK = sbhooks.GUARD_HOOK", src)
         self.assertIn("BALANCE_HOOK = sbhooks.BALANCE_HOOK", src)

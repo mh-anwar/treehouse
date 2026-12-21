@@ -1,0 +1,11 @@
+# Codex: new T3 threads and delegates start on the machine with room (lib/sbplace.py, `box balance`), like the hook
+# Claude Code gets in each account's settings. A machine-wide file, because Codex runs an account's own hooks only after
+# the person trusted each one by hand. Nothing else is required or restricted here: people's own hooks and settings
+# keep working. The command fails open: a start never waits for or depends on it.
+[[hooks.PreToolUse]]
+matcher = "mcp__.*__(delegate_task|t3_thread_launch|create_threads)"
+
+[[hooks.PreToolUse.hooks]]
+type = "command"
+command = "/usr/local/bin/box _balance-hook 2>/dev/null || true"
+timeout = 10

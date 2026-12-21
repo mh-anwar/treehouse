@@ -57,6 +57,9 @@ lib.mkIf cfg.enable (lib.mkMerge [ {
     "# Set by the NixOS configuration (services.treehouse.settings). These keys win over sharedbox.conf.\n"
     + settingsText;
   environment.etc."treehouse/version".text = "${pkg.version}\n";
+  # Codex sends new sessions to the machine with room too (the file says why it is machine-wide). An owner with their own
+  # requirements sets this to their file.
+  environment.etc."codex/requirements.toml".source = lib.mkDefault ../../etc/codex-requirements.toml;
 
   systemd.packages = [ pkg ];
   systemd.services = lib.mkMerge [

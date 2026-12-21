@@ -290,7 +290,7 @@ def pick_text(p):
     if p["pick"] != p["here"]:
         lines.append(f"Start new agent threads and delegates on {p['pick']}: T3 environmentId {p['environmentId']}"
                      " (t3_thread_launch: environmentId; delegate_task: target.environmentId, with isolation "
-                     "\"worktree\" for its own checkout). Claude Code does this by itself (`box balance`).")
+                     "\"worktree\" for its own checkout). Claude Code and Codex do this by themselves (`box balance`).")
     else:
         lines.append("Start new agent threads and delegates here.")
     for q in p["peers"]:
