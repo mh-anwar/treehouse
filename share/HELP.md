@@ -432,25 +432,16 @@ off, the CPU power mode). What treehouse sets at every boot:
 - CPU power mode: "boost when busy" on CPUs that set their own clock (Intel HWP): full clock within milliseconds
   of a command starting, deep sleep between commands. Older CPUs keep the performance mode. Measure a change with
   `sharedbox-tune bench` (a 30 ms command after idle and back to back).
-- SATA ports with a disk in use run at full link speed; ports with nothing in use (an empty DVD drive, a spare
-  disk nobody mounted) save power. A disk mounted later goes back to full speed within a second. What treehouse can't
-  see as in use, so it may let that disk's link save power: a whole disk given raw to a virtual machine, a ZFS pool
-  with nothing mounted, a disk being copied or tested directly (dd, badblocks), and mounts that exist only inside
-  another mount namespace (a container's own mounts). Nothing is lost by it, only speed; if one of those is in use,
-  tell the owner (TUNE_SATA_LPM=performance keeps every port at full speed). On older
-  chipsets the system disk's link alone can keep the CPU out of its deepest idle state; the owner can choose power
-  saving on every port (TUNE_SATA_LPM=save), and `box tune` then reports SATA link errors since boot: if any show
-  up, tell the owner (the disk doesn't cope; back to auto).
+- SATA ports run at full link speed: a disk whose link sleeps answers late, and some drop off under load.
 - A monitor plugged into a server blanks after 5 minutes without a key press; any key wakes it. Never touched
   while a desktop runs.
 - USB controllers and the Intel management engine sleep when unused; keyboards and mice are left alone, and the USB
   controllers stay on when the network runs over a USB adapter or a Wi-Fi config exists (a Wi-Fi stick plugged in
   when the cable fails must work at once).
-Each has a setting in sharedbox.conf for the owner (TUNE_CPU_GOVERNOR, TUNE_SATA_LPM, TUNE_CONSOLE_BLANK,
-TUNE_PCI_PM, TUNE_POWER_REPORT). Not changed by treehouse, only reported: PCIe link power saving and BIOS power
+Each has a setting in sharedbox.conf for the owner (TUNE_CPU_GOVERNOR, TUNE_CONSOLE_BLANK, TUNE_PCI_PM,
+TUNE_POWER_REPORT). Not changed by treehouse, only reported: PCIe link power saving and BIOS power
 options (suggest them to the owner).
-Tailscale updates itself on every machine (treehouse turns on Tailscale's own auto-update; the owner can turn it
-off with TUNE_TAILSCALE_AUTOUPDATE=off). When an update lands, tailscaled restarts and that machine's Tailscale
+Tailscale is updated with the rest of the system, by treehouse's nightly update. When an update lands, tailscaled restarts and that machine's Tailscale
 connections drop for a few seconds, then come back by themselves; an agent session over Tailscale may need to reconnect.
 BIOS settings for a server: where Linux can change the BIOS (most HP and Dell business machines and Lenovo
 ThinkCentres from about 2018 on; consumer Lenovo IdeaCentres expose only a serial-port setting, so nothing there),

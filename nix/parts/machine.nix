@@ -18,7 +18,7 @@ in
       default = true;
       description = ''
         CPU side-channel protections. false trades protection between accounts for ~5-15 % on older Intel CPUs:
-        only for a machine shared with people you trust (TUNE_CPU_MITIGATIONS=off on other distros).
+        only for a machine shared with people you trust.
       '';
     };
   };
@@ -73,7 +73,7 @@ in
     hardware.cpu.intel.updateMicrocode = lib.mkDefault (pkgs.stdenv.hostPlatform.isx86);
     hardware.cpu.amd.updateMicrocode = lib.mkDefault (pkgs.stdenv.hostPlatform.isx86);
     services.journald.settings.Journal = { SystemMaxUse = "2G"; Compress = true; };
-    # SATA links at full speed (sharedbox-tune's starting policy on other distros): the kernel's default here,
+    # SATA links at full speed: the kernel's default here,
     # med_power_with_dipm, is what made used SATA SSDs drop off the bus under load on this fleet's chipsets
     services.udev.extraRules = ''
       SUBSYSTEM=="scsi_host", KERNEL=="host*", TEST=="link_power_management_policy", RUN+="${pkgs.runtimeShell} -c 'echo max_performance > /sys%p/link_power_management_policy 2>/dev/null || :'"

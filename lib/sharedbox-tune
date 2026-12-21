@@ -19,7 +19,6 @@ etc/sysctl-*.conf or a step in `apply`), so `check` and the install agree.
 """
 
 import argparse
-import errno
 import glob
 import json
 import re
@@ -151,7 +150,7 @@ def check_memory():
     out.append(finding("swap", bool(swaps), ", ".join(swaps) or "none", f"a swap file (~{min(8, max(2, mem_kb // 2 // 2**20))} GB)",
                        "without swap, a memory spike kills programs instead of slowing them; with zswap on, "
                        "swap is mostly compressed RAM and rarely touches the disk. Treehouse makes one when there's "
-                       "none and the disk has room (TUNE_SWAP=0 turns that off)", "treehouse"))
+                       "none and the disk has room", "treehouse"))
     if os.path.isdir(ZSWAP):
         en = read(f"{ZSWAP}/enabled")
         comp = read(f"{ZSWAP}/compressor")
@@ -814,16 +813,9 @@ def apply_kvm():
 
 # CPU side-channel mitigations (Spectre/Meltdown/MDS...): on CPUs before ~2019 (Intel Haswell..Coffee Lake) the
 # kernel's software workarounds cost ~5-15% on syscall- and file-heavy work, which is what agents do all day (git,
-# npm, tsc, test runners). Treehouse accounts are trusted friends on hardware the owner controls, so the default
-# trades cross-account side-channel protection for that speed. Default on (kernel's protections kept): a machine
-# shared only with trusted people sets TUNE_CPU_MITIGATIONS=off, and `box tune` + install.sh tell the owner so.
-# Kernel command line only: it takes effect at the next restart (treehouse never restarts a machine for it).
-GRUB_DROPIN = "/etc/default/grub.d/99-treehouse-no-mitigations.cfg"
-
-
-def mitigations_wanted_off():
-    return tune_setting("TUNE_CPU_MITIGATIONS", "on") in ("off", "0", "no")
-
+# npm, tsc, test runners). Treehouse accounts are trusted friends on hardware the owner controls, so that
+# trade can be worth it. The protections stay on unless the machine's NixOS configuration says
+# services.treehouse.machine.cpuMitigations = false; `box tune` and install.sh tell the owner it exists.
 
 def cpu_mitigated():
     """True when the kernel runs costly software workarounds on this CPU (older Intel: PTI, MDS buffer clears)."""
@@ -832,28 +824,16 @@ def cpu_mitigated():
 
 
 MITIGATIONS_TIP = ("on a machine shared only with people you trust, turning them off makes git, npm and test runs "
-                   "~5-15% faster on this CPU (TUNE_CPU_MITIGATIONS=off in /etc/sharedbox/sharedbox.conf, then "
-                   "`sudo sharedbox-tune apply`; takes effect at the next restart). Off means accounts here could "
-                   "in principle read each other's memory through CPU side channels")
+                   "~5-15% faster on this CPU (services.treehouse.machine.cpuMitigations = false in the machine's NixOS "
+                   "configuration; takes effect at the next restart). Off means accounts here could in principle read "
+                   "each other's memory through CPU side channels")
 
 
 def check_mitigations():
-    booted = "mitigations=off" in read("/proc/cmdline").split()
-    if not mitigations_wanted_off():
-        if cpu_mitigated() and not booted:
-            return [finding("CPU side-channel protections (speed option)", False, "on", "your call",
-                            MITIGATIONS_TIP, "owner")]
-        return []
-    if booted:
-        return [finding("CPU side-channel mitigations off (speed)", True, "off", "off", "", "treehouse")]
-    if os.path.exists(GRUB_DROPIN):
-        return [finding("CPU side-channel mitigations off (speed)", True, "set; applies at the next restart", "off",
-                        "the kernel reads it only at boot; never restart a machine just for this", "treehouse")]
-    return [finding("CPU side-channel mitigations off (speed)", False, "on",
-                    "off (kernel option mitigations=off)",
-                    "their software workarounds cost ~5-15% on git, npm and test runs on older Intel CPUs; "
-                    "treehouse sets it on Debian/Ubuntu GRUB machines, elsewhere add mitigations=off to the "
-                    "kernel command line by hand", "treehouse")]
+    if cpu_mitigated():
+        return [finding("CPU side-channel protections (speed option)", False, "on", "your call", MITIGATIONS_TIP,
+                        "owner")]
+    return []
 
 
 def update_grub():
@@ -939,7 +919,6 @@ def check_agent_env():
 # start; treehouse never restarts sshd.
 SSH_MUX = "/etc/ssh/ssh_config.d/60-sharedbox-mux.conf"
 PAM_SSHD = "/etc/pam.d/sshd"
-PAM_MOTD_RE = re.compile(r"^(session\s+optional\s+pam_motd\.so\s+motd=/run/motd\.dynamic)\s*$", re.M)
 
 
 def ssh_mux_body():
@@ -958,12 +937,6 @@ def ssh_mux_body():
 
 def check_ssh():
     out = []
-    pam = read(PAM_SSHD, "")
-    if pam:
-        out.append(finding("ssh logins skip rebuilding the login message", not PAM_MOTD_RE.search(pam),
-                           "rebuilds it" if PAM_MOTD_RE.search(pam) else "skipped", "skipped",
-                           "update-motd runs ~54 ms of scripts on every ssh login, including machine-to-machine ones",
-                           "treehouse"))
     if ssh_mux_body():
         out.append(finding("ssh reuses connections between your machines", read(SSH_MUX, "") == ssh_mux_body().strip(),
                            "yes" if read(SSH_MUX, "") else "no", "yes",
@@ -1055,347 +1028,32 @@ def check_flush():
                     "check SMART, trim it (fstrim -v /), update the SSD's firmware", "owner")]
 
 
-KDUMP_GRUB_DROPIN = "/etc/default/grub.d/zz-treehouse-no-kdump.cfg"
-CRASH_SIZE_SYS = "/sys/kernel/kexec_crash_size"
-
-
-def kdump_should_strip():
-    """Reclaim kdump crashkernel RAM by default (treehouse reboots on panic via kernel.panic=10 + watchdog).
-    Set TUNE_KDUMP=keep in /etc/sharedbox/sharedbox.conf to keep kdump crashkernel memory reserved."""
-    return tune_setting("TUNE_KDUMP", "off") not in ("keep", "on", "1", "yes")
-
-
-def check_kdump():
-    raw = read(CRASH_SIZE_SYS, "0")
-    crash_bytes = int(raw) if raw.isdigit() else 0
-    in_cmd = any(tok.startswith("crashkernel=") for tok in read("/proc/cmdline").split())
-    if crash_bytes == 0 and not in_cmd:
-        return []
-    if not kdump_should_strip():
-        return []
-    mb = crash_bytes // (1024 * 1024) if crash_bytes else 0
-    lbl = f"{mb} MB" if mb else "crashkernel= set"
-    if os.path.exists(KDUMP_GRUB_DROPIN):
-        return [finding("unused crashkernel RAM reservation", True, f"{lbl}; reclaimed at the next restart",
-                        "0 MB", "takes effect at boot; never restart a machine just for this", "treehouse")]
-    return [finding("unused crashkernel RAM reservation", False, f"{lbl} locked by kdump-tools", "0 MB",
-                    "Ubuntu reserves 512 MB-1 GB+ of RAM for kdump crash dumps while treehouse already reboots "
-                    "on panic; update treehouse (or set TUNE_KDUMP=keep to retain crash dumps)", "treehouse")]
-
-
-# SATA AHCI link power management. A port with a disk in use stays at max_performance, so SSDs don't stall waking
-# from Slumber/Partial link states or hit AHCI timeouts under concurrent builds and database flushes. A port with
-# nothing in use behind it (no disk, only an optical drive, or a disk with nothing mounted, no swap and no LVM/md/
-# dm-crypt on it, like an old system disk kept as a fallback) gets med_power_with_dipm: its link sleeps, which on
-# most Intel chipsets is what lets the package reach its deeper idle states (PC6 and below). When unsure, it stays
-# at max_performance. TUNE_SATA_LPM: auto (that), save (every populated port med_power_with_dipm, disks in use too:
-# on some older chipsets the system disk's link is the only thing keeping the package out of PC7; check mode then
-# watches the kernel log for libata link errors, the risk of it), performance (every port max_performance),
-# 0 (leave alone).
-SATA_LPM_RULE = "/etc/udev/rules.d/65-sharedbox-sata-lpm.rules"
-SATA_LINK_ERR = re.compile(r"ata\d+(\.\d+)?: (SError|exception|hard resetting link|failed command)")
+# SATA link power management: a disk whose link sleeps stalls while it wakes, and on some chipsets drops off the bus
+# under load. nix/parts/machine.nix sets every port to max_performance when it appears.
 SYS = "/sys"
 PROC = "/proc"
-DEV_ROOT = ""   # tests put /dev paths under a fake root
 SATA_LPM_GLOB = "class/scsi_host/host*/link_power_management_policy"   # under SYS
-SATA_IDLE_POLICY = "med_power_with_dipm"
-SATA_WATCH_UNIT = "sharedbox-sata-watch.service"
-# ports whose controller refused a policy this boot ({host: policy}): a VM's emulated AHCI or a controller without
-# link power management answers "not supported". They are left as they are and never reported as treehouse's
-# failure. In /run: tried again after each restart.
-SATA_LPM_REFUSED = "/run/sharedbox-sata-lpm-refused.json"
-NO_BACKING_DEV = ("autofs", "zfs")   # mounts whose disks /proc/self/mountinfo can't name: treat every port as in use
-
-
-def sata_lpm_mode():
-    v = tune_setting("TUNE_SATA_LPM", "auto")
-    if v in ("0", "no", "off"):
-        return "off"
-    if v in ("save", SATA_IDLE_POLICY):
-        return "save"
-    return "performance" if v in ("performance", "max_performance") else "auto"
 
 
 def sata_lpm_hosts():
     """Populated SATA host LPM policy files (empty AHCI ports ignore writes and stay keep_firmware_settings)."""
     out = []
     for p in sorted(glob.glob(os.path.join(SYS, SATA_LPM_GLOB))):
-        host_dir = os.path.dirname(p)
-        dev_dir = os.path.join(host_dir, "device")
+        dev_dir = os.path.join(os.path.dirname(p), "device")
         if os.path.isdir(dev_dir) and not glob.glob(os.path.join(dev_dir, "target*")):
             continue
         out.append(p)
     return out
 
 
-def _dev_of(path):
-    """A /dev path -> its kernel name (sda2, dm-0), or None if it doesn't exist."""
-    path = DEV_ROOT + path
-    try:
-        return os.path.basename(os.path.realpath(path)) if os.path.exists(path) else None
-    except OSError:
-        return None
-
-
-def block_use():
-    """What is in use right now: ({major:minor}, {kernel names}, unsure). From mountinfo (device numbers and sources),
-    /proc/swaps and mounted btrfs members. unsure: a mount whose disk can't be named, so every port counts as used."""
-    nums, names, unsure = set(), set(), False
-    for ln in read(os.path.join(PROC, "self/mountinfo")).splitlines():
-        left, _, right = ln.partition(" - ")
-        f, r = left.split(), right.split()
-        if len(f) < 3 or len(r) < 2:
-            continue
-        nums.add(f[2])
-        fstype, src = r[0], r[1]
-        if fstype in NO_BACKING_DEV and src != "systemd-1":
-            unsure = True
-        if src.startswith("/dev/"):
-            n = _dev_of(src)
-            if n is not None:
-                names.add(n)
-            elif f[2].startswith("0:"):   # no device number to go by either (/dev/root is fine: it has one)
-                unsure = True
-    for ln in read(os.path.join(PROC, "swaps")).splitlines()[1:]:
-        src = ln.split()[0] if ln.split() else ""
-        if src.startswith("/dev/"):
-            n = _dev_of(src)
-            if n is None:
-                unsure = True
-            else:
-                names.add(n)
-    for d in glob.glob(os.path.join(SYS, "fs/btrfs/*/devices/*")):
-        names.add(os.path.basename(os.path.realpath(d)) if os.path.islink(d) else os.path.basename(d))
-    return nums, names, unsure
-
-
-def sata_port_use(host_dir, use):
-    """Why the disk(s) behind a SATA port are in use ("" = nothing in use). Disk and partitions are checked by device
-    number and name against mounts and swap, and for holders (LVM, md, dm-crypt, bcache)."""
-    nums, names, unsure = use
-    if unsure:
-        return "a mount whose disk can't be told apart"
-    disks = glob.glob(os.path.join(host_dir, "device", "target*", "*", "block", "*"))
-    if not disks and glob.glob(os.path.join(host_dir, "device", "target*", "*")):
-        return "a device that isn't a disk"
-    for disk in disks:
-        parts = [disk] + [d for d in glob.glob(os.path.join(disk, "*")) if os.path.exists(os.path.join(d, "partition"))]
-        for d in parts:
-            name = os.path.basename(d)
-            if read(os.path.join(d, "dev")) in nums or name in names:
-                return f"{name} mounted or swap"
-            if glob.glob(os.path.join(d, "holders", "*")):
-                return f"{name} in LVM, RAID or encryption"
-    return ""
-
-
-def sata_lpm_refused():
-    try:
-        with open(SATA_LPM_REFUSED) as f:
-            d = json.load(f)
-        return d if isinstance(d, dict) else {}
-    except (OSError, ValueError):
-        return {}
-
-
-def sata_lpm_plan():
-    """[(policy file, current, wanted, why)] for every populated SATA port. A port whose controller refused the
-    wanted policy this boot is planned as it is."""
-    out = []
-    refused = sata_lpm_refused()
-    for p, cur, want, why in _sata_lpm_plan():
-        host = os.path.basename(os.path.dirname(p))
-        if want != cur and refused.get(host) == want:
-            out.append((p, cur, cur, f"its controller has no link power management ({why})"))
-        else:
-            out.append((p, cur, want, why))
-    return out
-
-
-def _sata_lpm_plan():
-    mode = sata_lpm_mode()
-    if mode == "off":
-        return []
-    use = block_use() if mode == "auto" else None
-    out = []
-    for p in sata_lpm_hosts():
-        cur = read(p)
-        if mode in ("performance", "save"):
-            out.append((p, cur, "max_performance" if mode == "performance" else SATA_IDLE_POLICY,
-                        f"TUNE_SATA_LPM={mode}"))
-            continue
-        why = sata_port_use(os.path.dirname(p), use)
-        if why:
-            out.append((p, cur, "max_performance", why))
-        else:
-            kinds = [os.path.basename(b) for b in glob.glob(os.path.join(os.path.dirname(p), "device", "target*",
-                                                                          "*", "block", "*"))]
-            out.append((p, cur, SATA_IDLE_POLICY, "nothing in use" + (f" ({', '.join(kinds)})" if kinds else "")))
-    return out
-
-
-def sata_lpm_sync():
-    """Bring every port to its planned policy: raise first, so a disk just mounted never waits. -> files changed."""
-    n = 0
-    plan = sorted(sata_lpm_plan(), key=lambda x: x[2] != "max_performance")
-    refused = sata_lpm_refused()
-    before = dict(refused)
-    for p, cur, want, _why in plan:
-        if cur == want:
-            continue
-        host = os.path.basename(os.path.dirname(p))
-        try:
-            with open(p, "w") as f:
-                f.write(want)
-            n += 1
-            refused.pop(host, None)
-        except OSError as e:
-            # a controller without link power management refuses it (EOPNOTSUPP, or EINVAL for a policy it
-            # doesn't know): it stays as it is, noted so the plan and the check stop asking for it
-            if e.errno in (errno.EOPNOTSUPP, errno.EINVAL):
-                refused[host] = want
-    if refused != before:
-        try:
-            fd = os.open(SATA_LPM_REFUSED, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
-            with os.fdopen(fd, "w") as f:
-                json.dump(refused, f)
-        except OSError:
-            pass
-    return n
-
-
-def sata_link_errors():
-    """libata link errors in the kernel log since boot: [lines], or None when this account can't read it."""
-    try:
-        r = subprocess.run(["journalctl", "-k", "-b", "-q", "--no-pager", "-o", "cat"], capture_output=True,
-                           text=True, timeout=20)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    # since boot the kernel log is never empty when it can be read: empty means this account can't see it (-q hides
-    # journalctl's "insufficient permissions" note, and an account with a journal of its own gets rc 0)
-    if r.returncode != 0 or not r.stdout.strip():
-        return None
-    return [ln.strip() for ln in r.stdout.splitlines() if SATA_LINK_ERR.search(ln)]
-
-
 def check_sata_lpm():
-    mode = sata_lpm_mode()
-    if mode == "off":
+    ports = {os.path.basename(os.path.dirname(p)): read(p) for p in sata_lpm_hosts()}
+    if not ports:
         return []
-    plan = sata_lpm_plan()
-    if not plan:
-        return []
-    bad = [f"{os.path.basename(os.path.dirname(p))}={cur} (want {want}: {why})"
-           for p, cur, want, why in plan if read(p) != want]
-    rule = read(SATA_LPM_RULE, "")
-    rule_ok = rule.startswith(MANAGED) and ((SATA_IDLE_POLICY in rule) == (mode == "save"))
-    if mode == "save":
-        out = [finding("SATA link power saving on every port (trial)", not bad and rule_ok,
-                       "; ".join(bad) if bad else ("set" if rule_ok else "udev rule missing or not treehouse's"),
-                       f"{SATA_IDLE_POLICY} everywhere",
-                       "lets older chipsets reach their deepest package idle state; watch for link errors",
-                       "treehouse")]
-        errs = sata_link_errors()
-        if errs is not None:
-            out.append(finding("SATA link errors since boot (with power saving on disks in use)", not errs,
-                               f"{len(errs)}, first: {errs[0][:120]}" if errs else "none", "none",
-                               "link errors with power saving on mean a disk doesn't cope with it: go back to "
-                               "TUNE_SATA_LPM=auto (full speed for disks in use)", "owner"))
-        return out
-    perf = mode == "performance"
-    out = [finding("SATA link power saving off (max_performance)" if perf else
-                   "SATA link power: full speed for disks in use, power saving for idle ports", not bad and rule_ok,
-                   "; ".join(bad) if bad else ("set" if rule_ok else "udev rule missing or not treehouse's"),
-                   "max_performance" + ("" if perf else " where a disk is in use, " + SATA_IDLE_POLICY + " elsewhere"),
-                   "link power saving on a disk in use adds wake latency spikes and can trigger SSD timeouts; on an "
-                   "idle port it lets the CPU package reach its deeper idle states", "treehouse")]
-    if sata_lpm_mode() == "auto" and any(w == SATA_IDLE_POLICY for _p, _c, w, _y in plan):
-        r = subprocess.run(["systemctl", "is-active", "--quiet", SATA_WATCH_UNIT], capture_output=True)
-        out.append(finding("SATA ports go back to full speed when a disk is mounted", r.returncode == 0,
-                           "watching" if r.returncode == 0 else "not watching", f"{SATA_WATCH_UNIT} running",
-                           "a disk mounted later must not run with link power saving", "treehouse"))
-    return out
-
-
-def sata_watch_sources():
-    """[(file object or socket, poll mask, drain)]: mountinfo and swaps signal a change with POLLPRI (re-read to
-    rearm); kernel uevents show an LVM volume, RAID array or encrypted disk opened without a mount."""
-    import select
-    import socket
-    out = []
-    for path in ("/proc/self/mountinfo", "/proc/swaps"):
-        try:
-            f = open(path)
-            f.read()
-        except OSError:
-            continue
-        out.append((f, select.POLLPRI | select.POLLERR, lambda f=f: (f.seek(0), f.read())))
-    try:
-        uev = socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM, 15)   # NETLINK_KOBJECT_UEVENT
-        uev.bind((0, 1))
-
-        def drain_uev(uev=uev):
-            try:
-                while True:
-                    uev.recv(65536, socket.MSG_DONTWAIT)
-            except OSError:
-                pass
-        out.append((uev, select.POLLIN, drain_uev))
-    except OSError:
-        pass
-    return out
-
-
-def sata_watch_loop(sources, rounds=None, timeout_ms=300_000, debounce=0.5):
-    """Sync the SATA ports, then again after every change (a burst, such as containers starting and mounting dozens
-    of overlays, is handled once, `debounce` s after it begins) and every `timeout_ms` as a fallback."""
-    import select
-    poller = select.poll()
-    drains = {}
-    for obj, mask, drain in sources:
-        poller.register(obj, mask)
-        drains[obj.fileno()] = drain
-    sata_lpm_sync()
-    n = 0
-    while rounds is None or n < rounds:
-        n += 1
-        events = poller.poll(timeout_ms)
-        deadline = time.monotonic() + debounce
-        while True:
-            for fd, _ev in events:
-                drains[fd]()
-            left = deadline - time.monotonic()
-            if left <= 0 or not events:
-                break
-            events = poller.poll(int(left * 1000) + 1)
-        sata_lpm_sync()
-
-
-def cmd_sata_watch(a):
-    """Re-plan the SATA ports whenever mounts, swap or block devices change (and every 5 min as a fallback)."""
-    if os.geteuid() != 0:
-        sys.exit("sharedbox-tune sata-watch: needs root (sharedbox-sata-watch.service runs it)")
-    if sata_lpm_mode() != "auto" or not sata_lpm_hosts():
-        print("sata-watch: nothing to watch (TUNE_SATA_LPM isn't auto, or no SATA ports)")
-        return
-    sata_watch_loop(sata_watch_sources())
-
-
-# systemd-journald caps: without SystemMaxUse/RuntimeMaxUse, busy boxes accumulate 200-500 MB of journals and
-# journald keeps 150-220 MB RSS mapped in memory. Restarting journald preserves logs via systemd fd-store.
-JOURNALD_DROPIN = "/etc/systemd/journald.conf.d/60-sharedbox.conf"
-JOURNALD_BODY = (f"{MANAGED}: cap log disk and RAM usage\n[Journal]\n"
-                 "SystemMaxUse=200M\nRuntimeMaxUse=64M\nMaxRetentionSec=14day\nCompress=yes\n")
-
-
-def check_journald():
-    if tune_setting("TUNE_JOURNALD", "auto") in ("0", "no", "off"):
-        return []
-    ok = read(JOURNALD_DROPIN, "") == JOURNALD_BODY.strip()
-    return [finding("journald RAM and disk cap", ok, "capped" if ok else "uncapped",
-                    "200M disk / 64M runtime RAM",
-                    "without caps, systemd-journald grows to 200+ MB RSS and hundreds of MB on disk",
-                    "treehouse")]
+    slow = [f"{host}={cur}" for host, cur in ports.items() if cur != "max_performance"]
+    return [finding("SATA disks at full link speed", not slow, ", ".join(slow) or "max_performance", "max_performance",
+                    "a disk whose link sleeps answers late and can drop off the bus under load; set when the machine "
+                    "starts", "treehouse")]
 
 
 # Wired NIC tuning: Tailscale UDP GRO forwarding (live-safe, 2-4x WireGuard throughput), plus larger RX/TX ring
@@ -1716,40 +1374,6 @@ def check_git():
                     "set" if not missing else "missing: " + ", ".join(missing), "all set",
                     "commit-graph, untrackedCache, preloadIndex and protocol v2 speed up frequent agent git calls",
                     "treehouse")]
-
-
-# Rootless Docker networking: pasta (passt) gives multi-Gbit/s container throughput with sub-ms RTT (rootlesskit
-# requires port driver "implicit" or "pesto" with pasta; implicit rejects non-loopback traffic for 127.0.0.1 publishes).
-DOCKER_PASTA_DROPIN = "/etc/systemd/user/docker.service.d/60-sharedbox-pasta.conf"
-DOCKER_PASTA_BODY = (
-    f"{MANAGED}: use pasta instead of slirp4netns for faster rootless Docker networking\n"
-    "[Service]\n"
-    "Environment=DOCKERD_ROOTLESS_ROOTLESSKIT_NET=pasta\n"
-    "Environment=DOCKERD_ROOTLESS_ROOTLESSKIT_PORT_DRIVER=implicit\n"
-)
-PASTA_BIN = "/usr/bin/pasta"
-DOCKER_ROOTLESS_BIN = "/usr/bin/dockerd-rootless.sh"
-
-
-def apply_docker_pasta():
-    if tune_setting("TUNE_DOCKER_PASTA", "auto") in ("0", "no", "off"):
-        if read(DOCKER_PASTA_DROPIN, "").startswith(MANAGED):
-            os.unlink(DOCKER_PASTA_DROPIN)
-        return "docker pasta: off (TUNE_DOCKER_PASTA=0)"
-    if not (os.path.exists(PASTA_BIN) and os.path.exists(DOCKER_ROOTLESS_BIN)):
-        return "docker pasta: rootless Docker or pasta not installed, skipped"
-    changed = write_if_changed(DOCKER_PASTA_DROPIN, DOCKER_PASTA_BODY)
-    return "docker pasta: rootless Docker uses pasta" + (" (written; applies on docker restart)" if changed else "")
-
-
-def check_docker_pasta():
-    if tune_setting("TUNE_DOCKER_PASTA", "auto") in ("0", "no", "off"):
-        return []
-    if not (os.path.exists(PASTA_BIN) and os.path.exists(DOCKER_ROOTLESS_BIN)):
-        return []
-    ok = read(DOCKER_PASTA_DROPIN, "") == DOCKER_PASTA_BODY.strip()
-    return [finding("rootless Docker uses pasta networking", ok, "pasta" if ok else "slirp4netns default", "pasta",
-                    "pasta is 5-10x faster and uses less CPU than slirp4netns for containers", "treehouse")]
 
 
 # Off-peak fstrim: Samsung 850/860 EVO SSDs trigger the Linux noncqtrim quirk, so running fstrim during active
@@ -2183,45 +1807,6 @@ def check_pci_pm():
                     "treehouse")]
 
 
-# Tailscale keeps itself current (`tailscale set --auto-update`): security fixes for the one way into every
-# machine land without anyone running an update. Setting it restarts nothing; when an update lands later,
-# tailscale's own updater restarts tailscaled, which drops this machine's Tailscale connections for a few seconds.
-# TUNE_TAILSCALE_AUTOUPDATE: auto (on) or off (leave it as it is). Skipped when tailscale isn't installed or signed in.
-def tailscale_prefs():
-    """tailscale's prefs (`tailscale debug prefs`, any account), or None when it isn't installed or signed in."""
-    tool = shutil_which("tailscale")
-    if not tool:
-        return None
-    try:
-        r = subprocess.run([tool, "debug", "prefs"], capture_output=True, text=True, timeout=15)
-        prefs = json.loads(r.stdout) if r.returncode == 0 else None
-    except (OSError, subprocess.SubprocessError, ValueError):
-        return None
-    if not isinstance(prefs, dict) or prefs.get("LoggedOut"):
-        return None
-    return prefs
-
-
-def tailscale_autoupdate_on(prefs):
-    return bool((prefs.get("AutoUpdate") or {}).get("Apply"))
-
-
-def tailscale_autoupdate_wanted():
-    return tune_setting("TUNE_TAILSCALE_AUTOUPDATE", "auto") not in ("0", "no", "off")
-
-
-def check_tailscale_autoupdate():
-    if not tailscale_autoupdate_wanted():
-        return []
-    prefs = tailscale_prefs()
-    if prefs is None:
-        return []
-    on = tailscale_autoupdate_on(prefs)
-    return [finding("Tailscale updates itself", on, "on" if on else "off", "on",
-                    "security fixes for the way into every machine land by themselves; each update drops this "
-                    "machine's Tailscale for a few seconds while tailscaled restarts", "treehouse")]
-
-
 # ---------- power report (read-only; `box tune` and `sharedbox-tune power`) ----------
 POWER_CACHE = "/var/lib/sharedbox/power.json"    # the last sample root took, shown to everyone else
 POWER_SECS = 5
@@ -2357,11 +1942,9 @@ def power_blockers():
                       f"; the console blanks after {int(blank) // 60} min without a key press"
                       if blank.isdigit() else ""))
     try:
-        for p, _cur, want, why in sata_lpm_plan():
+        for p in sata_lpm_hosts():
             if read(p) == "max_performance":
-                host = os.path.basename(os.path.dirname(p))
-                out.append(f"SATA {host} at full link speed" + (f" (needed: {why})" if want == "max_performance"
-                                                                 else ""))
+                out.append(f"SATA {os.path.basename(os.path.dirname(p))} at full link speed (needed)")
     except OSError:
         pass
     plan = pci_pm_plan()
@@ -2484,11 +2067,10 @@ def cmd_bench(a):
         print(json.dumps(res))
 
 
-CHECKS += [check_kvm, check_mitigations, check_kdump, check_sata_lpm, check_journald, check_nic,
+CHECKS += [check_kvm, check_mitigations, check_sata_lpm, check_nic,
            check_nofile, check_agent_env, check_agent_caches, check_cpu_latency, check_git,
-           check_docker_pasta, check_fstrim_schedule, check_ssh, check_lru_ttl, check_flush, check_thp_defrag,
-           check_firmware, check_console_blank, check_pci_pm,
-           check_tailscale_autoupdate]
+           check_fstrim_schedule, check_ssh, check_lru_ttl, check_flush, check_thp_defrag,
+           check_firmware, check_console_blank, check_pci_pm]
 
 
 # Backups (lib/sharedbox-backup, BACKUP_DIR): an owner choice, since it needs a second drive.
@@ -2738,7 +2320,7 @@ def cmd_apply(a):
         sys.exit("sharedbox-tune apply: needs root (install.sh and sharedbox-tune.service run it)")
     # the rest (swap, zswap, watchdog, earlyoom, udev rules, limits, sshd, git, ...) is the NixOS configuration's:
     # nix/parts/*.nix
-    for step in (apply_kvm, apply_agent_env, apply_agent_caches, apply_cpu_latency, apply_docker_pasta,
+    for step in (apply_kvm, apply_agent_env, apply_agent_caches, apply_cpu_latency,
                  apply_fstrim_schedule, apply_lru_ttl, apply_governor, apply_thp_defrag, apply_jobs, apply_firmware,
                  apply_console_blank, apply_pci_pm):
         try:
@@ -2839,8 +2421,6 @@ def main():
     x.set_defaults(fn=cmd_bench)
     x = s.add_parser("revert", help="root: take back every file apply wrote (uninstall.sh runs it)")
     x.set_defaults(fn=cmd_revert)
-    x = s.add_parser("sata-watch", help="root: keep SATA link power in step with mounts (the service runs it)")
-    x.set_defaults(fn=cmd_sata_watch)
     x = s.add_parser("nic-setup")
     x.add_argument("iface", nargs="?", default="")
     x.add_argument("--all", action="store_true")

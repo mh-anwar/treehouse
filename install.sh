@@ -364,7 +364,6 @@ do_ "$LIB/sharedbox-tune" apply --install || warn "box tuning (sharedbox-tune ap
 # Remote recovery (docs/recovery.md): the other machines can bring this one back when RECOVERY_SSH=on. RECOVERY=off
 # removes it. Never reboots.
 do_ "$LIB/sharedbox-recovery" setup || warn "remote recovery didn't fully set up (sudo sharedbox-recovery status)"
-do_ systemctl try-restart sharedbox-sata-watch.service   # runs the new code; only watches mounts, changes nothing else
 do_ systemctl restart sharedbox-janitor.timer sharedbox-tools-update.timer   # pick up schedule changes
 do_ systemctl restart sharedbox-provision.path   # pick up new watch paths (it only watches; nothing is interrupted)
 # Telegram bot: only once the owner has given it a token (dashboard Settings, or sharedbox-admin telegram setup)
@@ -509,7 +508,7 @@ if [[ $PUBLIC_MODE != cloudflare || -z $PUBLIC_URL ]]; then
 elif [[ $APPLY == 1 ]]; then
     say "public invites: box invite --email friend@example.com (check: sudo sharedbox-admin cloudflare status)"
 fi
-if [[ $(conf_get TUNE_CPU_MITIGATIONS) != off ]] && grep -qs '^Mitigation' /sys/devices/system/cpu/vulnerabilities/{meltdown,mds,mmio_stale_data,retbleed}; then
+if grep -qs '^Mitigation' /sys/devices/system/cpu/vulnerabilities/{meltdown,mds,mmio_stale_data,retbleed}; then
     say "speed option: this CPU pays ~5-15% on git, npm and test runs for its side-channel protections. On a machine"
     say "  shared only with people you trust, set services.treehouse.machine.cpuMitigations = false in /etc/nixos and switch (applies at the next restart)."
 fi
