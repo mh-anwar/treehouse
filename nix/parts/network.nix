@@ -55,7 +55,6 @@ in
         linkConfig.RequiredForOnline = "routable";
         networkConfig = { DHCP = "yes"; LinkLocalAddressing = "ipv6"; IPv6AcceptRA = true; };
         dhcpV4Config = { RouteMetric = 600; UseMTU = true; };
-        dhcpV6Config.RouteMetric = 600;
         ipv6AcceptRAConfig.RouteMetric = 600;
       };
       systemd.services."sharedbox-wifi@" = {

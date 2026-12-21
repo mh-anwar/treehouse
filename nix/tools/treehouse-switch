@@ -154,7 +154,12 @@ def apply(new, prev, timeout, need_confirm):
     write_json(LAST, rec)
     rc = activate(new)
     rec["switch_exit"] = rc   # 4 = some unit failed to start; the health check decides
-    ok, why = check(timeout, need_confirm)
+    if rc not in (0, 4):
+        # the switch itself failed (the boot loader couldn't be written, activation broke): the version before
+        # is still running, but the profile and maybe the boot menu point at the new one
+        ok, why = False, f"switch-to-configuration failed (exit {rc})"
+    else:
+        ok, why = check(timeout, need_confirm)
     if ok:
         rec.update(state="done", finished=int(time.time()), health=why)
         write_json(LAST, rec)

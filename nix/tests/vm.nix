@@ -50,7 +50,7 @@ let
       firewall.lanSshFrom = [ "192.168.1.0/24" ];
       settings = { WEB_BIND = "127.0.0.1"; MAIL_TO = "ada@example.net"; AUTO_UPDATE = "0"; };
       recovery = {
-        generations = 2;          # the VM's EFI partition is 256 MB (plus last-good and the rescue entry)
+        generations = 1;          # the VM's EFI partition is 256 MB (plus last-good and the rescue entry)
         gateway = "192.168.1.3";  # the "lan" node stands in for the home router
         healthTimeout = "90s";
         emergencyTimeout = "60s";

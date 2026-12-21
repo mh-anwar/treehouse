@@ -16,6 +16,7 @@ let
           owner = "ada";
           ownerKeys = [ "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExampleExampleExample ada@laptop" ];
           network.enable = true;
+          network.wifi = true;
           settings.MAIL_TO = "ada@example.net";
         };
       })
