@@ -325,6 +325,13 @@ every failure lands in it. `treehouse-convert` does each step; each step can be 
      where containers exist) are the old system's own folders, bind-mounted, so both systems see the same data.
      Same Tailscale identity, same SSH host keys, same T3 data and ports: links keep working with no
      re-pairing. Any failure, hang or reboot lands in the old system.
+   One-time entries are named by their id, without the boot counter (`nixos-…+3.conf` is `nixos-….conf`).
+   Whether this machine's firmware keeps the watchdog counting across a warm restart can be measured from
+   the old system the same safe way: arm it for 2 minutes through a restart and hold systemd-boot's menu for
+   6 minutes for one boot (`LoaderConfigTimeoutOneShot`); a reset during the menu means it does, the menu timing
+   out into the old system means it doesn't. Either way the machine comes back by itself.
+   Group servers (`box shared`) keep their registry and code in `/srv`; `shared-sync` writes a unit that the move
+   left behind again and starts it.
 4. **`promote`** (on NixOS) when every check passes: systemd-boot goes first in the firmware's boot order and
    `converted.promoted = true` (from then on NixOS manages its firmware entry). The old system stays in the
    boot menu ("previous system") and on disk under `/old-os` until someone removes it.
@@ -366,7 +373,11 @@ The converted layout (root in a folder, shared folders bind-mounted, old ids) is
 
 - A kernel that hangs silently in its first seconds, before the initrd arms the watchdog, and isn't caught by
   the lockup detectors, can't be reset by software. That window exists on every boot of every distro.
-  Firmware that keeps the watchdog counting across a restart closes it; section 7 measures whether it does.
+  Firmware that keeps the watchdog counting across a restart would close it. Measured with the method in
+  section 7: QEMU's ICH9 keeps it running; a Dell OptiPlex 9020 (Lynx Point) stops it during POST.
+- The rescue system and early-boot SSH have no Wi-Fi (the firmware for Wi-Fi chips is too big for the EFI
+  partition): on a Wi-Fi-only machine they can't be reached, and the rescue system's 30-minute timer is what
+  brings it back. Boot counting, the health gate, the watchdog and every deadline work the same.
 - A machine frozen so hard that the watchdog chip also fails, a dead disk or power supply, and a power cut on
   firmware not set to power on again need hardware (a smart plug) or a person.
 - Boot counting and the rescue entry need UEFI with systemd-boot. Early-boot SSH and the initrd have no Wi-Fi.
