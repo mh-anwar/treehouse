@@ -317,6 +317,31 @@ class ManualUpdate(UpdateCase):
         self.assertEqual(self.run_manual(), 0)
         self.assertEqual(self.installs, [(ahead, True)])
 
+    def test_unreachable_origin_or_missing_branch_installs_the_checkout_as_it_is(self):
+        git(self.src, "reset", "-q", "--hard", self.c)
+        self.installed(self.a)
+        git(self.src, "remote", "set-url", "origin", os.path.join(self.tmp, "gone.git"))   # offline / origin gone
+        self.assertEqual(self.run_manual(), 0)
+        self.assertEqual(self.installs, [(self.c, True)])
+        git(self.src, "remote", "set-url", "origin", self.origin)
+        git(self.src, "checkout", "-q", "-b", "mine")                # a branch origin doesn't have
+        self.cfg["UPDATE_BRANCH"] = "mine"
+        self.installed(self.b)
+        self.assertEqual(self.run_manual(), 0)
+        self.assertEqual(self.installs[-1], (self.c, True))
+
+    def test_branch_checked_out_in_another_worktree_is_not_moved(self):
+        self.installed(self.a)
+        git(self.src, "checkout", "-q", "--detach")
+        git(self.src, "worktree", "add", "-q", os.path.join(self.tmp, "wt"), "main")
+        self.assertEqual(self.run_manual(), 1)
+        self.assertEqual(self.installs, [])
+        self.assertEqual(git(self.src, "rev-parse", "refs/heads/main"), self.a)
+        git(self.src, "worktree", "remove", "--force", os.path.join(self.tmp, "wt"))
+        self.assertEqual(self.run_manual(), 0)                       # not checked out anywhere: fast-forwarded
+        self.assertEqual(git(self.src, "rev-parse", "refs/heads/main"), self.c)
+        self.assertEqual(self.installs, [(self.c, True)])
+
 
 class Preflight(unittest.TestCase):
     def setUp(self):
