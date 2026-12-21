@@ -350,8 +350,8 @@ class QMP:
             pass
 
 
-def qmp(name, execute, **args):
-    q = QMP(vmdir(name) / "qmp.sock")
+def qmp(vm, execute, **args):   # not `name`: QMP commands take a `name` argument (set_link)
+    q = QMP(vmdir(vm) / "qmp.sock")
     try:
         return q.cmd(execute, **args)
     finally:
