@@ -13,10 +13,29 @@ if [[ ${1:-} == --remove-users ]]; then
     done
 fi
 
+# remote recovery: GRUB entries, dracut modules, kernel hooks and firewall rules go first (needs the program)
+/usr/lib/sharedbox/sharedbox-recovery teardown 2>/dev/null || true
+# ...and the same files again without it (the program may be broken or gone); GRUB's menu is rebuilt without the
+# entries, so treehouse.recovery=1 leaves the command line and copies of the deadline in startup images stay inert
+th_grub=0
+for f in /etc/grub.d/01_treehouse-fallback /etc/grub.d/42_treehouse-recovery /etc/default/grub.d/90-treehouse-recovery.cfg; do
+    [[ -e $f ]] && { rm -f "$f"; th_grub=1; }
+done
+rm -f /etc/dracut.conf.d/90-treehouse-recovery.conf /usr/lib/systemd/system-generators/treehouse-safe-mode \
+    /etc/kernel/postinst.d/zzz-treehouse-recovery /etc/kernel/postrm.d/zzz-treehouse-recovery
+rm -rf /usr/lib/dracut/modules.d/90treehouse /usr/lib/dracut/modules.d/91treehouse-rescue /boot/treehouse
+if [[ -e /boot/grub/grubenv ]] && command -v grub-editenv >/dev/null; then
+    grub-editenv /boot/grub/grubenv unset th_try th_pin 2>/dev/null || true
+fi
+if [[ $th_grub == 1 ]] && command -v update-grub >/dev/null; then update-grub 2>/dev/null || true; fi
 systemctl disable --now sharedbox-cloudflared.service sharedbox-gate.service sharedbox-web.service sharedbox-provision.path sharedbox-requests.path \
     sharedbox-janitor.timer sharedbox-tick.timer sharedbox-fed.timer sharedbox-guard.timer sharedbox-t3-naps.timer sharedbox-tools-update.timer sharedbox-autoupdate.timer sharedbox-reboot.timer sharedbox-update-reboot.timer sharedbox-backup.timer \
     sharedbox-backup-serve.service sharedbox-backup-prune.timer sharedbox-backup-check.timer \
-    sharedbox-trap.service sharedbox-canary.service 2>/dev/null || true
+    sharedbox-trap.service sharedbox-canary.service sharedbox-recovery-heal.timer sharedbox-recovery-watch.timer \
+    sharedbox-recovery-check.path sharedbox-recovery-sshd.service sharedbox-recovery-deadline.service \
+    sharedbox-recovery-boot-ok.service 2>/dev/null || true
+# not stopped: stopping it runs its startup-chain check now; with its program gone it does nothing at shutdown
+systemctl disable sharedbox-recovery-shutdown.service 2>/dev/null || true
 # keeping other machines' backups: the units' drop-ins and rest-server itself go; the backups, their sign-ins
 # (/etc/sharedbox/backup-serve) and the sbbackup account stay
 rm -rf /etc/systemd/system/sharedbox-backup-serve.service.d /etc/systemd/system/sharedbox-backup-prune.service.d
@@ -101,7 +120,7 @@ for f in /etc/systemd/system/sharedbox-*.service /etc/systemd/system/sharedbox-*
     systemctl disable --now "$(basename "$f")" 2>/dev/null || true
 done
 rm -f /etc/systemd/system/sharedbox-*.{service,timer,path}
-rm -f /etc/systemd/system/heavy.slice /run/lock/treehouse-docker-jobs.lock
+rm -f /etc/systemd/system/treehouse-rescue.target /etc/systemd/system/heavy.slice /run/lock/treehouse-docker-jobs.lock
 rm -rf /etc/systemd/system/sharedbox-gate.service.d
 if [[ $KEEP_WIFI == 1 && -e /run/sharedbox-wifi@.service.keep ]]; then
     mv /run/sharedbox-wifi@.service.keep /etc/systemd/system/sharedbox-wifi@.service

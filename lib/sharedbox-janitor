@@ -797,6 +797,51 @@ def cmd_weekly(cfg, a):
 # ---------- scheduled reboot ----------
 
 REBOOT_REQUIRED = "/var/run/reboot-required"
+GATE_TIMEOUT = 4 * 3600   # above the gate's own bounded waits: stagger <=90 min, turn <=2 h, check+repair minutes
+GATE_QUICK_S = 300        # a gate that took longer than this waited for something: agents are checked again
+GATE_REFUSE = 75          # sharedbox-recovery's "not now" (anything else lets the restart go ahead)
+
+
+def run_gate(cmd):
+    """The gate in its own process group: on a timeout the whole group (dracut, update-grub) is stopped, so nothing
+    it started keeps running into the restart."""
+    import signal
+    p = subprocess.Popen(cmd, start_new_session=True)
+    try:
+        return p.wait(timeout=GATE_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        p.wait()
+        raise
+
+
+def own_maintenance():
+    """`box maintenance on` here: the work decides when this machine restarts (like a reboot hold)."""
+    try:
+        import sbrecovery
+        return sbrecovery.own_mark_active(sb.STATE_DIR)
+    except Exception:  # noqa: BLE001 - a broken mark file must not stop restarts for good
+        return False
+
+
+def after_gate_wait(start, uids):
+    """After the recovery gate: '' to restart now, else why not tonight. A package install still gets its time; agents
+    mid-turn are waited for only while the agents' wait (REBOOT_WAIT_MAX from the start) lasts, and nothing restarts
+    once the whole window (REBOOT_WAIT_MAX + PKG_WAIT_MAX) has passed."""
+    window = start + REBOOT_WAIT_MAX + PKG_WAIT_MAX
+    while True:
+        now = time.time()
+        if now >= window:
+            return "the night's restart window passed while it waited for its turn"
+        busy = sb.busy_agents(set(uids), seconds=5) if uids else {}
+        if busy and now >= start + REBOOT_WAIT_MAX:
+            return "agents are mid-turn and the wait for them is over"
+        if not busy and not sb.pkg_busy():
+            return ""
+        time.sleep(60)
 
 
 def cmd_reboot(cfg, a):
@@ -813,6 +858,9 @@ def cmd_reboot(cfg, a):
         return
     if sb.reboot_hold_until(cfg):
         print(f"reboot hold is on until {cfg.get('REBOOT_HOLD_UNTIL')}: skipping the scheduled reboot")
+        return
+    if own_maintenance():
+        print("this machine is marked for planned maintenance (box maintenance): skipping the scheduled reboot")
         return
     start = time.time()
     deadline = start + REBOOT_WAIT_MAX
@@ -854,11 +902,59 @@ def cmd_reboot(cfg, a):
     if a.dry_run:
         print("would run: " + " ".join(cmd))
         return
+    # remote recovery: this machine's turn (one at a time across the machines), a startup chain that will come back,
+    # and the others told "back by"; exit 75 = not tonight (sharedbox-recovery told the owner why)
+    # Only a definite answer stops the restart: exit 75 = the startup chain would not come back (or another machine
+    # didn't), and the owner was told. Anything else from the gate (it crashed, hung, isn't installed) must never
+    # block a restart by a bug of its own: the restart goes ahead and the failure is logged for the owner.
+    gate = os.path.join(sb.LIB_DIR, "sharedbox-recovery")
+    announced = False
+    if os.path.exists(gate):
+        why = "updates" if getattr(a, "if_required", False) else "schedule"
+        gate_start = time.time()
+        try:
+            # first only this machine's turn and the startup-chain check: nothing is announced to the others until
+            # agents have been checked again and the restart command is about to run
+            g = run_gate([gate, "restart-gate", "--why", why, "--phase", "wait"])
+            if g == GATE_REFUSE:
+                sb.log_event("reboot_skipped", None, why="recovery gate")
+                print("not restarting: see sharedbox-recovery status")
+                return
+            if g != 0:
+                sb.log_event("recovery_gate_error", None, error=f"exit {g}")
+        except (OSError, subprocess.TimeoutExpired) as e:
+            print(f"restart gate didn't answer ({e!r}); restarting anyway", file=sys.stderr)
+            sb.log_event("recovery_gate_error", None, error=type(e).__name__)
+        # the gate may have waited hours (this machine's turn, the one before it): agents may be mid-turn again, and
+        # a restart must not land in the morning. Agents busy now, or the night's window over: not tonight. (A gate
+        # that answered at once changed nothing: the wait above still holds.)
+        why_not = after_gate_wait(start, uids) if time.time() - gate_start > GATE_QUICK_S else ""
+        if why_not:
+            sb.log_event("reboot_skipped", None, why=why_not)
+            print(f"not restarting tonight: {why_not}")
+            return
+        # "back by" now, fresh: a machine that waited for its agents must not let the next one start while it's
+        # still up (it would then go down while that one is down)
+        try:
+            g = run_gate([gate, "restart-gate", "--why", why, "--phase", "announce"])
+            if g == GATE_REFUSE:
+                sb.log_event("reboot_skipped", None, why="recovery gate")
+                print("not restarting: another machine started its restart meanwhile (sharedbox-recovery status)")
+                return
+            announced = g == 0
+        except (OSError, subprocess.TimeoutExpired) as e:
+            sb.log_event("recovery_gate_error", None, error=type(e).__name__)
     sb.write_json(sb.REBOOT_STATE, {"state": "rebooting", "since": int(start), "ts": int(time.time()),
                                     "waited": int(time.time() - start)}, mode=0o644)
     sb.log_event("reboot_scheduled", None, waited_min=int((time.time() - start) // 60),
                  why="updates" if getattr(a, "if_required", False) else "schedule")
-    sys.exit(subprocess.run(cmd).returncode)
+    rc = subprocess.run(cmd).returncode
+    if rc != 0 and announced:  # the restart didn't happen: the others stop waiting for it
+        try:
+            run_gate([gate, "restart-gate", "--why", why, "--phase", "withdraw"])
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    sys.exit(rc)
 
 
 CRASH_UNITS_STATE = os.path.join(sb.STATE_DIR, "crash-units.json")

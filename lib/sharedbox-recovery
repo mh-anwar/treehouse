@@ -1,0 +1,2736 @@
+#!/usr/bin/python3 -I
+"""sharedbox-recovery: whatever breaks, the machine fixes itself or another treehouse machine fixes it over the
+network, and the owner hears about it. Design and failure model: docs/recovery.md. Pure logic: lib/sbrecovery.py.
+
+  check [--repair] [--json] [--why W]  the boot chain will work: initramfs device waits, fstab, GRUB entries.
+                                       --repair rebuilds what it can. Exit 0 safe, 75 a restart would not come back.
+  restart-gate --why W                 before a scheduled restart: wait for this machine's turn (one at a time),
+                                       check + repair the boot chain, tell the others "back by"; exit 0 go, 75 don't
+  setup                                root (install.sh, every boot): boot fallback, deadlines, recovery SSH
+  boot-ok                              the boot reached the running state: clear GRUB's attempt count, repair after
+                                       a fallback boot, pin the previous kernel after the newest failed twice
+  heal                                 every 5 min: recovery SSH and its firewall rules up, sshd and the disk ok,
+                                       last known good network config, every recovery path present
+  watch                                every minute: the other machines; alert, probe, repair over recovery SSH
+  status [--json]                      what all of this looks like here
+  ssh NAME [CMD...]                    root: a shell (or command) on another machine over recovery SSH, by any path
+  probe NAME                           root: every path to another machine, and what answers
+  peer-op                              sharedbox-admin: a signed request from another machine (restart, alert)
+  alert --test                         send a test alert the way a real one goes
+  maintenance [on|off] [--machine NAME] [--hours N] [--why W]
+                                       planned work on this machine, or on NAME (one that can't say so itself, e.g.
+                                       being reinstalled): the machines don't alert, wake, repair or wait for it
+                                       until it's back and stable (or the mark runs out, 24 h by default; with
+                                       --hours exactly then). Without on/off: every mark.
+  login NAME                           the recovery SSH server's forced command: log, alert, then run the shell
+  generator NORMAL EARLY LATE          systemd generator: safe mode's optional mounts (treehouse.safe=1)
+"""
+
+import argparse
+import contextlib
+import fcntl
+import glob
+import json
+import os
+import re
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", os.path.dirname(os.path.abspath(__file__))))
+import sbrecovery as rec  # noqa: E402
+try:
+    import sbcommon as sb  # noqa: E402
+except ImportError:  # the generator in a broken system: run with what's here
+    sb = None
+
+LIB = os.environ.get("SHAREDBOX_LIB", "/usr/lib/sharedbox")
+SHARE = os.environ.get("SHAREDBOX_SHARE", "/usr/share/sharedbox")
+STATE_DIR = os.environ.get("SHAREDBOX_STATE", "/var/lib/sharedbox")
+STATE = os.path.join(STATE_DIR, "recovery")
+ETC = "/etc/sharedbox/recovery"                 # 0700 root: keys, sshd config
+BOOT_CONF = os.path.join(ETC, "boot.conf")      # read by the GRUB script (shell)
+KEY = os.path.join(ETC, "id_ed25519")           # this machine's key for logging in to the others
+HOST_KEY = os.path.join(ETC, "ssh_host_ed25519_key")
+AUTH_KEYS = os.path.join(ETC, "authorized_keys")
+SSHD_CONF = os.path.join(ETC, "sshd_config")
+KNOWN_HOSTS = os.path.join(ETC, "known_hosts")
+CHECK_JSON = os.path.join(STATE, "check.json")
+BOOT_JSON = os.path.join(STATE, "boot.json")
+WATCH_JSON = os.path.join(STATE, "watch.json")
+HEAL_JSON = os.path.join(STATE, "heal.json")
+SETUP_JSON = os.path.join(STATE, "setup.json")
+PEERS_JSON = os.path.join(STATE, "peers.json")  # restarts the other machines announced
+MAINT_JSON = os.path.join(STATE, "maintenance.json")         # this machine's own mark (public: it's in the roster)
+MAINT_PEERS_JSON = os.path.join(STATE, "maintenance-peers.json")  # marks the others sent directly
+MAINT_OTHERS_JSON = os.path.join(STATE, "maintenance-others.json")  # marks set here about other machines (public)
+MAINT_VIEW_JSON = os.path.join(STATE, "maintenance-view.json")  # {machine: until} quiet now (net-guard reads it)
+ALERTS = os.path.join(STATE, "alerts")
+LKG = os.path.join(STATE, "last-good")          # 0700: the last known good network/ssh/firewall config
+GENERIC_DIR = "/boot/treehouse"
+BOOT_OK_FLAG = "/run/treehouse-boot-ok"
+FED_KEY = "/etc/sharedbox/fed/box_ed25519"
+FED_STATE = os.path.join(STATE_DIR, "fed", "state.json")
+POWER_FILE = os.path.join(STATE_DIR, "fed", "power.json")
+BOOT_LOCK = "/run/lock/treehouse-recovery-boot.lock"   # one writer of startup images and GRUB's menu at a time
+GRUBENV = "/boot/grub/grubenv"
+GRUB_CFG = "/boot/grub/grub.cfg"
+GRUB_D = "/etc/grub.d"
+GRUB_COUNTER = os.path.join(GRUB_D, "01_treehouse-fallback")
+GRUB_ENTRIES = os.path.join(GRUB_D, "42_treehouse-recovery")
+GRUB_DEFAULT_CFG = "/etc/default/grub.d/90-treehouse-recovery.cfg"
+DRACUT_CONF = "/etc/dracut.conf.d/90-treehouse-recovery.conf"
+DRACUT_MODULES = "/usr/lib/dracut/modules.d"
+KERNEL_HOOK = "/etc/kernel/postinst.d/zz-treehouse-recovery"
+GENERATOR = "/usr/lib/systemd/system-generators/treehouse-safe-mode"
+SYSTEMD = "/etc/systemd/system"
+SSHD_FILES = ("/etc/ssh/sshd_config", "/etc/ssh/sshd_config.d")   # config only; never the host keys
+LKG_FILES = ("/etc/netplan", "/etc/systemd/network", "/etc/sharedbox/wifi", "/etc/NetworkManager/system-connections")
+
+# RECOVERY_ALERT_MIN: an outage is reported once the machine's own fallbacks had their time (the initramfs and
+# boot deadlines, the fallback stages: about 30 minutes) and it still isn't back. RESTART_OVERDUE_MIN: how long past
+# its "back by" a machine holds the others' restarts before they stop for the night (short: two machines must never
+# be down at once). RECOVERY_REPAIR_MIN: when the first repair over recovery SSH is tried (before any alert).
+DEFAULTS = {"RECOVERY": "on", "RECOVERY_BOOT": "on", "RECOVERY_SSH": "off", "RECOVERY_SSH_PORT": "922", "RESTART_STAGGER_MIN": "15",
+            "RECOVERY_ALERT_MIN": "40", "RESTART_OVERDUE_MIN": "5", "RECOVERY_REPAIR_MIN": "10",
+            "RESTART_BACK_MIN": "15", "RESTART_WAIT_MAX_MIN": "120",
+            "NET_GUARD_RESTORE_MIN": "15", "RECOVERY_LKG_AFTER_MIN": "10"}
+RELAY_PER_HOUR = 6
+REPAIR_EVERY_S = 6 * 3600      # watch: the same peer is repaired over recovery SSH at most this often
+ALERT_KEEP_S = 30 * 86400
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def warn(msg):
+    print(msg, file=sys.stderr, flush=True)
+
+
+def config():
+    cfg = dict(DEFAULTS)
+    if sb is not None:
+        try:
+            cfg.update(sb.load_config())
+        except Exception:  # noqa: BLE001 - recovery must work with a broken config file
+            pass
+    for k, v in DEFAULTS.items():
+        cfg.setdefault(k, v)
+    return cfg
+
+
+def on(cfg, key):
+    return str(cfg.get(key, "")).strip().lower() in ("1", "on", "yes", "true")
+
+
+def num(cfg, key):
+    try:
+        return int(str(cfg.get(key) or DEFAULTS.get(key, "0")).strip())
+    except ValueError:
+        return int(DEFAULTS.get(key, "0"))
+
+
+def run(cmd, timeout=60, input=None, env=None):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, input=input, env=env)
+        return r.returncode, r.stdout, r.stderr
+    except FileNotFoundError:
+        return 127, "", f"{cmd[0]}: not found"
+    except subprocess.TimeoutExpired:
+        return 124, "", f"{cmd[0]}: timed out"
+
+
+def read(path, default=""):
+    try:
+        with open(path, errors="replace") as f:
+            return f.read()
+    except OSError:
+        return default
+
+
+def read_json(path, default=None):
+    d = rec.parse_json(read(path, ""), None)
+    return d if d is not None else ({} if default is None else default)
+
+
+def write(path, text, mode=0o644):
+    """Atomic write; returns True if the content changed."""
+    if read(path, None) == text and os.path.exists(path):
+        try:
+            os.chmod(path, mode)
+        except OSError:
+            pass
+        return False
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.tmp{os.getpid()}"
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode), "w") as f:
+        f.write(text)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+    return True
+
+
+def write_json(path, data, mode=0o644):
+    write(path, json.dumps(data, indent=1, sort_keys=True) + "\n", mode)
+
+
+def event(event_kind, /, **fields):
+    kind = event_kind
+    fields.pop("user", None)
+    if sb is not None:
+        sb.log_event(kind, None, **fields)
+    run(["logger", "-t", "sharedbox-recovery", "-p", "user.warning", f"{kind}: " +
+         " ".join(f"{k}={v}" for k, v in fields.items())[:900]], timeout=10)
+
+
+def hostname():
+    return socket.gethostname().split(".")[0]
+
+
+def me(cfg):
+    if sb is not None:
+        try:
+            import sbfed
+            return sbfed.self_name(sb.boxes(cfg), sb.tailscale_ip4(), socket.gethostname())
+        except Exception:  # noqa: BLE001
+            pass
+    return hostname()
+
+
+def boxes(cfg):
+    if sb is None:
+        return {}
+    try:
+        return sb.boxes(cfg)
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+# ================================================================ 1. the boot chain check
+
+def kernels():
+    out = []
+    for f in glob.glob("/boot/vmlinuz-*"):
+        b = os.path.basename(f)
+        if b.endswith((".old", ".efi.signed")) or ".dpkg-" in b:
+            continue
+        out.append(b[len("vmlinuz-"):])
+    return sorted(out, key=rec.kernel_sort_key, reverse=True)
+
+
+def initrd_for(kver):
+    for p in (f"/boot/initrd.img-{kver}", f"/boot/initrd-{kver}.img", f"/boot/initramfs-{kver}.img"):
+        if os.path.exists(p):
+            return p
+    return ""
+
+
+def lsinitrd(img, *args, timeout=120):
+    return run(["lsinitrd", *args, img], timeout=timeout)
+
+
+def exists_dev(path):
+    """A device path exists, or (for /dev/disk/by-*) blkid finds it (udev may not have made the link yet)."""
+    if os.path.exists(path):
+        return True
+    m = re.match(r"/dev/disk/by-(uuid|partuuid|label|partlabel)/(.+)$", path)
+    if m:
+        tag = {"uuid": "UUID", "partuuid": "PARTUUID", "label": "LABEL", "partlabel": "PARTLABEL"}[m.group(1)]
+        code, out, _ = run(["blkid", "-l", "-o", "device", "-t", f"{tag}={rec.unescape_hex(m.group(2))}"], 20)
+        return code == 0 and bool(out.strip())
+    return False
+
+
+def _mounts_of(source):
+    """[(mount point, the filesystem's own path mounted there)] for a findmnt source, e.g. [("/", "/@")] for a btrfs
+    subvolume."""
+    code, out, _ = run(["findmnt", "-rn", "-o", "TARGET,FSROOT", "-S", source], 20)
+    res = []
+    for line in out.splitlines() if code == 0 else []:
+        parts = line.split(" ")
+        if len(parts) >= 2 and parts[0].startswith("/"):
+            res.append((rec.unescape_hex(parts[0]), rec.unescape_hex(parts[1]) or "/"))
+    return res
+
+
+def uuid_mount(uuid):
+    """Where the filesystem with this UUID is mounted (GRUB 'search --fs-uuid'): a list of (mount point, the
+    filesystem's own path there), "" when it exists but isn't mounted, None when there's no such filesystem."""
+    got = _mounts_of(f"UUID={uuid}")
+    if got:
+        return got
+    # LVM and other mapped devices: findmnt by the resolved device
+    dev = os.path.realpath(f"/dev/disk/by-uuid/{uuid}")
+    if os.path.exists(dev):
+        return _mounts_of(dev) or ""  # exists but not mounted: GRUB can read it, we can't check its paths
+    return None
+
+
+def check_initrds(kvers, problems, details):
+    if not shutil.which("lsinitrd") or not shutil.which("dracut"):
+        details["initrd"] = "not dracut: startup images aren't checked"
+        for kver in kvers[:1]:
+            if not initrd_for(kver):
+                problems.append(("warn", f"Linux {kver} has no startup image (initramfs)", {}))
+        return
+    for kver in kvers:
+        img = initrd_for(kver)
+        if not img:
+            problems.append(("fatal" if kver == kvers[0] else "warn",
+                             f"Linux {kver} has no startup image (initramfs)", {"kver": kver, "fix": "initrd"}))
+            continue
+        if os.path.getsize(img) < 1 << 20:
+            problems.append(("fatal" if kver == kvers[0] else "warn",
+                             f"the startup image for Linux {kver} is cut short ({os.path.getsize(img)} bytes)",
+                             {"kver": kver, "fix": "initrd"}))
+            continue
+        code, out, err = lsinitrd(img)
+        if code != 0 or not out.strip():
+            # a note only: lsinitrd timing out on a busy machine, or lacking a decompressor, says nothing about
+            # whether the image starts, and rebuilding a working image on that is a risk of its own
+            problems.append(("warn", f"the startup image for Linux {kver} couldn't be read to check it "
+                                     f"({(err or '').strip()[:120]})", {"kver": kver}))
+            continue
+        waits = rec.initrd_waits(out)
+        for name in re.findall(r"etc/cmdline\.d/\S+\.conf", out):
+            c, txt, _ = lsinitrd(img, "-f", name, timeout=60)
+            if c == 0:
+                waits += [d for d in rec.cmdline_devices(txt) if d not in waits]
+        details.setdefault("initrd", {})[kver] = {"image": img, "waits": waits,
+                                                  "deadline": "treehouse-initrd-deadline" in out}
+        for lvl, text in rec.initrd_problems(kver, waits, exists_dev):
+            problems.append((lvl if kver == kvers[0] else "warn", text, {"kver": kver, "fix": "initrd"}))
+
+
+def mounted_sources():
+    code, out, _ = run(["findmnt", "-rno", "TARGET,SOURCE"], 20)
+    res = {}
+    for line in out.splitlines():
+        parts = line.split(" ", 1)
+        if len(parts) == 2 and parts[0] in rec.BAKED_MOUNTS:
+            res[parts[0]] = parts[1].split("[")[0]  # btrfs subvolume suffix
+    return res
+
+
+def real_dev(p):
+    return os.path.realpath(p) if os.path.exists(p) else ""
+
+
+def kernel_ok(kver):
+    f = f"/boot/vmlinuz-{kver}"
+    try:
+        with open(f, "rb") as fh:
+            head = fh.read(1024)
+        return rec.bzimage_short(head, os.path.getsize(f)) is not True
+    except OSError:
+        return False
+
+
+def check_kernel_files(kvers, problems, details):
+    """A cut-short kernel file (shorter than its own header says) can't be loaded: on UEFI shim refuses it only at
+    the last step and GRUB then waits at its menu, before any deadline can help. Fatal for the kernel GRUB would
+    boot; the repair pins GRUB to the previous kernel that's whole. Then each image against its package's
+    checksums (dpkg -V): a note only (re-signed kernels differ legitimately)."""
+    env = details.get("grubenv") or {}
+    pinned = (env.get("th_pin") or "").removeprefix(rec.PIN_PREFIX)
+    for kver in kvers[:2]:
+        if kernel_ok(kver):
+            continue
+        boots_it = kver == (pinned or kvers[0])
+        whole = next((k for k in kvers if k != kver and kernel_ok(k)), "")
+        problems.append(("fatal" if boots_it else "warn",
+                         f"the kernel file for Linux {kver} is cut short: it can't start" +
+                         (f" (GRUB is set to use Linux {pinned} instead)" if not boots_it and pinned else ""),
+                         {"kver": kver, "fix": "pin" if boots_it and whole else "", "pin": whole}))
+    if not shutil.which("dpkg"):
+        return
+    for kver in kvers[:2]:
+        f = f"/boot/vmlinuz-{kver}"
+        code, out, _ = run(["dpkg", "-S", f], 30)
+        pkg = out.split(":", 1)[0].strip() if code == 0 and ":" in out else ""
+        if not pkg or not re.fullmatch(r"[a-z0-9][a-z0-9.+-]+", pkg):
+            continue
+        code, out, _ = run(["dpkg", "-V", pkg], 120)
+        if f in out:
+            # a note, not a refusal: re-signing for Secure Boot (sbctl, MOK) changes the file legitimately, and
+            # GRUB's last fallback restarts into another entry if this one truly can't load
+            problems.append(("warn", f"the kernel file for Linux {kver} doesn't match its package (damaged, or "
+                                     f"re-signed)", {"kver": kver, "pkg": pkg}))
+
+
+def check_fstab(problems, details):
+    entries = rec.parse_fstab(read("/etc/fstab"))
+    details["fstab"] = len(entries)
+    for mp, spec, src in rec.mount_mismatches(entries, mounted_sources(), real_dev):
+        # reported, never remounted by itself: a disk clone shares its UUID, and unmounting /boot under a running
+        # system is worse than the mismatch
+        problems.append(("warn", f"{mp} is mounted from {src}, but fstab says {spec}: a rebuilt startup image would "
+                                 f"wait for the mounted disk, not fstab's. Remount it (or restart) before rebuilding",
+                         {"mp": mp, "mismatch": True}))
+    for lvl, text, e in rec.fstab_problems(entries, exists_dev):
+        fix = "nofail" if rec.may_make_optional(e["mp"]) else ""
+        problems.append((lvl, text, {"mp": e["mp"], "fix": fix}))
+
+
+def check_grub(problems, details):
+    if not os.path.exists(GRUB_CFG):
+        if os.path.isdir("/boot/grub"):
+            problems.append(("fatal", "GRUB's menu (grub.cfg) is missing", {"fix": "grub"}))
+        else:
+            details["grub"] = "not GRUB"
+        return
+    code, _, err = run(["grub-script-check", GRUB_CFG], 30)
+    if code not in (0, 127):
+        problems.append(("fatal", f"GRUB's menu doesn't parse: {err.strip()[:160]}", {"fix": "grub"}))
+    entries = rec.parse_grub_cfg(read(GRUB_CFG))
+    details["grub_entries"] = len(entries)
+    for lvl, text in rec.grub_problems(entries, uuid_mount, lambda p: os.path.exists(p)):
+        problems.append((lvl, text, {"fix": "grub"}))
+    ids = {e["id"] for e in entries}
+    details["fallback_entries"] = sorted(i for i in ids if i.startswith("treehouse-"))
+    # UEFI: the ESP's small grub.cfg must find the real one
+    for stub in glob.glob("/boot/efi/EFI/*/grub.cfg"):
+        m = re.search(r"search\.fs_uuid\s+(\S+)", read(stub))
+        if m and uuid_mount(m.group(1)) is None:
+            # a note: an ESP can hold stale folders the firmware never starts (another disk's, an old install's)
+            problems.append(("warn", f"the EFI boot files ({stub}) look for a disk ({m.group(1)}) that isn't there; "
+                                     f"if the firmware starts these, GRUB needs reinstalling (grub-install)", {}))
+    # BIOS: the disks GRUB is installed to (debconf) must still exist, or GRUB's next update can't reach them
+    if os.path.isdir("/boot/grub/i386-pc") and not os.path.isdir("/sys/firmware/efi"):
+        code, out, _ = run(["debconf-show", "grub-pc"], 20)
+        m = re.search(r"grub-pc/install_devices:\s*(.*)", out)
+        devs = [d.strip() for d in (m.group(1) if m else "").split(",") if d.strip()]
+        details["grub_install_devices"] = devs
+        for d in devs:
+            if not os.path.exists(d):
+                # reported only: writing a disk's boot sector is a person's (or their agent's) decision
+                problems.append(("warn", f"GRUB is set to install itself on {d}, which doesn't exist: its next update "
+                                         f"can't reach the startup disk (dpkg-reconfigure grub-pc fixes it)", {}))
+
+
+def check_space(problems, details):
+    for mp, need_mb in (("/boot", 200), ("/boot/efi", 10), ("/", 500)):
+        if not os.path.ismount(mp) and mp != "/":
+            continue
+        try:
+            st = os.statvfs(mp)
+        except OSError:
+            continue
+        free = st.f_bavail * st.f_frsize >> 20
+        details.setdefault("free_mb", {})[mp] = free
+        if free < need_mb:
+            # a note, never a refusal: the images already there still start; a full /boot is caught when a new
+            # image comes out cut short (check_initrds)
+            problems.append(("warn", f"{mp} has only {free} MB free: a new startup image may not fit",
+                             {"fix": "space", "mp": mp}))
+
+
+def check_grubenv(problems, details):
+    if not os.path.isdir("/boot/grub"):
+        return
+    code, out, _ = run(["grub-editenv", GRUBENV, "list"], 20)
+    details["grubenv"] = dict(l.split("=", 1) for l in out.splitlines() if "=" in l) if code == 0 else None
+    if code != 0:
+        problems.append(("warn", "GRUB's environment block can't be read: boot fallback can't count attempts",
+                         {"fix": "grubenv"}))
+    code, out, _ = run(["grub-probe", "--target=abstraction", "/boot/grub"], 20)
+    if code == 0 and out.strip():
+        details["grubenv_abstraction"] = out.strip()
+        problems.append(("warn", f"/boot/grub is on {out.strip()}: GRUB can't write its environment there, so boot "
+                                 f"fallback can't count attempts (the deadlines still restart a stuck boot)", {}))
+
+
+def check(cfg, repair=False, why=""):
+    """-> (ok, result dict). ok: no fatal problem left."""
+    problems, details, fixed = [], {}, []
+    kv = kernels()
+    details["kernels"] = kv
+    boot_entry = next((e for e in rec.parse_fstab(read("/etc/fstab")) if e["mp"] == "/boot"
+                       and "noauto" not in e["opts"].split(",")), None)
+    if boot_entry and not os.path.ismount("/boot"):
+        # can't be checked (and nothing may be rebuilt: it would land in the wrong place); not a definite "won't
+        # come back", so a restart isn't refused for it
+        res = {"ok": True, "ts": int(time.time()), "why": why, "fixed": [], "details": details,
+               "problems": [{"level": "warn", "text": "/boot isn't mounted: its kernels and startup images can't be "
+                                                      "checked, and nothing is rebuilt until it is"}]}
+        write_json(CHECK_JSON, res)
+        return True, res
+    if not kv:
+        if os.path.isdir("/boot/grub"):
+            res = {"ok": False, "ts": int(time.time()), "why": why, "fixed": [], "details": details,
+                   "problems": [{"level": "fatal", "text": "there is no kernel in /boot"}]}
+            write_json(CHECK_JSON, res)
+            return False, res
+        return True, {"ok": True, "problems": [], "note": "no kernels in /boot (a container?)"}
+    rounds = 2 if repair else 1
+    for rnd in range(rounds):
+        problems, details = [], {"kernels": kv}
+        check_grubenv(problems, details)
+        check_initrds(kv, problems, details)
+        check_kernel_files(kv, problems, details)
+        check_fstab(problems, details)
+        check_grub(problems, details)
+        check_space(problems, details)
+        if not repair or rnd == rounds - 1 or not problems:
+            break
+        try:
+            fixed += do_repair(cfg, problems, details)
+        except Exception as e:  # noqa: BLE001 - a repair that breaks must not lose what the check found
+            warn(f"repair failed: {e!r}")
+            details["repair_error"] = repr(e)[:200]
+        if not fixed:
+            break
+    fatal = [p for p in problems if p[0] == "fatal"]
+    res = {"ok": not fatal, "ts": int(time.time()), "why": why, "fixed": fixed,
+           "problems": [{"level": l, "text": t} for l, t, _ in problems], "details": details}
+    try:
+        write_json(CHECK_JSON, res)
+    except OSError:
+        pass
+    return not fatal, res
+
+
+def do_repair(cfg, problems, details):
+    fixed = []
+    fixes = {}
+    for lvl, text, d in problems:
+        if d.get("fix"):
+            fixes.setdefault(d["fix"], []).append(d)
+    for d in fixes.get("space", []):
+        if d.get("mp") == "/boot":
+            if free_boot_space():
+                fixed.append("removed old startup images from /boot")
+    for d in fixes.get("pin", [])[:1]:  # the kernel GRUB would boot is cut short: boot the whole previous one
+        if d.get("pin") and grubenv("set", f"th_pin={rec.PIN_PREFIX}{d['pin']}"):
+            st = read_json(BOOT_JSON)
+            st.update(pinned=d["pin"], pin_failed=d["kver"])
+            write_json(BOOT_JSON, st)
+            fixed.append(f"GRUB now starts Linux {d['pin']}: Linux {d['kver']}'s kernel file is cut short "
+                         f"(back to the newest once a newer kernel is installed)")
+            event("recovery_pin", kernel=d["pin"], why=f"Linux {d['kver']} cut short")
+    for kver in dict.fromkeys(d["kver"] for d in fixes.get("initrd", [])):
+        if any(d.get("mismatch") for _, _, d in problems):
+            break  # dracut would bake the wrongly mounted disk into the new image (rebuild_initrd refuses too)
+        code, err = rebuild_initrd(kver)
+        if code == 0:
+            fixed.append(f"rebuilt the startup image for Linux {kver}")
+            event("recovery_repair", what="initrd", kernel=kver)
+        else:
+            warn(f"dracut for {kver} failed: {err.strip()[-400:]}")
+    mps = [d["mp"] for d in fixes.get("nofail", []) if d.get("mp")]
+    if mps:
+        old = read("/etc/fstab")
+        new = rec.fstab_make_optional(old, set(mps))
+        if new != old:
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            shutil.copy2("/etc/fstab", f"/etc/fstab.treehouse-{stamp}")
+            write("/etc/fstab", new, 0o644)
+            run(["systemctl", "daemon-reload"], 60)
+            fixed.append(f"made {', '.join(mps)} optional in /etc/fstab (its disk is missing; old file kept as "
+                         f"/etc/fstab.treehouse-{stamp})")
+            event("recovery_repair", what="fstab", mounts=mps)
+    if fixes.get("grub") or fixed:
+        if update_grub():
+            fixed.append("rebuilt GRUB's menu")
+    return fixed
+
+
+_lock_depth = 0
+
+
+@contextlib.contextmanager
+def boot_lock(wait_s=1800):
+    """One writer of startup images and GRUB's menu at a time across every treehouse caller (heal, the change watcher,
+    the restart gate, the shutdown check, the kernel hook). Re-entrant within this process. Yields False (the caller
+    skips its write) when another one holds it for longer than wait_s."""
+    global _lock_depth
+    if _lock_depth:
+        _lock_depth += 1
+        try:
+            yield True
+        finally:
+            _lock_depth -= 1
+        return
+    os.makedirs(os.path.dirname(BOOT_LOCK), exist_ok=True)
+    fd = os.open(BOOT_LOCK, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        end = time.time() + wait_s
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.time() > end:
+                    yield False
+                    return
+                time.sleep(2)
+        _lock_depth = 1
+        try:
+            yield True
+        finally:
+            _lock_depth = 0
+    finally:
+        os.close(fd)
+
+
+def live_mismatch():
+    """Disks dracut would bake into a host-only image that aren't the ones fstab names (see rec.mount_mismatches)."""
+    return rec.mount_mismatches(rec.parse_fstab(read("/etc/fstab")), mounted_sources(), real_dev)
+
+
+def rebuild_initrd(kver):
+    """dracut into a new file, then renamed over the old one: a power cut halfway leaves the old image, not half
+    of a new one. Never while a mounted disk isn't fstab's (the new image would wait for the wrong one)."""
+    mm = live_mismatch()
+    if mm:
+        return 1, f"not rebuilt: {mm[0][0]} is mounted from {mm[0][2]}, but fstab says {mm[0][1]}"
+    dst = initrd_for(kver) or f"/boot/initrd.img-{kver}"
+    tmp = f"{dst}.treehouse-new.{os.getpid()}"
+    with boot_lock() as got:
+        if not got:
+            return 1, "another rebuild is still running"
+        code, _, err = run(["dracut", "--force", "--kver", kver, tmp], 900)
+        if code == 0 and os.path.exists(tmp) and os.path.getsize(tmp) > 1 << 20:
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, dst)
+            return 0, ""
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        return code or 1, err
+
+
+def update_grub():
+    with boot_lock() as got:
+        if not got:
+            warn("GRUB's menu wasn't rebuilt: another rebuild is still running")
+            return False
+        for cmd in (["update-grub"], ["grub-mkconfig", "-o", GRUB_CFG], ["grub2-mkconfig", "-o", "/boot/grub2/grub.cfg"]):
+            if shutil.which(cmd[0]):
+                code, _, err = run(cmd, 300)
+                if code != 0:
+                    warn(f"{cmd[0]} failed: {err.strip()[-400:]}")
+                    return False
+                event("recovery_repair", what="grub")
+                return True
+    return False
+
+
+def clean_stale_temp(now=None):
+    """Half-written images a killed rebuild left (unique names, so nothing else ever finishes them)."""
+    now = now or time.time()
+    for f in glob.glob("/boot/*.treehouse-new.*") + glob.glob(os.path.join(GENERIC_DIR, "*.new.*")):
+        try:
+            if now - os.path.getmtime(f) > 2 * 3600:
+                os.remove(f)
+        except OSError:
+            pass
+
+
+def free_boot_space():
+    """/boot is nearly full: drop treehouse's own generic images for kernels other than the newest (they are
+    rebuilt when there's room). Never touches the distribution's files."""
+    kv = kernels()
+    gone = False
+    for f in glob.glob(os.path.join(GENERIC_DIR, "initrd-generic-*.img")):
+        k = os.path.basename(f)[len("initrd-generic-"):-len(".img")]
+        if not kv or k != kv[0]:
+            try:
+                os.remove(f)
+                gone = True
+            except OSError:
+                pass
+    return gone
+
+
+def print_check(res, quiet=False):
+    if quiet and res["ok"] and not res["fixed"]:
+        return
+    for f in res.get("fixed") or []:
+        log(f"fixed: {f}")
+    for p in res["problems"]:
+        log(f"{'PROBLEM' if p['level'] == 'fatal' else 'note'}: {p['text']}")
+    if res["ok"]:
+        log("the boot chain looks right: this machine will come back after a restart")
+    else:
+        log("a restart now would probably not come back (see above)")
+
+
+def cmd_check(cfg, a):
+    if a.repair and not on(cfg, "RECOVERY"):
+        # every automatic caller (shutdown, the change watcher, net-guard) asks for repairs: with remote recovery
+        # off nothing is checked, changed or refused
+        if not a.quiet:
+            log("remote recovery is off: nothing checked or repaired")
+        sys.exit(0)
+    ok, res = check(cfg, repair=a.repair, why=a.why or "")
+    if a.json:
+        print(json.dumps(res, indent=1))
+    else:
+        print_check(res, a.quiet)
+    if not ok and a.alert:
+        alert(cfg, "boot-check", f"{me(cfg)} would not come back from a restart",
+              "The check of its startup chain found:\n" + "\n".join("- " + p["text"] for p in res["problems"]
+                                                                   if p["level"] == "fatal") +
+              ("\n\nRepaired already: " + "; ".join(res["fixed"]) if res["fixed"] else "") +
+              "\n\nScheduled restarts wait until this is fixed.", level="critical")
+    sys.exit(0 if ok else rec.REFUSE)
+
+
+# ================================================================ the other machines
+
+def ask(cfg, peer, op, args=None, timeout=20):
+    """A signed request to root on another machine (the same channel as `box power`: ssh-sig over Tailscale)."""
+    try:
+        import sbfed
+        import sbpower
+    except ImportError:
+        return {"ok": False, "error": "treehouse isn't complete here"}
+    bx = boxes(cfg)
+    name = me(cfg)
+    if peer not in bx or peer == name or not os.path.exists(FED_KEY):
+        return {"ok": False, "error": "not one of the other linked machines"}
+    doc = sbpower.make_request(op, name, peer, args or {}, "treehouse")
+    try:
+        w = sbfed.wire(doc, FED_KEY, sbpower.NAMESPACE)
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "error": f"couldn't sign: {e}"}
+    return sbpower.post(bx[peer], cfg.get("WEB_PORT", "8090"), w, timeout=timeout)
+
+
+def tailscale_peers(bx):
+    """{name: {"online": bool, "addrs": [endpoint IPs]}} for BOXES, from `tailscale status --json`."""
+    code, out, _ = run(["tailscale", "status", "--json"], 20)
+    st = rec.parse_json(out, {}) if code == 0 else {}
+    by_ip = {}
+    for p in (st.get("Peer") or {}).values():
+        for ip in p.get("TailscaleIPs") or []:
+            by_ip[ip] = p
+    res = {}
+    for name, ip in bx.items():
+        p = by_ip.get(ip)
+        if p is None:
+            continue
+        addrs = [a.rsplit(":", 1)[0].strip("[]") for a in (p.get("Addrs") or []) + [p.get("CurAddr") or ""] if a]
+        res[name] = {"online": bool(p.get("Online")), "addrs": rec.clean_addrs(addrs)}
+    self_st = st.get("Self") or {}
+    res["_self"] = {"online": bool(self_st.get("Online", st.get("BackendState") == "Running")),
+                    "state": st.get("BackendState") or ("" if code == 0 else "not running")}
+    return res
+
+
+def holds_now():
+    try:
+        import sbpower
+        p = sbpower.read_power(POWER_FILE)
+        return {n for n in (p.get("holds") or {})
+                if sbpower.hold_active(p.get("holds") or {}, p.get("machines") or {}, n)}
+    except Exception:  # noqa: BLE001
+        return set()
+
+
+def peer_states(cfg, now=None):
+    now = now or time.time()
+    bx = boxes(cfg)
+    ts = tailscale_peers(bx)
+    ann = read_json(PEERS_JSON)
+    held = quiet_peers(cfg, now)  # turned off on purpose, or under planned maintenance: never waited for
+    out = {}
+    for name in bx:
+        if name == me(cfg):
+            continue
+        a = ann.get(name) or {}
+        online = (ts.get(name) or {}).get("online", False)
+        back_by = int(a.get("back_by") or 0)
+        # announced and not reported back since; rec.restart_verdict decides (waiting until it's back or overdue)
+        restarting = back_by and not a.get("back_ts") and int(a.get("ts") or 0) <= now
+        out[name] = {"online": online, "off_on_purpose": name in held, "back_by": back_by if restarting else 0}
+    return out
+
+
+def notify_peers(cfg, op, args, only_online=True):
+    bx = boxes(cfg)
+    ts = tailscale_peers(bx) if only_online else {}
+    got = {}
+    for peer in bx:
+        if peer == me(cfg) or only_online and not (ts.get(peer) or {}).get("online"):
+            continue
+        got[peer] = ask(cfg, peer, op, args, timeout=15)
+    return got
+
+
+# ================================================================ alerts
+
+def safe_id(s):
+    return re.sub(r"[^A-Za-z0-9_.-]+", "_", s)[:120]
+
+
+def alerts_dir(cfg):
+    """root:<owner's group> 0750: the owner's `box _machine-trouble` reads it, nobody else."""
+    os.makedirs(ALERTS, mode=0o750, exist_ok=True)
+    pw = owner_pw(cfg)
+    try:
+        os.chown(ALERTS, 0, pw.pw_gid if pw else 0)
+        os.chmod(ALERTS, 0o750)
+    except OSError:
+        pass
+
+
+def relay_allowed(frm, now=None):
+    """At most RELAY_PER_HOUR alerts an hour from one machine (a broken or hostile peer can't flood the owner)."""
+    now = now or time.time()
+    n = 0
+    for f in glob.glob(os.path.join(ALERTS, safe_id(f"relay_{frm}_") + "*.json")):
+        try:
+            n += now - os.path.getmtime(f) < 3600
+        except OSError:
+            pass
+    return n < RELAY_PER_HOUR
+
+
+def owner_pw(cfg):
+    try:
+        return sb.owner_account(cfg) if sb is not None else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def alert(cfg, kind, title, text, level="high", about=None, aid=None, relay=True, frm=None, ts=None, inbox_only=False):
+    """Tell the owner, on every channel this machine has, once per alert id: email, the owner's inbox (Telegram
+    pushes it when linked), the "Machine trouble" T3 thread (the owner's tick on a machine whose T3 has the
+    treehouse source), and the other machines (relay) for the channels they have. Returns where it went."""
+    name = me(cfg)
+    about = about or name
+    aid = aid or f"{kind}:{about}:{int(time.time() // 3600)}"
+    path = os.path.join(ALERTS, safe_id(aid) + ".json")
+    if os.path.exists(path):
+        return []
+    if frm and frm != name:  # from another machine: its words are data, never links to click
+        title, text = rec.defang(title), rec.defang(text)
+    recd = {"id": aid, "ts": int(ts or time.time()), "kind": kind, "title": title[:200], "text": text[:6000],
+            "level": level if level in ("critical", "high", "normal", "low") else "high",
+            "from": frm or name, "about": about, "relayed": not relay}
+    alerts_dir(cfg)
+    write_json(path, recd, mode=0o640)
+    event("recovery_alert", what=kind, about=about, title=title[:120], level=recd["level"])
+    if inbox_only:
+        return deliver_once(cfg, recd, title, text, about, forward=relay)
+    where = []
+    try:
+        import sbmail
+        if sbmail.configured(cfg):
+            sbmail.send(cfg, title, text + f"\n\n(from treehouse on {name})")
+            where.append("email")
+    except Exception as e:  # noqa: BLE001
+        warn(f"alert email failed: {e!r}")
+    pw = owner_pw(cfg)
+    telegram = os.path.exists(cfg.get("TELEGRAM_TOKEN_FILE") or "/etc/sharedbox/telegram-token")
+    if pw is not None and (relay or telegram or not where):
+        try:
+            import sbmsg
+            sbmsg.deliver_system(pw.pw_name, title[:sbmsg.TITLE_MAX] if hasattr(sbmsg, "TITLE_MAX") else title[:60],
+                                 {"context": text[:1500], "via": "sharedbox-recovery", "machine": about},
+                                 recd["level"])
+            where.append("inbox")
+        except Exception as e:  # noqa: BLE001
+            warn(f"alert inbox failed: {e!r}")
+    if pw is not None:
+        where += t3_alert(pw)
+    if relay:
+        for peer, r in notify_peers(cfg, "alert", recd).items():
+            if r.get("ok"):
+                where.append(f"relay:{peer}")
+    log(f"alert: {title} -> {', '.join(where) or 'log only'}")
+    return where
+
+
+def main_machine(cfg):
+    """The main machine's name (where the owner's inbox, Telegram and T3 are), or ""."""
+    try:
+        import sbfed
+        if sbfed.role(cfg) == "primary":
+            return me(cfg)
+    except ImportError:
+        return ""
+    docs = read_json(FED_STATE).get("docs") or {}
+    return next((p for p in boxes(cfg) if isinstance(docs.get(p), dict) and docs[p].get("role") == "primary"), "")
+
+
+def deliver_once(cfg, recd, title, text, about, forward=True):
+    """A machine-down note, delivered once where the owner looks: the main machine's inbox (Telegram, T3) when that
+    isn't the machine that's down and it takes the note; otherwise this machine's inbox, plus email when this machine
+    isn't the main one (its inbox may be one nobody opens). Never relayed to every machine."""
+    name = me(cfg)
+    main = main_machine(cfg)
+    if forward and main and main not in (name, about):
+        r = ask(cfg, main, "alert", dict(recd, inbox_only=True), timeout=20)
+        if r.get("ok"):
+            log(f"alert: {title} -> {main}")
+            return [f"relay:{main}"]
+    where = []
+    pw = owner_pw(cfg)
+    if pw is not None:
+        try:
+            import sbmsg
+            sbmsg.deliver_system(pw.pw_name, title[:sbmsg.TITLE_MAX] if hasattr(sbmsg, "TITLE_MAX") else title[:60],
+                                 {"context": text[:1500], "via": "sharedbox-recovery", "machine": about},
+                                 recd["level"])
+            where.append("inbox")
+        except Exception as e:  # noqa: BLE001
+            warn(f"alert inbox failed: {e!r}")
+        where += t3_alert(pw)
+    if main != name:
+        try:
+            import sbmail
+            if sbmail.configured(cfg):
+                sbmail.send(cfg, title, text + f"\n\n(from treehouse on {name})")
+                where.append("email")
+        except Exception as e:  # noqa: BLE001
+            warn(f"alert email failed: {e!r}")
+    log(f"alert: {title} -> {', '.join(where) or 'log only'}")
+    return where
+
+
+def t3_alert(pw):
+    """Run the owner's `box _machine-trouble` now (it sends new alerts to the T3 thread when this machine's T3 has
+    the treehouse source as a project). Best effort; the owner's 10-minute tick catches up otherwise."""
+    if not os.path.isdir(f"/run/user/{pw.pw_uid}"):
+        return []
+    env = {"HOME": pw.pw_dir, "USER": pw.pw_name, "LOGNAME": pw.pw_name, "PATH": "/usr/local/bin:/usr/bin:/bin",
+           "XDG_RUNTIME_DIR": f"/run/user/{pw.pw_uid}"}
+    code, out, _ = run(["setpriv", f"--reuid={pw.pw_uid}", f"--regid={pw.pw_gid}", "--init-groups", "--reset-env",
+                        "--", sys.executable, "-I", os.path.join(LIB, "box"), "_machine-trouble"], 180, env=env)
+    got = rec.parse_json((out or "").strip().splitlines()[-1] if (out or "").strip() else "", {}) or {}
+    return ["t3"] if code == 0 and got.get("sent") else []
+
+
+def cmd_alert(cfg, a):
+    if a.test:
+        where = alert(cfg, "test", f"Test alert from {me(cfg)}",
+                      "This is a test of the alerts machines send when one of them is in trouble. Nothing is wrong.",
+                      level="normal", aid=f"test:{me(cfg)}:{int(time.time())}")
+        print(json.dumps({"ok": True, "where": where}))
+
+
+# ================================================================ restarts, one machine at a time
+
+def reboot_base(cfg, now):
+    """Today's REBOOT_TIME (or yesterday's when that's still ahead by more than 12 h): the moment the stagger
+    slots count from."""
+    hh, _, mm = str(cfg.get("REBOOT_TIME") or "04:00").partition(":")
+    try:
+        lt = time.localtime(now)
+        base = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, int(hh), int(mm or 0), 0, 0, 0, -1))
+    except (ValueError, OverflowError):
+        return now
+    return base - 86400 if base - now > 12 * 3600 else base
+
+
+def refuse(cfg, why_event, reason, alert_args=None):
+    """The gate decided "not now": tell the log and the owner as best it can, then exit REFUSE whatever happens."""
+    try:
+        event("restart_refused" if why_event == "restart" else "update_held", reason=str(reason)[:200])
+    except BaseException:  # noqa: BLE001
+        pass
+    if alert_args:
+        try:
+            alert(cfg, *alert_args[0], **alert_args[1])
+        except BaseException as e:  # noqa: BLE001
+            warn(f"couldn't alert the owner: {e!r}")
+    log(f"not now: {reason}")
+    raise SystemExit(rec.REFUSE)
+
+
+ANNOUNCE_SETTLE_S = 20  # after announcing: long enough for a crossing announcement to arrive (requests time out at 15)
+
+
+def announce(cfg, name, why, delay_min):
+    """Tell the others "restarting, back by HH:MM" (only right before the restart command). -> when."""
+    ts = int(time.time())
+    back_by = int(ts + (delay_min or 0) * 60 + num(cfg, "RESTART_BACK_MIN") * 60)
+    st = read_json(PEERS_JSON)
+    st["_self"] = {"ts": ts, "back_by": back_by, "why": why}
+    write_json(PEERS_JSON, st)
+    got = notify_peers(cfg, "restart", {"phase": "going", "back_by": back_by, "why": why})
+    log(f"told {', '.join(p for p, r in got.items() if r.get('ok')) or 'nobody'}: back by {rec.hm(back_by)}")
+    return ts
+
+
+def withdraw(cfg, why):
+    """The announced restart isn't happening: the others stop waiting for it."""
+    st = read_json(PEERS_JSON)
+    if st.pop("_self", None) is not None:
+        write_json(PEERS_JSON, st)
+        notify_peers(cfg, "restart", {"phase": "back", "stage": rec.stage_of(read("/proc/cmdline"))})
+        event("restart_withdrawn", why=why)
+
+
+def restart_gate(cfg, a):
+    """Called by the janitor right before a scheduled restart. Exit 0: go ahead. Phases (--phase):
+      wait      this machine's turn (stagger slot, an update in progress, the others' restarts), then the startup
+                chain checked and repaired; nothing announced
+      announce  the others checked once more (no waiting: a "wait" now is "not tonight"), then "back by" sent
+      withdraw  the restart didn't happen after all: the others stop waiting for it
+      all       wait + announce (the default)"""
+    if not on(cfg, "RECOVERY"):
+        sys.exit(0)
+    why = a.why or "schedule"
+    bx = boxes(cfg)
+    name = me(cfg)
+    now = time.time()
+    phase = getattr(a, "phase", "all") or "all"
+    if phase == "withdraw":
+        withdraw(cfg, why)
+        sys.exit(0)
+    if phase == "announce":
+        if len(bx) > 1:
+            verdict, reason = rec.restart_verdict(name, peer_states(cfg), time.time(),
+                                                  num(cfg, "RESTART_OVERDUE_MIN") * 60)
+            if verdict == "stop":  # no alert of its own: the outage gets one alert, from the watch
+                refuse(cfg, "restart", reason)
+            if verdict == "wait":  # another one started while this one waited for its agents: not tonight
+                refuse(cfg, "restart", f"not tonight: {reason}")
+            my_ts = announce(cfg, name, why, a.delay_min)
+            # two announcements may have crossed: the later machine in BOXES order gives way (tries next time)
+            time.sleep(ANNOUNCE_SETTLE_S)
+            clash = rec.announce_clash(name, list(bx), read_json(PEERS_JSON), my_ts, quiet_peers(cfg))
+            if clash:
+                withdraw(cfg, why)
+                refuse(cfg, "restart", f"not tonight: {clash} started its restart at the same time")
+        event("restart_go", why=why)
+        sys.exit(0)
+    if why in ("schedule", "updates") and len(bx) > 1 and not a.no_wait:
+        slot = rec.stagger_slot(bx, name)
+        target = reboot_base(cfg, now) + slot * num(cfg, "RESTART_STAGGER_MIN") * 60
+        if slot and now < target and target - now < STAGGER_WAIT_MAX_S:
+            log(f"waiting for this machine's turn to restart ({time.strftime('%H:%M', time.localtime(target))})")
+            time.sleep(target - now)
+    deadline = time.time() + num(cfg, "RESTART_WAIT_MAX_MIN") * 60
+    told = False
+    while not a.no_wait and run(["systemctl", "is-active", "-q", "sharedbox-autoupdate.service"], 20)[0] == 0 \
+            and time.time() < deadline:  # never restart in the middle of a treehouse update
+        time.sleep(30)
+    while len(bx) > 1 and not a.no_wait:
+        verdict, reason = rec.restart_verdict(name, peer_states(cfg), time.time(),
+                                              num(cfg, "RESTART_OVERDUE_MIN") * 60)
+        if verdict == "go":
+            break
+        if verdict == "stop":  # no alert of its own: the outage gets one alert, from the watch
+            refuse(cfg, "restart", reason)
+        if time.time() > deadline:
+            refuse(cfg, "restart", f"still waiting: {reason}", ((cfg, "restart-late",
+                   f"{name} skipped its restart: {reason} for too long",
+                   f"{name} waited {num(cfg, 'RESTART_WAIT_MAX_MIN')} minutes for its turn ({reason}) and gave up "
+                   f"for tonight. It tries again at its next scheduled restart."),
+                   {"level": "normal", "aid": f"restart-late:{name}:{int(now // 86400)}"}))
+        if not told:
+            log(f"waiting: {reason}")
+            told = True
+        time.sleep(60)
+    ok, res = check(cfg, repair=True, why=f"restart:{why}")
+    print_check(res, quiet=True)
+    if not ok:
+        refuse(cfg, "restart", "boot chain", ((cfg, "boot-check",
+               f"{name} would not come back from a restart, so it didn't restart",
+               "Its startup chain has a problem that couldn't be repaired by itself:\n" +
+               "\n".join("- " + p["text"] for p in res["problems"] if p["level"] == "fatal") +
+               ("\n\nAlready repaired: " + "; ".join(res["fixed"]) if res["fixed"] else "") +
+               f"\n\nAsk your agent to fix it (sudo sharedbox-recovery check --repair on {name})."),
+               {"level": "critical", "aid": f"boot-check:{name}:{int(now // 86400)}"}))
+    if phase == "wait":
+        sys.exit(0)
+    if len(bx) > 1:
+        announce(cfg, name, why, a.delay_min)
+    event("restart_go", why=why)
+    sys.exit(0)
+
+
+def note_peer_restart(frm, args, now=None):
+    now = int(now or time.time())
+    st = read_json(PEERS_JSON)
+    cur = st.get(frm) or {}
+    phase = str(args.get("phase") or "")
+    if phase == "going":
+        try:
+            back_by = int(args.get("back_by") or 0)
+        except (TypeError, ValueError):
+            back_by = 0
+        back_by = max(now + 60, min(back_by, now + 3600))  # a restart is minutes; a peer can't hold others longer
+        cur = {"ts": now, "back_by": back_by, "why": str(args.get("why") or "")[:40]}
+    elif phase == "back":
+        cur.update(back_ts=now, stage=int(args.get("stage") or 1) if str(args.get("stage") or "1").isdigit() else 1)
+    st[frm] = cur
+    write_json(PEERS_JSON, st)
+    return {"ok": True}
+
+
+# ================================================================ treehouse updates, one machine at a time
+
+UPDATE_GATE_JSON = os.path.join(STATE, "update-gate.json")  # this machine waiting for its turn (others see it)
+UPDATE_HELD_JSON = os.path.join(STATE, "update-held.json")  # an update this machine didn't take: it broke one before
+STAGGER_WAIT_MAX_S = 90 * 60  # a slot further away than this isn't waited for (bounds the gate's run time)
+
+
+def follow_mode(cfg):
+    return (cfg.get("UPDATE_FOLLOW") or "releases").strip().lower()
+
+
+def update_gate(cfg, a):
+    """The nightly treehouse update (sharedbox-update --auto), before installing `target`: the first machine in
+    BOXES goes first; each other one waits while the machine before it (the nearest one that takes the same updates)
+    is installing this version or settling on it (rec.update_verdict). One that had to undo it stops the rest. A
+    machine that is off, unreachable, in hackathon mode, not updating tonight or failed for its own reasons never
+    holds the others, and the wait is bounded (RESTART_WAIT_MAX_MIN; then it goes ahead). Exit 0 go, 75 not tonight."""
+    bx = boxes(cfg)
+    name = me(cfg)
+    if len(bx) < 2 or name not in bx or not on(cfg, "RECOVERY"):
+        sys.exit(0)
+    order = list(bx)
+    before = order[:order.index(name)]
+    since = time.time()
+    deadline = since + num(cfg, "RESTART_WAIT_MAX_MIN") * 60
+    target = (a.target or "")[:12]
+    held = quiet_peers(cfg)  # turned off on purpose, or under planned maintenance: never waited for
+    told = False
+    try:
+        while True:
+            ts = tailscale_peers(bx)
+            prev = [p for p in before if p not in held and (ts.get(p) or {}).get("online")]
+            p, r = None, {}
+            for cand in reversed(prev):
+                got = ask(cfg, cand, "recovery-status", timeout=20)
+                if got.get("ok") and got.get("auto", True) and got.get("follow", "") == follow_mode(cfg):
+                    p, r = cand, got
+                    break
+            if p is None:
+                sys.exit(0)  # first in line, or nobody before it takes this update tonight: go
+            verdict, reason = rec.update_verdict(r, target, time.time(), since)
+            if verdict == "go":
+                sys.exit(0)
+            if verdict == "stop":
+                # the machines after this one ask only this one: it passes the "stop" on
+                write_json(UPDATE_HELD_JSON, {"target": target, "by": p, "ts": int(time.time())})
+                refuse(cfg, "update", f"{p}: {reason}", ((cfg, "update-held",
+                       f"{name} didn't install the treehouse update: it failed on a machine before it",
+                       f"{p}: {reason} (treehouse {target}), so {name} (and the machines after it) stay on the current "
+                       f"version until a working one comes out or that machine installs it. The update's own log is "
+                       f"/var/lib/sharedbox/update.log on the machine where it failed."),
+                       {"level": "high", "aid": f"update-held:{target}:{name}"}))
+            if time.time() > deadline:
+                event("update_gate_timeout", peer=p, reason=reason)
+                log(f"waited {num(cfg, 'RESTART_WAIT_MAX_MIN')} minutes for {p} ({reason}): going ahead")
+                sys.exit(0)
+            if not told:
+                log(f"waiting: {p}: {reason}")
+                told = True
+            write_json(UPDATE_GATE_JSON, {"target": target, "since": int(since), "ts": int(time.time())})
+            time.sleep(60)
+    finally:
+        try:
+            os.remove(UPDATE_GATE_JSON)
+        except OSError:
+            pass
+
+
+def fail_open(what, fn, cfg, a):
+    """A gate must never block a restart or an update by a bug of its own: exit REFUSE only when it decided to.
+    Any other failure lets things go ahead (exit 0), after an event and, if possible, an alert to the owner; for a
+    restart, unless the plain startup-chain check (no repairs) still finds a definite problem."""
+    try:
+        fn(cfg, a)
+    except SystemExit as e:
+        if e.code in (0, None, rec.REFUSE):
+            sys.exit(e.code or 0)
+        err = f"exit {e.code}"
+    except BaseException as e:  # noqa: BLE001 - KeyboardInterrupt included: the caller's timeout
+        import traceback
+        err = repr(e)
+        warn(f"{what} failed: {e!r}\n{traceback.format_exc()[-1500:]}")
+    if what == "restart":  # the coordination broke; the startup chain itself can still say "this won't come back"
+        try:
+            ok, res = check(cfg, repair=False, why="restart:after-gate-error")
+            if not ok:
+                warn("the gate failed, and the startup chain has a definite problem: not restarting")
+                raise SystemExit(rec.REFUSE)
+        except SystemExit:
+            raise
+        except BaseException as e:  # noqa: BLE001
+            warn(f"the plain check failed too ({e!r}); letting it go ahead")
+    try:
+        event("recovery_gate_error", gate=what, error=str(err)[:200])
+        alert(cfg, "gate-error", f"{me(cfg)}: the {what} check failed, so it went ahead unchecked",
+              f"treehouse's {what} check on {me(cfg)} hit an error of its own ({str(err)[:80]}), so it let the "
+              f"{'restart' if 'restart' in what else 'update'} go ahead without it. Ask your agent to look: "
+              f"sudo sharedbox-recovery status, and journalctl -t sharedbox-recovery.", level="high",
+              aid=f"gate-error:{what}:{me(cfg)}:{int(time.time() // 3600)}")
+    except BaseException:  # noqa: BLE001
+        pass
+    sys.exit(0)
+
+
+def cmd_restart_gate(cfg, a):
+    fail_open("restart", restart_gate, cfg, a)
+
+
+def cmd_update_gate(cfg, a):
+    try:
+        fail_open("update", update_gate, cfg, a)
+    except SystemExit as e:
+        if e.code in (0, None):  # going ahead, whatever the reason: this machine holds nobody back any more
+            try:
+                os.remove(UPDATE_HELD_JSON)
+            except OSError:
+                pass
+        raise
+
+
+# ================================================================ after a boot
+
+def grubenv(*args):
+    if not os.path.exists(GRUBENV):
+        return False
+    code, _, err = run(["grub-editenv", GRUBENV, *args], 20)
+    if code != 0:
+        warn(f"grub-editenv {' '.join(args)}: {err.strip()}")
+    return code == 0
+
+
+def cmd_boot_ok(cfg, a):
+    """Started after multi-user.target (or the rescue target): waits until nothing is left starting, then the boot
+    counts as good."""
+    if not on(cfg, "RECOVERY"):
+        write(BOOT_OK_FLAG, str(int(time.time())) + "\n")
+        return
+    deadline = time.time() + 40 * 60
+    while time.time() < deadline and not a.now:
+        code, out, _ = run(["systemctl", "is-system-running"], 20)
+        if out.strip() in ("running", "degraded"):
+            break
+        time.sleep(5)
+    write(BOOT_OK_FLAG, str(int(time.time())) + "\n")
+    cmdline = read("/proc/cmdline")
+    stage = rec.stage_of(cmdline)
+    kernel = os.uname().release
+    kv = kernels()
+    grubenv("unset", "th_try")
+    actions, st = rec.after_boot(stage, kernel, kv[0] if kv else "", read_json(BOOT_JSON))
+    write_json(BOOT_JSON, st)
+    event("boot_ok", stage=rec.STAGES.get(stage, stage), kernel=kernel)
+    for act, detail in actions:
+        if act == "unpin":
+            grubenv("unset", "th_pin")
+            event("recovery_unpin", detail=detail)
+        elif act == "pin":
+            grubenv("set", f"th_pin={rec.PIN_PREFIX}{detail}")
+            event("recovery_pin", kernel=detail)
+    if stage != 1:
+        ok, res = check(cfg, repair=True, why=f"after {rec.STAGES.get(stage)} boot")
+        pinned = next((d for x, d in actions if x == "pin"), "")
+        what = {2: "safe mode", 3: "the previous kernel in safe mode", 4: "rescue mode"}.get(stage, "a fallback entry")
+        text = (f"{me(cfg)} didn't start normally, so it started in {what} by itself (Linux {kernel}). It is "
+                f"reachable again.\n\n" +
+                ("Repaired: " + "; ".join(res["fixed"]) + "\n" if res["fixed"] else "") +
+                ("Still wrong:\n" + "\n".join("- " + p["text"] for p in res["problems"]) + "\n"
+                 if res["problems"] else "The startup chain checks out now; the next restart starts normally.\n") +
+                (f"The newest kernel failed twice, so Linux {pinned} is used until a newer kernel is installed.\n"
+                 if pinned else "") +
+                ("\nIn rescue mode only the network, SSH and Tailscale run: ask your agent to look "
+                 f"(sharedbox-recovery status on {me(cfg)}). After 6 hours with nobody logged in it tries a normal "
+                 f"start again by itself." if stage == 4 else ""))
+        alert(cfg, "fallback-boot", f"{me(cfg)} started in {what}", text, level="critical" if stage == 4 else "high",
+              aid=f"fallback-boot:{me(cfg)}:{read('/proc/sys/kernel/random/boot_id').strip()}")
+    # tell the others it's back (they also see it online on Tailscale; this clears the "back by" at once)
+    for _ in range(20):
+        got = notify_peers(cfg, "restart", {"phase": "back", "stage": stage})
+        if any(r.get("ok") for r in got.values()) or len(boxes(cfg)) < 2:
+            break
+        time.sleep(30)
+
+
+# ================================================================ setup (install.sh, and every boot via heal)
+
+def share(*p):
+    for base in (os.path.join(SHARE, "recovery"), os.path.join(os.path.dirname(LIB.rstrip("/")), "share", "recovery"),
+                 os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "share", "recovery")):
+        f = os.path.join(base, *p)
+        if os.path.exists(f):
+            return f
+    return os.path.join(SHARE, "recovery", *p)
+
+
+def install_file(src, dst, mode=0o644):
+    return write(dst, read(src), mode)
+
+
+def grub_default_cfg(counter=True):
+    words = rec.boot_args(counter).split()
+    lines = ["# treehouse remote recovery (docs/recovery.md): no boot waits forever at a shell or for a device;",
+             "# a panic before sysctl is read restarts too. GRUB then moves to the next fallback entry.",
+             "# Managed by sharedbox-recovery setup."]
+    for w in words:
+        lines.append(f'case " $GRUB_CMDLINE_LINUX " in *" {w} "*) ;; *) GRUB_CMDLINE_LINUX="$GRUB_CMDLINE_LINUX {w}" ;; esac')
+    lines.append("GRUB_RECORDFAIL_TIMEOUT=${GRUB_RECORDFAIL_TIMEOUT:-5}")
+    return "\n".join(lines) + "\n"
+
+
+def grub_counter_script(stages=5):
+    snippet = rec.grub_counter_snippet(stages)
+    # boot.conf is read in a subshell: a broken file can't stop update-grub (a sourcing error ends a POSIX shell)
+    return ("#! /bin/sh\n# treehouse remote recovery: count boot attempts in grubenv and move to the next fallback entry\n"
+            "# (docs/recovery.md). Managed by sharedbox-recovery setup. Never fails update-grub.\n"
+            "TH_FALLBACK=on\nTH_COUNTER=on\n"
+            f"if [ -r {BOOT_CONF} ]; then\n"
+            f"  th_vals=$( . {BOOT_CONF} > /dev/null 2>&1 && echo \"${{TH_FALLBACK:-on}} ${{TH_COUNTER:-on}}\" )"
+            " 2> /dev/null || th_vals=\"\"\n"
+            '  case "$th_vals" in "on on") ;; "on off") TH_COUNTER=off ;; *) TH_FALLBACK=off ;; esac\n'
+            "fi\n"
+            '[ "$TH_FALLBACK" = on ] || exit 0\n'
+            'if [ "$TH_COUNTER" != on ]; then\n'
+            "cat << 'TREEHOUSE_EOF' || true\n" + rec.grub_fallback_line(counter=False, rescue=stages >= 5)
+            + "TREEHOUSE_EOF\nexit 0\nfi\n"
+            "cat << 'TREEHOUSE_EOF' || true\n" + snippet + "TREEHOUSE_EOF\nexit 0\n")
+
+
+def kernel_hook(kind):
+    return (f"#! /bin/sh\n# treehouse remote recovery: after a kernel is {kind}, keep the generic rescue image and the "
+            "startup-chain check current. Never fails the package operation.\n"
+            "version=\"$1\"\n[ -n \"$version\" ] || exit 0\n"
+            f"/usr/lib/sharedbox/sharedbox-recovery after-kernel --{kind} \"$version\" >&2 || true\nexit 0\n")
+
+
+RECOVERY_UNITS = ("sharedbox-recovery-deadline.service", "sharedbox-recovery-boot-ok.service",
+                  "sharedbox-recovery-shutdown.service", "sharedbox-recovery-heal.timer",
+                  "sharedbox-recovery-watch.timer", "sharedbox-recovery-check.path")
+
+
+def boot_parts_apply():
+    """The boot parts (GRUB fallback entries, the deadlines, the startup-image module) need GRUB with /etc/grub.d and
+    dracut. Elsewhere (a machine still on initramfs-tools, systemd-boot) they aren't set up, and nothing alerts."""
+    return os.path.isdir(GRUB_D) and os.path.isdir("/boot/grub") and bool(shutil.which("dracut"))
+
+
+def boot_parts_on(cfg):
+    return on(cfg, "RECOVERY") and on(cfg, "RECOVERY_BOOT") and boot_parts_apply()
+
+
+def setup(cfg, quiet=False):
+    """Idempotent. Returns a list of what changed. Rolls GRUB back if its menu stops parsing. RECOVERY=off switches
+    every part off (units, GRUB entries, startup-image module, recovery SSH); RECOVERY_BOOT=off the boot parts."""
+    changed = []
+    os.makedirs(ETC, mode=0o700, exist_ok=True)
+    os.chmod(ETC, 0o700)
+    os.makedirs(STATE, mode=0o755, exist_ok=True)
+    os.makedirs(ALERTS, mode=0o755, exist_ok=True)
+    enabled = on(cfg, "RECOVERY")
+    # RECOVERY_BOOT=off: the checks, gates, alerts and repairs only; GRUB, the startup images and the boot deadlines
+    # are left as the distribution has them
+    fallback = boot_parts_on(cfg)
+    code, out, _ = run(["grub-probe", "--target=abstraction", "/boot/grub"], 20) if fallback else (1, "", "")
+    fs = run(["grub-probe", "--target=fs", "/boot/grub"], 20)[1].strip() if code == 0 else ""
+    # GRUB can only write grubenv on a plain filesystem it knows (not LVM/RAID/crypto, not btrfs/zfs): elsewhere
+    # save_env fails at every boot, so attempts aren't counted (GRUB's own fallback and the deadlines still work)
+    counter = fallback and code == 0 and not out.strip() and fs in ("ext2", "fat", "xfs")
+    # stage 5 (startup-image rescue) only helps with recovery SSH in the image; without it, it's a dead boot
+    rescue = fallback and on(cfg, "RECOVERY_SSH")
+    conf = (f"# managed by sharedbox-recovery setup\nTH_FALLBACK={'on' if fallback else 'off'}\n"
+            f"TH_COUNTER={'on' if counter else 'off'}\nTH_RESCUE={'on' if rescue else 'off'}\n"
+            f'TH_BOOT_ARGS="{rec.boot_args(counter)}"\nTH_SAFE_ARGS="{rec.SAFE_ARGS}"\nTH_GENERIC_DIR={GENERIC_DIR}\n')
+    old_conf = read(BOOT_CONF, None)
+    conf_changed = write(BOOT_CONF, conf, 0o644)
+    if conf_changed:
+        changed.append("boot.conf")
+    # helper scripts (inert by themselves: the deadline acts only with treehouse.recovery=1 on the command line, the
+    # generator only in safe mode)
+    for name, dst, want in (("boot-deadline.sh", os.path.join(LIB, "recovery", "boot-deadline.sh"), True),
+                            ("login.sh", os.path.join(LIB, "recovery", "login.sh"), True),
+                            ("treehouse-safe-mode", GENERATOR, fallback)):
+        src = share("bin", name)
+        if want and os.path.exists(src) and install_file(src, dst, 0o755):
+            changed.append(dst)
+        elif not want and os.path.exists(dst):
+            os.remove(dst)
+            changed.append(f"removed {dst}")
+    # dracut: the deadline in every initramfs; the rescue module for the generic images. Off: the modules go (images
+    # built before keep a copy, inert without treehouse.recovery=1 on the command line)
+    for mod in ("90treehouse", "91treehouse-rescue"):
+        sd = share("dracut", mod)
+        dd = os.path.join(DRACUT_MODULES, mod)
+        if not fallback:
+            if os.path.isdir(dd):
+                shutil.rmtree(dd, ignore_errors=True)
+                changed.append(f"removed dracut {mod}")
+            continue
+        if not os.path.isdir(sd):
+            continue
+        for f in os.listdir(sd):
+            mode = 0o755 if f.endswith(".sh") else 0o644
+            if install_file(os.path.join(sd, f), os.path.join(dd, f), mode):
+                changed.append(f"dracut {mod}/{f}")
+    # the initramfs deadline in the host-only images only where GRUB counts attempts (see rec.boot_args)
+    want = ('# treehouse remote recovery: restart a startup that hangs in the initramfs (docs/recovery.md)\n'
+            'add_dracutmodules+=" treehouse "\n') if counter else ""
+    if want:
+        if write(DRACUT_CONF, want, 0o644):
+            changed.append(DRACUT_CONF)
+    elif os.path.exists(DRACUT_CONF):
+        os.remove(DRACUT_CONF)
+        changed.append(DRACUT_CONF)
+    if not fallback and os.path.isdir(GENERIC_DIR):
+        shutil.rmtree(GENERIC_DIR, ignore_errors=True)
+        changed.append(f"removed {GENERIC_DIR}")
+    # kernel install hooks
+    for kind, d in (("installed", "/etc/kernel/postinst.d"), ("removed", "/etc/kernel/postrm.d")):
+        hook = os.path.join(d, "zzz-treehouse-recovery")
+        if enabled and os.path.isdir(d) and write(hook, kernel_hook(kind), 0o755):
+            changed.append(hook)
+        elif not enabled and os.path.exists(hook):
+            os.remove(hook)
+            changed.append(f"removed {hook}")
+    # GRUB
+    if os.path.isdir(GRUB_D) and os.path.isdir("/boot/grub"):
+        setup_grub(fallback, rescue, old_conf, conf_changed, changed, counter)
+    # units: each one on only while what it does is on
+    wanted = set()
+    if enabled:
+        wanted |= {"sharedbox-recovery-shutdown.service", "sharedbox-recovery-heal.timer",
+                   "sharedbox-recovery-watch.timer", "sharedbox-recovery-check.path"}
+    if fallback:
+        wanted.add("sharedbox-recovery-boot-ok.service")
+    if counter:
+        # the real system's deadline only where GRUB counts attempts: without the count every restart would start
+        # the same entry again, and a slow startup would restart every 20 minutes for ever
+        wanted.add("sharedbox-recovery-deadline.service")
+    reloaded = False
+    for u in RECOVERY_UNITS:
+        if not (os.path.exists(os.path.join(SYSTEMD, u)) or os.path.exists(f"/usr/lib/systemd/system/{u}")):
+            continue
+        state = run(["systemctl", "is-enabled", u], 20)[1].strip()
+        if u in wanted and state != "enabled":
+            if not reloaded:
+                run(["systemctl", "daemon-reload"], 60)
+                reloaded = True
+            run(["systemctl", "enable", u], 30)
+            changed.append(f"enabled {u}")
+        elif u not in wanted and state == "enabled":
+            run(["systemctl", "disable", u], 30)
+            if not u.endswith(".service") or u == "sharedbox-recovery-deadline.service":
+                run(["systemctl", "stop", "--no-block", u], 30)
+            changed.append(f"disabled {u}")
+    if enabled:
+        # started now where it makes sense (the deadline and boot-ok are for the next boot: this one is running;
+        # only boot-ok may say a boot is good, or a hang later in this boot would never be restarted)
+        for u in ("sharedbox-recovery-shutdown.service", "sharedbox-recovery-heal.timer",
+                  "sharedbox-recovery-watch.timer", "sharedbox-recovery-check.path"):
+            run(["systemctl", "start", "--no-block", u], 30)
+    keys_setup(cfg, changed, enabled)
+    if not quiet:
+        for c in changed:
+            log(f"set up: {c}")
+    return changed
+
+
+def setup_grub(fallback, rescue, old_conf, conf_changed, changed, counter=True):
+    """treehouse's GRUB scripts in /etc/grub.d (or none), and GRUB's menu rebuilt when they change. A menu that
+    stops parsing is put back; the same wanted state isn't tried again (nor update-grub re-run every 5 minutes where
+    the entries can't be made, ZFS) until something changes."""
+    import hashlib
+    if fallback and not os.path.exists(GRUBENV) and shutil.which("grub-editenv"):
+        run(["grub-editenv", GRUBENV, "create"], 20)
+    want = {}
+    if fallback:
+        want = {GRUB_COUNTER: (grub_counter_script(5 if rescue else 4), 0o755),
+                GRUB_ENTRIES: (read(share("grub", "42_treehouse-recovery")), 0o755),
+                GRUB_DEFAULT_CFG: (grub_default_cfg(counter), 0o644)}
+    sig = hashlib.sha256(json.dumps([sorted((k, v[0]) for k, v in want.items()), read(BOOT_CONF), kernels()])
+                         .encode()).hexdigest()[:16]
+    st = read_json(SETUP_JSON)
+    if fallback and st.get("grub_failed") == sig:
+        return  # this exact menu failed before: left as it was put back
+    with boot_lock() as got:
+        if not got:
+            return
+        old = {p: read(p, None) for p in (GRUB_COUNTER, GRUB_ENTRIES, GRUB_DEFAULT_CFG)}
+        grub_changed = conf_changed and fallback  # boot.conf matters to the scripts only while they're there
+        for p in old:
+            if p in want:
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                grub_changed |= write(p, want[p][0], want[p][1])
+            elif os.path.exists(p):
+                os.remove(p)
+                grub_changed = True
+        missing = fallback and "treehouse-safe" not in read(GRUB_CFG)
+        if not (grub_changed or missing and st.get("grub_noentry") != sig):
+            return
+        ok = update_grub()
+        code, _, err = run(["grub-script-check", GRUB_CFG], 30)
+        if not ok or code not in (0, 127):
+            warn(f"GRUB's menu failed with treehouse's entries ({err.strip()[:200]}): putting it back")
+            for p, text in old.items():
+                if text is None:
+                    if os.path.exists(p):
+                        os.remove(p)
+                else:
+                    write(p, text, 0o755 if p.startswith(GRUB_D) else 0o644)
+            if old_conf is not None:
+                write(BOOT_CONF, old_conf, 0o644)
+            update_grub()
+            st["grub_failed"] = sig
+            event("recovery_setup_failed", what="grub", error=err.strip()[:200])
+        else:
+            changed.append("GRUB menu")
+            st.pop("grub_failed", None)
+            if fallback and "treehouse-safe" not in read(GRUB_CFG):
+                st["grub_noentry"] = sig  # e.g. ZFS: 42_treehouse-recovery makes no entries there
+                event("recovery_setup_noentry", what="grub")
+        write_json(SETUP_JSON, st)
+
+
+# ================================================================ recovery SSH: keys, config, firewall
+
+def keygen(path, comment):
+    if os.path.exists(path) and os.path.exists(path + ".pub"):
+        return False
+    for p in (path, path + ".pub"):
+        if os.path.exists(p):
+            os.remove(p)
+    run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", comment, "-f", path], 30)
+    os.chmod(path, 0o600)
+    return True
+
+
+def lan_ifaces():
+    """Physical (non-virtual) interfaces with their IPv4/IPv6 addresses and MAC: [(iface, mac, [addrs])]."""
+    code, out, _ = run(["ip", "-j", "addr", "show"], 20)
+    out = rec.parse_json(out, []) or []
+    res = []
+    for i in out:
+        name = i.get("ifname", "")
+        if name == "lo" or re.match(r"(tailscale|docker|br-|veth|virbr|vnet|tap|tun|wg|zt)", name):
+            continue
+        if not os.path.exists(f"/sys/class/net/{name}/device"):
+            continue
+        addrs = [a.get("local") for a in i.get("addr_info") or []
+                 if (a.get("family") == "inet" or a.get("scope") == "link")
+                 and not a.get("tentative") and not a.get("dadfailed")]
+        res.append((name, (i.get("address") or "").lower(), [a for a in addrs if a]))
+    return res
+
+
+def my_info(cfg):
+    ifs = lan_ifaces()
+    addrs, macs = [], []
+    for _, mac, a in ifs:
+        addrs += a
+        if mac:
+            macs.append(mac)
+    ts = sb.tailscale_ip4() if sb is not None else ""
+    return rec.clean_info({"key": read(KEY + ".pub"), "host_key": read(HOST_KEY + ".pub"),
+                           "port": num(cfg, "RECOVERY_SSH_PORT"), "addrs": addrs + ([ts] if ts else []),
+                           "macs": macs, "ssh": on(cfg, "RECOVERY_SSH")})
+
+
+def peer_infos(cfg):
+    """The other machines' recovery info, from their last signed rosters (fed state, root only)."""
+    st = read_json(FED_STATE)
+    bx = boxes(cfg)
+    out = {}
+    for peer, doc in (st.get("docs") or {}).items():
+        if peer not in bx or peer == me(cfg) or not isinstance(doc, dict):
+            continue
+        info = rec.clean_info(doc.get("recovery"))
+        if info:
+            info["addrs"] = rec.clean_addrs(info["addrs"] + [bx[peer]])
+            out[peer] = info
+    return out
+
+
+def local_nets():
+    code, out, _ = run(["ip", "-j", "-4", "addr", "show"], 20)
+    nets = []
+    for i in rec.parse_json(out, []) or []:
+        name = i.get("ifname", "")
+        if name == "lo" or re.match(r"(tailscale|docker|br-|veth|virbr)", name):
+            continue
+        for a in i.get("addr_info") or []:
+            if a.get("local") and a.get("prefixlen"):
+                import ipaddress
+                n = ipaddress.ip_network(f"{a['local']}/{a['prefixlen']}", strict=False)
+                if n.is_private and str(n) not in nets:
+                    nets.append(str(n))
+    return nets
+
+
+def keys_setup(cfg, changed, enabled=True):
+    """This machine's recovery client key and SSH host key; with RECOVERY_SSH on, the server's config, the peers'
+    keys and pinned host keys, the stage-5 image's copies, and the firewall rules."""
+    if keygen(KEY, f"treehouse-recovery@{me(cfg)}"):
+        changed.append("recovery key")
+    if keygen(HOST_KEY, f"treehouse-recovery-host@{me(cfg)}"):
+        changed.append("recovery host key")
+    info = my_info(cfg)
+    if info:
+        write_json(os.path.join(STATE, "info.json"), info)  # public: what fed-sync puts in the roster
+    peers = peer_infos(cfg)
+    if write(KNOWN_HOSTS, rec.known_hosts(peers), 0o600):
+        changed.append("recovery known hosts")
+    wrapper = os.path.join(LIB, "recovery", "login.sh")
+    if not (enabled and on(cfg, "RECOVERY_SSH")):
+        if os.path.exists(SSHD_CONF):
+            os.remove(SSHD_CONF)
+            run(["systemctl", "disable", "--now", "sharedbox-recovery-sshd.service"], 30)
+            firewall(cfg, [], remove_all=True)
+            changed.append("recovery SSH off")
+        return
+    port = num(cfg, "RECOVERY_SSH_PORT")
+    listen = listen_addrs()
+    if not listen:
+        warn("recovery SSH: no LAN, link-local or Tailscale address to listen on yet")
+    elif write(SSHD_CONF, rec.sshd_config(port, AUTH_KEYS, HOST_KEY, listen), 0o600):
+        changed.append("recovery sshd config")
+        run(["systemctl", "try-restart", "sharedbox-recovery-sshd.service"], 30)
+    keyed = {p: {"key": i["key"], "addrs": i["addrs"]} for p, i in peers.items()}
+    if write(AUTH_KEYS, rec.authorized_keys(keyed, wrapper), 0o600):
+        changed.append("recovery authorized keys")
+    # the stage-5 image: no firewall there and addresses may change while it runs, so the key's from= is this
+    # machine's LAN subnets and link-local (the key is what's checked; the subnets keep the internet out)
+    nets = local_nets() + ["fe80:*%*"]  # sshd sees link-local clients as fe80::x%iface
+    ikeys = ["# treehouse stage-5 rescue: the other machines' recovery keys"]
+    for p in sorted(peers):
+        frm = ",".join(nets + [a for a in peers[p]["addrs"] if a.startswith("100.")])
+        ikeys.append(f'from="{frm}",restrict,pty,command="/usr/lib/treehouse/treehouse-rescue-login.sh {p}" '
+                     f'{peers[p]["key"]} treehouse-recovery@{p}')
+    if write(os.path.join(ETC, "initrd_authorized_keys"), "\n".join(ikeys) + "\n", 0o600):
+        changed.append("rescue image keys")
+    icfg = rec.sshd_config(port, "/etc/ssh/treehouse/authorized_keys", "/etc/ssh/treehouse/ssh_host_ed25519_key",
+                           pam=False)
+    icfg = icfg.replace("Subsystem sftp internal-sftp\n", "")
+    if write(os.path.join(ETC, "initrd_sshd_config"), icfg, 0o600):
+        changed.append("rescue image sshd config")
+    # an address that came up after the server started (DHCP, Wi-Fi) is only listened on after a restart
+    code, out, _ = run(["ss", "-Hltn", f"sport = :{port}"], 20)
+    bound = {re.sub(r"^\[|\](?=:\d+$)", "", l.split()[3]).rsplit(":", 1)[0].replace("]", "")
+             for l in out.splitlines() if len(l.split()) > 3}
+    missing = [a for a in listen if a.split("%")[0] not in {b.split("%")[0] for b in bound}]
+    st = read_json(HEAL_JSON)
+    if missing and bound and time.time() - (st.get("sshd_rebind_ts") or 0) > 3600:  # sessions survive (KillMode)
+        st["sshd_rebind_ts"] = int(time.time())
+        write_json(HEAL_JSON, st)
+        run(["systemctl", "try-restart", "sharedbox-recovery-sshd.service"], 30)
+        changed.append(f"recovery SSH now also on {', '.join(missing)}")
+    code, out, _ = run(["systemctl", "is-enabled", "sharedbox-recovery-sshd.service"], 20)
+    if out.strip() != "enabled":
+        run(["systemctl", "enable", "sharedbox-recovery-sshd.service"], 30)
+    code, _, _ = run(["systemctl", "is-active", "-q", "sharedbox-recovery-sshd.service"], 20)
+    if code != 0:
+        run(["systemctl", "restart", "sharedbox-recovery-sshd.service"], 30)
+        changed.append("recovery SSH started")
+    firewall(cfg, [a for i in peers.values() for a in i["addrs"]])
+
+
+def listen_addrs():
+    """Where the recovery server listens: private LAN IPv4, link-local IPv6 (with its interface) and Tailscale.
+    Never a global address, so it's off the internet even with no firewall. sshd skips an address that has gone
+    (DHCP) and heal rewrites the list every 5 minutes."""
+    out = []
+    for name, _, addrs in lan_ifaces():
+        for a in rec.clean_addrs(addrs):
+            if a.startswith("fe80:"):
+                out.append(f"{a}%{name}")
+            elif ":" not in a:
+                out.append(a)
+    ts = sb.tailscale_ip4() if sb is not None else ""
+    if ts:
+        out.append(ts)
+    return out
+
+
+def ufw_active():
+    code, out, _ = run(["ufw", "status"], 30)
+    return code == 0 and "Status: active" in out
+
+
+def firewall(cfg, peer_addrs, remove_all=False):
+    """ufw: let the recovery port in from the other machines' addresses (and nothing else), at the top so a deny
+    rule above can't hide it; remove rules for addresses no machine has any more. No ufw (or inactive): nothing."""
+    if not shutil.which("ufw") or not ufw_active():
+        return []
+    port = num(cfg, "RECOVERY_SSH_PORT")
+    code, out, _ = run(["ufw", "status", "numbered"], 30)
+    have = []
+    for line in out.splitlines():
+        if "treehouse-recovery" not in line:
+            continue
+        m = re.match(r"\[\s*(\d+)\]\s+(\S+)(?:\s+\(v6\))?\s+ALLOW IN\s+(\S+)", line)
+        if m:
+            have.append((int(m.group(1)), m.group(2), m.group(3)))
+    want = set() if remove_all else {a for a, _ in rec.ufw_wanted(port, peer_addrs)}
+    done = []
+    for n, to, frm in have:  # by the rule itself, never by number (numbers shift if anything else edits ufw)
+        if (frm not in want or to != f"{port}/tcp") and rec.clean_addrs([frm]) == [frm] and re.fullmatch(r"\d+/tcp", to):
+            run(["ufw", "--force", "delete", "allow", "from", frm, "to", "any", "port", to.split("/")[0],
+                 "proto", "tcp"], 30)
+            done.append(f"-{frm}")
+    present = {frm for _, to, frm in have if to == f"{port}/tcp"}
+    for a in sorted(want - present):
+        # at the top of its family (ufw numbers v6 rules after the v4 ones), or appended when there are none yet
+        code, out, _ = run(["ufw", "status", "numbered"], 30)
+        nums = re.findall(r"^\[\s*(\d+)\](.*)$", out, re.M)
+        v6 = [int(n) for n, rest in nums if "(v6)" in rest]
+        v4 = [int(n) for n, rest in nums if "(v6)" not in rest]
+        pos = (str(min(v6)) if v6 else None) if ":" in a else ("1" if v4 else None)
+        cmd = ["ufw", "insert", pos] if pos else ["ufw"]
+        run(cmd + ["allow", "from", a, "to", "any", "port", str(port), "proto", "tcp", "comment",
+                   "treehouse-recovery"], 30)
+        done.append(f"+{a}")
+    if done:
+        event("recovery_firewall", changes=done[:20])
+    return done
+
+
+def ssh_argv(cfg, peer, addr, port=None, tty=False):
+    a = addr
+    if a.startswith("fe80:") and "%" not in a:
+        dev = link_dev()
+        if dev:
+            a = f"{a}%{dev}"
+    return ["ssh", "-F", "/dev/null", "-i", KEY, "-p", str(port or num(cfg, "RECOVERY_SSH_PORT")), "-o", "BatchMode=yes",
+            "-o", "IdentitiesOnly=yes", "-o", f"UserKnownHostsFile={KNOWN_HOSTS}", "-o", "GlobalKnownHostsFile=/dev/null",
+            "-o", "StrictHostKeyChecking=yes", "-o", f"HostKeyAlias=treehouse-{peer}", "-o", "ConnectTimeout=6",
+            "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=3", "-o", "LogLevel=ERROR",
+            "-o", "ControlMaster=no", "-o", "ControlPath=none", *(["-t"] if tty else ["-T"]), f"root@{a}"]
+
+
+def link_dev():
+    """The interface link-local addresses are reached on: the one with the default route, else the first LAN one."""
+    code, out, _ = run(["ip", "-j", "route", "show", "default"], 20)
+    for r in rec.parse_json(out, []) or []:
+        if r.get("dev") and not r["dev"].startswith("tailscale"):
+            return r["dev"]
+    ifs = lan_ifaces()
+    return ifs[0][0] if ifs else ""
+
+
+def tcp_open(addr, port, timeout=3):
+    try:
+        host = addr
+        if addr.startswith("fe80:") and "%" not in addr and link_dev():
+            host = f"{addr}%{link_dev()}"
+        fam = socket.AF_INET6 if ":" in addr else socket.AF_INET
+        info = socket.getaddrinfo(host, port, fam, socket.SOCK_STREAM)[0]
+        with socket.socket(fam, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            s.connect(info[4])
+            s.settimeout(timeout)
+            try:
+                return s.recv(64).decode(errors="replace").strip() or "open"
+            except OSError:
+                return "open"
+    except OSError:
+        return ""
+
+
+def neighbours():
+    code, out, _ = run(["ip", "-j", "neigh", "show"], 20)
+    res = {}
+    for n in rec.parse_json(out, []) or []:
+        mac = (n.get("lladdr") or "").lower()
+        if mac and n.get("dst"):
+            res.setdefault(mac, []).append(n["dst"])
+    return res
+
+
+def learned_ip(peer):
+    st = read_json(os.path.join(STATE_DIR, "net-guard.json"))
+    return ((st.get("peers") or {}).get(peer) or {}).get("ip") or ""
+
+
+def probe(cfg, peer, login=True):
+    """Every path to a machine and what answers there. -> {addrs: {addr: {recovery, ssh}}, login: addr|"" }"""
+    bx = boxes(cfg)
+    info = peer_infos(cfg).get(peer) or {}
+    port = info.get("port") or num(cfg, "RECOVERY_SSH_PORT")
+    cands = []
+    ifs = [i for i, _, _ in lan_ifaces()]
+    for a in rec.candidate_addrs(bx.get(peer, ""), info, learned_ip(peer), neighbours()):
+        # a link-local address means nothing without the interface it's on: try it on every LAN interface
+        cands += [f"{a}%{i}" for i in ifs] if a.startswith("fe80:") else [a]
+    res = {"peer": peer, "addrs": {}, "login": "", "stage5": False}
+    for a in cands:
+        r = tcp_open(a, port)
+        res["addrs"][a] = {"recovery": r, "ssh": bool(tcp_open(a, 22, 2))}
+        if r and login and not res["login"] and info:
+            code, out, err = run(ssh_argv(cfg, peer, a, port) + ["cat /etc/initrd-release >/dev/null 2>&1 && "
+                                                                  "echo stage5 || echo running"], 30)
+            if code == 0:
+                res["login"] = a
+                res["stage5"] = "stage5" in out
+            else:
+                res["addrs"][a]["error"] = ssh_error_kind(err)
+    return res
+
+
+def ssh_error_kind(err):
+    """What went wrong, in words of our own: the error text comes from whatever answered on the LAN."""
+    e = (err or "").lower()
+    for needle, words in (("host key verification failed", "its host key doesn't match (not the machine, or a "
+                                                              "man in the middle)"),
+                          ("permission denied", "the key was refused"), ("connection refused", "connection refused"),
+                          ("timed out", "timed out"), ("no route", "no route"), ("reset", "connection reset")):
+        if needle in e:
+            return words
+    return "the login failed"
+
+
+def cmd_probe(cfg, a):
+    r = probe(cfg, a.name)
+    if a.json:
+        print(json.dumps(r, indent=1))
+        return
+    for addr, x in r["addrs"].items():
+        log(f"{addr:40} recovery SSH: {'answers' if x['recovery'] else 'no'}   SSH: {'answers' if x['ssh'] else 'no'}"
+            + (f"   ({x['error']})" if x.get("error") else ""))
+    log(f"can log in: {r['login'] or 'no'}" + (" (startup-image rescue)" if r["stage5"] else ""))
+
+
+def cmd_ssh(cfg, a):
+    """root: a shell (or command) on another machine over recovery SSH, by the first path that lets us in."""
+    r = probe(cfg, a.name)
+    if not r["login"]:
+        die(f"can't reach {a.name} over recovery SSH on any path: " + json.dumps(r["addrs"]))
+    info = peer_infos(cfg).get(a.name) or {}
+    argv = ssh_argv(cfg, a.name, r["login"], info.get("port"), tty=sys.stdin.isatty() and not a.cmd)
+    if a.cmd:
+        argv.append(" ".join(shlex.quote(c) for c in a.cmd))
+    os.execvp("ssh", argv)
+
+
+def die(msg):
+    print(msg, file=sys.stderr)
+    sys.exit(1)
+
+
+# ================================================================ generic rescue images (safe modes, stage 5)
+
+def generic_inputs():
+    """Files whose change makes the generic images stale."""
+    out = [KEY, HOST_KEY, os.path.join(ETC, "initrd_authorized_keys"), os.path.join(ETC, "initrd_sshd_config"),
+           "/etc/sharedbox/wifi/wpa_supplicant.conf", "/etc/systemd/system.conf.d/60-sharedbox-watchdog.conf"]
+    for mod in ("90treehouse", "91treehouse-rescue"):
+        out += glob.glob(os.path.join(DRACUT_MODULES, mod, "*"))
+    return [p for p in out if os.path.exists(p)]
+
+
+def build_generic(cfg, kver, force=False):
+    """A generic (not host-only) initramfs for this kernel, with the deadline and (with RECOVERY_SSH on) the
+    stage-5 rescue module. -> "built" | "fresh" | "no room" | "failed: ..." """
+    dst = os.path.join(GENERIC_DIR, f"initrd-generic-{kver}.img")
+    if not os.path.exists(f"/lib/modules/{kver}"):
+        return "no modules"
+    newest_input = max([os.path.getmtime(p) for p in generic_inputs()] +
+                       [os.path.getmtime(f"/boot/vmlinuz-{kver}")] if os.path.exists(f"/boot/vmlinuz-{kver}") else [0])
+    if not force and os.path.exists(dst) and os.path.getmtime(dst) >= newest_input and os.path.getsize(dst) > 1 << 20:
+        return "fresh"
+    os.makedirs(GENERIC_DIR, mode=0o700, exist_ok=True)
+    os.chmod(GENERIC_DIR, 0o700)
+    st = os.statvfs(GENERIC_DIR)
+    # room for this image (a generic one is far bigger than the image it replaces) and, after it, still twice the
+    # largest startup image there: the next kernel's own image must never be the one that doesn't fit
+    largest = max([os.path.getsize(f) for f in glob.glob("/boot/initrd*") + glob.glob("/boot/initramfs*")
+                   if os.path.isfile(f)] or [0])
+    need = (os.path.getsize(dst) if os.path.exists(dst) else 0) + (180 << 20) + 2 * largest
+    if st.f_bavail * st.f_frsize < need:
+        return "no room"
+    mods = "treehouse" + (" treehouse-rescue" if on(cfg, "RECOVERY_SSH") and
+                          os.path.exists(os.path.join(ETC, "initrd_authorized_keys")) else "")
+    tmp = f"{dst}.new.{os.getpid()}"
+    with boot_lock() as got:
+        if not got:
+            return "failed: another rebuild is still running"
+        code, _, err = run(["dracut", "--quiet", "--force", "--no-hostonly", "--no-hostonly-cmdline", "--add", mods,
+                            "--kver", kver, tmp], 900)
+        if code != 0 or not os.path.exists(tmp) or os.path.getsize(tmp) < 1 << 20:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+            return f"failed: {err.strip()[-300:]}"
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, dst)
+    return "built"
+
+
+def generic_images(cfg, changed, force=False):
+    kv = kernels()[:2]
+    for kver in kv:
+        r = build_generic(cfg, kver, force)
+        if r == "built":
+            changed.append(f"generic image for Linux {kver}")
+        elif r not in ("fresh", "no modules"):
+            warn(f"generic image for Linux {kver}: {r}")
+    for f in glob.glob(os.path.join(GENERIC_DIR, "initrd-generic-*.img")):
+        if os.path.basename(f)[len("initrd-generic-"):-4] not in kv:
+            os.remove(f)
+            changed.append(f"removed {f}")
+
+
+def cmd_after_kernel(cfg, a):
+    if not on(cfg, "RECOVERY"):
+        return
+    changed = []
+    if a.removed:
+        f = os.path.join(GENERIC_DIR, f"initrd-generic-{a.kver}.img")
+        if os.path.exists(f):
+            os.remove(f)
+    elif boot_parts_on(cfg):
+        generic_images(cfg, changed)
+    ok, res = check(cfg, repair=True, why=f"kernel {a.kver} {'removed' if a.removed else 'installed'}")
+    if changed and "rebuilt GRUB's menu" not in res.get("fixed", []):
+        update_grub()
+    print_check(res, quiet=True)
+
+
+# ================================================================ heal: every 5 minutes
+
+def initrd_has_deadline(kver, st):
+    img = initrd_for(kver)
+    if not img:
+        return False
+    seen = st.setdefault("deadline_seen", {})
+    if seen.get(img) == int(os.path.getmtime(img)):
+        return True
+    code, out, _ = lsinitrd(img)
+    ok = code == 0 and "treehouse-initrd-deadline" in out
+    if ok:
+        seen[img] = int(os.path.getmtime(img))
+    return ok
+
+
+def lkg_snapshot(st, now):
+    """The network config that works now (network up, Tailscale online), kept so a broken change can be undone."""
+    import tarfile
+    os.makedirs(LKG, mode=0o700, exist_ok=True)
+    tmp = os.path.join(LKG, "network.tar.new")
+    with tarfile.open(tmp, "w") as t:
+        for p in LKG_FILES:
+            if os.path.exists(p):
+                t.add(p)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, os.path.join(LKG, "network.tar"))
+    st["lkg"] = {"ts": int(now), "sig": lkg_sig()}
+
+
+def ssh_snapshot():
+    """The SSH server's config (not its keys) while it parses, so a broken edit can be undone."""
+    import tarfile
+    os.makedirs(LKG, mode=0o700, exist_ok=True)
+    tmp = os.path.join(LKG, "sshd.tar.new")
+    with tarfile.open(tmp, "w") as t:
+        for p in SSHD_FILES:
+            if os.path.exists(p):
+                t.add(p)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, os.path.join(LKG, "sshd.tar"))
+
+
+def ssh_restore():
+    """sshd's config doesn't parse: put the last one that did back (keys untouched), keep the broken one, and undo
+    the restore if that doesn't parse either. True if sshd's config parses afterwards."""
+    import tarfile
+    src = os.path.join(LKG, "sshd.tar")
+    if not os.path.exists(src):
+        return False
+    aside = os.path.join(LKG, f"sshd-broken-{time.strftime('%Y%m%d-%H%M%S')}.tar")
+
+    def put(tar_path):
+        with tarfile.open(tar_path) as t:
+            names = [m for m in t.getmembers() if any(("/" + m.name) == p or ("/" + m.name).startswith(p + "/")
+                                                      for p in SSHD_FILES) and not m.issym() and not m.islnk()]
+            d = "/etc/ssh/sshd_config.d"
+            if os.path.isdir(d):
+                for f in os.listdir(d):
+                    if f.endswith(".conf"):
+                        os.remove(os.path.join(d, f))
+            t.extractall("/", members=names, filter="data")
+    with tarfile.open(aside, "w") as t:
+        for p in SSHD_FILES:
+            if os.path.exists(p):
+                t.add(p)
+    os.chmod(aside, 0o600)
+    put(src)
+    if run(["sshd", "-t"], 30)[0] == 0:
+        event("recovery_repair", what="sshd config", broken_kept=aside)
+        return True
+    put(aside)
+    return False
+
+
+def ssh_sig():
+    import hashlib
+    h = hashlib.sha256()
+    for p in SSHD_FILES:
+        files = [p] if os.path.isfile(p) else sorted(os.path.join(p, f) for f in (os.listdir(p) if os.path.isdir(p)
+                                                                                  else []))
+        for f in files:
+            h.update(f.encode() + b"\0" + read(f).encode())
+    return h.hexdigest()[:16]
+
+
+def lkg_sig():
+    h = []
+    for p in LKG_FILES:
+        for root, _, files in os.walk(p):
+            for f in sorted(files):
+                fp = os.path.join(root, f)
+                try:
+                    h.append(f"{fp}:{os.path.getsize(fp)}:{int(os.path.getmtime(fp))}")
+                except OSError:
+                    pass
+    import hashlib
+    return hashlib.sha256("\n".join(sorted(h)).encode()).hexdigest()[:16]
+
+
+def lkg_restore(st, now):
+    """Put the last known good network config back (only files under LKG_FILES), then apply it the safe way."""
+    import tarfile
+    src = os.path.join(LKG, "network.tar")
+    if not os.path.exists(src):
+        return False
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    aside = os.path.join(LKG, f"broken-{stamp}.tar")
+    with tarfile.open(aside, "w") as t:
+        for p in LKG_FILES:
+            if os.path.exists(p):
+                t.add(p)
+    os.chmod(aside, 0o600)
+    with tarfile.open(src) as t:
+        names = [m for m in t.getmembers() if any(("/" + m.name).startswith(p) for p in LKG_FILES)
+                 and not m.issym() and not m.islnk() and ".." not in m.name]
+        for p in LKG_FILES:  # files added since: moved out of the way with the rest (they're in broken-*.tar)
+            if os.path.isdir(p):
+                for root, _, files in os.walk(p):
+                    for f in files:
+                        os.remove(os.path.join(root, f))
+        t.extractall("/", members=names, filter="data")
+    run(["netplan", "generate"], 60)
+    run(["networkctl", "reload"], 30)
+    # names come from .link files when a card appears: a card the broken config left under another name gets its
+    # name back only when udev sees it again (or at the next boot)
+    want = {(x.get("mac") or "").lower(): x.get("name") for x in (st.get("lkg") or {}).get("links") or []
+            if isinstance(x, dict) and x.get("mac")}
+    if any(want.get(m) not in (None, n) for n, m, _ in lan_ifaces()):
+        run(["udevadm", "trigger", "--subsystem-match=net", "--action=add"], 60)
+        run(["udevadm", "settle", "--timeout=20"], 30)
+        run(["networkctl", "reload"], 30)
+    ifs = [i for i, _, _ in lan_ifaces()]
+    for i in ifs:  # a link the broken config left switched off stays off through a reload
+        run(["networkctl", "up", i], 30)
+    run(["networkctl", "reconfigure", *ifs], 30)
+    if any(want.get(m) not in (None, n) for n, m, _ in lan_ifaces()):
+        # still under the wrong names: the restored config only applies from a fresh start, and the machine is
+        # off the network anyway (net-guard would restart it later)
+        event("recovery_repair", what="network config", then="restart for the card names")
+        run(["systemctl", "--no-block", "reboot"], 30)
+    st["lkg_restored"] = {"ts": int(now), "broken": aside}
+    event("recovery_repair", what="network config", restored_from=time.strftime("%Y-%m-%d %H:%M",
+                                                                                  time.localtime(st["lkg"]["ts"])))
+    return True
+
+
+def net_ok():
+    """(network fine, Tailscale fine). The network is fine when net-guard (if it runs) doesn't say it's down; Tailscale
+    is fine when it's online, or not installed at all."""
+    ng = read_json(os.path.join(STATE_DIR, "net-guard.json"))
+    ts = tailscale_peers({})
+    gw = not ng.get("down_since")
+    ts_ok = ts.get("_self", {}).get("online", False) or not shutil.which("tailscale")
+    return gw, ts_ok
+
+
+def link_broken(rec_link, links, names_by_mac=None):
+    """A link that had an address when the config last worked and now looks broken by config: its card is there
+    under another name (the config that named it stopped matching it), or switched on with a cable/association
+    but no IPv4, or switched off altogether (nothing brought it up). An unplugged cable or Wi-Fi on standby (radio
+    off, link still up) is not broken. rec_link: {"name", "mac"} (or a bare name, from older state)."""
+    if isinstance(rec_link, str):
+        rec_link = {"name": rec_link, "mac": ""}
+    iface = rec_link.get("name") or ""
+    mac = (rec_link.get("mac") or "").lower()
+    if names_by_mac is None:
+        names_by_mac = {m: n for n, m, _ in lan_ifaces() if m}
+    if mac and mac in names_by_mac and names_by_mac[mac] != iface:
+        return True  # renamed: lan0 -> enp0s4 once the config's match stops applying
+    if not os.path.exists(f"/sys/class/net/{iface}"):
+        return False
+    try:
+        admin_up = int(read(f"/sys/class/net/{iface}/flags", "0x1").strip(), 16) & 0x1
+    except ValueError:
+        return False
+    if not admin_up:
+        return True
+    return links.get(iface) is False
+
+
+def links_with_carrier():
+    """{iface: has an IPv4 address} for physical interfaces with a cable in or Wi-Fi associated."""
+    out = {}
+    for name, _, addrs in lan_ifaces():
+        if read(f"/sys/class/net/{name}/carrier", "0").strip() == "1" or \
+                read(f"/sys/class/net/{name}/operstate", "").strip() == "up":
+            out[name] = any(":" not in a for a in addrs)
+    return out
+
+
+def pkg_busy():
+    try:
+        return bool(sb.pkg_busy()) if sb is not None else False
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def cmd_heal(cfg, a):
+    if not on(cfg, "RECOVERY"):
+        # switched off (even without install.sh running again: an older version put back keeps this timer): every
+        # part goes off once, this timer included
+        setup(cfg, quiet=True)
+        return
+    now = time.time()
+    st = read_json(HEAL_JSON)
+    changed = setup(cfg, quiet=True)
+    notes = []
+    clean_stale_temp(now)
+    # 1. the newest kernel's startup image has the deadline (the previous kernel's image is left exactly as it is:
+    #    it's the fallback that works today); the generic images are current. Not while a package install runs
+    #    (it rebuilds images itself).
+    boot_parts = boot_parts_on(cfg)
+    if boot_parts and not pkg_busy():
+        kv = kernels() if "TH_COUNTER=on" in read(BOOT_CONF) else []  # the deadline only where GRUB counts
+        for kver in kv[:1]:
+            if not initrd_has_deadline(kver, st) and now - (st.get("initrd_try", {}).get(kver) or 0) > 6 * 3600:
+                st.setdefault("initrd_try", {})[kver] = int(now)
+                code, err = rebuild_initrd(kver)
+                changed.append(f"startup image for Linux {kver} rebuilt with the deadline" if code == 0 else "")
+                if code != 0:
+                    notes.append(f"couldn't rebuild the startup image for Linux {kver}: {err.strip()[-200:]}")
+        generic_images(cfg, changed)
+    if any(c.startswith("generic image") for c in changed):
+        update_grub()
+    # 2. the startup chain, fully, once a day (before every restart anyway)
+    if now - (st.get("check_ts") or 0) > 86400:
+        ok, res = check(cfg, repair=True, why="daily")
+        st["check_ts"] = int(now)
+        if not ok:
+            alert(cfg, "boot-check", f"{me(cfg)} would not come back from a restart",
+                  "Its startup chain has a problem that couldn't be repaired by itself:\n" +
+                  "\n".join("- " + p["text"] for p in res["problems"] if p["level"] == "fatal"),
+                  level="critical", aid=f"boot-check:{me(cfg)}:{int(now // 86400)}")
+    # 3. the main SSH server: running, and its config parses
+    sshd_unit = "ssh.service" if os.path.exists("/usr/lib/systemd/system/ssh.service") else "sshd.service"
+    code_t, _, err_t = run(["sshd", "-t"], 30)
+    code_a, _, _ = run(["systemctl", "is-active", "-q", sshd_unit], 20)
+    code_s, _, _ = run(["systemctl", "is-active", "-q", "ssh.socket"], 20)
+    if code_t != 0 and ssh_restore():
+        run(["systemctl", "restart", sshd_unit], 60)
+        changed.append("put back the SSH server's last config that worked and restarted it")
+        notes.append(f"the SSH server's config was broken ({err_t.strip()[:120]}); the last one that worked is back "
+                     f"(the broken one is kept in {LKG})")
+    elif code_t != 0:
+        notes.append(f"the SSH server's config is broken ({err_t.strip()[:160]}); it isn't restarted until it parses")
+    elif code_a != 0 and code_s != 0:
+        run(["systemctl", "restart", sshd_unit], 60)
+        changed.append("restarted the SSH server")
+        event("recovery_repair", what="sshd")
+    if code_t == 0 and ssh_sig() != st.get("sshd_sig"):
+        ssh_snapshot()
+        st["sshd_sig"] = ssh_sig()
+    # 4. disk space: the root filesystem nearly full stops everything (and the next startup image)
+    try:
+        v = os.statvfs("/")
+        if v.f_bavail * v.f_frsize < max(1 << 30, v.f_blocks * v.f_frsize // 50):
+            run(["journalctl", "--vacuum-size=200M"], 120)
+            run(["apt-get", "clean"], 120)
+            changed.append("freed space (old journal, package cache)")
+            v = os.statvfs("/")
+            if v.f_bavail * v.f_frsize < 512 << 20:
+                notes.append(f"the disk is full ({v.f_bavail * v.f_frsize >> 20} MB free)")
+    except OSError:
+        pass
+    # 5. the last known good network config: taken while everything works (every connected link has an address,
+    #    net-guard happy, Tailscale online), put back when a config change left a link that had an address without
+    #    one (or net-guard says the network is down) for NET_GUARD_RESTORE_MIN
+    gw, ts_on = net_ok()
+    stage = rec.stage_of(read("/proc/cmdline"))
+    lkg = st.get("lkg") or {}
+    up_s = float(read("/proc/uptime", "0").split()[0] or 0)
+    links = links_with_carrier()
+    by_mac = {m: n for n, m, _ in lan_ifaces() if m}
+    lost = [i for i in (lkg.get("links") or []) if link_broken(i, links, by_mac)]
+    healthy = gw and ts_on and links and all(links.values()) and not lost
+    if healthy and stage == 1 and up_s > num(cfg, "RECOVERY_LKG_AFTER_MIN") * 60:
+        st["net_ok_ts"] = int(now)
+        if lkg.get("sig") != lkg_sig() and now - (lkg.get("ts") or 0) > 3600 or not lkg.get("links") \
+                or any(isinstance(x, str) for x in lkg.get("links") or []):
+            lkg_snapshot(st, now)
+            macs = {n: m for n, m, _ in lan_ifaces()}
+            st["lkg"]["links"] = [{"name": i, "mac": macs.get(i, "")} for i, has in sorted(links.items()) if has]
+    elif (not gw or lost) and lkg and lkg.get("sig") != lkg_sig():
+        down_for = now - max(st.get("net_ok_ts") or 0, now - up_s)
+        restored = st.get("lkg_restored") or {}
+        if down_for > num(cfg, "NET_GUARD_RESTORE_MIN") * 60 and now - (restored.get("ts") or 0) > 6 * 3600:
+            if lkg_restore(st, now):
+                changed.append("put back the last network config that worked")
+                notes.append("the network was down after a config change, so the last config that worked was put "
+                             f"back (the broken one is kept in {st['lkg_restored']['broken']})")
+    # 5b. this machine's own maintenance mark: over once it's back from the work and stayed up
+    try:
+        if heal_own_mark(cfg, now):
+            changed.append("maintenance mark ended (back and up)")
+    except OSError:
+        pass
+    # 6. recovery logins since the last heal: tell the owner (login.sh can't, it's plain sh)
+    for f in sorted(glob.glob(os.path.join(STATE, "logins", "*.json")))[:50]:
+        r = read_json(f)
+        try:
+            os.remove(f)
+        except OSError:
+            continue  # login-alert took it meanwhile
+        if r:
+            login_alert(cfg, r, now)
+
+    # 7. old alerts
+    for f in glob.glob(os.path.join(ALERTS, "*.json")):
+        try:
+            if now - os.path.getmtime(f) > ALERT_KEEP_S:
+                os.remove(f)
+        except OSError:
+            pass
+    changed = [c for c in changed if c]
+    st.update(ts=int(now), changed=changed[-20:], notes=notes, stage=stage)
+    write_json(HEAL_JSON, st)
+    if notes and now - (st.get("noted_ts") or 0) > 86400:
+        st["noted_ts"] = int(now)
+        write_json(HEAL_JSON, st)
+        alert(cfg, "heal", f"{me(cfg)}: a recovery path needs a look", "\n".join("- " + n for n in notes),
+              level="high", aid=f"heal:{me(cfg)}:{int(now // 86400)}")
+    for c in changed:
+        log(f"heal: {c}")
+
+
+def login_alert(cfg, r, now=None):
+    """A recovery login (login.sh's note): the owner hears, and so do the other machines (a session that wipes
+    this machine's logs can't take back the copies elsewhere)."""
+    now = now or time.time()
+    by = re.sub(r"[^a-z0-9-]", "", str(r.get("by") or "?"))[:31]
+    frm = re.sub(r"[^0-9a-fA-F.:%a-z]", "", str(r.get("from") or ""))[:64]
+    what = "a command" if r.get("cmd") == "command" else "a shell"
+    alert(cfg, "recovery-login", f"{by} logged in to {me(cfg)} over recovery SSH",
+          f"{by} opened a recovery session on {me(cfg)} from {frm} ({what}). This is how treehouse machines repair "
+          f"each other; you didn't need to do anything.", level="low", relay=True,
+          aid=f"recovery-login:{me(cfg)}:{by}:{int(int(r.get('ts') or now) // 60)}")
+
+
+def cmd_login_alert(cfg, a):
+    """login.sh, in the background, right after a recovery login: the note -> the owner's alert."""
+    f = os.path.realpath(a.note)
+    if os.path.dirname(f) != os.path.join(STATE, "logins") or not f.endswith(".json"):
+        return
+    r = read_json(f)
+    try:
+        os.remove(f)
+    except OSError:
+        return  # heal (or another copy of this) took it
+    if r:
+        login_alert(cfg, r)
+
+
+def cmd_self_repair(cfg, a):
+    """Run over recovery SSH by another machine that can't reach this one on Tailscale: the safe, known fixes.
+    Prints JSON."""
+    done = []
+    ts = tailscale_peers({})
+    if not ts.get("_self", {}).get("online"):
+        run(["systemctl", "restart", "tailscaled"], 60)
+        done.append("restarted Tailscale")
+        time.sleep(15)
+        ts = tailscale_peers({})
+    try:
+        cmd_heal(cfg, a)
+        done.append("ran heal")
+    except SystemExit:
+        pass
+    except Exception as e:  # noqa: BLE001
+        done.append(f"heal failed: {e!r}")
+    run([os.path.join(LIB, "sharedbox-netguard"), "tick"], 300)
+    out = {"ok": True, "done": done, "tailscale": ts.get("_self", {}),
+           "uptime": read("/proc/uptime").split()[:1], "stage": rec.stage_of(read("/proc/cmdline"))}
+    if not ts.get("_self", {}).get("online"):
+        state = ts.get("_self", {}).get("state", "")
+        out["needs_owner"] = ("Tailscale is signed out on this machine: it needs a new sign-in" if state in
+                              ("NeedsLogin", "NeedsMachineAuth") else "")
+    print(json.dumps(out))
+
+
+# ================================================================ planned maintenance (a mark about this machine)
+
+def boot_time():
+    for line in read("/proc/stat").splitlines():
+        if line.startswith("btime "):
+            try:
+                return int(line.split()[1])
+            except (IndexError, ValueError):
+                return 0
+    return 0
+
+
+def own_mark(now=None):
+    return rec.clean_mark(read_json(MAINT_JSON), now)
+
+
+def publish_mark(cfg, mark, about=None):
+    """The mark goes out now to the machines that are online (a signed request) and with the next roster (the
+    signed roster carries it to the ones that are off now, the way power holds travel). about: another machine's
+    name (a mark set here for it), else this machine's own."""
+    if about:
+        others = read_json(MAINT_OTHERS_JSON)
+        others[about] = mark
+        write_json(MAINT_OTHERS_JSON, others)
+        got = notify_peers(cfg, "maintenance", {"mark": mark, "about": about})
+    else:
+        write_json(MAINT_JSON, mark)
+        got = notify_peers(cfg, "maintenance", {"mark": mark})
+    run(["systemctl", "start", "--no-block", "sharedbox-fed.service"], 30)
+    return sorted(p for p, r in got.items() if r.get("ok"))
+
+
+def peer_marks(cfg, now=None):
+    """{machine: its newest mark}: what it announced itself (its signed roster, a direct request), what was set here
+    for it, and what another machine set for it (that machine's roster, a direct request). The newest event wins."""
+    now = now or time.time()
+    direct = read_json(MAINT_PEERS_JSON)
+    mine = read_json(MAINT_OTHERS_JSON)
+    docs = read_json(FED_STATE).get("docs") or {}
+    bx = boxes(cfg)
+    name = me(cfg)
+    out = {}
+    for peer in bx:
+        if peer == name:
+            continue
+        doc = docs.get(peer) if isinstance(docs.get(peer), dict) else {}
+        cands = [direct.get(peer), doc.get("maintenance"), mine.get(peer)]
+        cands += [(d.get("maintenance_for") or {}).get(peer) for q, d in docs.items()
+                  if q != peer and q in bx and isinstance(d, dict) and isinstance(d.get("maintenance_for"), dict)]
+        m = rec.newest_mark(*(rec.clean_mark(c, now) for c in cands))
+        if m:
+            out[peer] = m
+    return out
+
+
+def maint_now(cfg, now=None, marks=None, st=None):
+    """{machine: until} under planned maintenance right now (a mark set, not run out, and not seen over)."""
+    now = now or time.time()
+    marks = peer_marks(cfg, now) if marks is None else marks
+    st = read_json(WATCH_JSON) if st is None else st
+    return {p: m["until"] for p, m in marks.items()
+            if rec.mark_active(m, now) and (st.get(p) or {}).get("maint_done") != m["at"]}
+
+
+def quiet_peers(cfg, now=None):
+    """Machines nobody alerts about, wakes, repairs or waits for: turned off on purpose (`box shutdown`) or under
+    planned maintenance."""
+    return holds_now() | set(maint_now(cfg, now))
+
+
+def when(ts):
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(int(ts)))
+
+
+def describe_mark(name, m):
+    who = " by " + " on ".join(x for x in (m.get("who"), m.get("by")) if x) if m.get("who") or m.get("by") else ""
+    return (f"{name}: planned maintenance since {when(m['at'])}{who}, until {when(m['until'])}"
+            + (" (fixed)" if m.get("fixed") else " (or once it's back and stable)")
+            + (f": {rec.defang(m['why'])}" if m.get("why") else ""))
+
+
+def cmd_maintenance(cfg, a):
+    now = int(time.time())
+    name = me(cfg)
+    target = (a.machine or "").strip().lower() or name
+    about = None if target == name else target
+    if about and about not in boxes(cfg):
+        res = {"ok": False, "error": f"{target} isn't one of the linked machines"}
+        print(json.dumps(res) if a.json else res["error"])
+        sys.exit(1)
+    m = rec.clean_mark(read_json(MAINT_OTHERS_JSON).get(about), now) if about else own_mark(now)
+    if a.op == "on":
+        fixed = bool(a.hours and a.hours > 0)  # a length given: it ends then (or on off), never earlier
+        hours = min(a.hours if fixed else rec.MAINT_DEFAULT_H, rec.MAINT_MAX_H)
+        m = rec.clean_mark({"at": now, "until": now + int(hours * 3600), "why": a.why or "", "fixed": fixed,
+                            "by": name, "who": a.by or ""}, now)
+        told = publish_mark(cfg, m, about)
+        event("maintenance_on", machine=target, hours=hours, why=m["why"][:80], by=(a.by or "")[:32])
+        res = {"ok": True, "on": True, "machine": target, "until": m["until"], "why": m["why"], "told": told,
+               "message": f"{target} is marked for planned maintenance until {when(m['until'])}: the machines "
+                          f"won't alert about it, wake it, repair it or wait for it" +
+                          (", and its own scheduled restart and nightly update wait. " if not about else ". ") +
+                          ("It ends at that time, or with `off`." if fixed else
+                           f"It ends by itself once it has been back and up for {rec.MAINT_SETTLE_S // 60} minutes "
+                           f"after the work, or at that time.")}
+    elif a.op == "off":
+        if m:
+            publish_mark(cfg, dict(m, cleared=now), about)
+            event("maintenance_off", machine=target, by=(a.by or "")[:32])
+        res = {"ok": True, "on": False, "machine": target,
+               "message": f"{target} is no longer marked for maintenance."}
+    else:
+        active = maint_now(cfg, now)
+        marks = {p: x for p, x in peer_marks(cfg, now).items() if p in active}
+        own = m if rec.mark_active(m, now) else None
+        res = {"ok": True, "on": bool(own), "until": (own or {}).get("until", 0), "why": (own or {}).get("why", ""),
+               "marks": {**({name: own} if own else {}), **marks}}
+        lines = [describe_mark(name, own) if own else f"{name}: not marked"]
+        lines += [describe_mark(p, x) for p, x in sorted(marks.items())]
+        res["message"] = "\n".join(lines)
+    print(json.dumps(res) if a.json else res["message"])
+
+
+def heal_own_mark(cfg, now):
+    """The machine itself ends its mark once it came back from the work and stayed up (MAINT_SETTLE_S)."""
+    m = own_mark(now)
+    up = float((read("/proc/uptime", "0").split() or ["0"])[0] or 0)
+    if rec.own_mark_over(m, boot_time(), up, now):
+        publish_mark(cfg, dict(m, cleared=int(now)))
+        event("maintenance_over", peer=me(cfg))
+        return True
+    return False
+
+
+# ================================================================ watch: every minute
+
+def cmd_watch(cfg, a):
+    """Every minute: the other machines. One that drops off unplanned gets a repair try over recovery SSH after
+    RECOVERY_REPAIR_MIN and a single alert (the owner's inbox) after RECOVERY_ALERT_MIN, from one machine only, once
+    its own fallbacks had their time; "back" follows only an alert that was sent. A machine under planned
+    maintenance or turned off on purpose gets none of it."""
+    if not on(cfg, "RECOVERY"):
+        try:
+            os.remove(MAINT_VIEW_JSON)  # nobody keeps it current now: net-guard must not go on trusting it
+        except OSError:
+            pass
+        return
+    bx = boxes(cfg)
+    name = me(cfg)
+    if len(bx) < 2 or name not in bx:
+        return
+    now = time.time()
+    st = read_json(WATCH_JSON)
+    ts = tailscale_peers(bx)
+    online = {n for n in bx if (ts.get(n) or {}).get("online")} | {name}
+    marks = peer_marks(cfg, now)
+    maint = maint_now(cfg, now, marks, st)
+    write_json(MAINT_VIEW_JSON, maint)
+    if not ts.get("_self", {}).get("online"):
+        # this machine is the one off the network (or its own Tailscale didn't answer): net-guard's job; the others
+        # report it. Nothing about the others is learned from a view this blind (a mark must not end on it).
+        return
+    quiet = holds_now() | set(maint)
+    ann = read_json(PEERS_JSON)
+    alert_after = num(cfg, "RECOVERY_ALERT_MIN") * 60
+    repair_after = num(cfg, "RECOVERY_REPAIR_MIN") * 60
+    for peer in bx:
+        if peer == name:
+            continue
+        p = st.setdefault(peer, {})
+        an = ann.get(peer) or {}
+        if peer in online:
+            if p.get("offline_since"):
+                gone = int(now - p["offline_since"])
+                if p.get("alert_sent"):
+                    alert(cfg, "back", f"{peer} is back", f"{peer} is back online after {gone // 60} minutes.",
+                          level="normal", about=peer, aid=f"back:{peer}:{int(p['offline_since'])}", inbox_only=True)
+                event("peer_back", peer=peer, down_s=gone)
+            keep = {k: p[k] for k in ("maint_off", "maint_done") if k in p}
+            keep["online_since"] = int(p.get("online_since") or now)
+            st[peer] = keep
+            continue
+        p.pop("online_since", None)
+        if not p.get("offline_since"):
+            p["offline_since"] = int(now)
+            event("peer_offline", peer=peer)
+        if peer in quiet:
+            continue  # planned: no alert, no repair (net-guard doesn't wake it either)
+        back_by = int(an.get("back_by") or 0) if not an.get("back_ts") and \
+            int(an.get("ts") or 0) >= p["offline_since"] - 1800 else 0
+        reporter = rec.outage_reporter(bx, peer, online)
+        start = max(p["offline_since"], back_by)
+        if reporter == name and now - start >= repair_after and now - (p.get("repair_ts") or 0) > REPAIR_EVERY_S:
+            p["repair_ts"] = int(now)
+            p["repair_note"] = repair_peer(cfg, peer, name)
+        v = rec.peer_verdict(peer, {"online": False, "offline_since": p["offline_since"], "back_by": back_by,
+                                    "off_on_purpose": False}, now, alert_after)
+        if not v or p.get("alerted"):
+            continue
+        p["alerted"] = int(now)  # one alert per outage, whichever machine sends it
+        if reporter != name:
+            continue
+        lines = [v[1] + "."]
+        if p.get("repair_note"):
+            lines.append(p["repair_note"])
+        else:
+            lines.append(diag_text(cfg, peer, probe(cfg, peer), name))
+        lines.append(f"It had {alert_after // 60} minutes to come back by itself (its startup falls back to safe "
+                     f"mode, the previous kernel and rescue mode on its own) and didn't.")
+        alert(cfg, v[0], f"{peer} is down" if v[0] == "down" else f"{peer} didn't come back from its restart",
+              "\n\n".join(lines), level="critical", about=peer, aid=f"{v[0]}:{peer}:{int(p['offline_since'])}",
+              inbox_only=True)
+        p["alert_sent"] = int(now)
+    # is the planned work over? Away (offline at least MAINT_OFF_S, not a one-minute flap) after the mark, then
+    # back (online without a break, MAINT_SETTLE_S)
+    for peer, m in marks.items():
+        p = st.setdefault(peer, {})
+        if not rec.mark_active(m, now) or p.get("maint_done") == m["at"]:
+            continue
+        if peer not in online:
+            if now - int(p.get("offline_since") or now) >= rec.MAINT_OFF_S and p["offline_since"] >= m["at"] - 60:
+                p["maint_off"] = m["at"]
+        elif rec.peer_mark_over(m, p, True, now):
+            p["maint_done"] = m["at"]
+            event("maintenance_over", peer=peer)
+    write_json(WATCH_JSON, st)
+
+
+def diag_text(cfg, peer, diag, name):
+    if diag["login"] and diag["stage5"]:
+        return (f"It is in startup-image rescue (it couldn't start any other way) and answers on {diag['login']}: ask "
+                f"your agent to repair it with `sudo sharedbox-recovery ssh {peer}` on {name}.")
+    if diag["login"]:
+        return f"It answers over recovery SSH on {diag['login']}."
+    if any(x["recovery"] or x["ssh"] for x in diag["addrs"].values()):
+        return ("It answers on the LAN but recovery SSH didn't let us in: " +
+                "; ".join(f"{k}: {x.get('error') or 'open'}" for k, x in diag["addrs"].items()
+                          if x["recovery"] or x["ssh"]))
+    return ("Nothing answers on any path (Tailscale, LAN, link-local). It is off, stuck before its network starts, "
+            "or off the network.")
+
+
+def repair_peer(cfg, peer, name):
+    """Probe a machine that dropped off and, when it answers over recovery SSH, run its known safe fixes. -> a
+    sentence for the alert."""
+    diag = probe(cfg, peer)
+    if diag["login"] and not diag["stage5"]:
+        code, out, err = run(ssh_argv(cfg, peer, diag["login"]) + ["/usr/lib/sharedbox/sharedbox-recovery self-repair"],
+                             600)
+        r = rec.parse_json((out.strip().splitlines() or ["{}"])[-1], {}) or {}
+        fixed = "; ".join(r.get("done") or []) or (err.strip()[-200:] if code else "")
+        event("peer_repair", peer=peer, done=fixed[:200])
+        note = (f"It answers on its LAN address ({diag['login']}) over recovery SSH, so {name} repaired what it "
+                f"could: {fixed or 'nothing needed'}.")
+        return note + (" " + r["needs_owner"] + "." if r.get("needs_owner") else "")
+    return diag_text(cfg, peer, diag, name)
+
+
+# ================================================================ requests from other machines (sharedbox-admin)
+
+def cmd_peer_op(cfg, a):
+    """stdin: {"op", "from", "args"} from sharedbox-admin, after it checked the signature, the sender's address,
+    the time and the nonce. Prints the answer."""
+    req = rec.parse_json(sys.stdin.read(65536), {}) or {}
+    op, frm, args = req.get("op"), str(req.get("from") or ""), req.get("args") or {}
+    if frm not in boxes(cfg) or not isinstance(args, dict):
+        print(json.dumps({"ok": False, "error": "bad request"}))
+        return
+    if op == "restart":
+        print(json.dumps(note_peer_restart(frm, args)))
+    elif op == "maintenance":
+        # about itself, or (about) a machine that can't announce it, e.g. one being reinstalled
+        about = str(args.get("about") or frm)
+        m = rec.clean_mark(args.get("mark"))
+        ok = bool(m) and about in boxes(cfg) and about != me(cfg)
+        if ok:
+            st = read_json(MAINT_PEERS_JSON)
+            st[about] = rec.newest_mark(rec.clean_mark(st.get(about)), m)
+            write_json(MAINT_PEERS_JSON, st)
+        print(json.dumps({"ok": ok}))
+    elif op == "alert":
+        level = args.get("level") if args.get("level") in ("critical", "high", "normal", "low") else "high"
+        about = str(args.get("about") or frm)
+        about = about if about in boxes(cfg) else frm
+        title = re.sub(r"[\x00-\x1f]", " ", str(args.get("title") or ""))[:200]
+        text = re.sub(r"[\x00-\x08\x0b-\x1f]", " ", str(args.get("text") or ""))[:6000]
+        if not relay_allowed(frm):
+            print(json.dumps({"ok": False, "error": "too many alerts from this machine this hour"}))
+            return
+        # its own namespace ("_" is never in a machine name, so one name can't be another's prefix): a peer can't
+        # take (and so silence) an id this machine, or another peer, would use
+        aid = f"relay_{frm}_" + (str(args.get("id") or "")[:120] or str(int(time.time())))
+        where = alert(cfg, str(args.get("kind") or "relay")[:40], title, text, level=level, about=about, aid=aid,
+                      relay=False, frm=frm, inbox_only=args.get("inbox_only") is True)
+        print(json.dumps({"ok": True, "where": where}))
+    elif op == "recovery-status":
+        upd = read_json(os.path.join(STATE_DIR, "update.json"))
+        gate = read_json(UPDATE_GATE_JSON)
+        held = read_json(UPDATE_HELD_JSON)
+        # "auto": this machine installs updates by itself tonight (automatic updates on, not in hackathon mode)
+        auto = (cfg.get("AUTO_UPDATE") or "1").strip().lower() not in ("0", "no", "off", "false") and \
+            cfg.get("HACKATHON") != "1"
+        print(json.dumps({"ok": True, "check": {"ok": read_json(CHECK_JSON).get("ok")}, "auto": auto,
+                          "follow": follow_mode(cfg),
+                          "update": {k: upd.get(k) for k in ("state", "commit", "failed_commit", "target", "finished",
+                                                             "started", "checked", "broke")},
+                          "gate": {k: gate.get(k) for k in ("target", "since")} if gate else {},
+                          "held": {"target": held.get("target")} if held.get("target") else {},
+                          "uptime": float(read("/proc/uptime", "0").split()[0] or 0)}))
+    else:
+        print(json.dumps({"ok": False, "error": "unknown request"}))
+
+
+# ================================================================ safe-mode generator
+
+def cmd_generator(cfg, a):
+    normal = a.dirs[0] if a.dirs else "/run/systemd/generator"
+    entries = rec.parse_fstab(read("/etc/fstab"))
+    for name, text in rec.safe_units(entries).items():
+        path = os.path.join(normal, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+        if name.endswith((".mount", ".swap", ".service")):
+            tgt = "swap.target" if name.endswith(".swap") else "local-fs.target"
+            wd = os.path.join(normal, f"{tgt}.wants")
+            os.makedirs(wd, exist_ok=True)
+            link = os.path.join(wd, name)
+            if not os.path.lexists(link):
+                os.symlink(path, link)
+
+
+# ================================================================ status
+
+def cmd_status(cfg, a):
+    out = {"check": read_json(CHECK_JSON), "boot": read_json(BOOT_JSON), "heal": read_json(HEAL_JSON),
+           "watch": read_json(WATCH_JSON), "peers": read_json(PEERS_JSON),
+           "stage": rec.stage_of(read("/proc/cmdline")), "recovery_ssh": on(cfg, "RECOVERY_SSH"),
+           "grubenv": None}
+    code, o, _ = run(["grub-editenv", GRUBENV, "list"], 20)
+    if code == 0:
+        out["grubenv"] = {k: v for k, v in (l.split("=", 1) for l in o.splitlines() if "=" in l) if k.startswith("th_")}
+    if a.json:
+        print(json.dumps(out, indent=1))
+        return
+    c = out["check"]
+    log(f"Startup chain: {'ok' if c.get('ok') else 'PROBLEM' if c else 'not checked yet'}"
+        + (f" (checked {time.strftime('%Y-%m-%d %H:%M', time.localtime(c['ts']))})" if c.get("ts") else ""))
+    for p in c.get("problems") or []:
+        log(f"  {p['level']}: {p['text']}")
+    log(f"This boot: {rec.STAGES.get(out['stage'], out['stage'])}" +
+        (f"; GRUB: {out['grubenv']}" if out["grubenv"] else ""))
+    fb = (c.get("details") or {}).get("fallback_entries") or []
+    log(f"Fallback entries in GRUB: {', '.join(fb) or 'none'}")
+    log(f"Recovery SSH: {'on' if out['recovery_ssh'] else 'off'}")
+    for n in (out["heal"].get("notes") or []):
+        log(f"  needs a look: {n}")
+    for peer, p in sorted(out["watch"].items()):
+        if p.get("offline_since"):
+            log(f"{peer}: offline since {rec.hm(p['offline_since'])}" + (" (owner told)" if p.get("alerted") else ""))
+
+
+# ================================================================ teardown (uninstall.sh)
+
+def cmd_teardown(cfg, a):
+    """Remove what setup put in place outside treehouse's own directories (keys and state are kept)."""
+    for f in (GRUB_COUNTER, GRUB_ENTRIES, GRUB_DEFAULT_CFG, DRACUT_CONF, GENERATOR,
+              "/etc/kernel/postinst.d/zzz-treehouse-recovery", "/etc/kernel/postrm.d/zzz-treehouse-recovery"):
+        if os.path.exists(f):
+            os.remove(f)
+    for mod in ("90treehouse", "91treehouse-rescue"):
+        shutil.rmtree(os.path.join(DRACUT_MODULES, mod), ignore_errors=True)
+    shutil.rmtree(GENERIC_DIR, ignore_errors=True)
+    for u in RECOVERY_UNITS + ("sharedbox-recovery-sshd.service",):
+        run(["systemctl", "disable", u], 30)
+    run(["systemctl", "stop", "--no-block", "sharedbox-recovery-sshd.service", "sharedbox-recovery-heal.timer",
+         "sharedbox-recovery-watch.timer", "sharedbox-recovery-check.path"], 30)
+    firewall(cfg, [], remove_all=True)
+    grubenv("unset", "th_try")
+    grubenv("unset", "th_pin")
+    if os.path.isdir("/boot/grub"):
+        update_grub()
+    # the startup images keep a copy of the deadline until they're next rebuilt: inert, because GRUB's rebuilt menu
+    # no longer puts treehouse.recovery=1 on the command line (rebuilding them now could bake in a wrong disk)
+    log("remote recovery removed (keys kept in /etc/sharedbox/recovery)")
+
+
+# ================================================================ main
+
+def main():
+    p = argparse.ArgumentParser(prog="sharedbox-recovery", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    s = p.add_subparsers(dest="cmd", required=True)
+    x = s.add_parser("check")
+    x.add_argument("--repair", action="store_true")
+    x.add_argument("--json", action="store_true")
+    x.add_argument("--quiet", action="store_true")
+    x.add_argument("--alert", action="store_true")
+    x.add_argument("--why", default="")
+    x.set_defaults(fn=cmd_check)
+    x = s.add_parser("restart-gate")
+    x.add_argument("--why", default="schedule")
+    x.add_argument("--delay-min", type=int, default=5)
+    x.add_argument("--no-wait", action="store_true")
+    x.add_argument("--phase", choices=("all", "wait", "announce", "withdraw"), default="all")
+    x.set_defaults(fn=cmd_restart_gate)
+    s.add_parser("setup").set_defaults(fn=lambda cfg, a: setup(cfg))
+    x = s.add_parser("update-gate")
+    x.add_argument("--target", required=True)
+    x.set_defaults(fn=cmd_update_gate)
+    x = s.add_parser("boot-ok")
+    x.add_argument("--now", action="store_true")
+    x.set_defaults(fn=cmd_boot_ok)
+    s.add_parser("heal").set_defaults(fn=cmd_heal)
+    s.add_parser("self-repair").set_defaults(fn=cmd_self_repair)
+    x = s.add_parser("login-alert")
+    x.add_argument("note")
+    x.set_defaults(fn=cmd_login_alert)
+    s.add_parser("watch").set_defaults(fn=cmd_watch)
+    x = s.add_parser("status")
+    x.add_argument("--json", action="store_true")
+    x.set_defaults(fn=cmd_status)
+    x = s.add_parser("probe")
+    x.add_argument("name")
+    x.add_argument("--json", action="store_true")
+    x.set_defaults(fn=cmd_probe)
+    x = s.add_parser("ssh")
+    x.add_argument("name")
+    x.add_argument("cmd", nargs=argparse.REMAINDER)
+    x.set_defaults(fn=cmd_ssh)
+    s.add_parser("peer-op").set_defaults(fn=cmd_peer_op)
+    x = s.add_parser("maintenance")
+    x.add_argument("op", nargs="?", choices=("on", "off", "status"), default="status")
+    x.add_argument("--machine", default="", help="another machine (one that can't announce it, e.g. being reinstalled)")
+    x.add_argument("--hours", type=float, default=0)
+    x.add_argument("--why", default="")
+    x.add_argument("--by", default="")
+    x.add_argument("--json", action="store_true")
+    x.set_defaults(fn=cmd_maintenance)
+    x = s.add_parser("alert")
+    x.add_argument("--test", action="store_true")
+    x.set_defaults(fn=cmd_alert)
+    x = s.add_parser("after-kernel")
+    x.add_argument("kver")
+    g = x.add_mutually_exclusive_group()
+    g.add_argument("--installed", action="store_true")
+    g.add_argument("--removed", action="store_true")
+    x.set_defaults(fn=cmd_after_kernel)
+    x = s.add_parser("generic-images")
+    x.add_argument("--force", action="store_true")
+    x.set_defaults(fn=lambda cfg, a: [log(c) for c in (lambda ch: (generic_images(cfg, ch, a.force), ch)[1])([])])
+    s.add_parser("teardown").set_defaults(fn=cmd_teardown)
+    x = s.add_parser("generator")
+    x.add_argument("dirs", nargs="*")
+    x.set_defaults(fn=cmd_generator)
+    a = p.parse_args()
+    if a.cmd not in ("status", "generator") and os.geteuid() != 0:
+        die("must run as root")
+    cfg = config()
+    a.fn(cfg, a)
+
+
+if __name__ == "__main__":
+    main()

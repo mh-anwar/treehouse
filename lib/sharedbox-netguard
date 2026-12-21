@@ -707,6 +707,12 @@ def act(name, obs):
         if obs.get("dongle", {}).get("usb"):
             usb_reset(obs["dongle"]["usb"])
     elif name == "reboot":
+        # remote recovery: never restart into a startup that won't come back (sharedbox-recovery repairs what it can;
+        # exit 75 = it would still hang, so the machine stays up and reachable on whatever link works)
+        gate = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sharedbox-recovery")
+        if os.path.exists(gate) and run([gate, "check", "--repair", "--quiet", "--why", "net-guard"], 1800)[0] == 75:
+            journal_notice("net-guard: not restarting: the startup chain wouldn't come back (sharedbox-recovery status)")
+            return
         run(["journalctl", "--sync"], 20)
         systemctl("reboot")
 
@@ -838,13 +844,22 @@ def power_state(path=None):
 
 
 def held(power, name, now):
-    """Turned off on purpose by the owner (`box shutdown`, the dashboard's Turn off) and not back on since."""
+    """Turned off on purpose by the owner (`box shutdown`, the dashboard's Turn off) and not back on since, or under
+    planned maintenance (`box maintenance on`): never woken."""
     try:
         import sbpower
     except ImportError as e:  # can't tell a held machine from one that dropped off: wake nobody (fail closed)
         print(f"net-guard: can't read the power holds ({e}); not waking {name}", file=sys.stderr, flush=True)
         return True
-    return sbpower.hold_active(power.get("holds") or {}, power.get("machines") or {}, name, now)
+    if sbpower.hold_active(power.get("holds") or {}, power.get("machines") or {}, name, now):
+        return True
+    # planned maintenance (sharedbox-recovery maintenance; its watch writes who is under it now)
+    try:
+        with open(os.path.join(STATE_DIR, "recovery", "maintenance-view.json")) as f:
+            until = (json.load(f) or {}).get(name)
+        return isinstance(until, (int, float)) and now < until
+    except (OSError, ValueError, AttributeError):
+        return False
 
 
 def wake_macs(rec, power, name):

@@ -1,0 +1,5 @@
+#!/bin/sh
+# systemd generator: in treehouse safe mode (treehouse.safe=1, with fstab=0) every fstab mount but / is optional,
+# so a missing disk can't stop startup. Not in safe mode: nothing.
+grep -qw 'treehouse.safe=1' /proc/cmdline || exit 0
+exec /usr/bin/python3 -I /usr/lib/sharedbox/sharedbox-recovery generator "$@"

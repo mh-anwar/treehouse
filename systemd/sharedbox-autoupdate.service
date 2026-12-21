@@ -8,4 +8,4 @@ Type=oneshot
 Environment=HOME=/root
 ExecStart=/usr/lib/sharedbox/sharedbox-update --auto
 Nice=10
-TimeoutStartSec=1h
+TimeoutStartSec=4h

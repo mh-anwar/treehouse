@@ -129,7 +129,8 @@ def own_keys(authorized_text):
 # ---------- roster ----------
 
 def build_roster(box, box_role, users, serial, now, host_key="", packages=None, power=None, holds=None,
-                 handover=None, public=False, record=None, record_sha=""):
+                 handover=None, public=False, record=None, record_sha="", recovery=None, maintenance=None,
+                 maintenance_for=None):
     """users: {name: {uid, status, home, limits, keys}}. Keys are cleaned here; bad entries dropped.
     packages: {"family": "debian"|"arch", "names": [...]}: system packages installed on request here (tools.local),
     so the other machines install them too and agents find the same tools everywhere.
@@ -141,7 +142,12 @@ def build_roster(box, box_role, users, serial, now, host_key="", packages=None, 
     record: the friend-level copy of this machine's record (sbrecord.public_copy: rosters are readable by every
     account on every machine, so never the full one); left out when the roster would get too big.
     record_sha: the full record's digest: root on the other machines fetches the full record with a signed request
-    (sbpower op "record") when it changes."""
+    (sbpower op "record") when it changes.
+    recovery: this machine's recovery SSH key, host key, port and LAN/link-local addresses and MACs
+    (sharedbox-recovery; checked by sbrecovery.clean_info), so the others can reach it when Tailscale is down.
+    maintenance: this machine's planned-maintenance mark ({at, until, why, cleared}; sbrecovery.clean_mark), so the
+    others don't alert about it, wake it or wait for it, even the ones that were off when it was set.
+    maintenance_for: {machine: mark} marks set here for other machines that can't announce one themselves."""
     out = {}
     for name, u in sorted(users.items()):
         if not NAME_RE.fullmatch(name) or not isinstance(u.get("uid"), int):
@@ -165,6 +171,22 @@ def build_roster(box, box_role, users, serial, now, host_key="", packages=None, 
     h = clean_handover(handover)
     if h:
         doc["handover"] = h
+    if recovery:
+        import sbrecovery
+        info = sbrecovery.clean_info(recovery)
+        if info:
+            doc["recovery"] = info
+    if maintenance:
+        import sbrecovery
+        mark = sbrecovery.clean_mark(maintenance, now)
+        if mark:
+            doc["maintenance"] = mark
+    if isinstance(maintenance_for, dict):
+        import sbrecovery
+        marks = {n: sbrecovery.clean_mark(m, now) for n, m in list(maintenance_for.items())[:32]
+                 if NAME_RE.fullmatch(str(n)) and n != box}
+        if any(marks.values()):
+            doc["maintenance_for"] = {n: m for n, m in marks.items() if m}
     if public:  # the tunnel id it runs (True when it doesn't know it)
         doc["public"] = public if isinstance(public, str) and re.fullmatch(r"[A-Za-z0-9-]{1,64}", public) else True
     if isinstance(record_sha, str) and re.fullmatch(r"[0-9a-f]{64}", record_sha):

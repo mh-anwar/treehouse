@@ -12,7 +12,8 @@
 #
 # This script never restarts or reconfigures sshd, tailscaled or the firewall, and never restarts networking. The
 # one network change: Wi-Fi moves from netplan's single-dongle config to treehouse's any-dongle one (sharedbox-netguard
-# wifi-setup, rolled back by itself if the link doesn't come back).
+# wifi-setup, rolled back by itself if the link doesn't come back). One opt-in addition: with RECOVERY_SSH=on,
+# remote recovery adds its own ufw allow rules for the other machines' addresses (never removes or changes others).
 # It never changes limits of existing users. It installs files, creates the `friends`
 # group, a `sharedbox` system user and an `sbshared` system user/group (shared servers), runs `systemctl daemon-reload`
 # and starts its own units.
@@ -162,7 +163,8 @@ do_ install -d -m 755 "$LIB" "$SHARE" "$ETC"
 # every module in lib/ (a list here once missed a new one, and `box` failed on import)
 for f in "$SRC"/lib/sb*.py; do do_ install -m 644 "$f" "$LIB/$(basename "$f")"; done
 for f in box sharedbox-admin sharedbox-janitor sharedbox-web sharedbox-tools sharedbox-health sharedbox-update \
-         sharedbox-gate sharedbox-tune sharedbox-backup sharedbox-checkq sharedbox-netguard sharedbox-wifi-guard; do
+         sharedbox-gate sharedbox-tune sharedbox-backup sharedbox-checkq sharedbox-recovery \
+         sharedbox-netguard sharedbox-wifi-guard; do
     do_ install -m 755 "$SRC/lib/$f" "$LIB/$f"
 done
 # shell helpers (bin/: not Python, so they stay out of lib/'s lint and compile checks)
@@ -170,6 +172,12 @@ for f in sharedbox-docker sharedbox-heavy sharedbox-agent-guard; do do_ install 
 do_ install -m 755 "$SRC/lib/sharedbox-cmd-guard" "$LIB/sharedbox-cmd-guard"  # Python, so it lives in lib/
 do_ install -m 644 "$SRC/share/AGENTS.md" "$SHARE/AGENTS.md"
 do_ install -m 644 "$SRC/share/HELP.md" "$SHARE/HELP.md"
+# remote recovery (docs/recovery.md): GRUB fallback entries, dracut modules, helper scripts; `sharedbox-recovery
+# setup` below puts them in place
+do_ rm -rf "$SHARE/recovery"
+do_ cp -r "$SRC/share/recovery" "$SHARE/recovery"
+do_ chmod -R u=rwX,go=rX "$SHARE/recovery"
+do_ install -m 644 "$SRC/docs/recovery.md" "$SHARE/recovery.md"
 do_ install -m 755 "$SRC/share/cloudflare-setup.sh" "$SHARE/cloudflare-setup.sh"
 do_ install -m 644 "$SRC/share/skills-follow.py" "$SHARE/skills-follow.py"
 # crash-review rules for every crash watcher (lib/sbcrash.py, a laptop's watchdog); copied to each account's
@@ -530,6 +538,11 @@ do_ systemctl enable sharedbox-tune.service   # every boot; applied right now to
 # Also the no-freeze step: hardware watchdog armed via systemd, earlyoom; kernel panic/lockup -> reboot is in
 # etc/sysctl-nofreeze.conf above. Nothing restarts but earlyoom itself; never reboots.
 do_ "$LIB/sharedbox-tune" apply --install || warn "box tuning (sharedbox-tune apply) didn't fully apply; see \`box tune\`"
+# Remote recovery: the startup chain is checked before every restart; a startup that hangs restarts and GRUB
+# falls back (safe mode, previous kernel, rescue); with RECOVERY_SSH=on the other machines can log in over the
+# LAN when Tailscale is down (its own SSH server and firewall rules, nothing else changes). Rebuilds GRUB's menu,
+# rolled back by itself if the menu stops parsing. Never reboots. RECOVERY=off removes it (docs/recovery.md).
+do_ "$LIB/sharedbox-recovery" setup || warn "remote recovery didn't fully set up (sudo sharedbox-recovery status)"
 do_ systemctl try-restart sharedbox-sata-watch.service   # runs the new code; only watches mounts, changes nothing else
 do_ systemctl restart sharedbox-janitor.timer sharedbox-tools-update.timer   # pick up schedule changes
 do_ systemctl restart sharedbox-provision.path   # pick up new watch paths (it only watches; nothing is interrupted)

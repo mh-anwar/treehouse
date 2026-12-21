@@ -1,0 +1,11 @@
+[Unit]
+Description=treehouse: check the startup chain when fstab, crypttab or GRUB settings change
+
+[Path]
+PathChanged=/etc/fstab
+PathChanged=/etc/crypttab
+PathChanged=/etc/default/grub
+PathChanged=/etc/default/grub.d
+
+[Install]
+WantedBy=multi-user.target

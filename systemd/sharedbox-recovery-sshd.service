@@ -1,0 +1,20 @@
+[Unit]
+Description=treehouse: recovery SSH server (own config; only the other treehouse machines' recovery keys)
+Documentation=file:///usr/share/sharedbox/recovery.md
+After=network.target
+ConditionPathExists=/etc/sharedbox/recovery/sshd_config
+StartLimitIntervalSec=0
+
+[Service]
+ExecStartPre=/bin/mkdir -p -m 0755 /run/sshd
+ExecStartPre=/usr/sbin/sshd -t -f /etc/sharedbox/recovery/sshd_config
+ExecStart=/usr/sbin/sshd -D -e -f /etc/sharedbox/recovery/sshd_config
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+# a restart (a new address to listen on) never cuts a recovery session in progress
+KillMode=process
+RestartSec=5
+OOMScoreAdjust=-1000
+
+[Install]
+WantedBy=multi-user.target treehouse-rescue.target

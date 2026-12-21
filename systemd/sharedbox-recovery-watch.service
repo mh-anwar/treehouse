@@ -1,0 +1,9 @@
+[Unit]
+Description=treehouse: watch the other machines (alert, probe, repair)
+ConditionPathExists=/usr/lib/sharedbox/sharedbox-recovery
+After=network.target tailscaled.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/sharedbox/sharedbox-recovery watch
+TimeoutStartSec=10min

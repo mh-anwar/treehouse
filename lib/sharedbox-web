@@ -1664,8 +1664,6 @@ EVENT_TEXT = {
     "net_guard": "the network check acted: {action}",
     "power_off": "{user} turned {box} off",
     "power_on": "{user} turned {box} on",
-    "reboot_postponed": "the automatic restart waited for agents that were mid-turn",
-    "reboot_scheduled": "the automatic restart went ahead",
     "request_agent": "the request agent looked at {user}'s request",
     "request_agent_failed": "the request agent couldn't decide on {user}'s request; it went to the owner",
     "request_agent_ran": "the request agent did what {user} asked",
@@ -1684,6 +1682,7 @@ EVENT_TEXT = {
     "team_repo_problem": "{user}'s team {team} has a repository problem: {why}",
     "team_repo_replaced": "the team {team}'s repository wasn't safe to keep using, so it was set aside and an empty one put in its place ({why})",
     "treehouse_update_warning": "a treehouse update couldn't get the newest version first and used the copy already on this machine: {warning}",
+    "maintenance": "{user} turned planned maintenance {op} for {machine} (no down alerts or waiting for it)",
     "treehouse_updated": "treehouse was updated to {commit}",
     "treehouse_update_failed": "a treehouse update failed (the update panel in Settings says why)",
     "treehouse_update_rolled_back": "a treehouse update failed its checks; the version before was put back",
@@ -1693,7 +1692,23 @@ EVENT_TEXT = {
     "vuln_scan": "the security scan ran",
     "vuln_scan_failed": "the security scan failed",
     "weekly_clean": "the weekly cleanup ran for {user}",
-
+    "reboot_postponed": "the scheduled restart waited for agents to finish",
+    "reboot_scheduled": "the machine restarted ({why})",
+    "reboot_skipped": "the scheduled restart was skipped (see the recovery notes)",
+    "restart_go": "the machine restarted ({why}) after checking its startup and telling the other machines",
+    "restart_refused": "the machine didn't restart: {reason}",
+    "boot_ok": "the machine started ({stage}, Linux {kernel})",
+    "recovery_alert": "the owner was told: {title}",
+    "recovery_repair": "remote recovery repaired the {what}",
+    "recovery_pin": "the newest kernel failed to start twice, so Linux {kernel} is used for now",
+    "recovery_unpin": "a newer kernel is tried again",
+    "recovery_login": "{by} logged in over recovery SSH",
+    "recovery_firewall": "the recovery SSH firewall rules were updated",
+    "recovery_setup_failed": "remote recovery couldn't set up its {what}",
+    "peer_offline": "{peer} went offline",
+    "peer_back": "{peer} is back online",
+    "recovery_gate_error": "the restart/update check hit an error of its own, so it went ahead unchecked",
+    "update_held": "the treehouse update waited: {because}",
 }
 # logged for the record (or shown elsewhere), never as a line in the activity lists: messages are private
 EVENT_INTERNAL = {"msg"}
@@ -2426,7 +2441,9 @@ EVENT_PLACE = {"user_created": "people#friends", "user_removed": "people#friends
 EVENT_ATTENTION = {"oom_kill", "over_budget", "disk_pressure", "janitor_error", "admin_drop_refused",
                    "shared_drop_refused", "backup_failed", "backup_prune_failed", "backup_records_unusable",
                    "backup_odd_snapshots", "treehouse_update_failed", "treehouse_update_rolled_back",
-                   "main_take_failed", "main_handover_unconfirmed", "vuln_scan_failed", "request_agent_failed"}
+                   "main_take_failed", "main_handover_unconfirmed", "vuln_scan_failed", "request_agent_failed",
+                   "restart_refused", "recovery_setup_failed", "recovery_pin",
+                   "recovery_gate_error"}
 
 
 def events_section(n_events=40):

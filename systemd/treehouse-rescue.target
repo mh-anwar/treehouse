@@ -1,0 +1,12 @@
+[Unit]
+Description=treehouse rescue mode: only the network, SSH, Tailscale and remote recovery
+Documentation=file:///usr/share/sharedbox/recovery.md
+Requires=basic.target
+After=basic.target
+# the firewall first: rescue mode must not be more open than the running system
+Wants=ufw.service nftables.service netfilter-persistent.service
+Wants=network-online.target systemd-networkd.service systemd-resolved.service ssh.service sshd.service
+Wants=tailscaled.service sharedbox-recovery-sshd.service sharedbox-recovery-boot-ok.service
+Wants=sharedbox-netguard.timer sharedbox-wifi-guard.timer sharedbox-recovery-heal.timer getty.target
+Conflicts=rescue.service rescue.target
+AllowIsolate=yes

@@ -1,0 +1,134 @@
+#! /bin/sh
+# treehouse remote recovery: the fallback entries GRUB moves to when a boot doesn't reach the running state
+# (01_treehouse-fallback counts the attempts; docs/recovery.md). Installed by `sharedbox-recovery setup`.
+# Anything unexpected here prints no entries and exits 0: a failing script must never break update-grub (it runs
+# during every kernel install). So the work runs in a child shell with errexit; only its complete output is used.
+if [ "${TH_42_CHILD:-}" != 1 ]; then
+  if th_out=$(TH_42_CHILD=1 /bin/sh -e "$0" "$@"); then
+    [ -z "$th_out" ] || printf '%s\n' "$th_out"
+  else
+    echo "treehouse recovery entries left out (an error above)" >&2
+  fi
+  exit 0
+fi
+set -e
+
+prefix="/usr"
+exec_prefix="/usr"
+datarootdir="/usr/share"
+. "$pkgdatadir/grub-mkconfig_lib" || exit 0
+
+CONF=/etc/sharedbox/recovery/boot.conf
+TH_BOOT_ARGS="panic=10 rd.shell=0 rd.emergency=reboot rd.timeout=300 treehouse.recovery=1"
+TH_SAFE_ARGS="rw rd.hostonly=0 fstab=0 rd.fstab=0 fsck.repair=yes rd.timeout=120 treehouse.safe=1"
+TH_GENERIC_DIR=/boot/treehouse
+TH_FALLBACK=on
+TH_COUNTER=on
+TH_RESCUE=on
+[ -r "$CONF" ] && . "$CONF"
+[ "$TH_FALLBACK" = on ] || exit 0
+
+case "${GRUB_FS}" in xzfs|zfs) exit 0 ;; esac
+
+if ( [ "x${GRUB_DEVICE_UUID}" = "x" ] ) || [ "x${GRUB_DISABLE_LINUX_UUID}" = "xtrue" ] \
+    || ! test -e "/dev/disk/by-uuid/${GRUB_DEVICE_UUID}" \
+    || ( test -e "${GRUB_DEVICE}" && uses_abstraction "${GRUB_DEVICE}" lvm ); then
+  ROOTDEV=${GRUB_DEVICE}
+else
+  ROOTDEV=UUID=${GRUB_DEVICE_UUID}
+fi
+[ -n "$ROOTDEV" ] || exit 0
+if [ "x${GRUB_FS}" = xbtrfs ]; then
+  sub="`make_system_path_relative_to_its_root /`"; sub="${sub#/}"
+  [ -n "$sub" ] && GRUB_CMDLINE_LINUX="rootflags=subvol=${sub} ${GRUB_CMDLINE_LINUX}"
+fi
+
+# newest kernel first, the same order as 10_linux
+list=""
+for f in /boot/vmlinuz-* ; do
+  case "$f" in *.efi.signed|*.old|*.dpkg-*) continue ;; esac
+  if grub_file_is_not_garbage "$f" ; then list="$list $f" ; fi
+done
+[ -n "$list" ] || exit 0
+sorted=`version_sort -r $list 2>/dev/null || echo $list | tr ' ' '\n' | sort -rV`
+newest=`echo "$sorted" | sed -n 1p`
+previous=`echo "$sorted" | sed -n 2p`
+
+boot_rel=`make_system_path_relative_to_its_root /boot`
+[ "$boot_rel" = "/" ] && boot_rel=""
+access=`prepare_grub_to_access_device ${GRUB_DEVICE_BOOT} | grub_add_tab`
+
+# args the normal entries get (the boot args are already there when /etc/default/grub.d/90-treehouse-recovery.cfg
+# is in place; added once otherwise), minus things that only matter for a quiet desktop boot
+all_args="${GRUB_CMDLINE_LINUX} ${GRUB_CMDLINE_LINUX_DEFAULT}"
+for w in ${TH_BOOT_ARGS}; do
+  case " ${all_args} " in *" ${w} "*) ;; *) all_args="${all_args} ${w}" ;; esac
+done
+base_args=`echo "${all_args}" | sed -e 's/\bquiet\b//g; s/\bsplash\b//g; s/\bvt.handoff=[0-9]*//g; s/  */ /g'`
+
+entry () {  # id title kernel-file extra-args
+  id="$1"; title="$2"; kfile="$3"; extra="$4"
+  kver=`basename "$kfile" | sed -e 's,^[^0-9]*-,,'`
+  generic="${TH_GENERIC_DIR}/initrd-generic-${kver}.img"
+  normal=""
+  for i in "/boot/initrd.img-${kver}" "/boot/initrd-${kver}.img" "/boot/initramfs-${kver}.img"; do
+    if test -e "$i"; then normal="$i"; break; fi
+  done
+  if test -e "$generic"; then initrd="$generic"; else initrd="$normal"; fi
+  [ -n "$initrd" ] || return 0
+  krel="${boot_rel}/`basename "$kfile"`"
+  irel=`make_system_path_relative_to_its_root "$initrd"`
+  echo "Found treehouse recovery entry: $title" >&2
+  cat << EOF
+menuentry 'treehouse recovery: ${title}' --class gnu-linux --class os \$menuentry_id_option '${id}' {
+	insmod gzio
+	if [ x\$grub_platform = xxen ]; then insmod xzio; insmod lzopio; fi
+${access}
+	if linux ${krel} root=${ROOTDEV} ro ${base_args} ${extra}; then true; else echo 'treehouse: this kernel can not be loaded; restarting'; reboot; fi
+	if initrd ${irel}; then true; else echo 'treehouse: this startup image can not be loaded; restarting'; reboot; fi
+}
+EOF
+}
+
+normal_entry () {  # a plain entry per kernel, so a known-good kernel can be pinned (grubenv th_pin)
+  kfile="$1"
+  kver=`basename "$kfile" | sed -e 's,^[^0-9]*-,,'`
+  initrd=""
+  for i in "/boot/initrd.img-${kver}" "/boot/initrd-${kver}.img" "/boot/initramfs-${kver}.img"; do
+    if test -e "$i"; then initrd="$i"; break; fi
+  done
+  [ -n "$initrd" ] || return 0
+  krel="${boot_rel}/`basename "$kfile"`"
+  irel=`make_system_path_relative_to_its_root "$initrd"`
+  cat << EOF
+menuentry 'treehouse recovery: Linux ${kver}' --class gnu-linux --class os \$menuentry_id_option 'treehouse-normal-${kver}' {
+	insmod gzio
+${access}
+	if linux ${krel} root=${ROOTDEV} ro ${all_args}; then true; else echo 'treehouse: this kernel can not be loaded; restarting'; reboot; fi
+	if initrd ${irel}; then true; else echo 'treehouse: this startup image can not be loaded; restarting'; reboot; fi
+}
+EOF
+}
+
+entry treehouse-safe "safe mode" "$newest" "${TH_SAFE_ARGS} treehouse.stage=2"
+if [ -n "$previous" ]; then
+  entry treehouse-previous "previous kernel, safe mode" "$previous" "${TH_SAFE_ARGS} treehouse.stage=3"
+else
+  entry treehouse-previous "previous kernel, safe mode" "$newest" "${TH_SAFE_ARGS} treehouse.stage=3"
+fi
+entry treehouse-rescue "rescue mode" "$newest" "${TH_SAFE_ARGS} treehouse.stage=4 systemd.unit=treehouse-rescue.target"
+# stage 5 only with recovery SSH in the image: without it, it's an hour of waiting nobody can use
+if [ "${TH_RESCUE}" = on ]; then
+  entry treehouse-initrd "startup-image rescue" "$newest" "${TH_SAFE_ARGS} treehouse.stage=5 rd.systemd.unit=treehouse-initrd-rescue.target"
+fi
+[ "${TH_COUNTER}" = on ] && cat << EOF
+menuentry 'treehouse recovery: restart (nothing else would start)' --class os --unrestricted \$menuentry_id_option 'treehouse-restart' {
+	echo 'treehouse: no entry could be loaded; restarting'
+	reboot
+}
+EOF
+# a plain entry per kernel, for th_pin only: a normal start leaves GRUB's default (GRUB_DEFAULT, a saved entry,
+# grub-set-default) alone
+normal_entry "$newest"
+if [ -n "$previous" ]; then normal_entry "$previous"; fi
+exit 0
