@@ -317,6 +317,9 @@ class ConvertBios(unittest.TestCase):
         cfg = ("### BEGIN /etc/grub.d/42_x ###\nmenuentry a {\n}\n### END /etc/grub.d/42_x ###\n\n"
                f"### BEGIN {conv.GRUB_D_NIXOS} ###\n{out}### END {conv.GRUB_D_NIXOS} ###\n")
         self.assertNotIn("entries.cfg", conv.strip_block(cfg))
+        before = "### BEGIN /etc/grub.d/42_x ###\nmenuentry a {\n}\n### END /etc/grub.d/42_x ###\n\n"
+        self.assertEqual([x for x in conv.strip_block(cfg).splitlines() if x.strip()],
+                         [x for x in before.splitlines() if x.strip()])
         self.assertIn("menuentry a", conv.strip_block(cfg))
         if GRUB_SCRIPT_CHECK:
             r = subprocess.run([GRUB_SCRIPT_CHECK], input=out, text=True)
@@ -328,6 +331,16 @@ class ConvertBios(unittest.TestCase):
         py = conv.FALLBACK_SH.split("<<'PYEOF'\n", 1)[1].split("\nPYEOF\n", 1)[0]
         compile(py, "nixos-fallback", "exec")
         self.assertIn(f"ExecStart={conv.FALLBACK_SCRIPT}", conv.FALLBACK_UNIT_TEXT)
+
+    def test_previous_system_args_never_carry_nixos_entry_words(self):
+        b = self.tmp / "boot"
+        b.mkdir()
+        (b / "vmlinuz").write_text("k")
+        (b / "initrd.img").write_text("i")
+        line = ("BOOT_IMAGE=/vmlinuz root=/dev/mapper/vg-lv ro panic=10 treehouse.grub=previous treehouse.try= "
+                "treehouse.once=true\n")
+        with patch.object(conv, "grub_cmdline", return_value=line):
+            self.assertEqual(conv.previous_linux(str(b))["args"], "root=/dev/mapper/vg-lv ro panic=10")
 
     def test_bios_configuration(self):
         facts = {"host": "aspenbox", "tz": "UTC", "owner": "pippin", "owner_uid": 1002, "owner_subid": 231072,
