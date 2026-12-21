@@ -450,7 +450,7 @@ def check(cfg, repair=False, why=""):
         # the boot chain is the NixOS configuration's. On a legacy-BIOS machine moved in place /boot is the old
         # system's partition: its kernels, GRUB menu and startup images are never checked or rebuilt from here
         # (docs/nixos.md 7.1)
-        return True, {"ok": True, "problems": [], "note": "NixOS: the boot chain is the NixOS configuration's"}
+        return True, {"ok": True, "problems": [], "fixed": [], "note": "NixOS: the boot chain is the NixOS configuration's"}
     problems, details, fixed = [], {}, []
     kv = kernels()
     details["kernels"] = kv
@@ -470,7 +470,7 @@ def check(cfg, repair=False, why=""):
                    "problems": [{"level": "fatal", "text": "there is no kernel in /boot"}]}
             write_json(CHECK_JSON, res)
             return False, res
-        return True, {"ok": True, "problems": [], "note": "no kernels in /boot (a container?)"}
+        return True, {"ok": True, "problems": [], "fixed": [], "note": "no kernels in /boot (a container?)"}
     rounds = 2 if repair else 1
     for rnd in range(rounds):
         problems, details = [], {"kernels": kv}
