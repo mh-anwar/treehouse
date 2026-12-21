@@ -6,9 +6,10 @@ databases for a task and never stop them (they're told not to: the user may come
 when, for DB_IDLE_STOP_HOURS in a row:
   - nothing connected to the database from outside its own stack (a Supabase or compose stack is one unit: its
     containers talking to each other, healthchecks and loopback don't count), checked every tick (10 min), and
-  - no agent of that account worked on the database's project (Claude Code transcripts, the T3 app's included, are
+  - no agent of that account worked on the database's project: Claude Code transcripts (the T3 app's included) are
     kept per project folder: the stack's folder from its compose/Supabase label, else its name, e.g.
-    shop-api-mongo -> folders with "shop-api"), and
+    shop-api-mongo -> folders with "shop-api"; Codex sessions and Gemini's project folders the same way; any other
+    agent (Antigravity, OpenCode, ...) counts while its session runs in that project (lib/sbagents.py), and
   - no agent of that account is mid-turn in that project right now, and the machine isn't in hackathon mode.
 Other projects' agents don't count: an account with agents busy all day elsewhere still gets its idle databases
 stopped.
@@ -32,6 +33,7 @@ import struct
 import subprocess
 import time
 
+import sbagents
 import sbcommon as sb
 from sbrunning import DB_RE
 
@@ -110,15 +112,11 @@ def _netns(pid):
 
 # ---------- did an agent work on it? ----------
 
-CLAUDE_PROJECTS = os.path.join(".claude", "projects")
 DB_SUFFIX_RE = re.compile(r"[-_.]?(mongo|mongodb|db|database|postgres|postgresql|pg|mysql|mariadb|redis|valkey)$")
 WORKDIR_LABELS = ("com.docker.compose.project.working_dir", "com.supabase.cli.workdir")
 
 
-def encode_path(path):
-    """How Claude Code names a project's transcript folder: the working directory with every other character
-    than letters and digits turned into '-' (/home/a/my_app -> -home-a-my-app)."""
-    return re.sub(r"[^A-Za-z0-9]", "-", path)
+encode_path = sbagents.encode_path
 
 
 def stack_keys(stack, members):
@@ -137,46 +135,17 @@ def stack_keys(stack, members):
     return {k for k in keys if len(k.strip("-")) >= 4}
 
 
-def _newest(d, since, depth=0):
-    newest = 0.0
-    try:
-        it = os.scandir(d)
-    except OSError:
-        return 0.0
-    with it:
-        for e in it:
-            try:
-                if e.is_symlink():
-                    continue
-                if e.is_dir(follow_symlinks=False):
-                    t = _newest(e.path, since, depth + 1) if depth < 3 else 0.0
-                else:
-                    t = e.stat(follow_symlinks=False).st_mtime
-            except OSError:
-                continue
-            if t > newest:
-                newest = t
-                if newest >= since:
-                    return newest
-    return newest
+def stack_workdirs(members):
+    """The stack's project folders, as compose/Supabase recorded them."""
+    return sorted({(m.get("labels") or {}).get(lab).rstrip("/") for m in members for lab in WORKDIR_LABELS
+                   if str((m.get("labels") or {}).get(lab) or "").startswith("/")})
 
 
-def last_agent_write(home, keys, since):
-    """Newest write to the account's Claude Code transcripts (the T3 app's sessions included) in project folders
-    matching `keys`, stopping early at the first one newer than `since`. 0 when none match."""
-    base = os.path.join(home, CLAUDE_PROJECTS)
-    newest = 0.0
-    try:
-        dirs = [e for e in os.scandir(base) if e.is_dir(follow_symlinks=False)]
-    except OSError:
-        return 0.0
-    for e in dirs:
-        if not any(k in e.name for k in keys):
-            continue
-        newest = max(newest, _newest(e.path, since))
-        if newest >= since:
-            break
-    return newest
+def last_agent_write(home, keys, since, now=None, uid=None, workdirs=()):
+    """Newest sign that an agent of the account worked on a project matching `keys` (lib/sbagents.py: Claude
+    transcripts, the T3 app's included, Codex sessions, Gemini's project folders, and now while another agent's
+    session runs there), stopping early at the first one newer than `since`. 0 when none match."""
+    return sbagents.last_project_activity(home, keys, since, now or time.time(), uid, workdirs)
 
 
 def busy_here(uids, keys):
@@ -364,7 +333,7 @@ def run(cfg, users, now=None, dry=False):
             uids, keep = {pw.pw_uid}, keep_list(pw.pw_dir, pw.pw_uid)
             key = f"{acct or 'system'}/{stack}"
             keys = stack_keys(stack, members)
-            agent_at = last_agent_write(pw.pw_dir, keys, since)
+            agent_at = last_agent_write(pw.pw_dir, keys, since, now, pw.pw_uid, stack_workdirs(members))
             rec, stop = decide(state.get(key) or {}, stack, members, outside_clients(members), agent_at, now,
                                hours, keep)
             seen[key] = rec

@@ -254,6 +254,12 @@ DEFAULTS = {
     # database containers nobody used for this long (no outside connection, no agent working on their project)
     # are stopped (lib/sbdbidle.py); 0 = never
     "DB_IDLE_STOP_HOURS": "2",
+    # the smart janitor (lib/sbsweep.py, `sharedbox-janitor sweep` every 2 minutes): what finished agent sessions
+    # left running, test containers whose command is gone, zombie processes, stuck checks. report = only show it
+    # (box janitor, the dashboard); act = also stop what has proof it's a leftover, after its waiting time;
+    # off = don't look. Waiting times: dead for JANITOR_LEFTOVER_MIN minutes and idle, or nobody connected to
+    # it for JANITOR_SERVER_IDLE_HOURS if it listens on a port.
+    "JANITOR_MODE": "report", "JANITOR_LEFTOVER_MIN": "30", "JANITOR_SERVER_IDLE_HOURS": "2",
     # agent scratch in /tmp (RAM): a Claude Code session's scratch folder nothing changed in for this many hours is
     # deleted (a /tmp/.pnpm-store after 12 hours with no pnpm running); the janitor tick, hourly. 0 = never
     "SCRATCH_CLEAN_HOURS": "4",
@@ -1173,13 +1179,14 @@ def reboot_info(cfg, now=None):
 
 # ---------- coding-agent processes ----------
 
-AGENT_PROC_RE = re.compile(r"(?:^|/)(claude|codex|opencode)(?:\.m?js)?$|/claude-code/|/@openai/codex/|/@opencode/|/opencode-ai/")
 _CLK_TCK = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
 
 
 def agent_processes(uids=None, pids=None):
-    """{pid: (uid, agent, cpu_ticks)} for claude/codex/opencode processes, optionally only `uids` / `pids`.
-    Reads /proc only; other users' entries are visible to root (and to themselves)."""
+    """{pid: (uid, agent, cpu_ticks)} for coding-agent processes (every agent lib/sbagents.py knows: Claude, Codex,
+    OpenCode, Antigravity, Gemini, ...), optionally only `uids` / `pids`. Reads /proc only; other users' entries are
+    visible to root (and to themselves)."""
+    import sbagents
     out = {}
     for pid in (pids if pids is not None else os.listdir("/proc")):
         pid = str(pid)
@@ -1192,14 +1199,14 @@ def agent_processes(uids=None, pids=None):
             with open(f"/proc/{pid}/cmdline", "rb") as f:
                 argv = f.read(4096).split(b"\0")[:2]
             with open(f"/proc/{pid}/stat") as f:
-                stat_f = f.read().rsplit(")", 1)[1].split()
-        except OSError:
+                raw = f.read()
+            comm = raw[raw.index("(") + 1:raw.rindex(")")]
+            stat_f = raw.rsplit(")", 1)[1].split()
+        except (OSError, ValueError):
             continue
-        for a in argv:
-            m = AGENT_PROC_RE.search(a.decode(errors="replace"))
-            if m:
-                out[int(pid)] = (uid, m.group(1) or "agent", int(stat_f[11]) + int(stat_f[12]))
-                break
+        agent = sbagents.which(comm, argv)
+        if agent:
+            out[int(pid)] = (uid, agent, int(stat_f[11]) + int(stat_f[12]))
     return out
 
 

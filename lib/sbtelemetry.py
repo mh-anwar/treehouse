@@ -41,6 +41,7 @@ import subprocess
 import sys
 import time
 
+import sbagents
 import sbrunning
 
 HZ = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
@@ -136,12 +137,9 @@ KEYS = {"samples": ("ts", "box"), "disks": ("ts", "box", "mount"), "diskio": ("t
         "events": ("box", "ts", "kind", "user", "unit", "detail")}
 EXPORT_TABLES = RAW_TABLES + HOURLY_TABLES + ("events", "plan_usage")
 
-AGENT_COMMS = {"claude": "claude", "codex": "codex", "opencode": "opencode", "gemini": "gemini",
-               "antigravity": "antigravity", "agy": "antigravity", "aider": "aider", "cursor-agent": "cursor",
-               "goose": "goose", "amp": "amp"}
-# node/bun-run agents show up as `node`: their script path says which one (only the verdict is stored)
-AGENT_ARGV_RE = re.compile(r"(?:^|/)(claude|codex|opencode|gemini|antigravity)(?:\.m?js)?$|/(claude)-code/|"
-                           r"/@openai/(codex)/|/@(opencode)/|/(opencode)-ai/|/@google/(gemini)-cli")
+# which processes are coding agents: lib/sbagents.py, the list every part of treehouse shares. node/bun-run agents
+# show up as `node`: their script path says which one (only the verdict is stored)
+AGENT_COMMS = sbagents.AGENT_COMMS
 INTERPRETERS = re.compile(r"^(node|node-MainThread|nodejs|bun|deno|python\d?(\.\d+)?|ruby|perl|java|php|sh|bash|"
                           r"dash|zsh|uv|npx|npm|pnpm|yarn)$")
 # tool names that may be shown next to an interpreter (`python3 pytest`): an allowlist, so a script's own name,
@@ -297,10 +295,7 @@ def agent_of(comm, argv):
     if a:
         return a
     if INTERPRETERS.match(comm or ""):
-        for arg in argv[1:3]:
-            m = AGENT_ARGV_RE.search(arg)
-            if m:
-                return next((g for g in m.groups() if g), None) or "agent"
+        return sbagents.which("", list(argv[1:3]))
     return None
 
 
