@@ -66,6 +66,22 @@ def read(path):
         return None
 
 
+def in_store(path):
+    """Whether a path leads into /nix/store: it comes from the machine's NixOS configuration, so it changes with
+    every update and nobody edits it in place."""
+    return os.path.realpath(path).startswith("/nix/store/")
+
+
+def nosuid_mounts():
+    """Where filesystems are mounted without setuid: a setuid file there gives nobody anything."""
+    out = []
+    for line in (read("/proc/self/mounts") or "").splitlines():
+        f = line.split()
+        if len(f) > 3 and f[1] != "/" and "nosuid" in f[3].split(","):
+            out.append(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), f[1]))
+    return out
+
+
 def sha(path):
     try:
         with open(path, "rb") as f:
@@ -317,12 +333,12 @@ class Audit:
         hashes = {}
         for pat in WATCHED + (WATCHED_ARCH if distro.current() == "arch" else []):
             for p in glob.glob(pat):
-                if os.path.isfile(p):
+                if os.path.isfile(p) and not in_store(p):
                     hashes[p] = sha(p)
         prev = self.baseline.get("watched")
         if prev is not None:
             changed = sorted(p for p in hashes if prev.get(p) != hashes[p])
-            gone = sorted(p for p in prev if p not in hashes)
+            gone = sorted(p for p in prev if p not in hashes and not in_store(p))
             for p in changed:
                 if ours(p):  # treehouse's own services, or a vendor source its installs add (shows in the update log)
                     continue
@@ -338,9 +354,11 @@ class Audit:
         self.new_baseline["watched"] = hashes
 
     def check_setuid(self):
-        rc, out = run(["find", "/", "-xdev", "(", "-path", "/proc", "-o", "-path", "/sys", "-o",
-                       "-path", "/home/*/.local/share/docker", "-o", "-path", "/var/lib/docker", "-o",
-                       "-path", "/snap", ")", "-prune", "-o", "-type", "f", "(", "-perm", "-4000", "-o",
+        # Nix never keeps a setuid file in its store, and the store is most of the files on a NixOS disk
+        skip = ["/proc", "/sys", "/home/*/.local/share/docker", "/var/lib/docker", "/snap", "/nix/store",
+                *(re.sub(r"([\\*?\[])", r"\\\1", m) for m in nosuid_mounts())]
+        paths = [a for p in skip for a in ("-o", "-path", p)][1:]
+        rc, out = run(["find", "/", "-xdev", "(", *paths, ")", "-prune", "-o", "-type", "f", "(", "-perm", "-4000", "-o",
                        "-perm", "-2000", ")", "-printf", "%U %m %p\\n"], timeout=600)
         if rc == -1:  # timed out: keep the old baseline rather than flag every setuid file as new next time
             self.new_baseline["setuid"] = self.baseline.get("setuid") or {}
@@ -482,6 +500,8 @@ class Audit:
             self.add("apparmor", "medium", "AppArmor is disabled")
 
     def check_updates(self):
+        if distro.current() == "nixos":
+            return self.check_updates_nixos()
         if distro.current() == "arch":
             return self.check_updates_arch()
         # Debian/Ubuntu (and, as before, anything that isn't Arch)
@@ -500,6 +520,19 @@ class Audit:
         au = distro.auto_updates("debian")
         if not au["enabled"]:
             self.add("unattended", "medium", "unattended security upgrades are not enabled", "", au["fix"])
+
+    def check_updates_nixos(self):
+        """The system's packages, treehouse and the kernel all arrive with treehouse's own nightly update."""
+        on = (self.cfg.get("AUTO_UPDATE") or "1").strip().lower() not in ("0", "no", "off", "false")
+        self.facts["auto_updates"] = "every night, with treehouse's update" if on else "off"
+        if not on:
+            self.add("unattended", "medium", "automatic updates are off, so security fixes wait for someone to update",
+                     "", "turn automatic updates on, or update by hand every week")
+        age = distro.reboot_required("nixos")
+        if age is not None:
+            self.facts["reboot_required_days"] = round(age, 1)
+            if age > 3:
+                self.add("reboot", "medium", f"reboot pending for {age:.0f} days (kernel fixes not active)")
 
     def check_updates_arch(self):
         """Arch has no unattended upgrades (and unattended full upgrades are risky), so the owner is
