@@ -2417,7 +2417,7 @@ def janitor_set(cfg, req, by):
     if op not in ("act", "report"):
         return {"ok": False, "error": "Choose whether the cleanup may stop leftovers or only report them."}
     sb.set_config({"JANITOR_MODE": op})
-    sb.log_event("janitor_mode", by, mode=op)
+    sb.log_event("janitor_mode", by, mode="stop leftovers by itself" if op == "act" else "only report")
     return {"ok": True, "mode": op, "message": (
         "Cleanup now stops what finished agent sessions left behind, after its waiting time. Terminals, editors, "
         "databases and anything busy are still only shown." if op == "act" else

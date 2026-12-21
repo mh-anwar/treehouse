@@ -1319,7 +1319,12 @@ def cmd_sweep(cfg, a):
             sweep_log_append(rec)   # at once: a pass killed later (its time limit) still has the record
             print(f"{pw.pw_name}: {it['rule']} {it.get('unit') or it.get('cid', '')[:12]}: {what}")
             if done:
-                sb.log_event("janitor_" + it["rule"].replace("-", "_"), pw.pw_name, mem=rec["mem"])
+                if it["rule"] == "job-container":
+                    sb.log_event("janitor_container_stopped", pw.pw_name, mem=rec["mem"])
+                elif it["rule"] == "zombies":
+                    sb.log_event("janitor_zombies_nudged", pw.pw_name)
+                else:
+                    sb.log_event("janitor_leftover_stopped", pw.pw_name, mem=rec["mem"])
                 it["_done"] = True
     if a.dry_run:
         for uid, items in found.items():
