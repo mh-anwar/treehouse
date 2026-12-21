@@ -716,6 +716,59 @@ let
       assert after == before, f"a test changed this machine's units: {set(after.split()) ^ set(before.split())}"
     '';
   };
+  # What an account can do without the owner or root: servers that outlive the login, and its own Docker.
+  accountsTest = pkgs.testers.runNixOSTest {
+    name = "treehouse-accounts";
+    nodes.machine = {
+      imports = [ treehouseModule ];
+      virtualisation = { memorySize = 3072; cores = 4; diskSize = 4096; };
+      services.treehouse = {
+        enable = true;
+        owner = "ada";
+        devbox.profile = "minimal";
+        recovery.enable = false;    # boots without a boot loader: only the running system matters here
+        rescue.enable = false;
+        memory.swapSizeGB = 0;
+        settings = { WEB_BIND = "127.0.0.1"; AUTO_UPDATE = "0"; };
+      };
+      services.smartd.enable = lib.mkForce false;
+    };
+    testScript = let
+      image = pkgs.dockerTools.buildImage {
+        name = "hello"; tag = "test";
+        copyToRoot = [ pkgs.pkgsStatic.busybox ];
+      };
+    in ''
+      def as_bob(cmd):
+          return machine.succeed(f"su - bob -c 'export XDG_RUNTIME_DIR=/run/user/$(id -u); {cmd}' 2>&1")
+
+      machine.wait_for_unit("multi-user.target")
+
+      with subtest("the owner's servers run without a login"):
+          machine.wait_until_succeeds("test -e /var/lib/systemd/linger/ada")
+          machine.wait_until_succeeds("systemctl is-active user@$(id -u ada).service")
+
+      with subtest("a friend sets up their own Docker, and it is back after a restart"):
+          machine.wait_until_succeeds("test \"$(systemctl show -p ActiveState --value treehouse-setup.service)\" = active", timeout=600)
+          machine.succeed("ssh-keygen -q -t ed25519 -N ''\'\' -f /root/bob && sharedbox-admin add bob --key \"$(cat /root/bob.pub)\"")
+          machine.wait_until_succeeds("systemctl is-active user@$(id -u bob).service")
+          machine.fail("su - bob -c 'test -w /run/docker.sock'")
+          print(as_bob("dockerd-rootless-setuptool.sh install"))
+          host = "export DOCKER_HOST=unix://$XDG_RUNTIME_DIR/docker.sock; "
+          assert "rootless" in as_bob(host + "docker info")
+          as_bob(host + "docker load < ${image}")
+          assert "from a container" in as_bob(host + "docker run --rm hello:test /bin/echo from a container")
+          assert "/nix/store" not in as_bob("grep ExecStart ~/.config/systemd/user/docker.service")
+          machine.succeed("pgrep -u bob -f '^[^ ]*pasta'")
+          as_bob(host + "docker run -d --name web -p 8099:80 hello:test /bin/httpd -f -h /bin")
+          machine.wait_until_succeeds("curl -fsS -o /dev/null http://127.0.0.1:8099/echo")
+          machine.shutdown()
+          machine.wait_for_unit("multi-user.target")
+          machine.wait_until_succeeds("systemctl is-active user@$(id -u bob).service")
+          machine.wait_until_succeeds("systemctl --user -M bob@ is-active docker.service")
+          assert "from a container" in as_bob(host + "docker run --rm hello:test /bin/echo from a container")
+    '';
+  };
 in
 {
   vm-basics = mkTest "basics" [ "basics" ] [ "extrapkg" ];
@@ -728,4 +781,5 @@ in
   vm-rescue-image = rescueImageTest;
   vm-moved-drive = movedDriveTest;
   vm-unit-suite = unitSuiteTest;
+  vm-accounts = accountsTest;
 }

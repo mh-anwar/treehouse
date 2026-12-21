@@ -258,7 +258,8 @@ are on, backups, `sharedbox-tune apply`, agent rules). The same code runs on eve
 udev rules, sshd, journald, limits, GRUB, apt, AppArmor); `box tune` still reports all of them.
 
 **Accounts made at runtime survive rebuilds.** Users stay mutable (`useradd` from invites and federation
-works). Linger is left alone (`users.manageLingering = false`), and the subordinate uid/gid ranges of runtime
+works). Linger is left alone (`users.manageLingering = false`; a unit turns the owner's on once, so their servers
+run without a login), and the subordinate uid/gid ranges of runtime
 accounts are saved and merged back after every switch. New accounts get the real bash path
 (`/run/current-system/sw/bin/bash`; sshd refuses envfs's `/bin/bash`). The owner keeps their uid; treehouse's
 service accounts and groups get free ids picked by NixOS (kept in `/var/lib/nixos/uid-map`), except on a
@@ -452,6 +453,7 @@ such a machine over.
 | `moved-drive` | A promoted machine whose removable path holds a shim + fbx64 stand-in for the old system: with empty NVRAM it lands on the old system (the bug); after a switch, empty NVRAM boots NixOS and the firmware entry is re-created; fbx64's entry ahead of it is moved back; the old system boots from the menu; a full EFI partition leaves the old loader intact |
 | `unit-suite` | The unit suite and the gate test pass when the owner runs them on a treehouse machine, and change none of its units |
 | `vm-builders` | Two machines, real `fed-sync`: an ordinary account's build runs on the bigger one and its result comes back, a failing build fails once, fetches stay, that account can't use the key or name a builder, a machine that dies during a build |
+| `accounts` | The owner's servers run without a login; a friend sets up their own Docker, runs a container and reaches its published port, and all of it is back after a restart |
 | `convert` | An Ubuntu-like VM with treehouse data: harden, prepare (boot order and old EFI files unchanged), one-time boots return to the old system, the trial NixOS sees the same homes, host keys and accounts, promote |
 
 ## 10. Known limits

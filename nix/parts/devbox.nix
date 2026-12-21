@@ -11,9 +11,17 @@ let
     "nvme-cli" "efibootmgr" "dmidecode" "lm_sensors" "sysstat" "xvfb-run" "chromium"
     "biome" "oxlint" "ruff" "ast-grep" "actionlint" "typos" "duckdb" "yq-go"
   ];
-  # /usr/bin/dockerd-rootless.sh (Docker's rootless setup names it so) -> nixpkgs' wrapper
-  dockerdRootlessSh = pkgs.runCommand "dockerd-rootless-sh" { } ''
-    mkdir -p $out/bin; ln -s ${config.virtualisation.docker.package}/bin/dockerd-rootless $out/bin/dockerd-rootless.sh
+  # Rootless Docker for accounts outside the docker group: nixpkgs' wrapper under the name Docker's setup looks for
+  # (dockerd-rootless.sh), and Docker's own setup tool, which nixpkgs leaves out. The tool's unit starts
+  # dockerd-rootless.sh from /run/current-system/sw/bin, so it follows every update. It tries iptables and rootlesskit
+  # itself first (dockerd's wrapper brings its own), and here neither is on anyone's PATH.
+  dockerRootless = let docker = config.virtualisation.docker.package; in pkgs.runCommand "docker-rootless" { } ''
+    mkdir -p $out/bin; ln -s ${docker}/bin/dockerd-rootless $out/bin/dockerd-rootless.sh
+    tool=$out/bin/dockerd-rootless-setuptool.sh
+    install -m 0755 ${docker.moby.src}/contrib/dockerd-rootless-setuptool.sh $tool
+    substituteInPlace $tool --replace-fail 'PATH=$PATH:/sbin:/usr/sbin command -v iptables' \
+      'PATH=$PATH:${pkgs.iptables}/bin command -v iptables' \
+      --replace-fail 'if ! rootlesskit true' 'if ! ${pkgs.rootlesskit}/bin/rootlesskit true'
   '';
   full = [
     "ffmpeg" "imagemagick" "poppler-utils" "ghostscript" "qpdf" "pandoc" "tesseract" "exiftool" "libreoffice"
@@ -56,7 +64,7 @@ in
     # no equivalent (nix-shell -p for compiling against system libraries).
     environment.systemPackages = map (n: lib.getAttrFromPath (lib.splitString "." n) pkgs)
       (lib.filter (n: lib.hasAttrByPath (lib.splitString "." n) pkgs) (minimal ++ lib.optionals (cfg.profile == "full") full))
-      ++ lib.optional config.virtualisation.docker.enable dockerdRootlessSh;
+      ++ lib.optional config.virtualisation.docker.enable dockerRootless;
     fonts.packages = lib.optionals (cfg.profile == "full") (with pkgs; [ noto-fonts noto-fonts-color-emoji noto-fonts-cjk-sans dejavu_fonts liberation_ttf ]);
     # Prebuilt Python wheels (numpy, torch), npm modules with native parts and the like look for libstdc++, zlib
     # and friends where a normal Linux has them: every account's programs (shells, `box serve`, T3 and what it
@@ -69,13 +77,16 @@ in
       enable = lib.mkDefault true;
       autoPrune.enable = true;
     };
-    # Rootless Docker an account set up itself (Docker's own dockerd-rootless-setuptool.sh, or carried over from
-    # another distro): its user unit runs /usr/bin/dockerd-rootless.sh, which resolves through envfs to nixpkgs'
+    # Rootless Docker an account set up itself (dockerd-rootless-setuptool.sh above, or carried over from another
+    # distro): its user unit runs /usr/bin/dockerd-rootless.sh, which resolves through envfs to nixpkgs'
     # wrapper (rootlesskit, slirp4netns, fuse-overlayfs on its PATH), and newuidmap/newgidmap must be the setuid
     # ones in /run/wrappers/bin, first in PATH even when the unit sets its own.
     systemd.user.services.docker = lib.mkIf (config.virtualisation.docker.enable && !config.virtualisation.docker.rootless.enable) {
       overrideStrategy = "asDropin";
       environment.PATH = lib.mkForce "/run/wrappers/bin:/usr/local/bin:/run/current-system/sw/bin:/usr/bin:/bin";
+      # 5-10x the container network speed of the default, slirp4netns; pasta needs the "implicit" port driver
+      environment.DOCKERD_ROOTLESS_ROOTLESSKIT_NET = "pasta";
+      environment.DOCKERD_ROOTLESS_ROOTLESSKIT_PORT_DRIVER = "implicit";
     };
   };
 }
