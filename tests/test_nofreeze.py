@@ -33,7 +33,7 @@ def load(name, path):
 
 tune = load("sbtune_nofreeze", os.path.join(LIB, "sharedbox-tune"))
 health = load("sbhealth_nofreeze", os.path.join(LIB, "sharedbox-health"))
-box = load("box_nofreeze", os.path.join(LIB, "box"))
+box = sbtestenv.load_box()
 
 ok = subprocess.CompletedProcess
 

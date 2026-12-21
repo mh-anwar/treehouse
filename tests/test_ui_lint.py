@@ -1,5 +1,5 @@
 """No internal names in what people read: the dashboard's text (lib/sharedbox-web), what `box` prints or answers
-(lib/box), and the answers root sends back to pages and commands (lib/sharedbox-admin). Config keys, `sudo` commands,
+(lib/sbbox*.py), and the answers root sends back to pages and commands (lib/sharedbox-admin). Config keys, `sudo` commands,
 "sharedbox", "provisioner" and raw error strings belong in logs and code, never in a sentence for a person
 (docs/glossary.md). Stdlib only:  python3 -m unittest discover -s tests -v"""
 
@@ -74,7 +74,7 @@ def web_texts(path):
 
 
 def said_texts(path, keys=("error", "message", "note", "hint"), calls=True):
-    """What a CLI or root answer says to a person: print()/sys.exit()/fail() arguments (calls=True: lib/box, which
+    """What a CLI or root answer says to a person: print()/sys.exit()/fail() arguments (calls=True: sbbox*.py, which
     friends' agents relay), and "error"/"message" values (root's answers, which pages and `box` show as they are).
     sharedbox-admin's own prints go to the owner's root terminal, so they aren't checked."""
     with open(os.path.join(LIB, path)) as f:
@@ -86,7 +86,7 @@ def said_texts(path, keys=("error", "message", "note", "hint"), calls=True):
             name = f.id if isinstance(f, ast.Name) else f.attr if isinstance(f, ast.Attribute) else ""
             if name in ("exit", "fail") or name == "print" and not any(
                     isinstance(k.value, ast.Attribute) and getattr(k.value, "attr", "") == "stderr" and
-                    path != "box" for k in n.keywords):
+                    not path.startswith("sbbox") for k in n.keywords):
                 for a in n.args:
                     out += [(n.lineno, s) for s in strings_in(a)]
         if isinstance(n, ast.Raise) and isinstance(n.exc, ast.Call) and isinstance(n.exc.func, ast.Name) \
@@ -115,7 +115,9 @@ class NoInternalNames(unittest.TestCase):
             self.check(web_texts(path), os.path.relpath(path, ROOT))
 
     def test_box_messages(self):
-        self.check(said_texts("box"), "lib/box")
+        for path in sbtestenv.BOX_FILES:
+            name = os.path.basename(path)
+            self.check(said_texts(name), "lib/" + name)
 
     def test_root_answers(self):
         self.check(said_texts("sharedbox-admin", calls=False), "lib/sharedbox-admin")

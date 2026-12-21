@@ -127,7 +127,7 @@ class Pass(unittest.TestCase):
 
 class Fixer(unittest.TestCase):
     def test_copies_go_only_from_machines_that_answered(self):
-        box = load("box_linkfix", os.path.join(LIB, "box"))
+        box = sbtestenv.load_box()
         tmp = tempfile.mkdtemp(prefix="sblinkfix-home-")
         self.addCleanup(shutil.rmtree, tmp, True)
         old = box.crash_home

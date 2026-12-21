@@ -191,7 +191,7 @@ class Alerts(unittest.TestCase):
         self.assertEqual(health.vuln_problems(), p)                    # same text while nothing changes (dedup)
         self.assertIn("hasn't run", health.vuln_problems(now=time.time() + 4 * 86400)[0][1])
 
-        box = load("box_vulns", os.path.join(ROOT, "lib", "box"))
+        box = sbtestenv.load_box()
         rep = {"findings": FINDINGS}
         mine = box.vulns_view(rep, "ada", admin=False)                 # the machine's tools and ada's own
         self.assertEqual([r["name"] for r in mine], ["vite", "tar"])

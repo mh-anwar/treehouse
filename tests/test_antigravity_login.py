@@ -1,8 +1,6 @@
 """`box`'s Antigravity sign-in check: the token file must have something in it, and `antigravity models` must not ask
 to sign in (a "signed out" answer is kept per version of the file, a "signed in" one for a few minutes). A fake `antigravity` on the account's PATH, no network."""
 
-import importlib.machinery
-import importlib.util
 import os
 import shutil
 import sys
@@ -16,11 +14,7 @@ import sbtestenv  # noqa: E402,F401  (first: shared conf/state for the run)
 TMP = tempfile.mkdtemp(prefix="sbagy-")
 _home, os.environ["HOME"] = os.environ.get("HOME"), TMP
 
-loader = importlib.machinery.SourceFileLoader("box_agy", os.path.join(LIB, "box"))
-box = importlib.util.module_from_spec(importlib.util.spec_from_loader("box_agy", loader))
-_argv, sys.argv = sys.argv, ["box"]
-loader.exec_module(box)
-sys.argv = _argv
+box = sbtestenv.load_box()
 if _home is not None:
     os.environ["HOME"] = _home
 

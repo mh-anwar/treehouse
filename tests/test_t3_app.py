@@ -2,8 +2,6 @@
 Stdlib only, no T3 needed.
     python3 -m unittest discover -s tests -v"""
 
-import importlib.machinery
-import importlib.util
 import os
 import shutil
 import sys
@@ -19,11 +17,7 @@ import sbtestenv  # noqa: E402,F401  (first: shared conf/state for the run)
 TMP = tempfile.mkdtemp(prefix="sbt3-")
 os.environ["HOME"] = TMP
 
-loader = importlib.machinery.SourceFileLoader("box_t3", os.path.join(LIB, "box"))
-box = importlib.util.module_from_spec(importlib.util.spec_from_loader("box_t3", loader))
-_argv, sys.argv = sys.argv, ["box"]
-loader.exec_module(box)
-sys.argv = _argv
+box = sbtestenv.load_box()
 
 
 def tearDownModule():

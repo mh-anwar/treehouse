@@ -4,8 +4,6 @@ group for that provider, and `box login KEY --share-with` moves a machine betwee
     python3 -m unittest tests.test_account_groups -v"""
 
 import argparse
-import importlib.machinery
-import importlib.util
 import io
 import json
 import os
@@ -22,11 +20,7 @@ import sbtestenv  # noqa: E402,F401  (first: shared conf/state for the run)
 
 TMP = tempfile.mkdtemp(prefix="sbaccounts-")
 _home, os.environ["HOME"] = os.environ.get("HOME"), TMP
-loader = importlib.machinery.SourceFileLoader("box_account_groups", os.path.join(ROOT, "lib", "box"))
-box = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
-_argv, sys.argv = sys.argv, ["box"]
-loader.exec_module(box)
-sys.argv = _argv
+box = sbtestenv.load_box()
 if _home is not None:
     os.environ["HOME"] = _home
 

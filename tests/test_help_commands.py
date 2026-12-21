@@ -34,7 +34,7 @@ def load(name, path):
     return mod
 
 
-box = load("box_helpcmds", os.path.join(LIB, "box"))
+box = sbtestenv.load_box()
 if _home is not None:
     os.environ["HOME"] = _home
 

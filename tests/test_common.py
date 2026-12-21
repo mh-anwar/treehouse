@@ -208,8 +208,8 @@ class LockFiles(unittest.TestCase):
                 for n, line in enumerate(f, 1):
                     if re.search(r"\bopen\([^)]*(LOCK|lock)[^)]*,\s*\"(a|w|a\+)\"\)", line):
                         bad.append(f"{os.path.basename(path)}:{n}")
-        # box's skills-repo lock lives in the account's own home: no other account can open it
-        self.assertEqual([b for b in bad if not b.startswith("box:")], [])
+        # the skills-repo lock lives in the account's own home: no other account can open it
+        self.assertEqual([b for b in bad if not b.startswith("sbboxskills.py:")], [])
 
     def _set(self, conf):
         sb.set_config({"BOX_ROLE": "secondary"}, path=conf)
