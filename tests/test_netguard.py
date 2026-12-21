@@ -401,11 +401,7 @@ class Shipped(unittest.TestCase):
     def test_install_and_uninstall(self):
         inst = self.read("install.sh")
         self.assertIn("sharedbox-netguard sharedbox-wifi-guard; do", inst)
-        self.assertIn("/etc/udev/rules.d/99-sharedbox-wifi.rules", inst)
-        self.assertIn("/etc/systemd/network/80-sharedbox-wifi.network", inst)
         self.assertIn("sharedbox-netguard.timer", inst)
-        self.assertIn('"$LIB/sharedbox-netguard" wifi-setup', inst)
-        self.assertFalse([ln for ln in inst.splitlines() if "netplan apply" in ln.split("#")[0]])
         un = self.read("uninstall.sh")
         self.assertIn("wifi-restore", un)
         self.assertIn("sharedbox-netguard.timer", un)

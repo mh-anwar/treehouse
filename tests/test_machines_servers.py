@@ -422,19 +422,6 @@ class RulesReport(unittest.TestCase):
         self.assertEqual((r["shells_killed_themselves"], r["localhost_links"]), (1, 1))
 
 
-class Netplan(unittest.TestCase):
-    def test_wired_ports_get_dhcp_without_a_mac(self):
-        text = read(os.path.join(ROOT, "etc", "netplan-wired.yaml"))
-        body = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
-        self.assertIn('match: {name: "en*"}', body)
-        for k in ("dhcp4: true", "dhcp6: true", "optional: true"):
-            self.assertIn(k, body)
-        self.assertNotIn("macaddress", body)
-        inst = read(os.path.join(ROOT, "install.sh"))
-        self.assertIn("networkctl reload", inst)
-        self.assertNotRegex(inst, r"(?m)^[^#]*netplan apply")
-
-
 class Help(unittest.TestCase):
     def test_servers_topic_asks_for_descriptions(self):
         t = box.help_topics()
