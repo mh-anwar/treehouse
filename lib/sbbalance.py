@@ -1,17 +1,15 @@
-"""Agent balancing: new T3 threads and delegates start on a machine with room when this one is struggling.
+"""Agent balancing: is this machine struggling, which T3 links it has, and `box pick`.
 
-  box pick [--json]       is this machine struggling, and where new agent threads should start (with the T3
-                          environmentId of that machine, for T3's orchestration tools)
-  box _balance-hook       Claude Code PreToolUse hook on T3's thread-starting tools that can start elsewhere
-                          (delegate_task with isolation "worktree", t3_thread_launch); see hook_decide()
+  box pick [--json]       where a new agent session should start now (with the T3 environmentId of that machine), and
+                          whether this machine is struggling
+
+lib/sbplace.py places every session an agent starts (the PreToolUse hook, `box balance`) with these signals.
 
 Why a hook and not a T3 setting (docs/multibox.md, "Agent balancing"): T3 has no server-side setting for the machine
 new threads start on. Its own load balancing (Settings > Environments > Load balancing) is a client setting kept in
 the browser or desktop app, off by default, and only applies to threads a person starts in a project that exists on
 several machines. What treehouse can own is the agents: every thread or delegate an agent starts goes through a T3
-tool, and Claude Code lets a hook see (and refuse) each call before it runs. Only calls that can start on another
-machine are asked about: a delegate with isolation "shared" (T3's default) and create_threads ("new top-level threads
-in this checkout") work in this machine's checkout, which the other machine doesn't have.
+tool, and Claude Code lets a hook see and rewrite each call before it runs.
 
 "Struggling" (struggle_reasons) is any of, with thresholds from sharedbox.conf:
   memory pressure   /proc/pressure/memory some avg60 >= BALANCE_MEM_PSI (%): tasks stall waiting for memory
@@ -26,7 +24,7 @@ doesn't flap while load hovers at a threshold. The state is per account (~/.shar
 samples when its agents ask, so a state older than the calm window, from before a reboot or from a clock that went
 back is dropped and the current sample is judged alone. Reasons always describe the current numbers.
 
-Stdlib only. Pure functions (signals in, decisions out) so the thresholds, hysteresis, pick and hook are unit-tested
+Stdlib only. Pure functions (signals in, decisions out) so the thresholds and hysteresis are unit-tested
 without /proc, the network or T3.
 """
 
@@ -39,12 +37,10 @@ import time
 
 STATE_REL = os.path.join(".sharedbox", "balance.json")
 ENVS_REL = os.path.join(".sharedbox", "t3-envs.json")
-HOOK_REL = os.path.join(".sharedbox", "balance-hook.json")
 ENVS_TTL = 300            # linked machines and whether each answers: read again after 5 minutes (~2 s, only while
                           # this machine is struggling); a failed read is never cached
-RETRY_WINDOW = 1800       # after a refusal, the session's calls of that tool within this many seconds run here
-HOOK_TOOLS = ("delegate_task", "t3_thread_launch")
-HOOK_MATCHER = r"mcp__.*__(delegate_task|t3_thread_launch)"
+HOOK_MATCHER_OLD = r"mcp__.*__(delegate_task|t3_thread_launch)"
+HOOK_MATCHER = r"mcp__.*__(delegate_task|t3_thread_launch|create_threads)"      # lib/sbplace.py TOOLS
 BOOT_ID = "/proc/sys/kernel/random/boot_id"
 
 
@@ -256,38 +252,32 @@ def peer_reasons(cfg, sig):
     return struggle_reasons(sig, thresholds(cfg, sig.get("ncpu") or 1, sig.get("mem_total") or 0))
 
 
-def choose(here, struggling, peers, cfg):
-    """Where new agent threads should start. peers: [{"name", "score", "signals", "env"}] (score from
-    sbmulti.score, env = T3 environmentId or ""). Here, unless here is struggling and a peer has a T3 link, room
-    (score > 0) and isn't struggling itself; then the roomiest such peer. Returns (name, peer or None)."""
-    if not struggling:
-        return here, None
-    ok = [p for p in peers if p.get("env") and (p.get("score") or 0) > 0 and not peer_reasons(cfg, p.get("signals"))]
-    best = max(ok, key=lambda p: p["score"], default=None)
-    return (best["name"], best) if best else (here, None)
-
-
 def pick(sb, cfg, user, home, now=None, refresh_envs=False):
-    """Sample here; when struggling, ask the other machines (in parallel, no SSH) and choose. A dict for --json."""
+    """Where a new agent session should start now, by the same numbers and rule as the hook (lib/sbplace.py), but
+    without looking at a particular project. A dict for --json."""
     import sbmulti
+    import sbplace
+    now = now or time.time()
     st, sig, th = sample(sb, cfg, home, now)
-    out = {"here": "", "struggling": st["struggling"], "why": st["why"], "signals": sig, "thresholds": th,
-           "pick": "", "environmentId": "", "peers": []}
-    boxes = sb.boxes(cfg)
-    here = sbmulti.self_name_of(sb, boxes)
-    out["here"] = out["pick"] = here
-    if not st["struggling"] or not enabled(cfg) or len(boxes) < 2:
+    w = sbplace.World(sb, cfg, user, home)
+    here = w.here()
+    out = {"here": here, "struggling": st["struggling"], "why": st["why"], "signals": sig, "thresholds": th,
+           "pick": here, "environmentId": "", "room": None, "peers": []}
+    if not enabled(cfg) or len(w.boxes) < 2:
         return out
-    rows, here = sbmulti.survey(sb, cfg, user, home, check_ssh=False)
-    envs, _ = t3_envs(sb, home, now, refresh_envs)
-    ids = env_map(envs, {r["name"]: r["ip"] for r in rows if not r["here"]})
-    peers = [{"name": r["name"], "score": r["score"], "signals": peer_signals(r["data"]) or {},
-              "env": ids.get(r["name"], ""), "why": r["why"]} for r in rows if not r["here"]]
-    name, best = choose(here, True, peers, cfg)
-    out.update(here=here, pick=name, environmentId=(best or {}).get("env", ""),
-               peers=[{k: p[k] for k in ("name", "score", "env", "why")} |
-                      {"struggling": peer_reasons(cfg, p["signals"])} for p in peers])
-    return out
+    if refresh_envs:
+        t3_envs(sb, home, now, True)
+    rows, envs = w.numbers(here, []), w.envs()
+    room = sbplace.rooms([r for r in rows if r["data"]], w.speeds(), sbplace.pending(sbplace.read_log(home), now),
+                         sbmulti.PENDING_CORES)
+    for r in rows:
+        if r["name"] != here:
+            out["peers"].append({"name": r["name"], "score": room.get(r["name"], 0.0), "env": envs.get(r["name"], ""),
+                                 "why": "" if r["data"] else "doesn't answer",
+                                 "struggling": peer_reasons(cfg, peer_signals(r["data"]))})
+    fit = {p["name"] for p in out["peers"] if p["env"] and not p["why"] and not p["struggling"]}
+    to = sbplace.choose(here, room, fit, st["struggling"])
+    return {**out, "room": room.get(here), "pick": to, "environmentId": envs.get(to, "") if to != here else ""}
 
 
 def pick_text(p):
@@ -295,79 +285,33 @@ def pick_text(p):
     sig = p["signals"]
     now = (f"memory pressure {sig['mem_psi']:g}%, load {sig['load_per_core']:g} per core, "
            f"{sig['free_gb']:g} GB free, {sig['agents']} agents")
-    if not p["struggling"]:
-        return f"{p['here']} has room ({now}). Start new agent threads and delegates here."
-    lines = [f"{p['here']} is struggling: {', '.join(p['why'])} (now: {now})."]
+    state = f"is struggling: {', '.join(p['why'])}" if p["struggling"] else "has room" if p["room"] is None else f"room {p['room']:g}"
+    lines = [f"{p['here']}: {state} (now: {now})."]
     if p["pick"] != p["here"]:
         lines.append(f"Start new agent threads and delegates on {p['pick']}: T3 environmentId {p['environmentId']}"
-                     " (t3_thread_launch: environmentId; delegate_task with isolation \"worktree\": "
-                     "target.environmentId).")
+                     " (t3_thread_launch: environmentId; delegate_task: target.environmentId, with isolation "
+                     "\"worktree\" for its own checkout). Claude Code does this by itself (`box balance`).")
     else:
-        lines.append("No other machine has room and a T3 link right now, so new threads start here.")
+        lines.append("Start new agent threads and delegates here.")
     for q in p["peers"]:
-        state = ("no T3 link from here" if not q["env"] else "busy too: " + ", ".join(q["struggling"])
-                 if q["struggling"] else q["why"] or f"room {q['score']}")
-        lines.append(f"  {q['name']}: {state}")
+        lines.append(f"  {q['name']}: " + (q["why"] or ("no T3 link from here" if not q["env"] else "busy: " + ", ".join(
+            q["struggling"]) if q["struggling"] else f"room {q['score']:g}")))
     return "\n".join(lines)
 
 
-# ---------- the hook ----------
-
-def movable(tool, inp):
-    """True for a call that starts a new agent here but could start on another machine: a worktree delegate or a new
-    thread, with no environment named. A delegate with isolation "shared" (T3's default) works in this checkout, and a
-    thread bound to an existing worktree works in that folder: neither exists on another machine."""
-    if tool == "delegate_task":
-        return inp.get("isolation") == "worktree" and not (inp.get("target") or {}).get("environmentId")
-    if tool == "t3_thread_launch":
-        ws = inp.get("workspaceStrategy") if isinstance(inp.get("workspaceStrategy"), dict) else {}
-        return not inp.get("environmentId") and ws.get("type") != "existing_worktree"
-    return False
-
-
-def refusal(here, why, peer, env, tool):
-    field = {"delegate_task": "target.environmentId", "t3_thread_launch": "environmentId"}[tool]
-    first = ("A worktree delegate starts from the parent commit, so push it first" if tool == "delegate_task" else
-             "That machine works from its own copy of the project, so push the commits the new agent needs first")
-    return (f"{here} is struggling right now ({', '.join(why)}), so new agents should start on {peer}, which has "
-            f"room. Call again with {field} \"{env}\". projectId is per machine: leave it out or find the project "
-            f"there with t3_project_list. {first} (`box help projects` keeps a project on every machine). If it has "
-            f"to run here, make the call again (no environmentId): this session's calls run here for the "
-            f"next 30 minutes. `box pick` shows the numbers.")
-
-
-def _take(seen, key, now):
-    """Drop refusals older than RETRY_WINDOW; True when `key` was refused within it. The entry stays, so every
-    such call in that session runs here until the window ends (several parallel delegates cost one round, not one
-    round each)."""
-    for k in [k for k, t in seen.items() if not isinstance(t, (int, float)) or not 0 <= now - t <= RETRY_WINDOW]:
-        del seen[k]
-    return key in seen
-
-
-def hook_decide(event, pick_fn, with_seen, now):
-    """The PreToolUse decision. event: the hook's JSON. pick_fn() -> box pick's dict (only called when needed).
-    with_seen(fn): runs fn on the {session/tool key: time refused} dict and saves it (locked in run_hook). A refusal
-    happens once per session and tool: every such call within RETRY_WINDOW after it runs (the agent decided it has
-    to run here, perhaps reworded, perhaps several at once). Returns a refusal reason, or None to let the call run."""
-    tool = str(event.get("tool_name") or "").rsplit("__", 1)[-1]
-    inp = event.get("tool_input") if isinstance(event.get("tool_input"), dict) else {}
-    if tool not in HOOK_TOOLS or not movable(tool, inp):
-        return None
-    key = f"{event.get('session_id') or ''}:{tool}"
-    if with_seen(lambda seen: _take(seen, key, now)):
-        return None
-    p = pick_fn()
-    if not p or not p.get("struggling") or p.get("pick") == p.get("here") or not p.get("environmentId"):
-        return None
-    with_seen(lambda seen: seen.__setitem__(key, now))
-    return refusal(p["here"], p["why"], p["pick"], p["environmentId"], tool)
+def iso_time(v):
+    """'2027-01-02T04:40:05.151Z' as a time, 0 when it isn't one."""
+    import calendar
+    try:
+        return calendar.timegm(time.strptime(str(v)[:19], "%Y-%m-%dT%H:%M:%S"))
+    except ValueError:
+        return 0
 
 
 def locked_store(path):
-    """with_seen for hook_decide: read-modify-write of the JSON at `path` under an exclusive flock, so hooks of
+    """store(fn): read-modify-write of the JSON object at `path` under an exclusive flock, so hooks of
     several sessions at once never lose each other's entries."""
-    def with_seen(fn):
+    def store(fn):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         fd = os.open(path + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
         try:
@@ -383,28 +327,12 @@ def locked_store(path):
             return r
         finally:
             os.close(fd)
-    return with_seen
-
-
-def run_hook(sb, cfg, user, home, stdin):
-    """`box _balance-hook`. Never fails closed: any error lets the call run."""
-    try:
-        event = json.loads(stdin.read() or "{}")
-        if not enabled(cfg) or not isinstance(event, dict):
-            return
-        why = hook_decide(event, lambda: pick(sb, cfg, user, home), locked_store(os.path.join(home, HOOK_REL)),
-                          time.time())
-        if why:
-            print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
-                                                     "permissionDecisionReason": why}}))
-    except Exception:  # noqa: BLE001 - a broken hook must never stop an agent from starting a thread
-        return
+    return store
 
 
 def add_parsers(s, sb, cfg, user, home):
-    """The argparse hook lib/box calls: `box pick` and `box _balance-hook`."""
-    import sys
-    x = s.add_parser("pick", help="is this machine struggling, and where new agent threads and delegates should start")
+    """The argparse hook lib/box calls: `box pick` (`box balance` and the hook are lib/sbplace.py)."""
+    x = s.add_parser("pick", help="where new agent threads and delegates should start, and whether this machine is struggling")
     x.add_argument("--json", action="store_true")
     x.add_argument("--refresh", action="store_true", help="read T3's linked machines again now (kept 5 minutes)")
 
@@ -412,4 +340,3 @@ def add_parsers(s, sb, cfg, user, home):
         p = pick(sb, cfg, user, home, refresh_envs=a.refresh)
         print(json.dumps(p) if a.json else pick_text(p))
     x.set_defaults(fn=pick_fn)
-    s.add_parser("_balance-hook").set_defaults(fn=lambda a: run_hook(sb, cfg, user, home, sys.stdin))
