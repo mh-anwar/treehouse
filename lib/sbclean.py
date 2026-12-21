@@ -26,6 +26,7 @@ DAY = 86400
 ARCHIVE_REL = os.path.join(".sharedbox", "archive")
 ARCHIVE_META = "archived.json"
 ARCHIVE_NOTE = "ARCHIVED.txt"
+ARCHIVE_MIN_KEEP_S = DAY   # an archive is kept at least this long, even over the disk budget
 
 CACHE_DIRS = [
     ".cache", ".npm/_cacache", ".npm/_npx", ".gradle/caches", ".gradle/wrapper/dists",
@@ -302,7 +303,8 @@ def _regenerable(rel):
 
 def backed_up(path):
     """True only if everything in the repo is on a git remote: at least one remote, a clean work tree (untracked
-    files count as not backed up), no local branch commits missing from the remotes, no stash. Any doubt -> False."""
+    files count as not backed up), no local branch commits missing from the remotes, no stash, the same for every
+    submodule. Any doubt -> False."""
     if not is_git_repo(path):
         return False
     try:
@@ -317,6 +319,10 @@ def backed_up(path):
         if _git(path, "rev-list", "HEAD", "--branches", "--not", "--remotes").strip():  # HEAD: detached commits
             return False
         if _git(path, "stash", "list").strip():
+            return False
+        # a submodule's own commits and stashes live only in this repo's .git/modules until pushed to its remote
+        if _git(path, "submodule", "--quiet", "foreach", "--recursive",
+                "git rev-list HEAD --branches --not --remotes; git stash list").strip():
             return False
     except (OSError, subprocess.SubprocessError, RuntimeError):
         return False
@@ -906,11 +912,13 @@ def run_pass(plan):
 
     # 4. still over budget after the grace period: archives go (oldest first). Projects themselves never: every
     # one that qualifies was archived in step 3, and one whose archive failed stays where it is (deleting it would
-    # skip the box restore window, and its ignored local files are gone for good)
+    # skip the box restore window, and its ignored local files are gone for good). Archives younger than
+    # ARCHIVE_MIN_KEEP_S stay too: they sit in the same home, so archiving frees nothing, and deleting what this
+    # pass just archived would leave no time at all for `box restore`.
     if over and plan.get("over_budget_delete"):
         est = usage - freed
         for a in sorted(archives, key=lambda a: a["archived_at"]):
-            if est <= budget:
+            if est <= budget or now - a["archived_at"] < ARCHIVE_MIN_KEEP_S:
                 break
             est -= rm(a["dir"], f"over disk budget, archived project {a['name']}")
             archives.remove(a)

@@ -5,6 +5,7 @@ import os
 import socket
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -43,6 +44,16 @@ class Scrub(unittest.TestCase):
         for kept in ("/usr/lib/python3/dist-packages/apt/progress/base.py", "https://github.com/mh-anwar/treehouse",
                      "/home/<user>/.claude/settings.json"):
             self.assertIn(kept, sbreport.scrub(kept.replace("<user>", "someone"), {}), kept)
+
+    def test_long_lines_scrub_fast(self):
+        # nested unbounded name parts took ~26 s on 4000 characters of "token." (hours at 20000)
+        line = "token." * 3400 + " GH_TOKEN=abcd1234efgh"
+        t = time.monotonic()
+        sbreport.KV_SECRET_RE.sub("", line)
+        out = sbreport.scrub(line + "\nmail a.b@" + "a." * 10000, {})
+        self.assertLess(time.monotonic() - t, 2)
+        self.assertNotIn("abcd1234", out)          # cut at a space: no part of the secret left behind
+        self.assertIn("characters cut]", out)
 
     def test_names_in_any_case_and_next_to_separators(self):
         cfg = dict(CFG, BOXES="oakbox=100.64.0.2", PUBLIC_URL="https://Box.Example.net", BRAND="treehouse")

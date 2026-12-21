@@ -216,7 +216,7 @@ class Daemon:
         (a check that outlived CHECK_HOLD_MAX_MIN stops holding one)."""
         for pid in list(self.queue.running) + list(self.queue.waiting):
             if not os.path.exists(f"/proc/{pid}"):
-                self.queue.gone(pid, now)
+                self.resume(self.queue.gone(pid, now), now)   # the waiters gone() admits are still stopped
         for pid in list(self.queue.waiting):
             st = q.read_status(pid)
             if st and q.wants_to_die(st["pending"]):

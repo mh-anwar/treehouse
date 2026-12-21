@@ -109,20 +109,25 @@ SECRET_RES = [
     re.compile(r"\b[A-Za-z0-9+_-]{40,}={0,2}"),   # long base64-ish runs (no "/": keeps file paths)
     re.compile(r"\beyJ[\w-]+\.[\w-]+\.[\w-]*"),   # JWTs (each part alone is too short for the rule above)
 ]
-# a key name that contains one of these words (GH_TOKEN, client_secret, SMTP_PASSWORD), then = or :, then the value
-KV_SECRET_RE = re.compile(r"(?i)\b([\w.-]*(?:password|passwd|token|secret|api[_-]?key|access[_-]?key|"
-                          r"private[_-]?key)[\w.-]*[\"']?\s*[=:]\s*)(\"[^\"]*\"|'[^']*'|\S+)")
+# a key name that contains one of these words (GH_TOKEN, client_secret, SMTP_PASSWORD), then = or :, then the value.
+# The name parts are bounded: unbounded ones backtrack cubically on "token.token.token..." (a 4000-character line took
+# ~26 s).
+KV_SECRET_RE = re.compile(r"(?i)\b([\w.-]{0,40}(?:password|passwd|token|secret|api[_-]?key|access[_-]?key|"
+                          r"private[_-]?key)[\w.-]{0,40}+[\"']?\s*[=:]\s*)(\"[^\"]*\"|'[^']*'|\S+)")
+LINE_MAX = 2000   # characters kept per line: a report needs no more, and it bounds the scrubbing time
 BEARER_RE = re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}")
-URL_CRED_RE = re.compile(r"(\b[a-zA-Z][\w+.-]*://)[^/\s:@]+:[^/\s@]+@")
+URL_CRED_RE = re.compile(r"((?<![\w+.-])[a-zA-Z][\w+.-]*://)[^/\s:@]+:[^/\s@]+@")
 # base64 with "/" (real keys have it): mixed case and a digit, few slashes, not starting like a path
 B64_SLASH_RE = re.compile(r"(?<![\w/+.-])(?=[A-Za-z0-9+/]*[a-z])(?=[A-Za-z0-9+/]*[A-Z])(?=[A-Za-z0-9+/]*\d)"
                           r"[A-Za-z0-9+][A-Za-z0-9+/]{39,}={0,2}")
+# URL_CRED_RE, EMAIL_RE and TSNET_RE start only where a run of their characters starts: from every word
+# boundary they rescan the whole run, quadratic on long dotted lines
 MAC_RE = re.compile(r"(?<![\w:])(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}(?![\w:])")
 GITHUB_RE = re.compile(r"(github\.com[:/])([\w.-]+)/([\w.-]+)")
-EMAIL_RE = re.compile(r"\b[\w.+-]+@[\w-]+(?:\.[\w-]+)+\b")
+EMAIL_RE = re.compile(r"(?<![\w.+-])[\w.+-]+@[\w-]+(?:\.[\w-]+)+\b")
 IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 IPV6_RE = re.compile(r"(?<![\w:])[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?![\w:])")   # checked by ipaddress
-TSNET_RE = re.compile(r"\b[\w-]+(?:\.[\w-]+)*\.ts\.net\b")
+TSNET_RE = re.compile(r"(?<![\w.-])[\w-]+(?:\.[\w-]+)*\.ts\.net\b")
 KEEP_IPS = {"127.0.0.1", "0.0.0.0", "255.255.255.255"}
 
 
@@ -146,8 +151,18 @@ def private_words(cfg):
     return sorted(set(words), key=lambda w: -len(w[0]))   # longest first: a domain before its parts
 
 
+def cap_line(line):
+    """`line` cut to LINE_MAX characters, at a space so no part of a secret is left without the rest that marks it."""
+    if len(line) <= LINE_MAX:
+        return line
+    head = line[:LINE_MAX].rsplit(None, 1)
+    head = head[0] if len(head) > 1 else ""
+    return f"{head} [{len(line) - len(head)} characters cut]"
+
+
 def scrub(text, cfg=None):
     cfg = conf() if cfg is None else cfg
+    text = "\n".join(cap_line(ln) for ln in text.split("\n"))
     text = KV_SECRET_RE.sub(lambda m: m.group(1) + "<secret>", text)
     text = BEARER_RE.sub(lambda m: m.group(1) + " <secret>", text)
     text = URL_CRED_RE.sub(lambda m: m.group(1) + "<user>:<secret>@", text)
