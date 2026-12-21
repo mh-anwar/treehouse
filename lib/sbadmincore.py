@@ -446,10 +446,7 @@ def running_all(cfg):
 
 
 def start_update(cfg, by):
-    """Install the latest treehouse from UPDATE_SOURCE, detached (it restarts the services that asked for it)."""
-    src = (cfg.get("UPDATE_SOURCE") or "").strip()
-    if not src:
-        return {"ok": False, "error": "Updates from the dashboard aren't set up on this machine yet: it doesn't know where to get treehouse from. Your agent can explain the one-time setup."}
+    """Install the newest treehouse release, detached (it restarts the services that asked for it)."""
     st = sb.read_json(os.path.join(sb.STATE_DIR, "update.json"), {}) or {}
     if st.get("state") == "running" and time.time() - float(st.get("started") or 0) < 1800:
         return {"ok": True, "message": "An update is already running. Refresh in a minute."}

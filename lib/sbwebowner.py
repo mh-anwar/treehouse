@@ -92,12 +92,10 @@ def update_section(btn, slot=None):
         line += (" <span style='color:var(--warn)'>It couldn't get the newest treehouse first, so it used the copy "
                  f"already on this machine:</span> {e(str(st['warning']))}.")
     if (CFG.get("AUTO_UPDATE") or "1").strip().lower() not in ("0", "no", "off", "false") and state != "running":
-        line += (" New releases also install by themselves the night they come out, around 02:30: each is tested"
-                 " first, and the version before is put back if anything fails.")
+        line += (" New releases also install by themselves the night they come out, around 02:30: each is checked"
+                 " after it is installed, and the version before is put back if anything fails.")
     line += (" Installing restarts the dashboard and treehouse's own services for about a minute; nobody's servers, "
              "agents or T3 stop.")
-    if not (CFG.get("UPDATE_SOURCE") or "").strip():
-        return ""
     return (card_head("update", "Update treehouse")
             + (slot or NO_SLOT)("update") + "<ul class='rows'><li><span class='d'>" + line + "</span><span class='a'>"
             + btn("self-update", "Install the latest treehouse", primary=False, small=True) + "</span></li></ul></section></div>")

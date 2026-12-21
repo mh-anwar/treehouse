@@ -326,7 +326,7 @@ do_ systemctl restart sharedbox-checkq.service || warn "the check queue didn't s
 # federation (same accounts on every box in BOXES): a signing key once, then a 5-minute timer that does nothing
 # until another box is trusted (sharedbox-admin fed-trust; docs/multibox.md)
 do_ "$LIB/sharedbox-admin" fed-init
-# nightly self-update (sharedbox-update --auto): only with UPDATE_SOURCE set; AUTO_UPDATE=0 keeps the button only
+# nightly self-update (sharedbox-update --auto); AUTO_UPDATE=0 keeps the button only
 if [[ $(conf_get AUTO_UPDATE) =~ ^(0|no|off|false)$ ]]; then
     sb_disable --now sharedbox-autoupdate.timer 2>/dev/null || true
 else
