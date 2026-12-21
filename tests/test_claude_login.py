@@ -37,6 +37,7 @@ class ClaudeTokenLogin(unittest.TestCase):
     def setUp(self):
         self.screen = "Paste code here if prompted\n>"
         self.session = True
+        self.start_cmd = 'sh -c "..." sh claude setup-token'
         self.killed = []
         self.saved = {n: getattr(box, n) for n in ("tmux", "login_screen", "portal_logged_in", "mark_setup_done",
                                                    "fed_nudge", "time")}
@@ -45,7 +46,8 @@ class ClaudeTokenLogin(unittest.TestCase):
             if args[0] == "kill-session":
                 self.killed.append(args)
                 self.session = False
-            return types.SimpleNamespace(returncode=0 if self.session else 1, stdout="", stderr="")
+            out = self.start_cmd if args[0] == "display-message" and self.session else ""
+            return types.SimpleNamespace(returncode=0 if self.session else 1, stdout=out, stderr="")
         box.tmux = tmux
         box.login_screen = lambda key="claude": self.screen
         box.portal_logged_in = lambda key, fresh=False: True  # the ordinary sign-in is there all along
@@ -69,6 +71,19 @@ class ClaudeTokenLogin(unittest.TestCase):
         self.assertTrue(r.get("done"))
         with open(box.CLAUDE_TOKEN) as f:
             self.assertEqual(f.read().strip(), TOKEN)
+
+    def test_a_failed_code_is_not_signed_in(self):
+        # setup-token exits on a wrong or expired code; the ordinary sign-in on the machine doesn't make it a success
+        self.screen += "\nOAuth error: Invalid code\n[login exited 1]\n"
+        r = box.portal_login_wait("claude", 3)
+        self.assertFalse(r["ok"])
+        self.assertTrue(self.killed)
+        self.assertFalse(os.path.exists(box.CLAUDE_TOKEN))
+
+    def test_console_login_ends_when_its_sign_in_is_saved(self):
+        # `claude auth login --console` prints no token and may not exit at once: done once the sign-in is there
+        self.start_cmd = 'sh -c "..." sh claude auth login --console'
+        self.assertTrue(box.portal_login_wait("claude", 3).get("done"))
 
     def test_check_with_no_sign_in_running_keeps_the_old_answer(self):
         self.session = False

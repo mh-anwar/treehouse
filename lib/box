@@ -5501,7 +5501,7 @@ def portal_login_start(key, console=False):
         if urls and (paste or codes):
             return {"ok": True, "url": urls[0], "code": codes[0] if codes else None, "paste": paste}
         if "[login exited" in screen:
-            if portal_logged_in(key):
+            if login_finished(key):
                 mark_setup_done(key)
                 return {"ok": True, "done": True}
             break
@@ -5561,12 +5561,19 @@ def claude_token_from_screen(key="claude"):
     return bool(m)
 
 
-def login_finished(key, screen):
-    """Has this sign-in finished? Claude: only once setup-token printed its token, or (an Anthropic Console login,
-    which prints none) once the login itself exited. Checking ~/.claude/.credentials.json alone would end a new
-    sign-in on a machine signed in the ordinary way before its token appears, and lose it: the code is single-use."""
+def claude_console_session():
+    """Is the running Claude sign-in an Anthropic Console login (`claude auth login --console`), not setup-token?"""
+    return "--console" in tmux("display-message", "-p", "-t", "claude", "#{pane_start_command}").stdout
+
+
+def login_finished(key):
+    """Has this sign-in finished? Claude's setup-token: only once it printed its token. Checking
+    ~/.claude/.credentials.json would end a new sign-in on a machine signed in the ordinary way before its token
+    appears (and lose it: the code is single-use), and call a failed one (wrong or expired code) signed in. An
+    Anthropic Console login prints no token: it is done once its sign-in is saved (start only runs it when there
+    was none)."""
     if key == "claude" and tmux("has-session", "-t", key).returncode == 0:
-        return claude_token_from_screen() or ("[login exited" in screen and portal_logged_in(key))
+        return portal_logged_in(key) if claude_console_session() else claude_token_from_screen()
     return portal_logged_in(key)
 
 
@@ -5574,7 +5581,7 @@ def portal_login_wait(key, seconds):
     label = PORTAL_LOGINS[key][0]
     deadline = time.time() + seconds
     while time.time() < deadline:
-        if login_finished(key, login_screen(key)):
+        if login_finished(key):
             if key == "gh":
                 gh_finish()
             if key == "t3connect":
@@ -5589,7 +5596,7 @@ def portal_login_wait(key, seconds):
             break
         time.sleep(1)
     screen = login_screen(key)
-    if login_finished(key, screen):
+    if login_finished(key):
         mark_setup_done(key)
         return {"ok": True, "done": True}
     if "[login exited" in screen:  # it's over (failed or cancelled): clean it up; a pending one keeps waiting
