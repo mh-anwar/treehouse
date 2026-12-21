@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -205,9 +206,12 @@ class Grub(unittest.TestCase):
             f.flush()
             self.assertEqual(subprocess.run(["grub-script-check", f.name]).returncode, 0)
 
-    def test_the_entries_leave_grubs_default_alone_and_never_fail_update_grub(self):
-        """A normal start must use GRUB's own default (GRUB_DEFAULT, grub-set-default): the entries once set it to the
-        newest kernel on every start. Without recovery SSH there's no stage 5. Any error: no entries, exit 0."""
+    def test_the_entries_leave_a_chosen_default_alone_and_never_fail_update_grub(self):
+        """A normal start uses a default someone chose (GRUB_DEFAULT=saved or an entry, grub-set-default): the entries
+        once set it to the newest kernel on every start. With nothing chosen (GRUB_DEFAULT=0) the first entry can be
+        a hand-written one that panics forever (no panic=, no startup image): then the newest kernel's own entry is
+        used, only while `default` is still "0" at run time. Without recovery SSH there's no stage 5. Any error: no
+        entries, exit 0."""
         lib = "/usr/share/grub/grub-mkconfig_lib"
         if not shutil.which("grub-script-check") or not os.path.exists(lib) or \
                 not __import__("glob").glob("/boot/vmlinuz-*"):
@@ -222,12 +226,23 @@ class Grub(unittest.TestCase):
             with open(script, "w") as f:
                 f.write(text)
             env = dict(os.environ, pkgdatadir="/usr/share/grub", GRUB_DEVICE="/dev/sda2", GRUB_DEVICE_UUID="1234",
-                       GRUB_DEVICE_BOOT="/dev/sda2", GRUB_FS="ext2")
+                       GRUB_DEVICE_BOOT="/dev/sda2", GRUB_FS="ext2", GRUB_DEFAULT="saved")
             r = subprocess.run(["sh", script], env=env, capture_output=True, text=True)
             self.assertEqual(r.returncode, 0)
             self.assertIn("'treehouse-safe'", r.stdout)
             self.assertNotIn("treehouse-initrd", r.stdout)
             self.assertNotIn("set default", r.stdout)
+            for chosen in ("1>2", "gnulinux-advanced-x>gnulinux-6.8-y"):
+                r2 = subprocess.run(["sh", script], env=dict(env, GRUB_DEFAULT=chosen), capture_output=True, text=True)
+                self.assertNotIn("set default", r2.stdout)
+            r0 = subprocess.run(["sh", script], env=dict(env, GRUB_DEFAULT="0"), capture_output=True, text=True)
+            self.assertRegex(r0.stdout, r'if \[ "\$\{default\}" = "0" \]; then set default="treehouse-normal-[^"]+"; fi')
+            nk = re.search(r'set default="(treehouse-normal-[^"]+)"', r0.stdout).group(1)
+            self.assertIn(f"'{nk}'", r0.stdout)   # points at an entry that is there
+            cfg0 = os.path.join(d, "out0.cfg")
+            with open(cfg0, "w") as f:
+                f.write(rec.grub_counter_snippet(4) + r0.stdout)
+            self.assertEqual(subprocess.run(["grub-script-check", cfg0]).returncode, 0)
             cfgf = os.path.join(d, "out.cfg")
             with open(cfgf, "w") as f:
                 f.write(rec.grub_counter_snippet(4) + r.stdout)
