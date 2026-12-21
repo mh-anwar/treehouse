@@ -192,7 +192,7 @@ class Audit:
         conf = {}
         for line in out.splitlines():
             k, _, v = line.partition(" ")
-            conf.setdefault(k, v)
+            conf.setdefault(k.lower(), v)  # newer OpenSSH prints keys as written (PermitRootLogin), older lowercase
         if conf.get("passwordauthentication") == "yes":
             self.add("sshd:password", "high", "sshd accepts passwords", "Password guessing is possible.",
                      "PasswordAuthentication no")
