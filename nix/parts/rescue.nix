@@ -7,6 +7,9 @@ let
   tcfg = config.services.treehouse;
   cfg = tcfg.rescue;
   img = cfg.image;
+  # a legacy-BIOS machine moved in place: treehouse-grub-entries puts the rescue system in /boot/nixos/rescue and
+  # gives it the GRUB entry treehouse-nixos-rescue (converted.nix)
+  grubMode = tcfg.converted.enable && tcfg.converted.boot == "bios";
 in
 {
   options.services.treehouse.rescue = {
@@ -17,7 +20,17 @@ in
     };
   };
 
-  config = lib.mkIf (tcfg.enable && cfg.enable && config.boot.loader.systemd-boot.enable) {
+  config = lib.mkIf (tcfg.enable && cfg.enable) (lib.mkMerge [ (lib.mkIf grubMode {
+    environment.systemPackages = [
+      (pkgs.writeShellScriptBin "treehouse-rescue-next-boot" ''
+        # boot the rescue system once at the next restart (it reboots back by itself after 30 minutes unclaimed)
+        set -e
+        ${pkgs.grub2}/bin/grub-editenv /boot/grub/grubenv set next_entry=treehouse-nixos-rescue
+        echo "The next restart boots the rescue system once. Restart now with: systemctl reboot"
+      '')
+    ];
+  })
+  (lib.mkIf config.boot.loader.systemd-boot.enable {
     boot.loader.systemd-boot.extraFiles = {
       "efi/treehouse-rescue/bzImage" = "${img}/bzImage";
       "efi/treehouse-rescue/initrd" = "${img}/initrd";
@@ -38,5 +51,5 @@ in
         echo "The next restart boots the rescue system once. Restart now with: systemctl reboot"
       '')
     ];
-  };
+  }) ]);
 }

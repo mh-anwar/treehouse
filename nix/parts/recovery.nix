@@ -13,6 +13,52 @@ let
   inherit (lib) mkOption mkEnableOption types;
   bootCountVar = "/sys/firmware/efi/efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
   sdboot = config.boot.loader.systemd-boot.enable;
+  # a legacy-BIOS machine moved in place: the old GRUB counts boots (th_try), NixOS's entries are in /boot/nixos
+  # (converted.nix, treehouse-grub-entries; docs/nixos.md 7.1)
+  grubMode = tcfg.converted.enable && tcfg.converted.boot == "bios";
+  grubenv = "/boot/grub/grubenv";
+  lastGood = "/nix/var/nix/profiles/system-profiles/last-good";
+  # exit 0 when this boot is NOT one of the blessed version (used as an ExecCondition: skipped otherwise)
+  unblessed = pkgs.writeShellScript "treehouse-unblessed" ''
+    b=$(${pkgs.coreutils}/bin/readlink -f /run/booted-system)
+    g=$(${pkgs.coreutils}/bin/readlink -f ${lastGood} 2>/dev/null || true)
+    [ -n "$b" ] && [ "$b" != "$g" ]
+  '';
+  # The health checks, shared by both boot loaders. Healthy = sshd listening AND reachable: Tailscale says this
+  # machine is online, or the gateway answers. Runs onHealthy and exits 0 when healthy; loops otherwise (until
+  # the unit's start timeout fails it).
+  healthLoop = onHealthy: ''
+    while true; do
+      ssh_ok=no ts_ok=no lan_ok=no
+      systemctl is-active --quiet sshd.service && ss -ltnH 'sport = :22' | grep -q . && ssh_ok=yes
+      # listening isn't enough: a firewall that drops SSH from Tailscale and the local network would make
+      # this version unreachable from outside while every local check passes
+      if [ $ssh_ok = yes ] && rules=$(nft list ruleset 2>/dev/null) && echo "$rules" | grep -q "chain input"; then
+        echo "$rules" | grep -qE '"tailscale0"|dport 22 |dport \{ 22' || ssh_ok=no
+      fi
+      tailscale status --json 2>/dev/null | jq -e '.BackendState == "Running" and .Self.Online == true' >/dev/null 2>&1 && ts_ok=yes
+      gw=${if cfg.gateway != null then lib.escapeShellArg cfg.gateway else "$(ip -4 route show default | awk '{print $3; exit}')"}
+      [ -n "$gw" ] && ping -c1 -W2 "$gw" >/dev/null 2>&1 && lan_ok=yes
+      echo "ssh=$ssh_ok tailscale=$ts_ok lan=$lan_ok gateway=''${gw:-none}"
+      if [ $ssh_ok = yes ] && { [ $ts_ok = yes ] || [ $lan_ok = yes ]; }; then
+        echo "healthy"
+        ${onHealthy}
+        exit 0
+      fi
+      sleep 5
+    done
+  '';
+  gatePath = [ config.services.tailscale.package config.nix.package pkgs.coreutils pkgs.iputils pkgs.systemd
+               pkgs.iproute2 pkgs.jq pkgs.gnugrep pkgs.gawk pkgs.nftables ];
+  # keep the version that booted and proved healthy as "last good", outside the count of versions kept, so ten
+  # quick changes can never push the last version that really booted off the boot menu
+  setLastGood = sys: ''
+    mkdir -p /nix/var/nix/profiles/system-profiles
+    if [ "$(readlink -f ${lastGood})" != "${sys}" ]; then
+      nix-env -p ${lastGood} --set "${sys}" || true
+      nix-env -p ${lastGood} --delete-generations old || true
+    fi
+  '';
   # Keys for early-boot SSH and the rescue system that were added after the last switch (the owner's
   # ~/.ssh/authorized_keys), refreshed by treehouse-recovery-keys; copied into each new initrd.
   runtimeKeys = "/var/lib/treehouse/recovery/authorized_keys";
@@ -126,11 +172,13 @@ in
             ''}            [ -f /root/.ssh/authorized_keys ] && cat /root/.ssh/authorized_keys
           } | grep -E '^(ssh-|ecdsa-|sk-)' | grep -v -E '(^|[ ,])(command|from)=' | sort -u > "$tmp" || true
           install -m 0644 "$tmp" ${runtimeKeys}; rm -f "$tmp"
-          # the rescue system reads its keys from the EFI partition (rescue.nix)
-          esp=${lib.escapeShellArg config.boot.loader.efi.efiSysMountPoint}
+          # the rescue system reads its keys from the EFI partition (rescue.nix); on a BIOS machine moved in place
+          # from /boot/nixos (/boot/treehouse there belongs to the old system's recovery)
+          esp=${lib.escapeShellArg (if grubMode then "/boot" else config.boot.loader.efi.efiSysMountPoint)}
+          dir="$esp/${if grubMode then "nixos" else "treehouse"}"
           if mountpoint -q "$esp"; then
-            mkdir -p "$esp/treehouse"
-            cp ${runtimeKeys} "$esp/treehouse/authorized_keys.new" && mv "$esp/treehouse/authorized_keys.new" "$esp/treehouse/authorized_keys"
+            mkdir -p "$dir"
+            cp ${runtimeKeys} "$dir/authorized_keys.new" && mv "$dir/authorized_keys.new" "$dir/authorized_keys"
           fi
         '';
       };
@@ -148,7 +196,7 @@ in
         fi
         if [ ! -e ${runtimeKeys} ]; then
           mkdir -p "$(dirname ${runtimeKeys})"
-          printf '%s\n' ${lib.escapeShellArgs tcfg.ownerKeys} > ${runtimeKeys}
+          ${if tcfg.ownerKeys == [ ] then ": >" else "printf '%s\\n' ${lib.escapeShellArgs tcfg.ownerKeys} >"} ${runtimeKeys}
           chmod 0644 ${runtimeKeys}
         fi
         true
@@ -200,41 +248,16 @@ in
         before = [ "boot-complete.target" ];
         wants = [ "network-online.target" ];
         after = [ "network-online.target" "sshd.service" "tailscaled.service" "multi-user.target" ];
-        path = [ config.services.tailscale.package config.nix.package pkgs.coreutils pkgs.iputils pkgs.systemd pkgs.iproute2 pkgs.jq pkgs.gnugrep pkgs.gawk pkgs.nftables ];
+        path = gatePath;
         serviceConfig = { Type = "oneshot"; RemainAfterExit = true; TimeoutStartSec = cfg.healthTimeout; };
         unitConfig = {
           OnFailure = [ "treehouse-trial-reboot.service" ];
           JobTimeoutSec = cfg.gateJobTimeout;
           JobTimeoutAction = "reboot";
         };
-        script = ''
-          while true; do
-            ssh_ok=no ts_ok=no lan_ok=no
-            systemctl is-active --quiet sshd.service && ss -ltnH 'sport = :22' | grep -q . && ssh_ok=yes
-            # listening isn't enough: a firewall that drops SSH from Tailscale and the local network would make
-            # this version unreachable from outside while every local check passes
-            if [ $ssh_ok = yes ] && rules=$(nft list ruleset 2>/dev/null) && echo "$rules" | grep -q "chain input"; then
-              echo "$rules" | grep -qE '"tailscale0"|dport 22 |dport \{ 22' || ssh_ok=no
-            fi
-            tailscale status --json 2>/dev/null | jq -e '.BackendState == "Running" and .Self.Online == true' >/dev/null 2>&1 && ts_ok=yes
-            gw=${if cfg.gateway != null then lib.escapeShellArg cfg.gateway else "$(ip -4 route show default | awk '{print $3; exit}')"}
-            [ -n "$gw" ] && ping -c1 -W2 "$gw" >/dev/null 2>&1 && lan_ok=yes
-            echo "ssh=$ssh_ok tailscale=$ts_ok lan=$lan_ok gateway=''${gw:-none}"
-            if [ $ssh_ok = yes ] && { [ $ts_ok = yes ] || [ $lan_ok = yes ]; }; then
-              echo "healthy"
-              # This version booted and is healthy: keep it as "last good", outside the count of versions kept,
-              # so ten quick changes can never push the last version that really booted off the boot menu.
-              cur=$(readlink -f /run/current-system)
-              mkdir -p /nix/var/nix/profiles/system-profiles
-              if [ "$(readlink -f /nix/var/nix/profiles/system-profiles/last-good)" != "$cur" ]; then
-                nix-env -p /nix/var/nix/profiles/system-profiles/last-good --set "$cur" || true
-                nix-env -p /nix/var/nix/profiles/system-profiles/last-good --delete-generations old || true
-              fi
-              rm -f ${config.boot.loader.efi.efiSysMountPoint}/treehouse/rescue-resets
-              exit 0
-            fi
-            sleep 5
-          done
+        script = healthLoop ''
+          ${setLastGood "$(readlink -f /run/current-system)"}
+          rm -f ${config.boot.loader.efi.efiSysMountPoint}/treehouse/rescue-resets
         '';
       };
       systemd.services.treehouse-trial-reboot = {
@@ -246,6 +269,85 @@ in
           ExecCondition = "${pkgs.bash}/bin/sh -c '! ${pkgs.systemd}/bin/systemctl -q is-active boot-complete.target'";
           ExecStart = "${pkgs.systemd}/bin/systemctl reboot";
         };
+      };
+    })
+
+    # ---------- the same on a legacy-BIOS machine moved in place (the old GRUB counts boots) ----------
+    # "Blessed" = the booted system is the last good one. The old system's GRUB counts every normal boot in
+    # grubenv th_try (01_treehouse-fallback) and NixOS's entries.cfg picks by it once promoted: 1 the current
+    # version, 2 the last good one, 3 and on the old system's own fallback stages. So:
+    #  - a blessed version clears th_try as soon as it is up (multi-user), healthy or not: an internet outage never
+    #    rolls a known-good version back (the same rule Ubuntu's own boot-ok follows);
+    #  - an unblessed version clears it only through the health gate, which then blesses it; failing the gate, or
+    #    not reaching it within gateJobTimeout, reboots it, and the next stage boots;
+    #  - a boot of the last good version that GRUB chose because the current one failed (treehouse.grub=fallback)
+    #    records the current one as bad, so later boots go straight to the good one until a new version is
+    #    installed.
+    (lib.mkIf grubMode {
+      systemd.services.treehouse-health-gate = {
+        description = "treehouse health gate (blesses this boot when the machine is reachable)";
+        wantedBy = [ "multi-user.target" ];
+        wants = [ "network-online.target" ];
+        after = [ "network-online.target" "sshd.service" "tailscaled.service" "multi-user.target" "boot.mount" ];
+        path = gatePath ++ [ pkgs.grub2 ];
+        serviceConfig = { Type = "oneshot"; RemainAfterExit = true; TimeoutStartSec = cfg.healthTimeout; };
+        unitConfig.OnFailure = [ "treehouse-trial-reboot.service" ];
+        script = healthLoop ''
+          booted=$(readlink -f /run/booted-system)
+          mkdir -p /var/lib/treehouse/boot
+          echo "$(date -Is) $booted" >> /var/lib/treehouse/boot/healthy.log
+          if [ "$(readlink -f ${lastGood} 2>/dev/null)" != "$booted" ]; then
+            ${setLastGood "$booted"}
+            [ -f ${grubenv} ] && grub-editenv ${grubenv} unset th_try recordfail || true
+            /run/current-system/sw/bin/treehouse-grub-entries --config /etc/treehouse/grub-entries.json || true
+            echo "blessed $booted"
+          fi
+        '';
+      };
+      systemd.services.treehouse-trial-reboot = {
+        description = "Reboot a trial boot that failed its health gate";
+        serviceConfig = {
+          Type = "oneshot";
+          ExecCondition = "${unblessed}";
+          ExecStart = "${pkgs.systemd}/bin/systemctl reboot";
+        };
+      };
+      systemd.services.treehouse-boot-ok = {
+        description = "treehouse: a blessed version is up (clears the boot counter; records a version that failed)";
+        wantedBy = [ "multi-user.target" ];
+        after = [ "multi-user.target" "boot.mount" ];
+        path = [ pkgs.coreutils pkgs.gnugrep pkgs.grub2 ];
+        serviceConfig = { Type = "oneshot"; RemainAfterExit = true; };
+        script = ''
+          booted=$(readlink -f /run/booted-system)
+          [ "$(readlink -f ${lastGood} 2>/dev/null)" = "$booted" ] || { echo "not a blessed version: the health gate decides"; exit 0; }
+          [ -f ${grubenv} ] && grub-editenv ${grubenv} unset th_try recordfail
+          default=$(readlink -f /nix/var/nix/profiles/system)
+          if grep -qw 'treehouse.grub=fallback' /proc/cmdline && [ "$default" != "$booted" ]; then
+            mkdir -p /var/lib/treehouse/boot
+            echo "$default" > /var/lib/treehouse/boot/bad-default
+            echo "the current version ($default) failed to boot; the last good one boots until a new version is installed"
+            /run/current-system/sw/bin/treehouse-grub-entries --config /etc/treehouse/grub-entries.json || true
+          fi
+        '';
+      };
+      systemd.timers.treehouse-trial-deadline = {
+        description = "Reboot an unblessed boot that hasn't passed the health gate in time";
+        wantedBy = [ "sysinit.target" ];
+        unitConfig.DefaultDependencies = false;
+        timerConfig = { OnActiveSec = cfg.gateJobTimeout; AccuracySec = "10s"; };
+      };
+      systemd.services.treehouse-trial-deadline = {
+        description = "Reboot an unblessed boot that hasn't passed the health gate within ${cfg.gateJobTimeout}";
+        unitConfig.DefaultDependencies = false;
+        serviceConfig = { Type = "oneshot"; ExecCondition = "${unblessed}"; };
+        path = [ pkgs.systemd ];
+        script = ''
+          if ! systemctl -q is-active treehouse-health-gate.service; then
+            echo "the health gate hasn't passed within ${cfg.gateJobTimeout}: rebooting"
+            systemctl reboot
+          fi
+        '';
       };
     })
   ]);

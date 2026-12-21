@@ -22,8 +22,37 @@ let
       })
     ];
   };
+  # a legacy-BIOS Ubuntu machine with root on LVM, moved in place (treehouse-convert, docs/nixos.md 7.1)
+  convertedBios = lib.nixosSystem {
+    modules = [
+      self.nixosModules.default
+      ({ ... }: {
+        nixpkgs.hostPlatform = "x86_64-linux";
+        system.stateVersion = "26.11";
+        networking.hostName = "aspenbox";
+        services.treehouse = {
+          enable = true;
+          owner = "ada";
+          ownerUid = 1002;
+          ownerSubIdStart = 231072;
+          ownerPasswordlessSudo = true;
+          network.enable = true;
+          recovery.generations = 4;
+          converted = {
+            enable = true;
+            boot = "bios";
+            device = "/dev/disk/by-uuid/eaa91843-0a7f-4994-bcd1-08ce299ff98e";
+            bootDevice = "/dev/disk/by-uuid/e381caf9-db2f-4dd3-a2fa-2931ae693fa2";
+            binds = [ "/home" "/srv" "/etc/sharedbox" "/var/lib/sharedbox" "/opt/sharedbox" ];
+            previousLinux = { kernel = "/vmlinuz"; initrd = "/initrd.img"; args = "root=/dev/mapper/ubuntu--vg-ubuntu--lv ro panic=10"; };
+          };
+        };
+      })
+    ];
+  };
   vm = import ./vm.nix { inherit self pkgs lib; };
 in
 {
   eval-sample = sample.config.system.build.toplevel;
+  eval-converted-bios = convertedBios.config.system.build.toplevel;
 } // vm

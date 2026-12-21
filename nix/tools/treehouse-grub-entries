@@ -1,0 +1,370 @@
+#!/usr/bin/env python3
+"""treehouse-grub-entries: NixOS's boot entries on a legacy-BIOS machine moved in place (docs/nixos.md 7.1).
+
+The old system's GRUB stays the boot loader (nothing is ever written to an MBR or a bios_grub partition). Its
+grub.cfg sources one file NixOS owns, /boot/nixos/grub/entries.cfg (the old system's /etc/grub.d/43_treehouse-nixos
+adds that line). This program writes that file and the kernels and initrds it names into /boot/nixos, at every
+switch (boot.loader.external's install hook) and when a boot is blessed or a version found bad (recovery.nix):
+
+  treehouse-grub-entries --config FILE [TOPLEVEL]
+
+Entries (GRUB ids):
+  treehouse-nixos            the system profile's current version (TOPLEVEL when given)
+  treehouse-nixos-fallback   the last blessed version (system-profiles/last-good), with treehouse.grub=fallback,
+                             when it isn't the current one
+  treehouse-nixos-gen-N      the other versions kept (by hand)
+  treehouse-nixos-rescue     the rescue system, from RAM
+  treehouse-nixos-previous   the old system (its /vmlinuz and /initrd.img, the command line it booted with)
+
+Until the machine is promoted the file chooses nothing: NixOS boots only when GRUB's one-time `next_entry` names
+one of these (treehouse-convert next-boot). Promoted, it picks the default from treehouse's GRUB boot counter
+(`th_try`, kept by the old system's 01_treehouse-fallback): 1 -> the current version (or the last good one when the
+current one is recorded bad), 2 -> the last good one, 3 and on -> the old system's own fallback stages.
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+MB = 1024 * 1024
+
+
+def die(msg):
+    raise SystemExit(f"treehouse-grub-entries: {msg}")
+
+
+def say(msg):
+    print(f"treehouse-grub-entries: {msg}", flush=True)
+
+
+def read(path, default=""):
+    try:
+        with open(path) as f:
+            return f.read()
+    except OSError:
+        return default
+
+
+def real(path):
+    return os.path.realpath(path) if os.path.lexists(path) else ""
+
+
+def generations(profile):
+    """[(number, system path)] of the system profile, newest first (only those whose system still exists)."""
+    d, base = os.path.split(profile)
+    out = []
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return out
+    for n in names:
+        m = re.fullmatch(re.escape(base) + r"-(\d+)-link", n)
+        if m:
+            p = real(os.path.join(d, n))
+            if p and os.path.isdir(p):
+                out.append((int(m.group(1)), p))
+    return sorted(out, reverse=True)
+
+
+def store_name(path):
+    """/nix/store/HASH-name/x -> HASH-name (the store directory's name)."""
+    parts = path.split("/")
+    if len(parts) > 3 and parts[1] == "nix" and parts[2] == "store":
+        return parts[3]
+    return os.path.basename(os.path.dirname(path)) or os.path.basename(path)
+
+
+def gen_label(profile, system, number):
+    """'NixOS 12 (2026-12-21, 26.11.20261219.278fc09)'"""
+    import datetime
+    ver = read(os.path.join(system, "nixos-version")).strip()
+    link = f"{profile}-{number}-link" if number is not None else system
+    try:
+        when = datetime.date.fromtimestamp(os.lstat(link).st_mtime).isoformat()
+    except OSError:
+        when = ""
+    bits = ", ".join(b for b in (when, ver) if b)
+    return ("NixOS" if number is None else f"NixOS {number}") + (f" ({bits})" if bits else "")
+
+
+def grub_quote(s):
+    """A GRUB word in single quotes (a ' inside becomes '\\'')."""
+    return "'" + s.replace("'", "'\\''") + "'"
+
+
+class Plan:
+    """What goes onto /boot: entries and the files they name."""
+
+    def __init__(self):
+        self.files = {}      # name in kernels/ -> ("copy", source) or ("secrets", initrd, appender)
+        self.entries = []    # (id, title, kernel file, [initrd files], options)
+
+
+def kernel_file(plan, system):
+    k = real(os.path.join(system, "kernel"))
+    if not k:
+        die(f"{system} has no kernel")
+    name = f"{store_name(k)}-{os.path.basename(k)}"
+    plan.files[name] = ("copy", k)
+    return name
+
+
+def initrd_file(plan, system, workdir):
+    """The initrd, with the version's initrd secrets appended (early-boot SSH's host key and the owner's keys), named
+    by the hash of the result as systemd-boot's builder does: versions with the same initrd and secrets share it."""
+    i = real(os.path.join(system, "initrd"))
+    if not i:
+        die(f"{system} has no initrd")
+    appender = os.path.join(system, "append-initrd-secrets")
+    if not os.path.exists(appender):
+        name = f"{store_name(i)}-initrd"
+        plan.files[name] = ("copy", i)
+        return name
+    tmp = os.path.join(workdir, f"initrd-{len(plan.files)}")
+    shutil.copyfile(i, tmp)
+    os.chmod(tmp, 0o600)
+    r = subprocess.run([appender, tmp], capture_output=True, text=True)
+    if r.returncode != 0:
+        die(f"{appender} failed: {r.stderr.strip()}")
+    h = hashlib.sha256()
+    with open(tmp, "rb") as f:
+        for chunk in iter(lambda: f.read(MB), b""):
+            h.update(chunk)
+    name = f"{h.hexdigest()}-initrd"
+    plan.files[name] = ("built", tmp)
+    return name
+
+
+def options_of(system):
+    params = read(os.path.join(system, "kernel-params")).strip()
+    return f"init={system}/init" + (f" {params}" if params else "")
+
+
+def free_bytes(path):
+    st = os.statvfs(path)
+    return st.f_bavail * st.f_frsize
+
+
+def size_of(src):
+    try:
+        return os.path.getsize(src)
+    except OSError:
+        return 0
+
+
+def build(cfg, toplevel=None):
+    profile = cfg["profile"]
+    gens = generations(profile)
+    default = real(toplevel) if toplevel else real(profile)
+    if not default:
+        die(f"no system to boot ({profile} doesn't exist)")
+    good = real(cfg["lastGood"])
+    booted = real("/run/booted-system")
+    bad = read(os.path.join(cfg["stateDir"], "bad-default")).strip()
+    default_bad = bool(bad) and bad == default and good and good != default
+    number = {p: n for n, p in reversed(gens)}   # a system's newest generation number
+
+    good = good if good and os.path.isdir(good) else ""
+    # always: the version to boot, the last good one, the one running now; then older ones up to the count
+    keep = []
+    for p in (default, good, booted if booted and os.path.isdir(booted) else ""):
+        if p and p not in keep:
+            keep.append(p)
+    want = max(1, int(cfg.get("generations", 4)))
+    extra = []
+    for _, p in gens:
+        if p not in keep and p not in extra and 1 + len(extra) < want:
+            extra.append(p)
+    return {"default": default, "good": good, "booted": booted,
+            "default_bad": default_bad, "keep": keep, "extra": extra, "number": number}
+
+
+def render(cfg, sel, plan_files):
+    """entries.cfg text. plan_files: {system: (kernel name, [initrd names])}."""
+    d = "/" + cfg["dir"].strip("/")
+    uuid = cfg["bootUuid"]
+    root = f"search --no-floppy --fs-uuid --set=root {uuid}"
+    L = ["# treehouse: NixOS's boot entries. Rewritten at every switch by treehouse-grub-entries; do not edit.",
+         "# The old system's grub.cfg sources this file (its /etc/grub.d/43_treehouse-nixos; docs/nixos.md 7.1).",
+         f"# promoted: {'yes' if cfg.get('promoted') else 'no (NixOS boots only when next_entry names it)'}", ""]
+    good = sel["good"]
+    has_fallback = bool(good) and good != sel["default"]
+    if cfg.get("promoted"):
+        first = "treehouse-nixos-fallback" if sel["default_bad"] and has_fallback else "treehouse-nixos"
+        second = "treehouse-nixos-fallback" if has_fallback else "treehouse-nixos"
+        L += ["# Promoted: NixOS is the default. th_try is treehouse's boot counter (the old system's",
+              "# 01_treehouse-fallback counts, a boot that gets healthy clears it). A one-time boot (next_entry)",
+              "# keeps its choice.",
+              'if [ -z "${boot_once}" ]; then',
+              f'  if [ -z "${{th_try}}" ]; then set default="{first}"',
+              f'  elif [ "${{th_try}}" = 1 ]; then set default="{first}"',
+              f'  elif [ "${{th_try}}" = 2 ]; then set default="{second}"',
+              "  fi",
+              "fi"]
+        if has_fallback:
+            L.append('set fallback="treehouse-nixos-fallback ${fallback}"')
+        L.append("")
+
+    def entry(eid, title, system, marker):
+        k, initrds = plan_files[system]
+        opts = options_of(system) + (f" treehouse.grub={marker}" if marker else "")
+        L.extend([f"menuentry {grub_quote(title)} --class nixos --class gnu-linux --class os --id {eid} {{",
+                  "\tinsmod part_gpt", "\tinsmod part_msdos", "\tinsmod ext2", f"\t{root}",
+                  f"\tlinux {d}/kernels/{k} {opts}",
+                  "\tinitrd " + " ".join(f"{d}/kernels/{i}" for i in initrds), "}"])
+
+    n = sel["number"]
+    prof = cfg["profile"]
+    entry("treehouse-nixos", gen_label(prof, sel["default"], n.get(sel["default"])), sel["default"], "default")
+    if has_fallback:
+        entry("treehouse-nixos-fallback", gen_label(prof, good, n.get(good)) + ", last good", good, "fallback")
+    for p in [p for p in sel["keep"] if p not in (sel["default"], good)] + sel["extra"]:
+        if p in plan_files:
+            num = n.get(p)
+            eid = f"treehouse-nixos-gen-{num}" if num is not None else f"treehouse-nixos-{store_name(p)[:12]}"
+            entry(eid, gen_label(prof, p, num), p, "")
+    rescue = cfg.get("rescue")
+    if rescue:
+        L.extend(["menuentry 'treehouse rescue (runs from RAM; SSH as root with the owner keys)' --class os "
+                  "--id treehouse-nixos-rescue {",
+                  "\tinsmod part_gpt", "\tinsmod part_msdos", "\tinsmod ext2", f"\t{root}",
+                  f"\tlinux {d}/rescue/bzImage {rescue['cmdline']}", f"\tinitrd {d}/rescue/initrd", "}"])
+    prev = cfg.get("previous")
+    if prev:
+        L.extend([f"menuentry {grub_quote(prev.get('title') or 'previous system (before NixOS)')} --class os "
+                  "--id treehouse-nixos-previous {",
+                  "\tinsmod part_gpt", "\tinsmod part_msdos", "\tinsmod ext2", f"\t{root}",
+                  f"\tlinux {prev['kernel']} {prev['args']} treehouse.grub=previous", f"\tinitrd {prev['initrd']}", "}"])
+    return "\n".join(L) + "\n"
+
+
+def install(cfg, toplevel=None, dry=False):
+    boot = cfg["bootMount"]
+    if not os.path.ismount(boot) and not cfg.get("allowNotMounted"):
+        die(f"{boot} isn't mounted: the boot partition must be there to install NixOS's boot entries")
+    top = os.path.join(boot, cfg["dir"].strip("/"))
+    kdir, gdir, rdir = (os.path.join(top, x) for x in ("kernels", "grub", "rescue"))
+    sel = build(cfg, toplevel)
+    reserve = int(cfg.get("reserveMB", 300)) * MB
+    with tempfile.TemporaryDirectory(prefix="th-grub-", dir=os.environ.get("TMPDIR", "/tmp")) as work:
+        # files each kept system needs, most important first: default, last good, booted, then the others
+        order = sel["keep"] + sel["extra"]
+        plan = Plan()
+        per_system = {}
+        for s in order:
+            k = kernel_file(plan, s)
+            i = initrd_file(plan, s, work)
+            per_system[s] = (k, [i])
+        rescue = cfg.get("rescue")
+        rescue_src = f"{rescue['kernel']}\n{rescue['initrd']}\n" if rescue else ""
+        rescue_new = bool(rescue) and read(os.path.join(rdir, "source")) != rescue_src
+
+        def new_bytes(systems):
+            names = set()
+            for s in systems:
+                k, ii = per_system[s]
+                names.update([k] + ii)
+            total = 0
+            for nme in names:
+                if not os.path.exists(os.path.join(kdir, nme)):
+                    total += size_of(plan.files[nme][1])
+            if rescue_new:
+                total += size_of(rescue["kernel"]) + size_of(rescue["initrd"])
+            return total
+
+        # what was there before and is dropped can only be deleted after the new entries.cfg is in place, so it
+        # still counts as used while copying
+        systems = list(order)
+        protected = {sel["default"], sel["good"], sel["booted"]} - {""}
+        while new_bytes(systems) + reserve > free_bytes(boot):
+            drop = next((s for s in reversed(systems) if s not in protected), None)
+            if not drop:
+                need = (new_bytes(systems) + reserve - free_bytes(boot)) // MB + 1
+                die(f"not enough room on {boot}: {need} MB more are needed for the current version, the last good "
+                    f"one and the rescue system while keeping {reserve // MB} MB free for the old system")
+            systems.remove(drop)
+            say(f"not enough room on {boot}: leaving out {drop}")
+        per_system = {s: per_system[s] for s in systems}
+        sel["extra"] = [s for s in sel["extra"] if s in per_system]
+        sel["keep"] = [s for s in sel["keep"] if s in per_system]
+        text = render(cfg, sel, per_system)
+        if dry:
+            sys.stdout.write(text)
+            return text
+        for d in (kdir, gdir, rdir if rescue else None):
+            if d:
+                os.makedirs(d, mode=0o700, exist_ok=True)
+        os.chmod(top, 0o755)
+        used = set()
+        for s, (k, ii) in per_system.items():
+            for nme in [k] + ii:
+                used.add(nme)
+                dst = os.path.join(kdir, nme)
+                if os.path.exists(dst):
+                    continue
+                src = plan.files[nme][1]
+                tmp = dst + ".tmp"
+                shutil.copyfile(src, tmp)
+                os.chmod(tmp, 0o600)
+                with open(tmp, "rb") as f:
+                    os.fsync(f.fileno())
+                os.replace(tmp, dst)
+        if rescue_new:
+            for nme, src in (("bzImage", rescue["kernel"]), ("initrd", rescue["initrd"])):
+                tmp = os.path.join(rdir, nme + ".tmp")
+                shutil.copyfile(src, tmp)
+                os.chmod(tmp, 0o600)
+                with open(tmp, "rb") as f:
+                    os.fsync(f.fileno())
+                os.replace(tmp, os.path.join(rdir, nme))
+            with open(os.path.join(rdir, "source"), "w") as f:
+                f.write(rescue_src)
+        new = os.path.join(gdir, "entries.cfg.new")
+        with open(new, "w") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        check = cfg.get("grubScriptCheck")
+        if check and os.path.exists(check):
+            r = subprocess.run([check, new], capture_output=True, text=True)
+            if r.returncode != 0:
+                os.unlink(new)
+                die(f"the new entries.cfg doesn't parse ({r.stdout.strip()} {r.stderr.strip()}); the old one stays")
+        os.replace(new, os.path.join(gdir, "entries.cfg"))
+        fd = os.open(gdir, os.O_RDONLY)
+        os.fsync(fd)
+        os.close(fd)
+        # only now: files no entry names any more
+        for nme in os.listdir(kdir):
+            if nme not in used:
+                try:
+                    os.unlink(os.path.join(kdir, nme))
+                except OSError:
+                    pass
+        if not rescue and os.path.isdir(rdir):
+            shutil.rmtree(rdir, ignore_errors=True)
+        kept = ", ".join(str(sel["number"].get(s, "?")) for s in per_system)
+        say(f"{len(per_system)} version(s) on {boot} ({kept}); default {sel['number'].get(sel['default'], '?')}"
+            + ("; promoted" if cfg.get("promoted") else "; not promoted (next_entry only)"))
+        return text
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="treehouse-grub-entries")
+    ap.add_argument("--config", required=True)
+    ap.add_argument("--dry-run", action="store_true", help="print entries.cfg, change nothing")
+    ap.add_argument("toplevel", nargs="?")
+    a = ap.parse_args()
+    with open(a.config) as f:
+        cfg = json.load(f)
+    install(cfg, a.toplevel, dry=a.dry_run)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
