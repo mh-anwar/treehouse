@@ -1,8 +1,6 @@
 """Root-side safety: removing a friend with "keep a copy" deletes nothing if the copy fails, and a policy-rc.d
 left by a cut-off package install is cleaned up (only ours). Stdlib only; no root (every command is faked)."""
 
-import importlib.machinery
-import importlib.util
 import os
 import pwd
 import subprocess
@@ -15,9 +13,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sbtestenv  # noqa: E402,F401  (first: shared conf/state for the run)
 
-_loader = importlib.machinery.SourceFileLoader("sbadmin_fr", os.path.join(ROOT, "lib", "sharedbox-admin"))
-adm = importlib.util.module_from_spec(importlib.util.spec_from_loader("sbadmin_fr", _loader))
-_loader.exec_module(adm)
+adm = sbtestenv.load_admin()
 
 
 class ArchiveFirst(unittest.TestCase):

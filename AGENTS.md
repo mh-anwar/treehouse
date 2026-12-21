@@ -47,7 +47,9 @@ are in CONTRIBUTING.md.
   `notice()`.
 - `lib/sharedbox-gate`: the public front door (proxy, logins, routing to T3).
 - `lib/sharedbox-admin`: root-side actions the website and `box` ask for (messages it returns show up
-  on the site verbatim, so write them as finished sentences).
+  on the site verbatim, so write them as finished sentences). Its code is in `lib/sbadmin*.py` the same way as `box`:
+  core, public, accounts, invites, telegram, requests, power, fed, main, sync, owner, portal, spool, then `sbadmincli.py`.
+  Tests: `sbtestenv.load_admin()`.
 - `lib/box`: starts the CLI friends' agents use. Its code is in `lib/sbbox*.py`, one module per part, each importing
   only ones listed before it: core, ask, shell, agents, serve, people, t3, skills, accounts, fed, crash, t3tick, status,
   rules, machines, projects, portal, then `sbboxcli.py` (all commands and options). Tests: `sbtestenv.load_box()`. `share/AGENTS.md` + `share/HELP.md`: the rules every agent on the

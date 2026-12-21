@@ -80,17 +80,18 @@ def web_source():
     return _source(WEB_FILES)
 
 
-# ---------- the `box` command: lib/box starts sbboxcli.py, and every part is a module of its own (sbbox*.py) ----------
+# ---------- `box` and sharedbox-admin: small starters for sbboxcli.py and sbadmincli.py, a module per part ----------
 
 BOX_FILES = sorted(glob.glob(os.path.join(LIB, "sbbox*.py")))
+ADMIN_FILES = sorted(glob.glob(os.path.join(LIB, "sbadmin*.py")))
 
 
 def box_source():
     return _source(BOX_FILES)
 
 
-class Box:
-    """Every sbbox module as one namespace. Reading box.NAME finds it in whichever module has it; setting it (or
+class Program:
+    """A program's modules as one namespace. Reading box.NAME finds it in whichever module has it; setting it (or
     mock.patch.object(box, "NAME", ...)) changes it in every module that uses it, so a test needn't know who does."""
 
     def __init__(self, mods):
@@ -115,15 +116,22 @@ class Box:
             delattr(m, name)
 
 
-def load_box():
-    """The `box` command's code, loaded afresh: it reads HOME and the configuration when it's imported, and each test
-    file has its own."""
-    names = [os.path.basename(p)[:-3] for p in BOX_FILES]
+def _load(files, first, argv0):
+    """Imported afresh: they read HOME and the configuration when they're imported, and each test file has its own."""
+    names = [os.path.basename(p)[:-3] for p in files]
     for n in names:
         sys.modules.pop(n, None)
-    argv, sys.argv = sys.argv, ["box"]
+    argv, sys.argv = sys.argv, [argv0]
     try:
-        importlib.import_module("sbboxcli")  # imports every other one
-        return Box([sys.modules[n] for n in names])
+        importlib.import_module(first)  # imports every other one
+        return Program([sys.modules[n] for n in names])
     finally:
         sys.argv = argv
+
+
+def load_box():
+    return _load(BOX_FILES, "sbboxcli", "box")
+
+
+def load_admin():
+    return _load(ADMIN_FILES, "sbadmincli", "sharedbox-admin")

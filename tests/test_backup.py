@@ -1487,7 +1487,7 @@ class RestServerLine(unittest.TestCase):
 
 class ForgetRequestSize(unittest.TestCase):
     def test_a_forget_with_1000_ids_fits_the_admin_request_limit(self):
-        admin = load("sbadmin_backup_size", os.path.join(LIB, "sharedbox-admin"))
+        admin = sbtestenv.load_admin()
         raw = json.dumps({"action": "backup", "op": "forget", "name": "oakbox", "ids": ["a" * 64] * 1000})
         self.assertLessEqual(len(raw), admin.BACKUP_REQ_MAX)
         self.assertLess(admin.BACKUP_REQ_MAX, 4 * sb.SKILL_MAX_BYTES)   # still inside what the drop reader reads

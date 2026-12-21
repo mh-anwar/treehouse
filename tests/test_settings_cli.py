@@ -37,7 +37,7 @@ def load(name, path):
 
 
 box = sbtestenv.load_box()
-admin = load("sbadmin_settings", os.path.join(LIB, "sharedbox-admin"))
+admin = sbtestenv.load_admin()
 if _home is not None:
     os.environ["HOME"] = _home
 

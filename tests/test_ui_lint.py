@@ -1,5 +1,5 @@
 """No internal names in what people read: the dashboard's text (lib/sharedbox-web), what `box` prints or answers
-(lib/sbbox*.py), and the answers root sends back to pages and commands (lib/sharedbox-admin). Config keys, `sudo` commands,
+(lib/sbbox*.py), and the answers root sends back to pages and commands (lib/sbadmin*.py). Config keys, `sudo` commands,
 "sharedbox", "provisioner" and raw error strings belong in logs and code, never in a sentence for a person
 (docs/glossary.md). Stdlib only:  python3 -m unittest discover -s tests -v"""
 
@@ -120,7 +120,9 @@ class NoInternalNames(unittest.TestCase):
             self.check(said_texts(name), "lib/" + name)
 
     def test_root_answers(self):
-        self.check(said_texts("sharedbox-admin", calls=False), "lib/sharedbox-admin")
+        for path in sbtestenv.ADMIN_FILES:
+            name = os.path.basename(path)
+            self.check(said_texts(name, calls=False), "lib/" + name)
 
 
 if __name__ == "__main__":
