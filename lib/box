@@ -1544,6 +1544,11 @@ def more_tools_text():
             "requests`).\n  Also DuckDB (SQL on CSV/Parquet/JSON files), actionlint and typos.")
 
 
+def docker_shared():
+    """This account may use the machine's own Docker (NixOS: members of the docker group)."""
+    return os.access("/run/docker.sock", os.R_OK | os.W_OK)
+
+
 def docker_rootless():
     """Docker's rootless setup tool is on the PATH (Docker's docker-ce-rootless-extras package)."""
     return bool(shutil.which("dockerd-rootless-setuptool.sh"))
@@ -1558,9 +1563,12 @@ def rule_fields(tl="", extras=(), nt=""):
         owner_t3 = str(CFG.get("OWNER_T3_PORT") or "").strip() or "3773"
         owner_t3 = owner_t3 if owner_t3.isdigit() else "3773"
     return dict(
-        docker_rule=("Docker works rootless: `box help docker`." if docker_rootless() else
+        docker_rule=("Docker is ready to use: `box help docker`." if docker_shared() else
+                     "Docker works rootless: `box help docker`." if docker_rootless() else
                      "Docker isn't installed on this machine yet: `box help docker`."),
-        docker_missing=("" if docker_rootless() else
+        docker_missing=("Docker is ready for this account: the machine's own, no setup and no DOCKER_HOST. Skip the rootless\n"
+                        "steps below (its images live in /var/lib/docker); the rest applies. What rootless accounts do:\n"
+                        if docker_shared() else "" if docker_rootless() else
                         "Docker isn't installed on this machine yet. Ask for it with `box request \"install Docker "
                         "with its rootless extras\"` (or the owner installs it); then this applies:\n"),
         port_range=(f"your range: {r[0]}-{r[1]}" if r != (0, 0) else
@@ -1602,10 +1610,10 @@ def rule_fields(tl="", extras=(), nt=""):
 
 NO_SUDO = ("## No sudo, ever\n- Never run `sudo`/`apt`/`pacman` or ask anyone for root. Tools go in your home "
            "(`npm i -g X`, `uv tool install X`,\n  `pipx install X`, `cargo install X`, `go install X@latest`); system "
-           "packages: `box install PKG` (no approval, ~1 min, every machine gets it).")
+           "packages: `box install PKG` (nixpkgs names, no approval, ~1 min, only for you).")
 HAS_SUDO = ("## Installing software (this account has sudo)\n- `{user}` can use `sudo` without a password on {host}. "
             "Tools go in your home (`npm i -g X`, `uv tool install X`,\n  `pipx install X`, `cargo install X`, "
-            "`go install X@latest`); system packages: `box install PKG` (every machine gets it, unlike `sudo apt`).\n"
+            "`go install X@latest`); system packages: `box install PKG` (nixpkgs names; `apt` doesn't exist here).\n"
             "  `sudo` only for machine setup the task needs; never for other people's accounts, SSH, the firewall,\n"
             "  networking or the kernel unless the user asked. Say what you ran.")
 
@@ -1692,7 +1700,7 @@ TOPIC_LINES = {  # `box help`: one line per topic (a test checks every topic has
     "power": "(owner) turning machines on and off from another one",
     "network": "how the machine recovers its network by itself",
     "recovery": "(owner) machines that fix each other: startup fallback, alerts, recovery SSH",
-    "docker": "rootless Docker for your account",
+    "docker": "Docker for your account",
     "hackathon": "hackathon mode: what changes while it's on",
     "machines": "the owner's other machines, and when to move work there",
     "projects": "the same project on all the user's machines",
@@ -4105,7 +4113,7 @@ Your agents already know the house rules (limits, where files go, how to run bui
 """)
 
 
-PKG_RE = re.compile(r"[a-z0-9][a-z0-9@._+-]{0,99}")  # = sbdistro.PKG_NAME_RE (root checks again)
+PKG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,99}")  # = sharedbox-admin's (root checks again)
 REQ_SENT = os.path.join(HOME, ".sharedbox", "requests-sent.json")
 REQ_FINAL = ("installed", "done", "declined")
 
@@ -4146,7 +4154,7 @@ def cmd_request(a):
         return
     pkgs = None
     if len(words) >= 2 and words[0] == "install":
-        pkgs = [w.strip().lower() for w in words[1:]]
+        pkgs = [w.strip() for w in words[1:]]
         if not all(PKG_RE.fullmatch(p) for p in pkgs) or len(pkgs) > 20:
             pkgs = None  # "install ffmpeg (system package) for ..." as separate words: free text
     text = " ".join(words).strip()
@@ -4205,13 +4213,13 @@ def cmd_request(a):
 
 
 def cmd_install(a):
-    """`box install PKG...` = `box request install PKG...`: most packages install within a minute, with no sudo and
-    nobody's approval, and the other machines in BOXES install them too (fed-sync)."""
+    """`box install PKG...` = `box request install PKG...`: most packages install within a minute into the asker's
+    own Nix profile on this machine, with no sudo and nobody's approval."""
     if not a.packages:
         print("usage: box install PKG [PKG...] [--why \"what it's for\"]\n\n"
-              "Installs system packages (the distro's names; check with `apt-cache policy PKG` / `pacman -Si PKG`)\n"
-              "for everyone, usually within a minute, with no admin rights or approval needed. The other machines\n"
-              "install them too within a few minutes. Already on every machine: build tools and headers,\n"
+              "Installs packages from nixpkgs for you, on this machine (check the name with `nix search nixpkgs WORD`;\n"
+              "capitals count), usually within a minute, with no admin rights or approval needed.\n"
+              "Already on every machine: build tools and headers,\n"
               "Python/Node/Go/Rust, Tauri/GTK/WebKit, Playwright's libraries, ffmpeg, ImageMagick, LaTeX,\n"
               "LibreOffice, pandoc, tesseract, fonts, database clients (`box help requests`).")
         return
@@ -8148,7 +8156,7 @@ def build_parser():
     x.add_argument("--json", action="store_true", help="versions, or app-link --all: as JSON (links and per-machine problems)")
     x.set_defaults(fn=cmd_t3)
     s.add_parser("welcome", help="the first-time welcome text for this account").set_defaults(fn=cmd_welcome)
-    x = s.add_parser("install", help="install system packages (apt/pacman) on every machine; no sudo or approval")
+    x = s.add_parser("install", help="install packages (nixpkgs) for you on this machine; no sudo or approval")
     x.add_argument("packages", nargs="*"); x.add_argument("--why", help="what it's for (shown to the owner)")
     x.add_argument("--json", action="store_true")
     x.add_argument("--wait", type=int, help="seconds to wait for the outcome (default 240)")

@@ -4,6 +4,7 @@ instead of mailing the owner again on every approve. Stdlib only, no root, no ne
 
 import importlib.machinery
 import importlib.util
+import json
 import os
 import pwd
 import stat
@@ -31,6 +32,7 @@ def load_script(name, modname):
 
 
 adm = load_script("sharedbox-admin", "sbadmin_req")
+REQ_INGEST = adm.req_ingest  # RequestLoop replaces it
 # other test modules may have loaded sbcommon with their own (now deleted) state dir: use ours
 adm.REQ_DB, adm.REQ_LOCK, adm.REQ_WORKER_LOCK = (os.path.join(TMP, n) for n in ("db.json", ".lock", ".wlock"))
 
@@ -375,6 +377,32 @@ class Install(unittest.TestCase):
             self.assertTrue(adm.req_install(["jq"], "ada")[0])
             self.assertFalse(adm.req_install(["jq"], "root")[0])
         self.assertEqual([(c[:3], c[-1]) for c in calls], [(["runuser", "-u", "ada"], "nixpkgs#jq")])
+
+
+class PackageNames(unittest.TestCase):
+    """nixpkgs names are case sensitive: R and r are different attributes, SDL2 has no lowercase twin."""
+    def ingest(self, names):
+        spool = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, spool)
+        with open(os.path.join(spool, "ada-1.json"), "w") as f:
+            json.dump({"install": names}, f)
+        got = {"requests": {}}
+        with mock.patch.object(adm.sb, "REQUESTS", spool), mock.patch.object(adm.sb, "log_event"), \
+                mock.patch.object(adm, "req_update", lambda fn: fn(got)):
+            REQ_INGEST({})
+        return got["requests"]["ada-1"]
+
+    def test_capitals_are_kept(self):
+        self.assertEqual(self.ingest(["R", "SDL2", "python3Packages.requests"])["packages"],
+                         ["R", "SDL2", "python3Packages.requests"])
+
+    def test_not_a_name_becomes_a_question(self):
+        self.assertEqual(self.ingest(["--impure"])["kind"], "text")
+
+    def test_never_list_ignores_case(self):
+        self.assertEqual(adm.never_installed({"REQUEST_NEVER": "sudo linux networkmanager*"},
+                                             ["networkmanagerapplet", "NetworkManager", "R"]),
+                         ["networkmanagerapplet", "NetworkManager"])
 
 
 class Hackathon(unittest.TestCase):

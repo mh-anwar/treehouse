@@ -322,15 +322,13 @@ account. SSH goes through the public site (Cloudflare), so the laptop needs no T
   mypy/pyright). In an existing project, use what it already uses. Also **DuckDB** (`duckdb`: SQL straight on
   CSV/Parquet/JSON files), **actionlint** (checks GitHub Actions files) and **typos** (spell checker for code).
 - `npm install -g X` installs into your own `~/.local` (no sudo needed).
-- A system package (apt/pacman) you can't install into your home: `box install PKG [PKG...] --why "<why>"`
-  (the same as `box request install`). No sudo, no approval: most install within a minute (the command waits and
-  says so), and the other machines install them too within a few minutes, so your work can move between machines.
-  Use the distro's package name; check it first (`apt-cache policy PKG` / `pacman -Si PKG`).
-- Servers and daemons install too, but their system service stays off: run the program as yourself (in your
-  home, on your own port, `box serve add` to keep it up). A few kinds (hacking/sniffing tools, privileged
-  container/VM engines, mail servers, huge installs) go to the request agent, an AI that decides for the owner:
-  when it says "waiting", carry on with other work and don't ask again (never look for another way to install it). Packages that touch the machine's security (sudo, SSH, firewall,
-  kernel) are never installed on request; a decline says why and what to do instead.
+- A system package you can't install into your home: `box install PKG [PKG...] --why "<why>"` (the same as
+  `box request install`). No sudo, no approval: it goes into your own Nix profile on this machine, usually within a
+  minute (the command waits and says so). Use the nixpkgs name, capitals included (`R`, `SDL2`); check it first
+  (`nix search nixpkgs WORD`).
+- Servers and daemons come without a system service: run the program as yourself (in your home, on your own port,
+  `box serve add` to keep it up). Packages that touch the machine's security (sudo, SSH, firewall, kernel) are never
+  installed on request; a decline says why and what to do instead.
 - Anything else (a config change, a device group like kvm, a higher process limit): `box request "<plain words>"`,
   with what you need and why. The request agent reads it within minutes: it makes reasonable changes that affect
   only you, says when something is already set up, declines what would touch the machine's security or other
