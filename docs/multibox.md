@@ -89,14 +89,15 @@ off for one account.
 - **Learn, then move**: the first run stays here. In the background the same files run twice on another machine, and
   exit code, test counts and output are compared. Only a clean, faster result (copying included) lets that command move
   to that machine, for 7 days, and only while the project's `.env` files and the servers it names here are unchanged.
+  It goes there whenever that machine has 3 cores free, even when this one is idle too.
 - **The far side** (`sharedbox-route serve`, over the account's own SSH): the project at the same path, the same account
   and machine name, the system read-only, a private home, `/tmp`, process list and network (bubblewrap and pasta). It
   can't reach that machine's databases or servers. It takes a slot in that machine's check queue. No new port or service.
 - **Copying**: rsync into `~/.sharedbox/mirror/`, dependencies exactly as they are here; never `.env*`, keys, tokens or
   credential files, and only listed environment variables.
 - **When something goes wrong**: the far side writes the exit code down itself. Without it (machine gone, link cut, copy
-  failed, stopped for memory) the command runs here. A command that fails there, or skips tests it wasn't
-  known to skip, runs here before its result is shown, until failures have matched twice.
+  failed, stopped for memory) the command runs here. A command that fails there, or skips tests it
+  wasn't known to skip, runs here before its result is shown, until failures have matched twice.
 - **Files back**: only those the command changed; one that changed here meanwhile is kept and the other written next to
   it as `FILE.treehouse-remote`.
 
