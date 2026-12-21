@@ -6,7 +6,11 @@
 import ast
 import os
 import re
+import sys
 import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import sbtestenv  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIB = os.path.join(ROOT, "lib")
@@ -45,8 +49,8 @@ def is_log(call):
 LOG_PRINT = False
 
 
-def web_texts():
-    with open(os.path.join(LIB, "sharedbox-web")) as f:
+def web_texts(path):
+    with open(path) as f:
         tree = ast.parse(f.read())
     skip = set()
     for n in ast.walk(tree):
@@ -107,7 +111,8 @@ class NoInternalNames(unittest.TestCase):
         self.assertEqual(bad, [], f"internal names in what people read ({where}); see docs/glossary.md")
 
     def test_dashboard(self):
-        self.check(web_texts(), "lib/sharedbox-web")
+        for path in sbtestenv.WEB_FILES:
+            self.check(web_texts(path), os.path.relpath(path, ROOT))
 
     def test_box_messages(self):
         self.check(said_texts("box"), "lib/box")

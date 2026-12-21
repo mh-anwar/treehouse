@@ -13,6 +13,12 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sbtestenv  # noqa: E402,F401  (first: shared conf/state for the run)
+import sbwebevents  # noqa: E402
+import sbwebhtml  # noqa: E402
+import sbwebowner  # noqa: E402
+import sbwebpages  # noqa: E402
+import sbwebpeople  # noqa: E402
+import sbwebservers  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIB = os.path.join(ROOT, "lib")
@@ -37,17 +43,15 @@ admin = load("sbadmin_actions", os.path.join(LIB, "sharedbox-admin"))
 if _home is not None:
     os.environ["HOME"] = _home
 
-BTN = web.portal_btn("tok", "/_box")
+BTN = sbwebhtml.portal_btn("tok", "/_box")
 
 
 class SaysWhatHappens(unittest.TestCase):
     def test_no_browser_popups_left(self):
-        with open(os.path.join(LIB, "sharedbox-web")) as f:
-            src = f.read()
-        self.assertNotIn("confirm(", src)
+        self.assertNotIn("confirm(", sbtestenv.web_source())
 
     def test_ask_shows_consequence_then_the_real_button(self):
-        html = web.ask(BTN, "running-stop", "Stop", "It stops.", "c:db", go="Stop db")
+        html = sbwebhtml.ask(BTN, "running-stop", "Stop", "It stops.", "c:db", go="Stop db")
         self.assertIn("<summary class='btn sm danger'>Stop</summary>", html)
         self.assertIn("<p>It stops.</p>", html)
         self.assertIn(">Stop db</button>", html)
@@ -56,40 +60,40 @@ class SaysWhatHappens(unittest.TestCase):
     def test_database_stop_counts_containers_and_keeps_data(self):
         it = {"key": "c:shop", "kind": "database", "name": "shop-db", "detail": "Supabase · 5 containers",
               "stop": "containers", "mem": 1}
-        msg, force = web.stop_text(it)
+        msg, force = sbwebservers.stop_text(it)
         self.assertIn("all 5 of its containers", msg)
         self.assertIn("data is kept", msg)
         self.assertFalse(force)
 
     def test_agent_sessions_say_why_no_stop(self):
-        rows = "".join(web.run_rows([{"key": "", "kind": "agent", "name": "Claude session", "stop": None, "mem": 1}],
+        rows = "".join(sbwebservers.run_rows([{"key": "", "kind": "agent", "name": "Claude session", "stop": None, "mem": 1}],
                                     BTN))
         self.assertIn("close its chat", rows)
 
     def test_group_server_stop_says_everyone(self):
         st = {"servers": []}
         shared = {"ok": True, "servers": [{"name": "web", "state": "running", "port": 1, "desc": "A shared site"}]}
-        page = web.servers_section(st, shared, BTN, "/_box")
+        page = sbwebservers.servers_section(st, shared, BTN, "/_box")
         self.assertIn("for everyone in the group", page)
         self.assertIn("View logs", page)
         self.assertNotIn("Show recent output", page)
 
     def test_switches_show_state_then_action(self):
         st = {"servers": [{"name": "bot", "state": "running", "port": 1, "about": "A bot for the class", "keep": True}]}
-        page = web.servers_section(st, {"unavailable": True}, BTN, "/_box")
+        page = sbwebservers.servers_section(st, {"unavailable": True}, BTN, "/_box")
         self.assertIn("Protected from automatic stops", page)
         self.assertIn(">Turn off</button>", page)
         self.assertNotIn("Allow automatic stops", page)
 
     def test_description_added_in_place(self):
         st = {"servers": [{"name": "bot", "state": "running", "port": 1, "exec": "/usr/bin/python3 bot.py"}]}
-        page = web.servers_section(st, {"unavailable": True}, BTN, "/_box")
+        page = sbwebservers.servers_section(st, {"unavailable": True}, BTN, "/_box")
         self.assertIn("Add a description", page)
         self.assertIn("value=\"serve-describe\"", page)
         self.assertNotIn("Ask your agent to describe", page)
 
     def test_hackathon_end_is_empty_and_required(self):
-        page = web.hackathon_section(BTN, pause=[{"user": "alice", "name": "site", "about": ""}])
+        page = sbwebowner.hackathon_section(BTN, pause=[{"user": "alice", "name": "site", "about": ""}])
         self.assertIn("name='until' value='' required", page)
         self.assertIn("<b>site</b> (alice)", page)
         self.assertIn("Auto-approve installs from", page)
@@ -107,18 +111,18 @@ class FinishedHere(unittest.TestCase):
     def test_needs_you_keep_it_and_stop_it(self):
         st = {"running": [{"key": "c:old", "kind": "database", "name": "old-db", "mem": 900 << 20,
                            "age": 4 * 86400, "stop": "containers", "detail": "postgres"}], "running_ok": []}
-        items = web.needs_items("/_box", {"ok": False}, st, "nobody-here", btn=BTN)
+        items = sbwebpages.needs_items("/_box", {"ok": False}, st, "nobody-here", btn=BTN)
         html = "".join(a for _, a in items)
         self.assertIn(">Keep it</button>", html)
         self.assertIn(">Stop it</summary>", html)
         st["running_ok"] = ["c:old"]
-        self.assertEqual(web.needs_items("/_box", {"ok": False}, st, "nobody-here", btn=BTN), [])
+        self.assertEqual(sbwebpages.needs_items("/_box", {"ok": False}, st, "nobody-here", btn=BTN), [])
 
     def test_message_the_owner_link(self):
-        link = web.owner_link("/_box", "T3 isn't set up for me")
+        link = sbwebhtml.owner_link("/_box", "T3 isn't set up for me")
         self.assertIn("tab=messages", link)
         self.assertIn("title=T3", link)
-        pre = web.compose_pre({"to": ["root; x"], "title": ["hi"]})
+        pre = sbwebpeople.compose_pre({"to": ["root; x"], "title": ["hi"]})
         self.assertEqual(pre["to"], "")
 
     def test_box_keeps_running_items_for_a_week(self):
@@ -160,15 +164,15 @@ class Wording(unittest.TestCase):
         msg = {"ok": True, "you": "alice", "people": ["bob"], "messages": [
             {"id": "m1", "from": "bob", "title": "Hi", "read": False}],
             "sent": [{"id": "m2", "to": "bob", "title": "Yo", "seen": time.time() - 300}]}
-        page = web.inbox_section(msg, {}, "tok", "/_box")
+        page = sbwebpeople.inbox_section(msg, {}, "tok", "/_box")
         self.assertIn("Done (tells bob)", page)
         self.assertIn(">Hide</button>", page)
         self.assertIn("read by bob", page)
 
     def test_events_link_and_attention(self):
-        sec = web.EVENT_PLACE["oom_kill"]
+        sec = sbwebevents.EVENT_PLACE["oom_kill"]
         self.assertEqual(sec, "running")
-        self.assertIn("over_budget", web.EVENT_ATTENTION)
+        self.assertIn("over_budget", sbwebevents.EVENT_ATTENTION)
 
 
 if __name__ == "__main__":

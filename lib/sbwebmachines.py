@@ -1,0 +1,466 @@
+"""The Machines tab (lib/sharedbox-web), and what the machines in BOXES tell each other: this machine's summary
+(/api/box), the poller that asks the others, turning machines on and off, and the main role's hand-over package."""
+
+import html
+import json
+import os
+import re
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+
+import sbcommon as sb
+import sbcheckq
+import sbpower
+import sbrunning
+import sbwebcore as core
+import sbwebstats
+from sbwebcore import BOX_LIST, CFG, PUBLIC, box_ip, here_name, peers_lock
+from sbwebhtml import NO_SLOT, ago_text, display_names, plural, safe_url, size
+from sbwebstats import last_active, private_users, real_disk, sample_step
+
+LEVEL = {"calm": ("ok", "Normal"), "moderate": ("warn", "Busy"), "busy": ("bad", "Overloaded")}  # one word per state
+LEVEL_SCALE = "Normal, Busy or Overloaded: how long programs wait for the processor, memory and disk"
+
+# Each box answers GET /api/box on its tailnet port with a few box-level numbers, only to the boxes in BOXES.
+# A background thread asks the others every PEER_EVERY seconds (short timeout), so a dead box never slows a page.
+PEER_EVERY = 30
+PEER_TIMEOUT = 3
+PEER_MAX_BYTES = 16384
+PEERS = {}       # box name -> {"ip", "data", "seen", "err", "busy"}
+PEER_IPS = set()  # who may read /api/box
+_box_cache = []  # [time, summary]
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # straight to the tailnet, never a proxy
+SUMMARY_PCT = ("mem", "disk_free")
+
+
+def box_summary():
+    """This machine's numbers for the others: no per-user data. Cached 15 s; no subprocess."""
+    now = time.time()
+    if _box_cache and now - _box_cache[0] < 15:
+        return _box_cache[1]
+    b = sb.box_load()
+    rows = sbwebstats.metrics_tail(900)  # the health job runs as root, so its disk numbers are right (this service can't see /home)
+    last = rows[-1] if rows else {}
+    mem = last.get("mem")
+    if mem is None and b["mem_total"]:
+        mem = round(100 * (1 - b["mem_avail"] / b["mem_total"]), 1)
+    ip = box_ip()
+    t3 = (CFG.get("OWNER_T3_PORT") or "").strip()
+    name = next((n for n, i in BOX_LIST if i == ip), core.HOST)
+    upd = sb.read_json(os.path.join(sb.STATE_DIR, "update.json"), {}) or {}
+    disk = real_disk()
+    d = {"v": 1, "name": name, "version": str(upd.get("commit") or "")[:12], "ncpu": b["ncpu"],
+         "load1": round(b["loadavg"][0], 2), "level": b["level"], "mem": mem, "disk_free": last.get("disk_free"),
+         # added later (older boxes leave them out; clean_summary keeps them optional): CPU busy %, memory and disk
+         # in bytes, and who is active now (people who hid their activity with `box where --private` never are)
+         "cpu": last.get("cpu"), "mem_used_b": max(0, b["mem_total"] - b["mem_avail"]), "mem_total_b": b["mem_total"],
+         "disk_free_b": disk[1] if disk else None, "disk_total_b": disk[0] if disk else None,
+         "people": active_people(rows),
+         "dashboard": PUBLIC + "/_box/me" if PUBLIC else f"http://{ip}:{CFG['WEB_PORT']}/",
+         "t3": "" if not t3.isdigit() else PUBLIC + "/_box/app" if PUBLIC else f"http://{ip}:{t3}"}
+    # agent balancing on the other machines (lib/sbbalance.py): memory pressure, free memory and how many agents run
+    d["psi_mem"] = round(b["psi_mem"], 1)
+    d["load5"] = round(b["loadavg"][1], 2)
+    d["mem_avail_b"] = b["mem_avail"]
+    import sbmulti
+    d.update(sbmulti.session_numbers(sb, CFG))   # agent sessions, and whether a person is using this machine now
+    # every account's T3 Code version and state (the janitor tick's t3.json): the owner's Machines card shows drift
+    t3s = sb.read_json(sb.T3_STATE, {}) or {}
+    d["checks"] = sbcheckq.checks_summary(sbcheckq.read_state())
+    d["t3_target"] = str(t3s.get("target") or sb.t3_box_version())
+    d["t3_accounts"] = {n: {"v": str(r.get("version") or ""), "s": str(r.get("state") or "")}
+                        for n, r in (t3s.get("accounts") or {}).items() if isinstance(r, dict)}
+    _box_cache[:] = [now, d]
+    return d
+
+
+def active_people(rows, window=600):
+    """Accounts that used the CPU in the last `window` seconds (from the health sampler), minus anyone who hid their
+    activity (`box where --private`). Sorted, at most 30."""
+    if not rows:
+        return []
+    step = sample_step(rows)
+    now = time.time()
+    hidden = private_users()
+    names = set((rows[-1].get("users") or {}).keys())
+    out = []
+    for n in sorted(names - hidden):
+        seen = last_active(rows, n, step)
+        if seen and now - seen < window and re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", n):
+            out.append(n)
+    return out[:30]
+
+
+def clean_summary(d):
+    """A peer's /api/box answer, keeping only known fields with sane values; None if it isn't one."""
+    if not isinstance(d, dict) or d.get("v") != 1:
+        return None
+
+    def num(v, lo, hi):
+        return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and lo <= v <= hi else None
+    out = {k: num(d.get(k), 0, 100) for k in SUMMARY_PCT}
+    out["load1"] = num(d.get("load1"), 0, 1e5)
+    out["cpu"] = num(d.get("cpu"), 0, 100)
+    for k in ("mem_used_b", "mem_total_b", "disk_free_b", "disk_total_b"):
+        out[k] = num(d.get(k), 0, 1 << 60)
+    ppl = d.get("people")
+    out["people"] = [p for p in ppl if isinstance(p, str) and re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", p)][:30] \
+        if isinstance(ppl, list) else None
+    ncpu = num(d.get("ncpu"), 1, 4096)
+    out["ncpu"] = int(ncpu) if ncpu else None
+    out["level"] = d.get("level") if d.get("level") in ("calm", "moderate", "busy") else ""
+    v = d.get("version")
+    out["version"] = v if isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9._-]{0,40}", v) else ""
+    for k in ("dashboard", "t3"):
+        u = d.get(k)
+        out[k] = safe_url(u) if isinstance(u, str) and len(u) <= 300 else ""
+    c = d.get("checks")
+    out["checks"] = ({k: int(c[k]) for k in ("slots", "holding", "waiting")}
+                     if isinstance(c, dict) and all(isinstance(c.get(k), int) and not isinstance(c.get(k), bool)
+                                                    and 0 <= c[k] <= 10000 for k in ("slots", "holding", "waiting"))
+                     else None)
+    tv = d.get("t3_target")
+    out["t3_target"] = tv if isinstance(tv, str) and sb.T3_VERSION_RE.fullmatch(tv) else ""
+    acc = d.get("t3_accounts")
+    out["t3_accounts"] = {n: {"v": r.get("v") if sb.T3_VERSION_RE.fullmatch(str(r.get("v") or "")) else "",
+                              "s": r.get("s") if r.get("s") in ("running", "asleep", "off", "legacy") else ""}
+                          for n, r in list(acc.items())[:60]
+                          if isinstance(n, str) and re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", n) and isinstance(r, dict)} \
+        if isinstance(acc, dict) else {}
+    return out
+
+
+def peer_url(ip):
+    return f"http://{ip}:{CFG['WEB_PORT']}/api/box"
+
+
+def fetch_peer(name, ip):
+    data, err = None, ""
+    try:
+        with _OPENER.open(peer_url(ip), timeout=PEER_TIMEOUT) as r:
+            body = r.read(PEER_MAX_BYTES + 1)
+        data = clean_summary(json.loads(body)) if len(body) <= PEER_MAX_BYTES else None
+        err = "" if data else "gave an answer this machine doesn't understand"
+    except urllib.error.HTTPError as ex:
+        ex.close()
+        err = {404: "needs a treehouse update", 403: "doesn't list this machine in BOXES yet"}.get(ex.code, f"error {ex.code}")
+    except Exception:  # noqa: BLE001 - refused, timed out, bad JSON: all just "not reachable"
+        err = "not reachable"
+    with peers_lock:
+        p = PEERS.get(name)
+        if not p or p["ip"] != ip:
+            return
+        p.update(busy=False, err=err)
+        if data:
+            p.update(data=data, seen=time.time())
+
+
+def peers_tick():
+    """Re-read BOXES (no restart needed after `box friends boxes`) and ask every other machine once."""
+    cur = sb.boxes(sb.load_config())
+    todo = []
+    with peers_lock:
+        BOX_LIST[:] = list(cur.items())
+        PEER_IPS.clear()
+        PEER_IPS.update(cur.values())
+        for n in list(PEERS):
+            if PEERS[n]["ip"] != cur.get(n):
+                del PEERS[n]
+        for n, ip in cur.items():
+            if ip == core.SELF_IP:
+                continue
+            p = PEERS.setdefault(n, {"ip": ip, "data": None, "seen": 0, "err": "", "busy": False})
+            if not p["busy"]:
+                p["busy"] = True
+                todo.append((n, ip))
+    for n, ip in todo:
+        threading.Thread(target=fetch_peer, args=(n, ip), daemon=True).start()
+
+
+def peers_loop():
+    while True:
+        try:
+            peers_tick()
+        except Exception as ex:  # noqa: BLE001
+            print(f"peers: {ex!r}", file=sys.stderr, flush=True)
+        time.sleep(PEER_EVERY)
+
+
+HANDOVER_FILE = os.path.join(sb.STATE_DIR, "fed", "handover.json")
+
+
+def handover_body(ip, hid):
+    """The hand-over package root wrote while it hands the main role to another machine (lib/sbfed.py), if `ip` is
+    that machine's address in BOXES and `hid` is the hand-over's id (only root on both machines knows it: any
+    account on that machine shares its address); else None. Signed by root, so this process only passes it on."""
+    import hmac
+    ip = ip[7:] if ip.startswith("::ffff:") else ip
+    if not isinstance(hid, str) or not re.fullmatch(r"[0-9a-f]{32}", hid):
+        return None
+    try:
+        with open(HANDOVER_FILE) as f:
+            body = f.read((16 << 20) + 1)
+        doc = json.loads(json.loads(body).get("doc") or "{}")
+        to, want = doc.get("to"), str(doc.get("id") or "")
+    except (OSError, ValueError, AttributeError):
+        return None
+    if not hmac.compare_digest(want.encode(), hid.encode()):
+        return None
+    return body if to and sb.boxes(CFG).get(to) == ip else None
+
+
+def peer_allowed(ip):
+    ip = ip[7:] if ip.startswith("::ffff:") else ip
+    with peers_lock:
+        return ip in ("127.0.0.1", "::1") or ip == core.SELF_IP or ip in PEER_IPS
+
+
+def machine_rows(allowed=None):
+    """[(name, ip, here, summary or {}, state)] for the Machines tab: this machine first-hand, the others from the
+    poller. allowed: names this viewer has an account on (None = all of BOXES). state: online | checking | offline,
+    with why/seen for offline."""
+    with peers_lock:
+        lst = list(BOX_LIST)
+        peers = {n: dict(p) for n, p in PEERS.items()}
+    here_d = box_summary()
+    if not any(ip == core.SELF_IP for _, ip in lst):  # no BOXES (or this machine isn't in it): just this one
+        lst = [(here_d.get("name") or core.HOST, core.SELF_IP or "")] + [x for x in lst if x[1] != core.SELF_IP]
+    now = time.time()
+    out = []
+    for name, ip in lst:
+        here = ip == core.SELF_IP or (not ip and name == (here_d.get("name") or core.HOST))
+        if allowed is not None and not here and name not in allowed:
+            continue
+        p = peers.get(name) or {}
+        d = here_d if here else p.get("data")
+        fresh = here or bool(d and now - p.get("seen", 0) < 3 * PEER_EVERY)
+        if fresh:
+            st = {"state": "online"}
+        elif p.get("busy") and not p.get("err") and not d:
+            st = {"state": "checking"}
+        else:
+            st = {"state": "offline", "why": p.get("err") or "not reachable", "seen": p.get("seen") or 0}
+        out.append((name, ip, here, (d or {}) if fresh else {}, st))
+    out.sort(key=lambda r: not r[2])
+    return out
+
+
+def machines_tab(owner, allowed, where, base, links=None, btn=None, slot=None):
+    try:
+        return (machines_section(owner, allowed, display_names(where), links, btn=btn, slot=slot)
+                + f"<p class='sub'>Which Claude, ChatGPT and Google Gemini accounts are signed in on each machine: "
+                  f"<a href='{base}/me?tab=account#account'>Account</a>.</p>")
+    except Exception as ex:  # noqa: BLE001 - a bad peer answer must never take the page down
+        print(f"machines: {ex!r}", file=sys.stderr, flush=True)
+        return "<p class='err'>Couldn't load the machines. Reload the page in a minute.</p>"
+
+
+def t3_versions_line(d, names):
+    """The owner's Machines card: which T3 Code version each account on that machine runs, against the box's own."""
+    e = html.escape
+    target, acc = d.get("t3_target") or "", d.get("t3_accounts") or {}
+    if not target and not acc:
+        return ""
+    asleep = sum(1 for r in acc.values() if r.get("s") == "asleep")
+    behind = sorted((n, r) for n, r in acc.items() if r.get("v") and r.get("v") != target)
+    head = f"T3 <code>{e(target or '?')}</code>"
+    if not acc:
+        tail = "."
+    elif not behind:
+        tail = " on every account."
+    else:
+        tail = (", except " + ", ".join(f"{e(names.get(n) or n)} <code>{e(r['v'])}</code>"
+                                        + (" (T3's own service)" if r.get("s") == "legacy" else "")
+                                        for n, r in behind[:8])
+                + (f" and {len(behind) - 8} more" if len(behind) > 8 else "")
+                + ". Each moves over the next time nothing runs in it for a while.")
+    sleep = (f" {asleep} of {len(acc)} asleep (they wake when opened)." if asleep > 1 else
+             f" 1 of {len(acc)} asleep (it wakes when opened)." if asleep else "")
+    return f"<div class='mf sub'>{head}{tail}{sleep}</div>"
+
+
+OFFLINE_WHY = {"not reachable": "It doesn't answer. It may be turned off, asleep or off the network.",
+               "needs a treehouse update": "It runs an older treehouse that can't share its numbers yet.",
+               "doesn't list this machine in BOXES yet": "It doesn't list this machine as one of yours yet.",
+               "gave an answer this machine doesn't understand": "It answered in a way this machine doesn't understand."}
+
+
+def link_lines(name, here, owner, links):
+    """A machine card's T3 link trouble (lib/sblinkfix.py). A friend: their own link with that machine (links:
+    `box _portal status`'s t3_links). The owner: every account's, as this machine's tick published them."""
+    import sblinkfix
+    if not owner:
+        v = (links or {}).get(name)
+        return [sblinkfix.line(name, v, ago_text)] if isinstance(v, dict) and not here else []
+    out = []
+    for v in (sb.read_json(sblinkfix.STATUS, {}) or {}).values():
+        ms = v.get("machines") if isinstance(v, dict) else None
+        if here or not isinstance(ms, list) or name not in ms:
+            continue
+        n = int(v.get("accounts") or 0)
+        head = (f"T3 links from {here_name()} to {name} keep failing for {n} account{'s' if n != 1 else ''}.")
+        tail = (f" An agent looked at it: {v['result']}" if v.get("result") else
+                " An agent is looking at it." if v.get("sent") else " It's been reported; an agent will look at it.")
+        out.append(head + tail)
+    return out[:4]
+
+
+def power_hold(power, name):
+    """Who turned this machine off on purpose ("?" if not known), or "" (lib/sbpower.py)."""
+    if not sbpower.hold_active(power.get("holds") or {}, power.get("machines") or {}, name):
+        return ""
+    return str(((power.get("holds") or {}).get(name) or {}).get("by") or "?")
+
+
+def power_controls(btn, name, here, state, power):
+    """A machine card's Turn on / Turn off (the owner's only; treehouse never turns a machine off by itself).
+    Turn off first asks what runs there (power-ask), and the confirmation card says it before anything happens."""
+    e = html.escape
+    rep = (power.get("machines") or {}).get(name)
+    if state == "online":
+        return ("<div class='mf'>" + btn("power", "Turn off", name, extra="<input type='hidden' name='op' value='ask'>",
+                                         small=True, primary=False) + "</div>")
+    if state != "offline":
+        return ""
+    macs, why = sbpower.wake_target(rep) if rep else ([], "")
+    if rep is None:
+        return ("<div class='mf sub'>It can be turned on from here once it has run this treehouse version for a few "
+                "minutes; until then, use its power button.</div>")
+    if not macs:
+        return f"<div class='mf sub'>It can't be turned on over the network: {e(why)}. Use its power button.</div>"
+    note = f"<div class='sub' style='margin-top:6px'>It may not work: {e(why)}.</div>" if why else ""
+    return ("<div class='mf'>" + btn("power", "Turn on", name, extra="<input type='hidden' name='op' value='wake'>",
+                                     small=True) + note + "</div>")
+
+
+def power_confirm_card(res, btn):
+    """Turn off, second step: what runs on that machine for every account, the warnings, then the button."""
+    e = html.escape
+    box = str(res.get("box") or "")
+    accts = res.get("accounts") or []
+    rows = []
+    for a in accts[:20]:
+        items = ", ".join(f"{e(sbrunning.KIND_LABEL.get(i.get('kind'), str(i.get('kind') or '')).lower())} "
+                          f"{e(sb.printable(str(i.get('name') or ''))[:60])}" for i in a.get("items") or [])
+        more = f" and {a['more']} more" if a.get("more") else ""
+        rows.append(f"<li><b>{e(str(a.get('user') or '?'))}</b>: {items}{more}</li>")
+    running = (f"<p>Running on {e(box)} now:</p><ul style='margin:0 0 10px'>{''.join(rows)}</ul>" if rows else
+               f"<p>Nothing of anyone's is running on {e(box)} now.</p>")
+    lines = [f"{b[:1].upper() + b[1:]} is running there: wait for it to finish if you can."
+             for b in res.get("busy") or []] + [str(w) for w in res.get("warnings") or []]
+    warn = "".join(f"<p><span class='dot warn'></span>{e(w)}</p>" for w in lines)
+    return (f"<div class='cfb' style='margin-bottom:16px'><p><b>Turn off {e(box)}?</b></p>{running}{warn}"
+            "<p class='sub'>Everything there stops cleanly and files are kept. Servers and databases start again "
+            "when it's turned on; agent sessions don't.</p><div class='cfa'>"
+            + btn("power", f"Turn off {box}", box, extra="<input type='hidden' name='op' value='off'>", small=True,
+                  danger=True)
+            + "<a href='?tab=machines#machines' class='cfx'>Cancel</a></div></div>")
+
+
+def power_unconfirmed_card(res, btn):
+    """Turn off refused: no machine that's on could be told to leave it off (they'd wake it again). Say so, and
+    offer to turn it off anyway."""
+    e = html.escape
+    box = str(res.get("box") or "")
+    return (f"<div class='cfb' style='margin-bottom:16px'><p><span class='dot warn'></span>"
+            f"{e(sb.printable(str(res.get('error') or ''))[:400])}</p><div class='cfa'>"
+            + btn("power", f"Turn off {box} anyway", box,
+                  extra="<input type='hidden' name='op' value='off'><input type='hidden' name='force' value='1'>",
+                  small=True, danger=True)
+            + "<a href='?tab=machines#machines' class='cfx'>Cancel</a></div></div>")
+
+
+def machines_section(owner=False, allowed=None, names=None, links=None, btn=None, slot=None):
+    """The Machines tab: one card per machine this viewer has an account on, with live CPU, memory (in use, not
+    cache), disk, load and who is active. The owner also sees the treehouse version and links to each machine,
+    and Turn on / Turn off (power_controls). T3 links with a machine that keep failing show on its card."""
+    e = html.escape
+    names = names or {}
+    rows = machine_rows(allowed)
+    power = sbpower.read_power(os.path.join(sb.STATE_DIR, sbpower.POWER_REL)) if owner and btn else {}
+    cards = []
+    for name, ip, here, d, st in rows:
+        off_note = ""
+        if st["state"] == "online":
+            cls, word = LEVEL.get(d.get("level"), ("ok", ""))
+            state = f'<span class="dot {cls}"></span>Online' + (f" · {word}" if word else "") + (
+                "<span class='mut' style='margin-left:6px'>(this machine)</span>" if here else "")
+        elif st["state"] == "checking":
+            state = '<span class="spin"></span><span class="mut">Checking</span>'
+        else:
+            seen = f"Last seen {ago_text(st['seen'])}. " if st.get("seen") else ""
+            why = OFFLINE_WHY.get(st["why"], st["why"][:1].upper() + st["why"][1:] + ".")
+            hold = power_hold(power, name)
+            if hold and st["why"] == "not reachable":
+                why = f"Turned off on purpose{' by ' + hold if hold != '?' else ''}; it stays off until it's turned on."
+            state = '<span class="dot bad"></span>Offline'
+            off_note = (f"<p class='sub' style='margin:8px 0 0'>{e(seen)}{e(why)} Nothing on {e(here_name())} is "
+                        "affected: your files, servers and agents here keep working.</p>")
+
+        def meter(label, pct, text, sub=""):
+            if pct is None:
+                return f'<div class="m"><h4>{e(label)}</h4><div class="mv mut">–</div></div>'
+            pct = max(0.0, min(100.0, float(pct)))
+            color = "var(--bad)" if pct > 90 else "var(--warn)" if pct > 70 else "var(--acc)"
+            return (f'<div class="m"><h4>{e(label)}</h4><div class="mv">{text}</div>'
+                    f'<div class="bar"><i style="width:{pct:.0f}%;background:{color}"></i></div>'
+                    + (f'<div class="sub">{sub}</div>' if sub else "") + "</div>")
+        ncpu = d.get("ncpu")
+        cpu = meter("CPU", d.get("cpu"), f"{d['cpu']:.0f}% busy" if d.get("cpu") is not None else "",
+                    f"of all {ncpu} cores" if ncpu else "")
+        if d.get("mem_total_b"):
+            used, tot = d.get("mem_used_b") or 0, d["mem_total_b"]
+            mem = meter("Memory", 100 * used / tot, f"{e(size(used))} <small>of {e(size(tot))}</small>",
+                        "in use, everyone together")
+        else:
+            mem = meter("Memory", d.get("mem"), f"{d.get('mem') or 0:.0f}% in use")
+        if d.get("disk_total_b"):
+            free, tot = d.get("disk_free_b") or 0, d["disk_total_b"]
+            disk = meter("Disk", 100 * (tot - free) / tot, f"{e(size(tot - free))} <small>of {e(size(tot))}</small>",
+                         f"{e(size(free))} free")
+        else:
+            disk = meter("Disk", None if d.get("disk_free") is None else 100 - d["disk_free"],
+                         f"{d.get('disk_free') or 0:.0f}% free")
+        if d.get("load1") is not None and ncpu:
+            load = (f'<div class="m"><h4>Load</h4><div class="mv">{d["load1"]:.1f} <small>of {ncpu} cores</small></div>'
+                    f'<div class="sub">Above {ncpu}, programs start waiting for the processor.</div></div>')
+        else:
+            load = '<div class="m"><h4>Load</h4><div class="mv mut">–</div></div>'
+        ppl = d.get("people")
+        if ppl is None:
+            who = "<span class='mut'>Not known (that machine needs a treehouse update)</span>" if st["state"] == "online" else "<span class='mut'>–</span>"
+        elif ppl:
+            who = ", ".join(e(names.get(n) or n) for n in ppl)
+        else:
+            who = "<span class='mut'>Nobody right now</span>"
+        extra = ""
+        if owner:
+            links = " · ".join(f'<a href="{e(d[k])}">{label}</a>' for k, label in
+                               (("dashboard", "Open its dashboard"), ("t3", "Open its T3")) if d.get(k) and not here)
+            ver = f"treehouse version <code>{e(d['version'])}</code>" if d.get("version") else ""
+            extra = "<div class='mf sub'>" + " · ".join(x for x in (ver, f"address {e(ip)}" if ip else "", links) if x) + "</div>"
+            extra += t3_versions_line(d, names)
+        body = (f'<div class="ms">{cpu}{mem}{disk}{load}</div>'
+                f'<div class="mw"><span class="sub">Using it now:</span> {who}</div>') if st["state"] == "online" else ""
+        try:
+            lk = link_lines(name, here, owner, links)
+        except Exception as ex:  # noqa: BLE001 - never in the way of the card
+            print(f"machines links: {ex!r}", file=sys.stderr, flush=True)
+            lk = []
+        lk = "".join(f"<div class='mf sub'><span class='dot warn'></span>{e(x)}</div>" for x in lk)
+        pw = power_controls(btn, name, here, st["state"], power) if owner and btn else ""
+        cards.append(f'<div class="mach card"><div class="mh"><h3>{e(name)}</h3><div class="mst">{state}</div></div>'
+                     f'{off_note}{body}{extra}{lk}{pw}</div>')
+    n = len(rows)
+    intro = ("The computers your account is on. Your agents run on the machine you open T3 on; each has its own "
+             "memory and disk, and your files stay on that machine." if not owner else
+             "Every treehouse machine you run. Friends see the ones they have an account on.")
+    return ("<div class='blk' id='machines' data-card='machines'><h2>Machines <span class='sub' style='font-weight:400'>"
+            f"{plural(n, 'machine')}, updated every 30 seconds</span></h2><p class='sub' style='margin-top:-4px'>{intro}</p>"
+            + ((slot or NO_SLOT)("machines") if owner and btn else "")
+            + "<div class='mgrid'>" + "".join(cards) + "</div><p class='sub'>Numbers here are for the whole machine, everyone together; your own "
+            "use is on the Account tab. Memory counts what programs really hold, not the cache the system frees by "
+            f"itself. The state word is {LEVEL_SCALE}.</p></div>")

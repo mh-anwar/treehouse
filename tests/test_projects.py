@@ -15,6 +15,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sbtestenv  # noqa: E402,F401  (first: shared conf/state for the run)
 import sbprojects as p  # noqa: E402
+import sbwebaccount  # noqa: E402
+import sbwebpages  # noqa: E402
 
 NOW = 1_800_000_000
 GIT_ID = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@x", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@x",
@@ -310,19 +312,11 @@ class Boxes(unittest.TestCase):
 class Card(unittest.TestCase):
     """The Account tab's "Projects on all your boxes" card (lib/sharedbox-web), from a summary like box makes."""
 
-    @classmethod
-    def setUpClass(cls):
-        import importlib.machinery
-        import importlib.util
-        loader = importlib.machinery.SourceFileLoader("sbweb_projects", os.path.join(sbtestenv.LIB, "sharedbox-web"))
-        cls.w = importlib.util.module_from_spec(importlib.util.spec_from_loader("sbweb_projects", loader))
-        loader.exec_module(cls.w)
-
     def page(self, projects):
-        return self.w.projects_section({"projects": projects}, "tok", "/_box")
+        return sbwebaccount.projects_section({"projects": projects}, "tok", "/_box")
 
     def test_hidden_without_other_boxes_and_says_so_when_it_cant_list(self):
-        self.assertEqual(self.w.projects_section({}, "tok", "/_box"), "")
+        self.assertEqual(sbwebaccount.projects_section({}, "tok", "/_box"), "")
         self.assertIn("Couldn't list", self.page({"ok": False, "error": "x"}))
 
     def test_rows_buttons_and_states(self):
@@ -341,20 +335,20 @@ class Card(unittest.TestCase):
         self.assertIn("1 project not on GitHub yet", out)
         self.assertNotIn("<bad>", out)
         self.assertIn("name=\"op\" value=\"off\"", out)
-        self.assertEqual(self.w.place_of({"_view": "projects"}), ("account", "projects"))
+        self.assertEqual(sbwebpages.place_of({"_view": "projects"}), ("account", "projects"))
 
     def test_button_result_is_a_notice(self):
         """Root answers {ok, message} for "Keep on all boxes" / "Stop syncing"; that is a plain notice, not the
         login-in-progress card (which needs a login token and used to raise KeyError, a 502 at the gate)."""
         btn = lambda *a, **k: ""  # noqa: E731
-        out = self.w.result_html({"ok": True, "message": "App is no longer synced.", "_view": "projects"},
+        out = sbwebpages.result_html({"ok": True, "message": "App is no longer synced.", "_view": "projects"},
                                  btn, "tok", "/_box")
         self.assertIn("App is no longer synced.", out)
         self.assertIn("note ok", out)
-        out = self.w.result_html({"ok": True, "message": "The first copy starts soon.", "_view": "projects",
+        out = sbwebpages.result_html({"ok": True, "message": "The first copy starts soon.", "_view": "projects",
                                   "_busy": True}, btn, "tok", "/_box")
         self.assertIn("note busy", out)  # only queued: the in-progress state, never a check mark
-        out = self.w.portal_result({"ok": True, "message": "Something finished."}, btn, "/_box")
+        out = sbwebpages.portal_result({"ok": True, "message": "Something finished."}, btn, "/_box")
         self.assertIn("Something finished.", out)  # any other answer without a login token: a notice, no crash
 
 

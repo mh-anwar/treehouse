@@ -40,9 +40,11 @@ are in CONTRIBUTING.md.
   and fix those too. Say what else you changed.
 
 ## Where things are
-- `lib/sharedbox-web`: the website (dashboard `/_box/me`, owner pages, features). HTML is built as
-  Python f-strings; shared CSS is the `CSS` string near the top. Reuse its classes (`card`, `tile`, `note`,
-  `pill`, `btn`) rather than inline styles. Result banners after a button press go through `notice()`.
+- `lib/sharedbox-web`: the website (dashboard `/_box/me`, owner pages, features): requests and form actions. What it
+  shows is in `lib/sbweb*.py`, listed at the top of sharedbox-web (pages in sbwebpages, a tab's cards in sbwebservers,
+  sbwebmachines, ...). HTML is built as Python f-strings; shared CSS is `CSS` in sbwebassets. Reuse its classes
+  (`card`, `tile`, `note`, `pill`, `btn`) rather than inline styles. Result banners after a button press go through
+  `notice()`.
 - `lib/sharedbox-gate`: the public front door (proxy, logins, routing to T3).
 - `lib/sharedbox-admin`: root-side actions the website and `box` ask for (messages it returns show up
   on the site verbatim, so write them as finished sentences).

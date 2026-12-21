@@ -29,6 +29,8 @@ import sbcommon as sb  # noqa: E402
 import sbfed as f  # noqa: E402
 import sbpower  # noqa: E402
 import sbshared  # noqa: E402
+import sbwebcore  # noqa: E402
+import sbwebmachines  # noqa: E402
 
 NOW = 1_800_000_000
 
@@ -425,17 +427,6 @@ class CrashFixerOnlyOnTheMainMachine(unittest.TestCase):
             self.assertEqual(box.crash_tick(NOW)["fixer"], False)
 
 
-def load_web():
-    argv, sys.argv = sys.argv, ["sharedbox-web"]
-    try:
-        return load("sbweb_handover", "sharedbox-web")
-    finally:
-        sys.argv = argv
-
-
-WEB = load_web()
-
-
 class Crash(BaseException):
     """A kill (power loss, out-of-memory stop, the 04:00 reboot): not an error the code can catch. (finally blocks and
     with-exits still run here; locks are released either way, as flock is on a real kill.)"""
@@ -670,9 +661,9 @@ class TwoMachines(unittest.TestCase):
     def fetch(self, ip, port, hid, timeout=60):
         """sbfed.fetch_handover: GET /api/peer/handover?id= from the machine at ip, through sharedbox-web's check."""
         frm = next(n for n, a in self.IPS.items() if a == ip)
-        with mock.patch.object(WEB, "HANDOVER_FILE", os.path.join(self.m[frm]["dir"], "fed", "handover.json")), \
-                mock.patch.dict(WEB.CFG, {"BOXES": self.BOXES}):
-            body = WEB.handover_body(self.IPS[self.cur[-1]], hid)
+        with mock.patch.object(sbwebmachines, "HANDOVER_FILE", os.path.join(self.m[frm]["dir"], "fed", "handover.json")), \
+                mock.patch.dict(sbwebcore.CFG, {"BOXES": self.BOXES}):
+            body = sbwebmachines.handover_body(self.IPS[self.cur[-1]], hid)
         return (json.loads(body), "") if body else (None, "nothing offered (the hand-over ended?)")
 
     def fetch_roster(self, ip, port, timeout=None):
@@ -973,17 +964,17 @@ class HandOver(TwoMachines):
         path = os.path.join(self.tmp, "handover.json")
         with open(path, "w") as fh:
             json.dump({"doc": json.dumps({"to": "oakbox", "id": HID}), "sig": "x"}, fh)
-        with mock.patch.object(WEB, "HANDOVER_FILE", path), mock.patch.dict(WEB.CFG, {"BOXES": self.BOXES}):
-            self.assertIsNotNone(WEB.handover_body("100.64.0.2", HID))
-            self.assertIsNotNone(WEB.handover_body("::ffff:100.64.0.2", HID))
+        with mock.patch.object(sbwebmachines, "HANDOVER_FILE", path), mock.patch.dict(sbwebcore.CFG, {"BOXES": self.BOXES}):
+            self.assertIsNotNone(sbwebmachines.handover_body("100.64.0.2", HID))
+            self.assertIsNotNone(sbwebmachines.handover_body("::ffff:100.64.0.2", HID))
             # any account on oakbox shares its address: without the id it gets nothing
-            self.assertIsNone(WEB.handover_body("100.64.0.2", ""))
-            self.assertIsNone(WEB.handover_body("100.64.0.2", "f" * 32))
-            self.assertIsNone(WEB.handover_body("100.64.0.2", f.public_id(HID)))   # the roster's form isn't it
-            self.assertIsNone(WEB.handover_body("100.64.0.3", HID))
-            self.assertIsNone(WEB.handover_body("127.0.0.1", HID))
+            self.assertIsNone(sbwebmachines.handover_body("100.64.0.2", ""))
+            self.assertIsNone(sbwebmachines.handover_body("100.64.0.2", "f" * 32))
+            self.assertIsNone(sbwebmachines.handover_body("100.64.0.2", f.public_id(HID)))   # the roster's form isn't it
+            self.assertIsNone(sbwebmachines.handover_body("100.64.0.3", HID))
+            self.assertIsNone(sbwebmachines.handover_body("127.0.0.1", HID))
             os.unlink(path)
-            self.assertIsNone(WEB.handover_body("100.64.0.2", HID))
+            self.assertIsNone(sbwebmachines.handover_body("100.64.0.2", HID))
 
 KILLED, NO_KILL = 17, 3
 

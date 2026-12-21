@@ -6,6 +6,7 @@ the order modules were discovered in, and could fall back to this machine's real
 /var/lib/sharedbox. Not a test module itself (no test_ prefix)."""
 
 import atexit
+import glob
 import os
 import shutil
 import sys
@@ -31,3 +32,14 @@ os.environ.pop("T3CODE_HOME", None)  # the T3 test sets its own
 if LIB not in sys.path:
     sys.path.insert(0, LIB)
 atexit.register(shutil.rmtree, TMP, True)
+
+# the website's source: the service and its modules (sbweb*.py; sbweekly.py isn't one)
+WEB_FILES = [os.path.join(LIB, "sharedbox-web")] + sorted(glob.glob(os.path.join(LIB, "sbweb*.py")))
+
+
+def web_source():
+    out = []
+    for path in WEB_FILES:
+        with open(path) as f:
+            out.append(f.read())
+    return "\n".join(out)
