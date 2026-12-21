@@ -194,5 +194,46 @@ class BotTest(unittest.TestCase):
         self.assertIsNone(tg.read_token(p))
 
 
+class _Stop(BaseException):
+    pass
+
+
+class BootNetwork(unittest.TestCase):
+    """Right after a reboot DNS can fail for well over 10 s: startup waits for it instead of crashing."""
+
+    def run_boot(self, fails):
+        import urllib.error
+        t = [0.0]
+        calls = []
+
+        def api(method, params):
+            calls.append(method)
+            if method == "getMe" and calls.count("getMe") <= fails:
+                raise urllib.error.URLError(OSError(-3, "Temporary failure in name resolution"))
+            if method == "getUpdates":
+                raise _Stop()
+            return {"username": "b"} if method == "getMe" else True
+
+        def sleep(s):
+            t[0] += s
+
+        with tempfile.TemporaryDirectory() as d:
+            try:
+                tg.run(None, api, os.path.join(d, "info.json"), log=lambda m: None, sleep=sleep,
+                       clock=lambda: t[0])
+            except _Stop:
+                return "running", t[0]
+
+    def test_waits_through_slow_dns_at_boot(self):
+        state, waited = self.run_boot(fails=6)          # 2+4+8+15+15+15 = 59 s without names
+        self.assertEqual(state, "running")
+        self.assertEqual(waited, 59)
+
+    def test_gives_up_when_the_network_stays_down(self):
+        import urllib.error
+        with self.assertRaises(urllib.error.URLError):
+            self.run_boot(fails=1000)
+
+
 if __name__ == "__main__":
     unittest.main()
