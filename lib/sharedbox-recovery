@@ -1343,6 +1343,14 @@ def setup(cfg, quiet=False):
     os.makedirs(STATE, mode=0o755, exist_ok=True)
     os.makedirs(ALERTS, mode=0o755, exist_ok=True)
     enabled = on(cfg, "RECOVERY")
+    if nixos():
+        # NixOS: boot counting, deadlines, early-boot SSH and the rescue system come from treehouse's NixOS module
+        # (docs/nixos.md), and the watch timer is declared there. Only this machine's keys for the other machines.
+        keys_setup(cfg, changed, enabled)
+        if not quiet:
+            for c in changed:
+                log(f"set up: {c}")
+        return changed
     # RECOVERY_BOOT=off: the checks, gates, alerts and repairs only; GRUB, the startup images and the boot deadlines
     # are left as the distribution has them
     fallback = boot_parts_on(cfg)
@@ -2106,7 +2114,13 @@ def pkg_busy():
         return False
 
 
+def nixos():
+    return os.path.exists("/etc/NIXOS")
+
+
 def cmd_heal(cfg, a):
+    if nixos():   # sshd, the network and the boot chain are the NixOS configuration's; nothing to heal by hand
+        return
     if not on(cfg, "RECOVERY"):
         # switched off (even without install.sh running again: an older version put back keeps this timer): every
         # part goes off once, this timer included

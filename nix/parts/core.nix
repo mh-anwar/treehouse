@@ -29,7 +29,10 @@ let
   # /etc/systemd/system.attached, lib/sbunits.py), because a dashboard setting decides them.
   alwaysServices = [ "sharedbox-web" "sharedbox-checkq" "sharedbox-tune" "sharedbox-agent-guard" ];
   alwaysTimers = [ "sharedbox-janitor" "sharedbox-tools-update" "sharedbox-tick" "sharedbox-fed"
-                   "sharedbox-health-sample" "sharedbox-health-check" "sharedbox-wifi-guard" ];
+                   "sharedbox-health-sample" "sharedbox-health-check" "sharedbox-wifi-guard"
+                   # the other machines: an alert and a wake-up only for one that dropped off unplanned and didn't
+                   # come back by itself (planned work: `box maintenance on`)
+                   "sharedbox-recovery-watch" ];
   alwaysPaths = [ "sharedbox-provision" "sharedbox-requests" ];
   # Long-running services restart onto new code when the package changes (their unit files point at the
   # stable /usr/lib/sharedbox path, so the files themselves don't change).
@@ -46,6 +49,9 @@ let
 in
 lib.mkIf cfg.enable (lib.mkMerge [ {
   services.treehouse.settings.NOTIFY = lib.mkDefault (if cfg.quiet then "quiet" else "all");
+  # recovery SSH (a second sshd) is the Debian/Ubuntu way in when the system's sshd is broken; on NixOS a broken
+  # sshd never gets blessed, and early-boot SSH and the rescue system cover the rest
+  services.treehouse.settings.RECOVERY_SSH = lib.mkDefault "off";
   environment.etc."treehouse/settings.conf".text =
     "# Set by the NixOS configuration (services.treehouse.settings). These keys win over sharedbox.conf.\n"
     + settingsText;
@@ -242,7 +248,7 @@ lib.mkIf cfg.enable (lib.mkMerge [ {
   '';
   # treehouse's login summary and the agent environment sharedbox-tune writes (/etc/profile.d/60-sharedbox-*.sh)
   environment.loginShellInit = ''
-    [ -r /usr/share/sharedbox/profile.sh ] && . /usr/share/sharedbox/profile.sh
+    . ${pkg}/share/treehouse/src/share/profile.sh
     for f in /etc/profile.d/60-sharedbox-*.sh; do [ -r "$f" ] && . "$f"; done
     unset f
   '';

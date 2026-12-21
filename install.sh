@@ -26,6 +26,7 @@ export PYTHONDONTWRITEBYTECODE=1
 APPLY=0
 ADMINS=""
 TOOLS=1
+CODE_TO=""     # --code-to DIR: only copy the code to DIR/lib/sharedbox and DIR/share/sharedbox (the NixOS package)
 STATE_ONLY=0   # --state-only: NixOS, where the package and the module provide files and units (docs/nixos.md)
 PROFILE=""
 MAIL_TO=""
@@ -36,6 +37,7 @@ while [[ $# -gt 0 ]]; do
         --admins) ADMINS=$2; shift ;;
         --no-tools) TOOLS=0 ;;
         --state-only) STATE_ONLY=1; TOOLS=0 ;;
+        --code-to) CODE_TO=$2; shift ;;
         --tools) PROFILE=$2; shift
                  [[ $PROFILE == full || $PROFILE == minimal ]] || { echo "--tools: full or minimal" >&2; exit 2; } ;;
         --mail-to) MAIL_TO=$2; shift ;;
@@ -54,6 +56,51 @@ warn() { printf '\033[33mwarning:\033[0m %s\n' "$*" >&2; }
 do_() {
     if [[ $APPLY == 1 ]]; then "$@"; else printf '    would run: %s\n' "$*"; fi
 }
+
+# treehouse's code: lib/ and bin/ into LIB, share/ into SHARE. The NixOS package runs this too (--code-to), so the
+# file list lives in one place.
+install_code() {
+    do_ install -d -m 755 "$LIB" "$SHARE"
+    # every module in lib/ (a list here once missed a new one, and `box` failed on import)
+    for f in "$SRC"/lib/sb*.py; do do_ install -m 644 "$f" "$LIB/$(basename "$f")"; done
+    for f in box sharedbox-admin sharedbox-janitor sharedbox-web sharedbox-tools sharedbox-health sharedbox-update \
+             sharedbox-gate sharedbox-tune sharedbox-backup sharedbox-checkq sharedbox-recovery \
+             sharedbox-netguard sharedbox-wifi-guard; do
+        do_ install -m 755 "$SRC/lib/$f" "$LIB/$f"
+    done
+    # shell helpers (bin/: not Python, so they stay out of lib/'s lint and compile checks)
+    for f in sharedbox-docker sharedbox-heavy sharedbox-agent-guard; do do_ install -m 755 "$SRC/bin/$f" "$LIB/$f"; done
+    do_ install -m 755 "$SRC/lib/sharedbox-cmd-guard" "$LIB/sharedbox-cmd-guard"  # Python, so it lives in lib/
+    do_ install -m 644 "$SRC/share/AGENTS.md" "$SHARE/AGENTS.md"
+    do_ install -m 644 "$SRC/share/HELP.md" "$SHARE/HELP.md"
+    # remote recovery (docs/recovery.md): GRUB fallback entries, dracut modules, helper scripts; `sharedbox-recovery
+    # setup` below puts them in place
+    do_ rm -rf "$SHARE/recovery"
+    do_ cp -r "$SRC/share/recovery" "$SHARE/recovery"
+    do_ chmod -R u=rwX,go=rX "$SHARE/recovery"
+    do_ install -m 644 "$SRC/docs/recovery.md" "$SHARE/recovery.md"
+    do_ install -m 755 "$SRC/share/cloudflare-setup.sh" "$SHARE/cloudflare-setup.sh"
+    do_ install -m 644 "$SRC/share/skills-follow.py" "$SHARE/skills-follow.py"
+    # crash-review rules for every crash watcher (lib/sbcrash.py, a laptop's watchdog); copied to each account's
+    # ~/.local/share/treehouse/crash-review by the T3 tick, and to the laptop by skills-follow.py
+    do_ install -d -m 755 "$SHARE/crash-review"
+    do_ install -m 644 "$SRC/share/crash-review/RULES.md" "$SRC/share/crash-review/dedupe_key.py" \
+        "$SRC/share/crash-review/T3-LINKS.md" "$SHARE/crash-review/"
+    do_ rm -rf "$SHARE/skel"
+    do_ cp -r "$SRC/share/skel" "$SHARE/skel"
+    do_ chmod -R u=rwX,go=rX "$SHARE/skel"
+    do_ rm -rf "$SHARE/skills"
+    do_ cp -r "$SRC/share/skills" "$SHARE/skills"   # the shared skill catalog (`box skills`)
+    do_ chmod -R u=rwX,go=rX "$SHARE/skills"
+    do_ rm -rf "$SHARE/team"
+    do_ cp -r "$SRC/share/team" "$SHARE/team"   # team mode: crew prompts (`box team crew`)
+    do_ chmod -R u=rwX,go=rX "$SHARE/team"
+}
+if [[ -n $CODE_TO ]]; then
+    LIB=$CODE_TO/lib/sharedbox SHARE=$CODE_TO/share/sharedbox APPLY=1
+    install_code
+    exit 0
+fi
 
 # ---------- preflight (read-only) ----------
 say "preflight"
@@ -183,44 +230,13 @@ do_ install -d -m 755 "$ETC"
 # (Python, the shell helpers, this script) sees them and the last one wins (lib/sbcommon.py write_nix_block)
 [[ -e $ETC/sharedbox.conf ]] || do_ install -m 644 "$SRC/etc/sharedbox.conf" "$ETC/sharedbox.conf"
 do_ env SHAREDBOX_CONF="$ETC/sharedbox.conf" PYTHONPATH="$SRC/lib" python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import sbcommon; sbcommon.write_nix_block()' "$SRC/lib"
+do_ env SHAREDBOX_LIB="$LIB" python3 -I -c 'import os, sys; sys.path.insert(0, os.environ["SHAREDBOX_LIB"]); import sbteam; sbteam.lock_all_repos()' \
+    || warn "could not lock down the team repositories' hooks"
 else
 say "files"
-do_ install -d -m 755 "$LIB" "$SHARE" "$ETC"
-# every module in lib/ (a list here once missed a new one, and `box` failed on import)
-for f in "$SRC"/lib/sb*.py; do do_ install -m 644 "$f" "$LIB/$(basename "$f")"; done
-for f in box sharedbox-admin sharedbox-janitor sharedbox-web sharedbox-tools sharedbox-health sharedbox-update \
-         sharedbox-gate sharedbox-tune sharedbox-backup sharedbox-checkq sharedbox-recovery \
-         sharedbox-netguard sharedbox-wifi-guard; do
-    do_ install -m 755 "$SRC/lib/$f" "$LIB/$f"
-done
-# shell helpers (bin/: not Python, so they stay out of lib/'s lint and compile checks)
-for f in sharedbox-docker sharedbox-heavy sharedbox-agent-guard; do do_ install -m 755 "$SRC/bin/$f" "$LIB/$f"; done
-do_ install -m 755 "$SRC/lib/sharedbox-cmd-guard" "$LIB/sharedbox-cmd-guard"  # Python, so it lives in lib/
-do_ install -m 644 "$SRC/share/AGENTS.md" "$SHARE/AGENTS.md"
-do_ install -m 644 "$SRC/share/HELP.md" "$SHARE/HELP.md"
-# remote recovery (docs/recovery.md): GRUB fallback entries, dracut modules, helper scripts; `sharedbox-recovery
-# setup` below puts them in place
-do_ rm -rf "$SHARE/recovery"
-do_ cp -r "$SRC/share/recovery" "$SHARE/recovery"
-do_ chmod -R u=rwX,go=rX "$SHARE/recovery"
-do_ install -m 644 "$SRC/docs/recovery.md" "$SHARE/recovery.md"
-do_ install -m 755 "$SRC/share/cloudflare-setup.sh" "$SHARE/cloudflare-setup.sh"
-do_ install -m 644 "$SRC/share/skills-follow.py" "$SHARE/skills-follow.py"
-# crash-review rules for every crash watcher (lib/sbcrash.py, a laptop's watchdog); copied to each account's
-# ~/.local/share/treehouse/crash-review by the T3 tick, and to the laptop by skills-follow.py
-do_ install -d -m 755 "$SHARE/crash-review"
-do_ install -m 644 "$SRC/share/crash-review/RULES.md" "$SRC/share/crash-review/dedupe_key.py" \
-    "$SRC/share/crash-review/T3-LINKS.md" "$SHARE/crash-review/"
-do_ rm -rf "$SHARE/skel"
-do_ cp -r "$SRC/share/skel" "$SHARE/skel"
-do_ chmod -R u=rwX,go=rX "$SHARE/skel"
-do_ rm -rf "$SHARE/skills"
-do_ cp -r "$SRC/share/skills" "$SHARE/skills"   # the shared skill catalog (`box skills`)
-do_ chmod -R u=rwX,go=rX "$SHARE/skills"
+do_ install -d -m 755 "$ETC"
+install_code
 do_ install -m 644 "$SRC/share/profile.sh" /etc/profile.d/sharedbox.sh
-do_ rm -rf "$SHARE/team"
-do_ cp -r "$SRC/share/team" "$SHARE/team"   # team mode: crew prompts (`box team crew`)
-do_ chmod -R u=rwX,go=rX "$SHARE/team"
 do_ install -d -m 755 /srv/teams              # team mode: root creates /srv/teams/NAME (member ACLs)
 # every team: repo.git immutable (a sticky folder where the filesystem can't), its top root's with only what a bare
 # repo holds (a member could otherwise run code as teammates who push); a repo.git a member put there goes to the
