@@ -89,7 +89,9 @@ DEFAULT_PORT = 8484
 KEY_PREFIX = "treehouse-backup:"
 # rest: URLs this machine accepts: plain http on a Tailscale address (WireGuard already encrypts and authenticates
 # the link between machines, so TLS would add a certificate to look after and nothing else), one path segment.
-REST_URL_RE = re.compile(r"rest:http://(" + sb.BOX_IP_RE.pattern + r"):(\d{1,5})/([a-z0-9][a-z0-9-]{0,30})/")
+# Named groups: BOX_IP_RE has capture groups of its own (one per octet), so numbered groups after it would point
+# into the address (group 2 was the second octet, not the port).
+REST_URL_RE = re.compile(r"rest:http://(?P<ip>" + sb.BOX_IP_RE.pattern + r"):(?P<port>\d{1,5})/(?P<name>[a-z0-9][a-z0-9-]{0,30})/")
 HAND = {"env": "/etc/treehouse-backup/env", "excludes": "/etc/treehouse-backup/excludes",
         "units": ["/etc/systemd/system/treehouse-backup.service", "/etc/systemd/system/treehouse-backup.timer"],
         "script": "/usr/local/sbin/treehouse-backup", "timer": "treehouse-backup.timer"}
@@ -118,7 +120,7 @@ def where(repo, cfg=None):
     if not m:
         return repo
     names = {ip: n for n, ip in sb.boxes(cfg if cfg is not None else sb.load_config(sb.CONF_PATH)).items()}
-    return names.get(m.group(1), m.group(1))
+    return names.get(m["ip"], m["ip"])
 
 
 def read_secret_json(path):
@@ -297,9 +299,9 @@ def cmd_run(a, cfg=None, run=subprocess.run, now=None):
     except ValueError as e:
         return fail(st, now, str(e))
     m = REST_URL_RE.fullmatch(repo)
-    if m and not reachable(m.group(1), m.group(2)):
+    if m and not reachable(m["ip"], m["port"]):
         # fail fast: restic itself would keep retrying a closed port for minutes
-        return fail(st, now, f"{where(repo)} isn't answering at {m.group(1)}:{m.group(2)}; trying again next hour "
+        return fail(st, now, f"{where(repo)} isn't answering at {m["ip"]}:{m["port"]}; trying again next hour "
                              f"(if its address changed: box backup to {where(repo)} again)")
     if kind == "sftp" and st.get("made") != repo:
         # once per address: make the repository unless it's there (restic init refuses an existing one)
@@ -379,7 +381,7 @@ def status_data(run=subprocess.run, live=None):
     out = {**st, "on": bool(repo), "repo": repo, "kind": repo_kind(repo) if repo else "", "where": where(repo)}
     live = os.geteuid() == 0 if live is None else live
     m = REST_URL_RE.fullmatch(repo)
-    if m and live and not reachable(m.group(1), m.group(2), timeout=3):
+    if m and live and not reachable(m["ip"], m["port"], timeout=3):
         out["remote_error"] = f"{out['where']} isn't answering"
     elif repo and out["kind"] in ("rest", "sftp") and live and shutil.which("restic"):
         try:
@@ -1473,11 +1475,11 @@ def use_remote(line, machine="", run=subprocess.run):
     if blob["user"] != me:
         raise ValueError(f"that key is for {blob['user']}, and this machine is {me}")
     known = sb.boxes(sb.load_config(sb.CONF_PATH))
-    if machine and machine in known and known[machine] != m.group(1):
-        raise ValueError(f"that key is for {m.group(1)}, but {machine} is {known[machine]}")
-    who = machine or m.group(1)
-    if not reachable(m.group(1), m.group(2)):
-        raise ValueError(f"{who} isn't answering at {m.group(1)}:{m.group(2)} (is it on, and is its backup server "
+    if machine and machine in known and known[machine] != m["ip"]:
+        raise ValueError(f"that key is for {m["ip"]}, but {machine} is {known[machine]}")
+    who = machine or m["ip"]
+    if not reachable(m["ip"], m["port"]):
+        raise ValueError(f"{who} isn't answering at {m["ip"]}:{m["port"]} (is it on, and is its backup server "
                          "running? box backup there)")
     restic = ensure_restic(run)
     env = dict(os.environ, RESTIC_REPOSITORY=with_auth(blob["url"], blob["user"], blob["password"]),
