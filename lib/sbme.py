@@ -900,13 +900,17 @@ SESSION_COLS = ["id", "box", "agent", "session", "parent", "path", "cwd", "title
                 "compactions", "out_tokens", "cache_read_tokens", "updated"]
 
 
-def import_lines(con, lines):
-    """Store what export_since printed on another machine (older boxes send no blobs: those sessions just lack them)."""
+def import_lines(con, lines, skip_boxes=()):
+    """Store what export_since printed on another machine (older boxes send no blobs: those sessions just lack them).
+    skip_boxes: sessions that say they're from one of these are left out (a laptop's push never replaces what a
+    treehouse machine indexed itself)."""
     n = 0
     for line in lines:
         try:
             d = json.loads(line)
         except ValueError:
+            continue
+        if not isinstance(d, dict) or not isinstance(d.get("id"), str) or d.get("box") in skip_boxes:
             continue
         sid = d["id"]
         tools = d.get("tools", [])
@@ -1101,3 +1105,77 @@ def sql(home, query):
     rows = cur.fetchall()
     con.close()
     return cols, rows
+
+
+# ---------- a laptop (`box laptop setup` hands this file to the laptop's agent) ----------
+# The same file runs on the person's own computer (macOS, Linux or Windows, Python 3.11+, stdlib only): ingest keeps
+# that computer's agent history in its own ~/me/agents.db, and push sends what it indexed to their treehouse machines
+# (`box me import` there), so `box me search` on any machine finds laptop sessions too.
+
+def push(home, hosts, box, run=subprocess.run):
+    """Send this computer's sessions updated since the last push to each host (`ssh HOST box me import`).
+    Returns {host: count | "error ..."}."""
+    con = connect(db_path(home))
+    out = {}
+    for host in hosts:
+        key = f"pushed:{host}"
+        row = con.execute("SELECT v FROM meta WHERE k=?", (key,)).fetchone()
+        since = float(row[0]) if row else 0.0
+        started = time.time()
+        lines = list(export_since(home, since, box))
+        if not lines:
+            out[host] = 0
+            continue
+        try:
+            r = run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", host, "box", "me", "import"],
+                    input="\n".join(lines) + "\n", capture_output=True, text=True, timeout=3600)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            out[host] = f"error ({e})"
+            continue
+        if r.returncode == 0:
+            con.execute("INSERT OR REPLACE INTO meta VALUES(?,?)", (key, str(started - 60)))
+            con.commit()
+            out[host] = len(lines)
+        else:
+            out[host] = f"error (exit {r.returncode}: {(r.stderr or '').strip()[-200:]})"
+    con.close()
+    return out
+
+
+def main(argv=None):
+    import argparse
+    p = argparse.ArgumentParser(prog="sbme.py", description="Agent history kept forever in ~/me/agents.db (treehouse).")
+    s = p.add_subparsers(dest="op", required=True)
+    x = s.add_parser("ingest", help="index this computer's Claude Code, Codex and T3 sessions")
+    x.add_argument("--box", help="this computer's name in the history (default: its hostname)")
+    x.add_argument("--budget", type=float, default=600, help="stop after this many seconds; the next run continues")
+    x = s.add_parser("push", help="send what this computer indexed to treehouse machines (ssh HOST box me import)")
+    x.add_argument("hosts", nargs="+")
+    x.add_argument("--box")
+    s.add_parser("stats")
+    x = s.add_parser("search")
+    x.add_argument("words", nargs="+")
+    x = s.add_parser("sql")
+    x.add_argument("query")
+    a = p.parse_args(argv)
+    home = os.path.expanduser("~")
+    box = (getattr(a, "box", None) or socket.gethostname().split(".")[0]).lower()
+    if a.op == "ingest":
+        keep_history(home)
+        print(json.dumps(ingest(home, box, budget=a.budget)))
+    elif a.op == "push":
+        print(json.dumps(push(home, a.hosts, box)))
+    elif a.op == "stats":
+        print(json.dumps(stats(home), indent=2))
+    elif a.op == "search":
+        for r in search(home, " ".join(a.words)):
+            print(f"{r[0]}  {r[1]} {r[2]} {r[3]}  {r[4][:50]}\n    {' '.join(r[5].split())}")
+    elif a.op == "sql":
+        cols, rows = sql(home, a.query)
+        print("\t".join(cols))
+        for r in rows:
+            print("\t".join("" if v is None else str(v) for v in r))
+
+
+if __name__ == "__main__":
+    main()

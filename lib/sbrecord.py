@@ -5,7 +5,9 @@ IDs and health, how it boots (and which drives its startup files wait for), its 
 to get in, its role, where its backups go, every account's servers, the other devices on the tailnet (laptops,
 phones) and the laptop reports people sent with `box laptop report`.
 
-How it travels: root's fed-sync (every 5 minutes) puts the record into this machine's signed roster
+How it travels: root's fed-sync (every 5 minutes) puts the record into this machine's signed roster. The record
+itself is made once a day (RECORD_EVERY_HOURS), and at once when the machine changes (change_key: a restart, a
+startup file or drive, its role, the machine list); in between the saved one is sent again
 (lib/sbfed.py), so every other machine keeps the last good copy of every record, including the record of a
 machine that just went down. Then it writes, under STATE_DIR/records/:
   self.json         root 0600: this machine's full record (also in the hourly backup)
@@ -302,6 +304,8 @@ def clean_laptop(d, now=None):
 def build(me, role, facts, now):
     """The record from collected facts (collect() as root, or a test's dict). Everything is cleaned here."""
     rec = {"v": V, "machine": me, "role": role, "ts": int(now)}
+    if isinstance(facts.get("key"), str):
+        rec["key"] = facts["key"][:2000]
     for k in ("about", "hardware", "boot", "network", "access", "treehouse"):
         if isinstance(facts.get(k), dict):
             rec[k] = facts[k]
@@ -355,7 +359,7 @@ def view(rec, account, owner):
         i.pop("mac", None)
     net.pop("wifi_ssid", None)
     net.pop("wake_mac", None)
-    for k in ("fstab", "devices"):
+    for k in ("fstab", "devices", "key"):
         r.pop(k, None)
     acc = r.get("access") or {}
     acc.pop("host_keys", None)
@@ -678,6 +682,27 @@ def slow_key(boot_dir="/boot"):
     return str(hash("|".join(parts)) & 0xFFFFFFFF)
 
 
+def every_s(cfg):
+    """How often a machine remakes its record: RECORD_EVERY_HOURS (default 24, at least 1)."""
+    try:
+        return max(1.0, float(cfg.get("RECORD_EVERY_HOURS") or 24)) * 3600
+    except (TypeError, ValueError):
+        return 24 * 3600.0
+
+
+def change_key(cfg, me, role, public, boot_dir="/boot"):
+    """Changes when the machine itself changes (a restart, a startup file or drive, its name, role, the machine
+    list): then the record is made again at once instead of waiting for the day. Cheap: a few directory listings."""
+    boot = ""
+    try:
+        import sbpower
+        boot = str(int(sbpower.boot_time() or 0))
+    except Exception:  # noqa: BLE001
+        pass
+    return "|".join((boot, slow_key(boot_dir), me, role, str(bool(public)), str(sorted((cfg.get("BOXES") or "").split())),
+                     str(cfg.get("BACKUP_DIR") or "")))
+
+
 def efi_entries(text):
     return [clean(ln, 160) for ln in (text or "").splitlines() if re.match(r"Boot(Order|Current|\d{4})", ln)][:12]
 
@@ -846,6 +871,9 @@ def write_views(sb, state_dir, docs, owners, uid_gid):
             continue
         path = os.path.join(d, f"view-{acct}.json")
         keep.add(os.path.basename(path))
+        old = sb.read_json(path, None)
+        if isinstance(old, dict) and {**old, "ts": 0} == {**json.loads(json.dumps(doc)), "ts": 0}:
+            continue  # nothing new: no write every 5 minutes
         sb.write_json(path, doc, mode=0o640, owner=(0, uid_gid[acct][1]))
     for f in os.listdir(d):
         if f.startswith("view-") and f.endswith(".json") and f not in keep:

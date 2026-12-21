@@ -599,14 +599,16 @@ all` everything; `--json` for scripts. `box machines record NAME` is the same.
   it stops while starting, where its backups are, and what to do if it was the main machine).
 - Friends see every machine they have an account on, without serial numbers, network card addresses, the Wi-Fi
   name, other devices or other people's servers; their own servers and laptops are in it. The owner sees all.
-- How it travels: each machine writes its record every 5 minutes and sends it with the signed list of accounts
-  it already shares with the other machines; each keeps the last copy it got. The records are also in the hourly
-  backup.
+- How it travels: each machine makes its record once a day, and at once after a restart or when its drives,
+  startup files, role or the list of machines change. It goes out with the signed list of accounts the machines
+  already swap every 5 minutes (that is also how "not heard from" is known); each machine keeps the last copy it
+  got. The records are also in the hourly backup.
 - Laptops: every machine already sees the laptops on the tailnet (address, system, last seen). For more, and for a
   copy that's there even when every machine is down, `box laptop setup` prints a prompt for the laptop's own
   agent: it collects the laptop's facts (model, serial number, drive, encryption, battery, no secrets) and sends
-  them with `box laptop report` (JSON on stdin), saves every record on the laptop (treehouse-records.md), and does
-  both once a day. `box laptop list` shows what laptops sent; at most 4 per account; remove one with
+  them with `box laptop report` (JSON on stdin), saves every record on the laptop (treehouse-records.md), sets up
+  the laptop's own agent history (~/me on the laptop, sent to the machines: `box help me`), and does all of it once
+  a day. The setup prompt for a new laptop (/_box/connect.md) offers it at the end. `box laptop list` shows what laptops sent; at most 4 per account; remove one with
   `rm ~/.config/treehouse/laptops/NAME.json`.
 
 @@ backup
@@ -716,6 +718,10 @@ in `~/me/agents.db` (SQLite). `~/me/AGENTS.md` describes the tables; `~/me/queri
 - `box me stats`, `box me search WORDS` (`--thinking` to include the agents' reasoning), `box me sql "SELECT ..."`
   (read-only, `--json`).
 - Kept fresh automatically every ~15 minutes on every machine; now: `box me ingest`, `box me pull`.
+- Laptops: `box laptop setup` has the laptop's agent save this same code there (`box me kit` prints it), index the
+  laptop's sessions into its own ~/me/agents.db once a day, and send them to the machines (`box me import`, JSON
+  lines on stdin; sessions claiming to be from a treehouse machine are left out). They show up here under the
+  laptop's name.
 - Never copy their prompts off the machine or into other people's places.
 
 @@ telemetry

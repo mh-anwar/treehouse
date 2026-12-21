@@ -325,6 +325,12 @@ If the human wants the T3 Code desktop app here (or asked to "connect me to all 
 `ssh {alias} box t3 app-link --all --prompt` and follow the steps it prints. It covers every treehouse machine their
 account is on: it checks Tailscale here first, pairs the app with each machine, and ends with a line per machine.
 (`box t3 app-link --prompt` instead: only the machine `ssh {alias}` reaches.)
+
+## 9. This computer in the machine records, and its agent history
+Always offer this once SSH works: run `ssh {alias} box laptop setup` and follow the steps it prints (after the
+human's yes). This computer then sends its own facts (model, serial number, drive, battery: no secrets) to their
+treehouse machines once a day, keeps a copy of every machine's record here for the day a machine doesn't come
+back, and keeps its agent sessions searchable forever in ~/me/agents.db, like the machines do.
 """
 
 

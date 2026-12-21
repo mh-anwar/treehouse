@@ -3512,6 +3512,15 @@ def record_self(cfg, me, my_role):
     Only as root: the serial numbers, drive health and startup files need it (and tests don't run as root)."""
     if os.geteuid() != 0:
         return None
+    try:  # once a day, or at once when something it records about the machine itself changed
+        saved = sb.read_json(RECORD_SELF, None)
+        key = sbrecord.change_key(cfg, me, my_role, bool(public_tunnel(cfg)))
+        if isinstance(saved, dict) and saved.get("key") == key and \
+                time.time() - float(saved.get("ts") or 0) < sbrecord.every_s(cfg):
+            return saved
+    except Exception as e:  # noqa: BLE001
+        print(f"fed-sync: record key: {e!r}", file=sys.stderr)
+        key = ""
     try:
         owners = set(sb.admin_users(cfg))
         owner = sb.owner_account(cfg)
@@ -3533,6 +3542,7 @@ def record_self(cfg, me, my_role):
         extra = {"treehouse": {"main": my_role == "primary", "public_site": bool(public_tunnel(cfg))},
                  "accounts": accts}
         rec = sbrecord.collect(sb, cfg, me, my_role, sb.STATE_DIR, extra)
+        rec["key"] = key
         os.makedirs(os.path.dirname(RECORD_SELF), mode=0o755, exist_ok=True)
         sb.write_json(RECORD_SELF, rec, mode=0o600)
         return rec

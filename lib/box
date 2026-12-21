@@ -1973,30 +1973,40 @@ def laptop_hosts():
     return out
 
 
-LAPTOP_PROMPT = """Set up this computer (a laptop of {user}'s) to report itself to their treehouse machines and keep a
-copy of every machine's record, so they have it even when every machine is down. Do it all yourself; the person
-only says yes. Don't change anything else on the laptop.
+LAPTOP_PROMPT = """Set up this computer (a laptop of {user}'s) with treehouse: it reports itself to their treehouse
+machines, keeps a copy of every machine's record (so they have it even when every machine is down), and keeps its
+own agent history searchable forever, like the machines do. Do it all yourself; first tell the person in two lines
+what you'll set up and go ahead once they say yes. Don't change anything else on the laptop.
 
 1. Check that SSH reaches one of these (in order): {hosts}.
    Try `ssh -o BatchMode=yes -o ConnectTimeout=10 HOST box record` for each. If none works, set up SSH first:
    {connect}
    and use `ssh treehouse` as HOST if that's what it set up. Note every HOST that works.
 2. Collect this laptop's facts into a JSON object, without any secret (no passwords, keys, tokens or Wi-Fi
-   passwords), leaving out what you can't find: name (its short hostname), os (name and version), model, serial,
-   firmware (BIOS/UEFI version), cpu, ram, disk (size and free), disk_health (SMART or the OS's own drive check,
-   if it's quick: never a full disk scan), encryption (BitLocker / FileVault / LUKS: on or off), battery (health
-   and cycle count), tailscale_ip and tailscale_name (`tailscale ip -4`, `tailscale status --self`), user (the
-   account), agents (the coding agents installed), ssh (which HOSTs worked), backup (what backs this laptop up,
-   if anything), notes (anything else that matters to rebuild it). Each value is one short line of text.
-3. Send it: `ssh HOST box laptop report < laptop.json` (one HOST is enough; the machines share it).
-4. Save the records here: `ssh HOST box record all > RECORDS/treehouse-records.md` and
+   passwords), leaving out what you can't find: name (its short hostname, lowercase), os (name and version), model,
+   serial, firmware (BIOS/UEFI version), cpu, ram, disk (size and free), disk_health (SMART or the OS's own drive
+   check, if it's quick: never a full disk scan), encryption (BitLocker / FileVault / LUKS: on or off), battery
+   (health and cycle count), tailscale_ip and tailscale_name (`tailscale ip -4`, `tailscale status --self`), user
+   (the account), agents (the coding agents installed), ssh (which HOSTs worked), backup (what backs this laptop
+   up, if anything), notes (anything else that matters to rebuild it). Each value is one short line of text.
+   Send it: `ssh HOST box laptop report < laptop.json` (one HOST is enough; the machines share it).
+3. Save the records here: `ssh HOST box record all > RECORDS/treehouse-records.md` and
    `ssh HOST box record all --json > RECORDS/treehouse-records.json`, where RECORDS is a folder in the person's
    home (~/treehouse on macOS and Linux, %USERPROFILE%\\treehouse on Windows). Write to a temporary file first and
    only replace the old copy when the command worked, so a failed run never empties it.
-5. Make steps 2-4 run by themselves once a day and at sign-in (cron or a systemd user timer on Linux, launchd on
-   macOS, Task Scheduler on Windows), trying each HOST in turn until one works. Keep the script in RECORDS.
-6. Tell the person in two or three plain lines what was set up, where the copy is (RECORDS/treehouse-records.md),
-   and that `box record` on any machine shows the same.
+4. Agent history (needs Python 3.11 or newer; install it if it's missing and the person agrees):
+   `ssh HOST box me kit > ~/me/sbme.py` (make ~/me first, private to the person: chmod 700 on macOS/Linux), then
+   `python3 ~/me/sbme.py ingest --box NAME` (NAME as in step 2). It indexes this laptop's Claude Code, Codex and T3
+   sessions into ~/me/agents.db (SQLite, same tables as on the machines) and sets those agents to keep their
+   transcripts instead of deleting them after 30 days. The first run can take a while; it stops after 10 minutes
+   and the next run carries on. Then `python3 ~/me/sbme.py push --box NAME HOST1 HOST2 ...` with every HOST that
+   works: `box me search` on those machines then finds this laptop's sessions too. Search here with
+   `python3 ~/me/sbme.py search WORDS`. Never copy the history anywhere else.
+5. Make steps 2-4 run by themselves once a day and at sign-in, at low priority (cron or a systemd user timer on
+   Linux, launchd on macOS, Task Scheduler on Windows), trying each HOST in turn for steps 2-3. Keep the script in
+   RECORDS. Refresh ~/me/sbme.py with `box me kit` in the same job (only when the download worked).
+6. Tell the person in two or three plain lines what was set up, where the copy of the records is
+   (RECORDS/treehouse-records.md) and that their laptop's agent history is searchable on every machine.
 """
 
 
@@ -7126,6 +7136,16 @@ def cmd_me(a):
         import sbmulti
         out = sbme.pull(HOME, projects_peers(), sbmulti.SSH_OPTS)
         print(json.dumps(out) if a.json else "\n".join(f"{k}: {v}" for k, v in out.items()) or "no other machines")
+    elif a.op == "import":  # a laptop's push (sbme.py push, from `box laptop setup`): its sessions, as JSON lines
+        names = set(sb.boxes(CFG)) | {me_box()}
+        sbme.ensure_dir(HOME)
+        con = sbme.connect(sbme.db_path(HOME))
+        n = sbme.import_lines(con, sys.stdin, skip_boxes=names)
+        con.close()
+        print(json.dumps({"ok": True, "sessions": n}) if a.json else f"imported {n} sessions")
+    elif a.op == "kit":  # the history code itself, for a laptop's agent to save as ~/me/sbme.py
+        with open(sbme.__file__) as f:
+            sys.stdout.write(f.read())
     elif a.op == "stats":
         out = sbme.stats(HOME)
         if a.json or not out.get("exists"):
@@ -7838,8 +7858,8 @@ def build_parser():
     s.add_parser("_projects-sync").set_defaults(fn=cmd_projects_sync)  # the janitor tick, as this person
     s.add_parser("_projects-here").set_defaults(fn=cmd_projects_here)  # another of your machines, over SSH
     x = s.add_parser("me", help="your agent history on all your machines, kept forever: stats, search WORDS, sql QUERY, "
-                     "ingest, pull (~/me/AGENTS.md)")
-    x.add_argument("op", nargs="?", default="stats", choices=["stats", "search", "sql", "ingest", "pull"])
+                     "ingest, pull; import and kit are for laptops (box laptop setup) (~/me/AGENTS.md)")
+    x.add_argument("op", nargs="?", default="stats", choices=["stats", "search", "sql", "ingest", "pull", "import", "kit"])
     x.add_argument("args", nargs="*"); x.add_argument("--limit", type=int, default=20)
     x.add_argument("--thinking", action="store_true", help="search: include the agents' reasoning")
     x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_me)

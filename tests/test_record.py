@@ -146,6 +146,11 @@ class Views(unittest.TestCase):
             self.assertNotIn(secret, text)
         self.assertIn("alice-mbp", text)
 
+    def test_friend_view_drops_change_key(self):
+        rec = dict(record(), key="1|x|birchbox|primary|False|['birchbox=100.64.0.2']|/srv/backup")
+        self.assertNotIn("key", r.view(rec, "alice", False))
+        self.assertIn("key", r.view(rec, "ada", True))
+
     def test_friend_with_no_account_there(self):
         self.assertEqual(r.view(record(), "carol", False)["accounts"], {})
 
@@ -267,6 +272,22 @@ class Files(unittest.TestCase):
         self.assertEqual(a["containers"], ["pg"])
         self.assertEqual(a["t3_port"], 20000)
         self.assertEqual(a["laptops"][0]["name"], "mbp")
+
+
+class Daily(unittest.TestCase):
+    def test_every(self):
+        self.assertEqual(r.every_s({}), 86400)
+        self.assertEqual(r.every_s({"RECORD_EVERY_HOURS": "6"}), 6 * 3600)
+        self.assertEqual(r.every_s({"RECORD_EVERY_HOURS": "0"}), 3600)
+        self.assertEqual(r.every_s({"RECORD_EVERY_HOURS": "x"}), 86400)
+
+    def test_change_key(self):
+        with tempfile.TemporaryDirectory() as d:
+            k1 = r.change_key({"BOXES": "a=1 b=2"}, "a", "primary", False, d)
+            self.assertEqual(k1, r.change_key({"BOXES": "b=2  a=1"}, "a", "primary", False, d))
+            self.assertNotEqual(k1, r.change_key({"BOXES": "a=1 b=2"}, "a", "secondary", False, d))
+            open(os.path.join(d, "initrd.img-7.1"), "w").close()  # a new startup file: made again at once
+            self.assertNotEqual(k1, r.change_key({"BOXES": "a=1 b=2"}, "a", "primary", False, d))
 
 
 if __name__ == "__main__":
