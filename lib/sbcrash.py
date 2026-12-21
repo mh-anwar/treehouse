@@ -30,8 +30,11 @@ import socket
 import time
 import traceback
 
-DROP = "/var/lib/sharedbox/crashes"           # 1733: one JSON file per crash, written by whoever crashed
-INCIDENTS = "/var/lib/sharedbox/incidents"    # root's: <key>/incident.md, group-readable by the owner
+# Under SHAREDBOX_STATE like the rest of treehouse's state, so a test run (which points it at a throwaway folder)
+# never files its deliberate or faked-clock crashes into the machine's real crash list
+_STATE = os.environ.get("SHAREDBOX_STATE", "/var/lib/sharedbox")
+DROP = os.path.join(_STATE, "crashes")        # 1733: one JSON file per crash, written by whoever crashed
+INCIDENTS = os.path.join(_STATE, "incidents")  # root's: <key>/incident.md, group-readable by the owner
 STATE_REL = ".sharedbox/crash-state.json"     # the owner's: dispatched keys, running thread, settings
 RULES_FILES = ("RULES.md", "dedupe_key.py", "T3-LINKS.md")  # share/crash-review: the rules (T3-LINKS.md: links)
 RULES_REL = ".local/share/treehouse/crash-review"  # each account's copy (and the laptop's, by skills-follow.py)

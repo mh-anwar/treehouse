@@ -57,6 +57,23 @@ class Capture(unittest.TestCase):
         except ValueError as e:
             return e
 
+    def test_a_test_runs_crashes_stay_in_its_own_state_folder(self):
+        """A test run points SHAREDBOX_STATE at a throwaway folder: a crash it causes (often with a faked clock)
+        lands there, never in the machine's real crash list."""
+        import subprocess
+        lib = os.path.dirname(sc.__file__)
+        code = ("import sbcrash as sc\n"
+                "try:\n    raise ValueError('no')\nexcept ValueError as e:\n    sc.note('sharedbox-web', e)\n"
+                "print(sc.DROP, sc.INCIDENTS)")
+        out = subprocess.run([sys.executable, "-I", "-c", f"import sys; sys.path.insert(0, {lib!r})\n" + code],
+                             env=dict(os.environ, SHAREDBOX_STATE=self.drop), capture_output=True, text=True,
+                             check=True).stdout.split()
+        self.assertEqual(out, [os.path.join(self.drop, "crashes"), os.path.join(self.drop, "incidents")])
+        os.makedirs(out[0], exist_ok=True)
+        subprocess.run([sys.executable, "-I", "-c", f"import sys; sys.path.insert(0, {lib!r})\n" + code],
+                       env=dict(os.environ, SHAREDBOX_STATE=self.drop), check=True, capture_output=True)
+        self.assertEqual(len(os.listdir(out[0])), 1)
+
     def test_note_collect_count(self):
         sc.note("box", self.boom(), "a test", drop_dir=self.drop)
         sc.note("box", KeyboardInterrupt(), drop_dir=self.drop)  # not a crash
