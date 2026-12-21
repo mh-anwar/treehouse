@@ -9,4 +9,4 @@ ExecCondition=/bin/sh -c 'test "$(cut -d. -f1 /proc/uptime)" -gt 3600'
 # (REBOOT_WAIT_MAX + PKG_WAIT_MAX in sharedbox-janitor), then: shutdown -r +5 with a broadcast. The timeout must
 # stay above that sum, or systemd kills the wait just before it would reboot.
 ExecStart=/usr/lib/sharedbox/sharedbox-janitor reboot
-TimeoutStartSec=3h30min
+TimeoutStartSec=8h

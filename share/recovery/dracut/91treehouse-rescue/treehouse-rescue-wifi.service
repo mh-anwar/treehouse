@@ -1,0 +1,11 @@
+[Unit]
+Description=treehouse: Wi-Fi in the initramfs (when the machine uses treehouse's Wi-Fi config)
+After=systemd-udev-settle.service systemd-udev-trigger.service
+ConditionPathExists=/etc/treehouse/wpa_supplicant.conf
+ConditionKernelCommandLine=treehouse.stage=5
+
+[Service]
+Type=simple
+ExecStart=/usr/lib/treehouse/treehouse-rescue-wifi.sh
+Restart=always
+RestartSec=10

@@ -127,6 +127,45 @@ shallow 5 s / 18 MB.
 - Make servers safe to restart any time: keep state in files or a database.
 - `box reboot` shows the next one. Owner: `box reboot hold --hours N` (or `--until "YYYY-MM-DD HH:MM"`) skips
   automatic and update reboots for a while without turning on hackathon mode; `box reboot resume` ends that early.
+- With several machines they restart one at a time, a few minutes apart, each only after the one before is back;
+  one that doesn't come back stops the rest and the owner is told (`box help recovery`).
+
+@@ recovery
+(owner) Nobody should ever have to go to a machine. What treehouse does by itself (full design:
+/usr/share/sharedbox/recovery.md):
+- Before every restart (scheduled, after updates, net-guard's, even a manual `reboot`) the startup chain is checked:
+  every disk the startup image waits for exists, every fstab mount can succeed, GRUB's entries point at real files.
+  What can be repaired is (rebuilt startup image, GRUB menu, a missing disk made optional); a scheduled restart that
+  still wouldn't come back is skipped and the owner told.
+- No startup can hang: the startup image restarts after 10 minutes, the system after 20 when SSH and Tailscale
+  still aren't up (3 in emergency mode), a panic after 10 s, a freeze through the hardware watchdog. Each failed start
+  moves GRUB to the next entry: safe mode (generic startup image, optional mounts, fsck repairs), the previous kernel,
+  rescue mode (only network, SSH, Tailscale; after 6 hours with nobody logged in it tries a normal start again), then,
+  with recovery SSH on, startup-image rescue (network and recovery SSH, the disk not mounted). The owner hears which.
+  A normal start uses GRUB's own default entry; RECOVERY=off (or RECOVERY_BOOT=off) switches all of this off.
+- The machines watch each other: one that drops off, or doesn't come back from a restart, is probed on every path,
+  woken, and repaired over recovery SSH when it answers on the LAN. Only if it still isn't back after its own
+  fallbacks had their time (40 minutes) does the owner hear, once, in the main machine's inbox (and Telegram), with
+  a "Machine trouble" thread in the owner's T3 where an agent starts fixing it (by email too when the main machine is
+  the one down); a back note follows only that alert.
+- Planned work (reinstalling a machine, moving it to another OS, new hardware): on that machine, first
+  `box maintenance on [--hours N] [--why "new disk"]`. The other machines then don't alert, wake, repair or wait for
+  it, and its own scheduled restart and nightly update wait. Without `--hours` the mark ends by itself once the
+  machine is back and has been up 20 minutes (or after 24 hours); with `--hours` it lasts exactly that long.
+  `box maintenance off` ends it now, `box maintenance` shows every mark (who set it, when, why, until when).
+  A machine that can't say so itself (being reinstalled, or on an older treehouse): from a machine that stays up,
+  `box maintenance on --machine NAME [--hours N]`, and `box maintenance off --machine NAME`. With `--hours` (up to
+  336) it lasts exactly that long, even if NAME rejoins briefly in between. `off` works from any machine, whichever
+  one set the mark. When the mark ends while the machine is still away, it gets the usual 40 minutes before an alert.
+- The machines know each other by their Tailscale address in the machine list. A reinstalled machine that signs in
+  to Tailscale anew usually gets a new one: update the list on every machine (`box friends boxes "NAME=IP ..."`), or
+  it looks offline for good.
+- Recovery SSH (RECOVERY_SSH=on): a second SSH server on its own port and config that only the other machines'
+  root-held recovery keys can use, from their addresses, also when Tailscale is down (LAN, link-local IPv6).
+Commands (root, so `sudo` on the owner's account): `sharedbox-recovery status`, `check [--repair]`,
+`probe NAME` (every path to a machine), `ssh NAME [command]` (a root shell there by whichever path works),
+`alert --test`, `maintenance [on|off]` (what `box maintenance` runs). Fix the problem behind an alert, then say in
+plain words what it was.
 
 @@ servers
 - `box serve add NAME --about "<what it does>" --important|--safe-to-stop [--keep-running] [--hackathon-pause]

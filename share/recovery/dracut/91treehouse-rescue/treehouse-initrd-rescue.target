@@ -1,0 +1,6 @@
+[Unit]
+Description=treehouse: startup-image rescue (network and recovery SSH; the real system is not mounted)
+Requires=basic.target
+After=basic.target
+Wants=systemd-networkd.service treehouse-rescue-wifi.service treehouse-rescue-sshd.service treehouse-initrd-deadline.service
+AllowIsolate=yes

@@ -1,0 +1,18 @@
+[Unit]
+Description=treehouse: check the startup chain before the machine stops (any restart, even a manual one)
+ConditionPathExists=/usr/lib/sharedbox/sharedbox-recovery
+DefaultDependencies=no
+After=local-fs.target boot.mount boot-efi.mount
+RequiresMountsFor=/boot
+Before=shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop=-/usr/lib/sharedbox/sharedbox-recovery check --repair --quiet --why shutdown
+TimeoutStopSec=5min
+
+[Install]
+WantedBy=multi-user.target

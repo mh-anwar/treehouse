@@ -1,0 +1,10 @@
+[Unit]
+Description=treehouse: keep every remote recovery path working, every 5 minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=5min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target treehouse-rescue.target

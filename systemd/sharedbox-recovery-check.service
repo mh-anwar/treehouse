@@ -1,0 +1,11 @@
+[Unit]
+Description=treehouse: check (and repair) the startup chain after a change
+ConditionPathExists=/usr/lib/sharedbox/sharedbox-recovery
+
+[Service]
+Type=oneshot
+# let a multi-step edit finish first
+ExecStartPre=/bin/sleep 30
+ExecStart=/usr/lib/sharedbox/sharedbox-recovery check --repair --alert --quiet --why config-change
+SuccessExitStatus=75
+TimeoutStartSec=90min

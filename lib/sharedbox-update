@@ -342,6 +342,14 @@ def main():
         if cfg.get("HACKATHON") == "1":
             print("hackathon mode: no automatic update tonight")
             return
+        try:
+            import sbrecovery
+            marked = sbrecovery.own_mark_active(sb.STATE_DIR)
+        except Exception:  # noqa: BLE001 - a broken mark file must not stop updates for good
+            marked = False
+        if marked:
+            print("this machine is marked for planned maintenance (box maintenance): no automatic update tonight")
+            return
     if st.get("state") == "running" and time.time() - float(st.get("started") or 0) < 3600:
         print("an update is already running")
         return
@@ -382,6 +390,16 @@ def main():
         sb.log_event("treehouse_update_failed", by, error=str(e)[:200])
         sys.exit(1)
 
+    if auto:  # linked machines take a new version one at a time; one that had to roll it back stops the rest
+        gate = os.path.join(sb.LIB_DIR, "sharedbox-recovery")
+        if os.path.exists(gate):
+            try:
+                if subprocess.run([gate, "update-gate", "--target", target], timeout=4 * 3600).returncode == 75:
+                    status(checked=int(time.time()))
+                    print("not tonight: another machine hasn't finished this update, or had to undo it")
+                    return
+            except (OSError, subprocess.SubprocessError) as e:
+                print(f"update gate didn't answer ({e!r}); updating anyway", file=sys.stderr)
     subject = git(src, "log", "-1", "--format=%s", target, check=False)
     version = release_at(src, target)
     status(state="running", started=int(time.time()), by=by, error="", target=target[:12], warning=warning)
@@ -395,6 +413,9 @@ def main():
             status(state="failed", finished=int(time.time()), error=why)
             sb.log_event("treehouse_update_failed", by, commit=target[:12], error=why[:200])
             sys.exit(1)
+        # this version broke the install here (not a local hiccup before anything changed): the linked machines
+        # after this one don't take it (sharedbox-recovery update-gate)
+        status(broke=target[:12])
         if not prev or prev == target:
             status(state="failed", finished=int(time.time()), error=why + " (no earlier version to put back)")
             sb.log_event("treehouse_update_failed", by, commit=target[:12], error=why[:200])
@@ -413,7 +434,7 @@ def main():
 
     sync_rules(cfg)
     status(state="done", finished=int(time.time()), checked=int(time.time()), commit=target[:12],
-           commit_full=target, subject=subject[:120], failed_commit="", version=version)
+           commit_full=target, subject=subject[:120], failed_commit="", broke="", version=version)
     sb.log_event("treehouse_updated", by, commit=target[:12], version=version)
 
 

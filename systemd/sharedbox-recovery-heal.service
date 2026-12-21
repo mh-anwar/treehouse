@@ -1,0 +1,11 @@
+[Unit]
+Description=treehouse: keep every remote recovery path working
+ConditionPathExists=/usr/lib/sharedbox/sharedbox-recovery
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/sharedbox/sharedbox-recovery heal
+# worst case: GRUB twice, the newest kernel's image, two generic images and the daily check with its repairs
+TimeoutStartSec=3h
+Nice=5

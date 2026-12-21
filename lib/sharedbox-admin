@@ -2049,7 +2049,8 @@ REQUEST_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,120}")
 FRIENDS_ACTIONS = ("friends-list", "friends-remove", "friends-suspend", "friends-resume", "friends-email",
                    "friends-access", "friends-requests", "friends-request", "friends-issues",
                    "friends-update", "tune-service", "hackathon", "reboot-hold", "friends-boxes", "telegram-setup",
-                   "friends-invites", "friends-invite-cancel", "friends-relink", "power", "backup", "machines")
+                   "friends-invites", "friends-invite-cancel", "friends-relink", "power", "backup", "machines",
+                   "maintenance")
 
 
 def friend_record(cfg, name, changing=True, lockout=False):
@@ -2367,6 +2368,8 @@ def friends_action(cfg, by, req):
             return backup_action(req, by)
         if act == "machines":  # `box machines [main NAME]`
             return machines_action(cfg, by, req)
+        if act == "maintenance":  # `box maintenance [on|off]`
+            return maintenance_action(req, by)
         if act == "tune-service":
             return tune_service(str(req.get("op") or ""), str(req.get("unit") or "")[:80], by=by)
         if act == "telegram-setup":  # `box telegram setup|off`: the Settings tab's Telegram bot
@@ -2429,6 +2432,34 @@ def hackathon_set(cfg, req, by):
 
 
 REBOOT_HOLD_MAX_DAYS = 7
+
+
+def maintenance_action(req, by):
+    """`box maintenance [on [--hours N] [--why W] | off]`: this machine's planned-maintenance mark (the same as
+    `sharedbox-recovery maintenance`, the entry point other tooling calls)."""
+    op = req.get("op") if req.get("op") in ("on", "off") else "status"
+    cmd = [os.path.join(sb.LIB_DIR, "sharedbox-recovery"), "maintenance", op, "--json", "--by", str(by)[:32]]
+    machine = str(req.get("machine") or "").strip().lower()
+    if machine:
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}", machine):
+            return {"ok": False, "error": "--machine must be one of the linked machines' names"}
+        cmd.append("--machine=" + machine)
+    if op == "on":
+        try:
+            hours = float(req.get("hours") or 0)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "--hours must be a number"}
+        if hours < 0 or hours > 14 * 24:
+            return {"ok": False, "error": "--hours must be between 0 and 336 (14 days)"}
+        cmd += ["--hours", str(hours), "--why=" + sb.printable(str(req.get("why") or ""))[:200]]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        got = json.loads((r.stdout.strip().splitlines() or ["{}"])[-1])
+    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+        return {"ok": False, "error": f"that didn't work: {type(e).__name__}"}
+    if op != "status":
+        sb.log_event("maintenance", by, op=op, machine=machine or "this machine")
+    return got if isinstance(got, dict) else {"ok": False, "error": "that didn't work"}
 
 
 def reboot_hold_set(cfg, req, by):
@@ -3690,7 +3721,11 @@ def fed_sync(cfg, a=None):
     doc = sbfed.build_roster(me, my_role, users, time.time_ns() // 1_000_000, now, host_key, fed_local_packages(),
                              power, my_holds, roster_handover(hs), public=public_tunnel(cfg),
                              record=sbrecord.public_copy(my_record),
-                             record_sha=sbrecord.digest(my_record) if my_record else "")
+                             record_sha=sbrecord.digest(my_record) if my_record else "",
+                             recovery=sb.read_json(os.path.join(sb.STATE_DIR, "recovery", "info.json"), None),
+                             maintenance=sb.read_json(os.path.join(sb.STATE_DIR, "recovery", "maintenance.json"), None),
+                             maintenance_for=sb.read_json(os.path.join(sb.STATE_DIR, "recovery",
+                                                                       "maintenance-others.json"), None))
     why = "this machine's record is too big for its roster: the others get only its full record" \
         if my_record and "record" not in doc else ""
     if st["applied"].get("record_too_big", "") != why:
@@ -5107,6 +5142,15 @@ def handle_peer_power(cfg, rid, req):
             at = now
         power_note_hold(box, min(at, now), by)
         return {"ok": True}
+    if op in ("restart", "alert", "recovery-status", "maintenance"):  # remote recovery: restarts one at a time,
+        # alerts relayed, planned-maintenance marks
+        try:
+            r = subprocess.run([os.path.join(sb.LIB_DIR, "sharedbox-recovery"), "peer-op"], capture_output=True,
+                               text=True, timeout=120, input=json.dumps({"op": op, "from": frm, "args": args}))
+            got = json.loads((r.stdout.strip().splitlines() or ["{}"])[-1])
+            return got if isinstance(got, dict) else {"ok": False, "error": "a strange answer"}
+        except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+            return {"ok": False, "error": f"recovery: {type(e).__name__}"}
     return {"ok": False, "error": "unknown request"}
 
 
