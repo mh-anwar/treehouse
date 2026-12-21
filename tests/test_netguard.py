@@ -384,14 +384,10 @@ class Shipped(unittest.TestCase):
     def test_timer_every_60s(self):
         self.assertIn("OnUnitActiveSec=60s", self.read("systemd", "sharedbox-netguard.timer"))
 
-    def test_install_and_uninstall(self):
+    def test_install(self):
         inst = self.read("install.sh")
         self.assertIn("sharedbox-netguard sharedbox-wifi-guard; do", inst)
         self.assertIn("sharedbox-netguard.timer", inst)
-        un = self.read("uninstall.sh")
-        self.assertIn("wifi-restore", un)
-        self.assertIn("sharedbox-netguard.timer", un)
-        self.assertIn("99-sharedbox-wifi.rules", un)
 
     def test_conf_documents_thresholds(self):
         conf = self.read("etc", "sharedbox.conf")

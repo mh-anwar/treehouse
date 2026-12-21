@@ -228,42 +228,6 @@ class ThpDefrag(unittest.TestCase):
         self.assertNotIn("updated", tune.apply_thp_defrag())
 
 
-class Revert(unittest.TestCase):
-    """uninstall.sh: every file `apply` wrote goes, the PAM edit is taken back, and nothing else is touched."""
-    def test_removes_only_what_apply_wrote(self):
-        import shutil
-        root = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, root, True)
-
-        def put(rel, text):
-            p = os.path.join(root, rel)
-            os.makedirs(os.path.dirname(p), exist_ok=True)
-            with open(p, "w") as f:
-                f.write(text)
-            return p
-        ours = [put("ssh/sshd_config.d/60-sharedbox-sessions.conf", tune.MANAGED + ": x\n"),
-                put("security/limits.d/60-sharedbox-nofile.conf", tune.MANAGED + ": x\n"),
-                put("apt/preferences.d/60-sharedbox-no-snapd", "Explanation: " + tune.MANAGED[2:] + "\n")]
-        theirs = [put("ssh/sshd_config.d/50-own.conf", "MaxSessions 5\n"),
-                  put("sharedbox/sharedbox.conf", tune.MANAGED + "\n"),      # the owner's settings stay
-                  put("systemd/network/80-sharedbox-wifi.network", "# managed by treehouse (installed as ...)\n")]
-        pam = put("pam.d/sshd", "session optional pam_motd.so motd=/run/motd.dynamic noupdate\n"
-                                "session optional pam_motd.so noupdate\n")
-        conffile = put("default/earlyoom", tune.MANAGED + ": x\n")   # the package's own file: its default comes back
-        gone = tune.revert(root, pam, installed=lambda n: n == "earlyoom")
-        self.assertEqual(sorted(p for p in gone if not p.endswith(")")), sorted(ours))
-        with open(conffile) as f:
-            self.assertIn('EARLYOOM_ARGS="-r 3600"', f.read())
-        for p in ours:
-            self.assertFalse(os.path.exists(p))
-        for p in theirs:
-            self.assertTrue(os.path.exists(p))
-        with open(pam) as f:
-            self.assertEqual(f.read(), "session optional pam_motd.so motd=/run/motd.dynamic\n"
-                                       "session optional pam_motd.so noupdate\n")
-        self.assertEqual(tune.revert(root, pam), [])   # idempotent
-
-
 class OffValues(unittest.TestCase):
     def test_false_means_off_everywhere(self):
         """TUNE_KVM=false left the setting on: every step tests "0"/"no"/"off"."""

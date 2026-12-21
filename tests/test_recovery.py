@@ -627,8 +627,6 @@ class Wiring(unittest.TestCase):
         self.assertIn("sharedbox-recovery \\\n", text)
         self.assertIn('"$LIB/sharedbox-recovery" setup', text)
         self.assertIn('"$SRC/share/recovery"', text)
-        with open(os.path.join(ROOT, "uninstall.sh")) as f:
-            self.assertIn("sharedbox-recovery teardown", f.read())
 
     def run_janitor_with_gate(self, gate_result):
         import sbcommon as sb

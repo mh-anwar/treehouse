@@ -237,7 +237,7 @@ def python_scripts(root):
 
 def preflight(root):
     """Check the unpacked version before anything changes: shell and Python parse, unit tests pass."""
-    for sh in ("install.sh", "uninstall.sh"):
+    for sh in ("install.sh",):
         r = subprocess.run(["bash", "-n", os.path.join(root, sh)], capture_output=True, text=True)
         if r.returncode != 0:
             raise NothingChanged(f"{sh} has a syntax error: {r.stderr.strip()[-200:]}")

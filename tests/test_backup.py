@@ -1258,15 +1258,6 @@ class ServeFolderAndUnits(unittest.TestCase):
                      "RestrictAddressFamilies=AF_UNIX"):
             self.assertIn(line, unit)
         self.assertIn("sharedbox-backup-check.timer", rd(os.path.join(ROOT, "install.sh")))
-        self.assertIn("sharedbox-backup-check.timer", rd(os.path.join(ROOT, "uninstall.sh")))
-
-    def test_uninstall_removes_the_binary_and_drop_ins_and_keeps_the_data(self):
-        un = rd(os.path.join(ROOT, "uninstall.sh"))
-        for p in ("sharedbox-backup-serve.service.d", "sharedbox-backup-prune.service.d", "/opt/sharedbox/rest-server",
-                  "/usr/local/bin/rest-server"):
-            self.assertIn(p, un)
-        self.assertNotIn("rm -rf /etc/sharedbox/backup-serve", un)
-
 
 class ServeTune(unittest.TestCase):
     def setUp(self):

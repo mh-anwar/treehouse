@@ -4,7 +4,7 @@
   sharedbox-wifi-guard check           root, every 15 s and 5 s after boot (sharedbox-wifi-guard.timer): with the
                                        Wi-Fi on standby, bring it back the moment the cable stops working
   sharedbox-wifi-guard resume [--why TEXT]
-                                       root: Wi-Fi back now (uninstall.sh; by hand)
+                                       root: Wi-Fi back now (by hand)
   sharedbox-wifi-guard status [--json] anyone: the Wi-Fi radios, whether they're on standby, and why
 
 Who does what. net-guard (sharedbox-netguard tick, every 60 s) decides when to put the Wi-Fi on standby: a wired port
