@@ -10,7 +10,8 @@ polled every second when that isn't available). A new check over CHECK_SLOTS is 
 any work and continued (SIGCONT) when a slot frees: the account with the fewest running checks first, then the
 oldest. Its stderr, when it's a pipe or a terminal, gets one line saying it waits and one when it starts. A waiting
 check that is sent HUP/INT/QUIT/TERM is continued at once so it can exit. The state is in /run/sharedbox/checkq.json
-(no names or commands of other accounts: uid and the tool's name only). CHECK_SLOTS=0 turns the queue off.
+(no names or commands of other accounts: uid and the tool's name only). A check that uses many cores takes several
+slots; Nix builds, VMs and job containers are measured, never paused, and take slots too (sbcheckq.py). CHECK_SLOTS=0 turns the queue off.
 """
 
 import os
@@ -105,6 +106,16 @@ def tell(pid, text):
         pass
 
 
+def nix_builders():
+    """The uids Nix builds run as: their processes belong to the daemon's jobs, never to the queue."""
+    import grp
+    import pwd
+    try:
+        return {pwd.getpwnam(n).pw_uid for n in grp.getgrnam("nixbld").gr_mem}
+    except KeyError:
+        return set()
+
+
 class Daemon:
     def __init__(self, observe=False, only_test=False):
         cfg = sb.load_config()
@@ -112,6 +123,17 @@ class Daemon:
         self.observe, self.only_test = observe, only_test
         self.wrote = 0.0
         self.peers_line = ""
+        self.ncpu = os.cpu_count() or 1
+        self.meter, self.measured, self.vms = q.Meter(), 0.0, set()
+        self.builders = nix_builders()
+
+    def measure(self, now):
+        """Every 5 s: the cores Nix builds, VMs and job containers really use, as slots."""
+        self.measured = now
+        used = {cg: q.cores_used(cg) for cg in q.job_cgroups()}
+        self.vms = {p for p in self.vms if os.path.exists(f"/proc/{p}")}
+        used.update({p: q.pid_cpu(p, tick=os.sysconf("SC_CLK_TCK")) for p in self.vms})
+        self.queue.others = round(self.meter.cores(now, used) * self.queue.slots / self.ncpu)
 
     def watch_peers(self):
         """Every 30 s: which other machine (BOXES) has a free check slot, for the waiting message."""
@@ -161,10 +183,13 @@ class Daemon:
         if self.queue.tracked(pid) or not self.queue.slots:
             return
         st = q.read_status(pid)
-        if not st or st["uid"] < MIN_UID:
+        if not st or st["uid"] < MIN_UID or st["uid"] in self.builders:
             return
         argv = q.read_argv(pid)
         if not argv:
+            return
+        if os.path.basename(argv[0]).startswith("qemu-system-") and not q.in_container(pid):
+            self.vms.add(pid)   # a VM: measured, never paused
             return
         env = q.read_env(pid)
         if self.only_test and env.get("TREEHOUSE_CHECKQ_TEST") != "1":
@@ -172,7 +197,8 @@ class Daemon:
         what = q.classify(argv, env)
         if not what or q.in_container(pid) or self.owner_of_check(pid):
             return
-        verdict = self.queue.add(pid, st["uid"], what, now)
+        w = q.weight(argv, what, self.ncpu, self.queue.slots)
+        verdict = self.queue.add(pid, st["uid"], what, now, w)
         if verdict == "wait":
             if self.observe:
                 log(f"would queue {pid} uid {st['uid']} {what} (#{self.queue.position(pid)})")
@@ -185,7 +211,8 @@ class Daemon:
                 self.write_state(now)
                 return
             n = len(self.queue.counted(now))
-            tell(pid, f"{n} checks already run on {HOST}; this {what} waits its turn (#{self.queue.position(pid)} in "
+            busy = " and Nix builds, VMs or containers" if self.queue.others else ""
+            tell(pid, f"{n} check{'' if n == 1 else 's'}{busy} already run on {HOST}; this {what} waits its turn (#{self.queue.position(pid)} in "
                       "line) and starts by itself. Don't stop it; do other work meanwhile."
                       + self.peers_line)
             log(f"queued {pid} uid {st['uid']} {what} (#{self.queue.position(pid)})")
@@ -226,6 +253,8 @@ class Daemon:
                 except ProcessLookupError:
                     pass
                 log(f"let {pid} go: it was told to stop while waiting")
+        if now - self.measured >= 5:
+            self.measure(now)
         self.resume(self.queue.admit(now), now)
         if now - self.wrote >= 5:
             self.write_state(now)
