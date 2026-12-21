@@ -489,8 +489,13 @@ class Serve(Base):
         # on oakbox: checks it opens, then stores it root-only and points BACKUP_DIR there
         self.run.calls.clear()
         self.run.envs.clear()
+        asked = []
+        bk.reachable = lambda host, port, timeout=5: asked.append((host, port)) or self.up
         res = bk.use_remote(key + "\n", "birchbox", self.run)
         self.assertTrue(res["ok"])
+        # the keeper's port, not a piece of its address (BOX_IP_RE's own groups once shifted the numbering)
+        self.assertEqual(asked, [("100.64.0.2", "8484")])
+        self.assertEqual(bk.where(blob["url"]), "birchbox")
         self.assertEqual(self.run.calls[0][1:3], ["cat", "config"])
         self.assertIn("oakbox:" + rec["password"] + "@100.64.0.2", self.run.envs[0]["RESTIC_REPOSITORY"])
         self.assertIn(f"BACKUP_DIR={blob['url']}", rd(sb.CONF_PATH))
