@@ -374,7 +374,7 @@ The converted layout (root in a folder, shared folders bind-mounted, old ids) is
 - A kernel that hangs silently in its first seconds, before the initrd arms the watchdog, and isn't caught by
   the lockup detectors, can't be reset by software. That window exists on every boot of every distro.
   Firmware that keeps the watchdog counting across a restart would close it. Measured with the method in
-  section 7: QEMU's ICH9 keeps it running; a Dell OptiPlex 9020 (Lynx Point) stops it during POST.
+  section 7: QEMU's ICH9 keeps it running; the one office desktop measured (Intel 8-series chipset) stops it during POST.
 - The rescue system and early-boot SSH have no Wi-Fi (the firmware for Wi-Fi chips is too big for the EFI
   partition): on a Wi-Fi-only machine they can't be reached, and the rescue system's 30-minute timer is what
   brings it back. Boot counting, the health gate, the watchdog and every deadline work the same.
