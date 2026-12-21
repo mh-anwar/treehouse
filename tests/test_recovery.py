@@ -231,10 +231,14 @@ class Grub(unittest.TestCase):
             self.assertEqual(r.returncode, 0)
             self.assertIn("'treehouse-safe'", r.stdout)
             self.assertNotIn("treehouse-initrd", r.stdout)
-            self.assertNotIn("set default", r.stdout)
+            self.assertNotIn('= "0" ]', r.stdout)   # saved: only an empty saved entry (first entry) is replaced
+            self.assertRegex(r.stdout, r'if \[ -z "\$\{default\}" \]; then set default="treehouse-normal-[^"]+"; fi')
             for chosen in ("1>2", "gnulinux-advanced-x>gnulinux-6.8-y"):
                 r2 = subprocess.run(["sh", script], env=dict(env, GRUB_DEFAULT=chosen), capture_output=True, text=True)
                 self.assertNotIn("set default", r2.stdout)
+            r3 = subprocess.run(["sh", script], env=dict(env, GRUB_DEFAULT="0", GRUB_TOP_LEVEL="/boot/vmlinuz-x"),
+                                capture_output=True, text=True)
+            self.assertNotIn("set default", r3.stdout)   # GRUB_TOP_LEVEL chose the kernel
             r0 = subprocess.run(["sh", script], env=dict(env, GRUB_DEFAULT="0"), capture_output=True, text=True)
             self.assertRegex(r0.stdout, r'if \[ "\$\{default\}" = "0" \]; then set default="treehouse-normal-[^"]+"; fi')
             nk = re.search(r'set default="(treehouse-normal-[^"]+)"', r0.stdout).group(1)
