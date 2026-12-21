@@ -400,9 +400,11 @@ def nixos_update(cfg, auto, by):
     status(state="running", started=int(time.time()), by=by, error="", target=tag)
 
     def fail(why, state="failed"):
-        if old is not None:
-            with open(lockfile, "w") as f:
+        if old is not None:   # the flake's pinned versions as they were (written atomically)
+            tmp = lockfile + ".restore"
+            with open(tmp, "w") as f:
                 f.write(old)
+            os.replace(tmp, lockfile)
         status(state=state, finished=int(time.time()), error=why[:400], failed_commit=tag)
         sb.log_event("treehouse_update_failed", by, commit=tag, error=why[:200])
         sys.exit(1)
