@@ -453,6 +453,24 @@ class TuneShell(unittest.TestCase):
             g.write("fi\n")
         self.assertFalse(box.shell_syntax_ok(f.name))   # tune_shell puts the files back when this fails
 
+    def test_nvm_block_regex_is_linear(self):
+        import time
+        text = 'if [ -s "$NVM_DIR/nvm.sh" ]; then\n' + "# load nvm.sh (see nvm.sh)\n" * 40   # no `fi`
+        t = time.monotonic()
+        self.assertEqual(box.NVM_IF_BLOCK_RE.sub("", text), text)
+        self.assertLess(time.monotonic() - t, 1)   # 2^lines before: 22 such lines took 8 s
+
+    def test_a_file_that_never_parsed_doesnt_block_the_rewrite(self):
+        from unittest import mock
+        home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, home, True)
+        with open(os.path.join(home, ".bashrc"), "w") as f:   # zsh syntax: `bash -n` fails before and after
+            f.write('setopt prompt_subst\nfor x (a b) echo $x\n. "$HOME/.nvm/nvm.sh"\n')
+        with mock.patch.object(box, "shell_probe", lambda h: (10.0, "v24")), \
+                mock.patch.object(box, "eager_nvm_files", lambda h: [".bashrc"]):
+            ok, msg = box.tune_shell(home)
+        self.assertTrue(ok, msg)
+
     def test_t3_is_never_listed_as_the_users_server(self):
         from unittest import mock
         out = "sb-t3.service loaded active running T3\nsb-t3-proxy.service loaded active running p\n" \

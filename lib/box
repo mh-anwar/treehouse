@@ -1716,8 +1716,11 @@ def fast_nvm_rewrite(text, block=True):
     return "\n".join(out), True
 
 
+# each body line matches exactly one way (blank/comment, or a non-comment line naming nvm.sh, checked by a
+# lookahead), so a long block with no `fi` fails in linear time instead of trying 2^lines splits
 NVM_IF_BLOCK_RE = re.compile(r"(^|\n)[ \t]*if\b[^\n]*(?:nvm|NVM_DIR)[^\n]*\bthen[ \t]*\n"
-                             r"(?:[ \t]*(?:#[^\n]*)?\n|[^\n]*(?:nvm\.sh|NVM_DIR/bash_completion)[^\n]*\n)*"
+                             r"(?:[ \t]*(?:#[^\n]*)?\n"
+                             r"|[ \t]*(?=[^#\s])(?=[^\n]*(?:nvm\.sh|NVM_DIR/bash_completion))[^\n]*\n)*"
                              r"[ \t]*fi\b[^\n]*(?=\n|$)")
 
 
@@ -1740,12 +1743,13 @@ def tune_shell(home=None):
                          "(conda/pyenv/rbenv init, big completions) and load it lazily."))
     backup = os.path.join(home, ".sharedbox", "backup", time.strftime("shell-%Y%m%d-%H%M%S"))
     os.makedirs(backup, exist_ok=True)
-    originals = {}
+    originals, parsed = {}, {}
     for name in files:
         path = os.path.join(home, name)
         with open(path) as f:
             originals[name] = f.read()
         shutil.copy2(path, os.path.join(backup, name))
+        parsed[name] = shell_syntax_ok(path)   # one that already fails `bash -n` (e.g. zsh syntax) is judged by that
     first = True
     for name in SHELL_FILES:  # one block in total, in the first file that had nvm; the others only lose the lines
         if name in originals:
@@ -1753,7 +1757,7 @@ def tune_shell(home=None):
             first = False
             with open(os.path.join(home, name), "w") as f:
                 f.write(new)
-    broken = [n for n in originals if not shell_syntax_ok(os.path.join(home, n))]
+    broken = [n for n in originals if parsed[n] and not shell_syntax_ok(os.path.join(home, n))]
     if broken:
         for name, text in originals.items():
             with open(os.path.join(home, name), "w") as f:

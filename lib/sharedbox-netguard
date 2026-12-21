@@ -630,6 +630,10 @@ def systemctl(*args):
     return run(["systemctl", *args], 90)[0] == 0
 
 
+def unit_active(unit):
+    return run(["systemctl", "is-active", "--quiet", unit], 10)[0] == 0
+
+
 def networkd_active():
     return run(["systemctl", "is-active", "--quiet", "systemd-networkd.service"], 10)[0] == 0
 
@@ -1200,6 +1204,10 @@ def cmd_wifi_setup(a):
         return fail(f"couldn't parse netplan's files: {e}")
 
     before = {i: link_works(i) for i in wifi_ifaces()}
+    # the Wi-Fi units running now: a rollback starts exactly these again (both at once fight over the radio's
+    # control socket, and sharedbox-wifi@ would then restart every few seconds forever)
+    units_before = {i: [u for u in (f"netplan-wpa-{i}.service", f"sharedbox-wifi@{i}.service") if unit_active(u)]
+                    for i in before}
     os.makedirs(WIFI_DIR, mode=0o755, exist_ok=True)
     os.chmod(WIFI_DIR, 0o755)
     # a re-run: the config that works now is kept (WPA_CONF.before) and put back if this run is rolled back
@@ -1247,9 +1255,10 @@ def cmd_wifi_setup(a):
         netplan_generate()
         run(["networkctl", "reload"])
         for i in wifi_ifaces():
-            systemctl("start", f"netplan-wpa-{i}.service")
-            if prev_conf is not None:
-                systemctl("start", f"sharedbox-wifi@{i}.service")
+            # an interface that appeared during the run: the config that is back now owns it
+            for u in units_before.get(i, [f"sharedbox-wifi@{i}.service" if prev_conf is not None
+                                          else f"netplan-wpa-{i}.service"]):
+                systemctl("start", u)
             run(["networkctl", "reconfigure", i])
         return fail(why + ("; the Wi-Fi config from before is back" if prev_conf is not None
                            else "; netplan's Wi-Fi config is back"))

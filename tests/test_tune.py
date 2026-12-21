@@ -581,6 +581,8 @@ class OffValues(unittest.TestCase):
         for raw, want in (("false", "0"), ("False", "0"), ("true", "1"), ("auto", "auto"), ("off", "off")):
             with mock.patch.object(sbcommon, "load_config", lambda *a, **k: {"TUNE_SWAP": raw}):
                 self.assertEqual(tune.tune_setting("TUNE_SWAP"), want, raw)
+        with mock.patch.object(sbcommon, "load_config", lambda *a, **k: {"TUNE_CONSOLE_BLANK": "true"}):
+            self.assertEqual(tune.console_blank_minutes(), tune.CONSOLE_BLANK_MIN)   # not 1 minute
 
 
 if __name__ == "__main__":

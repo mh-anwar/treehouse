@@ -736,11 +736,15 @@ def tune_setting(key, default="auto"):
         v = str(sb.load_config().get(key, default)).strip().lower()
     except Exception:
         return default
-    # every step tests for "0"/"no"/"off" (or "1"/"yes"/"on"): "false"/"true" mean the same, as in sbcommon.cfg_bool
+    # every step tests for "0"/"no"/"off" (or "1"/"yes"/"on"): "false"/"true" mean the same, as in sbcommon.cfg_bool;
+    # a setting that is a number takes "true" as its default, never as 1
+    if v == "true" and key in TUNE_NUMBER_KEYS:
+        return default
     return TUNE_SYNONYMS.get(v, v)
 
 
 TUNE_SYNONYMS = {"false": "0", "true": "1"}
+TUNE_NUMBER_KEYS = ("TUNE_CONSOLE_BLANK",)   # minutes: TUNE_CONSOLE_BLANK=1 is one minute, =true the 5-minute default
 
 
 def tune_swap_setting():

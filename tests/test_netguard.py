@@ -540,6 +540,7 @@ class WifiSetupRerun(unittest.TestCase):
                    mock.patch.object(ng, "WIFI_DIR", wifi), mock.patch.object(ng, "WPA_CONF", conf),
                    mock.patch.object(ng, "BACKUP_DIR", os.path.join(d, "backup")),
                    mock.patch.object(ng, "networkd_active", lambda: True),
+                   mock.patch.object(ng, "unit_active", lambda u: u == "sharedbox-wifi@wlan0.service"),
                    mock.patch.object(ng, "netplan_wifi_units", lambda: ["wlan0"]),
                    mock.patch.object(ng, "wifi_ifaces", lambda: ["wlan0"]),
                    mock.patch.object(ng, "link_works", mock.Mock(side_effect=[True] + [False] * 50)),
@@ -555,7 +556,9 @@ class WifiSetupRerun(unittest.TestCase):
         self.assertEqual(ng.cmd_wifi_setup(type("A", (), {"retry": True})()), 1)   # rolled back
         with open(conf) as f:
             self.assertEqual(f.read(), working)
-        self.assertIn(("start", "sharedbox-wifi@wlan0.service"), started[-2:] + started)
+        # exactly what ran before: netplan's own supplicant would fight sharedbox-wifi@ for the control socket
+        self.assertEqual(started[-1], ("start", "sharedbox-wifi@wlan0.service"))
+        self.assertNotIn(("start", "netplan-wpa-wlan0.service"), started)
 
 if __name__ == "__main__":
     unittest.main()
