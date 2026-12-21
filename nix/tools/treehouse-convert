@@ -179,7 +179,8 @@ def configs(facts, url):
          f"    ownerUid = {facts['owner_uid']};",
          "    ownerPasswordlessSudo = true;",
          "    network.enable = true;  # the old system's network setup doesn't come along: treehouse's runs it",
-         f"    memory.swapSizeGB = {facts['swap_gb']};"]
+         f"    memory.swapSizeGB = {facts['swap_gb']};",
+         f"    recovery.generations = {facts['generations']};  # EFI partition: {facts['esp_mb']} MB"]
     if facts["keys"]:
         L.append("    ownerKeys = [")
         L += [f"      {nix_str(k)}" for k in facts["keys"]]
@@ -261,8 +262,8 @@ def prepare(a):
     if root_fstype not in ("ext4", "xfs", "btrfs"):
         die(f"root filesystem {root_fstype} isn't supported for an in-place conversion")
     st = os.statvfs("/")
-    if st.f_bavail * st.f_frsize < 40 * 1024 ** 3:
-        die("less than 40 GB free on the root filesystem")
+    if st.f_bavail * st.f_frsize < 20 * 1024 ** 3:   # the NixOS store (~10-15 GB with the dev tools) plus room
+        die("less than 20 GB free on the root filesystem")
     esp = esp_info()
     ent = efi_entries()
     pw = owner_account()
@@ -300,6 +301,7 @@ def prepare(a):
         "data": data, "root_uuid": blkid(root_dev, "UUID"), "root_fstype": root_fstype, "esp": esp,
         "prev_loader": previous_loader(ent), "binds": binds, "ids": ids,
         "wifi": os.path.exists("/etc/sharedbox/wifi/wpa_supplicant.conf"),
+        "esp_mb": esp_size_mb(esp["mount"]), "generations": generations_for(esp_size_mb(esp["mount"])),
     }
     say("this machine")
     print(json.dumps({k: v for k, v in facts.items() if k != "keys"}, indent=1))
@@ -447,6 +449,16 @@ def set_oneshot(entry):
         if got != entry:
             die(f"couldn't set systemd-boot's one-time entry (read back {got!r})")
         print(f"    systemd-boot's next entry (once): {entry}")
+
+
+def esp_size_mb(m):
+    st = os.statvfs(m)
+    return st.f_blocks * st.f_frsize // (1024 * 1024)
+
+
+def generations_for(size_mb):
+    """Versions the boot menu keeps: ~60 MB each (kernel + initrd) next to ~350 MB for the rescue system."""
+    return 10 if size_mb >= 900 else max(2, (size_mb - 400) // 60)
 
 
 def esp_hashes(espm):

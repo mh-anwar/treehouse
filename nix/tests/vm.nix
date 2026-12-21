@@ -50,7 +50,7 @@ let
       firewall.lanSshFrom = [ "192.168.1.0/24" ];
       settings = { WEB_BIND = "127.0.0.1"; MAIL_TO = "ada@example.net"; AUTO_UPDATE = "0"; };
       recovery = {
-        generations = 4;          # the VM's EFI partition is 256 MB
+        generations = 2;          # the VM's EFI partition is 256 MB (plus last-good and the rescue entry)
         gateway = "192.168.1.3";  # the "lan" node stands in for the home router
         healthTimeout = "90s";
         emergencyTimeout = "60s";
@@ -277,9 +277,9 @@ let
 
         if want("basics"):
           with subtest("8a. treehouse itself"):
-              machine.wait_until_succeeds("systemctl show -p Result treehouse-setup.service | grep -q success", timeout=600)
+              machine.wait_until_succeeds("test \"$(systemctl show -p ActiveState --value treehouse-setup.service)\" = active", timeout=600)
               print(machine.succeed("journalctl -u treehouse-setup -o cat | tail -40"))
-              machine.succeed("test \"$(systemctl show -p ActiveState --value treehouse-setup.service)\" = active")
+              machine.succeed("systemctl show -p Result treehouse-setup.service | grep -q success")
               machine.succeed("readlink /usr/lib/sharedbox | grep -q '^/nix/store/'")
               machine.succeed("test -x /usr/local/bin/box && test -x /usr/local/sbin/sharedbox-admin")
               machine.wait_for_unit("sharedbox-web.service")
@@ -330,7 +330,7 @@ let
               machine.succeed("test -e /var/lib/systemd/linger/bob")
               machine.wait_until_succeeds("systemctl is-active user@$(id -u bob).service")
               machine.wait_for_unit("sharedbox-web.service")
-              machine.wait_until_succeeds("systemctl show -p Result treehouse-setup.service | grep -q success", timeout=600)
+              machine.wait_until_succeeds("test \"$(systemctl show -p ActiveState --value treehouse-setup.service)\" = active", timeout=600)
               lan.succeed(f"{SSH} bob@192.168.1.2 true")
 
         if want("basics"):
