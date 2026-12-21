@@ -18,8 +18,8 @@ import sbpower
 import sbrunning
 import sbwebcore as core
 import sbwebstats
-from sbwebcore import BOX_LIST, CFG, PUBLIC, box_ip, here_name, peers_lock
-from sbwebhtml import NO_SLOT, ago_text, display_names, plural, safe_url, size
+from sbwebcore import BOX_LIST, CFG, PUBLIC, USER_RE, box_ip, here_name, peers_lock, plain_ip
+from sbwebhtml import NO_SLOT, ago_text, display_names, meter_color, plural, safe_url, size
 from sbwebstats import last_active, private_users, real_disk, sample_step
 
 LEVEL = {"calm": ("ok", "Normal"), "moderate": ("warn", "Busy"), "busy": ("bad", "Overloaded")}  # one word per state
@@ -90,7 +90,7 @@ def active_people(rows, window=600):
     out = []
     for n in sorted(names - hidden):
         seen = last_active(rows, n, step)
-        if seen and now - seen < window and re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", n):
+        if seen and now - seen < window and USER_RE.fullmatch(n):
             out.append(n)
     return out[:30]
 
@@ -108,7 +108,7 @@ def clean_summary(d):
     for k in ("mem_used_b", "mem_total_b", "disk_free_b", "disk_total_b"):
         out[k] = num(d.get(k), 0, 1 << 60)
     ppl = d.get("people")
-    out["people"] = [p for p in ppl if isinstance(p, str) and re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", p)][:30] \
+    out["people"] = [p for p in ppl if isinstance(p, str) and USER_RE.fullmatch(p)][:30] \
         if isinstance(ppl, list) else None
     ncpu = num(d.get("ncpu"), 1, 4096)
     out["ncpu"] = int(ncpu) if ncpu else None
@@ -129,7 +129,7 @@ def clean_summary(d):
     out["t3_accounts"] = {n: {"v": r.get("v") if sb.T3_VERSION_RE.fullmatch(str(r.get("v") or "")) else "",
                               "s": r.get("s") if r.get("s") in ("running", "asleep", "off", "legacy") else ""}
                           for n, r in list(acc.items())[:60]
-                          if isinstance(n, str) and re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", n) and isinstance(r, dict)} \
+                          if isinstance(n, str) and USER_RE.fullmatch(n) and isinstance(r, dict)} \
         if isinstance(acc, dict) else {}
     return out
 
@@ -197,7 +197,7 @@ def handover_body(ip, hid):
     """The hand-over package root wrote while it hands the main role to another machine (lib/sbfed.py), if `ip` is
     that machine's address in BOXES and `hid` is the hand-over's id (only root on both machines knows it: any
     account on that machine shares its address); else None. Signed by root, so this process only passes it on."""
-    ip = ip[7:] if ip.startswith("::ffff:") else ip
+    ip = plain_ip(ip)
     if not isinstance(hid, str) or not re.fullmatch(r"[0-9a-f]{32}", hid):
         return None
     try:
@@ -213,7 +213,7 @@ def handover_body(ip, hid):
 
 
 def peer_allowed(ip):
-    ip = ip[7:] if ip.startswith("::ffff:") else ip
+    ip = plain_ip(ip)
     with peers_lock:
         return ip in ("127.0.0.1", "::1") or ip == core.SELF_IP or ip in PEER_IPS
 
@@ -404,7 +404,7 @@ def machines_section(owner=False, allowed=None, names=None, links=None, btn=None
             if pct is None:
                 return f'<div class="m"><h4>{e(label)}</h4><div class="mv mut">–</div></div>'
             pct = max(0.0, min(100.0, float(pct)))
-            color = "var(--bad)" if pct > 90 else "var(--warn)" if pct > 70 else "var(--acc)"
+            color = meter_color(pct)
             return (f'<div class="m"><h4>{e(label)}</h4><div class="mv">{text}</div>'
                     f'<div class="bar"><i style="width:{pct:.0f}%;background:{color}"></i></div>'
                     + (f'<div class="sub">{sub}</div>' if sub else "") + "</div>")
@@ -438,10 +438,11 @@ def machines_section(owner=False, allowed=None, names=None, links=None, btn=None
             who = "<span class='mut'>Nobody right now</span>"
         extra = ""
         if owner:
-            links = " · ".join(f'<a href="{e(d[k])}">{label}</a>' for k, label in
+            goto = " · ".join(f'<a href="{e(d[k])}">{label}</a>' for k, label in
                                (("dashboard", "Open its dashboard"), ("t3", "Open its T3")) if d.get(k) and not here)
             ver = f"treehouse version <code>{e(d['version'])}</code>" if d.get("version") else ""
-            extra = "<div class='mf sub'>" + " · ".join(x for x in (ver, f"address {e(ip)}" if ip else "", links) if x) + "</div>"
+            about = (ver, f"address {e(ip)}" if ip else "", goto)
+            extra = "<div class='mf sub'>" + " · ".join(x for x in about if x) + "</div>"
             extra += t3_versions_line(d, names)
         body = (f'<div class="ms">{cpu}{mem}{disk}{load}</div>'
                 f'<div class="mw"><span class="sub">Using it now:</span> {who}</div>') if st["state"] == "online" else ""

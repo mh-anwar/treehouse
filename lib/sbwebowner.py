@@ -9,7 +9,7 @@ import sbcommon as sb
 import sbrunning
 import sbwebstats
 from sbwebcore import CF, CFG
-from sbwebhtml import NO_SLOT, ago_text, ask, size
+from sbwebhtml import NO_SLOT, ago_text, ask, card_head, size
 from sbwebstats import RANGES, last_active, sample_step
 
 CLEANUP_SUMMARY = os.path.join(sb.STATE_DIR, "janitor", "summary.json")  # counts only, 0644 (sharedbox-janitor sweep)
@@ -52,7 +52,7 @@ def cleanup_settings_section(btn, slot=None):
                 "editors, databases, anything busy, servers on people's Servers tab and running agents are "
                 "never stopped by it.", extra="<input type='hidden' name='op' value='act'>", go="Turn on stopping",
                 danger=False))
-    return ("<div class='blk' id='cleanup-settings' data-card='cleanup-settings'><h2>Cleanup</h2><section class='sec'>"
+    return (card_head("cleanup-settings", "Cleanup")
             + (slot or NO_SLOT)("cleanup-settings") + f"<p style='margin-top:0'>{state}</p>"
             "<p class='sub'>Every 2 minutes this machine looks for programs that finished agent sessions left "
             "running (dev servers, browsers, connections, watchers), test containers whose command is gone, stuck "
@@ -98,7 +98,7 @@ def update_section(btn, slot=None):
              "agents or T3 stop.")
     if not (CFG.get("UPDATE_SOURCE") or "").strip():
         return ""
-    return ("<div class='blk' id='update' data-card='update'><h2>Update treehouse</h2><section class='sec'>"
+    return (card_head("update", "Update treehouse")
             + (slot or NO_SLOT)("update") + "<ul class='rows'><li><span class='d'>" + line + "</span><span class='a'>"
             + btn("self-update", "Install the latest treehouse", primary=False, small=True) + "</span></li></ul></section></div>")
 
@@ -189,7 +189,7 @@ def box_section(n_events=30, btn=None, slot=None, where=None):
     out.append('<p class="sub">Pause locks someone out and stops their programs but keeps everything; Resume lets '
                f'them back. To change someone\'s email, ask your agent ("change {e(first)}\'s email to ...").</p></div>')
     if btn:
-        out.append("<div class='blk' id='invite' data-card='invite'><h2>Invite someone</h2><section class='sec'>"
+        out.append(card_head("invite", "Invite someone")
                    + (slot or NO_SLOT)("invite")
                    + btn("invite", "Create their account", attrs=" class='inv'",
                          extra="<input type='email' name='email' placeholder='their email' required>"
@@ -256,7 +256,7 @@ def hackathon_section(btn, slot=None, pause=None):
                      "people you trust with that.</p>")
     off = btn("hackathon", "Turn off hackathon mode now", primary=False, small=True,
               extra="<input type='hidden' name='op' value='off'>") if until else ""
-    return ("<div class='blk' id='hackathon' data-card='hackathon'><h2>Hackathon mode</h2><section class='sec'>"
+    return (card_head("hackathon", "Hackathon mode")
             + (slot or NO_SLOT)("hackathon") + f"<p style='margin-top:0'>{state}</p>"
             "<p class='sub' style='margin-bottom:4px'>For a build day. While it's on:</p>" + changes
             + "<p class='sub'>It ends by itself at the time you set.</p>"

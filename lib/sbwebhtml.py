@@ -114,6 +114,16 @@ class Slot:
 NO_SLOT = Slot()
 
 
+def card_head(cid, title, cls="sec"):
+    """The opening of a dashboard card; the caller closes it with </section></div>. `cid` is what links (#cid) and
+    result slots call the card."""
+    return f"<div class='blk' id='{cid}' data-card='{cid}'><h2>{title}</h2><section class='{cls}'>"
+
+
+def meter_color(pct):
+    return "var(--bad)" if pct > 90 else "var(--warn)" if pct > 70 else "var(--acc)"
+
+
 def link_btn(href, label):
     return f"<a class='btn secondary sm' href='{href}'>{html.escape(label)}</a>"
 

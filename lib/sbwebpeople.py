@@ -3,11 +3,11 @@ messages, who's here, phone alerts, and friends' agents in your T3."""
 
 import html
 import json
-import re
 import time
 
 import sbcommon as sb
-from sbwebhtml import NO_SLOT, ago_text, ask, display_names, hidden, portal_btn, safe_url
+from sbwebcore import USER_RE
+from sbwebhtml import NO_SLOT, ago_text, ask, card_head, display_names, hidden, portal_btn, safe_url
 
 LEVEL_PILL = {"critical": ("bad", "Urgent"), "high": ("warn", "High"), "low": ("", "Low")}
 
@@ -228,7 +228,7 @@ def team_section(team, names, tok, base, slot=None):
     nm = (lambda u: names.get(u) or u)
     access = team.get("access") or {}
     grants = [g for g in team.get("grants") or [] if isinstance(g, dict) and g.get("to")]
-    out = ["<div class='blk' id='team' data-card='team'><h2>Friends' agents in your T3</h2><section class='sec'>",
+    out = [card_head("team", "Friends' agents in your T3"),
            (slot or NO_SLOT)("team")]
     out.append("<p class='sub' style='margin-top:0'>Let a friend's AI agents work in your T3: open "
                "your projects, read code, run things. Handy at a hackathon when their agent needs to fix something "
@@ -260,5 +260,5 @@ def team_section(team, names, tok, base, slot=None):
 def compose_pre(q):
     """?to=NAME&title=TEXT on /me: the Messages tab opens a new message to NAME about TEXT (owner_link)."""
     to = (q.get("to") or [""])[0]
-    return {"to": to if re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", to) else "",
+    return {"to": to if USER_RE.fullmatch(to) else "",
             "title": sb.printable((q.get("title") or [""])[0])[:60]}

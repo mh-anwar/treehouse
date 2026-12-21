@@ -10,7 +10,7 @@ import sbcommon as sb
 import sbconnect
 import sbwebcore as core
 from sbwebcore import ARCHIVE_RE, CFG, PROJECT_RE, PUBLIC, here_name
-from sbwebhtml import NO_SLOT, ago_text, ask, hidden, owner_link, plural, portal_btn, safe_url
+from sbwebhtml import NO_SLOT, ago_text, ask, card_head, hidden, owner_link, plural, portal_btn, safe_url
 
 
 def archive_date(p):
@@ -242,7 +242,7 @@ def skills_section(st, tok, base, btn, slot=None):
             "autocomplete='off' spellcheck='false'>"
             f"<button class='sm{' secondary' if repo else ''}'>{'Update' if repo else 'Use these skills'}</button>"
             "</div></form>")
-    return ("<div class='blk' id='skills' data-card='skills'><h2>Your skills</h2><section class='sec'>"
+    return (card_head("skills", "Your skills")
             + (slot or NO_SLOT)("skills") + "".join(lines) + form
             + "<p class='sub' style='margin:8px 0 0'>Each folder with a SKILL.md in that repo becomes a skill for "
             "Claude Code, Codex and opencode, in every project on every one of your machines. Changes you push to it "
@@ -257,7 +257,7 @@ def projects_section(st, tok, base, slot=None):
     if not isinstance(pj, dict):
         return ""
     slot = slot or NO_SLOT
-    head = "<div class='blk' id='projects' data-card='projects'><h2>Projects on all your machines</h2><section class='sec'>"
+    head = card_head("projects", "Projects on all your machines")
     if not pj.get("ok"):
         return head + slot("projects") + "<p class='mut' style='margin:0'>Couldn't list your projects just now.</p></section></div>"
     boxes = {str(b): v for b, v in (pj.get("boxes") or {}).items() if isinstance(v, dict)}
@@ -346,7 +346,7 @@ def archive_notice(name, tok, base, slot=None):
     slot = slot or NO_SLOT
     if not out and slot.card != "archive":
         return ""
-    return ("<div class='blk' id='archive' data-card='archive'><h2>Archive</h2><section class='sec warnsec'>"
+    return (card_head("archive", "Archive", "sec warnsec")
             + slot("archive") + ("".join(out) or "<p class='mut'>Nothing archived right now.</p>") + "</section></div>")
 
 
