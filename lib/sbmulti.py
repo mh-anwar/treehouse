@@ -54,6 +54,15 @@ AUTO_PREP = [("pnpm-lock.yaml", "pnpm install --frozen-lockfile --prefer-offline
              ("uv.lock", "uv sync --frozen"), ("poetry.lock", "poetry install --no-interaction")]
 REMOTE_BEAT = 1.5   # another machine must have this many times our free capacity...
 REMOTE_MIN = 1.0    # ...and at least this many free (speed-weighted) cores more, to be worth a sync
+SESSION_CORES = 0.5  # what one agent session is expected to use: most of its life it waits for the model, then runs a
+#                      build or a test suite. Load alone calls a machine full of sessions that are thinking "idle".
+PENDING_CORES = 1.0  # work just placed there that its load doesn't show yet (a session about to install and test)
+CORE_MEM_GB = 1.5    # memory one busy core needs (compilers, test workers, browsers): free memory caps the cores
+PERSON_CORES = 2     # held back on a machine someone is using right now, or PERSON_SHARE of its cores if that's more:
+PERSON_SHARE = 0.15  # the person waiting at the screen comes before an agent that could run elsewhere
+TTY_ACTIVE_S = 600   # a terminal nobody typed in for this long doesn't count as a person
+
+
 class _DirectOpener:
     """urllib straight to the tailnet, never a proxy. Built at the first request, not at import: building it loads
     the TLS CA bundle (~12 ms of CPU), which every per-minute timer that only imports this module paid on each run."""
@@ -85,15 +94,69 @@ def speeds(cfg):
     return out
 
 
-def local_summary(sb, name):
+def local_summary(sb, name, cfg=None):
     """This machine's numbers, in the same shape as a peer's /api/box answer."""
     import sbcheckq
+    cfg = cfg or {}
     b = sb.box_load()
     mem = round(100 * (1 - b["mem_avail"] / b["mem_total"]), 1) if b["mem_total"] else None
     free = round(100 * b["disk_free"] / b["disk_total"], 1) if b.get("disk_total") else None
     return {"v": 1, "name": name, "ncpu": b["ncpu"], "load1": round(b["loadavg"][0], 2), "level": b["level"],
             "mem": mem, "disk_free": free, "checks": sbcheckq.checks_summary(sbcheckq.read_state()),
-            "psi_mem": round(b["psi_mem"], 1), "load5": round(b["loadavg"][1], 2), "mem_avail_b": b["mem_avail"], "mem_total_b": b["mem_total"]}
+            "psi_mem": round(b["psi_mem"], 1), "load5": round(b["loadavg"][1], 2), "mem_avail_b": b["mem_avail"],
+            "mem_total_b": b["mem_total"], **session_numbers(sb, cfg)}
+
+
+def session_numbers(sb, cfg):
+    """What load doesn't say: how many agent sessions this machine has (every account) and whether a person is using
+    it now. Part of both local_summary and /api/box, so every machine is judged by the same numbers."""
+    try:
+        agents = len(sb.agent_processes())
+    except OSError:
+        agents = None
+    return {"agents": agents, "person": person_here(sb, cfg)}
+
+
+def person_here(sb, cfg, procnet="/proc/net", proc="/proc", now=None):
+    """Someone has T3 open on this machine or typed in an SSH terminal in the last TTY_ACTIVE_S seconds. T3s linked
+    to each other hold connections too, so the other machines' addresses don't count, and this machine's own only do
+    when it has a public site (visitors reach T3 through its gate, from this machine's own address)."""
+    peers, mine = set(sb.boxes(cfg).values()), sb.tailscale_ip4()
+    peers.add(mine)
+    if sb.public_mode(cfg):
+        peers.discard(mine)
+    import pwd
+    import sbdbidle
+    owner = str(cfg.get("OWNER_T3_PORT") or "").strip()
+    ports = {int(owner) if owner.isdigit() else 3773}     # everyone's T3: the owner's, then each friend's first port
+    first = sb.cfg_int(cfg, "FRIEND_UID_MIN") if cfg.get("FRIEND_UID_MIN") else None
+    if first:
+        ports |= {sb.port_range(cfg, u.pw_uid)[0] for u in pwd.getpwall() if first <= u.pw_uid < 60000}
+    for name in ("tcp", "tcp6"):
+        try:
+            with open(os.path.join(procnet, name)) as f:
+                rows = f.read().splitlines()[1:]
+        except OSError:
+            continue
+        for ln in rows:
+            c = ln.split()
+            if len(c) > 3 and c[3] == "01" and int(c[1].rsplit(":", 1)[-1], 16) in ports \
+                    and sbdbidle._addr(c[2])[0] not in peers:
+                return True
+    now = now or time.time()
+    try:
+        pids = [p for p in os.listdir(proc) if p.isdigit()]
+    except OSError:
+        return False
+    for pid in pids:
+        try:
+            with open(os.path.join(proc, pid, "cmdline"), "rb") as f:
+                m = re.match(rb"sshd[^:]*: [^ ]+@(pts/\d+)", f.read(200))
+            if m and now - os.stat("/dev/" + m.group(1).decode()).st_atime < TTY_ACTIVE_S:
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def self_name_of(sb, boxes):
@@ -159,15 +222,38 @@ def fetch_box(ip, port, timeout=API_TIMEOUT):
         return None, "not reachable"
 
 
-def score(d, speed=1.0):
-    """Free capacity in speed-weighted cores, 0 when the machine shouldn't take more work."""
+def used_cores(d, pending=0.0):
+    """Cores to count as taken: the load (the 5-minute average holds it up between two test runs), or what the
+    sessions already there will use when that is more, plus `pending` cores of work placed there too recently to show."""
+    load = d.get("load1") or 0.0
+    load5 = d.get("load5")
+    if isinstance(load5, (int, float)) and not isinstance(load5, bool):
+        load = max(load, (load + load5) / 2)
+    agents = d.get("agents")
+    expected = agents * SESSION_CORES if isinstance(agents, int) and not isinstance(agents, bool) else 0.0
+    return max(load, expected) + max(0.0, pending)
+
+
+def score(d, speed=1.0, pending=0.0):
+    """Room for more work, in speed-weighted cores; 0 when the machine shouldn't take more. d: a machine's numbers
+    (local_summary or /api/box; fields an older treehouse leaves out aren't judged). pending: cores of work already
+    sent there that its numbers don't show yet, so several starts in a row spread out instead of all picking the
+    machine that was emptiest a moment ago."""
     if not d:
         return 0.0
-    ncpu, load = d.get("ncpu") or 0, d.get("load1") or 0.0
+    ncpu = d.get("ncpu") or 0
     mem = d.get("mem")
     if not ncpu or (isinstance(mem, (int, float)) and mem >= 90):
         return 0.0
-    free = max(0.0, ncpu - load) * speed
+    free = ncpu - used_cores(d, pending)
+    if d.get("person") is True:
+        free -= max(PERSON_CORES, ncpu * PERSON_SHARE)
+    avail, total = d.get("mem_avail_b"), d.get("mem_total_b")
+    if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in (avail, total)):
+        gb = 1 << 30
+        spare = avail / gb - max(2.0, total / gb * 0.1)   # the machine keeps this much free for everyone
+        free = min(free, spare / CORE_MEM_GB - max(0.0, pending))
+    free = max(0.0, free) * speed
     free *= {"busy": 0.3, "moderate": 0.7}.get(d.get("level"), 1.0)
     if isinstance(d.get("disk_free"), (int, float)) and d["disk_free"] < 5:
         free = 0.0
@@ -247,7 +333,7 @@ def survey(sb, cfg, user, home, check_ssh=True):
     self_name = next((n for n, ip in boxes.items() if ip == my_ip), socket.gethostname().split(".")[0])
     sp, port = speeds(cfg), cfg.get("WEB_PORT", "8090")
     rows = [{"name": self_name, "ip": my_ip or "", "here": True, "ok": True, "why": "",
-             "data": local_summary(sb, self_name), "dest": ""}]
+             "data": local_summary(sb, self_name, cfg), "dest": ""}]
     lock = threading.Lock()
 
     def ask(name, ip):
@@ -310,7 +396,9 @@ def cmd_boxes(sb, cfg, user, home, as_json=False):
               + "  ") if c and c.get("slots") else ""
         print(f"  {r['name'] + tag:<20} {d.get('ncpu', '?')} cpus  load {d.get('load1', '?'):<5} "
               f"{d.get('level', ''):<9} mem {d.get('mem', '?')}%  disk free {d.get('disk_free', '?')}%  "
-              f"{cq}room {r['score']}" + ("" if r["ok"] else f"  ({r['why']})"))
+              + (f"agents {d['agents']}  " if isinstance(d.get("agents"), int) else "")
+              + ("someone is using it  " if d.get("person") is True else "")
+              + f"{cq}room {r['score']}" + ("" if r["ok"] else f"  ({r['why']})"))
     print(f"best place for heavy work now: {best}" + (" (here)" if best == me else
                                                       "  ->  box run --anywhere -- CMD"))
     for peer, v in links.items():

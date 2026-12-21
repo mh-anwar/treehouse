@@ -41,6 +41,16 @@ Tell treehouse about a slower box with `BOX_SPEED="oakbox=0.45"` in sharedbox.co
 the box is busy, mem >= 90% or disk < 5%), and whether *you* can SSH there. Load comes from the existing
 `/api/box`, so it's one small HTTP call per box, in parallel, with a 3 s timeout. The JSON includes `best`.
 
+Room (`sbmulti.score(numbers, speed, pending)`) is an expectation, not only the current load:
+- Cores taken = the higher of the load (load1, held up by load5 between two test runs) and 0.5 per agent session on
+  the machine (every account). A machine with ten sessions waiting for the model has a load near 0 and isn't empty.
+- `pending` = cores of work the caller already sent there that the numbers don't show yet, so several starts in a
+  row spread out instead of all choosing the machine that was emptiest a moment ago.
+- A machine someone is using (`person` in `/api/box`: T3 open there, or typing in an SSH terminal in the last 10
+  minutes) keeps 2 cores or 15% back, whichever is more. Linked T3s' own connections don't count.
+- Free memory above the machine's reserve (10%, at least 2 GB) caps the cores at 1.5 GB each.
+Numbers an older treehouse doesn't send aren't judged.
+
 `box run [--anywhere | --on NAME] [--shards N] [--prep CMD] [--back PATH]... [--git] -- CMD...`
 - Picks the box with the most room and stays here unless another box clearly wins.
 - Sync: rsync into a persistent mirror at `~/.sharedbox/mirror/<name>-<hash>` on the other box. In a git repo

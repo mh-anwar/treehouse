@@ -29,8 +29,64 @@ class Score(unittest.TestCase):
         self.assertAlmostEqual(m.score({"ncpu": 8, "load1": 0, "level": "busy"}), 2.4)
         self.assertEqual(m.score(None), 0.0)
 
+    def test_sessions_that_wait_for_the_model_count_before_their_load_shows(self):
+        d = {"ncpu": 8, "load1": 0.2, "load5": 0.1, "agents": 6}
+        self.assertEqual(m.score(d), 5.0)                                   # 6 sessions at half a core
+        self.assertEqual(m.score({**d, "agents": None}), 7.8)               # an older treehouse doesn't say
+        self.assertEqual(m.score({**d, "load1": 5.0}), 3.0)                 # real load above that wins
+        self.assertEqual(m.score({"ncpu": 8, "load1": 0, "load5": 4}), 6.0)  # between two test runs: not empty yet
+
+    def test_a_person_keeps_cores_and_memory_caps_them(self):
+        self.assertEqual(m.score({"ncpu": 8, "load1": 0, "person": True}), 6.0)
+        self.assertEqual(m.score({"ncpu": 40, "load1": 0, "person": True}), 34.0)
+        gb = 1 << 30
+        d = {"ncpu": 24, "load1": 0, "mem_total_b": 30 * gb, "mem_avail_b": 9 * gb}
+        self.assertEqual(m.score(d), 4.0)                                   # (9 - 3) GB at 1.5 GB a core
+        self.assertEqual(m.score({**d, "mem_avail_b": 2 * gb}), 0.0)
+
+    def test_starts_in_a_row_go_to_the_idle_big_machine_then_spread(self):
+        gb = 1 << 30
+
+        def idle(ncpu, **kw):
+            return {"ncpu": ncpu, "load1": 0.3, "level": "calm", "agents": 1, "mem_total_b": 64 * gb,
+                    "mem_avail_b": 60 * gb, **kw}
+        boxes = {"smallbox": idle(8, person=True), "bigbox": idle(24), "midbox": idle(12)}
+        sent, order = dict.fromkeys(boxes, 0), []
+        for _ in range(24):
+            to = m.pick([row(n, m.score(d, 1.0, sent[n] * m.PENDING_CORES)) for n, d in boxes.items()], "smallbox")
+            sent[to] += 1
+            order.append(to)
+        self.assertEqual(order[:2], ["bigbox", "bigbox"])   # calm small machine, idle big one: both leave
+        self.assertTrue(all(sent.values()), sent)           # and no machine takes them all
+        self.assertGreater(sent["bigbox"], sent["midbox"])
+        self.assertGreater(sent["midbox"], sent["smallbox"])
+
     def test_speeds_parse_and_ignore_junk(self):
         self.assertEqual(m.speeds({"BOX_SPEED": "oakbox=0.45, x=abc y=99 Big=2"}), {"oakbox": 0.45, "big": 2.0})
+
+
+class PersonHere(unittest.TestCase):
+    """Someone with T3 open counts; the T3s of linked machines, which hold connections all day, don't."""
+    HEAD = "  sl  local_address rem_address   st\n"
+
+    def here(self, remote, public="", state="01", port="0EBD"):
+        class SB:
+            boxes = staticmethod(lambda cfg: {"birchbox": "100.64.0.1", "oakbox": "100.64.0.2"})
+            tailscale_ip4 = staticmethod(lambda: "100.64.0.1")
+            public_mode = staticmethod(lambda cfg: public)
+        with tempfile.TemporaryDirectory() as d:
+            hexed = "".join(f"{int(x):02X}" for x in reversed(remote.split(".")))
+            with open(os.path.join(d, "tcp"), "w") as f:
+                f.write(self.HEAD + f"   0: 01004064:{port} {hexed}:C001 {state}\n")
+            return m.person_here(SB, {"OWNER_T3_PORT": "3773"}, procnet=d, proc=d)
+
+    def test_clients(self):
+        self.assertTrue(self.here("100.64.0.9"))
+        self.assertFalse(self.here("100.64.0.2"))                      # a linked machine's T3
+        self.assertFalse(self.here("100.64.0.1"))
+        self.assertTrue(self.here("100.64.0.1", public="cloudflare"))  # through this machine's own gate
+        self.assertFalse(self.here("100.64.0.9", state="06"))
+        self.assertFalse(self.here("100.64.0.9", port="1F90"))
 
 
 class Pick(unittest.TestCase):
