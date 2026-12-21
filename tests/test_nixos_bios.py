@@ -117,8 +117,14 @@ class Entries(unittest.TestCase):
         for eid in ("treehouse-nixos", "treehouse-nixos-fallback", "treehouse-nixos-rescue", "treehouse-nixos-previous"):
             self.assertIn(f"--id {eid} {{", t)
         self.assertIn("treehouse.grub=fallback", t)
-        self.assertIn("linux /vmlinuz root=/dev/vg/root ro treehouse.grub=previous", t)
+        self.assertIn("\tif linux /vmlinuz root=/dev/vg/root ro treehouse.grub=previous treehouse.try=${th_try} "
+                      "treehouse.once=${boot_once}; then true; else reboot; fi", t)
+        self.assertIn("\tif initrd /initrd.img; then true; else reboot; fi", t)
         self.assertIn("search --no-floppy --fs-uuid --set=root UUID-1", t)
+        self.assertNotIn("fallback=", t)   # GRUB's fallback takes numbers only: never relied on
+        # every load is guarded: a kernel GRUB can't load reboots instead of stopping at the menu
+        loads = [ln.strip() for ln in t.splitlines() if ln.strip().startswith(("linux ", "initrd ", "if linux", "if initrd"))]
+        self.assertTrue(loads and all(ln.endswith("then true; else reboot; fi") for ln in loads), loads)
 
     def test_promoted_counter_picks_current_then_last_good(self):
         a, b, c = self.three()
@@ -126,10 +132,13 @@ class Entries(unittest.TestCase):
         ge.install(self.cfg)
         t = self.text()
         self.assertIn('if [ -z "${boot_once}" ]; then', t)
-        self.assertIn('if [ -z "${th_try}" ]; then set default="treehouse-nixos"', t)
+        self.assertIn('if [ -z "${th_try}" ]; then set default="treehouse-nixos-fallback"', t)   # not counted
         self.assertIn('elif [ "${th_try}" = 1 ]; then set default="treehouse-nixos"', t)
         self.assertIn('elif [ "${th_try}" = 2 ]; then set default="treehouse-nixos-fallback"', t)
-        self.assertIn('set fallback="treehouse-nixos-fallback ${fallback}"', t)
+        self.assertIn('elif [ "${th_try}" = 3 ]; then set default="treehouse-nixos-previous"', t)
+        self.assertNotIn("fallback=", t)
+        # the choice comes after every entry (a file cut short never names an entry that isn't there)
+        self.assertGreater(t.index('if [ -z "${boot_once}" ]'), t.rindex("menuentry "))
         # the current version's entry boots c, the fallback b
         cur = t.split("--id treehouse-nixos {", 1)[1].split("}", 1)[0]
         fb = t.split("--id treehouse-nixos-fallback {", 1)[1].split("}", 1)[0]
@@ -142,12 +151,12 @@ class Entries(unittest.TestCase):
         (self.state / "bad-default").write_text(c + "\n")
         ge.install(self.cfg)
         t = self.text()
-        self.assertIn('if [ -z "${th_try}" ]; then set default="treehouse-nixos-fallback"', t)
+        self.assertIn('elif [ "${th_try}" = 1 ]; then set default="treehouse-nixos-fallback"', t)
         # a new version installed afterwards is tried again
         d = self.st.system("d", kernel="kd", initrd="id")
         self.st.generation(4, d, current=True)
         ge.install(self.cfg)
-        self.assertIn('if [ -z "${th_try}" ]; then set default="treehouse-nixos"', self.text())
+        self.assertIn('elif [ "${th_try}" = 1 ]; then set default="treehouse-nixos"', self.text())
 
     def test_blessed_current_has_no_fallback_entry(self):
         self.three(good=3)
@@ -156,6 +165,16 @@ class Entries(unittest.TestCase):
         t = self.text()
         self.assertNotIn("treehouse-nixos-fallback", t)
         self.assertIn('elif [ "${th_try}" = 2 ]; then set default="treehouse-nixos"', t)
+
+    def test_promoted_by_state_file(self):
+        self.three()
+        (self.state / "promoted").write_text("1\n")
+        ge.install(self.cfg)
+        self.assertIn("# promoted: yes", self.text())
+        self.assertIn('if [ -z "${boot_once}" ]; then', self.text())
+        (self.state / "promoted").unlink()
+        ge.install(self.cfg)
+        self.assertNotIn("set default", self.text())
 
     def test_files_copied_shared_and_cleaned_up(self):
         a = self.st.system("a", kernel="kx", initrd="ix")
@@ -291,6 +310,13 @@ class ConvertBios(unittest.TestCase):
         if GRUB_SCRIPT_CHECK:
             r = subprocess.run([GRUB_SCRIPT_CHECK], input=out, text=True)
             self.assertEqual(r.returncode, 0)
+
+    def test_fallback_guard_parses(self):
+        r = subprocess.run(["sh", "-n"], input=conv.FALLBACK_SH, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        py = conv.FALLBACK_SH.split("<<'PYEOF'\n", 1)[1].split("\nPYEOF\n", 1)[0]
+        compile(py, "nixos-fallback", "exec")
+        self.assertIn(f"ExecStart={conv.FALLBACK_SCRIPT}", conv.FALLBACK_UNIT_TEXT)
 
     def test_bios_configuration(self):
         facts = {"host": "aspenbox", "tz": "UTC", "owner": "pippin", "owner_uid": 1002, "owner_subid": 231072,

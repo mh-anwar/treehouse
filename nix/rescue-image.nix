@@ -84,11 +84,12 @@ in
       mkdir -p /run/treehouse-root /run/treehouse-ts; chmod 700 /run/treehouse-ts
       for dev in $(lsblk -nrpo NAME,FSTYPE | awk '$2=="ext4"||$2=="xfs"||$2=="btrfs"{print $1}'); do
         mount -o ro "$dev" /run/treehouse-root 2>/dev/null || continue
-        for st in var/lib/tailscale/tailscaled.state nixos/var/lib/tailscale/tailscaled.state; do
-          if [ -s "/run/treehouse-root/$st" ] && [ ! -e /run/treehouse-ts/tailscaled.state ]; then
-            cp "/run/treehouse-root/$st" /run/treehouse-ts/tailscaled.state
-          fi
-        done
+        # a machine moved in place has two copies (the old system's, NixOS's): the one used last
+        newest=$(ls -t /run/treehouse-root/var/lib/tailscale/tailscaled.state \
+                   /run/treehouse-root/nixos/var/lib/tailscale/tailscaled.state 2>/dev/null | head -n1)
+        if [ -n "$newest" ] && [ -s "$newest" ] && [ ! -e /run/treehouse-ts/tailscaled.state ]; then
+          cp "$newest" /run/treehouse-ts/tailscaled.state
+        fi
         umount /run/treehouse-root
       done
       sort -u -o /root/.ssh/authorized_keys /root/.ssh/authorized_keys 2>/dev/null || true

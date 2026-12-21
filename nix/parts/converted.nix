@@ -17,9 +17,16 @@ let
   esp = config.boot.loader.efi.efiSysMountPoint;
   bios = cfg.boot == "bios";
   bootUuid = lib.removePrefix "/dev/disk/by-uuid/" (toString cfg.bootDevice);
-  grubEntries = pkgs.runCommand "treehouse-grub-entries" { buildInputs = [ pkgs.python3 ]; } ''
+  grubEntries = pkgs.runCommand "treehouse-grub-entries" { buildInputs = [ pkgs.python3 ]; nativeBuildInputs = [ pkgs.makeWrapper ]; } ''
     install -Dm755 ${../tools/treehouse-grub-entries} $out/bin/treehouse-grub-entries
     patchShebangs $out/bin
+    wrapProgram $out/bin/treehouse-grub-entries --prefix PATH : ${lib.makeBinPath [ pkgs.coreutils pkgs.util-linux ]}
+  '';
+  # only these two of GRUB's tools: never grub-mkconfig or grub-install on NixOS (the old system's grub.cfg and
+  # MBR are the old system's; treehouse code that finds grub-mkconfig on the PATH would rewrite its menu)
+  grubTools = pkgs.runCommand "treehouse-grub-tools" { } ''
+    mkdir -p $out/bin
+    ln -s ${pkgs.grub2}/bin/grub-editenv ${pkgs.grub2}/bin/grub-script-check $out/bin/
   '';
   rescueImg = tcfg.rescue.image;
   grubEntriesConfig = pkgs.writeText "treehouse-grub-entries.json" (builtins.toJSON {
@@ -70,8 +77,8 @@ in
     bootFsType = mkOption { type = types.str; default = "ext4"; };
     bootReserveMB = mkOption {
       type = types.int;
-      default = 300;
-      description = "bios only: room NixOS always leaves free on the /boot partition, for the old system's own kernel updates.";
+      default = 500;
+      description = "bios only: room NixOS always leaves free on the /boot partition, for the old system's own kernel updates (one Ubuntu kernel with its initrds and their temporary copies is about 400 MB).";
     };
     previousLinux = mkOption {
       type = types.nullOr (types.submodule {
@@ -92,6 +99,8 @@ in
         false: NixOS is on trial. It boots only when chosen for one boot (firmware BootNext); it never changes the
         firmware's boot order, and it keeps the old boot loader on the EFI fallback path.
         true: NixOS is the machine's system; the boot order puts it first.
+        bios: not used by treehouse-convert, which promotes by writing /var/lib/treehouse/boot/promoted (runtime
+        state, so that promoting doesn't make a new version that would have to prove itself first).
       '';
     };
     previousLoader = mkOption {
@@ -138,7 +147,7 @@ in
     boot.loader.supportsInitrdSecrets = true;
     # the bless and boot-ok steps (recovery.nix) rewrite the entries with the running version's settings
     environment.etc."treehouse/grub-entries.json".source = grubEntriesConfig;
-    environment.systemPackages = [ grubEntries pkgs.grub2 ];
+    environment.systemPackages = [ grubEntries grubTools ];
     systemd.tmpfiles.rules = [ "d /var/lib/treehouse/boot 0755 root root -" ];
   })
 
