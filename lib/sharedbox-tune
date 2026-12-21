@@ -404,7 +404,7 @@ def check_wired():
     for port in wired_ports():
         ok, how = wired_config(port)
         out.append(finding(f"wired port {port} gets an address by itself", ok, how if ok else "no DHCP config",
-                           "DHCP (/etc/netplan/90-treehouse-wired.yaml)",
+                           "DHCP (services.treehouse.network)",
                            "plugging a cable in should just work on any port; a config pinned to another machine's "
                            "MAC address leaves the port dead. Updating treehouse installs the wired-port config",
                            "treehouse"))
@@ -480,15 +480,7 @@ def check_netguard(status=None, now=None):
                            "Savings', Dell 'Deep Sleep Control') = Off",
                            "a machine that is off can't fix itself: the BIOS has to turn it back on after a power cut "
                            "and keep the network card listening for the other machines' wake packet", "owner"))
-    if s["wifi"] == "netplan":
-        ws = st.get("wifi_setup") or {}
-        why = ("a different or replaced USB dongle gets no Wi-Fi, because the config names one dongle's MAC "
-               "address. Updating treehouse moves it to the any-dongle config")
-        if ws.get("ok") is False:
-            why = f"moving it failed ({ws.get('why')}); {why}. `sudo sharedbox-netguard wifi-setup --retry`"
-        out.append(finding("Wi-Fi works with any USB dongle", False, "pinned to " + ", ".join(s["pinned"]),
-                           "any dongle (/etc/systemd/network/80-sharedbox-wifi.network)", why, "treehouse"))
-    elif s["wifi"] == "treehouse":
+    if s["wifi"]:
         out.append(finding("Wi-Fi works with any USB dongle", True, "any dongle", "any dongle", "", "treehouse"))
     label = s.get("standby_label")
     if label:
@@ -533,9 +525,7 @@ def network_lines(s):
                      + ("connected" if ln["carrier"] else "no link")
                      + (f", {', '.join(ln['ipv4'])}" if ln["ipv4"] else "")
                      + (f", route metric {ln['metric']}" if ln["metric"] is not None else ""))
-    w = {"treehouse": "any USB dongle", "": "not configured"}.get(s["wifi"]) \
-        or "pinned to " + ", ".join(s["pinned"]) + " (MAC-named; another dongle gets no Wi-Fi)"
-    lines.append(f"  Wi-Fi config: {w}")
+    lines.append("  Wi-Fi config: " + ("any USB dongle" if s["wifi"] else "not configured"))
     if s.get("standby_label"):
         lines.append(f"  {s['standby_label']}")
     st = s.get("state") or {}
@@ -1682,11 +1672,10 @@ def check_console_blank():
 # when nothing is plugged in or nothing talks to them; any plugged-in or used device wakes them. USB devices
 # themselves (keyboards, mice, dongles) are left alone: some drop keypresses when they autosuspend. The USB
 # controllers stay on whenever the network may run over USB: a USB network adapter is present, or a Wi-Fi config
-# exists (treehouse's any-dongle fallback, or netplan's), so a stick plugged in during a cable failure is seen at
+# exists (treehouse's any-dongle fallback), so a stick plugged in during a cable failure is seen at
 # once without relying on the controller's wake-up signal.
 PCI_PM_DRIVERS = {"xhci_hcd": "USB controller", "ehci-pci": "USB controller", "mei_me": "management engine"}
-WIFI_CONFIGS = ("/etc/sharedbox/wifi/wpa_supplicant.conf", "/run/netplan/wpa-*.conf",
-                "/run/systemd/system/netplan-wpa-*.service")
+WIFI_CONFIGS = ("/etc/sharedbox/wifi/wpa_supplicant.conf",)
 
 
 def pci_driver(dev):

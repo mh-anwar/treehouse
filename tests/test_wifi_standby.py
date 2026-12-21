@@ -308,7 +308,7 @@ class FakeSys(unittest.TestCase):
             ("SYS_RFKILL", "sys/class/rfkill"), ("SYS_NET", "sys/class/net"), ("SAVED_RFKILL", "saved"),
             ("LEASE", "state/wifi-standby.json"), ("ENDED", "state/wifi-standby-ended.json"), ("LOCK", "lock"),
             ("BOOT_ID", "boot_id"), ("WPA_CONF", "wpa.conf"), ("CONF", "sharedbox.conf"),
-            ("HEARTBEAT", "run/heartbeat"), ("NETPLAN_UNITS", "run/generator.late"))}
+            ("HEARTBEAT", "run/heartbeat"))}
         self.patches = [mock.patch.object(g, k, v) for k, v in self.p.items()]
         for x in self.patches:
             x.start()
@@ -405,10 +405,6 @@ class FakeSys(unittest.TestCase):
         with mock.patch.object(g, "log"):
             self.assertEqual(self.check(wired=(False, "eno1: no cable")), [1])
         self.assertEqual(self.soft("rfkill1"), "0")
-        # netplan's Wi-Fi counts as treehouse's to watch too
-        os.remove(self.p["WPA_CONF"])
-        write(os.path.join(self.p["NETPLAN_UNITS"], "netplan-wpa-wlp2s0.service"), "[Unit]\n")
-        self.assertTrue(g.wifi_managed())
 
     def test_checker_crash_leaves_wifi_on(self):
         g.standby("x")
@@ -769,7 +765,7 @@ class TickResumed(unittest.TestCase):
 
 class TuneWording(unittest.TestCase):
     def status(self, **kw):
-        s = {"timer": True, "on": True, "wifi": "treehouse", "pinned": [], "state": {}, "standby": "auto",
+        s = {"timer": True, "on": True, "wifi": "treehouse", "state": {}, "standby": "auto",
              "radios": [dict(RADIO)], "lease": None, "standby_ended": None,
              "links": {"eno1": {"kind": "wired", "carrier": True, "ipv4": ["10.0.0.5"], "metric": 100}}}
         s.update(kw)

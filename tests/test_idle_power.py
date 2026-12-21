@@ -40,8 +40,7 @@ class FakeTree(unittest.TestCase):
                           ("SESSIONS_DIR", os.path.join(self.root, "run/sessions")),
                           ("CONSOLE_TTY", os.path.join(self.root, "tty1")),
                           ("POWER_CACHE", os.path.join(self.root, "power.json")),
-                          ("WIFI_CONFIGS", (os.path.join(self.root, "etc/wifi/wpa_supplicant.conf"),
-                                            os.path.join(self.root, "run/netplan/wpa-*.conf")))):
+                          ("WIFI_CONFIGS", (os.path.join(self.root, "etc/wifi/wpa_supplicant.conf"),))):
             p = mock.patch.object(tune, name, val)
             p.start()
             self.addCleanup(p.stop)
@@ -166,7 +165,7 @@ class PciRuntimePower(FakeTree):
         self.assertTrue(tune.check_pci_pm()[0]["ok"])
 
     def test_wifi_fallback_config_keeps_usb_controllers_on(self):
-        for rel in ("etc/wifi/wpa_supplicant.conf", "run/netplan/wpa-wlan0.conf"):
+        for rel in ("etc/wifi/wpa_supplicant.conf",):
             with self.subTest(rel):
                 path = self.put(rel, "network={}\n")
                 self.assertIn("left on", tune.apply_pci_pm())
