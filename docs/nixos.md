@@ -122,10 +122,22 @@ waiting for a keyboard.
 | Device waits | `systemd.default_device_timeout_sec=60`, also in the initrd | A disk that isn't there any more (the classic "waits forever for an old disk" boot) |
 | Emergency shells | 10 min for a person, then reboot | A boot that drops to an emergency shell |
 | Hardware watchdog | Armed by systemd in the initrd and the system (60 s; 10 min during shutdown); every common watchdog driver loaded | Any hang after the initrd starts, including a shutdown that never ends |
+| Drive in another PC (`treehouse-efi-fallback`) | systemd-boot also on the EFI removable path (`\EFI\BOOT\BOOTX64.EFI`), at every switch and every boot; a firmware entry for it created when missing, first in the boot order | A firmware with no boot entry for this drive (moved to another PC, NVRAM cleared or reset by a firmware update) starts NixOS's own menu, not an old loader |
 | Kernel | `panic=10`, `softlockup_panic=1`, `nmi_watchdog=panic` on the command line (active from the first second); panic on oops; hung tasks only log | Panics and lockups, also before the watchdog is armed |
 | PID 1 crash | `systemd.crash_action=reboot` | systemd itself crashing |
 | Crash logs | efi-pstore + systemd-pstore | The last kernel messages, readable after the reboot |
 | Early-boot SSH | Port 2222, its own host key, the owner's keys; DHCP and a fixed link-local address; every common wired NIC driver | Fixing a boot problem over the local network |
+
+**A drive moved to another PC** comes up on NixOS by itself. The new PC's firmware has no boot entry for it, so it
+starts the removable path, which holds systemd-boot: the same menu, boot counting, health gate and fallbacks as
+on the old PC. Once NixOS is up, `treehouse-efi-fallback.service` creates the firmware entry ("treehouse NixOS",
+`\EFI\systemd\systemd-boot*.efi` on this EFI partition) and puts it first; an existing entry is moved first
+only when it is missing from the boot order or an entry for the old system's loader (`converted.previousLoader`)
+is ahead of it. A `BootNext` is never touched. The copy is written next to the old file, read back from the disk
+and only then renamed over it, so an interrupted write leaves either the old loader or the whole new one, and the
+entry this machine boots by is never written. This runs only where NixOS owns the firmware's entries
+(`boot.loader.efi.canTouchEfiVariables`; a machine moved in place: from `promote` on);
+`recovery.efiFallback = false` turns it off.
 
 Nothing here needs a per-machine value: the gateway is read from the routing table when the gate runs, all
 common NIC and watchdog drivers are included. Early-boot SSH's keys: the declared `ownerKeys`, plus (when the
@@ -333,8 +345,10 @@ every failure lands in it. `treehouse-convert` does each step; each step can be 
    Group servers (`box shared`) keep their registry and code in `/srv`; `shared-sync` writes a unit that the move
    left behind again and starts it.
 4. **`promote`** (on NixOS) when every check passes: systemd-boot goes first in the firmware's boot order and
-   `converted.promoted = true` (from then on NixOS manages its firmware entry). The old system stays in the
-   boot menu ("previous system") and on disk under `/old-os` until someone removes it.
+   `converted.promoted = true` (from then on NixOS manages its firmware entry, and systemd-boot replaces the old
+   loader on the EFI removable path, so the drive boots NixOS in any PC: section 3.1; the old loader's copy stays
+   in `\treehouse\fallback-before-nixos`). The old system stays in the boot menu ("previous system") and on disk
+   under `/old-os` until someone removes it. `undo` puts the old loader back on the removable path.
 
 The converted layout (root in a folder, shared folders bind-mounted, old ids) is generated into
 `treehouse.nix` (`services.treehouse.converted`); nothing is hand-written per machine.
@@ -409,6 +423,7 @@ such a machine over.
 | `recovery-all-bad` | Every version bad -> the rescue entry boots by itself -> unclaimed, it gives the versions another try |
 | `recovery-initrd-ssh` | SSH into the initrd during a held boot |
 | `switch-rollback` | `treehouse-switch` to a version that cuts SSH: switched back by itself |
+| `moved-drive` | A promoted machine whose removable path holds a shim + fbx64 stand-in for the old system: with empty NVRAM it lands on the old system (the bug); after a switch, empty NVRAM boots NixOS and the firmware entry is re-created; fbx64's entry ahead of it is moved back; the old system boots from the menu; a full EFI partition leaves the old loader intact |
 | `convert` | An Ubuntu-like VM with treehouse data: harden, prepare (boot order and old EFI files unchanged), one-time boots return to the old system, the trial NixOS sees the same homes, host keys and accounts, promote |
 
 ## 10. Known limits
@@ -424,6 +439,10 @@ such a machine over.
   firmware not set to power on again need hardware (a smart plug) or a person.
 - Boot counting and the rescue entry need UEFI with systemd-boot, or (a machine moved in place) the old system's
   GRUB with treehouse's counter (7.1). Early-boot SSH and the initrd have no Wi-Fi.
+- A drive moved to another PC boots the version that was current; the first boot on the new hardware is not a
+  trial (a version that can't drive the new PC's disk or network ends in the deadlines, the watchdog and boot
+  counting of a new version only). Legacy BIOS: the drive boots in a PC that can boot it the legacy way (CSM);
+  GRUB's MBR code and every path it reads are on the drive, nothing is in NVRAM.
 - Legacy BIOS, moved in place: a kernel file that is complete but corrupt on disk loads in GRUB and stops in its
   decompressor before the watchdog is armed (copies are read back from the disk after writing, which makes this
   unlikely); GRUB's own environment writes (`save_env`) on the machine's BIOS can't be tested in a VM, so the first

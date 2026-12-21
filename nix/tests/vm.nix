@@ -15,6 +15,8 @@
 #               SSH from outside is switched back by itself
 #  rescue-image the real rescue system boots from RAM, takes its keys from the EFI partition, and unclaimed,
 #               gives bad versions another try and reboots
+#  moved-drive  a drive moved to another PC (empty NVRAM) boots NixOS, not the old system's shim on the removable
+#               path; the firmware entry is re-created; the old system stays reachable
 let
   keyPair = name: pkgs.runCommand name { nativeBuildInputs = [ pkgs.openssh ]; } ''
     mkdir $out; ssh-keygen -q -t ed25519 -N "" -C ${name} -f $out/id
@@ -487,6 +489,183 @@ let
       assert cnt.strip() == "1", cnt
     '';
   };
+
+  # A drive moved to another PC (docs/nixos.md 3.1): the firmware has no boot entry for it and starts the EFI
+  # removable path. The "old system" is a real shim + fbx64.efi chain (what Ubuntu leaves on \EFI\BOOT) whose
+  # second stage is a unified kernel image of this same NixOS marked treehouse.test=old-system, so the test can
+  # tell where a boot landed. Before the fix that is where an empty NVRAM lands; after it, NixOS.
+  movedDriveTest = pkgs.testers.runNixOSTest {
+    name = "treehouse-moved-drive";
+    nodes = {
+      machine = { pkgs, ... }: {
+        imports = [ base ];
+        virtualisation.vlans = [ 1 2 ];
+        services.treehouse.rescue.enable = false;
+        services.treehouse.rescue.image = pkgs.emptyDirectory // { cmdline = ""; };
+        # what a machine moved in place has (converted.nix), without the converted root layout
+        services.treehouse.converted.previousLoader = "/EFI/ubuntu/shimx64.efi";
+        boot.loader.systemd-boot.extraEntries."previous-system.conf" = ''
+          title previous system (before NixOS)
+          sort-key zzz-previous
+          efi /EFI/ubuntu/shimx64.efi
+        '';
+        environment.systemPackages = [ pkgs.systemdUkify ];
+        environment.etc."treehouse-test-shim".source = "${pkgs.shim-unsigned}/share/shim";
+      };
+      lan = { ... }: {
+        virtualisation.memorySize = 512;
+        virtualisation.vlans = [ 1 ];
+        networking.interfaces.eth1.ipv4.addresses = lib.mkForce [ { address = "192.168.1.3"; prefixLength = 24; } ];
+        networking.firewall.enable = false;
+      };
+    };
+    testScript = { nodes, ... }: ''
+      import glob, os, shutil, time
+      good = "${nodes.machine.system.build.toplevel}"
+      shim = "/etc/treehouse-test-shim"
+      stub = "${pkgs.systemdUkify}/lib/systemd/boot/efi/linuxx64.efi.stub"
+      empty_vars = "${nodes.machine.virtualisation.efi.variables}"
+      MARK = "treehouse.test=old-system"
+      SDBOOT = "/boot/EFI/systemd/systemd-bootx64.efi"
+      FB = "/boot/EFI/BOOT/BOOTX64.EFI"
+
+      def landed():
+          machine.wait_for_unit("multi-user.target", timeout=900)
+          cmdline = machine.succeed("cat /proc/cmdline")
+          where = "old-system" if MARK in cmdline else "nixos"
+          print("landed on:", where, "|", machine.succeed("efibootmgr -v").replace("\n", " / ")[:900])
+          return where
+
+      def reboot():
+          machine.succeed("systemd-run --on-active=1 --timer-property=AccuracySec=100ms systemctl reboot")
+          time.sleep(3)
+          machine.connected = False
+
+      def wait_new_boot(old):
+          deadline = time.time() + 1200
+          while time.time() < deadline:
+              try:
+                  machine.wait_for_unit("multi-user.target", timeout=900)
+                  if machine.succeed("cat /proc/sys/kernel/random/boot_id", timeout=15).strip() != old:
+                      return
+              except Exception as e:
+                  print("waiting:", e)
+                  machine.connected = False
+              time.sleep(5)
+          raise Exception("no new boot")
+
+      def boot_id():
+          return machine.succeed("cat /proc/sys/kernel/random/boot_id").strip()
+
+      def move_drive(label):
+          """Power off, then boot with the firmware variables of a PC that has never seen this drive."""
+          machine.shutdown()
+          vars_files = glob.glob(os.path.join(str(machine.state_dir), "*efi-vars.fd"))
+          assert len(vars_files) == 1, f"firmware variables file not found: {os.listdir(str(machine.state_dir))}"
+          os.remove(vars_files[0])
+          shutil.copy(empty_vars, vars_files[0])
+          os.chmod(vars_files[0], 0o644)
+          print(f"[{label}] NVRAM emptied ({vars_files[0]})")
+          machine.start(allow_reboot=True)
+
+      def ours():
+          return machine.succeed("efibootmgr -v | grep -i 'systemd-bootx64.efi' | cut -c5-8").split()
+
+      def order():
+          return machine.succeed("efibootmgr | sed -n 's/^BootOrder: //p'").strip().split(",")
+
+      lan.start()
+      machine.start(allow_reboot=True)
+
+      with subtest("0. a blessed NixOS; the guard keeps systemd-boot on the removable path"):
+          machine.wait_for_unit("systemd-bless-boot.service")
+          assert landed() == "nixos"
+          machine.wait_until_succeeds("systemctl show -p Result treehouse-efi-fallback.service | grep -q success")
+          print(machine.succeed("journalctl -u treehouse-efi-fallback -o cat"))
+          machine.succeed(f"cmp {SDBOOT} {FB}")
+          assert ours(), "no firmware entry for systemd-boot"
+
+      with subtest("1. the state of a machine moved in place before this change: Ubuntu's shim on the removable path"):
+          entry = machine.succeed(f"grep -l '{good}/init' /boot/loader/entries/nixos-*.conf | head -1").strip()
+          linux = machine.succeed(f"sed -n 's/^linux //p' {entry}").strip()
+          initrd = machine.succeed(f"sed -n 's/^initrd //p' {entry}").strip()
+          opts = machine.succeed(f"sed -n 's/^options //p' {entry}").strip()
+          machine.succeed(
+              f"ukify build --stub={stub} --linux=/boot{linux} --initrd=/boot{initrd}"
+              f" --cmdline='{opts} {MARK} systemd.mask=treehouse-efi-fallback.service' --output=/tmp/old-system.efi")
+          csv = "shimx64.efi,ubuntu,,This is the boot entry for ubuntu\n".encode("utf-16")   # with BOM, like Ubuntu's
+          with open("/tmp/BOOTX64.CSV", "wb") as f:
+              f.write(csv)
+          machine.copy_from_host("/tmp/BOOTX64.CSV", "/tmp/BOOTX64.CSV")
+          machine.succeed(
+              "mkdir -p /boot/EFI/ubuntu"
+              " && cp /tmp/old-system.efi /boot/EFI/ubuntu/grubx64.efi"
+              f" && cp {shim}/shimx64.efi {shim}/mmx64.efi /tmp/BOOTX64.CSV /boot/EFI/ubuntu/"
+              f" && cp {shim}/shimx64.efi {FB} && cp {shim}/fbx64.efi {shim}/mmx64.efi /boot/EFI/BOOT/"
+              " && sync -f /boot")
+          print(machine.succeed("df -h /boot; ls -la /boot/EFI/BOOT /boot/EFI/ubuntu"))
+          ubuntu_before = machine.succeed("cd /boot/EFI/ubuntu && sha256sum *")
+
+      with subtest("2. without the fix: empty NVRAM lands on the old system (shim, fbx64 registers it first)"):
+          move_drive("before")
+          assert landed() == "old-system", "the bug didn't reproduce: the removable path should have booted the old system"
+          out = machine.succeed("efibootmgr -v")
+          assert "\\EFI\\ubuntu\\shimx64.efi".lower() in out.lower(), "fbx64.efi didn't register the old system"
+
+      with subtest("3. the fix arrives with a switch: systemd-boot on the removable path, the old loader kept"):
+          machine.succeed("/run/current-system/bin/switch-to-configuration boot")
+          machine.succeed(f"cmp {SDBOOT} {FB}")
+          machine.succeed(f"cmp {shim}/shimx64.efi /boot/treehouse/fallback-before-nixos/BOOTX64.EFI")
+          machine.succeed(f"cmp {shim}/fbx64.efi /boot/EFI/BOOT/fbx64.efi")
+          assert machine.succeed("cd /boot/EFI/ubuntu && sha256sum *") == ubuntu_before, "the old system's files changed"
+          machine.fail("test -e /boot/EFI/BOOT/treehouse-new.efi")
+
+      with subtest("4. with the fix: empty NVRAM boots NixOS, and the firmware entry is created, first"):
+          move_drive("after")
+          assert landed() == "nixos", "an empty NVRAM didn't boot NixOS"
+          assert machine.succeed("readlink -f /run/current-system").strip() == good
+          machine.succeed("test -e /sys/firmware/efi/efivars/LoaderEntrySelected-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f")
+          machine.wait_until_succeeds("systemctl show -p Result treehouse-efi-fallback.service | grep -q success")
+          print(machine.succeed("journalctl -b -u treehouse-efi-fallback -o cat"))
+          mine = ours()
+          assert len(mine) == 1 and order()[0] == mine[0], f"entry {mine}, order {order()}"
+          assert "treehouse NixOS" in machine.succeed("efibootmgr")
+          failed = machine.succeed("systemctl --failed --no-legend --plain").strip()
+          assert failed == "", f"failed units: {failed}"
+
+      with subtest("5. an entry for the old loader put ahead (what fbx64 does) is moved behind NixOS's"):
+          disk = machine.succeed("lsblk -dno PKNAME $(findmnt -no SOURCE /boot)").strip()
+          machine.succeed(f"efibootmgr --create --disk /dev/{disk} --part 1 --label ubuntu --loader '\\EFI\\ubuntu\\shimx64.efi'")
+          assert order()[0] not in ours()
+          machine.succeed("systemctl start treehouse-efi-fallback.service")
+          assert order()[0] in ours(), order()
+          b = boot_id(); reboot(); wait_new_boot(b)
+          assert landed() == "nixos"
+
+      with subtest("6. the old system stays one menu entry away, and the next boot is NixOS again"):
+          machine.succeed("bootctl set-oneshot previous-system.conf")
+          b = boot_id(); reboot(); wait_new_boot(b)
+          assert landed() == "old-system", "the previous-system entry didn't boot the old system"
+          b = boot_id(); reboot(); wait_new_boot(b)
+          assert landed() == "nixos"
+
+      with subtest("7. a write that fails (EFI partition full) or was cut off leaves a whole loader there"):
+          machine.succeed(f"cp {shim}/shimx64.efi {FB} && sync -f /boot")
+          machine.succeed("dd if=/dev/zero of=/boot/filler bs=1M 2>/dev/null || true; sync -f /boot")
+          out = machine.fail("treehouse-efi-fallback files /boot 2>&1")
+          print(out)
+          machine.succeed(f"cmp {shim}/shimx64.efi {FB}")
+          machine.fail("test -e /boot/EFI/BOOT/treehouse-new.efi")
+          machine.succeed("rm /boot/filler")
+          # a copy cut off by a power loss before the rename
+          machine.succeed(f"head -c 4096 {SDBOOT} > /boot/EFI/BOOT/treehouse-new.efi")
+          machine.succeed("treehouse-efi-fallback files /boot")
+          machine.succeed(f"cmp {SDBOOT} {FB}")
+          machine.fail("test -e /boot/EFI/BOOT/treehouse-new.efi")
+          move_drive("final")
+          assert landed() == "nixos"
+    '';
+  };
 in
 {
   vm-basics = mkTest "basics" [ "basics" ] [ "extrapkg" ];
@@ -497,4 +676,5 @@ in
   vm-hang = mkTest "hang" [ "hang" ] [ "hang" ];
   vm-all-bad = mkTest "all-bad" [ "allbad" ] [ "unreachable" ];
   vm-rescue-image = rescueImageTest;
+  vm-moved-drive = movedDriveTest;
 }

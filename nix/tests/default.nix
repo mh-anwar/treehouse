@@ -50,9 +50,36 @@ let
       })
     ];
   };
+  # a UEFI Ubuntu machine moved in place and promoted: systemd-boot also on the EFI removable path, the firmware
+  # entry kept (efi-fallback.nix)
+  convertedUefi = lib.nixosSystem {
+    modules = [
+      self.nixosModules.default
+      ({ ... }: {
+        nixpkgs.hostPlatform = "x86_64-linux";
+        system.stateVersion = "26.11";
+        networking.hostName = "cedarbox";
+        services.treehouse = {
+          enable = true;
+          owner = "ada";
+          ownerPasswordlessSudo = true;
+          network.enable = true;
+          converted = {
+            enable = true;
+            device = "/dev/disk/by-uuid/6f0c3a8e-2b8d-4c1e-9a57-3d2e1f0b4c5a";
+            espDevice = "/dev/disk/by-uuid/ABCD-1234";
+            promoted = true;
+            previousLoader = "/EFI/ubuntu/shimx64.efi";
+          };
+        };
+      })
+    ];
+  };
   vm = import ./vm.nix { inherit self pkgs lib; };
 in
 {
   eval-sample = sample.config.system.build.toplevel;
   eval-converted-bios = convertedBios.config.system.build.toplevel;
+  eval-converted-uefi = assert convertedUefi.config.systemd.services ? treehouse-efi-fallback;
+    convertedUefi.config.system.build.toplevel;
 } // vm

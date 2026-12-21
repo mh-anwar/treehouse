@@ -5,7 +5,8 @@
 #    state (homes, /srv, treehouse's config and state, agents, Tailscale's identity) are the old system's own
 #    folders, bind-mounted: both systems see the same data, nothing is copied;
 #  - until `promoted`, NixOS never touches the firmware's boot order (the old system stays the default and
-#    every failure lands there), and the old boot loader stays on the EFI fallback path;
+#    every failure lands there), and the old boot loader stays on the EFI fallback path; once promoted,
+#    systemd-boot takes that path (efi-fallback.nix), so the drive boots NixOS in any PC;
 #  - the old system stays in the boot menu as "previous system".
 # On a legacy-BIOS machine (`boot = "bios"`) the old system's GRUB stays the boot loader and nothing is ever written
 # to an MBR: NixOS keeps its kernels and its own GRUB entries file in /boot/nixos on the old /boot partition, which
@@ -98,7 +99,9 @@ in
       description = ''
         false: NixOS is on trial. It boots only when chosen for one boot (firmware BootNext); it never changes the
         firmware's boot order, and it keeps the old boot loader on the EFI fallback path.
-        true: NixOS is the machine's system; the boot order puts it first.
+        true: NixOS is the machine's system; the boot order puts it first, and systemd-boot is also on the EFI
+        fallback path with a firmware entry re-created when missing (recovery.efiFallback), so the drive boots
+        NixOS in any PC.
         bios: not used by treehouse-convert, which promotes by writing /var/lib/treehouse/boot/promoted (runtime
         state, so that promoting doesn't make a new version that would have to prove itself first).
       '';

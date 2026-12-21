@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+# The drive boots NixOS in any PC (docs/nixos.md 3.1, "A drive moved to another PC"):
+#
+#   treehouse-efi-fallback files ESP            systemd-boot on the EFI removable path (\EFI\BOOT\BOOTX64.EFI)
+#   treehouse-efi-fallback boot ESP [OLD]       the same, then a firmware entry for systemd-boot on this ESP
+#                                               when there is none, first in the boot order; an entry for the old
+#                                               system's loader OLD (/EFI/ubuntu/shimx64.efi) never ahead of it
+#
+# A firmware that has no boot entry for this drive (another PC, a cleared NVRAM, a firmware update that dropped
+# its entries) starts the removable path. Until NixOS owns the firmware's boot entries (a machine moved in place,
+# before `promote`) that path keeps the old system's loader; this runs only after that (efi-fallback.nix).
+#
+# Safe to interrupt at any point: the new loader is written next to the old one, read back from the disk, and
+# only then renamed over it (a rename on FAT rewrites one directory entry), so the removable path holds either
+# the old loader or the complete new one. The firmware entry this machine boots by (\EFI\systemd\...) is never
+# written here. The old file is kept in \treehouse\fallback-before-nixos (undo puts it back).
+set -u
+mode=${1:-}; esp=${2:-}; old=${3:-}
+[ "$mode" = files ] || [ "$mode" = boot ] || { echo "usage: treehouse-efi-fallback files|boot ESP [OLD-LOADER]" >&2; exit 2; }
+[ -n "$esp" ] || { echo "no ESP given" >&2; exit 2; }
+
+arch=${TREEHOUSE_EFI_ARCH:-x64}
+ARCH=$(printf %s "$arch" | tr a-z A-Z)
+src="$esp/EFI/systemd/systemd-boot$arch.efi"
+fbdir="$esp/EFI/BOOT"
+fb="$fbdir/BOOT$ARCH.EFI"           # FAT looks names up without case: this is also bootx64.efi
+tmp="$fbdir/treehouse-new.efi"
+save="$esp/treehouse/fallback-before-nixos"
+rc=0
+
+say() { echo "efi-fallback: $*"; }
+is_sdboot() { grep -aq '#### LoaderInfo: systemd-boot ' "$1" 2>/dev/null; }
+# read a file back from the disk, not from the page cache (GNU dd's nocache drops the file's cached pages)
+uncached_cmp() {
+  dd if="$2" iflag=nocache count=0 status=none 2>/dev/null || true
+  cmp -s "$1" "$2"
+}
+
+if ! mountpoint -q "$esp"; then
+  say "$esp isn't mounted: nothing to do"
+  exit 0
+fi
+
+# ---------- the removable path ----------
+rm -f "$tmp"     # left by an interrupted run
+if [ ! -s "$src" ]; then
+  say "no systemd-boot at $src: removable path left as it is"
+  rc=1
+elif cmp -s "$src" "$fb"; then
+  say "removable path: systemd-boot (current)"
+else
+  if [ -e "$fb" ] && ! is_sdboot "$fb" && [ ! -d "$save" ]; then
+    # the old system's fallback loader (with shim's fbx64.efi and mmx64.efi): kept for undo
+    mkdir -p "$esp/treehouse"
+    rm -rf "$save.tmp"
+    if cp -a "$fbdir" "$save.tmp" && sync -f "$save.tmp" && mv "$save.tmp" "$save"; then
+      say "kept the old removable path in $save"
+    else
+      rm -rf "$save.tmp"
+      say "couldn't keep a copy of the old removable path; left as it is"
+      exit 1
+    fi
+  fi
+  what="the old system's loader"
+  [ -e "$fb" ] || what="nothing"
+  is_sdboot "$fb" && what="an older systemd-boot"
+  mkdir -p "$fbdir"
+  if cp "$src" "$tmp" && sync -f "$tmp" && uncached_cmp "$src" "$tmp" \
+      && mv -f "$tmp" "$fb" && sync -f "$fbdir" && uncached_cmp "$src" "$fb"; then
+    say "removable path: systemd-boot (it held $what)"
+  else
+    rm -f "$tmp"
+    if [ -e "$fb" ] && ! cmp -s "$src" "$fb"; then
+      say "couldn't write systemd-boot to the removable path; it still holds $what"
+    else
+      say "couldn't check systemd-boot on the removable path"
+    fi
+    rc=1
+  fi
+fi
+
+[ "$mode" = boot ] || exit $rc
+
+# ---------- the firmware entry ----------
+if [ ! -d /sys/firmware/efi/efivars ]; then
+  say "no EFI variables (not booted by UEFI): no firmware entry"
+  exit $rc
+fi
+dev=$(findmnt -no SOURCE -M "$esp" 2>/dev/null)
+name=$(basename "$dev")
+partuuid=$(lsblk -dno PARTUUID "$dev" 2>/dev/null | tr A-Z a-z)
+disk=$(lsblk -dno PKNAME "$dev" 2>/dev/null)
+part=$(cat "/sys/class/block/$name/partition" 2>/dev/null)
+if [ -z "$partuuid" ] || [ -z "$disk" ] || [ -z "$part" ]; then
+  say "can't tell the EFI partition's disk, number or GUID ($dev): no firmware entry"
+  exit 1
+fi
+loader_bs=$(printf '\\EFI\\systemd\\systemd-boot%s.efi' "$arch")
+lower_loader=$(printf %s "$loader_bs" | tr A-Z a-z)
+lower_old=$(printf %s "$old" | tr / '\\' | tr A-Z a-z)
+
+# entries on this ESP whose path is PATH (lowercase, backslashes), in efibootmgr's order
+entries_for() {
+  # (through the environment: awk -v would read the backslashes as escapes)
+  efibootmgr -v 2>/dev/null | tr A-Z a-z | U="$partuuid" P="$1" awk '
+    /^boot[0-9a-f]{4}/ && index($0, ENVIRON["U"]) && index($0, ENVIRON["P"]) { print toupper(substr($1, 5, 4)) }'
+}
+
+ours=$(entries_for "$lower_loader")
+if [ -z "$ours" ]; then
+  if ! out=$(efibootmgr --create --disk "/dev/$disk" --part "$part" --label "treehouse NixOS" --loader "$loader_bs" 2>&1); then
+    say "couldn't create a firmware entry for systemd-boot: $out"
+    exit 1
+  fi
+  ours=$(entries_for "$lower_loader")
+  if [ -z "$ours" ]; then
+    say "created a firmware entry for systemd-boot, but the firmware doesn't list it"
+    exit 1
+  fi
+  say "firmware entry: created Boot$(echo "$ours" | head -1) \"treehouse NixOS\" (first in the boot order)"
+fi
+mine=$(echo "$ours" | head -1)
+
+info=$(efibootmgr 2>/dev/null)
+order=$(printf '%s\n' "$info" | sed -n 's/^BootOrder: //p' | tr a-z A-Z)
+next=$(printf '%s\n' "$info" | sed -n 's/^BootNext: //p')
+[ -n "$next" ] && say "BootNext is $next (a one-time boot): left alone"
+pos() { printf '%s\n' "$order" | tr , '\n' | grep -nx "$1" | head -1 | cut -d: -f1; }
+first_ours=""
+for e in $ours; do
+  p=$(pos "$e"); [ -n "$p" ] || continue
+  if [ -z "$first_ours" ] || [ "$p" -lt "$first_ours" ]; then first_ours=$p; fi
+done
+reorder=""
+if [ -z "$first_ours" ]; then
+  reorder="it wasn't in the boot order"
+elif [ -n "$lower_old" ]; then
+  for e in $(entries_for "$lower_old"); do
+    p=$(pos "$e")
+    if [ -n "$p" ] && [ "$p" -lt "$first_ours" ]; then reorder="Boot$e (the old system's loader) was ahead of it"; break; fi
+  done
+fi
+if [ -n "$reorder" ]; then
+  new=$({ echo "$mine"; printf '%s\n' "$order" | tr , '\n' | grep -vx "$mine"; } | grep . | paste -sd,)
+  if efibootmgr --bootorder "$new" >/dev/null 2>&1; then
+    say "boot order: Boot$mine first ($reorder): $new"
+  else
+    say "couldn't put Boot$mine first in the boot order ($reorder)"
+    rc=1
+  fi
+else
+  say "firmware entry: Boot$mine, boot order ${order:-empty}"
+fi
+exit $rc

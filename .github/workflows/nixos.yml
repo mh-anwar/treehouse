@@ -27,6 +27,8 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
       - name: flake evaluates; a typical machine, the rescue system and the tools build
-        run: nix build -L --no-link .#checks.x86_64-linux.eval-sample .#rescue .#setup
+        run: nix build -L --no-link .#checks.x86_64-linux.eval-sample .#checks.x86_64-linux.eval-converted-uefi .#rescue .#setup
       - name: the rescue system boots, takes its keys from the EFI partition, retries bad versions
         run: nix build -L --no-link .#checks.x86_64-linux.vm-rescue-image
+      - name: a drive moved to another PC (empty NVRAM) boots NixOS, not the old system's loader
+        run: nix build -L --no-link .#checks.x86_64-linux.vm-moved-drive
