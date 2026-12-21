@@ -279,7 +279,7 @@ def prepare(a):
             data.append({"mount": tgt, "uuid": uuid, "fstype": fst})
     binds = list(BINDS)
     vols = [v for v in (os.listdir("/var/lib/docker/volumes") if os.path.isdir("/var/lib/docker/volumes") else [])
-            if v != "metadata.db"]
+            if v not in ("metadata.db", "backingFsBlockDev")]
     if sh(["docker", "ps", "-aq"]).stdout.strip() or vols:
         binds.append("/var/lib/docker")   # people's containers and databases come along
     ids = {}

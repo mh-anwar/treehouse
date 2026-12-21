@@ -351,7 +351,7 @@ let
           with subtest("12. treehouse-switch: a change that cuts SSH from outside is switched back by itself"):
               t0 = time.time()
               machine.succeed(f"treehouse-switch --system {fwcut} --confirm --timeout 60 --no-wait")
-              machine.wait_until_succeeds("test \"$(cat /etc/treehouse-test-generation)\" = fwcut", timeout=120)
+              machine.wait_until_succeeds("nft list ruleset | grep -q 192.0.2.0/24", timeout=120)
               print(f"switched to the bad version after {time.time()-t0:.0f}s")
               lan.fail(f"{SSH} root@192.168.1.2 true")
               machine.wait_until_succeeds("treehouse-switch status | grep -q '\"state\": \"rolled-back\"'", timeout=300)
