@@ -51,7 +51,7 @@ in
     wantedBy = [ "multi-user.target" ];
     before = [ "sshd.service" ];
     after = [ "systemd-udev-settle.service" "local-fs.target" ];
-    path = with pkgs; [ util-linux coreutils gnugrep gawk ];
+    path = with pkgs; [ util-linux coreutils gnugrep gawk lvm2 systemd ];
     serviceConfig = { Type = "oneshot"; RemainAfterExit = true; StandardOutput = "journal+console"; };
     script = ''
       mkdir -p /root/.ssh /run/treehouse-esp
@@ -66,17 +66,30 @@ in
           fi
         done
         [ -s /root/.ssh/authorized_keys ] && break
+        # a legacy-BIOS machine moved in place keeps them on its /boot partition, in nixos/authorized_keys
+        for dev in $(lsblk -nrpo NAME,FSTYPE | awk '$2=="ext4"||$2=="ext2"||$2=="xfs"{print $1}'); do
+          if mount -o ro "$dev" /run/treehouse-esp 2>/dev/null; then
+            if [ -s /run/treehouse-esp/nixos/authorized_keys ] && [ -f /run/treehouse-esp/nixos/grub/entries.cfg ]; then
+              grep -E '^(ssh-|ecdsa-|sk-)' /run/treehouse-esp/nixos/authorized_keys >> /root/.ssh/authorized_keys
+            fi
+            umount /run/treehouse-esp
+          fi
+        done
+        [ -s /root/.ssh/authorized_keys ] && break
         sleep 2
       done
-      # the machine's Tailscale identity, read-only (see tailscaled above)
+      # the machine's Tailscale identity, read-only (see tailscaled above); its root may be on LVM
+      vgchange -ay --sysinit >/dev/null 2>&1 || true
+      udevadm settle --timeout=20 2>/dev/null || true
       mkdir -p /run/treehouse-root /run/treehouse-ts; chmod 700 /run/treehouse-ts
       for dev in $(lsblk -nrpo NAME,FSTYPE | awk '$2=="ext4"||$2=="xfs"||$2=="btrfs"{print $1}'); do
         mount -o ro "$dev" /run/treehouse-root 2>/dev/null || continue
-        for st in var/lib/tailscale/tailscaled.state nixos/var/lib/tailscale/tailscaled.state; do
-          if [ -s "/run/treehouse-root/$st" ] && [ ! -e /run/treehouse-ts/tailscaled.state ]; then
-            cp "/run/treehouse-root/$st" /run/treehouse-ts/tailscaled.state
-          fi
-        done
+        # a machine moved in place has two copies (the old system's, NixOS's): the one used last
+        newest=$(ls -t /run/treehouse-root/var/lib/tailscale/tailscaled.state \
+                   /run/treehouse-root/nixos/var/lib/tailscale/tailscaled.state 2>/dev/null | head -n1)
+        if [ -n "$newest" ] && [ -s "$newest" ] && [ ! -e /run/treehouse-ts/tailscaled.state ]; then
+          cp "$newest" /run/treehouse-ts/tailscaled.state
+        fi
         umount /run/treehouse-root
       done
       sort -u -o /root/.ssh/authorized_keys /root/.ssh/authorized_keys 2>/dev/null || true
@@ -139,7 +152,7 @@ in
   networking.nftables.enable = true;
   services.openssh.openFirewall = false;
 
-  boot.kernelModules = nicModules ++ [ "lpc_ich" "i2c_i801" "iTCO_wdt" "sp5100_tco" ];
+  boot.kernelModules = nicModules ++ [ "lpc_ich" "i2c_i801" "iTCO_wdt" "sp5100_tco" "dm_mod" ];
   boot.initrd.kernelModules = [ "lpc_ich" "i2c_i801" "iTCO_wdt" "sp5100_tco" ];
   systemd.settings.Manager = { RuntimeWatchdogSec = "60s"; RebootWatchdogSec = "5min"; };
   boot.kernelParams = [ "panic=10" "softlockup_panic=1" "nmi_watchdog=panic" ];

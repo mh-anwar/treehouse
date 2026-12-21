@@ -115,6 +115,15 @@ in
       default = 1000;
       description = "The owner account's uid (setup keeps the one the account already has).";
     };
+
+    ownerSubIdStart = mkOption {
+      type = types.int;
+      default = 100000;
+      description = ''
+        First of the owner's 65536 subordinate uids and gids (rootless containers). A converted machine keeps the
+        old system's value, so files its rootless containers made keep their owners.
+      '';
+    };
   };
 
   config = lib.mkIf cfg.enable {

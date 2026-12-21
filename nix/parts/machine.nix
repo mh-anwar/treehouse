@@ -68,6 +68,11 @@ in
     hardware.cpu.intel.updateMicrocode = lib.mkDefault (pkgs.stdenv.hostPlatform.isx86);
     hardware.cpu.amd.updateMicrocode = lib.mkDefault (pkgs.stdenv.hostPlatform.isx86);
     services.journald.settings.Journal = { SystemMaxUse = "2G"; Compress = true; };
+    # SATA links at full speed (sharedbox-tune's starting policy on other distros): the kernel's default here,
+    # med_power_with_dipm, is what made used SATA SSDs drop off the bus under load on this fleet's chipsets
+    services.udev.extraRules = ''
+      SUBSYSTEM=="scsi_host", KERNEL=="host*", TEST=="link_power_management_policy", RUN+="${pkgs.runtimeShell} -c 'echo max_performance > /sys%p/link_power_management_policy 2>/dev/null || :'"
+    '';
 
     # extra disks: never formatted; a missing one never stops a boot
     fileSystems = lib.listToAttrs (map (d: lib.nameValuePair d.mountPoint {

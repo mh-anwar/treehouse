@@ -446,6 +446,11 @@ def check_grubenv(problems, details):
 
 def check(cfg, repair=False, why=""):
     """-> (ok, result dict). ok: no fatal problem left."""
+    if nixos():
+        # the boot chain is the NixOS configuration's. On a legacy-BIOS machine moved in place /boot is the old
+        # system's partition: its kernels, GRUB menu and startup images are never checked or rebuilt from here
+        # (docs/nixos.md 7.1)
+        return True, {"ok": True, "problems": [], "note": "NixOS: the boot chain is the NixOS configuration's"}
     problems, details, fixed = [], {}, []
     kv = kernels()
     details["kernels"] = kv
@@ -604,6 +609,8 @@ def rebuild_initrd(kver):
 
 
 def update_grub():
+    if nixos():   # never on NixOS: /boot/grub may be another system's (a machine moved in place)
+        return False
     with boot_lock() as got:
         if not got:
             warn("GRUB's menu wasn't rebuilt: another rebuild is still running")
@@ -633,6 +640,8 @@ def clean_stale_temp(now=None):
 def free_boot_space():
     """/boot is nearly full: drop treehouse's own generic images for kernels other than the newest (they are
     rebuilt when there's room). Never touches the distribution's files."""
+    if nixos():
+        return False
     kv = kernels()
     gone = False
     for f in glob.glob(os.path.join(GENERIC_DIR, "initrd-generic-*.img")):
@@ -1208,7 +1217,7 @@ def cmd_update_gate(cfg, a):
 # ================================================================ after a boot
 
 def grubenv(*args):
-    if not os.path.exists(GRUBENV):
+    if nixos() or not os.path.exists(GRUBENV):   # NixOS keeps its own counter (recovery.nix)
         return False
     code, _, err = run(["grub-editenv", GRUBENV, *args], 20)
     if code != 0:

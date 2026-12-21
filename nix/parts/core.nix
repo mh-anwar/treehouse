@@ -154,8 +154,9 @@ lib.mkIf cfg.enable (lib.mkMerge [ {
         ++ lib.optional config.virtualisation.docker.enable "docker";
       openssh.authorizedKeys.keys = cfg.ownerKeys;
       shell = pkgs.bashInteractive;
-      subUidRanges = [ { startUid = 100000; count = 65536; } ];
-      subGidRanges = [ { startGid = 100000; count = 65536; } ];
+      # a converted machine keeps the owner's old range: files of rootless containers are owned by those ids
+      subUidRanges = [ { startUid = cfg.ownerSubIdStart; count = 65536; } ];
+      subGidRanges = [ { startGid = cfg.ownerSubIdStart; count = 65536; } ];
     };
     root.openssh.authorizedKeys.keys = cfg.ownerKeys;
   };
@@ -196,7 +197,9 @@ lib.mkIf cfg.enable (lib.mkMerge [ {
         [ -f /var/lib/treehouse/$kind.runtime ] && cat /var/lib/treehouse/$kind.runtime > "$tmp"
         while IFS=: read -r name start count; do
           uid=$(getent passwd "$name" | cut -d: -f3)
-          [ -n "$uid" ] && [ "$uid" -ge 2000 ] && [ "$uid" -le 59999 ] || continue
+          # every account made at runtime or carried over (friends from 2000, other people's accounts from 1000),
+          # not the owner (declared above)
+          [ -n "$uid" ] && [ "$uid" -ge 1000 ] && [ "$uid" -le 59999 ] && [ "$name" != ${lib.escapeShellArg cfg.owner} ] || continue
           grep -q "^$name:" "$tmp" || echo "$name:$start:$count" >> "$tmp"
         done < /etc/$kind
         install -m 0644 "$tmp" /var/lib/treehouse/$kind.runtime; rm -f "$tmp"

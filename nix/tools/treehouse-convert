@@ -6,6 +6,12 @@ loader goes onto the existing EFI partition next to the old one, and the firmwar
 until `promote`: every check boots NixOS (or the rescue system) for ONE boot (firmware BootNext), so any failure,
 hang or reboot lands in the old system again.
 
+On a legacy-BIOS machine (docs/nixos.md 7.1) the old system's GRUB stays the boot loader and nothing is ever
+written to an MBR or a bios_grub partition: NixOS's kernels and its own entries file go into /boot/nixos on the old
+/boot partition, the old grub.cfg sources that file (/etc/grub.d/43_treehouse-nixos), and each check is ONE boot
+through GRUB's next_entry. `promote` makes NixOS's entries choose NixOS by default (treehouse's GRUB boot counter
+decides when to fall back to the last good version and then to the old system).
+
   treehouse-convert harden
         make the old system a safe place to fall back to, before anything else: kernel panics and a stuck early
         boot reboot (panic=10 on its kernel command line), GRUB never waits forever after a failed boot, the
@@ -35,6 +41,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import time
 
 ROOT = "/nixos"
 ESP_FALLBACK_SAVE = "treehouse/fallback-before-nixos"
@@ -46,6 +53,25 @@ BINDS = ["/home", "/srv", "/etc/sharedbox", "/var/lib/sharedbox", "/opt/sharedbo
 GRUB_DROPIN = "/etc/default/grub.d/95-treehouse-convert.cfg"
 SB_VAR = "/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"
 DEFAULT_URL = "github:mh-anwar/treehouse"
+# legacy BIOS (docs/nixos.md 7.1)
+GRUB_D_NIXOS = "/etc/grub.d/43_treehouse-nixos"
+GRUB_CFG = "/boot/grub/grub.cfg"
+GRUBENV = "/boot/grub/grubenv"
+GRUB_COUNTER = "/etc/grub.d/01_treehouse-fallback"   # treehouse's boot counter (remote recovery, th_try)
+BOOT_DIR = "nixos"                                   # NixOS's folder on the /boot partition
+BIOS_IDS = {"loader": "treehouse-nixos-previous", "rescue": "treehouse-nixos-rescue", "nixos": "treehouse-nixos"}
+RESCUE_MB, VERSION_MB = 350, 70                       # the rescue system; one version's kernel + initrd
+BOOT_RESERVE_MB = 500                                 # free for the old system's own kernel updates (converted.nix)
+BOOT_LOCK = "/run/lock/treehouse-recovery-boot.lock"  # sharedbox-recovery's: one writer of GRUB's menu at a time
+NIXOS_BOOT_STATE = "/var/lib/treehouse/boot"          # NixOS's boot state (recovery.nix): promoted, healthy.log
+COUNTER_UNIT = "/etc/systemd/system/treehouse-convert-counter.service"
+COUNTER_SEEN = "/var/lib/treehouse-convert-counter.txt"  # grubenv as a normal boot of the old system found it
+FALLBACK_UNIT = "/etc/systemd/system/treehouse-nixos-fallback.service"
+FALLBACK_SCRIPT = "/usr/lib/treehouse-convert/nixos-fallback"
+
+
+def bios():
+    return not os.path.isdir("/sys/firmware/efi")
 
 
 def say(msg):
@@ -57,7 +83,10 @@ def die(msg):
 
 
 def sh(cmd, check=False, **kw):
-    r = subprocess.run(cmd, capture_output=True, text=True, **kw)
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, **kw)
+    except FileNotFoundError:   # a tool this machine doesn't have (docker, efibootmgr): an answer, not a crash
+        r = subprocess.CompletedProcess(cmd, 127, "", f"{cmd[0]}: not found")
     if check and r.returncode != 0:
         die(f"{' '.join(cmd)} failed: {r.stderr.strip() or r.stdout.strip()}")
     return r
@@ -73,6 +102,11 @@ def run(cmd, **kw):
 
 def nix_str(s):
     return json.dumps(s)
+
+
+def nix_indented(s):
+    """A line inside a Nix ''...'' string: '' and ${ are escaped."""
+    return s.replace("''", "'''").replace("${", "''${")
 
 
 def findmnt(target, field):
@@ -180,7 +214,9 @@ def configs(facts, url):
          "    ownerPasswordlessSudo = true;",
          "    network.enable = true;  # the old system's network setup doesn't come along: treehouse's runs it",
          f"    memory.swapSizeGB = {facts['swap_gb']};",
-         f"    recovery.generations = {facts['generations']};  # EFI partition: {facts['esp_mb']} MB"]
+         f"    recovery.generations = {facts['generations']};  # "
+         + (f"/boot partition: {facts['boot_mb']} MB, shared with the old system" if facts.get("boot_mode") == "bios"
+            else f"EFI partition: {facts.get('esp_mb')} MB")]
     if facts["keys"]:
         L.append("    ownerKeys = [")
         L += [f"      {nix_str(k)}" for k in facts["keys"]]
@@ -197,62 +233,326 @@ def configs(facts, url):
         for d in facts["data"]:
             L.append(f"      {{ mountPoint = {nix_str(d['mount'])}; uuid = {nix_str(d['uuid'])}; fsType = {nix_str(d['fstype'])}; }}")
         L.append("    ];")
+    if facts.get("owner_subid") and facts["owner_subid"] != 100000:
+        L.append(f"    ownerSubIdStart = {facts['owner_subid']};  # the owner's subordinate ids on the old system")
     L += ["    converted = {",
           "      enable = true;",
           f"      device = {nix_str('/dev/disk/by-uuid/' + facts['root_uuid'])};",
-          f"      fsType = {nix_str(facts['root_fstype'])};",
-          f"      espDevice = {nix_str('/dev/disk/by-uuid/' + facts['esp']['uuid'])};",
-          "      promoted = false;  # treehouse-convert promote sets this once NixOS has proven itself",
+          f"      fsType = {nix_str(facts['root_fstype'])};"]
+    if facts.get("boot_mode") == "bios":
+        b = facts["boot"]
+        L += ['      boot = "bios";  # legacy BIOS: the old GRUB stays the boot loader (docs/nixos.md 7.1)',
+              f"      bootDevice = {nix_str('/dev/disk/by-uuid/' + b['uuid'])};  # the old /boot partition",
+              f"      bootFsType = {nix_str(b['fstype'])};"]
+        if facts.get("previous"):
+            p = facts["previous"]
+            L += ["      previousLinux = {",
+                  f"        kernel = {nix_str(p['kernel'])};",
+                  f"        initrd = {nix_str(p['initrd'])};",
+                  f"        args = {nix_str(p['args'])};",
+                  "      };"]
+    else:
+        L.append(f"      espDevice = {nix_str('/dev/disk/by-uuid/' + facts['esp']['uuid'])};")
+    L += ["      promoted = false;  # treehouse-convert promote sets this once NixOS has proven itself",
           "      binds = [ " + " ".join(nix_str(b) for b in facts["binds"]) + " ];"]
-    if facts["prev_loader"]:
+    if facts.get("prev_loader"):
         L.append(f"      previousLoader = {nix_str(facts['prev_loader'])};")
-    L += ["    };", "  };", "}", ""]
+    L += ["    };", "  };"]
+    if facts.get("sudoers"):
+        L += ["  # carried from the old system's /etc/sudoers.d", "  security.sudo.extraConfig = ''"]
+        L += ["    " + nix_indented(ln) for ln in facts["sudoers"]]
+        L += ["  '';"]
+    L += ["}", ""]
     return flake, "\n".join(L)
 
 
-def carry_accounts(owner_uid):
-    """passwd/group/shadow lines for the owner and every friend account (uid 2000-59999), with the real bash
-    path NixOS needs; their subuid/subgid ranges and linger."""
-    lo, hi = 2000, 59999
+def carry_accounts(owner_uid, etc="/etc"):
+    """passwd/group/shadow lines for every person's account (the owner, other admins from uid 1000, friends from
+    2000), with the real bash path NixOS needs; Debian's `sudo` group membership becomes NixOS's `wheel`."""
+    lo, hi = 1000, 59999
     keep_users = []
-    keep_owner = pwd.getpwuid(owner_uid).pw_name
+    keep_owner = None
     passwd = []
-    for line in open("/etc/passwd"):
+    for line in open(f"{etc}/passwd"):
         p = line.rstrip("\n").split(":")
         if len(p) < 7:
             continue
         uid = int(p[2])
-        if uid == owner_uid or lo <= uid <= hi:
+        if uid == owner_uid:
+            keep_owner = p[0]
+        if (uid == owner_uid or lo <= uid <= hi) and not p[0].startswith("nixbld"):
             if p[6] in ("/bin/bash", "/usr/bin/bash"):
                 p[6] = "/run/current-system/sw/bin/bash"
             elif p[6].endswith("nologin"):
                 p[6] = "/run/current-system/sw/bin/nologin"
             keep_users.append(p[0])
             passwd.append(":".join(p))
-    shadow = [ln.rstrip("\n") for ln in open("/etc/shadow") if ln.split(":", 1)[0] in keep_users]
+    shadow = [ln.rstrip("\n") for ln in open(f"{etc}/shadow") if ln.split(":", 1)[0] in keep_users]
     # groups: each carried account's own group, plus memberships (by name) in the groups NixOS will have
     shared_groups = {"friends", "ssh-users", "sbshared", "docker", "kvm"}
     group = []
-    for line in open("/etc/group"):
+    wheel = []
+    for line in open(f"{etc}/group"):
         g = line.rstrip("\n").split(":")
         if len(g) < 4:
             continue
         gid = int(g[2])
         members = [m for m in g[3].split(",") if m in keep_users]
-        if gid == owner_uid or lo <= gid <= hi:
-            group.append(":".join(g[:3] + [",".join(members)]))
-        elif g[0] in shared_groups:
+        if g[0] in shared_groups:
             # NixOS declares these groups (its gid wins) and keeps the members it finds that it doesn't declare
             group.append(":".join([g[0], "x", g[2], ",".join(m for m in members if m != keep_owner)]))
+        elif g[0] in ("sudo", "wheel", "admin"):
+            wheel += [m for m in members if m != keep_owner and m not in wheel]
+        elif g[0].startswith("nixbld"):
+            continue
+        elif gid == owner_uid or lo <= gid <= hi:
+            group.append(":".join(g[:3] + [",".join(members)]))
+    if wheel:
+        group.append("wheel:x:1:" + ",".join(wheel))
     return keep_users, passwd, shadow, group
+
+
+def owner_subid(owner, etc="/etc"):
+    """The first of the owner's subordinate uids on the old system (rootless containers' files are owned by them)."""
+    try:
+        for line in open(f"{etc}/subuid"):
+            p = line.strip().split(":")
+            if len(p) == 3 and p[0] == owner:
+                return int(p[1])
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def extra_sudoers(owner, d="/etc/sudoers.d"):
+    """Rules in /etc/sudoers.d that aren't treehouse's own or the owner's passwordless sudo (NixOS gets that from
+    ownerPasswordlessSudo): carried verbatim into treehouse.nix."""
+    out = []
+    try:
+        names = sorted(os.listdir(d))
+    except OSError:
+        return out
+    owner_all = re.compile(rf"^{re.escape(owner)}\s+ALL\s*=\s*\(ALL(:ALL)?\)\s+NOPASSWD:\s*ALL$")
+    for n in names:
+        # sudo itself skips names with a dot or ending in ~
+        if n == "README" or n.startswith(("sharedbox", "treehouse")) or "." in n or n.endswith("~"):
+            continue
+        try:
+            text = open(os.path.join(d, n)).read()
+        except OSError:
+            continue
+        if "managed by treehouse" in text:
+            continue
+        lines = [ln.rstrip() for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+        lines = [ln for ln in lines if not owner_all.match(ln.strip())]
+        if lines:
+            out.append(f"# {d}/{n}")
+            out += lines
+    return out
+
+
+def boot_info():
+    """The /boot partition of a legacy-BIOS machine: GRUB reads its configuration and grubenv from there."""
+    if findmnt("/boot", "TARGET") != "/boot":
+        die("/boot isn't a partition of its own: on a BIOS machine NixOS's boot files go onto the /boot partition "
+            "the old GRUB reads (a /boot inside the root filesystem isn't supported)")
+    dev = findmnt("/boot", "SOURCE")
+    fstype = findmnt("/boot", "FSTYPE")
+    if fstype not in ("ext2", "ext3", "ext4"):
+        die(f"/boot is {fstype}; GRUB's one-time boots need an ext2/3/4 /boot it can write its environment block on")
+    if sh(["lsblk", "-no", "TYPE", dev]).stdout.strip() != "part":
+        die("/boot isn't a plain partition (GRUB can't write its environment block on LVM, RAID or encryption)")
+    return {"dev": dev, "uuid": blkid(dev, "UUID"), "fstype": fstype}
+
+
+def boot_space(boot="/boot"):
+    """(size MB, MB the old system uses, versions that fit) on the /boot partition."""
+    st = os.statvfs(boot)
+    size = st.f_blocks * st.f_frsize // (1024 * 1024)
+    used = 0
+    for dp, dirs, files in os.walk(boot):
+        if dp == boot and BOOT_DIR in dirs:
+            dirs.remove(BOOT_DIR)
+        for f in files:
+            try:
+                used += os.lstat(os.path.join(dp, f)).st_size
+            except OSError:
+                pass
+    used //= 1024 * 1024
+    # the old system's own kernel updates need room for one more of its kernels (~200 MB with treehouse's generic
+    # initrd, as much again for their temporary copies) next to what it has
+    fit = (size - used - BOOT_RESERVE_MB - RESCUE_MB) // VERSION_MB
+    return size, used, max(0, min(10, fit))
+
+
+def previous_linux(boot="/boot"):
+    """The old system as an entry of NixOS's own: its /vmlinuz and /initrd.img (kept on its newest kernel by the
+    distribution) with the command line it booted with now."""
+    if not (os.path.exists(f"{boot}/vmlinuz") and os.path.exists(f"{boot}/initrd.img")):
+        return None
+    # not the words NixOS's entries add (prepare may run on a boot that came through them)
+    args = [w for w in grub_cmdline().split()
+            if not w.startswith(("BOOT_IMAGE=", "initrd=", "treehouse.grub=", "treehouse.try=", "treehouse.once="))]
+    return {"kernel": "/vmlinuz", "initrd": "/initrd.img", "args": " ".join(args)}
+
+
+def grub_d_script(uuid):
+    return f"""#!/bin/sh
+# treehouse-convert (docs/nixos.md 7.1): NixOS's own boot entries, which NixOS rewrites in
+# /boot/{BOOT_DIR}/grub/entries.cfg at every change. Sourced (not configfile), so they join this menu and see
+# boot_once, th_try and default. Until NixOS is promoted that file chooses nothing: NixOS boots only when
+# grub-reboot (next_entry) names one of its entries. Remove this file and run update-grub to take NixOS out.
+cat <<'EOF'
+if search --no-floppy --fs-uuid --set=th_nixos_dev {uuid}; then
+  if [ -f "(${{th_nixos_dev}})/{BOOT_DIR}/grub/entries.cfg" ]; then
+    source "(${{th_nixos_dev}})/{BOOT_DIR}/grub/entries.cfg"
+  fi
+fi
+EOF
+"""
+
+
+def strip_block(cfg_text, name=GRUB_D_NIXOS):
+    """grub.cfg without the block one /etc/grub.d script made (grub-mkconfig marks it ### BEGIN/END ###)."""
+    return re.sub(rf"\n### BEGIN {re.escape(name)} ###\n.*?### END {re.escape(name)} ###\n", "\n", cfg_text,
+                  flags=re.S)
+
+
+FALLBACK_SH = r'''#!/bin/sh
+# treehouse-convert (docs/nixos.md 7.1): this boot of the old system came through NixOS's boot entries. When GRUB's
+# boot counter chose it (treehouse.try=3: NixOS's current and last good versions both failed to come up), it is a
+# fallback: the scheduled restarts would only go back into the failing NixOS, so they are held for this boot, and
+# the owner hears about it. A one-time boot (treehouse-convert next-boot loader) changes nothing.
+cmd=" $(cat /proc/cmdline) "
+case "$cmd" in *" treehouse.grub=previous "*) ;; *) exit 0 ;; esac
+case "$cmd" in *" treehouse.once=true "*|*" treehouse.try= "*) exit 0 ;; esac
+case "$cmd" in *" treehouse.try="*) ;; *) exit 0 ;; esac
+systemctl stop sharedbox-reboot.timer sharedbox-update-reboot.timer || true
+echo "NixOS failed to come up twice; the old system runs as the fallback; scheduled restarts held for this boot"
+exec /usr/bin/python3 -I - <<'PYEOF'
+import importlib.util
+from importlib.machinery import SourceFileLoader
+try:
+    ld = SourceFileLoader("th_recovery", "/usr/lib/sharedbox/sharedbox-recovery")
+    m = importlib.util.module_from_spec(importlib.util.spec_from_loader(ld.name, ld))
+    ld.exec_module(m)
+    cfg = m.config()
+    name = m.me(cfg)
+    boot = open("/proc/sys/kernel/random/boot_id").read().strip()
+    m.alert(cfg, "nixos-fallback", f"{name} is running its old Ubuntu: NixOS didn't come up",
+            f"Both NixOS versions on {name} (the current one and the last good one) failed to come up, so it "
+            "started the old Ubuntu by itself, with the same homes and data. It is reachable again. Its scheduled "
+            "restarts are held on this boot (they would go back into NixOS). Ask your agent to look: "
+            f"`treehouse-convert status` on {name}, and NixOS's log of the failed boots.",
+            level="high", aid=f"nixos-fallback:{name}:{boot}")
+except Exception as e:  # noqa: BLE001
+    print(f"couldn't alert the owner: {e!r}")
+PYEOF
+'''
+
+FALLBACK_UNIT_TEXT = f"""[Unit]
+Description=treehouse: the old system as NixOS's fallback (holds restarts, tells the owner)
+After=network-online.target
+Wants=network-online.target
+ConditionKernelCommandLine=treehouse.grub=previous
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart={FALLBACK_SCRIPT}
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def install_fallback_guard():
+    os.makedirs(os.path.dirname(FALLBACK_SCRIPT), exist_ok=True)
+    with open(FALLBACK_SCRIPT, "w") as f:
+        f.write(FALLBACK_SH)
+    os.chmod(FALLBACK_SCRIPT, 0o755)
+    with open(FALLBACK_UNIT, "w") as f:
+        f.write(FALLBACK_UNIT_TEXT)
+    run(["systemctl", "daemon-reload"])
+    run(["systemctl", "enable", os.path.basename(FALLBACK_UNIT)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def remove_fallback_guard():
+    if os.path.exists(FALLBACK_UNIT):
+        sh(["systemctl", "disable", os.path.basename(FALLBACK_UNIT)])
+        os.unlink(FALLBACK_UNIT)
+        sh(["systemctl", "daemon-reload"])
+    if os.path.exists(FALLBACK_SCRIPT):
+        os.unlink(FALLBACK_SCRIPT)
+
+
+class boot_lock:
+    """sharedbox-recovery's lock: its heal, kernel hook and restart gate also rebuild GRUB's menu."""
+
+    def __enter__(self):
+        import fcntl
+        os.makedirs(os.path.dirname(BOOT_LOCK), exist_ok=True)
+        self.fd = os.open(BOOT_LOCK, os.O_RDWR | os.O_CREAT, 0o600)
+        deadline = time.time() + 1800
+        while True:
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return self
+            except OSError:
+                if time.time() > deadline:
+                    die(f"{BOOT_LOCK} is held for over 30 minutes (a startup image rebuild?); try again later")
+                time.sleep(2)
+
+    def __exit__(self, *exc):
+        os.close(self.fd)
+
+
+def update_grub(**kw):
+    with boot_lock():
+        run(["update-grub"], **kw)
+
+
+def update_grub_checked():
+    """update-grub, then: the new grub.cfg is the old one plus our block (nothing else of the old system's menu
+    changed) and it parses; otherwise the old one goes back."""
+    with boot_lock():
+        return _update_grub_checked()
+
+
+def _update_grub_checked():
+    before = open(GRUB_CFG).read()
+    shutil.copy2(GRUB_CFG, GRUB_CFG + ".before-treehouse-nixos")
+    run(["update-grub"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    after = open(GRUB_CFG).read()
+    problem = None
+
+    def menu(t):   # grub-mkconfig puts a blank line between blocks: only the lines with something on them count
+        return [ln for ln in strip_block(t).splitlines() if ln.strip()]
+    if menu(after) != menu(before):
+        import difflib
+        d = "".join(difflib.unified_diff(strip_block(before).splitlines(True), strip_block(after).splitlines(True),
+                                         "before", "after", n=1))
+        problem = ("update-grub changed more of the old system's boot menu than treehouse's block (a kernel installed "
+                   "since its last update-grub?). Check it, run update-grub, then prepare again. Differences:\n" + d[:3000])
+    elif shutil.which("grub-script-check") and sh(["grub-script-check", GRUB_CFG]).returncode != 0:
+        problem = "the new grub.cfg doesn't parse"
+    if problem:
+        shutil.copy2(GRUB_CFG + ".before-treehouse-nixos", GRUB_CFG)
+        die(problem + " (the old grub.cfg is back)")
+    return after
+
+
+def grubenv_get(key):
+    out = sh(["grub-editenv", GRUBENV, "list"]).stdout
+    m = re.search(rf"^{re.escape(key)}=(.*)$", out, re.M)
+    return m.group(1) if m else ""
 
 
 def prepare(a):
     if os.geteuid() != 0:
         die("run as root")
-    if not os.path.isdir("/sys/firmware/efi"):
-        die("this machine doesn't boot with UEFI; converting needs it")
-    if secure_boot():
+    is_bios = bios()
+    if not is_bios and secure_boot():
         die("Secure Boot is on: the firmware would refuse NixOS's unsigned boot loader, and some firmware then "
             "waits for a key press. Turn Secure Boot off first (or don't convert this machine remotely)")
     if not hardened_ok(quiet=True):
@@ -264,14 +564,21 @@ def prepare(a):
     st = os.statvfs("/")
     if st.f_bavail * st.f_frsize < 20 * 1024 ** 3:   # the NixOS store (~10-15 GB with the dev tools) plus room
         die("less than 20 GB free on the root filesystem")
-    esp = esp_info()
-    ent = efi_entries()
+    if is_bios:
+        esp, ent, boot = None, None, boot_info()
+        boot_mb, old_mb, generations = boot_space()
+        if generations < 2:
+            die(f"/boot is too small: {boot_mb} MB with {old_mb} MB used by the old system; NixOS needs room for the "
+                f"rescue system ({RESCUE_MB} MB) and at least 2 versions ({VERSION_MB} MB each) while leaving {BOOT_RESERVE_MB} MB free")
+    else:
+        esp, ent, boot = esp_info(), efi_entries(), None
     pw = owner_account()
     host = socket.gethostname().split(".")[0]
     data = []
+    skip_mounts = ("/", "none", "swap") + ((esp["mount"],) if esp else ("/boot",))
     for line in sh(["findmnt", "-rn", "-o", "TARGET,SOURCE,FSTYPE", "--fstab"]).stdout.splitlines():
         tgt, src, fst = (line.split() + ["", "", ""])[:3]
-        if tgt in ("/", esp["mount"], "none", "swap") or not tgt.startswith("/") or fst in ("swap", "vfat", "tmpfs"):
+        if tgt in skip_mounts or not tgt.startswith("/") or fst in ("swap", "vfat", "tmpfs"):
             continue
         dev = sh(["findmnt", "-no", "SOURCE", tgt]).stdout.strip() or src
         uuid = blkid(dev, "UUID") if dev.startswith("/dev/") else ""
@@ -282,6 +589,12 @@ def prepare(a):
             if v not in ("metadata.db", "backingFsBlockDev")]
     if sh(["docker", "ps", "-aq"]).stdout.strip() or vols:
         binds.append("/var/lib/docker")   # people's containers and databases come along
+    for b in a.bind or []:
+        b = os.path.normpath(b)
+        if not os.path.isdir(b) or findmnt(b, "TARGET") == b and b != "/":
+            die(f"--bind {b}: must be a folder of the root filesystem")
+        if b not in binds:
+            binds.append(b)
     ids = {}
     for key, name, kind in (("sharedbox", "sharedbox", "u"), ("sbshared", "sbshared", "u"),
                             ("sharedboxGroup", "sharedbox", "g"), ("sbsharedGroup", "sbshared", "g"),
@@ -295,15 +608,21 @@ def prepare(a):
     mem_gb = int(open("/proc/meminfo").readline().split()[1]) // (1024 * 1024)
     facts = {
         "host": host, "tz": (sh(["timedatectl", "show", "-p", "Timezone", "--value"]).stdout.strip() or "UTC"),
-        "owner": pw.pw_name, "owner_uid": pw.pw_uid, "keys": keys_of(pw.pw_dir),
+        "owner": pw.pw_name, "owner_uid": pw.pw_uid, "keys": keys_of(pw.pw_dir), "owner_subid": owner_subid(pw.pw_name),
         "wired": wired, "swap_gb": min(16, max(4, mem_gb // 4)),
         "mitigations_off": (conf_get("TUNE_CPU_MITIGATIONS") or "").lower() == "off"
                            or "mitigations=off" in open("/proc/cmdline").read(),
-        "data": data, "root_uuid": blkid(root_dev, "UUID"), "root_fstype": root_fstype, "esp": esp,
-        "prev_loader": previous_loader(ent), "binds": binds, "ids": ids,
+        "data": data, "root_uuid": blkid(root_dev, "UUID"), "root_fstype": root_fstype,
+        "root_on_lvm": sh(["lsblk", "-no", "TYPE", root_dev]).stdout.strip().splitlines()[:1] == ["lvm"],
+        "binds": binds, "ids": ids, "sudoers": extra_sudoers(pw.pw_name),
         "wifi": os.path.exists("/etc/sharedbox/wifi/wpa_supplicant.conf"),
-        "esp_mb": esp_size_mb(esp["mount"]), "generations": generations_for(esp_size_mb(esp["mount"])),
+        "boot_mode": "bios" if is_bios else "uefi",
     }
+    if is_bios:
+        facts.update({"boot": boot, "boot_mb": boot_mb, "generations": generations, "previous": previous_linux()})
+    else:
+        facts.update({"esp": esp, "prev_loader": previous_loader(ent), "esp_mb": esp_size_mb(esp["mount"]),
+                      "generations": generations_for(esp_size_mb(esp["mount"]))})
     say("this machine")
     print(json.dumps({k: v for k, v in facts.items() if k != "keys"}, indent=1))
     print(f"    owner keys: {len(facts['keys'])}")
@@ -370,6 +689,8 @@ def prepare(a):
         shutil.copy2("/root/.ssh/authorized_keys", f"{ROOT}/root/.ssh/authorized_keys")
     for d in binds:   # mount points for the shared folders
         os.makedirs(f"{ROOT}{d}", exist_ok=True)
+    os.makedirs(f"{ROOT}/tmp", exist_ok=True)
+    os.chmod(f"{ROOT}/tmp", 0o1777)
     if os.path.isdir("/var/lib/tailscale"):
         os.makedirs(f"{ROOT}/var/lib", exist_ok=True)
         run(["rsync", "-a", "--delete", "/var/lib/tailscale/", f"{ROOT}/var/lib/tailscale/"])
@@ -383,27 +704,24 @@ def prepare(a):
     sh(["python3", "-c", "import sys; sys.path.insert(0, '/usr/lib/sharedbox'); import sbcommon as sb; "
         f"sb.set_config({{'REBOOT_HOLD_UNTIL': '{hold}'}}); sb.reboot_hold_reconcile(sb.load_config())"])
 
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    os.makedirs("/var/backups", exist_ok=True)
+    keys = sorted(set(facts["keys"]) | set(keys_of("/root")))
+    if is_bios:
+        prepare_bios(facts, system, keys, stamp)
+        return 0
+
     say("EFI partition: saving the old fallback loader, then systemd-boot and the NixOS entries")
     espm = esp["mount"]
     # the NixOS initrds on it carry early-boot SSH's host key: readable by root only, here too (NixOS mounts it so)
     sh(["mount", "-o", "remount,umask=0077", espm])
     before_files = esp_hashes(espm)
-    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-    os.makedirs("/var/backups", exist_ok=True)
     run(["tar", "-C", espm, "-czf", f"/var/backups/esp-before-nixos-{stamp}.tar.gz", "."])
     save = f"{espm}/{ESP_FALLBACK_SAVE}"
     if os.path.isdir(f"{espm}/EFI/BOOT") and not os.path.isdir(save):
         shutil.copytree(f"{espm}/EFI/BOOT", save)
-    os.makedirs(f"{ROOT}/boot", exist_ok=True)
-    run(["mount", "--bind", espm, f"{ROOT}/boot"])
-    try:
-        enter = shutil.which("nixos-enter") or die("nixos-enter not found (it comes with this tool's package)")
-        run([enter, "--root", ROOT, "--", "/run/current-system/sw/bin/env", "NIXOS_INSTALL_BOOTLOADER=1",
-             "/nix/var/nix/profiles/system/bin/switch-to-configuration", "boot"])
-    finally:
-        sh(["umount", f"{ROOT}/boot"])
+    install_bootloader(espm)
     # the rescue system takes its SSH keys from the EFI partition (NixOS keeps this file current once it runs)
-    keys = sorted(set(facts["keys"]) | set(keys_of("/root")))
     os.makedirs(f"{espm}/treehouse", exist_ok=True)
     with open(f"{espm}/treehouse/authorized_keys", "w") as f:
         f.write("\n".join(keys) + "\n")
@@ -429,6 +747,88 @@ def prepare(a):
         json.dump(state, f, indent=1)
     say("prepared. The old system stays the default. Next, one boot at a time:")
     print("    treehouse-convert next-boot loader && systemctl reboot   (back here by itself)")
+    print("    treehouse-convert next-boot rescue && systemctl reboot   (RAM only; back here after 30 min unless claimed)")
+    print("    treehouse-convert next-boot nixos  && systemctl reboot   (NixOS on trial)")
+
+
+def install_bootloader(mnt):
+    """NixOS's own boot loader install (switch-to-configuration boot) inside /nixos, with the boot partition at
+    /nixos/boot."""
+    os.makedirs(f"{ROOT}/boot", exist_ok=True)
+    run(["mount", "--bind", mnt, f"{ROOT}/boot"])
+    try:
+        enter = shutil.which("nixos-enter") or die("nixos-enter not found (it comes with this tool's package)")
+        run([enter, "--root", ROOT, "--", "/run/current-system/sw/bin/env", "NIXOS_INSTALL_BOOTLOADER=1",
+             "/nix/var/nix/profiles/system/bin/switch-to-configuration", "boot"])
+    finally:
+        sh(["umount", f"{ROOT}/boot"])
+
+
+def boot_hashes(boot="/boot"):
+    """sha256 of every file of the old system on /boot (not NixOS's folder; not grub.cfg and grubenv, which are
+    checked their own way)."""
+    import hashlib
+    out = {}
+    for d, dirs, files in os.walk(boot):
+        if d == boot and BOOT_DIR in dirs:
+            dirs.remove(BOOT_DIR)
+        for f in files:
+            p = os.path.join(d, f)
+            rel = os.path.relpath(p, boot)
+            if rel in ("grub/grub.cfg", "grub/grubenv", "grub/grub.cfg.before-treehouse-nixos") or os.path.islink(p):
+                continue
+            with open(p, "rb") as fh:
+                out[rel] = hashlib.sha256(fh.read()).hexdigest()
+    return out
+
+
+def prepare_bios(facts, system, keys, stamp):
+    """Legacy BIOS: NixOS's files into /boot/nixos, one sourced block in the old grub.cfg. No MBR is touched."""
+    say("/boot: a copy of it first, then NixOS's kernels and entries into /boot/nixos (the old GRUB stays)")
+    before_files = boot_hashes()
+    run(["tar", "-C", "/boot", "--exclude", f"./{BOOT_DIR}", "-czf", f"/var/backups/boot-before-nixos-{stamp}.tar.gz", "."])
+    if not os.path.exists(GRUBENV):
+        run(["grub-editenv", GRUBENV, "create"])
+    install_bootloader("/boot")
+    entries = f"/boot/{BOOT_DIR}/grub/entries.cfg"
+    if not os.path.exists(entries):
+        die(f"NixOS's boot loader install didn't write {entries}")
+    if shutil.which("grub-script-check") and sh(["grub-script-check", entries]).returncode != 0:
+        die(f"{entries} doesn't parse")
+    with open(f"/boot/{BOOT_DIR}/authorized_keys", "w") as f:   # the rescue system's keys (NixOS keeps it current)
+        f.write("\n".join(keys) + "\n")
+    os.chmod(f"/boot/{BOOT_DIR}/authorized_keys", 0o644)
+
+    say(f"GRUB: {GRUB_D_NIXOS} (sources NixOS's entries; chooses nothing until promote), then update-grub")
+    with open(GRUB_D_NIXOS, "w") as f:
+        f.write(grub_d_script(facts["boot"]["uuid"]))
+    os.chmod(GRUB_D_NIXOS, 0o755)
+    cfg = update_grub_checked()
+    if f"/{BOOT_DIR}/grub/entries.cfg" not in cfg:
+        die("the new grub.cfg doesn't source NixOS's entries")
+    after_files = boot_hashes()
+    changed = sorted(p for p, h in before_files.items() if after_files.get(p) != h)
+    if changed:
+        die("files of the old system on /boot changed: " + ", ".join(changed[:10])
+            + f" (the copy from before is in /var/backups/boot-before-nixos-{stamp}.tar.gz)")
+    nxt = grubenv_get("next_entry")
+    if nxt:
+        die(f"GRUB's next_entry is set ({nxt}); clear it (treehouse-convert clear) before the one-time boots")
+    say(f"the old system as NixOS's fallback: {FALLBACK_UNIT} (holds restarts and alerts when GRUB falls back to it)")
+    install_fallback_guard()
+    old = {}
+    try:
+        old = json.load(open(STATE))
+    except (OSError, ValueError):
+        pass
+    state = {"prepared": int(datetime.datetime.now().timestamp()), "system": system, "boot_mode": "bios",
+             "facts": {k: v for k, v in facts.items() if k != "keys"}}
+    if old.get("loader_ok"):
+        state["loader_ok"] = old["loader_ok"]
+    with open(STATE, "w") as f:
+        json.dump(state, f, indent=1)
+    say("prepared. The old system stays the default. Next, one boot at a time (each through GRUB's next_entry):")
+    print("    treehouse-convert next-boot loader && systemctl reboot   (NixOS's entry for the old system: back here)")
     print("    treehouse-convert next-boot rescue && systemctl reboot   (RAM only; back here after 30 min unless claimed)")
     print("    treehouse-convert next-boot nixos  && systemctl reboot   (NixOS on trial)")
 
@@ -503,12 +903,29 @@ def hardened_ok(quiet=False):
         problems.append("systemd doesn't arm the hardware watchdog (RuntimeWatchdogSec)")
     if not glob_any("/dev/watchdog*"):
         problems.append("no hardware watchdog device")
+    cfg = ""
     try:
-        cfg = open("/boot/grub/grub.cfg").read()
+        cfg = open(GRUB_CFG).read()
         if re.search(r"set timeout=-1", cfg):
             problems.append("GRUB can wait forever at its menu (timeout=-1)")
     except OSError:
         pass
+    if bios() and not os.path.exists("/etc/NIXOS"):
+        # promotion relies on treehouse's GRUB boot counter: NixOS's entries pick by it, and the old system's own
+        # fallback stages are where a machine lands when NixOS can't start at all
+        if not os.path.exists(GRUB_COUNTER) or "th_try" not in cfg:
+            problems.append("treehouse's GRUB boot counter isn't in the boot menu (remote recovery: RECOVERY=on, "
+                            "then sudo sharedbox-recovery setup)")
+        if not os.path.exists(GRUBENV):
+            problems.append(f"no GRUB environment block ({GRUBENV}): one-time boots need it")
+        # GRUB's own writes (save_env through the machine's BIOS) are what counting needs: seen once, at a normal
+        # boot, before the old system's boot-ok clears the counter
+        seen = read_text(COUNTER_SEEN)
+        if not seen:
+            problems.append("GRUB's boot counter hasn't been seen at a boot yet (harden sets up the check; restart once)")
+        elif not re.search(r"^th_try=1$", seen, re.M):
+            problems.append(f"GRUB didn't count the last normal boot (th_try wasn't 1 when it started; {COUNTER_SEEN}): "
+                            "its environment writes don't work on this machine, so NixOS can't fall back by itself")
     if problems and not quiet:
         for p in problems:
             print(f"    not yet: {p}")
@@ -533,16 +950,26 @@ def harden():
                 "# the hardware watchdog may keep counting across a restart (measured, never relied on)\n"
                 'GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT panic=10 watchdog.stop_on_reboot=0"\n'
                 "GRUB_RECORDFAIL_TIMEOUT=10\n")
-    run(["update-grub"])
-    cfg = open("/boot/grub/grub.cfg").read()
+    update_grub()
+    cfg = open(GRUB_CFG).read()
     if "panic=10" not in cfg or re.search(r"set timeout=-1", cfg):
         die("GRUB's new configuration doesn't look right; check /boot/grub/grub.cfg")
+    if bios() and not os.path.exists(COUNTER_UNIT):
+        with open(COUNTER_UNIT, "w") as f:
+            f.write("[Unit]\nDescription=treehouse-convert: GRUB's boot counter as this boot found it\n"
+                    "After=local-fs.target\nBefore=sharedbox-recovery-boot-ok.service\n"
+                    "ConditionKernelCommandLine=!treehouse.grub\n\n"
+                    f"[Service]\nType=oneshot\nExecStart=/bin/sh -c 'grub-editenv {GRUBENV} list > {COUNTER_SEEN}'\n\n"
+                    "[Install]\nWantedBy=multi-user.target\n")
+        run(["systemctl", "daemon-reload"])
+        run(["systemctl", "enable", os.path.basename(COUNTER_UNIT)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     wd = sh(["systemctl", "show", "-p", "RuntimeWatchdogUSec", "--value"]).stdout.strip()
     if wd in ("", "0", "infinity"):
         os.makedirs("/etc/systemd/system.conf.d", exist_ok=True)
         with open("/etc/systemd/system.conf.d/60-treehouse-convert-watchdog.conf", "w") as f:
             f.write("[Manager]\nRuntimeWatchdogSec=60s\nRebootWatchdogSec=10min\n")
         run(["systemctl", "daemon-reexec"])
+    hardened_ok()
     say("done; restart the old system once (systemctl reboot) so its new command line takes effect, "
         "then run harden again to check")
 
@@ -555,18 +982,47 @@ def _readable(p):
         return False
 
 
+def entries_cfg():
+    return read_text(f"/boot/{BOOT_DIR}/grub/entries.cfg")
+
+
+def read_text(p):
+    try:
+        return open(p).read()
+    except OSError:
+        return ""
+
+
 def next_boot(what):
     if os.geteuid() != 0:
         die("run as root")
+    if what == "nixos" and os.path.isdir("/var/lib/tailscale") and os.path.isdir(f"{ROOT}/var/lib") \
+            and not os.path.exists("/etc/NIXOS"):
+        # the newest copy of this machine's Tailscale identity (only one of the two systems ever runs)
+        run(["rsync", "-a", "--delete", "/var/lib/tailscale/", f"{ROOT}/var/lib/tailscale/"])
+    if bios():
+        eid = BIOS_IDS[what]
+        if what != "loader" and not os.path.exists("/etc/NIXOS") and not loader_ok():
+            die("first prove that GRUB's one-time boots work on this machine: treehouse-convert next-boot loader, "
+                "restart, and run this again from the old system once it is back (GRUB must have used up next_entry)")
+        if f"--id {eid} " not in entries_cfg():
+            die(f"NixOS's GRUB entries (/boot/{BOOT_DIR}/grub/entries.cfg) have no {eid}: run treehouse-convert prepare")
+        if not os.path.exists(GRUB_D_NIXOS) or f"/{BOOT_DIR}/grub/entries.cfg" not in read_text(GRUB_CFG):
+            if not os.path.exists("/etc/NIXOS"):
+                die("the old grub.cfg doesn't source NixOS's entries: run treehouse-convert prepare")
+        # GRUB's one-time default: its 00_header uses it and clears it (save_env) before the menu, so the boot after
+        # this one is the normal default again (grub-reboot does the same)
+        run(["grub-editenv", GRUBENV, "set", f"next_entry={eid}"])
+        if grubenv_get("next_entry") != eid:
+            die("couldn't set GRUB's next_entry")
+        say(f"the next boot (once) starts {what} (GRUB next_entry={eid}); the boot after it is the normal default")
+        return 0
     ent = efi_entries()
     mine = ours(ent)
     if not mine:
         die("not prepared (no firmware entry); run treehouse-convert prepare")
     oneshot = {"loader": "previous-system.conf", "rescue": "nixos-zz-rescue.conf", "nixos": None}[what]
     # systemd-boot's one-time entry (an EFI variable it reads and clears), then the firmware's one-time boot
-    if what == "nixos" and os.path.isdir("/var/lib/tailscale") and os.path.isdir(f"{ROOT}/var/lib"):
-        # the newest copy of this machine's Tailscale identity (only one of the two systems ever runs)
-        run(["rsync", "-a", "--delete", "/var/lib/tailscale/", f"{ROOT}/var/lib/tailscale/"])
     set_oneshot(oneshot)
     run(["efibootmgr", "--bootnext", mine[0]], stdout=subprocess.DEVNULL)
     after = efi_entries()
@@ -575,42 +1031,145 @@ def next_boot(what):
     say(f"the next boot (once) starts {what}; the boot order stays {','.join(after['order'])}")
 
 
+def loader_ok():
+    """The loader test happened: this boot of the old system came through NixOS's entry for it as a one-time boot,
+    and GRUB used up next_entry (so a one-time NixOS boot can't repeat itself). Recorded once."""
+    try:
+        st = json.load(open(STATE))
+    except (OSError, ValueError):
+        return False
+    if st.get("loader_ok"):
+        return True
+    words = grub_cmdline().split()
+    if "treehouse.grub=previous" in words and "treehouse.once=true" in words and not grubenv_get("next_entry"):
+        st["loader_ok"] = int(time.time())
+        with open(STATE, "w") as f:
+            json.dump(st, f, indent=1)
+        say("the loader test passed: GRUB booted NixOS's entry for the old system once and used up next_entry")
+        return True
+    return False
+
+
+def clear():
+    if bios():
+        run(["grub-editenv", GRUBENV, "unset", "next_entry"])
+    else:
+        set_oneshot(None)
+        sh(["efibootmgr", "--delete-bootnext"])
+    say("no one-time boot is set")
+    return 0
+
+
+def healthy_boots():
+    """Healthy boots NixOS recorded (its health gate): [(time, system)]."""
+    p = "/var/lib/treehouse/boot/healthy.log" if os.path.exists("/etc/NIXOS") else f"{ROOT}/var/lib/treehouse/boot/healthy.log"
+    return [tuple(ln.split(" ", 1)) for ln in read_text(p).splitlines() if " " in ln]
+
+
 def status():
-    ent = efi_entries()
-    out = sh(["efibootmgr"]).stdout
-    nxt = re.search(r"^BootNext: (\w+)", out, re.M)
-    oneshot = sh(["bootctl", "status"]).stdout
     st = {}
     try:
         st = json.load(open(STATE))
     except (OSError, ValueError):
         pass
+    on_nixos = os.path.exists("/etc/NIXOS")
+    if bios():
+        env = sh(["grub-editenv", GRUBENV, "list"]).stdout
+        e = entries_cfg()
+        print(json.dumps({
+            "boot": "legacy BIOS (the old GRUB stays the boot loader)",
+            "prepared": bool(st), "running": "NixOS" if on_nixos else "the old system",
+            "grub_sources_nixos_entries": f"/{BOOT_DIR}/grub/entries.cfg" in read_text(GRUB_CFG),
+            "nixos_entries": re.findall(r"--id (treehouse-nixos[\w-]*)", e),
+            "promoted": "promoted: yes" in e,
+            "loader_test_passed": (loader_ok() if st and not on_nixos else bool(st.get("loader_ok"))) or None,
+            "grub_not_counting": read_text(f"{NIXOS_BOOT_STATE}/not-counting").strip() or None if on_nixos else None,
+            "grubenv": {k: v for k, v in (ln.split("=", 1) for ln in env.splitlines() if "=" in ln)},
+            "this_boot_via": next((w.split("=", 1)[1] for w in grub_cmdline().split() if w.startswith("treehouse.grub=")), None),
+            "healthy_nixos_boots": len(healthy_boots()),
+            "old_system_is_a_safe_fallback": hardened_ok(quiet=True) if not on_nixos else None}, indent=1))
+        return 0
+    ent = efi_entries()
+    out = sh(["efibootmgr"]).stdout
+    nxt = re.search(r"^BootNext: (\w+)", out, re.M)
+    oneshot = sh(["bootctl", "status"]).stdout
     m = re.search(r"Current Entry: (.*)", oneshot)
     print(json.dumps({"prepared": bool(st), "our_entry": ours(ent), "boot_order": ent["order"],
                       "boot_current": ent["current"], "boot_next": nxt.group(1) if nxt else None,
                       "systemd_boot_entry_now": m.group(1).strip() if m else None,
-                      "old_system_is_a_safe_fallback": hardened_ok(quiet=True) if not os.path.exists("/etc/NIXOS") else None},
+                      "old_system_is_a_safe_fallback": hardened_ok(quiet=True) if not on_nixos else None},
                      indent=1))
     print(sh(["bootctl", "list", "--no-pager"]).stdout[:3000])
 
 
-def promote():
+def set_promoted(value):
+    p = "/etc/nixos/treehouse.nix"
+    txt = open(p).read()
+    a, b = ("promoted = false;", "promoted = true;") if value else ("promoted = true;", "promoted = false;")
+    if a in txt:
+        open(p, "w").write(txt.replace(a, b, 1))
+
+
+def promote(force=False):
     if not os.path.exists("/etc/NIXOS"):
         die("promote runs on NixOS, once it has proven itself")
+    if bios():
+        booted = os.path.realpath("/run/booted-system")
+        good = os.path.realpath("/nix/var/nix/profiles/system-profiles/last-good")
+        boots = [b for b in healthy_boots() if b[1] == booted]
+        if booted != good:
+            die("this boot hasn't passed the health gate (it isn't the last good version); promote after it has")
+        if len(boots) < 2 and not force:
+            die(f"this version passed the health gate on {len(boots)} boot(s); promote after 2 (or --force)")
+        if not os.path.ismount("/boot"):
+            die("/boot isn't mounted")
+        # runtime state, not the configuration: a configuration change would make a new version that would have
+        # to prove itself first, and an older version booted as the fallback would write entries without it
+        os.makedirs(NIXOS_BOOT_STATE, exist_ok=True)
+        with open(f"{NIXOS_BOOT_STATE}/promoted", "w") as f:
+            f.write(f"{int(time.time())}\n")
+        run(["treehouse-grub-entries", "--config", "/etc/treehouse/grub-entries.json"])
+        if "promoted: yes" not in entries_cfg():
+            os.unlink(f"{NIXOS_BOOT_STATE}/promoted")
+            run(["treehouse-grub-entries", "--config", "/etc/treehouse/grub-entries.json"])
+            die("NixOS's GRUB entries didn't take the promotion; nothing changed")
+        say("NixOS is the default from the next boot on. GRUB's counter: a version that doesn't come up -> the last "
+            "good one -> the old system (restarts held there, the owner told) -> the old system's rescue stage")
+        return 0
     ent = efi_entries()
     mine = ours(ent)
     if not mine:
         die("no firmware entry for systemd-boot")
     order = mine + [o for o in ent["order"] if o not in mine]
     run(["efibootmgr", "--bootorder", ",".join(order)], stdout=subprocess.DEVNULL)
-    p = "/etc/nixos/treehouse.nix"
-    txt = open(p).read()
-    if "promoted = false;" in txt:
-        open(p, "w").write(txt.replace("promoted = false;", "promoted = true;", 1))
+    set_promoted(True)
     say("NixOS is first in the boot order; apply the config change with: treehouse-switch")
 
 
 def undo():
+    if bios():
+        if os.path.exists("/etc/NIXOS"):
+            if os.path.exists(f"{NIXOS_BOOT_STATE}/promoted"):
+                os.unlink(f"{NIXOS_BOOT_STATE}/promoted")
+            set_promoted(False)
+            run(["treehouse-grub-entries", "--config", "/etc/treehouse/grub-entries.json"])
+            say("NixOS's entries choose nothing any more: the next boot is the old system's. To take NixOS out of the "
+                "menu, run treehouse-convert undo again from the old system.")
+            return 0
+        nxt = grubenv_get("next_entry")
+        if nxt.startswith("treehouse-nixos"):
+            run(["grub-editenv", GRUBENV, "unset", "next_entry"])
+        if os.path.exists(GRUB_D_NIXOS):
+            os.unlink(GRUB_D_NIXOS)
+            update_grub(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if f"/{BOOT_DIR}/grub/entries.cfg" in read_text(GRUB_CFG):
+                die("grub.cfg still sources NixOS's entries; check /etc/grub.d")
+        remove_fallback_guard()
+        if os.path.exists(COUNTER_UNIT):
+            sh(["systemctl", "disable", os.path.basename(COUNTER_UNIT)])
+            os.unlink(COUNTER_UNIT)
+        say(f"NixOS is out of the boot menu; /nixos and /boot/{BOOT_DIR} are left (remove them to free the space)")
+        return 0
     ent = efi_entries()
     for e in ours(ent):
         run(["efibootmgr", "--delete-bootnum", "--bootnum", e], stdout=subprocess.DEVNULL)
@@ -624,14 +1183,13 @@ def main():
     ap.add_argument("--treehouse", default=os.environ.get("TREEHOUSE_FLAKE_URL", DEFAULT_URL))
     ap.add_argument("--system")
     ap.add_argument("--config-only", action="store_true")
+    ap.add_argument("--bind", action="append", help="prepare: another folder NixOS shares with the old system")
+    ap.add_argument("--force", action="store_true", help="promote: without 2 healthy boots")
     a = ap.parse_args()
     if a.action == "harden":
         return harden()
     if a.action == "clear":
-        set_oneshot(None)
-        sh(["efibootmgr", "--delete-bootnext"])
-        say("no one-time boot is set")
-        return 0
+        return clear()
     if a.action == "prepare":
         return prepare(a)
     if a.action == "next-boot":
@@ -641,7 +1199,7 @@ def main():
     if a.action == "status":
         return status()
     if a.action == "promote":
-        return promote()
+        return promote(a.force)
     if a.action == "undo":
         return undo()
 

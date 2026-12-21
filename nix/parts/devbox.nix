@@ -11,6 +11,10 @@ let
     "nvme-cli" "efibootmgr" "dmidecode" "lm_sensors" "sysstat" "xvfb-run" "chromium"
     "biome" "oxlint" "ruff" "ast-grep" "actionlint" "typos" "duckdb" "yq-go"
   ];
+  # /usr/bin/dockerd-rootless.sh (Docker's rootless setup names it so) -> nixpkgs' wrapper
+  dockerdRootlessSh = pkgs.runCommand "dockerd-rootless-sh" { } ''
+    mkdir -p $out/bin; ln -s ${config.virtualisation.docker.package}/bin/dockerd-rootless $out/bin/dockerd-rootless.sh
+  '';
   full = [
     "ffmpeg" "imagemagick" "poppler-utils" "ghostscript" "qpdf" "pandoc" "tesseract" "exiftool" "libreoffice"
     "texliveMedium" "graphviz"
@@ -51,7 +55,8 @@ in
     # FULL_PACKAGES), by their nixpkgs names; a name this nixpkgs doesn't have is skipped. Header packages have
     # no equivalent (nix-shell -p for compiling against system libraries).
     environment.systemPackages = map (n: lib.getAttrFromPath (lib.splitString "." n) pkgs)
-      (lib.filter (n: lib.hasAttrByPath (lib.splitString "." n) pkgs) (minimal ++ lib.optionals (cfg.profile == "full") full));
+      (lib.filter (n: lib.hasAttrByPath (lib.splitString "." n) pkgs) (minimal ++ lib.optionals (cfg.profile == "full") full))
+      ++ lib.optional config.virtualisation.docker.enable dockerdRootlessSh;
     fonts.packages = lib.optionals (cfg.profile == "full") (with pkgs; [ noto-fonts noto-fonts-color-emoji noto-fonts-cjk-sans dejavu_fonts liberation_ttf ]);
     # Prebuilt Python wheels (numpy, torch), npm modules with native parts and the like look for libstdc++, zlib
     # and friends where a normal Linux has them: every account's programs (shells, `box serve`, T3 and what it
@@ -63,6 +68,14 @@ in
     virtualisation.docker = {
       enable = lib.mkDefault true;
       autoPrune.enable = true;
+    };
+    # Rootless Docker an account set up itself (Docker's own dockerd-rootless-setuptool.sh, or carried over from
+    # another distro): its user unit runs /usr/bin/dockerd-rootless.sh, which resolves through envfs to nixpkgs'
+    # wrapper (rootlesskit, slirp4netns, fuse-overlayfs on its PATH), and newuidmap/newgidmap must be the setuid
+    # ones in /run/wrappers/bin, first in PATH even when the unit sets its own.
+    systemd.user.services.docker = lib.mkIf (config.virtualisation.docker.enable && !config.virtualisation.docker.rootless.enable) {
+      overrideStrategy = "asDropin";
+      environment.PATH = lib.mkForce "/run/wrappers/bin:/usr/local/bin:/run/current-system/sw/bin:/usr/bin:/bin";
     };
   };
 }
