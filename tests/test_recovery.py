@@ -1062,6 +1062,26 @@ class Wiring(unittest.TestCase):
             recovery.cmd_check({"RECOVERY": "off"}, a)
         self.assertEqual(cm.exception.code, 0)
 
+    def test_on_nixos_the_gate_and_the_quiet_check_just_say_go(self):
+        """The check there has nothing to judge (the boot chain is the NixOS configuration's). Its answer must have
+        every field: without one the gate crashed, and the owner got an alert at every scheduled restart."""
+        alerts = []
+        with mock.patch.object(recovery, "nixos", lambda: True), \
+                mock.patch.object(recovery, "boxes", lambda cfg: {"birchbox": "100.64.0.1"}), \
+                mock.patch.object(recovery, "me", lambda cfg: "birchbox"), \
+                mock.patch.object(recovery, "event", lambda *a, **k: None), \
+                mock.patch.object(recovery, "alert", lambda *a, **k: alerts.append(a) or []):
+            for phase in ("wait", "announce", "all"):
+                a = type("A", (), {"why": "schedule", "delay_min": 5, "no_wait": True, "phase": phase})()
+                with self.assertRaises(SystemExit) as cm:
+                    recovery.cmd_restart_gate({"RECOVERY": "on"}, a)
+                self.assertEqual(cm.exception.code, 0)
+            a = type("A", (), {"repair": True, "quiet": True, "json": False, "alert": True, "why": "net-guard"})()
+            with self.assertRaises(SystemExit) as cm:
+                recovery.cmd_check({"RECOVERY": "on"}, a)
+            self.assertEqual(cm.exception.code, 0)
+        self.assertEqual(alerts, [])
+
     def test_a_restart_whose_turn_came_late_rechecks_agents(self):
         """The gate can wait hours for this machine's turn: then agents mid-turn (past their wait) or a passed window
         skip the night instead of restarting in the morning."""
