@@ -12,9 +12,9 @@ import os
 import sys
 
 GUARD_HOOK = "/usr/lib/sharedbox/sharedbox-cmd-guard"   # lib/sharedbox-cmd-guard: refuses self-defeating commands
-# lib/sbbalance.py: new agents go to a machine with room. Fails open in the command itself: the hook stays in every
+# lib/sbplace.py: new agents go to a machine with room. Fails open in the command itself: the hook stays in every
 # account's settings whatever treehouse version is installed, and a `box` without _balance-hook (an older version put
-# back) exits 2, which Claude Code reads as "block this call". A refusal is JSON on stdout with exit 0, so it still
+# back) exits 2, which Claude Code reads as "block this call". An answer is JSON on stdout with exit 0, so it still
 # works through `|| true`.
 BALANCE_HOOK_OLD = "/usr/local/bin/box _balance-hook"
 BALANCE_HOOK = BALANCE_HOOK_OLD + " 2>/dev/null || true"
@@ -94,6 +94,22 @@ def replace_command(home, old, new):
             if isinstance(h, dict) and h.get("command") == old:
                 h["command"] = new
                 changed = True
+    if changed:
+        _save(path, cfg)
+    return changed
+
+
+def replace_matcher(home, command, old, new):
+    """Our hook `command` with exactly the matcher `old` listens to `new` (a tool was added). A matcher the user changed
+    stays theirs. Returns whether the file changed."""
+    path = settings_path(home)
+    cfg = _load(path)
+    pre = ((cfg or {}).get("hooks") or {}).get("PreToolUse") if isinstance((cfg or {}).get("hooks"), dict) else None
+    changed = False
+    for g in pre if isinstance(pre, list) else []:
+        if isinstance(g, dict) and g.get("matcher") == old and _commands(g) == [command]:
+            g["matcher"] = new
+            changed = True
     if changed:
         _save(path, cfg)
     return changed
