@@ -52,7 +52,7 @@ in
     before = [ "sshd.service" ];
     after = [ "systemd-udev-settle.service" "local-fs.target" ];
     path = with pkgs; [ util-linux coreutils gnugrep gawk ];
-    serviceConfig = { Type = "oneshot"; RemainAfterExit = true; };
+    serviceConfig = { Type = "oneshot"; RemainAfterExit = true; StandardOutput = "journal+console"; };
     script = ''
       mkdir -p /root/.ssh /run/treehouse-esp
       chmod 700 /root/.ssh
@@ -88,10 +88,12 @@ in
   systemd.services.treehouse-rescue-deadman = {
     description = "Reboot the rescue system unless someone claims it (touch /run/treehouse-claimed) within 30 minutes";
     wantedBy = [ "multi-user.target" ];
-    serviceConfig.Type = "simple";
+    serviceConfig = { Type = "simple"; StandardOutput = "journal+console"; };
     path = with pkgs; [ util-linux coreutils gnugrep gawk gnused ];
     script = ''
-      for i in $(seq 180); do
+      wait=1800   # treehouse.rescue_wait=SECONDS on the command line changes it (tests)
+      for w in $(cat /proc/cmdline); do case $w in treehouse.rescue_wait=*) wait=''${w#*=} ;; esac; done
+      for i in $(seq $((wait / 10))); do
         [ -e /run/treehouse-claimed ] && { echo "claimed"; exit 0; }
         sleep 10
       done

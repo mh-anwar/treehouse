@@ -11,6 +11,7 @@ requests, an agent's edit of /etc/nixos.
   treehouse-switch confirm        confirm the running switch (from a new SSH connection)
   treehouse-switch status         the last switch: state, versions, why it was rolled back
   treehouse-switch build [...]    build only (nothing changes)
+  treehouse-switch --system PATH  switch to a system built elsewhere (already in this machine's store)
 
 Healthy means: sshd running and listening on port 22; Tailscale online or the default gateway answering; if
 treehouse is on, its dashboard service running. A version that fails it is recorded in failed.json, so automatic
@@ -178,6 +179,7 @@ def main():
     ap.add_argument("--timeout", type=int, default=300)
     ap.add_argument("--confirm", action="store_true")
     ap.add_argument("--no-wait", action="store_true")
+    ap.add_argument("--system", help="switch to this already built system instead of building the flake")
     ap.add_argument("--new")
     ap.add_argument("--prev")
     a = ap.parse_args()
@@ -203,7 +205,7 @@ def main():
         log("another change is running; waiting for it")
         fcntl.flock(lock, fcntl.LOCK_EX)
 
-    new = build(a.flake, a.host, a.update_input)
+    new = a.system or build(a.flake, a.host, a.update_input)
     if a.action == "build":
         print(new)
         return 0

@@ -229,7 +229,7 @@ def carry_accounts(owner_uid):
     shadow = [ln.rstrip("\n") for ln in open("/etc/shadow") if ln.split(":", 1)[0] in keep_users]
     # groups: each carried account's own group, plus memberships (by name) in the groups NixOS will have
     shared_groups = {"friends", "ssh-users", "sbshared", "docker", "kvm"}
-    group, gshadow = [], []
+    group = []
     for line in open("/etc/group"):
         g = line.rstrip("\n").split(":")
         if len(g) < 4:

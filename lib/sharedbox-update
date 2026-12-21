@@ -328,6 +328,102 @@ def installed_commit(src, st):
     return git(src, "rev-parse", "--verify", "--quiet", c + "^{commit}", check=False)
 
 
+# ---------- NixOS: a new flake lock + treehouse-switch (docs/nixos.md section 6) ----------
+NIXOS_FLAKE = os.environ.get("TREEHOUSE_FLAKE", "/etc/nixos")
+UPSTREAM = "mh-anwar/treehouse"
+
+
+def nixos_lock(flake):
+    return sb.read_json(os.path.join(flake, "flake.lock"), {}) or {}
+
+
+def nixos_input(lock, name):
+    return ((lock.get("nodes") or {}).get(name) or {})
+
+
+def remote_release_tags(repo, nightly):
+    """{tag: commit} of the repository's release tags (git ls-remote; no checkout needed)."""
+    r = subprocess.run(["git", "ls-remote", "--tags", f"https://github.com/{repo}.git", "v*"],
+                       capture_output=True, text=True, timeout=FETCH_TIMEOUT)
+    if r.returncode != 0:
+        raise UpdateError("couldn't list treehouse's releases: " + (r.stderr or "").strip()[-200:])
+    tags = {}
+    for line in r.stdout.splitlines():
+        commit, ref = line.split("\t", 1)
+        tag = ref.rsplit("/", 1)[-1]
+        if tag.endswith("^{}"):
+            tags[tag[:-3]] = commit          # the commit an annotated tag points at
+        elif version_key(tag, nightly):
+            tags.setdefault(tag, commit)
+    return {t: c for t, c in tags.items() if version_key(t, nightly)}
+
+
+def nixos_update(cfg, auto, by):
+    """Move the treehouse input of /etc/nixos to the newest release and switch with automatic rollback. Only
+    forward; the new lock must still take nixpkgs from NixOS's own repository."""
+    if auto and not auto_on(cfg):
+        print("automatic updates are off (AUTO_UPDATE)")
+        return
+    if auto and cfg.get("HACKATHON") == "1":
+        print("hackathon mode: no automatic update tonight")
+        return
+    flake = NIXOS_FLAKE
+    lockfile = os.path.join(flake, "flake.lock")
+    lock = nixos_lock(flake)
+    th = nixos_input(lock, "treehouse")
+    orig = th.get("original") or {}
+    repo = f"{orig.get('owner', 'mh-anwar')}/{orig.get('repo', 'treehouse')}" if orig.get("type") == "github" else UPSTREAM
+    installed = (th.get("locked") or {}).get("rev", "")
+    st = sb.read_json(STATUS, {}) or {}
+    nightly = follow(cfg) == "nightly"
+    try:
+        tags = remote_release_tags(repo, nightly)
+    except (UpdateError, subprocess.SubprocessError, OSError) as e:
+        status(state="failed", finished=int(time.time()), by=by, error=str(e)[:400])
+        sys.exit(1)
+    if not tags:
+        status(checked=int(time.time()))
+        print("no treehouse release to install yet")
+        return
+    tag = max(tags, key=lambda t: version_key(t, nightly))
+    target = tags[tag]
+    cur_tag = st.get("version") or next((t for t, c in tags.items() if c == installed), "")
+    if installed == target:
+        status(checked=int(time.time()), commit=target[:12], commit_full=target, version=tag)
+        print(f"already on {tag}")
+        return
+    if cur_tag and version_key(cur_tag, True) and version_key(tag, True) <= version_key(cur_tag, True):
+        status(checked=int(time.time()))
+        print(f"{tag} doesn't follow the installed {cur_tag}; not installing it")
+        return
+    old = open(lockfile).read() if os.path.exists(lockfile) else None
+    status(state="running", started=int(time.time()), by=by, error="", target=tag)
+
+    def fail(why, state="failed"):
+        if old is not None:
+            with open(lockfile, "w") as f:
+                f.write(old)
+        status(state=state, finished=int(time.time()), error=why[:400], failed_commit=tag)
+        sb.log_event("treehouse_update_failed", by, commit=tag, error=why[:200])
+        sys.exit(1)
+
+    r = subprocess.run(["nix", "--extra-experimental-features", "nix-command flakes", "flake", "lock", flake,
+                        "--override-input", "treehouse", f"github:{repo}/{tag}"], capture_output=True, text=True)
+    if r.returncode != 0:
+        fail("couldn't lock the new version: " + (r.stderr or "").strip()[-300:])
+    for node in (nixos_lock(flake).get("nodes") or {}).values():
+        lk = node.get("locked") or {}
+        if lk.get("repo") == "nixpkgs" and lk.get("owner") != "NixOS":
+            fail(f"the new version takes nixpkgs from {lk.get('owner')}/nixpkgs, not NixOS/nixpkgs: not installing it")
+    r = subprocess.run(["treehouse-switch", "--flake", flake])
+    if r.returncode != 0:
+        fail("the new version didn't come up healthy and was switched back (treehouse-switch status)", "rolled_back")
+    status(state="done", finished=int(time.time()), commit=target[:12], commit_full=target, version=tag,
+           subject=f"treehouse {tag}")
+    sb.log_event("treehouse_updated", by, commit=tag)
+    print(f"treehouse {tag} is running")
+
+
 def main():
     cfg = sb.load_config()
     auto = "--auto" in sys.argv[1:]
@@ -335,6 +431,8 @@ def main():
     by = "auto" if auto else (args[0] if args else "?")
     src, branch = (cfg.get("UPDATE_SOURCE") or "").strip(), (cfg.get("UPDATE_BRANCH") or "main").strip()
     st = sb.read_json(STATUS, {}) or {}
+    if os.path.exists("/etc/NIXOS"):
+        return nixos_update(cfg, auto, by)
 
     if auto:
         if not auto_on(cfg):
