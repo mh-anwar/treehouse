@@ -1768,6 +1768,9 @@ def update_section(btn, slot=None):
                 f"{e(ago_text(st.get('finished', 0)))}.")
     else:
         line = "Installs the newest treehouse on this machine and refreshes everyone's agent rules."
+    if state in ("done", "failed", "rolled_back") and st.get("warning"):   # the fetch failed: installed what was here
+        line += (" <span style='color:var(--warn)'>It couldn't get the newest treehouse first, so it used the copy "
+                 f"already on this machine:</span> {e(str(st['warning']))}.")
     if (CFG.get("AUTO_UPDATE") or "1").strip().lower() not in ("0", "no", "off", "false") and state != "running":
         line += (" New releases also install by themselves the night they come out, around 02:30: each is tested"
                  " first, and the version before is put back if anything fails.")

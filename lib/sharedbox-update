@@ -59,8 +59,9 @@ def auto_on(cfg):
 
 
 def git(src, *args, check=True):
-    r = subprocess.run(["git", "-c", "safe.directory=*", "-C", src, *args], capture_output=True, text=True,
-                       timeout=FETCH_TIMEOUT)
+    """Read-only git in SRC, as the checkout's owner like every git call here (a program the repo's config names,
+    e.g. gpg.ssh.program for a signed commit, never runs as root). Signatures are never shown or checked."""
+    r = git_as_owner(src, "-c", "log.showSignature=false", *args)
     if check and r.returncode != 0:
         raise UpdateError(f"git {args[0]}: " + (r.stderr or r.stdout).strip()[-200:])
     return r.stdout.strip()
@@ -120,8 +121,7 @@ def fetch_as_owner(src, branch):
 
 
 def is_ancestor(src, a, b):
-    return subprocess.run(["git", "-c", "safe.directory=*", "-C", src, "merge-base", "--is-ancestor", a, b],
-                          capture_output=True).returncode == 0
+    return git_as_owner(src, "merge-base", "--is-ancestor", a, b).returncode == 0
 
 
 def bring_up_to_date(src, branch):
@@ -130,18 +130,20 @@ def bring_up_to_date(src, branch):
     can be (as the owner; a checked-out branch only with no uncommitted changes to tracked files). Local commits
     ahead of origin are kept and installed. Raises when BRANCH is behind and can't be brought up, rather than
     install an older version. A checkout without an origin, one whose fetch fails (offline, origin gone) or a BRANCH
-    origin doesn't have is installed as it is: main() still never goes older than what is installed."""
+    origin doesn't have is installed as it is: main() still never goes older than what is installed. Returns a
+    warning for update.json when the fetch failed, else ""."""
     if not git(src, "remote", "get-url", "origin", check=False):
-        return
+        return ""
     try:
         fetch_as_owner(src, branch)
     except (UpdateError, subprocess.SubprocessError, OSError) as e:
-        print(f"{e}; installing {branch} as it is", file=sys.stderr)
-        return
+        warning = f"{e}; installed {branch} as it is in {src}"
+        print(warning, file=sys.stderr)
+        return warning[:400]
     local = git(src, "rev-parse", "--verify", f"refs/heads/{branch}^{{commit}}", check=False)
     remote = git(src, "rev-parse", "--verify", f"refs/remotes/origin/{branch}^{{commit}}", check=False)
     if not local or not remote or local == remote or is_ancestor(src, remote, local):
-        return
+        return ""
     if not is_ancestor(src, local, remote):
         raise UpdateError(f"{branch} in {src} and origin's have both moved on (local commits not on origin): "
                           "merge or reset it there first; nothing was installed")
@@ -161,6 +163,7 @@ def bring_up_to_date(src, branch):
     if r.returncode != 0:
         raise UpdateError(f"{branch} in {src} is behind origin's and couldn't be brought up to date: "
                           + (r.stderr or r.stdout or "").strip()[-200:])
+    return ""
 
 
 def newest_release(src, nightly=False):
@@ -186,8 +189,11 @@ def unpack(src, commit, into):
     root's was before (core.autocrlf there would change what gets installed); the repo's config still applies."""
     pre, env = as_owner(src, GIT_CONFIG_GLOBAL="/dev/null")
     with tempfile.TemporaryFile() as arch:
-        subprocess.run(pre + ["git", "-C", src, "archive", commit], stdout=arch, stderr=subprocess.PIPE, env=env,
-                       cwd=src, check=True, timeout=FETCH_TIMEOUT)
+        r = subprocess.run(pre + ["git", "-C", src, "archive", commit], stdout=arch, stderr=subprocess.PIPE, env=env,
+                           cwd=src, timeout=FETCH_TIMEOUT)
+        if r.returncode != 0:
+            raise subprocess.SubprocessError(f"git archive {commit[:12]}: "
+                                             + r.stderr.decode(errors="replace").strip()[-200:])
         arch.seek(0)
         subprocess.run(["tar", "-x", "-C", into], stdin=arch, check=True)
 
@@ -340,13 +346,14 @@ def main():
         print("an update is already running")
         return
 
+    warning = ""   # the button installed the checkout as it is because its fetch failed: shown with the result
     try:
         if not is_checkout(src):
             raise UpdateError("UPDATE_SOURCE isn't a git checkout")
         if auto:
             fetch_as_owner(src, branch)
         else:
-            bring_up_to_date(src, branch)
+            warning = bring_up_to_date(src, branch)
         if auto and follow(cfg) != "branch":
             ref, target = newest_release(src, nightly=follow(cfg) == "nightly")
             if not target:
@@ -365,20 +372,21 @@ def main():
                 status(checked=int(time.time()))
                 print(f"already on {target[:12]}")
                 return
-            if prev and subprocess.run(["git", "-c", "safe.directory=*", "-C", src, "merge-base", "--is-ancestor",
-                                        prev, target]).returncode != 0:
+            if prev and not is_ancestor(src, prev, target):
                 # only ever forward: an older release, or a rewritten branch, waits for the owner's button
                 status(checked=int(time.time()))
                 print(f"{ref} ({target[:12]}) doesn't follow the installed {prev[:12]}; not installing it by itself")
                 return
     except (UpdateError, subprocess.SubprocessError, OSError) as e:
-        status(state="failed", finished=int(time.time()), by=by, error=str(e)[:400])
+        status(state="failed", finished=int(time.time()), by=by, error=str(e)[:400], warning=warning)
         sb.log_event("treehouse_update_failed", by, error=str(e)[:200])
         sys.exit(1)
 
     subject = git(src, "log", "-1", "--format=%s", target, check=False)
     version = release_at(src, target)
-    status(state="running", started=int(time.time()), by=by, error="", target=target[:12])
+    status(state="running", started=int(time.time()), by=by, error="", target=target[:12], warning=warning)
+    if warning:
+        sb.log_event("treehouse_update_warning", by, warning=warning[:200])
     try:
         install(cfg, src, target)
     except (UpdateError, subprocess.SubprocessError, OSError) as e:

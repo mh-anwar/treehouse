@@ -289,6 +289,7 @@ class ManualUpdate(UpdateCase):
         self.assertEqual(self.run_manual(), 0)
         self.assertEqual(self.installs, [(self.c, True)])
         self.assertEqual(git(self.src, "rev-parse", "HEAD"), self.c)
+        self.assertEqual(self.state()["warning"], "")
 
     def test_local_changes_stop_it_instead_of_installing_an_old_version(self):
         self.installed(self.a)
@@ -323,6 +324,7 @@ class ManualUpdate(UpdateCase):
         git(self.src, "remote", "set-url", "origin", os.path.join(self.tmp, "gone.git"))   # offline / origin gone
         self.assertEqual(self.run_manual(), 0)
         self.assertEqual(self.installs, [(self.c, True)])
+        self.assertIn("couldn't get the newest treehouse", self.state()["warning"])   # shown with the result
         git(self.src, "remote", "set-url", "origin", self.origin)
         git(self.src, "checkout", "-q", "-b", "mine")                # a branch origin doesn't have
         self.cfg["UPDATE_BRANCH"] = "mine"
