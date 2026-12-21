@@ -37,6 +37,9 @@ let
     };
     system.switch.enable = true;
     system.extraDependencies = [ initrdKeyDir ];
+    # what the NixOS installer sets up on a UEFI machine
+    boot.loader.systemd-boot.enable = true;
+    boot.loader.efi.canTouchEfiVariables = true;
     services.treehouse = {
       enable = true;
       owner = "ada";

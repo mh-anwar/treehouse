@@ -67,7 +67,7 @@ lib.mkIf cfg.enable (lib.mkMerge [ {
         conflicts = [ "shutdown.target" ];
         unitConfig.DefaultDependencies = false;
         restartTriggers = [ pkg config.environment.etc."treehouse/settings.conf".source ];
-        path = [ "/run/current-system/sw" ];
+        path = [ "/usr/local" "/run/wrappers" "/run/current-system/sw" ];
         environment = { SHAREDBOX_NO_REPORT = "1"; PYTHONDONTWRITEBYTECODE = "1"; };
         serviceConfig = {
           Type = "oneshot";
@@ -86,7 +86,7 @@ lib.mkIf cfg.enable (lib.mkMerge [ {
         before = [ "shutdown.target" ];
         conflicts = [ "shutdown.target" ];
         unitConfig = { ConditionPathExists = "!/var/lib/sharedbox/tools.json"; DefaultDependencies = false; };
-        path = [ "/run/current-system/sw" ];
+        path = [ "/usr/local" "/run/wrappers" "/run/current-system/sw" ];
         serviceConfig = {
           Type = "oneshot";
           ExecStart = "/usr/lib/sharedbox/sharedbox-tools install";

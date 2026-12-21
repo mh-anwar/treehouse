@@ -1551,9 +1551,13 @@ def t3_policy(cfg, dry):
 def cmd_install(cfg, a):
     dry = a.dry_run
     pkgs = system_packages(cfg)
-    log(f"{'apt' if distro.current() == 'debian' else 'system'} packages"
-        + ("" if distro.current() == "debian" else f" ({distro.package_manager() or 'unsupported distro'})"))
-    pkgs_ok = pkg_install(sorted(set(pkgs)), dry)
+    if distro.current() == "nixos":   # system packages are the NixOS configuration's (treehouse's devbox part)
+        log("system packages: from the NixOS configuration")
+        pkgs_ok = True
+    else:
+        log(f"{'apt' if distro.current() == 'debian' else 'system'} packages"
+            + ("" if distro.current() == "debian" else f" ({distro.package_manager() or 'unsupported distro'})"))
+        pkgs_ok = pkg_install(sorted(set(pkgs)), dry)
     debian_name_links(dry)
     errors = []
     if node_major(cfg):
