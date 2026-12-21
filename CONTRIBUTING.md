@@ -42,6 +42,13 @@ join page with a second Tailscale account.
 
 ## Releases
 
+Two release lines. **main is the NixOS line** (`RELEASE_LINE` = `nixos`): its tags are `nixos-vX.Y.Z` and
+`nixos-vX.Y.Z-nightly.YYYYMMDD.N`, starting at 3.0.0, and only NixOS machines install them. **The Debian/Ubuntu
+line** is the `release/2.4` branch with plain `vX.Y.Z` tags, for fixes only. Updaters of the 2.4 line match only
+plain `vX.Y.Z` tags, so a Debian/Ubuntu machine never even sees a NixOS-line release and stays on 2.4; run by hand
+there, main's `install.sh` stops with one line before changing anything. Everything below applies to both lines
+with the line's own tag names (`release.py` reads `RELEASE_LINE`).
+
 Every machine installs the newest stable release by itself the night it comes out (`sharedbox-update --auto`),
 so a stable release is what ships; merging to main alone reaches no machine. Two kinds:
 

@@ -286,8 +286,8 @@ must stay readable by the version before, as they already must for the update ro
 5. boot counting covers what only breaks at the next boot.
 
 **Automatic updates** (`sharedbox-autoupdate.timer`, nightly, `AUTO_UPDATE`): `sharedbox-update --auto` on NixOS
-moves the `treehouse` input of `/etc/nixos/flake.lock` to the newest stable release (`UPDATE_FOLLOW=nightly`: the
-newest pre-release) and runs `treehouse-switch`. Only forward. nixpkgs follows the release's own lock (the
+moves the `treehouse` input of `/etc/nixos/flake.lock` to the newest stable release of the NixOS line, tagged
+`nixos-vX.Y.Z` (`UPDATE_FOLLOW=nightly`: the newest `nixos-…-nightly` pre-release) and runs `treehouse-switch`. Only forward. nixpkgs follows the release's own lock (the
 update refuses a lock whose nixpkgs isn't NixOS's own repository), so NixOS security updates arrive with
 treehouse releases. An update that needs a reboot (kernel, systemd) gets it at the next `REBOOT_TIME` through the
 existing wait-for-agents path. The dashboard's "Update treehouse" button and `box friends update` run the same.
@@ -340,6 +340,12 @@ The converted layout (root in a folder, shared folders bind-mounted, old ids) is
 `treehouse.nix` (`services.treehouse.converted`); nothing is hand-written per machine.
 
 ## 8. What the Debian/Ubuntu install did that NixOS does not
+
+From 3.0 treehouse is NixOS only. Debian/Ubuntu (and Arch) machines stay on the 2.4 line (branch `release/2.4`,
+plain `vX.Y.Z` tags, fixes only): their updater never sees a NixOS-line release (`nixos-vX.Y.Z`), so nothing fails
+at night, and main's `install.sh` run by hand there stops with one line before changing anything. Section 7 moves
+such a machine over.
+
 
 | On Debian/Ubuntu | On NixOS |
 |---|---|

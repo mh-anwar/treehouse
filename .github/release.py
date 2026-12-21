@@ -10,6 +10,11 @@
                                    people (CONTRIBUTING.md, "Releases") before `gh release create`.
 
 Machines install only stable releases unless UPDATE_FOLLOW=nightly. Stdlib only; uses git and gh.
+
+Release lines (RELEASE_LINE at the repo root): main is the NixOS line, tagged nixos-vX.Y.Z (and
+nixos-vX.Y.Z-nightly...). The Debian/Ubuntu line lives on release/2.4 with plain vX.Y.Z tags. Updaters before the
+NixOS line only look at plain vX.Y.Z tags, so a Debian/Ubuntu machine never even sees a NixOS-only release and
+stays on its line; the NixOS updater only looks at nixos- tags.
 """
 import json
 import os
@@ -18,8 +23,27 @@ import subprocess
 import sys
 import time
 
-STABLE_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
-NIGHTLY_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)-nightly\.(\d{8})\.(\d+)$")
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def release_line(root=HERE):
+    try:
+        with open(os.path.join(root, "RELEASE_LINE")) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def use_line(prefix):
+    """Tags of the release line with PREFIX ("" = Debian/Ubuntu's vX.Y.Z, "nixos-" = the NixOS line)."""
+    global PREFIX, STABLE_RE, NIGHTLY_RE
+    PREFIX = prefix
+    STABLE_RE = re.compile(r"^" + re.escape(PREFIX) + r"v(\d+)\.(\d+)\.(\d+)$")
+    NIGHTLY_RE = re.compile(r"^" + re.escape(PREFIX) + r"v(\d+)\.(\d+)\.(\d+)-nightly\.(\d{8})\.(\d+)$")
+
+
+use_line("nixos-" if release_line() == "nixos" else "")
+PLAIN_STABLE_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 PR_RE = re.compile(r"\(#(\d+)\)\s*$|^Merge pull request #(\d+)\b")
 CHECKS_WORKFLOW = "lint.yml"
 
@@ -41,10 +65,16 @@ def newest(tags, stable_only=False):
     return max(pick, key=version_key) if pick else ""
 
 
-def nightly_tag(stable, day, run):
-    """The nightly after STABLE (vX.Y.Z): the next minor version, dated DAY (YYYYMMDD), run number RUN."""
-    a, b, _ = map(int, STABLE_RE.match(stable).groups()) if stable else (0, 0, 0)
-    return f"v{a}.{b + 1}.0-nightly.{day}.{run}"
+def nightly_tag(stable, day, run, line_start=""):
+    """The nightly after STABLE ([nixos-]vX.Y.Z): the next minor version, dated DAY (YYYYMMDD), run number RUN.
+    A line with no stable release yet starts at the next major after LINE_START (the newest plain vX.Y.Z)."""
+    if stable:
+        a, b, _ = map(int, STABLE_RE.match(stable).groups())
+        return f"{PREFIX}v{a}.{b + 1}.0-nightly.{day}.{run}"
+    if PREFIX and line_start:
+        a = int(PLAIN_STABLE_RE.match(line_start).group(1))
+        return f"{PREFIX}v{a + 1}.0.0-nightly.{day}.{run}"
+    return f"{PREFIX}v0.1.0-nightly.{day}.{run}"
 
 
 def pr_numbers(subjects):
@@ -91,7 +121,12 @@ def sh(*args, check=True):
 
 
 def tags():
-    return sh("git", "tag", "--list", "v*").splitlines()
+    return sh("git", "tag", "--list", f"{PREFIX}v*").splitlines()
+
+
+def plain_stable():
+    plain = [t for t in sh("git", "tag", "--list", "v*").splitlines() if PLAIN_STABLE_RE.match(t)]
+    return max(plain, key=lambda t: tuple(map(int, PLAIN_STABLE_RE.match(t).groups()))) if plain else ""
 
 
 def changes(since, target):
@@ -136,7 +171,7 @@ def nightly(dry_run):
         print(f"main ({target[:12]}) checks: {passed}; no nightly tonight")
         return 1 if passed == "no" else 0
     tag = nightly_tag(newest(all_tags, stable_only=True), time.strftime("%Y%m%d", time.gmtime()),
-                      os.environ.get("GITHUB_RUN_NUMBER", "0"))
+                      os.environ.get("GITHUB_RUN_NUMBER", "0"), plain_stable())
     body = (f"Nightly test release of main. Only machines set to follow nightly releases install it.\n\n"
             f"## Since {last or 'the start'}\n\n{render(changes(last, target))}\n")
     print(tag)
@@ -147,7 +182,7 @@ def nightly(dry_run):
     with open(notes, "w") as f:
         f.write(body)
     sh("gh", "release", "create", tag, "--target", target, "--prerelease", "--latest=false",
-       "--title", f"treehouse {tag[1:]}", "--notes-file", notes)
+       "--title", f"treehouse {tag[len(PREFIX) + 1:]}" + (" for NixOS" if PREFIX else ""), "--notes-file", notes)
     return 0
 
 
