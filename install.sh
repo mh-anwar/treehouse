@@ -317,17 +317,21 @@ do_ install -d -m 1733 "$STATE/crashes"
 do_ install -d -m 711 "$STATE/shared-replies"
 [[ -e $STATE/shared.json ]] || do_ sh -c "echo '{}' > $STATE/shared.json"
 # root's lock files are 0600 now (sbcommon.open_lock): flock works on a read-only handle, so any account that could
-# open one could hold it forever and freeze account changes. Older versions made them 0644: tighten them, and
-# replace one that another account holds right now (it then holds nothing; root's next user makes a fresh one).
-for d in "$STATE" "$STATE/fed" /opt/sharedbox/agents; do
-    [[ -d $d ]] || continue
+# open one could hold it forever and freeze account changes. Older versions made them 0644, and an fd opened then
+# stays valid after a chmod (it could be flock'ed any time later), so a loose one is replaced, not tightened: root's
+# next user makes a fresh 0600 file and whatever old fd anyone kept points at nothing. One a root process holds right
+# now is left as it is (removing it would let a second root process lock a new file at the same time); it is
+# replaced on a later install. /proc/locks names a file as MAJ:MIN:INODE, major and minor in hex.
+for d in "$STATE" "$STATE/fed" /opt/sharedbox/agents /run/sharedbox-wifi-standby.lock; do
+    [[ -e $d ]] || continue
     while IFS= read -r -d '' f; do
-        do_ chmod 600 "$f"
-        ino=$(stat -c %i "$f") other=0
-        for pid in $(awk -v i=":$ino" '$6 ~ i"$" {print $5}' /proc/locks); do
-            [[ $(stat -c %u "/proc/$pid" 2>/dev/null) =~ ^[1-9] ]] && other=1
+        dev=$(stat -c %d "$f") ino=$(stat -c %i "$f") rootheld=0
+        id=$(printf '%02x:%02x:%s' $(( (dev >> 8 & 0xfff) | (dev >> 32 & ~0xfff) )) \
+            $(( (dev & 0xff) | (dev >> 12 & ~0xff) )) "$ino")
+        for pid in $(awk -v id="$id" '$2 != "->" && $6 == id {print $5}' /proc/locks); do
+            [[ $(stat -c %u "/proc/$pid" 2>/dev/null) == 0 ]] && rootheld=1
         done
-        if [[ $other == 1 ]]; then do_ rm -f "$f"; fi
+        if [[ $rootheld == 0 ]]; then do_ rm -f "$f"; fi
     done < <(find "$d" -maxdepth 1 -name '*.lock' -type f -user root -perm /077 -print0)
 done
 [[ -f /opt/sharedbox/uv-tools/.lock ]] && do_ chmod 600 /opt/sharedbox/uv-tools/.lock

@@ -261,6 +261,11 @@ class Locked:
             f = os.fdopen(os.open(LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600), "r+")
         except OSError:
             f = None
+        try:   # older versions made it 0644, and any account that can open a lock file can hold it
+            if f is not None and os.fstat(f.fileno()).st_uid == os.geteuid():
+                os.fchmod(f.fileno(), 0o600)
+        except OSError:
+            pass
         while f is not None:
             try:
                 fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
