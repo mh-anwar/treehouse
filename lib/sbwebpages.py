@@ -249,8 +249,7 @@ def needs_items(base, msg, st, name, btn=None):
     (Keep it). Each is (what, the buttons that answer it)."""
     e = html.escape
     out = []
-    new = [m for m in (msg.get("messages") or []) if isinstance(m, dict) and m.get("id") and not m.get("read")] \
-        if msg.get("ok") else []
+    new = unread(msg)
     if new:
         out.append((f"<b>{plural(len(new), 'new message')}</b><div class='sub'>{e(str(new[0].get('title') or '')[:120])}</div>",
                     link_btn(f"{base}/me?tab=messages", "Read")))
@@ -316,9 +315,45 @@ def tab_body(tab, parts, slot, fallback=""):
     return f"<div class='tabc' id='tab-{tab}'>{body}</div>"
 
 
-def unread_count(msg):
-    return sum(1 for m in (msg.get("messages") or []) if isinstance(m, dict) and m.get("id") and not m.get("read")) \
-        if msg.get("ok") else 0
+def unread(msg):
+    return [m for m in msg.get("messages") or [] if isinstance(m, dict) and m.get("id") and not m.get("read")] \
+        if msg.get("ok") else []
+
+
+def activity_part(name, where, owner=False):
+    try:
+        return activity_section(name, owner=owner, where=where)
+    except Exception as ex:  # noqa: BLE001
+        print(f"activity: {ex!r}", file=sys.stderr, flush=True)
+        return ""
+
+
+def connections_card(rows, slot):
+    """The Account tab's logins and settings: rows of (name, state, button)."""
+    if not rows:
+        return ""
+    return (card_head("account", "Connections") + slot("account") + "<ul class='rows'>" + "".join(
+        f"<li><span class='k'>{k}</span><span class='d'>{d}</span>" + (f"<span class='a'>{a}</span>" if a else "")
+        + "</li>" for k, d, a in rows) + "</ul></section></div>")
+
+
+def usage_card(name, rec, st, btn, rng, base, slot):
+    try:
+        return card_head("dash", "Usage") + slot("dash") + you_strip(name, rec, st, btn, rng, base) + "</section></div>"
+    except Exception as ex:  # noqa: BLE001 - a bad metrics line must never take the page down
+        print(f"dashboard: {ex!r}", file=sys.stderr, flush=True)
+        return ""
+
+
+def dashboard_end(title, out, st, gate=True):
+    """The dashboard page around its cards, with what goes under them."""
+    if st.get("ok") is False and st.get("error"):
+        out.append(f"<p class='err'>{html.escape(st['error'])}</p>")
+    if gate and CF:  # Cloudflare ends its own session at this path on the app's hostname
+        out.append('<p class="foot"><a class="btn secondary sm" href="/cdn-cgi/access/logout">Sign out of treehouse '
+                   'on this device</a></p>')
+    out.append(page_script())
+    return page(title, "<div class='box me'>" + "".join(out) + "</div>", gate=gate)
 
 
 def owner_page(ip, who, name, rec, result=None, rng="24h", tab="", card="", pre=None):
@@ -338,7 +373,7 @@ def owner_page(ip, who, name, rec, result=None, rng="24h", tab="", card="", pre=
     tab = resolve_tab(tab, True)
     res_html = result_html(result, btn, tok, base)
     slot = Slot(card, res_html)
-    out = [tab_bar(base, tabs, tab, {"messages": (unread_count(msg), "")}, owner=True)]
+    out = [tab_bar(base, tabs, tab, {"messages": (len(unread(msg)), "")}, owner=True)]
     parts = []
     try:
         if tab == "home":
@@ -354,10 +389,7 @@ def owner_page(ip, who, name, rec, result=None, rng="24h", tab="", card="", pre=
             parts.append(hackathon_banner(name))
             parts.append(needs_section(needs_items(base, msg, st, name, btn=btn), slot))
             parts.append(people_section(where, name, tok, base, slot))
-            try:
-                parts.append(activity_section(name, owner=True, where=where))
-            except Exception as ex:  # noqa: BLE001
-                print(f"activity: {ex!r}", file=sys.stderr, flush=True)
+            parts.append(activity_part(name, where, owner=True))
             parts.append(glossary_section())
         elif tab == "messages":
             parts.append(inbox_section(msg, where, tok, base, bool(tg.get("linked")), slot,
@@ -374,19 +406,10 @@ def owner_page(ip, who, name, rec, result=None, rng="24h", tab="", card="", pre=
                     + [telegram_row(tg, tok, base, owner=True)]
                     + ([issues_row(st, btn)] if "issues_on" in st else []) if r]
             parts.append(ai_accounts_section(st, logins, btn, tok, base, slot))
-            if rows:
-                parts.append(card_head("account", "Connections")
-                             + slot("account") + "<ul class='rows'>" + "".join(
-                                 f"<li><span class='k'>{k}</span><span class='d'>{d}</span>"
-                                 + (f"<span class='a'>{a}</span>" if a else "") + "</li>" for k, d, a in rows)
-                             + "</ul></section></div>")
+            parts.append(connections_card(rows, slot))
             parts.append(skills_section(st, tok, base, btn, slot))
             parts.append(projects_section(st, tok, base, slot))
-            try:
-                parts.append(card_head("dash", "Usage")
-                             + slot("dash") + you_strip(name, rec, st, btn, rng, base) + "</section></div>")
-            except Exception as ex:  # noqa: BLE001 - a bad metrics line must never take the page down
-                print(f"dashboard: {ex!r}", file=sys.stderr, flush=True)
+            parts.append(usage_card(name, rec, st, btn, rng, base, slot))
         else:
             parts.append("<p class='sub adm'>Only you, the owner, see this tab.</p>")
             if tab == "people":
@@ -405,11 +428,7 @@ def owner_page(ip, who, name, rec, result=None, rng="24h", tab="", card="", pre=
         print(f"owner {tab}: {ex!r}", file=sys.stderr, flush=True)
         parts.append("<p class='err'>Couldn't load this part of the page.</p>")
     out.append(tab_body(tab, parts, slot, res_html))
-    if st.get("ok") is False and st.get("error"):
-        out.append(f"<p class='err'>{e(st['error'])}</p>")
-    out.append('<p class="foot"><a class="btn secondary sm" href="/cdn-cgi/access/logout">Sign out of treehouse on this device</a></p>')
-    out.append(page_script())
-    return page("Owner dashboard", "<div class='box me'>" + "".join(out) + "</div>", gate=True)
+    return dashboard_end("Owner dashboard", out, st)
 
 
 def page_script():
@@ -454,35 +473,18 @@ def hackathon_banner(me):
             f"is on until {e(when)}.{extra} Group servers, messages and statuses here keep the team up to date.</p></div>")
 
 
-def portal_page(ip, who, name, rec, result=None, welcome=False, rng="24h", tab="", card="", pre=None):
-    """The friend's home page, in tabs: Home (the start card: log in to an AI, then open T3; what needs you;
-    who's here), Messages, Servers (yours, the group's, what's running) and Account (logins, phone alerts,
-    teammates, projects, usage, more options). Brand-new people see only the start card. No terminal anywhere.
-    `card`: the card a button's result shows in (see result_place)."""
-    if who.get("owner"):
-        return owner_page(ip, who, name, rec, result, rng, tab, card, pre)
+AI_LOGINS = ("claude", "codex", "antigravity")
+
+
+def start_card(name, st, btn, base, gate, welcome=False, res=None):
+    """(the card, its state): the friend's start card, the page's one main button. res: a button's result to show in
+    it. States: S0 no T3 here, S1 not signed in to an AI yet, S2 ready, S3 the T3 app is connected too."""
     e = html.escape
-    tok = token_for(ip, who["id"])
-    gate = bool(who.get("cf_jwt"))
-    base = "/_box" if gate else ""
-    st, more_data = portal_bundle(ip, who)
-    shared, msg, where, tg, team = (more_data[k] for k in ("shared", "msg", "where", "tg", "team"))
+    res = res or {}
     logins, t3 = st.get("logins") or {}, st.get("t3")
-    btn = portal_btn(tok, base)
-    view = str((result or {}).get("_view") or "")
-    if result and not card:
-        ptab, card = place_of(result)
-        tab = tab or ptab
-    in_start = bool(result) and card == "start"
-
-    ai = [k for k in ("claude", "codex", "antigravity") if k in logins]
+    ai = [k for k in AI_LOGINS if k in logins]
     ai_ok = any(logins[k]["ok"] for k in ai)
-    # Whether they can reach the box over Tailscale isn't known here (friends invited by email have no Tailscale
-    # id on record even once the owner shares the box), so everyone gets the setup prompt: its first step checks.
-    on_tailnet = bool((rec or {}).get("ts_id")) or not gate or not CF  # known to reach the Tailscale IP (ssh line)
     app_set = bool(t3 and t3.get("app"))  # the T3 app on a laptop really connected (a session labelled for it)
-
-    # ---- the start card: the page's one main button ----
     if not t3:
         state = "S0"
     elif not ai_ok:
@@ -500,14 +502,14 @@ def portal_page(ip, who, name, rec, result=None, welcome=False, rng="24h", tab="
             return btn("t3", label, link=small)
     busy = ("<div id='start-busy' hidden>" + notice("Waking up T3. This can take a minute.", "busy") + "</div>")
     sc = []
-    if in_start and result.get("ok") and result.get("app_prompt"):
-        sc.append(prompt_body(result, btn))
-    elif in_start and result.get("ok") and not result.get("done") and not result.get("pair_url") \
-            and (result.get("url") or result.get("code") or result.get("paste")):
-        sc.append(portal_result(result, btn, base))  # a login in progress: its steps are the card
+    if res.get("ok") and res.get("app_prompt"):
+        sc.append(prompt_body(res, btn))
+    elif res.get("ok") and not res.get("done") and not res.get("pair_url") \
+            and (res.get("url") or res.get("code") or res.get("paste")):
+        sc.append(portal_result(res, btn, base))  # a login in progress: its steps are the card
     else:
-        if in_start:
-            sc.append(f"<div class='out' data-out>{portal_result(result, btn, base)}</div>")
+        if res:
+            sc.append(f"<div class='out' data-out>{portal_result(res, btn, base)}</div>")
         if state == "S0":
             sc.append("<h2>T3 isn't set up on this machine yet</h2>"
                       "<p>T3 is the app where you chat with your AI agent. " + owner_link(base, "T3 isn't set up for me")
@@ -576,32 +578,52 @@ def portal_page(ip, who, name, rec, result=None, welcome=False, rng="24h", tab="
             if adv:
                 sc.append("<details class='byhand adv' id='adv'><summary>Advanced (optional): the T3 app, your laptop"
                           "</summary>" + "".join(adv) + "</details>")
-    start_card = "<section class='start' id='start' data-card='start'>" + "".join(sc) + "</section>"
+    return "<section class='start' id='start' data-card='start'>" + "".join(sc) + "</section>", state
+
+
+def portal_page(ip, who, name, rec, result=None, welcome=False, rng="24h", tab="", card="", pre=None):
+    """The friend's home page, in tabs: Home (the start card: log in to an AI, then open T3; what needs you;
+    who's here), Messages, Servers (yours, the group's, what's running) and Account (logins, phone alerts,
+    teammates, projects, usage, more options). Brand-new people see only the start card. No terminal anywhere.
+    `card`: the card a button's result shows in (see result_place)."""
+    if who.get("owner"):
+        return owner_page(ip, who, name, rec, result, rng, tab, card, pre)
+    e = html.escape
+    tok = token_for(ip, who["id"])
+    gate = bool(who.get("cf_jwt"))
+    base = "/_box" if gate else ""
+    st, more_data = portal_bundle(ip, who)
+    shared, msg, where, tg, team = (more_data[k] for k in ("shared", "msg", "where", "tg", "team"))
+    logins = st.get("logins") or {}
+    btn = portal_btn(tok, base)
+    view = str((result or {}).get("_view") or "")
+    if result and not card:
+        ptab, card = place_of(result)
+        tab = tab or ptab
+    in_start = bool(result) and card == "start"
+
+    # Whether they can reach the box over Tailscale isn't known here (friends invited by email have no Tailscale
+    # id on record even once the owner shares the box), so everyone gets the setup prompt: its first step checks.
+    on_tailnet = bool((rec or {}).get("ts_id")) or not gate or not CF  # known to reach the Tailscale IP (ssh line)
+
+    start, state = start_card(name, st, btn, base, gate, welcome, result if in_start else None)
 
     out = []
     if who["display"] != name:  # the start card is the greeting; only say which account this is when it differs
         out.append(f"<p class='greet'>Hi {e(who['display'])}. Your account on {e(here_name())} is <b>{e(name)}</b>.</p>")
     if state == "S1":  # brand new: one thing to do. The tabs appear once their AI is logged in.
-        out.append(start_card)
-        if gate and CF:
-            out.append('<p class="foot"><a class="btn secondary sm" href="/cdn-cgi/access/logout">Sign out of treehouse on this device</a></p>')
-        out.append(page_script())
-        return page("My dashboard", "<div class='box me'>" + "".join(out) + "</div>", gate=gate)
+        out.append(start)
+        return dashboard_end("My dashboard", out, {}, gate)
 
     tab = resolve_tab(tab)
     res_html = "" if in_start or not result else result_html(result, btn, tok, base)
     slot = Slot(card, res_html)
-    out.append(tab_bar(base, FRIEND_TABS, tab, {"messages": (unread_count(msg), "")}))
+    out.append(tab_bar(base, FRIEND_TABS, tab, {"messages": (len(unread(msg)), "")}))
     parts = []
     try:
         if tab == "home":
-            parts += [start_card, hackathon_banner(name), needs_section(needs_items(base, msg, st, name, btn=btn), slot),
-                      people_section(where, name, tok, base, slot)]
-            try:
-                parts.append(activity_section(name, where=where))
-            except Exception as ex:  # noqa: BLE001
-                print(f"activity: {ex!r}", file=sys.stderr, flush=True)
-            parts.append(glossary_section())
+            parts += [start, hackathon_banner(name), needs_section(needs_items(base, msg, st, name, btn=btn), slot),
+                      people_section(where, name, tok, base, slot), activity_part(name, where), glossary_section()]
         elif tab == "messages":
             parts.append(inbox_section(msg, where, tok, base, bool(tg.get("linked")), slot,
                                        compose_open=view == "msg" and not (result or {}).get("ok"), pre=pre))
@@ -616,29 +638,23 @@ def portal_page(ip, who, name, rec, result=None, welcome=False, rng="24h", tab="
                                       st.get("t3_links") if isinstance(st.get("t3_links"), dict) else {}))
         else:
             parts += account_tab(who, name, rec, st, logins, tg, team, where, tok, base, btn, slot, rng,
-                                 ai, ai_ok, on_tailnet, gate, more_open=card == "more" and bool(result),
+                                 on_tailnet, gate, more_open=card == "more" and bool(result),
                                  key_open=card == "more" and view == "add-key")
     except Exception as ex:  # noqa: BLE001
         print(f"portal {tab}: {ex!r}", file=sys.stderr, flush=True)
         parts.append("<p class='err'>Couldn't load this part of the page.</p>")
     out.append(tab_body(tab, parts, slot, res_html))
-    if st.get("ok") is False and st.get("error"):
-        out.append(f"<p class='err'>{e(st['error'])}</p>")
-    if gate and CF:  # Cloudflare ends its own session at this path on the app's hostname
-        out.append('<p class="foot"><a class="btn secondary sm" href="/cdn-cgi/access/logout">Sign out of treehouse on this device</a></p>')
-    out.append(page_script())
-    return page("My dashboard", "<div class='box me'>" + "".join(out) + "</div>", gate=gate)
+    return dashboard_end("My dashboard", out, st, gate)
 
 
-def account_tab(who, name, rec, st, logins, tg, team, where, tok, base, btn, slot, rng, ai, ai_ok, on_tailnet, gate,
+def account_tab(who, name, rec, st, logins, tg, team, where, tok, base, btn, slot, rng, on_tailnet, gate,
                 more_open=False, key_open=False):
     """The friend's Account tab: one row per login and setting, teammates' agents, projects, usage, more options."""
     e = html.escape
     acct = []
 
     def row(k, d, a=""):
-        acct.append(f"<li><span class='k'>{k}</span><span class='d'>{d}</span>"
-                    + (f"<span class='a'>{a}</span>" if a else "") + "</li>")
+        acct.append((k, d, a))
     if "gh" in logins:
         gh_who = (st.get("accounts") or {}).get("gh") or ""
         row("GitHub", ('<span class="dot ok"></span>Connected' + (f" as {e(gh_who)}" if gh_who else "")
@@ -658,18 +674,12 @@ def account_tab(who, name, rec, st, logins, tg, team, where, tok, base, btn, slo
     if "issues_on" in st:
         row(*issues_row(st, btn))
     parts = [ai_accounts_section(st, logins, btn, tok, base, slot)]
-    if acct:
-        parts.append(card_head("account", "Connections")
-                     + slot("account") + "<ul class='rows'>" + "".join(acct) + "</ul></section></div>")
+    parts.append(connections_card(acct, slot))
     parts.append(skills_section(st, tok, base, btn, slot))
     parts.append(projects_section(st, tok, base, slot))
     parts.append(team_section(team, display_names(where), tok, base, slot))
     parts.append(archive_notice(name, tok, base, slot))
-    try:
-        parts.append(card_head("dash", "Usage") + slot("dash")
-                     + you_strip(name, rec, st, btn, rng, base) + "</section></div>")
-    except Exception as ex:  # noqa: BLE001 - a bad metrics line must never take the page down
-        print(f"dashboard: {ex!r}", file=sys.stderr, flush=True)
+    parts.append(usage_card(name, rec, st, btn, rng, base, slot))
 
     # ---- more options ----
     more = []
@@ -695,7 +705,7 @@ def account_tab(who, name, rec, st, logins, tg, team, where, tok, base, btn, slo
 <textarea name="sshkey" required placeholder="ssh-ed25519 AAAA... you@laptop" aria-label="Your SSH public key"></textarea>
 <button class="secondary">Add SSH key</button></form></details>""")
     more.append("".join(term))
-    if "claude" in logins and not ai_ok:
+    if "claude" in logins and not any(logins[k]["ok"] for k in AI_LOGINS if k in logins):
         more.append("<h3>Claude API key</h3><div>Using a Claude API key? "
                     + btn("login", "Sign in with the Anthropic Console", "claude", '<input type="hidden" name="console" value="1">',
                           link=True) + ".</div>")
