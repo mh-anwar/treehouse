@@ -320,7 +320,10 @@ def cmd_run(a, cfg=None, run=subprocess.run, now=None):
     finally:
         os.unlink(excl)
     if r.returncode not in (0, 3):   # 3: some files vanished or were unreadable; the snapshot was still made
-        return fail(st, now, f"restic backup failed ({r.returncode}): {scrub(r.stderr, env).strip()[-200:]}")
+        # 11 (restic 0.17+) or "already locked": the keeper's prune holds the lock; the alert waits out a whole prune
+        locked = r.returncode == 11 or "already locked" in (r.stderr or "")
+        return fail(st, now, f"restic backup failed ({r.returncode}): {scrub(r.stderr, env).strip()[-200:]}",
+                    locked=locked)
     summary = {}
     for ln in (r.stdout or "").splitlines():
         try:
@@ -332,6 +335,7 @@ def cmd_run(a, cfg=None, run=subprocess.run, now=None):
     st.update(last_ok=int(now), last_try=int(now), error="", repo=repo, kind=kind,
               added=summary.get("data_added", 0), files=summary.get("total_files_processed", 0),
               partial=r.returncode == 3)
+    st.pop("locked_since", None)
     if kind == "rest":
         # append-only: this machine can't forget or prune; the machine that serves the repository does it daily
         st["pruned_by"] = "target"
@@ -351,9 +355,14 @@ def cmd_run(a, cfg=None, run=subprocess.run, now=None):
     return 0
 
 
-def fail(st, now, why):
+def fail(st, now, why, locked=False):
+    """locked: the repository was locked (a keeper's prune); locked_since marks when that run of lock failures began."""
     first = not st.get("error")
     st.update(last_try=int(now), error=why)
+    if locked:
+        st["locked_since"] = st.get("locked_since") or int(now)
+    else:
+        st.pop("locked_since", None)
     save(st)
     if first:
         sb.log_event("backup_failed", None, why=why)
@@ -607,34 +616,62 @@ def take_folder(d, uid, gid):
 def walk_repo(path, visit):
     """visit(info, chown) for a repository folder and everything in it, as root, inside a folder the server's
     account owns (it can rename and replace anything there). So: the folder must be a real directory (a link to
-    /etc is refused), the walk never follows a link (os.fwalk, follow_symlinks=False: each folder is checked to be
-    the one listed), never leaves the folder's filesystem, and chowns by name relative to the open folder without
-    following links. visit returns True to stop. Returns True when stopped, False when done or the folder is gone."""
+    /etc is refused), the walk never follows a link (every folder is opened O_NOFOLLOW|O_DIRECTORY relative to its
+    open parent and checked to be the one listed: a swap for a link or a device node is never opened), never leaves
+    the folder's filesystem, and chowns by name relative to the open folder without following links. Folders open
+    at once = depth, not width. visit returns True to stop. Returns True when stopped, False when done or the
+    folder is gone."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     try:
-        top = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        top = os.open(path, flags)
     except FileNotFoundError:
         return False
     except OSError as e:
-        raise ValueError(f"{path} isn't a plain folder (a link?): its files are left as they are") from e
+        raise ValueError(f"{path} isn't a plain folder (a link?), so its files are left as they are: a link there "
+                         "would let the backup server's account change files outside it. To keep backups on another "
+                         "drive, move the whole folder instead: box backup serve off, copy it with cp -a, then box "
+                         "backup serve --dir NEW") from e
+    stack = []   # (open folder, names in it not visited yet)
+
+    def push(fd):
+        try:
+            stack.append((fd, iter(os.listdir(fd))))
+        except OSError:
+            os.close(fd)
     try:
         info = os.fstat(top)
         dev = info.st_dev
         if visit(info, lambda u, g: os.fchown(top, u, g)):
             return True
-        for _root, dirs, files, rfd in os.fwalk(".", dir_fd=top, follow_symlinks=False):
-            for n in list(dirs) + files:
+        push(os.dup(top))
+        while stack:
+            dfd, names = stack[-1]
+            n = next(names, None)
+            if n is None:
+                stack.pop()
+                os.close(dfd)
+                continue
+            try:
+                info = os.stat(n, dir_fd=dfd, follow_symlinks=False)
+            except OSError:
+                continue
+            if info.st_dev != dev:
+                continue
+            if visit(info, lambda u, g, n=n, dfd=dfd: os.chown(n, u, g, dir_fd=dfd, follow_symlinks=False)):
+                return True
+            if stat.S_ISDIR(info.st_mode):
                 try:
-                    info = os.stat(n, dir_fd=rfd, follow_symlinks=False)
+                    sub = os.open(n, flags, dir_fd=dfd)
                 except OSError:
                     continue
-                if info.st_dev != dev:
-                    if n in dirs:
-                        dirs.remove(n)
-                    continue
-                if visit(info, lambda u, g, n=n, rfd=rfd: os.chown(n, u, g, dir_fd=rfd, follow_symlinks=False)):
-                    return True
+                if os.path.samestat(info, os.fstat(sub)):
+                    push(sub)
+                else:
+                    os.close(sub)
         return False
     finally:
+        for fd, _names in stack:
+            os.close(fd)
         os.close(top)
 
 

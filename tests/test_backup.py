@@ -327,6 +327,18 @@ class RemoteSource(Base):
         self.assertEqual(self.run.calls, [])                    # restic never started (it would retry for minutes)
         self.assertIn("isn't answering", json.loads(rd(bk.STATE))["error"])
 
+    def test_a_keepers_prune_lock_is_recorded_so_the_alert_waits_it_out(self):
+        self.remote()
+        self.run.rc["backup"] = 11
+        self.run.err["backup"] = "unable to create lock in backend: repository is already locked by PID 7 on oakbox"
+        self.assertEqual(self.go(self.URL, hour=12), 1)
+        since = json.loads(rd(bk.STATE))["locked_since"]
+        self.assertEqual(self.go(self.URL, hour=13), 1)
+        self.assertEqual(json.loads(rd(bk.STATE))["locked_since"], since)   # when the run of lock failures began
+        self.run.rc["backup"], self.run.err["backup"] = 1, "Fatal: unable to open config file"
+        self.go(self.URL, hour=14)
+        self.assertNotIn("locked_since", json.loads(rd(bk.STATE)))          # any other failure counts as before
+
     def test_rest_without_or_with_wrong_credentials_fails_and_secrets_are_scrubbed(self):
         self.assertEqual(self.go(self.URL), 1)
         self.assertIn("box backup to", json.loads(rd(bk.STATE))["error"])
@@ -1478,7 +1490,13 @@ class BackupAlert(unittest.TestCase):
         self.assertEqual(a, b)
         self.assertEqual(a[0][0], "red")
         self.assertEqual(state(last_try=now - 60, error="restic init failed")[0][0], "red")   # never worked
+        # only the keeper's lock (its prune runs up to 6 h): no alert until a prune can't still be running
+        locked = dict(last_try=now - 60, error="restic backup failed (11): repository is already locked")
+        self.assertEqual(state(last_ok=now - 5 * 3600, locked_since=now - 4 * 3600, **locked), [])
+        self.assertEqual(state(locked_since=now - 3600, **locked), [])
+        self.assertEqual(state(last_ok=now - 8 * 3600, locked_since=now - 3600, **locked)[0][0], "red")
         self.assertEqual(health.backup_problems({"BACKUP_DIR": ""}, now), [])
+
 
 if __name__ == "__main__":
     unittest.main()
