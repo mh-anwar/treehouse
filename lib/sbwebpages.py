@@ -268,7 +268,7 @@ def needs_items(base, msg, st, name, btn=None):
     new = [m for m in (msg.get("messages") or []) if isinstance(m, dict) and m.get("id") and not m.get("read")] \
         if msg.get("ok") else []
     if new:
-        out.append((f"<b>{plural(len(new), 'new message')}</b><div class='sub'>{e(str(new[0].get('title') or ''))[:120]}</div>",
+        out.append((f"<b>{plural(len(new), 'new message')}</b><div class='sub'>{e(str(new[0].get('title') or '')[:120])}</div>",
                     link_btn(f"{base}/me?tab=messages", "Read")))
     failed = [str(s.get("name")) for s in st.get("servers") or [] if isinstance(s, dict) and s.get("state") == "failed"
               and SERVER_RE.fullmatch(str(s.get("name", "")))]
