@@ -959,7 +959,7 @@ EARLYOOM_ARGS = ("-m 8,4 -s 100,100 -r 600 -n "
                  "clang[+][+]|ld|lld|mold|dolt|java|node-worker|tsc|esbuild|vitest|jest|vite|chrome|chromium|"
                  "qemu-system-x86|go)$ "
                  "--avoid ^(sshd|sshd-session|systemd|systemd-.*|tailscaled|t3|t3-resource-mon|"
-                 "claude|claude[.]exe|codex|opencode|antigravity|agy|dockerd|containerd|containerd-shim.*|"
+                 "claude|claude[.]exe|codex|codex-exec|opencode|antigravity|agy|dockerd|containerd|containerd-shim.*|"
                  "rootlesskit|slirp4netns|pasta.*|earlyoom|bash|tmux.*|gc|deid|sharedbox-gate|sharedbox-web|"
                  "sharedbox-admin|sharedbox-netgu|cloudflared|cli-proxy-api)$")
 EARLYOOM_BODY = (f"{MANAGED}. Change TUNE_EARLYOOM in /etc/sharedbox/sharedbox.conf, or remove this line to keep\n"

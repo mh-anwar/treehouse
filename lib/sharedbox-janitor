@@ -12,6 +12,9 @@
                                                      Playwright builds, Docker build cache + dangling images, journal
                                                      trim). `run` starts it by itself on WEEKLY_CLEAN_DAY; --force
                                                      ignores the schedule (busy agents are still skipped)
+  sharedbox-janitor sweep [--dry-run] [--state FILE]  every 2 min: what finished agent sessions left running,
+                                                     leaked test containers, zombies, stuck checks (lib/sbsweep.py);
+                                                     acts only with JANITOR_MODE=act
   sharedbox-janitor reboot [--dry-run]               the scheduled reboot (sharedbox-reboot.service): waits up
                                                      to 2 hours while a friend's agent is mid-turn, then reboots
 
@@ -1082,6 +1085,298 @@ def link_pass(cfg, users, now=None):
         sb.write_json(sblinkfix.STATUS, new, mode=0o644)
 
 
+# ---------- sweep (every 2 minutes): the smart janitor (rules in lib/sbsweep.py) ----------
+# Root reads /proc, the cgroup tree and a few files in each home (never through a link), applies the rules and
+# writes what it found: each account's own report (USER_STATE/<user>/janitor.json, 0640 root:<their group>, read
+# by `box janitor` and the dashboard) and a machine-wide summary with counts only (janitor/summary.json, 0644).
+# It acts only with JANITOR_MODE=act, never in hackathon mode, and only on items whose waiting time is over, after
+# reading everything again right before: a scope is stopped AS ITS ACCOUNT (systemctl --user stop), a job
+# container through the account's own Docker. Every action goes to janitor/log.jsonl and the event log.
+
+SWEEP_DIR = os.path.join(sb.STATE_DIR, "janitor")
+SWEEP_STATE = os.path.join(SWEEP_DIR, "sweep.json")
+SWEEP_LOG = os.path.join(SWEEP_DIR, "log.jsonl")
+SWEEP_SUMMARY = os.path.join(SWEEP_DIR, "summary.json")
+SWEEP_DELETED_EVERY = 1800     # the deleted-files look reads every open file of every account: at most this often
+SWEEP_NUDGE_EVERY = 3600       # a parent with uncollected zombies gets at most one reminder signal an hour
+SWEEP_LOG_KEEP = 7 * 86400
+SWEEP_MAX_ACTS = 5             # actions per pass: each may take a few minutes, and the pass has 10 (the rest wait)
+
+
+def sweep_accounts(cfg):
+    """{uid: passwd entry} of the accounts whose processes the janitor looks at: active friends, the owner's
+    accounts. Never root or system accounts."""
+    names = {n for n, r in sb.friend_users().items() if r.get("status", "active") == "active"}
+    names |= set(sb.admin_users(cfg))
+    own = sb.owner_account(cfg)
+    if own:
+        names.add(own.pw_name)
+    out = {}
+    for n in sorted(names):
+        try:
+            pw = pwd.getpwnam(n)
+        except KeyError:
+            continue
+        if pw.pw_uid >= 1000:
+            out[pw.pw_uid] = pw
+    return out
+
+
+def proc_alive(pid, start):
+    """True if process `pid` exists and started at `start` (ticks after boot): the same process, not a reused pid."""
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            st = f.read()
+        return int(st[st.rindex(")") + 2:].split()[19]) == start
+    except (OSError, ValueError, IndexError):
+        return False
+
+
+def as_account(pw, argv, timeout=120):
+    """Run argv as the account (its own rights: the kernel refuses anything that isn't theirs). setpriv resets the
+    environment, so the runtime dir systemctl --user needs is set through env."""
+    try:
+        r = subprocess.run(["setpriv", f"--reuid={pw.pw_uid}", f"--regid={pw.pw_gid}", "--init-groups",
+                            "--reset-env", "--", "env", f"XDG_RUNTIME_DIR=/run/user/{pw.pw_uid}", *argv],
+                           capture_output=True, text=True, timeout=timeout, cwd="/", stdin=subprocess.DEVNULL)
+        return r.returncode, (r.stderr or r.stdout or "").strip()[-300:]
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 1, str(e)[-300:]
+
+
+def sweep_t3(procs, uid, home, boot):
+    """{running, since, known} for the account's T3 (lib/sbsweep.py decide_scope)."""
+    import sbsweep
+    mine = [p for p in procs.values() if p["uid"] == uid and p["unit"] in sbsweep.T3_UNITS]
+    return {"running": bool(mine), "since": boot + min(p["start"] for p in mine) / sbsweep.HZ if mine else 0,
+            "known": sbsweep.t3_known(home, uid)}
+
+
+def sweep_containers(procs, uid, home):
+    """The account's running rootless containers: [{cid, name, image, labels, mem}]."""
+    import sbsweep
+    mem = {}
+    for p in procs.values():
+        m = sbsweep.DOCKER_SCOPE_RE.match(p["unit"]) if p["uid"] == uid else None
+        if m:
+            mem[m.group(1)] = mem.get(m.group(1), 0) + p["rss"]
+    out = []
+    for cid, m in mem.items():
+        meta = sbsweep.container_labels(home, cid, uid)
+        if meta:
+            out.append(dict(meta, cid=cid, mem=m))
+    return out
+
+
+def sweep_one(cfg, sc, uid, pw, procs, state, now, ctx):
+    """(items, new state) for one account from an already-read census."""
+    import sbcheckq
+    import sbdbidle
+    import sbsweep
+    return sbsweep.account_pass(
+        uid, pw.pw_dir, procs, state, now, sc, sweep_t3(procs, uid, pw.pw_dir, ctx["boot"]),
+        sbdbidle.keep_list(pw.pw_dir, uid), ctx["tcp"], ctx["host_ns"],
+        containers=sweep_containers(procs, uid, pw.pw_dir), alive=proc_alive, classify=sbcheckq.classify,
+        boot=ctx["boot"], deleted=ctx["deleted"])
+
+
+def sweep_act(cfg, sc, it, pw, state, now, ctx):
+    """Do what one ready AUTO item says, after reading everything about it again. (done?, what happened)."""
+    import sbdbidle
+    import sbsweep
+    uid = pw.pw_uid
+    if it["rule"] in ("leftover", "leftover-server"):
+        if not sbagents_scope_ok(it.get("unit")):
+            return False, "not an agent-session scope"
+        fresh = sbsweep.read_procs({uid})
+        ctx2 = dict(ctx, tcp=sbsweep.tcp_table(), deleted=False)
+        # judged again against the previous pass (the same interval, fresh readings)
+        items, _ = sweep_one(cfg, sc, uid, pw, fresh, (ctx.get("prev") or {}).get(str(uid)) or {}, now, ctx2)
+        again = next((x for x in items if x["id"] == it["id"]), None)
+        if not again or not sbsweep.ready(again, now):
+            return False, "changed since it was found; left alone"
+        rc, err = as_account(pw, ["systemctl", "--user", "stop", "--", it["unit"]], timeout=150)
+        return rc == 0, "stopped" if rc == 0 else f"stop failed: {err}"
+    if it["rule"] == "zombies":
+        key = it["key"]
+        if now - float((state.get("nudged") or {}).get(key) or 0) < SWEEP_NUDGE_EVERY:
+            return False, ""
+        if not proc_alive(it["ppid"], it["pstart"]):
+            return False, "its parent is gone"
+        state.setdefault("nudged", {})[key] = now
+        rc, err = as_account(pw, ["kill", "-s", "CHLD", str(it["ppid"])], timeout=10)
+        return rc == 0, "reminded its parent" if rc == 0 else f"reminder failed: {err}"
+    if it["rule"] == "job-container":
+        cid = it.get("cid") or ""
+        sock = f"/run/user/{uid}/docker.sock"
+        exe = sbdbidle.docker_bin()
+        if not re.fullmatch(r"[0-9a-f]{64}", cid) or not exe or not sbdbidle.own_socket(sock, uid):
+            return False, "its Docker can't be reached"
+        fresh = sbsweep.read_procs({uid})
+        cs = [c for c in sweep_containers(fresh, uid, pw.pw_dir) if c["cid"] == cid]
+        prev = ((ctx.get("prev") or {}).get(str(uid)) or {}).get("jobs", {}).get(cid) or {}
+        again = sbsweep.decide_job(cs[0], prev, now, sc, proc_alive, ctx["boot"])[0] if cs else None
+        if not again or not sbsweep.ready(again, now):
+            return False, "changed since it was found; left alone"
+        rc, _, err = sbdbidle._docker(exe, sock, ["stop", "-t", "30", cid], timeout=120)
+        return rc == 0, "stopped" if rc == 0 else f"stop failed: {err.strip()[-200:]}"
+    return False, "nothing to do for this kind"
+
+
+def sbagents_scope_ok(unit):
+    import sbagents
+    return bool(sbagents.t3_scope_provider(unit or ""))
+
+
+def sweep_log_append(rec):
+    try:
+        fd = os.open(SWEEP_LOG, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "a") as f:
+            f.write(json.dumps(rec) + "\n")
+    except OSError as e:
+        print(f"sweep log: {e!r}", file=sys.stderr)
+
+
+def read_sweep_log(now):
+    out = []
+    try:
+        with open(SWEEP_LOG) as f:
+            for ln in f:
+                try:
+                    r = json.loads(ln)
+                except ValueError:
+                    continue
+                if isinstance(r, dict) and now - float(r.get("ts") or 0) < SWEEP_LOG_KEEP:
+                    out.append(r)
+    except OSError:
+        pass
+    return out
+
+
+def cmd_sweep(cfg, a):
+    import sbsweep
+    sc = sbsweep.settings(cfg)
+    now = time.time()
+    os.makedirs(SWEEP_DIR, mode=0o755, exist_ok=True)
+    accts = sweep_accounts(cfg)
+    bid = sbsweep.boot_id()
+    a.dry_run = a.dry_run or bool(a.state)
+    state_path = a.state or SWEEP_STATE   # --state: a dry run that keeps its own waiting times (read-only trials)
+    state = sb.read_json(state_path, {}) or {}
+    if not isinstance(state, dict) or state.get("boot") != bid:  # a new boot: every waiting time starts over
+        state = {"boot": bid, "accounts": {}, "nudged": {}, "deleted_ts": 0}
+    state["nudged"] = {k: v for k, v in (state.get("nudged") or {}).items()   # reminders older than a day: forgotten
+                       if isinstance(v, (int, float)) and now - v < 86400}
+    found = {}
+    if sc["mode"] != "off":
+        procs = sbsweep.read_procs(set(accts))
+        ctx = {"tcp": sbsweep.tcp_table(), "host_ns": sbsweep.netns(1), "boot": sbsweep.boot_time(),
+               "deleted": now - float(state.get("deleted_ts") or 0) >= SWEEP_DELETED_EVERY}
+        if ctx["deleted"]:
+            state["deleted_ts"] = now
+        ctx["prev"] = dict(state.get("accounts") or {})
+        new_accounts = {}
+        for uid, pw in accts.items():
+            try:
+                items, new = sweep_one(cfg, sc, uid, pw, procs, (state.get("accounts") or {}).get(str(uid)) or {},
+                                       now, ctx)
+            except Exception as e:  # noqa: BLE001 - one account's trouble never stops the others
+                print(f"{pw.pw_name}: sweep error: {e!r}", file=sys.stderr)
+                items, new = [], (state.get("accounts") or {}).get(str(uid)) or {}
+            new_accounts[str(uid)] = new
+            found[uid] = items
+        if not ctx["deleted"]:  # keep the last deleted-files findings between their looks
+            for uid, items in found.items():
+                old = (sb.read_json(os.path.join(sb.USER_STATE, accts[uid].pw_name, "janitor.json"), {}) or {})
+                kept = old.get("_deleted") if isinstance(old, dict) else None
+                items += [dict(x, _kept=True) for x in kept or [] if isinstance(x, dict) and isinstance(x.get("id"), str)
+                          and x.get("rule") == "deleted-open" and x.get("verdict") == "flag"]
+        state["accounts"] = new_accounts
+    act = sc["mode"] == "act" and not sc["hackathon"] and not a.dry_run
+    log = read_sweep_log(now)
+    acts = 0
+    for uid, items in found.items():
+        pw = accts[uid]
+        for it in items:
+            if it.get("_kept") or not sbsweep.ready(it, now):
+                continue
+            if not act:
+                if a.dry_run:
+                    print(f"{pw.pw_name}: would act: {it['rule']} {it.get('unit') or it.get('cid', '')[:12]}")
+                continue
+            if acts >= SWEEP_MAX_ACTS:
+                continue   # the next pass, 2 minutes on, does the rest (each is checked again then)
+            acts += 1
+            try:
+                done, what = sweep_act(cfg, sc, it, pw, state, now, ctx)
+            except Exception as e:  # noqa: BLE001
+                done, what = False, f"error: {e!r}"[:300]
+            if not what:
+                continue
+            rec = {"ts": int(now), "user": pw.pw_name, "rule": it["rule"], "id": it["id"], "done": done,
+                   "result": what, "what": it["what"], "mem": int(it.get("mem") or 0)}
+            log.append(rec)
+            sweep_log_append(rec)   # at once: a pass killed later (its time limit) still has the record
+            print(f"{pw.pw_name}: {it['rule']} {it.get('unit') or it.get('cid', '')[:12]}: {what}")
+            if done:
+                if it["rule"] == "job-container":
+                    sb.log_event("janitor_container_stopped", pw.pw_name, mem=rec["mem"])
+                elif it["rule"] == "zombies":
+                    sb.log_event("janitor_zombies_nudged", pw.pw_name)
+                else:
+                    sb.log_event("janitor_leftover_stopped", pw.pw_name, mem=rec["mem"])
+                it["_done"] = True
+    if a.dry_run:
+        for uid, items in found.items():
+            for it in items:
+                left = "" if it.get("due") is None else ", ready now" if it["due"] <= now else \
+                    f", ready in {sbsweep.sbrunning.ago(it['due'] - now)}"
+                print(f"{accts[uid].pw_name}: {it['verdict']}{left}: {it['rule']}: {it['what']} | {it['why']}")
+        if a.state:
+            sb.write_json(a.state, state, mode=0o600)
+        return
+    sb.write_json(SWEEP_STATE, state, mode=0o600)
+    try:
+        sweep_publish(sc, accts, found, log, now)
+    except Exception as e:  # noqa: BLE001 - the reports are best effort; state and log are already safe
+        print(f"sweep reports: {e!r}", file=sys.stderr)
+    try:  # trim: the last week, at most 2000 lines
+        with open(SWEEP_LOG + ".tmp", "w") as f:
+            f.writelines(json.dumps(r) + "\n" for r in log[-2000:])
+        os.chmod(SWEEP_LOG + ".tmp", 0o600)
+        os.replace(SWEEP_LOG + ".tmp", SWEEP_LOG)
+    except OSError as e:
+        print(f"sweep log: {e!r}", file=sys.stderr)
+
+
+def sweep_publish(sc, accts, found, log, now):
+    """Each account's report (0640 root:<group>) and the machine-wide summary (counts only, 0644)."""
+    import sbsweep
+    summary = {"ts": int(now), "mode": sc["mode"], "hackathon": sc["hackathon"], "accounts": {},
+               "done_24h": 0, "freed_24h": 0}
+    for r in log:
+        if r.get("done") and now - r["ts"] < 86400:
+            summary["done_24h"] += 1
+            summary["freed_24h"] += int(r.get("mem") or 0)
+    for uid, pw in accts.items():
+        items = [it for it in found.get(uid, []) if not it.get("_done")]
+        rep = {"ts": int(now), "mode": sc["mode"], "hackathon": sc["hackathon"],
+               "items": [sbsweep.public_item(it, now) for it in items],
+               "_deleted": [it for it in items if it["rule"] == "deleted-open"],
+               "done": [{k: r[k] for k in ("ts", "rule", "done", "result", "what", "mem") if k in r}
+                        for r in log if r.get("user") == pw.pw_name][-50:]}
+        d = os.path.join(sb.USER_STATE, pw.pw_name)
+        try:
+            os.makedirs(d, mode=0o755, exist_ok=True)
+            if not os.path.islink(d):
+                sb.write_json(os.path.join(d, "janitor.json"), rep, mode=0o640, owner=(0, pw.pw_gid))
+        except OSError as e:
+            print(f"{pw.pw_name}: janitor report: {e!r}", file=sys.stderr)
+        if items:
+            summary["accounts"][pw.pw_name] = sbsweep.summary_row(items)
+    sb.write_json(SWEEP_SUMMARY, summary, mode=0o644)
+
+
 def main():
     if os.geteuid() != 0:
         sys.exit("sharedbox-janitor: must run as root")
@@ -1100,6 +1395,9 @@ def main():
     x = s.add_parser("reboot"); x.add_argument("--dry-run", action="store_true")
     x.add_argument("--if-required", action="store_true", help="only if an installed update needs a restart")
     x.set_defaults(fn=cmd_reboot)
+    x = s.add_parser("sweep"); x.add_argument("--dry-run", action="store_true")
+    x.add_argument("--state", help="with --dry-run: keep waiting times in this file instead of the real state")
+    x.set_defaults(fn=cmd_sweep)
     # T3 over https (t3_https_pass): run at each install/update, when an account is created, and before a pairing link
     s.add_parser("t3-https").set_defaults(fn=lambda cfg, a: t3_https_pass(cfg, sb.friend_users()))
     a = p.parse_args()

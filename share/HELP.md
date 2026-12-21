@@ -68,6 +68,27 @@ repo, `~/.claude`, `~/.codex`, `~/.t3`. A cache whose tool is running right now 
   asks for space back or you're near the disk budget, never in the middle of someone's install or build.
 - Docker sizes in a dry run are estimates (build cache: an upper bound, Docker can't filter its estimate by age).
 
+@@ janitor
+Every 2 minutes the machine looks for what nobody owns any more: programs a finished agent session left running
+(dev servers, ssh connections, headless browsers, watchers, test runners), test or build containers whose `docker
+run` is gone, stuck checks (no CPU for 30 minutes), processes nobody collected (zombies), deleted files still held
+open. `box janitor` shows yours, each with an id and why; `box janitor --json` for scripts.
+- How it knows: T3 runs every agent session in its own group of processes, and whatever the agent starts stays in
+  it. When the agent itself is gone (no agent process left, nothing T3 started directly, nothing T3 lists as its
+  own), the rest is a leftover. A job container carries the `docker run` that started it.
+- "Would stop" items have proof they're leftovers and waited long enough: gone for 30 minutes and idle, or, if it
+  serves on a port, 2 hours with nobody connecting. Only when the owner turned stopping on are they stopped (as
+  your account, recorded, shown in `box janitor`); otherwise nothing happens to them. Never during hackathon mode.
+- "Worth a look" items are never stopped by it: anything with a terminal, tmux or screen, an editor, a database, a
+  leftover still using CPU, an agent whose T3 restarted, stuck checks, zombies inside a container (start it with
+  `--init` next time).
+- Never looked at: `box serve` servers, T3, your databases and containers, running agent sessions, SSH logins,
+  other accounts. Unknown counts as in use.
+- `box janitor keep ID` puts it on `~/.config/treehouse/keep-running` (also read by the database idle stop): never
+  stopped. `box janitor stop ID` stops it now: only when your user asks. Owner: `box janitor act on|off`,
+  `box janitor --all` for every account's counts.
+- Something that must keep running after your session: `box serve` it (`box help servers`), never `nohup` or `&`.
+
 @@ memory
 - Every account is guaranteed {mem_low} of RAM and may use up to {mem_max} while nobody else needs it. Nothing to
   ask for. When others need memory back, the kernel takes it from whoever is above their

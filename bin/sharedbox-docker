@@ -121,7 +121,11 @@ if [ -n "$detach" ]; then  # detached --rm job: returns once started
   sleep 1; flock -u 8; exit $rc
 fi
 
-# foreground: hold the lock until the container runs (others then count it), then wait for it
+# foreground: hold the lock until the container runs (others then count it), then wait for it.
+# treehouse.client = this wrapper (pid:start time): it waits for the container to the end, so once it is gone the
+# container is a leftover (a killed `docker run`); the cleanup (lib/sbsweep.py) can tell, even if the pid is reused.
+read -r _st < /proc/$$/stat 2>/dev/null && read -ra _f <<< "${_st##*) }" && [[ "${_f[19]:-}" =~ ^[0-9]+$ ]] \
+  && extra+=(--label "treehouse.client=$$:${_f[19]}")
 tmpcid=
 if [ -z "$cidfile" ]; then tmpcid=$(mktemp -u "${TMPDIR:-/tmp}/treehouse-cid.XXXXXX"); extra+=(--cidfile "$tmpcid"); cidfile=$tmpcid; fi
 "$REAL" "${pre[@]}" "${extra[@]}" "$@" 0<&0 8>&- &

@@ -21,7 +21,7 @@ DOCKER_SCOPE_RE = re.compile(r"^docker-([0-9a-f]{64})\.scope$")
 DB_RE = re.compile(r"mongo|postgres|supabase|mysql|mariadb|redis|valkey|clickhouse|elastic|opensearch|qdrant|neo4j|"
                    r"cassandra|couchdb|influx|meilisearch|typesense|surreal|dolt|cockroach|etcd|minio|rabbitmq|kafka|"
                    r"nats-server|memcached|chroma|weaviate|milvus|timescale|pocketbase", re.I)
-AGENT_RE = re.compile(r"claude|codex|opencode|gemini|antigravity|aider|cursor-agent", re.I)
+AGENT_RE = re.compile(r"claude|codex|opencode|gemini|antigravity|aider|cursor-agent", re.I)  # unit names only
 # the account's own plumbing: shown as one "background" line, never stoppable from here
 SYSTEM_UNITS = re.compile(r"^(init\.scope|docker\.service|dbus\.service|dbus-broker\.service|pipewire.*|wireplumber.*|"
                           r"xdg-.*|at-spi.*|gpg-agent.*|ssh-agent.*|gnome-keyring.*|gvfs.*|evolution.*|tracker.*|"

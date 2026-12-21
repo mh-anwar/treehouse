@@ -29,7 +29,7 @@ if [[ -e /boot/grub/grubenv ]] && command -v grub-editenv >/dev/null; then
 fi
 if [[ $th_grub == 1 ]] && command -v update-grub >/dev/null; then update-grub 2>/dev/null || true; fi
 systemctl disable --now sharedbox-cloudflared.service sharedbox-gate.service sharedbox-web.service sharedbox-provision.path sharedbox-requests.path \
-    sharedbox-janitor.timer sharedbox-tick.timer sharedbox-fed.timer sharedbox-guard.timer sharedbox-t3-naps.timer sharedbox-tools-update.timer sharedbox-autoupdate.timer sharedbox-reboot.timer sharedbox-update-reboot.timer sharedbox-backup.timer \
+    sharedbox-janitor.timer sharedbox-tick.timer sharedbox-sweep.timer sharedbox-fed.timer sharedbox-guard.timer sharedbox-t3-naps.timer sharedbox-tools-update.timer sharedbox-autoupdate.timer sharedbox-reboot.timer sharedbox-update-reboot.timer sharedbox-backup.timer \
     sharedbox-backup-serve.service sharedbox-backup-prune.timer sharedbox-backup-check.timer \
     sharedbox-trap.service sharedbox-canary.service sharedbox-recovery-heal.timer sharedbox-recovery-watch.timer \
     sharedbox-recovery-check.path sharedbox-recovery-sshd.service sharedbox-recovery-deadline.service \

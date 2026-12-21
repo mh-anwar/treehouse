@@ -472,7 +472,7 @@ if command -v oomctl >/dev/null; then
 fi
 # shared servers: slice limits, folder owners, SHARED_GROUP = friends + admins (never starts/stops a server)
 do_ systemctl enable --now sharedbox-provision.path sharedbox-requests.path sharedbox-janitor.timer \
-    sharedbox-tools-update.timer sharedbox-tick.timer
+    sharedbox-tools-update.timer sharedbox-tick.timer sharedbox-sweep.timer
 # check queue: test runs, type checks, lints and builds take turns (CHECK_SLOTS). A restart continues anything it
 # had paused, then picks up the new code.
 do_ systemctl enable sharedbox-checkq.service
