@@ -130,6 +130,21 @@ in
       depends = [ cfg.oldRoot ];
     }) cfg.binds);
 
+    # The old system's sudo, su and the like never get another security fix, and everyone can reach them there: their
+    # setuid bits stop counting once the machine is up. Not a mount option above, because the folders bound from it
+    # (/home) would inherit it, and programs in people's containers need theirs.
+    systemd.services.treehouse-old-system-nosuid = {
+      description = "treehouse: the old system's setuid programs give nobody root";
+      wantedBy = [ "multi-user.target" ];
+      before = [ "sshd.service" ];
+      unitConfig.RequiresMountsFor = [ cfg.oldRoot ] ++ cfg.binds;
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        ExecStart = "${pkgs.util-linux}/bin/mount -o remount,bind,nosuid,noatime ${cfg.oldRoot}";
+      };
+    };
+
     boot.initrd.availableKernelModules = [ "ahci" "nvme" "xhci_pci" "ehci_pci" "usb_storage" "usbhid" "sd_mod" "sr_mod"
                                            "virtio_pci" "virtio_blk" "virtio_scsi" "dm_mod" ];
     boot.kernelModules = [ "kvm-intel" "kvm-amd" ];
