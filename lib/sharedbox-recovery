@@ -817,7 +817,7 @@ def alert(cfg, kind, title, text, level="high", about=None, aid=None, relay=True
     write_json(path, recd, mode=0o640)
     event("recovery_alert", what=kind, about=about, title=title[:120], level=recd["level"])
     if inbox_only:
-        return deliver_once(cfg, recd, title, text, about, forward=relay)
+        return deliver_once(cfg, recd, title, text, about, forward=relay, background=bool(frm and frm != name))
     where = []
     try:
         import sbmail
@@ -838,7 +838,7 @@ def alert(cfg, kind, title, text, level="high", about=None, aid=None, relay=True
         except Exception as e:  # noqa: BLE001
             warn(f"alert inbox failed: {e!r}")
     if pw is not None:
-        where += t3_alert(pw)
+        where += t3_alert(pw, background=bool(frm and frm != name))
     if relay:
         for peer, r in notify_peers(cfg, "alert", recd).items():
             if r.get("ok"):
@@ -859,7 +859,7 @@ def main_machine(cfg):
     return next((p for p in boxes(cfg) if isinstance(docs.get(p), dict) and docs[p].get("role") == "primary"), "")
 
 
-def deliver_once(cfg, recd, title, text, about, forward=True):
+def deliver_once(cfg, recd, title, text, about, forward=True, background=False):
     """A machine-down note, delivered once where the owner looks: the main machine's inbox (Telegram, T3) when that
     isn't the machine that's down and it takes the note; otherwise this machine's inbox, plus email when this machine
     isn't the main one (its inbox may be one nobody opens). Never relayed to every machine."""
@@ -881,7 +881,7 @@ def deliver_once(cfg, recd, title, text, about, forward=True):
             where.append("inbox")
         except Exception as e:  # noqa: BLE001
             warn(f"alert inbox failed: {e!r}")
-        where += t3_alert(pw)
+        where += t3_alert(pw, background)
     if main != name:
         try:
             import sbmail
@@ -894,15 +894,25 @@ def deliver_once(cfg, recd, title, text, about, forward=True):
     return where
 
 
-def t3_alert(pw):
+def t3_alert(pw, background=False):
     """Run the owner's `box _machine-trouble` now (it sends new alerts to the T3 thread when this machine's T3 has
-    the treehouse source as a project). Best effort; the owner's 10-minute tick catches up otherwise."""
+    the treehouse source as a project). Best effort; the owner's 10-minute tick catches up otherwise. background:
+    an alert another machine sent here: it gets its answer at once (it waits only 20 s, then delivers it itself),
+    and the T3 thread starts on its own (up to 3 minutes)."""
     if not os.path.isdir(f"/run/user/{pw.pw_uid}"):
         return []
     env = {"HOME": pw.pw_dir, "USER": pw.pw_name, "LOGNAME": pw.pw_name, "PATH": "/usr/local/bin:/usr/bin:/bin",
            "XDG_RUNTIME_DIR": f"/run/user/{pw.pw_uid}"}
-    code, out, _ = run(["setpriv", f"--reuid={pw.pw_uid}", f"--regid={pw.pw_gid}", "--init-groups", "--reset-env",
-                        "--", sys.executable, "-I", os.path.join(LIB, "box"), "_machine-trouble"], 180, env=env)
+    argv = ["setpriv", f"--reuid={pw.pw_uid}", f"--regid={pw.pw_gid}", "--init-groups", "--reset-env",
+            "--", sys.executable, "-I", os.path.join(LIB, "box"), "_machine-trouble"]
+    if background:
+        try:  # its own session, nothing tied to this process's pipes (the caller reads them until they close)
+            subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+            return ["t3 (starting)"]
+        except OSError:
+            return []
+    code, out, _ = run(argv, 180, env=env)
     got = rec.parse_json((out or "").strip().splitlines()[-1] if (out or "").strip() else "", {}) or {}
     return ["t3"] if code == 0 and got.get("sent") else []
 
@@ -2181,8 +2191,9 @@ def cmd_heal(cfg, a):
                 changed.append("put back the last network config that worked")
                 notes.append("the network was down after a config change, so the last config that worked was put "
                              f"back (the broken one is kept in {st['lkg_restored']['broken']})")
-    # 5b. this machine's own maintenance mark: over once it's back from the work and stayed up
+    # 5b. this machine's own maintenance mark: over once it's back from the work and stayed up; old marks go
     try:
+        prune_marks(now)
         if heal_own_mark(cfg, now):
             changed.append("maintenance mark ended (back and up)")
     except OSError:
@@ -2302,9 +2313,10 @@ def publish_mark(cfg, mark, about=None):
     return sorted(p for p, r in got.items() if r.get("ok"))
 
 
-def peer_marks(cfg, now=None):
-    """{machine: its newest mark}: what it announced itself (its signed roster, a direct request), what was set here
-    for it, and what another machine set for it (that machine's roster, a direct request). The newest event wins."""
+def all_marks(cfg, now=None):
+    """{machine: its newest mark}, this machine included: what a machine announced itself (its signed roster, a
+    direct request, this machine's own file), what was set here for it, and what another machine set for it (that
+    machine's roster, a direct request). The newest event (set, or cleared) wins, whichever machine made it."""
     now = now or time.time()
     direct = read_json(MAINT_PEERS_JSON)
     mine = read_json(MAINT_OTHERS_JSON)
@@ -2313,16 +2325,32 @@ def peer_marks(cfg, now=None):
     name = me(cfg)
     out = {}
     for peer in bx:
-        if peer == name:
-            continue
         doc = docs.get(peer) if isinstance(docs.get(peer), dict) else {}
         cands = [direct.get(peer), doc.get("maintenance"), mine.get(peer)]
+        if peer == name:
+            cands.append(read_json(MAINT_JSON))
         cands += [(d.get("maintenance_for") or {}).get(peer) for q, d in docs.items()
                   if q != peer and q in bx and isinstance(d, dict) and isinstance(d.get("maintenance_for"), dict)]
         m = rec.newest_mark(*(rec.clean_mark(c, now) for c in cands))
         if m:
             out[peer] = m
     return out
+
+
+def peer_marks(cfg, now=None):
+    """{machine: its newest mark} for the other machines."""
+    name = me(cfg)
+    return {p: m for p, m in all_marks(cfg, now).items() if p != name}
+
+
+def prune_marks(now):
+    """Forget marks that ran out (every copy has: a clearing record keeps its mark's end time) in the files this
+    machine keeps, so the roster doesn't carry them for ever."""
+    for path in (MAINT_OTHERS_JSON, MAINT_PEERS_JSON):
+        d = read_json(path)
+        keep = {k: v for k, v in d.items() if not rec.mark_expired(rec.clean_mark(v, now) or {"until": 0}, now)}
+        if keep != d:
+            write_json(path, keep)
 
 
 def maint_now(cfg, now=None, marks=None, st=None):
@@ -2360,7 +2388,7 @@ def cmd_maintenance(cfg, a):
         res = {"ok": False, "error": f"{target} isn't one of the linked machines"}
         print(json.dumps(res) if a.json else res["error"])
         sys.exit(1)
-    m = rec.clean_mark(read_json(MAINT_OTHERS_JSON).get(about), now) if about else own_mark(now)
+    m = all_marks(cfg, now).get(target)  # whichever machine set it
     if a.op == "on":
         fixed = bool(a.hours and a.hours > 0)  # a length given: it ends then (or on off), never earlier
         hours = min(a.hours if fixed else rec.MAINT_DEFAULT_H, rec.MAINT_MAX_H)
@@ -2376,15 +2404,20 @@ def cmd_maintenance(cfg, a):
                            f"It ends by itself once it has been back and up for {rec.MAINT_SETTLE_S // 60} minutes "
                            f"after the work, or at that time.")}
     elif a.op == "off":
-        if m:
-            publish_mark(cfg, dict(m, cleared=now), about)
-            event("maintenance_off", machine=target, by=(a.by or "")[:32])
+        if not rec.mark_active(m, now):
+            res = {"ok": False, "error": f"{target} isn't marked for maintenance."}
+            print(json.dumps(res) if a.json else res["error"])
+            sys.exit(1)
+        # a clearing record later than the mark: every machine takes it, whichever one set the mark
+        publish_mark(cfg, rec.clearing(dict(m, who=a.by or m.get("who", ""), by=name), now), about)
+        event("maintenance_off", machine=target, by=(a.by or "")[:32])
         res = {"ok": True, "on": False, "machine": target,
                "message": f"{target} is no longer marked for maintenance."}
     else:
         active = maint_now(cfg, now)
         marks = {p: x for p, x in peer_marks(cfg, now).items() if p in active}
-        own = m if rec.mark_active(m, now) else None
+        own = all_marks(cfg, now).get(name)  # set here, or by another machine for this one
+        own = own if rec.mark_active(own, now) else None
         res = {"ok": True, "on": bool(own), "until": (own or {}).get("until", 0), "why": (own or {}).get("why", ""),
                "marks": {**({name: own} if own else {}), **marks}}
         lines = [describe_mark(name, own) if own else f"{name}: not marked"]
@@ -2461,11 +2494,12 @@ def cmd_watch(cfg, a):
         back_by = int(an.get("back_by") or 0) if not an.get("back_ts") and \
             int(an.get("ts") or 0) >= p["offline_since"] - 1800 else 0
         reporter = rec.outage_reporter(bx, peer, online)
-        start = max(p["offline_since"], back_by)
+        since = rec.outage_start(p["offline_since"], marks.get(peer), now)  # after a mark: the normal grace
+        start = max(since, back_by)
         if reporter == name and now - start >= repair_after and now - (p.get("repair_ts") or 0) > REPAIR_EVERY_S:
             p["repair_ts"] = int(now)
             p["repair_note"] = repair_peer(cfg, peer, name)
-        v = rec.peer_verdict(peer, {"online": False, "offline_since": p["offline_since"], "back_by": back_by,
+        v = rec.peer_verdict(peer, {"online": False, "offline_since": since, "back_by": back_by,
                                     "off_on_purpose": False}, now, alert_after)
         if not v or p.get("alerted"):
             continue

@@ -294,13 +294,16 @@ class BootDeadline(unittest.TestCase):
             fake = os.path.join(d, "loginctl")
             with open(fake, "w") as f:
                 f.write("#!/bin/sh\ncase \"$1\" in\nlist-sessions) printf '%s' \"$FAKE_LIST\" ;;\n"
-                        "show-session) [ \"$2\" = \"$FAKE_USER\" ] && echo user || echo manager ;;\nesac\n")
+                        "show-session) [ \"$2\" = \"$FAKE_USER\" ] && echo \"$FAKE_CLASS\" || echo manager ;;\nesac\n")
             os.chmod(fake, 0o755)
             run = lambda user: subprocess.run(  # noqa: E731
                 ["sh", "-c", code + "\nuser_session"], env=dict(os.environ, PATH=f"{d}:/usr/bin:/bin",
-                                                                FAKE_LIST=listing, FAKE_USER=user)).returncode
+                                                                FAKE_LIST=listing, FAKE_USER=user,
+                                                                FAKE_CLASS=cls)).returncode
+            for cls in ("user", "user-early", "user-light"):  # root's session is user-early
+                self.assertEqual(run("1441"), 0, cls)
+            cls = "user"
             self.assertNotEqual(run(""), 0)
-            self.assertEqual(run("1441"), 0)
 
     def test_a_reachable_machine_counts_as_started_while_slow_units_still_run(self):
         self.assertTrue(self.boot_good({"ssh.socket": (True, True), "tailscaled.service": (True, True)}))
@@ -570,7 +573,9 @@ class QuietWatch(unittest.TestCase):
             with open(recovery.MAINT_VIEW_JSON) as f:
                 self.assertIn("oakbox", json.load(f))   # net-guard doesn't wake it
             self.assertIn("oakbox", recovery.quiet_peers({}, self.clock[0]))  # the gates don't wait or stop
-            self.tick(4 * 60)   # past its 6 hours, still down: now it's an outage
+            self.tick(4 * 60)   # 30 minutes past its 6 hours, still down: the usual grace counts from its end
+            self.assertEqual(self.sent, [])
+            self.tick(15)
             self.assertEqual([k for k, _ in self.sent], ["down"])
 
     def test_a_peer_can_mark_another_machine_but_not_this_one(self):
@@ -591,6 +596,25 @@ class QuietWatch(unittest.TestCase):
         recovery.cmd_watch({"RECOVERY": "off"}, None)
         self.assertFalse(os.path.exists(recovery.MAINT_VIEW_JSON))
 
+    def test_a_machine_still_away_when_its_mark_ends_gets_the_usual_grace(self):
+        now = self.clock[0]
+        self.marks = {"oakbox": rec.clean_mark({"at": now, "until": now + 3 * 3600, "fixed": True}, now)}
+        self.online.discard("oakbox")
+        self.tick(3 * 60 + 30)   # the mark ran out 30 minutes ago: no alert yet
+        self.assertEqual(self.sent, [])
+        self.tick(15)
+        self.assertEqual([k for k, _ in self.sent], ["down"])
+
+    def test_bad_or_future_marks_are_ignored_and_off_always_wins(self):
+        now = 1_000_000
+        for bad in ({"at": 1e999}, {"at": "x"}, {"at": now + 3600, "until": now + 7200},
+                    {"at": now, "until": now + 60, "cleared": 10 ** 12}):
+            self.assertIsNone(rec.clean_mark(bad, now), bad)
+        m = rec.clean_mark({"at": now + 200, "until": now + 3600}, now)  # a clock a little ahead: fine
+        off = rec.clearing(m, now)
+        self.assertGreater(off["cleared"], m["at"])
+        self.assertFalse(rec.mark_active(rec.newest_mark(m, off), now))
+
     def test_the_mark_runs_out_and_ends_on_the_machine_itself(self):
         m = rec.clean_mark({"at": 1000, "until": 1000 + 3600}, 1000)
         self.assertTrue(rec.mark_active(m, 2000))
@@ -600,6 +624,68 @@ class QuietWatch(unittest.TestCase):
         self.assertFalse(rec.own_mark_over(m, booted=900, uptime_s=3000, now=2000))   # not restarted since
         self.assertFalse(rec.own_mark_over(m, booted=1100, uptime_s=60, now=2000))    # just back
         self.assertTrue(rec.own_mark_over(m, booted=1100, uptime_s=rec.MAINT_SETTLE_S, now=2500))
+
+
+class MaintenanceAcrossMachines(unittest.TestCase):
+    """A mark set on one machine, cleared on another: gone everywhere, whichever machine set it."""
+    BOXES = {"birchbox": "100.64.0.1", "oakbox": "100.64.0.2", "elmbox": "100.64.0.3"}
+
+    def machine(self, name, docs):
+        """This process as machine `name`: its own files, and the rosters it has from the others."""
+        d = os.path.join(self.tmp, name)
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "fed.json"), "w") as f:
+            json.dump({"docs": docs}, f)
+        return [mock.patch.object(recovery, k, os.path.join(d, n)) for k, n in (
+            ("MAINT_JSON", "mine.json"), ("MAINT_OTHERS_JSON", "others.json"), ("MAINT_PEERS_JSON", "peers.json"),
+            ("FED_STATE", "fed.json"), ("WATCH_JSON", "watch.json"))] + [
+            mock.patch.object(recovery, "me", lambda cfg: name)]
+
+    def run_as(self, name, docs, fn):
+        ps = self.machine(name, docs)
+        for x in ps:
+            x.start()
+        try:
+            return fn()
+        finally:
+            for x in ps:
+                x.stop()
+
+    def maint(self, op, machine, name, docs):
+        a = type("A", (), {"op": op, "machine": machine, "hours": 0, "why": "", "by": "alice", "json": True})()
+        out = io.StringIO()
+
+        def go():
+            with mock.patch.object(sys, "stdout", out):
+                try:
+                    recovery.cmd_maintenance({}, a)
+                except SystemExit:
+                    pass
+        self.run_as(name, docs, go)
+        return json.loads(out.getvalue())
+
+    def others(self, name):
+        with open(os.path.join(self.tmp, name, "others.json")) as f:
+            return json.load(f)
+
+    def test_a_mark_set_on_one_machine_is_cleared_from_another(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp)
+        with mock.patch.object(recovery, "boxes", lambda cfg: self.BOXES), \
+                mock.patch.object(recovery, "notify_peers", lambda *a, **k: {}), \
+                mock.patch.object(recovery, "run", lambda *a, **k: (0, "", "")), \
+                mock.patch.object(recovery, "event", lambda *a, **k: None):
+            self.assertTrue(self.maint("on", "oakbox", "elmbox", {})["ok"])          # set on elmbox
+            elm_roster = {"elmbox": {"maintenance_for": self.others("elmbox")}}
+            # birchbox learns it from elmbox's roster; oakbox's own status shows it too
+            quiet = lambda name, docs: self.run_as(name, docs, lambda: set(recovery.maint_now({})))  # noqa: E731
+            self.assertEqual(quiet("birchbox", elm_roster), {"oakbox"})
+            self.assertIn("oakbox", self.maint("status", "", "oakbox", elm_roster)["marks"])
+            self.assertTrue(self.maint("off", "oakbox", "birchbox", elm_roster)["ok"])  # cleared on birchbox
+            birch_roster = {"birchbox": {"maintenance_for": self.others("birchbox")}}
+            self.assertEqual(quiet("birchbox", elm_roster), set())
+            self.assertEqual(quiet("elmbox", birch_roster), set())   # elmbox still holds its own, older record
+            self.assertFalse(self.maint("off", "oakbox", "birchbox", elm_roster)["ok"])  # nothing left to clear
 
 
 class DownAlertDelivery(unittest.TestCase):
@@ -617,11 +703,21 @@ class DownAlertDelivery(unittest.TestCase):
                 mock.patch.object(recovery, "me", lambda cfg: me), \
                 mock.patch.object(recovery, "main_machine", lambda cfg: main), \
                 mock.patch.object(recovery, "owner_pw", lambda cfg: type("P", (), {"pw_name": "alice"})()), \
-                mock.patch.object(recovery, "t3_alert", lambda pw: []), \
+                mock.patch.object(recovery, "t3_alert", lambda pw, background=False: []), \
                 mock.patch.object(recovery, "ask", lambda cfg, peer, op, args=None, timeout=20:
                                   got["ask"].append((peer, args.get("inbox_only"))) or {"ok": relay_ok}):
             recovery.deliver_once({}, {"level": "critical"}, "oakbox is down", "t", down)
         return got
+
+    def test_a_relayed_alert_answers_first_and_starts_t3_on_its_own(self):
+        started = []
+        pw = type("P", (), {"pw_uid": 1000, "pw_gid": 1000, "pw_dir": "/home/alice", "pw_name": "alice"})()
+        with mock.patch.object(recovery.os.path, "isdir", lambda p: True), \
+                mock.patch.object(recovery.subprocess, "Popen", lambda argv, **k: started.append(k)), \
+                mock.patch.object(recovery, "run", lambda *a, **k: self.fail("waited for T3")):
+            self.assertEqual(recovery.t3_alert(pw, background=True), ["t3 (starting)"])
+        self.assertTrue(started[0]["start_new_session"])
+        self.assertEqual(started[0]["stdout"], subprocess.DEVNULL)
 
     def test_where_the_one_alert_goes(self):
         self.assertEqual(self.deliver("oakbox", "birchbox", "elmbox"),

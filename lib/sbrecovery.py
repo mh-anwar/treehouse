@@ -558,29 +558,50 @@ SKEW_S = 300                  # clocks a little apart
 
 
 def clean_mark(d, now=None):
-    """A maintenance mark as a machine announces it about itself ({at, until, why, cleared, fixed}), checked: times
-    are numbers (a start in the future capped at now + SKEW_S), it lasts at most MAINT_MAX_H, the reason is short
-    plain text. fixed: its length was given (--hours): it ends only then, or when turned off. by: the machine that set
-    it (itself, or another one for a machine that can't announce it, e.g. one being reinstalled); who: the person.
-    None when there's nothing usable."""
+    """A maintenance mark as a machine announces it ({at, until, why, cleared, fixed, by, who}), checked: times are
+    whole numbers, a mark (or its end) set more than SKEW_S in the future is ignored (clamping it would move it along
+    with the clock and keep it on for good), it lasts at most MAINT_MAX_H, the reason is short plain text. fixed: its
+    length was given (--hours): it ends only then, or when turned off. by: the machine that set it (itself, or
+    another one for a machine that can't announce it, e.g. one being reinstalled); who: the person. None when there's
+    nothing usable."""
     if not isinstance(d, dict):
         return None
     now = time.time() if now is None else now
     try:
-        at = min(int(d.get("at") or 0), int(now + SKEW_S))
+        at = int(d.get("at") or 0)
         until = int(d.get("until") or 0)
-        cleared = min(int(d.get("cleared") or 0), int(now + SKEW_S))
-    except (TypeError, ValueError):
+        cleared = int(d.get("cleared") or 0)
+        if at <= 0 and cleared <= 0 or at > now + SKEW_S or cleared > now + 2 * SKEW_S:
+            return None
+        until = min(until, at + MAINT_MAX_H * 3600) if at > 0 else 0
+        why = re.sub(r"[\x00-\x1f\x7f]", " ", str(d.get("why") or ""))[:200]
+        by = str(d.get("by") or "")
+        who = re.sub(r"[^A-Za-z0-9_.-]", "", str(d.get("who") or ""))[:32]
+    except (TypeError, ValueError, OverflowError):
         return None
-    if at <= 0 and cleared <= 0:
-        return None
-    until = min(until, at + MAINT_MAX_H * 3600) if at > 0 else 0
-    why = re.sub(r"[\x00-\x1f\x7f]", " ", str(d.get("why") or ""))[:200]
-    by = str(d.get("by") or "")
-    who = re.sub(r"[^A-Za-z0-9_.-]", "", str(d.get("who") or ""))[:32]
     return {"at": at, "until": until, "why": why, **({"cleared": cleared} if cleared else {}),
             **({"fixed": True} if d.get("fixed") is True else {}),
             **({"by": by} if re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}", by) else {}), **({"who": who} if who else {})}
+
+
+def clearing(mark, now):
+    """The record that ends a mark everywhere, whichever machine set it: the newest event wins, so it is later than
+    the mark itself."""
+    return dict(mark, cleared=int(max(now, mark.get("at", 0), mark.get("cleared", 0)) + 1))
+
+
+def mark_expired(mark, now, keep_s=3600):
+    """Past its end time (and a margin so every copy of it has run out too): safe to forget."""
+    return bool(mark) and now > max(mark.get("until", 0), mark.get("cleared", 0)) + keep_s
+
+
+def outage_start(offline_since, mark, now):
+    """When an outage counts from: a machine still offline when its maintenance mark ended (it ran out, or was turned
+    off) gets the normal grace from that moment, not an alert at once."""
+    if not mark or mark_active(mark, now):
+        return offline_since
+    end = mark.get("cleared") or mark.get("until") or 0
+    return max(offline_since, end) if end <= now else offline_since
 
 
 def mark_active(mark, now=None):

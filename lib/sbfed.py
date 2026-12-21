@@ -185,6 +185,7 @@ def build_roster(box, box_role, users, serial, now, host_key="", packages=None, 
         import sbrecovery
         marks = {n: sbrecovery.clean_mark(m, now) for n, m in list(maintenance_for.items())[:32]
                  if NAME_RE.fullmatch(str(n)) and n != box}
+        marks = {n: m for n, m in marks.items() if m and not sbrecovery.mark_expired(m, now)}  # run out: dropped
         if any(marks.values()):
             doc["maintenance_for"] = {n: m for n, m in marks.items() if m}
     if public:  # the tunnel id it runs (True when it doesn't know it)

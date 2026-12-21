@@ -41,7 +41,11 @@ while) gets one from a machine that stays up: `box maintenance on --machine NAME
 in that machine's roster as `maintenance_for`; machines on older treehouse versions ignore it. It counts exactly like
 a mark the machine set itself, and ends the same way: with `off`, at its end time, or (without `--hours`) once NAME
 went offline after the mark and was back and stable for 20 minutes. With `--hours` a brief rejoin (a reinstalled
-machine coming up under the same name for a few minutes) doesn't end it.
+machine coming up under the same name for a few minutes) doesn't end it. `off` ends a mark from any machine,
+whichever one set it: it publishes a clearing record later than the mark, and the newest record wins everywhere. A
+mark (or its end) dated more than 5 minutes in the future is ignored. A machine still away when its mark ends gets
+the usual RECOVERY_ALERT_MIN from then. Machines are found by their Tailscale address in BOXES: when a reinstall
+gives one a new address, BOXES must be updated on every machine.
 
 Where it lives: `/var/lib/sharedbox/recovery/maintenance.json` on the machine (`{"at", "until", "why", "cleared"}`,
 epoch seconds; "cleared" when it was ended). It goes to the others twice: at once as a signed `maintenance` request

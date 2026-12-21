@@ -155,7 +155,11 @@ shallow 5 s / 18 MB.
   `box maintenance off` ends it now, `box maintenance` shows every mark (who set it, when, why, until when).
   A machine that can't say so itself (being reinstalled, or on an older treehouse): from a machine that stays up,
   `box maintenance on --machine NAME [--hours N]`, and `box maintenance off --machine NAME`. With `--hours` (up to
-  336) it lasts exactly that long, even if NAME rejoins briefly in between.
+  336) it lasts exactly that long, even if NAME rejoins briefly in between. `off` works from any machine, whichever
+  one set the mark. When the mark ends while the machine is still away, it gets the usual 40 minutes before an alert.
+- The machines know each other by their Tailscale address in the machine list. A reinstalled machine that signs in
+  to Tailscale anew usually gets a new one: update the list on every machine (`box friends boxes "NAME=IP ..."`), or
+  it looks offline for good.
 - Recovery SSH (RECOVERY_SSH=on): a second SSH server on its own port and config that only the other machines'
   root-held recovery keys can use, from their addresses, also when Tailscale is down (LAN, link-local IPv6).
 Commands (root, so `sudo` on the owner's account): `sharedbox-recovery status`, `check [--repair]`,

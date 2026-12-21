@@ -66,9 +66,10 @@ tailscale_ssh() {  # a Tailscale SSH session: tailscaled starts each one as a ch
     done
     return 1
 }
-user_session() {  # a logind session of a person (Class=user): every lingering account also has a "manager" one
+user_session() {  # a logind session of a person (Class user, user-early for root, user-light...): every lingering
+    # account also has a "manager" one, which is nobody
     for s in $(loginctl list-sessions --no-legend 2> /dev/null | while read -r id _; do echo "$id"; done); do
-        [ "$(loginctl show-session "$s" -p Class --value 2> /dev/null)" = user ] && return 0
+        case "$(loginctl show-session "$s" -p Class --value 2> /dev/null)" in user*) return 0 ;; esac
     done
     return 1
 }
