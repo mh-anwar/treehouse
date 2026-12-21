@@ -561,6 +561,9 @@ def next_boot(what):
         die("not prepared (no firmware entry); run treehouse-convert prepare")
     oneshot = {"loader": "previous-system.conf", "rescue": "nixos-zz-rescue.conf", "nixos": None}[what]
     # systemd-boot's one-time entry (an EFI variable it reads and clears), then the firmware's one-time boot
+    if what == "nixos" and os.path.isdir("/var/lib/tailscale") and os.path.isdir(f"{ROOT}/var/lib"):
+        # the newest copy of this machine's Tailscale identity (only one of the two systems ever runs)
+        run(["rsync", "-a", "--delete", "/var/lib/tailscale/", f"{ROOT}/var/lib/tailscale/"])
     set_oneshot(oneshot)
     run(["efibootmgr", "--bootnext", mine[0]], stdout=subprocess.DEVNULL)
     after = efi_entries()
