@@ -64,6 +64,11 @@ in
     services.smartd.enable = lib.mkDefault true;
     services.fstrim.enable = lib.mkDefault true;
     services.fwupd.enable = lib.mkDefault true;
+    # Intel's thermal daemon, as Ubuntu runs it (--adaptive): uses the firmware's thermal tables to cool through
+    # RAPL power limits and P-states before the CPU hits its trip points. Skipped (not failed) on other CPUs.
+    services.thermald.enable = lib.mkDefault pkgs.stdenv.hostPlatform.isx86;
+    systemd.services.thermald.serviceConfig.ExecCondition =
+      lib.mkIf config.services.thermald.enable "${pkgs.gnugrep}/bin/grep -q GenuineIntel /proc/cpuinfo";
     hardware.enableRedistributableFirmware = lib.mkDefault true;
     hardware.cpu.intel.updateMicrocode = lib.mkDefault (pkgs.stdenv.hostPlatform.isx86);
     hardware.cpu.amd.updateMicrocode = lib.mkDefault (pkgs.stdenv.hostPlatform.isx86);
