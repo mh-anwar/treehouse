@@ -37,6 +37,7 @@ from collections import deque
 sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", "/usr/lib/sharedbox"))
 import sbcommon as sb  # noqa: E402
 import sbshared  # noqa: E402  (read side only: the registry root writes, 0644)
+from sbwebassets import FAVICON  # noqa: E402
 
 CFG = sb.load_config()
 PUBLIC = sb.public_url(CFG)
@@ -102,14 +103,7 @@ def backend_host():
 
 
 def backend_for(user):
-    """(host, port) of `user`'s T3 Code.
-
-    Today every account lives on this box: T3 listens on the first port of the user's block.
-    Multi-box hook: a future BOXES= setting in sharedbox.conf (name=tailnet-ip pairs for the owner's other
-    machines) plus a "box" field in the user's registry record would pick the machine here, e.g.
-        host = boxes()[rec["box"]] if rec.get("box") else backend_host()
-    The other box's T3 already listens on its tailnet IP, so this gate stays the single public front door.
-    """
+    """(host, port) of `user`'s T3 on this machine: the first port of their block (the owner's: OWNER_T3_PORT)."""
     if user == OWNER:
         port = CFG.get("OWNER_T3_PORT", "").strip()
         return (backend_host(), int(port)) if port.isdigit() else (None, None)
@@ -536,7 +530,8 @@ REASONS = {200: "OK", 303: "See Other", 308: "Permanent Redirect", 400: "Bad Req
 
 def page(title, text):
     return (f"<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' "
-            f"content='width=device-width,initial-scale=1'><link rel='icon' href=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2316a34a'/%3E%3Cpath d='M16 5l8 11h-4l5 7H7l5-7H8z' fill='%23fff'/%3E%3Crect x='14.5' y='23' width='3' height='4' fill='%23fff'/%3E%3C/svg%3E\"><title>{title}</title><style>body{{margin:0;"
+            f"content='width=device-width,initial-scale=1'><link rel='icon' href=\"{FAVICON}\"><title>{title}</title>"
+            f"<style>body{{margin:0;"
             f"background:#0d0f12;color:#e6e9ef;font:15px/1.5 system-ui,sans-serif}}main{{max-width:560px;"
             f"margin:12vh auto;padding:0 20px}}a{{color:#5aa9ff}}</style></head><body><main><h2>{title}</h2>"
             f"<p>{text}</p></main></body></html>")
@@ -550,6 +545,17 @@ async def respond(writer, code, body, keep=False, headers=()):
     head += [f"{k}: {v}" for k, v in headers]
     writer.write(("\r\n".join(head) + "\r\n\r\n").encode("latin-1") + data)
     await writer.drain()
+
+
+async def refuse(writer, code, title, text):
+    """Answer with one of the gate's own pages. Returns False: the connection isn't reused."""
+    await respond(writer, code, page(title, text))
+    return False
+
+
+async def redirect(writer, where, code=303):
+    await respond(writer, code, "", headers=[("Location", where)])
+    return False
 
 
 # ---------- the proxy ----------
@@ -576,6 +582,17 @@ def host_ok(headers, from_loopback):
     return from_loopback and len(fwd) == 1 and fwd[0].strip().lower() in (PUBLIC_HOST, PUBLIC_HOST + ":443")
 
 
+def visitor_ip(headers, peer, from_loopback):
+    """The visitor's address. The proxy on loopback reports it; only trust that hop's value."""
+    if not from_loopback:
+        return peer[:64] or "?"
+    cf = values(headers, "cf-connecting-ip")  # cloudflared's report
+    if len(cf) == 1:
+        return cf[0].strip()[:64] or "?"
+    xff = values(headers, "x-forwarded-for")
+    return (xff[-1].split(",")[-1].strip() if xff else peer)[:64] or "?"
+
+
 async def handle_request(reader, writer, head, peer):
     """One request. Returns True if the client connection may be reused."""
     lines = head[:-4].split(b"\r\n")
@@ -594,102 +611,82 @@ async def handle_request(reader, writer, head, peer):
     from_loopback = peer in ("127.0.0.1", "::1")
     if not host_ok(headers, from_loopback):
         raise HTTPError(421, "unknown host")
-    xff = values(headers, "x-forwarded-for")
-    # The proxy on loopback reports the visitor; only trust that hop's value
-    client_ip = (xff[-1].split(",")[-1].strip() if xff else peer) if from_loopback else peer
-    if from_loopback and len(values(headers, "cf-connecting-ip")) == 1:
-        client_ip = values(headers, "cf-connecting-ip")[0].strip()  # cloudflared's report of the visitor
-    client_ip = client_ip[:64] or "?"
-    path = urllib.parse.unquote(target.split("?", 1)[0])
+    client_ip = visitor_ip(headers, peer, from_loopback)
+    raw_path = target.split("?", 1)[0]
+    path = urllib.parse.unquote(raw_path)
     if ".." in path.split("/") or "\\" in path:
         raise HTTPError(400, "bad path")
     upgrade = "upgrade" in conn and {"websocket"} == tokens(headers, "upgrade") and method == "GET"
     set_cookie = []
-    if has_cookie(headers, OPEN_COOKIE) and target.split("?", 1)[0] == "/":
+    if has_cookie(headers, OPEN_COOKIE) and raw_path == "/":
         set_cookie.append(f"{OPEN_COOKIE}=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax")
     hook = path == sb.HOOK_PATH
-    if hook and (method != "POST" or upgrade):
-        await respond(writer, 405, page("Not here", "This address only takes messages from GitHub."))
-        return False
-    if hook and (rate_limited("hook:" + client_ip, 60) or rate_limited("hook:*", 600)):
-        await respond(writer, 429, page("Slow down", "Too many messages. Try again in a few minutes."))
-        return False
-    if hook and (framing != "length" or length > HOOK_MAX_BODY):
-        await respond(writer, 413, page("Too large", "That message is too large."))
-        return False
+    if hook:
+        if method != "POST" or upgrade:
+            return await refuse(writer, 405, "Not here", "This address only takes messages from GitHub.")
+        if rate_limited("hook:" + client_ip, 60) or rate_limited("hook:*", 600):
+            return await refuse(writer, 429, "Slow down", "Too many messages. Try again in a few minutes.")
+        if framing != "length" or length > HOOK_MAX_BODY:
+            return await refuse(writer, 413, "Too large", "That message is too large.")
     cf_jwt = claims = None
-    import sbaccess
     if not hook:
+        import sbaccess
         cf_jwt = sbaccess.token_from_headers(headers)
         claims = await cf_claims(cf_jwt)
     if not claims and not hook:
-        await respond(writer, 403, page("Not allowed", "Open this machine's site through its sign-in page: "
-                                        f"<a href='{PUBLIC}/'>{PUBLIC}/</a>."))
-        return False
+        return await refuse(writer, 403, "Not allowed", "Open this machine's site through its sign-in page: "
+                            f"<a href='{PUBLIC}/'>{PUBLIC}/</a>.")
     user = cf_identity(claims["email"]) if claims else None
-    sess = ((user, None, None) if user else None)
     other_cookies = "; ".join(p.strip() for v in values(headers, "cookie") for p in v.split(";")
                               if p.strip() and p.strip().partition("=")[0] not in (COOKIE, "CF_Authorization"))
-    kind = reserved(target.split("?", 1)[0])
+    kind = reserved(raw_path)
     app = None if kind or hook else app_route(target)
     fwd_target, prefix, app_kind, want = target, None, None, None
 
     if kind == "token" and (rate_limited("tok:" + client_ip, 30) or rate_limited("tok:*", 600)):
-        await respond(writer, 429, page("Slow down", "Too many tries. Wait a few minutes and try again."))
-        return False
+        return await refuse(writer, 429, "Slow down", "Too many tries. Wait a few minutes and try again.")
     if kind or hook:
         dest = ("unix", WEB_SOCK)
     elif app:
         app_kind, key, prefix, rest = app
         if app_kind == "bad":
-            await respond(writer, 404, page("No such server", "That link doesn't point at a server. "
-                                            "See <a href='/_box/me'>your page</a> for your servers' links."))
-            return False
-        owner = (sess and sess[0] == OWNER) or bool(claims["email"] in sb.owner_emails(CFG))
-        user = sess[0] if sess else None
+            return await refuse(writer, 404, "No such server", "That link doesn't point at a server. "
+                                "See <a href='/_box/me'>your page</a> for your servers' links.")
+        owner = user == OWNER or claims["email"] in sb.owner_emails(CFG)
         port, err = app_port(app_kind, key, user, owner)
         if err:
-            await respond(writer, err[0], page(err[1], err[2]))
-            return False
+            return await refuse(writer, *err)
         want = app_owner_uid(app_kind, key, user, port)
         if want is None:
             await respond(writer, 502, not_this_server(port))
             return False
         if rest is None:  # /s/NAME -> /s/NAME/ so the app's relative links resolve under the prefix
             q = target.partition("?")
-            await respond(writer, 308, "", headers=[("Location", prefix + "/" + q[1] + q[2])])
-            return False
+            return await redirect(writer, prefix + "/" + q[1] + q[2], 308)
         host = backend_host()
         dest = ("tcp", host or "127.0.0.1", port)
         fwd_target = rest
-    elif sess and method == "GET" and not upgrade and target.split("?", 1)[0] == "/" and welcome_pending(sess[0]):
-        await respond(writer, 303, "", headers=[("Location", "/_box/me?welcome=1")])
-        return False
-    elif (sess and method == "GET" and not upgrade and target.split("?", 1)[0] == "/"
-          and not has_cookie(headers, OPEN_COOKIE) and not has_cookie(headers, DIRECT_COOKIE)
-          and opened_from_outside(headers)):
-        # treehouse is a dashboard first: a bookmark, typed URL or outside link lands there; "Open T3" on it
-        # (a same-site navigation) and everything inside T3 go to T3
-        await respond(writer, 303, "", headers=[("Location", "/_box/me")])
-        return False
-    elif (sess and method == "GET" and not upgrade
-          and target.split("?", 1)[0] == "/" and not has_t3_session(headers)):
-        # this browser isn't paired with their T3 yet: pair it for them (sharedbox-web /_box/open)
-        await respond(writer, 303, "", headers=[("Location", "/_box/open")])
-        return False
-    elif sess:
-        host, port = backend_for(sess[0])
+    elif user:
+        if method == "GET" and not upgrade and raw_path == "/":
+            if welcome_pending(user):
+                return await redirect(writer, "/_box/me?welcome=1")
+            if (not has_cookie(headers, OPEN_COOKIE) and not has_cookie(headers, DIRECT_COOKIE)
+                    and opened_from_outside(headers)):
+                # treehouse is a dashboard first: a bookmark, typed URL or outside link lands there; "Open T3" on it
+                # (a same-site navigation) and everything inside T3 go to T3
+                return await redirect(writer, "/_box/me")
+            if not has_t3_session(headers):
+                # this browser isn't paired with their T3 yet: pair it for them (sharedbox-web /_box/open)
+                return await redirect(writer, "/_box/open")
+        host, port = backend_for(user)
         if not host:
-            await respond(writer, 502, page("Not available", "This machine can't reach your T3 right now. "
-                                            "Try again in a minute; if it keeps happening, tell the owner."))
-            return False
+            return await refuse(writer, 502, "Not available", "This machine can't reach your T3 right now. "
+                                "Try again in a minute; if it keeps happening, tell the owner.")
         dest = ("tcp", host, port)
-
     elif method in ("GET", "HEAD") and not upgrade:
         dest = ("unix", WEB_SOCK)  # landing page
     else:
-        await respond(writer, 401, page("Signed out", "Open <a href='/'>the start page</a>."))
-        return False
+        return await refuse(writer, 401, "Signed out", "Open <a href='/'>the start page</a>.")
     to_web = dest[0] == "unix"
 
     out = [(n, v) for n, v in headers
@@ -749,12 +746,10 @@ async def handle_request(reader, writer, head, peer):
         else:
             if method == "GET" and not upgrade and opened_as_page(headers):
                 # T3 is stopped (idle, crashed, after a reboot): /_box/open starts it and pairs this browser again
-                await respond(writer, 303, "", headers=[("Location", "/_box/open")])
-                return False
+                return await redirect(writer, "/_box/open")
             msg = ("Your T3 isn't running right now. Open <a href='/_box/open'>this link</a> to start it, "
                    "or use <a href='/_box/me'>your page</a>.")
-        await respond(writer, 502, page("Not running", msg))
-        return False
+        return await refuse(writer, 502, "Not running", msg)
     if prefix:
         # only the friend's (or the group servers') own program is proxied: another account can listen on a port of
         # their range while their server is down, and its page would run on the same origin as their T3, with their
@@ -786,19 +781,16 @@ async def handle_request(reader, writer, head, peer):
                 rhead = await asyncio.wait_for(br.readuntil(b"\r\n\r\n"), RESPONSE_TIMEOUT)
             except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, ConnectionError):
                 if not to_web and not app_kind:  # a napping T3 that couldn't wake (its port answered, T3 didn't)
-                    await respond(writer, 502, page("Couldn't start T3", "Your T3 didn't start. Open "
-                                                    "<a href='/_box/open'>this link</a> to start it again, or "
-                                                    "use <a href='/_box/me'>your page</a>."))
-                    return False
-                await respond(writer, 502, page("Couldn't load this", "The app hung up before answering. Try reloading."))
-                return False
+                    return await refuse(writer, 502, "Couldn't start T3", "Your T3 didn't start. Open "
+                                        "<a href='/_box/open'>this link</a> to start it again, or "
+                                        "use <a href='/_box/me'>your page</a>.")
+                return await refuse(writer, 502, "Couldn't load this", "The app hung up before answering. Try reloading.")
             rlines = rhead[:-4].split(b"\r\n")
             sm = STATUS_LINE.fullmatch(rlines[0])
             if not sm:
-                await respond(writer, 502, page("Couldn't load this", "The app answered in a way this machine couldn't "
-                                                      "understand. Try reloading; "
-                                                      "if it keeps happening, tell the owner."))
-                return False
+                return await refuse(writer, 502, "Couldn't load this", "The app answered in a way this machine couldn't "
+                                    "understand. Try reloading; "
+                                    "if it keeps happening, tell the owner.")
             code = int(sm.group(1))
             if 100 <= code < 200 and code != 101:
                 continue  # informational: drop
@@ -809,9 +801,8 @@ async def handle_request(reader, writer, head, peer):
 
         if code == 101:
             if not (upgrade and not to_web):
-                await respond(writer, 502, page("Couldn't load this", "The app tried to open a live connection that isn't "
-                                                      "allowed here. Try reloading; if it keeps happening, tell the owner."))
-                return False
+                return await refuse(writer, 502, "Couldn't load this", "The app tried to open a live connection that isn't "
+                                    "allowed here. Try reloading; if it keeps happening, tell the owner.")
             resp = ["HTTP/1.1 101 Switching Protocols"]
             resp += [f"{n}: {v}" for n, v in rheaders
                      if n.lower() not in HOP and not n.lower().startswith("x-sharedbox-")
@@ -819,7 +810,7 @@ async def handle_request(reader, writer, head, peer):
             resp += ["Connection: Upgrade", "Upgrade: websocket"]
             writer.write(("\r\n".join(resp) + "\r\n\r\n").encode("latin-1"))
             await writer.drain()
-            exp, email, user = float(claims["exp"]), claims["email"], sess[0] if sess else None
+            exp, email = float(claims["exp"]), claims["email"]
 
             def still_ok():
                 return (time.time() < exp + 60 and cf_identity(email) == user
@@ -898,8 +889,7 @@ _conns = 0
 async def client(reader, writer):
     global _conns
     peer = (writer.get_extra_info("peername") or ("?",))[0]
-    if peer.startswith("::ffff:"):
-        peer = peer[7:]
+    peer = peer.removeprefix("::ffff:")
     _conns += 1
     try:
         if _conns > MAX_CONNS:
