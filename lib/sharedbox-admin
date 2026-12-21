@@ -2560,16 +2560,15 @@ def tune_service(op, unit, by):
 # ---------- `box request`: friends ask, root installs packages itself or asks the owner ----------
 # Friends drop REQUESTS/<id>.txt (free text) or <id>.json ({"install": [...], "why": ...}); the file's owner is
 # who asked. sharedbox-requests.service (its .path unit watches the drop) moves each into REQ_DB (root-only) and
-# deletes the file, then: a package request that passes every REQUEST_* check is installed right away (with
-# `sharedbox-tools add pkg`, so it survives reinstalls); anything else (every free-text request too) goes to the
-# request agent (lib/sbreqagent.py), which does it, closes it as already done, declines it, or leaves it for the
+# deletes the file, then: a package goes straight into the asker's own Nix profile (no root, nothing on anyone else's
+# PATH; docs/nixos.md section 4), unless REQUEST_NEVER names it; anything else goes to the request agent
+# (lib/sbreqagent.py), which does it, closes it as already done, declines it, or leaves it for the
 # owner, who gets one email per request and answers through their agent (`box friends requests ...`). Every
 # outcome goes into the friend's agent notices and their own status file (`box request status`); what the agent
 # did reaches the owner in the hourly FYI email.
 
 REQ_DB = os.path.join(sb.STATE_DIR, "requests-db.json")
 REQ_LOCK = os.path.join(sb.STATE_DIR, ".requests.lock")
-PKG_INSTALL_LOCK = os.path.join(sb.STATE_DIR, ".pkg-install.lock")  # request installs and fed-sync's take turns
 REQ_WORKER_LOCK = os.path.join(sb.STATE_DIR, ".requests-worker.lock")
 REQ_OPEN = ("new", "queued", "installing", "approved", "reviewing", "waiting")
 REQ_KEEP_DAYS = 30
@@ -2697,108 +2696,25 @@ def sbdistro():
     return d
 
 
-def deny_globs(cfg):
-    return [g for g in re.split(r"[\s,]+", cfg.get("REQUEST_DENY") or "") if g]
-
-
-def denied(cfg, names, key="REQUEST_DENY"):
+def never_installed(cfg, names):
+    """The names REQUEST_NEVER matches."""
     import fnmatch
-    globs = [g for g in re.split(r"[\s,]+", cfg.get(key) or "") if g]
+    globs = [g for g in re.split(r"[\s,]+", cfg.get("REQUEST_NEVER") or "") if g]
     return [n for n in names if any(fnmatch.fnmatchcase(n, g) for g in globs)]
 
 
-def auto_installed_today(db, user):
-    cut = time.time() - 86400
-    return sum(len(r.get("installed") or []) for r in db["requests"].values()
-               if r.get("user") == user and r.get("auto") and r.get("updated", 0) > cut)
-
-
-NO_SUCH_PKG_RE = re.compile(r"Unable to locate package|has no installation candidate|target not found", re.I)
-
-
-def open_for(cfg, user):
-    """REQUEST_OPEN_USERS (e.g. for a hackathon): these users' requests skip REQUEST_DENY, the dependency cap and
-    the daily limit, like the owner's approval, until REQUEST_OPEN_UNTIL ("YYYY-MM-DD HH:MM" local time; empty =
-    no end). REQUEST_NEVER still applies to them: it guards the machine itself, not the user."""
-    users = re.split(r"[\s,]+", cfg.get("REQUEST_OPEN_USERS") or "")
-    if not user or user not in users:
-        return False
-    until = (cfg.get("REQUEST_OPEN_UNTIL") or "").strip()
-    if not until:
-        return True
-    try:
-        return time.time() < time.mktime(time.strptime(until, "%Y-%m-%d %H:%M"))
-    except ValueError:
-        return False  # a typo closes it rather than opening it forever
-
-
-def req_check(cfg, rec, db, owner_ok=False, keep_never=False):
-    """Decide a package request: ("install", native names, "") / ("installed", [], why) / ("waiting", [], why) /
-    ("unknown", [], why) when a named package doesn't exist (closed without bothering the owner).
-    The owner's approval (owner_ok) skips REQUEST_DENY, the dependency cap and the daily limit, nothing else;
-    keep_never (the request agent's yes) still checks REQUEST_NEVER, which only the owner may override."""
-    d = sbdistro()
-    if getattr(d, "current", lambda: "")() == "nixos":
-        return req_check_nixos(cfg, rec)
-    opened = not owner_ok and sb.cfg_bool(cfg, "REQUEST_AUTO_INSTALL") and open_for(cfg, rec.get("user"))
-    if opened:
-        owner_ok = True  # the checks below that the owner's OK skips; REQUEST_NEVER is checked after simulating
-    try:
-        pkgs = d.native_names(rec.get("packages") or [])
-        if not pkgs:
-            return "waiting", [], "no packages named"
-        missing = [p for p in pkgs if not d.installed(p)]
-        if not missing:
-            return "installed", [], "already installed"
-        if not owner_ok:
-            if not sb.cfg_bool(cfg, "REQUEST_AUTO_INSTALL"):
-                return "waiting", [], "automatic installs are off (REQUEST_AUTO_INSTALL)"
-            limit = sb.cfg_int(cfg, "REQUEST_DAILY_LIMIT")
-            if limit and auto_installed_today(db, rec["user"]) + len(missing) > limit:
-                return "waiting", [], f"over {limit} automatic installs today for {rec['user']}"
-        for p in missing:  # a vetted third-party package (e.g. Google Chrome): set up its vendor repo first
-            if p in getattr(d, "VETTED", {}) and (owner_ok or sb.cfg_bool(cfg, "REQUEST_VETTED_SOURCES")):
-                try:
-                    d.ensure_vetted_source(p)
-                except (OSError, RuntimeError, subprocess.SubprocessError) as ex:
-                    return "waiting", [], f"couldn't add the official source for {p}: {str(ex)[:150]}"
-        ok, new, err = d.simulate_install(missing)
-        if not ok:
-            if NO_SUCH_PKG_RE.search(err or ""):  # a wrong name: the owner's OK can't fix it, so don't ask them
-                return "unknown", [], (f"no such package in the distro's repos ({err}); check the exact name "
-                                       "(apt-cache search / pacman -Ss) and request that instead")
-            return "waiting", [], f"not installable from the distro's repos: {err}"
-        if not owner_ok or opened or keep_never:
-            # the box's own security: closed right away (the owner can still approve one by hand)
-            never = denied(cfg, list(dict.fromkeys(missing + list(new))), "REQUEST_NEVER")
-            if never:
-                return "unknown", [], f"{' '.join(never[:5])} is never installed on request (REQUEST_NEVER)"
-        if not owner_ok:
-            bad = denied(cfg, missing)
-            if bad:
-                return "waiting", [], f"{' '.join(bad)} needs the owner's OK (REQUEST_DENY)"
-            cap = sb.cfg_int(cfg, "REQUEST_MAX_DEPS")
-            if cap and len(new) > cap:
-                return "waiting", [], f"it would pull in {len(new)} packages (limit {cap})"
-            bad = denied(cfg, [n for n in new if n not in missing])
-            if bad:
-                return "waiting", [], f"it would pull in {' '.join(bad[:5])}, which needs the owner's OK"
-        return "install", missing, ""
-    except d.Unsupported as e:
-        return "waiting", [], str(e)[:200]
-
-
-def req_check_nixos(cfg, rec):
-    """NixOS: a requested package goes into the requester's own Nix profile (no root, no system change, nothing
-    on anyone else's PATH), so the owner's OK, the deny list and the dependency cap don't apply; REQUEST_NEVER
-    still does, and the name must exist in nixpkgs. docs/nixos.md section 4."""
+def req_check(cfg, rec):
+    """Decide a package request: ("install", names, "") / ("waiting", [], why) / ("unknown", [], why), which closes it
+    without bothering the owner. A requested package goes into the requester's own Nix profile (no root, no system change, nothing
+    on anyone else's PATH), so it needs no owner's OK; REQUEST_NEVER still holds, and the name must exist in nixpkgs.
+    docs/nixos.md section 4."""
     pkgs = [p for p in (rec.get("packages") or []) if p]
     if not pkgs:
         return "waiting", [], "no packages named"
     odd = [p for p in pkgs if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.+-]*", p)]
     if odd:
         return "unknown", [], f"{' '.join(odd)} isn't a package name"
-    never = denied(cfg, pkgs, "REQUEST_NEVER")
+    never = never_installed(cfg, pkgs)
     if never:
         return "unknown", [], f"{' '.join(never[:5])} is never installed on request (REQUEST_NEVER)"
     missing = [p for p in pkgs if run(["nix", "--extra-experimental-features", "nix-command flakes", "eval", "--raw",
@@ -2810,7 +2726,8 @@ def req_check_nixos(cfg, rec):
     return "install", pkgs, ""
 
 
-def req_install_nixos(names, user):
+def req_install(names, user):
+    """Into the user's own Nix profile, as that user. (ok, error or note)."""
     if not user or user == "root":
         return False, ("system-wide packages come from this machine's NixOS configuration: add them to "
                        "/etc/nixos/treehouse-packages.json and run treehouse-switch")
@@ -2823,69 +2740,6 @@ def req_install_nixos(names, user):
     if r.returncode != 0:
         return False, ((r.stderr or r.stdout or "").strip().splitlines() or [""])[-1][:200]
     return True, "installed into your own Nix profile (~/.nix-profile/bin, on your PATH)"
-
-
-POLICY_RC_D = sb.POLICY_RC_D
-POLICY_RC_D_BODY = sb.POLICY_RC_D_BODY
-
-
-def req_install(names, user=None):
-    """Install with sharedbox-tools (records them in tools.local, refreshes tools.json). (ok, error or note).
-    A requested package never starts or enables a system service: friends can't manage system services, and a
-    root daemon on a shared box (a database, a web server) is everyone's problem. On Debian/Ubuntu policy-rc.d
-    stops maintainer scripts from starting them; afterwards every unit the newly installed packages ship is
-    disabled and stopped (Arch never enables any). The note tells the agent to run it as itself.
-    One install at a time (the request worker and fed-sync both call this; policy-rc.d is shared)."""
-    if getattr(sbdistro(), "current", lambda: "")() == "nixos":
-        return req_install_nixos(names, user)
-    with _Locked(PKG_INSTALL_LOCK):
-        return _req_install(names)
-
-
-def _req_install(names):
-    d = sbdistro()
-    before = d.installed_set()
-    ours = False
-    sb.remove_stale_policy_rc_d()  # requests run one at a time: one left now is from a run that was cut off
-    if d.current() == "debian" and not os.path.lexists(POLICY_RC_D):
-        try:
-            _write_exec(POLICY_RC_D, POLICY_RC_D_BODY)
-            ours = True
-        except OSError as e:
-            print(f"policy-rc.d: {e!r}", file=sys.stderr)
-    try:
-        r = run([os.path.join(sb.LIB_DIR, "sharedbox-tools"), "add", "pkg", *names], check=False,
-                capture_output=True, text=True, timeout=REQ_INSTALL_TIMEOUT)
-        tail = (r.stderr or r.stdout or "").strip().splitlines()[-1:] or [""]
-    except subprocess.TimeoutExpired:
-        return False, f"the install took over {REQ_INSTALL_TIMEOUT // 60} minutes and was stopped"
-    finally:
-        if ours:
-            try:
-                with open(POLICY_RC_D) as f:
-                    if f.read() == POLICY_RC_D_BODY:
-                        os.unlink(POLICY_RC_D)
-            except OSError:
-                pass
-    new = sorted((d.installed_set() - before) if before else set(names))
-    units = d.system_units(new) if new else []
-    if units:
-        run(["systemctl", "disable", "--now", *units], check=False,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        sb.log_event("request_units_off", None, packages=" ".join(new)[:300], units=" ".join(units)[:300])
-    left = [n for n in names if not d.installed(n)]
-    if left:
-        return False, f"{' '.join(left)} didn't install: {tail[0][:200]}"
-    if units:
-        return True, (f"its system service ({' '.join(units[:4])}) is turned off on this shared box: run it as "
-                      "yourself instead (from your home, on a port of yours; `box serve add` keeps it running)")
-    return True, ""
-
-
-def _write_exec(path, body):
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o755)
-    with os.fdopen(fd, "w") as f:
-        f.write(body)
 
 
 def req_finish(cfg, rid, state, reason="", by=None, installed=None, auto=None):
@@ -3009,7 +2863,7 @@ def req_mail_owner(cfg):
                 return   # NOTIFY=quiet: in the daily digest
             sbmail.send(cfg, f"FYI: {subj}",
                         "Handled automatically for `box request` (the rules and the request agent):\n"
-                        + "\n".join(lines) + "\n\nNothing to do. Undo an install: sudo sharedbox-tools remove pkg NAME\n"
+                        + "\n".join(lines) + "\n\nNothing to do. Installed packages are only in that person's own Nix profile.\n"
                         "Want one that was declined? Ask your agent to approve it: box friends requests --all\n")
         except Exception as e:  # noqa: BLE001
             print(f"request FYI mail failed: {e!r}", file=sys.stderr)
@@ -3047,10 +2901,8 @@ def process_requests(cfg):
                     req_agent(cfg, r)
                     write_request_views(cfg)
                     continue
-                verdict, names, why = req_check(cfg, r, req_db(), owner_ok)
-                if verdict == "installed":
-                    req_finish(cfg, r["id"], "installed", why, by=r.get("by"), installed=[], auto=not owner_ok)
-                elif verdict == "unknown":
+                verdict, names, why = req_check(cfg, r)
+                if verdict == "unknown":
                     req_finish(cfg, r["id"], "declined", why, by="auto")
                     if owner_ok:
                         req_mail_failed(cfg, r, why)
@@ -3117,17 +2969,15 @@ def req_agent(cfg, r):
         return req_fyi_agent(r, ans, "already done" if dec == "already_done" else "declined")
     installed = []
     if ans["packages"]:
-        verdict, names, why = req_check(cfg, dict(r, packages=ans["packages"]), req_db(), owner_ok=True,
-                                        keep_never=True)
-        if verdict in ("waiting", "unknown"):
+        verdict, names, why = req_check(cfg, dict(r, packages=ans["packages"]))
+        if verdict != "install":
             return wait(f"the request agent wanted to install {' '.join(ans['packages'])}, but {why}")
-        if verdict == "install":
-            req_update(lambda db: db["requests"][rid].update(state="installing"))
-            write_request_views(cfg)
-            ok, note = req_install(names, user=r.get("user"))
-            if not ok:
-                return wait(f"the request agent's install failed: {note}")
-            installed = names
+        req_update(lambda db: db["requests"][rid].update(state="installing"))
+        write_request_views(cfg)
+        ok, note = req_install(names, user=r.get("user"))
+        if not ok:
+            return wait(f"the request agent's install failed: {note}")
+        installed = names
     if ans["commands"]:
         ok, ran, why = sbreqagent.run_commands(r.get("user"), ans["commands"], lock=account_lock)
         req_update(lambda db: db["requests"][rid].update(ran=ran))
@@ -3150,7 +3000,7 @@ def req_fyi_agent(r, ans, outcome):
 
 
 def request_act(cfg, rid, op, by="root", reason=""):
-    """The owner's answer to a request: approve (install it, REQUEST_DENY aside) / done / decline."""
+    """The owner's answer to a request: approve (install it) / done / decline."""
     rid = os.path.basename(str(rid or "").strip())
     rid = rid[:-4] if rid.endswith(".txt") else rid
     if op not in ("approve", "done", "decline"):
@@ -3788,7 +3638,7 @@ def fed_sync(cfg, a=None):
     my_record = record_self(cfg, me, my_role)
     # rosters are readable by every account here and on the other machines: only the friend-level copy goes in,
     # with the full record's digest; root on the others fetches the full one with a signed request (record_full)
-    doc = sbfed.build_roster(me, my_role, users, time.time_ns() // 1_000_000, now, host_key, fed_local_packages(),
+    doc = sbfed.build_roster(me, my_role, users, time.time_ns() // 1_000_000, now, host_key, None,
                              power, my_holds, roster_handover(hs), public=public_tunnel(cfg),
                              record=sbrecord.public_copy(my_record),
                              record_sha=sbrecord.digest(my_record) if my_record else "",
@@ -3874,11 +3724,6 @@ def fed_sync(cfg, a=None):
             if r.get("notes"):
                 fed_log(st, f"{name}: " + "; ".join(r["notes"])[:300])
     sb.write_json(FED_STATE, st, mode=0o600)
-    # 5. the system packages the other machines installed on request, so every machine has the same tools.
-    #    Last, because it can take minutes; state is saved again afterwards.
-    if sb.cfg_bool(cfg, "FED_PACKAGES"):
-        fed_packages(cfg, st, docs, now)
-        sb.write_json(FED_STATE, st, mode=0o600)
 
 
 def fed_follow(cfg, st, my_role, peers, now):
@@ -3919,54 +3764,6 @@ def fed_power(boxes, me, my_role, now, st, power, my_holds):
             sbfed.write_private(FED_SIGNERS, up, mode=0o600)
     except OSError:
         pass
-
-
-def fed_local_packages():
-    """This machine's requested system packages (tools.local), native names, for the roster."""
-    d = sbdistro()
-    fam = d.current()
-    if fam not in sbfed.PKG_FAMILIES:
-        return None
-    try:
-        with open(sb.TOOLS_LOCAL) as f:
-            names = [ln.split()[1] for ln in f if len(ln.split()) == 2 and ln.split()[0] in ("apt", "pkg")]
-    except OSError:
-        names = []
-    return {"family": fam, "names": d.native_names(names)}
-
-
-def fed_packages(cfg, st, docs, now):
-    d = sbdistro()
-    fam = d.current()
-    if fam not in sbfed.PKG_FAMILIES:
-        return
-    have = d.installed_set()
-    if not have:
-        return
-    failed = st.setdefault("pkg_failed", {})
-    never = [g for g in re.split(r"[\s,]+", cfg.get("REQUEST_NEVER") or "") if g]
-    todo, blocked = sbfed.plan_packages(docs, fam, have, failed, now, never)
-    if fam == "arch":  # groups aren't in `pacman -Qq`
-        todo = [p for p in todo if not d.installed(p)]
-    for p in blocked:
-        if not failed.get(p):
-            fed_log(st, f"not copying {p} from the other machines: REQUEST_NEVER")
-        failed[p] = now
-    if not todo:
-        return
-    ok, note = req_install(todo)
-    left = [p for p in todo if not d.installed(p)]
-    for p in left:
-        failed[p] = now
-    for p in todo:
-        if p not in left:
-            failed.pop(p, None)
-    done = [p for p in todo if p not in left]
-    if done:
-        fed_log(st, f"installed what the other machines have: {' '.join(done)[:300]}")
-        sb.log_event("fed_packages", None, packages=" ".join(done)[:300])
-    if left:
-        fed_log(st, f"couldn't install {' '.join(left)[:200]} (tried again tomorrow): {note[:200]}")
 
 
 def fed_status(cfg, a):

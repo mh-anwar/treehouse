@@ -495,8 +495,6 @@ class TwoMachines(unittest.TestCase):
                   mock.patch.object(adm, "user_json", lambda pw, args, payload=None, timeout=120: {"ok": True}),
                   mock.patch.object(adm, "fed_autotrust", lambda *a: None),
                   mock.patch.object(adm, "fed_power", lambda *a: None),
-                  mock.patch.object(adm, "fed_local_packages", lambda: None),
-                  mock.patch.object(adm, "fed_packages", lambda *a: None),
                   mock.patch.object(sbpower, "self_report", lambda: None),
                   mock.patch.object(sb, "log_event", lambda kind, user=None, **kw: self.here()["events"].append(kind))):
             p.start()

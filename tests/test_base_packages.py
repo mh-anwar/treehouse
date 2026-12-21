@@ -1,6 +1,7 @@
-"""The shared base package list (sbdistro.BASE_PACKAGES), its nightly top-up in sharedbox-tools, apt's one-by-one
+"""The shared base package list (sbdistro.BASE_PACKAGES), the modern tools sharedbox-tools installs, apt's one-by-one
 retry, and copying requested packages between machines (sbfed.build_roster / plan_packages). No root, no network:
 the package manager and subprocess are patched."""
+import argparse
 import importlib.machinery
 import importlib.util
 import os
@@ -42,35 +43,25 @@ class BaseList(unittest.TestCase):
                   "fonts-noto-color-emoji", "ffmpeg", "pandoc", "texlive-latex-extra"):
             self.assertIn(n, names)
 
-    def test_system_packages_includes_base_unless_off(self):
-        with patch.object(tools.distro, "current", return_value="debian"), \
-                patch.object(tools, "pkg_extras", return_value=["restic"]):
-            on = tools.system_packages({"TOOLS_APT": "git mine", "TOOLS_BROWSER_DEPS": "0"})
-            off = tools.system_packages({"TOOLS_APT": "git mine", "TOOLS_BROWSER_DEPS": "0", "TOOLS_PROFILE": "off"})
-        self.assertIn("libgtk-3-dev", on)
-        self.assertIn("mine", on)
-        self.assertIn("restic", on)
-        self.assertEqual(on.count("git"), 1)
-        self.assertEqual(off, ["git", "mine", "restic"])
-
     def test_profiles(self):
         full, minimal = sbdistro.base_packages("full"), sbdistro.base_packages("minimal")
         self.assertTrue(set(minimal) < set(full))
         self.assertIn("git", minimal)
         self.assertNotIn("libgtk-3-dev", minimal)
         self.assertEqual(sbdistro.base_packages("off"), [])
-        self.assertEqual(tools.profile({}), "full")
-        self.assertEqual(tools.profile({"TOOLS_PROFILE": "Minimal"}), "minimal")
-        self.assertEqual(tools.profile({"TOOLS_PROFILE": "typo"}), "full")
-        with patch.object(tools.distro, "current", return_value="debian"), \
-                patch.object(tools, "pkg_extras", return_value=[]):
-            m = tools.system_packages({"TOOLS_PROFILE": "minimal", "TOOLS_BROWSER_DEPS": "0"})
-        self.assertEqual(m, minimal)
+        self.assertEqual(tools.sb.tools_profile({}), "full")
+        self.assertEqual(tools.sb.tools_profile({"TOOLS_PROFILE": "Minimal"}), "minimal")
+        self.assertEqual(tools.sb.tools_profile({"TOOLS_PROFILE": "typo"}), "full")
+
+    def test_system_packages_are_refused_with_where_they_come_from(self):
+        for fn in (tools.cmd_add, tools.cmd_remove):
+            with self.assertRaisesRegex(SystemExit, "treehouse-packages.json"):
+                fn({}, argparse.Namespace(kind="pkg", names=["jq"]))
 
     def test_modern_tools_only_in_full(self):
-        self.assertTrue(tools.modern_on({}))
-        self.assertFalse(tools.modern_on({"TOOLS_PROFILE": "minimal"}))
-        self.assertFalse(tools.modern_on({"TOOLS_MODERN": "0"}))
+        self.assertTrue(tools.sb.modern_tools_on({}))
+        self.assertFalse(tools.sb.modern_tools_on({"TOOLS_PROFILE": "minimal"}))
+        self.assertFalse(tools.sb.modern_tools_on({"TOOLS_MODERN": "0"}))
 
     def test_modern_install_commands(self):
         ran = []
@@ -166,46 +157,6 @@ class BaseList(unittest.TestCase):
             tools.node_npmrc(d)
             self.assertIn("prefix=${HOME}/.local", Path(d, "etc", "npmrc").read_text())
             tools.node_npmrc(d)  # already right: untouched
-    def test_debian_name_links(self):
-        import tempfile
-        with tempfile.TemporaryDirectory() as d:
-            usr, local, other = (os.path.join(d, x) for x in ("usr", "local", "sbin"))
-            for x in (usr, local, other):
-                os.makedirs(x)
-            Path(usr, "fdfind").write_text("")
-            Path(usr, "batcat").write_text("")
-            Path(other, "bat").write_text("")  # something else already answers to `bat`: leave it alone
-            real_join = os.path.join
-            with patch.object(tools, "SHIM_DIR", local), patch.object(tools, "SYSTEM_BIN_DIRS", (other,)), \
-                    patch.object(tools.os.path, "join",
-                                 side_effect=lambda a, *b: real_join(usr if a == "/usr/bin" else a, *b)):
-                self.assertEqual(tools.debian_name_links(dry=False), ["fd -> fdfind"])
-                self.assertEqual(tools.debian_name_links(dry=False), [])  # already there
-            self.assertEqual(os.readlink(real_join(local, "fd")), real_join(usr, "fdfind"))
-            self.assertFalse(os.path.lexists(real_join(local, "bat")))
-
-    def test_top_up_installs_only_missing(self):
-        calls = []
-        with patch.object(tools.distro, "current", return_value="debian"), \
-                patch.object(tools, "pkg_extras", return_value=[]), \
-                patch.object(tools.distro, "installed_set", return_value={"git", "curl"}), \
-                patch.object(tools.distro, "install", side_effect=lambda p, dry: calls.append(p)):
-            msg = tools.pkg_top_up({"TOOLS_APT": "git curl", "TOOLS_BROWSER_DEPS": "0", "TOOLS_PROFILE": "off"})
-            self.assertEqual(msg, "all installed")
-            self.assertEqual(calls, [])
-            tools.pkg_top_up({"TOOLS_APT": "git curl jq", "TOOLS_BROWSER_DEPS": "0", "TOOLS_PROFILE": "off"})
-        self.assertEqual(calls, [["jq"]])
-
-    def test_top_up_reports_failure(self):
-        def boom(p, dry):
-            raise subprocess.CalledProcessError(100, ["apt-get", "install", "jq"])
-        with patch.object(tools.distro, "current", return_value="debian"), \
-                patch.object(tools, "pkg_extras", return_value=[]), \
-                patch.object(tools.distro, "installed_set", return_value={"git"}), \
-                patch.object(tools.distro, "install", side_effect=boom):
-            with self.assertRaises(RuntimeError):
-                tools.pkg_top_up({"TOOLS_APT": "git jq", "TOOLS_BROWSER_DEPS": "0", "TOOLS_PROFILE": "off"})
-
 
 class AptRetry(unittest.TestCase):
     def test_one_bad_package_does_not_block_the_rest(self):

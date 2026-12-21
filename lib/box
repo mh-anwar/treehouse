@@ -1424,7 +1424,7 @@ def render_rules(notices=()):
     with open(os.path.join(sb.SHARE_DIR, "AGENTS.md")) as f:
         tpl = f.read()
     tv = tools()
-    order = ["node", "python3", "uv", "go", "rustup", "java", "gcc", "git", "gh", "rg", "fdfind", "jq", "sqlite3",
+    order = ["node", "python3", "uv", "go", "rustup", "java", "gcc", "git", "gh", "rg", "fd", "jq", "sqlite3",
              "tmux", "xvfb-run"]
     tl = ", ".join(f"{tv[k]['label']} {tv[k]['version']}".strip() for k in order if k in tv) \
         or "run `box agents` to see what's installed"
