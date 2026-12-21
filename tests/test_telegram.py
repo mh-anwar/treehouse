@@ -194,10 +194,6 @@ class BotTest(unittest.TestCase):
         self.assertIsNone(tg.read_token(p))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class _Stop(BaseException):
     pass
 
@@ -237,3 +233,7 @@ class BootNetwork(unittest.TestCase):
         import urllib.error
         with self.assertRaises(urllib.error.URLError):
             self.run_boot(fails=1000)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -412,13 +412,15 @@ def run(bot, api, info_path, poll=10, log=print, sleep=time.sleep, clock=time.mo
     offset = None
     # Right after a reboot, name lookups can fail for well over 10 s even though network-online.target is
     # reached. A network error (OSError: DNS, refused, unreachable) is retried with backoff for BOOT_NET_WAIT;
-    # anything else (a bad token: RuntimeError) and a timeout (already waited) fail at once.
+    # anything else (a bad token: RuntimeError) and a read timeout (already waited) fail at once. A connect
+    # timeout comes back as URLError (an OSError) and is retried, and each try can itself take up to the
+    # request timeout, so the worst case is BOOT_NET_WAIT plus one request timeout (~3 min with the default 60 s).
+    # Only api calls sit in the retried block: a local error (disk full writing info.json) is not the network.
     me = None
     start, wait = clock(), 2
     while True:
         try:
             me = api("getMe", {})
-            _save(info_path, {"username": me.get("username"), "ok": True, "checked": int(time.time())}, 0o644)
             api("setMyCommands", {"commands": [
                 {"command": "inbox", "description": "Your open messages"},
                 {"command": "where", "description": "Where someone is"},
@@ -435,6 +437,7 @@ def run(bot, api, info_path, poll=10, log=print, sleep=time.sleep, clock=time.mo
                 continue
             _save(info_path, {"ok": False, "error": str(e)[:200], "checked": int(time.time())}, 0o644)
             raise
+    _save(info_path, {"username": me.get("username"), "ok": True, "checked": int(time.time())}, 0o644)
     log(f"telegram: running as @{me.get('username')}")
     while True:
         try:
