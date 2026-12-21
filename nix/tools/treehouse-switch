@@ -107,14 +107,13 @@ def ssh_ok():
 
 def firewall_ok():
     """sshd listening proves nothing if the new firewall drops port 22 from outside (a connection to this machine's
-    own addresses goes over loopback). With nftables on: the input chain must still accept Tailscale's interface
-    or port 22. A peer reconnecting (--confirm) is the stronger proof."""
-    r = run(["nft", "list", "ruleset"], capture_output=True, text=True)
-    if r.returncode != 0 or "chain input" not in r.stdout:
-        return True   # no nftables firewall to check
-    rules = r.stdout
-    return '"tailscale0"' in rules or "dport 22 " in rules or "dport { 22" in rules \
-        or "policy accept" in rules.split("chain input", 1)[1].split("}", 1)[0]
+    own addresses goes over loopback): treehouse-firewall-check follows its rules. A peer reconnecting (--confirm)
+    is the stronger proof."""
+    r = run([os.path.join(os.path.dirname(os.path.realpath(__file__)), "treehouse-firewall-check")],
+            capture_output=True, text=True)
+    if r.returncode == 3:
+        log(r.stdout.strip())
+    return r.returncode != 3   # any other exit: it couldn't judge
 
 
 def treehouse_ok():

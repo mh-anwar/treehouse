@@ -1,6 +1,6 @@
 { lib, stdenvNoCC, python3, makeWrapper, nix, nixos-install-tools, efibootmgr, util-linux, coreutils, openssh, grub2,
   gnutar, gzip, rsync, iproute2, iputils, tailscale, systemd, self }:
-# treehouse-setup, treehouse-convert and treehouse-switch (nix/tools/*; docs/nixos.md sections 2, 6 and 7)
+# treehouse-setup, treehouse-convert, treehouse-switch and the checks they use (nix/tools/*; docs/nixos.md sections 2, 6 and 7)
 stdenvNoCC.mkDerivation {
   pname = "treehouse-tools";
   version = self.shortRev or self.dirtyShortRev or "dev";
@@ -10,7 +10,7 @@ stdenvNoCC.mkDerivation {
   dontBuild = true;
   installPhase = ''
     install -d $out/bin
-    for f in treehouse-setup treehouse-convert treehouse-switch treehouse-grub-entries; do
+    for f in treehouse-setup treehouse-convert treehouse-switch treehouse-grub-entries treehouse-firewall-check; do
       install -m 755 $f $out/bin/$f
     done
     patchShebangs $out/bin
