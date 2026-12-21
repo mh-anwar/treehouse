@@ -106,12 +106,15 @@ pkgs.testers.runNixOSTest {
         oakbox.succeed(f"umask 077; cat > /tmp/k <<'K'\n{key}K")
         oakbox.fail("ssh -i /tmp/k -o BatchMode=yes -o StrictHostKeyChecking=no treehouse-nix@100.64.0.2 true </dev/null")
 
-    with subtest("a machine that dies during a build: the build says so, and the next try builds here"):
-        birchbox.succeed("su - bob -c \"nix-build --no-out-link ${expr} --argstr tag long --argstr run 'sleep 40; echo built > \\$out'\" > /tmp/long 2>&1 & echo started")
+    with subtest("a machine that dies during a build: the build says so, and agents' nix builds it here by itself"):
+        birchbox.succeed("su - bob -c \"PATH=/usr/lib/sharedbox/route-bin:\\$PATH nix --extra-experimental-features 'nix-command flakes' "
+            "build -L --no-link -f ${expr} --argstr tag long --argstr run 'sleep 40; echo built > \\$out'; echo ended with \\$?\" > /tmp/long 2>&1 & echo started")
         birchbox.wait_until_succeeds("grep -q treehouse-nix@ /tmp/long", timeout=60)
         oakbox.crash()
         birchbox.wait_until_succeeds("grep -q 'run the command again' /tmp/long", timeout=120)
+        birchbox.wait_until_succeeds("grep -q 'ended with' /tmp/long", timeout=120)
         print(birchbox.succeed("cat /tmp/long"))
+        birchbox.succeed("grep -q 'building it here' /tmp/long && grep -q 'ended with 0' /tmp/long")
         rc, out = build("after")
         assert rc == 0 and "treehouse-nix@" not in out, out
   '';
