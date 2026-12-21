@@ -87,6 +87,14 @@ class FakeTree(unittest.TestCase):
 class SataPorts(FakeTree):
     """Which SATA ports may save link power: only ports with nothing in use behind them."""
 
+    def setUp(self):
+        super().setUp()
+        self.rule("max_performance")
+
+    def rule(self, policy):
+        """The udev rule that sets every port when it appears."""
+        self.put("udev/65-sharedbox-sata-lpm.rules", f"{tune.MANAGED}\n{policy}\n")
+
     def host(self, n, disk=None, parts=(), majmin=8, policy="max_performance", optical=False):
         h = f"sys/class/scsi_host/host{n}"
         self.put(f"{h}/link_power_management_policy", policy + "\n")
@@ -127,22 +135,10 @@ class SataPorts(FakeTree):
         self.assertEqual(set(plan), {"host0", "host1"})
         self.assertEqual(plan["host0"][0], "med_power_with_dipm")
         self.assertEqual(plan["host1"][0], "med_power_with_dipm")
-        self.assertIn("2 idle", tune.apply_sata_lpm())
+        self.assertEqual(tune.sata_lpm_sync(), 2)
         self.assertEqual((self.policy(0), self.policy(1)), ("med_power_with_dipm", "med_power_with_dipm"))
         self.assertEqual(self.policy(2), "max_performance")
-        self.assertTrue(tune.read(tune.SATA_LPM_RULE).startswith(tune.MANAGED))
-        self.assertIn(["systemctl", "enable", "--now", tune.SATA_WATCH_UNIT], self.cmds)
         self.assertTrue(tune.check_sata_lpm()[0]["ok"])
-
-    def test_on_nixos_the_watcher_is_enabled_by_a_file(self):
-        attached = sbtestenv.on_nixos(self)
-        self.nvme_root()
-        self.host(0, "sda", parts=(1,), policy="max_performance")
-        self.assertIn("1 idle", tune.apply_sata_lpm())
-        self.assertTrue(os.path.exists(os.path.join(attached, "multi-user.target.d",
-                                                    f"50-sharedbox-enable-{tune.SATA_WATCH_UNIT}.conf")))
-        self.assertIn(["systemctl", "start", tune.SATA_WATCH_UNIT], self.cmds)
-        self.assertFalse([c for c in self.cmds if c[:2] == ["systemctl", "enable"]])
 
     def test_a_port_that_refuses_link_power_management_is_not_reported_as_treehouses_failure(self):
         """A VM's emulated AHCI (an empty CD drive) answers "not supported": noted for this boot, left as it is, and
@@ -159,7 +155,7 @@ class SataPorts(FakeTree):
             return real_open(path, mode, *a, **kw)
         os.makedirs(os.path.join(self.root, "run"), exist_ok=True)
         with mock.patch("builtins.open", refusing):
-            self.assertIn("0 idle", tune.apply_sata_lpm())
+            self.assertEqual(tune.sata_lpm_sync(), 0)
         self.assertEqual(self.policy(1), "max_performance")
         self.assertEqual(tune.sata_lpm_refused(), {"host1": "med_power_with_dipm"})
         self.assertIn("no link power management", self.plan()["host1"][1])
@@ -190,7 +186,7 @@ class SataPorts(FakeTree):
         plan = self.plan()
         self.assertEqual(plan["host0"][0], "max_performance")
         self.assertEqual(plan["host3"][0], "max_performance")
-        tune.apply_sata_lpm()
+        tune.sata_lpm_sync()
         self.assertEqual((self.policy(0), self.policy(3)), ("max_performance", "max_performance"))
         self.assertTrue(tune.check_sata_lpm()[0]["ok"])
 
@@ -228,37 +224,30 @@ class SataPorts(FakeTree):
         self.nvme_root()
         self.host(0, "sda", parts=(1,), policy="med_power_with_dipm")
         self.setting["TUNE_SATA_LPM"] = "performance"
-        tune.apply_sata_lpm()
+        tune.sata_lpm_sync()
         self.assertEqual(self.policy(0), "max_performance")
-        self.assertNotIn(["systemctl", "enable", "--now", tune.SATA_WATCH_UNIT], self.cmds)
         self.setting["TUNE_SATA_LPM"] = "0"
         self.assertEqual(tune.sata_lpm_plan(), [])
-        self.assertIn("off", tune.apply_sata_lpm())
+        self.assertEqual(tune.sata_lpm_sync(), 0)
         self.assertEqual(tune.check_sata_lpm(), [])
 
-    def test_save_mode_lowers_every_port_and_replaces_a_hand_written_rule(self):
+    def test_save_mode_lowers_every_port_and_auto_raises_it_again(self):
         self.host(0, "sda", parts=(1, 2))
         self.host(1, "sr0", optical=True)
         self.mounts(("8:2", "/", "ext4", "/dev/sda2"))   # the system disk: in use, saves power anyway
-        self.put("udev/65-sharedbox-sata-lpm.rules", 'SUBSYSTEM=="scsi_host", RUN+="echo med_power_with_dipm"\n')
         self.setting["TUNE_SATA_LPM"] = "save"
-        msg = tune.apply_sata_lpm()
-        self.assertIn("2 port(s) at med_power_with_dipm", msg)
-        self.assertIn("rule written", msg)
+        self.rule("med_power_with_dipm")
+        self.assertEqual(tune.sata_lpm_sync(), 2)
         self.assertEqual((self.policy(0), self.policy(1)), ("med_power_with_dipm", "med_power_with_dipm"))
-        rule = self.get("udev/65-sharedbox-sata-lpm.rules")
-        self.assertTrue(rule.startswith(tune.MANAGED))
-        self.assertIn("echo med_power_with_dipm > /sys%p/link_power_management_policy", rule)
-        self.assertNotIn(["systemctl", "enable", "--now", tune.SATA_WATCH_UNIT], self.cmds)
         res = tune.check_sata_lpm()
         self.assertTrue(res[0]["ok"])
         self.assertEqual((res[1]["ok"], res[1]["now"]), (True, "none"))
-        self.assertNotIn("rule written", tune.apply_sata_lpm())   # idempotent
-        # back to auto: the rule goes back to full speed at start, and the system disk's port is raised
+        self.assertEqual(tune.sata_lpm_sync(), 0)   # idempotent
+        # back to auto: the system disk's port is raised
         self.setting["TUNE_SATA_LPM"] = "auto"
+        self.rule("max_performance")
         self.assertFalse(tune.check_sata_lpm()[0]["ok"])
-        tune.apply_sata_lpm()
-        self.assertNotIn("med_power_with_dipm", self.get("udev/65-sharedbox-sata-lpm.rules"))
+        tune.sata_lpm_sync()
         self.assertEqual((self.policy(0), self.policy(1)), ("max_performance", "med_power_with_dipm"))
 
     def test_save_mode_reports_link_errors(self):
@@ -280,17 +269,6 @@ class SataPorts(FakeTree):
         # an account with a journal of its own: rc 0 and nothing at all (-q hides the note): unreadable, not "none"
         tune.subprocess.run = lambda cmd, **kw: tune.subprocess.CompletedProcess(cmd, 0, "", "")
         self.assertEqual([r for r in tune.check_sata_lpm() if "link errors" in r["name"]], [])
-
-    def test_watcher_enabled_only_when_needed(self):
-        self.nvme_root()
-        self.host(0, "sda", parts=(1,))
-        self.unit_rc = {"is-enabled": 0, "is-active": 0}
-        tune.apply_sata_lpm()
-        self.assertFalse([c for c in self.cmds if c[1] in ("enable", "start")], self.cmds)
-        self.unit_rc = {"is-enabled": 0, "is-active": 3}
-        tune.apply_sata_lpm()
-        self.assertIn(["systemctl", "start", tune.SATA_WATCH_UNIT], self.cmds)
-        self.assertNotIn(["systemctl", "enable", "--now", tune.SATA_WATCH_UNIT], self.cmds)
 
     def test_watch_loop_resyncs_on_a_mount_change(self):
         self.nvme_root()
@@ -565,12 +543,11 @@ class PowerReport(FakeTree):
 
 
 class TailscaleAutoUpdate(FakeTree):
-    """`tailscale debug prefs` faked: on when off, nothing when on, off switch, skipped without tailscale or sign-in."""
+    """`tailscale debug prefs` faked: on, off, switched off, skipped without tailscale or sign-in."""
 
     def setUp(self):
         super().setUp()
         self.prefs = {"AutoUpdate": {"Check": True, "Apply": False}, "LoggedOut": False, "WantRunning": True}
-        self.set_rc = 0
         p = mock.patch.object(tune, "shutil_which", lambda name: f"/usr/bin/{name}")
         p.start()
         self.addCleanup(p.stop)
@@ -579,43 +556,23 @@ class TailscaleAutoUpdate(FakeTree):
         self.cmds.append(cmd)
         if cmd[1:3] == ["debug", "prefs"]:
             return tune.subprocess.CompletedProcess(cmd, 0, json.dumps(self.prefs), "")
-        if cmd[1:3] == ["set", "--auto-update"]:
-            if not self.set_rc:
-                self.prefs["AutoUpdate"]["Apply"] = True
-            return tune.subprocess.CompletedProcess(cmd, self.set_rc, "", "auto-updates are not supported here")
         return tune.subprocess.CompletedProcess(cmd, 0, "", "")
 
-    def sets(self):
-        return [c for c in self.cmds if c[1:2] == ["set"]]
-
-    def test_turned_on_when_off(self):
+    def test_reports_on_and_off(self):
         self.assertFalse(tune.check_tailscale_autoupdate()[0]["ok"])
-        self.assertEqual(tune.apply_tailscale_autoupdate(), "Tailscale auto-update: on (set)")
-        self.assertEqual(self.sets(), [["/usr/bin/tailscale", "set", "--auto-update"]])
+        self.prefs["AutoUpdate"]["Apply"] = True
         self.assertTrue(tune.check_tailscale_autoupdate()[0]["ok"])
-        self.assertEqual(tune.apply_tailscale_autoupdate(), "Tailscale auto-update: on")   # nothing run again
-        self.assertEqual(len(self.sets()), 1)
-        self.assertFalse([c for c in self.cmds if "restart" in c or "systemctl" in c[0]])   # never restarts it
-
-    def test_refused_is_reported(self):
-        self.set_rc = 1
-        self.assertIn("refused it: auto-updates are not supported", tune.apply_tailscale_autoupdate())
-        self.assertFalse(tune.check_tailscale_autoupdate()[0]["ok"])
 
     def test_off_switch(self):
         self.setting["TUNE_TAILSCALE_AUTOUPDATE"] = "off"
-        self.assertIn("left alone", tune.apply_tailscale_autoupdate())
         self.assertEqual(tune.check_tailscale_autoupdate(), [])
-        self.assertEqual(self.sets(), [])
 
     def test_skipped_quietly_without_tailscale_or_sign_in(self):
         self.prefs["LoggedOut"] = True
-        self.assertIn("skipped", tune.apply_tailscale_autoupdate())
         self.assertEqual(tune.check_tailscale_autoupdate(), [])
         tune.shutil_which = lambda name: None
-        self.assertIn("skipped", tune.apply_tailscale_autoupdate())
         self.assertEqual(tune.check_tailscale_autoupdate(), [])
-        self.assertEqual(self.sets(), [])
+
 
 if __name__ == "__main__":
     unittest.main()

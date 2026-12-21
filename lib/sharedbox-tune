@@ -4,9 +4,9 @@
   sharedbox-tune check [--json]   read-only report; any user (agents run it as `box tune`)
   sharedbox-tune power            watts, deepest package idle state, uncore clock, likely blockers (root samples)
   sharedbox-tune bench            short-command latency after idle and warm (compare CPU power modes)
-  sharedbox-tune apply [--install] root: the runtime settings a sysctl file can't hold (swap, zswap, the
-                                  hardware watchdog, earlyoom's config). Run by install.sh (with --install: may
-                                  also install the earlyoom package) and at every boot (sharedbox-tune.service)
+  sharedbox-tune apply            root: the runtime settings that aren't in the NixOS configuration (nix/parts has
+                                  swap, zswap, the watchdog, earlyoom, udev rules, limits, sshd). Run by install.sh
+                                  and at every boot (sharedbox-tune.service)
 
 Two kinds of findings:
   "treehouse"  every box should have it: the repo ships it (etc/sysctl-*.conf, `apply` below) and an update
@@ -218,7 +218,7 @@ DESKTOP_LEFTOVERS = {
 }
 
 
-# what `box tune disable|enable` (owner only) may switch; nothing else
+# what `box tune disable|enable` (owner only) may switch; nothing else (sharedbox-admin reads it)
 SWITCHABLE = set(DESKTOP_LEFTOVERS) | {"wpa_supplicant.service"}
 
 
@@ -709,35 +709,6 @@ def cmd_check(a):
 
 # ---------- apply (root) ----------
 
-def apply_zswap():
-    if not os.path.isdir(ZSWAP) or not read("/proc/swaps").splitlines()[1:]:
-        return "zswap: no swap, skipped"
-    # zstd packs ~2.6:1 vs lz4's ~1.8:1, but on a 2-core/4-thread CPU it cost 2.6x the CPU under memory pressure
-    # (31 s vs 12 s system time, 36 s vs 17 s wall for the same workload): small CPUs use lz4
-    order = ("zstd", "lz4", "lzo-rle", "lzo") if (os.cpu_count() or 1) > 4 else ("lz4", "zstd", "lzo-rle", "lzo")
-    for comp in order:
-        try:
-            with open(f"{ZSWAP}/compressor", "w") as f:
-                f.write(comp)
-            break
-        except OSError:
-            continue
-    if os.path.exists(f"{ZSWAP}/max_pool_percent"):
-        try:
-            cur = int(read(f"{ZSWAP}/max_pool_percent") or "0")
-            if cur < ZSWAP_MAX_POOL_PCT:
-                with open(f"{ZSWAP}/max_pool_percent", "w") as f:
-                    f.write(str(ZSWAP_MAX_POOL_PCT))
-        except (OSError, ValueError):
-            pass
-    with open(f"{ZSWAP}/enabled", "w") as f:
-        f.write("Y")
-    pct = read(f"{ZSWAP}/max_pool_percent")
-    return f"zswap: on ({read(f'{ZSWAP}/compressor')}" + (f", {pct}% pool)" if pct else ")")
-
-
-SWAPFILE = "/swap.treehouse"
-
 
 def tune_setting(key, default="auto"):
     try:
@@ -759,94 +730,7 @@ TUNE_SYNONYMS = {"false": "0", "true": "1"}
 TUNE_NUMBER_KEYS = ("TUNE_CONSOLE_BLANK",)   # minutes: TUNE_CONSOLE_BLANK=1 is one minute, =true the 5-minute default
 
 
-def tune_swap_setting():
-    return tune_setting("TUNE_SWAP")
-
-
-def apply_swap():
-    """No swap at all: make one (zswap needs it, and without any a memory spike kills programs). Sized
-    min(8 GB, max(2 GB, RAM/2)); only with plenty of free disk; TUNE_SWAP=0 in sharedbox.conf turns it off.
-    Our own file is switched on again at every boot (no /etc/fstab edit)."""
-    setting = tune_swap_setting()
-    active = [ln.split()[0] for ln in read("/proc/swaps").splitlines()[1:] if ln.split()]
-    if os.path.exists(SWAPFILE) and SWAPFILE not in active and setting != "0":
-        subprocess.run(["swapon", SWAPFILE], check=False)
-        return f"swap: {SWAPFILE} on"
-    if active or setting in ("0", "no", "off"):
-        return "swap: " + (", ".join(active) if active else "off (TUNE_SWAP=0)")
-    mem = next((int(ln.split()[1]) * 1024 for ln in read("/proc/meminfo").splitlines()
-                if ln.startswith("MemTotal:")), 0)
-    size = min(8 << 30, max(2 << 30, mem // 2))
-    st = os.statvfs("/")
-    free, total = st.f_bavail * st.f_frsize, st.f_blocks * st.f_frsize
-    if free < 4 * size or free - size < 0.2 * total:
-        return f"swap: none, and not enough free disk to add {size >> 30} GB safely"
-    fs = subprocess.run(["stat", "-fc", "%T", "/"], capture_output=True, text=True).stdout.strip()
-    if fs == "btrfs":
-        r = subprocess.run(["btrfs", "filesystem", "mkswapfile", "--size", f"{size >> 20}m", SWAPFILE],
-                           capture_output=True, text=True)
-    elif fs in ("ext2/ext3", "ext4", "xfs"):
-        r = subprocess.run(["fallocate", "-l", str(size), SWAPFILE], capture_output=True, text=True)
-        if r.returncode == 0:
-            os.chmod(SWAPFILE, 0o600)
-            r = subprocess.run(["mkswap", SWAPFILE], capture_output=True, text=True)
-    else:
-        return f"swap: none; {fs} isn't a filesystem treehouse makes swap files on"
-    if r.returncode != 0:
-        try:
-            os.unlink(SWAPFILE)
-        except OSError:
-            pass
-        return f"swap: couldn't make {SWAPFILE}: {(r.stderr or '').strip()[-200:]}"
-    subprocess.run(["swapon", SWAPFILE], check=False)
-    return f"swap: made {SWAPFILE} ({size >> 30} GB)"
-
-
-# The hardware watchdog. Intel boards (iTCO_wdt: every Haswell-era OptiPlex/EliteDesk/ProDesk) have one, but
-# Ubuntu blacklists the driver, and systemd-modules-load honours that blacklist, hence the `install` override.
-# systemd (PID 1) then pings it; if even PID 1 or the kernel hangs, the board resets the machine.
-WD_MODULE = "iTCO_wdt"
-WD_MODULES_LOAD = "/etc/modules-load.d/sharedbox-watchdog.conf"
-WD_MODPROBE = "/etc/modprobe.d/zz-sharedbox-watchdog.conf"
-WD_SYSTEMD = "/etc/systemd/system.conf.d/60-sharedbox-watchdog.conf"
-WD_RUNTIME, WD_REBOOT = 60, 300   # seconds: a hang resets after 1 min; a stuck shutdown after 5
 MANAGED = "# managed by treehouse (sharedbox-tune apply)"
-WD_FILES = {
-    WD_MODULES_LOAD: f"{MANAGED}: load the hardware watchdog at boot\n{WD_MODULE}\n",
-    WD_MODPROBE: f"{MANAGED}: Ubuntu blacklists the watchdog driver; systemd-modules-load honours blacklists\n"
-                 f"install {WD_MODULE} /sbin/modprobe --ignore-install {WD_MODULE}\n",
-    WD_SYSTEMD: f"{MANAGED}: systemd pings the hardware watchdog; a frozen box resets itself\n"
-                f"[Manager]\nRuntimeWatchdogSec={WD_RUNTIME}s\nRebootWatchdogSec={WD_REBOOT // 60}min\n",
-}
-# The same settings, put in by hand on some boxes before treehouse shipped them: removed once ours are in place,
-# and only when they hold exactly these lines (comments aside), so nothing an owner wrote is lost.
-HAND_MADE = {
-    "/etc/modules-load.d/watchdog.conf": ["iTCO_wdt"],
-    "/etc/modprobe.d/zz-watchdog-allow.conf": ["install iTCO_wdt /sbin/modprobe --ignore-install iTCO_wdt"],
-    "/etc/systemd/system.conf.d/watchdog.conf": ["[Manager]", "RuntimeWatchdogSec=60s", "RebootWatchdogSec=5min"],
-    "/etc/sysctl.d/90-oom-protect.conf": ["vm.min_free_kbytes = 262144", "vm.watermark_scale_factor = 200"],
-    "/etc/sysctl.d/90-no-freeze.conf": ["kernel.panic = 10", "kernel.panic_on_oops = 1", "kernel.softlockup_panic = 1",
-                                        "kernel.hardlockup_panic = 1"],
-    "/etc/sysctl.d/90-fleet-swap.conf": ["vm.swappiness = 10"],
-    "/etc/sysctl.d/91-swappiness.conf": ["vm.swappiness = 10"],
-    "/etc/udev/rules.d/99-treehouse-sata-lpm.rules": [
-        'SUBSYSTEM=="scsi_host", KERNEL=="host*", ATTR{link_power_management_policy}="max_performance"'
-    ],
-}
-
-
-def content_lines(text):
-    """Non-comment lines, `a=b` spacing normalised to `a = b` for sysctl files."""
-    out = []
-    for ln in text.splitlines():
-        ln = ln.strip()
-        if not ln or ln.startswith(("#", ";")):
-            continue
-        if "=" in ln and not ln.startswith("install "):
-            k, v = ln.split("=", 1)
-            ln = f"{k.strip()} = {v.strip()}" if "." in k else f"{k.strip()}={v.strip()}"
-        out.append(ln)
-    return out
 
 
 def write_if_changed(path, body, mode=0o644):
@@ -859,173 +743,6 @@ def write_if_changed(path, body, mode=0o644):
     os.chmod(tmp, mode)
     os.replace(tmp, path)
     return True
-
-
-def remove_hand_made(paths=None):
-    gone = []
-    for path, want in (paths or HAND_MADE).items():
-        text = read(path, None)
-        if text is not None and content_lines(text) == content_lines("\n".join(want)):
-            try:
-                os.unlink(path)
-                gone.append(path)
-            except OSError:
-                pass
-    return gone
-
-
-def watchdog_users():
-    """PIDs other than systemd (PID 1) holding a watchdog device open: another daemon owns it."""
-    pids = []
-    for fd_dir in glob.glob("/proc/[0-9]*/fd"):
-        pid = int(fd_dir.split("/")[2])
-        if pid == 1:
-            continue
-        try:
-            fds = os.listdir(fd_dir)
-        except OSError:
-            continue
-        for fd in fds:
-            try:
-                if os.readlink(f"{fd_dir}/{fd}").startswith("/dev/watchdog"):
-                    pids.append(pid)
-                    break
-            except OSError:
-                continue
-    return pids
-
-
-def wait_for(path, secs=5.0):
-    import time
-    end = time.monotonic() + secs
-    while not os.path.exists(path):
-        if time.monotonic() > end:
-            return False
-        time.sleep(0.2)
-    return True
-
-
-def set_systemd_watchdog():
-    """Arm it live (no reboot). systemd 249+ takes the setting over D-Bus; older ones re-read system.conf.d on
-    daemon-reexec, which keeps every service running."""
-    ok = True
-    for prop, secs in (("RuntimeWatchdogUSec", WD_RUNTIME), ("RebootWatchdogUSec", WD_REBOOT)):
-        r = subprocess.run(["busctl", "set-property", "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
-                            "org.freedesktop.systemd1.Manager", prop, "t", str(secs * 10**6)],
-                           capture_output=True, text=True)
-        ok = ok and r.returncode == 0
-    if not ok:
-        subprocess.run(["systemctl", "daemon-reexec"], check=False)
-    return systemd_runtime_watchdog()
-
-
-def apply_watchdog():
-    if tune_setting("TUNE_WATCHDOG") in ("0", "no", "off"):
-        return "watchdog: off (TUNE_WATCHDOG=0)"
-    v = virt()
-    if v and subprocess.run(["systemd-detect-virt", "--container", "-q"]).returncode == 0:
-        return f"watchdog: inside a container ({v}), skipped"
-    daemon = next((u for u in WATCHDOG_DAEMONS if systemd_active(u)), "") or \
-        ("another program" if watchdog_users() else "")
-    if daemon:
-        return f"watchdog: {daemon} already runs it; left alone"
-    loaded = ""
-    if not os.path.exists(WATCHDOG_SYS):
-        r = subprocess.run(["modprobe", "--ignore-install", WD_MODULE], capture_output=True, text=True)
-        if r.returncode != 0 or not wait_for(WATCHDOG_SYS):
-            for f in (WD_MODULES_LOAD, WD_MODPROBE):   # no such hardware: don't fail a module load every boot
-                if os.path.exists(f):
-                    os.unlink(f)
-            return "watchdog: none on this machine" + (f" ({v})" if v else "") + ", skipped"
-        loaded = f" (loaded {WD_MODULE})"
-    ident = read(f"{WATCHDOG_SYS}/identity")
-    changed = []
-    files = dict(WD_FILES)
-    if "iTCO" not in ident:   # some other driver is already loaded at boot: only the systemd part is ours
-        files = {WD_SYSTEMD: WD_FILES[WD_SYSTEMD]}
-    for path, body in files.items():
-        if write_if_changed(path, body):
-            changed.append(path)
-    gone = remove_hand_made()
-    secs = systemd_runtime_watchdog()
-    if secs != WD_RUNTIME:
-        secs = set_systemd_watchdog()
-    return (f"watchdog: {ident or '?'}{loaded}, " + (f"armed (systemd pings it every {secs}s)" if secs else
-                                                     "NOT armed: systemd didn't take RuntimeWatchdogSec")
-            + (f"; wrote {', '.join(changed)}" if changed else "")
-            + (f"; replaced hand-made {', '.join(gone)}" if gone else ""))
-
-
-# earlyoom: stops the biggest heavy job (builds, tests, python) a few seconds before RAM runs out, never agents,
-# ssh, T3 or system services. The kernel's own OOM killer acts only after minutes of thrashing, and systemd-oomd
-# goes by memory pressure over 30 s; earlyoom is the fast last line. Same settings on every box.
-EARLYOOM_CONF = "/etc/default/earlyoom"
-# Bracket classes ([+], [.]) survive systemd EnvironmentFile unescaping and match literally in POSIX ERE.
-# Not in --avoid: node, node-MainThread, MainThread. Node 24 renames its main thread, so every Node program (dev
-# servers, `vercel dev`, build daemons) shows up as MainThread; avoiding it made the 1-1.5 GB processes that fill
-# a machine unkillable, and earlyoom spent ~500 kills on small processes (other people's servers included) while
-# the machine thrashed into a watchdog reset. Agents and T3 keep their own names (claude, codex, t3, ...); T3's
-# 16-50 MB `t3.mjs` launcher is named MainThread but earlyoom takes the biggest process first.
-EARLYOOM_ARGS = ("-m 8,4 -s 100,100 -r 600 -n "
-                 "--prefer ^(python|python3|python3[.][0-9]+|pytest|cargo|rustc|cc1|cc1plus|gcc|g[+][+]|clang|"
-                 "clang[+][+]|ld|lld|mold|dolt|java|node-worker|tsc|esbuild|vitest|jest|vite|chrome|chromium|"
-                 "qemu-system-x86|go)$ "
-                 "--avoid ^(sshd|sshd-session|systemd|systemd-.*|tailscaled|t3|t3-resource-mon|"
-                 "claude|claude[.]exe|codex|codex-exec|opencode|antigravity|agy|dockerd|containerd|containerd-shim.*|"
-                 "rootlesskit|slirp4netns|pasta.*|earlyoom|bash|tmux.*|gc|deid|sharedbox-gate|sharedbox-web|"
-                 "sharedbox-admin|sharedbox-netgu|cloudflared|cli-proxy-api)$")
-EARLYOOM_BODY = (f"{MANAGED}. Change TUNE_EARLYOOM in /etc/sharedbox/sharedbox.conf, or remove this line to keep\n"
-                 "# your own settings here (treehouse then leaves the file alone).\n"
-                 "# -m 8,4: stop a job at 8% RAM left (kill at 4%); -s 100,100: go by RAM only (swap here is mostly "
-                 "zswap);\n# --prefer: heavy jobs go first; --avoid: never agents, ssh, T3, docker or systemd.\n"
-                 f'EARLYOOM_ARGS="{EARLYOOM_ARGS}"\n')
-EARLYOOM_PACKAGE_DEFAULTS = ("", "-r 3600", "-r 60")
-
-
-def earlyoom_args(text):
-    val = None
-    for ln in (text or "").splitlines():
-        ln = ln.strip()
-        if ln.startswith("EARLYOOM_ARGS="):
-            val = ln.split("=", 1)[1].strip().strip('"').strip("'")
-    return val
-
-
-def earlyoom_conf_ours(text):
-    """May treehouse (re)write this file? Missing, the package's default, ours, or the same settings by hand."""
-    if text is None or text.startswith(MANAGED):
-        return True
-    args = earlyoom_args(text)
-    return args is None or args in EARLYOOM_PACKAGE_DEFAULTS or args == EARLYOOM_ARGS
-
-
-def apply_earlyoom(install=False):
-    import shutil
-    if tune_setting("TUNE_EARLYOOM") in ("0", "no", "off"):
-        return "earlyoom: off (TUNE_EARLYOOM=0)"
-    if not shutil.which("earlyoom"):
-        if not install:
-            return "earlyoom: not installed (the next treehouse update installs it)"
-        try:
-            sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", HERE))
-            import sbdistro
-            sbdistro.install(["earlyoom"])
-        except Exception as e:  # noqa: BLE001 - unknown distro, no network: say so, the rest still applies
-            return f"earlyoom: couldn't install it: {e}"
-        if not shutil.which("earlyoom"):
-            return "earlyoom: couldn't install it (see the package manager's output above)"
-    text = read(EARLYOOM_CONF, None)
-    changed = False
-    if earlyoom_conf_ours(text):
-        changed = write_if_changed(EARLYOOM_CONF, EARLYOOM_BODY)
-        note = "treehouse settings"
-    else:
-        note = f"the owner's own settings in {EARLYOOM_CONF} (kept)"
-    subprocess.run(["systemctl", "enable", "--now", "earlyoom.service"], capture_output=True)
-    if changed:
-        subprocess.run(["systemctl", "restart", "earlyoom.service"], capture_output=True)
-    return f"earlyoom: {'running' if systemd_active('earlyoom.service') else 'NOT running'}, {note}" \
-        + (" (updated)" if changed else "")
 
 
 # ---------- speed: VMs, CPU side-channel mitigations, open files ----------
@@ -1102,9 +819,6 @@ def apply_kvm():
 # shared only with trusted people sets TUNE_CPU_MITIGATIONS=off, and `box tune` + install.sh tell the owner so.
 # Kernel command line only: it takes effect at the next restart (treehouse never restarts a machine for it).
 GRUB_DROPIN = "/etc/default/grub.d/99-treehouse-no-mitigations.cfg"
-GRUB_BODY = (f"{MANAGED}: CPU side-channel mitigations off for speed (TUNE_CPU_MITIGATIONS in "
-             "/etc/sharedbox/sharedbox.conf; =on removes this file).\n"
-             'GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT mitigations=off"\n')
 
 
 def mitigations_wanted_off():
@@ -1152,25 +866,6 @@ def update_grub():
     return False
 
 
-def apply_mitigations():
-    v = virt()
-    if v and subprocess.run(["systemd-detect-virt", "--container", "-q"]).returncode == 0:
-        return f"cpu mitigations: inside a container ({v}), skipped"
-    if not mitigations_wanted_off():
-        if os.path.exists(GRUB_DROPIN) and read(GRUB_DROPIN).startswith(MANAGED):
-            os.unlink(GRUB_DROPIN)
-            return "cpu mitigations: back on from the next restart" + ("" if update_grub() else
-                                                                       " (update-grub FAILED)")
-        return "cpu mitigations: on (TUNE_CPU_MITIGATIONS=on)"
-    if not os.path.isdir("/etc/default/grub.d"):
-        return "cpu mitigations: not a Debian-style GRUB setup, skipped (add mitigations=off to the kernel line)"
-    if not write_if_changed(GRUB_DROPIN, GRUB_BODY):
-        return "cpu mitigations: off" + ("" if "mitigations=off" in read("/proc/cmdline") else
-                                         " from the next restart")
-    ok = update_grub()
-    return "cpu mitigations: off from the next restart" + ("" if ok else " (update-grub FAILED: boot menu unchanged)")
-
-
 # Open files: systemd's default soft limit is 1024, too low for dev servers, file watchers, test runners and big
 # builds ("EMFILE: too many open files"). 65536 is what Docker and most dev setups use; the hard limit stays 524288.
 NOFILE_SOFT, NOFILE_HARD = 65536, 524288
@@ -1196,37 +891,6 @@ def check_nofile():
                     f"{soft}" + ("" if ok or not shipped else "; set, new sessions get it"), f"{NOFILE_SOFT}+",
                     "1024 makes dev servers, file watchers and test runners fail with 'too many open files'; "
                     "services and sign-ins started after the setting get the new limit", "treehouse")]
-
-
-def apply_nofile():
-    changed = [p for p, body in NOFILE_FILES.items() if write_if_changed(p, body)]
-    return f"open files: {NOFILE_SOFT} for new sessions and services" + \
-        (f" (wrote {', '.join(changed)})" if changed else "")
-
-
-# /dev/kvm, /dev/vhost-net and /dev/vhost-vsock open to every account (what upstream systemd ships for kvm):
-# the kvm group alone doesn't reach rootless Docker containers or sessions that started before the account joined it.
-KVM_RULE = "/etc/udev/rules.d/65-sharedbox-kvm.rules"
-KVM_RULE_BODY = (f"{MANAGED}: every account may run hardware-accelerated VMs with kernel virtio net/vsock\n"
-                 'KERNEL=="kvm", GROUP="kvm", MODE="0666"\n'
-                 'KERNEL=="vhost-net", GROUP="kvm", MODE="0666"\n'
-                 'KERNEL=="vhost-vsock", GROUP="kvm", MODE="0666"\n')
-VHOST_DEVS = ("/dev/vhost-net", "/dev/vhost-vsock")
-
-
-def apply_kvm_rule():
-    if tune_setting("TUNE_KVM") in ("0", "no", "off"):
-        return "kvm rule: off (TUNE_KVM=0)"
-    changed = write_if_changed(KVM_RULE, KVM_RULE_BODY)
-    if changed:
-        subprocess.run(["udevadm", "control", "--reload"], capture_output=True)
-    for dev in (KVM_DEV, *VHOST_DEVS):
-        if os.path.exists(dev):
-            try:
-                os.chmod(dev, 0o666)
-            except OSError:
-                pass
-    return "kvm: /dev/kvm and vhost devices open to every account" + (" (rule written)" if changed else "")
 
 
 # Test runners and parallel builds start one worker per core by default, per agent: 3 agents testing at once on 8
@@ -1274,11 +938,6 @@ def check_agent_env():
 # bursts (MaxStartups 10:30:100 drops 30% of new connections past 10 at once). sshd reads its part at its next
 # start; treehouse never restarts sshd.
 SSH_MUX = "/etc/ssh/ssh_config.d/60-sharedbox-mux.conf"
-SSHD_CONF = "/etc/ssh/sshd_config.d/60-sharedbox-sessions.conf"
-SSHD_BODY = (f"{MANAGED}: accept bursts of logins between machines\nMaxStartups 50:30:200\nMaxSessions 50\n"
-             "# a session whose other end vanished (laptop closed, network gone) ends after 2 minutes instead of\n"
-             "# holding its processes and the agent's ssh connection for hours\nClientAliveInterval 20\n"
-             "ClientAliveCountMax 6\n")
 PAM_SSHD = "/etc/pam.d/sshd"
 PAM_MOTD_RE = re.compile(r"^(session\s+optional\s+pam_motd\.so\s+motd=/run/motd\.dynamic)\s*$", re.M)
 
@@ -1297,28 +956,6 @@ def ssh_mux_body():
             "    ControlPersist 10m\n")
 
 
-def apply_ssh():
-    done = []
-    body = ssh_mux_body()
-    if body:
-        if write_if_changed(SSH_MUX, body):
-            done.append("connection reuse")
-    elif read(SSH_MUX, "").startswith(MANAGED):
-        os.unlink(SSH_MUX)
-    if os.path.isdir(os.path.dirname(SSHD_CONF)) and write_if_changed(SSHD_CONF, SSHD_BODY):
-        done.append("login bursts and dead-session cleanup (from sshd's next start)")
-    pam = read(PAM_SSHD, None)
-    if pam is not None and PAM_MOTD_RE.search(pam):
-        new = PAM_MOTD_RE.sub(r"\1 noupdate", pam)
-        tmp = PAM_SSHD + ".sbtmp"
-        with open(tmp, "w") as f:
-            f.write(new + ("" if new.endswith("\n") else "\n"))
-        os.chmod(tmp, 0o644)
-        os.replace(tmp, PAM_SSHD)
-        done.append("no login-message rebuild")
-    return "ssh: " + (", ".join(done) if done else "set")
-
-
 def check_ssh():
     out = []
     pam = read(PAM_SSHD, "")
@@ -1334,38 +971,12 @@ def check_ssh():
     return out
 
 
-# ssh and Tailscale are the last things the kernel may kill: the machine stays reachable through a memory crunch.
 def enable_units(units, now=False):
     """systemctl enable [--now] for treehouse's own units (drop-in enabling on NixOS). Returns the exit code."""
     if sbunits is not None:
         return sbunits.enable(units, now=now, run=subprocess.run)
     return subprocess.run(["systemctl", "enable", *(["--now"] if now else []), *units],
                           capture_output=True).returncode
-
-
-# System Docker's daemons too (where installed): losing dockerd takes every container's networking and logs with it.
-# Containers don't inherit this: Docker sets each container's own score (0, or 900 for test/build jobs).
-OOM_KEEP = ("ssh.service", "tailscaled.service", "docker.service", "containerd.service")
-UNIT_DIRS = tuple(dict.fromkeys((UNIT_DIR, "/etc/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system")))
-
-
-def unit_installed(unit):
-    return any(os.path.exists(os.path.join(d, unit)) for d in UNIT_DIRS)
-
-
-def apply_oom_keep():
-    # OOMScoreAdjust steers the kernel's OOM killer and earlyoom; systemd-oomd ignores it and picks a cgroup by its
-    # own rules, so it's told to leave these two alone explicitly (ManagedOOMPreference=omit)
-    # ssh gets no OOMScoreAdjust: sshd protects itself (-1000) and hands the unit's value down to every login, so
-    # -900 there made anything started over SSH (builds, tests, other machines' jobs) outlive T3's agents
-    changed = [u for u in OOM_KEEP if unit_installed(u)
-               and write_if_changed(f"{UNIT_DIR}/{u}.d/60-sharedbox-oom.conf",
-                                                       f"{MANAGED}\n[Service]\n"
-                                                       + ("" if u == "ssh.service" else "OOMScoreAdjust=-900\n")
-                                                       + "ManagedOOMPreference=omit\n")]
-    if changed:
-        subprocess.run(["systemctl", "daemon-reload"], capture_output=True)
-    return "ssh, Tailscale, Docker kept alive under memory pressure" + (" (from their next start)" if changed else "")
 
 
 # MGLRU thrashing guard: when RAM is full, keep pages used in the last second resident and let the OOM killer act
@@ -1444,25 +1055,8 @@ def check_flush():
                     "check SMART, trim it (fstrim -v /), update the SSD's firmware", "owner")]
 
 
-# Unused kdump crashkernel reservation: Ubuntu 26.04+ installs /etc/default/grub.d/kdump-tools.cfg which reserves
-# 512 MB-1 GB+ of RAM permanently even when USE_KDUMP=0 in /etc/default/kdump-tools. Treehouse reboots on panic
-# (kernel.panic=10 + hardware watchdog), so strip crashkernel= when kdump isn't enabled. Sorts after kdump-tools.cfg.
-KDUMP_DEFAULT = "/etc/default/kdump-tools"
-KDUMP_GRUB_SRC = "/etc/default/grub.d/kdump-tools.cfg"
 KDUMP_GRUB_DROPIN = "/etc/default/grub.d/zz-treehouse-no-kdump.cfg"
 CRASH_SIZE_SYS = "/sys/kernel/kexec_crash_size"
-KDUMP_GRUB_BODY = (
-    f"{MANAGED}: reclaim RAM locked by kdump-tools crashkernel= (TUNE_KDUMP=keep removes this file).\n"
-    '_sb_out=""\n'
-    'for _sb_arg in $GRUB_CMDLINE_LINUX_DEFAULT; do\n'
-    '    case "$_sb_arg" in\n'
-    '        crashkernel=*) ;;\n'
-    '        *) _sb_out="${_sb_out:+$_sb_out }$_sb_arg" ;;\n'
-    '    esac\n'
-    'done\n'
-    'GRUB_CMDLINE_LINUX_DEFAULT="$_sb_out"\n'
-    'unset _sb_out _sb_arg\n'
-)
 
 
 def kdump_should_strip():
@@ -1489,33 +1083,6 @@ def check_kdump():
                     "on panic; update treehouse (or set TUNE_KDUMP=keep to retain crash dumps)", "treehouse")]
 
 
-def apply_kdump():
-    v = virt()
-    if v and subprocess.run(["systemd-detect-virt", "--container", "-q"]).returncode == 0:
-        return f"kdump crashkernel: inside a container ({v}), skipped"
-    if not kdump_should_strip():
-        if os.path.exists(KDUMP_GRUB_DROPIN) and read(KDUMP_GRUB_DROPIN).startswith(MANAGED):
-            os.unlink(KDUMP_GRUB_DROPIN)
-            return "kdump crashkernel: restored from the next restart" + ("" if update_grub() else
-                                                                          " (update-grub FAILED)")
-        return "kdump crashkernel: kept (TUNE_KDUMP=keep)"
-    if not os.path.isdir("/etc/default/grub.d"):
-        return "kdump crashkernel: not a Debian-style GRUB setup, skipped"
-    has_kdump = os.path.exists(KDUMP_GRUB_SRC) or os.path.exists(KDUMP_GRUB_DROPIN) \
-        or any(t.startswith("crashkernel=") for t in read("/proc/cmdline").split())
-    if not has_kdump:
-        return "kdump crashkernel: none reserved"
-    if systemd_enabled("kdump-tools.service") or systemd_active("kdump-tools.service"):
-        subprocess.run(["systemctl", "disable", "--now", "kdump-tools.service"], capture_output=True)
-    if not write_if_changed(KDUMP_GRUB_DROPIN, KDUMP_GRUB_BODY):
-        raw = read(CRASH_SIZE_SYS, "0")
-        return "kdump crashkernel: stripped" + (" (reclaimed at the next restart)" if raw.isdigit() and int(raw) > 0
-                                                else "")
-    ok = update_grub()
-    return "kdump crashkernel: stripped from the next restart" + ("" if ok else
-                                                                  " (update-grub FAILED: boot menu unchanged)")
-
-
 # SATA AHCI link power management. A port with a disk in use stays at max_performance, so SSDs don't stall waking
 # from Slumber/Partial link states or hit AHCI timeouts under concurrent builds and database flushes. A port with
 # nothing in use behind it (no disk, only an optical drive, or a disk with nothing mounted, no swap and no LVM/md/
@@ -1526,17 +1093,6 @@ def apply_kdump():
 # watches the kernel log for libata link errors, the risk of it), performance (every port max_performance),
 # 0 (leave alone).
 SATA_LPM_RULE = "/etc/udev/rules.d/65-sharedbox-sata-lpm.rules"
-# A port that appears (boot, hotplug) starts at max_performance: when unsure, full speed. `sharedbox-tune apply`
-# and the watcher (sharedbox-sata-watch.service) lower only ports with nothing in use. Written through a shell that
-# ignores the error: empty ports refuse the write ("Operation not supported"), and an ATTR{}= assignment would log
-# that as an error on every boot.
-SATA_LPM_BODY = (f"{MANAGED}: SATA ports start at full link speed (sharedbox-tune lowers idle ones)\n"
-                 'SUBSYSTEM=="scsi_host", KERNEL=="host*", TEST=="link_power_management_policy", '
-                 'RUN+="/bin/sh -c \'echo max_performance > /sys%p/link_power_management_policy 2>/dev/null || :\'"\n')
-SATA_LPM_SAVE_BODY = (f"{MANAGED}: SATA link power saving on every port (TUNE_SATA_LPM=save)\n"
-                      'SUBSYSTEM=="scsi_host", KERNEL=="host*", TEST=="link_power_management_policy", '
-                      'RUN+="/bin/sh -c \'echo med_power_with_dipm > /sys%p/link_power_management_policy '
-                      '2>/dev/null || :\'"\n')
 SATA_LINK_ERR = re.compile(r"ata\d+(\.\d+)?: (SError|exception|hard resetting link|failed command)")
 SYS = "/sys"
 PROC = "/proc"
@@ -1708,33 +1264,6 @@ def sata_lpm_sync():
     return n
 
 
-def apply_sata_lpm():
-    mode = sata_lpm_mode()
-    if mode == "off":
-        return "sata lpm: off (TUNE_SATA_LPM=0)"
-    if not sata_lpm_hosts():
-        return "sata lpm: no AHCI/SATA hosts, skipped"
-    # save: the same file gets the power-saving rule (it replaces a hand-written one at that path too)
-    changed = write_if_changed(SATA_LPM_RULE, SATA_LPM_SAVE_BODY if mode == "save" else SATA_LPM_BODY)
-    if changed:
-        subprocess.run(["udevadm", "control", "--reload"], capture_output=True)
-    n = sata_lpm_sync()
-    plan = sata_lpm_plan()
-    idle = sum(w == SATA_IDLE_POLICY for _p, _c, w, _y in plan)
-    if mode == "auto":
-        # only when needed: `enable` reloads systemd, which every boot would pay for nothing
-        active = subprocess.run(["systemctl", "is-active", "--quiet", SATA_WATCH_UNIT], capture_output=True)
-        if not systemd_enabled(SATA_WATCH_UNIT):
-            enable_units([SATA_WATCH_UNIT], now=True)
-        elif active.returncode != 0:
-            subprocess.run(["systemctl", "start", SATA_WATCH_UNIT], capture_output=True)
-    if mode == "save":
-        return (f"sata lpm: {idle} port(s) at {SATA_IDLE_POLICY} (TUNE_SATA_LPM=save)" + (f", updated {n}" if n else "")
-                + (" (rule written)" if changed else ""))
-    return (f"sata lpm: {len(plan) - idle} port(s) in use at max_performance, {idle} idle at {SATA_IDLE_POLICY}"
-            + (f", updated {n}" if n else "") + (" (rule written)" if changed else ""))
-
-
 def sata_link_errors():
     """libata link errors in the kernel log since boot: [lines], or None when this account can't read it."""
     try:
@@ -1859,15 +1388,6 @@ JOURNALD_BODY = (f"{MANAGED}: cap log disk and RAM usage\n[Journal]\n"
                  "SystemMaxUse=200M\nRuntimeMaxUse=64M\nMaxRetentionSec=14day\nCompress=yes\n")
 
 
-def apply_journald():
-    if tune_setting("TUNE_JOURNALD", "auto") in ("0", "no", "off"):
-        return "journald: off (TUNE_JOURNALD=0)"
-    changed = write_if_changed(JOURNALD_DROPIN, JOURNALD_BODY)
-    if changed:
-        subprocess.run(["systemctl", "restart", "systemd-journald.service"], capture_output=True)
-    return "journald: capped (200M disk, 64M runtime RAM)" + (" (updated)" if changed else "")
-
-
 def check_journald():
     if tune_setting("TUNE_JOURNALD", "auto") in ("0", "no", "off"):
         return []
@@ -1884,11 +1404,6 @@ def check_journald():
 # TEST=: the boot image (initramfs) copies rules from /etc/udev/rules.d but not treehouse itself, so without it the
 # rule logs "Failed to find and pin callout binary" on every boot; it runs again from the real root moments later.
 NIC_RULE = "/etc/udev/rules.d/90-sharedbox-nic.rules"
-NIC_RULE_BODY = (
-    f"{MANAGED}: tune wired NICs at boot/link-add (rings, EEE off, UDP GRO forwarding, fq queue)\n"
-    'ACTION=="add", SUBSYSTEM=="net", DEVPATH=="/devices/pci*", ATTR{type}=="1", '
-    'TEST=="/usr/lib/sharedbox/sharedbox-tune", RUN+="/usr/lib/sharedbox/sharedbox-tune nic-setup $name"\n'
-)
 NIC_RING_TARGET = 4096
 
 
@@ -2024,24 +1539,6 @@ def tune_nic_iface(iface, live_only=True):
                           capture_output=True, text=True, timeout=5).returncode == 0:
             done.append("eee=off")
     return done
-
-
-def apply_nic():
-    if tune_setting("TUNE_NIC", "auto") in ("0", "no", "off"):
-        return "nic: off (TUNE_NIC=0)"
-    ports = wired_ports()
-    if not ports:
-        return "nic: no wired ports, skipped"
-    changed = write_if_changed(NIC_RULE, NIC_RULE_BODY)
-    if changed:
-        subprocess.run(["udevadm", "control", "--reload"], capture_output=True)
-    tuned = []
-    for p in ports:
-        d = tune_nic_iface(p, live_only=True)
-        if d:
-            tuned.append(f"{p} ({', '.join(d)})")
-    return "nic: " + (", ".join(tuned) if tuned else f"UDP GRO ready on {', '.join(ports)}") \
-        + (" (boot rule written for rings/EEE)" if changed else "")
 
 
 def check_nic():
@@ -2208,26 +1705,6 @@ def git_system_get(key):
     r = subprocess.run(["git", "config", "--file", GIT_SYSTEM_CONFIG, "--get", key],
                        capture_output=True, text=True, timeout=5)
     return r.stdout.strip().lower() if r.returncode == 0 else ""
-
-
-def apply_git():
-    import shutil
-    if tune_setting("TUNE_GIT", "auto") in ("0", "no", "off"):
-        return "git: off (TUNE_GIT=0)"
-    if not shutil.which("git"):
-        return "git: not installed, skipped"
-    changed = []
-    for k, v in GIT_SYSTEM_SETTINGS:
-        if git_system_get(k) != v:
-            r = subprocess.run(["git", "config", "--file", GIT_SYSTEM_CONFIG, k, v],
-                               capture_output=True, text=True, timeout=5)
-            if r.returncode == 0:
-                changed.append(k)
-    if git_system_get("feature.manyFiles") == "true":
-        subprocess.run(["git", "config", "--file", GIT_SYSTEM_CONFIG, "--unset", "feature.manyFiles"],
-                       capture_output=True, text=True, timeout=5)
-        changed.append("-feature.manyFiles")
-    return "git: system performance defaults set" + (f" (updated {len(changed)})" if changed else "")
 
 
 def check_git():
@@ -2733,20 +2210,6 @@ def tailscale_autoupdate_wanted():
     return tune_setting("TUNE_TAILSCALE_AUTOUPDATE", "auto") not in ("0", "no", "off")
 
 
-def apply_tailscale_autoupdate():
-    if not tailscale_autoupdate_wanted():
-        return "Tailscale auto-update: left alone (TUNE_TAILSCALE_AUTOUPDATE=off)"
-    prefs = tailscale_prefs()
-    if prefs is None:
-        return "Tailscale auto-update: skipped (tailscale not installed or not signed in)"
-    if tailscale_autoupdate_on(prefs):
-        return "Tailscale auto-update: on"
-    r = subprocess.run([shutil_which("tailscale"), "set", "--auto-update"], capture_output=True, text=True, timeout=30)
-    if r.returncode:
-        return "Tailscale auto-update: tailscale refused it: " + (r.stderr or r.stdout).strip()[:120]
-    return "Tailscale auto-update: on (set)"
-
-
 def check_tailscale_autoupdate():
     if not tailscale_autoupdate_wanted():
         return []
@@ -3028,135 +2491,6 @@ CHECKS += [check_kvm, check_mitigations, check_kdump, check_sata_lpm, check_jour
            check_tailscale_autoupdate]
 
 
-# Snap: Ubuntu ships snapd and seeds a few snaps nobody on a shared server uses (the core bases, snapd itself,
-# hwctl). snapd keeps a daemon, a squashfs loop mount per snap revision (two of each are kept), AppArmor profiles
-# and its own refresh timers, and `snap` commands hang when its socket is off. Treehouse installs its agents and
-# tools without snaps. TUNE_SNAP: auto (default) removes snapd when only those seeded snaps are installed;
-# remove = remove snapd and every snap; keep = leave it. Removed snapd is pinned so apt doesn't bring it back
-# (packages that are only snap wrappers, like Ubuntu's chromium-browser, then refuse to install: install the .deb
-# or Playwright's browser instead).
-SNAP_DIR = "/var/lib/snapd/snaps"
-DPKG_QUERY = "/usr/bin/dpkg-query"
-SNAP_SEEDED = re.compile(r"^(core\d*|snapd|bare|hwctl)$")
-SNAP_PIN = "/etc/apt/preferences.d/60-sharedbox-no-snapd"
-SNAP_PIN_BODY = (f"Explanation: {MANAGED.lstrip('# ')}: snap isn't used on this machine (TUNE_SNAP in "
-                 "/etc/sharedbox/sharedbox.conf; keep removes this file)\n"
-                 "Package: snapd\nPin: release a=*\nPin-Priority: -10\n")
-APT_ENV = {"DEBIAN_FRONTEND": "noninteractive", "PATH": "/usr/sbin:/usr/bin:/sbin:/bin"}
-
-
-def snap_setting():
-    v = tune_setting("TUNE_SNAP", "auto")
-    return {"0": "keep", "no": "keep", "off": "keep", "1": "remove", "yes": "remove"}.get(v, v)
-
-
-def snapd_installed():
-    try:
-        r = subprocess.run(["dpkg-query", "-W", "-f=${Status}", "snapd"], capture_output=True, text=True, timeout=10)
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    return r.returncode == 0 and r.stdout.strip().endswith(" installed")
-
-
-def installed_snaps():
-    """Snap names from the files snapd keeps (name_revision.snap): works with snapd stopped, where `snap list`
-    hangs."""
-    try:
-        files = os.listdir(SNAP_DIR)
-    except OSError:
-        return []
-    return sorted({f.rsplit("_", 1)[0] for f in files if f.endswith(".snap") and "_" in f})
-
-
-def snap_user_snaps():
-    return [n for n in installed_snaps() if not SNAP_SEEDED.match(n)]
-
-
-def apt_purge_plan(pkg):
-    """Packages `apt-get purge pkg` would take with it (besides pkg), or None if apt can't say."""
-    try:
-        r = subprocess.run(["apt-get", "-s", "purge", pkg], capture_output=True, text=True, timeout=120, env=APT_ENV)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if r.returncode != 0:
-        return None
-    return [ln.split()[1] for ln in r.stdout.splitlines() if ln.startswith(("Purg ", "Remv ")) and ln.split()[1] != pkg]
-
-
-def apt_keep_dependencies(metas):
-    """Mark what removed metapackages pulled in as manually installed, so a later `apt autoremove` doesn't treat
-    the rest of the server (openssh, cron, ...) as unused once the metapackage is gone."""
-    deps = set()
-    for m in metas:
-        try:
-            r = subprocess.run(["apt-cache", "depends", "--installed", "--no-suggests", "--no-conflicts",
-                                "--no-breaks", "--no-replaces", "--no-enhances", m],
-                               capture_output=True, text=True, timeout=60, env=APT_ENV)
-        except (OSError, subprocess.TimeoutExpired):
-            continue
-        for ln in r.stdout.splitlines():
-            parts = ln.split()
-            if len(parts) == 2 and parts[0].rstrip(":") in ("Depends", "PreDepends", "Recommends") \
-                    and not parts[1].startswith("<"):
-                deps.add(parts[1])
-    deps.discard("snapd")
-    if deps:
-        subprocess.run(["apt-mark", "manual", *sorted(deps)], capture_output=True, text=True, env=APT_ENV)
-    return deps
-
-
-def apply_snap():
-    want = snap_setting()
-    if want == "keep":
-        if read(SNAP_PIN, "") == SNAP_PIN_BODY.strip():
-            os.unlink(SNAP_PIN)
-        return "snap: kept (TUNE_SNAP=keep)"
-    if not snapd_installed():
-        write_if_changed(SNAP_PIN, SNAP_PIN_BODY)
-        return "snap: not installed"
-    extra = snap_user_snaps()
-    if extra and want != "remove":
-        return f"snap: kept, these snaps are installed: {', '.join(extra)} (TUNE_SNAP=remove removes them)"
-    plan = apt_purge_plan("snapd")
-    if plan is None:
-        return "snap: apt couldn't plan removing snapd (dpkg busy?), will retry at the next boot"
-    metas = [p for p in plan if p.startswith("ubuntu-")]
-    others = [p for p in plan if p not in metas]
-    if others:
-        return f"snap: kept, removing snapd would also remove {', '.join(others)}"
-    apt_keep_dependencies(metas)
-    r = subprocess.run(["apt-get", "-y", "-o", "DPkg::Lock::Timeout=120", "purge", "snapd"],
-                       capture_output=True, text=True, env=APT_ENV)
-    if r.returncode != 0 or snapd_installed():
-        return f"snap: removing snapd failed: {(r.stderr or r.stdout).strip()[-200:]}"
-    write_if_changed(SNAP_PIN, SNAP_PIN_BODY)
-    gone = installed_snaps()
-    return "snap: removed snapd" + (f" and {', '.join(sorted(set(extra)))}" if extra else "") \
-        + (f"; leftover snap files: {', '.join(gone)}" if gone else "")
-
-
-def check_snap():
-    if not os.path.exists(DPKG_QUERY):
-        return []
-    want = snap_setting()
-    if want == "keep" or not snapd_installed():
-        return []
-    extra = snap_user_snaps()
-    if extra and want != "remove":
-        return [finding("snap (Ubuntu's second package system)", False, "snaps installed: " + ", ".join(extra),
-                        "removed",
-                        "snapd runs a daemon, mounts every snap revision and refreshes on its own schedule; "
-                        "treehouse removes it by itself only when nothing but Ubuntu's seeded snaps is installed. "
-                        "If nobody uses these, set TUNE_SNAP=remove", "owner")]
-    return [finding("snap removed", False, "installed", "removed (TUNE_SNAP)",
-                    "unused here: a daemon, loop mounts and AppArmor profiles for snaps nobody runs, and `snap` "
-                    "commands hang when its socket is off. Removed at the next treehouse update or restart",
-                    "treehouse")]
-
-
-CHECKS += [check_snap]
-
-
 # Backups (lib/sharedbox-backup, BACKUP_DIR): an owner choice, since it needs a second drive.
 BACKUP_STATE = "/var/lib/sharedbox/backup.json"
 
@@ -3288,137 +2622,6 @@ def check_backup_serve(now=None, active=None, ip=None):
 CHECKS += [check_backup, check_backup_serve]
 
 
-# Distro updates (Debian/Ubuntu unattended-upgrades). APT_UPDATES=all (default) also installs the -updates pocket
-# (bug and performance fixes) next to -security; security = security only. UPDATE_REBOOT=night (default): an update
-# that needs a restart gets one the same night at REBOOT_TIME, through the scheduled reboot's path, which waits for
-# agents that are mid-turn (up to 2 hours); unattended-upgrades' own reboot is switched off because it restarts at
-# once, mid-turn or not. off: such updates wait for the next scheduled reboot.
-APT_UPDATES_CONF = "/etc/apt/apt.conf.d/60-sharedbox-updates"
-UU_CONF = "/etc/apt/apt.conf.d/50unattended-upgrades"
-
-
-def apt_updates_body(updates, reboot):
-    body = (f"// {MANAGED.lstrip('# ')}: APT_UPDATES={updates}, UPDATE_REBOOT={reboot} (/etc/sharedbox/sharedbox.conf)\n"
-            "// restarts that updates need: sharedbox-update-reboot.timer, which waits for agents mid-turn\n"
-            'Unattended-Upgrade::Automatic-Reboot "false";\n')
-    if updates == "all":
-        body += 'Unattended-Upgrade::Allowed-Origins {\n\t"${distro_id}:${distro_codename}-updates";\n};\n'
-    return body
-
-
-def update_settings():
-    u = tune_setting("APT_UPDATES", "all")
-    r = tune_setting("UPDATE_REBOOT", "night")
-    return (u if u in ("all", "security") else "all"), (r if r in ("night", "off") else "night")
-
-
-def apply_updates():
-    if not os.path.exists(UU_CONF):
-        return "updates: no unattended-upgrades here, skipped"
-    updates, reboot = update_settings()
-    changed = write_if_changed(APT_UPDATES_CONF, apt_updates_body(updates, reboot))
-    return (f"updates: security{' + bug fixes' if updates == 'all' else ''}, restarts "
-            + ("at night once agents are done" if reboot == "night" else "at the scheduled reboot")
-            + (" (updated)" if changed else ""))
-
-
-def check_updates():
-    if not os.path.exists(UU_CONF):
-        return []
-    updates, reboot = update_settings()
-    ok = read(APT_UPDATES_CONF, "") == apt_updates_body(updates, reboot).strip()
-    return [finding("update restarts wait for agents", ok, "set" if ok else "not set", APT_UPDATES_CONF,
-                    "unattended-upgrades restarts the machine right after an update, killing agents mid-turn; "
-                    "treehouse restarts it at night once they're done", "treehouse")]
-
-
-# Realtek USB Wi-Fi (rtw88: RTL8821CU, RTL8822BU, ...): its deep power saving drops the link every few minutes on a
-# machine that is always on. Takes effect the next time the driver loads (re-plug or restart).
-WIFI_MODPROBE = "/etc/modprobe.d/60-sharedbox-wifi.conf"
-WIFI_MODPROBE_BODY = f"{MANAGED}: Realtek USB Wi-Fi keeps its link (no deep power saving)\noptions rtw88_core disable_lps_deep=y\n"
-
-
-def kernel_module_exists(name):
-    rel = os.uname().release
-    for root in (f"/lib/modules/{rel}", f"/usr/lib/modules/{rel}"):
-        for _dirpath, _dirs, files in os.walk(os.path.join(root, "kernel", "drivers", "net", "wireless")):
-            if any(f.split(".")[0] == name for f in files):
-                return True
-    return False
-
-
-def apply_wifi_power():
-    if not kernel_module_exists("rtw88_core"):
-        return "Realtek Wi-Fi power saving: no rtw88 driver, skipped"
-    return "Realtek Wi-Fi: deep power saving off" + (" (from the next driver load)"
-                                                    if write_if_changed(WIFI_MODPROBE, WIFI_MODPROBE_BODY) else "")
-
-
-# T3's built-in browser (chrome-headless-shell, under ~/.t3/tools) needs a user namespace for Chrome's sandbox; Ubuntu
-# (kernel.apparmor_restrict_unprivileged_userns=1) only allows that to programs with an AppArmor profile. Same profile
-# T3's own `t3 browser setup` writes (it needs root, which agents don't have).
-T3_BROWSER_PROFILE = "/etc/apparmor.d/t3-chrome-headless-shell"
-T3_BROWSER_BODY = ("# Written by treehouse (same as `t3 browser setup`): lets T3 Code's headless browser use Chrome's "
-                   "sandbox.\nabi <abi/4.0>,\ninclude <tunables/global>\n\n"
-                   "profile t3-chrome-headless-shell /**/tools/chrome-headless-shell/*/*/chrome-headless-shell "
-                   "flags=(unconfined) {\n  userns,\n\n  include if exists <local/t3-chrome-headless-shell>\n}\n")
-USERNS_RESTRICT = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns"
-
-
-def apply_t3_browser():
-    if read(USERNS_RESTRICT) != "1" or not os.path.isdir(os.path.dirname(T3_BROWSER_PROFILE)):
-        return "T3 browser: nothing to allow here"
-    if os.path.exists(T3_BROWSER_PROFILE) and "chrome-headless-shell" in read(T3_BROWSER_PROFILE):
-        return "T3 browser: sandbox allowed"
-    write_if_changed(T3_BROWSER_PROFILE, T3_BROWSER_BODY)
-    r = subprocess.run(["apparmor_parser", "-r", T3_BROWSER_PROFILE], capture_output=True, text=True)
-    return "T3 browser: sandbox allowed" + ("" if r.returncode == 0 else f" (loads at the next restart: {r.stderr.strip()[:80]})")
-
-
-def check_t3_browser():
-    if read(USERNS_RESTRICT) != "1":
-        return []
-    ok = "chrome-headless-shell" in read(T3_BROWSER_PROFILE, "")
-    return [finding("T3's browser can use its sandbox", ok, "allowed" if ok else "blocked by AppArmor",
-                    T3_BROWSER_PROFILE, "T3's built-in browser (page previews, screenshots) fails to start without it",
-                    "treehouse")]
-
-
-# Files an earlier hand setup wrote that treehouse now manages under its own names (exact copies only; anything
-# edited since is left alone). OOM: sshd's -900 was handed down to every SSH login; oomd on system.slice could stop
-# the dashboard or dockerd, and swap is earlyoom's job.
-HAND_MADE_SETUP = {
-    **{f"/etc/systemd/system/{u}.service.d/{n}": ["[Service]", "OOMScoreAdjust=-900"]
-       for u in ("ssh", "tailscaled", "docker", "containerd") for n in ("90-oom-protect.conf", "oom-protect.conf")},
-    "/etc/systemd/system/system.slice.d/90-oom-protect.conf": ["[Slice]", "ManagedOOMMemoryPressure=kill",
-                                                               "ManagedOOMMemoryPressureLimit=80%"],
-    "/etc/systemd/system/-.slice.d/90-oom-protect.conf": ["[Slice]", "ManagedOOMSwap=kill"],
-    "/etc/systemd/system/user-.slice.d/50-limits.conf": ["[Slice]", "MemoryHigh=20G", "MemoryMax=24G",
-                                                         "TasksMax=4096"],
-    "/etc/apt/apt.conf.d/52auto-reboot": ['Unattended-Upgrade::Automatic-Reboot "true";',
-                                          'Unattended-Upgrade::Automatic-Reboot-Time "04:00";'],
-    "/etc/apt/apt.conf.d/52-treehouse-updates": [
-        "// Managed for fleet maintenance: install distro -updates (bugfix/perf) alongside -security",
-        "Unattended-Upgrade::Allowed-Origins {", '"${distro_id}:${distro_codename}-updates";', "};"],
-    "/etc/ssh/sshd_config.d/50-keepalive.conf": ["ClientAliveInterval 20", "ClientAliveCountMax 6"],
-    "/etc/modprobe.d/rtw88-nolps.conf": ["options rtw88_core disable_lps_deep=y"],
-}
-
-
-def apply_hand_made_setup():
-    # each one only goes once treehouse's own copy is in place (the steps above run first)
-    keep = {p: w for p, w in HAND_MADE_SETUP.items()
-            if not (p.startswith("/etc/apt/") and not os.path.exists(APT_UPDATES_CONF))
-            and not (p.startswith("/etc/modprobe.d/") and not os.path.exists(WIFI_MODPROBE))}
-    gone = remove_hand_made(keep)
-    if any(p.startswith("/etc/systemd/") for p in gone):
-        subprocess.run(["systemctl", "daemon-reload"], capture_output=True)
-    return "hand setups: " + (f"replaced {len(gone)} file(s) treehouse now manages" if gone else "none left")
-
-
-CHECKS += [check_updates, check_t3_browser]
-
-
 # Heavy jobs can't take the machine or the agents down with them (bin/sharedbox-docker, -heavy, -agent-guard):
 # - `docker` (/usr/local/bin, ahead of /usr/bin): test/build containers wait for one of DOCKER_JOB_SLOTS (auto: one per
 #   6 GB of RAM) and get a memory ceiling (DOCKER_JOB_MEM, auto: a quarter of the RAM), so twenty parallel test
@@ -3530,39 +2733,14 @@ def check_jobs():
 CHECKS += [check_jobs]
 
 
-def apply_policy_rc_d():
-    """A package-request run cut off by a restart leaves its policy-rc.d behind (sbcommon.remove_stale_policy_rc_d)."""
-    sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", HERE))
-    import sbcommon as sb
-    return ("package installs: removed a leftover that blocked service restarts" if sb.remove_stale_policy_rc_d()
-            else "package installs: nothing left over")
-
-
-# On NixOS these are the NixOS module's job (nix/parts/*.nix): the files they would write are generated and
-# read-only there, or they configure apt, GRUB or AppArmor, which a NixOS machine doesn't have.
-NIXOS_CONFIG_STEPS = {
-    "apply_swap", "apply_zswap", "apply_watchdog", "<lambda>", "apply_kvm_rule", "apply_mitigations",
-    "apply_kdump", "apply_sata_lpm", "apply_journald", "apply_nic", "apply_nofile", "apply_ssh", "apply_oom_keep",
-    "apply_git", "apply_snap", "apply_updates", "apply_wifi_power", "apply_t3_browser", "apply_hand_made_setup",
-    "apply_policy_rc_d", "apply_tailscale_autoupdate",
-}
-
-
 def cmd_apply(a):
     if os.geteuid() != 0:
         sys.exit("sharedbox-tune apply: needs root (install.sh and sharedbox-tune.service run it)")
-    steps = (apply_swap, apply_zswap, apply_watchdog,   # swap first: zswap only does anything with swap
-             lambda: apply_earlyoom(install=a.install), apply_kvm, apply_kvm_rule, apply_mitigations, apply_kdump,
-             apply_sata_lpm, apply_journald, apply_nic, apply_nofile, apply_agent_env, apply_agent_caches,
-             apply_cpu_latency, apply_git, apply_docker_pasta, apply_fstrim_schedule, apply_ssh, apply_oom_keep,
-             apply_lru_ttl, apply_governor, apply_thp_defrag, apply_snap, apply_jobs, apply_updates,
-             apply_wifi_power, apply_t3_browser, apply_hand_made_setup, apply_policy_rc_d, apply_firmware,
-             apply_console_blank, apply_pci_pm, apply_tailscale_autoupdate)
-    nixos = sbunits is not None and sbunits.dropin_mode()
-    for step in steps:
-        if nixos and getattr(step, "__name__", "") in NIXOS_CONFIG_STEPS:
-            print(f"{step.__name__[len('apply_'):]}: set by the NixOS configuration (treehouse's module)")
-            continue
+    # the rest (swap, zswap, watchdog, earlyoom, udev rules, limits, sshd, git, ...) is the NixOS configuration's:
+    # nix/parts/*.nix
+    for step in (apply_kvm, apply_agent_env, apply_agent_caches, apply_cpu_latency, apply_docker_pasta,
+                 apply_fstrim_schedule, apply_lru_ttl, apply_governor, apply_thp_defrag, apply_jobs, apply_firmware,
+                 apply_console_blank, apply_pci_pm):
         try:
             print(step())
         except (OSError, subprocess.SubprocessError) as e:
@@ -3647,7 +2825,7 @@ def main():
     x.add_argument("--json", action="store_true")
     x.set_defaults(fn=cmd_check)
     x = s.add_parser("apply")
-    x.add_argument("--install", action="store_true", help="may install packages (earlyoom); install.sh passes it")
+    x.add_argument("--install", action="store_true", help="no effect any more; install.sh passes it")
     x.set_defaults(fn=cmd_apply)
     x = s.add_parser("power", help="watts, package idle states and what blocks them (root samples; others see "
                                    "the last sample)")
