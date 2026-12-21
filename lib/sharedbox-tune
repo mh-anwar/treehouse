@@ -261,7 +261,10 @@ def cpu_mode():
     """TUNE_CPU_GOVERNOR -> what to set: "boost" (HWP: powersave + EPP 64 + dynamic boost), "performance", another
     governor name, or "off". auto (the default): boost on HWP CPUs, performance on the others (older CPUs without HWP
     ramp up slowly from a low clock, and their idle cores already sit in deep C-states under performance). boost on a
-    CPU without HWP falls back to performance."""
+    CPU without HWP falls back to performance. Measured 2026-12-21 at idle (package watts, `sharedbox-tune bench`
+    after-idle median): i7-4790 performance 1.5 W / 25 ms vs schedutil 2.9 W / 28 ms; i7-13700 EPP 64 6.7 W / 21 ms
+    vs balance_performance 5.9 W / 28.5 ms vs performance 8.6 W / 15 ms; i7-8700 EPP 64 1.1 W / 25.5 ms vs
+    balance_performance 1.6 W / 25.5 ms vs performance 2.5 W / 21 ms."""
     want = tune_setting("TUNE_CPU_GOVERNOR", "auto")
     if want in ("0", "no", "off"):
         return "off"

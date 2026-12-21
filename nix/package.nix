@@ -34,6 +34,11 @@ stdenvNoCC.mkDerivation {
   postFixup = ''
     patchShebangs --host $out/lib/sharedbox $out/share/treehouse/src/lib $out/share/treehouse/src/bin \
       $out/share/treehouse/src/install.sh
+    # treehouse's modules compiled once, here: the store is read-only, so without this every run of every timer
+    # (several a minute) compiles each module it imports again (measured: ~0.1 s of CPU per fed-sync run, on
+    # top of the run's own work). Other distros write __pycache__ beside the modules at the first root run.
+    # unchecked-hash: a store path never changes, so Python needn't compare it with the source.
+    ${python3}/bin/python3 -m compileall -q -j 0 --invalidation-mode unchecked-hash $out/lib/sharedbox
   '';
   meta = {
     description = "treehouse: a fast, shared machine for AI coding agents";

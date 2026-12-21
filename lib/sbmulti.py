@@ -54,7 +54,18 @@ AUTO_PREP = [("pnpm-lock.yaml", "pnpm install --frozen-lockfile --prefer-offline
              ("uv.lock", "uv sync --frozen"), ("poetry.lock", "poetry install --no-interaction")]
 REMOTE_BEAT = 1.5   # another machine must have this many times our free capacity...
 REMOTE_MIN = 1.0    # ...and at least this many free (speed-weighted) cores more, to be worth a sync
-_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+class _DirectOpener:
+    """urllib straight to the tailnet, never a proxy. Built at the first request, not at import: building it loads
+    the TLS CA bundle (~12 ms of CPU), which every per-minute timer that only imports this module paid on each run."""
+    _opener = None
+
+    def open(self, *args, **kwargs):
+        if _DirectOpener._opener is None:
+            _DirectOpener._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        return _DirectOpener._opener.open(*args, **kwargs)
+
+
+_OPENER = _DirectOpener()
 
 
 # ---------- load ----------

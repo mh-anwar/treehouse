@@ -9,6 +9,10 @@ Before=shutdown.target
 
 [Service]
 Type=oneshot
+# no Wi-Fi radio at all (no wireless phy, no wlan rfkill switch): nothing could be on standby, so the check is skipped
+# for the cost of one shell instead of a Python start every 15 s. The timer keeps firing (a skipped start re-arms
+# OnUnitActiveSec), so a USB Wi-Fi plugged in later is checked from the next tick on.
+ExecCondition=/bin/sh -c 'for d in /sys/class/ieee80211/* /sys/class/rfkill/rfkill*; do case "$$d" in */ieee80211/phy*) exit 0 ;; esac; [ "$$(cat "$$d/type" 2>/dev/null)" = wlan ] && exit 0; done; exit 1'
 ExecStart=/usr/lib/sharedbox/sharedbox-wifi-guard check
 SyslogIdentifier=sharedbox-netguard
 LogLevelMax=warning
