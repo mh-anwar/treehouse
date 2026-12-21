@@ -135,6 +135,19 @@ class Wrapper(unittest.TestCase):
         env = dict(self.env, TREEHOUSE_DOCKER_EXPRESS="1")
         self.assertEqual(self.run_docker("run", "--rm", "alpine", env=env).returncode, 0)
 
+    def test_never_runs_itself_as_the_real_docker(self):
+        # where /usr/bin/docker resolves to the wrapper itself (envfs answers it from the caller's PATH), exec'ing it
+        # looped forever: such a candidate is skipped
+        loop = os.path.join(self.d, "loop-docker")
+        os.symlink(os.path.join(BIN, "sharedbox-docker"), loop)
+        env = dict(self.env, TREEHOUSE_REAL_DOCKER=loop)
+        r = self.run_docker("ps", env=env)
+        if any(os.access(p, os.X_OK) for p in ("/usr/bin/docker", "/run/current-system/sw/bin/docker", "/bin/docker")):
+            self.assertNotIn("isn't installed", r.stderr)
+        else:
+            self.assertEqual(r.returncode, 127)
+            self.assertIn("isn't installed", r.stderr)
+
     def test_auto_sizes_match_python(self):
         with open(self.conf, "w") as f:
             f.write("DOCKER_JOB_SLOTS=auto\n")
