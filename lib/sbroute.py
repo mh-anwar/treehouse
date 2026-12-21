@@ -62,6 +62,7 @@ FAILS_AGREE = 2        # failing runs that matched before a failure there is bel
 COPY_MAX = 6 << 30     # a project bigger than this with its dependencies isn't copied
 DISK_FREE = 0.15       # no new copy on a machine with less of its disk free
 SLOTS = 3              # copies of one project kept per machine, so several checks of it can run there at once
+ROOM = 4.0             # free (speed-weighted) cores that let a machine finish as soon as it did in the comparison
 SENT_LAG_S = 45        # work just sent somewhere isn't in that machine's load yet
 SERVE = os.environ.get("TREEHOUSE_ROUTE_SERVE") or "/usr/lib/sharedbox/sharedbox-route"   # (the variable: tests)
 
@@ -830,6 +831,14 @@ def rooms(cfg, job, mem):
     return rows, me
 
 
+def choose(rows, good, me):
+    """The machine for a command that was compared on the machines in good, where it was faster than here: the roomiest
+    of them that is as free as it was then, even when this machine is idle too; else one with clearly more room."""
+    rows = [r for r in rows if r["here"] or r["name"] in good]
+    free = [r for r in rows if not r["here"] and r["ok"] and r["score"] >= ROOM]
+    return max(free, key=lambda r: r["score"])["name"] if free else sbmulti.pick(rows, me)
+
+
 def write_all(fd, data):
     while data:
         data = data[os.write(fd, data):]
@@ -924,7 +933,7 @@ def main_run(local, argv):
     rc = None
     try:
         rows, me = rooms(cfg, job, mem)
-        name = sbmulti.pick([r for r in rows if r["here"] or r["name"] in good], me)
+        name = choose(rows, good, me)
         if name == me and sbmulti.pick([r for r in rows if not tried(rec, r["name"], around, now)], me) != me:
             sys.exit(run_and_learn(job, mem, local, here_env, around))    # room on a machine it doesn't know yet
         if name != me:
@@ -1091,6 +1100,8 @@ def main_learn(path, only=""):
             r["here"] = r.get("here") or [round(d["s"], 1)]
             r.setdefault("machines", {})[row["name"]] = out
             if out["clean"]:
+                if d["rc"]:      # it failed the same way in both runs there
+                    r["fails_agree"] = max(FAILS_AGREE, r.get("fails_agree", 0))
                 r["skips"] = dict(list((r.get("skips") or {}).items())[-50:], **{job.exact: skips(d["text"])})
         mem.command(job.key, note)
         return dict(out, machine=row["name"], here=round(d["s"], 1))

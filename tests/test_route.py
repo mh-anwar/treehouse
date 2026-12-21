@@ -149,6 +149,15 @@ class Compare(unittest.TestCase):
         self.assertTrue(r.compare("pure", (1, "a.ts(1,2): error TS1\n"), (1, "a.ts(1,3): error TS1\n")))
         self.assertTrue(r.compare("test", (0, "all fine"), (0, "all good")), "no counts: the whole output counts")
 
+    def test_choose(self):
+        def row(name, score, ok=True):
+            return {"name": name, "score": score, "ok": ok, "here": name == "oakbox"}
+        rows = [row("oakbox", 7.0), row("birchbox", 6.5), row("elmbox", 20.0)]
+        self.assertEqual(r.choose(rows, ["birchbox"], "oakbox"), "birchbox", "known faster and free: goes, idle here or not")
+        self.assertEqual(r.choose([row("oakbox", 7.0), row("birchbox", 2.0)], ["birchbox"], "oakbox"), "oakbox")
+        self.assertEqual(r.choose([row("oakbox", 0.5), row("birchbox", 2.0)], ["birchbox"], "oakbox"), "birchbox")
+        self.assertEqual(r.choose([row("oakbox", 0.5), row("birchbox", 9.0, False)], ["birchbox"], "oakbox"), "oakbox")
+
     def test_believe(self):
         self.assertEqual(r.believe("test", {}, "x", 0, "5 passed"), "")
         self.assertTrue(r.believe("test", {}, "x", 1, "1 failed"), "a failure there is confirmed here")
