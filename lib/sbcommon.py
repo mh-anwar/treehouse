@@ -225,12 +225,10 @@ DEFAULTS = {
     # another T3 of the owner's account for the public site to open and sign in to instead: its port and its home folder,
     # "3775 /home/old" (a T3 that moved here from another machine). The one on OWNER_T3_PORT stays as it is. Empty: that one
     "OWNER_SITE_T3": "",
-    # the owner's "Update treehouse" button installs the latest commit of UPDATE_BRANCH from this git checkout
+    # this machine's checkout of treehouse, if it has one: where the owner's crash fixer works (lib/sbcrash.py)
     "UPDATE_SOURCE": "",
-    "UPDATE_BRANCH": "main",
-    # every night ~02:30 install the newest release (vX.Y.Z tag) of UPDATE_SOURCE's origin when it moved forward:
-    # tested first, checked after, the previous version put back if anything fails (lib/sharedbox-update).
-    # 0 = only the button. UPDATE_FOLLOW=nightly: nightly test releases too; =branch: every new commit of origin/UPDATE_BRANCH
+    # every night ~02:30 the newest release on GitHub when it is newer (lib/sharedbox-update). 0 = only the owner's
+    # "Update treehouse" button. UPDATE_FOLLOW=nightly: the nightly test releases of main too
     "AUTO_UPDATE": "1",
     # automatic backups (lib/sbbackupauto.py). Empty = nobody chose, the same as off: a machine from before this
     # setting keeps what it has. New installs start with "on" (etc/sharedbox.conf)

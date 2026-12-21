@@ -8,7 +8,7 @@ Capture (every machine, always on, nothing leaves the machine):
 Root's tick turns them into incident folders in INCIDENTS, one per crash (its dedupe key), readable by the owner.
 
 Fix (only the owner, only on the machine whose treehouse source checkout, UPDATE_SOURCE, is a T3 project there;
-elsewhere UPDATE_SOURCE is just the nightly update's checkout): the owner's tick copies this machine's new
+elsewhere it's empty or just a checkout): the owner's tick copies this machine's new
 incidents into their home, fetches the other machines' over federation SSH (`box _portal crash-list`; one copy
 per machine, combined into one incident per crash), and hands each and hands each to ONE standing T3 thread, "Crashes on <machine>" (`t3 thread send`;
 started once, on the provider and model they chose with `box crash agent`), with a prompt that points it at the
