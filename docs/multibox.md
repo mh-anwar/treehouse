@@ -95,7 +95,7 @@ off for one account.
 - **Copying**: rsync into `~/.sharedbox/mirror/`, dependencies exactly as they are here; never `.env*`, keys, tokens or
   credential files, and only listed environment variables.
 - **When something goes wrong**: the far side writes the exit code down itself. Without it (machine gone, link cut, copy
-  failed, stopped for memory) the command runs here. A test run that fails there, or skips tests this command wasn't
+  failed, stopped for memory) the command runs here. A command that fails there, or skips tests it wasn't
   known to skip, runs here before its result is shown, until failures have matched twice.
 - **Files back**: only those the command changed; one that changed here meanwhile is kept and the other written next to
   it as `FILE.treehouse-remote`.

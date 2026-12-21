@@ -156,7 +156,8 @@ class Compare(unittest.TestCase):
         self.assertTrue(r.believe("test", {"fails_agree": 9}, "x", 137, ""))
         self.assertTrue(r.believe("test", {}, "x", 0, "5 passed | 2 skipped"))
         self.assertEqual(r.believe("test", {"skips": {"x": 2}}, "x", 0, "5 passed | 2 skipped"), "")
-        self.assertEqual(r.believe("pure", {}, "x", 2, "error TS1"), "")
+        self.assertTrue(r.believe("pure", {}, "x", 2, "error TS1"), "a file the copy lacks would look like this")
+        self.assertEqual(r.believe("pure", {"fails_agree": 2}, "x", 2, "error TS1: 3 skipped"), "")
         self.assertTrue(r.believe("pure", {}, "x", 127, "not found"))
 
     def test_usable(self):

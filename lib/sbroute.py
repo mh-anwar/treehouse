@@ -12,7 +12,7 @@ A wrong answer is far worse than a slow one, so nothing moves on a guess:
 - Same surroundings. The far side runs the command at the same path, under the same account and machine name, with the
   same tool versions, in a private /tmp, home and network: a database or server of that machine can't be reached, so a
   test that needs one here fails the comparison instead of passing by accident (sandbox_argv).
-- Confirm surprises. A test run that fails there, or skips tests this exact command wasn't seen to skip, runs again
+- Confirm surprises. A command that fails there, or skips tests this exact command wasn't seen to skip, runs again
   here before anyone sees a result, until failures have proved to agree too (believe).
 - Lost is not failed. The far side reports the exit code itself; without that report (machine gone, link cut, killed
   for memory) the command runs here. ssh's, the sandbox's or the network helper's exit code is never used.
@@ -393,13 +393,11 @@ def tried(rec, machine, around, now):
 
 def believe(kind, rec, exact, rc, text):
     """"" when a far run's result can be handed over as it is, else why it runs here first."""
-    if kind == "pure":
-        return "" if rc < 126 else f"it ended with {rc} there"
     if rc >= 126:
         return f"it ended with {rc} there"
     if rc and rec.get("fails_agree", 0) < FAILS_AGREE:
         return "it failed there"
-    n = skips(text)
+    n = skips(text) if kind == "test" else 0
     if n and n != (rec.get("skips") or {}).get(exact, 0):
         return "it skipped tests there"
     return ""
@@ -986,6 +984,7 @@ def run_there(job, mem, rec, row, local, here_env):
         r["here"] = [*(r.get("here") or []), round(hs, 1)][-3:]
         if diff:
             r["machines"][name].update(clean=False, why=diff, at=time.time())
+            r["fails_agree"] = 0
             return
         if hrc:
             r["fails_agree"] = r.get("fails_agree", 0) + 1
