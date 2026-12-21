@@ -200,13 +200,14 @@ lib.mkIf cfg.enable (lib.mkMerge [ {
   systemd.services.treehouse-save-subids = {
     description = "treehouse: remember subordinate ids of accounts made at runtime";
     serviceConfig.Type = "oneshot";
-    path = [ pkgs.getent pkgs.coreutils pkgs.gnugrep ];
+    path = [ pkgs.getent pkgs.coreutils pkgs.diffutils pkgs.gnugrep ];
     script = ''
       mkdir -p /var/lib/treehouse
       for kind in subuid subgid; do
         [ -f /etc/$kind ] || continue
-        tmp=$(mktemp)
-        [ -f /var/lib/treehouse/$kind.runtime ] && cat /var/lib/treehouse/$kind.runtime > "$tmp"
+        keep=/var/lib/treehouse/$kind.runtime
+        tmp=$(mktemp "$keep.XXXXXX")
+        [ -f "$keep" ] && cat "$keep" > "$tmp"
         while IFS=: read -r name start count; do
           uid=$(getent passwd "$name" | cut -d: -f3)
           # every account made at runtime or carried over (friends from 2000, other people's accounts from 1000),
@@ -214,7 +215,15 @@ lib.mkIf cfg.enable (lib.mkMerge [ {
           [ -n "$uid" ] && [ "$uid" -ge 1000 ] && [ "$uid" -le 59999 ] && [ "$name" != ${lib.escapeShellArg cfg.owner} ] || continue
           grep -q "^$name:" "$tmp" || echo "$name:$start:$count" >> "$tmp"
         done < /etc/$kind
-        install -m 0644 "$tmp" /var/lib/treehouse/$kind.runtime; rm -f "$tmp"
+        # on the disk before it replaces the old copy: this runs right after every switch, and a crash or power cut
+        # in the next seconds would otherwise leave an empty file, and those accounts without their ranges for good
+        if cmp -s "$tmp" "$keep"; then
+          rm -f "$tmp"
+        else
+          chmod 0644 "$tmp"
+          sync "$tmp"
+          mv -f "$tmp" "$keep"
+        fi
       done
     '';
   };
