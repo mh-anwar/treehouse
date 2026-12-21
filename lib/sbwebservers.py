@@ -12,7 +12,7 @@ import sbrunning
 import sbwebcore as core
 from sbwebassets import SRV_JS
 from sbwebcore import CFG, PUBLIC, SERVER_RE, box_ip, here_name
-from sbwebhtml import NO_SLOT, ago_text, ask, hidden, plural, size, tok_of
+from sbwebhtml import NO_SLOT, ago_text, ask, card_head, hidden, plural, size, tok_of
 from sbwebstats import friend_limits, mem_limit
 from sbwebmachines import box_summary
 
@@ -136,7 +136,7 @@ def running_section(name, rec, st, btn, slot=None):
     What a Stop did shows at the top of this card (slot)."""
     e = html.escape
     items = st.get("running")
-    out = ["<div class='blk' id='running' data-card='running'><h2>Running for you</h2><section class='sec'>",
+    out = [card_head("running", "Running for you"),
            (slot or NO_SLOT)("running")]
     lim = friend_limits(rec) if rec and rec.get("uid") is not None else {"mem_low": None, "mem_max": None}
     for k in oom_notes(name):
@@ -191,7 +191,7 @@ def cleanup_section(st, btn, slot=None):
     if not items and not done:
         return ""
     acting = v.get("mode") == "act" and not v.get("hackathon")
-    out = ["<div class='blk' id='cleanup' data-card='cleanup'><h2>Left behind</h2><section class='sec'>",
+    out = [card_head("cleanup", "Left behind"),
            (slot or NO_SLOT)("cleanup"),
            f"<p class='sub' style='margin:0 0 14px'>{e(cleanup_mode_text(str(v.get('mode') or 'report'), bool(v.get('hackathon'))))}</p>"]
     rows = []
@@ -418,7 +418,7 @@ def servers_section(st, shared, btn, base="", own_public=True, slot=None):
         return (f'<a href="{e(pu)}" target="_blank" rel="noopener">{e(pu)}</a>'
                 f' <span class="mut">· <a href="{e(u)}" target="_blank" rel="noopener" class="mut">private link (Tailscale)</a></span>')
 
-    out = ["<div class='blk' id='servers' data-card='servers'><h2>Your servers</h2><section class='sec'>", slot("servers")]
+    out = [card_head("servers", "Your servers"), slot("servers")]
     mine = st.get("servers")
     if mine is None:
         out.append("<p class='mut'>Couldn't load your servers just now.</p>")

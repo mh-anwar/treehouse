@@ -13,7 +13,7 @@ import sbwebevents
 import sbwebstats
 from sbwebassets import DASH_JS
 from sbwebcore import CFG, here_name
-from sbwebhtml import ago_text, page, size
+from sbwebhtml import ago_text, meter_color, page, size
 from sbwebstats import (
     RANGES, avg, bucket, fmt_cores, friend_limits, last_val, mem_limit, nice_max, peak, private_users,
     real_disk, sample_step, spark, svg_chart, user_series)
@@ -148,7 +148,7 @@ def you_strip(name, rec, st, btn, rng="24h", base=""):
 
     def bar(used, cap):
         pct = min(100, 100 * (used or 0) / cap) if cap else 0
-        color = "var(--bad)" if pct > 90 else "var(--warn)" if pct > 70 else "var(--acc)"
+        color = meter_color(pct)
         return f'<div class="bar"><i style="width:{pct:.1f}%;background:{color}"></i></div>'
 
     def stat(label, v, sub):

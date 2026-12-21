@@ -14,8 +14,8 @@ import sbwebcore as core
 from sbwebassets import START_JS
 from sbwebcore import BRAND, CF, CFG, PUBLIC, SERVER_RE, box_ip, existing_account, here_name, many_machines, token_for
 from sbwebhtml import (
-    CHECK, NO_SLOT, Slot, archive_text, ask, display_names, limits_text, link_btn, notice, owner_link, page,
-    plural, portal_btn, safe_url, size)
+    CHECK, NO_SLOT, Slot, archive_text, ask, card_head, display_names, limits_text, link_btn, notice, owner_link,
+    page, plural, portal_btn, safe_url, size)
 from sbwebevents import events_section
 from sbwebmachines import machines_tab, power_confirm_card, power_unconfirmed_card
 from sbwebusage import activity_section, you_strip
@@ -301,7 +301,7 @@ def glossary_section():
 def needs_section(items, slot=None):
     if not items and not (slot and slot.card == "needs" and slot.body):
         return ""
-    return ("<div class='blk' id='needs' data-card='needs'><h2>Needs you</h2><section class='sec needs'>"
+    return (card_head("needs", "Needs you", "sec needs")
             + (slot or NO_SLOT)("needs") + ("<ul class='rows'>" + "".join(
                 f"<li><span class='d'>{d}</span><span class='a'>{a}</span></li>" for d, a in items) + "</ul>"
                 if items else "<p class='mut' style='margin:0'>Nothing else needs you right now.</p>")
@@ -375,7 +375,7 @@ def owner_page(ip, who, name, rec, result=None, rng="24h", tab="", card="", pre=
                     + ([issues_row(st, btn)] if "issues_on" in st else []) if r]
             parts.append(ai_accounts_section(st, logins, btn, tok, base, slot))
             if rows:
-                parts.append("<div class='blk' id='account' data-card='account'><h2>Connections</h2><section class='sec'>"
+                parts.append(card_head("account", "Connections")
                              + slot("account") + "<ul class='rows'>" + "".join(
                                  f"<li><span class='k'>{k}</span><span class='d'>{d}</span>"
                                  + (f"<span class='a'>{a}</span>" if a else "") + "</li>" for k, d, a in rows)
@@ -383,7 +383,7 @@ def owner_page(ip, who, name, rec, result=None, rng="24h", tab="", card="", pre=
             parts.append(skills_section(st, tok, base, btn, slot))
             parts.append(projects_section(st, tok, base, slot))
             try:
-                parts.append("<div class='blk' id='dash' data-card='dash'><h2>Usage</h2><section class='sec'>"
+                parts.append(card_head("dash", "Usage")
                              + slot("dash") + you_strip(name, rec, st, btn, rng, base) + "</section></div>")
             except Exception as ex:  # noqa: BLE001 - a bad metrics line must never take the page down
                 print(f"dashboard: {ex!r}", file=sys.stderr, flush=True)
@@ -659,14 +659,14 @@ def account_tab(who, name, rec, st, logins, tg, team, where, tok, base, btn, slo
         row(*issues_row(st, btn))
     parts = [ai_accounts_section(st, logins, btn, tok, base, slot)]
     if acct:
-        parts.append("<div class='blk' id='account' data-card='account'><h2>Connections</h2><section class='sec'>"
+        parts.append(card_head("account", "Connections")
                      + slot("account") + "<ul class='rows'>" + "".join(acct) + "</ul></section></div>")
     parts.append(skills_section(st, tok, base, btn, slot))
     parts.append(projects_section(st, tok, base, slot))
     parts.append(team_section(team, display_names(where), tok, base, slot))
     parts.append(archive_notice(name, tok, base, slot))
     try:
-        parts.append("<div class='blk' id='dash' data-card='dash'><h2>Usage</h2><section class='sec'>" + slot("dash")
+        parts.append(card_head("dash", "Usage") + slot("dash")
                      + you_strip(name, rec, st, btn, rng, base) + "</section></div>")
     except Exception as ex:  # noqa: BLE001 - a bad metrics line must never take the page down
         print(f"dashboard: {ex!r}", file=sys.stderr, flush=True)

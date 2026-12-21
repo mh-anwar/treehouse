@@ -4,11 +4,9 @@
 Identity comes from `tailscale whois <peer ip>`; account creation is done by root
 (sharedbox-provision.path) which re-verifies everything this process sends it.
 
-With PUBLIC_URL set it also serves the public front door's pages (invite signup, device login, the
-portal under /_box/) on a private unix socket that only sharedbox-gate talks to. There, identity is a
-root-minted session token that the gate passes along; root re-verifies it for every action.
-With PUBLIC_MODE=cloudflare it is instead the email in the Cloudflare Access token the gate verified; the gate
-passes both, and root re-verifies the token itself before any signup or portal action.
+With PUBLIC_MODE=cloudflare it also serves the public front door's pages (invite signup, the portal under /_box/) on
+a private unix socket that only sharedbox-gate talks to. There, identity is the email in the Cloudflare Access token
+the gate verified; the gate passes both, and root re-verifies the token itself before any signup or portal action.
 
 This file is the HTTP side: requests in, form actions, answers out. What they show is in the sbweb modules, each on
 the ones before it: sbwebassets (styles, scripts), sbwebcore (config, calls to root), sbwebhtml (page frame, buttons),
@@ -39,7 +37,8 @@ import sbconnect  # noqa: E402
 import sbrunning  # noqa: E402
 import sbwebcore as core  # noqa: E402
 from sbwebcore import (  # noqa: E402
-    ARCHIVE_RE, BRAND, CF, CFG, PROJECT_RE, PUBLIC, SERVER_RE, existing_account, many_machines, token_for)
+    ARCHIVE_RE, BRAND, CF, CFG, PROJECT_RE, PUBLIC, SERVER_RE, USER_RE, existing_account, many_machines, plain_ip,
+    token_for)
 from sbwebhtml import page  # noqa: E402
 from sbwebmachines import box_summary, handover_body, peer_allowed, peers_loop  # noqa: E402
 from sbwebusage import api_state, dashboard, sampler  # noqa: E402
@@ -51,7 +50,7 @@ from sbwebpages import features_page, invite_page, join_page, landing, portal_pa
 FLASH = {}  # id -> (time, who id, result): a button's outcome shown on the GET after it (post/redirect/get)
 ALLOWED_HOSTS = set()  # Host header values we answer to (DNS rebinding guard), filled in main()
 GATE_SOCK = os.environ.get("SHAREDBOX_WEB_SOCK", "/run/sharedbox-web/gate.sock")
-rate = {}       # ip -> deque[ts] of join posts
+rate = {}       # ip or "what:who" -> deque[ts] of join posts and the gate's limited requests
 portal_rate = {}  # tailscale id -> deque[ts] of portal posts
 portal_poll = {}  # tailscale id -> last automatic login check
 
@@ -99,20 +98,35 @@ def public_pair(res):
                 url=PUBLIC + "/")
 
 
+def over_limit(seen, who, n, window=600):
+    """True when `who` already did this `n` times within `window` seconds; else counts this one. seen: one of the
+    dicts above."""
+    q = seen.setdefault(who, deque(maxlen=n + 1))
+    now = time.time()
+    if len([t for t in q if now - t < window]) >= n:
+        return True
+    q.append(now)
+    return False
+
+
+def tailscale_self():
+    """What Tailscale says about this machine ("Self"), {} when it doesn't answer."""
+    try:
+        st = json.loads(subprocess.run(["tailscale", "status", "--json", "--peers=false"],
+                                       capture_output=True, text=True, timeout=5).stdout)
+        return st.get("Self") or {}
+    except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
+        return {}
+
+
 # ---------- http ----------
 
 def allowed_hosts(bind):
     """Names this machine is legitimately reached by: hostname, MagicDNS name, its IPs, WEB_HOSTS."""
-    names = {core.HOST, "localhost", "127.0.0.1", "::1", bind, core.SELF_IP}
-    try:
-        st = json.loads(subprocess.run(["tailscale", "status", "--json", "--peers=false"],
-                                       capture_output=True, text=True, timeout=5).stdout)
-        me = st.get("Self") or {}
-        dns = (me.get("DNSName") or "").rstrip(".")
-        names |= {dns, dns.split(".")[0], me.get("HostName") or ""}
-        names |= set(me.get("TailscaleIPs") or [])
-    except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
-        pass
+    me = tailscale_self()
+    dns = (me.get("DNSName") or "").rstrip(".")
+    names = {core.HOST, "localhost", "127.0.0.1", "::1", bind, core.SELF_IP,
+             dns, dns.split(".")[0], me.get("HostName"), *(me.get("TailscaleIPs") or [])}
     names |= {h.strip() for h in CFG.get("WEB_HOSTS", "").split(",")}
     return {n.lower() for n in names if n}
 
@@ -129,6 +143,7 @@ def host_ok(value):
 class Handler(BaseHTTPRequestHandler):
     server_version = BRAND
     timeout = 30  # slow clients must not pin handler threads forever
+    referrer_policy = ""  # "" = the browser's default
 
     def log_message(self, fmt, *args):
         pass
@@ -140,18 +155,30 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Frame-Options", "DENY")
+        if self.referrer_policy:
+            self.send_header("Referrer-Policy", self.referrer_policy)
         self.send_header("Content-Security-Policy",
                          "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
                          "img-src 'self' data:; form-action 'self'; frame-ancestors 'none'")
         for k, v in headers:
             self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(data)
+        if data:  # a redirect has no body; the gate may already have hung up after reading the head
+            self.wfile.write(data)
+
+    def refuse_peer(self):
+        """The addresses only the other machines in BOXES may use."""
+        return self.send(403, '{"error": "not a box in BOXES"}', "application/json")
+
+    def body_size(self):
+        """Content-Length, or -1 when it isn't a number."""
+        try:
+            return int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return -1
 
     def ident(self):
-        ip = self.client_address[0]
-        if ip.startswith("::ffff:"):
-            ip = ip[7:]
+        ip = plain_ip(self.client_address[0])
         if ip in ("127.0.0.1", "::1") or ip == core.SELF_IP:
             return ip, None  # local users must not be able to sign up as the owner
         who = sb.tailscale_whois(ip)
@@ -179,11 +206,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send(200, json.dumps(api_state()), "application/json")
         elif path == "/api/box":  # box-level numbers for the owner's other machines (BOXES), nobody else
             if not peer_allowed(self.client_address[0]):
-                return self.send(403, '{"error": "not a box in BOXES"}', "application/json")
+                return self.refuse_peer()
             self.send(200, json.dumps(box_summary()), "application/json")
         elif path == "/api/peer/key":  # federation: this machine's public roster key, for first-contact pinning
             if not peer_allowed(self.client_address[0]):
-                return self.send(403, '{"error": "not a box in BOXES"}', "application/json")
+                return self.refuse_peer()
             try:
                 with open(os.path.join(sb.STATE_DIR, "fed", "box_key.pub")) as f:
                     body = f.read(4096)
@@ -192,7 +219,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send(200, body, "text/plain")
         elif path == "/api/peer/roster":  # federation (lib/sbfed.py): root's signed roster, for the other machines only
             if not peer_allowed(self.client_address[0]):
-                return self.send(403, '{"error": "not a box in BOXES"}', "application/json")
+                return self.refuse_peer()
             try:
                 with open(os.path.join(sb.STATE_DIR, "fed", "roster.json")) as f:
                     body = f.read(256 << 10)
@@ -222,11 +249,8 @@ class Handler(BaseHTTPRequestHandler):
         which checks the signature, the sender's address, the time and the nonce."""
         ip = self.client_address[0]
         if not peer_allowed(ip):
-            return self.send(403, '{"error": "not a box in BOXES"}', "application/json")
-        try:
-            n = int(self.headers.get("Content-Length") or 0)
-        except ValueError:
-            n = -1
+            return self.refuse_peer()
+        n = self.body_size()
         if not 0 <= n <= 16384:
             return self.send(413, '{"error": "too large"}', "application/json")
         try:
@@ -252,10 +276,7 @@ class Handler(BaseHTTPRequestHandler):
         origin = self.headers.get("Origin")
         if origin is not None and origin != "null" and urllib.parse.urlsplit(origin).netloc != host:
             return self.send(403, "bad origin", "text/plain")
-        try:
-            n = int(self.headers.get("Content-Length") or 0)
-        except ValueError:
-            n = -1
+        n = self.body_size()
         if not 0 <= n <= 16384:
             return self.send(413, "too large", "text/plain")
         body = self.rfile.read(n).decode(errors="replace")
@@ -268,11 +289,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(400, join_page(ip, who, err="form expired, please submit again", form=form))
         if path == "/me":
             return self.portal_post(ip, who, form)
-        q = rate.setdefault(ip, deque(maxlen=10))
-        now = time.time()
-        if len([t for t in q if now - t < 600]) >= 5:
+        if over_limit(rate, ip, 5):
             return self.send(429, join_page(ip, who, err="too many attempts, wait 10 minutes", form=form))
-        q.append(now)
         username = form.get("username", "").strip().lower()
         err = sb.validate_username(username, CFG)
         key, kerr = "", None  # the SSH key is optional
@@ -314,186 +332,156 @@ class Handler(BaseHTTPRequestHandler):
         name, rec = (who["name"], who["rec"]) if who.get("cf_jwt") else existing_account(who["id"])
         if not name:
             return self.send(200, join_page(ip, who))
-        action, key = form.get("action", ""), form.get("key", "")
+        action, key, op = form.get("action", ""), form.get("key", ""), form.get("op", "")
+
+        def root(act, **kw):
+            return core.portal_call(ip, who, act, **kw)
+
+        def answer(res, code=200, **extra):
+            return self.after_post(ip, who, name, rec, dict(res, **extra), code=code)
+
+        def refuse(error, view="", code=200):
+            return answer({"ok": False, "error": error, **({"_view": view} if view else {})}, code)
+
         as_json = form.get("format") == "json"
-        now = time.time()
+        force = {"force": True} if form.get("force") else {}
         if as_json and action in ("check", "telegram", "peer-check"):  # the page polls these (a login code, Telegram linking)
-            last = portal_poll.get(who["id"], 0)
-            if now - last < 2:
+            now = time.time()
+            if now - portal_poll.get(who["id"], 0) < 2:
                 return self.send(429, json.dumps({"ok": False}), "application/json")
             portal_poll[who["id"]] = now
-        else:
-            q = portal_rate.setdefault(who["id"], deque(maxlen=40))
-            if len([t for t in q if now - t < 600]) >= 30:
-                return self.after_post(ip, who, name, rec, {"ok": False, "error": "too many tries; wait a few minutes"},
-                                       code=429)
-            q.append(now)
+        elif over_limit(portal_rate, who["id"], 30):
+            return refuse("too many tries; wait a few minutes", code=429)
         if who.get("owner") and action not in OWNER_ACTIONS:
-            return self.after_post(ip, who, name, rec, {"ok": False, "error": "unknown action"})
+            return refuse("unknown action")
         if who.get("owner") and action == "invite":
             email, err = sb.validate_email(form.get("email", "")[:300])
             if err or not email:
-                return self.after_post(ip, who, name, rec, {"ok": False, "_view": "invite",
-                                                            "error": err or "type their email address"})
-            res = core.portal_call(ip, who, "invite", email=email, note=form.get("note", "")[:120])
-            return self.after_post(ip, who, name, rec, dict(res, _view="invite"))
+                return refuse(err or "type their email address", "invite")
+            return answer(root("invite", email=email, note=form.get("note", "")[:120]), _view="invite")
         if who.get("owner") and action == "hackathon":
-            op = form.get("op", "")
             kw = {"op": op}
             if op == "on":
                 kw["until"] = form.get("until", "").strip().replace("T", " ")[:16]  # datetime-local: 2026-11-15T18:00
                 if not kw["until"]:
-                    return self.after_post(ip, who, name, rec, {"ok": False, "error": "Pick when hackathon mode ends.",
-                                                                "_view": "hackathon"})
+                    return refuse("Pick when hackathon mode ends.", "hackathon")
                 kw["users"] = " ".join(n for n in sorted(sb.friend_users()) if form.get(f"hu_{n}") == "1")
             elif op != "off":
-                return self.after_post(ip, who, name, rec, {"ok": False, "error": "unknown action", "_view": "hackathon"})
-            res = core.portal_call(ip, who, "hackathon", **kw)
+                return refuse("unknown action", "hackathon")
+            res = root("hackathon", **kw)
             if res.get("ok"):
                 res = dict(res, message="Hackathon mode is on." if res.get("active") else "Hackathon mode is off.")
-            return self.after_post(ip, who, name, rec, dict(res, _view="hackathon"))
+            return answer(res, _view="hackathon")
         if action == "boost":  # everyone: root raises this account's memory limit for a few hours if there's room
-            res = core.portal_call(ip, who, "boost", user=name)
-            return self.after_post(ip, who, name, rec, dict(res, _view="boost"))
+            return answer(root("boost", user=name), _view="boost")
         if who.get("owner") and action == "self-update":
-            res = core.portal_call(ip, who, "self-update")
-            return self.after_post(ip, who, name, rec, dict(res, _view="request-update"))
+            return answer(root("self-update"), _view="request-update")
         if action == "running-stop":  # the Running card's Stop (root and `box _portal` check the key again)
             if not sbrunning.KEY_RE.match(key):
-                return self.after_post(ip, who, name, rec, {"ok": False, "error": "That isn't running any more.",
-                                                            "_view": "running-ctl"})
-            res = core.portal_call(ip, who, "running-stop", key=key, **({"force": True} if form.get("force") else {}))
-            return self.after_post(ip, who, name, rec, dict(res, _view="running-ctl", key=key))
+                return refuse("That isn't running any more.", "running-ctl")
+            return answer(root("running-stop", key=key, **force), _view="running-ctl", key=key)
         if action == "running-stop-any" and who.get("owner"):  # All running's Stop: anyone's item (root checks)
             user = form.get("user", "")
-            if not sbrunning.KEY_RE.match(key) or not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", user):
-                return self.after_post(ip, who, name, rec, {"ok": False, "error": "That isn't running any more.",
-                                                            "_view": "running-any"})
-            res = core.portal_call(ip, who, "running-stop-any", key=key, user=user,
-                                   **({"force": True} if form.get("force") else {}))
-            return self.after_post(ip, who, name, rec, dict(res, _view="running-any", key=key))
+            if not sbrunning.KEY_RE.match(key) or not USER_RE.fullmatch(user):
+                return refuse("That isn't running any more.", "running-any")
+            return answer(root("running-stop-any", key=key, user=user, **force), _view="running-any", key=key)
         if action in ("serve-describe", "shared-describe"):  # "Add a description" on a server card
             about = " ".join(form.get("about", "").split())[:300]
             if not SERVER_RE.fullmatch(key) or key == "t3":
-                return self.after_post(ip, who, name, rec, {"ok": False, "error": "unknown server", "_view": action})
+                return refuse("unknown server", action)
             kw = {"key": key, "about": about}
             if action == "serve-describe" and form.get("importance") in ("important", "safe-to-stop"):
                 kw["importance"] = form["importance"]
-            res = core.portal_call(ip, who, action, **kw)
-            return self.after_post(ip, who, name, rec, dict(res, _view=action, key=key))
+            return answer(root(action, **kw), _view=action, key=key)
         if action == "janitor-item":  # the Cleanup card's Keep / Stop (box janitor keep|stop ID, as this account)
-            op = form.get("op", "")
             if not re.fullmatch(r"[0-9a-f]{8}", key) or op not in ("keep", "stop"):
-                return self.after_post(ip, who, name, rec, {"ok": False, "error": "That isn't there any more. "
-                                                            "Refresh the page.", "_view": action})
-            res = core.portal_call(ip, who, action, key=key, op=op)
-            return self.after_post(ip, who, name, rec, dict(res, _view=action))
+                return refuse("That isn't there any more. Refresh the page.", action)
+            return answer(root(action, key=key, op=op), _view=action)
         if who.get("owner") and action == "janitor":  # the Settings tab's Cleanup switch (box janitor act on|off)
-            op = form.get("op", "")
             if op not in ("act", "report"):
-                return self.after_post(ip, who, name, rec, {"ok": False, "error": "unknown action", "_view": action})
-            res = core.portal_call(ip, who, "janitor", op=op)
-            return self.after_post(ip, who, name, rec, dict(res, _view=action))
+                return refuse("unknown action", action)
+            return answer(root("janitor", op=op), _view=action)
         if action in ("running-ok", "project-keep"):  # Home's "Still need it?" and "Soon archived": Keep it
             ok = sbrunning.KEY_RE.match(key) if action == "running-ok" else PROJECT_RE.fullmatch(key)
             if not ok:
-                return self.after_post(ip, who, name, rec, {"ok": False, "error": "That isn't there any more. "
-                                                            "Refresh the page.", "_view": action})
-            res = core.portal_call(ip, who, action, key=key)
-            return self.after_post(ip, who, name, rec, dict(res, _view=action))
+                return refuse("That isn't there any more. Refresh the page.", action)
+            return answer(root(action, key=key), _view=action)
         if action == "issues":  # problem reports on or off
-            op = form.get("op", "")
             if op not in ("on", "off"):
-                return self.after_post(ip, who, name, rec, {"ok": False, "error": "unknown action", "_view": "issues"})
-            res = core.portal_call(ip, who, "issues", op=op)
-            return self.after_post(ip, who, name, rec, dict(res, _view="issues"))
+                return refuse("unknown action", "issues")
+            return answer(root("issues", op=op), _view="issues")
         if who.get("owner") and action == "power":  # the Machines tab's Turn on / Turn off (lib/sbpower.py)
-            op = form.get("op", "")
             if op not in ("ask", "off", "wake") or not sb.BOX_NAME_RE.fullmatch(key):
-                return self.after_post(ip, who, name, rec, {"ok": False, "error": "unknown machine", "_view": "power"})
+                return refuse("unknown machine", "power")
             kw = {"force": True} if op == "off" and form.get("force") == "1" else {}
-            res = core.portal_call(ip, who, "power", op="status" if op == "ask" else op, box=key, **kw)
+            res = root("power", op="status" if op == "ask" else op, box=key, **kw)
             if op == "ask":
-                return self.after_post(ip, who, name, rec, dict(res, _view="power-ask", box=key))
-            return self.after_post(ip, who, name, rec, dict(res, _view="power", _busy=bool(res.get("ok"))
-                                                            and not res.get("online")))
+                return answer(res, _view="power-ask", box=key)
+            return answer(res, _view="power", _busy=bool(res.get("ok")) and not res.get("online"))
         if who.get("owner") and action in ("friend-suspend", "friend-resume", "friend-remove", "invite-revoke"):
             ok = re.fullmatch(r"[0-9a-f]{12,128}", key) if action == "invite-revoke" else \
-                re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", key)
+                USER_RE.fullmatch(key)
             view = "invite-revoke" if action == "invite-revoke" else "friend"
             if not ok:
-                return self.after_post(ip, who, name, rec, {"ok": False, "error": "That isn't there any more. "
-                                                            "Refresh the page.", "_view": view})
-            res = core.portal_call(ip, who, action, key=key)
-            return self.after_post(ip, who, name, rec, dict(res, _view=view))
+                return refuse("That isn't there any more. Refresh the page.", view)
+            return answer(root(action, key=key), _view=view)
         if action == "serve-set":  # a server's switches: keep running on|off, pause during hackathons pause|keep
             what, val = form.get("what", ""), form.get("value", "")
             if not SERVER_RE.fullmatch(key) or key == "t3" or (what, val) not in (
                     ("keep", "on"), ("keep", "off"), ("hackathon", "pause"), ("hackathon", "keep")):
-                return self.after_post(ip, who, name, rec, {"ok": False, "error": "unknown server", "_view": "serve-set"})
-            res = core.portal_call(ip, who, "serve-set", key=key, what=what, value=val)
-            return self.after_post(ip, who, name, rec, dict(res, _view="serve-set", key=key))
+                return refuse("unknown server", "serve-set")
+            return answer(root("serve-set", key=key, what=what, value=val), _view="serve-set", key=key)
         if action in ("serve-ctl", "serve-logs", "shared-ctl", "shared-logs"):
-            op = form.get("op", "")
             if not SERVER_RE.fullmatch(key) or (action.startswith("serve-") and key == "t3") \
                     or (action.endswith("-ctl") and op not in SERVER_OPS + (("rm",) if action == "serve-ctl" else ())):
-                return self.after_post(ip, who, name, rec, {"ok": False, "error": "unknown server", "_view": action})
-            res = core.portal_call(ip, who, action, key=key, **({"op": op} if action.endswith("-ctl") else {}))
-            return self.after_post(ip, who, name, rec, dict(res, _view=action, key=key))
+                return refuse("unknown server", action)
+            return answer(root(action, key=key, **({"op": op} if action.endswith("-ctl") else {})),
+                          _view=action, key=key)
         if action == "msg":  # the inbox: done, reply, clear, send
-            op = form.get("op", "")
             if op not in ("done", "reply", "archive", "send"):
-                return self.after_post(ip, who, name, rec, {"ok": False, "error": "unknown action", "_view": "msg"})
+                return refuse("unknown action", "msg")
             kw = {k: form[k][:4000] for k in ("id", "text", "to", "title", "context", "level", "due") if form.get(k)}
-            res = core.portal_call(ip, who, "msg", op=op, **kw)
+            res = root("msg", op=op, **kw)
             if res.get("ok") and op == "send":
                 res["message"] = "Sent." + (" " + res["message"].split(". ", 1)[1] if ". " in res.get("message", "") else "")
-            return self.after_post(ip, who, name, rec, dict(res, _view="msg"))
+            return answer(res, _view="msg")
         if action == "where":  # your own status, and whether others see your activity
-            op = form.get("op", "")
             if op == "set":
                 kw = {"clear": True} if form.get("clear") else {"status": form.get("status", "")[:200],
                                                                   "until": form.get("until", "")[:60]}
             elif op == "private":
                 kw = {"private": bool(form.get("private"))}
             else:
-                return self.after_post(ip, who, name, rec, {"ok": False, "error": "unknown action", "_view": "where"})
-            res = core.portal_call(ip, who, "where", op=op, **kw)
-            return self.after_post(ip, who, name, rec, dict(res, _view="where"))
+                return refuse("unknown action", "where")
+            return answer(root("where", op=op, **kw), _view="where")
         if action == "telegram":  # phone alerts: link (a one-time t.me link), test, notify level, unlink; status (poll)
-            op = form.get("op", "")
             if op not in ("link", "unlink", "notify", "test", "status"):
-                return self.after_post(ip, who, name, rec, {"ok": False, "error": "unknown action", "_view": "telegram"})
-            res = core.portal_call(ip, who, "telegram", op=op, **({"level": form.get("level", "")} if op == "notify" else {}))
+                return refuse("unknown action", "telegram")
+            res = root("telegram", op=op, **({"level": form.get("level", "")} if op == "notify" else {}))
             if op == "status":
                 return self.send(200, json.dumps({"ok": bool(res.get("ok")), "linked": bool(res.get("linked"))}),
                                  "application/json")
-            return self.after_post(ip, who, name, rec, dict(res, _view="telegram"))
+            return answer(res, _view="telegram")
         if who.get("owner") and action == "telegram-setup":
-            res = core.portal_call(ip, who, "telegram-setup", **({"op": "off"} if form.get("op") == "off" else
-                                                                {"token": form.get("tgtoken", "").strip()[:200]}))
-            return self.after_post(ip, who, name, rec, dict(res, _view="telegram-setup"))
+            return answer(root("telegram-setup", **({"op": "off"} if op == "off" else {
+                "token": form.get("tgtoken", "").strip()[:200]})), _view="telegram-setup")
         if action == "projects":  # "Projects on all your machines": keep one repo in ~ on every machine, or stop
-            op = form.get("op", "")
             if not PROJECT_RE.fullmatch(key) or op not in ("on", "off"):
-                return self.after_post(ip, who, name, rec, {"ok": False, "error": "no such project", "_view": "projects"})
-            res = core.portal_call(ip, who, "projects", key=key, op=op)
-            return self.after_post(ip, who, name, rec, dict(res, _view="projects", _busy=op == "on"))
+                return refuse("no such project", "projects")
+            return answer(root("projects", key=key, op=op), _view="projects", _busy=op == "on")
         if action == "skills-repo":  # "Your skills": the person's GitHub skills repo on every machine, or off
             import sbskillsrepo
             repo = "off" if key == "off" else sbskillsrepo.parse_repo(key[:200])
             if not repo:
-                return self.after_post(ip, who, name, rec, {"ok": False, "_view": "skills", "error":
-                                       "That isn't a GitHub repo. Write it as yourname/skills or paste its link."})
-            res = core.portal_call(ip, who, "skills-repo", key=repo)
-            return self.after_post(ip, who, name, rec, dict(res, _view="skills"))
+                return refuse("That isn't a GitHub repo. Write it as yourname/skills or paste its link.", "skills")
+            return answer(root("skills-repo", key=repo), _view="skills")
         if action == "account-share":  # one machine's subscription for one provider: shared, its own, or another's
             box, choice = form.get("box", ""), form.get("choice", "")
             if key not in ACCOUNT_LABEL or not (choice in ("all", "none") or sb.BOX_NAME_RE.fullmatch(choice)) \
                     or box and not sb.BOX_NAME_RE.fullmatch(box):
-                return self.after_post(ip, who, name, rec, {"ok": False, "error": "unknown machine", "_view": "ai-account"})
-            res = core.portal_call(ip, who, "account-share", key=key, choice=choice, **({"box": box} if box else {}))
-            return self.after_post(ip, who, name, rec, dict(res, _view="ai-account"))
+                return refuse("unknown machine", "ai-account")
+            return answer(root("account-share", key=key, choice=choice, **({"box": box} if box else {})),
+                          _view="ai-account")
         if action in ("peer-login", "peer-check", "peer-code", "peer-logout", "logout"):
             # the T3 app / ChatGPT on all this person's other machines, or one AI account on one machine (box)
             box = form.get("box", "")
@@ -501,42 +489,37 @@ class Handler(BaseHTTPRequestHandler):
             ok = key in ACCOUNT_LABEL if action in ("peer-code", "peer-logout", "logout") else \
                 key in PEER_LABEL or key in ACCOUNT_LABEL and box
             if not ok or action in ("peer-code", "peer-logout") and not box:
-                return self.after_post(ip, who, name, rec, {"ok": False, "error": "unknown login", "_view": "ai-account"})
+                return refuse("unknown login", "ai-account")
             kw = {"key": key, **({"box": box} if box else {})}
             if action == "peer-code":
                 kw["code"] = form.get("code", "")[:1000]
-            res = core.portal_call(ip, who, action, **kw)
+            res = root(action, **kw)
             if action in ("peer-code", "peer-logout", "logout"):
-                return self.after_post(ip, who, name, rec, dict(res, _view="ai-account"))
+                return answer(res, _view="ai-account")
             if as_json:
                 rows = [r for r in res.get("boxes") or [] if isinstance(r, dict)]
                 return self.send(200, json.dumps({"ok": bool(res.get("ok")),
                                                   "all_done": bool(rows) and all(r.get("done") for r in rows)}),
                                  "application/json")
-            return self.after_post(ip, who, name, rec, dict(res, _view="peer-login", key=key, box=box))
+            return answer(res, _view="peer-login", key=key, box=box)
         if action == "team":  # teammates' agents in your T3: allow (with an access level) or stop
-            op = form.get("op", "")
             if op not in ("grant", "revoke"):
-                return self.after_post(ip, who, name, rec, {"ok": False, "error": "unknown action", "_view": "team"})
+                return refuse("unknown action", "team")
             kw = {"to": form.get("to", "")[:40]}
             if op == "grant":
                 kw["access"] = form.get("access", "")[:40]
-            res = core.portal_call(ip, who, "team", op=op, **kw)
-            return self.after_post(ip, who, name, rec, dict(res, _view="team"))
+            return answer(root("team", op=op, **kw), _view="team")
         if action == "restore":  # an archived project back in ~ (`box restore NAME`, as this user)
             if not ARCHIVE_RE.fullmatch(key) or ".." in key:
-                return self.after_post(ip, who, name, rec, {"ok": False, "error": "no such project", "_view": "restore"})
-            res = core.portal_call(ip, who, "restore", key=key)
-            return self.after_post(ip, who, name, rec, dict(res, _view="restore"))
+                return refuse("no such project", "restore")
+            return answer(root("restore", key=key), _view="restore")
         actions = ("t3", "t3app", "t3prompt", "login", "code", "check", "add-key")
         keys = ("", "claude", "codex", "gh", "t3connect", "antigravity")
         if action not in actions or key not in keys and (action, key) != ("t3prompt", "here"):  # here: this machine only
-            return self.after_post(ip, who, name, rec, {"ok": False, "error": "unknown action"})
+            return refuse("unknown action")
         if action == "add-key":
-            key_txt = form.get("sshkey", "")
-            res = core.portal_call(ip, who, "add-key", sshkey=key_txt[:8192])
-            res = dict(res, key_added=bool(res.get("ok")), _view="add-key")
-            return self.after_post(ip, who, name, rec, res)
+            res = root("add-key", sshkey=form.get("sshkey", "")[:8192])
+            return answer(res, _view="add-key", key_added=bool(res.get("ok")))
         kw = {"key": key}
         if action == "login" and form.get("console"):
             kw["console"] = True
@@ -545,18 +528,17 @@ class Handler(BaseHTTPRequestHandler):
         if action in ("t3prompt", "t3app"):  # the T3 app's setup prompt: keep the tailnet address (the app can't
             # go through Cloudflare); "t3app" is the older button's name, still on pages open in someone's browser
             if action == "t3prompt" and key != "here" and many_machines():
-                res = fleet_prompt_result(core.portal_call(ip, who, "t3app-all"))
+                res = fleet_prompt_result(root("t3app-all"))
             else:
-                res = app_prompt_result(core.portal_call(ip, who, "t3app"), rec)
-            return self.after_post(ip, who, name, rec, dict(res, _tok=token_for(ip, who["id"])))
-        res = core.portal_call(ip, who, action, **kw)
-        if (who.get("cf_jwt")) and res.get("pair_url"):
+                res = app_prompt_result(root("t3app"), rec)
+            return answer(res, _tok=token_for(ip, who["id"]))
+        res = root(action, **kw)
+        if who.get("cf_jwt") and res.get("pair_url"):
             res = public_pair(res)
         if as_json:
             return self.send(200, json.dumps({"ok": bool(res.get("ok")), "done": bool(res.get("done"))}),
                              "application/json")
-        res = dict(res, key=key, _tok=token_for(ip, who["id"]), _view=action)
-        return self.after_post(ip, who, name, rec, res)
+        return answer(res, _view=action, key=key, _tok=token_for(ip, who["id"]))
 
 
 # ---------- public front door pages (only reachable through sharedbox-gate's unix socket) ----------
@@ -653,24 +635,9 @@ class GateHandler(Handler):
     """Requests relayed by sharedbox-gate over the unix socket. The gate has already stripped every
     client-supplied X-Sharedbox-* header and passes the verified Cloudflare identity."""
 
-    def send(self, code, body, ctype="text/html; charset=utf-8", headers=()):
-        data = body.encode() if isinstance(body, str) else body
-        self.send_response(code)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Frame-Options", "DENY")
-        # same-origin: one-time tokens in URLs never leave the site, and browsers send a real Origin on our forms
-        # (with no-referrer they send "Origin: null", which the checks below would refuse)
-        self.send_header("Referrer-Policy", "same-origin")
-        self.send_header("Content-Security-Policy",
-                         "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
-                         "img-src 'self' data:; form-action 'self'; frame-ancestors 'none'")
-        for k, v in headers:
-            self.send_header(k, v)
-        self.end_headers()
-        if data:  # a redirect has no body; the gate may already have hung up after reading the head
-            self.wfile.write(data)
+    # same-origin: one-time tokens in URLs never leave the site, and browsers send a real Origin on our forms
+    # (with no-referrer they send "Origin: null", which the checks below would refuse)
+    referrer_policy = "same-origin"
 
     def client_ip(self):
         return self.headers.get("X-Sharedbox-Client-IP") or "?"
@@ -709,10 +676,7 @@ class GateHandler(Handler):
         if self.headers.get("X-Sharedbox-Hook") != "1":
             return self.send(404, "not found", "text/plain")
         event = (self.headers.get("X-GitHub-Event") or "")[:40]
-        try:
-            n = int(self.headers.get("Content-Length") or 0)
-        except ValueError:
-            n = -1
+        n = self.body_size()
         if not 0 <= n <= 1 << 20:
             return self.send(413, "too large", "text/plain")
         body = self.rfile.read(n).decode(errors="replace")
@@ -768,8 +732,6 @@ class GateHandler(Handler):
                 return self.redirect(res["pair_url"])
             return self.send(200, portal_page("gate", who, who["name"], who["rec"], res))
         if kind == "features":
-            # who() answers for the owner too (owner=True), so "not who" never held for them: the owner got the
-            # friends' copy with a dead link
             return self.send(200, features_page(owner=bool(who and who.get("owner")) or (
                 not who and bool(CF) and self.cf_email() in sb.owner_emails(CFG))))
         if kind == "me" and who:
@@ -810,10 +772,7 @@ class GateHandler(Handler):
             return self.send_json(403, {"ok": False, "error": "send the header X-Treehouse-Agent: 1"})
         if not agent_origin_ok(self.headers):
             return self.send_json(403, {"ok": False, "error": "cross-site request refused"})
-        try:
-            n = int(self.headers.get("Content-Length") or 0)
-        except ValueError:
-            n = -1
+        n = self.body_size()
         if not 0 < n <= 16384:
             return self.send_json(413 if n > 0 else 400, {"ok": False, "error": "send one public key line as the body"})
         body = self.rfile.read(n).decode(errors="replace")
@@ -825,13 +784,8 @@ class GateHandler(Handler):
         code, res = agent_add_key(who, body)
         return self.send_json(code, res)
 
-    def limited(self, bucket, n=10, window=600):
-        q = rate.setdefault(bucket, deque(maxlen=n + 1))
-        now = time.time()
-        if len([t for t in q if now - t < window]) >= n:
-            return True
-        q.append(now)
-        return False
+    def limited(self, bucket, n=10):
+        return over_limit(rate, bucket, n)
 
     def do_POST(self):
         if urllib.parse.urlsplit(self.path).path == AGENT_KEY_PATH:
@@ -839,10 +793,7 @@ class GateHandler(Handler):
         if urllib.parse.urlsplit(self.path).path == sb.HOOK_PATH:
             return self.hook_post()
         kind, arg = self.route()
-        try:
-            n = int(self.headers.get("Content-Length") or 0)
-        except ValueError:
-            n = -1
+        n = self.body_size()
         if not 0 <= n <= 16384:
             return self.send(413, "too large", "text/plain")
         form = {k: v[0] for k, v in urllib.parse.parse_qs(self.rfile.read(n).decode(errors="replace")).items()}
@@ -920,13 +871,7 @@ def serve_gate():
 
 def tailnet_owner_id():
     """The Tailscale user ID that owns this machine (friends come in as other, shared-in users), or ""."""
-    try:
-        st = json.loads(subprocess.run(["tailscale", "status", "--json", "--peers=false"],
-                                       capture_output=True, text=True, timeout=5).stdout)
-        uid = (st.get("Self") or {}).get("UserID")
-        return str(uid) if uid else ""
-    except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
-        return ""
+    return str(tailscale_self().get("UserID") or "")
 
 
 def main():

@@ -102,6 +102,7 @@ def here_name():
     return next((n for n, i in lst if ip and i == ip), HOST)
 
 
+USER_RE = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
 SERVER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,39}")  # same rule as `box _portal` and sharedbox-admin
 BOX_LIST = []    # [(name, ip)] from BOXES, in its order (this machine included)
 peers_lock = threading.Lock()
@@ -122,6 +123,11 @@ _TS_IP = []
 
 def dashboard_url():
     return PUBLIC + "/_box/me" if PUBLIC else f"http://{box_ip()}:{CFG['WEB_PORT']}/me"
+
+
+def plain_ip(ip):
+    """A client's address without the prefix a dual-stack socket gives IPv4 ones."""
+    return ip.removeprefix("::ffff:")
 
 
 def many_machines():
