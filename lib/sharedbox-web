@@ -390,7 +390,7 @@ background:var(--panel);padding:0 4px;border-radius:3px;line-height:1.3}.plot .y
 .run{list-style:none;padding:0;margin:0}.run li{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:4px 16px;align-items:center;padding:12px 0;border-bottom:1px solid var(--line)}
 .run li:last-child{border:0;padding-bottom:0}.run li:first-child{padding-top:0}.run .nm{min-width:0;overflow-wrap:anywhere}
 .run .nm .pill{margin-left:6px;vertical-align:1px}.run .num{font-variant-numeric:tabular-nums;text-align:right;white-space:nowrap;font-size:14px}
-.run .num .sub{display:block;font-size:12px}.run .act{justify-self:end;min-width:104px;text-align:right}
+.run .num .sub{display:block;font-size:12px}.run .act{justify-self:end;min-width:104px;text-align:right}.run .act.two{display:flex;gap:8px;align-items:flex-start}
 .run li.bg{color:var(--mut)}.run-more>summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:12px;list-style:none}
 .run-more>summary::-webkit-details-marker{display:none}.run-more[open]>summary{margin-bottom:12px}
 .runall h3{display:flex;gap:12px;align-items:baseline;margin:20px 0 8px;font-size:15px}.runall h3:first-child{margin-top:0}
@@ -1240,22 +1240,22 @@ def cleanup_section(st, btn, slot=None):
             pill = f'<span class="pill warn">{"Stops" if acting else "Would stop"} {e(when)}</span>'
         else:
             pill = '<span class="pill">Worth a look</span>'
-        acts = ""
+        acts, n = "", 0
         if btn:
             if auto or it.get("rule") == "job-container":
+                n += 1
                 acts += btn("janitor-item", "Keep it", it["id"], small=True, primary=False,
                             extra="<input type='hidden' name='op' value='keep'>")
             if it.get("rule") != "deleted-open":
+                n += 1
                 acts += ask(btn, "janitor-item", "Stop", e("Stops it now. " + sb.printable(str(it.get("why") or ""))[:200]),
                             it["id"], "<input type='hidden' name='op' value='stop'>", go="Stop it")
         mem = int(it.get("mem") or 0)
-        ports = it.get("ports") if isinstance(it.get("ports"), list) else []
-        sub_txt = e(sb.printable(str(it.get("why") or ""))[:240])
-        if ports:
-            sub_txt += " · port " + e(", ".join(str(p) for p in ports[:3] if isinstance(p, int)))
+        sub_txt = e(sb.printable(str(it.get("why") or ""))[:240])  # it names the ports already
         rows.append(f"<li><div class='nm'><b>{e(sb.printable(str(it.get('what') or '?'))[:120])}</b>{pill}"
                     f"<div class='sub'>{sub_txt}</div></div><div class='num'>{e(size(mem)) if mem else '&nbsp;'}"
-                    "<span class='sub'>&nbsp;</span></div>" + (f"<div class='act'>{acts}</div>" if btn else "") + "</li>")
+                    "<span class='sub'>&nbsp;</span></div>" + (f"<div class='act{' two' if n > 1 else ''}'>{acts}</div>"
+                       if btn else "") + "</li>")
     if rows:
         out.append("<ul class='run'>" + "".join(rows) + "</ul>")
     if done:

@@ -1324,7 +1324,8 @@ def cmd_sweep(cfg, a):
     if a.dry_run:
         for uid, items in found.items():
             for it in items:
-                left = f", ready in {sbsweep.sbrunning.ago(max(0, it['due'] - now))}" if it.get("due") is not None else ""
+                left = "" if it.get("due") is None else ", ready now" if it["due"] <= now else \
+                    f", ready in {sbsweep.sbrunning.ago(it['due'] - now)}"
                 print(f"{accts[uid].pw_name}: {it['verdict']}{left}: {it['rule']}: {it['what']} | {it['why']}")
         if a.state:
             sb.write_json(a.state, state, mode=0o600)
