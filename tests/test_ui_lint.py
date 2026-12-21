@@ -1,7 +1,8 @@
-"""No internal names in what people read: the dashboard's text (lib/sharedbox-web), what `box` prints or answers
-(lib/sbbox*.py), and the answers root sends back to pages and commands (lib/sbadmin*.py). Config keys, `sudo` commands,
-"sharedbox", "provisioner" and raw error strings belong in logs and code, never in a sentence for a person
-(docs/glossary.md). Stdlib only:  python3 -m unittest discover -s tests -v"""
+"""No internal names in what people read: the dashboard's text (lib/sharedbox-web), the front door's own pages
+(lib/sharedbox-gate), what `box` prints or answers (lib/sbbox*.py), and the answers root sends back to pages and commands
+(lib/sbadmin*.py). Config keys, `sudo` commands, "sharedbox", "provisioner" and raw error strings belong in logs
+and code, never in a sentence for a person (docs/glossary.md). Stdlib only:
+python3 -m unittest discover -s tests -v"""
 
 import ast
 import os
@@ -56,7 +57,7 @@ def web_texts(path):
     for n in ast.walk(tree):
         if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id in NOT_FOR_PEOPLE for t in n.targets):
             skip |= {id(x) for x in ast.walk(n)}
-        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "print":
+        if isinstance(n, ast.Call) and ast.unparse(n.func) in ("print", "sys.exit"):
             skip |= {id(x) for x in ast.walk(n)}  # this service's log lines
         if isinstance(n, (ast.FunctionDef, ast.ClassDef, ast.Module)) and n.body and isinstance(n.body[0], ast.Expr) \
                 and isinstance(n.body[0].value, ast.Constant):
@@ -113,6 +114,9 @@ class NoInternalNames(unittest.TestCase):
     def test_dashboard(self):
         for path in sbtestenv.WEB_FILES:
             self.check(web_texts(path), os.path.relpath(path, ROOT))
+
+    def test_front_door(self):
+        self.check(web_texts(os.path.join(LIB, "sharedbox-gate")), "lib/sharedbox-gate")
 
     def test_box_messages(self):
         for path in sbtestenv.BOX_FILES:

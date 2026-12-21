@@ -5,6 +5,7 @@ import importlib.machinery
 import importlib.util
 import io
 import os
+import re
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -147,3 +148,9 @@ class PublicModes(unittest.TestCase):
         handler = object.__new__(web.GateHandler)
         handler.headers = {'X-Sharedbox-Session': 'old-secret'}
         self.assertIsNone(handler.who())
+
+    def test_every_status_the_gate_answers_has_its_name(self):
+        with open(gate.__file__) as f:
+            codes = set(re.findall(r'(?:respond\(writer|HTTPError)[(, ]+(\d{3})', f.read()))
+        self.assertIn('413', codes)
+        self.assertEqual({c for c in codes if int(c) not in gate.REASONS}, set())

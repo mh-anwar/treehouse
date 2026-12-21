@@ -1004,7 +1004,7 @@ def inspect(s, where, page=None, dashboard_link=True):
         if href.startswith("http") and urllib.parse.urlsplit(href).hostname not in ("treehouse.test", "t3.codes") \
                 and not href.startswith("https://"):
             fail(s.persona, where, f"main action points at a tailnet address: {href}")
-    if dashboard_link and not page.locator("a[href='/_box/me'], a[href$='/_box/me']").count():
+    if dashboard_link and not page.locator("a[href*='/_box/me']").count():
         fail(s.persona, where, "no way back to the dashboard")
     if page.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth + 1"):
         fail(s.persona, where, f"horizontal overflow at {page.viewport_size['width']}px")
