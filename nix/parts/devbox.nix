@@ -14,7 +14,7 @@ let
   full = [
     "ffmpeg" "imagemagick" "poppler-utils" "ghostscript" "qpdf" "pandoc" "tesseract" "exiftool" "libreoffice"
     "texliveMedium" "graphviz"
-    "postgresql" "redis" "mariadb-client" "sqlite-utils"
+    "postgresql" "redis" "mariadb.client" "sqlite-utils"
     "jdk25" "maven" "ruby" "php" "dotnet-sdk_10" "elixir" "erlang" "lua5_4" "nasm"
     "valgrind" "clang-tools" "gopls" "qemu"
     "just" "hyperfine" "delta" "bat" "fzf" "dust" "sd" "xh" "shfmt" "sccache" "entr" "parallel" "pv" "socat"
