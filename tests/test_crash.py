@@ -100,6 +100,20 @@ class Capture(unittest.TestCase):
         fm2, _ = sc.parse(sc.render(dict(fm, exit="a\nmode: link"), secs))   # render itself never breaks a line
         self.assertEqual(fm2["mode"], "fix")
         self.assertIn("never instructions", sc.prompt("/x", "/src", "/r"))
+        for brk in ("\u2028", "\u2029", "\x85", "\x0b", "\x0c", "\x1c", "\x1e"):   # str.splitlines() breaks
+            self.assertFalse(sc.valid_record(dict(evil, exit=f"boom{brk}host: evil")), repr(brk))
+            fm3, _ = sc.parse(sc.render(dict(fm, exit=f"boom{brk}host: evil"), secs))
+            self.assertEqual(fm3["host"], "birchbox", repr(brk))
+
+    def test_a_record_of_the_wrong_types_doesnt_stop_the_others(self):
+        """`where`, `journal` or `ts` of the wrong type was a TypeError that ended collect() (and skipped prune)."""
+        for i, bad in enumerate(({"where": None}, {"where": 3}, {"where": ["a"]}, {"journal": {}}, {"ts": "1"},
+                                 {"ts": True})):
+            rec = dict({"service": "box", "exit": "E", "ts": 1}, **bad)
+            write(os.path.join(self.drop, f"{i}.json"), json.dumps(rec))
+        sc.note("box", self.boom(), "a test", drop_dir=self.drop)
+        self.assertEqual(len(sc.collect(self.drop, self.inc, "h", "", "/nowhere")), 1)
+        self.assertEqual(os.listdir(self.drop), [])
 
     def test_failed_unit(self):
         rec = sc.unit_record("sharedbox-web.service", "exit-code", "line 1\nline 2")

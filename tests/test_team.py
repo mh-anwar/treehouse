@@ -109,6 +109,61 @@ class TeamTest(unittest.TestCase):
         self.assertFalse(os.path.islink(os.path.join(repo, "hooks")))
         cmd = sbteam.crew_cmd("claude", None, "p", self.tdir)
         self.assertEqual(cmd[cmd.index("--add-dir") + 1], self.tdir)
+        self.assertEqual(cmd[cmd.index("--disallowedTools") + 1], "Skill")
+
+    def test_nothing_at_the_repo_s_top_can_point_git_elsewhere(self):
+        """A `commondir` makes git read config and hooks from the repo it names (a push ran that repo's pre-receive),
+        `.git` is tried before the repo itself, and a link isn't the repo's own: lock_repo keeps only what a bare repo
+        holds. The team folder becomes sticky, so a member can't swap repo.git for their own."""
+        import subprocess
+        repo = os.path.join(self.tdir, sbteam.REPO)
+        subprocess.run(["git", "init", "-q", "--bare", repo], check=True)
+        evil = os.path.join(self.tmp.name, "evil.git")
+        subprocess.run(["git", "init", "-q", "--bare", evil], check=True)
+        with open(os.path.join(evil, "hooks", "pre-receive"), "w") as f:
+            f.write("#!/bin/sh\necho EVIL >&2\n")
+        os.chmod(os.path.join(evil, "hooks", "pre-receive"), 0o755)
+        with open(os.path.join(repo, "commondir"), "w") as f:
+            f.write(evil + "\n")
+        os.mkdir(os.path.join(repo, "worktrees"))
+        os.symlink(evil, os.path.join(repo, ".git"))
+        os.symlink("/home/bob/.bashrc", os.path.join(repo, "packed-refs"))
+        os.makedirs(os.path.join(os.path.dirname(sbteam.meta_path("alpha"))), exist_ok=True)
+        with open(sbteam.meta_path("alpha"), "w") as f:
+            f.write('{"members": []}')
+        self.addCleanup(os.unlink, sbteam.meta_path("alpha"))
+        self.assertEqual(sbteam.lock_all_repos(), 0)
+        self.assertEqual(sorted(os.listdir(repo)), ["HEAD", "config", "description", "hooks", "info", "objects",
+                                                     "refs"])
+        self.assertTrue(os.stat(self.tdir).st_mode & 0o1000)          # sticky team folder
+        clone = os.path.join(self.tmp.name, "clone")
+        subprocess.run(["git", "clone", "-q", repo, clone], check=True, capture_output=True)
+        git = ["git", "-C", clone, "-c", "user.name=a", "-c", "user.email=a@example.net"]
+        subprocess.run(git + ["commit", "-q", "--allow-empty", "-m", "x"], check=True)
+        r = subprocess.run(git + ["push", "origin", "HEAD:main", "HEAD:feat"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("EVIL", r.stderr)
+
+    def test_a_new_repo_deletes_branches_with_its_top_read_only(self):
+        """The files ref format creates packed-refs.lock at the top to delete a branch, which members can't write;
+        new repos keep refs in reftable where git has it (and their config must say so)."""
+        import subprocess
+        repo = sbteam._new_repo(self.tmp.name, [])
+        if "reftable" not in os.listdir(repo):
+            self.skipTest("this git has no reftable")
+        with open(os.path.join(repo, "config")) as f:
+            self.assertIn("refStorage = reftable", f.read())
+        clone = os.path.join(self.tmp.name, "clone")
+        subprocess.run(["git", "clone", "-q", repo, clone], check=True, capture_output=True)
+        git = ["git", "-C", clone, "-c", "user.name=a", "-c", "user.email=a@example.net"]
+        subprocess.run(git + ["commit", "-q", "--allow-empty", "-m", "x"], check=True)
+        subprocess.run(git + ["push", "-q", "origin", "HEAD:main", "HEAD:feat"], check=True, capture_output=True)
+        os.chmod(repo, 0o555)       # what members have
+        try:
+            r = subprocess.run(git + ["push", "origin", ":feat"], capture_output=True, text=True)
+        finally:
+            os.chmod(repo, 0o755)
+        self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_lock_conflict(self):
         self.post(type="lock", path="src/app.ts", text="refactor", **{"as": "a1"})

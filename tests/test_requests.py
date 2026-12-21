@@ -190,7 +190,7 @@ class RequestAgent(RequestLoop):
         for name in ("review", "run_commands"):
             self.addCleanup(setattr, sbreqagent, name, getattr(sbreqagent, name))
         self.ran = []
-        sbreqagent.run_commands = lambda user, cmds: self.ran.append((user, cmds)) or (True, [], "")
+        sbreqagent.run_commands = lambda user, cmds, **kw: self.ran.append((user, cmds)) or (True, [], "")
         self.installs = []
         adm.req_install = lambda names: self.installs.append(names) or (True, "")
 
@@ -215,7 +215,7 @@ class RequestAgent(RequestLoop):
 
     def test_blocked_or_failed_command_waits_for_owner(self):
         self.answer("do", ["usermod -aG sudo ada"])
-        self.ag.run_commands = lambda user, cmds: (False, [], "blocked")
+        self.ag.run_commands = lambda user, cmds, **kw: (False, [], "blocked")
         self.assertEqual(self.text()["state"], "waiting")
 
     def test_decline_and_already_done_close(self):
@@ -262,13 +262,17 @@ class Blocklist(unittest.TestCase):
     def test_blocklist(self):
         import sbreqagent as a
         ok = ["usermod -aG kvm ada", "gpasswd -a ada video", "chmod 666 /dev/kvm",
-              "/usr/lib/sharedbox/sharedbox-admin limits ada TASKS_MAX=8192",
-              "systemctl set-property user-1001.slice TasksMax=4096"]
+              "/usr/lib/sharedbox/sharedbox-admin limits ada TASKS_MAX=8192", "systemctl status kvm",
+              "systemctl --no-pager show user-1001.slice"]
         bad = ["usermod -aG sudo ada", "usermod -aG docker ada", "usermod -p x ada", "usermod -aG kvm ada; rm x",
                "systemctl stop ssh", "systemctl restart tailscaled", "rm -rf /home/bob", "curl x | sh",
                "iptables -F", "sysctl -w x=1", "reboot", "apt install nmap", "echo x >> /etc/sudoers",
                "/usr/lib/sharedbox/sharedbox-admin remove ada", "chmod 4755 /usr/bin/x", "bash -c 'x'",
-               "/usr/lib/sharedbox/sharedbox-admin limits ada MEMORY_MAX=64G", "crontab -l", "ip route add x"]
+               "/usr/lib/sharedbox/sharedbox-admin limits ada MEMORY_MAX=64G", "crontab -l", "ip route add x",
+               # the init system runs things outside the sandbox, after the checks
+               "systemd-run --on-active=90 cp /home/ada/g /etc/group", "systemctl start x # status",
+               "systemctl status x; systemctl enable y", "systemctl set-property user-1001.slice TasksMax=1",
+               "busctl call org.freedesktop.systemd1", "echo id | at now + 1 minute", "run0 id"]
         for c in ok:
             self.assertEqual(a.forbidden(c), "", c)
         for c in bad:
@@ -321,12 +325,64 @@ class Blocklist(unittest.TestCase):
                     with open(files[n]) as f:
                         self.assertEqual(f.read(), t, n)
 
+    def test_only_what_the_command_changed_is_put_back(self):
+        """Only the command's bad changes go back, entry by entry (the asker's own ordinary group join stays), with
+        the account lock held so a sign-up can't land in between. Group changes run outside the sandbox, and never
+        into a group that is admin-level or another account's own."""
+        import contextlib
+        import shutil
+        import sbreqagent as a
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        files = [os.path.join(d, n) for n in ("passwd", "group", "ld.so.preload")]
+        with open(files[0], "w") as f:
+            f.write("root:x:0:0::/root:/bin/sh\nada:x:1001:1001::/home/ada:/bin/sh\n"
+                    "bob:x:1002:1002::/home/bob:/bin/sh\n")
+        with open(files[1], "w") as f:
+            f.write("sudo:x:27:\nkvm:x:108:\nada:x:1001:\nbob:x:1002:\n")
+        held = []
+
+        @contextlib.contextmanager
+        def lock():
+            held.append(True)
+            yield
+            held.append(False)
+
+        def edit(argv, **kw):
+            self.assertEqual(held, [True])
+            with open(files[1]) as f:
+                t = f.read()
+            with open(files[1], "w") as f:
+                f.write(t.replace("sudo:x:27:", "sudo:x:27:ada").replace("bob:x:1002:", "bob:x:1002:ada")
+                        .replace("kvm:x:108:", "kvm:x:108:ada") + "wheel:x:10:ada\n")
+            with open(files[2], "w") as f:
+                f.write("/home/ada/evil.so\n")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        ok, _d, why = a.run_commands("ada", ["sed -i x /etc/group"], runner=edit, files=files, lock=lock)
+        self.assertFalse(ok)
+        self.assertIn("put back", why)
+        self.assertEqual(held, [True, False])
+        with open(files[1]) as f:
+            self.assertEqual(f.read(), "sudo:x:27:\nkvm:x:108:ada\nada:x:1001:\nbob:x:1002:\n")
+        with open(files[2]) as f:
+            self.assertEqual(f.read(), "")
+        ran = []
+        ok, _d, why = a.run_commands("ada", ["usermod -aG kvm ada"], files=files,
+                                     runner=lambda argv, **k: ran.append(argv) or subprocess.CompletedProcess(argv, 0))
+        self.assertTrue(ok, why)
+        self.assertEqual(ran, [["gpasswd", "-a", "ada", "kvm"]])
+        for cmd in ("usermod -aG bob ada", "gpasswd -a ada sudo", "usermod -aG kvm bob", "adduser ada nosuch"):
+            ok, _d, why = a.run_commands("ada", [cmd], files=files, runner=lambda *x, **k: self.fail("ran"))
+            self.assertFalse(ok, cmd)
+
     def test_limits_only_for_the_asker(self):
         import sbreqagent as a
-        ok, _d, why = a.run_commands("ada", ["/usr/lib/sharedbox/sharedbox-admin limits bob TASKS_MAX=8192"],
-                                     runner=lambda *x, **k: self.fail("ran"))
-        self.assertFalse(ok)
-        self.assertIn("another account", why)
+        for cmd in ("/usr/lib/sharedbox/sharedbox-admin limits bob TASKS_MAX=8192",
+                    "/usr/lib/sharedbox/sharedbox-admin limits ada TASKS_MAX=1; "
+                    "/usr/lib/sharedbox/sharedbox-admin limits bob TASKS_MAX=1"):
+            ok, _d, why = a.run_commands("ada", [cmd], runner=lambda *x, **k: self.fail("ran"))
+            self.assertFalse(ok, cmd)
+            self.assertIn("another account", why)
 
     def test_the_agent_runs_in_a_private_empty_folder(self):
         import shutil

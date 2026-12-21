@@ -22,6 +22,11 @@ Crew (`box team crew start foreman|comms|platform-engineer`): a per-user unit th
 cheap Python checks on each event (stale claims, duplicate work, finished tasks, box load), and only then
 starts a headless agent (claude -p, small model) with a minimum interval and an hourly cap.
 
+The team folder is sticky (like /tmp): members add files and edit root's board, notes and status in place, but only
+root can rename or delete what root made there, so nobody can swap repo.git for a repo of their own whose hooks would
+run as every teammate who pushes. repo.git's top is root's and read-only (lock_repo); new repos keep refs in reftable
+where git has it, so deleting a branch never needs to write there.
+
 Stdlib only. Everything but handle()/sync() runs unprivileged as the calling user.
 """
 
@@ -439,16 +444,20 @@ def _run(cmd):
     return subprocess.run(cmd, capture_output=True, text=True, timeout=120)
 
 
+def _spec(members):
+    return ",".join(f"u:{m}:rwX,d:u:{m}:rwX" for m in members) + ",d:u::rwX,d:g::---,d:o::---,d:m::rwX,m::rwX"
+
+
 def _acl(path, members, recursive=False):
-    """Give every member rwX (and the same as default for new files) on path."""
-    spec = ",".join(f"u:{m}:rwX,d:u:{m}:rwX" for m in members) + ",d:u::rwX,d:g::---,d:o::---,d:m::rwX,m::rwX"
-    r = _run(["setfacl", *(["-R"] if recursive else []), "-m", spec, "--", path])
+    """Give every member rwX (and the same as default for new files) on path. Recursive walks never follow a link
+    (-P), not even `path` itself: members can write the team folder."""
+    r = _run(["setfacl", *(["-R", "-P"] if recursive else []), "-m", _spec(members), "--", path])
     if r.returncode:
         raise RuntimeError(f"setfacl failed: {r.stderr.strip()[:300]}")
 
 
 REPO_CONFIG = """[core]
-\trepositoryformatversion = 0
+\trepositoryformatversion = {version}
 \tfilemode = true
 \tbare = true
 \tsharedrepository = 1
@@ -458,45 +467,81 @@ REPO_CONFIG = """[core]
 [gc]
 \tauto = 0
 """
+REPO_DIRS = ("hooks", "info", "objects", "refs", "logs", "branches", "reftable")
+REPO_FILES = ("HEAD", "config", "description", "packed-refs", "FETCH_HEAD", "ORIG_HEAD", "shallow")
+REPO_WRITABLE = ("objects", "refs", "logs", "reftable")   # where a push writes
+_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def _write_at(dfd, name, text):
+    tmp = f".{name}-{os.getpid()}"
+    f = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644, dir_fd=dfd)
+    with os.fdopen(f, "w") as fh:
+        fh.write(text)
+        _fd_acl(fh.fileno(), ["-b"])
+    os.replace(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+
+
+def _remove_at(dfd, name):
+    import stat
+    if stat.S_ISDIR(os.stat(name, dir_fd=dfd, follow_symlinks=False).st_mode):
+        shutil.rmtree(name, dir_fd=dfd)
+    else:
+        os.unlink(name, dir_fd=dfd)
 
 
 def lock_repo(repo, members):
-    """repo.git stays writable where pushes write (objects, refs), but its hooks and config are root's: a push to a
-    local path runs the hooks (and config's core.hooksPath) as the pusher, so a member who could write them could
+    """repo.git stays writable where pushes write (objects, refs, reftable), but everything else is root's: a push to
+    a local path runs the hooks (and config's core.hooksPath) as the pusher, so a member who could write them could
     run code as every teammate who pushes. git's safe.directory check exists to stop exactly that, and `box team
-    clone` adds this repo to it. The top folder becomes read-only for members, so nobody can swap hooks/ or config
-    for their own; with gc off there is never a packed-refs to rewrite there. Members can write the team folder, so
-    everything here goes through file descriptors opened without following links: a repo.git that isn't a real
-    folder of root's is left alone. hooks/ keeps only git's *.sample files, and config is written fresh."""
+    clone` adds this repo to it. The top folder is read-only for members and holds only what a bare repo has:
+    anything else goes, above all a `commondir` or `.git` (git would take config and hooks from wherever they point)
+    and links. hooks/ keeps only git's *.sample files and config is written fresh. Members can write the team folder,
+    so everything here goes through file descriptors opened without following links. A repo.git that isn't a real
+    folder of this account's (root's) is refused (secure_team replaces it). Returns whether it was locked."""
+    import stat
     try:
-        fd = os.open(repo, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        fd = os.open(repo, _DIR)
     except OSError:
         return False
     try:
-        if os.fstat(fd).st_uid != 0 and os.geteuid() == 0:
+        if os.fstat(fd).st_uid != os.geteuid():
             return False
+        for name in os.listdir(fd):
+            st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if name in REPO_DIRS and stat.S_ISDIR(st.st_mode):
+                continue
+            if name in REPO_FILES and stat.S_ISREG(st.st_mode) and st.st_nlink == 1:
+                f = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+                try:
+                    if os.geteuid() == 0:
+                        os.fchown(f, 0, 0)
+                    os.fchmod(f, 0o644)
+                    _fd_acl(f, ["-b"])
+                finally:
+                    os.close(f)
+                continue
+            _remove_at(fd, name)
+        reftable = "reftable" in os.listdir(fd)
+        if "HEAD" not in os.listdir(fd):
+            _write_at(fd, "HEAD", "ref: refs/heads/.invalid\n" if reftable else "ref: refs/heads/main\n")
         try:
-            hfd = os.open("hooks", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+            hfd = os.open("hooks", _DIR, dir_fd=fd)
         except FileNotFoundError:
             os.mkdir("hooks", 0o755, dir_fd=fd)
-            hfd = os.open("hooks", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
-        except OSError:          # a link or a file where hooks/ should be
-            os.unlink("hooks", dir_fd=fd)
-            os.mkdir("hooks", 0o755, dir_fd=fd)
-            hfd = os.open("hooks", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+            hfd = os.open("hooks", _DIR, dir_fd=fd)
         try:
             for e in os.scandir(hfd):
-                if not e.name.endswith(".sample") or not e.is_file(follow_symlinks=False):
-                    if e.is_dir(follow_symlinks=False):
-                        shutil.rmtree(e.name, dir_fd=hfd)
-                    else:
-                        os.unlink(e.name, dir_fd=hfd)
+                if not e.name.endswith(".sample") or not e.is_file(follow_symlinks=False) \
+                        or e.stat(follow_symlinks=False).st_nlink != 1:
+                    _remove_at(hfd, e.name)
                     continue
                 f = os.open(e.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=hfd)
                 try:
                     if os.geteuid() == 0:
                         os.fchown(f, 0, 0)
                     os.fchmod(f, 0o644)
+                    _fd_acl(f, ["-b"])
                 finally:
                     os.close(f)
             _fd_acl(hfd, ["-b"])
@@ -505,36 +550,112 @@ def lock_repo(repo, members):
             os.fchmod(hfd, 0o755)
         finally:
             os.close(hfd)
-        tmp = f".config-{os.getpid()}"
-        cf = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644, dir_fd=fd)
-        with os.fdopen(cf, "w") as f:
-            f.write(REPO_CONFIG)
-        os.replace(tmp, "config", src_dir_fd=fd, dst_dir_fd=fd)
+        _write_at(fd, "config", REPO_CONFIG.format(version=1) + "[extensions]\n\trefStorage = reftable\n"
+                  if reftable else REPO_CONFIG.format(version=0))
         if os.geteuid() == 0:
             os.fchown(fd, 0, 0)
         os.fchmod(fd, 0o2755)
-        _fd_acl(fd, ["-m", ",".join([f"u:{m}:r-x" for m in members] + ["m::r-x"])])
+        _fd_acl(fd, ["-b"])
+        if members:
+            _fd_acl(fd, ["-m", ",".join([f"u:{m}:r-x" for m in members] + ["m::r-x"])])
+            for name in REPO_WRITABLE:
+                try:
+                    sfd = os.open(name, _DIR, dir_fd=fd)
+                except OSError:
+                    continue
+                try:
+                    _fd_acl(sfd, ["-R", "-m", _spec(members)])
+                finally:
+                    os.close(sfd)
         return True
     finally:
         os.close(fd)
 
 
 def _fd_acl(fd, args):
-    """setfacl on an open folder (by /proc/self/fd, so never through a name someone else could swap)."""
+    """setfacl on an open file or folder (by /proc/self/fd, so never through a name someone else could swap)."""
     subprocess.run(["setfacl", *args, "--", f"/proc/self/fd/{fd}"], pass_fds=(fd,), capture_output=True)
 
 
+def _new_repo(base, members):
+    """A locked repo.git made in root's own folder (no member can touch it half-made), to be moved into place.
+    Refs in reftable where git has it (2.45+): deleting a branch then writes only inside reftable/, while the files
+    format must create packed-refs.lock at the top, which members can't write."""
+    tmp = os.path.join(base, f".new-repo-{os.getpid()}-{os.urandom(4).hex()}")
+    for extra in (["--ref-format=reftable"], []):
+        r = _run(["git", "init", "-q", "--bare", "--shared=group", "-b", "main", *extra, tmp])
+        if r.returncode == 0:
+            break
+        shutil.rmtree(tmp, ignore_errors=True)
+    else:
+        raise RuntimeError(f"git init failed: {r.stderr.strip()[:300]}")
+    if not lock_repo(tmp, members):
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise RuntimeError("couldn't lock the new team repository")
+    return tmp
+
+
+def secure_team(base, name, members):
+    """The team folder is sticky (members can't rename or replace what root made in it: they could swap repo.git for
+    a repo of their own, with hooks, and teammates trust that path), and its repo.git is locked. A repo.git that isn't
+    root's (put there before the folder was sticky) or is missing goes to the trash and an empty locked one takes its
+    place. Returns "" or what was wrong, for the owner."""
+    import sbcommon as sb
+    import stat
+    d = os.path.join(base, name)
+    dfd = os.open(d, _DIR)
+    try:
+        st = os.fstat(dfd)
+        if st.st_uid != os.geteuid():
+            return f"team folder {d} isn't root's; left alone"
+        os.fchmod(dfd, stat.S_IMODE(st.st_mode) | stat.S_ISVTX)
+        try:
+            rst = os.stat(REPO, dir_fd=dfd, follow_symlinks=False)
+        except FileNotFoundError:
+            rst = None
+        if rst and stat.S_ISDIR(rst.st_mode) and rst.st_uid == os.geteuid():
+            return "" if lock_repo(os.path.join(d, REPO), members) else f"couldn't lock {d}/{REPO}"
+        why = f"{d}/{REPO} " + ("was missing" if rst is None else f"wasn't root's (owner uid {rst.st_uid})")
+        if rst is not None:
+            trash = os.path.join(base, ".trash")
+            os.makedirs(trash, mode=0o700, exist_ok=True)
+            dest = os.path.join(trash, f"{name}-{REPO}-{time.strftime('%Y%m%d-%H%M%S')}")
+            os.rename(REPO, dest, src_dir_fd=dfd)
+            why += f"; moved to {dest}"
+        new = _new_repo(base, members)
+        try:
+            os.rename(new, os.path.join(d, REPO))
+        except OSError:
+            shutil.rmtree(new, ignore_errors=True)
+            raise
+        sb.log_event("team_repo_replaced", None, team=name, why=why)
+        return why + "; an empty locked repo.git is in its place (push your branches again)"
+    finally:
+        os.close(dfd)
+
+
 def lock_all_repos(cfg=None):
-    """install.sh: teams made before lock_repo existed."""
+    """install.sh: every team, each on its own (one that fails doesn't stop the rest)."""
+    import sbcommon as sb
     base = teams_dir(cfg)
+    bad = 0
     for name in sorted(os.listdir(base)) if os.path.isdir(base) else []:
-        import sbcommon as sb
-        m = sb.read_json(meta_path(name), {}) or {}
-        lock_repo(os.path.join(base, name, REPO), [x for x in m.get("members") or [] if isinstance(x, str)])
+        m = sb.read_json(meta_path(name), None) if NAME_RE.match(name) else None
+        if not isinstance(m, dict):
+            continue
+        try:
+            members = [x for x in m.get("members") or [] if isinstance(x, str) and USER_RE.match(x)]
+            why = secure_team(base, name, members)
+        except Exception as e:  # noqa: BLE001
+            why = str(e) or type(e).__name__
+        if why:
+            bad += 1
+            print(f"team {name}: {why}", file=sys.stderr)
+    return bad
 
 
 def _drop_acl(path, users):
-    _run(["setfacl", "-R", "-x", ",".join(f"u:{u},d:u:{u}" for u in users), "--", path])
+    _run(["setfacl", "-R", "-P", "-x", ",".join(f"u:{u},d:u:{u}" for u in users), "--", path])
 
 
 def may_create(cfg, user, members):
@@ -599,20 +720,20 @@ def handle(cfg, user, req):
             return {"ok": False, "error": f"team {name} already exists ({d})"}
         os.makedirs(base, mode=0o755, exist_ok=True)
         os.chmod(base, 0o755)  # names visible (my_teams lists it); each team dir is members-only
-        os.mkdir(d, 0o770)
+        os.mkdir(d, 0o1770)
         os.chown(d, 0, 0)
+        os.chmod(d, 0o1770)   # sticky: members can't rename or replace what root puts here (repo.git above all)
+        try:   # the repo is in place, locked, before any member can write the folder
+            os.rename(_new_repo(base, members), os.path.join(d, REPO))
+        except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+            shutil.rmtree(d, ignore_errors=True)
+            return {"ok": False, "error": f"couldn't make the team's repository: {e}"}
         _acl(d, members)
         for fn, text in ((BOARD, ""), (NOTES, NOTES_TEMPLATE.format(
                 name=name, repo=os.path.join(d, REPO), members="\n".join(f"- {m}: " for m in members))),
                 (STATUS, "")):
             with open(os.open(os.path.join(d, fn), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o660), "w") as f:
                 f.write(text)
-        repo = os.path.join(d, REPO)
-        r = _run(["git", "init", "--bare", "--shared=group", "-b", "main", repo])
-        if r.returncode == 0:
-            _run(["git", "--git-dir", repo, "config", "receive.denyNonFastForwards", "false"])
-            _acl(repo, members, recursive=True)
-            lock_repo(repo, members)
         meta = {"name": name, "members": members, "created_by": user, "created": int(time.time())}
     elif not meta:
         return {"ok": False, "error": f"no team called {name}"}
@@ -622,9 +743,20 @@ def handle(cfg, user, req):
         bad = [m for m in members if not _eligible(cfg, m)]
         if bad or not members:
             return {"ok": False, "error": f"not box users: {', '.join(bad)}" if bad else "who? --members a,b"}
-        _acl(d, members, recursive=True)
+        _acl(d, members)
+        for e in os.listdir(d):   # everything but repo.git, whose top stays root's (secure_team gives its share)
+            if e != REPO:
+                try:
+                    _acl(os.path.join(d, e), members, recursive=True)
+                except RuntimeError:
+                    pass
         meta["members"] = list(dict.fromkeys(meta["members"] + members))
-        lock_repo(os.path.join(d, REPO), meta["members"])   # the recursive ACL just reached hooks/ and config too
+        try:
+            warn = secure_team(base, name, meta["members"])
+        except Exception as e:  # noqa: BLE001
+            warn = str(e) or type(e).__name__
+        if warn:
+            sb.log_event("team_repo_problem", user, team=name, why=warn)
     elif action == "team-remove":
         _drop_acl(d, members)
         meta["members"] = [m for m in meta["members"] if m not in members]
@@ -827,10 +959,11 @@ def crew_cmd(agent, model, prompt, tdir):
         return ["codex", "exec", "--skip-git-repo-check", "-C", tdir, "--sandbox", "workspace-write"] \
             + (["-m", model] if model else []) + [prompt]
     # run from a private folder (crew_cwd), with the team folder added for reading: Claude Code takes project
-    # settings (hooks, allow lists) and CLAUDE.md from its working folder, and every member can write the team's
+    # settings (hooks, allow lists) and CLAUDE.md from its working folder, and every member can write the team's.
+    # Skills are off: an added folder's .claude/skills still load, and a member could put one there.
     return ["claude", "-p", prompt, "--model", model or "haiku", "--add-dir", tdir, "--allowedTools",
             "Bash(box team:*)", "Bash(box status:*)", "Bash(box issues:*)", "Bash(ps:*)", "Bash(git log:*)",
-            "Read", "Grep", "Glob"]
+            "Read", "Grep", "Glob", "--disallowedTools", "Skill"]
 
 
 def crew_cwd(name, role):

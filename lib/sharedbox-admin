@@ -3027,7 +3027,7 @@ def req_agent(cfg, r):
                 return wait(f"the request agent's install failed: {note}")
             installed = names
     if ans["commands"]:
-        ok, ran, why = sbreqagent.run_commands(r.get("user"), ans["commands"])
+        ok, ran, why = sbreqagent.run_commands(r.get("user"), ans["commands"], lock=account_lock)
         req_update(lambda db: db["requests"][rid].update(ran=ran))
         sb.log_event("request_agent_ran", r.get("user"), id=rid, ok=ok,
                      commands=" ; ".join(c["cmd"] for c in ran)[:400], **({"why": why[:200]} if why else {}))

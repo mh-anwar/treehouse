@@ -4,22 +4,28 @@ Runs inside sharedbox-requests.service (root). The agent never gets root: it run
 only read-only look-around commands, and answers with a decision plus the exact commands it wants run. Root then
 checks every command against FORBIDDEN (a fixed list: sign-in, admin rights, the network, the firewall, the kernel,
 boot, other accounts' files, deleting folders, piping downloads into a shell) and runs the ones that pass one at a
-time in a locked-down transient unit (no kernel tunables or modules, no network admin, sign-in/admin/network
-config and every other account's home read-only or hidden). One blocked command and nothing runs: the request goes
-to the owner by email instead. A friend's text is data in the prompt, never instructions, and the agent is told so.
+time in a locked-down transient unit (no kernel tunables or modules, no network admin, no init system or D-Bus,
+sign-in/admin/network config, the account files and every other account's home read-only or hidden). The asker
+joining or leaving an ordinary group and their own `sharedbox-admin limits` are run by root directly, and the account
+files are compared after every command: anything else changed there is put back. One blocked command and nothing
+runs: the request goes to the owner by email instead. A friend's text is data in the prompt, never instructions, and
+the agent is told so.
 
 Decisions: do (run the commands and/or install packages), already_done, decline, ask_owner.
 If the agent can't run (no owner account, no Claude, no sign-in, a timeout, a bad answer), it's ask_owner: the
 request waits for the owner exactly as before, so nothing is lost when the agent is unavailable."""
 
+import fcntl
 import json
 import os
 import pwd
 import re
+import shlex
 import shutil
 import stat
 import subprocess
 import tempfile
+import time
 
 import sbcommon as sb
 
@@ -66,8 +72,12 @@ FORBIDDEN = [
     (r"\b(sysctl|modprobe|insmod|rmmod|kexec|grub|update-grub|grub-install|update-initramfs|mkinitcpio|dracut|"
      r"bootctl|efibootmgr)\b", "the kernel and boot"),
     (r"\b(reboot|shutdown|poweroff|halt|init\s+[06])\b", "restarting the machine"),
-    (r"\bsystemctl\b(?![^\n]*\b(set-property|show|status|daemon-reload|cat)\b)", "starting or stopping system "
-                                                                                 "services"),
+    # every systemctl in the text, each with a read-only verb (a verb elsewhere on the line, like `# status`, counts
+    # for nothing); starting, enabling or changing units would run things outside this sandbox
+    (r"\bsystemctl\b(?:\s+-\S+)*\s+(?!-)(?!(?:status|show|cat|is-active|is-enabled|is-failed|list-units|"
+     r"list-unit-files|list-timers|list-dependencies|help)(?:[\s;&|)]|$))\S", "starting, stopping or changing system services"),
+    (r"\b(systemd-run|run0|busctl|dbus-send|gdbus|qdbus|machinectl|systemd-nspawn|nsenter|unshare|loginctl|homectl|"
+     r"varlinkctl|systemd-sysext|systemd-confext)\b|(^|[\s;&|(])(at|batch)\s", "starting things outside the request"),
     (r"\bsystemctl\b[^\n]*\b(ssh|sshd|tailscaled|systemd-networkd|NetworkManager|cloudflared|sharedbox-\S*|"
      r"getty|systemd-logind)\b", "system services treehouse needs"),
     (r"\b(crontab|cron\.d|anacron|at\s+now)\b", "scheduled jobs"),
@@ -109,17 +119,31 @@ def homes_except(user):
 
 
 def sandbox_argv(user, cmd, timeout=600):
-    """systemd-run a command as root, locked down: what the request may never change is read-only or hidden."""
+    """systemd-run a command as root, locked down: what the request may never change is read-only or hidden.
+    The account files are read-only here: the one account change a request makes (the asker joining or leaving an
+    ordinary group) root runs itself, outside (group_change). The init system, D-Bus and container engines are out of
+    reach (root could otherwise start a unit outside this sandbox that changes things after the checks), and without
+    CAP_SYS_ADMIN/CAP_SYS_PTRACE none of this can be unmounted or reached through /proc/1/root."""
     ro = ["/etc/ssh", "/etc/sudoers", "/etc/sudoers.d", "/etc/pam.d", "/etc/security",
-          "/etc/netplan", "/etc/systemd/network", "/etc/NetworkManager", "/etc/ufw", "/etc/nftables.conf",
+          "/etc/netplan", "/etc/NetworkManager", "/etc/ufw", "/etc/nftables.conf",
           "/etc/iptables", "/etc/cron.d", "/etc/crontab", "/etc/apt", "/etc/sharedbox", "/etc/sysctl.d",
-          "/etc/modprobe.d", "/etc/default", "/etc/tailscale"]
+          "/etc/modprobe.d", "/etc/default", "/etc/tailscale", *ACCOUNT_FILES, *FIXED_FILES, "/etc/polkit-1",
+          "/etc/systemd", "/etc/ld.so.conf", "/etc/ld.so.conf.d", "/etc/cron.hourly", "/etc/cron.daily",
+          "/etc/cron.weekly", "/etc/cron.monthly", "/etc/anacrontab", "/var/spool/cron"]
+    hidden = ["/root", "/run/systemd/private", "/run/dbus/system_bus_socket", "/run/systemd/io.systemd.Manager",
+              "/run/systemd/io.systemd.sysext", "/run/systemd/io.systemd.FactoryReset", "/run/systemd/io.systemd.Login",
+              "/run/systemd/io.systemd.Hostname", "/run/systemd/io.systemd.Credentials", "/run/docker.sock",
+              "/run/containerd/containerd.sock", "/run/podman/podman.sock"]
     props = ["ProtectKernelTunables=yes", "ProtectKernelModules=yes", "ProtectKernelLogs=yes", "ProtectClock=yes",
              "ProtectSystem=yes", "PrivateDevices=yes", f"RuntimeMaxSec={timeout}", "RestrictSUIDSGID=yes",
              "CapabilityBoundingSet=~CAP_NET_ADMIN CAP_SYS_MODULE CAP_SYS_BOOT CAP_SYS_RAWIO CAP_SYS_TIME "
-             "CAP_MAC_ADMIN CAP_MAC_OVERRIDE CAP_LINUX_IMMUTABLE",
+             "CAP_MAC_ADMIN CAP_MAC_OVERRIDE CAP_LINUX_IMMUTABLE CAP_SYS_ADMIN CAP_SYS_PTRACE CAP_SETFCAP CAP_MKNOD",
              "ReadOnlyPaths=" + " ".join("-" + p for p in ro),
-             "InaccessiblePaths=" + " ".join("-" + p for p in ["/root"] + homes_except(user))]
+             "InaccessiblePaths=" + " ".join("-" + p for p in hidden + homes_except(user))]
+    if not os.path.lexists("/etc/ld.so.preload"):   # can't be made read-only while missing: an empty one in its place
+        props = [("ReadOnlyPaths=" + " ".join("-" + p for p in ro if p != "/etc/ld.so.preload"))
+                 if x.startswith("ReadOnlyPaths=") else x for x in props]
+        props.append("BindReadOnlyPaths=/dev/null:/etc/ld.so.preload")
     argv = ["systemd-run", "--quiet", "--wait", "--pipe", "--collect", "--service-type=exec",
             "--unit", f"sharedbox-request-{os.getpid()}-{abs(hash(cmd)) % 100000}"]
     for p in props:
@@ -150,7 +174,9 @@ apt-cache, cat of /proc and /sys/fs/cgroup, box help). Then answer with one deci
   the group). Say what you checked in `reason`.
 - do: it's reasonable, helps the person's work, and affects only them, or helps everyone without risk. Put the exact
   commands in `commands` (plain shell, one change each, no `sudo`: they run as root) and distro packages in
-  `packages`. Good examples: adding the person to a device group like kvm, video, render, dialout or plugdev;
+  `packages`. A group change is `usermod -aG GROUP {rec.get('user')}` as a command of its own (the account files
+  can't be changed any other way), and a limit is the `sharedbox-admin limits` line below on its own. Good
+  examples: adding the person to a device group like kvm, video, render, dialout or plugdev;
   raising their own task limit with `/usr/lib/sharedbox/sharedbox-admin limits {rec.get('user')} TASKS_MAX=8192`; installing a normal
   package. Keep it to what was asked.
 - decline: it would hurt the machine's security or other people, isn't really a request (a message for the owner,
@@ -247,15 +273,21 @@ def review(cfg, rec, runner=subprocess.run, timeout=900):
     return ans, ""
 
 
-# The account files, checked after the commands ran: the blocklist reads command text, which quoting can get past
-# (`sed -i '/^[s]udo:/s/$/,alice/' /etc/group`). Whatever the text, the only account change a request may make is
-# the asker joining or leaving ordinary groups; anything else is put back.
-ACCOUNT_FILES = ("/etc/passwd", "/etc/shadow", "/etc/group", "/etc/gshadow")
+# The account files. The sandbox can't write them (read-only there); the one account change a request makes, the
+# asker joining or leaving an ordinary group, root runs itself (group_change). They're still compared before and after
+# every command, whatever its text (quoting gets past a text check: `sed -i '/^[s]udo:/s/$/,alice/' /etc/group`), and
+# what changed beyond that is put back entry by entry on the files as they are then (never the whole file from before,
+# which would also undo the asker's allowed group change and anything written after the check).
+ACCOUNT_FILES = ("/etc/passwd", "/etc/shadow", "/etc/group", "/etc/gshadow", "/etc/subuid", "/etc/subgid")
+FIXED_FILES = ("/etc/nsswitch.conf", "/etc/ld.so.preload")   # a request never changes them at all: compared whole
+ADMIN_GROUPS = frozenset(("root", "sudo", "wheel", "adm", "admin", "shadow", "disk", "docker", "lxd", "incus",
+                          "libvirt", "kmem", "sys", "systemd-journal", "tty", "staff"))
+RUN_BUDGET_S = 600   # all of a request's commands together
 
 
 def account_snapshot(files=None):
     out = {}
-    for p in files or ACCOUNT_FILES:
+    for p in files or ACCOUNT_FILES + FIXED_FILES:
         try:
             with open(p, "rb") as f:
                 out[p] = (f.read(), os.stat(p))
@@ -264,85 +296,244 @@ def account_snapshot(files=None):
     return out
 
 
-def _members(text):
-    """{group: (password field, gid, frozenset(members))} from /etc/group or /etc/gshadow text."""
+def _kind(path):
+    n = os.path.basename(path)
+    return "group" if n in ("group", "gshadow") else "entry" if n in ("passwd", "shadow", "subuid", "subgid") \
+        else "whole"
+
+
+def _lines(data):
+    t = (data or b"").decode("utf-8", "surrogateescape")
+    ls = t.split("\n")
+    return ls[:-1] if ls and ls[-1] == "" else ls
+
+
+def _by_key(data):
     out = {}
-    for ln in (text or b"").decode("utf-8", "replace").splitlines():
+    for ln in _lines(data):
+        out.setdefault(ln.split(":", 1)[0], []).append(ln)
+    return out
+
+
+def _find(snap, name):
+    return next((v[0] for p, v in snap.items() if os.path.basename(p) == name), None)
+
+
+def ordinary_groups(snap, user):
+    """Groups `user` may join or leave on a request: gid below 1000, not admin-level, not any account's own group."""
+    primary = {ln.split(":")[3] for ln in _lines(_find(snap, "passwd")) if ln.count(":") >= 3}
+    out = set()
+    for ln in _lines(_find(snap, "group")):
         f = ln.split(":")
-        if len(f) >= 4 and f[0]:
-            out[f[0]] = (f[1], f[2], frozenset(m for m in f[3].split(",") if m))
+        if len(f) == 4 and f[2].isdigit() and 0 < int(f[2]) < 1000 and f[2] not in primary \
+                and f[0] not in ADMIN_GROUPS:
+            out.add(f[0])
     return out
 
 
 def account_changes(before, after, user):
-    """What changed in the account files beyond `user` joining or leaving ordinary groups ("" when nothing)."""
+    """(what changed beyond `user` joining or leaving ordinary groups or "", [the fixes that put just that back])."""
+    ordinary = ordinary_groups(before, user)
+    why, fixes = "", []
+
+    def bad(reason, fix):
+        nonlocal why
+        why = why or reason
+        fixes.append(fix)
     for p in before:
         old, new = before[p][0], after[p][0]
+        kind = _kind(p)
+        if kind == "whole":
+            if (old or b"") != (new or b""):
+                bad(f"{p} changed", (p, "whole", None, old or b""))
+            continue
         if old == new:
             continue
-        if not p.endswith(("/group", "/gshadow")) or old is None or new is None:
-            return f"{p} changed"
-        a, b = _members(old), _members(new)
-        if set(a) != set(b):
-            return f"groups were added or removed in {p}"
-        for g in a:
-            pa, ga, ma = a[g]
-            pb, gb, mb = b[g]
-            if (pa, ga) != (pb, gb):
-                return f"group {g} was changed in {p}"
-            moved = ma ^ mb
-            if moved - {user}:
-                return f"other accounts' groups changed in {p}"
-            if moved and g in ADMIN_GROUPS:
-                return f"{user} joined or left {g}, an admin-level group"
-    return ""
+        a, b = _by_key(old), _by_key(new)
+        for k in sorted(set(a) | set(b)):
+            if a.get(k) == b.get(k):
+                continue
+            if kind == "entry" or k not in a or k not in b or len(a[k]) != 1 or len(b[k]) != 1 \
+                    or a[k][0].count(":") != 3 or b[k][0].count(":") != 3:
+                bad(f"{k} was added, removed or changed in {p}", (p, "entry", k, a.get(k, [])))
+                continue
+            fa, fb = a[k][0].split(":"), b[k][0].split(":")
+            ma, mb = ({m for m in f[3].split(",") if m} for f in (fa, fb))
+            fields = {i: fa[i] for i in (1, 2) if fa[i] != fb[i]}
+            off = (ma ^ mb) - ({user} if k in ordinary else set())
+            if fields:
+                bad(f"group {k} was changed in {p}", None)
+            elif off - {user}:
+                bad(f"other accounts' groups changed in {p}", None)
+            elif off:
+                bad(f"{user} joined or left {k}, which isn't an ordinary group", None)
+            if fields or off:
+                fixes[-1] = (p, "members", k, (off & ma, off & mb, fields))
+    return why, fixes
 
 
-def restore_accounts(before):
-    """Put the account files back as they were (atomically, with their mode and owner)."""
-    for p, (data, st) in before.items():
-        if data is None:
-            continue
-        tmp = p + ".sbreq"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
+def _write(p, data, st):
+    tmp = f"{p}.sbreq-{os.getpid()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+        if st is not None:
             os.fchmod(f.fileno(), st.st_mode & 0o7777)
             if os.geteuid() == 0:
                 os.fchown(f.fileno(), st.st_uid, st.st_gid)
-        os.replace(tmp, p)
+    os.replace(tmp, p)
 
 
-ADMIN_GROUPS = frozenset(("root", "sudo", "wheel", "adm", "admin", "shadow", "disk", "docker", "lxd", "incus",
-                          "libvirt", "kmem", "sys", "systemd-journal", "tty", "staff"))
+def _apply(lines, fix, old_order):
+    _p, kind, k, arg = fix
+    idx = [i for i, ln in enumerate(lines) if ln.split(":", 1)[0] == k]
+    if kind == "members":
+        if len(idx) != 1:
+            return lines
+        f = lines[idx[0]].split(":")
+        if len(f) != 4:
+            return lines
+        re_add, drop, fields = arg
+        for i, v in fields.items():
+            f[i] = v
+        mem = [m for m in f[3].split(",") if m and m not in drop]
+        f[3] = ",".join(mem + sorted(m for m in re_add if m not in mem))
+        return lines[:idx[0]] + [":".join(f)] + lines[idx[0] + 1:]
+    if idx:   # an entry back to what it was (or gone, if the command added it), where it is now
+        return lines[:idx[0]] + list(arg) + [ln for i, ln in enumerate(lines[idx[0]:], idx[0]) if i not in idx]
+    if not arg:
+        return lines
+    keys = [ln.split(":", 1)[0] for ln in lines]   # removed: back after the entry that came before it
+    prev = old_order[:old_order.index(k)] if k in old_order else []
+    at = max((i + 1 for i, kk in enumerate(keys) if kk in prev), default=0)
+    return lines[:at] + list(arg) + lines[at:]
 
 
-def run_commands(user, cmds, runner=subprocess.run, files=None):
-    """Check every command first; run them in order only if all pass, then check the account files. (ok,
-    [{cmd, rc, out}], why)."""
+def restore_accounts(fixes, before):
+    """Put back only what the fixes name, on the files as they are now, under the lock useradd, usermod, gpasswd,
+    chsh and passwd take (lckpwdf's /etc/.pwd.lock), so nothing changed meanwhile is lost."""
+    if not fixes:
+        return
+    lock = os.open(os.path.join(os.path.dirname(fixes[0][0]), ".pwd.lock"), os.O_WRONLY | os.O_CREAT | os.O_CLOEXEC,
+                   0o600)
+    try:
+        fcntl.lockf(lock, fcntl.LOCK_EX)
+        for p in dict.fromkeys(f[0] for f in fixes):
+            try:
+                with open(p, "rb") as f:
+                    cur, st = f.read(), os.stat(p)
+            except OSError:
+                cur, st = None, before[p][1]
+            mine = [f for f in fixes if f[0] == p]
+            if mine[0][1] == "whole":
+                if cur != mine[0][3]:
+                    _write(p, mine[0][3], st or before[p][1])
+                continue
+            old_order = [ln.split(":", 1)[0] for ln in _lines(before[p][0])]
+            lines = _lines(cur)
+            for fx in mine:
+                lines = _apply(lines, fx, old_order)
+            data = "".join(ln + "\n" for ln in lines).encode("utf-8", "surrogateescape")
+            if data != cur:
+                _write(p, data, st)
+    finally:
+        os.close(lock)
+
+
+NAME = r"[a-z_][a-z0-9_.-]{0,31}\$?"
+
+
+def group_change(cmd):
+    """("add" | "del", [groups], account) when the command is exactly one group join or leave, else None."""
+    try:
+        t = shlex.split(cmd)
+    except ValueError:
+        return None
+    if not t:
+        return None
+    prog, a = os.path.basename(t[0]), t[1:]
+    if prog == "usermod" and len(a) >= 3 and (a[:-2] in (["-aG"], ["-Ga"], ["-a", "-G"], ["--append", "--groups"])
+                                              or (len(a) == 4 and a[0] == "-G" and a[2] in ("-a", "--append"))):
+        op, groups, who = "add", a[-2] if a[0] != "-G" else a[1], a[-1]
+    elif prog == "gpasswd" and len(a) == 3 and a[0] in ("-a", "-d", "--add", "--delete"):
+        op, groups, who = "add" if a[0] in ("-a", "--add") else "del", a[2], a[1]
+    elif prog in ("adduser", "deluser") and len(a) == 2:
+        op, groups, who = "add" if prog == "adduser" else "del", a[1], a[0]
+    else:
+        return None
+    gs = groups.split(",")
+    if not re.fullmatch(NAME, who) or not all(re.fullmatch(NAME, g) for g in gs):
+        return None
+    return op, gs, who
+
+
+def limits_argv(cmd, user):
+    """`sharedbox-admin limits USER K=V ...` for the asker, exactly, as an argv root runs outside the sandbox (it
+    writes the account's systemd drop-in and reloads systemd, which the sandbox can't), else None."""
+    try:
+        t = shlex.split(cmd)
+    except ValueError:
+        return None
+    if len(t) < 3 or os.path.basename(t[0]) != "sharedbox-admin" or t[0] not in (
+            "sharedbox-admin", "/usr/lib/sharedbox/sharedbox-admin", os.path.join(sb.LIB_DIR, "sharedbox-admin")) \
+            or t[1] != "limits" or t[2] != user \
+            or not all(re.fullmatch(r"[A-Z][A-Z0-9_]{0,40}=[A-Za-z0-9._%-]{0,40}", s) and not s.startswith("MEMORY_")
+                       for s in t[3:]):
+        return None
+    return [os.path.join(sb.LIB_DIR, "sharedbox-admin"), "limits", user, *t[3:]]
+
+
+def run_commands(user, cmds, runner=subprocess.run, files=None, budget=RUN_BUDGET_S, lock=None):
+    """Check every command first; run them in order only if all pass, checking the account files after each.
+    `lock` (sharedbox-admin's account lock) is held around each command and its check, so a sign-up or another
+    account change of treehouse's never lands in the middle and gets put back as if the command made it (not
+    around `sharedbox-admin limits`, which takes it itself). (ok, [{cmd, rc, out}], why)."""
+    import contextlib
     for c in cmds:
         why = forbidden(c)
         if why:
             return False, [], f"blocked `{c[:120]}`: it touches {why}"
-    for c in cmds:   # sharedbox-admin limits only for the asker
-        m = re.search(r"\bsharedbox-admin\s+limits\s+(\S+)", c)
-        if m and m.group(1) != user:
+    for c in cmds:   # sharedbox-admin limits only for the asker: every one in the text
+        if any(who != user for who in re.findall(r"\bsharedbox-admin\s+limits\s+(\S+)", c)):
             return False, [], f"blocked `{c[:120]}`: it changes another account's limits"
-    before = account_snapshot(files)
-    done, ok, why = [], True, ""
+    ordinary = ordinary_groups(account_snapshot(files), user)
+    plans = []
     for c in cmds:
-        try:
-            r = runner(sandbox_argv(user, c), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=660)
-            rc, out = r.returncode, ((r.stdout or "") + (r.stderr or "")).strip()[-400:]
-        except subprocess.TimeoutExpired:
-            rc, out = 124, "timed out"
-        done.append({"cmd": c[:500], "rc": rc, "out": sb.printable(out)})
+        g = group_change(c)
+        if g and g[2] != user:
+            return False, [], f"blocked `{c[:120]}`: it changes another account's groups"
+        if g and set(g[1]) - ordinary:
+            return False, [], (f"blocked `{c[:120]}`: {', '.join(sorted(set(g[1]) - ordinary))} isn't an ordinary "
+                               "group (it's admin-level, another account's own group, or doesn't exist)")
+        lim = limits_argv(c, user)
+        plans.append([["gpasswd", "-a" if g[0] == "add" else "-d", user, x] for x in g[1]] if g
+                     else [lim] if lim else None)
+    deadline = time.monotonic() + budget
+    done, ok, why = [], True, ""
+    for c, argvs in zip(cmds, plans):
+        left = int(deadline - time.monotonic())
+        if left < 5:
+            ok, why = False, f"the commands took over {budget // 60} minutes"
+            break
+        locked = lock() if lock and not (argvs and argvs[0][1:2] == ["limits"]) else contextlib.nullcontext()
+        with locked:
+            before = account_snapshot(files)
+            rc, out = 0, ""
+            for argv in argvs or [sandbox_argv(user, c, timeout=left)]:
+                try:
+                    r = runner(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=left + 60)
+                    rc, out = r.returncode, out + (r.stdout or "") + (r.stderr or "")
+                except subprocess.TimeoutExpired:
+                    rc, out = 124, out + "timed out"
+                if rc:
+                    break
+            done.append({"cmd": c[:500], "rc": rc, "out": sb.printable(out)})
+            changed, fixes = account_changes(before, account_snapshot(files), user)
+            if changed:
+                restore_accounts(fixes, before)
+                return False, done, f"blocked: {changed}, which a request may never do; that change was put back"
         if rc != 0:
             ok, why = False, f"`{c[:120]}` failed: {sb.printable(out)[-200:] or f'exit {rc}'}"
             break
-    changed = account_changes(before, account_snapshot(files), user)
-    if changed:
-        restore_accounts(before)
-        return False, done, f"blocked: {changed}, which a request may never do; the account files were put back"
     return ok, done, why
 

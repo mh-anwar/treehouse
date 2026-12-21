@@ -119,13 +119,19 @@ def _me():
         return str(os.getuid())
 
 
+# every character str.splitlines() ends a line at (parse() reads the frontmatter with it), plus the other controls
+LINE_BREAKS = "[\x00-\x1f\x7f\x85\u2028\u2029]"
+
+
 def valid_record(rec):
+    """Types first, then the text checks (any account can drop a record, with any JSON in it)."""
     s = lambda v, n: isinstance(v, str) and len(v) <= n  # noqa: E731
-    return (isinstance(rec, dict) and s(rec.get("service"), 80) and rec["service"]
-            and re.fullmatch(r"[A-Za-z0-9_.@-]{1,80}", rec["service"]) and s(rec.get("exit"), 120)
-            and not re.search(r"[\x00-\x1f\x7f]", rec["exit"]) and not re.search(r"[\x00-\x1f\x7f]", rec.get("where", ""))
-            and s(rec.get("traceback", ""), MAX_TEXT + 100) and s(rec.get("where", ""), 200)
-            and s(rec.get("user", ""), 64) and isinstance(rec.get("ts"), int))
+    return bool(isinstance(rec, dict) and s(rec.get("service"), 80) and rec["service"]
+                and re.fullmatch(r"[A-Za-z0-9_.@-]{1,80}", rec["service"]) and s(rec.get("exit"), 120)
+                and s(rec.get("traceback", ""), MAX_TEXT + 100) and s(rec.get("where", ""), 200)
+                and s(rec.get("journal", ""), MAX_TEXT + 100) and s(rec.get("user", ""), 64)
+                and type(rec.get("ts")) is int
+                and not re.search(LINE_BREAKS, rec["exit"]) and not re.search(LINE_BREAKS, rec.get("where", "")))
 
 
 # ---------- incident folders (crash-review schema 1) ----------
@@ -137,7 +143,7 @@ def iso(ts):
 def _one_line(v):
     """A frontmatter value: never a line break (any account can write a crash record, and a newline in one would
     end the frontmatter early and set mode or dedupe_key)."""
-    return re.sub(r"[\x00-\x1f\x7f]+", " ", str(v))
+    return re.sub(LINE_BREAKS + "+", " ", str(v))
 
 
 def _section_text(text):
@@ -248,10 +254,13 @@ def collect(drop_dir, incidents_dir, host, version, repo_root, owner_gid=None, n
             rec = json.loads(raw or "")
         except ValueError:
             continue
-        if not valid_record(rec):
+        try:   # one bad record never stops the rest (or the prune after this)
+            if not valid_record(rec):
+                continue
+            rec["user"] = (name_of(uid) if name_of else "") or str(uid)
+            touched.append(write_incident(incidents_dir, rec, host, version, repo_root, owner_gid))
+        except Exception:  # noqa: BLE001
             continue
-        rec["user"] = (name_of(uid) if name_of else "") or str(uid)
-        touched.append(write_incident(incidents_dir, rec, host, version, repo_root, owner_gid))
     return touched
 
 
