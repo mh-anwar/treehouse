@@ -437,7 +437,11 @@ let
       def sh(c):
           print("$", c); subprocess.run(c, shell=True, check=True)
       sh(f"${pkgs.coreutils}/bin/truncate -s 300M {img}")
-      sh(f"${pkgs.gptfdisk}/bin/sgdisk -n1:2048:+100M -t1:EF00 -n2:0:0 -t2:8300 {img}")
+      sh(f"${pkgs.gptfdisk}/bin/sgdisk -n1:2048:+100M -t1:EF00 -n2:206848:+150M -t2:8300 {img}")
+      # the machine's root filesystem, with a Tailscale state file the rescue system copies (read-only)
+      sh("mkdir -p /tmp/rootfs/var/lib/tailscale && echo '{\"_profiles\":\"e30=\"}' > /tmp/rootfs/var/lib/tailscale/tailscaled.state")
+      sh("${pkgs.e2fsprogs}/bin/mkfs.ext4 -q -d /tmp/rootfs /tmp/root.img 150M")
+      sh(f"${pkgs.coreutils}/bin/dd if=/tmp/root.img of={img} bs=512 seek=206848 conv=notrunc status=none")
       sh("${pkgs.coreutils}/bin/dd if=/dev/zero of=/tmp/esp.img bs=1M count=100 status=none")
       sh("${pkgs.dosfstools}/bin/mkfs.vfat -n ESP /tmp/esp.img")
       sh("${pkgs.mtools}/bin/mmd -i /tmp/esp.img ::/treehouse ::/loader ::/loader/entries")
@@ -449,11 +453,25 @@ let
           "${pkgs.qemu_kvm}/bin/qemu-kvm -machine q35 -m 1536 -nographic -no-reboot"
           " -kernel ${rescue}/bzImage -initrd ${rescue}/initrd"
           " -append '${rescue.cmdline} console=ttyS0 treehouse.rescue_wait=60'"
-          f" -drive file={img},format=raw,if=virtio -nic user,model=virtio"
+          f" -drive file={img},format=raw,if=virtio -nic user,model=virtio,hostfwd=tcp:127.0.0.1:2299-:22"
       ), name="rescue")
       rescue.start()
       rescue.wait_for_console_text("keys: 1", timeout=300)
-      rescue.wait_for_console_text("Started.*sshd|Started SSH", timeout=120)
+      import time
+      SSH = ("${pkgs.openssh}/bin/ssh -p 2299 -i /tmp/id -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
+             " -o ConnectTimeout=5 -o BatchMode=yes root@127.0.0.1")
+      sh("cp ${clientKey}/id /tmp/id && chmod 600 /tmp/id")
+      out = ""
+      for i in range(40):
+          r = subprocess.run(SSH + " 'hostname; test -s /run/treehouse-ts/tailscaled.state && echo ts-state-copied; systemctl is-active tailscaled; cat /sys/class/watchdog/watchdog0/state'", shell=True, capture_output=True, text=True)
+          if r.returncode == 0:
+              out = r.stdout
+              break
+          time.sleep(2)
+      print(out)
+      assert "treehouse-rescue" in out, "no SSH into the rescue system with the key from the EFI partition"
+      assert "ts-state-copied" in out, "the Tailscale state wasn't copied"
+      assert "active" in out.split("ts-state-copied", 1)[1], "the watchdog isn't active"
       rescue.wait_for_console_text("gave the newest versions another try", timeout=300)
       rescue.wait_for_console_text("reboot", timeout=120)
       rescue.wait_for_shutdown()

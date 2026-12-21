@@ -55,12 +55,16 @@ lib.mkIf cfg.enable (lib.mkMerge [ {
       # install.sh --state-only: config file and migrations, state folders, federation key, slice limits,
       # agent launchers, runtime-switched units, backups, tune, agent rules. After every boot and every
       # switch that changes treehouse.
+      # Not ordered before multi-user.target (no default dependencies): boot completion and the health gate
+      # never wait for it, and its own `systemctl restart` of treehouse's services can't wait for it either.
       treehouse-setup = {
         description = "treehouse: set up state for this version (install.sh --state-only)";
         wantedBy = [ "multi-user.target" ];
-        after = [ "network-online.target" "systemd-tmpfiles-setup.service" "tailscaled.service" ];
+        after = [ "basic.target" "network-online.target" "systemd-tmpfiles-setup.service" "tailscaled.service" ];
         wants = [ "network-online.target" ];
-        before = [ "sharedbox-web.service" ];
+        before = [ "shutdown.target" ];
+        conflicts = [ "shutdown.target" ];
+        unitConfig.DefaultDependencies = false;
         restartTriggers = [ pkg config.environment.etc."treehouse/settings.conf".source ];
         path = [ "/run/current-system/sw" ];
         environment = { SHAREDBOX_NO_REPORT = "1"; PYTHONDONTWRITEBYTECODE = "1"; };
@@ -76,9 +80,11 @@ lib.mkIf cfg.enable (lib.mkMerge [ {
       treehouse-tools-first = {
         description = "treehouse: first download of the coding agents and toolchains";
         wantedBy = [ "multi-user.target" ];
-        after = [ "treehouse-setup.service" "network-online.target" ];
+        after = [ "basic.target" "treehouse-setup.service" "network-online.target" ];
         wants = [ "network-online.target" ];
-        unitConfig.ConditionPathExists = "!/var/lib/sharedbox/tools.json";
+        before = [ "shutdown.target" ];
+        conflicts = [ "shutdown.target" ];
+        unitConfig = { ConditionPathExists = "!/var/lib/sharedbox/tools.json"; DefaultDependencies = false; };
         path = [ "/run/current-system/sw" ];
         serviceConfig = {
           Type = "oneshot";

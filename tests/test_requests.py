@@ -124,7 +124,7 @@ class RequestLoop(unittest.TestCase):
         """A request the auto rules hold back (REQUEST_DENY), sent to the owner."""
         self.distro = FakeDistro(sim)
         self.installs = []
-        adm.req_install = lambda names: self.installs.append(names) or (True, "")
+        adm.req_install = lambda names, **kw: self.installs.append(names) or (True, "")
         rid = self.put("new", pkg)
         self.run_worker(REQUEST_DENY="postgresql sudo")
         return adm.req_db()["requests"][rid]
@@ -149,7 +149,7 @@ class RequestLoop(unittest.TestCase):
     def opened(self, pkg="postgresql", sim=(True, ["postgresql"], ""), user="ada", until=""):
         self.distro = FakeDistro(sim)
         self.installs = []
-        adm.req_install = lambda names: self.installs.append(names) or (True, "")
+        adm.req_install = lambda names, **kw: self.installs.append(names) or (True, "")
         rid = self.put("new", pkg)
         self.run_worker(REQUEST_DENY="postgresql sudo", REQUEST_MAX_DEPS="1", REQUEST_OPEN_USERS="kai " + user,
                         REQUEST_OPEN_UNTIL=until)
@@ -192,7 +192,7 @@ class RequestAgent(RequestLoop):
         self.ran = []
         sbreqagent.run_commands = lambda user, cmds, **kw: self.ran.append((user, cmds)) or (True, [], "")
         self.installs = []
-        adm.req_install = lambda names: self.installs.append(names) or (True, "")
+        adm.req_install = lambda names, **kw: self.installs.append(names) or (True, "")
 
     def answer(self, decision, commands=(), packages=(), err=""):
         self.ag.review = lambda cfg, rec: ((None, err) if err else (

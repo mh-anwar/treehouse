@@ -33,6 +33,8 @@
             ln -s ${b.netbootRamdisk}/initrd $out/initrd
           '';
         setup = pkgs.callPackage ./nix/tools.nix { inherit self; };
+        # a disk image like a fresh NixOS install, to try treehouse-setup on (nix/tests/uefi-vm.sh)
+        test-fresh-image = import ./nix/tests/fresh-image.nix { inherit pkgs lib nixpkgs; };
       });
 
       apps = forAll (system: pkgs: {

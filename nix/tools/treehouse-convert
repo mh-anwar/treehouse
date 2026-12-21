@@ -10,7 +10,7 @@ hang or reboot lands in the old system again.
         make the old system a safe place to fall back to, before anything else: kernel panics and a stuck early
         boot reboot (panic=10 on its kernel command line), GRUB never waits forever after a failed boot, the
         hardware watchdog is armed. Needs one restart of the old system to take effect (then run it again: it checks).
-  treehouse-convert prepare [--treehouse URL] [--system PATH]
+  treehouse-convert prepare [--treehouse URL] [--system PATH | --config-only]
         write the NixOS configuration (/nixos/etc/nixos), build it (or use a system built elsewhere and copied
         into this machine's Nix store: --system), install it into /nixos, copy the machine's identity (SSH host
         keys, machine-id, accounts with their uids, linger, subuids), put systemd-boot and the entries on the EFI
@@ -312,6 +312,10 @@ def prepare(a):
         with open(f"{ROOT}/etc/nixos/treehouse-packages.json", "w") as f:
             f.write("[]\n")
 
+    if a.config_only:
+        say(f"--config-only: build {ROOT}/etc/nixos#nixosConfigurations.{host} (here or on another machine, then copy "
+            "it into this machine's Nix store) and run prepare again with --system PATH")
+        return 0
     if a.system:
         system = a.system
     else:
@@ -390,6 +394,11 @@ def prepare(a):
              "/nix/var/nix/profiles/system/bin/switch-to-configuration", "boot"])
     finally:
         sh(["umount", f"{ROOT}/boot"])
+    # the rescue system takes its SSH keys from the EFI partition (NixOS keeps this file current once it runs)
+    keys = sorted(set(facts["keys"]) | set(keys_of("/root")))
+    os.makedirs(f"{espm}/treehouse", exist_ok=True)
+    with open(f"{espm}/treehouse/authorized_keys", "w") as f:
+        f.write("\n".join(keys) + "\n")
     after_files = esp_hashes(espm)
     changed = sorted(p for p, h in before_files.items() if after_files.get(p) != h)
     if changed:
@@ -414,6 +423,27 @@ def prepare(a):
     print("    treehouse-convert next-boot loader && systemctl reboot   (back here by itself)")
     print("    treehouse-convert next-boot rescue && systemctl reboot   (RAM only; back here after 30 min unless claimed)")
     print("    treehouse-convert next-boot nixos  && systemctl reboot   (NixOS on trial)")
+
+
+ONESHOT_VAR = "/sys/firmware/efi/efivars/LoaderEntryOneShot-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
+
+
+def set_oneshot(entry):
+    """systemd-boot's one-time entry, an EFI variable it reads and clears. `bootctl set-oneshot` refuses on a
+    machine that didn't boot through systemd-boot (the old system), so the variable is written directly:
+    attributes (non-volatile, boot service, runtime access) + the entry name in UTF-16LE. None clears it."""
+    import struct
+    if os.path.exists(ONESHOT_VAR):
+        sh(["chattr", "-i", ONESHOT_VAR])
+        os.unlink(ONESHOT_VAR)
+    if entry:
+        with open(ONESHOT_VAR, "wb") as f:
+            f.write(struct.pack("<I", 7) + entry.encode("utf-16-le") + b"\0\0")
+        with open(ONESHOT_VAR, "rb") as f:
+            got = f.read()[4:].decode("utf-16-le").rstrip("\0")
+        if got != entry:
+            die(f"couldn't set systemd-boot's one-time entry (read back {got!r})")
+        print(f"    systemd-boot's next entry (once): {entry}")
 
 
 def esp_hashes(espm):
@@ -516,10 +546,7 @@ def next_boot(what):
         die("not prepared (no firmware entry); run treehouse-convert prepare")
     oneshot = {"loader": "previous-system.conf", "rescue": "nixos-zz-rescue.conf", "nixos": None}[what]
     # systemd-boot's one-time entry (an EFI variable it reads and clears), then the firmware's one-time boot
-    if oneshot:
-        run(["bootctl", "set-oneshot", oneshot])
-    else:
-        sh(["bootctl", "set-oneshot", ""])
+    set_oneshot(oneshot)
     run(["efibootmgr", "--bootnext", mine[0]], stdout=subprocess.DEVNULL)
     after = efi_entries()
     if after["order"] != ent["order"]:
@@ -575,11 +602,12 @@ def main():
     ap.add_argument("what", nargs="?")
     ap.add_argument("--treehouse", default=os.environ.get("TREEHOUSE_FLAKE_URL", DEFAULT_URL))
     ap.add_argument("--system")
+    ap.add_argument("--config-only", action="store_true")
     a = ap.parse_args()
     if a.action == "harden":
         return harden()
     if a.action == "clear":
-        sh(["bootctl", "set-oneshot", ""])
+        set_oneshot(None)
         sh(["efibootmgr", "--delete-bootnext"])
         say("no one-time boot is set")
         return 0

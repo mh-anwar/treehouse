@@ -35,7 +35,8 @@ in
         matchConfig = { Type = "ether"; Kind = "!*"; };
         networkConfig = wired;
         dhcpV4Config.RouteMetric = 100;
-        linkConfig.RequiredForOnline = "no";
+        # online = any one port routable (wait-online.anyInterface)
+        linkConfig.RequiredForOnline = "routable";
       };
       services.resolved.enable = true;
     })

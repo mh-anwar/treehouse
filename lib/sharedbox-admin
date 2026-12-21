@@ -2738,7 +2738,7 @@ def req_check(cfg, rec, db, owner_ok=False, keep_never=False):
     The owner's approval (owner_ok) skips REQUEST_DENY, the dependency cap and the daily limit, nothing else;
     keep_never (the request agent's yes) still checks REQUEST_NEVER, which only the owner may override."""
     d = sbdistro()
-    if d.current() == "nixos":
+    if getattr(d, "current", lambda: "")() == "nixos":
         return req_check_nixos(cfg, rec)
     opened = not owner_ok and sb.cfg_bool(cfg, "REQUEST_AUTO_INSTALL") and open_for(cfg, rec.get("user"))
     if opened:
@@ -2834,7 +2834,7 @@ def req_install(names, user=None):
     stops maintainer scripts from starting them; afterwards every unit the newly installed packages ship is
     disabled and stopped (Arch never enables any). The note tells the agent to run it as itself.
     One install at a time (the request worker and fed-sync both call this; policy-rc.d is shared)."""
-    if sbdistro().current() == "nixos":
+    if getattr(sbdistro(), "current", lambda: "")() == "nixos":
         return req_install_nixos(names, user)
     with _Locked(PKG_INSTALL_LOCK):
         return _req_install(names)

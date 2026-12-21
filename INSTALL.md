@@ -22,6 +22,17 @@ or a browser click. Keep your messages short and plain.
   line ("Reported this treehouse bug: <link>"), then keep going. For other treehouse failures (a `box` command
   crashing), run `python3 ~/treehouse/lib/sbreport.py "what you ran, what happened" --log <log file>` yourself.
 
+## On NixOS: one command instead of this file
+On NixOS (`ID=nixos` in /etc/os-release) treehouse is a NixOS module, and none of the steps below apply. Run
+(as the owner, with sudo):
+
+    sudo nix --extra-experimental-features 'nix-command flakes' run github:mh-anwar/treehouse#setup
+
+It works out the machine, writes `/etc/nixos/{flake.nix,treehouse.nix}`, switches with automatic rollback,
+prints the Tailscale sign-in link for the owner to click, and restarts once. Details and options:
+[docs/nixos.md](docs/nixos.md). A machine already running treehouse on Debian/Ubuntu moves over in place with
+`treehouse-convert` (docs/nixos.md section 7).
+
 ## 0. Where are you?
 Run `hostnamectl; cat /etc/os-release; id; systemctl --version | head -1; python3 --version`.
 - If you are **not** on the server (e.g. you're on the owner's laptop), ask for the server's SSH address,
