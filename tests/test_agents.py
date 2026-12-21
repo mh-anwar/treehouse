@@ -58,12 +58,13 @@ class SameListsEverywhere(unittest.TestCase):
         self.assertEqual(guard, set(a.GUARD_COMMS))
 
     def test_earlyoom_avoids_every_native_agent(self):
-        with open(os.path.join(ROOT, "lib", "sharedbox-tune")) as f:
-            text = f.read()
-        avoid = re.search(r"--avoid \^\((.*?)\)\$", text.replace('"\n                 "', ""), re.S).group(1)
+        with open(os.path.join(ROOT, "nix", "parts", "memory.nix")) as f:
+            avoid = re.search(r'"--avoid" "\^\((.*?)\)\$"', f.read()).group(1)
         rx = re.compile("^(" + avoid + ")$")
         for comm in a.NATIVE_COMMS + a.T3_COMMS:
             self.assertTrue(rx.match(comm), comm)
+        for comm in ("node", "node-MainThread", "MainThread"):   # every Node program: must stay killable
+            self.assertFalse(rx.match(comm), comm)
 
     def test_telemetry_and_health_use_it(self):
         import sbtelemetry

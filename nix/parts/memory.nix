@@ -26,7 +26,7 @@ in
       enableNotifications = false;
       extraArgs = [
         "--prefer" "^(python|python3|python3[.][0-9]+|pytest|cargo|rustc|cc1|cc1plus|gcc|g[+][+]|clang|clang[+][+]|ld|lld|mold|dolt|java|node-worker|tsc|esbuild|vitest|jest|vite|chrome|chromium|qemu-system-x86|go)$"
-        "--avoid" "^(sshd|sshd-session|systemd|systemd-.*|tailscaled|t3|t3-resource-mon|claude|claude[.]exe|codex|opencode|antigravity|agy|dockerd|containerd|containerd-shim.*|rootlesskit|slirp4netns|pasta.*|earlyoom|bash|tmux.*|gc|deid|sharedbox-gate|sharedbox-web|sharedbox-admin|sharedbox-netgu|cloudflared|cli-proxy-api|nix-daemon)$"
+        "--avoid" "^(sshd|sshd-session|systemd|systemd-.*|tailscaled|t3|t3-resource-mon|claude|claude[.]exe|codex|codex-exec|opencode|antigravity|agy|dockerd|containerd|containerd-shim.*|rootlesskit|slirp4netns|pasta.*|earlyoom|bash|tmux.*|gc|deid|sharedbox-gate|sharedbox-web|sharedbox-admin|sharedbox-netgu|cloudflared|cli-proxy-api|nix-daemon)$"
       ];
     };
 
