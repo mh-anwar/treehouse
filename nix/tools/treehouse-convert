@@ -278,8 +278,9 @@ def prepare(a):
         if uuid and fst in ("ext4", "xfs", "btrfs"):
             data.append({"mount": tgt, "uuid": uuid, "fstype": fst})
     binds = list(BINDS)
-    if os.path.isdir("/var/lib/docker/volumes") and (sh(["docker", "ps", "-aq"]).stdout.strip()
-                                                     or len(os.listdir("/var/lib/docker/volumes")) > 1):
+    vols = [v for v in (os.listdir("/var/lib/docker/volumes") if os.path.isdir("/var/lib/docker/volumes") else [])
+            if v != "metadata.db"]
+    if sh(["docker", "ps", "-aq"]).stdout.strip() or vols:
         binds.append("/var/lib/docker")   # people's containers and databases come along
     ids = {}
     for key, name, kind in (("sharedbox", "sharedbox", "u"), ("sbshared", "sbshared", "u"),
@@ -384,6 +385,8 @@ def prepare(a):
 
     say("EFI partition: saving the old fallback loader, then systemd-boot and the NixOS entries")
     espm = esp["mount"]
+    # the NixOS initrds on it carry early-boot SSH's host key: readable by root only, here too (NixOS mounts it so)
+    sh(["mount", "-o", "remount,umask=0077", espm])
     before_files = esp_hashes(espm)
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     os.makedirs("/var/backups", exist_ok=True)
