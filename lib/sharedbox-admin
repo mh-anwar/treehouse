@@ -2631,6 +2631,9 @@ def req_summary(r):
     return r.get("text") or ""
 
 
+PKG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,99}")  # a nixpkgs attribute (R, SDL2, python3Packages.requests)
+
+
 def req_ingest(cfg):
     """Move every dropped request file into REQ_DB; each file is deleted whatever it holds. Returns new ids."""
     try:
@@ -2666,9 +2669,9 @@ def req_ingest(cfg):
             except ValueError:
                 req = None
         if isinstance(req, dict) and isinstance(req.get("install"), list) and req["install"]:
-            pkgs = [str(x).strip().lower() for x in req["install"]][:20]
+            pkgs = [str(x).strip() for x in req["install"]][:20]
             rec.update(kind="install", packages=pkgs, why=sb.printable(str(req.get("why") or ""))[:300])
-            bad = [x for x in pkgs if not sbdistro().PKG_NAME_RE.fullmatch(x)]
+            bad = [x for x in pkgs if not PKG_RE.fullmatch(x)]
             if bad:
                 rec.update(kind="text", text=sb.printable("install " + " ".join(pkgs))[:300],
                            packages=[], reason="not valid package names: " + " ".join(map(sb.printable, bad))[:200])
@@ -2691,16 +2694,11 @@ def req_ingest(cfg):
     return req_update(put) if found else []
 
 
-def sbdistro():
-    import sbdistro as d
-    return d
-
-
 def never_installed(cfg, names):
     """The names REQUEST_NEVER matches."""
     import fnmatch
     globs = [g for g in re.split(r"[\s,]+", cfg.get("REQUEST_NEVER") or "") if g]
-    return [n for n in names if any(fnmatch.fnmatchcase(n, g) for g in globs)]
+    return [n for n in names if any(fnmatch.fnmatchcase(n.lower(), g.lower()) for g in globs)]
 
 
 def req_check(cfg, rec):
@@ -2711,7 +2709,7 @@ def req_check(cfg, rec):
     pkgs = [p for p in (rec.get("packages") or []) if p]
     if not pkgs:
         return "waiting", [], "no packages named"
-    odd = [p for p in pkgs if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.+-]*", p)]
+    odd = [p for p in pkgs if not PKG_RE.fullmatch(p)]
     if odd:
         return "unknown", [], f"{' '.join(odd)} isn't a package name"
     never = never_installed(cfg, pkgs)

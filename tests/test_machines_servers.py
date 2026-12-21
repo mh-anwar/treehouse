@@ -13,6 +13,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sbtestenv  # noqa: E402,F401  (first: shared conf/state for the run)
@@ -253,6 +254,15 @@ class Rules(unittest.TestCase):
         self.assertIn("can use `sudo`", box.rule_fields()["sudo_section"])
         box.sudo_mode = lambda: "no"
         self.assertIn("No sudo, ever", box.rule_fields()["sudo_section"])
+
+    def test_docker_follows_the_account(self):
+        with mock.patch.object(box, "docker_shared", lambda: True):
+            f = box.rule_fields()
+            self.assertIn("ready", f["docker_rule"])
+            self.assertIn("no setup", f["docker_missing"])
+        with mock.patch.object(box, "docker_shared", lambda: False), \
+                mock.patch.object(box, "docker_rootless", lambda: False):
+            self.assertIn("isn't installed", box.rule_fields()["docker_missing"])
 
 
 class RuleFiles(unittest.TestCase):
