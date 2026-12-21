@@ -514,5 +514,51 @@ class PeerWake(unittest.TestCase):
         self.assertEqual(peers, {"other": {"online": False, "addrs": ["10.0.0.5"]}})
 
 
+
+class WifiSetupRerun(unittest.TestCase):
+    def test_a_rolled_back_rerun_puts_the_working_config_back(self):
+        """A second wifi-setup (another wifis: entry appeared) that rolls back must not delete the treehouse config
+        the machine is running on: on a Wi-Fi-only machine that is the only link."""
+        import shutil
+        from unittest import mock
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        netplan, run_dir, wifi = (os.path.join(d, x) for x in ("netplan", "run", "wifi"))
+        for x in (netplan, run_dir, wifi):
+            os.makedirs(x)
+        with open(os.path.join(netplan, "50-cloud.yaml"), "w") as f:
+            f.write("network:\n  version: 2\n  wifis:\n    wlan0:\n      access-points:\n        cafe: {}\n")
+        with open(os.path.join(run_dir, "wpa-wlan0.conf"), "w") as f:
+            f.write('network={\n  ssid="cafe"\n  key_mgmt=NONE\n}\n')
+        conf = os.path.join(wifi, "wpa_supplicant.conf")
+        working = 'ctrl_interface=/run/wpa_supplicant\nnetwork={\n  ssid="home"\n  psk="x"\n}\n'
+        with open(conf, "w") as f:
+            f.write(working)
+        started = []
+        patches = [mock.patch.object(ng.os, "geteuid", lambda: 0), mock.patch.object(ng.shutil, "which", lambda n: n),
+                   mock.patch.object(ng, "NETPLAN_DIR", netplan), mock.patch.object(ng, "NETPLAN_RUN", run_dir),
+                   mock.patch.object(ng, "WIFI_DIR", wifi), mock.patch.object(ng, "WPA_CONF", conf),
+                   mock.patch.object(ng, "BACKUP_DIR", os.path.join(d, "backup")),
+                   mock.patch.object(ng, "networkd_active", lambda: True),
+                   mock.patch.object(ng, "unit_active", lambda u: u == "sharedbox-wifi@wlan0.service"),
+                   mock.patch.object(ng, "netplan_wifi_units", lambda: ["wlan0"]),
+                   mock.patch.object(ng, "wifi_ifaces", lambda: ["wlan0"]),
+                   mock.patch.object(ng, "link_works", mock.Mock(side_effect=[True] + [False] * 50)),
+                   mock.patch.object(ng, "netplan_generate", lambda: (True, "")),
+                   mock.patch.object(ng, "systemctl", lambda *a: started.append(a)),
+                   mock.patch.object(ng, "run", lambda *a, **k: None),
+                   mock.patch.object(ng, "WIFI_SETUP_WAIT_S", 0),
+                   mock.patch.object(ng, "load_state", lambda: {}), mock.patch.object(ng, "save_state", lambda st: None),
+                   mock.patch.object(ng, "log", lambda *a, **k: None)]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        self.assertEqual(ng.cmd_wifi_setup(type("A", (), {"retry": True})()), 1)   # rolled back
+        with open(conf) as f:
+            self.assertEqual(f.read(), working)
+        # exactly what ran before: netplan's own supplicant would fight sharedbox-wifi@ for the control socket
+        self.assertEqual(started[-1], ("start", "sharedbox-wifi@wlan0.service"))
+        self.assertNotIn(("start", "netplan-wpa-wlan0.service"), started)
+
 if __name__ == "__main__":
     unittest.main()

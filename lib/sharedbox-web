@@ -1631,6 +1631,7 @@ EVENT_TEXT = {
     "running_stopped": "{by} stopped something of {user}'s from the All running tab",
     "hackathon_paused": "hackathon mode paused {user}'s server {server}",
     "hackathon_resumed": "{user}'s server {server} started again after hackathon mode",
+    "hackathon_resume_failed": "{user}'s server {server} didn't start again after hackathon mode (tried for a day)",
 }
 
 
@@ -2355,6 +2356,7 @@ EVENT_PLACE = {"user_created": "people#friends", "user_removed": "people#friends
                "over_budget": "people#friends", "deleted": "people#friends", "disk_pressure": "machines",
                "hackathon_set": "settings#hackathon", "hackathon_on": "settings#hackathon",
                "hackathon_off": "settings#hackathon", "hackathon_paused": "running", "hackathon_resumed": "running",
+               "hackathon_resume_failed": "running",
                "telegram_linked": "settings#telegram-setup", "telegram_off": "settings#telegram-setup",
                "balance": "machines", "janitor_error": "machines", "boxes_set": "machines"}
 EVENT_ATTENTION = {"oom_kill", "over_budget", "disk_pressure", "janitor_error", "admin_drop_refused",

@@ -1966,5 +1966,19 @@ class StuckOrSlowJobs(TwoMachines):
         self.assertTrue(any(n.endswith("-y") for n in left))
 
 
+
+class FedInit(unittest.TestCase):
+    def test_a_hostname_that_isnt_a_machine_name_doesnt_stop_the_installer(self):
+        """install.sh runs fed-init under set -e: a 35-character hostname or one with "_" stopped it half way."""
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        with mock.patch.object(adm, "FED_KEY", os.path.join(d, "etc", "box_key")), \
+                mock.patch.object(adm, "FED_SIGNERS", os.path.join(d, "etc", "signers")), \
+                mock.patch.object(adm.sbfed, "FED_ETC", os.path.join(d, "etc")), \
+                mock.patch.object(adm.sb, "STATE_DIR", d), \
+                mock.patch.object(adm, "fed_me", lambda cfg: "lab_box-with-a-very-long-name-indeed"):
+            adm.fed_init({}, object())          # no SystemExit
+            self.assertTrue(os.path.exists(os.path.join(d, "fed", "box_key.pub")))
+
 if __name__ == "__main__":
     unittest.main()

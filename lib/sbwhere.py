@@ -112,20 +112,27 @@ def handle(user, req, now=None, p=None, as_root=True):
 # ---------- activity hint (root, janitor tick) ----------
 
 def newest_session_change(home, budget=20000):
-    """Newest mtime among agent session files under `home` (not following symlinks; bounded)."""
+    """Newest mtime among agent session files under `home` (not following symlinks; at most `budget` entries in
+    all). Each agent's folder gets an equal share of it, plus what the folders before it left unused (a big Claude
+    Code history must not hide Codex or opencode being used now), and the newest folders are looked at first."""
     best = 0.0
-    seen = 0
-    for rel in SESSION_DIRS:
+    used = 0
+    for n, rel in enumerate(SESSION_DIRS):
+        share = (budget - used) // (len(SESSION_DIRS) - n)
+        seen = 0
         stack = [os.path.join(home, rel)]
         depth = {stack[0]: 0}
-        while stack and seen < budget:
+        while stack and seen < share:
             d = stack.pop()
             try:
                 it = os.scandir(d)
             except OSError:
                 continue
+            subdirs = []
             with it:
                 for e in it:
+                    if seen >= share:   # one huge folder can't overrun the budget either
+                        break
                     seen += 1
                     try:
                         st = e.stat(follow_symlinks=False)
@@ -134,9 +141,11 @@ def newest_session_change(home, budget=20000):
                     if stat.S_ISDIR(st.st_mode):
                         if depth[d] < 4:
                             depth[e.path] = depth[d] + 1
-                            stack.append(e.path)
+                            subdirs.append((st.st_mtime, e.path))
                     elif stat.S_ISREG(st.st_mode):
                         best = max(best, st.st_mtime)
+            stack += [p for _m, p in sorted(subdirs)]   # popped from the end: newest first
+        used += seen
     return int(best)
 
 

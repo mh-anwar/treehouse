@@ -1996,6 +1996,16 @@ def usage_alerts(windows, alerted):
     return send, alerted
 
 
+def trim_alerted(alerted, windows, keep=60):
+    """The tags worth remembering: every one for a window as it is now (its reset time hasn't changed), then the
+    rest by newest reset time. Sorting the tags alphabetically dropped a window's ":80:" tag before its ":90:" one,
+    and "past 80%" was then sent again on every poll."""
+    live = {f"{k}:{t}:{(r or '')[:13]}" for k, (_u, r) in (windows or {}).items() for t in USAGE_THRESHOLDS}
+    first = sorted(a for a in alerted if a in live)
+    rest = sorted((a for a in alerted if a not in live), key=lambda a: a.split(":", 2)[-1], reverse=True)
+    return (first + rest)[:max(keep, len(first))]
+
+
 def usage_set(home, on):
     con = connect(fleet_path(home))
     try:
@@ -2055,7 +2065,7 @@ def poll_usage(home, user, box, notify=None, force=False, fetch=None, now=None):
                 notify(f"Claude {k.replace('_', ' ')} usage at {util:.0f}%",
                        f"Your Claude plan's {k.replace('_', ' ')} window is at {util:.0f}% (past {t}%). It resets "
                        f"{resets or 'later'}. Switch account or slow down agents before it runs out.")
-        meta_set(con, "usage_alerted", json.dumps(sorted(alerted)[-60:]))
+        meta_set(con, "usage_alerted", json.dumps(trim_alerted(alerted, w)))
         return {"ok": True, "windows": {k: {"utilization": u, "resets_at": r} for k, (u, r) in w.items()},
                 "alerts": [f"{k} {t}%" for k, t, _, _ in send]}
     finally:

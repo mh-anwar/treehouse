@@ -221,5 +221,40 @@ class Signing(unittest.TestCase):
         self.assertIsNone(f.unwire(bad, signers, "birchbox")[0])
 
 
+
+class LinkExpiryUTC(unittest.TestCase):
+    def test_utc_whatever_the_local_daylight_saving(self):
+        import calendar
+        old = os.environ.get("TZ")
+        os.environ["TZ"] = "America/Toronto"
+        time.tzset()
+        try:
+            envs = [{"urls": ["http://100.64.0.2:3773/"], "expiresAt": "2026-07-01T12:00:00.000Z"}]
+            self.assertEqual(f.link_expiry(envs, "http://100.64.0.2:3773"),
+                             calendar.timegm((2026, 7, 1, 12, 0, 0, 0, 0, 0)))
+        finally:
+            if old is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old
+            time.tzset()
+
+
+class SessionScan(unittest.TestCase):
+    def test_a_big_claude_history_doesnt_hide_codex(self):
+        import sbwhere
+        home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, home, True)
+        for i in range(30):
+            p = os.path.join(home, ".claude", "projects", f"p{i}")
+            os.makedirs(p)
+            open(os.path.join(p, "s.jsonl"), "w").close()
+            os.utime(os.path.join(p, "s.jsonl"), (1000, 1000))
+        c = os.path.join(home, ".codex", "sessions", "2026")
+        os.makedirs(c)
+        open(os.path.join(c, "r.jsonl"), "w").close()
+        os.utime(os.path.join(c, "r.jsonl"), (5000, 5000))
+        self.assertEqual(sbwhere.newest_session_change(home, budget=20), 5000)
+
 if __name__ == "__main__":
     unittest.main()

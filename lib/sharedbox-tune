@@ -733,9 +733,18 @@ def tune_setting(key, default="auto"):
         if lib not in sys.path:
             sys.path.insert(0, lib)
         import sbcommon as sb
-        return str(sb.load_config().get(key, default)).strip().lower()
+        v = str(sb.load_config().get(key, default)).strip().lower()
     except Exception:
         return default
+    # every step tests for "0"/"no"/"off" (or "1"/"yes"/"on"): "false"/"true" mean the same, as in sbcommon.cfg_bool;
+    # a setting that is a number takes "true" as its default, never as 1
+    if v == "true" and key in TUNE_NUMBER_KEYS:
+        return default
+    return TUNE_SYNONYMS.get(v, v)
+
+
+TUNE_SYNONYMS = {"false": "0", "true": "1"}
+TUNE_NUMBER_KEYS = ("TUNE_CONSOLE_BLANK",)   # minutes: TUNE_CONSOLE_BLANK=1 is one minute, =true the 5-minute default
 
 
 def tune_swap_setting():
@@ -1712,7 +1721,9 @@ def sata_link_errors():
                            text=True, timeout=20)
     except (OSError, subprocess.SubprocessError):
         return None
-    if r.returncode != 0 or (not r.stdout.strip() and "permission" in (r.stderr or "").lower()):
+    # since boot the kernel log is never empty when it can be read: empty means this account can't see it (-q hides
+    # journalctl's "insufficient permissions" note, and an account with a journal of its own gets rc 0)
+    if r.returncode != 0 or not r.stdout.strip():
         return None
     return [ln.strip() for ln in r.stdout.splitlines() if SATA_LINK_ERR.search(ln)]
 

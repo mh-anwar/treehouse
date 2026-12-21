@@ -152,5 +152,16 @@ class SyncAndScript(unittest.TestCase):
         self.assertLess(time.time() - t, 10)
 
 
+
+class PeerAnswers(unittest.TestCase):
+    def test_a_malformed_peer_is_odd_never_a_crash(self):
+        import sbmulti
+        self.assertIsNone(sbmulti.clean_box({"v": 1, "ncpu": "8", "load1": 1}))
+        self.assertIsNone(sbmulti.clean_box({"v": 1, "ncpu": 8, "checks": {"slots": "x"}}))
+        d = sbmulti.clean_box({"v": 1, "ncpu": 8, "load1": 1.5, "level": "\x1b[2Jbusy", "why": "a\x1b]0;x\x07"})
+        self.assertEqual(d["level"], "")
+        self.assertNotIn("\x1b", d["why"])
+        self.assertGreater(sbmulti.score(d), 0)
+
 if __name__ == "__main__":
     unittest.main()

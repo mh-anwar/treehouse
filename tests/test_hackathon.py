@@ -149,5 +149,59 @@ class SwarmTest(unittest.TestCase):
             self.assertEqual(r.stdout, "start|an idea|--who|sam|")
 
 
+
+class PausedServersComeBack(unittest.TestCase):
+    def test_failed_start_retried_for_a_day_removed_or_stopped_servers_dropped(self):
+        import json
+        import shutil
+        import subprocess
+        import tempfile
+        from types import SimpleNamespace
+        from unittest import mock
+        import sbcommon as sb
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        units = os.path.join(d, "home", ".config", "systemd", "user")
+        os.makedirs(units)
+        for fn in ("sb-bot.service", "sb-web.service", "sb-off.service"):   # sb-gone: `box serve rm` took it
+            open(os.path.join(units, fn), "w").close()
+        sb.write_json(os.path.join(d, sb.HACKATHON_PAUSED), {"paused": {"ada": [
+            "sb-bot.service", "sb-web.service", "sb-gone.service", "sb-off.service"], "gone": ["sb-x.service"]}})
+        sb.write_json(os.path.join(d, "hackathon.json"), {"active": True})
+        rc, started, events, now = {"sb-bot.service": 1, "sb-web.service": 0}, [], [], [1_800_000_000]
+
+        def run(argv, **kw):
+            if "is-enabled" in argv:   # `box serve stop` disables
+                return subprocess.CompletedProcess(argv, 0, "disabled\n" if argv[-1] == "sb-off.service"
+                                                   else "enabled\n", "")
+            started.append(argv[-1])
+            return subprocess.CompletedProcess(argv, rc[argv[-1]], "", "")
+
+        def getpwnam(u):
+            if u != "ada":
+                raise KeyError(u)
+            return SimpleNamespace(pw_dir=os.path.join(d, "home"))
+
+        def paused():
+            with open(os.path.join(d, sb.HACKATHON_PAUSED)) as f:
+                return json.load(f)["paused"]
+        with mock.patch.object(sb, "STATE_DIR", d), mock.patch.object(sb.os, "geteuid", lambda: 0), \
+                mock.patch.object(sb.subprocess, "run", run), mock.patch.object(sb.pwd, "getpwnam", getpwnam), \
+                mock.patch.object(sb.time, "time", lambda: now[0]), \
+                mock.patch.object(sb, "log_event", lambda ev, *a, **k: events.append((ev, k.get("server")))):
+            sb.hackathon_reconcile({"HACKATHON": "0"})
+            self.assertEqual(paused(), {"ada": ["sb-bot.service"]})   # kept for another try; the rest dropped
+            self.assertEqual(started, ["sb-bot.service", "sb-web.service"])   # the stopped one stays off
+            now[0] += 3600
+            self.assertIsNone(sb.hackathon_reconcile({"HACKATHON": "0"}))   # the next tick: still failing
+            self.assertEqual(paused(), {"ada": ["sb-bot.service"]})
+            now[0] += sb.HACKATHON_RETRY_HOURS * 3600
+            sb.hackathon_reconcile({"HACKATHON": "0"})                       # a day on: given up
+            self.assertEqual(paused(), {})
+            self.assertIn(("hackathon_resume_failed", "bot"), events)
+            rc["sb-bot.service"] = 0
+            sb.write_json(os.path.join(d, sb.HACKATHON_PAUSED), {"paused": {"ada": ["sb-bot.service"]}})
+            self.assertIn("started 1", sb.hackathon_reconcile({"HACKATHON": "0"}))
+
 if __name__ == "__main__":
     unittest.main()

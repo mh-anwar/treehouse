@@ -364,6 +364,14 @@ def hackathon_reconcile(cfg):
     active = cfg.get("HACKATHON") == "1"
     st = read_json(path, {}) or {}
     if bool(st.get("active")) == active:
+        # off, but servers paused for it are still waiting (their start failed last time): try them again
+        if not active and os.geteuid() == 0 and (read_json(os.path.join(STATE_DIR, HACKATHON_PAUSED), {}) or {}).get(
+                "paused"):
+            try:
+                moved = hackathon_servers(cfg, False)
+            except Exception:  # noqa: BLE001 - tried again at the next tick
+                return None
+            return f"off ({moved})" if moved else None
         return None
     write_json(path, {"active": active, "ts": int(time.time()), "until": cfg.get("HACKATHON_UNTIL", "")},
                mode=0o644)
@@ -375,7 +383,8 @@ def hackathon_reconcile(cfg):
     return ("on" if active else "off") + (f" ({moved})" if moved else "")
 
 
-HACKATHON_PAUSED = "hackathon-paused.json"  # in STATE_DIR: {"paused": {user: ["sb-NAME.service"]}, "ts"}
+HACKATHON_PAUSED = "hackathon-paused.json"  # in STATE_DIR: {"paused": {user: ["sb-NAME.service"]}, "ts", "retry_since"}
+HACKATHON_RETRY_HOURS = 24   # after hackathon mode, a paused server whose start keeps failing is tried this long
 
 
 def hackathon_candidates(cfg):
@@ -436,13 +445,35 @@ def hackathon_servers(cfg, active):
                     n += 1
         write_json(path, {"paused": paused, "ts": int(time.time())}, mode=0o644)
         return f"paused {n} server{'s' if n != 1 else ''}" if n else ""
+    # A start that failed stays here and the next tick tries it again (hackathon_reconcile), for up to
+    # HACKATHON_RETRY_HOURS. A server removed since (`box serve rm`: its unit file is gone), one its owner stopped
+    # since (`box serve stop` disables it) or an account that's gone is dropped: the owner's choice stands.
+    left, now = {}, int(time.time())
+    since = st.get("retry_since") if isinstance(st.get("retry_since"), int) else now
+    give_up = now - since >= HACKATHON_RETRY_HOURS * 3600
     for user, units in sorted((st.get("paused") or {}).items()):
+        try:
+            unit_dir = os.path.join(pwd.getpwnam(user).pw_dir, ".config", "systemd", "user")
+        except KeyError:
+            continue
         for fn in units if isinstance(units, list) else []:
             if isinstance(fn, str) and re.fullmatch(r"sb-[A-Za-z0-9][A-Za-z0-9_-]{0,39}\.service", fn):
-                if sctl(user, "start", fn).returncode == 0:
+                if not os.path.isfile(os.path.join(unit_dir, fn)):
+                    continue
+                try:
+                    if sctl(user, "is-enabled", fn).stdout.strip() in ("disabled", "masked", "masked-runtime"):
+                        continue
+                    ok = sctl(user, "start", fn).returncode == 0
+                except (OSError, subprocess.SubprocessError):
+                    ok = False
+                if ok:
                     log_event("hackathon_resumed", user, server=fn[3:-8])
                     n += 1
-    write_json(path, {"paused": {}, "ts": int(time.time())}, mode=0o644)
+                elif give_up:
+                    log_event("hackathon_resume_failed", user, server=fn[3:-8])
+                else:
+                    left.setdefault(user, []).append(fn)
+    write_json(path, {"paused": left, "ts": now} | ({"retry_since": since} if left else {}), mode=0o644)
     return f"started {n} paused server{'s' if n != 1 else ''} again" if n else ""
 
 

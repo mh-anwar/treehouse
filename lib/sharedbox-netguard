@@ -630,6 +630,10 @@ def systemctl(*args):
     return run(["systemctl", *args], 90)[0] == 0
 
 
+def unit_active(unit):
+    return run(["systemctl", "is-active", "--quiet", unit], 10)[0] == 0
+
+
 def networkd_active():
     return run(["systemctl", "is-active", "--quiet", "systemd-networkd.service"], 10)[0] == 0
 
@@ -1200,8 +1204,20 @@ def cmd_wifi_setup(a):
         return fail(f"couldn't parse netplan's files: {e}")
 
     before = {i: link_works(i) for i in wifi_ifaces()}
+    # the Wi-Fi units running now: a rollback starts exactly these again (both at once fight over the radio's
+    # control socket, and sharedbox-wifi@ would then restart every few seconds forever)
+    units_before = {i: [u for u in (f"netplan-wpa-{i}.service", f"sharedbox-wifi@{i}.service") if unit_active(u)]
+                    for i in before}
     os.makedirs(WIFI_DIR, mode=0o755, exist_ok=True)
     os.chmod(WIFI_DIR, 0o755)
+    # a re-run: the config that works now is kept (WPA_CONF.before) and put back if this run is rolled back
+    prev_conf = None
+    if os.path.exists(WPA_CONF):
+        with open(WPA_CONF, "rb") as f:
+            prev_conf = f.read()
+        fd = os.open(WPA_CONF + ".before", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(prev_conf)
     tmp = WPA_CONF + ".tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
@@ -1232,13 +1248,20 @@ def cmd_wifi_setup(a):
             shutil.copy2(bk, fn)
             os.chmod(fn, 0o600)
             os.remove(bk)
-        os.remove(WPA_CONF)
+        if prev_conf is not None:   # the treehouse config that worked before this run: back, and running again
+            os.replace(WPA_CONF + ".before", WPA_CONF)
+        else:
+            os.remove(WPA_CONF)
         netplan_generate()
         run(["networkctl", "reload"])
         for i in wifi_ifaces():
-            systemctl("start", f"netplan-wpa-{i}.service")
+            # an interface that appeared during the run: the config that is back now owns it
+            for u in units_before.get(i, [f"sharedbox-wifi@{i}.service" if prev_conf is not None
+                                          else f"netplan-wpa-{i}.service"]):
+                systemctl("start", u)
             run(["networkctl", "reconfigure", i])
-        return fail(why + "; netplan's Wi-Fi config is back")
+        return fail(why + ("; the Wi-Fi config from before is back" if prev_conf is not None
+                           else "; netplan's Wi-Fi config is back"))
 
     ok, out = netplan_generate()
     if not ok:
@@ -1256,6 +1279,8 @@ def cmd_wifi_setup(a):
             time.sleep(3)
         if not any(link_works(i) for i in wifi_ifaces()):
             return rollback(f"the Wi-Fi didn't come back within {WIFI_SETUP_WAIT_S} s on treehouse's config")
+    if prev_conf is not None and os.path.exists(WPA_CONF + ".before"):
+        os.remove(WPA_CONF + ".before")
     st["wifi_setup"] = {"ok": True, "ts": int(time.time()), "moved": [fn for fn, _ in moved]}
     log(st, "wifi_setup", "Wi-Fi now works with any USB dongle (moved from netplan: "
         + ", ".join(os.path.basename(fn) for fn, _ in moved) + ")")

@@ -63,7 +63,8 @@ class FakeTree(unittest.TestCase):
     def fake_run(self, cmd, **kw):
         self.cmds.append(cmd)
         rc = self.unit_rc.get(cmd[1], 0) if cmd[:1] == ["systemctl"] and len(cmd) > 1 else 0
-        return tune.subprocess.CompletedProcess(cmd, rc, "", "")
+        out = "Linux version 7.0.0\n" if cmd[:2] == ["journalctl", "-k"] else ""   # a readable kernel log is never empty
+        return tune.subprocess.CompletedProcess(cmd, rc, out, "")
 
     def put(self, rel, text=""):
         p = os.path.join(self.root, rel)
@@ -265,6 +266,9 @@ class SataPorts(FakeTree):
         self.assertTrue(res["now"].startswith("3, first: ata1.00: exception"), res["now"])
         tune.subprocess.run = lambda cmd, **kw: tune.subprocess.CompletedProcess(
             cmd, 1, "", "No journal files were opened due to insufficient permissions.")
+        self.assertEqual([r for r in tune.check_sata_lpm() if "link errors" in r["name"]], [])
+        # an account with a journal of its own: rc 0 and nothing at all (-q hides the note): unreadable, not "none"
+        tune.subprocess.run = lambda cmd, **kw: tune.subprocess.CompletedProcess(cmd, 0, "", "")
         self.assertEqual([r for r in tune.check_sata_lpm() if "link errors" in r["name"]], [])
 
     def test_watcher_enabled_only_when_needed(self):
