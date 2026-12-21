@@ -16,6 +16,16 @@ in
   };
 
   config = lib.mkIf (tcfg.enable && cfg.enable) {
+    # earlyoom stops the biggest heavy job (builds, tests, python) a few seconds before RAM runs out, never agents,
+    # ssh, T3 or system services. The kernel's own OOM killer acts only after minutes of thrashing, and systemd-oomd
+    # goes by memory pressure over 30 s; earlyoom is the fast last line. It goes by RAM only (free swap 100%): swap
+    # here is mostly zswap.
+    # Bracket classes ([+], [.]) survive systemd's unescaping and match literally in POSIX ERE.
+    # Not in --avoid: node, node-MainThread, MainThread. Node 24 renames its main thread, so every Node program (dev
+    # servers, `vercel dev`, build daemons) shows up as MainThread; avoiding it made the 1-1.5 GB processes that fill
+    # a machine unkillable, and earlyoom spent ~500 kills on small processes (other people's servers included) while
+    # the machine thrashed into a watchdog reset. Agents and T3 keep their own names (claude, codex, t3, ...); T3's
+    # 16-50 MB `t3.mjs` launcher is named MainThread but earlyoom takes the biggest process first.
     services.earlyoom = {
       enable = true;
       freeMemThreshold = 8;
