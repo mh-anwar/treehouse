@@ -151,7 +151,7 @@ class Place(unittest.TestCase):
         self.assertEqual(got["target"], {"model": "big-model", "environmentId": "e-oak", "projectId": "p-oak"})
         self.assertEqual((got["isolation"], got["title"]), ("worktree", "Cart"))
         self.assertTrue(got["task"].startswith("See ./src/cart.py and ./README.md."), got["task"])
-        self.assertIn(f"git reset -q --hard {SHA}", got["task"])      # T3 starts it from the origin's branch
+        self.assertIn(f"git switch -q --detach {SHA}", got["task"])      # T3 starts it from the origin's branch
         self.assertIn("git fetch oakbox:<folder> <branch>", got["task"])
         self.assertIn("oakbox", out["additionalContext"])
         self.assertNotIn("permissionDecision", out)                    # never answers a permission question
@@ -259,7 +259,7 @@ class Place(unittest.TestCase):
         w.info["oakbox"]["back"] = ""                                  # it can't reach this machine: the next best can
         e, out = self.go(w)
         self.assertEqual(e["to"], "elmbox")
-        self.assertIn(f"git fetch -q ada@birchbox:{TREE} {SHA} && git reset -q --hard {SHA}", out["updatedInput"]["task"])
+        self.assertIn(f"git fetch -q ada@birchbox:{TREE} {SHA} && git switch -q --detach {SHA}", out["updatedInput"]["task"])
         got = self.go(FakeWorld(facts=only_here), tool="t3_thread_launch", workspaceStrategy={
             "type": "worktree", "baseRef": "cart"})[1]["updatedInput"]
         self.assertIn(f"ada@birchbox:{ROOT} {SHA}", got["message"])
