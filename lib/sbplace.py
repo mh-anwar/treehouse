@@ -1,0 +1,909 @@
+"""Session placement: a new agent session starts on the machine with room, without the agent choosing.
+
+  box balance [--json] [--log N]     where sessions went lately and why; each machine's room now
+  box balance on|off                 for this account (BALANCE=0 in sharedbox.conf: the whole machine)
+  box _balance-hook                  PreToolUse hook on T3's thread-starting tools (delegate_task, t3_thread_launch,
+                                     create_threads); see place()
+  box _route-info                    what another machine needs to know to start a session here (over SSH)
+  box _route-refresh                 read _route-info of every machine again (background)
+  box _route-prepare NAME            bring a project to machine NAME for the next start (background, request on stdin)
+
+A start leaves this machine only when another one clearly has more room (sbmulti.score/pick: sessions already there,
+starts of the last minutes, cores, memory, a person at the machine) and nothing ties the work to this one. What the
+hook can do depends on the tool:
+  t3_thread_launch   rewritten: environmentId, that machine's projectId, the same model and mode, a worktree at the
+                     same commit
+  delegate_task      rewritten: target.environmentId + projectId, isolation "worktree". T3 starts a linked delegate's
+                     checkout from the origin's branch, so the task text pins the parent's commit (note_for_child)
+  create_threads     T3 always uses the caller's own project and checkout for it, whatever the target says: refused once
+                     with the t3_thread_launch calls to make instead
+A native subagent (Claude's Agent, Codex's spawn_agent) is part of its parent's process: no hook can start it on
+another machine. Its heavy commands can still run elsewhere (`heavy`, `box run --anywhere`).
+
+Work that stays here (stay_reason, text_ties, checkout_ties): an environment the caller named; a machine named in the
+text, "this machine", a localhost port, a file or folder that exists here; for work in the caller's own checkout also uncommitted changes, a server running from it, a localhost database in its .env, or a
+role that edits files. Commits that aren't pushed don't tie it when the other machine can reach this one over SSH: the
+new session fetches the exact commit straight from this checkout, and nothing is pushed anywhere. A worktree never gets uncommitted changes, on this machine or another, so those don't tie it.
+
+Never in the way: everything slow runs in parallel under DEADLINE, what other machines say about projects is cached and
+refreshed in the background, a machine that didn't answer is skipped for a minute, and any error, timeout or missing
+piece starts the session here. If a rewritten start fails, making the same call again runs it here.
+
+Stdlib only. The decisions are pure functions; I/O goes through small functions the tests replace.
+"""
+
+import hashlib
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+import sbbalance
+import sbprojects
+
+LOG_REL = os.path.join(".sharedbox", "placements.jsonl")       # one line per decision, newest last
+STATE_REL = os.path.join(".sharedbox", "route-state.json")     # {"seen", "down", "prepare", "bad"}: times by key
+PEERS_REL = os.path.join(".sharedbox", "route-peers.json")     # {machine: its _route-info + "ts"}
+OFF_REL = os.path.join(".sharedbox", "balance-off")
+LOG_KEEP = 300
+DEADLINE = 4.0            # the whole hook; a session takes longer than this to start anyway
+PEER_TIMEOUT = 1.5        # one machine's numbers
+INFO_WAIT = 2.5           # the first question about its projects, over SSH; later ones come from the cache
+INFO_FRESH = 600          # older than this: used, and read again in the background
+INFO_MAX = 86400
+DOWN_FOR = 60             # a machine that didn't answer isn't asked again for this long
+BAD_FOR = 600             # a machine where a start failed gets no new ones for this long
+RETRY_WINDOW = 1800       # the same call again within this: the moved one failed, so it runs here
+PREPARE_EVERY = 3600      # bringing a missing project to a machine is tried at most this often
+PENDING_FULL, PENDING_GONE = 180, 600   # a start counts as PENDING_CORES for 3 minutes, then fades until 10
+WARM_ROOM = 0.5           # installed dependencies are worth staying for while this share of the cores is free
+READ_ROLES = ("research", "review", "test")   # delegates whose result is their answer, not files in the checkout
+TOOLS = ("delegate_task", "t3_thread_launch", "create_threads")
+WARM_DIRS = ("node_modules", ".venv", "venv", "target", "vendor")
+SYSTEM_DIRS = ("/usr", "/etc", "/nix", "/bin", "/sbin", "/lib", "/dev", "/proc", "/sys", "/run/current-system")
+
+
+class Late(Exception):
+    pass
+
+
+# ---------- what ties work to this machine (pure, except file lookups) ----------
+
+HERE_RE = re.compile(r"\b(?:this|the current|the local) (?:machine|computer|box|host|laptop)\b", re.I)
+PORT_RE = re.compile(r"\b(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]):\d{2,5}\b", re.I)
+PATH_RE = re.compile(r"(?<![\w.:/~@-])(~/|/)([\w.@+~-][\w.@+~/-]*)")
+
+
+def text_ties(text, names, home, own=(), exists=os.path.lexists):
+    """Why the text needs this machine, or "". own: folders whose paths are rewritten for the other machine."""
+    for n in names:
+        if re.search(rf"(?<![\w-]){re.escape(n)}(?![\w-])", text, re.I):
+            return f"the task names {n}"
+    if HERE_RE.search(text):
+        return "the task is about this machine"
+    m = PORT_RE.search(text)
+    if m:
+        return f"the task uses {m.group(0)}"
+    for lead, rest in PATH_RE.findall(text):
+        p = os.path.normpath((home + "/" if lead == "~/" else "/") + rest.rstrip("."))
+        if p.count("/") < 2 or p == home or any(p == d or p.startswith(d + "/") for d in SYSTEM_DIRS):
+            continue
+        if any(p == o or p.startswith(o + "/") for o in own):
+            continue
+        if exists(p):
+            return f"the task uses {p.replace(home, '~', 1)}, which is on this machine"
+    return ""
+
+
+def localize(text, own, home):
+    """Paths into the caller's checkout (/home/me/app/x or ~/app/x), as paths in the new one."""
+    for o in sorted(own, key=len, reverse=True):
+        for form in (o, o.replace(home + "/", "~/", 1)):
+            text = re.sub(r"(?<![\w.~/-])" + re.escape(form) + "/", "./", text)
+            text = re.sub(r"(?<![\w.~/-])" + re.escape(form) + r"(?![\w/-])", "your checkout", text)
+    return text
+
+
+def own_paths(text, own, home):
+    """The files the text names inside the caller's checkouts: [(folder, relative path)]."""
+    out = []
+    for lead, rest in PATH_RE.findall(text):
+        p = os.path.normpath((home + "/" if lead == "~/" else "/") + rest.rstrip("."))
+        for o in own:
+            if p.startswith(o + "/"):
+                out.append((o, p[len(o) + 1:]))
+                break
+    return out
+
+
+def stay_reason(tool, inp):
+    """Why this call can't or shouldn't start elsewhere, from the call alone. "explicit": the caller chose."""
+    if tool == "delegate_task":
+        t = inp.get("target") if isinstance(inp.get("target"), dict) else {}
+        if t.get("environmentId"):
+            return "explicit"
+        if inp.get("isolation") != "worktree" and inp.get("role") not in READ_ROLES:
+            return "it edits files in the caller's own checkout"
+    elif tool == "t3_thread_launch":
+        ws = inp.get("workspaceStrategy") if isinstance(inp.get("workspaceStrategy"), dict) else {}
+        if inp.get("environmentId"):
+            return "explicit"
+        if ws.get("type") == "existing_worktree":
+            return "it was given a worktree on this machine"
+        if ws.get("type") == "root":
+            return "it was given the project's own folder on this machine"
+        if ws.get("repositories"):
+            return "its project has several repositories"
+        if inp.get("attachments"):
+            return "its attachments are on this machine"
+    elif tool == "create_threads":
+        ts = inp.get("threads")
+        if not isinstance(ts, list) or not ts or not all(isinstance(t, dict) and t.get("prompt") for t in ts):
+            return "its threads start without a task"
+        if any((t.get("target") or {}).get("environmentId") for t in ts):
+            return "explicit"
+    return ""
+
+
+def call_text(tool, inp):
+    if tool == "create_threads":
+        return "\n".join(str(t.get("prompt") or "") + "\n" + str(t.get("title") or "") for t in inp["threads"])
+    return str(inp.get("title") or "") + "\n" + str(inp.get("task" if tool == "delegate_task" else "message") or "")
+
+
+def fingerprint(session, tool, inp):
+    """The same call by the same session, whatever its request id."""
+    d = {k: v for k, v in inp.items() if k != "clientRequestId"}
+    return hashlib.sha1(json.dumps([session, tool, d], sort_keys=True).encode()).hexdigest()[:16]
+
+
+# ---------- the checkout ----------
+
+def git_facts(root, git=sbprojects.run_git, ref="HEAD"):
+    """{"url", "sha", "branch", "tip"} of `ref` in root; branch is a branch of the origin that has the commit ("" when
+    it's only on this machine), tip True when it is that branch's newest known commit. None without an origin another
+    machine can use: nothing says which project it is there."""
+    def out(*a):
+        rc, o, _ = git(list(a), cwd=root, timeout=2)
+        return o.strip() if rc == 0 else ""
+    url = out("config", "--get", "remote.origin.url")
+    sha = out("rev-parse", "--verify", "--quiet", ref + "^{commit}")
+    if not sbprojects.cloneable(url) or not sha:
+        return None
+    rows = out("for-each-ref", "--contains", sha, "--format=%(objectname) %(refname:strip=3)",
+               "refs/remotes/origin").splitlines()
+    refs = [r.split(" ", 1) for r in rows if " " in r and not r.endswith(" HEAD")]
+    if not refs:
+        return {"url": url, "sha": sha, "branch": "", "tip": False}
+    tips = [n for s, n in refs if s == sha]
+    pref = [n for n in ("main", "master") if n in tips] or tips or [n for _, n in refs]
+    return {"url": url, "sha": sha, "branch": pref[0], "tip": bool(tips)}
+
+
+def checkout_ties(root, git=sbprojects.run_git, listening=None):
+    """What a session working in this checkout would miss on another machine, or ""."""
+    rc, dirty, _ = git(["status", "--porcelain"], cwd=root, timeout=2)
+    if rc != 0 or dirty.strip():
+        return "the checkout has uncommitted changes" if rc == 0 else "git status didn't answer"
+    if (listening or serves_from)(root):
+        return "a server is running from the checkout"
+    for name in (".env", ".env.local", ".env.development", ".env.test"):
+        try:
+            with open(os.path.join(root, name), errors="replace") as f:
+                if re.search(r"(?:localhost|127\.0\.0\.1)", f.read(65536)):
+                    return f"its {name} points at a service on this machine"
+        except OSError:
+            continue
+    return ""
+
+
+def serves_from(root, proc="/proc"):
+    """One of this account's processes listens on a port and works in `root`."""
+    inodes = set()
+    for name in ("tcp", "tcp6"):
+        try:
+            with open(os.path.join(proc, "net", name)) as f:
+                inodes |= {c[9] for c in (ln.split() for ln in f.read().splitlines()[1:]) if len(c) > 9 and c[3] == "0A"
+                           and c[7] == str(os.getuid())}
+        except OSError:
+            continue
+    if not inodes:
+        return False
+    for pid in os.listdir(proc):
+        if not pid.isdigit():
+            continue
+        try:
+            cwd = os.readlink(os.path.join(proc, pid, "cwd"))
+            if cwd != root and not cwd.startswith(root + "/"):
+                continue
+            for fd in os.listdir(os.path.join(proc, pid, "fd")):
+                ln = os.readlink(os.path.join(proc, pid, "fd", fd))
+                if ln.startswith("socket:[") and ln[8:-1] in inodes:
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+# ---------- T3's records on this machine (read-only) ----------
+
+def t3_base(home):
+    return os.path.join(os.environ.get("T3CODE_HOME") or os.path.join(home, ".t3"), "userdata")
+
+
+def t3_rows(home, sql, args=()):
+    import sqlite3
+    con = sqlite3.connect(f"file:{os.path.join(t3_base(home), 'statev2.sqlite')}?mode=ro", uri=True, timeout=0.5)
+    try:
+        return con.execute(sql, args).fetchall()
+    finally:
+        con.close()
+
+
+def thread_of_session(home, session):
+    """The T3 thread an agent's own session id belongs to, or "" (T3 records it for Claude and Codex alike)."""
+    rows = t3_rows(home, "SELECT thread_id FROM orchestration_v2_projection_provider_threads WHERE "
+                         "json_extract(payload_json, '$.nativeThreadRef.nativeId') = ? LIMIT 1", (session,)) if session else []
+    return rows[0][0] or "" if rows else ""
+
+
+def caller_thread(home, thread_id):
+    """The thread that makes the call: {"project", "root", "worktree", "model", "runtime", "interaction"}, or None."""
+    if not thread_id:
+        return None
+    rows = t3_rows(home, "SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ?", (thread_id,))
+    d = json.loads(rows[0][0]) if rows else {}
+    if not d.get("projectId"):
+        return None
+    return {"project": d["projectId"], "root": project_root(home, d["projectId"]), "worktree": d.get("worktreePath") or "",
+            "model": d.get("modelSelection") or {}, "runtime": d.get("runtimeMode") or "",
+            "interaction": d.get("interactionMode") or ""}
+
+
+def project_root(home, project):
+    rows = t3_rows(home, "SELECT workspace_root FROM projection_projects WHERE project_id = ? AND deleted_at IS NULL",
+                   (project,))
+    return rows[0][0] if rows else ""
+
+
+def scratch_root(root):
+    return root.rstrip("/").endswith("/.t3/scratch")
+
+
+def route_info(home, git=sbprojects.run_git, back=""):
+    """What another machine asks for before it starts a session here: this account's T3 projects by repository (never
+    their contents), the agent logins that work, and `back`: how this machine reaches the asking one ("" if it can't). A repository with several folders in T3 answers with its main one."""
+    projects, scratch = {}, ""
+    for pid, root in t3_rows(home, "SELECT project_id, workspace_root FROM projection_projects WHERE deleted_at IS NULL "
+                                   "AND archived_at IS NULL"):
+        if scratch_root(root):
+            scratch = pid
+            continue
+        if not os.path.isdir(root):
+            continue
+        main = os.path.isdir(os.path.join(root, ".git"))    # a file: a worktree of another checkout
+        rc, url, _ = git(["config", "--get", "remote.origin.url"], cwd=root, timeout=5)
+        if rc != 0 or not url.strip():
+            continue
+        rank = (not main, len(root), root)
+        key = repo_key(url)
+        if key not in projects or rank < projects[key][0]:
+            projects[key] = (rank, pid)
+    return {"v": 1, "projects": {k: p for k, (_, p) in projects.items()}, "scratch": scratch, "ready": ready_logins(home),
+            "back": back}
+
+
+def repo_key(url):
+    return sbprojects.norm_url(url).lower()
+
+
+def ready_logins(home, env=None):
+    """T3 provider instances that can run a session here: {instance id: driver}. Reads which settings are filled in,
+    never sends or prints a value."""
+    env = os.environ if env is None else env
+    try:
+        with open(os.path.join(t3_base(home), "settings.json")) as f:
+            inst = json.load(f).get("providerInstances") or {}
+    except (OSError, ValueError):
+        inst = {}
+    inst = {"claudeAgent": {"driver": "claudeAgent"}, "codex": {"driver": "codex"}, **inst}
+    # the same files as `box login` (AGENTS): Claude's own sign-in, or the token shared by the machines
+    files = {"claudeAgent": ((".claude/.credentials.json", ".config/treehouse/claude-token"),
+                             ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN")),
+             "codex": ((".codex/auth.json",), ("OPENAI_API_KEY", "CODEX_API_KEY"))}
+    out = {}
+    for name, v in inst.items():
+        if not isinstance(v, dict) or v.get("enabled") is False or v.get("driver") not in files:
+            continue
+        rels, keys = files[v["driver"]]
+        own = {e.get("name") for e in v.get("environment") or [] if isinstance(e, dict)}
+        if own & set(keys) or any(env.get(k) for k in keys) or any(
+                os.path.exists(os.path.join(home, x)) for x in rels):
+            out[name] = v["driver"]
+    return out
+
+
+# ---------- the choice (pure) ----------
+
+def pending(log, now):
+    """{machine: starts of the last minutes, fading} from the decision log: load and session counts lag behind."""
+    out = {}
+    for e in log:
+        age = now - e.get("ts", 0)
+        if not 0 <= age < PENDING_GONE or not e.get("to"):
+            continue
+        w = 1.0 if age < PENDING_FULL else (PENDING_GONE - age) / (PENDING_GONE - PENDING_FULL)
+        out[e["to"]] = out.get(e["to"], 0) + w * e.get("n", 1)
+    return out
+
+
+def rooms(rows, speeds, sent, cores):
+    """Each machine's room with the recent starts counted: {name: room}."""
+    import sbmulti
+    return {r["name"]: sbmulti.score(r["data"], speeds.get(r["name"], 1.0), sent.get(r["name"], 0) * cores) for r in rows}
+
+
+def choose(here, room, usable, struggling=False, warm=False, cores=0):
+    """The machine to start on. usable: the machines that could run it. struggling: this one is past its limits
+    (lib/sbbalance.py), so any machine with room will do. warm: the work would leave installed dependencies behind."""
+    import sbmulti
+    mine = 0.0 if struggling else room.get(here, 0.0)
+    if warm and cores and mine >= cores * WARM_ROOM:
+        return here
+    return sbmulti.pick([{"name": n, "score": mine if n == here else room.get(n, 0.0), "ok": n == here or n in usable}
+                         for n in room], here)
+
+
+# ---------- the rewritten call (pure) ----------
+
+def note_for_child(here, to, sha, dest, source="origin"):
+    pin = (f"Your checkout is new. Before anything else run `git fetch -q {source} && git reset -q --hard {sha}`, so you "
+           "work on the same commit as the session that started you; if that fails, stop and say so. " if sha else "")
+    return (f"\n\n[treehouse placed this session on {to}, which has more room than {here}. {pin}The session that "
+            f"started you is on {here} and can't see files here: put everything it needs in your final answer. If you "
+            f"commit, don't merge; end with the branch and the folder, so it can run "
+            f"`git fetch {dest}:<folder> <branch>`.]")
+
+
+def rewrite(tool, inp, plan):
+    """The call as it runs on plan["to"]. plan: to, here, env, project, sha ("" when the base is already exact) and source
+    (what `git fetch` gets it from), base (a branch of the origin), dest (how that machine reaches this work back), own, thread, scratch."""
+    out = json.loads(json.dumps(inp))
+    note = note_for_child(plan["here"], plan["to"], plan["sha"], plan["dest"], plan["source"])
+    if tool == "delegate_task":
+        out["task"] = localize(out["task"], plan["own"], plan["home"]) + note
+        out["target"] = {**(out.get("target") or {}), "environmentId": plan["env"], "projectId": plan["project"]}
+        if plan["scratch"]:
+            out.pop("isolation", None)
+        else:
+            out["isolation"] = "worktree"
+        return out
+    out["environmentId"] = plan["env"]
+    th = plan["thread"] or {}
+    model = dict(th.get("model") or {})
+    if isinstance(model.get("options"), list):    # T3 keeps [{"id", "value"}] and takes {id: value}
+        model["options"] = {o["id"]: o["value"] for o in model["options"] if isinstance(o, dict) and "id" in o and "value" in o}
+    out.setdefault("modelSelection", model)
+    if th.get("runtime"):
+        out.setdefault("runtimeMode", th["runtime"])
+    if th.get("interaction") in ("default", "plan"):
+        out.setdefault("interactionMode", th["interaction"])
+    if out.get("message"):
+        out["message"] = localize(out["message"], plan["own"], plan["home"]) + (note if plan["sha"] else "")
+    if plan["scratch"]:
+        return out
+    out["projectId"] = plan["project"]
+    ws = {k: v for k, v in (out.get("workspaceStrategy") or {}).items() if k != "baseRef"}
+    out["workspaceStrategy"] = {**ws, "type": "worktree", "startFromOrigin": True}
+    if plan["base"]:   # "" when the caller left the base to T3: it takes the origin's default branch there too
+        out["workspaceStrategy"]["baseRef"] = "origin/" + plan["base"]
+    return out
+
+
+def launches_instead(inp, plan):
+    """The refusal for create_threads: the exact t3_thread_launch calls that do the same on the other machine."""
+    calls = []
+    for i, t in enumerate(inp["threads"], 1):
+        one = {"title": t.get("title") or f"Thread {i}", "message": f"<prompt {i}, unchanged>"}
+        tg = t.get("target") or {}
+        if tg.get("providerInstanceId") and tg.get("model"):
+            one["modelSelection"] = {"instanceId": tg["providerInstanceId"], "model": tg["model"]}
+        if t.get("runtimeMode") not in (None, "inherit"):
+            one["runtimeMode"] = t["runtimeMode"]
+        full = rewrite("t3_thread_launch", one, {**plan, "sha": ""})
+        calls.append(json.dumps(full))
+    pin = f" Add to each message: \"First run git fetch {plan['source']} && git reset --hard {plan['sha']}.\"" if plan["sha"] else ""
+    return (f"{plan['to']} has more room than {plan['here']}, and create_threads can only start threads here. Start them "
+            f"there instead: make these t3_thread_launch calls together, with your prompts as the messages.{pin}\n"
+            + "\n".join(calls) + "\nIf they have to run here, make the same create_threads call again.")
+
+
+def told(plan, tool):
+    """One line for the calling agent about a moved start."""
+    s = (f"treehouse started this on {plan['to']} ({plan['why']}). Follow it with the ids in the result, as usual. "
+         f"If the call failed, make the same call again: it runs here. To keep work here, write \"on this machine\" "
+         f"in the task.")
+    if tool == "delegate_task":
+        s += " Its files are there: its answer names the branch and folder to `git fetch` from."
+    return s
+
+
+# ---------- the hook ----------
+
+def with_state(home):
+    return sbbalance.locked_store(os.path.join(home, STATE_REL))
+
+
+def recent(state, kind, key, now, window):
+    t = (state.get(kind) or {}).get(key)
+    return isinstance(t, (int, float)) and 0 <= now - t < window
+
+
+def stamp(state, kind, key, now):
+    d = state.setdefault(kind, {})
+    for k in [k for k, t in d.items() if not isinstance(t, (int, float)) or not 0 <= now - t < 86400]:
+        del d[k]
+    d[key] = now
+
+
+def read_log(home, n=LOG_KEEP):
+    try:
+        with open(os.path.join(home, LOG_REL)) as f:
+            lines = f.read().splitlines()[-n:]
+    except OSError:
+        return []
+    out = []
+    for ln in lines:
+        try:
+            e = json.loads(ln)
+        except ValueError:
+            continue
+        if isinstance(e, dict) and isinstance(e.get("ts"), (int, float)):
+            out.append(e)
+    return out
+
+
+def write_log(home, entry):
+    path = os.path.join(home, LOG_REL)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a") as f:
+        f.write(json.dumps(entry) + "\n")
+    if os.path.getsize(path) > 400 * LOG_KEEP * 2:
+        keep = read_log(home)
+        tmp = f"{path}.tmp-{os.getpid()}"
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            f.write("".join(json.dumps(e) + "\n" for e in keep))
+        os.replace(tmp, path)
+
+
+def is_on(cfg, home):
+    return sbbalance.enabled(cfg) and not os.path.exists(os.path.join(home, OFF_REL))
+
+
+class World:
+    """The I/O the decision needs, one method each, so the tests can replace them."""
+
+    def __init__(self, sb, cfg, user, home):
+        self.sb, self.cfg, self.user, self.home = sb, cfg, user, home
+        self.boxes = sb.boxes(cfg)
+
+    def here(self):
+        import sbmulti
+        return sbmulti.self_name_of(self.sb, self.boxes)
+
+    def thread(self, session):
+        """By session id first: a Codex server that runs several threads has only one environment."""
+        return caller_thread(self.home, thread_of_session(self.home, session) or os.environ.get("T3CODE_THREAD_ID"))
+
+    def project_root(self, pid):
+        return project_root(self.home, pid)
+
+    def numbers(self, here, skip):
+        """[{"name", "data"}] for this machine and every other that answers in time."""
+        import sbmulti
+        port, found = self.cfg.get("WEB_PORT", "8090"), {}
+
+        def ask(name, ip):
+            found[name] = sbmulti.fetch_box(ip, port, PEER_TIMEOUT)[0]
+        ts = [threading.Thread(target=ask, args=(n, ip), daemon=True) for n, ip in self.boxes.items()
+              if n != here and n not in skip]
+        for t in ts:
+            t.start()
+        rows = [{"name": here, "data": sbmulti.local_summary(self.sb, here, self.cfg)}]
+        end = time.monotonic() + PEER_TIMEOUT + 0.3
+        for t in ts:
+            t.join(max(0, end - time.monotonic()))
+        return rows + [{"name": n, "data": found.get(n)} for n in self.boxes if n != here and n not in skip]
+
+    def struggling(self):
+        return sbbalance.sample(self.sb, self.cfg, self.home)[0]["struggling"]
+
+    def speeds(self):
+        import sbmulti
+        return sbmulti.speeds(self.cfg)
+
+    def envs(self):
+        """{machine: T3 environmentId} for links that work and let a session run with full access. The list from the
+        last hour will do (the machine itself answers for being up); it's read again in the background."""
+        now = time.time()
+        c = self.sb.read_json(os.path.join(self.home, sbbalance.ENVS_REL), {}) or {}
+        envs, age = c.get("envs"), now - float(c.get("ts") or 0)
+        if not isinstance(envs, list) or not 0 <= age < 3600:
+            envs, _ = sbbalance.t3_envs(self.sb, self.home, now)
+        elif age > sbbalance.ENVS_TTL:
+            self.background("_route-refresh")
+        ok = [e for e in envs if isinstance(e, dict) and e.get("access") in (None, "full-access")
+              and not 0 < sbbalance.iso_time(e.get("expiresAt")) < now]
+        return sbbalance.env_map(ok, self.boxes)
+
+    def infos(self, names):
+        """{machine: its _route-info}: the cache, or asked now (in parallel, INFO_WAIT) for a machine never asked."""
+        cache = self.sb.read_json(os.path.join(self.home, PEERS_REL), {}) or {}
+        now = time.time()
+        out = {n: cache[n] for n in names if isinstance(cache.get(n), dict) and now - cache[n].get("ts", 0) < INFO_MAX}
+        missing = [n for n in names if n not in out]
+        if missing:
+            out.update(self.refresh(missing, INFO_WAIT))
+        if any(now - v.get("ts", 0) > INFO_FRESH for v in out.values()):
+            self.background("_route-refresh")
+        return out
+
+    def refresh(self, names, wait):
+        import sbmulti
+        got, me = {}, shlex.quote(self.here())
+
+        def ask(n):
+            dest = sbmulti.ssh_dest(n, self.boxes[n], self.user, self.home)
+            try:
+                r = subprocess.run(["ssh", *sbmulti.SSH_OPTS, "-o", "ConnectTimeout=3", dest,
+                                    "/usr/local/bin/box _route-info " + me],
+                                   capture_output=True, text=True, timeout=wait, stdin=subprocess.DEVNULL)
+                d = json.loads(r.stdout) if r.returncode == 0 else None
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                return
+            if isinstance(d, dict) and d.get("v") == 1 and isinstance(d.get("projects"), dict):
+                got[n] = {**d, "ts": time.time()}
+        ts = [threading.Thread(target=ask, args=(n,), daemon=True) for n in names if n in self.boxes]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join(wait + 0.2)
+        got = dict(got)
+        if got:
+            sbbalance.locked_store(os.path.join(self.home, PEERS_REL))(lambda c: c.update(got))
+        return got
+
+    def background(self, *args, stdin=None):
+        """`box ARGS` on its own, after the hook has answered."""
+        p = subprocess.Popen(["nice", "-n", "10", "/usr/local/bin/box", *args], start_new_session=True,
+                             stdin=subprocess.PIPE if stdin else subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+        if stdin:
+            p.stdin.write(stdin.encode())
+            p.stdin.close()
+
+    def dest(self, name):
+        import sbmulti
+        return sbmulti.ssh_dest(name, self.boxes[name], self.user, self.home)
+
+    def git_facts(self, root, ref="HEAD"):
+        return git_facts(root, ref=ref)
+
+    def checkout_ties(self, root):
+        return checkout_ties(root)
+
+    def tracked(self, root, rel):
+        return sbprojects.run_git(["cat-file", "-e", f"HEAD:{rel}"], cwd=root, timeout=2)[0] == 0
+
+    def is_dir(self, path):
+        return os.path.isdir(path)
+
+    def warm(self, root):
+        return any(os.path.isdir(os.path.join(root, d)) for d in WARM_DIRS)
+
+    def empty(self, path):
+        try:
+            return not os.listdir(path)
+        except OSError:
+            return True
+
+
+def place(event, w, store, log, now):
+    """(entry for the log, hook output or None) for one tool call; (None, None) when it isn't one of ours. None as
+    output: the call runs as it was."""
+    tool = re.split(r"__|\.", str(event.get("tool_name") or ""))[-1]
+    inp = event.get("tool_input") if isinstance(event.get("tool_input"), dict) else None
+    if tool not in TOOLS or inp is None:
+        return None, None
+    codex = "turn_id" in event   # Codex only takes a rewritten call together with "allow", which would also answer its
+    #                              permission question: only where there is none. Claude Code needs no such word.
+    here = w.here()
+    entry = {"ts": now, "tool": tool, "title": str(inp.get("title") or "")[:80], "from": here, "to": here,
+             "session": str(event.get("session_id") or "")[:40]}
+    if tool == "create_threads" and isinstance(inp.get("threads"), list):
+        entry["n"] = len(inp["threads"])
+
+    def stay(why, **kw):
+        return {**entry, "why": why, **kw}, None
+    why = stay_reason(tool, inp)
+    if not why and codex and event.get("permission_mode") != "bypassPermissions":
+        why = "Codex asks before its tools run"
+    if why == "explicit":     # T3 knows the machine by id: count the start there
+        envs = {v: k for k, v in w.envs().items()}
+        ids = [((t.get("target") or {}).get("environmentId") if tool == "create_threads" else None)
+               for t in inp.get("threads") or [{}]]
+        env = inp.get("environmentId") or (inp.get("target") or {}).get("environmentId") or ids[0]
+        return stay("the caller chose the machine", to=envs.get(env, ""))
+    if why:
+        return stay(why)
+    key = fingerprint(entry["session"], tool, inp)
+    moved_to = store(lambda s: (s.get("moved") or {}).get(key) if recent(s, "seen", key, now, RETRY_WINDOW) else None)
+    if moved_to:
+        if tool != "create_threads":
+            store(lambda s: stamp(s, "bad", moved_to, now))
+        return stay(f"asked again after {moved_to} was tried")
+    th = w.thread(event.get("session_id"))
+    if not th:
+        return stay("the calling thread isn't one of T3's here")
+    # which checkout, at which commit
+    launch = tool == "t3_thread_launch"
+    target = inp if launch else inp.get("target") or {}
+    root = w.project_root(target["projectId"]) if target.get("projectId") else th["root"]
+    if not root:
+        return stay("its project isn't in T3 here")
+    scratch = inp.get("scratch") is True or scratch_root(root)
+    tree = root if launch or target.get("projectId") else th["worktree"] or root
+    own = [] if scratch else sorted({tree, root}, key=len, reverse=True)
+    text = call_text(tool, inp)
+    names = list(w.boxes)
+    why = text_ties(text, names, w.home, own)
+    if why:
+        return stay(why)
+    ws = inp.get("workspaceStrategy") if isinstance(inp.get("workspaceStrategy"), dict) else {}
+    shared = not launch and inp.get("isolation") != "worktree"
+    facts, sha, warm, on_origin = None, "", False, False
+    if scratch:
+        if shared and not w.empty(th["worktree"] or root) and not scratch_root(th["worktree"] or root):
+            return stay("its folder has files the other machine doesn't")
+        if not launch and not shared or tool == "create_threads":
+            return stay("its project isn't a git repository")
+    else:
+        ref = str(ws.get("baseRef") or "HEAD") if launch else "HEAD"
+        if launch and ws.get("type") == "worktree":
+            if not ws.get("baseRef"):
+                ref, on_origin = "origin/HEAD", True
+            elif ref.startswith("origin/") or ws.get("startFromOrigin") is True:
+                ref, on_origin = "origin/" + ref.removeprefix("origin/"), True
+        facts = w.git_facts(tree, "refs/remotes/" + ref if on_origin else ref)
+        if not facts:
+            return stay("its repository has no origin another machine can use, or not that base" if w.is_dir(tree) else
+                        "its checkout isn't here any more")
+        if on_origin:     # T3 fetches that branch before it makes the checkout, here or there
+            facts = {**facts, "branch": "" if ref == "origin/HEAD" else ref.removeprefix("origin/"), "tip": True}
+        for o, rel in own_paths(text, own, w.home):
+            if not w.tracked(o, rel):
+                return stay(f"the task uses {rel}, which isn't committed")
+        if launch and not ws or shared:
+            why = w.checkout_ties(tree)
+            if why:
+                return stay(why)
+        warm = shared and w.warm(tree)
+        # T3 starts a linked delegate's checkout from the origin's branch as it is there, so its commit is always named
+        sha = facts["sha"] if not launch or not facts["tip"] else ""
+        if launch and sha and not inp.get("message"):
+            return stay("it starts from an older commit and has no task to say so")
+    # the machines
+    down = store(lambda s: [n for n in w.boxes if recent(s, "down", n, now, DOWN_FOR)
+                            or recent(s, "bad", n, now, BAD_FOR)])
+    rows = w.numbers(here, [n for n in down if n != here])
+    lost = [r["name"] for r in rows if not r["data"]]
+    if lost:
+        store(lambda s: [stamp(s, "down", n, now) for n in lost])
+    rows = [r for r in rows if r["data"]]
+    import sbmulti
+    room = rooms(rows, w.speeds(), pending(log, now), sbmulti.PENDING_CORES)
+    cores = next(r["data"].get("ncpu") or 0 for r in rows if r["name"] == here)
+    struggling = w.struggling()
+    fit = {r["name"] for r in rows if r["name"] != here
+           and not sbbalance.peer_reasons(w.cfg, sbbalance.peer_signals(r["data"]))}
+    entry["room"] = room
+    if choose(here, room, fit, struggling, warm, cores) == here:
+        return stay("dependencies are installed here and it has room" if warm and choose(here, room, fit, struggling)
+                    != here else f"{here} has room" if room[here] else "no other machine has clearly more room")
+    envs = w.envs()
+    linked = {n for n in fit if envs.get(n)}
+    if choose(here, room, linked, struggling, warm, cores) == here:
+        return stay("no T3 link to the machines with more room")
+    infos = w.infos(sorted(linked))
+    login = (target.get("modelSelection") or {}).get("instanceId") if launch else target.get("providerInstanceId")
+    logins = [login or (th["model"] or {}).get("instanceId")]
+    if tool == "create_threads":
+        logins = [(t.get("target") or {}).get("providerInstanceId") or logins[0] for t in inp["threads"]]
+    if facts and not facts["branch"] and not on_origin:     # the new session fetches the commit from this checkout
+        linked = {n for n in linked if n in infos and infos[n].get("back")}
+        if not linked:
+            return stay("it needs commits that are only on this machine")
+    able = {n for n in linked if n in infos and all(x in (infos[n].get("ready") or {}) for x in logins)}
+    best = choose(here, room, able, struggling, warm, cores)
+    if best == here:
+        return stay("the machines with more room didn't say what they have" if not infos else
+                    "its agent isn't signed in on a machine with more room")
+    project = "scratch" if scratch else repo_key(facts["url"])
+    has = {n: infos[n].get("scratch") if scratch else infos[n]["projects"].get(project) for n in able}
+    note = ""
+    if not has.get(best) and not scratch:
+        pk = f"{best}:{project}"
+        if store(lambda s: None if recent(s, "prepare", pk, now, PREPARE_EVERY) else stamp(s, "prepare", pk, now) or True):
+            w.background("_route-prepare", best, stdin=json.dumps({"url": facts["url"]}))
+        note = f" ({best} has more room and is getting a copy of the project)"
+    to = choose(here, room, {n for n in able if has.get(n)}, struggling, warm, cores)
+    if to == here:
+        return stay("the machines with more room don't have its project" + note)
+    why = f"room {room[to]:g} there, {room[here]:g} here" + (", which is struggling" if struggling else "")
+    plan = {"to": to, "here": here, "env": envs[to], "project": has[to], "sha": sha, "why": why,
+            "base": (facts or {}).get("branch", ""),
+            "source": "origin" if not facts or facts["branch"] or on_origin else
+            shlex.quote(f"{infos[to]['back']}:{tree}") + " " + sha, "dest": w.dest(to), "own": own, "home": w.home, "thread": th, "scratch": scratch}
+    store(lambda s: (stamp(s, "seen", key, now), s.setdefault("moved", {}).__setitem__(key, to),
+                     [s["moved"].pop(k) for k in list(s["moved"]) if k not in s["seen"]]))
+    if tool == "create_threads":
+        return ({**entry, "to": "", "why": f"asked to start them on {to}: {why}"},
+                {"permissionDecision": "deny", "permissionDecisionReason": launches_instead(inp, plan)})
+    out = {"updatedInput": rewrite(tool, inp, plan), "additionalContext": told(plan, tool)}
+    if codex:
+        out["permissionDecision"] = "allow"
+    return {**entry, "to": to, "why": why + note}, out
+
+
+def run_hook(sb, cfg, user, home, stdin):
+    """`box _balance-hook`. Always leaves by DEADLINE, and any trouble lets the call run as it was."""
+    t0, now = time.monotonic(), time.time()
+
+    def late(*_):
+        raise Late()
+    event, entry, out = {}, None, None
+    try:
+        event = json.loads(stdin.read() or "{}")
+        if not isinstance(event, dict) or not is_on(cfg, home) or len(sb.boxes(cfg)) < 2:
+            return
+        signal.signal(signal.SIGALRM, late)
+        signal.setitimer(signal.ITIMER_REAL, DEADLINE)
+        entry, out = place(event, World(sb, cfg, user, home), with_state(home), read_log(home), now)
+        signal.setitimer(signal.ITIMER_REAL, 0)
+    except Exception as ex:  # noqa: BLE001 - a broken hook must never stop an agent from starting a thread
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        out = None
+        entry = {"ts": now, "tool": str(event.get("tool_name") if isinstance(event, dict) else "")[-40:], "from": "",
+                 "to": "", "why": "took too long, started here" if isinstance(ex, Late) else
+                 f"started here after an error ({type(ex).__name__})"}
+    if out:
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", **out}}), flush=True)
+    try:
+        if entry:
+            write_log(home, {**entry, "ms": int((time.monotonic() - t0) * 1000)})
+    except OSError:
+        pass
+
+
+# ---------- background jobs ----------
+
+def route_refresh(w):
+    here = w.here()
+    sbbalance.t3_envs(w.sb, w.home, refresh=True)
+    w.refresh([n for n in w.boxes if n != here], 20)
+
+
+def route_prepare(w, name, req, remote):
+    """Clone the project on machine NAME and add it to T3 there (lib/sbprojects.py apply_one: a folder that is
+    something else is left alone), then read that machine's projects again."""
+    url = str(req.get("url") or "")
+    base = repo_key(url).rsplit("/", 1)[-1]
+    if name not in w.boxes or not sbprojects.cloneable(url) or not sbprojects.NAME_RE.fullmatch(base):
+        return None
+    ans = remote(w.dest(name), {"projects": [{"name": base, "url": url}]})
+    row = (ans.get("results") or [{}])[0] if isinstance(ans, dict) else {}
+    ok = bool(row.get("t3"))
+    write_log(w.home, {"ts": time.time(), "tool": "prepare", "title": base, "from": w.here(), "to": "", "on": name,
+                       "why": f"{base} is on {name} now" if ok else
+                       f"{base} couldn't be put on {name}: " + str(row.get("note") or (ans or {}).get("error") or "?")[:160]})
+    w.refresh([name], 20)
+    return ok
+
+
+# ---------- `box balance` ----------
+
+def report(w, n=15):
+    import sbmulti
+    log, now, here = read_log(w.home), time.time(), w.here()
+    rows = w.numbers(here, []) if len(w.boxes) > 1 else []
+    sent = pending(log, now)
+    room = rooms([r for r in rows if r["data"]], w.speeds(), sent, sbmulti.PENDING_CORES)
+    return {"on": is_on(w.cfg, w.home), "machine_on": sbbalance.enabled(w.cfg), "here": here,
+            "machines": [{"name": r["name"], "room": room.get(r["name"]), "cores": (r["data"] or {}).get("ncpu"),
+                          "agents": (r["data"] or {}).get("agents"), "person": (r["data"] or {}).get("person"),
+                          "recent_starts": round(sent.get(r["name"], 0), 1)} for r in rows],
+            "decisions": log[-n:] if n else []}
+
+
+def report_text(r):
+    import sbmulti
+    if not r["machine_on"]:
+        lines = ["Automatic placement is off for this whole machine: every session starts where it is asked for."]
+    elif not r["on"]:
+        lines = ["Automatic placement is off for your account. Turn it on: box balance on"]
+    else:
+        lines = ["New T3 threads and delegates start on the machine with room by themselves (turn off: box balance off)."]
+    for m in r["machines"]:
+        if m["room"] is None:
+            lines.append(f"  {m['name']:<16} doesn't answer")
+            continue
+        lines.append(f"  {m['name']:<16} room {m['room']:<6g} of {m['cores']} cores, {m['agents'] if m['agents'] is not None else '?'}"
+                     f" agent sessions" + (f", {m['recent_starts']:g} just started" if m["recent_starts"] else "")
+                     + (", someone is using it" if m["person"] else "") + (" (here)" if m["name"] == r["here"] else ""))
+    lines.append("Latest starts:" if r["decisions"] else "No starts yet.")
+    for e in reversed(r["decisions"]):
+        to, frm = e.get("to"), e.get("from")
+        where = ("project copy" if e.get("tool") == "prepare" else f"moved to {to}" if to and to != frm else
+                 "asked to move" if str(e.get("why", "")).startswith("asked to start") else "stayed here")
+        if e.get("why") == "the caller chose the machine":
+            where = f"on {to or 'another machine'}"
+        lines.append(f"  {sbmulti.ago(e['ts']):<9} {where:<22} {str(e.get('title') or e.get('tool'))[:44]:<44}  {e.get('why', '')}"
+                     + (f" ({e['ms']} ms)" if "ms" in e else ""))
+    lines.append("Subagents inside an agent's own process (Claude's Agent tool, Codex's spawn_agent) always run where the "
+                 "agent runs: only their heavy commands can go elsewhere.")
+    return "\n".join(lines)
+
+
+def set_on(home, on):
+    path = os.path.join(home, OFF_REL)
+    if on:
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+    else:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        open(path, "a").close()
+
+
+def add_parsers(s, sb, cfg, user, home, remote):
+    """The argparse hook lib/sbboxcli.py calls. remote(dest, request): `box _projects-here` on another machine."""
+    def world():
+        return World(sb, cfg, user, home)
+
+    def balance(a):
+        if a.op:
+            set_on(home, a.op == "on")
+        r = report(world(), a.log)
+        print(json.dumps(r) if a.json else report_text(r))
+
+    def prepare(a):
+        try:
+            req = json.loads(sys.stdin.read(65536) or "{}")
+        except ValueError:
+            req = {}
+        route_prepare(world(), a.name, req if isinstance(req, dict) else {}, remote)
+    x = s.add_parser("balance", help="where new agent sessions started lately and why; turn automatic placement on or off")
+    x.add_argument("op", nargs="?", choices=("on", "off"))
+    x.add_argument("--json", action="store_true")
+    x.add_argument("--log", type=int, default=15, metavar="N", help="how many of the latest starts to show")
+    x.set_defaults(fn=balance)
+    s.add_parser("_balance-hook").set_defaults(fn=lambda a: run_hook(sb, cfg, user, home, sys.stdin))
+    def info(a):
+        import sbmulti
+        w, back = world(), ""
+        if a.asker in w.boxes:
+            back = w.dest(a.asker) if sbmulti.ssh_ok(w.dest(a.asker)) else ""
+        print(json.dumps(route_info(home, back=back)))
+    x = s.add_parser("_route-info")
+    x.add_argument("asker", nargs="?", default="", help="the machine that asks")
+    x.set_defaults(fn=info)
+    s.add_parser("_route-refresh").set_defaults(fn=lambda a: route_refresh(world()))
+    x = s.add_parser("_route-prepare")
+    x.add_argument("name")
+    x.set_defaults(fn=prepare)

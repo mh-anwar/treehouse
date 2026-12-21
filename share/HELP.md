@@ -559,14 +559,18 @@ and Google start with each machine on its own, and machines can share them in gr
 boxes setup` lists what's missing, then `box login claude --on NAME` prints a link. The user only clicks the link.
 Files are NOT shared between machines: push to git, use `box run`, or keep a project on every machine
 (`box help projects`).
-Agents themselves: when {host} is struggling (memory pressure, load per core, little free memory or many agents
-running), new T3 threads and delegates should start on a machine with room. `box pick` says whether {host} is
-struggling and, if so, which machine to use and its T3 environmentId (`--json` for scripts). Pass that id as
-`environmentId` (t3_thread_launch) or `target.environmentId` (delegate_task with isolation "worktree"). A delegate with
-isolation "shared" (the default) and create_threads work in this checkout, so they stay here. The other machine works
-from its own copy, so push what the new agent needs first; projectId is per machine (leave it out or look it up
-there). In Claude Code a hook does the asking: while {host} is struggling, a new thread or worktree delegate without an
-environmentId is refused once per session, with the machine to use; make the call again to run it here anyway.
+Agents themselves: a new T3 thread or delegate starts on the machine with room. In Claude Code and Codex this happens by
+itself: the call is moved before it runs (you're told where), and the result's ids work as usual. It goes by cores, memory,
+sessions already there, whether someone is using the machine, and what was started in the last minutes. These stay
+on {host}: a task that says "this machine" (write that to keep one here), names a machine, uses a localhost port or a
+file that's only here; a delegate with isolation "shared" that edits this checkout (reviews, research and tests move
+when it's clean); any call with an environmentId you
+chose. create_threads can't move, so you may be given the t3_thread_launch calls to make instead. If a moved call
+fails, make it again: it runs here. A moved agent's files are on that machine: its answer names the folder and branch
+to `git fetch`. `box balance` shows where the latest ones went and why; `box balance off` turns it off for your account.
+Agents without the hook: `box pick` names the machine and its T3 environmentId, to pass as `environmentId`
+(t3_thread_launch) or `target.environmentId` (delegate_task). Subagents inside your own process (the Agent tool,
+spawn_agent) always run here; send their heavy commands elsewhere with `box run`.
 Changing the main machine (owner only). One machine is the main one: invites and sign-ups happen there, it keeps
 the friends' full account records (with the emails the public site signs them in by), the group servers, the
 shared skills and open invites, and it alone runs the agent that fixes treehouse crashes. `box machines` (for the

@@ -76,8 +76,9 @@ def render_rules(notices=()):
                       "efficiency: `box tune` (read-only; at setup, after updates, when it feels slow).")
     import sbbalance
     if len(sb.boxes(CFG)) > 1 and sbbalance.enabled(CFG):
-        extras.append("- Other machines: when this one is struggling, start new T3 threads and delegates on the machine "
-                      "`box pick` names (it prints that machine's T3 environmentId); `box help machines`.")
+        extras.append("- Other machines: T3 threads and delegates start on the machine with room. In Claude Code and Codex "
+                      "that happens by itself (write \"on this machine\" in the task to keep one here; `box balance` shows "
+                      "where they went); elsewhere pass the T3 environmentId `box pick` prints. `box help machines`.")
     if "gh" in tv:
         extras.append("- GitHub: `gh` is installed; if `gh auth status` fails, sign the user in yourself "
                       "(`box help logins`). Clones and CI: `box help git`.")
@@ -685,13 +686,14 @@ def sync_guard_hook():
     sbhooks.add_pretool_hook(HOME, "guard-hook-added", "Bash", GUARD_HOOK)
 
 
-BALANCE_HOOK = sbhooks.BALANCE_HOOK  # lib/sbbalance.py: new T3 threads go to a machine with room
+BALANCE_HOOK = sbhooks.BALANCE_HOOK  # lib/sbplace.py: new T3 threads go to a machine with room
 
 
 def sync_balance_hook():
-    """Claude Code gets the agent-balancing hook on T3's thread-starting tools (lib/sbbalance.py HOOK_MATCHER)."""
+    """Claude Code gets the agent-balancing hook on T3's thread-starting tools (lib/sbplace.py)."""
     import sbbalance
     sbhooks.replace_command(HOME, sbhooks.BALANCE_HOOK_OLD, BALANCE_HOOK)   # the earlier one failed closed
+    sbhooks.replace_matcher(HOME, BALANCE_HOOK, sbbalance.HOOK_MATCHER_OLD, sbbalance.HOOK_MATCHER)
     sbhooks.add_pretool_hook(HOME, "balance-hook-added", sbbalance.HOOK_MATCHER, BALANCE_HOOK,
                              same=("box _balance-hook", sbhooks.BALANCE_HOOK_OLD))
 

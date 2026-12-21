@@ -28,7 +28,7 @@ from sbboxmachines import (
     machines_roles)
 from sbboxprojects import (
     cmd_cache_pass, cmd_me, cmd_me_export, cmd_me_tick, cmd_pass, cmd_projects, cmd_projects_here,
-    cmd_projects_sync, cmd_scratch_pass, cmd_teammates, cmd_telegram, cmd_telemetry, cmd_telemetry_export)
+    cmd_projects_sync, cmd_scratch_pass, cmd_teammates, cmd_telegram, cmd_telemetry, cmd_telemetry_export, projects_remote)
 from sbboxportal import LOGIN_KEYS, cmd_login, cmd_portal, cmd_ssh_key
 
 TG_OPS = ("status", "link", "test", "notify", "unlink", "setup", "off")
@@ -310,8 +310,10 @@ def build_parser():
     import sbmulti  # noqa: E402
     sbmulti.add_parsers(s, sb, CFG, ME.pw_name, HOME, os.path.abspath(sys.argv[0]), main_fn=machines_main,
                         roles_fn=machines_roles, record_fn=cmd_record)
-    import sbbalance  # noqa: E402  (`box pick`, the agent-balancing hook)
+    import sbbalance  # noqa: E402  (`box pick`)
     sbbalance.add_parsers(s, sb, CFG, ME.pw_name, HOME)
+    import sbplace  # noqa: E402  (`box balance`, the hook that places new sessions)
+    sbplace.add_parsers(s, sb, CFG, ME.pw_name, HOME, projects_remote)
     # ---- end multi-box ----
     # `box -h` lists the main commands only; `box help commands` has the rest (internal `_` ones never show)
     p.cmd_helps = {c.dest: c.help for c in s._choices_actions}

@@ -199,49 +199,73 @@ project from its remote, or fetches and fast-forwards a copy that is clean and h
 else at that path is skipped and reported, never overwritten or deleted; off only stops the syncing. Each copy is
 registered in that person's T3 there with `t3 project add PATH --title NAME` (once; "already exists" counts).
 
-## Agent balancing (lib/sbbalance.py)
+## Agent balancing (lib/sbplace.py, lib/sbbalance.py)
 
-New agent threads should start on a machine with room when this one is struggling. What T3 offers, and why
+A new agent session starts on the machine with room, without the agent or a person choosing. What T3 offers, and why
 treehouse doesn't use it directly:
 - No server-side setting chooses the machine for new threads. T3's own load balancing (Settings > Environments >
   Load balancing) is a client setting kept in the browser or desktop app (off by default, weights per environment),
   so treehouse can't turn it on or tune it. It only balances threads a person starts from the composer, in a project
-  that exists on several machines, and scores machines by free CPU and memory alone (weight x cores x idle CPU x free
-  memory share; skipped at 95% CPU or 5% free memory). Turning it on in the T3 app and keeping projects on every
-  machine (below) is still the right move for threads people start.
-- Agents start threads with T3's orchestration tools: `delegate_task` (`target.environmentId`), `t3_thread_launch`
-  (`environmentId`) and `create_threads` (`threads[].target.environmentId`). Without an id they start here. Only
-  two kinds can move: a new thread (`t3_thread_launch`, unless bound to an existing worktree here) and a delegate with
-  `isolation: "worktree"` (a fresh checkout from the parent commit). A `shared` delegate (T3's default) and
-  `create_threads` ("new top-level threads in this checkout") work in this machine's checkout.
+  that exists on several machines, and scores machines by free CPU and memory alone. Turning it on in the T3 app and
+  keeping projects on every machine (below) is still the right move for threads people start.
+- Agents start sessions with T3's tools, and a PreToolUse hook sees every call before it runs and may rewrite it.
+  That is what treehouse uses.
 
-So treehouse owns the agent side:
-- **Struggling** = any of memory pressure (PSI some avg60) >= BALANCE_MEM_PSI (10%), load5 per core >=
-  BALANCE_LOAD_PER_CORE (1.5; load1 jumps with every test run), free memory < BALANCE_MIN_FREE_GB (auto: 10% of RAM, at least 2 GB), agent processes
-  (claude/codex/opencode, every account) >= BALANCE_MAX_AGENTS (auto: 3 per core). Hysteresis: struggling from the
-  first sample over any threshold; recovered only after every signal stays under BALANCE_CALM (0.7) of its threshold
-  for BALANCE_CALM_MIN (10) minutes. State per account in `~/.sharedbox/balance.json`, sampled whenever asked; a
-  state older than the calm window, from another boot (`boot_id`) or from the future (clock went back) is dropped
-  and the current sample is judged alone. Reasons always come from the current numbers.
-- **`box pick [--json]`**: here, if not struggling (no network). Otherwise it surveys the other machines (the same
-  `/api/box` call as `box boxes`, no SSH), drops those that are struggling by the same rules sized to each of them
-  (`/api/box` now also carries `psi_mem`, `load5`, `mem_avail_b`, `agents`) or have no T3 link from this account, and
-  picks the most room (`sbmulti.score`). The T3 environmentId comes from `t3 environment list --json` (matched by
-  label or URL host to BOXES names; cached 5 min in `~/.sharedbox/t3-envs.json`; a failed read isn't cached).
-- **The hook** (`/usr/local/bin/box _balance-hook`, Claude Code PreToolUse, matcher
-  `mcp__.*__(delegate_task|t3_thread_launch)`; skel settings and `sync_hooks` add it once, like the command guard,
-  through lib/sbhooks.py; uninstall.sh takes both out again, as each account): a movable call (above) without an
-  environmentId while this machine is struggling and another has room is refused once per session and tool, with the
-  machine and id to use. The session's next such call within 30 minutes runs here (reworded or not). It doesn't
-  rewrite the call: projectId is per machine and the far side needs the project and the pushed commits, so only the
-  agent can tell whether the work can move. The refusal record is written under a file lock (concurrent sessions).
-  Any error lets the call run.
-- **Rules**: one line in every agent's rules when BOXES lists other machines, details in `box help machines`.
-  Codex and other agents without the hook rely on that line.
+**What can move, by start method:**
 
-Not covered: whether T3 itself is slow (its event loop or its database) is not measured; agent count and load stand
-in for it. A thread that's already running is never moved (`t3_thread_handoff` exists, but moving a live session and
-its dev servers is the agent's call).
+| Start | What the hook does |
+|---|---|
+| `t3_thread_launch` | Rewrites it: `environmentId`, that machine's `projectId`, the caller's model and mode, a worktree at the same commit. `scratch` threads too. |
+| `delegate_task`, isolation `worktree` | Rewrites it: `target.environmentId` + `projectId`. T3 starts a linked delegate's checkout from the origin's branch, not from the parent's commit, so the task text names the commit to reset to. |
+| `delegate_task`, isolation `shared` (T3's default) | Moves (as a worktree) only for roles whose result is their answer (`research`, `review`, `test`), from a clean checkout. Everything else edits the caller's checkout and stays. |
+| `create_threads` | T3 always uses the caller's project and checkout, so a rewrite can't move it. Refused once with the exact `t3_thread_launch` calls to make; the same call again runs here. |
+| Claude's `Agent`, Codex's `spawn_agent` | Can't move: they run inside their parent's process. Only their heavy commands can run elsewhere. |
+
+**Where.** `/api/box` of every machine at once, `sbmulti.score` for each ("Room" above), minus the starts of the last
+minutes from this account's own log (each counts as a core for 3 minutes, then fades until 10), then `sbmulti.pick`: leave
+only for clearly more room (1.5x and one core). So on a calm 8-core machine with an idle 24-core one, the first
+starts go to the big one, later ones spread. A machine past its limits (struggling, below) sends work to any machine
+with room and receives none. A shared delegate leaves installed dependencies behind, so it only moves once less than
+half of this machine's cores are free.
+
+**What stays here:** a machine the caller named by id; a task that names a machine, says "this machine", uses a
+localhost port or a file or folder that exists here (paths into the checkout itself are made relative instead);
+attachments; for work in the caller's own checkout also uncommitted changes, a server
+running from it, or a localhost service in its `.env`. A new worktree never gets uncommitted changes, here or there,
+so they don't hold it. Commits that aren't pushed don't either: the new session fetches the exact commit from this
+checkout over SSH (nothing is pushed anywhere), on machines that said they can reach this one. Only machines in BOXES can receive work: a linked laptop never does.
+
+**The project there.** `box _route-info` over SSH gives each machine's T3 projects by repository and which agent
+logins it has; cached in `~/.sharedbox/route-peers.json`, used for up to a day, read again in the background after
+10 minutes. When the best machine lacks the project, this start goes to the next best (or stays) and the project is
+cloned and added to T3 there in the background (the same code as `box projects`: a folder that is something else is
+left alone), so the next start can go. A provider that isn't signed in there rules the machine out.
+
+**Never in the way.** A start here costs about 0.2-0.3 s, one that moves about the same with a warm cache. The whole
+hook has 4 seconds; a machine that doesn't answer in 1.5 s is skipped for a minute. Any error, timeout or missing piece
+runs the call unchanged. If a moved start fails, the same call again runs here, and that machine gets no new ones for 10
+minutes. The hook never answers a permission question: Claude Code takes a rewritten call without that, and Codex, which
+doesn't, is only balanced where it doesn't ask.
+
+**Seeing and stopping it.** `box balance` shows each machine's room and the latest starts with the reason and how long
+the decision took (`~/.sharedbox/placements.jsonl`). `box balance off|on` is per account, `BALANCE=0` per machine.
+
+**Struggling** (`box pick`, lib/sbbalance.py) = any of memory pressure (PSI some avg60) >= BALANCE_MEM_PSI (10%), load5
+per core >= BALANCE_LOAD_PER_CORE (1.5; load1 jumps with every test run), free memory < BALANCE_MIN_FREE_GB (auto: 10% of
+RAM, at least 2 GB), agent processes (claude/codex/opencode, every account) >= BALANCE_MAX_AGENTS (auto: 3 per core).
+Hysteresis: struggling from the first sample over any threshold; recovered only after every signal stays under
+BALANCE_CALM (0.7) of its threshold for BALANCE_CALM_MIN (10) minutes. State per account in `~/.sharedbox/balance.json`,
+sampled whenever asked; a state older than the calm window, from another boot (`boot_id`) or from the future (clock went
+back) is dropped and the current sample is judged alone. Other machines are judged by the same rules, sized to them.
+
+**Install.** `/usr/local/bin/box _balance-hook` in each account's `~/.claude/settings.json` (skel and `sync_hooks` add it
+once through lib/sbhooks.py; uninstall.sh takes it out again). Its matcher gains new tools by itself unless the user
+changed it. Codex gets the same hook from `/etc/codex/requirements.toml` (etc/codex-requirements.toml, NixOS module):
+a hook in a person's own Codex settings only runs after they trusted it by hand, a machine-wide one runs at once.
+
+Not covered: whether T3 itself is slow is not measured. A session that's already running is never moved
+(`t3_thread_handoff` exists, but moving a live session and its dev servers is the agent's call). Work only another
+machine's agents just placed is seen once their sessions run.
 
 ## Turning machines on and off (lib/sbpower.py)
 
