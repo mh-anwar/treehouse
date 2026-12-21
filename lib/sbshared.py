@@ -571,6 +571,27 @@ def sync(cfg, log=print):
     for name in registry():  # units written before group servers were always kept running
         if KEEP_DROPIN and _write_dropin(unit(name)):
             changed = True
+    # A server with a command whose unit file is gone (a machine moved onto NixOS keeps /srv and the registry,
+    # but not the old /etc/systemd/system): write it again from the registry and start it, as it ran before.
+    restored = []
+    for name, rec in registry().items():
+        u = unit(name)
+        cmd = rec.get("cmd") or []
+        if not cmd or check_cmd(cmd) or any(os.path.exists(os.path.join(d, u))
+                                            for d in (SYSTEMD_DIR, "/etc/systemd/system")):
+            continue
+        exe, err = resolve_exe(cfg, name, cmd[0])
+        if err:
+            log(f"group server {name}: its unit is missing and {err}")
+            continue
+        _write(os.path.join(SYSTEMD_DIR, u), render_unit(cfg, name, [exe] + cmd[1:], rec.get("port")))
+        _write_dropin(u)
+        restored.append(u)
+    if restored:
+        _sctl("daemon-reload")
+        for u in restored:
+            _sctl("enable", "--now", u)
+            log(f"group server unit {u} written again from the registry and started")
     for n in sorted(want - members):
         if _run(["gpasswd", "-a", n, cfg["SHARED_GROUP"]]).returncode == 0:
             log(f"added {n} to {cfg['SHARED_GROUP']} (takes effect at their next login/T3 restart)")
