@@ -348,7 +348,8 @@ every failure lands in it. `treehouse-convert` does each step; each step can be 
    `converted.promoted = true` (from then on NixOS manages its firmware entry, and systemd-boot replaces the old
    loader on the EFI removable path, so the drive boots NixOS in any PC: section 3.1; the old loader's copy stays
    in `\treehouse\fallback-before-nixos`). The old system stays in the boot menu ("previous system") and on disk
-   under `/old-os` until someone removes it. `undo` puts the old loader back on the removable path.
+   under `/old-os` until someone removes it (its setuid programs, which get no more security fixes, don't work
+   there). `undo` puts the old loader back on the removable path.
 
 The converted layout (root in a folder, shared folders bind-mounted, old ids) is generated into
 `treehouse.nix` (`services.treehouse.converted`); nothing is hand-written per machine.

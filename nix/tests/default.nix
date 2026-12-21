@@ -81,5 +81,8 @@ in
   eval-sample = sample.config.system.build.toplevel;
   eval-converted-bios = convertedBios.config.system.build.toplevel;
   eval-converted-uefi = assert convertedUefi.config.systemd.services ? treehouse-efi-fallback;
+    # the old system's setuid programs, and only them: a mount option would also reach the folders bound from it
+    assert lib.hasSuffix "nosuid,noatime /old-os" convertedUefi.config.systemd.services.treehouse-old-system-nosuid.serviceConfig.ExecStart;
+    assert !(lib.elem "nosuid" convertedUefi.config.fileSystems."/old-os".options);
     convertedUefi.config.system.build.toplevel;
 } // vm
