@@ -104,8 +104,8 @@ class Disk(unittest.TestCase):
         sbwebstats.metrics_tail = lambda s: [{"ts": 1, "disk_free": 40.0, "disk_free_b": 200 << 30}]  # older sampler lines
         self.assertEqual(sbwebstats.real_disk(), (500 << 30, 200 << 30))
         sbwebstats.metrics_tail = lambda s: []
-        total, free = sbwebstats.real_disk()
-        self.assertGreater(total, 1 << 30)  # "/" of the machine running the tests, never a tiny private mount
+        v = os.statvfs("/")
+        self.assertEqual(sbwebstats.real_disk()[0], v.f_blocks * v.f_frsize)  # "/", never a tiny private mount
 
 
 class ServeMeta(unittest.TestCase):

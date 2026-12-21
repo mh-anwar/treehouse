@@ -3036,6 +3036,7 @@ CHECKS += [check_kvm, check_mitigations, check_kdump, check_sata_lpm, check_jour
 # (packages that are only snap wrappers, like Ubuntu's chromium-browser, then refuse to install: install the .deb
 # or Playwright's browser instead).
 SNAP_DIR = "/var/lib/snapd/snaps"
+DPKG_QUERY = "/usr/bin/dpkg-query"
 SNAP_SEEDED = re.compile(r"^(core\d*|snapd|bare|hwctl)$")
 SNAP_PIN = "/etc/apt/preferences.d/60-sharedbox-no-snapd"
 SNAP_PIN_BODY = (f"Explanation: {MANAGED.lstrip('# ')}: snap isn't used on this machine (TUNE_SNAP in "
@@ -3135,7 +3136,7 @@ def apply_snap():
 
 
 def check_snap():
-    if not os.path.exists("/usr/bin/dpkg-query"):
+    if not os.path.exists(DPKG_QUERY):
         return []
     want = snap_setting()
     if want == "keep" or not snapd_installed():

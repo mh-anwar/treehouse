@@ -832,13 +832,13 @@ def serve_state():
 def _enable(run, units, now=False):
     """systemctl enable [--now], or treehouse's drop-in enabling on NixOS (lib/sbunits.py)."""
     if sbunits.dropin_mode():
-        return sbunits.enable(units, now=now)
+        return sbunits.enable(units, now=now, run=run)
     return run(["systemctl", "enable", *(["--now"] if now else []), *units], capture_output=True).returncode
 
 
 def _disable(run, units, now=False):
     if sbunits.dropin_mode():
-        return sbunits.disable(units, now=now)
+        return sbunits.disable(units, now=now, run=run)
     return run(["systemctl", "disable", *(["--now"] if now else []), *units], capture_output=True).returncode
 
 

@@ -247,6 +247,14 @@ class TuneSetup(unittest.TestCase):
         self.assertTrue(os.path.exists(t.JOBS_LOCK))
         self.assertNotIn("linked", t.apply_jobs())   # second run: nothing to do
 
+    def test_on_nixos_the_guard_is_enabled_by_a_file(self):
+        attached = sbtestenv.on_nixos(self)
+        self.tune.apply_jobs()
+        self.assertTrue(os.path.exists(os.path.join(attached, "multi-user.target.d",
+                                                    "50-sharedbox-enable-sharedbox-agent-guard.service.conf")))
+        self.assertIn(["systemctl", "start", "sharedbox-agent-guard.service"], self.calls)
+        self.assertFalse([c for c in self.calls if c[:2] == ["systemctl", "enable"]])
+
     def test_own_files_left_alone_and_no_docker_no_link(self):
         t = self.tune
         os.unlink(os.path.join(t.LOCAL_BIN, "docker"))

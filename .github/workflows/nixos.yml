@@ -4,9 +4,9 @@ name: nixos
 # with KVM; they're listed in docs/nixos.md section 9.
 on:
   push:
-    paths: [ "flake.nix", "flake.lock", "nix/**", "lib/**", "install.sh", "systemd/**", "etc/**", ".github/workflows/nixos.yml" ]
+    paths: [ "flake.nix", "flake.lock", "nix/**", "lib/**", "install.sh", "bin/**", "share/**", "systemd/**", "etc/**", "tests/**", ".github/workflows/nixos.yml" ]
   pull_request:
-    paths: [ "flake.nix", "flake.lock", "nix/**", "lib/**", "install.sh", "systemd/**", "etc/**", ".github/workflows/nixos.yml" ]
+    paths: [ "flake.nix", "flake.lock", "nix/**", "lib/**", "install.sh", "bin/**", "share/**", "systemd/**", "etc/**", "tests/**", ".github/workflows/nixos.yml" ]
 permissions:
   contents: read
 concurrency:
@@ -32,3 +32,5 @@ jobs:
         run: nix build -L --no-link .#checks.x86_64-linux.vm-rescue-image
       - name: a drive moved to another PC (empty NVRAM) boots NixOS, not the old system's loader
         run: nix build -L --no-link .#checks.x86_64-linux.vm-moved-drive
+      - name: the unit suite and the gate test on NixOS (lint.yml runs them on Ubuntu)
+        run: nix build -L --no-link .#checks.x86_64-linux.vm-unit-suite

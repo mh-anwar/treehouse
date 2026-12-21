@@ -21,6 +21,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIB = os.path.join(ROOT, "lib")
@@ -424,12 +425,13 @@ class Serve(Base):
                 "hostname": host or name, "tags": list(tags)}
 
     def test_apply_writes_address_quota_and_starts_once(self):
-        res = bk.serve_apply(self.run)
+        v = os.statvfs(self.d)      # one reading for the code and the test: other jobs write to this disk meanwhile
+        with mock.patch.object(bk.os, "statvfs", lambda d: v):
+            res = bk.serve_apply(self.run)
         self.assertTrue(res["ok"])
         self.assertEqual(stat.S_IMODE(os.stat(self.dir).st_mode), 0o700)
         env = bk.read_env(os.path.join(bk.SERVE_ETC, "env"))
         self.assertEqual((env["BACKUP_SERVE_DIR"], env["BACKUP_SERVE_LISTEN"]), (self.dir, "100.64.0.2:8484"))
-        v = os.statvfs(self.dir)
         auto = int(env["BACKUP_SERVE_MAX_BYTES"])
         self.assertLessEqual(auto, max(1 << 30, v.f_blocks * v.f_frsize // 2))
         self.assertLessEqual(auto, max(1 << 30, int(v.f_bavail * v.f_frsize * 0.9)))
@@ -463,6 +465,23 @@ class Serve(Base):
         self.conf(BACKUP_SERVE_DIR="")
         bk.serve_apply(self.run)
         self.assertEqual(self.systemctl(), [["disable", "--now", bk.SERVE_UNIT, bk.PRUNE_TIMER, bk.CHECK_TIMER]])
+
+    def test_on_nixos_units_are_enabled_by_files_and_through_the_given_runner(self):
+        attached = sbtestenv.on_nixos(self)
+        dropin = os.path.join(attached, "{}.target.d", "50-sharedbox-enable-{}.conf")
+        wants = [dropin.format("timers", bk.PRUNE_TIMER), dropin.format("timers", bk.CHECK_TIMER),
+                 dropin.format("multi-user", bk.SERVE_UNIT)]
+        bk.serve_apply(self.run)
+        self.assertEqual([p for p in wants if not os.path.exists(p)], [])
+        sc = self.systemctl()
+        self.assertIn(["daemon-reload"], sc)
+        self.assertIn(["restart", bk.SERVE_UNIT], sc)
+        self.assertFalse([c for c in sc if c[0] == "enable"])     # /etc/systemd/system is read-only there
+        self.conf(BACKUP_SERVE_DIR="")
+        self.run.calls.clear()
+        bk.serve_apply(self.run)
+        self.assertEqual([p for p in wants if os.path.exists(p)], [])
+        self.assertIn(["stop", bk.SERVE_UNIT, bk.PRUNE_TIMER, bk.CHECK_TIMER], self.systemctl())
 
     def test_allow_runs_restic_as_the_server_account_and_key_round_trip(self):
         bk.serve_apply(self.run)
