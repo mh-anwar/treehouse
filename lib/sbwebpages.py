@@ -70,25 +70,9 @@ Run <code>cat ~/.ssh/id_ed25519.pub</code> on your computer to get it.</label>
 </ul></div>""")
 
 
-def status_and_shared(ip, who):
-    """Root's `status` and `shared-ls` answers. The group's servers are a second (slower) call: fetch both at once."""
-    shared = {}
-    th = threading.Thread(target=lambda: shared.update(core.portal_call(ip, who, "shared-ls")), daemon=True)
-    th.start()
-    st = core.portal_call(ip, who, "status")
-    th.join(35)
-    return st, dict(shared) or {"ok": False, "error": "no answer in time"}
-
-
 def features_page(owner=False):
     """What a treehouse machine does, in the dashboard's own style: one column, plain headings and short text."""
     e = html.escape
-
-    def cores(v):
-        try:
-            return f"{float(str(v).rstrip('%')) / 100:g}"
-        except ValueError:
-            return str(v)
     mem = str(sb.user_limits(CFG).get("MEMORY_LOW") or CFG.get("MEMORY_MAX") or "").replace("G", " GB")
     days = " and ".join({"Mon": "Monday", "Tue": "Tuesday", "Wed": "Wednesday", "Thu": "Thursday", "Fri": "Friday",
                          "Sat": "Saturday", "Sun": "Sunday"}.get(d, d)
@@ -761,7 +745,7 @@ def portal_result(res, btn, base=""):
         return notice(e(sb.printable(str(res.get("message") or "Done."))[:300]), "busy" if res.get("_busy") else "ok")
     if view in ("hackathon", "msg", "where", "telegram", "telegram-setup", "restore", "team", "ai-account",
                 "serve-set", "running-any", "serve-describe", "shared-describe", "running-ok", "project-keep",
-                "issues", "friend", "invite-revoke", "power", "janitor", "janitor-item"):
+                "issues", "friend", "invite-revoke", "janitor", "janitor-item"):
         return notice(e(sb.printable(str(res.get("message") or "Done."))[:300]))
     if view.endswith("-ctl") or view == "request-update":
         msg = res.get("message") or f"{res.get('key', '')}: done"

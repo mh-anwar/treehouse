@@ -1,6 +1,7 @@
 """The Machines tab (lib/sharedbox-web), and what the machines in BOXES tell each other: this machine's summary
 (/api/box), the poller that asks the others, turning machines on and off, and the main role's hand-over package."""
 
+import hmac
 import html
 import json
 import os
@@ -196,7 +197,6 @@ def handover_body(ip, hid):
     """The hand-over package root wrote while it hands the main role to another machine (lib/sbfed.py), if `ip` is
     that machine's address in BOXES and `hid` is the hand-over's id (only root on both machines knows it: any
     account on that machine shares its address); else None. Signed by root, so this process only passes it on."""
-    import hmac
     ip = ip[7:] if ip.startswith("::ffff:") else ip
     if not isinstance(hid, str) or not re.fullmatch(r"[0-9a-f]{32}", hid):
         return None

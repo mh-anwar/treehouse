@@ -29,7 +29,6 @@ def pending_archive(name):
     return rows or [{"name": str(p)} for p in u.get("pending_deletions") or [] if PROJECT_RE.fullmatch(str(p))]
 
 
-AI_NAMES = {"claude": "Claude", "codex": "ChatGPT", "antigravity": "Google Gemini"}
 AGY_T3 = ("To use Gemini in T3, open T3's Settings &gt; Providers &gt; Antigravity (Google's agent), turn it on and sign in once more: "
           "T3 keeps its own sign-in.")
 
@@ -111,31 +110,27 @@ def ai_accounts_section(st, logins, btn, tok, base, slot=None):
                 f"</select><button class='sm secondary' aria-label='Use this {e(ACCOUNT_LABEL[k])} subscription on "
                 f"{e(b)}'>Use</button></form>")
 
-    def cell(k, b, is_here, ok, who, own):
-        m = re.fullmatch(r"<td( class='mut')?>(.*)</td>", _cell(k, b, is_here, ok, who, own), re.S)
-        return f"<td data-label='{e(ACCOUNT_LABEL[k])}'{m.group(1) or ''}><div>{m.group(2)}</div></td>"
-
-    def _cell(k, b, is_here, ok, who, own):
+    def cell(k, b, is_here, ok, who):
         label = ACCOUNT_LABEL[k]
+        td = f"<td data-label='{e(label)}'"
         if ok is None:
-            return "<td class='mut'>Not known yet</td>"
+            return f"{td} class='mut'><div>Not known yet</div></td>"
         box_f = "" if is_here else f'<input type="hidden" name="box" value="{e(b)}">'
+        share = share_form(k, b, is_here) if multi else ""
         if ok:
             name = e(who) if who else "Signed in"
-            note = share_form(k, b, is_here) if multi else ""
             out_btn = ask(btn, "logout" if is_here else "peer-logout", f"Sign out of {label} on {b}",
                           f"Agents on {e(b)} stop using this {e(label)} account until you sign in again, maybe with a "
                           "different one.", k, box_f, go="Sign out", link=True)
-            return f"<td><span class='dot ok'></span>{name}{note}<div class='sub'>{out_btn}</div></td>"
+            return f"{td}><div><span class='dot ok'></span>{name}{share}<div class='sub'>{out_btn}</div></div></td>"
         verb = btn("login" if is_here else "peer-login", "Sign in", k, extra=box_f, primary=False, small=True,
                    attrs=f" aria-label='Sign in to {label} on {e(b)}'")
-        share = share_form(k, b, is_here) if multi else ""
-        return (f"<td><span class='dot'></span><span class='mut'>Not signed in</span><div style='margin-top:6px'>{verb}"
-                f"</div>{share}</td>")
+        return (f"{td}><div><span class='dot'></span><span class='mut'>Not signed in</span>"
+                f"<div style='margin-top:6px'>{verb}</div>{share}</div></td>")
 
     trs = []
     trs.append(f"<tr><th scope='row'>{e(here)}<div class='sub'>this machine</div></th>" + "".join(
-        cell(k, here, True, bool((logins.get(k) or {}).get("ok")), acc_here.get(k, ""), bool(st.get("claude_own")))
+        cell(k, here, True, bool((logins.get(k) or {}).get("ok")), acc_here.get(k, ""))
         for k in keys) + "</tr>")
     for b, v in sorted(peers.items()):
         if not v.get("ssh"):
@@ -144,7 +139,7 @@ def ai_accounts_section(st, logins, btn, tok, base, slot=None):
             continue
         got, acc = v.get("logins") or {}, v.get("accounts") or {}
         trs.append(f"<tr><th scope='row'>{e(b)}</th>" + "".join(
-            cell(k, b, False, got.get(k) if k in got else None, acc.get(k, ""), bool(v.get("claude_own")))
+            cell(k, b, False, got.get(k) if k in got else None, acc.get(k, ""))
             for k in keys) + "</tr>")
     checked = st.get("boxes_checked") or 0
     foot = ["Each machine keeps its own sign-ins, so you can use a different account on each one."]
