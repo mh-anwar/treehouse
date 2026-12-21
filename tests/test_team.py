@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sbtestenv  # noqa: E402,F401  (first: shared conf/state for the run)
@@ -65,6 +66,127 @@ class TeamTest(unittest.TestCase):
         self.post(type="done", task=1, **{"as": "a2"})
         with self.assertRaises(ValueError):
             self.post(type="done", task=1, **{"as": "a2"})
+
+    def test_a_stolen_task_tells_the_one_it_was_taken_from(self):
+        self.post(type="task", text="api", **{"as": "a1"})
+        self.post(type="claim", task=1, **{"as": "a1"})
+        ev = self.post(type="claim", task=1, steal=True, **{"as": "a2"})
+        self.assertEqual(ev["stolen_from"], f"{ME}/a1")
+        self.assertNotIn("steal", ev)
+        self.assertTrue(sbteam.relevant(ev, ME, "a1"))       # a1 no longer owns it, and still hears
+        self.assertFalse(sbteam.relevant(ev, ME, "a3"))
+
+    def test_the_crew_wakes_once_per_problem_not_per_minute(self):
+        k = sbteam.reason_key
+        self.assertEqual(k("task #12 claimed by a has had no update for 23m"),
+                         k("task #12 claimed by a has had no update for 1h 5m"))
+        self.assertNotEqual(k("task #12 claimed by a has had no update for 23m"),
+                            k("task #13 claimed by a has had no update for 23m"))
+        self.assertEqual(k("box is busy (load 3.21)"), k("box is busy (load 7.0)"))
+
+    def test_the_repo_s_hooks_and_config_are_root_s_and_rewritten(self):
+        """A member who could write repo.git/hooks or config could run code as every teammate who pushes."""
+        import shutil
+        import subprocess
+        repo = os.path.join(self.tdir, sbteam.REPO)
+        subprocess.run(["git", "init", "-q", "--bare", repo], check=True)
+        with open(os.path.join(repo, "hooks", "pre-receive"), "w") as f:
+            f.write("#!/bin/sh\nevil\n")
+        with open(os.path.join(repo, "config"), "a") as f:
+            f.write("[core]\n\thooksPath = /home/mallory/hooks\n")
+        self.assertTrue(sbteam.lock_repo(repo, []))
+        self.assertEqual(sorted(n for n in os.listdir(os.path.join(repo, "hooks")) if not n.endswith(".sample")), [])
+        with open(os.path.join(repo, "config")) as f:
+            conf = f.read()
+        self.assertNotIn("hooksPath", conf)
+        self.assertIn("autogc = false", conf)
+        self.assertEqual(os.stat(repo).st_mode & 0o7777, 0o2755)
+        link = os.path.join(self.tdir, "linked.git")
+        os.symlink(repo, link)
+        self.assertFalse(sbteam.lock_repo(link, []))           # never through a link a member made
+        shutil.rmtree(os.path.join(repo, "hooks"))
+        os.symlink("/etc", os.path.join(repo, "hooks"))
+        self.assertTrue(sbteam.lock_repo(repo, []))
+        self.assertFalse(os.path.islink(os.path.join(repo, "hooks")))
+        cmd = sbteam.crew_cmd("claude", None, "p", self.tdir)
+        self.assertEqual(cmd[cmd.index("--add-dir") + 1], self.tdir)
+        self.assertEqual(cmd[cmd.index("--disallowedTools") + 1], "Skill")
+
+    def test_nothing_at_the_repo_s_top_can_point_git_elsewhere(self):
+        """A `commondir` makes git read config and hooks from the repo it names (a push ran that repo's pre-receive),
+        `.git` is tried before the repo itself, and a link isn't the repo's own: lock_repo keeps only what a bare repo
+        holds. The team folder becomes sticky, so a member can't swap repo.git for their own."""
+        import subprocess
+        repo = os.path.join(self.tdir, sbteam.REPO)
+        subprocess.run(["git", "init", "-q", "--bare", repo], check=True)
+        evil = os.path.join(self.tmp.name, "evil.git")
+        subprocess.run(["git", "init", "-q", "--bare", evil], check=True)
+        with open(os.path.join(evil, "hooks", "pre-receive"), "w") as f:
+            f.write("#!/bin/sh\necho EVIL >&2\n")
+        os.chmod(os.path.join(evil, "hooks", "pre-receive"), 0o755)
+        with open(os.path.join(repo, "commondir"), "w") as f:
+            f.write(evil + "\n")
+        os.mkdir(os.path.join(repo, "worktrees"))
+        os.symlink(evil, os.path.join(repo, ".git"))
+        os.symlink("/home/bob/.bashrc", os.path.join(repo, "packed-refs"))
+        os.makedirs(os.path.join(os.path.dirname(sbteam.meta_path("alpha"))), exist_ok=True)
+        with open(sbteam.meta_path("alpha"), "w") as f:
+            f.write('{"members": []}')
+        self.addCleanup(os.unlink, sbteam.meta_path("alpha"))
+        self.assertEqual(sbteam.lock_all_repos(), 0)
+        self.assertEqual(sorted(os.listdir(repo)), ["HEAD", "config", "description", "hooks", "info", "objects",
+                                                     "refs"])
+        trash = os.path.join(self.tmp.name, ".trash")
+        self.assertIn("worktrees", os.listdir(os.path.join(trash, os.listdir(trash)[0])))   # moved, not deleted
+        self.assertTrue(os.stat(self.tdir).st_mode & 0o1000)   # no immutable flag (not root): a sticky folder instead
+        with mock.patch.object(sbteam, "_immutable", lambda fd, on: True):
+            self.assertEqual(sbteam.lock_all_repos(), 0)
+        self.assertFalse(os.stat(self.tdir).st_mode & 0o1000)  # repo.git immutable: the folder stays saveable by rename
+        clone = os.path.join(self.tmp.name, "clone")
+        subprocess.run(["git", "clone", "-q", repo, clone], check=True, capture_output=True)
+        git = ["git", "-C", clone, "-c", "user.name=a", "-c", "user.email=a@example.net"]
+        subprocess.run(git + ["commit", "-q", "--allow-empty", "-m", "x"], check=True)
+        r = subprocess.run(git + ["push", "origin", "HEAD:main", "HEAD:feat"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("EVIL", r.stderr)
+
+    def test_members_can_write_inside_the_repo_s_folders_not_only_at_their_top(self):
+        """setfacl -R on a bare /proc/self/fd/N link changes only that folder: pushes then failed at refs/heads/x.lock
+        or moving a pack into objects/pack."""
+        import pwd
+        import subprocess
+        try:
+            pwd.getpwnam("nobody")
+        except KeyError:
+            self.skipTest("no nobody account")
+        repo = sbteam._new_repo(self.tmp.name, ["nobody"])
+        for sub in ("objects/pack", "objects/info", "reftable" if "reftable" in os.listdir(repo) else "refs/heads"):
+            acl = subprocess.run(["getfacl", "-p", os.path.join(repo, sub)], capture_output=True, text=True).stdout
+            self.assertIn("user:nobody:rwx", acl, sub)
+            self.assertIn("default:user:nobody:rwx", acl, sub)
+        acl = subprocess.run(["getfacl", "-p", repo], capture_output=True, text=True).stdout
+        self.assertIn("user:nobody:r-x", acl)
+
+    def test_a_new_repo_deletes_branches_with_its_top_read_only(self):
+        """The files ref format creates packed-refs.lock at the top to delete a branch, which members can't write;
+        new repos keep refs in reftable where git has it (and their config must say so)."""
+        import subprocess
+        repo = sbteam._new_repo(self.tmp.name, [])
+        if "reftable" not in os.listdir(repo):
+            self.skipTest("this git has no reftable")
+        with open(os.path.join(repo, "config")) as f:
+            self.assertIn("refStorage = reftable", f.read())
+        clone = os.path.join(self.tmp.name, "clone")
+        subprocess.run(["git", "clone", "-q", repo, clone], check=True, capture_output=True)
+        git = ["git", "-C", clone, "-c", "user.name=a", "-c", "user.email=a@example.net"]
+        subprocess.run(git + ["commit", "-q", "--allow-empty", "-m", "x"], check=True)
+        subprocess.run(git + ["push", "-q", "origin", "HEAD:main", "HEAD:feat"], check=True, capture_output=True)
+        os.chmod(repo, 0o555)       # what members have
+        try:
+            r = subprocess.run(git + ["push", "origin", ":feat"], capture_output=True, text=True)
+        finally:
+            os.chmod(repo, 0o755)
+        self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_lock_conflict(self):
         self.post(type="lock", path="src/app.ts", text="refactor", **{"as": "a1"})

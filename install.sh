@@ -188,6 +188,11 @@ do_ rm -rf "$SHARE/team"
 do_ cp -r "$SRC/share/team" "$SHARE/team"   # team mode: crew prompts (`box team crew`)
 do_ chmod -R u=rwX,go=rX "$SHARE/team"
 do_ install -d -m 755 /srv/teams              # team mode: root creates /srv/teams/NAME (member ACLs)
+# every team: repo.git immutable (a sticky folder where the filesystem can't), its top root's with only what a bare
+# repo holds (a member could otherwise run code as teammates who push); a repo.git a member put there goes to the
+# trash and an empty locked one replaces it
+do_ env SHAREDBOX_LIB="$LIB" python3 -I -c 'import os, sys; sys.path.insert(0, os.environ["SHAREDBOX_LIB"]); import sbteam; sbteam.lock_all_repos()' \
+    || warn "could not lock down the team repositories' hooks"
 # box tuning (etc/sysctl-*.conf, `sharedbox-tune`): additive, applied live, nothing restarted. `box tune` checks it.
 for f in "$SRC"/etc/sysctl-*.conf; do
     n=$(basename "$f" .conf); do_ install -m 644 "$f" "/etc/sysctl.d/60-sharedbox-${n#sysctl-}.conf"
