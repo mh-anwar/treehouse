@@ -311,6 +311,17 @@ RUNNING[ME] = [dict(x, name=x["name"].replace("shop-db", "notes-index")) for x i
     {"key": f"u:sb-s{i}.service", "kind": "server", "name": f"small-server-{i}", "detail": "python3", "mem": (9 - i) * M,
      "age": 3600 * i, "pids": 1, "stop": "server", "cpu_usec": 0, "exec": f"/usr/bin/python3 -m http.server 90{i}"}
     for i in range(1, 6)]
+# what `box _portal status` says under "sweep" (box janitor_view, lib/sbsweep.py findings): the Servers tab's
+# "Left behind" card with Keep / Stop; the owner has none, so theirs stays hidden
+SWEEP = {"alice": {"ok": True, "mode": "report", "hackathon": False, "ts": NOW - 60, "done": [], "items": [
+    {"id": "4f2a9c01", "rule": "leftover-server", "verdict": "auto", "unit": "t3code-claude-0511d4b5.scope",
+     "what": "Left by a finished Claude session: MainThread, esbuild", "mem": 310 * (1 << 20), "ports": [20003],
+     "why": "Its agent session ended 3h ago. It listens on port 20003; nobody has connected since it was first seen.",
+     "in": 3600, "age": 3 * 3600},
+    {"id": "7b11d2e3", "rule": "leftover", "verdict": "flag", "unit": "t3code-codex-1a2b3c4d.scope",
+     "what": "Left by a finished Codex session: tmux: server, bash", "mem": 12 * (1 << 20),
+     "why": "It runs tmux: server, which a person may still use.",
+     "fix": "Stop it if you don't need it: box janitor stop ID"}]}}
 TEAM = {"alice": ["bob"]}  # alice already lets bob's agents into her T3
 LABELS = {"claude": "Claude Code", "codex": "Codex", "gh": "GitHub", "t3connect": "T3 Connect",
           "antigravity": "Google (Antigravity)"}
@@ -596,6 +607,21 @@ def _fake_root(req):
                 grants.remove(req["to"])
             return {"ok": True, "message": f"{req['to']}'s agents can't work in your T3 any more."}
         return {"ok": False, "error": "unknown action"}
+    if action == "janitor":  # root: sharedbox-admin janitor_set (the Settings tab's Cleanup switch)
+        if not owner or req.get("op") not in ("act", "report"):
+            return {"ok": False, "error": "unknown action"}
+        sb.set_config({"JANITOR_MODE": req["op"]})
+        return {"ok": True, "mode": req["op"], "message": "Cleanup now stops what finished agent sessions left "
+                "behind, after its waiting time." if req["op"] == "act" else "Cleanup only reports now."}
+    if action == "janitor-item":  # box _portal janitor-item ID keep|stop (as the account)
+        items = (SWEEP.get(name) or {}).get("items") or []
+        it = next((i for i in items if i["id"] == req.get("key")), None)
+        if not it:
+            return {"ok": False, "error": "No finding with that id any more (box janitor lists the current ones)."}
+        if req.get("op") == "stop":
+            items.remove(it)
+            return {"ok": True, "message": f"Stopped what was left in {it['unit']}."}
+        return {"ok": True, "message": f"Kept: {it['unit']} won't be stopped by the cleanup."}
     if action == "hackathon":  # root: sharedbox-admin hackathon_set
         if not owner:
             return {"ok": False, "error": "not the owner"}
@@ -629,6 +655,8 @@ def _fake_root(req):
                 "boxes_checked": NOW - 240,
                 "servers": [dict(s) for s in acct["servers"]],
                 "running": [dict(i) for i in RUNNING.get(name, [])],
+                "sweep": json.loads(json.dumps(SWEEP.get(name) or {"ok": True, "mode": "report", "items": [],
+                                                                    "done": []})),
                 **({"projects": json.loads(json.dumps(PROJECTS[name]))} if name in PROJECTS else {}),
                 **({"skills_repo": json.loads(json.dumps(acct["skills_repo"]))} if "skills_repo" in acct else {})}
     if action == "skills-repo":  # "Your skills": a GitHub repo on every machine, or off
