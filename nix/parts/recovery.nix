@@ -200,7 +200,7 @@ in
         before = [ "boot-complete.target" ];
         wants = [ "network-online.target" ];
         after = [ "network-online.target" "sshd.service" "tailscaled.service" "multi-user.target" ];
-        path = [ config.services.tailscale.package config.nix.package pkgs.coreutils pkgs.iputils pkgs.systemd pkgs.iproute2 pkgs.jq pkgs.gnugrep pkgs.gawk ];
+        path = [ config.services.tailscale.package config.nix.package pkgs.coreutils pkgs.iputils pkgs.systemd pkgs.iproute2 pkgs.jq pkgs.gnugrep pkgs.gawk pkgs.nftables ];
         serviceConfig = { Type = "oneshot"; RemainAfterExit = true; TimeoutStartSec = cfg.healthTimeout; };
         unitConfig = {
           OnFailure = [ "treehouse-trial-reboot.service" ];
@@ -211,6 +211,11 @@ in
           while true; do
             ssh_ok=no ts_ok=no lan_ok=no
             systemctl is-active --quiet sshd.service && ss -ltnH 'sport = :22' | grep -q . && ssh_ok=yes
+            # listening isn't enough: a firewall that drops SSH from Tailscale and the local network would make
+            # this version unreachable from outside while every local check passes
+            if [ $ssh_ok = yes ] && rules=$(nft list ruleset 2>/dev/null) && echo "$rules" | grep -q "chain input"; then
+              echo "$rules" | grep -qE '"tailscale0"|dport 22 |dport \{ 22' || ssh_ok=no
+            fi
             tailscale status --json 2>/dev/null | jq -e '.BackendState == "Running" and .Self.Online == true' >/dev/null 2>&1 && ts_ok=yes
             gw=${if cfg.gateway != null then lib.escapeShellArg cfg.gateway else "$(ip -4 route show default | awk '{print $3; exit}')"}
             [ -n "$gw" ] && ping -c1 -W2 "$gw" >/dev/null 2>&1 && lan_ok=yes
