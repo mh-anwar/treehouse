@@ -368,17 +368,9 @@ class SharedPorts(unittest.TestCase):
         self.assertEqual(sbshared.listening_ports((p,)), {0x4A39})
 
 
-def load_box():
-    argv, sys.argv = sys.argv, ["box"]
-    try:
-        return load("box_handover", "box")
-    finally:
-        sys.argv = argv
-
-
 class MachinesCommand(unittest.TestCase):
     def test_parses_and_asks_first(self):
-        box = load_box()
+        box = sbtestenv.load_box()
         a = box.build_parser().parse_args(["machines", "main", "oakbox"])
         self.assertEqual((a.op, a.key, a.yes), ("main", "oakbox", False))
         sent = []
@@ -394,7 +386,7 @@ class MachinesCommand(unittest.TestCase):
         self.assertEqual(sent, [{"action": "machines", "op": "main", "box": "oakbox", "force": False}])
 
     def test_box_follows_the_hand_over_job_until_it_finishes(self):
-        box = load_box()
+        box = sbtestenv.load_box()
         a = box.build_parser().parse_args(["machines", "main", "oakbox", "--yes"])
         answers = iter([{"ok": True, "running": True, "run": "r1"}, {"ok": True, "running": True},
                         {"ok": True, "finished": True, "message": "oakbox is the main machine now.", "notes": []}])
@@ -411,7 +403,7 @@ class MachinesCommand(unittest.TestCase):
         self.assertIn("oakbox is the main machine now.", out.getvalue())
 
     def test_only_the_owner(self):
-        box = load_box()
+        box = sbtestenv.load_box()
         a = box.build_parser().parse_args(["machines", "main", "oakbox", "--yes"])
         with mock.patch.object(box.sb, "admin_users", lambda cfg: []):
             with self.assertRaises(SystemExit) as e:
@@ -421,7 +413,7 @@ class MachinesCommand(unittest.TestCase):
 
 class CrashFixerOnlyOnTheMainMachine(unittest.TestCase):
     def test_secondary_never_fixes(self):
-        box = load_box()
+        box = sbtestenv.load_box()
         with mock.patch.dict(box.CFG, {"BOX_ROLE": "secondary"}), \
                 mock.patch.object(box, "crash_t3", side_effect=AssertionError("asked T3")):
             self.assertEqual(box.crash_tick(NOW)["fixer"], False)
@@ -1783,7 +1775,7 @@ class Abandon(TwoMachines):
         self.assertEqual(self.role("birchbox"), "primary")
 
     def test_box_command(self):
-        box = load_box()
+        box = sbtestenv.load_box()
         sent = []
 
         def run(argv):
@@ -1805,7 +1797,7 @@ class Abandon(TwoMachines):
                           {"action": "machines", "op": "abandon", "force": True, "box": "oakbox"}])
 
     def test_box_says_what_stopping_to_ask_costs(self):
-        box = load_box()
+        box = sbtestenv.load_box()
         a = box.build_parser().parse_args(["machines", "main", "oakbox", "--abandon", "--force"])
         with mock.patch.object(box.sb, "admin_users", lambda cfg: [box.ME.pw_name]), \
                 mock.patch.object(box, "admin_request", lambda req, wait: {"ok": True, "watched": ["oakbox"],

@@ -7,6 +7,7 @@ the order modules were discovered in, and could fall back to this machine's real
 
 import atexit
 import glob
+import importlib
 import os
 import shutil
 import sys
@@ -37,9 +38,62 @@ atexit.register(shutil.rmtree, TMP, True)
 WEB_FILES = [os.path.join(LIB, "sharedbox-web")] + sorted(glob.glob(os.path.join(LIB, "sbweb*.py")))
 
 
-def web_source():
+def _source(paths):
     out = []
-    for path in WEB_FILES:
+    for path in paths:
         with open(path) as f:
             out.append(f.read())
     return "\n".join(out)
+
+
+def web_source():
+    return _source(WEB_FILES)
+
+
+# ---------- the `box` command: lib/box starts sbboxcli.py, and every part is a module of its own (sbbox*.py) ----------
+
+BOX_FILES = sorted(glob.glob(os.path.join(LIB, "sbbox*.py")))
+
+
+def box_source():
+    return _source(BOX_FILES)
+
+
+class Box:
+    """Every sbbox module as one namespace. Reading box.NAME finds it in whichever module has it; setting it (or
+    mock.patch.object(box, "NAME", ...)) changes it in every module that uses it, so a test needn't know who does."""
+
+    def __init__(self, mods):
+        users = {}
+        for m in mods:
+            for name in vars(m):
+                if not name.startswith("__"):
+                    users.setdefault(name, []).append(m)
+        self.__dict__.update(_users=users)
+
+    def __getattr__(self, name):
+        for m in self._users.get(name, ()):
+            return getattr(m, name)
+        raise AttributeError(name)
+
+    def __setattr__(self, name, value):
+        for m in self._users[name]:
+            setattr(m, name, value)
+
+    def __delattr__(self, name):
+        for m in self._users[name]:
+            delattr(m, name)
+
+
+def load_box():
+    """The `box` command's code, loaded afresh: it reads HOME and the configuration when it's imported, and each test
+    file has its own."""
+    names = [os.path.basename(p)[:-3] for p in BOX_FILES]
+    for n in names:
+        sys.modules.pop(n, None)
+    argv, sys.argv = sys.argv, ["box"]
+    try:
+        importlib.import_module("sbboxcli")  # imports every other one
+        return Box([sys.modules[n] for n in names])
+    finally:
+        sys.argv = argv

@@ -1316,7 +1316,7 @@ class ServeTune(unittest.TestCase):
 
 class BoxKey(unittest.TestCase):
     def test_key_never_goes_to_a_terminal_and_to_fetches_it_itself(self):
-        src = rd(os.path.join(LIB, "box"))
+        src = sbtestenv.box_source()
         body = src[src.index("def cmd_backup("):src.index("def backup_status_text(")]
         self.assertIn("if not a.raw or sys.stdout.isatty():", body)
         self.assertIn('"ssh", "-o", "BatchMode=yes"', body)
@@ -1328,7 +1328,7 @@ class BoxKey(unittest.TestCase):
         self.assertIn('open(reply, "w").close()', ar)
 
     def test_status_shows_odd_and_untagged_counts_and_the_odd_ids(self):
-        src = rd(os.path.join(LIB, "box"))
+        src = sbtestenv.box_source()
         body = src[src.index("def backup_status_text("):src.index("def cmd_reboot(")]
         ns = {"fmt_ts": lambda t: "then"}
         exec(body, ns)

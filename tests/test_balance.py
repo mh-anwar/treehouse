@@ -378,8 +378,7 @@ class HookInstall(unittest.TestCase):
         self.assertIn((b.HOOK_MATCHER, self.h.BALANCE_HOOK), got)
         self.assertIn(("Bash", self.h.GUARD_HOOK), got)
         self.assertTrue(self.h.BALANCE_HOOK.startswith("/"))
-        with open(os.path.join(root, "lib", "box")) as f:
-            src = f.read()
+        src = sbtestenv.box_source()
         self.assertIn("GUARD_HOOK = sbhooks.GUARD_HOOK", src)
         self.assertIn("BALANCE_HOOK = sbhooks.BALANCE_HOOK", src)
         with open(os.path.join(root, "uninstall.sh")) as f:

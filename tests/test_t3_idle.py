@@ -35,7 +35,7 @@ def load(name, path):
     return mod
 
 
-box = load("box_t3idle", os.path.join(LIB, "box"))
+box = sbtestenv.load_box()
 janitor = load("janitor_t3idle", os.path.join(LIB, "sharedbox-janitor"))
 sb = box.sb
 

@@ -37,7 +37,7 @@ def load(name, path):
     return mod
 
 
-box = load("box_actions", os.path.join(LIB, "box"))
+box = sbtestenv.load_box()
 web = load("sbweb_actions", os.path.join(LIB, "sharedbox-web"))
 admin = load("sbadmin_actions", os.path.join(LIB, "sharedbox-admin"))
 if _home is not None:

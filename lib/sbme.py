@@ -926,7 +926,7 @@ def import_lines(con, lines, skip_boxes=()):
 
 def pull(home, dests, ssh_opts=()):
     """Copy what each other machine indexed into this machine's agents.db. `dests` = {box: ssh destination} for this account
-    (lib/box projects_peers). Only sessions updated since the last pull travel."""
+    (lib/sbboxcore.py projects_peers). Only sessions updated since the last pull travel."""
     con = connect(db_path(home))
     out = {}
     for name, dest in sorted(dests.items()):
