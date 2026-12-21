@@ -511,7 +511,7 @@ elif [[ $APPLY == 1 ]]; then
 fi
 if [[ $(conf_get TUNE_CPU_MITIGATIONS) != off ]] && grep -qs '^Mitigation' /sys/devices/system/cpu/vulnerabilities/{meltdown,mds,mmio_stale_data,retbleed}; then
     say "speed option: this CPU pays ~5-15% on git, npm and test runs for its side-channel protections. On a machine"
-    say "  shared only with people you trust, set TUNE_CPU_MITIGATIONS=off in ${ETC}/sharedbox.conf and re-run (applies at the next restart)."
+    say "  shared only with people you trust, set services.treehouse.machine.cpuMitigations = false in /etc/nixos and switch (applies at the next restart)."
 fi
 if [[ $APPLY == 1 && ! -e $STATE/install-counted ]]; then
     count_install install && touch "$STATE/install-counted"
