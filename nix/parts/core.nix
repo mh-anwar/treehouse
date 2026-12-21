@@ -265,7 +265,8 @@ lib.mkIf cfg.enable (lib.mkMerge [ {
   '';
   systemd.user.settings.Manager = {
     DefaultLimitNOFILE = "65536:524288";
-    DefaultEnvironment = "PATH=/usr/local/bin:/run/wrappers/bin:/run/current-system/sw/bin:/usr/bin:/bin";
+    DefaultEnvironment = "PATH=/usr/local/bin:/run/wrappers/bin:/run/current-system/sw/bin:/usr/bin:/bin"
+      + lib.optionalString cfg.devbox.enable " LD_LIBRARY_PATH=/run/current-system/sw/share/nix-ld/lib";
   };
   environment.systemPackages = [ pkg ] ++ (with pkgs; [
     python3 git openssh getent shadow acl util-linux iproute2 procps psmisc lsof curl rsync jq

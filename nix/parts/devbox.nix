@@ -3,10 +3,33 @@
 let
   tcfg = config.services.treehouse;
   cfg = tcfg.devbox;
+  minimal = [
+    "git" "gh" "git-lfs" "tmux" "curl" "wget" "rsync" "tree" "file" "lsof" "strace" "gdb" "bc" "jq" "ripgrep" "fd"
+    "unzip" "zip" "_7zz" "p7zip" "xz" "zstd" "htop" "btop" "iotop" "sqlite" "shellcheck" "patchelf" "dnsutils" "netcat-openbsd" "acl"
+    "gcc" "gnumake" "pkg-config" "cmake" "ninja" "clang" "mold" "lld" "ccache" "protobuf"
+    "python3" "pipx" "uv" "nodejs_24" "pnpm" "bun" "go" "rustup" "passt" "which" "gnused" "gawk" "pciutils" "usbutils"
+    "nvme-cli" "efibootmgr" "dmidecode" "lm_sensors" "sysstat" "xvfb-run" "chromium"
+    "biome" "oxlint" "ruff" "ast-grep" "actionlint" "typos" "duckdb" "yq-go"
+  ];
+  full = [
+    "ffmpeg" "imagemagick" "poppler-utils" "ghostscript" "qpdf" "pandoc" "tesseract" "exiftool" "libreoffice"
+    "texliveMedium" "graphviz"
+    "postgresql" "redis" "mariadb-client" "sqlite-utils"
+    "jdk25" "maven" "ruby" "php" "dotnet-sdk_10" "elixir" "erlang" "lua5_4" "nasm"
+    "valgrind" "clang-tools" "gopls" "qemu"
+    "just" "hyperfine" "delta" "bat" "fzf" "dust" "sd" "xh" "shfmt" "sccache" "entr" "parallel" "pv" "socat"
+    "miller" "jc" "gitleaks" "mkcert" "age" "inotify-tools"
+  ];
 in
 {
-  options.services.treehouse.devbox.enable =
-    lib.mkEnableOption "the libraries prebuilt tools need (nix-ld), Docker and the usual toolchain" // { default = true; };
+  options.services.treehouse.devbox = {
+    enable = lib.mkEnableOption "the libraries prebuilt tools need (nix-ld), Docker and the usual toolchain" // { default = true; };
+    profile = lib.mkOption {
+      type = lib.types.enum [ "full" "minimal" ];
+      default = "full";
+      description = "The same choice as TOOLS_PROFILE on other distros: full (~3 GB more: documents, media, more languages) or minimal.";
+    };
+  };
 
   config = lib.mkIf (tcfg.enable && cfg.enable) {
     # Downloaded binaries (agents' native binaries, T3, node, uv's Pythons, rustup toolchains, Playwright's
@@ -24,14 +47,16 @@ in
       ];
     };
 
-    environment.systemPackages = with pkgs; [
-      git gh git-lfs tmux curl wget unzip zip p7zip rsync htop btop iotop lsof strace pciutils usbutils
-      nodejs_24 pnpm bun uv pipx go rustup jdk25 gcc gnumake cmake pkg-config clang
-      ripgrep fd jq yq-go sqlite duckdb tree bat file which gnused gawk
-      ffmpeg imagemagick xvfb-run chromium
-      biome oxlint ruff ast-grep actionlint typos
-      nvme-cli efibootmgr dmidecode lm_sensors sysstat
-    ];
+    # The same tools the full (or minimal) profile installs on Debian/Ubuntu (lib/sbdistro.py MINIMAL_PACKAGES and
+    # FULL_PACKAGES), by their nixpkgs names; a name this nixpkgs doesn't have is skipped. Header packages have
+    # no equivalent (nix-shell -p for compiling against system libraries).
+    environment.systemPackages = map (n: lib.getAttrFromPath (lib.splitString "." n) pkgs)
+      (lib.filter (n: lib.hasAttrByPath (lib.splitString "." n) pkgs) (minimal ++ lib.optionals (cfg.profile == "full") full));
+    fonts.packages = lib.optionals (cfg.profile == "full") (with pkgs; [ noto-fonts noto-fonts-color-emoji noto-fonts-cjk-sans dejavu_fonts liberation_ttf ]);
+    # Prebuilt Python wheels (numpy, torch), npm modules with native parts and the like look for libstdc++, zlib
+    # and friends where a normal Linux has them: every account's programs (shells, `box serve`, T3 and what it
+    # starts) get nix-ld's library folder. System services keep their own exact libraries.
+    environment.variables.LD_LIBRARY_PATH = "/run/current-system/sw/share/nix-ld/lib";
     environment.variables.EDITOR = lib.mkDefault "nano";
     programs.tmux.enable = true;
 

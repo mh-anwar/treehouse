@@ -42,6 +42,7 @@ def check_desc(desc):
         return "", f"the description can be at most {DESC_MAX} characters"
     return d, None
 EXEC_PATH = ("/usr/local/bin", "/usr/bin", "/bin")
+NIX_LD_LIB = "/run/current-system/sw/share/nix-ld/lib"
 MAX_ARGS, MAX_CMD_BYTES, MAX_LOG_LINES = 64, 4096, 500
 LOCK = os.path.join(sb.STATE_DIR, ".shared.lock")
 
@@ -182,6 +183,8 @@ def render_unit(cfg, name, argv, port):
         f"WorkingDirectory={esc(d)}",
         f"Environment=PORT={int(port)}", f'Environment="HOME={esc(d)}"',
         "Environment=PATH=/usr/local/bin:/usr/bin:/bin",
+        # NixOS: prebuilt wheels and native modules find libstdc++ and friends where nix-ld keeps them
+        *(["Environment=LD_LIBRARY_PATH=" + NIX_LD_LIB] if os.path.isdir(NIX_LD_LIB) else []),
         "ExecStart=" + " ".join(sd_quote(a) for a in argv),
         # group servers are never stopped automatically: back after any stop (an out-of-memory one included), and
         # systemd-oomd picks something else when memory runs out. Their slice's MemoryMax still caps them all.
