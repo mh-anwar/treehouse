@@ -324,7 +324,9 @@ must stay readable by the version before, as they already must for the update ro
 
 **Automatic updates** (`sharedbox-autoupdate.timer`, nightly, `AUTO_UPDATE`): `sharedbox-update --auto` on NixOS
 moves the `treehouse` input of `/etc/nixos/flake.lock` to the newest stable release of the NixOS line, tagged
-`nixos-vX.Y.Z` (`UPDATE_FOLLOW=nightly`: the newest `nixos-…-nightly` pre-release) and runs `treehouse-switch`. Only forward. nixpkgs follows the release's own lock (the
+`nixos-vX.Y.Z` (`UPDATE_FOLLOW=nightly`: the newest `nixos-…-nightly` pre-release) and runs `treehouse-switch`. Only forward. Linked machines take
+it one at a time, and one that had to switch back stops the rest (`sharedbox-recovery update-gate`); a machine under
+planned maintenance (`box maintenance on`) skips the night. nixpkgs follows the release's own lock (the
 update refuses a lock whose nixpkgs isn't NixOS's own repository), so NixOS security updates arrive with
 treehouse releases. An update that needs a reboot (kernel, systemd) gets it at the next `REBOOT_TIME` through the
 existing wait-for-agents path. The dashboard's "Update treehouse" button and `box friends update` run the same.

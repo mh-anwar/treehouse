@@ -335,6 +335,30 @@ def sync_rules(cfg):
                        timeout=120, check=False)
 
 
+def under_maintenance():
+    """`box maintenance on` for this machine: its automatic update waits, like its scheduled restart."""
+    try:
+        import sbrecovery
+        return sbrecovery.own_mark_active(sb.STATE_DIR)
+    except Exception:  # noqa: BLE001 - a broken mark file must not stop updates for good
+        return False
+
+
+def my_turn(target):
+    """Linked machines take a new version (target: its commit) one at a time; one that had to roll it back stops
+    the rest. Waits for this machine's turn; False: not tonight."""
+    gate = os.path.join(sb.LIB_DIR, "sharedbox-recovery")
+    if os.path.exists(gate):
+        try:
+            if subprocess.run([gate, "update-gate", "--target", target], timeout=4 * 3600).returncode == 75:
+                status(checked=int(time.time()))
+                print("not tonight: another machine hasn't finished this update, or had to undo it")
+                return False
+        except (OSError, subprocess.SubprocessError) as e:
+            print(f"update gate didn't answer ({e!r}); updating anyway", file=sys.stderr)
+    return True
+
+
 def installed_commit(src, st):
     """The full commit installed now, from update.json (older versions kept a short one), or ''."""
     c = str(st.get("commit_full") or st.get("commit") or "").strip()
@@ -346,6 +370,7 @@ def installed_commit(src, st):
 # ---------- NixOS: a new flake lock + treehouse-switch (docs/nixos.md section 6) ----------
 NIXOS_FLAKE = os.environ.get("TREEHOUSE_FLAKE", "/etc/nixos")
 UPSTREAM = "mh-anwar/treehouse"
+SWITCH_LAST = "/var/lib/treehouse/switch/last.json"   # treehouse-switch's own record of its last change
 
 
 def nixos():
@@ -393,6 +418,9 @@ def nixos_update(cfg, auto, by):
     if auto and cfg.get("HACKATHON") == "1":
         print("hackathon mode: no automatic update tonight")
         return
+    if auto and under_maintenance():
+        print("this machine is marked for planned maintenance (box maintenance): no automatic update tonight")
+        return
     flake = NIXOS_FLAKE
     lockfile = os.path.join(flake, "flake.lock")
     lock = nixos_lock(flake)
@@ -422,8 +450,14 @@ def nixos_update(cfg, auto, by):
         status(checked=int(time.time()))
         print(f"{tag} doesn't follow the installed {cur_tag}; not installing it")
         return
-    old = open(lockfile).read() if os.path.exists(lockfile) else None
-    status(state="running", started=int(time.time()), by=by, error="", target=tag)
+    if auto and not my_turn(target):
+        return
+    old = None
+    if os.path.exists(lockfile):
+        with open(lockfile) as f:
+            old = f.read()
+    began = int(time.time())
+    status(state="running", started=began, by=by, error="", target=target[:12])   # the commit: what update-gate asks
 
     def fail(why, state="failed"):
         if old is not None:   # the flake's pinned versions as they were (written atomically)
@@ -445,7 +479,12 @@ def nixos_update(cfg, auto, by):
             fail(f"the new version takes nixpkgs from {lk.get('owner')}/nixpkgs, not NixOS/nixpkgs: not installing it")
     r = subprocess.run(["treehouse-switch", "--flake", flake])
     if r.returncode != 0:
-        fail("the new version didn't come up healthy and was switched back (treehouse-switch status)", "rolled_back")
+        last = sb.read_json(SWITCH_LAST, {}) or {}
+        undone = last.get("state") == "rolled-back" and int(last.get("started") or 0) >= began
+        if undone or st.get("broke") == target[:12]:   # tonight, or before (treehouse-switch doesn't try it twice)
+            status(broke=target[:12])   # the machines after this one don't take it
+            fail("the new version didn't come up healthy and was switched back (treehouse-switch status)", "rolled_back")
+        fail("the new version couldn't be built or switched to; this machine is as it was")
     status(state="done", finished=int(time.time()), commit=target[:12], commit_full=target, version=tag,
            subject=f"treehouse {tag}")
     sb.log_event("treehouse_updated", by, commit=tag)
@@ -476,12 +515,7 @@ def main():
         if cfg.get("HACKATHON") == "1":
             print("hackathon mode: no automatic update tonight")
             return
-        try:
-            import sbrecovery
-            marked = sbrecovery.own_mark_active(sb.STATE_DIR)
-        except Exception:  # noqa: BLE001 - a broken mark file must not stop updates for good
-            marked = False
-        if marked:
+        if under_maintenance():
             print("this machine is marked for planned maintenance (box maintenance): no automatic update tonight")
             return
     if st.get("state") == "running" and time.time() - float(st.get("started") or 0) < 3600:
@@ -524,16 +558,8 @@ def main():
         sb.log_event("treehouse_update_failed", by, error=str(e)[:200])
         sys.exit(1)
 
-    if auto:  # linked machines take a new version one at a time; one that had to roll it back stops the rest
-        gate = os.path.join(sb.LIB_DIR, "sharedbox-recovery")
-        if os.path.exists(gate):
-            try:
-                if subprocess.run([gate, "update-gate", "--target", target], timeout=4 * 3600).returncode == 75:
-                    status(checked=int(time.time()))
-                    print("not tonight: another machine hasn't finished this update, or had to undo it")
-                    return
-            except (OSError, subprocess.SubprocessError) as e:
-                print(f"update gate didn't answer ({e!r}); updating anyway", file=sys.stderr)
+    if auto and not my_turn(target):
+        return
     subject = git(src, "log", "-1", "--format=%s", target, check=False)
     version = release_at(src, target)
     status(state="running", started=int(time.time()), by=by, error="", target=target[:12], warning=warning)
