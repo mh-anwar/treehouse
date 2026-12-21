@@ -135,5 +135,18 @@ class Fallback(unittest.TestCase):
             health.cmd_report(NO_MAIL, a)
 
 
+
+class AlertKeys(unittest.TestCase):
+    def test_alerts_whose_number_moves_are_remembered_by_what_they_are(self):
+        self.assertEqual(health.alert_key("disk almost full: 4% free"), health.alert_key("disk almost full: 3% free"))
+        self.assertEqual(health.alert_key("Cloudflare usage: 41 seats in use"),
+                         health.alert_key("Cloudflare usage: 42 seats in use"))
+        a, b = "the box restarted by itself at 03:10: x", "the box restarted by itself at 05:10: x"
+        self.assertNotEqual(health.alert_key(a), health.alert_key(b))   # two restarts are two alerts
+        with open(os.path.join(sbtestenv.LIB, "sharedbox-health")) as f:
+            src = f.read()
+        self.assertNotIn("sampling stopped {stale", src)                 # no moving number in that one
+        self.assertIn('d.get("disk")', src)                              # the janitor's key for disk use
+
 if __name__ == "__main__":
     unittest.main()

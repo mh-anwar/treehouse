@@ -158,6 +158,54 @@ class ProcReaders(unittest.TestCase):
         self.assertIsNone(q.read_argv(99, self.proc))
 
 
+
+class DaemonResume(unittest.TestCase):
+    def daemon(self):
+        import importlib.machinery
+        import importlib.util
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "lib", "sharedbox-checkq")
+        loader = importlib.machinery.SourceFileLoader("sbcheckqd_t", path)
+        d = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(d)
+        return d, d.Daemon.__new__(d.Daemon)
+
+    def test_a_slot_freed_by_a_vanished_process_continues_the_next_one(self):
+        """gone() admits waiters (still stopped): the daemon must continue them, or a check hangs for good."""
+        from unittest import mock
+        d, daemon = self.daemon()
+        daemon.queue = q.Queue(1)
+        daemon.queue.add(1, 1000, "vitest", 0)
+        daemon.queue.add(2, 1000, "tsc", 1)
+        daemon.queue.add(3, 2000, "pytest", 2)
+        sent = []
+
+        def kill(pid, sig):
+            if pid == 2:
+                raise ProcessLookupError   # gone between being admitted and continued
+            sent.append(pid)
+        with mock.patch.object(d.os, "kill", kill), mock.patch.object(d, "tell", lambda *a: None), \
+                mock.patch.object(d, "log", lambda *a: None):
+            daemon.resume(daemon.queue.gone(1, 10), 10)
+        self.assertEqual(sent, [3])
+        self.assertIn(3, daemon.queue.running)
+
+    def test_tick_continues_the_waiter_a_missed_exit_lets_in(self):
+        """Polling mode (or dropped exit events): tick() finds the dead check; the waiter it admits is continued."""
+        from unittest import mock
+        d, daemon = self.daemon()
+        daemon.queue = q.Queue(1)
+        daemon.queue.add(1, 1000, "vitest", 0)
+        daemon.queue.add(2, 2000, "pytest", 1)
+        daemon.wrote = 10
+        sent = []
+        with mock.patch.object(d.os, "kill", lambda pid, sig: sent.append((pid, sig))), \
+                mock.patch.object(d.os.path, "exists", lambda p: p != "/proc/1"), \
+                mock.patch.object(d.q, "read_status", lambda pid: None), \
+                mock.patch.object(d, "tell", lambda *a: None), mock.patch.object(d, "log", lambda *a: None):
+            daemon.tick(10)
+        self.assertEqual(sent, [(2, d.signal.SIGCONT)])
+        self.assertEqual(list(daemon.queue.running), [2])
+
 if __name__ == "__main__":
     unittest.main()
 

@@ -156,5 +156,48 @@ class BackedUp(unittest.TestCase):
             self.assertEqual(f.read(), "only copy\n")
         self.assertFalse(any(d["path"].startswith(wip) for d in res["deleted"]), res["deleted"])
 
+    def test_unpushed_submodule_commit(self):
+        lib = os.path.join(self.tmp, "lib.git")
+        git(self.tmp, "clone", "-q", "--bare", self.remote, lib)
+        git(self.repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", lib, "lib")
+        sub = os.path.join(self.repo, "lib")
+        with open(os.path.join(sub, "x.txt"), "w") as f:
+            f.write("x\n")
+        git(sub, "add", "x.txt")
+        git(sub, "commit", "-q", "-m", "x")
+        git(self.repo, "add", "lib")
+        git(self.repo, "commit", "-q", "-m", "lib")
+        git(self.repo, "push", "-q", "origin", "main")
+        self.assertFalse(sbclean.backed_up(self.repo))   # the submodule's commit was never pushed
+        git(sub, "push", "-q", "origin", "HEAD:main")
+        git(sub, "fetch", "-q", "origin")
+        self.assertTrue(sbclean.backed_up(self.repo))
+
+    def test_over_budget_keeps_what_this_pass_archived(self):
+        """Archives live in the same home, so archiving frees nothing; over the budget, older archives go, but one
+        made in this very pass stays so its owner still has time to restore it."""
+        home = os.path.join(self.tmp, "home")
+        old = time.time() - 60 * 86400
+        for d, dirs, files in os.walk(self.repo):
+            for n in dirs + files:
+                os.utime(os.path.join(d, n), (old, old), follow_symlinks=False)
+        os.utime(self.repo, (old, old))
+        prev = os.path.join(sbclean.archive_root(home), "prev-2026-01-01")
+        os.makedirs(os.path.join(prev, "prev"))
+        with open(os.path.join(prev, sbclean.ARCHIVE_META), "w") as f:
+            f.write('{"name": "prev", "archived_at": %d}' % (time.time() - 2 * 86400))
+        plan = {"project_ttl_days": 20, "warn_days": 3, "cache_ttl_days": 30, "tmp_ttl_days": 3, "tmp_dirs": [],
+                "archive_days": 14, "usage": 10**12, "budget": 1, "over_budget_delete": True}
+        saved = os.environ.get("HOME")
+        os.environ["HOME"] = home
+        try:
+            res = sbclean.run_pass(plan)
+        finally:
+            os.environ["HOME"] = saved
+        self.assertEqual([a["name"] for a in res["archived"]], ["app"])
+        self.assertTrue(os.path.isdir(os.path.join(res["archived"][0]["path"], "app", ".git")))
+        self.assertFalse(os.path.exists(prev))
+        self.assertEqual([a["name"] for a in res["archives"]], ["app"])
+
 if __name__ == "__main__":
     unittest.main()

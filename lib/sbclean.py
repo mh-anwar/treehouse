@@ -26,6 +26,7 @@ DAY = 86400
 ARCHIVE_REL = os.path.join(".sharedbox", "archive")
 ARCHIVE_META = "archived.json"
 ARCHIVE_NOTE = "ARCHIVED.txt"
+ARCHIVE_MIN_KEEP_S = DAY   # an archive is kept at least this long, even over the disk budget
 
 CACHE_DIRS = [
     ".cache", ".npm/_cacache", ".npm/_npx", ".gradle/caches", ".gradle/wrapper/dists",
@@ -302,7 +303,8 @@ def _regenerable(rel):
 
 def backed_up(path):
     """True only if everything in the repo is on a git remote: at least one remote, a clean work tree (untracked
-    files count as not backed up), no local branch commits missing from the remotes, no stash. Any doubt -> False."""
+    files count as not backed up), no local branch commits missing from the remotes, no stash, the same for every
+    submodule. Any doubt -> False."""
     if not is_git_repo(path):
         return False
     try:
@@ -317,6 +319,10 @@ def backed_up(path):
         if _git(path, "rev-list", "HEAD", "--branches", "--not", "--remotes").strip():  # HEAD: detached commits
             return False
         if _git(path, "stash", "list").strip():
+            return False
+        # a submodule's own commits and stashes live only in this repo's .git/modules until pushed to its remote
+        if _git(path, "submodule", "--quiet", "foreach", "--recursive",
+                "git rev-list HEAD --branches --not --remotes; git stash list").strip():
             return False
     except (OSError, subprocess.SubprocessError, RuntimeError):
         return False
@@ -867,8 +873,8 @@ def run_pass(plan):
         size, newest, arts = scan_project(path)
         idle = now - newest
         active = _inside(path, cwds) or _inside(path, pinned)
-        p = {"name": name, "path": path, "size": size, "idle_days": round(idle / DAY, 1), "active": active,
-             "artifacts": arts, "newest": newest, "backed_up": False}
+        p = {"name": name, "path": path, "size": size, "idle_days": round(idle / DAY, 1), "idle_s": idle,
+             "active": active, "artifacts": arts, "newest": newest, "backed_up": False}
         if not active and idle > ttl - plan["warn_days"] * DAY:  # git is only asked about projects near the TTL
             p["backed_up"] = backed_up(path)
         projects.append(p)
@@ -886,7 +892,7 @@ def run_pass(plan):
     for p in projects:
         if p["active"]:
             continue
-        if p["idle_days"] * DAY > ttl and p["backed_up"]:
+        if p["idle_s"] > ttl and p["backed_up"]:   # unrounded: rounding to 0.1 day put some exactly on the TTL
             # moved, not deleted: `box restore NAME` for ARCHIVE_DAYS. Build outputs go now (regenerable).
             for apath, _ in p["artifacts"]:
                 freed += rm(apath, "build artifacts of archived project")
@@ -904,22 +910,18 @@ def run_pass(plan):
             for apath, _ in p["artifacts"]:
                 freed += rm(apath, "build artifacts (over disk budget)")
 
-    # 4. still over budget after the grace period: archives go first (oldest first), then the oldest idle projects
+    # 4. still over budget after the grace period: archives go (oldest first). Projects themselves never: every
+    # one that qualifies was archived in step 3, and one whose archive failed stays where it is (deleting it would
+    # skip the box restore window, and its ignored local files are gone for good). Archives younger than
+    # ARCHIVE_MIN_KEEP_S stay too: they sit in the same home, so archiving frees nothing, and deleting what this
+    # pass just archived would leave no time at all for `box restore`.
     if over and plan.get("over_budget_delete"):
         est = usage - freed
         for a in sorted(archives, key=lambda a: a["archived_at"]):
-            if est <= budget:
+            if est <= budget or now - a["archived_at"] < ARCHIVE_MIN_KEEP_S:
                 break
             est -= rm(a["dir"], f"over disk budget, archived project {a['name']}")
             archives.remove(a)
-        for p in sorted(projects, key=lambda p: -p["idle_days"]):
-            if est <= budget:
-                break
-            # only projects past the TTL and fully pushed (they'd be archived anyway): never recent or unpushed work
-            if p.get("deleted") or p["active"] or p["idle_days"] * DAY < ttl or not p["backed_up"]:
-                continue
-            p["deleted"] = True
-            est -= rm(p["path"], "over disk budget, oldest idle project")
 
     report_projects = []
     for p in projects:

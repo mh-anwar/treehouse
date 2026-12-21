@@ -359,7 +359,8 @@ def gather(cfg, since):
                 d["mem_peak"] = max(d.get("mem_peak", 0), mem)
     g["usage"] = usage
     disk = (sb.read_json(sb.USAGE, {}) or {}).get("users", {})
-    g["disk_users"] = {u: d.get("usage") or d.get("used") for u, d in disk.items() if isinstance(d, dict)}
+    # the janitor writes {"disk": bytes used, "budget": ...} per account (sharedbox-web reads the same key)
+    g["disk_users"] = {u: d.get("disk") for u, d in disk.items() if isinstance(d, dict)}
 
     # boots / uptime
     up = float(open("/proc/uptime").read().split()[0])
@@ -764,6 +765,15 @@ def cloudflare_usage(cfg):
     return out
 
 
+VOLATILE_ALERTS = ("disk almost full", "at this week's rate the disk fills", "Cloudflare usage")
+
+
+def alert_key(m):
+    """What an alert is remembered by: its text, except for the ones whose number moves every hour (then each
+    hourly check would send it again as a new alert)."""
+    return next((k for k in VOLATILE_ALERTS if m.startswith(k)), m)
+
+
 def cmd_check(cfg, a):
     """Hourly: email only about urgent things that weren't already reported."""
     since = time.time() - 2 * 3600
@@ -773,15 +783,16 @@ def cmd_check(cfg, a):
     urgent = [(l, m) for l, m in problems(cfg, g, findings) if l == "red"]
     stale = (time.time() - os.path.getmtime(METRICS)) / 60 if os.path.exists(METRICS) else None
     if stale and stale > 30:
-        urgent.append(("red", f"metrics sampling stopped {stale:.0f} min ago"))
+        urgent.append(("red", "metrics sampling has stopped (no new sample for over 30 minutes)"))
     urgent += cloudflare_usage(cfg)
     state = sb.read_json(ALERT_STATE, {}) or {}
     now = time.time()
     # same alert at most daily; ones that stay true for days (a stopped service, a past restart) weekly
     fresh = [m for _, m in urgent
-             if now - state.get(m, 0) > (7 * 86400 - 3600 if any(k in m for k in REMIND_WEEKLY) else 24 * 3600)]
+             if now - state.get(alert_key(m), 0) > (7 * 86400 - 3600 if any(k in m for k in REMIND_WEEKLY)
+                                                    else 24 * 3600)]
     for m in fresh:
-        state[m] = now
+        state[alert_key(m)] = now
     state = {k: v for k, v in state.items() if now - v < 8 * 86400}
     if not fresh:
         if not a.send:

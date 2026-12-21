@@ -181,7 +181,8 @@ class Daemon:
             try:
                 os.kill(pid, signal.SIGSTOP)
             except ProcessLookupError:
-                self.queue.gone(pid, now)
+                self.resume(self.queue.gone(pid, now), now)   # gone() may admit waiters: they must be continued
+                self.write_state(now)
                 return
             n = len(self.queue.counted(now))
             tell(pid, f"{n} checks already run on {HOST}; this {what} waits its turn (#{self.queue.position(pid)} in "
@@ -193,12 +194,14 @@ class Daemon:
         self.write_state(now)
 
     def resume(self, pids, now):
-        for pid in pids:
+        todo = list(pids)
+        while todo:
+            pid = todo.pop(0)
             rec = self.queue.running.get(pid) or {}
             try:
                 os.kill(pid, signal.SIGCONT)
             except ProcessLookupError:
-                self.queue.gone(pid, now)
+                todo += self.queue.gone(pid, now)   # the slot it held goes to the next one, which must be continued
                 continue
             tell(pid, f"starting {rec.get('what', 'the check')} now (waited {int(rec.get('waited', 0))} s)")
             log(f"resumed {pid} after {int(rec.get('waited', 0))} s")
@@ -213,7 +216,7 @@ class Daemon:
         (a check that outlived CHECK_HOLD_MAX_MIN stops holding one)."""
         for pid in list(self.queue.running) + list(self.queue.waiting):
             if not os.path.exists(f"/proc/{pid}"):
-                self.queue.gone(pid, now)
+                self.resume(self.queue.gone(pid, now), now)   # the waiters gone() admits are still stopped
         for pid in list(self.queue.waiting):
             st = q.read_status(pid)
             if st and q.wants_to_die(st["pending"]):
