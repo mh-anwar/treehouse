@@ -4,6 +4,9 @@ Stdlib only; a throwaway git repo stands in for UPDATE_SOURCE. No root, no netwo
 import importlib.machinery
 import importlib.util
 import os
+from unittest import mock
+import contextlib
+import io
 import shutil
 import subprocess
 import sys
@@ -19,6 +22,10 @@ _loader = importlib.machinery.SourceFileLoader("sbupdate_t", os.path.join(LIB, "
 upd = importlib.util.module_from_spec(importlib.util.spec_from_loader("sbupdate_t", _loader))
 _loader.exec_module(upd)
 sb = upd.sb
+# these tests are the Debian/Ubuntu updater (the 2.4 line's logic, still in this code); main itself is the NixOS
+# line, whose updater on any other distro only says so (LineTests below)
+LINE = upd.release_line()
+upd.release_line = lambda: ""
 
 
 def git(repo, *args):
@@ -373,6 +380,25 @@ class Preflight(unittest.TestCase):
         with self.assertRaises(upd.NothingChanged):
             upd.preflight(self.root)
 
+
+
+class LineTests(unittest.TestCase):
+    def test_main_is_the_nixos_line(self):
+        self.assertEqual(LINE, "nixos")
+
+    def test_other_distros_stay_on_their_line(self):
+        out = io.StringIO()
+        saved = upd.release_line, upd.status
+        upd.release_line, upd.status = (lambda: "nixos"), (lambda **kw: None)
+        try:
+            with mock.patch.object(sys, "argv", ["sharedbox-update", "--auto"]), \
+                    mock.patch.object(upd.os.path, "exists", lambda p: False if p == "/etc/NIXOS" else os.path.exists(p)), \
+                    contextlib.redirect_stdout(out):
+                upd.main()
+        finally:
+            upd.release_line, upd.status = saved
+        self.assertIn("NixOS only", out.getvalue())
+        self.assertEqual(len(out.getvalue().strip().splitlines()), 1)
 
 if __name__ == "__main__":
     unittest.main()

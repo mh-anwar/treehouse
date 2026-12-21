@@ -152,6 +152,11 @@ python3 -c 'import sys; sys.exit(sys.version_info < (3, 12))' \
 DISTRO_FAMILY=unknown
 eval "$(python3 -I "$SRC/lib/sbdistro.py" shell)"
 python3 -I "$SRC/lib/sbdistro.py" preflight
+# The NixOS line (RELEASE_LINE): Debian/Ubuntu and Arch machines stay on the 2.4 line. Nothing has changed yet.
+if [[ $(cat "$SRC/RELEASE_LINE" 2>/dev/null) == nixos && $DISTRO_FAMILY != nixos ]]; then
+    echo "treehouse 3 and later run on NixOS only; this machine stays on the 2.4 line (docs/nixos.md, section 7, moves it)" >&2
+    exit 3
+fi
 if [[ $DISTRO_FAMILY == nixos && $STATE_ONLY == 0 ]]; then
     echo "On NixOS treehouse is a NixOS module, not installed with this script: see docs/nixos.md" >&2
     echo "(sudo nix run github:mh-anwar/treehouse#setup)" >&2
