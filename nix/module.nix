@@ -16,6 +16,7 @@ in
     ./parts/network.nix
     ./parts/memory.nix
     ./parts/devbox.nix
+    ./parts/builders.nix
     ./parts/converted.nix
     ./parts/efi-fallback.nix
   ];

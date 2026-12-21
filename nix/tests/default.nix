@@ -82,4 +82,5 @@ in
   eval-converted-bios = convertedBios.config.system.build.toplevel;
   eval-converted-uefi = assert convertedUefi.config.systemd.services ? treehouse-efi-fallback;
     convertedUefi.config.system.build.toplevel;
+  vm-builders = import ./builders.nix { inherit self pkgs lib; };
 } // vm

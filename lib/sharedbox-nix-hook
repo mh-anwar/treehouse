@@ -1,0 +1,200 @@
+#!/usr/bin/python3 -I
+"""sharedbox-nix-hook: Nix's build hook on a treehouse machine (`build-hook` in nix.conf; run by the Nix daemon as
+root, never by hand). For each derivation it decides which machine builds it and hands the build to Nix's own remote
+builder. Design and rules: lib/sbnixremote.py.
+
+  sharedbox-nix-hook NIX __build-remote VERBOSITY
+
+It only ever answers "build it here" when anything is off (no other machine, no answer, a strange message), so a
+problem with another machine costs at most the time of asking. A machine that vanishes during a build: the build
+starts again on the next machine with room; with none left, the build fails and says so, and that machine isn't asked
+for 10 minutes, so running the command again builds here."""
+
+import contextlib
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+
+sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", "/usr/lib/sharedbox"))
+import sbnixremote as nr  # noqa: E402
+
+KEEP_S = 5      # ask the others' load again after this long (one hook answers for many derivations)
+ASK_S = 1.5     # a machine that doesn't answer its load question in this time gets no build
+
+
+def say(line):
+    os.write(2, (line + "\n").encode())
+
+
+def note(text):
+    """A line for the person who asked, in Nix's log format (the daemon drops anything else during a build)."""
+    say("@nix " + json.dumps({"action": "msg", "level": 0, "msg": f"[treehouse] {text}"}))
+
+
+class Rooms:
+    """Free cores per machine: this one's numbers now, the others' asked all at once and kept for a few seconds."""
+
+    def __init__(self, me, peers):
+        import sbcommon as sb
+        import sbmulti
+        self.sb, self.multi, self.me, self.peers = sb, sbmulti, me, peers
+        cfg = sb.load_config()
+        self.speeds, self.port = sbmulti.speeds(cfg), cfg.get("WEB_PORT", "8090")
+        self.asked, self.others = 0.0, {}
+
+    def here(self):
+        return self.multi.score(self.multi.local_summary(self.sb, self.me), self.speeds.get(self.me, 1.0))
+
+    def all(self):
+        if time.time() - self.asked > KEEP_S:
+            got = {}
+
+            def ask(name, ip):
+                got[name] = self.multi.fetch_box(ip, self.port, timeout=ASK_S)[0]
+            ts = [threading.Thread(target=ask, args=(n, p["ip"]), daemon=True) for n, p in self.peers.items()]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join(ASK_S + 0.5)
+            self.others = {n: self.multi.score(d, self.speeds.get(n, 1.0)) for n, d in dict(got).items() if d}
+            self.asked = time.time()
+        return dict(self.others, **{self.me: self.here()})
+
+
+def start(argv, settings, peer, asked):
+    """Nix's own hook with one machine to choose from: the process once that machine took the build, else None."""
+    env = dict(os.environ, NIX_SSHOPTS="-o ConnectTimeout=5 -o ServerAliveInterval=10 -o ServerAliveCountMax=3")
+    p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                         pass_fds=(4, 5), env=env)
+    line = nr.builder_line(peer)
+    # the daemon's settings end with a 0: ours goes in just before it, and the last value of a setting wins
+    p.stdin.write(settings[:-8] + nr.num(1) + nr.string("builders") + nr.string(line) + nr.num(0) + asked)
+    p.stdin.flush()
+    for raw in p.stdout:
+        if raw.startswith(b"# "):
+            if raw[2:].strip() == b"accept":
+                return p
+            break
+        os.write(2, raw)
+    p.kill()
+    p.wait()
+    return None
+
+
+def forward(p):
+    """Pass the build's messages on until it ends: (exit code, whether the build itself failed there)."""
+    failed = False
+    for raw in p.stdout:
+        os.write(2, raw)
+        failed = failed or bool(nr.BUILD_FAILED.search(raw))
+    return p.wait(), failed
+
+
+def pump(fd, data):
+    while data:
+        os.write(fd, data)
+        data = os.read(0, 65536)
+    os.close(fd)
+
+
+def main():
+    argv = sys.argv[1:]
+    wire = nr.Wire(lambda n: os.read(0, n))
+    conf = {}
+    while wire.num():
+        k = wire.string()
+        conf[k] = wire.string()
+    settings = wire.take()
+    known = nr.read_json(os.path.join(nr.DIR, "peers.json"), {}) or {}
+    me, peers, builders = known.get("me") or "here", known.get("peers") or {}, conf.get("builders", "").strip()
+    if builders not in ("", nr.BUILDERS):      # someone's own builders: Nix's hook, untouched
+        r, w = os.pipe()
+        p = subprocess.Popen(argv, stdin=r, pass_fds=(4, 5))
+        os.close(r)
+        pump(w, settings)
+        return p.wait()
+    if not builders or not peers:              # `--builders ''`, or no other machine
+        say("# decline-permanently")
+        return 0
+    jobs, rooms = nr.Jobs(), None
+    while True:
+        try:
+            if wire.string() != "try":
+                return 0
+            wire.num()                         # whether a build could start here now
+            system, drv, features = wire.string(), wire.string(), wire.strings()
+        except EOFError:
+            return 0
+        asked = wire.take()
+        name = proc = None
+        try:
+            with open(drv, encoding="utf-8", errors="surrogateescape") as f:
+                job = nr.drv_job(f.read(), features)
+            if job:
+                rooms = rooms or Rooms(me, peers)
+                if not (job["small"] and rooms.here() >= nr.SMALL_ROOM):
+                    free = rooms.all()
+
+                    def hand_out(st, free=free):
+                        now = time.time()
+                        m = nr.choose(job, me, free, peers, st["jobs"], now, system, features, st["lost"])
+                        st["jobs"].append({"m": m or me, "cores": job["cores"], "t": now, "pid": os.getpid() if m else 0})
+                        return m
+                    name, proc = place(jobs, hand_out, argv, settings, peers, asked)
+        except Exception as e:  # noqa: BLE001 - never fail a build over the question where to run it
+            note(f"building here ({e!r})")
+            proc = None
+        if proc is None:
+            say("# decline")
+            continue
+        say("# accept")
+        os.write(2, proc.stdout.readline())    # the machine's address; then the daemon sends the rest
+        wire.strings(), wire.strings()         # the inputs and the wanted outputs: kept, to start again elsewhere
+        order = wire.take()
+        while True:
+            try:
+                proc.stdin.write(order)
+                proc.stdin.flush()
+            except OSError:
+                pass
+            rc, failed = forward(proc)
+            with contextlib.suppress(Exception):    # bookkeeping: never worth a finished build
+                jobs.update(lambda st: st.__setitem__("jobs", [j for j in st["jobs"] if j.get("pid") != os.getpid()]))
+            if rc == 0 or failed:
+                return rc
+            note(f"lost {name} during this build")
+            gone, proc = name, None
+
+            def anywhere(st):
+                free, now = dict(rooms.all(), **{me: 0.0}), time.time()
+                m = nr.choose(dict(job, small=False), me, free, peers, st["jobs"], now, system, features, st["lost"])
+                if m:
+                    st["jobs"].append({"m": m, "cores": job["cores"], "t": now, "pid": os.getpid()})
+                return m
+            with contextlib.suppress(Exception):
+                jobs.update(lambda st: st["lost"].__setitem__(gone, time.time()))
+                name, proc = place(jobs, anywhere, argv, settings, peers, asked)
+            if proc is None:
+                note("no other machine has room; run the command again and it builds here")
+                return 1
+            note(f"building it again on {name}")
+            proc.stdout.readline()             # its address: the daemon has one already
+
+
+def place(jobs, pick, argv, settings, peers, asked):
+    """(machine, process) for the first machine `pick` names that takes the build, or (None, None)."""
+    while True:
+        name = jobs.update(pick)
+        if not name:
+            return None, None
+        proc = start(argv, settings, peers[name], asked)
+        if proc:
+            return name, proc
+        jobs.update(lambda st, gone=name: st["lost"].__setitem__(gone, time.time()))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

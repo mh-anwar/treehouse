@@ -40,10 +40,13 @@ if LIB not in sys.path:
     sys.path.insert(0, LIB)
 
 import sbdistro  # noqa: E402  (after LIB is on the path)
+import sbnixremote  # noqa: E402
 import sbunits  # noqa: E402
 
 REAL_UNIT_DIRS = (sbunits.ETC, sbunits.ATTACHED)
 sbdistro._FAMILY = "debian"
+# where a real treehouse machine says it takes part in Nix builds across machines: fed-sync would write its real keys
+sbnixremote.MARKER = os.path.join(TMP, "nix-remote.json")
 sbunits.ETC, sbunits.ATTACHED = (os.path.join(TMP, "systemd", d) for d in ("system", "system.attached"))
 
 

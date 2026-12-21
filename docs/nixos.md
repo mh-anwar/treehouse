@@ -46,6 +46,7 @@ The module is split into parts that can each be turned off:
 | `network` | off; setup turns it on for wired machines | DHCP on every wired port, fixed link-local addresses (3.4). Tailscale is on either way. |
 | `memory` | on | earlyoom, systemd-oomd, zswap and a swap file, the memory sysctls (3.5). |
 | `devbox` | on | Prebuilt binaries run (nix-ld), `#!/bin/bash`-style scripts run (envfs), the usual toolchain, Docker (3.6). |
+| `nixBuilders` | on | Nix builds run on the owner's other machine with the most room, by themselves (3.8). Nothing without other machines in `BOXES`. |
 | `machine` | on | SSH keys-only, time sync, SMART, firmware updates, a bounded journal, store cleanup that always keeps the last versions, data disks (3.7). |
 | `converted` | off | The layout of a machine moved in place from another Linux (section 7). |
 
@@ -208,6 +209,30 @@ sshd keys-only with treehouse's session limits, chrony, smartd, fwupd, a 2 GB jo
 side-channel protections on unless `machine.cpuMitigations = false` (the same trade as
 `TUNE_CPU_MITIGATIONS=off`), data disks, and store cleanup that keeps the last N system versions by count
 (never by age: an age rule deletes the only good fallback of a machine nobody changed for a while).
+
+### 3.8 Nix builds on the other machines (`nixBuilders`)
+
+`nix build`, `nix flake check` and NixOS VM tests run on whichever of the owner's machines has room; the result ends
+up in the store of the machine that asked, with the same output and exit code. Nobody types anything different.
+
+- **Who decides.** Nix's daemon asks a *build hook* once per derivation. treehouse's
+  (`lib/sharedbox-nix-hook`, logic in `lib/sbnixremote.py`) asks every machine for its load at that moment, picks with
+  the same score as `box boxes` minus the builds it just handed out, and passes the build to Nix's own remote
+  builder. Nothing runs in the background and there is no list of builders to keep.
+- **What moves.** A build goes only where there is clearly more room (1.5 times this machine's and a core more), so the
+  biggest idle machine keeps its own builds. Glue (config files, wrappers) stays while this machine has 2 free cores.
+  Builds with network access (fixed-output fetches) never move: they would have the other machine's network.
+- **Trust.** Each machine has a root-only SSH key (`/etc/sharedbox/fed/nix_ed25519`); its public half travels in the
+  signed roster, and `fed-sync` writes the others' into `/var/lib/treehouse/nix/authorized_keys`, each valid only from
+  its machine's Tailscale address. It opens one account, `treehouse-nix`, whose only command is `nix-daemon --stdio`.
+  No new port: this is the machine's sshd. Friends can't read the key, aren't trusted Nix users, and can't point the
+  daemon at a builder; their sandboxed builds may run on another machine, they can't. Root on one machine can put
+  paths into the others' stores (true of every Nix setup with remote builders): turn it off with
+  `services.treehouse.nixBuilders.enable = false` where the machines have different administrators.
+- **Failures.** A machine that doesn't answer in 1.5 s gets nothing. One that vanishes during a build is replaced by
+  the next with room; when none is left the build stops and says so, and it isn't asked again for 10 minutes, so the
+  same command builds here.
+- `--builders ""` (or `--option builders ""`) builds here; builders you set yourself are used as they are.
 
 ## 4. treehouse itself on NixOS
 
@@ -425,6 +450,7 @@ such a machine over.
 | `switch-rollback` | `treehouse-switch` to a version that cuts SSH: switched back by itself |
 | `moved-drive` | A promoted machine whose removable path holds a shim + fbx64 stand-in for the old system: with empty NVRAM it lands on the old system (the bug); after a switch, empty NVRAM boots NixOS and the firmware entry is re-created; fbx64's entry ahead of it is moved back; the old system boots from the menu; a full EFI partition leaves the old loader intact |
 | `unit-suite` | The unit suite and the gate test pass when the owner runs them on a treehouse machine, and change none of its units |
+| `vm-builders` | Two machines, real `fed-sync`: an ordinary account's build runs on the bigger one and its result comes back, a failing build fails once, fetches stay, that account can't use the key or name a builder, a machine that dies during a build |
 | `convert` | An Ubuntu-like VM with treehouse data: harden, prepare (boot order and old EFI files unchanged), one-time boots return to the old system, the trial NixOS sees the same homes, host keys and accounts, promote |
 
 ## 10. Known limits

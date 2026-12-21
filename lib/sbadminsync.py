@@ -8,9 +8,10 @@ import time
 
 import sbcommon as sb
 import sbfed
+import sbnixremote
 import sbpower
 import sbrecord
-from sbadmincore import FED_KEY, FED_SIGNERS, FED_STATE, fed_me, fed_state, handover_state
+from sbadmincore import FED_KEY, FED_SIGNERS, FED_STATE, fed_me, fed_state, handover_state, run
 from sbadminpublic import public_tunnel
 from sbadminaccounts import FriendError, friend_record
 from sbadminpower import POWER_FILE, power_lock
@@ -60,6 +61,8 @@ def fed_sync(cfg, a=None):
         # one machine, or federation not set up (fed-init): only this machine's own record
         me = fed_me(cfg)
         records_publish(cfg, me, record_self(cfg, me, sbfed.role(cfg)), {})
+        if os.path.exists(sbnixremote.MARKER):
+            sbnixremote.apply_peers(me, {})   # a machine that left BOXES builds nothing here any more
         return
     if handover_recover(cfg):  # a hand-over a crash or reboot left half done: finished or undone first
         cfg = sb.load_config()
@@ -119,7 +122,8 @@ def fed_sync(cfg, a=None):
                              recovery=sb.read_json(os.path.join(sb.STATE_DIR, "recovery", "info.json"), None),
                              maintenance=sb.read_json(os.path.join(sb.STATE_DIR, "recovery", "maintenance.json"), None),
                              maintenance_for=sb.read_json(os.path.join(sb.STATE_DIR, "recovery",
-                                                                       "maintenance-others.json"), None))
+                                                                       "maintenance-others.json"), None),
+                             nix=nix_offer())
     why = "this machine's record is too big for its roster: the others get only its full record" \
         if my_record and "record" not in doc else ""
     if st["applied"].get("record_too_big", "") != why:
@@ -198,6 +202,21 @@ def fed_sync(cfg, a=None):
             if r.get("notes"):
                 fed_log(st, f"{name}: " + "; ".join(r["notes"])[:300])
     sb.write_json(FED_STATE, st, mode=0o600)
+    # 5. which machines may build Nix derivations for each other (lib/sbnixremote.py)
+    if os.path.exists(sbnixremote.MARKER):
+        builders = sbnixremote.peers_from(boxes, me, docs, now)
+        if sbnixremote.apply_peers(me, builders):
+            fed_log(st, "Nix builds: " + (", ".join(sorted(builders)) or "this machine only"))
+            sb.write_json(FED_STATE, st, mode=0o600)
+
+
+def nix_offer():
+    """This machine's roster field for Nix builds across machines; makes its root-only key on first use."""
+    if not os.path.exists(sbnixremote.MARKER):
+        return None
+    if not os.path.exists(sbnixremote.KEY):
+        run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "treehouse-nix", "-f", sbnixremote.KEY])
+    return sbnixremote.offer()
 
 
 def fed_follow(cfg, st, my_role, peers, now):
