@@ -81,11 +81,11 @@ Run only what the change needs:
 Every treehouse box should feel fast even when everyone is busy, and what one box learns, every box gets:
 - Measure first and after (numbers in the commit message): `box tune`, `/proc/pressure/*`, the e2e benches.
 - A setting that helps every box ships in the repo, never only on one machine: kernel settings in
-  `etc/sysctl-*.conf` (one comment per setting saying why; install.sh installs every file there), runtime steps
+  `etc/sysctl-*.conf` (one comment per setting saying why; nix/parts/core.nix reads every file there), runtime steps
   in `sharedbox-tune apply` (runs at install and every boot), and a matching check in `sharedbox-tune` CHECKS so
   `box tune` reports it. Must be safe live: no network restart, no reboot, nothing that drops security. One deliberate opt-in:
-  `TUNE_CPU_MITIGATIONS=off` trades CPU side-channel protection between accounts for ~5-15% on older Intel CPUs.
-  Default is on (protections kept); install.sh and `box tune` offer the option, and it applies at the next restart.
+  `services.treehouse.machine.cpuMitigations = false` trades CPU side-channel protection between accounts for ~5-15% on older Intel CPUs.
+  Default is on (protections kept); `box tune` offers the option, and it applies at the next restart.
 - Machine-specific findings (desktop services, swap size, CPU power mode) are "owner" checks: suggestions only.
 - Nothing turns off things people may use to save resources. The two idle timers are T3's sleep and the
   database idle stop above: neither fires while anything uses it, and both keep everything needed to come back.
@@ -119,12 +119,11 @@ Every treehouse box should feel fast even when everyone is busy, and what one bo
   was removed, how it was tested, known limits. State each decision with its technical or product reason. Never
   attribute it to a person ("the owner wanted", "owner's choice", "as requested", "per the owner") in PRs,
   commits or code comments, and never quote anyone's prompts.
-- The agent account has no sudo; never ask for root. To deploy: push to main, `git pull` the checkout in
-  `UPDATE_SOURCE` (see /etc/sharedbox/sharedbox.conf), then `box friends update` (or the owner's "Update
-  treehouse" button). It installs that checkout's committed main; check `/var/lib/sharedbox/update.json`.
-  Every machine also installs the newest stable GitHub release by itself each night (~02:30, `sharedbox-update
-  --auto`, AUTO_UPDATE): only forward, unit tests must pass first (as nobody), and if the install or the
-  after-check fails, the version before is put back. So a stable release ships to every machine the next night;
-  main alone ships nowhere. Nightly pre-releases of main are made automatically and reach only machines with
-  UPDATE_FOLLOW=nightly; stable releases are made by a person. Releases: CONTRIBUTING.md.
+- The agent account has no sudo; never ask for root. To deploy: a release tagged `nixos-vX.Y.Z` (made by a person,
+  CONTRIBUTING.md), then `box friends update` (or the owner's "Update treehouse" button). It moves the `treehouse`
+  input of `/etc/nixos` to that release and runs `treehouse-switch`; check `/var/lib/sharedbox/update.json`.
+  Every machine also does this by itself each night (~02:30, `sharedbox-update --auto`, AUTO_UPDATE): only forward,
+  and a version that doesn't come up healthy is switched back. So a stable release ships to every machine the next
+  night; main alone ships nowhere. Nightly pre-releases of main are made automatically and reach only machines with
+  UPDATE_FOLLOW=nightly.
   Changes to the installer itself that need root beyond that still go through the owner.
