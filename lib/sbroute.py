@@ -62,7 +62,7 @@ FAILS_AGREE = 2        # failing runs that matched before a failure there is bel
 COPY_MAX = 6 << 30     # a project bigger than this with its dependencies isn't copied
 DISK_FREE = 0.15       # no new copy on a machine with less of its disk free
 SLOTS = 3              # copies of one project kept per machine, so several checks of it can run there at once
-ROOM = 4.0             # free (speed-weighted) cores that let a machine finish as soon as it did in the comparison
+ROOM = 3.0             # free (speed-weighted) cores that let a machine finish as soon as it did in the comparison
 SENT_LAG_S = 45        # work just sent somewhere isn't in that machine's load yet
 SERVE = os.environ.get("TREEHOUSE_ROUTE_SERVE") or "/usr/lib/sharedbox/sharedbox-route"   # (the variable: tests)
 
@@ -375,8 +375,11 @@ class Memory:
     def sent(self, machine):
         def add(d):
             d["sent"] = [s for s in d.get("sent") or [] if time.time() - s["t"] < SENT_LAG_S]
-            d["sent"].append({"m": machine, "t": time.time()})
+            d["sent"].append({"m": machine, "t": time.time(), "pid": os.getpid()})
         self.update(add)
+
+    def ended(self):
+        self.update(lambda d: d.__setitem__("sent", [s for s in d.get("sent") or [] if s.get("pid") != os.getpid()]))
 
 
 def usable(rec, machine, around, now):
@@ -967,6 +970,8 @@ def run_there(job, mem, rec, row, local, here_env):
         rc = None
     finally:
         run.close()
+        with contextlib.suppress(Exception):
+            mem.ended()
         for s, h in old.items():
             signal.signal(s, h)
     took = time.time() - t0
