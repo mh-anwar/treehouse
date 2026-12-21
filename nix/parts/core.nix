@@ -37,6 +37,9 @@ let
               "sharedbox-telegram" "sharedbox-cloudflared" "sharedbox-backup-serve" ];
 
   bash = "/run/current-system/sw/bin/bash";
+  # envfs answers /usr/bin/NAME and /bin/NAME from the caller's PATH, then from this folder: a fixed path (the
+  # /usr/bin mount never changes between versions) rebuilt at every activation, setuid wrappers first.
+  fallbackDir = "/run/treehouse-bin";
   # The PATH treehouse's code, its units and every account's T3 expect: its shims first, then the setuid
   # wrappers and the system profile.
   sysPath = "/usr/local/bin:/usr/local/sbin:/run/wrappers/bin:/run/current-system/sw/bin:/usr/bin:/bin";
@@ -196,6 +199,33 @@ lib.mkIf cfg.enable (lib.mkMerge [ {
 
 } {
   # ---------- paths treehouse's code and the agents expect ----------
+  # treehouse's code and every agent run commands as /usr/bin/NAME, /bin/bash and with PATH=/usr/local/bin:/usr/bin:/bin
+  # #!/bin/bash, #!/usr/bin/python3 and treehouse's fixed PATH resolve
+  services.envfs.enable = true;
+  fileSystems."/usr/bin".options = lib.mkForce [ "bind-mount=/bin" "fallback-path=${fallbackDir}" "nofail" ];
+  system.activationScripts.treehouseBin = {
+    deps = [ "specialfs" ];
+    text = ''
+      tmp=${fallbackDir}.new
+      rm -rf "$tmp"; mkdir -p "$tmp"
+      for n in ${lib.concatStringsSep " " (lib.attrNames config.security.wrappers)}; do
+        ln -s "/run/wrappers/bin/$n" "$tmp/$n"
+      done
+      for f in ${config.system.path}/bin/* ${config.system.path}/sbin/*; do
+        n=''${f##*/}
+        [ -e "$tmp/$n" ] || [ -L "$tmp/$n" ] || ln -s "/run/current-system/sw/bin/$n" "$tmp/$n"
+      done
+      ln -sfn ${config.environment.usrbinenv} "$tmp/env"
+      ln -sfn ${config.environment.binsh} "$tmp/sh"
+      rm -rf ${fallbackDir}.old; if [ -d ${fallbackDir} ]; then mv ${fallbackDir} ${fallbackDir}.old; fi
+      mv "$tmp" ${fallbackDir}; rm -rf ${fallbackDir}.old
+    '';
+  };
+
+  # downloaded binaries (T3, the agents' native builds, node) need a normal program loader; the devbox part adds
+  # the libraries prebuilt tools expect
+  programs.nix-ld.enable = true;
+
   systemd.tmpfiles.rules = [
     "d /var/lib/treehouse 0755 root root -"
     "d /etc/profile.d 0755 root root -"

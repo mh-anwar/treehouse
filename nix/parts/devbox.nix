@@ -3,19 +3,15 @@
 let
   tcfg = config.services.treehouse;
   cfg = tcfg.devbox;
-  # envfs answers /usr/bin/NAME and /bin/NAME from the caller's PATH, then from this folder: a fixed path (the
-  # /usr/bin mount never changes between versions) rebuilt at every activation, setuid wrappers first.
-  fallbackDir = "/run/treehouse-bin";
 in
 {
   options.services.treehouse.devbox.enable =
-    lib.mkEnableOption "nix-ld, envfs, Docker and the usual toolchain" // { default = true; };
+    lib.mkEnableOption "the libraries prebuilt tools need (nix-ld), Docker and the usual toolchain" // { default = true; };
 
   config = lib.mkIf (tcfg.enable && cfg.enable) {
     # Downloaded binaries (agents' native binaries, T3, node, uv's Pythons, rustup toolchains, Playwright's
     # Chromium, npm/pip packages with native parts) expect a normal loader and libraries.
     programs.nix-ld = {
-      enable = true;
       libraries = with pkgs; [
         stdenv.cc.cc.lib zlib zstd bzip2 xz openssl curl libxml2 libxslt expat libffi ncurses readline
         sqlite util-linux icu glib libuuid attr acl libsodium libssh systemd dbus e2fsprogs keyutils
@@ -26,28 +22,6 @@ in
         libxcursor libxscrnsaver libxshmfence libxinerama
         libnotify libsecret libappindicator-gtk3 libusb1 pciutils gmp mpfr libpng libjpeg libwebp libtiff giflib
       ];
-    };
-
-    # #!/bin/bash, #!/usr/bin/python3 and treehouse's fixed PATH resolve
-    services.envfs.enable = true;
-    fileSystems."/usr/bin".options = lib.mkForce [ "bind-mount=/bin" "fallback-path=${fallbackDir}" "nofail" ];
-    system.activationScripts.treehouseBin = {
-      deps = [ "specialfs" ];
-      text = ''
-        tmp=${fallbackDir}.new
-        rm -rf "$tmp"; mkdir -p "$tmp"
-        for n in ${lib.concatStringsSep " " (lib.attrNames config.security.wrappers)}; do
-          ln -s "/run/wrappers/bin/$n" "$tmp/$n"
-        done
-        for f in ${config.system.path}/bin/* ${config.system.path}/sbin/*; do
-          n=''${f##*/}
-          [ -e "$tmp/$n" ] || [ -L "$tmp/$n" ] || ln -s "/run/current-system/sw/bin/$n" "$tmp/$n"
-        done
-        ln -sfn ${config.environment.usrbinenv} "$tmp/env"
-        ln -sfn ${config.environment.binsh} "$tmp/sh"
-        rm -rf ${fallbackDir}.old; if [ -d ${fallbackDir} ]; then mv ${fallbackDir} ${fallbackDir}.old; fi
-        mv "$tmp" ${fallbackDir}; rm -rf ${fallbackDir}.old
-      '';
     };
 
     environment.systemPackages = with pkgs; [
