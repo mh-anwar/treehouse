@@ -67,8 +67,9 @@ class Limits(unittest.TestCase):
         total = sb.meminfo()["MemTotal"]
         mx = sb.parse_size(lim["MEMORY_MAX"])
         self.assertEqual(sb.memory_guaranteed(lim), min(16 * G, mx))   # never above what the account may use
-        self.assertLessEqual(mx, total - 3 * G)
-        self.assertGreater(mx, total - 3 * G - (256 << 20))
+        want = max(G, total - 3 * G)   # the box minus the reserve, never below 1G (a small machine or VM gets the floor)
+        self.assertLessEqual(mx, want)
+        self.assertGreater(mx, want - (256 << 20))
         self.assertEqual(sb.parse_size(sb.user_limits(dict(cfg, MEMORY_RESERVE="999T"))["MEMORY_MAX"]), G)  # floor
         self.assertEqual(sb.user_limits(cfg, {"limits": {"MEMORY_MAX": "9G"}})["MEMORY_MAX"], "9G")  # explicit wins
         # all accounts together: protection leaves the box's own services and group servers room, never below one share
