@@ -15,8 +15,9 @@ Setup hook placeholders: {vm} target name, {peer} peer name, {variant}, {repo} r
 {vmlab} the vmlab.py command, {result_dir}. Also exported as VMLAB_VM, VMLAB_PEER, VMLAB_VARIANT, VMLAB_REPO,
 VMLAB_CMD, VMLAB_RESULT_DIR. Runs on the host with a shell; non-zero exit = scenario error.
 
-Results: $VMLAB_HOME/results/<mode>/<scenario>-<variant>/ (result.json, serial-boot-NNN.log, events.jsonl,
-inject.txt, screen.png) and $VMLAB_HOME/results/<mode>/summary.{json,txt}. Safe to run unattended in the background.
+Results: $VMLAB_HOME/results/<mode>-<YYYYmmdd-HHMMSS>/<scenario>-<variant>/ (result.json, serial-boot-NNN.log,
+events.jsonl, inject.txt, screen.png) and summary.{json,txt} next to them (a new folder per run unless --out is
+given). Safe to run unattended in the background; Ctrl-C or SIGTERM stops the VMs it started.
 """
 
 import argparse
@@ -24,6 +25,7 @@ import json
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -39,6 +41,7 @@ VMLAB_CMD = f"{shlex.quote(sys.executable)} {shlex.quote(str(HERE / 'vmlab.py'))
 TARGETS = {"uefi": "birchbox", "bios": "aspenbox"}
 PEER = "oakbox"
 PROBE_EVERY = float(__import__("os").environ.get("VMLAB_PROBE_EVERY", "2"))  # seconds between probe rounds
+REBOOT_START_S = 180  # a fault that reboots must have reset the VM by then, or the run is an error
 SNAPSHOT = "clean"   # --snapshot: the state every scenario starts from (e.g. "recovery": installed once, see
                      # make_recovery_snapshot.py), for the target VMs and the peer alike
 
@@ -70,6 +73,8 @@ def ensure_peer():
 
 
 def peer_probe(target_ip, what, target=""):
+    """True/False: the peer did / didn't reach the target that way. None: the peer itself didn't answer, so the
+    probe says nothing about the target."""
     if what == "ping":
         cmd = f"ping -c1 -W2 {target_ip} >/dev/null"
     elif what == "recovery":  # how another machine gets in when normal SSH is broken (only with recovery installed)
@@ -78,10 +83,13 @@ def peer_probe(target_ip, what, target=""):
         cmd = (f"ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o BatchMode=yes "
                f"-o ConnectTimeout=5 lab@{target_ip} true")
     try:
-        r = vmlab.ssh(PEER, cmd, check=False, timeout=20)
-        return r.returncode == 0
+        r = vmlab.ssh(PEER, f"{cmd}; echo vmlab-rc=$?", check=False, timeout=20)
     except Exception:  # noqa: BLE001
-        return False
+        r = None
+    m = re.search(r"vmlab-rc=(\d+)", (r.stdout or "") if r else "")
+    if m:
+        return m.group(1) == "0"
+    return False if vmlab.ssh_ok(PEER, timeout=10) else None  # the probe itself hung, or the peer is gone
 
 
 def eval_pred(p, obs):
@@ -106,12 +114,12 @@ def eval_pred(p, obs):
     if "event" in p:
         n = sum(1 for e in obs["events"] if e["event"] == p["event"])
         return n >= p.get("min", 1), f"event {p['event']} x{n} (min {p.get('min', 1)})"
-    if "kernel" in p:
+    if "kernel" in p:  # no kernel seen = no match, even for a pattern that matches ""
         k = (obs["last_boot"] or {}).get("kernel") or ""
-        return re.search(p["kernel"], k) is not None, f"kernel {k!r} ~ /{p['kernel']}/"
+        return bool(k) and re.search(p["kernel"], k) is not None, f"kernel {k!r} ~ /{p['kernel']}/"
     if "cmdline" in p:
         c = (obs["last_boot"] or {}).get("cmdline") or ""
-        return re.search(p["cmdline"], c) is not None, f"cmdline {c[:80]!r} ~ /{p['cmdline']}/"
+        return bool(c) and re.search(p["cmdline"], c) is not None, f"cmdline {c[:80]!r} ~ /{p['cmdline']}/"
     if "guest" in p:
         r = vmlab.ssh(obs["vm"], p["guest"], check=False, timeout=30)
         ok = (r.returncode == 0) == p.get("is", True)
@@ -175,6 +183,7 @@ def run_scenario(sc, variant, mode, setup_cmd, out_root):
                 raise RuntimeError("VM not reachable after the setup hook")
 
     lan_ip = st["lan_ip"]
+    ensure_peer()  # LAN probes go through the peer: it must be up before the fault (checked every round after)
     boot_before = vmlab.current_boot(vm)["boot"]
     t_inject = time.time()
     if sc["fault"] == "none":
@@ -194,12 +203,20 @@ def run_scenario(sc, variant, mode, setup_cmd, out_root):
     res["inject"] = {"reboot": inj.get("reboot"), "output_tail": vmlab.tail_text(inj.get("output", ""), 25)}
     log(f"{sc['name']}/{variant}: injected, watching for {sc['timeout']}s")
 
-    # If the fault reboots, don't let the still-alive old boot satisfy the probes.
-    if inj.get("reboot") in ("soft", "hard"):
-        deadline = time.time() + 60
+    # Only boots after the injection count: when the fault reboots, and always in recovery mode (recovering from a
+    # fault means coming back from the boot it broke), nothing the old boot answers can satisfy an expectation,
+    # and a run with no boot after the injection cannot pass.
+    rebooting = inj.get("reboot") in ("soft", "hard")
+    need_new_boot = rebooting or mode == "recovery"
+    problems = []  # harness failures: the run proves nothing, so it is an error, never a pass
+    if rebooting:
+        deadline = time.time() + REBOOT_START_S
         while time.time() < deadline and vmlab.current_boot(vm)["boot"] == boot_before:
             time.sleep(0.5)
         res["timings"]["reboot_started_s"] = round(time.time() - t_inject, 1)
+        if vmlab.current_boot(vm)["boot"] == boot_before:
+            problems.append(f"the VM did not reboot within {REBOOT_START_S}s of the injection ({inj['reboot']} "
+                            f"reboot), so nothing after it was watched")
 
     if sc.get("wait_reboot"):
         deadline = time.time() + float(sc["wait_reboot"])
@@ -215,7 +232,8 @@ def run_scenario(sc, variant, mode, setup_cmd, out_root):
     probes_first = {}
     timeline = []
     obs = {"vm": vm}
-    while True:
+    peer_down_rounds = 0
+    while not problems:
         el = time.time() - t_inject
         cur = {"t": round(el, 1), "boot": vmlab.current_boot(vm)["boot"], "status": vmlab.vm_status(vm)}
         if cur["status"] == "running":
@@ -223,18 +241,25 @@ def run_scenario(sc, variant, mode, setup_cmd, out_root):
             cur["peer_lan_ping"] = peer_probe(lan_ip, "ping")
             cur["peer_lan_ssh"] = peer_probe(lan_ip, "ssh")
             cur["peer_recovery_ssh"] = peer_probe(lan_ip, "recovery", vm) if mode == "recovery" else False
+            cur["peer_ok"] = None not in (cur["peer_lan_ping"], cur["peer_lan_ssh"], cur["peer_recovery_ssh"])
+            if not cur["peer_ok"]:
+                peer_down_rounds += 1
+                for k in ("peer_lan_ping", "peer_lan_ssh", "peer_recovery_ssh"):
+                    cur[k] = bool(cur[k])
         else:
             cur.update(host_ssh=False, peer_lan_ping=False, peer_lan_ssh=False, peer_recovery_ssh=False)
+        counts = cur["boot"] > boot_before or not need_new_boot
         for k in ("host_ssh", "peer_lan_ping", "peer_lan_ssh", "peer_recovery_ssh"):
-            if cur[k] and k not in probes_first:
+            if counts and cur[k] and k not in probes_first:
                 probes_first[k] = el
         if not timeline or {k: v for k, v in timeline[-1].items() if k != "t"} != {k: v for k, v in cur.items()
                                                                                    if k != "t"}:
             timeline.append(cur)
             log(f"  +{el:.0f}s boot#{cur['boot']} {cur['status']} host_ssh={cur['host_ssh']} "
-                f"lan_ping={cur['peer_lan_ping']} lan_ssh={cur['peer_lan_ssh']} recovery_ssh={cur.get('peer_recovery_ssh')}")
-        if early:
-            since = boot_before + 1 if inj.get("reboot") in ("soft", "hard") else boot_before
+                f"lan_ping={cur['peer_lan_ping']} lan_ssh={cur['peer_lan_ssh']} recovery_ssh={cur.get('peer_recovery_ssh')}"
+                + ("" if cur.get("peer_ok", True) else f" (peer {PEER} not answering)"))
+        if early and counts:
+            since = boot_before + 1 if rebooting else boot_before
             bl = vmlab.classify(vm, since_boot=since)
             obs.update(probes_first_true=probes_first, last_boot=bl[-1] if bl else None,
                        serial_text="".join(vmlab.boot_text(vm, b["boot"]) for b in bl),
@@ -247,8 +272,8 @@ def run_scenario(sc, variant, mode, setup_cmd, out_root):
         time.sleep(max(0.0, PROBE_EVERY - (time.time() - t_inject - el)))
 
     # evidence
-    boots = vmlab.classify(vm, since_boot=boot_before + 1) if inj.get("reboot") in ("soft", "hard") \
-        else vmlab.classify(vm, since_boot=boot_before)
+    boots = vmlab.classify(vm, since_boot=boot_before + 1 if rebooting else boot_before)
+    rebooted = vmlab.current_boot(vm)["boot"] > boot_before
     serial_text = ""
     for b in boots:
         shutil.copyfile(b["log"], rdir / f"serial-boot-{b['boot']:03d}.log")
@@ -288,6 +313,17 @@ def run_scenario(sc, variant, mode, setup_cmd, out_root):
         # the fault never made the VM restart: SSH answering proves nothing about recovering from it
         res["verdicts"].append({"pred": "the VM restarted after the fault", "ok": False, "why": "it never did"})
         res["passed"] = False
+    if need_new_boot and not rebooted and not problems:
+        res["verdicts"].append({"pred": "a boot after the injection", "ok": False,
+                                "why": "the VM never booted again after the injection"})
+        res["passed"] = False
+    if peer_down_rounds:
+        problems.append(f"the peer {PEER} did not answer in {peer_down_rounds} probe round(s), so the LAN probes "
+                        f"say nothing about the target")
+    if problems:
+        res["error"] = "; ".join(problems)
+        res["verdicts"] += [{"pred": "harness", "ok": False, "why": p} for p in problems]
+        res["passed"] = False
     (rdir / "result.json").write_text(json.dumps(res, indent=2, default=str))
     vmlab.stop(vm, hard=True)
     return res
@@ -299,7 +335,8 @@ def human(res):
              f"  ({res.get('total_seconds', '?')}s total, watched {res.get('watch_seconds', '?')}s)"]
     if res.get("error"):
         lines.append(f"   ERROR: {res['error']}")
-        return "\n".join(lines)
+        if "boots" not in res:  # the scenario never got to the watch: nothing more to show
+            return "\n".join(lines)
     lines.append(f"   final stage: {res['final_stage']}; boots after injection: {len(res['boots'])}; "
                  f"reachable: {res['probes_first_true_s'] or 'never'}")
     evs = [e["event"] for e in res["events"] if e["event"] in ("WATCHDOG", "GUEST_PANICKED", "RESET")]
@@ -330,7 +367,7 @@ def update_summary(out_root, res):
         texts = []
         for r in rows:
             rj = Path(r["evidence_dir"]) / "result.json" if r.get("evidence_dir") else None
-            texts.append(human(json.loads(rj.read_text())) if rj and rj.exists() and not r.get("error") else human(r))
+            texts.append(human(json.loads(rj.read_text())) if rj and rj.exists() else human(r))
         (out_root / "summary.txt").write_text("\n\n".join(texts) + "\n")
 
 
@@ -341,7 +378,7 @@ def main():
     ap.add_argument("--variants", default="uefi", help="uefi,bios")
     ap.add_argument("--mode", choices=["baseline", "recovery"], default="baseline")
     ap.add_argument("--setup-cmd", help="host shell command run after the clean boot, before the fault")
-    ap.add_argument("--out", help="results dir (default $VMLAB_HOME/results/<mode>)")
+    ap.add_argument("--out", help="results dir (default: a new $VMLAB_HOME/results/<mode>-<date>-<time>)")
     ap.add_argument("--keep-peer", action="store_true", help="leave the peer VM running at the end")
     ap.add_argument("--snapshot", default="clean", help="snapshot every scenario starts from (default clean; "
                     "'recovery' = recovery installed once by make_recovery_snapshot.py, no setup hook needed)")
@@ -364,12 +401,16 @@ def main():
     for s in scs:
         if s["fault"] != "none" and s["fault"] not in faults.FAULTS:
             sys.exit(f"{s['name']}: unknown fault {s['fault']}")
-    out_root = Path(a.out) if a.out else vmlab.HOME / "results" / a.mode
+    out_root = Path(a.out) if a.out else vmlab.HOME / "results" / f"{a.mode}-{time.strftime('%Y%m%d-%H%M%S')}"
     out_root.mkdir(parents=True, exist_ok=True)
     variants = a.variants.split(",")
     log(f"{len(scs)} scenarios x {variants}, mode {a.mode}, results in {out_root}")
     t0 = time.time()
     results = []
+
+    def on_term(signum, frame):  # SIGTERM like Ctrl-C: out through the finally below, which stops the VMs
+        raise KeyboardInterrupt(f"signal {signum}")
+    signal.signal(signal.SIGTERM, on_term)
     try:
         ensure_peer()
         for s in scs:
@@ -388,8 +429,11 @@ def main():
                 print(human(res), flush=True)
                 update_summary(out_root, res)
     finally:
-        if not a.keep_peer and vmlab.is_running(PEER):
-            vmlab.stop(PEER, hard=True)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)  # a second signal must not cut the cleanup short
+        # QEMU runs detached: an interrupted scenario would leave its target VM running for good
+        for vm in [TARGETS[v] for v in variants if v in TARGETS] + ([] if a.keep_peer else [PEER]):
+            if vmlab.is_running(vm):
+                vmlab.stop(vm, hard=True)
         vmlab.maybe_stop_hub()
     log(f"done in {time.time() - t0:.0f}s; summary of every result in {out_root}: {out_root / 'summary.txt'}")
     bad = [r for r in results if r.get("passed") is False]

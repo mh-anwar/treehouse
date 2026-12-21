@@ -262,13 +262,15 @@ date +%s > "$marker"
 @fault("disk_full")
 def _disk_full():
     """Root filesystem filled to 100% (including root's reserved blocks) with one big file, then reboot."""
+    # The marker lives on the root filesystem too: written first, since nothing can be written once it is full
+    # (the reboot is scheduled through systemd-run, which needs no space on /).
     return r"""
+echo full > "$marker"
 avail=$(df --output=avail -B1 / | tail -1)
 fallocate -l "$avail" /var/vmlab-fill || true
 dd if=/dev/zero of=/var/vmlab-fill2 bs=1M status=none 2>/dev/null || true
 sync
-df -h /
-echo full > "$marker"
+df -h / || true
 """
 
 

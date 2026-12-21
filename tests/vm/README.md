@@ -22,6 +22,8 @@ directory): it needs KVM, ~10 GB of disk and minutes per scenario.
 
     cd tests/vm
     ./vmlab.py build                      # ~10 min: download + verify image, build uefi and bios base images
+                                          # (a rebuild refuses while VMs made from the old bases exist: their
+                                          # disks are overlays on them; destroy them or pass --force)
     ./vmlab.py up oakbox                  # first start: personalize, snapshot 'clean' (~1.5 min)
     ./vmlab.py up birchbox --variant uefi
     ./vmlab.py up aspenbox --variant bios
@@ -103,7 +105,8 @@ static LAN address, peer key, `/etc/hosts` for all lab VMs), reboots it and save
   VM -> VM: `ssh lab@<peer name or 192.168.77.x>` with the peer key in `~lab/.ssh/id_ed25519` (if ufw allows).
 - **Serial**: the supervisor splits ttyS0 into `vms/NAME/serial/boot-NNN.log`, a new file on every QMP `RESET`
   event (guest reboot, watchdog, `reset`, WoL); `serial.log` has all boots with `===== vmlab boot N =====`
-  markers; `current-boot.json` says which is live. `vmlab.py classify NAME` turns a boot log into a stage
+  markers; `current-boot.json` says which is live. `restore` starts the numbering again at boot 1 (the previous
+  logs move to `serial-before-restore/`), so a log from the disk's earlier life is never read as a new boot. `vmlab.py classify NAME` turns a boot log into a stage
   (`grub_error`, `kernel_panic`, `initrd_device_wait`, `dracut_emergency`, `emergency_mode`, `multi_user`, ...).
 - **Events**: `vms/NAME/events.jsonl`: QMP events (`RESET`, `WATCHDOG`, `GUEST_PANICKED`, `SHUTDOWN`, ...) and
   vmlab's own (`VMLAB_BOOT`, `VMLAB_POWER_ON`, `VMLAB_LINK`), with timestamps.
@@ -151,10 +154,17 @@ boot ended), `serial` (regex over every boot after the injection), `event` (QMP 
 Per scenario and variant the runner: restores the target's `clean` snapshot (birchbox = uefi, aspenbox = bios;
 oakbox is the peer on the LAN and stays up for the whole run), boots it, runs the **setup hook** if given,
 injects the fault, then probes every ~8 s until `timeout` (or earlier once a purely positive expectation holds),
-and writes `$VMLAB_HOME/results/<mode>/<scenario>-<variant>/`: `result.json` (timeline of probes, boots with
+and writes `$VMLAB_HOME/results/<mode>-<date>-<time>/<scenario>-<variant>/` (a new folder per run; `--out DIR`
+to choose): `result.json` (timeline of probes, boots with
 stages and markers, events relative to the injection, verdicts, timings), `serial-boot-NNN.log` (raw),
 `serial-clean.txt` (ANSI stripped), `events.jsonl`, `inject.txt`, `screen.png` (VGA at the end), and
 `summary.{json,txt}` for the run.
+
+Only boots after the injection count: when the fault reboots the VM (and always in recovery mode), probe answers
+from the boot that was running when the fault went in are ignored, a VM that does not start rebooting within 180 s
+is an error, and a recovery run with no boot after the injection fails. The LAN probes go through the peer, which
+is checked before the fault and in every probe round; if it stops answering, the scenario is an error (an
+unreachable peer would otherwise look like an unreachable target).
 
 Wiring in the recovery component (the hook runs on the host, with a shell):
 

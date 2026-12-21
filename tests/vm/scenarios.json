@@ -5,14 +5,15 @@
     "watchdog_action: QEMU action when the i6300esb fires (reset | none | ...); default reset.",
     "baseline_expect / expect: lists of predicates that must ALL hold (baseline = no recovery software; expect = with",
     "the setup hook installed). Predicates:",
-    "  {probe: host_ssh|peer_lan_ssh|peer_lan_ping, is: true}   true = became true at least once in the window;",
+    "  {probe: host_ssh|peer_lan_ssh|peer_lan_ping, is: true}   true = became true at least once in the window (recovery mode,",
+    "                                                          or a fault that reboots: only in a boot after the injection);",
     "                                                          false = never true in the whole window",
     "  {stage: NAME or [NAMES]}   how the LAST boot ended up (vmlab.classify_text: multi_user, kernel_panic,",
     "                             initrd_device_wait, dracut_emergency, emergency_mode, grub_error, ...)",
     "  {serial: REGEX, is: true|false}   any boot after the injection",
     "  {event: QMP_EVENT, min: N}       e.g. WATCHDOG, RESET, GUEST_PANICKED",
     "  {kernel: REGEX}                  kernel version of the last boot (from the serial 'Linux version' line)",
-    "  {cmdline: REGEX}                 kernel command line of the last boot (BOOT_IMAGE= shows which GRUB entry/kernel file)",
+    "  {cmdline: REGEX}                 kernel command line of the last boot (BOOT_IMAGE= shows which GRUB entry/kernel file); no command line seen = fails",
     "  {guest: SHELL, is: true}         runs over host ssh at the end (fails if unreachable)",
     "  {any: [predicates]}              at least one holds"
   ],
@@ -526,7 +527,7 @@
           "is": true
         },
         {
-          "cmdline": "^(?!.*-999-)"
+          "cmdline": "^(?!.*-999-).*vmlinuz-"
         }
       ]
     },

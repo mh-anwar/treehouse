@@ -39,6 +39,10 @@ def log(msg):
         print(f"[fleet {time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
+def verdict(r):
+    return "PASS" if r.get("passed") else ("n/a" if r.get("passed") is None else "FAIL")
+
+
 def ssh(host, cmd, timeout=None):
     """Run a shell command on a test host ("local" = this machine, no SSH)."""
     argv = ["bash", "-c", cmd] if host == "local" else SSH + [host, cmd]
@@ -101,7 +105,7 @@ def lane_worker(host, variant, idx, q, run_id, env, results, reuse=False):
         res["wall_s"] = round(time.time() - t1, 1)
         with LOCK:
             results.append(res)
-        log(f"{host} {variant}-{idx}: {sc} -> {'PASS' if res.get('passed') else 'FAIL'} "
+        log(f"{host} {variant}-{idx}: {sc} -> {verdict(res)} "
             f"({res.get('total_seconds')}s on the host)")
 
 
@@ -145,7 +149,7 @@ def main():
     for t in threads:
         t.join()
     left = {v: q.qsize() for v, q in queues.items() if q.qsize()}
-    lines = [f"{r['scenario']:36} {r['variant']:5} {'PASS' if r.get('passed') else 'FAIL'}  {r.get('host', ''):12} "
+    lines = [f"{r['scenario']:36} {r['variant']:5} {verdict(r):4}  {r.get('host', ''):12} "
              f"total={r.get('total_seconds')}s  first-ssh={(r.get('probes_first_true_s') or {}).get('host_ssh')}"
              f"  recovery-ssh={(r.get('probes_first_true_s') or {}).get('peer_recovery_ssh')}"
              + (f"  error={r['error']}" if r.get("error") else "") for r in results]

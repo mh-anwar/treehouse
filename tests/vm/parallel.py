@@ -29,14 +29,23 @@ def lane_env(home):
     return dict(os.environ, VMLAB_HOME=str(home))
 
 
-def prepare(home, shared, variant):
-    """The lane's directory (base and keys shared), its two VMs created and personalized (snapshot 'clean'), then
-    the recovery code installed once (snapshot 'recovery')."""
+def link_shared(home, shared):
+    """The lane's directory, with base/ and keys/ shared from <root>/shared."""
     home.mkdir(parents=True, exist_ok=True)
     for d in ("base", "keys"):
         link = home / d
         if not link.exists():
             link.symlink_to(shared / d)
+
+
+def verdict(r):
+    return "PASS" if r.get("passed") else ("n/a" if r.get("passed") is None else "FAIL")
+
+
+def prepare(home, shared, variant):
+    """The lane's directory (base and keys shared), its two VMs created and personalized (snapshot 'clean'), then
+    the recovery code installed once (snapshot 'recovery')."""
+    link_shared(home, shared)
     env = lane_env(home)
     vm = [sys.executable, str(HERE / "vmlab.py")]
     for name, var in ((PEER, "uefi"), (TARGET[variant], variant)):
@@ -96,6 +105,7 @@ def main():
     procs = {}
     for (var, i), names in plan.items():
         if names:
+            link_shared(root / f"lane-{var}-{i}", shared)  # baseline runs skip prepare; the runner creates the VMs
             procs[(var, i)] = lane_run(root / f"lane-{var}-{i}", var, names, outdir / f"lane-{var}-{i}", a.mode)
     for ln, p in procs.items():
         p.wait()
@@ -104,7 +114,7 @@ def main():
     for (var, i) in procs:
         f = outdir / f"lane-{var}-{i}" / "summary.json"
         for r in (json.loads(f.read_text()) if f.exists() else []):
-            lines.append(f"{r['scenario']:36} {r['variant']:5} {'PASS' if r['passed'] else 'FAIL'}  "
+            lines.append(f"{r['scenario']:36} {r['variant']:5} {verdict(r)}  "
                          f"{r.get('final_stage') or '':18} first-ssh={(r.get('probes_first_true_s') or {}).get('host_ssh')}"
                          f"  total={r.get('total_seconds')}s" + (f"  error={r['error']}" if r.get("error") else ""))
     (outdir / "summary.txt").write_text("\n".join(sorted(lines)) + "\n")

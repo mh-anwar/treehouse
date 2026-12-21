@@ -5,6 +5,7 @@ Python 3 stdlib only. Everything big (images, VM overlays, logs, results) lives
 under $VMLAB_HOME (default ~/vmlab-recovery), never in the repo.
 
     vmlab.py build [--variants uefi,bios]     download + verify the Ubuntu cloud image, build base images
+                                              (refuses while VMs built on the old ones exist; --force destroys them)
     vmlab.py up NAME [--variant uefi|bios]    start a VM (creates + personalizes it on first use)
     vmlab.py down NAME [--hard]               stop it (ACPI power button, then quit)
     vmlab.py ssh NAME [CMD...]                ssh over the harness path (host -> mgmt0)
@@ -199,6 +200,49 @@ def qemu_pid(name):
 
 def is_running(name):
     return qemu_pid(name) is not None
+
+
+def dir_running(d):
+    """Is the VM whose directory is d running (works for VMs of other $VMLAB_HOMEs too)?"""
+    try:
+        return pid_alive(int((d / "qemu.pid").read_text().strip()))
+    except (OSError, ValueError):
+        return False
+
+
+def remove_vm_dir(d):
+    """Delete a (stopped) VM's directory and the overlay in $VMLAB_OVERLAY_DIR its disk.qcow2 links to."""
+    disk = d / "disk.qcow2"
+    if disk.is_symlink():
+        disk.resolve().unlink(missing_ok=True)
+    shutil.rmtree(d, ignore_errors=True)
+
+
+def base_users(variants):
+    """Directories of the VMs whose disks (and snapshots) are qcow2 overlays on BASE/<variant>.qcow2, for the given
+    variants: this home's VMs and those of every sibling home sharing this base/ (parallel.py lanes symlink it)."""
+    if not BASE.exists():
+        return []
+    real = os.path.realpath(BASE)
+    homes = {HOME.resolve()}
+    try:
+        siblings = list(HOME.parent.iterdir())
+    except OSError:
+        siblings = []
+    # os.path: no PermissionError from other people's directories next to the lab home (often ~)
+    homes |= {h.resolve() for h in siblings
+              if os.path.exists(h / "base") and os.path.realpath(h / "base") == real}
+    users = []
+    for h in sorted(homes):
+        vms = h / "vms"
+        for d in sorted(vms.iterdir()) if vms.is_dir() else []:
+            try:
+                st = json.loads((d / "state.json").read_text())
+            except (OSError, ValueError):
+                continue
+            if st.get("index", 0) > 0 and st.get("variant") in variants:  # index 0: build's own VMs
+                users.append(d)
+    return users
 
 
 def create_vm(name, variant, base_dir=BASE, extra_disks=None, personalize=True):
@@ -399,8 +443,8 @@ def supervise(name):
         return 1
     ev_sock.sendall(b'{"execute":"qmp_capabilities"}\n')
 
-    existing = sorted(serial_dir.glob("boot-*.log"))
-    boot_no = int(existing[-1].stem.split("-")[1]) if existing else 0
+    existing = boot_logs(name, 0)
+    boot_no = existing[-1][0] if existing else 0
     all_log = open(d / "serial.log", "ab", buffering=0)
 
     def new_boot(reason):
@@ -710,14 +754,18 @@ def current_boot(name):
 
 
 def boot_logs(name, since_boot=1):
+    """[(boot number, path)] in boot order (numeric: boot-1000.log comes after boot-999.log)."""
     d = vmdir(name) / "serial"
     out = []
     if d.exists():
-        for p in sorted(d.glob("boot-*.log")):
-            n = int(p.stem.split("-")[1])
+        for p in d.glob("boot-*.log"):
+            try:
+                n = int(p.stem.split("-")[1])
+            except (IndexError, ValueError):
+                continue
             if n >= since_boot:
                 out.append((n, p))
-    return out
+    return sorted(out)
 
 
 def clean_serial(raw):
@@ -909,10 +957,24 @@ package_update: false
 
 
 def cmd_build(args):
+    variants = [v.strip() for v in args.variants.split(",") if v.strip()]
+    # Every VM disk and snapshot is a qcow2 overlay on base/<variant>.qcow2 by path: replacing that file under
+    # them corrupts them silently, so they go first (destroy, or --force here).
+    users = base_users(variants)
+    if users and not args.force:
+        die("these VMs are overlays on the base image(s) a build replaces, so they would silently break: "
+            + ", ".join(str(d) for d in users) + ". Destroy them first (vmlab.py destroy NAME), or run build "
+            "with --force to destroy them.")
+    for d in users:
+        if d.parent == VMS and is_running(d.name):
+            stop(d.name, hard=True)
+        if dir_running(d):
+            die(f"{d} is running in another lab home; stop it there first")
+        remove_vm_dir(d)
+        log(f"destroyed {d} (it was built on the old base image)")
     img = fetch_image()
     harness_key, _ = ensure_keys()
     pub = (harness_key.with_suffix(".pub")).read_text().strip()
-    variants = [v.strip() for v in args.variants.split(",") if v.strip()]
     BASE.mkdir(parents=True, exist_ok=True)
     work = HOME / "build"
     work.mkdir(parents=True, exist_ok=True)
@@ -967,6 +1029,11 @@ def cmd_build(args):
     log(f"target disks built in {time.time() - t0:.0f}s; finalizing each on its own firmware")
     for v in variants:
         finalize_variant(v, work / f"{v}.qcow2")
+        (work / f"{v}.qcow2").unlink(missing_ok=True)  # the work disk, now compressed into base/
+    try:
+        work.rmdir()
+    except OSError:
+        pass
     shutil.rmtree(vmdir(bname), ignore_errors=True)
     maybe_stop_hub()
     log(f"build done in {time.time() - t0:.0f}s: {', '.join(str(BASE / (v + '.qcow2')) for v in variants)}")
@@ -987,26 +1054,30 @@ def finalize_variant(variant, disk):
           "disk": str(disk), "extra_disks": [], "smbios_serial": None, "personalized": True, "created": now_iso()}
     save_state(st)
     t0 = time.time()
-    start(name)
-    r = wait_boot(name, timeout=600)
-    if not r["ok"]:
-        die(f"{variant} target did not boot on first start: {json.dumps(r, indent=1)[:3000]}")
-    log(f"{variant}: first boot ok in {time.time() - t0:.0f}s; running finalize.sh")
-    r = guest_script(name, GUEST_DIR / "finalize.sh", env={"VMLAB_VARIANT": variant, "LAN_CIDR": LAN_CIDR}, check=False,
-                     timeout=1800)
-    (BASE / f"finalize-{variant}.log").write_text(r.stdout)
-    if r.returncode != 0:
-        die(f"finalize {variant} failed; see {BASE / f'finalize-{variant}.log'}:\n" + tail_text(r.stdout, 30))
-    # Prove the finalized image reboots cleanly with its own (hostonly) initramfs before we bless it.
-    b = reboot_guest(name, timeout=300)
-    facts = ssh(name, "sudo bash -s", input=(GUEST_DIR / "image-facts.sh").read_text(), timeout=300).stdout
-    (BASE / f"{variant}-facts.txt").write_text(facts)
-    wd = ssh(name, "systemctl show -p WatchdogDevice -p WatchdogLastPingTimestamp --value", check=False).stdout
-    if "/dev/watchdog" not in wd:
-        die(f"{variant}: systemd is not pinging a hardware watchdog after reboot ({wd.strip()!r})")
-    log(f"{variant}: rebooted fine (boot {b}); powering off")
-    ssh(name, "sudo poweroff", check=False, timeout=15)
-    stop(name, timeout=90)
+    try:
+        start(name)
+        r = wait_boot(name, timeout=600)
+        if not r["ok"]:
+            die(f"{variant} target did not boot on first start: {json.dumps(r, indent=1)[:3000]}")
+        log(f"{variant}: first boot ok in {time.time() - t0:.0f}s; running finalize.sh")
+        r = guest_script(name, GUEST_DIR / "finalize.sh", env={"VMLAB_VARIANT": variant, "LAN_CIDR": LAN_CIDR},
+                         check=False, timeout=1800)
+        (BASE / f"finalize-{variant}.log").write_text(r.stdout)
+        if r.returncode != 0:
+            die(f"finalize {variant} failed; see {BASE / f'finalize-{variant}.log'}:\n" + tail_text(r.stdout, 30))
+        # Prove the finalized image reboots cleanly with its own (hostonly) initramfs before we bless it.
+        b = reboot_guest(name, timeout=300)
+        facts = ssh(name, "sudo bash -s", input=(GUEST_DIR / "image-facts.sh").read_text(), timeout=300).stdout
+        (BASE / f"{variant}-facts.txt").write_text(facts)
+        wd = ssh(name, "systemctl show -p WatchdogDevice -p WatchdogLastPingTimestamp --value", check=False).stdout
+        if "/dev/watchdog" not in wd:
+            die(f"{variant}: systemd is not pinging a hardware watchdog after reboot ({wd.strip()!r})")
+        log(f"{variant}: rebooted fine (boot {b}); powering off")
+        ssh(name, "sudo poweroff", check=False, timeout=15)
+        stop(name, timeout=90)
+    except BaseException:
+        stop(name, hard=True)  # never leave a half-finalized VM running
+        raise
     out = BASE / f"{variant}.qcow2"
     run(["qemu-img", "convert", "-O", "qcow2", "-c", str(disk), str(out) + ".tmp"])
     os.replace(str(out) + ".tmp", out)
@@ -1053,13 +1124,31 @@ def refresh_hosts(name):
 # snapshots
 
 
+def backing_chain(path):
+    """Resolved paths of every image a qcow2 image reads through (its backing file, that one's, ...)."""
+    r = run(["qemu-img", "info", "-U", "--backing-chain", "--output=json", str(path)], check=False,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if r.returncode != 0:
+        die(f"qemu-img info {path} failed: {r.stderr.strip()[-500:]}")
+    return [Path(img["filename"]).resolve() for img in json.loads(r.stdout)[1:]]
+
+
 def snapshot(name, tag):
     if is_running(name):
         die(f"{name} is running; snapshots are taken with the VM down (vmlab.py down {name})")
     d = vmdir(name)
     sd = d / "snapshots" / tag
+    old = sd / "disk.qcow2"
+    if old.exists():
+        # The VM's disk after `restore NAME TAG` (and a snapshot taken from it) is an overlay backed by this file:
+        # replacing it would make them read through the new file and silently corrupt them.
+        others = [d / "disk.qcow2"] + [p for p in (d / "snapshots").glob("*/disk.qcow2") if p != old]
+        users = [p for p in others if p.exists() and old.resolve() in backing_chain(p)]
+        if users:
+            die(f"{name}: snapshot {tag} is the backing file of {', '.join(str(p) for p in users)}, so it can't be "
+                f"overwritten; save under another tag, or restore a different snapshot first")
     sd.mkdir(parents=True, exist_ok=True)
-    # a snapshot other snapshots or overlays may be backed by is replaced by a new file (rename), never rewritten
+    # written next to the old one, then renamed over it, so a failed copy never leaves a half snapshot
     tmp = sd / "disk.qcow2.new"
     run(["cp", "--sparse=always", str((d / "disk.qcow2").resolve()), str(tmp)])
     os.replace(tmp, sd / "disk.qcow2")
@@ -1086,12 +1175,24 @@ def restore(name, tag):
     for p in {disk, target}:
         if p.is_symlink() or p.exists():
             p.unlink()
+    rotate_serial(d)
     run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", str((sd / "disk.qcow2").resolve()),
          str(target)])
     if odir:
         disk.symlink_to(target)
     if (sd / "vars.fd").exists():
         shutil.copyfile(sd / "vars.fd", d / "vars.fd")
+
+
+def rotate_serial(d):
+    """A restored disk starts a new history: its serial logs start again at boot 1, so a log of the disk's previous
+    life is never read as one of its boots. The previous logs are kept once, in serial-before-restore/."""
+    prev = d / "serial-before-restore"
+    shutil.rmtree(prev, ignore_errors=True)
+    prev.mkdir(parents=True)
+    for n in ("serial", "serial.log", "current-boot.json"):
+        if (d / n).exists():
+            os.replace(d / n, prev / n)
 
 
 # --------------------------------------------------------------------------------------------
@@ -1269,7 +1370,7 @@ def cmd_snapshots(args):
 def cmd_destroy(args):
     for name in args.names:
         stop(name, hard=True)
-        shutil.rmtree(vmdir(name), ignore_errors=True)
+        remove_vm_dir(vmdir(name))
         log(f"{name}: destroyed")
     maybe_stop_hub()
 
@@ -1294,6 +1395,7 @@ def main(argv=None):
     a = sub.add_parser("build")
     a.add_argument("--variants", default="uefi,bios")
     a.add_argument("--disk-gb", type=int, default=10)
+    a.add_argument("--force", action="store_true", help="destroy the VMs built on the base images it replaces")
     a.set_defaults(fn=cmd_build)
 
     a = sub.add_parser("up")
