@@ -383,6 +383,114 @@ class Preflight(unittest.TestCase):
 
 
 
+class NixOSUpdate(unittest.TestCase):
+    """The nightly update on NixOS: a new flake lock and treehouse-switch, one linked machine at a time."""
+    OLD, NEW = "a" * 40, "b" * 40
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="sbupdn-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.cfg = {"AUTO_UPDATE": "1", "HACKATHON": "", "UPDATE_FOLLOW": "releases"}
+        self.lock = os.path.join(self.tmp, "flake.lock")
+        self.write_lock(self.OLD)
+        self.last = os.path.join(self.tmp, "last.json")
+        self.gate_rc, self.switch_rc, self.switch_state, self.ran = 0, 0, "done", []
+        open(os.path.join(self.tmp, "sharedbox-recovery"), "w").close()
+        for what in (mock.patch.object(upd, "STATUS", os.path.join(self.tmp, "update.json")),
+                     mock.patch.object(upd, "NIXOS_FLAKE", self.tmp), mock.patch.object(upd, "SWITCH_LAST", self.last),
+                     mock.patch.object(upd, "nixos", lambda: True), mock.patch.object(upd.subprocess, "run", self.run_cmd),
+                     mock.patch.object(upd, "remote_release_tags",
+                                       lambda repo, nightly: {"nixos-v3.0.0": self.OLD, "nixos-v3.1.0": self.NEW}),
+                     mock.patch.object(sb, "STATE_DIR", self.tmp), mock.patch.object(sb, "LIB_DIR", self.tmp),
+                     mock.patch.object(sb, "load_config", lambda *a, **k: dict(self.cfg)),
+                     mock.patch.object(sb, "log_event", lambda *a, **k: None)):
+            what.start()
+            self.addCleanup(what.stop)
+
+    def write_lock(self, rev):
+        sb.write_json(self.lock, {"nodes": {"treehouse": {"locked": {"rev": rev}}}})
+
+    def run_cmd(self, cmd, **kw):
+        name = os.path.basename(cmd[0])
+        self.ran.append(name)
+        rc = 0
+        if name == "sharedbox-recovery":
+            self.assertEqual(cmd[1:], ["update-gate", "--target", self.NEW])
+            rc = self.gate_rc
+        elif name == "nix":
+            self.write_lock(self.NEW)
+        elif name == "treehouse-switch":
+            rc = self.switch_rc
+            self.during = self.state()
+            if self.switch_state:
+                sb.write_json(self.last, {"state": self.switch_state, "started": int(upd.time.time())})
+        return subprocess.CompletedProcess(cmd, rc, "", "")
+
+    def state(self):
+        return sb.read_json(upd.STATUS, {})
+
+    def update(self, *args):
+        out = io.StringIO()
+        with mock.patch.object(sys, "argv", ["sharedbox-update", *(args or ["--auto"])]), contextlib.redirect_stdout(out):
+            try:
+                upd.main()
+                return 0, out.getvalue()
+            except SystemExit as e:
+                return e.code, out.getvalue()
+
+    def rev(self):
+        return sb.read_json(self.lock)["nodes"]["treehouse"]["locked"]["rev"]
+
+    def test_waits_for_its_turn_then_installs(self):
+        self.assertEqual(self.update()[0], 0)
+        self.assertEqual(self.ran, ["sharedbox-recovery", "nix", "treehouse-switch"])
+        self.assertEqual((self.state()["state"], self.state()["commit_full"]), ("done", self.NEW))
+        self.assertEqual(self.during["target"], self.NEW[:12])   # what the machine after this one compares
+
+    def test_not_its_turn_changes_nothing(self):
+        self.gate_rc = 75
+        rc, out = self.update()
+        self.assertEqual((rc, self.ran, self.rev()), (0, ["sharedbox-recovery"], self.OLD))
+        self.assertIn("not tonight", out)
+
+    def test_the_button_doesnt_wait(self):
+        self.gate_rc = 75
+        self.assertEqual(self.update("ada")[0], 0)
+        self.assertEqual(self.ran, ["nix", "treehouse-switch"])
+
+    def test_waits_during_planned_maintenance(self):
+        os.makedirs(os.path.join(self.tmp, "recovery"))
+        now = int(upd.time.time())
+        sb.write_json(os.path.join(self.tmp, "recovery", "maintenance.json"), {"at": now, "until": now + 3600, "why": "disk"})
+        rc, out = self.update()
+        self.assertEqual((rc, self.ran), (0, []))
+        self.assertIn("planned maintenance", out)
+
+    def test_a_version_switched_back_stops_the_machines_after_it(self):
+        import sbrecovery as rec
+        self.switch_rc, self.switch_state = 1, "rolled-back"
+        self.assertEqual(self.update()[0], 1)
+        st = self.state()
+        self.assertEqual((st["state"], self.rev()), ("rolled_back", self.OLD))
+        now = upd.time.time()
+        self.assertEqual(rec.update_verdict({"update": st}, self.NEW, now, now)[0], "stop")
+        # the next night treehouse-switch refuses that version without trying it: still the same answer
+        self.switch_state = None
+        sb.write_json(self.last, {"state": "rolled-back", "started": 1})
+        self.assertEqual(self.update()[0], 1)
+        self.assertEqual(self.state()["state"], "rolled_back")
+
+    def test_a_build_that_fails_here_doesnt_stop_the_others(self):
+        import sbrecovery as rec
+        self.switch_rc, self.switch_state = 1, None
+        self.assertEqual(self.update()[0], 1)
+        st = self.state()
+        self.assertEqual((st["state"], self.rev()), ("failed", self.OLD))
+        self.assertNotIn("switched back", st["error"])
+        now = upd.time.time()
+        self.assertEqual(rec.update_verdict({"update": st}, self.NEW, now, now)[0], "go")
+
+
 class LineTests(unittest.TestCase):
     def test_main_is_the_nixos_line(self):
         self.assertEqual(LINE, "nixos")
