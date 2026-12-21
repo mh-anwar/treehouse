@@ -26,6 +26,7 @@ import os
 import pwd
 import re
 import selectors
+import shutil
 import subprocess
 import sys
 import time
@@ -160,8 +161,10 @@ def t3_accounts(cfg, users):
         if os.path.exists(os.path.join(pw.pw_dir, ".config", "systemd", "user", "sb-t3.socket")):
             out[name] = pw
     own = sb.owner_account(cfg)
-    if own and own.pw_name not in out and any(os.path.exists(os.path.join(own.pw_dir, ".config", "systemd", "user", u))
-                                              for u in ("sb-t3.socket", "t3code.service")):
+    # the owner's: also on a new machine where they never had a T3 (their tick sets up `box t3` for them)
+    if own and own.pw_name not in out and (shutil.which("t3") or any(
+            os.path.exists(os.path.join(own.pw_dir, ".config", "systemd", "user", u))
+            for u in ("sb-t3.socket", "t3code.service"))):
         out[own.pw_name] = own
     for pw in former_owners(cfg, own, users):  # their T3 still holds the owner's port: their tick gives it up
         out.setdefault(pw.pw_name, pw)

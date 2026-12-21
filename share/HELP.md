@@ -131,7 +131,8 @@ shallow 5 s / 18 MB.
 @@ servers
 - `box serve add NAME --about "<what it does>" --important|--safe-to-stop [--keep-running] [--hackathon-pause]
   [--project P] [--port P] [--url URL] -- COMMAND...`, run inside the project folder. Survives logout and reboots,
-  restarts on crash. The port is in `$PORT` (your range: {ports}). Listen on `0.0.0.0`.
+  restarts on crash. The port is in `$PORT` ({port_range}). Listen on `0.0.0.0`. An argument that is exactly
+  `$PORT` is filled in; inside a longer one (`--port=$PORT`) it isn't, so run it through `sh -c '... $PORT'`.
 - Always fill in what it is, because people (and the owner) look at the machine and must be able to tell:
   - `--about`: one plain sentence saying what it does and who uses it ("Telegram bot for the study group"),
     not how it's built. Required.
@@ -147,7 +148,7 @@ shallow 5 s / 18 MB.
 - Manage: `box serve logs NAME`, `box serve restart|stop|start|rm NAME`. A keep-running server only stops with
   `box serve stop NAME --force`, and only when its owner asked.
 - The user also sees and controls these on their page {portal} (Servers tab), with Keep running and hackathon buttons.
-- Their T3 isn't one of these (it starts when they open it). Ports {t3_ports} are its: don't use them.
+- Their T3 isn't one of these (it starts when they open it). {t3_ports_line}
 - Never from a temporary folder (a T3 worktree under ~/.t3/worktrees, /tmp): it gets deleted and the server then
   fails for good. `box serve add` runs it from ~ instead, or refuses when the code itself lives there.
 - While a server exists its project folder is never archived; `box serve rm` removes that protection.
@@ -428,13 +429,13 @@ Machines are often out of reach, so the network comes back by itself; nobody nee
   box or the network keeps dropping, tell the user what it says.
 
 @@ docker
-Docker runs rootless here: your own Docker daemon, under your account and your limits. No sudo, no docker group.
+{docker_missing}Docker runs rootless here: your own Docker daemon, under your account and your limits. No sudo, no docker group.
 - First time only: `dockerd-rootless-setuptool.sh install` (sets up a user service), then
   `systemctl --user enable --now docker`. Before the first container, write `{{"log-driver": "local"}}` to
   `~/.config/docker/daemon.json`: Docker's default log never rotates (a chatty database logs ~85 MB a day forever);
   `local` keeps 100 MB per container, compressed. Applies to containers created after a Docker restart. Check with `docker info` (it should say `rootless`).
 - Every shell/agent session: `export DOCKER_HOST=unix:///run/user/$(id -u)/docker.sock` (put it in `~/.bashrc`).
-- Published ports must be in your range ({ports}); bind them on `0.0.0.0` like any server. Ports under 1024 don't work.
+- Published ports: {port_range}; bind them on `0.0.0.0` like any server. Ports under 1024 don't work.
 - Images live in `~/.local/share/docker` and count toward your disk budget. Prune (`docker image prune`) only when
   the user asks or you're over budget. Never `docker system prune` (it deletes stopped databases' containers) and never
   anything with `--volumes` (it deletes their data). The weekly cleanup already clears old build cache and untagged

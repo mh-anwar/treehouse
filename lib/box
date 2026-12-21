@@ -808,6 +808,9 @@ def keep_lines(keep):
     return ["Restart=always", "RestartSec=5", "ManagedOOMPreference=omit"] if keep else ["Restart=on-failure", "RestartSec=5"]
 
 
+PORT_ARGS = ("$PORT", "${PORT}")
+
+
 def serve_unit_text(name, wd, port, cmd, meta):
     body = ["[Unit]", f"Description={sd_escape(sbrunning.meta_value(meta.get('about') or 'box serve ' + name, 200))}",
             *meta_lines(meta), "StartLimitIntervalSec=600", "StartLimitBurst=10", "",
@@ -815,7 +818,10 @@ def serve_unit_text(name, wd, port, cmd, meta):
             f"Environment=PATH={sd_escape(os.environ.get('PATH', '/usr/bin:/bin'))}"]
     if port is not None:
         body.append(f"Environment=PORT={port}")
-    body += [f"ExecStart={sd_escape(shlex.join(cmd))}", *keep_lines(meta.get("keep")),
+    # an argument that is exactly $PORT or ${PORT} is left for systemd to fill in (from Environment=PORT); anything
+    # else is passed as written ($ doubled), so `--port=$PORT` needs `sh -c` (box help servers)
+    exec_line = " ".join("${PORT}" if port is not None and x in PORT_ARGS else sd_escape(shlex.quote(x)) for x in cmd)
+    body += [f"ExecStart={exec_line}", *keep_lines(meta.get("keep")),
              "", "[Install]", "WantedBy=default.target", ""]
     return "\n".join(body)
 
@@ -967,6 +973,9 @@ def cmd_serve(a):
             print(why, file=sys.stderr)
         r = ports()
         port = o.port
+        if not r and port is None and any("$PORT" in x or "${PORT}" in x for x in cmd):
+            sys.exit("This account has no fixed port range, so there's no $PORT to give: pick a free port (`ss -ltn` "
+                     f"lists the ones in use) and add it: box serve add {a.name} --port N ...")
         if r and port is None:
             port = next((p for p in range(r[0] + 1, r[1]) if not port_in_use(p)), None)  # first+last: T3
         if r and port in r:
@@ -1345,11 +1354,29 @@ def more_tools_text():
             "requests`).\n  Also DuckDB (SQL on CSV/Parquet/JSON files), actionlint and typos.")
 
 
+def docker_rootless():
+    """Docker's rootless setup tool is on the PATH (Docker's docker-ce-rootless-extras package)."""
+    return bool(shutil.which("dockerd-rootless-setuptool.sh"))
+
+
 def rule_fields(tl="", extras=(), nt=""):
     """Values for the {placeholders} in AGENTS.md (always loaded) and HELP.md (`box help`, on demand)."""
     lim = my_limits()
     r = ports() or (0, 0)
+    owner_t3 = None
+    if ME.pw_name in sb.admin_users(CFG):
+        owner_t3 = str(CFG.get("OWNER_T3_PORT") or "").strip() or "3773"
+        owner_t3 = owner_t3 if owner_t3.isdigit() else "3773"
     return dict(
+        docker_rule=("Docker works rootless: `box help docker`." if docker_rootless() else
+                     "Docker isn't installed on this machine yet: `box help docker`."),
+        docker_missing=("" if docker_rootless() else
+                        "Docker isn't installed on this machine yet. Ask for it with `box request \"install Docker "
+                        "with its rootless extras\"` (or the owner installs it); then this applies:\n"),
+        port_range=(f"your range: {r[0]}-{r[1]}" if r != (0, 0) else
+                    "this account has no fixed range: pick a free port with `ss -ltn` and pass `--port N`"),
+        t3_ports_line=(f"Ports {r[0]} and {r[1]} are its: don't use them." if r != (0, 0) else
+                       f"Port {owner_t3} is its: don't use it." if owner_t3 else ""),
         host=machine_name(), ip=sb.tailscale_ip4() or socket.gethostname(), user=ME.pw_name, machines=machines_text(),
         mem_high=lim["MEMORY_HIGH"], mem_max=size_text(lim["MEMORY_MAX"]), tasks=lim["TASKS_MAX"],
         mem_low=size_text(lim.get("MEMORY_LOW")) or size_text(lim["MEMORY_MAX"]),
@@ -2440,6 +2467,7 @@ def owner_t3():
 def cmd_t3(a):
     if a.action == "versions":
         return t3_versions(a)
+    owner_t3_fresh()
     own = owner_t3() if is_t3_owner() and not t3_ports() else None
     if own or (is_t3_owner() and not t3_ports()):  # the owner's T3 still runs as T3's own t3code.service
         host, port = own or (sb.tailscale_ip4() or "127.0.0.1", owner_t3_ports()[0])
@@ -2685,6 +2713,21 @@ def t3_running_version():
     return v if sb.T3_VERSION_RE.fullmatch(v) else ""
 
 
+def owner_t3_fresh():
+    """A new machine's owner never had T3's own t3code.service (nothing to move): their T3 runs under `box t3` from
+    the start, like a friend's, on OWNER_T3_PORT. Marks it so, once; True when it did. Not while a T3 already runs
+    as this account or anything holds the owner's T3 ports: an owner who runs T3 some other way keeps it (the socket
+    couldn't bind now and would take the port from it at the next restart)."""
+    if (not is_t3_owner() or os.path.exists(T3_MANAGED_MARK) or os.path.exists(T3_RETIRED_MARK)
+            or t3_old_installed() or not shutil.which("t3")):
+        return False
+    if t3_runtime_info() or any(sb.tcp_listening(p) for p in owner_t3_ports()):
+        return False
+    os.makedirs(os.path.dirname(T3_MANAGED_MARK), exist_ok=True)
+    open(T3_MANAGED_MARK, "a").close()
+    return True
+
+
 def t3_old_installed():
     return os.path.exists(os.path.join(UNIT_DIR, T3_OLD))
 
@@ -2873,6 +2916,12 @@ def t3_tick(plan, now=None):
            "idle_min": 0, "owner": is_t3_owner()}
     if not shutil.which("t3") or not sb.tailscale_ip4():
         return out
+    if owner_t3_fresh():   # a new machine: the owner's T3 starts out under `box t3`, waking on its port
+        host, _port, env = t3_env()
+        t3_write_units(host, env)
+        sctl("daemon-reload", capture=True)
+        sctl("enable", "--now", T3_SOCKET, capture=True)
+        out["action"], out["why"] = "set-up", "the owner's T3 runs under box t3 from the start"
     st = sb.read_json(T3_TICK_STATE, {}) or {}
     work, last_work, last_client = t3_db_work(now=now)
     work += t3_proc_work()

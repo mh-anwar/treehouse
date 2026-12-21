@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Remove sharedbox's services and files. Friend accounts and their homes are KEPT
-# unless --remove-users is given. Never touches sshd or tailscaled. Networking: only the Wi-Fi goes back from
+# unless --remove-users is given. Never restarts sshd or tailscaled (treehouse's sshd drop-in and PAM tweak are taken back; they apply at sshd's next start). Networking: only the Wi-Fi goes back from
 # treehouse's any-dongle config to netplan's (kept as it is if that would leave the box offline).
 #
 #   sudo ./uninstall.sh [--remove-users]
@@ -93,6 +93,13 @@ for u in /etc/systemd/system/sb-shared-*.service; do
     [[ -e $u ]] && systemctl disable --now "$(basename "$u")" 2>/dev/null || true
 done
 rm -f /etc/systemd/system/sb-shared-*.service /etc/systemd/system/sharedbox-shared.slice
+# every treehouse unit, read from what's there rather than a list kept by hand (the health timers, the Telegram bot
+# and the tune service were missed that way); the Wi-Fi unit was settled above
+for f in /etc/systemd/system/sharedbox-*.service /etc/systemd/system/sharedbox-*.timer /etc/systemd/system/sharedbox-*.path; do
+    [[ -e $f ]] || continue
+    [[ $(basename "$f") == sharedbox-wifi@.service ]] && continue
+    systemctl disable --now "$(basename "$f")" 2>/dev/null || true
+done
 rm -f /etc/systemd/system/sharedbox-*.{service,timer,path}
 rm -f /etc/systemd/system/heavy.slice /run/lock/treehouse-docker-jobs.lock
 rm -rf /etc/systemd/system/sharedbox-gate.service.d
@@ -102,10 +109,22 @@ fi
 # apt timer drop-ins exist only on Debian/Ubuntu (install.sh adds nothing like it on Arch); no-ops elsewhere
 rm -f /etc/systemd/system/apt-daily.timer.d/sharedbox.conf /etc/systemd/system/apt-daily-upgrade.timer.d/sharedbox.conf
 rmdir /etc/systemd/system/apt-daily.timer.d /etc/systemd/system/apt-daily-upgrade.timer.d 2>/dev/null || true
+# epmd local-only drop-in (install.sh, full profile's Erlang): Erlang stays installed, so its socket goes back to
+# the package's own listen addresses at the next restart
+rm -f /etc/systemd/system/epmd.socket.d/60-sharedbox.conf
+rmdir /etc/systemd/system/epmd.socket.d 2>/dev/null || true
 rm -f /etc/systemd/system/user.slice.d/60-sharedbox.conf /etc/systemd/system/user@.service.d/60-sharedbox-oomd.conf \
     /etc/systemd/oomd.conf.d/60-sharedbox.conf
 rmdir /etc/systemd/system/user.slice.d /etc/systemd/system/user@.service.d /etc/systemd/oomd.conf.d 2>/dev/null || true
+# the admins' own limits (friends' stay, as said below): the owner isn't left capped by a machine-wide setting
+ADMINS=$(sed -n 's/^ADMIN_USERS=//p' /etc/sharedbox/sharedbox.conf 2>/dev/null | tail -1 | tr ',' ' ')
+for u in $ADMINS; do
+    uid=$(id -u "$u" 2>/dev/null) || continue
+    rm -f "/etc/systemd/system/user-$uid.slice.d/60-sharedbox.conf"
+    rmdir "/etc/systemd/system/user-$uid.slice.d" 2>/dev/null || true
+done
 systemctl daemon-reload
+systemctl reset-failed 'sharedbox-*' 2>/dev/null || true
 systemctl try-restart systemd-oomd 2>/dev/null || true
 if systemctl cat apt-daily-upgrade.timer >/dev/null 2>&1; then
     systemctl restart apt-daily.timer apt-daily-upgrade.timer 2>/dev/null || true   # back to Ubuntu's schedule
@@ -122,7 +141,13 @@ if [[ -f /usr/lib/sharedbox/sbhooks.py ]]; then
         fi
     done < <(getent passwd)
 fi
+# every file `sharedbox-tune apply` wrote (sshd and PAM tweaks, limits, the watchdog, udev rules, GRUB drop-ins,
+# journald, earlyoom's defaults, environment files): taken back while the tool is still here
+if [[ -x /usr/lib/sharedbox/sharedbox-tune ]]; then
+    /usr/lib/sharedbox/sharedbox-tune revert || echo "warning: some tuning could not be taken back" >&2
+fi
 rm -rf /usr/lib/sharedbox /usr/share/sharedbox
+rm -rf /var/cache/restic-serve /var/lib/sharedbox-backup-serve   # the keeper's cache and htpasswd (rebuilt from /etc/sharedbox)
 # test/build container limit and `heavy`: only our own links go (someone's own file there stays)
 for n in docker heavy; do
     [[ $(readlink "/usr/local/bin/$n" 2>/dev/null) == /usr/lib/sharedbox/* ]] && rm -f "/usr/local/bin/$n"
@@ -132,3 +157,4 @@ rm -f /usr/local/bin/box /usr/local/sbin/sharedbox-admin /usr/local/sbin/sharedb
 echo "if you turned on the public front door: sudo tailscale funnel --https=443 off   (not done here; tailscaled is never touched)"
 echo "Cloudflare mode: the tunnel, DNS record and Access app stay in your Cloudflare account (delete them in the dashboard); cloudflared stays installed"
 echo "removed. Kept: system packages and agents installed by sharedbox-tools, /etc/sharedbox, /var/lib/sharedbox (archives, registry), friend accounts and their limit drop-ins, shared servers' code in /srv/shared and the sbshared user."
+echo "Not put back: snapd, if treehouse removed it (sudo apt install snapd brings it back), and the git defaults in /etc/gitconfig. Kernel and boot settings go back to the distro's at the next restart."
