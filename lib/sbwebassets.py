@@ -88,7 +88,7 @@ button.busy::before{content:"";width:12px;height:12px;border:2px solid currentCo
 .start .card{border:0;background:none;padding:0;margin:0}.start .note{margin:0 0 12px;background:var(--inset)}
 .start textarea.prompt{height:auto;min-height:120px;resize:vertical}.byhand{margin:12px 0 0}.byhand>summary{cursor:pointer;color:var(--mut);font-size:14px;padding:4px 0}
 .copyrow{display:flex;gap:8px;align-items:center}.copyrow input{flex:1 1 auto;min-width:0;margin:0}.copyrow button{margin:0;flex:none}
-.narrow{display:none}@media (max-width:560px){.start .narrow{display:block}.start .wide{display:none}}input.mono{font-size:12.5px}
+input.mono{font-size:12.5px}
 .greet{margin:0 0 16px;color:var(--mut)}
 /* the "you" strip */
 .you{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:4px 24px}
@@ -123,7 +123,6 @@ details.sec>summary .sub{font-weight:400;margin-left:auto;margin-right:16px}
 .tabs a{display:inline-flex;align-items:center;min-height:40px;padding:0 12px;margin-bottom:-1px;color:var(--mut);text-decoration:none;font-size:14px;border-bottom:2px solid transparent;white-space:nowrap}
 .tabs a:hover{color:var(--fg)}.tabs a:focus-visible{outline-offset:-2px}
 .tabs a.on{color:var(--fg);border-bottom-color:var(--acc);font-weight:500}.tabs a .pill{margin-left:6px;font-size:11px;padding:0 6px}
-.admin-h{display:flex;align-items:baseline;gap:8px;margin:40px 0 0}.admin-h h2{margin:0}
 .tabs+h2{margin-top:0}
 .fhero{border:1px solid var(--line);border-radius:10px;padding:20px;margin:0 0 24px;background:var(--panel)}.fhero h2{margin-top:0}.fp{margin:0;font-weight:600;color:var(--fg)}.fm{margin:4px 0 0;color:var(--mut);font-size:14px}.steps{margin:16px 0 8px;padding-left:22px}.steps li{margin:0 0 12px;padding-left:4px}.steps li .btn,.steps li button{margin-top:0}.fg{margin:32px 0 4px;font-size:12px;font-weight:500;text-transform:uppercase;letter-spacing:.05em;color:var(--mut)}.inv{display:flex!important;flex-wrap:wrap;gap:8px;align-items:center;margin:4px 0}.inv input{width:auto;flex:1 1 220px;max-width:300px;margin:0}.inv input.short{flex:1 1 140px;max-width:180px}.inv button{margin:0}.flist{display:grid;gap:0}.frow{display:grid;grid-template-columns:160px 1fr;gap:16px;padding:16px 0;border-top:1px solid var(--line)}.fl{font-weight:500;color:var(--mut);font-size:13px;padding-top:2px}@media(max-width:560px){.frow{grid-template-columns:1fr;gap:4px}}
 .tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:12px}
@@ -216,7 +215,6 @@ form.team .two{gap:0 12px}form.team button{margin-top:12px}
 @media(max-width:560px){.qr{display:none}}
 .warnsec{border-color:var(--warnb)}.warnsec p{margin:0}.warnsec>*+*{margin-top:8px}
 .note.hk-on{border-color:var(--okb)}.note.hk-on .ic{width:8px;height:8px;background:var(--ok)}
-details.usage>summary .sub{font-weight:400}details.usage .you{margin-top:8px}
 .rows .a{display:flex;flex-wrap:wrap;gap:8px}
 .line.btns{display:flex;flex-wrap:wrap;gap:8px;align-items:flex-start}.line.btns>.btn,.line.btns>form>button,.line.btns summary{margin-top:8px}
 details.appd>summary{list-style:none}details.appd>summary::-webkit-details-marker{display:none}

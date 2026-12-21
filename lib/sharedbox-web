@@ -340,21 +340,10 @@ class Handler(BaseHTTPRequestHandler):
             op = form.get("op", "")
             kw = {"op": op}
             if op == "on":
-                hours = form.get("hours", "").strip()
-                if hours:
-                    try:
-                        h = float(hours)
-                        if not 0 < h <= 24 * 7:
-                            raise ValueError
-                    except ValueError:
-                        return self.after_post(ip, who, name, rec, {"ok": False, "error": "hours must be 1 to 168",
-                                                                    "_view": "hackathon"})
-                    kw["until"] = time.strftime("%Y-%m-%d %H:%M", time.localtime(time.time() + h * 3600))
-                else:  # <input type=datetime-local> sends 2026-11-15T18:00
-                    kw["until"] = form.get("until", "").strip().replace("T", " ")[:16]
-                    if not kw["until"]:
-                        return self.after_post(ip, who, name, rec, {"ok": False, "error": "Pick when hackathon mode "
-                                                                    "ends.", "_view": "hackathon"})
+                kw["until"] = form.get("until", "").strip().replace("T", " ")[:16]  # datetime-local: 2026-11-15T18:00
+                if not kw["until"]:
+                    return self.after_post(ip, who, name, rec, {"ok": False, "error": "Pick when hackathon mode ends.",
+                                                                "_view": "hackathon"})
                 kw["users"] = " ".join(n for n in sorted(sb.friend_users()) if form.get(f"hu_{n}") == "1")
             elif op != "off":
                 return self.after_post(ip, who, name, rec, {"ok": False, "error": "unknown action", "_view": "hackathon"})

@@ -171,7 +171,7 @@ EVENT_TEXT = {
 EVENT_INTERNAL = {"msg"}
 
 
-def event_text(ev, show_email=True):
+def event_text(ev):
     """One events.jsonl line as a plain sentence (owner's log, and each friend's own activity)."""
     e = html.escape
     kind = str(ev.get("kind") or "?")
@@ -181,9 +181,6 @@ def event_text(ev, show_email=True):
     tpl = EVENT_TEXT.get(kind)
     fields = {k: (" ".join(map(str, v)) if isinstance(v, list) else str(v)) for k, v in ev.items()
               if k not in ("ts", "kind") and v not in (None, "", [], {})}
-    if not show_email:
-        fields.pop("email", None)
-        fields.pop("login", None)
     actor = str(ev.get("user") or "")
     fields["user"] = actor if actor and actor not in ("box", "root", "sharedbox") else (
         "the owner" if kind.startswith(("invite", "user_", "limits", "hackathon_set", "reboot_hold_set", "boxes"))
@@ -215,7 +212,7 @@ def own_events(name, n=8):
                 continue
             last_sig = sig
             out.append(f"<li><span class='mut'>{html.escape(ago_text(ev.get('ts', 0)))}</span> · "
-                       f"{event_text(ev, show_email=True)}</li>")
+                       f"{event_text(ev)}</li>")
             if len(out) >= n:
                 break
     return out

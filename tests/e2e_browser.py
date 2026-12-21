@@ -886,7 +886,7 @@ for _ in range(100):
 
 # ---------------- the browser ----------------
 
-FAILS, NOTES = [], []
+FAILS = []
 VISITED = set()
 
 

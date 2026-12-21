@@ -8,7 +8,8 @@ which only reaches a running T3 server after a restart. Inside:
   NOTES.md      decisions and context every agent reads first (anyone edits it)
   STATUS.md     the comms crew's rolling brief for the humans
   repo.git      shared bare repo (each member clones it; one worktree/branch per agent)
-  team.json     members (root-owned, read-only for members)
+
+Who is on the team is in root's own state folder (meta_path), never in the team folder, which members can write.
 
 Agents use one-shot CLI calls (`box team post|task|claim|done|board|wait ...`). Appends take an flock on
 board.jsonl, so ids are sequential and a claim can't race another claim. `box team wait` blocks in inotify
@@ -51,7 +52,7 @@ import time
 NAME_RE = re.compile(r"^[a-z][a-z0-9-]{1,30}$")
 USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 LABEL_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,40}$")
-BOARD, NOTES, STATUS, META, REPO = "board.jsonl", "NOTES.md", "STATUS.md", "team.json", "repo.git"
+BOARD, NOTES, STATUS, REPO = "board.jsonl", "NOTES.md", "STATUS.md", "repo.git"
 TYPES = ("msg", "task", "claim", "progress", "done", "release", "blocked", "lock", "unlock", "decision", "brief")
 MAX_TEXT = 4000
 CREW_DIR = os.path.join(os.environ.get("SHAREDBOX_SHARE", "/usr/share/sharedbox"), "team", "crew")
@@ -275,7 +276,7 @@ def tasks_by(events, user, label=""):
 
 # ---------- inotify (ctypes, no polling) ----------
 
-IN_MODIFY, IN_CLOSE_WRITE, IN_MOVED_TO, IN_CREATE = 0x2, 0x8, 0x80, 0x100
+IN_MODIFY, IN_MOVED_TO, IN_CREATE = 0x2, 0x80, 0x100
 _libc = None
 
 
@@ -362,7 +363,7 @@ def fmt_event(ev, now=None):
 
 
 def summary(name, cfg=None, recent=15):
-    """JSON-able snapshot for the dashboard (sharedbox-web may call sbteam.summary(team))."""
+    """JSON-able snapshot: `box team summary` and `box team board --json`."""
     d = os.path.join(teams_dir(cfg), name)
     events, _ = read_events(d)
     st = fold(events)
@@ -1162,11 +1163,9 @@ def main(argv, cfg, request=None):
                     "members": [m for m in re.split(r"[\s,]+", getattr(a, "members", "")) if m]})
         out(res, res["message"])
         return 0
-    simple = {"post": ("msg", {}), "task": ("task", {}), "decide": ("decision", {}), "brief": ("brief", {}),
-              "claim": ("claim", {}), "progress": ("progress", {}), "done": ("done", {}),
-              "blocked": ("blocked", {}), "release": ("release", {}), "lock": ("lock", {}), "unlock": ("unlock", {})}
-    if a.cmd in simple:
-        ev = {"type": simple[a.cmd][0], "by": user, "as": label}
+    event_type = {"post": "msg", "decide": "decision"}.get(a.cmd, a.cmd)  # the others are named after their event
+    if event_type in TYPES:
+        ev = {"type": event_type, "by": user, "as": label}
         for k in ("text", "to", "path"):
             if getattr(a, k, None):
                 ev[k] = getattr(a, k)

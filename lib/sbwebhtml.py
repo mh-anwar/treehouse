@@ -48,13 +48,6 @@ def archive_text():
             "Nothing here is backed up, so use git.")
 
 
-def cores(pct):
-    try:
-        return f"{float(str(pct).rstrip('%')) / 100:g}"
-    except ValueError:
-        return str(pct)
-
-
 def size(n):
     """"9.6 GB" with a no-break space: a number and its unit never split across lines."""
     return sb.size_text(n).replace(" ", "\u00a0")
