@@ -35,7 +35,7 @@ one has clearly more room (1.5x, with at least 1 core-equivalent more). Sharding
 pays off: it adds its share of capacity. With matched boxes, sharded suites finish in roughly half the time.
 Tell treehouse about a slower box with `BOX_SPEED="oakbox=0.45"` in sharedbox.conf.
 
-## What's built (lib/sbmulti.py, hooked into lib/box)
+## What's built (lib/sbmulti.py, hooked into `box`)
 
 `box boxes [--json]`: one line per box: cpus, load, level, mem, disk, "room" (free cores x speed, cut when
 the box is busy, mem >= 90% or disk < 5%), and whether *you* can SSH there. Load comes from the existing
@@ -79,13 +79,11 @@ HostName is the box's IP (e.g. an owner's `Host oakbox` alias for a differently 
 Tests: `tests/test_multi.py` covers scoring, the pick margin, the shard plan, identity, rsync argv, the prep
 key, and the remote script, run with local `sh`, including its exit code and kill-on-stdin-close.
 
-## What's needed at deploy
+## What each box needs
 
-1. `install.sh` copies `lib/sbmulti.py` (one line, added). Deploy to both boxes as usual.
-2. Optional: `BOX_SPEED=oakbox=0.45` in /etc/sharedbox/sharedbox.conf on both boxes.
-3. Owner: works with an `ssh oakbox` alias in ~/.ssh/config. Friends: federation ("Accounts across boxes") gives them
+1. `BOXES` naming every box (`box friends boxes "NAME=IP NAME=IP"`); optional: `BOX_SPEED=oakbox=0.45` on every box.
+2. Owner: works with an `ssh oakbox` alias in ~/.ssh/config. Friends: federation ("Accounts across boxes") gives them
    the account and keys on the other box. Until then `box run` runs here for them.
-4. Agents learn it from `box help boxes` (a short paragraph is added to share/HELP.md).
 
 ## Accounts across boxes
 
@@ -111,8 +109,7 @@ Mirroring (a)'s *result* (same UID, groups, limits, port block) with (d)'s *tran
   primary; a secondary refuses `box invite`/signups with a pointer to the primary.
 - Every box has a root-only signing key `/etc/sharedbox/fed/box_ed25519` (`sharedbox-admin fed-init`, run by
   install.sh) and an `allowed_signers` file of the boxes it trusts (`fed-key` on one box prints a line,
-  `fed-trust '<line>'` on the other). This is the only manual step, once per pair of boxes, done by the owner's
-  agent with sudo.
+  `fed-trust '<line>'` on the other; since "Key exchange is automatic" below, only needed after a key changed).
 - `sharedbox-fed.timer` (every 5 min, oneshot `sharedbox-admin fed-sync`) on every box:
   1. Builds this box's roster: each friend's name, uid, status, limits, home box, their per-user box-to-box
      public key (`~/.ssh/id_treehouse`, made as the user on first use) and, on the home box only, the keys
@@ -166,16 +163,13 @@ Limits, janitor, tick, agent rules, `box` CLI: identical code and the same share
 public-site settings). Limits are copied per user. Projects are not shared: git is the source of truth; `box
 run` mirrors are caches, removed by the weekly clean once unused for MIRROR_KEEP_DAYS (7).
 
-### Deploy
+### Setting it up
 
-1. Deploy this branch to both boxes as usual (install.sh installs `sbfed.py`, `sharedbox-fed.timer`, runs
-   `fed-init`).
-2. On oakbox, as root: set `BOX_ROLE=secondary` in /etc/sharedbox/sharedbox.conf.
-3. Key exchange, as root: on birchbox `sharedbox-admin fed-key` -> on oakbox
-   `sharedbox-admin fed-trust '<that line>'`; and the reverse (`fed-key` on oakbox, `fed-trust` on
-   birchbox). Both need BOXES listing both boxes (already true).
-4. `sharedbox-admin fed-sync --force` on birchbox, then oakbox, then birchbox again (or wait 10
-   minutes). `sharedbox-admin fed-status` shows what each side did.
+1. On the new box: `treehouse-setup --join birchbox` (docs/nixos.md section 2) sets `BOX_ROLE=secondary` and `BOXES`.
+2. On birchbox: add the new box to `BOXES` (`box friends boxes`). The boxes then trust each other's keys on first
+   contact ("Key exchange is automatic" below).
+3. Within 10 minutes (or `sharedbox-admin fed-sync --force` on each) the accounts are mirrored.
+   `sharedbox-admin fed-status` shows what each side did.
 
 ### Risks and limits
 

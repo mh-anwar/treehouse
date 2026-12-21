@@ -18,7 +18,7 @@ Turn a spare Linux computer into a fast machine for AI coding agents that you an
 
 ## Get started
 
-On the machine, open Claude Code or Codex and paste this:
+On the machine (NixOS, or Debian/Ubuntu on the older 2.4 line), open Claude Code or Codex and paste this:
 
 ```text
 Set up treehouse on this machine for me: https://github.com/mh-anwar/treehouse
@@ -26,9 +26,8 @@ Clone it to ~/treehouse and follow its AGENTS.md. I should only have to click a 
 ```
 
 Your agent asks you a few questions (which accounts are yours, an email for alerts, how friends connect), sends
-you a Tailscale sign-in link, installs everything and checks that it works. The installer is safe on a machine
-that's already in use: it never touches sshd, Tailscale, the firewall or your network settings, and never
-restarts the machine. `./uninstall.sh` reverses it.
+you a Tailscale sign-in link, installs everything and checks that it works. Your own NixOS configuration stays as it
+is; if the machine stops answering after the change, it goes back to how it was by itself. It restarts once at the end.
 
 ## What you get
 
@@ -60,11 +59,14 @@ The numbers at the top are measured before and after. Built for how agents work:
 
 ## Requirements
 
-A machine with Linux on it. Give treehouse to your agent (above) and it sets up the rest.
+A machine with [NixOS](https://nixos.org/download/) on it. Give treehouse to your agent (above) and it sets up the rest.
+Debian and Ubuntu machines can use the 2.4 line, which gets fixes only, and move to NixOS in place when you like
+([docs/nixos.md](docs/nixos.md)).
 
 ## More
 
-- [INSTALL.md](INSTALL.md): the full install steps your agent follows.
+- [INSTALL.md](INSTALL.md): the full install steps your agent follows. [docs/nixos.md](docs/nixos.md): how treehouse works
+  on NixOS.
 - [docs/multibox.md](docs/multibox.md): linking several machines. [docs/laptop.md](docs/laptop.md): what an agent can suggest to make your own laptop faster. [docs/glossary.md](docs/glossary.md): the words
   treehouse uses.
 - [share/HELP.md](share/HELP.md): what `box help` tells agents, topic by topic.
@@ -74,7 +76,7 @@ A machine with Linux on it. Give treehouse to your agent (above) and it sets up 
 
 ## What it sends
 
-On the first install, the installer downloads one empty file from this repo, so the project can count installs.
+On the first start, treehouse downloads one empty file from this repo, so the project can count installs.
 If treehouse fails, your agent reports the bug here as a GitHub issue, with names, addresses and secrets removed
 (`UPSTREAM_ISSUES=off` in the settings turns that off). Nothing else leaves your machine.
 

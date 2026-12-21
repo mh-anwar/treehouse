@@ -5,14 +5,14 @@ No build step, no dependencies to install.
 
 ## Ground rules
 
-- **Never break a live box.** The installer must stay additive and idempotent. It must never restart or
-  edit sshd, tailscaled, networking or the firewall, and never reboot.
+- **Never break a live box.** `install.sh` (run at every boot and switch, docs/nixos.md section 4) must stay idempotent.
+  It must never restart or edit sshd, tailscaled, networking or the firewall, and never reboot.
 - **Root does as little as possible.** Anything that touches a friend's files runs *as that friend*
   (`setpriv`), never as root.
 - **Friends are non-technical by default.** If a feature needs a terminal, it also needs a browser path
   or an agent path.
 - **Stdlib only** in `lib/`. If you really need a dependency, open an issue first.
-- **Both distros.** Package work goes through `lib/sbdistro.py`; don't call `apt` or `pacman` directly.
+- **NixOS only on main.** Packages, units and kernel settings belong in `nix/`. Debian/Ubuntu fixes go to `release/2.4`.
 
 ## Checking your change
 
@@ -23,17 +23,17 @@ python3 -m unittest discover -s tests   # stdlib-only unit tests, no root or net
 python3 tests/e2e_gate.py .              # the real gate against fake logins and backends
 # the real gate + web pages in Chromium: every link, button and form, per persona (--quick: one level deep)
 uv run --no-project --with playwright python tests/e2e_browser.py . --shots /tmp/shots
-sudo ./install.sh            # dry run: read what it would do
+nix flake check                          # evaluation check and the NixOS VM tests (docs/nixos.md section 9)
+sudo ./install.sh --state-only           # on a treehouse machine, a dry run: read what it would do
 ```
 
-Then test on a throwaway VM (Ubuntu 24.04 or Arch) with `--apply`, and walk through the
-join page with a second Tailscale account.
+Then test on a throwaway NixOS VM, and walk through the join page with a second Tailscale account.
 
 ## Commits and PRs
 
 - One logical change per commit, with the subject prefixed by area: `web:`, `box:`, `admin:`,
   `janitor:`, `tools:`, `install:`, `rules:`, `docs:`.
-- Say in the PR what you tested and on which distro.
+- Say in the PR what you tested and where.
 - A PR description is a durable record: what was built, removed and changed (a before -> after table for anything
   people see), the reason for each decision, how it was tested, known limits and follow-ups.
 - Give reasons, not people: write the technical or product reason for a decision. Never write "the owner wanted",
