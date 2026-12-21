@@ -273,6 +273,11 @@ in
           rm -f ${config.boot.loader.efi.efiSysMountPoint}/treehouse/rescue-resets
         '';
       };
+      # systemd-bless-boot runs once per boot: it renames the booted entry from nixos-X+N-M.conf to nixos-X.conf.
+      # A switch that changes its unit would restart it, and the second run fails ("Can't find boot counter source
+      # file"; the file was already renamed, or replaced by the new version's entries), leaving a failed unit on a
+      # healthy machine. Blessing is per boot, never per switch.
+      systemd.services.systemd-bless-boot.restartIfChanged = false;
       systemd.services.treehouse-trial-reboot = {
         description = "Reboot a trial boot that failed its health gate";
         unitConfig.ConditionPathExists = bootCountVar;
