@@ -5,6 +5,7 @@ Run: python3 -m unittest tests/test_team.py   (no root; uses a temp dir as the t
 
 import multiprocessing
 import os
+import shutil
 import sys
 import tempfile
 import threading
@@ -22,6 +23,11 @@ ME = sbteam.me()
 def _hammer(tdir, n, tag):
     for i in range(n):
         sbteam.append(tdir, {"type": "msg", "by": ME, "as": tag, "text": f"{tag}-{i}"})
+
+
+# lock_repo sets ACLs; a machine without the acl package (a fresh image before its first full install) has no setfacl.
+# The updater runs this suite before installing, so these must skip there, not fail and block the update.
+needs_setfacl = unittest.skipUnless(shutil.which("setfacl"), "setfacl (package acl) isn't installed")
 
 
 class TeamTest(unittest.TestCase):
@@ -84,6 +90,7 @@ class TeamTest(unittest.TestCase):
                             k("task #13 claimed by a has had no update for 23m"))
         self.assertEqual(k("box is busy (load 3.21)"), k("box is busy (load 7.0)"))
 
+    @needs_setfacl
     def test_the_repo_s_hooks_and_config_are_root_s_and_rewritten(self):
         """A member who could write repo.git/hooks or config could run code as every teammate who pushes."""
         import shutil
@@ -112,6 +119,7 @@ class TeamTest(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--add-dir") + 1], self.tdir)
         self.assertEqual(cmd[cmd.index("--disallowedTools") + 1], "Skill")
 
+    @needs_setfacl
     def test_nothing_at_the_repo_s_top_can_point_git_elsewhere(self):
         """A `commondir` makes git read config and hooks from the repo it names (a push ran that repo's pre-receive),
         `.git` is tried before the repo itself, and a link isn't the repo's own: lock_repo keeps only what a bare repo
@@ -150,6 +158,7 @@ class TeamTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn("EVIL", r.stderr)
 
+    @needs_setfacl
     def test_members_can_write_inside_the_repo_s_folders_not_only_at_their_top(self):
         """setfacl -R on a bare /proc/self/fd/N link changes only that folder: pushes then failed at refs/heads/x.lock
         or moving a pack into objects/pack."""
@@ -167,6 +176,7 @@ class TeamTest(unittest.TestCase):
         acl = subprocess.run(["getfacl", "-p", repo], capture_output=True, text=True).stdout
         self.assertIn("user:nobody:r-x", acl)
 
+    @needs_setfacl
     def test_a_new_repo_deletes_branches_with_its_top_read_only(self):
         """The files ref format creates packed-refs.lock at the top to delete a branch, which members can't write;
         new repos keep refs in reftable where git has it (and their config must say so)."""
