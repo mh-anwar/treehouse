@@ -1,5 +1,5 @@
 """Remote recovery (lib/sbrecovery.py, lib/sharedbox-recovery): the boot-chain check, GRUB fallback, restarts one
-at a time, alerts, recovery SSH. Real boots and failures are tested in VMs (tests/vm)."""
+at a time, alerts, recovery SSH. Real boots and failures are tested in VMs (nix/tests)."""
 
 import importlib.machinery
 import importlib.util
