@@ -44,6 +44,7 @@ import re
 import select
 import shlex
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -199,7 +200,7 @@ def _check(state, ev):
                         f"(box team post --to {k['owner'].split('/')[0]} ...)")
         elif t == "done" and k["state"] == "done":
             return f"task #{k['id']} is already done"
-        elif t in ("release",) and k["owner"] not in (None, who) and k["owner"].split("/")[0] != ev["by"]:
+        elif t == "release" and k["owner"] not in (None, who) and k["owner"].split("/")[0] != ev["by"]:
             return f"task #{k['id']} is claimed by {k['owner']}, not you"
     if t == "lock":
         cur = state["locks"].get(ev.get("path"))
@@ -484,8 +485,20 @@ def _write_at(dfd, name, text):
     os.replace(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
 
 
+def _seal_at(dfd, name):
+    """Make one file in an open folder root's (when this is root) and read-only for everyone else, without following
+    a link."""
+    f = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dfd)
+    try:
+        if os.geteuid() == 0:
+            os.fchown(f, 0, 0)
+        os.fchmod(f, 0o644)
+        _fd_acl(f, ["-b"])
+    finally:
+        os.close(f)
+
+
 def _remove_at(dfd, name):
-    import stat
     if stat.S_ISDIR(os.stat(name, dir_fd=dfd, follow_symlinks=False).st_mode):
         shutil.rmtree(name, dir_fd=dfd)
     else:
@@ -524,7 +537,6 @@ def lock_repo(repo, members, trash=None):
     folder of this account's (root's) is refused (secure_team replaces it). What doesn't belong at the top is moved
     to `trash` (the teams' .trash by default; lfs/, rr-cache/ or worktrees/ from older use stay recoverable), never
     deleted. The immutable flag secure_team sets is cleared while this works. Returns whether it was locked."""
-    import stat
     try:
         fd = os.open(repo, _DIR)
     except OSError:
@@ -540,14 +552,7 @@ def lock_repo(repo, members, trash=None):
             if name in REPO_DIRS and stat.S_ISDIR(st.st_mode):
                 continue
             if name in REPO_FILES and stat.S_ISREG(st.st_mode) and st.st_nlink == 1:
-                f = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
-                try:
-                    if os.geteuid() == 0:
-                        os.fchown(f, 0, 0)
-                    os.fchmod(f, 0o644)
-                    _fd_acl(f, ["-b"])
-                finally:
-                    os.close(f)
+                _seal_at(fd, name)
                 continue
             if moved is None:
                 trash = trash or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(repo))), ".trash")
@@ -570,14 +575,7 @@ def lock_repo(repo, members, trash=None):
                         or e.stat(follow_symlinks=False).st_nlink != 1:
                     _remove_at(hfd, e.name)
                     continue
-                f = os.open(e.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=hfd)
-                try:
-                    if os.geteuid() == 0:
-                        os.fchown(f, 0, 0)
-                    os.fchmod(f, 0o644)
-                    _fd_acl(f, ["-b"])
-                finally:
-                    os.close(f)
+                _seal_at(hfd, e.name)
             _fd_acl(hfd, ["-b"])
             if os.geteuid() == 0:
                 os.fchown(hfd, 0, 0)
@@ -639,7 +637,6 @@ def secure_team(base, name, members):
     root's files by rename then fails, editing in place still works). A repo.git that isn't root's (put there by a
     member) or is missing goes to the trash and an empty locked one takes its place. Returns "" or what was wrong."""
     import sbcommon as sb
-    import stat
     d = os.path.join(base, name)
     trash = os.path.join(base, ".trash")
     dfd = os.open(d, _DIR)
@@ -1085,6 +1082,10 @@ def run_crew(name, tdir, role, agent="claude", model=None, runner=None, max_loop
 
 # ---------- CLI (`box team ...`) ----------
 
+def split_names(s):
+    return [m for m in re.split(r"[\s,]+", s) if m]
+
+
 def main(argv, cfg, request=None):
     p = argparse.ArgumentParser(prog="box team", description="Team mode: a shared board for a team's agents (handy at a hackathon or on any group project).")
     p.add_argument("--team", "-t", help="team name (default: $BOX_TEAM, the folder you're in, or your only team)")
@@ -1145,7 +1146,7 @@ def main(argv, cfg, request=None):
         return 0
     if a.cmd == "create":
         res = root({"action": "team-create", "name": a.name,
-                    "members": [m for m in re.split(r"[\s,]+", a.members) if m]})
+                    "members": split_names(a.members)})
         out(res, res["message"] + "\nnext: box team clone; tell your agents `box team board`")
         return 0
     if a.cmd == "_relay":
@@ -1160,7 +1161,7 @@ def main(argv, cfg, request=None):
     if a.cmd in ("add-member", "remove-member", "rm"):
         act = {"add-member": "team-add", "remove-member": "team-remove", "rm": "team-rm"}[a.cmd]
         res = root({"action": act, "name": name,
-                    "members": [m for m in re.split(r"[\s,]+", getattr(a, "members", "")) if m]})
+                    "members": split_names(getattr(a, "members", ""))})
         out(res, res["message"])
         return 0
     event_type = {"post": "msg", "decide": "decision"}.get(a.cmd, a.cmd)  # the others are named after their event
