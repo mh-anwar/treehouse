@@ -197,15 +197,13 @@ class WiredNic(unittest.TestCase):
 
 
 class AgentLayerOptimizations(unittest.TestCase):
-    """Per-user Node compile cache, Intel EPB + cpuidle teo, rootless Docker pasta,
-    off-peak fstrim (paths and commands faked)."""
+    """Per-user Node compile cache, Intel EPB + cpuidle teo, off-peak fstrim (paths and commands faked)."""
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.saved = (
             tune.subprocess.run, tune.tune_setting, tune.systemd_enabled,
             tune.CACHE_ENV_D, tune.CACHE_PROFILE, tune.EPB_GLOB, tune.CPUIDLE_CUR, tune.CPUIDLE_AVAIL,
-            tune.DOCKER_PASTA_DROPIN, tune.PASTA_BIN, tune.DOCKER_ROOTLESS_BIN,
             tune.FSTRIM_DROPIN,
         )
         j = lambda n: os.path.join(self.tmp, n)  # noqa: E731
@@ -214,15 +212,12 @@ class AgentLayerOptimizations(unittest.TestCase):
         tune.CACHE_ENV_D, tune.CACHE_PROFILE = j("env.d/caches.conf"), j("profile.d/caches.sh")
         tune.EPB_GLOB = j("cpu/cpu*/power/energy_perf_bias")
         tune.CPUIDLE_CUR, tune.CPUIDLE_AVAIL = j("cpuidle/current_governor"), j("cpuidle/available_governors")
-        tune.DOCKER_PASTA_DROPIN = j("systemd/user/docker.service.d/60-sharedbox-pasta.conf")
-        tune.PASTA_BIN, tune.DOCKER_ROOTLESS_BIN = j("bin/pasta"), j("bin/dockerd-rootless.sh")
         tune.FSTRIM_DROPIN = j("systemd/system/fstrim.timer.d/60-sharedbox-offpeak.conf")
 
     def tearDown(self):
         (
             tune.subprocess.run, tune.tune_setting, tune.systemd_enabled,
             tune.CACHE_ENV_D, tune.CACHE_PROFILE, tune.EPB_GLOB, tune.CPUIDLE_CUR, tune.CPUIDLE_AVAIL,
-            tune.DOCKER_PASTA_DROPIN, tune.PASTA_BIN, tune.DOCKER_ROOTLESS_BIN,
             tune.FSTRIM_DROPIN,
         ) = self.saved
 
@@ -250,13 +245,6 @@ class AgentLayerOptimizations(unittest.TestCase):
         self.assertEqual(open(tune.CPUIDLE_CUR).read().strip(), "teo")
         self.assertTrue(all(f["ok"] for f in tune.check_cpu_latency()))
 
-    def test_docker_pasta_dropin(self):
-        os.makedirs(os.path.join(self.tmp, "bin"))
-        open(tune.PASTA_BIN, "w").close()
-        open(tune.DOCKER_ROOTLESS_BIN, "w").close()
-        self.assertIn("written", tune.apply_docker_pasta())
-        self.assertIn("DOCKERD_ROOTLESS_ROOTLESSKIT_NET=pasta", open(tune.DOCKER_PASTA_DROPIN).read())
-        self.assertTrue(tune.check_docker_pasta()[0]["ok"])
 
 class ThpDefrag(unittest.TestCase):
     def setUp(self):
@@ -318,11 +306,11 @@ class Revert(unittest.TestCase):
 
 class OffValues(unittest.TestCase):
     def test_false_means_off_everywhere(self):
-        """TUNE_SWAP=false left the swap file on: every step tests "0"/"no"/"off"."""
+        """TUNE_KVM=false left the setting on: every step tests "0"/"no"/"off"."""
         import sbcommon
         for raw, want in (("false", "0"), ("False", "0"), ("true", "1"), ("auto", "auto"), ("off", "off")):
-            with mock.patch.object(sbcommon, "load_config", lambda *a, **k: {"TUNE_SWAP": raw}):
-                self.assertEqual(tune.tune_setting("TUNE_SWAP"), want, raw)
+            with mock.patch.object(sbcommon, "load_config", lambda *a, **k: {"TUNE_KVM": raw}):
+                self.assertEqual(tune.tune_setting("TUNE_KVM"), want, raw)
         with mock.patch.object(sbcommon, "load_config", lambda *a, **k: {"TUNE_CONSOLE_BLANK": "true"}):
             self.assertEqual(tune.console_blank_minutes(), tune.CONSOLE_BLANK_MIN)   # not 1 minute
 

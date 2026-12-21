@@ -206,8 +206,7 @@ from both OOM killers.
 ### 3.7 The rest (`machine`)
 
 sshd keys-only with treehouse's session limits, chrony, smartd, fwupd, a 2 GB journal, flakes on, CPU
-side-channel protections on unless `machine.cpuMitigations = false` (the same trade as
-`TUNE_CPU_MITIGATIONS=off`), data disks, and store cleanup that keeps the last N system versions by count
+side-channel protections on unless `machine.cpuMitigations = false`, data disks, and store cleanup that keeps the last N system versions by count
 (never by age: an age rule deletes the only good fallback of a machine nobody changed for a while).
 
 ### 3.8 Nix builds on the other machines (`nixBuilders`)
@@ -254,8 +253,8 @@ file and its migrations, state folders, federation key, agent launchers, slice l
 are on, backups, `sharedbox-tune apply`, agent rules). The same code runs on every distro. On NixOS a plain
 `install.sh` refuses and points here.
 
-**`sharedbox-tune`** skips, on NixOS, the steps whose result is a NixOS option (swap, zswap, watchdog, earlyoom,
-udev rules, sshd, journald, limits, GRUB, apt, AppArmor); `box tune` still reports all of them.
+**`sharedbox-tune apply`** (every boot) does only what needs the running machine; what is a NixOS option (swap,
+zswap, watchdog, earlyoom, SATA link power, sshd, journald, limits) is set in the module, and `box tune` checks both.
 
 **Accounts made at runtime survive rebuilds.** Users stay mutable (`useradd` from invites and federation
 works). Linger is left alone (`users.manageLingering = false`; a unit turns the owner's on once, so their servers

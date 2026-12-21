@@ -132,10 +132,6 @@ DEFAULTS = {
     # an expired project is moved to ~/.sharedbox/archive/ (restorable: `box restore NAME`) and deleted this
     # many days later; archives still count toward the disk budget and go first when someone is over it
     "ARCHIVE_DAYS": "14",
-    # no swap at all: sharedbox-tune makes /swap.treehouse (min(8 GB, max(2 GB, RAM/2))) when the disk has room
-    "TUNE_SWAP": "auto",
-    # hardware watchdog armed through systemd / earlyoom installed and configured (sharedbox-tune apply); 0 = off
-    "TUNE_WATCHDOG": "auto",
     "TUNE_EARLYOOM": "auto",
     # SOLO=1: a lean server for one person. No signups/invites (checked where each is used)
     "SOLO": "0",
