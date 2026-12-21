@@ -16,7 +16,7 @@ CONF=$ETC/sharedbox.conf
 TOKEN_FILE=$ETC/cloudflare-token
 
 [[ $EUID == 0 ]] || { echo "Run it with sudo:  sudo bash $0"; exit 1; }
-command -v sharedbox-admin >/dev/null || { echo "treehouse isn't installed yet: run install.sh --apply first."; exit 1; }
+command -v sharedbox-admin >/dev/null || { echo "treehouse isn't set up on this machine yet (INSTALL.md)."; exit 1; }
 [[ -e /dev/tty ]] || { echo "Run this in a terminal (it asks questions)."; exit 1; }
 
 conf_get() { sed -n "s/^$1=//p" "$CONF" 2>/dev/null | tail -1 || true; }

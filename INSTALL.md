@@ -14,24 +14,13 @@ or a browser click. Keep your messages short and plain.
 - **sudo:** first try `sudo -n true`. If it works, run the root steps yourself. If it needs a password and
   you can't type it, bundle the root steps into one script and hand the owner the one-line command (see
   above). Never use `sudo -S` with a password from the chat.
-- **Don't break a live machine.** Don't restart or edit sshd, tailscaled, networking or the firewall, and
-  don't reboot. The installer already promises this; keep the promise in your own commands too.
-- Show the dry run's summary before applying, and wait for the owner's OK.
-- **If treehouse itself fails:** `install.sh` reports its own failures to the treehouse project (a GitHub issue
-  with personal details removed, or a prefilled link it prints). Pass the link it prints on to the owner in one
-  line ("Reported this treehouse bug: <link>"), then keep going. For other treehouse failures (a `box` command
-  crashing), run `python3 ~/treehouse/lib/sbreport.py "what you ran, what happened" --log <log file>` yourself.
-
-## On NixOS: one command instead of this file
-On NixOS (`ID=nixos` in /etc/os-release) treehouse is a NixOS module, and none of the steps below apply. Run
-(as the owner, with sudo):
-
-    sudo nix --extra-experimental-features 'nix-command flakes' run github:mh-anwar/treehouse#setup
-
-It works out the machine, writes `/etc/nixos/{flake.nix,treehouse.nix}`, switches with automatic rollback,
-prints the Tailscale sign-in link for the owner to click, and restarts once. Details and options:
-[docs/nixos.md](docs/nixos.md). A machine already running treehouse on Debian/Ubuntu moves over in place with
-`treehouse-convert` (docs/nixos.md section 7).
+- **Don't break a live machine.** Don't edit sshd, Tailscale, networking or the firewall yourself. The setup command
+  changes them the safe way: it checks the new system for up to 5 minutes and switches back by itself if the
+  machine stops answering. It restarts the machine once at the end; tell the owner before you start.
+- **If treehouse itself fails:** `box report-bug "what you ran, what happened, what you expected"` files a GitHub issue
+  with personal details removed, or prints a prefilled link (before `box` exists: `python3 lib/sbreport.py "..."` from a
+  clone of this repo). Pass the link on to the owner in one line ("Reported this treehouse bug: <link>"), then keep
+  going.
 
 ## 0. Where are you?
 Run `hostnamectl; cat /etc/os-release; id; systemctl --version | head -1; python3 --version`.
@@ -39,9 +28,14 @@ Run `hostnamectl; cat /etc/os-release; id; systemctl --version | head -1; python
   check `ssh <server> true` works, and run every command below over `ssh <server> '…'`. When the install is
   done, offer to make the laptop itself faster with [docs/laptop.md](docs/laptop.md) (suggestions only, light
   checks, nothing changed without a yes).
-- Supported: Ubuntu 22.04+/Debian 12+ (tested) and Arch (newer, report what breaks). It needs
-  systemd, cgroup v2 (`stat -fc %T /sys/fs/cgroup` prints `cgroup2fs`) and Python ≥ 3.12. If one is
-  missing, stop and tell the owner plainly.
+- **NixOS** (`ID=nixos` in /etc/os-release): go on with step 1.
+- **A machine that already runs treehouse on Debian/Ubuntu**: it moves to NixOS in place, keeping its files, accounts
+  and settings: [docs/nixos.md](docs/nixos.md) section 7. Skip the rest of this file.
+- **Any other Linux**: treehouse 3 and later is a NixOS add-on. Tell the owner the two ways and let them choose:
+  install NixOS on the machine first (this erases what is on it unless they keep a disk apart; then start here
+  again), or keep their Debian 12+/Ubuntu 22.04+ and use the 2.4 line, which gets fixes only:
+  `git clone -b release/2.4 https://github.com/mh-anwar/treehouse ~/treehouse`, and follow **that** folder's
+  INSTALL.md instead of this one.
 
 ## 1. Ask first (one message, all at once)
 1. **Admins:** which accounts on this machine are the owner's own? They are never limited. Suggest the
@@ -62,39 +56,47 @@ Run `hostnamectl; cat /etc/os-release; id; systemctl --version | head -1; python
    Tailscale self-signup at `/join`, where the account is created right away (there is no approval step).
    Invites always work. With the Cloudflare login it defaults to `closed` when unset. Without Cloudflare,
    `box invite` sends friends to `/join`, so that setup needs `open`.
-5. **Preinstalled tools:** "full" (recommended: ~3.2 GB of common dev tools, so agents rarely stop to install
-   anything) or "minimal" (git, build tools, Python/Node/Go/Rust). No answer, or "whatever you think": full.
+5. **Preinstalled tools:** "full" (recommended: common dev tools, so agents rarely stop to install anything) or
+   "minimal" (git, build tools, Python/Node/Go/Rust). No answer, or "whatever you think": full.
    Anything else installs later in about a minute with `box install PKG`, no admin needed.
 
-## 2. Prerequisites
-- `git`: install it with the system package manager if missing (`apt-get install -y git` or
-  `pacman -S --needed --noconfirm git`; never `pacman -Sy` on its own).
-- **Tailscale** on the server: needed for both connection options. If `tailscale status` fails, install it
-  from the official script (`curl -fsSL https://tailscale.com/install.sh | sh`) or the distro package, then
-  run `sudo tailscale up --qr=false` in the background, read the login URL it prints, and send the owner
-  **only that link** to open and approve. Wait until `tailscale status` shows the machine online.
-- **sshd:** only needed for friends who want a terminal. Don't install or configure it unless the owner
-  asks.
+## 2. Before you start
+- Run the setup from the owner's account with `sudo`: that account becomes the owner's in treehouse.
+- **SSH key:** SSH takes keys only once the owner has one in `~/.ssh/authorized_keys`. If you came in over SSH with a
+  password, add the owner's public key first.
+- **Extra disks** are mounted only when their label starts with `data`, or when you name them (`--data-disk UUID`).
+  Nothing is ever formatted.
 
-## 3. Install
+## 3. Set it up
 ```
-git clone https://github.com/mh-anwar/treehouse ~/treehouse && cd ~/treehouse
-sudo ./install.sh            # dry run
+sudo nix --extra-experimental-features 'nix-command flakes' run github:mh-anwar/treehouse#setup
 ```
-Summarize what the dry run will do in 5–8 plain bullets (accounts and groups it creates, services,
-limits, cleanup policy; it also adds an `sbshared` system account and `/srv/shared` for servers the
-whole group owns, `box shared`). Mention the parts that matter on a machine already in use: the janitor
-archives git projects untouched for 20 days in *friends'* homes, and only once they're fully pushed (restorable
-for 14 days); every account, the owner's included, gets the same limits (16 GB RAM, no CPU cap); and the scheduled reboot is twice a week (Wed and Sun at 04:00; it waits up to 2
-hours for agents that are mid-turn). Then ask for the OK, and run:
+It checks the machine, writes `/etc/nixos/{flake.nix,treehouse.nix,treehouse-packages.json}` beside the owner's own
+configuration, switches, prints a Tailscale sign-in link and restarts once. Run it in the background and send the
+owner **only that link** to open and approve. If `/etc/nixos` already is a flake, it prints the lines to add instead.
+What each step does, and joining a second machine (`--join NAME`): [docs/nixos.md](docs/nixos.md) section 2.
+
+Tell the owner what will change in 5-8 plain bullets before you run it. Mention the parts that matter on a machine
+already in use: the janitor archives git projects untouched for 20 days in *friends'* homes, and only once they're
+fully pushed (restorable for 14 days); every account, the owner's included, gets the same limits (16 GB RAM
+guaranteed, no CPU cap); the firewall lets in Tailscale and SSH from private networks only; and the machine restarts
+twice a week (Wed and Sun at 04:00; it waits up to 2 hours for agents that are mid-turn).
+
+Then put the answers from step 1 into the `services.treehouse = { ... }` block of `/etc/nixos/treehouse.nix` and run
+`sudo treehouse-switch`:
+```nix
+settings = {
+  JOIN_MODE = "closed";              # question 4: "closed" or "open"
+  MAIL_TO = "ada@example.net";       # question 2
+  TOOLS_PROFILE = "full";            # question 5
+  ADMIN_USERS = "ada";               # question 1, when it's more than the account that ran setup
+};
 ```
-sudo ./install.sh --apply --admins <admins> --tools <full|minimal> [--mail-to <email>]
-```
-Then write the owner's answer to "who can join" (question 4) into the config, so it doesn't depend on a default:
-`sudo sed -i 's/^#\?JOIN_MODE=.*/JOIN_MODE=<closed|open>/' /etc/sharedbox/sharedbox.conf && sudo systemctl restart sharedbox-web`
-Installing the coding agents and toolchains takes a few minutes. Run it in the background and poll.
-If it fails, read the error, fix the cause if you can (missing package, old Python), and re-run. It is
-idempotent.
+A setting fixed there can't be changed from the dashboard. One the owner may want to change later goes into
+`/etc/sharedbox/sharedbox.conf` instead (`KEY=value`, last line wins). Never put a password or token in either: files
+in /etc/nixos end up readable by every account.
+
+The coding agents and toolchains download in the background for a few minutes after the first start.
 
 ## 4. Email (only if they gave one)
 Gmail needs an **app password**: the owner opens https://myaccount.google.com/apppasswords (2-Step
@@ -132,7 +134,7 @@ connections, so nothing on the box listens on the internet.
    site is touched), then run:
    `sudo sharedbox-admin cloudflare setup --hostname <host> --owner-email <owner's email>`
    It turns on Zero Trust if it isn't on yet (free plan, a team name picked for them). It also creates the
-   tunnel, DNS record, email-code login and Access app, installs `cloudflared`, and starts it with the gate.
+   tunnel, DNS record, email-code login and Access app, and starts `cloudflared` with the gate.
    It is safe to re-run. If it names a missing permission, the owner edits the token and you run it again.
 4. Check: `sudo sharedbox-admin cloudflare status`. Also `curl -sI https://<host>/` should redirect to
    `<team>.cloudflareaccess.com`.
@@ -144,7 +146,7 @@ connections, so nothing on the box listens on the internet.
    Claude Code / Codex, which sets up `ssh treehouse` by itself. `SSH_HOST=off` in the config skips it.
 
 Tailscale Funnel is no longer a public mode: with `PUBLIC_URL` set but `PUBLIC_MODE` not `cloudflare`, the
-public front door stays off. Use the Cloudflare login above instead (the installer never changes tailscaled).
+public front door stays off. Use the Cloudflare login above instead.
 
 ### Private (Tailscale only)
 There's nothing to set up. For each friend, the owner opens the Tailscale admin console → **Machines** →
@@ -161,16 +163,15 @@ this machine → **Share…**. `box invite` prints the matching message.
 Fix anything that's down (`journalctl -u <unit> -n 40`) before you report success.
 
 Then make the machine itself efficient: run `box tune`. Everything under "should already be set by treehouse"
-must be fixed now (re-run the installer; if a setting won't stick, find what overrides it). Read the
+must be fixed now (`sudo treehouse-switch`; if a setting won't stick, find what overrides it). Read the
 "for the owner" items and `box help tune`, look for more on this particular machine (it may be a laptop or a
 desktop with leftovers a server doesn't need), and tell the owner in plain words what you'd change and what it
 would cost them. Never turn off a service yourself. Anything that would help every treehouse box goes back
 into treehouse (see "Making boxes efficient" in CLAUDE.md).
 
 ## 7. Invite the first friend
-Run `box invite --note "<who>"` as the owner's account (no sudo; it works for every account in
-`--admins`) and give the owner the message it prints, ready to paste to a friend. With the Cloudflare
-public link, add the friend's email: `box invite --email sam@example.com --note "Sam"`. That email is
+Run `box invite --note "<who>"` as the owner's account (no sudo; it works for every account of question 1) and give the
+owner the message it prints, ready to paste to a friend. With the Cloudflare public link, add the friend's email: `box invite --email sam@example.com --note "Sam"`. That email is
 allowed in through Cloudflare Access, and the friend logs in with it from then on. With a public link,
 `box invite` creates the friend's account right away (name from `--username`, else picked per
 `AUTO_USERNAMES`), so the friend signs in with their email without a signup form. `--no-create` gives the old signup link; `box invite --json` returns `username`, `link`,
@@ -179,5 +180,5 @@ Finish with a short summary:
 - what's running
 - the dashboard link (`http://<tailscale-name>:8090/`)
 - how to invite more friends (`box invite`, or just ask an agent to do it)
-- that `./uninstall.sh` reverses everything
+- that `services.treehouse.enable = false` in `/etc/nixos/treehouse.nix` and `sudo treehouse-switch` turn it off
 - if you ran from their laptop: what [docs/laptop.md](docs/laptop.md) would change on it, and what each costs

@@ -49,8 +49,8 @@ are in CONTRIBUTING.md.
 - `lib/box`: the CLI friends' agents use. `share/AGENTS.md` + `share/HELP.md`: the rules every agent on the
   box gets (keep AGENTS.md lean, ~1k tokens; details go in HELP.md).
 - `install.sh`: must stay additive and idempotent. Never restart sshd/tailscale/network/firewall, never reboot.
-  The one network change is `sharedbox-netguard wifi-setup` (Wi-Fi to the any-dongle config, rolls itself back).
-  Netplan changes: `netplan generate && networkctl reload`, never `netplan apply` (it can drop the only link).
+  On NixOS it only copies the code for the package (`--code-to`) and keeps the state outside the configuration
+  (`--state-only`, at boot and after every switch); units, packages and the network are in `nix/` (docs/nixos.md).
 - Friends' T3 Code: `sb-t3.socket` holds their T3 port (first of their block) and starts T3 on the first connection;
   T3 listens on the block's last port on the same Tailscale IP (never loopback: T3 then revokes pairings and
   Connect). The owner's T3 runs the same way (OWNER_T3_PORT, default 3773, held by the socket) once the tick has
