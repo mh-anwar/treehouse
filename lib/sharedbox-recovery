@@ -903,10 +903,18 @@ def t3_alert(pw, background=False):
         return []
     env = {"HOME": pw.pw_dir, "USER": pw.pw_name, "LOGNAME": pw.pw_name, "PATH": "/usr/local/bin:/usr/bin:/bin",
            "XDG_RUNTIME_DIR": f"/run/user/{pw.pw_uid}"}
+    # setpriv --reset-env keeps only HOME/USER/LOGNAME/SHELL/PATH: the runtime dir goes through env after it
     argv = ["setpriv", f"--reuid={pw.pw_uid}", f"--regid={pw.pw_gid}", "--init-groups", "--reset-env",
-            "--", sys.executable, "-I", os.path.join(LIB, "box"), "_machine-trouble"]
+            "--", "env", f"XDG_RUNTIME_DIR=/run/user/{pw.pw_uid}", sys.executable, "-I", os.path.join(LIB, "box"),
+            "_machine-trouble"]
     if background:
-        try:  # its own session, nothing tied to this process's pipes (the caller reads them until they close)
+        # its own transient unit: this often runs inside a oneshot service (the admin spool), whose leftover
+        # processes systemd stops as soon as it exits; and nothing is tied to this process's pipes
+        code, _, _ = run(["systemd-run", "--no-block", "--collect", "--quiet",
+                          f"--unit=sharedbox-machine-trouble-{os.getpid()}-{int(time.time())}", "--", *argv], 30)
+        if code == 0:
+            return ["t3 (starting)"]
+        try:
             subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL, start_new_session=True)
             return ["t3 (starting)"]

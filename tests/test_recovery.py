@@ -710,11 +710,20 @@ class DownAlertDelivery(unittest.TestCase):
         return got
 
     def test_a_relayed_alert_answers_first_and_starts_t3_on_its_own(self):
-        started = []
+        """The admin spool is a oneshot service: a plain child would be stopped with it, so T3's step gets its own
+        transient unit (systemd-run --no-block returns at once), and only without systemd-run a detached child."""
+        ran, started = [], []
         pw = type("P", (), {"pw_uid": 1000, "pw_gid": 1000, "pw_dir": "/home/alice", "pw_name": "alice"})()
         with mock.patch.object(recovery.os.path, "isdir", lambda p: True), \
                 mock.patch.object(recovery.subprocess, "Popen", lambda argv, **k: started.append(k)), \
-                mock.patch.object(recovery, "run", lambda *a, **k: self.fail("waited for T3")):
+                mock.patch.object(recovery, "run", lambda argv, *a, **k: ran.append(argv) or (0, "", "")):
+            self.assertEqual(recovery.t3_alert(pw, background=True), ["t3 (starting)"])
+        self.assertEqual(ran[0][:3], ["systemd-run", "--no-block", "--collect"])
+        self.assertIn("XDG_RUNTIME_DIR=/run/user/1000", ran[0])
+        self.assertEqual(started, [])
+        with mock.patch.object(recovery.os.path, "isdir", lambda p: True), \
+                mock.patch.object(recovery.subprocess, "Popen", lambda argv, **k: started.append(k)), \
+                mock.patch.object(recovery, "run", lambda *a, **k: (127, "", "systemd-run: not found")):
             self.assertEqual(recovery.t3_alert(pw, background=True), ["t3 (starting)"])
         self.assertTrue(started[0]["start_new_session"])
         self.assertEqual(started[0]["stdout"], subprocess.DEVNULL)
