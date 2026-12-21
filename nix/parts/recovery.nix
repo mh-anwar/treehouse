@@ -278,6 +278,17 @@ in
       # file"; the file was already renamed, or replaced by the new version's entries), leaving a failed unit on a
       # healthy machine. Blessing is per boot, never per switch.
       systemd.services.systemd-bless-boot.restartIfChanged = false;
+      # A switch also starts the active targets again, which pulls a bless-boot that isn't active (failed, or reset)
+      # back in, and later switches can delete the booted entry altogether (pruned, or replaced by the last-good
+      # profile's entry). Then there is nothing left to bless and systemd-bless-boot fails. Skip it, cleanly, when
+      # the counted entry this boot started from no longer exists on the ESP.
+      systemd.services.systemd-bless-boot.serviceConfig.ExecCondition = "${pkgs.writeShellScript "treehouse-bless-condition" ''
+        v=$(${pkgs.coreutils}/bin/tail -c +5 ${bootCountVar} 2>/dev/null | ${pkgs.coreutils}/bin/tr -d '\000' | ${pkgs.coreutils}/bin/tr '\\' /)
+        [ -n "$v" ] || exit 0
+        [ -e ${lib.escapeShellArg config.boot.loader.efi.efiSysMountPoint}"$v" ] && exit 0
+        echo "the counted entry $v is gone (blessed earlier, or removed by a later switch): nothing to bless"
+        exit 1
+      ''}";
       systemd.services.treehouse-trial-reboot = {
         description = "Reboot a trial boot that failed its health gate";
         unitConfig.ConditionPathExists = bootCountVar;
