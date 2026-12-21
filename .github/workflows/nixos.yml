@@ -34,3 +34,5 @@ jobs:
         run: nix build -L --no-link .#checks.x86_64-linux.vm-moved-drive
       - name: the unit suite and the gate test on NixOS (lint.yml runs them on Ubuntu)
         run: nix build -L --no-link .#checks.x86_64-linux.vm-unit-suite
+      - name: Nix builds on the other machine (two machines, real federation)
+        run: nix build -L --no-link .#checks.x86_64-linux.vm-builders

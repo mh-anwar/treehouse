@@ -85,4 +85,5 @@ in
     assert lib.hasSuffix "nosuid,noatime /old-os" convertedUefi.config.systemd.services.treehouse-old-system-nosuid.serviceConfig.ExecStart;
     assert !(lib.elem "nosuid" convertedUefi.config.fileSystems."/old-os".options);
     convertedUefi.config.system.build.toplevel;
+  vm-builders = import ./builders.nix { inherit self pkgs lib; };
 } // vm

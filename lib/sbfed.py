@@ -141,7 +141,7 @@ def own_keys(authorized_text):
 
 def build_roster(box, box_role, users, serial, now, host_key="", packages=None, power=None, holds=None,
                  handover=None, public=False, record=None, record_sha="", recovery=None, maintenance=None,
-                 maintenance_for=None):
+                 maintenance_for=None, nix=None):
     """users: {name: {uid, status, home, limits, keys}}. Keys are cleaned here; bad entries dropped.
     packages: {"family": "debian"|"arch", "names": [...]}: system packages installed on request here (tools.local),
     so the other machines install them too and agents find the same tools everywhere.
@@ -158,7 +158,8 @@ def build_roster(box, box_role, users, serial, now, host_key="", packages=None, 
     (sharedbox-recovery; checked by sbrecovery.clean_info), so the others can reach it when Tailscale is down.
     maintenance: this machine's planned-maintenance mark ({at, until, why, cleared}; sbrecovery.clean_mark), so the
     others don't alert about it, wake it or wait for it, even the ones that were off when it was set.
-    maintenance_for: {machine: mark} marks set here for other machines that can't announce one themselves."""
+    maintenance_for: {machine: mark} marks set here for other machines that can't announce one themselves.
+    nix: this machine's public key and build features for Nix builds across machines (sbnixremote.offer)."""
     out = {}
     for name, u in sorted(users.items()):
         if not NAME_RE.fullmatch(name) or not isinstance(u.get("uid"), int):
@@ -199,6 +200,8 @@ def build_roster(box, box_role, users, serial, now, host_key="", packages=None, 
         marks = {n: m for n, m in marks.items() if m and not sbrecovery.mark_expired(m, now)}  # run out: dropped
         if any(marks.values()):
             doc["maintenance_for"] = {n: m for n, m in marks.items() if m}
+    if nix:
+        doc["nix"] = nix
     if public:  # the tunnel id it runs (True when it doesn't know it)
         doc["public"] = public if isinstance(public, str) and re.fullmatch(r"[A-Za-z0-9-]{1,64}", public) else True
     if isinstance(record_sha, str) and re.fullmatch(r"[0-9a-f]{64}", record_sha):

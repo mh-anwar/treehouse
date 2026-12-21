@@ -66,6 +66,7 @@ install_code() {
     # shell helpers (bin/: not Python, so they stay out of lib/'s lint and compile checks)
     for f in sharedbox-docker sharedbox-heavy sharedbox-agent-guard; do do_ install -m 755 "$SRC/bin/$f" "$LIB/$f"; done
     do_ install -m 755 "$SRC/lib/sharedbox-cmd-guard" "$LIB/sharedbox-cmd-guard"  # Python, so it lives in lib/
+    do_ install -m 755 "$SRC/lib/sharedbox-nix-hook" "$LIB/sharedbox-nix-hook"    # NixOS: nix/parts/builders.nix
     do_ install -m 644 "$SRC/share/AGENTS.md" "$SHARE/AGENTS.md"
     do_ install -m 644 "$SRC/share/HELP.md" "$SHARE/HELP.md"
     # remote recovery (docs/recovery.md): GRUB fallback entries, dracut modules, helper scripts; `sharedbox-recovery
