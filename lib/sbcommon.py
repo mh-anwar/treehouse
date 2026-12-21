@@ -19,6 +19,13 @@ import time
 
 import sbrunning
 
+# NixOS keeps every command under /run/current-system/sw/bin (setuid ones under /run/wrappers/bin): treehouse's
+# tools find them whatever PATH they were started with (a timer, a minimal service, a test harness)
+for _d in ("/run/wrappers/bin", "/run/current-system/sw/bin"):
+    if os.path.isdir(_d) and _d not in os.environ.get("PATH", "").split(":"):
+        os.environ["PATH"] = os.environ.get("PATH", "/usr/bin:/bin") + ":" + _d
+del _d
+
 CONF_PATH = os.environ.get("SHAREDBOX_CONF", "/etc/sharedbox/sharedbox.conf")
 TOOLS_LOCAL = "/etc/sharedbox/tools.local"   # sharedbox-tools' extra packages ("apt NAME" / "pkg NAME" / "npm NAME@V")
 STATE_DIR = os.environ.get("SHAREDBOX_STATE", "/var/lib/sharedbox")
