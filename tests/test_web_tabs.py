@@ -15,6 +15,13 @@ import urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sbtestenv  # noqa: E402,F401  (first: shared conf/state for the run)
+import sbwebaccount  # noqa: E402
+import sbwebcore  # noqa: E402
+import sbwebevents  # noqa: E402
+import sbwebhtml  # noqa: E402
+import sbwebpages  # noqa: E402
+import sbwebstats  # noqa: E402
+import sbwebusage  # noqa: E402
 
 LIB = sbtestenv.LIB
 
@@ -32,24 +39,24 @@ w = load_web()
 class Tabs(unittest.TestCase):
     def test_resolve_tab(self):
         for t in ("home", "messages", "servers", "machines", "account"):
-            self.assertEqual(w.resolve_tab(t), t)
-            self.assertEqual(w.resolve_tab(t, owner=True), t)
+            self.assertEqual(sbwebpages.resolve_tab(t), t)
+            self.assertEqual(sbwebpages.resolve_tab(t, owner=True), t)
         for t in ("", "nope", "people", "requests", "settings", "admin", "<x>"):
-            self.assertEqual(w.resolve_tab(t), "home", t)  # a friend never gets the owner's tabs
-        self.assertEqual(w.resolve_tab("settings", owner=True), "settings")
-        self.assertEqual(w.resolve_tab("admin", owner=True), "people")  # old ?tab=admin / #admin links
-        self.assertEqual(w.resolve_tab("requests", owner=True), "people")  # the Requests tab is gone
-        self.assertEqual(w.resolve_tab("boxes", owner=True), "machines")  # the old owner-only Boxes tab
-        self.assertEqual(w.resolve_tab("boxes"), "machines")  # everyone has Machines now
+            self.assertEqual(sbwebpages.resolve_tab(t), "home", t)  # a friend never gets the owner's tabs
+        self.assertEqual(sbwebpages.resolve_tab("settings", owner=True), "settings")
+        self.assertEqual(sbwebpages.resolve_tab("admin", owner=True), "people")  # old ?tab=admin / #admin links
+        self.assertEqual(sbwebpages.resolve_tab("requests", owner=True), "people")  # the Requests tab is gone
+        self.assertEqual(sbwebpages.resolve_tab("boxes", owner=True), "machines")  # the old owner-only Boxes tab
+        self.assertEqual(sbwebpages.resolve_tab("boxes"), "machines")  # everyone has Machines now
 
     def test_tab_bar(self):
-        bar = w.tab_bar("/_box", w.page_tabs(), "servers", {"messages": (3, "")})
+        bar = sbwebpages.tab_bar("/_box", sbwebpages.page_tabs(), "servers", {"messages": (3, "")})
         self.assertEqual(bar.count("aria-current='page'"), 1)
         self.assertIn("href='/_box/me?tab=servers' data-tab='servers' class='on' aria-current='page'", bar)
         self.assertIn("Messages<span class='pill '>3</span>", bar)
         self.assertNotIn("tsep", bar)
         self.assertNotIn("tab=requests", bar)
-        owner = w.tab_bar("/_box", w.page_tabs(True), "home", owner=True)
+        owner = sbwebpages.tab_bar("/_box", sbwebpages.page_tabs(True), "home", owner=True)
         self.assertEqual(owner.count("tsep"), 1)  # one bar: the admin tabs after a divider
         self.assertLess(owner.index("data-tab='account'"), owner.index("tsep"))
         self.assertLess(owner.index("tsep"), owner.index("data-tab='people'"))
@@ -69,25 +76,25 @@ class Tabs(unittest.TestCase):
                  ({"_view": "request-update"}, ("settings", "update")), ({"_view": "invite"}, ("people", "invite")),
                  ({"_view": "hackathon"}, ("settings", "hackathon"))]
         for res, want in cases:
-            self.assertEqual(w.place_of(res), want, res)
+            self.assertEqual(sbwebpages.place_of(res), want, res)
 
     def test_result_place_trusts_the_page_only_with_valid_names(self):
         res = {"_view": "login", "key": "t3connect"}
-        self.assertEqual(w.result_place(res, {}), ("home", "start"))
-        self.assertEqual(w.result_place(res, {"_tab": "account", "_card": "account"}), ("account", "account"))
+        self.assertEqual(sbwebpages.result_place(res, {}), ("home", "start"))
+        self.assertEqual(sbwebpages.result_place(res, {"_tab": "account", "_card": "account"}), ("account", "account"))
         for bad in ({"_tab": "account", "_card": "x' onload='y"}, {"_tab": "requests", "_card": "requests"},
                     {"_tab": "account"}, {"_card": "account"}, {"_tab": "account", "_card": "A"}):
-            self.assertEqual(w.result_place(res, bad), ("home", "start"), bad)
-        self.assertEqual(w.result_place(res, {"_tab": "people", "_card": "friends"}, owner=True),
+            self.assertEqual(sbwebpages.result_place(res, bad), ("home", "start"), bad)
+        self.assertEqual(sbwebpages.result_place(res, {"_tab": "people", "_card": "friends"}, owner=True),
                          ("people", "friends"))  # an owner tab, for the owner
 
     def test_redirect_url(self):
-        self.assertEqual(w.redirect_url("/_box", "abc", "servers", "running"), "/_box/me?r=abc&tab=servers#running")
-        self.assertEqual(w.redirect_url("", "abc", "home", "people"), "/me?r=abc&tab=home#people")
-        self.assertEqual(w.redirect_url("/_box", "abc", "home", "bad card!"), "/_box/me?r=abc&tab=home")
+        self.assertEqual(sbwebpages.redirect_url("/_box", "abc", "servers", "running"), "/_box/me?r=abc&tab=servers#running")
+        self.assertEqual(sbwebpages.redirect_url("", "abc", "home", "people"), "/me?r=abc&tab=home#people")
+        self.assertEqual(sbwebpages.redirect_url("/_box", "abc", "home", "bad card!"), "/_box/me?r=abc&tab=home")
 
     def test_page_script(self):
-        js = w.page_script()
+        js = sbwebpages.page_script()
         self.assertIn('"X-Requested-With":"fetch"', js)
         self.assertIn('body.set("_card"', js)
         self.assertNotIn("fetch(f.action", js)  # every form has a hidden input named "action" that shadows it
@@ -100,12 +107,12 @@ class Tabs(unittest.TestCase):
         self.assertEqual(w.flash_get("nope", "u1"), (None, ""))
 
     def test_slot(self):
-        s = w.Slot("running", "<p>done</p>")
+        s = sbwebhtml.Slot("running", "<p>done</p>")
         self.assertEqual(s("servers"), "<div class='out' data-out></div>")
         self.assertEqual(s("running"), "<div class='out' data-out><p>done</p></div>")
         self.assertTrue(s.used)
         self.assertEqual(s("running"), "<div class='out' data-out></div>")  # shown once
-        self.assertIn("<p>done</p>", w.tab_body("home", ["<b>x</b>"], w.Slot("gone", "<p>done</p>"), "<p>done</p>"))
+        self.assertIn("<p>done</p>", sbwebpages.tab_body("home", ["<b>x</b>"], sbwebhtml.Slot("gone", "<p>done</p>"), "<p>done</p>"))
 
 
 class Posts(unittest.TestCase):
@@ -114,7 +121,7 @@ class Posts(unittest.TestCase):
     EMAIL = "friend@example.com"
 
     def setUp(self):
-        self._orig = (w.portal_call, w.sb.user_by_email)
+        self._orig = (sbwebcore.portal_call, w.sb.user_by_email)
         self.friend = {"email": self.EMAIL, "status": "active"}
         w.sb.user_by_email = lambda e, users=None: ("sam", self.friend) if e == self.EMAIL else (None, None)
 
@@ -128,11 +135,11 @@ class Posts(unittest.TestCase):
             if action == "shared-ls":
                 return {"ok": True, "servers": []}
             return {"ok": False, "error": "unexpected"}
-        w.portal_call = portal_call
+        sbwebcore.portal_call = portal_call
         w.portal_rate.clear()
 
     def tearDown(self):
-        w.portal_call, w.sb.user_by_email = self._orig
+        sbwebcore.portal_call, w.sb.user_by_email = self._orig
         w.portal_rate.clear()
 
     def handler(self, method, path, body=b"", headers=()):
@@ -153,7 +160,7 @@ class Posts(unittest.TestCase):
 
     def post(self, fields, headers=()):
         who = w.cf_who(self.EMAIL, "jwt")
-        body = urllib.parse.urlencode(dict(fields, token=w.token_for("gate", who["id"]))).encode()
+        body = urllib.parse.urlencode(dict(fields, token=sbwebcore.token_for("gate", who["id"]))).encode()
         return self.handler("POST", "/_box/me", body, headers)
 
     @staticmethod
@@ -223,7 +230,7 @@ class Antigravity(unittest.TestCase):
                 self.logins["antigravity"]["ok"] = True
                 return {"ok": True, "done": True}
             return {"ok": True}
-        w.portal_call = portal_call
+        sbwebcore.portal_call = portal_call
 
     def test_start_card_offers_google(self):
         page = self.handler("GET", "/_box/me")["body"]
@@ -240,20 +247,20 @@ class Antigravity(unittest.TestCase):
         self.assertIn("Settings &gt; Providers &gt; Antigravity", r["body"])
 
     def test_rows(self):
-        btn = w.portal_btn("tok", "/_box")
-        page = w.ai_accounts_section({"box": "here", "boxes": {}}, {"antigravity": {"ok": False}}, btn, "tok", "/_box")
+        btn = sbwebhtml.portal_btn("tok", "/_box")
+        page = sbwebaccount.ai_accounts_section({"box": "here", "boxes": {}}, {"antigravity": {"ok": False}}, btn, "tok", "/_box")
         self.assertIn("Google Gemini", page)
         self.assertIn("Sign in to Google Gemini on", page)
         self.assertIn("T3 keeps its own sign-in", page)
-        rows = w.owner_login_rows({"accounts": {"gh": "octo"}}, {"claude": {"ok": True}, "gh": {"ok": True}}, btn)
+        rows = sbwebaccount.owner_login_rows({"accounts": {"gh": "octo"}}, {"claude": {"ok": True}, "gh": {"ok": True}}, btn)
         self.assertEqual([r[0] for r in rows], ["GitHub"])  # Claude/ChatGPT/Google: the per-machine table
         self.assertIn("as octo", rows[0][1])
-        rows = w.owner_login_rows({}, {"gh": {"ok": False}}, btn)
+        rows = sbwebaccount.owner_login_rows({}, {"gh": {"ok": False}}, btn)
         self.assertIn("Connect GitHub", rows[0][2])
 
     def test_owner_logins_allowed_on_both_sides(self):
-        self.assertEqual(w.place_of({"_view": "code", "key": "antigravity"}, owner=True), ("account", "account"))
-        self.assertEqual(w.place_of({"_view": "login", "key": "antigravity"}), ("home", "start"))
+        self.assertEqual(sbwebpages.place_of({"_view": "code", "key": "antigravity"}, owner=True), ("account", "account"))
+        self.assertEqual(sbwebpages.place_of({"_view": "login", "key": "antigravity"}), ("home", "start"))
         adm = load_admin()
         for act in ("login", "code", "check", "peer-login", "peer-check"):
             self.assertIn(act, w.OWNER_ACTIONS)
@@ -279,13 +286,13 @@ class PrivateActivity(unittest.TestCase):
         now = time.time()
         rows = [{"ts": now - 600 + 60 * i, "users": {"ada": [i * 30.0, 1 << 20], "bob": [i * 30.0, 1 << 20]}}
                 for i in range(10)]
-        with mock.patch.object(w, "metrics_tail", lambda r: rows), \
-                mock.patch.object(w.sbwhere, "load", lambda: {"bob": {"private": True}}), \
+        with mock.patch.object(sbwebstats, "metrics_tail", lambda r: rows), \
+                mock.patch.object(sbwebstats.sbwhere, "load", lambda: {"bob": {"private": True}}), \
                 mock.patch.object(w.sb, "friend_users", lambda: ["ada", "bob"]), \
-                mock.patch.object(w, "own_events", lambda *a, **k: []), \
-                mock.patch.object(w, "box_feed", lambda *a, **k: []):
-            seen_by_ada = w.activity_section("ada")
-            seen_by_bob = w.activity_section("bob")
+                mock.patch.object(sbwebevents, "own_events", lambda *a, **k: []), \
+                mock.patch.object(sbwebevents, "box_feed", lambda *a, **k: []):
+            seen_by_ada = sbwebusage.activity_section("ada")
+            seen_by_bob = sbwebusage.activity_section("bob")
         self.assertIn("<b>ada</b>", seen_by_ada)
         self.assertNotIn("<b>bob</b>", seen_by_ada)
         self.assertIn("<b>bob</b>", seen_by_bob)     # their own line stays theirs
@@ -302,8 +309,8 @@ class EventWording(unittest.TestCase):
                 with open(path, errors="replace") as f:
                     kinds |= set(re.findall(r'log_event\("([a-z_]+)"', f.read()))
         kinds.discard("request_")   # "request_" + state: request_done/declined/failed have entries
-        self.assertEqual(sorted(k for k in kinds if k not in w.EVENT_TEXT and k not in w.EVENT_INTERNAL), [])
-        txt = w.event_text({"kind": "treehouse_update_failed", "user": "auto", "error": "Traceback ..."})
+        self.assertEqual(sorted(k for k in kinds if k not in sbwebevents.EVENT_TEXT and k not in sbwebevents.EVENT_INTERNAL), [])
+        txt = sbwebevents.event_text({"kind": "treehouse_update_failed", "user": "auto", "error": "Traceback ..."})
         self.assertNotIn("Traceback", txt)
 
 

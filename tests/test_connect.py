@@ -33,6 +33,11 @@ import sbaccess  # noqa: E402
 import sbcloudflare as cf  # noqa: E402
 import sbcommon as sb  # noqa: E402
 import sbconnect  # noqa: E402
+import sbwebaccount  # noqa: E402
+import sbwebcore  # noqa: E402
+import sbwebmachines  # noqa: E402
+import sbwebpages  # noqa: E402
+import sbwebt3app  # noqa: E402
 
 
 def load_script(name, modname):
@@ -342,18 +347,18 @@ class Web(unittest.TestCase):
         w = self.web
         self.calls = []
         self.friend = {"email": "friend@example.com", "status": "active"}
-        self._orig = (w.portal_call, w.sb.user_by_email, w.rate.copy())
+        self._orig = (sbwebcore.portal_call, w.sb.user_by_email, w.rate.copy())
         w.rate.clear()
         w.sb.user_by_email = lambda e, users=None: ("sam", self.friend) if e == "friend@example.com" else (None, None)
 
         def portal_call(ip, who, action, **kw):
             self.calls.append((action, who.get("cf_jwt"), kw))
             return {"ok": True, "key_added": True}
-        w.portal_call = portal_call
+        sbwebcore.portal_call = portal_call
 
     def tearDown(self):
         w = self.web
-        w.portal_call, w.sb.user_by_email = self._orig[0], self._orig[1]
+        sbwebcore.portal_call, w.sb.user_by_email = self._orig[0], self._orig[1]
         w.rate.clear()
         w.rate.update(self._orig[2])
 
@@ -428,7 +433,7 @@ class Web(unittest.TestCase):
     def test_root_refusal_is_passed_on(self):
         if not self.pubkey:
             self.skipTest("no ssh-keygen")
-        self.web.portal_call = lambda *a, **k: {"ok": False, "relogin": True, "error": "your Cloudflare login couldn't be verified; reload"}
+        sbwebcore.portal_call = lambda *a, **k: {"ok": False, "relogin": True, "error": "your Cloudflare login couldn't be verified; reload"}
         code, res = self.post_key(self.pubkey)
         self.assertEqual(code, 403)
         self.assertFalse(res["ok"])
@@ -461,7 +466,7 @@ class Web(unittest.TestCase):
         self.assertEqual(self.request("GET", "/_box/connect.md", email="stranger@example.com")["code"], 403)
 
     def test_dashboard_section(self):
-        out = self.web.connect_section("sam")
+        out = sbwebaccount.connect_section("sam")
         self.assertIn('id="connect-copy"', out)
         self.assertIn('data-copy="connect-prompt"', out)
         self.assertIn('<textarea id="connect-prompt" readonly hidden>', out)  # copied, not shown inline
@@ -470,19 +475,19 @@ class Web(unittest.TestCase):
         self.assertNotIn("<script>alert", out)
 
     def test_dashboard_section_when_off(self):
-        orig = self.web.live_ssh_host
-        self.web.live_ssh_host = lambda: ""
+        orig = sbwebcore.live_ssh_host
+        sbwebcore.live_ssh_host = lambda: ""
         try:
-            out = self.web.connect_section("sam")
+            out = sbwebaccount.connect_section("sam")
         finally:
-            self.web.live_ssh_host = orig
+            sbwebcore.live_ssh_host = orig
         self.assertEqual(out, "")  # hidden until the owner switches it on
 
     def test_portal_page_has_it(self):
         w = self.web
-        w.portal_call = lambda *a, **k: {"ok": True, "logins": {}, "t3": None}
+        sbwebcore.portal_call = lambda *a, **k: {"ok": True, "logins": {}, "t3": None}
         who = w.cf_who("friend@example.com", "jwt")
-        html_out = w.portal_page("gate", who, "sam", self.friend, tab="account")  # More options, on Account
+        html_out = sbwebpages.portal_page("gate", who, "sam", self.friend, tab="account")  # More options, on Account
         self.assertIn("connect-prompt", html_out)
 
 
@@ -500,9 +505,9 @@ class Web(unittest.TestCase):
             if action == "shared-ls":
                 return {"ok": True, "servers": []}
             return {"ok": False, "error": "unexpected"}
-        w.portal_call = portal_call
+        sbwebcore.portal_call = portal_call
         who = w.cf_who("friend@example.com", "jwt")
-        return w.portal_page("gate", who, "sam", rec, result=result, welcome=welcome, tab=tab)
+        return sbwebpages.portal_page("gate", who, "sam", rec, result=result, welcome=welcome, tab=tab)
 
     @staticmethod
     def start_mains(page):
@@ -512,9 +517,8 @@ class Web(unittest.TestCase):
         return re.findall(r"<button(?![^>]*class=)[^>]*>([^<]*)</button>|<a class='btn' [^>]*>([^<]*)</a>", start)
 
     def test_start_states_one_main_button(self):
-        w = self.web
-        old = w.SELF_IP
-        w.SELF_IP = "100.64.0.5"
+        old = sbwebcore.SELF_IP
+        sbwebcore.SELF_IP = "100.64.0.5"
         try:
             cases = [  # (logins, t3, ts_id, app, main button, text)
                 ({"claude": True}, False, "n1", False, None, "T3 isn't set up on this machine yet"),
@@ -537,12 +541,12 @@ class Web(unittest.TestCase):
                     self.assertIn("Get setup instructions", page)
                 self.assertNotIn("Link my T3 account", page)  # T3 Connect stays hidden until it's tested
                 self.assertNotIn("→", page)
-                self.assertNotIn(f"@{w.HOST}<", page)
-                self.assertNotIn(f"//{w.HOST}:", page)
+                self.assertNotIn(f"@{sbwebcore.HOST}<", page)
+                self.assertNotIn(f"//{sbwebcore.HOST}:", page)
             self.assertIn("Welcome, sam", self.render({"claude": False}, welcome=True))
             self.assertIn("ssh sam@100.64.0.5", self.render({"claude": True}, tab="account"))
         finally:
-            w.SELF_IP = old
+            sbwebcore.SELF_IP = old
 
     def test_dashboard_people_first_running_kept(self):
         """The friend page in tabs: Home (start card, what needs you, who's here), Messages, Servers (yours, the
@@ -571,11 +575,11 @@ class Web(unittest.TestCase):
             if action == "telegram":
                 return {"ok": True, "ready": True, "bot": "x_bot", "linked": False}
             return {"ok": False, "error": "unexpected"}
-        w.portal_call = portal_call
+        sbwebcore.portal_call = portal_call
         who = w.cf_who("friend@example.com", "jwt")
-        pages = {t: w.portal_page("gate", who, "sam", rec, tab=t) for t in ("home", "messages", "servers", "account")}
+        pages = {t: sbwebpages.portal_page("gate", who, "sam", rec, tab=t) for t in ("home", "messages", "servers", "account")}
         for t in ("", "nope", "people", "requests"):  # no tab, an unknown one, the owner's: Home
-            self.assertIn("data-tab='home' class='on' aria-current='page'", w.portal_page("gate", who, "sam", rec, tab=t))
+            self.assertIn("data-tab='home' class='on' aria-current='page'", sbwebpages.portal_page("gate", who, "sam", rec, tab=t))
         want = {"home": ("id='start'", "id='needs'", "id='people'"), "messages": ("id='messages'",),
                 "servers": ("Your servers", "id='running'"), "account": ("id='account'", "id='dash'")}
         for t, keys in want.items():
@@ -599,11 +603,11 @@ class Web(unittest.TestCase):
         self.assertNotIn("boost", page.lower().replace("boosts", ""))
         running[:] = []
         logged_out = portal_call
-        w.portal_call = lambda ip, who, action, **kw: (
+        sbwebcore.portal_call = lambda ip, who, action, **kw: (
             dict(logged_out(ip, who, action), logins={"claude": {"label": "claude", "ok": False}})
             if action == "status" else logged_out(ip, who, action, **kw))
         for t in ("", "servers", "account"):
-            page = w.portal_page("gate", who, "sam", rec, tab=t)
+            page = sbwebpages.portal_page("gate", who, "sam", rec, tab=t)
             self.assertIn("Sign in with Claude", page)
             for gone in ("id='messages'", "id='running'", "id='account'", "Your servers", "class='tabs'"):
                 self.assertNotIn(gone, page)
@@ -614,14 +618,14 @@ class Web(unittest.TestCase):
         old_ts = w.sb.tailscale_status
         w.sb.tailscale_status = lambda: {"User": {"7": {"LoginName": "sam@github"}}, "Peer": {}}
         try:
-            res = w.app_prompt_result({"ok": True, "pair_url": pair, "apps": [{"os": "Linux", "last": "2026-11-12"}]},
+            res = sbwebt3app.app_prompt_result({"ok": True, "pair_url": pair, "apps": [{"os": "Linux", "last": "2026-11-12"}]},
                                       dict(self.friend, ts_id="7"))
         finally:
             w.sb.tailscale_status = old_ts
         self.assertIn("hasn't seen any device of the Tailscale account sam@github", res["app_prompt"])
         self.assertIn("expires at ", res["app_prompt"])
         self.assertIn("A T3 app paired with my T3 earlier (Linux, last connected 2026-11-12)", res["app_prompt"])
-        res = w.app_prompt_result({"ok": True, "pair_url": pair})
+        res = sbwebt3app.app_prompt_result({"ok": True, "pair_url": pair})
         self.assertTrue(res["ok"])
         self.assertEqual(res["app_link"], "t3code://pair?pairingUrl=http%3A%2F%2F100.64.0.5%3A31000%2Fpair%23token%3Dabc123")
         page = self.render({"claude": True}, result=res)
@@ -629,59 +633,58 @@ class Web(unittest.TestCase):
         self.assertIn(f'value="{pair}"', page)
         self.assertIn('href="t3code://pair?pairingUrl=http%3A%2F%2F100.64.0.5', page)
         self.assertEqual([a or b for a, b in self.start_mains(page)], ["Copy prompt"])
-        bad = w.app_prompt_result({"ok": False, "error": "T3 Code is still starting"})
-        self.assertEqual(bad["error"], w.PROMPT_FAIL)
+        bad = sbwebt3app.app_prompt_result({"ok": False, "error": "T3 Code is still starting"})
+        self.assertEqual(bad["error"], sbwebt3app.PROMPT_FAIL)
         page = self.render({"claude": True}, result=bad)
-        self.assertIn(html.escape(w.PROMPT_FAIL), page)
+        self.assertIn(html.escape(sbwebt3app.PROMPT_FAIL), page)
         self.assertIn("note bad", page)
         self.assertNotIn("class='ic' aria-hidden='true'>!<", page)  # an SVG mark, not a font glyph
 
     def test_fleet_prompt_result(self):
         """Several machines: the setup button makes one prompt for all of them; "only this machine" stays."""
-        w = self.web
         pair = "http://100.64.0.5:31000/pair#token=abc123"
-        res = w.fleet_prompt_result({"ok": True, "ts_login": "sam@github", "expires": "2026-11-28 10:00 UTC",
+        res = sbwebt3app.fleet_prompt_result({"ok": True, "ts_login": "sam@github", "expires": "2026-11-28 10:00 UTC",
                                      "machines": [{"box": "treebox", "pair_url": pair, "ts_mode": "sharee"},
                                                   {"box": "oak", "error": "oak is offline or not reachable"}]})
         self.assertTrue(res["ok"])
         self.assertIn("treebox, oak", res["app_prompt"])
         self.assertIn("oak: no pairing link (oak is offline or not reachable)", res["app_prompt"])
-        old = list(w.BOX_LIST)
-        w.BOX_LIST[:] = [("treebox", "100.64.0.5"), ("oak", "100.64.0.6")]
+        old = list(sbwebcore.BOX_LIST)
+        sbwebcore.BOX_LIST[:] = [("treebox", "100.64.0.5"), ("oak", "100.64.0.6")]
         try:
             page = self.render({"claude": True}, result=res)
         finally:
-            w.BOX_LIST[:] = old
+            sbwebcore.BOX_LIST[:] = old
         self.assertIn("Your setup prompt for all your machines", page)
         self.assertIn('href="t3code://pair?pairingUrl=http%3A%2F%2F100.64.0.5', page)
         self.assertIn("value='here'", page.replace('"', "'"))  # the single-machine prompt is one click away
         self.assertEqual([a or b for a, b in self.start_mains(page)], ["Copy prompt"])
-        self.assertEqual(w.fleet_prompt_result({"ok": True, "machines": [{"box": "oak", "error": "x"}]})["error"],
-                         w.PROMPT_FAIL)
+        self.assertEqual(sbwebt3app.fleet_prompt_result({"ok": True, "machines": [{"box": "oak", "error": "x"}]})["error"],
+                         sbwebt3app.PROMPT_FAIL)
 
     def test_prompt_button_asks_all_machines(self):
         w = self.web
         asked = []
-        w_call, w.portal_call = w.portal_call, lambda ip, who, action, **kw: asked.append(action) or {"ok": False}
-        old = list(w.BOX_LIST)
+        w_call, sbwebcore.portal_call = sbwebcore.portal_call, lambda ip, who, action, **kw: asked.append(action) or {"ok": False}
+        old = list(sbwebcore.BOX_LIST)
         who = w.cf_who("friend@example.com", "jwt")
         h = object.__new__(w.GateHandler)
         h.headers = email_parser.parsestr("\r\n")
         h.redirect = lambda where, headers=(): None
         try:
-            w.BOX_LIST[:] = [("treebox", "100.64.0.5"), ("oak", "100.64.0.6")]
+            sbwebcore.BOX_LIST[:] = [("treebox", "100.64.0.5"), ("oak", "100.64.0.6")]
             h.portal_post("gate", who, {"action": "t3prompt", "key": ""})
             h.portal_post("gate", who, {"action": "t3prompt", "key": "here"})
-            w.BOX_LIST[:] = [("treebox", "100.64.0.5")]
+            sbwebcore.BOX_LIST[:] = [("treebox", "100.64.0.5")]
             h.portal_post("gate", who, {"action": "t3prompt", "key": ""})
             h.portal_post("gate", who, {"action": "t3", "key": "here"})  # "here" is only for the prompt
         finally:
-            w.portal_call, w.BOX_LIST[:] = w_call, old
+            sbwebcore.portal_call, sbwebcore.BOX_LIST[:] = w_call, old
         self.assertEqual(asked, ["t3app-all", "t3app", "t3app"])
 
     def test_prompt_redirects_without_cookie(self):
         w = self.web
-        w.portal_call = lambda ip, who, action, **kw: (
+        sbwebcore.portal_call = lambda ip, who, action, **kw: (
             {"ok": True, "pair_url": "http://100.64.0.5:31000/pair#token=t"} if action == "t3app" else {"ok": False})
         who = w.cf_who("friend@example.com", "jwt")
         h = object.__new__(w.GateHandler)
@@ -714,17 +717,17 @@ class Boxes(unittest.TestCase):
 
     def setUp(self):
         w = self.w
-        self._orig = (w.sb.load_config, w.peer_url, w.SELF_IP, w.OWNER_TS_ID, w.PEER_TIMEOUT)
-        w.SELF_IP, w.OWNER_TS_ID, w.PEER_TIMEOUT = "100.64.0.1", "111", 0.5
+        self._orig = (w.sb.load_config, sbwebmachines.peer_url, sbwebcore.SELF_IP, sbwebcore.OWNER_TS_ID, sbwebmachines.PEER_TIMEOUT)
+        sbwebcore.SELF_IP, sbwebcore.OWNER_TS_ID, sbwebmachines.PEER_TIMEOUT = "100.64.0.1", "111", 0.5
         w.ALLOWED_HOSTS.add("100.64.0.1")
-        for x in (w.PEERS, w.BOX_LIST, w.PEER_IPS, w._box_cache):
+        for x in (sbwebmachines.PEERS, sbwebcore.BOX_LIST, sbwebmachines.PEER_IPS, sbwebmachines._box_cache):
             x.clear()
         self.servers = []
 
     def tearDown(self):
         w = self.w
-        w.sb.load_config, w.peer_url, w.SELF_IP, w.OWNER_TS_ID, w.PEER_TIMEOUT = self._orig
-        for x in (w.PEERS, w.BOX_LIST, w.PEER_IPS, w._box_cache):
+        w.sb.load_config, sbwebmachines.peer_url, sbwebcore.SELF_IP, sbwebcore.OWNER_TS_ID, sbwebmachines.PEER_TIMEOUT = self._orig
+        for x in (sbwebmachines.PEERS, sbwebcore.BOX_LIST, sbwebmachines.PEER_IPS, sbwebmachines._box_cache):
             x.clear()
         for s in self.servers:  # a server's loop is stopped first: one left polling a closed socket spins forever,
             if hasattr(s, "serve_forever"):  # slowing every later test (and its fd number gets reused)
@@ -734,7 +737,7 @@ class Boxes(unittest.TestCase):
                 s.close()
 
     def set_boxes(self, line):
-        cfg = dict(self.w.CFG, BOXES=line)
+        cfg = dict(sbwebcore.CFG, BOXES=line)
         self.w.sb.load_config = lambda *a: dict(cfg)
 
     def get(self, path, ip="100.64.0.9", who=None):
@@ -751,10 +754,9 @@ class Boxes(unittest.TestCase):
         return out
 
     def test_api_box_only_for_listed_boxes(self):
-        w = self.w
-        w.peer_url = lambda ip: "http://127.0.0.1:9/api/box"  # nothing listens: the fetch fails right away
+        sbwebmachines.peer_url = lambda ip: "http://127.0.0.1:9/api/box"  # nothing listens: the fetch fails right away
         self.set_boxes("here=100.64.0.1 other=100.64.0.2")
-        w.peers_tick()
+        sbwebmachines.peers_tick()
         r = self.get("/api/box", ip="100.64.0.2")
         self.assertEqual(r["code"], 200)
         self.assertEqual(set(json.loads(r["body"])), {"v", "name", "version", "ncpu", "load1", "level", "mem",
@@ -769,7 +771,7 @@ class Boxes(unittest.TestCase):
         self.assertEqual(self.get("/api/box", ip="::ffff:100.64.0.2")["code"], 200)
         self.assertEqual(self.get("/api/box", ip="100.64.0.3")["code"], 403)  # a friend's laptop on the tailnet
         self.set_boxes("here=100.64.0.1")  # taken out of BOXES: refused from the next poll on, no restart
-        w.peers_tick()
+        sbwebmachines.peers_tick()
         self.assertEqual(self.get("/api/box", ip="100.64.0.2")["code"], 403)
 
     def serve(self, code, body):
@@ -794,7 +796,6 @@ class Boxes(unittest.TestCase):
     def test_dead_box_never_slows_the_page(self):
         import socket
         import time
-        w = self.w
         hole = socket.socket()  # accepts the connection (backlog) but never answers: the worst kind of dead box
         hole.bind(("127.0.0.1", 0))
         hole.listen(8)
@@ -803,18 +804,18 @@ class Boxes(unittest.TestCase):
                                            "version": "abc1234", "users": {"sam": [1, 2]},
                                            "dashboard": "javascript:alert(1)", "t3": "http://100.64.0.3:3773"}))
         ports = {"100.64.0.2": hole.getsockname()[1], "100.64.0.3": good, "100.64.0.4": self.serve(404, "no")}
-        w.peer_url = lambda ip: f"http://127.0.0.1:{ports[ip]}/api/box"
+        sbwebmachines.peer_url = lambda ip: f"http://127.0.0.1:{ports[ip]}/api/box"
         self.set_boxes("here=100.64.0.1 dead=100.64.0.2 good=100.64.0.3 old=100.64.0.4")
         t0 = time.time()
-        w.peers_tick()
-        page = w.machines_section(owner=True)
+        sbwebmachines.peers_tick()
+        page = sbwebmachines.machines_section(owner=True)
         self.assertLess(time.time() - t0, 0.3, "rendering waited for a peer")
         self.assertIn("Checking", page)
-        while any(p["busy"] for p in w.PEERS.values()) and time.time() - t0 < 5:
+        while any(p["busy"] for p in sbwebmachines.PEERS.values()) and time.time() - t0 < 5:
             time.sleep(0.05)
         self.assertLess(time.time() - t0, 2, "the dead box's fetch didn't time out")
-        w.peers_tick()  # the next poll: nothing piles up, the dead box is asked again
-        page = w.machines_section(owner=True)
+        sbwebmachines.peers_tick()  # the next poll: nothing piles up, the dead box is asked again
+        page = sbwebmachines.machines_section(owner=True)
         cards = {m.group(1): m.group(0) for m in re.finditer(r'<div class="mach card"><div class="mh"><h3>([a-z]+)</h3>'
                                                               r'.*?(?=<div class="mach card">|<p class=\'sub\'>Numbers)', page, re.S)}
         self.assertEqual(list(cards), ["here", "dead", "good", "old"])
@@ -827,7 +828,7 @@ class Boxes(unittest.TestCase):
         self.assertNotIn("javascript:", page)
         self.assertIn("older treehouse", cards["old"])
         # a friend sees only the machines they have an account on, and no links into the owner's T3
-        friend = w.machines_section(owner=False, allowed={"good"})
+        friend = sbwebmachines.machines_section(owner=False, allowed={"good"})
         self.assertIn("<h3>good</h3>", friend)
         self.assertNotIn("<h3>dead</h3>", friend)
         self.assertNotIn("3773", friend)
@@ -1043,10 +1044,6 @@ if __name__ == "__main__":
 
 class YourBoxes(unittest.TestCase):
     """"Your boxes": where you're set up, and the approve links for the T3 app / ChatGPT on the other boxes."""
-    @classmethod
-    def setUpClass(cls):
-        cls.web = load_script("sharedbox-web", "sbweb_yourboxes_test")
-
     def btn(self, action, label, key="", **kw):
         return f"<button data-a='{action}' data-k='{key}'>{label}</button>"
 
@@ -1057,9 +1054,9 @@ class YourBoxes(unittest.TestCase):
                             "account_groups": {"claude": "oakbox", "codex": "birchbox"}},
             "elmbox": {"ssh": False, "logins": {}}}}
         logins = {"claude": {"ok": True}, "codex": {"ok": False}, "antigravity": {"ok": False}}
-        self.addCleanup(setattr, self.web, "HOST", self.web.HOST)
-        self.web.HOST = "birchbox"  # this machine's name (no BOXES here): the first row, whatever status says
-        page = self.web.ai_accounts_section(st, logins, self.btn, "tok", "/_box")
+        self.addCleanup(setattr, sbwebcore, "HOST", sbwebcore.HOST)
+        sbwebcore.HOST = "birchbox"  # this machine's name (no BOXES here): the first row, whatever status says
+        page = sbwebaccount.ai_accounts_section(st, logins, self.btn, "tok", "/_box")
         rows = {m.group(1): m.group(0) for m in re.finditer(r"<tr><th scope='row'>([a-z]+).*?</tr>", page, re.S)}
         self.assertEqual(list(rows), ["birchbox", "elmbox", "oakbox"])  # this one first, then by name
         self.assertIn("me@x.io", rows["birchbox"])
@@ -1079,9 +1076,9 @@ class YourBoxes(unittest.TestCase):
         self.assertIn("<th>ChatGPT</th>", page)
 
     def test_single_machine_and_nothing_installed(self):
-        self.assertEqual(self.web.ai_accounts_section({"boxes": {}}, {"gh": {"ok": True}}, self.btn, "t", ""), "")
-        page = self.web.ai_accounts_section({"box": "solo", "boxes": {}}, {"codex": {"ok": True}}, self.btn, "t", "")
-        self.assertIn(self.web.here_name(), page)  # the page's one name for this machine, whatever status says
+        self.assertEqual(sbwebaccount.ai_accounts_section({"boxes": {}}, {"gh": {"ok": True}}, self.btn, "t", ""), "")
+        page = sbwebaccount.ai_accounts_section({"box": "solo", "boxes": {}}, {"codex": {"ok": True}}, self.btn, "t", "")
+        self.assertIn(sbwebcore.here_name(), page)  # the page's one name for this machine, whatever status says
         self.assertNotIn("solo", page)
         self.assertNotIn("Subscription", page)
 
@@ -1092,7 +1089,7 @@ class YourBoxes(unittest.TestCase):
             {"box": "elmbox", "done": True},
             {"box": "old", "done": False, "error": "no answer"},
             {"box": "evil", "url": "javascript:alert(1)"}]}
-        page = self.web.peer_card(res, "tok", "/_box")
+        page = sbwebaccount.peer_card(res, "tok", "/_box")
         self.assertIn("Set up the T3 app on your other machines", page)
         self.assertIn("href='https://accounts.t3.codes/device?user_code=WXYZ-1234'", page)
         self.assertIn("Open the sign-in page for oakbox", page)

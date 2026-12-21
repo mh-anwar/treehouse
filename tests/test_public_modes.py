@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 import sbtestenv
 import sbcommon as sb
+import sbwebcore  # noqa: E402
 
 
 def load(name):
@@ -111,7 +112,7 @@ class PublicModes(unittest.TestCase):
         handler.path = '/_box/logout'
         handler.headers = {'Content-Length': '0'}
         handler.rfile = io.BytesIO()
-        with patch.object(handler, 'redirect') as redirect, patch.object(web, 'spool_call') as spool:
+        with patch.object(handler, 'redirect') as redirect, patch.object(sbwebcore, 'spool_call') as spool:
             handler.do_POST()
             redirect.assert_called_once_with('/')
             spool.assert_not_called()

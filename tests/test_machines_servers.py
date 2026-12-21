@@ -19,6 +19,9 @@ import sbtestenv  # noqa: E402,F401  (first: shared conf/state for the run)
 import sbcommon as sb  # noqa: E402
 import sbrunning  # noqa: E402
 import sbshared  # noqa: E402
+import sbwebhtml  # noqa: E402
+import sbwebservers  # noqa: E402
+import sbwebstats  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIB = os.path.join(ROOT, "lib")
@@ -94,14 +97,14 @@ class Disk(unittest.TestCase):
     health sampler's numbers (or "/")."""
 
     def test_from_metrics(self):
-        old = web.metrics_tail
-        self.addCleanup(setattr, web, "metrics_tail", old)
-        web.metrics_tail = lambda s: [{"ts": 1, "disk_free": 40.0, "disk_free_b": 200 << 30, "disk_total_b": 500 << 30}]
-        self.assertEqual(web.real_disk(), (500 << 30, 200 << 30))
-        web.metrics_tail = lambda s: [{"ts": 1, "disk_free": 40.0, "disk_free_b": 200 << 30}]  # older sampler lines
-        self.assertEqual(web.real_disk(), (500 << 30, 200 << 30))
-        web.metrics_tail = lambda s: []
-        total, free = web.real_disk()
+        old = sbwebstats.metrics_tail
+        self.addCleanup(setattr, sbwebstats, "metrics_tail", old)
+        sbwebstats.metrics_tail = lambda s: [{"ts": 1, "disk_free": 40.0, "disk_free_b": 200 << 30, "disk_total_b": 500 << 30}]
+        self.assertEqual(sbwebstats.real_disk(), (500 << 30, 200 << 30))
+        sbwebstats.metrics_tail = lambda s: [{"ts": 1, "disk_free": 40.0, "disk_free_b": 200 << 30}]  # older sampler lines
+        self.assertEqual(sbwebstats.real_disk(), (500 << 30, 200 << 30))
+        sbwebstats.metrics_tail = lambda s: []
+        total, free = sbwebstats.real_disk()
         self.assertGreater(total, 1 << 30)  # "/" of the machine running the tests, never a tiny private mount
 
 
@@ -222,18 +225,18 @@ class StopAnything(unittest.TestCase):
         self.assertIn("running-stop-any", admin.OWNER_PORTAL_ACTIONS)
 
     def test_confirmations_say_whose_it_is(self):
-        btn = web.portal_btn("tok", "/_box")
+        btn = sbwebhtml.portal_btn("tok", "/_box")
         items = [{"key": "u:sb-t3.service", "kind": "t3", "name": "T3", "stop": "t3", "mem": 1},
                  {"key": "u:sb-bot.service", "kind": "server", "name": "bot", "stop": "server", "mem": 1, "keep": True,
                   "about": "Study group bot"}]
-        theirs = "".join(web.run_rows(items, btn, "jo42", "owner"))
+        theirs = "".join(sbwebservers.run_rows(items, btn, "jo42", "owner"))
         self.assertIn("This is jo42&#x27;s T3. Their open chats disconnect", theirs.replace("\\u2019", "'"))
         self.assertIn("jo42 marked it keep running", theirs)
         self.assertNotIn("confirm(", theirs)  # said in the page, never a browser pop-up
         self.assertIn("name='force' value='1'", theirs)
         self.assertIn("running-stop-any", theirs)
         self.assertIn("Study group bot", theirs)
-        own = "".join(web.run_rows(items, btn))  # a person's own Running card: no Stop for T3 Code
+        own = "".join(sbwebservers.run_rows(items, btn))  # a person's own Running card: no Stop for T3 Code
         self.assertEqual(own.count("running-stop\""), 1)
         self.assertNotIn("This is", own)
 

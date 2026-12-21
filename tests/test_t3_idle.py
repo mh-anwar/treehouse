@@ -19,6 +19,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIB = os.path.join(ROOT, "lib")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sbtestenv  # noqa: E402,F401  (first: shared conf/state for the run)
+import sbwebmachines  # noqa: E402
 TMP = tempfile.mkdtemp(prefix="sbt3idle-")
 os.environ["HOME"] = TMP
 
@@ -489,20 +490,18 @@ class OwnerPorts(unittest.TestCase):
 
 class Versions(unittest.TestCase):
     def test_machines_line(self):
-        os.environ.setdefault("SHAREDBOX_WEB_NO_START", "1")
-        web = load("web_t3idle", os.path.join(LIB, "sharedbox-web"))
-        d = web.clean_summary({"v": 1, "t3_target": "0.1.13", "t3_accounts": {
+        d = sbwebmachines.clean_summary({"v": 1, "t3_target": "0.1.13", "t3_accounts": {
             "alice": {"v": "0.1.13", "s": "asleep"}, "bob": {"v": "0.1.12", "s": "running"},
             "ada": {"v": "0.1.14-nightly.20261128.5372", "s": "legacy"}, "../x": {"v": "1.0.0", "s": "running"},
             "eve": {"v": "<script>", "s": "pwned"}}})
         self.assertNotIn("../x", d["t3_accounts"])
         self.assertEqual(d["t3_accounts"]["eve"], {"v": "", "s": ""})
-        line = web.t3_versions_line(d, {"bob": "Bob"})
+        line = sbwebmachines.t3_versions_line(d, {"bob": "Bob"})
         self.assertIn("0.1.13", line)
         self.assertIn("Bob <code>0.1.12</code>", line)
         self.assertIn("T3's own service", line)
         self.assertIn("1 of 4 asleep", line)
-        same = web.t3_versions_line({"t3_target": "0.1.13", "t3_accounts": {"a": {"v": "0.1.13", "s": "running"}}}, {})
+        same = sbwebmachines.t3_versions_line({"t3_target": "0.1.13", "t3_accounts": {"a": {"v": "0.1.13", "s": "running"}}}, {})
         self.assertIn("on every account.", same)
 
 

@@ -122,6 +122,8 @@ g = load("gate", "lib/sharedbox-gate")
 w = load("web", "lib/sharedbox-web")
 import sbaccess  # noqa: E402
 import sbcommon as sb  # noqa: E402
+import sbwebcore  # noqa: E402
+import sbwebmachines  # noqa: E402
 
 # ---------------- the box's state files (what root and the janitor/health jobs write) ----------------
 
@@ -345,7 +347,7 @@ def identity(req):
     name, _ = sb.user_by_email(email)
     if name:
         return name, False
-    if email in sb.owner_emails(w.CFG) and not sb.email_taken(email):
+    if email in sb.owner_emails(sbwebcore.CFG) and not sb.email_taken(email):
         return ME, True
     return None, False
 
@@ -731,8 +733,8 @@ def _fake_root(req):
     return {"ok": False, "error": "unknown action"}
 
 
-w.spool_call = fake_root
-w.SELF_IP = TS_IP
+sbwebcore.spool_call = fake_root
+sbwebcore.SELF_IP = TS_IP
 
 # ---------------- fake T3 Code (one per account port) ----------------
 
@@ -823,10 +825,10 @@ class PeerBox(BaseHTTPRequestHandler):  # another treehouse box answering /api/b
 
 PEER_PORT = free_port()
 serve(PEER_PORT, PeerBox)
-w.peer_url = lambda ip: f"http://127.0.0.1:{PEER_PORT if ip == '100.64.0.6' else free_port()}/api/box"  # "gone": refused
-w.peers_tick()
+sbwebmachines.peer_url = lambda ip: f"http://127.0.0.1:{PEER_PORT if ip == '100.64.0.6' else free_port()}/api/box"  # "gone": refused
+sbwebmachines.peers_tick()
 for _ in range(100):
-    if not any(p["busy"] for p in w.PEERS.values()):
+    if not any(p["busy"] for p in sbwebmachines.PEERS.values()):
         break
     time.sleep(0.05)
 
@@ -1881,7 +1883,7 @@ def tailnet_view():
         if got != want:
             fail("alice (tailnet)", where, f"start card main buttons {got}, expected {want}")
     # no JavaScript on the tailnet page: post/redirect/get to the same tab, the result inside the card
-    tok = w.token_for("100.64.0.9", alice["id"])
+    tok = sbwebcore.token_for("100.64.0.9", alice["id"])
 
     class NoFollow(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, *a, **k):
