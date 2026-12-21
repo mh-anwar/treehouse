@@ -22,10 +22,10 @@ Crew (`box team crew start foreman|comms|platform-engineer`): a per-user unit th
 cheap Python checks on each event (stale claims, duplicate work, finished tasks, box load), and only then
 starts a headless agent (claude -p, small model) with a minimum interval and an hourly cap.
 
-The team folder is sticky (like /tmp): members add files and edit root's board, notes and status in place, but only
-root can rename or delete what root made there, so nobody can swap repo.git for a repo of their own whose hooks would
-run as every teammate who pushes. repo.git's top is root's and read-only (lock_repo); new repos keep refs in reftable
-where git has it, so deleting a branch never needs to write there.
+repo.git is immutable (chattr +i; a sticky team folder where the filesystem can't), so nobody can swap it for a repo of
+their own whose hooks would run as every teammate who pushes; the rest of the folder stays an ordinary shared folder.
+repo.git's top is root's and read-only (lock_repo); new repos keep refs in reftable where git has it, so deleting a
+branch never needs to write there.
 
 Stdlib only. Everything but handle()/sync() runs unprivileged as the calling user.
 """
@@ -43,6 +43,7 @@ import re
 import select
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -490,7 +491,28 @@ def _remove_at(dfd, name):
         os.unlink(name, dir_fd=dfd)
 
 
-def lock_repo(repo, members):
+_FL_IMMUTABLE = 0x10
+_FS_IOC_GETFLAGS = (2 << 30) | (struct.calcsize("l") << 16) | (ord("f") << 8) | 1
+_FS_IOC_SETFLAGS = (1 << 30) | (struct.calcsize("l") << 16) | (ord("f") << 8) | 2
+
+
+def _immutable(fd, on):
+    """Set or clear a folder's immutable flag (chattr +i/-i) through its fd. True when it is set as asked. Only root
+    can; some filesystems can't."""
+    try:
+        buf = bytearray(8)
+        fcntl.ioctl(fd, _FS_IOC_GETFLAGS, buf, True)
+        flags = struct.unpack_from("i", buf)[0]
+        want = flags | _FL_IMMUTABLE if on else flags & ~_FL_IMMUTABLE
+        if want != flags:
+            struct.pack_into("i", buf, 0, want)
+            fcntl.ioctl(fd, _FS_IOC_SETFLAGS, buf)
+        return True
+    except OSError:
+        return False
+
+
+def lock_repo(repo, members, trash=None):
     """repo.git stays writable where pushes write (objects, refs, reftable), but everything else is root's: a push to
     a local path runs the hooks (and config's core.hooksPath) as the pusher, so a member who could write them could
     run code as every teammate who pushes. git's safe.directory check exists to stop exactly that, and `box team
@@ -498,7 +520,9 @@ def lock_repo(repo, members):
     anything else goes, above all a `commondir` or `.git` (git would take config and hooks from wherever they point)
     and links. hooks/ keeps only git's *.sample files and config is written fresh. Members can write the team folder,
     so everything here goes through file descriptors opened without following links. A repo.git that isn't a real
-    folder of this account's (root's) is refused (secure_team replaces it). Returns whether it was locked."""
+    folder of this account's (root's) is refused (secure_team replaces it). What doesn't belong at the top is moved
+    to `trash` (the teams' .trash by default; lfs/, rr-cache/ or worktrees/ from older use stay recoverable), never
+    deleted. The immutable flag secure_team sets is cleared while this works. Returns whether it was locked."""
     import stat
     try:
         fd = os.open(repo, _DIR)
@@ -507,6 +531,9 @@ def lock_repo(repo, members):
     try:
         if os.fstat(fd).st_uid != os.geteuid():
             return False
+        if os.geteuid() == 0:
+            _immutable(fd, False)
+        moved = None
         for name in os.listdir(fd):
             st = os.stat(name, dir_fd=fd, follow_symlinks=False)
             if name in REPO_DIRS and stat.S_ISDIR(st.st_mode):
@@ -521,7 +548,13 @@ def lock_repo(repo, members):
                 finally:
                     os.close(f)
                 continue
-            _remove_at(fd, name)
+            if moved is None:
+                trash = trash or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(repo))), ".trash")
+                os.makedirs(trash, mode=0o700, exist_ok=True)
+                moved = os.path.join(trash, f"{os.path.basename(os.path.dirname(os.path.abspath(repo)))}-{REPO}-top-"
+                                            f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}")
+                os.mkdir(moved, 0o700)
+            os.rename(name, os.path.join(moved, name), src_dir_fd=fd)
         reftable = "reftable" in os.listdir(fd)
         if "HEAD" not in os.listdir(fd):
             _write_at(fd, "HEAD", "ref: refs/heads/.invalid\n" if reftable else "ref: refs/heads/main\n")
@@ -563,8 +596,9 @@ def lock_repo(repo, members):
                     sfd = os.open(name, _DIR, dir_fd=fd)
                 except OSError:
                     continue
-                try:
-                    _fd_acl(sfd, ["-R", "-m", _spec(members)])
+                try:   # the trailing / makes setfacl walk into it (a bare fd link counts as a link argument and
+                    # gets only itself); -P never follows a link a member put inside
+                    _fd_acl(sfd, ["-R", "-P", "-m", _spec(members)], walk=True)
                 finally:
                     os.close(sfd)
         return True
@@ -572,9 +606,10 @@ def lock_repo(repo, members):
         os.close(fd)
 
 
-def _fd_acl(fd, args):
+def _fd_acl(fd, args, walk=False):
     """setfacl on an open file or folder (by /proc/self/fd, so never through a name someone else could swap)."""
-    subprocess.run(["setfacl", *args, "--", f"/proc/self/fd/{fd}"], pass_fds=(fd,), capture_output=True)
+    subprocess.run(["setfacl", *args, "--", f"/proc/self/fd/{fd}" + ("/" if walk else "")], pass_fds=(fd,),
+                   capture_output=True)
 
 
 def _new_repo(base, members):
@@ -589,49 +624,74 @@ def _new_repo(base, members):
         shutil.rmtree(tmp, ignore_errors=True)
     else:
         raise RuntimeError(f"git init failed: {r.stderr.strip()[:300]}")
-    if not lock_repo(tmp, members):
+    if not lock_repo(tmp, members, trash=os.path.join(base, ".trash")):
         shutil.rmtree(tmp, ignore_errors=True)
         raise RuntimeError("couldn't lock the new team repository")
     return tmp
 
 
 def secure_team(base, name, members):
-    """The team folder is sticky (members can't rename or replace what root made in it: they could swap repo.git for
-    a repo of their own, with hooks, and teammates trust that path), and its repo.git is locked. A repo.git that isn't
-    root's (put there before the folder was sticky) or is missing goes to the trash and an empty locked one takes its
-    place. Returns "" or what was wrong, for the owner."""
+    """Lock the team's repo.git and make it immutable, so no member can rename or replace it (the team folder is
+    theirs to write: they could swap repo.git for a repo of their own, with hooks, and teammates trust that path).
+    The folder itself stays an ordinary shared folder, so editors and `sed -i` can save NOTES.md by rename. Where the
+    filesystem has no immutable flag the folder is made sticky instead (only root can rename what root made; saving
+    root's files by rename then fails, editing in place still works). A repo.git that isn't root's (put there by a
+    member) or is missing goes to the trash and an empty locked one takes its place. Returns "" or what was wrong."""
     import sbcommon as sb
     import stat
     d = os.path.join(base, name)
+    trash = os.path.join(base, ".trash")
     dfd = os.open(d, _DIR)
     try:
         st = os.fstat(dfd)
         if st.st_uid != os.geteuid():
             return f"team folder {d} isn't root's; left alone"
-        os.fchmod(dfd, stat.S_IMODE(st.st_mode) | stat.S_ISVTX)
         try:
             rst = os.stat(REPO, dir_fd=dfd, follow_symlinks=False)
         except FileNotFoundError:
             rst = None
+        why = ""
         if rst and stat.S_ISDIR(rst.st_mode) and rst.st_uid == os.geteuid():
-            return "" if lock_repo(os.path.join(d, REPO), members) else f"couldn't lock {d}/{REPO}"
-        why = f"{d}/{REPO} " + ("was missing" if rst is None else f"wasn't root's (owner uid {rst.st_uid})")
-        if rst is not None:
-            trash = os.path.join(base, ".trash")
-            os.makedirs(trash, mode=0o700, exist_ok=True)
-            dest = os.path.join(trash, f"{name}-{REPO}-{time.strftime('%Y%m%d-%H%M%S')}")
-            os.rename(REPO, dest, src_dir_fd=dfd)
-            why += f"; moved to {dest}"
-        new = _new_repo(base, members)
+            if not lock_repo(os.path.join(d, REPO), members, trash):
+                return f"couldn't lock {d}/{REPO}"
+        else:
+            why = f"{d}/{REPO} " + ("was missing" if rst is None else f"wasn't root's (owner uid {rst.st_uid})")
+            if rst is not None:
+                os.makedirs(trash, mode=0o700, exist_ok=True)
+                dest = os.path.join(trash, f"{name}-{REPO}-{time.strftime('%Y%m%d-%H%M%S')}")
+                os.rename(REPO, dest, src_dir_fd=dfd)
+                why += f"; moved to {dest}"
+            new = _new_repo(base, members)
+            try:
+                os.rename(new, os.path.join(d, REPO))
+            except OSError:
+                shutil.rmtree(new, ignore_errors=True)
+                raise
+            sb.log_event("team_repo_replaced", None, team=name, why=why)
+            why += "; an empty locked repo.git is in its place (push your branches again)"
+        rfd = os.open(REPO, _DIR, dir_fd=dfd)
         try:
-            os.rename(new, os.path.join(d, REPO))
-        except OSError:
-            shutil.rmtree(new, ignore_errors=True)
-            raise
-        sb.log_event("team_repo_replaced", None, team=name, why=why)
-        return why + "; an empty locked repo.git is in its place (push your branches again)"
+            frozen = _immutable(rfd, True)
+        finally:
+            os.close(rfd)
+        mode = stat.S_IMODE(os.fstat(dfd).st_mode)
+        os.fchmod(dfd, mode & ~stat.S_ISVTX if frozen else mode | stat.S_ISVTX)
+        return why
     finally:
         os.close(dfd)
+
+
+def unfreeze_repo(d):
+    """Clear repo.git's immutable flag (before the team folder goes to the trash, so it can be deleted later)."""
+    try:
+        fd = os.open(os.path.join(d, REPO), _DIR)
+    except OSError:
+        return
+    try:
+        if os.fstat(fd).st_uid == os.geteuid() == 0:
+            _immutable(fd, False)
+    finally:
+        os.close(fd)
 
 
 def lock_all_repos(cfg=None):
@@ -720,12 +780,13 @@ def handle(cfg, user, req):
             return {"ok": False, "error": f"team {name} already exists ({d})"}
         os.makedirs(base, mode=0o755, exist_ok=True)
         os.chmod(base, 0o755)  # names visible (my_teams lists it); each team dir is members-only
-        os.mkdir(d, 0o1770)
+        os.mkdir(d, 0o770)
         os.chown(d, 0, 0)
-        os.chmod(d, 0o1770)   # sticky: members can't rename or replace what root puts here (repo.git above all)
-        try:   # the repo is in place, locked, before any member can write the folder
+        try:   # the repo is in place, locked and immutable, before any member can write the folder
             os.rename(_new_repo(base, members), os.path.join(d, REPO))
+            secure_team(base, name, members)
         except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+            unfreeze_repo(d)
             shutil.rmtree(d, ignore_errors=True)
             return {"ok": False, "error": f"couldn't make the team's repository: {e}"}
         _acl(d, members)
@@ -760,12 +821,17 @@ def handle(cfg, user, req):
     elif action == "team-remove":
         _drop_acl(d, members)
         meta["members"] = [m for m in meta["members"] if m not in members]
+        try:   # repo.git's top is immutable, so the walk above couldn't drop them there
+            secure_team(base, name, meta["members"])
+        except Exception:  # noqa: BLE001
+            pass
     elif action == "team-rm":
         if user not in sb.admin_users(cfg) and user != meta.get("created_by"):
             return {"ok": False, "error": "only the owner or the team's creator can remove it"}
         trash = os.path.join(base, ".trash")
         os.makedirs(trash, mode=0o700, exist_ok=True)
         dest = os.path.join(trash, f"{name}-{time.strftime('%Y%m%d-%H%M%S')}")
+        unfreeze_repo(d)
         os.rename(d, dest)
         try:
             os.unlink(mp)

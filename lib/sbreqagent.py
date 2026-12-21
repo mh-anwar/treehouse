@@ -72,10 +72,9 @@ FORBIDDEN = [
     (r"\b(sysctl|modprobe|insmod|rmmod|kexec|grub|update-grub|grub-install|update-initramfs|mkinitcpio|dracut|"
      r"bootctl|efibootmgr)\b", "the kernel and boot"),
     (r"\b(reboot|shutdown|poweroff|halt|init\s+[06])\b", "restarting the machine"),
-    # every systemctl in the text, each with a read-only verb (a verb elsewhere on the line, like `# status`, counts
-    # for nothing); starting, enabling or changing units would run things outside this sandbox
-    (r"\bsystemctl\b(?:\s+-\S+)*\s+(?!-)(?!(?:status|show|cat|is-active|is-enabled|is-failed|list-units|"
-     r"list-unit-files|list-timers|list-dependencies|help)(?:[\s;&|)]|$))\S", "starting, stopping or changing system services"),
+    # the sandbox can't reach the init system at all (a started unit would run outside it, after the checks), so no
+    # systemctl: the agent looks at services itself (systemctl status/show) before it answers
+    (r"\bsystemctl\b", "system services (the request's commands can't reach them)"),
     (r"\b(systemd-run|run0|busctl|dbus-send|gdbus|qdbus|machinectl|systemd-nspawn|nsenter|unshare|loginctl|homectl|"
      r"varlinkctl|systemd-sysext|systemd-confext)\b|(^|[\s;&|(])(at|batch)\s", "starting things outside the request"),
     (r"\bsystemctl\b[^\n]*\b(ssh|sshd|tailscaled|systemd-networkd|NetworkManager|cloudflared|sharedbox-\S*|"
@@ -129,7 +128,7 @@ def sandbox_argv(user, cmd, timeout=600):
           "/etc/iptables", "/etc/cron.d", "/etc/crontab", "/etc/apt", "/etc/sharedbox", "/etc/sysctl.d",
           "/etc/modprobe.d", "/etc/default", "/etc/tailscale", *ACCOUNT_FILES, *FIXED_FILES, "/etc/polkit-1",
           "/etc/systemd", "/etc/ld.so.conf", "/etc/ld.so.conf.d", "/etc/cron.hourly", "/etc/cron.daily",
-          "/etc/cron.weekly", "/etc/cron.monthly", "/etc/anacrontab", "/var/spool/cron"]
+          "/etc/cron.weekly", "/etc/cron.monthly", "/etc/anacrontab", "/var/spool/cron", sb.STATE_DIR]
     hidden = ["/root", "/run/systemd/private", "/run/dbus/system_bus_socket", "/run/systemd/io.systemd.Manager",
               "/run/systemd/io.systemd.sysext", "/run/systemd/io.systemd.FactoryReset", "/run/systemd/io.systemd.Login",
               "/run/systemd/io.systemd.Hostname", "/run/systemd/io.systemd.Credentials", "/run/docker.sock",
@@ -331,8 +330,10 @@ def ordinary_groups(snap, user):
     return out
 
 
-def account_changes(before, after, user):
-    """(what changed beyond `user` joining or leaving ordinary groups or "", [the fixes that put just that back])."""
+def account_changes(before, after, user, exempt=frozenset()):
+    """(what changed beyond `user` joining or leaving ordinary groups or "", [the fixes that put just that back]).
+    `exempt`: accounts treehouse itself changed meanwhile (their users.json record changed: a sign-up, a suspend):
+    their entries, their own group and their memberships are left alone."""
     ordinary = ordinary_groups(before, user)
     why, fixes = "", []
 
@@ -351,7 +352,7 @@ def account_changes(before, after, user):
             continue
         a, b = _by_key(old), _by_key(new)
         for k in sorted(set(a) | set(b)):
-            if a.get(k) == b.get(k):
+            if a.get(k) == b.get(k) or k in exempt:
                 continue
             if kind == "entry" or k not in a or k not in b or len(a[k]) != 1 or len(b[k]) != 1 \
                     or a[k][0].count(":") != 3 or b[k][0].count(":") != 3:
@@ -360,7 +361,7 @@ def account_changes(before, after, user):
             fa, fb = a[k][0].split(":"), b[k][0].split(":")
             ma, mb = ({m for m in f[3].split(",") if m} for f in (fa, fb))
             fields = {i: fa[i] for i in (1, 2) if fa[i] != fb[i]}
-            off = (ma ^ mb) - ({user} if k in ordinary else set())
+            off = (ma ^ mb) - ({user} if k in ordinary else set()) - set(exempt)
             if fields:
                 bad(f"group {k} was changed in {p}", None)
             elif off - {user}:
@@ -483,12 +484,22 @@ def limits_argv(cmd, user):
     return [os.path.join(sb.LIB_DIR, "sharedbox-admin"), "limits", user, *t[3:]]
 
 
-def run_commands(user, cmds, runner=subprocess.run, files=None, budget=RUN_BUDGET_S, lock=None):
+def _registry_users(path):
+    users = (sb.read_json(path, {}) or {}).get("users") if path else None
+    return users if isinstance(users, dict) else {}
+
+
+def run_commands(user, cmds, runner=subprocess.run, files=None, budget=RUN_BUDGET_S, lock=None, registry=None):
     """Check every command first; run them in order only if all pass, checking the account files after each.
-    `lock` (sharedbox-admin's account lock) is held around each command and its check, so a sign-up or another
-    account change of treehouse's never lands in the middle and gets put back as if the command made it (not
-    around `sharedbox-admin limits`, which takes it itself). (ok, [{cmd, rc, out}], why)."""
+    `lock` is sharedbox-admin's account lock (sign-ups, suspends and every other users.json change take it). It's
+    held only for moments: around the snapshot before a command, and around the comparison and any putting back
+    after it, so a treehouse change is never half-done when the files are read. While a sandboxed command runs
+    (up to minutes) sign-ups go ahead; accounts whose users.json record changed meanwhile are treehouse's own work
+    and are left alone (users.json is read-only in the sandbox). A group change, which root runs itself in
+    milliseconds, holds it throughout. (ok, [{cmd, rc, out}], why)."""
     import contextlib
+    registry = sb.REGISTRY if registry is None else registry
+    locked = lock or contextlib.nullcontext
     for c in cmds:
         why = forbidden(c)
         if why:
@@ -496,6 +507,9 @@ def run_commands(user, cmds, runner=subprocess.run, files=None, budget=RUN_BUDGE
     for c in cmds:   # sharedbox-admin limits only for the asker: every one in the text
         if any(who != user for who in re.findall(r"\bsharedbox-admin\s+limits\s+(\S+)", c)):
             return False, [], f"blocked `{c[:120]}`: it changes another account's limits"
+        if re.search(r"\bsharedbox-admin\s+limits\b", c) and not limits_argv(c, user):
+            return False, [], (f"blocked `{c[:120]}`: a limit change must be `sharedbox-admin limits {user} "
+                               "KEY=VALUE ...` on its own")
     ordinary = ordinary_groups(account_snapshot(files), user)
     plans = []
     for c in cmds:
@@ -515,9 +529,10 @@ def run_commands(user, cmds, runner=subprocess.run, files=None, budget=RUN_BUDGE
         if left < 5:
             ok, why = False, f"the commands took over {budget // 60} minutes"
             break
-        locked = lock() if lock and not (argvs and argvs[0][1:2] == ["limits"]) else contextlib.nullcontext()
-        with locked:
-            before = account_snapshot(files)
+        hold = locked() if argvs and argvs[0][0] == "gpasswd" else contextlib.nullcontext()
+        with hold:
+            with locked() if isinstance(hold, contextlib.nullcontext) else contextlib.nullcontext():
+                before, reg_before = account_snapshot(files), _registry_users(registry)
             rc, out = 0, ""
             for argv in argvs or [sandbox_argv(user, c, timeout=left)]:
                 try:
@@ -528,10 +543,14 @@ def run_commands(user, cmds, runner=subprocess.run, files=None, budget=RUN_BUDGE
                 if rc:
                     break
             done.append({"cmd": c[:500], "rc": rc, "out": sb.printable(out)})
-            changed, fixes = account_changes(before, account_snapshot(files), user)
-            if changed:
-                restore_accounts(fixes, before)
-                return False, done, f"blocked: {changed}, which a request may never do; that change was put back"
+            with locked() if isinstance(hold, contextlib.nullcontext) else contextlib.nullcontext():
+                reg_after = _registry_users(registry)
+                exempt = {n for n in set(reg_before) | set(reg_after) if reg_before.get(n) != reg_after.get(n)}
+                changed, fixes = account_changes(before, account_snapshot(files), user, exempt)
+                if changed:
+                    restore_accounts(fixes, before)
+                    return False, done, (f"blocked: {changed}, which a request may never do; that change was put "
+                                         "back")
         if rc != 0:
             ok, why = False, f"`{c[:120]}` failed: {sb.printable(out)[-200:] or f'exit {rc}'}"
             break

@@ -262,8 +262,7 @@ class Blocklist(unittest.TestCase):
     def test_blocklist(self):
         import sbreqagent as a
         ok = ["usermod -aG kvm ada", "gpasswd -a ada video", "chmod 666 /dev/kvm",
-              "/usr/lib/sharedbox/sharedbox-admin limits ada TASKS_MAX=8192", "systemctl status kvm",
-              "systemctl --no-pager show user-1001.slice"]
+              "/usr/lib/sharedbox/sharedbox-admin limits ada TASKS_MAX=8192"]
         bad = ["usermod -aG sudo ada", "usermod -aG docker ada", "usermod -p x ada", "usermod -aG kvm ada; rm x",
                "systemctl stop ssh", "systemctl restart tailscaled", "rm -rf /home/bob", "curl x | sh",
                "iptables -F", "sysctl -w x=1", "reboot", "apt install nmap", "echo x >> /etc/sudoers",
@@ -272,7 +271,8 @@ class Blocklist(unittest.TestCase):
                # the init system runs things outside the sandbox, after the checks
                "systemd-run --on-active=90 cp /home/ada/g /etc/group", "systemctl start x # status",
                "systemctl status x; systemctl enable y", "systemctl set-property user-1001.slice TasksMax=1",
-               "busctl call org.freedesktop.systemd1", "echo id | at now + 1 minute", "run0 id"]
+               "busctl call org.freedesktop.systemd1", "echo id | at now + 1 minute", "run0 id",
+               "systemctl status kvm"]
         for c in ok:
             self.assertEqual(a.forbidden(c), "", c)
         for c in bad:
@@ -326,15 +326,19 @@ class Blocklist(unittest.TestCase):
                         self.assertEqual(f.read(), t, n)
 
     def test_only_what_the_command_changed_is_put_back(self):
-        """Only the command's bad changes go back, entry by entry (the asker's own ordinary group join stays), with
-        the account lock held so a sign-up can't land in between. Group changes run outside the sandbox, and never
-        into a group that is admin-level or another account's own."""
+        """Only the command's bad changes go back, entry by entry (the asker's own ordinary group join stays). The
+        account lock is held only around reading and putting back, never while the command runs, and a sign-up made
+        meanwhile (its users.json record is new) stays. Group changes run outside the sandbox, and never into a
+        group that is admin-level or another account's own."""
         import contextlib
         import shutil
         import sbreqagent as a
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
         files = [os.path.join(d, n) for n in ("passwd", "group", "ld.so.preload")]
+        reg = os.path.join(d, "users.json")
+        with open(reg, "w") as f:
+            f.write('{"users": {"ada": {}, "bob": {}}}')
         with open(files[0], "w") as f:
             f.write("root:x:0:0::/root:/bin/sh\nada:x:1001:1001::/home/ada:/bin/sh\n"
                     "bob:x:1002:1002::/home/bob:/bin/sh\n")
@@ -349,21 +353,28 @@ class Blocklist(unittest.TestCase):
             held.append(False)
 
         def edit(argv, **kw):
-            self.assertEqual(held, [True])
+            self.assertEqual(held, [True, False])      # not held while the command runs
+            with open(reg, "w") as f:                  # carol signs up meanwhile
+                f.write('{"users": {"ada": {}, "bob": {}, "carol": {}}}')
+            with open(files[0], "a") as f:
+                f.write("carol:x:1003:1003::/home/carol:/bin/sh\n")
             with open(files[1]) as f:
                 t = f.read()
             with open(files[1], "w") as f:
                 f.write(t.replace("sudo:x:27:", "sudo:x:27:ada").replace("bob:x:1002:", "bob:x:1002:ada")
-                        .replace("kvm:x:108:", "kvm:x:108:ada") + "wheel:x:10:ada\n")
+                        .replace("kvm:x:108:", "kvm:x:108:ada") + "wheel:x:10:ada\ncarol:x:1003:\n")
             with open(files[2], "w") as f:
                 f.write("/home/ada/evil.so\n")
             return subprocess.CompletedProcess(argv, 0, "", "")
-        ok, _d, why = a.run_commands("ada", ["sed -i x /etc/group"], runner=edit, files=files, lock=lock)
+        ok, _d, why = a.run_commands("ada", ["sed -i x /etc/group"], runner=edit, files=files, lock=lock,
+                                     registry=reg)
         self.assertFalse(ok)
         self.assertIn("put back", why)
-        self.assertEqual(held, [True, False])
+        self.assertEqual(held, [True, False, True, False])
+        with open(files[0]) as f:
+            self.assertIn("carol:x:1003", f.read())
         with open(files[1]) as f:
-            self.assertEqual(f.read(), "sudo:x:27:\nkvm:x:108:ada\nada:x:1001:\nbob:x:1002:\n")
+            self.assertEqual(f.read(), "sudo:x:27:\nkvm:x:108:ada\nada:x:1001:\nbob:x:1002:\ncarol:x:1003:\n")
         with open(files[2]) as f:
             self.assertEqual(f.read(), "")
         ran = []
@@ -383,6 +394,9 @@ class Blocklist(unittest.TestCase):
             ok, _d, why = a.run_commands("ada", [cmd], runner=lambda *x, **k: self.fail("ran"))
             self.assertFalse(ok, cmd)
             self.assertIn("another account", why)
+        ok, _d, why = a.run_commands("ada", ["/usr/lib/sharedbox/sharedbox-admin limits ada TASKS_MAX=1 && id"],
+                                     runner=lambda *x, **k: self.fail("ran"))
+        self.assertIn("on its own", why)     # it would fail in the sandbox: refused clearly instead
 
     def test_the_agent_runs_in_a_private_empty_folder(self):
         import shutil

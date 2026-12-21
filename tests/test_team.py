@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sbtestenv  # noqa: E402,F401  (first: shared conf/state for the run)
@@ -135,7 +136,12 @@ class TeamTest(unittest.TestCase):
         self.assertEqual(sbteam.lock_all_repos(), 0)
         self.assertEqual(sorted(os.listdir(repo)), ["HEAD", "config", "description", "hooks", "info", "objects",
                                                      "refs"])
-        self.assertTrue(os.stat(self.tdir).st_mode & 0o1000)          # sticky team folder
+        trash = os.path.join(self.tmp.name, ".trash")
+        self.assertIn("worktrees", os.listdir(os.path.join(trash, os.listdir(trash)[0])))   # moved, not deleted
+        self.assertTrue(os.stat(self.tdir).st_mode & 0o1000)   # no immutable flag (not root): a sticky folder instead
+        with mock.patch.object(sbteam, "_immutable", lambda fd, on: True):
+            self.assertEqual(sbteam.lock_all_repos(), 0)
+        self.assertFalse(os.stat(self.tdir).st_mode & 0o1000)  # repo.git immutable: the folder stays saveable by rename
         clone = os.path.join(self.tmp.name, "clone")
         subprocess.run(["git", "clone", "-q", repo, clone], check=True, capture_output=True)
         git = ["git", "-C", clone, "-c", "user.name=a", "-c", "user.email=a@example.net"]
@@ -143,6 +149,23 @@ class TeamTest(unittest.TestCase):
         r = subprocess.run(git + ["push", "origin", "HEAD:main", "HEAD:feat"], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn("EVIL", r.stderr)
+
+    def test_members_can_write_inside_the_repo_s_folders_not_only_at_their_top(self):
+        """setfacl -R on a bare /proc/self/fd/N link changes only that folder: pushes then failed at refs/heads/x.lock
+        or moving a pack into objects/pack."""
+        import pwd
+        import subprocess
+        try:
+            pwd.getpwnam("nobody")
+        except KeyError:
+            self.skipTest("no nobody account")
+        repo = sbteam._new_repo(self.tmp.name, ["nobody"])
+        for sub in ("objects/pack", "objects/info", "reftable" if "reftable" in os.listdir(repo) else "refs/heads"):
+            acl = subprocess.run(["getfacl", "-p", os.path.join(repo, sub)], capture_output=True, text=True).stdout
+            self.assertIn("user:nobody:rwx", acl, sub)
+            self.assertIn("default:user:nobody:rwx", acl, sub)
+        acl = subprocess.run(["getfacl", "-p", repo], capture_output=True, text=True).stdout
+        self.assertIn("user:nobody:r-x", acl)
 
     def test_a_new_repo_deletes_branches_with_its_top_read_only(self):
         """The files ref format creates packed-refs.lock at the top to delete a branch, which members can't write;
