@@ -610,14 +610,14 @@ def cmd_boxes_setup(sb, cfg, user, home, box_bin):
             print(f"  {k} isn't logged in there yet: box boxes login {k} --on {name}")
 
 
-def add_parsers(s, sb, cfg, user, home, box_bin, main_fn=None, roles_fn=None):
+def add_parsers(s, sb, cfg, user, home, box_bin, main_fn=None, roles_fn=None, record_fn=None):
     """The argparse hook lib/box calls: `box boxes` and `box run`. main_fn: `box machines main NAME` (the owner moves
     the main role); roles_fn: the owner's line about which machine is the main one, after the status."""
     x = s.add_parser("boxes", aliases=["machines"],
                      help="load on each of the owner's machines and the best place for heavy work (also: box machines; "
                           "owner: main NAME makes NAME the main machine)")
-    x.add_argument("op", nargs="?", default="status", choices=["status", "setup", "login", "main"])
-    x.add_argument("key", nargs="?", help="login: claude | codex | gh; main: the machine")
+    x.add_argument("op", nargs="?", default="status", choices=["status", "setup", "login", "main", "record"])
+    x.add_argument("key", nargs="?", help="login: claude | codex | gh; main: the machine; record: a machine (box record)")
     x.add_argument("--yes", action="store_true", help="main: only after the person said yes")
     x.add_argument("--force", action="store_true", help="main: even if the two machines run different versions; with main NAME --abandon: the new machine "
                         "is gone for good (it is still asked; if it took over, this machine steps down then)")
@@ -635,6 +635,9 @@ def add_parsers(s, sb, cfg, user, home, box_bin, main_fn=None, roles_fn=None):
             return cmd_boxes_setup(sb, cfg, user, home, box_bin)
         if a.op == "main":
             return main_fn(a) if main_fn else sys.exit("box machines main: not available here")
+        if a.op == "record":  # = box record NAME
+            a.name = a.key
+            return record_fn(a) if record_fn else sys.exit("box machines record: not available here")
         cmd_boxes(sb, cfg, user, home, a.json)
         if roles_fn and not a.json:
             roles_fn(a)

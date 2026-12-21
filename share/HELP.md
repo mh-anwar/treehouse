@@ -579,6 +579,36 @@ Owner only: turning the machines on and off from another one. Treehouse never tu
 - A machine turned off this way stays off: the other machines don't wake it (they do wake one that drops off by
   itself, like after a power cut) until it's turned on again.
 
+@@ records
+Every machine keeps a record of itself and the last copy of every other machine's record, so when one goes down
+the others still know everything about it. `box record` lists the machines and laptops (and prints the full
+record of any machine not heard from for 15 minutes); `box record NAME` shows one machine or laptop; `box record
+all` everything; `--json` for scripts. `box machines record NAME` is the same.
+- What a machine's record holds: system and treehouse version, when it last started; hardware (make, model,
+  serial number, CPU, memory, BIOS version); every drive (model, serial number, size, health, hours on) with its
+  partitions, their IDs, labels and where they're mounted; free space; how it starts (firmware, kernel line, boot
+  menu settings, which drive IDs each startup file waits for and whether those drives still exist); what is
+  mounted at start; network cards (cable or Wi-Fi, card address, local and Tailscale addresses), the router, name
+  servers, the Wi-Fi network, the address Wake-on-LAN uses; how to get in (accounts, SSH port, whether SSH works
+  from the local network or only over Tailscale, the SSH host key, the dashboard); its role (main machine, public
+  site), where its backups go and the last good one, the machines whose backups it keeps, failed services; every
+  account's servers (what each is for, running or stopped, its port, its command and folder) and containers;
+  the other devices on the tailnet as it sees them (laptops, phones: online or last seen, key expiry).
+- When a machine hasn't been heard from, its record starts with "Bring it back": the steps worked out from its own
+  facts (Wake-on-LAN or not, the way in over Tailscale and over the local network, what to do at the keyboard if
+  it stops while starting, where its backups are, and what to do if it was the main machine).
+- Friends see every machine they have an account on, without serial numbers, network card addresses, the Wi-Fi
+  name, other devices or other people's servers; their own servers and laptops are in it. The owner sees all.
+- How it travels: each machine writes its record every 5 minutes and sends it with the signed list of accounts
+  it already shares with the other machines; each keeps the last copy it got. The records are also in the hourly
+  backup.
+- Laptops: every machine already sees the laptops on the tailnet (address, system, last seen). For more, and for a
+  copy that's there even when every machine is down, `box laptop setup` prints a prompt for the laptop's own
+  agent: it collects the laptop's facts (model, serial number, drive, encryption, battery, no secrets) and sends
+  them with `box laptop report` (JSON on stdin), saves every record on the laptop (treehouse-records.md), and does
+  both once a day. `box laptop list` shows what laptops sent; at most 4 per account; remove one with
+  `rm ~/.config/treehouse/laptops/NAME.json`.
+
 @@ backup
 Every hour the machine backs up homes (T3 worktrees included: unpushed agent work), settings and treehouse's own
 state, without caches, build outputs or Docker data. 24 hourly, 7 daily, 4 weekly and 3 monthly snapshots are kept.

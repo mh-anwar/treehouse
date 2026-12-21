@@ -71,6 +71,7 @@ import sbconnect  # noqa: E402
 import sbfed  # noqa: E402
 import sbrunning  # noqa: E402
 import sbpower  # noqa: E402
+import sbrecord  # noqa: E402
 
 SYSTEMD_DIR = "/etc/systemd/system"
 MANAGED_PROPS = {
@@ -3503,11 +3504,79 @@ def fed_apply_accounts(cfg, st, doc, peers=None):
             fed_log(st, f"{action} {name} failed: {ex}")
 
 
+RECORD_SELF = os.path.join(sb.STATE_DIR, sbrecord.REL, "self.json")
+
+
+def record_self(cfg, me, my_role):
+    """This machine's record (lib/sbrecord.py), saved root-only; None if it couldn't be made (never stops a sync).
+    Only as root: the serial numbers, drive health and startup files need it (and tests don't run as root)."""
+    if os.geteuid() != 0:
+        return None
+    try:
+        owners = set(sb.admin_users(cfg))
+        owner = sb.owner_account(cfg)
+        if owner:
+            owners.add(owner.pw_name)
+        accts = {}
+        for name, (uid, rec) in sorted(sb.limited_accounts(cfg).items()):
+            try:
+                pw = pwd.getpwnam(name)
+                items = sbrunning.running(uid, pw.pw_dir)
+            except Exception as e:  # noqa: BLE001 - one account's odd files never hide the rest
+                print(f"record {name}: {e!r}", file=sys.stderr)
+                continue
+            port = int(cfg.get("OWNER_T3_PORT") or 3773) if owner and name == owner.pw_name else \
+                (sb.port_range(cfg, uid)[0] if rec else None)
+            accts[name] = sbrecord.account_facts(name, uid, pw.pw_dir, dict(rec or {}, t3_port=port), items,
+                                                 sbrunning.server_meta, sbrunning._read_owned,
+                                                 role="owner" if name in owners else "friend")
+        extra = {"treehouse": {"main": my_role == "primary", "public_site": bool(public_tunnel(cfg))},
+                 "accounts": accts}
+        rec = sbrecord.collect(sb, cfg, me, my_role, sb.STATE_DIR, extra)
+        os.makedirs(os.path.dirname(RECORD_SELF), mode=0o755, exist_ok=True)
+        sb.write_json(RECORD_SELF, rec, mode=0o600)
+        return rec
+    except Exception as e:  # noqa: BLE001
+        print(f"fed-sync: record: {e!r}", file=sys.stderr)
+        return None
+
+
+def records_publish(cfg, me, mine, docs):
+    """Every account's view of every machine's record: this machine's own, plus the last good copy from each
+    other machine's roster (kept after that machine goes down, which is when it's needed)."""
+    if os.geteuid() != 0:
+        return
+    try:
+        now = time.time()
+        recs = {me: (now, mine)} if mine else {}
+        for peer, d in (docs or {}).items():
+            r = sbrecord.clean_record((d or {}).get("record"), peer)
+            if r and peer != me:
+                recs[peer] = (int(d.get("ts") or 0), r)
+        owners = set(sb.admin_users(cfg))
+        owner = sb.owner_account(cfg)
+        if owner:
+            owners.add(owner.pw_name)
+        ids = {}
+        for name in sb.limited_accounts(cfg):
+            try:
+                pw = pwd.getpwnam(name)
+                ids[name] = (pw.pw_uid, getattr(pw, "pw_gid", None))
+            except KeyError:
+                pass
+        sbrecord.write_views(sb, sb.STATE_DIR, sbrecord.views(me, recs, sorted(ids), owners, now), owners, ids)
+    except Exception as e:  # noqa: BLE001
+        print(f"fed-sync: records: {e!r}", file=sys.stderr)
+
+
 def fed_sync(cfg, a=None):
     force = bool(getattr(a, "force", False))
     boxes = sb.boxes(cfg)
     if len(boxes) < 2 or not os.path.exists(FED_KEY):
-        return  # one machine, or federation not set up (fed-init): nothing to do
+        # one machine, or federation not set up (fed-init): only this machine's own record
+        me = fed_me(cfg)
+        records_publish(cfg, me, record_self(cfg, me, sbfed.role(cfg)), {})
+        return
     if handover_recover(cfg):  # a hand-over a crash or reboot left half done: finished or undone first
         cfg = sb.load_config()
     if handover_state().get("pending") or handover_abandoned():  # ask the new main machine before publishing a role
@@ -3556,8 +3625,9 @@ def fed_sync(cfg, a=None):
             my_holds = ended
             sbpower.write_power(POWER_FILE, cur.get("machines") or {}, my_holds)
     hs = handover_state()
+    my_record = record_self(cfg, me, my_role)
     doc = sbfed.build_roster(me, my_role, users, time.time_ns() // 1_000_000, now, host_key, fed_local_packages(),
-                             power, my_holds, roster_handover(hs), public=public_tunnel(cfg))
+                             power, my_holds, roster_handover(hs), public=public_tunnel(cfg), record=my_record)
     os.makedirs(os.path.dirname(FED_ROSTER), exist_ok=True)
     with fed_lock(120) as got:  # a hand-over may have changed the role since this run started: then it wrote it
         if not got or sbfed.role(sb.load_config()) != my_role or handover_state() != hs:
@@ -3581,6 +3651,8 @@ def fed_sync(cfg, a=None):
         if why and st["applied"].get("err:" + peer) != why:
             fed_log(st, f"{peer}: {why}")
         st["applied"]["err:" + peer] = why
+    # 2a. machine records: every account's view of every machine, from the rosters just fetched
+    records_publish(cfg, me, my_record, {p: d for p, d in st["docs"].items() if p in boxes})
     # 2b. what every machine needs to turn the others on and off (lib/sbpower.py): wake addresses, and which
     #     machines were turned off on purpose. Readable by everyone (net-guard, box, the dashboard).
     try:

@@ -129,7 +129,7 @@ def own_keys(authorized_text):
 # ---------- roster ----------
 
 def build_roster(box, box_role, users, serial, now, host_key="", packages=None, power=None, holds=None,
-                 handover=None, public=False):
+                 handover=None, public=False, record=None):
     """users: {name: {uid, status, home, limits, keys}}. Keys are cleaned here; bad entries dropped.
     packages: {"family": "debian"|"arch", "names": [...]}: system packages installed on request here (tools.local),
     so the other machines install them too and agents find the same tools everywhere.
@@ -137,7 +137,9 @@ def build_roster(box, box_role, users, serial, now, host_key="", packages=None, 
     holds: {box: {at, by}} machines turned off on purpose, so a machine that was off at the time learns it too.
     handover: the last move of the main role this machine took part in ({"to"|"from": box, "at", "id"}), so the
     other machines know which of two main machines is the current one (primaries) and re-home their copies.
-    public: this machine runs the public site's tunnel connector, so no other machine starts one too."""
+    public: this machine runs the public site's tunnel connector, so no other machine starts one too.
+    record: this machine's record (lib/sbrecord.py), so every other machine keeps the last copy of it; left out
+    when the roster would get too big."""
     out = {}
     for name, u in sorted(users.items()):
         if not NAME_RE.fullmatch(name) or not isinstance(u.get("uid"), int):
@@ -163,6 +165,8 @@ def build_roster(box, box_role, users, serial, now, host_key="", packages=None, 
         doc["handover"] = h
     if public:  # the tunnel id it runs (True when it doesn't know it)
         doc["public"] = public if isinstance(public, str) and re.fullmatch(r"[A-Za-z0-9-]{1,64}", public) else True
+    if isinstance(record, dict) and len(encode(doc)) + len(encode(record)) < MAX_BYTES - (16 << 10):
+        doc["record"] = record
     return doc
 
 

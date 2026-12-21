@@ -1,0 +1,273 @@
+"""Tests for lib/sbrecord.py (machine records): parsing, what friends may see, the steps to bring a machine back,
+the roster carrying a record. python3 -m unittest tests.test_record -v"""
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "lib"))
+sys.path.insert(0, os.path.join(ROOT, "tests"))
+try:
+    import sbtestenv  # noqa: F401,E402
+except ImportError:
+    pass
+import sbfed  # noqa: E402
+import sbrecord as r  # noqa: E402
+
+NOW = 1_800_000_000
+
+LSBLK = json.dumps({"blockdevices": [
+    {"name": "sda", "path": "/dev/sda", "type": "disk", "size": 500107862016, "model": "Example SSD 500",
+     "serial": "SER123", "tran": "sata", "rota": False, "children": [
+         {"name": "sda1", "path": "/dev/sda1", "type": "part", "size": 536870912, "fstype": "vfat",
+          "uuid": "AB12-CD34", "mountpoints": ["/boot/efi"]},
+         {"name": "sda2", "path": "/dev/sda2", "type": "part", "size": 499000000000, "fstype": "ext4",
+          "uuid": "1111-2222", "label": "root", "mountpoints": ["/"]}]},
+    {"name": "loop0", "path": "/dev/loop0", "type": "loop", "size": 1},
+    {"name": "nvme0n1", "path": "/dev/nvme0n1", "type": "disk", "size": 1000204886016, "model": "Fast NVMe",
+     "serial": "NV9", "tran": "nvme", "rota": False}]})
+
+
+def record(**kw):
+    facts = {
+        "about": {"os": "Linux 1", "kernel": "7.0", "tailscale_ip": "100.64.0.2", "version": "abc"},
+        "hardware": {"vendor": "Acme", "model": "Mini 3", "serial": "HWSERIAL", "board_serial": "BSER", "cpu": "x"},
+        "drives": r.drives(LSBLK),
+        "boot": {"firmware": "UEFI", "initrd": [{"file": "initrd.img-7.0", "waits": ["AB12-CD34", "DEAD-BEEF"],
+                                                  "missing": ["DEAD-BEEF"]}]},
+        "network": {"interfaces": [{"name": "eno1", "kind": "cable", "mac": "aa:bb:cc:dd:ee:ff", "state": "up",
+                                    "ipv4": ["192.168.1.20/24"]}], "wake_mac": "aa:bb:cc:dd:ee:ff",
+                    "wifi_ssid": "HomeNet"},
+        "access": {"owner": "ada", "admins": ["ada"], "lan_ssh": "Tailscale only", "host_keys": ["256 SHA256:x"]},
+        "treehouse": {"main": True, "backup": {"where": "oakbox", "last_ok": NOW - 3600},
+                      "keeps_backups_for": ["oakbox"]},
+        "fstab": r.fstab("UUID=1111-2222 / ext4 defaults 0 1\n# comment\n"),
+        "devices": [{"name": "laptop1", "ips": ["100.64.0.9"], "online": False}],
+        "accounts": {"ada": {"role": "owner", "servers": [{"name": "site", "about": "my site", "running": True}]},
+                     "alice": {"role": "friend", "servers": [{"name": "api", "about": "alice api"}],
+                               "laptops": [{"name": "alice-mbp", "os": "macOS", "ts": NOW - 60}]},
+                     "bob": {"role": "friend", "servers": [{"name": "bot", "about": "bob bot"}]},
+                     "../evil": {"servers": []}},
+    }
+    facts.update(kw)
+    return r.build("birchbox", "primary", facts, NOW)
+
+
+class Parsing(unittest.TestCase):
+    def test_drives(self):
+        d = r.drives(LSBLK)
+        self.assertEqual([x["dev"] for x in d], ["/dev/sda", "/dev/nvme0n1"])  # no loop devices
+        self.assertEqual(d[0]["kind"], "SSD")
+        self.assertEqual(d[1]["kind"], "NVMe")
+        self.assertEqual(d[0]["parts"][1]["uuid"], "1111-2222")
+        self.assertEqual(d[0]["parts"][0]["mounts"], ["/boot/efi"])
+        self.assertEqual(r.drives("not json"), [])
+
+    def test_smart(self):
+        s = r.smart("/dev/sda", "SMART overall-health self-assessment test result: PASSED\n"
+                    "  9 Power_On_Hours          0x0032   095   095   000    Old_age   Always       -       21687\n"
+                    "  5 Reallocated_Sector_Ct   0x0033   100   100   010    Pre-fail  Always       -       3\n")
+        self.assertEqual(s, {"health": "PASSED", "hours": 21687, "reallocated": 3})
+        n = r.smart("/dev/nvme0", "SMART overall-health self-assessment test result: PASSED\nPercentage Used: 4%\n"
+                    "Power On Hours: 1,234\nMedia and Data Integrity Errors: 269\n")
+        self.assertEqual(n, {"health": "PASSED", "wear": 4, "hours": 1234, "media_errors": 269})
+        self.assertEqual(r.smart("/dev/x", ""), {})
+
+    def test_initrd_waits(self):
+        listing = ("-rwxr-xr-x 1 root root 1 Dec 20 lib/dracut/hooks/initqueue/finished/"
+                   "devexists-\\x2fdev\\x2fdisk\\x2fby-uuid\\x2f5A5F-0E3C.sh\n"
+                   "devexists-\\x2fdev\\x2fdisk\\x2fby-uuid\\x2fe381caf9-db2f-4dd3.sh\n"
+                   "devexists-\\x2fdev\\x2fdisk\\x2fby-uuid\\x2f5A5F-0E3C.sh\n")
+        self.assertEqual(r.initrd_waits(listing), ["5A5F-0E3C", "e381caf9-db2f-4dd3"])
+
+    def test_lan_ssh(self):
+        self.assertEqual(r.lan_ssh("Status: inactive"), "open")
+        self.assertEqual(r.lan_ssh("Status: active\nAnywhere on tailscale0 ALLOW Anywhere\n"), "Tailscale only")
+        self.assertEqual(r.lan_ssh("Status: active\n22/tcp ALLOW 192.168.1.0/24\n"), "allowed")
+        self.assertEqual(r.lan_ssh(""), "")
+
+    def test_grub_and_fstab(self):
+        g = r.grub_cmdline('GRUB_DEFAULT=0\nGRUB_CMDLINE_LINUX_DEFAULT="quiet splash"\nGRUB_CMDLINE_LINUX=""\n')
+        self.assertEqual(g["cmdline_linux_default"], "quiet splash")
+        self.assertEqual(g["default"], "0")
+        self.assertEqual(r.fstab("UUID=1 / ext4 defaults 0 1\n\n# x\n")[0]["where"], "/")
+
+    def test_tailnet_devices(self):
+        ts = {"User": {"1": {"LoginName": "ada@example.net"}},
+              "Peer": {"a": {"HostName": "laptop1", "OS": "linux", "TailscaleIPs": ["100.64.0.9"], "UserID": 1,
+                             "Online": False, "LastSeen": "2027-01-01T00:00:00Z"},
+                       "b": {"HostName": "oakbox", "TailscaleIPs": ["100.64.0.3"]}}}
+        d = r.tailnet_devices(ts, {"100.64.0.3"})
+        self.assertEqual([x["name"] for x in d], ["laptop1"])  # treehouse machines aren't "devices"
+        self.assertEqual(d[0]["user"], "ada@example.net")
+        self.assertEqual(r.tailnet_devices(None, set()), [])
+
+    def test_hardware(self):
+        with tempfile.TemporaryDirectory() as d:
+            for f, v in (("sys_vendor", "Acme"), ("product_name", "Mini 3"), ("product_serial", "To be filled by O.E.M."),
+                         ("chassis_type", "35")):
+                with open(os.path.join(d, f), "w") as fh:
+                    fh.write(v + "\n")
+            cpu = ("processor\t: 0\nmodel name\t: Example CPU\nphysical id\t: 0\ncore id\t\t: 0\n\n"
+                   "processor\t: 1\nmodel name\t: Example CPU\nphysical id\t: 0\ncore id\t\t: 0\n")
+            hw = r.hardware(d, cpu, "MemTotal:       1024 kB\n")
+        self.assertEqual(hw["model"], "Mini 3")
+        self.assertNotIn("serial", hw)  # placeholder text isn't a serial number
+        self.assertEqual(hw["chassis"], "mini PC")
+        self.assertEqual((hw["threads"], hw["cores"], hw["ram_bytes"]), (2, 1, 1024 * 1024))
+
+
+class Views(unittest.TestCase):
+    def test_build_drops_bad_account_names(self):
+        self.assertNotIn("../evil", record()["accounts"])
+
+    def test_owner_sees_all(self):
+        rec = record()
+        self.assertEqual(r.view(rec, "ada", True), rec)
+
+    def test_friend_sees_own_only(self):
+        v = r.view(record(), "alice", False)
+        self.assertEqual(list(v["accounts"]), ["alice"])
+        self.assertNotIn("serial", v["hardware"])
+        self.assertNotIn("board_serial", v["hardware"])
+        self.assertNotIn("serial", v["drives"][0])
+        self.assertNotIn("mac", v["network"]["interfaces"][0])
+        for k in ("wifi_ssid", "wake_mac"):
+            self.assertNotIn(k, v["network"])
+        for k in ("fstab", "devices"):
+            self.assertNotIn(k, v)
+        self.assertNotIn("host_keys", v["access"])
+        self.assertNotIn("keeps_backups_for", v["treehouse"])
+        text = json.dumps(v)
+        for secret in ("HWSERIAL", "SER123", "aa:bb:cc", "HomeNet", "bob bot", "laptop1"):
+            self.assertNotIn(secret, text)
+        self.assertIn("alice-mbp", text)
+
+    def test_friend_with_no_account_there(self):
+        self.assertEqual(r.view(record(), "carol", False)["accounts"], {})
+
+    def test_views_and_laptops(self):
+        docs = r.views("birchbox", {"birchbox": (NOW, record()), "oakbox": (NOW - 7200, record())},
+                       ["ada", "alice"], {"ada"}, NOW)
+        self.assertTrue(docs["ada"]["owner"])
+        self.assertTrue(docs["alice"]["machines"]["birchbox"]["here"])
+        self.assertFalse(docs["alice"]["machines"]["oakbox"]["here"])
+        laps = r.laptops_of(docs["ada"])
+        self.assertEqual([(x["account"], x["name"]) for x in laps], [("alice", "alice-mbp")])  # newest once
+        self.assertEqual(r.laptops_of(docs["ada"], "bob"), [])
+
+    def test_clean_record(self):
+        rec = record()
+        self.assertIs(r.clean_record(rec, "birchbox"), rec)
+        self.assertIsNone(r.clean_record(rec, "oakbox"))  # signed for another machine
+        self.assertIsNone(r.clean_record({"v": 99, "machine": "birchbox"}, "birchbox"))
+        self.assertIsNone(r.clean_record("x", "birchbox"))
+
+
+class Text(unittest.TestCase):
+    def doc(self, ts):
+        rec = record()
+        return {"machines": {"birchbox": {"ts": ts, "here": False, "record": rec},
+                             "oakbox": {"ts": NOW, "here": True, "record": record()}}}
+
+    def test_down_machine_gets_steps(self):
+        t = r.render(self.doc(NOW - 3 * 3600), "birchbox", now=NOW)
+        self.assertIn("not heard from since", t)
+        self.assertIn("## Bring it back", t)
+        self.assertIn("box wake birchbox", t)
+        self.assertIn("DEAD-BEEF", t)  # its startup file waits for a drive that's gone
+        self.assertIn("rd.hostonly=0", t)
+        self.assertIn("backed up hourly to oakbox", t)
+        self.assertIn("main machine", t)
+        self.assertIn("Tailscale only", t)
+        self.assertIn("server site: my site", t)
+
+    def test_answering_machine_has_no_steps(self):
+        t = r.render(self.doc(NOW - 60), "birchbox", now=NOW)
+        self.assertIn("answering", t)
+        self.assertNotIn("Bring it back", t)
+
+    def test_no_wake_without_cable(self):
+        rec = record(network={"interfaces": []})
+        steps = r.recovery(rec, [], True)
+        self.assertIn("can't be turned on over the network", steps[0])
+
+    def test_no_backup(self):
+        steps = r.recovery(record(treehouse={}), [], True)
+        self.assertTrue(any("no backup" in s for s in steps))
+
+    def test_summary_and_unknown(self):
+        d = self.doc(NOW - 3 * 3600)
+        s = r.summary(d, now=NOW)
+        self.assertIn("birchbox: NOT HEARD FROM", s)
+        self.assertIn("oakbox: this machine", s)
+        self.assertIn("laptop alice-mbp", s)
+        self.assertIn("No record", r.render(d, "elmbox"))
+
+    def test_laptop(self):
+        lp = r.clean_laptop({"name": "ada-laptop", "os": "Linux\nwith\x1bnewline", "password": "x", "ts": NOW})
+        self.assertNotIn("password", lp)
+        self.assertNotIn("\n", lp["os"])
+        self.assertIsNone(r.clean_laptop({"name": "../x"}))
+        self.assertIsNone(r.clean_laptop([1]))
+        t = r.render_laptop(dict(lp, account="ada", via="oakbox"), now=NOW)
+        self.assertIn("Laptop ada-laptop", t)
+
+
+class Roster(unittest.TestCase):
+    def test_roster_carries_record(self):
+        doc = sbfed.build_roster("birchbox", "primary", {}, 1, NOW, record=record())
+        self.assertEqual(doc["record"]["machine"], "birchbox")
+        ok, why = sbfed.check_roster(doc, "birchbox", 0, NOW)
+        self.assertTrue(ok, why)
+
+    def test_too_big_is_left_out(self):
+        big = dict(record(), filler="x" * (sbfed.MAX_BYTES))
+        self.assertNotIn("record", sbfed.build_roster("birchbox", "primary", {}, 1, NOW, record=big))
+
+    def test_build_shrinks(self):
+        rec = record(devices=[{"name": "d" * 60, "ips": ["100.64.0.1"]}] * 40,
+                     fstab=[{"what": "x" * 120, "where": "/", "fstype": "ext4", "options": "o" * 120}] * 40)
+        self.assertLessEqual(len(json.dumps(rec)), r.MAX_RECORD_BYTES * 2)
+
+
+class Files(unittest.TestCase):
+    def test_account_facts_never_follow_links(self):
+        with tempfile.TemporaryDirectory() as home:
+            os.makedirs(os.path.join(home, "elsewhere"))
+            os.makedirs(os.path.join(home, ".config", "systemd"))
+            os.symlink(os.path.join(home, "elsewhere"), os.path.join(home, ".config", "systemd", "user"))
+            with open(os.path.join(home, "elsewhere", "sb-x.service"), "w") as f:
+                f.write("[Service]\nExecStart=/bin/true\n")
+            a = r.account_facts("alice", os.getuid(), home, {}, [], lambda *x: {}, lambda *x: None)
+            self.assertEqual(a["servers"], [])
+
+    def test_account_facts(self):
+        with tempfile.TemporaryDirectory() as home:
+            u = os.path.join(home, ".config", "systemd", "user")
+            os.makedirs(u)
+            for n in ("sb-web.service", "sb-t3.service", "other.service"):
+                open(os.path.join(u, n), "w").close()
+            lap = os.path.join(home, ".config", "treehouse", "laptops")
+            os.makedirs(lap)
+            with open(os.path.join(lap, "mbp.json"), "w") as f:
+                json.dump({"name": "mbp", "os": "macOS"}, f)
+
+            def read(h, parts, uid):
+                with open(os.path.join(h, *parts)) as f:
+                    return f.read()
+            a = r.account_facts("alice", os.getuid(), home, {"home_box": "oakbox", "t3_port": 20000},
+                                [{"unit": "sb-web.service"}, {"kind": "database", "names": ["pg"]}],
+                                lambda h, n, uid: {"about": "the site", "port": "3000"}, read, role="friend")
+        self.assertEqual([s["name"] for s in a["servers"]], ["web"])
+        self.assertTrue(a["servers"][0]["running"])
+        self.assertEqual(a["containers"], ["pg"])
+        self.assertEqual(a["t3_port"], 20000)
+        self.assertEqual(a["laptops"][0]["name"], "mbp")
+
+
+if __name__ == "__main__":
+    unittest.main()
