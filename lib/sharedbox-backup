@@ -814,14 +814,7 @@ def serve_restic(rec, args, run=subprocess.run, timeout=600, cache=True):
 def ensure_restic(run=subprocess.run):
     if shutil.which("restic"):
         return shutil.which("restic")
-    import sbdistro
-    try:
-        sbdistro.install(["restic"])
-    except Exception as e:  # noqa: BLE001 - said in the answer below
-        raise ValueError(f"restic couldn't be installed: {e}") from e
-    if not shutil.which("restic"):
-        raise ValueError("restic couldn't be installed (try again, or re-run the treehouse installer)")
-    return shutil.which("restic")
+    raise ValueError("restic is missing here (it comes with treehouse's NixOS module: update treehouse, then try again)")
 
 
 def serve_state():

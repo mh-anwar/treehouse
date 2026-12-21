@@ -98,7 +98,7 @@ class Decide(unittest.TestCase):
         flat = [a for _, acts in out for a in acts]
         self.assertNotIn("reboot", flat)
         self.assertEqual(flat.count("reboot_blocked"), 1)
-        self.assertIn("apt/dpkg", st["blocked"])
+        self.assertIn("system update", st["blocked"])
         # dpkg finished: the next tick reboots
         acts, st = ng.decide(obs(path_ok=False, ts="down"), st, 10_000 + 1530, CFG)
         self.assertIn("reboot", names(acts))
@@ -254,7 +254,6 @@ class Parsing(unittest.TestCase):
     def test_pkg_busy(self):
         with tempfile.TemporaryDirectory() as d:
             write(os.path.join(d, "123/comm"), "bash\n")
-            write(os.path.join(d, "locks"), "")
             self.assertFalse(ng.pkg_busy(d))
             write(os.path.join(d, "456/comm"), "dpkg\n")
             self.assertTrue(ng.pkg_busy(d))
@@ -267,19 +266,6 @@ class Parsing(unittest.TestCase):
             write(os.path.join(d, "78/comm"), "unattended-upgr\n")   # the real run (same truncated comm)
             write(os.path.join(d, "78/cmdline"), "/usr/bin/python3\0/usr/bin/unattended-upgrade\0")
             self.assertTrue(ng.pkg_busy(d))
-            os.remove(os.path.join(d, "78/comm"))
-            lock = os.path.join(d, "lock-frontend")
-            write(lock, "")
-            ino = os.stat(lock).st_ino
-            old = ng.PKG_LOCKS
-            ng.PKG_LOCKS = (lock,)
-            try:
-                write(os.path.join(d, "locks"), f"1: POSIX  ADVISORY  WRITE 999 08:02:{ino} 0 EOF\n")
-                self.assertTrue(ng.pkg_busy(d))
-                write(os.path.join(d, "locks"), f"1: POSIX  ADVISORY  WRITE 999 08:02:{ino + 1} 0 EOF\n")
-                self.assertFalse(ng.pkg_busy(d))
-            finally:
-                ng.PKG_LOCKS = old
 
     def test_describe(self):
         o = obs(path_ok=False, ts="down", dongle_state="no_netdev", dongle={"usb": "3-6"}, wifi_conf="treehouse")

@@ -53,11 +53,6 @@ END = "# <<< treehouse boxes <<<"
 KEY_TYPES = ("ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521", "ssh-rsa",
              "sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com")
 NAME_RE = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
-PKG_RE = re.compile(r"[a-z0-9][a-z0-9@._+-]{0,99}")   # = sbdistro.PKG_NAME_RE (never starts with "-")
-PKG_FAMILIES = ("debian", "arch")
-MAX_PACKAGES = 500
-MAX_PACKAGES_PER_RUN = 40   # one fed-sync run installs at most this many; the rest come 5 minutes later
-PKG_RETRY_S = 86400         # a package that failed to install here is tried again a day later
 STATUSES = ("active", "suspended")
 LIMIT_KEYS = ("CPU_WEIGHT", "IO_WEIGHT", "MEMORY_LOW", "MEMORY_HIGH", "MEMORY_MAX", "MEMORY_SWAP_MAX", "TASKS_MAX",
               "DISK_BUDGET_GB")
@@ -139,12 +134,10 @@ def own_keys(authorized_text):
 
 # ---------- roster ----------
 
-def build_roster(box, box_role, users, serial, now, host_key="", packages=None, power=None, holds=None,
+def build_roster(box, box_role, users, serial, now, host_key="", power=None, holds=None,
                  handover=None, public=False, record=None, record_sha="", recovery=None, maintenance=None,
                  maintenance_for=None, nix=None):
     """users: {name: {uid, status, home, limits, keys}}. Keys are cleaned here; bad entries dropped.
-    packages: {"family": "debian"|"arch", "names": [...]}: system packages installed on request here (tools.local),
-    so the other machines install them too and agents find the same tools everywhere.
     power: this machine's wired ports and LANs (sbpower.self_report), so the others can turn it on after it's off;
     holds: {box: {at, by}} machines turned off on purpose, so a machine that was off at the time learns it too.
     handover: the last move of the main role this machine took part in ({"to"|"from": box, "at", "id"}), so the
@@ -170,9 +163,6 @@ def build_roster(box, box_role, users, serial, now, host_key="", packages=None, 
                      "home": u.get("home") or box, "limits": lim, "keys": keys}
     doc = {"v": 1, "box": box, "role": box_role, "serial": int(serial), "ts": int(now),
            "host_key": clean_key(host_key) or "", "users": out}
-    if packages and packages.get("family") in PKG_FAMILIES:
-        names = [n for n in dict.fromkeys(packages.get("names") or []) if isinstance(n, str) and PKG_RE.fullmatch(n)]
-        doc["packages"] = {"family": packages["family"], "names": names[:MAX_PACKAGES]}
     if power is not None:
         import sbpower
         doc["power"] = sbpower.clean_report(power)
@@ -209,29 +199,6 @@ def build_roster(box, box_role, users, serial, now, host_key="", packages=None, 
     if isinstance(record, dict) and len(encode(doc)) + len(encode(record)) < MAX_BYTES - (16 << 10):
         doc["record"] = record
     return doc
-
-
-def plan_packages(docs, family, have, failed, now, never=(), retry_s=PKG_RETRY_S):
-    """Packages the other machines installed on request that this one lacks: (to_install, skipped_never).
-
-    docs: peers' last good rosters; only fresh ones from a machine of the same distro family count (package
-    names differ between apt and pacman). have: installed names here. failed: {name: ts of the last failed
-    try}; a failure is retried after retry_s. never: fnmatch globs this machine never installs (REQUEST_NEVER)."""
-    import fnmatch
-    want = []
-    for doc in docs.values():
-        p = doc.get("packages") if fresh(doc, now) else None
-        if not isinstance(p, dict) or p.get("family") != family:
-            continue
-        for n in p.get("names") or []:
-            if isinstance(n, str) and PKG_RE.fullmatch(n) and n not in want:
-                want.append(n)
-    todo, blocked = [], []
-    for n in want:
-        if n in have or now - (failed.get(n) or 0) < retry_s:
-            continue
-        (blocked if any(fnmatch.fnmatchcase(n, g) for g in never) else todo).append(n)
-    return todo[:MAX_PACKAGES_PER_RUN], blocked
 
 
 def encode(doc):

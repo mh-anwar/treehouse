@@ -12,7 +12,6 @@ import sys
 import time
 
 import sbcommon as sb
-import sbdistro
 import sbhooks
 from sbboxcore import (
     BRAND, CFG, HOME, ME, OWNER_LIMITS, STATUS_FILE, backup_note, fed_remote_json, machine_name, my_limits,
@@ -403,9 +402,6 @@ def cmd_help(a):
 
 def updates_text():
     """First sentence of the Reboots section in AGENTS.md: how this machine gets its updates."""
-    if sbdistro.current() == "arch":
-        return ("System updates are installed by the owner, not automatically. When one needs a reboot "
-                "(usually a kernel update), the machine usually")
     return ("Security updates install automatically every night. When one needs a reboot (usually a kernel "
             "update), the machine")
 

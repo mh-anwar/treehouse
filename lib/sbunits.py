@@ -1,6 +1,6 @@
 """Where treehouse keeps its systemd units, and how it enables them.
 
-Debian/Ubuntu and Arch: unit files and drop-ins in /etc/systemd/system, `systemctl enable` (unchanged).
+Without NixOS (the tests, off a treehouse machine): unit files and drop-ins in /etc/systemd/system, `systemctl enable`.
 
 NixOS: /etc/systemd/system is generated from the system configuration and is read-only, so treehouse
 writes its units and drop-ins to /etc/systemd/system.attached instead. That is a unit directory systemd

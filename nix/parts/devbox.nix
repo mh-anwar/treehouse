@@ -31,7 +31,7 @@ in
     profile = lib.mkOption {
       type = lib.types.enum [ "full" "minimal" ];
       default = "full";
-      description = "The same choice as TOOLS_PROFILE on other distros: full (~3 GB more: documents, media, more languages) or minimal.";
+      description = "full (~3 GB more: documents, media, more languages) or minimal.";
     };
   };
 
@@ -51,9 +51,7 @@ in
       ];
     };
 
-    # The same tools the full (or minimal) profile installs on Debian/Ubuntu (lib/sbdistro.py MINIMAL_PACKAGES and
-    # FULL_PACKAGES), by their nixpkgs names; a name this nixpkgs doesn't have is skipped. Header packages have
-    # no equivalent (nix-shell -p for compiling against system libraries).
+    # A name this nixpkgs doesn't have is skipped. Headers of system libraries aren't here: nix-shell -p.
     environment.systemPackages = map (n: lib.getAttrFromPath (lib.splitString "." n) pkgs)
       (lib.filter (n: lib.hasAttrByPath (lib.splitString "." n) pkgs) (minimal ++ lib.optionals (cfg.profile == "full") full))
       ++ lib.optional config.virtualisation.docker.enable dockerdRootlessSh;

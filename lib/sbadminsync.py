@@ -115,7 +115,7 @@ def fed_sync(cfg, a=None):
     my_record = record_self(cfg, me, my_role)
     # rosters are readable by every account here and on the other machines: only the friend-level copy goes in,
     # with the full record's digest; root on the others fetches the full one with a signed request (record_full)
-    doc = sbfed.build_roster(me, my_role, users, time.time_ns() // 1_000_000, now, host_key, None,
+    doc = sbfed.build_roster(me, my_role, users, time.time_ns() // 1_000_000, now, host_key,
                              power, my_holds, roster_handover(hs), public=public_tunnel(cfg),
                              record=sbrecord.public_copy(my_record),
                              record_sha=sbrecord.digest(my_record) if my_record else "",

@@ -153,7 +153,7 @@ DEFAULTS = {
     "TOOLS_MANIFEST": "google/antigravity=https://antigravity-cli-auto-updater-974169037036.us-central1.run.app"
                       "/manifests/linux_{arch}.json#antigravity,agy",
     "TOOLS_ANDROID": "0",
-    # preinstalled packages (sbdistro.MINIMAL_PACKAGES/FULL_PACKAGES): full (recommended, ~3.2 GB), minimal, off
+    # preinstalled packages (services.treehouse.devbox.profile installs them): full (recommended, ~3.2 GB), minimal, off
     "TOOLS_PROFILE": "full",
     # full profile: modern tools that aren't distro packages (Biome, oxlint, pnpm, Bun, ast-grep, ruff, ty, DuckDB,
     # actionlint, typos); 0 = skip
@@ -582,7 +582,7 @@ def read_json(path, default=None):
 
 
 def tools_profile(cfg):
-    """TOOLS_PROFILE: full (default, recommended), minimal or off (sbdistro.MINIMAL_PACKAGES/FULL_PACKAGES)."""
+    """TOOLS_PROFILE: full (default, recommended), minimal or off."""
     p = str(cfg.get("TOOLS_PROFILE") or "full").strip().lower()
     return p if p in ("full", "minimal", "off") else "full"
 
@@ -1870,9 +1870,6 @@ def bash_path():
     return NIXOS_BASH if os.path.exists(NIXOS_BASH) else "/bin/bash"
 
 
-PKG_LOCKS = ("/var/lib/dpkg/lock-frontend", "/var/lib/dpkg/lock", "/var/lib/pacman/db.lck")
-
-
 def _read_text(path):
     try:
         with open(path) as f:
@@ -1884,7 +1881,7 @@ def _read_text(path):
 # Package-manager helpers that run all the time and install nothing themselves. unattended-upgrade-shutdown
 # (--wait-for-signal, from unattended-upgrades.service) is up from boot to shutdown and its comm is the same
 # "unattended-upgr" as the real unattended-upgrade; counting it made every reboot wait its full limit. A real
-# install it might start still shows up as dpkg/apt and the dpkg lock.
+# install it might start still shows up as dpkg/apt.
 PKG_IDLE_HELPERS = {"unattended-upgrade-shutdown"}
 
 
@@ -1897,51 +1894,11 @@ def _pkg_idle_helper(proc, pid):
     return any(os.path.basename(a.decode(errors="replace")) in PKG_IDLE_HELPERS for a in args[:2])
 
 
-def pkg_busy(proc="/proc", locks=None):
-    """An apt/dpkg/pacman run in progress (a reboot now could leave half-installed packages): a package manager
-    process, or a lock on its database held (/proc/locks). Net-guard and the scheduled reboot both wait for it."""
+def pkg_busy(proc="/proc"):
+    """A switch to another NixOS version (or a package manager, say in a container) in progress: a reboot now could
+    leave it half done. Net-guard and the scheduled reboot both wait for it."""
     try:
         pids = [p for p in os.listdir(proc) if p.isdigit()]
     except OSError:
         pids = []
-    for p in pids:
-        if _read_text(os.path.join(proc, p, "comm")) in PKG_COMMS and not _pkg_idle_helper(proc, p):
-            return True
-    inodes = set()
-    for lk in (PKG_LOCKS if locks is None else locks):
-        try:
-            inodes.add(os.stat(lk).st_ino)
-        except OSError:
-            pass
-    for line in _read_text(os.path.join(proc, "locks")).splitlines():
-        parts = line.split()
-        # "1: POSIX  ADVISORY  WRITE 1234 08:02:131090 0 EOF" (ino is the third field of maj:min:ino)
-        for f in parts:
-            if f.count(":") == 2:
-                try:
-                    if int(f.rsplit(":", 1)[1]) in inodes:
-                        return True
-                except ValueError:
-                    pass
-
-
-# Requested packages are installed with this policy-rc.d in place, so they never start system services
-# (sharedbox-admin req_install).
-POLICY_RC_D = "/usr/sbin/policy-rc.d"
-POLICY_RC_D_BODY = "#!/bin/sh\n# sharedbox: a requested package is being installed; don't start its services\nexit 101\n"
-
-
-def remove_stale_policy_rc_d(path=None):
-    """Remove our policy-rc.d if a run was cut off (restart, OOM kill, timeout) before it cleaned up: left in place
-    it stops dpkg from starting or restarting any service, including the ssh and Tailscale restarts security updates
-    do. Only the file with our exact content goes. Called before every request install and by sharedbox-tune apply
-    (every boot)."""
-    path = path or POLICY_RC_D
-    try:
-        with open(path) as f:
-            if f.read() == POLICY_RC_D_BODY:
-                os.unlink(path)
-                return True
-    except OSError:
-        pass
-    return False
+    return any(_read_text(os.path.join(proc, p, "comm")) in PKG_COMMS and not _pkg_idle_helper(proc, p) for p in pids)

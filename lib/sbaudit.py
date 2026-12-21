@@ -4,10 +4,9 @@ Run as root by `sharedbox-health audit` and by the weekly report. Read-only: it 
 the system. Each finding has a stable id so the report can say what is new since last time.
 
 Areas: network exposure, sshd, privileged groups/sudo, home isolation, SSH key and persistence
-changes, setuid inventory, world-writable system paths, package integrity (dpkg --verify / pacman -Qkk),
+changes, setuid inventory, world-writable system paths,
 live compromise indicators (processes from /tmp or memfd, reverse shells, miners), kernel
 hardening, pending (security) updates and reboot-required.
-Distro differences (Debian/Ubuntu vs Arch) live in sbdistro.
 """
 
 import glob
@@ -43,11 +42,7 @@ WATCHED = ["/etc/sudoers", "/etc/sudoers.d/*", "/etc/ld.so.preload", "/etc/pam.d
            "/etc/cron.daily/*", "/etc/cron.hourly/*", "/etc/systemd/system/*.service",
            "/etc/systemd/system/*.timer", "/etc/profile.d/*", "/etc/environment",
            "/etc/security/*.conf", "/root/.bashrc", "/root/.profile", "/etc/rc.local",
-           "/var/spool/cron/crontabs/*", "/etc/apt/sources.list.d/*", "/etc/apt/apt.conf.d/*"]
-# Arch: package sources/hooks instead of /etc/apt, cronie's spool instead of crontabs/
-WATCHED_ARCH = ["/etc/pacman.conf", "/etc/pacman.d/*", "/etc/pacman.d/hooks/*", "/usr/share/libalpm/hooks/*",
-                "/var/spool/cron/*", "/etc/makepkg.conf"]
-UPDATES_CACHE_H = 6   # checkupdates (Arch) downloads the package databases; the hourly check reuses this
+           "/var/spool/cron/crontabs/*"]
 
 
 def run(cmd, timeout=120):
@@ -331,7 +326,7 @@ class Audit:
             return (n.startswith(("sharedbox-", "sharedbox.")) or n in (
                 "cloudflared.list", "google-chrome.list", "google-chrome.sources", "google-chrome", "docker.sources"))
         hashes = {}
-        for pat in WATCHED + (WATCHED_ARCH if distro.current() == "arch" else []):
+        for pat in WATCHED:
             for p in glob.glob(pat):
                 if os.path.isfile(p) and not in_store(p):
                     hashes[p] = sha(p)
@@ -373,8 +368,6 @@ class Audit:
         prev = self.baseline.get("setuid")
         if prev is not None:
             for p in sorted(set(found) - set(prev)):
-                if run(["dpkg", "-S", p], timeout=30)[0] == 0:  # shipped by an installed package (e.g. Chrome's sandbox)
-                    continue
                 self.add(f"suidnew:{p}:{found[p]}", "medium", f"new setuid/setgid binary: {p}",
                          "Fine after installing a package that ships one; otherwise suspicious.", "")
         self.new_baseline["setuid"] = found
@@ -402,38 +395,6 @@ class Audit:
             self.add(f"worldw:{p}", "high", f"world-writable system path: {p}",
                      "Any user can modify it; if root ever runs or reads it, that is root for everyone.",
                      f"chmod o-w {p}")
-
-    # packages a rootkit replaces to hide or to keep root: logins, auth, sudo, ssh, the core tools and libc.
-    # Verifying all ~1,300 packages re-hashes every file on disk (many minutes); these take about a second.
-    CRITICAL_DPKG = ("coreutils", "bash", "dash", "login", "passwd", "sudo", "openssh-server", "openssh-client",
-                     "util-linux", "procps", "systemd", "libc6", "libc-bin", "libpam-modules", "libpam-runtime",
-                     "libpam0g", "findutils", "grep", "sed", "iproute2", "net-tools", "cron", "polkitd", "tailscale",
-                     "cloudflared", "shadow", "mount", "kmod", "init-system-helpers", "apt", "dpkg")
-
-    def check_dpkg(self):
-        rc, inst = run(["dpkg-query", "-W", "-f", "${Package}\n"], timeout=60)
-        have = set(inst.split())
-        pkgs = [p for p in self.CRITICAL_DPKG if p in have]
-        # plus whatever owns a setuid/setgid binary (found by check_setuid in the same run)
-        for path in (self.new_baseline.get("setuid") or {}):
-            rc2, owner = run(["dpkg", "-S", path], timeout=30)
-            if rc2 == 0 and ":" in owner:
-                pkgs += [o.strip() for o in owner.split(":", 1)[0].split(",") if o.strip() in have]
-        rc, out = run(["dpkg", "--verify", *dict.fromkeys(pkgs)], timeout=300)
-        bad = distro.parse_dpkg_verify(out)
-        for p in bad[:25]:
-            sev = "high" if re.match(r"/(usr/)?s?bin/|/usr/lib/x86_64-linux-gnu/security/|/lib/", p) else "low"
-            self.add(f"dpkg:{p}", sev, f"system file differs from its package: {p}",
-                     "A tampered binary or library is how rootkits hide. (Low severity for data files.)",
-                     f"apt reinstall $(dpkg -S {p} | cut -d: -f1)")
-
-    def check_pacman(self):
-        bad = distro.verify_packages("arch") or []
-        for p, pkg in bad[:25]:
-            sev = "high" if re.match(r"/(usr/)?s?bin/|/usr/lib/security/|/(usr/)?lib(64)?/[^/]+\.so", p) else "low"
-            self.add(f"pkgfile:{p}", sev, f"system file differs from its package: {p}",
-                     "A tampered binary or library is how rootkits hide. (Low severity for data files.)",
-                     f"pacman -S {pkg}   (reinstall; check `pacman -Qkk {pkg}` first)")
 
     # ------------------------------------------------------------------ live compromise indicators
     def check_processes(self):
@@ -500,72 +461,17 @@ class Audit:
             self.add("apparmor", "medium", "AppArmor is disabled")
 
     def check_updates(self):
-        if distro.current() == "nixos":
-            return self.check_updates_nixos()
-        if distro.current() == "arch":
-            return self.check_updates_arch()
-        # Debian/Ubuntu (and, as before, anything that isn't Arch)
-        sec = distro.pending_updates("debian")["security"]
-        self.facts["pending_security"] = sec
-        if sec:
-            self.add("updates:security", "medium" if len(sec) > 5 else "low",
-                     f"{len(sec)} security update(s) not installed yet", ", ".join(sec[:15]),
-                     "normally installed tonight by unattended-upgrades; if this persists, check "
-                     "journalctl -u apt-daily-upgrade")
-        age = distro.reboot_required("debian")
-        if age is not None:
-            self.facts["reboot_required_days"] = round(age, 1)
-            if age > 3:
-                self.add("reboot", "medium", f"reboot pending for {age:.0f} days (kernel/libc fixes not active)")
-        au = distro.auto_updates("debian")
-        if not au["enabled"]:
-            self.add("unattended", "medium", "unattended security upgrades are not enabled", "", au["fix"])
-
-    def check_updates_nixos(self):
         """The system's packages, treehouse and the kernel all arrive with treehouse's own nightly update."""
         on = (self.cfg.get("AUTO_UPDATE") or "1").strip().lower() not in ("0", "no", "off", "false")
         self.facts["auto_updates"] = "every night, with treehouse's update" if on else "off"
         if not on:
             self.add("unattended", "medium", "automatic updates are off, so security fixes wait for someone to update",
                      "", "turn automatic updates on, or update by hand every week")
-        age = distro.reboot_required("nixos")
+        age = distro.nixos_reboot_required()
         if age is not None:
             self.facts["reboot_required_days"] = round(age, 1)
             if age > 3:
                 self.add("reboot", "medium", f"reboot pending for {age:.0f} days (kernel fixes not active)")
-
-    def check_updates_arch(self):
-        """Arch has no unattended upgrades (and unattended full upgrades are risky), so the owner is
-        told here, in the weekly email: pending updates (needs checkupdates) and reboot-required."""
-        au = distro.auto_updates("arch")
-        self.facts["auto_updates"] = au["how"]
-        cache = os.path.join(AUDIT_DIR, "updates.json")
-        c = sb.read_json(cache, {}) or {}
-        if time.time() - c.get("ts", 0) < UPDATES_CACHE_H * 3600 and isinstance(c.get("result"), dict):
-            res = c["result"]
-        else:
-            res = distro.pending_updates("arch")
-            if res["supported"] and not res["error"]:
-                try:
-                    sb.write_json(cache, {"ts": int(time.time()), "result": res}, mode=0o600)
-                except OSError:
-                    pass
-        pend = res.get("all")
-        self.facts["pending_updates"] = pend if pend is not None else (res.get("error") or "unknown")
-        if not res.get("supported"):
-            self.add("updates:unchecked", "low", "can't check for pending updates",
-                     res.get("error") or "", "pacman -S --needed pacman-contrib")
-        elif pend:
-            self.add("updates:pending", "medium" if len(pend) > 50 else "low",
-                     f"{len(pend)} package update(s) pending (no automatic updates on Arch)",
-                     ", ".join(pend[:15]) + (", ..." if len(pend) > 15 else ""), au["fix"])
-        age = distro.reboot_required("arch")
-        if age is not None:
-            self.facts["reboot_required_days"] = round(age, 1)
-            self.add("reboot", "medium" if age > 3 else "low",
-                     f"reboot pending for {age:.0f} days: the running kernel {os.uname().release} "
-                     "was upgraded (its modules are gone, so new USB/filesystem drivers can't load)",
-                     "", "reboot at a quiet time (or wait for the scheduled reboot)")
 
     # ------------------------------------------------------------------ driver
     def run_all(self, deep=True):
@@ -573,8 +479,7 @@ class Audit:
                   self.check_keys, self.check_watched, self.check_processes, self.check_kernel,
                   self.check_updates]
         if deep:
-            checks += [self.check_setuid, self.check_writable,
-                       self.check_pacman if distro.current() == "arch" else self.check_dpkg]
+            checks += [self.check_setuid, self.check_writable]
         tty = sys.stderr.isatty()
         for c in checks:
             name = getattr(c, "__name__", "check").replace("check_", "")
