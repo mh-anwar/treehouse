@@ -260,7 +260,8 @@ back) is dropped and the current sample is judged alone. Other machines are judg
 
 **Install.** `/usr/local/bin/box _balance-hook` in each account's `~/.claude/settings.json` (skel and `sync_hooks` add it
 once through lib/sbhooks.py; uninstall.sh takes it out again). Its matcher gains new tools by itself unless the user
-changed it.
+changed it. Codex gets the same hook from `/etc/codex/requirements.toml` (etc/codex-requirements.toml, NixOS module):
+a hook in a person's own Codex settings only runs after they trusted it by hand, a machine-wide one runs at once.
 
 Not covered: whether T3 itself is slow is not measured. A session that's already running is never moved
 (`t3_thread_handoff` exists, but moving a live session and its dev servers is the agent's call). Work only another

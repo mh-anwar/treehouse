@@ -557,8 +557,8 @@ and Google start with each machine on its own, and machines can share them in gr
 boxes setup` lists what's missing, then `box login claude --on NAME` prints a link. The user only clicks the link.
 Files are NOT shared between machines: push to git, use `box run`, or keep a project on every machine
 (`box help projects`).
-Agents themselves: a new T3 thread or delegate starts on the machine with room. In Claude Code this happens by itself:
-the call is moved before it runs (you're told where), and the result's ids work as usual. It goes by cores, memory,
+Agents themselves: a new T3 thread or delegate starts on the machine with room. In Claude Code and Codex this happens by
+itself: the call is moved before it runs (you're told where), and the result's ids work as usual. It goes by cores, memory,
 sessions already there, whether someone is using the machine, and what was started in the last minutes. These stay
 on {host}: a task that says "this machine" (write that to keep one here), names a machine, uses a localhost port or a
 file that's only here; a delegate with isolation "shared" that edits this checkout (reviews, research and tests move

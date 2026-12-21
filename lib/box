@@ -1449,8 +1449,8 @@ def render_rules(notices=()):
                       "efficiency: `box tune` (read-only; at setup, after updates, when it feels slow).")
     import sbbalance
     if len(sb.boxes(CFG)) > 1 and sbbalance.enabled(CFG):
-        extras.append("- Other machines: T3 threads and delegates start on the machine with room. In Claude Code that "
-                      "happens by itself (write \"on this machine\" in the task to keep one here; `box balance` shows "
+        extras.append("- Other machines: T3 threads and delegates start on the machine with room. In Claude Code and Codex "
+                      "that happens by itself (write \"on this machine\" in the task to keep one here; `box balance` shows "
                       "where they went); elsewhere pass the T3 environmentId `box pick` prints. `box help machines`.")
     if "gh" in tv:
         extras.append("- GitHub: `gh` is installed; if `gh auth status` fails, sign the user in yourself "
