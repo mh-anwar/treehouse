@@ -1182,6 +1182,15 @@ def undo():
     ent = efi_entries()
     for e in ours(ent):
         run(["efibootmgr", "--delete-bootnum", "--bootnum", e], stdout=subprocess.DEVNULL)
+    # promoted, NixOS put systemd-boot on the removable path (efi-fallback.nix): the old loader goes back
+    espm = esp_info()["mount"]
+    save = f"{espm}/{ESP_FALLBACK_SAVE}"
+    if os.path.isdir(save):
+        shutil.copytree(save, f"{espm}/EFI/BOOT", dirs_exist_ok=True)
+        say("the old system's loader is back on the EFI removable path")
+    if os.path.exists("/etc/NIXOS"):   # or the next NixOS boot would make it the default again
+        set_promoted(False)
+        say("converted.promoted = false; apply it with: treehouse-switch")
     say("firmware entry removed; /nixos and the files on the EFI partition are left (rm -rf /nixos to free the space)")
 
 
