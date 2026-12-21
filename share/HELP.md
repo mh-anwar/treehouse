@@ -113,6 +113,8 @@ open. `box janitor` shows yours, each with an id and why; `box janitor --json` f
   work, prints `[treehouse] ... waits its turn (#N in line)`, and starts by itself when a slot frees (the account with
   the fewest running checks first). It isn't hung: leave it, or run it in the background and do other work.
   Watch modes and dev servers don't count; a check stops holding its slot after {check_hold} minutes.
+  One that uses many cores (a cargo or go build, a whole vitest suite) takes several slots, at most half. Nix builds,
+  VMs and job containers are never paused; the cores they use come off the slots, at most half.
 - Other machines: when this one's slots are full, `heavy` runs type checks and lints that change no file
   (`tsc --noEmit`, `eslint` without `--fix`, `pnpm typecheck`/`lint`, `cargo check`/`clippy`, `go vet`) on the
   machine with free slots (`box run`: the project is copied there, its dependencies installed once, output streamed

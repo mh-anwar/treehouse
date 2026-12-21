@@ -129,6 +129,81 @@ class QueueOrder(unittest.TestCase):
         self.assertEqual(snap["running"], [{"pid": 1, "uid": 1000, "what": "vitest", "for_s": 3}])
 
 
+class Weights(unittest.TestCase):
+    def w(self, line, ncpu=8, slots=4):
+        argv = line.split()
+        return q.weight(argv, q.classify(argv), ncpu, slots)
+
+    def test_by_cores(self):
+        for line, want in {
+            f"node {NM}/.bin/tsc --noEmit": 1, "python3 -m unittest": 1, "pytest -q": 1, "pytest -n auto": 2,
+            f"node {NM}/.bin/vitest run": 2, f"node {NM}/.bin/vitest run src/a.test.ts": 1,
+            f"node {NM}/.bin/vitest run --maxWorkers=2": 1, f"node {NM}/.bin/jest -i": 1,
+            f"node {NM}/.bin/tsc -p tsconfig.json": 1, "cargo build": 2, "cargo test -j 2": 1, "cargo test -j2": 1,
+            "go test ./...": 2, "go test -p 1 ./...": 1, "cargo test -p core": 2,
+        }.items():
+            self.assertEqual(self.w(line), want, line)
+        self.assertEqual(self.w("cargo build", 24, 12), 6)          # at most half
+        self.assertEqual(self.w("cargo build", 2, 2), 1)
+        self.assertEqual(self.w("cargo build", 8, 0), 1)            # queue off
+
+    def test_heavy_weighs_what_it_runs(self):
+        argv = ["systemd-run", "--user", "-p", "MemoryMax=8G", "--", "/bin/bash", "-c", 'exec "$@"', "heavy"]
+        what = q.classify(argv, {"TREEHOUSE_CHECKQ": "job"})
+        self.assertEqual(q.weight(argv + ["cargo", "build"], what, 8, 4), 2)
+        self.assertEqual(q.weight(argv + ["python3", "x.py"], what, 8, 4), 1)
+
+    def test_wide_checks_take_more(self):
+        Q = q.Queue(4)
+        self.assertEqual(Q.add(1, 1000, "cargo build", 0, 2), "run")
+        self.assertEqual(Q.add(2, 1000, "cargo build", 0, 2), "run")
+        self.assertEqual(Q.add(3, 1000, "tsc", 0, 1), "wait")
+        self.assertEqual(Q.gone(1, 5), [3])
+
+    def test_no_narrow_check_passes_a_wide_one(self):
+        Q = q.Queue(4)
+        for p in (1, 2, 3):
+            Q.add(p, 1000, "tsc", 0)
+        self.assertEqual(Q.add(4, 1000, "cargo build", 1, 2), "wait")
+        self.assertEqual(Q.add(5, 1000, "tsc", 2, 1), "wait")
+        self.assertEqual(Q.gone(1, 5), [4])
+        self.assertEqual(Q.gone(2, 6), [5])
+
+    def test_nix_builds_and_vms_take_slots_but_never_all(self):
+        Q = q.Queue(4)
+        Q.others = 40                                            # a VM test run using the whole machine
+        self.assertEqual(Q.used(0), 2)
+        self.assertEqual([Q.add(p, 1000, "tsc", 0) for p in (1, 2, 3)], ["run", "run", "wait"])
+        self.assertTrue(q.queue_full(dict(Q.snapshot(0), ts=90), 100))
+        Q.others = 0
+        self.assertEqual(Q.admit(1), [3])
+
+    def test_one_check_always_goes_on(self):
+        Q = q.Queue(2)
+        Q.others = 9
+        self.assertEqual(Q.add(1, 1000, "cargo build", 0, 2), "run")
+
+    def test_meter(self):
+        m = q.Meter()
+        self.assertEqual(m.cores(0, {"nix": 10.0}), 0)           # first look: nothing to compare with
+        self.assertEqual(m.cores(5, {"nix": 30.0, 77: 1.0}), 4)
+        self.assertEqual(m.cores(10, {"nix": None, 77: 6.0}), 1)
+
+    def test_cgroups_and_vm_time(self):
+        with tempfile.TemporaryDirectory() as d:
+            for rel in ("system.slice/nix-daemon.service", "heavy.slice/docker-ab.scope",
+                        "user.slice/user-1000.slice/user@1000.service/heavy.slice/docker-cd.scope"):
+                os.makedirs(os.path.join(d, rel))
+                with open(os.path.join(d, rel, "cpu.stat"), "w") as f:
+                    f.write("usage_usec 2500000\nuser_usec 1\n")
+            self.assertEqual([q.cores_used(c) for c in q.job_cgroups(d)], [2.5] * 3)
+            os.makedirs(f"{d}/9")
+            with open(f"{d}/9/stat", "w") as f:
+                f.write("9 (qemu (x) y) S 1 " + "0 " * 9 + "250 50 0 0\n")
+            self.assertEqual(q.pid_cpu(9, d), 3.0)
+            self.assertIsNone(q.pid_cpu(10, d))
+
+
 class ProcReaders(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -196,7 +271,7 @@ class DaemonResume(unittest.TestCase):
         daemon.queue = q.Queue(1)
         daemon.queue.add(1, 1000, "vitest", 0)
         daemon.queue.add(2, 2000, "pytest", 1)
-        daemon.wrote = 10
+        daemon.wrote = daemon.measured = 10
         sent = []
         with mock.patch.object(d.os, "kill", lambda pid, sig: sent.append((pid, sig))), \
                 mock.patch.object(d.os.path, "exists", lambda p: p != "/proc/1"), \

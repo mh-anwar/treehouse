@@ -12,6 +12,11 @@ bench, go build/test/vet) or anything started with `heavy`. Watch modes, dev ser
 Processes started by a check (vitest's workers, cargo's rustc) are part of it. Containers have their own queue
 (bin/sharedbox-docker), system accounts and TREEHOUSE_CHECKQ=off are left alone.
 
+A slot stands for two cores (CHECK_SLOTS=auto). A check that will use many takes several (weight: cargo, go, a whole
+vitest suite, `-j 8`), at most half of them. Nix builds, VMs and job containers can't be paused halfway (a VM test's
+own timeouts would fail it), so they aren't: the cores they really use are measured and taken off the slots, at most
+half of them, so checks always go on.
+
 Stdlib only; no I/O except the small /proc readers at the bottom, which take the proc root as an argument.
 """
 
@@ -143,6 +148,48 @@ def classify(argv, env=None):
     return None
 
 
+MANY = {"cargo build", "cargo b", "cargo test", "cargo t", "cargo check", "cargo c", "cargo clippy", "cargo nextest",
+        "cargo bench", "go build", "go test", "go vet", "next build", "webpack", "turbo", "nx"}
+SUITES = {"vitest", "jest", "playwright"}   # many workers for a whole suite, one or two for a few named files
+JOBS_FLAG = re.compile(r"^(?:-j|-n|-p|--jobs|--numprocesses|--maxWorkers|--max-workers|--workers|--threads"
+                       r"|--test-threads|--parallel|--concurrency)(?:=?(\d+%?|auto))?$")
+
+
+def threads(argv, what, ncpu):
+    """How many cores a check will keep busy: what its own flags say, else the tool's habit."""
+    args = argv[1:]
+    named = False
+    for i, a in enumerate(args):
+        m = JOBS_FLAG.match(a)
+        if m and not (a.startswith("-p") and what not in ("go build", "go test", "go vet")) \
+                and not (a.startswith("-n") and what != "pytest"):
+            v = m.group(1) or (args[i + 1] if i + 1 < len(args) else "")
+            if v == "auto":
+                return ncpu
+            if re.fullmatch(r"\d+%", v):
+                return max(1, ncpu * int(v[:-1]) // 100)
+            if v.isdigit() and int(v):
+                return min(ncpu, int(v))
+        if i and re.search(r"\.(test|spec)\.[cm]?[jt]sx?$|_test\.", a):
+            named = True
+    if what in ("vitest", "jest") and "--runInBand" in args or "-i" in args and what == "jest":
+        return 1
+    if what in MANY or (what in SUITES and not named):
+        return ncpu
+    return 2
+
+
+def weight(argv, what, ncpu, n_slots):
+    """The slots a check takes: its cores in slots of ncpu / n_slots cores each, at least 1, at most half of all
+    (one build never shuts everyone else out)."""
+    if not n_slots or not ncpu:
+        return 1
+    if what.startswith("heavy ") and "heavy" in argv:   # bin/sharedbox-heavy: ... bash -c '...' heavy CMD ARGS
+        argv = argv[argv.index("heavy") + 1:]
+        what = classify(argv) or what
+    return max(1, min(n_slots // 2, round(threads(argv, what, ncpu) * n_slots / ncpu)))
+
+
 # package.json scripts agents run as `npm test`, `pnpm run typecheck`, `bun run lint`...
 PM = {"npm", "pnpm", "yarn", "bun"}
 SCRIPT_KIND = [(re.compile(r"^(typecheck|type-check|types|tsc|check-types|lint|eslint)(:.*)?$"), "pure"),
@@ -206,23 +253,32 @@ class Queue:
     def __init__(self, n_slots, hold_max_s=1800):
         self.slots = n_slots
         self.hold_max = hold_max_s
-        self.running = {}   # pid -> {"uid", "what", "since"}
-        self.waiting = {}   # pid -> {"uid", "what", "since"}
+        self.running = {}   # pid -> {"uid", "what", "since", "w": slots it takes}
+        self.waiting = {}
+        self.others = 0     # slots' worth of cores that Nix builds, VMs and job containers use now (measured)
 
     def counted(self, now):
         """Running checks that still hold a slot (a check counts for hold_max at most: long builds, misread
         watchers and hung runs can't block the queue forever)."""
         return [p for p, r in self.running.items() if now - r["since"] < self.hold_max]
 
+    def used(self, now):
+        """Slots taken: the running checks' weights, plus the jobs that can't be paused (at most half)."""
+        return sum(self.running[p].get("w", 1) for p in self.counted(now)) + min(self.others, self.slots // 2)
+
+    def fits(self, w, now):
+        """A check that is wider than what is left waits, unless no check runs at all: one always goes on."""
+        return not self.slots or not self.counted(now) or self.used(now) + w <= self.slots
+
     def tracked(self, pid):
         return pid in self.running or pid in self.waiting
 
-    def add(self, pid, uid, what, now):
+    def add(self, pid, uid, what, now, w=1):
         """A new check. Returns "run" or "wait" (the caller stops it)."""
         if self.tracked(pid):
             return "run" if pid in self.running else "wait"
-        rec = {"uid": uid, "what": what, "since": now}
-        if not self.slots or (len(self.counted(now)) < self.slots and not self.waiting):
+        rec = {"uid": uid, "what": what, "since": now, "w": w}
+        if not self.slots or (self.fits(w, now) and not self.waiting):
             self.running[pid] = rec
             return "run"
         self.waiting[pid] = rec
@@ -242,13 +298,16 @@ class Queue:
 
     def admit(self, now):
         """Waiting checks that get a free slot now: the account with the fewest running checks first, then the
-        oldest. Returns their pids (the caller resumes them)."""
+        oldest. The next one in line is never passed by a narrower one behind it. Returns their pids (the caller
+        resumes them)."""
         out = []
-        while self.waiting and (not self.slots or len(self.counted(now)) < self.slots):
+        while self.waiting:
             busy = {}
             for p in self.counted(now):
                 busy[self.running[p]["uid"]] = busy.get(self.running[p]["uid"], 0) + 1
             pid = min(self.waiting, key=lambda p: (busy.get(self.waiting[p]["uid"], 0), self.waiting[p]["since"], p))
+            if not self.fits(self.waiting[pid].get("w", 1), now):
+                break
             rec = self.waiting.pop(pid)
             rec["waited"] = now - rec["since"]
             rec["since"] = now
@@ -265,7 +324,7 @@ class Queue:
             return [{"pid": p, "uid": r["uid"], "what": r["what"], "for_s": int(now - r["since"])}
                     for p, r in sorted(d.items(), key=lambda kv: kv[1]["since"])]
         return {"slots": self.slots, "running": rows(self.running), "waiting": rows(self.waiting),
-                "holding": len(self.counted(now))}
+                "holding": self.used(now), "others": self.others}
 
 
 # ---------- /proc readers (proc root as an argument, for tests) ----------
@@ -330,6 +389,50 @@ def in_container(pid, proc="/proc"):
     except OSError:
         return False
     return "docker-" in cg or "libpod-" in cg
+
+
+def cores_used(path):
+    """CPU seconds a cgroup has used so far, or None when it's gone."""
+    try:
+        with open(os.path.join(path, "cpu.stat")) as f:
+            return next(int(ln.split()[1]) for ln in f if ln.startswith("usage_usec")) / 1e6
+    except (OSError, StopIteration, ValueError, IndexError):
+        return None
+
+
+def pid_cpu(pid, proc="/proc", tick=100):
+    """CPU seconds a process has used so far (all its threads), or None."""
+    try:
+        with open(f"{proc}/{pid}/stat") as f:
+            v = f.read().rsplit(")", 1)[1].split()
+        return (int(v[11]) + int(v[12])) / tick
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def job_cgroups(root="/sys/fs/cgroup"):
+    """The cgroups of jobs that can't be paused: Nix's builds, and job containers of the system's and each account's
+    own Docker (bin/sharedbox-docker puts them in heavy.slice)."""
+    import glob
+    return [os.path.join(root, "system.slice", "nix-daemon.service"),
+            *glob.glob(f"{root}/heavy.slice/docker-*.scope"),
+            *glob.glob(f"{root}/user.slice/user-*.slice/user@*.service/heavy.slice/docker-*.scope")]
+
+
+class Meter:
+    """Cores used between two looks, over a changing set of things that each count CPU seconds."""
+
+    def __init__(self):
+        self.last = {}   # key -> (seconds used, when)
+
+    def cores(self, now, used):
+        """used: {key: CPU seconds so far or None}. A key seen for the first time counts from the next look."""
+        out = 0.0
+        for k, v in used.items():
+            if v is not None and k in self.last and now > self.last[k][1]:
+                out += max(0.0, v - self.last[k][0]) / (now - self.last[k][1])
+        self.last = {k: (v, now) for k, v in used.items() if v is not None}
+        return out
 
 
 STATE = "/run/sharedbox/checkq.json"
