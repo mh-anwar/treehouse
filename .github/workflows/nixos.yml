@@ -2,8 +2,10 @@ name: nixos
 # The NixOS add-on (docs/nixos.md): the flake evaluates, a typical machine and the rescue system build, and the
 # quick VM tests pass. The long recovery VM tests (reboots, fallbacks) run with `nix flake check` on a machine
 # with KVM; they're listed in docs/nixos.md section 9.
+# A branch is checked through its pull request (merged with main), not a second time for the push.
 on:
   push:
+    branches: [ main, "release/**" ]
     paths: [ "flake.nix", "flake.lock", "nix/**", "lib/**", "install.sh", "bin/**", "share/**", "systemd/**", "etc/**", "tests/**", ".github/workflows/nixos.yml" ]
   pull_request:
     paths: [ "flake.nix", "flake.lock", "nix/**", "lib/**", "install.sh", "bin/**", "share/**", "systemd/**", "etc/**", "tests/**", ".github/workflows/nixos.yml" ]
