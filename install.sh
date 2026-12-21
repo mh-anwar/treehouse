@@ -104,7 +104,9 @@ for t in setpriv ssh-keygen useradd loginctl du; do
 done
 if ! command -v tailscale >/dev/null; then
     warn "tailscale not found. Set WEB_BIND in $ETC/sharedbox.conf to an IP"
-elif [[ -z $(tailscale ip -4 2>/dev/null) ]]; then
+elif [[ $(sed -n 's/^WEB_BIND=//p' "$ETC/sharedbox.conf" 2>/dev/null | tail -1) =~ ^(tailscale)?$ ]] \
+    && [[ -z $(tailscale ip -4 2>/dev/null) ]]; then
+    # only when the dashboard binds to Tailscale (the default); WEB_BIND=<IP> doesn't wait for it
     warn "Tailscale isn't signed in yet: the dashboard only starts once it is (tailscale up), and until then its service restarts every 2 minutes"
 fi
 # sshd: never modified here, only checked. Debian names the unit ssh, Arch sshd; Ubuntu may socket-activate it.
@@ -361,7 +363,8 @@ done
 # their user manager running from boot (friends get it when their account is made)
 for u in $(echo "$(conf_get ADMIN_USERS)" "$ADMINS" | tr ', ' '\n\n' | sed '/^$/d' | sort -u); do
     id -u "$u" >/dev/null 2>&1 || continue
-    [[ -e /var/lib/systemd/linger/$u ]] || do_ loginctl enable-linger "$u"
+    [[ -e /var/lib/systemd/linger/$u ]] || do_ loginctl enable-linger "$u" \
+        || warn "couldn't keep $u's servers running from boot (loginctl enable-linger failed)"
 done
 
 # ---------- tools ----------
@@ -375,10 +378,11 @@ if [[ $TOOLS == 1 ]]; then
     else say "  profile: full (~3.2 GB: build headers, Tauri/GTK/WebKit, media and documents, more languages, modern tools)"
     fi
     # Debian/Ubuntu: a fresh image's package lists can be missing or stale, and then about half of the full profile
-    # is "not available". Refresh them (only the lists: nothing is upgraded) when none is from the last day.
-    if [[ $DISTRO_FAMILY == debian && -d /var/lib/apt/lists ]] \
-        && [[ -z $(find /var/lib/apt/lists -maxdepth 1 -name '*_Packages' -mmin -1440 -print -quit 2>/dev/null) ]]; then
-        do_ env DEBIAN_FRONTEND=noninteractive apt-get update -qq || warn "apt-get update failed: some tools may be skipped"
+    # is "not available". Refresh them (only the lists: nothing is upgraded) when none is from the last day; waits
+    # while the system's own apt-daily/cloud-init run holds the lists lock.
+    if [[ $DISTRO_FAMILY == debian ]]; then
+        python3 -I "$SRC/lib/sbdistro.py" refresh-lists $([[ $APPLY == 1 ]] || echo --dry-run) \
+            || warn "apt-get update failed: some tools may be skipped"
     fi
     if [[ $APPLY == 1 ]]; then "$LIB/sharedbox-tools" install || warn "some tools failed; rerun: sudo sharedbox-tools install"
     else PYTHONDONTWRITEBYTECODE=1 SHAREDBOX_LIB="$SRC/lib" SHAREDBOX_CONF="$SRC/etc/sharedbox.conf" python3 -I "$SRC/lib/sharedbox-tools" install --dry-run \
@@ -394,7 +398,8 @@ if [[ -e /usr/lib/systemd/system/epmd.socket || -e /lib/systemd/system/epmd.sock
             "ListenStream=127.0.0.1:4369" > /etc/systemd/system/epmd.socket.d/60-sharedbox.conf'
         do_ systemctl daemon-reload
         # rebind now unless an Erlang node is using epmd (then at the next restart)
-        systemctl is-active -q epmd.service 2>/dev/null || do_ systemctl try-restart epmd.socket
+        systemctl is-active -q epmd.service 2>/dev/null || do_ systemctl try-restart epmd.socket \
+            || warn "epmd keeps listening on every address until the next restart"
     fi
 fi
 # Retired per-user agent pins (`box updates manual`): request records and notices move from $STATE/agent-pins to

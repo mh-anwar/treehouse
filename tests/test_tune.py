@@ -558,8 +558,11 @@ class Revert(unittest.TestCase):
                   put("systemd/network/80-sharedbox-wifi.network", "# managed by treehouse (installed as ...)\n")]
         pam = put("pam.d/sshd", "session optional pam_motd.so motd=/run/motd.dynamic noupdate\n"
                                 "session optional pam_motd.so noupdate\n")
-        gone = tune.revert(root, pam)
-        self.assertEqual(sorted(p for p in gone if not p.endswith("edit)")), sorted(ours))
+        conffile = put("default/earlyoom", tune.EARLYOOM_BODY)   # the package's own file: its default comes back
+        gone = tune.revert(root, pam, installed=lambda n: n == "earlyoom")
+        self.assertEqual(sorted(p for p in gone if not p.endswith(")")), sorted(ours))
+        with open(conffile) as f:
+            self.assertEqual(tune.earlyoom_args(f.read()), "-r 3600")
         for p in ours:
             self.assertFalse(os.path.exists(p))
         for p in theirs:

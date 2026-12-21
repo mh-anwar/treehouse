@@ -109,6 +109,10 @@ fi
 # apt timer drop-ins exist only on Debian/Ubuntu (install.sh adds nothing like it on Arch); no-ops elsewhere
 rm -f /etc/systemd/system/apt-daily.timer.d/sharedbox.conf /etc/systemd/system/apt-daily-upgrade.timer.d/sharedbox.conf
 rmdir /etc/systemd/system/apt-daily.timer.d /etc/systemd/system/apt-daily-upgrade.timer.d 2>/dev/null || true
+# epmd local-only drop-in (install.sh, full profile's Erlang): Erlang stays installed, so its socket goes back to
+# the package's own listen addresses at the next restart
+rm -f /etc/systemd/system/epmd.socket.d/60-sharedbox.conf
+rmdir /etc/systemd/system/epmd.socket.d 2>/dev/null || true
 rm -f /etc/systemd/system/user.slice.d/60-sharedbox.conf /etc/systemd/system/user@.service.d/60-sharedbox-oomd.conf \
     /etc/systemd/oomd.conf.d/60-sharedbox.conf
 rmdir /etc/systemd/system/user.slice.d /etc/systemd/system/user@.service.d /etc/systemd/oomd.conf.d 2>/dev/null || true

@@ -511,12 +511,17 @@ class NewOwnerT3(unittest.TestCase):
     """A new machine's owner never had T3's own t3code.service: their T3 runs under `box t3` from the start."""
     def test_marked_once_only_when_there_is_nothing_to_move(self):
         d = tempfile.mkdtemp(dir=TMP)
-        st = {"owner": True, "old": False, "t3": "/usr/local/bin/t3"}
+        st = {"owner": True, "old": False, "t3": "/usr/local/bin/t3", "busy": True}
         for k, v in {"T3_MANAGED_MARK": os.path.join(d, "t3-managed"), "T3_RETIRED_MARK": os.path.join(d, "t3-retired"),
-                     "is_t3_owner": lambda: st["owner"], "t3_old_installed": lambda: st["old"]}.items():
+                     "is_t3_owner": lambda: st["owner"], "t3_old_installed": lambda: st["old"],
+                     "t3_runtime_info": lambda: {}}.items():
             self.addCleanup(setattr, box, k, getattr(box, k))
             setattr(box, k, v)
-        with mock.patch.object(box.shutil, "which", lambda n: st["t3"]):
+        with mock.patch.object(box.shutil, "which", lambda n: st["t3"]), \
+                mock.patch.object(box.sb, "tcp_listening", lambda p: st["busy"] and p == 3773):
+            self.assertFalse(box.owner_t3_fresh())          # the owner runs T3 some other way on its port: kept
+            self.assertFalse(os.path.exists(box.T3_MANAGED_MARK))
+            st["busy"] = False
             st["old"] = True
             self.assertFalse(box.owner_t3_fresh())          # T3's own service is there: the tick moves it later
             st["old"], st["owner"] = False, False

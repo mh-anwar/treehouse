@@ -2715,9 +2715,13 @@ def t3_running_version():
 
 def owner_t3_fresh():
     """A new machine's owner never had T3's own t3code.service (nothing to move): their T3 runs under `box t3` from
-    the start, like a friend's, on OWNER_T3_PORT. Marks it so, once; True when it did."""
+    the start, like a friend's, on OWNER_T3_PORT. Marks it so, once; True when it did. Not while a T3 already runs
+    as this account or anything holds the owner's T3 ports: an owner who runs T3 some other way keeps it (the socket
+    couldn't bind now and would take the port from it at the next restart)."""
     if (not is_t3_owner() or os.path.exists(T3_MANAGED_MARK) or os.path.exists(T3_RETIRED_MARK)
             or t3_old_installed() or not shutil.which("t3")):
+        return False
+    if t3_runtime_info() or any(sb.tcp_listening(p) for p in owner_t3_ports()):
         return False
     os.makedirs(os.path.dirname(T3_MANAGED_MARK), exist_ok=True)
     open(T3_MANAGED_MARK, "a").close()

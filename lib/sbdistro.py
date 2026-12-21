@@ -16,6 +16,7 @@ Arch rules this module keeps:
 
     python3 -I sbdistro.py shell        DISTRO_FAMILY=... lines for install.sh (eval)
     python3 -I sbdistro.py preflight    detected distro, package manager, missing tools + install commands
+    python3 -I sbdistro.py refresh-lists [--dry-run]   Debian/Ubuntu: apt-get update when the lists are a day old
 """
 
 import glob
@@ -283,6 +284,46 @@ def sync_db_age_days():
     if not dbs:
         return None
     return (time.time() - min(os.path.getmtime(p) for p in dbs)) / 86400
+
+
+APT_LISTS = "/var/lib/apt/lists"
+APT_LOCK_WAIT = 300   # seconds refresh_lists waits for whoever holds the package lists (apt-daily, cloud-init)
+APT_LOCK_PAUSE = 10
+
+
+def refresh_lists(dry=False, fam=None, lists=APT_LISTS, wait=APT_LOCK_WAIT, pause=APT_LOCK_PAUSE):
+    """Debian/Ubuntu: `apt-get update` (the package lists only; nothing is upgraded) when no list is from the
+    last day; a fresh image's lists can be missing or stale, and then about half of the full profile is "not
+    available". Right after a cloud VM boots, apt-daily or cloud-init often hold the lists lock, and
+    `apt-get update` doesn't wait for it (DPkg::Lock::Timeout only covers dpkg's lock), so a lock failure is
+    retried for up to `wait` seconds. Returns True when the lists are fresh (or nothing was needed)."""
+    if (fam or current()) != "debian" or not os.path.isdir(lists):
+        return True
+    day_ago = time.time() - 86400
+    if any(os.path.getmtime(p) > day_ago for p in glob.glob(os.path.join(lists, "*_Packages"))):
+        return True
+    cmd = ["apt-get", "update", "-qq"]
+    if dry:
+        print("    would run: " + " ".join(cmd))
+        return True
+    env = dict(os.environ, DEBIAN_FRONTEND="noninteractive", LC_ALL="C")  # C: the lock message is matched
+    deadline = time.monotonic() + wait
+    told = False
+    while True:
+        r = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        if r.returncode == 0:
+            sys.stdout.write(r.stdout)
+            sys.stderr.write(r.stderr)
+            return True
+        locked = "Could not get lock" in r.stderr or "Unable to lock" in r.stderr
+        if not locked or time.monotonic() + pause > deadline:
+            sys.stdout.write(r.stdout)
+            sys.stderr.write(r.stderr)
+            return False
+        if not told:
+            print("    the package lists are busy (the system's own update is running): waiting for it", flush=True)
+            told = True
+        time.sleep(pause)
 
 
 def available(pkgs, fam=None):
@@ -795,5 +836,7 @@ if __name__ == "__main__":
         _cli_shell()
     elif cmd == "preflight":
         _cli_preflight()
+    elif cmd == "refresh-lists":
+        sys.exit(0 if refresh_lists(dry="--dry-run" in sys.argv[2:]) else 1)
     else:
-        sys.exit(f"usage: {sys.argv[0]} shell|preflight")
+        sys.exit(f"usage: {sys.argv[0]} shell|preflight|refresh-lists [--dry-run]")

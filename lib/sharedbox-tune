@@ -3524,6 +3524,11 @@ def cmd_apply(a):
 
 
 REVERT_KEEP = ("sharedbox",)   # under /etc: the owner's settings, which uninstall keeps
+# package conffiles apply rewrites whole: put back with the package's own default (deleting a conffile makes dpkg
+# leave it missing on every later upgrade), while the package is still installed
+REVERT_RESTORE = {"default/earlyoom": ("earlyoom", "# Default settings for earlyoom (put back by treehouse's "
+                                                   "uninstall)\n\n# Options to pass to earlyoom\n"
+                                                   'EARLYOOM_ARGS="-r 3600"\n')}
 PAM_NOUPDATE_RE = re.compile(r"^(session\s+optional\s+pam_motd\.so\s+motd=/run/motd\.dynamic) noupdate\s*$", re.M)
 
 
@@ -3537,20 +3542,32 @@ def ours(path):
     return first.startswith((MANAGED, "Explanation: " + MANAGED[2:]))
 
 
-def revert(root="/etc", pam=PAM_SSHD):
-    """Undo `apply` for uninstall.sh: every file under /etc it wrote (first line MANAGED) goes, and the login-message
-    edit of /etc/pam.d/sshd is taken back. What the running system already uses (sysctl values, the watchdog, GRUB's
-    menu once rebuilt) goes back to the distro's defaults at the next restart. Returns the paths removed."""
+def revert(root="/etc", pam=PAM_SSHD, installed=None):
+    """Undo `apply` for uninstall.sh: every file under /etc it wrote (first line MANAGED) goes, except a package's
+    conffile (REVERT_RESTORE), which gets the package's default back, and the login-message edit of /etc/pam.d/sshd
+    is taken back. What the running system already uses (sysctl values, the watchdog, GRUB's menu once rebuilt)
+    goes back to the distro's defaults at the next restart. Returns the paths removed or put back."""
+    import shutil
+    installed = installed or shutil.which
     gone = []
     keep = {os.path.join(root, k) for k in REVERT_KEEP}
+    restore = {os.path.join(root, k): v for k, v in REVERT_RESTORE.items()}
     for d, dirs, files in os.walk(root):
         dirs[:] = [x for x in dirs if os.path.join(d, x) not in keep and not os.path.islink(os.path.join(d, x))]
         for n in files:
             p = os.path.join(d, n)
             if not os.path.islink(p) and os.path.isfile(p) and ours(p):
                 try:
-                    os.unlink(p)
-                    gone.append(p)
+                    if p in restore and installed(restore[p][0]):
+                        tmp = p + ".sbtmp"
+                        with open(tmp, "w") as f:
+                            f.write(restore[p][1])
+                        os.chmod(tmp, 0o644)
+                        os.replace(tmp, p)
+                        gone.append(p + " (the package's default put back)")
+                    else:
+                        os.unlink(p)
+                        gone.append(p)
                 except OSError:
                     pass
     text = read(pam, None)
@@ -3572,7 +3589,7 @@ def cmd_revert(a):
     for cmd in (["systemctl", "daemon-reload"], ["udevadm", "control", "--reload"]):
         subprocess.run(cmd, capture_output=True)
     for p in gone:
-        print(f"removed {p}")
+        print(f"took back {p}")
     print(f"tuning: {len(gone)} change(s) taken back; the running system follows at the next restart")
 
 

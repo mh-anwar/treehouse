@@ -231,6 +231,23 @@ class AptRetry(unittest.TestCase):
         self.assertEqual(len(ran), 1)
 
 
+class RefreshLists(unittest.TestCase):
+    def test_waits_for_the_lists_lock(self):
+        # right after a cloud VM boots apt-daily holds the lists lock: apt-get update fails at once, so it is retried
+        import tempfile
+        busy = subprocess.CompletedProcess([], 100, "", "E: Could not get lock /var/lib/apt/lists/lock. It is held "
+                                           "by process 812 (apt-get)\nE: Unable to lock directory /var/lib/apt/lists/\n")
+        with tempfile.TemporaryDirectory() as lists, \
+                patch.object(sbdistro.subprocess, "run", side_effect=[busy, busy,
+                             subprocess.CompletedProcess([], 0, "", "")]) as run, \
+                patch.object(sbdistro.time, "sleep"):
+            self.assertTrue(sbdistro.refresh_lists(fam="debian", lists=lists, wait=60, pause=1))
+            self.assertEqual(run.call_count, 3)
+            with patch.object(sbdistro.subprocess, "run", return_value=subprocess.CompletedProcess(
+                    [], 100, "", "E: Failed to fetch http://archive.example.net\n")) as run2:
+                self.assertFalse(sbdistro.refresh_lists(fam="debian", lists=lists, wait=60, pause=1))
+                self.assertEqual(run2.call_count, 1)   # other errors aren't retried
+
 class FedPackages(unittest.TestCase):
     def roster(self, box, names, family="debian", ts=NOW):
         doc = sbfed.build_roster(box, "secondary", {}, 1, ts, packages={"family": family, "names": names})

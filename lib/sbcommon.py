@@ -532,6 +532,21 @@ def tcp_clients(port, procnet="/proc/net"):
     return n
 
 
+def tcp_listening(port, procnet="/proc/net"):
+    """Something listens on local TCP `port` (any address, any account), from /proc/net/tcp{,6}."""
+    for name in ("tcp", "tcp6"):
+        try:
+            with open(os.path.join(procnet, name)) as f:
+                next(f, None)
+                for line in f:
+                    cols = line.split()
+                    if len(cols) > 3 and cols[3] == "0A" and cols[1].rsplit(":", 1)[-1].upper() == f"{port:04X}":
+                        return True
+        except OSError:
+            pass
+    return False
+
+
 # ---------- json files ----------
 
 def read_json(path, default=None):
