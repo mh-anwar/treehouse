@@ -2797,7 +2797,7 @@ def t3_write_units(host, env):
           "Environment=T3CODE_TELEMETRY_ENABLED=false"]  # no usage telemetry from a shared box
     t3 += [f"Environment={k}={sd_escape(v)}" for k, v in env.items()]
     t3 += ["ExecStart=/usr/local/bin/t3 serve",
-           f"ExecStartPost=/bin/bash -c '{sd_escape(ready)}'",  # started = answering (first start downloads T3)
+           f"ExecStartPost={sb.bash_path()} -c '{sd_escape(ready)}'",  # started = answering (first start downloads T3)
            # T3 marks its agent slice CPUWeight=10 (servers get 100): under any contention agents got ~9% of the
            # CPU, ~2% with several busy jobs. Agents are the work here, so they get equal weight.
            f"ExecStartPost=-/usr/bin/systemctl --user set-property --runtime {T3_AGENTS_SLICE} "

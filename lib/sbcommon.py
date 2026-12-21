@@ -19,6 +19,13 @@ import time
 
 import sbrunning
 
+# NixOS keeps every command under /run/current-system/sw/bin (setuid ones under /run/wrappers/bin): treehouse's
+# tools find them whatever PATH they were started with (a timer, a minimal service, a test harness)
+for _d in ("/run/wrappers/bin", "/run/current-system/sw/bin"):
+    if os.path.isdir(_d) and _d not in os.environ.get("PATH", "").split(":"):
+        os.environ["PATH"] = os.environ.get("PATH", "/usr/bin:/bin") + ":" + _d
+del _d
+
 CONF_PATH = os.environ.get("SHAREDBOX_CONF", "/etc/sharedbox/sharedbox.conf")
 TOOLS_LOCAL = "/etc/sharedbox/tools.local"   # sharedbox-tools' extra packages ("apt NAME" / "pkg NAME" / "npm NAME@V")
 STATE_DIR = os.environ.get("SHAREDBOX_STATE", "/var/lib/sharedbox")
@@ -196,6 +203,11 @@ DEFAULTS = {
     "REQUEST_DAILY_LIMIT": "200",
     # email (weekly health report + urgent alerts)
     "MAIL_TO": "",
+    # what reaches the owner right away: "all" (every report and alert, as before) or "quiet" (only emergencies
+    # and decisions only a person can make; everything else waits for one daily digest at DIGEST_TIME, sent only
+    # when there is something in it). The NixOS module defaults to quiet (docs/nixos.md section 5).
+    "NOTIFY": "all",
+    "DIGEST_TIME": "09",
     "MAIL_FROM": "",
     "SMTP_HOST": "smtp.gmail.com",
     "SMTP_PORT": "587",
@@ -1419,12 +1431,132 @@ def email_taken(email, reg=None):
 CONF_VALUE_RE = re.compile(r"[A-Za-z0-9 ._:/@,+%=-]*")
 
 
+# ---------- what reaches the owner, and when (NOTIFY) ----------
+DIGEST = os.path.join(STATE_DIR, "digest.jsonl")
+# Needs a person now: hardware failing, the disk filling up, a security hole being exploited, money, a machine
+# that couldn't fix itself. Everything treehouse recovers from by itself (a restart, a rolled-back update, a
+# service it restarted, an install for one account) is routine.
+EMERGENCY_RE = re.compile(
+    r"disk almost full|filesystem errors|SMART health|exploited right now|Cloudflare usage|"
+    r"didn't come back|couldn't recover|can't recover|is unreachable|data loss|needs a person", re.I)
+
+
+def quiet(cfg):
+    return (cfg.get("NOTIFY") or "all").strip().lower() == "quiet"
+
+
+def notify_now(cfg, subject, text="", kind="routine", now=None):
+    """Should a message to the owner go out now? kind: "emergency" and "decision" always do; "routine" does unless
+    NOTIFY=quiet, which puts it in the daily digest instead (returns False)."""
+    if not quiet(cfg) or kind in ("emergency", "decision") or EMERGENCY_RE.search(subject or ""):
+        return True
+    try:
+        with open(DIGEST, "a") as f:
+            f.write(json.dumps({"ts": int(now or time.time()), "subject": str(subject)[:300],
+                                "text": str(text)[:3000]}) + "\n")
+        os.chmod(DIGEST, 0o600)
+    except OSError:
+        return True   # couldn't keep it for later: better said now than lost
+    return False
+
+
+def take_digest(now=None):
+    """The digest's entries, and an empty digest. [] when there's nothing."""
+    try:
+        with open(DIGEST) as f:
+            items = [json.loads(ln) for ln in f if ln.strip()]
+    except (OSError, ValueError):
+        return []
+    try:
+        os.unlink(DIGEST)
+    except OSError:
+        pass
+    return items
+
+
+# NixOS: settings fixed by the system configuration (services.treehouse.settings). install.sh --state-only copies
+# them into a marked block at the end of sharedbox.conf, so every reader sees them and they win (the last line of
+# a key wins); set_config refuses to change them. docs/nixos.md section 5.
+NIX_SETTINGS = os.environ.get("TREEHOUSE_NIX_SETTINGS", "/etc/treehouse/settings.conf")
+NIX_BLOCK_START = "# ---- set by the NixOS configuration (services.treehouse.settings); change them there ----"
+NIX_BLOCK_END = "# ---- end of the NixOS settings ----"
+
+
+class LockedSetting(ValueError):
+    """A setting the machine's NixOS configuration fixes."""
+
+
+def nix_settings(path=None):
+    """KEY -> value of the settings the NixOS configuration fixes ({} elsewhere)."""
+    out = {}
+    try:
+        with open(path or NIX_SETTINGS) as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    out[k.strip()] = v.strip()
+    except OSError:
+        pass
+    return out
+
+
+def write_nix_block(path=None, settings_path=None):
+    """Rewrite the NixOS block at the end of sharedbox.conf from the settings file (removed when empty)."""
+    path = path or CONF_PATH
+    d, base = os.path.split(path)
+    with file_lock(os.path.join(d, "." + base + ".lock"), wait=120):   # the same lock as set_config
+        _write_nix_block(path, nix_settings(settings_path))
+
+
+def _write_nix_block(path, fixed):
+    try:
+        with open(path) as f:
+            lines = f.read().splitlines()
+        st = os.stat(path)
+        mode, owner = st.st_mode & 0o7777, (st.st_uid, st.st_gid)
+    except FileNotFoundError:
+        lines, mode, owner = [], 0o644, None
+    out, inside = [], False
+    for line in lines:
+        if line == NIX_BLOCK_START:
+            inside = True
+        elif line == NIX_BLOCK_END:
+            inside = False
+        elif not inside:
+            out.append(line)
+    while out and out[-1] == "":
+        out.pop()
+    if fixed:
+        out += ["", NIX_BLOCK_START] + [f"{k}={v}" for k, v in fixed.items()] + [NIX_BLOCK_END]
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=".tmp-conf-")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write("\n".join(out) + "\n")
+        os.chmod(tmp, mode)
+        if owner and os.geteuid() == 0:
+            os.chown(tmp, *owner)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def set_config(updates, path=None):
     """Set KEY=VALUE lines in sharedbox.conf in place: comments, order and other keys are kept. The first
     KEY= line is rewritten (later duplicates dropped, since the last one would win); new keys are appended.
     Atomic, and the file keeps its mode and owner. One writer at a time (a 0600 lock file next to it): the admin
-    daemon, fed-sync and a hand-over's jobs all write it, and a lost write could leave two main machines or none."""
+    daemon, fed-sync and a hand-over's jobs all write it, and a lost write could leave two main machines or none.
+    Keys the NixOS configuration fixes are refused."""
     path = path or CONF_PATH
+    locked = sorted(k for k in updates if k in nix_settings())
+    if locked:
+        raise LockedSetting(f"{', '.join(locked)} {'is' if len(locked) == 1 else 'are'} set by this machine's "
+                            "NixOS configuration (services.treehouse.settings in /etc/nixos/treehouse.nix); "
+                            "change it there")
     for k, v in updates.items():
         if not re.fullmatch(r"[A-Z][A-Z0-9_]*", k) or not CONF_VALUE_RE.fullmatch(str(v)):
             raise ValueError(f"refusing to write {k}: unexpected characters in the value")
@@ -1766,7 +1898,18 @@ def migrate_user_state():
     shutil.rmtree(old)
 
 
-PKG_COMMS = {"dpkg", "apt", "apt-get", "aptitude", "unattended-upgr", "pacman", "apt.systemd.dai"}
+# comm names are cut at 15 characters: "switch-to-confi" is NixOS's switch-to-configuration
+PKG_COMMS = {"dpkg", "apt", "apt-get", "aptitude", "unattended-upgr", "pacman", "apt.systemd.dai",
+             "nixos-rebuild", "switch-to-confi"}
+# The login shell for accounts treehouse creates. On NixOS /bin/bash only exists through envfs, which sshd's
+# shell check doesn't accept ("shell /bin/bash does not exist"), so use the system profile's real path there.
+NIXOS_BASH = "/run/current-system/sw/bin/bash"
+
+
+def bash_path():
+    return NIXOS_BASH if os.path.exists(NIXOS_BASH) else "/bin/bash"
+
+
 PKG_LOCKS = ("/var/lib/dpkg/lock-frontend", "/var/lib/dpkg/lock", "/var/lib/pacman/db.lck")
 
 

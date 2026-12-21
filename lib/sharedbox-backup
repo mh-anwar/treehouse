@@ -57,6 +57,7 @@ import urllib.parse
 
 sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", os.path.dirname(os.path.abspath(__file__))))
 import sbcommon as sb  # noqa: E402
+import sbunits  # noqa: E402
 
 PASS_FILE = "/etc/sharedbox/backup-pass"
 EXTRA_EXCLUDES = "/etc/sharedbox/backup-excludes"
@@ -80,7 +81,7 @@ KEEP = ["--keep-hourly", "24", "--keep-daily", "7", "--keep-weekly", "4", "--kee
 REMOTE_FILE = "/etc/sharedbox/backup-remote"   # rest: targets: {url, user, password, repo_password}, root 0600
 SERVE_ETC = "/etc/sharedbox/backup-serve"      # root 0700: htpasswd, env, <machine>.json
 SERVE_UNIT = "sharedbox-backup-serve.service"
-SERVE_DROPIN = "/etc/systemd/system/sharedbox-backup-serve.service.d/paths.conf"
+SERVE_DROPIN = f"{sbunits.unit_dir()}/sharedbox-backup-serve.service.d/paths.conf"
 PRUNE_TIMER = "sharedbox-backup-prune.timer"
 CHECK_TIMER = "sharedbox-backup-check.timer"   # notes newly arrived snapshots every 10 minutes
 REST_SERVER = "/usr/local/bin/rest-server"
@@ -531,7 +532,7 @@ SERVE_LIB = "/var/lib/sharedbox-backup-serve"          # root:SERVE_USER 0750: h
 HTPASSWD = SERVE_LIB + "/htpasswd"
 SERVE_CACHE = "/var/cache/restic-serve"                # SERVE_USER's restic cache for prune
 SERVE_DROPINS = {"sharedbox-backup-serve.service": SERVE_DROPIN,
-                 "sharedbox-backup-prune.service": "/etc/systemd/system/sharedbox-backup-prune.service.d/paths.conf"}
+                 "sharedbox-backup-prune.service": f"{sbunits.unit_dir()}/sharedbox-backup-prune.service.d/paths.conf"}
 TOOLS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sharedbox-tools")
 NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,30}")
 KEEP_DAYS = 14             # snapshots first seen in the last 14 days are never forgotten (BACKUP_SERVE_KEEP_DAYS)
@@ -826,12 +827,25 @@ def serve_state():
     return st if isinstance(st, dict) else {}
 
 
+def _enable(run, units, now=False):
+    """systemctl enable [--now], or treehouse's drop-in enabling on NixOS (lib/sbunits.py)."""
+    if sbunits.dropin_mode():
+        return sbunits.enable(units, now=now)
+    return run(["systemctl", "enable", *(["--now"] if now else []), *units], capture_output=True).returncode
+
+
+def _disable(run, units, now=False):
+    if sbunits.dropin_mode():
+        return sbunits.disable(units, now=now)
+    return run(["systemctl", "disable", *(["--now"] if now else []), *units], capture_output=True).returncode
+
+
 def save_serve_state(st):
     sb.write_json(SERVE_STATE, st, mode=0o644)
 
 
 def serve_off(run=subprocess.run):
-    run(["systemctl", "disable", "--now", SERVE_UNIT, PRUNE_TIMER, CHECK_TIMER], capture_output=True)
+    _disable(run, [SERVE_UNIT, PRUNE_TIMER, CHECK_TIMER], now=True)
     with serve_lock():
         st = serve_state()
         st["on"] = False
@@ -891,7 +905,7 @@ def serve_apply(run=subprocess.run, ip=None):
                                          mode=0o644)
     if unit_changed:
         run(["systemctl", "daemon-reload"], capture_output=True)
-    run(["systemctl", "enable", PRUNE_TIMER, CHECK_TIMER, SERVE_UNIT], capture_output=True)
+    _enable(run, [PRUNE_TIMER, CHECK_TIMER, SERVE_UNIT])
     run(["systemctl", "start", PRUNE_TIMER, CHECK_TIMER], capture_output=True)
     active = run(["systemctl", "is-active", "--quiet", SERVE_UNIT], capture_output=True).returncode == 0
     if not active or env_changed or unit_changed:
@@ -1482,7 +1496,7 @@ def use_remote(line, machine="", run=subprocess.run):
     st = load()
     st.update(error="", repo=blob["url"])
     save(st)
-    run(["systemctl", "enable", "--now", "sharedbox-backup.timer"], capture_output=True)
+    _enable(run, ["sharedbox-backup.timer"], now=True)
     sb.log_event("backup_target_set", None, to=who)
     note = f" The backups made so far stay in {old}." if old and old != blob["url"] else ""
     return {"ok": True, "message": f"This machine now backs up to {who} every hour, into a repository of its own "

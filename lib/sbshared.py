@@ -21,8 +21,9 @@ import tempfile
 import time
 
 import sbcommon as sb
+import sbunits
 
-SYSTEMD_DIR = "/etc/systemd/system"
+SYSTEMD_DIR = sbunits.unit_dir()   # /etc/systemd/system; /etc/systemd/system.attached on NixOS
 SLICE = "sharedbox-shared.slice"
 NAME_RE = re.compile(r"^[a-z][a-z0-9-]{1,30}$")
 ACTIONS = ("create", "describe", "set", "start", "stop", "restart", "rm", "logs")
@@ -41,6 +42,7 @@ def check_desc(desc):
         return "", f"the description can be at most {DESC_MAX} characters"
     return d, None
 EXEC_PATH = ("/usr/local/bin", "/usr/bin", "/bin")
+NIX_LD_LIB = "/run/current-system/sw/share/nix-ld/lib"
 MAX_ARGS, MAX_CMD_BYTES, MAX_LOG_LINES = 64, 4096, 500
 LOCK = os.path.join(sb.STATE_DIR, ".shared.lock")
 
@@ -181,6 +183,8 @@ def render_unit(cfg, name, argv, port):
         f"WorkingDirectory={esc(d)}",
         f"Environment=PORT={int(port)}", f'Environment="HOME={esc(d)}"',
         "Environment=PATH=/usr/local/bin:/usr/bin:/bin",
+        # NixOS: prebuilt wheels and native modules find libstdc++ and friends where nix-ld keeps them
+        *(["Environment=LD_LIBRARY_PATH=" + NIX_LD_LIB] if os.path.isdir(NIX_LD_LIB) else []),
         "ExecStart=" + " ".join(sd_quote(a) for a in argv),
         # group servers are never stopped automatically: back after any stop (an out-of-memory one included), and
         # systemd-oomd picks something else when memory runs out. Their slice's MemoryMax still caps them all.
@@ -304,6 +308,10 @@ def _free_port(cfg, reg, want=None, keep=None, busy=()):
 
 
 def _sctl(*args):
+    if args and args[0] in ("enable", "disable") and sbunits.dropin_mode():
+        units = [a for a in args[1:] if a != "--now"]
+        rc = (sbunits.enable if args[0] == "enable" else sbunits.disable)(units, now="--now" in args)
+        return rc == 0, "" if rc == 0 else f"systemctl {args[0]} failed"
     r = _run(["systemctl", *args])
     return r.returncode == 0, (r.stderr or r.stdout).strip()[-400:]
 
@@ -566,6 +574,27 @@ def sync(cfg, log=print):
     for name in registry():  # units written before group servers were always kept running
         if KEEP_DROPIN and _write_dropin(unit(name)):
             changed = True
+    # A server with a command whose unit file is gone (a machine moved onto NixOS keeps /srv and the registry,
+    # but not the old /etc/systemd/system): write it again from the registry and start it, as it ran before.
+    restored = []
+    for name, rec in registry().items():
+        u = unit(name)
+        cmd = rec.get("cmd") or []
+        if not cmd or check_cmd(cmd) or any(os.path.exists(os.path.join(d, u))
+                                            for d in (SYSTEMD_DIR, "/etc/systemd/system")):
+            continue
+        exe, err = resolve_exe(cfg, name, cmd[0])
+        if err:
+            log(f"group server {name}: its unit is missing and {err}")
+            continue
+        _write(os.path.join(SYSTEMD_DIR, u), render_unit(cfg, name, [exe] + cmd[1:], rec.get("port")))
+        _write_dropin(u)
+        restored.append(u)
+    if restored:
+        _sctl("daemon-reload")
+        for u in restored:
+            _sctl("enable", "--now", u)
+            log(f"group server unit {u} written again from the registry and started")
     for n in sorted(want - members):
         if _run(["gpasswd", "-a", n, cfg["SHARED_GROUP"]]).returncode == 0:
             log(f"added {n} to {cfg['SHARED_GROUP']} (takes effect at their next login/T3 restart)")

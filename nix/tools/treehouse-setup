@@ -1,0 +1,366 @@
+#!/usr/bin/env python3
+"""treehouse-setup: turn a fresh NixOS into a treehouse machine (docs/nixos.md section 2).
+
+    sudo nix --extra-experimental-features 'nix-command flakes' run github:mh-anwar/treehouse#setup
+
+  --owner NAME        the owner's account (default: the account that ran sudo)
+  --join MACHINE      this machine joins MACHINE's treehouse (same tailnet): BOX_ROLE=secondary, BOXES
+  --treehouse URL     flake reference treehouse comes from (default: the newest stable release on GitHub)
+  --no-switch         write the files, don't switch (prints what would happen)
+  --no-tailscale      don't sign in to Tailscale now
+  --yes               don't ask before switching
+  --data-disk UUID    also mount this unmounted filesystem as data (repeatable; ones labelled data* are found)
+  --no-reboot         don't restart at the end (one restart proves the new boot chain while you are here)
+
+It only reads until the files are written: checks, then what it found, then /etc/nixos/{flake.nix,
+treehouse.nix,treehouse-packages.json} (the person's configuration.nix and hardware-configuration.nix are kept
+and imported), then a switch with automatic rollback (treehouse-switch).
+"""
+import argparse
+import glob
+import json
+import os
+import pwd
+import re
+import shutil
+import subprocess
+import sys
+
+ETC_NIXOS = "/etc/nixos"
+DEFAULT_URL = "github:mh-anwar/treehouse"
+SELF = os.path.dirname(os.path.realpath(__file__))
+
+
+def say(msg):
+    print(f"==> {msg}", flush=True)
+
+
+def warn(msg):
+    print(f"warning: {msg}", file=sys.stderr, flush=True)
+
+
+def sh(cmd, **kw):
+    return subprocess.run(cmd, capture_output=True, text=True, **kw)
+
+
+def nix_str(s):
+    return json.dumps(s)  # a JSON string is a valid Nix string (no ${ in our values)
+
+
+# ---------- what the machine is ----------
+def is_nixos():
+    try:
+        return "ID=nixos" in open("/etc/os-release").read()
+    except OSError:
+        return False
+
+
+def uefi():
+    return os.path.isdir("/sys/firmware/efi")
+
+
+def systemd_boot():
+    return os.path.isfile("/boot/loader/loader.conf") or os.path.isdir("/boot/EFI/systemd") or \
+        any(os.path.isdir(p) for p in glob.glob("/boot/efi/EFI/systemd"))
+
+
+def esp_mount():
+    for m in ("/boot", "/boot/efi", "/efi"):
+        r = sh(["findmnt", "-no", "FSTYPE", m])
+        if r.returncode == 0 and r.stdout.strip() == "vfat":
+            return m
+    return None
+
+
+def esp_size_mb(m):
+    st = os.statvfs(m)
+    return st.f_blocks * st.f_frsize // (1024 * 1024)
+
+
+def generations_for(size_mb):
+    # ~60 MB per version (kernel + initrd) and ~350 MB for the rescue system
+    if size_mb >= 900:
+        return 10
+    return max(2, (size_mb - 400) // 60)
+
+
+def owner_keys(home, name):
+    """The owner's SSH keys: their own ~/.ssh/authorized_keys and the ones their NixOS configuration declares
+    (users.users.NAME.openssh.authorizedKeys, written to /etc/ssh/authorized_keys.d/NAME)."""
+    keys = []
+    for path in (os.path.join(home, ".ssh", "authorized_keys"), f"/etc/ssh/authorized_keys.d/{name}"):
+        try:
+            for line in open(path):
+                line = line.strip()
+                if re.match(r"^(ssh-|ecdsa-|sk-)", line) and line not in keys:
+                    keys.append(line)
+        except OSError:
+            pass
+    return keys
+
+
+def unmounted_disks():
+    """Filesystems on disks that nothing mounts. Never formatted, and only the ones labelled data* (or named with
+    --data-disk) are mounted: a stranger's spare disk may be another system, a hibernated Windows or a USB stick."""
+    r = sh(["lsblk", "-J", "-o", "NAME,UUID,FSTYPE,MOUNTPOINTS,TYPE,PARTTYPE,LABEL"])
+    try:
+        tree = json.loads(r.stdout)["blockdevices"]
+    except (ValueError, KeyError):
+        return []
+    found = []
+
+    def walk(nodes):
+        for n in nodes:
+            mps = [m for m in (n.get("mountpoints") or []) if m]
+            if n.get("uuid") and n.get("fstype") in ("ext4", "xfs", "btrfs") and not mps \
+                    and (n.get("parttype") or "").lower() != "c12a7328-f81f-11d2-ba4b-00a0c93ec93b":
+                found.append({"uuid": n["uuid"], "fsType": n["fstype"], "name": n["name"], "label": n.get("label") or ""})
+            walk(n.get("children") or [])
+    walk(tree)
+    # anything already in the person's configuration (by uuid) isn't ours to mount
+    cfg = ""
+    for f in glob.glob(f"{ETC_NIXOS}/*.nix"):
+        cfg += open(f).read()
+    return [d for d in found if d["uuid"] not in cfg]
+
+
+def wired_link():
+    for p in glob.glob("/sys/class/net/*"):
+        n = os.path.basename(p)
+        if os.path.exists(f"{p}/wireless") or not os.path.exists(f"{p}/device"):
+            continue
+        try:
+            if open(f"{p}/type").read().strip() == "1" and open(f"{p}/carrier").read().strip() == "1":
+                return n
+        except OSError:
+            continue
+    return None
+
+
+PRIVATE = ("10.", "192.168.", "127.", "fe80:", "fd", "::1") + tuple(f"172.{i}." for i in range(16, 32))
+
+
+def ssh_clients():
+    """Addresses of the SSH sessions open right now (the person running setup may be one of them)."""
+    r = sh(["ss", "-Htn", "state", "established", "( sport = :22 )"])
+    out = set()
+    for line in r.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 4:
+            peer = parts[-1].rsplit(":", 1)[0].strip("[]")
+            if peer.startswith("::ffff:"):
+                peer = peer[7:]
+            out.add(peer)
+    return sorted(out)
+
+
+def nixos_release():
+    r = sh(["nixos-version"])
+    m = re.match(r"(\d+\.\d+)", r.stdout.strip())
+    return m.group(1) if m else ""
+
+
+def passwordless_sudo(user):
+    r = sh(["sudo", "-l", "-U", user])
+    return "NOPASSWD: ALL" in r.stdout
+
+
+def ram_gb():
+    for line in open("/proc/meminfo"):
+        if line.startswith("MemTotal:"):
+            return int(line.split()[1]) // (1024 * 1024)
+    return 8
+
+
+# ---------- the files ----------
+FLAKE = """{{
+  # Written by treehouse-setup. configuration.nix and hardware-configuration.nix are yours, as before;
+  # treehouse.nix holds what treehouse found and chose for this machine. Change them, then: treehouse-switch
+  inputs.treehouse.url = {url};
+  inputs.nixpkgs.follows = "treehouse/nixpkgs";
+  outputs = {{ self, nixpkgs, treehouse }}: {{
+    nixosConfigurations.{host} = nixpkgs.lib.nixosSystem {{
+      modules = [
+        ./configuration.nix
+        treehouse.nixosModules.default
+        ./treehouse.nix
+        {{ services.treehouse.extraPackages = builtins.fromJSON (builtins.readFile ./treehouse-packages.json); }}
+      ];
+    }};
+  }};
+}}
+"""
+
+
+def treehouse_nix(f):
+    L = ["{ ... }:", "# What treehouse-setup found and chose for this machine. Safe to edit; apply with: treehouse-switch",
+         "{", "  services.treehouse = {", "    enable = true;",
+         f"    owner = {nix_str(f['owner'])};",
+         f"    ownerUid = {f['owner_uid']};"]
+    if f["keys"]:
+        L.append("    ownerKeys = [")
+        L += [f"      {nix_str(k)}" for k in f["keys"]]
+        L.append("    ];")
+    L.append(f"    ownerPasswordlessSudo = {'true' if f['nopasswd'] else 'false'};")
+    if not f["keys"]:
+        L.append("    machine.sshPasswords = true;  # no SSH key yet: add one, then set this to false")
+    if f["public_ssh"]:
+        L.append("    # SSH sessions were open from these addresses during setup; remove them once Tailscale works")
+        L.append("    firewall.lanSshFrom = [ \"10.0.0.0/8\" \"172.16.0.0/12\" \"192.168.0.0/16\" \"fe80::/10\" \"fd00::/8\" "
+                 + " ".join(nix_str(a + ("/128" if ":" in a else "/32")) for a in f["public_ssh"]) + " ];")
+    L.append(f"    network.enable = {'true' if f['wired'] else 'false'};"
+             + ("  # a wired port has a link" if f["wired"] else "  # no wired link: the network stays as you set it up"))
+    L.append(f"    recovery.generations = {f['generations']};  # EFI partition: {f['esp_mb']} MB")
+    if not f["sdboot"]:
+        L.append("    # no systemd-boot here: boot counting and the rescue entry need UEFI with systemd-boot")
+    L.append(f"    memory.swapSizeGB = {f['swap_gb']};")
+    if f["disks"]:
+        L.append("    dataDisks = [")
+        for i, d in enumerate(f["disks"]):
+            mp = "/data" if i == 0 else f"/data{i + 1}"
+            L.append(f"      {{ mountPoint = {nix_str(mp)}; uuid = {nix_str(d['uuid'])}; fsType = {nix_str(d['fsType'])}; }}  # {d['name']}")
+        L.append("    ];")
+    if f["settings"]:
+        L.append("    settings = {")
+        L += [f"      {k} = {nix_str(v)};" for k, v in f["settings"].items()]
+        L.append("    };")
+    L += ["  };", "}", ""]
+    return "\n".join(L)
+
+
+def write(path, text, mode=0o644):
+    if os.path.exists(path):
+        shutil.copy2(path, f"{path}.before-treehouse")
+    tmp = f"{path}.tmp"
+    with open(tmp, "w") as fh:
+        fh.write(text)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="treehouse-setup")
+    ap.add_argument("--owner")
+    ap.add_argument("--join")
+    ap.add_argument("--treehouse", default=os.environ.get("TREEHOUSE_FLAKE_URL", DEFAULT_URL))
+    ap.add_argument("--no-switch", action="store_true")
+    ap.add_argument("--no-tailscale", action="store_true")
+    ap.add_argument("--yes", action="store_true")
+    ap.add_argument("--data-disk", action="append", default=[])
+    ap.add_argument("--no-reboot", action="store_true")
+    a = ap.parse_args()
+
+    say("checks")
+    if os.geteuid() != 0:
+        raise SystemExit("run it with sudo")
+    if not is_nixos():
+        raise SystemExit("this is not NixOS. On Debian or Ubuntu, move the machine with treehouse-convert (docs/nixos.md section 7)")
+    if not os.path.isfile(f"{ETC_NIXOS}/configuration.nix"):
+        raise SystemExit(f"{ETC_NIXOS}/configuration.nix is missing: setup builds on the configuration the NixOS installer wrote")
+    pinned, running = os.environ.get("TREEHOUSE_NIXOS_RELEASE", ""), nixos_release()
+    if pinned and running and tuple(map(int, running.split("."))) > tuple(map(int, pinned.split("."))):
+        raise SystemExit(f"this machine runs NixOS {running}, newer than the {pinned} this treehouse release is built "
+                         "and tested on; switching would downgrade it. Use a newer treehouse release.")
+    existing_flake = os.path.isfile(f"{ETC_NIXOS}/flake.nix") and \
+        "treehouse-setup" not in open(f"{ETC_NIXOS}/flake.nix").read()
+
+    owner = a.owner or os.environ.get("SUDO_USER") or ""
+    if not owner or owner == "root":
+        raise SystemExit("run it with sudo from your own account (or pass --owner NAME)")
+    try:
+        pw = pwd.getpwnam(owner)
+    except KeyError:
+        raise SystemExit(f"no account {owner}")
+    host = sh(["hostname"]).stdout.strip() or "treehouse"
+    if not re.fullmatch(r"[A-Za-z0-9-]+", host):
+        raise SystemExit(f"hostname {host!r} can't name a configuration; set networking.hostName first")
+
+    esp = esp_mount()
+    esp_mb = esp_size_mb(esp) if esp else 0
+    f = {
+        "owner": owner, "owner_uid": pw.pw_uid, "keys": owner_keys(pw.pw_dir, owner),
+        "nopasswd": passwordless_sudo(owner), "wired": wired_link(), "esp_mb": esp_mb,
+        "generations": generations_for(esp_mb) if esp else 10, "sdboot": uefi() and systemd_boot(),
+        "swap_gb": min(16, max(4, ram_gb() // 4)), "settings": {},
+        "public_ssh": [c for c in ssh_clients() if not c.startswith(PRIVATE)],
+    }
+    spare = unmounted_disks()
+    f["disks"] = [d for d in spare if d["label"].lower().startswith("data") or d["uuid"] in a.data_disk]
+    if a.join:
+        f["settings"].update({"BOX_ROLE": "secondary", "BOXES": f"{a.join},{host}"})
+
+    say("this machine")
+    print(f"    name {host}; owner {owner} (uid {pw.pw_uid}); {len(f['keys'])} SSH key(s) from {owner}'s authorized_keys")
+    print(f"    {'UEFI with systemd-boot' if f['sdboot'] else 'no systemd-boot: boot counting and the rescue entry stay off'}; "
+          f"EFI partition {esp_mb} MB -> {f['generations']} versions kept")
+    print(f"    wired link: {f['wired'] or 'none (the network stays as you set it up)'}; swap file {f['swap_gb']} GB")
+    for d in f["disks"]:
+        print(f"    extra disk {d['name']} ({d['fsType']}): mounted as data, never formatted")
+    for d in spare:
+        if d not in f["disks"]:
+            print(f"    left alone: {d['name']} ({d['fsType']}, label {d['label'] or 'none'}); "
+                  f"mount it as data with --data-disk {d['uuid']}")
+    if f["public_ssh"]:
+        print(f"    SSH sessions from {', '.join(f['public_ssh'])} stay allowed until you remove them")
+    if not f["keys"]:
+        warn(f"{owner} has no SSH keys in ~/.ssh/authorized_keys: the rescue system and early-boot SSH will "
+             "accept nobody until you add one (then run treehouse-switch)")
+
+    url = a.treehouse
+    files = {
+        f"{ETC_NIXOS}/treehouse.nix": treehouse_nix(f),
+        f"{ETC_NIXOS}/treehouse-packages.json": "[]\n",
+    }
+    if not existing_flake:
+        files[f"{ETC_NIXOS}/flake.nix"] = FLAKE.format(url=nix_str(url), host=host)
+    if os.path.exists(f"{ETC_NIXOS}/treehouse-packages.json"):
+        del files[f"{ETC_NIXOS}/treehouse-packages.json"]
+
+    if a.no_switch:
+        for p, t in files.items():
+            print(f"---- {p}\n{t}")
+        say("--no-switch: nothing written")
+        return 0
+    say("writing " + ", ".join(sorted(files)))
+    for p, t in files.items():
+        write(p, t)
+    if existing_flake:
+        say(f"{ETC_NIXOS}/flake.nix is your own flake: add these and run treehouse-switch:")
+        print(f"    inputs.treehouse.url = {nix_str(url)};\n"
+              "    modules: treehouse.nixosModules.default ./treehouse.nix")
+        return 0
+
+    if not a.yes and sys.stdin.isatty():
+        if input("Switch this machine to it now? [Y/n] ").strip().lower() not in ("", "y", "yes"):
+            say("not switched; run treehouse-switch when you want to")
+            return 0
+    say("switching (checked for 5 minutes, switched back by itself if the machine stops answering)")
+    sw = os.path.join(SELF, "treehouse-switch")
+    r = subprocess.run([sw, "--flake", ETC_NIXOS, "--host", host])
+    if r.returncode != 0:
+        raise SystemExit("the switch didn't go through; the machine is as it was (treehouse-switch status)")
+
+    if not a.no_tailscale:
+        st = sh(["tailscale", "status", "--json"])
+        try:
+            state = json.loads(st.stdout).get("BackendState")
+        except ValueError:
+            state = None
+        if state != "Running":
+            say("Tailscale: open the link below to sign this machine in (setup waits)")
+            subprocess.run(["tailscale", "up", "--ssh=false", "--qr=false"])
+    say("done")
+    ip = sh(["tailscale", "ip", "-4"]).stdout.strip().splitlines()
+    print(f"    dashboard: http://{ip[0] if ip else '<tailscale address>'}:8090/")
+    print("    the coding agents are downloading in the background (journalctl -fu treehouse-tools-first)")
+    print("    next: `box invite` for friends" + ("" if a.join else "; on another machine: treehouse-setup --join " + host))
+    if not a.no_reboot:
+        say("restarting once to prove the new boot chain (it comes back by itself; if the new version doesn't "
+            "come up healthy, the one before boots instead)")
+        subprocess.run(["systemctl", "reboot"])
+        return 0
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

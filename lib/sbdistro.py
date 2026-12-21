@@ -3,9 +3,10 @@
 Stdlib only, safe to import unprivileged (nothing runs at import time). Root tools call the
 package functions; the audit and health report call the read-only ones.
 
-Families: "debian" (ID/ID_LIKE debian or ubuntu), "arch" (Arch and its derivatives),
-everything else is "unknown": read-only checks return "not supported" and package changes raise
-Unsupported with a message the installer shows.
+Families: "debian" (ID/ID_LIKE debian or ubuntu), "arch" (Arch and its derivatives), "nixos"
+(the system is built from a configuration: treehouse never installs system packages there, it says
+which ones to add to the configuration instead), everything else is "unknown": read-only checks
+return "not supported" and package changes raise Unsupported with a message the installer shows.
 
 Arch rules this module keeps:
   - never `pacman -Sy` on its own (partial upgrades break Arch). Installs use the sync database as it
@@ -31,6 +32,9 @@ import time
 OS_RELEASE = "/etc/os-release"
 DEBIAN_IDS = ("debian", "ubuntu")
 ARCH_IDS = ("arch", "archarm", "manjaro", "endeavouros", "garuda", "cachyos")
+NIXOS_IDS = ("nixos",)
+NIXOS_BOOTED = "/run/booted-system"
+NIXOS_PROFILE = "/nix/var/nix/profiles/system"
 PACMAN_SYNC = "/var/lib/pacman/sync"
 PACMAN_LOCK = "/var/lib/pacman/db.lck"
 PACMAN_LOG = "/var/log/pacman.log"
@@ -203,7 +207,7 @@ def os_release(path=OS_RELEASE):
 
 
 def family(osr=None):
-    """'debian' | 'arch' | 'unknown', from ID first, then ID_LIKE."""
+    """'debian' | 'arch' | 'nixos' | 'unknown', from ID first, then ID_LIKE."""
     osr = os_release() if osr is None else osr
     ids = [osr.get("ID", "").lower()] + osr.get("ID_LIKE", "").lower().split()
     for i in ids:
@@ -211,6 +215,8 @@ def family(osr=None):
             return "debian"
         if i in ARCH_IDS:
             return "arch"
+        if i in NIXOS_IDS:
+            return "nixos"
     return "unknown"
 
 
@@ -235,6 +241,9 @@ def package_manager(fam=None):
 
 def _unsupported(fam, what):
     osr = os_release()
+    if (fam or current()) == "nixos":
+        return Unsupported(f"can't {what} on NixOS: system packages come from the machine's NixOS "
+                           "configuration. Add them to environment.systemPackages there and rebuild.")
     return Unsupported(f"don't know how to {what} on {pretty_name(osr)} (ID={osr.get('ID', '?')}, "
                        f"ID_LIKE={osr.get('ID_LIKE', '')}). Supported: Debian/Ubuntu (apt) and "
                        "Arch (pacman). Install packages yourself with your package manager.")
@@ -693,6 +702,8 @@ def reboot_required(fam=None, release=None, modules_dir="/usr/lib/modules"):
     Debian: /var/run/reboot-required. Arch: the running kernel's module directory is gone, which
     is what a kernel upgrade does (pacman removes the old /usr/lib/modules/<release>)."""
     fam = fam or current()
+    if fam == "nixos":
+        return nixos_reboot_required()
     if fam == "debian":
         if os.path.exists("/var/run/reboot-required"):
             return (time.time() - os.path.getmtime("/var/run/reboot-required")) / 86400
@@ -707,6 +718,24 @@ def reboot_required(fam=None, release=None, modules_dir="/usr/lib/modules"):
         except ValueError:   # no module dirs at all: not a normal Arch kernel setup
             return None
     return None
+
+
+def nixos_reboot_required(booted=NIXOS_BOOTED, profile=NIXOS_PROFILE):
+    """NixOS: a reboot is needed when the system profile (what the next boot runs) has a different
+    kernel, initrd or kernel modules than the running system. Days since the profile changed."""
+    def target(base, part):
+        try:
+            return os.path.realpath(os.path.join(base, part))
+        except OSError:
+            return None
+    if not os.path.exists(booted) or not os.path.exists(profile):
+        return None
+    if all(target(booted, p) == target(profile, p) for p in ("kernel", "initrd", "kernel-modules")):
+        return None
+    try:
+        return max(0.0, (time.time() - os.lstat(profile).st_mtime) / 86400)
+    except OSError:
+        return 0.0
 
 
 def parse_apt_history(text, since):
@@ -746,6 +775,8 @@ def parse_pacman_log(text, since):
 
 def package_history(since, fam=None):
     """Packages installed or upgraded since `since` (epoch), sorted."""
+    if (fam or current()) == "nixos":
+        return []          # no package log: the configuration's history is in its git repo
     fam = "arch" if (fam or current()) == "arch" else "debian"   # unknown: apt's log, as before
     path = PACMAN_LOG if fam == "arch" else APT_HISTORY
     try:
@@ -768,6 +799,10 @@ def auto_updates(fam=None):
         on = 'Unattended-Upgrade "1"' in uu
         return {"enabled": on, "how": "unattended-upgrades",
                 "fix": "" if on else "dpkg-reconfigure -plow unattended-upgrades"}
+    if fam == "nixos":
+        on = os.path.exists("/etc/systemd/system/timers.target.wants/nixos-upgrade.timer")
+        return {"enabled": on, "how": "NixOS updates from the machine's configuration",
+                "fix": "" if on else "deploy updates from the machine's NixOS configuration"}
     if fam == "arch":
         return {"enabled": None, "how": "manual on Arch (sharedbox does not auto-upgrade)",
                 "fix": "read https://archlinux.org/news, then run sudo pacman -Syu; reboot if the kernel changed"}
@@ -775,7 +810,9 @@ def auto_updates(fam=None):
 
 
 def sshd_unit():
-    """'ssh' on Debian/Ubuntu, 'sshd' on Arch (and most others)."""
+    """'ssh' on Debian/Ubuntu, 'sshd' on Arch, NixOS (and most others)."""
+    if current() == "nixos":
+        return "sshd"
     for u in ("ssh", "sshd"):
         if os.path.exists(f"/usr/lib/systemd/system/{u}.service") or \
                 os.path.exists(f"/lib/systemd/system/{u}.service"):
@@ -807,7 +844,8 @@ def _cli_preflight():
     osr = os_release()
     fam = family(osr)
     pm = {"debian": "apt-get (install only, never a full upgrade)",
-          "arch": "pacman -S --needed (never -Sy alone; no AUR, no automatic upgrades)"}.get(
+          "arch": "pacman -S --needed (never -Sy alone; no AUR, no automatic upgrades)",
+          "nixos": "none: system packages come from the NixOS configuration"}.get(
         fam, "none: package installs will fail with an error; install them yourself")
     print(f"    distro: {pretty_name(osr)} (family: {fam})")
     print(f"    package manager: {pm}")

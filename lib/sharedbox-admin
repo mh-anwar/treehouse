@@ -68,12 +68,13 @@ import sbmsg  # noqa: E402
 import sbwhere  # noqa: E402
 import sbtelegram  # noqa: E402
 import sbconnect  # noqa: E402
+import sbunits  # noqa: E402
 import sbfed  # noqa: E402
 import sbrunning  # noqa: E402
 import sbpower  # noqa: E402
 import sbrecord  # noqa: E402
 
-SYSTEMD_DIR = "/etc/systemd/system"
+SYSTEMD_DIR = sbunits.unit_dir()   # /etc/systemd/system; /etc/systemd/system.attached on NixOS
 MANAGED_PROPS = {
     "CPU_WEIGHT": "CPUWeight",
     "IO_WEIGHT": "IOWeight",
@@ -279,7 +280,7 @@ def create_user(cfg, name, key, login=None, ts_id=None, node=None, email=None):
     uid = next_uid(cfg)
     gecos = f"sharedbox {login or ''}".strip()
     run(["useradd", "--create-home", "--uid", str(uid), "--user-group",
-         "--groups", cfg["FRIENDS_GROUP"], "--shell", "/bin/bash",
+         "--groups", cfg["FRIENDS_GROUP"], "--shell", sb.bash_path(),
          "--comment", gecos, "-K", "HOME_MODE=0700", name])
     run(["usermod", "-p", "*", name])  # no password; key-only login
     add_to_shared(cfg, name)  # before their user manager starts, so their sessions have the group
@@ -652,7 +653,7 @@ def telegram_setup(cfg, token, by="root"):
     os.replace(tmp, path)
     sbtelegram._save(sbtelegram.bot_info_path(sb), {"username": me.get("username"), "ok": True,
                                                     "checked": int(time.time())}, 0o644)
-    run(["systemctl", "enable", TELEGRAM_UNIT], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    sbunits.enable([TELEGRAM_UNIT])
     run(["systemctl", "restart", TELEGRAM_UNIT], check=False)
     sb.log_event("telegram_setup", by, bot=me.get("username"))
     return {"ok": True, "bot": me.get("username"),
@@ -660,8 +661,7 @@ def telegram_setup(cfg, token, by="root"):
 
 
 def telegram_off(cfg, by="root"):
-    run(["systemctl", "disable", "--now", TELEGRAM_UNIT], check=False, stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL)
+    sbunits.disable([TELEGRAM_UNIT], now=True)
     for p in (cfg["TELEGRAM_TOKEN_FILE"], sbtelegram.bot_info_path(sb)):
         try:
             os.unlink(p)
@@ -1869,7 +1869,8 @@ def cloudflare_enable(cfg, take_over=False):
                 "# from https://<team>.cloudflareaccess.com/cdn-cgi/access/certs, so it needs outbound HTTPS.\n"
                 "[Service]\nIPAddressDeny=\n")
     daemon_reload()
-    run(["systemctl", "enable", "sharedbox-cloudflared.service", "sharedbox-gate.service"])
+    if sbunits.enable(["sharedbox-cloudflared.service", "sharedbox-gate.service"]) != 0:
+        die("couldn't enable sharedbox-cloudflared and sharedbox-gate (see journalctl)")
     run(["systemctl", "restart", "sharedbox-cloudflared.service", "sharedbox-gate.service"])
     run(["systemctl", "restart", "sharedbox-web.service"], check=False)
     print("cloudflared, sharedbox-gate and sharedbox-web (re)started")
@@ -2737,6 +2738,8 @@ def req_check(cfg, rec, db, owner_ok=False, keep_never=False):
     The owner's approval (owner_ok) skips REQUEST_DENY, the dependency cap and the daily limit, nothing else;
     keep_never (the request agent's yes) still checks REQUEST_NEVER, which only the owner may override."""
     d = sbdistro()
+    if getattr(d, "current", lambda: "")() == "nixos":
+        return req_check_nixos(cfg, rec)
     opened = not owner_ok and sb.cfg_bool(cfg, "REQUEST_AUTO_INSTALL") and open_for(cfg, rec.get("user"))
     if opened:
         owner_ok = True  # the checks below that the owner's OK skips; REQUEST_NEVER is checked after simulating
@@ -2785,17 +2788,56 @@ def req_check(cfg, rec, db, owner_ok=False, keep_never=False):
         return "waiting", [], str(e)[:200]
 
 
+def req_check_nixos(cfg, rec):
+    """NixOS: a requested package goes into the requester's own Nix profile (no root, no system change, nothing
+    on anyone else's PATH), so the owner's OK, the deny list and the dependency cap don't apply; REQUEST_NEVER
+    still does, and the name must exist in nixpkgs. docs/nixos.md section 4."""
+    pkgs = [p for p in (rec.get("packages") or []) if p]
+    if not pkgs:
+        return "waiting", [], "no packages named"
+    odd = [p for p in pkgs if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.+-]*", p)]
+    if odd:
+        return "unknown", [], f"{' '.join(odd)} isn't a package name"
+    never = denied(cfg, pkgs, "REQUEST_NEVER")
+    if never:
+        return "unknown", [], f"{' '.join(never[:5])} is never installed on request (REQUEST_NEVER)"
+    missing = [p for p in pkgs if run(["nix", "--extra-experimental-features", "nix-command flakes", "eval", "--raw",
+                                       f"nixpkgs#{p}.name"], check=False,
+                                      capture_output=True, text=True, timeout=120).returncode != 0]
+    if missing:
+        return "unknown", [], (f"no package {' '.join(missing)} in nixpkgs; check the exact name "
+                               "(nix search nixpkgs NAME) and request that instead")
+    return "install", pkgs, ""
+
+
+def req_install_nixos(names, user):
+    if not user or user == "root":
+        return False, ("system-wide packages come from this machine's NixOS configuration: add them to "
+                       "/etc/nixos/treehouse-packages.json and run treehouse-switch")
+    try:
+        r = run(["runuser", "-u", user, "--", "nix", "--extra-experimental-features", "nix-command flakes", "profile",
+                 "install", *[f"nixpkgs#{n}" for n in names]],
+                check=False, capture_output=True, text=True, timeout=REQ_INSTALL_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return False, f"the install took over {REQ_INSTALL_TIMEOUT // 60} minutes and was stopped"
+    if r.returncode != 0:
+        return False, ((r.stderr or r.stdout or "").strip().splitlines() or [""])[-1][:200]
+    return True, "installed into your own Nix profile (~/.nix-profile/bin, on your PATH)"
+
+
 POLICY_RC_D = sb.POLICY_RC_D
 POLICY_RC_D_BODY = sb.POLICY_RC_D_BODY
 
 
-def req_install(names):
+def req_install(names, user=None):
     """Install with sharedbox-tools (records them in tools.local, refreshes tools.json). (ok, error or note).
     A requested package never starts or enables a system service: friends can't manage system services, and a
     root daemon on a shared box (a database, a web server) is everyone's problem. On Debian/Ubuntu policy-rc.d
     stops maintainer scripts from starting them; afterwards every unit the newly installed packages ship is
     disabled and stopped (Arch never enables any). The note tells the agent to run it as itself.
     One install at a time (the request worker and fed-sync both call this; policy-rc.d is shared)."""
+    if getattr(sbdistro(), "current", lambda: "")() == "nixos":
+        return req_install_nixos(names, user)
     with _Locked(PKG_INSTALL_LOCK):
         return _req_install(names)
 
@@ -2963,6 +3005,8 @@ def req_mail_owner(cfg):
                                      f"declined {n_out}" if n_out else "",
                                      f"the request agent handled {n_ag}" if n_ag else "") if x)
         try:
+            if not sb.notify_now(cfg, f"requests: {subj}", "\n".join(lines), "routine"):
+                return   # NOTIFY=quiet: in the daily digest
             sbmail.send(cfg, f"FYI: {subj}",
                         "Handled automatically for `box request` (the rules and the request agent):\n"
                         + "\n".join(lines) + "\n\nNothing to do. Undo an install: sudo sharedbox-tools remove pkg NAME\n"
@@ -2975,6 +3019,8 @@ def req_mail_failed(cfg, r, why):
     """One FYI to the owner: they approved it, it couldn't be installed, the request is closed (no button to press)."""
     import sbmail
     if not sbmail.configured(cfg):
+        return
+    if not sb.notify_now(cfg, f"couldn't install for {r['user']}: {' '.join(r.get('packages') or [])}", why, "routine"):
         return
     try:
         sbmail.send(cfg, f"Couldn't install for {r['user']}: {' '.join(r.get('packages') or [])}"[:90],
@@ -3019,7 +3065,7 @@ def process_requests(cfg):
                 else:
                     req_update(lambda db, rid=r["id"]: db["requests"][rid].update(state="installing"))
                     write_request_views(cfg)
-                    ok, err = req_install(names)
+                    ok, err = req_install(names, user=r.get("user"))
                     if ok:
                         req_finish(cfg, r["id"], "installed", err, by=r.get("by"), installed=names,
                                    auto=not owner_ok)
@@ -3078,7 +3124,7 @@ def req_agent(cfg, r):
         if verdict == "install":
             req_update(lambda db: db["requests"][rid].update(state="installing"))
             write_request_views(cfg)
-            ok, note = req_install(names)
+            ok, note = req_install(names, user=r.get("user"))
             if not ok:
                 return wait(f"the request agent's install failed: {note}")
             installed = names
@@ -3499,7 +3545,7 @@ def mirror_create(cfg, name, uid, home_box):
         raise FriendError(f"uid {uid} outside the friends' range")
     run(["groupadd", "--gid", str(uid), name])
     run(["useradd", "--create-home", "--uid", str(uid), "--gid", str(uid), "--groups", cfg["FRIENDS_GROUP"],
-         "--shell", "/bin/bash", "--comment", f"sharedbox copy from {home_box}", "-K", "HOME_MODE=0700", name])
+         "--shell", sb.bash_path(), "--comment", f"sharedbox copy from {home_box}", "-K", "HOME_MODE=0700", name])
     run(["usermod", "-p", "*", name])
     add_to_shared(cfg, name)
     pw = pwd.getpwnam(name)

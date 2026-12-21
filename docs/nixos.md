@@ -1,0 +1,385 @@
+# treehouse on NixOS
+
+treehouse is a NixOS add-on. Someone installs NixOS, runs one command, and the machine becomes a treehouse
+machine: the dashboard, `box`, T3 for every account, friends' accounts, federation with their other machines,
+and a machine that fixes itself after a bad update, a missing disk, a hang or a broken network, without anyone
+at the keyboard.
+
+This file is the design: what the add-on is made of, what a person does, what treehouse works out by itself,
+how it updates, how an existing Debian/Ubuntu machine moves over, and what the other distros did that NixOS
+does differently or not at all.
+
+Contents: [1 What the add-on is](#1-what-the-add-on-is) ·
+[2 Setting up a machine](#2-setting-up-a-machine-one-command) ·
+[3 The machine layer](#3-the-machine-layer-what-keeps-a-machine-reachable) ·
+[4 treehouse itself on NixOS](#4-treehouse-itself-on-nixos) ·
+[5 Configuration and runtime state](#5-declared-configuration-and-runtime-state) ·
+[6 Changes and updates](#6-changes-and-updates) ·
+[7 Moving an existing machine](#7-moving-an-existing-treehouse-machine-onto-nixos) ·
+[8 What is gone](#8-what-the-debianubuntu-install-did-that-nixos-does-not) ·
+[9 Tests](#9-tests) · [10 Limits](#10-known-limits)
+
+---
+
+## 1. What the add-on is
+
+The treehouse repo is a flake:
+
+| Output | What it is |
+|---|---|
+| `nixosModules.default` | Everything below. Importing it and setting `services.treehouse.enable = true` (the setup command does both) turns a NixOS machine into a treehouse machine. |
+| `packages.<system>.treehouse` | treehouse's code (`lib/`, `bin/`, `share/`, `systemd/`) as a package; scripts point at store paths. |
+| `packages.<system>.rescue` | The rescue system (kernel + initrd, runs from RAM, ~340 MB) every machine keeps on its EFI partition. |
+| `packages.<system>.setup` | `treehouse-setup`, `treehouse-switch`, `treehouse-convert` (also on every treehouse machine's PATH). |
+| `apps.<system>.setup` | The one command that turns a fresh NixOS into a treehouse machine (section 2). |
+| `apps.<system>.convert` | Moves a running Debian/Ubuntu treehouse machine onto NixOS in place (section 7). |
+| `checks.<system>.*` | An evaluation check and the NixOS VM tests (section 9). |
+
+The module is split into parts that can each be turned off:
+
+| Part (`services.treehouse.…`) | Default | What it does |
+|---|---|---|
+| core | on | The package, every treehouse service and timer, the service accounts, state folders, the paths treehouse's code and agents expect (section 4). |
+| `recovery` | on | Boot counting with a health gate, the hardware watchdog, a deadline on every wait, panic and lockup reboots, SSH during early boot (3.1). |
+| `rescue` | on | A rescue system on the EFI partition, picked by the boot loader when every version is broken, or for one boot on request (3.2). |
+| `firewall` | on | Deny by default; everything over Tailscale; SSH from private networks as the fallback (3.3). |
+| `network` | off; setup turns it on for wired machines | DHCP on every wired port, fixed link-local addresses (3.4). Tailscale is on either way. |
+| `memory` | on | earlyoom, systemd-oomd, zswap and a swap file, the memory sysctls (3.5). |
+| `devbox` | on | Prebuilt binaries run (nix-ld), `#!/bin/bash`-style scripts run (envfs), the usual toolchain, Docker (3.6). |
+| `machine` | on | SSH keys-only, time sync, SMART, firmware updates, a bounded journal, store cleanup that always keeps the last versions, data disks (3.7). |
+| `converted` | off | The layout of a machine moved in place from another Linux (section 7). |
+
+Nothing in the module names a person, a machine, a network or a key. Everything specific to one machine is in
+one generated, commented file on that machine (`/etc/nixos/treehouse.nix`).
+
+## 2. Setting up a machine (one command)
+
+**The person** installs NixOS with the normal installer (UEFI, a wired cable if the machine has a port), then
+runs, on that machine or over SSH:
+
+    sudo nix --extra-experimental-features 'nix-command flakes' run github:mh-anwar/treehouse#setup
+
+and clicks one Tailscale sign-in link. That's all. An agent can run the same command over SSH.
+
+**What setup does**, printing each step in plain words and changing nothing until the checks pass:
+
+1. **Checks.** It's NixOS, and not newer than the NixOS release this treehouse release is built and tested on
+   (switching would downgrade it; setup refuses and says to use a newer release). UEFI with systemd-boot (the
+   installer's default on UEFI); without it, boot counting and the rescue entry stay off and setup says so.
+   `/etc/nixos/configuration.nix` exists.
+2. **Works out the machine**, read-only:
+   - the owner: the account that ran `sudo`; its uid (kept as it is) and the SSH keys in its
+     `~/.ssh/authorized_keys`. Those keys also open the rescue system and early-boot SSH. With no key, SSH
+     passwords stay allowed and setup says to add a key;
+   - SSH sessions open right now: any from a public address stay allowed through the firewall (so setup over
+     SSH to a rented server can't lock the person out), listed in `treehouse.nix` to remove once Tailscale works;
+   - the EFI partition's size, which decides how many versions the boot menu keeps (10 on 900 MB or more;
+     fewer on smaller ones, at least 2 plus the rescue system);
+   - unmounted filesystems: only ones labelled `data*` (or named with `--data-disk UUID`) are mounted, at
+     `/data`, `/data2`, ... by UUID with `nofail` and a 30 s timeout, never formatted. Others are listed and left
+     alone: a spare disk may be another system, a hibernated Windows or a USB stick;
+   - a wired port with a link: then treehouse's network part runs the wired side (any port, any NIC) and
+     NetworkManager leaves ethernet alone; Wi-Fi stays with the person's NetworkManager;
+   - RAM (swap size), whether the owner already has passwordless `sudo`.
+3. **Writes** into `/etc/nixos`, keeping the person's own `configuration.nix` and `hardware-configuration.nix`:
+   - `flake.nix`: imports their files, the treehouse module and `treehouse.nix`. If `/etc/nixos` already is a
+     flake, setup doesn't touch it and prints the lines to add instead;
+   - `treehouse.nix`: this machine's facts and choices, plain commented Nix, safe to edit by hand or by an agent;
+   - `treehouse-packages.json`: extra system packages, `[]`.
+   treehouse comes from its newest stable release; nixpkgs follows treehouse's own lock, so every release is a
+   tested pair of NixOS and treehouse.
+4. **Switches** with `treehouse-switch` (section 6): checked for up to 5 minutes, switched back by itself if the
+   machine stops answering. The early-boot SSH key is made just before (a pre-switch check).
+5. **Tailscale**: `tailscale up` prints a sign-in link; setup shows it and waits.
+6. **treehouse's first start**: `treehouse-setup.service` (`install.sh --state-only`, section 4) sets up the
+   config file, folders, federation key and agent rules; the coding agents and toolchains download in the
+   background.
+7. Prints the dashboard address and the next steps, then **restarts once** (`--no-reboot` skips it) so the new
+   boot chain, watchdog and health gate are proven while the person is still around, not at the first
+   unattended restart.
+
+**Another machine** joins with `setup --join NAME` (NAME: the main machine's name on the tailnet). That sets
+`BOX_ROLE=secondary` and `BOXES` here. The main machine adds the new one to its own `BOXES` (`box` on the main
+machine, or its dashboard); from then on treehouse's existing federation takes over: each machine pins the
+other's signing key on first contact over Tailscale and mirrors friends' accounts with the same uids. Same
+tailnet, as before.
+
+## 3. The machine layer (what keeps a machine reachable)
+
+The rule: every failure ends in a working machine or in a reboot into something that works. Never in a machine
+waiting for a keyboard.
+
+### 3.1 Boot, rollback and deadlines (`recovery`)
+
+| Mechanism | Setting | Catches |
+|---|---|---|
+| Boot counting (systemd-boot) | 3 tries per new version; the menu editor off | A new version that never proves healthy: the newest good one boots instead |
+| Health gate (`treehouse-health-gate`) | Healthy = sshd listening **and** (Tailscale online **or** the default gateway answers). Up to 10 min | What "this version is good" means. An internet outage alone can't roll back a good version; a version with dead networking is never blessed |
+| Trial reboot | A trial boot that fails the gate reboots; a blessed one never does | Bad versions use up their tries by themselves |
+| Last good version | The gate records the version it blessed as its own boot entry (`system-profiles/last-good`), outside the count of versions kept | Ten quick changes between restarts can never push the last version that really booted off the menu |
+| Gate deadline | Trial boot: reboot if the gate hasn't started after 20 min | A unit that hangs forever before the system is up |
+| Early-boot deadline | The initrd must hand over within 20 min | Anything stuck before the real system starts |
+| Device waits | `systemd.default_device_timeout_sec=60`, also in the initrd | A disk that isn't there any more (the classic "waits forever for an old disk" boot) |
+| Emergency shells | 10 min for a person, then reboot | A boot that drops to an emergency shell |
+| Hardware watchdog | Armed by systemd in the initrd and the system (60 s; 10 min during shutdown); every common watchdog driver loaded | Any hang after the initrd starts, including a shutdown that never ends |
+| Kernel | `panic=10`, `softlockup_panic=1`, `nmi_watchdog=panic` on the command line (active from the first second); panic on oops; hung tasks only log | Panics and lockups, also before the watchdog is armed |
+| PID 1 crash | `systemd.crash_action=reboot` | systemd itself crashing |
+| Crash logs | efi-pstore + systemd-pstore | The last kernel messages, readable after the reboot |
+| Early-boot SSH | Port 2222, its own host key, the owner's keys; DHCP and a fixed link-local address; every common wired NIC driver | Fixing a boot problem over the local network |
+
+Nothing here needs a per-machine value: the gateway is read from the routing table when the gate runs, all
+common NIC and watchdog drivers are included. Early-boot SSH's keys: the declared `ownerKeys`, plus (when the
+owner may become root anyway, `ownerPasswordlessSudo`) the owner's own `authorized_keys`, copied into each new
+initrd.
+
+### 3.2 Rescue system (`rescue`)
+
+A small NixOS that runs from RAM (~340 MB on the EFI partition): SSH as root, DHCP on every wired port,
+**Tailscale with the machine's own identity** (its state file copied read-only from the disk into RAM, never
+written back; only one of the two ever runs), the watchdog, disk tools, a firewall that lets SSH in only from
+private networks and Tailscale. It sits on the EFI partition as boot entry `nixos-zz-rescue.conf`:
+- its sort key puts it after every NixOS version, it has no boot counter (so it is never "bad"), and its name
+  matches the loader's `default nixos-*`: **systemd-boot picks it by itself** only when every version has used
+  up its tries;
+- one boot on request: `treehouse-rescue-next-boot` (`bootctl set-oneshot nixos-zz-rescue.conf`), then restart;
+- the keys it accepts are read **from the EFI partition at boot** (`/treehouse/authorized_keys`, public keys
+  only, rewritten on every switch and whenever the keys change), so the image is the same for every machine;
+- unless someone signs in and runs `touch /run/treehouse-claimed` within 30 minutes, it reboots. Before that, if
+  it was booted because every version was bad, it gives the newest three one more try each (a network or disk
+  that was down may be back); at most 3 times in a row, reset when a boot is blessed. So a temporary cause
+  heals by itself, and a permanent one leaves a reachable rescue system.
+
+### 3.3 Firewall (`firewall`)
+
+nftables, default deny inbound. Allowed: everything on `tailscale0`; Tailscale's UDP port; SSH (22, and 2222 in
+early boot) from private ranges (10/8, 172.16/12, 192.168/16, fe80::/10, fd00::/8), narrowed or extended with
+`firewall.lanSshFrom`. SSH is keys only everywhere, root included. NixOS reloads only its own nftables tables
+(`flushRuleset = false`), so Docker's and Tailscale's rules survive every switch. Docker publishes container
+ports on `127.0.0.1` unless a person names an address, so `docker run -p` doesn't open a port to every network.
+
+### 3.4 Network (`network`)
+
+`network.wifi` adds treehouse's Wi-Fi for any dongle, the same pieces as on other distros: wpa_supplicant
+starts on every Wi-Fi interface the moment it appears, with `/etc/sharedbox/wifi/wpa_supplicant.conf` (root-only,
+never in the Nix store), and networkd gives it DHCP at a lower priority than a cable. A converted machine that
+used it before keeps it.
+
+On a wired machine: systemd-networkd, DHCP on **every** ethernet port (a replaced or renamed NIC still gets
+online), an IPv6 link-local address from the MAC (a predictable `fe80::` address peers reach with no DHCP,
+router or DNS, the same in every stage: initrd, rescue, system). NetworkManager, if the person uses it for
+Wi-Fi, leaves ethernet alone. The initrd and rescue system ask DHCP with the MAC as client id, the system with
+the machine-id's DUID: their IPv4 addresses can differ, so peers use the link-local address or Tailscale.
+
+### 3.5 Memory (`memory`)
+
+The numbers `sharedbox-tune` applies elsewhere, as NixOS options: earlyoom with treehouse's prefer/avoid lists,
+systemd-oomd at 80 % pressure for 30 s on every user manager, zswap in front of a swap file (size from RAM),
+`vm.min_free_kbytes`, watermark and inotify sysctls, nofile limits. sshd, tailscaled and Docker are kept away
+from both OOM killers.
+
+### 3.6 Dev tools (`devbox`)
+
+- **nix-ld** with a broad set of libraries: downloaded binaries run (node, the agents' native binaries, T3,
+  uv's Pythons, rustup toolchains, bun, Playwright's Chromium, npm and pip packages with native parts).
+- **envfs**: `#!/bin/bash`, `#!/usr/bin/python3` and a fixed `PATH=/usr/local/bin:/usr/bin:/bin` resolve, with a
+  fixed fallback folder so updates never remount `/usr/bin`. treehouse's own scripts don't depend on it (their
+  shebangs point at store paths).
+- A toolchain in the system: Node, pnpm, bun, Python, uv, pipx, Go, rustup, a JDK, gcc/clang/make/cmake, git,
+  gh, ripgrep, fd, jq, yq, sqlite, duckdb, tmux, ffmpeg, ImageMagick, Chromium, xvfb, biome, oxlint, ruff,
+  ast-grep, actionlint, typos, restic.
+- Docker (rootful, as treehouse uses it elsewhere; `docker` group for the owner).
+- Compiling C against system libraries needs `nix-shell -p <lib>`; prebuilt wheels and npm binaries don't.
+
+### 3.7 The rest (`machine`)
+
+sshd keys-only with treehouse's session limits, chrony, smartd, fwupd, a 2 GB journal, flakes on, CPU
+side-channel protections on unless `machine.cpuMitigations = false` (the same trade as
+`TUNE_CPU_MITIGATIONS=off`), data disks, and store cleanup that keeps the last N system versions by count
+(never by age: an age rule deletes the only good fallback of a machine nobody changed for a while).
+
+## 4. treehouse itself on NixOS
+
+**Files.** The package holds treehouse's code. `/usr/lib/sharedbox` and `/usr/share/sharedbox` are symlinks to
+the current version's copy, swapped atomically at every activation (also when an older version boots or a
+switch is rolled back), so every path treehouse's code, units and agents' habits use keeps working and always
+matches the running system. `box` and the admin commands are in `/usr/local/bin` and `/usr/local/sbin` as before.
+
+**Units are declared in Nix.** The unit files come from the package. Units that always run are started by the
+module; units a runtime setting turns on or off (backups, the public site, the Telegram bot, net-guard, the
+update timer) are switched by treehouse with a `Wants=` drop-in in `/etc/systemd/system.attached`, the one
+systemd folder NixOS leaves alone (`lib/sbunits.py`). The timers whose schedule is a setting (scheduled
+reboots, the weekly report) and per-account slice limits are written there too. Long-running services restart
+when the package changes.
+
+**`treehouse-setup.service`** runs at boot and after every switch that changes treehouse or its declared
+settings: `install.sh --apply --state-only`, the part of the installer that isn't files or packages (config
+file and its migrations, state folders, federation key, agent launchers, slice limits, which runtime units
+are on, backups, `sharedbox-tune apply`, agent rules). The same code runs on every distro. On NixOS a plain
+`install.sh` refuses and points here.
+
+**`sharedbox-tune`** skips, on NixOS, the steps whose result is a NixOS option (swap, zswap, watchdog, earlyoom,
+udev rules, sshd, journald, limits, GRUB, apt, AppArmor); `box tune` still reports all of them.
+
+**Accounts made at runtime survive rebuilds.** Users stay mutable (`useradd` from invites and federation
+works). Linger is left alone (`users.manageLingering = false`), and the subordinate uid/gid ranges of runtime
+accounts are saved and merged back after every switch. New accounts get the real bash path
+(`/run/current-system/sw/bin/bash`; sshd refuses envfs's `/bin/bash`). The owner keeps their uid; treehouse's
+service accounts and groups get free ids picked by NixOS (kept in `/var/lib/nixos/uid-map`), except on a
+converted machine, which keeps the old system's numbers so files on disk keep their owners. Friends' uids are
+the same on every machine (2000 up), as federation already does.
+
+**PATH.** `/usr/local/bin` first, as elsewhere, for login shells, every system unit that doesn't set its own,
+and every account's user manager (their T3 and what it starts).
+
+**Agents and their toolchains** still come from `sharedbox-tools` into `/opt/sharedbox` with shims in
+`/usr/local/bin`: they update nightly, much faster than any NixOS release.
+
+**Package requests** (`box request install`): a friend's package goes into their own Nix profile
+(`nix profile install nixpkgs#NAME`, as that account: no root, no system change, nothing for anyone else's PATH).
+System-wide packages are the owner's: `/etc/nixos/treehouse-packages.json` + `treehouse-switch`.
+
+## 5. Declared configuration and runtime state
+
+| What | Where it lives | Who changes it |
+|---|---|---|
+| The OS, the machine layer, which treehouse units exist | `/etc/nixos/*.nix` + the module | `treehouse-switch` |
+| This machine's facts (owner, keys, data disks, EFI size, wired) | `/etc/nixos/treehouse.nix` | setup writes it; later by hand or by an agent |
+| treehouse settings fixed in Nix | `services.treehouse.settings` | Nix only (see below) |
+| Every other treehouse setting | `/etc/sharedbox/sharedbox.conf` | the dashboard, `box`, as before |
+| Friends' accounts, homes, linger, subuids | `/etc/passwd` etc. (mutable), `/home`, `/var/lib/systemd/linger` | treehouse (invites, federation) |
+| treehouse state and secrets | `/var/lib/sharedbox`, `/etc/sharedbox`, `/srv` | treehouse |
+| Agents and toolchains | `/opt/sharedbox`, `/usr/local/bin` | `sharedbox-tools` |
+| Extra system packages | `/etc/nixos/treehouse-packages.json` | the owner or their agent |
+
+**Settings fixed in Nix** are written to `/etc/treehouse/settings.conf` and copied by `install.sh --state-only`
+into a marked block at the **end** of `sharedbox.conf`, so every reader (Python, the shell helpers, the
+installer) sees them and they win (the last line of a key wins). `set_config` refuses to change them and says
+where they come from. Removing a key from Nix removes it from the block, and the runtime value underneath
+applies again. Secrets never go in `settings` (an assertion refuses keys that look like one): everything in a
+NixOS configuration ends up in the world-readable store, and friends are local users.
+
+**What reaches the owner, and when.** A NixOS machine is quiet by default (`services.treehouse.quiet`, which sets
+`NOTIFY=quiet`): the owner hears right away only about an emergency (a failing disk or filesystem errors, the
+disk filling up, a security hole being exploited right now, a machine that couldn't fix itself, anything that
+could cost money) or a decision only a person can make. Everything routine, meaning what treehouse already
+handled by itself (a restart it recovered from, an update it rolled back, a service it restarted, a package a
+friend installed for themselves), goes into one daily digest at `DIGEST_TIME`, sent only when something
+happened. The weekly report isn't mailed (the dashboard and `sudo sharedbox-health report` show it). Package
+requests never wait for the owner: a friend's package goes into their own profile at once (section 4).
+`quiet = false` (or `NOTIFY=all` elsewhere) gives every report and alert as it happens, as before.
+
+**Rolling the OS back doesn't roll treehouse's state back** (config migrations, drop-ins, records). Migrations
+must stay readable by the version before, as they already must for the update rollback on other distros.
+
+## 6. Changes and updates
+
+**One command for every change:** `treehouse-switch` (setup, updates, an agent's edit of `/etc/nixos`):
+1. builds the new system; a build failure changes nothing;
+2. takes a lock (one change at a time), remembers the running version, and runs the rest as its own systemd
+   unit, so a switch that cuts the SSH session of whoever started it still finishes or rolls back;
+3. switches, then checks for up to 5 minutes: sshd answering on port 22, the firewall still accepting SSH from
+   Tailscale or the local network, Tailscale online or the gateway answering, the dashboard service running.
+   With `--confirm` it also waits for `treehouse-switch confirm` from a **new** SSH connection (an agent on
+   another machine reconnecting), the proof that the machine is reachable from outside;
+4. if the check fails, it sets the system profile back to the remembered version and switches to it, and
+   records the failed one (automatic updates don't retry it);
+5. boot counting covers what only breaks at the next boot.
+
+**Automatic updates** (`sharedbox-autoupdate.timer`, nightly, `AUTO_UPDATE`): `sharedbox-update --auto` on NixOS
+moves the `treehouse` input of `/etc/nixos/flake.lock` to the newest stable release (`UPDATE_FOLLOW=nightly`: the
+newest pre-release) and runs `treehouse-switch`. Only forward. nixpkgs follows the release's own lock (the
+update refuses a lock whose nixpkgs isn't NixOS's own repository), so NixOS security updates arrive with
+treehouse releases. An update that needs a reboot (kernel, systemd) gets it at the next `REBOOT_TIME` through the
+existing wait-for-agents path. The dashboard's "Update treehouse" button and `box friends update` run the same.
+
+## 7. Moving an existing treehouse machine onto NixOS
+
+For a machine that runs treehouse on Debian/Ubuntu today, possibly far away. Nothing is wiped, nothing is
+copied off and back, and until NixOS has proven itself on that hardware the old system stays the default and
+every failure lands in it. `treehouse-convert` does each step; each step can be run again.
+
+0. **Backup** to another machine, verified. **Secure Boot must be off** (the firmware would refuse NixOS's
+   unsigned loader, and some firmware then waits for a key press): `prepare` refuses otherwise.
+1. **`harden`: make the old system a safe fallback.** `panic=10` on its kernel command line (an early-boot panic
+   reboots instead of waiting), GRUB never waits forever after a failed boot, the hardware watchdog armed by
+   systemd. Then one restart of the old system, and `harden` again to check. It also adds
+   `watchdog.stop_on_reboot=0`, so a measurement can show whether this machine's firmware keeps the watchdog
+   counting across a restart (never relied on).
+2. **`prepare`, while the old system runs:** writes the NixOS configuration (`/nixos/etc/nixos`), builds it (or
+   takes one built on another machine), installs it into a folder of the existing root filesystem (`/nixos`),
+   and copies the identity: SSH host keys, machine-id, the owner's and friends' account lines with their uids,
+   groups and the real bash path, linger, subuids, the `/usr/local` shims, a copy of Tailscale's state, and the
+   service accounts' ids. It holds scheduled restarts (`REBOOT_HOLD_UNTIL`, 7 days). Then systemd-boot, the
+   NixOS entries and the rescue entry go onto the existing EFI partition **without touching the firmware's boot
+   order** (`--variables=no`; a firmware entry made with `--create-only`), the old system's copy on the EFI
+   fallback path is put back, and every file the old system had on the EFI partition is checked byte for
+   byte against before (a backup of the whole partition is kept too).
+3. **One boot at a time, each returning to the old system by itself** (firmware `BootNext`, used up by that one
+   boot):
+   - `next-boot loader`: systemd-boot starts and chain-loads the old system: proves the firmware honours a
+     one-time boot and runs systemd-boot;
+   - `next-boot rescue`: the rescue system from RAM: proves the NixOS kernel, NIC, disk, watchdog and Tailscale
+     on this hardware; back to the old system after 30 minutes unless claimed;
+   - `next-boot nixos`: NixOS on trial. Its root is the `/nixos` folder of the same filesystem
+     (`X-mount.subdir`); homes, `/srv`, treehouse's config and state, `/opt/sharedbox` (and `/var/lib/docker`
+     where containers exist) are the old system's own folders, bind-mounted, so both systems see the same data.
+     Same Tailscale identity, same SSH host keys, same T3 data and ports: links keep working with no
+     re-pairing. Any failure, hang or reboot lands in the old system.
+   One-time entries are named by their id, without the boot counter (`nixos-…+3.conf` is `nixos-….conf`).
+   Whether this machine's firmware keeps the watchdog counting across a warm restart can be measured from
+   the old system the same safe way: arm it for 2 minutes through a restart and hold systemd-boot's menu for
+   6 minutes for one boot (`LoaderConfigTimeoutOneShot`); a reset during the menu means it does, the menu timing
+   out into the old system means it doesn't. Either way the machine comes back by itself.
+   Group servers (`box shared`) keep their registry and code in `/srv`; `shared-sync` writes a unit that the move
+   left behind again and starts it.
+4. **`promote`** (on NixOS) when every check passes: systemd-boot goes first in the firmware's boot order and
+   `converted.promoted = true` (from then on NixOS manages its firmware entry). The old system stays in the
+   boot menu ("previous system") and on disk under `/old-os` until someone removes it.
+
+The converted layout (root in a folder, shared folders bind-mounted, old ids) is generated into
+`treehouse.nix` (`services.treehouse.converted`); nothing is hand-written per machine.
+
+## 8. What the Debian/Ubuntu install did that NixOS does not
+
+| On Debian/Ubuntu | On NixOS |
+|---|---|
+| `install.sh` copies files and writes units | The package and the module; `install.sh --state-only` for state |
+| Self-update: `git archive` of a checkout + `install.sh` | Flake input bump + `treehouse-switch` with automatic rollback |
+| apt installs (`sharedbox-tools`' apt lists, package requests, smartmontools, restic, oomd) | The devbox part; requests into the friend's own Nix profile; `treehouse-packages.json` for the owner |
+| unattended-upgrades, apt timers moved to the night | NixOS updates arrive with treehouse releases |
+| netplan (wired any-port file), ufw | networkd and nftables in the module |
+| Wi-Fi moved to treehouse's any-dongle config (`wifi-setup`) | Left to the person's NetworkManager; net-guard's Wi-Fi standby is idle |
+| sysctl.d, modules-load.d, udev rules, limits.d, sshd drop-ins, /etc/gitconfig written at install or by tune | NixOS options in the module, from the same values (`etc/sysctl-*.conf` is read by the module) |
+| GRUB recovery entries, initramfs checks | systemd-boot counting, per-version initrds, the rescue entry |
+| `/etc/cron.allow` limits | No cron on a treehouse NixOS machine |
+
+## 9. Tests
+
+`nix flake check` runs NixOS VM tests (QEMU q35 has the same Intel TCO watchdog as real machines):
+
+| Test | Proves |
+|---|---|
+| `eval-sample` | A typical configuration evaluates and builds |
+| `setup` | A fresh NixOS VM + `treehouse-setup` -> dashboard answers, `box` works, a friend account made by treehouse keeps its uid, linger and subuid across a switch and a reboot, that friend's T3 starts, `install.sh --state-only` is idempotent, a fixed setting wins and is refused by `set_config` |
+| `recovery-basics` | Boot blessed and recorded as last good, watchdog armed, firewall (private network SSH yes, other ports no, passwords no), kernel panic reboots, frozen PID 1 -> watchdog reset |
+| `recovery-unreachable` | A version that can't reach its gateway reboots itself 3 times, then the last good one boots and is blessed |
+| `recovery-missing-disk` | A version whose initrd waits for a missing disk reboots and falls back |
+| `recovery-all-bad` | Every version bad -> the rescue entry boots by itself -> unclaimed, it gives the versions another try |
+| `recovery-initrd-ssh` | SSH into the initrd during a held boot |
+| `switch-rollback` | `treehouse-switch` to a version that cuts SSH: switched back by itself |
+| `convert` | An Ubuntu-like VM with treehouse data: harden, prepare (boot order and old EFI files unchanged), one-time boots return to the old system, the trial NixOS sees the same homes, host keys and accounts, promote |
+
+## 10. Known limits
+
+- A kernel that hangs silently in its first seconds, before the initrd arms the watchdog, and isn't caught by
+  the lockup detectors, can't be reset by software. That window exists on every boot of every distro.
+  Firmware that keeps the watchdog counting across a restart would close it. Measured with the method in
+  section 7: QEMU's ICH9 keeps it running; the one office desktop measured (Intel 8-series chipset) stops it during POST.
+- The rescue system and early-boot SSH have no Wi-Fi (the firmware for Wi-Fi chips is too big for the EFI
+  partition): on a Wi-Fi-only machine they can't be reached, and the rescue system's 30-minute timer is what
+  brings it back. Boot counting, the health gate, the watchdog and every deadline work the same.
+- A machine frozen so hard that the watchdog chip also fails, a dead disk or power supply, and a power cut on
+  firmware not set to power on again need hardware (a smart plug) or a person.
+- Boot counting and the rescue entry need UEFI with systemd-boot. Early-boot SSH and the initrd have no Wi-Fi.
+- Updates trust the GitHub repository's release tags, as on other distros (no signed tags yet).
+- Compiling against system C libraries needs `nix-shell -p`.

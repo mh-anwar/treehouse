@@ -1,0 +1,252 @@
+{ config, lib, pkgs, ... }:
+# Every failure ends in a working machine or a reboot into something that works, never in a machine waiting
+# for a keyboard (docs/nixos.md 3.1):
+#  - systemd-boot boot counting: a new version gets `tries` boots; the health gate blesses it. A trial boot
+#    that fails the gate reboots; when the tries are used up systemd-boot boots the previous good version.
+#  - the hardware watchdog, armed by systemd in the initrd and the system;
+#  - every wait has a deadline (devices 60 s, emergency shells, the initrd, the gate), each ending in a reboot;
+#  - kernel panics, oopses and lockups reboot; pstore keeps the log;
+#  - SSH in the initrd (port 2222, its own host key, the owner's keys).
+let
+  tcfg = config.services.treehouse;
+  cfg = tcfg.recovery;
+  inherit (lib) mkOption mkEnableOption types;
+  bootCountVar = "/sys/firmware/efi/efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
+  sdboot = config.boot.loader.systemd-boot.enable;
+  # Keys for early-boot SSH and the rescue system that were added after the last switch (the owner's
+  # ~/.ssh/authorized_keys), refreshed by treehouse-recovery-keys; copied into each new initrd.
+  runtimeKeys = "/var/lib/treehouse/recovery/authorized_keys";
+  # Every common wired NIC driver, so early-boot SSH works whatever card the machine has (a few MB).
+  nicModules = [ "e1000e" "e1000" "igb" "igc" "ixgbe" "r8169" "tg3" "bnx2" "bnxt_en" "atlantic"
+                 "alx" "atl1c" "sky2" "8139cp" "virtio_net" "virtio_pci" "ax88179_178a" "cdc_ether" "r8152" "usbnet" ];
+  watchdogModules = [ "lpc_ich" "i2c_i801" "iTCO_wdt" "sp5100_tco" ];
+in
+{
+  options.services.treehouse.recovery = {
+    enable = mkEnableOption "boot counting, watchdog, deadlines and early-boot SSH" // { default = true; };
+    tries = mkOption { type = types.int; default = 3; description = "Boots a new version gets to prove itself."; };
+    generations = mkOption {
+      type = types.int;
+      default = 10;
+      description = "System versions kept in the boot menu (and in the store). Setup lowers it on small EFI partitions.";
+    };
+    healthTimeout = mkOption { type = types.str; default = "10min"; description = "How long the health gate keeps checking before a trial boot counts as failed."; };
+    gateJobTimeout = mkOption { type = types.str; default = "20min"; description = "On a trial boot, reboot if the health gate hasn't started by then."; };
+    initrdDeadline = mkOption { type = types.str; default = "20min"; description = "The initrd must hand over within this time or the machine reboots."; };
+    emergencyTimeout = mkOption { type = types.str; default = "10min"; description = "How long an emergency shell waits for a person before rebooting."; };
+    gateway = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      description = "Address the health gate pings when Tailscale is down. Default: the default route's gateway at the time of the check.";
+    };
+    initrdSsh = {
+      enable = mkEnableOption "SSH during early boot (port 2222)" // { default = true; };
+      port = mkOption { type = types.port; default = 2222; };
+      hostKey = mkOption {
+        type = types.str;
+        default = "/var/lib/treehouse/initrd/ssh_host_ed25519_key";
+        description = "The initrd's own SSH host key (it is copied to the EFI partition, so it is not the machine's real host key). Made on the first switch if missing.";
+      };
+    };
+  };
+
+  config = lib.mkIf (tcfg.enable && cfg.enable) (lib.mkMerge [
+    {
+      # ---------- the hardware watchdog ----------
+      boot.kernelModules = watchdogModules;
+      boot.initrd.kernelModules = watchdogModules;
+      systemd.settings.Manager = {
+        RuntimeWatchdogSec = "60s";
+        RebootWatchdogSec = "10min";
+      };
+      boot.initrd.systemd.settings.Manager = {
+        RuntimeWatchdogSec = "60s";
+        RebootWatchdogSec = "5min";
+      };
+
+      # ---------- never wait forever ----------
+      boot.kernelParams = [
+        "panic=10"
+        "softlockup_panic=1"
+        "nmi_watchdog=panic"
+        "systemd.default_device_timeout_sec=60"
+        "systemd.crash_action=reboot"
+        "fsck.repair=yes"
+      ];
+      boot.initrd.systemd.services.treehouse-initrd-deadline = {
+        description = "Reboot if the initrd takes too long";
+        wantedBy = [ "initrd.target" ];
+        conflicts = [ "initrd-switch-root.target" ];
+        before = [ "initrd-switch-root.target" ];
+        unitConfig = { DefaultDependencies = false; FailureAction = "reboot-force"; };
+        serviceConfig = { Type = "simple"; ExecStart = "/bin/sleep infinity"; RuntimeMaxSec = cfg.initrdDeadline; };
+      };
+      boot.initrd.systemd.extraBin = {
+        sleep = "${pkgs.coreutils}/bin/sleep";
+        bootctl = "${config.systemd.package}/bin/bootctl";
+        efibootmgr = "${pkgs.efibootmgr}/bin/efibootmgr";
+      };
+      boot.initrd.systemd.services.emergency = {
+        overrideStrategy = "asDropin";
+        serviceConfig.RuntimeMaxSec = cfg.emergencyTimeout;
+        unitConfig.FailureAction = "reboot-force";
+      };
+      systemd.services.emergency = {
+        overrideStrategy = "asDropin";
+        serviceConfig.RuntimeMaxSec = cfg.emergencyTimeout;
+        unitConfig.FailureAction = "reboot-force";
+      };
+      boot.kernel.sysctl = {
+        "kernel.panic" = 10;
+        "kernel.panic_on_oops" = 1;
+        "kernel.softlockup_panic" = 1;
+        "kernel.hardlockup_panic" = 1;
+        # a dying disk should leave a reachable machine to copy data off, not a reboot loop
+        "kernel.hung_task_panic" = 0;
+      };
+      # crash logs survive the reboot (efi-pstore), moved to /var/lib/systemd/pstore at the next boot
+      systemd.services.systemd-pstore.wantedBy = [ "sysinit.target" ];
+
+      # The keys early-boot SSH and the rescue system accept beyond services.treehouse.ownerKeys: the owner's
+      # ~/.ssh/authorized_keys (keys added after the last switch). Public keys only.
+      systemd.services.treehouse-recovery-keys = {
+        description = "treehouse: copy the owner's SSH keys for early-boot SSH and the rescue system";
+        wantedBy = [ "multi-user.target" ];
+        after = [ "local-fs.target" ];
+        serviceConfig.Type = "oneshot";
+        path = [ pkgs.coreutils pkgs.gnugrep pkgs.util-linux ];
+        script = ''
+          mkdir -p /var/lib/treehouse/recovery
+          tmp=$(mktemp)
+          { printf '%s\n' ${lib.escapeShellArgs tcfg.ownerKeys}
+            ${lib.optionalString tcfg.ownerPasswordlessSudo ''
+            # the owner can already become root, so their own key file may open root's rescue too
+            home=$(getent passwd ${lib.escapeShellArg tcfg.owner} | cut -d: -f6)
+            [ -n "$home" ] && [ -f "$home/.ssh/authorized_keys" ] && cat "$home/.ssh/authorized_keys"
+            ''}            [ -f /root/.ssh/authorized_keys ] && cat /root/.ssh/authorized_keys
+          } | grep -E '^(ssh-|ecdsa-|sk-)' | grep -v -E '(^|[ ,])(command|from)=' | sort -u > "$tmp" || true
+          install -m 0644 "$tmp" ${runtimeKeys}; rm -f "$tmp"
+          # the rescue system reads its keys from the EFI partition (rescue.nix)
+          esp=${lib.escapeShellArg config.boot.loader.efi.efiSysMountPoint}
+          if mountpoint -q "$esp"; then
+            mkdir -p "$esp/treehouse"
+            cp ${runtimeKeys} "$esp/treehouse/authorized_keys.new" && mv "$esp/treehouse/authorized_keys.new" "$esp/treehouse/authorized_keys"
+          fi
+        '';
+      };
+      systemd.paths.treehouse-recovery-keys = {
+        wantedBy = [ "multi-user.target" ];
+        pathConfig.PathChanged = [ "/home/${tcfg.owner}/.ssh/authorized_keys" "/root/.ssh/authorized_keys" ];
+      };
+
+      # Files the bootloader install needs must exist before it runs (pre-switch checks run first): the
+      # initrd host key and the runtime key list.
+      system.preSwitchChecks.treehouseRecoveryFiles = ''
+        if [ ! -s ${lib.escapeShellArg cfg.initrdSsh.hostKey} ]; then
+          mkdir -p "$(dirname ${lib.escapeShellArg cfg.initrdSsh.hostKey})"
+          ${pkgs.openssh}/bin/ssh-keygen -q -t ed25519 -N "" -C "treehouse-initrd" -f ${lib.escapeShellArg cfg.initrdSsh.hostKey} </dev/null
+        fi
+        if [ ! -e ${runtimeKeys} ]; then
+          mkdir -p "$(dirname ${runtimeKeys})"
+          printf '%s\n' ${lib.escapeShellArgs tcfg.ownerKeys} > ${runtimeKeys}
+          chmod 0644 ${runtimeKeys}
+        fi
+        true
+      '';
+    }
+
+    # ---------- early-boot SSH ----------
+    (lib.mkIf cfg.initrdSsh.enable {
+      boot.initrd.availableKernelModules = nicModules;
+      boot.initrd.network = {
+        enable = true;
+        ssh = {
+          enable = true;
+          port = cfg.initrdSsh.port;
+          hostKeys = [ cfg.initrdSsh.hostKey ];
+          # a placeholder keeps nixpkgs' "at least one key" check happy when the owner has no declared keys;
+          # the real list comes from the runtime file below
+          authorizedKeys = if tcfg.ownerKeys != [ ] then tcfg.ownerKeys
+            else [ "# keys come from /root/.ssh/authorized_keys2" ];
+        };
+      };
+      boot.initrd.secrets."/root/.ssh/authorized_keys2" = runtimeKeys;
+      boot.initrd.systemd.network = {
+        enable = true;
+        networks."10-wired" = {
+          matchConfig.Type = "ether";
+          networkConfig = { DHCP = "yes"; IPv6AcceptRA = true; LinkLocalAddressing = "yes"; IPv6LinkLocalAddressGenerationMode = "eui64"; };
+          dhcpV4Config.ClientIdentifier = "mac";
+        };
+      };
+      boot.initrd.network.flushBeforeStage2 = true;
+    })
+
+    # ---------- boot counting + health gate (UEFI with systemd-boot) ----------
+    (lib.mkIf sdboot {
+      boot.loader.systemd-boot = {
+        editor = false;
+        configurationLimit = cfg.generations;
+        bootCounting = { enable = true; tries = cfg.tries; };
+      };
+      boot.loader.timeout = lib.mkDefault 3;
+
+      # Healthy = sshd listening AND reachable: Tailscale says this machine is online, or the gateway answers.
+      # An internet outage alone must not roll back a good version; a version with dead networking must not be
+      # blessed. boot-complete.target (so this gate) only exists on counted (trial) boots.
+      systemd.services.treehouse-health-gate = {
+        description = "treehouse health gate (blesses this boot when the machine is reachable)";
+        requiredBy = [ "boot-complete.target" ];
+        before = [ "boot-complete.target" ];
+        wants = [ "network-online.target" ];
+        after = [ "network-online.target" "sshd.service" "tailscaled.service" "multi-user.target" ];
+        path = [ config.services.tailscale.package config.nix.package pkgs.coreutils pkgs.iputils pkgs.systemd pkgs.iproute2 pkgs.jq pkgs.gnugrep pkgs.gawk pkgs.nftables ];
+        serviceConfig = { Type = "oneshot"; RemainAfterExit = true; TimeoutStartSec = cfg.healthTimeout; };
+        unitConfig = {
+          OnFailure = [ "treehouse-trial-reboot.service" ];
+          JobTimeoutSec = cfg.gateJobTimeout;
+          JobTimeoutAction = "reboot";
+        };
+        script = ''
+          while true; do
+            ssh_ok=no ts_ok=no lan_ok=no
+            systemctl is-active --quiet sshd.service && ss -ltnH 'sport = :22' | grep -q . && ssh_ok=yes
+            # listening isn't enough: a firewall that drops SSH from Tailscale and the local network would make
+            # this version unreachable from outside while every local check passes
+            if [ $ssh_ok = yes ] && rules=$(nft list ruleset 2>/dev/null) && echo "$rules" | grep -q "chain input"; then
+              echo "$rules" | grep -qE '"tailscale0"|dport 22 |dport \{ 22' || ssh_ok=no
+            fi
+            tailscale status --json 2>/dev/null | jq -e '.BackendState == "Running" and .Self.Online == true' >/dev/null 2>&1 && ts_ok=yes
+            gw=${if cfg.gateway != null then lib.escapeShellArg cfg.gateway else "$(ip -4 route show default | awk '{print $3; exit}')"}
+            [ -n "$gw" ] && ping -c1 -W2 "$gw" >/dev/null 2>&1 && lan_ok=yes
+            echo "ssh=$ssh_ok tailscale=$ts_ok lan=$lan_ok gateway=''${gw:-none}"
+            if [ $ssh_ok = yes ] && { [ $ts_ok = yes ] || [ $lan_ok = yes ]; }; then
+              echo "healthy"
+              # This version booted and is healthy: keep it as "last good", outside the count of versions kept,
+              # so ten quick changes can never push the last version that really booted off the boot menu.
+              cur=$(readlink -f /run/current-system)
+              mkdir -p /nix/var/nix/profiles/system-profiles
+              if [ "$(readlink -f /nix/var/nix/profiles/system-profiles/last-good)" != "$cur" ]; then
+                nix-env -p /nix/var/nix/profiles/system-profiles/last-good --set "$cur" || true
+                nix-env -p /nix/var/nix/profiles/system-profiles/last-good --delete-generations old || true
+              fi
+              rm -f ${config.boot.loader.efi.efiSysMountPoint}/treehouse/rescue-resets
+              exit 0
+            fi
+            sleep 5
+          done
+        '';
+      };
+      systemd.services.treehouse-trial-reboot = {
+        description = "Reboot a trial boot that failed its health gate";
+        unitConfig.ConditionPathExists = bootCountVar;
+        serviceConfig = {
+          Type = "oneshot";
+          # the EFI variable stays after blessing; never reboot a boot that has been blessed
+          ExecCondition = "${pkgs.bash}/bin/sh -c '! ${pkgs.systemd}/bin/systemctl -q is-active boot-complete.target'";
+          ExecStart = "${pkgs.systemd}/bin/systemctl reboot";
+        };
+      };
+    })
+  ]);
+}
