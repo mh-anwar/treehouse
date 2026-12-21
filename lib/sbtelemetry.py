@@ -426,12 +426,12 @@ def journal_event(entry, oom_info=None):
     return ev
 
 
-WDIOF_CARDRESET = 0x20
+WDIOF_CARDRESET = 0x20   # watchdog bootstatus bit: the last reset came from the watchdog
 
 
 def boot_reason(bootstatus, prev_last, pstore_new):
-    """How the previous boot ended: watchdog | panic | unclean | clean | unknown (same rules as health's
-    last-boot check). prev_last: the previous boot's last journal entry, or None."""
+    """How the previous boot ended: watchdog | panic | unclean | clean | unknown (health's last-boot check uses it too).
+    prev_last: the previous boot's last journal entry (dict from `journalctl -o json`), or None."""
     try:
         if int(bootstatus or 0) & WDIOF_CARDRESET:
             return "watchdog"
