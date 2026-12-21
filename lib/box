@@ -1514,6 +1514,7 @@ TOPIC_LINES = {  # `box help`: one line per topic (a test checks every topic has
     "rules": "the rules every agent gets, and the user's own rules on all their machines",
     "settings": "everything on the dashboard, as commands",
     "backup": "the hourly backup, and backing up to another of the owner's machines",
+    "records": "everything about each machine and laptop, for the day one doesn't come back",
     "words": "the words treehouse uses with people",
     "commands": "every box command, one line each",
 }
@@ -1899,6 +1900,152 @@ def machines_roles(a):
 
 
 HANDOVER_FOLLOW_S = 660  # above the hand-over's worst case (checks 30 s + lock 90 s + ask 45 s + follow 260 s)
+
+
+# ---------- machine records (lib/sbrecord.py): `box record`, `box laptop` ----------
+
+def record_doc():
+    """This account's view of every machine's record (root's fed-sync writes it every 5 minutes), or exit."""
+    import sbrecord
+    doc = sb.read_json(sbrecord.view_path(sb.STATE_DIR, ME.pw_name), None)
+    if not isinstance(doc, dict) or not doc.get("machines"):
+        sys.exit("No machine records here yet: they're written every 5 minutes once treehouse is up to date on this "
+                 "machine. Try again in a few minutes.")
+    return sbrecord.with_heard(doc, sb.read_json(sbrecord.heard_path(sb.STATE_DIR), None))
+
+
+def cmd_record(a):
+    """`box record [NAME|all|laptops] [--json]`: everything known about each machine, even one that's down."""
+    import sbrecord
+    doc = record_doc()
+    names = sorted(doc["machines"])
+    what = (a.name or "").lower()
+    if a.json:
+        print(json.dumps(doc if what in ("", "all") else
+                         {"laptops": sbrecord.laptops_of(doc)} if what == "laptops" else
+                         doc["machines"].get(what) or {}, indent=2))
+        return
+    if not what:
+        print("Machines and laptops (box record NAME for everything about one; box record all for all of it):")
+        print(sbrecord.summary(doc))
+        for n in sorted(set(sb.boxes(CFG)) - set(names)):
+            print(f"- {n}: no record yet (it sends one every 5 minutes once its treehouse is up to date)")
+        down = [n for n in names if not doc["machines"][n].get("here")
+                and time.time() - (doc["machines"][n].get("ts") or 0) > sbrecord.STALE_S]
+        for n in down:
+            print("\n" + sbrecord.render(doc, n))
+        return
+    if what == "laptops":
+        laps = sbrecord.laptops_of(doc)
+        print("\n\n".join(sbrecord.render_laptop(lp) for lp in laps) if laps else
+              "No laptop has reported yet. To add one: box laptop setup (a prompt for the laptop's own agent).")
+        return
+    if what == "all":
+        parts = [sbrecord.render(doc, n) for n in names]
+        parts += [sbrecord.render_laptop(lp) for lp in sbrecord.laptops_of(doc)]
+        print(f"treehouse machine records, as {doc.get('here')} knew them on "
+              f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(doc.get('ts') or 0))}\n\n" + "\n\n".join(parts))
+        return
+    if what not in doc["machines"]:
+        laps = [lp for lp in sbrecord.laptops_of(doc) if lp["name"].lower() == what]
+        if laps:
+            print("\n\n".join(sbrecord.render_laptop(lp) for lp in laps))
+            return
+        sys.exit(f"No record of {what}. Known: " + ", ".join(names))
+    print(sbrecord.render(doc, what))
+
+
+def laptop_hosts():
+    """[(name, "account@ip")] for every machine this account is on, this one first."""
+    import sbrecord
+    doc = sb.read_json(sbrecord.view_path(sb.STATE_DIR, ME.pw_name), {}) or {}
+    boxes = sb.boxes(CFG)
+    here = doc.get("here") or next(iter(boxes), "")
+    out = []
+    for n in sorted(set(boxes) | set(doc.get("machines") or {}), key=lambda n: (n != here, n)):
+        ip = boxes.get(n) or ((((doc.get("machines") or {}).get(n) or {}).get("record") or {}).get("about") or {}).get("tailscale_ip")
+        if ip:
+            out.append((n, f"{ME.pw_name}@{ip}"))
+    if not out:
+        ip = sb.tailscale_ip4()
+        if ip:
+            out.append((socket.gethostname().split(".")[0], f"{ME.pw_name}@{ip}"))
+    return out
+
+
+LAPTOP_PROMPT = """Set up this computer (a laptop of {user}'s) with treehouse: it reports itself to their treehouse
+machines, keeps a copy of every machine's record (so they have it even when every machine is down), and keeps its
+own agent history searchable forever, like the machines do. Do it all yourself; first tell the person in two lines
+what you'll set up and go ahead once they say yes. Don't change anything else on the laptop.
+
+1. Check that SSH reaches one of these (in order): {hosts}.
+   Try `ssh -o BatchMode=yes -o ConnectTimeout=10 HOST box record` for each. If none works, set up SSH first:
+   {connect}
+   and use `ssh treehouse` as HOST if that's what it set up. Note every HOST that works.
+2. Collect this laptop's facts into a JSON object, without any secret (no passwords, keys, tokens or Wi-Fi
+   passwords), leaving out what you can't find: name (its short hostname, lowercase), os (name and version), model,
+   serial, firmware (BIOS/UEFI version), cpu, ram, disk (size and free), disk_health (SMART or the OS's own drive
+   check, if it's quick: never a full disk scan), encryption (BitLocker / FileVault / LUKS: on or off), battery
+   (health and cycle count), tailscale_ip and tailscale_name (`tailscale ip -4`, `tailscale status --self`), user
+   (the account), agents (the coding agents installed), ssh (which HOSTs worked), backup (what backs this laptop
+   up, if anything), notes (anything else that matters to rebuild it). Each value is one short line of text.
+   Send it: `ssh HOST box laptop report < laptop.json` (one HOST is enough; the machines share it).
+3. Save the records here: `ssh HOST box record all > RECORDS/treehouse-records.md` and
+   `ssh HOST box record all --json > RECORDS/treehouse-records.json`, where RECORDS is a folder in the person's
+   home (~/treehouse on macOS and Linux, %USERPROFILE%\\treehouse on Windows). Write to a temporary file first and
+   only replace the old copy when the command worked, so a failed run never empties it.
+4. Agent history (needs Python 3.11 or newer; install it if it's missing and the person agrees):
+   `ssh HOST box me kit > ~/me/sbme.py` (make ~/me first, private to the person: chmod 700 on macOS/Linux), then
+   `python3 ~/me/sbme.py ingest --box NAME` (NAME as in step 2). It indexes this laptop's Claude Code, Codex and T3
+   sessions into ~/me/agents.db (SQLite, same tables as on the machines) and sets those agents to keep their
+   transcripts instead of deleting them after 30 days. The first run can take a while; it stops after 10 minutes
+   and the next run carries on. Then `python3 ~/me/sbme.py push --box NAME HOST1 HOST2 ...` with every HOST that
+   works: `box me search` on those machines then finds this laptop's sessions too. Search here with
+   `python3 ~/me/sbme.py search WORDS`. Never copy the history anywhere else.
+5. Make steps 2-4 run by themselves once a day and at sign-in, at low priority (cron or a systemd user timer on
+   Linux, launchd on macOS, Task Scheduler on Windows), trying each HOST in turn for steps 2-3. Keep the script in
+   RECORDS. Refresh ~/me/sbme.py with `box me kit` in the same job (only when the download worked).
+6. Tell the person in two or three plain lines what was set up, where the copy of the records is
+   (RECORDS/treehouse-records.md) and that their laptop's agent history is searchable on every machine.
+"""
+
+
+def cmd_laptop(a):
+    """`box laptop report|setup|list`: laptops in the machine records (lib/sbrecord.py)."""
+    import sbrecord
+    if a.op == "setup":
+        hosts = laptop_hosts()
+        site = sb.public_url(CFG)
+        connect = (f"open {site}/_box/connect.md and follow it." if site else
+                   "the laptop needs Tailscale signed in to the same tailnet and its SSH key in this account's "
+                   "~/.ssh/authorized_keys (the person gives you the key; `box ssh-key add < key.pub` adds it).")
+        print(LAPTOP_PROMPT.format(user=ME.pw_name, connect=connect,
+                                   hosts=", ".join(h for _, h in hosts) or "this machine"))
+        return
+    if a.op == "list":
+        return cmd_record(argparse.Namespace(name="laptops", json=a.json))
+    raw = sys.stdin.read(sbrecord.MAX_LAPTOP_BYTES + 1)
+    if len(raw) > sbrecord.MAX_LAPTOP_BYTES:
+        sys.exit(f"box laptop report: too big (at most {sbrecord.MAX_LAPTOP_BYTES // 1024} KB of JSON)")
+    try:
+        lp = sbrecord.clean_laptop(json.loads(raw), time.time())
+    except ValueError:
+        lp = None
+    if not lp:
+        sys.exit("box laptop report: send one JSON object on stdin with at least a \"name\" (the laptop's short "
+                 "hostname: letters, digits, . _ -). box laptop setup has the full prompt.")
+    lp["ts"] = int(time.time())
+    d = os.path.join(HOME, ".config", "treehouse", "laptops")
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    have = sorted(f for f in os.listdir(d) if f.endswith(".json"))
+    if f"{lp['name']}.json" not in have and len(have) >= sbrecord.MAX_LAPTOPS:
+        sys.exit(f"box laptop report: already {sbrecord.MAX_LAPTOPS} laptops ({', '.join(f[:-5] for f in have)}); "
+                 f"remove one first: rm {d}/NAME.json")
+    sb.write_json(os.path.join(d, f"{lp['name']}.json"), lp, mode=0o600)
+    if a.json:
+        print(json.dumps({"ok": True, "laptop": lp}))
+        return
+    print(f"Saved {lp['name']}. Every machine has it within about 5 minutes (box record {lp['name']}).")
 
 
 def machines_main(a):
@@ -6989,6 +7136,16 @@ def cmd_me(a):
         import sbmulti
         out = sbme.pull(HOME, projects_peers(), sbmulti.SSH_OPTS)
         print(json.dumps(out) if a.json else "\n".join(f"{k}: {v}" for k, v in out.items()) or "no other machines")
+    elif a.op == "import":  # a laptop's push (sbme.py push, from `box laptop setup`): its sessions, as JSON lines
+        names = set(sb.boxes(CFG)) | {me_box()}
+        sbme.ensure_dir(HOME)
+        con = sbme.connect(sbme.db_path(HOME))
+        n = sbme.import_lines(con, sys.stdin, skip_boxes=names)
+        con.close()
+        print(json.dumps({"ok": True, "sessions": n}) if a.json else f"imported {n} sessions")
+    elif a.op == "kit":  # the history code itself, for a laptop's agent to save as ~/me/sbme.py
+        with open(sbme.__file__) as f:
+            sys.stdout.write(f.read())
     elif a.op == "stats":
         out = sbme.stats(HOME)
         if a.json or not out.get("exists"):
@@ -7615,6 +7772,17 @@ def build_parser():
     x.add_argument("--raw", action="store_true", help=argparse.SUPPRESS)  # `key`: only `box backup to` over SSH
     x.add_argument("--json", action="store_true")
     x.set_defaults(fn=cmd_backup)
+    x = s.add_parser("record", help="everything about each machine and laptop, kept on every machine, for the day "
+                     "one doesn't come back: hardware, drives, startup, network, how to get in, servers, backups "
+                     "(box help records)")
+    x.add_argument("name", nargs="?", help="a machine or laptop; `all` for everything; `laptops`")
+    x.add_argument("--json", action="store_true")
+    x.set_defaults(fn=cmd_record)
+    x = s.add_parser("laptop", help="your laptops in the machine records: setup prints the prompt for the laptop's "
+                     "own agent; report saves what it sends (box help records)")
+    x.add_argument("op", nargs="?", default="list", choices=["setup", "report", "list"])
+    x.add_argument("--json", action="store_true")
+    x.set_defaults(fn=cmd_laptop)
     x = s.add_parser("reboot", help="show the next reboot, or (owner) hold automatic reboots temporarily")
     x.add_argument("op", nargs="?", choices=["status", "hold", "resume", "off"])
     x.add_argument("--until", help='local end time, "YYYY-MM-DD HH:MM"')
@@ -7690,8 +7858,8 @@ def build_parser():
     s.add_parser("_projects-sync").set_defaults(fn=cmd_projects_sync)  # the janitor tick, as this person
     s.add_parser("_projects-here").set_defaults(fn=cmd_projects_here)  # another of your machines, over SSH
     x = s.add_parser("me", help="your agent history on all your machines, kept forever: stats, search WORDS, sql QUERY, "
-                     "ingest, pull (~/me/AGENTS.md)")
-    x.add_argument("op", nargs="?", default="stats", choices=["stats", "search", "sql", "ingest", "pull"])
+                     "ingest, pull; import and kit are for laptops (box laptop setup) (~/me/AGENTS.md)")
+    x.add_argument("op", nargs="?", default="stats", choices=["stats", "search", "sql", "ingest", "pull", "import", "kit"])
     x.add_argument("args", nargs="*"); x.add_argument("--limit", type=int, default=20)
     x.add_argument("--thinking", action="store_true", help="search: include the agents' reasoning")
     x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_me)
@@ -7782,7 +7950,7 @@ def build_parser():
     # ---- multi-box (lib/sbmulti.py): `box boxes`, `box run --anywhere` ----
     import sbmulti  # noqa: E402
     sbmulti.add_parsers(s, sb, CFG, ME.pw_name, HOME, os.path.abspath(sys.argv[0]), main_fn=machines_main,
-                        roles_fn=machines_roles)
+                        roles_fn=machines_roles, record_fn=cmd_record)
     import sbbalance  # noqa: E402  (`box pick`, the agent-balancing hook)
     sbbalance.add_parsers(s, sb, CFG, ME.pw_name, HOME)
     # ---- end multi-box ----

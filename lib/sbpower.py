@@ -38,7 +38,8 @@ NAMESPACE = "treehouse-power"
 POWER_REL = "fed/power.json"           # under STATE_DIR, 0644: machines' wake addresses and holds
 NONCES_REL = "fed/power-nonces.json"   # under STATE_DIR, root 0600: requests already handled (no replays)
 SKEW = 120                             # a request older (or newer) than this is refused
-OPS = ("status", "off", "wake", "hold", "main-check", "take-main")  # the last two: sbfed hand-over
+OPS = ("status", "off", "wake", "hold", "main-check", "take-main",  # main-check, take-main: sbfed hand-over
+       "record")  # this machine's full record (lib/sbrecord.py): only for root on another machine
 OFF_DELAY_S = 15                       # the machine powers off this long after saying yes, so the answer gets out
 HOLD_MAX_DAYS = 90
 MAC_RE = re.compile(r"[0-9a-f]{2}(:[0-9a-f]{2}){5}")
@@ -376,14 +377,17 @@ def prune_nonces(seen, now):
     return {n: t for n, t in (seen or {}).items() if now - float(t or 0) <= 2 * SKEW}
 
 
-def post(ip, port, wire, timeout=20):
+def post(ip, port, wire, timeout=20, max_bytes=MAX_BYTES):
     """POST a signed request ({doc, sig}) to a peer; its answer as a dict ({ok: False, error} if none)."""
     body = json.dumps(wire).encode()
     req = urllib.request.Request(f"http://{ip}:{port}/api/peer/power", data=body, method="POST",
                                  headers={"Content-Type": "application/json"})
     try:
         with _OPENER.open(req, timeout=timeout) as r:
-            out = json.loads(r.read(MAX_BYTES + 1)[:MAX_BYTES])
+            body = r.read(max_bytes + 1)
+        if len(body) > max_bytes:
+            return {"ok": False, "error": "its answer is too big"}
+        out = json.loads(body)
         return out if isinstance(out, dict) else {"ok": False, "error": "a strange answer"}
     except urllib.error.HTTPError as ex:
         ex.close()
