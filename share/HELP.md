@@ -115,7 +115,15 @@ open. `box janitor` shows yours, each with an id and why; `box janitor --json` f
   Watch modes and dev servers don't count; a check stops holding its slot after {check_hold} minutes.
   One that uses many cores (a cargo or go build, a whole vitest suite) takes several slots, at most half. Nix builds,
   VMs and job containers are never paused; the cores they use come off the slots, at most half.
-- Other machines: when this one's slots are full, `heavy` runs type checks and lints that change no file
+- Checks move by themselves: with other machines linked, a type check, lint or test run you start as usual (`npm test`,
+  `pnpm typecheck`, `npx tsc`, `python3 -m pytest`, `cargo clippy`...) may run on another machine that does it sooner.
+  Output, exit code and changed files come back as if it ran here, plus one line `[treehouse] ran on NAME`. The first
+  run always stays here and is compared with a copy run there in the background; only a check that gave the same result
+  sooner moves. It sees none of this machine's servers, `.env` files or sign-ins there, so a test that needs them stays.
+  A file you changed meanwhile is kept; the other version is written as `FILE.treehouse-remote`.
+  `TREEHOUSE_ROUTE=local CMD` keeps one here, `TREEHOUSE_ROUTE=why CMD` says why it stayed, `box route` lists what
+  moves, `box route off` keeps all of yours here.
+- Other machines by hand: when this one's slots are full, `heavy` runs type checks and lints that change no file
   (`tsc --noEmit`, `eslint` without `--fix`, `pnpm typecheck`/`lint`, `cargo check`/`clippy`, `go vet`) on the
   machine with free slots (`box run`: the project is copied there, its dependencies installed once, output streamed
   back). `heavy --anywhere -- CMD` moves test runs too: only for tests that don't need this machine's databases or

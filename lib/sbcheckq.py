@@ -124,9 +124,12 @@ def classify(argv, env=None):
             return None
         return label
     if PYTHON.match(exe):
-        if "-m" in args:
-            mod = args[args.index("-m") + 1] if args.index("-m") + 1 < len(args) else ""
-            rest = args[args.index("-m") + 2:]
+        i = 0    # only Python's own -m: what follows a script's name is the script's
+        while i < len(args) and args[i].startswith("-") and args[i] != "-m" and not args[i].startswith("-c"):
+            i += 2 if args[i] in ("-X", "-W") else 1
+        if args[i:i + 1] == ["-m"]:
+            mod = args[i + 1] if i + 1 < len(args) else ""
+            rest = args[i + 2:]
             if mod in ("pytest", "unittest") and not _quiet(rest) and "--collect-only" not in rest:
                 return mod
             return None

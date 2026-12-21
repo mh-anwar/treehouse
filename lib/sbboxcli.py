@@ -314,6 +314,8 @@ def build_parser():
     sbbalance.add_parsers(s, sb, CFG, ME.pw_name, HOME)
     import sbplace  # noqa: E402  (`box balance`, the hook that places new sessions)
     sbplace.add_parsers(s, sb, CFG, ME.pw_name, HOME, projects_remote)
+    import sbroute  # noqa: E402
+    sbroute.add_parsers(s, CFG, HOME)
     # ---- end multi-box ----
     # `box -h` lists the main commands only; `box help commands` has the rest (internal `_` ones never show)
     p.cmd_helps = {c.dest: c.help for c in s._choices_actions}

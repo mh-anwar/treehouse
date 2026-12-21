@@ -64,7 +64,13 @@ install_code() {
         do_ install -m 755 "$SRC/lib/$f" "$LIB/$f"
     done
     # shell helpers (bin/: not Python, so they stay out of lib/'s lint and compile checks)
-    for f in sharedbox-docker sharedbox-heavy sharedbox-agent-guard; do do_ install -m 755 "$SRC/bin/$f" "$LIB/$f"; done
+    for f in sharedbox-docker sharedbox-heavy sharedbox-agent-guard sharedbox-route-shim; do
+        do_ install -m 755 "$SRC/bin/$f" "$LIB/$f"
+    done
+    # checks that move by themselves (lib/sbroute.py): the programs agents start them with
+    do_ install -m 755 "$SRC/lib/sharedbox-route" "$LIB/sharedbox-route"
+    do_ install -d -m 755 "$LIB/route-bin"
+    for f in npm npx pnpm bun cargo go python3 uv; do do_ ln -sfn ../sharedbox-route-shim "$LIB/route-bin/$f"; done
     do_ install -m 755 "$SRC/lib/sharedbox-cmd-guard" "$LIB/sharedbox-cmd-guard"  # Python, so it lives in lib/
     do_ install -m 755 "$SRC/lib/sharedbox-nix-hook" "$LIB/sharedbox-nix-hook"    # NixOS: nix/parts/builders.nix
     do_ install -m 644 "$SRC/share/AGENTS.md" "$SHARE/AGENTS.md"

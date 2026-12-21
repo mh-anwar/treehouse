@@ -1,0 +1,368 @@
+"""Checks that run on another machine by themselves (lib/sbroute.py): what may move, when two runs count as the same,
+when a far result is believed, and bringing files back. The far side is a stub: no network, no other machine.
+    python3 -m unittest tests.test_route -v"""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "lib"))
+import sbtestenv  # noqa: F401,E402
+import sbcheckq  # noqa: E402
+import sbroute as r  # noqa: E402
+
+SHIM = os.path.join(ROOT, "bin", "sharedbox-route-shim")
+
+
+def write(path, text, mode=0o644):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(text)
+    os.chmod(path, mode)
+
+
+class Case(unittest.TestCase):
+    def setUp(self):
+        t = tempfile.TemporaryDirectory(prefix="sbroute-")
+        self.addCleanup(t.cleanup)
+        self.home = os.path.realpath(t.name)
+        self.root = os.path.join(self.home, "app")
+        os.makedirs(self.root)
+        subprocess.run(["git", "init", "-q", self.root], check=True)
+
+
+class Kinds(Case):
+    def test_commands(self):
+        for cmd, want in {
+                "npx tsc --noEmit": "pure", "cargo clippy": "pure", "go vet ./...": "pure", "npx eslint .": "pure",
+                "npx eslint . --fix": None, "python3 -m unittest": "test", "pnpm exec vitest run": "test",
+                "npx vitest run -u": None, "npx vitest --watch": None, "go test ./...": "test", "cargo build": None,
+                "npm install": None, "npm publish": None, "python3 app.py -m unittest": None, "npx next build": None}.items():
+            self.assertEqual(r.kind_of(cmd.split(), self.root), want, cmd)
+
+    def test_a_script_moves_only_when_all_of_it_is_known(self):
+        write(self.root + "/package.json", json.dumps({"scripts": {
+            "typecheck": "tsc --noEmit", "test": "tsc -p . && vitest run", "test:db": "scripts/test-db.sh",
+            "test:env": ". ./.env; vitest run", "test:pg": "docker compose up -d && vitest run", "lint": "eslint . --fix",
+            "check": "npm run typecheck && npm test", "test:hook": "vitest run", "pretest:hook": "node seed.js",
+            "loop": "npm run loop", "test:url": "DATABASE_URL=x vitest run"}}))
+        for cmd, want in {"npm run typecheck": "pure", "npm test": "test", "pnpm check": "test", "npm run test:db": None,
+                          "npm run test:env": None, "npm run test:pg": None, "npm run lint": None, "pnpm test:hook": None,
+                          "npm run loop": None, "npm run test:url": None, "npm run nothing": None}.items():
+            self.assertEqual(r.kind_of(cmd.split(), self.root), want, cmd)
+
+    def test_the_router_itself_is_no_check(self):
+        """Its command line holds the check's: the queue must not stop it."""
+        self.assertIsNone(sbcheckq.classify(
+            ["python3", "-I", "/usr/lib/sharedbox/sharedbox-route", "run", "/bin/python3", "python3", "-m", "unittest"]))
+        self.assertEqual(sbcheckq.classify(["python3", "-X", "dev", "-m", "pytest", "tests"]), "pytest")
+
+
+class Stays(Case):
+    def job(self, cmd, env=None):
+        with mock.patch.object(r, "stdin_has_data", return_value=False):
+            j = r.Job(cmd.split(), self.root, env or {}, self.home)
+            return j.stay()
+
+    def test_reasons(self):
+        self.assertEqual(self.job("python3 -m pytest tests"), "")
+        self.assertIn("outside", self.job("python3 -m pytest /srv/data"))
+        self.assertIn("outside", self.job("python3 -m pytest ../other"))
+        self.assertIn("outside", self.job("python3 -m pytest --rootdir=/srv/x"))
+        write(self.root + "/app.py", "os.environ['DATABASE_URL']")
+        self.assertEqual(self.job("python3 -m pytest", {"OTHER_URL": "x"}), "")
+        self.assertIn("DATABASE_URL", self.job("python3 -m pytest", {"DATABASE_URL": "secret"}))
+        self.assertNotIn("secret", self.job("python3 -m pytest", {"DATABASE_URL": "secret"}))
+
+    def test_a_server_the_project_names_or_a_changed_env_file_asks_for_a_new_comparison(self):
+        write(self.root + "/conf.py", "URL = 'localhost:5432'")
+        a = r.surroundings(self.root, ".", ports=set())
+        self.assertEqual(a, r.surroundings(self.root, ".", ports={9999}))
+        self.assertNotEqual(a, r.surroundings(self.root, ".", ports={5432}))
+        write(self.root + "/.env", "A=1")
+        self.assertNotEqual(a, r.surroundings(self.root, ".", ports=set()))
+
+    def test_only_listed_variables_travel(self):
+        env = {"CI": "1", "GH_TOKEN": "x", "AWS_SECRET_ACCESS_KEY": "x", "PATH": os.environ["PATH"], "NPM_TOKEN": "x"}
+        j = r.Job(["python3", "-m", "pytest"], self.root, env, self.home)
+        self.assertEqual(j.request()["env"], {"CI": "1"})
+
+    def test_the_fingerprint_is_the_projects_files(self):
+        write(self.root + "/.gitignore", "cache\n")
+        subprocess.run("git add . && git -c user.name=a -c user.email=a@example.net commit -qm x", shell=True, cwd=self.root,
+                       check=True)
+        a = r.fingerprint(self.root)
+        write(self.root + "/cache", "written by a test run")     # changes the folder's own time, not the project
+        os.utime(self.root, (1, 1))
+        self.assertEqual(r.fingerprint(self.root), a)
+        write(self.root + "/new", "1")
+        self.assertNotEqual(r.fingerprint(self.root), a)
+
+    def test_of_the_ignored_files_only_dependencies_and_generated_code_go(self):
+        write(self.root + "/.gitignore", "node_modules\n.db-backups\n.claude\ndist\nnotes.txt\n*.d.ts\n")
+        for n in ("a.py", "new.py", "node_modules/x/i.js", ".db-backups/dump.sql", ".claude/worktrees/b/node_modules/y.js",
+                  "dist/a.js", "notes.txt", "next-env.d.ts"):
+            write(f"{self.root}/{n}", "x")
+        dst = self.home + "/copy"
+        write(dst + "/notes.txt", "from before")
+        rules = r.filters([], r.left_out(self.root))
+        subprocess.run(["rsync", "-a", "--delete", *rules, self.root + "/", dst + "/"], check=True)
+        got = sorted(os.path.relpath(os.path.join(d, f), dst) for d, _, fs in os.walk(dst) for f in fs)
+        self.assertEqual(got, [".gitignore", "a.py", "dist/a.js", "new.py", "next-env.d.ts", "node_modules/x/i.js"])
+
+    def test_a_huge_project_is_measured_before_it_is_copied(self):
+        write(self.root + "/a", "x" * 1000)
+        write(self.root + "/.env", "x" * 5000)
+        run = r.Run(r.Job(["python3", "-m", "pytest"], self.root, {}, self.home), "oakbox", "oakbox", 9)
+        self.addCleanup(run.close)
+        self.assertEqual(run.size(), 1000)
+
+    def test_secrets_are_not_copied(self):
+        for n in (".env", "a/.env.local", "key.pem", ".npmrc", "id_ed25519", "app/credentials.json", "src/a.py",
+                  "node_modules/x/index.js", ".git/config", ".env.example"):
+            write(f"{self.root}/{n}", "x")
+        dst = self.home + "/copy"
+        subprocess.run(["rsync", "-a", *r.filters([".env.example"]), self.root + "/", dst + "/"], check=True)
+        got = sorted(os.path.relpath(os.path.join(d, f), dst) for d, _, fs in os.walk(dst) for f in fs)
+        self.assertEqual(got, [".env.example", "node_modules/x/index.js", "src/a.py"])
+
+
+class Compare(unittest.TestCase):
+    def test_times_order_and_colours_dont_matter(self):
+        a = " ✓ a.test.ts (3 tests) 12ms\n ✓ b.test.ts (1 test) 9ms\n Tests  4 passed (4)\n Duration  1.2s\n"
+        b = "\x1b[32m ✓ b.test.ts (1 test) 31ms\x1b[0m\n ✓ a.test.ts (3 tests) 4ms\n Tests  4 passed (4)\n Duration  3.4s\n"
+        self.assertEqual(r.compare("test", (0, a), (0, b)), "")
+
+    def test_what_matters(self):
+        ok = "Ran 10 tests in 1.2s\n\nOK\n"
+        self.assertIn("exit code", r.compare("test", (0, ok), (1, ok)))
+        self.assertTrue(r.compare("test", (0, ok), (0, "Ran 10 tests in 1s\n\nOK (skipped=3)\n")))
+        self.assertTrue(r.compare("test", (0, ok), (0, "Ran 9 tests in 1s\n\nOK\n")))
+        self.assertTrue(r.compare("test", (1, "FAIL: test_a (t.A)\nRan 2 tests\n"), (1, "FAIL: test_b (t.A)\nRan 2 tests\n")))
+        self.assertTrue(r.compare("pure", (1, "a.ts(1,2): error TS1\n"), (1, "a.ts(1,3): error TS1\n")))
+        self.assertTrue(r.compare("test", (0, "all fine"), (0, "all good")), "no counts: the whole output counts")
+
+    def test_believe(self):
+        self.assertEqual(r.believe("test", {}, "x", 0, "5 passed"), "")
+        self.assertTrue(r.believe("test", {}, "x", 1, "1 failed"), "a failure there is confirmed here")
+        self.assertEqual(r.believe("test", {"fails_agree": 2}, "x", 1, "1 failed"), "")
+        self.assertTrue(r.believe("test", {"fails_agree": 9}, "x", 137, ""))
+        self.assertTrue(r.believe("test", {}, "x", 0, "5 passed | 2 skipped"))
+        self.assertEqual(r.believe("test", {"skips": {"x": 2}}, "x", 0, "5 passed | 2 skipped"), "")
+        self.assertEqual(r.believe("pure", {}, "x", 2, "error TS1"), "")
+        self.assertTrue(r.believe("pure", {}, "x", 127, "not found"))
+
+    def test_usable(self):
+        now = time.time()
+        rec = {"here": [20, 22], "machines": {"oakbox": {"clean": True, "at": now, "around": "a", "s": 9}}}
+        self.assertTrue(r.usable(rec, "oakbox", "a", now))
+        self.assertFalse(r.usable(rec, "oakbox", "b", now), "the surroundings changed")
+        self.assertFalse(r.usable(rec, "oakbox", "a", now + 8 * 86400), "an old comparison")
+        self.assertFalse(r.usable(rec, "birchbox", "a", now), "never compared there")
+        rec["machines"]["oakbox"]["s"] = 21
+        self.assertFalse(r.usable(rec, "oakbox", "a", now), "not sooner")
+
+
+class MergeBack(Case):
+    def merge(self, changed, new):
+        stage = self.home + "/stage"
+        for n, t in new.items():
+            write(f"{stage}/{n}", t)
+        return r.merge_back(self.root, stage, changed)
+
+    def read(self, n):
+        with open(f"{self.root}/{n}") as f:
+            return f.read()
+
+    def test_changed_new_and_deleted_files(self):
+        write(self.root + "/a", "old")
+        write(self.root + "/gone", "x")
+        was = {n: r.stamp(f"{self.root}/{n}") for n in ("a", "gone")}
+        kept = self.merge([{"p": "a", "was": was["a"], "now": [3, 1]}, {"p": "out/new", "was": None, "now": [1, 1]},
+                           {"p": "gone", "was": was["gone"], "now": None}], {"a": "new", "out/new": "n"})
+        self.assertEqual((kept, self.read("a"), self.read("out/new")), ([], "new", "n"))
+        self.assertFalse(os.path.exists(self.root + "/gone"))
+
+    def test_a_file_changed_here_meanwhile_is_never_overwritten_or_deleted(self):
+        for n in ("a", "gone", "made"):
+            write(f"{self.root}/{n}", "mine, newer")
+        kept = self.merge([{"p": "a", "was": [3, 1], "now": [6, 2]}, {"p": "gone", "was": [1, 1], "now": None},
+                           {"p": "made", "was": None, "now": [6, 2]}], {"a": "theirs", "made": "theirs"})
+        self.assertEqual(kept, ["a", "made"])
+        self.assertEqual([self.read(n) for n in ("a", "gone", "made", "a.treehouse-remote")], ["mine, newer"] * 3 + ["theirs"])
+
+    def test_a_report_that_was_not_copied_is_replaced_unless_it_is_newer(self):
+        write(self.root + "/coverage/old", "last time")
+        os.utime(self.root + "/coverage/old", (1000, 1000))
+        write(self.root + "/coverage/new", "just now, here")
+        write(self.home + "/stage/coverage/old", "from there")
+        write(self.home + "/stage/coverage/new", "from there")
+        kept = r.merge_back(self.root, self.home + "/stage", [{"p": "coverage/old", "was": None, "now": [1, 1]},
+                            {"p": "coverage/new", "was": None, "now": [1, 1]}], ["coverage/"], 2000)
+        self.assertEqual((kept, self.read("coverage/old"), self.read("coverage/new")),
+                         (["coverage/new"], "from there", "just now, here"))
+
+    def test_nothing_lands_outside_the_project(self):
+        os.symlink(self.home, self.root + "/link")
+        for bad in ("../x", "/etc/x", ".git/hooks/pre-commit", "link/x", "a/../../x", ""):
+            self.assertEqual(r.inside(self.root, bad), "", bad)
+
+
+FAR = r'''
+# stands in for ssh: the far side of one run, as FAR says
+import json, os, sys, time
+def frame(k, b=b""): os.write(1, k + len(b).to_bytes(4, "big") + b)
+sys.stdin.readline(); how = os.environ["FAR"]
+if how == "down": sys.stderr.write("ssh: connect: No route to host\n"); sys.exit(255)
+if how == "busy": print(json.dumps({"ok": False, "why": "no free copy there"}), flush=True); sys.exit(0)
+print(json.dumps({"ok": True, "base": "x"}), flush=True); sys.stdin.readline()
+print(json.dumps({"ok": True}), flush=True)
+frame(b"o", b"from there: 5 passed\n")
+if how == "dies": sys.exit(0)
+if how == "killed": frame(b"x", b'{"rc": null}'); sys.exit(0)
+frame(b"x", json.dumps({"rc": 1 if how == "fails" else 0, "changed": []}).encode()); sys.stdin.read()
+'''
+
+
+class WholeRun(Case):
+    """`sharedbox-route` from the shim's call to the exit code, with a stub in place of ssh and rsync."""
+
+    def setUp(self):
+        super().setUp()
+        self.bin = self.home + "/bin"
+        write(self.bin + "/ssh", f"#!{sys.executable}" + FAR, 0o755)
+        write(self.bin + "/python3", '#!/bin/sh\necho "from here: 5 passed"; echo run >> "$HERE"; exit ${RC:-0}\n', 0o755)
+        write(self.root + "/t.py", "")
+        self.here = self.home + "/here"
+
+    def go(self, far, rsync=0, rc=0, clean=True):
+        """(exit code, output, how often it ran here)"""
+        write(self.bin + "/rsync", f"#!/bin/sh\nexit {rsync}\n", 0o755)
+        write(self.here, "")
+        code = f"""
+import os, sys, time
+sys.path.insert(0, {os.path.join(ROOT, 'lib')!r})
+import pwd, sbroute as r, sbcommon as sb
+real = pwd.getpwuid
+class P:
+    pw_dir, pw_name, pw_uid = {self.home!r}, "alice", os.getuid()
+pwd.getpwuid = lambda u: P
+sb.load_config = lambda *a: {{"ROUTE_CHECKS": "pure test"}}
+sb.boxes = lambda cfg: {{"birchbox": "100.64.0.1", "oakbox": "100.64.0.2"}}
+r.rooms = lambda cfg, job, mem: ([dict(name="birchbox", here=True, ok=True, score=0.5, dest=""),
+                                  dict(name="oakbox", here=False, ok=True, score=9.0, dest="oakbox")], "birchbox")
+argv = ["python3", "-m", "pytest"]
+job = r.Job(argv, os.getcwd(), dict(os.environ), P.pw_dir)
+r.Memory(P.pw_dir).command(job.key, lambda c: c.update(here=[30.0], machines={{"oakbox": dict(
+    clean={clean}, at=time.time(), around=r.surroundings(job.root, "."), s=5.0)}}))
+r.main_run([{self.bin + '/python3'!r}, "-m", "pytest"], argv)
+"""
+        env = dict(os.environ, PATH=self.bin + ":" + os.environ["PATH"], FAR=far, HERE=self.here, RC=str(rc),
+                   XDG_RUNTIME_DIR=self.home)
+        for k in ("TREEHOUSE_ROUTED", "SHAREDBOX_REMOTE"):
+            env.pop(k, None)
+        if getattr(self, "reader", False):      # `CMD | head` that has already closed its end
+            r_, w_ = os.pipe()
+            os.close(r_)
+            p = subprocess.run([sys.executable, "-c", code], cwd=self.root, env=env, stdin=subprocess.DEVNULL, timeout=60,
+                               stdout=w_, stderr=subprocess.PIPE, text=True)
+            os.close(w_)
+        else:
+            p = subprocess.run([sys.executable, "-c", code], cwd=self.root, env=env, stdin=subprocess.DEVNULL, timeout=60,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        with open(self.here) as f:
+            return p.returncode, p.stdout, len(f.readlines())
+
+    def test_moves(self):
+        rc, out, here = self.go("ok", rc=9)
+        self.assertEqual((rc, here), (0, 0), out)
+        self.assertIn("from there", out)
+        self.assertIn("ran on oakbox", out)
+
+    def test_every_way_it_can_go_wrong_ends_with_this_machines_answer(self):
+        for far, rsync in (("down", 0), ("busy", 0), ("dies", 0), ("killed", 0), ("ok", 12), ("fails", 0)):
+            for want in (0, 3):
+                with self.subTest(far=far, rsync=rsync, rc=want):
+                    rc, out, here = self.go(far, rsync=rsync, rc=want)
+                    self.assertEqual((rc, here), (want, 1), out)
+                    self.assertNotIn("from there", out)
+                    self.assertEqual(out.count("from here"), 1)
+
+    def test_a_reader_that_has_enough_doesnt_start_it_again(self):
+        for far, clean, want in (("ok", True, 0), ("ok", False, 1)):
+            with self.subTest(clean=clean):
+                self.reader = True
+                self.assertEqual(self.go(far, clean=clean)[2], want)
+
+    def test_a_command_that_gave_another_answer_there_stays(self):
+        rc, out, here = self.go("ok", rc=3, clean=False)
+        self.assertEqual((rc, here), (3, 1), out)
+        self.assertNotIn("from there", out)
+
+
+class Shim(Case):
+    def run_shim(self, *argv, **env):
+        d, real, lib = self.home + "/route-bin", self.home + "/real", self.home + "/lib"
+        os.makedirs(d, exist_ok=True)
+        if not os.path.lexists(d + "/npm"):
+            os.symlink(SHIM, d + "/npm")
+        write(real + "/npm", '#!/bin/sh\necho "real $*"\nexit 4\n', 0o755)
+        write(lib + "/sharedbox-route", '#!/bin/sh\necho "route $*"\n', 0o755)
+        e = {"PATH": f"{d}:{real}:{os.environ['PATH']}", "SHAREDBOX_LIB": lib, **env}
+        p = subprocess.run([d + "/npm", *argv], env=e, capture_output=True, text=True)
+        return p.returncode, p.stdout.strip()
+
+    def test_checks_go_to_the_router_and_everything_else_is_the_real_program(self):
+        self.assertEqual(self.run_shim("test"), (0, f"route run {self.home}/real/npm npm test"))
+        self.assertEqual(self.run_shim("install", "a b"), (4, "real install a b"))
+        for k, v in (("TREEHOUSE_ROUTE", "local"), ("TREEHOUSE_ROUTED", "1"), ("SHAREDBOX_REMOTE", "1")):
+            self.assertEqual(self.run_shim("test", **{k: v}), (4, "real test"), k)
+
+
+    def test_it_never_calls_itself(self):
+        """NixOS answers /usr/bin/python3 with the first python3 on PATH: the shim, asked under another name."""
+        d, lib, usr = self.home + "/route-bin", self.home + "/lib", self.home + "/usr"
+        for p in (d, usr):
+            os.makedirs(p)
+        write(usr + "/python3", open(SHIM).read(), 0o755)      # the same program, but not the same file
+        os.symlink(SHIM, d + "/python3")
+        write(self.home + "/real/python3", '#!/bin/sh\necho "real $*"\n', 0o755)
+        write(lib + "/sharedbox-route", f'#!/bin/sh\nexec {usr}/python3 -I "$0" "$@"\n', 0o755)
+        p = subprocess.run([d + "/python3", "-m", "unittest"], capture_output=True, text=True, timeout=10, env={
+            "PATH": f"{d}:{self.home}/real:{os.environ['PATH']}", "SHAREDBOX_LIB": lib})
+        self.assertEqual(p.stdout.strip(), f"real -I {lib}/sharedbox-route run {self.home}/real/python3 python3 -m unittest")
+
+
+class FarSide(unittest.TestCase):
+    REQ = {"v": r.PROTO, "name": "app", "project": "birchbox:/home/alice/app/.git", "root": "/home/alice/app", "sub": ".",
+           "links": [], "home": "/home/alice", "user": "alice", "uid": 1000, "host": "birchbox", "argv": ["npm", "test"],
+           "tools": {}, "env": {"CI": "1", "LD_PRELOAD": "/x"}}
+
+    def test_requests_are_checked(self):
+        self.assertTrue(r.check_request(self.REQ))
+        for k, v in (("v", 99), ("name", "../x"), ("root", "/etc"), ("root", "/nix/store/x"), ("root", "/home/a/../b"),
+                     ("sub", "../x"), ("user", "a b"), ("argv", []), ("links", ["rel"])):
+            self.assertFalse(r.check_request(dict(self.REQ, **{k: v})), (k, v))
+
+    def test_the_sandbox(self):
+        env = r.far_env(self.REQ, {"PATH": "/home/bob/.local/bin:/usr/bin", "GH_TOKEN": "x"}, "/home/bob")
+        self.assertEqual(env["PATH"], "/home/alice/.local/bin:/usr/bin")
+        self.assertNotIn("GH_TOKEN", env)
+        self.assertNotIn("LD_PRELOAD", env)
+        a = r.sandbox_argv(self.REQ, "/home/bob/.sharedbox/mirror/app-1", "/home/bob", env)
+        self.assertEqual(a[0], "pasta")
+        self.assertIn("--clearenv", a)
+        rw = [a[i + 1] for i, x in enumerate(a) if x == "--bind"]
+        self.assertTrue(all(p.startswith("/home/bob/.sharedbox/mirror/app-1/") for p in rw), rw)
+        self.assertNotIn("/run/user", " ".join(a))
+
+
+if __name__ == "__main__":
+    unittest.main()

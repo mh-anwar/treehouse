@@ -15,10 +15,16 @@ while [ $# -gt 0 ]; do case "$1" in
 esac; done
 [ $# -eq 0 ] && { sed -n 5,9p "$0" >&2; exit 2; }
 LIB=${SHAREDBOX_LIB:-/usr/lib/sharedbox}
+# a check that is known to give the same result sooner on another machine goes there before it takes a slot here
+if [ -z "${TREEHOUSE_HEAVY_HERE:-}${SHAREDBOX_REMOTE:-}${TREEHOUSE_ROUTED:-}${TREEHOUSE_HEAVY_ASKED:-}$ANY" ] && [ "${TREEHOUSE_ROUTE:-}" != local ] \
+   && [ ! -t 1 ] && [ -x "$LIB/sharedbox-route" ]; then
+  TREEHOUSE_HEAVY_ASKED=1 exec "$LIB/sharedbox-route" wrap 6 "$0" -m "$MEM" -w "$W" -- "$@"
+fi
+unset TREEHOUSE_HEAVY_ASKED
 # another machine, when this one's queue is full and the command may move (never from the far side of a box run)
 if [ -z "${TREEHOUSE_HEAVY_HERE:-}${SHAREDBOX_REMOTE:-}" ] && [ -f "$LIB/sbcheckq.py" ] && command -v box >/dev/null; then
   k=$(python3 -I "$LIB/sbcheckq.py" kind "$@" 2>/dev/null)
-  if { [ "$k" = pure ] || { [ "$k" = test ] && [ -n "$ANY" ]; }; } && python3 -I "$LIB/sbcheckq.py" full; then
+  if { { [ "$k" = pure ] && [ -z "${TREEHOUSE_ROUTED:-}" ]; } || { [ "$k" = test ] && [ -n "$ANY" ]; }; } && python3 -I "$LIB/sbcheckq.py" full; then
     TREEHOUSE_HEAVY_HERE=1 TREEHOUSE_CHECKQ=off exec box run --anywhere -- "$@"
   fi
 fi

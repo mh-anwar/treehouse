@@ -7,7 +7,7 @@ let
     "git" "gh" "git-lfs" "tmux" "curl" "wget" "rsync" "tree" "file" "lsof" "strace" "gdb" "bc" "jq" "ripgrep" "fd"
     "unzip" "zip" "_7zz" "p7zip" "xz" "zstd" "htop" "btop" "iotop" "sqlite" "shellcheck" "patchelf" "dnsutils" "netcat-openbsd" "acl"
     "gcc" "gnumake" "pkg-config" "cmake" "ninja" "clang" "mold" "lld" "ccache" "protobuf"
-    "python3" "pipx" "uv" "nodejs_24" "pnpm" "bun" "go" "rustup" "passt" "which" "gnused" "gawk" "pciutils" "usbutils"
+    "python3" "pipx" "uv" "nodejs_24" "pnpm" "bun" "go" "rustup" "passt" "bubblewrap" "which" "gnused" "gawk" "pciutils" "usbutils"
     "nvme-cli" "efibootmgr" "dmidecode" "lm_sensors" "sysstat" "xvfb-run" "chromium"
     "biome" "oxlint" "ruff" "ast-grep" "actionlint" "typos" "duckdb" "yq-go"
   ];

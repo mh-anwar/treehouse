@@ -73,6 +73,36 @@ Numbers an older treehouse doesn't send aren't judged.
   run here. `SHAREDBOX_REMOTE=1` is set on the far side, so a nested `box run` never bounces back.
   Exit 97 or 98 from the far side means the folder or `--prep` failed there.
 
+### Checks that move by themselves
+
+`lib/sbroute.py` moves type checks, lints and test runs to a machine with more room without anyone asking. The setting
+is `ROUTE_CHECKS` (`pure test` by default, `off` for none); `box route` shows what moves and `box route off` turns it
+off for one account.
+
+- **Where commands are seen**: a folder of small shims (`/usr/lib/sharedbox/route-bin`: npm, npx, pnpm, bun, cargo, go,
+  python3, uv) first on agents' PATH. Claude Code gets it from its session-start hook (`CLAUDE_ENV_FILE`), the other
+  agents from their launcher; `heavy` asks the same router. A command that can't be a check becomes the real program at
+  once. People's own terminals are never touched.
+- **What can move**: `kind_of`. A `package.json` script counts only when every command in it is a known check. Fixers,
+  snapshot updates, watch modes, builds, paths outside the project, and commands whose project names an environment
+  variable that doesn't travel stay here.
+- **Learn, then move**: the first run stays here. In the background the same files run twice on another machine, and
+  exit code, test counts and output are compared. Only a clean, faster result (copying included) lets that command move
+  to that machine, for 7 days, and only while the project's `.env` files and the servers it names here are unchanged.
+- **The far side** (`sharedbox-route serve`, over the account's own SSH): the project at the same path, the same account
+  and machine name, the system read-only, a private home, `/tmp`, process list and network (bubblewrap and pasta). It
+  can't reach that machine's databases or servers. It takes a slot in that machine's check queue. No new port or service.
+- **Copying**: rsync into `~/.sharedbox/mirror/`, dependencies exactly as they are here; never `.env*`, keys, tokens or
+  credential files, and only listed environment variables.
+- **When something goes wrong**: the far side writes the exit code down itself. Without it (machine gone, link cut, copy
+  failed, stopped for memory) the command runs here. A test run that fails there, or skips tests this command wasn't
+  known to skip, runs here before its result is shown, until failures have matched twice.
+- **Files back**: only those the command changed; one that changed here meanwhile is kept and the other written next to
+  it as `FILE.treehouse-remote`.
+
+What stays: builds, job containers, commands that aren't in a Git project, and tools started by path
+(`node_modules/.bin/vitest`, `.venv/bin/python`). Tests: `tests/test_route.py`.
+
 SSH destination order: `~/.sharedbox/boxes.json` `{"name": "user@host"}`, then a `~/.ssh/config` Host whose
 HostName is the box's IP (e.g. an owner's `Host oakbox` alias for a differently named account there), then `<same user>@<tailscale ip>`.
 

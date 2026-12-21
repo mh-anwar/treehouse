@@ -251,6 +251,9 @@ DEFAULTS = {
     # (lib/sharedbox-checkq). auto = half the cores, at least 2; 0 = no queue. A check holds its slot at most
     # CHECK_HOLD_MAX_MIN minutes (long builds and hung runs can't block the queue)
     "CHECK_SLOTS": "auto", "CHECK_HOLD_MAX_MIN": "30",
+    # checks that run on another machine by themselves when that gave the same result sooner (lib/sbroute.py):
+    # any of "pure" (type checks, lints) and "test"; "off" = none
+    "ROUTE_CHECKS": "pure test",
     # a T3 on an older version than the box's restarts once nothing has run in it for this many minutes
     "T3_RESTART_QUIET_MIN": "20",
     # the owner's T3 under `box t3`: sb-t3.socket holds the public port (OWNER_T3_PORT, else 3773) and T3 itself
