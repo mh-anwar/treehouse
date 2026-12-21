@@ -10,7 +10,8 @@ How it works:
   credential files exist, never their contents), /proc (is `t3 serve` running), systemd --user (T3's units), T3's
   own database read-only (which folders are projects), plain ssh with BatchMode (no prompts).
 - assess() turns the probes into problems, each with either a safe automatic fix (`--fix` runs it) or the exact
-  one-line command an agent should run next. Sign-ins are never copied: each machine keeps its own AI accounts.
+  one-line command an agent should run next. AI sign-ins are shared only within the groups the user set up
+  (`box help logins`), so a machine outside a group needs its own sign-in.
 Never acts as another account: all SSH is the caller's own, with the destinations `box projects` uses.
 """
 

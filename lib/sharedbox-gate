@@ -24,8 +24,11 @@ Runs unprivileged (the sharedbox user). Stdlib asyncio, no dependencies.
 """
 
 import asyncio
+import ipaddress
 import os
+import pwd
 import re
+import struct
 import sys
 import time
 import urllib.parse
@@ -157,6 +160,72 @@ def app_route(target):
         return ("bad", key, None, None)
     prefix = f"/{kind}/{key}"
     return (kind, key, prefix, None if rest is None else rest + (query or ""))
+
+
+PROC_NET_TCP = ("/proc/net/tcp", "/proc/net/tcp6")
+
+
+def _proc_addr(field):
+    """'0100007F:1F90' (a /proc/net/tcp* address: 32-bit words in host byte order) -> (IPv4/IPv6 address, port);
+    an IPv4-mapped IPv6 address comes back as the IPv4 one."""
+    hexip, _, hexport = field.partition(":")
+    raw = b"".join(struct.pack("=I", int(hexip[i:i + 8], 16)) for i in range(0, len(hexip), 8))
+    ip = ipaddress.ip_address(raw)
+    return (getattr(ip, "ipv4_mapped", None) or ip, int(hexport, 16))
+
+
+def _sock_addr(addr):
+    """A socket's (host, port[, flow, scope]) -> the same form as _proc_addr."""
+    ip = ipaddress.ip_address(addr[0].split("%", 1)[0])
+    return (getattr(ip, "ipv4_mapped", None) or ip, int(addr[1]))
+
+
+def server_uid(dest, ours, paths=PROC_NET_TCP):
+    """uid of the server end of our connection `ours` -> `dest` (both as getsockname()/getpeername() give them):
+    the /proc/net/tcp* row whose local address is `dest` and whose remote address is `ours`. Accepted sockets (and
+    ones still waiting for accept()) carry the listening socket's uid, so this is the account whose program we are
+    actually talking to; checked after connecting, so no listener can slip in between a check and the connect.
+    None (refuse) when the row can't be found or read."""
+    try:
+        local, remote = _sock_addr(dest), _sock_addr(ours)
+    except (ValueError, TypeError, IndexError):
+        return None
+    if local == remote:  # a TCP self-connect has no server
+        return None
+    lport, rport = ":%04X" % local[1], ":%04X" % remote[1]
+    for p in paths:
+        try:
+            with open(p) as f:
+                next(f, None)
+                for ln in f:
+                    c = ln.split()
+                    # LISTEN rows aren't a connection; TIME_WAIT rows carry no uid
+                    if (len(c) > 7 and c[3] not in ("0A", "06") and c[1].endswith(lport) and c[2].endswith(rport)
+                            and _proc_addr(c[1]) == local and _proc_addr(c[2]) == remote):
+                        return int(c[7])
+        except (OSError, ValueError):  # e.g. no tcp6 with IPv6 off; not finding the row still refuses
+            continue
+    return None
+
+
+def not_this_server(port):
+    return page("Not this server", f"Something other than this server answers on port {port} right now, so it "
+                "isn't opened here. Start the server again (<a href='/_box/me'>your page</a>), then reload.")
+
+
+def app_owner_uid(kind, key, user, port):
+    """The account whose program may answer this app link: the group servers' account for a group server, the
+    friend for a port of their range. A link is only proxied to a server socket of that account (server_uid):
+    another account can bind a port in someone's range while their server is down, and its page would run on the
+    same origin as their T3 (with their cookies)."""
+    group = shared_servers()
+    if kind == "s" or port in group.values():
+        try:
+            return pwd.getpwnam(CFG.get("SHARED_USER") or "sbshared").pw_uid
+        except KeyError:
+            return None
+    rec = users().get(user) if user and user != OWNER else None
+    return int(rec["uid"]) if rec and str(rec.get("uid", "")).isdigit() else None
 
 
 def app_port(kind, key, user, owner):
@@ -563,7 +632,7 @@ async def handle_request(reader, writer, head, peer):
                               if p.strip() and p.strip().partition("=")[0] not in (COOKIE, "CF_Authorization"))
     kind = reserved(target.split("?", 1)[0])
     app = None if kind or hook else app_route(target)
-    fwd_target, prefix, app_kind = target, None, None
+    fwd_target, prefix, app_kind, want = target, None, None, None
 
     if kind == "token" and (rate_limited("tok:" + client_ip, 30) or rate_limited("tok:*", 600)):
         await respond(writer, 429, page("Slow down", "Too many tries. Wait a few minutes and try again."))
@@ -581,6 +650,10 @@ async def handle_request(reader, writer, head, peer):
         port, err = app_port(app_kind, key, user, owner)
         if err:
             await respond(writer, err[0], page(err[1], err[2]))
+            return False
+        want = app_owner_uid(app_kind, key, user, port)
+        if want is None:
+            await respond(writer, 502, not_this_server(port))
             return False
         if rest is None:  # /s/NAME -> /s/NAME/ so the app's relative links resolve under the prefix
             q = target.partition("?")
@@ -681,6 +754,15 @@ async def handle_request(reader, writer, head, peer):
                    "or use <a href='/_box/me'>your page</a>.")
         await respond(writer, 502, page("Not running", msg))
         return False
+    if prefix:
+        # only the friend's (or the group servers') own program is proxied: another account can listen on a port of
+        # their range while their server is down, and its page would run on the same origin as their T3, with their
+        # cookies. Checked on the connection we got, so nothing can start listening between a check and the connect.
+        got = await asyncio.to_thread(server_uid, bw.get_extra_info("peername"), bw.get_extra_info("sockname"))
+        if got != want:
+            bw.close()
+            await respond(writer, 502, not_this_server(dest[2]))
+            return False
     try:
         bw.write((f"{method} {fwd_target} HTTP/1.1\r\n" + "".join(f"{n}: {v}\r\n" for n, v in out) + "\r\n")
                  .encode("latin-1"))

@@ -290,5 +290,22 @@ class PrivateActivity(unittest.TestCase):
         self.assertNotIn("<b>bob</b>", seen_by_ada)
         self.assertIn("<b>bob</b>", seen_by_bob)     # their own line stays theirs
 
+
+class EventWording(unittest.TestCase):
+    def test_every_logged_kind_has_a_sentence(self):
+        """A kind without one showed as raw words and field names ("treehouse update failed · error ..."), and failures
+        weren't flagged. Every log_event("kind") in lib/ needs an EVENT_TEXT entry or EVENT_INTERNAL."""
+        import glob
+        kinds = set()
+        for path in glob.glob(os.path.join(LIB, "*")):
+            if os.path.isfile(path):
+                with open(path, errors="replace") as f:
+                    kinds |= set(re.findall(r'log_event\("([a-z_]+)"', f.read()))
+        kinds.discard("request_")   # "request_" + state: request_done/declined/failed have entries
+        self.assertEqual(sorted(k for k in kinds if k not in w.EVENT_TEXT and k not in w.EVENT_INTERNAL), [])
+        txt = w.event_text({"kind": "treehouse_update_failed", "user": "auto", "error": "Traceback ..."})
+        self.assertNotIn("Traceback", txt)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -44,6 +44,9 @@ class FakeVerifier:
 
 
 g.VERIFIER = FakeVerifier()
+# every throwaway backend here runs as this account: it is the friend's (or the group servers') program
+OWNER_UID = {"uid": os.getuid()}
+g.app_owner_uid = lambda kind, key, user, port: OWNER_UID["uid"]
 
 
 class Echo(BaseHTTPRequestHandler):
@@ -179,6 +182,10 @@ def run_tests():
     check("/p/own port alice", c == 200 and json.loads(b)["port"] == 31001 and json.loads(b)["path"] == "/a", (c, b))
     c, h, b = req("/p/31001/a", "B")
     check("/p/alice port as bob -> 403", c == 403, c)
+    OWNER_UID["uid"] = os.getuid() + 1   # another account's program listens on alice's port: not proxied
+    c, h, b = req("/p/31001/a", "A")
+    check("/p/ port answered by another account -> 502", c == 502 and b"Not this server" in b, (c, b[:120]))
+    OWNER_UID["uid"] = os.getuid()
     c, h, b = req("/p/31001/a", "O")
     check("/p/alice port as owner -> 403", c == 403, c)
     c, h, b = req("/p/31000/", "A")

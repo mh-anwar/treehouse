@@ -469,7 +469,8 @@ It checks every machine: reachable over SSH, T3 running and linked here, Claude/
 projects kept on all machines there and in T3 (`--repo NAME` for one project), SSH from each machine to the others.
 `--fix` does the safe automatic steps (choose the `--repo` project for all machines, `box boxes setup`, start T3,
 `box projects sync`); anything that needs the user prints the one command to run next, e.g.
-`box login codex --on MACHINE` (each machine keeps its own AI accounts; sign-ins are never copied). `--json` for
+`box login codex --on MACHINE` (machines share a provider's sign-in only when they're in one group for it:
+`box help logins`). `--json` for
 agents. `box hackathon on` runs the check once and prints its summary.
 - To start a swarm for an idea, the agent runs `box swarm start "<idea>" --who <name>`; teammates' agents run
   `box swarm join --who <name>` as themselves (`box swarm --help`; only on machines that have the swarm harness).
@@ -493,8 +494,9 @@ dependencies there (this only re-runs when lockfiles change) and `--back DIR` to
 Friends have the same account (same name, file limits and ports) on every machine, made automatically:
 `ssh NAME` reaches another machine (its own key, no prompt), and the T3 on each machine is linked into the other,
 so the human can start a thread "on NAME" from their usual T3. GitHub and git identity are copied over.
-AI sign-ins are per machine (each may have its own account): `box boxes setup` lists what's missing, then
-`box login claude --on NAME` prints a link (`box help logins`). The user only clicks the link.
+AI sign-ins: Claude starts shared by all the user's machines (its one-year token is copied between them); ChatGPT
+and Google start with each machine on its own, and machines can share them in groups (`box help logins`). `box
+boxes setup` lists what's missing, then `box login claude --on NAME` prints a link. The user only clicks the link.
 Files are NOT shared between machines: push to git, use `box run`, or keep a project on every machine
 (`box help projects`).
 Agents themselves: when {host} is struggling (memory pressure, load per core, little free memory or many agents
