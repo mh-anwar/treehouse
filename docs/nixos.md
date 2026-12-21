@@ -339,6 +339,42 @@ every failure lands in it. `treehouse-convert` does each step; each step can be 
 The converted layout (root in a folder, shared folders bind-mounted, old ids) is generated into
 `treehouse.nix` (`services.treehouse.converted`); nothing is hand-written per machine.
 
+### 7.1 Legacy-BIOS machines (`converted.boot = "bios"`)
+
+A machine without UEFI keeps the old system's GRUB as its boot loader, and **nothing is ever written to an MBR or
+a `bios_grub` partition**. The /boot partition must be its own ext2/3/4 partition (GRUB writes its environment
+block there); the root filesystem may be on LVM.
+
+- **Files:** NixOS keeps its kernels, initrds (with their secrets appended), the rescue system and its own GRUB
+  entries in `/boot/nixos/` (`treehouse-grub-entries`, run at every switch as `boot.loader.external`). The old
+  system gets one script, `/etc/grub.d/43_treehouse-nixos`, whose block in grub.cfg `source`s
+  `/boot/nixos/grub/entries.cfg`; `prepare` checks that update-grub changed nothing else of the old menu and that
+  no file of the old system on /boot changed (a tar of /boot is kept in `/var/backups`). NixOS always leaves
+  500 MB free on /boot for the old system's own kernel updates; versions that don't fit are left out, oldest
+  first, never the current one, the last good one or the running one.
+- **One-time boots** are GRUB's `next_entry` (what `grub-reboot` sets): `next-boot loader` boots NixOS's entry for
+  the old system, `rescue` the rescue system, `nixos` the trial. `next-boot nixos` and `rescue` are refused until
+  the loader boot has come back with `next_entry` used up (proof that GRUB clears it on this machine); NixOS also
+  clears it at boot.
+- **Trials:** until promoted, every NixOS boot is a trial: it reboots (into the old system) unless the health gate
+  passes within `gateJobTimeout`, even for a version that passed on an earlier boot.
+- **Promoted** (`promote` writes `/var/lib/treehouse/boot/promoted`; runtime state, so promoting makes no new
+  version to prove), entries.cfg chooses by treehouse's GRUB boot counter `th_try` (the old system's
+  `01_treehouse-fallback` counts; a boot that comes up clears it): 1 the current version (the last good one when
+  the current one is recorded bad), 2 or not counted the last good one, 3 the old system, 4 the old system's rescue
+  stage. Every `linux`/`initrd` line reboots when GRUB can't load it (GRUB's `fallback` takes entry numbers only,
+  so it is never relied on). Every boot has a deadline: a trial must pass the health gate, any other boot must
+  come up (multi-user) within `gateJobTimeout`, or it reboots and the counter moves on.
+- **The old system as the fallback:** booted by the counter (stage 3) it holds its scheduled restarts for that
+  boot (they would only go back into the failing NixOS) and tells the owner
+  (`treehouse-nixos-fallback.service`, installed by `prepare`).
+- **On NixOS** treehouse never rebuilds GRUB's menu, startup images or anything else on /boot
+  (`sharedbox-recovery check`, `update_grub` and `sharedbox-tune` stop on NixOS); only `grub-editenv` and
+  `grub-script-check` are on the PATH. After writing to /boot, the journal is flushed (`fsfreeze`), because GRUB
+  reads ext4 without it.
+- **Keep `UPDATE_BRANCH=release/2.4`** in `/etc/sharedbox/sharedbox.conf`: the file is shared with the old system,
+  whose 2.4 updater would otherwise install main; NixOS's updater follows `nixos-v*` releases and ignores it.
+
 ## 8. What the Debian/Ubuntu install did that NixOS does not
 
 From 3.0 treehouse is NixOS only. Debian/Ubuntu (and Arch) machines stay on the 2.4 line (branch `release/2.4`,
@@ -386,6 +422,11 @@ such a machine over.
   brings it back. Boot counting, the health gate, the watchdog and every deadline work the same.
 - A machine frozen so hard that the watchdog chip also fails, a dead disk or power supply, and a power cut on
   firmware not set to power on again need hardware (a smart plug) or a person.
-- Boot counting and the rescue entry need UEFI with systemd-boot. Early-boot SSH and the initrd have no Wi-Fi.
+- Boot counting and the rescue entry need UEFI with systemd-boot, or (a machine moved in place) the old system's
+  GRUB with treehouse's counter (7.1). Early-boot SSH and the initrd have no Wi-Fi.
+- Legacy BIOS, moved in place: a kernel file that is complete but corrupt on disk loads in GRUB and stops in its
+  decompressor before the watchdog is armed (copies are read back from the disk after writing, which makes this
+  unlikely); GRUB's own environment writes (`save_env`) on the machine's BIOS can't be tested in a VM, so the first
+  boot after `harden` records `th_try` as GRUB left it.
 - Updates trust the GitHub repository's release tags, as on other distros (no signed tags yet).
 - Compiling against system C libraries needs `nix-shell -p`.

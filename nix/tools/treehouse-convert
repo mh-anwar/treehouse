@@ -64,6 +64,8 @@ RESCUE_MB, VERSION_MB = 350, 70                       # the rescue system; one v
 BOOT_RESERVE_MB = 500                                 # free for the old system's own kernel updates (converted.nix)
 BOOT_LOCK = "/run/lock/treehouse-recovery-boot.lock"  # sharedbox-recovery's: one writer of GRUB's menu at a time
 NIXOS_BOOT_STATE = "/var/lib/treehouse/boot"          # NixOS's boot state (recovery.nix): promoted, healthy.log
+COUNTER_UNIT = "/etc/systemd/system/treehouse-convert-counter.service"
+COUNTER_SEEN = "/var/lib/treehouse-convert-counter.txt"  # grubenv as a normal boot of the old system found it
 FALLBACK_UNIT = "/etc/systemd/system/treehouse-nixos-fallback.service"
 FALLBACK_SCRIPT = "/usr/lib/treehouse-convert/nixos-fallback"
 
@@ -81,7 +83,10 @@ def die(msg):
 
 
 def sh(cmd, check=False, **kw):
-    r = subprocess.run(cmd, capture_output=True, text=True, **kw)
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, **kw)
+    except FileNotFoundError:   # a tool this machine doesn't have (docker, efibootmgr): an answer, not a crash
+        r = subprocess.CompletedProcess(cmd, 127, "", f"{cmd[0]}: not found")
     if check and r.returncode != 0:
         die(f"{' '.join(cmd)} failed: {r.stderr.strip() or r.stdout.strip()}")
     return r
@@ -209,7 +214,9 @@ def configs(facts, url):
          "    ownerPasswordlessSudo = true;",
          "    network.enable = true;  # the old system's network setup doesn't come along: treehouse's runs it",
          f"    memory.swapSizeGB = {facts['swap_gb']};",
-         f"    recovery.generations = {facts['generations']};  # EFI partition: {facts['esp_mb']} MB"]
+         f"    recovery.generations = {facts['generations']};  # "
+         + (f"/boot partition: {facts['boot_mb']} MB, shared with the old system" if facts.get("boot_mode") == "bios"
+            else f"EFI partition: {facts.get('esp_mb')} MB")]
     if facts["keys"]:
         L.append("    ownerKeys = [")
         L += [f"      {nix_str(k)}" for k in facts["keys"]]
@@ -557,7 +564,7 @@ def prepare(a):
         boot_mb, old_mb, generations = boot_space()
         if generations < 2:
             die(f"/boot is too small: {boot_mb} MB with {old_mb} MB used by the old system; NixOS needs room for the "
-                f"rescue system ({RESCUE_MB} MB) and at least 2 versions ({VERSION_MB} MB each) while leaving 300 MB free")
+                f"rescue system ({RESCUE_MB} MB) and at least 2 versions ({VERSION_MB} MB each) while leaving {BOOT_RESERVE_MB} MB free")
     else:
         esp, ent, boot = esp_info(), efi_entries(), None
     pw = owner_account()
@@ -618,9 +625,6 @@ def prepare(a):
     say(f"configuration in {ROOT}/etc/nixos")
     os.makedirs(f"{ROOT}/etc/nixos", exist_ok=True)
     flake, thnix = configs(facts, a.treehouse)
-    if is_bios:
-        thnix = thnix.replace(f"# EFI partition: {facts.get('esp_mb')} MB",
-                              f"# /boot partition: {facts['boot_mb']} MB, shared with the old system")
     for name, text in (("flake.nix", flake), ("treehouse.nix", thnix)):
         with open(f"{ROOT}/etc/nixos/{name}", "w") as f:
             f.write(text)
@@ -909,6 +913,14 @@ def hardened_ok(quiet=False):
                             "then sudo sharedbox-recovery setup)")
         if not os.path.exists(GRUBENV):
             problems.append(f"no GRUB environment block ({GRUBENV}): one-time boots need it")
+        # GRUB's own writes (save_env through the machine's BIOS) are what counting needs: seen once, at a normal
+        # boot, before the old system's boot-ok clears the counter
+        seen = read_text(COUNTER_SEEN)
+        if not seen:
+            problems.append("GRUB's boot counter hasn't been seen at a boot yet (harden sets up the check; restart once)")
+        elif not re.search(r"^th_try=1$", seen, re.M):
+            problems.append(f"GRUB didn't count the last normal boot (th_try wasn't 1 when it started; {COUNTER_SEEN}): "
+                            "its environment writes don't work on this machine, so NixOS can't fall back by itself")
     if problems and not quiet:
         for p in problems:
             print(f"    not yet: {p}")
@@ -937,6 +949,15 @@ def harden():
     cfg = open(GRUB_CFG).read()
     if "panic=10" not in cfg or re.search(r"set timeout=-1", cfg):
         die("GRUB's new configuration doesn't look right; check /boot/grub/grub.cfg")
+    if bios() and not os.path.exists(COUNTER_UNIT):
+        with open(COUNTER_UNIT, "w") as f:
+            f.write("[Unit]\nDescription=treehouse-convert: GRUB's boot counter as this boot found it\n"
+                    "After=local-fs.target\nBefore=sharedbox-recovery-boot-ok.service\n"
+                    "ConditionKernelCommandLine=!treehouse.grub\n\n"
+                    f"[Service]\nType=oneshot\nExecStart=/bin/sh -c 'grub-editenv {GRUBENV} list > {COUNTER_SEEN}'\n\n"
+                    "[Install]\nWantedBy=multi-user.target\n")
+        run(["systemctl", "daemon-reload"])
+        run(["systemctl", "enable", os.path.basename(COUNTER_UNIT)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     wd = sh(["systemctl", "show", "-p", "RuntimeWatchdogUSec", "--value"]).stdout.strip()
     if wd in ("", "0", "infinity"):
         os.makedirs("/etc/systemd/system.conf.d", exist_ok=True)
@@ -1139,6 +1160,9 @@ def undo():
             if f"/{BOOT_DIR}/grub/entries.cfg" in read_text(GRUB_CFG):
                 die("grub.cfg still sources NixOS's entries; check /etc/grub.d")
         remove_fallback_guard()
+        if os.path.exists(COUNTER_UNIT):
+            sh(["systemctl", "disable", os.path.basename(COUNTER_UNIT)])
+            os.unlink(COUNTER_UNIT)
         say(f"NixOS is out of the boot menu; /nixos and /boot/{BOOT_DIR} are left (remove them to free the space)")
         return 0
     ent = efi_entries()

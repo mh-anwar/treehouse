@@ -193,6 +193,17 @@ class Entries(unittest.TestCase):
         self.assertEqual(len(os.listdir(kdir)), 2)   # only c's kernel and initrd are left
         self.assertTrue(all("ky" in n or "iy" in n for n in os.listdir(kdir)))
 
+    def test_a_damaged_copy_is_replaced(self):
+        a = self.st.system("a")
+        self.st.generation(1, a, current=True)
+        ge.install(self.cfg)
+        kdir = self.boot / "nixos" / "kernels"
+        k = next(n for n in os.listdir(kdir) if not n.endswith("-initrd"))
+        good = (kdir / k).read_bytes()
+        (kdir / k).write_bytes(b"X" * len(good))     # same size, other bytes
+        ge.install(self.cfg)
+        self.assertEqual((kdir / k).read_bytes(), good)
+
     def test_initrd_secrets_appended(self):
         a = self.st.system("a", secrets=True)
         self.st.generation(1, a, current=True)
@@ -320,7 +331,7 @@ class ConvertBios(unittest.TestCase):
 
     def test_bios_configuration(self):
         facts = {"host": "aspenbox", "tz": "UTC", "owner": "pippin", "owner_uid": 1002, "owner_subid": 231072,
-                 "keys": ["ssh-ed25519 AAAA x"], "swap_gb": 8, "generations": 4, "esp_mb": None, "wifi": False,
+                 "keys": ["ssh-ed25519 AAAA x"], "swap_gb": 8, "generations": 4, "boot_mb": 1945, "wifi": False,
                  "mitigations_off": True, "ids": {"sshUsers": 1003}, "data": [], "root_uuid": "ROOT",
                  "root_fstype": "ext4", "boot_mode": "bios", "boot": {"uuid": "BOOT", "fstype": "ext4"},
                  "previous": {"kernel": "/vmlinuz", "initrd": "/initrd.img", "args": "root=/dev/mapper/vg-lv ro"},
@@ -333,6 +344,7 @@ class ConvertBios(unittest.TestCase):
         self.assertIn('binds = [ "/home" "/opt/hk" ];', nix)
         self.assertIn("NOPASSWD: ''${X}", nix)   # escaped inside the Nix string
         self.assertNotIn("espDevice", nix)
+        self.assertIn("# /boot partition: 1945 MB", nix)
         if shutil.which("nix-instantiate"):
             f = self.tmp / "t.nix"
             f.write_text(nix)

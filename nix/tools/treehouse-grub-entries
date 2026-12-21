@@ -334,7 +334,9 @@ def install(cfg, toplevel=None, dry=False):
             per_system[s] = (k, [i])
         rescue = cfg.get("rescue")
         rescue_src = f"{rescue['kernel']}\n{rescue['initrd']}\n" if rescue else ""
-        rescue_new = bool(rescue) and read(os.path.join(rdir, "source")) != rescue_src
+        rescue_new = bool(rescue) and (read(os.path.join(rdir, "source")) != rescue_src or any(
+            size_of(os.path.join(rdir, nme)) != size_of(src)
+            for nme, src in (("bzImage", rescue["kernel"]), ("initrd", rescue["initrd"]))))
 
         def new_bytes(systems):
             names = set()
@@ -377,9 +379,12 @@ def install(cfg, toplevel=None, dry=False):
             for nme in [k] + ii:
                 used.add(nme)
                 dst = os.path.join(kdir, nme)
-                if os.path.exists(dst):
+                src = plan.files[nme][1]
+                if os.path.exists(dst) and size_of(dst) == size_of(src) and file_hash(dst) == file_hash(src):
                     continue
-                copy_verified(plan.files[nme][1], dst)
+                if os.path.exists(dst):
+                    say(f"{dst} differs from {src}: copying it again")
+                copy_verified(src, dst)
         if rescue_new:
             for nme, src in (("bzImage", rescue["kernel"]), ("initrd", rescue["initrd"])):
                 copy_verified(src, os.path.join(rdir, nme))
