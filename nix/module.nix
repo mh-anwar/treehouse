@@ -65,6 +65,17 @@ in
       '';
     };
 
+    quiet = mkOption {
+      type = types.bool;
+      default = true;
+      description = ''
+        Near-silent by default: the owner hears right away only about emergencies (a failing disk, a disk filling up,
+        a security hole being exploited, a machine that couldn't fix itself) and decisions only a person can make.
+        Everything routine (restarts it recovered from, rolled-back updates, installs for one account) waits for one
+        daily digest, sent only when something happened. false: every report and alert as it happens (NOTIFY=all).
+      '';
+    };
+
     extraPackages = mkOption {
       type = types.listOf types.str;
       default = [ ];

@@ -84,15 +84,18 @@ def generations_for(size_mb):
     return max(2, (size_mb - 400) // 60)
 
 
-def owner_keys(home):
+def owner_keys(home, name):
+    """The owner's SSH keys: their own ~/.ssh/authorized_keys and the ones their NixOS configuration declares
+    (users.users.NAME.openssh.authorizedKeys, written to /etc/ssh/authorized_keys.d/NAME)."""
     keys = []
-    try:
-        for line in open(os.path.join(home, ".ssh", "authorized_keys")):
-            line = line.strip()
-            if re.match(r"^(ssh-|ecdsa-|sk-)", line):
-                keys.append(line)
-    except OSError:
-        pass
+    for path in (os.path.join(home, ".ssh", "authorized_keys"), f"/etc/ssh/authorized_keys.d/{name}"):
+        try:
+            for line in open(path):
+                line = line.strip()
+                if re.match(r"^(ssh-|ecdsa-|sk-)", line) and line not in keys:
+                    keys.append(line)
+        except OSError:
+            pass
     return keys
 
 
@@ -275,7 +278,7 @@ def main():
     esp = esp_mount()
     esp_mb = esp_size_mb(esp) if esp else 0
     f = {
-        "owner": owner, "owner_uid": pw.pw_uid, "keys": owner_keys(pw.pw_dir),
+        "owner": owner, "owner_uid": pw.pw_uid, "keys": owner_keys(pw.pw_dir, owner),
         "nopasswd": passwordless_sudo(owner), "wired": wired_link(), "esp_mb": esp_mb,
         "generations": generations_for(esp_mb) if esp else 10, "sdboot": uefi() and systemd_boot(),
         "swap_gb": min(16, max(4, ram_gb() // 4)), "settings": {},

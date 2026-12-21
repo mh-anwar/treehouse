@@ -1,4 +1,4 @@
-{ config, lib, ... }:
+{ config, lib, pkgs, ... }:
 # Wired networking that survives a replaced or renamed NIC, and a fixed link-local address peers can always
 # reach (docs/nixos.md 3.4). Off by default: setup turns it on for machines with a wired link. Wi-Fi stays
 # with the person's own setup (NetworkManager). Tailscale is always on.
@@ -13,7 +13,13 @@ let
   };
 in
 {
-  options.services.treehouse.network.enable = lib.mkEnableOption "treehouse's wired network (systemd-networkd, DHCP on every ethernet port)";
+  options.services.treehouse.network = {
+    enable = lib.mkEnableOption "treehouse's wired network (systemd-networkd, DHCP on every ethernet port)";
+    wifi = lib.mkEnableOption ''
+      treehouse's Wi-Fi for any dongle, as on other distros: wpa_supplicant on every Wi-Fi interface the moment it
+      appears, with /etc/sharedbox/wifi/wpa_supplicant.conf (root-only, never in the Nix store), DHCP through
+      systemd-networkd at a lower priority than a cable. Needs network.enable'';
+  };
 
   config = lib.mkIf tcfg.enable (lib.mkMerge [
     {
@@ -39,6 +45,28 @@ in
         linkConfig.RequiredForOnline = "routable";
       };
       services.resolved.enable = true;
+    })
+    (lib.mkIf (cfg.enable && cfg.wifi) {
+      # the same pieces install.sh puts in place elsewhere (etc/udev-wifi.rules, etc/networkd-wifi.network,
+      # systemd/sharedbox-wifi@.service)
+      services.udev.extraRules = builtins.readFile ../../etc/udev-wifi.rules;
+      systemd.network.networks."80-sharedbox-wifi" = {
+        matchConfig = { Type = "wlan"; Name = "wl*"; };
+        linkConfig.RequiredForOnline = "routable";
+        networkConfig = { DHCP = "yes"; LinkLocalAddressing = "ipv6"; IPv6AcceptRA = true; };
+        dhcpV4Config = { RouteMetric = 600; UseMTU = true; };
+        dhcpV6Config.RouteMetric = 600;
+        ipv6AcceptRAConfig.RouteMetric = 600;
+      };
+      systemd.services."sharedbox-wifi@" = {
+        overrideStrategy = "asDropin";
+        # the config may sit on a mounted folder (a converted machine): wait for it; the store path, not
+        # /usr/sbin through envfs, which may not be mounted yet when udev starts this
+        unitConfig.RequiresMountsFor = [ "/etc/sharedbox/wifi" ];
+        serviceConfig.ExecStart = [ "" "${pkgs.wpa_supplicant}/bin/wpa_supplicant -c /etc/sharedbox/wifi/wpa_supplicant.conf -i %I -D nl80211,wext" ];
+      };
+      environment.systemPackages = [ pkgs.wpa_supplicant pkgs.iw ];
+      hardware.enableRedistributableFirmware = lib.mkDefault true;
     })
   ]);
 }

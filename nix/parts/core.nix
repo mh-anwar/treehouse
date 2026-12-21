@@ -42,6 +42,7 @@ let
   sysPath = "/usr/local/bin:/usr/local/sbin:/run/wrappers/bin:/run/current-system/sw/bin:/usr/bin:/bin";
 in
 lib.mkIf cfg.enable (lib.mkMerge [ {
+  services.treehouse.settings.NOTIFY = lib.mkDefault (if cfg.quiet then "quiet" else "all");
   environment.etc."treehouse/settings.conf".text =
     "# Set by the NixOS configuration (services.treehouse.settings). These keys win over sharedbox.conf.\n"
     + settingsText;

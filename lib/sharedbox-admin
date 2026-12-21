@@ -2801,7 +2801,8 @@ def req_check_nixos(cfg, rec):
     never = denied(cfg, pkgs, "REQUEST_NEVER")
     if never:
         return "unknown", [], f"{' '.join(never[:5])} is never installed on request (REQUEST_NEVER)"
-    missing = [p for p in pkgs if run(["nix", "eval", "--raw", f"nixpkgs#{p}.name"], check=False,
+    missing = [p for p in pkgs if run(["nix", "--extra-experimental-features", "nix-command flakes", "eval", "--raw",
+                                       f"nixpkgs#{p}.name"], check=False,
                                       capture_output=True, text=True, timeout=120).returncode != 0]
     if missing:
         return "unknown", [], (f"no package {' '.join(missing)} in nixpkgs; check the exact name "
@@ -2814,7 +2815,8 @@ def req_install_nixos(names, user):
         return False, ("system-wide packages come from this machine's NixOS configuration: add them to "
                        "/etc/nixos/treehouse-packages.json and run treehouse-switch")
     try:
-        r = run(["runuser", "-u", user, "--", "nix", "profile", "install", *[f"nixpkgs#{n}" for n in names]],
+        r = run(["runuser", "-u", user, "--", "nix", "--extra-experimental-features", "nix-command flakes", "profile",
+                 "install", *[f"nixpkgs#{n}" for n in names]],
                 check=False, capture_output=True, text=True, timeout=REQ_INSTALL_TIMEOUT)
     except subprocess.TimeoutExpired:
         return False, f"the install took over {REQ_INSTALL_TIMEOUT // 60} minutes and was stopped"
@@ -3003,6 +3005,8 @@ def req_mail_owner(cfg):
                                      f"declined {n_out}" if n_out else "",
                                      f"the request agent handled {n_ag}" if n_ag else "") if x)
         try:
+            if not sb.notify_now(cfg, f"requests: {subj}", "\n".join(lines), "routine"):
+                return   # NOTIFY=quiet: in the daily digest
             sbmail.send(cfg, f"FYI: {subj}",
                         "Handled automatically for `box request` (the rules and the request agent):\n"
                         + "\n".join(lines) + "\n\nNothing to do. Undo an install: sudo sharedbox-tools remove pkg NAME\n"
@@ -3015,6 +3019,8 @@ def req_mail_failed(cfg, r, why):
     """One FYI to the owner: they approved it, it couldn't be installed, the request is closed (no button to press)."""
     import sbmail
     if not sbmail.configured(cfg):
+        return
+    if not sb.notify_now(cfg, f"couldn't install for {r['user']}: {' '.join(r.get('packages') or [])}", why, "routine"):
         return
     try:
         sbmail.send(cfg, f"Couldn't install for {r['user']}: {' '.join(r.get('packages') or [])}"[:90],

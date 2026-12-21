@@ -196,6 +196,11 @@ DEFAULTS = {
     "REQUEST_DAILY_LIMIT": "200",
     # email (weekly health report + urgent alerts)
     "MAIL_TO": "",
+    # what reaches the owner right away: "all" (every report and alert, as before) or "quiet" (only emergencies
+    # and decisions only a person can make; everything else waits for one daily digest at DIGEST_TIME, sent only
+    # when there is something in it). The NixOS module defaults to quiet (docs/nixos.md section 5).
+    "NOTIFY": "all",
+    "DIGEST_TIME": "09",
     "MAIL_FROM": "",
     "SMTP_HOST": "smtp.gmail.com",
     "SMTP_PORT": "587",
@@ -1417,6 +1422,49 @@ def email_taken(email, reg=None):
 
 
 CONF_VALUE_RE = re.compile(r"[A-Za-z0-9 ._:/@,+%=-]*")
+
+
+# ---------- what reaches the owner, and when (NOTIFY) ----------
+DIGEST = os.path.join(STATE_DIR, "digest.jsonl")
+# Needs a person now: hardware failing, the disk filling up, a security hole being exploited, money, a machine
+# that couldn't fix itself. Everything treehouse recovers from by itself (a restart, a rolled-back update, a
+# service it restarted, an install for one account) is routine.
+EMERGENCY_RE = re.compile(
+    r"disk almost full|filesystem errors|SMART health|exploited right now|Cloudflare usage|"
+    r"didn't come back|couldn't recover|can't recover|is unreachable|data loss|needs a person", re.I)
+
+
+def quiet(cfg):
+    return (cfg.get("NOTIFY") or "all").strip().lower() == "quiet"
+
+
+def notify_now(cfg, subject, text="", kind="routine", now=None):
+    """Should a message to the owner go out now? kind: "emergency" and "decision" always do; "routine" does unless
+    NOTIFY=quiet, which puts it in the daily digest instead (returns False)."""
+    if not quiet(cfg) or kind in ("emergency", "decision") or EMERGENCY_RE.search(subject or ""):
+        return True
+    try:
+        with open(DIGEST, "a") as f:
+            f.write(json.dumps({"ts": int(now or time.time()), "subject": str(subject)[:300],
+                                "text": str(text)[:3000]}) + "\n")
+        os.chmod(DIGEST, 0o600)
+    except OSError:
+        return True   # couldn't keep it for later: better said now than lost
+    return False
+
+
+def take_digest(now=None):
+    """The digest's entries, and an empty digest. [] when there's nothing."""
+    try:
+        with open(DIGEST) as f:
+            items = [json.loads(ln) for ln in f if ln.strip()]
+    except (OSError, ValueError):
+        return []
+    try:
+        os.unlink(DIGEST)
+    except OSError:
+        pass
+    return items
 
 
 # NixOS: settings fixed by the system configuration (services.treehouse.settings). install.sh --state-only copies

@@ -178,12 +178,14 @@ def configs(facts, url):
          f"    owner = {nix_str(facts['owner'])};",
          f"    ownerUid = {facts['owner_uid']};",
          "    ownerPasswordlessSudo = true;",
-         f"    network.enable = {'true' if facts['wired'] else 'false'};",
+         "    network.enable = true;  # the old system's network setup doesn't come along: treehouse's runs it",
          f"    memory.swapSizeGB = {facts['swap_gb']};"]
     if facts["keys"]:
         L.append("    ownerKeys = [")
         L += [f"      {nix_str(k)}" for k in facts["keys"]]
         L.append("    ];")
+    if facts["wifi"]:
+        L.append("    network.wifi = true;  # /etc/sharedbox/wifi/wpa_supplicant.conf, as on the old system")
     if facts["mitigations_off"]:
         L.append("    machine.cpuMitigations = false;  # TUNE_CPU_MITIGATIONS=off on the old system")
     ids = {k: v for k, v in facts["ids"].items() if v is not None}
@@ -297,6 +299,7 @@ def prepare(a):
                            or "mitigations=off" in open("/proc/cmdline").read(),
         "data": data, "root_uuid": blkid(root_dev, "UUID"), "root_fstype": root_fstype, "esp": esp,
         "prev_loader": previous_loader(ent), "binds": binds, "ids": ids,
+        "wifi": os.path.exists("/etc/sharedbox/wifi/wpa_supplicant.conf"),
     }
     say("this machine")
     print(json.dumps({k: v for k, v in facts.items() if k != "keys"}, indent=1))

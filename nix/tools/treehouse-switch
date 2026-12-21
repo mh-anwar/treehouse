@@ -31,6 +31,7 @@ LAST = os.path.join(STATE, "last.json")
 FAILED = os.path.join(STATE, "failed.json")
 CONFIRM = "/run/treehouse-switch/confirm"
 PROFILE = "/nix/var/nix/profiles/system"
+NIX = ["nix", "--extra-experimental-features", "nix-command flakes"]   # a fresh NixOS has flakes off
 
 
 def log(msg):
@@ -60,15 +61,15 @@ def run(cmd, **kw):
 def build(flake, host, update_inputs):
     for spec in update_inputs:
         name, _, ref = spec.partition("=")
-        cmd = ["nix", "flake", "update" if not ref else "lock", "--flake", flake]
-        cmd += [name] if not ref else ["--override-input", name, ref]
+        cmd = (NIX + ["flake", "lock", flake, "--override-input", name, ref]) if ref \
+            else (NIX + ["flake", "update", name, "--flake", flake])
         log(f"updating input {spec}")
         if run(cmd).returncode != 0:
             raise SystemExit(f"couldn't update the flake input {spec}; nothing changed")
     out = os.path.join(STATE, "next")
     os.makedirs(STATE, exist_ok=True)
     log(f"building {flake}#{host}")
-    r = run(["nix", "build", "--out-link", out, "--print-out-paths",
+    r = run(NIX + ["build", "--out-link", out, "--print-out-paths",
              f"{flake}#nixosConfigurations.{host}.config.system.build.toplevel"],
             stdout=subprocess.PIPE, text=True)
     if r.returncode != 0:

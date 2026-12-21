@@ -159,6 +159,11 @@ ports on `127.0.0.1` unless a person names an address, so `docker run -p` doesn'
 
 ### 3.4 Network (`network`)
 
+`network.wifi` adds treehouse's Wi-Fi for any dongle, the same pieces as on other distros: wpa_supplicant
+starts on every Wi-Fi interface the moment it appears, with `/etc/sharedbox/wifi/wpa_supplicant.conf` (root-only,
+never in the Nix store), and networkd gives it DHCP at a lower priority than a cable. A converted machine that
+used it before keeps it.
+
 On a wired machine: systemd-networkd, DHCP on **every** ethernet port (a replaced or renamed NIC still gets
 online), an IPv6 link-local address from the MAC (a predictable `fe80::` address peers reach with no DHCP,
 router or DNS, the same in every stage: initrd, rescue, system). NetworkManager, if the person uses it for
@@ -252,6 +257,16 @@ installer) sees them and they win (the last line of a key wins). `set_config` re
 where they come from. Removing a key from Nix removes it from the block, and the runtime value underneath
 applies again. Secrets never go in `settings` (an assertion refuses keys that look like one): everything in a
 NixOS configuration ends up in the world-readable store, and friends are local users.
+
+**What reaches the owner, and when.** A NixOS machine is quiet by default (`services.treehouse.quiet`, which sets
+`NOTIFY=quiet`): the owner hears right away only about an emergency (a failing disk or filesystem errors, the
+disk filling up, a security hole being exploited right now, a machine that couldn't fix itself, anything that
+could cost money) or a decision only a person can make. Everything routine, meaning what treehouse already
+handled by itself (a restart it recovered from, an update it rolled back, a service it restarted, a package a
+friend installed for themselves), goes into one daily digest at `DIGEST_TIME`, sent only when something
+happened. The weekly report isn't mailed (the dashboard and `sudo sharedbox-health report` show it). Package
+requests never wait for the owner: a friend's package goes into their own profile at once (section 4).
+`quiet = false` (or `NOTIFY=all` elsewhere) gives every report and alert as it happens, as before.
 
 **Rolling the OS back doesn't roll treehouse's state back** (config migrations, drop-ins, records). Migrations
 must stay readable by the version before, as they already must for the update rollback on other distros.
