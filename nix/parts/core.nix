@@ -1,0 +1,253 @@
+{ config, lib, pkgs, ... }:
+# treehouse itself: the package at its usual paths, its units, accounts, state, PATH, and the state setup
+# (install.sh --state-only) after every switch. docs/nixos.md section 4.
+let
+  cfg = config.services.treehouse;
+  pkg = cfg.package;
+  # fixed ids, the same on every treehouse machine (synced and restored files keep their owners)
+  ids = cfg.serviceIds;
+
+  # The same kernel settings install.sh puts in /etc/sysctl.d on other distros, read from the repo's own
+  # etc/sysctl-*.conf (one source of truth; `box tune` checks the live values).
+  sysctlFiles = lib.filter (n: lib.hasPrefix "sysctl-" n && lib.hasSuffix ".conf" n)
+    (builtins.attrNames (builtins.readDir ../../etc));
+  parseSysctl = text: lib.listToAttrs (lib.concatMap (line:
+    let l = lib.trim (builtins.head (lib.splitString "#" line));
+        kv = lib.splitString "=" l;
+    in if l == "" || builtins.length kv != 2 then [ ]
+       else let v = lib.trim (builtins.elemAt kv 1); in
+         [ (lib.nameValuePair (lib.trim (builtins.elemAt kv 0))
+             (if builtins.match "[0-9]+" v != null then lib.toInt v else v)) ])
+    (lib.splitString "\n" text));
+  repoSysctl = lib.foldl' (acc: f: acc // parseSysctl (builtins.readFile (../../etc + "/${f}"))) { } sysctlFiles;
+
+  # Declared settings: a file treehouse reads after sharedbox.conf (lib/sbcommon.py), never written at runtime.
+  settingsText = lib.concatStrings (lib.mapAttrsToList (k: v:
+    "${k}=${if builtins.isBool v then (if v then "1" else "0") else toString v}\n") cfg.settings);
+
+  # Units that always run. The rest are switched at runtime by treehouse (drop-ins in
+  # /etc/systemd/system.attached, lib/sbunits.py), because a dashboard setting decides them.
+  alwaysServices = [ "sharedbox-web" "sharedbox-checkq" "sharedbox-tune" "sharedbox-agent-guard" ];
+  alwaysTimers = [ "sharedbox-janitor" "sharedbox-tools-update" "sharedbox-tick" "sharedbox-fed"
+                   "sharedbox-health-sample" "sharedbox-health-check" "sharedbox-wifi-guard" ];
+  alwaysPaths = [ "sharedbox-provision" "sharedbox-requests" ];
+  # Long-running services restart onto new code when the package changes (their unit files point at the
+  # stable /usr/lib/sharedbox path, so the files themselves don't change).
+  daemons = [ "sharedbox-web" "sharedbox-checkq" "sharedbox-agent-guard" "sharedbox-gate"
+              "sharedbox-telegram" "sharedbox-cloudflared" "sharedbox-backup-serve" ];
+
+  bash = "/run/current-system/sw/bin/bash";
+  # The PATH treehouse's code, its units and every account's T3 expect: its shims first, then the setuid
+  # wrappers and the system profile.
+  sysPath = "/usr/local/bin:/usr/local/sbin:/run/wrappers/bin:/run/current-system/sw/bin:/usr/bin:/bin";
+in
+lib.mkIf cfg.enable (lib.mkMerge [ {
+  environment.etc."treehouse/settings.conf".text =
+    "# Set by the NixOS configuration (services.treehouse.settings). These keys win over sharedbox.conf.\n"
+    + settingsText;
+  environment.etc."treehouse/version".text = "${pkg.version}\n";
+
+  systemd.packages = [ pkg ];
+  systemd.services = lib.mkMerge [
+    (lib.genAttrs alwaysServices (_: { wantedBy = [ "multi-user.target" ]; }))
+    (lib.genAttrs daemons (_: { restartTriggers = [ pkg ]; }))
+    {
+      # install.sh --state-only: config file and migrations, state folders, federation key, slice limits,
+      # agent launchers, runtime-switched units, backups, tune, agent rules. After every boot and every
+      # switch that changes treehouse.
+      treehouse-setup = {
+        description = "treehouse: set up state for this version (install.sh --state-only)";
+        wantedBy = [ "multi-user.target" ];
+        after = [ "network-online.target" "systemd-tmpfiles-setup.service" "tailscaled.service" ];
+        wants = [ "network-online.target" ];
+        before = [ "sharedbox-web.service" ];
+        restartTriggers = [ pkg config.environment.etc."treehouse/settings.conf".source ];
+        path = [ "/run/current-system/sw" ];
+        environment = { SHAREDBOX_NO_REPORT = "1"; PYTHONDONTWRITEBYTECODE = "1"; };
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+          ExecStart = "${pkg}/share/treehouse/src/install.sh --apply --state-only --no-tools";
+          TimeoutStartSec = "15min";
+        };
+      };
+      # The coding agents and their toolchains, once, in the background (sharedbox-tools; nightly updates
+      # come from sharedbox-tools-update.timer).
+      treehouse-tools-first = {
+        description = "treehouse: first download of the coding agents and toolchains";
+        wantedBy = [ "multi-user.target" ];
+        after = [ "treehouse-setup.service" "network-online.target" ];
+        wants = [ "network-online.target" ];
+        unitConfig.ConditionPathExists = "!/var/lib/sharedbox/tools.json";
+        path = [ "/run/current-system/sw" ];
+        serviceConfig = {
+          Type = "oneshot";
+          ExecStart = "/usr/lib/sharedbox/sharedbox-tools install";
+          TimeoutStartSec = "2h";
+          Nice = 10;
+        };
+      };
+    }
+  ];
+  systemd.timers = lib.genAttrs alwaysTimers (_: { wantedBy = [ "timers.target" ]; });
+  systemd.paths = lib.genAttrs alwaysPaths (_: { wantedBy = [ "multi-user.target" ]; });
+
+  # /usr/lib/sharedbox and /usr/share/sharedbox point at this version's package, swapped atomically on every
+  # activation (so a rollback, or booting an older version, also brings that version's code back).
+  system.activationScripts.treehousePaths = {
+    deps = [ "specialfs" ];
+    text = ''
+      mkdir -p /usr/lib /usr/share /usr/local/bin /usr/local/sbin /opt/sharedbox
+      for pair in "${pkg}/lib/sharedbox:/usr/lib/sharedbox" "${pkg}/share/sharedbox:/usr/share/sharedbox"; do
+        src=''${pair%%:*} dst=''${pair#*:}
+        if [ -d "$dst" ] && [ ! -L "$dst" ]; then mv "$dst" "$dst.pre-nixos.$(date +%s)"; fi
+        ln -sfn "$src" "$dst.new" && mv -T "$dst.new" "$dst"
+      done
+      # the commands people and agents type
+      ln -sfn /usr/lib/sharedbox/box /usr/local/bin/box
+      for c in sharedbox-admin sharedbox-janitor sharedbox-tools sharedbox-health; do
+        ln -sfn "/usr/lib/sharedbox/$c" "/usr/local/sbin/$c"
+      done
+    '';
+  };
+
+} {
+  # ---------- accounts ----------
+  users.mutableUsers = true;        # invites and federation create friends' accounts with useradd
+  users.manageLingering = false;    # their T3 and servers run without a login; NixOS must not reset linger
+  users.groups = {
+    # fixed ids only where they must match files already on disk (a converted machine keeps the old ones);
+    # otherwise NixOS picks free ones and keeps them (/var/lib/nixos/uid-map)
+    friends.gid = ids.friends;
+    ssh-users.gid = ids.sshUsers;
+    sharedbox.gid = ids.sharedboxGroup;
+    sbshared.gid = ids.sbsharedGroup;
+    ${cfg.owner}.gid = lib.mkDefault cfg.ownerUid;
+  };
+  users.users = {
+    sharedbox = { isSystemUser = true; uid = ids.sharedbox; group = "sharedbox"; home = "/nonexistent"; };
+    sbshared = { isSystemUser = true; uid = ids.sbshared; group = "sbshared"; home = "/srv/shared"; };
+    ${cfg.owner} = {
+      isNormalUser = true;
+      uid = cfg.ownerUid;
+      group = lib.mkOverride 900 cfg.owner;  # a personal group, as on other distros (isNormalUser defaults to "users")
+      # sbshared: treehouse adds every admin to it at runtime, but a declared user's groups are reset to the
+      # declared list on every switch, so it is declared here
+      extraGroups = [ "wheel" "systemd-journal" "adm" "kvm" "sbshared" ]
+        ++ lib.optional config.virtualisation.docker.enable "docker";
+      openssh.authorizedKeys.keys = cfg.ownerKeys;
+      shell = pkgs.bashInteractive;
+      subUidRanges = [ { startUid = 100000; count = 65536; } ];
+      subGidRanges = [ { startGid = 100000; count = 65536; } ];
+    };
+    root.openssh.authorizedKeys.keys = cfg.ownerKeys;
+  };
+  environment.shells = [ pkgs.bashInteractive ];
+  security.sudo.extraRules = lib.mkIf cfg.ownerPasswordlessSudo [
+    { users = [ cfg.owner ]; commands = [ { command = "ALL"; options = [ "NOPASSWD" ]; } ]; }
+  ];
+
+  # NixOS rewrites /etc/subuid and /etc/subgid from declared users on every activation, which would drop the
+  # ranges of accounts treehouse made with useradd. A copy is kept and merged back.
+  system.activationScripts.treehouseRuntimeSubids = {
+    deps = [ "users" ];
+    text = ''
+      for kind in subuid subgid; do
+        keep=/var/lib/treehouse/$kind.runtime
+        [ -f "$keep" ] || continue
+        while IFS=: read -r name start count; do
+          [ -n "$name" ] || continue
+          ${pkgs.getent}/bin/getent passwd "$name" >/dev/null || continue
+          grep -q "^$name:" /etc/$kind || echo "$name:$start:$count" >> /etc/$kind
+        done < "$keep"
+      done
+    '';
+  };
+  systemd.paths.treehouse-save-subids = {
+    wantedBy = [ "multi-user.target" ];
+    pathConfig.PathChanged = [ "/etc/subuid" "/etc/subgid" ];
+  };
+  systemd.services.treehouse-save-subids = {
+    description = "treehouse: remember subordinate ids of accounts made at runtime";
+    serviceConfig.Type = "oneshot";
+    path = [ pkgs.getent pkgs.coreutils pkgs.gnugrep ];
+    script = ''
+      mkdir -p /var/lib/treehouse
+      for kind in subuid subgid; do
+        [ -f /etc/$kind ] || continue
+        tmp=$(mktemp)
+        [ -f /var/lib/treehouse/$kind.runtime ] && cat /var/lib/treehouse/$kind.runtime > "$tmp"
+        while IFS=: read -r name start count; do
+          uid=$(getent passwd "$name" | cut -d: -f3)
+          [ -n "$uid" ] && [ "$uid" -ge 2000 ] && [ "$uid" -le 59999 ] || continue
+          grep -q "^$name:" "$tmp" || echo "$name:$start:$count" >> "$tmp"
+        done < /etc/$kind
+        install -m 0644 "$tmp" /var/lib/treehouse/$kind.runtime; rm -f "$tmp"
+      done
+    '';
+  };
+
+} {
+  # ---------- paths treehouse's code and the agents expect ----------
+  systemd.tmpfiles.rules = [
+    "d /var/lib/treehouse 0755 root root -"
+    "d /etc/profile.d 0755 root root -"
+    "d /srv/teams 0755 root root -"
+    # hardcoded /sbin and /usr/sbin paths (shutdown, modprobe, wpa_supplicant) resolve through envfs's /usr/bin
+    "L+ /sbin - - - - /usr/bin"
+    "L+ /usr/sbin - - - - /usr/bin"
+    # each account's T3 socket proxy unit uses this path
+    "d /usr/lib/systemd 0755 root root -"
+    "L+ /usr/lib/systemd/systemd-socket-proxyd - - - - ${config.systemd.package}/lib/systemd/systemd-socket-proxyd"
+  ];
+  environment.extraInit = ''
+    case ":$PATH:" in *":/usr/local/bin:"*) ;; *) export PATH="/usr/local/bin:/usr/local/sbin:$PATH" ;; esac
+  '';
+  # treehouse's login summary and the agent environment sharedbox-tune writes (/etc/profile.d/60-sharedbox-*.sh)
+  environment.loginShellInit = ''
+    [ -r /usr/share/sharedbox/profile.sh ] && . /usr/share/sharedbox/profile.sh
+    for f in /etc/profile.d/60-sharedbox-*.sh; do [ -r "$f" ] && . "$f"; done
+    unset f
+  '';
+  environment.etc."environment.d/60-sharedbox-t3.conf".text = "T3CODE_TELEMETRY_ENABLED=false\n";
+  systemd.settings.Manager = {
+    DefaultEnvironment = "PATH=${sysPath}";
+    DefaultLimitNOFILE = "65536:524288";
+  };
+  # User managers take PATH from /etc/environment.d/50-systemd-path.conf (NixOS writes it), which overrides
+  # DefaultEnvironment: every account's T3 must find /usr/local/bin first.
+  environment.etc."environment.d/50-systemd-path.conf".text = lib.mkForce ''
+    PATH="/usr/local/bin:/run/wrappers/bin:$HOME/.nix-profile/bin:$HOME/.local/state/nix/profile/bin:/etc/profiles/per-user/$USER/bin:/nix/var/nix/profiles/default/bin:/run/current-system/sw/bin"
+  '';
+  systemd.user.settings.Manager = {
+    DefaultLimitNOFILE = "65536:524288";
+    DefaultEnvironment = "PATH=/usr/local/bin:/run/wrappers/bin:/run/current-system/sw/bin:/usr/bin:/bin";
+  };
+  environment.systemPackages = [ pkg ] ++ (with pkgs; [
+    python3 git openssh getent shadow acl util-linux iproute2 procps psmisc lsof curl rsync jq
+    restic smartmontools ethtool iw cloudflared sqlite
+  ]) ++ map (n: lib.attrByPath (lib.splitString "." n) (throw "services.treehouse.extraPackages: no package ${n}") pkgs)
+    cfg.extraPackages;
+
+  # treehouse's kernel settings (etc/sysctl-*.conf) and modules
+  boot.kernel.sysctl = lib.mapAttrs (_: v: lib.mkDefault v) repoSysctl;
+  boot.kernelModules = [ "tcp_bbr" ];
+  # every account may use KVM (VM tests, Android emulators), as on other distros
+  services.udev.extraRules = ''
+    KERNEL=="kvm|vhost-net|vhost-vsock", MODE="0666"
+  '';
+  # git: shared servers' code belongs to sbshared, so friends' checkouts there aren't "dubious"; and the speed
+  # settings sharedbox-tune writes to /etc/gitconfig elsewhere (lib/sharedbox-tune GIT_SYSTEM_SETTINGS)
+  programs.git = {
+    enable = true;
+    config = {
+      safe.directory = [ "/srv/shared/*" ];
+      core = { commitGraph = true; untrackedCache = true; preloadIndex = true; };
+      fetch.writeCommitGraph = true;
+      gc.writeCommitGraph = true;
+      protocol.version = 2;
+    };
+  };
+  # cron/at sessions would skip the account slices: there is no cron on a treehouse NixOS machine
+  services.cron.enable = lib.mkDefault false;
+} ])

@@ -87,10 +87,22 @@ def _write(path, text):
     os.replace(tmp, path)
 
 
+def _ours(unit, base=None):
+    """A treehouse unit: its file is in system.attached (written at runtime), or it is one of treehouse's own
+    units that the NixOS configuration put in /etc/systemd/system (read-only there, so `systemctl enable`
+    can't work and a drop-in does the enabling)."""
+    if unit_file(unit, base):
+        return True
+    return unit.startswith(OWN_PREFIXES) and base is None and unit_file(unit, ETC) is not None
+
+
+OWN_PREFIXES = ("sharedbox-", "heavy.")
+
+
 def _split(units, fam, base):
     if not dropin_mode(fam):
         return list(units), []
-    ours = [u for u in units if unit_file(u, base)]
+    ours = [u for u in units if _ours(u, base)]
     return [u for u in units if u not in ours], ours
 
 
@@ -104,7 +116,7 @@ def enable(units, now=False, fam=None, base=None, run=None):
                   capture_output=True).returncode
     if ours:
         for u in ours:
-            targets = install_targets(unit_file(u, base)) or ["multi-user.target"]
+            targets = install_targets(unit_file(u, base) or unit_file(u, ETC)) or ["multi-user.target"]
             for t in targets:
                 _write(_dropin_path(t, u, base), f"# treehouse: {u} is enabled\n[Unit]\nWants={u}\n")
         rc |= run(["systemctl", "daemon-reload"], capture_output=True).returncode
@@ -128,7 +140,7 @@ def disable(units, now=False, fam=None, base=None, run=None):
                 os.rmdir(os.path.dirname(p))
             except OSError:
                 pass
-    classic = [u for u in units if not unit_file(u, base)]
+    classic = [u for u in units if not _ours(u, base)]
     if classic:
         run(["systemctl", "disable", *classic], capture_output=True)
     if removed:
@@ -140,8 +152,12 @@ def disable(units, now=False, fam=None, base=None, run=None):
 
 def is_enabled(unit, fam=None, base=None, run=None):
     run = run or subprocess.run
-    if dropin_mode(fam) and unit_file(unit, base):
-        return bool(glob.glob(os.path.join(base or ATTACHED, "*.d", f"{DROPIN_PREFIX}{unit}.conf")))
+    if dropin_mode(fam) and _ours(unit, base):
+        if glob.glob(os.path.join(base or ATTACHED, "*.d", f"{DROPIN_PREFIX}{unit}.conf")):
+            return True
+        if unit_file(unit, base):   # written at runtime: only the drop-in enables it
+            return False
+        # declared by the NixOS configuration: enabled when it is wanted there
     return run(["systemctl", "is-enabled", "--quiet", unit], capture_output=True).returncode == 0
 
 

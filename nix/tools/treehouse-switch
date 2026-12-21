@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""treehouse-switch: change a NixOS treehouse machine's system, and switch back by itself if the new version
+leaves it unreachable (docs/nixos.md section 6). Every change goes through here: setup, updates, package
+requests, an agent's edit of /etc/nixos.
+
+  treehouse-switch [--flake DIR] [--host NAME] [--update-input NAME[=REF]] [--timeout S] [--confirm] [--no-wait]
+      build the flake's system; if it differs from the running one, switch to it in a separate unit, check it
+      for up to --timeout seconds (default 300) and switch back if the check fails.
+      --confirm: the check also waits for `treehouse-switch confirm` from a NEW connection (an agent on another
+      machine reconnecting over SSH proves the machine is reachable from outside), like deploy-rs's magic rollback.
+  treehouse-switch confirm        confirm the running switch (from a new SSH connection)
+  treehouse-switch status         the last switch: state, versions, why it was rolled back
+  treehouse-switch build [...]    build only (nothing changes)
+
+Healthy means: sshd running and listening on port 22; Tailscale online or the default gateway answering; if
+treehouse is on, its dashboard service running. A version that fails it is recorded in failed.json, so automatic
+updates don't try it again.
+"""
+import argparse
+import fcntl
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+
+STATE = "/var/lib/treehouse/switch"
+LAST = os.path.join(STATE, "last.json")
+FAILED = os.path.join(STATE, "failed.json")
+CONFIRM = "/run/treehouse-switch/confirm"
+PROFILE = "/nix/var/nix/profiles/system"
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def write_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.tmp-{os.getpid()}"
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=1)
+    os.replace(tmp, path)
+
+
+def read_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def run(cmd, **kw):
+    return subprocess.run(cmd, **kw)
+
+
+def build(flake, host, update_inputs):
+    for spec in update_inputs:
+        name, _, ref = spec.partition("=")
+        cmd = ["nix", "flake", "update" if not ref else "lock", "--flake", flake]
+        cmd += [name] if not ref else ["--override-input", name, ref]
+        log(f"updating input {spec}")
+        if run(cmd).returncode != 0:
+            raise SystemExit(f"couldn't update the flake input {spec}; nothing changed")
+    out = os.path.join(STATE, "next")
+    os.makedirs(STATE, exist_ok=True)
+    log(f"building {flake}#{host}")
+    r = run(["nix", "build", "--out-link", out, "--print-out-paths",
+             f"{flake}#nixosConfigurations.{host}.config.system.build.toplevel"],
+            stdout=subprocess.PIPE, text=True)
+    if r.returncode != 0:
+        raise SystemExit("the build failed; nothing changed")
+    return r.stdout.strip().splitlines()[-1]
+
+
+def tailscale_online():
+    r = run(["tailscale", "status", "--json"], capture_output=True, text=True)
+    if r.returncode != 0:
+        return False
+    try:
+        st = json.loads(r.stdout)
+    except ValueError:
+        return False
+    return st.get("BackendState") == "Running" and bool((st.get("Self") or {}).get("Online"))
+
+
+def gateway_ok():
+    r = run(["ip", "-4", "route", "show", "default"], capture_output=True, text=True)
+    parts = r.stdout.split()
+    gw = parts[parts.index("via") + 1] if "via" in parts else ""
+    return bool(gw) and run(["ping", "-c1", "-W2", gw], capture_output=True).returncode == 0
+
+
+def ssh_ok():
+    if run(["systemctl", "is-active", "--quiet", "sshd.service"]).returncode != 0:
+        return False
+    try:
+        with socket.create_connection(("127.0.0.1", 22), timeout=3) as s:
+            return s.recv(4).startswith(b"SSH-")
+    except OSError:
+        return False
+
+
+def firewall_ok():
+    """sshd listening proves nothing if the new firewall drops port 22 from outside (a connection to this machine's
+    own addresses goes over loopback). With nftables on: the input chain must still accept Tailscale's interface
+    or port 22. A peer reconnecting (--confirm) is the stronger proof."""
+    r = run(["nft", "list", "ruleset"], capture_output=True, text=True)
+    if r.returncode != 0 or "chain input" not in r.stdout:
+        return True   # no nftables firewall to check
+    rules = r.stdout
+    return '"tailscale0"' in rules or "dport 22 " in rules or "dport { 22" in rules \
+        or "policy accept" in rules.split("chain input", 1)[1].split("}", 1)[0]
+
+
+def treehouse_ok():
+    on = run(["systemctl", "is-enabled", "--quiet", "sharedbox-web.service"]).returncode == 0
+    return not on or run(["systemctl", "is-active", "--quiet", "sharedbox-web.service"]).returncode == 0
+
+
+def check(timeout, need_confirm):
+    deadline = time.time() + timeout
+    last = ""
+    while time.time() < deadline:
+        s, n, t = ssh_ok() and firewall_ok(), tailscale_online() or gateway_ok(), treehouse_ok()
+        c = (not need_confirm) or os.path.exists(CONFIRM)
+        last = f"ssh={'yes' if s else 'no'} network={'yes' if n else 'no'} treehouse={'yes' if t else 'no'}" + \
+            (f" confirmed={'yes' if c else 'no'}" if need_confirm else "")
+        if s and n and t and c:
+            log(f"healthy: {last}")
+            return True, last
+        time.sleep(5)
+    log(f"not healthy after {timeout} s: {last}")
+    return False, last
+
+
+def activate(system):
+    run(["nix-env", "-p", PROFILE, "--set", system], check=True)
+    return run([os.path.join(system, "bin", "switch-to-configuration"), "switch"]).returncode
+
+
+def apply(new, prev, timeout, need_confirm):
+    """Runs in its own unit: survives the SSH session that started it."""
+    os.makedirs(os.path.dirname(CONFIRM), exist_ok=True)
+    try:
+        os.unlink(CONFIRM)
+    except FileNotFoundError:
+        pass
+    rec = {"state": "switching", "new": new, "prev": prev, "started": int(time.time())}
+    write_json(LAST, rec)
+    rc = activate(new)
+    rec["switch_exit"] = rc   # 4 = some unit failed to start; the health check decides
+    ok, why = check(timeout, need_confirm)
+    if ok:
+        rec.update(state="done", finished=int(time.time()), health=why)
+        write_json(LAST, rec)
+        return 0
+    log(f"switching back to {prev}")
+    rec.update(state="rolling-back", health=why)
+    write_json(LAST, rec)
+    back = activate(prev)
+    failed = read_json(FAILED, {})
+    failed[new] = {"when": int(time.time()), "why": why}
+    write_json(FAILED, failed)
+    rec.update(state="rolled-back", finished=int(time.time()), rollback_exit=back)
+    write_json(LAST, rec)
+    return 1
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="treehouse-switch")
+    ap.add_argument("action", nargs="?", default="switch", choices=["switch", "build", "confirm", "status", "_apply"])
+    ap.add_argument("--flake", default="/etc/nixos")
+    ap.add_argument("--host", default=socket.gethostname())
+    ap.add_argument("--update-input", action="append", default=[])
+    ap.add_argument("--timeout", type=int, default=300)
+    ap.add_argument("--confirm", action="store_true")
+    ap.add_argument("--no-wait", action="store_true")
+    ap.add_argument("--new")
+    ap.add_argument("--prev")
+    a = ap.parse_args()
+
+    if a.action == "status":
+        print(json.dumps(read_json(LAST, {}), indent=1))
+        return 0
+    if a.action == "confirm":
+        os.makedirs(os.path.dirname(CONFIRM), exist_ok=True)
+        open(CONFIRM, "w").close()
+        log("confirmed")
+        return 0
+    if os.geteuid() != 0:
+        raise SystemExit("run as root")
+    if a.action == "_apply":
+        return apply(a.new, a.prev, a.timeout, a.confirm)
+    # one change at a time (setup, a nightly update, a package request and an agent could otherwise race)
+    os.makedirs("/run/treehouse-switch", exist_ok=True)
+    lock = open("/run/treehouse-switch/lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        log("another change is running; waiting for it")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+
+    new = build(a.flake, a.host, a.update_input)
+    if a.action == "build":
+        print(new)
+        return 0
+    prev = os.path.realpath(PROFILE)
+    if os.path.realpath(new) == prev and os.path.realpath("/run/current-system") == prev:
+        log("already running this version")
+        return 0
+    if new in read_json(FAILED, {}) and os.environ.get("TREEHOUSE_SWITCH_RETRY") != "1":
+        raise SystemExit(f"{new} was rolled back before ({read_json(FAILED, {})[new].get('why')}); "
+                         "TREEHOUSE_SWITCH_RETRY=1 tries it again")
+    unit = f"treehouse-switch-{int(time.time())}"
+    cmd = ["systemd-run", "--unit", unit, "--collect", "--quiet", "--property", "KillMode=process",
+           "--setenv", f"PATH={os.environ.get('PATH', '')}",
+           os.path.realpath(__file__), "_apply", "--new", new, "--prev", prev, "--timeout", str(a.timeout)]
+    if a.confirm:
+        cmd.append("--confirm")
+    if a.no_wait:
+        r = run(cmd)
+        log(f"switching in {unit}; follow it with: journalctl -fu {unit}; then: treehouse-switch status")
+        return r.returncode
+    # no --pipe: the switch must not die with this process's terminal (an SSH session the switch itself cuts)
+    log(f"switching in {unit} (journalctl -u {unit})")
+    run(cmd[:1] + ["--wait"] + cmd[1:])
+    run(["journalctl", "-q", "-o", "cat", "-u", unit])
+    st = read_json(LAST, {})
+    log(f"result: {st.get('state')} ({st.get('health', '')})")
+    return 0 if st.get("state") == "done" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1419,12 +1419,89 @@ def email_taken(email, reg=None):
 CONF_VALUE_RE = re.compile(r"[A-Za-z0-9 ._:/@,+%=-]*")
 
 
+# NixOS: settings fixed by the system configuration (services.treehouse.settings). install.sh --state-only copies
+# them into a marked block at the end of sharedbox.conf, so every reader sees them and they win (the last line of
+# a key wins); set_config refuses to change them. docs/nixos.md section 5.
+NIX_SETTINGS = os.environ.get("TREEHOUSE_NIX_SETTINGS", "/etc/treehouse/settings.conf")
+NIX_BLOCK_START = "# ---- set by the NixOS configuration (services.treehouse.settings); change them there ----"
+NIX_BLOCK_END = "# ---- end of the NixOS settings ----"
+
+
+class LockedSetting(ValueError):
+    """A setting the machine's NixOS configuration fixes."""
+
+
+def nix_settings(path=None):
+    """KEY -> value of the settings the NixOS configuration fixes ({} elsewhere)."""
+    out = {}
+    try:
+        with open(path or NIX_SETTINGS) as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    out[k.strip()] = v.strip()
+    except OSError:
+        pass
+    return out
+
+
+def write_nix_block(path=None, settings_path=None):
+    """Rewrite the NixOS block at the end of sharedbox.conf from the settings file (removed when empty)."""
+    path = path or CONF_PATH
+    d, base = os.path.split(path)
+    with file_lock(os.path.join(d, "." + base + ".lock"), wait=120):   # the same lock as set_config
+        _write_nix_block(path, nix_settings(settings_path))
+
+
+def _write_nix_block(path, fixed):
+    try:
+        with open(path) as f:
+            lines = f.read().splitlines()
+        st = os.stat(path)
+        mode, owner = st.st_mode & 0o7777, (st.st_uid, st.st_gid)
+    except FileNotFoundError:
+        lines, mode, owner = [], 0o644, None
+    out, inside = [], False
+    for line in lines:
+        if line == NIX_BLOCK_START:
+            inside = True
+        elif line == NIX_BLOCK_END:
+            inside = False
+        elif not inside:
+            out.append(line)
+    while out and out[-1] == "":
+        out.pop()
+    if fixed:
+        out += ["", NIX_BLOCK_START] + [f"{k}={v}" for k, v in fixed.items()] + [NIX_BLOCK_END]
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=".tmp-conf-")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write("\n".join(out) + "\n")
+        os.chmod(tmp, mode)
+        if owner and os.geteuid() == 0:
+            os.chown(tmp, *owner)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def set_config(updates, path=None):
     """Set KEY=VALUE lines in sharedbox.conf in place: comments, order and other keys are kept. The first
     KEY= line is rewritten (later duplicates dropped, since the last one would win); new keys are appended.
     Atomic, and the file keeps its mode and owner. One writer at a time (a 0600 lock file next to it): the admin
-    daemon, fed-sync and a hand-over's jobs all write it, and a lost write could leave two main machines or none."""
+    daemon, fed-sync and a hand-over's jobs all write it, and a lost write could leave two main machines or none.
+    Keys the NixOS configuration fixes are refused."""
     path = path or CONF_PATH
+    locked = sorted(k for k in updates if k in nix_settings())
+    if locked:
+        raise LockedSetting(f"{', '.join(locked)} {'is' if len(locked) == 1 else 'are'} set by this machine's "
+                            "NixOS configuration (services.treehouse.settings in /etc/nixos/treehouse.nix); "
+                            "change it there")
     for k, v in updates.items():
         if not re.fullmatch(r"[A-Z][A-Z0-9_]*", k) or not CONF_VALUE_RE.fullmatch(str(v)):
             raise ValueError(f"refusing to write {k}: unexpected characters in the value")

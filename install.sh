@@ -9,6 +9,7 @@
 #   sudo ./install.sh --apply --no-tools   skip installing agents/toolchains (sharedbox-tools install later)
 #   sudo ./install.sh --apply --mail-to you@gmail.com   where weekly health reports + alerts go
 #   sudo ./install.sh --apply --take-over-public-site   run the public site here though another machine runs it
+#   install.sh --apply --state-only      NixOS only (the module runs it): state, not files or packages (docs/nixos.md)
 #
 # This script never restarts or reconfigures sshd, tailscaled or the firewall, and never restarts networking. The
 # one network change: Wi-Fi moves from netplan's single-dongle config to treehouse's any-dongle one (sharedbox-netguard
@@ -25,6 +26,7 @@ export PYTHONDONTWRITEBYTECODE=1
 APPLY=0
 ADMINS=""
 TOOLS=1
+STATE_ONLY=0   # --state-only: NixOS, where the package and the module provide files and units (docs/nixos.md)
 PROFILE=""
 MAIL_TO=""
 TAKE_OVER=()   # --take-over-public-site: start the tunnel connector here even though another machine runs it
@@ -33,6 +35,7 @@ while [[ $# -gt 0 ]]; do
         --apply) APPLY=1 ;;
         --admins) ADMINS=$2; shift ;;
         --no-tools) TOOLS=0 ;;
+        --state-only) STATE_ONLY=1; TOOLS=0 ;;
         --tools) PROFILE=$2; shift
                  [[ $PROFILE == full || $PROFILE == minimal ]] || { echo "--tools: full or minimal" >&2; exit 2; } ;;
         --mail-to) MAIL_TO=$2; shift ;;
@@ -102,6 +105,11 @@ python3 -c 'import sys; sys.exit(sys.version_info < (3, 12))' \
 DISTRO_FAMILY=unknown
 eval "$(python3 -I "$SRC/lib/sbdistro.py" shell)"
 python3 -I "$SRC/lib/sbdistro.py" preflight
+if [[ $DISTRO_FAMILY == nixos && $STATE_ONLY == 0 ]]; then
+    echo "On NixOS treehouse is a NixOS module, not installed with this script: see docs/nixos.md" >&2
+    echo "(sudo nix run github:mh-anwar/treehouse#setup)" >&2
+    exit 1
+fi
 [[ $DISTRO_FAMILY != unknown ]] || warn "unsupported distro: package installs (sharedbox-tools, smartmontools) will fail; install them yourself"
 # Where treehouse's own systemd units live and how they are enabled (lib/sbunits.py): /etc/systemd/system +
 # systemctl enable everywhere, except on NixOS (that directory is generated and read-only there): units in
@@ -168,6 +176,14 @@ getent passwd "$SHARED_USER" >/dev/null || do_ useradd --system --no-create-home
     --shell /usr/sbin/nologin --gid "$SHARED_GROUP" "$SHARED_USER"
 
 # ---------- files ----------
+if [[ $STATE_ONLY == 1 ]]; then
+say "files: from the NixOS package (state only)"
+do_ install -d -m 755 "$ETC"
+# settings fixed by the NixOS configuration: a marked block at the end of sharedbox.conf, so every reader
+# (Python, the shell helpers, this script) sees them and the last one wins (lib/sbcommon.py write_nix_block)
+[[ -e $ETC/sharedbox.conf ]] || do_ install -m 644 "$SRC/etc/sharedbox.conf" "$ETC/sharedbox.conf"
+do_ env SHAREDBOX_CONF="$ETC/sharedbox.conf" PYTHONPATH="$SRC/lib" python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import sbcommon; sbcommon.write_nix_block()' "$SRC/lib"
+else
 say "files"
 do_ install -d -m 755 "$LIB" "$SHARE" "$ETC"
 # every module in lib/ (a list here once missed a new one, and `box` failed on import)
@@ -245,8 +261,9 @@ fi
 # systemd-networkd runs the network and NetworkManager doesn't (NetworkManager handles replugging itself).
 # `networkctl reload` only picks up the new file; netplan's files naming an interface still win, so nothing changes
 # for a running link until wifi-setup (part 2) moves the Wi-Fi over.
+fi   # STATE_ONLY
 NETWORKD=0
-if [[ $DISTRO_FAMILY != nixos ]] && command -v networkctl >/dev/null 2>&1 && systemctl is-active --quiet systemd-networkd \
+if [[ $STATE_ONLY == 0 && $DISTRO_FAMILY != nixos ]] && command -v networkctl >/dev/null 2>&1 && systemctl is-active --quiet systemd-networkd \
     && ! systemctl is-active --quiet NetworkManager; then NETWORKD=1; fi
 if [[ $NETWORKD == 1 ]]; then
     do_ install -d -m 755 "$ETC/wifi" /etc/systemd/network
@@ -373,6 +390,9 @@ fi
 
 # ---------- cron/at ----------
 # cron/at sessions skip pam_systemd, so friends' jobs would run outside their slice limits.
+if [[ $DISTRO_FAMILY == nixos ]]; then
+    say "cron/at: none on NixOS (services.cron stays off)"
+else
 say "cron/at: only root and admins may schedule jobs"
 CRON_USERS=$(echo root "$(conf_get ADMIN_USERS)" "$ADMINS" | tr ', ' '\n\n' | sed '/^$/d' | sort -u)
 for f in /etc/cron.allow /etc/at.allow; do
@@ -391,6 +411,7 @@ for u in $(echo "$(conf_get ADMIN_USERS)" "$ADMINS" | tr ', ' '\n\n' | sed '/^$/
         || warn "couldn't keep $u's servers running from boot (loginctl enable-linger failed)"
 done
 
+fi   # cron/at
 # ---------- tools ----------
 if [[ $TOOLS == 1 ]]; then
     if [[ $DISTRO_FAMILY == nixos ]]; then
@@ -456,8 +477,11 @@ for u in sharedbox-guard.timer sharedbox-t3-naps.timer; do
     fi
 done
 do_ install -d -m 755 "$UNIT_DIR"
-for u in "$SRC"/systemd/*; do do_ install -m 644 "$u" "$UNIT_DIR/$(basename "$u")"; done
+if [[ $STATE_ONLY == 0 ]]; then
+    for u in "$SRC"/systemd/*; do do_ install -m 644 "$u" "$UNIT_DIR/$(basename "$u")"; done
+fi
 do_ systemctl daemon-reload
+if [[ $DISTRO_FAMILY != nixos ]]; then   # NixOS: systemd-oomd and its limits are in the module (nix/parts/memory.nix)
 # systemd-oomd: when memory really runs out it stops the process group causing it, instead of everyone's programs
 # stalling (each account's slice asks for it in its drop-in). Ubuntu's package also turns it on for every user@
 # service at 50%, which stops heavy builds too early: same limit as the slices instead.
@@ -479,8 +503,9 @@ if ! command -v oomctl >/dev/null; then
 fi
 # equal limits for every account, the owner's included (16G guaranteed RAM, no CPU cap, equal weight): rewrite
 # every slice drop-in, and drop what older versions left (OOM preference for friends, the guard's runtime values)
+fi   # oomd
 do_ "$LIB/sharedbox-admin" reapply >/dev/null
-if command -v oomctl >/dev/null; then
+if [[ $DISTRO_FAMILY != nixos ]] && command -v oomctl >/dev/null; then
     sb_enable systemd-oomd.service 2>/dev/null || true
     do_ systemctl restart systemd-oomd.service || warn "systemd-oomd didn't start; see journalctl -u systemd-oomd"
 fi

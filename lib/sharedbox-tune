@@ -3532,6 +3532,16 @@ def apply_policy_rc_d():
             else "package installs: nothing left over")
 
 
+# On NixOS these are the NixOS module's job (nix/parts/*.nix): the files they would write are generated and
+# read-only there, or they configure apt, GRUB or AppArmor, which a NixOS machine doesn't have.
+NIXOS_CONFIG_STEPS = {
+    "apply_swap", "apply_zswap", "apply_watchdog", "<lambda>", "apply_kvm_rule", "apply_mitigations",
+    "apply_kdump", "apply_sata_lpm", "apply_journald", "apply_nic", "apply_nofile", "apply_ssh", "apply_oom_keep",
+    "apply_git", "apply_snap", "apply_updates", "apply_wifi_power", "apply_t3_browser", "apply_hand_made_setup",
+    "apply_policy_rc_d", "apply_tailscale_autoupdate",
+}
+
+
 def cmd_apply(a):
     if os.geteuid() != 0:
         sys.exit("sharedbox-tune apply: needs root (install.sh and sharedbox-tune.service run it)")
@@ -3542,7 +3552,11 @@ def cmd_apply(a):
              apply_lru_ttl, apply_governor, apply_thp_defrag, apply_snap, apply_jobs, apply_updates,
              apply_wifi_power, apply_t3_browser, apply_hand_made_setup, apply_policy_rc_d, apply_firmware,
              apply_console_blank, apply_pci_pm, apply_tailscale_autoupdate)
+    nixos = sbunits is not None and sbunits.dropin_mode()
     for step in steps:
+        if nixos and getattr(step, "__name__", "") in NIXOS_CONFIG_STEPS:
+            print(f"{step.__name__[len('apply_'):]}: set by the NixOS configuration (treehouse's module)")
+            continue
         try:
             print(step())
         except (OSError, subprocess.SubprocessError) as e:
