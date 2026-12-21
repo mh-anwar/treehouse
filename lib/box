@@ -1911,7 +1911,7 @@ def record_doc():
     if not isinstance(doc, dict) or not doc.get("machines"):
         sys.exit("No machine records here yet: they're written every 5 minutes once treehouse is up to date on this "
                  "machine. Try again in a few minutes.")
-    return doc
+    return sbrecord.with_heard(doc, sb.read_json(sbrecord.heard_path(sb.STATE_DIR), None))
 
 
 def cmd_record(a):

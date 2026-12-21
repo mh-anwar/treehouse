@@ -600,9 +600,11 @@ all` everything; `--json` for scripts. `box machines record NAME` is the same.
 - Friends see every machine they have an account on, without serial numbers, network card addresses, the Wi-Fi
   name, other devices or other people's servers; their own servers and laptops are in it. The owner sees all.
 - How it travels: each machine makes its record once a day, and at once after a restart or when its drives,
-  startup files, role or the list of machines change. It goes out with the signed list of accounts the machines
-  already swap every 5 minutes (that is also how "not heard from" is known); each machine keeps the last copy it
-  got. The records are also in the hourly backup.
+  startup files, role or the list of machines change. The friend-level part goes out with the signed list of
+  accounts the machines already swap every 5 minutes (that is also how "not heard from" is known); the full record
+  goes only machine to machine, asked for with a signed request whenever it changed, and is kept where no account
+  can read it (each account reads only its own view). Each machine keeps the last copy it got. The records are
+  also in the hourly backup.
 - Laptops: every machine already sees the laptops on the tailnet (address, system, last seen). For more, and for a
   copy that's there even when every machine is down, `box laptop setup` prints a prompt for the laptop's own
   agent: it collects the laptop's facts (model, serial number, drive, encryption, battery, no secrets) and sends

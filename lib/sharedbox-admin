@@ -3505,6 +3505,8 @@ def fed_apply_accounts(cfg, st, doc, peers=None):
 
 
 RECORD_SELF = os.path.join(sb.STATE_DIR, sbrecord.REL, "self.json")
+RECORD_PEERS = os.path.join(sb.STATE_DIR, sbrecord.REL, "peers.json")   # root 0600: the others' full records
+RECORD_RETRY_S = 1800   # a full record that couldn't be fetched is asked for again after this
 
 
 def record_self(cfg, me, my_role):
@@ -3551,18 +3553,65 @@ def record_self(cfg, me, my_role):
         return None
 
 
+def record_here():
+    """`record` asked by root on another machine (signed, checked in handle_peer_power): this machine's full
+    record, as its roster's record_sha names it."""
+    rec = sb.read_json(RECORD_SELF, None)
+    if not isinstance(rec, dict):
+        return {"ok": False, "error": "no record yet"}
+    return {"ok": True, "record": rec, "sha": sbrecord.digest(rec)}
+
+
+def record_full(cfg, peer, d, peers, now):
+    """The full record of `peer` (lib/sbrecord.py): the copy kept in peers.json while its roster's record_sha
+    matches; else asked for with a signed request (only while that machine answers, and not again for
+    RECORD_RETRY_S after a failure); else the last full copy kept (older, but complete). None when there is none."""
+    want = d.get("record_sha")
+    have = peers.get(peer) if isinstance(peers.get(peer), dict) else {}
+    if want and have.get("sha") == want or not want:
+        return sbrecord.clean_record(have.get("record"), peer)
+    answering = now - float(d.get("ts") or 0) <= sbfed.OFFLINE_S
+    if answering and now - float(have.get("tried") or 0) > RECORD_RETRY_S:
+        res = power_ask(cfg, peer, "record", timeout=15, max_bytes=sbrecord.MAX_RECORD_BYTES * 2 + (8 << 10))
+        raw = res.get("record") if res.get("ok") else None
+        r = sbrecord.clean_record(raw, peer)
+        if r:
+            # kept under the digest its roster names (even if it changed since: the next roster says so)
+            peers[peer] = {"sha": want, "record": r, "got": int(now)}
+            return r
+        have["tried"] = int(now)
+        peers[peer] = have
+        print(f"fed-sync: {peer}'s full record: {res.get('error') or 'not a record'}", file=sys.stderr)
+    return sbrecord.clean_record(have.get("record"), peer)
+
+
 def records_publish(cfg, me, mine, docs):
-    """Every account's view of every machine's record: this machine's own, plus the last good copy from each
-    other machine's roster (kept after that machine goes down, which is when it's needed)."""
+    """Every account's view of every machine's record: this machine's own, plus for each other machine its full
+    record (fetched by root, kept in peers.json) or, without one, the friend-level copy in its roster. Both are
+    kept after that machine goes down, which is when they're needed."""
     if os.geteuid() != 0:
         return
     try:
         now = time.time()
         recs = {me: (now, mine)} if mine else {}
+        peers = sb.read_json(RECORD_PEERS, {}) or {}
+        if not isinstance(peers, dict):
+            peers = {}
+        before = json.dumps(peers, sort_keys=True)
         for peer, d in (docs or {}).items():
-            r = sbrecord.clean_record((d or {}).get("record"), peer)
-            if r and peer != me:
-                recs[peer] = (int(d.get("ts") or 0), r)
+            if peer == me or not isinstance(d, dict):
+                continue
+            try:  # one machine's odd record never stops the others' views
+                r = record_full(cfg, peer, d, peers, now) or sbrecord.clean_record(d.get("record"), peer)
+                if r:
+                    sbrecord.view(r, "", False)  # the shape every view needs
+                    recs[peer] = (int(d.get("ts") or 0), r)
+            except Exception as e:  # noqa: BLE001
+                print(f"fed-sync: {peer}'s record: {e!r}", file=sys.stderr)
+        peers = {p: v for p, v in peers.items() if p in (docs or {}) and p != me}
+        if json.dumps(peers, sort_keys=True) != before:
+            os.makedirs(os.path.dirname(RECORD_PEERS), mode=0o755, exist_ok=True)
+            sb.write_json(RECORD_PEERS, peers, mode=0o600)
         owners = set(sb.admin_users(cfg))
         owner = sb.owner_account(cfg)
         if owner:
@@ -3636,8 +3685,18 @@ def fed_sync(cfg, a=None):
             sbpower.write_power(POWER_FILE, cur.get("machines") or {}, my_holds)
     hs = handover_state()
     my_record = record_self(cfg, me, my_role)
+    # rosters are readable by every account here and on the other machines: only the friend-level copy goes in,
+    # with the full record's digest; root on the others fetches the full one with a signed request (record_full)
     doc = sbfed.build_roster(me, my_role, users, time.time_ns() // 1_000_000, now, host_key, fed_local_packages(),
-                             power, my_holds, roster_handover(hs), public=public_tunnel(cfg), record=my_record)
+                             power, my_holds, roster_handover(hs), public=public_tunnel(cfg),
+                             record=sbrecord.public_copy(my_record),
+                             record_sha=sbrecord.digest(my_record) if my_record else "")
+    why = "this machine's record is too big for its roster: the others get only its full record" \
+        if my_record and "record" not in doc else ""
+    if st["applied"].get("record_too_big", "") != why:
+        if why:
+            fed_log(st, why)
+        st["applied"]["record_too_big"] = why
     os.makedirs(os.path.dirname(FED_ROSTER), exist_ok=True)
     with fed_lock(120) as got:  # a hand-over may have changed the role since this run started: then it wrote it
         if not got or sbfed.role(sb.load_config()) != my_role or handover_state() != hs:
@@ -4861,7 +4920,7 @@ def power_clear_hold(name, now=None):
             sbpower.write_power(POWER_FILE, d.get("machines") or {}, holds)
 
 
-def power_ask(cfg, peer, op, args=None, by="", timeout=20):
+def power_ask(cfg, peer, op, args=None, by="", timeout=20, max_bytes=sbpower.MAX_BYTES):
     """Ask root on another machine (signed with this machine's roster key); its answer, or {ok: False, error}."""
     boxes = sb.boxes(cfg)
     me = fed_me(cfg)
@@ -4874,7 +4933,8 @@ def power_ask(cfg, peer, op, args=None, by="", timeout=20):
         w = sbfed.wire(doc, FED_KEY, sbpower.NAMESPACE)
     except (RuntimeError, OSError, subprocess.SubprocessError) as e:
         return {"ok": False, "error": f"couldn't sign the request: {e}"}
-    res = sbpower.post(boxes[peer], cfg.get("WEB_PORT", "8090"), w, timeout=timeout)
+    res = sbpower.post(boxes[peer], cfg.get("WEB_PORT", "8090"), w, timeout=timeout,
+                       **({"max_bytes": max_bytes} if max_bytes != sbpower.MAX_BYTES else {}))
     if not res.get("ok") and res.get("error"):
         res["error"] = f"{peer}: {res['error']}"
     return res
@@ -5035,6 +5095,8 @@ def handle_peer_power(cfg, rid, req):
         return main_check_here(cfg)
     if op == "take-main":
         return fed_take_main(cfg, frm, args, by)
+    if op == "record":
+        return record_here()
     if op == "hold":
         box = str(args.get("box") or "")
         if box != frm and box not in boxes:

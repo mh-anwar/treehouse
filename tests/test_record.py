@@ -3,6 +3,7 @@ the roster carrying a record. python3 -m unittest tests.test_record -v"""
 
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -164,9 +165,29 @@ class Views(unittest.TestCase):
         self.assertEqual([(x["account"], x["name"]) for x in laps], [("alice", "alice-mbp")])  # newest once
         self.assertEqual(r.laptops_of(docs["ada"], "bob"), [])
 
+    def test_friend_never_sees_backup_folder(self):
+        rec = record(treehouse={"backup": {"where": "sftp:ada@nas.example.net:/srv/b", "error": "at /srv/b: denied",
+                                           "last_ok": NOW}, "backup_repo": "sftp:ada@nas.example.net:/srv/b"})
+        v = r.view(rec, "alice", False)
+        self.assertNotIn("/srv/b", json.dumps(v))
+        self.assertTrue(any("backed up hourly (" in s for s in r.recovery(v, [], True)))
+        self.assertEqual(r.view(record(), "alice", False)["treehouse"]["backup"]["where"], "oakbox")
+
+    def test_bad_peer_record_never_breaks_views(self):
+        bad = {"v": 1, "machine": "oakbox", "hardware": ["x"], "drives": "y", "network": {"interfaces": [1, {"ipv4": 5}]},
+               "about": {"os": "a\n`rm -rf`", "nested": {"x": 1}}, "fstab": [{"where": "/"}], "devices": [{}],
+               "accounts": {"alice": {"servers": "z", "laptops": [{"name": "m", "ts": float("inf")}]}, "../x": {}}}
+        c = r.clean_record(bad, "oakbox")
+        self.assertNotIn("hardware", c)
+        self.assertNotIn("\n", c["about"]["os"])
+        self.assertNotIn("`", c["about"]["os"])
+        v = r.view(c, "alice", False)
+        self.assertEqual(v["accounts"]["alice"]["laptops"][0]["name"], "m")
+        r.render({"machines": {"oakbox": {"ts": 0, "record": c}}}, "oakbox", now=NOW)
+
     def test_clean_record(self):
         rec = record()
-        self.assertIs(r.clean_record(rec, "birchbox"), rec)
+        self.assertEqual(r.clean_record(rec, "birchbox"), rec)
         self.assertIsNone(r.clean_record(rec, "oakbox"))  # signed for another machine
         self.assertIsNone(r.clean_record({"v": 99, "machine": "birchbox"}, "birchbox"))
         self.assertIsNone(r.clean_record("x", "birchbox"))
@@ -223,9 +244,14 @@ class Text(unittest.TestCase):
 
 
 class Roster(unittest.TestCase):
-    def test_roster_carries_record(self):
-        doc = sbfed.build_roster("birchbox", "primary", {}, 1, NOW, record=record())
+    def test_roster_carries_only_friend_copy(self):
+        rec = record()
+        doc = sbfed.build_roster("birchbox", "primary", {}, 1, NOW, record=r.public_copy(rec), record_sha=r.digest(rec))
         self.assertEqual(doc["record"]["machine"], "birchbox")
+        self.assertEqual(doc["record_sha"], r.digest(rec))
+        text = json.dumps(doc)  # rosters are readable by every account on every machine
+        for secret in ("HWSERIAL", "SER123", "aa:bb:cc", "HomeNet", "alice api", "alice-mbp", "UUID=1111"):
+            self.assertNotIn(secret, text)
         ok, why = sbfed.check_roster(doc, "birchbox", 0, NOW)
         self.assertTrue(ok, why)
 
@@ -234,9 +260,12 @@ class Roster(unittest.TestCase):
         self.assertNotIn("record", sbfed.build_roster("birchbox", "primary", {}, 1, NOW, record=big))
 
     def test_build_shrinks(self):
+        srv = [{"name": f"s{i}", "about": "a" * 200, "exec": "e" * 300, "workdir": "w" * 200} for i in range(60)]
         rec = record(devices=[{"name": "d" * 60, "ips": ["100.64.0.1"]}] * 40,
-                     fstab=[{"what": "x" * 120, "where": "/", "fstype": "ext4", "options": "o" * 120}] * 40)
-        self.assertLessEqual(len(json.dumps(rec)), r.MAX_RECORD_BYTES * 2)
+                     fstab=[{"what": "x" * 120, "where": "/", "fstype": "ext4", "options": "o" * 120}] * 40,
+                     accounts={f"u{i}": {"role": "friend", "servers": srv} for i in range(20)})
+        self.assertLessEqual(len(json.dumps(rec)), r.MAX_RECORD_BYTES)
+        self.assertIn("servers' commands and folders", rec["trimmed"])
 
 
 class Files(unittest.TestCase):
@@ -274,6 +303,21 @@ class Files(unittest.TestCase):
         self.assertEqual(a["laptops"][0]["name"], "mbp")
 
 
+class Slow(unittest.TestCase):
+    def test_sleeping_drive_left_asleep_and_failing_one_read(self):
+        seen = []
+
+        def run_rc(argv, timeout):
+            seen.append(argv)
+            if argv[-1] == "/dev/sda":
+                return 2, "Device is in STANDBY mode, exit(2)\n"
+            return 8 | 64, "SMART overall-health self-assessment test result: FAILED!\n"  # failing: still read
+        with tempfile.TemporaryDirectory() as boot:
+            out = r.collect_slow([{"dev": "/dev/sda"}, {"dev": "/dev/sdb"}], boot, run_rc=run_rc)
+        self.assertTrue(all(a[1:3] == ["-n", "standby"] for a in seen))
+        self.assertEqual(out["smart"], {"/dev/sdb": {"health": "FAILED!"}})
+
+
 class Daily(unittest.TestCase):
     def test_every(self):
         self.assertEqual(r.every_s({}), 86400)
@@ -288,6 +332,43 @@ class Daily(unittest.TestCase):
             self.assertNotEqual(k1, r.change_key({"BOXES": "a=1 b=2"}, "a", "secondary", False, d))
             open(os.path.join(d, "initrd.img-7.1"), "w").close()  # a new startup file: made again at once
             self.assertNotEqual(k1, r.change_key({"BOXES": "a=1 b=2"}, "a", "primary", False, d))
+
+    def test_slow_key_same_in_another_process(self):
+        with tempfile.TemporaryDirectory() as d:
+            open(os.path.join(d, "initrd.img-7.0"), "w").close()
+            code = f"import sys; sys.path.insert(0, {os.path.join(ROOT, 'lib')!r}); import sbrecord; " \
+                   f"print(sbrecord.slow_key({d!r}))"
+            keys = {subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True,
+                                   env=dict(os.environ, PYTHONHASHSEED=str(seed))).stdout for seed in (1, 2)}
+            self.assertEqual(keys, {r.slow_key(d) + "\n"})
+
+
+class Views2(unittest.TestCase):
+    def test_views_not_rewritten_for_new_times(self):
+        class SB:
+            writes = []
+
+            @staticmethod
+            def read_json(path, default=None):
+                try:
+                    with open(path) as f:
+                        return json.load(f)
+                except OSError:
+                    return default
+
+            @classmethod
+            def write_json(cls, path, data, mode=0o644, owner=None):
+                cls.writes.append(os.path.basename(path))
+                with open(path, "w") as f:
+                    json.dump(data, f)
+        ids = {"alice": (os.getuid(), os.getgid())}
+        with tempfile.TemporaryDirectory() as d:
+            for t in (NOW, NOW + 300):
+                docs = r.views("birchbox", {"birchbox": (t, record()), "oakbox": (t - 5, record())}, ["alice"], set(), t)
+                r.write_views(SB, d, docs, set(), ids)
+            self.assertEqual(SB.writes.count("view-alice.json"), 1)
+            doc = r.with_heard(SB.read_json(r.view_path(d, "alice")), SB.read_json(r.heard_path(d)))
+            self.assertEqual(doc["machines"]["oakbox"]["ts"], NOW + 295)
 
 
 if __name__ == "__main__":

@@ -5,15 +5,23 @@ IDs and health, how it boots (and which drives its startup files wait for), its 
 to get in, its role, where its backups go, every account's servers, the other devices on the tailnet (laptops,
 phones) and the laptop reports people sent with `box laptop report`.
 
-How it travels: root's fed-sync (every 5 minutes) puts the record into this machine's signed roster. The record
-itself is made once a day (RECORD_EVERY_HOURS), and at once when the machine changes (change_key: a restart, a
-startup file or drive, its role, the machine list); in between the saved one is sent again
-(lib/sbfed.py), so every other machine keeps the last good copy of every record, including the record of a
-machine that just went down. Then it writes, under STATE_DIR/records/:
+How it travels: the record is made once a day (RECORD_EVERY_HOURS), and at once when the machine changes
+(change_key: a restart, a startup file or drive, its role, the machine list). Rosters (lib/sbfed.py) are readable
+by every account on every machine, so root's fed-sync (every 5 minutes) puts only the friend-level copy (public_copy:
+no serial numbers, card addresses, Wi-Fi name, fstab, devices or accounts) and the full record's digest into this
+machine's signed roster. Root on each other machine fetches the full record only when that digest changes, with a
+request signed by its own root-only roster key (sbpower op "record", the same channel as turning machines on and
+off: checked signature, sender address, time and nonce; the answer goes only to root via sharedbox-web). So every
+other machine keeps the last good copy of every full record, including the record of a machine that just went
+down; when the full one can't be had, the friend-level copy from the roster stands in. Then it writes, under
+STATE_DIR/records/:
   self.json         root 0600: this machine's full record (also in the hourly backup)
+  peers.json        root 0600: the other machines' full records as fetched ({name: {"sha", "record", "got"}})
   slow.json         root 0600: the slow facts (drive health, startup files), refreshed hourly or when they change
+  heard.json        0644: when each machine was last heard from ({"ts", "machines": {name: ts}}), every 5 minutes
   view-<user>.json  0640 root:<user's group>: what that account may read, for every machine:
-                    {"v", "here", "ts", "machines": {name: {"ts", "here", "record"}}}
+                    {"v", "here", "ts", "machines": {name: {"ts", "here", "record"}}}; rewritten only when a
+                    record in it changes (the times come from heard.json: with_heard)
                     The owner's accounts get everything. A friend gets the machine itself (no serial numbers,
                     network card addresses, Wi-Fi name, fstab or other people's servers) plus their own servers
                     and laptops.
@@ -24,6 +32,7 @@ which also keeps a copy of every record on the laptop (so they're there when eve
 Pure logic plus small I/O helpers that take their inputs explicitly, so it's unit-testable. Stdlib only.
 """
 
+import hashlib
 import json
 import os
 import re
@@ -67,13 +76,19 @@ def _read(path, n=4096):
 
 
 def _run(argv, timeout=20):
+    rc, out = _run_rc(argv, timeout)
+    return out if rc == 0 else ""
+
+
+def _run_rc(argv, timeout=20):
+    """(exit status, stdout); (-1, "") when it can't run."""
     if not shutil.which(argv[0]):
-        return ""
+        return -1, ""
     try:
         r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
-        return r.stdout if r.returncode == 0 else ""
+        return r.returncode, r.stdout
     except (OSError, subprocess.TimeoutExpired):
-        return ""
+        return -1, ""
 
 
 def _json(text, default=None):
@@ -295,7 +310,12 @@ def clean_laptop(d, now=None):
     out = {k: clean(d.get(k), n) for k, n in LAPTOP_KEYS.items() if d.get(k) not in (None, "")}
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}", out.get("name", "")):
         return None
-    out["ts"] = int(d.get("ts") or now or time.time()) if isinstance(d.get("ts", 0), (int, float)) else int(now or time.time())
+    ts = d.get("ts")
+    try:  # a laptop file is the account's own: Infinity or NaN must not break root's record
+        out["ts"] = int(ts if isinstance(ts, (int, float)) and not isinstance(ts, bool) and 0 < ts < 1 << 40
+                        else now or time.time())
+    except (TypeError, ValueError, OverflowError):
+        out["ts"] = int(time.time())
     return out
 
 
@@ -315,7 +335,7 @@ def build(me, role, facts, now):
     accts = {}
     for name, a in sorted((facts.get("accounts") or {}).items()):
         if NAME_RE.fullmatch(name) and isinstance(a, dict):
-            accts[name] = {"role": clean(a.get("role"), 16), "servers": [s for s in a.get("servers") or [] if isinstance(s, dict)][:60],
+            accts[name] = {"role": clean(a.get("role"), 16), "servers": [dict(s) for s in a.get("servers") or [] if isinstance(s, dict)][:60],
                            "containers": [clean(c, 80) for c in a.get("containers") or []][:40],
                            "t3_port": a.get("t3_port") if isinstance(a.get("t3_port"), int) else None,
                            "home_box": clean(a.get("home_box"), 63)}
@@ -323,24 +343,127 @@ def build(me, role, facts, now):
             if laps:
                 accts[name]["laptops"] = laps[:MAX_LAPTOPS]
     rec["accounts"] = accts
-    # keep the roster small: drop the bulkiest optional parts first if a machine is unusually big
-    for k in ("devices", "fstab", "mounts"):
+    # keep it small (it travels between machines): drop the bulkiest optional parts first, then cut the accounts'
+    # servers down step by step; what was left out is said in the record
+    trimmed = []
+    for k, what in (("devices", "the other devices on the tailnet"), ("fstab", "what is mounted at start"),
+                    ("mounts", "free space")):
         if len(json.dumps(rec)) <= MAX_RECORD_BYTES:
             break
-        rec.pop(k, None)
+        if rec.pop(k, None) is not None:
+            trimmed.append(what)
+    for step, what in (("exec", "servers' commands and folders"), ("short", "servers past the first 10 per account"),
+                       ("laptops", "laptop reports"), ("servers", "every account's servers and containers")):
+        if len(json.dumps(rec)) <= MAX_RECORD_BYTES:
+            break
+        for a in accts.values():
+            if step == "exec":
+                for s in a["servers"]:
+                    s.pop("exec", None)
+                    s.pop("workdir", None)
+            elif step == "short":
+                a["servers"], a["containers"] = a["servers"][:10], a["containers"][:10]
+            elif step == "laptops":
+                a.pop("laptops", None)
+            else:
+                a["servers"], a["containers"] = [], []
+        trimmed.append(what)
+    if trimmed:
+        rec["trimmed"] = trimmed
     return rec
 
 
+def digest(rec):
+    """A stable digest of a record (the roster says it, so the others fetch the full record only when it changed)."""
+    return hashlib.sha256(json.dumps(rec, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def public_copy(rec):
+    """What goes into the roster, which every account on every machine can read: the friend-level view with no
+    account in it."""
+    return view(rec, "", False) if isinstance(rec, dict) else None
+
+
+# The shape view() and render() rely on. dict: flat {str: scalar}; {k: spec}: an object whose k has that shape
+# (other keys flat); [spec]: a list of that; str: one line of text. Anything else in a peer's record is dropped.
+_FLAT = dict
+_SHAPE = {
+    "about": _FLAT, "hardware": _FLAT,
+    "drives": [{"smart": _FLAT, "mounts": [str], "parts": [{"mounts": [str]}]}],
+    "mounts": [_FLAT], "fstab": [_FLAT],
+    "boot": {"grub": _FLAT, "initrd": [{"waits": [str], "missing": [str]}], "efi": [str]},
+    "network": {"interfaces": [{"ipv4": [str], "ipv6": [str]}], "gateway": _FLAT, "dns": [str]},
+    "access": {"admins": [str], "host_keys": [str]},
+    "treehouse": {"backup": _FLAT, "keeps_backups_for": [str], "failed_units": [str]},
+    "devices": [{"ips": [str]}],
+    "trimmed": [str],
+}
+_ACCOUNT = {"servers": [_FLAT], "containers": [str]}
+
+
+_DROP = object()
+
+
+def _scalar(v):
+    if isinstance(v, str):
+        return clean(v, 600)
+    if v is None or isinstance(v, (bool, int, float)):
+        return v
+    return _DROP
+
+
+def _shape(v, spec):
+    """v made to fit spec (see _SHAPE), or _DROP."""
+    if spec is str:
+        return clean(v, 600) if isinstance(v, (str, int, float)) and not isinstance(v, bool) else _DROP
+    if isinstance(spec, list):
+        if not isinstance(v, list):
+            return _DROP
+        out = [_shape(x, spec[0]) for x in v[:64]]
+        return [x for x in out if x is not _DROP]
+    if not isinstance(v, dict):
+        return _DROP
+    sub = spec if isinstance(spec, dict) else {}
+    out = {}
+    for k, x in v.items():
+        if not isinstance(k, str):
+            continue
+        y = _shape(x, sub[k]) if k in sub else _scalar(x)
+        if y is not _DROP:
+            out[clean(k, 64)] = y
+    return out
+
+
 def clean_record(r, peer):
-    """A peer's record from its signed roster: right shape, signed for that machine, bounded size; else None."""
+    """A record another machine sent (its roster's copy, or the full one it gave root): signed for that machine,
+    bounded size, every section the shape view() and render() expect (a wrong one is dropped), every string one
+    clean line; else None. Never raises."""
     if not isinstance(r, dict) or r.get("v") != V or r.get("machine") != peer:
         return None
     try:
         if len(json.dumps(r)) > MAX_RECORD_BYTES * 2:
             return None
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return None
-    return r
+    out = {"v": V, "machine": peer}
+    for k, x in r.items():
+        if k in ("v", "machine", "accounts") or not isinstance(k, str):
+            continue
+        y = _shape(x, _SHAPE[k]) if k in _SHAPE else _scalar(x)
+        if y is not _DROP:
+            out[clean(k, 64)] = y
+    accts = {}
+    for name, raw in (r.get("accounts") if isinstance(r.get("accounts"), dict) else {}).items():
+        a = _shape(raw, _ACCOUNT) if isinstance(name, str) and NAME_RE.fullmatch(name) else _DROP
+        if a is _DROP:
+            continue
+        laps = [x for x in (clean_laptop(lp) for lp in (raw.get("laptops") if isinstance(raw.get("laptops"), list)
+                                                         else [])[:MAX_LAPTOPS * 2]) if x]
+        if laps:
+            a["laptops"] = laps[:MAX_LAPTOPS]
+        accts[name] = a
+    out["accounts"] = accts
+    return out
 
 
 def view(rec, account, owner):
@@ -367,6 +490,13 @@ def view(rec, account, owner):
     mine = (r.get("accounts") or {}).get(account)
     r["accounts"] = {account: mine} if mine else {}
     tr = r.get("treehouse") or {}
+    bk = tr.get("backup")
+    if isinstance(bk, dict) and bk:  # where: a folder or sftp:user@host:/path unless it's one of the machines
+        where = str(bk.get("where") or "")
+        if "backup_repo" in tr or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", where):
+            bk.pop("where", None)
+        bk.pop("error", None)
+        bk["set"] = True
     for k in ("backup_repo", "keeps_backups_for", "public_tunnel"):
         tr.pop(k, None)
     return r
@@ -400,8 +530,15 @@ def laptops_of(doc, account=None):
 
 # ---------- text ----------
 
+def _num(x):
+    try:
+        return float(x or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def size(n):
-    n = float(n or 0)
+    n = _num(n)
     for unit in ("B", "KB", "MB", "GB", "TB"):
         if n < 1000 or unit == "TB":
             return f"{n:.0f} {unit}" if unit in ("B", "KB", "MB") or n >= 100 else f"{n:.1f} {unit}"
@@ -410,11 +547,14 @@ def size(n):
 
 
 def when(ts):
-    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)) if ts else "never"
+    try:
+        return time.strftime("%Y-%m-%d %H:%M", time.localtime(_num(ts))) if _num(ts) > 0 else "never"
+    except (OverflowError, OSError, ValueError):
+        return "?"
 
 
 def ago(ts, now):
-    d = max(0, now - float(ts or 0))
+    d = max(0, now - _num(ts))
     for unit, n in (("d", 86400), ("h", 3600), ("m", 60)):
         if d >= n:
             return f"{int(d // n)}{unit} ago"
@@ -458,8 +598,9 @@ def recovery(rec, others, stale):
                      "(Advanced options); if it stops waiting for a drive, press `e`, add `rd.hostonly=0 fstab=0` "
                      "to the `linux` line and press Ctrl-X.")
     bk = tr.get("backup") or {}
-    if bk.get("where"):
-        steps.append(f"Its files are backed up hourly to {bk['where']} (last good one {when(bk.get('last_ok'))}). "
+    if bk.get("where") or bk.get("set"):
+        to = f" to {bk['where']}" if bk.get("where") else ""
+        steps.append(f"Its files are backed up hourly{to} (last good one {when(bk.get('last_ok'))}). "
                      "To rebuild it on new hardware: `box help backup`, \"Rebuilding a dead MACHINE\".")
     else:
         steps.append("It has no backup set up: whatever was only on its drives is lost with them.")
@@ -550,7 +691,7 @@ def render(doc, name, now=None, account=""):
             L.append(f"- EFI entry: {e}")
     if rec.get("fstab"):
         L += ["", "## Mounted at start (fstab)", ""]
-        L += [f"- {r['what']} on {r['where']} ({r['fstype']}, {r['options']})" for r in rec["fstab"]]
+        L += [f"- {r.get('what')} on {r.get('where')} ({r.get('fstype')}, {r.get('options')})" for r in rec["fstab"]]
     if net:
         L += ["", "## Network", ""]
         for i in net.get("interfaces") or []:
@@ -579,7 +720,7 @@ def render(doc, name, now=None, account=""):
         L += ["", "## treehouse", ""]
         bk = tr.get("backup") or {}
         if bk:
-            L.append(f"- Backups: hourly to {bk.get('where') or 'nowhere'}"
+            L.append("- Backups: hourly" + (f" to {bk['where']}" if bk.get("where") else "")
                      + (f" ({tr['backup_repo']})" if tr.get("backup_repo") and tr["backup_repo"] != bk.get("where") else "")
                      + f", last good {when(bk.get('last_ok'))}" + (f"; last error: {bk['error']}" if bk.get("error") else ""))
         if tr.get("keeps_backups_for"):
@@ -610,10 +751,12 @@ def render(doc, name, now=None, account=""):
     if rec.get("devices"):
         L += ["", "## Other devices on the tailnet (as this machine saw them)", ""]
         for d in rec["devices"]:
-            L.append(f"- {d['name'] if d['name'] != 'device-of-shared-to-user' else 'a device shared in'} ({d.get('os') or '?'}, {', '.join(d.get('ips') or [])}): "
+            L.append(f"- {d.get('name') if d.get('name') != 'device-of-shared-to-user' else 'a device shared in'} ({d.get('os') or '?'}, {', '.join(d.get('ips') or [])}): "
                      + ("online" if d.get("online") else f"last seen {d.get('last_seen') or '?'}")
                      + (f", {d['user']}" if d.get("user") else "")
                      + (f", key expires {d['key_expiry']}" if d.get("key_expiry") else ""))
+    if rec.get("trimmed"):
+        L += ["", "Left out to keep the record small: " + ", ".join(rec["trimmed"]) + "."]
     L += ["", f"Record taken {when(rec.get('ts'))} on {name}."]
     return "\n".join(L)
 
@@ -650,16 +793,19 @@ def summary(doc, now=None):
 
 # ---------- collection (root, on the machine itself) ----------
 
-def collect_slow(drive_list, boot_dir="/boot", run=_run):
-    """Drive health and what each startup file waits for: seconds of work, so cached (slow.json)."""
+def collect_slow(drive_list, boot_dir="/boot", run=_run, run_rc=_run_rc):
+    """Drive health and what each startup file waits for: seconds of work, so cached (slow.json). A drive that is
+    asleep is left asleep (`-n standby`) and left out here; collect() keeps its last health then."""
     out = {"smart": {}, "initrd": []}
-    if shutil.which("smartctl"):
-        for d in drive_list:
-            dev = d.get("dev") or ""
-            if re.fullmatch(r"/dev/[a-z0-9]+", dev):
-                s = smart(dev, run(["smartctl", "-H", "-A", dev], 30))
-                if s:
-                    out["smart"][dev] = s
+    for d in drive_list:  # (run_rc says -1 without smartctl)
+        dev = d.get("dev") or ""
+        if re.fullmatch(r"/dev/[a-z0-9]+", dev):
+            rc, text = run_rc(["smartctl", "-n", "standby", "-H", "-A", dev], 30)
+            # exit status bits 0-1: bad command line, couldn't open it, or it's asleep: nothing to read. The other
+            # bits (failing, old errors in its log) come with the full report, which is what's wanted then.
+            s = smart(dev, text) if rc >= 0 and not rc & 3 else {}
+            if s:
+                out["smart"][dev] = s
     try:
         files = sorted(f for f in os.listdir(boot_dir) if re.fullmatch(r"(initrd\.img|initramfs)-[^/]+?(\.img)?", f))
     except OSError:
@@ -679,7 +825,8 @@ def slow_key(boot_dir="/boot"):
                 parts.append(f"{f}:{int(os.lstat(os.path.join(d, f)).st_mtime)}")
         except OSError:
             pass
-    return str(hash("|".join(parts)) & 0xFFFFFFFF)
+    # hashlib, never hash(): str hashes differ in every process, and this key is compared across runs
+    return hashlib.sha1("|".join(parts).encode()).hexdigest()
 
 
 def every_s(cfg):
@@ -733,8 +880,14 @@ def collect(sb, cfg, me, role, state_dir, extra=None, now=None):
     slow_path = os.path.join(state_dir, REL, "slow.json")
     slow = sb.read_json(slow_path, {}) or {}
     key = slow_key()
-    if slow.get("key") != key or now - float(slow.get("ts") or 0) > SLOW_EVERY:
-        slow = {"key": key, "ts": int(now), **collect_slow(dl)}
+    if not isinstance(slow, dict):
+        slow = {}
+    if slow.get("key") != key or now - _num(slow.get("ts")) > SLOW_EVERY:
+        fresh = collect_slow(dl)
+        old = slow.get("smart") if isinstance(slow.get("smart"), dict) else {}
+        devs = {d["dev"] for d in dl}  # a sleeping drive keeps its last health
+        fresh["smart"] = {**{k: v for k, v in old.items() if k in devs}, **fresh["smart"]}
+        slow = {"key": key, "ts": int(now), **fresh}
         os.makedirs(os.path.dirname(slow_path), mode=0o755, exist_ok=True)
         sb.write_json(slow_path, slow, mode=0o600)
     for d in dl:
@@ -814,25 +967,31 @@ def collect(sb, cfg, me, role, state_dir, extra=None, now=None):
     return build(me, role, facts, now)
 
 
-def plain_dir(home, parts):
-    """home/parts... when no step below home is a symlink (root lists a friend's folders: never follow theirs)."""
-    path = home or ""
-    for part in parts:
-        path = os.path.join(path, part)
-        if os.path.islink(path) or not os.path.isdir(path):
-            return None
-    return path
+def plain_list(home, parts):
+    """The names in home/parts..., opened one step at a time with O_NOFOLLOW (root lists a friend's folders: a
+    symlink anywhere below home, even one swapped in while it looks, is never followed); [] when it can't."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(home or "/nonexistent", flags)
+    except OSError:
+        return []
+    try:
+        for part in parts:
+            nfd = os.open(part, flags | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = nfd
+        return os.listdir(fd)
+    except OSError:
+        return []
+    finally:
+        os.close(fd)
 
 
 def account_facts(name, uid, home, rec, running_items, server_meta_fn, read_owned_fn, role=""):
     """One account's part of the record (root reads its files with read_owned_fn: every step owned by uid)."""
     servers = []
-    unit_dir = plain_dir(home, [".config", "systemd", "user"])
-    try:
-        names = sorted(f[3:-8] for f in os.listdir(unit_dir or "/nonexistent")
-                       if f.startswith("sb-") and f.endswith(".service") and f not in ("sb-t3.service", "sb-t3-proxy.service"))
-    except OSError:
-        names = []
+    names = sorted(f[3:-8] for f in plain_list(home, [".config", "systemd", "user"])
+                   if f.startswith("sb-") and f.endswith(".service") and f not in ("sb-t3.service", "sb-t3-proxy.service"))
     live = {it.get("unit") for it in running_items or []}
     for n in names[:60]:
         m = server_meta_fn(home, n, uid) or {}
@@ -842,10 +1001,7 @@ def account_facts(name, uid, home, rec, running_items, server_meta_fn, read_owne
     containers = sorted({clean(x, 80) for it in running_items or [] if it.get("kind") in ("container", "database")
                          for x in (it.get("names") or [it.get("name")]) if x})
     laptops = []
-    try:
-        lap_names = sorted(os.listdir(plain_dir(home, [".config", "treehouse", "laptops"]) or "/nonexistent"))
-    except OSError:
-        lap_names = []
+    lap_names = sorted(plain_list(home, [".config", "treehouse", "laptops"]))
     for f in lap_names[:MAX_LAPTOPS * 2]:
         if not f.endswith(".json"):
             continue
@@ -866,15 +1022,20 @@ def write_views(sb, state_dir, docs, owners, uid_gid):
     os.makedirs(d, mode=0o755, exist_ok=True)
     os.chmod(d, 0o755)
     keep = set()
+    heard = {}
     for acct, doc in docs.items():
+        heard.update({n: m.get("ts") for n, m in (doc.get("machines") or {}).items()})
         if acct not in uid_gid or uid_gid[acct][1] is None:
             continue
         path = os.path.join(d, f"view-{acct}.json")
         keep.add(os.path.basename(path))
         old = sb.read_json(path, None)
-        if isinstance(old, dict) and {**old, "ts": 0} == {**json.loads(json.dumps(doc)), "ts": 0}:
-            continue  # nothing new: no write every 5 minutes
+        if isinstance(old, dict) and _no_ts(old) == _no_ts(json.loads(json.dumps(doc))):
+            continue  # no record in it changed: no write every 5 minutes (the times go to heard.json)
         sb.write_json(path, doc, mode=0o640, owner=(0, uid_gid[acct][1]))
+    if docs:  # machine names and times only: the same for every account
+        sb.write_json(heard_path(state_dir), {"ts": max((x.get("ts") or 0 for x in docs.values()), default=0),
+                                              "machines": heard}, mode=0o644)
     for f in os.listdir(d):
         if f.startswith("view-") and f.endswith(".json") and f not in keep:
             try:
@@ -883,5 +1044,29 @@ def write_views(sb, state_dir, docs, owners, uid_gid):
                 pass
 
 
+def _no_ts(doc):
+    out = dict(doc, ts=0)
+    out["machines"] = {n: dict(m, ts=0) if isinstance(m, dict) else m for n, m in (doc.get("machines") or {}).items()}
+    return out
+
+
+def with_heard(doc, heard):
+    """A view document with the newer times from heard.json (a view is rewritten only when a record changes)."""
+    hm = (heard or {}).get("machines") if isinstance(heard, dict) else None
+    if not isinstance(hm, dict):
+        return doc
+    for n, m in (doc.get("machines") or {}).items():
+        t = hm.get(n)
+        if isinstance(m, dict) and isinstance(t, (int, float)) and t > _num(m.get("ts")):
+            m["ts"] = int(t)
+    if isinstance(heard.get("ts"), (int, float)) and heard["ts"] > _num(doc.get("ts")):
+        doc["ts"] = int(heard["ts"])
+    return doc
+
+
 def view_path(state_dir, account):
     return os.path.join(state_dir, REL, f"view-{account}.json")
+
+
+def heard_path(state_dir):
+    return os.path.join(state_dir, REL, "heard.json")
