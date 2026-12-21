@@ -39,7 +39,7 @@ A rule the user wants kept for every agent goes in `~/.sharedbox/rules.md` (`box
 ## Running things
 - Servers: `box serve add <name> --about "<what it does>" --important|--safe-to-stop -- <cmd>` (survives logout
   and the {reboot_time} reboots; add `--keep-running` when it must never stop), never `nohup`/`tmux`/`&`
-  (`box help servers`). {docker_rule}
+  (`box help servers`): what a finished session leaves running is a leftover (`box janitor`). {docker_rule}
 - Don't stop the user's servers, databases or containers on your own; they may come back any minute.{db_idle_rule}
 - Never put secrets in command-line arguments, never scan/stress/mine, never touch other users' files.
 - A machine or laptop is down or acting up: `box record NAME` has everything about it (hardware, drives, startup,

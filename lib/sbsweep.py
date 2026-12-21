@@ -1,0 +1,598 @@
+"""The smart janitor's rules: what agents and their tools left running, and whether it may go.
+
+treehouse already cleans files (lib/sbclean.py, lib/sbweekly.py), puts T3 to sleep and stops idle databases
+(lib/sbdbidle.py). This covers what those don't: processes. When an agent session ends, what it started in the
+background (dev servers, ssh connections, browsers, watchers, test runners) keeps running, holding memory and
+ports until the next reboot; containers left by a killed `docker run`; zombie processes piling up under a
+container with no init; stuck checks.
+
+How it decides (fixed rules, no AI judgement; lib/sharedbox-janitor `sweep` runs it every 2 minutes as root):
+  - Three answers. NEVER: not touched and not shown. FLAG: shown to the account (`box janitor`, the dashboard), never
+    acted on by itself. AUTO: may be stopped, but only with proof, after a waiting time, and only when the owner
+    turned acting on (JANITOR_MODE=act); until then it is reported as "would stop".
+  - Proof means DEAD: whatever started it is gone. T3 starts every agent session in its own systemd scope
+    (t3code-<provider>-<id>.scope), and whatever the agent starts stays filed under that scope even after the agent
+    exits. A scope whose agent is gone (no agent process in it, no process T3 started directly, none T3 lists as
+    its own) holds only leftovers. A job container whose `docker run` client is gone is a leftover too.
+  - It must stay dead for JANITOR_LEFTOVER_MIN (30) minutes and use no CPU; one that listens on a port waits until
+    nobody connected for JANITOR_SERVER_IDLE_HOURS (2). Anything that might be in use by a person is only flagged:
+    a terminal, tmux/screen, an editor, a database, a process using CPU, one whose sockets it can't see.
+  - Unknown counts as needed: anything it can't read is kept.
+  - Only scopes of treehouse's accounts, never a `box serve` server, T3, a database or container the account runs
+    on purpose, a running agent, an SSH login, or anything on the account's keep list
+    (~/.config/treehouse/keep-running: a scope, container or process name per line).
+
+The census takes the /proc root as an argument and the decisions are pure functions of what it read, so
+tests/test_sweep.py runs every rule on made-up machines without root.
+Stdlib only.
+"""
+
+import hashlib
+import os
+import re
+import time
+
+import sbagents
+import sbrunning
+
+SUBREAPERS = ("systemd",)          # a user's systemd manager adopts what dead agents leave behind
+USER_SLICE_RE = re.compile(r"^/user\.slice/user-(\d+)\.slice(/.*)?$")
+DOCKER_SCOPE_RE = re.compile(r"^docker-([0-9a-f]{64})\.scope$")
+USER_MANAGER_RE = re.compile(r"^user@\d+\.service$")
+T3_UNITS = ("sb-t3.service", "t3code.service")
+# in a dead scope these make it "maybe someone uses it": a terminal multiplexer someone may attach to, an editor
+# with unsaved work. Never stopped by a rule; shown so a person decides.
+PERSONAL_RE = re.compile(r"^(tmux.*|screen|SCREEN|vim|vi|nvim|nano|emacs.*|hx|helix|micro|kak|mc|zellij)$")
+MAX_FDS = 4096                     # per process, when looking for sockets and deleted files
+HZ = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+PAGE = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
+BUSY_PCT = 1.0                     # tree CPU above this (% of one core, between two passes) = still working
+
+
+def settings(cfg):
+    """The janitor's settings from sharedbox.conf, with safe fallbacks for anything unparseable."""
+    def num(key, default, lo, hi):
+        try:
+            v = float(str(cfg.get(key, default)).strip())
+        except ValueError:
+            return default
+        return min(max(v, lo), hi)
+    mode = str(cfg.get("JANITOR_MODE") or "report").strip().lower()
+    return {"mode": mode if mode in ("report", "act", "off") else "report",
+            "leftover_min": num("JANITOR_LEFTOVER_MIN", 30, 10, 7 * 1440),
+            "server_idle_h": num("JANITOR_SERVER_IDLE_HOURS", 2, 0.5, 30 * 24),
+            "check_quiet_min": num("JANITOR_CHECK_QUIET_MIN", 30, 10, 7 * 1440),
+            "zombie_min": num("JANITOR_ZOMBIE_MIN", 10, 2, 7 * 1440),
+            "job_orphan_min": num("JANITOR_JOB_ORPHAN_MIN", 15, 5, 7 * 1440),
+            "deleted_mb": num("JANITOR_DELETED_MB", 512, 16, 1 << 20),
+            "hackathon": str(cfg.get("HACKATHON", "")) == "1"}
+
+
+# ---------- census: one read of /proc ----------
+
+def _read(path, n=1 << 16, binary=False):
+    try:
+        with open(path, "rb") as f:
+            data = f.read(n)
+    except OSError:
+        return None
+    return data if binary else data.decode(errors="replace")
+
+
+def read_procs(uids, proc="/proc"):
+    """{pid: rec} for every process in the cgroup slice of one of `uids` (its container processes included, whatever
+    uid they run as inside). rec: pid, ppid, uid (whose slice), puid (the process's own uid), comm, state, tty,
+    start (ticks after boot), cpu (ticks), rss (bytes), cg (cgroup path), unit (its scope or service), argv."""
+    out = {}
+    try:
+        names = os.listdir(proc)
+    except OSError:
+        return out
+    for name in names:
+        if not name.isdigit():
+            continue
+        cg = _read(f"{proc}/{name}/cgroup", 4096)
+        if not cg:
+            continue
+        path = next((ln[3:] for ln in cg.splitlines() if ln.startswith("0::")), "")
+        m = USER_SLICE_RE.match(path)
+        if not m or int(m.group(1)) not in uids:
+            continue
+        st = _read(f"{proc}/{name}/stat", 4096)
+        if not st or ")" not in st:
+            continue
+        try:
+            comm = st[st.index("(") + 1:st.rindex(")")]
+            f = st[st.rindex(")") + 2:].split()
+            rec = {"pid": int(name), "ppid": int(f[1]), "state": f[0], "tty": int(f[4]),
+                   "cpu": int(f[11]) + int(f[12]), "start": int(f[19]), "rss": int(f[21]) * PAGE}
+        except (ValueError, IndexError):
+            continue
+        status = _read(f"{proc}/{name}/status", 8192) or ""
+        puid, nspid = None, ""
+        for ln in status.splitlines():
+            if ln.startswith("Uid:"):
+                try:
+                    puid = int(ln.split()[1])
+                except (IndexError, ValueError):
+                    pass
+            elif ln.startswith("NSpid:"):
+                nspid = ln.split()[-1] if len(ln.split()) > 1 else ""
+        raw = _read(f"{proc}/{name}/cmdline", 4096, binary=True) or b""
+        rec.update(uid=int(m.group(1)), puid=puid, comm=comm, cg=path, unit=unit_of(path),
+                   argv=[a.decode(errors="replace") for a in raw.split(b"\0") if a][:32],
+                   nsinit=nspid == "1" and rec["pid"] != 1)
+        out[rec["pid"]] = rec
+    return out
+
+
+def unit_of(cg):
+    """The scope or service a cgroup path belongs to: its first .scope/.service below the account's slice,
+    user@UID.service walked through (sbrunning._unit_of, on a path string)."""
+    for part in cg.split("/")[3:]:
+        if part.endswith((".service", ".scope")) and not USER_MANAGER_RE.match(part):
+            return part
+    return ""
+
+
+def tcp_table(proc="/proc"):
+    """{socket inode: (state hex, local port, remote ip hex)} of the network namespace /proc/net shows (root's: the
+    machine's own)."""
+    out = {}
+    for fam in ("tcp", "tcp6"):
+        text = _read(f"{proc}/net/{fam}", 8 << 20) or ""
+        for ln in text.splitlines()[1:]:
+            p = ln.split()
+            if len(p) < 10:
+                continue
+            try:
+                out[int(p[9])] = (p[3], int(p[1].rsplit(":", 1)[1], 16), p[2].rsplit(":", 1)[0])
+            except (ValueError, IndexError):
+                continue
+    return out
+
+
+def fd_facts(pid, proc="/proc", deleted=False):
+    """({socket inodes}, [(path, bytes)] of deleted files still open (with deleted=True), complete?)."""
+    socks, gone = set(), []
+    d = f"{proc}/{pid}/fd"
+    try:
+        fds = os.listdir(d)
+    except OSError:
+        return socks, gone, False
+    for fd in fds[:MAX_FDS]:
+        try:
+            target = os.readlink(f"{d}/{fd}")
+        except OSError:
+            continue
+        if target.startswith("socket:["):
+            try:
+                socks.add(int(target[8:-1]))
+            except ValueError:
+                pass
+        elif deleted and target.endswith(" (deleted)") and target.startswith("/") \
+                and not target.startswith(("/memfd:", "/dev/")):
+            try:
+                st = os.stat(f"{d}/{fd}")
+            except OSError:
+                continue
+            gone.append((target[:-10], st.st_blocks * 512))
+    return socks, gone, len(fds) <= MAX_FDS
+
+
+def netns(pid, proc="/proc"):
+    try:
+        return os.readlink(f"{proc}/{pid}/ns/net")
+    except OSError:
+        return None
+
+
+def boot_time(proc="/proc"):
+    for ln in (_read(f"{proc}/stat") or "").splitlines():
+        if ln.startswith("btime "):
+            return int(ln.split()[1])
+    return 0
+
+
+def boot_id(proc="/proc"):
+    return (_read(f"{proc}/sys/kernel/random/boot_id") or "").strip()
+
+
+def t3_known(home, uid):
+    """{(pid, start ticks)} of the agent processes the account's T3 lists as its own
+    (~/.t3/userdata/provider-processes/*.json, read as root: regular files owned by the account, never a link)."""
+    out = set()
+    base = os.path.join(".t3", "userdata", "provider-processes")
+    try:
+        names = os.listdir(os.path.join(home, base))
+    except OSError:
+        return out
+    import json
+    for n in names[:64]:
+        if not n.endswith(".json"):
+            continue
+        raw = sbrunning._read_owned(home, [*base.split("/"), n], uid)
+        try:
+            d = json.loads(raw) if raw else {}
+        except ValueError:
+            continue
+        for p in (d.get("processes") or []) if isinstance(d, dict) else []:
+            if not isinstance(p, dict):
+                continue
+            try:
+                out.add((int(p.get("pid")), int(str(p.get("startTime") or "").rsplit(":", 1)[-1])))
+            except (TypeError, ValueError):
+                continue
+    return out
+
+
+def container_labels(home, cid, uid):
+    """A rootless container's labels and image from its own files in the account's home (read as root, every step
+    owned by the account), or {}."""
+    import json
+    if not re.fullmatch(r"[0-9a-f]{64}", cid or ""):
+        return {}
+    raw = sbrunning._read_owned(home, [".local", "share", "docker", "containers", cid, "config.v2.json"], uid)
+    try:
+        c = json.loads(raw) if raw else {}
+    except ValueError:
+        return {}
+    conf = c.get("Config") if isinstance(c, dict) and isinstance(c.get("Config"), dict) else {}
+    labels = conf.get("Labels") if isinstance(conf.get("Labels"), dict) else {}
+    name = str(c.get("Name") or "").lstrip("/") if isinstance(c, dict) else ""
+    return {"labels": {str(k): str(v) for k, v in labels.items()}, "image": sbrunning.clean(conf.get("Image"), 120),
+            "name": name if sbrunning.NAME_RE.match(name) else ""}
+
+
+# ---------- facts per account (what the rules look at) ----------
+
+def _tree(procs):
+    kids = {}
+    for p in procs.values():
+        kids.setdefault(p["ppid"], []).append(p["pid"])
+    return kids
+
+
+def user_managers(procs, uid):
+    """The account's own systemd manager (user@UID.service/init.scope): it adopts what a dead agent leaves behind.
+    If it can't be found, nothing looks orphaned (every outside parent then counts as T3 starting it)."""
+    return {p["pid"] for p in procs.values() if p["uid"] == uid and p["comm"] in SUBREAPERS
+            and p["cg"].endswith(f"/user@{uid}.service/init.scope")}
+
+
+def scope_facts(procs, uid, known=frozenset(), tcp=None, host_ns=None, proc="/proc"):
+    """[fact] for every T3 agent-session scope of `uid`: {unit, provider, key, pids, alive, why_alive, ...}.
+    alive: the agent is still there (an agent process in the scope, a process whose parent is outside it and isn't
+    the account's systemd manager, i.e. T3 started it directly, or a process T3 lists as its own)."""
+    by_unit = {}
+    for p in procs.values():
+        if p["uid"] == uid:
+            by_unit.setdefault(p["unit"], []).append(p)
+    managers = user_managers(procs, uid)
+    out = []
+    for unit, members in by_unit.items():
+        provider = sbagents.t3_scope_provider(unit)
+        if not provider:
+            continue
+        pids = {p["pid"] for p in members}
+        why = []
+        for p in members:
+            if sbagents.which(p["comm"], p["argv"]):
+                why.append(f"agent:{p['pid']}")
+            if p["ppid"] not in pids and p["ppid"] not in managers and p["ppid"] > 1:
+                why.append(f"started-by-t3:{p['pid']}")
+            if (p["pid"], p["start"]) in known:
+                why.append(f"t3-lists:{p['pid']}")
+        f = {"unit": unit, "provider": provider, "uid": uid, "pids": sorted(pids),
+             "key": f"{uid}:{unit}:{min(p['start'] for p in members)}",
+             "alive": bool(why), "why_alive": why[:4],
+             "cpu": sum(p["cpu"] for p in members), "rss": sum(p["rss"] for p in members),
+             "comms": _comm_list(members), "since": min(p["start"] for p in members),
+             "tty": any(p["tty"] for p in members),
+             "personal": sorted({p["comm"] for p in members if PERSONAL_RE.match(p["comm"])}),
+             "database": sorted({p["comm"] for p in members if sbrunning.DB_RE.search(p["comm"])}),
+             "orphaned_agent": [p["pid"] for p in members if sbagents.which(p["comm"], p["argv"])
+                                and (p["ppid"] in managers or p["ppid"] <= 1)]}
+        if not f["alive"] and tcp is not None:
+            f.update(_net(members, tcp, host_ns, proc))
+        out.append(f)
+    return out
+
+
+def _comm_list(members):
+    seen = {}
+    for p in members:
+        seen[p["comm"]] = seen.get(p["comm"], 0) + p["rss"]
+    return [sbrunning.clean(c, 16) for c, _ in sorted(seen.items(), key=lambda kv: -kv[1])][:5]
+
+
+def _net(members, tcp, host_ns, proc):
+    """{ports: [listening], clients: n established to them, net_known: could every socket be seen}."""
+    inodes, known = set(), True
+    for p in members:
+        s, _, complete = fd_facts(p["pid"], proc)
+        inodes |= s
+        known = known and complete
+        if host_ns and netns(p["pid"], proc) not in (host_ns, None):
+            known = False   # sockets in another network namespace (a container): can't see its clients
+    ports = sorted({tcp[i][1] for i in inodes if i in tcp and tcp[i][0] == "0A"})
+    clients = sum(1 for st, lport, _ in tcp.values() if st == "01" and lport in ports)
+    return {"ports": ports[:20], "clients": clients, "net_known": known}
+
+
+def zombie_facts(procs, uid, boot, now):
+    """[{parent pid, parent comm, count, oldest age (s), container: parent is a container's first process}]"""
+    groups = {}
+    for p in procs.values():
+        if p["uid"] == uid and p["state"] == "Z":
+            groups.setdefault(p["ppid"], []).append(p)
+    out = []
+    for ppid, zs in groups.items():
+        parent = procs.get(ppid)
+        ages = [now - (boot + z["start"] / HZ) for z in zs]
+        out.append({"ppid": ppid, "pstart": parent["start"] if parent else 0,
+                    "pcomm": sbrunning.clean(parent["comm"], 16) if parent else "?",
+                    "count": len(zs), "age": max(ages), "puid": parent["puid"] if parent else None,
+                    "container": bool(parent and DOCKER_SCOPE_RE.match(parent["unit"]) and parent["nsinit"]),
+                    "unit": parent["unit"] if parent else ""})
+    return out
+
+
+def check_facts(procs, uid, classify):
+    """[{pid, start, label, tree cpu, state, unit}] for heavy checks (tests, builds, type checks) of `uid`."""
+    kids = _tree(procs)
+    out = []
+    for p in procs.values():
+        if p["uid"] != uid or p["state"] == "Z" or p["puid"] is None or p["puid"] != uid:
+            continue
+        label = classify(p["argv"]) if p["argv"] else None
+        if not label:
+            continue
+        parent = procs.get(p["ppid"])
+        if parent and parent["uid"] == uid and classify(parent["argv"] or []):
+            continue  # the outermost check stands for its children
+        total, todo, seen = 0, [p["pid"]], set()
+        while todo:
+            q = todo.pop()
+            if q in seen or q not in procs:
+                continue
+            seen.add(q)
+            total += procs[q]["cpu"]
+            todo += kids.get(q, [])
+        out.append({"pid": p["pid"], "start": p["start"], "label": sbrunning.clean(label, 40), "cpu": total,
+                    "state": p["state"], "unit": p["unit"]})
+    return out
+
+
+# ---------- the rules (pure) ----------
+
+def item_id(rule, uid, key):
+    return hashlib.sha1(f"{rule}|{uid}|{key}".encode()).hexdigest()[:8]
+
+
+def _item(rule, verdict, uid, key, what, why, **kw):
+    return dict({"id": item_id(rule, uid, key), "rule": rule, "verdict": verdict, "uid": uid, "key": key,
+                 "what": what, "why": why}, **kw)
+
+
+def keep_match(keep, *names):
+    return any(n and n in keep for n in names)
+
+
+def decide_scope(f, prev, now, cfg, t3, keep=frozenset()):
+    """(item or None, new state) for one agent-session scope. t3: {"running": bool, "since": epoch or 0}.
+    prev: {"dead": first seen dead, "cpu": [ts, ticks], "busy": last busy ts, "client": last client ts}."""
+    if f["alive"]:
+        if f["orphaned_agent"] and t3.get("running") and now - (t3.get("since") or now) >= cfg["leftover_min"] * 60:
+            return _item("orphan-session", "flag", f["uid"], f["key"],
+                         f"{sbagents.label(f['provider'])} session T3 no longer runs",
+                         "An agent is still running, but the T3 that started it restarted since. Its chat may be "
+                         "gone, so nobody can talk to it; it may still be editing files.",
+                         unit=f["unit"], mem=f["rss"], pids=len(f["pids"]), procs=f["comms"],
+                         fix="If you don't need it: box janitor stop ID"), {}
+        return None, {}
+    st = {"dead": prev.get("dead") or now, "client": prev.get("client") or now, "busy": prev.get("busy") or now}
+    last = prev.get("cpu")
+    pct = None
+    if isinstance(last, list) and len(last) == 2 and now > last[0]:
+        pct = (f["cpu"] - last[1]) / HZ / (now - last[0]) * 100
+        if pct >= BUSY_PCT:
+            st["busy"] = now
+    st["cpu"] = [now, f["cpu"]]
+    if f.get("clients"):
+        st["client"] = now
+    if keep_match(keep, f["unit"], *f["comms"]):
+        return None, st
+    base = dict(unit=f["unit"], mem=f["rss"], pids=len(f["pids"]), procs=f["comms"], since=st["dead"],
+                ports=f.get("ports") or [])
+    who = sbagents.label(f["provider"])
+    what = f"Left by a finished {who} session: " + ", ".join(f["comms"][:3])
+    flag_why = None
+    if f["tty"]:
+        flag_why = "It has a terminal open, so a person may be using it."
+    elif f["personal"]:
+        flag_why = f"It runs {', '.join(f['personal'][:2])}, which a person may still use."
+    elif f["database"]:
+        flag_why = f"It runs a database ({', '.join(f['database'][:2])}); stopping one is your call."
+    elif not f.get("net_known", True):
+        flag_why = "Some of its connections can't be seen, so it may be in use."
+    elif not t3.get("running") and f["provider"] not in sbagents.AGENT_COMMS.values():
+        flag_why = "T3 isn't running, so it can't be told apart from a live session."
+    if flag_why:
+        return _item("leftover", "flag", f["uid"], f["key"], what, flag_why,
+                     fix="Stop it if you don't need it: box janitor stop ID", **base), st
+    if pct is not None and pct >= BUSY_PCT:
+        return _item("leftover", "flag", f["uid"], f["key"], what,
+                     "Its agent session ended, but it is still using CPU, so it may be doing something useful.",
+                     fix="Stop it if you don't need it: box janitor stop ID", **base), st
+    # quiet: dead for the waiting time, and seen using no CPU for at least 10 minutes (a first sighting counts
+    # as busy, so nothing is ever ready on the pass that first finds it)
+    due = max(st["dead"] + cfg["leftover_min"] * 60, st["busy"] + 600)
+    ended = f"Its agent session ended {sbrunning.ago(now - st['dead'])} ago" if now > st["dead"] else \
+        "Its agent session has ended"
+    if base["ports"]:
+        due = max(due, st["client"] + cfg["server_idle_h"] * 3600)
+        since = "it was first seen" if st["client"] <= st["dead"] else sbrunning.ago(now - st["client"]) + " ago"
+        why = (f"{ended}. It listens on port {', '.join(map(str, base['ports'][:3]))}; nobody has connected "
+               f"since {since}.")
+        return _item("leftover-server", "auto", f["uid"], f["key"], what, why, due=due, **base), st
+    return _item("leftover", "auto", f["uid"], f["key"], what, f"{ended} and it has been idle since.", due=due,
+                 **base), st
+
+
+def decide_zombies(z, now, cfg):
+    """An item for zombie processes under one parent, or None. They're already dead: only their parent can clear
+    them. A container's first process that never collects them needs `--init`; anything else gets a nudge
+    (SIGCHLD, harmless: it only reminds the parent to collect)."""
+    if z["age"] < cfg["zombie_min"] * 60:
+        return None
+    key = f"{z['ppid']}:{z['pstart']}"
+    n = z["count"]
+    if z["container"]:
+        return _item("zombies", "flag", None, key,
+                     f"{n} finished process{'es' if n > 1 else ''} never collected in a container ({z['pcomm']})",
+                     "The container's first program doesn't collect finished processes, so they pile up until "
+                     "it restarts.", unit=z["unit"], count=n,
+                     fix="Start that container with --init next time (docker run --init, or init: true in compose)")
+    return _item("zombies", "auto", None, key,
+                 f"{n} finished process{'es' if n > 1 else ''} never collected by {z['pcomm']}",
+                 "Its parent hasn't collected them. A reminder signal (harmless) usually makes it.",
+                 unit=z["unit"], count=n, ppid=z["ppid"], pstart=z["pstart"], due=0)
+
+
+def decide_check(c, prev, now, cfg):
+    """(item or None, state) for one running check: flagged when it used no CPU at all for check_quiet_min."""
+    st = {"cpu": c["cpu"], "quiet": prev.get("quiet") or now}
+    if prev.get("cpu") is not None and c["cpu"] != prev["cpu"]:
+        st["quiet"] = now
+    if c["state"] == "T":      # held by the check queue: waiting its turn, not stuck
+        st["quiet"] = now
+        return None, st
+    quiet = now - st["quiet"]
+    if quiet < cfg["check_quiet_min"] * 60:
+        return None, st
+    return _item("stuck-check", "flag", None, f"{c['pid']}:{c['start']}",
+                 f"{c['label']} hasn't used any CPU for {sbrunning.ago(quiet)}",
+                 "It may be stuck waiting for something that never comes. The agent that started it may still be "
+                 "waiting for it.", unit=c["unit"], pid=c["pid"], start=c["start"],
+                 fix="Stop it if nothing is waiting for it: box janitor stop ID"), st
+
+
+def decide_job(c, prev, now, cfg, alive):
+    """(item or None, state) for a test/build container (label treehouse.job=1) whose `docker run` (label
+    treehouse.client=PID:START) is gone. alive(pid, start) -> bool."""
+    client = c["labels"].get("treehouse.client", "")
+    m = re.fullmatch(r"(\d{1,10}):(\d{1,20})", client)
+    if c["labels"].get("treehouse.job") != "1" or not m:
+        return None, {}
+    if alive(int(m.group(1)), int(m.group(2))):
+        return None, {}
+    st = {"gone": prev.get("gone") or now}
+    what = f"Test or build container left running: {c['name'] or c['cid'][:12]}"
+    if sbrunning.DB_RE.search(c["image"] + " " + c["name"]):
+        return _item("job-container", "flag", None, c["cid"], what, "The command that started it is gone, but "
+                     "it runs a database.", cid=c["cid"], name=c["name"], image=c["image"], mem=c.get("mem", 0),
+                     fix="Stop it if you don't need it: box janitor stop ID"), st
+    return _item("job-container", "auto", None, c["cid"], what,
+                 f"The command that started it ended {sbrunning.ago(now - st['gone'])} ago.",
+                 cid=c["cid"], name=c["name"], image=c["image"], mem=c.get("mem", 0), since=st["gone"],
+                 due=st["gone"] + cfg["job_orphan_min"] * 60), st
+
+
+def decide_deleted(pid, comm, files, cfg, unit):
+    """A flag for a process holding deleted files open (disk space `du` can't see), or None."""
+    size = sum(b for _, b in files)
+    if size < cfg["deleted_mb"] * (1 << 20):
+        return None
+    return _item("deleted-open", "flag", None, f"{pid}:{unit}",
+                 f"{comm} holds {_gb(size)} of deleted files",
+                 "Deleted files take disk space until the program that has them open stops or restarts.",
+                 unit=unit, pid=pid, bytes=size, fix="Restart it when convenient")
+
+
+def _gb(n):
+    return f"{n / (1 << 30):.1f} GB" if n >= 1 << 30 else f"{n >> 20} MB"
+
+
+# ---------- one pass over an account (census + rules) ----------
+
+def account_pass(uid, home, procs, state, now, cfg, t3, keep, tcp=None, host_ns=None, proc="/proc",
+                 containers=(), alive=None, classify=None, boot=0, deleted=False):
+    """(items, new state) for one account. state: this account's part of the janitor's state."""
+    items, new = [], {"scopes": {}, "checks": {}, "jobs": {}}
+    known = t3.get("known") or set()
+    for f in scope_facts(procs, uid, known, tcp, host_ns, proc):
+        it, st = decide_scope(f, (state.get("scopes") or {}).get(f["key"]) or {}, now, cfg, t3, keep)
+        if st:
+            new["scopes"][f["key"]] = st
+        if it:
+            items.append(it)
+    dead_units = {it["unit"] for it in items if it["rule"].startswith("leftover")}
+    for z in zombie_facts(procs, uid, boot, now):
+        it = decide_zombies(z, now, cfg)
+        if it and z["unit"] not in dead_units:
+            items.append(dict(it, uid=uid))
+    if classify:
+        for c in check_facts(procs, uid, classify):
+            if c["unit"] in dead_units:
+                continue
+            k = f"{c['pid']}:{c['start']}"
+            it, st = decide_check(c, (state.get("checks") or {}).get(k) or {}, now, cfg)
+            new["checks"][k] = st
+            if it:
+                items.append(dict(it, uid=uid))
+    for c in containers:
+        if keep_match(keep, c["name"]):
+            continue
+        it, st = decide_job(c, (state.get("jobs") or {}).get(c["cid"]) or {}, now, cfg, alive or (lambda *a: True))
+        if st:
+            new["jobs"][c["cid"]] = st
+        if it:
+            items.append(dict(it, uid=uid))
+    if deleted:
+        for p in procs.values():
+            if p["uid"] != uid or p["state"] == "Z":
+                continue
+            _, files, _ = fd_facts(p["pid"], proc, deleted=True)
+            it = decide_deleted(p["pid"], sbrunning.clean(p["comm"], 16), files, cfg, p["unit"]) if files else None
+            if it:
+                items.append(dict(it, uid=uid))
+    return items, new
+
+
+def ready(item, now):
+    """True when an AUTO item's waiting time is over (it would be acted on now)."""
+    return item.get("verdict") == "auto" and item.get("due") is not None and now >= item["due"]
+
+
+def public_item(it, now):
+    """What the account itself sees about one finding (its own report, 0640): no internal keys."""
+    out = {k: it[k] for k in ("id", "rule", "verdict", "what", "why", "unit", "mem", "pids", "procs", "ports",
+                              "count", "bytes", "fix", "image", "cid", "name", "pid", "start")
+           if it.get(k) not in (None, "", [])}
+    if it.get("rule") == "zombies":   # what `box janitor stop` signals: the parent, checked by its start time
+        out.update(pid=it.get("ppid"), start=it.get("pstart"))
+    if it.get("since"):
+        out["age"] = int(now - it["since"])
+    if it.get("verdict") == "auto" and it.get("due") is not None:
+        out["in"] = max(0, int(it["due"] - now))
+    return out
+
+
+def summary_row(items):
+    """An account's line in the machine-wide summary (readable by everyone on the machine): counts and memory
+    only, never names, commands or paths."""
+    row = {"auto": 0, "flag": 0, "ready": 0, "mem": 0, "rules": {}}
+    now = time.time()
+    for it in items:
+        row[it["verdict"]] = row.get(it["verdict"], 0) + 1
+        row["ready"] += 1 if ready(it, now) else 0
+        row["mem"] += int(it.get("mem") or 0)
+        row["rules"][it["rule"]] = row["rules"].get(it["rule"], 0) + 1
+    return row
+
+
+RULE_LABELS = {"leftover": "Left by finished agent sessions", "leftover-server": "Servers left by finished agent "
+               "sessions", "orphan-session": "Agent sessions T3 lost", "zombies": "Finished processes never "
+               "collected", "stuck-check": "Checks that seem stuck", "job-container": "Test or build containers "
+               "left running", "deleted-open": "Deleted files still open"}

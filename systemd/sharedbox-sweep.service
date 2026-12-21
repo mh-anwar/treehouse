@@ -1,0 +1,11 @@
+[Unit]
+Description=sharedbox sweep: what finished agent sessions left running, leaked test containers, zombies, stuck checks (report only unless JANITOR_MODE=act)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/sharedbox/sharedbox-janitor sweep
+# housekeeping: never ahead of people's work for the CPU or the disk (a pass reads /proc once, ~10-50 ms)
+Nice=10
+CPUWeight=20
+IOSchedulingClass=idle
+TimeoutStartSec=10min

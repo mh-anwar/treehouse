@@ -19,6 +19,7 @@ import time
 import urllib.parse
 
 sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", "/usr/lib/sharedbox"))
+import sbagents  # noqa: E402
 import sbcommon as sb  # noqa: E402
 import sbcrash  # noqa: E402
 import sbconnect  # noqa: E402
@@ -696,6 +697,193 @@ def cmd_running(a):
               + (f"  [stop key {it['key']}]" if it.get("key") and it.get("stop") and it["stop"] != "t3" else ""))
     print("\nCPU = average since it started. Your user can stop containers, servers and terminals on their page, or "
           "ask you to: `box running stop KEY`. Agents never stop them on their own.")
+
+
+# ---------- janitor: what finished agent sessions left running (lib/sbsweep.py; root looks every 2 minutes) ----------
+
+JANITOR_SUMMARY = os.path.join(sb.STATE_DIR, "janitor", "summary.json")
+KEEP_FILE = os.path.join(HOME, ".config", "treehouse", "keep-running")
+
+
+def janitor_report():
+    """This account's findings from root's last look (USER_STATE/<me>/janitor.json, readable only by us)."""
+    rep = sb.read_json(os.path.join(sb.USER_STATE, ME.pw_name, "janitor.json"), {}) or {}
+    return rep if isinstance(rep, dict) else {}
+
+
+def janitor_view(with_summary=False):
+    rep = janitor_report()
+    out = {"ok": True, "mode": str(rep.get("mode") or str(CFG.get("JANITOR_MODE") or "report")),
+           "hackathon": bool(rep.get("hackathon")), "ts": int(rep.get("ts") or 0),
+           "items": [i for i in rep.get("items") or [] if isinstance(i, dict)],
+           "done": [d for d in rep.get("done") or [] if isinstance(d, dict)]}
+    if with_summary:
+        s = sb.read_json(JANITOR_SUMMARY, {}) or {}
+        out["machine"] = s if isinstance(s, dict) else {}
+    return out
+
+
+def janitor_mode_line(v):
+    if v["mode"] == "off":
+        return "Cleanup is off on this machine: nothing is looked at or stopped."
+    if v["mode"] == "act" and v["hackathon"]:
+        return "Cleanup only reports during hackathon mode: nothing is stopped by itself until it ends."
+    if v["mode"] == "act":
+        return ("Cleanup stops what finished agent sessions left behind by itself, after its waiting time. "
+                "Everything else is only shown.")
+    return "Cleanup only reports for now: nothing is stopped by itself. The owner can turn stopping on."
+
+
+def janitor_find(ident):
+    v = janitor_view()
+    return next((i for i in v["items"] if i.get("id") == ident), None) if re.fullmatch(r"[0-9a-f]{8}", ident or "") \
+        else None
+
+
+def janitor_keep(ident):
+    """Never touch this one again: its scope or container name goes on ~/.config/treehouse/keep-running (the list
+    the database idle stop reads too)."""
+    it = janitor_find(ident)
+    if not it:
+        return {"ok": False, "error": "No finding with that id any more (box janitor lists the current ones)."}
+    name = it.get("unit") if it.get("rule") in ("leftover", "leftover-server", "orphan-session") else \
+        it.get("name") if it.get("rule") == "job-container" else None
+    if not name or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.@:-]{0,160}", name):
+        return {"ok": False, "error": "That one is only ever shown, never stopped by itself, so there is nothing to "
+                                      "keep."}
+    os.makedirs(os.path.dirname(KEEP_FILE), exist_ok=True)
+    try:
+        with open(KEEP_FILE) as f:
+            have = {ln.strip() for ln in f}
+    except OSError:
+        have = set()
+    if name not in have:
+        with open(KEEP_FILE, "a") as f:
+            f.write(name + "\n")
+    return {"ok": True, "message": f"Kept: {name} won't be stopped by the cleanup (it's on your keep list, "
+                                   "~/.config/treehouse/keep-running)."}
+
+
+def _same_proc(pid, start):
+    try:
+        with open(f"/proc/{int(pid)}/stat") as f:
+            st = f.read()
+        return int(st[st.rindex(")") + 2:].split()[19]) == int(start)
+    except (OSError, ValueError, IndexError, TypeError):
+        return False
+
+
+def janitor_stop(ident):
+    """Stop one finding now, as this account (only when the person asked: agents never stop things on their own)."""
+    import sbagents
+    it = janitor_find(ident)
+    if not it:
+        return {"ok": False, "error": "No finding with that id any more (box janitor lists the current ones)."}
+    rule = it.get("rule")
+    if rule in ("leftover", "leftover-server", "orphan-session"):
+        unit = it.get("unit") or ""
+        if not sbagents.t3_scope_provider(unit):
+            return {"ok": False, "error": "That isn't something the cleanup can stop."}
+        r = sctl("stop", "--", unit, capture=True)
+        if r.returncode != 0:
+            return {"ok": False, "error": "Couldn't stop it: " + (r.stderr or r.stdout or "").strip()[-300:]}
+        return {"ok": True, "message": f"Stopped what was left in {unit}."}
+    if rule == "job-container":
+        cid = it.get("cid") or ""
+        if not re.fullmatch(r"[0-9a-f]{64}", cid) or not shutil.which("docker"):
+            return {"ok": False, "error": "Docker isn't reachable for this account right now."}
+        env = dict(os.environ, DOCKER_HOST=os.environ.get("DOCKER_HOST") or f"unix:///run/user/{ME.pw_uid}/docker.sock")
+        r = subprocess.run(["docker", "stop", "--time", "30", cid], env=env, capture_output=True, text=True,
+                           timeout=120)
+        if r.returncode != 0:
+            return {"ok": False, "error": "Couldn't stop it: " + (r.stderr or r.stdout or "").strip()[-300:]}
+        return {"ok": True, "message": "Stopped the container."}
+    if rule in ("stuck-check", "zombies"):
+        pid, start = it.get("pid"), it.get("start")
+        if not _same_proc(pid, start):
+            return {"ok": False, "error": "It already ended."}
+        import signal
+        try:
+            os.kill(int(pid), signal.SIGTERM if rule == "stuck-check" else signal.SIGCHLD)
+        except OSError as e:
+            return {"ok": False, "error": f"Couldn't signal it: {e.strerror or e}"}
+        return {"ok": True, "message": "Stopped it." if rule == "stuck-check" else "Reminded its parent to collect "
+                                                                                    "them."}
+    return {"ok": False, "error": "That one can't be stopped from here; restart the program that holds it."}
+
+
+def janitor_text(v):
+    lines = [janitor_mode_line(v)]
+    if v["ts"] and time.time() - v["ts"] > 900:
+        lines.append(f"(Last look {sbrunning.ago(time.time() - v['ts'])} ago.)")
+    elif not v["ts"]:
+        lines.append("(It hasn't looked yet: give it a few minutes.)")
+    auto = [i for i in v["items"] if i.get("verdict") == "auto"]
+    flag = [i for i in v["items"] if i.get("verdict") == "flag"]
+    acting = v["mode"] == "act" and not v["hackathon"]
+
+    def row(i):
+        bits = [sb.printable(i.get("what", ""))[:120]]
+        if i.get("mem"):
+            bits.append(sb.size_text(i["mem"]))
+        if i.get("ports"):
+            bits.append("port " + ", ".join(str(p) for p in i["ports"][:3]))
+        return f"  [{i.get('id')}] " + " · ".join(bits) + f"\n      {sb.printable(i.get('why', ''))[:240]}"
+    if auto:
+        lines.append("\n" + ("Will stop unless used:" if acting else "Would stop, if stopping were on:"))
+        for i in auto:
+            when = "now" if not i.get("in") else f"in {sbrunning.ago(i['in'])}"
+            lines.append(row(i) + f"\n      {'Stops' if acting else 'Would stop'} {when}. Keep it: box janitor keep "
+                                  f"{i.get('id')}")
+    if flag:
+        lines.append("\nWorth a look (never stopped by itself):")
+        for i in flag:
+            lines.append(row(i) + (f"\n      {sb.printable(i['fix']).replace('ID', i.get('id', ''))[:160]}"
+                                   if i.get("fix") else ""))
+    if not auto and not flag:
+        lines.append("\nNothing left behind: every process belongs to something still running.")
+    done = [d for d in v["done"] if d.get("done") and time.time() - float(d.get("ts") or 0) < 86400]
+    if done:
+        lines.append(f"\nStopped in the last day: {len(done)} (" + ", ".join(
+            sb.printable(d.get("what", ""))[:60] for d in done[-3:]) + ")")
+    lines.append("\nbox janitor stop ID stops one now (only when your user asks). box help janitor explains the rules.")
+    return "\n".join(lines)
+
+
+def janitor_machine_text(m):
+    if not m:
+        return "No machine-wide report yet."
+    rows = m.get("accounts") or {}
+    out = [f"Whole machine (last look {sbrunning.ago(time.time() - float(m.get('ts') or 0))} ago): "
+           f"{m.get('done_24h', 0)} stopped in the last day, {sb.size_text(int(m.get('freed_24h') or 0))} freed."]
+    if not rows:
+        out.append("  Nothing left behind in any account.")
+    for name, r in sorted(rows.items()):
+        if isinstance(r, dict):
+            out.append(f"  {sb.printable(name)[:32]}: {r.get('auto', 0)} would stop ({r.get('ready', 0)} ready), "
+                       f"{r.get('flag', 0)} worth a look, {sb.size_text(int(r.get('mem') or 0))}")
+    return "\n".join(out)
+
+
+def cmd_janitor(a):
+    if a.op == "keep":
+        return emit(janitor_keep(a.arg or ""), a.json)
+    if a.op == "stop":
+        return emit(janitor_stop(a.arg or ""), a.json)
+    if a.op == "act":
+        if ME.pw_name not in sb.admin_users(CFG):
+            sys.exit("Only the owner turns stopping on or off.")
+        if a.arg not in ("on", "off"):
+            sys.exit("box janitor act on|off")
+        return emit(admin_request({"action": "janitor", "op": "act" if a.arg == "on" else "report"}, 60), a.json)
+    owner = ME.pw_name in sb.admin_users(CFG)
+    v = janitor_view(with_summary=owner and a.all)
+    if a.json:
+        print(json.dumps(v, indent=2))
+        return
+    print(janitor_text(v))
+    if owner and a.all:
+        print("\n" + janitor_machine_text(v.get("machine")))
 
 
 # ---------- serve ----------
@@ -1485,6 +1673,7 @@ TOPIC_LINES = {  # `box help`: one line per topic (a test checks every topic has
     "logins": "signing the user in to Claude, ChatGPT, Gemini, GitHub and the T3 app",
     "files": "where projects live, when they're archived, handing files to the user",
     "clean": "the weekly cleanup of caches that rebuild themselves",
+    "janitor": "what finished agent sessions left running, and what the cleanup stops",
     "memory": "memory limits, what happens when it runs out, what's running",
     "git": "faster clones and CI",
     "reboots": "nightly restarts: what comes back, what doesn't",
@@ -4840,8 +5029,7 @@ def admin_request(req, wait, wipe=False):
 ISSUES_FILE = os.path.join(HOME, sb.ISSUES_REL)
 ISSUES_MAX_BYTES = 1 << 20
 AUTO_STATE = os.path.join(HOME, ".sharedbox", "auto-issues.json")
-AGENT_COMMS = {"claude": "claude", "codex": "codex", "gemini": "gemini", "opencode": "opencode",
-               "aider": "aider", "cursor-agent": "cursor", "goose": "goose", "amp": "amp"}
+AGENT_COMMS = sbagents.AGENT_COMMS  # lib/sbagents.py: the list every part of treehouse shares
 
 
 def which_agent():
@@ -5562,6 +5750,7 @@ def portal_status():
     out["running_ok"] = running_ok_keys()
     out["t3_links"] = t3_links_view()  # the Machines tab: T3 links to other machines that keep failing
     out["issues_on"] = issues_on()
+    out["sweep"] = janitor_view()  # the Servers tab's Cleanup card (lib/sbsweep.py findings for this account)
     if len(sb.boxes(CFG)) > 1:  # the Account tab's "Projects on all your machines" (lib/sbprojects.py)
         try:
             import sbprojects
@@ -6383,6 +6572,8 @@ def cmd_portal(a):
                 out["running"] = None
         elif a.action == "running-stop":
             out = portal_running_stop(a.key, force=a.arg == "force")
+        elif a.action == "janitor-item" and a.arg in ("keep", "stop"):  # the Cleanup card's Keep / Stop
+            out = janitor_keep(a.key) if a.arg == "keep" else janitor_stop(a.key)
         elif a.action == "serve-ls":
             out = portal_serve_ls()
         elif a.action == "serve-ctl" and a.arg in PORTAL_SERVER_OPS:
@@ -7835,6 +8026,11 @@ def build_parser():
     x.add_argument("--force", action="store_true", help="stop: also a server marked keep running (only when its "
                                                         "owner asked)")
     x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_running)
+    x = s.add_parser("janitor", help="what finished agent sessions left running and what the cleanup would stop; "
+                                     "keep ID, stop ID (only when the user asks), act on|off (owner)")
+    x.add_argument("op", nargs="?", choices=["keep", "stop", "act"]); x.add_argument("arg", nargs="?")
+    x.add_argument("--all", action="store_true", help="(owner) every account's counts too")
+    x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_janitor)
     x = s.add_parser("serve")
     x.add_argument("action", choices=["add", "ls", "logs", "restart", "stop", "start", "rm", "describe", "keep",
                                       "hackathon"])

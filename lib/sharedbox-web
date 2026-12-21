@@ -1202,6 +1202,116 @@ def running_section(name, rec, st, btn, slot=None):
     return "".join(out)
 
 
+CLEANUP_SUMMARY = os.path.join(sb.STATE_DIR, "janitor", "summary.json")  # counts only, 0644 (sharedbox-janitor sweep)
+
+
+def cleanup_mode_text(mode, hackathon):
+    if mode == "off":
+        return "Cleanup is off on this machine."
+    if mode == "act" and hackathon:
+        return "During hackathon mode nothing is stopped by itself; this is only what it would do."
+    if mode == "act":
+        return ("What a finished agent session left behind is stopped by itself once nobody used it for a while. "
+                "Everything else here is only shown.")
+    return "For now this only reports what it finds: nothing is stopped by itself."
+
+
+def cleanup_section(st, btn, slot=None):
+    """This account's cleanup findings (lib/sbsweep.py, via `box _portal status`): programs finished agent sessions
+    left running, test containers whose command is gone, stuck checks. Shown only when there is something; each
+    row says why, Keep (never stop it) and Stop (asks first)."""
+    e = html.escape
+    v = st.get("sweep") if isinstance(st.get("sweep"), dict) else {}
+    items = [i for i in v.get("items") or [] if isinstance(i, dict) and re.fullmatch(r"[0-9a-f]{8}", str(i.get("id")))]
+    done = [d for d in v.get("done") or [] if isinstance(d, dict) and d.get("done")
+            and time.time() - float(d.get("ts") or 0) < 86400]
+    if not items and not done:
+        return ""
+    acting = v.get("mode") == "act" and not v.get("hackathon")
+    out = ["<div class='blk' id='cleanup' data-card='cleanup'><h2>Left behind</h2><section class='sec'>",
+           (slot or NO_SLOT)("cleanup"),
+           f"<p class='sub' style='margin:0 0 14px'>{e(cleanup_mode_text(str(v.get('mode') or 'report'), bool(v.get('hackathon'))))}</p>"]
+    rows = []
+    for it in sorted(items, key=lambda i: (i.get("verdict") != "auto", -int(i.get("mem") or 0))):
+        auto = it.get("verdict") == "auto"
+        left = int(it.get("in") or 0)
+        if auto:
+            when = ("now" if not left else f"in {sbrunning.ago(left)}")
+            pill = f'<span class="pill warn">{"Stops" if acting else "Would stop"} {e(when)}</span>'
+        else:
+            pill = '<span class="pill">Worth a look</span>'
+        acts = ""
+        if btn:
+            if auto or it.get("rule") == "job-container":
+                acts += btn("janitor-item", "Keep it", it["id"], small=True, primary=False,
+                            extra="<input type='hidden' name='op' value='keep'>")
+            if it.get("rule") != "deleted-open":
+                acts += ask(btn, "janitor-item", "Stop", e("Stops it now. " + sb.printable(str(it.get("why") or ""))[:200]),
+                            it["id"], "<input type='hidden' name='op' value='stop'>", go="Stop it")
+        mem = int(it.get("mem") or 0)
+        ports = it.get("ports") if isinstance(it.get("ports"), list) else []
+        sub_txt = e(sb.printable(str(it.get("why") or ""))[:240])
+        if ports:
+            sub_txt += " · port " + e(", ".join(str(p) for p in ports[:3] if isinstance(p, int)))
+        rows.append(f"<li><div class='nm'><b>{e(sb.printable(str(it.get('what') or '?'))[:120])}</b>{pill}"
+                    f"<div class='sub'>{sub_txt}</div></div><div class='num'>{e(size(mem)) if mem else '&nbsp;'}"
+                    "<span class='sub'>&nbsp;</span></div>" + (f"<div class='act'>{acts}</div>" if btn else "") + "</li>")
+    if rows:
+        out.append("<ul class='run'>" + "".join(rows) + "</ul>")
+    if done:
+        freed = sum(int(d.get("mem") or 0) for d in done)
+        out.append(f"<p class='sub' style='margin:14px 0 0'>Stopped in the last day: {len(done)}"
+                   + (f", {e(size(freed))} of memory freed" if freed else "") + ".</p>")
+    out.append("<p class='sub' style='margin:14px 0 0'>Your agent sees this too (box janitor) and never stops anything "
+               "unless you ask.</p></section></div>")
+    return "".join(out)
+
+
+def cleanup_settings_section(btn, slot=None):
+    """Owner settings: whether the cleanup may stop leftovers by itself (sharedbox-admin janitor_set), and what it
+    finds across the machine (counts per account only: summary.json never holds names of programs)."""
+    e = html.escape
+    cfg = sb.load_config()
+    mode = str(cfg.get("JANITOR_MODE") or "report").strip().lower()
+    s = sb.read_json(CLEANUP_SUMMARY, {}) or {}
+    s = s if isinstance(s, dict) else {}
+    rows = s.get("accounts") if isinstance(s.get("accounts"), dict) else {}
+    if mode == "act":
+        state = '<span class="dot ok"></span><b>Stops leftovers by itself</b>'
+    elif mode == "off":
+        state = '<span class="dot"></span><b>Off</b>'
+    else:
+        state = '<span class="dot"></span><b>Only reports</b>'
+    lines = []
+    for user, r in sorted(rows.items()):
+        if not isinstance(r, dict):
+            continue
+        lines.append(f"<li><b>{e(sb.printable(user)[:32])}</b>: {int(r.get('auto') or 0)} would stop "
+                     f"({int(r.get('ready') or 0)} ready now), {int(r.get('flag') or 0)} worth a look, "
+                     f"{e(size(int(r.get('mem') or 0)))}</li>")
+    seen = (f"Last look {e(sbrunning.ago(time.time() - float(s['ts'])))} ago. "
+            if s.get("ts") else "It hasn't looked yet. ")
+    found = ("<ul class='hkl'>" + "".join(lines) + "</ul>") if lines else \
+        "<p class='sub'>Nothing left behind in any account right now.</p>"
+    done = (f"<p class='sub'>Stopped in the last day: {int(s.get('done_24h') or 0)}, "
+            f"{e(size(int(s.get('freed_24h') or 0)))} of memory freed.</p>") if s.get("done_24h") else ""
+    flip = (btn("janitor", "Only report, never stop", small=True, primary=False,
+                extra="<input type='hidden' name='op' value='report'>") if mode == "act" else
+            ask(btn, "janitor", "Let it stop leftovers",
+                "From the next look (within 2 minutes), what a finished agent session left running is stopped once "
+                "it stayed unused for its waiting time: 30 minutes idle, or 2 hours with nobody connecting if it "
+                "serves a web page. It always stops it as the account it belongs to and records it. Terminals, "
+                "editors, databases, anything busy, servers people started with box serve and running agents are "
+                "never stopped by it.", extra="<input type='hidden' name='op' value='act'>", go="Turn on stopping",
+                danger=False))
+    return ("<div class='blk' id='cleanup-settings' data-card='cleanup-settings'><h2>Cleanup</h2><section class='sec'>"
+            + (slot or NO_SLOT)("cleanup-settings") + f"<p style='margin-top:0'>{state}</p>"
+            "<p class='sub'>Every 2 minutes this machine looks for programs that finished agent sessions left "
+            "running (dev servers, browsers, connections, watchers), test containers whose command is gone, stuck "
+            "checks and processes nobody collected. Everyone sees their own on the Servers tab. " + seen + "</p>"
+            + found + done + f"<div style='margin-top:10px'>{flip}</div></section></div>")
+
+
 def running_all_section(ip, who, btn=None, viewer=None, slot=None):
     """The owner's All running tab: what every account on the machine runs (root collects it, with container names),
     with Stop buttons. Stopping someone else's thing, or any T3 Code, first says whose it is and what happens; a
@@ -1561,7 +1671,8 @@ OWNER_ACTIONS = ("serve-ctl", "serve-logs", "shared-ctl", "shared-logs", "runnin
                  "skills-repo",  # the Account tab's "Your skills"
                  "serve-describe", "shared-describe", "running-ok", "project-keep", "issues",  # finish a job in place
                  "friend-suspend", "friend-resume", "friend-remove", "invite-revoke",  # the Friends tab
-                 "power")  # the Machines tab's Turn on / Turn off
+                 "power",  # the Machines tab's Turn on / Turn off
+                 "janitor", "janitor-item")  # the Settings tab's Cleanup switch; the Servers tab's Keep / Stop
 
 
 def last_active(rows, name, step, floor=0.05):
@@ -2539,6 +2650,7 @@ HASH_TAB = {"start": "home", "app": "home", "people": "home", "activity": "home"
             "admin": "admin", "friends": "people", "invite": "people", "requests": "people", "boxes": "machines",
             "machines": "machines",
             "settings": "settings", "hackathon": "settings", "telegram-setup": "settings", "update": "settings",
+            "cleanup": "servers", "cleanup-settings": "settings",
             "events": "events"}
 # where each button's result goes (tab, card) when the page can't say (no JavaScript): by what was pressed
 VIEW_PLACE = {"running-ctl": ("servers", "running"), "serve-ctl": ("servers", "servers"),
@@ -2553,7 +2665,8 @@ VIEW_PLACE = {"running-ctl": ("servers", "running"), "serve-ctl": ("servers", "s
               "running-ok": ("home", "needs"), "project-keep": ("home", "needs"), "issues": ("account", "account"),
               "friend": ("people", "friends"), "invite-revoke": ("people", "invite"),
               "telegram-setup": ("settings", "telegram-setup"), "request-update": ("settings", "update"),
-              "power": ("machines", "machines"), "power-ask": ("machines", "machines")}
+              "power": ("machines", "machines"), "power-ask": ("machines", "machines"),
+              "janitor-item": ("servers", "cleanup"), "janitor": ("settings", "cleanup-settings")}
 CARD_RE = re.compile(r"[a-z][a-z-]{0,30}")
 
 
@@ -2803,6 +2916,7 @@ def owner_page(ip, who, name, rec, result=None, rng="24h", tab="", card="", pre=
                                        compose_open=view == "msg" and not (result or {}).get("ok"), pre=pre))
         elif tab == "servers":
             parts.append(servers_section(st, shared, btn, base, own_public=False, slot=slot))
+            parts.append(cleanup_section(st, btn, slot))
             parts.append(running_section(name, rec, st, btn, slot))
         elif tab == "machines":
             parts.append(machines_tab(True, None, where, base, btn=btn, slot=slot))
@@ -2834,6 +2948,7 @@ def owner_page(ip, who, name, rec, result=None, rng="24h", tab="", card="", pre=
             elif tab == "settings":
                 prev = portal_call(ip, who, "hackathon-preview")
                 parts.append(hackathon_section(btn, slot, prev.get("servers") if prev.get("ok") else None))
+                parts.append(cleanup_settings_section(btn, slot))
                 parts.append(telegram_setup_section(tg, tok, base, slot))
                 parts.append(update_section(btn, slot))
             else:
@@ -3886,6 +4001,8 @@ def portal_page(ip, who, name, rec, result=None, welcome=False, rng="24h", tab="
                                        compose_open=view == "msg" and not (result or {}).get("ok"), pre=pre))
         elif tab == "servers":
             parts.append(servers_section(st, shared, btn, base, slot=slot))
+            # what finished agent sessions left running (lib/sbsweep.py), only when there is something
+            parts.append(cleanup_section(st, btn, slot))
             # what's using memory right now, with Stop buttons (lib/sbrunning.py): right under the servers it includes
             parts.append(running_section(name, rec, st, btn, slot))
         elif tab == "machines":
@@ -4055,7 +4172,7 @@ def portal_result(res, btn, base=""):
         return notice(e(sb.printable(str(res.get("message") or "Done."))[:300]), "busy" if res.get("_busy") else "ok")
     if view in ("hackathon", "msg", "where", "telegram", "telegram-setup", "restore", "team", "ai-account",
                 "serve-set", "running-any", "serve-describe", "shared-describe", "running-ok", "project-keep",
-                "issues", "friend", "invite-revoke", "power"):
+                "issues", "friend", "invite-revoke", "power", "janitor", "janitor-item"):
         return notice(e(sb.printable(str(res.get("message") or "Done."))[:300]))
     if view.endswith("-ctl") or view == "request-update":
         msg = res.get("message") or f"{res.get('key', '')}: done"
@@ -4397,6 +4514,19 @@ class Handler(BaseHTTPRequestHandler):
                 kw["importance"] = form["importance"]
             res = portal_call(ip, who, action, **kw)
             return self.after_post(ip, who, name, rec, dict(res, _view=action, key=key))
+        if action == "janitor-item":  # the Cleanup card's Keep / Stop (box janitor keep|stop ID, as this account)
+            op = form.get("op", "")
+            if not re.fullmatch(r"[0-9a-f]{8}", key) or op not in ("keep", "stop"):
+                return self.after_post(ip, who, name, rec, {"ok": False, "error": "That isn't there any more. "
+                                                            "Refresh the page.", "_view": action})
+            res = portal_call(ip, who, action, key=key, op=op)
+            return self.after_post(ip, who, name, rec, dict(res, _view=action))
+        if who.get("owner") and action == "janitor":  # the Settings tab's Cleanup switch (box janitor act on|off)
+            op = form.get("op", "")
+            if op not in ("act", "report"):
+                return self.after_post(ip, who, name, rec, {"ok": False, "error": "unknown action", "_view": action})
+            res = portal_call(ip, who, "janitor", op=op)
+            return self.after_post(ip, who, name, rec, dict(res, _view=action))
         if action in ("running-ok", "project-keep"):  # Home's "Still need it?" and "Soon archived": Keep it
             ok = sbrunning.KEY_RE.match(key) if action == "running-ok" else PROJECT_RE.fullmatch(key)
             if not ok:

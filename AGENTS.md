@@ -87,6 +87,10 @@ Every treehouse box should feel fast even when everyone is busy, and what one bo
 - Machine-specific findings (desktop services, swap size, CPU power mode) are "owner" checks: suggestions only.
 - Nothing turns off things people may use to save resources. The two idle timers are T3's sleep and the
   database idle stop above: neither fires while anything uses it, and both keep everything needed to come back.
+  The smart janitor (lib/sbsweep.py, `sharedbox-janitor sweep` every 2 min, `box janitor`) only reports by default;
+  with JANITOR_MODE=act it stops only what has proof nobody owns it (a finished agent session's leftovers, a job
+  container whose `docker run` is gone) after a quiet period. Unknown counts as in use; anything a person might
+  use (a terminal, tmux, an editor, a database, a busy process) is only shown. Agent detection: lib/sbagents.py.
 
 ## Words (docs/glossary.md)
 - One word per thing, everywhere people read: machine (never "box" in prose), server, group server, database or
