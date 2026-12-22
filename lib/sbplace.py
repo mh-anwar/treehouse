@@ -348,7 +348,7 @@ def repo_key(url):
     return sbprojects.norm_url(url).lower()
 
 
-CLONE_RE = re.compile(r"(?:ssh://)?(?:[\w.-]+@)?([\w.-]+)(?::\d+(?=/)|:)?(/\S+)")
+CLONE_RE = re.compile(r"(?:ssh://)?(?:[\w.-]+@)?([\w.-]+)(?::\d+(?=/)|:)?(/[^/\s]\S*)")     # never https: may hold a token
 
 
 def clone_of(url, mine):

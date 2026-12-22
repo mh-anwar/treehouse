@@ -629,6 +629,13 @@ class RouteInfo(unittest.TestCase):
         r = p.route_info(self.home, git=lambda *a, **k: (0, "git@github.com:Ada/Shop.git\n", ""))
         self.assertEqual((r["projects"], r["scratch"]), ({"github.com/ada/shop": "p-main"}, "p-scratch"))
 
+    def test_only_folders_on_machines_are_named_as_origins(self):
+        for url, want in (("https://x:sekret@github.com/ada/shop.git", []), ("git@github.com:ada/shop.git", []),
+                          ("ada@100.64.0.1:/home/ada/shop", ["ada@100.64.0.1:/home/ada/shop"])):
+            r = p.route_info(self.home, git=lambda *a, **k: (0, url + "\n", ""))
+            self.assertEqual(list(r["clones"]), want)
+            self.assertNotIn("sekret", json.dumps(r))
+
     def test_logins_never_show_a_value(self):
         with open(os.path.join(self.home, ".t3", "userdata", "settings.json"), "w") as f:
             json.dump({"providerInstances": {"pool": {"driver": "claudeAgent", "environment": [
