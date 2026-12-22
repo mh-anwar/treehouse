@@ -46,6 +46,7 @@ import time
 
 import sbbalance
 import sbprojects
+import sbworkspace
 
 LOG_REL = os.path.join(".sharedbox", "placements.jsonl")       # one line per decision, newest last
 STATE_REL = os.path.join(".sharedbox", "route-state.json")     # {"seen", "down", "prepare", "cant", "bad": times by key, "moved":
@@ -224,14 +225,15 @@ def git_facts(root, git=sbprojects.run_git, ref="HEAD"):
     return {"url": url, "sha": sha, "branch": pref[0], "tip": bool(tips)}
 
 
-def checkout_ties(root, git=sbprojects.run_git, listening=None):
-    """What a session working in this checkout would miss on another machine, or ""."""
+def checkout_ties(root, git=sbprojects.run_git, listening=None, services=True):
+    """What a session working in this checkout would miss on another machine, or "". services: False when the other one
+    can run the project's own (lib/sbworkspace.py)."""
     rc, dirty, _ = git(["status", "--porcelain"], cwd=root, timeout=2)
     if rc != 0 or dirty.strip():
         return "the checkout has uncommitted changes" if rc == 0 else "git status didn't answer"
     if (listening or serves_from)(root):
         return "a server is running from the checkout"
-    return local_env(root)
+    return local_env(root) if services else ""
 
 
 def local_env(root):
@@ -341,7 +343,7 @@ def route_info(home, git=sbprojects.run_git, back=""):
         if key not in projects or rank < projects[key][0]:
             projects[key] = (rank, pid)
     return {"v": 1, "projects": {k: p for k, (_, p) in projects.items()}, "scratch": scratch, "clones": clones, "ready": ready_logins(home),
-            "back": back}
+            "back": back, "workspaces": sbworkspace.ready_info(home)}
 
 
 def repo_key(url):
@@ -440,7 +442,8 @@ def rewrite(tool, inp, plan):
     """The call as it runs on plan["to"]. plan: to, here, env, project, sha ("" when the base is already exact) and source
     (what `git fetch` gets it from), base (a branch of the origin), dest (how that machine reaches this work back), own, thread, scratch."""
     out = json.loads(json.dumps(inp))
-    note = note_for_child(plan["here"], plan["to"], plan["sha"], plan["dest"], plan["source"])
+    services = plan.get("services") or ""
+    note = note_for_child(plan["here"], plan["to"], plan["sha"], plan["dest"], plan["source"]) + services
     if tool == "delegate_task":
         out["task"] = localize(out["task"], plan["own"], plan["home"]) + note
         out["target"] = {**(out.get("target") or {}), "environmentId": plan["env"], "projectId": plan["project"]}
@@ -460,7 +463,7 @@ def rewrite(tool, inp, plan):
     if th.get("interaction") in ("default", "plan"):
         out.setdefault("interactionMode", th["interaction"])
     if out.get("message"):
-        out["message"] = localize(out["message"], plan["own"], plan["home"]) + (note if plan["sha"] else "")
+        out["message"] = localize(out["message"], plan["own"], plan["home"]) + (note if plan["sha"] else services)
     if plan["scratch"]:
         return out
     out["projectId"] = plan["project"]
@@ -648,7 +651,7 @@ class World:
             dest = sbmulti.ssh_dest(n, self.boxes[n], self.user, self.home)
             try:
                 r = subprocess.run(["ssh", *sbmulti.SSH_OPTS, "-o", "ConnectTimeout=3", dest,
-                                    "/usr/local/bin/box _route-info " + me],
+                                    sbworkspace.BOX + " _route-info " + me],
                                    capture_output=True, text=True, timeout=wait, stdin=subprocess.DEVNULL)
                 d = json.loads(r.stdout) if r.returncode == 0 else None
             except (OSError, ValueError, subprocess.TimeoutExpired):
@@ -667,7 +670,7 @@ class World:
 
     def background(self, *args, stdin=None):
         """`box ARGS` on its own, after the hook has answered."""
-        p = subprocess.Popen(["nice", "-n", "10", "/usr/local/bin/box", *args], start_new_session=True,
+        p = subprocess.Popen(["nice", "-n", "10", sbworkspace.BOX, *args], start_new_session=True,
                              stdin=subprocess.PIPE if stdin else subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL)
         if stdin:
@@ -681,8 +684,21 @@ class World:
     def git_facts(self, root, ref="HEAD"):
         return git_facts(root, ref=ref)
 
-    def checkout_ties(self, root):
-        return checkout_ties(root)
+    def checkout_ties(self, root, services=True):
+        return checkout_ties(root, services=services)
+
+    def workspace(self, tree, root):
+        """What the project's services need (lib/sbworkspace.py), None when it doesn't say or this is off."""
+        if str(self.cfg.get("WORKSPACES", "0")).strip().lower() not in ("1", "on", "yes", "true"):
+            return None
+        try:
+            return sbworkspace.load(tree, self.home) or sbworkspace.load(root, self.home)
+        except sbworkspace.Trouble:
+            return None
+
+    def known_back(self, name):
+        """How machine `name` reaches this one, as it said last."""
+        return ((self.sb.read_json(os.path.join(self.home, PEERS_REL), {}) or {}).get(name) or {}).get("back") or ""
 
     def only_here(self, root, rel, sha):
         """Why a file or folder of a checkout here isn't what commit `sha` has, or ""."""
@@ -807,6 +823,10 @@ def _place(event, w, store, now):
     ws = inp.get("workspaceStrategy") if isinstance(inp.get("workspaceStrategy"), dict) else {}
     shared = not launch and inp.get("isolation") != "worktree"
     facts, sha, warm, on_origin = None, "", False, False
+    services = None if scratch else w.workspace(tree, root)     # what its database and app need, when another machine can run them
+    needs = None
+    if services and (word := sbworkspace.stay_word(services, text)):
+        return stay(f"the task mentions {word}, which only works here")
     if scratch:
         if shared and not w.empty(th["worktree"] or root) and not scratch_root(th["worktree"] or root):
             return stay("its folder has files the other machine doesn't")
@@ -830,21 +850,26 @@ def _place(event, w, store, now):
             if why:
                 return stay(f"the task uses {rel or 'its checkout'}, {why}")
         if launch and not ws or shared:
-            why = w.checkout_ties(tree)
+            why = w.checkout_ties(tree, False) if services else w.checkout_ties(tree)
+            if services and inp.get("role") not in ("research", "review") and w.local_env(tree):
+                needs = services
             if not why and (rel := w.private(tree, text)):
                 why = f"the task uses {rel}, which Git ignores"
             if why:
                 return stay(why)
         if not shared and inp.get("role") not in ("research", "review"):    # a review only reads
             why = w.local_env(root)
-            if why:
+            if why and not services:
                 return stay(why)
+            needs = services if why else needs
         warm = shared and w.warm(tree)
         # T3 starts a linked delegate's checkout from whatever branch the project is on there (its newest commit on the
         # origin), so its commit is always named; a launch names its base itself
         sha = facts["sha"] if tool == "delegate_task" or not facts["tip"] else ""
         if launch and sha and not inp.get("message"):
             return stay("it starts from an older commit and has no task to say so")
+    if needs and (tool == "create_threads" or launch and not inp.get("message")):
+        return stay("it needs its database, and this way of starting can't bring that")
     # the machines
     down = store(lambda s: [n for n in w.boxes if recent(s, "down", n, now, DOWN_FOR)
                             or recent(s, "bad", n, now, BAD_FOR)])
@@ -859,6 +884,7 @@ def _place(event, w, store, now):
     fit = {r["name"] for r in rows if r["name"] != here
            and not sbbalance.peer_reasons(w.cfg, sbbalance.peer_signals(r["data"]))
            and (r["data"].get("disk_free") is None or r["data"]["disk_free"] >= DISK_FREE)}
+    data = {r["name"]: r["data"] for r in rows}
     login = (target.get("modelSelection") or {}).get("instanceId") if launch else target.get("providerInstanceId")
     logins = [login or (th["model"] or {}).get("instanceId")]
     if tool == "create_threads":
@@ -870,10 +896,12 @@ def _place(event, w, store, now):
     def decide(s):
         """(machine, why) with the starts of this very moment counted in, and this one counted for the next; None when
         it takes `known`. Under the lock: nothing slow in here."""
-        room = entry["room"] = rooms(rows, speeds, pending(s.get("sent") or [], now), sbmulti.PENDING_CORES)
+        coming = pending(s.get("sent") or [], now)
+        room = entry["room"] = rooms(rows, speeds, coming, sbmulti.PENDING_CORES)
+        full = needs and not sbworkspace.fits(data[here], needs["memory_gb"], coming.get(here, 0))
 
         def best(usable, warm=warm):
-            return choose(here, room, usable, struggling, warm, cores)
+            return choose(here, room, usable, struggling or full, warm, cores)
 
         def here_since(why):
             count(s, here, now, entry.get("n", 1))
@@ -900,6 +928,16 @@ def _place(event, w, store, now):
             if n in able and not has[n] and infos[n].get("back"):
                 has[n] = pid
                 known["here_only"].add(n)
+        if needs:       # only machines that have rehearsed its services and have the memory for them
+            rid = sbworkspace.recipe_id(needs)
+            for n in has:
+                if ((infos[n].get("workspaces") or {}).get(project) or {}).get("recipe") != rid:
+                    has[n] = None
+                elif not sbworkspace.fits(data[n], needs["memory_gb"], coming.get(n, 0)):
+                    has[n] = None
+            to = best({n for n in able if has.get(n)})
+            if to == here:
+                return here_since("no machine with more room is ready to run its database and app")
         # the roomiest machine that has the project or could get it: one that couldn't leaves the turn to the next
         top = best({n for n in able if has.get(n) or not recent(s, "cant", f"{n}:{project}", now, CANT_FOR)})
         if top == here:
@@ -907,7 +945,7 @@ def _place(event, w, store, now):
             return here_since("the machines with more room couldn't get a copy of its project"
                               + (f" ({'; '.join(sorted(whys))})" if whys else ""))
         note = ""
-        if not has.get(top) and not scratch:
+        if not has.get(top) and not scratch and not needs:
             if not recent(s, "prepare", f"{top}:{project}", now, PREPARE_EVERY):
                 stamp(s, "prepare", f"{top}:{project}", now)
                 jobs.append(top)
@@ -940,6 +978,9 @@ def _place(event, w, store, now):
                 if folder and w.origin_key(folder) == project:
                     clones[n] = pid
         got = store(decide)
+    if needs and store(lambda s: not recent(s, "prepare", "services:" + project, now, PREPARE_EVERY)
+                       and (stamp(s, "prepare", "services:" + project, now) or True)):
+        w.background("_workspace-prepare", stdin=json.dumps({"root": root}))      # the next machine, for the next start
     for n in jobs:
         w.background("_route-prepare", n, stdin=json.dumps({"url": facts["url"]}))
     to, why = got
@@ -958,10 +999,13 @@ def _place(event, w, store, now):
         w.offer(tree, sha, store(offered))
     plan = {"to": to, "here": here, "env": known["envs"][to], "project": known["has"][to], "sha": sha,
             "why": why.partition(" (")[0], "base": "" if to in known["here_only"] else (facts or {}).get("branch", ""), "source": source, "dest": w.dest(to),
-            "own": own, "home": w.home, "thread": th, "scratch": scratch}
+            "own": own, "home": w.home, "thread": th, "scratch": scratch,
+            "services": sbworkspace.note(needs, here, root.replace(w.home, "~", 1), "~/" + os.path.basename(root)) if needs else ""}
     if tool == "create_threads":
         return ({**entry, "to": "", "why": f"asked to start them on {to}: {why}"},
                 {"permissionDecision": "deny", "permissionDecisionReason": launches_instead(inp, plan)}, True)
+    if needs:
+        w.background("_workspace-go", to, stdin=json.dumps({"root": root, "tree": tree, "sha": sha}))
     out = {"updatedInput": rewrite(tool, inp, plan), "additionalContext": told(plan, tool)}
     if codex:
         out["permissionDecision"] = "allow"

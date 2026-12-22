@@ -90,6 +90,9 @@ DEFAULTS = {
     # agent balancing (lib/sbbalance.py): thresholds for "this machine is struggling"; etc/sharedbox.conf explains
     "BALANCE": "1", "BALANCE_MEM_PSI": "10", "BALANCE_LOAD_PER_CORE": "1.5", "BALANCE_MIN_FREE_GB": "auto",
     "BALANCE_MAX_AGENTS": "auto", "BALANCE_CALM": "0.7", "BALANCE_CALM_MIN": "10",
+    # agents of a project with its own database and app may start on another machine that has rehearsed running them
+    # (lib/sbworkspace.py)
+    "WORKSPACES": "0",
     # per-friend port block: PORT_BASE + index*PORT_BLOCK .. +PORT_BLOCK-1
     "PORT_BASE": "20000",
     "PORT_BLOCK": "100",
