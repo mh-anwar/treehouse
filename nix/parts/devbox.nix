@@ -16,7 +16,10 @@ let
   # dockerd-rootless.sh from /run/current-system/sw/bin, so it follows every update. It tries iptables and rootlesskit
   # itself first (dockerd's wrapper brings its own), and here neither is on anyone's PATH.
   dockerRootless = let docker = config.virtualisation.docker.package; in pkgs.runCommand "docker-rootless" { } ''
-    mkdir -p $out/bin; ln -s ${docker}/bin/dockerd-rootless $out/bin/dockerd-rootless.sh
+    mkdir -p $out/bin
+    substitute ${../rootless-docker.sh} $out/bin/dockerd-rootless.sh \
+      --replace-fail '#!/bin/bash' '#!${pkgs.runtimeShell}' --replace-fail @real@ ${docker}/bin/dockerd-rootless
+    chmod 0755 $out/bin/dockerd-rootless.sh
     tool=$out/bin/dockerd-rootless-setuptool.sh
     install -m 0755 ${docker.moby.src}/contrib/dockerd-rootless-setuptool.sh $tool
     substituteInPlace $tool --replace-fail 'PATH=$PATH:/sbin:/usr/sbin command -v iptables' \
@@ -74,13 +77,19 @@ in
     virtualisation.docker = {
       enable = lib.mkDefault true;
       autoPrune.enable = true;
+      # one group for all containers, whose limit `sharedbox-tune apply` sets (DOCKER_MEMORY_MAX)
+      daemon.settings.cgroup-parent = lib.mkDefault "containers.slice";
     };
+    # A switch never restarts Docker: its containers (databases, dev servers) would stop. A new version or setting is
+    # used from the next restart of the machine, which a new version asks for (sbdistro.nixos_reboot_required).
+    systemd.services.docker = lib.mkIf config.virtualisation.docker.enable { restartIfChanged = false; };
     # Rootless Docker an account set up itself (dockerd-rootless-setuptool.sh above, or carried over from another
     # distro): its user unit runs /usr/bin/dockerd-rootless.sh, which resolves through envfs to nixpkgs'
     # wrapper (rootlesskit, slirp4netns, fuse-overlayfs on its PATH), and newuidmap/newgidmap must be the setuid
     # ones in /run/wrappers/bin, first in PATH even when the unit sets its own.
     systemd.user.services.docker = lib.mkIf (config.virtualisation.docker.enable && !config.virtualisation.docker.rootless.enable) {
       overrideStrategy = "asDropin";
+      restartIfChanged = false;   # as system Docker above
       environment.PATH = lib.mkForce "/run/wrappers/bin:/usr/local/bin:/run/current-system/sw/bin:/usr/bin:/bin";
       # 5-10x the container network speed of the default, slirp4netns; pasta needs the "implicit" port driver
       environment.DOCKERD_ROOTLESS_ROOTLESSKIT_NET = "pasta";

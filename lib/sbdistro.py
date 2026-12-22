@@ -48,15 +48,17 @@ def current():
 
 def nixos_reboot_required(booted=NIXOS_BOOTED, profile=NIXOS_PROFILE):
     """NixOS: a reboot is needed when the system profile (what the next boot runs) has a different
-    kernel, initrd or kernel modules than the running system. Days since the profile changed."""
+    kernel, initrd, kernel modules or Docker than the running system (a switch never restarts Docker: that would
+    stop everyone's containers). Days since the profile changed."""
     def target(base, part):
         try:
-            return os.path.realpath(os.path.join(base, part))
+            p = os.path.join(base, part)
+            return os.path.realpath(p) if os.path.exists(p) else None
         except OSError:
             return None
     if not os.path.exists(booted) or not os.path.exists(profile):
         return None
-    if all(target(booted, p) == target(profile, p) for p in ("kernel", "initrd", "kernel-modules")):
+    if all(target(booted, p) == target(profile, p) for p in ("kernel", "initrd", "kernel-modules", "sw/bin/docker")):
         return None
     try:
         return max(0.0, (time.time() - os.lstat(profile).st_mtime) / 86400)

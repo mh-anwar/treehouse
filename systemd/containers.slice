@@ -1,0 +1,6 @@
+[Unit]
+Description=treehouse: system Docker's containers, all together (DOCKER_MEMORY_MAX; job containers are in heavy.slice)
+
+[Slice]
+ManagedOOMMemoryPressure=kill
+ManagedOOMMemoryPressureLimit=80%

@@ -68,6 +68,17 @@ class RebootRequired(unittest.TestCase):
         b = make_system(self.root, "sys-b", "k1", "i2", "m1")
         self.assertIsNotNone(sbdistro.nixos_reboot_required(self.link("booted", a), self.link("profile", b)))
 
+    def test_new_docker_needs_reboot(self):
+        """A switch leaves the running Docker alone, so a new one is only used after a restart."""
+        a = make_system(self.root, "sys-a", "k1", "i1", "m1")
+        b = make_system(self.root, "sys-b", "k1", "i1", "m1")
+        for s, v in ((a, "docker-1"), (b, "docker-2")):
+            os.makedirs(os.path.join(s, "sw", "bin"))
+            real = os.path.join(self.root, v)
+            open(real, "w").close()
+            os.symlink(real, os.path.join(s, "sw", "bin", "docker"))
+        self.assertIsNotNone(sbdistro.nixos_reboot_required(self.link("booted", a), self.link("profile", b)))
+
     def test_missing_paths_mean_unknown(self):
         self.assertIsNone(sbdistro.nixos_reboot_required(os.path.join(self.root, "nope"),
                                                          os.path.join(self.root, "nope2")))

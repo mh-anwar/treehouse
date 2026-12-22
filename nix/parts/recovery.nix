@@ -103,6 +103,11 @@ in
       default = null;
       description = "Address the health gate pings when Tailscale is down. Default: the default route's gateway at the time of the check.";
     };
+    crashLogInRam = mkOption {
+      type = types.bool;
+      default = grubMode;
+      description = "Keep a kernel crash's last lines in 2 MB of RAM that a restart (not a power cut) leaves alone: for machines without UEFI, whose firmware can't store them.";
+    };
     initrdSsh = {
       enable = mkEnableOption "SSH during early boot (port 2222)" // { default = true; };
       port = mkOption { type = types.port; default = 2222; };
@@ -304,6 +309,14 @@ in
           ExecStart = "${pkgs.systemd}/bin/systemctl reboot";
         };
       };
+    })
+
+    # ---------- the last lines of a kernel crash, kept over the restart (/var/lib/systemd/pstore) ----------
+    # UEFI machines keep them in the firmware by themselves.
+    (lib.mkIf cfg.crashLogInRam {
+      boot.kernelParams = [ "reserve_mem=2M:4096:treehouse" "ramoops.mem_name=treehouse" "ramoops.record_size=0x20000"
+                            "ramoops.max_reason=2" "ramoops.ecc=1" ];
+      boot.initrd.kernelModules = [ "ramoops" ];   # before systemd-pstore looks for something to keep
     })
 
     # ---------- the same on a legacy-BIOS machine moved in place (the old GRUB counts boots) ----------
