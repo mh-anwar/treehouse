@@ -22,11 +22,13 @@ _loader = importlib.machinery.SourceFileLoader("sbupdate_t", os.path.join(LIB, "
 upd = importlib.util.module_from_spec(importlib.util.spec_from_loader("sbupdate_t", _loader))
 _loader.exec_module(upd)
 sb = upd.sb
+import sbrecovery  # noqa: E402
 # these tests are the Debian/Ubuntu updater (the 2.4 line's logic, still in this code); main itself is the NixOS
 # line, whose updater on any other distro only says so (LineTests below)
 LINE = upd.release_line()
 upd.release_line = lambda: ""
 upd.nixos = lambda: False
+REAL_TAGS = upd.remote_release_tags
 
 
 def git(repo, *args):
@@ -38,6 +40,7 @@ def git(repo, *args):
 
 class UpdateCase(unittest.TestCase):
     def setUp(self):
+        self.enterContext(mock.patch.object(upd, "my_turn", lambda target: True))
         self.tmp = tempfile.mkdtemp(prefix="sbupd-")
         self.repo = os.path.join(self.tmp, "treehouse")
         os.makedirs(self.repo)
@@ -402,6 +405,8 @@ class NixOSUpdate(unittest.TestCase):
                      mock.patch.object(upd, "remote_release_tags",
                                        lambda repo, nightly: {"nixos-v3.0.0": self.OLD, "nixos-v3.1.0": self.NEW}),
                      mock.patch.object(sb, "STATE_DIR", self.tmp), mock.patch.object(sb, "LIB_DIR", self.tmp),
+                     mock.patch.object(upd, "running_commit", lambda: ""),
+                     mock.patch.object(upd.sbbusy, "wait_quiet", lambda *a: []),   # test_update_order.py has the real one
                      mock.patch.object(sb, "load_config", lambda *a, **k: dict(self.cfg)),
                      mock.patch.object(sb, "log_event", lambda *a, **k: None)):
             what.start()
@@ -412,6 +417,8 @@ class NixOSUpdate(unittest.TestCase):
 
     def run_cmd(self, cmd, **kw):
         name = os.path.basename(cmd[0])
+        if cmd[1:2] == ["build"]:
+            return subprocess.CompletedProcess(cmd, 0, "", "")
         self.ran.append(name)
         rc = 0
         if name == "sharedbox-recovery":
@@ -446,6 +453,32 @@ class NixOSUpdate(unittest.TestCase):
         self.assertEqual(self.ran, ["sharedbox-recovery", "nix", "treehouse-switch"])
         self.assertEqual((self.state()["state"], self.state()["commit_full"]), ("done", self.NEW))
         self.assertEqual(self.during["target"], self.NEW[:12])   # what the machine after this one compares
+
+    def test_a_hand_deployed_commit_only_moves_to_a_release_that_contains_it(self):
+        self.write_lock("c" * 40)
+        # what an earlier update recorded says nothing about a commit deployed by hand since
+        sb.write_json(upd.STATUS, {"version": "nixos-v3.0.0", "commit_full": self.OLD})
+        asked = []
+        for has_it in (False, True):
+            self.ran.clear()
+            with mock.patch.object(upd, "contains", lambda *a: asked.append(a) or has_it):
+                rc, out = self.update()
+            self.assertEqual((rc, "treehouse-switch" in self.ran, "update" in sbrecovery.read_waits(self.tmp)), (0, has_it, not has_it))
+        self.assertEqual(asked[0], ("mh-anwar/treehouse", "c" * 40, self.NEW))
+
+    def test_old_ubuntu_line_settings_change_nothing(self):
+        """UPDATE_SOURCE and UPDATE_BRANCH named a checkout of the Debian/Ubuntu line: neither is read here, and that
+        line's newer tags aren't candidates."""
+        self.cfg.update(UPDATE_SOURCE="/nonexistent/checkout", UPDATE_BRANCH="release/2.4", UPDATE_FOLLOW="branch")
+        for args in ((), ("ada",)):
+            self.write_lock(self.OLD)
+            self.ran.clear()
+            self.assertEqual(self.update(*args)[0], 0)
+            self.assertNotIn("git", self.ran)
+            self.assertEqual(self.rev(), self.NEW)
+        listing = "".join(f"{c * 40}\trefs/tags/{t}\n" for c, t in (("d", "v9.9.9"), ("e", "nixos-v3.0.0"), ("f", "v2.4.2")))
+        with mock.patch.object(upd.subprocess, "run", lambda cmd, **k: subprocess.CompletedProcess(cmd, 0, listing, "")):
+            self.assertEqual(REAL_TAGS("mh-anwar/treehouse", False), {"nixos-v3.0.0": "e" * 40})
 
     def test_not_its_turn_changes_nothing(self):
         self.gate_rc = 75

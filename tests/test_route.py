@@ -3,6 +3,7 @@ when a far result is believed, and bringing files back. The far side is a stub: 
     python3 -m unittest tests.test_route -v"""
 
 import contextlib
+import io
 import json
 import os
 import subprocess
@@ -533,6 +534,32 @@ r.main_run([{self.bin + '/python3'!r}, "-m", "pytest"], argv)
             return n, p.wait(20), p.stderr.read()
         self.start = start
         self.assertEqual(self.go("ok", clean=False), (3000001, 0, b""))
+
+    def test_the_reason_a_command_stayed_is_kept(self):
+        def last():
+            with open(self.home + "/.sharedbox/route/state.json") as f:
+                return next(iter(json.load(f)["commands"].values())).get("last")
+        self.go("ok", clean=False)
+        self.assertEqual(last(), "it takes only 0 s here")
+        write(self.root + "/app.py", "os.environ['ODD_NAME']")
+        with mock.patch.dict(os.environ, ODD_NAME="secret-value"):
+            self.go("ok", clean=False)
+        self.assertIn("ODD_NAME", last())
+        self.assertNotIn("secret-value", last())
+
+    def test_a_comparison_that_didnt_happen_says_why(self):
+        mem, job = r.Memory(self.home), ["python3", "-m", "pytest"]
+        out = io.StringIO()
+        with mock.patch.object(r.pwd, "getpwuid", return_value=type("P", (), {"pw_dir": self.home})), \
+                mock.patch.object(r.os, "nice"), contextlib.redirect_stdout(out):
+            for broken, want in ((None, "no other machine has room"), (OSError("x"), "the comparison broke off (OSError)")):
+                write(self.home + "/learn.json", json.dumps({"argv": job, "cwd": self.root}))
+                with mock.patch.object(r, "learn", side_effect=broken, return_value={"why": want}):
+                    with contextlib.suppress(OSError):
+                        r.main_learn(self.home + "/learn.json")
+                self.assertEqual(next(iter(mem.read()["commands"].values()))["last"], want)
+            r.cmd_route({"ROUTE_CHECKS": "test"}, self.home, type("A", (), {"op": "status", "json": False}))
+        self.assertIn("last time it stayed: the comparison broke off", out.getvalue())
 
     def test_a_lost_run_is_not_tried_there_again_at_once(self):
         for far, clean in (("dies", False), ("busy", True)):

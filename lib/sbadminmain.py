@@ -14,7 +14,9 @@ import sys
 import time
 
 import sbcommon as sb
+import sbdistro
 import sbfed
+import sbrecovery
 import sbshared
 from sbadmincore import (
     FED_KEY, FED_SIGNERS, account_lock, die, fed_me, fed_state, gate_delete, gate_dirs, handover_state, run,
@@ -56,7 +58,8 @@ HANDOVER_LEFT = ("Left to do by hand (box help machines): move the public site s
                  "and sign-ups only work once the public site is on {to}); copy the friends' home folders and the "
                  "group servers' folders to {to}, start the friends' services there and stop them here, and start the "
                  "group servers there; check that the owner's T3 runs "
-                 "on {to}. To undo, run box machines main {me} on {to}: restoring the backups by hand leaves the "
+                 "on {to}. Everyone's own files in ~/me stay here until they copy them: box me move. "
+                 "To undo, run box machines main {me} on {to}: restoring the backups by hand leaves the "
                  "other machines' copies pointing at {to}.")
 _sleep = time.sleep       # tests replace it
 
@@ -113,8 +116,7 @@ def roster_handover(hs):
 
 
 def installed_commit():
-    st = sb.read_json(os.path.join(sb.STATE_DIR, "update.json"), {}) or {}
-    return str(st.get("commit_full") or st.get("commit") or "")
+    return sbdistro.running_version(sb.read_json(os.path.join(sb.STATE_DIR, "update.json"), {}) or {})
 
 
 BACKUP_FILES = ("REGISTRY", "SHARED_JSON", "CONF_PATH")
@@ -319,7 +321,7 @@ def fed_handover(cfg, to, by, force=False):
         return {"ok": False, "error": f"{to} doesn't follow this machine as the main one (it follows "
                                       f"{', '.join(chk.get('follows') or []) or 'none'}). Nothing changed."}
     mine, theirs = installed_commit(), str(chk.get("commit") or "")
-    if not force and (not mine or mine != theirs):  # --force skips only this check
+    if not force and not (mine and mine == theirs or sbrecovery.same_commit(mine, theirs)):  # --force skips only this check
         return {"ok": False, "error": f"{to} runs another treehouse version ({theirs[:12] or 'unknown'}; this machine "
                                       f"{mine[:12] or 'unknown'}). Update both to the same version first. Nothing "
                                       "changed."}

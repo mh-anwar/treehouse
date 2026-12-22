@@ -79,6 +79,17 @@ class RebootRequired(unittest.TestCase):
             os.symlink(real, os.path.join(s, "sw", "bin", "docker"))
         self.assertIsNotNone(sbdistro.nixos_reboot_required(self.link("booted", a), self.link("profile", b)))
 
+    def test_the_version_is_what_runs_not_what_the_last_update_wrote(self):
+        system = os.path.join(self.root, "running")
+        os.makedirs(os.path.join(system, "etc", "treehouse"))
+        with open(os.path.join(system, "etc", "treehouse", "version"), "w") as f:
+            f.write("abc1234\n")
+        v = lambda up, s=system: sbdistro.running_version(up, s)  # noqa: E731
+        self.assertEqual(v({"commit": "0123456789ab", "commit_full": "0123456789ab" + "c" * 28}), "abc1234")   # by hand since
+        self.assertEqual(v({"commit_full": "abc1234" + "d" * 33}), "abc1234" + "d" * 33)
+        self.assertEqual(v({}), "abc1234")
+        self.assertEqual(v({"commit": "0123456789ab"}, os.path.join(self.root, "none")), "0123456789ab")
+
     def test_missing_paths_mean_unknown(self):
         self.assertIsNone(sbdistro.nixos_reboot_required(os.path.join(self.root, "nope"),
                                                          os.path.join(self.root, "nope2")))

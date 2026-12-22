@@ -412,7 +412,7 @@ class Fleet(unittest.TestCase):
         t, now, since = "abcdef123456", 10_000_000, 10_000_000 - 120
         v = lambda upd, **kw: rec.update_verdict({"update": upd, **kw}, t, now, since)[0]  # noqa: E731
         self.assertEqual(v({"state": "running", "target": t, "started": now - 300}), "wait")
-        stale = {"update": {"state": "running", "target": t, "started": now - 3 * 3600}}  # crashed mid-update
+        stale = {"update": {"state": "running", "target": t, "started": now - 13 * 3600}}  # crashed mid-update
         self.assertEqual(rec.update_verdict(stale, t, now, now - 31 * 60)[0], "go")
         self.assertEqual(v({"state": "done", "commit": t, "finished": now - 60}), "wait")  # settling
         self.assertEqual(v({"state": "done", "commit": t, "finished": now - 3600}), "go")
@@ -982,6 +982,10 @@ class NetworkConfigBroken(unittest.TestCase):
 
 
 class Wiring(unittest.TestCase):
+    def setUp(self):
+        import sbdistro
+        self.enterContext(mock.patch.object(sbdistro, "nixos_reboot_required", lambda *a: None))
+
     def test_the_installer_installs_and_sets_it_up(self):
         with open(os.path.join(ROOT, "install.sh")) as f:
             text = f.read()
@@ -1054,15 +1058,17 @@ class Wiring(unittest.TestCase):
 
     def test_an_update_hold_ends_whenever_the_gate_lets_this_machine_go(self):
         with tempfile.TemporaryDirectory() as d:
-            held = os.path.join(d, "update-held.json")
+            held = os.path.join(d, "update-round.json")
             for code in (0, rec.REFUSE):
                 with open(held, "w") as f:
-                    f.write("{}")
-                with mock.patch.object(recovery, "UPDATE_HELD_JSON", held), \
+                    f.write('{"target": "abcdef123456", "waited": ["birchbox"], "held": true}')
+                with mock.patch.object(recovery, "UPDATE_ROUND_JSON", held), \
                         mock.patch.object(recovery, "update_gate", lambda cfg, a, c=code: sys.exit(c)), \
                         self.assertRaises(SystemExit):
                     recovery.cmd_update_gate({}, None)
-                self.assertEqual(os.path.exists(held), code != 0)
+                with open(held) as f:
+                    left = json.load(f)
+                self.assertEqual((left.get("held", False), left["waited"]), (code != 0, ["birchbox"]))
 
     def test_a_machine_marked_for_maintenance_skips_its_own_restart(self):
         import sbcommon as sb

@@ -17,24 +17,33 @@ Every update is all or nothing:
 Writes /var/lib/sharedbox/update.json for the dashboard (state running | done | failed | rolled_back | current).
 Exits non-zero when an update failed, so the unit shows as failed and the hourly health check emails the owner.
 """
+import fcntl
 import glob
+import json
 import os
 import pwd
 import re
+import shutil
 import socket
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 
 sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", "/usr/lib/sharedbox"))
 import sbcommon as sb  # noqa: E402
+import sbbusy  # noqa: E402
+import sbdistro  # noqa: E402
+import sbrecovery  # noqa: E402
 
 STATUS = os.path.join(sb.STATE_DIR, "update.json")
 LOG = os.path.join(sb.STATE_DIR, "update.log")
 HEALTH_WAIT = 90        # seconds the dashboard gets to come back after an install
 TEST_TIMEOUT = 900      # the unit suite takes ~1.5 min on a busy machine
 FETCH_TIMEOUT = 180
+QUIET_WAIT_S = 1800     # for agents to finish before an automatic install; the other machines wait meanwhile
 RELEASES = "refs/treehouse-releases/"   # origin's release tags, fetched here so the owner's own tags are untouched
 RELEASE_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")   # stable releases: no v2.1.0-rc1, no install-counter
 NIGHTLY_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)-nightly\.(\d{8})\.(\d+)$")   # .github/release.py nightly
@@ -350,12 +359,13 @@ def my_turn(target):
     gate = os.path.join(sb.LIB_DIR, "sharedbox-recovery")
     if os.path.exists(gate):
         try:
-            if subprocess.run([gate, "update-gate", "--target", target], timeout=4 * 3600).returncode == 75:
+            if subprocess.run([gate, "update-gate", "--target", target], timeout=4 * 3600).returncode != 0:
                 status(checked=int(time.time()))
-                print("not tonight: another machine hasn't finished this update, or had to undo it")
+                print("not tonight: another machine hasn't finished this update, had to undo it, or doesn't answer")
                 return False
-        except (OSError, subprocess.SubprocessError) as e:
-            print(f"update gate didn't answer ({e!r}); updating anyway", file=sys.stderr)
+        except (OSError, subprocess.SubprocessError) as e:   # unchecked, every machine could take a bad one at once
+            print(f"update gate didn't answer ({e!r}): not tonight", file=sys.stderr)
+            return False
     return True
 
 
@@ -368,6 +378,7 @@ def installed_commit(src, st):
 
 
 # ---------- NixOS: a new flake lock + treehouse-switch (docs/nixos.md section 6) ----------
+BEFORE_UPDATE = ".before-update"   # flake.lock as it was, while an update runs
 NIXOS_FLAKE = os.environ.get("TREEHOUSE_FLAKE", "/etc/nixos")
 UPSTREAM = "mh-anwar/treehouse"
 SWITCH_LAST = "/var/lib/treehouse/switch/last.json"   # treehouse-switch's own record of its last change
@@ -375,6 +386,26 @@ SWITCH_LAST = "/var/lib/treehouse/switch/last.json"   # treehouse-switch's own r
 
 def nixos():
     return os.path.exists("/etc/NIXOS")
+
+
+def running_commit():
+    """The treehouse commit the running system was built from (short), '' when it names none (a local change)."""
+    c = sbdistro.nixos_commit(sbdistro.NIXOS_RUNNING)
+    return c if re.fullmatch(r"[0-9a-f]{7,40}", c) else ""
+
+
+def undo_cut_off(lockfile):
+    """An update that was cut off (a power cut, a kill) before its switch left the new version in flake.lock: put the old
+    lock back. One cut off after it only left the copy."""
+    before = lockfile + BEFORE_UPDATE
+    if not os.path.exists(before):
+        return
+    now = (nixos_input(sb.read_json(lockfile, {}) or {}, "treehouse").get("locked") or {}).get("rev", "")
+    if running_commit() and sbrecovery.same_commit(running_commit(), now):
+        os.remove(before)
+    else:
+        print("the last update was cut off before it was installed: starting again")
+        os.replace(before, lockfile)
 
 
 def nixos_lock(flake):
@@ -409,6 +440,45 @@ def remote_release_tags(repo, nightly):
     return {t: c for t, c in tags.items() if nixos_version_key(t, nightly)}
 
 
+def note_wait(why, fix):
+    sbrecovery.note_wait(sb.STATE_DIR, "update", why, fix, time.time())
+
+
+def clear_wait():
+    """The newest release runs here: nothing waits, and who installed it before this machine no longer matters."""
+    sbrecovery.clear_wait(sb.STATE_DIR, "update")
+    try:
+        os.remove(sbrecovery.round_path(sb.STATE_DIR))
+    except OSError:
+        pass
+
+
+def hold(why, fix):
+    """Nothing to install tonight although there is a newer release: on record, and the owner hears of it."""
+    status(checked=int(time.time()))
+    note_wait(why, fix)
+    print(why)
+
+
+def contains(repo, old, new):
+    """True when the commit `new` has everything `old` has (GitHub's comparison; the machine has no checkout)."""
+    url = f"https://api.github.com/repos/{repo}/compare/{old}...{new}?per_page=1"
+    req = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": "treehouse"})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            return json.loads(r.read(64 << 20)).get("status") in ("ahead", "identical")
+    except urllib.error.HTTPError as e:
+        if e.code == 404:       # a commit that was never pushed: nothing released contains it
+            return False
+        raise
+
+
+def packages_date(lock):
+    """When the lock's nixpkgs is from (seconds), 0 when it names none."""
+    return max((int((n.get("locked") or {}).get("lastModified") or 0) for n in (lock.get("nodes") or {}).values()
+                if (n.get("locked") or {}).get("repo") == "nixpkgs"), default=0)
+
+
 def nixos_update(cfg, auto, by):
     """Move the treehouse input of /etc/nixos to the newest release and switch with automatic rollback. Only
     forward; the new lock must still take nixpkgs from NixOS's own repository."""
@@ -423,6 +493,21 @@ def nixos_update(cfg, auto, by):
         return
     flake = NIXOS_FLAKE
     lockfile = os.path.join(flake, "flake.lock")
+    one = sb.open_lock(os.path.join(sb.STATE_DIR, "update.lock"))
+    try:
+        fcntl.flock(one, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:     # the button during the nightly one: two would undo each other's flake.lock
+        os.close(one)
+        print("an update is already running")
+        return
+    try:
+        nixos_update_locked(cfg, auto, by, flake, lockfile)
+    finally:
+        os.close(one)
+
+
+def nixos_update_locked(cfg, auto, by, flake, lockfile):
+    undo_cut_off(lockfile)
     lock = nixos_lock(flake)
     th = nixos_input(lock, "treehouse")
     orig = th.get("original") or {}
@@ -441,52 +526,110 @@ def nixos_update(cfg, auto, by):
         return
     tag = max(tags, key=lambda t: nixos_version_key(t, nightly))
     target = tags[tag]
-    cur_tag = st.get("version") or next((t for t, c in tags.items() if c == installed), "")
-    if installed == target:
-        status(checked=int(time.time()), commit=target[:12], commit_full=target, version=tag)
+    # by the commit, not by what the last update recorded: someone may have switched to another one by hand since
+    cur_tag = next((t for t, c in tags.items() if c == installed), "") or \
+        (st.get("version") if st.get("commit_full") == installed else "") or ""
+    if sbdistro.nixos_start_failed() and sbrecovery.same_commit(sbdistro.nixos_start_failed(), target):
+        status(checked=int(time.time()))
+        print(f"{tag} is installed, but it didn't start here: waiting for the next release")
+        return
+    running = running_commit()
+    if installed == target and (not running or sbrecovery.same_commit(running, target)):
+        # also after someone put it right by hand: the machines after this one stop holding back
+        status(state="done", checked=int(time.time()), commit=target[:12], commit_full=target, version=tag, broke="",
+               failed_commit="", error="")
+        clear_wait()
         print(f"already on {tag}")
         return
+    if installed == target:
+        print(f"{tag} is in the lock file, but this machine runs {running}: installing it")
+        installed = next((c for c in (st.get("commit_full") or "", *tags.values()) if sbrecovery.same_commit(c, running)), running)
+        cur_tag = next((t for t, c in tags.items() if c == installed), "")
     if cur_tag and nixos_version_key(cur_tag, True) and nixos_version_key(tag, True) <= nixos_version_key(cur_tag, True):
         status(checked=int(time.time()))
         print(f"{tag} doesn't follow the installed {cur_tag}; not installing it")
         return
+    if th and not installed:
+        why = "this machine's treehouse comes from a local folder, not from GitHub: it isn't replaced by itself"
+        return hold(why, "Ask your agent there to move it to a release.")
+    if not (cur_tag and nixos_version_key(cur_tag, True)) and installed:
+        # a commit of its own, not a release (deployed by hand): a release from before it, or one that only adds
+        # security fixes to an older release, would take newer work away
+        try:
+            ahead = contains(repo, installed, target)
+        except (OSError, ValueError) as e:
+            status(state="failed", finished=int(time.time()), by=by, error=f"couldn't compare versions: {e}"[:400])
+            sys.exit(1)
+        if not ahead:
+            why = f"this machine runs {installed[:12]}, which {tag} doesn't contain; it waits for a release that does"
+            return hold(why, "The next stable release that has it goes on by itself.")
     if auto and not my_turn(target):
         return
-    old = None
-    if os.path.exists(lockfile):
-        with open(lockfile) as f:
-            old = f.read()
+    before = lockfile + BEFORE_UPDATE
+    if os.path.exists(lockfile):        # kept beside it until this update ends, however it ends
+        shutil.copy2(lockfile, before + ".tmp")
+        os.replace(before + ".tmp", before)
     began = int(time.time())
     status(state="running", started=began, by=by, error="", target=target[:12])   # the commit: what update-gate asks
 
+    def restore():
+        if os.path.exists(before):
+            os.replace(before, lockfile)
+
     def fail(why, state="failed"):
-        if old is not None:   # the flake's pinned versions as they were (written atomically)
-            tmp = lockfile + ".restore"
-            with open(tmp, "w") as f:
-                f.write(old)
-            os.replace(tmp, lockfile)
+        restore()
         status(state=state, finished=int(time.time()), error=why[:400], failed_commit=tag)
         sb.log_event("treehouse_update_failed", by, commit=tag, error=why[:200])
         sys.exit(1)
 
     r = subprocess.run(["nix", "--extra-experimental-features", "nix-command flakes", "flake", "lock", flake,
-                        "--override-input", "treehouse", f"github:{repo}/{tag}"], capture_output=True, text=True)
+                        "--override-input", "treehouse", f"github:{repo}/{target}"], capture_output=True, text=True)
     if r.returncode != 0:
         fail("couldn't lock the new version: " + (r.stderr or "").strip()[-300:])
-    for node in (nixos_lock(flake).get("nodes") or {}).values():
+    new_lock = nixos_lock(flake)
+    got = (nixos_input(new_lock, "treehouse").get("locked") or {}).get("rev", "")
+    if got != target:
+        fail(f"asked for {tag} ({target[:12]}) and got {got[:12] or 'nothing'}: not installing it")
+    if packages_date(new_lock) < packages_date(lock):
+        fail(f"{tag} has older system packages than this machine: not installing it")
+    for node in (new_lock.get("nodes") or {}).values():
         lk = node.get("locked") or {}
         if lk.get("repo") == "nixpkgs" and lk.get("owner") != "NixOS":
             fail(f"the new version takes nixpkgs from {lk.get('owner')}/nixpkgs, not NixOS/nixpkgs: not installing it")
-    r = subprocess.run(["treehouse-switch", "--flake", flake])
+    if auto:
+        # built first: only the switch itself disturbs anybody, and it follows the last look at once
+        if subprocess.run(["treehouse-switch", "build", "--flake", flake], stdout=subprocess.DEVNULL).returncode != 0:
+            fail("the new version couldn't be built; this machine is as it was")
+        why = sbbusy.wait_quiet(cfg, QUIET_WAIT_S)
+        if why:
+            restore()
+            status(state="done")      # not installing any more: the machines after this one may
+            return hold("agents worked all night (" + ", ".join(why[:4]) + ")",
+                        "Press Update treehouse on its dashboard when it suits you.")
+    # the button is a person's decision: it may also try a version again that was undone before
+    env = os.environ if auto else {**os.environ, "TREEHOUSE_SWITCH_RETRY": "1"}
+    r = subprocess.run(["treehouse-switch", "--flake", flake, *(["--automatic"] if auto else [])], env=env)
+    if r.returncode == 3 and auto:
+        restore()
+        status(state="done")
+        return hold(f"{tag} would stop running containers", "Press Update treehouse on its dashboard when that is fine.")
     if r.returncode != 0:
         last = sb.read_json(SWITCH_LAST, {}) or {}
-        undone = last.get("state") == "rolled-back" and int(last.get("started") or 0) >= began
+        tonight = int(last.get("started") or 0) >= began
+        if tonight and last.get("outage"):
+            fail("the internet went away during the switch, so it was undone; it tries again tomorrow night")
+        undone = last.get("state") == "rolled-back" and tonight
         if undone or st.get("broke") == target[:12]:   # tonight, or before (treehouse-switch doesn't try it twice)
             status(broke=target[:12])   # the machines after this one don't take it
+            note_wait("the new version didn't come up healthy and was undone", "Ask your agent there to look; the next "
+                      "release goes on by itself.")
             fail("the new version didn't come up healthy and was switched back (treehouse-switch status)", "rolled_back")
         fail("the new version couldn't be built or switched to; this machine is as it was")
     status(state="done", finished=int(time.time()), commit=target[:12], commit_full=target, version=tag,
-           subject=f"treehouse {tag}")
+           subject=f"treehouse {tag}", broke="", failed_commit="")
+    if os.path.exists(before):
+        os.remove(before)
+    clear_wait()
     sb.log_event("treehouse_updated", by, commit=tag)
     print(f"treehouse {tag} is running")
 

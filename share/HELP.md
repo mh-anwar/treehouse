@@ -821,6 +821,19 @@ in `~/me/agents.db` (SQLite). `~/me/AGENTS.md` describes the tables; `~/me/queri
   A second home folder of the same account (a T3 that moved here and kept its old one) is read too when the owner's
   `ME_MORE_HOMES` in `/etc/sharedbox/sharedbox.conf` names it.
   Between machines only the new part of a session travels, compressed.
+- The user's own files in `~/me` (notes, repositories) stay on the machine they were made on. When another machine became the
+  main one, `box me move` on the old one copies them there, once the user wants it; nothing does it by itself. `--check` only says
+  what it would copy. They arrive in a new folder, `~/me/from-MACHINE-DATE/`, never merged with what is there; putting things in
+  their place is up to the user or you. Both sides are compared by content before it says it is done. For gigabytes, run it
+  in the background.
+- It changes nothing and says why when a file is open for writing in any program, a file can't be read or belongs to another
+  account, something is mounted inside `~/me`, the main machine doesn't answer or has too little disk, or two machines say
+  they are the main one. Links, Git worktrees and `core.worktree` settings that point outside `~/me`: `--links` copies them
+  as they are, but they may not work there. The main machine has two accounts of the user: ask which one, then `--account NAME`.
+  Access lists (ACLs) are not copied. A copy that stopped half way ends in `.unfinished` and can go.
+- The originals stay, with a note next to them; nothing here deletes them. `box me move --compare` says whether both are still
+  the same, or what differs.
+- It can't see unsaved work in an editor, or a program on another machine writing to a network folder: save and close those first.
 - Laptops: `box laptop setup` has the laptop's agent save this same code there (`box me kit` prints it), index the
   laptop's sessions into its own ~/me/agents.db once a day, and send them to the machines (`box me import`, JSON
   lines on stdin; sessions claiming to be from a treehouse machine are left out). They show up here under the

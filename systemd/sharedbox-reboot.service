@@ -5,7 +5,7 @@ Description=sharedbox: scheduled reboot, SCHEDULED_REBOOT_DAYS (clears memory le
 Type=oneshot
 # never reboot a box that just came up (e.g. an update reboot a few minutes earlier)
 ExecCondition=/bin/sh -c 'test "$(cut -d. -f1 /proc/uptime)" -gt 3600'
-# waits (up to 2 hours) while an agent is mid-turn, and up to 1 hour more for a package install
+# waits (up to 2 hours) while an agent is mid-turn, then skips the night; up to 1 hour more for a package install
 # (REBOOT_WAIT_MAX + PKG_WAIT_MAX in sharedbox-janitor), then: shutdown -r +5 with a broadcast. The timeout must
 # stay above that sum, or systemd kills the wait just before it would reboot.
 ExecStart=/usr/lib/sharedbox/sharedbox-janitor reboot
