@@ -130,15 +130,24 @@ def cmd_may_run(a):
     sys.exit(1)
 
 
-def arm_fence_timer(delay_s):
-    """Arm a transient systemd timer as a second independent fence in case this daemon hangs or dies."""
-    delay = max(5, int(delay_s))
-    subprocess.run(
-        ["systemd-run", "--quiet", "--replace", "--unit=sharedbox-successor-fence",
-         f"--on-active={delay}s", "--description=treehouse Successor dead-man fence",
+def arm_fence_timer(until_boottime_s):
+    """Arm a suspend-aware transient systemd timer (OnBootSec = CLOCK_BOOTTIME) as a second independent fence.
+
+    Returns True iff the timer was actually armed; callers must NEVER publish a lease if this returns False.
+    """
+    target_boot = max(int(boottime()) + 5, int(until_boottime_s))
+    subprocess.run(["systemctl", "stop", "sharedbox-successor-fence.timer"],
+                   capture_output=True, check=False, timeout=15)
+    subprocess.run(["systemctl", "reset-failed", "sharedbox-successor-fence.timer", "sharedbox-successor-fence.service"],
+                   capture_output=True, check=False, timeout=15)
+    r = subprocess.run(
+        ["systemd-run", "--quiet", "--collect", "--unit=sharedbox-successor-fence",
+         f"--on-boot={target_boot}s", "--timer-property=AccuracySec=1s",
+         "--description=treehouse Successor dead-man fence",
          sys.executable, "-I", os.path.realpath(__file__), "fence"],
         capture_output=True, check=False, timeout=15,
     )
+    return r.returncode == 0
 
 
 def disarm_fence_timer():
@@ -238,19 +247,36 @@ def cmd_run(a):
     while True:
         if witness_url:
             try:
-                if node.main == me and probe_control_write():
+                if mode == "watch":
+                    # Watch mode is strictly read-only: NEVER POST to /renew or /takeover!
+                    with urllib.request.urlopen(witness_url.rstrip("/") + "/health", timeout=10) as r:
+                        outer = json.loads(r.read(65536))
+                    view = _decode_witness_reply(outer)
+                    node.sync_view(view, boottime())
+                    if node.main == me:
+                        _watch_log({"ts": int(time.time()), "event": "would_renew", "epoch": node.epoch})
+                    else:
+                        extra_wait = _rank_extra_wait(cfg, me)
+                        if extra_wait is not None and node.candidate_ready(boottime()) and (
+                                node.observed_wait(boottime()) >= wait_s + extra_wait):
+                            _watch_log({"ts": int(time.time()), "event": "would_takeover",
+                                        "epoch": node.epoch, "observed_wait_s": round(node.observed_wait(boottime()), 1)})
+                elif node.main == me and probe_control_write():
                     send_m = boottime()
                     rep = _witness_post(witness_url, "/renew", me,
                                         {"epoch": node.epoch, "boot_id": node.boot_id, "ack_token": node.last_ack_token},
                                         key_path)
                     if rep.get("ok") and node.on_witness_grant_or_renew(send_m, rep, boottime()):
-                        held_permit = True
                         _save_runtime(node)
-                        if mode == "active":
+                        # Verified suspend-aware fence timer is a prerequisite for publishing a lease!
+                        if arm_fence_timer(node.permit_until_mono):
+                            held_permit = True
                             write_lease(node.epoch, node.permit_until_mono, me, rep.get("homes"))
-                            arm_fence_timer(max(5, node.permit_until_mono - boottime()))
                         else:
-                            _watch_log({"ts": int(time.time()), "event": "would_renew", "epoch": node.epoch})
+                            _watch_log({"ts": int(time.time()), "event": "fence_arm_failed", "epoch": node.epoch})
+                            node.permit_until_mono = -1.0
+                            cmd_fence(a)
+                            held_permit = False
                     elif rep.get("epoch"):
                         node.sync_view(rep, boottime())
                         _save_runtime(node)
@@ -262,23 +288,24 @@ def cmd_run(a):
                     extra_wait = _rank_extra_wait(cfg, me)
                     if extra_wait is not None and node.candidate_ready(boottime()) and (
                             node.observed_wait(boottime()) >= wait_s + extra_wait):
-                        if mode == "watch":
-                            _watch_log({"ts": int(time.time()), "event": "would_takeover",
-                                        "epoch": node.epoch, "observed_wait_s": round(node.observed_wait(boottime()), 1)})
-                        else:
-                            send_m = boottime()
-                            rep = _witness_post(witness_url, "/takeover", me, {
-                                "expected_epoch": node.epoch, "expected_counter": (node.obs_key or (0, 0))[1],
-                                "boot_id": node.boot_id, "observed_wait_s": node.observed_wait(boottime()),
-                                "wait_s": wait_s,
-                            }, key_path)
-                            if rep.get("ok") and node.on_witness_grant_or_renew(send_m, rep, boottime()):
+                        send_m = boottime()
+                        rep = _witness_post(witness_url, "/takeover", me, {
+                            "expected_epoch": node.epoch, "expected_counter": (node.obs_key or (0, 0))[1],
+                            "boot_id": node.boot_id, "observed_wait_s": node.observed_wait(boottime()),
+                            "wait_s": wait_s,
+                        }, key_path)
+                        if rep.get("ok") and node.on_witness_grant_or_renew(send_m, rep, boottime()):
+                            sb.write_json_durable(auth_path, rep, mode=0o600)
+                            _save_runtime(node)
+                            if arm_fence_timer(node.permit_until_mono):
                                 held_permit = True
-                                sb.write_json_durable(auth_path, rep, mode=0o600)
-                                _save_runtime(node)
                                 write_lease(node.epoch, node.permit_until_mono, me, rep.get("homes"))
-                                arm_fence_timer(max(5, node.permit_until_mono - boottime()))
                                 _promote_movable_services()
+                            else:
+                                _watch_log({"ts": int(time.time()), "event": "fence_arm_failed", "epoch": node.epoch})
+                                node.permit_until_mono = -1.0
+                                cmd_fence(a)
+                                held_permit = False
             except (OSError, ValueError, urllib.error.URLError) as ex:
                 _watch_log({"ts": int(time.time()), "event": "witness_error", "error": str(ex)[:160]})
         if mode == "active" and held_permit and node.must_fence(boottime()):

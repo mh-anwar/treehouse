@@ -223,7 +223,6 @@ export class SuccessorWitness {
     const now = Date.now();
     // Bootstrap allowed only once when no authority exists yet (fails closed if BOOTSTRAP_TOKEN is unset!)
     if (url.pathname === "/bootstrap") {
-      if (this._loadAuth()) return this._signReply({ ok: false, error: "already initialised" });
       if (!this.env.BOOTSTRAP_TOKEN || request.headers.get("x-bootstrap-token") !== this.env.BOOTSTRAP_TOKEN) {
         return new Response("forbidden", { status: 403 });
       }
@@ -231,19 +230,22 @@ export class SuccessorWitness {
       if (!main || !Array.isArray(members) || !keys || typeof keys !== "object") {
         return this._signReply({ ok: false, error: "invalid bootstrap payload" });
       }
-      // Verify sender signature BEFORE persisting any keys into SQLite
+      // Verify signature and generate reply token BEFORE entering the synchronous check-and-write critical section!
       const senderPub = keys[sender];
       if (!senderPub || !(await verifySignature(String(senderPub), docStr, sig))) {
         return new Response("bad signature", { status: 403 });
       }
+      const tok = await sha256Hex(`1:1:${main}:${crypto.randomUUID()}`);
+      const commitNow = Date.now();
+      // Atomic synchronous critical section (no awaits between _loadAuth and _saveAuth!)
+      if (this._loadAuth()) return this._signReply({ ok: false, error: "already initialised" });
       for (const [m, pub] of Object.entries(keys)) {
         this.sql.exec("INSERT OR REPLACE INTO keys (name, pub_b64) VALUES (?, ?)", m, String(pub));
       }
-      const tok = await sha256Hex(`1:1:${main}:${crypto.randomUUID()}`);
       const auth = {
         v: 1, epoch: 1, main, members: [...new Set([...members, main])].sort(),
         counter: 1, boot_id: String(boot_id || ""), reply_token: tok,
-        last_seen_ms: now, restart_until_ms: 0,
+        last_seen_ms: commitNow, restart_until_ms: 0,
       };
       this._saveAuth(auth);
       return this._signReply({ ok: true, epoch: auth.epoch, main: auth.main, members: auth.members, counter: auth.counter, reply_token: tok });
@@ -253,10 +255,13 @@ export class SuccessorWitness {
     if (!pub || !(await verifySignature(pub, docStr, sig))) {
       return new Response("bad signature", { status: 403 });
     }
-    const auth = this._loadAuth();
-    if (!auth) return this._signReply({ ok: false, error: "not initialised" });
 
     if (url.pathname === "/renew") {
+      // Pre-compute token BEFORE synchronous read-check-write so no await yields the Durable Object event loop!
+      const nextTok = await sha256Hex(`renew:${sender}:${crypto.randomUUID()}`);
+      const commitNow = Date.now();
+      const auth = this._loadAuth();
+      if (!auth) return this._signReply({ ok: false, error: "not initialised" });
       if (sender !== auth.main || Number(req.epoch) !== auth.epoch) {
         return this._signReply({ ok: false, error: "stale epoch or not main", epoch: auth.epoch, main: auth.main, counter: auth.counter, members: auth.members });
       }
@@ -266,14 +271,19 @@ export class SuccessorWitness {
       }
       auth.counter += 1;
       auth.boot_id = String(req.boot_id || "");
-      auth.reply_token = await sha256Hex(`${auth.epoch}:${auth.counter}:${auth.main}:${crypto.randomUUID()}`);
-      auth.last_seen_ms = now;
+      auth.reply_token = nextTok;
+      auth.last_seen_ms = commitNow;
       auth.restart_until_ms = 0;
       this._saveAuth(auth);
       return this._signReply({ ok: true, epoch: auth.epoch, main: auth.main, members: auth.members, counter: auth.counter, reply_token: auth.reply_token });
     }
 
     if (url.pathname === "/takeover") {
+      // Pre-compute token BEFORE synchronous CAS read-check-write so concurrent takeovers can NEVER grant the same epoch!
+      const nextTok = await sha256Hex(`takeover:${sender}:${crypto.randomUUID()}`);
+      const commitNow = Date.now();
+      const auth = this._loadAuth();
+      if (!auth) return this._signReply({ ok: false, error: "not initialised" });
       const waitMs = Math.max(WAIT_MS_DEFAULT, Number(req.wait_s || 600) * 1000);
       if (!auth.members.includes(sender) || sender === auth.main) {
         return this._signReply({ ok: false, error: "not eligible", epoch: auth.epoch, main: auth.main, counter: auth.counter, members: auth.members });
@@ -285,19 +295,22 @@ export class SuccessorWitness {
         return this._signReply({ ok: false, error: "candidate wait too short", epoch: auth.epoch, main: auth.main, counter: auth.counter, members: auth.members });
       }
       const base = Math.max(auth.last_seen_ms, auth.restart_until_ms || 0);
-      if (now - base < waitMs) {
+      if (commitNow - base < waitMs) {
         return this._signReply({ ok: false, error: "silence window not elapsed", epoch: auth.epoch, main: auth.main, counter: auth.counter, members: auth.members });
       }
       auth.epoch += 1;
       auth.main = sender;
       auth.counter = 1;
       auth.boot_id = String(req.boot_id || "");
-      auth.reply_token = await sha256Hex(`${auth.epoch}:1:${sender}:${crypto.randomUUID()}`);
-      auth.last_seen_ms = now;
+      auth.reply_token = nextTok;
+      auth.last_seen_ms = commitNow;
       auth.restart_until_ms = 0;
       this._saveAuth(auth);
       return this._signReply({ ok: true, epoch: auth.epoch, main: auth.main, members: auth.members, counter: auth.counter, reply_token: auth.reply_token });
     }
+
+    const auth = this._loadAuth();
+    if (!auth) return this._signReply({ ok: false, error: "not initialised" });
 
     if (url.pathname === "/restart") {
       if (sender !== auth.main || Number(req.epoch) !== auth.epoch) {

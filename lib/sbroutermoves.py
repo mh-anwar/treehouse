@@ -42,7 +42,7 @@ ACTIVE_WINDOW_S = 86400    # ignore threads inactive for more than 24 h
 MAX_MOVES_24H = 3          # per-thread cap in 24 hours
 MAX_MOVES_MIN = 5          # per-T3 rate cap per minute
 MIN_MIGRATION_ID = 100
-ACTIVE_RUN_STATUSES = ("running", "starting", "queued", "pending", "waiting")
+ACTIVE_RUN_STATUSES = ("preparing", "running", "starting", "queued", "pending", "waiting")
 DEAD_PHRASES = ("plan has ended", "payment is past due", "past due", "subscription ended",
                 "billing", "could not authenticate", "unauthorized", "revoked", "account suspended")
 QUOTA_PHRASES = ("usage limit", "quota for this period", "reached your", "rate limit exceeded",
@@ -212,6 +212,16 @@ def check_schema(con):
         return False
 
 
+def _parent_thread_id(td):
+    """Extract parentThreadId from T3 v2 thread payload (checks both lineage.parentThreadId and top-level)."""
+    if not isinstance(td, dict):
+        return ""
+    lin = td.get("lineage")
+    if isinstance(lin, dict) and lin.get("parentThreadId"):
+        return str(lin["parentThreadId"])
+    return str(td.get("parentThreadId") or "")
+
+
 def scan_failed_threads(home, now=None):
     """Read T3's DB read-only and return failed threads whose latest run failed within ACTIVE_WINDOW_S.
     Returns (ok, items, err)."""
@@ -227,7 +237,7 @@ def scan_failed_threads(home, now=None):
         if not check_schema(con):
             return False, [], "unknown T3 database schema"
         cutoff = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(now - ACTIVE_WINDOW_S))
-        # Latest run per thread that is active within the last 24h and failed
+        # Filter settled & delegate-child threads in SQL so they cannot starve actionable failures.
         rows = con.execute("""
             SELECT t.thread_id, t.title, t.project_id, t.interaction_mode, t.runtime_mode,
                    t.archived_at, t.deleted_at, t.payload_json,
@@ -235,18 +245,21 @@ def scan_failed_threads(home, now=None):
             FROM orchestration_v2_projection_threads t
             JOIN orchestration_v2_projection_runs r ON r.thread_id = t.thread_id
             WHERE t.archived_at IS NULL AND t.deleted_at IS NULL
+              AND json_extract(t.payload_json, '$.settledAt') IS NULL
+              AND json_extract(t.payload_json, '$.parentThreadId') IS NULL
+              AND json_extract(t.payload_json, '$.lineage.parentThreadId') IS NULL
               AND r.ordinal = (SELECT MAX(ordinal) FROM orchestration_v2_projection_runs r2 WHERE r2.thread_id = t.thread_id)
               AND r.status = 'failed'
               AND COALESCE(r.completed_at, r.requested_at) > ?
             ORDER BY COALESCE(r.completed_at, r.requested_at) DESC
-            LIMIT 50
+            LIMIT 250
         """, (cutoff,)).fetchall()
         items = []
         for row in rows:
             tid, title, pid, imode, rmode, _arch, _del, tjson, rid, ordinal, _st, comp_at, prov_id, rjson = row
             td = json.loads(tjson) if tjson else {}
             rd = json.loads(rjson) if rjson else {}
-            if td.get("settledAt") or td.get("parentThreadId"):
+            if td.get("settledAt") or _parent_thread_id(td):
                 continue  # skip settled threads and delegate children in v1
             err_row = con.execute(
                 "SELECT payload_json FROM orchestration_v2_projection_turn_items "
@@ -336,7 +349,7 @@ def thread_live_checks(home, thread_id, expected_run_id, worktree, project_id, m
                 dd = json.loads(dp) if dp else {}
                 if worktree and dd.get("worktreePath") == worktree:
                     live_delegates += 1
-                elif not worktree and project_id and dd.get("projectId") == project_id and dd.get("parentThreadId") == thread_id:
+                elif not worktree and project_id and dd.get("projectId") == project_id and _parent_thread_id(dd) == thread_id:
                     live_delegates += 1
         marker_found = False
         marker_thread_id = ""
@@ -616,6 +629,13 @@ def move_thread(home, item, router_state, now, t3_exec=_default_t3_exec, check_f
 
     # Mode A (default): lean /pickup new thread (zero raw context dump, fresh prompt cache)
     if mode == "pickup":
+        # `t3 thread start` cannot preserve plan mode or approval-required runtime mode: never silently downgrade them!
+        if item.get("interaction_mode") == "plan" or item.get("runtime_mode") == "approval-required":
+            append_journal(home, {"ts": int(now), "key": key, "thread_id": tid, "origin_thread_id": origin,
+                                  "run_id": rid, "state": "dropped",
+                                  "reason": "pickup skipped to preserve plan/approval mode (use same-thread switch)"})
+            return {"action": "skipped_mode_guard", "key": key,
+                    "reason": "pickup skipped to preserve plan/approval mode"}
         if chk.get("queued_or_active"):
             append_journal(home, {"ts": int(now), "key": key, "thread_id": tid, "origin_thread_id": origin,
                                   "run_id": rid, "state": "dropped", "reason": "thread has queued or active messages"})

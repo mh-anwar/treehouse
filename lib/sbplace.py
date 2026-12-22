@@ -342,9 +342,12 @@ def route_info(home, git=sbprojects.run_git, back=""):
         key = repo_key(url)
         if key not in projects or rank < projects[key][0]:
             projects[key] = (rank, pid)
+    import sbcommon as sb
     import sbrouterusage
-    return {"v": 1, "projects": {k: p for k, (_, p) in projects.items()}, "scratch": scratch, "clones": clones, "ready": ready_logins(home),
-            "router": sbrouterusage.summary_for_peer(home),
+    cfg = sb.load_config()
+    return {"v": 1, "projects": {k: p for k, (_, p) in projects.items()}, "scratch": scratch, "clones": clones,
+            "ready": ready_logins(home), "billing": sbrouterusage.billing_for_peer(home),
+            "router": sbrouterusage.summary_for_peer(home, cfg=cfg),
             "back": back, "workspaces": sbworkspace.ready_info(home)}
 
 
@@ -889,12 +892,18 @@ def _place(event, w, store, now):
         if codex and event.get("permission_mode") != "bypassPermissions" and (th_local or {}).get("runtime") != "full-access":
             return None
         rst = sbrouterusage.read_state(w.home)
-        sub_sent = store(lambda s: dict(s.get("sub_sent") or {}))
-        picked, pwhy = choose_subscription(tool, inp, th_local, rst, ready_logins(w.home), now,
-                                           sub_sent=sub_sent, require_ready=True)
+        local_ready = ready_logins(w.home)
+
+        def _pick_and_reserve(s):
+            picked, pwhy = choose_subscription(tool, inp, th_local, rst, local_ready, now,
+                                               sub_sent=s.get("sub_sent") or {}, require_ready=True)
+            if picked:
+                count_sub(s, picked, now)
+            return picked, pwhy
+
+        picked, pwhy = store(_pick_and_reserve)
         cur_inst = str(((th_local or {}).get("model") or {}).get("instanceId") or "")
         if picked and picked != cur_inst:
-            store(lambda s: count_sub(s, picked, now))
             sbrouterusage.record_start(w.home, picked, now)
             sbrouterusage.append_decision(w.home, {"ts": int(now), "tool": tool, "title": entry["title"],
                                                    "sub": picked, "label": (rst.get("subs") or {}).get(picked, {}).get("label", picked),
@@ -905,7 +914,6 @@ def _place(event, w, store, now):
                 out["permissionDecision"] = "allow"
             return {**entry, "sub": picked, "why": pwhy}, out, counted
         if picked:
-            store(lambda s: count_sub(s, picked, now))
             sbrouterusage.record_start(w.home, picked, now)
         return None
 
@@ -1065,14 +1073,19 @@ def _place(event, w, store, now):
         # Never automatically route a flat-rate subscription onto a remote pay-per-token API key
         import sbrouterusage
         local_subs = (sbrouterusage.read_state(w.home).get("subs") or {}) if os.path.exists(sbrouterusage.state_path(w.home)) else {}
+        router_on = sbrouterusage.router_enabled(w.cfg, w.home)
+
         def peer_billing_ok(n):
-            prouter = (infos[n].get("router") or {})
+            pb_map = infos[n].get("billing") or {}
+            prouter = infos[n].get("router") or {}
             for x in logins:
                 if not x:
                     continue
-                pb = (prouter.get(x) or {}).get("billing")
+                pb = pb_map.get(x) or (prouter.get(x) or {}).get("billing")
                 lb = (local_subs.get(x) or {}).get("billing")
                 if pb == "api_key" and lb != "api_key":
+                    return False
+                if router_on and pb not in ("subscription", "proxy"):
                     return False
             return True
         able = {n for n in linked if n in infos and all(x in (infos[n].get("ready") or {}) for x in logins)
@@ -1170,14 +1183,19 @@ def _place(event, w, store, now):
         peer_info = (known.get("infos") or {}).get(to) or {}
         peer_ready = peer_info.get("ready") or {}
         peer_subs = peer_info.get("router") or {}
-        # Evaluate the target machine's own router/billing summary (never local router.json) and fail closed if unknown.
+        # Evaluate the target machine's own router/billing summary atomically under lock (never local router.json).
         peer_rst = {"subs": peer_subs, "starts": {}}
-        sub_sent = store(lambda s: dict(s.get("sub_sent") or {}))
-        picked, pwhy = choose_subscription(tool, inp, th, peer_rst, peer_ready, now,
-                                           sub_sent=sub_sent, require_ready=True)
+
+        def _pick_remote(s):
+            p, w_why = choose_subscription(tool, inp, th, peer_rst, peer_ready, now,
+                                           sub_sent=s.get("sub_sent") or {}, require_ready=True)
+            if p:
+                count_sub(s, p, now)
+            return p, w_why
+
+        picked, pwhy = store(_pick_remote)
         if picked:
             picked_sub = picked
-            store(lambda s: count_sub(s, picked, now))
             sbrouterusage.record_start(w.home, picked, now)
             rewritten = rewrite_subscription(tool, rewritten, picked, th)
             sbrouterusage.append_decision(w.home, {"ts": int(now), "tool": tool, "title": entry["title"],

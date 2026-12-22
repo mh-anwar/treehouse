@@ -530,6 +530,28 @@ class ThreadSuccessorProtocol(unittest.TestCase):
         prov, _, _, _ = sbroutermoves.choose_target(item, rst, NOW)
         self.assertEqual(prov, "")
 
+    def test_pickup_skips_plan_or_approval_mode_and_peer_summary_sanitizes(self):
+        with tempfile.TemporaryDirectory() as home:
+            item = {"thread_id": "th-plan", "title": "Plan", "project_id": "p1", "project_root": "/srv/p1",
+                    "worktree": "", "interaction_mode": "plan", "runtime_mode": "default", "run_id": "r1",
+                    "ordinal": 1, "completed_at": NOW - 300, "provider": "claude-1", "model": "claude-opus-4",
+                    "classification": {"action": "dead_account", "status": 403, "reset_at": 0, "reason": "ended"}}
+            rst = {"subs": {
+                "claude-1": sub("claude-1", 0.50, 48, driver="claudeAgent"),
+                "claude-2": sub("claude-2", 0.80, 72, driver="claudeAgent"),
+            }, "starts": {}}
+            chk_ok = lambda *a, **k: {"ok": True, "same_run": True, "pending_requests": 0,
+                                      "queued_or_active": 0, "live_delegates": 0, "marker_found": False}
+            res = sbroutermoves.move_thread(home, item, rst, NOW, check_fn=chk_ok, active=True, mode="pickup")
+            self.assertEqual(res["action"], "skipped_mode_guard")
+            # summary_for_peer returns {} when ROUTER is off, and strips raw provider error text when on
+            s_with_ref = sbrouter.record_refusal(sub("claude-1", 0.5, 48), 403, NOW, reason="secret provider error text")
+            sbrouterusage.save_state(home, {"v": 1, "subs": {"claude-1": s_with_ref}, "prefs": {}, "starts": {}})
+            self.assertEqual(sbrouterusage.summary_for_peer(home, cfg={"ROUTER": "0"}, now=NOW), {})
+            on_sum = sbrouterusage.summary_for_peer(home, cfg={"ROUTER": "1"}, now=NOW)
+            self.assertIn("claude-1", on_sum)
+            self.assertNotIn("secret provider error text", json.dumps(on_sum))
+
 
 if __name__ == "__main__":
     unittest.main()

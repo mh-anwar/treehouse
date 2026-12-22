@@ -25,7 +25,7 @@ ROUTER_SUCCESSOR_ON_REL = os.path.join(".sharedbox", "router-successor-on")
 ROUTER_HANDOFF_MODE_REL = os.path.join(".sharedbox", "router-handoff-mode")
 ROUTER_LOG_REL = os.path.join(".sharedbox", "router-decisions.jsonl")
 ASK_TIMEOUT = 15
-ACTIVE_STATUSES = ("running", "starting", "queued", "pending", "waiting")
+ACTIVE_STATUSES = ("preparing", "running", "starting", "queued", "pending", "waiting")
 LOG_KEEP = 200
 API_KEY_VARS = ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "XAI_API_KEY")
 CLOUD_BILLING_VARS = ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY")
@@ -501,8 +501,32 @@ def refresh_usage(home, now=None, codex_reader=read_codex_usage):
     return st
 
 
-def summary_for_peer(home, now=None):
-    """Safe, token-free summary carried in `_route-info` so other machines see recent readings and starts."""
+def _strip_refusal_reasons(refs):
+    """Sanitize refusal_state for peer export: structured status/scope/until/model only, never raw provider error text."""
+    if not isinstance(refs, dict):
+        return {}
+    out = {}
+    for k in ("dead", "out", "short"):
+        if isinstance(refs.get(k), list):
+            out[k] = [{f: e[f] for f in ("scope", "model", "until", "at") if f in e}
+                      for e in refs[k] if isinstance(e, dict)]
+    if isinstance(refs.get("disabled_models"), list):
+        out["disabled_models"] = list(refs["disabled_models"])
+    if isinstance(refs.get("transient"), dict):
+        tr = refs["transient"]
+        out["transient"] = {f: tr[f] for f in ("since", "last", "until") if f in tr}
+    return out
+
+
+def billing_for_peer(home):
+    """Minimal {instance_id: billing} map exported even when ROUTER=0 so remote placement never hits an API key."""
+    return {sid: info.get("billing") or "unknown" for sid, info in provider_instances(home).items()}
+
+
+def summary_for_peer(home, cfg=None, now=None):
+    """Safe, token-free summary carried in `_route-info` when ROUTER is enabled (empty dict when ROUTER is off)."""
+    if cfg is not None and not router_enabled(cfg, home):
+        return {}
     now = now or time.time()
     st = read_state(home)
     out = {}
@@ -515,7 +539,7 @@ def summary_for_peer(home, now=None):
             "agents": int(s.get("agents") or 0), "burn": float(s.get("burn") or 0.0),
             "plan_units": float(s.get("plan_units") or 1.0),
             "windows": list(s.get("windows") or ()),
-            "refusal_state": s.get("refusal_state") or {},
+            "refusal_state": _strip_refusal_reasons(s.get("refusal_state")),
             "recent_starts": round(sbrouter.recent_starts_weight((st.get("starts") or {}).get(sid), now), 2),
         }
     return out
