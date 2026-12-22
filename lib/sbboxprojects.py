@@ -126,7 +126,7 @@ def cmd_me(a):
     if a.op == "ingest":
         sbme.keep_history(HOME)
         me_key()
-        out = sbme.ingest(HOME, me_box(), verbose=not a.json)
+        out = sbme.ingest(HOME, me_box(), verbose=not a.json, more=me_more())
         print(json.dumps(out) if a.json else
               f"indexed {out['parsed']} new or changed sessions ({out['skipped']} unchanged), archived "
               f"{out['raw']['copied']} raw transcripts, {out['t3']['threads']} T3 threads, in {out['seconds']}s")
@@ -216,6 +216,12 @@ def me_key():
     return sbme.agree_key(HOME, sbme.ssh_key_asks(projects_peers().values(), sbmulti.SSH_OPTS))
 
 
+def me_more():
+    """Other homes of this account whose agent sessions belong in ~/me too (ME_MORE_HOMES, sbme.more_homes)."""
+    import sbme
+    return sbme.more_homes(HOME, CFG.get("ME_MORE_HOMES"))
+
+
 def cmd_me_key(a):
     """Another of this person's machines asks for the tag key (sbme.agree_key). Never printed to a terminal."""
     import sbsecrets
@@ -236,7 +242,10 @@ def cmd_me_tick(a):
     if sbme.due(HOME):
         sbme.keep_history(HOME)
         me_key()
-        sbme.ingest(HOME, me_box(), budget=ME_TICK_BUDGET)
+        more = me_more()
+        for home in more:
+            sbme.keep_history(home)
+        sbme.ingest(HOME, me_box(), budget=ME_TICK_BUDGET, more=more)
         peers = projects_peers()
         if peers:
             import sbmulti

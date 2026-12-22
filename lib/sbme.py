@@ -612,15 +612,21 @@ def parse(path):
 _HIDERS = {}
 
 
-def hider(home=None):
-    """This account's Hider: its tag key and the secrets its own files hold (read once per run, kept in memory only)."""
+def hider(home=None, more=()):
+    """This account's Hider: its tag key and the secrets its own files hold, in its `more` homes too (read once per run, kept in
+    memory only)."""
     home = home or os.path.expanduser("~")
     d = sbsecrets.ensure_key(me_dir(home))
-    h = _HIDERS.get((home, d["key"]))
+    h = _HIDERS.get((home, d["key"], tuple(more)))
     if not h:
         held, h_where = sbsecrets.held_values(home)
+        for other in more:
+            vals, where = sbsecrets.held_values(other)
+            for v, kind in vals.all.items():
+                held.add(v, kind)
+            h_where = {**where, **h_where}
         held.add(d["key"], "held")
-        h = _HIDERS[(home, d["key"])] = sbsecrets.Hider(bytes.fromhex(d["key"]), held)
+        h = _HIDERS[(home, d["key"], tuple(more))] = sbsecrets.Hider(bytes.fromhex(d["key"]), held)
         h.where = h_where
     return h
 
@@ -713,6 +719,29 @@ def sources(home):
         for dp, dns, fns in os.walk(os.path.join(home, ".codex", sub)):
             out += [os.path.join(dp, f) for f in fns if f.endswith(".jsonl")]
     return out
+
+
+def more_homes(home, setting):
+    """ME_MORE_HOMES (folders, space-separated) -> the ones to read too: a second home of the same account, like a T3 that moved here
+    from another machine and kept its old home folder. Only real folders this account owns, outside its own home."""
+    out = []
+    for p in str(setting or "").split():
+        try:
+            real = os.path.realpath(p)
+            if os.path.isabs(p) and real == os.path.normpath(p) and os.path.isdir(p) and os.stat(p).st_uid == os.getuid() \
+                    and os.path.commonpath([real, os.path.realpath(home)]) not in (real, os.path.realpath(home)) and real not in out:
+                out.append(real)
+        except (OSError, ValueError):
+            continue
+    return out
+
+
+def moved_in(con, home, root, box):
+    """{transcript path: (box, indexed at)} of sessions another machine indexed at the very path they have here, for a `root` that isn't
+    the home ~/me belongs to. Such a session goes on as the one it was, instead of showing up a second time."""
+    if os.path.realpath(root) == os.path.dirname(os.path.realpath(me_dir(home))):
+        return {}
+    return {p: (b, at) for p, b, at in con.execute("SELECT path,box,max(updated) FROM sessions WHERE box<>? GROUP BY path", (box,))}
 
 
 def raw_sources(home):
@@ -835,26 +864,30 @@ def hide_raw(h, src, dst, extra=()):
     return changed, sha.hexdigest()
 
 
-def archive_raw(home, h, con, deadline=None):
+def archive_raw(home, h, con, deadline=None, known=None):
     """xz copy, secrets hidden, of every raw transcript into ~/me/raw/<path relative to home, leading dot dropped>.xz. A copy is
     made again when the source's mtime differs from the copy's (the copy carries the source's mtime); copies are
-    never deleted, so the archive outlives the agents' own cleanup. Returns {"files", "copied", "mb_in"}."""
+    never deleted, so the archive outlives the agents' own cleanup. `known` = {home to read: moved_in()}: what another machine
+    archived before it moved here stays in that machine's archive. Returns {"files", "copied", "mb_in"}."""
     root = raw_dir(home)
     rep = {"files": 0, "copied": 0, "mb_in": 0.0}
     now = time.time()
     os.makedirs(root, mode=0o700, exist_ok=True)     # ~/me is 0700 already; the archive is too
     os.chmod(root, 0o700)
     made = set()
-    for src in raw_sources(home):
+    for base, src in ((base, src) for base in (known or {home: {}}) for src in raw_sources(base)):
         if not _left(deadline):
             rep["partial"] = True
             break
         rep["files"] += 1
-        rel = os.path.relpath(src, home)
+        rel = os.path.relpath(src, base)
         dst = os.path.join(root, rel.lstrip(".")) + ".xz"
         try:
             st = os.stat(src)
             if st.st_mtime > now - FRESH_S:
+                continue
+            of = src if src.endswith(".jsonl") else os.path.dirname(os.path.dirname(src)) + ".jsonl"      # tool-results/ of a session
+            if known and st.st_mtime <= known[base].get(of, ("", 0))[1]:
                 continue
             try:
                 if os.stat(dst).st_mtime_ns == st.st_mtime_ns:
@@ -984,10 +1017,11 @@ def _t3_thread_items(t3, tid, s):
             s["messages"].append({"seq": i, "ts": t, "role": role, "text": text})
 
 
-def ingest_t3(con, home, box, h, deadline=None):
+def ingest_t3(con, home, box, h, deadline=None, known=None):
     """T3 Code's own thread store: titles/links of every thread (t3_threads) and, for providers whose transcripts we
     don't read (OpenCode, Antigravity, ...), the thread's messages as a session (agent = provider). Read-only and
-    incremental (threads updated since the last pass); a T3 schema we don't know is skipped quietly."""
+    incremental (threads updated since the last pass); a T3 schema we don't know is skipped quietly. `known`: moved_in() for a
+    second home, whose T3 has its own threads and its own last pass."""
     path = os.path.join(home, T3_DB)
     rep = {"threads": 0, "sessions": 0}
     if not os.path.exists(path):
@@ -997,8 +1031,12 @@ def ingest_t3(con, home, box, h, deadline=None):
             env = f.read().strip()
     except OSError:
         env = ""
-    row = con.execute("SELECT v FROM meta WHERE k=?", (f"t3_since:{box}",)).fetchone()
+    since_key = f"t3_since:{box}" + (f":{env}" if known is not None else "")
+    row = con.execute("SELECT v FROM meta WHERE k=?", (since_key,)).fetchone()
     since = row[0] if row else ""
+    was = {}      # the machine a thread's session is saved under, by its native id
+    for sid, b in con.execute("SELECT id,box FROM sessions WHERE box<>?", (box,)) if known else ():
+        was[sid.split(":", 2)[-1]] = b
     try:
         t3 = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
         rows = _t3_rows(t3, since)
@@ -1011,20 +1049,22 @@ def ingest_t3(con, home, box, h, deadline=None):
                 rep["partial"] = True
                 break
             agent = T3_COVERED.get(prov) or re.sub(r"[^a-z0-9-]", "", str(prov).lower()) or "t3"
-            sid = f"{box}:{agent}:{native if prov in T3_COVERED and native else tid}"
+            name = native if prov in T3_COVERED and native else tid
+            at = was.get(name, box)
+            sid = f"{at}:{agent}:{name}"
             with con:
-                if prov not in T3_COVERED:
+                if prov not in T3_COVERED and (_ts(updated) or 0) > (known or {}).get(f"t3:{tid}", ("", 0))[1]:
                     s = {"agent": agent, "session": tid, "messages": [], "tools": [], "title": title, "cwd": cwd,
                          "model": None, "interrupts": 0, "compactions": 0, "out_tokens": 0, "cache_read_tokens": 0,
                          "times": []}
                     _t3_thread_items(t3, tid, s)
                     if s["messages"] or s["tools"]:
-                        store(con, box, f"t3:{tid}", summarize(s), h)
+                        store(con, at, f"t3:{tid}", summarize(s), h)
                         rep["sessions"] += 1
                 con.execute("INSERT OR REPLACE INTO t3_threads VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                             (box, tid, prov, native, sid, h.hide(title), h.hide(cwd), _ts(created), _ts(updated), updated,
                              _ts(archived), _ts(deleted), f"t3-thread://v2/{env}/{tid}" if env else None))
-                con.execute("INSERT OR REPLACE INTO meta VALUES(?,?)", (f"t3_since:{box}", updated))
+                con.execute("INSERT OR REPLACE INTO meta VALUES(?,?)", (since_key, updated))
             rep["threads"] += 1
     except sqlite3.Error as e:
         print(f"me t3: {e!r}", file=sys.stderr)
@@ -1033,21 +1073,22 @@ def ingest_t3(con, home, box, h, deadline=None):
     return rep
 
 
-def ingest(home=None, box=None, limit=None, verbose=False, budget=None):
+def ingest(home=None, box=None, limit=None, verbose=False, budget=None, more=()):
     """Archive raw transcripts, then index new or changed ones, then T3 threads. `budget` (seconds) stops a long
-    first pass early; the next pass continues where it stopped. Returns {"files", "parsed", "skipped", "errors",
-    "raw", "t3", "seconds"}."""
+    first pass early; the next pass continues where it stopped. `more`: other homes to read too (more_homes).
+    Returns {"files", "parsed", "skipped", "errors", "raw", "t3", "seconds"}."""
     home = home or os.path.expanduser("~")
     box = box or socket.gethostname()
     ensure_dir(home)
     t0 = time.time()
     deadline = t0 + budget if budget else None
     rep = {"files": 0, "parsed": 0, "skipped": 0, "errors": 0}
-    h = hider(home)
+    h = hider(home, more)
     con = connect(db_path(home))
-    rep["raw"] = archive_raw(home, h, con, deadline)
+    known = {root: moved_in(con, home, root, box) for root in (home, *more)}
+    rep["raw"] = archive_raw(home, h, con, deadline, known)
     seen = {p: (sz, mt) for p, sz, mt in con.execute("SELECT path,size,mtime FROM files")}
-    for path in sources(home):
+    for root, path in ((root, path) for root in known for path in sources(root)):
         rep["files"] += 1
         try:
             st = os.stat(path)
@@ -1058,6 +1099,11 @@ def ingest(home=None, box=None, limit=None, verbose=False, budget=None):
             continue
         if st.st_mtime > time.time() - FRESH_S:      # still being written: next pass
             continue
+        at, indexed = known[root].get(path, (box, 0))
+        if st.st_mtime <= indexed:                   # another machine indexed it as it is, before it moved here
+            con.execute("INSERT OR REPLACE INTO files VALUES(?,?,?,?,?)", (path, st.st_size, st.st_mtime, "", at))
+            rep["skipped"] += 1
+            continue
         if not _left(deadline):
             rep["partial"] = True
             continue
@@ -1067,8 +1113,8 @@ def ingest(home=None, box=None, limit=None, verbose=False, budget=None):
                 con.execute("INSERT OR REPLACE INTO files VALUES(?,?,?,?,?)", (path, st.st_size, st.st_mtime, "", box))
                 continue
             with con:
-                sid = store(con, box, path, s, h)
-                con.execute("INSERT OR REPLACE INTO files VALUES(?,?,?,?,?)", (path, st.st_size, st.st_mtime, sid, box))
+                sid = store(con, at, path, s, h)
+                con.execute("INSERT OR REPLACE INTO files VALUES(?,?,?,?,?)", (path, st.st_size, st.st_mtime, sid, at))
             rep["parsed"] += 1
             if verbose:
                 print(f"indexed {sid}", file=sys.stderr)
@@ -1079,6 +1125,9 @@ def ingest(home=None, box=None, limit=None, verbose=False, budget=None):
             break
     con.commit()
     rep["t3"] = ingest_t3(con, home, box, h, deadline)
+    for root in more:
+        for k, v in ingest_t3(con, root, box, h, deadline, known[root]).items():
+            rep["t3"][k] = rep["t3"].get(k, 0) + v
     con.commit()
     con.close()
     rep["seconds"] = round(time.time() - t0, 1)
