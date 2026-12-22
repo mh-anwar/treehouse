@@ -56,6 +56,34 @@ class History(unittest.TestCase):
         c = h.find_chats(self.home)["items"][0]
         self.assertEqual((c["id"], c["link"]), (history_data.CHAT, "t3-thread://v2/" + history_data.THREAD))
 
+    def test_a_t3_that_moved_here_from_another_machine(self):
+        """Its threads are saved under this machine, its sessions under the old one; the website opens one T3 only."""
+        old, own = "99999999-2222-3333-4444-555555555555", history_data.ENV
+        with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as second:
+            history_data.make(home, NOW)
+            con = sbme.connect(sbme.db_path(home))
+            sid = "oakbox:codex:c0000000-0000-0000-0000-000000000002"
+            with con:
+                con.execute("INSERT INTO t3_threads(box,thread_id,provider,native_id,sid,title,link) VALUES('treebox','moved-1',"
+                            "'codex','c0000000-0000-0000-0000-000000000002',?,'Blog',?)", (sid, f"t3-thread://v2/{old}/moved-1"))
+            con.close()
+            for folder, env in ((home, own), (second, old)):
+                os.makedirs(os.path.join(folder, ".t3", "userdata"))
+                with open(os.path.join(folder, ".t3", "userdata", "environment-id"), "w") as f:
+                    f.write(env + "\n")
+            me = SimpleNamespace(pw_uid=os.getuid(), pw_name="ada")
+            cfg = dict(sb.DEFAULTS, OWNER_T3_PORT="3773", OWNER_SITE_T3=f"3775 {second}")
+
+            def linked(cfg_, owner):
+                with mock.patch.object(sb, "owner_account", return_value=owner):
+                    env = h.site_env(home, cfg_)
+                return [bool(h.answer(home, {"op": "chat", "id": i}, env)["chat"]["link"]) for i in (sid, history_data.CHAT)]
+            self.assertEqual(linked(cfg, me), [True, False])                              # the site opens the T3 that moved
+            self.assertEqual(linked(dict(cfg, OWNER_SITE_T3=""), me), [False, True])      # it opens this machine's own
+            self.assertEqual(linked(cfg, SimpleNamespace(pw_uid=-1)), [False, True])      # a friend: always their own
+            os.unlink(os.path.join(second, ".t3", "userdata", "environment-id"))
+            self.assertEqual(linked(cfg, me), [False, False])
+
     def test_search(self):
         r = h.find_chats(self.home, "upload")
         self.assertEqual([c["title"] for c in r["items"]], ["Fix photo upload"])

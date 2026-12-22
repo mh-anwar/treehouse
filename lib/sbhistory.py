@@ -14,6 +14,7 @@ import sqlite3
 import time
 from collections import Counter
 
+import sbcommon as sb
 import sbme
 
 PER_PAGE = 30
@@ -80,17 +81,20 @@ def chats(con):
         "(SELECT substr(m.text,1,400) FROM messages m WHERE m.sid=s.id AND m.role='user' ORDER BY m.seq LIMIT 1) AS first "
         "FROM sessions s WHERE s.agent NOT LIKE '%-sub' AND coalesce(s.parent,'')=''").fetchall()
     has_t3 = con.execute("SELECT 1 FROM sqlite_master WHERE name='t3_threads'").fetchone()
-    links, by_thread = {}, {}
+    threads = {}  # session id -> its T3 thread. By the thread's own `sid`: a T3 that moved here from another machine has its
+    # threads saved under this one, while the sessions keep the name of the machine they ran on
     if has_t3:
-        for t in con.execute("SELECT box,thread_id,native_id,title,link FROM t3_threads WHERE deleted IS NULL"):
-            by_thread[t["box"], t["thread_id"]] = t
+        for t in con.execute("SELECT box,thread_id,native_id,sid,title,link FROM t3_threads WHERE deleted IS NULL"):
+            if t["sid"]:
+                threads[t["sid"]] = t
+        for t in list(threads.values()):  # a provider without transcripts of its own can run Claude Code: that one's here
             if t["native_id"]:
-                links[t["box"], t["native_id"]] = t
+                threads.setdefault(f"{t['sid'].split(':')[0]}:claude:{t['native_id']}", t)
     out, near = {}, {}
     openings = Counter(re.sub(r"\d+", "", r["first"] or "")[:40] for r in rows if (r["prompts"] or 0) <= 1)
     for r in sorted(rows, key=lambda r: r["agent"] not in ("claude", "codex")):  # transcripts before T3's copies
         first = r["first"] or ""
-        t = links.get((r["box"], r["session"])) or by_thread.get((r["box"], r["session"]))
+        t = threads.get(r["id"])
         title = r["title"] or (t["title"] if t else "") or ""
         c = {"id": r["id"], "box": r["box"] or "", "agent": r["agent"] or "", "title": clean(title), "first": clean(first),
              "project": project(r["cwd"]), "started": r["started"] or 0, "ended": r["ended"] or r["started"] or 0,
@@ -224,6 +228,17 @@ def _sid(con, ident):
     return r["id"] if r else None
 
 
+def site_env(home, cfg=None):
+    """The environment id of the T3 that "Open T3" on the website leads this account to: their own, or for the owner the one
+    OWNER_SITE_T3 names (its folder is another home of theirs). "" when it can't be read: then no chat gets a link."""
+    try:
+        site = sb.owner_site_t3(cfg)[1] if cfg and getattr(sb.owner_account(cfg), "pw_uid", None) == os.getuid() else None
+        with open(os.path.join(site or home, ".t3", "userdata", "environment-id")) as f:
+            return f.read(200).strip()
+    except OSError:
+        return ""
+
+
 def read_chat(home, ident, page=0, at=None, words=""):
     """One chat, TURNS_PER_PAGE turns at a time. at: open the page holding this message. words: mark the turns that say
     them, and say how many there are."""
@@ -268,13 +283,17 @@ def read_chat(home, ident, page=0, at=None, words=""):
             "found": [t["n"] for t in turns if t["found"]][:200], "per_page": TURNS_PER_PAGE, "at": at}
 
 
-def answer(home, req):
-    """The History tab's question (box _portal history): {"op": "chats"|"prompts"|"chat", ...}."""
+def answer(home, req, env=None):
+    """The History tab's question (box _portal history): {"op": "chats"|"prompts"|"chat", ...}. env: site_env(); a chat in
+    another T3 loses its link, because the website would look for it in the wrong one."""
     text = lambda k, n: str(req.get(k) or "")[:n]  # noqa: E731
     num = lambda k: int(req[k]) if str(req.get(k) or "").isdigit() and len(str(req[k])) < 9 else None  # noqa: E731
     try:
         if req.get("op") == "chat":
-            return read_chat(home, text("id", 400), num("page") or 0, num("at"), text("q", 200))
+            res = read_chat(home, text("id", 400), num("page") or 0, num("at"), text("q", 200))
+            if res["ok"] and env is not None and not (env and res["chat"]["link"].startswith(f"t3-thread://v2/{env}/")):
+                res["chat"]["link"] = ""
+            return res
         kw = {"when": text("when", 10), "proj": text("project", 120), "page": num("page") or 1}
         if req.get("op") == "prompts":
             return find_prompts(home, text("q", 200), **kw)

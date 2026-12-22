@@ -48,9 +48,9 @@ def make(home, now, chats=True):
                       "See [the docs](https://example.net/docs)."),
         ("user", "Great, now do the same for [Thread: Profile pictures; ref=thread_1]"),
         ("assistant", "Done. Profile pictures use the same code now.")])
-    con.execute("INSERT INTO t3_threads(box,thread_id,provider,native_id,title,link,created) VALUES(?,?,?,?,?,?,?)",
-                ("treebox", THREAD.split("/")[1], "claudePool", "c0000000-0000-0000-0000-000000000001", "Fix photo upload",
-                 "t3-thread://v2/" + THREAD, now - 2 * hour))
+    con.execute("INSERT INTO t3_threads(box,thread_id,provider,native_id,sid,title,link,created) VALUES(?,?,?,?,?,?,?,?)",
+                ("treebox", THREAD.split("/")[1], "claudePool", "c0000000-0000-0000-0000-000000000001",
+                 "treebox:claudepool:" + THREAD.split("/")[1], "Fix photo upload", "t3-thread://v2/" + THREAD, now - 2 * hour))
     # T3's own copy of the same chat
     chat("treebox", "claudepool", THREAD.split("/")[1], "/home/alice/shop", "Fix photo upload", 2 * hour + 5,
          [("user", "Photos from my phone don't show up in the shop. Can you fix it?"), ("assistant", "Fixed.")])

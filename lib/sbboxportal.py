@@ -654,7 +654,7 @@ def cmd_portal(a):
                 req = json.loads(sys.stdin.read(4096) or "{}")
             except ValueError:
                 req = None
-            out = sbhistory.answer(HOME, req) if isinstance(req, dict) else {"ok": False, "error": "bad request"}
+            out = sbhistory.answer(HOME, req, sbhistory.site_env(HOME, CFG)) if isinstance(req, dict) else {"ok": False, "error": "bad request"}
         elif a.action in ("msg", "where"):
             try:
                 req = json.loads(sys.stdin.read(16 << 10) or "{}")
