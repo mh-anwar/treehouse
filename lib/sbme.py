@@ -46,6 +46,7 @@ import json
 import lzma
 import os
 import re
+import shutil
 import socket
 import sqlite3
 import subprocess
@@ -1411,6 +1412,376 @@ def keep_history(home):
     return changed
 
 
+# ---------- hiding secrets in what was saved before ----------
+# `box me clean`. The database is written anew next to the old one from hidden text only, so no free page, index entry or log
+# of the new file ever held a secret; it takes the old one's place at the very end, after every row was compared.
+
+WORK = DB_NAME + ".clean-tmp"
+_MSG = "SELECT id,seq,ts,role,text FROM messages WHERE sid=? ORDER BY id"
+_TOOL = "SELECT id,seq,ts,name,input,output,dur_s,is_error FROM tool_calls WHERE sid=? ORDER BY id"
+_BLOB = "SELECT seq,in_len,out_len,input_z,output_z FROM tool_blobs WHERE sid=? ORDER BY seq"
+
+
+def _load(con, sid):
+    """Everything stored for one session, full texts unpacked: (session row, messages, tool calls, blobs)."""
+    return (con.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone(), con.execute(_MSG, (sid,)).fetchall(),
+            con.execute(_TOOL, (sid,)).fetchall(),
+            [(q, a, b, unz(i), unz(o)) for q, a, b, i, o in con.execute(_BLOB, (sid,))])
+
+
+def _hide_loaded(h, got):
+    """hide_session for what _load returned."""
+    row, msgs, tools, blobs = got
+    ti, ci, pi = (SESSION_COLS.index(k) for k in ("title", "cwd", "path"))
+    full = {b[0]: b for b in blobs}
+    s = {"title": row[ti] if row else None, "cwd": row[ci] if row else None, "path": row[pi] if row else None,
+         "messages": [{"text": m[4]} for m in msgs],
+         "tools": [{"input": t[4], "output": t[5], "full_in": full.get(t[1], (None,) * 5)[3], "full_out": full.get(t[1], (None,) * 5)[4]}
+                   for t in tools]}
+    seqs = {t[1] for t in tools}
+    lost = [b for b in blobs if b[0] not in seqs]            # a blob without its call: still text to hide
+    s["tools"] += [{"input": None, "output": None, "full_in": b[3], "full_out": b[4]} for b in lost]
+    hide_session(h, s)
+    if row:
+        row = tuple({ti: s["title"], ci: s["cwd"], pi: s["path"]}.get(i, v) for i, v in enumerate(row))
+    out = {t[1]: x for t, x in zip(tools, s["tools"])} | {b[0]: x for b, x in zip(lost, s["tools"][len(tools):])}
+    return (row, [(*m[:4], x["text"]) for m, x in zip(msgs, s["messages"])],
+            [(*t[:4], x["input"], x["output"], *t[6:]) for t, x in zip(tools, s["tools"])],
+            [(b[0], b[1], b[2], out[b[0]]["full_in"], out[b[0]]["full_out"]) for b in blobs])
+
+
+def _drop(con, sid):
+    for t, c in (("messages", "sid"), ("tool_calls", "sid"), ("tool_blobs", "sid"), ("sessions", "id")):
+        con.execute(f"DELETE FROM {t} WHERE {c}=?", (sid,))
+
+
+def _put(con, sid, got):
+    row, msgs, tools, blobs = got
+    if row:
+        con.execute(f"INSERT INTO sessions VALUES({','.join('?' * len(row))})", row)
+    con.executemany("INSERT INTO messages(id,sid,seq,ts,role,text) VALUES(?,?,?,?,?,?)", [(m[0], sid, *m[1:]) for m in msgs])
+    con.executemany("INSERT INTO tool_calls(id,sid,seq,ts,name,input,output,dur_s,is_error) VALUES(?,?,?,?,?,?,?,?,?)",
+                    [(t[0], sid, *t[1:]) for t in tools])
+    con.executemany("INSERT INTO tool_blobs VALUES(?,?,?,?,?,?)", [(sid, b[0], b[1], b[2], _z(b[3]), _z(b[4])) for b in blobs])
+
+
+def _changes(old, new):
+    """What hiding changed in one session, [(kind, what stood there)]; ValueError when anything else differs."""
+    out = []
+
+    def same(a, b):
+        if isinstance(a, str) and isinstance(b, str):
+            got = sbsecrets.replaced(a, b)
+            if got is None:
+                raise ValueError("text changed outside a secret")
+            if got and a[:1] in "{[" and a[-1:] in "}]" and _is_json(a) and not _is_json(b):
+                raise ValueError("JSON broke")
+            out.extend(got)
+        elif a != b:
+            raise ValueError("a value changed")
+
+    if (old[0] is None) != (new[0] is None) or any(len(a) != len(b) for a, b in zip(old[1:], new[1:])):
+        raise ValueError("rows are missing")
+    for a, b in zip(old[0] or (), new[0] or ()):
+        same(a, b)
+    for olds, news in zip(old[1:], new[1:]):
+        for a, b in zip(olds, news):
+            for x, y in zip(a, b):
+                same(x, y)
+    return out
+
+
+def _is_json(t):
+    try:
+        json.loads(t)
+        return True
+    except ValueError:
+        return False
+
+
+def _sids(con):
+    """{session id: when it was last stored}; rows without a session row count too (None)."""
+    out = dict(con.execute("SELECT id, updated FROM sessions"))
+    for t in ("messages", "tool_calls", "tool_blobs"):
+        for (sid,) in con.execute(f"SELECT DISTINCT sid FROM {t}"):
+            out.setdefault(sid, None)
+    return out
+
+
+def _follow(live, work, h, say=None, extra=None):
+    """Bring the new database up to date with the live one: write every session that is new or changed there, hidden. Each is read
+    back and compared before it counts. Returns how many it wrote."""
+    done = dict(work.execute("SELECT sid, updated FROM clean_done"))
+    now = _sids(live)
+    stale = [sid for sid, u in done.items() if sid not in now or now[sid] != u]
+    with work:                 # first, so no row id is still taken
+        for sid in stale:
+            _drop(work, sid)
+            work.execute("DELETE FROM clean_done WHERE sid=?", (sid,))
+    todo = [sid for sid in now if sid not in done or done[sid] != now[sid]]
+    said = time.time()
+    for n, sid in enumerate(todo, 1):
+        live.execute("BEGIN")            # one moment of the live file, whatever the refresh does meanwhile
+        old = _load(live, sid)
+        live.execute("COMMIT")
+        new = _hide_loaded(h, old)
+        if extra and extra.all:
+            new = _again(h, new, extra)
+        with work:
+            _drop(work, sid)
+            _put(work, sid, new)
+            found = _changes(old, _load(work, sid))
+            work.execute("INSERT INTO clean_done VALUES(?,?,?)", (sid, old[0][-1] if old[0] else None, len(found)))
+        if say and time.time() - said > 30:
+            said = time.time()
+            say(f"  {n} of {len(todo)} sessions")
+    return len(todo)
+
+
+def _again(h, got, values):
+    """Hide exact values in what _load returned (every text column)."""
+    def f(v):
+        return h.apply(v, h.find_values(v, values)) if isinstance(v, str) and values.maybe(v) else v
+    row, *rest = got
+    ti = {SESSION_COLS.index(k) for k in ("title", "cwd", "path")}
+    text = ((4,), (4, 5), (3, 4))
+    return (tuple(f(v) if i in ti else v for i, v in enumerate(row)) if row else None,
+            *([tuple(f(v) if i in cols else v for i, v in enumerate(r)) for r in rows] for rows, cols in zip(rest, text)))
+
+
+def _learn(live, work):
+    """The secrets found so far (from what the markers replaced), to hide them in other sessions too. In memory only."""
+    out = sbsecrets.Values()
+    for (sid,) in work.execute("SELECT sid FROM clean_done WHERE found>0").fetchall():
+        try:
+            for kind, v in _changes(_load(live, sid), _load(work, sid)):
+                if sbsecrets.teachable(kind, v) and "\\" not in v:
+                    out.add(v, kind)
+        except ValueError:            # changed since: _follow takes it again
+            pass
+    return out
+
+
+def _sweep(live, work, h, values):
+    """Hide what one session taught in every other one. Returns how many sessions changed."""
+    n = 0
+    for (sid, updated) in work.execute("SELECT sid, updated FROM clean_done").fetchall():
+        got = _load(work, sid)
+        new = _again(h, got, values)
+        if new != got:
+            old = _load(live, sid)
+            if (old[0][-1] if old[0] else None) != updated:
+                continue               # stored again since: _follow takes it
+            with work:
+                _drop(work, sid)
+                _put(work, sid, new)
+                work.execute("UPDATE clean_done SET found=? WHERE sid=?", (len(_changes(old, _load(work, sid))), sid))
+            n += 1
+    return n
+
+
+def _rest(live, work, h):
+    """The small tables, whole."""
+    with work:
+        for t in ("meta", "files", "t3_threads", "raw_files", "parts"):
+            work.execute(f"DELETE FROM {t}")
+            rows = live.execute(f"SELECT * FROM {t}").fetchall()
+            if t == "t3_threads":
+                rows = [(*r[:5], h.hide(r[5]), h.hide(r[6]), *r[7:]) for r in rows]
+            if rows:
+                work.executemany(f"INSERT INTO {t} VALUES({','.join('?' * len(rows[0]))})", rows)
+        work.execute("INSERT OR REPLACE INTO meta VALUES('hidden', ?)", (str(sbsecrets.RULES_VERSION),))
+
+
+def _compare(live, work):
+    """Every row of the new database against the live one. Returns {"sessions", "messages", "tool_calls", "hidden": {kind: n}};
+    ValueError when something other than secrets changed."""
+    a, b = _sids(live), _sids(work)
+    if a != b:
+        raise ValueError("sessions differ")
+    kinds = {}
+    for sid in a:
+        for kind, _ in _changes(_load(live, sid), _load(work, sid)):
+            kinds[kind] = kinds.get(kind, 0) + 1
+    out = {"sessions": len(a), "hidden": kinds}
+    for t in ("messages", "tool_calls", "tool_blobs", "files", "t3_threads", "raw_files", "parts"):
+        n = [c.execute(f"SELECT count(*) FROM {t}").fetchone()[0] for c in (live, work)]
+        if n[0] != n[1]:
+            raise ValueError(f"{t}: {n[0]} rows became {n[1]}")
+        out[t] = n[0]
+    work.execute("INSERT INTO messages_fts(messages_fts) VALUES('integrity-check')")       # the index says what the text says
+    if work.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+        raise ValueError("the new database is damaged")
+    return out
+
+
+def clean_raw(home, h, con, extra=(), say=print):
+    """Hide secrets in raw copies made before hiding existed (or by older rules). Each is written next to the old one, read back,
+    and takes its place with the same modification time, so the archive doesn't copy it again."""
+    root = raw_dir(home)
+    done = dict(con.execute("SELECT path, mtime_ns FROM raw_files WHERE rules>=?", (sbsecrets.RULES_VERSION,)))
+    rep, said = {"files": 0, "changed": 0, "errors": 0}, time.time()
+    for dp, _, fns in os.walk(root):
+        for f in sorted(fns):
+            p = os.path.join(dp, f)
+            if f.endswith("-tmp"):
+                if time.time() - os.stat(p).st_mtime > 3600:       # left by a pass that was stopped
+                    os.unlink(p)
+                continue
+            rel = os.path.relpath(p, root)
+            try:
+                st = os.stat(p)
+                if not f.endswith(".xz") or done.get(rel) == st.st_mtime_ns:
+                    continue
+                rep["files"] += 1
+                tmp = p + ".clean-tmp"
+                with lzma.open(p, "rb") as fi, open(tmp, "wb") as fo:
+                    os.chmod(tmp, 0o600)
+                    changed, want = hide_raw(h, fi, fo, extra)
+                if changed:
+                    sha = hashlib.sha256()
+                    with lzma.open(tmp, "rb") as g:
+                        while b := g.read(1 << 20):
+                            sha.update(b)
+                    if sha.hexdigest() != want:
+                        raise ValueError("read back differently")
+                    os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))
+                    if os.stat(p).st_mtime_ns != st.st_mtime_ns:       # the refresh wrote a newer, hidden copy meanwhile
+                        os.unlink(tmp)
+                        continue
+                    os.replace(tmp, p)
+                    rep["changed"] += 1
+                else:
+                    os.unlink(tmp)
+                con.execute("INSERT OR REPLACE INTO raw_files VALUES(?,?,?)", (rel, st.st_mtime_ns, sbsecrets.RULES_VERSION))
+                con.commit()
+            except Exception as e:  # noqa: BLE001 - go on with the others; its message could quote the text
+                rep["errors"] += 1
+                say(f"  raw/{rel}: {type(e).__name__}")
+            if time.time() - said > 30:
+                said = time.time()
+                say(f"  {rep['files']} raw files read, {rep['changed']} had secrets")
+    return rep
+
+
+def _end_log(path, wait=300):
+    """Fold the old database's log into it and remove it. SQLite would read a log left behind as part of the new file, and bring the
+    old text back into it. Somebody searching right now holds the log open: wait for them, or stop with everything as it was."""
+    end = time.time() + wait
+    while True:
+        old = sqlite3.connect(path, timeout=5)
+        try:
+            old.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            gone = old.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
+        except sqlite3.OperationalError:
+            gone = False
+        finally:
+            old.close()
+        if gone and not any(os.path.exists(path + x) for x in ("-wal", "-journal")):
+            return
+        if time.time() >= end:
+            raise RuntimeError("another program keeps the history open: close it and run this again")
+        time.sleep(1)
+
+
+def clean(home=None, swap=True, raw=True, say=print):
+    """Hide secrets in everything ~/me saved before. Safe to stop and start again (it goes on where it was), and the refresh goes on
+    meanwhile. With swap=False it only builds the new database, compares it and throws it away."""
+    home = home or os.path.expanduser("~")
+    folder, path, work_path = me_dir(home), db_path(home), os.path.join(me_dir(home), WORK)
+    if not os.path.exists(path):
+        return {"ok": True, "nothing": True}
+    size = os.path.getsize(path)
+    if shutil.disk_usage(folder).free < 4 * size:         # the new file, and two more of it while VACUUM runs; the rest is spare
+        raise RuntimeError(f"not enough free disk: this needs about {4 * size / 1e9:.1f} GB for a while")
+    one = open(os.path.join(folder, ".clean-lock"), "a")
+    if fcntl:
+        try:
+            fcntl.flock(one, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            one.close()
+            raise RuntimeError("it is already running")
+    t0 = time.time()
+    connect(path).close()                       # its tables are up to date
+    h = hider(home)
+    print_of = h.tag("clean")                     # the tag key it was started with: another one means other tags
+    live = connect(path, readonly=True)
+    live.isolation_level = None
+
+    def start():
+        w = sqlite3.connect(work_path, timeout=30)
+        os.chmod(work_path, 0o600)
+        w.execute("PRAGMA journal_mode=WAL")
+        w.execute("PRAGMA synchronous=NORMAL")
+        w.execute("PRAGMA secure_delete=ON")
+        w.executescript(SCHEMA + "CREATE TABLE IF NOT EXISTS clean_done(sid TEXT PRIMARY KEY, updated REAL, found INTEGER);"
+                                 "CREATE TABLE IF NOT EXISTS clean_with(v TEXT);")
+        return w
+
+    def scrap():
+        for ext in ("", "-wal", "-shm", "-journal"):
+            if os.path.exists(work_path + ext):
+                os.unlink(work_path + ext)
+
+    work = start()
+    stamp = f"{sbsecrets.RULES_VERSION}:{print_of}"
+    got = work.execute("SELECT v FROM clean_with").fetchone()
+    if got and got[0] != stamp or not got and _sids(work):
+        work.close()
+        scrap()
+        work, got = start(), None
+    if not got:
+        work.execute("INSERT INTO clean_with VALUES(?)", (stamp,))
+        work.commit()
+    try:
+        say("hiding secrets in saved sessions")
+        _follow(live, work, h, say)
+        values = _learn(live, work)
+        say(f"looking for the {len(values.all)} secrets found so far everywhere else")
+        _sweep(live, work, h, values)
+        rep = {"ok": True}
+        if raw and swap:
+            say("raw transcript copies")
+            con = connect(path)
+            try:
+                rep["raw"] = clean_raw(home, h, con, (values,), say)
+            finally:
+                con.close()
+        say("comparing every row with the original")
+        _follow(live, work, h, None, values)
+        _rest(live, work, h)
+        lock = _lock(folder, exclusive=True) if swap else None        # from here on nobody else writes, for about a minute
+        try:
+            _follow(live, work, h, None, values)
+            _rest(live, work, h)
+            rep.update(_compare(live, work))
+            work.execute("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')")        # nothing left of rows written twice
+            work.execute("DROP TABLE clean_done")
+            work.execute("DROP TABLE clean_with")
+            work.commit()
+            work.execute("VACUUM")
+            work.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            work.execute("PRAGMA journal_mode=DELETE")
+            work.close()
+            live.close()
+            if swap:
+                _end_log(path)
+                os.replace(work_path, path)
+        finally:
+            if lock:
+                lock.close()
+        rep["seconds"] = round(time.time() - t0)
+        return rep
+    except sqlite3.Error as e:
+        raise RuntimeError(f"the database could not be read or written ({type(e).__name__})") from None
+    finally:
+        work.close()
+        live.close()
+        if not swap:
+            scrap()
+        one.close()
+
+
 # ---------- reading ----------
 
 def _du(path):
@@ -1466,6 +1837,49 @@ def sql(home, query):
     rows = cur.fetchall()
     con.close()
     return cols, rows
+
+
+def hidden(home=None):
+    """Which secrets were hidden, newest first, never a value: [{"tag", "kind", "times", "sessions", "machines", "projects", "first",
+    "last", "held"}]. "held": the file of this account that holds it today (so it is still in use here), or None."""
+    home = home or os.path.expanduser("~")
+    h = hider(home)
+    held = {h.tag(v): h.where.get(v) for v in h.held.all}
+    con = connect(db_path(home), readonly=True)
+    info = {i: (b, c) for i, b, c in con.execute("SELECT id, box, cwd FROM sessions")}
+    seen = {}
+    like = "%[hidden:%"
+    for q, args in (("SELECT sid, ts, text FROM messages WHERE text LIKE ?", (like,)),
+                    ("SELECT id, ended, title FROM sessions WHERE title LIKE ?", (like,)),
+                    ("SELECT t.sid, t.ts, t.input FROM tool_calls t LEFT JOIN tool_blobs b ON b.sid=t.sid AND b.seq=t.seq "
+                     "WHERE b.input_z IS NULL AND t.input LIKE ?", (like,)),
+                    ("SELECT t.sid, t.ts, t.output FROM tool_calls t LEFT JOIN tool_blobs b ON b.sid=t.sid AND b.seq=t.seq "
+                     "WHERE b.output_z IS NULL AND t.output LIKE ?", (like,)),
+                    ("SELECT t.sid, t.ts, unz(b.input_z) FROM tool_blobs b JOIN tool_calls t ON b.sid=t.sid AND b.seq=t.seq "
+                     "WHERE b.input_z IS NOT NULL", ()),
+                    ("SELECT t.sid, t.ts, unz(b.output_z) FROM tool_blobs b JOIN tool_calls t ON b.sid=t.sid AND b.seq=t.seq "
+                     "WHERE b.output_z IS NOT NULL", ())):
+        for sid, ts, text in con.execute(q, args):
+            for m in sbsecrets.MARK.finditer(text or ""):
+                d = seen.setdefault(m[2], {"kinds": {}, "times": 0, "sessions": set(), "machines": set(), "projects": {}, "ts": []})
+                d["kinds"][m[1]] = d["kinds"].get(m[1], 0) + 1
+                d["times"] += 1
+                d["sessions"].add(sid)
+                box, cwd = info.get(sid, (None, None))
+                d["machines"].add(box or "?")
+                p = os.path.basename((cwd or "").rstrip("/")) or "?"
+                d["projects"][p] = d["projects"].get(p, 0) + 1
+                if ts:
+                    d["ts"] = [min([ts, *d["ts"][:1]]), max([ts, *d["ts"][1:]])]
+    con.close()
+    out = []
+    for tag, d in seen.items():
+        out.append({"tag": tag, "kind": min(d["kinds"], key=lambda k: (sbsecrets.RANK.get(k, 99), -d["kinds"][k])), "times": d["times"],
+                    "sessions": len(d["sessions"]), "machines": sorted(d["machines"]),
+                    "projects": sorted(d["projects"], key=lambda p: -d["projects"][p])[:3],
+                    "first": d["ts"][0] if d["ts"] else None, "last": d["ts"][1] if d["ts"] else None,
+                    "held": held[tag].replace(home, "~") if held.get(tag) else None})
+    return sorted(out, key=lambda x: (x["held"] is None, -(x["last"] or 0)))
 
 
 # ---------- a laptop (`box laptop setup` hands this file to the laptop's agent) ----------
@@ -1527,6 +1941,8 @@ def main(argv=None):
     x = s.add_parser("push", help="send what this computer indexed to treehouse machines (ssh HOST box me import)")
     x.add_argument("hosts", nargs="+")
     x.add_argument("--box")
+    x = s.add_parser("clean", help="hide passwords, keys and tokens in what was saved before hiding existed")
+    x.add_argument("--check", action="store_true", help="try it on a copy, compare, change nothing")
     s.add_parser("stats")
     x = s.add_parser("search")
     x.add_argument("words", nargs="+")
@@ -1547,6 +1963,8 @@ def main(argv=None):
         print(json.dumps(ingest(home, box, budget=a.budget)))
     elif a.op == "push":
         print(json.dumps(push(home, a.hosts, box)))
+    elif a.op == "clean":
+        print(json.dumps(clean(home, swap=not a.check, say=lambda t: print(t, file=sys.stderr, flush=True))))
     elif a.op == "stats":
         print(json.dumps(stats(home), indent=2))
     elif a.op == "search":

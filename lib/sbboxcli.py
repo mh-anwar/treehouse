@@ -218,10 +218,12 @@ def build_parser():
     s.add_parser("_projects-sync").set_defaults(fn=cmd_projects_sync)  # the janitor tick, as this person
     s.add_parser("_projects-here").set_defaults(fn=cmd_projects_here)  # another of your machines, over SSH
     x = s.add_parser("me", help="your agent history on all your machines, kept forever: stats, search WORDS, sql QUERY, "
-                     "ingest, pull; import and kit are for laptops (box laptop setup) (~/me/AGENTS.md)")
-    x.add_argument("op", nargs="?", default="stats", choices=["stats", "search", "sql", "ingest", "pull", "import", "kit"])
+                     "ingest, pull, hidden (which secrets were hidden, never their value), clean (hide them in what was saved "
+                     "before; --check tries it); import and kit are for laptops (box laptop setup) (~/me/AGENTS.md)")
+    x.add_argument("op", nargs="?", default="stats", choices=["stats", "search", "sql", "ingest", "pull", "import", "kit", "hidden", "clean"])
     x.add_argument("args", nargs="*"); x.add_argument("--limit", type=int, default=20)
     x.add_argument("--thinking", action="store_true", help="search: include the agents' reasoning")
+    x.add_argument("--check", action="store_true", help="clean: only try it on a copy and compare")
     x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_me)
     s.add_parser("_me-key").set_defaults(fn=cmd_me_key)
     s.add_parser("_me-tick").set_defaults(fn=cmd_me_tick)  # the janitor tick, as this person
