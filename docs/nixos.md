@@ -357,7 +357,10 @@ must stay readable by the version before, as they already must for the update ro
 3. switches, then checks for up to 5 minutes: sshd answering on port 22, the firewall still letting SSH in over
    Tailscale (3.3), Tailscale online or the gateway answering, the dashboard service running.
    With `--confirm` it also waits for `treehouse-switch confirm` from a **new** SSH connection (an agent on
-   another machine reconnecting), the proof that the machine is reachable from outside;
+   another machine reconnecting), the proof that the machine is reachable from outside. On that other machine run
+   `treehouse-switch confirm --on MACHINE`, best before the switch starts and in the background: it opens a new
+   connection for every try, waits for the new version, confirms it and says how it ended. (A connection shared with
+   other commands can end while the switch runs; then nobody confirms, and a good version is undone.)
 4. if the check fails, it sets the system profile back to the remembered version and switches to it, and
    records the failed one (automatic updates don't retry it);
 5. boot counting covers what only breaks at the next boot.

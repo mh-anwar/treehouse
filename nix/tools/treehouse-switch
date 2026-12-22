@@ -10,7 +10,10 @@ requests, an agent's edit of /etc/nixos.
       machine reconnecting over SSH proves the machine is reachable from outside), like deploy-rs's magic rollback.
       --automatic: nobody is watching (the nightly update): refuses (exit 3, nothing changed) a version whose switch
       would stop running containers.
-  treehouse-switch confirm        confirm the running switch (from a new SSH connection)
+  treehouse-switch confirm --on [USER@]MACHINE [--timeout S]
+      run on ANOTHER machine: waits until MACHINE runs the new version, confirms it and says how it ended. Every try is
+      a new connection, never one shared with other commands: that one may end while the switch runs, and proves nothing
+  treehouse-switch confirm        confirm the running switch here (from a new SSH connection)
   treehouse-switch status         the last switch: state, versions, why it was rolled back
   treehouse-switch build [...]    build only (nothing changes)
   treehouse-switch --system PATH  switch to a system built elsewhere (already in this machine's store)
@@ -217,6 +220,8 @@ def apply(new, prev, timeout, need_confirm):
     rec = {"state": "switching", "new": new, "prev": prev, "started": int(time.time())}
     write_json(LAST, rec)
     had_tailscale = tailscale_online()
+    if need_confirm:
+        log(f"needs a confirmation within {timeout} s of the switch, from another machine: treehouse-switch confirm --on {socket.gethostname()}")
     rc = activate(new)
     rec["switch_exit"] = rc   # 4 = some unit failed to start; the health check decides
     if rc not in (0, 4):
@@ -246,6 +251,51 @@ def apply(new, prev, timeout, need_confirm):
     return 1
 
 
+# a connection of its own for every try, and never a question nobody answers
+FRESH = ["ssh", "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ConnectTimeout=6", "-o", "ServerAliveInterval=5",
+         "-o", "ServerAliveCountMax=2", "-o", "BatchMode=yes"]
+
+
+def ask(dest):
+    """(the system that runs on dest, its last.json), or None when it can't be reached or doesn't answer properly."""
+    r = run(FRESH + [dest, "readlink -f /run/current-system && sudo -n treehouse-switch status"], stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, text=True)
+    system, _, text = (r.stdout or "").partition("\n")
+    try:
+        st = json.loads(text)
+    except ValueError:
+        return None
+    return (system, st) if r.returncode == 0 and isinstance(st, dict) else None
+
+
+def confirm_on(dest, timeout):
+    """Confirms the switch that runs on dest, or that starts there within the time; 0 when the new version stays."""
+    deadline, first, waiting, said = time.time() + timeout, None, None, ""
+    while time.time() < deadline:
+        got = ask(dest)
+        say = "" if got else f"{dest} can't be reached; trying again over a new connection"
+        if got:
+            system, st = got
+            if st.get("state") in ("switching", "rolling-back"):
+                waiting = st.get("started")
+                if st["state"] == "switching" and system == st.get("new"):
+                    r = run(FRESH + [dest, "sudo -n treehouse-switch confirm"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+                    say = f"confirmed on {dest}; waiting for its own checks" if r.returncode == 0 else "couldn't confirm; trying again"
+            elif st.get("started") and (st["started"] == waiting or first is not None and st["started"] != first):
+                log(f"{dest}: {st.get('state')} ({st.get('health', '')})")
+                return 0 if st.get("state") == "done" else 1
+            elif first is None:
+                first = st.get("started") or 0       # an earlier switch: the one to confirm hasn't begun
+                say = f"no switch runs on {dest} yet; waiting for it"
+        if say and say != said:
+            log(say)
+            said = say
+        time.sleep(3)
+    log(f"gave up after {timeout} s: " + (f"no switch ran on {dest}" if first is not None and waiting is None else
+        f"a version nobody confirmed is switched back by itself; see `treehouse-switch status` on {dest}"))
+    return 1
+
+
 def main():
     ap = argparse.ArgumentParser(prog="treehouse-switch")
     ap.add_argument("action", nargs="?", default="switch", choices=["switch", "build", "confirm", "status", "_apply"])
@@ -254,6 +304,7 @@ def main():
     ap.add_argument("--update-input", action="append", default=[])
     ap.add_argument("--timeout", type=int, default=300)
     ap.add_argument("--confirm", action="store_true")
+    ap.add_argument("--on", metavar="[USER@]MACHINE", help="confirm: the machine that switches, from another one")
     ap.add_argument("--no-wait", action="store_true")
     ap.add_argument("--automatic", action="store_true")
     ap.add_argument("--system", help="switch to this already built system instead of building the flake")
@@ -261,10 +312,17 @@ def main():
     ap.add_argument("--prev")
     a = ap.parse_args()
 
+    if a.on and (a.action != "confirm" or a.on.startswith("-")):
+        ap.error("--on goes with confirm and names a machine")
     if a.action == "status":
         print(json.dumps(read_json(LAST, {}), indent=1))
         return 0
+    if a.action == "confirm" and a.on:
+        return confirm_on(a.on, a.timeout)
     if a.action == "confirm":
+        if read_json(LAST, {}).get("state") != "switching":
+            log("nothing to confirm: no switch is running here (treehouse-switch status)")
+            return 1
         os.makedirs(os.path.dirname(CONFIRM), exist_ok=True)
         open(CONFIRM, "w").close()
         log("confirmed")
