@@ -50,7 +50,7 @@ import sbprojects
 LOG_REL = os.path.join(".sharedbox", "placements.jsonl")       # one line per decision, newest last
 STATE_REL = os.path.join(".sharedbox", "route-state.json")     # {"seen", "down", "prepare", "bad": times by key, "moved":
 #                                                                {call: [[machine, tool call]]}, "sent": see count()}
-PEERS_REL = os.path.join(".sharedbox", "route-peers.json")     # {machine: its _route-info + "ts"}
+PEERS_REL = os.path.join(".sharedbox", "route-peers.json")     # {machine: its _route-info + "ts", "asked": {machine: when}}
 OFF_REL = os.path.join(".sharedbox", "balance-off")
 LOG_KEEP = 300
 DEADLINE = 4.0            # the whole hook; a session takes longer than this to start anyway
@@ -608,14 +608,18 @@ class World:
         return sbbalance.env_map(ok, self.boxes)
 
     def infos(self, names):
-        """{machine: its _route-info}: the cache, or asked now (in parallel, INFO_WAIT) for a machine never asked."""
+        """{machine: its _route-info}: the cache, or asked now (in parallel, INFO_WAIT) for a machine that never answered.
+        One that was asked in the last DOWN_FOR seconds isn't waited for again: the background read has longer."""
         cache = self.sb.read_json(os.path.join(self.home, PEERS_REL), {}) or {}
         now = time.time()
         out = {n: cache[n] for n in names if isinstance(cache.get(n), dict) and now - cache[n].get("ts", 0) < INFO_MAX}
-        missing = [n for n in names if n not in out]
-        if missing:
-            out.update(self.refresh(missing, INFO_WAIT))
-        if any(now - v.get("ts", 0) > INFO_FRESH for v in out.values()):
+        missing, asked = [n for n in names if n not in out], cache.get("asked") or {}
+        ask = [n for n in missing if not 0 <= now - asked.get(n, 0) < DOWN_FOR]
+        if ask:
+            sbbalance.locked_store(os.path.join(self.home, PEERS_REL))(
+                lambda c: c.setdefault("asked", {}).update({n: now for n in ask}))
+            out.update(self.refresh(ask, INFO_WAIT))
+        if any(n not in out for n in missing) or any(now - v.get("ts", 0) > INFO_FRESH for v in out.values()):
             self.background("_route-refresh")
         return out
 

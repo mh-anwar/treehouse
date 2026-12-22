@@ -444,6 +444,16 @@ class Hook(unittest.TestCase):
         self.assertIn("box balance on", p.report_text({**r, "on": False}))
 
 
+    def test_a_machine_that_says_nothing_about_its_projects_is_waited_for_once(self):
+        w = p.World(self.sb, {}, "ada", self.home)
+        self.sb.read_json = read_json
+        with mock.patch.object(p.World, "refresh", return_value={}) as ask, mock.patch.object(p.World, "background") as later:
+            for _ in range(3):
+                self.assertEqual(w.infos(["oakbox"]), {})
+        ask.assert_called_once_with(["oakbox"], p.INFO_WAIT)
+        self.assertEqual(later.call_args_list, [mock.call("_route-refresh")] * 3)
+
+
 class Checkout(unittest.TestCase):
     """The git questions, against real repositories."""
 
