@@ -844,6 +844,17 @@ in `~/me/agents.db` (SQLite). `~/me/AGENTS.md` describes the tables; `~/me/queri
 - `box me hidden`: which secrets were hidden (kind, where, when last seen, and the file that still holds it), never a value.
   `box me clean` hides them in history saved before this existed: it builds a new database next to the old one, compares every
   row, then swaps (about 15 minutes per GB, 4 GB of free disk per GB; stop and start it as you like; `--check` changes nothing).
+- `box me share`: chats the person can give to somebody else. Without a session it lists some to pick from (`--project`, `--days`,
+  `--search`); the person picks, then `box me share SESSION SESSION` makes a draft and a preview in `~/me/sessions-to-share`. It never
+  sends anything.
+  - Give them **a link they can open on their own device**, never only a path: in T3 Code a Markdown link with the preview's full path
+    opens it; anywhere else show them the preview's text.
+  - **Never give the yes yourself.** Only after the person has seen this preview and said yes: `box me share --yes DRAFT`. `--drop DRAFT` deletes it, finished files too.
+  - In the files, one per chat: what was said, and each tool call's time, never its output. Most code blocks, tables and pasted text are
+    left out (`--with-quotes` keeps them); a log or list pasted without any marks stays. Names, places, numbers and keys are replaced where they are recognised. **Some are always
+    missed**: say so, and don't share work for customers or a company this way.
+- `box me private SESSION | --project FOLDER | --word NAME` (`--off` undoes it): never shared, on all their machines. A project counts by
+  its name, whichever home folder or worktree it is in. It says how many sessions each mark covers; 0 is a typing mistake.
 - Never copy their prompts off the machine or into other people's places.
 
 @@ telemetry

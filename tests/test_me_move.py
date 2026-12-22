@@ -174,6 +174,8 @@ class Move(unittest.TestCase):
         self.assertNotEqual(self.moved(again=True), got)
 
     def test_nothing_of_the_persons_own(self):
+        for n in (".never-shared.json", ".never-shared.json.lock", "sessions-to-share/sessions-1/chat-1.draft.jsonl"):       # `box me share`
+            self.old.put(n)
         self.assertIn("nothing of your own", self.old.move(self.new))
         self.assertEqual(self.arrived(), [])
 
