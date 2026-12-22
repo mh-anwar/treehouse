@@ -78,7 +78,8 @@ let
   vm = import ./vm.nix { inherit self pkgs lib; };
 in
 {
-  eval-sample = sample.config.system.build.toplevel;
+  # a switch must not restart the network: every machine that is reached over it has agents working on it
+  eval-sample = assert !sample.config.systemd.services.systemd-networkd.restartIfChanged; sample.config.system.build.toplevel;
   eval-converted-bios = convertedBios.config.system.build.toplevel;
   eval-converted-uefi = assert convertedUefi.config.systemd.services ? treehouse-efi-fallback;
     # the old system's setuid programs, and only them: a mount option would also reach the folders bound from it

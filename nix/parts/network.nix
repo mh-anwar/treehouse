@@ -30,6 +30,11 @@ in
         useRoutingFeatures = lib.mkDefault "none";
       };
     }
+    # A switch never restarts the network: that can take the addresses away from everything that is connected. NixOS does
+    # it for a changed .link file too, which only udev reads, at the next start. Changed .network files are reloaded.
+    (lib.mkIf config.systemd.network.enable {
+      systemd.services.systemd-networkd.restartIfChanged = false;
+    })
     (lib.mkIf cfg.tuneWired {
       # Every wired port, whoever runs the network (udev applies .link files, networkd isn't needed). It is also in
       # the initrd, which brings the port up for early-boot SSH: larger buffers restart a port that is already up.
