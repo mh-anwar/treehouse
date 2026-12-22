@@ -1361,8 +1361,20 @@ def pull(home, dests, ssh_opts=()):
             con.commit()
         except (OSError, ValueError) as e:
             out[name] = f"error ({e})"
+            con.execute("INSERT OR REPLACE INTO meta VALUES(?,?)", (f"failed:{name}", str(started)))
+            con.commit()
     con.close()
     return out
+
+
+def worth_asking(home, dests, every=6 * 3600):
+    """The machines of `dests` the automatic pass should ask. One this account has never copied from (often it has no
+    sign-in there) is tried every 6 hours, not every pass: each try is a refused sign-in in that machine's log."""
+    con = connect(db_path(home))
+    meta = dict(con.execute("SELECT k, v FROM meta WHERE k LIKE 'pulled:%' OR k LIKE 'failed:%'"))
+    con.close()
+    return {n: d for n, d in dests.items()
+            if f"pulled:{n}" in meta or not 0 <= time.time() - float(meta.get(f"failed:{n}", 0)) < every}
 
 
 def due(home, every=900):

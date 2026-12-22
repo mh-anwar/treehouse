@@ -289,6 +289,9 @@ class Health(unittest.TestCase):
             self.assertEqual(self.h.stopped_jobs({}, now, 9 * HOUR), [])        # a new machine: nothing made yet
             with open(path, "w") as f:
                 json.dump({"ts": now - 21 * DAY, "peers": {}}, f)               # the file is new, the job's own word isn't
+            self.assertEqual(self.h.stopped_jobs({}, now, 9 * HOUR), [])        # just updated: the job hasn't had its first turn
+            os.makedirs(os.path.join(d, "fed"))
+            sb.write_json(os.path.join(d, "fed", "state.json"), {"linked": {"owner-list:ada": now - 21 * DAY}})
             got = self.h.stopped_jobs({}, now, 9 * HOUR)
             self.assertEqual(len(got), 1)
             self.assertIn("the list of the other machines", got[0])

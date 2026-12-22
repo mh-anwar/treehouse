@@ -91,7 +91,7 @@ off for one account.
   to that machine, for 7 days.
   It goes there whenever that machine has 3 cores free, even when this one is idle too. A command that was only ever
   timed here while this machine was busy or its check queue full goes only when there is clearly more room there.
-- **The far side** (`sharedbox-route serve`, over the account's own SSH): the project at the same path, the same account
+- **The far side** (the `serve` part of lib/sharedbox-route, over the account's own SSH): the project at the same path, the same account
   and machine name, the system read-only, a private home, `/tmp`, process list and network (bubblewrap and pasta). It
   can't reach that machine's databases or servers. It takes a slot in that machine's check queue. No new port or service.
 - **Copying**: rsync into `~/.sharedbox/mirror/`, dependencies exactly as they are here, file times to the nanosecond (a copy last used for another

@@ -241,6 +241,10 @@ do_ ln -sfn "$LIB/sharedbox-admin" /usr/local/sbin/sharedbox-admin
 do_ ln -sfn "$LIB/sharedbox-janitor" /usr/local/sbin/sharedbox-janitor
 do_ ln -sfn "$LIB/sharedbox-tools" /usr/local/sbin/sharedbox-tools
 do_ ln -sfn "$LIB/sharedbox-health" /usr/local/sbin/sharedbox-health
+do_ ln -sfn "$LIB/sharedbox-recovery" /usr/local/sbin/sharedbox-recovery
+do_ ln -sfn "$LIB/sharedbox-tune" /usr/local/sbin/sharedbox-tune
+do_ ln -sfn "$LIB/sharedbox-netguard" /usr/local/sbin/sharedbox-netguard
+do_ ln -sfn "$LIB/sharedbox-backup" /usr/local/sbin/sharedbox-backup
 
 say "state directory"
 do_ install -d -m 755 "$STATE"

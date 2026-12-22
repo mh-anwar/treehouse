@@ -231,11 +231,11 @@ def me_marks(*lists):
     return sbmeshare.merge_private(HOME, *(sbmeshare._entries(h) for h in me_more()), *lists)
 
 
-def me_private_sync(need_all):
+def me_private_sync(need_all, peers=None):
     """Merge what is marked private on this person's other machines into this one's list, and theirs with it. Returns the machines that
     didn't answer, with the reason; with need_all it stops instead."""
     import sbmulti
-    peers, mine, lost = projects_peers(), me_marks(), {}
+    peers, mine, lost = projects_peers() if peers is None else peers, me_marks(), {}
     for turn in (1, 2) if peers else ():          # the second time every machine gets what the others had
         for name, dest in sorted(peers.items()):
             if name in lost:
@@ -411,11 +411,11 @@ def cmd_me_tick(a):
         for home in more:
             sbme.keep_history(home)
         sbme.ingest(HOME, me_box(), budget=ME_TICK_BUDGET, more=more)
-        peers = projects_peers()
+        peers = sbme.worth_asking(HOME, projects_peers())
         if peers:
             import sbmulti
             sbme.pull(HOME, peers, sbmulti.SSH_OPTS)
-            me_private_sync(False)
+            me_private_sync(False, peers)
         try:
             own_rules_sync(peers)
         except Exception as e:  # noqa: BLE001 - the rules copy never stops the history pass
