@@ -263,7 +263,7 @@ def plan_accounts(upstream, local, passwd, uid_lo, uid_hi, peers=None):
             continue
         if rec.get("home_box") != box:
             old = rec.get("home_box")
-            if not old or not handed_over(old, upstream, (peers or {}).get(old)):
+            if not old or not handed_over(old, upstream, (peers or {}).get(old), peers=peers):
                 out.append(("conflict", name, "a local account here, not a copy from " + box))
                 continue
             out.append(("rehome", name, old))
@@ -320,27 +320,52 @@ def clean_handover(h):
     return out
 
 
-def handed_over(old, new_doc, old_doc=None):
-    """Did machine `old` hand the main role to the machine whose roster is new_doc? Only `old`'s own signed roster
-    can say so: it is a secondary now that says "to": new (and, when both carry one, the same hand-over id). The new
-    main machine's "from" alone is never enough: any linked machine could claim it."""
+def handed_over(old, new_doc, old_doc=None, peers=None):
+    """Did machine `old` hand the main role to the machine whose roster is new_doc (directly, or along a signed chain
+    A -> B -> C through `peers`)? Every hop requires the previous holder's own signed roster saying role=secondary
+    and a non-pending "to": next (and matching hand-over id on the final hop when both carry one). The new main
+    machine's "from" alone is never enough: any linked machine could claim it."""
     if not isinstance(new_doc, dict) or new_doc.get("role") != "primary":
         return False
-    if not isinstance(old_doc, dict) or old_doc.get("role") != "secondary":
+    target = new_doc.get("box")
+    if not target or not old or old == target:
         return False
-    oh, nh = old_doc.get("handover") or {}, new_doc.get("handover") or {}
-    if oh.get("to") != new_doc.get("box") or oh.get("pending"):
-        return False
-    return not (nh.get("from") == old and nh.get("id") and oh.get("id") and nh["id"] != oh["id"])
+    nh = new_doc.get("handover") or {}
+    docs = dict(peers or {})
+    if old_doc is not None:
+        docs[old] = old_doc
+    cur, seen = old, {old}
+    while True:
+        cdoc = docs.get(cur)
+        if not isinstance(cdoc, dict) or cdoc.get("role") != "secondary":
+            return False
+        oh = cdoc.get("handover") or {}
+        nxt = oh.get("to")
+        if not nxt or oh.get("pending"):
+            return False
+        if nxt == target:
+            return not (nh.get("from") == cur and nh.get("id") and oh.get("id") and nh["id"] != oh["id"])
+        if nxt in seen or not peers:
+            return False
+        seen.add(nxt)
+        cur = nxt
 
 
-def public_sites(docs, now, me="", tunnel=""):
+def public_sites(docs, now, me="", tunnel="", superseded_before=None):
     """The other machines whose recent roster (PUBLIC_FRESH_S) says they run the public site's tunnel connector
-    for this tunnel (rosters name it; a bare true from an older version counts for any tunnel)."""
+    for this tunnel (rosters name it; a bare true from an older version counts for any tunnel).
+    superseded_before: {peer: ts} of peers whose main role was superseded at ts; their pre-takeover roster is ignored
+    once it is at least 600 s old (past the takeover fence window) so a dead main doesn't block the site for 15 min."""
+    sup = superseded_before or {}
     out = []
     for p, d in docs.items():
         pub = d.get("public") if isinstance(d, dict) and p != me else None
-        if not pub or now - int(d.get("ts") or 0) > PUBLIC_FRESH_S:
+        if not pub:
+            continue
+        ts = int(d.get("ts") or 0)
+        if now - ts > PUBLIC_FRESH_S:
+            continue
+        if p in sup and ts <= int(sup[p] or 0) and now - ts >= 600:
             continue
         if pub is True or not tunnel or pub == tunnel:
             out.append(p)
@@ -406,15 +431,18 @@ def check_handover(doc, frm, me, now, hid):
     return True, ""
 
 
-def merge_handover(users, local, passwd, uid_lo, uid_hi, frm):
+def merge_handover(users, local, passwd, uid_lo, uid_hi, frm, peers=None, frm_doc=None, skip_bad=False):
     """What this machine's account records become when it takes the main role from `frm`.
 
     users: frm's records; local: this machine's; passwd: {name: uid} here.
+    peers, frm_doc: when supplied, a local copy whose home_box handed over to `frm` along a signed chain is accepted
+    instead of rejected.
+    skip_bad: when True (emergency/automatic takeover), an odd account is quarantined (skipped and reported in
+    problems) rather than failing the whole take-over.
     Returns (records, taken, skipped, problems). records: the complete new registry "users" (this machine's
     records not in the package are kept as they are); taken: the friends whose home is now this machine; skipped:
     friends that stay where they are (suspended ones never copied here, and records frm itself only holds as copies
-    from elsewhere); problems: reasons to refuse the whole hand-over (an active friend not copied here yet, a uid
-    that differs, an account here that isn't a copy from frm)."""
+    from elsewhere); problems: reasons to refuse a planned hand-over (or notes when skip_bad is True)."""
     out = {n: dict(r) for n, r in local.items()}
     taken, skipped, problems = [], [], []
     for name, rec in sorted(users.items()):
@@ -424,23 +452,35 @@ def merge_handover(users, local, passwd, uid_lo, uid_hi, frm):
             continue
         if not NAME_RE.fullmatch(name) or not isinstance(uid, int) or not uid_lo <= uid <= uid_hi:
             problems.append(f"{name}: not a friend account (uid {uid})")
+            if skip_bad:
+                skipped.append(name)
             continue
         here = passwd.get(name)
         if here is None:
             if rec.get("status", "active") == "active":
                 problems.append(f"{name} has no account here yet (the next sync copies it; try again in a few "
                                 "minutes)")
+                if skip_bad:
+                    skipped.append(name)
             else:
                 skipped.append(name)
             continue
         if here != uid:
             problems.append(f"{name} has uid {here} here, {uid} there")
+            if skip_bad:
+                skipped.append(name)
             continue
         if name not in local:
             problems.append(f"{name} is an account here that isn't a copy of the friend's")
+            if skip_bad:
+                skipped.append(name)
             continue
-        if local[name].get("home_box") != frm:
+        old_home = local[name].get("home_box")
+        if old_home != frm and not (old_home and frm_doc and handed_over(old_home, frm_doc, (peers or {}).get(old_home),
+                                                                         peers=peers)):
             problems.append(f"{name} here is not a copy from {frm}")
+            if skip_bad:
+                skipped.append(name)
             continue
         new = {k: v for k, v in rec.items() if k != "home_box"}
         new["uid"] = uid

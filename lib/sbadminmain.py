@@ -249,7 +249,8 @@ def main_check_here(cfg):
     cfg = sb.load_config()
     hs = handover_state()
     reg = sb.registry().get("users") or {}
-    out = {"ok": True, "machine": fed_me(cfg), "role": sbfed.role(cfg), "commit": installed_commit(),
+    out = {"ok": True, "machine": fed_me(cfg), "role": sbfed.role(cfg), "role_locked": "BOX_ROLE" in sb.nix_settings(),
+           "commit": installed_commit(),
            "accounts": {n: r["uid"] for n, r in sb.friend_users().items()},
            "homes": {n: str((reg.get(n) or {}).get("home_box") or "") for n in reg},
            "follows": followed_primaries(cfg, time.time()), "pending": bool(hs.get("pending")),
@@ -289,6 +290,9 @@ def handover_not_ready(cfg, me, to):
         return "This machine isn't the main machine" + (f"; {mains[0]} is. Run it there." if len(mains) == 1 else ".")
     if to == me:
         return f"{me} is already the main machine."
+    if "BOX_ROLE" in sb.nix_settings():
+        return (f"{me}'s role is fixed by its NixOS configuration. Remove BOX_ROLE from services.treehouse.settings "
+                "in /etc/nixos/treehouse.nix and switch first.")
     hs = handover_state()
     if hs.get("pending") or hs.get("stepping"):  # two hand-overs at once make two mains
         return (f"A hand-over to {hs.get('to')} isn't confirmed yet. This machine asks it at every sync (every 5 "
@@ -317,6 +321,10 @@ def fed_handover(cfg, to, by, force=False):
         return {"ok": False, "error": f"Couldn't reach {to} ({err}). Nothing changed."}
     if chk.get("role") != "secondary":
         return {"ok": False, "error": f"{to} says it is a main machine too. Nothing changed. See box machines."}
+    if chk.get("role_locked"):
+        return {"ok": False, "error": f"{to}'s role is fixed by its NixOS configuration (remove BOX_ROLE from "
+                                      "services.treehouse.settings in /etc/nixos/treehouse.nix and switch first). "
+                                      "Nothing changed."}
     if chk.get("follows") != [me]:
         return {"ok": False, "error": f"{to} doesn't follow this machine as the main one (it follows "
                                       f"{', '.join(chk.get('follows') or []) or 'none'}). Nothing changed."}
@@ -328,9 +336,11 @@ def fed_handover(cfg, to, by, force=False):
     accounts = chk.get("accounts") if isinstance(chk.get("accounts"), dict) else {}
     homes = chk.get("homes") if isinstance(chk.get("homes"), dict) else {}
     lo, hi = sb.cfg_int(cfg, "FRIEND_UID_MIN"), sb.cfg_int(cfg, "FRIEND_UID_MAX")
+    peers = fed_state()["docs"]
+    my_doc = json.loads((sb.read_json(FED_ROSTER, {}) or {}).get("doc") or "{}") if os.path.exists(FED_ROSTER) else None
     _, _, _, problems = sbfed.merge_handover(sb.registry().get("users") or {},
                                              {n: {"home_box": homes.get(n) or None} for n in accounts},
-                                             accounts, lo, hi, me)
+                                             accounts, lo, hi, me, peers=peers, frm_doc=my_doc)
     if problems:
         return {"ok": False, "error": f"{to} can't take over yet: " + "; ".join(problems[:5]) + ". Nothing changed."}
     hid = secrets.token_hex(16)
@@ -463,6 +473,8 @@ def fed_take_main(cfg, frm, args, by):
     me, now = fed_me(cfg), time.time()
     if sbfed.role(cfg) == "primary":
         return refuse(f"{me} is a main machine already")
+    if "BOX_ROLE" in sb.nix_settings():
+        return refuse(f"{me}'s role is fixed by its NixOS configuration")
     if followed_primaries(cfg, now) != [frm]:
         return refuse(f"{me} doesn't follow {frm} as the main machine")
     hs = handover_state()
@@ -532,6 +544,8 @@ def fed_take_main_run(cfg):
         now = time.time()
         if sbfed.role(cfg) == "primary" or followed_primaries(cfg, now) != [frm]:
             return finish("failed", error=f"{me} no longer follows {frm} as the main machine")
+        if "BOX_ROLE" in sb.nix_settings():
+            return finish("failed", error=f"{me}'s role is fixed by its NixOS configuration")
         w, why = sbfed.fetch_handover(boxes.get(frm, ""), cfg.get("WEB_PORT", "8090"), hid)
         doc = None
         if w is not None:
@@ -549,7 +563,9 @@ def fed_take_main_run(cfg):
                 local = {n: r for n, r in (reg.get("users") or {}).items() if isinstance(r, dict)}
                 passwd = {p.pw_name: p.pw_uid for p in pwd.getpwall()}
                 lo, hi = sb.cfg_int(cfg, "FRIEND_UID_MIN"), sb.cfg_int(cfg, "FRIEND_UID_MAX")
-                records, taken, skipped, problems = sbfed.merge_handover(doc["users"], local, passwd, lo, hi, frm)
+                peers = fed_state()["docs"]
+                records, taken, skipped, problems = sbfed.merge_handover(
+                    doc["users"], local, passwd, lo, hi, frm, peers=peers, frm_doc=peers.get(frm))
                 if problems:
                     return finish("failed", error="; ".join(problems[:5]))
                 plan = take_plan(doc, local, records, taken, frm)
@@ -589,7 +605,13 @@ def fed_take_main_run(cfg):
 def take_switch(me):
     """The last step of a take-over ("done" is already recorded): this machine becomes the main one, and remembers
     the hand-over (public id) so the old main machine can still confirm it later. Idempotent."""
-    sb.set_config({"BOX_ROLE": "primary"})
+    try:
+        sb.set_config({"BOX_ROLE": "primary"})
+    except sb.LockedSetting as e:
+        hs = handover_state()
+        if hs.get("from"):
+            save_handover_state(dict(hs, state="failed", error=str(e), ended=int(time.time())))
+        raise
     hs = handover_state()
     pub = sbfed.public_id(hs.get("hid"))
     hist = [x for x in handover_history() if x.get("id") != pub]

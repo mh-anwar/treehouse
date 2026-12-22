@@ -362,9 +362,28 @@ def clone_of(url, mine):
     return os.path.normpath(m.group(2))
 
 
+def _instance_home(v, env_key):
+    """Custom profile folder for a T3 provider instance (homePath or an explicit env var), or ""."""
+    hp = str(v.get("homePath") or "").strip()
+    if hp:
+        return os.path.expanduser(hp)
+    for e in v.get("environment") or []:
+        if isinstance(e, dict) and e.get("name") == env_key and str(e.get("value") or "").strip():
+            return os.path.expanduser(str(e["value"]).strip())
+    return ""
+
+
+def _nonempty_file(path):
+    try:
+        return os.path.getsize(path) > 0
+    except OSError:
+        return False
+
+
 def ready_logins(home, env=None):
     """T3 provider instances that can run a session here: {instance id: driver}. Reads which settings are filled in,
-    never sends or prints a value."""
+    never sends or prints a value. Respects each instance's own profile folder (homePath / CLAUDE_CONFIG_DIR /
+    CODEX_HOME) so a second sign-in of the same company is checked in its own folder, not the default one."""
     env = os.environ if env is None else env
     try:
         with open(os.path.join(t3_base(home), "settings.json")) as f:
@@ -372,18 +391,31 @@ def ready_logins(home, env=None):
     except (OSError, ValueError):
         inst = {}
     inst = {"claudeAgent": {"driver": "claudeAgent"}, "codex": {"driver": "codex"}, **inst}
-    # the same files as `box login` (AGENTS): Claude's own sign-in, or the token shared by the machines
-    files = {"claudeAgent": ((".claude/.credentials.json", ".config/treehouse/claude-token"),
-                             ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN")),
-             "codex": ((".codex/auth.json",), ("OPENAI_API_KEY", "CODEX_API_KEY"))}
+    # driver -> (default relative files, profile filename when homePath is set, home env var, auth env keys)
+    specs = {
+        "claudeAgent": ((".claude/.credentials.json", ".config/treehouse/claude-token"),
+                        ".credentials.json", "CLAUDE_CONFIG_DIR",
+                        ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN")),
+        "codex": ((".codex/auth.json",), "auth.json", "CODEX_HOME", ("OPENAI_API_KEY", "CODEX_API_KEY")),
+        "antigravity": ((".gemini/antigravity-cli/antigravity-oauth-token",),
+                        "antigravity-oauth-token", "ANTIGRAVITY_HOME", ("GEMINI_API_KEY", "GOOGLE_API_KEY")),
+    }
     out = {}
     for name, v in inst.items():
-        if not isinstance(v, dict) or v.get("enabled") is False or v.get("driver") not in files:
+        if not isinstance(v, dict) or v.get("enabled") is False or v.get("driver") not in specs:
             continue
-        rels, keys = files[v["driver"]]
-        own = {e.get("name") for e in v.get("environment") or [] if isinstance(e, dict)}
-        if own & set(keys) or any(env.get(k) for k in keys) or any(
-                os.path.exists(os.path.join(home, x)) for x in rels):
+        rels, custom_file, home_var, keys = specs[v["driver"]]
+        own = {e.get("name") for e in v.get("environment") or [] if isinstance(e, dict) and e.get("value") != ""}
+        if own & set(keys):
+            out[name] = v["driver"]
+            continue
+        custom = _instance_home(v, home_var)
+        if custom:
+            if _nonempty_file(os.path.join(custom, custom_file)) or (
+                    v["driver"] == "antigravity" and _nonempty_file(os.path.join(custom, "antigravity-cli", custom_file))):
+                out[name] = v["driver"]
+            continue
+        if any(env.get(k) for k in keys) or any(os.path.exists(os.path.join(home, x)) for x in rels):
             out[name] = v["driver"]
     return out
 

@@ -614,7 +614,7 @@ Cloudflare's list of the tunnel's live connectors, or another machine's roster f
 connector is briefly reconnecting and Cloudflare lists none. This machine's own connector ids since this boot
 (cloudflared's "Generated Connector ID" log lines, `journalctl -b`) are not counted: a connector that just stopped
 stays listed for about a minute, and machines behind one router share their public address, so the id, not the
-address, tells them apart. Exit 0 allows, 1 refuses (the installer disables an already enabled connector unit),
+address, tells them apart. Exit 0 allows, 10 refuses (the installer disables an already enabled connector unit),
 2 means it couldn't tell (the log unreadable while Cloudflare lists connectors, or the check itself failed): the
 installer then leaves the unit as it is, so not knowing never switches the public site off.
 `install.sh --take-over-public-site` and `cloudflare enable --take-over` override. The crash-fixing agent runs only
