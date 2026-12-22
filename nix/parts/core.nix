@@ -42,8 +42,22 @@ let
 
   bash = "/run/current-system/sw/bin/bash";
   # envfs answers /usr/bin/NAME and /bin/NAME from the caller's PATH, then from this folder: a fixed path (the
-  # /usr/bin mount never changes between versions) rebuilt at every activation, setuid wrappers first.
+  # /usr/bin mount never changes between versions) that points at this version's links, setuid wrappers first.
   fallbackDir = "/run/treehouse-bin";
+  # its content, one link per program, made when the system is built: making ~1,800 links at every start and switch
+  # took 2 s or more
+  fallbackBin = pkgs.runCommandLocal "treehouse-bin" { } ''
+    mkdir -p "$out"
+    for n in ${lib.concatStringsSep " " (lib.attrNames config.security.wrappers)}; do
+      ln -s "/run/wrappers/bin/$n" "$out/$n"
+    done
+    for f in ${config.system.path}/bin/* ${config.system.path}/sbin/*; do
+      n=''${f##*/}
+      [ -L "$out/$n" ] || ln -s "/run/current-system/sw/bin/$n" "$out/$n"
+    done
+    ln -sfn ${config.environment.usrbinenv} "$out/env"
+    ln -sfn ${config.environment.binsh} "$out/sh"
+  '';
   # The PATH treehouse's code, its units and every account's T3 expect: its shims first, then the setuid
   # wrappers and the system profile.
   sysPath = "/usr/local/bin:/usr/local/sbin:/run/wrappers/bin:/run/current-system/sw/bin:/usr/bin:/bin";
@@ -237,19 +251,8 @@ lib.mkIf cfg.enable (lib.mkMerge [ {
   system.activationScripts.treehouseBin = {
     deps = [ "specialfs" ];
     text = ''
-      tmp=${fallbackDir}.new
-      rm -rf "$tmp"; mkdir -p "$tmp"
-      for n in ${lib.concatStringsSep " " (lib.attrNames config.security.wrappers)}; do
-        ln -s "/run/wrappers/bin/$n" "$tmp/$n"
-      done
-      for f in ${config.system.path}/bin/* ${config.system.path}/sbin/*; do
-        n=''${f##*/}
-        [ -e "$tmp/$n" ] || [ -L "$tmp/$n" ] || ln -s "/run/current-system/sw/bin/$n" "$tmp/$n"
-      done
-      ln -sfn ${config.environment.usrbinenv} "$tmp/env"
-      ln -sfn ${config.environment.binsh} "$tmp/sh"
-      rm -rf ${fallbackDir}.old; if [ -d ${fallbackDir} ]; then mv ${fallbackDir} ${fallbackDir}.old; fi
-      mv "$tmp" ${fallbackDir}; rm -rf ${fallbackDir}.old
+      if [ -d ${fallbackDir} ] && [ ! -L ${fallbackDir} ]; then rm -rf ${fallbackDir}; fi
+      ln -sfn ${fallbackBin} ${fallbackDir}.new && mv -T ${fallbackDir}.new ${fallbackDir}
     '';
   };
 
