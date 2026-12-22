@@ -268,7 +268,7 @@ def pick(sb, cfg, user, home, now=None, refresh_envs=False):
     if refresh_envs:
         t3_envs(sb, home, now, True)
     rows, envs = w.numbers(here, []), w.envs()
-    room = sbplace.rooms([r for r in rows if r["data"]], w.speeds(), sbplace.pending(sbplace.read_log(home), now),
+    room = sbplace.rooms([r for r in rows if r["data"]], w.speeds(), sbplace.pending(sbplace.sent(home), now),
                          sbmulti.PENDING_CORES)
     for r in rows:
         if r["name"] != here:

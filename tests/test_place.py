@@ -4,7 +4,9 @@ and that no failure ever stops a start. Stdlib only, no network, SSH or T3:
 
 import io
 import json
+import multiprocessing
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -24,6 +26,14 @@ ROOT, TREE = "/home/ada/shop", "/home/ada/.t3/worktrees/shop/t1"
 def box(ncpu, **kw):
     return {"ncpu": ncpu, "load1": 0.3, "load5": 0.3, "level": "calm", "mem": 20, "agents": 1, "psi_mem": 0,
             "mem_total_b": 64 * GB, "mem_avail_b": 50 * GB, **kw}
+
+
+def read_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except OSError:
+        return default
 
 
 class FakeWorld:
@@ -48,12 +58,13 @@ class FakeWorld:
     def project_root(self, pid): return ROOT
     def struggling(self): return self.hot
     def speeds(self): return {}
-    def envs(self): return self.links
+    def envs(self, wait=True): return self.links
     def infos(self, names): return {n: self.info[n] for n in names if n in self.info}
     def background(self, *a, stdin=None): self.jobs.append((a, stdin))
     def dest(self, name): return name
     def checkout_ties(self, root): return self.ties
-    def tracked(self, root, rel): return rel != "notes.md"
+    def only_here(self, root, rel, sha): return "which isn't committed" if rel == "notes.md" else ""
+    def private(self, root, text): return ""
     def is_dir(self, path): return True
     def warm(self, root): return self.is_warm
     def empty(self, path): return True
@@ -68,7 +79,7 @@ class FakeWorld:
 
 class Place(unittest.TestCase):
     def setUp(self):
-        self.state, self.log = {}, []
+        self.state, self.log, self.call = {}, [], {}
 
     def go(self, w=None, tool="delegate_task", session="s1", now=1000.0, mode="bypassPermissions", **inp):
         if tool == "delegate_task":
@@ -76,7 +87,8 @@ class Place(unittest.TestCase):
         elif tool == "t3_thread_launch":
             inp = {"title": "Cart", "message": "Fix the cart", **inp}
         ev = {"session_id": session, "tool_name": "mcp__t3-code__" + tool, "tool_input": inp, "permission_mode": mode}
-        entry, out = p.place(ev, w or FakeWorld(), lambda fn: fn(self.state), self.log, now)
+        ev.update(self.call)
+        entry, out = p.place(ev, w or FakeWorld(), lambda fn: fn(self.state), now)
         if entry:
             self.log.append(entry)
         return entry, out
@@ -99,11 +111,40 @@ class Place(unittest.TestCase):
         self.assertGreater(to.count("oakbox"), to.count("elmbox"))
         self.assertGreater(to.count("elmbox"), to.count("birchbox"))
 
+    def test_starts_at_the_same_moment_see_each_other(self):
+        """Twenty hooks at once, each its own process: none may decide on numbers another one has already used."""
+        home, ctx = tempfile.mkdtemp(), multiprocessing.get_context("fork")
+        gate, q = ctx.Barrier(20), ctx.Queue()
+
+        def one(i):
+            w = FakeWorld()
+            numbers = w.numbers
+            w.numbers = lambda *a: (gate.wait(20), numbers(*a))[1]     # everyone has asked before anyone decides
+            ev = {"session_id": f"s{i}", "tool_name": "mcp__t3-code__delegate_task",
+                  "tool_input": {"task": f"job {i}", "isolation": "worktree"}}
+            q.put(p.place(ev, w, p.with_state(home), time.time())[0]["to"])
+        ps = [ctx.Process(target=one, args=(i,)) for i in range(20)]
+        for x in ps:
+            x.start()
+        to = [q.get(timeout=30) for _ in ps]
+        for x in ps:
+            x.join()
+        self.assertLess(to.count("oakbox"), 18, to)
+        self.assertGreater(to.count("elmbox"), 2, to)
+        self.assertEqual(sum(p.pending(p.sent(home), time.time()).values()), 20)
+
+    def test_starts_that_stay_are_counted_once_too(self):
+        self.go(isolation="shared")
+        self.go(FakeWorld(data={"birchbox": box(24), "oakbox": None, "elmbox": None}), task="b")
+        self.go(target={"environmentId": "e-elm"}, task="c")
+        self.assertEqual(p.pending(self.state["sent"], 1000.0), {"birchbox": 2.0, "elmbox": 1.0})
+
     def test_starts_fade_from_the_count(self):
         log = [{"ts": 0, "to": "oakbox"}, {"ts": 0, "to": "oakbox", "n": 3}, {"ts": 0, "to": ""}]
         self.assertEqual(p.pending(log, 100), {"oakbox": 4.0})
         self.assertAlmostEqual(p.pending(log, 390)["oakbox"], 2.0)
         self.assertEqual(p.pending(log, 700), {})
+        self.assertEqual(p.pending(log, -5), {"oakbox": 4.0})        # decided by a hook that began a little later
 
     def test_stays_when_here_is_the_roomy_one_or_the_others_cant(self):
         self.stays("birchbox has room", FakeWorld(data={"birchbox": box(24), "oakbox": box(8), "elmbox": box(12)}))
@@ -158,7 +199,7 @@ class Place(unittest.TestCase):
         ev = {"session_id": "c", "turn_id": "1", "tool_name": "mcp__t3_code__delegate_task",
               "tool_input": {"task": "x", "isolation": "worktree"}}
         for mode, moved in (("bypassPermissions", True), ("default", False)):   # Codex: only where nobody is asked
-            _, out = p.place({**ev, "permission_mode": mode}, FakeWorld(), lambda fn: fn({}), [], 1.0)
+            _, out = p.place({**ev, "permission_mode": mode}, FakeWorld(), lambda fn: fn({}), 1.0)
             self.assertEqual(bool(out) and out["permissionDecision"] == "allow", moved)
 
     def test_shared_delegates_move_only_when_their_answer_is_the_result(self):
@@ -237,13 +278,20 @@ class Place(unittest.TestCase):
         self.assertNotIn("e-laptop", {self.go(w, task=str(i))[0]["to"] for i in range(20)})
 
     def test_text_that_needs_this_machine(self):
-        have = {"/home/ada/data/big.csv", "/tmp/shot.png", "/etc/hosts"}
+        have = {"/home/ada/data/big.csv", "/home/ada/my notes.txt", "/tmp/shot.png", "/etc/hosts"}
         for text, why in (("Restart the service on oakbox", "names oakbox"), ("What's on this machine?", "this machine"),
                           ("Test http://localhost:3000/cart", "localhost:3000"), ("Load ~/data/big.csv.", "~/data/big.csv"),
-                          ("Look at /tmp/shot.png", "/tmp/shot.png")):
+                          ("Look at /tmp/shot.png", "/tmp/shot.png"), ("Load $HOME/data/big.csv", "~/data/big.csv"),
+                          ("Load ${HOME}/data/big.csv", "big.csv"), ("open file:///home/ada/data/big.csv", "big.csv"),
+                          ("csv:/home/ada/data/big.csv", "big.csv"), ("cat '/home/ada/my notes.txt'", "my notes.txt"),
+                          ("DB_URL=postgres://u:p@localhost/shop", "postgres://u:p@localhost"),
+                          ("curl http://localhost/cart", "http://localhost"), ("Port 3000 on localhost.", "on localhost"),
+                          ("Redis is at [::1]", "at [::1]"), ("Keep it on the same machine", "this machine"),
+                          ("Don't move this to another machine", "this machine"), ("Run it here.", "this machine")):
             self.assertIn(why, p.text_ties(text, ["birchbox", "oakbox"], "/home/ada", exists=have.__contains__), text)
         for text in ("Add a route /api/cart and see /etc/hosts", "Never use localhost in links", "Fix https://x.dev/home/ada",
-                     "the oakboxes page", f"Fix {TREE}/a.py", "and/or", "Read ~/other/none.txt"):
+                     "the oakboxes page", f"Fix {TREE}/a.py", "and/or", "Read ~/other/none.txt",
+                     "See http://localhost.example.net/x", "Start here: README.md", f"Fix $HOME/{TREE[10:]}/a.py"):
             self.assertEqual(p.text_ties(text, ["birchbox", "oakbox"], "/home/ada", [TREE], have.__contains__), "", text)
         self.stays("names elmbox", task="Deploy to elmbox")
         self.stays("isn't committed", task=f"Follow {TREE}/notes.md")
@@ -252,6 +300,7 @@ class Place(unittest.TestCase):
     def test_localize(self):
         self.assertEqual(p.localize(f"cd {TREE} && cat ~/shop/a/b.py; ls {ROOT}. {ROOT}-old/x", [TREE, ROOT], "/home/ada"),
                          f"cd your checkout && cat ./a/b.py; ls your checkout. {ROOT}-old/x")
+        self.assertEqual(p.localize(f"$HOME/shop/a ${{HOME}}/shop/b file://{ROOT}/c", [ROOT], "/home/ada"), "./a ./b ./c")
 
     def test_commits_only_here_are_fetched_from_this_checkout_when_the_other_machine_can(self):
         only_here = {"url": URL, "sha": SHA, "branch": "", "tip": False}
@@ -259,7 +308,8 @@ class Place(unittest.TestCase):
         w.info["oakbox"]["back"] = ""                                  # it can't reach this machine: the next best can
         e, out = self.go(w)
         self.assertEqual(e["to"], "elmbox")
-        self.assertIn(f"git fetch -q ada@birchbox:{TREE} {SHA} && git switch -q --detach {SHA}", out["updatedInput"]["task"])
+        self.assertRegex(out["updatedInput"]["task"], f"git fetch -q --upload-pack='[^']*' ada@birchbox:{TREE} {SHA} && "
+                                                      f"git switch -q --detach {SHA}")
         got = self.go(FakeWorld(facts=only_here), tool="t3_thread_launch", workspaceStrategy={
             "type": "worktree", "baseRef": "cart"})[1]["updatedInput"]
         self.assertIn(f"ada@birchbox:{ROOT} {SHA}", got["message"])
@@ -274,7 +324,38 @@ class Place(unittest.TestCase):
         self.assertEqual(self.go(task="other")[0]["to"], "elmbox")      # nothing more goes to oakbox for a while
         self.assertEqual(self.go(session="s2", now=1000.0 + p.RETRY_WINDOW)[0]["to"], "oakbox")
 
+    def test_the_same_call_again_is_only_a_retry_when_the_first_one_failed(self):
+        """Three reviewers with one and the same task aren't two failures."""
+        log = tempfile.NamedTemporaryFile("w+", suffix=".jsonl")
+        self.addCleanup(log.close)
+
+        def say(kind, call, **kw):
+            key = "id" if kind == "tool_use" else "tool_use_id"
+            log.write(json.dumps({"message": {"content": [{"type": kind, key: call, **kw}]}}) + "\n")
+            log.flush()
+
+        def go(call, **kw):
+            say("tool_use", call)
+            self.call = {"transcript_path": log.name, "tool_use_id": call}
+            return self.go(**kw)[0]
+        self.assertEqual(go("t1")["to"], "oakbox")
+        self.assertEqual(go("t2")["to"], "oakbox")                    # t1 is still on its way
+        say("tool_result", "t1", content="ok")
+        say("tool_result", "t2", is_error=True)
+        self.assertNotIn("bad", self.state)
+        self.assertIn("asked again after oakbox", go("t3")["why"])    # this one is for t2
+        self.assertIn("oakbox", self.state["bad"])
+        self.assertEqual(go("t4")["to"], "elmbox")                    # and that was all
+        self.assertEqual(p.call_result("/nonexistent", "t1"), "")
+
+    def test_state_of_an_older_version(self):
+        key = p.fingerprint("s1", "delegate_task", {"task": "Fix the cart", "isolation": "worktree"})
+        self.state = {"seen": {key: 990.0}, "moved": {key: "oakbox"}}
+        self.stays("asked again after oakbox")
+
     def test_not_ours(self):
+        self.assertEqual(p.place({"tool_name": "mcp__crew__delegate_task", "tool_input": {"task": "x"}}, FakeWorld(),
+                                 lambda fn: fn({}), 1.0), (None, None))
         self.assertEqual(self.go(tool="t3_thread_list"), (None, None))
         self.stays("isn't one of T3's", FakeWorld(th=None))
 
@@ -309,9 +390,34 @@ class Hook(unittest.TestCase):
     def test_the_deadline_ends_a_hang(self):
         with mock.patch.object(p, "DEADLINE", 0.1):
             t = time.monotonic()
-            self.assertEqual(self.run_hook(place=lambda *a: time.sleep(5)), "")
+            def stuck(*a):
+                try:
+                    time.sleep(5)
+                except Exception:  # noqa: BLE001 - code on the way that swallows errors must not swallow the deadline
+                    time.sleep(5)
+            with mock.patch.object(p.World, "background") as later:
+                self.assertEqual(self.run_hook(place=stuck), "")
         self.assertLess(time.monotonic() - t, 2)
         self.assertIn("too long", p.read_log(self.home)[-1]["why"])
+        later.assert_called_once_with("_route-refresh")       # so that the next start doesn't wait for the same thing
+
+    def test_links_from_hours_ago_do_and_are_read_again_later(self):
+        """Reading them takes seconds: a start that waited for it ran out of time, every time."""
+        w = p.World(self.sb, {}, "ada", self.home)
+        self.sb.read_json = read_json
+        path = os.path.join(self.home, p.sbbalance.ENVS_REL)
+        os.makedirs(os.path.dirname(path))
+        env = {"label": "oakbox", "environmentId": "e1", "status": "reachable", "expiresAt": "2099-01-01T00:00:00Z"}
+        with mock.patch.object(p.sbbalance, "t3_envs", side_effect=AssertionError("waited")), \
+                mock.patch.object(p.World, "background") as later:
+            self.assertEqual(w.envs(wait=False), {})
+            for age, e, want, calls in ((7200, env, {"oakbox": "e1"}, 1), (30, env, {"oakbox": "e1"}, 0),
+                                        (90, {**env, "status": "unreachable"}, {}, 1),
+                                        (30, {**env, "expiresAt": "2020-01-01T00:00:00Z"}, {}, 0)):
+                later.reset_mock()
+                with open(path, "w") as f:
+                    json.dump({"ts": time.time() - age, "envs": [e]}, f)
+                self.assertEqual((w.envs(), later.call_count), (want, calls), (age, e))
 
     def test_off_switches(self):
         self.assertEqual(self.run_hook(cfg={"BALANCE": "0"}), "")
@@ -383,6 +489,34 @@ class Checkout(unittest.TestCase):
         with open(os.path.join(self.repo, ".env"), "w") as f:
             f.write("DATABASE_URL=postgres://localhost/shop\n")
         self.assertIn(".env", p.checkout_ties(self.repo, listening=lambda r: False))
+
+    def test_a_commit_only_here_can_be_fetched_after_its_branch_moved_on(self):
+        """The command the task gives, against a server without protocol 2 (ssh servers drop its variable)."""
+        sha = self.git("rev-parse", "HEAD", cwd=self.repo)
+        self.commit("later")
+        child = os.path.join(self.d, "child")
+        self.git("init", "-q", child)
+        cmd = re.search(r"`(git fetch.*?)`", p.pin_text(sha, f"{self.repo} {sha}")).group(1)
+        old = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "protocol.version", "GIT_CONFIG_VALUE_0": "0"}
+        subprocess.run(cmd, shell=True, check=True, cwd=child, capture_output=True, env={**os.environ, **old})
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=child), sha)
+
+    def test_files_that_only_this_checkout_has(self):
+        w, sha = p.World.__new__(p.World), self.git("rev-parse", "HEAD", cwd=self.repo)
+        self.assertEqual((w.only_here(self.repo, "f", sha), w.only_here(self.repo, "", sha)), ("", ""))
+        self.assertIn("isn't committed", w.only_here(self.repo, "nope", sha))
+        with open(os.path.join(self.repo, "f"), "a") as f:
+            f.write("edited")
+        self.assertIn("has changes", w.only_here(self.repo, "f", sha))
+        self.assertIn("has changes", w.only_here(self.repo, "", sha))
+        self.commit("two")
+        self.assertIn("has changes", w.only_here(self.repo, "f", sha))    # committed since, but not in that commit
+        with open(os.path.join(self.repo, ".gitignore"), "w") as f:
+            f.write("private/\n")
+        os.makedirs(os.path.join(self.repo, "private"))
+        open(os.path.join(self.repo, "private", "plan.md"), "w").close()
+        self.assertEqual(w.private(self.repo, "Review private/plan.md."), "private/plan.md")
+        self.assertEqual(w.private(self.repo, "Review f and docs/plan.md, e.g. ../x"), "")
 
     def test_a_listening_process_in_the_checkout_is_found(self):
         code = "import socket,sys; s=socket.socket(); s.bind(('127.0.0.1',0)); s.listen(); print(1, flush=True); sys.stdin.read()"

@@ -253,18 +253,20 @@ treehouse doesn't use it directly:
 | Claude's `Agent`, Codex's `spawn_agent` | Can't move: they run inside their parent's process. Only their heavy commands can run elsewhere. |
 
 **Where.** `/api/box` of every machine at once, `sbmulti.score` for each ("Room" above), minus the starts of the last
-minutes from this account's own log (each counts as a core for 3 minutes, then fades until 10), then `sbmulti.pick`: leave
-only for clearly more room (1.5x and one core). So on a calm 8-core machine with an idle 24-core one, the first
+minutes by this account (each counts as a core for 3 minutes, then fades until 10), then `sbmulti.pick`: leave
+only for clearly more room (1.5x and one core). The choice and its count are one step under a lock, so starts at the same
+moment see each other and spread. So on a calm 8-core machine with an idle 24-core one, the first
 starts go to the big one, later ones spread. A machine past its limits (struggling, below) sends work to any machine
 with room and receives none. A shared delegate leaves installed dependencies behind, so it only moves once less than
 half of this machine's cores are free.
 
 **What stays here:** a machine the caller named by id; a task that names a machine, says "this machine", uses a
-localhost port or a file or folder that exists here (paths into the checkout itself are made relative instead);
+service on localhost or a file or folder that exists here, however it is spelled (`~`, `$HOME`, `file://`). Paths into the
+checkout itself are made relative instead, unless what they name isn't in the commit the new session gets;
 attachments; for work in the caller's own checkout also uncommitted changes, a server
-running from it, or a localhost service in its `.env`. A new worktree never gets uncommitted changes, here or there,
+running from it, a localhost service in its `.env`, or a named file that Git ignores. A new worktree never gets uncommitted changes, here or there,
 so they don't hold it. Commits that aren't pushed don't either: the new session fetches the exact commit from this
-checkout over SSH (nothing is pushed anywhere), on machines that said they can reach this one. Only machines in BOXES can receive work: a linked laptop never does.
+checkout over SSH (nothing is pushed anywhere; the command allows a commit that is no longer its branch's newest), on machines that said they can reach this one. Only machines in BOXES can receive work: a linked laptop never does.
 
 **The project there.** `box _route-info` over SSH gives each machine's T3 projects by repository and which agent
 logins it has; cached in `~/.sharedbox/route-peers.json`, used for up to a day, read again in the background after
@@ -274,8 +276,10 @@ left alone), so the next start can go. A provider that isn't signed in there rul
 
 **Never in the way.** A start here costs about 0.2-0.3 s, one that moves about the same with a warm cache. The whole
 hook has 4 seconds; a machine that doesn't answer in 1.5 s is skipped for a minute. Any error, timeout or missing piece
-runs the call unchanged. If a moved start fails, the same call again runs here, and that machine gets no new ones for 10
-minutes. The hook never answers a permission question: Claude Code takes a rewritten call without that, and Codex, which
+runs the call unchanged; what it was waiting for is then read in the background for the next start. T3's links, which take
+seconds to read, are used for up to a day and read again in the background. If a moved start fails, the same call again
+runs here, and that machine gets no new ones for 10 minutes. Claude Code's transcript says whether the first call failed, so
+several starts with the same task are not taken for retries; Codex's doesn't, so there the second one runs here. The hook never answers a permission question: Claude Code takes a rewritten call without that, and Codex, which
 doesn't, is only balanced where it doesn't ask.
 
 **Seeing and stopping it.** `box balance` shows each machine's room and the latest starts with the reason and how long
