@@ -578,7 +578,8 @@ let
               # start's shell, and the test then waits for it forever. Only the good version gets this far.
               while not machine.last_lines.empty():
                   machine.last_lines.get()
-              machine.wait_for_console_text("Reached target.*Multi-User System", timeout=2400)
+              # (exact: the driver joins the lines, so ".*" would reach into later ones)
+              machine.wait_for_console_text("Reached target Multi-User System", timeout=2400)
               time.sleep(5)
               shell = machine.shell
               assert shell is not None
