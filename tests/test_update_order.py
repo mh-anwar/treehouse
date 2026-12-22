@@ -542,7 +542,7 @@ class OneMessage(unittest.TestCase):
 
 class Busy(unittest.TestCase):
     """What counts as work an install or a restart would disturb."""
-    SS = ("0 0 100.64.0.3:22 100.64.0.2:51000 users:((\"sshd-session\",pid=10,fd=4))\n"
+    SS = ("0 0 100.64.0.3:22 100.64.0.2:51000 users:((\"sshd-session\",pid=11,fd=7),(\"sshd-session\",pid=10,fd=7))\n"
           "\t bbr rto:203 bytes_sent:%d bytes_acked:5 bytes_received:100 segs_out:3\n"
           "0 0 [::ffff:100.64.0.3]:%d [::ffff:100.64.0.4]:52000 users:((\"chrome\",pid=30,fd=9))\n"
           "\t cubic bytes_sent:%d bytes_received:7\n"
@@ -573,28 +573,56 @@ class Busy(unittest.TestCase):
         self.assertEqual(self.machines(quiet, moved, kept, port=8090), [])            # the dashboard, asked by the others
         self.assertEqual(self.machines(quiet, (0, 0, 90_000), kept), [])              # not a linked machine
 
-    def test_an_agent_that_waits_for_another_machine(self):
+    # What idle and waiting agents look like, recorded from running ones: pid: (parent, name, session, seconds after the
+    # agent, command line).
+    CODEX = "/opt/sharedbox/agents/openai+codex/bin/"
+    T3_CLAUDE = {20: (1, "claude.exe", 20, 0, ["claude", "--output-format", "stream-json"]),
+                 21: (20, "sh", 20, 0, ["/bin/sh", "-c", "read -r _ <&4 || exit 1", "t3-claude"])}     # T3's own helper
+    CLAUDE = {20: (1, "claude.exe", 9, 0, ["claude"]), 21: (20, "python3", 9, 0, ["python3", "mcp.py"]),
+              22: (20, "bash", 9, 0, ["bash", "-c", "python3 mcp.py; true"]), 23: (22, "python3", 9, 0, ["python3", "mcp.py"])}
+    CODEX_IDLE = {20: (1, "codex", 9, 0, [CODEX + "codex"]), 21: (20, "python3", 9, 1, ["python3", "mcp.py"]),
+                  22: (20, "bash", 9, 1, ["bash", "-c", "python3 mcp.py; true"]), 23: (22, "python3", 9, 1, ["python3", "mcp.py"]),
+                  24: (20, "codex-code-mode", 9, 500, [CODEX + "codex-code-mode-host", "--listen", "stdio://"])}
+
+    def waiting(self, tree, found=None):
+        import sbagents
+        table = {p: (v[0], v[1], 0) for p, v in tree.items()}
+        agents = {p: (1000, a, 0) for p, v in tree.items() for a in [sbagents.which(v[1], v[4])] if a}
         with mock.patch.object(sb, "busy_agents", lambda uids, seconds=0: {}), \
                 mock.patch.object(sbbusy, "account", lambda uid: "ada"), \
-                mock.patch.object(sb, "agent_processes", lambda uids: {20: (1000, "claude", 5)}):
-            for child, want in (("ssh", ["ada: claude waiting for a command on another machine"]), ("bash", [])):
-                with mock.patch.object(sb, "process_table", lambda: {20: (1, "claude", 5), 21: (20, child, 0)}):
-                    self.assertEqual(sbbusy.agents({1000}), want)
+                mock.patch.object(sb, "argv_of", lambda p: tree[p][4]), \
+                mock.patch.object(sb, "session_age", lambda p: (tree[p][2], 7200 - tree[p][3])), \
+                mock.patch.object(sb, "process_table", lambda: table), \
+                mock.patch.object(sb, "agent_processes", lambda uids: agents):
+            return sbbusy.agents({1000}, found)
+
+    def test_an_idle_agent_and_what_it_keeps_running(self):
+        for tree in (self.T3_CLAUDE, self.CLAUDE, self.CODEX_IDLE):
+            self.assertEqual(self.waiting(tree), [])
 
     def test_an_agent_that_waits_quietly(self):
         """Nothing uses the processor: only what is below the agent tells it apart from an idle one."""
-        idle = {20: (1, "claude", 5), 21: (20, "node", 0), 22: (21, "sh", 0), 23: (22, "node", 0)}      # npx's MCP server
-        argv = {22: ["sh", "-c", "mcp-server"], 31: ["bash", "-c", "source snapshot; sleep 600"], 33: ["bash", "-lc", "gh run watch"]}
         called = []
-        with mock.patch.object(sb, "busy_agents", lambda uids, seconds=0: {}), \
-                mock.patch.object(sbbusy, "account", lambda uid: "ada"), \
-                mock.patch.object(sb, "argv_of", lambda p: argv.get(p, [])), \
-                mock.patch.object(sb, "agent_processes", lambda uids: {20: (1000, "claude", 5)}):
-            for more, want in (({}, []), ({31: (20, "bash", 0), 32: (31, "sleep", 0)}, ["ada: claude waiting for sleep"]),
-                               ({33: (20, "bash", 0), 34: (33, "gh", 0)}, ["ada: claude waiting for gh"])):
-                with mock.patch.object(sb, "process_table", lambda more=more: {**idle, **more}):
-                    self.assertEqual(sbbusy.agents({1000}, lambda: called.append(1)), want)
-        self.assertEqual(len(called), 2)        # the restart is called off for these too
+        shell = {30: (20, "bash", 30, 2, ["bash", "-c", "source snapshot; sleep 600"]), 31: (30, "sleep", 30, 2, ["sleep", "600"])}
+        alone = {30: (20, "sleep", 30, 5, ["sleep", "600"])}           # `bash -lc "sleep 600"` became the sleep
+        late = {30: (20, "make", 9, 300, ["make"])}                    # an agent that keeps commands in its own session
+        for idle, more, want in ((self.T3_CLAUDE, shell, "claude (process 20, started 2 h ago) waiting for sleep"),
+                                 (self.CLAUDE, shell, "claude (process 20, started 2 h ago) waiting for sleep"),
+                                 (self.CODEX_IDLE, alone, "codex (process 20, started 2 h ago) waiting for sleep"),
+                                 (self.CLAUDE, late, "claude (process 20, started 2 h ago) waiting for make")):
+            self.assertEqual(self.waiting({**idle, **more}, lambda: called.append(1)), ["ada: " + want])
+        self.assertEqual(len(called), 4)        # the restart is called off for these too
+
+    def test_an_agent_that_waits_for_another_machine(self):
+        ssh = {30: (20, "bash", 30, 2, ["bash", "-c", "source snapshot"]),
+               31: (30, "ssh", 30, 2, ["ssh", "-o", "BatchMode=yes", "ada@birchbox", "cd app && sudo pytest --key s3cret"])}
+        self.assertEqual(self.waiting({**self.T3_CLAUDE, **ssh}),
+                         ["ada: claude (process 20, started 2 h ago) waiting for pytest on birchbox"])
+        for argv, says in ((["ssh", "-p22", "-N", "birchbox"], "a command on birchbox"), (["ssh"], "a command on another machine"),
+                           (["ssh", "birchbox", "TOKEN=abc", "timeout", "60", "/usr/bin/make", "all"], "make on birchbox"),
+                           (["ssh", "birchbox", "$(odd)"], "a command on birchbox"),
+                           (["ssh", "birchbox", "for i in 1 2; do make; done"], "a command on birchbox")):
+            self.assertEqual(sbbusy.remote_command(argv), says)
 
     def test_t3_answers_for_its_account_and_no_answer_counts_as_busy(self):
         me = os.getuid()

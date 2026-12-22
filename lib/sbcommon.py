@@ -1301,6 +1301,17 @@ def argv_of(pid):
         return []
 
 
+def session_age(pid):
+    """(the session a process belongs to, seconds since it started), (0, 0) when it's gone."""
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            st = f.read().rsplit(")", 1)[1].split()
+        with open("/proc/uptime") as f:
+            return int(st[3]), max(0, float(f.read().split()[0]) - int(st[19]) / _CLK_TCK)
+    except (OSError, ValueError, IndexError):
+        return 0, 0
+
+
 def busiest_program(root, seconds=2.0):
     """The name of the program using the most CPU among an agent process and everything it started ('' if none)."""
     before = process_table()

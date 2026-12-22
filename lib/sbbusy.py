@@ -22,6 +22,7 @@ import sbcommon as sb
 
 MOVED_BYTES = 8 << 10      # in one sample, over one connection: more than keep-alives and status questions
 SAMPLE_S = 5
+LATE_S = 60                # a program an agent started this long after itself isn't one of its helpers (commands())
 
 
 def account(uid):
@@ -40,24 +41,56 @@ def agents(uids, found=None):
     out = {f"{account(uid)}: {agent}" + (f" running {p}" if p and p != agent else "")
            for pid, (uid, agent) in busy.items() for p in [sb.busiest_program(pid)]}
     if not out:
-        procs = sb.process_table()
-        for pid, v in sb.agent_processes(set(uids)).items():
-            below = sb.tree_of(pid, procs)
-            if any(procs[p][1] in ("ssh", "rsync") for p in below):
-                out.add(f"{account(v[0])}: {v[1]} waiting for a command on another machine")
-                continue
-            for p in below:
-                if procs[p][0] == pid and is_command(procs[p][1], sb.argv_of(p)):
-                    out.add(f"{account(v[0])}: {v[1]} waiting for {sb.program_of(p, procs)}")
+        procs, running = sb.process_table(), sb.agent_processes(set(uids))
+        for pid, v in running.items():
+            waits = {remote_command(sb.argv_of(p)) if procs[p][1] == "ssh" else "rsync"
+                     for p in sb.tree_of(pid, procs) if procs[p][1] in ("ssh", "rsync")} or \
+                    {sb.program_of(p, procs) for p in commands(pid, procs, running)}
+            if waits:
+                out.add(f"{account(v[0])}: {v[1]} (process {pid}, started {ago(sb.session_age(pid)[1])} ago) waiting for "
+                        + ", ".join(sorted(waits)[:3]))
         if out and found:
             found()
     return sorted(out)
 
 
-def is_command(comm, argv):
-    """A command an agent runs: a shell it started itself, with the command on its line (claude: bash -c, codex: bash -lc).
-    What else an idle agent has below it (MCP servers, npx with a shell of its own) isn't one."""
-    return comm in sb.SHELLS and len(argv) > 2 and argv[1] in ("-c", "-lc", "-ic", "-lic")
+def commands(agent, procs, running):
+    """The commands an agent process waits for, among what it started itself. Claude Code and Codex start each one in a
+    session of its own (setsid), a single quiet one too, which has no shell left to see: `bash -lc "sleep 60"` becomes
+    the sleep. What they keep while idle stays in their session: MCP servers (also ones behind `bash -c`), T3's helper
+    shell, Codex's code-mode host. An agent that doesn't do that: what it started well after itself counts, as MCP
+    servers start with it; one that was started again later counts too, better that than missing work."""
+    age, out = sb.session_age(agent)[1], []
+    for p, v in procs.items():
+        if v[0] == agent:
+            session, its = sb.session_age(p)
+            if session == p or (session and age - its > LATE_S and p not in running):
+                out.append(p)
+    return out
+
+
+def ago(s):
+    return f"{max(1, int(s // 60))} min" if s < 7200 else f"{int(s // 3600)} h" if s < 172800 else f"{int(s // 86400)} days"
+
+
+def remote_command(argv):
+    """"pytest on birchbox" from an ssh command line: the program's name only, never its arguments."""
+    args = argv[1:]
+    while args and args[0].startswith("-"):
+        # an option with its value as the next word (-p 22), or in the same one (-p22)
+        args = args[2 if len(args[0]) == 2 and args[0][1] in "BbcDEeFIiJLlmOoPpQRSWw" else 1:]
+    host = args[0].rsplit("@", 1)[-1] if args else ""
+    host = host if re.fullmatch(r"[A-Za-z0-9._-]{1,60}", host) else "another machine"
+    for part in re.split(r"&&|\|\||[;|\n]", " ".join(args[1:])):
+        words = [w for w in part.split() if not re.match(r"-|\w+=|\d+[smh]?$", w)]
+        while words and words[0] in ("sudo", "env", "exec", "nohup", "nice", "timeout"):
+            words.pop(0)
+        name = os.path.basename(words[0]) if words else ""
+        if name in ("for", "while", "until", "if", "case"):
+            break
+        if name not in ("", "cd", "set", "export", "source", ".") and re.fullmatch(r"[A-Za-z0-9._+-]{1,40}", name):
+            return f"{name} on {host}"
+    return f"a command on {host}"
 
 
 def t3(uids):
@@ -129,9 +162,12 @@ def ssh_command(pids):
     """(pid, name) of what an SSH connection runs here, None for one that only waits: a kept connection, or a window with
     nothing but its prompt (sshd starts a login shell as "-bash", a command as "bash -c")."""
     procs = sb.process_table()
-    below = [p for r in pids for p in sb.tree_of(r, procs) if p in procs and not procs[p][1].startswith("sshd")]
-    if len(below) == 1 and procs[below[0]][1] in sb.SHELLS and sb.argv_of(below[0])[:1] == ["-" + procs[below[0]][1]]:
-        return None
+    # sshd's two processes for a connection both hold it, one below the other: each program once
+    below = {p for r in pids for p in sb.tree_of(r, procs) if not procs[p][1].startswith("sshd")}
+    if len(below) == 1:
+        p = min(below)
+        if procs[p][1] in sb.SHELLS and sb.argv_of(p)[:1] == ["-" + procs[p][1]]:
+            return None
     return (min(below), procs[max(below)][1]) if below else None
 
 
