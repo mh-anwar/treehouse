@@ -133,6 +133,7 @@ pkgs.testers.runNixOSTest {
     with subtest("the main machine dies: one message, from the standby"):
         watch(elmbox, oakbox)
         assert not calls("sendMessage")
+        birchbox.succeed("sync")   # a machine that has been up for longer than this test's minute
         birchbox.crash()
         for _ in range(6):
             watch(elmbox, oakbox)
@@ -156,6 +157,7 @@ pkgs.testers.runNixOSTest {
         assert "birchbox is back" in calls("editMessageText")[-1][1]["text"]
 
     with subtest("off while the standby is off: its copy goes once it is back"):
+        oakbox.succeed("sync")
         oakbox.crash()
         out = birchbox.succeed("su - ada -c 'box problems standby off'")
         print(out)
