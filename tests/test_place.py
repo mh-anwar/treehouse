@@ -50,6 +50,7 @@ class FakeWorld:
         self.th = {"project": "p-here", "root": ROOT, "worktree": TREE, "runtime": "full-access", "interaction": "default",
                    "model": {"instanceId": "claudeAgent", "model": "big-model", "options": [{"id": "effort", "value": "high"}]}}
         self.facts = {"url": URL, "sha": SHA, "branch": "main", "tip": True}
+        self.env_needs, self.offered = "", []
         self.ties, self.is_warm, self.hot, self.jobs, self.asked = "", False, False, [], []
         self.__dict__.update(kw)
 
@@ -65,6 +66,9 @@ class FakeWorld:
     def checkout_ties(self, root): return self.ties
     def only_here(self, root, rel, sha): return "which isn't committed" if rel == "notes.md" else ""
     def private(self, root, text): return ""
+    def local_env(self, root): return self.env_needs
+    def offer(self, root, sha, old=()): self.offered.append((root, sha, old))
+    def origin_key(self, root): return "github.com/ada/shop" if root == ROOT else ""
     def is_dir(self, path): return True
     def warm(self, root): return self.is_warm
     def empty(self, path): return True
@@ -193,8 +197,34 @@ class Place(unittest.TestCase):
         self.assertEqual(self.go(w, task="c")[0]["to"], "elmbox")
         self.state["cant"]["elmbox:github.com/ada/shop"] = 1000.0
         w.info["elmbox"]["projects"] = {}
-        self.stays("couldn't get a copy", w, task="d")
+        self.state["cant_why"] = {"oakbox:github.com/ada/shop": "~/shop there is a different repo; left alone."}
+        self.stays("couldn't get a copy of its project (oakbox: ~/shop there is a different repo", w, task="d")
         self.assertEqual(self.go(FakeWorld(), task="e")[0]["to"], "oakbox")       # it has it by now
+
+    def test_work_that_needs_a_service_here_stays_also_in_a_worktree(self):
+        """Its setup copies the .env file, its tests use the database: elsewhere it has neither."""
+        w = FakeWorld(env_needs="its .env.local points at a service on this machine")
+        for kw in ({}, {"role": "implementation"}, {"role": "test"}, {"tool": "t3_thread_launch",
+                                                                       "workspaceStrategy": {"type": "worktree"}}):
+            self.stays(".env.local", w, **kw)
+        for role in ("review", "research"):
+            self.assertEqual(self.go(w, role=role, task=role)[0]["to"], "oakbox")
+
+    def test_a_copy_cloned_from_the_folder_here_is_the_same_project(self):
+        for url, same in (("ada@100.64.0.1:/home/ada/shop", True), ("ssh://ada@birchbox/home/ada/shop/", True),
+                          ("birchbox.example.net:/home/ada/shop", True), ("ada@100.64.0.3:/home/ada/shop", False),
+                          ("ada@100.64.0.1:/home/ada/other", False), ("/home/ada/shop", False)):
+            w = FakeWorld(links={"oakbox": "e-oak"})
+            w.info["oakbox"].update(projects={}, clones={url: "p-clone"})
+            self.state = {}
+            e, out = self.go(w, task=f"case {same}")
+            self.assertEqual(e["to"], "oakbox" if same else "birchbox", url)
+            if same:      # its origin is this machine: the commit comes from here, never from "origin"
+                self.assertEqual(out["updatedInput"]["target"]["projectId"], "p-clone")
+                self.assertIn(f"ada@birchbox:{TREE} {SHA}", out["updatedInput"]["task"])
+        w.info["oakbox"]["clones"] = {"ada@100.64.0.1:/home/ada/shop": "p-clone"}
+        self.stays("don't have its project", w, tool="t3_thread_launch", workspaceStrategy={
+            "type": "worktree", "baseRef": "origin/main", "startFromOrigin": True})     # "origin" means something else there
 
     def test_installed_dependencies_are_only_left_when_this_machine_is_filling_up(self):
         w = FakeWorld(is_warm=True)
@@ -330,8 +360,12 @@ class Place(unittest.TestCase):
         w.info["oakbox"]["back"] = ""                                  # it can't reach this machine: the next best can
         e, out = self.go(w)
         self.assertEqual(e["to"], "elmbox")
-        self.assertRegex(out["updatedInput"]["task"], f"git fetch -q --upload-pack='[^']*' ada@birchbox:{TREE} {SHA} && "
-                                                      f"git switch -q --detach {SHA}")
+        self.assertIn(f"git fetch -q ada@birchbox:{TREE} {SHA} && git switch -q --detach {SHA}", out["updatedInput"]["task"])
+        self.assertEqual(w.offered, [(TREE, SHA, [])])
+        self.state["offered"] = {"/tmp\nold": 1000.0 - 90000}
+        self.go(w, task="a day later")
+        self.assertEqual(w.offered[-1], (TREE, SHA, [["/tmp", "old"]]))
+        self.assertEqual(list(self.state["offered"]), [f"{TREE}\n{SHA}"])
         got = self.go(FakeWorld(facts=only_here), tool="t3_thread_launch", workspaceStrategy={
             "type": "worktree", "baseRef": "cart"})[1]["updatedInput"]
         self.assertIn(f"ada@birchbox:{ROOT} {SHA}", got["message"])
@@ -362,8 +396,10 @@ class Place(unittest.TestCase):
             say("tool_use", call)
             self.call = {"transcript_path": log.name, "tool_use_id": call}
             return self.go(**kw)[0]
-        self.assertEqual(go("t1")["to"], "oakbox")
-        self.assertEqual(go("t2")["to"], "oakbox")                    # t1 is still on its way
+        self.call = {"transcript_path": log.name, "tool_use_id": "t1"}
+        self.assertEqual(self.go()[0]["to"], "oakbox")
+        self.assertEqual(go("t2")["to"], "oakbox")     # t1 isn't even in the transcript: both are in one message
+        say("tool_use", "t1")
         say("tool_result", "t1", content="ok")
         say("tool_result", "t2", is_error=True)
         self.assertNotIn("bad", self.state)
@@ -529,12 +565,18 @@ class Checkout(unittest.TestCase):
         """The command the task gives, against a server without protocol 2 (ssh servers drop its variable)."""
         sha = self.git("rev-parse", "HEAD", cwd=self.repo)
         self.commit("later")
+        self.git("commit", "--amend", "-qm", "and its branch no longer has it", cwd=self.repo)
+        w = p.World.__new__(p.World)
+        self.assertTrue(w.offer(self.repo, sha))
+        self.assertEqual(self.git("branch", "--format=%(refname)", cwd=self.repo), "refs/heads/main")    # nothing people see
         child = os.path.join(self.d, "child")
         self.git("init", "-q", child)
         cmd = re.search(r"`(git fetch.*?)`", p.pin_text(sha, f"{self.repo} {sha}")).group(1)
         old = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "protocol.version", "GIT_CONFIG_VALUE_0": "0"}
         subprocess.run(cmd, shell=True, check=True, cwd=child, capture_output=True, env={**os.environ, **old})
         self.assertEqual(self.git("rev-parse", "HEAD", cwd=child), sha)
+        w.offer(self.repo, self.git("rev-parse", "HEAD", cwd=self.repo), [(self.repo, sha)])
+        self.assertNotIn(sha, self.git("for-each-ref", "refs/treehouse", cwd=self.repo))
 
     def test_files_that_only_this_checkout_has(self):
         w, sha = p.World.__new__(p.World), self.git("rev-parse", "HEAD", cwd=self.repo)
@@ -598,6 +640,13 @@ class RouteInfo(unittest.TestCase):
         r = p.route_info(self.home, git=lambda *a, **k: (0, "git@github.com:Ada/Shop.git\n", ""))
         self.assertEqual((r["projects"], r["scratch"]), ({"github.com/ada/shop": "p-main"}, "p-scratch"))
 
+    def test_only_folders_on_machines_are_named_as_origins(self):
+        for url, want in (("https://x:sekret@github.com/ada/shop.git", []), ("git@github.com:ada/shop.git", []),
+                          ("ada@100.64.0.1:/home/ada/shop", ["ada@100.64.0.1:/home/ada/shop"])):
+            r = p.route_info(self.home, git=lambda *a, **k: (0, url + "\n", ""))
+            self.assertEqual(list(r["clones"]), want)
+            self.assertNotIn("sekret", json.dumps(r))
+
     def test_logins_never_show_a_value(self):
         with open(os.path.join(self.home, ".t3", "userdata", "settings.json"), "w") as f:
             json.dump({"providerInstances": {"pool": {"driver": "claudeAgent", "environment": [
@@ -627,7 +676,7 @@ class RouteInfo(unittest.TestCase):
         self.assertIn("shop is on oakbox now", p.read_log(self.home)[-1]["why"])
         self.assertNotIn("cant", p.with_state(self.home)(dict))
         self.assertFalse(p.route_prepare(w, "oakbox", {"url": URL}, lambda *a: {"results": [{"note": "a different repo"}]}))
-        self.assertEqual(list(p.with_state(self.home)(dict)["cant"]), ["oakbox:github.com/ada/shop"])
+        self.assertEqual(p.with_state(self.home)(dict)["cant_why"], {"oakbox:github.com/ada/shop": "a different repo"})
         self.assertIsNone(p.route_prepare(w, "laptop", {"url": URL}, remote))
         self.assertIsNone(p.route_prepare(w, "oakbox", {"url": "/srv/x"}, remote))
 
