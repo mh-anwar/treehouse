@@ -73,6 +73,11 @@ def version():
         if rc == 0 and out:
             return f"{out} (checkout)"
     try:
+        with open("/etc/treehouse/version") as f:   # NixOS: the running system's own word (update.json can be older)
+            return f"{f.read().strip()[:40]} (installed)"
+    except OSError:
+        pass
+    try:
         with open("/var/lib/sharedbox/update.json") as f:
             d = json.load(f)
         return f"{d.get('commit', '?')} (installed)"

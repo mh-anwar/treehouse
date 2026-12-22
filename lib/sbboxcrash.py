@@ -11,19 +11,20 @@ import time
 
 import sbcommon as sb
 import sbcrash
-from sbboxcore import CFG, HOME, fed_peers, fed_remote_json, fmt_ts, me_box, user_env
+from sbboxcore import CFG, HOME, fed_remote_json, fmt_ts, me_box, projects_peers, user_env
 from sbboxt3 import is_t3_owner
 
 TROUBLE_ALERTS = os.path.join(sb.STATE_DIR, "recovery", "alerts")
 TROUBLE_TITLE = "Machine trouble"
-TROUBLE_KINDS = ("down", "overdue", "fallback-boot", "boot-check", "restart-held", "heal", "test")
+TROUBLE_KINDS = ("down", "agent-down", "overdue", "fallback-boot", "boot-check", "restart-held", "heal", "gate-error", "test")
 
 
 def trouble_state_path():
     return os.path.join(HOME, ".sharedbox", "machine-trouble.json")
 
 
-TROUBLE_SAYS = {"down": "went offline without a planned restart", "overdue": "didn't come back from its restart",
+TROUBLE_SAYS = {"down": "went offline without a planned restart", "agent-down": "went offline and didn't come back by itself",
+                "gate-error": "couldn't check itself before a restart or update", "overdue": "didn't come back from its restart",
                 "fallback-boot": "had to start in a fallback mode", "boot-check": "would not come back from a restart",
                 "restart-held": "held its restart because another machine didn't come back",
                 "heal": "has a recovery path that needs a look", "test": "sent a test alert (nothing is wrong)"}
@@ -81,7 +82,7 @@ def machine_trouble(now=None):
     if tid:
         got = crash_t3("thread", "show", tid, "--json")
         th = got.get("thread") if isinstance(got, dict) else None
-        if not isinstance(th, dict) or th.get("archivedAt"):
+        if not isinstance(th, dict) or archived(th):
             tid = ""
     if tid:
         got = crash_t3("thread", "send", tid, msg, "--json")
@@ -161,17 +162,21 @@ def crash_t3(*args, timeout=120):
         return {"error": (r.stderr.strip().splitlines() or ["no answer"])[-1][:200]}
 
 
+def archived(th):
+    return bool(th.get("archived") or th.get("archivedAt"))   # `t3 thread show` says "archived"; older T3s the time
+
+
 def crash_thread(state, src):
     """The one "Crashes on <machine>" thread's id, or "" when there's none yet (or it was archived)."""
     tid = str(state.get("thread") or "")
     if tid:
         got = crash_t3("thread", "show", tid, "--json")
         th = got.get("thread") if isinstance(got, dict) else None
-        if isinstance(th, dict) and not th.get("archivedAt"):
+        if isinstance(th, dict) and not archived(th):
             return tid
     got = crash_t3("thread", "list", "--project", src, "--json")
     for th in got if isinstance(got, list) else []:
-        if isinstance(th, dict) and th.get("title") == sbcrash.thread_title(me_box()) and not th.get("archivedAt"):
+        if isinstance(th, dict) and th.get("title") == sbcrash.thread_title(me_box()) and not archived(th):
             return str(th.get("threadId") or "")
     return ""
 
@@ -194,7 +199,10 @@ def crash_tick(now=None):
     crash_link_keep(view)
     here = crash_incidents(sbcrash.INCIDENTS)
     seen = {sbcrash.host_name(): set(here)}  # each machine that answered: the incidents it has now
+    since = sbcrash.system_since()
     for key, fm in here.items():  # this machine's own, from root's tick
+        if fm.get("mode") != "link" and since and fm["last_seen_ts"] < since:
+            continue
         try:
             if os.path.getmtime(crash_copy_path(key, fm.get("host"))) >= fm["last_seen_ts"]:
                 continue
@@ -202,8 +210,9 @@ def crash_tick(now=None):
             pass
         with open(os.path.join(fm["dir"], "incident.md")) as f:
             crash_store(f.read(200000))
-    for peer in sorted(fed_peers()):  # the person's other machines (only the owner reads their incidents)
-        got = fed_remote_json(peer, "box _portal crash-list", json.dumps({"links": view}), timeout=60)
+    # every other machine, asked now: the last link pass may be weeks old and say nobody answers
+    for peer, dest in sorted(projects_peers().items()):  # (only the owner reads their incidents)
+        got = fed_remote_json(dest, "box _portal crash-list", json.dumps({"links": view}), timeout=60)
         keys = set()
         for text in got.get("incidents") or [] if isinstance(got, dict) else []:
             if isinstance(text, str) and len(text) <= 200000:
@@ -214,7 +223,7 @@ def crash_tick(now=None):
     if crash_links_gone(seen, state):
         os.makedirs(os.path.dirname(crash_state_path()), exist_ok=True)
         sb.write_json(crash_state_path(), state, mode=0o600)
-    key = sbcrash.plan(crash_incidents(home), state, now)
+    key = sbcrash.plan(crash_alive(crash_incidents(home), src), state, now)
     if not key:
         return {"ok": True, "started": ""}
     import sblinkfix
@@ -241,14 +250,36 @@ def crash_tick(now=None):
     return {"ok": True, "started": key, "thread": tid}
 
 
+def crash_alive(incidents, src):
+    """The incidents worth an agent: without those from code that changed or went away since (sbcrash.dead)."""
+    def git(*args):
+        try:
+            r = subprocess.run(["git", "-C", src, *args], capture_output=True, text=True, errors="replace", timeout=30)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        return r.stdout if r.returncode == 0 else None
+    out, now_version = {}, sbcrash.installed()
+    for key, fm in incidents.items():
+        try:
+            with open(os.path.join(fm["dir"], "incident.md")) as f:
+                why = sbcrash.dead(f.read(200000), now_version, git)
+        except OSError:
+            continue
+        if not why:
+            out[key] = fm
+    return out
+
+
 def crash_list(req=None):
     """federation: this machine's incidents (root's folders, readable by the owner), for the machine that fixes.
     req: what that machine says about T3 link incidents ({"links": {key: {sent, result}}}), kept here for root's
     tick to show on this machine's dashboards (lib/sblinkfix.py)."""
     if isinstance(req, dict) and isinstance(req.get("links"), dict):
         crash_link_keep(req["links"])
-    out = []
+    out, since = [], sbcrash.system_since()
     for fm in crash_incidents(sbcrash.INCIDENTS).values():
+        if fm.get("mode") != "link" and since and fm["last_seen_ts"] < since:
+            continue   # from before this machine ran NixOS (only this machine knows when that was)
         try:
             with open(os.path.join(fm["dir"], "incident.md")) as f:
                 out.append(f.read(200000))

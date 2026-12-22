@@ -91,9 +91,9 @@ in
       overrideStrategy = "asDropin";
       restartIfChanged = false;   # as system Docker above
       environment.PATH = lib.mkForce "/run/wrappers/bin:/usr/local/bin:/run/current-system/sw/bin:/usr/bin:/bin";
-      # 5-10x the container network speed of the default, slirp4netns; pasta needs the "implicit" port driver
-      environment.DOCKERD_ROOTLESS_ROOTLESSKIT_NET = "pasta";
-      environment.DOCKERD_ROOTLESS_ROOTLESSKIT_PORT_DRIVER = "implicit";
+      # The network stays Docker's own choice, slirp4netns. pasta stalls for whoever opens a published port from another
+      # machine: over Tailscale 1.4 MB took 1.4 s instead of 0.06 s, and in the test below a third never finished. What
+      # containers fetch themselves isn't faster with it either.
     };
   };
 }

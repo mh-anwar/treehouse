@@ -28,7 +28,8 @@ from sbboxmachines import (
     cmd_laptop, cmd_maintenance, cmd_power, cmd_record, cmd_shutdown, cmd_tune, cmd_wake, machines_main,
     machines_roles)
 from sbboxprojects import (
-    cmd_cache_pass, cmd_me, cmd_me_export, cmd_me_key, cmd_me_move, cmd_me_tick, cmd_pass, cmd_projects, cmd_projects_here,
+    cmd_cache_pass, cmd_me, cmd_me_export, cmd_me_key, cmd_me_move, cmd_me_private_peer,
+    cmd_me_tick, cmd_pass, cmd_projects, cmd_projects_here,
     cmd_projects_sync, cmd_scratch_pass, cmd_teammates, cmd_telegram, cmd_telemetry, cmd_telemetry_export, projects_remote,
     projects_t3_add)
 from sbboxportal import LOGIN_KEYS, cmd_login, cmd_portal, cmd_ssh_key
@@ -218,10 +219,12 @@ def build_parser():
     x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_projects)
     s.add_parser("_projects-sync").set_defaults(fn=cmd_projects_sync)  # the janitor tick, as this person
     s.add_parser("_projects-here").set_defaults(fn=cmd_projects_here)  # another of your machines, over SSH
-    x = s.add_parser("me", help="your agent history on all your machines, kept forever: stats, search WORDS, sql QUERY, "
+    x = s.add_parser("me", help="your agent history on all your machines, kept forever: stats, search WORDS, chats [WORDS], "
+                     "prompts [WORDS], show CHAT, sql QUERY, "
                      "ingest, pull, hidden (which secrets were hidden, never their value), clean (hide them in what was saved "
-                     "before; --check tries it), move (copy your own files in ~/me to the main machine); import and kit are for laptops (box laptop setup) (~/me/AGENTS.md)")
-    x.add_argument("op", nargs="?", default="stats", choices=["stats", "search", "sql", "ingest", "pull", "import", "kit", "hidden", "clean", "move"])
+                     "before; --check tries it), move (copy your own files in ~/me to the main machine), "
+                     "share (picked chats as files for somebody else), private; import and kit are for laptops (box laptop setup) (~/me/AGENTS.md)")
+    x.add_argument("op", nargs="?", default="stats", choices=["stats", "search", "chats", "prompts", "show", "sql", "ingest", "pull", "import", "kit", "hidden", "clean", "move", "share", "private"])
     x.add_argument("args", nargs="*"); x.add_argument("--limit", type=int, default=20)
     x.add_argument("--thinking", action="store_true", help="search: include the agents' reasoning")
     x.add_argument("--check", action="store_true", help="clean: only try it on a copy and compare; move: only say what it would copy")
@@ -229,8 +232,22 @@ def build_parser():
     x.add_argument("--account", default="", help="move: the account on the main machine, when you have two")
     x.add_argument("--again", action="store_true", help="move: copy everything once more, into another new folder")
     x.add_argument("--compare", action="store_true", help="move: are the originals and the copy the same now? Changes nothing")
+    x.add_argument("--agents", action="store_true", help="chats: also the ones your agents started")
+    x.add_argument("--page", type=int, default=0, help="chats, prompts, show: which page (show: all of them without it)")
+    x.add_argument("--full", action="store_true", help="show: also every note and step between the prompts and the answers")
+    x.add_argument("--project", action="append", help="share, private: a project folder or its name; chats, prompts: only this project")
+    x.add_argument("--days", type=float, help="share: list the sessions of the last N days")
+    x.add_argument("--search", help="share: list the sessions where these words stand")
+    x.add_argument("--with-commands", action="store_true", help="share: with the commands the agent ran, cleaned; never their output")
+    x.add_argument("--with-thinking", action="store_true", help="share: with the agents' reasoning")
+    x.add_argument("--with-quotes", action="store_true", help="share: with code blocks, tables and pasted text, which are mostly left out")
+    x.add_argument("--one-file", action="store_true", help="share: all chats in one file, not one file each")
+    x.add_argument("--yes", metavar="DRAFT", help="share: the person saw the preview of this draft and said yes; never decide that for them")
+    x.add_argument("--drop", metavar="DRAFT", help="share: delete this draft, or its files if it was ready")
+    x.add_argument("--word", action="append", help="private: a name or word that never leaves"); x.add_argument("--off", action="store_true")
     x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_me)
     s.add_parser("_me-key").set_defaults(fn=cmd_me_key)
+    s.add_parser("_me-private").set_defaults(fn=cmd_me_private_peer)
     x = s.add_parser("_me-move"); x.add_argument("op"); x.add_argument("arg", nargs="?", default="")  # another of your machines
     x.set_defaults(fn=cmd_me_move)
     s.add_parser("_me-tick").set_defaults(fn=cmd_me_tick)  # the janitor tick, as this person
@@ -281,7 +298,7 @@ def build_parser():
                                       "start KEY, done KEY, ask KEY, standby [NAME|off]")
     x.add_argument("op", nargs="?", default="list", choices=["list", "on", "off", "start", "done", "ask", "standby"])
     x.add_argument("key", nargs="?"); x.add_argument("text", nargs="*")
-    x.add_argument("--result", choices=["fixed", "not-ours", "needs-owner"], help="done: how it ended")
+    x.add_argument("--result", choices=["fixed", "nothing", "not-ours", "needs-owner"], help="done: how it ended")
     x.add_argument("--here", action="store_true", help="on, off: this machine only")
     x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_problems)
     x = s.add_parser("telegram", help="phone alerts: status, link, test, notify LEVEL, unlink; (owner) setup, off")

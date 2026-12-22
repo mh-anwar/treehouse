@@ -287,16 +287,6 @@ class DecideStandby(unittest.TestCase):
         acts, st = ng.decide_standby(obs(wired=False, lease=lease()), {}, 10_000, CFG)
         self.assertEqual([a for a, _ in acts], ["wifi_resume"])
 
-    def test_wifi_fix_skipped_on_standby(self):
-        o = {"path_ok": True, "ts": "ok", "wifi_expected": True, "wifi_ok": False, "dongle_state": "",
-             "pkg_busy": False, "boot_id": "b1"}
-        st = {"boot_id": "b1", "wifi_down_since": 1, "wifi_standby": {"on": True}}
-        acts, _ = ng.decide(o, st, 100_000, CFG)
-        self.assertEqual(acts, [])
-        st["wifi_standby"]["on"] = False
-        acts, _ = ng.decide(o, st, 100_000, CFG)
-        self.assertEqual([a for a, _ in acts], ["wifi_fix"])
-
 
 class FakeSys(unittest.TestCase):
     """radios(), standby/renew/resume and systemd-rfkill's saved states on a fake sysfs and state dir."""
@@ -308,7 +298,7 @@ class FakeSys(unittest.TestCase):
             ("SYS_RFKILL", "sys/class/rfkill"), ("SYS_NET", "sys/class/net"), ("SAVED_RFKILL", "saved"),
             ("LEASE", "state/wifi-standby.json"), ("ENDED", "state/wifi-standby-ended.json"), ("LOCK", "lock"),
             ("BOOT_ID", "boot_id"), ("WPA_CONF", "wpa.conf"), ("CONF", "sharedbox.conf"),
-            ("HEARTBEAT", "run/heartbeat"), ("NETPLAN_UNITS", "run/generator.late"))}
+            ("HEARTBEAT", "run/heartbeat"))}
         self.patches = [mock.patch.object(g, k, v) for k, v in self.p.items()]
         for x in self.patches:
             x.start()
@@ -405,10 +395,6 @@ class FakeSys(unittest.TestCase):
         with mock.patch.object(g, "log"):
             self.assertEqual(self.check(wired=(False, "eno1: no cable")), [1])
         self.assertEqual(self.soft("rfkill1"), "0")
-        # netplan's Wi-Fi counts as treehouse's to watch too
-        os.remove(self.p["WPA_CONF"])
-        write(os.path.join(self.p["NETPLAN_UNITS"], "netplan-wpa-wlp2s0.service"), "[Unit]\n")
-        self.assertTrue(g.wifi_managed())
 
     def test_checker_crash_leaves_wifi_on(self):
         g.standby("x")
@@ -719,7 +705,7 @@ class TickOrder(unittest.TestCase):
                 calls.append(("renew",))
 
         o = obs(wired=False, path_ok=False, ts="down", lease=lease(), links={}, routes=[], dongle={},
-                dongle_state="", wifi_expected=True, wifi_ok=False, pkg_busy=False)
+                dongle_state="", wifi={}, pkg_busy=False)
         st = {"boot_id": "b1", "down_since": 10_000 - 600, "steps": [],
               "wifi_standby": {"boot_id": "b1", "on": True, "fallbacks": []}}
         saved = {}
@@ -754,7 +740,7 @@ class TickResumed(unittest.TestCase):
                 return []
 
         o = obs(lease=None, ended={"ts": 9990, "why": "the cable stopped working", "by": "guard"}, links={},
-                routes=[], dongle={}, dongle_state="", wifi_expected=False, wifi_ok=False, pkg_busy=False)
+                routes=[], dongle={}, dongle_state="", wifi={}, pkg_busy=False)
         st = {"boot_id": "b1", "wifi_standby": {"boot_id": "b1", "on": True, "fallbacks": []}}
         with mock.patch.object(ng.os, "geteuid", return_value=0), \
                 mock.patch.object(ng, "config", return_value=dict(CFG, wake=False)), \
@@ -769,7 +755,7 @@ class TickResumed(unittest.TestCase):
 
 class TuneWording(unittest.TestCase):
     def status(self, **kw):
-        s = {"timer": True, "on": True, "wifi": "treehouse", "pinned": [], "state": {}, "standby": "auto",
+        s = {"timer": True, "on": True, "wifi": "treehouse", "state": {}, "standby": "auto",
              "radios": [dict(RADIO)], "lease": None, "standby_ended": None,
              "links": {"eno1": {"kind": "wired", "carrier": True, "ipv4": ["10.0.0.5"], "metric": 100}}}
         s.update(kw)
@@ -824,25 +810,10 @@ class Shipped(unittest.TestCase):
         stdlib = {"argparse", "fcntl", "glob", "json", "os", "signal", "subprocess", "sys", "time"}
         self.assertEqual({ln.split()[1].split(".")[0] for ln in imports} - stdlib, set())   # no treehouse module
 
-    def test_install_uninstall(self):
+    def test_install(self):
         inst = self.read("install.sh")
         self.assertIn("sharedbox-wifi-guard; do", inst)
         self.assertIn("enable --now sharedbox-wifi-guard.timer", inst)
-        un = self.read("uninstall.sh")
-        # timers off, then wait for a running tick/check (stop), then lift the standby; the lease file isn't
-        # deleted behind resume's back (it only goes once no radio is blocked)
-        i_off = un.index("sharedbox-wifi-guard.timer")
-        i_stop = un.index("systemctl stop sharedbox-netguard.service sharedbox-wifi-guard.service")
-        i_res = un.index("sharedbox-wifi-guard resume")
-        self.assertLess(i_off, i_stop)
-        self.assertLess(i_stop, i_res)
-        self.assertNotIn("rm -f /var/lib/sharedbox/wifi-standby.json", un)
-        # a radio still blocked after resume: one direct retry, then stop with the checker running again
-        i_check = un.index("if wifi_blocked; then\n    echo \"WARNING")
-        self.assertLess(i_res, i_check)
-        self.assertLess(i_check, un.index("rm -f /etc/systemd/system/sharedbox-*.{service,timer,path}"))
-        self.assertLess(i_check, un.index("rm -rf /usr/lib/sharedbox"))
-        self.assertIn("systemctl enable --now sharedbox-wifi-guard.timer", un)
         # the guard's timer starts before net-guard's
         self.assertLess(inst.index("enable --now sharedbox-wifi-guard.timer"),
                         inst.index("enable --now sharedbox-netguard.timer"))

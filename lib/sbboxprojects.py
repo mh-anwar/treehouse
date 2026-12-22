@@ -3,6 +3,7 @@
 import json
 import os
 import pwd
+import re
 import shlex
 import shutil
 import subprocess
@@ -160,7 +161,7 @@ def cmd_me(a):
         me_key()
         os.nice(10)
         try:
-            out = sbme.clean(HOME, swap=not a.check, say=lambda t: print(t, file=sys.stderr, flush=True))
+            out = sbme.clean(HOME, swap=not a.check, more=me_more(), say=lambda t: print(t, file=sys.stderr, flush=True))
         except (RuntimeError, TimeoutError, ValueError, OSError) as e:
             sys.exit(f"box me clean: {e}. The database is as it was; raw copies cleaned so far stay clean.")
         if a.json or out.get("nothing"):
@@ -173,6 +174,10 @@ def cmd_me(a):
                   + f". Raw copies: {raw['changed']} had secrets. Nothing else changed: every row was compared.")
             if raw["errors"]:
                 sys.exit(f"{raw['errors']} raw copies could not be read or written: run it again")
+    elif a.op == "share":
+        cmd_me_share(a)
+    elif a.op == "private":
+        cmd_me_private(a)
     elif a.op == "hidden":
         rows = sbme.hidden(HOME)
         if a.json:
@@ -205,6 +210,8 @@ def cmd_me(a):
             print(json.dumps(rows))
         for r in ([] if a.json else rows):
             print(f"{r[0]}  {r[1]} {r[2]} {r[3]}  {r[4][:50]}\n    {' '.join(r[5].split())}")
+    elif a.op in ("chats", "prompts", "show"):  # what the dashboard's History tab shows
+        me_history(a)
     elif a.op == "sql":
         if not a.args:
             sys.exit("usage: box me sql \"SELECT ...\" (read-only; tables in ~/me/AGENTS.md, examples in ~/me/queries.md)")
@@ -218,6 +225,137 @@ def cmd_me(a):
             print("\t".join(cols))
             for r in rows:
                 print("\t".join("" if v is None else str(v) for v in r))
+
+
+def me_marks(*lists):
+    """Merge marks into this account's list of what is private, with those its second homes have (ME_MORE_HOMES). Returns all."""
+    import sbmeshare
+    return sbmeshare.merge_private(HOME, *(sbmeshare._entries(h) for h in me_more()), *lists)
+
+
+def me_private_sync(need_all, peers=None):
+    """Merge what is marked private on this person's other machines into this one's list, and theirs with it. Returns the machines that
+    didn't answer, with the reason; with need_all it stops instead."""
+    import sbmulti
+    peers, mine, lost = projects_peers() if peers is None else peers, me_marks(), {}
+    for turn in (1, 2) if peers else ():          # the second time every machine gets what the others had
+        for name, dest in sorted(peers.items()):
+            if name in lost:
+                continue
+            try:
+                r = subprocess.run(["ssh", *sbmulti.SSH_OPTS, dest, "box", "_me-private"], input=json.dumps(mine), capture_output=True, text=True, timeout=40)
+                if r.returncode:
+                    lost[name] = "has an older version" if r.returncode == 2 else "can't be reached"
+                    continue
+                mine = me_marks(json.loads(r.stdout))
+            except (OSError, ValueError, subprocess.SubprocessError) as e:
+                lost[name] = "gave no usable answer" if isinstance(e, ValueError) else "can't be reached"
+    if lost and need_all:
+        sys.exit("box me share: " + ", ".join(f"{n} {why}" for n, why in lost.items()) + ", and something may be marked private there. Try again when it's "
+                 "back and up to date; a machine that is gone for good has to be taken off the list first (box boxes).")
+    return lost
+
+
+def cmd_me_private_peer(a):
+    """Another of this person's machines sends its list of what is private and gets the merged one."""
+    print(json.dumps(me_marks(json.load(sys.stdin))))
+
+
+def cmd_me_private(a):
+    import sbme
+    import sbmeshare
+    kind = "words" if a.word else "projects" if a.project else "sessions"
+    what = [*(a.word or []), *(a.project or []), *a.args]
+    con = sbme.connect(sbme.db_path(HOME), readonly=True)
+    try:
+        if kind == "sessions" and what and not a.off:
+            try:
+                sbmeshare.by_id(con, what)
+            except ValueError as e:
+                sys.exit(f"box me private: {e}, so nothing was marked")
+        if what:
+            me_private_sync(False)       # first, so the new mark is later than any the others have
+        for w in what:
+            sbmeshare.private_set(HOME, kind, w, on=not a.off)
+        lost = me_private_sync(False)
+        now = sbmeshare.private_list(HOME)[kind]
+        if wrong := [w for w in what if (w in now) == bool(a.off)]:
+            sys.exit(f"box me private: {', '.join(wrong)} is {'still' if a.off else 'NOT'} marked private: another machine changed it at the same time. Do it again.")
+        marks, held = sbmeshare.covers(HOME, con), sbmeshare.holds_private(HOME, con)
+    finally:
+        con.close()
+    if a.json:
+        print(json.dumps({"marks": marks, "in_files": held, "not_reached": lost}))
+        return
+    print("Never shared:" if marks else "Nothing is marked private.")
+    for k, w, n in marks:
+        print(f"  {k[:-1]} {w}: {n} session{'s' * (n != 1)}" + ("" if n else ". That matches nothing: is it spelled right?"))
+    for name, done, why in held:
+        print(f"{name} holds {why}. " + ("That file was ready: if it was given away, this can't take it back." if done else f"That draft can't be used any more: box me share --drop {name}"))
+    for n, why in lost.items():
+        print(f"{n} {why} and gets this later; sharing waits for it.")
+
+
+SHARE_LINK = ("Give the person a link they can open on their own device, never only a path: in T3 Code a Markdown link with the preview's full path opens it, "
+              "anywhere else show them the preview's text.")
+
+
+def cmd_me_share(a):
+    """Sessions the person picked, as local files for somebody else (lib/sbmeshare.py). Uploads nothing."""
+    import sbme
+    import sbmeshare
+    if a.drop:
+        try:
+            done = sbmeshare.drop(HOME, a.drop)
+        except RuntimeError as e:
+            sys.exit(f"box me share: {e}")
+        print(f"{a.drop} is deleted" + (", with its finished files. If they were given away, this can't take them back." if done else ""))
+        return
+    con = sbme.connect(sbme.db_path(HOME), readonly=True)
+    try:
+        if a.yes:
+            me_private_sync(True)            # what was marked since the preview counts
+            try:
+                done = sbmeshare.ready(HOME, a.yes, con)
+            except RuntimeError as e:
+                sys.exit(f"box me share: {e}")
+            print("Ready:\n  " + "\n  ".join(done) + "\nNothing was sent anywhere.")
+            return
+        if not a.args:            # a list to choose from
+            rows = sbmeshare.pick(con, a.project or (), a.days or (None if a.project or a.search else 14), a.search)
+            private = sbmeshare.private_sessions(sbmeshare.private_list(HOME), sbmeshare.all_rows(con))
+            rows = [r for r in rows if not r["parent"] and r["id"] not in private][:a.limit]
+            if a.json:
+                print(json.dumps([{k: r[k] for k in ("session", "title", "cwd", "started")} for r in rows]))
+                return
+            for r in rows:
+                print(f"{r['session']}  {time.strftime('%Y-%m-%d', time.localtime(r['started'] or 0))}  {os.path.basename(r['cwd'] or '')[:20]:<20}  {(r['title'] or '(no title)')[:70]}")
+            print("The person picks them one by one: box me share SESSION SESSION ...\n"
+                  "Don't share work for customers or a company this way: what it is about says whose it is.")
+            return
+        me_private_sync(True)
+        site = re.sub(r"^https?://|[/:].*$", "", sb.public_url(CFG) or "")
+        try:
+            r = sbmeshare.draft(HOME, sbmeshare.by_id(con, a.args), con, sb.boxes(CFG), {site, ".".join(site.split(".")[-2:])} if site else (),
+                                commands=a.with_commands, thinking=a.with_thinking, quotes=a.with_quotes, one_file=a.one_file)
+        except (RuntimeError, ValueError) as e:
+            sys.exit(f"box me share: {e}")
+    finally:
+        con.close()
+    if a.json:
+        print(json.dumps(r))
+        return
+    print(f"A draft of {r['sessions']} chat{'s' * (r['sessions'] != 1)}, about {r['pages']} pages, {r['minutes']} minutes to read. Nothing was sent anywhere, and it isn't ready yet.")
+    print(f"In it: what was said{', the reasoning' if a.with_thinking else ''}{', the commands' if a.with_commands else ''}, and the time of {r['calls']} tool calls. Never their output.")
+    print(f"Left out: {r['quotes_left_out']} pieces of quoted text, {r['private']} private sessions, {r['others']} in other people's folders, "
+          f"{r['commands_left_out']} commands that touch other people's data.")
+    print("Replaced: " + (", ".join(f"{n} {k}" for k, n in sorted(r["removed"].items(), key=lambda x: -x[1])) or "nothing"))
+    if r["look_at"]:
+        more = len(r["look_at"]) - 40
+        print("Still in it, and maybe a person, a company or a project: " + ", ".join(r["look_at"][:40]) + (f", and {more} more in the preview" if more > 0 else ""))
+        print("Take one out everywhere: box me private --word NAME, then make the draft again.")
+    print(f"The preview: {r['preview']}\n{SHARE_LINK}\nNever say yes for them. Only after the person has seen this preview and said yes: box me share --yes {r['name']}\n"
+          f"Otherwise: box me share --drop {r['name']}")
 
 
 def me_key():
@@ -259,6 +397,37 @@ def cmd_me_key(a):
     print(json.dumps(sbsecrets.load_key(os.path.join(HOME, "me"))))
 
 
+def me_history(a):
+    """box me chats|prompts [WORDS], box me show CHAT: the dashboard's History tab for an agent (lib/sbhistory.py)."""
+    import sbhistory
+    words = " ".join(a.args)
+    if a.op == "show":
+        if not a.args:
+            sys.exit("usage: box me show CHAT [--full] [--page N] (CHAT: the id box me chats prints)")
+        res = sbhistory.read_chat(HOME, a.args[0], page=a.page)
+        rest = [sbhistory.read_chat(HOME, a.args[0], page=p) for p in range(2, res.get("pages", 1) + 1)] if not a.page else []
+        if not res.get("ok"):
+            sys.exit(f"box me show: {res['error']}")
+        if rest:
+            res = dict(res, turns=res["turns"] + [t for r in rest for t in r["turns"]], pages=1)
+        print(json.dumps(res) if a.json else sbhistory.as_text(res, full=a.full))
+        return
+    res = (sbhistory.find_chats(HOME, words, everyone=a.agents, proj=(a.project or [""])[-1], page=a.page or 1) if a.op == "chats" else
+           sbhistory.find_prompts(HOME, words, proj=(a.project or [""])[-1], page=a.page or 1))
+    if a.json:
+        print(json.dumps(res))
+        return
+    for x in res["items"]:
+        at = time.strftime("%Y-%m-%d %H:%M", time.localtime(x["ended"] if a.op == "chats" else x["ts"]))
+        if a.op == "chats":
+            print(f"{at}  {x['title'] or x['first'][:80]}  ({x['project'] or 'no project'}, {x['prompts']} prompts)\n    {x['id']}")
+            if x.get("snippet"):
+                print("    " + x["snippet"].replace(sbhistory.MARK[0], "[").replace(sbhistory.MARK[1], "]"))
+        else:
+            print(f"{at}  {' '.join(x['text'].split())[:300]}\n    {x['chat']}")
+    print(f"{res['total']} {a.op}" + (f"; more with --page {res['page'] + 1}" if res["more"] else ""))
+
+
 ME_TICK_BUDGET = 540   # s; the janitor gives a pass 900: a long first backfill stops here and continues next tick
 
 
@@ -275,10 +444,11 @@ def cmd_me_tick(a):
         for home in more:
             sbme.keep_history(home)
         sbme.ingest(HOME, me_box(), budget=ME_TICK_BUDGET, more=more)
-        peers = projects_peers()
+        peers = sbme.worth_asking(HOME, projects_peers())
         if peers:
             import sbmulti
             sbme.pull(HOME, peers, sbmulti.SSH_OPTS)
+            me_private_sync(False, peers)
         try:
             own_rules_sync(peers)
         except Exception as e:  # noqa: BLE001 - the rules copy never stops the history pass
@@ -426,7 +596,7 @@ TELEMETRY_SCHEMA = """Tables (unix-time `ts`; minute rows kept 14 days, `*_hourl
   unclean, watchdog, panic or unknown: how the previous boot ended; value = seconds it was down), sample_gap (no
   samples for value seconds: the machine stalled), container_start, container_stop (value = peak MB), hung_task,
   disk_error, net_guard (network self-recovery: unit = reconfigure, restart, usb_reset, reboot, reboot_blocked,
-  recovered, wifi_fix, wifi_setup[_failed]; value = seconds the network had been down; detail = why and each link),
+  recovered, wifi_fix, spare_reset, spare_back, wifi_standby, wifi_resume; value = seconds the network had been down; detail = why and each link),
   t3_asleep / t3_restarted / t3_moved (+ `_failed`; user's T3 went to sleep, restarted onto the machine's version,
   moved off t3code.service; detail = version, value = idle minutes).
 - Roll-ups: `samples_hourly` (n, avg and `_max` of each gauge, sums of swap_in_mb, swap_out_mb, majfaults,

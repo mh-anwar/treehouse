@@ -17,7 +17,7 @@
 Machines install only stable releases unless UPDATE_FOLLOW=nightly. Stdlib only; uses git and gh.
 
 Release lines (RELEASE_LINE at the repo root): main is the NixOS line, tagged nixos-vX.Y.Z (and
-nixos-vX.Y.Z-nightly...). The Debian/Ubuntu line lives on release/2.4 with plain vX.Y.Z tags. Updaters before the
+nixos-vX.Y.Z-nightly...). The older Debian/Ubuntu line (branch release/2.4) had plain vX.Y.Z tags. Updaters before the
 NixOS line only look at plain vX.Y.Z tags, so a Debian/Ubuntu machine never even sees a NixOS-only release and
 stays on its line; the NixOS updater only looks at nixos- tags.
 """

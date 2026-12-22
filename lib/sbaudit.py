@@ -3,6 +3,9 @@
 Run as root by `sharedbox-health audit` and by the weekly report. Read-only: it never changes
 the system. Each finding has a stable id so the report can say what is new since last time.
 
+A finding is something to act on. What needs no action isn't one: files the machine's NixOS configuration writes,
+another system's files kept on this disk (an old install, a backup copy) that no account can use, a friend's own key.
+
 Areas: network exposure, sshd, privileged groups/sudo, home isolation, SSH key and persistence
 changes, setuid inventory, world-writable system paths,
 live compromise indicators (processes from /tmp or memfd, reverse shells, miners), kernel
@@ -29,6 +32,8 @@ import sbrecovery
 AUDIT_DIR = os.path.join(sb.STATE_DIR, "audit")
 LAST = os.path.join(AUDIT_DIR, "last.json")
 BASELINE = os.path.join(AUDIT_DIR, "baseline.json")
+
+RULES = 2   # raised when a check reports less than before: findings saved under older rules are not looked at again
 
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2, "info": 3}
 TAILNET4 = ipaddress.ip_network("100.64.0.0/10")
@@ -66,6 +71,61 @@ def in_store(path):
     """Whether a path leads into /nix/store: it comes from the machine's NixOS configuration, so it changes with
     every update and nobody edits it in place."""
     return os.path.realpath(path).startswith("/nix/store/")
+
+
+def from_config(path):
+    """The machine's NixOS configuration made this file: a link into the store, or (sudoers, files with a mode of their
+    own) a copy of what /etc/static has for it. A switch rewrites those; who changes them changed the configuration."""
+    if in_store(path):
+        return True
+    static = "/etc/static/" + path.removeprefix("/etc/")
+    return path.startswith("/etc/") and sha(static) is not None and sha(static) == sha(path)
+
+
+def out_of_reach(path, seen):
+    """No ordinary account can get to this file: a folder above it is root's and closed to them. seen: a cache."""
+    d = os.path.dirname(path)
+    if d in seen:
+        return seen[d]
+    try:
+        st = os.stat(d)
+        shut = st.st_uid == 0 and not st.st_mode & 0o001 and (st.st_gid == 0 or not st.st_mode & 0o010)
+    except OSError:
+        shut = False
+    seen[d] = shut or d != "/" and out_of_reach(d, seen)
+    return seen[d]
+
+
+def other_system(path, seen):
+    """The top folder of another system's files that `path` belongs to (an old install, a backup copy, an unpacked
+    image): it has its own usr and account list. "" when the file is this system's. seen: a cache."""
+    d = os.path.dirname(path)
+    if d == "/":
+        return ""
+    if d not in seen:
+        seen[d] = other_system(d, seen) or (d if os.path.isdir(d + "/usr") and (
+            os.path.isfile(d + "/etc/passwd") or os.path.lexists(d + "/etc/os-release")) else "")
+    return seen[d]
+
+
+def boxed_in(line):
+    """An authorized_keys line that can't open a shell: only its own command, or nothing at all."""
+    return bool(re.match(r'(\S*,)?(restrict|command=)', line.strip()))
+
+
+def still_there(f):
+    """A finding of the weekly full audit, looked at again: is the file still like that?"""
+    kind, _, rest = f["id"].partition(":")
+    path = rest.rsplit(":", 2)[0] if kind == "suidnew" else rest
+    if kind not in ("suidnew", "suidhome", "suidcopy", "worldw"):
+        return False   # the quick audit finds the others itself
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if kind == "suidcopy":
+        return not out_of_reach(path + "/x", {})
+    return bool(st.st_mode & (0o002 if kind == "worldw" else 0o6000))
 
 
 def nosuid_mounts():
@@ -211,17 +271,18 @@ class Audit:
         if conf.get("permitrootlogin") not in ("no", "prohibit-password", "without-password"):
             self.add("sshd:root", "high", f"sshd PermitRootLogin={conf.get('permitrootlogin')}", "",
                      "PermitRootLogin no")
-        elif conf.get("permitrootlogin") != "no":
-            self.add("sshd:rootkey", "low", "root can log in over ssh with a key", "",
-                     "PermitRootLogin no")
         if not conf.get("allowgroups") and not conf.get("allowusers"):
-            self.add("sshd:allow", "medium", "sshd has no AllowGroups/AllowUsers",
-                     "Every account with a key can log in, including service accounts.", "")
+            for pw in pwd.getpwall():   # without a list every account with a key gets in: only the wrong ones matter
+                if 0 < pw.pw_uid < 1000 and not pw.pw_shell.endswith(("nologin", "false")) and any(
+                        not boxed_in(ln) for p in key_files(pw) for ln in key_lines(read(p))):
+                    self.add(f"sshd:service:{pw.pw_name}", "medium", f"the service account {pw.pw_name} can log in over "
+                             "ssh", "It has a key and a shell, and sshd has no AllowGroups.",
+                             "take its key or its shell away, or set AllowGroups")
         if conf.get("x11forwarding") == "yes":
             self.add("sshd:x11", "low", "sshd X11Forwarding yes", "", "X11Forwarding no")
         if conf.get("permittunnel", "no") != "no":
             self.add("sshd:tun", "low", "sshd PermitTunnel enabled", "", "PermitTunnel no")
-        if int(conf.get("maxauthtries", "6")) > 4:
+        if conf.get("passwordauthentication") == "yes" and int(conf.get("maxauthtries", "6")) > 4:
             self.add("sshd:tries", "low", f"sshd MaxAuthTries {conf.get('maxauthtries')}", "",
                      "MaxAuthTries 3")
 
@@ -260,6 +321,8 @@ class Audit:
                 self.add(f"emptypw:{f[0]}", "high", f"account {f[0]} has an EMPTY password", "",
                          f"passwd -l {f[0]}")
         for path in ["/etc/sudoers"] + glob.glob("/etc/sudoers.d/*"):
+            if from_config(path):   # the machine's configuration says so (ownerPasswordlessSudo): decided, not found
+                continue
             for line in (read(path) or "").splitlines():
                 s = line.strip()
                 if s and not s.startswith("#") and "NOPASSWD" in s:
@@ -296,24 +359,28 @@ class Audit:
     def check_keys(self):
         keys = {}
         for pw in pwd.getpwall():
-            for p in (os.path.join(pw.pw_dir, ".ssh", "authorized_keys"),
-                      os.path.join(pw.pw_dir, ".ssh", "authorized_keys2")):
-                txt = read(p)
+            for p in key_files(pw):
+                txt = None if from_config(p) else read(p)
                 if txt is None:
                     continue
-                lines = sorted(l.strip() for l in txt.splitlines() if l.strip() and not l.startswith("#"))
+                lines = key_lines(txt)
                 keys[p] = [l.split()[-2][-12:] if len(l.split()) >= 2 else l[:12] for l in lines]
                 for l in lines:
                     if re.match(r"\S+=", l) and pw.pw_uid == 0:
                         self.add(f"rootkeyopt:{sha_str(l)}", "low", "root authorized_keys has key options", l[:120])
         prev = self.baseline.get("keys")
+        friends = {os.path.join(pw.pw_dir, "") for pw in pwd.getpwall()
+                   if sb.cfg_int(self.cfg, "FRIEND_UID_MIN") <= pw.pw_uid <= sb.cfg_int(self.cfg, "FRIEND_UID_MAX")} \
+            if prev is not None else set()
         if prev is not None:
             for p, ks in keys.items():
+                if p.startswith(tuple(friends)):   # a friend's own laptop on their own account: theirs to add
+                    continue
                 added = set(ks) - set(prev.get(p, []))
                 if added:
                     self.add(f"newkey:{p}:{','.join(sorted(added))}", "medium",
                              f"new SSH key(s) in {p} since last audit",
-                             "Expected if this user just joined or added a laptop. Otherwise this is "
+                             "Expected if a laptop or another linked machine was just added. Otherwise this is "
                              "how attackers keep access.", f"review {p}")
         self.new_baseline["keys"] = keys
 
@@ -321,17 +388,16 @@ class Audit:
     def check_watched(self):
         def ours(p):
             n = os.path.basename(p)
-            return (n.startswith(("sharedbox-", "sharedbox.")) or n in (
+            return (re.match(r"(\d+-)?(sharedbox|treehouse)[-.]", n) is not None or n in (
                 "cloudflared.list", "google-chrome.list", "google-chrome.sources", "google-chrome", "docker.sources"))
         hashes = {}
         for pat in WATCHED:
             for p in glob.glob(pat):
-                if os.path.isfile(p) and not in_store(p):
+                if os.path.isfile(p) and not from_config(p):
                     hashes[p] = sha(p)
         prev = self.baseline.get("watched")
         if prev is not None:
             changed = sorted(p for p in hashes if prev.get(p) != hashes[p])
-            gone = sorted(p for p in prev if p not in hashes and not in_store(p))
             for p in changed:
                 if ours(p):  # treehouse's own services, or a vendor source its installs add (shows in the update log)
                     continue
@@ -339,8 +405,6 @@ class Audit:
                 self.add(f"watched:{p}:{hashes[p]}", "medium", f"{kind} since last audit: {p}",
                          "Sensitive file (login, sudo, cron, boot-time services). Fine if you or an "
                          "update did it; otherwise investigate.", "")
-            for p in gone:
-                self.add(f"watched-gone:{p}", "low", f"removed since last audit: {p}")
         if os.path.exists("/etc/ld.so.preload") and (read("/etc/ld.so.preload") or "").strip():
             self.add("ldpreload", "high", "/etc/ld.so.preload is set (classic rootkit hook)",
                      read("/etc/ld.so.preload")[:200])
@@ -352,13 +416,22 @@ class Audit:
                 *(re.sub(r"([\\*?\[])", r"\\\1", m) for m in nosuid_mounts())]
         paths = [a for p in skip for a in ("-o", "-path", p)][1:]
         rc, out = run(["find", "/", "-xdev", "(", *paths, ")", "-prune", "-o", "-type", "f", "(", "-perm", "-4000", "-o",
-                       "-perm", "-2000", ")", "-printf", "%U %m %p\\n"], timeout=600)
+                       "-perm", "-2000", ")", "-printf", "%U %G %m %p\\n"], timeout=600)
         if rc == -1:  # timed out: keep the old baseline rather than flag every setuid file as new next time
             self.new_baseline["setuid"] = self.baseline.get("setuid") or {}
             return
-        found = {}
+        found, shut, systems = {}, {}, {}
         for line in out.splitlines():
-            uid, mode, path = line.split(" ", 2)
+            uid, gid, mode, path = line.split(" ", 3)
+            # what running it would give: root or a system account. An account's own setuid files give nobody more
+            if not (int(mode[-4]) & 4 and int(uid) < 1000 or int(mode[-4]) & 2 and int(gid) < 1000 and gid != "100") \
+                    or out_of_reach(path, shut):
+                continue
+            top = other_system(path, systems)
+            if top:   # its setuid programs miss every fix since it was copied; one folder's mode closes them all
+                self.add(f"suidcopy:{top}", "medium", f"every account can run the setuid programs of the old system copy "
+                         f"in {top}", "They are as old as the copy, so known holes in them stay open.", f"chmod 700 {top}")
+                continue
             found[path] = f"{uid}:{mode}"
             if uid == "0" and re.match(r"/(home|tmp|var/tmp|dev/shm|srv)/", path):
                 self.add(f"suidhome:{path}", "high", f"root-owned setuid/setgid file in a user-writable area: {path}",
@@ -366,12 +439,14 @@ class Audit:
         prev = self.baseline.get("setuid")
         if prev is not None:
             for p in sorted(set(found) - set(prev)):
+                if any(f["id"] == f"suidhome:{p}" for f in self.findings):
+                    continue
                 self.add(f"suidnew:{p}:{found[p]}", "medium", f"new setuid/setgid binary: {p}",
                          "Fine after installing a package that ships one; otherwise suspicious.", "")
         self.new_baseline["setuid"] = found
 
     def check_writable(self):
-        hits = []
+        hits, shut, systems = [], {}, {}
         for top in ("/etc", "/usr", "/opt", "/boot", sb.LIB_DIR, "/var/lib/sharedbox", "/srv"):
             for root, dirs, files in os.walk(top):
                 if root.startswith(("/usr/src", "/var/lib/sharedbox/requests")):
@@ -385,8 +460,13 @@ class Audit:
                         continue
                     if stat.S_ISLNK(st.st_mode):
                         continue
-                    if st.st_mode & 0o002 and not (stat.S_ISDIR(st.st_mode) and st.st_mode & 0o1000):
-                        hits.append(p)
+                    if not st.st_mode & 0o002 or stat.S_ISDIR(st.st_mode) and st.st_mode & 0o1000 \
+                            or stat.S_ISREG(st.st_mode) and not st.st_size and n.endswith(".lock"):   # uv's, made so
+                        continue
+                    # /srv: servers' own data, not the system's, unless it's root's
+                    if top != "/srv" and st.st_uid < 1000 or st.st_uid == 0:
+                        if not out_of_reach(p, shut) and not other_system(p, systems):
+                            hits.append(p)
                 if len(hits) > 50:
                     break
         for p in hits[:20]:
@@ -407,13 +487,15 @@ class Audit:
             user = _uname(uid)
             label = f"pid {pid} ({user}): {cmd[:100] or exe}"
             base = os.path.basename(exe.replace(" (deleted)", ""))
-            if exe.startswith("/memfd:"):
+            if exe.startswith("/memfd:") and not re.match(r"/memfd:(runc_cloned|crun_cloned)", exe):   # containers' own
                 self.add(f"memfd:{user}:{base}", "high", "process running from memory only (fileless)", label,
                          "investigate, then sharedbox-admin kill USER")
-            elif re.match(r"/(tmp|var/tmp|dev/shm|run/user/\d+)/", exe):
-                self.add(f"tmpexe:{user}:{base}", "medium", f"process running from a temp dir: {exe}", label,
-                         "builds/tests sometimes do this; malware usually does")
-            if MINERS.search(cmd) or MINERS.search(base):
+            elif re.match(r"/(tmp|var/tmp|dev/shm|run/user/\d+)/", exe) and running_hours(pid) > TMP_HOURS:
+                # agents' builds and tests do this all day; what stays is worth a look
+                self.add(f"tmpexe:{user}:{base}", "medium", f"program running from a temp folder for hours: {base}",
+                         f"{label} ({exe})", "find out what started it")
+            if MINERS.search(base) or MINERS.search(os.path.basename(cmd.split(" ")[0])):   # not the arguments: a prompt or
+                # a search can name one
                 self.add(f"miner:{user}:{base}", "high", "crypto-miner process", label,
                          f"sharedbox-admin suspend {user}")
             if base in ("sh", "bash", "dash", "zsh", "python3", "perl", "nc", "ncat", "socat", "php"):
@@ -433,7 +515,7 @@ class Audit:
                 continue
             peer = parts[3]
             port = int(peer.rpartition(":")[2] or 0)
-            if port in SUSPICIOUS_PORTS:
+            if port in SUSPICIOUS_PORTS and outside(peer.rpartition(":")[0]):
                 proc = re.search(r'\(\("([^"]+)"', line)
                 self.add(f"outport:{port}:{proc.group(1) if proc else '?'}", "medium",
                          f"outbound connection to port {port} (mining pool / IRC / proxy port)",
@@ -443,15 +525,17 @@ class Audit:
     def check_kernel(self):
         want = {"kernel/kptr_restrict": 1, "kernel/dmesg_restrict": 1, "kernel/yama/ptrace_scope": 1,
                 "fs/protected_symlinks": 1, "fs/protected_hardlinks": 1, "fs/protected_regular": 1,
-                "fs/protected_fifos": 1, "fs/suid_dumpable": 0, "kernel/unprivileged_bpf_disabled": 1,
+                "fs/protected_fifos": 1, "kernel/unprivileged_bpf_disabled": 1,
                 "net/ipv4/tcp_syncookies": 1}
+        if (read("/proc/sys/fs/suid_dumpable") or "").strip() == "1":   # 2, only root reads them, is systemd's own
+            self.add("sysctl:fs/suid_dumpable", "low", "every account can read crash dumps of setuid programs", "",
+                     'boot.kernel.sysctl."fs.suid_dumpable" = 0; in /etc/nixos')
         for k, v in want.items():
             cur = read(f"/proc/sys/{k}")
             if cur is None:
                 continue
             cur = int(cur.split()[0])
-            ok = cur == 0 if v == 0 else cur >= v
-            if not ok:
+            if cur < v:
                 self.add(f"sysctl:{k}", "low", f"sysctl {k.replace('/', '.')} = {cur} (want {v})", "",
                          f"boot.kernel.sysctl.\"{k.replace('/', '.')}\" = {v}; in /etc/nixos")
 
@@ -459,9 +543,10 @@ class Audit:
         """The system's packages, treehouse and the kernel all arrive with treehouse's own nightly update."""
         on = (self.cfg.get("AUTO_UPDATE") or "1").strip().lower() not in ("0", "no", "off", "false")
         self.facts["auto_updates"] = "every night, with treehouse's update" if on else "off"
-        if not on:
-            self.add("unattended", "medium", "automatic updates are off, so security fixes wait for someone to update",
-                     "", "turn automatic updates on, or update by hand every week")
+        age = system_days()
+        if not on and age > UPDATED_BY_HAND_DAYS:   # off is a choice; that nobody updated since is the finding
+            self.add("unattended", "medium", f"automatic updates are off and nobody updated for {age:.0f} days", "",
+                     "turn automatic updates on, or update now")
         for what, w in sorted(sbrecovery.read_waits(sb.STATE_DIR).items()):
             if w["nights"] >= sbrecovery.WAIT_NIGHTS:
                 self.add(f"waiting:{what}", "medium", f"{what} waiting for {w['nights']} nights: {w['why']}", "", w["fix"])
@@ -518,9 +603,48 @@ class Audit:
             for k in ("setuid",):
                 base[k] = self.baseline.get(k, base.get(k))
         sb.write_json(BASELINE, base, mode=0o600)
-        sb.write_json(LAST, {"ts": int(time.time()), "findings": self.findings, "facts": self.facts},
+        sb.write_json(LAST, {"ts": int(time.time()), "rules": RULES, "findings": self.findings, "facts": self.facts},
                       mode=0o600)
         return new, resolved
+
+
+TMP_HOURS = 12
+UPDATED_BY_HAND_DAYS = 14
+
+
+def key_files(pw):
+    return [os.path.join(pw.pw_dir, ".ssh", n) for n in ("authorized_keys", "authorized_keys2")] \
+        + [f"/etc/ssh/authorized_keys.d/{pw.pw_name}"]   # NixOS: users.users.NAME.openssh.authorizedKeys
+
+
+def key_lines(txt):
+    return sorted(ln.strip() for ln in (txt or "").splitlines() if ln.strip() and not ln.startswith("#"))
+
+
+def running_hours(pid):
+    try:
+        start = int(read(f"/proc/{pid}/stat").rpartition(")")[2].split()[19]) / os.sysconf("SC_CLK_TCK")
+        return (float(read("/proc/uptime").split()[0]) - start) / 3600
+    except (AttributeError, IndexError, ValueError):
+        return 0
+
+
+def outside(host):
+    """An address on the internet: not this machine, the local network or Tailscale."""
+    try:
+        ip = ipaddress.ip_address(host.strip("[]").partition("%")[0])
+    except ValueError:
+        return True
+    ip = getattr(ip, "ipv4_mapped", None) or ip
+    return not (ip.is_private or ip.is_loopback or ip.is_link_local or ip in TAILNET4 or ip in TAILNET6)
+
+
+def system_days():
+    """Days since this machine's system was last switched to another version."""
+    try:
+        return (time.time() - os.lstat("/nix/var/nix/profiles/system").st_mtime) / 86400
+    except OSError:
+        return 0
 
 
 def _gid(name):

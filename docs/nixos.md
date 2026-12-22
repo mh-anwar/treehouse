@@ -30,7 +30,7 @@ The treehouse repo is a flake:
 | `nixosModules.default` | Everything below. Importing it and setting `services.treehouse.enable = true` (the setup command does both) turns a NixOS machine into a treehouse machine. |
 | `packages.<system>.treehouse` | treehouse's code (`lib/`, `bin/`, `share/`, `systemd/`) as a package; scripts point at store paths. |
 | `packages.<system>.rescue` | The rescue system (kernel + initrd, runs from RAM, ~340 MB) every machine keeps on its EFI partition. |
-| `packages.<system>.setup` | `treehouse-setup`, `treehouse-switch`, `treehouse-convert` (also on every treehouse machine's PATH). |
+| `packages.<system>.setup` | `treehouse-setup`, `treehouse-switch`, `treehouse-convert`, `treehouse-remove-old` (also on every treehouse machine's PATH). |
 | `apps.<system>.setup` | The one command that turns a fresh NixOS into a treehouse machine (section 2). |
 | `apps.<system>.convert` | Moves a running Debian/Ubuntu treehouse machine onto NixOS in place (section 7). |
 | `checks.<system>.*` | An evaluation check and the NixOS VM tests (section 9). |
@@ -114,10 +114,11 @@ waiting for a keyboard.
 
 | Mechanism | Setting | Catches |
 |---|---|---|
-| Boot counting (systemd-boot) | 3 tries per new version; the menu editor off | A new version that never proves healthy: the newest good one boots instead |
+| Boot counting (systemd-boot) | 3 tries per new version; the menu editor off | A new version that never proves healthy: the version that really started last boots instead |
 | Health gate (`treehouse-health-gate`) | Healthy = sshd listening **and** (Tailscale online **or** the default gateway answers). Up to 10 min | What "this version is good" means. An internet outage alone can't roll back a good version; a version with dead networking is never blessed |
 | Trial reboot | A trial boot that fails the gate reboots; a blessed one never does | Bad versions use up their tries by themselves |
 | Last good version | The gate records the version it blessed as its own boot entry (`system-profiles/last-good`), outside the count of versions kept | Ten quick changes between restarts can never push the last version that really booted off the menu |
+| Order after a failure (`treehouse-boot-order`, at every switch) | The new version has 3 tries; then the last good one. The versions installed in between without a restart stay in the menu without tries: picked by hand only. "Last good" is only ever a version that started; a wrong one is repaired before the menu is written | Hours of trying versions that never started, before the one that works |
 | Gate deadline | Trial boot: reboot if the gate hasn't started after 20 min | A unit that hangs forever before the system is up |
 | Early-boot deadline | The initrd must hand over within 20 min | Anything stuck before the real system starts |
 | Device waits | `systemd.default_device_timeout_sec=60`, also in the initrd | A disk that isn't there any more (the classic "waits forever for an old disk" boot) |
@@ -131,7 +132,8 @@ waiting for a keyboard.
 
 **A drive moved to another PC** comes up on NixOS by itself. The new PC's firmware has no boot entry for it, so it
 starts the removable path, which holds systemd-boot: the same menu, boot counting, health gate and fallbacks as
-on the old PC. Once NixOS is up, `treehouse-efi-fallback.service` creates the firmware entry ("treehouse NixOS",
+on the old PC. Behind the entry for systemd-boot there is a second one, for the copy on the removable path (made
+unless the firmware lists the drive itself): a damaged first file starts the copy. Once NixOS is up, `treehouse-efi-fallback.service` creates the firmware entry ("treehouse NixOS",
 `\EFI\systemd\systemd-boot*.efi` on this EFI partition) and puts it first; an existing entry is moved first
 only when it is missing from the boot order or an entry for the old system's loader (`converted.previousLoader`)
 is ahead of it. A `BootNext` is never touched. The copy is written next to the old file, read back from the disk
@@ -173,6 +175,12 @@ early boot) from private ranges (10/8, 172.16/12, 192.168/16, fe80::/10, fd00::/
 `firewall.lanSshFrom`. SSH is keys only everywhere, root included. NixOS reloads only its own nftables tables
 (`flushRuleset = false`), so Docker's and Tailscale's rules survive every switch. Docker publishes container
 ports on `127.0.0.1` unless a person names an address, so `docker run -p` doesn't open a port to every network.
+Some programs name every address themselves (the Supabase CLI), and a published port skips the input filter. So a
+second table, `treehouse-containers`, lets new connections to published ports in from this machine and Tailscale only,
+IPv4 and IPv6. `firewall.lanContainerPorts = [ 8123 ];` opens one to the private networks on purpose, and
+`firewall.containerPorts = false;` turns the table off. A switch applies it without touching Docker or open
+connections. An account's own Docker and `box serve` are ordinary programs: the first table covers them.
+Other accounts on the machine reach published ports through `127.0.0.1` either way.
 
 `treehouse-firewall-check` follows this table's input rules (never Tailscale's or Docker's) for a new SSH connection
 from Tailscale, or from the local network where Tailscale is off. `treehouse-switch` and the health gate ask it: a
@@ -333,7 +341,8 @@ requests never wait for the owner: a friend's package goes into their own profil
 
 **Problems for an agent.** `PROBLEM_AGENT=on` (off by default; `box problems on` sets it on all linked machines)
 replaces the routine part of that: a problem goes to one agent thread that fixes it, and the owner gets only
-emergencies and decisions. `box help problems` has the behavior, `lib/sbproblems.py` the limits. To fix it in Nix,
+emergencies and decisions: [messages.md](messages.md) lists every message there is. `box help problems` has the
+behavior, `lib/sbproblems.py` the limits. To fix it in Nix,
 set `services.treehouse.settings.PROBLEM_AGENT` on every machine.
 
 **Rolling the OS back doesn't roll treehouse's state back** (config migrations, drop-ins, records). Migrations
@@ -348,7 +357,10 @@ must stay readable by the version before, as they already must for the update ro
 3. switches, then checks for up to 5 minutes: sshd answering on port 22, the firewall still letting SSH in over
    Tailscale (3.3), Tailscale online or the gateway answering, the dashboard service running.
    With `--confirm` it also waits for `treehouse-switch confirm` from a **new** SSH connection (an agent on
-   another machine reconnecting), the proof that the machine is reachable from outside;
+   another machine reconnecting), the proof that the machine is reachable from outside. On that other machine run
+   `treehouse-switch confirm --on MACHINE`, best before the switch starts and in the background: it opens a new
+   connection for every try, waits for the new version, confirms it and says how it ended. (A connection shared with
+   other commands can end while the switch runs; then nobody confirms, and a good version is undone.)
 4. if the check fails, it sets the system profile back to the remembered version and switches to it, and
    records the failed one (automatic updates don't retry it);
 5. boot counting covers what only breaks at the next boot.
@@ -387,6 +399,13 @@ week old, or at once when the kernel, OpenSSH, OpenSSL, Docker or another packag
 changed. A failed test means no release, and GitHub mails whoever set the schedule. The next release from main
 must have at least as new packages: `release.py notes` refuses otherwise. The audit reports packages older than 3 weeks,
 whatever the reason (no release, updates off, a held update).
+
+**Removing treehouse.** First, as each account: `python3 -I /usr/lib/sharedbox/sbhooks.py remove` (treehouse's hooks in
+its Claude Code settings call programs that go away). Then take the module and `services.treehouse` out of the
+configuration and switch with `nixos-rebuild` (`treehouse-switch` goes too). Accounts, homes, `/etc/sharedbox` and
+`/var/lib/sharedbox` stay. Left over and safe to delete: `/etc/systemd/system.attached` (it
+also holds the group servers' units), `/usr/lib/sharedbox`, `/usr/share/sharedbox` and the links to them in `/usr/local/bin` and `/usr/local/sbin`. The module also set up the
+network, SSH, firewall and boot, so the configuration must cover those before treehouse goes.
 
 ## 7. Moving an existing treehouse machine onto NixOS
 
@@ -432,7 +451,7 @@ every failure lands in it. `treehouse-convert` does each step; each step can be 
    `converted.promoted = true` (from then on NixOS manages its firmware entry, and systemd-boot replaces the old
    loader on the EFI removable path, so the drive boots NixOS in any PC: section 3.1; the old loader's copy stays
    in `\treehouse\fallback-before-nixos`). The old system stays in the boot menu ("previous system") and on disk
-   under `/old-os` until someone removes it (its setuid programs, which get no more security fixes, don't work
+   under `/old-os` until `treehouse-remove-old` takes it off (7.2; its setuid programs, which get no more security fixes, don't work
    there). `undo` puts the old loader back on the removable path.
 
 The converted layout (root in a folder, shared folders bind-mounted, old ids) is generated into
@@ -441,7 +460,7 @@ The converted layout (root in a folder, shared folders bind-mounted, old ids) is
 ### 7.1 Legacy-BIOS machines (`converted.boot = "bios"`)
 
 A machine without UEFI keeps the old system's GRUB as its boot loader, and **nothing is ever written to an MBR or
-a `bios_grub` partition**. The /boot partition must be its own ext2/3/4 partition (GRUB writes its environment
+a `bios_grub` partition** (only `treehouse-grub-disk` does that, by hand: 7.3). The /boot partition must be its own ext2/3/4 partition (GRUB writes its environment
 block there); the root filesystem may be on LVM.
 
 - **Files:** NixOS keeps its kernels, initrds (with their secrets appended), the rescue system and its own GRUB
@@ -467,20 +486,86 @@ block there); the root filesystem may be on LVM.
 - **The old system as the fallback:** booted by the counter (stage 3) it holds its scheduled restarts for that
   boot (they would only go back into the failing NixOS) and tells the owner
   (`treehouse-nixos-fallback.service`, installed by `prepare`).
-- **On NixOS** treehouse never rebuilds GRUB's menu, startup images or anything else on /boot
-  (`sharedbox-recovery check`, `update_grub` and `sharedbox-tune` stop on NixOS); only `grub-editenv` and
-  `grub-script-check` are on the PATH. After writing to /boot, the journal is flushed (`fsfreeze`), because GRUB
+- **On NixOS** treehouse never rebuilds GRUB's menu, startup images or anything else on /boot; only
+  `grub-editenv` and `grub-script-check` are on the PATH. After writing to /boot, the journal is flushed (`fsfreeze`), because GRUB
   reads ext4 without it.
 - **Keep `UPDATE_BRANCH=release/2.4`** in `/etc/sharedbox/sharedbox.conf`: the file is shared with the old system,
   whose 2.4 updater would otherwise install main; NixOS's updater follows `nixos-v*` releases and ignores it.
 
+### 7.2 Taking the old system off (`treehouse-remove-old`)
+
+NixOS and the old system share one filesystem, mounted whole at `/old-os`: `/old-os/home` **is** `/home`, and
+`/nix` lies in `/old-os/nixos`. Nobody deletes there by hand. `treehouse-remove-old` (as root) does it in steps that
+can each be cut off and run again:
+
+| Step | What it does |
+|---|---|
+| `plan` | Lists what goes, what is kept, what stays and why, with sizes. Changes nothing |
+| `prepare`, then `treehouse-switch` | `converted.previousLoader` (`previousLinux`) leaves the configuration, so "previous system" leaves the boot menu. Legacy BIOS: also sets `converted.ownBootMenu`, so NixOS writes GRUB's whole menu |
+| `hold` | Renames the old system into `/old-os/treehouse-held` (same filesystem: instant, nothing copied); moves its loader off the EFI partition into the same folder and removes its firmware entry (legacy BIOS: its kernels, startup images and saved menus off /boot) |
+| restart, `check` | The version that booted passed its health gate, SSH and network are up, no new failed service, every shared folder is the same folder (inode) as before, two copies of the boot loader, two versions and the rescue system in the menu |
+| `undo` | Until `delete`: every file, permission, loader file and firmware entry back where it was |
+| `delete --yes` | Deletes the holding folder. Refused until `check` passes after a restart |
+
+- **Removed:** only names on a list in the program: `/usr`, `/boot`, `/nix`, swap files, `/bin`-like links, caches,
+  package databases. A name it doesn't know stays and is shown (`--keep NAME` moves it to the kept folder).
+- **Kept** in `/old-os/kept-from-old-system` (root only, with a README): `/etc`, root's files, `/usr/local`, logs,
+  mail, crontabs, `/var/backups`, databases, and everything in `/etc`, `/opt`, `/var` and `/var/lib` that isn't on the
+  list. That includes `/var/lib/containerd`: `prepare` shares `/var/lib/docker` with NixOS, but a Docker that kept its
+  images in containerd's store had them there, so containers made before the move have no image on NixOS.
+- **Refused**, by path and by inode: a mount in any process's view (containers too), a folder named in fstab, a unit
+  or `/etc/nixos`, a swap file in use, an open file, anything that contains or lies in one, another filesystem.
+  Links are never followed.
+- **What stays under `/old-os`** are the folders NixOS shares (homes, `/srv`, treehouse's, Docker's) and `nixos`.
+
+**What catches a machine that won't start, before and after:**
+
+| When | With the old system | Without it |
+|---|---|---|
+| A new version fails | 3 tries, then the last good version | The same |
+| Every version fails | The rescue system, by itself | The same |
+| The first loader file can't be read | The firmware's next entry: the old system | The firmware's next entry: systemd-boot's copy on the removable path (`treehouse-efi-fallback` keeps both the copy and the entry) |
+| Somebody at the keyboard, or one boot chosen from NixOS or the rescue system | The old system in the menu | Older NixOS versions and the rescue system |
+
+Lost: a second operating system whose kernel isn't on the EFI partition. It was never started by itself after a
+failed NixOS boot, only by hand or when the firmware couldn't start systemd-boot. An EFI partition that can't be read
+at all stopped both. The rescue system has no Wi-Fi (section 10): on a Wi-Fi-only machine it gives the versions
+another try after 30 minutes, but nobody can sign in to it.
+
+**On a legacy-BIOS machine** (`converted.ownBootMenu`), `/boot/grub/grub.cfg` is written by `treehouse-grub-entries`:
+
+| Try (`th_try`) | With the old system | Without it |
+|---|---|---|
+| 1 | The current version | The same |
+| 2, or not counted | The last good version | The same |
+| 3 | The old system | The rescue system, by itself; it restarts after 30 minutes when nobody signs in |
+| 4 | The old system's rescue stage | The last good version again |
+
+Without `entries.cfg` the menu still starts the rescue system. The GRUB in the disk's first sectors and its modules in
+`/boot/grub` stay the old system's: they don't change by themselves, need no updates to read this menu, and `hold`
+and `delete` leave them alone. Turning `ownBootMenu` off puts the old menu back while its copy is there.
+
+### 7.3 NixOS's own GRUB on the disk (`treehouse-grub-disk`, legacy BIOS, optional)
+
+Not needed to take the old system off. It replaces the last piece of it, the GRUB in the disk's first sectors, and it is
+the only treehouse program that writes there. Wrong bytes would need somebody at the machine, so each step is
+proven before the next:
+
+| Step | What it does | If it goes wrong |
+|---|---|---|
+| `build` | Makes the new GRUB as files in `/boot/nixos/loader` | Nothing on the disk's boot sectors changed |
+| `test`, restart | The GRUB on the disk starts the new one, for one boot | It hangs: switch the power off and on, the normal start is back |
+| `write DISK` | Only in a boot that came through exactly this new GRUB. Writes it into the free half of the BIOS boot partition, reads it back, then rewrites one sector, the disk's first | A power cut leaves the old GRUB or the new one, both whole |
+| restart, `status` | Shows which GRUB each disk starts and which disk the BIOS started | A disk that doesn't start needs somebody at the machine: another disk with GRUB, or a USB stick and `undo` |
+| `undo DISK` | Writes the old first sector back; the old GRUB is still in its half | |
+
+One disk at a time, with a restart in between, and with somebody able to reach the machine that day.
+
 ## 8. What the Debian/Ubuntu install did that NixOS does not
 
-From 3.0 treehouse is NixOS only. Debian/Ubuntu (and Arch) machines stay on the 2.4 line (branch `release/2.4`,
-plain `vX.Y.Z` tags, fixes only): their updater never sees a NixOS-line release (`nixos-vX.Y.Z`), so nothing fails
-at night, and main's `install.sh` run by hand there stops with one line before changing anything. Section 7 moves
-such a machine over.
-
+From 3.0 treehouse is NixOS only; section 7 moves an older machine over. Until then nothing fails there at night: its
+updater only looks at plain `vX.Y.Z` tags, never at `nixos-vX.Y.Z`, and `install.sh` run by hand stops with one line
+before changing anything.
 
 | On Debian/Ubuntu | On NixOS |
 |---|---|
@@ -504,6 +589,7 @@ such a machine over.
 | `eval-sample`, `eval-converted-bios`, `eval-converted-uefi` | A typical configuration, and those of machines moved in place, evaluate and build |
 | `vm-basics` | Boot blessed and recorded as last good, watchdog armed, firewall (private network SSH yes, other ports no, passwords no); the dashboard answers and a friend's account made at runtime survives a switch, a crash and a restart; kernel panic reboots, frozen PID 1 -> watchdog reset; the wired port has the `fq` queue and GRO forwarding; SSH to a machine in `BOXES` reuses one connection |
 | `vm-unreachable` | A version that can't reach its gateway reboots itself 3 times, then the last good one boots and is blessed |
+| `vm-never-started` | Four versions installed without a restart, the newest one bad, "last good" set wrong by hand, more versions than the menu keeps: 3 tries, then straight back to the version that had started |
 | `vm-missing-disk` | A version whose initrd waits for a missing disk reboots and falls back, and gets no nightly restart again |
 | `vm-hang` | A unit that hangs before the system is up: the deadline reboots, the last good version boots |
 | `vm-all-bad` | Every version bad -> the rescue entry boots by itself -> unclaimed, it gives the versions another try |
@@ -511,12 +597,17 @@ such a machine over.
 | `vm-switch` | `treehouse-switch` to a version that cuts SSH: switched back by itself |
 | `vm-firewall` | `treehouse-firewall-check`: a good firewall passes; one that drops SSH from Tailscale is switched back, and at boot falls back, although Tailscale's own table names `tailscale0`; turned off in the configuration it passes |
 | `vm-moved-drive` | A promoted machine whose removable path holds a shim + fbx64 stand-in for the old system: with empty NVRAM it lands on the old system (the bug); after a switch, empty NVRAM boots NixOS and the firmware entry is re-created; fbx64's entry ahead of it is moved back; the old system boots from the menu; a full EFI partition leaves the old loader intact |
+| `vm-remove-old` | A machine moved in place loses its old system: what is in use is refused; power cuts in `hold`, `undo` and `delete`; `undo` gives back every file, inode, loader file and firmware entry; a bad version still falls back; the first loader file gone: the firmware starts the copy; homes, `/data`, Docker's volumes and the Nix store byte for byte |
+| `vm-remove-old-bios` | The same on legacy BIOS with the root on LVM and the old GRUB on two disks: NixOS's own menu; a version that never gets reachable and a kernel GRUB can't load; the rescue system as the third try; a broken new GRUB costs a power cut; the new one tried, written, undone and written again with power cuts around the switching sector; the BIOS starting the other disk |
 | `vm-unit-suite` | The unit suite and the gate test pass when the owner runs them on a treehouse machine, and change none of its units |
 | `vm-builders` | Two machines, real `fed-sync`: an ordinary account's build runs on the bigger one and its result comes back, a failing build fails once, fetches stay, that account can't use the key or name a builder, a machine that dies during a build |
+| `vm-browsers` | Two machines, two accounts, a real Playwright and Chromium: the first run stays and prepares the other machine, the next one's browser runs there by treehouse's own choice and sees an app that is only here; one group with a limit, below other work; another account there can read nothing of it and nothing listens; a stopped run leaves nothing; six runs at once keep to the limit; a test runner blocked for 20 s; a page that needs too much memory; a machine that dies during a test |
+| `vm-browser-features` | 100 things a page can do or see (addresses, public to local requests, WebRTC, uploads, time zone, fonts, errors), with the browser here and there: every value the same but the listed ones |
 | `vm-backup` | Two linked machines, a second drive in one: a configuration from before BACKUP_AUTO stays as it was; a drive without room is refused; `box backup auto on --all` sets both ends up; snapshots, passing test restores with a database in use, the drive's password on the other machine; a drive that fills up stops the backups, a damaged repository fails the test restore |
 | `vm-emergency` | Three machines and a stand-in for Telegram: only the standby gets a copy of the bot's sign-in and it shows up nowhere else, the main machine dies and exactly one message goes out, from the standby; an emergency elsewhere and "back" are written into that message; off deletes the copy, also one on a machine that was off at the time |
 | `vm-workspaces` | Two machines, one agent at work on the other with its own service: a power cut there (also half way through a second start and a save) and one at home. Saved work is home before it, saving goes on after it, services come back when asked for, nothing is saved twice |
 | `vm-accounts` | The owner's servers run without a login; a friend sets up their own Docker, runs a container and reaches its published port, and all of it is back after a restart; containers are in the limited group, and a switch to a changed Docker unit stops none |
+| `vm-container-ports` | A container that publishes on every address, IPv4 and IPv6: a switch closes it to the home network without restarting Docker or cutting an open connection; this machine, Tailscale, other containers, an account's own Docker and outgoing traffic work as before; a port opened on purpose is reachable |
 | `vm-crash-log` | A machine without UEFI keeps a kernel crash's last lines over the restart |
 | `vm-rescue-image` | The rescue system boots from RAM: SSH with the key from the EFI partition, Tailscale's state copied, watchdog on; unclaimed, it gives the newest versions another try and reboots |
 

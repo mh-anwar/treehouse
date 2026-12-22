@@ -24,7 +24,7 @@ import sys
 import threading
 import time
 
-sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", "/usr/lib/sharedbox"))
+sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", os.path.dirname(os.path.realpath(__file__))))
 import sbcommon as sb  # noqa: E402
 import sbcheckq as q  # noqa: E402
 
@@ -157,7 +157,7 @@ class Daemon:
                     continue
                 d, _ = sbmulti.fetch_box(ip, port)
                 c = (d or {}).get("checks")
-                if isinstance(c, dict) and c.get("slots"):
+                if isinstance(c, dict) and c.get("slots") and not d.get("maintenance"):
                     n = c["slots"] - (c.get("holding") or 0) - (c.get("waiting") or 0)
                     if n > 0:
                         free.append((n, name))

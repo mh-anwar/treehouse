@@ -40,6 +40,8 @@ import shutil
 import subprocess
 import time
 
+import sbdistro
+
 V = 1
 REL = "records"
 SLOW_EVERY = 3600
@@ -837,7 +839,7 @@ def every_s(cfg):
 
 
 def change_key(cfg, me, role, public, boot_dir="/boot", laptops=()):
-    """Changes when the machine itself changes (a restart, a startup file or drive, its name, role, the machine
+    """Changes when the machine itself changes (a restart, another treehouse version, a startup file or drive, its name, role, the machine
     list) or an account's laptop reports do (`laptops`: account_laptops of each): then the record is made again at
     once instead of waiting for the day. Cheap: a few directory listings and those small files. The same report sent
     again only has a new time, which doesn't count."""
@@ -849,7 +851,7 @@ def change_key(cfg, me, role, public, boot_dir="/boot", laptops=()):
     except Exception:  # noqa: BLE001
         pass
     return "|".join((boot, slow_key(boot_dir), me, role, str(bool(public)), str(sorted((cfg.get("BOXES") or "").split())),
-                     str(cfg.get("BACKUP_DIR") or ""),
+                     str(cfg.get("BACKUP_DIR") or ""), sbdistro.nixos_commit(sbdistro.NIXOS_RUNNING),
                      hashlib.sha1(json.dumps(said, sort_keys=True).encode()).hexdigest()))
 
 
@@ -876,7 +878,8 @@ def collect(sb, cfg, me, role, state_dir, extra=None, now=None):
     except Exception:  # noqa: BLE001
         pass
     upd = sb.read_json(os.path.join(state_dir, "update.json"), {}) or {}
-    about["version"] = clean(upd.get("version") or upd.get("commit") or "", 40)
+    runs = sbdistro.running_version(upd)     # a release by its name, as long as it is what runs
+    about["version"] = clean(upd.get("version") if upd.get("version") and upd.get("commit_full") == runs else runs[:12], 40)
     hw = hardware(cpuinfo=_read("/proc/cpuinfo", 1 << 20), meminfo=_read("/proc/meminfo", 8192))
     dl = drives(_run(["lsblk", "-J", "-b", "-o", "NAME,PATH,TYPE,SIZE,MODEL,SERIAL,TRAN,ROTA,FSTYPE,UUID,PARTUUID,"
                                                  "LABEL,MOUNTPOINTS"]))

@@ -1,5 +1,6 @@
 """Problems on the machines, each handed to one agent thread (`box problems`; the logic is lib/sbproblems.py)."""
 
+import datetime
 import json
 import os
 import re
@@ -10,12 +11,12 @@ import sbcommon as sb
 import sbcrash
 import sbproblems
 from sbboxask import admin_request
-from sbboxcore import CFG, HOME, ME, fed_peers, fed_remote_json, fmt_ts, me_box
-from sbboxcrash import crash_source, crash_state_path, crash_t3
+from sbboxcore import CFG, HOME, ME, fed_remote_json, fmt_ts, me_box, projects_peers
+from sbboxcrash import archived, crash_source, crash_state_path, crash_t3
 from sbboxprojects import projects_t3_add
 from sbboxt3 import is_t3_owner
 
-RESULTS = {"fixed": "Fixed", "not-ours": "Not something to fix here", "needs-owner": "Needs you", "gone": "Went away"}
+RESULTS = {"fixed": "Fixed", "nothing": "Looked at, nothing was wrong", "not-ours": "Not something to fix here", "needs-owner": "Needs you", "gone": "Went away"}
 
 
 def state_path():
@@ -49,7 +50,7 @@ def write(path, text):
 
 def valid_run(r):
     return (isinstance(r, dict) and sbproblems.KEY_RE.fullmatch(str(r.get("key"))) and type(r.get("ts")) is int
-            and r.get("result") in (None, *RESULTS) and all(isinstance(r.get(k, ""), str) and len(r.get(k, "")) <= 400
+            and r.get("result") in (None, *RESULTS) and type(r.get("stopped", 0)) is int and all(isinstance(r.get(k, ""), str) and len(r.get(k, "")) <= 400
                                                             for k in ("thread", "said")))
 
 
@@ -60,8 +61,13 @@ def primary():
 
 def main_machine():
     """The main machine's name when it's another one, else ""."""
-    return "" if primary() else next((m for m in sorted(fed_peers()) if fed_remote_json(
-        m, "box _portal problem-list", timeout=60).get("main") is True), "")
+    return "" if primary() else next((m for m in sorted(projects_peers()) if remote(m, "problem-main").get("main") is True), "")
+
+
+def remote(machine, action, req=None, timeout=60):
+    """`box _portal ACTION` on another machine of theirs, whatever the last link pass said about it."""
+    return fed_remote_json(projects_peers().get(machine) or machine, f"box _portal {action}",
+                           None if req is None else json.dumps(req), timeout=timeout)
 
 
 def ask_root(req):
@@ -74,8 +80,38 @@ def ask_root(req):
 
 # ---------- what each machine answers (`box _portal problem-...`, over the person's own SSH) ----------
 
+BUSY = ("running", "waiting", "queued", "starting", "pending")
+STOPPED_S = 900   # a thread that hasn't moved for this long and isn't busy has stopped
+
+
+def note_stopped(now=None):
+    """Threads started here whose agent stopped without `box problems done` (it failed, ran out of its subscription,
+    forgot): marked, so the main machine doesn't wait for them."""
+    now, runs, changed = int(now or time.time()), my_runs(), False
+    for r in runs:
+        if r.get("result") or r.get("stopped") or not r["thread"] or not STOPPED_S < now - r["ts"] < 14 * 86400:
+            continue
+        got = crash_t3("thread", "show", r["thread"], "--json", timeout=30)
+        th = got.get("thread") if isinstance(got, dict) else None
+        if isinstance(th, dict) and (archived(th) or th.get("status") and th["status"] not in BUSY
+                                     and now - iso_ts(th.get("updatedAt")) > STOPPED_S):
+            r["stopped"], changed = now, True
+    if changed:
+        save(state_path(), {"runs": runs})
+
+
+def iso_ts(v):
+    try:
+        return datetime.datetime.fromisoformat(str(v).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return 0
+
+
 def problem_list():
     """federation: this machine's problems, and the threads started here."""
+    if sb.problem_agent(CFG):
+        note_stopped()
+        save(os.path.join(HOME, sbproblems.SEEN_REL), {"ts": int(time.time())})   # root's hourly check: somebody reads the list
     d = sb.read_json(sbproblems.LIST, {}) or {}
     return {"ok": True, "on": sb.problem_agent(CFG), "main": primary(),
             "problems": d.get("problems") or [] if sb.problem_agent(CFG) else [],
@@ -92,7 +128,7 @@ def problem_start(req):
         return {"ok": False, "error": "bad request"}
     names = {*sb.boxes(CFG), me_box()}
     p = dict(p, on=[m for m in p.get("on") or [] if m in names], seen_on=[m for m in p.get("seen_on") or [] if m in names])
-    if me_box() in p["on"] and p["kind"] != "note" and req.get("asked") is not True:
+    if me_box() in p["on"] and p["kind"] in sbproblems.UNFIT and req.get("asked") is not True:
         return {"ok": False, "error": "this machine has the problem itself"}
     try:
         text = sbproblems.render(p)
@@ -108,7 +144,7 @@ def problem_start(req):
     old = next((r for r in reversed(my_runs()) if r["key"] == key and r.get("thread")), None)
     got = crash_t3("thread", "show", old["thread"], "--json") if old else {}
     th = got.get("thread") if isinstance(got, dict) else None
-    tid = old["thread"] if isinstance(th, dict) and not th.get("archivedAt") else ""
+    tid = old["thread"] if isinstance(th, dict) and not archived(th) else ""
     msg = sbproblems.prompt(p, folder(key), os.path.join(HOME, sbcrash.RULES_REL, sbproblems.RULES), src, bool(tid))
     if tid:
         got = crash_t3("thread", "send", tid, msg, "--json")
@@ -143,8 +179,8 @@ def gather(st):
     last, so its threads still count toward the day's limit and nothing is started twice."""
     here = dict(problem_list(), machine=me_box())
     answers, st["off_on"] = {me_box(): here}, []
-    for peer in sorted(fed_peers()):
-        got = fed_remote_json(peer, "box _portal problem-list", timeout=60)
+    for peer in sorted(projects_peers()):
+        got = remote(peer, "problem-list")
         if isinstance(got, dict) and got.get("ok") and isinstance(got.get("problems"), list):
             answers[peer] = got
             if not got.get("on"):
@@ -181,7 +217,7 @@ def start_on(machine, p, asked=False):
            "agent": [crash["provider"], crash["model"]] if crash.get("provider") and crash.get("model") else []}
     if machine == me_box():
         return problem_start(req)
-    return fed_remote_json(machine, "box _portal problem-start", json.dumps(req), timeout=240)
+    return remote(machine, "problem-start", req, timeout=240)
 
 
 def problems_tick(now=None):
@@ -203,25 +239,22 @@ def problems_tick(now=None):
             room = {m: got.get(m, 0.0) for m in up}
         out = hand_over(problems[key], room, [r["machine"] for r in runs if r["key"] == key])
         if out.get("machine"):   # counts now; the machine's own list replaces this once it answers
-            st["machines"].setdefault(out["machine"], {"problems": [], "runs": []})["runs"].append(
-                {"key": key, "ts": now, "thread": str(out.get("thread") or "")})
+            run = {"key": key, "ts": now, "thread": str(out.get("thread") or "")}
+            st["machines"].setdefault(out["machine"], {"problems": [], "runs": []})["runs"].append(run)
+            runs.append(dict(run, machine=out["machine"]))
         if out["started"]:
             break
         held[key] = out["why"]   # another problem may have a machine that can take it
     save(view_path(), dict(st, merged=problems, ts=now, held=held))
+    for key, why in sbproblems.for_owner(problems, runs, now):
+        p = problems[key]
+        ask_root({"op": "tell", "key": key, "kind": p["kind"], "on": p["on"][0], "why": why, "since": p["since"]})   # root: once a month each
     return out
 
 
 def hand_over(p, room, before=()):
-    """Start the thread on the first machine that can, first the ones where it has a thread already (`before`). When
-    every machine has the problem, none may run its agent by itself: the owner is asked, once."""
-    everywhere = {*sb.boxes(CFG), me_box()}
-    if p["kind"] != "note" and everywhere <= set(p["on"]):   # only root knows whether it asked before
-        problem_ask({"key": p["key"], "on": me_box(), "text":
-                     f"{'Every machine has' if len(everywhere) > 1 else 'Your only machine has'} the same problem: "
-                     f"{sbproblems.LABELS[p['kind']]}. An agent would have to work on a machine that has it. Should one "
-                     f"start anyway? Tell any agent \"box problems start {p['key'][:6]}\"."})
-        return {"ok": True, "started": "", "why": "every machine has it: waiting for your yes"}
+    """Start the thread on the first machine that can, first the ones where it has a thread already (`before`). When no
+    machine can be trusted with it, nothing starts, and for_owner tells the owner."""
     why = "no machine without the problem answers now"
     for m in sorted(sbproblems.machines_for(p, room), key=lambda m: m not in before):
         got = start_on(m, p)
@@ -271,7 +304,8 @@ def show(v):
             if key == "waiting":
                 line += f": {P(r['why'])}"
             elif key == "working":
-                line += f": an agent on {r['agent_on']}, since {fmt_ts(r['started'])}"
+                line += (f": the agent on {r['agent_on']} stopped without finishing" if r["stopped"] else
+                         f": an agent on {r['agent_on']}, since {fmt_ts(r['started'])}")
             elif key == "fixed":
                 line += f": {RESULTS[r['result']]}" + (f". {P(r['said'])}" if r["said"] else "") \
                     + (" (still there)" if r["still"] else "")
@@ -307,7 +341,7 @@ def cmd_problems(a):
         if not text:
             sys.exit('Say what the owner has to decide: box problems ask KEY "one question"')
         req = {"key": key, "text": text, "on": me_box()}
-        res = problem_ask(req) if primary() else fed_remote_json(main, "box _portal problem-ask", json.dumps(req)) \
+        res = problem_ask(req) if primary() else remote(main, "problem-ask", req, timeout=90) \
             if main else {"ok": False, "error": "The main machine doesn't answer. Try again later."}
         if not res.get("ok"):
             sys.exit(res.get("error") or "That didn't reach the owner. Try again later.")
@@ -331,7 +365,7 @@ def cmd_problems(a):
     if primary():
         v = problem_view()
     else:
-        v = fed_remote_json(main, "box _portal problem-view", timeout=60) if main else {}
+        v = remote(main, "problem-view") if main else {}
     if not v.get("ok"):
         sys.exit("The main machine keeps this list and doesn't answer now.")
     if a.json:
@@ -348,7 +382,7 @@ def switch(a):
     said = [f"{me_box()}: {a.op}"]
     others = [n for n in sb.boxes(CFG) if n != me_box()] if not a.here else []
     for m in others:
-        got = fed_remote_json(m, f"box problems {a.op} --here --json", timeout=90)
+        got = fed_remote_json(projects_peers().get(m) or m, f"box problems {a.op} --here --json", timeout=90)
         said.append(f"{m}: " + (a.op if got.get("ok") else "didn't answer; run this again when it does"))
     if a.json:
         print(json.dumps({"ok": True, "machines": said}))
@@ -363,8 +397,8 @@ def done(a):
     runs = my_runs()
     key = full_key(a.key or "", [r["key"] for r in runs])
     said = sbproblems.clean(" ".join(a.text), 300)
-    if a.result not in ("fixed", "not-ours", "needs-owner") or not said:
-        sys.exit('Usage: box problems done KEY "one sentence" --result fixed|not-ours|needs-owner')
+    if a.result not in ("fixed", "nothing", "not-ours", "needs-owner") or not said:
+        sys.exit('Usage: box problems done KEY "one sentence" --result fixed|nothing|not-ours|needs-owner')
     next(r for r in reversed(runs) if r["key"] == key).update(result=a.result, said=said, done=int(time.time()))
     save(state_path(), {"runs": runs})
     print("Noted." + (" Ask the one thing you need: box problems ask " + key[:6] + ' "..."'
@@ -381,5 +415,6 @@ def status_line():
     return "Problems: " + ", ".join(parts) + " (box problems)" if parts else ""
 
 
-PORTAL_PROBLEMS = {"problem-list": lambda req: problem_list(), "problem-view": lambda req: problem_view(),
+PORTAL_PROBLEMS = {"problem-main": lambda req: {"ok": True, "main": primary()},
+                   "problem-list": lambda req: problem_list(), "problem-view": lambda req: problem_view(),
                    "problem-start": problem_start, "problem-ask": problem_ask}

@@ -25,6 +25,7 @@ Runs unprivileged (the sharedbox user). Stdlib asyncio, no dependencies.
 
 import asyncio
 import ipaddress
+import json
 import os
 import pwd
 import re
@@ -34,7 +35,7 @@ import time
 import urllib.parse
 from collections import deque
 
-sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", "/usr/lib/sharedbox"))
+sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", os.path.dirname(os.path.realpath(__file__))))
 import sbcommon as sb  # noqa: E402
 import sbshared  # noqa: E402  (read side only: the registry root writes, 0644)
 from sbwebassets import FAVICON  # noqa: E402
@@ -383,9 +384,47 @@ def opened_as_page(headers):
     return not dest or dest[0].strip().lower() == "document"
 
 
+T3_THREAD_RE = re.compile(r"/[0-9a-f-]{36}/[A-Za-z0-9:._%-]{1,300}")  # T3's page for one thread: /ENVIRONMENT/THREAD
+
+
 def has_t3_session(headers):
     """Does the browser carry a T3 Code session cookie (t3_session_<id>)? Without one T3 asks for a pairing token."""
     return any(p.strip().startswith("t3_session_") for v in values(headers, "cookie") for p in v.split(";"))
+
+
+_t3_cookie = {}  # (host, port) -> the name of that T3's session cookie
+
+
+async def paired_with(headers, host, port):
+    """Is this browser paired with the T3 at host:port? Each T3 names its cookie after its own identity, so one from another T3
+    that this address opened before (it moved, or OWNER_SITE_T3 changed) doesn't count. A T3 that doesn't say (asleep, older): any
+    T3 cookie does. A name that doesn't match is always asked for again, so a T3 with a new identity isn't refused."""
+    if not has_t3_session(headers):
+        return False
+    name = _t3_cookie.get((host, port))
+    if name and has_cookie(headers, name):
+        return True
+    writer = None
+    try:
+        async with asyncio.timeout(3):
+            reader, writer = await asyncio.open_connection(host, port)
+            writer.write(f"GET /api/auth/session HTTP/1.0\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n".encode())
+            await writer.drain()
+            body = (await reader.read(1 << 16)).partition(b"\r\n\r\n")[2]
+            while chunk := await reader.read(1 << 16):
+                body += chunk
+                if len(body) > 1 << 16:
+                    break
+        name = json.loads(body[body.index(b"{"):body.rindex(b"}") + 1])["auth"]["sessionCookieName"]
+        if not re.fullmatch(r"t3_session_[A-Za-z0-9_-]{1,64}", name):
+            return True
+    except (OSError, asyncio.TimeoutError, ValueError, KeyError, TypeError):
+        return True
+    finally:
+        if writer:
+            writer.close()
+    _t3_cookie[(host, port)] = name
+    return has_cookie(headers, name)
 
 
 def cf_user(email):
@@ -682,7 +721,17 @@ async def handle_request(reader, writer, head, peer):
             if not has_t3_session(headers):
                 # this browser isn't paired with their T3 yet: pair it for them (sharedbox-web /_box/open)
                 return await redirect(writer, "/_box/open")
+        elif method == "GET" and not upgrade and T3_THREAD_RE.fullmatch(raw_path) and opened_as_page(headers) \
+                and not has_t3_session(headers):
+            return await redirect(writer, "/_box/open")  # a link to one thread (History) in a browser T3 doesn't know yet
         host, port = backend_for(user)
+        # paired, but with another T3 than the one this address opens now: a page load (also a tab left open) pairs it anew,
+        # instead of ending on T3's "paste a pairing token" screen. /pair is where that pairing itself happens
+        page_load = raw_path == "/" or (opened_as_page(headers) and values(headers, "sec-fetch-dest")
+                                        and not re.match(r"/(?:pair|api)(?:/|$)", raw_path))
+        if (host and method == "GET" and not upgrade and page_load and has_t3_session(headers)
+                and not await paired_with(headers, host, port)):
+            return await redirect(writer, "/_box/open")
         if not host:
             return await refuse(writer, 502, "Not available", "This machine can't reach your T3 right now. "
                                 "Try again in a minute; if it keeps happening, tell the owner.")

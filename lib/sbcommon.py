@@ -228,12 +228,10 @@ DEFAULTS = {
     # another T3 of the owner's account for the public site to open and sign in to instead: its port and its home folder,
     # "3775 /home/old" (a T3 that moved here from another machine). The one on OWNER_T3_PORT stays as it is. Empty: that one
     "OWNER_SITE_T3": "",
-    # the owner's "Update treehouse" button installs the latest commit of UPDATE_BRANCH from this git checkout
+    # this machine's checkout of treehouse, if it has one: where the owner's crash fixer works (lib/sbcrash.py)
     "UPDATE_SOURCE": "",
-    "UPDATE_BRANCH": "main",
-    # every night ~02:30 install the newest release (vX.Y.Z tag) of UPDATE_SOURCE's origin when it moved forward:
-    # tested first, checked after, the previous version put back if anything fails (lib/sharedbox-update).
-    # 0 = only the button. UPDATE_FOLLOW=nightly: nightly test releases too; =branch: every new commit of origin/UPDATE_BRANCH
+    # every night ~02:30 the newest release on GitHub when it is newer (lib/sharedbox-update). 0 = only the owner's
+    # "Update treehouse" button. UPDATE_FOLLOW=nightly: the nightly test releases of main too
     "AUTO_UPDATE": "1",
     # automatic backups (lib/sbbackupauto.py). Empty = nobody chose, the same as off: a machine from before this
     # setting keeps what it has. New installs start with "on" (etc/sharedbox.conf)
@@ -272,6 +270,7 @@ DEFAULTS = {
     "CHECK_SLOTS": "auto", "CHECK_HOLD_MAX_MIN": "30",
     # checks that run on another machine by themselves when that gave the same result sooner (lib/sbroute.py):
     # any of "pure" (type checks, lints) and "test"; "off" = none
+    "BROWSER_SLOTS": "auto",
     "ROUTE_CHECKS": "pure test",
     # a T3 on an older version than the box's restarts once nothing has run in it for this many minutes
     "T3_RESTART_QUIET_MIN": "20",
@@ -890,7 +889,7 @@ def size_text(n):
 GLOSSARY = (
     ("Machine", "A computer treehouse runs on, called by its name (for example {machine}). Each machine has its own "
                 "memory and disk, and your files stay on the machine where they were made."),
-    ("Dashboard", "This website. Its tabs are Home, Messages, Servers, Machines and Account."),
+    ("Dashboard", "This website. Its tabs are Home, Messages, History, Servers, Machines and Account."),
     ("T3", "The chat app where you talk to your AI agent. Open it in this browser with Open T3, or use the T3 app on "
            "your phone or laptop (it's called T3 Code in the app stores)."),
     ("AI account", "Your own Claude, ChatGPT or Google subscription. Agents use it to think. You need only one, and "
@@ -1287,6 +1286,34 @@ def tree_of(root, procs):
             out.append(p)
             todo += kids.get(p, [])
     return out
+
+
+SHELLS = {"bash", "sh", "zsh", "fish", "dash"}
+
+
+def program_of(root, procs):
+    """What a command (a shell, usually) runs right now, by name: the newest program below it that isn't a shell."""
+    names = [procs[p][1] for p in sorted(tree_of(root, procs)) if procs[p][1] not in SHELLS]
+    return printable(names[-1] if names else procs[root][1] if root in procs else "")[:40]
+
+
+def argv_of(pid):
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return [a.decode(errors="replace") for a in f.read(4096).split(b"\0")[:-1]]
+    except OSError:
+        return []
+
+
+def session_age(pid):
+    """(the session a process belongs to, seconds since it started), (0, 0) when it's gone."""
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            st = f.read().rsplit(")", 1)[1].split()
+        with open("/proc/uptime") as f:
+            return int(st[3]), max(0, float(f.read().split()[0]) - int(st[19]) / _CLK_TCK)
+    except (OSError, ValueError, IndexError):
+        return 0, 0
 
 
 def busiest_program(root, seconds=2.0):

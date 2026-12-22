@@ -701,7 +701,7 @@ def prepare(a):
 
     say("no scheduled restarts while the machine moves (REBOOT_HOLD_UNTIL, 7 days; promote or undo ends it)")
     hold = (datetime.datetime.now() + datetime.timedelta(days=7)).strftime("%Y-%m-%d %H:%M")
-    sh(["python3", "-c", "import sys; sys.path.insert(0, '/usr/lib/sharedbox'); import sbcommon as sb; "
+    sh(["python3", "-I", "-c", "import sys; sys.path.insert(0, '/usr/lib/sharedbox'); import sbcommon as sb; "
         f"sb.set_config({{'REBOOT_HOLD_UNTIL': '{hold}'}}); sb.reboot_hold_reconcile(sb.load_config())"])
 
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -1146,6 +1146,11 @@ def promote(force=False):
     say("NixOS is first in the boot order; apply the config change with: treehouse-switch")
 
 
+def old_system_gone():
+    """treehouse-remove-old moved the old system aside (or deleted it): nothing here may lead back to it."""
+    return bool(read_text("/var/lib/treehouse/remove-old.json"))
+
+
 def end_move_hold():
     """prepare held the scheduled restarts for the move (REBOOT_HOLD_UNTIL, 7 days); promote and undo end it (both
     die() before this on failure). Best effort: on NixOS and on the old system alike."""
@@ -1204,6 +1209,12 @@ def main():
     ap.add_argument("--bind", action="append", help="prepare: another folder NixOS shares with the old system")
     ap.add_argument("--force", action="store_true", help="promote: without 2 healthy boots")
     a = ap.parse_args()
+    if (a.action == "undo" or (a.action, a.what) == ("next-boot", "loader")) and old_system_gone():
+        die("the old system isn't on this machine any more (treehouse-remove-old status); `treehouse-remove-old undo` "
+            "brings it back as long as it isn't deleted")
+    if a.action == "undo" and "written by NixOS" in read_text(GRUB_CFG)[:400]:
+        die("the boot menu is NixOS's own: put the configuration treehouse-remove-old prepare saved back "
+            "(/etc/nixos/treehouse.nix.before-remove-old), run treehouse-switch, then this again")
     if a.action == "harden":
         return harden()
     if a.action == "clear":

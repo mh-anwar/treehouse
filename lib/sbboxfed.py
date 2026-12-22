@@ -68,18 +68,24 @@ def fed_link_peer(peer, ip, home, notes, me="", force=False):
     # T3: link the other box's T3 into this one (each box does this, so the link goes both ways)
     if shutil.which("t3") and t3_ports():  # friends, and the owner once their T3 runs under `box t3`
         out["t3"] = fed_link_t3(peer, ip, st, notes, me, force)
-    there = {k: v.get("ok") for k, v in (st.get("logins") or {}).items()}
+    out.update(fed_peer_view(st))
+    if isinstance(st.get("account_groups"), dict):
+        out["account_groups"] = {k: v for k, v in st["account_groups"].items() if k in ACCOUNT_FILES
+                                 and isinstance(v, str) and (v == "" or GROUP_RE.fullmatch(v))}
+    out["claude_own"] = bool(st.get("claude_own"))
+    if isinstance(st.get("claude_group"), str):
+        out["claude_group"] = st["claude_group"]
+    return out
+
+
+def fed_peer_view(st):
+    """What this account remembers of another machine, from its `box _portal status`: which sign-ins are done there."""
+    out, there = {}, {k: v.get("ok") for k, v in (st.get("logins") or {}).items()}
     out["missing_logins"] = [k for k in ("claude", "codex") if portal_logged_in(k) and there.get(k) is False]
     out["logins"] = {k: bool(v) for k, v in there.items() if k in PEER_LOGINS + ("claude", "gh", "antigravity")}
     acc = st.get("accounts") if isinstance(st.get("accounts"), dict) else {}
     out["accounts"] = {k: v for k, v in acc.items() if k in ACCOUNT_KEYS and isinstance(v, str)
                        and (EMAIL_RE.fullmatch(v) or v == "an API key")}
-    out["claude_own"] = bool(st.get("claude_own"))
-    if isinstance(st.get("claude_group"), str):
-        out["claude_group"] = st["claude_group"]
-    if isinstance(st.get("account_groups"), dict):
-        out["account_groups"] = {k: v for k, v in st["account_groups"].items() if k in ACCOUNT_FILES
-                                 and isinstance(v, str) and (v == "" or GROUP_RE.fullmatch(v))}
     return out
 
 
@@ -325,16 +331,26 @@ def cmd_fed_user(a):
             if not (sb.BOX_NAME_RE.fullmatch(str(peer)) and sb.BOX_IP_RE.fullmatch(str(ip))):
                 continue
             if req.get("only_t3"):  # `box friends relink`: T3 links only, nothing else in the account
-                if fed_ssh(peer, "true", timeout=20).returncode != 0:
+                peers[peer] = {"ssh": fed_ssh(peer, "true", timeout=20).returncode == 0}
+                if not peers[peer]["ssh"]:
                     notes.append(f"can't ssh to {peer}")
-                elif shutil.which("t3") and t3_ports():
-                    fed_link_t3(peer, ip, fed_remote_json(peer, "box _portal status", timeout=60), notes,
-                                str(req.get("self") or ""), bool(req.get("force", True)))
+                    continue
+                st = fed_remote_json(peer, "box _portal status", timeout=60)
+                if req.get("note") and st.get("logins"):
+                    peers[peer].update(fed_peer_view(st))
+                if shutil.which("t3") and t3_ports():
+                    fed_link_t3(peer, ip, st, notes, str(req.get("self") or ""), bool(req.get("force", True)))
                 continue
             peers[peer] = fed_link_peer(peer, ip, bool(req.get("home")), notes, str(req.get("self") or ""),
                                         bool(req.get("force")))
-        if not req.get("only_t3"):
+        if req.get("only_t3") and req.get("note"):   # the owner: which machines answer and what is signed in there, never
+            # a copy of a sign-in; who shares a subscription stays as it was chosen
+            old = (sb.read_json(FED_STATE, {}) or {}).get("peers") or {}
+            for peer, v in peers.items():
+                was = old.get(peer) if isinstance(old.get(peer), dict) else {}
+                peers[peer] = {**{k: was[k] for k in ("account_groups", "claude_group", "claude_own") if k in was}, **v}
+        if not req.get("only_t3") or req.get("note"):
             sb.write_json(FED_STATE, {"ts": int(time.time()), "self": req.get("self"), "peers": peers}, mode=0o600)
-        print(json.dumps({"ok": True, "notes": notes}))
+        print(json.dumps({"ok": True, "notes": notes, "away": sorted(p for p, v in peers.items() if not v.get("ssh"))}))
     else:
         print(json.dumps({"ok": False, "error": "unknown action"}))

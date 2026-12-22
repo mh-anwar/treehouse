@@ -44,3 +44,5 @@ jobs:
         run: nix build -L --no-link .#checks.x86_64-linux.vm-emergency
       - name: an agent's workspace on another machine survives a power cut on either side
         run: nix build -L --no-link .#checks.x86_64-linux.vm-workspaces
+      - name: ports that containers publish are closed to the home network, open over Tailscale
+        run: nix build -L --no-link .#checks.x86_64-linux.vm-container-ports

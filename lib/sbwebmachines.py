@@ -69,6 +69,7 @@ def box_summary():
     d["mem_avail_b"] = b["mem_avail"]
     import sbmulti
     d.update(sbmulti.session_numbers(sb, CFG))   # agent sessions, and whether a person is using this machine now
+    d["maintenance"] = sbmulti.in_maintenance(sb, name, here=True)
     # every account's T3 Code version and state (the janitor tick's t3.json): the owner's Machines card shows drift
     t3s = sb.read_json(sb.T3_STATE, {}) or {}
     d["checks"] = sbcheckq.checks_summary(sbcheckq.read_state())
@@ -116,7 +117,7 @@ def clean_summary(d):
     out.update((k, num(d.get(k), 0, 100)) for k in sb.PRESSURE)
     out["load5"] = num(d.get("load5"), 0, 1e5)
     out["mem_avail_b"], out["agents"] = num(d.get("mem_avail_b"), 0, 1 << 60), num(d.get("agents"), 0, 1e5)
-    out["person"] = d.get("person") is True
+    out["person"], out["maintenance"] = d.get("person") is True, d.get("maintenance") is True
     ncpu = num(d.get("ncpu"), 1, 4096)
     out["ncpu"] = int(ncpu) if ncpu else None
     out["level"] = d.get("level") if d.get("level") in ("calm", "moderate", "busy") else ""

@@ -164,23 +164,18 @@ shallow 5 s / 18 MB.
 @@ recovery
 (owner) Nobody should ever have to go to a machine. What treehouse does by itself (full design:
 /usr/share/sharedbox/recovery.md):
-- Before every restart (scheduled, after updates, net-guard's, even a manual `reboot`) the startup chain is checked:
-  every disk the startup image waits for exists, every fstab mount can succeed, GRUB's entries point at real files.
-  What can be repaired is (rebuilt startup image, GRUB menu, a missing disk made optional); a scheduled restart that
-  still wouldn't come back is skipped and the owner told.
-- No startup can hang: the startup image restarts after 10 minutes, the system after 20 when SSH and Tailscale
-  still aren't up (3 in emergency mode), a panic after 10 s, a freeze through the hardware watchdog. Each failed start
-  moves GRUB to the next entry: safe mode (generic startup image, optional mounts, fsck repairs), the previous kernel,
-  rescue mode (only network, SSH, Tailscale; after 6 hours with nobody logged in it tries a normal start again), then,
-  with recovery SSH on, startup-image rescue (network and recovery SSH, the disk not mounted). The owner hears which.
-  A normal start uses the GRUB default you chose (with none chosen, the newest kernel's own entry, never a broken hand-written one that sorts first); RECOVERY=off (or RECOVERY_BOOT=off) switches all of this off.
+- A new system version gets 3 tries to start healthy (SSH up, and Tailscale online or the router answering). One that
+  doesn't is left behind and the last good version starts instead; with none left, a small rescue system starts from
+  memory (network, SSH, Tailscale) and gives the versions another try after 30 minutes without a sign-in.
+- No startup can hang: every stage has a deadline after which it restarts, a panic restarts after 10 s, a freeze
+  through the hardware watchdog.
 - The machines watch each other: one that drops off, or doesn't come back from a restart, is probed on every path,
   woken, and repaired over recovery SSH when it answers on the LAN. Only if it still isn't back after its own
   fallbacks had their time (40 minutes) does the owner hear, once, in the main machine's inbox (and Telegram), with
   a "Machine trouble" thread in the owner's T3 where an agent starts fixing it (by email too when the main machine is
   the one down); a back note follows only that alert.
 - Planned work (reinstalling a machine, moving it to another OS, new hardware): on that machine, first
-  `box maintenance on [--hours N] [--why "new disk"]`. The other machines then don't alert, wake, repair or wait for
+  `box maintenance on [--hours N] [--why "new disk"]`. The other machines then send it no new work and don't alert, wake, repair or wait for
   it, and its own scheduled restart and nightly update wait. Without `--hours` the mark ends by itself once the
   machine is back and has been up 20 minutes (or after 24 hours); with `--hours` it lasts exactly that long.
   `box maintenance off` ends it now, `box maintenance` shows every mark (who set it, when, why, until when).
@@ -255,6 +250,9 @@ Headless browsers work without root (system libraries are installed). Never ask 
   A real Chrome: `npx -y @puppeteer/browsers install chrome@stable --path ~/.local/share/chrome`.
 - Always launch with `--no-sandbox` (this kernel blocks Chrome's sandbox for normal users) and headless
   (`--headless=new` for Selenium); add `--disable-dev-shm-usage`. `xvfb-run` if something insists on a display.
+- Where the owner turned it on (`browser` in ROUTE_CHECKS), the headless Chromium of a Playwright test may run on another
+  machine while your app stays here; nothing to change. A test that lost its browser says so: run it again.
+  `box route browsers off` keeps yours here, `TREEHOUSE_ROUTE=local CMD` one run's.
 - Reuse one browser and close pages; leaked Chrome processes eat your RAM limit.
 - If Chrome still won't start, `ldd <chrome> | grep "not found"` and `box install` those exact packages.
 
@@ -342,7 +340,9 @@ account. SSH goes through the public site (Cloudflare), so the laptop needs no T
 - Anything else (a config change, a device group like kvm, a higher process limit): `box request "<plain words>"`,
   with what you need and why. The request agent reads it within minutes: it makes reasonable changes that affect
   only you, says when something is already set up, declines what would touch the machine's security or other
-  people (with what to do instead), and passes the rest to the owner. It never grants admin rights.
+  people (with what to do instead), and passes the rest to the owner. It never grants admin rights. While `box problems`
+  is on, the owner is asked only about money, a friend's access, deleting something or a real risk; anything else the
+  agent settles itself, and what didn't work is tried again three times within a day and a half.
 - `box request status` lists yours with their state. When it's answered, `box status` shows it.
 - Something about the machine itself slowed you down or broke: `box issue "<what> | <workaround> | <cost>"` (not
   for bugs in the user's code). `box issues` lists what this account logged. The user can turn these notes off:
@@ -482,6 +482,8 @@ Machines are often out of reach, so the network comes back by itself; nobody nee
   re-applies the config after 2 min, restarts the network service and Tailscale (and re-plugs a wedged dongle in
   software) after 5 min, and reboots only after 20 min with no working link, at most once every 6 hours and never
   during a package install. The owner can change the minutes (NET_GUARD_* in sharedbox.conf).
+- A Wi-Fi adapter that hangs beside a link that works is restarted after 5 min and re-plugged in software after 10
+  (USB ones, 3 times at most until it has worked for an hour), never the one that carries the traffic. One that stays down is listed in `box problems`.
 - `box tune` shows the links, whether Wi-Fi works with any dongle, and net-guard's state and last action;
   `sharedbox-netguard status` the details; `box telemetry` lists what net-guard did (net_guard events).
 - You can't change the network (no sudo, and a mistake cuts the box off). If `box tune` says net-guard rebooted the
@@ -847,6 +849,10 @@ in `~/me/agents.db` (SQLite). `~/me/AGENTS.md` describes the tables; `~/me/queri
 (slowest sessions, where tool time went, failing commands, usage).
 - `box me stats`, `box me search WORDS` (`--thinking` to include the agents' reasoning), `box me sql "SELECT ..."`
   (read-only, `--json`).
+- To find and reopen an old chat: `box me chats [WORDS]` (the chats your user had; `--agents` adds the ones agents
+  started, `--project NAME`), `box me prompts [WORDS]` (what they typed), `box me show CHAT` (one chat as text: prompts
+  and answers, `--full` for every step). The dashboard's History tab shows the same; its "Continue in a new chat" gives a
+  prompt that starts with `box me show`.
 - Kept fresh automatically every ~15 minutes on every machine; now: `box me ingest`, `box me pull`.
   A second home folder of the same account (a T3 that moved here and kept its old one) is read too when the owner's
   `ME_MORE_HOMES` in `/etc/sharedbox/sharedbox.conf` names it.
@@ -874,6 +880,17 @@ in `~/me/agents.db` (SQLite). `~/me/AGENTS.md` describes the tables; `~/me/queri
 - `box me hidden`: which secrets were hidden (kind, where, when last seen, and the file that still holds it), never a value.
   `box me clean` hides them in history saved before this existed: it builds a new database next to the old one, compares every
   row, then swaps (about 15 minutes per GB, 4 GB of free disk per GB; stop and start it as you like; `--check` changes nothing).
+- `box me share`: chats the person can give to somebody else. Without a session it lists some to pick from (`--project`, `--days`,
+  `--search`); the person picks, then `box me share SESSION SESSION` makes a draft and a preview in `~/me/sessions-to-share`. It never
+  sends anything.
+  - Give them **a link they can open on their own device**, never only a path: in T3 Code a Markdown link with the preview's full path
+    opens it; anywhere else show them the preview's text.
+  - **Never give the yes yourself.** Only after the person has seen this preview and said yes: `box me share --yes DRAFT`. `--drop DRAFT` deletes it, finished files too.
+  - In the files, one per chat: what was said, and each tool call's time, never its output. Most code blocks, tables and pasted text are
+    left out (`--with-quotes` keeps them); a log or list pasted without any marks stays. Names, places, numbers and keys are replaced where they are recognised. **Some are always
+    missed**: say so, and don't share work for customers or a company this way.
+- `box me private SESSION | --project FOLDER | --word NAME` (`--off` undoes it): never shared, on all their machines. A project counts by
+  its name, whichever home folder or worktree it is in. It says how many sessions each mark covers; 0 is a typing mistake.
 - Never copy their prompts off the machine or into other people's places.
 
 @@ telemetry
@@ -935,7 +952,12 @@ problem; it fixes the machine's settings (with a way back) or treehouse itself (
 The owner gets a message only for an emergency, or for a decision only they can make. No weekly report, no digest, no
 "restarted by itself", and messages about something that is over are marked done.
 - `box problems`: needs you, being worked on, waiting, done lately; `--json`. `box status` has one line about it.
-- At most 3 threads a day over all machines; the same problem at most once a week, in the same thread, 3 times in all.
+- What the security check finds goes there too, one problem per cause. An emergency (a full or failing disk, no backup
+  for a day, a hole being attacked, signs of a break-in) is first in line. Its agent asks the owner at once when only a
+  person can act. The owner also hears when no agent could start for an hour, or the agent failed or gave up.
+- A machine that is off gets an agent first; the owner hears after two hours. Package requests are decided by an agent
+  (`box help requests`): the owner is asked only about money, a friend's access, deleting something or a real risk.
+- At most 3 threads a day over all machines, and 3 more for emergencies; the same problem at most once a week, in the same thread, 3 times in all.
 - `box problems start KEY`: start one now, also on a machine that has the problem (on the main machine; the owner asked).
 - For the agent in the thread: `box problems done KEY "one sentence" --result fixed|not-ours|needs-owner`, and at most
   once per problem `box problems ask KEY "one question"`. Its rules: `~/.local/share/treehouse/crash-review/PROBLEMS.md`.

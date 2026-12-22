@@ -1,7 +1,6 @@
 """net-guard (sharedbox-netguard): the decision logic (simulated network states -> actions, the reboot rate limit,
-no reboot during dpkg, a new boot resets an outage), parsing (wpa blocks, netplan splitting, sysfs links, /proc
-package locks), the telemetry hook, the `box tune` checks, and the shipped units/rules. Stdlib only (PyYAML if
-present), no root, no network.
+no reboot during an update, a new boot resets an outage), parsing (sysfs links, processes of an
+update), the telemetry hook, the `box tune` checks, and the shipped units/rules. Stdlib only, no root, no network.
     python3 -m unittest tests.test_netguard -v"""
 
 import importlib.machinery
@@ -10,6 +9,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIB = os.path.join(ROOT, "lib")
@@ -32,7 +32,7 @@ CFG = {"on": True, "t1": 120.0, "t2": 300.0, "t3": 1200.0, "reboot_every": 6 * 3
 
 
 def obs(path_ok=True, ts="ok", **kw):
-    o = {"path_ok": path_ok, "ts": ts, "wifi_expected": False, "wifi_ok": False, "dongle_state": "",
+    o = {"path_ok": path_ok, "ts": ts, "wifi": {}, "dongle_state": "",
          "pkg_busy": False, "boot_id": "b1"}
     o.update(kw)
     return o
@@ -161,16 +161,6 @@ class Decide(unittest.TestCase):
         out, _ = self.run_outage(330, obs(path_ok=False, ts="down", dongle_state="gone"))
         self.assertEqual(out, [(120, ["reconfigure"]), (300, ["restart"])])
 
-    def test_dead_wifi_beside_working_cable_is_fixed_in_the_background(self):
-        o = obs(wifi_expected=True, wifi_ok=False)
-        st, got = {"boot_id": "b1"}, []
-        for t in range(0, 4000, 30):
-            acts, st = ng.decide(o, st, 10_000 + t, CFG)
-            got += [(t, a) for a in names(acts)]
-        self.assertEqual(got, [(300, "wifi_fix"), (2100, "wifi_fix"), (3900, "wifi_fix")])  # then every 30 min
-        acts, st = ng.decide(obs(wifi_expected=True, wifi_ok=True), st, 20_000, CFG)
-        self.assertIsNone(st["wifi_down_since"])
-
     def test_threshold_zero_turns_a_step_off(self):
         st, got = {"boot_id": "b1"}, []
         for t in range(0, 600, 30):
@@ -191,40 +181,102 @@ class Decide(unittest.TestCase):
         self.assertEqual((c["t1"], c["t2"], c["t3"], c["reboot_every"], c["on"]), (60, 300, 30, 6 * 3600, True))
 
 
+class Spares(unittest.TestCase):
+    """A Wi-Fi adapter that hangs beside one that works: the machine is online, so nothing else notices."""
+    GOOD, HUNG = {"ok": True, "usb": ""}, {"ok": False, "usb": "2-1"}
+
+    def run_for(self, seconds, o, st=None, start=10_000):
+        st, got = dict(st or {"boot_id": "b1"}), []
+        for t in range(0, seconds + 1, 60):
+            acts, st = ng.decide_spares(o, st, start + t, CFG)
+            got += [(t // 60, name, iface) for name, iface, _ in acts]
+        return got, st
+
+    def test_restarted_then_replugged_three_times_then_left(self):
+        o = obs(wifi={"wlan0": self.GOOD, "wlan1": self.HUNG})
+        got, st = self.run_for(5 * 3600, o)
+        self.assertEqual([g for g in got if g[1] == "spare_reset"], [(m, "spare_reset", "wlan1") for m in (10, 40, 70)])
+        self.assertEqual(got[0], (5, "wifi_fix", "wlan1"))
+        self.assertNotIn("wlan0", [g[2] for g in got])
+        acts, st = ng.decide_spares(obs(wifi={"wlan0": self.GOOD, "wlan1": self.GOOD}), st, 30_000, CFG)
+        self.assertEqual([a[0] for a in acts], ["spare_back"])
+        for t in range(30_000, 30_000 + 3660, 60):
+            _, st = ng.decide_spares(obs(wifi={"wlan1": self.GOOD}), st, t, CFG)
+        self.assertEqual(st["spares"]["wlan1"], {"worked": 33_600})      # worked for an hour: it starts afresh
+
+    def test_one_that_hangs_again_and_again_isnt_replugged_for_ever(self):
+        def day(works_for):
+            """A day of an adapter that hangs until it is re-plugged, and again `works_for` minutes later."""
+            st, resets, works_until = {"boot_id": "b1"}, 0, 0
+            for minute in range(24 * 60):
+                ok = minute < works_until
+                acts, st = ng.decide_spares(obs(wifi={"wlan0": self.GOOD, "wlan1": self.GOOD if ok else self.HUNG}),
+                                            st, 10_000 + minute * 60, CFG)
+                if "spare_reset" in [a[0] for a in acts]:
+                    resets, works_until = resets + 1, minute + 1 + works_for
+            return resets
+        self.assertEqual(day(2), 3)             # never steady: three tries, then it is left and reported
+        self.assertGreater(day(120), 5)         # two good hours each time: every hang is a new one
+
+    def test_only_its_own_supplicant_is_restarted(self):
+        ran = []
+        with mock.patch.multiple(ng, WPA_CONF=__file__, run=lambda cmd, t=30: ran.append(cmd) or (0, "")):
+            ng.act_spare("wifi_fix", "wlan1", {"wifi": {"wlan0": self.GOOD, "wlan1": self.HUNG}})
+        self.assertIn(["systemctl", "restart", "sharedbox-wifi@wlan1.service"], ran)
+        self.assertFalse([c for c in ran if "wlan0" in " ".join(c) or c[:2] == ["networkctl", "reload"]])
+
+    def test_an_adapter_that_isnt_usb_is_only_restarted(self):
+        got, _ = self.run_for(3600, obs(wifi={"wlan0": self.GOOD, "wlan1": {"ok": False, "usb": ""}}))
+        self.assertEqual({g[1] for g in got}, {"wifi_fix"})
+
+    def test_nothing_while_the_machine_is_offline_or_on_standby(self):
+        o = obs(path_ok=False, ts="down", wifi={"wlan0": self.HUNG})
+        self.assertEqual(self.run_for(3600, o)[0], [])
+        o = obs(wifi={"wlan0": self.HUNG})
+        self.assertEqual(self.run_for(3600, o, {"boot_id": "b1", "wifi_standby": {"on": True}})[0], [])
+
+    def reset(self, routes, answers, carrier="0", usb={}):
+        done = []
+        with mock.patch.multiple(ng, default_routes=lambda: [{"dev": d, "gateway": "192.0.2.1"} for d in routes],
+                                 gateway_answers=lambda gw, dev: dev in answers, read=lambda p, d="": carrier,
+                                 usb_of=lambda d: usb.get(d), usb_reset=lambda u: done.append(u) or True):
+            ng.act_spare("spare_reset", "wlan1", {"wifi": {"wlan1": self.HUNG}})
+        return done
+
+    def test_never_the_adapter_that_carries_the_traffic(self):
+        self.assertEqual(self.reset(["wlan0"], ["wlan0"]), ["2-1"])
+        self.assertEqual(self.reset(["wlan0"], []), [])                         # the other link went away meanwhile
+        self.assertEqual(self.reset(["wlan0"], ["wlan0"], carrier="1"), [])     # it is connected again
+        self.assertEqual(self.reset(["wlan0", "wlan1"], ["wlan0", "wlan1"]), [])
+        self.assertEqual(self.reset(["eth0"], ["eth0"], usb={"eth0": {"usb": "2-1"}}), [])   # the same USB device
+
+    def test_which_adapters_should_be_connected(self):
+        ln = lambda ok, usb="": {"gw_ok": ok, "carrier": ok, "ipv4": [], "usb": {"usb": usb} if usb else None}  # noqa: E731
+        links = {"wlan0": ln(True), "wlan1": ln(False, "2-1"), "wlan2": ln(False)}
+        with mock.patch.object(ng, "radio_off", lambda n: n == "wlan2"):        # switched off: not a spare that is down
+            self.assertEqual(ng.wifi_state(links, {}, "ok"), {"wlan0": self.GOOD, "wlan1": self.HUNG})
+            self.assertEqual(ng.wifi_state({"wlan0": ln(True)}, {"iface": "wlan1", "usb": "2-1"}, "no_netdev")["wlan1"], self.HUNG)
+
+    def test_one_that_stays_down_becomes_a_problem(self):
+        health = load("sbhealth_spare", os.path.join(LIB, "sharedbox-health"))
+        import sbproblems
+        good = obs(wifi={"wlan0": self.GOOD, "wlan1": self.GOOD})
+        o = obs(wifi={"wlan0": self.GOOD, "wlan1": self.HUNG})
+        _, st = self.run_for(60, good)
+        said = {}
+        for minutes in (10, 60):
+            _, down = self.run_for(minutes * 60, o, st, 20_000)
+            now = 20_000 + minutes * 60
+            said[minutes] = [m for _, m in health.spare_problems(dict(down, checked=now), now)]
+        self.assertEqual(said[10], [])
+        self.assertIn("wlan1 for 1.0 h", said[60][0])
+        self.assertTrue(health.AGENT_TOO.match(said[60][0]))
+        self.assertEqual(sbproblems.classify(said[60][0], "birchbox", "ada")["kind"], "spare-wifi")
+        _, st = self.run_for(7200, o)       # one that never worked here isn't a loss
+        self.assertEqual(health.spare_problems(dict(st, checked=17_200), 17_200), [])
+
+
 class Parsing(unittest.TestCase):
-    WPA = ('ctrl_interface=/run/wpa_supplicant\n\nnetwork={\n  ssid=P"Home"\n  key_mgmt=WPA-PSK\n'
-           '  psk="secret pass"\n}\n')
-
-    def test_wpa_blocks_and_conf(self):
-        blocks = ng.wpa_blocks(self.WPA + "network={\n  ssid=\"Other\"\n  psk=abc\n}\n")
-        self.assertEqual(len(blocks), 2)
-        self.assertIn('ssid=P"Home"', blocks[0])
-        text = ng.wpa_conf_text(blocks + blocks[:1])   # duplicates from two pinned dongles: kept once
-        self.assertEqual(text.count("network={"), 2)
-        self.assertIn("ctrl_interface=/run/wpa_supplicant", text)
-
-    def test_split_netplan(self):
-        try:
-            import yaml
-        except ImportError:
-            self.skipTest("PyYAML missing")
-        only = "network:\n  version: 2\n  wifis:\n    wlx1:\n      dhcp4: true\n      optional: true\n" \
-               "      access-points:\n        \"Home\":\n          password: \"x\"\n"
-        self.assertEqual(ng.split_netplan(only), (None, True))
-        mixed = "network:\n  version: 2\n  ethernets:\n    eno1:\n      dhcp4: true\n" + only.split("version: 2\n")[1]
-        rest, has = ng.split_netplan(mixed)
-        self.assertTrue(has)
-        doc = yaml.safe_load(rest)
-        self.assertEqual(doc["network"]["ethernets"], {"eno1": {"dhcp4": True}})
-        self.assertNotIn("wifis", doc["network"])
-        self.assertNotIn("password", rest)
-        eth = "network:\n  version: 2\n  ethernets:\n    eno1:\n      dhcp4: true\n"
-        self.assertEqual(ng.split_netplan(eth), (eth, False))
-        with self.assertRaises(ValueError):   # a static Wi-Fi address stays with netplan
-            ng.split_netplan(only.replace("dhcp4: true", "addresses: [10.0.0.5/24]"))
-        with self.assertRaises(ValueError):
-            ng.split_netplan(only.replace("version: 2", "version: 2\n  renderer: NetworkManager"))
-
     def test_physical_links_and_usb(self):
         with tempfile.TemporaryDirectory() as d:
             usb = os.path.join(d, "devices/pci0000:00/0000:00:14.0/usb3/3-6")
@@ -289,15 +341,15 @@ class TelemetryHook(unittest.TestCase):
         self.assertEqual((ev["kind"], ev["unit"], ev["value"]), ("net_guard", "reboot", 1230))
         self.assertIn("eno1: no cable", ev["detail"])
         self.assertIn("after 20 min down", T.event_text(ev))
-        ev = T.journal_event(self.entry("net-guard: wifi_setup Wi-Fi now works with any USB dongle"))
-        self.assertEqual((ev["unit"], ev["value"]), ("wifi_setup", None))
+        ev = T.journal_event(self.entry("net-guard: wifi_fix wlx1: no link"))
+        self.assertEqual((ev["unit"], ev["value"]), ("wifi_fix", None))
         self.assertIsNone(T.journal_event(self.entry("net-guard: down [down 0s] eno1: no cable")))
         self.assertIn("net-guard: ", T.JOURNAL_PATTERN)
 
 
 class TuneChecks(unittest.TestCase):
     def status(self, **kw):
-        s = {"timer": True, "on": True, "wifi": "treehouse", "pinned": [], "state": {},
+        s = {"timer": True, "on": True, "wifi": "treehouse", "state": {},
              "links": {"eno1": {"kind": "wired", "carrier": True, "ipv4": ["10.0.0.5"], "metric": 100},
                        "wlx1": {"kind": "wifi", "carrier": True, "ipv4": ["10.0.0.6"], "metric": 600}}}
         s.update(kw)
@@ -324,14 +376,6 @@ class TuneChecks(unittest.TestCase):
         self.assertTrue(self.by_name(tune.check_netguard(s))["Wake-on-LAN on the network port"]["ok"])
         s["wake"] = False
         self.assertNotIn("machines wake each other", self.by_name(tune.check_netguard(s)))
-
-    def test_pinned_wifi_and_failed_setup(self):
-        st = {"wifi_setup": {"ok": False, "why": "the Wi-Fi didn't come back"}}
-        r = self.by_name(tune.check_netguard(self.status(wifi="netplan", pinned=["wlxe84e"], state=st)))
-        f = r["Wi-Fi works with any USB dongle"]
-        self.assertFalse(f["ok"])
-        self.assertIn("wlxe84e", f["now"])
-        self.assertIn("didn't come back", f["why"])
 
     def test_wifi_preferred_is_flagged(self):
         s = self.status()
@@ -369,11 +413,10 @@ class Shipped(unittest.TestCase):
         self.assertNotIn("wlx", rule[0])
 
     def test_wifi_network_matches_by_type_with_higher_metric(self):
-        text = self.read("etc", "networkd-wifi.network")
-        self.assertIn("Name=wl*", text)
-        self.assertIn("RequiredForOnline=no", text)
-        self.assertEqual(text.count("RouteMetric=600"), 3)
-        self.assertNotIn("MACAddress", text.split("[Match]")[1])
+        text = self.read("nix", "parts", "network.nix").split('"80-sharedbox-wifi" = {', 1)[1].split("\n      };", 1)[0]
+        self.assertIn('Name = "wl*"', text)
+        self.assertEqual(text.count("RouteMetric = 600"), 2)
+        self.assertNotIn("MACAddress", text)
 
     def test_wifi_unit_follows_the_device(self):
         text = self.read("systemd", "sharedbox-wifi@.service")
@@ -384,14 +427,10 @@ class Shipped(unittest.TestCase):
     def test_timer_every_60s(self):
         self.assertIn("OnUnitActiveSec=60s", self.read("systemd", "sharedbox-netguard.timer"))
 
-    def test_install_and_uninstall(self):
+    def test_install(self):
         inst = self.read("install.sh")
         self.assertIn("sharedbox-netguard sharedbox-wifi-guard; do", inst)
         self.assertIn("sharedbox-netguard.timer", inst)
-        un = self.read("uninstall.sh")
-        self.assertIn("wifi-restore", un)
-        self.assertIn("sharedbox-netguard.timer", un)
-        self.assertIn("99-sharedbox-wifi.rules", un)
 
     def test_conf_documents_thresholds(self):
         conf = self.read("etc", "sharedbox.conf")
@@ -496,53 +535,6 @@ class PeerWake(unittest.TestCase):
         self.assertEqual(peers, {"other": {"online": False, "addrs": ["10.0.0.5"]}})
 
 
-
-class WifiSetupRerun(unittest.TestCase):
-    def test_a_rolled_back_rerun_puts_the_working_config_back(self):
-        """A second wifi-setup (another wifis: entry appeared) that rolls back must not delete the treehouse config
-        the machine is running on: on a Wi-Fi-only machine that is the only link."""
-        import shutil
-        from unittest import mock
-        d = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, d, True)
-        netplan, run_dir, wifi = (os.path.join(d, x) for x in ("netplan", "run", "wifi"))
-        for x in (netplan, run_dir, wifi):
-            os.makedirs(x)
-        with open(os.path.join(netplan, "50-cloud.yaml"), "w") as f:
-            f.write("network:\n  version: 2\n  wifis:\n    wlan0:\n      access-points:\n        cafe: {}\n")
-        with open(os.path.join(run_dir, "wpa-wlan0.conf"), "w") as f:
-            f.write('network={\n  ssid="cafe"\n  key_mgmt=NONE\n}\n')
-        conf = os.path.join(wifi, "wpa_supplicant.conf")
-        working = 'ctrl_interface=/run/wpa_supplicant\nnetwork={\n  ssid="home"\n  psk="x"\n}\n'
-        with open(conf, "w") as f:
-            f.write(working)
-        started = []
-        patches = [mock.patch.object(ng.os, "geteuid", lambda: 0), mock.patch.object(ng.shutil, "which", lambda n: n),
-                   mock.patch.object(ng, "NETPLAN_DIR", netplan), mock.patch.object(ng, "NETPLAN_RUN", run_dir),
-                   mock.patch.object(ng, "WIFI_DIR", wifi), mock.patch.object(ng, "WPA_CONF", conf),
-                   mock.patch.object(ng, "BACKUP_DIR", os.path.join(d, "backup")),
-                   mock.patch.object(ng, "networkd_active", lambda: True),
-                   mock.patch.object(ng, "unit_active", lambda u: u == "sharedbox-wifi@wlan0.service"),
-                   mock.patch.object(ng, "netplan_wifi_units", lambda: ["wlan0"]),
-                   mock.patch.object(ng, "wifi_ifaces", lambda: ["wlan0"]),
-                   mock.patch.object(ng, "link_works", mock.Mock(side_effect=[True] + [False] * 50)),
-                   mock.patch.object(ng, "netplan_generate", lambda: (True, "")),
-                   # what it makes of the file above; needs PyYAML, which not every python3 has (test_split_netplan)
-                   mock.patch.object(ng, "split_netplan", lambda text: (None, True)),
-                   mock.patch.object(ng, "systemctl", lambda *a: started.append(a)),
-                   mock.patch.object(ng, "run", lambda *a, **k: None),
-                   mock.patch.object(ng, "WIFI_SETUP_WAIT_S", 0),
-                   mock.patch.object(ng, "load_state", lambda: {}), mock.patch.object(ng, "save_state", lambda st: None),
-                   mock.patch.object(ng, "log", lambda *a, **k: None)]
-        for p in patches:
-            p.start()
-            self.addCleanup(p.stop)
-        self.assertEqual(ng.cmd_wifi_setup(type("A", (), {"retry": True})()), 1)   # rolled back
-        with open(conf) as f:
-            self.assertEqual(f.read(), working)
-        # exactly what ran before: netplan's own supplicant would fight sharedbox-wifi@ for the control socket
-        self.assertEqual(started[-1], ("start", "sharedbox-wifi@wlan0.service"))
-        self.assertNotIn(("start", "netplan-wpa-wlan0.service"), started)
 
 if __name__ == "__main__":
     unittest.main()

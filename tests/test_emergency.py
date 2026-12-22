@@ -191,6 +191,81 @@ class Route(Base):
         self.assertEqual(self.deliver("elmbox", "birchbox", {}, standby=""), ([], 1))
         self.assertEqual(self.deliver("elmbox", "birchbox", {}, level="normal", kind="back"), ([], 1))
 
+    def test_trouble_a_machine_answers_through_is_an_agents_not_a_message(self):
+        r, asked, inbox, threads = load_recovery(), [], [], []
+        d = os.path.join(self.d, "alerts")
+        import sbmsg
+        for obj, name, value in ((r, "ALERTS", d), (r, "me", lambda cfg: "oakbox"), (r, "main_machine", lambda cfg: "birchbox"),
+                                 (r, "event", lambda *a, **k: None), (r, "owner_pw", lambda cfg: type("P", (), {"pw_name": "ada", "pw_gid": 0})()),
+                                 (r, "t3_alert", lambda *a, **k: threads.append(a) or ["t3"]), (r, "notify_peers", lambda *a: {}),
+                                 (sbmsg, "deliver_system", lambda *a, **k: inbox.append(a)),
+                                 (r, "ask", lambda cfg, to, op, args=None, timeout=0: asked.append((to, args["kind"])) or {"ok": self.up})):
+            self.patch(obj, name, value)
+        on = {"PROBLEM_AGENT": "on", "TELEGRAM_TOKEN_FILE": "/nowhere"}
+        self.up = True
+        r.alert(on, "fallback-boot", "t", "x")
+        self.assertEqual((asked, threads, inbox), ([("birchbox", "fallback-boot")], [], []))
+        self.up = False                                       # the main machine is off: a thread here
+        for day in range(5):
+            r.alert(on, "boot-check", "t", "x", aid=f"c{day}", ts=NOW + day * 86400)
+        self.assertEqual((len(threads) >= 3, len(inbox)), (True, 2))   # every day for days: the owner after all
+        self.assertIn("Tell any agent", str(inbox[0]))
+        inbox.clear()
+        for day in range(9):
+            r.alert(on, "recovery-login", "t", "x", aid=f"l{day}", ts=NOW + day * 86400)
+        self.assertEqual(inbox, [])
+        r.alert(dict(on, PROBLEM_AGENT="off"), "heal", "t", "x")
+        self.assertEqual(len(inbox), 1)
+
+    def test_an_update_that_waits_is_an_agents_too(self):
+        r, sent = load_recovery(), []
+        noon = r.time.mktime((2026, 12, 21, 12, 0, 0, 0, 0, -1))
+        waits = {"update": {"nights": r.rec.WAIT_NIGHTS, "why": "w", "fix": "f", "since": int(noon) - 9 * 86400}}
+        for obj, name, value in ((r, "WAITING_TOLD_JSON", os.path.join(self.d, "told.json")), (r, "boxes", lambda cfg: {}),
+                                 (r, "me", lambda cfg: "birchbox"), (r.rec, "read_waits", lambda *a: waits),
+                                 (r.rec, "waiting_message", lambda w: ("t", "x")),
+                                 (r, "alert", lambda cfg, kind, *a, **k: sent.append(kind))):
+            self.patch(obj, name, value)
+        r.tell_waiting({"PROBLEM_AGENT": "on"}, noon)
+        self.assertEqual(sent, [])
+        r.tell_waiting({}, noon)
+        self.assertEqual(sent, ["waiting"])
+
+    def test_an_agent_first_when_another_machine_is_off_then_one_step_for_the_owner(self):
+        r, sent = load_recovery(), []
+        cfg = {"PROBLEM_AGENT": "on"}
+        main = ["birchbox"]
+        clock = [NOW]
+        for name, value in (("WATCH_JSON", os.path.join(self.d, "watch.json")), ("MAINT_VIEW_JSON", os.path.join(self.d, "mv.json")),
+                            ("PEERS_JSON", os.path.join(self.d, "peers.json")), ("me", lambda cfg: "elmbox"), ("boxes", lambda cfg: BOXES),
+                            ("on", lambda cfg, k: True), ("housekeeping", lambda *a: None), ("main_machine", lambda cfg: main[0]),
+                            ("peer_marks", lambda cfg, now: {}), ("maint_now", lambda *a: {}), ("holds_now", set),
+                            ("event", lambda *a, **k: None), ("repair_peer", lambda *a: ""), ("probe", lambda *a: {}),
+                            ("diag_text", lambda *a: "jargon"), ("tailscale_peers", lambda bx: self.net),
+                            ("alert", lambda cfg, kind, title, text, **k: sent.append((clock[0] - NOW, kind, text)))):
+            self.patch(r, name, value)
+        self.patch(r.time, "time", lambda: clock[0])
+        up = {"_self": {"online": True}}
+        for off in ("oakbox", "birchbox"):
+            sent.clear()
+            main[0] = "birchbox"
+            # elmbox reports: the first in BOXES order that is online
+            self.net = dict(up, **{m: {"online": m == "elmbox"} for m in BOXES})
+            try:
+                os.unlink(r.WATCH_JSON)
+            except OSError:
+                pass
+            if off == "oakbox":
+                main[0] = "elmbox"
+            for minute in range(0, 200):
+                clock[0] = NOW + minute * 60
+                r.cmd_watch(cfg, None)
+            mine = [(t // 60, k) for t, k, text in sent if off in text]
+            self.assertEqual(mine, [(40, "agent-down"), (120, "down")] if off == "oakbox" else [(40, "down")])
+            said = next(text for _, k, text in sent if off in text and k == "down")
+            self.assertIn("Press its power button", said)
+            self.assertNotIn("jargon", said)
+
     def test_back_closes_only_what_said_it_was_down(self):
         import sbmsg
         r, done = load_recovery(), []
@@ -202,6 +277,9 @@ class Route(Base):
         self.patch(sbmsg, "mark_done", lambda o, ids, root: done.extend(ids))
         r.close_down_messages("ada", "oakbox")
         self.assertEqual(done, [x["id"] for x in rows[:2]])
+        done.clear()
+        r.close_down_messages("ada", "oakbox", "Someone signed in to oakbox")
+        self.assertEqual(done, ["Someone signed in to oakbox"])
 
     def test_only_the_main_machine_may_choose_and_kinds_are_fixed(self):
         r = load_recovery()

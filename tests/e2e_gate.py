@@ -49,11 +49,21 @@ OWNER_UID = {"uid": os.getuid()}
 g.app_owner_uid = lambda kind, key, user, port: OWNER_UID["uid"]
 
 
+COOKIE_NAMES = {}  # port -> what a T3 there says its session cookie is called
+
+
 class Echo(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
     def do_GET(self):
+        if self.path == "/api/auth/session" and self.server.server_port in COOKIE_NAMES:
+            body = json.dumps({"authenticated": False, "auth": {"sessionCookieName": COOKIE_NAMES[self.server.server_port]}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path.startswith("/go"):
             self.send_response(302)
             self.send_header("Location", "/login?next=1")
@@ -258,6 +268,34 @@ def run_tests():
     check("/ with 'open T3 directly' chosen -> T3", c == 200 and json.loads(b).get("port") == 31000, (c, b[:200]))
     c, h, b = req("/draft/abc", "A", extra=[T3C])
     check("deep T3 link (reload inside T3) -> T3, not dashboard", c == 200 and json.loads(b).get("path") == "/draft/abc", (c, b[:200]))
+
+    # ---- a browser paired with another T3 than the one this address opens now is paired anew, and only then ----
+    COOKIE_NAMES[31018] = "t3_session_new"
+    page, old, new = "Sec-Fetch-Dest: document", "Cookie: t3_session_old=s; tb_open=1", "Cookie: t3_session_old=s; t3_session_new=s; tb_open=1"
+    for path in ("/", "/draft/abc"):
+        c, h, b = req(path, "O", extra=[old, page])
+        check(f"paired with another T3: {path} -> /_box/open", c == 303 and hv(h, "location") == ["/_box/open"], (c, h))
+        c, h, b = req(path, "O", extra=[new, page])
+        check(f"paired with this T3: {path} -> T3", c == 200 and json.loads(b).get("port") == 31018, (c, b[:200]))
+    for path, extra in (("/pair", [old, page]), ("/api/x", [old, page]), ("/assets/a.js", [old, "Sec-Fetch-Dest: script"]), ("/x", [old])):
+        c, h, b = req(path, "O", extra=extra)
+        check(f"paired with another T3: {path} is not a page of T3 -> passed on", c == 200, (c, h))
+    # a friend who holds the owner's cookie still only ever gets their own T3; without a sign-in nobody gets as far as a pairing
+    COOKIE_NAMES[31000] = "t3_session_alice"
+    c, h, b = req("/", "A", extra=["Cookie: t3_session_new=s; tb_open=1", page])
+    check("friend with the owner's T3 cookie -> pairs their own, never the owner's T3", c == 303 and hv(h, "location") == ["/_box/open"], (c, h))
+    c, h, b = req("/", "A", extra=["Cookie: t3_session_new=s; t3_session_alice=s; tb_open=1", page])
+    check("friend with both cookies -> their own T3", c == 200 and json.loads(b).get("port") == 31000, (c, b[:200]))
+    del COOKIE_NAMES[31000]
+    for path in ("/", "/draft/abc"):
+        c, h, b = req(path, None, extra=[new, page, "X-Sharedbox-Cf-Email: owner@x.io", "X-Sharedbox-Cf-Jwt: O"])
+        check(f"no sign-in, even with the right cookie and forged headers: {path} -> no T3, no pairing",
+              b"31018" not in b and hv(h, "location") != ["/_box/open"], (c, h, b[:200]))
+    COOKIE_NAMES[31018] = "t3_session_newer"      # T3 got a new identity: asked again at once
+    c, h, b = req("/", "O", extra=["Cookie: t3_session_newer=s; tb_open=1", page])
+    check("a T3 with a new identity and its own cookie -> T3", c == 200, (c, h))
+    del COOKIE_NAMES[31018]
+    g._t3_cookie.clear()
 
     # ---- T3's content-hashed build files may be cached by the browser; nothing else is ----
     c, h, b = req("/assets/utils-D8OUUT-k.js", "A", extra=[T3C])

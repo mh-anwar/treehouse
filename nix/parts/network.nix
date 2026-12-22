@@ -83,8 +83,9 @@ in
       services.resolved.enable = true;
     })
     (lib.mkIf (cfg.enable && cfg.wifi) {
-      # the same pieces install.sh puts in place elsewhere (etc/udev-wifi.rules, etc/networkd-wifi.network,
-      # systemd/sharedbox-wifi@.service)
+      # DHCP on any Wi-Fi interface, so a different or replaced USB dongle just works (its name is wlx + its MAC). The
+      # supplicant is systemd/sharedbox-wifi@.service, started by udev. Route metric 600, above the wired ports' 100:
+      # traffic takes the cable, and when the cable goes networkd drops its routes and Wi-Fi takes over by itself.
       services.udev.extraRules = builtins.readFile ../../etc/udev-wifi.rules;
       systemd.network.networks."80-sharedbox-wifi" = {
         matchConfig = { Type = "wlan"; Name = "wl*"; };
@@ -102,7 +103,9 @@ in
       };
       environment.systemPackages = [ pkgs.wpa_supplicant pkgs.iw ];
       hardware.enableRedistributableFirmware = lib.mkDefault true;
-      # Realtek USB Wi-Fi (rtw88) loses its link in the driver's deep power saving
+      # Realtek USB Wi-Fi (rtw88) loses its link in the driver's deep power saving. The driver also powers the chip
+      # down while it has no connection (ips), with no setting to stop that, and sometimes can't wake it again:
+      # net-guard re-plugs a spare adapter that hangs (lib/sharedbox-netguard, decide_spares).
       boot.extraModprobeConfig = "options rtw88_core disable_lps_deep=y";
     })
   ]);

@@ -638,6 +638,30 @@ exit {rc}
         self.assertEqual(p.stdout.strip(), f"real -I {lib}/sharedbox-route run {self.home}/real/python3 python3 -m unittest")
 
 
+class SessionShell(Case):
+    """What a Claude Code session's shell gets at its start (CLAUDE_ENV_FILE)."""
+
+    def env_file(self, cfg):
+        f = os.path.join(self.home, "env.sh")
+        r.session_path(cfg, self.home, env={"CLAUDE_ENV_FILE": f}, shims=self.root)
+        with open(f) as h:
+            return f, h.read()
+
+    def test_a_paused_check_is_waited_for(self):
+        f, _ = self.env_file({})
+        # what the check queue does to a check that waits its turn: SIGSTOP, later SIGCONT
+        check = os.path.join(self.home, "check.sh")
+        write(check, "(sleep 0.5; kill -CONT $$) &\nkill -STOP $$\necho finished\nexit 3\n")
+        out = subprocess.run(["bash", "-c", f"set -o monitor; . {f}; bash {check}; echo rc=$?"], stdin=subprocess.DEVNULL,
+                             capture_output=True, text=True, timeout=20).stdout
+        self.assertEqual(out.split(), ["finished", "rc=3"])
+
+    def test_shims_only_where_checks_move(self):
+        self.assertNotIn("PATH", self.env_file({"ROUTE_CHECKS": "pure test"})[1])     # no other machine
+        both = self.env_file({"ROUTE_CHECKS": "pure test", "BOXES": "birchbox=100.64.0.1 oakbox=100.64.0.2"})[1]
+        self.assertIn(f'export PATH="{self.root}:$PATH"', both)
+
+
 class FarSide(unittest.TestCase):
     REQ = {"v": r.PROTO, "name": "app", "project": "birchbox:/home/alice/app/.git", "root": "/home/alice/app", "sub": ".",
            "links": [], "home": "/home/alice", "user": "alice", "uid": 1000, "host": "birchbox", "argv": ["npm", "test"],

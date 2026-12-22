@@ -32,6 +32,8 @@ REQUEST_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,120}")
 REQ_DB = os.path.join(sb.STATE_DIR, "requests-db.json")
 REQ_LOCK = os.path.join(sb.STATE_DIR, ".requests.lock")
 REQ_WORKER_LOCK = os.path.join(sb.STATE_DIR, ".requests-worker.lock")
+RETRY_S = (3600, 6 * 3600, 24 * 3600)   # with the problem agent on: when something didn't work, tried again after this
+REQ_WAIT_DAYS = 14                      # a question to the owner nobody answered closes after this
 REQ_OPEN = ("new", "queued", "installing", "approved", "reviewing", "waiting")
 REQ_KEEP_DAYS = 30
 REQ_INSTALL_TIMEOUT = 1800
@@ -177,7 +179,7 @@ def req_check(cfg, rec):
         return "unknown", [], f"{' '.join(odd)} isn't a package name"
     never = never_installed(cfg, pkgs)
     if never:
-        return "unknown", [], f"{' '.join(never[:5])} is never installed on request (REQUEST_NEVER)"
+        return "unknown", [], f"{' '.join(never[:5])} is never installed on request"
     missing = [p for p in pkgs if run(["nix", "--extra-experimental-features", "nix-command flakes", "eval", "--raw",
                                        f"nixpkgs#{p}.name"], check=False,
                                       capture_output=True, text=True, timeout=120).returncode != 0]
@@ -348,11 +350,110 @@ def req_mail_failed(cfg, r, why):
         print(f"request mail failed: {e!r}", file=sys.stderr)
 
 
+# ---------- with the problem agent on: an agent decides, the owner hears only a real question ----------
+
+def req_near(names):
+    """nixpkgs packages like these names, for the agent to choose from ("p7zip-full" -> p7zip). "" when it finds none."""
+    out = []
+    for n in names[:3]:
+        word = max(re.split(r"[^A-Za-z0-9]+", n), key=len, default="")[:30]
+        if len(word) < 3:
+            continue
+        try:
+            r = run(["nix", "--extra-experimental-features", "nix-command flakes", "search", "--json", "nixpkgs", word],
+                    check=False, capture_output=True, text=True, timeout=300)
+            hits = json.loads(r.stdout or "{}")
+        except (subprocess.TimeoutExpired, OSError, ValueError):
+            continue
+        rows = [(k.split(".", 2)[-1], sb.printable(str(v.get("description") or ""))[:80]) for k, v in hits.items()]
+        rows.sort(key=lambda x: (x[0].count("."), not x[0].lower().startswith(word.lower()), len(x[0])))
+        out += [f"- {a}: {d}" for a, d in rows[:12]]
+    return "\n".join(out)
+
+
+def req_sweep(cfg, now=None):
+    """Requests that wait: one that didn't work is tried again (RETRY_S), one that waited for the owner under the old
+    rules is decided now, the same request made twice is one, and a question nobody answered in REQ_WAIT_DAYS closes."""
+    now = int(now or time.time())
+
+    def go(db):
+        ended, seen = [], {}
+        for r in sorted(db["requests"].values(), key=lambda r: -r.get("ts", 0)):
+            if r.get("state") not in ("new", "waiting"):
+                continue
+            same = (r.get("user"), tuple(sorted(r.get("packages") or [])), r.get("text") or "")
+            if same in seen:
+                ended.append((r["id"], "done", "the same request was made again later"))
+                continue
+            seen[same] = 1
+            if r["state"] == "new":
+                continue
+            if r.get("asked"):
+                if now - r["asked"] > REQ_WAIT_DAYS * 86400:
+                    ended.append((r["id"], "declined", "nobody answered this in two weeks; ask again if it's still needed"))
+            elif not r.get("retry") or now >= r["retry"]:
+                r.update(state="new", updated=now)
+        return ended
+    for rid, state, why in req_update(go):
+        req_finish(cfg, rid, state, why, by="agent")
+
+
+def req_stuck(cfg, rid, why, about="", summary=""):
+    """What the agent couldn't settle. A real question goes to the owner, once and in plain words. Anything else is
+    tried again later, and after the last try the asker hears why, with what they can do."""
+    r = req_db()["requests"].get(rid) or {}
+    now = int(time.time())
+    if about:
+        if ask_the_owner(cfg, r, summary or why):
+            req_update(lambda db: db["requests"][rid].update(state="waiting", asked=now, reason=why[:300], mailed=now,
+                                                             updated=now))
+            return
+        why = "the owner couldn't be reached"
+    n = int(r.get("tries") or 0)
+    if n < len(RETRY_S):
+        req_update(lambda db: db["requests"][rid].update(state="waiting", tries=n + 1, retry=now + RETRY_S[n],
+                                                         reason=why[:300], mailed=now, updated=now))
+    else:
+        req_finish(cfg, rid, "declined", f"{why[:300]}. Install it in your own home instead, or ask for something that does "
+                                         "the same", by="agent")
+
+
+def ask_the_owner(cfg, r, text):
+    """One plain question, where the owner looks: the main machine's inbox, else this machine's."""
+    import sbfed
+    import sbmsg
+    own = sb.owner_account(cfg)
+    if not own:
+        return False
+    mine = r.get("user") == own.pw_name
+    title = "One of your agents asks for something" if mine else f"{r.get('user')} asks for something"[:60]
+    body = (f"{sb.printable(text).rstrip('.')}. Tell any agent: yes or no to "
+            + ("my agent's request." if mine else f"{r.get('user')}'s request."))
+    if sbfed.role(cfg) != "primary":
+        req = {"id": f"request:{r.get('id')}", "kind": "decision", "title": title, "text": body}
+        try:
+            if subprocess.run([os.path.join(sb.LIB_DIR, "sharedbox-recovery"), "emergency"], input=json.dumps(req), text=True,
+                              stdout=subprocess.DEVNULL, timeout=120).returncode == 0:
+                return True
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    try:
+        sbmsg.deliver_system(own.pw_name, title, {"context": body, "via": "requests"}, level="high",
+                             as_root=os.geteuid() == 0)
+        return True
+    except (sbmsg.MsgError, OSError) as e:
+        print(f"request {r.get('id')}: {e!r}", file=sys.stderr)
+        return False
+
+
 def process_requests(cfg):
     """sharedbox-requests.service: ingest, decide, install (one at a time), tell everyone. Loops until idle."""
     with _Locked(REQ_WORKER_LOCK, block=False) as got:
         if not got:
             return
+        deciding = sb.problem_agent(cfg)
+        if deciding:
+            req_sweep(cfg)
         for _ in range(100):
             req_ingest(cfg)
             db = req_db()
@@ -366,7 +467,9 @@ def process_requests(cfg):
                     write_request_views(cfg)
                     continue
                 verdict, names, why = req_check(cfg, r)
-                if verdict == "unknown":
+                if deciding and verdict != "install" and not owner_ok:   # another name, or something that does the same
+                    req_agent(cfg, dict(r, reason=why, near=req_near(r.get("packages") or []) if "in nixpkgs" in why else ""))
+                elif verdict == "unknown":
                     req_finish(cfg, r["id"], "declined", why, by="auto")
                     if owner_ok:
                         req_mail_failed(cfg, r, why)
@@ -388,12 +491,15 @@ def process_requests(cfg):
                     elif owner_ok:  # already approved once: approving again would fail the same way
                         req_finish(cfg, r["id"], "declined", f"approved, but the install failed: {err}", by="auto")
                         req_mail_failed(cfg, r, f"the install failed: {err}")
+                    elif deciding:
+                        req_stuck(cfg, r["id"], f"the install failed: {err}")
                     else:  # back to the owner, with the reason
                         req_update(lambda db, rid=r["id"], err=err: db["requests"][rid].update(
                             state="waiting", reason=f"the install failed: {err}", mailed=0))
                 write_request_views(cfg)
         write_request_views(cfg)
-        req_mail_owner(cfg)
+        if not deciding:
+            req_mail_owner(cfg)
 
 
 def req_agent_runs_today(db):
@@ -406,12 +512,17 @@ def req_agent(cfg, r):
     owner (state "waiting", emailed once by req_mail_owner), exactly as without the agent."""
     import sbreqagent
     rid = r["id"]
+    deciding = sb.problem_agent(cfg)
+    own = sb.owner_account(cfg) if deciding else None
+    r = dict(r, owner=bool(own) and r.get("user") == own.pw_name)
 
-    def wait(why):
+    def wait(why, about="", summary=""):
+        if deciding:
+            return req_stuck(cfg, rid, why, about, summary)
         req_update(lambda db: db["requests"][rid].update(state="waiting", reason=why[:300], mailed=0,
                                                          updated=int(time.time())))
 
-    if not sb.cfg_bool(cfg, "REQUEST_AGENT"):
+    if not deciding and not sb.cfg_bool(cfg, "REQUEST_AGENT"):
         return wait(r.get("reason") or "the request agent is off")
     cap = sb.cfg_int(cfg, "REQUEST_AGENT_DAILY")
     if cap and req_agent_runs_today(req_db()) >= cap:
@@ -426,6 +537,18 @@ def req_agent(cfg, r):
     req_update(lambda db: db["requests"][rid].update(agent=ans))
     sb.log_event("request_agent", r.get("user"), id=rid, decision=ans["decision"], summary=ans["summary"][:200])
     dec, reason = ans["decision"], ans["reason"]
+
+    def again(why):
+        """What it wanted isn't allowed or doesn't exist: it gets one more turn to find another way."""
+        if deciding and not r.get("second"):
+            return req_agent(cfg, dict(r, second=True, reason=f"you answered already, but {why}. Find another way, or decline "
+                                                              "and say what they can do themselves"))
+        return wait(why)
+    if dec == "ask_owner" and deciding:
+        if ans.get("owner_about"):
+            return wait(reason, ans["owner_about"], ans["summary"])
+        return again("this isn't about money, a friend's access, deleting something or a real security risk, so the owner "
+                     "isn't asked")
     if dec == "ask_owner":
         return wait(f"the request agent asks you: {reason}")
     if dec in ("already_done", "decline"):
@@ -435,7 +558,7 @@ def req_agent(cfg, r):
     if ans["packages"]:
         verdict, names, why = req_check(cfg, dict(r, packages=ans["packages"]))
         if verdict != "install":
-            return wait(f"the request agent wanted to install {' '.join(ans['packages'])}, but {why}")
+            return again(f"the request agent wanted to install {' '.join(ans['packages'])}, but {why}")
         req_update(lambda db: db["requests"][rid].update(state="installing"))
         write_request_views(cfg)
         ok, note = req_install(names, user=r.get("user"))
@@ -448,7 +571,7 @@ def req_agent(cfg, r):
         sb.log_event("request_agent_ran", r.get("user"), id=rid, ok=ok,
                      commands=" ; ".join(c["cmd"] for c in ran)[:400], **({"why": why[:200]} if why else {}))
         if not ok:
-            return wait(f"the request agent's change didn't go through ({why}); its plan: {ans['summary']}")
+            return again(f"the request agent's change didn't go through ({why}); its plan: {ans['summary']}")
     req_finish(cfg, rid, "done", reason, by="agent", installed=installed or None)
     req_fyi_agent(r, ans, "done")
 

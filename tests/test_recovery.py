@@ -1,12 +1,11 @@
-"""Remote recovery (lib/sbrecovery.py, lib/sharedbox-recovery): the boot-chain check, GRUB fallback, restarts one
-at a time, alerts, recovery SSH. Real boots and failures are tested in VMs (nix/tests)."""
+"""Remote recovery (lib/sbrecovery.py, lib/sharedbox-recovery): restarts one at a time, the watch, planned
+maintenance, alerts, recovery SSH. Real boots and failures are tested in VMs (nix/tests/vm.nix)."""
 
 import importlib.machinery
 import importlib.util
 import io
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -30,351 +29,11 @@ def load(name, path):
 
 recovery = load("sbrecovery_cli_test", os.path.join(LIB, "sharedbox-recovery"))
 
-# what `lsinitrd` prints for a host-only dracut image whose /boot/efi was on another disk (made-up UUIDs)
-LISTING = r"""
-drwxr-xr-x   2 root     root            0 Jan  1 03:01 etc/cmdline.d
--rw-r--r--   1 root     root           77 Jan  1 03:01 etc/cmdline.d/20-root-dev.conf
--rw-r--r--   1 root     root           60 Jan  1 03:01 etc/systemd/system/dev-disk-by\x2duuid-AB12\x2dCD34.device.d/timeout.conf
-lrwxrwxrwx   1 root     root           78 Jan  1 03:01 etc/systemd/system/initrd.target.wants/dev-disk-by\x2duuid-AB12\x2dCD34.device -> ../dev-disk-by\x2duuid-AB12\x2dCD34.device
--rw-r--r--   1 root     root           64 Jan  1 03:01 var/lib/dracut/hooks/initqueue/finished/devexists-\x2fdev\x2fdisk\x2fby-uuid\x2f11111111-2222-3333-4444-555555555555.sh
--rw-r--r--   1 root     root           64 Jan  1 03:01 var/lib/dracut/hooks/initqueue/finished/devexists-\x2fdev\x2fdisk\x2fby-uuid\x2fAB12-CD34.sh
--rw-r--r--   1 root     root          100 Jan  1 03:01 usr/lib/systemd/system/sysinit.target
-"""
 
-GRUB_CFG = """
-### BEGIN /etc/grub.d/00_header ###
-if [ -s $prefix/grubenv ]; then
-  load_env
-fi
-search --no-floppy --fs-uuid --set=root aaaa-bbbb
-### BEGIN /etc/grub.d/10_linux ###
-menuentry 'Ubuntu' --class ubuntu $menuentry_id_option 'gnulinux-simple-x' {
-	recordfail
-	search --no-floppy --fs-uuid --set=root bootfs-uuid
-	linux	/vmlinuz-7.0.0-48-generic root=UUID=rootfs-uuid ro quiet
-	initrd	/initrd.img-7.0.0-48-generic
-}
-submenu 'Advanced options for Ubuntu' $menuentry_id_option 'gnulinux-advanced-x' {
-	menuentry 'Ubuntu, with Linux 7.0.0-44-generic' --class ubuntu $menuentry_id_option 'gnulinux-7.0.0-44-generic-advanced-x' {
-		search --no-floppy --fs-uuid --set=root bootfs-uuid
-		linux	/vmlinuz-7.0.0-44-generic root=UUID=rootfs-uuid ro
-		initrd	/initrd.img-7.0.0-44-generic
-	}
-}
-menuentry 'treehouse recovery: safe mode' --class gnu-linux $menuentry_id_option 'treehouse-safe' {
-	search --no-floppy --fs-uuid --set=root bootfs-uuid
-	linux	/vmlinuz-7.0.0-48-generic root=UUID=rootfs-uuid ro rw treehouse.stage=2
-	initrd	/treehouse/initrd-generic-7.0.0-48-generic.img
-}
-"""
-
-
-class InitrdWaits(unittest.TestCase):
-    def test_finds_every_device_a_host_only_image_waits_for(self):
-        self.assertEqual(rec.initrd_waits(LISTING), ["/dev/disk/by-uuid/11111111-2222-3333-4444-555555555555",
-                                                     "/dev/disk/by-uuid/AB12-CD34"])
-
-    def test_a_stale_esp_uuid_is_a_fatal_problem(self):
-        """The startup that hangs forever: the image waits for a filesystem that was wiped."""
-        have = {"/dev/disk/by-uuid/11111111-2222-3333-4444-555555555555"}
-        probs = rec.initrd_problems("7.0.0-48-generic", rec.initrd_waits(LISTING), have.__contains__)
-        self.assertEqual(len(probs), 1)
-        self.assertEqual(probs[0][0], "fatal")
-        self.assertIn("AB12-CD34", probs[0][1])
-
-    def test_root_and_resume_from_a_command_line(self):
-        self.assertEqual(rec.cmdline_devices("root=UUID=abc ro resume=PARTUUID=p1 rd.lvm.lv=vg/root"),
-                         ["/dev/disk/by-uuid/abc", "/dev/disk/by-partuuid/p1"])
-        self.assertEqual(rec.cmdline_devices("root=/dev/mapper/vg-root"), ["/dev/mapper/vg-root"])
-
-
-class Fstab(unittest.TestCase):
-    TEXT = ("# a comment\nUUID=root / ext4 defaults 0 1\nUUID=gone /boot/efi vfat defaults 0 1\n"
-            "UUID=gone2 /data ext4 defaults,nofail 0 2\n/swap.img none swap sw 0 0\n"
-            "tmpfs /tmp tmpfs defaults 0 0\nserver:/x /mnt/nfs nfs defaults 0 0\n")
-
-    def test_only_a_missing_mount_that_must_succeed_is_fatal(self):
-        exists = {"/dev/disk/by-uuid/root", "/swap.img"}.__contains__
-        probs = rec.fstab_problems(rec.parse_fstab(self.TEXT), exists)
-        self.assertEqual([(p[0], p[2]["mp"]) for p in probs], [("fatal", "/boot/efi")])
-
-    def test_making_it_optional_keeps_everything_else(self):
-        out = rec.fstab_make_optional(self.TEXT, {"/boot/efi", "/"})
-        self.assertIn("UUID=gone\t/boot/efi\tvfat\tdefaults,nofail,x-systemd.device-timeout=10s\t0\t1", out)
-        self.assertIn("UUID=root / ext4 defaults 0 1", out)  # never the root filesystem
-        self.assertIn("# UUID=gone /boot/efi vfat defaults 0 1", out)  # the old line is kept as a comment
-        self.assertEqual(rec.fstab_problems(rec.parse_fstab(out), {"/dev/disk/by-uuid/root", "/swap.img"}.__contains__),
-                         [])
-
-    def test_safe_mode_units_are_optional_and_skip_root(self):
-        units = rec.safe_units(rec.parse_fstab(self.TEXT))
-        self.assertNotIn("-.mount", units)
-        self.assertIn("boot-efi.mount", units)
-        self.assertIn("swap.img.swap", units)
-        self.assertNotIn("nofail", units["data.mount"])  # systemd mount options, not fstab's
-        self.assertIn("Before=local-fs.target", units["boot-efi.mount"])
-        self.assertNotIn("Requires", units["boot-efi.mount"])
-        self.assertEqual(rec.systemd_escape_path("/dev/disk/by-uuid/AB12-CD34"),
-                         r"dev-disk-by\x2duuid-AB12\x2dCD34")
-
-
-class MountedDisk(unittest.TestCase):
-    def test_a_disk_mounted_from_somewhere_else_than_fstab_says(self):
-        """dracut bakes in the mounted ESP: mounted old disk + fstab pointing at the new one = the incident's seed."""
-        entries = rec.parse_fstab("UUID=root / ext4 defaults 0 1\nUUID=NEW-ESP /boot/efi vfat defaults 0 1\n"
-                                  "UUID=data /data ext4 defaults 0 2\n")
-        devs = {"/dev/disk/by-uuid/root": "/dev/nvme0n1p2", "/dev/nvme0n1p2": "/dev/nvme0n1p2",
-                "/dev/disk/by-uuid/NEW-ESP": "/dev/nvme0n1p1", "/dev/sda1": "/dev/sda1"}
-        got = rec.mount_mismatches(entries, {"/": "/dev/nvme0n1p2", "/boot/efi": "/dev/sda1", "/data": "/dev/sdb1"},
-                                   lambda p: devs.get(p, ""))
-        self.assertEqual(got, [("/boot/efi", "UUID=NEW-ESP", "/dev/sda1")])
-
-
-class Grub(unittest.TestCase):
-    def test_entries_and_their_files(self):
-        entries = rec.parse_grub_cfg(GRUB_CFG)
-        self.assertEqual([e["id"] for e in entries], ["gnulinux-simple-x", "gnulinux-7.0.0-44-generic-advanced-x",
-                                                      "treehouse-safe"])
-        self.assertEqual(entries[0]["search"], "bootfs-uuid")
-        self.assertEqual(entries[0]["initrds"], ["/initrd.img-7.0.0-48-generic"])
-
-    def test_a_missing_default_initrd_is_fatal_an_old_kernel_only_a_note(self):
-        entries = rec.parse_grub_cfg(GRUB_CFG)
-        files = {"/boot/vmlinuz-7.0.0-48-generic", "/boot/vmlinuz-7.0.0-44-generic",
-                 "/boot/treehouse/initrd-generic-7.0.0-48-generic.img"}
-        devs = {"/dev/disk/by-uuid/rootfs-uuid"}
-        probs = rec.grub_problems(entries, lambda u: "/boot" if u == "bootfs-uuid" else None,
-                                  lambda p: p in files or p in devs)
-        self.assertEqual([p[0] for p in probs], ["fatal", "warn"])
-        self.assertIn("initrd.img-7.0.0-48", probs[0][1])
-
-    def test_guarded_loads_in_treehouse_entries_are_checked_too(self):
-        cfg = ("menuentry 'treehouse recovery: Linux 7.0-2' --unrestricted $menuentry_id_option 'treehouse-normal-7.0-2' {\n"
-               "\tsearch --no-floppy --fs-uuid --set=root bootfs-uuid\n"
-               "\tif linux /vmlinuz-7.0-2 root=UUID=r ro panic=10; then true; else echo x; reboot; fi\n"
-               "\tif initrd /initrd.img-7.0-2; then true; else echo x; reboot; fi\n}\n")
-        e = rec.parse_grub_cfg(cfg)[0]
-        self.assertEqual((e["linux"], e["initrds"], e["args"]), ("/vmlinuz-7.0-2", ["/initrd.img-7.0-2"],
-                                                                "root=UUID=r ro panic=10"))
-
-    def test_only_a_definite_problem_is_fatal(self):
-        """Things that don't stop a machine from starting never refuse a restart: a btrfs root whose files GRUB names
-        as /@/boot/..., a path that can't be mapped onto a mount, little room on /boot."""
-        cfg = ("menuentry 'Ubuntu' $menuentry_id_option 'gnulinux-simple-x' {\n"
-               "\tsearch --no-floppy --fs-uuid --set=root rootfs-uuid\n"
-               "\tlinux /@/boot/vmlinuz-7.0-2 root=UUID=r ro rootflags=subvol=@\n\tinitrd /@/boot/initrd.img-7.0-2\n}\n")
-        files = {"/boot/vmlinuz-7.0-2", "/boot/initrd.img-7.0-2", "/dev/disk/by-uuid/r"}
-        entries = rec.parse_grub_cfg(cfg)
-        self.assertEqual(rec.grub_problems(entries, lambda u: [("/", "/@"), ("/home", "/@home")],
-                                           lambda p: p in files), [])
-        self.assertEqual({lvl for lvl, _ in rec.grub_problems(entries, lambda u: [("/srv", "/@srv")],
-                                                              lambda p: p in files)}, {"warn"})
-        self.assertEqual(rec.grub_problems(entries, lambda u: [("/", "/@")], lambda p: p == "/dev/disk/by-uuid/r")[0][0],
-                         "fatal")  # the files really are missing
-        probs = []
-        st = mock.Mock(f_bavail=10, f_frsize=1 << 20)
-        with mock.patch.object(recovery.os, "statvfs", lambda mp: st), \
-                mock.patch.object(recovery.os.path, "ismount", lambda mp: True):
-            recovery.check_space(probs, {})
-        self.assertTrue(probs)
-        self.assertEqual({p[0] for p in probs}, {"warn"})
-
-    def test_an_entry_without_a_search_line_is_checked_on_boot_and_root(self):
-        cfg = "menuentry 'x' {\n\tlinux /vmlinuz-7.0-2 root=/dev/sda2 ro\n\tinitrd /initrd.img-7.0-2\n}\n"
-        files = {"/boot/vmlinuz-7.0-2", "/boot/initrd.img-7.0-2", "/dev/sda2"}
-        self.assertEqual(rec.grub_problems(rec.parse_grub_cfg(cfg), lambda u: None, lambda p: p in files), [])
-
-    def test_without_the_attempt_count_a_stuck_startup_image_waits_like_stock(self):
-        """No count: a restart starts the same entry again, so no rd.shell=0/rd.emergency=reboot (a restart every few
-        minutes for ever); the marker that keeps old images inert stays."""
-        self.assertNotIn("rd.emergency=reboot", recovery.grub_default_cfg(counter=False))
-        self.assertIn("treehouse.recovery=1", recovery.grub_default_cfg(counter=False))
-        self.assertIn("rd.emergency=reboot", recovery.grub_default_cfg(counter=True))
-
-    def test_a_vanished_boot_filesystem(self):
-        probs = rec.grub_problems(rec.parse_grub_cfg(GRUB_CFG), lambda u: None, lambda p: True)
-        self.assertTrue(any(p[0] == "fatal" and "isn't there" in p[1] for p in probs))
-
-    def test_the_counter_parses_in_grub(self):
-        snippet = rec.grub_counter_snippet()
-        for sid in rec.STAGE_IDS.values():
-            self.assertIn(f'"{sid}"', snippet)
-        if not shutil.which("grub-script-check"):
-            self.skipTest("grub-script-check not installed")
-        with tempfile.NamedTemporaryFile("w", suffix=".cfg") as f:
-            f.write(snippet)
-            f.flush()
-            self.assertEqual(subprocess.run(["grub-script-check", f.name]).returncode, 0)
-
-    def test_the_entries_leave_a_chosen_default_alone_and_never_fail_update_grub(self):
-        """A normal start uses a default someone chose (GRUB_DEFAULT=saved or an entry, grub-set-default): the entries
-        once set it to the newest kernel on every start. With nothing chosen (GRUB_DEFAULT=0) the first entry can be
-        a hand-written one that panics forever (no panic=, no startup image): then the newest kernel's own entry is
-        used, only while `default` is still "0" at run time. Without recovery SSH there's no stage 5. Any error: no
-        entries, exit 0."""
-        lib = "/usr/share/grub/grub-mkconfig_lib"
-        if not shutil.which("grub-script-check") or not os.path.exists(lib) or \
-                not __import__("glob").glob("/boot/vmlinuz-*"):
-            self.skipTest("GRUB's tools or a kernel aren't here")
-        with tempfile.TemporaryDirectory() as d:
-            conf = os.path.join(d, "boot.conf")
-            with open(conf, "w") as f:
-                f.write("TH_FALLBACK=on\nTH_COUNTER=on\nTH_RESCUE=off\n")
-            with open(os.path.join(ROOT, "share/recovery/grub/42_treehouse-recovery")) as f:
-                text = f.read().replace("CONF=/etc/sharedbox/recovery/boot.conf", f"CONF={conf}")
-            script = os.path.join(d, "42_treehouse-recovery")
-            with open(script, "w") as f:
-                f.write(text)
-            env = dict(os.environ, pkgdatadir="/usr/share/grub", GRUB_DEVICE="/dev/sda2", GRUB_DEVICE_UUID="1234",
-                       GRUB_DEVICE_BOOT="/dev/sda2", GRUB_FS="ext2", GRUB_DEFAULT="saved")
-            r = subprocess.run(["sh", script], env=env, capture_output=True, text=True)
-            self.assertEqual(r.returncode, 0)
-            self.assertIn("'treehouse-safe'", r.stdout)
-            self.assertNotIn("treehouse-initrd", r.stdout)
-            self.assertNotIn('= "0" ]', r.stdout)   # saved: only an empty saved entry (first entry) is replaced
-            self.assertRegex(r.stdout, r'if \[ -z "\$\{default\}" \]; then set default="treehouse-normal-[^"]+"; fi')
-            for chosen in ("1>2", "gnulinux-advanced-x>gnulinux-6.8-y"):
-                r2 = subprocess.run(["sh", script], env=dict(env, GRUB_DEFAULT=chosen), capture_output=True, text=True)
-                self.assertNotIn("set default", r2.stdout)
-            r3 = subprocess.run(["sh", script], env=dict(env, GRUB_DEFAULT="0", GRUB_TOP_LEVEL="/boot/vmlinuz-x"),
-                                capture_output=True, text=True)
-            self.assertNotIn("set default", r3.stdout)   # GRUB_TOP_LEVEL chose the kernel
-            r0 = subprocess.run(["sh", script], env=dict(env, GRUB_DEFAULT="0"), capture_output=True, text=True)
-            self.assertRegex(r0.stdout, r'if \[ "\$\{default\}" = "0" \]; then set default="treehouse-normal-[^"]+"; fi')
-            nk = re.search(r'set default="(treehouse-normal-[^"]+)"', r0.stdout).group(1)
-            self.assertIn(f"'{nk}'", r0.stdout)   # points at an entry that is there
-            cfg0 = os.path.join(d, "out0.cfg")
-            with open(cfg0, "w") as f:
-                f.write(rec.grub_counter_snippet(4) + r0.stdout)
-            self.assertEqual(subprocess.run(["grub-script-check", cfg0]).returncode, 0)
-            cfgf = os.path.join(d, "out.cfg")
-            with open(cfgf, "w") as f:
-                f.write(rec.grub_counter_snippet(4) + r.stdout)
-            self.assertEqual(subprocess.run(["grub-script-check", cfgf]).returncode, 0)
-            self.assertNotIn("treehouse-initrd", rec.grub_counter_snippet(4))
-            r = subprocess.run(["sh", script], env=dict(env, pkgdatadir=os.path.join(d, "nothing")),
-                               capture_output=True, text=True)
-            self.assertEqual((r.returncode, r.stdout), (0, ""))
-
-    def test_the_entries_script_is_valid_shell(self):
-        for p in ("share/recovery/grub/42_treehouse-recovery", "share/recovery/bin/boot-deadline.sh",
-                  "share/recovery/bin/login.sh", "share/recovery/dracut/90treehouse/treehouse-initrd-deadline.sh",
-                  "share/recovery/dracut/91treehouse-rescue/treehouse-rescue-login.sh",
-                  "share/recovery/dracut/91treehouse-rescue/treehouse-rescue-wifi.sh"):
-            self.assertEqual(subprocess.run(["sh", "-n", os.path.join(ROOT, p)]).returncode, 0, p)
-        for p in ("share/recovery/dracut/90treehouse/module-setup.sh",
-                  "share/recovery/dracut/91treehouse-rescue/module-setup.sh"):
-            self.assertEqual(subprocess.run(["bash", "-n", os.path.join(ROOT, p)]).returncode, 0, p)
-
-    def test_the_initramfs_deadline_uses_only_what_the_image_has(self):
-        """The image has a shell, sleep, sync and systemctl, little else: an external command missing there made the
-        deadline loop silently forever (cut, found in a VM)."""
-        import re
-        with open(os.path.join(ROOT, "share/recovery/dracut/90treehouse/treehouse-initrd-deadline.sh")) as f:
-            code = "\n".join(line.split("#")[0] for line in f.read().splitlines())
-        missing = ("cut", "cat", "basename", "dirname", "awk", "sed", "grep", "head", "tail", "ls", "date", "pgrep",
-                   "pidof", "ps", "tr", "wc", "sort", "logger", "stat", "find", "xargs", "seq", "expr")
-        used = [w for w in missing if re.search(rf"(^|[\s;|&(`]){w}(\s|$)", code, re.M)]
-        self.assertEqual(used, [], "commands the initramfs may not have")
-
+class Stage(unittest.TestCase):
     def test_stage_from_the_command_line(self):
         self.assertEqual(rec.stage_of("BOOT_IMAGE=/vmlinuz ro treehouse.stage=3 quiet"), 3)
         self.assertEqual(rec.stage_of("BOOT_IMAGE=/vmlinuz ro"), 1)
-
-
-class BootDeadline(unittest.TestCase):
-    def boot_good(self, units, job=""):
-        """boot-deadline.sh's verdict with a fake systemctl: units {name: (active, enabled)}."""
-        with open(os.path.join(ROOT, "share/recovery/bin/boot-deadline.sh")) as f:
-            code = f.read().split('[ "$(arg treehouse.recovery)" = 1 ]')[0]
-        with tempfile.TemporaryDirectory() as d:
-            fake = os.path.join(d, "systemctl")
-            with open(fake, "w") as f:
-                f.write("#!/bin/sh\n[ \"$1\" = -q ] && shift\ncase \"$1\" in\n"
-                        "is-system-running) echo starting ;;\n"
-                        "show) echo \"$FAKE_JOB\" ;;\n"
-                        "is-active) case \" $FAKE_ACTIVE \" in *\" $2 \"*) exit 0 ;; esac; exit 3 ;;\n"
-                        "is-enabled) case \" $FAKE_ENABLED \" in *\" $2 \"*) echo enabled; exit 0 ;; esac;"
-                        " echo disabled; exit 1 ;;\nesac\n")
-            os.chmod(fake, 0o755)
-            env = dict(os.environ, PATH=f"{d}:/usr/bin:/bin", FAKE_JOB=job,
-                       FAKE_ACTIVE=" ".join(u for u, (a, _) in units.items() if a),
-                       FAKE_ENABLED=" ".join(u for u, (_, e) in units.items() if e))
-            return subprocess.run(["sh", "-c", code + "\nboot_good"], env=env).returncode == 0
-
-    def test_rescue_mode_ignores_lingering_accounts_manager_sessions(self):
-        """systemd >= 256 lists a "manager" session for every lingering account (treehouse lingers every account):
-        that's nobody logged in, or rescue mode would never try a normal start again."""
-        with open(os.path.join(ROOT, "share/recovery/bin/boot-deadline.sh")) as f:
-            code = f.read().split('[ "$(arg treehouse.recovery)" = 1 ]')[0]
-        listing = ("   1 1002 alice  - 1430    manager - no -\n"
-                   "1441 2000 bob    - 3110287 manager - no -\n")
-        with tempfile.TemporaryDirectory() as d:
-            fake = os.path.join(d, "loginctl")
-            with open(fake, "w") as f:
-                f.write("#!/bin/sh\ncase \"$1\" in\nlist-sessions) printf '%s' \"$FAKE_LIST\" ;;\n"
-                        "show-session) [ \"$2\" = \"$FAKE_USER\" ] && echo \"$FAKE_CLASS\" || echo manager ;;\nesac\n")
-            os.chmod(fake, 0o755)
-            run = lambda user: subprocess.run(  # noqa: E731
-                ["sh", "-c", code + "\nuser_session"], env=dict(os.environ, PATH=f"{d}:/usr/bin:/bin",
-                                                                FAKE_LIST=listing, FAKE_USER=user,
-                                                                FAKE_CLASS=cls)).returncode
-            for cls in ("user", "user-early", "user-light"):  # root's session is user-early
-                self.assertEqual(run("1441"), 0, cls)
-            cls = "user"
-            self.assertNotEqual(run(""), 0)
-
-    def test_a_reachable_machine_counts_as_started_while_slow_units_still_run(self):
-        self.assertTrue(self.boot_good({"ssh.socket": (True, True), "tailscaled.service": (True, True)}))
-        self.assertTrue(self.boot_good({"ssh.service": (True, True)}))  # no Tailscale here: it doesn't count
-        self.assertFalse(self.boot_good({"ssh.socket": (True, True), "tailscaled.service": (False, True)}))
-        self.assertFalse(self.boot_good({"ssh.service": (False, True)}))
-        self.assertTrue(self.boot_good({}))  # no SSH server enabled at all: nothing to wait for
-        self.assertFalse(self.boot_good({"ssh.socket": (True, True)}, job="42"))  # the network step still queued
-
-
-class KernelFile(unittest.TestCase):
-    def test_a_cut_short_kernel_is_spotted_from_its_own_header(self):
-        head = bytearray(1024)
-        head[0x202:0x206] = b"HdrS"
-        head[0x1f1] = 27                                   # setup sectors
-        head[0x1f4:0x1f8] = (500000).to_bytes(4, "little")  # protected-mode part, in 16-byte units
-        full = 28 * 512 + 500000 * 16
-        self.assertFalse(rec.bzimage_short(bytes(head), full))
-        self.assertFalse(rec.bzimage_short(bytes(head), full + 4096))  # a signature appended: fine
-        self.assertTrue(rec.bzimage_short(bytes(head), full // 3))
-        self.assertIsNone(rec.bzimage_short(b"\x7fELF" + bytes(1020), 10 ** 7))  # not a bzImage: not judged
-
-    def test_the_real_kernels_here_are_whole(self):
-        for f in __import__("glob").glob("/boot/vmlinuz-*")[:2]:
-            try:
-                with open(f, "rb") as fh:
-                    head = fh.read(1024)
-            except OSError:
-                self.skipTest("kernel files are root-only here")
-            self.assertFalse(rec.bzimage_short(head, os.path.getsize(f)), f)
-
-
-class AfterBoot(unittest.TestCase):
-    def test_a_normal_boot_clears_the_failure_count(self):
-        acts, st = rec.after_boot(1, "7.0-2", "7.0-2", {"fails": {"7.0-2": 1}}, now=100)
-        self.assertEqual(acts, [])
-        self.assertEqual(st["fails"], {})
-
-    def test_the_previous_kernel_is_pinned_after_the_newest_fails_twice(self):
-        acts, st = rec.after_boot(3, "7.0-1", "7.0-2", {}, now=100)
-        self.assertNotIn("pin", [a for a, _ in acts])
-        acts, st = rec.after_boot(3, "7.0-1", "7.0-2", st, now=200)
-        self.assertIn(("pin", "7.0-1"), acts)
-        self.assertEqual(st["pinned"], "7.0-1")
-        acts, st = rec.after_boot(1, "7.0-1", "7.0-2", st, now=300)  # same newest kernel: stays pinned
-        self.assertNotIn("unpin", [a for a, _ in acts])
-        acts, st = rec.after_boot(1, "7.0-1", "7.0-3", st, now=400)  # a newer one arrives: try it
-        self.assertIn("unpin", [a for a, _ in acts])
-
-    def test_a_fallback_boot_alerts_and_repairs(self):
-        acts, _ = rec.after_boot(2, "7.0-2", "7.0-2", {}, now=1)
-        self.assertEqual([a for a, _ in acts], ["alert", "repair"])
 
 
 class Fleet(unittest.TestCase):
@@ -469,7 +128,8 @@ class QuietWatch(unittest.TestCase):
         patches += [
             mock.patch.object(recovery, "boxes", lambda cfg: {"birchbox": "100.64.0.1", "oakbox": "100.64.0.2"}),
             mock.patch.object(recovery, "me", lambda cfg: "birchbox"),
-            mock.patch.object(recovery, "nixos", lambda: False),
+            mock.patch.object(recovery, "STATE", self.tmp),
+            mock.patch.object(recovery, "ALERTS", os.path.join(self.tmp, "alerts")),
             mock.patch.object(recovery, "tailscale_peers", lambda bx: dict(
                 {n: {"online": n in self.online} for n in bx}, _self={"online": True})),
             mock.patch.object(recovery, "holds_now", lambda: set()),
@@ -537,16 +197,14 @@ class QuietWatch(unittest.TestCase):
         self.tick(45)
         self.assertEqual([k for k, _ in self.sent], ["down"])
 
-    def test_on_nixos_the_watch_ends_this_machines_own_mark(self):
-        """heal, which ends it elsewhere, never runs there: the mark kept the machine's own restarts and updates
-        waiting until its time ran out."""
+    def test_the_watch_ends_this_machines_own_mark(self):
+        """Without it the mark kept the machine's own restarts and updates waiting until its time ran out."""
         now = self.clock[0]
         with open(recovery.MAINT_JSON, "w") as f:
             json.dump(rec.clean_mark({"at": now, "until": now + 24 * 3600, "why": "new disk"}, now), f)
         up = [3600.0]
         real_read = recovery.read
-        for name, new in (("nixos", lambda: True), ("STATE", self.tmp), ("ALERTS", os.path.join(self.tmp, "alerts")),
-                          ("boot_time", lambda: int(self.clock[0] - up[0])), ("run", lambda *a, **k: (0, "", "")),
+        for name, new in (("boot_time", lambda: int(self.clock[0] - up[0])), ("run", lambda *a, **k: (0, "", "")),
                           ("notify_peers", lambda *a, **k: {}),
                           ("read", lambda p, d="": f"{up[0]} 0" if p == "/proc/uptime" else real_read(p, d))):
             p = mock.patch.object(recovery, name, new)
@@ -927,17 +585,6 @@ class Hardening(unittest.TestCase):
             self.assertEqual(len(ids), recovery.RELAY_PER_HOUR)
             self.assertTrue(all(i.startswith("relay_oakbox_") for i in ids))
 
-    def test_mounts_that_hold_data_are_never_made_optional(self):
-        text = "UUID=a /var ext4 defaults 0 2\nUUID=b /home/x ext4 defaults 0 2\nUUID=c /boot/efi vfat defaults 0 1\n"
-        out = rec.fstab_make_optional(text, {"/var", "/home/x", "/boot/efi"})
-        self.assertIn("UUID=a /var ext4 defaults 0 2", out)
-        self.assertIn("UUID=b /home/x ext4 defaults 0 2", out)
-        self.assertIn("nofail", out.split("/boot/efi")[-1])
-
-    def test_safe_mode_keeps_proc_hidepid(self):
-        units = rec.safe_units(rec.parse_fstab("proc /proc proc defaults,hidepid=2,gid=adm 0 0\n"))
-        self.assertIn("mount -o remount,hidepid=2,gid=adm /proc", units["treehouse-safe-proc.service"])
-
     def test_the_running_server_uses_pam_and_listens_only_where_told(self):
         conf = rec.sshd_config(2222, "/k", "/h", ["192.168.77.5", "fe80::1%eth0"])
         self.assertIn("UsePAM yes", conf)
@@ -969,18 +616,6 @@ class AlertReallySends(unittest.TestCase):
             self.assertTrue(os.path.exists(os.path.join(d, "down_oakbox_1.json")))
 
 
-class NetworkConfigBroken(unittest.TestCase):
-    def test_a_renamed_card_means_the_config_broke(self):
-        """The VM-found case: a netplan match stops applying and lan0 comes back as enp0s4."""
-        rec_link = {"name": "lan0", "mac": "52:54:00:77:00:02"}
-        self.assertTrue(recovery.link_broken(rec_link, {}, {"52:54:00:77:00:02": "enp0s4"}))
-        with mock.patch.object(recovery.os.path, "exists", lambda p: True), \
-                mock.patch.object(recovery, "read", lambda p, d="": "0x1003"):
-            self.assertFalse(recovery.link_broken(rec_link, {"lan0": True}, {"52:54:00:77:00:02": "lan0"}))
-            self.assertTrue(recovery.link_broken(rec_link, {"lan0": False}, {"52:54:00:77:00:02": "lan0"}))
-            self.assertFalse(recovery.link_broken(rec_link, {}, {"52:54:00:77:00:02": "lan0"}))  # standby/unplugged
-
-
 class Wiring(unittest.TestCase):
     def setUp(self):
         import sbdistro
@@ -992,8 +627,6 @@ class Wiring(unittest.TestCase):
         self.assertIn("sharedbox-recovery \\\n", text)
         self.assertIn('"$LIB/sharedbox-recovery" setup', text)
         self.assertIn('"$SRC/share/recovery"', text)
-        with open(os.path.join(ROOT, "uninstall.sh")) as f:
-            self.assertIn("sharedbox-recovery teardown", f.read())
 
     def run_janitor_with_gate(self, gate_result):
         import sbcommon as sb
@@ -1038,13 +671,9 @@ class Wiring(unittest.TestCase):
         for q in quiet:
             q.start()
             self.addCleanup(q.stop)
-        with mock.patch.object(recovery, "check", lambda cfg, **k: (True, {})), self.assertRaises(SystemExit) as cm:
+        with self.assertRaises(SystemExit) as cm:
             recovery.fail_open("restart", boom, {}, None)
         self.assertEqual(cm.exception.code, 0)
-        # ...but a broken gate plus a startup chain that definitely won't come back: still refused
-        with mock.patch.object(recovery, "check", lambda cfg, **k: (False, {})), self.assertRaises(SystemExit) as cm:
-            recovery.fail_open("restart", boom, {}, None)
-        self.assertEqual(cm.exception.code, rec.REFUSE)
         # ...and a refusal whose alert blows up is still a refusal
         with mock.patch.object(recovery, "alert", lambda *a, **k: 1 / 0), self.assertRaises(SystemExit) as cm:
             recovery.refuse({}, "restart", "boot chain", (({}, "x", "t", "x"), {}))
@@ -1052,7 +681,7 @@ class Wiring(unittest.TestCase):
         with self.assertRaises(SystemExit) as cm:
             recovery.fail_open("restart", lambda cfg, a: sys.exit(rec.REFUSE), {}, None)
         self.assertEqual(cm.exception.code, rec.REFUSE)
-        with mock.patch.object(recovery, "check", lambda cfg, **k: (True, {})), self.assertRaises(SystemExit) as cm:
+        with self.assertRaises(SystemExit) as cm:
             recovery.fail_open("restart", lambda cfg, a: sys.exit(1), {}, None)
         self.assertEqual(cm.exception.code, 0)
 
@@ -1087,19 +716,11 @@ class Wiring(unittest.TestCase):
                 jan.cmd_reboot(dict(sb.DEFAULTS), type("A", (), {"dry_run": False, "if_required": False})())
             self.assertEqual(calls, [])
 
-    def test_switched_off_the_automatic_repairs_do_nothing(self):
-        a = type("A", (), {"repair": True, "quiet": True, "json": False, "alert": False, "why": "shutdown"})()
-        with mock.patch.object(recovery, "check", lambda *x, **k: self.fail("checked")), \
-                self.assertRaises(SystemExit) as cm:
-            recovery.cmd_check({"RECOVERY": "off"}, a)
-        self.assertEqual(cm.exception.code, 0)
-
-    def test_on_nixos_the_gate_and_the_quiet_check_just_say_go(self):
+    def test_the_gate_and_the_quiet_check_just_say_go(self):
         """The check there has nothing to judge (the boot chain is the NixOS configuration's). Its answer must have
         every field: without one the gate crashed, and the owner got an alert at every scheduled restart."""
         alerts = []
-        with mock.patch.object(recovery, "nixos", lambda: True), \
-                mock.patch.object(recovery, "boxes", lambda cfg: {"birchbox": "100.64.0.1"}), \
+        with mock.patch.object(recovery, "boxes", lambda cfg: {"birchbox": "100.64.0.1"}), \
                 mock.patch.object(recovery, "me", lambda cfg: "birchbox"), \
                 mock.patch.object(recovery, "event", lambda *a, **k: None), \
                 mock.patch.object(recovery, "alert", lambda *a, **k: alerts.append(a) or []):
@@ -1109,9 +730,8 @@ class Wiring(unittest.TestCase):
                     recovery.cmd_restart_gate({"RECOVERY": "on"}, a)
                 self.assertEqual(cm.exception.code, 0)
             a = type("A", (), {"repair": True, "quiet": True, "json": False, "alert": True, "why": "net-guard"})()
-            with self.assertRaises(SystemExit) as cm:
+            with mock.patch("builtins.print", lambda *x, **k: self.fail(x)):
                 recovery.cmd_check({"RECOVERY": "on"}, a)
-            self.assertEqual(cm.exception.code, 0)
         self.assertEqual(alerts, [])
 
     def test_a_restart_whose_turn_came_late_rechecks_agents(self):

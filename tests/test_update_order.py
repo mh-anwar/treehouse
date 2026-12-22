@@ -6,6 +6,7 @@ import contextlib
 import importlib.machinery
 import importlib.util
 import io
+import json
 import os
 import shutil
 import subprocess
@@ -364,7 +365,6 @@ class FailedStart(unittest.TestCase):
                                          MAINT_PEERS_JSON=j("m.json"), WAITING_TOLD_JSON=j("told.json"),
                                          boxes=lambda cfg: dict(BOXES), me=lambda cfg: "oakbox",
                                          quiet_peers=lambda cfg, now=None: set(), boot_time=lambda: self.boot,
-                                         check=lambda *a, **k: (True, {}), print_check=lambda *a, **k: None,
                                          announce=lambda *a: T0, event=lambda *a, **k: None, ask=self.ask,
                                          main_machine=lambda cfg: "oakbox", reboot_base=lambda cfg, now: 0,
                                          tailscale_peers=lambda bx: {n: {"online": True} for n in bx},
@@ -518,17 +518,32 @@ class OneMessage(unittest.TestCase):
         self.assertIn("elmbox and oakbox couldn't install the newest version for 4 nights", text)
         self.assertIsNone(rec.waiting_message({"oakbox": {"restart": w(2, "x")}, "elmbox": {}}))
 
+    def test_no_main_machine_known(self):
+        """The first by name that is online sends it, and nobody else."""
+        with tempfile.TemporaryDirectory() as d:
+            rec.save_waits(d, {"update": {"since": T0, "last": T0, "nights": 5, "night": "x", "why": "w", "fix": "f"}})
+            for me, up, sends in (("birchbox", BOXES, True), ("oakbox", BOXES, False), ("elmbox", ("elmbox", "oakbox"), True)):
+                told = []
+                with mock.patch.multiple(
+                        recovery, WAITING_TOLD_JSON=os.path.join(d, me), STATE_DIR=d, boxes=lambda cfg: dict(BOXES),
+                        me=lambda cfg, me=me: me, main_machine=lambda cfg: "", ask=lambda *a, **k: {}, boot_time=lambda: 0,
+                        tailscale_peers=lambda bx, up=up: {n: {"online": n in up} for n in bx},
+                        alert=lambda *a, **k: told.append(a)), \
+                        mock.patch.object(recovery.time, "localtime", lambda t=0: type("T", (), {"tm_hour": 12})()):
+                    recovery.tell_waiting({}, T0 + 60)
+                self.assertEqual(bool(told), sends, me)
+
     def test_only_the_main_machine_sends_it(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.multiple(
                 recovery, WAITING_TOLD_JSON=os.path.join(d, "t"), boxes=lambda cfg: dict(BOXES), me=lambda cfg: "oakbox",
-                main_machine=lambda cfg: "birchbox", ask=mock.Mock(side_effect=AssertionError)), \
+                main_machine=lambda cfg: "birchbox", tailscale_peers=lambda bx: {}, ask=mock.Mock(side_effect=AssertionError)), \
                 mock.patch.object(recovery.time, "localtime", lambda t=0: type("T", (), {"tm_hour": 12})()):
             recovery.tell_waiting({}, T0)
 
 
 class Busy(unittest.TestCase):
     """What counts as work an install or a restart would disturb."""
-    SS = ("0 0 100.64.0.3:22 100.64.0.2:51000 users:((\"sshd-session\",pid=10,fd=4))\n"
+    SS = ("0 0 100.64.0.3:22 100.64.0.2:51000 users:((\"sshd-session\",pid=11,fd=7),(\"sshd-session\",pid=10,fd=7))\n"
           "\t bbr rto:203 bytes_sent:%d bytes_acked:5 bytes_received:100 segs_out:3\n"
           "0 0 [::ffff:100.64.0.3]:%d [::ffff:100.64.0.4]:52000 users:((\"chrome\",pid=30,fd=9))\n"
           "\t cubic bytes_sent:%d bytes_received:7\n"
@@ -543,22 +558,72 @@ class Busy(unittest.TestCase):
             return sbbusy.machines({"WEB_PORT": "8090"})
 
     def test_work_of_linked_machines(self):
-        kept = {10: (1, "sshd-session", 0), 11: (10, "sshd-session", 0)}
+        kept = {10: (1, "sshd-session", 0), 11: (10, "sshd-session", 0), 30: (1, "chrome", 9)}
         check = {**kept, 12: (11, "bash", 0), 13: (12, "pytest", 5)}
         quiet, moved = (0, 0, 0), (0, 90_000, 0)
         self.assertEqual(self.machines(quiet, quiet, kept), [])                       # a kept connection
         self.assertEqual(self.machines(quiet, quiet, check), ["birchbox runs pytest here"])
-        self.assertEqual(self.machines(quiet, moved, kept), ["elmbox moves data with this machine"])    # its browser here
+        self.assertEqual(self.machines(quiet, (90_000, 0, 0), kept), ["birchbox moves data with an SSH tunnel or file copy here"])
+        window = {**kept, 12: (11, "bash", 0)}
+        for argv, says in ((["-bash"], []), (["bash", "-c", "read x"], ["birchbox runs bash here"])):   # only a prompt, or a command
+            with mock.patch.object(sb, "argv_of", lambda p, argv=argv: argv):
+                self.assertEqual(self.machines(quiet, quiet, window), says)
+        with mock.patch.object(sb, "argv_of", lambda p: ["-bash"]):         # a window that runs something
+            self.assertEqual(self.machines(quiet, quiet, {**window, 13: (12, "vim", 0)}), ["birchbox runs vim here"])
+        self.assertEqual(self.machines(quiet, moved, kept), ["elmbox moves data with chrome here"])    # its browser here
         self.assertEqual(self.machines(quiet, moved, kept, port=8090), [])            # the dashboard, asked by the others
         self.assertEqual(self.machines(quiet, (0, 0, 90_000), kept), [])              # not a linked machine
 
-    def test_an_agent_that_waits_for_another_machine(self):
+    # What idle and waiting agents look like, recorded from running ones: pid: (parent, name, session, seconds after the
+    # agent, command line).
+    CODEX = "/opt/sharedbox/agents/openai+codex/bin/"
+    T3_CLAUDE = {20: (1, "claude.exe", 20, 0, ["claude", "--output-format", "stream-json"]),
+                 21: (20, "sh", 20, 0, ["/bin/sh", "-c", "read -r _ <&4 || exit 1", "t3-claude"])}     # T3's own helper
+    CLAUDE = {20: (1, "claude.exe", 9, 0, ["claude"]), 21: (20, "python3", 9, 0, ["python3", "mcp.py"]),
+              22: (20, "bash", 9, 0, ["bash", "-c", "python3 mcp.py; true"]), 23: (22, "python3", 9, 0, ["python3", "mcp.py"])}
+    CODEX_IDLE = {20: (1, "codex", 9, 0, [CODEX + "codex"]), 21: (20, "python3", 9, 1, ["python3", "mcp.py"]),
+                  22: (20, "bash", 9, 1, ["bash", "-c", "python3 mcp.py; true"]), 23: (22, "python3", 9, 1, ["python3", "mcp.py"]),
+                  24: (20, "codex-code-mode", 9, 500, [CODEX + "codex-code-mode-host", "--listen", "stdio://"])}
+
+    def waiting(self, tree, found=None):
+        import sbagents
+        table = {p: (v[0], v[1], 0) for p, v in tree.items()}
+        agents = {p: (1000, a, 0) for p, v in tree.items() for a in [sbagents.which(v[1], v[4])] if a}
         with mock.patch.object(sb, "busy_agents", lambda uids, seconds=0: {}), \
                 mock.patch.object(sbbusy, "account", lambda uid: "ada"), \
-                mock.patch.object(sb, "agent_processes", lambda uids: {20: (1000, "claude", 5)}):
-            for child, want in (("ssh", ["ada: claude waiting for a command on another machine"]), ("bash", [])):
-                with mock.patch.object(sb, "process_table", lambda: {20: (1, "claude", 5), 21: (20, child, 0)}):
-                    self.assertEqual(sbbusy.agents({1000}), want)
+                mock.patch.object(sb, "argv_of", lambda p: tree[p][4]), \
+                mock.patch.object(sb, "session_age", lambda p: (tree[p][2], 7200 - tree[p][3])), \
+                mock.patch.object(sb, "process_table", lambda: table), \
+                mock.patch.object(sb, "agent_processes", lambda uids: agents):
+            return sbbusy.agents({1000}, found)
+
+    def test_an_idle_agent_and_what_it_keeps_running(self):
+        for tree in (self.T3_CLAUDE, self.CLAUDE, self.CODEX_IDLE):
+            self.assertEqual(self.waiting(tree), [])
+
+    def test_an_agent_that_waits_quietly(self):
+        """Nothing uses the processor: only what is below the agent tells it apart from an idle one."""
+        called = []
+        shell = {30: (20, "bash", 30, 2, ["bash", "-c", "source snapshot; sleep 600"]), 31: (30, "sleep", 30, 2, ["sleep", "600"])}
+        alone = {30: (20, "sleep", 30, 5, ["sleep", "600"])}           # `bash -lc "sleep 600"` became the sleep
+        late = {30: (20, "make", 9, 300, ["make"])}                    # an agent that keeps commands in its own session
+        for idle, more, want in ((self.T3_CLAUDE, shell, "claude (process 20, started 2 h ago) waiting for sleep"),
+                                 (self.CLAUDE, shell, "claude (process 20, started 2 h ago) waiting for sleep"),
+                                 (self.CODEX_IDLE, alone, "codex (process 20, started 2 h ago) waiting for sleep"),
+                                 (self.CLAUDE, late, "claude (process 20, started 2 h ago) waiting for make")):
+            self.assertEqual(self.waiting({**idle, **more}, lambda: called.append(1)), ["ada: " + want])
+        self.assertEqual(len(called), 4)        # the restart is called off for these too
+
+    def test_an_agent_that_waits_for_another_machine(self):
+        ssh = {30: (20, "bash", 30, 2, ["bash", "-c", "source snapshot"]),
+               31: (30, "ssh", 30, 2, ["ssh", "-o", "BatchMode=yes", "ada@birchbox", "cd app && sudo pytest --key s3cret"])}
+        self.assertEqual(self.waiting({**self.T3_CLAUDE, **ssh}),
+                         ["ada: claude (process 20, started 2 h ago) waiting for pytest on birchbox"])
+        for argv, says in ((["ssh", "-p22", "-N", "birchbox"], "a command on birchbox"), (["ssh"], "a command on another machine"),
+                           (["ssh", "birchbox", "TOKEN=abc", "timeout", "60", "/usr/bin/make", "all"], "make on birchbox"),
+                           (["ssh", "birchbox", "$(odd)"], "a command on birchbox"),
+                           (["ssh", "birchbox", "for i in 1 2; do make; done"], "a command on birchbox")):
+            self.assertEqual(sbbusy.remote_command(argv), says)
 
     def test_t3_answers_for_its_account_and_no_answer_counts_as_busy(self):
         me = os.getuid()
@@ -624,6 +689,49 @@ class Switch(unittest.TestCase):
         self.assertEqual((running, list(failed), outage), ("old", ["new"], False))
         running, failed, outage = self.apply(lambda s, t: t < 6)                 # offline on the old one as well
         self.assertEqual((running, failed, outage), ("old", {}, True))
+
+    def confirm_on(self, polls, timeout=300):
+        """`confirm --on oakbox` against a machine that answers polls in turn: None (unreachable) or (system, state, started).
+        Returns (exit code, how often it was confirmed, every ssh command, what it said)."""
+        clock, sent, cmds, said = [T0], [], [], []
+        polls = list(polls)
+
+        def run(cmd, **kw):
+            cmds.append(cmd)
+            if cmd[-1].endswith("confirm"):
+                sent.append(clock[0])
+                return subprocess.CompletedProcess(cmd, 0)
+            now = polls.pop(0) if len(polls) > 1 else polls[0]
+            if now is None:
+                return subprocess.CompletedProcess(cmd, 255, "")
+            system, state, started = now
+            return subprocess.CompletedProcess(cmd, 0, f"{system}\n" + json.dumps({"state": state, "new": "new", "started": started}))
+        with mock.patch.multiple(switch, run=run, log=said.append), mock.patch.object(switch.time, "time", lambda: clock[0]), \
+                mock.patch.object(switch.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s)):
+            return switch.confirm_on("oakbox", timeout), len(sent), cmds, said
+
+    def test_a_confirmation_survives_a_connection_that_breaks(self):
+        before, during, after = ("old", "done", 1), ("old", "switching", 2), ("new", "switching", 2)
+        rc, sent, cmds, _ = self.confirm_on([before, None, during, None, None, after, ("new", "done", 2)])
+        self.assertEqual((rc, sent), (0, 1))                                   # not while the old version still ran
+        self.assertTrue(all("ControlPath=none" in c for c in cmds))            # never a connection somebody else may end
+
+    def test_a_confirmation_says_when_the_version_did_not_stay(self):
+        self.assertEqual(self.confirm_on([("new", "switching", 2), ("old", "rolling-back", 2), ("old", "rolled-back", 2)])[0], 1)
+        rc, sent, _, said = self.confirm_on([("old", "done", 1)], timeout=60)  # no switch ever began
+        self.assertEqual((rc, sent), (1, 0))
+        self.assertIn("gave up", said[-1])
+        self.assertEqual(self.confirm_on([None], timeout=60)[:2], (1, 0))
+
+    def test_nothing_to_confirm_is_said(self):
+        d = tempfile.mkdtemp(prefix="sbswitch-")
+        self.addCleanup(shutil.rmtree, d, True)
+        said, mark = [], os.path.join(d, "c", "confirm")
+        with mock.patch.multiple(switch, LAST=os.path.join(d, "last"), CONFIRM=mark, log=said.append), \
+                mock.patch.object(sys, "argv", ["treehouse-switch", "confirm"]):
+            self.assertEqual((switch.main(), os.path.exists(mark)), (1, False))
+            switch.write_json(switch.LAST, {"state": "switching"})
+            self.assertEqual((switch.main(), os.path.exists(mark)), (0, True))
 
 
 if __name__ == "__main__":

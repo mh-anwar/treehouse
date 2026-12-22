@@ -1101,7 +1101,7 @@ def report(w, n=15):
     return {"on": is_on(w.cfg, w.home), "machine_on": sbbalance.enabled(w.cfg), "here": here,
             "machines": [{"name": r["name"], "room": room.get(r["name"]), "cores": (r["data"] or {}).get("ncpu"),
                           "agents": (r["data"] or {}).get("agents"), "person": (r["data"] or {}).get("person"),
-                          "recent_starts": round(just.get(r["name"], 0), 1)} for r in rows],
+                          "maintenance": (r["data"] or {}).get("maintenance") is True, "recent_starts": round(just.get(r["name"], 0), 1)} for r in rows],
             "decisions": log[-n:] if n else []}
 
 
@@ -1119,6 +1119,7 @@ def report_text(r):
             continue
         lines.append(f"  {m['name']:<16} room {m['room']:<6g} of {m['cores']} cores, {m['agents'] if m['agents'] is not None else '?'}"
                      f" agent sessions" + (f", {m['recent_starts']:g} just started" if m["recent_starts"] else "")
+                     + (", marked for maintenance: gets no new work" if m.get("maintenance") else "")
                      + (", someone is using it" if m["person"] else "") + (" (here)" if m["name"] == r["here"] else ""))
     lines.append("Latest starts:" if r["decisions"] else "No starts yet.")
     for e in reversed(r["decisions"]):

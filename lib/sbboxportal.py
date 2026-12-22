@@ -648,6 +648,13 @@ def cmd_portal(a):
             except ValueError:
                 req = None
             out = portal_team(req) if isinstance(req, dict) else {"ok": False, "error": "bad request"}
+        elif a.action == "history":  # the dashboard's History tab: only reads ~/me (JSON on stdin)
+            import sbhistory
+            try:
+                req = json.loads(sys.stdin.read(4096) or "{}")
+            except ValueError:
+                req = None
+            out = sbhistory.answer(HOME, req, sbhistory.site_env(HOME, CFG)) if isinstance(req, dict) else {"ok": False, "error": "bad request"}
         elif a.action in ("msg", "where"):
             try:
                 req = json.loads(sys.stdin.read(16 << 10) or "{}")

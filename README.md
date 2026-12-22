@@ -18,7 +18,7 @@ Turn a spare Linux computer into a fast machine for AI coding agents that you an
 
 ## Get started
 
-On the machine (NixOS, or Debian/Ubuntu on the older 2.4 line), open Claude Code or Codex and paste this:
+On the machine, open Claude Code or Codex and paste this:
 
 ```text
 Set up treehouse on this machine for me: https://github.com/mh-anwar/treehouse
@@ -60,8 +60,6 @@ The numbers at the top are measured before and after. Built for how agents work:
 ## Requirements
 
 A machine with [NixOS](https://nixos.org/download/) on it. Give treehouse to your agent (above) and it sets up the rest.
-Debian and Ubuntu machines can use the 2.4 line, which gets fixes only, and move to NixOS in place when you like
-([docs/nixos.md](docs/nixos.md)).
 
 ## More
 

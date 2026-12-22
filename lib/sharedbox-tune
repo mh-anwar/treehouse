@@ -28,8 +28,7 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-if os.environ.get("SHAREDBOX_LIB", HERE) not in sys.path:
-    sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", HERE))
+sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", os.path.dirname(os.path.realpath(__file__))))
 try:  # where treehouse's own units and drop-ins live (/etc/systemd/system.attached on NixOS), lib/sbunits.py
     import sbunits
     UNIT_DIR = sbunits.unit_dir()
@@ -404,7 +403,7 @@ def check_wired():
     for port in wired_ports():
         ok, how = wired_config(port)
         out.append(finding(f"wired port {port} gets an address by itself", ok, how if ok else "no DHCP config",
-                           "DHCP (/etc/netplan/90-treehouse-wired.yaml)",
+                           "DHCP (services.treehouse.network)",
                            "plugging a cable in should just work on any port; a config pinned to another machine's "
                            "MAC address leaves the port dead. Updating treehouse installs the wired-port config",
                            "treehouse"))
@@ -480,15 +479,7 @@ def check_netguard(status=None, now=None):
                            "Savings', Dell 'Deep Sleep Control') = Off",
                            "a machine that is off can't fix itself: the BIOS has to turn it back on after a power cut "
                            "and keep the network card listening for the other machines' wake packet", "owner"))
-    if s["wifi"] == "netplan":
-        ws = st.get("wifi_setup") or {}
-        why = ("a different or replaced USB dongle gets no Wi-Fi, because the config names one dongle's MAC "
-               "address. Updating treehouse moves it to the any-dongle config")
-        if ws.get("ok") is False:
-            why = f"moving it failed ({ws.get('why')}); {why}. `sudo sharedbox-netguard wifi-setup --retry`"
-        out.append(finding("Wi-Fi works with any USB dongle", False, "pinned to " + ", ".join(s["pinned"]),
-                           "any dongle (/etc/systemd/network/80-sharedbox-wifi.network)", why, "treehouse"))
-    elif s["wifi"] == "treehouse":
+    if s["wifi"]:
         out.append(finding("Wi-Fi works with any USB dongle", True, "any dongle", "any dongle", "", "treehouse"))
     label = s.get("standby_label")
     if label:
@@ -533,9 +524,7 @@ def network_lines(s):
                      + ("connected" if ln["carrier"] else "no link")
                      + (f", {', '.join(ln['ipv4'])}" if ln["ipv4"] else "")
                      + (f", route metric {ln['metric']}" if ln["metric"] is not None else ""))
-    w = {"treehouse": "any USB dongle", "": "not configured"}.get(s["wifi"]) \
-        or "pinned to " + ", ".join(s["pinned"]) + " (MAC-named; another dongle gets no Wi-Fi)"
-    lines.append(f"  Wi-Fi config: {w}")
+    lines.append("  Wi-Fi config: " + ("any USB dongle" if s["wifi"] else "not configured"))
     if s.get("standby_label"):
         lines.append(f"  {s['standby_label']}")
     st = s.get("state") or {}
@@ -711,9 +700,6 @@ def cmd_check(a):
 
 def tune_setting(key, default="auto"):
     try:
-        lib = os.environ.get("SHAREDBOX_LIB", HERE)
-        if lib not in sys.path:
-            sys.path.insert(0, lib)
         import sbcommon as sb
         v = str(sb.load_config().get(key, default)).strip().lower()
     except Exception:
@@ -747,7 +733,6 @@ def write_if_changed(path, body, mode=0o644):
 # ---------- speed: VMs, CPU side-channel mitigations, open files ----------
 
 def sb_module():
-    sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", HERE))
     import sbcommon as sb
     return sb
 
@@ -836,16 +821,6 @@ def check_mitigations():
     return []
 
 
-def update_grub():
-    import shutil
-    if os.path.exists("/etc/NIXOS"):   # never on NixOS: /boot/grub may be another system's (a machine moved in place)
-        return False
-    for cmd in (["update-grub"], ["grub-mkconfig", "-o", "/boot/grub/grub.cfg"]):
-        if shutil.which(cmd[0]):
-            return subprocess.run(cmd, capture_output=True, text=True).returncode == 0
-    return False
-
-
 # Open files: systemd's default soft limit is 1024, too low for dev servers, file watchers, test runners and big
 # builds ("EMFILE: too many open files"). 65536 is what Docker and most dev setups use; the hard limit stays 524288.
 NOFILE_SOFT, NOFILE_HARD = 65536, 524288
@@ -917,7 +892,6 @@ def check_agent_env():
 # one 15-30 ms; federation and agents make thousands a day). nix/parts/core.nix makes ssh read the file. The
 # keepalive ends a shared connection whose machine went away, so later commands don't hang on it.
 SSH_MUX = "/etc/ssh/ssh_config.d/60-sharedbox-mux.conf"
-PAM_SSHD = "/etc/pam.d/sshd"
 
 
 def ssh_mux_body():
@@ -1693,11 +1667,10 @@ def check_console_blank():
 # when nothing is plugged in or nothing talks to them; any plugged-in or used device wakes them. USB devices
 # themselves (keyboards, mice, dongles) are left alone: some drop keypresses when they autosuspend. The USB
 # controllers stay on whenever the network may run over USB: a USB network adapter is present, or a Wi-Fi config
-# exists (treehouse's any-dongle fallback, or netplan's), so a stick plugged in during a cable failure is seen at
+# exists (treehouse's any-dongle fallback), so a stick plugged in during a cable failure is seen at
 # once without relying on the controller's wake-up signal.
 PCI_PM_DRIVERS = {"xhci_hcd": "USB controller", "ehci-pci": "USB controller", "mei_me": "management engine"}
-WIFI_CONFIGS = ("/etc/sharedbox/wifi/wpa_supplicant.conf", "/run/netplan/wpa-*.conf",
-                "/run/systemd/system/netplan-wpa-*.service")
+WIFI_CONFIGS = ("/etc/sharedbox/wifi/wpa_supplicant.conf",)
 
 
 def pci_driver(dev):
@@ -2032,7 +2005,6 @@ BACKUP_STATE = "/var/lib/sharedbox/backup.json"
 def check_backup(now=None):
     import time
     try:
-        sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", HERE))
         import sbcommon as sb
         repo = str(sb.load_config(sb.CONF_PATH).get("BACKUP_DIR") or "").strip()
     except Exception:
@@ -2077,7 +2049,6 @@ BACKUP_SERVE_STALE_HOURS = 36
 def check_backup_serve(now=None, active=None, ip=None):
     import time
     try:
-        sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", HERE))
         import sbcommon as sb
         d = str(sb.load_config(sb.CONF_PATH).get("BACKUP_SERVE_DIR") or "").strip()
     except Exception:
@@ -2227,7 +2198,6 @@ def apply_containers():
 
 def job_slots():
     try:
-        sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", HERE))
         import sbcommon as sb
         return sb.docker_job_slots(sb.load_config())
     except Exception:
@@ -2273,76 +2243,6 @@ def cmd_apply(a):
             print(f"{getattr(step, '__name__', 'step')}: {e}", file=sys.stderr)
 
 
-REVERT_KEEP = ("sharedbox",)   # under /etc: the owner's settings, which uninstall keeps
-# package conffiles apply rewrites whole: put back with the package's own default (deleting a conffile makes dpkg
-# leave it missing on every later upgrade), while the package is still installed
-REVERT_RESTORE = {"default/earlyoom": ("earlyoom", "# Default settings for earlyoom (put back by treehouse's "
-                                                   "uninstall)\n\n# Options to pass to earlyoom\n"
-                                                   'EARLYOOM_ARGS="-r 3600"\n')}
-PAM_NOUPDATE_RE = re.compile(r"^(session\s+optional\s+pam_motd\.so\s+motd=/run/motd\.dynamic) noupdate\s*$", re.M)
-
-
-def ours(path):
-    """A file `apply` wrote: its first line is treehouse's marker (apt's preference files need "Explanation:")."""
-    try:
-        with open(path, errors="replace") as f:
-            first = f.readline(512)
-    except OSError:
-        return False
-    return first.startswith((MANAGED, "Explanation: " + MANAGED[2:]))
-
-
-def revert(root="/etc", pam=PAM_SSHD, installed=None):
-    """Undo `apply` for uninstall.sh: every file under /etc it wrote (first line MANAGED) goes, except a package's
-    conffile (REVERT_RESTORE), which gets the package's default back, and the login-message edit of /etc/pam.d/sshd
-    is taken back. What the running system already uses (sysctl values, the watchdog, GRUB's menu once rebuilt)
-    goes back to the distro's defaults at the next restart. Returns the paths removed or put back."""
-    import shutil
-    installed = installed or shutil.which
-    gone = []
-    keep = {os.path.join(root, k) for k in REVERT_KEEP}
-    restore = {os.path.join(root, k): v for k, v in REVERT_RESTORE.items()}
-    for d, dirs, files in os.walk(root):
-        dirs[:] = [x for x in dirs if os.path.join(d, x) not in keep and not os.path.islink(os.path.join(d, x))]
-        for n in files:
-            p = os.path.join(d, n)
-            if not os.path.islink(p) and os.path.isfile(p) and ours(p):
-                try:
-                    if p in restore and installed(restore[p][0]):
-                        tmp = p + ".sbtmp"
-                        with open(tmp, "w") as f:
-                            f.write(restore[p][1])
-                        os.chmod(tmp, 0o644)
-                        os.replace(tmp, p)
-                        gone.append(p + " (the package's default put back)")
-                    else:
-                        os.unlink(p)
-                        gone.append(p)
-                except OSError:
-                    pass
-    text = read(pam, None)
-    if text is not None and PAM_NOUPDATE_RE.search(text):
-        new = PAM_NOUPDATE_RE.sub(r"\1", text)
-        tmp = pam + ".sbtmp"
-        with open(tmp, "w") as f:
-            f.write(new + ("" if new.endswith("\n") else "\n"))
-        os.chmod(tmp, 0o644)
-        os.replace(tmp, pam)
-        gone.append(pam + " (login-message edit)")
-    return gone
-
-
-def cmd_revert(a):
-    gone = revert()
-    if any("/grub.d/" in p for p in gone):
-        update_grub()
-    for cmd in (["systemctl", "daemon-reload"], ["udevadm", "control", "--reload"]):
-        subprocess.run(cmd, capture_output=True)
-    for p in gone:
-        print(f"took back {p}")
-    print(f"tuning: {len(gone)} change(s) taken back; the running system follows at the next restart")
-
-
 def main():
     p = argparse.ArgumentParser(prog="sharedbox-tune", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -2362,8 +2262,6 @@ def main():
     x.add_argument("--cmd", default="", help="command to time (default: node -e 0)")
     x.add_argument("--json", action="store_true")
     x.set_defaults(fn=cmd_bench)
-    x = s.add_parser("revert", help="root: take back every file apply wrote (uninstall.sh runs it)")
-    x.set_defaults(fn=cmd_revert)
     a = p.parse_args()
     a.fn(a)
 

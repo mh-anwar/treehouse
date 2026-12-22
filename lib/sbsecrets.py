@@ -29,7 +29,7 @@ import re
 import secrets
 import time
 
-RULES_VERSION = 2       # bump when the rules catch more: `box me clean` then goes over saved history again
+RULES_VERSION = 3       # bump when the rules catch more: `box me clean` then goes over saved history again
 MAX_PEEL = 12           # readings of one text, each with one more layer of escapes undone; it stops when nothing is left to undo
 B64_MAX = 4 << 20       # base64 text longer than this is not opened
 LONG_RUN = 6000         # an unbroken run this long is a picture or an encrypted block, not a place where names stand
@@ -158,6 +158,9 @@ _PIN = re.compile(r"\b(?:pin|passcode|pincode|otp|unlock\s+code|one-time\s+code|
 _PAIR = re.compile(r"\b(?:[Tt]oken|[Cc]ode|[Pp]air\w*(?: code| token)?)[\"'`]{0,2}\s*(?:is|[:=])\s*[\"'`]{0,2}(?P<v>[A-Z0-9]{12})(?![\w\-])")
 _SAID_KEY = re.compile(r"\b(?:api[ _\-]?key|access[ _\-]?key|secret(?:[ _\-]?key)?|auth[ _\-]?key|token|credentials?|private[ _\-]?key|license[ _\-]?key)\b[*_\"'`]{0,3}"
                        r"(?:\s?(?:is|are|here|below|for|from|to|the|my|this|use|with|it's|its)\b[^\n]{0,40}?)?[:\s=]{1,4}[\"'`]?(?P<v>[A-Za-z0-9_+/\-]{20,500}+={0,2})(?![\w.=(])", re.I)
+# a label and its value as a web page's copied text has them: "JWT secret / 9f8a...", on two lines, in two table cells
+_LABEL = re.compile(r"\b(?:(?:jwt|client|api|app|shared|webhook|signing)[ _\-]?)?(?:secret(?:[ _\-]?key)?|api[ _\-]?key|(?:access|auth|bearer|refresh)[ _\-]?token|private[ _\-]?key)\b"
+                    r"[ \t]*(?:[/|>\u2192\u2013\u2014-]{1,2}|\r?\n)[ \t]*\r?\n?[ \t]*[\"'`]?(?P<v>[A-Za-z0-9_+/=.~\-]{20,500}+)(?![\w(])", re.I)
 _SEED = re.compile(r"\b(?:seed\s+phrase|mnemonic|recovery\s+phrase|wallet\s+seed)\b[^\n]{0,40}?[:=\s]\s*[\"'`]?(?P<v>(?:[a-z]{3,8}\s+){11,23}[a-z]{3,8})\b", re.I)
 
 # ---------- layer 3: names ----------
@@ -185,7 +188,7 @@ new old current confirm same see the that this and not for with from was were ha
 value values field input output type name data result response request header headers cookie cookies session sessions auth oauth oauth2 jwt
 unknown disabled enabled require requires needed saved stored rotated leaked exposed found used unused generated random strong weak
 amd64 arm64 i386 armhf x86_64 x64""".split())
-_BAD_TAIL = re.compile(r"(?:ids?|names?|count|counts|urls?|uri|paths?|files?|filename|dir|types?|hash|hashes|sha\d*|digest|length|len|limit|limits|expir\w*|ttl"
+_BAD_TAIL = re.compile(r"(?:ids?|issuer|audience|aud|names?|count|counts|urls?|uri|paths?|files?|filename|dir|types?|hash|hashes|sha\d*|digest|length|len|limit|limits|expir\w*|ttl"
                        r"|at|age|field|env|ref|refs|regex|re|pattern|header|label|labels|placeholder|title|text|hint|help|error|errors|usage|budget|size|total|cost"
                        r"|price|used|left|remaining|max|min|per\w*|index|format|version|source|sources|provider|status|state|valid|exists?|present|required|enabled"
                        r"|visible|visibility|strength|policy|rules?|input|output|prompt|manager|store|storage|service|class|kind|scopes?|endpoint|host|location|mode"
@@ -616,6 +619,8 @@ class Hider:
             for m in _SAID_KEY.finditer(t):
                 add(*m.span("v"), "said-key", lambda v: randomish(v, 20) and not _HEX.match(v) and not _UUID.match(v)
                     and sum(_classes(v)[:3]) == 3 and entropy(v) > 3.7 and "/" not in v[:2])
+            for m in _LABEL.finditer(t):
+                add(*m.span("v"), "named-secret", lambda v: randomish(v, 20) and not _UUID.match(v) and not (_HEX.match(v) and len(v) == 40) and not _wordy(v))
         if "phrase" in low or "mnemonic" in low or "seed" in low:
             for m in _SEED.finditer(t):
                 add(*m.span("v"), "seed-phrase")
@@ -850,7 +855,7 @@ def teachable(kind, v):
     if len(v) < 8 or len(v) > 4000 or _word_like(v) or _placeholder(v) or _UUID.match(v) or v.isdigit():
         return False
     if _HEX.match(v) and kind not in ("password", "url-password", "command-password"):
-        return len(v) not in (40, 64, 7, 8, 12) and len(v) >= 16
+        return len(v) not in (40, 7, 8, 12) and (len(v) != 64 or kind == "named-secret") and len(v) >= 16
     return sum(_classes(v)) >= 3 or randomish(v, 10)
 
 
@@ -893,7 +898,7 @@ def _holds(name, v, whole):
     named = bool(_CORE.search(name.lower())) and _name_class(name) is not None
     if named:
         return sum(_classes(v)) >= 2 or len(v) >= 12
-    if _UUID.match(v) or re.search(r"id$|email|url|host|version|hash|sha", name, re.I) or "@" in v:
+    if _UUID.match(v) or re.search(r"id$|tag$|issuer|email|url|host|version|hash|sha", name, re.I) or "@" in v:
         return False
     return randomish(v, 20) and (whole or sum(_classes(v)[:3]) == 3 and entropy(v) > 3.8 and "/" not in v)
 

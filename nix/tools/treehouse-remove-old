@@ -1,0 +1,1034 @@
+#!/usr/bin/env python3
+"""treehouse-remove-old: take the old system off a machine that was moved onto NixOS in place (docs/nixos.md 7.2).
+
+NixOS lives in a folder of the SAME filesystem as the old system, and people's homes, /srv, treehouse's state and
+Docker's data are still the old system's own folders (bind-mounted). So a careless delete under /old-os destroys
+all of them. This program therefore:
+  - only ever removes names on a fixed list (REMOVE_*); what it doesn't know stays where it is and is shown;
+  - refuses anything a mount, a bind, a swap file, an open file or NixOS's configuration uses, anything that is, lies
+    in or contains such a folder, by path and by inode, and anything on another filesystem; it never follows links;
+  - first only renames things into one holding folder on the same filesystem (`hold`), which `undo` reverses;
+  - deletes that folder in a separate step (`delete`), after a restart and a health check;
+  - keeps what may hold somebody's data (settings, root's files, logs, databases, Docker images, anything in /etc,
+    /opt and /var it doesn't know) in a folder that `delete` never touches.
+Every step writes its journal to disk before it acts, so it can be cut off at any point and run again.
+
+  treehouse-remove-old [plan] [--keep PATH]...   what would happen, with sizes; changes nothing
+  treehouse-remove-old prepare    take the "previous system" out of the NixOS configuration (then: treehouse-switch)
+  treehouse-remove-old hold [--keep PATH]...     move the old system into the holding folder; restart afterwards
+  treehouse-remove-old check      is the machine well since then? (what `delete` asks)
+  treehouse-remove-old undo       put everything back exactly where it was
+  treehouse-remove-old delete --yes              delete the holding folder. This can't be undone
+  treehouse-remove-old status     where this stands
+"""
+import argparse
+import ctypes
+import errno
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import time
+
+STATE = "/var/lib/treehouse/remove-old.json"
+CONFIG = "/etc/nixos/treehouse.nix"
+HELD = "treehouse-held"                 # below the old root; deleted by `delete`
+KEPT = "kept-from-old-system"           # below the old root; never deleted by this program
+BOOT = "/boot"                          # legacy BIOS: the /boot partition
+BOOT_HELD = "boot-partition"            # in HELD: the old system's files from the EFI or /boot partition
+LAST_GOOD = "/nix/var/nix/profiles/system-profiles/last-good"
+
+# ---------- what may be removed: the old system's programs, caches and empty mount points ----------
+REMOVE_TOP = {
+    "bin", "sbin", "lib", "lib32", "lib64", "libx32", "bin.usr-is-merged", "sbin.usr-is-merged", "lib.usr-is-merged",
+    "usr", "boot", "dev", "run", "snap", "nix",
+    "swap.img", "swapfile", "swap.treehouse", "vmlinuz", "vmlinuz.old", "initrd.img", "initrd.img.old",
+}
+# only while there is no file in them (otherwise kept)
+REMOVE_IF_EMPTY = {"cdrom", "media", "mnt", "proc", "sys", "tmp"}
+# children of folders that also hold live or personal things: these names are removed, every other one is kept
+REMOVE_IN = {
+    "opt": {"google"},
+    "root": {".cache", ".npm"},
+    "var": {"cache", "tmp", "lock", "run", ".updated"},
+    "var/lib": {
+        "PackageKit", "app-info", "apt", "aspell", "command-not-found", "dictionaries-common", "dpkg", "dracut",
+        "emacsen-common", "gems", "ghostscript", "grub", "initramfs-tools", "ispell", "kdump", "man-db", "php", "python",
+        "sgml-base", "shim-signed", "snapd", "swcatalog", "tex-common", "texmf", "ubuntu-advantage",
+        "ubuntu-drivers-common", "ubuntu-release-upgrader", "ucf", "update-manager", "update-notifier", "vim", "xfonts",
+        "xkb", "xml-core",
+    },
+}
+KEEP_IN = ("usr/local",)                # taken out of a removed folder first
+KEEP_TOP = {"etc", ".docker"}           # children of etc one by one: treehouse's own live folder is in there
+NEVER_TOP = {"home", "srv", "data", "nixos", "lost+found", HELD, KEPT}
+# on the EFI partition: the old system's loader, and what it had put on the removable path next to BOOTX64.EFI
+ESP_REMOVE = ["EFI/ubuntu", "EFI/debian", "EFI/BOOT/fbx64.efi", "EFI/BOOT/mmx64.efi", "EFI/BOOT/grubx64.efi",
+              "EFI/BOOT/grub.cfg", "EFI/BOOT/BOOTX64.CSV", "treehouse/fallback-before-nixos"]
+# legacy BIOS: on the /boot partition, its kernels, treehouse's rescue images for it and its boot menu. Not grub/ itself:
+# what the disk's first sectors start reads its modules there, whoever's it is
+BOOT_REMOVE = r"(config|initrd\.img|System\.map|vmlinuz|memtest86\+.*)([-.].*)?|treehouse|grub/grub\.cfg\.(old-system|before-treehouse-nixos)"
+OLD_LOADERS = ("\\efi\\ubuntu\\", "\\efi\\debian\\")
+
+
+class Refused(Exception):
+    pass
+
+
+def die(msg):
+    raise SystemExit(f"treehouse-remove-old: {msg}")
+
+
+def say(msg):
+    print(f"==> {msg}", flush=True)
+
+
+def sh(cmd, check=False):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True)
+    except FileNotFoundError:
+        r = subprocess.CompletedProcess(cmd, 127, "", f"{cmd[0]}: not found")
+    if check and r.returncode != 0:
+        die(f"{' '.join(cmd)} failed: {r.stderr.strip() or r.stdout.strip()}")
+    return r
+
+
+def read(path, default=""):
+    try:
+        with open(path) as f:
+            return f.read()
+    except OSError:
+        return default
+
+
+def human(n):
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit != "GB" else f"{n:.1f} GB"
+        n /= 1024
+
+
+def fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+_steps = 0
+
+
+def step():
+    """Called after every change on disk. Tests cut the power here (TREEHOUSE_TEST_STOP_AT=N: wait at step N)."""
+    global _steps
+    _steps += 1
+    if os.environ.get("TREEHOUSE_TEST_STOP_AT") == str(_steps):
+        print(f"stopped at step {_steps}", flush=True)
+        time.sleep(3600)
+
+
+def save_state(st):
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    tmp = STATE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(st, f, indent=1)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, STATE)
+    fsync_dir(os.path.dirname(STATE))
+    step()
+
+
+def load_state():
+    try:
+        with open(STATE) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
+    except ValueError:
+        die(f"{STATE} can't be read; nothing is done without it")
+
+
+# ---------- where things are ----------
+def unescape(p):
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), p)
+
+
+def mounts(text):
+    """[(major:minor, folder of the filesystem that is mounted, mount point)] of a mountinfo file."""
+    out = []
+    for ln in text.splitlines():
+        f = ln.split()
+        if len(f) > 4:
+            out.append((f[2], unescape(f[3]), unescape(f[4])))
+    return out
+
+
+def all_mounts():
+    """Mounts in every process's view (containers and private services have their own)."""
+    seen = {}
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            ns = os.readlink(f"/proc/{pid}/ns/mnt")
+        except OSError:
+            continue
+        if ns not in seen:
+            t = read(f"/proc/{pid}/mountinfo")
+            if t:
+                seen[ns] = mounts(t)
+    return [m for ms in seen.values() for m in ms]
+
+
+def mounted_here():
+    """Every mount point. Not os.path.ismount: it doesn't see a folder bound from the same filesystem, as these are."""
+    return {m[2] for m in mounts(read("/proc/self/mountinfo"))}
+
+
+def find_old_root():
+    """The mount point of the whole old filesystem that / is a folder of, or None."""
+    ms = mounts(read("/proc/self/mountinfo"))
+    root = [m for m in ms if m[2] == "/"]
+    if not root or root[-1][1] == "/":
+        return None
+    dev, sub, _ = root[-1]
+    for d, r, mp in ms:
+        if d == dev and r == "/":
+            return {"path": mp, "nixos": sub.strip("/"), "majmin": dev}
+    return None
+
+
+def inside(p, q):
+    """p is q or lies below it ('' is the root)."""
+    return p == q or q == "" or p.startswith(q + "/")
+
+
+class Live:
+    """Everything on the old filesystem that the running NixOS uses, as paths relative to its top and as inodes."""
+
+    def __init__(self, old, extra=()):
+        self.old = old
+        self.dev = os.lstat(old["path"]).st_dev
+        self.paths = {}    # path -> why
+        self.inodes = {}   # (device, inode) -> (path, why)
+        base = old["path"].rstrip("/")
+        for majmin, root, mp in all_mounts():
+            if majmin == old["majmin"] and root != "/":
+                self.add(root, f"mounted on {mp}")
+            if inside(mp, base) and mp != base:
+                self.add(mp[len(base):], "a mount point")
+        self.add(old["nixos"], "NixOS itself")
+        for ln in read("/proc/swaps").splitlines()[1:]:
+            self.inode_of(unescape(ln.split()[0]), "a swap file in use")
+        for src, why in configured(base):
+            self.add(src, why)
+        for p, why in open_files(base):
+            self.add(p, why)
+        for p in extra:
+            self.add(p, "named by hand")
+        for p, why in self.paths.items():
+            self.inode_of(f"{base}/{p}", why)
+        for mp in {"/", *(m[2] for m in mounts(read("/proc/self/mountinfo")))}:
+            if mp != base:
+                self.inode_of(mp, f"mounted on {mp}")
+
+    def add(self, path, why):
+        path = path.strip("/")
+        if path:
+            self.paths.setdefault(path, why)
+
+    def inode_of(self, path, why):
+        try:
+            s = os.stat(path)
+        except OSError:
+            return
+        self.inodes.setdefault((s.st_dev, s.st_ino), (path, why))
+
+    def clash(self, rel):
+        """Why `rel` can't be touched, by path; None when nothing live is it, holds it or lies in it."""
+        for p, why in self.paths.items():
+            if p == rel:
+                return why
+            if inside(rel, p):
+                return f"lies in {p} ({why})"
+            if inside(p, rel):
+                return f"contains {p} ({why})"
+        return None
+
+
+def configured(base):
+    """Folders of the old filesystem named by fstab, units or the NixOS configuration, mounted now or not."""
+    files = ["/etc/fstab"]
+    for d in ("/etc/systemd/system", "/etc/systemd/user", "/etc/tmpfiles.d", "/etc/cron.d"):
+        for dp, _dirs, names in os.walk(d):
+            files += [os.path.join(dp, n) for n in names]
+    if os.path.isdir("/etc/nixos"):
+        files += [os.path.join("/etc/nixos", n) for n in os.listdir("/etc/nixos") if n.endswith(".nix")]
+    pat = re.compile(re.escape(base) + r"/([A-Za-z0-9._+@/-]+)")
+    out = []
+    for f in files:
+        for m in pat.finditer(read(f)):
+            out.append((m.group(1).rstrip("/."), f"named in {f}"))
+    text = read(CONFIG)
+    m = re.search(r"\bbinds\s*=\s*\[(.*?)\]", text, re.S)
+    for b in re.findall(r'"(/[^"]+)"', m.group(1)) if m else []:
+        out.append((b.strip("/"), "a shared folder in the NixOS configuration"))
+    for d, _s, names in os.walk("/usr/local"):
+        for n in names:
+            p = os.path.join(d, n)
+            if os.path.islink(p) and os.readlink(p).startswith(base + "/"):
+                out.append((os.readlink(p)[len(base) + 1:], f"{p} links to it"))
+    return out
+
+
+def open_files(base):
+    out = []
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit() or int(pid) == os.getpid():
+            continue
+        links = [f"/proc/{pid}/{x}" for x in ("cwd", "exe", "root")]
+        try:
+            links += [f"/proc/{pid}/fd/{x}" for x in os.listdir(f"/proc/{pid}/fd")]
+        except OSError:
+            pass
+        for ln in links:
+            try:
+                t = os.readlink(ln)
+            except OSError:
+                continue
+            if t.startswith(base + "/"):
+                out.append((t[len(base) + 1:].removesuffix(" (deleted)"), f"open in process {pid}"))
+        for t in set(re.findall(re.escape(base) + r"/(\S+)", read(f"/proc/{pid}/maps"))):
+            out.append((t, f"in use by process {pid}"))
+    return out
+
+
+def walk_check(path, live):
+    """(bytes on disk, files) of path; Refused when it reaches another filesystem or a live folder's inode.
+    Never follows a link."""
+    total, files, seen = 0, 0, set()
+    stack = [path]
+    while stack:
+        p = stack.pop()
+        s = os.lstat(p)
+        if s.st_dev != live.dev:
+            raise Refused(f"{p} is on another filesystem")
+        hit = live.inodes.get((s.st_dev, s.st_ino))
+        if hit:
+            raise Refused(f"{p} is the same folder or file as one in use ({hit[1]})")
+        if stat.S_ISDIR(s.st_mode):
+            total += s.st_blocks * 512
+            with os.scandir(p) as it:
+                stack += [e.path for e in it]
+            continue
+        files += 1
+        if s.st_nlink > 1:
+            if s.st_ino in seen:
+                continue
+            seen.add(s.st_ino)
+        total += s.st_blocks * 512
+    return total, files
+
+
+def other_nix_profiles(top):
+    """Nix profiles in the old store that belong to somebody other than root: then the store is kept."""
+    d = os.path.join(top, "nix/var/nix/profiles/per-user")
+    try:
+        return sorted(n for n in os.listdir(d) if n != "root" and os.listdir(os.path.join(d, n)))
+    except OSError:
+        return []
+
+
+# ---------- the plan ----------
+def make_plan(old, live, keep=()):
+    """{"items": [...], "stays": [(path, why)], "refused": [(path, why)]}. Items in the order they are moved."""
+    top = old["path"].rstrip("/")
+    items, stays, refused = [], [], []
+
+    def consider(rel, kind):
+        path = f"{top}/{rel}"
+        why = live.clash(rel)
+        if why:
+            refused.append((rel, why))
+            return
+        try:
+            size, files = walk_check(path, live)
+        except Refused as e:
+            refused.append((rel, str(e)))
+            return
+        s = os.lstat(path)
+        dst = f"{top}/{HELD if kind == 'remove' else KEPT}/{rel}"
+        items.append({"src": path, "dst": dst, "rel": rel, "kind": kind, "dev": s.st_dev, "ino": s.st_ino,
+                      "size": size, "files": files})
+
+    def children(rel, removable):
+        """One by one: `removable` names are removed, the rest is kept; live folders stay."""
+        for n in sorted(os.listdir(f"{top}/{rel}")):
+            r = f"{rel}/{n}"
+            if r in REMOVE_IN:
+                continue
+            why = live.clash(r)
+            if why:
+                stays.append((r, why))
+            else:
+                consider(r, "remove" if n in removable else "keep")
+
+    names = sorted(os.listdir(top))
+    keep = [k.strip("/") for k in keep]
+    for k in keep:
+        if k in NEVER_TOP | KEEP_TOP | REMOVE_TOP | REMOVE_IF_EMPTY | set(REMOVE_IN) or k not in names:
+            die(f"--keep {k}: name one thing directly in {top} that isn't on this program's list")
+        consider(k, "keep")
+    for r in sorted(REMOVE_IN, key=len, reverse=True):   # var/lib before var
+        if os.path.isdir(f"{top}/{r}") and not os.path.islink(f"{top}/{r}"):
+            if live.clash(r) and not (live.clash(r) or "").startswith("contains"):
+                stays.append((r, live.clash(r)))
+                continue
+            children(r, REMOVE_IN[r])
+    for r in KEEP_IN:
+        if os.path.isdir(f"{top}/{r}") and not os.path.islink(f"{top}/{r}"):
+            consider(r, "keep")
+    for n in names:
+        path = f"{top}/{n}"
+        if n in REMOVE_IN or n in keep or n in (HELD, KEPT):
+            continue
+        if n in NEVER_TOP:
+            stays.append((n, live.paths.get(n) or "never touched"))
+        elif n == "etc" and not os.path.islink(path):
+            children("etc", set())
+        elif n in KEEP_TOP:
+            consider(n, "keep")
+        elif n in REMOVE_IF_EMPTY:
+            try:
+                files = 0 if live.clash(n) else walk_check(path, live)[1]
+            except Refused as e:
+                refused.append((n, str(e)))
+                continue
+            consider(n, "keep" if files else "remove")
+        elif n == "nix" and other_nix_profiles(top):
+            consider(n, "keep")
+        elif n in REMOVE_TOP:
+            consider(n, "remove")
+        else:
+            stays.append((n, live.clash(n) or "not on the list: look at it (--keep moves it to the kept folder)"))
+    return {"items": items, "stays": stays, "refused": refused}
+
+
+def sha256(path):
+    import hashlib
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def boot_plan(esp):
+    """The old system's files on the EFI partition (legacy BIOS: on the /boot partition), one by one, each with its hash."""
+    if esp:
+        found = [f"{esp}/{rel}" for rel in ESP_REMOVE]
+        base = esp
+    else:
+        base = BOOT
+        found = [f"{BOOT}/{x}" for x in sorted(os.listdir(BOOT)) + [f"grub/{x}" for x in sorted(os.listdir(f"{BOOT}/grub"))]
+                 if re.fullmatch(BOOT_REMOVE, x)]
+    out = []
+    for p in found:
+        real_dir = os.path.isdir(p) and not os.path.islink(p)
+        for f in sorted(os.path.join(d, x) for d, _s, fs in os.walk(p) for x in fs) if real_dir else [p] * os.path.lexists(p):
+            it = {"src": f, "rel": os.path.relpath(f, base), "size": 0 if os.path.islink(f) else os.path.getsize(f)}
+            if os.path.islink(f):
+                it["link"] = os.readlink(f)
+            else:
+                it |= {"sha256": sha256(f), "mode": stat.S_IMODE(os.stat(f).st_mode)}
+            out.append(it)
+    return out
+
+
+def esp_mount():
+    """The mounted EFI partition of a UEFI machine; None on legacy BIOS."""
+    if not os.path.isdir("/sys/firmware/efi"):
+        return None
+    for m in ("/boot", "/efi", "/boot/efi"):
+        if sh(["findmnt", "-no", "FSTYPE", "-M", m]).stdout.strip() == "vfat":
+            return m
+    die("this is a UEFI machine, but its EFI partition isn't mounted")
+
+
+def firmware(esp):
+    """The old system's boot entries in the firmware that point at this EFI partition, and the boot order."""
+    dev = sh(["findmnt", "-no", "SOURCE", "-M", esp]).stdout.strip()
+    partuuid = sh(["lsblk", "-dno", "PARTUUID", dev]).stdout.strip().lower()
+    disk = "/dev/" + sh(["lsblk", "-dno", "PKNAME", dev]).stdout.strip()
+    part = read(f"/sys/class/block/{os.path.basename(dev)}/partition").strip()
+    return parse_firmware(sh(["efibootmgr", "-v"]).stdout, partuuid) | {"disk": disk, "part": part}
+
+
+def parse_firmware(text, partuuid):
+    m = re.search(r"^BootOrder: (.*)$", text, re.M)
+    order = [x.strip().upper() for x in m.group(1).split(",")] if m else []
+    old, new = [], []
+    for m in re.finditer(r"^Boot([0-9A-Fa-f]{4})\*? (.*?)\t(.*)$", text, re.M):
+        num, label, path = m.group(1).upper(), m.group(2), m.group(3)
+        low = path.lower()
+        if not partuuid or partuuid not in low:
+            continue
+        loader = re.search(r"/(\\[^)]*?\.efi)", path, re.I)
+        if any(x in low for x in OLD_LOADERS) and loader:
+            old.append({"num": num, "label": label, "loader": loader.group(1)})
+        elif not loader or "\\efi\\systemd\\systemd-boot" in low or "\\efi\\boot\\boot" in low:
+            new.append(num)     # no file named: the firmware starts the removable path (\\EFI\\BOOT) there
+    return {"order": order, "old": old, "new": new}
+
+
+# ---------- moving ----------
+RENAME_NOREPLACE = 1
+_libc = ctypes.CDLL(None, use_errno=True)
+
+
+def rename_noreplace(src, dst):
+    """rename(2) that never overwrites."""
+    r = _libc.renameat2(-100, os.fsencode(src), -100, os.fsencode(dst), RENAME_NOREPLACE)
+    if r != 0:
+        e = ctypes.get_errno()
+        if e in (errno.EINVAL, errno.ENOSYS) and not os.path.lexists(dst):
+            os.rename(src, dst)
+            return
+        raise OSError(e, os.strerror(e), src, None, dst)
+
+
+def plain_parents(path, top):
+    """No part of the way from top to path is a link (a rename follows links on the way)."""
+    p = os.path.dirname(path)
+    points = mounted_here()
+    while len(p) > len(top):
+        if os.path.islink(p) or p in points:
+            raise Refused(f"{p} is a link or a mount point")
+        p = os.path.dirname(p)
+
+
+def make_parents(path, top):
+    """The folders on the way from top to path."""
+    todo = []
+    p = os.path.dirname(path)
+    while p != top and not os.path.lexists(p):
+        todo.append(p)
+        p = os.path.dirname(p)
+    for p in reversed(todo):
+        os.mkdir(p, 0o700)
+        fsync_dir(os.path.dirname(p))
+
+
+def same(path, it):
+    try:
+        s = os.lstat(path)
+    except OSError:
+        return False
+    return (s.st_dev, s.st_ino) == (it["dev"], it["ino"])
+
+
+def move(src, dst, it, top):
+    """src -> dst, once. Finished before: nothing to do. Neither place holds the recorded item: stop."""
+    if same(dst, it) and not os.path.lexists(src):
+        return
+    if not same(src, it):
+        die(f"{src} isn't what the plan recorded (and it isn't in {dst} either); stopped, nothing else moved")
+    plain_parents(src, top)
+    make_parents(dst, top)
+    rename_noreplace(src, dst)
+    fsync_dir(os.path.dirname(dst))
+    fsync_dir(os.path.dirname(src))
+    step()
+
+
+def boot_copy(src, dst, it):
+    """A copy that is complete on the disk, or not there at all. The boot partition is another filesystem (and FAT
+    renames aren't safe against a power cut), so its files are copied across and only then removed where they were."""
+    tmp = dst + ".tmp"
+    if "link" in it:
+        if not (os.path.islink(dst) and os.readlink(dst) == it["link"]):
+            os.symlink(it["link"], dst)
+            fsync_dir(os.path.dirname(dst))
+        return
+    if os.path.exists(dst) and sha256(dst) == it["sha256"]:
+        return
+    shutil.copyfile(src, tmp)
+    os.chmod(tmp, it["mode"])
+    fd = os.open(tmp, os.O_RDONLY)
+    os.fsync(fd)
+    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)   # read back what is on the disk
+    os.close(fd)
+    if sha256(tmp) != it["sha256"]:
+        os.unlink(tmp)
+        die(f"{src}: the copy differs; stopped")
+    os.replace(tmp, dst)
+    fsync_dir(os.path.dirname(dst))
+
+
+def boot_hold(part, top, items):
+    for it in items:
+        dst = f"{top}/{HELD}/{BOOT_HELD}/{it['rel']}"
+        if os.path.lexists(it["src"]):
+            make_parents(dst, top)
+            boot_copy(it["src"], dst, it)
+            step()
+            os.unlink(it["src"])
+        elif not os.path.lexists(dst):
+            die(f"{it['src']} is gone and there is no copy; stopped")
+    for d in {os.path.dirname(it["src"]) for it in items} - {part}:
+        remove_empty(d)
+    if items:
+        sh(["sync", "-f", part])
+        step()
+
+
+def boot_undo(part, top, items):
+    for it in items:
+        held = f"{top}/{HELD}/{BOOT_HELD}/{it['rel']}"
+        if os.path.lexists(held):
+            d = os.path.dirname(it["src"])
+            if not os.path.isdir(d):
+                os.makedirs(d, 0o700)
+            boot_copy(held, it["src"], it)
+            step()
+    if items:
+        sh(["sync", "-f", part])
+        drop_boot_copies(top)
+
+
+def drop_boot_copies(top):
+    d = f"{top}/{HELD}/{BOOT_HELD}"
+    if os.path.isdir(d) and not os.path.islink(d):
+        shutil.rmtree(d)
+
+
+# ---------- the machine's health ----------
+def boot_id():
+    return read("/proc/sys/kernel/random/boot_id").strip()
+
+
+def live_folders(old):
+    """Where the shared folders are and which folder each really is: compared after the restart."""
+    out = {}
+    base = old["path"].rstrip("/")
+    for majmin, root, mp in mounts(read("/proc/self/mountinfo")):
+        if majmin == old["majmin"] and root != "/" and not mp.startswith(("/nix/", "/run/", base + "/")):
+            s = os.stat(mp)
+            out[mp] = {"root": root, "ino": s.st_ino}
+    return out
+
+
+def boot_checks(esp):
+    """[(what, ok, detail)]: can this machine start without the old system?"""
+    out = []
+    if esp:
+        a, b = f"{esp}/EFI/systemd/systemd-bootx64.efi", f"{esp}/EFI/BOOT/BOOTX64.EFI"
+        ok = os.path.exists(a) and os.path.exists(b) and open(a, "rb").read() == open(b, "rb").read()
+        out.append(("the boot loader is on the EFI partition twice", ok, "" if ok else f"{a} and {b} differ or are missing"))
+        missing, n, prev = [], 0, []
+        d = f"{esp}/loader/entries"
+        for e in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+            t = read(f"{d}/{e}")
+            if re.search(r"^efi\s", t, re.M):
+                prev.append(e)
+                continue
+            files = re.findall(r"^(?:linux|initrd)\s+(\S+)", t, re.M)
+            missing += [f for f in files if not os.path.exists(esp + f)]
+            n += e.startswith("nixos-") and e != "nixos-zz-rescue.conf"
+        out.append(("every NixOS version in the boot menu has its files", n > 0 and not missing, ", ".join(missing[:3]) or f"{n} version(s)"))
+        out.append(("at least two NixOS versions to fall back on", n >= 2, f"{n} version(s)"))
+        out.append(("the rescue system is in the boot menu", os.path.exists(f"{d}/nixos-zz-rescue.conf"), ""))
+        out.append(("the old system is out of the boot menu", not prev, ", ".join(prev)))
+        fw = firmware(esp)
+        first = next((x for x in fw["order"] if x in fw["new"] or x in [o["num"] for o in fw["old"]]), None)
+        out.append(("the firmware starts NixOS's boot loader first", first in fw["new"], f"boot order {','.join(fw['order'])}"))
+        second = [x for x in fw["order"] if x in fw["new"]]
+        out.append(("the firmware has a second entry for NixOS, for when the first one fails", len(second) >= 2,
+                    f"Boot{', Boot'.join(second)}" if second else ""))
+    else:
+        t = read(f"{BOOT}/nixos/grub/entries.cfg")
+        out.append(("the boot menu is NixOS's own", "written by NixOS" in read(f"{BOOT}/grub/grub.cfg")[:400], ""))
+        out.append(("NixOS is the machine's own system", "# promoted: yes" in t, ""))
+        out.append(("the old system is out of the boot menu", "treehouse-nixos-previous" not in t, ""))
+        missing = [f for f in re.findall(r"(?:linux|initrd) (/\S+?);? ", t) if not os.path.exists(BOOT + f)]
+        n = len(re.findall(r"--id treehouse-nixos(?:-fallback|-gen-\d+)? \{", t))
+        out.append(("every NixOS version in the boot menu has its files", n > 0 and not missing, ", ".join(missing[:3]) or f"{n} version(s)"))
+        out.append(("at least two NixOS versions to fall back on", n >= 2, f"{n} version(s)"))
+        out.append(("the rescue system is in the boot menu", "--id treehouse-nixos-rescue {" in t, ""))
+        env = read(f"{BOOT}/grub/grubenv")
+        out.append(("GRUB can count boots", len(env) == 1024 and env.startswith("# GRUB Environment Block"), ""))
+    return out
+
+
+def health(st, esp):
+    out = []
+    ok = boot_id() != st.get("boot_id")
+    out.append(("the machine restarted since the old system was moved aside", ok, ""))
+    booted, good = os.path.realpath("/run/booted-system"), os.path.realpath(LAST_GOOD)
+    out.append(("the version it started passed its health check", booted == good, "" if booted == good else f"{booted} isn't the last good version"))
+    out.append(("SSH is up", sh(["systemctl", "is-active", "sshd.service"]).returncode == 0, ""))
+    try:
+        ts = json.loads(sh(["tailscale", "status", "--json"]).stdout or "{}")
+        ts_ok = ts.get("BackendState") == "Running" and (ts.get("Self") or {}).get("Online") is True
+    except ValueError:
+        ts_ok = False
+    gw = sh(["ip", "-4", "route", "show", "default"]).stdout.split()
+    lan = len(gw) > 2 and sh(["ping", "-c1", "-W2", gw[2]]).returncode == 0
+    out.append(("it is reachable (Tailscale or the local network)", ts_ok or lan, ""))
+    failed = [ln.split()[0] for ln in sh(["systemctl", "--failed", "--no-legend", "--plain"]).stdout.splitlines() if ln.split()]
+    new = [u for u in failed if u not in st.get("failed_units", [])]
+    out.append(("no service fails that didn't before", not new, ", ".join(new)))
+    points = mounted_here()
+    for mp, want in sorted(st.get("live", {}).items()):
+        try:
+            got = os.stat(mp).st_ino if mp in points else None
+        except OSError:
+            got = None
+        out.append((f"{mp} is the same folder as before", got == want["ino"], ""))
+    for it in st["items"]:
+        if not same(it["dst"], it):
+            out.append((f"{it['rel']} is in its folder", False, it["dst"]))
+    return out + boot_checks(esp)
+
+
+def show(checks):
+    for what, ok, detail in checks:
+        print(f"    {'ok ' if ok else 'NO '} {what}" + (f" ({detail})" if detail else ""))
+    return all(ok for _w, ok, _d in checks)
+
+
+# ---------- commands ----------
+def setup():
+    if os.geteuid() != 0:
+        die("run as root")
+    if not os.path.exists("/etc/NIXOS"):
+        die("this runs on NixOS")
+    old = find_old_root()
+    if not old:
+        die("this machine's NixOS isn't in a folder of an older system's filesystem: there is no old system to remove")
+    return old
+
+
+def show_plan(plan, boot_items, fw, old):
+    top = old["path"]
+    for kind, title in (("remove", "Removed (moved to the holding folder first)"), ("keep", f"Kept in {top}/{KEPT}")):
+        its = [i for i in plan["items"] if i["kind"] == kind]
+        print(f"\n{title}: {human(sum(i['size'] for i in its))}")
+        small = [i for i in its if i["size"] < 1024 * 1024]
+        for i in sorted(its, key=lambda i: -i["size"]):
+            if i not in small:
+                print(f"    {human(i['size']):>9}  {top}/{i['rel']}")
+        if small:
+            print("    under 1 MB each: " + ", ".join(i["rel"] for i in small))
+    if boot_items or (fw and fw["old"]):
+        print("\nRemoved from the boot partition" + (" and the firmware:" if fw else ":"))
+        for i in boot_items:
+            print(f"    {human(i['size']):>9}  {i['src']}")
+        for e in fw["old"] if fw else []:
+            print(f"    firmware entry Boot{e['num']} \"{e['label']}\"")
+    print("\nStays where it is:")
+    for rel, why in plan["stays"]:
+        print(f"    {top}/{rel}: {why}")
+    if plan["refused"]:
+        print("\nNot possible now:")
+        for rel, why in plan["refused"]:
+            print(f"    {top}/{rel}: {why}")
+
+
+def cmd_plan(a):
+    old = setup()
+    esp = esp_mount()
+    live = Live(old)
+    plan = make_plan(old, live, a.keep or [])
+    show_plan(plan, boot_plan(esp), firmware(esp) if esp else None, old)
+    print("\nNothing was changed.")
+    return 1 if plan["refused"] else 0
+
+
+def without_previous(text):
+    """treehouse.nix without converted.previousLoader / previousLinux."""
+    text = re.sub(r'^[ \t]*previousLoader\s*=\s*"[^"]*";[^\n]*\n', "", text, flags=re.M)
+    return re.sub(r"^[ \t]*previousLinux\s*=\s*\{.*?^[ \t]*\};[^\n]*\n", "", text, flags=re.M | re.S)
+
+
+def with_own_menu(text):
+    """treehouse.nix of a legacy-BIOS machine whose boot menu NixOS writes."""
+    if re.search(r"^\s*ownBootMenu\s*=\s*true;", text, re.M):
+        return text
+    new, n = re.subn(r'^([ \t]*)boot\s*=\s*"bios";[^\n]*\n', lambda m: m.group(0) + f"{m.group(1)}ownBootMenu = true;\n", text, flags=re.M)
+    if n != 1:
+        die(f'couldn\'t find boot = "bios"; in {CONFIG}: put converted.ownBootMenu = true; there by hand, then: treehouse-switch')
+    return new
+
+
+def cmd_prepare(a):
+    old = setup()
+    text = read(CONFIG)
+    if not text:
+        die(f"{CONFIG} can't be read")
+    esp = esp_mount()
+    if not (re.search(r"\bpromoted\s*=\s*true;", text) if esp else "# promoted: yes" in read(f"{BOOT}/nixos/grub/entries.cfg")):
+        die("NixOS isn't this machine's own system yet: treehouse-convert promote first")
+    new = without_previous(text) if esp else with_own_menu(without_previous(text))
+    if re.search(r"^\s*previousL(oader|inux)\b", new, re.M):
+        die(f"couldn't take previousLoader/previousLinux out of {CONFIG}; edit it by hand, then: treehouse-switch")
+    if new == text:
+        say(f"{CONFIG} doesn't name the old system any more (whole old filesystem: {old['path']})")
+        return 0
+    shutil.copy2(CONFIG, CONFIG + ".before-remove-old")
+    tmp = CONFIG + ".new"
+    with open(tmp, "w") as f:
+        f.write(new)
+        f.flush()
+        os.fsync(f.fileno())
+    shutil.copymode(CONFIG, tmp)
+    os.replace(tmp, CONFIG)
+    fsync_dir(os.path.dirname(CONFIG))
+    say(f"the old system is out of {CONFIG} (before: {CONFIG}.before-remove-old). Next: treehouse-switch, then "
+        "treehouse-remove-old hold")
+    return 0
+
+
+def recheck(old, st):
+    """Again, right before acting: nothing in the plan came into use since."""
+    live = Live(old)
+    for it in st["items"]:
+        for rel in {it["rel"], os.path.relpath(it["dst"], old["path"])}:
+            why = live.clash(rel)
+            if why:
+                die(f"{rel}: {why}; stopped")
+    return live
+
+
+def readme(old, st):
+    lines = ["Kept from the system this machine ran before NixOS (treehouse-remove-old). Nothing here is used by",
+             "NixOS. Look through it, take what you need, then delete the folder.", ""]
+    for it in st["items"]:
+        if it["kind"] == "keep":
+            lines.append(f"/{it['rel']}  ({human(it['size'])})")
+    p = f"{old['path']}/{KEPT}/README.txt"
+    with open(p, "w") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+def cmd_hold(a):
+    old = setup()
+    esp = esp_mount()
+    st = load_state()
+    if st.get("state") in ("held", "deleting", "deleted"):
+        die(f"already done (state: {st['state']})")
+    if st.get("state") == "undoing":
+        die("an undo was cut off: run treehouse-remove-old undo again first")
+    if st.get("state") != "holding":
+        problems = [c for c in boot_checks(esp) if not c[1]]
+        if re.search(r"^\s*previousL(oader|inux)\b", read(CONFIG), re.M):
+            problems.append(("the configuration still names the old system", False, "treehouse-remove-old prepare, then treehouse-switch"))
+        if problems:
+            show(problems)
+            die("the machine doesn't start without the old system yet; nothing was moved")
+        live = Live(old)
+        plan = make_plan(old, live, a.keep or [])
+        if plan["refused"]:
+            for rel, why in plan["refused"]:
+                print(f"    {rel}: {why}")
+            die("something on the list is in use; nothing was moved")
+        if not plan["items"]:
+            die("there is nothing left of the old system to move")
+        for d in (HELD, KEPT):
+            if os.path.lexists(f"{old['path']}/{d}"):
+                die(f"{old['path']}/{d} is there already; look at it first")
+        failed = sh(["systemctl", "--failed", "--no-legend", "--plain"]).stdout.splitlines()
+        st = {"state": "holding", "old": old, "boot_id": boot_id(), "started": int(time.time()), "items": plan["items"],
+              "stays": plan["stays"], "boot": boot_plan(esp), "firmware": firmware(esp) if esp else None,
+              "live": live_folders(old), "failed_units": [ln.split()[0] for ln in failed if ln.split()]}
+        show_plan(plan, st["boot"], st["firmware"], old)
+        save_state(st)
+    else:
+        say("an earlier run was cut off: going on where it stopped")
+        recheck(old, st)
+    top = old["path"]
+    for d in (HELD, KEPT):
+        if not os.path.lexists(f"{top}/{d}"):
+            os.mkdir(f"{top}/{d}", 0o700)
+            fsync_dir(top)
+            step()
+    say("moving the old system into the holding folder")
+    for it in st["items"]:
+        move(it["src"], it["dst"], it, top)
+    readme(old, st)
+    boot_hold(esp or BOOT, top, st["boot"])
+    if st["firmware"]:
+        now = {e["num"]: e for e in firmware(esp)["old"]}
+        for e in st["firmware"]["old"]:
+            if (now.get(e["num"]) or {}).get("loader") == e["loader"]:
+                sh(["efibootmgr", "--delete-bootnum", "--bootnum", e["num"]], check=True)
+                step()
+    st["state"] = "held"
+    st["boot_id"] = boot_id()
+    save_state(st)
+    say("done. Nothing is deleted yet. Restart the machine, then: treehouse-remove-old check")
+    return 0
+
+
+def cmd_undo(_a):
+    old = setup()
+    st = load_state()
+    if st.get("state") not in ("holding", "held", "undoing"):
+        die("nothing to undo" if not st else f"can't be undone any more (state: {st['state']})")
+    recheck(old, st)
+    st["state"] = "undoing"
+    save_state(st)
+    boot_undo(esp_mount() or BOOT, old["path"], st["boot"])
+    for it in reversed(st["items"]):
+        move(it["dst"], it["src"], it, old["path"])
+    fw = st.get("firmware")
+    if fw and fw["old"]:
+        esp = esp_mount()
+        have = {e["loader"].lower() for e in firmware(esp)["old"]}
+        num = {}      # an entry gets a new number when its old one was taken since
+        for e in fw["old"]:
+            if e["loader"].lower() not in have:
+                sh(["efibootmgr", "--create-only", "--disk", fw["disk"], "--part", fw["part"], "--label", e["label"],
+                    "--loader", e["loader"]], check=True)
+            num[e["num"]] = next(x["num"] for x in firmware(esp)["old"] if x["loader"].lower() == e["loader"].lower())
+        order = [num.get(x, x) for x in fw["order"]]
+        order += [x for x in firmware(esp)["order"] if x not in order]
+        sh(["efibootmgr", "--bootorder", ",".join(order)], check=True)
+        step()
+    readme_path = f"{old['path']}/{KEPT}/README.txt"
+    if os.path.exists(readme_path):
+        os.unlink(readme_path)
+    for d in (f"{old['path']}/{HELD}", f"{old['path']}/{KEPT}"):
+        remove_empty(d)
+    os.unlink(STATE)
+    fsync_dir(os.path.dirname(STATE))
+    say("everything is back where it was. To have the old system in the boot menu again, put "
+        f"{CONFIG}.before-remove-old back and run treehouse-switch")
+    return 0
+
+
+def remove_empty(d):
+    """Empty folders only: rmdir refuses anything else."""
+    for dp, _dirs, _files in os.walk(d, topdown=False):
+        try:
+            os.rmdir(dp)
+        except OSError:
+            pass
+
+
+def cmd_check(_a):
+    setup()
+    st = load_state()
+    if st.get("state") not in ("held", "deleting"):
+        die("the old system isn't in the holding folder" if st.get("state") != "deleted" else "already deleted")
+    ok = show(health(st, esp_mount()))
+    say("ready: treehouse-remove-old delete --yes" if ok else "not ready to delete")
+    return 0 if ok else 1
+
+
+def delete_tree(parent_fd, name, live, count):
+    """Delete one name below an open folder. Never follows a link, never leaves the filesystem, and looks at every
+    folder's inode before going in."""
+    s = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    if s.st_dev != live.dev or (s.st_dev, s.st_ino) in live.inodes:
+        die(f"{name} is in use or on another filesystem; stopped")
+    if not stat.S_ISDIR(s.st_mode):
+        os.unlink(name, dir_fd=parent_fd)
+        count[0] += 1
+        return
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+    try:
+        f = os.fstat(fd)
+        if (f.st_dev, f.st_ino) != (s.st_dev, s.st_ino):
+            die(f"{name} changed while it was being deleted; stopped")
+        for n in os.listdir(fd):
+            delete_tree(fd, n, live, count)
+    finally:
+        os.close(fd)
+    os.rmdir(name, dir_fd=parent_fd)
+
+
+def cmd_delete(a):
+    old = setup()
+    esp = esp_mount()
+    st = load_state()
+    if st.get("state") == "deleted":
+        die("already deleted")
+    if st.get("state") not in ("held", "deleting"):
+        die("run treehouse-remove-old hold first, then restart")
+    held = f"{old['path'].rstrip('/')}/{HELD}"
+    checks = health(st, esp) if st["state"] == "held" else [c for c in health(st, esp) if "in its folder" not in c[0]]
+    if not show(checks):
+        die("the machine isn't well since the old system was moved aside; nothing was deleted")
+    live = recheck(old, st)
+    doomed = [i for i in st["items"] if i["kind"] == "remove"]
+    # all of it is looked at before any of it goes
+    todo = []
+    for it in doomed:
+        if not os.path.lexists(it["dst"]):
+            if st["state"] == "held":
+                die(f"{it['dst']} is gone; stopped")
+            continue
+        if not same(it["dst"], it) or not inside(it["dst"], held):
+            die(f"{it['dst']} isn't what was moved there; stopped")
+        try:
+            walk_check(it["dst"], live)
+        except Refused as e:
+            die(str(e))
+        todo.append(it)
+    if not a.yes:
+        die(f"this deletes {human(sum(i['size'] for i in todo))} in {held} for good: add --yes")
+    before = os.statvfs(old["path"])
+    st["state"] = "deleting"
+    save_state(st)
+    sys.setrecursionlimit(10000)
+    count = [0]
+    for it in todo:
+        fd = os.open(os.path.dirname(it["dst"]), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            delete_tree(fd, os.path.basename(it["dst"]), live, count)
+        finally:
+            os.close(fd)
+        step()
+    drop_boot_copies(old["path"])
+    remove_empty(held)
+    for r in ("root", "opt", "etc", "var/lib", "var"):   # gone when nothing live is left in them
+        try:
+            os.rmdir(f"{old['path']}/{r}")
+        except OSError:
+            pass
+    after = os.statvfs(old["path"])
+    st["state"] = "deleted"
+    st["finished"] = int(time.time())
+    save_state(st)
+    if os.path.lexists(held):
+        say(f"{held} still has something in it that wasn't moved there by this program; it was left alone")
+    say(f"deleted {count[0]} files; {human(max(0, (after.f_bfree - before.f_bfree) * after.f_frsize))} freed. "
+        f"What may be yours is in {old['path']}/{KEPT}")
+    return 0
+
+
+def cmd_status(_a):
+    st = load_state()
+    if not st:
+        print("nothing done yet")
+        return 0
+    print(json.dumps({"state": st["state"], "removed": human(sum(i["size"] for i in st["items"] if i["kind"] == "remove")),
+                      "kept": human(sum(i["size"] for i in st["items"] if i["kind"] == "keep")),
+                      "kept_in": f"{st['old']['path']}/{KEPT}", "restarted_since": boot_id() != st["boot_id"]}, indent=1))
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="treehouse-remove-old", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("action", nargs="?", default="plan", choices=["plan", "prepare", "hold", "check", "undo", "delete", "status"])
+    ap.add_argument("--keep", action="append", metavar="PATH", help="plan, hold: also move this unknown item into the kept folder")
+    ap.add_argument("--yes", action="store_true", help="delete: really delete")
+    a = ap.parse_args()
+    return globals()[f"cmd_{a.action}"](a)
+
+
+if __name__ == "__main__":
+    sys.exit(main() or 0)

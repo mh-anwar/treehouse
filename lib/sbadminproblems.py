@@ -2,15 +2,18 @@
 
 import json
 import os
+import re
 import socket
 import subprocess
 import time
 
 import sbcommon as sb
 
-ASKED = os.path.join(sb.STATE_DIR, "problems", "asked.json")   # {problem: when the owner was asked about it}
-ASK_AGAIN = 30 * 86400
+from sbproblems import ASK_AGAIN, ASKED
 ASK_MAX = 400
+
+
+PLAIN = (r"`|/etc/|/var/|/usr/|\bsudo\b|sharedbox|systemctl|journalctl|\b(stderr|SIGTERM|inode|daemon|config file)\b")
 
 
 def problems_action(cfg, by, req):
@@ -25,6 +28,8 @@ def problems_action(cfg, by, req):
         return {"ok": True, "message": f"Problems going to an agent is {op} on this machine."}
     if op == "ask":
         return ask_owner(cfg, req)
+    if op == "tell":
+        return tell_owner(cfg, req)
     if op == "standby":
         return standby_set(cfg, by, req.get("name"))
     return {"ok": False, "error": "Choose on or off."}
@@ -42,6 +47,9 @@ def ask_owner(cfg, req, now=None):
     own = sb.owner_account(cfg)
     if not sb.problem_agent(cfg):
         return {"ok": False, "error": "Problems aren't handed to an agent on this machine, so it asks nothing."}
+    if re.search(PLAIN, text) or not re.search(r"[.?!]\s", text):
+        return {"ok": False, "error": "The owner isn't technical. Write it again in everyday words: what happened, then the one "
+                                      "thing they have to do. No commands, no file names."}
     if not sbproblems.KEY_RE.fullmatch(key) or not text or not own or sbfed.role(cfg) != "primary":
         return {"ok": False, "error": "That question can't be sent from here."}
     d = os.path.dirname(ASKED)
@@ -51,13 +59,41 @@ def ask_owner(cfg, req, now=None):
         if key in asked:
             return {"ok": True, "sent": False, "message": "The owner was already asked about this one. Nothing new was sent."}
         where = on if on in sb.boxes(cfg) else "your machines"
-        sbmsg.deliver_system(own.pw_name, f"A decision for you ({key[:6]})", {
-            "context": text, "via": "problems", "from": f"The agent on {where} that works on problem {key[:6]}."},
+        first = re.split(r"(?<=[.?!])\s", text)[0]   # what happened: the first sentence is the title
+        title = first if len(first) <= 60 else first[:57].rsplit(" ", 1)[0] + "..."
+        sbmsg.deliver_system(own.pw_name, title, {
+            "context": text, "via": "problems", "problem": key[:6], "from": f"The agent on {where} that looked into it."},
             level="high", as_root=os.geteuid() == 0)
         asked[key] = now
         sb.write_json(ASKED, asked, mode=0o600)
     sb.log_event("problem_asked", own.pw_name, key=key)
     return {"ok": True, "sent": True, "message": "The owner has your question."}
+
+
+def tell_owner(cfg, req, now=None):
+    """An emergency no agent got solved (sbproblems.for_owner), in fixed words. Shares the once-a-month note with the
+    agent's own question, so one problem is one message whoever sends it."""
+    import sbfed
+    import sbmsg
+    import sbproblems
+    now = int(now or time.time())
+    key, kind, on = (str(req.get(k) or "") for k in ("key", "kind", "on"))
+    own = sb.owner_account(cfg)
+    if not sb.problem_agent(cfg) or not own or sbfed.role(cfg) != "primary" or not sbproblems.KEY_RE.fullmatch(key) \
+            or kind not in sbproblems.URGENT or on not in {*sb.boxes(cfg), socket.gethostname()}:
+        return {"ok": False, "error": "That can't be sent from here."}
+    os.makedirs(os.path.dirname(ASKED), mode=0o750, exist_ok=True)
+    with sb.file_lock(ASKED + ".lock", wait=20):
+        asked = {k: t for k, t in (sb.read_json(ASKED, {}) or {}).items() if now - t < ASK_AGAIN}
+        if sbproblems.asked(key, now, req["since"] if type(req.get("since")) is int else 0):
+            return {"ok": True, "sent": False}
+        title, text = sbproblems.plain(kind, on, str(req.get("why") or ""))
+        sbmsg.deliver_system(own.pw_name, title[:60], {"context": text, "via": "problems", "problem": key[:6]}, level="high",
+                             as_root=os.geteuid() == 0)
+        asked[key] = now
+        sb.write_json(ASKED, asked, mode=0o600)
+    sb.log_event("problem_asked", own.pw_name, key=key)
+    return {"ok": True, "sent": True}
 
 
 def standby_set(cfg, by, name):

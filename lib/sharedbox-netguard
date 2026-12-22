@@ -4,12 +4,6 @@
   sharedbox-netguard tick              root, every 60 s (sharedbox-netguard.timer): check the network, fix it step
                                        by step while it stays down
   sharedbox-netguard status [--json]   anyone: links, how Wi-Fi is set up, net-guard's state and last action
-  sharedbox-netguard wifi-setup [--retry]
-                                       root (install.sh): Wi-Fi for any USB dongle. Moves netplan's Wi-Fi (keyed by one
-                                       dongle's wlx<MAC> name) to treehouse's own wl* config; if the link doesn't come
-                                       back within 90 s it puts netplan's config back by itself
-  sharedbox-netguard wifi-restore      root (uninstall.sh): give the Wi-Fi back to netplan
-  sharedbox-netguard replug IFACE      root (udev): a dongle came back while netplan still runs its Wi-Fi: restart it
 
 What a tick checks: every physical link (cable/association, IPv4 address), the default routes, whether each
 route's gateway answers a ping, and Tailscale. The box is "down" when no gateway answers or Tailscale (logged in)
@@ -19,8 +13,13 @@ restarted, and a dongle whose USB device is there but whose network interface va
 (USB `authorized` 0 -> 1). When a gateway answers and only Tailscale is offline, only tailscaled is restarted (at
 NET_GUARD_RESTART_MIN, then every 15 min): the local network works, so it is left alone. After NET_GUARD_REBOOT_MIN (20), only if no gateway answers on any link: reboot, at most
 once per NET_GUARD_REBOOT_EVERY_HOURS (6), never while a system update runs; the reason is kept for `box tune` and
-`box telemetry`. With the box up on a cable, a Wi-Fi link that stays dead is restarted in the background (at most
-every 30 min) so it is ready to take over. Plain code, no agent.
+`box telemetry`. Plain code, no agent.
+
+A spare: a Wi-Fi adapter without a connection while another link carries the machine. It is brought back so it can take
+over: its supplicant is restarted after NET_GUARD_RESTART_MIN (5) and then every 30 min, and a USB one that still hangs
+5 minutes later is re-plugged in software (some drivers can't wake their chip any more and say so for ever), 3 times
+at most until it has worked for an hour. Never the adapter that carries the traffic: that is looked at again right before. One
+that worked before and stays down is on record (`spares` in the state) and becomes a problem in the hourly check.
 
 Machines wake each other: while another treehouse machine (BOXES) is online and on the same LAN, its network
 card's address is remembered; when it drops off Tailscale for NET_GUARD_WAKE_AFTER_MIN (3), every machine that
@@ -54,7 +53,7 @@ import subprocess
 import sys
 import time
 
-sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", os.path.dirname(os.path.realpath(__file__))))
 try:
     import sbcommon as sb
 except ImportError:  # a checkout without lib on the path: defaults only
@@ -62,13 +61,9 @@ except ImportError:  # a checkout without lib on the path: defaults only
 
 STATE_DIR = os.environ.get("SHAREDBOX_STATE", "/var/lib/sharedbox")
 STATE = os.path.join(STATE_DIR, "net-guard.json")
-BACKUP_DIR = os.path.join(STATE_DIR, "net-guard", "netplan")   # netplan files moved aside by wifi-setup
 WIFI_DIR = "/etc/sharedbox/wifi"                                 # 0755: `box tune` can see the file exists
 WPA_CONF = os.path.join(WIFI_DIR, "wpa_supplicant.conf")         # 0600: holds the Wi-Fi password
 NETWORK_FILE = "/etc/systemd/network/80-sharedbox-wifi.network"
-NETPLAN_DIR = "/etc/netplan"
-NETPLAN_RUN = "/run/netplan"                                     # netplan's rendered wpa-<iface>.conf files
-NETPLAN_UNITS = "/run/systemd/generator.late"                    # netplan-wpa-<iface>.service
 SYS_NET = "/sys/class/net"
 SYS_USB = "/sys/bus/usb/devices"
 
@@ -78,8 +73,10 @@ DEFAULTS = {"NET_GUARD": "1", "NET_GUARD_RECONFIGURE_MIN": "2", "NET_GUARD_RESTA
 WAKE_EVERY_S = 5 * 60           # a machine that stays offline gets a Wake-on-LAN packet this often
 LEARN_EVERY_S = 60 * 60         # how often an online peer's LAN address is looked up again
 REPEAT_RESTART_S = 15 * 60      # while still down, networkd/tailscaled are restarted again this often
-WIFI_FIX_EVERY_S = 30 * 60      # background repair of a dead Wi-Fi link while the cable carries the box
-WIFI_SETUP_WAIT_S = 90          # wifi-setup: how long the moved Wi-Fi gets to come back before it's rolled back
+WIFI_FIX_EVERY_S = 30 * 60      # background repair of a spare Wi-Fi adapter while another link carries the box
+SPARE_RESETS = 3                # re-plugs of a spare that stays down; more won't help (out of range, broken)
+SPARE_STEADY_S = 60 * 60        # it counts as working again after this long; one that keeps hanging isn't re-plugged for ever
+SPARE_FORGET_S = 30 * 86400     # a spare that last worked longer ago than this isn't one any more
 HISTORY = 30                    # actions kept in the state file
 FALLBACK_WINDOW_S = 6 * 3600    # standbys that ended because something failed, counted over this long...
 STANDBY_BACKOFF = (1, 5, 15, 30)  # ...make the next one wait this many times WIFI_STANDBY_AFTER_MIN
@@ -283,18 +280,8 @@ def pkg_busy(proc="/proc"):
 
 
 def wifi_configured():
-    """'treehouse' (any dongle), 'netplan' (keyed by one interface name), or ''."""
-    if os.path.exists(WPA_CONF) and os.path.exists(NETWORK_FILE):
-        return "treehouse"
-    if netplan_wifi_units():
-        return "netplan"
-    return ""
-
-
-def netplan_wifi_units():
-    """Interfaces netplan runs a Wi-Fi supplicant for (netplan-wpa-<iface>.service)."""
-    return sorted(os.path.basename(u)[len("netplan-wpa-"):-len(".service")]
-                  for u in glob.glob(os.path.join(NETPLAN_UNITS, "netplan-wpa-*.service")))
+    """'treehouse' (its Wi-Fi config, for any dongle) or ''."""
+    return "treehouse" if os.path.exists(WPA_CONF) and os.path.exists(NETWORK_FILE) else ""
 
 
 def observe(st):
@@ -316,14 +303,14 @@ def observe(st):
     for n, ln in wifi_links.items():
         if ln["usb"]:
             dongle = dict(ln["usb"], iface=n)
-    if wifi_links:
-        dongle_state = "ok"
-    elif dongle.get("usb"):
+    dongle_state = "ok" if wifi_links else ""
+    if dongle.get("usb") and dongle["usb"] not in [(ln["usb"] or {}).get("usb") for ln in wifi_links.values()]:
         d = os.path.join(SYS_USB, dongle["usb"])
         here = f"{read(d + '/idVendor')}:{read(d + '/idProduct')}"
-        dongle_state = "no_netdev" if here == dongle.get("id") else "gone"
-    else:
-        dongle_state = ""
+        if here == dongle.get("id"):
+            dongle_state = "no_netdev"      # also beside another Wi-Fi adapter that works
+        elif not wifi_links:
+            dongle_state = "gone"
     conf = wifi_configured()
     ts = tailscale_state()
     standby = {"wired_ok": False, "wired_why": "", "radios": [], "lease": None, "ended": None, "guard_ok": False,
@@ -344,10 +331,24 @@ def observe(st):
     return {**standby, "links": links, "path_ok": any(r["ok"] for r in routes) or ts == "ok", "ts": ts,
             "routes": [f"{r['dev']} via {r['gateway'] or '-'}: {'ok' if r['ok'] else 'no answer'}" for r in routes
                        if r["dev"] not in links],
-            "wifi_conf": conf, "wifi_expected": bool(conf) and (bool(wifi_links) or dongle_state == "no_netdev"),
-            "wifi_ok": any(ln["gw_ok"] or (ln["carrier"] and ln["ipv4"]) for ln in wifi_links.values()),
+            "wifi_conf": conf,             "wifi": wifi_state(wifi_links, dongle, dongle_state) if conf else {},
             "dongle": dongle, "dongle_state": dongle_state, "pkg_busy": pkg_busy(),
             "boot_id": read("/proc/sys/kernel/random/boot_id")}
+
+
+def wifi_state(wifi_links, dongle, dongle_state):
+    """{adapter: {"ok", "usb"}}: every Wi-Fi adapter that should be connected. One that is switched off (rfkill: a
+    standby, or by hand) isn't here; a dongle whose interface vanished is."""
+    out = {n: {"ok": ln["gw_ok"] or bool(ln["carrier"] and ln["ipv4"]), "usb": (ln["usb"] or {}).get("usb", "")}
+           for n, ln in wifi_links.items() if not radio_off(n)}
+    if dongle_state == "no_netdev" and dongle.get("iface"):
+        out[dongle["iface"]] = {"ok": False, "usb": dongle["usb"]}
+    return out
+
+
+def radio_off(iface, sys_net=SYS_NET):
+    return any(read(os.path.join(d, f)) == "1" for d in glob.glob(os.path.join(sys_net, iface, "phy80211", "rfkill*"))
+               for f in ("soft", "hard"))
 
 
 def guard_works(g, now, boot):
@@ -403,13 +404,13 @@ def describe(obs):
 # ---------------------------------------------------------------- deciding (pure: unit-tested)
 
 def decide(obs, st, now, cfg):
-    """(actions, new state). obs: observe()'s dict (only path_ok, ts, wifi_expected, wifi_ok, dongle_state,
-    pkg_busy, boot_id are used). Actions: list of (name, detail); names: recovered, reconfigure, restart,
-    ts_restart, usb_reset, reboot, reboot_blocked, wifi_fix."""
+    """(actions, new state). obs: observe()'s dict (only path_ok, ts, dongle_state, pkg_busy, boot_id
+    are used). Actions: list of (name, detail); names: recovered, reconfigure, restart, ts_restart, usb_reset, reboot,
+    reboot_blocked."""
     st = dict(st)
     acts = []
     if st.get("boot_id") != obs.get("boot_id"):   # a new boot: an outage from before it doesn't count
-        st.update(boot_id=obs.get("boot_id"), down_since=None, steps=[], blocked=None, wifi_down_since=None)
+        st.update(boot_id=obs.get("boot_id"), down_since=None, steps=[], blocked=None)
     healthy = obs["path_ok"] and obs["ts"] != "down"
     st["checked"] = now
     if healthy:
@@ -417,17 +418,6 @@ def decide(obs, st, now, cfg):
             acts.append(("recovered", f"network back after {dur(now - st['down_since'])}"))
             st["last_outage"] = {"start": st["down_since"], "end": now, "steps": st.get("steps") or []}
         st.update(down_since=None, steps=[], blocked=None)
-        # the cable carries the box but the Wi-Fi is dead: fix it now, so it can take over when the cable goes
-        if obs.get("wifi_expected") and not obs.get("wifi_ok") and not (st.get("wifi_standby") or {}).get("on"):
-            st["wifi_down_since"] = st.get("wifi_down_since") or now
-            if now - st["wifi_down_since"] >= cfg["t2"] and now - (st.get("last_wifi_fix") or 0) >= WIFI_FIX_EVERY_S:
-                acts.append(("wifi_fix", f"Wi-Fi down for {dur(now - st['wifi_down_since'])} while the box is "
-                                         "up on another link"))
-                if obs.get("dongle_state") == "no_netdev":
-                    acts.append(("usb_reset", "the dongle is on USB but has no network interface"))
-                st["last_wifi_fix"] = now
-        else:
-            st["wifi_down_since"] = None
         return acts, st
     st["down_since"] = st.get("down_since") or now
     down = now - st["down_since"]
@@ -469,6 +459,50 @@ def decide(obs, st, now, cfg):
         acts.append(("reboot", f"no working network for {dur(down)}"))
         st["last_reboot"] = {"ts": now, "down_s": int(down)}
     st["steps"] = steps
+    return acts, st
+
+
+def decide_spares(obs, st, now, cfg):
+    """(actions, new state) for Wi-Fi adapters without a connection while the machine is online: each such one is a
+    spare, whatever the others do. Actions: (wifi_fix | spare_reset, adapter, detail). st["spares"]: {adapter: {"worked":
+    when it last did, "down": since, "fixed": last repair, "resets", "up": since, while the resets still count}}."""
+    st = dict(st)
+    old, new, acts, wifi = st.get("spares") or {}, {}, [], obs.get("wifi") or {}
+    online = obs["path_ok"] and obs["ts"] != "down" and not (st.get("wifi_standby") or {}).get("on")
+    for n, s in old.items():        # not there now (unplugged, switched off): only when it last worked is kept
+        if n not in wifi and now - (s.get("worked") or 0) < SPARE_FORGET_S:
+            new[n] = {"worked": s["worked"]}
+    for n, w in sorted(wifi.items()):
+        s = dict(old.get(n) or {})
+        if w["ok"]:
+            if s.get("down") and s.get("fixed"):
+                acts.append(("spare_back", n, f"connected again after {dur(now - s['down'])}"))
+            up = s.get("up") or now
+            new[n] = {"worked": now}
+            if s.get("resets") and now - up < SPARE_STEADY_S:
+                new[n].update(up=up, resets=s["resets"], boot=s.get("boot"))
+            continue
+        new[n] = s
+        if s.get("boot") != st.get("boot_id"):
+            s.update(down=None, resets=0, boot=st.get("boot_id"))
+        if not online:              # an outage of the machine has its own steps
+            s["down"] = None
+            continue
+        if not s.get("down"):
+            s.update(fixed=0, up=None)
+        s["down"] = s.get("down") or now
+        down = now - s["down"]
+        if not cfg["t2"] or down < cfg["t2"]:
+            continue
+        said = f"no connection for {dur(down)} while the machine is online on another link"
+        if w["usb"] and s["fixed"] and s["resets"] < SPARE_RESETS and \
+                now - s["fixed"] >= (WIFI_FIX_EVERY_S if s["resets"] else cfg["t2"]):
+            s.update(fixed=now, resets=s["resets"] + 1)
+            acts.append(("spare_reset", n, said))
+        elif now - s["fixed"] >= WIFI_FIX_EVERY_S:
+            s["fixed"] = now
+            acts.append(("wifi_fix", n, said))
+    st["spares"] = new
     return acts, st
 
 
@@ -629,10 +663,6 @@ def systemctl(*args):
     return run(["systemctl", *args], 90)[0] == 0
 
 
-def unit_active(unit):
-    return run(["systemctl", "is-active", "--quiet", unit], 10)[0] == 0
-
-
 def networkd_active():
     return run(["systemctl", "is-active", "--quiet", "systemd-networkd.service"], 10)[0] == 0
 
@@ -643,12 +673,8 @@ def unit_exists(unit):
 
 
 def restart_wifi(iface):
-    """Restart whichever supplicant runs this interface's Wi-Fi."""
-    if os.path.exists(WPA_CONF):
-        return systemctl("restart", f"sharedbox-wifi@{iface}.service")
-    if unit_exists(f"netplan-wpa-{iface}.service"):
-        return systemctl("restart", f"netplan-wpa-{iface}.service")
-    return False
+    """Restart this interface's supplicant, when treehouse's config runs the Wi-Fi."""
+    return os.path.exists(WPA_CONF) and systemctl("restart", f"sharedbox-wifi@{iface}.service")
 
 
 def usb_reset(usb):
@@ -696,12 +722,6 @@ def act(name, obs):
     elif name == "ts_restart":
         if unit_exists("tailscaled.service"):
             systemctl("restart", "tailscaled.service")
-    elif name == "wifi_fix":
-        for n, ln in links.items():
-            if ln["kind"] == "wifi":
-                restart_wifi(n)
-                if nd:
-                    run(["networkctl", "reconfigure", n])
     elif name == "usb_reset":
         if obs.get("dongle", {}).get("usb"):
             usb_reset(obs["dongle"]["usb"])
@@ -714,6 +734,24 @@ def act(name, obs):
             return
         run(["journalctl", "--sync"], 20)
         systemctl("reboot")
+
+
+def act_spare(name, iface, obs):
+    """What was done, or '' when a second look says no: the other link may have gone in the meantime, and then this one
+    is what carries the machine next."""
+    if name == "wifi_fix":
+        restart_wifi(iface)
+        if networkd_active():
+            run(["networkctl", "reconfigure", iface])
+        return "supplicant restarted"
+    if name == "spare_reset":
+        usb = obs["wifi"][iface]["usb"]
+        carriers = [r["dev"] for r in default_routes() if gateway_answers(r["gateway"], r["dev"])]
+        if read(os.path.join(SYS_NET, iface, "carrier")) == "1" or not carriers or iface in carriers or \
+                any((usb_of(d) or {}).get("usb") == usb for d in carriers):
+            return ""
+        return "re-plugged in software" if usb_reset(usb) else ""
+    return ""
 
 
 def journal_notice(msg):
@@ -1008,6 +1046,14 @@ def cmd_tick(a):
             save_state(st)
         if name not in ("recovered", "reboot_blocked"):
             act(name, obs)
+    try:
+        sacts, st = decide_spares(obs, st, now, cfg)
+        for name, iface, detail in sacts:
+            did = "" if name == "spare_back" else act_spare(name, iface, obs)
+            if did or name == "spare_back":
+                log(st, name, f"{iface}: {detail}" + (f": {did}" if did else ""))
+    except Exception as e:  # noqa: BLE001 - a spare must never break the repair of the machine's own network
+        print(f"net-guard: spare Wi-Fi: {e!r}", file=sys.stderr)
     if cfg["wake"]:
         try:
             enable_wol(st, obs.get("boot_id"))
@@ -1031,7 +1077,7 @@ def status():
     cfg = config()
     g = wifiguard()
     out = {"timer": rc == 0, "on": cfg["on"], "wake": cfg["wake"], "wifi": wifi_configured(),
-           "pinned": netplan_wifi_units(), "links": {}, "state": st, "standby": cfg["standby"],
+           "links": {}, "state": st, "standby": cfg["standby"],
            "radios": g.radios() if g else [], "lease": g.read_lease() if g else None,
            "standby_ended": read_json(g.ENDED) if g else None}
     out["standby_label"] = standby_label(out)
@@ -1047,9 +1093,7 @@ def cmd_status(a):
         print(json.dumps(s, indent=1))
         return
     print(f"net-guard: {'on' if s['timer'] else 'not running'}" + ("" if s["on"] else " (NET_GUARD=0)"))
-    w = {"treehouse": "any USB dongle (treehouse's wl* config)", "netplan": "pinned to "
-         + ", ".join(s["pinned"]) + " (netplan; another dongle would get no Wi-Fi)", "": "none configured"}
-    print(f"Wi-Fi: {w[s['wifi']]}")
+    print("Wi-Fi: " + ("any USB dongle (treehouse's wl* config)" if s["wifi"] else "none configured"))
     if s.get("standby_label"):
         print(s["standby_label"])
     e = s.get("standby_ended") or {}
@@ -1075,289 +1119,6 @@ def cmd_status(a):
     if la:
         print(f"Last action {time.strftime('%Y-%m-%d %H:%M', time.localtime(la['ts']))}: {la['action']} "
               f"({la['detail']})")
-    ws = st.get("wifi_setup") or {}
-    if ws and not ws.get("ok"):
-        print(f"Wi-Fi setup failed {time.strftime('%Y-%m-%d %H:%M', time.localtime(ws.get('ts', 0)))}: "
-              f"{ws.get('why')}")
-
-
-# ---------------------------------------------------------------- Wi-Fi for any dongle
-
-def wpa_blocks(text):
-    """The network={...} blocks of a wpa_supplicant config, as text (never printed: they hold the password)."""
-    out, cur, depth = [], [], 0
-    for line in text.splitlines():
-        s = line.strip()
-        if depth == 0 and re.match(r"network\s*=\s*\{", s):
-            cur, depth = [line], 1
-            continue
-        if depth:
-            cur.append(line)
-            depth += s.count("{") - s.count("}")
-            if depth <= 0:
-                out.append("\n".join(cur))
-                depth = 0
-    return out
-
-
-def wpa_conf_text(blocks):
-    seen, uniq = set(), []
-    for b in blocks:
-        key = "\n".join(x.strip() for x in b.splitlines())
-        if key not in seen:
-            seen.add(key)
-            uniq.append(b)
-    return ("# managed by treehouse (sharedbox-netguard wifi-setup): Wi-Fi for any USB dongle (wl*).\n"
-            "# Copied from netplan's Wi-Fi config; netplan's own file is kept in "
-            f"{BACKUP_DIR}.\nctrl_interface=/run/wpa_supplicant\nupdate_config=0\n\n" + "\n\n".join(uniq) + "\n")
-
-
-# netplan Wi-Fi settings treehouse's config reproduces (DHCP on any wl* link); anything else (a static address, a
-# custom MAC, routes, NetworkManager) stays with netplan
-WIFI_KEYS_OK = {"dhcp4", "dhcp6", "optional", "access-points", "dhcp4-overrides", "dhcp6-overrides", "link-local",
-                "accept-ra", "ipv6-privacy", "regulatory-domain", "wakeonwlan"}
-
-
-def split_netplan(text):
-    """(text without the wifis section or None if nothing would be left but `version`, has_wifis). Uses PyYAML
-    (netplan itself depends on it); raises ImportError without it."""
-    import yaml
-    doc = yaml.safe_load(text) or {}
-    net = doc.get("network") or {}
-    if not net.get("wifis"):
-        return text, False
-    for name, d in (net.get("wifis") or {}).items():
-        extra = set(d or {}) - WIFI_KEYS_OK
-        if extra or (d or {}).get("dhcp4") is False or not (d or {}).get("access-points"):
-            raise ValueError(f"Wi-Fi {name} uses settings treehouse's DHCP config doesn't cover ("
-                             + (", ".join(sorted(extra)) or "no DHCP or no access point") + ")")
-    if net.get("renderer") == "NetworkManager":
-        raise ValueError("netplan hands this Wi-Fi to NetworkManager")
-    net = dict(net)
-    net.pop("wifis")
-    if not (set(net) - {"version", "renderer"}) and len(doc) == 1:
-        return None, True
-    doc = dict(doc, network=net)
-    return "# wifis moved to treehouse's Wi-Fi config by sharedbox-netguard (original: " + BACKUP_DIR + ")\n" \
-        + yaml.safe_dump(doc, default_flow_style=False, sort_keys=False), True
-
-
-def link_works(iface):
-    addrs = ipv4_addrs().get(iface)
-    if not addrs or read(f"{SYS_NET}/{iface}/carrier") != "1":
-        return False
-    gws = [r["gateway"] for r in default_routes() if r["dev"] == iface and r["gateway"]]
-    return any(gateway_answers(g, iface) for g in gws) if gws else True
-
-
-def wifi_ifaces():
-    return sorted(n for n, ln in physical_links().items() if ln["kind"] == "wifi")
-
-
-def netplan_generate():
-    rc, out = run(["netplan", "generate"], 120)
-    systemctl("daemon-reload")
-    return rc == 0, out
-
-
-def say(msg):
-    print(f"net-guard: {msg}", flush=True)
-
-
-def cmd_wifi_setup(a):
-    if os.geteuid() != 0:
-        sys.exit("sharedbox-netguard wifi-setup: needs root (install.sh runs it)")
-    st = load_state()
-    if not shutil.which("netplan") or not os.path.isdir(NETPLAN_DIR):
-        say("wifi-setup: no netplan here; nothing to move")
-        return 0
-    if not networkd_active():
-        say("wifi-setup: systemd-networkd isn't running (NetworkManager or similar handles Wi-Fi and replugging)")
-        return 0
-    files = []
-    for fn in sorted(glob.glob(os.path.join(NETPLAN_DIR, "*.yaml"))):
-        txt = read(fn)
-        if re.search(r"^\s*wifis\s*:", txt, re.M):
-            files.append(fn)
-    if not files:
-        if os.path.exists(WPA_CONF):
-            say("wifi-setup: Wi-Fi already works with any dongle")
-        else:
-            say("wifi-setup: no Wi-Fi configured")
-        return 0
-    prev = st.get("wifi_setup") or {}
-    sig = sorted(f"{fn}:{int(os.stat(fn).st_mtime)}" for fn in files)
-    if prev.get("ok") is False and prev.get("files") == sig and not a.retry:
-        say(f"wifi-setup: skipped, it failed before on these files ({prev.get('why')}); --retry to try again")
-        return 1
-
-    def fail(why):
-        st["wifi_setup"] = {"ok": False, "ts": int(time.time()), "why": why, "files": sig}
-        log(st, "wifi_setup_failed", why)
-        save_state(st)
-        return 1
-
-    pinned = netplan_wifi_units()
-    blocks = []
-    for i in pinned:
-        blocks += wpa_blocks(read(os.path.join(NETPLAN_RUN, f"wpa-{i}.conf")))
-    if not blocks:   # netplan hasn't rendered them (yet): render, then read again
-        netplan_generate()
-        pinned = netplan_wifi_units()
-        for i in pinned:
-            blocks += wpa_blocks(read(os.path.join(NETPLAN_RUN, f"wpa-{i}.conf")))
-    if not blocks:
-        return fail("couldn't read netplan's Wi-Fi settings (/run/netplan/wpa-*.conf)")
-    if os.path.exists(WPA_CONF):
-        blocks = wpa_blocks(read(WPA_CONF)) + blocks
-    try:
-        plans = [(fn, *split_netplan(read(fn))) for fn in files]
-    except ImportError:
-        return fail("PyYAML is missing, so netplan's files can't be split safely")
-    except Exception as e:  # noqa: BLE001 - yaml errors: leave everything as it is
-        return fail(f"couldn't parse netplan's files: {e}")
-
-    before = {i: link_works(i) for i in wifi_ifaces()}
-    # the Wi-Fi units running now: a rollback starts exactly these again (both at once fight over the radio's
-    # control socket, and sharedbox-wifi@ would then restart every few seconds forever)
-    units_before = {i: [u for u in (f"netplan-wpa-{i}.service", f"sharedbox-wifi@{i}.service") if unit_active(u)]
-                    for i in before}
-    os.makedirs(WIFI_DIR, mode=0o755, exist_ok=True)
-    os.chmod(WIFI_DIR, 0o755)
-    # a re-run: the config that works now is kept (WPA_CONF.before) and put back if this run is rolled back
-    prev_conf = None
-    if os.path.exists(WPA_CONF):
-        with open(WPA_CONF, "rb") as f:
-            prev_conf = f.read()
-        fd = os.open(WPA_CONF + ".before", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "wb") as f:
-            f.write(prev_conf)
-    tmp = WPA_CONF + ".tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(wpa_conf_text(blocks))
-    os.replace(tmp, WPA_CONF)
-    os.makedirs(BACKUP_DIR, mode=0o700, exist_ok=True)
-    stamp = time.strftime("%Y%m%d-%H%M%S")
-    moved = []
-    for fn, rest, _has in plans:
-        bk = os.path.join(BACKUP_DIR, os.path.basename(fn))
-        if os.path.exists(bk):
-            bk = f"{bk}.{stamp}"
-        shutil.copy2(fn, bk)
-        os.chmod(bk, 0o600)
-        moved.append((fn, bk))
-        if rest is None:
-            os.remove(fn)
-        else:
-            fd = os.open(fn + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w") as f:
-                f.write(rest)
-            os.replace(fn + ".tmp", fn)
-
-    def rollback(why):
-        for i in wifi_ifaces():
-            systemctl("stop", f"sharedbox-wifi@{i}.service")
-        for fn, bk in moved:
-            shutil.copy2(bk, fn)
-            os.chmod(fn, 0o600)
-            os.remove(bk)
-        if prev_conf is not None:   # the treehouse config that worked before this run: back, and running again
-            os.replace(WPA_CONF + ".before", WPA_CONF)
-        else:
-            os.remove(WPA_CONF)
-        netplan_generate()
-        run(["networkctl", "reload"])
-        for i in wifi_ifaces():
-            # an interface that appeared during the run: the config that is back now owns it
-            for u in units_before.get(i, [f"sharedbox-wifi@{i}.service" if prev_conf is not None
-                                          else f"netplan-wpa-{i}.service"]):
-                systemctl("start", u)
-            run(["networkctl", "reconfigure", i])
-        return fail(why + ("; the Wi-Fi config from before is back" if prev_conf is not None
-                           else "; netplan's Wi-Fi config is back"))
-
-    ok, out = netplan_generate()
-    if not ok:
-        return rollback(f"netplan generate failed after moving the Wi-Fi out: {out.strip()[-200:]}")
-    present = wifi_ifaces()
-    for i in present:
-        systemctl("stop", f"netplan-wpa-{i}.service")
-    run(["networkctl", "reload"])
-    for i in present:
-        systemctl("start", f"sharedbox-wifi@{i}.service")
-        run(["networkctl", "reconfigure", i])
-    if any(before.values()):
-        deadline = time.time() + WIFI_SETUP_WAIT_S
-        while time.time() < deadline and not any(link_works(i) for i in wifi_ifaces()):
-            time.sleep(3)
-        if not any(link_works(i) for i in wifi_ifaces()):
-            return rollback(f"the Wi-Fi didn't come back within {WIFI_SETUP_WAIT_S} s on treehouse's config")
-    if prev_conf is not None and os.path.exists(WPA_CONF + ".before"):
-        os.remove(WPA_CONF + ".before")
-    st["wifi_setup"] = {"ok": True, "ts": int(time.time()), "moved": [fn for fn, _ in moved]}
-    log(st, "wifi_setup", "Wi-Fi now works with any USB dongle (moved from netplan: "
-        + ", ".join(os.path.basename(fn) for fn, _ in moved) + ")")
-    save_state(st)
-    return 0
-
-
-def cmd_wifi_restore(a):
-    """Uninstall: netplan's Wi-Fi files back. Exit 3 = kept treehouse's Wi-Fi (restoring would cut the box off)."""
-    if os.geteuid() != 0:
-        sys.exit("sharedbox-netguard wifi-restore: needs root (uninstall.sh runs it)")
-    backups = sorted(glob.glob(os.path.join(BACKUP_DIR, "*.yaml")))
-    if not backups:
-        if os.path.exists(WPA_CONF):
-            say("wifi-restore: no netplan Wi-Fi files to put back; treehouse's Wi-Fi config stays "
-                f"({WPA_CONF}) so the box keeps its Wi-Fi")
-            return 3
-        return 0
-    names = set()
-    for bk in backups:
-        names |= set(re.findall(r"^\s{2,}([A-Za-z0-9_.:-]+)\s*:\s*$", read(bk), re.M))
-    present = wifi_ifaces()
-    others_ok = any(link_works(n) for n, ln in physical_links().items() if ln["kind"] == "wired")
-    if present and not set(present) & names and not others_ok:
-        say(f"wifi-restore: netplan's Wi-Fi config names {', '.join(sorted(names)) or '?'}, but the dongle here is "
-            f"{', '.join(present)}, and no cable is connected: keeping treehouse's Wi-Fi so the box stays online")
-        return 3
-    for i in present:
-        systemctl("stop", f"sharedbox-wifi@{i}.service")
-    for bk in backups:
-        dst = os.path.join(NETPLAN_DIR, os.path.basename(bk))
-        shutil.copy2(bk, dst)
-        os.chmod(dst, 0o600)
-        os.remove(bk)
-    if os.path.exists(WPA_CONF):
-        os.remove(WPA_CONF)
-    netplan_generate()
-    run(["networkctl", "reload"])
-    for i in present:
-        systemctl("start", f"netplan-wpa-{i}.service")
-        run(["networkctl", "reconfigure", i])
-    say("wifi-restore: netplan's Wi-Fi config is back")
-    return 0
-
-
-def cmd_replug(a):
-    """udev: a Wi-Fi interface appeared. With treehouse's config, sharedbox-wifi@ starts by itself; with netplan's,
-    its supplicant unit isn't started again on replug (Restart=no, only systemd-networkd wants it): restart it."""
-    if os.geteuid() != 0:
-        sys.exit("sharedbox-netguard replug: needs root")
-    i = a.iface
-    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", i) or os.path.exists(WPA_CONF):
-        return 0
-    if unit_exists(f"netplan-wpa-{i}.service"):
-        # at boot netplan's supplicant is already running this interface: leave it (wpa_cli answers PONG)
-        rc, out = run(["wpa_cli", "-i", i, "ping"], 10)
-        if rc == 0 and "PONG" in out:
-            return 0
-        systemctl("restart", f"netplan-wpa-{i}.service")
-        if networkd_active():
-            run(["networkctl", "reconfigure", i])
-        say(f"replug: {i} came back; restarted netplan-wpa-{i}")
-    return 0
 
 
 def main():
@@ -1368,13 +1129,6 @@ def main():
     x = s.add_parser("status")
     x.add_argument("--json", action="store_true")
     x.set_defaults(fn=cmd_status)
-    x = s.add_parser("wifi-setup")
-    x.add_argument("--retry", action="store_true", help="try again after an earlier failure")
-    x.set_defaults(fn=cmd_wifi_setup)
-    s.add_parser("wifi-restore").set_defaults(fn=cmd_wifi_restore)
-    x = s.add_parser("replug")
-    x.add_argument("iface")
-    x.set_defaults(fn=cmd_replug)
     a = p.parse_args()
     sys.exit(a.fn(a) or 0)
 

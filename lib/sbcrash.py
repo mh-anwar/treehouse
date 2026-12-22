@@ -8,7 +8,7 @@ Capture (every machine, always on, nothing leaves the machine):
 Root's tick turns them into incident folders in INCIDENTS, one per crash (its dedupe key), readable by the owner.
 
 Fix (only the owner, only on the machine whose treehouse source checkout, UPDATE_SOURCE, is a T3 project there;
-elsewhere UPDATE_SOURCE is just the nightly update's checkout): the owner's tick copies this machine's new
+elsewhere it's empty or just a checkout): the owner's tick copies this machine's new
 incidents into their home, fetches the other machines' over federation SSH (`box _portal crash-list`; one copy
 per machine, combined into one incident per crash), and hands each and hands each to ONE standing T3 thread, "Crashes on <machine>" (`t3 thread send`;
 started once, on the provider and model they chose with `box crash agent`), with a prompt that points it at the
@@ -78,6 +78,9 @@ def dedupe_key(service, exit_or_exc, frame=""):
 def record_from_exception(service, exc, user="", where=""):
     """The drop record for an exception (its traceback attached)."""
     tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    here = os.path.dirname(os.path.realpath(__file__))
+    if here.startswith("/nix/store/"):  # a folder per version: the stable path, so one crash keeps one key
+        tb = tb.replace(here + "/", "/usr/lib/sharedbox/")
     return {"service": service, "exit": type(exc).__name__, "traceback": tb[-MAX_TEXT:], "where": where,
             "user": user, "ts": int(time.time())}
 
@@ -344,6 +347,81 @@ def plan(incidents, state, now):
         if best is None or seen > best[1]:
             best = (key, seen)
     return best[0] if best else None
+
+
+# ---------- crashes that can't matter any more ----------
+
+_LIB = re.compile(r"^(?:/usr/lib/sharedbox|/usr/local/s?bin|/nix/store/[^/]*treehouse-(?P<v>[0-9a-f]{7,40})[^/]*/(?:lib/sharedbox|s?bin))"
+                  r"/(?P<f>[^/]+)$")
+
+
+def installed():
+    """The commit treehouse runs from here: NixOS writes it with the system; update.json is from before that."""
+    try:
+        with open("/etc/treehouse/version") as f:
+            v = f.read().strip()
+        if re.fullmatch(r"[0-9a-f]{7,40}", v):
+            return v
+    except OSError:
+        pass
+    try:
+        with open(os.path.join(_STATE, "update.json")) as f:
+            return str(json.load(f).get("commit_full") or "")
+    except (OSError, ValueError, AttributeError):
+        return ""
+
+
+def system_since():
+    """When this machine's NixOS was installed, 0 when unknown: what crashed before that ran on another system."""
+    import subprocess
+    try:
+        r = subprocess.run(["stat", "-c", "%W", "/nix/var/nix/db"], capture_output=True, text=True, timeout=10)
+        return max(0, int(r.stdout.strip() or 0))
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return 0
+
+
+def _function(source, name):
+    """What a function does, without its place or comments, or None when it isn't there (twice: all of them)."""
+    import ast
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return None
+    got = [ast.dump(n) for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == name]
+    return got or None
+
+
+def dead(text, now_version, git, since=0, last_seen=0):
+    """Why a crash needs no agent any more, or "". git(*args) -> output of git in treehouse's checkout, or None.
+    since: when this machine's system was installed (0: not asked here). Unknown is never dead."""
+    fm, secs = parse(text)
+    if fm.get("mode") == "link":
+        return ""
+    if since and last_seen and last_seen < since:
+        return "it happened on the system this machine had before NixOS"
+    ours, elsewhere = None, False
+    for path, name in re.findall(r'File "([^"]+)", line \d+, in (\S+)', secs.get("Traceback", "")):
+        m = _LIB.match(path)
+        if m:
+            ours = (m["f"], name, m["v"])
+        elsewhere = elsewhere or not m and bool(re.search(r"/lib/(sb\w+\.py|sharedbox-[\w-]+|box)$", path))
+    if not ours:
+        return "it was a copy of treehouse somebody was changing" if elsewhere else ""
+    version = ours[2] or fm.get("version", "")
+    if ours[1] == "<module>" or not re.fullmatch(r"[0-9a-f]{7,40}", version) or not now_version:
+        return ""
+    same = git("rev-parse", "--verify", version + "^{commit}"), git("rev-parse", "--verify", now_version + "^{commit}")
+    if None in same or same[0] == same[1]:
+        return ""
+    old = _function(git("show", f"{version}:lib/{ours[0]}") or "", ours[1])
+    if not old:
+        return ""
+    files = (git("grep", "-lE", rf"def {re.escape(ours[1])}\(", now_version, "--", "lib") or "").split()
+    new = [d for f in files for d in _function(git("show", f) or "", ours[1]) or []]
+    if any(d in new for d in old):
+        return ""
+    return "the code that crashed has changed since" if new else "the code that crashed is gone"
 
 
 def thread_title(host):

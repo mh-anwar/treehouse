@@ -122,12 +122,16 @@ g = load("gate", "lib/sharedbox-gate")
 w = load("web", "lib/sharedbox-web")
 import sbaccess  # noqa: E402
 import sbcommon as sb  # noqa: E402
+import sbhistory  # noqa: E402
 import sbwebcore  # noqa: E402
 import sbwebmachines  # noqa: E402
 
 # ---------------- the box's state files (what root and the janitor/health jobs write) ----------------
 
 NOW = int(time.time())
+sys.path.insert(0, os.path.join(WT, "tests"))
+import history_data  # noqa: E402
+history_data.make(os.path.join(TMP, "history"), NOW)
 
 
 def write(rel, obj):
@@ -423,7 +427,7 @@ def _fake_root(req):
                                 "boost", "hackathon", "running-stop", "running-all", "msg", "where", "telegram",
                                 "telegram-setup", "restore", "projects", "running-stop-any", "serve-set", "login",
                                 "code", "check", "peer-login", "peer-check", "peer-code", "logout", "peer-logout",
-                                "power"):
+                                "power", "history"):
         return {"ok": False, "error": "not available for the owner's account"}
     if action == "power":  # root: Turn on / Turn off (lib/sbpower.py); nothing is really turned off here
         if not owner:
@@ -447,6 +451,9 @@ def _fake_root(req):
         if req.get("op") == "wake":
             return {"ok": True, "message": f"Sent {box} the wake signal from treebox.", "via": "treebox"}
         return {"ok": False, "error": "unknown request"}
+    if action == "history":  # box _portal history: the real reader on made-up chats; dave has none yet
+        return sbhistory.answer(os.path.join(TMP, "none" if name == "dave" else "history"),
+                                {k: v for k, v in req.items() if k not in ("cf_jwt", "action")})
     if action == "boost":  # root: boosts are gone (dynamic memory), it only explains
         return {"ok": True, "until": 0, "message": "Boosts aren't needed any more."}
     if action == "running-all":  # root: every account's Running list
@@ -1330,12 +1337,13 @@ def logout_hrefs(browser):
         s.close()
 
 
-FRIEND_TAB_PAGES = ["/_box/me", "/_box/me?tab=messages", "/_box/me?tab=servers", "/_box/me?tab=machines",
+FRIEND_TAB_PAGES = ["/_box/me", "/_box/me?tab=messages", "/_box/me?tab=history", "/_box/me?tab=servers", "/_box/me?tab=machines",
                     "/_box/me?tab=account"]
 SHOT_PAGES = {
-    "alice": FRIEND_TAB_PAGES + ["/_box/me?tab=account&range=7d", "/_box/features"],
+    "alice": FRIEND_TAB_PAGES + ["/_box/me?tab=history&show=prompts",
+                                 "/_box/me?tab=history&chat=" + history_data.CHAT,"/_box/me?tab=account&range=7d", "/_box/features"],
     "bob": ["/_box/me?welcome=1", "/_box/me"],
-    "dave": ["/_box/me", "/_box/me?tab=account"],
+    "dave": ["/_box/me", "/_box/me?tab=history", "/_box/me?tab=account"],
     "erin": ["/_box/me"],
     "owner": FRIEND_TAB_PAGES + [f"/_box/me?tab={t}" for t in ("machines", "people", "running", "settings",
                                                                 "events")],
@@ -1562,7 +1570,7 @@ def boxes_card(browser):
         else:
             gone, this, peer = texts  # the one with a problem first
             for row, musts in ((this, ["treebox", "Online", "(this machine)"]),
-                               (peer, ["oakbox", "Online", "1.8 of 8 cores", "23%", "13 GB", "of 31 GB", "86 GB",
+                               (peer, ["oakbox", "Online", "1.8", "of 8 cores", "23%", "13 GB", "of 31 GB", "86 GB",
                                        "8 cores", "Alice", "dave", "abc1234", "Open its dashboard"]),
                                (gone, ["elmbox", "Offline", "doesn't answer"])):
                 for m in musts:
@@ -1681,6 +1689,58 @@ def servers_tab(browser):
     finally:
         ACCOUNTS[ME]["servers"] = was
         s.close()
+
+
+def history_tab(browser):
+    """History: find a chat by its words, read it, copy a prompt that goes on with it, open its thread in T3."""
+    s = Session(browser, "alice", "tok-alice", width=390)
+    page, where = s.page, "history tab"
+    got = page.goto(url("/_box/me?tab=history"))
+    if got.headers.get("cache-control") != "no-store":
+        fail("alice", where, f"saved chats may be cached: {got.headers.get('cache-control')}")
+    if "reply ok" in page.inner_text("main"):
+        fail("alice", where, "shows a chat an agent started")
+    page.locator("#history input[name=words]").fill("upload")
+    page.locator("#history button", has_text="Search").click()
+    page.wait_for_url("**w=**")
+    if "upload" in page.url:
+        fail("alice", where, f"the search words are in the address: {page.url}")
+    if not page.locator("#history mark").count():
+        fail("alice", where, "a search doesn't show where the word is")
+    page.locator("#history .ht", has_text="Fix photo upload").click()
+    page.wait_for_url("**chat=**")
+    if not page.locator("#found").is_visible():
+        fail("alice", where, "a found chat doesn't open at the place")
+    page.locator("#history summary", has_text="Continue in a new chat").click()
+    if "box me show" not in page.locator("#go-on").input_value():
+        fail("alice", where, "the prompt to go on doesn't say how to read the chat")
+    if page.locator("#history a", has_text="Open in T3").get_attribute("href") != \
+            "/_box/app?thread=" + urllib.parse.quote(history_data.THREAD, safe=""):
+        fail("alice", where, "Open in T3 doesn't lead to the thread")
+    page.locator("#history a", has_text="Back to the results").click()
+    page.wait_for_url(lambda u: "chat=" not in u and "&w=" in u)
+    page.select_option("#history [name=project]", "shop")
+    page.wait_for_url("**project=shop**")
+    inspect(s, where)
+    page.locator("#history .seg a", has_text="Your prompts").click()
+    page.wait_for_url("**show=prompts**")
+    page.locator("#history a", has_text="Clear the search").click()  # she never typed that word herself
+    page.wait_for_url(lambda u: "&w=" not in u)
+    page.locator("#history [data-copy]").first.click()
+    if page.locator("#history [data-copy]").first.inner_text() != "Copied":
+        fail("alice", where, "Copy doesn't say it copied")
+    inspect(s, where + " prompts")
+    link = "/_box/app?thread=" + urllib.parse.quote(history_data.THREAD, safe="")
+    page.goto(url(link))
+    if urllib.parse.urlsplit(page.url).path != "/pair":
+        fail("alice", where, f"Open in T3 in a browser T3 doesn't know yet leads to {page.url}")
+    s.expect_codes = {404}  # the stand-in T3 has no page for a thread
+    page.context.add_cookies([{"name": "t3_session_x", "value": "1", "url": url("/")}])
+    page.goto(url(link))
+    if urllib.parse.urlsplit(page.url).path != "/" + history_data.THREAD:
+        fail("alice", where, f"Open in T3 leads to {page.url}")
+    s.drain(where)
+    s.close()
 
 
 def running_card(browser):
@@ -1949,6 +2009,8 @@ def tailnet_view():
         try:
             body = urllib.request.urlopen(f"http://127.0.0.1:{srv.server_port}/me", timeout=60).read().decode()
             acct = urllib.request.urlopen(f"http://127.0.0.1:{srv.server_port}/me?tab=account", timeout=60).read().decode()
+            acct += urllib.request.urlopen(f"http://127.0.0.1:{srv.server_port}/me?tab=history&chat={history_data.CHAT}",
+                                           timeout=60).read().decode()
         finally:
             ACCOUNTS["alice"]["app"] = False
         where = "tailnet /me" + (" (app connected)" if app else "")
@@ -2120,6 +2182,7 @@ def main():
         phone_tabs(browser)
         boxes_card(browser)
         servers_tab(browser)
+        history_tab(browser)
         running_card(browser)
         in_place(browser)
         w.portal_rate.clear()

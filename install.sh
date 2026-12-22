@@ -12,9 +12,8 @@
 #     --mail-to you@gmail.com         where health reports and alerts go
 #     --take-over-public-site         run the public site here though another machine runs it
 #
-# Files, units and packages come from the package and the module (nix/); Debian/Ubuntu machines run the 2.4 line
-# (branch release/2.4), which has its own install.sh. This script never touches sshd, tailscaled, the firewall or the
-# network, and never reboots.
+# Files, units and packages come from the package and the module (nix/). This script never touches sshd,
+# tailscaled, the firewall or the network, and never reboots.
 set -euo pipefail
 # install.sh runs the checkout's Python helpers as root: never leave root-owned __pycache__ folders in
 # the (account-owned) checkout, which would block that account's own git and Python later
@@ -69,14 +68,16 @@ install_code() {
     done
     # checks that move by themselves (lib/sbroute.py): the programs agents start them with
     do_ install -m 755 "$SRC/lib/sharedbox-route" "$LIB/sharedbox-route"
+    # test browsers that move (lib/sbbrowser.py): off unless ROUTE_CHECKS has "browser" in it
+    do_ install -m 755 "$SRC/lib/sharedbox-browser" "$LIB/sharedbox-browser"
+    do_ install -m 644 "$SRC/lib/browser-hook.cjs" "$LIB/browser-hook.cjs"
     do_ install -d -m 755 "$LIB/route-bin"
     for f in npm npx pnpm bun cargo go python3 uv nix; do do_ ln -sfn ../sharedbox-route-shim "$LIB/route-bin/$f"; done
     do_ install -m 755 "$SRC/lib/sharedbox-cmd-guard" "$LIB/sharedbox-cmd-guard"  # Python, so it lives in lib/
     do_ install -m 755 "$SRC/lib/sharedbox-nix-hook" "$LIB/sharedbox-nix-hook"    # NixOS: nix/parts/builders.nix
     do_ install -m 644 "$SRC/share/AGENTS.md" "$SHARE/AGENTS.md"
     do_ install -m 644 "$SRC/share/HELP.md" "$SHARE/HELP.md"
-    # remote recovery (docs/recovery.md): GRUB fallback entries, dracut modules, helper scripts; `sharedbox-recovery
-    # setup` below puts them in place
+    # remote recovery (docs/recovery.md): what another machine's login over recovery SSH runs
     do_ rm -rf "$SHARE/recovery"
     do_ cp -r "$SRC/share/recovery" "$SHARE/recovery"
     do_ chmod -R u=rwX,go=rX "$SHARE/recovery"
@@ -150,9 +151,9 @@ command -v systemctl >/dev/null || { echo "systemd required" >&2; exit 1; }
 python3 -c 'import sys; sys.exit(sys.version_info < (3, 12))' \
     || { echo "python >= 3.12 required" >&2; exit 1; }
 [[ $(stat -fc %T /sys/fs/cgroup) == cgroup2fs ]] || { echo "cgroup v2 required" >&2; exit 1; }
-# This is the NixOS line: Debian/Ubuntu and Arch machines stay on the 2.4 line. Nothing has changed yet.
+# Nothing has changed yet.
 if [[ $(. /etc/os-release && echo "$ID") != nixos ]]; then
-    echo "treehouse 3 and later run on NixOS only; this machine stays on the 2.4 line (docs/nixos.md, section 7, moves it)" >&2
+    echo "treehouse runs on NixOS only; nothing was changed (docs/nixos.md, section 7, moves a machine that has it already)" >&2
     exit 3
 fi
 if [[ $STATE_ONLY == 0 ]]; then
@@ -243,6 +244,10 @@ do_ ln -sfn "$LIB/sharedbox-admin" /usr/local/sbin/sharedbox-admin
 do_ ln -sfn "$LIB/sharedbox-janitor" /usr/local/sbin/sharedbox-janitor
 do_ ln -sfn "$LIB/sharedbox-tools" /usr/local/sbin/sharedbox-tools
 do_ ln -sfn "$LIB/sharedbox-health" /usr/local/sbin/sharedbox-health
+do_ ln -sfn "$LIB/sharedbox-recovery" /usr/local/sbin/sharedbox-recovery
+do_ ln -sfn "$LIB/sharedbox-tune" /usr/local/sbin/sharedbox-tune
+do_ ln -sfn "$LIB/sharedbox-netguard" /usr/local/sbin/sharedbox-netguard
+do_ ln -sfn "$LIB/sharedbox-backup" /usr/local/sbin/sharedbox-backup
 
 say "state directory"
 do_ install -d -m 755 "$STATE"
