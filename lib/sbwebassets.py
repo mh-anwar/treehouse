@@ -16,13 +16,15 @@ font:15px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neu
 -webkit-font-smoothing:antialiased;overflow-wrap:break-word}
 /* focus: nothing on mouse click, a calm ring for keyboard users */
 :focus{outline:none}:focus-visible{outline:2px solid var(--acc);outline-offset:2px;border-radius:4px}
+.vh{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+.skip{position:absolute;left:8px;top:-60px;z-index:2;background:var(--panel);border:1px solid var(--line2);border-radius:6px;padding:6px 12px}.skip:focus{top:8px}
 header{display:flex;justify-content:space-between;align-items:center;gap:8px 16px;flex-wrap:wrap;min-height:52px;padding:8px max(16px,calc((100% - var(--w))/2 + 16px));
 border-bottom:1px solid var(--line);background:var(--panel)}
 .brand{font-weight:600;color:var(--fg);text-decoration:none;display:inline-flex;align-items:center;gap:8px;min-height:36px}.brand .host{font-weight:400;color:var(--mut)}
 nav{display:flex;flex-wrap:wrap;gap:0 4px}header nav a{color:var(--mut);text-decoration:none;white-space:nowrap;font-size:14px;padding:6px 10px;border-radius:6px}
 header nav a:hover{color:var(--fg);background:var(--btn2-h)}header nav a[aria-current]{color:var(--fg);font-weight:500}
 main{max-width:var(--w);margin:0 auto;padding:24px 16px 48px}
-h2{font-size:16px;font-weight:600;margin:32px 0 12px;line-height:1.35}h3{font-size:15px;font-weight:600;margin:0 0 8px;line-height:1.4}
+h1,h2{font-size:16px;font-weight:600;margin:32px 0 12px;line-height:1.35}h3{font-size:15px;font-weight:600;margin:0 0 8px;line-height:1.4}
 p{margin:8px 0;max-width:82ch}a{color:var(--acc);text-decoration:underline;text-decoration-color:color-mix(in srgb,currentColor 40%,transparent);text-underline-offset:2px}
 a:hover{text-decoration-color:currentColor}
 .mut{color:var(--mut)}.sub{color:var(--mut);font-size:13px}.err{color:var(--bad)}b,strong{font-weight:600}
@@ -51,6 +53,7 @@ td.num{white-space:nowrap}.tw{overflow-x:auto;margin:-8px -12px;-webkit-overflow
 @keyframes spin{to{transform:rotate(360deg)}}
 .spin{display:inline-block;width:8px;height:8px;border:2px solid var(--line2);border-top-color:var(--acc);border-radius:50%;animation:spin .8s linear infinite;margin-right:6px;flex:none;vertical-align:-1px}
 .prj .k{overflow-wrap:anywhere}.prj .pb{display:block;margin-top:2px}.prj .pb:first-child{margin-top:0}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px;margin-bottom:24px}.cards .card{margin:0}
 .mini{width:100%;min-width:90px}.mini .bar{margin-top:4px}
 ul.ev{list-style:none;padding:0;margin:0}ul.ev li{padding:8px 0;border-bottom:1px solid var(--line);font-size:14px}ul.ev li:last-child{border:0}
 /* form controls: one height, one border, calm focus */
@@ -71,7 +74,7 @@ button:hover,a.btn:hover,summary.btn:hover{background:var(--pri-h)}button:active
 button:focus-visible,a.btn:focus-visible,summary.btn:focus-visible{outline:2px solid var(--acc);outline-offset:2px;border-radius:var(--r)}
 .box{max-width:var(--w)}.box.me{max-width:none}
 .box:not(.me){max-width:560px;margin:24px auto 0;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:24px}
-.box:not(.me)>h2:first-child{margin-top:0;font-size:20px}.box:not(.me) h2{font-size:16px}.box:not(.me) ul{padding-left:20px}.box:not(.me) li{margin:4px 0}
+.box:not(.me)>h1:first-child{margin-top:0;font-size:20px}.box:not(.me) h2{font-size:16px}.box:not(.me) ul{padding-left:20px}.box:not(.me) li{margin:4px 0}
 .box:not(.me) form button[type=submit]{margin-top:20px}
 button.sm,a.btn.sm,summary.btn.sm{margin:0;min-height:32px;padding:0 12px;font-size:13px}
 .secondary{background:var(--btn2)!important;color:var(--fg)!important;border-color:var(--line2)!important}
@@ -124,7 +127,7 @@ details.sec>summary .sub{font-weight:400;margin-left:auto;margin-right:16px}
 .tabs a:hover{color:var(--fg)}.tabs a:focus-visible{outline-offset:-2px}
 .tabs a.on{color:var(--fg);border-bottom-color:var(--acc);font-weight:500}.tabs a .pill{margin-left:6px;font-size:11px;padding:0 6px}
 .tabs+h2{margin-top:0}
-.fhero{border:1px solid var(--line);border-radius:10px;padding:20px;margin:0 0 24px;background:var(--panel)}.fhero h2{margin-top:0}.fp{margin:0;font-weight:600;color:var(--fg)}.fm{margin:4px 0 0;color:var(--mut);font-size:14px}.steps{margin:16px 0 8px;padding-left:22px}.steps li{margin:0 0 12px;padding-left:4px}.steps li .btn,.steps li button{margin-top:0}.fg{margin:32px 0 4px;font-size:12px;font-weight:500;text-transform:uppercase;letter-spacing:.05em;color:var(--mut)}.inv{display:flex!important;flex-wrap:wrap;gap:8px;align-items:center;margin:4px 0}.inv input{width:auto;flex:1 1 220px;max-width:300px;margin:0}.inv input.short{flex:1 1 140px;max-width:180px}.inv button{margin:0}.flist{display:grid;gap:0}.frow{display:grid;grid-template-columns:160px 1fr;gap:16px;padding:16px 0;border-top:1px solid var(--line)}.fl{font-weight:500;color:var(--mut);font-size:13px;padding-top:2px}@media(max-width:560px){.frow{grid-template-columns:1fr;gap:4px}}
+.fp{margin:0;font-weight:600;color:var(--fg)}.fm{margin:4px 0 0;color:var(--mut);font-size:14px}.steps{margin:16px 0 8px;padding-left:22px}.steps li{margin:0 0 12px;padding-left:4px}.steps li .btn,.steps li button{margin-top:0}.fg{margin:32px 0 4px;font-size:12px;font-weight:500;text-transform:uppercase;letter-spacing:.05em;color:var(--mut)}.inv{display:flex!important;flex-wrap:wrap;gap:8px;align-items:center;margin:4px 0}.inv input{width:auto;flex:1 1 220px;max-width:300px;margin:0}.inv input.short{flex:1 1 140px;max-width:180px}.inv button{margin:0}.flist{display:grid;gap:0}.frow{display:grid;grid-template-columns:160px 1fr;gap:16px;padding:16px 0;border-top:1px solid var(--line)}.fl{font-weight:500;color:var(--mut);font-size:13px;padding-top:2px}@media(max-width:560px){.frow{grid-template-columns:1fr;gap:4px}}
 .tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:12px}
 .tile{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px;min-width:0}
 .tile h3{margin:0 0 4px;font-size:13px;font-weight:500;color:var(--mut)}
@@ -176,19 +179,15 @@ table.acct tr{display:block;border-bottom:1px solid var(--line);padding:10px 0}t
 table.acct th[scope=row]{display:block;padding:0 0 4px;border:0}table.acct td{display:grid;grid-template-columns:96px 1fr;gap:8px;
 min-width:0;padding:6px 0;border:0}table.acct td::before{content:attr(data-label);color:var(--mut);font-size:13px}
 table.acct td[colspan]{display:block}table.acct td[colspan]::before{content:none}}
-.people{list-style:none;padding:0;margin:0}
-.people li{display:flex;align-items:center;gap:12px;padding:8px 0;border-bottom:1px solid var(--line);font-size:14px}
-.people li:last-child{border:0}.people .n{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.people svg{width:90px;height:22px;flex:none}.people .c{min-width:110px;white-space:nowrap;text-align:right;font-variant-numeric:tabular-nums;color:var(--mut)}
 pre.logs{max-height:420px;white-space:pre-wrap;word-break:break-all;font-size:12px}
 .hk .grid{display:flex;flex-wrap:wrap;gap:8px 20px;margin:8px 0}.hk .grid label{display:flex;align-items:center;gap:8px;margin:0;color:var(--fg);font-weight:400;min-height:32px}
 .hk .when{display:flex;flex-wrap:wrap;gap:8px;align-items:center}.hk .when input{width:auto}
-.hk{display:block!important}.foot{margin-top:32px;display:flex;justify-content:flex-end;max-width:none}
+.hk{display:block!important}.foot{margin:24px 0 0}.foot span{margin-right:8px}
 @media (max-width:560px){main{padding:16px 16px 40px}.brand .host{display:none}.start{padding:20px}.sec,.card{padding:16px}
 .box:not(.me){padding:20px;margin-top:8px}
 details.sec{padding:0}details.sec>summary{padding:0 16px}details.sec>:not(summary){margin-left:16px;margin-right:16px}details.sec h3{margin-left:16px}details.sec[open]{padding-bottom:16px}
 :root{--h:40px}button.sm,a.btn.sm,summary.btn.sm{min-height:40px;padding:0 14px;font-size:14px}input,textarea,select{font-size:16px}
-header nav{margin:0 -10px}.inv input,.inv input.short{max-width:none;flex-basis:100%}.inv button{width:100%}.tabs a{padding:0 9px}.tabs{margin-left:-9px;margin-right:-16px;padding-right:16px}.people .c{min-width:56px;font-size:12px}.people svg{width:56px}
+header nav{margin:0 -10px}.inv input,.inv input.short{max-width:none;flex-basis:100%}.inv button{width:100%}.tabs a{padding:0 9px}.tabs{margin-left:-9px;margin-right:-16px;padding-right:16px}
 .run li{grid-template-columns:minmax(0,1fr) auto}.run .act{grid-column:1/-1;justify-self:start;text-align:left}}
 /* messages, who's here, phone alerts */
 .msgs>.item{gap:2px}.msgs .mh{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px}
@@ -205,7 +204,7 @@ ul.pres{list-style:none;margin:0;padding:0}
 ul.pres li{display:grid;grid-template-columns:minmax(120px,1fr) 2fr minmax(max-content,1fr);gap:4px 16px;align-items:center;padding:10px 0;border-bottom:1px solid var(--line);font-size:14px}
 ul.pres li:first-child{padding-top:0}ul.pres .ac{color:var(--mut);font-size:13px;white-space:nowrap;display:flex;align-items:center;justify-self:end}
 @media(max-width:560px){ul.pres li{grid-template-columns:1fr auto}ul.pres .st{grid-column:1/-1;order:3}}
-.mystatus{margin-top:16px}form.status{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.mystatus{margin-top:12px}.mystatus>summary{list-style:none}.mystatus>summary::-webkit-details-marker{display:none}.mystatus[open]>summary{margin-bottom:12px}form.status{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 form.status{align-items:flex-end}form.status .fld{flex:2 1 220px;min-width:0}form.status .fld+.fld{flex:1 1 160px}
 form.status label{margin:0 0 4px;font-size:13px;font-weight:500}form.status input{width:100%;margin:0}form.status button{margin:0}
 form.team .two{gap:0 12px}form.team button{margin-top:12px}
@@ -255,7 +254,7 @@ details.adv{margin-top:16px;border-top:1px solid var(--line);padding-top:8px}det
 .tabs .tsep::before{content:"Only you see these";font-size:12px;color:var(--mut)}
 .run .nm>b{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;word-break:break-all}.run .nm .pill{margin-left:0;margin-right:6px}}
 dl.gloss{margin:4px 0 0}dl.gloss dt{font-weight:600;font-size:14px;margin-top:12px}dl.gloss dd{margin:2px 0 0;font-size:14px;color:var(--mut)}
-.needs .d b{font-weight:600}.adm{margin:0 0 16px}details.blk{margin-top:28px}
+.needs .d b{font-weight:600}details.blk{margin-top:28px}
 @media(prefers-reduced-motion:reduce){*{transition:none!important;animation-duration:2s!important}}
 """
 DASH_JS = r"""
@@ -268,18 +267,16 @@ const pts=h.map((x,i)=>`${(i/(h.length-1)*w).toFixed(1)},${(ht-x[1]/m*ht).toFixe
 return `<svg class="spark" width="${w}" height="${ht}"><polyline fill="none" stroke="var(--acc)" stroke-width="1.5" points="${pts}"/></svg>`}
 const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 async function tick(){
- let s;try{s=await (await fetch('/api/state')).json()}catch(e){return}
+ let s;try{s=await (await fetch('/api/state')).json()}catch(e){document.getElementById('foot').textContent=
+  "This machine isn't answering, so these numbers may be old. Trying again every few seconds.";return}
  const b=s.box, memUsed=b.mem_total-b.mem_avail, diskUsed=b.disk_total-b.disk_free;
  const lvl={calm:'ok',moderate:'warn',busy:'bad'}[b.level],word={calm:'Normal',moderate:'Busy',busy:'Overloaded'}[b.level]||b.level;
  document.getElementById('cards').innerHTML=`
- <div class="card"><h3>Status</h3><div class="big"><span class="pill ${lvl}" style="font-size:16px">${word}</span></div>
-  <div class="sub">time spent waiting: CPU ${b.psi_cpu.toFixed(0)}% · memory ${b.psi_mem.toFixed(0)}% · disk ${b.psi_io.toFixed(0)}%</div></div>
- <div class="card"><h3>Load (programs waiting for the CPU)</h3><div class="big">${b.loadavg[0].toFixed(2)} <span class="sub">/ ${b.ncpu} cores</span></div>${bar(pct(b.loadavg[0],b.ncpu))}</div>
+ <div class="card"><h3>Status</h3><div class="big"><span class="pill ${lvl}">${word}</span></div>
+  <div class="sub">Time spent waiting: CPU ${b.psi_cpu.toFixed(0)}% · memory ${b.psi_mem.toFixed(0)}% · disk ${b.psi_io.toFixed(0)}%</div></div>
+ <div class="card"><h3>Load</h3><div class="big">${b.loadavg[0].toFixed(2)} <span class="sub">/ ${b.ncpu} cores</span></div>${bar(pct(b.loadavg[0],b.ncpu))}</div>
  <div class="card"><h3>Memory in use</h3><div class="big">${H(memUsed)} <span class="sub">/ ${H(b.mem_total)}</span></div>${bar(pct(memUsed,b.mem_total))}</div>
- <div class="card"><h3>Disk</h3><div class="big">${b.disk_total?H(diskUsed):'–'} <span class="sub">/ ${b.disk_total?H(b.disk_total):'not measured yet'}</span></div>${bar(pct(diskUsed,b.disk_total))}</div>
- <div class="card"><h3>Friends</h3><div class="big">${s.friends}</div>
-  <div class="sub">${s.join_mode=='open'?'Anyone on your Tailscale network can join':'Join by invite only'}</div></div>
- <div class="card"><h3>Agents installed</h3><div class="sub" style="font-size:13px;color:var(--fg)">${s.agents.map(esc).join('<br>')||'–'}</div></div>`;
+ <div class="card"><h3>Disk</h3><div class="big">${b.disk_total?H(diskUsed):'–'} <span class="sub">/ ${b.disk_total?H(b.disk_total):'not measured yet'}</span></div>${bar(pct(diskUsed,b.disk_total))}</div>`;
  const order={admin:0,friend:1,group:2,system:3};
  const rows=s.rows.sort((a,b)=>order[a.kind]-order[b.kind]||(b.cpu_pct||0)-(a.cpu_pct||0));
  document.getElementById('rows').innerHTML=rows.map(r=>{
@@ -302,10 +299,6 @@ async function tick(){
   <td class="num mini">${r.disk!=null?H(r.disk):'–'} <span class="mut">/ ${r.budget?H(r.budget):'–'}</span>${r.budget?bar(pct(r.disk,r.budget)):''}</td>
   <td class="num mut">${esc(r.ports||'')}</td><td>${svcs}</td></tr>`}).join('');
  const t=x=>new Date(x*1000).toLocaleString([], {month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'});
- document.getElementById('events').innerHTML=s.events.map(e=>{
-  let d=esc(e.kind).replace(/_/g,' ');if(e.path)d+=` <code>${esc(e.path)}</code> (${esc(H(e.bytes))}, ${esc(e.reason)})`;
-  if(e.login)d+=` <span class="mut">${esc(e.login)}</span>`;if(e.free_pct!=null)d+=` — ${esc(e.free_pct)}% free`;
-  return `<li><span class="mut">${t(e.ts)}</span> · <b>${esc(e.user&&e.user!='box'?e.user:'the machine')}</b> · ${d}</li>`}).join('')||'<li class="mut">nothing yet</li>';
  document.getElementById('foot').textContent=`Automatic cleanup last ran ${s.janitor_ran?t(s.janitor_ran):'never'} · refreshed ${new Date().toLocaleTimeString()}`;
 }
 tick();setInterval(tick,5000);
@@ -392,7 +385,8 @@ var h=location.hash.slice(1);if(h&&!/[?&]tab=/.test(location.search)){var map={}
 try{map=JSON.parse(nav.getAttribute("data-hash")||"{}")}catch(e){}
 var t=map[h];if(t&&t!==nav.getAttribute("data-cur"))location.replace(location.pathname+"?tab="+t+location.hash)}}
 // back from connecting the T3 app: show how to open it
-function openApp(){if(location.hash!=="#app")return;const d=document.getElementById("app");if(!d)return;
+function openApp(){if(!/^#(app|adv|words)$/.test(location.hash))return;
+const d=document.getElementById(location.hash.slice(1))||document.getElementById("app")||document.getElementById("adv");if(!d)return;
 for(var p=d;p;p=p.parentElement)if(p.tagName==="DETAILS")p.open=true;d.scrollIntoView({block:"center"})}
 openApp();window.addEventListener("hashchange",openApp);
 })();

@@ -529,12 +529,16 @@ REASONS = {200: "OK", 303: "See Other", 308: "Permanent Redirect", 400: "Bad Req
 
 
 def page(title, text):
-    return (f"<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' "
+    return (f"<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' "
             f"content='width=device-width,initial-scale=1'><link rel='icon' href=\"{FAVICON}\"><title>{title}</title>"
-            f"<style>body{{margin:0;"
-            f"background:#0d0f12;color:#e6e9ef;font:15px/1.5 system-ui,sans-serif}}main{{max-width:560px;"
-            f"margin:12vh auto;padding:0 20px}}a{{color:#5aa9ff}}</style></head><body><main><h2>{title}</h2>"
-            f"<p>{text}</p></main></body></html>")
+            # the dashboard's colours (lib/sbwebassets.py CSS), light and dark
+            f"<style>:root{{--bg:#0e1014;--panel:#15181d;--line:#262b32;--fg:#e6e8eb;--acc:#6ea8ff;color-scheme:dark}}"
+            f"@media(prefers-color-scheme:light){{:root{{--bg:#f6f7f9;--panel:#fff;--line:#e3e6ea;--fg:#17191d;"
+            f"--acc:#1f5bd1;color-scheme:light}}}}body{{margin:0;padding:0 16px;background:var(--bg);color:var(--fg);"
+            f"font:15px/1.55 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif}}main{{max-width:510px;"
+            f"margin:12vh auto;padding:24px;background:var(--panel);border:1px solid var(--line);border-radius:10px}}"
+            f"h1{{font-size:20px;line-height:1.35;margin:0 0 8px}}p{{margin:0}}a{{color:var(--acc)}}"
+            f"code{{font-size:.87em}}</style></head><body><main><h1>{title}</h1><p>{text}</p></main></body></html>")
 
 
 async def respond(writer, code, body, keep=False, headers=()):

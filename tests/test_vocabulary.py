@@ -26,7 +26,7 @@ class Glossary(unittest.TestCase):
         with open(os.path.join(glossary_doc.ROOT, "docs", "glossary.md")) as f:
             self.assertEqual(f.read(), glossary_doc.render(), "run: python3 tests/glossary_doc.py")
 
-    def test_home_shows_every_word(self):
+    def test_glossary_shows_every_word(self):
         g = sbwebpages.glossary_section()
         for term, _ in sb.GLOSSARY:
             self.assertIn(f"<dt>{term}</dt>", g)
@@ -70,7 +70,8 @@ class OneName(unittest.TestCase):
             sbwebcore.SELF_IP, sbwebcore.BOX_LIST[:] = old[0], old[1]
 
     def test_nav_matches_tab_names(self):
-        page = sbwebhtml.page("My dashboard", "", gate=True)
+        self.assertNotIn(">Home</a>", sbwebhtml.page("My dashboard", "", gate=True))  # its Home tab is right there
+        page = sbwebhtml.page("How it works", "", gate=True, member=True)
         self.assertIn(">Home</a>", page)
         self.assertNotIn(">Dashboard</a>", page)
 

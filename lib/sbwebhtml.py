@@ -11,27 +11,29 @@ from sbwebassets import CSS, FAVICON
 from sbwebcore import BRAND, CFG, here_name
 
 
-def page(title, body, gate=False, member=True):
+def page(title, body, gate=False, member=True, heading=""):
+    """The whole page. heading: the page's name for screen readers, on pages whose own headings start lower (the
+    dashboard's tabs). The header has no link to the page it's on: on the dashboard, Home is the first tab."""
     # "treehouse · treebox": the product first, this machine second (the same name the Machines tab uses)
-    here = "/_box/features" if title == "How it works" else "/_box/me" if title.endswith("dashboard") else ""
+    dash = title.endswith("dashboard")
     name = here_name()
-
-    def cur(h):
-        return ' aria-current="page"' if h == here else ""
     mark = f'<img src="{FAVICON}" width="18" height="18" alt="" class="logo">{html.escape(BRAND)} <span class="host">· {html.escape(name)}</span>'
+    cur = ' aria-current="page"'
+    links = (() if dash else (("/_box/me", "Home"),)) + (("/_box/features", "How it works"), ("/_box/app", "Open T3"))
     nav = (f'<a href="/_box/me" class="brand">{mark}</a>' + (
-           '<nav>' + "".join(f'<a href="{h}"{cur(h)}>{t}</a>' for h, t in (
-               ("/_box/me", "Home"), ("/_box/features", "How it works"), ("/_box/app", "Open T3"))) + '</nav>'
+           '<nav aria-label="Site">' + "".join(
+               f'<a href="{h}"{cur if t == title else ""}>{t}</a>' for h, t in links) + '</nav>'
            if member else "")
-           if gate else
-           f'<a href="/" class="brand">{mark}</a>\n<nav><a href="/">Usage</a><a href="/join">Join</a></nav>')
+           if gate else f'<a href="/" class="brand">{mark}</a>'
+           + (f'<nav aria-label="Site"><a href="{html.escape(core.PUBLIC)}/_box/me">Your dashboard</a></nav>'
+              if title == "Usage" and core.PUBLIC else ""))
     full = f"{title} · {BRAND} · {name}" if title and title not in (core.HOST, name) else f"{BRAND} · {name}"
-    return f"""<!doctype html><html><head><meta charset="utf-8">
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="icon" href="{FAVICON}">
 <title>{html.escape(full)}</title><style>{CSS}</style></head>
-<body><header>{nav}</header>
-<main><!--email_off-->{body}<!--/email_off--></main></body></html>"""
+<body><a class="skip" href="#main">Skip to the page</a><header>{nav}</header>
+<main id="main"><!--email_off-->{f'<h1 class="vh">{html.escape(heading)}</h1>' if heading else ""}{body}<!--/email_off--></main></body></html>"""
 
 
 def limits_text():
@@ -69,27 +71,31 @@ def ago_text(ts):
     return "just now"
 
 
-def ask(btn, action, label, consequence, key="", extra="", go=None, danger=True, link=False):
+def ask(btn, action, label, consequence, key="", extra="", go=None, danger=True, link=False, what=""):
     """A button that says what it will do before it does it: pressing it shows the consequence in place, with a
-    second button that does it and a Cancel. No browser pop-up, and it works without JavaScript. consequence: HTML."""
+    second button that does it and a Cancel. No browser pop-up, and it works without JavaScript. consequence: HTML.
+    what: the thing it acts on, for screen readers, where a list repeats the same button."""
     e = html.escape
     cls = "linkbtn" if link else f"btn sm {'danger' if danger else 'secondary'}"
-    return (f"<details class='cf'><summary class='{cls}'>{e(label)}</summary>"
+    named = f" aria-label='{e(label)}: {e(what)}'" if what else ""
+    return (f"<details class='cf'><summary class='{cls}'{named}>{e(label)}</summary>"
             f"<div class='cfb'><p>{consequence}</p><div class='cfa'>"
             + btn(action, go or label, key, extra=extra, small=True, danger=danger, primary=not danger)
             + "<a href='#' class='cfx' data-cancel>Cancel</a></div></div></details>")
 
 
 def portal_btn(tok, base):
-    def btn(action, label, key="", extra="", primary=True, small=False, attrs="", link=False, danger=False):
+    def btn(action, label, key="", extra="", primary=True, small=False, attrs="", link=False, danger=False,
+            what=""):
         """A one-button form. link=True: styled as a text link (a secondary choice inside a sentence).
-        danger=True: outlined red, for actions that throw something away (pair it with a confirm in attrs)."""
+        danger=True: outlined red, for actions that throw something away (pair it with a confirm in attrs).
+        what: the thing it acts on, for screen readers, where a list repeats the same button."""
         e = html.escape
         cls = "linkbtn" if link else " ".join(c for c in ("sm" if small else "", "danger" if danger else
                                                           "" if primary else "secondary") if c)
         return f"""<form method="post" action="{base}/me" style="display:inline"{attrs}>
 <input type="hidden" name="token" value="{tok}"><input type="hidden" name="action" value="{e(action)}">
-<input type="hidden" name="key" value="{e(key)}">{extra}<button{f' class="{cls}"' if cls else ''}>{e(label)}</button></form>"""
+<input type="hidden" name="key" value="{e(key)}">{extra}<button{f' class="{cls}"' if cls else ''}{f' aria-label="{e(label)}: {e(what)}"' if what else ''}>{e(label)}</button></form>"""
     btn.tok = tok
     return btn
 
