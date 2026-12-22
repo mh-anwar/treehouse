@@ -28,6 +28,11 @@ in
       experimental-features = [ "nix-command" "flakes" ];
       trusted-users = [ "root" ];
       auto-optimise-store = true;
+      # The weekly cleanup below is too late for a day of VM tests (each leaves gigabytes of disk images), some of them
+      # built for another machine. When a build finds less than min-free left, Nix deletes paths nothing refers to until
+      # max-free is; what is installed, running or kept by a `result` link stays.
+      min-free = lib.mkDefault (40 * 1024 * 1024 * 1024);
+      max-free = lib.mkDefault (80 * 1024 * 1024 * 1024);
     };
     # Store cleanup by COUNT, never by age: the last versions always stay (an age rule deletes the only good
     # fallback of a machine nobody changed for a while).

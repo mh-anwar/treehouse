@@ -212,7 +212,8 @@ from both OOM killers.
 
 sshd keys-only with treehouse's session limits, chrony, smartd, fwupd, a 2 GB journal, flakes on, CPU
 side-channel protections on unless `machine.cpuMitigations = false`, data disks, and store cleanup that keeps the last N system versions by count
-(never by age: an age rule deletes the only good fallback of a machine nobody changed for a while).
+(never by age: an age rule deletes the only good fallback of a machine nobody changed for a while). Between those,
+a build that finds less than 40 GB free first deletes unused store paths until 80 GB are (`nix.settings.min-free`, `max-free`).
 
 ### 3.8 Nix builds on the other machines (`nixBuilders`)
 
@@ -224,7 +225,8 @@ up in the store of the machine that asked, with the same output and exit code. N
   the same score as `box boxes` minus the builds it just handed out, and passes the build to Nix's own remote
   builder. Nothing runs in the background and there is no list of builders to keep.
 - **What moves.** A build goes only where there is clearly more room (1.5 times this machine's and a core more), so the
-  biggest idle machine keeps its own builds. Glue (config files, wrappers) stays while this machine has 2 free cores.
+  biggest idle machine keeps its own builds. A machine with less than 15 % of its disk free gets none. Over Wi-Fi (its own or the other's)
+  a build moves only when this machine is full: the disk images would take longer to copy than to build. Glue (config files, wrappers) stays while this machine has 2 free cores.
   Builds with network access (fixed-output fetches) never move: they would have the other machine's network.
 - **Trust.** Each machine has a root-only SSH key (`/etc/sharedbox/fed/nix_ed25519`); its public half travels in the
   signed roster, and `fed-sync` writes the others' into `/var/lib/treehouse/nix/authorized_keys`, each valid only from

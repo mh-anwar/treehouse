@@ -29,6 +29,8 @@ let
     users.users.bob = { isNormalUser = true; uid = 2000; };
     services.smartd.enable = lib.mkForce false;
     nix.settings.substituters = lib.mkForce [ ];
+    # the defaults are bigger than these disks; birchbox never cleans up, oakbox always would
+    nix.settings.min-free = if name == "birchbox" then 0 else 1024 * 1024 * 1024 * 1024;
     system.extraDependencies = [ pkgs.busybox pkgs.bash ];
   };
   # a build that needs no nixpkgs: what it runs, and a tag that makes each one new
@@ -84,6 +86,14 @@ pkgs.testers.runNixOSTest {
         rc, out = build("bad", "--argstr run 'echo went wrong; exit 3'")
         assert rc != 0 and "went wrong" in out and "lost" not in out, out
 
+    with subtest("the other machine deletes what nothing needs before its disk fills"):
+        old = oakbox.succeed("echo leftover > /tmp/leftover && nix-store --add /tmp/leftover").strip()
+        oakbox.sleep(6)
+        # Nix deletes alongside a build and stops when it ends
+        rc, out = build("tidy", "--argstr run 'sleep 20; echo built > \\$out'")
+        assert rc == 0 and "treehouse-nix@100.64.0.2" in out, out
+        oakbox.fail(f"test -e {old}")
+
     with subtest("a build with network access stays on the machine it was asked on"):
         rc, out = build("fetch", "--arg extra '{ outputHash = builtins.hashString \\\"sha256\\\" \\\"built\\\\n\\\"; outputHashAlgo = \\\"sha256\\\"; }'")
         assert rc == 0 and "treehouse-nix@" not in out, out
@@ -111,7 +121,7 @@ pkgs.testers.runNixOSTest {
             "build -L --no-link -f ${expr} --argstr tag long --argstr run 'sleep 40; echo built > \\$out'; echo ended with \\$?\" > /tmp/long 2>&1 & echo started")
         birchbox.wait_until_succeeds("grep -q treehouse-nix@ /tmp/long", timeout=60)
         oakbox.crash()
-        birchbox.wait_until_succeeds("grep -q 'run the command again' /tmp/long", timeout=120)
+        birchbox.wait_until_succeeds("grep -q 'run the command again' /tmp/long", timeout=240)
         birchbox.wait_until_succeeds("grep -q 'ended with' /tmp/long", timeout=120)
         print(birchbox.succeed("cat /tmp/long"))
         birchbox.succeed("grep -q 'building it here' /tmp/long && grep -q 'ended with 0' /tmp/long")

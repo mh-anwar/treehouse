@@ -95,6 +95,27 @@ class Where(unittest.TestCase):
         self.assertEqual(place(1, "birchbox", {"birchbox": 1.0}, self.VM), ["birchbox"])
         self.assertEqual(place(1, "birchbox", {"birchbox": 1.0, "oakbox": 24.0}, self.VM, lost={"oakbox"}), ["birchbox"])
 
+    def test_over_wifi_only_when_this_machine_is_full(self):
+        def go(mine, wifi=False, peers=None):
+            return nr.choose(self.VM, "birchbox", {"birchbox": mine, "oakbox": 24.0, "elmbox": 12.0}, peers or PEERS, [],
+                             NOW, "x86_64-linux", (), (), wifi)
+        self.assertEqual((go(4.0), go(4.0, wifi=True), go(0.5, wifi=True)), ("oakbox", None, "oakbox"))
+        air = dict(PEERS, oakbox=dict(PEERS["oakbox"], wifi=True))
+        self.assertEqual((go(4.0, peers=air), go(0.5, peers=air)), ("elmbox", "elmbox"), "a wired one first")
+
+    def test_on_wifi(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(d + "/net/wlan0/wireless")
+            os.makedirs(d + "/net/eth0")
+            for rows, want in (([("wlan0", 600)], True), ([("wlan0", 600), ("eth0", 100)], False), ([], False)):
+                with open(d + "/route", "w") as f:
+                    f.write("Iface\tDestination\n" + "".join(f"{n} 00000000 0100000A 0003 0 0 {m} 00000000\n" for n, m in rows))
+                self.assertIs(nr.on_wifi(d + "/route", d + "/net"), want, rows)
+
+    def test_a_machine_low_on_disk_gets_nothing(self):
+        self.assertTrue(nr.low_disk({"disk_free": 9.6}))
+        self.assertFalse(nr.low_disk({"disk_free": 28.0}) or nr.low_disk({}) or nr.low_disk({"disk_free": None}))
+
     def test_a_hand_out_fades_as_the_load_shows_it(self):
         jobs = [{"m": "oakbox", "cores": 8, "t": NOW}]
         self.assertAlmostEqual(nr.reserved(jobs, "oakbox", NOW), 8)
@@ -127,6 +148,8 @@ class Trust(unittest.TestCase):
         self.assertEqual(nr.peers_from(self.BOXES, "birchbox", docs, NOW), {})
         o = nr.clean_offer({"key": fake_key("a"), "system": "x86_64-linux", "features": ["kvm", "x y", 3, "a,b"]})
         self.assertEqual(o["features"], ["kvm"])
+        self.assertNotIn("wifi", o)
+        self.assertIs(nr.clean_offer({"key": fake_key("a"), "system": "x86_64-linux", "wifi": True})["wifi"], True)
         self.assertIsNone(nr.clean_offer({"key": fake_key("a"), "system": "x86 -"}))
 
     def test_written_once(self):
@@ -176,7 +199,7 @@ class Hook(unittest.TestCase):
                     f.write(body)
             os.chmod(f"{d}/nix", 0o755)
             run = (f"import os, sys, runpy; [os.dup2(os.open(os.devnull, os.O_RDWR), n) for n in (4, 5)]; sys.path.insert(0, {os.path.join(ROOT, 'lib')!r}); import sbnixremote as nr;"
-                   f"nr.DIR = {d!r}; J = nr.Jobs; nr.Jobs = lambda: J({d + '/jobs.json'!r});"
+                   f"nr.DIR = {d!r}; nr.on_wifi = lambda: False; J = nr.Jobs; nr.Jobs = lambda: J({d + '/jobs.json'!r});"
                    f"sys.argv = ['hook', {d + '/nix'!r}, '__build-remote', '3'];"
                    f"g = runpy.run_path({os.path.join(ROOT, 'lib', 'sharedbox-nix-hook')!r}, run_name='hook');"
                    f"R = g['main'].__globals__['Rooms'];"
