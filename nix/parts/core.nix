@@ -139,7 +139,7 @@ lib.mkIf cfg.enable (lib.mkMerge [ {
       done
       # the commands people and agents type
       ln -sfn /usr/lib/sharedbox/box /usr/local/bin/box
-      for c in sharedbox-admin sharedbox-janitor sharedbox-tools sharedbox-health sharedbox-recovery sharedbox-tune sharedbox-netguard sharedbox-backup; do
+      for c in sharedbox-admin sharedbox-janitor sharedbox-tools sharedbox-health sharedbox-recovery sharedbox-tune sharedbox-netguard sharedbox-backup sharedbox-successor sharedbox-witness; do
         ln -sfn "/usr/lib/sharedbox/$c" "/usr/local/sbin/$c"
       done
     '';

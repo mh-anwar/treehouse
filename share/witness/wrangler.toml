@@ -1,0 +1,12 @@
+name = "treehouse-successor-witness"
+main = "worker.js"
+compatibility_date = "2026-01-01"
+
+[durable_objects]
+bindings = [
+  { name = "WITNESS", class_name = "SuccessorWitness" }
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["SuccessorWitness"]

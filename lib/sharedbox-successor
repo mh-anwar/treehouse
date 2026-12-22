@@ -1,0 +1,215 @@
+#!/usr/bin/python3 -I
+"""Root daemon and fencing helper for treehouse Successor (docs/successor.md).
+
+Subcommands:
+  may-run NAME    Exit 0 if this machine holds a valid main lease (or NAME is non-movable); exit 1 otherwise.
+  fence           Stop all movable main-role services (never T3 when copies are off).
+  probe-write     Verify a small flushed control write succeeds (disk read-only/failing stops renewals).
+  status          Print current lease and authority JSON.
+  run             Main loop (watch-only logs what it would do without mutating services; active renews & fences).
+"""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import sbcommon as sb  # noqa: E402
+import sbfed  # noqa: E402
+import sbsuccessor  # noqa: E402
+
+NAMESPACE = "treehouse-successor"
+PROBE_FILE = os.path.join(sb.STATE_DIR, "successor", ".write-probe")
+WATCH_LOG = os.path.join(sb.STATE_DIR, "successor", "watch.jsonl")
+MOVABLE_SYSTEM_UNITS = ("sharedbox-cloudflared.service", "sharedbox-telegram.service")
+
+
+def boottime():
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
+def boot_id():
+    try:
+        with open("/proc/sys/kernel/random/boot_id") as f:
+            return f.read().strip()
+    except OSError:
+        return "unknown"
+
+
+def probe_control_write(path=PROBE_FILE):
+    """Prove the control filesystem accepts a small flushed write (never depends on service health checks)."""
+    try:
+        d = os.path.dirname(path)
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        with open(path, "w") as f:
+            f.write(f"{int(time.time())}\n")
+            f.flush()
+            os.fsync(f.fileno())
+        return True
+    except OSError:
+        return False
+
+
+def write_lease(epoch, until_mono, main_name, homes=None, path=sbsuccessor.LEASE_RUN):
+    os.makedirs(os.path.dirname(path), mode=0o755, exist_ok=True)
+    sb.write_json(path, {"v": 1, "epoch": int(epoch), "until_mono": float(until_mono),
+                         "main": main_name, "homes": dict(homes or {})}, mode=0o644)
+
+
+def clear_lease(path=sbsuccessor.LEASE_RUN):
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+
+
+def cmd_may_run(a):
+    lease = sb.read_json(sbsuccessor.LEASE_RUN, None)
+    cfg = sb.load_config()
+    copies_on = str(cfg.get("SUCCESSOR_COPIES") or "off").strip().lower() == "on"
+    homes = (lease or {}).get("homes") if isinstance(lease, dict) else sbsuccessor.default_homes("", copies_on)
+    if sbsuccessor.lease_valid(lease, a.name, boottime(), homes=homes):
+        sys.exit(0)
+    sys.exit(1)
+
+
+def arm_fence_timer(delay_s):
+    """Arm a transient systemd timer as a second independent fence in case this daemon hangs or dies."""
+    delay = max(5, int(delay_s))
+    subprocess.run(
+        ["systemd-run", "--quiet", "--replace", "--unit=sharedbox-successor-fence",
+         f"--on-active={delay}s", "--description=treehouse Successor dead-man fence",
+         sys.executable, "-I", os.path.realpath(__file__), "fence"],
+        capture_output=True, check=False, timeout=15,
+    )
+
+
+def disarm_fence_timer():
+    subprocess.run(["systemctl", "stop", "sharedbox-successor-fence.timer"],
+                   capture_output=True, check=False, timeout=15)
+
+
+def cmd_fence(a):
+    """Stop all movable role services. With copies off, T3 and user agents are NEVER stopped."""
+    clear_lease()
+    for unit in MOVABLE_SYSTEM_UNITS:
+        subprocess.run(["systemctl", "stop", unit], capture_output=True, check=False, timeout=30)
+    # Verify movable units actually stopped within STOP_S
+    deadline = boottime() + sbsuccessor.STOP_S
+    while boottime() < deadline:
+        still = [u for u in MOVABLE_SYSTEM_UNITS
+                 if subprocess.run(["systemctl", "is-active", "--quiet", u], check=False).returncode == 0]
+        if not still:
+            return
+        time.sleep(1)
+    # Still stuck past STOP_S: log loudly (hardware watchdog / forced reset covers hung kernel/PID1)
+    print("successor fence: movable units failed to stop within bound", file=sys.stderr)
+
+
+def _witness_post(url, path, sender, payload, key_path, timeout=10):
+    wire = sbfed.wire(payload, key_path, namespace=NAMESPACE) if key_path and os.path.exists(key_path) else {
+        "doc": json.dumps(payload, sort_keys=True), "sig": ""}
+    body = json.dumps({"sender": sender, **wire}).encode()
+    req = urllib.request.Request(url.rstrip("/") + path, data=body,
+                                 headers={"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        outer = json.loads(r.read(65536))
+    return json.loads(outer["doc"]) if isinstance(outer, dict) and isinstance(outer.get("doc"), str) else outer
+
+
+def _watch_log(entry):
+    os.makedirs(os.path.dirname(WATCH_LOG), mode=0o700, exist_ok=True)
+    with open(WATCH_LOG, "a") as f:
+        f.write(json.dumps(entry, sort_keys=True) + "\n")
+
+
+def cmd_run(a):
+    cfg = sb.load_config()
+    mode = str(cfg.get("SUCCESSOR_MODE") or "off").strip().lower()
+    if mode not in ("watch", "active"):
+        print("SUCCESSOR_MODE is off; exiting.", file=sys.stderr)
+        return
+    witness_url = str(cfg.get("SUCCESSOR_WITNESS") or "").strip()
+    permit_s, stop_s, wait_s = sbsuccessor.wait_params(cfg.get("SUCCESSOR_WAIT_MIN") or 10)
+    boxes = sb.boxes(cfg)
+    me = sbfed.self_name(boxes, "", os.uname().nodename)
+    key_path = os.path.join(sbfed.FED_ETC, "box_ed25519")
+    node = sbsuccessor.NodeState(me, boot_id(), boottime(), permit_s=permit_s, stop_s=stop_s, wait_s=wait_s)
+    auth_path = os.path.join(sb.STATE_DIR, sbsuccessor.AUTHORITY_REL)
+    auth = sb.read_json(auth_path, {}) or {}
+    if isinstance(auth, dict) and auth.get("epoch"):
+        node.sync_view(auth, boottime())
+
+    while True:
+        if witness_url:
+            try:
+                if node.main == me and probe_control_write():
+                    send_m = boottime()
+                    rep = _witness_post(witness_url, "/renew", me,
+                                        {"epoch": node.epoch, "boot_id": node.boot_id, "ack_token": node.last_ack_token},
+                                        key_path)
+                    if rep.get("ok") and node.on_witness_grant_or_renew(send_m, rep, boottime()):
+                        if mode == "active":
+                            write_lease(node.epoch, node.permit_until_mono, me, rep.get("homes"))
+                            arm_fence_timer(max(5, node.permit_until_mono - boottime()))
+                        else:
+                            _watch_log({"ts": int(time.time()), "event": "would_renew", "epoch": node.epoch})
+                    elif rep.get("epoch"):
+                        node.sync_view(rep, boottime())
+                else:
+                    with urllib.request.urlopen(witness_url.rstrip("/") + "/health", timeout=10) as r:
+                        outer = json.loads(r.read(65536))
+                    view = json.loads(outer["doc"]) if isinstance(outer, dict) and isinstance(outer.get("doc"), str) else outer
+                    node.sync_view(view, boottime())
+                    if node.candidate_ready(boottime()):
+                        if mode == "watch":
+                            _watch_log({"ts": int(time.time()), "event": "would_takeover",
+                                        "epoch": node.epoch, "observed_wait_s": round(node.observed_wait(boottime()), 1)})
+                        else:
+                            send_m = boottime()
+                            rep = _witness_post(witness_url, "/takeover", me, {
+                                "expected_epoch": node.epoch, "expected_counter": (node.obs_key or (0, 0))[1],
+                                "boot_id": node.boot_id, "observed_wait_s": node.observed_wait(boottime()),
+                                "wait_s": wait_s,
+                            }, key_path)
+                            if rep.get("ok") and node.on_witness_grant_or_renew(send_m, rep, boottime()):
+                                sb.write_json_durable(auth_path, rep, mode=0o600)
+                                write_lease(node.epoch, node.permit_until_mono, me, rep.get("homes"))
+                                arm_fence_timer(max(5, node.permit_until_mono - boottime()))
+            except (OSError, ValueError, urllib.error.URLError) as ex:
+                _watch_log({"ts": int(time.time()), "event": "witness_error", "error": str(ex)[:160]})
+        if mode == "active" and node.must_fence(boottime()):
+            cmd_fence(a)
+            disarm_fence_timer()
+        if getattr(a, "once", False):
+            return
+        time.sleep(30 if node.main == me else 15)
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="sharedbox-successor")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    x = sub.add_parser("may-run")
+    x.add_argument("name")
+    x.set_defaults(fn=cmd_may_run)
+    sub.add_parser("fence").set_defaults(fn=cmd_fence)
+    sub.add_parser("probe-write").set_defaults(fn=lambda a: sys.exit(0 if probe_control_write() else 1))
+    sub.add_parser("status").set_defaults(fn=lambda a: print(json.dumps({
+        "lease": sb.read_json(sbsuccessor.LEASE_RUN, None),
+        "authority": sb.read_json(os.path.join(sb.STATE_DIR, sbsuccessor.AUTHORITY_REL), None),
+        "boottime": round(boottime(), 2),
+    }, indent=2)))
+    r = sub.add_parser("run")
+    r.add_argument("--once", action="store_true")
+    r.set_defaults(fn=cmd_run)
+    a = ap.parse_args()
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()

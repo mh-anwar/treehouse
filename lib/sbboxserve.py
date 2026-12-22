@@ -342,6 +342,7 @@ def serve_opts(argv, need_cmd=False):
     k.add_argument("--keep-running", action="store_true"); k.add_argument("--no-keep-running", action="store_true")
     h = ap.add_mutually_exclusive_group()
     h.add_argument("--hackathon-pause", action="store_true"); h.add_argument("--no-hackathon-pause", action="store_true")
+    ap.add_argument("--follows-main", action="store_true")
     o, extra = ap.parse_known_args(opts)
     if extra:
         sys.exit(f"box serve: unknown option {extra[0]}. Usage: {SERVE_USAGE}")
@@ -388,17 +389,21 @@ PORT_ARGS = ("$PORT", "${PORT}")
 
 
 def serve_unit_text(name, wd, port, cmd, meta):
+    follows = bool(meta.get("follows_main"))
     body = ["[Unit]", f"Description={sd_escape(sbrunning.meta_value(meta.get('about') or 'box serve ' + name, 200))}",
+            *(["# treehouse:follows-main=1"] if follows else []),
             *meta_lines(meta), "StartLimitIntervalSec=600", "StartLimitBurst=10", "",
             "[Service]", f"WorkingDirectory={sd_escape(wd)}",
             f"Environment=PATH={sd_escape(os.environ.get('PATH', '/usr/bin:/bin'))}"]
     if port is not None:
         body.append(f"Environment=PORT={port}")
+    if follows:
+        body.append(f"ExecCondition=/usr/local/sbin/sharedbox-successor may-run {name}")
     # an argument that is exactly $PORT or ${PORT} is left for systemd to fill in (from Environment=PORT); anything
     # else is passed as written ($ doubled), so `--port=$PORT` needs `sh -c` (box help servers)
     exec_line = " ".join("${PORT}" if port is not None and x in PORT_ARGS else sd_escape(shlex.quote(x)) for x in cmd)
     body += [f"ExecStart={exec_line}", *keep_lines(meta.get("keep")),
-             "", "[Install]", "WantedBy=default.target", ""]
+             "", "[Install]", *([] if follows else ["WantedBy=default.target"]), ""]
     return "\n".join(body)
 
 
@@ -563,6 +568,7 @@ def cmd_serve(a):
                   f"`box serve rm {a.name}` releases it.", file=sys.stderr)
         meta = dict(serve_creator(), about=o.about.strip(), project=(o.project or default_project(wd)),
                     created=time.strftime("%Y-%m-%d %H:%M"), url=o.url or "", keep=bool(o.keep_running),
+                    follows_main=bool(o.follows_main),
                     importance="important" if o.important or o.keep_running else "safe-to-stop",
                     hackathon="pause" if o.hackathon_pause and not o.keep_running else "")
         os.makedirs(UNIT_DIR, exist_ok=True)

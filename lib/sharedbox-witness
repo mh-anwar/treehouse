@@ -1,0 +1,141 @@
+#!/usr/bin/python3 -I
+"""Standalone outside witness HTTP server for treehouse Successor (docs/successor.md).
+
+Implements the same single-record conditional-write protocol as share/witness/worker.js using only Python's
+standard library and ssh-keygen -Y signatures, for installs that host the witness on any outside Linux machine
+instead of Cloudflare Workers. Stores one durable fsynced JSON record and zero chats, user names, or secrets.
+"""
+
+import argparse
+import http.server
+import json
+import os
+import sys
+import threading
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import sbcommon as sb  # noqa: E402
+import sbfed  # noqa: E402
+import sbsuccessor  # noqa: E402
+
+NAMESPACE = "treehouse-successor"
+MAX_BODY = 64 << 10
+
+
+class WitnessServer:
+    def __init__(self, state_path, signers_path, key_path):
+        self.state_path = state_path
+        self.signers_path = signers_path
+        self.key_path = key_path
+        self.lock = threading.Lock()
+        self.ws = sbsuccessor.WitnessState(sb.read_json(state_path, {}) or {})
+
+    def _save(self):
+        os.makedirs(os.path.dirname(self.state_path) or ".", mode=0o700, exist_ok=True)
+        sb.write_json_durable(self.state_path, self.ws.snapshot(), mode=0o600)
+
+    def _sign_reply(self, body):
+        if self.key_path and os.path.exists(self.key_path):
+            return sbfed.wire(body, self.key_path, namespace=NAMESPACE)
+        return {"doc": json.dumps(body, sort_keys=True), "sig": ""}
+
+    def handle(self, path, raw_body, now=None):
+        now = time.monotonic() if now is None else float(now)
+        with self.lock:
+            if path == "/health":
+                view = self.ws.public_view()
+                return 200, self._sign_reply({"ok": True, **view})
+            try:
+                env = json.loads(raw_body)
+            except ValueError:
+                return 400, {"ok": False, "error": "bad json"}
+            sender = str(env.get("sender") or "")
+            if not sender or not isinstance(env.get("doc"), str) or not isinstance(env.get("sig"), str):
+                return 400, {"ok": False, "error": "missing signed envelope"}
+            if self.signers_path and os.path.exists(self.signers_path):
+                if not sbfed.verify(env["doc"].encode(), env["sig"], self.signers_path, sender, namespace=NAMESPACE):
+                    return 403, {"ok": False, "error": "bad signature"}
+            try:
+                req = json.loads(env["doc"])
+            except ValueError:
+                return 400, {"ok": False, "error": "bad doc"}
+
+            if path == "/bootstrap":
+                if self.ws.record:
+                    return 200, self._sign_reply({"ok": False, "error": "already initialised"})
+                self.ws = sbsuccessor.WitnessState.bootstrap(
+                    req["main"], req.get("members") or [req["main"]], req.get("boot_id") or "", now)
+                self._save()
+                r = self.ws.record
+                return 200, self._sign_reply({"ok": True, "epoch": r["epoch"], "main": r["main"],
+                                              "members": r["members"], "counter": r["counter"],
+                                              "reply_token": r["reply_token"]})
+            if path == "/renew":
+                ok, rep, why = self.ws.renew(sender, req.get("epoch", 0), req.get("boot_id", ""),
+                                             req.get("ack_token", ""), now)
+                if ok:
+                    self._save()
+                return 200, self._sign_reply(rep if ok else {"ok": False, "error": why, **rep})
+            if path == "/takeover":
+                ok, rep, why = self.ws.takeover(sender, req.get("expected_epoch", 0), req.get("expected_counter", 0),
+                                                req.get("boot_id", ""), req.get("observed_wait_s", 0), now,
+                                                wait_s=float(req.get("wait_s") or sbsuccessor.WAIT_S),
+                                                why=req.get("why") or "main silent")
+                if ok:
+                    self._save()
+                return 200, self._sign_reply(rep if ok else {"ok": False, "error": why, **rep})
+            if path == "/restart":
+                ok, why = self.ws.announce_restart(sender, req.get("epoch", 0), req.get("duration_s", 0), now)
+                if ok:
+                    self._save()
+                return 200, self._sign_reply({"ok": ok, **({} if ok else {"error": why})})
+            if path == "/members":
+                ok, why = self.ws.set_members(sender, req.get("epoch", 0), req.get("members") or [], now)
+                if ok:
+                    self._save()
+                return 200, self._sign_reply({"ok": ok, **({"members": self.ws.record["members"]} if ok else {"error": why})})
+            return 404, {"ok": False, "error": "not found"}
+
+
+def make_handler(server_obj):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def _send(self, code, data):
+            body = json.dumps(data, sort_keys=True).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            code, data = server_obj.handle(self.path, b"")
+            self._send(code, data)
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            if n <= 0 or n > MAX_BODY:
+                return self._send(400, {"ok": False, "error": "bad content length"})
+            code, data = server_obj.handle(self.path, self.rfile.read(n))
+            self._send(code, data)
+    return Handler
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="sharedbox-witness")
+    ap.add_argument("--bind", default="0.0.0.0")
+    ap.add_argument("--port", type=int, default=8095)
+    ap.add_argument("--state", default="/var/lib/sharedbox/witness/state.json")
+    ap.add_argument("--signers", default="/etc/sharedbox/witness/allowed_signers")
+    ap.add_argument("--key", default="/etc/sharedbox/witness/witness_ed25519")
+    a = ap.parse_args()
+    ws = WitnessServer(a.state, a.signers, a.key)
+    httpd = http.server.ThreadingHTTPServer((a.bind, a.port), make_handler(ws))
+    httpd.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

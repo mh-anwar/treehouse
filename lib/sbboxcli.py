@@ -34,6 +34,7 @@ from sbboxprojects import (
     projects_t3_add)
 from sbboxportal import LOGIN_KEYS, cmd_login, cmd_portal, cmd_ssh_key
 from sbboxrouter import cmd_router, cmd_router_tick
+from sbboxsuccessor import cmd_copies, cmd_successor
 
 TG_OPS = ("status", "link", "test", "notify", "unlink", "setup", "off")
 
@@ -311,6 +312,18 @@ def build_parser():
     x.add_argument("--new-thread", action="store_true", help="continue: start a new thread instead of switching in place")
     x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_router)
     s.add_parser("_router-tick").set_defaults(fn=cmd_router_tick)
+    x = s.add_parser("successor", help="(owner) automatic failover of the main role: status, watch, on, off, prefer, "
+                                       "exclude, allow, witness, test, take")
+    x.add_argument("op", nargs="?", default="status",
+                   choices=["status", "watch", "on", "active", "off", "prefer", "exclude", "allow",
+                            "witness", "test", "take"])
+    x.add_argument("arg", nargs="?")
+    x.add_argument("--witness", help="on/watch: outside witness URL")
+    x.add_argument("--i-switched-it-off", action="store_true",
+                   help="take: confirm the old main machine is switched off before manual takeover")
+    x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_successor)
+    x = s.add_parser("copies", help="whether chat and project copies between machines are on or off (off by default)")
+    x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_copies)
     x = s.add_parser("telegram", help="phone alerts: status, link, test, notify LEVEL, unlink; (owner) setup, off")
     x.add_argument("op", nargs="?", choices=TG_OPS); x.add_argument("level", nargs="?")
     x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_telegram)

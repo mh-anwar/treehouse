@@ -534,8 +534,18 @@ def machines_section(owner=False, allowed=None, names=None, links=None, btn=None
                      f'{off_note}{body}{extra}{lk}{pw}</div>')
     intro = " ".join(x for x in (
         "" if owner else "The machines your account is on. Your files stay on the machine they're on.", most_room(rows)) if x)
+    succ = ""
+    if owner and len(BOX_LIST) >= 2:
+        mode = str(CFG.get("SUCCESSOR_MODE") or "off").strip().lower()
+        copies = str(CFG.get("SUCCESSOR_COPIES") or "off").strip().lower()
+        pill = "ok" if mode == "active" else "warn" if mode == "watch" else "mut"
+        label = {"active": "On", "watch": "Watch only", "off": "Off"}.get(mode, mode)
+        succ = (f"<div class='card' style='margin-top:12px'><h3>Successor rule "
+                f"<span class='pill {pill}'>{html.escape(label)}</span></h3>"
+                f"<p class='sub'>Automatic failover of the main role if the main machine stops answering. "
+                f"Chat and project copies are {'on' if copies == 'on' else 'off (chats stay on their own machine)'}.</p></div>")
     return ("<div class='blk' id='machines' data-card='machines'><h2>Machines</h2>"
             + (f"<p class='sub' style='margin-top:-4px'>{intro}</p>" if intro else "")
             + ((slot or NO_SLOT)("machines") if owner and btn else "")
-            + "<div class='mgrid'>" + "".join(cards) + "</div><p class='sub'>These numbers are for each whole machine, everyone "
+            + "<div class='mgrid'>" + "".join(cards) + "</div>" + succ + "<p class='sub'>These numbers are for each whole machine, everyone "
             "together. Your own use is on the Account tab.</p></div>")
