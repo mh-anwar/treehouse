@@ -54,9 +54,8 @@ def cleanup_settings_section(btn, slot=None):
                 danger=False))
     return (card_head("cleanup-settings", "Cleanup")
             + (slot or NO_SLOT)("cleanup-settings") + f"<p style='margin-top:0'>{state}</p>"
-            "<p class='sub'>Every 2 minutes this machine looks for programs that finished agent sessions left "
-            "running (dev servers, browsers, connections, watchers), test containers whose command is gone, stuck "
-            "checks and processes nobody collected. Everyone sees their own on the Servers tab. " + seen + "</p>"
+            "<p class='sub'>Looks every 2 minutes for programs that finished agent sessions left running. Everyone sees "
+            "their own on the Servers tab. " + seen + "</p>"
             + found + done + f"<div style='margin-top:10px'>{flip}</div></section></div>")
 
 
@@ -92,10 +91,9 @@ def update_section(btn, slot=None):
         line += (" <span style='color:var(--warn)'>It couldn't get the newest treehouse first, so it used the copy "
                  f"already on this machine:</span> {e(str(st['warning']))}.")
     if (CFG.get("AUTO_UPDATE") or "1").strip().lower() not in ("0", "no", "off", "false") and state != "running":
-        line += (" New releases also install by themselves the night they come out, around 02:30: each is checked"
-                 " after it is installed, and the version before is put back if anything fails.")
-    line += (" Installing restarts the dashboard and treehouse's own services for about a minute; nobody's servers, "
-             "agents or T3 stop.")
+        line += (" New releases install by themselves the night they come out; if one fails its checks, the version "
+                 "before is put back.")
+    line += " Installing restarts this dashboard for about a minute; nobody's servers, agents or T3 stop."
     return (card_head("update", "Update treehouse")
             + (slot or NO_SLOT)("update") + "<ul class='rows'><li><span class='d'>" + line + "</span><span class='a'>"
             + btn("self-update", "Install the latest treehouse", primary=False, small=True) + "</span></li></ul></section></div>")
@@ -111,29 +109,11 @@ def box_section(n_events=30, btn=None, slot=None, where=None):
     usage = (sb.read_json(sb.USAGE, {}) or {}).get("users") or {}
     rows = sbwebstats.metrics_tail(RANGES["7d"])
     step = sample_step(rows)
-    # -- tiles: people, invites, Cloudflare seats
-    inv_dir = os.path.join(sb.GATE_DIR, "invites")
-    can_read = os.access(inv_dir, os.R_OK | os.X_OK)
-    open_inv = sum(1 for _, r in sb.gate_records("invites") if float(r.get("expires", 0) or 0) > now)
-    active = sum(1 for r in users.values() if isinstance(r, dict) and r.get("status", "active") == "active")
-    week = sum(1 for n in users if last_active(rows, n, step))
-    paused = len(users) - active
-    tiles = [("Friends", f"{len(users)}", f"{week} used it this week" + (f", {paused} paused" if paused else "")),
-             ("Unused invite links", f"{open_inv}" if can_read else "?", "not expired yet" if can_read else
-              "can't read the invite records")]
-    if CF:
-        limit = sb.cfg_int(CFG, "CF_SEAT_LIMIT")
-        n = len(allowed_emails())
-        pct = min(100, 100 * n / limit) if limit else 0
-        color = "var(--bad)" if pct > 90 else "var(--warn)" if pct > 70 else "var(--acc)"
-        tiles.append(("People who can sign in", f"{n}<small> of {limit}</small>",
-                      f'<div class="bar"><i style="width:{pct:.1f}%;background:{color}"></i></div>'
-                      f'<div class="sub" style="margin-top:6px">The most this site lets in. Cloudflare, which checks '
-                      'sign-ins, is free for up to 50 people.</div>'))
-    out.append('<div class="tiles">' + "".join(
-        f'<div class="tile"><h3>{e(h)}</h3><div class="v">{v}</div>'
-        + (sub if sub.startswith("<") else f'<div class="sub">{e(sub)}</div>') + "</div>"
-        for h, v, sub in tiles) + "</div>")
+    if CF:  # the sign-in limit, only once it's close
+        limit, n = sb.cfg_int(CFG, "CF_SEAT_LIMIT"), len(allowed_emails())
+        if limit and n > 0.7 * limit:
+            out.append(f"<p class='sub'><span class='dot warn'></span>{n} of the {limit} people this site lets in can "
+                       "already sign in. Cloudflare, which checks sign-ins, is free for up to 50.</p>")
     # -- friends
     if users:
         trs = []
@@ -163,29 +143,29 @@ def box_section(n_events=30, btn=None, slot=None, where=None):
             except (TypeError, ValueError):
                 joined = "?"
             over = ' <span class="pill bad">over disk budget</span>' if u.get("over") else ""
+            if stt != "active":
+                over += f' <span class="pill warn">{"Paused" if stt == "suspended" else e(stt)}</span>'
             acts = ""
             if btn:
                 gone = (f"{e(name)}'s account and home folder are deleted and they can't sign in any more. A copy of "
                         "their files is kept on this machine first. This can't be undone here.")
-                acts = ((btn("friend-resume", "Resume", name, small=True, primary=False) if stt == "suspended" else
+                acts = ((btn("friend-resume", "Resume", name, small=True, primary=False, what=name) if stt == "suspended" else
                          ask(btn, "friend-suspend", "Pause", f"{e(name)} can't sign in until you resume them. Their "
                              "servers, databases and agents stop now; their files and settings are kept.", name,
-                             go=f"Pause {name}"))
-                        + " " + ask(btn, "friend-remove", "Remove", gone, name, go=f"Remove {name}"))
+                             go=f"Pause {name}", danger=False, what=name))
+                        + " " + ask(btn, "friend-remove", "Remove", gone, name, go=f"Remove {name}", what=name))
             trs.append(f'<tr><td><b>{e(name)}</b>{over}'
                        f'</td><td class="mut" data-label="Email">{e(str(r.get("email") or "–"))}</td>'
                        f'<td class="num" data-label="Joined">{e(joined)}</td>'
-                       f'<td data-label="Account"><span class="pill {"ok" if stt == "active" else "bad"}">{"Active" if stt == "active" else "Paused" if stt == "suspended" else e(stt)}</span></td>'
                        f'<td class="num" data-label="Disk used">{disk}</td><td data-label="Servers">{svc_html}</td>'
                        f'<td class="num" data-label="Last active">{on}</td>' + (f'<td class="fa">{acts}</td>' if btn else "") + '</tr>')
         out.append('<section class="sec"><div class="tw"><table class="fr"><thead><tr><th>Username</th><th>Email</th>'
-                   '<th>Joined</th><th>Account</th><th>Disk used</th><th>Servers</th><th>Last active</th>'
+                   '<th>Joined</th><th>Disk used</th><th>Servers</th><th>Last active</th>'
                    + ('<th></th>' if btn else '') + '</tr></thead><tbody>' + "".join(trs) + "</tbody></table></div></section>")
     else:
         out.append("<p class='mut'>Nobody has joined yet.</p>")
     first = sorted(users)[0] if users else "sam"
-    out.append('<p class="sub">Pause locks someone out and stops their programs but keeps everything; Resume lets '
-               f'them back. To change someone\'s email, ask your agent ("change {e(first)}\'s email to ...").</p></div>')
+    out.append(f'<p class="sub">To change someone\'s email, ask your agent ("change {e(first)}\'s email to ...").</p></div>')
     if btn:
         out.append(card_head("invite", "Invite someone")
                    + (slot or NO_SLOT)("invite")
@@ -254,8 +234,10 @@ def hackathon_section(btn, slot=None, pause=None):
                      "people you trust with that.</p>")
     off = btn("hackathon", "Turn off hackathon mode now", primary=False, small=True,
               extra="<input type='hidden' name='op' value='off'>") if until else ""
+    failed = slot and slot.card == "hackathon" and "note bad" in slot.body  # a refused time: the form stays open
     return (card_head("hackathon", "Hackathon mode")
             + (slot or NO_SLOT)("hackathon") + f"<p style='margin-top:0'>{state}</p>"
-            "<p class='sub' style='margin-bottom:4px'>For a build day. While it's on:</p>" + changes
-            + "<p class='sub'>It ends by itself at the time you set.</p>"
-            f"{form}<div style='margin-top:10px'>{off}</div></section></div>")
+            "<p class='sub'>For a build day: installs are approved straight away, the nightly restart is skipped, and it "
+            f"ends by itself.</p><div class='acts'>{off}<details class='sdet'{' open' if failed else ''}>"
+            f"<summary class='btn sm secondary'>{'Change it' if until else 'Set it up'}</summary><div class='sdb'>"
+            f"{changes}{form}</div></details></div></section></div>")

@@ -17,7 +17,7 @@ from sbwebhtml import meter_color, page, size
 from sbwebstats import (
     RANGES, bucket, fmt_cores, friend_limits, last_val, mem_limit, nice_max, peak, real_disk, sample_step, svg_chart,
     user_series)
-from sbwebmachines import LEVEL, box_summary, next_restart
+from sbwebmachines import next_restart
 
 SAMPLE_EVERY = 5
 HISTORY_EVERY = 60
@@ -152,9 +152,8 @@ def you_strip(name, rec, st, btn, rng="24h", base=""):
                           (f'<div class="sub">You can use {e(size(budget))}. Your use is counted every 6 hours.</div>'
                            if budget else "")))
     npj = int(u.get("projects") or 0)
-    stats.append(stat("Your projects", str(npj), '<div class="sub">' + ("Git projects in your home folder"
-                                                                       if npj else "None yet. New T3 projects go here")
-                      + "</div>"))
+    if npj:
+        stats.append(stat("Your projects", str(npj), '<div class="sub">Git projects in your home folder</div>'))
     out = [f'<div class="you">{"".join(stats)}</div>']
     # one small chart: memory against the limit
     if any(v is not None for _, v in mem):
@@ -169,27 +168,10 @@ def you_strip(name, rec, st, btn, rng="24h", base=""):
         marks = ([(ml, f"your most {size(ml)}")] if ml else []) + (
             [(guar, f"always yours {size(guar)}")] if guar and ml and guar < ml else [])
         out.append(svg_chart([(mem_b, "b")], t0, t1, top, gap, size, marks, rng, head))
-    # the whole machine in one line: the same numbers as its card on the Machines tab
-    out.append(f'<div class="youx"><span class="boxline">{machine_line(base)}</span></div>')
-    return "".join(out)
-
-
-def machine_line(base=""):
-    """"Whole machine (treebox): Normal · memory 9.6 GB of 30.5 GB · 300 GB of disk free · next restart Sun 04:00 EST",
-    from box_summary(), the same numbers the Machines tab shows for this machine."""
-    e = html.escape
-    d = box_summary()
-    cls, word = LEVEL.get(d.get("level"), ("", "Unknown"))
-    bits = [f'<span class="dot {cls}"></span>Whole machine ({e(here_name())}): {word}']
-    if d.get("mem_total_b"):
-        bits.append(f"memory {e(size(d.get('mem_used_b') or 0))} of {e(size(d['mem_total_b']))} in use")
-    disk = real_disk()
-    if disk:
-        bits.append(f"{e(size(disk[1]))} of {e(size(disk[0]))} disk free")
     rb = next_restart()
-    if rb:
-        bits.append(e(rb))
-    return " · ".join(bits) + (f' · <a href="{base}/me?tab=machines">All machines</a>' if base is not None else "")
+    out.append(f'<div class="youx sub">{html.escape(rb[:1].upper() + rb[1:]) + ". " if rb else ""}'
+               f'<a href="{base}/me?tab=machines">The whole machine</a></div>')
+    return "".join(out)
 
 
 def activity_section(name):
