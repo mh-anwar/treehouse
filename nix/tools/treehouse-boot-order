@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""treehouse-boot-order: after a version that fails to start comes the one that really started last (docs/nixos.md 3.1).
+
+systemd-boot takes the newest version that has tries left, so versions installed one after the other without a restart
+would each get their tries, for hours, before the one that works. Run by every switch (recovery.nix, UEFI only):
+
+  treehouse-boot-order proven              before the menu is written: "last good" is the version this machine started
+                                           and found healthy, whatever it said before. It is a profile, so the version
+                                           stays in the menu and out of the clean-up however many come after it
+  treehouse-boot-order menu ESP TOPLEVEL TRIES
+                                           after it is written: TOPLEVEL has its tries, the last good version needs
+                                           none, and every other one has none left: still in the menu to pick by hand,
+                                           never tried by itself. The rescue system stays behind all of them
+"""
+import os
+import re
+import subprocess
+import sys
+
+PROFILES = "/nix/var/nix/profiles"
+LAST_GOOD = f"{PROFILES}/system-profiles/last-good"
+BOOTED = "/run/booted-system"
+COUNTED = "/sys/firmware/efi/efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
+ENTRY = re.compile(r"(nixos-(?!zz-rescue)[^+]+?)(?:\+(\d+)(?:-(\d+))?)?\.conf")
+UNTRIED = "+0-0"     # no tries left and none used: replaced by a newer version before it was ever started
+
+
+def say(msg):
+    print(f"boot-order: {msg}", flush=True)
+
+
+def active(unit):
+    return subprocess.run(["systemctl", "-q", "is-active", unit]).returncode == 0
+
+
+def started_well():
+    """The version this machine started, when that start was a good one, or ''."""
+    booted = os.path.realpath(BOOTED)
+    if not os.path.exists(BOOTED) or not os.path.exists(os.path.join(booted, "init")):
+        return ""       # an installer, or a system that isn't in this store
+    # not counted: it had proven itself on an earlier start. Counted: the health gate has passed on this one
+    if os.path.exists(COUNTED) and not (active("boot-complete.target") or active("treehouse-health-gate.service")):
+        return ""
+    return booted
+
+
+def proven():
+    good = started_well()
+    if not good:
+        say("this start hasn't proven itself (yet): the last good version stays as it is")
+        return
+    before = os.path.realpath(LAST_GOOD) if os.path.exists(LAST_GOOD) else ""
+    if before != good:
+        os.makedirs(os.path.dirname(LAST_GOOD), exist_ok=True)
+        subprocess.run(["nix-env", "-p", LAST_GOOD, "--set", good], check=True)
+        say(f"last good version: {good}" + (f" (it said {before}, which isn't what this machine started)" if before else ""))
+    subprocess.run(["nix-env", "-p", LAST_GOOD, "--delete-generations", "old"], check=False, stderr=subprocess.DEVNULL)
+
+
+def entries(esp):
+    """[(file name, name without counter, tries left or None, the system it starts, all its files are there)]"""
+    d, out = f"{esp}/loader/entries", []
+    for name in sorted(os.listdir(d)):
+        m = ENTRY.fullmatch(name)
+        if not m:
+            continue
+        with open(f"{d}/{name}") as f:
+            text = f.read()
+        init = re.search(r"\binit=(\S+)/init\b", text)
+        files = re.findall(r"^(?:linux|initrd)\s+(\S+)", text, re.M)
+        whole = bool(files) and all(os.path.exists(esp + f) for f in files)
+        out.append((name, m.group(1), m.group(2), init.group(1) if init else "", whole))
+    return out
+
+
+def menu(esp, toplevel, tries):
+    good = os.path.realpath(LAST_GOOD) if os.path.exists(LAST_GOOD) else ""
+    toplevel = os.path.realpath(toplevel)
+    found = entries(esp)
+    if not any(e[3] == good and e[4] for e in found):
+        say("no version that has started is in the menu: every version keeps its tries")
+        return
+    d, changed = f"{esp}/loader/entries", 0
+    for name, base, left, system, _whole in found:
+        if system == good:
+            want = f"{base}.conf"
+        elif system == toplevel:
+            # back on a version that was replaced before it ever started: it gets its tries. One that used them up keeps
+            # that (treehouse-switch doesn't install it again by itself)
+            want = f"{base}+{tries}.conf" if name.endswith(UNTRIED + ".conf") else name
+        else:
+            want = name if left == "0" else f"{base}{UNTRIED}.conf"
+        if want != name:
+            os.rename(f"{d}/{name}", f"{d}/{want}")
+            changed += 1
+    if changed:
+        subprocess.run(["sync", "-f", d], check=False)
+    say(f"after {os.path.basename(toplevel)} comes {os.path.basename(good)}" if good != toplevel
+        else f"{os.path.basename(good)} has proven itself")
+
+
+def main(argv):
+    if argv[1:2] == ["proven"] and len(argv) == 2:
+        proven()
+    elif argv[1:2] == ["menu"] and len(argv) == 5 and argv[4].isdigit():
+        menu(argv[2].rstrip("/"), argv[3], int(argv[4]))
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main(sys.argv)

@@ -114,10 +114,11 @@ waiting for a keyboard.
 
 | Mechanism | Setting | Catches |
 |---|---|---|
-| Boot counting (systemd-boot) | 3 tries per new version; the menu editor off | A new version that never proves healthy: the newest good one boots instead |
+| Boot counting (systemd-boot) | 3 tries per new version; the menu editor off | A new version that never proves healthy: the version that really started last boots instead |
 | Health gate (`treehouse-health-gate`) | Healthy = sshd listening **and** (Tailscale online **or** the default gateway answers). Up to 10 min | What "this version is good" means. An internet outage alone can't roll back a good version; a version with dead networking is never blessed |
 | Trial reboot | A trial boot that fails the gate reboots; a blessed one never does | Bad versions use up their tries by themselves |
 | Last good version | The gate records the version it blessed as its own boot entry (`system-profiles/last-good`), outside the count of versions kept | Ten quick changes between restarts can never push the last version that really booted off the menu |
+| Order after a failure (`treehouse-boot-order`, at every switch) | The new version has 3 tries; then the last good one. The versions installed in between without a restart stay in the menu without tries: picked by hand only. "Last good" is only ever a version that started; a wrong one is repaired before the menu is written | Hours of trying versions that never started, before the one that works |
 | Gate deadline | Trial boot: reboot if the gate hasn't started after 20 min | A unit that hangs forever before the system is up |
 | Early-boot deadline | The initrd must hand over within 20 min | Anything stuck before the real system starts |
 | Device waits | `systemd.default_device_timeout_sec=60`, also in the initrd | A disk that isn't there any more (the classic "waits forever for an old disk" boot) |
@@ -585,6 +586,7 @@ before changing anything.
 | `eval-sample`, `eval-converted-bios`, `eval-converted-uefi` | A typical configuration, and those of machines moved in place, evaluate and build |
 | `vm-basics` | Boot blessed and recorded as last good, watchdog armed, firewall (private network SSH yes, other ports no, passwords no); the dashboard answers and a friend's account made at runtime survives a switch, a crash and a restart; kernel panic reboots, frozen PID 1 -> watchdog reset; the wired port has the `fq` queue and GRO forwarding; SSH to a machine in `BOXES` reuses one connection |
 | `vm-unreachable` | A version that can't reach its gateway reboots itself 3 times, then the last good one boots and is blessed |
+| `vm-never-started` | Four versions installed without a restart, the newest one bad, "last good" set wrong by hand, more versions than the menu keeps: 3 tries, then straight back to the version that had started |
 | `vm-missing-disk` | A version whose initrd waits for a missing disk reboots and falls back, and gets no nightly restart again |
 | `vm-hang` | A unit that hangs before the system is up: the deadline reboots, the last good version boots |
 | `vm-all-bad` | Every version bad -> the rescue entry boots by itself -> unclaimed, it gives the versions another try |

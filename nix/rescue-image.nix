@@ -119,9 +119,10 @@ in
         mount "$dev" /run/treehouse-esp 2>/dev/null || continue
         e=/run/treehouse-esp/loader/entries
         n=$(cat /run/treehouse-esp/treehouse/rescue-resets 2>/dev/null || echo 0)
-        if [ -d "$e" ] && [ "$n" -lt 3 ] && ls "$e" | grep -q '^nixos-.*+0-[0-9]*\.conf$' \
+        if [ -d "$e" ] && [ "$n" -lt 3 ] && ls "$e" | grep -q '^nixos-.*+0-[1-9][0-9]*\.conf$' \
             && ! ls "$e" | grep '^nixos-generation' | grep -qv '+0-[0-9]*\.conf$'; then
-          for f in $(ls "$e" | grep '^nixos-.*+0-[0-9]*\.conf$' | sort -rV | head -3); do
+          # (+0-0 never had a try: replaced before it was started, treehouse-boot-order)
+          for f in $(ls "$e" | grep '^nixos-.*+0-[1-9][0-9]*\.conf$' | sort -rV | head -3); do
             mv "$e/$f" "$e/$(echo "$f" | sed 's/+0-[0-9]*\.conf$/+1-0.conf/')"
           done
           mkdir -p /run/treehouse-esp/treehouse

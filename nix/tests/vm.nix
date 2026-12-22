@@ -8,6 +8,9 @@
 #               reboots; a frozen PID 1 is reset by the watchdog
 #  initrd-ssh   SSH into the initrd while it is held
 #  unreachable  a version that can't reach its gateway reboots itself and falls back
+#  never-started versions installed one after the other without a restart: after one that fails, the version that really
+#               started comes next, not those; "last good" is only ever that one, is repaired when it's wrong and
+#               stays in the menu and out of the clean-up
 #  missing-disk a version whose initrd waits for a missing disk reboots and falls back
 #  hang         a unit hanging before the system is up: deadline, reboot, fallback
 #  all-bad      every version bad: the rescue entry boots by itself; fixed from it; back on the good one
@@ -140,6 +143,25 @@ let
         services.treehouse.recovery.gateway = lib.mkForce "192.168.1.250"; # on-link, nobody there
         environment.etc."treehouse-test-generation".text = "unreachable";
       };
+      # a healthy version whose health gate differs, so a switch to it runs the gate again
+      othergate = { nodes, ... }: {
+        imports = [ base (withRescueStub nodes) ];
+        virtualisation.vlans = [ 1 2 ];
+        services.treehouse.recovery.healthTimeout = lib.mkForce "91s";
+        environment.etc."treehouse-test-generation".text = "othergate";
+      };
+      skipped = { nodes, ... }: {
+        imports = [ base (withRescueStub nodes) ];
+        virtualisation.vlans = [ 1 2 ];
+        services.treehouse.recovery = { gateway = lib.mkForce "192.168.1.250"; generations = lib.mkForce 3; };
+        environment.etc."treehouse-test-generation".text = "skipped";
+      };
+      newest = { nodes, ... }: {
+        imports = [ base (withRescueStub nodes) ];
+        virtualisation.vlans = [ 1 2 ];
+        services.treehouse.recovery = { gateway = lib.mkForce "192.168.1.250"; generations = lib.mkForce 3; };
+        environment.etc."treehouse-test-generation".text = "newest";
+      };
       missingdisk = { nodes, ... }: {
         imports = [ base (withRescueStub nodes) ];
         virtualisation.vlans = [ 1 2 ];
@@ -210,6 +232,9 @@ let
         missingdisk = "${t "missingdisk"}"
         heldinitrd = "${t "heldinitrd"}"
         hang = "${t "hang"}"
+        othergate = "${t "othergate"}"
+        skipped = "${t "skipped"}"
+        newest = "${t "newest"}"
         extrapkg = "${t "extrapkg"}"
         fwcut = "${t "fwcut"}"
         fwdrop = "${t "fwdrop"}"
@@ -476,6 +501,52 @@ let
               set_default(unreachable)
               reboot_by_hand()
               back_to_good("unreachable")
+
+        if want("neverstarted"):
+          LAST = "/nix/var/nix/profiles/system-profiles/last-good"
+          SYS = "/nix/var/nix/profiles/system"
+
+          def menu():
+              """{system: counter} of the NixOS entries."""
+              out = {}
+              for x in entries():
+                  if x.startswith("nixos-") and x != "nixos-zz-rescue.conf":
+                      text = machine.succeed(f"cat /boot/loader/entries/{x}")
+                      out[text.split("init=")[1].split("/init")[0]] = x[:-5].partition("+")[2]
+              return out
+
+          with subtest("4b. a switch to a version that hasn't started doesn't make it the last good one"):
+              machine.succeed(f"nix-env -p {SYS} --set {othergate} && {othergate}/bin/switch-to-configuration switch 2>&1 | tail -20")
+              machine.wait_until_succeeds("systemctl is-active treehouse-health-gate.service", timeout=120)
+              print(machine.succeed("journalctl -b -u treehouse-health-gate -o cat"))
+              assert current() == othergate
+              assert machine.succeed(f"readlink -f {LAST}").strip() == good
+
+          with subtest("4c. more versions than the menu keeps, a wrong last good one, a clean-up: the started one stays"):
+              set_default(unreachable)
+              set_default(skipped)
+              machine.succeed(f"nix-env -p {LAST} --set {skipped}")          # what an earlier treehouse did
+              set_default(newest)
+              machine.succeed(f"test $(readlink -f {LAST}) = {good}")
+              m = menu()
+              print(m)
+              assert m == {good: "", skipped: "0-0", unreachable: "0-0", newest: "3"}, m
+              machine.succeed(f"nix-env -p {SYS} --delete-generations old && nix-store --gc --print-roots | grep -q 'last-good.*{good}'")
+              set_default(skipped)                                              # back to a replaced one: it gets its tries
+              assert menu()[skipped] == "3"
+              set_default(unreachable)
+              set_default(newest)
+              assert menu() == {good: "", skipped: "0-0", unreachable: "0-0", newest: "3"}, menu()
+
+          with subtest("4d. the newest one fails its tries: straight back to the one that had started"):
+              boots = int(machine.succeed("journalctl --list-boots -q | wc -l"))
+              reboot_by_hand()
+              back_to_good("never-started")
+              lines = machine.succeed("journalctl -q -o cat _TRANSPORT=kernel --grep 'Command line:.*init='")
+              started = [x.split("init=")[1].split("/init")[0] for x in lines.splitlines() if "init=" in x]
+              print(started)
+              assert started[boots:] == [newest] * 3 + [good], started[boots:]
+              assert menu()[newest] == "0-3"
 
         if want("missingdisk"):
           with subtest("5. an initrd waiting for a missing disk reboots and falls back"):
@@ -1047,6 +1118,7 @@ in
   vm-firewall = mkTest "firewall" [ "firewall" ] [ "fwdrop" "fwoff" ];
   vm-initrd-ssh = mkTest "initrd-ssh" [ "initrd" ] [ "heldinitrd" ];
   vm-unreachable = mkTest "unreachable" [ "unreachable" ] [ "unreachable" ];
+  vm-never-started = mkTest "never-started" [ "neverstarted" ] [ "othergate" "unreachable" "skipped" "newest" ];
   vm-missing-disk = mkTest "missing-disk" [ "missingdisk" ] [ "missingdisk" ];
   vm-hang = mkTest "hang" [ "hang" ] [ "hang" ];
   vm-all-bad = mkTest "all-bad" [ "allbad" ] [ "unreachable" ];
