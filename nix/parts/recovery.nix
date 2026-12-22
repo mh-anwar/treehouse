@@ -2,7 +2,8 @@
 # Every failure ends in a working machine or a reboot into something that works, never in a machine waiting
 # for a keyboard (docs/nixos.md 3.1):
 #  - systemd-boot boot counting: a new version gets `tries` boots; the health gate blesses it. A trial boot
-#    that fails the gate reboots; when the tries are used up systemd-boot boots the previous good version.
+#    that fails the gate reboots; when the tries are used up systemd-boot boots the version that started last
+#    (treehouse-boot-order), whatever was installed in between.
 #  - the hardware watchdog, armed by systemd in the initrd and the system;
 #  - every wait has a deadline (devices 60 s, emergency shells, the initrd, the gate), each ending in a reboot;
 #  - kernel panics, oopses and lockups reboot; pstore keeps the log;
@@ -65,6 +66,11 @@ let
   firewallCheck = pkgs.runCommand "treehouse-firewall-check" { nativeBuildInputs = [ pkgs.python3 ]; } ''
     install -Dm755 ${../tools/treehouse-firewall-check} $out/bin/treehouse-firewall-check
     patchShebangs $out/bin
+  '';
+  bootOrder = pkgs.runCommand "treehouse-boot-order" { buildInputs = [ pkgs.python3 ]; nativeBuildInputs = [ pkgs.makeWrapper ]; } ''
+    install -Dm755 ${../tools/treehouse-boot-order} $out/bin/treehouse-boot-order
+    patchShebangs $out/bin
+    wrapProgram $out/bin/treehouse-boot-order --prefix PATH : ${lib.makeBinPath [ config.nix.package pkgs.coreutils pkgs.systemd ]}
   '';
   gatePath = [ config.services.tailscale.package config.nix.package pkgs.coreutils pkgs.iputils pkgs.systemd
                pkgs.iproute2 pkgs.jq pkgs.gnugrep pkgs.gawk pkgs.nftables ];
@@ -259,8 +265,17 @@ in
         editor = false;
         configurationLimit = cfg.generations;
         bootCounting = { enable = true; tries = cfg.tries; };
+        # after a version that fails comes the one that really started last, not the others installed since then
+        extraInstallCommands = ''
+          ${bootOrder}/bin/treehouse-boot-order menu ${lib.escapeShellArg config.boot.loader.efi.efiSysMountPoint} "$1" ${toString cfg.tries} \
+            || echo "boot-order: couldn't put the last good version next; every version keeps its tries" >&2
+        '';
       };
       boot.loader.timeout = lib.mkDefault 3;
+      # runs before the menu is written
+      system.preSwitchChecks.treehouseLastGood = ''
+        case "''${2:-}" in switch|boot) ${bootOrder}/bin/treehouse-boot-order proven || true ;; esac
+      '';
 
       # Healthy = sshd listening AND reachable: Tailscale says this machine is online, or the gateway answers.
       # An internet outage alone must not roll back a good version; a version with dead networking must not be
@@ -279,7 +294,8 @@ in
           JobTimeoutAction = "reboot";
         };
         script = healthLoop ''
-          ${setLastGood "$(readlink -f /run/current-system)"}
+          # the version that started, never the current one: a switch runs this gate again for a version that hasn't
+          ${setLastGood "$(readlink -f /run/booted-system)"}
           rm -f ${config.boot.loader.efi.efiSysMountPoint}/treehouse/rescue-resets
         '';
       };

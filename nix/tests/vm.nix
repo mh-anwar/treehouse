@@ -8,6 +8,9 @@
 #               reboots; a frozen PID 1 is reset by the watchdog
 #  initrd-ssh   SSH into the initrd while it is held
 #  unreachable  a version that can't reach its gateway reboots itself and falls back
+#  never-started versions installed one after the other without a restart: after one that fails, the version that really
+#               started comes next, not those; "last good" is only ever that one, is repaired when it's wrong and
+#               stays in the menu and out of the clean-up
 #  missing-disk a version whose initrd waits for a missing disk reboots and falls back
 #  hang         a unit hanging before the system is up: deadline, reboot, fallback
 #  all-bad      every version bad: the rescue entry boots by itself; fixed from it; back on the good one
@@ -98,13 +101,21 @@ let
       '';
   };
 
+  # the same system under another path: a version of its own that shares its kernel and initrd (the EFI partition has room
+  # for three initrds). The name keeps its length, so paths inside programs can be replaced too
+  copies = system: map (n: pkgs.runCommand "nixos-system-skipped-test" { inherit n; } ''
+    cp -r --no-dereference --preserve=mode ${system} $out; chmod -R u+w $out; echo $n > $out/copy
+    grep -rlF ${system} $out | xargs sed -i "s|${system}|$out|g"
+  '') [ "1" "2" "3" ];
+
   mkTest = name: scenarios: trials: pkgs.testers.runNixOSTest {
     name = "treehouse-${name}";
     nodes = lib.filterAttrs (n: _: builtins.elem n ([ "machine" "rescuestub" "lan" "outside" ] ++ trials)) {
       machine = { nodes, ... }: {
         imports = [ base (withRescueStub nodes) ];
         virtualisation.vlans = [ 1 2 ];
-        system.extraDependencies = map (n: nodes.${n}.system.build.toplevel) (trials ++ [ "rescuestub" ]);
+        system.extraDependencies = map (n: nodes.${n}.system.build.toplevel) (trials ++ [ "rescuestub" ])
+          ++ lib.optionals (builtins.elem "neverstarted" scenarios) (copies nodes.skipped.system.build.toplevel);
       };
       # same plus one package (a package-changing switch)
       extrapkg = { nodes, pkgs, ... }: {
@@ -139,6 +150,20 @@ let
         virtualisation.vlans = [ 1 2 ];
         services.treehouse.recovery.gateway = lib.mkForce "192.168.1.250"; # on-link, nobody there
         environment.etc."treehouse-test-generation".text = "unreachable";
+      };
+      # a healthy version whose health gate differs, so a switch to it runs the gate again
+      othergate = { nodes, ... }: {
+        imports = [ base (withRescueStub nodes) ];
+        virtualisation.vlans = [ 1 2 ];
+        services.treehouse.recovery.healthTimeout = lib.mkForce "91s";
+        environment.etc."treehouse-test-generation".text = "othergate";
+      };
+      skipped = { nodes, ... }: {
+        imports = [ base (withRescueStub nodes) ];
+        virtualisation.vlans = [ 1 2 ];
+        services.treehouse.recovery = { gateway = lib.mkForce "192.168.1.250"; generations = lib.mkForce 4; };
+        services.treehouse.recovery.initrdSsh.enable = false;     # no key added to it: every copy has the same initrd
+        environment.etc."treehouse-test-generation".text = "skipped";
       };
       missingdisk = { nodes, ... }: {
         imports = [ base (withRescueStub nodes) ];
@@ -201,7 +226,7 @@ let
         ssh = "ssh -i /root/id -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 -o BatchMode=yes";
       in
       ''
-        import time
+        import select, time
         SCEN = set("${lib.concatStringsSep " " scenarios}".split())
         def want(k):
             return k in SCEN
@@ -210,6 +235,9 @@ let
         missingdisk = "${t "missingdisk"}"
         heldinitrd = "${t "heldinitrd"}"
         hang = "${t "hang"}"
+        othergate = "${t "othergate"}"
+        skipped = "${t "skipped"}"
+        in_between = "${lib.optionalString (nodes ? skipped) (toString (copies nodes.skipped.system.build.toplevel))}".split()
         extrapkg = "${t "extrapkg"}"
         fwcut = "${t "fwcut"}"
         fwdrop = "${t "fwdrop"}"
@@ -258,11 +286,19 @@ let
                         print("[wait_new_boot] still booting:", e)
             raise Exception("no reboot within the time limit")
 
-        def wait_on(system, label, timeout=2400):
+        def started():
+            """The versions this machine started, oldest first."""
+            lines = machine.succeed("journalctl -q -o cat _TRANSPORT=kernel --grep 'Command line:.*init='")
+            out = [x.split("init=")[1].split("/init")[0] for x in lines.splitlines() if "Kernel command line" not in x]
+            print("started:", out)
+            return out
+
+        def wait_on(system, label, timeout=2400, connected=False):
             deadline = time.time() + timeout
             while time.time() < deadline:
                 try:
-                    machine.connected = False
+                    machine.connected = connected
+                    connected = False
                     machine.wait_for_unit("multi-user.target", timeout=900)
                     print(f"[{label}] up on:", gen_label(), current())
                     if current() == system:
@@ -272,9 +308,10 @@ let
                     print(f"[{label}] waiting:", e)
             raise Exception(f"[{label}] never came up on the expected version")
 
-        def back_to_good(label):
-            wait_on(good, label)
-            machine.wait_for_unit("systemd-bless-boot.service")
+        def back_to_good(label, connected=False):
+            wait_on(good, label, connected=connected)
+            # on trial again, or known to be good: then nothing is counted
+            machine.wait_until_succeeds("systemctl -q is-active systemd-bless-boot.service || test ! -e /sys/firmware/efi/efivars/LoaderBootCountPath-*", timeout=300)
             print(machine.succeed("journalctl --list-boots | tail -8"))
             entries()
 
@@ -477,6 +514,52 @@ let
               reboot_by_hand()
               back_to_good("unreachable")
 
+        if want("neverstarted"):
+          LAST = "/nix/var/nix/profiles/system-profiles/last-good"
+          SYS = "/nix/var/nix/profiles/system"
+
+          def menu():
+              """{system: counter} of the NixOS entries."""
+              out = {}
+              for x in entries():
+                  if x.startswith("nixos-") and x != "nixos-zz-rescue.conf":
+                      text = machine.succeed(f"cat /boot/loader/entries/{x}")
+                      out[text.split("init=")[1].split("/init")[0]] = x[:-5].partition("+")[2]
+              return out
+
+          with subtest("4b. a switch to a version that hasn't started doesn't make it the last good one"):
+              machine.succeed(f"nix-env -p {SYS} --set {othergate} && {othergate}/bin/switch-to-configuration switch 2>&1 | tail -20")
+              machine.wait_until_succeeds("systemctl is-active treehouse-health-gate.service", timeout=120)
+              print(machine.succeed("journalctl -b -u treehouse-health-gate -o cat"))
+              assert current() == othergate
+              assert machine.succeed(f"readlink -f {LAST}").strip() == good
+
+          with subtest("4c. more versions than the menu keeps, a wrong last good one, a clean-up: the started one stays"):
+              a, b, newest = in_between
+              set_default(good)                       # the one from 4b leaves the menu, or the EFI partition is too small
+              machine.succeed(f"nix-env -p {SYS} --delete-generations old")
+              for x in (skipped, a, b):
+                  set_default(x)
+                  print(machine.succeed("df -h /boot | tail -1; ls -s /boot/EFI/nixos"))
+              machine.succeed(f"nix-env -p {LAST} --set {b}")               # what an earlier treehouse did
+              set_default(newest)
+              machine.succeed(f"test $(readlink -f {LAST}) = {good}")
+              want_menu = {good: "", skipped: "0-0", a: "0-0", b: "0-0", newest: "3"}
+              assert menu() == want_menu, menu()
+              machine.succeed(f"nix-env -p {SYS} --delete-generations old && nix-store --gc --print-roots | grep -q 'last-good.*{good}'")
+              set_default(a)                                                   # back to a replaced one: it gets its tries
+              assert menu() == {good: "", newest: "0-0", a: "3"}, menu()
+              for x in (skipped, b, newest):
+                  set_default(x)
+              assert menu() == want_menu, menu()
+
+          with subtest("4d. the newest one fails its tries: straight back to the one that had started"):
+              boots = int(machine.succeed("journalctl --list-boots -q | wc -l"))
+              reboot_by_hand()
+              back_to_good("never-started")
+              assert started()[boots:] == [newest] * 3 + [good], started()[boots:]
+              assert menu()[newest] == "0-3"
+
         if want("missingdisk"):
           with subtest("5. an initrd waiting for a missing disk reboots and falls back"):
               set_default(missingdisk)
@@ -489,10 +572,22 @@ let
         if want("hang"):
           with subtest("9. a unit hanging before the system is up: deadline, reboot, fallback"):
               set_default(hang)
+              boots = int(machine.succeed("journalctl --list-boots -q | wc -l"))
               reboot_by_hand()
-              wait_on(good, "hang", timeout=3000)
-              machine.wait_for_unit("systemd-bless-boot.service")
-              entries()
+              # Not a word to the hanging starts: a command sent to one that restarts swallows the greeting of the next
+              # start's shell, and the test then waits for it forever. Only the good version gets this far.
+              while not machine.last_lines.empty():
+                  machine.last_lines.get()
+              # (exact: the driver joins the lines, so ".*" would reach into later ones)
+              machine.wait_for_console_text("Reached target Multi-User System", timeout=2400)
+              time.sleep(5)
+              shell = machine.shell
+              assert shell is not None
+              while select.select([shell], [], [], 3)[0]:      # the greetings of all four starts
+                  shell.recv(65536)
+              machine.connected = True
+              back_to_good("hang", connected=True)
+              assert started()[boots:] == [hang] * 3 + [good], started()[boots:]
 
         if want("allbad"):
           with subtest("10. every version bad: the rescue entry boots by itself; fixed from inside it"):
@@ -1047,6 +1142,7 @@ in
   vm-firewall = mkTest "firewall" [ "firewall" ] [ "fwdrop" "fwoff" ];
   vm-initrd-ssh = mkTest "initrd-ssh" [ "initrd" ] [ "heldinitrd" ];
   vm-unreachable = mkTest "unreachable" [ "unreachable" ] [ "unreachable" ];
+  vm-never-started = mkTest "never-started" [ "neverstarted" ] [ "othergate" "skipped" ];
   vm-missing-disk = mkTest "missing-disk" [ "missingdisk" ] [ "missingdisk" ];
   vm-hang = mkTest "hang" [ "hang" ] [ "hang" ];
   vm-all-bad = mkTest "all-bad" [ "allbad" ] [ "unreachable" ];
