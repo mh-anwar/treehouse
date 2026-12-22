@@ -116,7 +116,8 @@ def run_rows(items, btn=None, user=None, viewer=None):
             if user is not None:
                 extra += f"<input type='hidden' name='user' value='{e(user)}'>"
             act = ask(btn, "running-stop-any" if user is not None else "running-stop", "Stop", e(msg),
-                      str(it["key"]), extra, go="Stop anyway" if force else f"Stop {nm[:40]}")
+                      str(it["key"]), extra, go="Stop anyway" if force else f"Stop {nm[:40]}",
+                      what=nm + (f" ({user})" if user is not None else ""))
         elif btn and kind == "agent":
             act = "<span class='sub'>Ends when you close its chat in T3</span>"
         elif btn and stop == "t3":
@@ -132,11 +133,12 @@ def run_rows(items, btn=None, user=None, viewer=None):
 
 def running_section(name, rec, st, btn, slot=None):
     """Everything running for this account (containers, databases, servers, agents, terminals), biggest first,
-    with Stop buttons; from `box _portal status` (it runs as the account, so container names are there).
+    with Stop buttons; from `box _portal status` (it runs as the account, so container names are there). Servers in
+    "Your servers" on the same tab aren't repeated, only counted.
     What a Stop did shows at the top of this card (slot)."""
     e = html.escape
     items = st.get("running")
-    out = [card_head("running", "Running for you"),
+    out = [card_head("running", "Also running for you"),
            (slot or NO_SLOT)("running")]
     lim = friend_limits(rec) if rec and rec.get("uid") is not None else {"mem_low": None, "mem_max": None}
     for k in oom_notes(name):
@@ -148,24 +150,23 @@ def running_section(name, rec, st, btn, slot=None):
         out.append("<p class='mut' style='margin:0'>Couldn't load this just now. Refresh in a minute.</p></section></div>")
         return "".join(out)
     if not items:
-        out.append("<p class='mut' style='margin:0'>Nothing running right now.</p></section></div>")
+        out.append("<p class='mut' style='margin:0'>Nothing else is running right now.</p></section></div>")
         return "".join(out)
     total = sum(int(i.get("mem") or 0) for i in items if isinstance(i, dict))
     mx, low = mem_limit(lim) if lim.get("mem_max") else None, lim.get("mem_low")
-    out.append(f"<p class='sub' style='margin:0 0 14px'>Your programs use {e(size(total))} of memory"
+    out.append(f"<p class='sub' style='margin:0 0 14px'>Everything of yours together, your servers too, uses {e(size(total))} of memory"
                + (f". You always get {e(size(low))}, and up to {e(size(mx))} when the machine has room" if low and mx else "")
-               + ". Databases and containers keep running until someone stops them, so stop what you don't use."
-               "</p>")
-    main = [i for i in items if isinstance(i, dict) and i.get("kind") != "background"]
+               + ".</p>")
+    listed = {f"u:sb-{s.get('name')}.service" for s in st.get("servers") or [] if isinstance(s, dict)}
+    main = [i for i in items if isinstance(i, dict) and i.get("kind") != "background" and i.get("key") not in listed]
     bg = [i for i in items if isinstance(i, dict) and i.get("kind") == "background"]
     shown, rest = main[:RUN_SHOWN], main[RUN_SHOWN:] + bg
-    out.append("<ul class='run'>" + "".join(run_rows(shown, btn)) + "</ul>")
+    out.append("<ul class='run'>" + "".join(run_rows(shown, btn)) + "</ul>" if shown else
+               "<p class='mut' style='margin:0'>Nothing else is running right now.</p>")
     if rest:
         out.append(f"<details class='run-more'><summary>Show {len(rest)} more</summary><ul class='run'>"
                    + "".join(run_rows(rest, btn)) + "</ul></details>")
-    out.append("<p class='sub' style='margin:14px 0 0'>Your agent can list and stop these for you too.</p>"
-               "</section></div>")
-    return "".join(out)
+    return "".join(out) + "</section></div>"
 
 
 def cleanup_mode_text(mode, hackathon):
@@ -207,12 +208,13 @@ def cleanup_section(st, btn, slot=None):
         if btn:
             if auto or it.get("rule") == "job-container":
                 n += 1
-                acts += btn("janitor-item", "Keep it", it["id"], small=True, primary=False,
+                acts += btn("janitor-item", "Keep it", it["id"], small=True, primary=False, what=str(it.get("what") or ""),
                             extra="<input type='hidden' name='op' value='keep'>")
             if it.get("rule") != "deleted-open":
                 n += 1
                 acts += ask(btn, "janitor-item", "Stop", e("Stops it now. " + sb.printable(str(it.get("why") or ""))[:200]),
-                            it["id"], "<input type='hidden' name='op' value='stop'>", go="Stop it")
+                            it["id"], "<input type='hidden' name='op' value='stop'>", go="Stop it",
+                            what=str(it.get("what") or ""))
         mem = int(it.get("mem") or 0)
         sub_txt = e(sb.printable(str(it.get("why") or ""))[:240])  # it names the ports already
         rows.append(f"<li><div class='nm'><b>{e(sb.printable(str(it.get('what') or '?'))[:120])}</b>{pill}"
@@ -225,9 +227,7 @@ def cleanup_section(st, btn, slot=None):
         freed = sum(int(d.get("mem") or 0) for d in done)
         out.append(f"<p class='sub' style='margin:14px 0 0'>Stopped in the last day: {len(done)}"
                    + (f", {e(size(freed))} of memory freed" if freed else "") + ".</p>")
-    out.append("<p class='sub' style='margin:14px 0 0'>Your agent sees this list too and never stops anything unless "
-               "you ask.</p></section></div>")
-    return "".join(out)
+    return "".join(out) + "</section></div>"
 
 
 def running_all_section(ip, who, btn=None, viewer=None, slot=None):
@@ -246,8 +246,7 @@ def running_all_section(ip, who, btn=None, viewer=None, slot=None):
     out = [head, f"<p class='sub' style='margin:0 0 16px'>People's programs use {e(size(total))} of memory "
            f"({'1 account' if len(accts) == 1 else f'{len(accts)} accounts'})"
            + (f"; the whole machine has {e(size(whole.get('mem_used_b') or 0))} of {e(size(whole['mem_total_b']))} in "
-              "use, the rest is the system itself" if whole.get("mem_total_b") else "") + ". "
-           "Every Stop says whose it is and what will happen before it does anything.</p>"]
+              "use" if whole.get("mem_total_b") else "") + ".</p>"]
     for a in accts:
         user = sb.printable(str(a.get("user")))[:40]
         items = [i for i in a.get("items") or [] if isinstance(i, dict) and i.get("kind") != "background"]
@@ -261,8 +260,6 @@ def running_all_section(ip, who, btn=None, viewer=None, slot=None):
         if len(items) > RUN_SHOWN:
             out.append(f"<details class='run-more'><summary>Show {len(items) - RUN_SHOWN} more</summary><ul class='run'>"
                        + "".join(run_rows(items[RUN_SHOWN:], btn, user, viewer)) + "</ul></details>")
-    out.append("<p class='sub' style='margin:14px 0 0'>Agent sessions have no Stop button: they end when their chat "
-               "ends, and stopping one here would lose the work it hasn't saved.</p>")
     out.append("</section></div>")
     return "".join(out)
 
@@ -320,28 +317,33 @@ def servers_section(st, shared, btn, base="", own_public=True, slot=None):
     e = html.escape
     slot = slot or NO_SLOT
 
-    def acts(kind, s, group=False, more=""):
+    def acts(kind, s, more, group=False):
+        """The buttons, then Details: everything about this server that you rarely need (more)."""
         n, running = s["name"], s.get("state") == "running"
         b = []
         if running:
             b.append(btn(f"{kind}-ctl", "Restart", n, '<input type="hidden" name="op" value="restart">',
-                         primary=False, small=True))
+                         primary=False, small=True, what=n))
             what = (f"{e(n)} stops for everyone in the group: its link stops working until someone starts it again."
                     if group else f"{e(n)} stops and its link stops working until you start it again. It stays off, "
                     "even after the machine restarts.")
             if s.get("keep") and not group:
                 what += " It's protected from automatic stops, so stop it only if you're sure."
             b.append(ask(btn, f"{kind}-ctl", "Stop", what, n, '<input type="hidden" name="op" value="stop">',
-                         go=f"Stop {n}"))
+                         go=f"Stop {n}", what=n))
         else:
-            b.append(btn(f"{kind}-ctl", "Start", n, '<input type="hidden" name="op" value="start">', small=True))
-        b.append(btn(f"{kind}-logs", "View logs", n, primary=False, small=True))
-        if kind == "serve":
-            b.append(ask(btn, "serve-ctl", "Remove", f"{e(n)} stops for good and leaves this list. Its files stay "
-                         "where they are" + (f" (<code>{e(sb.printable(str(s['workdir']))[:120])}</code>)"
-                                             if s.get("workdir") else "") + ", so an agent can set it up again later.",
-                         n, '<input type="hidden" name="op" value="rm">', go=f"Remove {n}"))
-        return '<div class="acts">' + "".join(b) + more + "</div>"
+            b.append(btn(f"{kind}-ctl", "Start", n, '<input type="hidden" name="op" value="start">', small=True,
+                         primary=False, what=n))
+        b.append(btn(f"{kind}-logs", "View logs", n, primary=False, small=True, what=n))
+        return ('<div class="acts">' + "".join(b) + "<details class='sdet'><summary class='btn sm secondary' "
+                f"aria-label='Details: {e(n)}'>Details</summary><div class='sdb'>{more}</div></details></div>")
+
+    def remove(s):
+        n = s["name"]
+        return ask(btn, "serve-ctl", "Remove this server", f"{e(n)} stops for good and leaves this list. Its files stay "
+                   "where they are" + (f" (<code>{e(sb.printable(str(s['workdir']))[:120])}</code>)"
+                                       if s.get("workdir") else "") + ", so an agent can set it up again later.",
+                   n, '<input type="hidden" name="op" value="rm">', go=f"Remove {n}")
 
     def switches(s):
         """Keep running / pause during hackathons: what it is now, then what the link next to it changes it to."""
@@ -379,10 +381,13 @@ def servers_section(st, shared, btn, base="", own_public=True, slot=None):
             + ".</div><details class='cf'><summary class='btn sm secondary' style='margin-top:6px'>Add a description"
             f"</summary><div class='cfb'>{form}</div></details>")
 
-    def facts(s):
-        """What the server is for, whose it is, and its settings, in plain words."""
-        about = sb.printable(str(s.get("about") or ""))[:300]
-        out = f'<div class="desc">{e(about)}</div>' if about else describe("serve", s)
+    def about(kind, s, key):
+        """What it's for, or a way to say so."""
+        txt = sb.printable(str(s.get(key) or ""))[:300]
+        return f'<div class="desc">{e(txt)}</div>' if txt else describe(kind, s)
+
+    def details(s):
+        """Under Details: its settings, what's known about it, its other address, Remove."""
         bits = []
         if not s.get("keep"):
             imp = {"important": "Important: people rely on it", "safe-to-stop": "Safe to stop if memory runs short"}.get(
@@ -393,10 +398,11 @@ def servers_section(st, shared, btn, base="", own_public=True, slot=None):
             bits.append(f"Project {e(sb.printable(str(s['project']))[:60])}")
         if s.get("by"):
             bits.append("Made by " + e(sb.printable(str(s["by"]))[:40])
-                        + (f" with {e(sb.printable(str(s['agent']))[:30])}" if s.get("agent") else "")
-                        + (f", {e(sb.printable(str(s['created']))[:16])}" if s.get("created") else ""))
-        return out + (f'<div class="sub">{" · ".join(bits)}</div>' if bits else "") + switches(s)
-
+                        + (f" with {e(sb.printable(str(s['agent']))[:30])}" if s.get("agent") else ""))
+        if s.get("port"):
+            bits.append(f"Port {e(str(s['port']))}")
+        return (switches(s) + (f'<div class="sub">{" · ".join(bits)}</div>' if bits else "")
+                + private_link(s.get("port"), own_public) + remove(s))
 
     def state(s):
         stt = str(s.get("state") or "?")
@@ -405,18 +411,20 @@ def servers_section(st, shared, btn, base="", own_public=True, slot=None):
         return f'<span class="dot {cls}"></span>{e(stt)}'
 
     def link(port, public_path=None, public=True):
-        """The public link (behind the same login as this page) when there's a public site, with the
-        Tailscale address as secondary text; else just the Tailscale link."""
+        """The public link (behind the same login as this page) when there's a public site; else the Tailscale one."""
         port = str(port or "")
         if not port.isdigit():
             return ""
+        u = f"{PUBLIC}{public_path or '/p/' + port}/" if PUBLIC and public else f"http://{box_ip()}:{port}/"
+        return (f'<div class="sub"><a href="{e(u)}" target="_blank" rel="noopener">{e(u)}</a>'
+                + (" <span class='mut'>(Tailscale)</span>" if PUBLIC and not public else "") + "</div>")
+
+    def private_link(port, public=True):
+        """Under Details, next to a public link: the same server straight over Tailscale."""
+        if not (PUBLIC and public and str(port or "").isdigit()):
+            return ""
         u = f"http://{box_ip()}:{port}/"
-        tail = f'<a href="{e(u)}" target="_blank" rel="noopener">{e(u)}</a>'
-        if not PUBLIC or not public:
-            return tail + (" <span class='mut'>(Tailscale)</span>" if PUBLIC else "")
-        pu = f"{PUBLIC}{public_path or '/p/' + port}/"
-        return (f'<a href="{e(pu)}" target="_blank" rel="noopener">{e(pu)}</a>'
-                f' <span class="mut">· <a href="{e(u)}" target="_blank" rel="noopener" class="mut">private link (Tailscale)</a></span>')
+        return f'<div class="sub">On your devices with Tailscale: <a href="{e(u)}" target="_blank" rel="noopener">{e(u)}</a></div>'
 
     out = [card_head("servers", "Your servers"), slot("servers")]
     mine = st.get("servers")
@@ -434,15 +442,15 @@ def servers_section(st, shared, btn, base="", own_public=True, slot=None):
                 if isinstance(s, dict) and SERVER_RE.fullmatch(str(s.get("name", "")))]
         rows.sort(key=lambda r: (r[1]["rank"], r[1]["made"] or 9e9, str(r[0]["name"])))
 
-        def why(f):
-            """The short line that says why it's near the top: how long it has run, memory, a hackathon."""
+        def why(s, f):
+            """One line: what it uses, how old it is, and why it's near the top."""
             bits = []
-            if f["group"] == "running" and f["made"]:
-                bits.append(f"Running · made {e(ago_text(f['made']))}")
-            elif f["made"]:
-                bits.append(f"Made {e(ago_text(f['made']))}")
             if f["mem"]:
                 bits.append(f"{e(size(f['mem']))} of memory")
+            if f["made"]:
+                bits.append(f"Made {e(ago_text(f['made']))}")
+            if s.get("keep"):
+                bits.append("Protected")
             if f["hack"]:
                 bits.append("<span class='pill warn'>Made during hackathon mode</span>")
             return f'<div class="sub">{" · ".join(bits)}</div>' if bits else ""
@@ -453,18 +461,16 @@ def servers_section(st, shared, btn, base="", own_public=True, slot=None):
                      for k, _ in SRV_FILTERS}
             out.append("<div class='srvbar'><div class='seg' role='group' aria-label='Show'>" + "".join(
                 f'<a href="#servers" data-sf="{k}" class="{"on" if k == "all" else ""}">{e(t)} {count[k]}</a>'
-                for k, t in SRV_FILTERS if count[k] or k == "all") + "</div>"
-                "<div class='seg' role='group' aria-label='Sort'>" + "".join(
-                f'<a href="#servers" data-so="{k}" class="{"on" if k == "look" else ""}">{e(t)}</a>'
-                for k, t in SRV_SORTS) + "</div></div>")
+                for k, t in SRV_FILTERS if k == "all" or 0 < count[k] < len(rows)) + "</div>"
+                "<label class='srvsort' hidden>Sort <select data-so autocomplete='off'>" + "".join(
+                f'<option value="{k}">{e(t)}</option>' for k, t in SRV_SORTS) + "</select></label></div>")
         out.append('<div class="srv" data-sortable>' + "".join(
             f'<div class="item" data-name="{e(str(s["name"]).lower())}" data-group="{f["group"]}" '
             f'data-made="{f["made"]}" data-mem="{f["mem"]}" data-hack="{int(f["hack"])}" '
             f'data-desc="{int(f["desc"])}" data-rank="{f["rank"]}"><div><b>{e(s["name"])}</b> <span class="sub">· '
-            f'{state(s)}{" · port " + e(str(s["port"])) if s.get("port") else ""}</span>'
-            + '</div>' + why(f)
-            + facts(s) + f'<div class="sub">{link(s.get("port"), public=own_public)}</div>{acts("serve", s)}'
-            '</div>'
+            f'{state(s)}</span></div>'
+            + about("serve", s, "about") + link(s.get("port"), public=own_public) + why(s, f) + acts("serve", s, details(s))
+            + '</div>'
             for s, f in rows) + "</div>"
             "<p class='mut' data-srv-empty hidden style='margin:0'>None of your servers match.</p>"
             f"<script>{SRV_JS}</script>")
@@ -491,20 +497,18 @@ def servers_section(st, shared, btn, base="", own_public=True, slot=None):
     def who_when(by, ts):
         return (f"{e(str(by))} · {e(ago_text(ts))}" if by and ts else e(str(by or "?")))
 
+    public = sb.cfg_bool(CFG, "SHARED_PUBLIC_LINKS")
     out.append('<div class="srv">' + "".join(
-        f'<div class="item"><div><b>{e(s["name"])}</b> <span class="sub">· {state(s)}'
-        f'{" · port " + e(str(s["port"])) if s.get("port") else ""}</span></div>'
-        + (f'<div class="desc">{e(sb.printable(str(s["desc"]))[:300])}</div>' if s.get("desc") else describe("shared", s))
-        + f'<div class="sub">{link(s.get("port"), "/s/" + s["name"], sb.cfg_bool(CFG, "SHARED_PUBLIC_LINKS"))}</div>'
-        f'<div class="sub">made by {who_when(s.get("created_by"), s.get("created"))}'
-        + (f'<br>last changed by {who_when(s.get("updated_by"), s.get("updated"))}' if s.get("updated_by") else "")
-        + f'</div><div class="sub">Its code is in the group\'s folder <code>{e(CFG.get("SHARED_DIR") or "/srv/shared")}/{e(s["name"])}</code>; your agent can change it.'
-        f'</div>{acts("shared", s, group=True)}</div>' for s in group) + "</div>")
-    out.append("<p class='sub' style='margin:12px 0 0'>Everyone in the group can start, stop and restart these. "
-               + ("Their links open for anyone with an account here, after signing in."
-                  if PUBLIC and sb.cfg_bool(CFG, "SHARED_PUBLIC_LINKS") else
-                  "Their links work from devices on Tailscale (anyone can change their code, so they stay off the "
-                  "public site).") + "</p>")
+        f'<div class="item"><div><b>{e(s["name"])}</b> <span class="sub">· {state(s)}</span></div>'
+        + about("shared", s, "desc") + link(s.get("port"), "/s/" + s["name"], public)
+        + acts("shared", s, f'<div class="sub">Made by {who_when(s.get("created_by"), s.get("created"))}'
+               + (f' · Last changed by {who_when(s.get("updated_by"), s.get("updated"))}' if s.get("updated_by") else "")
+               + (f' · Port {e(str(s["port"]))}' if s.get("port") else "")
+               + f'</div><div class="sub">Your agent can change its code: <code>{e(CFG.get("SHARED_DIR") or "/srv/shared")}/{e(s["name"])}</code></div>'
+               + private_link(s.get("port"), public), group=True) + "</div>" for s in group) + "</div>")
+    out.append("<p class='sub' style='margin:12px 0 0'>" + ("Links open for anyone with an account here, after signing in."
+                                                            if PUBLIC and public else
+                                                            "Links work from devices on Tailscale.") + "</p>")
     return "".join(out) + end
 
 

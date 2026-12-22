@@ -820,13 +820,14 @@ class Boxes(unittest.TestCase):
         sbwebmachines.peers_tick()  # the next poll: nothing piles up, the dead box is asked again
         page = sbwebmachines.machines_section(owner=True)
         cards = {m.group(1): m.group(0) for m in re.finditer(r'<div class="mach card"><div class="mh"><h3>([a-z]+)</h3>'
-                                                              r'.*?(?=<div class="mach card">|<p class=\'sub\'>Numbers)', page, re.S)}
-        self.assertEqual(list(cards), ["here", "dead", "good", "old"])
+                                                              r'.*?(?=<div class="mach card">|<p class=\'sub\'>These numbers)', page, re.S)}
+        self.assertEqual(list(cards), ["dead", "here", "good", "old"])  # the one with a problem first
         self.assertIn("(this machine)", cards["here"])
         self.assertIn("Offline", cards["dead"])
         self.assertIn("It doesn&#x27;t answer", cards["dead"])
         self.assertIn("Online", cards["good"])
-        self.assertIn("0.5 <small>of 8", cards["good"])
+        self.assertNotIn("agent session", cards["good"])  # an older treehouse doesn't say how many
+        self.assertRegex(page, "<b>(here|good)</b> has the most room for new agent work")
         self.assertIn('href="http://100.64.0.3:3773"', cards["good"])
         self.assertNotIn("javascript:", page)
         self.assertIn("older treehouse", cards["old"])
