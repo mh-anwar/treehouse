@@ -170,7 +170,7 @@ def rooms():
     if len(w.boxes) < 2:
         return {me_box(): 1.0}
     rows = [r for r in w.numbers(here, []) if r["data"]]
-    room = sbplace.rooms(rows, w.speeds(), sbplace.pending(sbplace.read_log(HOME), time.time()), sbmulti.PENDING_CORES)
+    room = sbplace.rooms(rows, w.speeds(), sbplace.pending(sbplace.sent(HOME), time.time()), sbmulti.PENDING_CORES)
     return {r["name"]: 0.0 if sbbalance.peer_reasons(CFG, sbbalance.peer_signals(r["data"])) else room[r["name"]]
             for r in rows}
 
@@ -199,7 +199,8 @@ def problems_tick(now=None):
         if not key:
             break
         if room is None:
-            room = {m: r for m, r in rooms().items() if m in up}
+            got = rooms()   # a machine that answered over SSH but not in time with its numbers comes last
+            room = {m: got.get(m, 0.0) for m in up}
         out = hand_over(problems[key], room, [r["machine"] for r in runs if r["key"] == key])
         if out.get("machine"):   # counts now; the machine's own list replaces this once it answers
             st["machines"].setdefault(out["machine"], {"problems": [], "runs": []})["runs"].append(

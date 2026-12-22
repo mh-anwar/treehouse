@@ -33,6 +33,7 @@ class Threads(unittest.TestCase):
     def setUp(self):
         sbtestenv.load_box()
         self.b = b = importlib.import_module("sbboxproblems")
+        self.real_rooms = b.rooms
         self.home = tempfile.mkdtemp(dir=sbtestenv.TMP)
         self.t3, self.asked, self.remote, self.lists = [], [], [], {}
         self.answer = {"ok": True, "thread": "t-far"}
@@ -90,6 +91,24 @@ class Threads(unittest.TestCase):
         self.has({"oakbox": entries(BACKUPS, "oakbox", self.now)})
         with mock.patch.object(self.b, "rooms", lambda: {"birchbox": 9.0, "oakbox": 9.0, "elmbox": 0.5}):
             self.assertEqual(self.tick()["machine"], "elmbox")
+
+    def test_the_balancers_own_numbers_are_read_as_it_writes_them(self):
+        """rooms() for real, on made-up answers: a start the balancer just made counts against that machine."""
+        import sbplace
+        rows = [{"name": m, "data": {"ncpu": 8, "load1": 0.5, "load5": 0.5, "mem": 20, "mem_total_b": 32 << 30,
+                                     "mem_avail_b": 25 << 30}} for m in BOXES]
+        with mock.patch.object(sbplace.World, "here", lambda w: "birchbox"), \
+                mock.patch.object(sbplace.World, "numbers", lambda w, here, skip: rows), \
+                mock.patch.object(sbplace.World, "speeds", lambda w: {}):
+            before = self.real_rooms()
+            state = os.path.join(self.home, sbplace.STATE_REL)
+            os.makedirs(os.path.dirname(state), exist_ok=True)
+            with open(state, "w") as f:
+                json.dump({"sent": [{"ts": self.now, "to": "oakbox", "n": 3}]}, f)
+            after = self.real_rooms()
+        self.assertEqual(set(before), set(BOXES))
+        self.assertLess(after["oakbox"], before["oakbox"])
+        self.assertEqual(after["elmbox"], before["elmbox"])
 
     def test_a_machine_that_cant_is_passed_over(self):
         self.has({"oakbox": entries(BACKUPS, "oakbox", self.now)})
