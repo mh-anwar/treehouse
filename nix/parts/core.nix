@@ -305,6 +305,8 @@ lib.mkIf cfg.enable (lib.mkMerge [ {
   services.udev.extraRules = ''
     KERNEL=="kvm|vhost-net|vhost-vsock", MODE="0666"
   '';
+  # `sharedbox-tune apply` writes the machines of BOXES there: one reused connection to each
+  programs.ssh.extraConfig = "Include /etc/ssh/ssh_config.d/*.conf";
   # git: shared servers' code belongs to sbshared, so friends' checkouts there aren't "dubious"; and the speed
   # settings sharedbox-tune writes to /etc/gitconfig elsewhere (lib/sharedbox-tune GIT_SYSTEM_SETTINGS)
   programs.git = {
