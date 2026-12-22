@@ -824,25 +824,10 @@ class Shipped(unittest.TestCase):
         stdlib = {"argparse", "fcntl", "glob", "json", "os", "signal", "subprocess", "sys", "time"}
         self.assertEqual({ln.split()[1].split(".")[0] for ln in imports} - stdlib, set())   # no treehouse module
 
-    def test_install_uninstall(self):
+    def test_install(self):
         inst = self.read("install.sh")
         self.assertIn("sharedbox-wifi-guard; do", inst)
         self.assertIn("enable --now sharedbox-wifi-guard.timer", inst)
-        un = self.read("uninstall.sh")
-        # timers off, then wait for a running tick/check (stop), then lift the standby; the lease file isn't
-        # deleted behind resume's back (it only goes once no radio is blocked)
-        i_off = un.index("sharedbox-wifi-guard.timer")
-        i_stop = un.index("systemctl stop sharedbox-netguard.service sharedbox-wifi-guard.service")
-        i_res = un.index("sharedbox-wifi-guard resume")
-        self.assertLess(i_off, i_stop)
-        self.assertLess(i_stop, i_res)
-        self.assertNotIn("rm -f /var/lib/sharedbox/wifi-standby.json", un)
-        # a radio still blocked after resume: one direct retry, then stop with the checker running again
-        i_check = un.index("if wifi_blocked; then\n    echo \"WARNING")
-        self.assertLess(i_res, i_check)
-        self.assertLess(i_check, un.index("rm -f /etc/systemd/system/sharedbox-*.{service,timer,path}"))
-        self.assertLess(i_check, un.index("rm -rf /usr/lib/sharedbox"))
-        self.assertIn("systemctl enable --now sharedbox-wifi-guard.timer", un)
         # the guard's timer starts before net-guard's
         self.assertLess(inst.index("enable --now sharedbox-wifi-guard.timer"),
                         inst.index("enable --now sharedbox-netguard.timer"))

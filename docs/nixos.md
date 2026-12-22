@@ -395,6 +395,13 @@ changed. A failed test means no release, and GitHub mails whoever set the schedu
 must have at least as new packages: `release.py notes` refuses otherwise. The audit reports packages older than 3 weeks,
 whatever the reason (no release, updates off, a held update).
 
+**Removing treehouse.** First, as each account: `python3 -I /usr/lib/sharedbox/sbhooks.py remove` (treehouse's hooks in
+its Claude Code settings call programs that go away). Then take the module and `services.treehouse` out of the
+configuration and switch with `nixos-rebuild` (`treehouse-switch` goes too). Accounts, homes, `/etc/sharedbox` and
+`/var/lib/sharedbox` stay. Left over and safe to delete: `/etc/systemd/system.attached` (it
+also holds the group servers' units), `/usr/lib/sharedbox`, `/usr/share/sharedbox` and the links to them in `/usr/local/bin` and `/usr/local/sbin`. The module also set up the
+network, SSH, firewall and boot, so the configuration must cover those before treehouse goes.
+
 ## 7. Moving an existing treehouse machine onto NixOS
 
 For a machine that runs treehouse on Debian/Ubuntu today, possibly far away. Nothing is wiped, nothing is

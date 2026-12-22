@@ -308,7 +308,7 @@ sampled whenever asked; a state older than the calm window, from another boot (`
 back) is dropped and the current sample is judged alone. Other machines are judged by the same rules, sized to them.
 
 **Install.** `/usr/local/bin/box _balance-hook` in each account's `~/.claude/settings.json` (skel and `sync_hooks` add it
-once through lib/sbhooks.py; uninstall.sh takes it out again). Its matcher gains new tools by itself unless the user
+once through lib/sbhooks.py; `python3 -I /usr/lib/sharedbox/sbhooks.py remove`, run as that account, takes it out again). Its matcher gains new tools by itself unless the user
 changed it. Codex gets the same hook from `/etc/codex/requirements.toml` (etc/codex-requirements.toml, NixOS module):
 a hook in a person's own Codex settings only runs after they trusted it by hand, a machine-wide one runs at once.
 

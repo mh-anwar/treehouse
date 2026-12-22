@@ -1,6 +1,6 @@
-"""treehouse's Claude Code hooks in an account's ~/.claude/settings.json: added once, removed at uninstall.
+"""treehouse's Claude Code hooks in an account's ~/.claude/settings.json: added once, removed when treehouse goes.
 
-  python3 -I sbhooks.py remove     (uninstall.sh runs it AS each account) takes treehouse's hooks out again
+  python3 -I sbhooks.py remove     (run AS each account; docs/nixos.md section 6) takes treehouse's hooks out again
 
 Always run as the account itself, never as root on someone's home. The settings file is edited in place of its real
 path, so a ~/.claude/settings.json that is a symlink (dotfiles repos) stays a symlink. Anything that isn't valid JSON

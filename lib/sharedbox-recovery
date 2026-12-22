@@ -1717,15 +1717,6 @@ def cmd_status(cfg, a):
             log(f"{peer}: offline since {rec.hm(p['offline_since'])}" + (" (owner told)" if p.get("alerted") else ""))
 
 
-# ================================================================ teardown (uninstall.sh)
-
-def cmd_teardown(cfg, a):
-    """Remove what setup put in place outside treehouse's own directories (keys and state are kept)."""
-    run(["systemctl", "disable", "sharedbox-recovery-sshd.service"], 30)
-    run(["systemctl", "stop", "--no-block", "sharedbox-recovery-sshd.service", "sharedbox-recovery-watch.timer"], 30)
-    log("remote recovery removed (keys kept in /etc/sharedbox/recovery)")
-
-
 # ================================================================ main
 
 def main():
@@ -1779,7 +1770,6 @@ def main():
     x = s.add_parser("alert")
     x.add_argument("--test", action="store_true")
     x.set_defaults(fn=cmd_alert)
-    s.add_parser("teardown").set_defaults(fn=cmd_teardown)
     a = p.parse_args()
     if a.cmd != "status" and os.geteuid() != 0:
         die("must run as root")

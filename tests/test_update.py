@@ -360,7 +360,7 @@ class Preflight(unittest.TestCase):
     def setUp(self):
         self.root = tempfile.mkdtemp(prefix="sbpre-")
         os.makedirs(os.path.join(self.root, "lib"))
-        for sh in ("install.sh", "uninstall.sh"):
+        for sh in ("install.sh",):
             with open(os.path.join(self.root, sh), "w") as f:
                 f.write("#!/bin/bash\necho ok\n")
         with open(os.path.join(self.root, "lib", "sbx.py"), "w") as f:

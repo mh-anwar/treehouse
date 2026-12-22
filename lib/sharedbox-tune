@@ -836,16 +836,6 @@ def check_mitigations():
     return []
 
 
-def update_grub():
-    import shutil
-    if os.path.exists("/etc/NIXOS"):   # never on NixOS: /boot/grub may be another system's (a machine moved in place)
-        return False
-    for cmd in (["update-grub"], ["grub-mkconfig", "-o", "/boot/grub/grub.cfg"]):
-        if shutil.which(cmd[0]):
-            return subprocess.run(cmd, capture_output=True, text=True).returncode == 0
-    return False
-
-
 # Open files: systemd's default soft limit is 1024, too low for dev servers, file watchers, test runners and big
 # builds ("EMFILE: too many open files"). 65536 is what Docker and most dev setups use; the hard limit stays 524288.
 NOFILE_SOFT, NOFILE_HARD = 65536, 524288
@@ -917,7 +907,6 @@ def check_agent_env():
 # one 15-30 ms; federation and agents make thousands a day). nix/parts/core.nix makes ssh read the file. The
 # keepalive ends a shared connection whose machine went away, so later commands don't hang on it.
 SSH_MUX = "/etc/ssh/ssh_config.d/60-sharedbox-mux.conf"
-PAM_SSHD = "/etc/pam.d/sshd"
 
 
 def ssh_mux_body():
@@ -2273,76 +2262,6 @@ def cmd_apply(a):
             print(f"{getattr(step, '__name__', 'step')}: {e}", file=sys.stderr)
 
 
-REVERT_KEEP = ("sharedbox",)   # under /etc: the owner's settings, which uninstall keeps
-# package conffiles apply rewrites whole: put back with the package's own default (deleting a conffile makes dpkg
-# leave it missing on every later upgrade), while the package is still installed
-REVERT_RESTORE = {"default/earlyoom": ("earlyoom", "# Default settings for earlyoom (put back by treehouse's "
-                                                   "uninstall)\n\n# Options to pass to earlyoom\n"
-                                                   'EARLYOOM_ARGS="-r 3600"\n')}
-PAM_NOUPDATE_RE = re.compile(r"^(session\s+optional\s+pam_motd\.so\s+motd=/run/motd\.dynamic) noupdate\s*$", re.M)
-
-
-def ours(path):
-    """A file `apply` wrote: its first line is treehouse's marker (apt's preference files need "Explanation:")."""
-    try:
-        with open(path, errors="replace") as f:
-            first = f.readline(512)
-    except OSError:
-        return False
-    return first.startswith((MANAGED, "Explanation: " + MANAGED[2:]))
-
-
-def revert(root="/etc", pam=PAM_SSHD, installed=None):
-    """Undo `apply` for uninstall.sh: every file under /etc it wrote (first line MANAGED) goes, except a package's
-    conffile (REVERT_RESTORE), which gets the package's default back, and the login-message edit of /etc/pam.d/sshd
-    is taken back. What the running system already uses (sysctl values, the watchdog, GRUB's menu once rebuilt)
-    goes back to the distro's defaults at the next restart. Returns the paths removed or put back."""
-    import shutil
-    installed = installed or shutil.which
-    gone = []
-    keep = {os.path.join(root, k) for k in REVERT_KEEP}
-    restore = {os.path.join(root, k): v for k, v in REVERT_RESTORE.items()}
-    for d, dirs, files in os.walk(root):
-        dirs[:] = [x for x in dirs if os.path.join(d, x) not in keep and not os.path.islink(os.path.join(d, x))]
-        for n in files:
-            p = os.path.join(d, n)
-            if not os.path.islink(p) and os.path.isfile(p) and ours(p):
-                try:
-                    if p in restore and installed(restore[p][0]):
-                        tmp = p + ".sbtmp"
-                        with open(tmp, "w") as f:
-                            f.write(restore[p][1])
-                        os.chmod(tmp, 0o644)
-                        os.replace(tmp, p)
-                        gone.append(p + " (the package's default put back)")
-                    else:
-                        os.unlink(p)
-                        gone.append(p)
-                except OSError:
-                    pass
-    text = read(pam, None)
-    if text is not None and PAM_NOUPDATE_RE.search(text):
-        new = PAM_NOUPDATE_RE.sub(r"\1", text)
-        tmp = pam + ".sbtmp"
-        with open(tmp, "w") as f:
-            f.write(new + ("" if new.endswith("\n") else "\n"))
-        os.chmod(tmp, 0o644)
-        os.replace(tmp, pam)
-        gone.append(pam + " (login-message edit)")
-    return gone
-
-
-def cmd_revert(a):
-    gone = revert()
-    if any("/grub.d/" in p for p in gone):
-        update_grub()
-    for cmd in (["systemctl", "daemon-reload"], ["udevadm", "control", "--reload"]):
-        subprocess.run(cmd, capture_output=True)
-    for p in gone:
-        print(f"took back {p}")
-    print(f"tuning: {len(gone)} change(s) taken back; the running system follows at the next restart")
-
-
 def main():
     p = argparse.ArgumentParser(prog="sharedbox-tune", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -2362,8 +2281,6 @@ def main():
     x.add_argument("--cmd", default="", help="command to time (default: node -e 0)")
     x.add_argument("--json", action="store_true")
     x.set_defaults(fn=cmd_bench)
-    x = s.add_parser("revert", help="root: take back every file apply wrote (uninstall.sh runs it)")
-    x.set_defaults(fn=cmd_revert)
     a = p.parse_args()
     a.fn(a)
 

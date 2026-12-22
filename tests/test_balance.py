@@ -268,7 +268,7 @@ class HookInstall(unittest.TestCase):
         self.assertTrue(self.h.replace_command(self.home, self.h.BALANCE_HOOK_OLD, self.h.BALANCE_HOOK))
         self.assertEqual(self.pre()[0]["hooks"][0]["command"], self.h.BALANCE_HOOK)
         self.assertFalse(self.h.replace_command(self.home, self.h.BALANCE_HOOK_OLD, self.h.BALANCE_HOOK))
-        self.assertEqual(self.h.remove_ours(self.home), 1)                             # uninstall still finds it
+        self.assertEqual(self.h.remove_ours(self.home), 1)                             # removing still finds it
 
     def test_a_tool_added_later_reaches_an_installed_hook(self):
         old = {"matcher": b.HOOK_MATCHER_OLD, "hooks": [{"type": "command", "command": self.h.BALANCE_HOOK}]}
@@ -297,8 +297,6 @@ class HookInstall(unittest.TestCase):
         src = sbtestenv.box_source()
         self.assertIn("GUARD_HOOK = sbhooks.GUARD_HOOK", src)
         self.assertIn("BALANCE_HOOK = sbhooks.BALANCE_HOOK", src)
-        with open(os.path.join(root, "uninstall.sh")) as f:
-            self.assertIn("sbhooks.py remove", f.read())
 
 
 def touch(path, age_days=0, data="x" * 100):
