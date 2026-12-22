@@ -200,7 +200,30 @@ class Spares(unittest.TestCase):
         self.assertNotIn("wlan0", [g[2] for g in got])
         acts, st = ng.decide_spares(obs(wifi={"wlan0": self.GOOD, "wlan1": self.GOOD}), st, 30_000, CFG)
         self.assertEqual([a[0] for a in acts], ["spare_back"])
-        self.assertEqual(st["spares"]["wlan1"], {"worked": 30_000})
+        for t in range(30_000, 30_000 + 3660, 60):
+            _, st = ng.decide_spares(obs(wifi={"wlan1": self.GOOD}), st, t, CFG)
+        self.assertEqual(st["spares"]["wlan1"], {"worked": 33_600})      # worked for an hour: it starts afresh
+
+    def test_one_that_hangs_again_and_again_isnt_replugged_for_ever(self):
+        def day(works_for):
+            """A day of an adapter that hangs until it is re-plugged, and again `works_for` minutes later."""
+            st, resets, works_until = {"boot_id": "b1"}, 0, 0
+            for minute in range(24 * 60):
+                ok = minute < works_until
+                acts, st = ng.decide_spares(obs(wifi={"wlan0": self.GOOD, "wlan1": self.GOOD if ok else self.HUNG}),
+                                            st, 10_000 + minute * 60, CFG)
+                if "spare_reset" in [a[0] for a in acts]:
+                    resets, works_until = resets + 1, minute + 1 + works_for
+            return resets
+        self.assertEqual(day(2), 3)             # never steady: three tries, then it is left and reported
+        self.assertGreater(day(120), 5)         # two good hours each time: every hang is a new one
+
+    def test_only_its_own_supplicant_is_restarted(self):
+        ran = []
+        with mock.patch.multiple(ng, WPA_CONF=__file__, run=lambda cmd, t=30: ran.append(cmd) or (0, "")):
+            ng.act_spare("wifi_fix", "wlan1", {"wifi": {"wlan0": self.GOOD, "wlan1": self.HUNG}})
+        self.assertIn(["systemctl", "restart", "sharedbox-wifi@wlan1.service"], ran)
+        self.assertFalse([c for c in ran if "wlan0" in " ".join(c) or c[:2] == ["networkctl", "reload"]])
 
     def test_an_adapter_that_isnt_usb_is_only_restarted(self):
         got, _ = self.run_for(3600, obs(wifi={"wlan0": self.GOOD, "wlan1": {"ok": False, "usb": ""}}))

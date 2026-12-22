@@ -18,7 +18,7 @@ once per NET_GUARD_REBOOT_EVERY_HOURS (6), never while a system update runs; the
 A spare: a Wi-Fi adapter without a connection while another link carries the machine. It is brought back so it can take
 over: its supplicant is restarted after NET_GUARD_RESTART_MIN (5) and then every 30 min, and a USB one that still hangs
 5 minutes later is re-plugged in software (some drivers can't wake their chip any more and say so for ever), 3 times
-at most until it works again. Never the adapter that carries the traffic: that is looked at again right before. One
+at most until it has worked for an hour. Never the adapter that carries the traffic: that is looked at again right before. One
 that worked before and stays down is on record (`spares` in the state) and becomes a problem in the hourly check.
 
 Machines wake each other: while another treehouse machine (BOXES) is online and on the same LAN, its network
@@ -75,6 +75,7 @@ LEARN_EVERY_S = 60 * 60         # how often an online peer's LAN address is look
 REPEAT_RESTART_S = 15 * 60      # while still down, networkd/tailscaled are restarted again this often
 WIFI_FIX_EVERY_S = 30 * 60      # background repair of a spare Wi-Fi adapter while another link carries the box
 SPARE_RESETS = 3                # re-plugs of a spare that stays down; more won't help (out of range, broken)
+SPARE_STEADY_S = 60 * 60        # it counts as working again after this long; one that keeps hanging isn't re-plugged for ever
 SPARE_FORGET_S = 30 * 86400     # a spare that last worked longer ago than this isn't one any more
 HISTORY = 30                    # actions kept in the state file
 FALLBACK_WINDOW_S = 6 * 3600    # standbys that ended because something failed, counted over this long...
@@ -464,7 +465,7 @@ def decide(obs, st, now, cfg):
 def decide_spares(obs, st, now, cfg):
     """(actions, new state) for Wi-Fi adapters without a connection while the machine is online: each such one is a
     spare, whatever the others do. Actions: (wifi_fix | spare_reset, adapter, detail). st["spares"]: {adapter: {"worked":
-    when it last did, "down": since, "fixed": last repair, "resets"}}."""
+    when it last did, "down": since, "fixed": last repair, "resets", "up": since, while the resets still count}}."""
     st = dict(st)
     old, new, acts, wifi = st.get("spares") or {}, {}, [], obs.get("wifi") or {}
     online = obs["path_ok"] and obs["ts"] != "down" and not (st.get("wifi_standby") or {}).get("on")
@@ -476,13 +477,19 @@ def decide_spares(obs, st, now, cfg):
         if w["ok"]:
             if s.get("down") and s.get("fixed"):
                 acts.append(("spare_back", n, f"connected again after {dur(now - s['down'])}"))
+            up = s.get("up") or now
             new[n] = {"worked": now}
+            if s.get("resets") and now - up < SPARE_STEADY_S:
+                new[n].update(up=up, resets=s["resets"], boot=s.get("boot"))
             continue
         new[n] = s
-        if not online or st.get("boot_id") != s.get("boot"):    # an outage of the machine, or a start, has its own steps
-            s.update(down=None, fixed=0, resets=0, boot=st.get("boot_id"))
-            if not online:
-                continue
+        if s.get("boot") != st.get("boot_id"):
+            s.update(down=None, resets=0, boot=st.get("boot_id"))
+        if not online:              # an outage of the machine has its own steps
+            s["down"] = None
+            continue
+        if not s.get("down"):
+            s.update(fixed=0, up=None)
         s["down"] = s.get("down") or now
         down = now - s["down"]
         if not cfg["t2"] or down < cfg["t2"]:
