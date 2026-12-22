@@ -149,7 +149,7 @@ def cmd_me(a):
         import sbmulti
         peers = [sbmemove.Peer(n, d, sbmulti.SSH_OPTS, a.account) for n, d in sorted(projects_peers().items())]
         try:
-            said = (sbmemove.remove(HOME, me_who(), peers, a.account, a.yes) if a.remove_original else
+            said = (sbmemove.compare(HOME, me_who(), peers, a.account) if a.compare else
                     sbmemove.move(HOME, me_box(), me_who(), peers, a.check, a.links, a.account, a.again,
                                   say=lambda t: print(t, file=sys.stderr, flush=True)))
             emit({"ok": True, "message": said}, a.json)

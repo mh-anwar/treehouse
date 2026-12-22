@@ -227,8 +227,7 @@ def build_parser():
     x.add_argument("--links", action="store_true", help="move: copy links that point outside ~/me as they are")
     x.add_argument("--account", default="", help="move: the account on the main machine, when you have two")
     x.add_argument("--again", action="store_true", help="move: copy everything once more, into another new folder")
-    x.add_argument("--remove-original", action="store_true", help="move: delete what is the same on the main machine now")
-    x.add_argument("--yes", action="store_true", help="move --remove-original: only after the person said yes")
+    x.add_argument("--compare", action="store_true", help="move: are the originals and the copy the same now? Changes nothing")
     x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_me)
     s.add_parser("_me-key").set_defaults(fn=cmd_me_key)
     x = s.add_parser("_me-move"); x.add_argument("op"); x.add_argument("arg", nargs="?", default="")  # another of your machines

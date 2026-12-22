@@ -46,8 +46,8 @@ class Box:
     def move(self, *others, **kw):
         return M.move(self.home, self.name, self.who(), [Peer(b) for b in others], say=lambda t: None, **kw)
 
-    def remove(self, *others, **kw):
-        return M.remove(self.home, self.who(), [Peer(b) for b in others], **kw)
+    def compare(self, *others, **kw):
+        return M.compare(self.home, self.who(), [Peer(b) for b in others], **kw)
 
 
 class Peer:
@@ -355,8 +355,6 @@ class Move(unittest.TestCase):
         got = self.moved(self.new, self.old)               # what came from there goes along: it may have changed since
         with open(os.path.join(got, os.path.basename(first), "a.txt")) as f:
             self.assertEqual(f.read(), "A")
-        with self.assertRaises(M.Stop):                     # the main machine's own files are never "originals to remove"
-            self.old.remove(self.new, yes=True)
         self.assertTrue(os.path.exists(os.path.join(self.old.me, "a.txt")))
 
     def test_a_clock_at_1970(self):
@@ -369,52 +367,53 @@ class Move(unittest.TestCase):
             sbme.ingest(b.home, b.name)
         self.assertTrue(os.path.exists(os.path.join(got, "a.txt")) and os.path.exists(os.path.join(self.old.me, "a.txt")))
 
-    # ---------- removing the originals ----------
+    # ---------- comparing again ----------
 
-    def test_remove_needs_a_yes_and_the_same_copy(self):
+    def test_compare(self):
         self.old.put("d/a.txt", "A")
         self.old.put("b.txt", "B")
-        os.link(os.path.join(self.old.me, "b.txt"), os.path.join(self.old.me, "b2.txt"))
-        self.refused("no note", fn=self.old.remove, yes=True)
+        self.refused("no note", fn=self.old.compare)
         got = self.moved()
-        self.refused("--yes", fn=self.old.remove)
-        self.new.up = False
-        self.refused("No main machine", fn=self.old.remove, yes=True)
-        self.new.up = True
-        for p, text in ((os.path.join(got, "b.txt"), "B"), (os.path.join(self.old.me, "b.txt"), "B")):
-            with open(p, "w") as f:
-                f.write("changed")
-            self.refused("not the same", "b.txt", fn=self.old.remove, yes=True)
-            with open(p, "w") as f:
-                f.write(text)
+        a, b = snap(self.old.me), snap(self.new.me)
+        self.assertIn("All the same right now: 2 files", self.old.compare(self.new))
+        self.assertEqual((snap(self.old.me), snap(self.new.me)), (a, b))
+        self.old.put("b.txt", "C")
         self.old.put("new.txt")
-        self.refused("new.txt", fn=self.old.remove, yes=True)
-        os.unlink(os.path.join(self.old.me, "new.txt"))
-        with open(os.path.join(self.old.me, "b.txt"), "a"):
-            self.refused("open for writing", fn=self.old.remove, yes=True)
+        os.unlink(os.path.join(self.old.me, "d/a.txt"))
+        said = self.refused("b.txt: different", "new.txt: only here", "d/a.txt: only on oakbox", fn=self.old.compare)
+        self.assertEqual(len(said.splitlines()), 4)
         os.rename(got, got + "x")
-        self.refused("any more", fn=self.old.remove, yes=True)
-        os.rename(got + "x", got)
-        there = snap(self.new.me)
-        self.assertIn("Removed here: 3 files", self.old.remove(self.new, yes=True))
-        self.assertEqual(M.own(self.old.me)[0], [])
-        self.assertTrue(os.path.exists(sbme.db_path(self.old.home)))
-        self.assertEqual(snap(self.new.me), there)
+        self.refused("any more", fn=self.old.compare)
 
-    def test_remove_stops_at_a_file_that_just_changed(self):
-        self.old.put("a.txt")
+    def test_mounts(self):
+        """Read from the kernel's own list, in a namespace of its own where there may be one."""
+        p = os.path.join(self.tmp, "mountinfo")
+        me = os.path.realpath(self.old.me)
+        with open(p, "w") as f:
+            for at in ("/", me, me + "2/x", me + r"/my\040disk", me + "/raw/claude"):
+                f.write(f"36 35 98:0 /r {at} rw,noatime master:1 - ext4 /dev/root rw\n")
+        self.assertEqual(M.mounts(self.old.me, p), ["my disk", "raw/claude"])
+        self.old.put("my disk/a.txt")
+        real = M.mounts
+        with mock.patch.object(M, "mounts", lambda top: real(top, p)):
+            self.refused("mounted", "my disk")
+            self.refused("mounted", check=True)
         self.moved()
-        real = M.contents
+        if subprocess.run(["unshare", "-rm", "true"], capture_output=True).returncode == 0:
+            out = subprocess.run(["unshare", "-rm", "sh", "-c", 'mount --bind "$1" "$2/my disk" && exec "$3" -c '
+                                  '"import sys; sys.path.insert(0, sys.argv[1]); import sbmemove; sbmemove.survey(sys.argv[2])" "$4" "$2"',
+                                  "sh", self.new.me, me, sys.executable, os.path.dirname(M.__file__)], capture_output=True, text=True)
+            self.assertIn("mounted", out.stderr)
 
-        def late(top, found, flush=False):
-            out = real(top, found, flush)
-            if top == self.old.me:
-                self.old.put("a.txt", "newer")
-            return out
-        with mock.patch.object(M, "contents", late), self.assertRaises(M.Stop):
-            self.old.remove(self.new, yes=True)
-        with open(os.path.join(self.old.me, "a.txt")) as f:
-            self.assertEqual(f.read(), "newer")
+    def test_a_repository_whose_files_are_elsewhere(self):
+        subprocess.run([*GIT, "init", "-q", os.path.join(self.old.me, "repo")], check=True)
+        for to, stops in ((os.path.join(self.old.me, "repo"), True), ("../../../else", True), ("..", False)):
+            subprocess.run([*GIT, "config", "--file", os.path.join(self.old.me, "repo/.git/config"), "core.worktree", to], check=True)
+            with self.subTest(to):
+                if stops:
+                    self.refused("repo/.git/config -> " + to, "--links")
+                else:
+                    self.moved()
 
     def test_over_ssh(self):
         """The real Peer, with an `ssh` that runs the command in the other home, and a `box` that answers there."""
@@ -444,7 +443,7 @@ print(json.dumps(sbmemove.answer({self.new.home!r}, who, *sys.argv[2:])))
             args = (self.old.home, "birchbox", self.old.who(), [M.Peer("oakbox", "oakbox", ["-o", "BatchMode=yes"], "ada")])
             said = M.move(*args, account="ada", say=lambda t: None)
             self.assertIn("Copied and compared", said)
-            self.assertIn("Removed here: 1 file,", M.remove(args[0], args[2], args[3], account="ada", yes=True))
+            self.assertIn("All the same", M.compare(args[0], args[2], args[3], account="ada"))
             self.assertIsNone(M.Peer("oakbox", "oakbox").call("no-such", "a", "b", "c"))
         with open(os.path.join(self.new.me, self.arrived()[0], "d", odd)) as f:
             self.assertEqual(f.read(), "A")

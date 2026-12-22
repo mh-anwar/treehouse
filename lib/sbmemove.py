@@ -8,8 +8,8 @@ Nothing here changes, hides or deletes a file by itself, and nothing runs by its
    nothing here may have changed since step 1. That makes a database and its -wal, or a Git repository, one consistent copy
    without opening them (opening a database can change it).
 4. Only then it loses the ".unfinished", and a note next to the originals says where the copy is.
-Stopped anywhere, the originals are as they were and the copy still says .unfinished. `--remove-original` is the only thing that
-deletes: after a yes, file by file, what a new comparison found on the main machine too. Stdlib only.
+Stopped anywhere, the originals are as they were and the copy still says .unfinished. `--compare` reads both sides again. Nothing
+here deletes: between the main machine's answer and a delete here its copy could go, and there may be no backup. Stdlib only.
 """
 
 import errno
@@ -179,24 +179,43 @@ def _shipped(p):
         return False
 
 
+def mounts(top, table="/proc/self/mountinfo"):
+    """Folders and files under `top` where something else is mounted. A device number doesn't show a bind mount; this does."""
+    top = os.fsencode(os.path.realpath(top)) + b"/"
+    with open(table, "rb") as f:
+        at = [re.sub(rb"\\([0-7]{3})", lambda m: bytes([int(m[1], 8)]), x.split()[4]) for x in f]
+    return sorted({os.fsdecode(p[len(top):]) for p in at if p.startswith(top)})
+
+
 def elsewhere(me, found):
-    """(links, Git files) that point at something the copy won't have, or have it written with this machine's paths."""
-    links, git = [], []
+    """Links and Git files that point at something the copy won't have, or have it written with this machine's paths."""
+    away = []
+
+    def note(rel, base, to):
+        at = os.path.normpath(os.path.join(base, to))
+        if os.path.isabs(to) or at != "." and at not in found:
+            away.append(f"{rel} -> {to}")
     for rel, st in found.items():
-        p, name = os.path.join(me, rel), os.path.basename(rel)
+        p, (folder, name) = os.path.join(me, rel), os.path.split(rel)
         if stat.S_ISLNK(st.st_mode):
-            to = os.readlink(p)
-            if os.path.isabs(to) or os.path.normpath(os.path.join(os.path.dirname(rel), to)) not in found:
-                links.append(f"{rel} -> {to}")
-        elif stat.S_ISREG(st.st_mode) and (name == ".git" or rel.endswith("objects/info/alternates")
-                                          or re.search(r"(^|/)worktrees/[^/]+/gitdir$", rel)):
+            note(rel, folder, os.readlink(p))
+        elif stat.S_ISREG(st.st_mode):
+            alternates = rel.endswith("objects/info/alternates")
+            worktree = re.search(r"(^|/)worktrees/[^/]+/gitdir$", rel)
+            config = name in ("config", "config.worktree") and os.path.join(folder, "HEAD") in found
+            if not (name == ".git" or alternates or worktree or config):
+                continue
             with open(p, errors="replace") as f:
-                for to in f.read(1 << 16).splitlines():
-                    to = to.removeprefix("gitdir: ")
-                    base = os.path.dirname(rel) if name == ".git" else rel.removesuffix("/info/alternates")
-                    if os.path.isabs(to) or name != "gitdir" and os.path.normpath(os.path.join(base, to)) not in found:
-                        git.append(f"{rel} -> {to}")
-    return links, git
+                text = f.read(1 << 16)
+            if config:                             # core.worktree: the repository's files are somewhere else
+                for to in re.findall(r'(?:^|\])[ \t]*worktree[ \t]*=[ \t]*"?([^"\n]+)', text, re.I | re.M):
+                    note(rel, folder, to.strip())
+                continue
+            for to in text.splitlines():
+                to = to.removeprefix("gitdir: ")
+                if not worktree or os.path.isabs(to):
+                    note(rel, rel.removesuffix("/info/alternates") if alternates else folder, to)
+    return away
 
 
 def survey(me, links=False):
@@ -206,6 +225,10 @@ def survey(me, links=False):
     if not os.path.isdir(me):
         return {}, []
     names, left = own(me)
+    mounted = [m for m in mounts(me) if any((m + "/").startswith(n + "/") or n.startswith(m + "/") for n in names)]
+    if mounted:
+        raise Stop("Nothing was changed. Something else is mounted at these places in ~/me, so what is in them isn't in ~/me "
+                   "itself. Unmount it, or copy it yourself:", mounted)
     found, bad = look(me, names)
     if any(n.startswith(sbme.RAW_DIR + "/") for n in names):
         found[sbme.RAW_DIR] = os.lstat(os.path.join(me, sbme.RAW_DIR))
@@ -227,7 +250,7 @@ def survey(me, links=False):
         raise Stop("Nothing was changed. These can't be copied as they are; put them right or move them out of ~/me first:", bad)
     if busy:
         raise Stop("Nothing was changed. A program has these open for writing (`lsof FILE` names it). Close it, then try again:", busy)
-    away = sum(elsewhere(me, found), [])
+    away = elsewhere(me, found)
     if away and not links:
         raise Stop("Nothing was changed. These point at something that won't be in the copy, or by a path of this machine, so they "
                    "may not work there. To copy them as they are, add --links:", away)
@@ -379,7 +402,8 @@ def move(home, here, who, peers, check=False, links=False, account="", again=Fal
     except OSError as e:
         return f"{said} The note about it couldn't be written here ({e.strerror}). The originals are still here.{rest}"
     return (f"{said} The originals are still here, with a note next to them; what you change here from now on isn't in the copy. "
-            f"To remove the originals, after a clear yes: box me move --remove-original.{rest}")
+            "To compare both again: box me move --compare. `box me clean` doesn't look into these files: old agent history among "
+            f"them still holds every password that was in it, now in both places.{rest}")
 
 
 def mark(me, machine, folder):
@@ -393,58 +417,25 @@ def mark(me, machine, folder):
     sync(me)
 
 
-def remove(home, who, peers, account="", yes=False):
-    """Delete the originals whose exact copy is on the main machine right now. One difference anywhere:
-    nothing is deleted. Raises Stop."""
+def compare(home, who, peers, account=""):
+    """Whether the originals and their newest copy on the main machine are the same now. Raises Stop with the differences."""
     me = os.path.join(home, sbme.ME_DIR)
     peer, _ = target(peers, who, account)
     folder = (notes(me, peer.name) or [""])[-1]
     if not folder:
-        raise Stop(f"Nothing was removed. There is no note here of a copy on {peer.name}. Copy first: box me move.")
+        raise Stop(f"There is no note here of a copy on {peer.name}. Copy first: box me move.")
     if os.path.lexists(os.path.join(me, folder)):
-        raise Stop(f"Nothing was removed. ~/me/{folder} is here too, so {peer.name} may have the very same ~/me.")
+        raise Stop(f"~/me/{folder} is here too, so {peer.name} may have the very same ~/me: comparing says nothing.")
     found, _ = survey(me, links=True)
-    if not found:
-        return "There is nothing of your own left in ~/me here."
-    git = elsewhere(me, found)[1]
-    if git:
-        raise Stop("Nothing was removed. These Git repositories have parts outside ~/me; remove them yourself:", git)
-    shut = [n for n, st in found.items() if stat.S_ISDIR(st.st_mode) and st.st_mode & 0o300 != 0o300]
-    if shut:
-        raise Stop("Nothing was removed. These folders are read-only; remove them yourself:", shut)
     theirs = (peer.call("read", folder, timeout=None) or {}).get("files")
     if theirs is None:
-        raise Stop(f"Nothing was removed. {peer.name} doesn't have ~/me/{folder} any more, or stopped answering.")
+        raise Stop(f"{peer.name} doesn't have ~/me/{folder} any more, can't read all of it, or stopped answering.")
     try:
         ours = contents(me, found)
     except OSError as e:
-        raise Stop(f"Nothing was removed. Something is changing in ~/me: {e}") from None
-    # folders by kind only: their mode is no reason to keep one, and rmdir never takes a full one
-    differ = [n for n, x in ours.items() if (theirs.get(n) or [""])[:1 if x[0] == "folder" else 4] != x[:1 if x[0] == "folder" else 4]]
+        raise Stop(f"Something is changing in ~/me: {e}") from None
+    differ = [n + (": only here" if n not in theirs else f": only on {peer.name}" if n not in ours else ": different")
+              for n in ours.keys() | theirs.keys() if ours.get(n) != theirs.get(n)]
     if differ:
-        raise Stop(f"Nothing was removed. These are not the same in ~/me/{folder} on {peer.name} (changed or moved on one side "
-                   "since the copy):", differ)
-    if not yes:
-        raise Stop(f"Nothing was removed. {size(found)} here are the same in ~/me/{folder} on {peer.name}. Removing them leaves that "
-                   "copy as the only one. After a clear yes from the person, add --yes.")
-    gone = 0
-    for rel, st in found.items():
-        p = os.path.join(me, rel)
-        if stat.S_ISDIR(st.st_mode):
-            continue
-        try:       # without the last part: removing one of two names of a file changes the other's ctime
-            ok = stamp(os.lstat(p))[:-1] == stamp(st)[:-1] and (stat.S_ISLNK(st.st_mode) or not in_use(p))
-            if ok:
-                os.unlink(p)
-        except OSError:
-            ok = False
-        if not ok:
-            raise Stop(f"Stopped: {printable(rel)} is in use or just changed. Removed before it: {gone}, now only on "
-                       f"{peer.name} in ~/me/{folder}. The rest is still here.")
-        gone += 1
-    for rel in sorted((n for n, st in found.items() if stat.S_ISDIR(st.st_mode)), key=len, reverse=True):
-        try:
-            os.rmdir(os.path.join(me, rel))
-        except OSError:
-            pass                                   # something new in it: it stays
-    return f"Removed here: {size(found)}. The copy is on {peer.name} in ~/me/{folder}."
+        raise Stop(f"Not the same here and in ~/me/{folder} on {peer.name}:", differ)
+    return f"All the same right now: {size(found)}, here and in ~/me/{folder} on {peer.name}."
