@@ -892,7 +892,8 @@ The owner gets a message only for an emergency, or for a decision only they can 
 - When the main machine itself is dead, nobody can reach the owner's phone: the Telegram bot runs there. `box problems
   standby NAME` (on the main machine; off by default, ask the owner first) gives one other machine a copy of the bot's
   sign-in, readable only by root there. It then sends one message per outage, adds later trouble and "back" to that same
-  message, and never reads the bot's chats. `box problems standby` shows it, `box problems standby off` deletes the copy (on a machine that is off: once it is back).
+  message, and never reads the bot's chats. `box problems standby` shows it, `box problems standby off` deletes the copy
+  (on a machine that is off: once it is back).
 - It uses the agent and model of `box crash agent`. Crashes in treehouse itself stay in their own thread (`box help crashes`).
 
 @@ guard

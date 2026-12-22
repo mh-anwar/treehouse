@@ -942,7 +942,8 @@ def phone_say(cfg, kind, title, text, about):
 
 
 def close_down_messages(owner, about):
-    """The machine is back: the messages that said it was down are done, instead of one more message."""
+    """The machine is back: the messages that said it was down are done, instead of one more message. Only those: a
+    sign-in over recovery SSH or a failing disk there is still news."""
     import sbmsg
     root = sbmsg.mail_root()
     done = sbmsg.root_done(owner, root)
@@ -950,7 +951,8 @@ def close_down_messages(owner, about):
     for m in sbmsg.list_dir(os.path.join(root, owner)):
         b = m.get("brief") if isinstance(m.get("brief"), dict) else {}
         if m["id"] not in done and m.get("from") == sbmsg.SYSTEM_SENDER and b.get("via") == "sharedbox-recovery" \
-                and b.get("machine") == about:
+                and b.get("machine") == about \
+                and str(m.get("title")).startswith((f"{about} is down", f"{about} didn't come back")):
             over.append(m["id"])
     if over:
         sbmsg.mark_done(owner, over[:200], root=root)

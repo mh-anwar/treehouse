@@ -191,6 +191,18 @@ class Route(Base):
         self.assertEqual(self.deliver("elmbox", "birchbox", {}, standby=""), ([], 1))
         self.assertEqual(self.deliver("elmbox", "birchbox", {}, level="normal", kind="back"), ([], 1))
 
+    def test_back_closes_only_what_said_it_was_down(self):
+        import sbmsg
+        r, done = load_recovery(), []
+        rows = [{"id": t, "title": t, "from": sbmsg.SYSTEM_SENDER, "brief": {"via": "sharedbox-recovery", "machine": m}}
+                for t, m in (("oakbox is down", "oakbox"), ("oakbox didn't come back from its restart", "oakbox"),
+                             ("Someone signed in to oakbox", "oakbox"), ("elmbox is down", "elmbox"))]
+        self.patch(sbmsg, "list_dir", lambda d: rows)
+        self.patch(sbmsg, "root_done", lambda o, root: set())
+        self.patch(sbmsg, "mark_done", lambda o, ids, root: done.extend(ids))
+        r.close_down_messages("ada", "oakbox")
+        self.assertEqual(done, [x["id"] for x in rows[:2]])
+
     def test_only_the_main_machine_may_choose_and_kinds_are_fixed(self):
         r = load_recovery()
         self.patch(r, "me", lambda cfg: "oakbox")
