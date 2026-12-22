@@ -64,6 +64,7 @@ RETRY_WINDOW = 1800       # the same call again within this: the moved one faile
 PREPARE_EVERY = 3600      # bringing a missing project to a machine is tried at most this often
 PENDING_FULL, PENDING_GONE = 180, 600   # a start counts as PENDING_CORES for 3 minutes, then fades until 10
 WARM_ROOM = 0.5           # installed dependencies are worth staying for while this share of the cores is free
+DISK_FREE = 15            # % of a machine's disk: with less, sessions from elsewhere (checkouts, dependencies) don't go there
 READ_ROLES = ("research", "review", "test")   # delegates whose result is their answer, not files in the checkout
 TOOLS = ("delegate_task", "t3_thread_launch", "create_threads")
 WARM_DIRS = ("node_modules", ".venv", "venv", "target", "vendor")
@@ -817,7 +818,8 @@ def _place(event, w, store, now):
     speeds, struggling = w.speeds(), w.struggling()
     cores = next(r["data"].get("ncpu") or 0 for r in rows if r["name"] == here)
     fit = {r["name"] for r in rows if r["name"] != here
-           and not sbbalance.peer_reasons(w.cfg, sbbalance.peer_signals(r["data"]))}
+           and not sbbalance.peer_reasons(w.cfg, sbbalance.peer_signals(r["data"]))
+           and (r["data"].get("disk_free") is None or r["data"]["disk_free"] >= DISK_FREE)}
     login = (target.get("modelSelection") or {}).get("instanceId") if launch else target.get("providerInstanceId")
     logins = [login or (th["model"] or {}).get("instanceId")]
     if tool == "create_threads":

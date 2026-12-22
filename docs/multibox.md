@@ -257,7 +257,7 @@ minutes by this account (each counts as a core for 3 minutes, then fades until 1
 only for clearly more room (1.5x and one core). The choice and its count are one step under a lock, so starts at the same
 moment see each other and spread. So on a calm 8-core machine with an idle 24-core one, the first
 starts go to the big one, later ones spread. A machine past its limits (struggling, below) sends work to any machine
-with room and receives none. A shared delegate leaves installed dependencies behind, so it only moves once less than
+with room and receives none, and neither does one with less than 15% of its disk free. A shared delegate leaves installed dependencies behind, so it only moves once less than
 half of this machine's cores are free.
 
 **What stays here:** a machine the caller named by id; a task that names a machine, says "this machine", uses a

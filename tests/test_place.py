@@ -156,6 +156,9 @@ class Place(unittest.TestCase):
         self.stays("no T3 link", FakeWorld(links={}), task="x", now=2000.0)
         self.stays("signed in", FakeWorld(), now=2000.0, target={"providerInstanceId": "codex"})
         self.stays("didn't say", FakeWorld(info={}), now=2000.0)
+        self.assertEqual(self.go(FakeWorld(data={"birchbox": box(8), "oakbox": box(24, disk_free=9.0),
+                                                 "elmbox": box(16, disk_free=40.0)}), task="z", now=2000.0)[0]["to"], "elmbox")
+        self.state.clear()
         struggling = box(24, psi_mem=40)
         self.assertEqual(self.go(FakeWorld(data={"birchbox": box(8), "oakbox": struggling, "elmbox": box(16)}),
                                  task="y", now=2000.0)[0]["to"], "elmbox")
