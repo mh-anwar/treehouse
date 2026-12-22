@@ -1012,7 +1012,7 @@ def cmd_reboot(cfg, a):
             # agents have been checked again and the restart command is about to run
             g = run_gate([gate, "restart-gate", "--why", why, "--phase", "wait"])
             if g == GATE_REFUSE:
-                sb.log_event("reboot_skipped", None, why="recovery gate")
+                sb.log_event("reboot_skipped", None, why="another machine was restarting, or the startup check found a problem")
                 print("not restarting: see sharedbox-recovery status")
                 return
             if g != 0:
@@ -1025,15 +1025,17 @@ def cmd_reboot(cfg, a):
         # that answered at once changed nothing: the wait above still holds.)
         why_not = after_gate_wait(start, uids) if time.time() - gate_start > GATE_QUICK_S else ""
         if why_not:
-            sb.log_event("reboot_skipped", None, why=why_not)
             print(f"not restarting tonight: {why_not}")
-            return missed_night(cfg) if "mid-turn" in why_not else None
+            if "mid-turn" in why_not:
+                return missed_night(cfg)
+            sb.log_event("reboot_skipped", None, why=why_not)
+            return
         # "back by" now, fresh: a machine that waited for its agents must not let the next one start while it's
         # still up (it would then go down while that one is down)
         try:
             g = run_gate([gate, "restart-gate", "--why", why, "--phase", "announce"])
             if g == GATE_REFUSE:
-                sb.log_event("reboot_skipped", None, why="recovery gate")
+                sb.log_event("reboot_skipped", None, why="another machine was restarting, or the startup check found a problem")
                 print("not restarting: another machine started its restart meanwhile (sharedbox-recovery status)")
                 return
             announced = g == 0
