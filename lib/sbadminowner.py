@@ -360,6 +360,15 @@ def backup_peer(cfg, me, frm, args, by):
     return sbbackupauto.answer_peer(backup_module().this(), cfg, me, frm, args, by)
 
 
+def backup_password(by):
+    """The owner's dashboard: the password of this machine's own backup drive, to keep somewhere else."""
+    import sbbackupauto
+    try:
+        return {"ok": True, "secret": sbbackupauto.show_pass(backup_module().this(), by)}
+    except (ValueError, OSError) as e:
+        return {"ok": False, "error": str(e)}
+
+
 def tune_service(op, unit, by):
     """`box tune disable|enable NAME` (owner only, after the owner said yes): a service from sharedbox-tune's
     fixed list of ones a server rarely needs. Never anything else; reversible with enable; logged."""

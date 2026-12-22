@@ -39,6 +39,7 @@ def load(name, path):
 bk = load("sbbackup_test", os.path.join(LIB, "sharedbox-backup"))
 tune = load("sbtune_backup", os.path.join(LIB, "sharedbox-tune"))
 sb = bk.sb
+import sbproblems  # noqa: E402
 bk.auto.estimate = lambda paths, patterns: 1000   # never walk this machine's homes
 bk.auto.free_total = lambda p: (500 << 30, 1000 << 30)   # nor go by how full its disk is
 
@@ -1394,10 +1395,10 @@ class TuneCheck(unittest.TestCase):
         with open(sb.CONF_PATH, "w") as f:
             f.write(text)
 
-    def test_off_is_an_owner_suggestion(self):
-        self.conf("BACKUP_DIR=\n")
-        r = tune.check_backup()[0]
-        self.assertEqual((r["ok"], r["kind"]), (False, "owner"))
+    def test_off_or_waiting_is_nothing_to_report(self):
+        for conf in ("BACKUP_DIR=\n", "BACKUP_AUTO=off\n", "BACKUP_AUTO=on\n"):
+            self.conf(conf)
+            self.assertEqual(tune.check_backup(), [], conf)
 
     def test_recent_ok_and_stale_or_failing(self):
         self.conf("BACKUP_DIR=/mnt/b/restic\n")
@@ -1522,6 +1523,19 @@ class BackupAlert(unittest.TestCase):
         self.assertEqual(state(locked_since=now - 3600, **locked), [])
         self.assertEqual(state(last_ok=now - 8 * 3600, locked_since=now - 3600, **locked)[0][0], "red")
         self.assertEqual(health.backup_problems({"BACKUP_DIR": ""}, now), [])
+        # a day without one is an emergency whatever the reason, once a machine that was off has had time to catch up
+        old = state(last_ok=now - 25 * 3600, last_try=now - 25 * 3600, error="")
+        self.assertRegex(old[0][1], sb.EMERGENCY_RE)
+        self.assertEqual(health.backup_problems({"BACKUP_DIR": "/mnt/b"}, now, up_days=0.01), [])
+        first = state(last_ok=now - 8 * 3600, last_try=now, error="x")   # the same problem all along, for its agent
+        self.assertEqual(*[sbproblems.classify(p[0][1], "birchbox", "ada") for p in (first, old)])
+        bad = state(last_ok=now - 60, last_try=now - 60, error="", repo="/mnt/b", test={"repo": "/mnt/b", "ok": False})
+        self.assertRegex(bad[0][1], sb.EMERGENCY_RE)
+        self.assertEqual(sbproblems.classify(bad[0][1], "birchbox", "ada")["kind"], "backup-test")
+        self.assertEqual(state(last_ok=now - 60, last_try=now - 60, error="", repo="/mnt/c",
+                               test={"repo": "/mnt/b", "ok": False}), [])   # of a place no longer used
+        for off in ({"BACKUP_DIR": "", "BACKUP_AUTO": "off"}, {"BACKUP_DIR": "", "BACKUP_AUTO": "on"}):
+            self.assertEqual(health.backup_problems(off, now), [])
 
 
 if __name__ == "__main__":

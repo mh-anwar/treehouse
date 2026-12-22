@@ -55,6 +55,7 @@ DASHBOARD = {
     "running-stop-any": "running", "serve-set": "serve", "serve-describe": "serve", "shared-describe": "shared",
     "running-ok": "running", "project-keep": "projects", "issues": "issue", "friend-suspend": "friends",
     "friend-resume": "friends", "friend-remove": "friends", "invite-revoke": "friends",
+    "backup-password": "backup",  # `box backup` says where the password is; the password itself only shows on the page
     "power": "power",  # Turn on / Turn off: box power, box wake NAME, box shutdown NAME
     "janitor": "janitor", "janitor-item": "janitor",  # Cleanup: box janitor act on|off, box janitor keep|stop ID
 }

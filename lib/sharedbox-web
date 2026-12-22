@@ -71,6 +71,7 @@ OWNER_ACTIONS = ("serve-ctl", "serve-logs", "shared-ctl", "shared-logs", "runnin
                  "serve-describe", "shared-describe", "running-ok", "project-keep", "issues",  # finish a job in place
                  "friend-suspend", "friend-resume", "friend-remove", "invite-revoke",  # the Friends tab
                  "power",  # the Machines tab's Turn on / Turn off
+                 "backup-password",  # Home's "Needs you": the password of this machine's own backup drive
                  "janitor", "janitor-item")  # the Settings tab's Cleanup switch; the Servers tab's Keep / Stop
 
 
@@ -375,6 +376,8 @@ class Handler(BaseHTTPRequestHandler):
             return answer(res, _view="hackathon")
         if action == "boost":  # everyone: root raises this account's memory limit for a few hours if there's room
             return answer(root("boost", user=name), _view="boost")
+        if who.get("owner") and action == "backup-password":
+            return answer(root("backup-password"), _view="backup-password")
         if who.get("owner") and action == "self-update":
             return answer(root("self-update"), _view="request-update")
         if action == "running-stop":  # the Running card's Stop (root and `box _portal` check the key again)

@@ -12,6 +12,7 @@ import time
 import urllib.error
 import urllib.request
 
+import sbbackupauto
 import sbcommon as sb
 import sbcheckq
 import sbpower
@@ -73,6 +74,7 @@ def box_summary():
     d["t3_target"] = str(t3s.get("target") or sb.t3_box_version())
     d["t3_accounts"] = {n: {"v": str(r.get("version") or ""), "s": str(r.get("state") or "")}
                         for n, r in (t3s.get("accounts") or {}).items() if isinstance(r, dict)}
+    d["backup"] = sbbackupauto.line(sb.load_config(), sb.read_json(os.path.join(sb.STATE_DIR, "backup.json"), {}) or {}, now)
     _box_cache[:] = [now, d]
     return d
 
@@ -122,6 +124,8 @@ def clean_summary(d):
     for k in ("dashboard", "t3"):
         u = d.get(k)
         out[k] = safe_url(u) if isinstance(u, str) and len(u) <= 300 else ""
+    b = d.get("backup")
+    out["backup"] = b if isinstance(b, str) and re.fullmatch(r"Backups: [A-Za-z0-9 ,-]{1,150}", b) else ""
     c = d.get("checks")
     out["checks"] = ({k: int(c[k]) for k in ("slots", "holding", "waiting")}
                      if isinstance(c, dict) and all(isinstance(c.get(k), int) and not isinstance(c.get(k), bool)
@@ -509,6 +513,8 @@ def machines_section(owner=False, allowed=None, names=None, links=None, btn=None
             ver = f"treehouse version <code>{e(d['version'])}</code>" if d.get("version") else ""
             about = (goto, ver, f"address {e(ip)}" if ip else "", next_restart() if here else "")
             extra = "<div class='mf sub'>" + " · ".join(x for x in about if x) + "</div>"
+            if d.get("backup"):
+                extra += f"<div class='mf sub'>{e(d['backup'])}</div>"
             extra += t3_versions_line(d, names)
         body = (f'<div class="ms">{cpu}{mem}{disk}</div>'
                 f'<div class="mw"><span class="sub">Using it now:</span> {who}</div>') if st["state"] == "online" else ""

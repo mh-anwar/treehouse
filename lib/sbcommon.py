@@ -1433,6 +1433,7 @@ DIGEST = os.path.join(STATE_DIR, "digest.jsonl")
 # service it restarted, an install for one account) is routine.
 EMERGENCY_RE = re.compile(
     r"disk almost full|filesystem errors|SMART health|exploited right now|Cloudflare usage|"
+    r"no backup for over 24 hours|test restore of the backups|"
     r"didn't come back|couldn't recover|can't recover|is unreachable|data loss|needs a person", re.I)
 
 

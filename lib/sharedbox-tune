@@ -2025,7 +2025,7 @@ CHECKS += [check_kvm, check_mitigations, check_sata_lpm, check_nic,
            check_firmware, check_console_blank, check_pci_pm]
 
 
-# Backups (lib/sharedbox-backup, BACKUP_DIR): an owner choice, since it needs a second drive.
+# Backups (lib/sharedbox-backup, BACKUP_DIR). Off is a setting like any other: nothing to report.
 BACKUP_STATE = "/var/lib/sharedbox/backup.json"
 
 
@@ -2038,9 +2038,7 @@ def check_backup(now=None):
     except Exception:
         return []
     if not repo:
-        return [finding("backups", False, "off", "hourly, to a folder on a second drive (BACKUP_DIR)",
-                        "a dead drive takes every account's unpushed work, the settings and the databases' folders "
-                        "with it; any spare drive in the machine is enough", "owner")]
+        return []
     try:
         with open(BACKUP_STATE) as f:
             st = json.load(f)
@@ -2059,6 +2057,11 @@ def check_backup(now=None):
         why = "an hourly copy of homes and settings on another machine"
     out = [finding("backups", ok, f"last {last}" + (f"; failing: {st['error']}" if st.get("error") else ""),
                    f"hourly to {where}", why, "treehouse")]
+    t = st.get("test") or {}
+    if t.get("ok") is False and t.get("repo") == st.get("repo"):
+        out.append(finding("backup test restore", False, f"failed: {t.get('error')}",
+                           "a sample comes back the same every week", "a backup that can't be restored is none",
+                           "treehouse"))
     if st.get("prune_error"):
         out.append(finding("backup pruning", False, f"failing: {st['prune_error']}", "old snapshots forgotten daily",
                            "without it the backup only grows until the drive is full", "treehouse"))
