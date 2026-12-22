@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import shutil
 import tempfile
 import unittest
 
@@ -167,6 +168,23 @@ class SyncAndScript(unittest.TestCase):
         self.assertEqual(argv[-2:], ["/p/", "u@h:rel/"])
         self.assertNotIn("--exclude=/.git", m.rsync_argv("/p", True, "u@h", "rel", with_git=True))
         self.assertIn("--exclude=node_modules", m.rsync_argv("/p", False, "u@h", "rel"))
+
+    @unittest.skipUnless(shutil.which("rsync"), "needs rsync")
+    def test_a_file_saved_twice_in_one_second_is_copied_again(self):
+        """The same size and the same second: the other machine would check the older one."""
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        os.makedirs(d + "/p")
+        argv = m.rsync_argv(d + "/p", True, "u@h", "rel")
+        i = argv.index("-e")
+        argv = [*argv[:i], *argv[i + 2:-1], d + "/far/"]       # to a folder here, without ssh
+        for text, ns in (("ver=1", 10**18 + 100), ("ver=2", 10**18 + 9 * 10**8)):
+            with open(d + "/p/v.py", "w") as f:
+                f.write(text)
+            os.utime(d + "/p/v.py", ns=(ns, ns))
+            subprocess.run(argv, check=True)
+            with open(d + "/far/v.py") as f:
+                self.assertEqual(f.read(), text)
 
     def test_prep_key_changes_with_lockfile(self):
         d = tempfile.mkdtemp()
