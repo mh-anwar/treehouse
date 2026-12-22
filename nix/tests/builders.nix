@@ -89,9 +89,10 @@ pkgs.testers.runNixOSTest {
     with subtest("the other machine deletes what nothing needs before its disk fills"):
         old = oakbox.succeed("echo leftover > /tmp/leftover && nix-store --add /tmp/leftover").strip()
         oakbox.sleep(6)
-        rc, out = build("tidy")
+        # Nix deletes alongside a build and stops when it ends
+        rc, out = build("tidy", "--argstr run 'sleep 20; echo built > \\$out'")
         assert rc == 0 and "treehouse-nix@100.64.0.2" in out, out
-        oakbox.wait_until_fails(f"test -e {old}", timeout=60)
+        oakbox.fail(f"test -e {old}")
 
     with subtest("a build with network access stays on the machine it was asked on"):
         rc, out = build("fetch", "--arg extra '{ outputHash = builtins.hashString \\\"sha256\\\" \\\"built\\\\n\\\"; outputHashAlgo = \\\"sha256\\\"; }'")
