@@ -180,6 +180,22 @@ class Place(unittest.TestCase):
         w.info["oakbox"]["projects"] = {}
         self.stays("don't have its project", w, task="third")
 
+    def test_a_machine_that_couldnt_take_the_project_leaves_the_turn_to_the_next(self):
+        """Its folder of that name held something else: every start then stayed on a full machine, hour after hour."""
+        w = FakeWorld()
+        for n in w.info:
+            w.info[n]["projects"] = {}
+        self.stays("oakbox has more room and is getting a copy", w)
+        self.state["cant"] = {"oakbox:github.com/ada/shop": 1000.0}
+        self.stays("elmbox has more room and is getting a copy", w, task="b")
+        self.assertEqual([a[1] for a, _ in w.jobs], ["oakbox", "elmbox"])
+        w.info["elmbox"]["projects"] = {"github.com/ada/shop": "p-elm"}
+        self.assertEqual(self.go(w, task="c")[0]["to"], "elmbox")
+        self.state["cant"]["elmbox:github.com/ada/shop"] = 1000.0
+        w.info["elmbox"]["projects"] = {}
+        self.stays("couldn't get a copy", w, task="d")
+        self.assertEqual(self.go(FakeWorld(), task="e")[0]["to"], "oakbox")       # it has it by now
+
     def test_installed_dependencies_are_only_left_when_this_machine_is_filling_up(self):
         w = FakeWorld(is_warm=True)
         self.stays("dependencies", w, isolation="shared", role="review")
@@ -609,6 +625,9 @@ class RouteInfo(unittest.TestCase):
         self.assertTrue(p.route_prepare(w, "oakbox", {"url": URL}, remote))
         self.assertEqual(got, [{"projects": [{"name": "shop", "url": URL}]}])
         self.assertIn("shop is on oakbox now", p.read_log(self.home)[-1]["why"])
+        self.assertNotIn("cant", p.with_state(self.home)(dict))
+        self.assertFalse(p.route_prepare(w, "oakbox", {"url": URL}, lambda *a: {"results": [{"note": "a different repo"}]}))
+        self.assertEqual(list(p.with_state(self.home)(dict)["cant"]), ["oakbox:github.com/ada/shop"])
         self.assertIsNone(p.route_prepare(w, "laptop", {"url": URL}, remote))
         self.assertIsNone(p.route_prepare(w, "oakbox", {"url": "/srv/x"}, remote))
 
