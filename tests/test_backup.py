@@ -39,6 +39,7 @@ def load(name, path):
 bk = load("sbbackup_test", os.path.join(LIB, "sharedbox-backup"))
 tune = load("sbtune_backup", os.path.join(LIB, "sharedbox-tune"))
 sb = bk.sb
+bk.auto.estimate = lambda paths, patterns: 1000   # never walk this machine's homes
 
 
 def rd(p):

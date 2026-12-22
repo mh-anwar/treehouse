@@ -294,7 +294,7 @@ lib.mkIf cfg.enable (lib.mkMerge [ {
   };
   environment.systemPackages = [ pkg ] ++ (with pkgs; [
     python3 git openssh getent shadow acl util-linux iproute2 procps psmisc lsof curl rsync jq
-    restic smartmontools ethtool iw cloudflared sqlite
+    restic openssl smartmontools ethtool iw cloudflared sqlite
   ]) ++ map (n: lib.attrByPath (lib.splitString "." n) (throw "services.treehouse.extraPackages: no package ${n}") pkgs)
     cfg.extraPackages;
 

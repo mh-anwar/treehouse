@@ -26,7 +26,7 @@ from sbadmintelegram import handle_msg, handle_presence, handle_telegram
 from sbadminpower import POWER_NONCES, power_lock, power_note_hold, power_off_here, power_status_here, power_wake_here
 from sbadminfed import record_here
 from sbadminmain import fed_take_main, main_check_here
-from sbadminowner import FRIENDS_ACTIONS, friends_action
+from sbadminowner import FRIENDS_ACTIONS, backup_peer, friends_action
 from sbadminportal import handle_owner_pair, handle_portal, handle_team
 
 BACKUP_REQ_MAX = 80_000   # `box backup forget` takes up to 1000 snapshot IDs of 64 characters
@@ -446,6 +446,8 @@ def handle_peer_power(cfg, rid, req):
         return fed_take_main(cfg, frm, args, by)
     if op == "record":
         return record_here()
+    if op == "backup":
+        return backup_peer(cfg, me, frm, args, by)
     if op == "hold":
         box = str(args.get("box") or "")
         if box != frm and box not in boxes:

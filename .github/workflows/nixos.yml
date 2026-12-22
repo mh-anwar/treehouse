@@ -38,3 +38,5 @@ jobs:
         run: nix build -L --no-link .#checks.x86_64-linux.vm-unit-suite
       - name: Nix builds on the other machine (two machines, real federation)
         run: nix build -L --no-link .#checks.x86_64-linux.vm-builders
+      - name: automatic backups between two machines, their test restore, a full drive and a damaged repository
+        run: nix build -L --no-link .#checks.x86_64-linux.vm-backup

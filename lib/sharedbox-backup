@@ -21,6 +21,8 @@ Docker volumes are left out too: a database's files copied while it runs aren't 
 Snapshots kept: 24 hourly, 7 daily, 4 weekly, 3 monthly, per machine (pruned once a day: at 05:00 by the machine
 itself for a folder or sftp; by sharedbox-backup-prune.timer on the machine that serves a rest: repository, which
 also keeps everything from the last 14 days).
+BACKUP_AUTO=on (lib/sbbackupauto.py) finds the place by itself, takes T3's databases as consistent copies, never lets
+a drive fill up and test-restores weekly. Without it, a BACKUP_DIR set by hand is used exactly as before.
 
 Serving (the machine that keeps other machines' backups): BACKUP_SERVE_DIR is a folder on its second drive, one
 repository per machine in it (<dir>/<machine>). rest-server runs as sharedbox-backup-serve.service, as its own
@@ -31,6 +33,7 @@ machine, sorted by when each snapshot arrived (noted every 10 minutes by sharedb
 the date the sending machine wrote into it (see "Pruning is decided here" below).
 
     sharedbox-backup run [--prune]          one backup (the hourly sharedbox-backup.timer)
+    sharedbox-backup test                   test-restore a sample of the newest snapshot now (weekly by itself, below)
     sharedbox-backup status [--json]        last backup, its size, where it goes (as root: the newest snapshot there)
     sharedbox-backup adopt                  take over a hand-made restic setup (/etc/treehouse-backup) if there is one
     sharedbox-backup to [--machine NAME]    use another machine's backup server: its key line on stdin
@@ -53,9 +56,11 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 import urllib.parse
 
 sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", os.path.dirname(os.path.abspath(__file__))))
+import sbbackupauto as auto  # noqa: E402
 import sbcommon as sb  # noqa: E402
 import sbunits  # noqa: E402
 
@@ -95,6 +100,12 @@ REST_URL_RE = re.compile(r"rest:http://(?P<ip>" + sb.BOX_IP_RE.pattern + r"):(?P
 HAND = {"env": "/etc/treehouse-backup/env", "excludes": "/etc/treehouse-backup/excludes",
         "units": ["/etc/systemd/system/treehouse-backup.service", "/etc/systemd/system/treehouse-backup.timer"],
         "script": "/usr/local/sbin/treehouse-backup", "timer": "treehouse-backup.timer"}
+
+
+def this():
+    """This module's functions as they are now, for lib/sbbackupauto.py (its `bk`): sharedbox-admin loads this file
+    without a module name of its own, so nothing could import it."""
+    return types.SimpleNamespace(**globals())
 
 
 def config(cfg=None):
@@ -245,15 +256,15 @@ def load():
         return {}
 
 
-def excludes(repo):
+def excludes(repo, extra=()):
     # the repository itself, and other machines' backups kept here (both on another drive, which --one-file-system
     # already skips; this also holds when someone mounts them inside a backed-up folder)
-    lines = EXCLUDES + ([repo] if repo_kind(repo) == "local" else []) + ([serve_dir()] if serve_dir() else [])
+    lines = EXCLUDES + list(extra) + ([repo] if repo_kind(repo) == "local" else []) + ([serve_dir()] if serve_dir() else [])
     # The sign-ins and repository passwords of the machines kept here only go into a backup on a local drive: in
     # one kept by another machine, that machine's root could read them and open every repository kept here. A
     # kept machine still holds its own password, so the keeper's copy only matters if both are lost.
     if repo_kind(repo) != "local":
-        lines.append(SERVE_ETC)
+        lines += [SERVE_ETC, auto.KEPT_ETC]
     try:
         with open(EXTRA_EXCLUDES) as f:
             lines += [ln.strip() for ln in f if ln.strip() and not ln.startswith("#")]
@@ -264,12 +275,15 @@ def excludes(repo):
 
 def cmd_run(a, cfg=None, run=subprocess.run, now=None):
     cfg = sb.load_config(sb.CONF_PATH) if cfg is None else cfg
-    c = config(cfg)
     now = now or time.time()
+    if auto.on(cfg) and not config(cfg)["repo"]:
+        cfg = auto.find_place(this(), cfg, now, run)
+    c = config(cfg)
     st = load()
     repo = c["repo"]
     if not repo:
-        print("backups are off (BACKUP_DIR is empty)")
+        print("backups are waiting for a place: " + str((st.get("auto") or {}).get("why") or "none found")
+              if auto.on(cfg) else "backups are off (BACKUP_DIR is empty)")
         return 0
     kind = repo_kind(repo)
     if not kind:
@@ -282,6 +296,9 @@ def cmd_run(a, cfg=None, run=subprocess.run, now=None):
         return fail(st, now, "restic isn't installed (re-run the treehouse installer)")
     if kind == "local" and same_drive_as_system(repo):
         return fail(st, now, f"{repo} is on the system drive (or the backup drive isn't mounted)")
+    why = auto.no_room(this(), cfg, st, repo, kind, now)
+    if why:
+        return fail(st, now, why)
     if kind == "local" and not os.path.exists(os.path.join(repo, "config")):
         if os.path.exists(repo) and os.listdir(repo):
             return fail(st, now, f"{repo} holds other files and no restic repository: use an empty folder")
@@ -311,8 +328,9 @@ def cmd_run(a, cfg=None, run=subprocess.run, now=None):
             if r.returncode:
                 return fail(st, now, f"restic init at {repo} failed: {scrub(r.stderr, env).strip()[-200:]}")
         st["made"] = repo
+    live = auto.copy_t3(cfg, run) if auto.on(cfg) else []
     with tempfile.NamedTemporaryFile("w", prefix="sb-backup-excl-", delete=False) as f:
-        f.write("\n".join(excludes(repo)) + "\n")
+        f.write("\n".join(excludes(repo, live)) + "\n")
         excl = f.name
     try:
         paths = [p for p in c["paths"] if os.path.exists(p)]
@@ -335,7 +353,7 @@ def cmd_run(a, cfg=None, run=subprocess.run, now=None):
             continue
         if j.get("message_type") == "summary":
             summary = j
-    st.update(last_ok=int(now), last_try=int(now), error="", repo=repo, kind=kind,
+    st.update(last_ok=int(now), last_try=int(now), error="", repo=repo, sent_to=repo, kind=kind,
               added=summary.get("data_added", 0), files=summary.get("total_files_processed", 0),
               partial=r.returncode == 3)
     st.pop("locked_since", None)
@@ -353,9 +371,32 @@ def cmd_run(a, cfg=None, run=subprocess.run, now=None):
                 sb.log_event("backup_prune_failed", None, why=why)
             st["prune_error"] = why
     save(st)
+    if kind in ("local", "sftp"):
+        auto.share_pass(this(), cfg, st, repo, now)
+        save(st)
+    if auto.on(cfg) and auto.test_due(st, repo, now):
+        auto.restore_test(this(), cfg, st, repo, env, now, run)
+        save(st)
     print(f"backup done: {summary.get('total_files_processed', '?')} files, "
           f"{summary.get('data_added', 0) / 1e6:.0f} MB new")
     return 0
+
+
+def cmd_test(a, run=subprocess.run):
+    cfg, st = sb.load_config(sb.CONF_PATH), load()
+    repo = config(cfg)["repo"]
+    if not repo:
+        print("backups are off")
+        return 0
+    try:
+        env = restic_env(repo)
+    except ValueError as e:
+        print(f"backup: {e}", file=sys.stderr)
+        return 1
+    t = auto.restore_test(this(), cfg, st, repo, env, time.time(), run)
+    save(st)
+    print(auto.test_text(t))
+    return 0 if t.get("ok") and not t.get("skipped") else 1
 
 
 def fail(st, now, why, locked=False):
@@ -376,9 +417,10 @@ def fail(st, now, why, locked=False):
 def status_data(run=subprocess.run, live=None):
     """Where backups go and how the last one went. As root, a rest: or sftp: repository is also asked for this
     machine's newest snapshot there (`remote_last`), so the answer comes from the backup, not this machine's notes."""
-    c, st = config(), load()
-    repo = c["repo"]
-    out = {**st, "on": bool(repo), "repo": repo, "kind": repo_kind(repo) if repo else "", "where": where(repo)}
+    cfg, st = sb.load_config(sb.CONF_PATH), load()
+    repo = config(cfg)["repo"]
+    out = {**st, "on": bool(repo), "repo": repo, "kind": repo_kind(repo) if repo else "", "where": where(repo),
+           "mode": auto.mode(cfg), "line": auto.line(cfg, st), "notes": auto.notes(cfg, st)}
     live = os.geteuid() == 0 if live is None else live
     m = REST_URL_RE.fullmatch(repo)
     if m and live and not reachable(m["ip"], m["port"], timeout=3):
@@ -403,7 +445,7 @@ def fmt(ts):
 def status_text(d):
     lines = []
     if not d["repo"]:
-        lines.append("backups: off (box help backup)")
+        lines.append(d["line"])
     else:
         to = {"local": f"to {d['repo']}", "rest": f"to {d['where']} ({d['repo']})",
               "sftp": f"to {d['repo']}"}.get(d["kind"], f"to {d['repo']} (not an address this understands)")
@@ -417,6 +459,7 @@ def status_text(d):
         if d["kind"] == "rest":
             line += f"; old snapshots are forgotten by {d['where']}"
         lines.append(line)
+    lines += d["notes"]
     sv = d.get("serving")
     if sv:
         if not sv.get("dir"):
@@ -1489,6 +1532,8 @@ def use_remote(line, machine="", run=subprocess.run):
     sb.set_config({"BACKUP_DIR": blob["url"]})
     st = load()
     st.update(error="", repo=blob["url"])
+    if old != blob["url"]:
+        st["sent_to"] = ""   # the first backup there is checked against the room there
     save(st)
     _enable(run, ["sharedbox-backup.timer"], now=True)
     sb.log_event("backup_target_set", None, to=who)
@@ -1504,6 +1549,9 @@ def admin(req, by=None, run=subprocess.run):
     try:
         if op == "status":
             return {"ok": True, **status_data(run, live=True)}
+        if op == "auto":
+            do = auto.switch_all if req.get("all") else auto.switch
+            return {"ok": True, "message": do(this(), bool(req.get("on")), by, run)}
         if op == "serve":
             upd = {}
             if req.get("dir"):
@@ -1590,6 +1638,7 @@ def main():
     x = s.add_parser("status")
     x.add_argument("--json", action="store_true")
     s.add_parser("adopt")
+    s.add_parser("test")
     x = s.add_parser("to")
     x.add_argument("--machine", default="")
     x = s.add_parser("serve")
@@ -1603,7 +1652,7 @@ def main():
             sys.exit(cmd_to(a))
         except ValueError as e:
             sys.exit(f"sharedbox-backup: {e}")
-    sys.exit({"run": cmd_run, "status": cmd_status, "adopt": cmd_adopt, "serve": cmd_serve}[a.cmd](a))
+    sys.exit({"run": cmd_run, "status": cmd_status, "adopt": cmd_adopt, "test": cmd_test, "serve": cmd_serve}[a.cmd](a))
 
 
 if __name__ == "__main__":

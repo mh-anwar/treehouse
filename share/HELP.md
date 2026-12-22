@@ -679,9 +679,35 @@ all` everything; `--json` for scripts. `box machines record NAME` is the same.
 @@ backup
 Every hour the machine backs up homes (T3 worktrees included: unpushed agent work), settings and treehouse's own
 state, without caches, build outputs or Docker data. 24 hourly, 7 daily, 4 weekly and 3 monthly snapshots are kept.
-`box backup` says where they go and when the last one ran (for the owner, also the newest snapshot on the other
-end). The rest is owner only. The backup goes either to a folder on this machine's second drive, or to another of
-the owner's machines:
+`box backup` says whether they are on, where they go, when the last one ran and when a test restore last worked (for
+the owner, also the newest snapshot on the other end). The rest is owner only.
+
+Not included, so a restore doesn't bring it back:
+- Docker volumes and images. Data in a container: dump it into the project folder first (`docker exec NAME pg_dump
+  ...`); the next backup takes the dump.
+- Databases in use elsewhere (Postgres, MySQL, SQLite files a program is writing to) are at best copied as they lie
+  on the disk, and such a copy may not open. Dump those too. T3's own database is the exception: with automatic
+  backups on, a consistent copy is made first and backed up from /var/lib/sharedbox/backup-t3/NAME/statev2.sqlite
+  (put it back as ~/.t3/userdata/statev2.sqlite, with T3 stopped and no -wal or -shm file next to it).
+- Caches, build outputs, node_modules, and anything on other drives.
+
+Automatic backups: `box backup auto on` (`--all`: on every linked machine; `off` turns it off again). New installs
+start with it on; a machine from before this setting stays as it was until someone turns it on.
+- Where to: a second drive in this machine, else a linked machine that has one and also has automatic backups on.
+  Both ends set themselves up; there are no other steps. The drive must be mounted at every start (/etc/fstab; on
+  NixOS `fileSystems`), with a Linux filesystem. A removable drive, a nearly full one and a partition of the drive
+  the files are on are never used. With nowhere to go, `box backup` says why and looks again every hour.
+- Room: the first backup's size is worked out before anything is sent. If it doesn't fit, nothing is sent and
+  `box backup` says so. A tenth of the drive (at least 10 GB) always stays free: a drive that fills up stops the
+  backups.
+- Test restore: every week a sample of files and a copy of T3's database are restored from the newest snapshot into
+  a private folder, compared with the originals and deleted. `box backup` shows the result; a failed one is an
+  urgent alert and is tried again the next day.
+- On, but no backup for over 24 hours: an urgent alert. Off is never an alert.
+- A backup folder set up by hand (below) is kept when automatic backups are turned on or off. To move to a new
+  drive: `box backup to KEEPER` when it is in another machine.
+
+By hand, the backup goes either to a folder on this machine's second drive, or to another of the owner's machines:
 1. On the machine that keeps them (KEEPER; a second drive there is best): `box backup serve --dir FOLDER` (a new
    or empty folder on that drive, apart from KEEPER's own backups). It runs restic's backup server on KEEPER's
    Tailscale address only, using at most 90% of half that drive (or of what is free, if less) for all the
@@ -721,10 +747,16 @@ the owner's machines:
 - Rebuilding a dead MACHINE: install treehouse on the new one under the same name, restore everything on KEEPER
   as above, copy `/home` (and anything else wanted from `/etc`) across with `rsync -a`, then `box backup to KEEPER`
   on it: it carries on in the same repository.
-- The repository password for a folder is in a root-only file on that machine; for another machine, both ends keep
-  it in root-only files. Without it a backup can't be read. KEEPER's copies of the machines' passwords only go into
-  KEEPER's own backup when that is on a local drive, never to another machine (whose root could then open every
-  repository KEEPER keeps).
+- The password: without it a backup can't be read. For a backup on this machine's own second drive it is in a
+  root-only file on the system drive, and every linked machine gets a copy by itself (`box backup` says which), so
+  the drive still opens when the system drive dies: put it in a linked machine and, as root there, `sudo sh -c 'jq -r
+  .passwords[0].password /etc/sharedbox/backup-kept/MACHINE.json | restic -r /mnt/DRIVE/FOLDER --no-lock
+  --password-command /usr/bin/cat snapshots'` (older passwords follow as `passwords[1]`, ...). The same machine
+  installed again under its old name asks for its password by itself. With no linked machine, the owner's dashboard
+  shows it once under "Needs you", to keep in a password manager.
+- For a backup on another machine, both ends keep the password in root-only files. KEEPER's copies of the machines'
+  passwords only go into KEEPER's own backup when that is on a local drive, never to another machine (whose root could
+  then open every repository KEEPER keeps).
 
 @@ projects
 Projects on all the user's machines: the same git repo in the same folder (`~/<name>`) on every machine they have, so the
@@ -892,5 +924,6 @@ never as an argument; the user creates the bot in Telegram with /newbot and send
 secret prompt if your app has one) and `box telegram off`; hackathon mode `box hackathon on --hours N [--users a,b]`
 / `off`; update treehouse `box friends update`; invite `box invite --email E --note "who"`, unused invite links
 `box friends invites [cancel ID]`; friends' requests and accounts `box friends ...`; reboots `box reboot hold|resume`;
+automatic backups `box backup auto on|off [--all]` (`box help backup`);
 turning machines on and off `box power`, `box wake NAME`, `box shutdown NAME` (`box help power`).
 Every other command, one line each: `box help commands`.
