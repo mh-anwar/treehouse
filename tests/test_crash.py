@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sbtestenv  # noqa: E402,F401  (first: shared conf/state for the run)
@@ -36,6 +37,19 @@ def write(p, text):
 
 
 class Key(unittest.TestCase):
+    def test_a_nix_store_path_becomes_the_stable_one(self):
+        # each version has its own store folder: without this the same crash would lose its frame, and so its key
+        here = "/nix/store/abc-treehouse-1/lib/sharedbox"
+        code = compile("def boom():\n    raise ValueError('x')\n", here + "/sbx.py", "exec")
+        ns = {}
+        exec(code, ns)
+        with mock.patch.object(sc, "__file__", here + "/sbcrash.py"):
+            try:
+                ns["boom"]()
+            except ValueError as e:
+                rec = sc.record_from_exception("box", e)
+        self.assertEqual(sc.top_frame(rec["traceback"], "/usr/lib/sharedbox"), "sbx.py:boom")
+
     def test_same_as_the_skill(self):
         self.assertEqual(sc.dedupe_key("clipd", "SIGTERM"), "3c5b0b15b3747fba")  # the skill's own vector
 

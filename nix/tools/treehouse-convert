@@ -701,7 +701,7 @@ def prepare(a):
 
     say("no scheduled restarts while the machine moves (REBOOT_HOLD_UNTIL, 7 days; promote or undo ends it)")
     hold = (datetime.datetime.now() + datetime.timedelta(days=7)).strftime("%Y-%m-%d %H:%M")
-    sh(["python3", "-c", "import sys; sys.path.insert(0, '/usr/lib/sharedbox'); import sbcommon as sb; "
+    sh(["python3", "-I", "-c", "import sys; sys.path.insert(0, '/usr/lib/sharedbox'); import sbcommon as sb; "
         f"sb.set_config({{'REBOOT_HOLD_UNTIL': '{hold}'}}); sb.reboot_hold_reconcile(sb.load_config())"])
 
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")

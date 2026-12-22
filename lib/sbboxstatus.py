@@ -196,7 +196,7 @@ def hackathon_check(fix=False, as_json=False, repo="", quiet=False):
     dests = projects_peers()
     chosen = [n for n in sbprojects.load_choice(HOME)]
     repos = [repo] if repo else chosen
-    lib = os.path.dirname(os.path.abspath(sbhackathon.__file__))
+    lib = sb.LIB_DIR  # asked on the other machines too, so never this version's own folder
     box_bin = os.path.abspath(sys.argv[0])
 
     def envs():

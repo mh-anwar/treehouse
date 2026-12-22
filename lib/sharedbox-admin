@@ -5,7 +5,7 @@ sbadmin*.py module per part; Python keeps those compiled, never this file, so it
 import os
 import sys
 
-sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", "/usr/lib/sharedbox"))
+sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", os.path.dirname(os.path.realpath(__file__))))
 import sbadmincli  # noqa: E402
 
 if __name__ == "__main__":

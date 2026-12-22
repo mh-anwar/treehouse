@@ -78,6 +78,9 @@ def dedupe_key(service, exit_or_exc, frame=""):
 def record_from_exception(service, exc, user="", where=""):
     """The drop record for an exception (its traceback attached)."""
     tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    here = os.path.dirname(os.path.realpath(__file__))
+    if here.startswith("/nix/store/"):  # a folder per version: the stable path, so one crash keeps one key
+        tb = tb.replace(here + "/", "/usr/lib/sharedbox/")
     return {"service": service, "exit": type(exc).__name__, "traceback": tb[-MAX_TEXT:], "where": where,
             "user": user, "ts": int(time.time())}
 
