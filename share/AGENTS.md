@@ -23,7 +23,9 @@ A rule the user wants kept for every agent goes in `~/.sharedbox/rules.md` (`box
 {extras}
 
 ## Tests, type checks and builds
-- Run the narrowest check that proves your change; the full suite once, before you push. Don't write tests that
+- Run the narrowest check that proves your change. The full suite runs once per job, before it's pushed or merged: if
+  another agent gave you your task, test only what you changed and say what you didn't run; if you hand out work, say so
+  in each brief and run it once on the combined result. The project's and the user's own rules win. Don't write tests that
   repeat existing ones; delete throwaway tests before you finish.
 - Checks take turns here: one that prints `[treehouse] ... waits its turn` starts by itself; don't stop, rerun or
   `timeout` it. Anything over a minute goes in your agent's background mode; never poll or `sleep` in the foreground.
