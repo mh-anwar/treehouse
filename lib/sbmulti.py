@@ -677,7 +677,7 @@ def cmd_boxes_login(sb, cfg, user, home, a):
                 break
             time.sleep(3)
     else:
-        out = remote_json(dest, f"box _portal login-start {a.key}", timeout=60)
+        out = remote_json(dest, f"box _portal login-start {a.key}", timeout=90)
         print(login_text(a.on, a.key, out))
         sys.exit(0 if out.get("ok") else 1)
     print(f"{a.key} on {a.on}: " + ("logged in" if out.get("done") else out.get("error", "not yet")))
