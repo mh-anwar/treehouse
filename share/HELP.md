@@ -702,7 +702,7 @@ start with it on; a machine from before this setting stays as it was until someo
   backups.
 - Test restore: every week a sample of files and a copy of T3's database are restored from the newest snapshot into
   a private folder, compared with the originals and deleted. `box backup` shows the result; a failed one is an
-  urgent alert and is tried again the next day.
+  urgent alert and is tried again the next day. It is a sample: damage to a few other files can go unnoticed.
 - On, but no backup for over 24 hours: an urgent alert. Off is never an alert.
 - A backup folder set up by hand (below) is kept when automatic backups are turned on or off. To move to a new
   drive: `box backup to KEEPER` when it is in another machine.

@@ -145,8 +145,9 @@ pkgs.testers.runNixOSTest {
         assert not run(birchbox).get("error")
 
     with subtest("a damaged repository fails the test restore"):
+        # all of its data: a sample can miss damage to a single file
         oakbox.succeed(f"find {KEPT}/machines/birchbox/data -type f | while read -r f; do "
-            "printf damage | dd of=\"$f\" bs=1 seek=100 conv=notrunc status=none; done")
+            "head -c $(stat -c %s \"$f\") /dev/zero | dd of=\"$f\" conv=notrunc status=none; done")
         rc, out = birchbox.execute(f"{BACKUP} test")
         print(out)
         st = state(birchbox)
