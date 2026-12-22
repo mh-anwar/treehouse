@@ -1340,8 +1340,8 @@ def logout_hrefs(browser):
 FRIEND_TAB_PAGES = ["/_box/me", "/_box/me?tab=messages", "/_box/me?tab=history", "/_box/me?tab=servers", "/_box/me?tab=machines",
                     "/_box/me?tab=account"]
 SHOT_PAGES = {
-    "alice": FRIEND_TAB_PAGES + ["/_box/me?tab=history&q=upload", "/_box/me?tab=history&show=prompts",
-                                 "/_box/me?tab=history&chat=" + history_data.CHAT, "/_box/me?tab=history&q=zebra","/_box/me?tab=account&range=7d", "/_box/features"],
+    "alice": FRIEND_TAB_PAGES + ["/_box/me?tab=history&show=prompts",
+                                 "/_box/me?tab=history&chat=" + history_data.CHAT,"/_box/me?tab=account&range=7d", "/_box/features"],
     "bob": ["/_box/me?welcome=1", "/_box/me"],
     "dave": ["/_box/me", "/_box/me?tab=history", "/_box/me?tab=account"],
     "erin": ["/_box/me"],
@@ -1695,12 +1695,16 @@ def history_tab(browser):
     """History: find a chat by its words, read it, copy a prompt that goes on with it, open its thread in T3."""
     s = Session(browser, "alice", "tok-alice", width=390)
     page, where = s.page, "history tab"
-    page.goto(url("/_box/me?tab=history"))
+    got = page.goto(url("/_box/me?tab=history"))
+    if got.headers.get("cache-control") != "no-store":
+        fail("alice", where, f"saved chats may be cached: {got.headers.get('cache-control')}")
     if "reply ok" in page.inner_text("main"):
         fail("alice", where, "shows a chat an agent started")
-    page.locator("#history input[name=q]").fill("upload")
+    page.locator("#history input[name=words]").fill("upload")
     page.locator("#history button", has_text="Search").click()
-    page.wait_for_url("**q=upload**")
+    page.wait_for_url("**w=**")
+    if "upload" in page.url:
+        fail("alice", where, f"the search words are in the address: {page.url}")
     if not page.locator("#history mark").count():
         fail("alice", where, "a search doesn't show where the word is")
     page.locator("#history .ht", has_text="Fix photo upload").click()
@@ -1714,14 +1718,14 @@ def history_tab(browser):
             "/_box/app?thread=" + urllib.parse.quote(history_data.THREAD, safe=""):
         fail("alice", where, "Open in T3 doesn't lead to the thread")
     page.locator("#history a", has_text="Back to the results").click()
-    page.wait_for_url("**q=upload**")
+    page.wait_for_url(lambda u: "chat=" not in u and "&w=" in u)
     page.select_option("#history [name=project]", "shop")
     page.wait_for_url("**project=shop**")
     inspect(s, where)
     page.locator("#history .seg a", has_text="Your prompts").click()
     page.wait_for_url("**show=prompts**")
     page.locator("#history a", has_text="Clear the search").click()  # she never typed that word herself
-    page.wait_for_url(lambda u: "q=" not in u)
+    page.wait_for_url(lambda u: "&w=" not in u)
     page.locator("#history [data-copy]").first.click()
     if page.locator("#history [data-copy]").first.inner_text() != "Copied":
         fail("alice", where, "Copy doesn't say it copied")
@@ -2005,6 +2009,8 @@ def tailnet_view():
         try:
             body = urllib.request.urlopen(f"http://127.0.0.1:{srv.server_port}/me", timeout=60).read().decode()
             acct = urllib.request.urlopen(f"http://127.0.0.1:{srv.server_port}/me?tab=account", timeout=60).read().decode()
+            acct += urllib.request.urlopen(f"http://127.0.0.1:{srv.server_port}/me?tab=history&chat={history_data.CHAT}",
+                                           timeout=60).read().decode()
         finally:
             ACCOUNTS["alice"]["app"] = False
         where = "tailnet /me" + (" (app connected)" if app else "")

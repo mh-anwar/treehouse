@@ -36,6 +36,7 @@ import sbcommon as sb  # noqa: E402
 import sbconnect  # noqa: E402
 import sbrunning  # noqa: E402
 import sbwebcore as core  # noqa: E402
+import sbwebhistory  # noqa: E402
 from sbwebcore import (  # noqa: E402
     ARCHIVE_RE, BRAND, CF, CFG, PROJECT_RE, PUBLIC, SERVER_RE, USER_RE, existing_account, many_machines, plain_ip,
     token_for)
@@ -238,7 +239,7 @@ class Handler(BaseHTTPRequestHandler):
             q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             result, card = flash_get((q.get("r") or [""])[0], who["id"]) if who else (None, "")
             self.send(200, join_page(ip, who, rng=(q.get("range") or ["24h"])[0], tab=(q.get("tab") or [""])[0],
-                                     result=result, card=card, pre=page_query(q)))
+                                     result=result, card=card, pre=page_query(q, who["id"] if who else "")))
         elif path == "/healthz":
             self.send(200, "ok", "text/plain")
         else:
@@ -344,6 +345,8 @@ class Handler(BaseHTTPRequestHandler):
         def refuse(error, view="", code=200):
             return answer({"ok": False, "error": error, **({"_view": view} if view else {})}, code)
 
+        if action == "history-search":  # only picks a page, so it isn't counted as a try
+            return self.redirect(sbwebhistory.search_url("/_box" if ip == "gate" else "", form, who["id"]))
         as_json = form.get("format") == "json"
         force = {"force": True} if form.get("force") else {}
         if as_json and action in ("check", "telegram", "peer-check"):  # the page polls these (a login code, Telegram linking)
@@ -745,7 +748,7 @@ class GateHandler(Handler):
             result, card = flash_get((q.get("r") or [""])[0], who["id"])  # a button's outcome, after post/redirect/get
             return self.send(200, portal_page("gate", who, who["name"], who["rec"], result, welcome="welcome" in q,
                                               rng=(q.get("range") or ["24h"])[0], tab=(q.get("tab") or [""])[0],
-                                              card=card, pre=page_query(q)))
+                                              card=card, pre=page_query(q, who["id"])))
         if kind in ("landing", "logout") and who:  # an old link: whoever is signed in has a dashboard
             return self.redirect("/_box/me")
         if kind == "landing" and arg not in ("/", "/_box/me", "/_box/", "/_box"):

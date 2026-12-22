@@ -250,8 +250,8 @@ details.adv{margin-top:16px;border-top:1px solid var(--line);padding-top:8px}det
 .mwhy{margin:8px 0 0;font-size:14px;color:var(--fg)}
 .mgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(460px,1fr));gap:12px;margin-bottom:12px}.mgrid>.card{margin:0}
 @media(max-width:560px){.mgrid{grid-template-columns:1fr}.mach .ms{gap:16px 12px}.mach .mv small{display:block}
-.tabs{--tp:clamp(4px,calc(6.67vw - 20px),12px);flex-wrap:wrap;overflow:visible;gap:0;margin:0 0 16px!important;padding:0!important}
-.tabs a{padding:0 var(--tp)!important}.tabs a:first-child,.tabs .tsep+a{padding-left:0!important}.tabs a .pill{margin-left:4px}
+.tabs{--tp:clamp(3px,calc(6.67vw - 23px),12px);flex-wrap:wrap;overflow:visible;gap:0;margin:0 0 16px!important;padding:0!important}
+.tabs a{padding:0 var(--tp)!important;font-size:clamp(12.5px,3.4vw,14px)}.tabs a:first-child,.tabs .tsep+a{padding-left:0!important}.tabs a .pill{margin-left:3px;padding:0 5px}
 .tabs .tsep{flex-basis:100%;height:1px;width:auto;margin:0}
 .run .nm>b{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}.run .nm .pill{margin-left:0;margin-right:6px}}
 dl.gloss{margin:4px 0 0}dl.gloss dt{font-weight:600;font-size:14px;margin-top:12px}dl.gloss dd{margin:2px 0 0;font-size:14px;color:var(--mut)}

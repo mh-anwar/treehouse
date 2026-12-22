@@ -3,21 +3,27 @@ no root, no network:
     python3 -m unittest tests.test_history -v"""
 
 import os
+import re
 import sys
 import tempfile
 import time
 import unittest
+import urllib.parse
+from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sbtestenv  # noqa: E402,F401  (first: shared conf/state for the run)
 import history_data  # noqa: E402
+import sbcommon as sb  # noqa: E402
 import sbhistory as h  # noqa: E402
+import sbme  # noqa: E402
 import sbwebhistory as wh  # noqa: E402
 import sbwebcore  # noqa: E402
 import sbwebpages  # noqa: E402
 
 NOW = int(time.time())
+admin = sbtestenv.load_admin()
 
 
 class History(unittest.TestCase):
@@ -109,7 +115,7 @@ class History(unittest.TestCase):
     # ---------- the page ----------
 
     def view(self, **q):
-        ask = wh.query({k: [v] for k, v in q.items()})
+        ask = wh.query({k: [v] for k, v in q.items()} | {"w": [wh.words_put("x", q.get("q", ""))]}, "x")
         return wh.history_section(ask, h.answer(self.home, ask), "/_box", True)
 
     def test_pages(self):
@@ -140,10 +146,84 @@ class History(unittest.TestCase):
             return h.answer(self.home, kw) if action == "history" else {"ok": True, "messages": []}
         with mock.patch.object(sbwebcore, "portal_call", call):
             page = sbwebpages.portal_page("gate", {"id": "x", "cf_jwt": "t", "display": "a", "login": "a"}, "alice", {},
-                                          tab="history", pre=sbwebpages.page_query({"q": ["upload"]}))
+                                          tab="history", pre=sbwebpages.page_query({"w": [wh.words_put("x", "upload")]}, "x"))
         self.assertEqual(sorted(asked), ["history", "msg"])
         self.assertIn("Fix photo upload", page)
         self.assertIn("data-tab='history' class='on'", page)
+
+    def test_every_saved_text_is_escaped(self):
+        bad = "<script>x</script>'\""
+        with tempfile.TemporaryDirectory() as home:
+            history_data.make(home, NOW)
+            con = sbme.connect(sbme.db_path(home))
+            with con:
+                con.execute("UPDATE sessions SET title=?,cwd=?,box=?,agent=? WHERE id=?",
+                            (bad, f"/home/a/{bad.replace('/', '')}", bad, "codex" + bad, history_data.CHAT))
+                con.execute("UPDATE messages SET text=text||' '||? WHERE sid=?", (bad, history_data.CHAT))
+                con.execute("UPDATE tool_calls SET name=?,input=? WHERE sid=?", (bad, bad, history_data.CHAT))
+            con.close()
+            for q in ({}, {"q": "script"}, {"show": "prompts"}, {"chat": history_data.CHAT, "q": bad}, {"project": bad}):
+                ask = wh.query({k: [v] for k, v in q.items()} | {"w": [wh.words_put("x", q.get("q", ""))]}, "x")
+                res = h.answer(home, ask)
+                self.assertTrue(res["ok"], q)
+                self.assertNotIn("<script", wh.history_section(ask, res, "/_box", True), q)
+
+    # ---------- who may read what ----------
+
+    def test_an_account_reads_only_its_own_folder(self):
+        """Another account's chat id is just an unknown id: the reader opens the ~/me of the account it runs as."""
+        with tempfile.TemporaryDirectory() as bob:
+            history_data.make(bob, NOW, chats=False)
+            for op in ("chat", "chats", "prompts"):
+                res = h.answer(bob, {"op": op, "id": history_data.CHAT, "home": self.home, "user": "alice"})
+                self.assertFalse(res.get("items") or res.get("turns"), op)
+            self.assertIn("isn't in your history", h.answer(bob, {"op": "chat", "id": history_data.CHAT})["error"])
+
+    def ask_root(self, req, who=None, friends=None, owner=False, signed_in=True):
+        """(root's answer, the account it ran `box _portal history` as)."""
+        ran = []
+
+        def box_portal(pw, args, input_text=None):
+            ran.append((pw.pw_name, args, input_text))
+            return {"ok": True}
+        cfg = dict(sb.DEFAULTS, CF_OWNER_EMAILS="ada@example.net")
+        with mock.patch.object(sb, "tailscale_whois", return_value=who), \
+                mock.patch.object(sb, "tailscale_ip4", return_value="100.64.0.1"), \
+                mock.patch.object(sb, "friend_users", return_value=friends or {}), \
+                mock.patch.object(admin, "owner_t3_user", return_value=SimpleNamespace(pw_name="ada")), \
+                mock.patch.object(sb, "user_by_email", return_value=(None if owner else "alice", {})), \
+                mock.patch.object(sb, "email_taken", return_value=None), \
+                mock.patch.object(admin, "cf_mode", return_value=True), \
+                mock.patch.object(admin, "cf_email", return_value=None if not signed_in else
+                                  "ada@example.net" if owner else "alice@example.net"), \
+                mock.patch.object(admin.pwd, "getpwnam", side_effect=lambda n: SimpleNamespace(pw_name=n)), \
+                mock.patch.object(admin, "box_portal", box_portal):
+            return admin.handle_portal(cfg, "id", dict({"action": "history", "op": "chats"}, **req)), ran
+
+    def test_a_friend_reads_as_themselves(self):
+        who = {"id": "nAlice", "login": "alice@example.net", "node": "phone"}
+        friends = {"alice": {"ts_id": "nAlice", "status": "active"}, "bob": {"ts_id": "nBob", "status": "active"}}
+        res, ran = self.ask_root({"ip": "100.64.0.8", "ts_id": "nAlice", "id": history_data.CHAT}, who, friends)
+        self.assertEqual((res["ok"], ran[0][0]), (True, "alice"))
+
+    def test_the_public_site_uses_the_signed_in_account(self):
+        for owner, want in ((False, "alice"), (True, "ada")):
+            res, ran = self.ask_root({"cf_jwt": "t", "user": "bob", "name": "bob"}, friends={"alice": {"status": "active"}},
+                                     owner=owner)
+            self.assertEqual((res["ok"], ran[0][0]), (True, want))
+            self.assertNotIn("bob", ran[0][2])  # no field of the request picks the account
+        self.assertFalse(self.ask_root({"cf_jwt": "bad"}, friends={}, signed_in=False)[0]["ok"])
+
+    def test_search_words_stay_out_of_the_address(self):
+        to = wh.search_url("/_box", {"words": "my secret plan", "when": "week", "chat": history_data.CHAT, "token": "t"}, "x")
+        self.assertNotRegex(to, "secret|plan")
+        q = urllib.parse.parse_qs(urllib.parse.urlsplit(to).query)
+        self.assertEqual([wh.query(q, "x")[k] for k in ("q", "when", "id", "op")], ["my secret plan", "week", history_data.CHAT, "chat"])
+        theirs = wh.query(q, "someone else")
+        self.assertEqual((theirs["q"], theirs["lost"]), ("", True))
+        self.assertEqual(wh.query({"q": ["typed in the address"]}, "x")["q"], "")
+        page = wh.history_section(wh.query(q, "x"), h.answer(self.home, wh.query(q, "x")), "/_box", True)
+        self.assertNotRegex("".join(re.findall(r"href='[^']*'", page)), "secret|plan")
 
 
 if __name__ == "__main__":

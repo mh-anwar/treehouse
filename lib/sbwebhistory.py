@@ -3,6 +3,8 @@ person's own ~/me (lib/sbhistory.py), read by `box` running as them; this only d
 
 import html
 import re
+import secrets
+import threading
 import time
 import urllib.parse
 
@@ -17,11 +19,48 @@ THREAD_RE = re.compile(r"t3-thread://v2/([0-9a-f-]{36})/([A-Za-z0-9:._%-]{1,300}
 SHORT = 420   # characters of a prompt the list shows before "Show all of it"
 
 
-def query(q):
+# Search words never go into an address: addresses end up in browser histories and in the logs of whatever carries the
+# request to this site. The form posts them, and the address gets a random code that only this person can turn back.
+WORDS = {}               # code -> (time, who id, words); in memory only
+WORDS_S, WORDS_MAX = 7 * 86400, 5000
+words_lock = threading.Lock()
+
+
+def words_put(who_id, words):
+    words = sb.printable(words).strip()[:200]
+    if not words:
+        return ""
+    now = time.time()
+    with words_lock:
+        for k in [k for k, v in WORDS.items() if now - v[0] > WORDS_S] + list(WORDS)[:max(0, len(WORDS) - WORDS_MAX + 1)]:
+            WORDS.pop(k, None)
+        code = secrets.token_urlsafe(9)
+        WORDS[code] = (now, who_id, words)
+    return code
+
+
+def words_get(code, who_id):
+    """The words, "" when there are none, None when they aren't here any more (or are someone else's)."""
+    if not code:
+        return ""
+    v = WORDS.get(code)
+    return v[2] if v and v[1] == who_id and time.time() - v[0] <= WORDS_S else None
+
+
+def search_url(base, form, who_id):
+    """Where the posted search form (its fields) leads: the same tab with the words behind a code."""
+    h = query({k: [v] for k, v in form.items() if k in ("show", "when", "project", "all", "chat")})
+    kw = {"tab": "history", "chat": h["id"], "show": "prompts" if h["op"] == "prompts" else "", "when": h["when"],
+          "project": h["project"], "all": "1" if h["all"] else "", "w": words_put(who_id, form.get("words") or "")}
+    return f"{base}/me?" + urllib.parse.urlencode({k: v for k, v in kw.items() if v})
+
+
+def query(q, who_id=""):
     """What ?tab=history was asked for, from the address (parse_qs). Everything is checked again where it is used."""
+    words = words_get((q.get("w") or [""])[0], who_id)
     one = lambda k, n: sb.printable((q.get(k) or [""])[0])[:n]  # noqa: E731
     return {"op": "chat" if one("chat", 1) else "prompts" if one("show", 10) == "prompts" else "chats",
-            "id": one("chat", 400), "q": one("q", 200), "when": one("when", 10), "project": one("project", 120),
+            "id": one("chat", 400), "q": words or "", "w": one("w", 20) if words else "", "lost": words is None, "when": one("when", 10), "project": one("project", 120),
             "all": one("all", 1) == "1", "page": one("page", 6), "at": one("at", 8)}
 
 
@@ -32,7 +71,7 @@ def href(base, **kw):
 
 def _keep(h):
     """The filters, to carry along in a link."""
-    return {"q": h["q"], "when": h["when"], "project": h["project"], "all": "1" if h["all"] else ""}
+    return {"w": h["w"], "when": h["when"], "project": h["project"], "all": "1" if h["all"] else ""}
 
 
 def day(ts):
@@ -96,7 +135,14 @@ def rich(text):
     return "".join(out)
 
 
-def finder(h, res, base):
+def search_form(h, base, tok, fields, inner):
+    return (f"<form class='hf' method='post' action='{base}/me' role='search'><input type='hidden' name='token' "
+            f"value='{E(tok)}'><input type='hidden' name='action' value='history-search'>"
+            + "".join(f"<input type='hidden' name='{k}' value='{E(v)}'>" for k, v in fields.items() if v) + inner + "</form>"
+            + ("<p class='sub'>That search is too old to show again. Type the words once more.</p>" if h.get("lost") else ""))
+
+
+def finder(h, res, base, tok):
     """The search card: words, chats or only your prompts, when, which project."""
     prompts = h["op"] == "prompts"
     k = _keep(h)
@@ -110,16 +156,15 @@ def finder(h, res, base):
     names = res.get("projects") or []
     if h["project"] and h["project"] not in names:
         names = [h["project"]] + names
-    return (f"<form class='hf' method='get' action='{base}/me' role='search'><input type='hidden' name='tab' value='history'>"
-            + ("<input type='hidden' name='show' value='prompts'>" if prompts else "")
-            + ("<input type='hidden' name='all' value='1'>" if h["all"] else "")
-            + f"<div class='hq'><input type='search' name='q' value='{E(h['q'])}' aria-label='Search your chats' "
-            f"placeholder='{'Search what you asked' if prompts else 'Search your chats'}' autocomplete='off'>"
-            "<button>Search</button></div>"
-            f"<div class='hr'><div class='seg' role='group' aria-label='What to look through'>{seg}</div>"
-            + pick("when", "When", WHEN, h["when"])
-            + (pick("project", "Project", [("", "All projects")] + [(n, n) for n in names], h["project"]) if names else "")
-            + "</div></form>")
+    return search_form(
+        h, base, tok, {"show": "prompts" if prompts else "", "all": "1" if h["all"] else ""},
+        f"<div class='hq'><input type='search' name='words' value='{E(h['q'])}' aria-label='Search your chats' "
+        f"placeholder='{'Search what you asked' if prompts else 'Search your chats'}' autocomplete='off'>"
+        "<button>Search</button></div>"
+        f"<div class='hr'><div class='seg' role='group' aria-label='What to look through'>{seg}</div>"
+        + pick("when", "When", WHEN, h["when"])
+        + (pick("project", "Project", [("", "All projects")] + [(n, n) for n in names], h["project"]) if names else "")
+        + "</div>")
 
 
 def pager(h, res, base, **more):
@@ -237,7 +282,7 @@ def turn(t, res, h):
             + work + ans + "</article>")
 
 
-def chat_view(h, res, base, gate):
+def chat_view(h, res, base, gate, tok):
     c = res["chat"]
     name = c.get("title") or c.get("first") or "Untitled chat"
     k = dict(_keep(h), chat=c["id"])
@@ -260,19 +305,21 @@ def chat_view(h, res, base, gate):
     return (f"<p class='hback'><a href='{href(base, **_keep(h))}'>{'Back to the results' if h['q'] else 'All chats'}</a></p>"
             f"<h2 class='hn'>{E(name[:200])}</h2><p class='sub'>{where_line(c)} · {day(c['started'])} {clock(c['started'])} · "
             f"{plural(c.get('prompts') or 0, 'prompt')}</p>{go_on(c, base, gate)}"
-            f"<form class='hf' method='get' action='{base}/me' role='search'><input type='hidden' name='tab' value='history'>"
-            f"<input type='hidden' name='chat' value='{E(c['id'])}'><div class='hq'><input type='search' name='q' "
-            f"value='{E(h['q'])}' aria-label='Search in this chat' placeholder='Search in this chat' autocomplete='off'>"
-            f"<button class='secondary'>Search</button></div></form>{found}{nav}<div class='turns'>{turns}</div>{nav}")
+            + search_form(h, base, tok, {"chat": c["id"], "when": h["when"], "project": h["project"], "all": "1" if h["all"] else ""},
+                          "<div class='hq'><input type='search' name='words' "
+                          f"value='{E(h['q'])}' aria-label='Search in this chat' placeholder='Search in this chat' autocomplete='off'>"
+                          "<button class='secondary'>Search</button></div>")
+            + f"{found}{nav}<div class='turns'>{turns}</div>{nav}")
 
 
-def history_section(h, res, base, gate):
-    """The whole tab. h: query(); res: what `box _portal history` answered."""
+def history_section(h, res, base, gate, tok=""):
+    """The whole tab. h: query(); res: what `box _portal history` answered; tok: the page's form token."""
     if not res.get("ok"):
         back = f"<p><a class='btn secondary sm' href='{href(base)}'>All chats</a></p>"
         body = notice(E(str(res.get("error") or "Couldn't load your history. Try again in a minute.")), "bad") + back
     elif h["op"] == "chat":
-        body = chat_view(h, res, base, gate)
+        body = chat_view(h, res, base, gate, tok)
     else:
-        body = finder(h, res, base) + (prompt_list if h["op"] == "prompts" else chat_list)(h, res, base)
-    return f"<div class='blk' id='history' data-card='history'><section class='sec hist'>{body}</section></div>"
+        body = finder(h, res, base, tok) + (prompt_list if h["op"] == "prompts" else chat_list)(h, res, base)
+    # no data-card: a search loads its own page, so Back and reload work
+    return f"<div class='blk' id='history'><section class='sec hist'>{body}</section></div>"

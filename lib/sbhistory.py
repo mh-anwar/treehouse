@@ -279,8 +279,8 @@ def answer(home, req):
         if req.get("op") == "prompts":
             return find_prompts(home, text("q", 200), **kw)
         return find_chats(home, text("q", 200), everyone=bool(req.get("all")), **kw)
-    except sqlite3.Error as e:
-        return {"ok": False, "error": "Your history is being updated. Try again in a minute.", "detail": str(e)[:200]}
+    except sqlite3.Error:  # not why: SQLite's message can repeat the search words
+        return {"ok": False, "error": "Your history is being updated. Try again in a minute."}
 
 
 def as_text(res, full=False):

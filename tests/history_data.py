@@ -12,10 +12,14 @@ CHAT = "treebox:claude:c0000000-0000-0000-0000-000000000001"
 LONG = "Plan the new shop page. " + "It needs a list of cakes with a photo, a price and what is in them. " * 12
 
 
-def make(home, now):
+def make(home, now, chats=True):
+    """chats=False: an empty history."""
     os.makedirs(home, exist_ok=True)
     sbme.ensure_dir(home)
     con = sbme.connect(sbme.db_path(home))
+    if not chats:
+        con.close()
+        return
     hour, day = 3600, 86400
 
     def chat(box, agent, sid, cwd, title, ago, said, parent=""):

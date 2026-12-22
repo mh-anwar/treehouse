@@ -507,10 +507,10 @@ def portal_bundle(ip, who):
     return st, {k: dict(got.get(k) or {"ok": False, "error": "no answer in time"}) for k in calls}
 
 
-def page_query(q):
+def page_query(q, who_id=""):
     """What the address asks a tab for, beyond which tab: a message started for someone (Messages), a search or a chat
-    (History). q: parse_qs."""
-    return dict(compose_pre(q), history=sbwebhistory.query(q))
+    (History). q: parse_qs; who_id: whose search words may be looked up."""
+    return dict(compose_pre(q), history=sbwebhistory.query(q, who_id))
 
 
 def history_page(ip, who, pre, owner):
@@ -521,13 +521,13 @@ def history_page(ip, who, pre, owner):
     got = {}
     th = threading.Thread(target=lambda: got.update(core.portal_call(ip, who, "msg", op="inbox")), daemon=True)
     th.start()
-    res = core.portal_call(ip, who, "history", **{k: v for k, v in h.items() if v})
+    res = core.portal_call(ip, who, "history", **{k: v for k, v in h.items() if v and k not in ("w", "lost")})
     th.join(5)
     bar = tab_bar(base, page_tabs(owner), "history", {"messages": (len(unread(dict(got))), "")}, owner=owner)
     try:
-        body = sbwebhistory.history_section(h, res, base, gate)
+        body = sbwebhistory.history_section(h, res, base, gate, token_for(ip, who["id"]))
     except Exception as ex:  # noqa: BLE001
-        print(f"history: {ex!r}", file=sys.stderr, flush=True)
+        print(f"history: {type(ex).__name__}", file=sys.stderr, flush=True)  # never the text: it is someone's chat
         body = "<p class='err'>Couldn't load this part of the page.</p>"
     return dashboard_end("Owner dashboard" if owner else "My dashboard", [bar, f"<div class='tabc' id='tab-history'>{body}</div>"],
                          {}, gate or owner, "history")
