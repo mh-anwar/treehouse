@@ -251,8 +251,11 @@ lib.mkIf cfg.enable (lib.mkMerge [ {
   system.activationScripts.treehouseBin = {
     deps = [ "specialfs" ];
     text = ''
-      if [ -d ${fallbackDir} ] && [ ! -L ${fallbackDir} ]; then rm -rf ${fallbackDir}; fi
-      ln -sfn ${fallbackBin} ${fallbackDir}.new && mv -T ${fallbackDir}.new ${fallbackDir}
+      ln -sfn ${fallbackBin} ${fallbackDir}.new
+      # versions before this link had a folder there. It is moved aside, not emptied: programs that run now may have it
+      # mounted (a check from another machine, lib/sbroute.py). /run is empty again after the next start.
+      if [ -d ${fallbackDir} ] && [ ! -L ${fallbackDir} ]; then mv -T ${fallbackDir} ${fallbackDir}.before-$$; fi
+      mv -T ${fallbackDir}.new ${fallbackDir}
     '';
   };
 
