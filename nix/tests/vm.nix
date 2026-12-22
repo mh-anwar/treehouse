@@ -13,6 +13,9 @@
 #  all-bad      every version bad: the rescue entry boots by itself; fixed from it; back on the good one
 #  switch       treehouse-switch: a good change sticks (confirmed from a new SSH connection), a change that cuts
 #               SSH from outside is switched back by itself
+#  firewall     the firewall check: a good firewall passes; one that drops SSH from Tailscale is switched back, and
+#               at boot falls back, though Tailscale's own table names tailscale0; turned off in the configuration
+#               it passes, at a switch and at boot
 #  rescue-image the real rescue system boots from RAM, takes its keys from the EFI partition, and unclaimed,
 #               gives bad versions another try and reboots
 #  moved-drive  a drive moved to another PC (empty NVRAM) boots NixOS, not the old system's shim on the removable
@@ -115,6 +118,20 @@ let
         services.treehouse.firewall.lanSshFrom = lib.mkForce [ "192.0.2.0/24" ];
         environment.etc."treehouse-test-generation".text = "fwcut";
       };
+      # Tailscale's traffic is no longer let in (SSH from the local network still is)
+      fwdrop = { nodes, ... }: {
+        imports = [ base (withRescueStub nodes) ];
+        virtualisation.vlans = [ 1 2 ];
+        networking.firewall.trustedInterfaces = lib.mkForce [ ];
+        environment.etc."treehouse-test-generation".text = "fwdrop";
+      };
+      fwoff = { nodes, ... }: {
+        imports = [ base (withRescueStub nodes) ];
+        virtualisation.vlans = [ 1 2 ];
+        services.treehouse.firewall.enable = false;
+        networking.firewall.enable = false;
+        environment.etc."treehouse-test-generation".text = "fwoff";
+      };
       unreachable = { nodes, ... }: {
         imports = [ base (withRescueStub nodes) ];
         virtualisation.vlans = [ 1 2 ];
@@ -193,6 +210,8 @@ let
         hang = "${t "hang"}"
         extrapkg = "${t "extrapkg"}"
         fwcut = "${t "fwcut"}"
+        fwdrop = "${t "fwdrop"}"
+        fwoff = "${t "fwoff"}"
         SSH = "${ssh}"
 
         def current():
@@ -380,6 +399,46 @@ let
               # the boot default is the version before as well
               print(machine.succeed("cat /boot/loader/loader.conf"))
               set_default(good)
+
+        if want("firewall"):
+          # what tailscaled adds once it is signed in (iptables-nft): its own rule for tailscale0, whatever ours say
+          TS = ("nft add table ip filter && nft add chain ip filter ts-input && "
+                "nft add rule ip filter ts-input iifname tailscale0 counter accept && nft list ruleset | grep -q tailscale0")
+          with subtest("13. a good firewall passes; its table missing does not"):
+              machine.succeed(TS)
+              print(machine.succeed("treehouse-firewall-check"))
+              machine.succeed("nft delete table inet nixos-fw")
+              rc, out = machine.execute("treehouse-firewall-check")
+              assert rc == 3 and "not loaded" in out, (rc, out)
+              machine.succeed("systemctl restart nftables.service && treehouse-firewall-check")
+          with subtest("14. treehouse-switch: a firewall turned off in the configuration passes"):
+              machine.succeed(f"treehouse-switch --system {fwoff} --timeout 60")
+              assert current() == fwoff
+              machine.fail("nft list table inet nixos-fw")
+              print(machine.succeed("treehouse-firewall-check"))
+          with subtest("15. treehouse-switch: a firewall that drops SSH from Tailscale is switched back"):
+              machine.succeed(f"treehouse-switch --system {good} --timeout 60")
+              machine.fail(f"treehouse-switch --system {fwdrop} --timeout 30 >&2")
+              print(machine.succeed("treehouse-switch status"))
+              machine.succeed("treehouse-switch status | grep -q 'ssh=no'")
+              machine.succeed("nft list ruleset | grep -q ts-input")
+              assert current() == good, current()
+              machine.succeed("treehouse-firewall-check")
+          with subtest("16. at boot: with the firewall turned off the version is blessed"):
+              set_default(fwoff)
+              reboot_by_hand()
+              machine.wait_for_unit("multi-user.target", timeout=600)
+              machine.wait_for_unit("systemd-bless-boot.service")
+              assert current() == fwoff
+          with subtest("17. at boot: a version that drops SSH from Tailscale falls back by itself"):
+              set_default(good)      # booted, so it is the last good version again
+              reboot_by_hand()
+              back_to_good("good")
+              set_default(fwdrop)
+              reboot_by_hand()
+              back_to_good("fwdrop")
+              print(machine.succeed("journalctl -u treehouse-health-gate -o cat | grep firewall | sort | uniq -c"))
+              machine.succeed("journalctl -u treehouse-health-gate -o cat | grep -q 'drops SSH from Tailscale'")
 
         if want("initrd"):
           with subtest("3. SSH into the initrd while it is held"):
@@ -778,6 +837,7 @@ in
 {
   vm-basics = mkTest "basics" [ "basics" ] [ "extrapkg" ];
   vm-switch = mkTest "switch" [ "switch" ] [ "extrapkg" "fwcut" ];
+  vm-firewall = mkTest "firewall" [ "firewall" ] [ "fwdrop" "fwoff" ];
   vm-initrd-ssh = mkTest "initrd-ssh" [ "initrd" ] [ "heldinitrd" ];
   vm-unreachable = mkTest "unreachable" [ "unreachable" ] [ "unreachable" ];
   vm-missing-disk = mkTest "missing-disk" [ "missingdisk" ] [ "missingdisk" ];

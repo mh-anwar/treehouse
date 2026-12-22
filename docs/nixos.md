@@ -170,6 +170,11 @@ early boot) from private ranges (10/8, 172.16/12, 192.168/16, fe80::/10, fd00::/
 (`flushRuleset = false`), so Docker's and Tailscale's rules survive every switch. Docker publishes container
 ports on `127.0.0.1` unless a person names an address, so `docker run -p` doesn't open a port to every network.
 
+`treehouse-firewall-check` follows this table's input rules (never Tailscale's or Docker's) for a new SSH connection
+from Tailscale, or from the local network where Tailscale is off. `treehouse-switch` and the health gate ask it: a
+version whose firewall drops SSH there, or isn't loaded, counts as unreachable. With the firewall off in the
+configuration, or when its rules can't be read, it says nothing against the version.
+
 ### 3.4 Network (`network`)
 
 `network.wifi` adds treehouse's Wi-Fi for any dongle, the same pieces as on other distros: wpa_supplicant
@@ -314,8 +319,8 @@ must stay readable by the version before, as they already must for the update ro
 1. builds the new system; a build failure changes nothing;
 2. takes a lock (one change at a time), remembers the running version, and runs the rest as its own systemd
    unit, so a switch that cuts the SSH session of whoever started it still finishes or rolls back;
-3. switches, then checks for up to 5 minutes: sshd answering on port 22, the firewall still accepting SSH from
-   Tailscale or the local network, Tailscale online or the gateway answering, the dashboard service running.
+3. switches, then checks for up to 5 minutes: sshd answering on port 22, the firewall still letting SSH in over
+   Tailscale (3.3), Tailscale online or the gateway answering, the dashboard service running.
    With `--confirm` it also waits for `treehouse-switch confirm` from a **new** SSH connection (an agent on
    another machine reconnecting), the proof that the machine is reachable from outside;
 4. if the check fails, it sets the system profile back to the remembered version and switches to it, and
@@ -452,6 +457,7 @@ such a machine over.
 | `vm-all-bad` | Every version bad -> the rescue entry boots by itself -> unclaimed, it gives the versions another try |
 | `vm-initrd-ssh` | SSH into the initrd during a held boot |
 | `vm-switch` | `treehouse-switch` to a version that cuts SSH: switched back by itself |
+| `vm-firewall` | `treehouse-firewall-check`: a good firewall passes; one that drops SSH from Tailscale is switched back, and at boot falls back, although Tailscale's own table names `tailscale0`; turned off in the configuration it passes |
 | `vm-moved-drive` | A promoted machine whose removable path holds a shim + fbx64 stand-in for the old system: with empty NVRAM it lands on the old system (the bug); after a switch, empty NVRAM boots NixOS and the firmware entry is re-created; fbx64's entry ahead of it is moved back; the old system boots from the menu; a full EFI partition leaves the old loader intact |
 | `vm-unit-suite` | The unit suite and the gate test pass when the owner runs them on a treehouse machine, and change none of its units |
 | `vm-builders` | Two machines, real `fed-sync`: an ordinary account's build runs on the bigger one and its result comes back, a failing build fails once, fetches stay, that account can't use the key or name a builder, a machine that dies during a build |

@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""treehouse-firewall-check: does the running firewall let a new SSH connection in? Asked by treehouse-switch
+after a switch and by the health gate at boot (docs/nixos.md 3.3): sshd listening proves nothing when the firewall
+drops port 22 from outside, and a connection to this machine's own addresses goes over loopback.
+
+Judges NixOS's own table (inet nixos-fw) and nothing else: Tailscale and Docker keep their own tables, and
+Tailscale's always names tailscale0. Only where the configuration says treehouse's firewall is on (nix/parts/
+firewall.nix writes /etc/treehouse/firewall: the side SSH must come in from, "tailscale" or "lan").
+
+The rules are followed the way the kernel would for one packet. A condition this program can't judge counts as
+met by an accept rule and not met by a drop rule: a wrong "no" would undo a good version or restart a healthy
+machine.
+
+Exit 0: SSH gets in, there is nothing to judge, or the rules couldn't be read. Exit 3: SSH is dropped, or the
+table is missing although the firewall is on. Prints why.
+"""
+import ipaddress
+import json
+import subprocess
+import sys
+
+CONFIG = "/etc/treehouse/firewall"
+TABLE = ("inet", "nixos-fw")
+DROPPED = 3
+YES, NO, MAYBE = True, False, None
+
+SSH = {("meta", "nfproto"): "ipv4", ("meta", "l4proto"): "tcp", ("ct", "state"): "new", ("ip", "protocol"): "tcp",
+       ("tcp", "dport"): 22, ("th", "dport"): 22}
+FROM_TAILSCALE = {**SSH, ("meta", "iifname"): "tailscale0", ("meta", "iif"): "tailscale0",
+                  ("ip", "saddr"): ipaddress.ip_network("100.64.0.0/10")}
+FROM_LAN = SSH      # which port and which address: not known, so rules about them count as "maybe"
+NOT_LAN = ("lo", "tailscale0")
+ABSENT = object()   # a field an IPv4 TCP packet doesn't have: a rule about it never matches, "!=" included
+
+
+class Rules:
+    def __init__(self, doc):
+        self.chains, self.sets = {}, {}
+        for item in doc.get("nftables", []):
+            (kind, x), = item.items()
+            if (x.get("family"), x.get("table")) != TABLE:
+                continue
+            if kind == "chain":
+                self.chains[x["name"]] = {**x, "rules": []}
+            elif kind in ("set", "map"):
+                self.sets[x["name"]] = x.get("elem", [])
+            elif kind == "rule":
+                self.chains[x["chain"]]["rules"].append(x.get("expr", []))
+
+    def lets_in(self, packet):
+        """Every chain that sees incoming packets must let it through (a drop anywhere is final)."""
+        for name, chain in self.chains.items():
+            if chain.get("hook") == "input":
+                accepted, end = self.walk(name, packet)
+                if not (accepted or (end and chain.get("policy") != "drop")):
+                    return False
+        return True
+
+    def walk(self, name, packet, depth=0):
+        """(may be accepted in this chain, may reach the chain's end)"""
+        if name not in self.chains or depth > 16:
+            return True, True
+        accepted = False
+        for expr in self.chains[name]["rules"]:
+            sure = True
+            for st in expr:
+                (kind, arg), = st.items() if isinstance(st, dict) else ((str(st), None),)
+                if kind == "match":
+                    m = self.match(arg, packet)
+                    if m is NO:
+                        break
+                    sure = sure and m is YES
+                elif kind == "vmap":
+                    hits = self.vmap(arg, packet)
+                    ends = [self.verdict(v, packet, depth) for v, _ in hits]
+                    accepted = accepted or any(a for a, _ in ends)
+                    if sure and any(m is YES for _, m in hits) and not any(on for _, on in ends):
+                        return accepted, False
+                elif kind in ("accept", "drop", "reject", "jump", "goto", "return"):
+                    a, on = self.verdict(st, packet, depth)
+                    accepted = accepted or a
+                    if sure and kind == "return":
+                        return accepted, True
+                    if sure and not on:
+                        return accepted, False
+                    break
+                elif kind not in ("counter", "log"):
+                    sure = False       # limit, quota, ...: may or may not stop the rule here
+        return accepted, True
+
+    def verdict(self, v, packet, depth):
+        (kind, arg), = v.items()
+        if kind in ("jump", "goto"):
+            return self.walk(arg["target"], packet, depth + 1)
+        return kind == "accept", kind in ("continue", "return")
+
+    def vmap(self, arg, packet):
+        """[(verdict, sure)] a verdict map may give; the first sure one ends the list."""
+        data = arg.get("data")
+        if isinstance(data, str):
+            pairs = self.sets.get(data.lstrip("@"), [])
+        else:
+            pairs = data.get("set", [])
+        out = []
+        for key, v in pairs:
+            m = self.holds(arg["key"], key, packet)
+            if m is not NO:
+                out.append((v, m))
+            if m is YES:
+                break
+        return out
+
+    def match(self, arg, packet):
+        if ABSENT in self.fields(arg["left"], packet):
+            return NO
+        if arg["op"] not in ("==", "!=", "in"):
+            return MAYBE
+        m = self.holds(arg["left"], arg["right"], packet)
+        return (not m) if arg["op"] == "!=" and m is not MAYBE else m
+
+    def fields(self, left, packet):
+        """The packet's values for the left side of a match: one, or one per part of a concatenation."""
+        if not isinstance(left, dict):
+            return [MAYBE]
+        (kind, arg), = left.items()
+        if kind == "concat":
+            return [self.fields(p, packet)[0] for p in arg]
+        if kind == "payload" and "protocol" in arg:
+            if arg["protocol"] not in ("ip", "tcp", "th", "ether"):
+                return [ABSENT]
+            return [packet.get((arg["protocol"], arg["field"]), MAYBE)]
+        return [packet.get((kind, arg.get("key")), MAYBE) if isinstance(arg, dict) else MAYBE]
+
+    def holds(self, left, right, packet):
+        values = self.fields(left, packet)
+        if ABSENT in values:
+            return NO
+        if left in ({"meta": {"key": "iifname"}}, {"meta": {"key": "iif"}}) and values == [MAYBE] and right in NOT_LAN:
+            return NO
+        members = right if isinstance(right, list) else None
+        if isinstance(right, str) and right.startswith("@"):
+            members = self.sets.get(right[1:], [])
+        elif isinstance(right, dict) and "set" in right:
+            members = right["set"]
+        if members is not None:
+            return self.any(self.holds(left, m, packet) for m in members)
+        if isinstance(right, dict) and "elem" in right:
+            return self.holds(left, right["elem"]["val"], packet)
+        if len(values) == 1:
+            return same(values[0], right)
+        parts = right.get("concat", []) if isinstance(right, dict) else []
+        if len(parts) != len(values):
+            return MAYBE
+        ms = [same(v, p) for v, p in zip(values, parts)]
+        return NO if NO in ms else MAYBE if MAYBE in ms else YES
+
+    @staticmethod
+    def any(results):
+        rs = list(results)
+        return YES if any(r is YES for r in rs) else MAYBE if any(r is MAYBE for r in rs) else NO
+
+
+def same(value, want):
+    """Is the packet's value `want` (a value, a range or a network)?"""
+    if value is MAYBE:
+        return MAYBE
+    if isinstance(value, ipaddress.IPv4Network):
+        try:
+            if isinstance(want, dict) and "prefix" in want:
+                net = ipaddress.ip_network(f"{want['prefix']['addr']}/{want['prefix']['len']}", strict=False)
+            elif isinstance(want, dict) and "range" in want:
+                lo, hi = (ipaddress.ip_address(a) for a in want["range"])
+                return YES if lo <= value[0] and value[-1] <= hi else NO if hi < value[0] or value[-1] < lo else MAYBE
+            else:
+                net = ipaddress.ip_network(want)
+        except (TypeError, ValueError):
+            return MAYBE
+        return NO if not net.overlaps(value) else YES if value.subnet_of(net) else MAYBE
+    if isinstance(want, dict):
+        lo, hi = want.get("range", (None, None))
+        return lo <= value <= hi if all(isinstance(x, int) for x in (value, lo, hi)) else MAYBE
+    if isinstance(want, str) and want.endswith("*"):
+        return str(value).startswith(want[:-1])
+    if isinstance(value, int) != isinstance(want, int):
+        return MAYBE        # a name on one side, a number on the other
+    return value == want
+
+
+def tables(doc):
+    return [(t["table"].get("family"), t["table"].get("name")) for t in doc.get("nftables", []) if "table" in t]
+
+
+def check(side, doc):
+    """(ok, why) for the side the configuration names."""
+    if TABLE not in tables(doc):
+        return False, "the firewall is on in the configuration, but its table (inet nixos-fw) is not loaded"
+    where, packet = ("Tailscale", FROM_TAILSCALE) if side == "tailscale" else ("the local network", FROM_LAN)
+    if Rules(doc).lets_in(packet):
+        return True, f"the firewall lets SSH in from {where}"
+    return False, f"the firewall drops SSH from {where}"
+
+
+def nft(*args):
+    r = subprocess.run(["nft", "-j", "list", *args], capture_output=True, text=True, timeout=20, check=True)
+    return json.loads(r.stdout)
+
+
+def read_table():
+    """nft's listing of the firewall's table, or of the tables there are when it is missing (another program's
+    table can hold rules nft can't list, so the whole ruleset is never asked for)."""
+    doc = nft("tables")
+    return nft("table", *TABLE) if TABLE in tables(doc) else doc
+
+
+def main():
+    try:
+        with open(CONFIG) as f:
+            side = f.read().strip()
+    except OSError:
+        print("treehouse's firewall is off: nothing to check")
+        return 0
+    try:
+        ok, why = check(side, read_table())
+    except Exception as e:  # noqa: BLE001 - not being able to judge must never undo or restart anything
+        print(f"couldn't judge the firewall ({type(e).__name__}: {e}); not counted against this version")
+        return 0
+    print(why)
+    return 0 if ok else DROPPED
+
+
+if __name__ == "__main__":
+    sys.exit(main())

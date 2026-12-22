@@ -37,5 +37,10 @@ in
       logRefusedConnections = false;
     };
     services.openssh.openFirewall = false;
+    # Tells treehouse-firewall-check (after a switch and at boot) that this firewall is meant to be running, and which
+    # side SSH must get in from. Absent when the configuration ends up without it, whoever turned it off.
+    environment.etc."treehouse/firewall" = lib.mkIf (config.networking.firewall.enable && config.networking.firewall.backend == "nftables") {
+      text = if config.services.tailscale.enable then "tailscale\n" else "lan\n";
+    };
   };
 }
