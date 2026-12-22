@@ -329,7 +329,7 @@ def cmd_fed_user(a):
                     notes.append(f"can't ssh to {peer}")
                 elif shutil.which("t3") and t3_ports():
                     fed_link_t3(peer, ip, fed_remote_json(peer, "box _portal status", timeout=60), notes,
-                                str(req.get("self") or ""), True)
+                                str(req.get("self") or ""), bool(req.get("force", True)))
                 continue
             peers[peer] = fed_link_peer(peer, ip, bool(req.get("home")), notes, str(req.get("self") or ""),
                                         bool(req.get("force")))

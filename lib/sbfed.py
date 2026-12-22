@@ -524,7 +524,13 @@ def link_expiry(envs, url):
 
 
 def link_due(envs, url, now, days=RELINK_DAYS):
-    """True unless `t3 environment list --json` already has a link to `url` that's good for > `days` days."""
+    """True unless `t3 environment list --json` already has a link to `url` that's good for > `days` days. One the other
+    side refused, or whose credential is gone, isn't good whatever its date says (T3 still lists it as reachable)."""
+    origin = url.rstrip("/")
+    for e in envs or []:
+        if isinstance(e, dict) and origin in [str(x).rstrip("/") for x in e.get("urls") or []] \
+                and "link it again" in str(e.get("lastError")).lower():
+            return True
     return link_expiry(envs, url) - now < days * 86400
 
 

@@ -1248,6 +1248,22 @@ class AfterTheHandOver(TwoMachines):
         self.assertEqual(self.finish()[0], "secondary")
         self.assertFalse(self.state("birchbox").get("pending"))
 
+    def test_the_owners_t3_links_are_kept_too(self):
+        """The owner isn't in the registry: nobody renewed their links, which end after a month."""
+        calls = []
+
+        def user_json(pw, args, payload=None, timeout=120):
+            calls.append((pw.pw_name, args, payload))
+            return {"ok": True}
+        owner = mock.Mock(pw_name="ada", pw_dir="/home/ada", pw_uid=1000)
+        with mock.patch.object(sb, "owner_account", lambda cfg: owner), mock.patch.object(adm, "user_json", user_json):
+            self.sync("birchbox")
+            self.sync("birchbox")
+        mine = [(a, p) for n, a, p in calls if n == "ada"]
+        self.assertEqual(len(mine), 1)                      # every LINK_EVERY, not at every sync
+        self.assertEqual((mine[0][0], sorted(mine[0][1]["peers"]), mine[0][1]["only_t3"], mine[0][1]["force"]),
+                         (["link"], ["elmbox", "oakbox"], True, False))
+
     def test_a_pending_machine_asks_before_it_publishes_a_role(self):
         self.take_over_unheard()
         published, real = [], sb.write_json
