@@ -16,7 +16,6 @@ import sbtestenv  # noqa: E402,F401
 sys.path.insert(0, sbtestenv.LIB)
 import sbplace  # noqa: E402
 import sbrouter  # noqa: E402
-import sbrouterusage  # noqa: E402
 import sbroutermoves  # noqa: E402
 
 NOW = 1_800_000_000
