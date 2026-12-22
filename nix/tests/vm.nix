@@ -162,6 +162,7 @@ let
         imports = [ base (withRescueStub nodes) ];
         virtualisation.vlans = [ 1 2 ];
         services.treehouse.recovery = { gateway = lib.mkForce "192.168.1.250"; generations = lib.mkForce 4; };
+        services.treehouse.recovery.initrdSsh.enable = false;     # no key added to it: every copy has the same initrd
         environment.etc."treehouse-test-generation".text = "skipped";
       };
       missingdisk = { nodes, ... }: {
@@ -299,8 +300,8 @@ let
                     print(f"[{label}] waiting:", e)
             raise Exception(f"[{label}] never came up on the expected version")
 
-        def back_to_good(label):
-            wait_on(good, label)
+        def back_to_good(label, timeout=2400):
+            wait_on(good, label, timeout)
             # on trial again, or known to be good: then nothing is counted
             machine.wait_until_succeeds("systemctl -q is-active systemd-bless-boot.service || test ! -e /sys/firmware/efi/efivars/LoaderBootCountPath-*", timeout=300)
             print(machine.succeed("journalctl --list-boots | tail -8"))
@@ -527,8 +528,11 @@ let
 
           with subtest("4c. more versions than the menu keeps, a wrong last good one, a clean-up: the started one stays"):
               a, b, newest = in_between
+              set_default(good)                       # the one from 4b leaves the menu, or the EFI partition is too small
+              machine.succeed(f"nix-env -p {SYS} --delete-generations old")
               for x in (skipped, a, b):
                   set_default(x)
+                  print(machine.succeed("df -h /boot | tail -1; ls -s /boot/EFI/nixos"))
               machine.succeed(f"nix-env -p {LAST} --set {b}")               # what an earlier treehouse did
               set_default(newest)
               machine.succeed(f"test $(readlink -f {LAST}) = {good}")
@@ -564,9 +568,7 @@ let
           with subtest("9. a unit hanging before the system is up: deadline, reboot, fallback"):
               set_default(hang)
               reboot_by_hand()
-              wait_on(good, "hang", timeout=3000)
-              machine.wait_for_unit("systemd-bless-boot.service")
-              entries()
+              back_to_good("hang", timeout=3000)
 
         if want("allbad"):
           with subtest("10. every version bad: the rescue entry boots by itself; fixed from inside it"):
