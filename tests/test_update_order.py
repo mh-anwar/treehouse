@@ -6,6 +6,7 @@ import contextlib
 import importlib.machinery
 import importlib.util
 import io
+import json
 import os
 import shutil
 import subprocess
@@ -688,6 +689,49 @@ class Switch(unittest.TestCase):
         self.assertEqual((running, list(failed), outage), ("old", ["new"], False))
         running, failed, outage = self.apply(lambda s, t: t < 6)                 # offline on the old one as well
         self.assertEqual((running, failed, outage), ("old", {}, True))
+
+    def confirm_on(self, polls, timeout=300):
+        """`confirm --on oakbox` against a machine that answers polls in turn: None (unreachable) or (system, state, started).
+        Returns (exit code, how often it was confirmed, every ssh command, what it said)."""
+        clock, sent, cmds, said = [T0], [], [], []
+        polls = list(polls)
+
+        def run(cmd, **kw):
+            cmds.append(cmd)
+            if cmd[-1].endswith("confirm"):
+                sent.append(clock[0])
+                return subprocess.CompletedProcess(cmd, 0)
+            now = polls.pop(0) if len(polls) > 1 else polls[0]
+            if now is None:
+                return subprocess.CompletedProcess(cmd, 255, "")
+            system, state, started = now
+            return subprocess.CompletedProcess(cmd, 0, f"{system}\n" + json.dumps({"state": state, "new": "new", "started": started}))
+        with mock.patch.multiple(switch, run=run, log=said.append), mock.patch.object(switch.time, "time", lambda: clock[0]), \
+                mock.patch.object(switch.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s)):
+            return switch.confirm_on("oakbox", timeout), len(sent), cmds, said
+
+    def test_a_confirmation_survives_a_connection_that_breaks(self):
+        before, during, after = ("old", "done", 1), ("old", "switching", 2), ("new", "switching", 2)
+        rc, sent, cmds, _ = self.confirm_on([before, None, during, None, None, after, ("new", "done", 2)])
+        self.assertEqual((rc, sent), (0, 1))                                   # not while the old version still ran
+        self.assertTrue(all("ControlPath=none" in c for c in cmds))            # never a connection somebody else may end
+
+    def test_a_confirmation_says_when_the_version_did_not_stay(self):
+        self.assertEqual(self.confirm_on([("new", "switching", 2), ("old", "rolling-back", 2), ("old", "rolled-back", 2)])[0], 1)
+        rc, sent, _, said = self.confirm_on([("old", "done", 1)], timeout=60)  # no switch ever began
+        self.assertEqual((rc, sent), (1, 0))
+        self.assertIn("gave up", said[-1])
+        self.assertEqual(self.confirm_on([None], timeout=60)[:2], (1, 0))
+
+    def test_nothing_to_confirm_is_said(self):
+        d = tempfile.mkdtemp(prefix="sbswitch-")
+        self.addCleanup(shutil.rmtree, d, True)
+        said, mark = [], os.path.join(d, "c", "confirm")
+        with mock.patch.multiple(switch, LAST=os.path.join(d, "last"), CONFIRM=mark, log=said.append), \
+                mock.patch.object(sys, "argv", ["treehouse-switch", "confirm"]):
+            self.assertEqual((switch.main(), os.path.exists(mark)), (1, False))
+            switch.write_json(switch.LAST, {"state": "switching"})
+            self.assertEqual((switch.main(), os.path.exists(mark)), (0, True))
 
 
 if __name__ == "__main__":
