@@ -50,9 +50,10 @@ import time
 import sbcheckq
 import sbcommon as sb
 import sbmulti
+import sbsandbox
 
 PROTO = 1
-KINDS = ("pure", "test")
+KINDS = ("pure", "test", "browser")      # browser: not a command, only what a test starts (sbbrowser.py)
 MIN_S = 6.0            # shorter commands aren't worth moving
 FASTER = 0.9           # the other machine must have needed at most this share of the time here
 OUT_MAX = 4 << 20      # bytes of output kept to compare; a command that prints more isn't compared
@@ -660,12 +661,13 @@ class Lost(Exception):
     """No trustworthy result came back; the command runs here."""
 
 
-def ssh_argv(home):
+def ssh_argv(home, own=""):
+    """ssh with one lasting connection per machine; own: apart from the others, so their copying doesn't hold it up."""
     d = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}", "treehouse-route")
     opts = [*sbmulti.SSH_OPTS, "-o", "ConnectTimeout=4", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3"]
     with contextlib.suppress(OSError):
         os.makedirs(d, mode=0o700, exist_ok=True)
-        opts += ["-o", "ControlMaster=auto", "-o", f"ControlPath={d}/%C", "-o", "ControlPersist=60"]
+        opts += ["-o", "ControlMaster=auto", "-o", f"ControlPath={d}/%C{own}", "-o", "ControlPersist=60"]
     return ["ssh", *opts]
 
 
@@ -936,10 +938,11 @@ def say(text):
 
 def kinds_on(cfg, home):
     """The kinds that move: ROUTE_CHECKS for the machine, `box route off` for one account."""
-    if os.path.exists(os.path.join(home, ".sharedbox", "route", "off")):
+    d = os.path.join(home, ".sharedbox", "route")
+    if os.path.exists(os.path.join(d, "off")):
         return ()
     want = str(os.environ.get("TREEHOUSE_ROUTE_ON") or cfg.get("ROUTE_CHECKS") or "").replace(",", " ").split()
-    return tuple(k for k in KINDS if k in want)
+    return tuple(k for k in KINDS if k in want and not (k == "browser" and os.path.exists(os.path.join(d, "browsers-off"))))
 
 
 SHIMS = "/usr/lib/sharedbox/route-bin"
@@ -965,6 +968,20 @@ def cmd_route(cfg, home, a):
     """`box route`: what moves, what was learned; on/off for this account; forget: compare everything again."""
     mem = Memory(home)
     off = os.path.join(mem.dir, "off")
+    if a.op == "browsers":
+        if a.which == "off":
+            with open(os.path.join(mem.dir, "browsers-off"), "w"):
+                pass
+            print("Browsers of tests start on this machine from now on. Ones that run elsewhere now finish there.")
+        elif a.which == "on":
+            with contextlib.suppress(OSError):
+                os.unlink(os.path.join(mem.dir, "browsers-off"))
+            print("Browsers of tests may run on another machine again." if "browser" in kinds_on(cfg, home)
+                  else "Moving browsers isn't turned on for this machine.")
+        else:
+            import sbbrowser
+            print("\n".join(sbbrowser.lines(home) or ["No browser has moved yet."]))
+        return
     if a.op == "off":
         with open(off, "w"):
             pass
@@ -981,7 +998,7 @@ def cmd_route(cfg, home, a):
     if a.json:
         print(json.dumps({"kinds": on, "commands": list(cmds.values())}))
         return
-    names = {"pure": "type checks and lints", "test": "tests"}
+    names = {"pure": "type checks and lints", "test": "tests", "browser": "the browsers of tests"}
     if os.path.exists(off):
         print("Off for you: your checks stay on this machine. Turn it on: box route on")
     elif not on:
@@ -1000,11 +1017,15 @@ def cmd_route(cfg, home, a):
             print(f"  {c.get('project')}: {c.get('cmd')}\n    {what}")
         if c.get("last"):
             print(("" if c.get("machines") else f"  {c.get('project')}: {c.get('cmd')}\n") + f"    last time it stayed: {c['last']}")
+    if "browser" in on:
+        import sbbrowser
+        print("\n".join(["Browsers of tests:", *(sbbrowser.lines(home) or ["  none have moved yet"])]))
 
 
 def add_parsers(s, cfg, home):
     x = s.add_parser("route", help="checks that run on another machine by themselves: what moves and why (on | off | forget)")
-    x.add_argument("op", nargs="?", default="status", choices=["status", "on", "off", "forget"])
+    x.add_argument("op", nargs="?", default="status", choices=["status", "on", "off", "forget", "browsers"])
+    x.add_argument("which", nargs="?", choices=["on", "off"], help="browsers on | off: only the browsers of tests")
     x.add_argument("--json", action="store_true")
     x.set_defaults(fn=lambda a: cmd_route(cfg, home, a))
 
@@ -1470,19 +1491,8 @@ HOME_TOOLS = (".rustup", ".cargo/bin", ".local/share/uv/python", ".cache/ms-play
 def sandbox_argv(req, base, home, env):
     """The command in its own mounts, processes and network: this machine's system read-only, the project at the
     asker's path, an own home and /tmp. No server of this machine can be reached from it, over the network or a socket."""
-    keep = {"home", "tmp", "proc", "dev", "run", "root", "lost+found", "mnt", "media", "boot", "srv"}
-    a = ["bwrap", "--die-with-parent", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--hostname", req["host"],
-         "--unshare-user", "--uid", str(int(req["uid"])), "--gid", "100", "--new-session"]
-    for n in sorted(os.listdir("/")):
-        p = "/" + n
-        if n in keep:
-            continue
-        a += ["--symlink", os.readlink(p), p] if os.path.islink(p) else ["--ro-bind", p, p] if os.path.isdir(p) else []
-    a += ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/run", "--tmpfs", "/home", "--tmpfs", "/var/tmp",
-          "--bind", f"{base}/tmp", "/tmp", "--dir", "/run/treehouse-user"]
-    for p in ("/run/current-system", "/run/booted-system", "/run/systemd/resolve", "/run/treehouse-bin", "/run/opengl-driver"):
-        a += ["--ro-bind-try", p, p]
-    a += ["--bind", f"{base}/out", "/run/treehouse-out", "--ro-bind", f"{base}/passwd", "/etc/passwd",
+    a = [*sbsandbox.system_argv(req["host"], req["uid"]), "--bind", f"{base}/tmp", "/tmp", "--dir", "/run/treehouse-user",
+         "--bind", f"{base}/out", "/run/treehouse-out", "--ro-bind", f"{base}/passwd", "/etc/passwd",
           "--bind", f"{base}/home", req["home"]]
     for t in HOME_TOOLS:
         a += ["--ro-bind-try", os.path.join(home, t), os.path.join(req["home"], t)]

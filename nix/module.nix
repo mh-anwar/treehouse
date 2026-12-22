@@ -17,6 +17,7 @@ in
     ./parts/memory.nix
     ./parts/devbox.nix
     ./parts/builders.nix
+    ./parts/browsers.nix
     ./parts/converted.nix
     ./parts/efi-fallback.nix
   ];

@@ -38,7 +38,7 @@ CACHE_DIRS = [
 
 # caches whose children are separate things that age on their own: one entry per browser build, so an old
 # Playwright revision goes once nothing has used it for CACHE_TTL_DAYS, even though the folder itself is in use
-CACHE_NESTED = [".cache/ms-playwright", ".cache/puppeteer"]
+CACHE_NESTED = [".cache/ms-playwright", ".cache/puppeteer", ".cache/treehouse/browsers"]
 
 # content-addressed caches that are used every day (so never stale as a whole) and grow forever: their own tool
 # removes what nothing refers to any more. (tool, args, cache dir it cleans)

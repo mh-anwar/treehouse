@@ -68,6 +68,9 @@ install_code() {
     done
     # checks that move by themselves (lib/sbroute.py): the programs agents start them with
     do_ install -m 755 "$SRC/lib/sharedbox-route" "$LIB/sharedbox-route"
+    # test browsers that move (lib/sbbrowser.py): off unless ROUTE_CHECKS has "browser" in it
+    do_ install -m 755 "$SRC/lib/sharedbox-browser" "$LIB/sharedbox-browser"
+    do_ install -m 644 "$SRC/lib/browser-hook.cjs" "$LIB/browser-hook.cjs"
     do_ install -d -m 755 "$LIB/route-bin"
     for f in npm npx pnpm bun cargo go python3 uv nix; do do_ ln -sfn ../sharedbox-route-shim "$LIB/route-bin/$f"; done
     do_ install -m 755 "$SRC/lib/sharedbox-cmd-guard" "$LIB/sharedbox-cmd-guard"  # Python, so it lives in lib/

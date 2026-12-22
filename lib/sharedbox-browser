@@ -1,0 +1,37 @@
+#!/usr/bin/python3 -I
+"""sharedbox-browser: a test browser on the machine with room (lib/sbbrowser.py has the design).
+  sharedbox-browser start BROWSER ARGS...      in the browser's place (browser-hook.cjs starts it)
+  sharedbox-browser prepare BROWSER NAME=DEST  copy a browser to other machines and check them (background)
+  sharedbox-browser serve | ready KEY | echo   the other machine's side, over ssh
+  sharedbox-browser place                      as root, for a connection: into the machine's group for browsers"""
+import os
+import sys
+
+sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", os.path.dirname(os.path.realpath(__file__))))
+
+
+def main():
+    op = sys.argv[1] if len(sys.argv) > 1 else ""
+    if op == "start":
+        try:
+            import sbbrowser
+        except Exception:  # noqa: BLE001 - whatever is wrong with treehouse, the browser starts
+            os.execv(sys.argv[2], sys.argv[2:])
+        sbbrowser.main_browser(sys.argv[2:])
+        return
+    import sbbrowser
+    if op == "prepare":
+        sbbrowser.main_prepare(sys.argv[2], sys.argv[3:])
+    elif op == "serve":
+        sbbrowser.main_serve()
+    elif op == "ready":
+        sbbrowser.main_ready(sys.argv[2])
+    elif op == "place":
+        sbbrowser.main_place()
+    elif op == "echo":
+        sbbrowser.main_echo()
+    else:
+        sys.exit(__doc__)
+
+
+main()
