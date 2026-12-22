@@ -79,7 +79,7 @@ class PersonHere(unittest.TestCase):
             hexed = "".join(f"{int(x):02X}" for x in reversed(remote.split(".")))
             with open(os.path.join(d, "tcp"), "w") as f:
                 f.write(self.HEAD + f"   0: 01004064:{port} {hexed}:C001 {state}\n")
-            return m.person_here(SB, {"OWNER_T3_PORT": "3773"}, procnet=d, proc=d)
+            return m.person_here(SB, {"OWNER_T3_PORT": "3773", "OWNER_SITE_T3": "3775 /home/old"}, procnet=d, proc=d)
 
     def test_clients(self):
         self.assertTrue(self.here("100.64.0.9"))
@@ -88,6 +88,7 @@ class PersonHere(unittest.TestCase):
         self.assertTrue(self.here("100.64.0.1", public="cloudflare"))  # through this machine's own gate
         self.assertFalse(self.here("100.64.0.9", state="06"))
         self.assertFalse(self.here("100.64.0.9", port="1F90"))
+        self.assertTrue(self.here("100.64.0.9", port="0EBF"))          # the T3 the site opens for the owner
 
 
 class Pick(unittest.TestCase):

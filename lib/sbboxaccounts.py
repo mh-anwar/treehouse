@@ -5,7 +5,9 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
+import threading
 import time
 
 import sbcommon as sb
@@ -13,7 +15,8 @@ import sbconnect
 from sbboxcore import (
     CFG, CLAUDE_TOKEN_RE, FED_STATE, HOME, T3_UNIT, fed_nudge, fed_peers, fed_read, fed_remote_json, me_box, sctl,
     tail, user_env)
-from sbboxagents import AGENTS, PORTAL_LOGINS, gh_ok, git_ident, logged_in, nonempty
+from sbboxagents import (
+    AGENTS, GH_HOSTS, PORTAL_LOGINS, SIGNED_OUT, file_version, gh_ok, git_ident, logged_in, nonempty, saved_sign_in)
 from sbboxt3 import t3_env, t3_live_env
 
 LOGIN_SOCK = "sblogin"
@@ -71,7 +74,117 @@ def antigravity_ok(fresh=False):
     return ok
 
 
+# ---------- does a saved sign-in still work? Only the tool can say, so a new sign-in asks it first ----------
+
+ASK_LIMIT = 15  # seconds; no answer in this time (offline) counts as "can't tell"
+
+
+def _ask(cmd, drop, **env):
+    """(exit code, stdout, stderr) of one question to a tool, or None. drop: variables that would answer for another
+    sign-in than the saved one (an agent's own token, say)."""
+    e = dict({k: v for k, v in user_env().items() if not k.startswith(tuple(drop))}, **env)
+    try:
+        r = subprocess.run(cmd, env=e, cwd="/", stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           errors="replace", timeout=ASK_LIMIT)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.returncode, r.stdout, r.stderr
+
+
+def _answer(out):
+    """The JSON object in a tool's output, or {}."""
+    text = out[1] if out else ""
+    try:
+        d = json.loads(text[text.index("{"):text.rindex("}") + 1])
+    except ValueError:
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def claude_token_dead(token):
+    # `claude auth status` calls any token signed in without trying it, so this is one very short real question
+    d = _answer(_ask(["claude", "-p", "Say ok", "--model", "haiku", "--no-session-persistence", "--strict-mcp-config",
+                      "--setting-sources=", "--tools=", "--output-format", "json"],
+                     drop=("CLAUDE", "ANTHROPIC"), CLAUDE_CODE_OAUTH_TOKEN=token))
+    return d.get("api_error_status") == 401 or bool(d.get("is_error")) and "revoked" in str(d.get("result")).lower()
+
+
+def claude_login_dead():
+    return _answer(_ask(["claude", "auth", "status"], drop=("CLAUDE", "ANTHROPIC"))).get("loggedIn") is False
+
+
+def codex_dead():
+    """`codex login status` only reads the file. Reading the plan's limits goes to ChatGPT and uses nothing up."""
+    env = {k: v for k, v in user_env().items() if k != "OPENAI_API_KEY"}
+    try:
+        p = subprocess.Popen(["codex", "app-server"], env=env, cwd="/", stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, text=True, errors="replace", start_new_session=True)
+    except OSError:
+        return False
+
+    def stop():  # the whole group: the command is a wrapper around the real program
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    timer = threading.Timer(ASK_LIMIT, stop)
+    timer.start()
+    try:
+        for m in ({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "treehouse", "version": "1"}}},
+                  {"method": "initialized"}, {"id": 2, "method": "account/rateLimits/read"}):
+            p.stdin.write(json.dumps(m) + "\n")
+        p.stdin.flush()
+        for line in p.stdout:
+            d = _answer((0, line, ""))
+            if d.get("id") == 2:
+                said = str((d.get("error") or {}).get("message") or "")
+                return "401 Unauthorized" in said or "sign in again" in said.lower()
+    except OSError:
+        pass
+    finally:
+        timer.cancel()
+        stop()
+        p.communicate()
+    return False
+
+
+def gh_dead():
+    out = _ask(["gh", "auth", "status", "--active", "--hostname", "github.com"], drop=("GH_TOKEN", "GITHUB_TOKEN"))
+    said = out[1] + out[2] if out and out[0] else ""
+    return "HTTP 401" in said or "not logged in" in said
+
+
+def ask_tool(key):
+    """Ask the tool whether its saved sign-in still works, and remember a clear no for that version of the file.
+    When it can't tell (offline, too slow, an answer nobody expected), the file decides, as everywhere else."""
+    token = account_read("claude") if key == "claude" else ""
+    path, dead = {
+        # the claude launcher uses the one-year token whenever there is one, so that is the sign-in to ask about
+        "claude": (CLAUDE_TOKEN, lambda: claude_token_dead(token)) if token else
+                  (os.path.join(HOME, ".claude", ".credentials.json"), claude_login_dead),
+        "codex": (CODEX_AUTH, codex_dead), "gh": (GH_HOSTS, gh_dead),
+    }[key]
+    version = file_version(path)  # before asking: a sign-in that finishes meanwhile is never marked
+    if not version:
+        return
+    gone = dead()
+    seen = sb.read_json(SIGNED_OUT, {}) or {}
+    if gone == (seen.get(path) == version):
+        return
+    seen.pop(path, None)
+    if gone:
+        seen[path] = version
+    try:
+        os.makedirs(os.path.dirname(SIGNED_OUT), exist_ok=True)
+        sb.write_json(SIGNED_OUT, seen, mode=0o600)
+    except OSError:
+        pass
+
+
 def portal_logged_in(key, fresh=False):
+    """Signed in, by the saved files. fresh=True asks the tool itself first (up to ASK_LIMIT seconds)."""
+    if fresh and key in ("claude", "codex", "gh"):
+        ask_tool(key)
     if key == "gh":
         return gh_ok()
     if key == "t3connect":
@@ -504,9 +617,13 @@ def portal_login_start(key, console=False):
     label, cmd, paste = PORTAL_LOGINS[key]
     if not shutil.which(cmd[0]):
         return {"ok": False, "error": f"{label} isn't installed on this machine. Ask the owner."}
-    # never let a cached "signed in" block signing in again. Claude counts as signed in only with the one-year
-    # token: an ordinary `claude auth login` (~/.claude/.credentials.json) is never copied to the other machines.
-    if (account_read(key) if key == "claude" and not console else portal_logged_in(key, fresh=True)):
+    # never let a saved sign-in that no longer works block signing in again: ask the tool. Claude counts as signed in
+    # only with the one-year token: an ordinary `claude auth login` (~/.claude/.credentials.json) is never copied to
+    # the other machines.
+    signed_in = portal_logged_in(key, fresh=True)
+    if key == "claude" and not console:
+        signed_in = account_read(key) and saved_sign_in(CLAUDE_TOKEN)
+    if signed_in:
         if key == "gh":
             gh_finish()
         mark_setup_done(key)

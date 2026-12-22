@@ -222,6 +222,9 @@ DEFAULTS = {
     "CF_SEAT_LIMIT": "40",
     # port of the owner's own T3 Code on GATE_BACKEND_HOST; set it to let CF_OWNER_EMAILS open it on the public site
     "OWNER_T3_PORT": "",
+    # another T3 of the owner's account for the public site to open and sign in to instead: its port and its home folder,
+    # "3775 /home/old" (a T3 that moved here from another machine). The one on OWNER_T3_PORT stays as it is. Empty: that one
+    "OWNER_SITE_T3": "",
     # the owner's "Update treehouse" button installs the latest commit of UPDATE_BRANCH from this git checkout
     "UPDATE_SOURCE": "",
     "UPDATE_BRANCH": "main",
@@ -244,6 +247,9 @@ DEFAULTS = {
     # a T3 Code with no client connected and no agent work for this many hours goes to sleep (its socket stays, so
     # the next visit wakes it in a few seconds). Never during hackathon mode or while anything runs. 0 = never.
     "T3_IDLE_STOP_HOURS": "1",
+    # more home folders whose agent sessions go into their account's ~/me (space-separated): a T3 that moved here from another
+    # machine and kept its old home, e.g. /home/old. Read by the account that owns the folder (lib/sbme.py more_homes). Empty: none
+    "ME_MORE_HOMES": "",
     # database containers nobody used for this long (no outside connection, no agent working on their project)
     # are stopped (lib/sbdbidle.py); 0 = never
     "DB_IDLE_STOP_HOURS": "2",
@@ -1041,7 +1047,9 @@ def disk_free(path="/home"):
 
 
 # % of the last minute some program waited for it: from here on a machine is "moderate", and from here on "busy"
-PRESSURE = {"psi_cpu": (25, 60), "psi_mem": (5, 20), "psi_io": (15, 40)}
+# (the disk alone never makes it "busy": the kernel also counts background jobs that only use the disk while nobody else
+# does, so half a minute of waiting there can be a clean-up or a test VM that slows nobody down)
+PRESSURE = {"psi_cpu": (25, 60), "psi_mem": (5, 20), "psi_io": (15, 100)}
 
 
 def box_load():
@@ -1558,6 +1566,18 @@ def _write_nix_block(path, fixed):
         except OSError:
             pass
         raise
+
+
+def owner_site_t3(cfg):
+    """(port, home) of the T3 the public site opens for the owner: what OWNER_SITE_T3 names, else (OWNER_T3_PORT, None). (None, None)
+    when the owner's T3 isn't on this machine's site. Who makes a sign-in for it checks the folder's owner (sbadminportal.py)."""
+    own = str(cfg.get("OWNER_T3_PORT") or "").strip()
+    if not own.isdigit():
+        return None, None
+    m = re.fullmatch(r"(\d{2,5}) +(/\S+)", str(cfg.get("OWNER_SITE_T3") or "").strip())
+    if m and int(m[1]) < 65536:
+        return int(m[1]), m[2].rstrip("/")
+    return int(own), None
 
 
 def set_config(updates, path=None):

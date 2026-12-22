@@ -483,8 +483,11 @@ def machines_section(owner=False, allowed=None, names=None, links=None, btn=None
                     f'<div class="bar"><i style="width:{pct:.0f}%;background:{color}"></i></div>'
                     + (f'<div class="sub">{sub}</div>' if sub else "") + "</div>")
         ncpu = d.get("ncpu")
-        cpu = meter("CPU", d.get("cpu"), f"{d['cpu']:.0f}% busy" if d.get("cpu") is not None else "",
-                    f"of {ncpu} cores" if ncpu else "")
+        if ncpu and d.get("cpu") is not None:   # like memory: how much of what there is
+            used = f"{d['cpu'] / 100 * ncpu:.1f}".removesuffix(".0")
+            cpu = meter("CPU", d["cpu"], f"{used} <small>of {ncpu} cores</small>", f"in use, {d['cpu']:.0f}%")
+        else:
+            cpu = meter("CPU", d.get("cpu"), f"{d['cpu']:.0f}% busy" if d.get("cpu") is not None else "")
         if d.get("mem_total_b"):
             used, tot = d.get("mem_used_b") or 0, d["mem_total_b"]
             mem = meter("Memory", 100 * used / tot, f"{e(size(used))} <small>of {e(size(tot))}</small>", "in use")

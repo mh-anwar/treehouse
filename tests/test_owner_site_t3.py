@@ -1,0 +1,67 @@
+"""OWNER_SITE_T3: the public site opens another T3 of the owner's account.
+    python3 -m unittest tests.test_owner_site_t3 -v"""
+
+import os
+import pwd
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import sbtestenv  # noqa: E402
+
+admin = sbtestenv.load_admin()
+import sbadminportal  # noqa: E402
+import sbcommon as sb  # noqa: E402
+
+
+class OwnerSiteT3(unittest.TestCase):
+    def test_which_t3(self):
+        for own, site, want in (("3773", "", (3773, None)), ("3773", "3775 /home/old/", (3775, "/home/old")),
+                                ("", "3775 /home/old", (None, None)),            # the site has no T3 for the owner
+                                ("3773", "3775", (3773, None)), ("3773", "99999 /home/old", (3773, None)),
+                                ("3773", "3775 old", (3773, None))):
+            self.assertEqual(sb.owner_site_t3({"OWNER_T3_PORT": own, "OWNER_SITE_T3": site}), want, (own, site))
+
+    def pair(self, site, home):
+        """The command a sign-in runs, the address it wakes first, and the answer."""
+        ran, asked = [], []
+        me = pwd.getpwuid(os.getuid())
+        pw = pwd.struct_passwd((me.pw_name, "x", me.pw_uid, me.pw_gid, "", home, "/bin/sh"))
+        opener = mock.Mock(open=lambda url, timeout: (asked.append(url), mock.MagicMock())[1])
+        cfg = {"OWNER_T3_PORT": "3773", "OWNER_SITE_T3": site, "GATE_BACKEND_HOST": "127.0.0.1"}
+
+        def as_user(_pw, cmd, **_kw):
+            ran.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, "Pairing URL: http://x/pair#token=t\n", "")
+        with mock.patch.multiple(sbadminportal, cf_mode=lambda c: True, cf_email=lambda c, j: "o@x.io", owner_t3_user=lambda c: pw,
+                                 as_user=as_user), \
+                mock.patch.multiple(sb, owner_emails=lambda c: ["o@x.io"], log_event=lambda *a, **k: None), \
+                mock.patch.object(sbadminportal.urllib.request, "build_opener", lambda *a: opener):
+            out = sbadminportal.handle_owner_pair(cfg, "r", {"cf_jwt": "j"})
+        return ran, asked, out
+
+    def test_the_sign_in_is_made_in_the_t3_the_site_opens(self):
+        with tempfile.TemporaryDirectory() as t:
+            t = os.path.realpath(t)
+            home, old = os.path.join(t, "me"), os.path.join(t, "old")
+            for h in (home, old):
+                os.makedirs(os.path.join(h, ".t3/runtime/versions/1"))
+                open(os.path.join(h, ".t3/runtime/versions/1/t3"), "w").close()
+            ran, asked, out = self.pair("", home)
+            self.assertEqual((ran[0][0], "--base-dir" in ran[0], asked), (home + "/.t3/runtime/versions/1/t3", False,
+                             ["http://127.0.0.1:3773/api/auth/session"]))
+            ran, asked, out = self.pair("3775 " + old, home)
+            self.assertEqual((ran[0][0], ran[0][-2:], asked, out["ok"]), (old + "/.t3/runtime/versions/1/t3",
+                             ["--base-dir", old + "/.t3"], ["http://127.0.0.1:3775/api/auth/session"], True))
+            os.symlink(old, os.path.join(t, "link"))
+            for bad in (os.path.join(t, "link"), "/etc", "/nowhere"):       # a link, somebody else's, missing: no sign-in at all
+                if os.getuid() or bad != "/etc":
+                    ran, asked, out = self.pair("3775 " + bad, home)
+                    self.assertEqual((ran, out["ok"]), ([], False), bad)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -74,6 +74,7 @@ FOUND = [
     ("sudo", "echo '{}' | sudo -S ls", PW),
     ("flag", "tool --password {} --name x", "Zebra99!"),
     ("said", "my password is {} ok", "Zebra99!"),
+    ("said, a word and a number", "pw: {}", "hunter2"),
     ("pin", "the pin is {}", "4821"),
     ("pairing", "Token: {}\n", "QK7ZP2WM4XTC"),
     ("bcrypt", "{}", "$2" + "b$12$" + fake(53)),
@@ -88,7 +89,7 @@ KEPT = [
     "passed=12 failed=3", "API_KEY=\nMODEL=opus-5", "--pass: #4ade80;", '("RESTIC_PASSWORD", "RESTIC_REPOSITORY")', "PWD=/home/ada/x9",
     'fail("NO_API_KEY", "Set a key in 2 steps")', "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJ" + fake(40), "SHA256:" + fake(43),
     "password: `${secret}`", "Authorization',\n9f8a7b6c5d4e: next", "the last pass: 7f3ab2c91 pushed", '{"password": "パスワード"}',
-    "send the password on stdin: `tool-x9 /dev/stdin`", '"passwd": "shadow"', "ALL PASS  a1-run-7f3ab2c9-of-d4e5-x9k2", "license_key_id: 12", "the token expired after 30 minutes", "-----BEGIN PRIVATE KEY-----",
+    "send the password on stdin: `tool-x9 /dev/stdin`", '"passwd": "shadow"', "upgrade passwd:amd64 1:4.13", "ALL PASS  a1-run-7f3ab2c9-of-d4e5-x9k2", "license_key_id: 12", "the token expired after 30 minutes", "-----BEGIN PRIVATE KEY-----",
 ]
 
 
@@ -131,6 +132,20 @@ class Detect(unittest.TestCase):
                     self.assertNotIn(secret, out)
                     json.loads(out)
                     json.loads(json.loads(out)["text"]) if t is twice else None
+
+    def test_found_at_any_depth(self):
+        """JSON in JSON, up to six deep, with an escape right before and after the secret."""
+        for what, around, secret in FOUND:
+            for before in ("\n", "\t", '"', "\\", "\x1b[32m", "/a\n"):
+                for after in ("\n", '"', "\\", ""):
+                    t = before + around.format(secret) + after
+                    for depth in range(1, 7):
+                        t = json.dumps({"command": t}, ensure_ascii=depth % 2 == 0)
+                        if depth < 3 or before == "\n":
+                            x = self.h.hide(t)
+                            for _ in range(depth):
+                                x = json.loads(x)["command"]
+                            self.assertNotIn(secret, x, (what, before, after, depth))
 
     def test_kept(self):
         for t in KEPT:
@@ -617,6 +632,38 @@ class Clean(Home):
         con.close()
         sbme.clean(self.home, say=lambda t: None)
         self.assertClean(self.home)
+
+    def test_the_persons_own_files_stay_as_they_are(self):
+        """~/me is theirs, raw/ too: `clean` touches only the copies treehouse made."""
+        me = os.path.join(self.home, "me")
+        mine = ["raw/scan-tmp", "raw/mine.xz", "raw/photos/a.xz", "raw/claude/notes.xz", "raw/claude/projects/-w/diary.xz", "raw/claude/projects/x-tmp",
+                "raw/codex/old.jsonl.xz", "raw/claude/projects/-w/tool-results/a.txt", "notes/keys-tmp", "agents.db.bak", "x.clean-tmp"]
+        for p in mine:
+            os.makedirs(os.path.dirname(os.path.join(me, p)), exist_ok=True)
+            with open(os.path.join(me, p), "wb") as f:
+                f.write(lzma.compress(GH.encode()) if p.endswith(".xz") else GH.encode())
+        os.symlink(os.path.join(me, "raw/mine.xz"), os.path.join(me, "raw/claude/projects/-w/link.jsonl.xz"))
+        odd = os.path.join(me, "raw/claude/projects/-w/tool-results/log.xz.txt.xz")           # one of ours, with .xz inside its name
+        with open(odd, "wb") as f:
+            f.write(lzma.compress(GH.encode()))
+        stopped = os.path.join(me, "raw/claude/projects/-w/s1.jsonl.xz.clean-tmp")
+        with open(stopped, "w") as f:
+            f.write("half")
+
+        def state():
+            out = {}
+            for p in mine:
+                with open(os.path.join(me, p), "rb") as f:
+                    out[p] = (f.read(), os.stat(os.path.join(me, p)).st_mtime_ns)
+            return out
+        for p in [*(os.path.join(me, x) for x in mine), stopped]:
+            os.utime(p, (time.time() - 90000,) * 2)
+        before = state()
+        r = sbme.clean(self.home, say=lambda t: None)
+        self.assertEqual(state(), before)
+        self.assertEqual((r["raw"]["files"], r["raw"]["errors"]), (7, 0))
+        self.assertNotIn(GH, lzma.open(odd, "rt").read())
+        self.assertFalse(os.path.exists(stopped))
 
     def test_needs_disk(self):
         with mock.patch.object(sbme.shutil, "disk_usage", return_value=mock.Mock(free=1000)), self.assertRaises(RuntimeError):

@@ -20,7 +20,7 @@ shared_json = os.path.join(TMP, "shared.json")
 with open(conf, "w") as f:
     f.write("PUBLIC_URL=https://treehouse.test\nPUBLIC_MODE=cloudflare\nCF_TEAM_DOMAIN=x.cloudflareaccess.com\n"
             "CF_ACCESS_AUD=aaaaaaaaaaaaaaaaaaaa\nGATE_BACKEND_HOST=127.0.0.1\nCF_OWNER_EMAILS=owner@x.io\n"
-            "PORT_BASE=31000\nPORT_BLOCK=10\nFRIEND_UID_MIN=2000\nOWNER_T3_PORT=31018\nSHARED_PUBLIC_LINKS=yes\n")
+            "PORT_BASE=31000\nPORT_BLOCK=10\nFRIEND_UID_MIN=2000\nOWNER_T3_PORT=31099\nOWNER_SITE_T3=31018 /home/old\nSHARED_PUBLIC_LINKS=yes\n")
 with open(shared_json, "w") as f:
     json.dump({"web": {"port": 31100}, "down": {"port": 31101}, "BAD": {"port": 1}}, f)
 os.environ.update(SHAREDBOX_CONF=conf, SHAREDBOX_LIB=os.path.join(WT, "lib"), SHAREDBOX_STATE=TMP)

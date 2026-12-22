@@ -129,6 +129,8 @@ def person_here(sb, cfg, procnet="/proc/net", proc="/proc", now=None):
     import sbdbidle
     owner = str(cfg.get("OWNER_T3_PORT") or "").strip()
     ports = {int(owner) if owner.isdigit() else 3773}     # everyone's T3: the owner's, then each friend's first port
+    site = str(cfg.get("OWNER_SITE_T3") or "").split()    # and the one the site opens for the owner instead
+    ports |= {int(site[0])} if site and site[0].isdigit() else set()
     first = sb.cfg_int(cfg, "FRIEND_UID_MIN") if cfg.get("FRIEND_UID_MIN") else None
     if first:
         ports |= {sb.port_range(cfg, u.pw_uid)[0] for u in pwd.getpwall() if first <= u.pw_uid < 60000}
@@ -677,7 +679,7 @@ def cmd_boxes_login(sb, cfg, user, home, a):
                 break
             time.sleep(3)
     else:
-        out = remote_json(dest, f"box _portal login-start {a.key}", timeout=60)
+        out = remote_json(dest, f"box _portal login-start {a.key}", timeout=90)
         print(login_text(a.on, a.key, out))
         sys.exit(0 if out.get("ok") else 1)
     print(f"{a.key} on {a.on}: " + ("logged in" if out.get("done") else out.get("error", "not yet")))
