@@ -93,8 +93,11 @@ off for one account.
 - **The far side** (`sharedbox-route serve`, over the account's own SSH): the project at the same path, the same account
   and machine name, the system read-only, a private home, `/tmp`, process list and network (bubblewrap and pasta). It
   can't reach that machine's databases or servers. It takes a slot in that machine's check queue. No new port or service.
-- **Copying**: rsync into `~/.sharedbox/mirror/`, dependencies exactly as they are here; never `.env*`, keys, tokens or
+- **Copying**: rsync into `~/.sharedbox/mirror/`, dependencies exactly as they are here, file times to the nanosecond (a copy last used for another
+  worktree is compared by content and loses its caches); never `.env*`, keys, tokens or
   credential files, and only listed environment variables.
+- **What a comparison covers**: this command, these `.env` files, the names of the other files Git ignores, and the
+  servers named here. Another worktree without them is compared for itself. More than 4 MB of output isn't compared.
 - **When something goes wrong**: the far side writes the exit code down itself. Without it (machine gone, link cut, copy
   failed, stopped for memory) the command runs here. A command that fails there, or skips tests it
   wasn't known to skip, runs here before its result is shown, until failures have matched twice.
