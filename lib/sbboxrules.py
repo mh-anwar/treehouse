@@ -324,6 +324,7 @@ TOPIC_LINES = {  # `box help`: one line per topic (a test checks every topic has
     "hackathon": "hackathon mode: what changes while it's on",
     "machines": "the owner's other machines, and when to move work there",
     "projects": "the same project on all the user's machines",
+    "workspaces": "agents whose project needs a database or an app, on another machine",
     "msg": "messages between people and their agents",
     "where": "where someone is, and your own status",
     "me": "the user's own agent history (~/me)",

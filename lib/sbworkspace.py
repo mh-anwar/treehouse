@@ -75,6 +75,8 @@ AWAY, CLAIMS = "refs/treehouse/away", "refs/treehouse/claims"
 READY_FOR = 7 * 86400        # a rehearsal older than this no longer says enough
 REFRESH_EVERY = 86400        # lockfile, migrations or the project's scripts changed: rehearsed again, at most daily
 ARRIVE_WAIT = 180            # how long the other machine waits for T3 to make the checkout
+FRESH_WAIT = 15              # and how long a start waits for a newer version of a carried volume
+ARRIVE_EARLY = 10            # and T3 may have made it this long before the other machine heard of it
 SAVE_EVERY = 60
 SLEEP_AFTER = 12 * 3600      # nothing changed for this long: its services are removed (`env` starts them again)
 KEEP_MERGED, KEEP_SAVED = 7 * 86400, 30 * 86400
@@ -351,9 +353,9 @@ def read_text(path):
         return ""
 
 
-def carry_volume(home, req, main, c, me, ask=None):
+def carry_volume(home, req, main, c, me, ask=None, gate=None):
     """Bring one volume from home when home's is another version. Straight from Docker to Docker over SSH, never a file
-    in between, compared by checksum, and swapped in only when complete. Returns whether it changed."""
+    in between, compared by checksum, and swapped in only when complete and `gate` is free. Returns whether it changed."""
     import sbmulti
     others = docker_readers(me)
     if others:
@@ -379,7 +381,7 @@ def carry_volume(home, req, main, c, me, ask=None):
             capture_output=True, timeout=1800)
         if w.returncode != 0 or p.wait(60) != 0 or run(reader(new, c["image"], SUM), env=env)[1].strip() != head["sum"]:
             raise Trouble(f"the copy of {c['volume']} isn't complete; not used")
-        with locked(os.path.join(main, c["lock"])) if c.get("lock") else contextlib.nullcontext():
+        with gate or contextlib.nullcontext(), locked(os.path.join(main, c["lock"])) if c.get("lock") else contextlib.nullcontext():
             v = shlex.quote(c["volume"])
             must(run(f"docker volume rm -f {v} >/dev/null; docker volume create {v} >/dev/null && docker run --rm --network none "
                      f"--entrypoint sh -v {new}:/from:ro -v {v}:/to {shlex.quote(c['image'])} -c 'cp -a /from/. /to/'",
@@ -540,16 +542,30 @@ def arrive(home, req, me, wait=ARRIVE_WAIT, timer=None):
     """This machine's side of a moved start: bring the base up to date while T3 makes the checkout, then its packages and
     services. Returns the workspace, or None when no checkout came."""
     recipe = check_recipe(dict(req["recipe"]))
-    main, since, d = os.path.join(home, req["name"]), time.time() - 2, base_dir(home)
-    late = []
+    main, since, d = os.path.join(home, req["name"]), time.time() - req.get("age", 0) - ARRIVE_EARLY, base_dir(home)
+    late, me_in = [], pysecrets.token_hex(4)
+
+    def coming(s):
+        """The commits of starts that are on their way or just came: nothing says which checkout is whose."""
+        for k in [k for k, (ts, _) in s.items() if time.time() - ts > wait]:
+            del s[k]
+        s[me_in] = [time.time(), req.get("sha") or ""]
+        return {sha for _, sha in s.values()}
+    arriving = sbbalance.locked_store(os.path.join(d, "arriving.json"))
+    arriving(coming)
+
+    gate, code = threading.Lock(), threading.Event()     # gate: held while services start from the carried volumes
 
     def fresh():
         try:
             refresh_base(main, req, url(req["dest"], req["root"]))
+            code.set()
             for c in recipe.get("carry") or []:
-                carry_volume(home, req, main, c, me)
+                carry_volume(home, req, main, c, me, gate=gate)
         except (Trouble, OSError, subprocess.SubprocessError) as ex:
-            late.append(str(ex))       # the copy that's here will do
+            late.append(str(ex))       # what's here will do
+        finally:
+            code.set()
     t = threading.Thread(target=fresh, daemon=True)
     t.start()
     end, found = time.monotonic() + wait, None
@@ -570,12 +586,16 @@ def arrive(home, req, me, wait=ARRIVE_WAIT, timer=None):
         return None
     if timer:
         timer()
-    if req.get("sha"):       # the same check and command the agent was given; whoever comes first does it
+    # the same check and command the agent was given; whoever comes first does it. Not when starts at another commit
+    # arrive at the same time: this checkout may be theirs
+    if req.get("sha") and arriving(lambda s: {sha for _, sha in s.values()}) == {req["sha"]}:
         pin(path, req)
-    t.join(120)
-    if late:
-        rec["old_base"] = late[0]
-    return start(home, rec)
+    code.wait(60)
+    t.join(max(0, FRESH_WAIT - (time.time() - t0)))
+    with gate:       # a newer volume that isn't here yet is for the next start
+        rec = start(home, {**rec, "old_base": late[0] if late else "a newer one was still on its way" if t.is_alive() else ""})
+    t.join(600)
+    return rec
 
 
 def pin(path, req):
@@ -621,7 +641,7 @@ def mine(home, cwd):
 
 def env_text(home, cwd, wait=900):
     """The services' variables for the workspace in `cwd`, once they're ready."""
-    end = time.monotonic() + wait
+    end, again = time.monotonic() + wait, False
     while True:
         rec = mine(home, cwd)
         if not rec:
@@ -636,7 +656,12 @@ def env_text(home, cwd, wait=900):
             raise Trouble(f"The services didn't start: {rec['why']}. Work without them if you can, or say so in your answer.")
         if rec["state"] == "ready":
             rc, out = in_slot(rec["recipe"]["env"], home, rec["slot"], rec["worktree"], timeout=60)
-            return must((rc, out), "The services don't answer")
+            if rc == 0 or again:
+                return must((rc, out), "The services don't answer")
+            again = True       # stopped while nobody used them, or by a restart of the machine
+            put(home, {**rec, "state": "starting", "since": time.time()})
+            start(home, {**rec, "since": time.time()})
+            continue
         if time.monotonic() > end:
             raise Trouble(f"The services aren't ready after {wait // 60} minutes; {rec['log']} shows where they are.")
         time.sleep(0.5)
@@ -823,8 +848,9 @@ def request(w, root, recipe, to, tree="", sha=""):
 def on_other(w, name, sub, req, timeout=7200):
     """One of this module's commands on another machine: its last line as JSON, or {"error"}."""
     rc, out = far(w.dest(name), f"{BOX} {sub}", json.dumps(req), timeout)
+    lines = out.strip().splitlines()
     try:
-        return json.loads(out.strip().splitlines()[-1])
+        return {**json.loads(lines[-1]), "steps": lines[:-1]}
     except (IndexError, ValueError):
         return {"error": sbprojects.last_line(out) if rc else "no answer"}
 
@@ -996,7 +1022,8 @@ def add_parsers(s, sb, cfg, user, home, t3_add):
                 sys.exit(0 if len(a.args) == 2 and drop_claim(root, *a.args) else 1)
             n = claim(root, home, *a.args[:2])
             if not n:
-                sys.exit(f"box workspace: {a.args[0]} {a.args[1]} is taken; try the next one.")
+                print(f"box workspace: {a.args[0]} {a.args[1]} is taken; try the next one.", file=sys.stderr)
+                sys.exit(3)       # 1 is anything else: a script must not go on to the next number then
             print(n)
         elif a.op == "save":
             rec = mine(home, cwd)
@@ -1026,8 +1053,9 @@ def add_parsers(s, sb, cfg, user, home, t3_add):
     def go(a):
         import sbplace
         req = json.loads(sys.stdin.read())
-        w = world()
-        r = on_other(w, a.name, "_workspace-arrive", request(w, req["root"], load(req["root"], home), a.name, req["tree"], req["sha"]), 1800)
+        w, asked = world(), time.time()
+        full = request(w, req["root"], load(req["tree"], home) or load(req["root"], home), a.name, req["tree"], req["sha"])
+        r = on_other(w, a.name, "_workspace-arrive", {**full, "age": time.time() - asked}, 1800)
         sbplace.write_log(home, {"ts": time.time(), "tool": "workspace", "title": r.get("id") or os.path.basename(req["root"]), "from": w.here(),
                                  "to": "", "on": a.name, "why": f"its services were ready after {r['seconds']} s" if r.get("state") == "ready"
                                  else f"its services aren't running: {r.get('why') or r.get('error') or 'no checkout came'}"})

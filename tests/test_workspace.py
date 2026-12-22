@@ -183,6 +183,12 @@ class Arrive(Machines):
         rec = self.arrive(sha=git(tree, "rev-parse", "HEAD"), tree=tree)
         self.assertEqual(ws.read_text(os.path.join(rec["worktree"], "app.txt")), "wip\n")
 
+    def test_a_checkout_that_may_be_another_starts_is_not_moved_to_this_ones_commit(self):
+        ws.sbbalance.locked_store(os.path.join(ws.base_dir(self.oak), "arriving.json"))(
+            lambda s: s.update(other=[time.time(), "b" * 40]))
+        with mock.patch.object(ws, "pin", side_effect=AssertionError("moved")):
+            self.assertEqual(self.arrive(sha="a" * 40)["state"], "ready")
+
     def test_an_older_checkout_is_never_taken(self):
         self.checkout("old", "old")
         time.sleep(0.05)
