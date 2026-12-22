@@ -2,6 +2,8 @@
 no root, no network:
     python3 -m unittest tests.test_history -v"""
 
+import importlib.machinery
+import importlib.util
 import os
 import re
 import sys
@@ -24,6 +26,9 @@ import sbwebpages  # noqa: E402
 
 NOW = int(time.time())
 admin = sbtestenv.load_admin()
+_loader = importlib.machinery.SourceFileLoader("history_web", os.path.join(sbtestenv.LIB, "sharedbox-web"))
+web = importlib.util.module_from_spec(importlib.util.spec_from_loader("history_web", _loader))
+_loader.exec_module(web)
 
 
 class History(unittest.TestCase):
@@ -186,7 +191,7 @@ class History(unittest.TestCase):
         def box_portal(pw, args, input_text=None):
             ran.append((pw.pw_name, args, input_text))
             return {"ok": True}
-        cfg = dict(sb.DEFAULTS, CF_OWNER_EMAILS="ada@example.net")
+        cfg = dict(sb.DEFAULTS, CF_OWNER_EMAILS="ada@example.net", BOXES="birchbox=100.64.0.1 oakbox=100.64.0.2")
         with mock.patch.object(sb, "tailscale_whois", return_value=who), \
                 mock.patch.object(sb, "tailscale_ip4", return_value="100.64.0.1"), \
                 mock.patch.object(sb, "friend_users", return_value=friends or {}), \
@@ -205,6 +210,43 @@ class History(unittest.TestCase):
         friends = {"alice": {"ts_id": "nAlice", "status": "active"}, "bob": {"ts_id": "nBob", "status": "active"}}
         res, ran = self.ask_root({"ip": "100.64.0.8", "ts_id": "nAlice", "id": history_data.CHAT}, who, friends)
         self.assertEqual((res["ok"], ran[0][0]), (True, "alice"))
+
+    def test_asked_from_a_treehouse_machine_it_shows_nothing(self):
+        """Everyone with an account on a machine sends from its address, and Tailscale names the machine's owner for it.
+        So neither root nor the website may take such a request for that person, even when they have an account here."""
+        who = {"id": "nAlice", "login": "alice@example.net", "display": "Alice", "node": "oakbox"}
+        friends = {"alice": {"ts_id": "nAlice", "status": "active"}}
+        ask = {"ts_id": "nAlice", "id": history_data.CHAT}
+        self.assertTrue(self.ask_root(dict(ask, ip="100.64.0.8"), who, friends)[0]["ok"])  # her own phone
+        for ip in ("100.64.0.2", "100.64.0.1", "127.0.0.1"):
+            for op in ("chats", "prompts", "chat"):
+                res, ran = self.ask_root(dict(ask, ip=ip, op=op), who, friends)
+                self.assertEqual((res["ok"], ran), (False, []), (ip, op))
+
+        def page(ip):
+            """GET /me?tab=history as the website answers it to this address: (the page, what it asked root)."""
+            asked, sent = [], []
+            req = web.Handler.__new__(web.Handler)
+            req.path, req.client_address, req.headers = f"/me?tab=history&chat={history_data.CHAT}", (ip, 1), {"Host": "x"}
+            req.send = lambda code, body, *a, **k: sent.append(body)
+
+            def call(ip_, who_, action, **kw):
+                asked.append(action)
+                return h.answer(self.home, kw) if action == "history" else {"ok": True, "messages": []}
+            with mock.patch.object(sb, "tailscale_whois", return_value=who), \
+                    mock.patch.object(sb, "tailscale_ip4", return_value="100.64.0.1"), \
+                    mock.patch.object(sb, "boxes", return_value={"birchbox": "100.64.0.1", "oakbox": "100.64.0.2"}), \
+                    mock.patch.object(sb, "friend_users", return_value=friends), \
+                    mock.patch.object(web, "host_ok", return_value=True), \
+                    mock.patch.object(sbwebcore, "SELF_IP", "100.64.0.1"), \
+                    mock.patch.object(sbwebcore, "portal_call", call):
+                req.do_GET()
+            return sent[0], asked
+        self.assertIn("Fix photo upload", page("100.64.0.8")[0])
+        for ip in ("100.64.0.2", "::ffff:100.64.0.2", "100.64.0.1"):
+            body, asked = page(ip)
+            self.assertNotIn("Fix photo upload", body, ip)
+            self.assertEqual(asked, [], ip)
 
     def test_the_public_site_uses_the_signed_in_account(self):
         for owner, want in ((False, "alice"), (True, "ada")):
