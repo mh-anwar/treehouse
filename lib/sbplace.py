@@ -342,7 +342,9 @@ def route_info(home, git=sbprojects.run_git, back=""):
         key = repo_key(url)
         if key not in projects or rank < projects[key][0]:
             projects[key] = (rank, pid)
+    import sbrouterusage
     return {"v": 1, "projects": {k: p for k, (_, p) in projects.items()}, "scratch": scratch, "clones": clones, "ready": ready_logins(home),
+            "router": sbrouterusage.summary_for_peer(home),
             "back": back, "workspaces": sbworkspace.ready_info(home)}
 
 
@@ -468,6 +470,74 @@ def note_for_child(here, to, sha, dest, source="origin"):
             f"That session can't see files here, so put everything it needs in your final answer. If you commit, do it on a "
             f"branch, don't merge, and end with the branch and the folder, so it can run "
             f"`git fetch {dest}:<folder> <branch>`.")
+
+
+def choose_subscription(tool, inp, th, router_state, ready_map, now, sub_sent=None):
+    """Choose a subscription (provider instance id) when the router is enabled.
+
+    Never changes a model explicitly named by the caller: if a model is named, only switches among ready instances
+    using the same driver. Never overrides an explicitly chosen provider instance. Returns (sub_id, why) or ("", "").
+    """
+    import sbrouter
+    if tool not in ("delegate_task", "t3_thread_launch") or not isinstance(router_state, dict):
+        return "", ""
+    subs_map = router_state.get("subs") or {}
+    if len(subs_map) < 2:
+        return "", ""
+    launch = tool == "t3_thread_launch"
+    if launch:
+        ms = inp.get("modelSelection") if isinstance(inp.get("modelSelection"), dict) else {}
+        explicit_inst = ms.get("instanceId")
+        named_model = ms.get("model") or ""
+    else:
+        tg = inp.get("target") if isinstance(inp.get("target"), dict) else {}
+        explicit_inst = tg.get("providerInstanceId")
+        named_model = tg.get("model") or ""
+    if explicit_inst:
+        return "", ""
+    cur_model = (th or {}).get("model") or {}
+    cur_inst = str(cur_model.get("instanceId") or "")
+    cur_driver = (ready_map or {}).get(cur_inst) or (subs_map.get(cur_inst) or {}).get("driver") or ""
+    eligible = []
+    for sid, s in subs_map.items():
+        if not isinstance(s, dict):
+            continue
+        if ready_map and sid not in ready_map:
+            continue
+        if named_model and cur_driver and s.get("driver") != cur_driver:
+            continue
+        eligible.append(s)
+    if len(eligible) < 2:
+        return "", ""
+    starts_by = {}
+    for sid in subs_map:
+        combined = list((router_state.get("starts") or {}).get(sid) or ()) + list((sub_sent or {}).get(sid) or ())
+        starts_by[sid] = sbrouter.recent_starts_weight(combined, now)
+    pick = sbrouter.choose(eligible, now, model=named_model, starts_by_sub=starts_by)
+    if not pick:
+        return "", ""
+    return pick["id"], pick["why"]
+
+
+def rewrite_subscription(tool, inp, sub_id, th=None):
+    """Return a copy of `inp` with only its provider instance pointed at `sub_id` (keeping any named model)."""
+    out = json.loads(json.dumps(inp))
+    if tool == "delegate_task":
+        out["target"] = {**(out.get("target") or {}), "providerInstanceId": sub_id}
+        return out
+    ms = dict(out.get("modelSelection") or (th or {}).get("model") or {})
+    ms["instanceId"] = sub_id
+    out["modelSelection"] = ms
+    return out
+
+
+def count_sub(state, sub_id, now, n=1):
+    """Record a recent subscription start under the same state lock so bursts spread."""
+    import sbrouter
+    subs = state.setdefault("sub_sent", {})
+    kept = [e for e in subs.get(sub_id) or [] if -60 < now - e.get("ts", 0) < sbrouter.START_GONE_S]
+    kept.append({"ts": now, "n": n})
+    subs[sub_id] = kept[-50:]
 
 
 def rewrite(tool, inp, plan):
@@ -1017,6 +1087,24 @@ def _place(event, w, store, now):
         w.background("_route-prepare", n, stdin=json.dumps({"url": facts["url"]}))
     to, why = got
     if to == here:
+        import sbrouterusage
+        if sbrouterusage.router_enabled(w.cfg, w.home) and tool in ("delegate_task", "t3_thread_launch"):
+            rst = sbrouterusage.read_state(w.home)
+            sub_sent = store(lambda s: dict(s.get("sub_sent") or {}))
+            picked, pwhy = choose_subscription(tool, inp, th, rst, ready_logins(w.home), now, sub_sent=sub_sent)
+            cur_inst = str((th.get("model") or {}).get("instanceId") or "")
+            if picked and picked != cur_inst:
+                store(lambda s: count_sub(s, picked, now))
+                sbrouterusage.append_decision(w.home, {"ts": int(now), "tool": tool, "title": entry["title"],
+                                                       "sub": picked, "label": (rst.get("subs") or {}).get(picked, {}).get("label", picked),
+                                                       "machine": here, "why": pwhy})
+                out = {"updatedInput": rewrite_subscription(tool, inp, picked, th),
+                       "additionalContext": f"treehouse routed this to subscription {picked} ({pwhy})."}
+                if codex:
+                    out["permissionDecision"] = "allow"
+                return {**entry, "sub": picked, "why": pwhy}, out, True
+            if picked:
+                store(lambda s: count_sub(s, picked, now))
         return stay(why, counted=True)
     source = "origin"
     if to in known["here_only"] or facts and not facts["branch"] and not on_origin:
@@ -1038,10 +1126,25 @@ def _place(event, w, store, now):
                 {"permissionDecision": "deny", "permissionDecisionReason": launches_instead(inp, plan)}, True)
     if needs:
         w.background("_workspace-go", to, stdin=json.dumps({"root": root, "tree": tree, "sha": sha}))
-    out = {"updatedInput": rewrite(tool, inp, plan), "additionalContext": told(plan, tool)}
+    rewritten = rewrite(tool, inp, plan)
+    picked_sub = ""
+    import sbrouterusage
+    if sbrouterusage.router_enabled(w.cfg, w.home) and tool in ("delegate_task", "t3_thread_launch"):
+        rst = sbrouterusage.read_state(w.home)
+        sub_sent = store(lambda s: dict(s.get("sub_sent") or {}))
+        peer_ready = (known.get("infos") or {}).get(to, {}).get("ready") or {}
+        picked, pwhy = choose_subscription(tool, inp, th, rst, peer_ready, now, sub_sent=sub_sent)
+        if picked:
+            picked_sub = picked
+            store(lambda s: count_sub(s, picked, now))
+            rewritten = rewrite_subscription(tool, rewritten, picked, th)
+            sbrouterusage.append_decision(w.home, {"ts": int(now), "tool": tool, "title": entry["title"],
+                                                   "sub": picked, "label": (rst.get("subs") or {}).get(picked, {}).get("label", picked),
+                                                   "machine": to, "why": pwhy})
+    out = {"updatedInput": rewritten, "additionalContext": told(plan, tool)}
     if codex:
         out["permissionDecision"] = "allow"
-    return {**entry, "to": to, "why": why}, out, True
+    return {**entry, "to": to, **({"sub": picked_sub} if picked_sub else {}), "why": why}, out, True
 
 
 def run_hook(sb, cfg, user, home, stdin):
@@ -1053,7 +1156,9 @@ def run_hook(sb, cfg, user, home, stdin):
     event, entry, out, w = {}, None, None, None
     try:
         event = json.loads(stdin.read() or "{}")
-        if not isinstance(event, dict) or not is_on(cfg, home) or len(sb.boxes(cfg)) < 2:
+        import sbrouterusage
+        has_multi_sub = sbrouterusage.router_enabled(cfg, home) and len((sbrouterusage.read_state(home).get("subs") or {})) >= 2
+        if not isinstance(event, dict) or (not is_on(cfg, home) and not has_multi_sub) or (len(sb.boxes(cfg)) < 2 and not has_multi_sub):
             return
         signal.signal(signal.SIGALRM, late)
         signal.setitimer(signal.ITIMER_REAL, DEADLINE)

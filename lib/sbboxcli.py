@@ -33,6 +33,7 @@ from sbboxprojects import (
     cmd_projects_sync, cmd_scratch_pass, cmd_teammates, cmd_telegram, cmd_telemetry, cmd_telemetry_export, projects_remote,
     projects_t3_add)
 from sbboxportal import LOGIN_KEYS, cmd_login, cmd_portal, cmd_ssh_key
+from sbboxrouter import cmd_router, cmd_router_tick
 
 TG_OPS = ("status", "link", "test", "notify", "unlink", "setup", "off")
 
@@ -301,6 +302,15 @@ def build_parser():
     x.add_argument("--result", choices=["fixed", "nothing", "not-ours", "needs-owner"], help="done: how it ended")
     x.add_argument("--here", action="store_true", help="on, off: this machine only")
     x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_problems)
+    x = s.add_parser("router", help="subscription usage, smart routing choices, and thread successor: status, on, off, "
+                                    "successor on|off, prefer|reserve|never|default NAME, why THREAD, continue THREAD")
+    x.add_argument("op", nargs="?", default="status",
+                   choices=["status", "on", "off", "successor", "prefer", "reserve", "never", "default",
+                            "why", "continue", "refresh"])
+    x.add_argument("arg", nargs="?")
+    x.add_argument("--new-thread", action="store_true", help="continue: start a new thread instead of switching in place")
+    x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_router)
+    s.add_parser("_router-tick").set_defaults(fn=cmd_router_tick)
     x = s.add_parser("telegram", help="phone alerts: status, link, test, notify LEVEL, unlink; (owner) setup, off")
     x.add_argument("op", nargs="?", choices=TG_OPS); x.add_argument("level", nargs="?")
     x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_telegram)

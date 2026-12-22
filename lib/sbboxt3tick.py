@@ -499,6 +499,14 @@ def cmd_t3_tick(a):
         machine_trouble()
     except Exception as ex:  # noqa: BLE001 - never in the way of T3's tick
         sbcrash.note("box", ex, "machine trouble, in the T3 tick")
+    try:  # usage-aware subscription router & failed-thread watcher (off/report-only by default)
+        import sbrouterusage
+        if sbrouterusage.router_enabled(CFG, HOME) or sbrouterusage.successor_enabled(CFG, HOME):
+            sbrouterusage.refresh_usage(HOME)
+            import sbroutermoves
+            sbroutermoves.tick(HOME, CFG)
+    except Exception as ex:  # noqa: BLE001 - never in the way of T3's tick
+        sbcrash.note("box", ex, "subscription router, in the T3 tick")
     try:
         plan = json.loads(sys.stdin.read() or "{}")
     except ValueError:

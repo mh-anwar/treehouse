@@ -174,6 +174,34 @@ def you_strip(name, rec, st, btn, rng="24h", base=""):
     return "".join(out)
 
 
+def subscriptions_section(name):
+    """Subscriptions card for the Usage/Account view (hidden when 1 or fewer subscriptions are tracked)."""
+    try:
+        home = pwd.getpwnam(name).pw_dir
+    except KeyError:
+        return ""
+    import sbrouter
+    import sbrouterusage
+    st = sbrouterusage.read_state(home)
+    subs = list((st.get("subs") or {}).values())
+    if len(subs) < 2:
+        return ""
+    now = time.time()
+    starts = st.get("starts") or {}
+    rows_html = []
+    for s in sorted(subs, key=lambda x: str(x.get("label") or x.get("id") or "")):
+        ev = sbrouter.evaluate(s, now, recent_starts=sbrouter.recent_starts_weight(starts.get(s.get("id")), now))
+        pill = "ok" if ev["state"] == "ok" and ev["fits"] else "warn" if ev["state"] in ("ok", "unknown") else "bad"
+        rows_html.append(f"<li><span class='pill {pill}'>{html.escape(ev['state'])}</span> "
+                         f"{html.escape(sbrouter.explain_sub(ev, now))}</li>")
+    on = sbrouterusage.router_enabled(CFG, home)
+    succ = sbrouterusage.successor_enabled(CFG, home)
+    note = ("Smart routing is on." if on else "Smart routing is off.") + (
+        " Thread successor is on." if succ else " Thread successor is in report-only mode.")
+    return (f"<div class='card blk' id='subscriptions'><h3>Subscriptions</h3>"
+            f"<p class='note'>{html.escape(note)}</p><ul class='ev'>{''.join(rows_html)}</ul></div>")
+
+
 def activity_section(name):
     """Collapsed: what this person did here lately, and what happened on the machine."""
     out = []

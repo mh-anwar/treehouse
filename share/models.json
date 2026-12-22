@@ -1,0 +1,25 @@
+{
+  "v": 1,
+  "tiers": ["top", "strong", "fast"],
+  "plan_units": {
+    "default": 1.0,
+    "claude:max5": 5.0,
+    "claude:max20": 20.0,
+    "codex:pro": 5.0,
+    "antigravity:ultra": 5.0
+  },
+  "models": {
+    "claude-opus": {"provider": "claudeAgent", "tier": "top", "plan_mode": true},
+    "claude-sonnet": {"provider": "claudeAgent", "tier": "strong", "plan_mode": true},
+    "claude-haiku": {"provider": "claudeAgent", "tier": "fast", "plan_mode": true},
+    "gpt-5": {"provider": "codex", "tier": "top", "plan_mode": true},
+    "gpt-6": {"provider": "codex", "tier": "top", "plan_mode": true},
+    "codex": {"provider": "codex", "tier": "top", "plan_mode": true},
+    "o3": {"provider": "codex", "tier": "strong", "plan_mode": true},
+    "o4-mini": {"provider": "codex", "tier": "fast", "plan_mode": true},
+    "gemini-2.5-pro": {"provider": "antigravity", "tier": "top", "plan_mode": false},
+    "gemini-3": {"provider": "antigravity", "tier": "top", "plan_mode": false},
+    "gemini-4": {"provider": "antigravity", "tier": "top", "plan_mode": false},
+    "gemini-flash": {"provider": "antigravity", "tier": "fast", "plan_mode": false}
+  }
+}
