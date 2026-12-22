@@ -333,9 +333,14 @@ let
         if want("basics"):
           with subtest("6. kernel panic reboots by itself"):
               machine.succeed("echo 1 > /proc/sys/kernel/sysrq")
+              # the accounts' subordinate ids were saved a moment ago, as after every switch: the crash must not lose them
+              machine.succeed("systemctl start treehouse-save-subids.service")
+              # writes the filesystem's journal (names, sizes), as any program's fsync does; what's only in memory stays there
+              machine.succeed("dd if=/dev/zero of=/var/lib/probe bs=512 count=1 conv=fsync")
               fire("echo c > /proc/sysrq-trigger")
               machine.wait_for_unit("multi-user.target", timeout=600)
               assert current() == good
+              machine.succeed("grep -q '^bob:' /var/lib/treehouse/subuid.runtime && grep -q '^bob:' /var/lib/treehouse/subgid.runtime")
 
         if want("basics"):
           with subtest("8b. treehouse survives a reboot"):
