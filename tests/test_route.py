@@ -165,6 +165,20 @@ class Compare(unittest.TestCase):
             h(b"o", b"x" * (1 << 18))
         self.assertTrue(h.flowing and not h.parts)
 
+    def test_a_busy_machine_doesnt_spoil_the_comparison(self):
+        note = "[treehouse] 3 checks already run on birchbox; this cargo check waits its turn (#7 in line) and starts by itself.\n"
+        self.assertEqual(r.compare("pure", (0, note + "a.ts ok\n"), (0, "a.ts ok\n")), "")
+        self.assertIn("a.ts", r.compare("pure", (0, note + "a.ts ok\n"), (0, "a.ts bad\n")))
+        rec = {}
+        r.timed(rec, 100, note)
+        self.assertEqual((rec, r.usual(rec)), ({"crowded": [100]}, 100))
+        load, r.LOAD = r.LOAD, 0.1
+        try:
+            r.timed(rec, 10, "ok")
+        finally:
+            r.LOAD = load
+        self.assertEqual(r.usual(rec), 10, "its time with room counts once it is known")
+
     def test_choose(self):
         def row(name, score, ok=True):
             return {"name": name, "score": score, "ok": ok, "here": name == "oakbox"}

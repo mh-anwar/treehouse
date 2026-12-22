@@ -69,6 +69,8 @@ SENT_LAG_S = 45        # work just sent somewhere isn't in that machine's load y
 BUSY = "its copies of this project are busy"
 SERVE = os.environ.get("TREEHOUSE_ROUTE_SERVE") or "/usr/lib/sharedbox/sharedbox-route"   # (the variable: tests)
 
+LOAD = os.getloadavg()[0]     # before the command starts: a big one fills the machine by itself
+
 # environment that travels; anything else the project mentions by name keeps the command here (odd_env)
 ENV_PASS = ("LANG", "LC_*", "TZ", "TERM", "CI", "NODE_ENV", "NODE_OPTIONS", "RUST_*", "RUSTFLAGS", "CARGO_TERM_*",
             "CARGO_INCREMENTAL", "GOFLAGS", "GOMAXPROCS", "PYTHON*", "PYTEST_*", "VITEST*", "JEST_*", "DEBUG",
@@ -283,6 +285,7 @@ TIMES = [(re.compile(r"\b\d+(\.\d+)?\s?(ms|µs|us|ns|s|sec|secs|seconds?|m|min|m
          (re.compile(r"\b0x[0-9a-f]+\b"), "<hex>"),
          (re.compile(r"/tmp/[^\s'\":,)]+"), "<tmp>"),
          (re.compile(r"\(<t>\)|\bin <t>|<t>(?=\s|$)"), "")]
+OURS = re.compile(r"\[treehouse\] [^\n]*\n?")     # the check queue's notices: only on a machine that is busy
 COUNTS = re.compile(r"\b\d+ (passed|failed|skipped|todo|pending|ignored|filtered|xfailed|xpassed|errors?|warnings?|tests?|"
                     r"problems?|files?)\b|^(Ran \d+|OK\b|FAILED|ok\s|FAIL\b|PASS\b|--- (FAIL|SKIP)|FAIL:|ERROR:|"
                     r"(#|ℹ) (tests|pass|fail|skipped|todo|cancelled) )", re.I)
@@ -291,7 +294,7 @@ SKIPPED = re.compile(r"\b(\d+) (?:skipped|todo|pending|ignored)\b|\bskipped=(\d+
 
 def lines_of(text):
     """The output's lines without colours, times and temporary names, in a fixed order (parallel tests print in any)."""
-    text = ANSI.sub("", text).replace("\r", "\n")
+    text = OURS.sub("", ANSI.sub("", text)).replace("\r", "\n")
     for rx, to in TIMES:
         text = rx.sub(to, text)
     return sorted(filter(None, (re.sub(r"\s+", " ", ln).strip() for ln in text.split("\n"))))
@@ -408,11 +411,28 @@ class Memory:
         self.update(lambda d: d.__setitem__("sent", [s for s in d.get("sent") or [] if s.get("pid") != os.getpid()]))
 
 
+def crowded(text):
+    """Whether the run that just ended here waited for its turn or shared the machine with too much else: its time says
+    what the command takes here today, not what it takes when there is room."""
+    return "waits its turn" in text or LOAD > 0.75 * (os.cpu_count() or 1)
+
+
+def timed(rec, secs, text):
+    """Note how long the command took here."""
+    k = "crowded" if crowded(text) else "here"
+    rec[k] = [*(rec.get(k) or []), round(secs, 1)][-3:]
+
+
+def usual(rec):
+    """Seconds the command takes here: with room if that was ever seen."""
+    return statistics.median(rec.get("here") or rec.get("crowded") or [0])
+
+
 def usable(rec, machine, around, now):
     """Whether a comparison still vouches for this command on that machine."""
     m = (rec.get("machines") or {}).get(machine) or {}
     return bool(m.get("clean") and m.get("around") == around and now - m.get("at", 0) < RECHECK_DAYS * 86400
-                and m.get("s") and rec.get("here") and m["s"] <= FASTER * statistics.median(rec["here"]))
+                and m.get("s") and m["s"] <= FASTER * usual(rec))
 
 
 def tried(rec, machine, around, now):
@@ -853,7 +873,7 @@ def cmd_route(cfg, home, a):
         print(f"On for {' and '.join(names[k] for k in on)}. One moves to another machine once a comparison showed the same "
               "result there, sooner.")
     for c in sorted(cmds.values(), key=lambda c: -c.get("at", 0))[:30]:
-        here = statistics.median(c.get("here") or [0])
+        here = usual(c)
         for m, r in sorted((c.get("machines") or {}).items()):
             fine = r.get("clean") and r.get("s") and r["s"] <= FASTER * here and now - r["at"] < RECHECK_DAYS * 86400
             what = (f"moves to {m}: {r['s']:.0f} s there, {here:.0f} s here" + (f", {r['runs']} so far" if r.get("runs") else "")
@@ -986,7 +1006,8 @@ def main_run(local, argv):
     rc = None
     try:
         rows, me = rooms(cfg, job, mem)
-        name = choose(rows, good, me)
+        # never timed here with room: whether it's sooner there then isn't known, so it goes only from a fuller machine
+        name = choose(rows, good, me) if rec.get("here") else sbmulti.pick([r for r in rows if r["here"] or r["name"] in good], me)
         if name == me and sbmulti.pick([r for r in rows if not tried(rec, r["name"], around, now)], me) != me:
             sys.exit(run_and_learn(job, mem, local, here_env, around))    # room on a machine it doesn't know yet
         if name != me:
@@ -1001,8 +1022,7 @@ def main_run(local, argv):
 def run_there(job, mem, rec, row, local, here_env):
     """The exit code, or None when it has to run here."""
     name, held, t0 = row["name"], Held(), time.time()
-    usual = statistics.median(rec["here"])
-    run = Run(job, name, row["dest"], max(8.0, usual * 0.4), out=held)
+    run = Run(job, name, row["dest"], max(8.0, usual(rec) * 0.4), out=held)
 
     def stop(n, _f):
         run.p and run.p.kill()
@@ -1051,7 +1071,7 @@ def run_there(job, mem, rec, row, local, here_env):
     diff = compare(job.kind, (hrc, htext), (rc, text))
 
     def note(r):
-        r["here"] = [*(r.get("here") or []), round(hs, 1)][-3:]
+        timed(r, hs, htext)
         if diff:
             r["machines"][name].update(clean=False, why=diff, at=time.time())
             r["fails_agree"] = 0
@@ -1075,11 +1095,13 @@ def run_and_learn(job, mem, local, here_env, around):
     rc, text, secs = run_here(local, here_env)
     try:
         if secs >= MIN_S and mem.command(job.key).get("machines"):    # slower here today: a machine that wasn't sooner may be now
-            mem.command(job.key, lambda r: r.__setitem__("here", [*(r.get("here") or []), round(secs, 1)][-3:]))
+            mem.command(job.key, lambda r: timed(r, secs, text))
         if secs >= MIN_S and rc < 126 and not text.startswith(CUT) and print_before and print_before == fingerprint(job.root):
+            times = {}
+            timed(times, secs, text)
             f = tempfile.NamedTemporaryFile("w", dir=mem.dir, prefix="learn-", suffix=".json", delete=False)
             with f:
-                json.dump({"argv": job.argv, "cwd": job.cwd, "rc": rc, "text": text, "s": secs,
+                json.dump({"argv": job.argv, "cwd": job.cwd, "rc": rc, "text": text, "s": secs, "times": times,
                            "wrote": wrote(job.root, t0),
                            "print": print_before, "around": around}, f)
             subprocess.Popen([sys.executable, "-I", os.path.abspath(sys.argv[0]), "learn", f.name], cwd="/",
@@ -1158,7 +1180,8 @@ def main_learn(path, only=""):
 
         def note(r):
             r.update(cmd=shlex.join(normal(job.argv))[:200], project=job.name, sub=job.sub, kind=job.kind, at=now)
-            r["here"] = r.get("here") or [round(d["s"], 1)]
+            if not (r.get("here") or r.get("crowded")):
+                r.update(d["times"])
             r.setdefault("machines", {})[row["name"]] = out
             if out["clean"]:
                 if d["rc"]:      # it failed the same way in both runs there

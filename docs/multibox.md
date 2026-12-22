@@ -89,7 +89,8 @@ off for one account.
 - **Learn, then move**: the first run stays here. In the background the same files run twice on another machine, and
   exit code, test counts and output are compared. Only a clean, faster result (copying included) lets that command move
   to that machine, for 7 days, and only while the project's `.env` files and the servers it names here are unchanged.
-  It goes there whenever that machine has 3 cores free, even when this one is idle too.
+  It goes there whenever that machine has 3 cores free, even when this one is idle too. A command that was only ever
+  timed here while this machine was busy or its check queue full goes only when there is clearly more room there.
 - **The far side** (`sharedbox-route serve`, over the account's own SSH): the project at the same path, the same account
   and machine name, the system read-only, a private home, `/tmp`, process list and network (bubblewrap and pasta). It
   can't reach that machine's databases or servers. It takes a slot in that machine's check queue. No new port or service.
