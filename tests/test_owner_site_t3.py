@@ -85,7 +85,7 @@ class OnlyTheOwnerIsPaired(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, 0, "Pairing URL: http://x/pair#token=t\n", "")
         me = pwd.getpwuid(os.getuid())
         cfg = {"OWNER_T3_PORT": "3773", "GATE_BACKEND_HOST": "127.0.0.1", "PUBLIC_MODE": "cloudflare", "CF_OWNER_EMAILS": "owner@x.io"}
-        with mock.patch.multiple(sys.modules["sbadminpublic"], _verifier=t.verifier()), \
+        with mock.patch.dict(sbadminportal.cf_email.__globals__, _verifier=t.verifier()), \
                 mock.patch.multiple(sbadminportal, cf_mode=lambda c: True, owner_t3_user=lambda c: me, as_user=as_user), \
                 mock.patch.object(sb, "log_event", lambda *a, **k: None), \
                 mock.patch.object(sbadminportal.urllib.request, "build_opener", lambda *a: mock.MagicMock()):
