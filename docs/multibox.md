@@ -166,6 +166,8 @@ Mirroring (a)'s *result* (same UID, groups, limits, port block) with (d)'s *tran
      --pairing-code <token from box _portal t3-pair there> --access full-access`), renewing a week before T3's
      30-day expiry. Both boxes do this, so the link goes both ways. From the home box only: copies the GitHub
      token (`gh auth token | ssh B gh auth login --with-token`) and the git identity if B has none.
+     The owner's account isn't in the registry and gets the T3 links only, no keys or sign-ins. A link T3 says must be
+     linked again (refused there, credential lost) is made anew whatever its expiry says.
 - Friends reach B **through their usual T3**: a linked environment is server-to-server (A's T3 talks to B's T3
   over the tailnet), so it works from the public Cloudflare site with no Tailscale on the friend's laptop.
   The gate's `backend_for()` stays as it is (each friend's main T3 remains on the primary).

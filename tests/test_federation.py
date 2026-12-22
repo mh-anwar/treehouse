@@ -172,6 +172,10 @@ class SshAndT3(unittest.TestCase):
         self.assertTrue(f.link_due([{"urls": [url], "expiresAt": soon}], url, NOW))
         self.assertTrue(f.link_due([{"urls": ["http://other"], "expiresAt": later}], url, NOW))
         self.assertTrue(f.link_due([], url, NOW))
+        for why in ("The linked environment no longer accepts this link. It may have been revoked there; link it again.",
+                    "The link to oakbox lost its credential. Link it again."):
+            self.assertTrue(f.link_due([{"urls": [url], "expiresAt": later, "lastError": why}], url, NOW), why)
+        self.assertFalse(f.link_due([{"urls": [url], "expiresAt": later, "lastError": "timed out"}], url, NOW))
 
     def test_link_pass_spares_sleeping_t3_and_backs_off(self):
         url = "http://100.64.0.12:20000"

@@ -201,6 +201,15 @@ def fed_sync(cfg, a=None):
             st["linked"][name] = now
             if r.get("notes"):
                 fed_log(st, f"{name}: " + "; ".join(r["notes"])[:300])
+    # the owner isn't in the registry, and their sign-ins and keys are their own: only the T3 links between the machines
+    # are kept working (they end after a month, and new sessions can't move over one that has)
+    owner = sb.owner_account(cfg)
+    if owner and owner.pw_name not in local_uids and now - st["linked"].get("owner:" + owner.pw_name, 0) > sbfed.LINK_EVERY:
+        r = user_json(owner, ["link"], {"peers": {p: ip for p, ip in boxes.items() if p != me}, "self": me, "home": True,
+                                        "force": force, "only_t3": True}, timeout=600)
+        st["linked"]["owner:" + owner.pw_name] = now
+        if r.get("notes"):
+            fed_log(st, f"{owner.pw_name}: " + "; ".join(r["notes"])[:300])
     sb.write_json(FED_STATE, st, mode=0o600)
     # 5. which machines may build Nix derivations for each other (lib/sbnixremote.py)
     if os.path.exists(sbnixremote.MARKER):
