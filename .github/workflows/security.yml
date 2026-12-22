@@ -1,0 +1,99 @@
+name: security
+# Security fixes for the machines: every night, the newest stable NixOS release of treehouse again with today's
+# nixpkgs (the channel NixOS itself has tested) and nothing else changed. Made when the packages are a week old, or at
+# once when something exposed changed (kernel, OpenSSH, OpenSSL, ...). Every VM test has to pass first; machines then
+# install it one at a time and go back by themselves if it isn't healthy (docs/nixos.md section 6).
+on:
+  schedule:
+    - cron: "23 3 * * *"   # done before machines update (~02:30 their time)
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: security
+  cancel-in-progress: false
+# Actions are pinned to commits: a tag can be moved, and this ends up on machines as root. Only `push` and `release`
+# may write, and they run nothing but GitHub's own checkout and this repository's release.py.
+jobs:
+  plan:
+    # the owner's switch, off until it is set: gh variable set SECURITY_RELEASES --body on (or Settings > Variables)
+    if: vars.SECURITY_RELEASES == 'on'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      lock: ${{ steps.plan.outputs.lock }}
+      why: ${{ steps.plan.outputs.why }}
+      tests: ${{ steps.plan.outputs.tests }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086  # v31
+      - id: plan
+        run: python3 .github/release.py security-plan
+  push:
+    needs: plan
+    if: needs.plan.outputs.tag != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write      # the branch the tests run on
+    outputs:
+      sha: ${{ steps.push.outputs.sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - id: push
+        run: python3 .github/release.py security-commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          LOCK: ${{ needs.plan.outputs.lock }}
+          WHY: ${{ needs.plan.outputs.why }}
+  test:
+    needs: [plan, push]
+    if: needs.push.outputs.sha != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        check: ${{ fromJSON(needs.plan.outputs.tests) }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        with:
+          ref: ${{ needs.push.outputs.sha }}
+          persist-credentials: false
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086  # v31
+        with:
+          extra_nix_config: |
+            system-features = nixos-test benchmark big-parallel kvm
+      - name: KVM for the VM tests
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+      - run: nix build -L --no-link ".#checks.x86_64-linux.$CHECK"
+        env:
+          CHECK: ${{ matrix.check }}
+  release:
+    needs: [plan, push, test]
+    if: needs.push.outputs.sha != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write      # the tag and the release
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - run: python3 .github/release.py security-publish "$TAG" "$SHA"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          SHA: ${{ needs.push.outputs.sha }}

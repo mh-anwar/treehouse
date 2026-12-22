@@ -152,6 +152,7 @@ EVENT_TEXT = {
     "treehouse_updated": "treehouse was updated to {commit}",
     "treehouse_update_failed": "a treehouse update failed (the update panel in Settings says why)",
     "treehouse_update_rolled_back": "a treehouse update failed its checks; the version before was put back",
+    "update_start_failed": "the new version {commit} didn't start, so the machine went back to the one before by itself",
     "treehouse_update_started": "{user} started a treehouse update",
     "tune_service": "{user} changed the machine service {unit} ({op})",
     "user_mirrored": "{user}'s account was copied here from {home}",
@@ -160,7 +161,7 @@ EVENT_TEXT = {
     "weekly_clean": "the weekly cleanup ran for {user}",
     "reboot_postponed": "the scheduled restart waited for agents to finish",
     "reboot_scheduled": "the machine restarted ({why})",
-    "reboot_skipped": "the scheduled restart was skipped (see the recovery notes)",
+    "reboot_skipped": "a restart was left for another night: {why}",
     "restart_go": "the machine restarted ({why}) after checking its startup and telling the other machines",
     "restart_refused": "the machine didn't restart: {reason}",
     "boot_ok": "the machine started ({stage}, Linux {kernel})",
@@ -173,7 +174,7 @@ EVENT_TEXT = {
     "recovery_setup_failed": "remote recovery couldn't set up its {what}",
     "peer_offline": "{peer} went offline",
     "peer_back": "{peer} is back online",
-    "recovery_gate_error": "the restart/update check hit an error of its own, so it went ahead unchecked",
+    "recovery_gate_error": "the check before a restart or an update hit an error of its own: a restart goes ahead, an update waits for another night",
     "update_held": "the treehouse update waited: {because}",
 }
 # logged for the record (or shown elsewhere), never as a line in the activity lists: messages are private
@@ -245,7 +246,7 @@ EVENT_TAB = {"people": "Friends", "settings": "Settings", "servers": "Servers", 
              "machines": "Machines"}   # the tabs those are on, as the tab bar names them
 EVENT_ATTENTION = {"oom_kill", "over_budget", "disk_pressure", "janitor_error", "admin_drop_refused",
                    "shared_drop_refused", "backup_failed", "backup_test_failed", "backup_prune_failed",
-                   "backup_records_unusable", "backup_odd_snapshots", "treehouse_update_failed", "treehouse_update_rolled_back",
+                   "backup_records_unusable", "backup_odd_snapshots", "treehouse_update_failed", "treehouse_update_rolled_back", "update_start_failed",
                    "main_take_failed", "main_handover_unconfirmed", "vuln_scan_failed", "request_agent_failed",
                    "restart_refused", "recovery_setup_failed", "recovery_pin",
                    "recovery_gate_error"}

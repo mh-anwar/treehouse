@@ -19,7 +19,7 @@ from sbboxskills import cmd_skills_repo
 from sbboxfed import cmd_fed_user
 from sbboxcrash import cmd_crash, cmd_machine_trouble
 from sbboxproblems import cmd_problems
-from sbboxt3tick import cmd_t3_tick
+from sbboxt3tick import cmd_busy, cmd_t3_tick
 from sbboxstatus import cmd_backup, cmd_hackathon, cmd_reboot, cmd_status, cmd_swarm
 from sbboxrules import (
     MAIN_COMMANDS, cmd_help, cmd_init_home, cmd_limits, cmd_rules, cmd_rules_export, cmd_rules_import,
@@ -311,6 +311,7 @@ def build_parser():
     s.add_parser("_scratch-pass").set_defaults(fn=cmd_scratch_pass)  # the janitor tick, as each account
     s.add_parser("_weekly-clean").set_defaults(fn=cmd_weekly_clean)
     s.add_parser("_t3-wake").set_defaults(fn=cmd_t3_wake)  # older janitors, for a T3 that isn't running
+    s.add_parser("_busy").set_defaults(fn=cmd_busy)
     s.add_parser("_t3-tick").set_defaults(fn=cmd_t3_tick)
     s.add_parser("_machine-trouble").set_defaults(fn=cmd_machine_trouble)  # root, right after a recovery alert  # the janitor tick, as each account: versions, sleep
     s.add_parser("_sync-rules").set_defaults(fn=cmd_sync_rules)

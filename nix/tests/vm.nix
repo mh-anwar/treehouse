@@ -481,6 +481,9 @@ let
               set_default(missingdisk)
               reboot_by_hand()
               back_to_good("missingdisk")
+              # the profile still names the version that didn't start: no restart into it every night
+              out = machine.succeed("/usr/lib/sharedbox/sharedbox-janitor reboot --if-required")
+              assert "didn't start last time" in out, out
 
         if want("hang"):
           with subtest("9. a unit hanging before the system is up: deadline, reboot, fallback"):
@@ -842,6 +845,11 @@ let
         settings = { WEB_BIND = "127.0.0.1"; AUTO_UPDATE = "0"; };
       };
       services.smartd.enable = lib.mkForce false;
+      # one that would restart them, as every changed unit did before
+      specialisation.dockerRestarts.configuration.systemd = {
+        services.docker = { environment.CHANGED = "yes"; restartIfChanged = lib.mkForce true; };
+        user.services.docker = { environment.CHANGED = "yes"; restartIfChanged = lib.mkForce true; };
+      };
       # another version of both Dockers' units
       specialisation.docker.configuration.systemd = {
         services.docker.environment.CHANGED = "yes";
@@ -850,6 +858,7 @@ let
     };
     testScript = { nodes, ... }: let
       dockerChanged = nodes.machine.specialisation.docker.configuration.system.build.toplevel;
+      dockerRestarts = nodes.machine.specialisation.dockerRestarts.configuration.system.build.toplevel;
       image = pkgs.dockerTools.buildImage {
         name = "hello"; tag = "test";
         copyToRoot = [ pkgs.pkgsStatic.busybox ];
@@ -889,6 +898,12 @@ let
           pids = "docker inspect -f '{{.State.Pid}}' db"
           before = (machine.succeed(pids), as_bob(host + "docker inspect -f {{.State.Pid}} limited"))
           units = machine.succeed("systemctl show -p MainPID docker; systemctl --user -M bob@ show -p MainPID docker")
+          # nobody watches an automatic switch: it refuses to stop containers
+          rc, out = machine.execute("treehouse-switch --system ${dockerRestarts} --automatic 2>&1")
+          print(out)
+          assert rc == 3 and "docker.service" in out and "accounts' own Docker" in out, (rc, out)
+          print(machine.execute("${dockerRestarts}/bin/switch-to-configuration dry-activate 2>&1")[1])
+          assert before == (machine.succeed(pids), as_bob(host + "docker inspect -f {{.State.Pid}} limited"))
           print(machine.succeed("${dockerChanged}/bin/switch-to-configuration test 2>&1"))
           machine.succeed("systemctl cat docker.service | grep -q CHANGED=yes")
           assert units == machine.succeed("systemctl show -p MainPID docker; systemctl --user -M bob@ show -p MainPID docker")
