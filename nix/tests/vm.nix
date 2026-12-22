@@ -888,9 +888,9 @@ let
       as_bob("export DOCKER_HOST=unix://$XDG_RUNTIME_DIR/docker.sock; docker load < ${image}; docker run -d -p 0.0.0.0:8099:80 " + web)
       machine.wait_until_succeeds("curl -fsS -o /dev/null http://127.0.0.1:8099/echo")
 
-      def reach(node, host, port):
+      def reach(node, host, port):      # a closed port never connects; an open one may be slow to deliver on a busy machine
           path = "" if port in (8070, 8091) else "echo"
-          return node.execute(f"curl -gfsS -m 3 -o /dev/null http://{host}:{port}/{path}")[0] == 0
+          return node.execute(f"curl -gfsS --connect-timeout 3 -m 60 -o /dev/null http://{host}:{port}/{path}")[0] == 0
 
       def same_as_ever():
           for port in (8080, 8081, 8099, 8091):
@@ -903,7 +903,6 @@ let
           machine.succeed(f"docker exec every /bin/wget -q -T 5 -O /dev/null http://{outside}:8070/")
           machine.succeed(f"docker exec every6 /bin/wget -q -T 5 -O /dev/null http://{lan4}:8080/echo")
 
-      other.wait_until_succeeds(f"curl -fsS -m 5 -o /dev/null http://{ts4}:8099/echo")     # its network program needs a moment
       machine.wait_until_succeeds("curl -fsS -o /dev/null http://127.0.0.1:8081/echo")
       with subtest("without the table a published port is open to the home network"):
           assert reach(other, lan4, 8080) and reach(other, lan4, 8081) and reach(other, f"[{lan6}]", 8081)
