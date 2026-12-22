@@ -192,6 +192,15 @@ class Compare(unittest.TestCase):
             h(b"o", b"x" * (1 << 18))
         self.assertTrue(h.flowing and not h.parts)
 
+    def test_a_passed_file_named_on_one_side_only(self):
+        def out(files, tests, slow=""):
+            return f"{slow}\n Test Files  {files} passed ({files})\n      Tests  {tests} passed ({tests})\n   Duration  9.51s\n"
+        slow = " ✓ tests/task.test.ts (4 tests) 512ms\n"
+        self.assertEqual(r.compare("test", (0, out(31, 395)), (0, out(31, 395, slow))), "", "it was only slower there")
+        self.assertTrue(r.compare("test", (0, out(31, 395)), (0, out(30, 391, slow))), "another number of tests")
+        failed = " Test Files  1 failed | 30 passed (31)\n      Tests  1 failed | 394 passed (395)\n"
+        self.assertTrue(r.compare("test", (1, failed), (1, slow + failed)), "with failures every line counts")
+
     def test_a_busy_machine_doesnt_spoil_the_comparison(self):
         note = "[treehouse] 3 checks already run on birchbox; this cargo check waits its turn (#7 in line) and starts by itself.\n"
         self.assertEqual(r.compare("pure", (0, note + "a.ts ok\n"), (0, "a.ts ok\n")), "")

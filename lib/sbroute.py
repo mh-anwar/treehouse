@@ -356,6 +356,9 @@ TIMES = [(re.compile(r"\b\d+(\.\d+)?\s?(ms|µs|us|ns|s|sec|secs|seconds?|m|min|m
          (re.compile(r"\b0x[0-9a-f]+\b"), "<hex>"),
          (re.compile(r"/tmp/[^\s'\":,)]+"), "<tmp>"),
          (re.compile(r"\(<t>\)|\bin <t>|<t>(?=\s|$)"), "")]
+# vitest names a file that passed only when it was slow; which ones are says nothing, the totals say how many passed
+PASSED_FILE = re.compile(r"^[✓√] \S+ \(\d+ tests?\)$")
+TOTALS = re.compile(r"^Tests \d+ passed \(\d+\)$")
 OURS = re.compile(r"\[treehouse\] [^\n]*\n?")     # the check queue's notices: only on a machine that is busy
 COUNTS = re.compile(r"\b\d+ (passed|failed|skipped|todo|pending|ignored|filtered|xfailed|xpassed|errors?|warnings?|tests?|"
                     r"problems?|files?)\b|^(Ran \d+|OK\b|FAILED|ok\s|FAIL\b|PASS\b|--- (FAIL|SKIP)|FAIL:|ERROR:|"
@@ -413,6 +416,8 @@ def compare(kind, here, there):
         return ""
     if kind == "test":
         ca, cb = [x for x in a if COUNTS.search(x)], [x for x in b if COUNTS.search(x)]
+        if any(map(TOTALS.match, ca)) and any(map(TOTALS.match, cb)):      # every test passed on both sides
+            ca, cb = [[x for x in c if not PASSED_FILE.match(x)] for c in (ca, cb)]
         if ca and ca == cb:
             return ""
         a, b = (ca, cb) if ca or cb else (a, b)
