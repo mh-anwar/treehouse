@@ -35,7 +35,7 @@ import subprocess
 import sys
 import time
 
-sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", os.path.dirname(os.path.realpath(__file__))))
 import sbrecovery as rec  # noqa: E402
 try:
     import sbcommon as sb  # noqa: E402

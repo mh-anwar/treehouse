@@ -43,7 +43,7 @@ import traceback
 import urllib.request
 import zipfile
 
-sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", "/usr/lib/sharedbox"))
+sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", os.path.dirname(os.path.realpath(__file__))))
 import sbcommon as sb  # noqa: E402
 
 TOOLS_JSON = os.path.join(sb.STATE_DIR, "tools.json")

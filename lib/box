@@ -5,7 +5,7 @@ file, so it stays this small)."""
 import os
 import sys
 
-sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", "/usr/lib/sharedbox"))
+sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", os.path.dirname(os.path.realpath(__file__))))
 import sbboxcli  # noqa: E402
 
 if __name__ == "__main__":

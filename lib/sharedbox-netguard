@@ -48,7 +48,7 @@ import subprocess
 import sys
 import time
 
-sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", os.path.dirname(os.path.realpath(__file__))))
 try:
     import sbcommon as sb
 except ImportError:  # a checkout without lib on the path: defaults only

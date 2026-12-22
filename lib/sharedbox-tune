@@ -28,8 +28,7 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-if os.environ.get("SHAREDBOX_LIB", HERE) not in sys.path:
-    sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", HERE))
+sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", os.path.dirname(os.path.realpath(__file__))))
 try:  # where treehouse's own units and drop-ins live (/etc/systemd/system.attached on NixOS), lib/sbunits.py
     import sbunits
     UNIT_DIR = sbunits.unit_dir()
@@ -701,9 +700,6 @@ def cmd_check(a):
 
 def tune_setting(key, default="auto"):
     try:
-        lib = os.environ.get("SHAREDBOX_LIB", HERE)
-        if lib not in sys.path:
-            sys.path.insert(0, lib)
         import sbcommon as sb
         v = str(sb.load_config().get(key, default)).strip().lower()
     except Exception:
@@ -737,7 +733,6 @@ def write_if_changed(path, body, mode=0o644):
 # ---------- speed: VMs, CPU side-channel mitigations, open files ----------
 
 def sb_module():
-    sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", HERE))
     import sbcommon as sb
     return sb
 
@@ -2010,7 +2005,6 @@ BACKUP_STATE = "/var/lib/sharedbox/backup.json"
 def check_backup(now=None):
     import time
     try:
-        sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", HERE))
         import sbcommon as sb
         repo = str(sb.load_config(sb.CONF_PATH).get("BACKUP_DIR") or "").strip()
     except Exception:
@@ -2055,7 +2049,6 @@ BACKUP_SERVE_STALE_HOURS = 36
 def check_backup_serve(now=None, active=None, ip=None):
     import time
     try:
-        sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", HERE))
         import sbcommon as sb
         d = str(sb.load_config(sb.CONF_PATH).get("BACKUP_SERVE_DIR") or "").strip()
     except Exception:
@@ -2205,7 +2198,6 @@ def apply_containers():
 
 def job_slots():
     try:
-        sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", HERE))
         import sbcommon as sb
         return sb.docker_job_slots(sb.load_config())
     except Exception:

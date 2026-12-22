@@ -59,7 +59,7 @@ import time
 import types
 import urllib.parse
 
-sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", os.path.dirname(os.path.realpath(__file__))))
 import sbbackupauto as auto  # noqa: E402
 import sbcommon as sb  # noqa: E402
 import sbunits  # noqa: E402
