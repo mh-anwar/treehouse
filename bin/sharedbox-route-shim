@@ -12,7 +12,7 @@ done; unset IFS
 if [ "$n" = nix ]; then
   # Nix moves builds itself (sharedbox-nix-hook). When the machine a build ran on vanished and no other had room, Nix can
   # only fail: the same command again builds here, since that machine isn't asked for a while.
-  case " $* " in *" build "*|*" flake check "*) ;; *) exec "$real" "$@" ;; esac
+  case " $* " in *" develop "*|*" run "*|*" shell "*) exec "$real" "$@" ;; *" build "*|*" flake check "*) ;; *) exec "$real" "$@" ;; esac
   t0=$(date +%s); "$real" "$@"; rc=$?
   J=${TREEHOUSE_NIX_JOBS:-/run/treehouse/nix-jobs.json}
   t=$(sed -n 's/.*"dropped": \([0-9]*\).*/\1/p' "$J" 2>/dev/null)

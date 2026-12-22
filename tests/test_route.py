@@ -340,7 +340,9 @@ class Shim(Case):
         d, jobs, n = self.home + "/route-bin", self.home + "/jobs.json", self.home + "/n"
         os.makedirs(d)
         os.symlink(SHIM, d + "/nix")
-        for lost, rc, runs in (("yes", 1, 2), ("no", 1, 1), ("yes", 0, 1)):
+        inside = ["develop", "-c", "npm", "run", "build"]     # someone's own command: never started twice
+        for lost, rc, runs, args in (("yes", 1, 2, ["build", ".#x"]), ("no", 1, 1, ["build", ".#x"]),
+                                     ("yes", 0, 1, ["build", ".#x"]), ("yes", 1, 1, inside)):
             write(n, "")
             write(jobs, '{"jobs": [], "lost": {}, "dropped": 0}')
             write(self.home + "/real/nix", f"""#!/bin/sh
@@ -349,7 +351,7 @@ echo x >> {n}
 [ "$(wc -l < {n})" -gt 1 ] && exit 0
 exit {rc}
 """, 0o755)
-            p = subprocess.run([d + "/nix", "build", ".#x"], capture_output=True, text=True, env={
+            p = subprocess.run([d + "/nix", *args], capture_output=True, text=True, env={
                 "PATH": f"{d}:{self.home}/real:{os.environ['PATH']}", "TREEHOUSE_NIX_JOBS": jobs})
             with open(n) as f:
                 self.assertEqual((len(f.readlines()), p.returncode), (runs, 0 if runs == 2 else rc), (lost, rc, p.stderr))
