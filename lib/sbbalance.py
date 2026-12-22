@@ -197,10 +197,12 @@ def write_json(path, d):
 def env_map(envs, names):
     """{machine name: environmentId} from `t3 environment list --json`, for the machines in BOXES. A linked
     environment is matched by its label (federation links name them after the machine) or by the host in its URL;
-    one T3 says can't be reached is left out."""
+    one T3 says can't be reached is left out, and one that has to be linked again: refused there or its credential
+    lost (T3 still calls that one reachable)."""
     out = {}
     for e in envs if isinstance(envs, list) else []:
-        if not isinstance(e, dict) or not e.get("environmentId") or e.get("status") not in (None, "reachable"):
+        if not isinstance(e, dict) or not e.get("environmentId") or e.get("status") not in (None, "reachable") \
+                or "link it again" in str(e.get("lastError")).lower():
             continue
         hosts = {str(e.get("label") or "").strip().lower()}
         for u in e.get("urls") or []:
@@ -268,7 +270,7 @@ def pick(sb, cfg, user, home, now=None, refresh_envs=False):
     if refresh_envs:
         t3_envs(sb, home, now, True)
     rows, envs = w.numbers(here, []), w.envs()
-    room = sbplace.rooms([r for r in rows if r["data"]], w.speeds(), sbplace.pending(sbplace.read_log(home), now),
+    room = sbplace.rooms([r for r in rows if r["data"]], w.speeds(), sbplace.pending(sbplace.sent(home), now),
                          sbmulti.PENDING_CORES)
     for r in rows:
         if r["name"] != here:
