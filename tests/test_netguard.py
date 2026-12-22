@@ -1,7 +1,6 @@
 """net-guard (sharedbox-netguard): the decision logic (simulated network states -> actions, the reboot rate limit,
-no reboot during dpkg, a new boot resets an outage), parsing (wpa blocks, netplan splitting, sysfs links, /proc
-package locks), the telemetry hook, the `box tune` checks, and the shipped units/rules. Stdlib only (PyYAML if
-present), no root, no network.
+no reboot during an update, a new boot resets an outage), parsing (sysfs links, processes of an
+update), the telemetry hook, the `box tune` checks, and the shipped units/rules. Stdlib only, no root, no network.
     python3 -m unittest tests.test_netguard -v"""
 
 import importlib.machinery
@@ -192,39 +191,6 @@ class Decide(unittest.TestCase):
 
 
 class Parsing(unittest.TestCase):
-    WPA = ('ctrl_interface=/run/wpa_supplicant\n\nnetwork={\n  ssid=P"Home"\n  key_mgmt=WPA-PSK\n'
-           '  psk="secret pass"\n}\n')
-
-    def test_wpa_blocks_and_conf(self):
-        blocks = ng.wpa_blocks(self.WPA + "network={\n  ssid=\"Other\"\n  psk=abc\n}\n")
-        self.assertEqual(len(blocks), 2)
-        self.assertIn('ssid=P"Home"', blocks[0])
-        text = ng.wpa_conf_text(blocks + blocks[:1])   # duplicates from two pinned dongles: kept once
-        self.assertEqual(text.count("network={"), 2)
-        self.assertIn("ctrl_interface=/run/wpa_supplicant", text)
-
-    def test_split_netplan(self):
-        try:
-            import yaml
-        except ImportError:
-            self.skipTest("PyYAML missing")
-        only = "network:\n  version: 2\n  wifis:\n    wlx1:\n      dhcp4: true\n      optional: true\n" \
-               "      access-points:\n        \"Home\":\n          password: \"x\"\n"
-        self.assertEqual(ng.split_netplan(only), (None, True))
-        mixed = "network:\n  version: 2\n  ethernets:\n    eno1:\n      dhcp4: true\n" + only.split("version: 2\n")[1]
-        rest, has = ng.split_netplan(mixed)
-        self.assertTrue(has)
-        doc = yaml.safe_load(rest)
-        self.assertEqual(doc["network"]["ethernets"], {"eno1": {"dhcp4": True}})
-        self.assertNotIn("wifis", doc["network"])
-        self.assertNotIn("password", rest)
-        eth = "network:\n  version: 2\n  ethernets:\n    eno1:\n      dhcp4: true\n"
-        self.assertEqual(ng.split_netplan(eth), (eth, False))
-        with self.assertRaises(ValueError):   # a static Wi-Fi address stays with netplan
-            ng.split_netplan(only.replace("dhcp4: true", "addresses: [10.0.0.5/24]"))
-        with self.assertRaises(ValueError):
-            ng.split_netplan(only.replace("version: 2", "version: 2\n  renderer: NetworkManager"))
-
     def test_physical_links_and_usb(self):
         with tempfile.TemporaryDirectory() as d:
             usb = os.path.join(d, "devices/pci0000:00/0000:00:14.0/usb3/3-6")
@@ -289,15 +255,15 @@ class TelemetryHook(unittest.TestCase):
         self.assertEqual((ev["kind"], ev["unit"], ev["value"]), ("net_guard", "reboot", 1230))
         self.assertIn("eno1: no cable", ev["detail"])
         self.assertIn("after 20 min down", T.event_text(ev))
-        ev = T.journal_event(self.entry("net-guard: wifi_setup Wi-Fi now works with any USB dongle"))
-        self.assertEqual((ev["unit"], ev["value"]), ("wifi_setup", None))
+        ev = T.journal_event(self.entry("net-guard: wifi_fix wlx1: no link"))
+        self.assertEqual((ev["unit"], ev["value"]), ("wifi_fix", None))
         self.assertIsNone(T.journal_event(self.entry("net-guard: down [down 0s] eno1: no cable")))
         self.assertIn("net-guard: ", T.JOURNAL_PATTERN)
 
 
 class TuneChecks(unittest.TestCase):
     def status(self, **kw):
-        s = {"timer": True, "on": True, "wifi": "treehouse", "pinned": [], "state": {},
+        s = {"timer": True, "on": True, "wifi": "treehouse", "state": {},
              "links": {"eno1": {"kind": "wired", "carrier": True, "ipv4": ["10.0.0.5"], "metric": 100},
                        "wlx1": {"kind": "wifi", "carrier": True, "ipv4": ["10.0.0.6"], "metric": 600}}}
         s.update(kw)
@@ -324,14 +290,6 @@ class TuneChecks(unittest.TestCase):
         self.assertTrue(self.by_name(tune.check_netguard(s))["Wake-on-LAN on the network port"]["ok"])
         s["wake"] = False
         self.assertNotIn("machines wake each other", self.by_name(tune.check_netguard(s)))
-
-    def test_pinned_wifi_and_failed_setup(self):
-        st = {"wifi_setup": {"ok": False, "why": "the Wi-Fi didn't come back"}}
-        r = self.by_name(tune.check_netguard(self.status(wifi="netplan", pinned=["wlxe84e"], state=st)))
-        f = r["Wi-Fi works with any USB dongle"]
-        self.assertFalse(f["ok"])
-        self.assertIn("wlxe84e", f["now"])
-        self.assertIn("didn't come back", f["why"])
 
     def test_wifi_preferred_is_flagged(self):
         s = self.status()
@@ -369,11 +327,10 @@ class Shipped(unittest.TestCase):
         self.assertNotIn("wlx", rule[0])
 
     def test_wifi_network_matches_by_type_with_higher_metric(self):
-        text = self.read("etc", "networkd-wifi.network")
-        self.assertIn("Name=wl*", text)
-        self.assertIn("RequiredForOnline=no", text)
-        self.assertEqual(text.count("RouteMetric=600"), 3)
-        self.assertNotIn("MACAddress", text.split("[Match]")[1])
+        text = self.read("nix", "parts", "network.nix").split('"80-sharedbox-wifi" = {', 1)[1].split("\n      };", 1)[0]
+        self.assertIn('Name = "wl*"', text)
+        self.assertEqual(text.count("RouteMetric = 600"), 2)
+        self.assertNotIn("MACAddress", text)
 
     def test_wifi_unit_follows_the_device(self):
         text = self.read("systemd", "sharedbox-wifi@.service")
@@ -492,53 +449,6 @@ class PeerWake(unittest.TestCase):
         self.assertEqual(peers, {"other": {"online": False, "addrs": ["10.0.0.5"]}})
 
 
-
-class WifiSetupRerun(unittest.TestCase):
-    def test_a_rolled_back_rerun_puts_the_working_config_back(self):
-        """A second wifi-setup (another wifis: entry appeared) that rolls back must not delete the treehouse config
-        the machine is running on: on a Wi-Fi-only machine that is the only link."""
-        import shutil
-        from unittest import mock
-        d = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, d, True)
-        netplan, run_dir, wifi = (os.path.join(d, x) for x in ("netplan", "run", "wifi"))
-        for x in (netplan, run_dir, wifi):
-            os.makedirs(x)
-        with open(os.path.join(netplan, "50-cloud.yaml"), "w") as f:
-            f.write("network:\n  version: 2\n  wifis:\n    wlan0:\n      access-points:\n        cafe: {}\n")
-        with open(os.path.join(run_dir, "wpa-wlan0.conf"), "w") as f:
-            f.write('network={\n  ssid="cafe"\n  key_mgmt=NONE\n}\n')
-        conf = os.path.join(wifi, "wpa_supplicant.conf")
-        working = 'ctrl_interface=/run/wpa_supplicant\nnetwork={\n  ssid="home"\n  psk="x"\n}\n'
-        with open(conf, "w") as f:
-            f.write(working)
-        started = []
-        patches = [mock.patch.object(ng.os, "geteuid", lambda: 0), mock.patch.object(ng.shutil, "which", lambda n: n),
-                   mock.patch.object(ng, "NETPLAN_DIR", netplan), mock.patch.object(ng, "NETPLAN_RUN", run_dir),
-                   mock.patch.object(ng, "WIFI_DIR", wifi), mock.patch.object(ng, "WPA_CONF", conf),
-                   mock.patch.object(ng, "BACKUP_DIR", os.path.join(d, "backup")),
-                   mock.patch.object(ng, "networkd_active", lambda: True),
-                   mock.patch.object(ng, "unit_active", lambda u: u == "sharedbox-wifi@wlan0.service"),
-                   mock.patch.object(ng, "netplan_wifi_units", lambda: ["wlan0"]),
-                   mock.patch.object(ng, "wifi_ifaces", lambda: ["wlan0"]),
-                   mock.patch.object(ng, "link_works", mock.Mock(side_effect=[True] + [False] * 50)),
-                   mock.patch.object(ng, "netplan_generate", lambda: (True, "")),
-                   # what it makes of the file above; needs PyYAML, which not every python3 has (test_split_netplan)
-                   mock.patch.object(ng, "split_netplan", lambda text: (None, True)),
-                   mock.patch.object(ng, "systemctl", lambda *a: started.append(a)),
-                   mock.patch.object(ng, "run", lambda *a, **k: None),
-                   mock.patch.object(ng, "WIFI_SETUP_WAIT_S", 0),
-                   mock.patch.object(ng, "load_state", lambda: {}), mock.patch.object(ng, "save_state", lambda st: None),
-                   mock.patch.object(ng, "log", lambda *a, **k: None)]
-        for p in patches:
-            p.start()
-            self.addCleanup(p.stop)
-        self.assertEqual(ng.cmd_wifi_setup(type("A", (), {"retry": True})()), 1)   # rolled back
-        with open(conf) as f:
-            self.assertEqual(f.read(), working)
-        # exactly what ran before: netplan's own supplicant would fight sharedbox-wifi@ for the control socket
-        self.assertEqual(started[-1], ("start", "sharedbox-wifi@wlan0.service"))
-        self.assertNotIn(("start", "netplan-wpa-wlan0.service"), started)
 
 if __name__ == "__main__":
     unittest.main()

@@ -65,7 +65,6 @@ SYS_NET = "/sys/class/net"
 SAVED_RFKILL = "/var/lib/systemd/rfkill"       # systemd-rfkill's saved switch states, restored at boot
 BOOT_ID = "/proc/sys/kernel/random/boot_id"
 HEARTBEAT = "/run/sharedbox-wifi-guard.heartbeat"  # written after every check that finished: net-guard's proof it works
-NETPLAN_UNITS = "/run/systemd/generator.late"     # netplan-wpa-<iface>.service: netplan runs a Wi-Fi supplicant
 
 LEASE_S = 5 * 60          # net-guard renews every 60 s; this long without a renewal and the standby is lifted
 RECHECK_AFTER_END_S = 5 * 60   # after a standby ends, a Wi-Fi radio found blocked is unblocked again for this long
@@ -124,8 +123,8 @@ def standby_mode(value):
 
 
 def wifi_managed():
-    """Wi-Fi run through systemd-networkd by treehouse's config or netplan's (a supplicant unit treehouse knows)."""
-    return os.path.exists(WPA_CONF) or bool(glob.glob(os.path.join(NETPLAN_UNITS, "netplan-wpa-*.service")))
+    """Wi-Fi run through systemd-networkd by treehouse's config (a supplicant unit treehouse knows)."""
+    return os.path.exists(WPA_CONF)
 
 
 # ---------------------------------------------------------------- radios (rfkill)
@@ -423,10 +422,7 @@ def lease_reason(lease, now, boot, mode):
 # ---------------------------------------------------------------- acting (root)
 
 def supplicant_unit(iface):
-    if os.path.exists(WPA_CONF):
-        return f"sharedbox-wifi@{iface}.service"
-    rc, out = run(["systemctl", "show", "-p", "LoadState", "--value", f"netplan-wpa-{iface}.service"], 10)
-    return f"netplan-wpa-{iface}.service" if rc == 0 and out.strip() == "loaded" else None
+    return f"sharedbox-wifi@{iface}.service" if os.path.exists(WPA_CONF) else None
 
 
 def standby(why):

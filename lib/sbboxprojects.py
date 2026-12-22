@@ -563,7 +563,7 @@ TELEMETRY_SCHEMA = """Tables (unix-time `ts`; minute rows kept 14 days, `*_hourl
   unclean, watchdog, panic or unknown: how the previous boot ended; value = seconds it was down), sample_gap (no
   samples for value seconds: the machine stalled), container_start, container_stop (value = peak MB), hung_task,
   disk_error, net_guard (network self-recovery: unit = reconfigure, restart, usb_reset, reboot, reboot_blocked,
-  recovered, wifi_fix, wifi_setup[_failed]; value = seconds the network had been down; detail = why and each link),
+  recovered, wifi_fix, wifi_standby, wifi_resume; value = seconds the network had been down; detail = why and each link),
   t3_asleep / t3_restarted / t3_moved (+ `_failed`; user's T3 went to sleep, restarted onto the machine's version,
   moved off t3code.service; detail = version, value = idle minutes).
 - Roll-ups: `samples_hourly` (n, avg and `_max` of each gauge, sums of swap_in_mb, swap_out_mb, majfaults,
