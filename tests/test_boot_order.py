@@ -6,6 +6,7 @@ import io
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -166,6 +167,28 @@ class LastGood(Machine):
     def test_an_installer_changes_nothing(self):
         self.call("proven")
         self.assertEqual((self.good(), self.ran), ("", []))
+
+
+class Rescue(unittest.TestCase):
+    """The rescue system's "another try" (nix/rescue-image.nix), run as it stands in the file."""
+
+    def after(self, *names):
+        text = (TOOL.parents[1] / "rescue-image.nix").read_text()
+        part = text[text.index('if [ -d "$e" ] && [ "$n" -lt 3 ]'):text.index("sync; umount /run/treehouse-esp\n      done")]
+        with tempfile.TemporaryDirectory() as d:
+            e = Path(d) / "entries"
+            e.mkdir()
+            for n in (*names, "nixos-zz-rescue.conf", "previous-system.conf"):
+                (e / n).write_text("")
+            subprocess.run(["bash", "-eu", "-c", part.replace("/run/treehouse-esp", d)], env={**os.environ, "e": str(e), "n": "0"},
+                           check=True, stdout=subprocess.DEVNULL)
+            return sorted(n for n in os.listdir(e) if n.startswith("nixos-") and "zz" not in n)
+
+    def test_only_when_no_version_is_left_and_only_those_that_were_tried(self):
+        self.assertEqual(self.after("nixos-a+0-3.conf", "nixos-b+0-0.conf", "nixos-c+0-3.conf"),
+                         ["nixos-a+1-0.conf", "nixos-b+0-0.conf", "nixos-c+1-0.conf"])
+        for left in ("nixos-good.conf", "nixos-new+2-1.conf"):     # the rescue system was picked by hand
+            self.assertEqual(self.after("nixos-a+0-3.conf", left), sorted(["nixos-a+0-3.conf", left]))
 
 
 if __name__ == "__main__":
