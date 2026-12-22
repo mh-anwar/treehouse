@@ -264,7 +264,7 @@ def handle_join(cfg, rid, req):
     if req.get("invite") is not None:
         return handle_invite_join(cfg, rid, req)
     ip = str(req.get("ip", ""))
-    who = sb.tailscale_whois(ip) if ip else None
+    who = sb.person_whois(cfg, ip) if ip else None
     # re-verify identity ourselves rather than trusting the web process
     if not who or who["id"] != str(req.get("ts_id")):
         return {"ok": False, "error": "could not verify your Tailscale identity"}

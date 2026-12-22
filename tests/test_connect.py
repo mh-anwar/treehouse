@@ -757,6 +757,26 @@ class Boxes(unittest.TestCase):
         h.do_GET()
         return out
 
+    def test_a_treehouse_machine_is_never_the_owner(self):
+        """Tailscale says every one of the owner's machines is the owner, but friends with an account there send from
+        its address too. The owner's own laptop still counts."""
+        self.set_boxes("here=100.64.0.1 other=100.64.0.2")
+        sb = self.w.sb
+        with mock.patch.object(sb, "tailscale_whois", return_value=self.OWNER), \
+                mock.patch.object(sb, "tailscale_ip4", return_value="100.64.0.1"), \
+                mock.patch.object(self.w, "dashboard", return_value="usage"), \
+                mock.patch.object(self.w, "api_state", return_value={}):
+            for ip, want in (("100.64.0.9", (200, 200)), ("100.64.0.2", (303, 403)), ("::ffff:100.64.0.2", (303, 403)),
+                             ("100.64.0.1", (303, 403)), ("127.0.0.1", (303, 403))):
+                got = []
+                for path in ("/", "/api/state"):
+                    h = object.__new__(self.w.Handler)
+                    h.client_address, h.path = (ip, 40000), path
+                    h.headers = email_parser.parsestr("Host: 100.64.0.1:8090\r\n\r\n")
+                    h.send = lambda code, *a, **k: got.append(code)
+                    h.do_GET()
+                self.assertEqual(tuple(got), want, ip)
+
     def test_api_box_only_for_listed_boxes(self):
         sbwebmachines.peer_url = lambda ip: "http://127.0.0.1:9/api/box"  # nothing listens: the fetch fails right away
         self.set_boxes("here=100.64.0.1 other=100.64.0.2")
