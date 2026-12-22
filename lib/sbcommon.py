@@ -183,6 +183,9 @@ DEFAULTS = {
     # agent thread per problem (lib/sbproblems.py, `box problems`); the owner gets only emergencies and decisions, no
     # reports and no digest. The same on every linked machine.
     "PROBLEM_AGENT": "off",
+    # the machine that can reach the owner's phone when the main one is dead (lib/sbemergency.py): it gets a copy of the
+    # Telegram bot's token. Empty: none. Set on the main machine (`box problems standby NAME`).
+    "EMERGENCY_STANDBY": "",
     "MAIL_FROM": "",
     "SMTP_HOST": "smtp.gmail.com",
     "SMTP_PORT": "587",

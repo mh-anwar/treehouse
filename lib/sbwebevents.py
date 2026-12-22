@@ -114,6 +114,7 @@ EVENT_TEXT = {
     "janitor_mode": "{user} set the cleanup to {mode}",
     "problem_agent": "{user} turned handing problems to an agent {mode}",
     "problem_asked": "an agent asked {user} for a decision about a problem",
+    "emergency_standby": "{user} chose which machine writes to the owner when the main one is dead: {machine}",
     "drop_junk_removed": "an unexpected file in a request folder was removed",
     "fed_packages": "installed {packages} to match the other machines",
     "fed_trust": "this machine now trusts {box}",

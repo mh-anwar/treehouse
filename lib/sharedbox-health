@@ -839,7 +839,7 @@ def note_problems(cfg, alerts, g, now):
         if now - t["sent"] > TOLD_AGAIN:
             t["sent"] = int(now)
             fresh.append(m)
-    if fresh:
+    if fresh and not tell_main(cfg, me, fresh):
         deliver(cfg, f"🔴 ALERT: {fresh[0]}" + (f" (+{len(fresh) - 1} more)" if len(fresh) > 1 else ""),
                 "\n".join(f"- {m}" for m in fresh), level="high", summary="\n".join(f"- {m}" for m in fresh),
                 kind="emergency")
@@ -847,6 +847,21 @@ def note_problems(cfg, alerts, g, now):
     sb.take_digest()   # routine things: nobody is sent them (the dashboard's events have them)
     if own:
         close_messages(own.pw_name, {alert_key(m) for m in alerts} | set(told))
+
+
+def tell_main(cfg, me, fresh):
+    """An emergency on a machine that isn't the main one: to the main one's inbox, or the owner's phone when that one is
+    dead (sharedbox-recovery). False: nobody took it, or this is the main machine."""
+    import sbfed
+    if sbfed.role(cfg) == "primary":
+        return False
+    first = plain(fresh[0])
+    req = {"id": alert_key(fresh[0]), "title": f"{me}: {first}", "text": "\n".join(f"- {m}" for m in fresh)}
+    try:
+        return subprocess.run([os.path.join(sb.LIB_DIR, "sharedbox-recovery"), "emergency"], input=json.dumps(req),
+                              text=True, stdout=subprocess.DEVNULL, timeout=120).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
 
 
 def close_messages(owner, current, root=None, as_root=True):
