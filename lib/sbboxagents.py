@@ -34,7 +34,7 @@ def tools():
 
 
 def logged_in(files, envs):
-    return any(nonempty(os.path.join(HOME, f)) for f in files) or any(os.environ.get(e) for e in envs)
+    return any(saved_sign_in(os.path.join(HOME, f)) for f in files) or any(os.environ.get(e) for e in envs)
 
 
 def nonempty(path):
@@ -44,8 +44,38 @@ def nonempty(path):
         return False
 
 
+# {file: the version of it whose sign-in no longer works}, from asking the tool itself (sbboxaccounts.ask_tool). A new
+# sign-in rewrites the file, so the entry stops counting by itself.
+SIGNED_OUT = os.path.join(HOME, ".sharedbox", "signed-out.json")
+
+
+def file_version(path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return ""
+    return f"{st.st_mtime_ns}:{st.st_size}" if st.st_size else ""
+
+
+def saved_sign_in(path):
+    """A sign-in file with something in it that isn't known to be dead. Never starts a program: pages and the login
+    summary ask this often."""
+    version = file_version(path)
+    if not version or (sb.read_json(SIGNED_OUT, {}) or {}).get(path) == version:
+        return False
+    if path.endswith("/.claude/.credentials.json"):  # Claude Code keeps the file and empties a sign-in that died
+        saved = sb.read_json(path, {}) or {}
+        saved = saved.get("claudeAiOauth") if isinstance(saved, dict) else None
+        if isinstance(saved, dict) and not (saved.get("accessToken") or saved.get("refreshToken")):
+            return False
+    return True
+
+
+GH_HOSTS = os.path.join(HOME, ".config", "gh", "hosts.yml")
+
+
 def gh_ok():
-    return os.path.exists(os.path.join(HOME, ".config", "gh", "hosts.yml"))
+    return saved_sign_in(GH_HOSTS)
 
 
 def git_ident():

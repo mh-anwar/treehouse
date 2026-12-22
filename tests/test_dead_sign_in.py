@@ -1,0 +1,149 @@
+"""A saved sign-in that no longer works must not block a new one: `box _portal login-start` (which `box boxes login`
+runs on the other machine) asks the tool itself, and only a clear "no" counts. Stand-ins for claude, codex and gh
+answer the way the real ones do; no network, nobody is signed in or out.
+    python3 -m unittest tests.test_dead_sign_in -v"""
+
+import json
+import os
+import shutil
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import sbtestenv  # noqa: E402,F401  (first: shared conf/state for the run)
+TMP = tempfile.mkdtemp(prefix="sbdead-")
+_home, os.environ["HOME"] = os.environ.get("HOME"), TMP
+box = sbtestenv.load_box()
+if _home is not None:
+    os.environ["HOME"] = _home
+
+TOKEN = "sk-ant-oat01-" + "a" * 90
+CREDS = os.path.join(TMP, ".claude", ".credentials.json")
+CODEX = '''while read -r line; do case $line in *'"id": 2'*) echo '{"id":2,%s}';; *'"id": 1'*) echo '{"id":1,"result":{}}';; esac; done'''
+GH_401 = "echo '  - Error: HTTP 401: Bad credentials (https://api.github.com/)' >&2; exit 1"
+GH_OFFLINE = "echo '  - The token is invalid. - Error: Get \"https://api.github.com/\": connection refused' >&2; exit 1"
+
+
+def tearDownModule():
+    shutil.rmtree(TMP, ignore_errors=True)
+
+
+def codex(answer):
+    return CODEX % answer
+
+
+def claude_says(**result):
+    return f"echo '{json.dumps(result)}'"
+
+
+# key: (saved file, the tool saying "dead", the tool working, the tool unable to tell)
+TOOLS = {
+    "claude": (box.CLAUDE_TOKEN,
+               claude_says(is_error=True, api_error_status=401, result="Failed to authenticate.") + "; exit 1",
+               claude_says(is_error=False, api_error_status=None, result="ok"),
+               claude_says(is_error=True, api_error_status=529, result="Overloaded") + "; exit 1"),
+    "codex": (box.CODEX_AUTH,
+              codex('"error":{"message":"failed to fetch codex rate limits: GET usage failed: 401 Unauthorized"}'),
+              codex('"result":{"rateLimits":{}}'),
+              codex('"error":{"message":"failed to fetch codex rate limits: error sending request"}')),
+    "gh": (box.GH_HOSTS, GH_401, "echo 'Logged in to github.com account alice'", GH_OFFLINE),
+}
+
+
+class LoginStarted(Exception):
+    pass
+
+
+class DeadSignIn(unittest.TestCase):
+    def setUp(self):
+        self.bin = os.path.join(TMP, ".local", "bin")
+        os.makedirs(self.bin, exist_ok=True)
+        for f in [t[0] for t in TOOLS.values()] + [CREDS, box.SIGNED_OUT]:
+            if os.path.exists(f):
+                os.unlink(f)
+        for name in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY"):
+            p = mock.patch.dict(os.environ)
+            p.start()
+            self.addCleanup(p.stop)
+            os.environ.pop(name, None)
+        for name, value in (("gh_finish", lambda: None), ("tmux", self.tmux)):
+            p = mock.patch.object(box, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        p = mock.patch.object(box.shutil, "which", lambda name, **k: "/bin/true")
+        p.start()
+        self.addCleanup(p.stop)
+
+    def tmux(self, *args):
+        if args[0] == "kill-session":     # the first thing a new sign-in does
+            raise LoginStarted
+        return mock.Mock(returncode=1, stdout="")
+
+    def fake(self, key, script):
+        path = os.path.join(self.bin, key)
+        with open(path, "w") as f:
+            f.write("#!/bin/sh\n" + script + "\n")
+        os.chmod(path, 0o755)
+
+    def save(self, path, text=TOKEN):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+
+    def test_a_dead_one_gets_a_new_sign_in(self):
+        for key, (path, dead, works, _) in TOOLS.items():
+            with self.subTest(key):
+                self.save(path)
+                self.assertTrue(box.portal_logged_in(key))    # nobody asked the tool yet: the file decides
+                self.fake(key, dead)
+                with self.assertRaises(LoginStarted):
+                    box.portal_login_start(key)
+                self.assertFalse(box.portal_logged_in(key))   # so waiting for the new one doesn't end at once
+                self.save(path, TOKEN + "new")
+                self.assertTrue(box.portal_logged_in(key))
+                self.fake(key, works)
+                self.save(path)
+                self.assertTrue(box.portal_login_start(key).get("done"))
+
+    def test_a_tool_that_cannot_tell_changes_nothing(self):
+        for key, (path, _, _, unsure) in TOOLS.items():
+            with self.subTest(key):
+                self.save(path)
+                self.fake(key, unsure)
+                self.assertTrue(box.portal_login_start(key).get("done"))
+
+    def test_a_tool_that_hangs_is_left_after_the_limit(self):
+        with mock.patch.object(box, "ASK_LIMIT", 0.3):
+            for key, (path, *_) in TOOLS.items():
+                with self.subTest(key):
+                    self.save(path)
+                    self.fake(key, "exec sleep 30")
+                    t = time.time()
+                    self.assertTrue(box.portal_login_start(key).get("done"))
+                    self.assertLess(time.time() - t, 5)
+
+    def test_the_saved_claude_token_is_asked_about_not_the_agents_own(self):
+        self.save(box.CLAUDE_TOKEN)
+        os.environ.update(ANTHROPIC_API_KEY="mine", CLAUDE_CODE_OAUTH_TOKEN="mine")
+        seen = os.path.join(TMP, "seen")
+        self.fake("claude", f'echo "$ANTHROPIC_API_KEY,$CLAUDE_CODE_OAUTH_TOKEN" > {seen}')
+        box.portal_logged_in("claude", fresh=True)
+        with open(seen) as f:
+            self.assertEqual(f.read().strip(), "," + TOKEN)
+
+    def test_an_ordinary_claude_sign_in(self):
+        self.save(CREDS, json.dumps({"claudeAiOauth": {"accessToken": "a", "refreshToken": "r"}}))
+        self.assertTrue(box.portal_logged_in("claude"))
+        self.fake("claude", '[ "$1 $2" = "auth status" ] && echo \'{"loggedIn": false}\'; exit 1')
+        self.assertFalse(box.portal_logged_in("claude", fresh=True))
+        # what Claude Code leaves behind when it finds its sign-in dead: seen without starting anything
+        self.fake("claude", "exit 1")
+        self.save(CREDS, json.dumps({"claudeAiOauth": {"accessToken": "", "refreshToken": "", "expiresAt": 0}}))
+        self.assertFalse(box.portal_logged_in("claude"))
+
+
+if __name__ == "__main__":
+    unittest.main()
