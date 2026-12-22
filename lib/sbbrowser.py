@@ -69,7 +69,7 @@ PLACES = os.environ.get("TREEHOUSE_BROWSER_PLACES") or "/run/treehouse/browsers.
 GROUP = "/sys/fs/cgroup/browsers.slice"
 CONF = os.environ.get("TREEHOUSE_CONF") or "/etc/sharedbox/sharedbox.conf"
 PROBE = 2000000001     # the id of the one question asked before the test runner's first
-ENV = re.compile(r"^(TZ|LANG|LANGUAGE|LC_\w+|(https?|ftp|all|no)_proxy|(HTTPS?|FTP|ALL|NO)_PROXY)$")
+ENV = re.compile(r"^(TZ|LANG|LANGUAGE|LC_\w+|(https?|ftp|all|no)_proxy|(HTTPS?|FTP|ALL|NO)_PROXY|DISPLAY)$")
 BOX = "/tmp/treehouse"      # files there: up/N/NAME (uploads), down/N/NAME (downloads), profile
 # the browser's own end of the wire, the gateway and the name server; ranges nobody uses for a real network
 NET4, NET6 = ("192.0.0.2", "192.0.0.1", "192.0.0.3"), ("2001:db8::2", "2001:db8::1")
@@ -143,6 +143,17 @@ def time_zone(path="/etc/localtime"):
     if os.path.exists(path):
         raise No("this machine's time zone has no name")
     return "UTC"
+
+
+def dead_display(name):
+    """Whether $DISPLAY names a screen that isn't there: even a headless Chromium asks for it and then has no WebGL. One that is
+    there makes no difference, and the other machine doesn't have it."""
+    m = re.match(r"^(unix)?:(\d+)(\.\d+)?$", name)
+    for at in (f"\0/tmp/.X11-unix/X{m.group(2)}", f"/tmp/.X11-unix/X{m.group(2)}") if m else ():
+        with contextlib.suppress(OSError), socket.socket(socket.AF_UNIX) as s:
+            s.connect(at)
+            return False
+    return bool(name)
 
 
 def names_here():
@@ -551,6 +562,8 @@ def main_browser(argv):
         hosts, dns = names_here()
         env = {n: v for n, v in os.environ.items() if ENV.match(n)}
         env.setdefault("TZ", time_zone())
+        if not dead_display(env.get("DISPLAY", "")):
+            env.pop("DISPLAY", None)
         hello = {"v": PROTO, "key": k["key"], "exe": k["exe"], "dir": k["dir"], "fonts": k["fonts"], "home": home,
                  "user": pwd.getpwuid(os.getuid()).pw_name, "uid": os.getuid(), "host": socket.gethostname().split(".")[0],
                  "args": args, "env": env, "hosts": hosts, "dns": dns, "ipv6": has_ipv6(), "ports": listening()}
@@ -881,7 +894,9 @@ def wire(ipv6):
             f.write(text)
     fd = os.open("/dev/net/tun", os.O_RDWR | os.O_NONBLOCK)
     fcntl.ioctl(fd, 0x400454ca, struct.pack("16sH22x", b"eth0", 0x1002))      # TUNSETIFF: whole frames, no extra header
-    todo = ["link set lo up", f"link set eth0 mtu {MTU} up", f"addr add {NET4[0]}/29 dev eth0", f"route add default via {NET4[1]}"]
+    # complete before the browser starts, and nothing by itself later: the address the kernel would add to the card a second
+    # after it is up makes Chromium stop every request that is on its way (ERR_NETWORK_CHANGED)
+    todo = ["link set lo up", "link set eth0 addrgenmode none", f"link set eth0 mtu {MTU} up", f"addr add {NET4[0]}/29 dev eth0", f"route add default via {NET4[1]}"]
     if ipv6:
         todo += [f"addr add {NET6[0]}/64 dev eth0 nodad", f"route add ::/0 via {NET6[1]} dev eth0"]
     subprocess.run(["ip", "-batch", "-"], input="\n".join(todo) + "\n", text=True, check=True, stdout=subprocess.DEVNULL)

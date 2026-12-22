@@ -301,6 +301,13 @@ class Decide(unittest.TestCase):
             write(d + "/f", "TZif")
             self.assertRaises(b.No, b.time_zone, d + "/f")
 
+    def test_a_screen_that_is_not_there(self):
+        with socket.socket(socket.AF_UNIX) as s:
+            s.bind(f"\0/tmp/.X11-unix/X{os.getpid()}")
+            s.listen()
+            self.assertEqual([b.dead_display(x) for x in ("", f":{os.getpid()}", f":{os.getpid()}.0", ":98765432", "nope:1")],
+                             [False, False, False, True, True])
+
     def test_ports_that_listen_here(self):
         with socket.create_server(("127.0.0.1", 0)) as one, socket.create_server(("::1", 0), family=socket.AF_INET6) as six, \
                 socket.create_server(("", 0)) as every, socket.create_server(("127.0.0.1", 0)) as gone:

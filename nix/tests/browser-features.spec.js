@@ -18,6 +18,7 @@ function app(req, res) {
         const h = crypto.createHash("md5");
         return req.on("data", (b) => h.update(b)).on("end", () => res.writeHead(200, cors).end(h.digest("hex")));
     }
+    if (req.url === "/slow") return setTimeout(() => res.writeHead(200, cors).end("late"), 6000);
     if (req.url === "/big") return res.writeHead(200, cors).end(Buffer.alloc(20e6, 7));
     if (req.url.startsWith("/to?")) return res.writeHead(302, { location: decodeURIComponent(req.url.slice(4)), ...cors }).end();
     if (req.url === "/events") return res.writeHead(200, { "content-type": "text/event-stream", ...cors }).write("data: one\n\ndata: two\n\n");
@@ -38,7 +39,7 @@ test("features", async ({ playwright }) => {
     const note = async (name, get) => {
         let v;
         try {
-            v = await Promise.race([get(), new Promise((_, no) => setTimeout(() => no(new Error("no answer in 8 s")), 8000))]);
+            v = await Promise.race([get(), new Promise((_, no) => setTimeout(() => no(new Error("no answer in 15 s")), 15000))]);
         } catch (e) {
             v = "error: " + e.message.split("\n")[0];
         }
@@ -63,6 +64,8 @@ test("features", async ({ playwright }) => {
 
     await note("version", () => browser.version());
     await note("page", async () => (await page.goto(url)).status());
+    // a network that changes stops what is loading; the browser has just started, so this is when it would
+    await note("a request that takes 6 s", () => getting(page, "/slow"));
     // what the browser says about itself and where it is
     for (const e of ["navigator.onLine", "navigator.userAgent", "navigator.languages", "navigator.platform", "navigator.cookieEnabled", "navigator.webdriver",
         "navigator.maxTouchPoints", "navigator.pdfViewerEnabled", "navigator.hardwareConcurrency", "navigator.deviceMemory", "navigator.connection.effectiveType",
@@ -80,7 +83,7 @@ test("features", async ({ playwright }) => {
     // drawing
     await note("canvas", () => at(() => { const c = document.querySelector("canvas"), x = c.getContext("2d"); x.font = "20px serif"; x.fillText("é日本😀 fi", 5, 30); return c.toDataURL(); }).then(md5));
     // (asked again when there is none: on a small busy machine the graphics process isn't up at the first question)
-    await note("webgl", () => at(async () => { for (let i = 0; i < 8; i++) { const g = document.createElement("canvas").getContext("webgl"), e = g?.getExtension("WEBGL_debug_renderer_info"); if (e) return g.getParameter(e.UNMASKED_RENDERER_WEBGL); await new Promise((f) => setTimeout(f, 800)); } return null; }));
+    await note("webgl", () => at(async () => { let why = ""; for (let i = 0; i < 4; i++) { const c = document.createElement("canvas"); c.addEventListener("webglcontextcreationerror", (e) => (why = e.statusMessage)); const g = c.getContext("webgl"), e = g?.getExtension("WEBGL_debug_renderer_info"); if (e) return g.getParameter(e.UNMASKED_RENDERER_WEBGL); await new Promise((f) => setTimeout(f, 800)); } return "none: " + why; }));
     await note("webgpu", () => at(async () => !!(await navigator.gpu?.requestAdapter())));
     await note("fonts", () => at(() => ["serif", "sans-serif", "monospace", "system-ui", "Arial", "Times New Roman", "emoji", "DejaVu Sans"].map((f) => { const s = document.createElement("span"); s.style.cssText = "position:absolute;font:40px " + f; s.textContent = "mwi日😀"; document.body.append(s); const w = s.getBoundingClientRect().width; s.remove(); return w; })));
     await note("screenshot", () => page.screenshot({ fullPage: true }).then(md5));

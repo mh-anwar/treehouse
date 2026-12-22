@@ -9,8 +9,6 @@ let
   browsers = pkgs.playwright-driver.browsers-chromium;
   machine = name: cores: { pkgs, ... }: let ip = if name == "birchbox" then "100.64.0.1" else "100.64.0.2"; in {
     imports = [ self.nixosModules.default ];
-    # no display card: this one has no render device, and Chromium then has no WebGL here but has it in the sandbox
-    virtualisation.qemu.options = [ "-vga none" ];
     virtualisation = { inherit cores; memorySize = if name == "birchbox" then 7168 else 14336; diskSize = 8192; };
     networking.hostName = name;
     networking.interfaces.eth1.ipv4.addresses = lib.mkForce [
@@ -40,6 +38,7 @@ let
     users.users = lib.genAttrs [ "bob" "carol" ] (n: {
       isNormalUser = true; uid = if n == "bob" then 2000 else 2001;
     });
+    boot.kernel.sysctl."vm.panic_on_oom" = lib.mkForce 0;      # the test driver's 2 turns a full group into a dead machine
     services.smartd.enable = lib.mkForce false;
   };
   config = pkgs.writeText "playwright.config.js" ''
@@ -174,8 +173,8 @@ in
                 assert read("carol", f"/proc/{p}/{f}") in ("", "0"), (p, f)
         main = oakbox.succeed("pgrep -o -u bob chrome").strip()
         assert "home" in read("bob", f"/proc/{main}/root/") and read("bob", f"/proc/{main}/environ") == "64"
-        assert "playwright" in oakbox.succeed(f"su - bob -c 'ls -A /proc/{main}/root/tmp'")
-        oakbox.fail("ls /tmp | grep -i playwright")
+        assert "treehouse" in oakbox.succeed(f"su - bob -c 'ls -A /proc/{main}/root/tmp'")
+        oakbox.fail("ls /tmp | grep -iE 'playwright|treehouse'")
         oakbox.succeed("su - bob -c 'ls ~/.cache/treehouse/browsers/*/browser' | grep -q .")
         oakbox.fail("su - carol -c 'ls /home/bob/.cache/treehouse'")
         oakbox.succeed("[ $(stat -c %a /home/bob/.cache/treehouse/browsers) = 700 ]")
@@ -183,7 +182,7 @@ in
         left = oakbox.succeed("find / -xdev -user bob -not -path '/home/bob/*' -not -path '/proc/*' -perm /o+rx \\( -type f -o -type s -o -type d \\) 2>/dev/null || true")
         assert left.split() in ([], ["/home/bob"]), left
         assert oakbox.succeed("ss -Hltnu | awk '{print $1, $5}' | sort") == listening
-        oakbox.fail("ss -Hxa | grep -iE 'chrom|browser'")
+        oakbox.fail("ss -Hxa | grep -iE 'chrom|browser' | grep -v /run/treehouse/browsers.sock")      # (root's: asks for a place)
         # a proxy's password reaches the browser, but no command line
         assert "hunter2" in oakbox.succeed(f"tr '\\0' '\\n' < /proc/{main}/environ")
         assert "hunter2" not in oakbox.succeed("ps -eo args")

@@ -156,7 +156,7 @@ the test runner, the app and the database stay. Off by default: add `browser` to
   that, a lost machine is a browser crash: that test fails, its output says why, and browsers start here for 10 minutes. A
   test runner that is busy or paused is no lost machine: up to 256 MB are kept for it. A page that needs more than the
   2 GB crashes, the output says so, and that project's browsers stay here for a week.
-- **Differences a test could see** (`nix/tests/browser-features.spec.js` compares about 90 things): the other machine's
+- **Differences a test could see** (`nix/tests/browser-features.spec.js` compares 100 things): the other machine's
   `navigator.hardwareConcurrency`, `navigator.deviceMemory` and storage quota. Not carried: UDP to `localhost` (HTTP/3 or
   WebTransport to a local server), certificates installed only in the account's own browser store, sound and video
   devices, programs for other link types. A local connection is accepted before the server here has: one that refuses right
