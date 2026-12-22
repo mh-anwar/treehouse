@@ -110,10 +110,6 @@ def bucket(pts, t0, t1, n=240, how=max):
     return [(t0 + (i + .5) * width, how(groups[i]) if i in groups else None) for i in range(n)]
 
 
-def avg(xs):
-    return sum(xs) / len(xs)
-
-
 def last_val(pts):
     return next((v for _, v in reversed(pts) if v is not None), None)
 
@@ -167,12 +163,6 @@ def svg_chart(series, t0, t1, ymax, gap, fmt, limits=(), rng="24h", head=""):
 <svg viewBox="0 0 1000 {H}" preserveAspectRatio="none" aria-hidden="true">{grid}{body}{lims}
 <line class="gl" x1="0" x2="1000" y1="{H}" y2="{H}"/></svg>{"".join(labels)}</div>
 <div class="xl"><span>{ago[0]}</span><span>{ago[1]}</span><span>now</span></div></div>"""
-
-
-def spark(pts, t0, t1, gap):
-    m = max(peak(pts), 0.05)
-    return (f'<svg viewBox="0 0 1000 200" preserveAspectRatio="none" aria-hidden="true">'
-            f'{svg_paths(pts, t0, t1, m * 1.1, gap, "a")}</svg>')
 
 
 def fmt_cores(v, ncpu=None):

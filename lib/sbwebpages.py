@@ -3,6 +3,7 @@ invites, How it works. The cards come from the other sbweb modules."""
 
 import html
 import json
+import os
 import re
 import sys
 import threading
@@ -17,7 +18,7 @@ from sbwebhtml import (
     CHECK, NO_SLOT, Slot, archive_text, ask, card_head, display_names, limits_text, link_btn, notice, owner_link,
     page, plural, portal_btn, safe_url, size)
 from sbwebevents import events_section
-from sbwebmachines import machines_tab, power_confirm_card, power_unconfirmed_card
+from sbwebmachines import machine_problems, machines_tab, power_confirm_card, power_unconfirmed_card
 from sbwebusage import activity_section, you_strip
 from sbwebservers import (
     RUN_OLD, RUN_OLD_MEM, RUN_SHOWN, RUN_STOP_TEXT, cleanup_section, logs_card, oom_notes, running_all_section,
@@ -34,33 +35,33 @@ from sbwebowner import box_section, cleanup_settings_section, hackathon_section,
 def join_page(ip, who, msg=None, err=None, form=None, rng="24h", tab="", result=None, card="", pre=None):
     e = html.escape
     if not who:
-        return page("join", f"""<div class="box"><h2>Can't identify you</h2>
+        return page("Join", f"""<div class="box"><h1>Can't identify you</h1>
 <p>This page only works over Tailscale. Ask the owner to share this machine with you, accept the
 invite, then open <b>http://{html.escape(box_ip())}:{html.escape(str(CFG['WEB_PORT']))}/join</b>.</p></div>""")
     name, rec = existing_account(who["id"])
     if name:
         return portal_page(ip, who, name, rec, result, rng=rng, tab=tab, card=card, pre=pre)
     if CFG["JOIN_MODE"] != "open":
-        return page("join", "<div class='box'><h2>Signups are closed</h2><p>Ask the owner.</p></div>")
+        return page("Join", "<div class='box'><h1>Signups are closed</h1><p>Ask the owner.</p></div>")
     if msg:
-        return page("join", f"<div class='box'>{msg}</div>")
+        return page("Join", f"<div class='box'>{msg}</div>")
     form = form or {}
     tok = token_for(ip, who["id"])
-    return page("join", f"""<div class="box"><h2>Join {e(BRAND)} on {e(here_name())}</h2>
+    return page("Join", f"""<div class="box"><h1>Join {e(BRAND)} on {e(here_name())}</h1>
 <p>Hi <b>{e(who['display'])}</b> <span class="mut">({e(who['login'])}, device {e(who['node'])})</span>.
 Your account is created right away.</p>
 {f'<p class="err">{e(err)}</p>' if err else ''}
 <form method="post" action="/join">
 <input type="hidden" name="token" value="{tok}">
-<label>Username (3–16 lowercase letters/digits)</label>
-<input name="username" value="{e(form.get('username', ''))}" pattern="[a-z][a-z0-9]{{2,15}}" required autocomplete="off">
-<label>Your email (to sign in from other devices, and for important notices about your account)</label>
-<input name="email" type="email" value="{e(form.get('email', ''))}" required autocomplete="email">
+<label for="jn-user">Username (3–16 lowercase letters or digits)</label>
+<input id="jn-user" name="username" value="{e(form.get('username', ''))}" pattern="[a-z][a-z0-9]{{2,15}}" required autocomplete="off">
+<label for="jn-email">Your email (to sign in from other devices, and for important notices about your account)</label>
+<input id="jn-email" name="email" type="email" value="{e(form.get('email', ''))}" required autocomplete="email">
 <details{' open' if form.get('key') else ''}><summary class="mut" style="margin-top:14px;cursor:pointer">
 Optional: SSH access from a terminal</summary>
-<label>SSH public key. Skip this if you just want the web app.
+<label for="jn-key">SSH public key. Skip this if you just want the web app.
 Run <code>cat ~/.ssh/id_ed25519.pub</code> on your computer to get it.</label>
-<textarea name="key" placeholder="ssh-ed25519 AAAA... you@laptop">{e(form.get('key', ''))}</textarea></details>
+<textarea id="jn-key" name="key" placeholder="ssh-ed25519 AAAA... you@laptop">{e(form.get('key', ''))}</textarea></details>
 <button type="submit">Create my account</button></form>
 <h2>What you get</h2><ul>
 <li>Your own T3: a chat app where you talk to an AI agent (Claude, ChatGPT or Gemini) and it builds things for you. It uses your own AI account.</li>
@@ -70,7 +71,7 @@ Run <code>cat ~/.ssh/id_ed25519.pub</code> on your computer to get it.</label>
 </ul></div>""")
 
 
-def features_page(owner=False):
+def features_page():
     """What a treehouse machine does, in the dashboard's own style: one column, plain headings and short text."""
     e = html.escape
     mem = str(sb.user_limits(CFG).get("MEMORY_LOW") or CFG.get("MEMORY_MAX") or "").replace("G", " GB")
@@ -82,14 +83,10 @@ def features_page(owner=False):
         return (f"<div class='frow'><div class='fl'>{label}</div><div><p class='fp'>{lead}</p>"
                 + (f"<p class='fm'>{more}</p>" if more else "") + "</div></div>")
     out = [
-        "<div class='fhero'><h2>Get the T3 app</h2><p class='fp'>The easiest way to chat with your AI agents.</p>"
-        + ("<p><a class='btn' href='https://t3.codes' target='_blank' rel='noopener'>Download the T3 app</a></p>"
-           "<p class='fm'>Then link it to this machine from your Account tab (T3 app, Show me how).</p>" if owner else
-           "<p><a class='btn' href='/_box/me#start'>Set up the T3 app</a></p><p class='fm'>On Home, under Advanced. "
-           "The AI agent on your laptop can do the setup for you.</p>")
-        + "<p class='fm'>On your phone, the T3 app works the same way (it's called T3 Code in the App Store and Google Play). Or use "
-        "<a href='/_box/app'>T3 in the browser</a>.</p></div>",
-        "<h3 class='fg'>Agents</h3><div class='flist'>",
+        "<h2 class='fg'>Agents</h2><div class='flist'>",
+        row("T3", "The chat app where you talk to your AI agents.",
+            "Use it <a href='/_box/app'>in the browser</a>, or get the T3 app for your phone or laptop (T3 Code in the "
+            "app stores): <a href='/_box/me?tab=home#app'>how to set it up</a>."),
         row("Your agents", "AI coding agents ready to use: Claude Code, Codex and opencode.",
             "They know how this machine works: group servers, restarts, limits and where files go."
             + (" Your laptop's Claude Code or Codex can work on this machine too." if core.live_ssh_host() else "")),
@@ -102,22 +99,22 @@ def features_page(owner=False):
             "A one-line note for the owner: what happened, how the agent got around it, what it cost. Never your code, "
             "files or chats. Once a week an agent goes through the notes and fixes what it can. Turn it off for your "
             "account on the Account tab."),
-        "</div><h3 class='fg'>Servers</h3><div class='flist'>",
+        "</div><h2 class='fg'>Servers</h2><div class='flist'>",
         row("Your servers", "Apps and bots that keep running around the clock.",
-            "They restart if they crash, each gets a private link, and you can start, stop or mark them keep running."),
+            "They restart if they crash, each gets a private link, and you can start, stop or protect them."),
         row("Group servers", "One shared copy of a bot or app for the whole group, always kept running."),
         row("Docker", "Docker works without asking the owner."),
         row("Projects", "Your projects live in your home folder.", "New projects you start in T3 go there too."),
-        "</div><h3 class='fg'>Resources</h3><div class='flist'>",
+        "</div><h2 class='fg'>Resources</h2><div class='flist'>",
         row("Memory and CPU", f"Everyone always gets {e(mem)} of memory and an equal share of the CPU.",
             f"When the machine has room you can use up to {e(size(sb.parse_size(sb.user_limits(CFG)['MEMORY_MAX'])))}. "
-            "If memory runs out, the machine stops whatever uses the most instead of freezing (never a server marked "
-            "keep running)."),
+            "If memory runs out, the machine stops whatever uses the most instead of freezing (never a protected "
+            "server)."),
         row("What's running", "Your Servers tab lists every container, database, server and agent you have running.",
             "With how much memory each uses, how long it's been running, and a Stop button."),
         row("System tools", "Your agent can install the programs it needs; most are approved automatically.",
             "Unusual installs are checked by the owner first."),
-        "</div><h3 class='fg'>Upkeep and safety</h3><div class='flist'>",
+        "</div><h2 class='fg'>Upkeep and safety</h2><div class='flist'>",
         row("Auto updates", "Security fixes for this machine and your agents, installed for you."),
         row("Restarts", f"The machine restarts for security updates every {e(days)} night{'s' if ' and ' in days else ''}." if days
             else "The machine restarts at night for security updates.",
@@ -125,9 +122,10 @@ def features_page(owner=False):
         row("Automatic cleanup", "Removes old caches and leftovers so the disk never fills.",
             f"Projects nobody opened for {e(ttl)} days move to the archive (not deleted), and only once all their work "
             "is saved on GitHub."),
-        "</div>",
+        "</div>", glossary_section(),
     ]
-    return page("How it works", "<div class='box me'>" + "".join(out) + "</div>", gate=True)
+    return page("How it works", "<div class='box me'>" + "".join(out) + "</div>" + page_script(), gate=True,
+                heading="How it works")
 
 
 # ---------- tabs and in-place results ----------
@@ -290,7 +288,8 @@ def needs_items(base, msg, st, name, btn=None):
 
 
 def glossary_section():
-    """Home's "What the words here mean": sb.GLOSSARY, the same list `box help words` and docs/glossary.md show."""
+    """"What the words here mean", at the end of How it works (on Home where that page doesn't exist: the Tailscale
+    address). sb.GLOSSARY, the same list `box help words` and docs/glossary.md show."""
     e = html.escape
     return ("<details class='sec blk' id='words'><summary>What the words here mean</summary><dl class='gloss'>"
             + "".join(f"<dt>{e(t)}</dt><dd>{e(d.format(machine=here_name()))}</dd>" for t, d in sb.GLOSSARY)
@@ -320,9 +319,9 @@ def unread(msg):
         if msg.get("ok") else []
 
 
-def activity_part(name, where, owner=False):
+def activity_part(name):
     try:
-        return activity_section(name, owner=owner, where=where)
+        return activity_section(name)
     except Exception as ex:  # noqa: BLE001
         print(f"activity: {ex!r}", file=sys.stderr, flush=True)
         return ""
@@ -345,21 +344,65 @@ def usage_card(name, rec, st, btn, rng, base, slot):
         return ""
 
 
-def dashboard_end(title, out, st, gate=True):
-    """The dashboard page around its cards, with what goes under them."""
+def sign_out_line(login):
+    """Who is signed in on this device, and the way out: at the end of the Account tab (and on the one-card page a new
+    friend sees). Cloudflare ends its own session at this path on the app's hostname."""
+    return (f"<p class='foot sub'><span>Signed in as {html.escape(login)}.</span> <a href='/cdn-cgi/access/logout'>"
+            "Sign out of treehouse on this device</a></p>")
+
+
+def dashboard_end(title, out, st, gate=True, tab="home"):
+    """The dashboard page around its cards."""
     if st.get("ok") is False and st.get("error"):
         out.append(f"<p class='err'>{html.escape(st['error'])}</p>")
-    if gate and CF:  # Cloudflare ends its own session at this path on the app's hostname
-        out.append('<p class="foot"><a class="btn secondary sm" href="/cdn-cgi/access/logout">Sign out of treehouse '
-                   'on this device</a></p>')
     out.append(page_script())
-    return page(title, "<div class='box me'>" + "".join(out) + "</div>", gate=gate)
+    return page(title, "<div class='box me'>" + "".join(out) + "</div>", gate=gate, heading=dict(page_tabs(True))[tab])
+
+
+def owner_start(name, st, btn, friends):
+    """The owner's start card: Open T3. On a machine where no AI account is signed in yet (just installed), the three
+    things to do first instead, the first one live."""
+    e = html.escape
+    has_t3 = CFG.get("OWNER_T3_PORT", "").strip().isdigit()
+    logins = st.get("logins") or {}
+    ai = [k for k in AI_LOGINS if k in logins]
+    if ai and not any(logins[k]["ok"] for k in ai):
+        out = [f"<h2>{e(here_name())} is ready</h2>"
+               "<ol class='steps3'><li class='now'><b>Sign in with one AI account.</b> Your own Claude, ChatGPT or "
+               "Google subscription; you only need one."
+               "<div class='line btns'>" + "".join(btn("login", AI_VERBS[k], k, primary=not i)
+                                                   for i, k in enumerate(ai)) + "</div></li>"]
+        if has_t3:
+            out.append("<li><b><a href='/_box/app'>Open T3</a>.</b> The chat app where you talk to your agent. Tell it "
+                       "what you want; it keeps working when you close the tab.</li>")
+        if not friends:
+            out.append("<li><b><a href='/_box/me?tab=people#invite'>Invite a friend</a>.</b> Optional. They get their "
+                       "own account on this machine.</li>")
+        return "".join(out) + "</ol>"
+    out = [f"<h2>Hi {e(name)}</h2>"]
+    if has_t3:
+        out.append('<div class="line btns"><a class="btn" href="/_box/app">Open T3</a>' + owner_app_details(st) + '</div>')
+    return "".join(out)
+
+
+def machine_needs(base):
+    """What's wrong with the machines right now, for the owner's "Needs you": one that doesn't answer (unless it was
+    turned off on purpose), one that's overloaded or nearly out of disk, an update that failed."""
+    e = html.escape
+    out, go = [], link_btn(f"{base}/me?tab=machines", "Open Machines")
+    for name, what in machine_problems():
+        out.append((f"<b>{e(name)}</b> {e(what)}", go))
+    upd = sb.read_json(os.path.join(sb.STATE_DIR, "update.json"), {}) or {}
+    if upd.get("state") in ("failed", "rolled_back"):
+        out.append(("<b>The last treehouse update didn't work.</b> "
+                    + ("The version before is running." if upd["state"] == "rolled_back" else ""),
+                    link_btn(f"{base}/me?tab=settings#update", "See why")))
+    return out
 
 
 def owner_page(ip, who, name, rec, result=None, rng="24h", tab="", card="", pre=None):
     """The owner's /_box/me: their own account (Home, Messages, Servers, Account) and the whole box (admin tabs)
     in one tab bar."""
-    e = html.escape
     base = "/_box"
     tok = token_for(ip, who["id"])
     btn = portal_btn(tok, base)
@@ -377,20 +420,11 @@ def owner_page(ip, who, name, rec, result=None, rng="24h", tab="", card="", pre=
     parts = []
     try:
         if tab == "home":
-            start = [f"<h2>Hi {e(name)}</h2><p class='mut'>You're the owner of {e(here_name())}, signed in as "
-                     f"<b>{e(who.get('login', ''))}</b>.</p>"]
-            if CFG.get("OWNER_T3_PORT", "").strip().isdigit():
-                start.append('<div class="line btns"><a class="btn" href="/_box/app">Open T3</a>'
-                             + owner_app_details(st) + '</div>' + ("<p class='sub'>Open T3 opens it in this browser. The "
-                                                                  "T3 app is the same thing on your phone or laptop.</p>"
-                                                                  if owner_app_details(st) else ""))
-            parts.append("<section class='start' id='start' data-card='start'>" + slot("start") + "".join(start)
-                         + "</section>")
+            parts.append("<section class='start' id='start' data-card='start'>" + slot("start")
+                         + owner_start(name, st, btn, bool(sb.registry().get("users"))) + "</section>")
             parts.append(hackathon_banner(name))
-            parts.append(needs_section(needs_items(base, msg, st, name, btn=btn), slot))
+            parts.append(needs_section(machine_needs(base) + needs_items(base, msg, st, name, btn=btn), slot))
             parts.append(people_section(where, name, tok, base, slot))
-            parts.append(activity_part(name, where, owner=True))
-            parts.append(glossary_section())
         elif tab == "messages":
             parts.append(inbox_section(msg, where, tok, base, bool(tg.get("linked")), slot,
                                        compose_open=view == "msg" and not (result or {}).get("ok"), pre=pre))
@@ -410,8 +444,9 @@ def owner_page(ip, who, name, rec, result=None, rng="24h", tab="", card="", pre=
             parts.append(skills_section(st, tok, base, btn, slot))
             parts.append(projects_section(st, tok, base, slot))
             parts.append(usage_card(name, rec, st, btn, rng, base, slot))
+            if CF:
+                parts.append(sign_out_line(who.get("login", "")))
         else:
-            parts.append("<p class='sub adm'>Only you, the owner, see this tab.</p>")
             if tab == "people":
                 parts.append(box_section(btn=btn, slot=slot, where=where))
             elif tab == "running":
@@ -428,12 +463,12 @@ def owner_page(ip, who, name, rec, result=None, rng="24h", tab="", card="", pre=
         print(f"owner {tab}: {ex!r}", file=sys.stderr, flush=True)
         parts.append("<p class='err'>Couldn't load this part of the page.</p>")
     out.append(tab_body(tab, parts, slot, res_html))
-    return dashboard_end("Owner dashboard", out, st)
+    return dashboard_end("Owner dashboard", out, st, tab=tab)
 
 
 def page_script():
     """The dashboard's one script: copy buttons, spinners, in-place results, tabs. The page works without it."""
-    fail = notice("Couldn't reach this machine. Check your connection and try again.", "bad")
+    fail = notice("Couldn't reach this machine. Check your connection, then reload the page: you may have to sign in again.", "bad")
     return f"<script>window.SB_FAIL={json.dumps(fail).replace('</', '<\\/')};{START_JS}</script>"
 
 
@@ -474,11 +509,22 @@ def hackathon_banner(me):
 
 
 AI_LOGINS = ("claude", "codex", "antigravity")
+AI_VERBS = {"claude": "Sign in with Claude", "codex": "Sign in with ChatGPT",
+            "antigravity": "Sign in with Google Gemini"}
+NEW_FRIEND = 7 * 86400  # the start card shows its three steps for this long after someone joined
 
 
-def start_card(name, st, btn, base, gate, welcome=False, res=None):
+def is_new(rec):
+    try:
+        return time.time() - float((rec or {}).get("created")) < NEW_FRIEND
+    except (TypeError, ValueError):
+        return False
+
+
+def start_card(name, st, btn, base, gate, welcome=False, res=None, new=True):
     """(the card, its state): the friend's start card, the page's one main button. res: a button's result to show in
-    it. States: S0 no T3 here, S1 not signed in to an AI yet, S2 ready, S3 the T3 app is connected too."""
+    it. States: S0 no T3 here, S1 not signed in to an AI yet, S2 ready, S3 the T3 app is connected too.
+    new: they joined lately, so S2 still lists the three steps."""
     e = html.escape
     res = res or {}
     logins, t3 = st.get("logins") or {}, st.get("t3")
@@ -520,16 +566,14 @@ def start_card(name, st, btn, base, gate, welcome=False, res=None):
                       "<p>No AI coding agents are installed on this machine yet. "
                       + owner_link(base, "No AI agents are installed") + " so they can install them.</p>")
         elif state == "S1":  # brand new: three steps, the first one live
-            verbs = {"claude": "Sign in with Claude", "codex": "Sign in with ChatGPT",
-                     "antigravity": "Sign in with Google Gemini"}
             first = ai[0]
-            others = "".join(btn("login", verbs[k], k, primary=False) for k in ai[1:])
+            others = "".join(btn("login", AI_VERBS[k], k, primary=False) for k in ai[1:])
             sc.append(f"<h2>{'Welcome, ' + e(name) if welcome else 'Get started'}</h2>"
                       "<p class='sub'>Three steps, about two minutes.</p><ol class='steps3'>"
                       "<li class='now'><b>Sign in with one AI account.</b> You only need one. It's your own Claude, "
                       "ChatGPT or Google subscription, and that company bills you for it, not treehouse. No "
                       "subscription yet? A paid plan such as Claude Pro or ChatGPT Plus works."
-                      f"<div class='line btns'>{btn('login', verbs[first], first)}{others}</div>"
+                      f"<div class='line btns'>{btn('login', AI_VERBS[first], first)}{others}</div>"
                       + ("<p class='sub'>Google Gemini works through Antigravity, Google's coding agent.</p>"
                          if "antigravity" in ai else "") + "</li>"
                       "<li><b>Open T3.</b> T3 is the chat app where you talk to your AI agent. It opens in this "
@@ -549,10 +593,8 @@ def start_card(name, st, btn, base, gate, welcome=False, res=None):
                 app = ""
             main = (f"<div class='line btns'>{open_t3('Open T3')}{app}</div>" + busy
                     + ("<p class='sub'>T3 is asleep. It wakes when you open it.</p>"
-                       if t3 and t3.get("running") is False else "")
-                    + ("<p class='sub'>Open T3 opens it in this browser. The T3 app is the same thing on your phone "
-                       "or laptop.</p>" if app else ""))
-            if state == "S2":
+                       if t3 and t3.get("running") is False else ""))
+            if state == "S2" and (new or welcome):
                 sc.append(f"<h2>{'Welcome, ' + e(name) if welcome else 'Open T3'}</h2><ol class='steps3'>"
                           f"<li class='done'>{CHECK}<b>Signed in with your AI account.</b> <span class='sub'>Change "
                           f"it on the <a href='{base}/me?tab=account#accounts'>Account</a> tab.</span></li>"
@@ -560,9 +602,7 @@ def start_card(name, st, btn, base, gate, welcome=False, res=None):
                           + "</li><li><b>Start a chat.</b> Tell your agent what you want, like \"make a website for my "
                           "club\". It keeps working on this machine when you close the tab.</li></ol>")
             else:
-                sc.append(f"<h2>{'Welcome, ' + e(name) if welcome else 'Open T3'}</h2><p>T3 is the chat app where you "
-                          "talk to your AI agent. It runs on this machine, so your agent keeps working when you close "
-                          "the tab or the app.</p>" + main)
+                sc.append(f"<h2>Hi {e(name)}</h2><p>T3 is the chat app where you talk to your AI agent.</p>" + main)
             adv = []
             if t3c and not linked:  # the first press signs them in to their T3 account; then the app finds the machine
                 adv.append("<p><b>The T3 app on your phone or laptop.</b> Sign in to a T3 account once and the app "
@@ -606,13 +646,16 @@ def portal_page(ip, who, name, rec, result=None, welcome=False, rng="24h", tab="
     # id on record even once the owner shares the box), so everyone gets the setup prompt: its first step checks.
     on_tailnet = bool((rec or {}).get("ts_id")) or not gate or not CF  # known to reach the Tailscale IP (ssh line)
 
-    start, state = start_card(name, st, btn, base, gate, welcome, result if in_start else None)
+    start, state = start_card(name, st, btn, base, gate, welcome, result if in_start else None,
+                              new=is_new(rec))
 
     out = []
     if who["display"] != name:  # the start card is the greeting; only say which account this is when it differs
         out.append(f"<p class='greet'>Hi {e(who['display'])}. Your account on {e(here_name())} is <b>{e(name)}</b>.</p>")
     if state == "S1":  # brand new: one thing to do. The tabs appear once their AI is logged in.
         out.append(start)
+        if CF and gate:
+            out.append(sign_out_line(who.get("login", "")))
         return dashboard_end("My dashboard", out, {}, gate)
 
     tab = resolve_tab(tab)
@@ -623,7 +666,8 @@ def portal_page(ip, who, name, rec, result=None, welcome=False, rng="24h", tab="
     try:
         if tab == "home":
             parts += [start, hackathon_banner(name), needs_section(needs_items(base, msg, st, name, btn=btn), slot),
-                      people_section(where, name, tok, base, slot), activity_part(name, where), glossary_section()]
+                      people_section(where, name, tok, base, slot), activity_part(name),
+                      "" if gate else glossary_section()]
         elif tab == "messages":
             parts.append(inbox_section(msg, where, tok, base, bool(tg.get("linked")), slot,
                                        compose_open=view == "msg" and not (result or {}).get("ok"), pre=pre))
@@ -644,7 +688,7 @@ def portal_page(ip, who, name, rec, result=None, welcome=False, rng="24h", tab="
         print(f"portal {tab}: {ex!r}", file=sys.stderr, flush=True)
         parts.append("<p class='err'>Couldn't load this part of the page.</p>")
     out.append(tab_body(tab, parts, slot, res_html))
-    return dashboard_end("My dashboard", out, st, gate)
+    return dashboard_end("My dashboard", out, st, gate, tab)
 
 
 def account_tab(who, name, rec, st, logins, tg, team, where, tok, base, btn, slot, rng, on_tailnet, gate,
@@ -716,6 +760,8 @@ def account_tab(who, name, rec, st, logins, tg, team, where, tok, base, btn, slo
     parts.append(f"<details class='sec more blk' id='more' data-card='more'{' open' if more_open else ''}>"
                  "<summary>More options<span class='sub'>your phone, and terminal access for technical users</span></summary>" + slot("more")
                  + "".join(more) + "</details>")
+    if CF and gate:
+        parts.append(sign_out_line(who.get("login", "")))
     return parts
 
 
@@ -783,7 +829,7 @@ or come back here for a new link on another device.</p></div>"""
 <p>1. {open_btn}</p><p>2. Sign in. The page then shows a code. Copy it and paste it here:</p>
 <form method="post" action="{base}/me"><input type="hidden" name="token" value="{e(res['_tok'])}">
 <input type="hidden" name="action" value="code"><input type="hidden" name="key" value="{e(key)}">
-<input name="code" autocomplete="off" required placeholder="paste the code"><button>Finish</button></form></div>"""
+<input name="code" autocomplete="off" required placeholder="paste the code" aria-label="The code from the sign-in page"><button>Finish</button></form></div>"""
     if key == "t3connect":
         head = ("<h3>Set up the T3 app</h3><p>Sign in to your T3 account once. After that, the T3 app on your phone and laptop "
                 f"finds {e(here_name())} by itself, from anywhere. Your T3 restarts once, so an agent that's working right "
@@ -809,7 +855,7 @@ setTimeout(poll,4000)}})();</script>"""
 def landing(email=None):
     e = html.escape
     owner = email and email in sb.owner_emails(CFG)
-    return page(here_name(), f"""<div class="box"><h2>{e(here_name())}</h2>
+    return page(here_name(), f"""<div class="box"><h1>{e(here_name())}</h1>
 <p>This is a private {e(BRAND)} machine: a computer friends share, where AI agents build things for them.</p>
 <p>You're signed in as <b>{e(email or '?')}</b>{"" if owner else ", but there's no account for that email here"}.</p>
 {"<p>You're the owner, but this machine couldn't find your own account on it. Ask your agent on the machine "
@@ -825,22 +871,22 @@ def invite_page(tok, err=None, form=None, email=None):
     form = form or {}
     inv = sb.gate_lookup("invites", tok)[0]
     if not inv:
-        return page("invite", """<div class="box"><h2>This invite link doesn't work</h2>
+        return page("Invite", """<div class="box"><h1>This invite link doesn't work</h1>
 <p>It was already used or it has expired. Ask your friend for a new one.</p></div>""", gate=True, member=False)
     if str(inv.get("email") or "").lower() != (email or ""):
-        return page("invite", f"""<div class="box"><h2>This invite is for a different email</h2>
+        return page("Invite", f"""<div class="box"><h1>This invite is for a different email</h1>
 <p>You're signed in as <b>{e(email or '?')}</b>, but this invite was made for another address.
 Sign out and sign in with the email your friend invited, or ask the friend who invited you for an invite for
 this one.</p><p><a class="btn secondary" href="/cdn-cgi/access/logout">Sign in with a different email</a></p></div>""",
                 gate=True, member=False)
     ftok = token_for("gate", "invite:" + sb.token_hash(tok))
     email_field = f"<p class='mut'>Signed in as <b>{e(email)}</b>. That's your login from now on.</p>"
-    return page("join", f"""<div class="box"><h2>Join {e(BRAND)} on {e(here_name())}</h2>
+    return page("Join", f"""<div class="box"><h1>Join {e(BRAND)} on {e(here_name())}</h1>
 <p>Your friend invited you. Pick a username and you're in. No app to install, this works on a phone too.</p>
 {f'<p class="err">{e(err)}</p>' if err else ''}
 <form method="post" action="/i/{e(tok)}"><input type="hidden" name="token" value="{ftok}">
-<label>Username (3–16 lowercase letters/digits)</label>
-<input name="username" value="{e(form.get('username', ''))}" pattern="[a-z][a-z0-9]{{2,15}}" required
+<label for="jn-user">Username (3–16 lowercase letters or digits)</label>
+<input id="jn-user" name="username" value="{e(form.get('username', ''))}" pattern="[a-z][a-z0-9]{{2,15}}" required
  autocomplete="off" autocapitalize="none" spellcheck="false">
 {email_field}
 <button type="submit">Create my account</button></form>

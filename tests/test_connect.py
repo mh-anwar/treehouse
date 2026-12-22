@@ -525,7 +525,7 @@ class Web(unittest.TestCase):
                 ({"claude": False, "codex": False}, True, "n1", False, "Sign in with Claude", "Sign in with ChatGPT"),
                 ({"claude": False, "codex": False}, True, "n1", False, "Sign in with Claude", "You only need one"),
                 ({"claude": True}, True, "n1", False, "Open T3", "Advanced (optional)"),
-                ({"claude": True}, True, "", False, "Open T3", "Signed in with your AI account."),
+                ({"claude": True}, True, "", False, "Open T3", "Hi sam"),
                 ({"claude": True}, True, "n1", True, "Open T3", "Setting up another laptop?"),
                 # T3 Connect offered: a second, secondary "Use the T3 app" (signs in first, then shows how)
                 ({"claude": True, "t3connect": False}, True, "n1", False, "Open T3", "Set up the T3 app"),
@@ -543,6 +543,9 @@ class Web(unittest.TestCase):
                 self.assertNotIn("→", page)
                 self.assertNotIn(f"@{sbwebcore.HOST}<", page)
                 self.assertNotIn(f"//{sbwebcore.HOST}:", page)
+            page = self.render({"claude": True}, welcome=True)  # new here: the three steps, the first one done
+            self.assertIn("Signed in with your AI account.", page)
+            self.assertIn("Start a chat", page)
             self.assertIn("Welcome, sam", self.render({"claude": False}, welcome=True))
             self.assertIn("ssh sam@100.64.0.5", self.render({"claude": True}, tab="account"))
         finally:

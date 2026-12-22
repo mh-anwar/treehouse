@@ -42,7 +42,6 @@ def inbox_section(msg, where, tok, base, tg_linked=False, slot=None, compose_ope
             if (m.get("count") or 1) > 1:
                 meta.append(f"sent {int(m['count'])} times")
             ctx = f"<p class='ctx'>{e(m['context'])}</p>" if m.get("context") else ""
-            mid = e(m["id"])
             items.append(
                 f"<div class='item{'' if m.get('read') else ' unread'}'><div class='mh'><b>{e(m.get('title') or '')}</b>"
                 f"{pills}</div><div class='sub'>{' · '.join(meta)}</div>{ctx}<div class='acts'>"
@@ -53,7 +52,7 @@ def inbox_section(msg, where, tok, base, tg_linked=False, slot=None, compose_ope
                 f"<textarea name='text' required maxlength='4000' aria-label='Your reply' placeholder='Your reply to "
                 f"{e(nm(m.get('from')))}'></textarea><button class='sm'>Send</button></form></details>"
                 f"<form method='post' action='{base}/me' style='display:inline'>{hidden(tok, action='msg', op='archive', id=m['id'])}"
-                f"<button class='linkbtn' aria-label='Hide message {mid}'>Hide</button></form></div></div>")
+                f"<button class='linkbtn' aria-label='Hide: {e(m.get('title') or 'message')}'>Hide</button></form></div></div>")
         out.append("<div class='srv msgs'>" + "".join(items) + "</div>")
         if len(msgs) > 10:
             out.append(f"<p class='sub'>And {len(msgs) - 10} more. Ask your agent: \"go through my messages\".</p>")
@@ -68,15 +67,15 @@ def inbox_section(msg, where, tok, base, tg_linked=False, slot=None, compose_ope
             f"<details class='compose' id='compose'{' open' if compose_open else ''}>"
             "<summary class='btn secondary sm'>Write a message</summary>"
             f"<form method='post' action='{base}/me'>{hidden(tok, action='msg', op='send')}"
-            f"<label>To</label><select name='to' required>{opts}</select>"
-            f"<label>What's it about</label><input name='title' required maxlength='60' value='{e(pre.get('title') or '')}' "
+            f"<label for='ms-to'>To</label><select id='ms-to' name='to' required>{opts}</select>"
+            f"<label for='ms-title'>What's it about</label><input id='ms-title' name='title' required maxlength='60' value='{e(pre.get('title') or '')}' "
             "placeholder='Fix the login page'>"
-            "<label>Details <span class='sub'>(what's going on, what you need)</span></label>"
-            "<textarea name='context' required maxlength='4000' placeholder='Their AI agent may read this too, so say "
+            "<label for='ms-ctx'>Details <span class='sub'>(what's going on, what you need)</span></label>"
+            "<textarea id='ms-ctx' name='context' required maxlength='4000' placeholder='Their AI agent may read this too, so say "
             "what done looks like.'></textarea>"
-            "<div class='two'><div><label>How urgent</label><select name='level'><option value='low'>Low</option>"
+            "<div class='two'><div><label for='ms-level'>How urgent</label><select id='ms-level' name='level'><option value='low'>Low</option>"
             "<option value='normal' selected>Normal</option><option value='high'>High</option>"
-            "<option value='critical'>Urgent (phones buzz)</option></select></div><div><label>Due <span class='sub'>(optional)</span></label><input name='due' "
+            "<option value='critical'>Urgent (phones buzz)</option></select></div><div><label for='ms-due'>Due <span class='sub'>(optional)</span></label><input id='ms-due' name='due' "
             "maxlength='40' placeholder='tomorrow 6pm'></div></div>"
             "<button>Send</button></form></details>")
     if sent:
@@ -118,6 +117,7 @@ def people_section(where, me, tok, base, slot=None):
     clear = (f"<form method='post' action='{base}/me' style='display:inline'>{hidden(tok, action='where', op='set', clear='1')}"
              "<button class='linkbtn'>Clear my status</button></form>") if mine.get("status") else ""
     private = mine.get("activity") == "private"
+    failed = slot and slot.card == "people" and "note bad" in slot.body  # a refused status: the form stays open
     priv = (f"<form method='post' action='{base}/me' style='display:inline'>"
             f"{hidden(tok, action='where', op='private', private='' if private else '1')}"
             f"<button class='linkbtn'>{'Turn on' if private else 'Turn off'}</button></form>")
@@ -127,9 +127,10 @@ def people_section(where, me, tok, base, slot=None):
                f"(<b>{e(mine.get('activity') or 'new here')}</b>), never what you're doing. ") + priv
     return ("<div class='blk' id='people' data-card='people'><div class='dash-h'><h2>Who's here</h2></div>"
             + "<section class='sec'>" + (slot or NO_SLOT)("people") + "<ul class='pres'>" + "".join(rows) + "</ul>"
-            + f"<div class='mystatus'>{form}<div class='sub' style='margin:8px 0 0'>Everyone with an account on this "
-              "machine sees your status, here and through their agents. Your agent can set it for you too "
-              f"(\"tell people I'm in class till 3\"). {clear}</div><div class='sub' style='margin:4px 0 0'>{privacy}</div></div>"
+            + f"<details class='mystatus'{' open' if failed else ''}><summary class='btn sm secondary'>Your status</summary>{form}"
+              "<div class='sub' style='margin:8px 0 0'>Everyone with an account on this machine sees it. Your agent can "
+              f"set it too (\"tell people I'm in class till 3\"). {clear}</div><div class='sub' style='margin:4px 0 0'>"
+              f"{privacy}</div></details>"
             + "</section></div>")
 
 

@@ -190,8 +190,8 @@ def box_section(n_events=30, btn=None, slot=None, where=None):
         out.append(card_head("invite", "Invite someone")
                    + (slot or NO_SLOT)("invite")
                    + btn("invite", "Create their account", attrs=" class='inv'",
-                         extra="<input type='email' name='email' placeholder='their email' required>"
-                               "<input name='note' placeholder='name (optional)' maxlength='120' class='short'>")
+                         extra="<input type='email' name='email' placeholder='their email' aria-label='Their email' required>"
+                               "<input name='note' placeholder='name (optional)' aria-label='Their name (optional)' maxlength='120' class='short'>")
                    + "<p class='sub' style='margin-bottom:0'>Their account is made right away and they sign in with that "
                    "email. You get a message to send them; nothing is emailed for you.</p>" + open_invites(btn)
                    + "</section></div>")

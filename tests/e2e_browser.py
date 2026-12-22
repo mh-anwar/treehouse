@@ -978,6 +978,19 @@ def url(path):
 AGENT_TEXT_PAGES = ("/_box/connect.md", "/_box/api/whoami")
 
 
+UNNAMED_JS = """() => {
+  const name = el => [el.getAttribute('aria-label'), el.textContent, el.title,
+    ...(el.getAttribute('aria-labelledby') || '').split(' ').map(i => (document.getElementById(i) || {}).textContent),
+    ...[...(el.labels || [])].map(l => l.textContent)].join('').trim();
+  const ids = [...document.querySelectorAll('[id]')].map(el => el.id);
+  return [...document.querySelectorAll("a[href], button, select, textarea, input:not([type=hidden])")]
+    .filter(el => !name(el)).map(el => 'no name for a screen reader: ' + el.outerHTML.slice(0, 160))
+    .concat(ids.filter((x, i) => ids.indexOf(x) !== i).map(x => 'two elements with id ' + x))
+    .concat(document.querySelectorAll('h1').length === 1 ? [] : ['not exactly one h1'])
+    .concat(document.documentElement.lang ? [] : ['no page language']);
+}"""
+
+
 def inspect(s, where, page=None, dashboard_link=True):
     """Content checks on whatever page is showing."""
     page = page or s.page
@@ -1008,6 +1021,9 @@ def inspect(s, where, page=None, dashboard_link=True):
         fail(s.persona, where, "no way back to the dashboard")
     if page.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth + 1"):
         fail(s.persona, where, f"horizontal overflow at {page.viewport_size['width']}px")
+    if page.locator("header .brand").count():  # treehouse's own page, not T3 or someone's app behind the gate
+        for what in page.evaluate(UNNAMED_JS):
+            fail(s.persona, where, what)
     tabs = page.locator("nav.tabs")
     if tabs.count():  # the dashboard's tab bar: links, exactly one marked as the current page
         cur = tabs.first.locator("a[aria-current='page']")
@@ -1127,7 +1143,7 @@ def crawl(browser, persona, token, start="/_box/me", depth=3, cookie=False, expe
         base = page.url
         for i, href, text, target in links_on(page):
             full = same_site(href, base)
-            if not full:
+            if not full or href == "#main":  # "Skip to the page" shows only for the keyboard: checked in keyboard()
                 continue
             p = urllib.parse.urlsplit(full)
             if p.path.startswith("/cdn-cgi/"):
@@ -1300,7 +1316,7 @@ def flow_no_token(browser):
 def logout_hrefs(browser):
     for persona, tok in (("alice", "tok-alice"), ("owner", "tok-owner"), ("stranger", "tok-stranger")):
         s = Session(browser, persona, tok)
-        s.page.goto(url("/_box/me"))
+        s.page.goto(url("/_box/me?tab=account"))
         hrefs = [a.get_attribute("href") for a in s.page.locator("a").all()
                  if re.search(r"log ?out|sign out|different email", (a.inner_text() or ""), re.I)]
         if not hrefs or any(h != "/cdn-cgi/access/logout" for h in hrefs):
@@ -1393,7 +1409,7 @@ def start_cards(browser):
              ("bob", "tok-bob", ["Sign in with Claude"], "You only need one"),
              ("alice", "tok-alice", ["Open T3"], "Set up the T3 app"),  # under Advanced (optional)
              ("dave", "tok-dave", ["Open T3"], "Get setup instructions"),  # no Tailscale id on record
-             ("alice", "tok-alice", ["Open T3"], "Start a chat", 390)]
+             ("alice", "tok-alice", ["Open T3"], "Hi alice", 390)]
     for persona, tok, want, text, *width in cases:
         s = Session(browser, persona, tok, **({"width": width[0]} if width else {}))
         s.page.goto(url("/_box/me"))
@@ -1415,6 +1431,25 @@ def start_cards(browser):
             fail(persona, where, "T3 Connect is shown")
         s.drain(where)
         s.close()
+    # a machine just installed: the owner has signed in nowhere yet, so Home opens with that, and one main button
+    was = ACCOUNTS[ME]["logins"]
+    ACCOUNTS[ME]["logins"] = dict.fromkeys(was, False)
+    try:
+        s = Session(browser, "owner (just installed)", "tok-owner", width=390)
+        s.page.goto(url("/_box/me"))
+        where = "first screen"
+        inspect(s, where)
+        if s.page.evaluate(MAIN_JS) != ["Sign in with Claude"]:
+            fail(s.persona, where, f"main buttons {s.page.evaluate(MAIN_JS)}")
+        if "Open T3" not in s.page.inner_text("#start ol.steps3"):
+            fail(s.persona, where, "no next step after signing in")
+        press(s.page, s.page.locator("#start button", has_text="Sign in with Claude"))
+        if not s.page.locator("#start [data-out], #logins [data-out]").first.inner_text().strip():
+            fail(s.persona, where, "Sign in shows nothing")
+        s.drain(where)
+        s.close()
+    finally:
+        ACCOUNTS[ME]["logins"] = was
     # S2 -> the prompt -> S3 once the app has really connected (a T3 session labelled for it)
     s = Session(browser, "alice (prompt)", "tok-alice")
     page = s.page
@@ -1760,6 +1795,7 @@ def in_place(browser):
     s.drain(where)
     where = "in place: status on Home"
     page.goto(url("/_box/me"))
+    page.locator("#people summary", has_text="Your status").click()
     page.fill("#people input[name=status]", "In class")
     press(page, page.locator("#people button", has_text="Show my status"))
     if not stayed(page) or "Status saved" not in page.locator("#people [data-out]").inner_text():
@@ -1905,6 +1941,54 @@ def tailnet_view():
     srv.shutdown()
 
 
+def keyboard(browser):
+    """Tab from the top: "Skip to the page" comes first and shows itself, and Enter puts the next Tab inside the page."""
+    s = Session(browser, "alice", "tok-alice")
+    page = s.page
+    page.goto(url("/_box/me"))
+    page.keyboard.press("Tab")
+    on = page.evaluate("[document.activeElement.className, document.activeElement.getBoundingClientRect().top]")
+    if on[0] != "skip" or on[1] < 0:
+        fail("alice", "keyboard", f"the first Tab isn't a visible Skip link: {on}")
+    page.keyboard.press("Enter")
+    page.keyboard.press("Tab")
+    if not page.evaluate("document.querySelector('main').contains(document.activeElement)"):
+        fail("alice", "keyboard", "Skip to the page doesn't move into the page")
+    page.locator("#people summary", has_text="Your status").focus()
+    page.keyboard.press("Enter")
+    if not page.locator("#people input[name=status]").is_visible():
+        fail("alice", "keyboard", "Your status doesn't open with Enter")
+    s.drain("keyboard")
+    s.close()
+
+
+def usage_page(browser):
+    """The owner's Usage page on the Tailscale address: fits a phone, fills in, and says so when the machine stops
+    answering."""
+    class Tailnet(w.Handler):
+        def ident(self):
+            return "100.64.0.9", {"id": "nOwner", "display": "Owner", "login": "owner@x.io", "node": "laptop"}
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Tailnet)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    w.ALLOWED_HOSTS.add("127.0.0.1")
+    page = browser.new_page(viewport={"width": 390, "height": 844})
+    page.on("pageerror", lambda e: fail("owner", "usage page", f"JavaScript error: {e}"))
+    page.goto(f"http://127.0.0.1:{srv.server_port}/")
+    page.wait_for_selector("#cards .card", timeout=15000)
+    if page.evaluate("document.documentElement.scrollWidth") > 391:
+        fail("owner", "usage page", "wider than the phone")
+    for what in page.evaluate(UNNAMED_JS):
+        fail("owner", "usage page", what)
+    page.route("**/api/state", lambda r: r.abort())
+    try:
+        page.wait_for_selector("#foot:has-text(\"isn't answering\")", timeout=15000)
+    except Exception:  # noqa: BLE001
+        fail("owner", "usage page", "doesn't say its numbers are old")
+    page.close()
+    srv.shutdown()
+
+
 def main():
     exe = chromium()
     if not exe:
@@ -1919,6 +2003,8 @@ def main():
             screenshots(browser)
         start_cards(browser)  # the start card's states, the setup prompt, the tailnet page: in every mode
         tailnet_view()
+        usage_page(browser)
+        keyboard(browser)
         boxes_card(browser)
         running_card(browser)
         in_place(browser)

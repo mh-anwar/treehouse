@@ -248,6 +248,21 @@ def machine_rows(allowed=None):
     return out
 
 
+def machine_problems():
+    """[(machine, what's wrong)] now: doesn't answer though nobody turned it off, overloaded, or nearly out of disk."""
+    power = sbpower.read_power(os.path.join(sb.STATE_DIR, sbpower.POWER_REL))
+    out = []
+    for name, _, _, d, st in machine_rows():
+        if st["state"] == "offline":
+            if st["why"] == "not reachable" and not power_hold(power, name):
+                out.append((name, "doesn't answer. It may be turned off or off the network."))
+        elif d.get("level") == "busy":
+            out.append((name, "is overloaded: programs there wait for the processor, memory or disk."))
+        if isinstance(d.get("disk_free"), (int, float)) and d["disk_free"] < 10:
+            out.append((name, f"has only {d['disk_free']:.0f}% of its disk free."))
+    return out
+
+
 def machines_tab(owner, allowed, where, base, links=None, btn=None, slot=None):
     try:
         return (machines_section(owner, allowed, display_names(where), links, btn=btn, slot=slot)

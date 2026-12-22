@@ -13,10 +13,10 @@ import sbwebevents
 import sbwebstats
 from sbwebassets import DASH_JS
 from sbwebcore import CFG, here_name
-from sbwebhtml import ago_text, meter_color, page, size
+from sbwebhtml import meter_color, page, size
 from sbwebstats import (
-    RANGES, avg, bucket, fmt_cores, friend_limits, last_val, mem_limit, nice_max, peak, private_users,
-    real_disk, sample_step, spark, svg_chart, user_series)
+    RANGES, bucket, fmt_cores, friend_limits, last_val, mem_limit, nice_max, peak, real_disk, sample_step, svg_chart,
+    user_series)
 from sbwebmachines import LEVEL, box_summary
 
 SAMPLE_EVERY = 5
@@ -96,25 +96,20 @@ def api_state():
                 r["status"] = reg[key].get("status", "active")
             r["history"] = list(history.get(key, []))[-180:]
             out_rows.append(r)
-    tv = (sb.read_json(sb.TOOLS_JSON, {}) or {}).get("tools", {})
-    events = [e for e in sb.recent_events(40) if e.get("kind") != "janitor_error"]
     box = sb.box_load()
     disk = real_disk()
     box["disk_total"], box["disk_free"] = disk if disk else (0, 0)
     return {"host": here_name(), "time": int(time.time()), "box": box, "rows": out_rows,
-            "janitor_ran": usage.get("generated"), "join_mode": CFG["JOIN_MODE"], "friends": len(sb.friend_users()),
-            "agents": [f"{tv[k]['label']} {tv[k]['version']}" for k in ("claude", "codex", "gemini", "antigravity",
-                                                                          "opencode") if k in tv],
-            "events": events[::-1]}
+            "janitor_ran": usage.get("generated")}
 
 
 def dashboard():
     return page("Usage", f"""
 <div id="cards" class="cards"></div>
+<div class="tw" tabindex="0" role="region" aria-label="Who uses what">
 <table><thead><tr><th>Who</th><th>CPU</th><th>CPU, last 3 hours</th><th>Memory in use</th><th>Programs</th>
-<th>Disk used</th><th>Ports</th><th>Servers</th></tr></thead><tbody id="rows"></tbody></table>
-<h2>Recent activity</h2><ul class="ev" id="events"></ul>
-<p class="sub" id="foot"></p><script>{DASH_JS}</script>""")
+<th>Disk used</th><th>Ports</th><th>Servers</th></tr></thead><tbody id="rows"></tbody></table></div>
+<p class="sub" id="foot"></p><script>{DASH_JS}</script>""", heading="Usage")
 
 
 def reboot_text():
@@ -207,49 +202,11 @@ def machine_line(base=""):
     return " · ".join(bits) + (f' · <a href="{base}/me?tab=machines">All machines</a>' if base is not None else "")
 
 
-def activity_section(name, owner=False, rng="24h", where=None):
-    """Collapsed: who's around, your own activity, what happened on the machine."""
-    e = html.escape
-    now = time.time()
-    rows = sbwebstats.metrics_tail(RANGES["24h"])
-    t0, t1 = now - RANGES["24h"], now
-    step = sample_step(rows)
-    gap = max(3 * step, 2.5 * RANGES["24h"] / 240)
-    last = rows[-1] if rows else {}
-    people = []
-    users = sorted(set((last.get("users") or {}).keys()) | set(sb.friend_users()) | set(sb.admin_users(CFG)))
-    hidden = private_users() - {name}
-    for n in users:
-        if n in hidden:
-            continue
-        c, _ = user_series(rows, n, step)
-        cb = bucket(c, t0, t1, n=120, how=avg)
-        cn = last_val(c[-3:]) or 0
-        seen = next((t for t, v in reversed(c) if v is not None and v >= 0.05), None)
-        people.append((cn, n, cb, seen))
-    people.sort(key=lambda p: (-p[0], -(p[3] or 0), p[1]))
-    working = sum(1 for p in people if p[0] >= 0.05)
-
-    def doing(cn, seen):
-        if cn >= 0.05:
-            return "programs busy now"
-        return f"programs busy {ago_text(seen)}" if seen else "nothing running"
+def activity_section(name):
+    """Collapsed: what this person did here lately, and what happened on the machine."""
     out = []
-    if people:
-        out.append("<h3>Processor use, last 24 hours</h3><ul class='people'>" + "".join(
-            f'<li><span class="dot {"ok" if cn >= 0.05 else ""}"></span><span class="n">'
-            f'<b>{e(n)}</b>{" <span class=mut>(you)</span>" if n == name else ""}</span>{spark(cb, t0, t1, 2 * gap)}'
-            f'<span class="c">{doing(cn, seen)}</span></li>' for cn, n, cb, seen in people) + "</ul>")
-    mine = [] if owner else sbwebevents.own_events(name, n=5)
-    feed = [] if owner else sbwebevents.box_feed(n=5, me=name)
-    if mine:
-        out.append("<h3>Your activity</h3><ul class='ev'>" + "".join(mine) + "</ul>")
-    if feed:
-        out.append("<h3>Recently on this machine</h3><ul class='ev'>" + "".join(feed) + "</ul>")
-    if not out:
-        return ""
-    here = [p for p in (where or {}).get("people") or [] if isinstance(p, dict) and p.get("active_now")]
-    now = (f"{len(here)} active now" if where and where.get("ok") else
-           f"{working} {'person' if working == 1 else 'people'} with busy programs")
-    return (f"<details class='sec' id='activity'><summary>Activity<span class='sub'>{now}</span></summary>"
-            + "".join(out) + "</details>")
+    for title, rows in (("Your activity", sbwebevents.own_events(name, n=5)),
+                        ("Recently on this machine", sbwebevents.box_feed(n=5, me=name))):
+        if rows:
+            out.append(f"<h3>{title}</h3><ul class='ev'>" + "".join(rows) + "</ul>")
+    return ("<details class='sec blk' id='activity'><summary>Activity</summary>" + "".join(out) + "</details>") if out else ""

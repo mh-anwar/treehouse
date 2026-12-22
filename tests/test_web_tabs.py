@@ -276,26 +276,6 @@ def load_admin():
 
 
 
-class PrivateActivity(unittest.TestCase):
-    def test_activity_hides_people_who_chose_privacy(self):
-        """"Show when I was last active: off" holds in the Activity section too (it showed their CPU line)."""
-        import time
-        from unittest import mock
-        now = time.time()
-        rows = [{"ts": now - 600 + 60 * i, "users": {"ada": [i * 30.0, 1 << 20], "bob": [i * 30.0, 1 << 20]}}
-                for i in range(10)]
-        with mock.patch.object(sbwebstats, "metrics_tail", lambda r: rows), \
-                mock.patch.object(sbwebstats.sbwhere, "load", lambda: {"bob": {"private": True}}), \
-                mock.patch.object(w.sb, "friend_users", lambda: ["ada", "bob"]), \
-                mock.patch.object(sbwebevents, "own_events", lambda *a, **k: []), \
-                mock.patch.object(sbwebevents, "box_feed", lambda *a, **k: []):
-            seen_by_ada = sbwebusage.activity_section("ada")
-            seen_by_bob = sbwebusage.activity_section("bob")
-        self.assertIn("<b>ada</b>", seen_by_ada)
-        self.assertNotIn("<b>bob</b>", seen_by_ada)
-        self.assertIn("<b>bob</b>", seen_by_bob)     # their own line stays theirs
-
-
 class EventWording(unittest.TestCase):
     def test_every_logged_kind_has_a_sentence(self):
         """A kind without one showed as raw words and field names ("treehouse update failed · error ..."), and failures

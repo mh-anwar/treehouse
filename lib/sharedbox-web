@@ -241,7 +241,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/healthz":
             self.send(200, "ok", "text/plain")
         else:
-            self.send(404, page("not found", "<p>not found</p>"))
+            self.send(404, page("Not found", "<div class='box'><h1>There's no page here</h1><p><a href='/'>Go to your dashboard</a></p></div>"))
 
     def peer_power(self):
         """Root on another machine (BOXES) asks this one to report what runs here, turn off, send a wake signal or
@@ -306,7 +306,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(400, join_page(ip, who, err=res.get("error"), form=form))
         name, rec = existing_account(who["id"])
         if not name:
-            return self.send(200, join_page(ip, who, msg="<h2>Account created</h2><p>Reload this page.</p>"))
+            return self.send(200, join_page(ip, who, msg="<h1>Account created</h1><p>Reload this page.</p>"))
         return self.send(200, portal_page(ip, who, name, rec, welcome=True))
 
     def redirect(self, where, headers=()):
@@ -732,8 +732,7 @@ class GateHandler(Handler):
                 return self.redirect(res["pair_url"])
             return self.send(200, portal_page("gate", who, who["name"], who["rec"], res))
         if kind == "features":
-            return self.send(200, features_page(owner=bool(who and who.get("owner")) or (
-                not who and bool(CF) and self.cf_email() in sb.owner_emails(CFG))))
+            return self.send(200, features_page())
         if kind == "me" and who:
             result, card = flash_get((q.get("r") or [""])[0], who["id"])  # a button's outcome, after post/redirect/get
             return self.send(200, portal_page("gate", who, who["name"], who["rec"], result, welcome="welcome" in q,
