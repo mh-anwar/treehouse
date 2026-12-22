@@ -477,14 +477,6 @@ def unblock_radios():
     return [r for r in rs if r["id"] not in {x["id"] for x in left}], left
 
 
-def unblock_all():
-    """The radios first (sysfs), then the saved states (a radio that appears from now on, a dongle still
-    enumerating at boot, starts unblocked)."""
-    done, left = unblock_radios()
-    reset_saved()
-    return done, left
-
-
 def resume(why, by, quiet=False):
     """Wi-Fi back: every soft-blocked Wi-Fi radio unblocked (one switched off by hand too: being reachable comes
     first) through sysfs before anything else (before the lock and any file), then the saved states. Only when no Wi-Fi radio is still blocked: the

@@ -6,7 +6,7 @@ body:
     id: distro
     attributes:
       label: Distro and version
-      placeholder: Ubuntu 24.04 / Omarchy 3.x / Arch
+      placeholder: NixOS 26.05 (`nixos-version`)
     validations:
       required: true
   - type: textarea

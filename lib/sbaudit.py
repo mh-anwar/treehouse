@@ -100,20 +100,13 @@ class Audit:
 
     # ------------------------------------------------------------------ network
     def firewall_active(self):
-        """Name of the active host firewall, or None. Works without any of these installed:
-        ufw (Ubuntu, some Arch setups), nftables, iptables (nft or legacy backend), firewalld."""
-        rc, out = run(["ufw", "status"])
-        if rc == 0 and out.startswith("Status: active"):
-            return "ufw"
+        """Name of the active host firewall (NixOS: nftables, or iptables with networking.nftables off), or None."""
         rc, out = run(["nft", "list", "ruleset"])
         if rc == 0 and re.search(r"hook input .*policy drop", out):
             return "nftables"
         rc, out = run(["iptables", "-S", "INPUT"])   # iptables-nft without nft(8), or iptables-legacy
         if rc == 0 and re.search(r"^-P INPUT DROP", out, re.M):
             return "iptables"
-        rc, out = run(["firewall-cmd", "--state"], timeout=10)
-        if rc == 0 and out.strip() == "running":
-            return "firewalld"
         return None
 
     def check_exposure(self):
@@ -169,7 +162,7 @@ class Audit:
                      "(see README: Firewall)")
         if not fw:
             self.add("firewall:off", "medium" if exposed else "low",
-                     "No host firewall (ufw/nftables/iptables input policy is accept)",
+                     "No host firewall (nftables/iptables input policy is accept)",
                      "Nothing stops a new server from being reachable from the LAN/internet.",
                      "README: Firewall (allows Tailscale + LAN ssh, denies the rest)")
 
@@ -446,7 +439,7 @@ class Audit:
         want = {"kernel/kptr_restrict": 1, "kernel/dmesg_restrict": 1, "kernel/yama/ptrace_scope": 1,
                 "fs/protected_symlinks": 1, "fs/protected_hardlinks": 1, "fs/protected_regular": 1,
                 "fs/protected_fifos": 1, "fs/suid_dumpable": 0, "kernel/unprivileged_bpf_disabled": 1,
-                "net/ipv4/tcp_syncookies": 1, "kernel/apparmor_restrict_unprivileged_userns": 1}
+                "net/ipv4/tcp_syncookies": 1}
         for k, v in want.items():
             cur = read(f"/proc/sys/{k}")
             if cur is None:
@@ -455,10 +448,7 @@ class Audit:
             ok = cur == 0 if v == 0 else cur >= v
             if not ok:
                 self.add(f"sysctl:{k}", "low", f"sysctl {k.replace('/', '.')} = {cur} (want {v})", "",
-                         f"echo '{k.replace('/', '.')} = {v}' > /etc/sysctl.d/90-sharedbox.conf")
-        rc, out = run(["aa-enabled"])
-        if rc == 1:
-            self.add("apparmor", "medium", "AppArmor is disabled")
+                         f"boot.kernel.sysctl.\"{k.replace('/', '.')}\" = {v}; in /etc/nixos")
 
     def check_updates(self):
         """The system's packages, treehouse and the kernel all arrive with treehouse's own nightly update."""

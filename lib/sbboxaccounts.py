@@ -438,7 +438,7 @@ def account_share(key, choice, box=None):
     return {"ok": True, "message": msg, "groups": {m: v["group"] for m, v in groups.items()}}
 
 
-def account_tick(st_path=None):
+def account_tick():
     """From the janitor's tick, about every 10 minutes: copy ChatGPT / Google sign-ins to the machines sharing them
     (Codex rotates its refresh token, so the group must get the new one soon). Claude goes with the link pass."""
     if len(sb.boxes(CFG)) < 2:
