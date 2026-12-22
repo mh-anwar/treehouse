@@ -201,9 +201,12 @@ class Place(unittest.TestCase):
         self.assertNotIn("permissionDecision", out)                    # never answers a permission question
         ev = {"session_id": "c", "turn_id": "1", "tool_name": "mcp__t3_code__delegate_task",
               "tool_input": {"task": "x", "isolation": "worktree"}}
-        for mode, moved in (("bypassPermissions", True), ("default", False)):   # Codex: only where nobody is asked
-            _, out = p.place({**ev, "permission_mode": mode}, FakeWorld(), lambda fn: fn({}), 1.0)
-            self.assertEqual(bool(out) and out["permissionDecision"] == "allow", moved)
+        for mode, runtime, moved in (("bypassPermissions", "", True), ("default", "auto", False),   # Codex: only where
+                                     ("default", "full-access", True)):                             # nobody is asked
+            w = FakeWorld()
+            w.th["runtime"] = runtime
+            _, out = p.place({**ev, "permission_mode": mode}, w, lambda fn: fn({}), 1.0)
+            self.assertEqual(bool(out) and out["permissionDecision"] == "allow", moved, (mode, runtime))
 
     def test_shared_delegates_move_only_when_their_answer_is_the_result(self):
         for role in p.READ_ROLES:
@@ -323,7 +326,9 @@ class Place(unittest.TestCase):
 
     def test_a_failed_start_runs_here_when_asked_again(self):
         self.assertEqual(self.go(clientRequestId="1")[0]["to"], "oakbox")
-        self.stays("asked again after oakbox", clientRequestId="2")
+        w = FakeWorld()
+        self.stays("asked again after oakbox", w, clientRequestId="2")
+        self.assertEqual(w.jobs, [(("_route-refresh",), None)])         # was it the link? T3 knows now
         self.assertEqual(self.go(task="other")[0]["to"], "elmbox")      # nothing more goes to oakbox for a while
         self.assertEqual(self.go(session="s2", now=1000.0 + p.RETRY_WINDOW)[0]["to"], "oakbox")
 
@@ -416,6 +421,7 @@ class Hook(unittest.TestCase):
             self.assertEqual(w.envs(wait=False), {})
             for age, e, want, calls in ((7200, env, {"oakbox": "e1"}, 1), (30, env, {"oakbox": "e1"}, 0),
                                         (90, {**env, "status": "unreachable"}, {}, 1),
+                                        (30, {**env, "lastError": "The linked environment no longer accepts this link."}, {}, 0),
                                         (30, {**env, "expiresAt": "2020-01-01T00:00:00Z"}, {}, 0)):
                 later.reset_mock()
                 with open(path, "w") as f:

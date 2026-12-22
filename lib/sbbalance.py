@@ -197,10 +197,12 @@ def write_json(path, d):
 def env_map(envs, names):
     """{machine name: environmentId} from `t3 environment list --json`, for the machines in BOXES. A linked
     environment is matched by its label (federation links name them after the machine) or by the host in its URL;
-    one T3 says can't be reached is left out."""
+    one T3 says can't be reached is left out, and one whose machine refused the link when it was last used (T3 still calls
+    that one reachable)."""
     out = {}
     for e in envs if isinstance(envs, list) else []:
-        if not isinstance(e, dict) or not e.get("environmentId") or e.get("status") not in (None, "reachable"):
+        if not isinstance(e, dict) or not e.get("environmentId") or e.get("status") not in (None, "reachable") \
+                or "no longer accepts" in str(e.get("lastError")):
             continue
         hosts = {str(e.get("label") or "").strip().lower()}
         for u in e.get("urls") or []:

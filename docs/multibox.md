@@ -280,7 +280,7 @@ runs the call unchanged; what it was waiting for is then read in the background 
 seconds to read, are used for up to a day and read again in the background. If a moved start fails, the same call again
 runs here, and that machine gets no new ones for 10 minutes. Claude Code's transcript says whether the first call failed, so
 several starts with the same task are not taken for retries; Codex's doesn't, so there the second one runs here. The hook never answers a permission question: Claude Code takes a rewritten call without that, and Codex, which
-doesn't, is only balanced where it doesn't ask.
+doesn't, is only balanced where nobody is asked: approvals off, or a T3 thread with full access.
 
 **Seeing and stopping it.** `box balance` shows each machine's room and the latest starts with the reason and how long
 the decision took (`~/.sharedbox/placements.jsonl`). `box balance off|on` is per account, `BALANCE=0` per machine.

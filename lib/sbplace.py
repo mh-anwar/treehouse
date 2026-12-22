@@ -414,7 +414,8 @@ def pin_text(sha, source="origin"):
 
 def note_for_child(here, to, sha, dest, source="origin"):
     pin = pin_text(sha, source) + " " if sha else ""
-    return (f"\n\nYou work in a new folder on {to}; the session that started you works on {here}. {pin}"
+    return (f"\n\nYou are on {to}, already in a new checkout of your own: the folder you started in (don't make another one). "
+            f"The session that started you works on {here}. {pin}"
             f"That session can't see files here, so put everything it needs in your final answer. If you commit, do it on a "
             f"branch, don't merge, and end with the branch and the folder, so it can run "
             f"`git fetch {dest}:<folder> <branch>`.")
@@ -715,8 +716,7 @@ def _place(event, w, store, now):
     inp = event.get("tool_input") if isinstance(event.get("tool_input"), dict) else None
     if tool not in TOOLS or inp is None or "t3" not in name.lower():
         return None, None, False
-    codex = "turn_id" in event   # Codex only takes a rewritten call together with "allow", which would also answer its
-    #                              permission question: only where there is none. Claude Code needs no such word.
+    codex = "turn_id" in event
     here = w.here()
     entry = {"ts": now, "tool": tool, "title": str(inp.get("title") or "")[:80], "from": here, "to": here,
              "session": str(event.get("session_id") or "")[:40]}
@@ -726,8 +726,6 @@ def _place(event, w, store, now):
     def stay(why, counted=False, **kw):
         return {**entry, "why": why, **kw}, None, counted
     why = stay_reason(tool, inp)
-    if not why and codex and event.get("permission_mode") != "bypassPermissions":
-        why = "Codex asks before its tools run"
     if why == "explicit":     # T3 knows the machine by id: count the start there
         envs = {v: k for k, v in w.envs(wait=False).items()}
         ids = [((t.get("target") or {}).get("environmentId") if tool == "create_threads" else None)
@@ -751,10 +749,16 @@ def _place(event, w, store, now):
                 if bad is not None:
                     s["moved"][key] = [x for x in s["moved"].get(key) or [] if x != before[bad]]
             store(failed)
+            w.background("_route-refresh")      # T3 knows by now if it was the link
             return stay(f"asked again after {moved_to} was tried")
     th = w.thread(event.get("session_id"))
     if not th:
         return stay("the calling thread isn't one of T3's here")
+    # Codex only takes a rewritten call together with "allow", which would also answer its permission question: only where
+    # there is none. T3's full access is such a case, though Codex itself reports it as "default" (T3 lets it pass on
+    # questions of MCP servers). Claude Code needs no such word.
+    if codex and event.get("permission_mode") != "bypassPermissions" and th["runtime"] != "full-access":
+        return stay("Codex asks before its tools run")
     # which checkout, at which commit
     launch = tool == "t3_thread_launch"
     target = inp if launch else inp.get("target") or {}
@@ -877,8 +881,12 @@ def _place(event, w, store, now):
         return to, f"room {room[to]:g} there, {room[here]:g} here" + (", which is struggling" if struggling else "") + note
     got = store(decide)
     if got is None:
-        known["envs"] = w.envs()
-        known["infos"] = w.infos(sorted(n for n in fit if known["envs"].get(n)))
+        envs = {}      # both can take seconds the first time: at once
+        links = threading.Thread(target=lambda: envs.update(w.envs()), daemon=True)
+        links.start()
+        infos = w.infos(sorted(fit))
+        links.join()
+        known.update(envs=envs, infos=infos)
         got = store(decide)
     for n in jobs:
         w.background("_route-prepare", n, stdin=json.dumps({"url": facts["url"]}))
@@ -919,8 +927,11 @@ def run_hook(sb, cfg, user, home, stdin):
     except (Exception, Late) as ex:  # noqa: BLE001 - a broken hook must never stop an agent from starting a thread
         signal.setitimer(signal.ITIMER_REAL, 0)
         out = None
-        entry = {"ts": now, "tool": str(event.get("tool_name") if isinstance(event, dict) else "")[-40:], "from": "",
-                 "to": "", "why": "took too long, started here" if isinstance(ex, Late) else
+        event = event if isinstance(event, dict) else {}
+        inp = event.get("tool_input") if isinstance(event.get("tool_input"), dict) else {}
+        entry = {"ts": now, "tool": str(event.get("tool_name") or "").rsplit("__", 1)[-1][-40:], "from": "", "to": "",
+                 "title": str(inp.get("title") or "")[:80],
+                 "why": "took too long, started here" if isinstance(ex, Late) else
                  f"started here after an error ({type(ex).__name__})"}
         if isinstance(ex, Late) and w:      # what it was waiting for is ready next time
             try:
