@@ -1041,7 +1041,9 @@ def disk_free(path="/home"):
 
 
 # % of the last minute some program waited for it: from here on a machine is "moderate", and from here on "busy"
-PRESSURE = {"psi_cpu": (25, 60), "psi_mem": (5, 20), "psi_io": (15, 40)}
+# (the disk alone never makes it "busy": the kernel also counts background jobs that only use the disk while nobody else
+# does, so half a minute of waiting there can be a clean-up or a test VM that slows nobody down)
+PRESSURE = {"psi_cpu": (25, 60), "psi_mem": (5, 20), "psi_io": (15, 100)}
 
 
 def box_load():
