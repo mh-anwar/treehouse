@@ -222,6 +222,9 @@ DEFAULTS = {
     "CF_SEAT_LIMIT": "40",
     # port of the owner's own T3 Code on GATE_BACKEND_HOST; set it to let CF_OWNER_EMAILS open it on the public site
     "OWNER_T3_PORT": "",
+    # another T3 of the owner's account for the public site to open and sign in to instead: its port and its home folder,
+    # "3775 /home/old" (a T3 that moved here from another machine). The one on OWNER_T3_PORT stays as it is. Empty: that one
+    "OWNER_SITE_T3": "",
     # the owner's "Update treehouse" button installs the latest commit of UPDATE_BRANCH from this git checkout
     "UPDATE_SOURCE": "",
     "UPDATE_BRANCH": "main",
@@ -1558,6 +1561,18 @@ def _write_nix_block(path, fixed):
         except OSError:
             pass
         raise
+
+
+def owner_site_t3(cfg):
+    """(port, home) of the T3 the public site opens for the owner: what OWNER_SITE_T3 names, else (OWNER_T3_PORT, None). (None, None)
+    when the owner's T3 isn't on this machine's site. Who makes a sign-in for it checks the folder's owner (sbadminportal.py)."""
+    own = str(cfg.get("OWNER_T3_PORT") or "").strip()
+    if not own.isdigit():
+        return None, None
+    m = re.fullmatch(r"(\d{2,5}) +(/\S+)", str(cfg.get("OWNER_SITE_T3") or "").strip())
+    if m and int(m[1]) < 65536:
+        return int(m[1]), m[2].rstrip("/")
+    return int(own), None
 
 
 def set_config(updates, path=None):
