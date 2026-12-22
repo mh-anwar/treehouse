@@ -117,14 +117,13 @@ def t3_agents_cgroup():
     return f"{sb.CGROUP_ROOT}/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/app-t3code.slice"
 
 
-SHELLS = {"bash", "sh", "zsh", "fish", "dash"}
 
 
 def t3_proc_work(cg=None):
     """Reasons from T3's process tree: commands an agent session still runs (Claude Code's background jobs and
     watchers outlive the turn in T3's database) and programs other than a shell in T3's terminals."""
     cg = cg or t3_agents_cgroup()
-    agent_cmds = terminal = 0
+    agent_cmds, terminal = [], 0
     for root, _, files in os.walk(cg):
         if "cgroup.procs" not in files:
             continue
@@ -142,13 +141,15 @@ def t3_proc_work(cg=None):
                     comm = f.read().strip()
             except OSError:
                 continue
-            if is_term and comm not in SHELLS:
+            if is_term and comm not in sb.SHELLS:
                 terminal += 1
             elif not is_term and b"/shell-snapshots/snapshot-" in cmd:
-                agent_cmds += 1
+                agent_cmds.append(int(pid))
     out = []
     if agent_cmds:
-        out.append("commands an agent started are still running")
+        procs = sb.process_table()
+        names = sorted({sb.program_of(p, procs) for p in agent_cmds} - {"", *sb.SHELLS})
+        out.append("commands an agent started are still running" + (f" ({', '.join(names[:3])})" if names else ""))
     if terminal:
         out.append("a program is running in a T3 terminal")
     return out

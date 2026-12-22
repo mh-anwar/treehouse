@@ -1284,6 +1284,23 @@ def tree_of(root, procs):
     return out
 
 
+SHELLS = {"bash", "sh", "zsh", "fish", "dash"}
+
+
+def program_of(root, procs):
+    """What a command (a shell, usually) runs right now, by name: the newest program below it that isn't a shell."""
+    names = [procs[p][1] for p in sorted(tree_of(root, procs)) if procs[p][1] not in SHELLS]
+    return printable(names[-1] if names else procs[root][1] if root in procs else "")[:40]
+
+
+def argv_of(pid):
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return [a.decode(errors="replace") for a in f.read(4096).split(b"\0")[:-1]]
+    except OSError:
+        return []
+
+
 def busiest_program(root, seconds=2.0):
     """The name of the program using the most CPU among an agent process and everything it started ('' if none)."""
     before = process_table()

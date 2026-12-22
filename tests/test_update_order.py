@@ -517,10 +517,25 @@ class OneMessage(unittest.TestCase):
         self.assertIn("elmbox and oakbox couldn't install the newest version for 4 nights", text)
         self.assertIsNone(rec.waiting_message({"oakbox": {"restart": w(2, "x")}, "elmbox": {}}))
 
+    def test_no_main_machine_known(self):
+        """The first by name that is online sends it, and nobody else."""
+        with tempfile.TemporaryDirectory() as d:
+            rec.save_waits(d, {"update": {"since": T0, "last": T0, "nights": 5, "night": "x", "why": "w", "fix": "f"}})
+            for me, up, sends in (("birchbox", BOXES, True), ("oakbox", BOXES, False), ("elmbox", ("elmbox", "oakbox"), True)):
+                told = []
+                with mock.patch.multiple(
+                        recovery, WAITING_TOLD_JSON=os.path.join(d, me), STATE_DIR=d, boxes=lambda cfg: dict(BOXES),
+                        me=lambda cfg, me=me: me, main_machine=lambda cfg: "", ask=lambda *a, **k: {}, boot_time=lambda: 0,
+                        tailscale_peers=lambda bx, up=up: {n: {"online": n in up} for n in bx},
+                        alert=lambda *a, **k: told.append(a)), \
+                        mock.patch.object(recovery.time, "localtime", lambda t=0: type("T", (), {"tm_hour": 12})()):
+                    recovery.tell_waiting({}, T0 + 60)
+                self.assertEqual(bool(told), sends, me)
+
     def test_only_the_main_machine_sends_it(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.multiple(
                 recovery, WAITING_TOLD_JSON=os.path.join(d, "t"), boxes=lambda cfg: dict(BOXES), me=lambda cfg: "oakbox",
-                main_machine=lambda cfg: "birchbox", ask=mock.Mock(side_effect=AssertionError)), \
+                main_machine=lambda cfg: "birchbox", tailscale_peers=lambda bx: {}, ask=mock.Mock(side_effect=AssertionError)), \
                 mock.patch.object(recovery.time, "localtime", lambda t=0: type("T", (), {"tm_hour": 12})()):
             recovery.tell_waiting({}, T0)
 
@@ -542,12 +557,19 @@ class Busy(unittest.TestCase):
             return sbbusy.machines({"WEB_PORT": "8090"})
 
     def test_work_of_linked_machines(self):
-        kept = {10: (1, "sshd-session", 0), 11: (10, "sshd-session", 0)}
+        kept = {10: (1, "sshd-session", 0), 11: (10, "sshd-session", 0), 30: (1, "chrome", 9)}
         check = {**kept, 12: (11, "bash", 0), 13: (12, "pytest", 5)}
         quiet, moved = (0, 0, 0), (0, 90_000, 0)
         self.assertEqual(self.machines(quiet, quiet, kept), [])                       # a kept connection
         self.assertEqual(self.machines(quiet, quiet, check), ["birchbox runs pytest here"])
-        self.assertEqual(self.machines(quiet, moved, kept), ["elmbox moves data with this machine"])    # its browser here
+        self.assertEqual(self.machines(quiet, (90_000, 0, 0), kept), ["birchbox moves data with an SSH tunnel or file copy here"])
+        window = {**kept, 12: (11, "bash", 0)}
+        for argv, says in ((["-bash"], []), (["bash", "-c", "read x"], ["birchbox runs bash here"])):   # only a prompt, or a command
+            with mock.patch.object(sb, "argv_of", lambda p, argv=argv: argv):
+                self.assertEqual(self.machines(quiet, quiet, window), says)
+        with mock.patch.object(sb, "argv_of", lambda p: ["-bash"]):         # a window that runs something
+            self.assertEqual(self.machines(quiet, quiet, {**window, 13: (12, "vim", 0)}), ["birchbox runs vim here"])
+        self.assertEqual(self.machines(quiet, moved, kept), ["elmbox moves data with chrome here"])    # its browser here
         self.assertEqual(self.machines(quiet, moved, kept, port=8090), [])            # the dashboard, asked by the others
         self.assertEqual(self.machines(quiet, (0, 0, 90_000), kept), [])              # not a linked machine
 
@@ -558,6 +580,21 @@ class Busy(unittest.TestCase):
             for child, want in (("ssh", ["ada: claude waiting for a command on another machine"]), ("bash", [])):
                 with mock.patch.object(sb, "process_table", lambda: {20: (1, "claude", 5), 21: (20, child, 0)}):
                     self.assertEqual(sbbusy.agents({1000}), want)
+
+    def test_an_agent_that_waits_quietly(self):
+        """Nothing uses the processor: only what is below the agent tells it apart from an idle one."""
+        idle = {20: (1, "claude", 5), 21: (20, "node", 0), 22: (21, "sh", 0), 23: (22, "node", 0)}      # npx's MCP server
+        argv = {22: ["sh", "-c", "mcp-server"], 31: ["bash", "-c", "source snapshot; sleep 600"], 33: ["bash", "-lc", "gh run watch"]}
+        called = []
+        with mock.patch.object(sb, "busy_agents", lambda uids, seconds=0: {}), \
+                mock.patch.object(sbbusy, "account", lambda uid: "ada"), \
+                mock.patch.object(sb, "argv_of", lambda p: argv.get(p, [])), \
+                mock.patch.object(sb, "agent_processes", lambda uids: {20: (1000, "claude", 5)}):
+            for more, want in (({}, []), ({31: (20, "bash", 0), 32: (31, "sleep", 0)}, ["ada: claude waiting for sleep"]),
+                               ({33: (20, "bash", 0), 34: (33, "gh", 0)}, ["ada: claude waiting for gh"])):
+                with mock.patch.object(sb, "process_table", lambda more=more: {**idle, **more}):
+                    self.assertEqual(sbbusy.agents({1000}, lambda: called.append(1)), want)
+        self.assertEqual(len(called), 2)        # the restart is called off for these too
 
     def test_t3_answers_for_its_account_and_no_answer_counts_as_busy(self):
         me = os.getuid()

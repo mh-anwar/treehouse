@@ -790,11 +790,13 @@ def tell_waiting(cfg, now):
     if not 9 <= hour < 21 or now - int(st.get("looked") or 0) < 20 * 3600 or now - int(st.get("told") or 0) < rec.WAIT_AGAIN_S:
         return
     bx, name = boxes(cfg), me(cfg)
-    if len(bx) > 1 and main_machine(cfg) != name:
+    ts = tailscale_peers(bx) if len(bx) > 1 else {}
+    # no main machine known (a hand-over under way, its roster gone): the first one that is online
+    if len(bx) > 1 and name != (main_machine(cfg) or next((p for p in update_order(bx) if p == name or
+                                                            (ts.get(p) or {}).get("online")), name)):
         return
     waits = {name: rec.read_waits(STATE_DIR, boot_time(), now)}
     if len(bx) > 1:
-        ts = tailscale_peers(bx)
         for p in bx:
             if p != name and (ts.get(p) or {}).get("online"):
                 got = ask(cfg, p, "recovery-status", timeout=20).get("waiting")

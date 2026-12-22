@@ -2,8 +2,8 @@
 
 An update by itself restarts services (Tailscale for a moment, too), a restart everything. Neither happens while there is
 work of an agent here, or work that depends on this machine from another one:
-  - an agent process that uses the processor, with everything it started (sbcommon.busy_agents), or waits for a command it
-    runs on another machine over ssh (that uses no processor here);
+  - an agent process that uses the processor, with everything it started (sbcommon.busy_agents), or waits for a command
+    it started, also one that uses no processor here (a sleep, a test in a container, one on another machine);
   - a T3 on this machine with a running turn, tool or subagent, also one that runs on another machine (`box _busy`, asked
     as each account: the database is theirs);
   - a linked machine that runs something here (a moved check, a Nix build) or moves data over a connection with this one
@@ -42,9 +42,22 @@ def agents(uids, found=None):
     if not out:
         procs = sb.process_table()
         for pid, v in sb.agent_processes(set(uids)).items():
-            if any(procs[p][1] in ("ssh", "rsync") for p in sb.tree_of(pid, procs)):
+            below = sb.tree_of(pid, procs)
+            if any(procs[p][1] in ("ssh", "rsync") for p in below):
                 out.add(f"{account(v[0])}: {v[1]} waiting for a command on another machine")
+                continue
+            for p in below:
+                if procs[p][0] == pid and is_command(procs[p][1], sb.argv_of(p)):
+                    out.add(f"{account(v[0])}: {v[1]} waiting for {sb.program_of(p, procs)}")
+        if out and found:
+            found()
     return sorted(out)
+
+
+def is_command(comm, argv):
+    """A command an agent runs: a shell it started itself, with the command on its line (claude: bash -c, codex: bash -lc).
+    What else an idle agent has below it (MCP servers, npx with a shell of its own) isn't one."""
+    return comm in sb.SHELLS and len(argv) > 2 and argv[1] in ("-c", "-lc", "-ic", "-lic")
 
 
 def t3(uids):
@@ -97,7 +110,7 @@ def machines(cfg):
     first = ss()
     ran = {k: ssh_command(pids) for k, (_, pids) in first.items() if k[0].endswith(":22")}
     time.sleep(SAMPLE_S)
-    out = set()
+    out, procs = set(), sb.process_table()
     for key, (moved, pids) in ss().items():
         name, port = names.get(key[1].rsplit(":", 1)[0]), key[0].rsplit(":", 1)[1]
         if not name or key not in first:
@@ -106,14 +119,19 @@ def machines(cfg):
         if cmd and cmd == ran.get(key):
             out.add(f"{name} runs {cmd[1]} here")
         elif moved - first[key][0] > MOVED_BYTES and web not in (port, key[1].rsplit(":", 1)[1]):
-            out.add(f"{name} moves data with this machine")
+            prog = next((procs[p][1] for p in pids if p in procs), "")
+            prog = "an SSH tunnel or file copy" if prog.startswith("sshd") else sb.printable(prog)[:40] or "a program"
+            out.add(f"{name} moves data with {prog} here")
     return sorted(out)
 
 
 def ssh_command(pids):
-    """(pid, name) of what an SSH connection runs here, None for one that only waits (a kept connection)."""
+    """(pid, name) of what an SSH connection runs here, None for one that only waits: a kept connection, or a window with
+    nothing but its prompt (sshd starts a login shell as "-bash", a command as "bash -c")."""
     procs = sb.process_table()
     below = [p for r in pids for p in sb.tree_of(r, procs) if p in procs and not procs[p][1].startswith("sshd")]
+    if len(below) == 1 and procs[below[0]][1] in sb.SHELLS and sb.argv_of(below[0])[:1] == ["-" + procs[below[0]][1]]:
+        return None
     return (min(below), procs[max(below)][1]) if below else None
 
 
