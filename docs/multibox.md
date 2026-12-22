@@ -76,7 +76,7 @@ Numbers an older treehouse doesn't send aren't judged.
 ### Checks that move by themselves
 
 `lib/sbroute.py` moves type checks, lints and test runs to a machine with more room without anyone asking. The setting
-is `ROUTE_CHECKS` (`pure test` by default, `off` for none); `box route` shows what moves and `box route off` turns it
+is `ROUTE_CHECKS` (`pure test` by default, `off` for none); `box route` shows what moves and why the rest stays, and `box route off` turns it
 off for one account.
 
 - **Where commands are seen**: a folder of small shims (`/usr/lib/sharedbox/route-bin`: npm, npx, pnpm, bun, cargo, go,

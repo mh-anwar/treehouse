@@ -476,6 +476,12 @@ class Memory:
             return (self.read().get("commands") or {}).get(key) or {}
         return self.update(lambda d: fn(d.setdefault("commands", {}).setdefault(key, {})))
 
+    def stayed(self, job, why):
+        """Why this command wasn't compared, or can't move, for `box route`."""
+        with contextlib.suppress(Exception):     # bookkeeping: never in the way of the command
+            self.command(job.key, lambda r: r.update(cmd=shlex.join(normal(job.argv))[:200], project=job.name, sub=job.sub,
+                                                     kind=job.kind, at=time.time(), last=why))
+
     def pending(self, now=None):
         """{machine: cores} sent from here a moment ago."""
         now, out = now or time.time(), {}
@@ -987,6 +993,8 @@ def cmd_route(cfg, home, a):
                     else f"stays, compared with {m}: {r.get('why') or 'unknown'}" if not r.get("lost")
                     else f"stays for now: no comparison with {m} ({r.get('why')})")
             print(f"  {c.get('project')}: {c.get('cmd')}\n    {what}")
+        if c.get("last"):
+            print(("" if c.get("machines") else f"  {c.get('project')}: {c.get('cmd')}\n") + f"    last time it stayed: {c['last']}")
 
 
 def add_parsers(s, cfg, home):
@@ -1100,6 +1108,8 @@ def main_run(local, argv):
             stay("not a check that can move" if not job.kind else f"{job.kind} checks don't move")
         env = here_env    # looked at and judged: nothing it starts asks again
         if (why := job.stay()):
+            if job.root:
+                Memory(home).stayed(job, why)
             stay(why, env)
         mem, now = Memory(home), time.time()
         rec, around = mem.command(job.key), surroundings(job.root, job.sub, job.kind)
@@ -1211,7 +1221,12 @@ def run_and_learn(job, mem, local, here_env, around):
     try:
         if secs >= MIN_S and mem.command(job.key).get("machines"):    # slower here today: a machine that wasn't sooner may be now
             mem.command(job.key, lambda r: timed(r, secs, text))
-        if secs >= MIN_S and rc < 126 and not text.startswith(CUT) and print_before and print_before == fingerprint(job.root):
+        why = f"it takes only {secs:.0f} s here" if secs < MIN_S else f"it ended with {rc}" if rc >= 126 else \
+            "it prints too much to compare" if text.startswith(CUT) else \
+            "files in the project changed while it ran" if not print_before or print_before != fingerprint(job.root) else ""
+        if why:
+            mem.stayed(job, why)
+        else:
             times = {}
             timed(times, secs, text)
             f = tempfile.NamedTemporaryFile("w", dir=mem.dir, prefix="learn-", suffix=".json", delete=False)
@@ -1253,6 +1268,21 @@ def main_learn(path, only=""):
     os.nice(5)
     home = pwd.getpwuid(os.getuid()).pw_dir
     mem = Memory(home)
+    try:
+        out = learn(d, home, mem, only)
+        why = "" if out.get("machine") else out["why"]
+    except Exception as e:  # noqa: BLE001 - the reason is all that's left to keep; the caller writes down the rest
+        why = f"the comparison broke off ({type(e).__name__})"
+        raise
+    finally:
+        if why:
+            os.chdir(d["cwd"])
+            mem.stayed(Job(d["argv"], d["cwd"], dict(os.environ), home), why)
+    return out
+
+
+def learn(d, home, mem, only=""):
+    """main_learn's comparison: {"why"} alone when there was none."""
     with contextlib.ExitStack() as locks:
         locks.held = {}
         os.chdir(d["cwd"])
@@ -1288,6 +1318,7 @@ def main_learn(path, only=""):
 
         def note(r):
             r.update(cmd=shlex.join(normal(job.argv))[:200], project=job.name, sub=job.sub, kind=job.kind, at=now)
+            r.pop("last", None)
             if not (r.get("here") or r.get("crowded")):
                 r.update(d["times"])
             ms = r.setdefault("machines", {})
