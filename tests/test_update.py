@@ -491,6 +491,26 @@ class NixOSUpdate(unittest.TestCase):
         self.assertEqual(rec.update_verdict({"update": st}, self.NEW, now, now)[0], "go")
 
 
+class UpdateButton(unittest.TestCase):
+    """A machine set up with treehouse-setup has no UPDATE_SOURCE (its releases come from the flake's input): the
+    owner still gets the button, and it starts the update."""
+
+    def test_no_checkout_needed(self):
+        import sbadmincore
+        import sbwebowner
+        ran = []
+
+        def run(cmd, **kw):
+            ran.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(sb, "STATE_DIR", d), \
+                mock.patch.object(sb, "log_event", lambda *a, **k: None), mock.patch.object(sbadmincore, "run", run), \
+                mock.patch.dict(sbwebowner.CFG, {"UPDATE_SOURCE": ""}):
+            self.assertIn("[self-update]", sbwebowner.update_section(lambda action, label, **kw: f"[{action}]"))
+            self.assertTrue(sbadmincore.start_update({"UPDATE_SOURCE": ""}, "ada")["ok"])
+        self.assertEqual(ran[0][-2:], [os.path.join(sb.LIB_DIR, "sharedbox-update"), "ada"])
+
+
 class LineTests(unittest.TestCase):
     def test_main_is_the_nixos_line(self):
         self.assertEqual(LINE, "nixos")
