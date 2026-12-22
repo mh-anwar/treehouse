@@ -814,6 +814,10 @@ in `~/me/agents.db` (SQLite). `~/me/AGENTS.md` describes the tables; `~/me/queri
 (slowest sessions, where tool time went, failing commands, usage).
 - `box me stats`, `box me search WORDS` (`--thinking` to include the agents' reasoning), `box me sql "SELECT ..."`
   (read-only, `--json`).
+- To find and reopen an old chat: `box me chats [WORDS]` (the chats your user had; `--agents` adds the ones agents
+  started, `--project NAME`), `box me prompts [WORDS]` (what they typed), `box me show CHAT` (one chat as text: prompts
+  and answers, `--full` for every step). The dashboard's History tab shows the same; its "Continue in a new chat" gives a
+  prompt that starts with `box me show`.
 - Kept fresh automatically every ~15 minutes on every machine; now: `box me ingest`, `box me pull`.
   A second home folder of the same account (a T3 that moved here and kept its old one) is read too when the owner's
   `ME_MORE_HOMES` in `/etc/sharedbox/sharedbox.conf` names it.

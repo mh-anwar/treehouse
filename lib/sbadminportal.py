@@ -84,6 +84,7 @@ OWNER_PORTAL_ACTIONS += ("skills-repo",)  # the Account tab's "Your skills" (box
 OWNER_PORTAL_ACTIONS += ("serve-describe", "shared-describe", "running-ok", "project-keep", "issues")
 
 OWNER_PORTAL_ACTIONS += OWNER_FRIEND_ACTIONS
+OWNER_PORTAL_ACTIONS += ("history",)  # the History tab: the owner's own old chats (box me chats|prompts|show)
 OWNER_PORTAL_ACTIONS += ("power",)  # the Machines tab's Turn on / Turn off (lib/sbpower.py)
 OWNER_PORTAL_ACTIONS += ("backup-password",)  # Home's "Needs you": the backup drive's password (lib/sbbackupauto.py)
 ACCOUNT_KEYS = ("claude", "codex", "antigravity")  # logins each machine can have its own account for
@@ -210,6 +211,10 @@ def handle_portal(cfg, rid, req):
     if action in ("msg", "where"):  # the dashboard's inbox and "where is everyone", run as this account
         fields = ("op", "id", "text", "to", "title", "context", "level", "due", "status", "until", "clear", "private")
         payload = {k: req[k] for k in fields if k in req and isinstance(req[k], (str, bool, int))}
+        return box_portal(pw, [action], input_text=json.dumps(payload))
+    if action == "history":  # their own old chats, read as them from their ~/me (box me chats|prompts|show)
+        payload = {k: req[k] for k in ("op", "id", "q", "when", "project", "all", "page", "at")
+                   if k in req and isinstance(req[k], (str, bool, int))}
         return box_portal(pw, [action], input_text=json.dumps(payload))
     if action == "skills-repo":  # the person's GitHub skills repo on every machine, or off (box skills repo)
         import sbskillsrepo

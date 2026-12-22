@@ -11,7 +11,7 @@ the gate verified; the gate passes both, and root re-verifies the token itself b
 This file is the HTTP side: requests in, form actions, answers out. What they show is in the sbweb modules, each on
 the ones before it: sbwebassets (styles, scripts), sbwebcore (config, calls to root), sbwebhtml (page frame, buttons),
 sbwebstats (measurements, charts), sbwebevents (the activity log), then the cards (sbwebmachines, sbwebusage,
-sbwebservers, sbwebpeople, sbwebt3app, sbwebaccount, sbwebowner), then sbwebpages (whole pages and their tabs).
+sbwebservers, sbwebpeople, sbwebt3app, sbwebaccount, sbwebowner, sbwebhistory), then sbwebpages (whole pages and their tabs).
 """
 
 import hmac
@@ -42,10 +42,10 @@ from sbwebcore import (  # noqa: E402
 from sbwebhtml import page  # noqa: E402
 from sbwebmachines import box_summary, handover_body, peer_allowed, peers_loop  # noqa: E402
 from sbwebusage import api_state, dashboard, sampler  # noqa: E402
-from sbwebpeople import compose_pre  # noqa: E402
 from sbwebt3app import app_prompt_result, fleet_prompt_result  # noqa: E402
 from sbwebaccount import ACCOUNT_LABEL, PEER_LABEL  # noqa: E402
-from sbwebpages import features_page, invite_page, join_page, landing, portal_page, redirect_url, result_place  # noqa: E402
+from sbwebpages import (  # noqa: E402
+    features_page, invite_page, join_page, landing, page_query, portal_page, redirect_url, result_place)
 
 FLASH = {}  # id -> (time, who id, result): a button's outcome shown on the GET after it (post/redirect/get)
 ALLOWED_HOSTS = set()  # Host header values we answer to (DNS rebinding guard), filled in main()
@@ -60,6 +60,7 @@ def submit_join(ip, who, username, key, email=""):
                             "username": username, "key": key, "email": email})
 
 
+T3_THREAD_RE = re.compile(r"[0-9a-f-]{36}/[A-Za-z0-9:._%-]{1,300}")  # T3's own page for one thread: /ENVIRONMENT/THREAD
 SERVER_OPS = ("start", "stop", "restart")
 OWNER_ACTIONS = ("serve-ctl", "serve-logs", "shared-ctl", "shared-logs", "running-stop", "running-stop-any",  # root
                  "serve-set",  # allows only these
@@ -237,7 +238,7 @@ class Handler(BaseHTTPRequestHandler):
             q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             result, card = flash_get((q.get("r") or [""])[0], who["id"]) if who else (None, "")
             self.send(200, join_page(ip, who, rng=(q.get("range") or ["24h"])[0], tab=(q.get("tab") or [""])[0],
-                                     result=result, card=card, pre=compose_pre(q)))
+                                     result=result, card=card, pre=page_query(q)))
         elif path == "/healthz":
             self.send(200, "ok", "text/plain")
         else:
@@ -715,6 +716,9 @@ class GateHandler(Handler):
                                  [("Set-Cookie", c + "; Secure; HttpOnly; SameSite=Lax")])
         if kind == "app":  # "Open T3 in this browser": "/" goes to T3 (pairing first if needed). A one-minute marker cookie
             # tells the gate this is the button, not a bookmark (browsers' Sec-Fetch-Site may not survive Cloudflare)
+            to = (q.get("thread") or [""])[0]  # the History tab's "Open in T3": ENVIRONMENT/THREAD (the gate pairs first)
+            if T3_THREAD_RE.fullmatch(to):
+                return self.redirect("/" + urllib.parse.quote(to, safe="/:%"))
             return self.redirect("/", [("Set-Cookie", "tb_open=1; Path=/; Max-Age=60; Secure; HttpOnly; SameSite=Lax")])
         who = self.who()
         if kind == "open" and (not who or who.get("owner")) and CF and self.cf_email() in sb.owner_emails(CFG):
@@ -741,7 +745,7 @@ class GateHandler(Handler):
             result, card = flash_get((q.get("r") or [""])[0], who["id"])  # a button's outcome, after post/redirect/get
             return self.send(200, portal_page("gate", who, who["name"], who["rec"], result, welcome="welcome" in q,
                                               rng=(q.get("range") or ["24h"])[0], tab=(q.get("tab") or [""])[0],
-                                              card=card, pre=compose_pre(q)))
+                                              card=card, pre=page_query(q)))
         if kind in ("landing", "logout") and who:  # an old link: whoever is signed in has a dashboard
             return self.redirect("/_box/me")
         if kind == "landing" and arg not in ("/", "/_box/me", "/_box/", "/_box"):

@@ -36,7 +36,7 @@ w = load_web()
 
 class Tabs(unittest.TestCase):
     def test_resolve_tab(self):
-        for t in ("home", "messages", "servers", "machines", "account"):
+        for t in ("home", "messages", "history", "servers", "machines", "account"):
             self.assertEqual(sbwebpages.resolve_tab(t), t)
             self.assertEqual(sbwebpages.resolve_tab(t, owner=True), t)
         for t in ("", "nope", "people", "requests", "settings", "admin", "<x>"):

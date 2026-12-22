@@ -210,6 +210,8 @@ def cmd_me(a):
             print(json.dumps(rows))
         for r in ([] if a.json else rows):
             print(f"{r[0]}  {r[1]} {r[2]} {r[3]}  {r[4][:50]}\n    {' '.join(r[5].split())}")
+    elif a.op in ("chats", "prompts", "show"):  # what the dashboard's History tab shows
+        me_history(a)
     elif a.op == "sql":
         if not a.args:
             sys.exit("usage: box me sql \"SELECT ...\" (read-only; tables in ~/me/AGENTS.md, examples in ~/me/queries.md)")
@@ -393,6 +395,37 @@ def cmd_me_key(a):
     if sys.stdout.isatty():
         sys.exit("box _me-key is for your other machines")
     print(json.dumps(sbsecrets.load_key(os.path.join(HOME, "me"))))
+
+
+def me_history(a):
+    """box me chats|prompts [WORDS], box me show CHAT: the dashboard's History tab for an agent (lib/sbhistory.py)."""
+    import sbhistory
+    words = " ".join(a.args)
+    if a.op == "show":
+        if not a.args:
+            sys.exit("usage: box me show CHAT [--full] [--page N] (CHAT: the id box me chats prints)")
+        res = sbhistory.read_chat(HOME, a.args[0], page=a.page)
+        rest = [sbhistory.read_chat(HOME, a.args[0], page=p) for p in range(2, res.get("pages", 1) + 1)] if not a.page else []
+        if not res.get("ok"):
+            sys.exit(f"box me show: {res['error']}")
+        if rest:
+            res = dict(res, turns=res["turns"] + [t for r in rest for t in r["turns"]], pages=1)
+        print(json.dumps(res) if a.json else sbhistory.as_text(res, full=a.full))
+        return
+    res = (sbhistory.find_chats(HOME, words, everyone=a.agents, proj=(a.project or [""])[-1], page=a.page or 1) if a.op == "chats" else
+           sbhistory.find_prompts(HOME, words, proj=(a.project or [""])[-1], page=a.page or 1))
+    if a.json:
+        print(json.dumps(res))
+        return
+    for x in res["items"]:
+        at = time.strftime("%Y-%m-%d %H:%M", time.localtime(x["ended"] if a.op == "chats" else x["ts"]))
+        if a.op == "chats":
+            print(f"{at}  {x['title'] or x['first'][:80]}  ({x['project'] or 'no project'}, {x['prompts']} prompts)\n    {x['id']}")
+            if x.get("snippet"):
+                print("    " + x["snippet"].replace(sbhistory.MARK[0], "[").replace(sbhistory.MARK[1], "]"))
+        else:
+            print(f"{at}  {' '.join(x['text'].split())[:300]}\n    {x['chat']}")
+    print(f"{res['total']} {a.op}" + (f"; more with --page {res['page'] + 1}" if res["more"] else ""))
 
 
 ME_TICK_BUDGET = 540   # s; the janitor gives a pass 900: a long first backfill stops here and continues next tick

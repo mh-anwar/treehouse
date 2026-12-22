@@ -4,7 +4,7 @@ Generated from `GLOSSARY` in lib/sbcommon.py by tests/glossary_doc.py. The dashb
 ("What the words here mean") and `box help words` show the same list.
 
 - **Machine**: A computer treehouse runs on, called by its name (for example treebox). Each machine has its own memory and disk, and your files stay on the machine where they were made.
-- **Dashboard**: This website. Its tabs are Home, Messages, Servers, Machines and Account.
+- **Dashboard**: This website. Its tabs are Home, Messages, History, Servers, Machines and Account.
 - **T3**: The chat app where you talk to your AI agent. Open it in this browser with Open T3, or use the T3 app on your phone or laptop (it's called T3 Code in the app stores).
 - **AI account**: Your own Claude, ChatGPT or Google subscription. Agents use it to think. You need only one, and that company bills you for it, not treehouse.
 - **Agent**: An AI coding assistant (Claude Code, Codex, or Google's Antigravity, which uses Gemini) that works on the machine for you. An agent session is one chat with it.
