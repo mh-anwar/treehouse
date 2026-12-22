@@ -481,7 +481,8 @@ def tick(home, cfg, now=None, t3_exec=_default_t3_exec):
     now = now or time.time()
     lock_path = journal_path(home) + ".lock"
     os.makedirs(os.path.dirname(lock_path), mode=0o700, exist_ok=True)
-    with open(lock_path, "a") as lf:
+    import sbcommon as sb
+    with os.fdopen(sb.open_lock(lock_path), "r+") as lf:
         try:
             fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:

@@ -127,6 +127,8 @@ EVENT_TEXT = {
     "main_handover_unconfirmed": "the hand-over to {to} isn't confirmed yet",
     "main_take_failed": "taking over the main role failed; this machine stays a secondary",
     "main_taken": "this machine is the main machine now",
+    "successor_mode": "{user} set the Successor rule to {mode}",
+    "successor_forced_takeover": "{user} manually moved the main role here (epoch {epoch})",
     "net_guard": "the network check acted: {action}",
     "power_off": "{user} turned {box} off",
     "power_on": "{user} turned {box} on",

@@ -59,7 +59,7 @@ install_code() {
     for f in "$SRC"/lib/sb*.py; do do_ install -m 644 "$f" "$LIB/$(basename "$f")"; done
     for f in box sharedbox-admin sharedbox-janitor sharedbox-web sharedbox-tools sharedbox-health sharedbox-update \
              sharedbox-gate sharedbox-tune sharedbox-backup sharedbox-checkq sharedbox-recovery \
-             sharedbox-netguard sharedbox-wifi-guard; do
+             sharedbox-netguard sharedbox-wifi-guard sharedbox-successor sharedbox-witness; do
         do_ install -m 755 "$SRC/lib/$f" "$LIB/$f"
     done
     # shell helpers (bin/: not Python, so they stay out of lib/'s lint and compile checks)
@@ -248,6 +248,8 @@ do_ ln -sfn "$LIB/sharedbox-recovery" /usr/local/sbin/sharedbox-recovery
 do_ ln -sfn "$LIB/sharedbox-tune" /usr/local/sbin/sharedbox-tune
 do_ ln -sfn "$LIB/sharedbox-netguard" /usr/local/sbin/sharedbox-netguard
 do_ ln -sfn "$LIB/sharedbox-backup" /usr/local/sbin/sharedbox-backup
+do_ ln -sfn "$LIB/sharedbox-successor" /usr/local/sbin/sharedbox-successor
+do_ ln -sfn "$LIB/sharedbox-witness" /usr/local/sbin/sharedbox-witness
 
 say "state directory"
 do_ install -d -m 755 "$STATE"
