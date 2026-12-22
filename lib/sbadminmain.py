@@ -58,7 +58,8 @@ HANDOVER_LEFT = ("Left to do by hand (box help machines): move the public site s
                  "and sign-ups only work once the public site is on {to}); copy the friends' home folders and the "
                  "group servers' folders to {to}, start the friends' services there and stop them here, and start the "
                  "group servers there; check that the owner's T3 runs "
-                 "on {to}. To undo, run box machines main {me} on {to}: restoring the backups by hand leaves the "
+                 "on {to}. Everyone's own files in ~/me stay here until they copy them: box me move. "
+                 "To undo, run box machines main {me} on {to}: restoring the backups by hand leaves the "
                  "other machines' copies pointing at {to}.")
 _sleep = time.sleep       # tests replace it
 
