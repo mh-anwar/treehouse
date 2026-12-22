@@ -24,6 +24,7 @@ Stdlib only.
 """
 
 import array
+import collections
 import contextlib
 import ctypes
 import fcntl
@@ -54,6 +55,7 @@ PROTO = 1
 KINDS = ("pure", "test")
 MIN_S = 6.0            # shorter commands aren't worth moving
 FASTER = 0.9           # the other machine must have needed at most this share of the time here
+OUT_MAX = 4 << 20      # bytes of output kept to compare; a command that prints more isn't compared
 HOLD_S = 60            # output is held this long, so a run that gets lost can start again here without a trace
 RECHECK_DAYS = 7
 BAD_DAYS = 7           # a command that gave another answer there isn't tried again for this long
@@ -64,6 +66,7 @@ DISK_FREE = 0.15       # no new copy on a machine with less of its disk free
 SLOTS = 3              # copies of one project kept per machine, so several checks of it can run there at once
 ROOM = 3.0             # free (speed-weighted) cores that let a machine finish as soon as it did in the comparison
 SENT_LAG_S = 45        # work just sent somewhere isn't in that machine's load yet
+BUSY = "its copies of this project are busy"
 SERVE = os.environ.get("TREEHOUSE_ROUTE_SERVE") or "/usr/lib/sharedbox/sharedbox-route"   # (the variable: tests)
 
 # environment that travels; anything else the project mentions by name keeps the command here (odd_env)
@@ -221,9 +224,10 @@ def listening(procnet="/proc/net"):
 
 
 def surroundings(root, sub, ports=None):
-    """What the copy leaves out but a test could notice: .env files, and servers here that the project names by port.
+    """What the copy leaves out but a test could notice: .env files, the names of other files Git ignores (their contents
+    change with every report and log), and servers here that the project names by port.
     Part of what a comparison vouches for; when it changes, the command is compared again."""
-    seen, envs = [], []
+    seen, envs = left_out(root), []
     for d in sorted({root, os.path.join(root, sub)}):
         with contextlib.suppress(OSError):
             for e in sorted(os.scandir(d), key=lambda e: e.name):
@@ -297,8 +301,30 @@ def skips(text):
     return sum(int(next(filter(None, m))) for m in SKIPPED.findall(ANSI.sub("", text)) if any(m))
 
 
+CUT = "[treehouse: more output before this]\n"
+
+
+class Tail:
+    """The last OUT_MAX bytes of an output. One that was longer starts with CUT, which compare never calls the same."""
+
+    def __init__(self):
+        self.parts, self.size, self.cut = collections.deque(), 0, False
+
+    def add(self, b):
+        self.parts.append(b)
+        self.size += len(b)
+        while self.size - len(self.parts[0]) >= OUT_MAX:
+            self.size -= len(self.parts.popleft())
+            self.cut = True
+
+    def text(self):
+        return (CUT if self.cut else "") + b"".join(self.parts).decode(errors="replace")
+
+
 def compare(kind, here, there):
     """"" when two runs gave the same answer, else what differs. here, there: (exit code, output)."""
+    if CUT in (here[1][:len(CUT)], there[1][:len(CUT)]):
+        return "it prints too much to compare"
     if here[0] != there[0]:
         return f"exit code {here[0]} here, {there[0]} there"
     a, b = lines_of(here[1]), lines_of(there[1])
@@ -425,6 +451,11 @@ class Job:
             self.name = re.sub(r"[^A-Za-z0-9._-]", "_", base)[:40] or "project"
             self.exact = self.digest(*argv)
             self.key = self.digest(*normal(argv))
+
+    def seen_as(self, around):
+        """A comparison counts for these surroundings only: a worktree without the main folder's .env has its own."""
+        self.key = self.digest(*normal(self.argv), around)
+        return self
 
     def digest(self, *parts):
         return hashlib.sha256("\0".join([self.project, self.sub, *parts]).encode()).hexdigest()[:16]
@@ -605,23 +636,24 @@ class Run:
         self.p = subprocess.Popen([*ssh_argv(self.job.home), self.dest, f"exec bash -lc 'exec {SERVE} serve'"],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.err, preexec_fn=die_with_parent)
         self.tell(dict(self.job.request(), fresh=self.fresh))
-        self.base = self.line(12)["base"]
+        d = self.line(12)
+        self.base, self.other = d["base"], d.get("other", True)
         self.copy()
         self.tell({"go": True})
         self.line(60)
-        text = []
+        text = Tail()
         while True:
             head = self.exact(5)
             kind, body = head[:1], self.exact(int.from_bytes(head[1:], "big"))
             if kind in (b"o", b"e"):
-                text.append(body)
+                text.add(body)
                 if self.out:
                     self.out(kind, body)
             elif kind == b"x":
                 d = json.loads(body)
                 if not isinstance(d.get("rc"), int):
                     raise Lost(f"{self.machine}: {d.get('why') or 'it was stopped there'}")
-                return d["rc"], b"".join(text).decode(errors="replace"), d["changed"]
+                return d["rc"], text.text(), d["changed"]
 
     def rsync(self, *args, timeout):
         argv = ["rsync", "-a", "-z", "--zc=lz4", "-e", shlex.join(ssh_argv(self.job.home)), *args]
@@ -644,10 +676,14 @@ class Run:
 
     def copy(self):
         end = time.time() + self.copy_s
-        self.rsync("--delete", *self.rules, self.job.root + "/",
+        # Times to the nanosecond: by default a file of the same size written in the same second counts as the same. A
+        # copy last filled from another worktree is compared by content and loses its caches (Python's go by size and
+        # second too).
+        same = ["--modify-window=-1", *(["--checksum", "--delete-excluded"] if self.other else ["--delete"])]
+        self.rsync(*same, *self.rules, self.job.root + "/",
                    f"{self.dest}:{self.base}/tree/", timeout=self.copy_s)
         for i, d in enumerate(self.job.links()):
-            self.rsync("--delete", *filters([]), d + "/", f"{self.dest}:{self.base}/link{i}/",
+            self.rsync(*same, *filters([]), d + "/", f"{self.dest}:{self.base}/link{i}/",
                        timeout=max(1, end - time.time()))
 
     def bring_back(self, changed):
@@ -844,19 +880,23 @@ def choose(rows, good, me):
 
 def write_all(fd, data):
     while data:
-        data = data[os.write(fd, data):]
+        try:
+            data = data[os.write(fd, data):]
+        except BlockingIOError:      # a pipe its reader made non-blocking (Node does), and it's full
+            select.select([], [fd], [])
 
 
 class Held:
-    """Output kept back until the result is known, or for HOLD_S; after that it flows."""
+    """Output kept back until the result is known, for HOLD_S or OUT_MAX at most; after that it flows."""
 
     def __init__(self, hold=HOLD_S):
-        self.parts, self.t0, self.hold, self.flowing = [], time.time(), hold, False
+        self.parts, self.size, self.t0, self.hold, self.flowing = [], 0, time.time(), hold, False
 
     def __call__(self, kind, data):
         if not self.flowing:
             self.parts.append((kind, data))
-            if time.time() - self.t0 < self.hold:
+            self.size += len(data)
+            if time.time() - self.t0 < self.hold and self.size < OUT_MAX:
                 return
             self.flush()
             return
@@ -864,9 +904,8 @@ class Held:
 
     def flush(self):
         self.flowing = True
-        for kind, data in self.parts:
-            self.write(kind, data)
-        self.parts = []
+        while self.parts:       # one at a time: a signal in between passes on the rest (run_there)
+            self.write(*self.parts.pop(0))
 
     @staticmethod
     def write(kind, data):
@@ -880,7 +919,7 @@ def run_here(argv, env):
     p = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT if one else subprocess.PIPE)
     for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(s, lambda n, _f: p.send_signal(n))
-    fds, text = {p.stdout.fileno(): 1}, []
+    fds, text = {p.stdout.fileno(): 1}, Tail()
     if not one:
         fds[p.stderr.fileno()] = 2
     ended = None
@@ -889,7 +928,7 @@ def run_here(argv, env):
         for fd in ready:
             b = os.read(fd, 65536)
             if b:
-                text.append(b)
+                text.add(b)
                 try:
                     write_all(fds[fd], b)
                 except BrokenPipeError:     # `CMD | head`: the command finds its output closed, as it would without us
@@ -902,7 +941,7 @@ def run_here(argv, env):
             if time.time() - ended > 0.3:
                 break
     rc = p.wait()
-    return (128 - rc if rc < 0 else rc), b"".join(text).decode(errors="replace"), time.time() - t0
+    return (128 - rc if rc < 0 else rc), text.text(), time.time() - t0
 
 
 def main_run(local, argv):
@@ -927,7 +966,8 @@ def main_run(local, argv):
         if (why := job.stay()):
             stay(why, env)
         mem, now = Memory(home), time.time()
-        rec, around = mem.command(job.key), surroundings(job.root, job.sub)
+        around = surroundings(job.root, job.sub)
+        rec = mem.command(job.seen_as(around).key)
         good = [m for m in rec.get("machines") or {} if usable(rec, m, around, now)]
     except Exception as e:  # noqa: BLE001 - a problem here never stops the command
         stay(repr(e), here_env)
@@ -956,6 +996,8 @@ def run_there(job, mem, rec, row, local, here_env):
 
     def stop(n, _f):
         run.p and run.p.kill()
+        with contextlib.suppress(OSError):
+            held.flush()        # what it printed so far, as it would have here
         os._exit(128 + n)
     old = {s: signal.signal(s, stop) for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
     kept, why = [], ""
@@ -988,7 +1030,11 @@ def run_there(job, mem, rec, row, local, here_env):
         say(f"{why}; running it again here, from the start:")
     if rc is None:
         with contextlib.suppress(Exception):
-            mem.command(job.key, lambda r: r.__setitem__("lost", {"m": name, "at": time.time(), "why": why}))
+            def lost(r):
+                r["lost"] = {"m": name, "at": time.time(), "why": why}
+                if not why.endswith(BUSY):      # not tried again for LOST_S, then compared again
+                    r["machines"][name].update(clean=False, lost=True, at=time.time(), why=why)
+            mem.command(job.key, lost)
         return None
     # the far result isn't taken on trust: this machine's answer is the one that counts, and the two are compared
     hrc, htext, hs = run_here(local, here_env)
@@ -1020,10 +1066,10 @@ def run_and_learn(job, mem, local, here_env, around):
     try:
         if secs >= MIN_S and mem.command(job.key).get("machines"):    # slower here today: a machine that wasn't sooner may be now
             mem.command(job.key, lambda r: r.__setitem__("here", [*(r.get("here") or []), round(secs, 1)][-3:]))
-        if secs >= MIN_S and rc < 126 and print_before and print_before == fingerprint(job.root):
+        if secs >= MIN_S and rc < 126 and not text.startswith(CUT) and print_before and print_before == fingerprint(job.root):
             f = tempfile.NamedTemporaryFile("w", dir=mem.dir, prefix="learn-", suffix=".json", delete=False)
             with f:
-                json.dump({"argv": job.argv, "cwd": job.cwd, "rc": rc, "text": text[-4_000_000:], "s": secs,
+                json.dump({"argv": job.argv, "cwd": job.cwd, "rc": rc, "text": text, "s": secs,
                            "wrote": wrote(job.root, t0),
                            "print": print_before, "around": around}, f)
             subprocess.Popen([sys.executable, "-I", os.path.abspath(sys.argv[0]), "learn", f.name], cwd="/",
@@ -1067,7 +1113,7 @@ def main_learn(path, only=""):
             return {"why": "another comparison is running"}
         os.chdir(d["cwd"])
         cfg, job, now = sb.load_config(), Job(d["argv"], d["cwd"], dict(os.environ), home), time.time()
-        rec = mem.command(job.key)
+        rec = mem.command(job.seen_as(d["around"]).key)
         rows, me = rooms(cfg, job, mem)
         rows = [r for r in rows if r["here"] or (r["name"] == only if only else
                                                  not tried(rec, r["name"], d["around"], now))]
@@ -1123,9 +1169,10 @@ def answer(**d):
 
 
 def slot(req, home):
-    """A free copy of this project on this machine: (its folder relative to home, its lock). A run that someone waits
+    """A free copy of this project on this machine: (its folder relative to home, its lock, the project folder it was
+    last filled from), or (None, None, why not). A run that someone waits
     for only takes one that is filled already, the one last used for the same folder first."""
-    found = []
+    found, filling = [], False
     for i in range(SLOTS):
         h = hashlib.sha1(f"route:{req['project']}:{i}".encode()).hexdigest()[:10]
         rel = f".sharedbox/mirror/{req['name']}-{h}"
@@ -1135,17 +1182,22 @@ def slot(req, home):
                 last = f.read()
         except OSError:
             last = None
+            with contextlib.suppress(FileNotFoundError), open(os.path.join(full, "lock"), "r+") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    filling = True      # a comparison is copying the project right now
         if last is not None or req.get("fresh"):
-            found.append((0 if last == req["root"] else 1 if last is not None else 2, i, rel, full))
-    for _, _, rel, full in sorted(found):
+            found.append((0 if last == req["root"] else 1 if last is not None else 2, i, rel, full, last))
+    for _, _, rel, full, last in sorted(found, key=lambda x: x[:2]):
         os.makedirs(full, mode=0o700, exist_ok=True)
         lock = open(os.path.join(full, "lock"), "w")
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return rel, lock
+            return rel, lock, last
         except OSError:
             lock.close()
-    return None, None
+    return None, None, BUSY if found or filling else "it has no copy of this project"
 
 
 def manifest(tree):
@@ -1243,9 +1295,9 @@ def main_serve():
     disk = os.statvfs(home)
     if req.get("fresh") and disk.f_bavail < DISK_FREE * disk.f_blocks:
         return answer(ok=False, why="its disk is nearly full")
-    rel, lock = slot(req, home)
+    rel, lock, last = slot(req, home)
     if not rel:
-        return answer(ok=False, why="its copies of this project are busy" if req.get("fresh") else "no free copy there")
+        return answer(ok=False, why=last)
     base = os.path.join(home, rel)
     with lock:
         shutil.rmtree(f"{base}/tmp", ignore_errors=True)
@@ -1259,14 +1311,28 @@ def main_serve():
             pass
         with contextlib.suppress(OSError):
             os.unlink(f"{base}/filled")
-        answer(ok=True, base=rel)
+        rust = manifest(f"{base}/tree") if os.path.isdir(f"{base}/tree/target") else None
+        answer(ok=True, base=rel, other=last != req["root"] and bool(os.listdir(f"{base}/tree")))
         if not stdin.readline():
             return None
         with open(f"{base}/filled", "w") as f:
             f.write(req["root"])
         before = manifest(f"{base}/tree")
+        if rust is not None and stale(rust, before, f"{base}/ended"):
+            shutil.rmtree(f"{base}/tree/target", ignore_errors=True)
         answer(ok=True)
-        return serve_command(req, base, home, before)
+        try:
+            return serve_command(req, base, home, before)
+        finally:
+            with open(f"{base}/ended", "w"):
+                pass
+
+
+def stale(old, new, ended):
+    """Whether Cargo could take what it built here before for current although a file changed: it goes by time alone, and
+    a file edited there while the last run was going on here is older than what that run built."""
+    since = (stamp(ended) or [0, 1 << 63])[1] + 5 * 10**9        # 5 s: clocks differ a little
+    return any(n not in new or old.get(n) != new[n] and new[n][1] < since for n in {*old, *new})
 
 
 def serve_command(req, base, home, before):
