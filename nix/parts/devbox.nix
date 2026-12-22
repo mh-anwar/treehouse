@@ -17,7 +17,7 @@ let
   # itself first (dockerd's wrapper brings its own), and here neither is on anyone's PATH.
   dockerRootless = let docker = config.virtualisation.docker.package; in pkgs.runCommand "docker-rootless" { } ''
     mkdir -p $out/bin
-    substitute ${../../bin/sharedbox-rootless-docker} $out/bin/dockerd-rootless.sh \
+    substitute ${../rootless-docker.sh} $out/bin/dockerd-rootless.sh \
       --replace-fail '#!/bin/bash' '#!${pkgs.runtimeShell}' --replace-fail @real@ ${docker}/bin/dockerd-rootless
     chmod 0755 $out/bin/dockerd-rootless.sh
     tool=$out/bin/dockerd-rootless-setuptool.sh
