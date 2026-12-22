@@ -1,5 +1,5 @@
 ---
-version: 1
+version: 2
 ---
 
 # Problem rules
@@ -38,6 +38,8 @@ You never:
 - restart or turn off a machine;
 - turn off a check, or raise its limit, only to make the alert go away;
 - merge or deploy;
+- slow down or interrupt what others run: before anything heavy look at the machine (`box status`), use the smallest
+  check, put big scans at idle priority (`ionice -c3 nice -n19`), and never restart a service someone is using;
 - print or copy secrets, or put them in a command, a report or a pull request.
 
 ## Procedure
@@ -47,19 +49,26 @@ You never:
    `sudo sharedbox-health check`, `box status`, `box tune` and `journalctl` on that machine show most things.
 3. Notes (`kind: note`) are agents that keep running into the same thing. Fix what makes them run into it: treehouse,
    its rules (`share/AGENTS.md`, `share/HELP.md`), or the machine's setup.
-4. Treehouse's own fault, or something every treehouse machine would have: fix it in the repo as RULES.md (next to this
+4. Security findings (`kind: security`): `sudo sharedbox-health audit --quick` shows them again. One finding is one cause,
+   however many files it names. A real one: close it (file permissions, a setting), undo written down first. A false
+   alarm, or one nobody has to act on: fix the check in treehouse (`lib/sbaudit.py`), so it isn't reported any more.
+   Keys, passwords and who may get in are the owner's: ask.
+5. Treehouse's own fault, or something every treehouse machine would have: fix it in the repo as RULES.md (next to this
    file) steps 5 and 6 say: a new worktree, its checks, a pull request signed as a self-heal with
    `Self-healed: <key>`. The repo is public: no machine names, IPs, accounts or people's names in it, and nothing copied
    from the evidence that could hold them. Never merge, never deploy.
-5. Only this machine's setup: repair it, with the undo written down first.
-6. Something in the owner's own project: don't change the project. Say what is wrong in the report, result `not-ours`.
+6. Only this machine's setup: repair it, with the undo written down first.
+7. Something in the owner's own project: don't change the project. Say what is wrong in the report, result `not-ours`.
 
 ## When only a person can decide
 
-Hardware that must be replaced, money, a sign-in, or a fix that crosses a limit. Send one message with one decision, in
-plain words, with what you recommend and what happens if they do nothing:
+Hardware that must be replaced, money, who may get in, deleting something, or a fix that crosses a limit. In a normal
+month there is no such message, so first look for a way that needs nobody. The owner isn't technical and reads it on a
+phone. Everyday words, three short sentences: what happened, what they have to do, the one step.
 
-    box problems ask <key> "The disk in oakbox is failing. I recommend a new one, about 60 dollars. Order it?"
+    box problems ask <key> "The disk in oakbox is failing. It needs a new one, about 60 dollars. Tell any agent: order it."
+
+No commands, file names or error texts: a message with those isn't sent.
 
 Only one is sent per problem, so put everything in it. Never use another way to message anyone.
 

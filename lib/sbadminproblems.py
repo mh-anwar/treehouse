@@ -2,15 +2,18 @@
 
 import json
 import os
+import re
 import socket
 import subprocess
 import time
 
 import sbcommon as sb
 
-ASKED = os.path.join(sb.STATE_DIR, "problems", "asked.json")   # {problem: when the owner was asked about it}
-ASK_AGAIN = 30 * 86400
+from sbproblems import ASK_AGAIN, ASKED
 ASK_MAX = 400
+
+
+PLAIN = (r"`|/etc/|/var/|/usr/|\bsudo\b|sharedbox|systemctl|journalctl|\b(stderr|SIGTERM|inode|daemon|config file)\b")
 
 
 def problems_action(cfg, by, req):
@@ -42,6 +45,9 @@ def ask_owner(cfg, req, now=None):
     own = sb.owner_account(cfg)
     if not sb.problem_agent(cfg):
         return {"ok": False, "error": "Problems aren't handed to an agent on this machine, so it asks nothing."}
+    if re.search(PLAIN, text) or not re.search(r"[.?!]\s", text):
+        return {"ok": False, "error": "The owner isn't technical. Write it again in everyday words: what happened, then the one "
+                                      "thing they have to do. No commands, no file names."}
     if not sbproblems.KEY_RE.fullmatch(key) or not text or not own or sbfed.role(cfg) != "primary":
         return {"ok": False, "error": "That question can't be sent from here."}
     d = os.path.dirname(ASKED)
@@ -51,8 +57,10 @@ def ask_owner(cfg, req, now=None):
         if key in asked:
             return {"ok": True, "sent": False, "message": "The owner was already asked about this one. Nothing new was sent."}
         where = on if on in sb.boxes(cfg) else "your machines"
-        sbmsg.deliver_system(own.pw_name, f"A decision for you ({key[:6]})", {
-            "context": text, "via": "problems", "from": f"The agent on {where} that works on problem {key[:6]}."},
+        first = re.split(r"(?<=[.?!])\s", text)[0]   # what happened: the first sentence is the title
+        title = first if len(first) <= 60 else first[:57].rsplit(" ", 1)[0] + "..."
+        sbmsg.deliver_system(own.pw_name, title, {
+            "context": text, "via": "problems", "problem": key[:6], "from": f"The agent on {where} that looked into it."},
             level="high", as_root=os.geteuid() == 0)
         asked[key] = now
         sb.write_json(ASKED, asked, mode=0o600)

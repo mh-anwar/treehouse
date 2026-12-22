@@ -16,14 +16,15 @@ from sbboxt3 import is_t3_owner
 
 TROUBLE_ALERTS = os.path.join(sb.STATE_DIR, "recovery", "alerts")
 TROUBLE_TITLE = "Machine trouble"
-TROUBLE_KINDS = ("down", "overdue", "fallback-boot", "boot-check", "restart-held", "heal", "test")
+TROUBLE_KINDS = ("down", "agent-down", "overdue", "fallback-boot", "boot-check", "restart-held", "heal", "gate-error", "test")
 
 
 def trouble_state_path():
     return os.path.join(HOME, ".sharedbox", "machine-trouble.json")
 
 
-TROUBLE_SAYS = {"down": "went offline without a planned restart", "overdue": "didn't come back from its restart",
+TROUBLE_SAYS = {"down": "went offline without a planned restart", "agent-down": "went offline and didn't come back by itself",
+                "gate-error": "couldn't check itself before a restart or update", "overdue": "didn't come back from its restart",
                 "fallback-boot": "had to start in a fallback mode", "boot-check": "would not come back from a restart",
                 "restart-held": "held its restart because another machine didn't come back",
                 "heal": "has a recovery path that needs a look", "test": "sent a test alert (nothing is wrong)"}

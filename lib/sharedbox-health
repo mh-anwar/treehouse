@@ -673,12 +673,13 @@ def plain(subject):
     return re.sub(r"^[^\w]+", "", subject).strip()
 
 
-def deliver(cfg, subject, text, page=None, level="normal", summary="", kind="routine"):
+def deliver(cfg, subject, text, page=None, level="normal", summary="", kind="routine", about=""):
     """Send a report or alert where the owner will see it, and never fail because email isn't set up:
       1. email, when MAIL_TO/SMTP are configured (and sending works)
       2. otherwise the owner's inbox (box msg; the Telegram bot pushes it when they linked Telegram), as a message
          from the box itself
       3. otherwise (no owner account, or the inbox refused) only the log (this unit's journal)
+    about: the alert this is about, for a message in everyday words (close_messages goes by it).
     The full text always goes to stdout too when it isn't emailed. Returns 'email', 'inbox' or 'log'."""
     if not sb.notify_now(cfg, plain(subject), text, kind):
         print(f"in the daily digest (NOTIFY=quiet): {subject}")
@@ -700,6 +701,9 @@ def deliver(cfg, subject, text, page=None, level="normal", summary="", kind="rou
             import sbmsg
             host = socket.gethostname()
             body = text if len(text) <= sbmsg.TEXT_MAX else text[:sbmsg.TEXT_MAX - 40] + "\n... (cut; full text in the log)"
+            if about:
+                sbmsg.deliver_system(owner.pw_name, subject, {"context": text, "via": "sharedbox-health", "alert": about}, level)
+                return "inbox"
             sbmsg.deliver_system(owner.pw_name, f"{host}: {plain(subject)}", {
                 "context": (summary or plain(subject))[:1500] + f"\n\nSent to the inbox because {why}.",
                 "report": body, "via": "sharedbox-health",
@@ -775,7 +779,7 @@ def cmd_check(cfg, a):
         urgent.append(("red", "metrics sampling has stopped (no new sample for over 30 minutes)"))
     urgent += cloudflare_usage(cfg)
     if a.send and sb.problem_agent(cfg):
-        note_problems(cfg, [m for _, m in urgent], g, time.time())
+        note_problems(cfg, for_agent(cfg, g, urgent, problems(cfg, g, [])), g, time.time(), findings + deep_findings(au))
         return
     state = sb.read_json(ALERT_STATE, {}) or {}
     now = time.time()
@@ -819,9 +823,59 @@ TOLD_GONE = 86400        # one that comes back within a day of going away is the
 REPORT = re.compile(r"weekly health:|daily digest:")   # messages that ask nothing of anyone
 
 
-def note_problems(cfg, alerts, g, now):
-    """The hourly check with the problem agent on: this machine's list of problems for the owner's agent, a message only
-    for a new emergency, and messages about what is over marked done."""
+GRACE = 12 * 3600        # how long an agent has for an emergency before the owner hears of it
+AGENT_TOO = re.compile(r"disk getting full|coding agent|the nightly security check of installed tools|no metrics recorded")
+
+
+def for_agent(cfg, g, urgent, probs):
+    """The alerts an agent gets: the urgent ones, and what until now only stood in a report: a failed service, tools that
+    don't update, a hole that an update closes. The security check's findings go separately (findings_seen)."""
+    out = [m for _, m in urgent if not m.startswith("security: ")]
+    out += [m for lvl, m in probs if lvl == "yellow" and AGENT_TOO.match(m)]
+    out += [f"failed service: {u}" for u in g["failed_units"] if not u.startswith("sharedbox-")]
+    own = sb.owner_account(cfg)
+    mine = {"machine", own.pw_name if own else ""}
+    v = sb.read_json(os.path.join(sb.STATE_DIR, "vulns.json"), {}) or {}
+    fixable = sorted({f["name"] for f in v.get("findings") or [] if f.get("severity") == "CRITICAL" and f.get("fixed")
+                      and not f.get("exploited") and "on Windows" not in str(f.get("summary"))
+                      and mine & {o for o, _ in f.get("used_by") or []}})
+    return out + [f"critical security holes in installed tools: {n} (`box vulns`)" for n in fixable]
+
+
+def deep_findings(au):
+    """What the weekly full audit found and is still so: the hourly check doesn't search the whole disk."""
+    last = sb.read_json(sbaudit.LAST, {}) or {}
+    have = {f["id"] for f in au.findings}
+    return [f for f in last.get("findings") or [] if f["id"] not in have and sbaudit.still_there(f)]
+
+
+def plain_alert(alert, machine):
+    """An emergency in everyday words: (title, what happened and the one thing to do). An agent has tried already."""
+    import sbproblems
+    kind = (sbproblems.classify(alert, machine, "") or {}).get("kind", "")
+    a_disk = "The disk may stop working any day. "
+    what, do = {
+        "disk-full": ("is almost out of disk space", "An agent couldn't free enough by itself. Tell any agent: show me what "
+                      f"takes the most space on {machine}. Then say what may go."),
+        "disk-errors": ("has a disk with errors", a_disk + f"Tell any agent: which new disk does {machine} need? Then order it."),
+        "disk-health": ("has a disk that says it is failing", a_disk + f"Tell any agent: which new disk does {machine} need? "
+                        "Then order it."),
+        "backups": ("has had no backup for over a day", "An agent couldn't fix it by itself. Check that the drive or machine "
+                    f"that keeps the backups is plugged in. Then tell any agent: fix the backups on {machine}."),
+        "backup-test": ("has backups that may not work", "An agent couldn't fix it by itself. Tell any agent: fix the backups "
+                        f"on {machine}."),
+        "exploited": ("has a program with a security hole that is being attacked", "An agent couldn't close it. Tell any "
+                      f"agent: remove the program with the security hole from {machine}."),
+        "cloudflare": ("has almost all free places on the public site in use", "Nothing is charged, but new people can't get "
+                       "in once it is full. Tell any agent who may lose access."),
+    }.get(kind, ("has a problem an agent couldn't fix", f"Tell any agent: look at the problem on {machine}."))
+    return f"{machine} {what}", f"{machine} {what}. {do}"
+
+
+def note_problems(cfg, alerts, g, now, findings=()):
+    """The hourly check with the problem agent on: this machine's list of problems for the owner's agent, and messages
+    about what is over marked done. The owner hears only of an emergency that is still there after GRACE, when no agent
+    fixed it or asked them."""
     import sbfed
     import sbproblems
     boxes = sb.boxes(cfg)
@@ -832,6 +886,7 @@ def note_problems(cfg, alerts, g, now):
     known = {p["key"]: p for p in (sb.read_json(sbproblems.LIST, {}) or {}).get("problems") or [] if sbproblems.valid(p)}
     seen = sbproblems.health_seen(alerts, me, own.pw_name if own else "", now,
                                   (g.get("last_boot") or {}).get("boot_ts") or 0, names)
+    seen += sbproblems.findings_seen(findings, now)
     seen += sbproblems.notes_seen(sb.read_issues(now - sbproblems.EVENT_DAYS * 86400), known, now, names)
     d = os.path.dirname(sbproblems.LIST)
     os.makedirs(d, mode=0o750, exist_ok=True)
@@ -841,34 +896,46 @@ def note_problems(cfg, alerts, g, now):
     sb.write_json(sbproblems.LIST, {"v": 1, "host": me, "ts": int(now),
                                     "problems": list(sbproblems.observe(known, seen, now).values())},
                   mode=0o640, owner=(0, gid) if os.geteuid() == 0 else None)
-    told = {k: v for k, v in (sb.read_json(TOLD, {}) or {}).items() if now - v["seen"] < TOLD_GONE}
+    told = sb.read_json(TOLD, {}) or {}
+    for v in told.values():
+        if now - v["seen"] >= TOLD_GONE and v.get("title"):   # over: the main machine's message about it is done
+            tell_main(cfg, v["title"], "", "", "", kind="over")
+    told = {k: v for k, v in told.items() if now - v["seen"] < TOLD_GONE}
     fresh = []
     for m in alerts:
-        if not sb.EMERGENCY_RE.search(m):
+        if not sb.EMERGENCY_RE.search(m) or m.startswith("couldn't check"):
             continue
-        t = told.setdefault(alert_key(m), {"sent": 0})
+        t = told.setdefault(alert_key(m), {"sent": 0, "first": int(now)})
         t["seen"] = int(now)
-        if now - t["sent"] > TOLD_AGAIN:
+        if now - t.get("first", now) >= GRACE and now - t["sent"] > TOLD_AGAIN:
             t["sent"] = int(now)
             fresh.append(m)
-    if fresh and not tell_main(cfg, me, fresh):
-        deliver(cfg, f"🔴 ALERT: {fresh[0]}" + (f" (+{len(fresh) - 1} more)" if len(fresh) > 1 else ""),
-                "\n".join(f"- {m}" for m in fresh), level="high", summary="\n".join(f"- {m}" for m in fresh),
-                kind="emergency")
+    for m in fresh:   # one message each: every one has its own next step
+        title, text = plain_alert(m, me)
+        key = (sbproblems.classify(m, me, "") or {}).get("key", "")
+        if sbproblems.asked(key, now):   # the agent's own question about it is with the owner already
+            continue
+        if not tell_main(cfg, title, text, f"{alert_key(m)}:{int(now // 86400)}", key):
+            deliver(cfg, title, text, level="high", summary=text, kind="emergency", about=m)
+        else:
+            told[alert_key(m)]["title"] = title
     sb.write_json(TOLD, told, mode=0o600)
     sb.take_digest()   # routine things: nobody is sent them (the dashboard's events have them)
+    if any(q.get("state") == "waiting" for q in (sb.read_json(os.path.join(sb.STATE_DIR, "requests.json"), {}) or {}).get(
+            "requests") or []):   # its path unit only starts it for new ones (sbadminrequests.req_sweep)
+        subprocess.run(["systemctl", "start", "--no-block", "sharedbox-requests.service"], check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if own:
         close_messages(own.pw_name, {alert_key(m) for m in alerts} | set(told))
 
 
-def tell_main(cfg, me, fresh):
+def tell_main(cfg, title, text, aid, key, kind="health"):
     """An emergency on a machine that isn't the main one: to the main one's inbox, or the owner's phone when that one is
     dead (sharedbox-recovery). False: nobody took it, or this is the main machine."""
     import sbfed
     if sbfed.role(cfg) == "primary":
         return False
-    first = plain(fresh[0])
-    req = {"id": alert_key(fresh[0]), "title": f"{me}: {first}", "text": "\n".join(f"- {m}" for m in fresh)}
+    req = {"id": aid, "title": title, "text": text, "problem": key, "kind": kind}
     try:
         return subprocess.run([os.path.join(sb.LIB_DIR, "sharedbox-recovery"), "emergency"], input=json.dumps(req),
                               text=True, stdout=subprocess.DEVNULL, timeout=120).returncode == 0
@@ -888,6 +955,10 @@ def close_messages(owner, current, root=None, as_root=True):
         if m["id"] in done or m.get("from") != sbmsg.SYSTEM_SENDER or brief.get("via") != "sharedbox-health":
             continue
         lines = re.findall(r"^- (.+)$", str(brief.get("context") or ""), re.M)
+        if brief.get("alert"):
+            if alert_key(str(brief["alert"])) not in current:
+                over.append(m["id"])
+            continue
         still = [ln for ln in lines if alert_key(ln) in current and "the box restarted by itself" not in ln]
         if REPORT.search(str(m.get("title"))) or "ALERT:" in str(m.get("title")) and lines and not still:
             over.append(m["id"])

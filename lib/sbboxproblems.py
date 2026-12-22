@@ -92,7 +92,7 @@ def problem_start(req):
         return {"ok": False, "error": "bad request"}
     names = {*sb.boxes(CFG), me_box()}
     p = dict(p, on=[m for m in p.get("on") or [] if m in names], seen_on=[m for m in p.get("seen_on") or [] if m in names])
-    if me_box() in p["on"] and p["kind"] != "note" and req.get("asked") is not True:
+    if me_box() in p["on"] and p["kind"] in sbproblems.UNFIT and req.get("asked") is not True:
         return {"ok": False, "error": "this machine has the problem itself"}
     try:
         text = sbproblems.render(p)
@@ -214,13 +214,13 @@ def problems_tick(now=None):
 
 def hand_over(p, room, before=()):
     """Start the thread on the first machine that can, first the ones where it has a thread already (`before`). When
-    every machine has the problem, none may run its agent by itself: the owner is asked, once."""
+    every machine's own disk is the problem, none may run the agent by itself: the owner is asked, once."""
     everywhere = {*sb.boxes(CFG), me_box()}
-    if p["kind"] != "note" and everywhere <= set(p["on"]):   # only root knows whether it asked before
+    if p["kind"] in sbproblems.UNFIT and everywhere <= set(p["on"]):   # only root knows whether it asked before
         problem_ask({"key": p["key"], "on": me_box(), "text":
-                     f"{'Every machine has' if len(everywhere) > 1 else 'Your only machine has'} the same problem: "
-                     f"{sbproblems.LABELS[p['kind']]}. An agent would have to work on a machine that has it. Should one "
-                     f"start anyway? Tell any agent \"box problems start {p['key'][:6]}\"."})
+                     f"{'Every machine of yours has' if len(everywhere) > 1 else 'Your machine has'} a disk problem: "
+                     f"{sbproblems.LABELS[p['kind']]}. No agent works on it yet, because it would have to use that disk. "
+                     "To let one try, tell any agent: start on the disk problem anyway."})
         return {"ok": True, "started": "", "why": "every machine has it: waiting for your yes"}
     why = "no machine without the problem answers now"
     for m in sorted(sbproblems.machines_for(p, room), key=lambda m: m not in before):

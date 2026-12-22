@@ -19,6 +19,7 @@ import sbmsg  # noqa: E402
 import sbproblems as P  # noqa: E402
 
 BOXES = {"birchbox": "100.64.0.1", "oakbox": "100.64.0.2", "elmbox": "100.64.0.3"}
+FULL = "disk almost full: 3% free on /"
 BACKUPS = "backups have stopped: nothing saved for 3 days"
 
 
@@ -126,11 +127,16 @@ class Threads(unittest.TestCase):
         self.assertEqual(self.t3, [])
         self.assertLessEqual(set(self.asked), {"elmbox"})
 
-    def test_when_every_machine_has_it_the_owner_is_asked_and_nothing_starts(self):
+    def test_a_problem_every_machine_has_still_gets_its_agent(self):
         self.has({m: entries(BACKUPS, m, self.now) for m in BOXES})
+        self.assertEqual((self.tick()["machine"], self.asked), ("oakbox", []))
+
+    def test_when_every_disk_is_bad_the_owner_is_asked_and_nothing_starts(self):
+        key = "ab" * 8   # the same key everywhere: a problem merge() put together
+        rows = {m: [dict(entries(FULL, m, self.now)[0], key=key)] for m in BOXES}
+        self.has(rows)
         self.assertEqual(self.tick()["started"], "")
         self.assertEqual(([r["op"] for r in self.asked], self.remote, self.t3), (["ask"], [], []))
-        key = self.asked[0]["key"]
         with contextlib.redirect_stdout(io.StringIO()):   # the owner said yes
             self.b.cmd_problems(types.SimpleNamespace(op="start", key=key[:6], text=[], json=False, here=False, result=None))
         self.assertEqual(len(self.remote), 1)
@@ -142,7 +148,7 @@ class Threads(unittest.TestCase):
             self.assertEqual(self.tick()["started"], "")
 
     def test_the_broken_machine_itself_says_no(self):
-        p = next(iter(P.merge({"birchbox": entries(BACKUPS, "birchbox", self.now)}).values()))
+        p = next(iter(P.merge({"birchbox": entries(FULL, "birchbox", self.now)}).values()))
         self.assertFalse(self.b.problem_start({"problem": p})["ok"])
         self.assertFalse(self.b.problem_start({"problem": dict(p, key="../../etc")})["ok"])
         self.assertEqual(self.t3, [])
@@ -179,17 +185,20 @@ class Asking(unittest.TestCase):
         d = tempfile.mkdtemp(dir=sbtestenv.TMP)
         with mock.patch.object(a, "ASKED", os.path.join(d, "asked.json")), \
                 mock.patch.object(sb, "owner_account", lambda c: types.SimpleNamespace(pw_name="ada")), \
-                mock.patch.object(sbmsg, "deliver_system", lambda to, title, brief, **k: sent.append((to, brief["context"]))):
+                mock.patch.object(sbmsg, "deliver_system", lambda to, title, brief, **k: sent.append((title, brief["context"]))):
             on = {"PROBLEM_AGENT": "on", "BOX_ROLE": "primary"}
-            req = {"key": "ab" * 8, "text": "Order a disk? password=hunter2222 " + "x " * 600, "on": "oakbox"}
+            req = {"key": "ab" * 8, "text": "The disk in oakbox is failing, password=hunter2222. " + "Tell any agent: order it. " * 60, "on": "oakbox"}
             self.assertFalse(a.ask_owner({}, req)["ok"])
             self.assertFalse(a.ask_owner(dict(on, BOX_ROLE="secondary"), req)["ok"])
             self.assertFalse(a.ask_owner(on, dict(req, key="x"))["ok"])
+            for hard in ("Run `box clean`. Then wait.", "The unit failed. Edit /etc/fstab now.", "Disk?"):
+                self.assertIn("everyday words", a.ask_owner(on, dict(req, text=hard))["error"])
             self.assertTrue(a.ask_owner(on, req)["sent"])
-            self.assertFalse(a.ask_owner(on, dict(req, text="again"))["sent"])
+            self.assertFalse(a.ask_owner(on, dict(req, text="It is still failing. Tell any agent: order it."))["sent"])
         self.assertEqual(len(sent), 1)
         self.assertNotIn("hunter2222", sent[0][1])
         self.assertLessEqual(len(sent[0][1]), a.ASK_MAX)
+        self.assertTrue(sent[0][0].startswith("The disk in oakbox is failing"))
 
 
 class Shipped(unittest.TestCase):

@@ -191,6 +191,62 @@ class RequestAgent(RequestLoop):
         self.assertEqual(self.text("I need a database")["state"], "done")
         self.assertEqual(self.installs, [(["postgresql"], "ada")])
 
+    def test_with_the_problem_agent_on_only_a_real_question_reaches_the_owner(self):
+        asked, on = [], {"PROBLEM_AGENT": "on"}
+        self.addCleanup(setattr, adm, "ask_the_owner", adm.ask_the_owner)
+        adm.ask_the_owner = lambda cfg, r, text: asked.append(text) or True
+        self.addCleanup(setattr, adm, "req_near", adm.req_near)
+        adm.req_near = lambda names: "- p7zip: 7-Zip"
+        worker = self.run_worker
+        self.run_worker = lambda **k: worker(**dict(k, **on))
+        turns = []
+
+        def review(*answers):
+            left = list(answers)
+            self.ag.review = lambda cfg, rec: turns.append(rec) or (dict({"reason": "because", "summary": "s", "commands": [],
+                                                                         "packages": [], "owner_about": ""}, **left.pop(0)), "")
+        review({"decision": "ask_owner"}, {"decision": "decline"})          # unsure isn't a reason to ask
+        self.assertEqual((self.text()["state"], len(turns), asked), ("declined", 2, []))
+        review({"decision": "do", "packages": ["sudo"]}, {"decision": "do", "packages": ["postgresql"]})   # another way
+        self.assertEqual((self.text()["state"], self.installs, asked), ("done", [(["postgresql"], "ada")], []))
+        review({"decision": "ask_owner", "owner_about": "money", "summary": "ada wants a paid tool, 5 dollars a month"})
+        r = self.text()
+        self.assertEqual((r["state"], asked), ("waiting", ["ada wants a paid tool, 5 dollars a month"]))
+        worker(**on)                                                         # asked once, not every hour
+        self.assertEqual(len(asked), 1)
+        adm.req_update(lambda db: db["requests"][r["id"]].update(asked=int(time.time()) - 15 * 86400))
+        worker(**on)                                                         # nobody answered: it closes
+        self.assertEqual(adm.req_db()["requests"][r["id"]]["state"], "declined")
+        review({"decision": "do", "packages": ["postgresql"]})               # a name nixpkgs doesn't have: the agent finds it
+        rid = self.put("new", "postgresql-full")
+        worker(**on)
+        self.assertEqual((adm.req_db()["requests"][rid]["state"], turns[-1]["near"]), ("done", "- p7zip: 7-Zip"))
+        self.assertEqual((self.owner_mail, self.mails), ([], []))
+
+    def test_what_waited_under_the_old_rules_is_decided_and_doubles_close(self):
+        on = {"PROBLEM_AGENT": "on"}
+        for n in (1, 2):
+            adm.req_update(lambda db, n=n: db["requests"].__setitem__(f"ada-{n}", dict(
+                id=f"ada-{n}", user="ada", kind="install", packages=["postgresql"], ts=int(time.time()) - 9 * 86400 + n,
+                state="waiting", reason="the request agent asks you: x")))
+        self.run_worker(**on)
+        self.assertEqual([adm.req_db()["requests"][f"ada-{n}"]["state"] for n in (1, 2)], ["done", "installed"])
+        self.assertEqual(len(self.installs), 1)
+
+    def test_what_didnt_work_is_tried_again_then_told_to_the_asker_never_to_the_owner(self):
+        on, self.install_result = {"PROBLEM_AGENT": "on"}, (False, "no network")
+        rid = self.put("new", "postgresql")
+        for n in range(len(adm.RETRY_S)):
+            self.run_worker(**on)
+            r = adm.req_db()["requests"][rid]
+            self.assertEqual((r["state"], r["tries"], len(self.installs)), ("waiting", n + 1, n + 1))
+            self.run_worker(**on)                                            # not before its time
+            self.assertEqual(len(self.installs), n + 1)
+            adm.req_update(lambda db: db["requests"][rid].update(retry=1))
+        self.run_worker(**on)
+        self.assertEqual(adm.req_db()["requests"][rid]["state"], "declined")
+        self.assertEqual(self.owner_mail, [])
+
     def test_daily_cap(self):
         self.answer("decline")
         self.run_worker(REQUEST_AGENT="yes", REQUEST_AGENT_DAILY="1")
