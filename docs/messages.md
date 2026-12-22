@@ -10,13 +10,41 @@ happened, what they have to do, and one step. It never has a command, a file nam
 |---|---|
 | The main machine is off for 40 minutes | "birchbox went off at 14:02 and didn't come back by itself. Press its power button, and check that its power and network cables are in." |
 | Another machine is off for 2 hours, and an agent couldn't bring it back | The same |
-| An agent looked into a problem and only a person can decide: a new disk, money, who may get in, deleting something. Once a month per problem at most | "The disk in oakbox is failing. It needs a new one, about 60 dollars. Tell any agent: order it." |
+| An agent found that only a person can decide or act: a drive that is dying, signs of a break-in, a full disk where only the owner's own things are left to delete, money, a domain that ran out, who may get in. It asks at once, once a month per problem at most | "The disk in oakbox is failing. It needs a new one, about 60 dollars. Tell any agent: order it." |
 | A request that costs money, gives a friend access, deletes something or is a real risk. Asked once; unanswered for 14 days it closes | "bob asks for something: he wants a paid tool, 5 dollars a month. Tell any agent: yes or no to bob's request." |
-| An emergency that is still there 12 hours after it began, and no agent asked about it: a full or failing disk, no backup for a day, a failed test restore, a hole being attacked, the public site's free places used up. Once a week while it lasts | "oakbox is almost out of disk space. An agent couldn't free enough by itself. Tell any agent: show me what takes the most space on oakbox. Then say what may go." |
+| An emergency no agent solves (the next table says how soon) | "oakbox is almost out of disk space. No agent could start on it. Tell any agent: show me what takes the most space on oakbox. Then say what may go." |
 | A machine has the same start-up trouble for more than 3 days in a row | "oakbox may not start again after its next restart. Agents tried for 3 days and couldn't fix it. Tell any agent: what does oakbox need from me?" |
 
 When the main machine is dead and a standby is chosen (`box problems standby NAME`), the first and the emergency ones go
 to the phone from there, once per outage.
+
+## How soon the owner hears of an emergency
+
+An emergency is: signs of a break-in, a failing or full disk, no backup for a day, a failed test restore, a security hole
+being attacked, the public site's free places used up, a domain about to run out. Each machine looks once an hour; an
+agent starts within ten minutes after that.
+
+| What happens | The owner hears |
+|---|---|
+| The agent sees that only a person can act | At once: its own question, one step |
+| No agent can start: every machine refuses, or its own disk is the problem everywhere | 1 hour after it was noticed |
+| The agent fails, stops halfway, or says it isn't something it can fix | At the next pass, within 10 minutes; a thread that stopped without a word counts after 15 minutes |
+| The agent has been at it for 4 hours, or said "fixed" and it is still there 2 hours later | At the next pass |
+| The main machine doesn't read the lists, so nothing can start at all | 2 hours after it was noticed, from the machine itself |
+| The agent found a false alarm | Never; `box problems` shows what it said |
+
+Each case, by example:
+- **A drive that says it is dying:** the agent checks that a recent backup exists and asks for a new drive, within the first
+  minutes. The agent runs on another machine, never on that drive.
+- **Signs of a break-in:** the agent only looks, changes nothing, and asks at once unless it can show it's a false alarm.
+- **A full disk:** the agent runs the normal cleanup. If that isn't enough it asks at once which big thing may go.
+- **A domain that runs out:** noticed 10 days ahead (registrars renew by themselves before that); the owner renews it where
+  they bought it.
+- **A payment or subscription that ended:** treehouse can't see accounts at other companies. It notices the result: agents
+  of that subscription fail to start or stop, which for an emergency is one of the rows above. Without an emergency nothing
+  is sent.
+
+One problem is one message, whoever sends it, until it is over and happens again.
 
 ## An agent
 
@@ -24,7 +52,7 @@ to the phone from there, once per outage.
 |---|---|
 | Security findings, one problem per cause, whatever the count | A thread of its own (`lib/sbproblems.py`) |
 | A failed service, one of the owner's servers that keeps failing, updates that fail, coding agents that don't update, critical holes an update closes, a disk getting full, three restarts by itself in 14 days, three alike `box issue` notes in 14 days | The same |
-| The emergencies above, in the first 12 hours | The same, first in line |
+| The emergencies above, until one of those rows applies | The same, first in line |
 | A machine that started in a fallback mode, wouldn't start again, held its restart, or has a broken recovery path; another machine that is off, in the first 2 hours | The "Machine trouble" thread |
 | Crashes in treehouse itself | The "Crashes on ..." thread |
 | Every `box request` | The request agent decides: installs it, finds another way, or says what the asker can do. What didn't work is tried again after 1, 6 and 24 hours |
@@ -40,3 +68,26 @@ it is on the dashboard, in `box problems` or in the logs. Messages about somethi
 The test alert, the test email, the Telegram test, and the note a machine sends while it is being moved to NixOS.
 Messages from other people (`box msg`) aren't treehouse's own. Friends get one email before a project of theirs is
 archived.
+
+## What the security check no longer reports, and what that misses
+
+Fewer findings must not hide a real one. These rules were removed or narrowed, each with what it would miss now:
+
+| Rule | Now | What it would miss |
+|---|---|---|
+| Changed files in `/etc` (sign-in, sudo, services) | Not reported when the file is the one the NixOS configuration made | A change made through the configuration in `/etc/nixos` itself. Only root can do that |
+| Passwordless sudo | Not reported when it's in the configuration | The same |
+| Files removed from `/etc` since the last check | Removed | Somebody deleting a hardening file. What it did is still checked directly for sshd and the kernel, not for others |
+| Setuid programs in another system's files | One finding per copy, and none when a root-only folder above keeps every account out | A planted setuid file inside such a closed folder: only root can run it there. Once the folder is opened it shows as the copy |
+| Setuid files owned by an ordinary account | Removed | One account's program that lets others act as that account |
+| Setuid files on a `nosuid` mount | Not searched (as before) | Nothing: setuid does nothing there |
+| World-writable files | Not reported: in other systems' files, behind a root-only folder, empty `.lock` files, files in `/srv` that belong to an ordinary account | A server in `/srv` whose own files any account can change |
+| Programs running from a temp folder | Only after 12 hours | Malware there that runs for less. Memory-only programs, reverse shells and new setuid files still count at once |
+| Memory-only programs | Not `runc` and `crun`, the container starters | Malware that takes exactly those names |
+| Miners | By program name only, not anywhere in the command line | A renamed miner; its connection to a mining port still counts |
+| Connections to ports known from mining and chat bots | Not on this machine, the local network or Tailscale | One machine at home controlling another through such a port |
+| New SSH keys | Not on friends' accounts | Somebody adding a key to a friend's account to keep access to it |
+| `AllowGroups` missing in sshd | Only when a service account has a key that opens a shell | Nothing by itself: accounts still need a key |
+| Root sign-in by key, 6 sign-in attempts (passwords off) | Removed (were "low") | Nothing with passwords off; a new key for root still counts |
+| Crash dumps of setuid programs | Only when every account can read them | Nothing: the other value lets only root read them |
+| Automatic updates off | Only when nobody updated for 14 days | Fixes that wait for up to two weeks |

@@ -758,6 +758,60 @@ def cloudflare_usage(cfg):
     return out
 
 
+DOMAIN = os.path.join(sb.STATE_DIR, "domain.json")   # {"name", "checked", "expires"}
+DOMAIN_SOON = 10 * 86400   # registrars renew by themselves before this; what is left then won't
+
+
+def domain_problem(cfg, now=None, fetch=None):
+    """The public site's domain is about to run out (nobody paid). Asked once a day on the main machine, from the
+    registry itself (RDAP, found through IANA's list), which knows the domain already."""
+    import sbfed
+    import urllib.parse
+    now = now or time.time()
+    host = urllib.parse.urlsplit(str(cfg.get("PUBLIC_URL") or "")).hostname or ""
+    if host.count(".") < 1 or host.endswith(".ts.net") or sbfed.role(cfg) != "primary":
+        return []
+    st = sb.read_json(DOMAIN, {}) or {}
+    if st.get("host") != host or now - float(st.get("checked") or 0) > 86400:
+        name, ends = domain_ends(host, fetch or fetch_json)
+        st = {"host": host, "checked": int(now), "name": name or st.get("name"), "expires": ends or (
+            st.get("expires") if st.get("host") == host else 0)}
+        sb.write_json(DOMAIN, st, mode=0o600)
+    if not st.get("expires") or st["expires"] - now > DOMAIN_SOON:
+        return []
+    day = time.strftime("%Y-%m-%d", time.localtime(st["expires"]))
+    return [("red", f"the domain {st['name']} {'has run out' if st['expires'] < now else 'runs out'} ({day})")]
+
+
+def fetch_json(url):
+    import urllib.request
+    with urllib.request.urlopen(urllib.request.Request(url, headers={"Accept": "application/rdap+json, application/json"}),
+                                timeout=15) as r:
+        return json.loads(r.read(2 << 20))
+
+
+def domain_ends(host, fetch):
+    """(domain, when it runs out) from its registry, ("", 0) when that can't be found out."""
+    import datetime
+    try:
+        tlds = {t: urls for ts, urls in fetch("https://data.iana.org/rdap/dns.json")["services"] for t in ts}
+    except Exception:  # noqa: BLE001 - no network, another format: asked again tomorrow
+        return "", 0
+    parts = host.split(".")
+    for n in range(2, min(len(parts), 4) + 1):   # example.net, then example.co.uk
+        name = ".".join(parts[-n:])
+        urls = [u for u in tlds.get(parts[-1]) or [] if str(u).startswith("https://")]
+        if not urls:
+            return "", 0
+        try:
+            events = fetch(f"{urls[0].rstrip('/')}/domain/{name}").get("events") or []
+            ends = next(e["eventDate"] for e in events if e.get("eventAction") == "expiration")
+            return name, int(datetime.datetime.fromisoformat(ends.replace("Z", "+00:00")).timestamp())
+        except Exception:  # noqa: BLE001 - not the registered name, or the registry doesn't say
+            continue
+    return "", 0
+
+
 VOLATILE_ALERTS = ("disk almost full", "at this week's rate the disk fills", "Cloudflare usage")
 
 
@@ -778,6 +832,7 @@ def cmd_check(cfg, a):
     if stale and stale > 30:
         urgent.append(("red", "metrics sampling has stopped (no new sample for over 30 minutes)"))
     urgent += cloudflare_usage(cfg)
+    urgent += domain_problem(cfg)
     if a.send and sb.problem_agent(cfg):
         note_problems(cfg, for_agent(cfg, g, urgent, problems(cfg, g, [])), g, time.time(), findings + deep_findings(au))
         return
@@ -823,7 +878,7 @@ TOLD_GONE = 86400        # one that comes back within a day of going away is the
 REPORT = re.compile(r"weekly health:|daily digest:")   # messages that ask nothing of anyone
 
 
-GRACE = 12 * 3600        # how long an agent has for an emergency before the owner hears of it
+ALONE = 2 * 3600         # nobody read this machine's list for this long: no agent can start, so this check tells the owner
 AGENT_TOO = re.compile(r"disk getting full|coding agent|the nightly security check of installed tools|no metrics recorded")
 
 
@@ -849,33 +904,11 @@ def deep_findings(au):
     return [f for f in last.get("findings") or [] if f["id"] not in have and sbaudit.still_there(f)]
 
 
-def plain_alert(alert, machine):
-    """An emergency in everyday words: (title, what happened and the one thing to do). An agent has tried already."""
-    import sbproblems
-    kind = (sbproblems.classify(alert, machine, "") or {}).get("kind", "")
-    a_disk = "The disk may stop working any day. "
-    what, do = {
-        "disk-full": ("is almost out of disk space", "An agent couldn't free enough by itself. Tell any agent: show me what "
-                      f"takes the most space on {machine}. Then say what may go."),
-        "disk-errors": ("has a disk with errors", a_disk + f"Tell any agent: which new disk does {machine} need? Then order it."),
-        "disk-health": ("has a disk that says it is failing", a_disk + f"Tell any agent: which new disk does {machine} need? "
-                        "Then order it."),
-        "backups": ("has had no backup for over a day", "An agent couldn't fix it by itself. Check that the drive or machine "
-                    f"that keeps the backups is plugged in. Then tell any agent: fix the backups on {machine}."),
-        "backup-test": ("has backups that may not work", "An agent couldn't fix it by itself. Tell any agent: fix the backups "
-                        f"on {machine}."),
-        "exploited": ("has a program with a security hole that is being attacked", "An agent couldn't close it. Tell any "
-                      f"agent: remove the program with the security hole from {machine}."),
-        "cloudflare": ("has almost all free places on the public site in use", "Nothing is charged, but new people can't get "
-                       "in once it is full. Tell any agent who may lose access."),
-    }.get(kind, ("has a problem an agent couldn't fix", f"Tell any agent: look at the problem on {machine}."))
-    return f"{machine} {what}", f"{machine} {what}. {do}"
-
-
 def note_problems(cfg, alerts, g, now, findings=()):
     """The hourly check with the problem agent on: this machine's list of problems for the owner's agent, and messages
-    about what is over marked done. The owner hears only of an emergency that is still there after GRACE, when no agent
-    fixed it or asked them."""
+    about what is over marked done. Who tells the owner of an emergency: its agent, at once, when only a person can act;
+    the main machine's pass when no agent starts, or it fails (sbproblems.for_owner); this check as the last resort, when
+    that pass doesn't run (ALONE)."""
     import sbfed
     import sbproblems
     boxes = sb.boxes(cfg)
@@ -886,7 +919,7 @@ def note_problems(cfg, alerts, g, now, findings=()):
     known = {p["key"]: p for p in (sb.read_json(sbproblems.LIST, {}) or {}).get("problems") or [] if sbproblems.valid(p)}
     seen = sbproblems.health_seen(alerts, me, own.pw_name if own else "", now,
                                   (g.get("last_boot") or {}).get("boot_ts") or 0, names)
-    seen += sbproblems.findings_seen(findings, now)
+    seen += sbproblems.findings_seen(findings, now, me)
     seen += sbproblems.notes_seen(sb.read_issues(now - sbproblems.EVENT_DAYS * 86400), known, now, names)
     d = os.path.dirname(sbproblems.LIST)
     os.makedirs(d, mode=0o750, exist_ok=True)
@@ -902,18 +935,26 @@ def note_problems(cfg, alerts, g, now, findings=()):
             tell_main(cfg, v["title"], "", "", "", kind="over")
     told = {k: v for k, v in told.items() if now - v["seen"] < TOLD_GONE}
     fresh = []
+    read = sb.read_json(os.path.join(own.pw_dir, sbproblems.SEEN_REL), {}) if own else {}
+    read = read.get("ts") if isinstance(read, dict) and isinstance(read.get("ts"), int) else 0
+    alerts = [m for m in alerts if not m.startswith("couldn't check")] \
+        + [f"signs of a break-in: {f['title']}" for f in findings if f["id"].split(":")[0] in sbproblems.BREAK_IN]
     for m in alerts:
-        if not sb.EMERGENCY_RE.search(m) or m.startswith("couldn't check"):
+        kind = (sbproblems.classify(m, me, "") or {}).get("kind", "")
+        kind = "break-in" if m.startswith("signs of a break-in: ") else kind
+        if kind not in sbproblems.URGENT or not (sb.EMERGENCY_RE.search(m) or kind in ("break-in", "domain")):
             continue
         t = told.setdefault(alert_key(m), {"sent": 0, "first": int(now)})
         t["seen"] = int(now)
-        if now - t.get("first", now) >= GRACE and now - t["sent"] > TOLD_AGAIN:
+        lasted = now - t.get("first", now)
+        if lasted >= ALONE and now - read >= ALONE and now - t["sent"] > TOLD_AGAIN:
             t["sent"] = int(now)
-            fresh.append(m)
-    for m in fresh:   # one message each: every one has its own next step
-        title, text = plain_alert(m, me)
-        key = (sbproblems.classify(m, me, "") or {}).get("key", "")
-        if sbproblems.asked(key, now):   # the agent's own question about it is with the owner already
+            fresh.append((m, kind, t["first"]))
+    for m, kind, first in fresh:   # one message each: every one has its own next step
+        title, text = sbproblems.plain(kind, me, "none")
+        key = sbproblems.key_of("break-in", me, next(f["id"].split(":")[0] for f in findings if f["title"] == m.partition(": ")[2])) \
+            if kind == "break-in" else sbproblems.classify(m, me, "")["key"]
+        if sbproblems.asked(key, now, first):   # the agent's own question about it is with the owner already
             continue
         if not tell_main(cfg, title, text, f"{alert_key(m)}:{int(now // 86400)}", key):
             deliver(cfg, title, text, level="high", summary=text, kind="emergency", about=m)

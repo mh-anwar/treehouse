@@ -220,7 +220,8 @@ class Health(unittest.TestCase):
         self.sent, self.closed, self.issues = [], [], []
         self.h.deliver = lambda cfg, subject, text, **kw: self.sent.append((text, kw["kind"]))
         self.h.close_messages = lambda owner, current: self.closed.append(current)
-        me = types.SimpleNamespace(pw_name="ada", pw_gid=os.getgid(), pw_uid=os.getuid())
+        me = types.SimpleNamespace(pw_name="ada", pw_gid=os.getgid(), pw_uid=os.getuid(), pw_dir=d)
+        self.home = d
         for obj, name, value in ((P, "LIST", os.path.join(d, "p", "list.json")), (sb, "DIGEST", os.path.join(d, "digest")),
                                  (sb, "owner_account", lambda cfg: me), (sb, "read_issues", lambda since: self.issues)):
             self.addCleanup(setattr, obj, name, getattr(obj, name))
@@ -237,16 +238,29 @@ class Health(unittest.TestCase):
         self.assertEqual(os.stat(P.LIST).st_mode & 0o777, 0o640)
         self.assertTrue(self.check([], NOW + HOUR)["backups"]["closed"])
 
-    def test_an_emergency_is_an_agents_first_then_said_once_in_everyday_words(self):
+    def read_by_the_main_machine(self, now):
+        path = os.path.join(self.home, P.SEEN_REL)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            json.dump({"ts": now}, f)
+
+    def test_while_the_main_machine_reads_the_list_this_check_says_nothing(self):
         for h in range(48):
-            self.check([FULL] if h % 3 else [], NOW + h * HOUR)
-            self.assertEqual(len(self.sent), h * HOUR >= self.h.GRACE + HOUR, h)
+            self.read_by_the_main_machine(NOW + h * HOUR - 600)
+            self.check([FULL], NOW + h * HOUR)
+        self.assertEqual(self.sent, [])
+
+    def test_when_nobody_reads_the_list_the_owner_hears_within_two_hours_once_in_everyday_words(self):
+        self.read_by_the_main_machine(NOW - 60)   # then never again
+        for h in range(48):
+            self.check([FULL] if h % 3 != 1 else [], NOW + h * HOUR)
+            self.assertEqual(len(self.sent), h >= 2, h)
         self.assertEqual([k for _, k in self.sent], ["emergency"])
         self.assertIn("almost out of disk space", self.sent[0][0])
         self.assertNotRegex(self.sent[0][0], r"`|sudo|/|%")
 
     def test_no_message_when_the_agent_asked_already(self):
-        path = os.path.join(tempfile.mkdtemp(), "asked.json")
+        path = os.path.join(tempfile.mkdtemp(), "asked.json")   # and nobody reads the list
         with mock.patch.object(P, "ASKED", path), mock.patch.object(self.h.socket, "gethostname", lambda: "birchbox"), \
                 mock.patch.object(sb, "boxes", lambda cfg: {}):
             with open(path, "w") as f:
@@ -254,6 +268,40 @@ class Health(unittest.TestCase):
             for h in range(20):
                 self.check([FULL], NOW + h * HOUR)
         self.assertEqual(self.sent, [])
+
+    def test_a_break_in_is_urgent_and_a_false_alarm_is_not_sent(self):
+        found = [{"id": "revshell:ada:bash", "sev": "high", "title": "shell with its input wired to a TCP connection (reverse shell)"}]
+        for h in range(4):
+            self.h.note_problems(self.cfg, [], {}, NOW + h * HOUR, found)
+        self.assertEqual([k for _, k in self.sent], ["emergency"])
+        self.assertIn("someone broke in", self.sent[0][0])
+        p = [q for q in sb.read_json(P.LIST, {})["problems"] if q["kind"] == "break-in"]
+        m = P.merge({"birchbox": p})
+        key = P.plan(m, [], NOW + 3 * HOUR)
+        self.assertEqual(m[key]["kind"], "break-in")
+        self.assertEqual(P.machines_for(m[key], {"birchbox": 9.0, "oakbox": 1.0}), ["oakbox"])
+        done = [{"key": key, "ts": NOW + HOUR, "result": "nothing", "done": NOW + HOUR}]
+        self.assertEqual((P.for_owner(m, done, NOW + 9 * HOUR), P.plan(m, done, NOW + 9 * DAY)), ([], ""))
+
+    def test_a_domain_nobody_renews_is_told_from_the_registry(self):
+        asked = []
+
+        def fetch(url, ends=NOW + 5 * DAY):
+            asked.append(url)
+            if "iana" in url:
+                return {"services": [[["net"], ["https://rdap.example/"]]]}
+            if not url.endswith("/example.net"):
+                raise OSError("404")
+            return {"events": [{"eventAction": "expiration", "eventDate": self.h.time.strftime("%Y-%m-%dT%H:%M:%SZ", self.h.time.gmtime(ends))}]}
+        cfg = dict(sb.DEFAULTS, PUBLIC_URL="https://box.example.net", BOX_ROLE="primary")
+        with mock.patch.object(self.h, "DOMAIN", os.path.join(self.home, "domain.json")):
+            got = self.h.domain_problem(cfg, NOW, fetch)
+            self.assertRegex(got[0][1], r"^the domain example\.net runs out")
+            self.h.domain_problem(cfg, NOW + HOUR, fetch)
+            self.assertEqual(len(asked), 2)                       # once a day
+            self.assertEqual(self.h.domain_problem(cfg, NOW + 2 * DAY, lambda u: fetch(u, NOW + 300 * DAY)), [])
+            self.assertEqual(self.h.domain_problem(dict(cfg, BOX_ROLE="secondary"), NOW, fetch), [])
+        self.assertEqual(P.classify(got[0][1], "birchbox", "ada")["kind"], "domain")
 
     def test_what_only_stood_in_a_report_goes_to_an_agent(self):
         g = {"failed_units": ["smartd.service", "sharedbox-web.service"]}

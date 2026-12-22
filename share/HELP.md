@@ -908,7 +908,8 @@ The owner gets a message only for an emergency, or for a decision only they can 
 "restarted by itself", and messages about something that is over are marked done.
 - `box problems`: needs you, being worked on, waiting, done lately; `--json`. `box status` has one line about it.
 - What the security check finds goes there too, one problem per cause. An emergency (a full or failing disk, no backup
-  for a day, a hole being attacked) is first in line. The owner hears of it only if it's still there 12 hours later.
+  for a day, a hole being attacked, signs of a break-in) is first in line. Its agent asks the owner at once when only a
+  person can act. The owner also hears when no agent could start for an hour, or the agent failed or gave up.
 - A machine that is off gets an agent first; the owner hears after two hours. Package requests are decided by an agent
   (`box help requests`): the owner is asked only about money, a friend's access, deleting something or a real risk.
 - At most 3 threads a day over all machines, and 3 more for emergencies; the same problem at most once a week, in the same thread, 3 times in all.

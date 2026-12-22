@@ -11,7 +11,7 @@ import time
 
 import sbcommon as sb
 import sbcrash
-from sbboxcore import CFG, HOME, fed_peers, fed_remote_json, fmt_ts, me_box, user_env
+from sbboxcore import CFG, HOME, fed_remote_json, fmt_ts, me_box, projects_peers, user_env
 from sbboxt3 import is_t3_owner
 
 TROUBLE_ALERTS = os.path.join(sb.STATE_DIR, "recovery", "alerts")
@@ -82,7 +82,7 @@ def machine_trouble(now=None):
     if tid:
         got = crash_t3("thread", "show", tid, "--json")
         th = got.get("thread") if isinstance(got, dict) else None
-        if not isinstance(th, dict) or th.get("archivedAt"):
+        if not isinstance(th, dict) or archived(th):
             tid = ""
     if tid:
         got = crash_t3("thread", "send", tid, msg, "--json")
@@ -162,17 +162,21 @@ def crash_t3(*args, timeout=120):
         return {"error": (r.stderr.strip().splitlines() or ["no answer"])[-1][:200]}
 
 
+def archived(th):
+    return bool(th.get("archived") or th.get("archivedAt"))   # `t3 thread show` says "archived"; older T3s the time
+
+
 def crash_thread(state, src):
     """The one "Crashes on <machine>" thread's id, or "" when there's none yet (or it was archived)."""
     tid = str(state.get("thread") or "")
     if tid:
         got = crash_t3("thread", "show", tid, "--json")
         th = got.get("thread") if isinstance(got, dict) else None
-        if isinstance(th, dict) and not th.get("archivedAt"):
+        if isinstance(th, dict) and not archived(th):
             return tid
     got = crash_t3("thread", "list", "--project", src, "--json")
     for th in got if isinstance(got, list) else []:
-        if isinstance(th, dict) and th.get("title") == sbcrash.thread_title(me_box()) and not th.get("archivedAt"):
+        if isinstance(th, dict) and th.get("title") == sbcrash.thread_title(me_box()) and not archived(th):
             return str(th.get("threadId") or "")
     return ""
 
@@ -203,8 +207,9 @@ def crash_tick(now=None):
             pass
         with open(os.path.join(fm["dir"], "incident.md")) as f:
             crash_store(f.read(200000))
-    for peer in sorted(fed_peers()):  # the person's other machines (only the owner reads their incidents)
-        got = fed_remote_json(peer, "box _portal crash-list", json.dumps({"links": view}), timeout=60)
+    # every other machine, asked now: the last link pass may be weeks old and say nobody answers
+    for peer, dest in sorted(projects_peers().items()):  # (only the owner reads their incidents)
+        got = fed_remote_json(dest, "box _portal crash-list", json.dumps({"links": view}), timeout=60)
         keys = set()
         for text in got.get("incidents") or [] if isinstance(got, dict) else []:
             if isinstance(text, str) and len(text) <= 200000:

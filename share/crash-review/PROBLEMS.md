@@ -60,7 +60,14 @@ You never:
 6. Only this machine's setup: repair it, with the undo written down first.
 7. Something in the owner's own project: don't change the project. Say what is wrong in the report, result `not-ours`.
 
-## When only a person can decide
+## When only a person can decide: ask at once
+
+As soon as you know that you can't fix it, ask; don't keep trying, and don't wait for a better moment. At once means the
+first minutes, before a long search, for:
+- a drive that reports errors or says it is failing. First check that a recent backup exists, then ask for a new one;
+- signs of a break-in (`kind: break-in`): look, change and delete nothing, and ask if it is real or you can't rule it out;
+- a full disk where `box clean` isn't enough: name the two or three biggest things that could go, and ask which;
+- a payment, a subscription or a domain that ran out.
 
 Hardware that must be replaced, money, who may get in, deleting something, or a fix that crosses a limit. In a normal
 month there is no such message, so first look for a way that needs nobody. The owner isn't technical and reads it on a
@@ -77,8 +84,10 @@ Only one is sent per problem, so put everything in it. Never use another way to 
 Write `<folder>/report.md`: **Verdict**, **Evidence**, **Fix** (what changed, the pull request), **Undo** (how to go
 back). Then always:
 
-    box problems done <key> "one plain sentence" --result fixed|not-ours|needs-owner
+    box problems done <key> "one plain sentence" --result fixed|nothing|not-ours|needs-owner
 
-`fixed`: it's gone, or a pull request fixes it. `needs-owner`: you asked. Then settle this thread (T3's
+`fixed`: it's gone, or a pull request fixes it. `nothing`: you checked, and it was a false alarm; say how you know.
+An emergency that you end with `not-ours`, that you leave without `done`, or that is still there two hours after
+`fixed`, goes to the owner by itself. `needs-owner`: you asked. Then settle this thread (T3's
 `t3_thread_organize`, action `settle`), except after `needs-owner`. If the problem comes back, the same thread gets it
 again.

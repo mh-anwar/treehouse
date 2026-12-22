@@ -43,7 +43,7 @@ class Threads(unittest.TestCase):
         for name, value in dict(
                 HOME=self.home, CFG=cfg, me_box=lambda: "birchbox", crash_source=lambda: "/src/treehouse",
                 projects_t3_add=lambda p, n: (True, ""), crash_t3=self.fake_t3, fed_remote_json=self.fake_ssh,
-                fed_peers=lambda: {m: ip for m, ip in BOXES.items() if m != "birchbox"},
+                projects_peers=lambda: {m: m for m in BOXES if m != "birchbox"},
                 is_t3_owner=lambda: True, rooms=lambda: {"birchbox": 1.0, "oakbox": 9.0, "elmbox": 4.0},
                 crash_state_path=lambda: "/nowhere", admin_request=self.fake_root).items():
             p = mock.patch.object(b, name, value)
@@ -125,21 +125,84 @@ class Threads(unittest.TestCase):
         self.answer = {"ok": False, "error": "no answer"}
         self.assertEqual([self.tick()["started"] for _ in range(2)], ["", ""])
         self.assertEqual(self.t3, [])
-        self.assertLessEqual(set(self.asked), {"elmbox"})
+        self.assertEqual(self.told(), [])   # it may be at work
 
     def test_a_problem_every_machine_has_still_gets_its_agent(self):
         self.has({m: entries(BACKUPS, m, self.now) for m in BOXES})
         self.assertEqual((self.tick()["machine"], self.asked), ("oakbox", []))
 
-    def test_when_every_disk_is_bad_the_owner_is_asked_and_nothing_starts(self):
+    def test_when_every_disk_is_bad_nothing_starts_and_the_owner_hears_within_the_hour(self):
         key = "ab" * 8   # the same key everywhere: a problem merge() put together
         rows = {m: [dict(entries(FULL, m, self.now)[0], key=key)] for m in BOXES}
         self.has(rows)
         self.assertEqual(self.tick()["started"], "")
-        self.assertEqual(([r["op"] for r in self.asked], self.remote, self.t3), (["ask"], [], []))
+        self.assertEqual(([(r["op"], r["why"]) for r in self.asked], self.remote, self.t3), ([("tell", "none")], [], []))
         with contextlib.redirect_stdout(io.StringIO()):   # the owner said yes
             self.b.cmd_problems(types.SimpleNamespace(op="start", key=key[:6], text=[], json=False, here=False, result=None))
         self.assertEqual(len(self.remote), 1)
+
+    def told(self):
+        return [(r["kind"], r["why"]) for r in self.asked if isinstance(r, dict) and r["op"] == "tell"]
+
+    def test_an_agent_that_never_starts_is_the_owners_after_an_hour(self):
+        self.answer = {"ok": False, "error": "T3 doesn't answer here"}
+        with mock.patch.object(self.b, "crash_source", lambda: ""):
+            for minute in range(0, 180, 10):
+                self.now = 1_800_000_000 + minute * 60
+                new = P.observe({}, P.health_seen([FULL], "oakbox", "ada", 1_800_000_000), 1_800_000_000)
+                self.has({"oakbox": list(new.values())})
+                self.asked = [r for r in self.asked if isinstance(r, dict)]
+                self.assertEqual(self.tick()["started"], "")
+                self.assertEqual(bool(self.told()), minute >= 60, minute)
+        self.assertEqual(set(self.told()), {("disk-full", "none")})
+
+    def test_an_agent_that_gives_up_is_the_owners_at_once(self):
+        self.has({"oakbox": entries(FULL, "oakbox", self.now)})
+        self.tick()
+        self.assertEqual(self.told(), [])                          # it works on it
+        m, run = self.remote[-1]
+        for how, want in (({"stopped": int(self.now)}, "stopped"), ({"result": "not-ours", "done": int(self.now)}, "stopped"),
+                          ({"result": "needs-owner", "done": int(self.now)}, "stopped")):
+            self.remote[-1], self.asked = (m, dict(run, **how)), []
+            self.tick()
+            self.assertEqual(self.told(), [("disk-full", want)], how)
+        for how in ({"result": "nothing"}, {"result": "fixed", "done": int(self.now)}):
+            self.remote[-1], self.asked = (m, dict(run, **how)), []
+            self.tick()
+            self.assertEqual(self.told(), [], how)
+        self.now += 3 * 3600                                       # "fixed", and still there
+        self.has({"oakbox": entries(FULL, "oakbox", self.now)})
+        self.tick()
+        self.assertEqual(self.told(), [("disk-full", "still")])
+        self.remote[-1], self.asked = (m, run), []                 # hours at it
+        self.now += 2 * 3600
+        self.tick()
+        self.assertEqual(self.told(), [("disk-full", "still")])
+
+    def test_what_isnt_urgent_never_reaches_the_owner(self):
+        self.has({"oakbox": entries("failed service: smartd.service", "oakbox", self.now)})
+        with mock.patch.object(self.b, "start_on", lambda *a, **k: {"ok": False, "error": "no"}):
+            self.now += 5 * 86400
+            self.tick()
+        self.assertEqual(self.asked, [])
+
+    def test_a_thread_that_stopped_without_an_end_is_noticed_and_sent_again_a_day_later(self):
+        p = next(iter(P.merge({"oakbox": entries(BACKUPS, "oakbox", self.now)}).values()))
+        self.b.problem_start({"problem": p})
+        when = self.b.datetime.datetime.fromtimestamp(self.now + 60, self.b.datetime.timezone.utc).isoformat()
+        for status, stopped in (("running", False), ("waiting", False), ("failed", True)):
+            self.now += 1000
+            with mock.patch.object(self.b, "crash_t3", lambda *a, **k: {"thread": {"status": status, "updatedAt": when}}):
+                self.assertEqual(bool(self.b.problem_list()["runs"][0].get("stopped")), stopped)
+        self.assertEqual(P.due(dict(p, last=self.now), self.b.my_runs(), self.now + 3600), (False, "quiet"))
+        self.assertEqual(P.due(dict(p, last=self.now), self.b.my_runs(), self.now + P.STOPPED_AGAIN), (True, ""))
+
+    def test_an_archived_thread_gets_a_new_one(self):
+        p = next(iter(P.merge({"oakbox": entries(BACKUPS, "oakbox", self.now)}).values()))
+        self.b.problem_start({"problem": p})
+        with mock.patch.object(self.b, "crash_t3", lambda *a, **k: self.t3.append(a) or (
+                {"thread": {"archived": True}} if a[1] == "show" else {"threadId": "t-2"})):
+            self.assertEqual(self.b.problem_start({"problem": p})["thread"], "t-2")
 
     def test_a_silent_machine_keeps_its_runs_counted(self):
         self.has({"oakbox": entries(BACKUPS, "oakbox", self.now)})
@@ -199,6 +262,24 @@ class Asking(unittest.TestCase):
         self.assertNotIn("hunter2222", sent[0][1])
         self.assertLessEqual(len(sent[0][1]), a.ASK_MAX)
         self.assertTrue(sent[0][0].startswith("The disk in oakbox is failing"))
+
+
+    def test_the_owner_is_told_once_per_time_it_happens(self):
+        a, sent = importlib.import_module("sbadminproblems"), []
+        path = os.path.join(tempfile.mkdtemp(dir=sbtestenv.TMP), "asked.json")
+        now, on = 1_800_000_000, {"PROBLEM_AGENT": "on", "BOX_ROLE": "primary"}
+        req = {"key": "ab" * 8, "kind": "disk-health", "on": "oakbox", "why": "stopped", "since": now}
+        with mock.patch.object(a, "ASKED", path), mock.patch.object(P, "ASKED", path), mock.patch.object(sb, "boxes", lambda c: BOXES), \
+                mock.patch.object(sb, "owner_account", lambda c: types.SimpleNamespace(pw_name="ada")), \
+                mock.patch.object(sbmsg, "deliver_system", lambda to, title, brief, **k: sent.append(brief["context"])):
+            for t in (0, 600, 86400):
+                a.tell_owner(on, req, now + t)
+            self.assertEqual(len(sent), 1)
+            a.tell_owner(on, dict(req, since=now + 9 * 86400), now + 9 * 86400)   # fixed, and back days later
+            self.assertEqual(len(sent), 2)
+            for bad in (dict(req, kind="note"), dict(req, on="stranger"), dict(req, key="x")):
+                self.assertFalse(a.tell_owner(on, bad, now)["ok"])
+        self.assertIn("order it", sent[0])
 
 
 class Shipped(unittest.TestCase):

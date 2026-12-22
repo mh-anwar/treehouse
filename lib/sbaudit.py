@@ -485,14 +485,15 @@ class Audit:
             user = _uname(uid)
             label = f"pid {pid} ({user}): {cmd[:100] or exe}"
             base = os.path.basename(exe.replace(" (deleted)", ""))
-            if exe.startswith("/memfd:"):
+            if exe.startswith("/memfd:") and not re.match(r"/memfd:(runc_cloned|crun_cloned)", exe):   # containers' own
                 self.add(f"memfd:{user}:{base}", "high", "process running from memory only (fileless)", label,
                          "investigate, then sharedbox-admin kill USER")
             elif re.match(r"/(tmp|var/tmp|dev/shm|run/user/\d+)/", exe) and running_hours(pid) > TMP_HOURS:
                 # agents' builds and tests do this all day; what stays is worth a look
                 self.add(f"tmpexe:{user}:{base}", "medium", f"program running from a temp folder for hours: {base}",
                          f"{label} ({exe})", "find out what started it")
-            if MINERS.search(cmd) or MINERS.search(base):
+            if MINERS.search(base) or MINERS.search(os.path.basename(cmd.split(" ")[0])):   # not the arguments: a prompt or
+                # a search can name one
                 self.add(f"miner:{user}:{base}", "high", "crypto-miner process", label,
                          f"sharedbox-admin suspend {user}")
             if base in ("sh", "bash", "dash", "zsh", "python3", "perl", "nc", "ncat", "socat", "php"):
