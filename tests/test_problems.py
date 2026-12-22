@@ -278,6 +278,24 @@ class Health(unittest.TestCase):
                 sb.write_json(path, {"ts": 1, "rules": rules, "findings": [finding]})
                 self.assertEqual(len(self.h.deep_findings(now)), want)
 
+    def test_a_job_that_silently_stopped_is_one_problem(self):
+        d = tempfile.mkdtemp()
+        me = types.SimpleNamespace(pw_name="ada", pw_dir=d)
+        path = os.path.join(d, ".sharedbox", "boxes-state.json")
+        os.makedirs(os.path.dirname(path))
+        now = sb.time.time()
+        with mock.patch.object(sb, "STATE_DIR", d), mock.patch.object(self.h.sbaudit, "LAST", os.path.join(d, "last.json")), \
+                mock.patch.object(sb, "boxes", lambda c: {"birchbox": "", "oakbox": ""}), mock.patch.object(sb, "owner_account", lambda c: me):
+            self.assertEqual(self.h.stopped_jobs({}, now, 9 * HOUR), [])        # a new machine: nothing made yet
+            with open(path, "w") as f:
+                json.dump({"ts": now - 21 * DAY, "peers": {}}, f)               # the file is new, the job's own word isn't
+            got = self.h.stopped_jobs({}, now, 9 * HOUR)
+            self.assertEqual(len(got), 1)
+            self.assertIn("the list of the other machines", got[0])
+            self.assertEqual(self.h.stopped_jobs({}, now, HOUR), [])            # it was off: it catches up first
+        a, b = (P.health_seen(got, m, "ada", NOW)[0] for m in ("birchbox", "oakbox"))
+        self.assertEqual((a["kind"], a["key"]), ("job", b["key"]))
+
     def test_a_break_in_is_urgent_and_a_false_alarm_is_not_sent(self):
         found = [{"id": "revshell:ada:bash", "sev": "high", "title": "shell with its input wired to a TCP connection (reverse shell)"}]
         for h in range(4):

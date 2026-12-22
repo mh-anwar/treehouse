@@ -174,7 +174,7 @@ def fed_peers():
     """{box: ip} of this person's other machines that answer over SSH (from the last federation link pass)."""
     st = sb.read_json(FED_STATE, {}) or {}
     boxes = sb.boxes(CFG)
-    return {p: boxes.get(p, "") for p, v in (st.get("peers") or {}).items() if isinstance(v, dict) and v.get("ssh")}
+    return {p: boxes[p] for p, v in (st.get("peers") or {}).items() if p in boxes and isinstance(v, dict) and v.get("ssh")}
 
 
 def projects_peers():
