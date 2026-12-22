@@ -61,7 +61,8 @@ so a stable release is what ships; merging to main alone reaches no machine. Two
   people must notice (a feature removed, a new requirement, settings converted), minor for new features, patch
   for fixes only. Other pre-releases (`v2.1.0-rc1`) are never installed by themselves.
 - **Security (automatic, NixOS line).** `.github/workflows/security.yml`: the newest stable with newer packages only, as
-  the next patch version, after every VM test passed (docs/nixos.md, section 6). GitHub stops scheduled workflows after
+  the next patch version, after every VM test passed (docs/nixos.md, section 6). Off until the owner sets the
+  repository variable `SECURITY_RELEASES` to `on`; any other value stops it again. GitHub stops scheduled workflows after
   60 days without a commit in the repository.
 - Making a stable one: first bring main's packages up to date (`nix flake update nixpkgs`), since a
   release may not go back to older ones. `python3 .github/release.py notes <nightly tag>` prints every pull request since the last

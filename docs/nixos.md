@@ -363,7 +363,8 @@ treehouse releases (below). A machine on a commit deployed by hand only moves to
 the audit says so. An update that needs a restart (a new kernel) gets it in a night in which no agent is mid-turn
 for a while (`REBOOT_TIME`, up to 2 hours); otherwise it tries again the next night. The dashboard's "Update treehouse" button and `box friends update` run the same.
 
-**Security fixes** reach machines without anyone making a release. Every night `.github/workflows/security.yml` takes the
+**Security fixes** reach machines without anyone making a release, once the repository variable `SECURITY_RELEASES` is
+`on` (without it the workflow skips every job) and a first stable release exists. Every night `.github/workflows/security.yml` takes the
 newest stable release, updates only its nixpkgs to the newest NixOS channel, and releases that as the next patch version
 (`nixos-vX.Y.Z+1`) after every check of this flake (all VM tests: a bad version, a broken network, a crash, the rescue
 system, ...) passed on that exact commit. Unreleased work on main is never in it. It does so when the packages are a

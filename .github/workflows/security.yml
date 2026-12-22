@@ -14,7 +14,8 @@ concurrency:
   cancel-in-progress: false
 jobs:
   candidate:
-    if: github.repository_owner == 'mh-anwar'
+    # the owner's switch, off until it is set: gh variable set SECURITY_RELEASES --body on (or Settings > Variables)
+    if: vars.SECURITY_RELEASES == 'on'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -59,6 +60,7 @@ jobs:
           CHECK: ${{ matrix.check }}
   release:
     needs: [candidate, test]
+    if: needs.candidate.outputs.tag != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
