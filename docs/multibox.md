@@ -88,7 +88,7 @@ off for one account.
   variable that doesn't travel stay here.
 - **Learn, then move**: the first run stays here. In the background the same files run twice on another machine, and
   exit code, test counts and output are compared. Only a clean, faster result (copying included) lets that command move
-  to that machine, for 7 days, and only while the project's `.env` files and the servers it names here are unchanged.
+  to that machine, for 7 days.
   It goes there whenever that machine has 3 cores free, even when this one is idle too. A command that was only ever
   timed here while this machine was busy or its check queue full goes only when there is clearly more room there.
 - **The far side** (`sharedbox-route serve`, over the account's own SSH): the project at the same path, the same account
@@ -97,11 +97,15 @@ off for one account.
 - **Copying**: rsync into `~/.sharedbox/mirror/`, dependencies exactly as they are here, file times to the nanosecond (a copy last used for another
   worktree is compared by content and loses its caches); never `.env*`, keys, tokens or
   credential files, and only listed environment variables.
-- **What a comparison covers**: this command, these `.env` files, the names of the other files Git ignores, and the
-  servers named here. Another worktree without them is compared for itself. More than 4 MB of output isn't compared.
+- **What a comparison covers**: this command in every worktree of the project, as long as nothing is here that wasn't
+  there in a clean comparison: dependencies (lockfile and what is installed), scripts and tool settings, `.env` files,
+  other files Git ignores (by name, and by content where a check could read them), and for tests the servers named here.
+  Something new is compared once more and then known too. More than 4 MB of output isn't compared.
+- **Edits meanwhile** don't matter: the files the command saw are set aside right after it ends.
 - **When something goes wrong**: the far side writes the exit code down itself. Without it (machine gone, link cut, copy
   failed, stopped for memory) the command runs here. A command that fails there, or skips tests it
-  wasn't known to skip, runs here before its result is shown, until failures have matched twice.
+  wasn't known to skip, runs here before its result is shown, until failures have matched twice. A failure that says
+  something is missing always does, unless the same thing is known to be missing here.
 - **Files back**: only those the command changed; one that changed here meanwhile is kept and the other written next to
   it as `FILE.treehouse-remote`.
 

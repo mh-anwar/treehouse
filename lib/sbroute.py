@@ -62,10 +62,13 @@ BAD_DAYS = 7           # a command that gave another answer there isn't tried ag
 LOST_S = 3600          # one that got no answer there (busy, away, not set up) is tried again after this
 FAILS_AGREE = 2        # failing runs that matched before a failure there is believed without running it here
 COPY_MAX = 6 << 30     # a project bigger than this with its dependencies isn't copied
+SLOW_KBS = 4000        # a comparison's copying over a slow link (Wi-Fi) leaves room for everyone else on it
+COPY_MIN = 8.0         # seconds copying may take at least before the command runs here instead
 DISK_FREE = 0.15       # no new copy on a machine with less of its disk free
 SLOTS = 3              # copies of one project kept per machine, so several checks of it can run there at once
 ROOM = 3.0             # free (speed-weighted) cores that let a machine finish as soon as it did in the comparison
 SENT_LAG_S = 45        # work just sent somewhere isn't in that machine's load yet
+SLOW, TOO_BIG = "took too long", "the project is too big to copy"
 BUSY = "its copies of this project are busy"
 SERVE = os.environ.get("TREEHOUSE_ROUTE_SERVE") or "/usr/lib/sharedbox/sharedbox-route"   # (the variable: tests)
 
@@ -96,6 +99,17 @@ GENERATED = ("dist", "build", "generated", "__generated__", ".generated", "gen",
 SECRETS = (".env", ".env.*", "*.env", "*.pem", "*.key", "*.p12", "*.pfx", "*.jks", "*.keystore", "id_rsa*", "id_ed25519*",
            "id_ecdsa*", ".npmrc", ".netrc", ".pypirc", ".envrc", "credentials*", "*credentials.json",
            "service-account*.json", ".aws", ".ssh", ".gnupg", ".docker", ".kube")
+# what decides how a check behaves: dependencies as declared and as installed, scripts, and the tools' settings
+SETTINGS = ("package.json", "package-lock.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "yarn.lock", "bun.lock", "bun.lockb",
+            "tsconfig*.json", "jsconfig.json", "eslint.config.*", ".eslintrc*", ".eslintignore", "vite.config.*", "vitest*.config.*",
+            "vitest.workspace.*", "jest.config.*", "babel.config.*", ".babelrc*", ".mocharc*", "biome.json*", ".oxlintrc.json",
+            "next.config.*", "pyproject.toml", "setup.cfg", "tox.ini", "pytest.ini", "conftest.py", "ruff.toml", ".ruff.toml", "uv.lock",
+            "poetry.lock", "requirements*.txt", ".python-version", "Cargo.toml", "Cargo.lock", "rust-toolchain*", "clippy.toml",
+            ".clippy.toml", "go.mod", "go.sum", "go.work", ".gitignore")
+INSTALLED = ("node_modules/.pnpm/lock.yaml", "node_modules/.package-lock.json", "node_modules/.yarn-state.yml", ".venv/pyvenv.cfg")
+# ignored files a check could read: their contents count too, except in folders that tools fill with state and reports
+READABLE = re.compile(r"\.([cm]?[jt]sx?|json|ya?ml|toml|ini|cfg|py|rs|go|css|html|graphql|sql|csv)$")
+REPORTS = (".*", "coverage", "*report*", "test-results", "logs", "log", "tmp", "temp", "out", "cache", "*cache*", "*.log")
 SKIP_DIRS = {"node_modules", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".turbo",
              ".git", ".next", "target"}
 
@@ -129,7 +143,10 @@ def kind_of(argv, cwd=".", depth=0):
         extra = [a for a in rest[1:] if a != "--"]
         if any(a.startswith(("--watch", "--ui", "-w", "--workspace", "--filter", "-r")) for a in extra):
             return None
-        return script_kind(cwd, name, depth)
+        k = script_kind(cwd, name, depth)
+        if k is None and exe == "pnpm" and not run and name in BINS and name not in scripts_of(cwd):
+            return kind_of(["npx", *rest], cwd, depth)     # `pnpm vitest run x`: a program, not a script
+        return k
     if exe == "uv":
         rest = args[1:] if args[:1] == ["run"] else []
         while rest and rest[0] in ("--frozen", "--locked", "--no-sync", "-q", "--quiet"):
@@ -148,17 +165,28 @@ def kind_of(argv, cwd=".", depth=0):
     label = sbcheckq.classify(argv)
     if label in ("tsc", "tsgo"):
         return "pure"
+    if label == "playwright":      # needs the app's server and its browsers, which only exist here
+        return None
     return sbcheckq.kind(argv)
+
+
+BINS = ("vitest", "jest", "mocha", "eslint", "tsc", "tsgo", "biome", "oxlint")
+LINTS = re.compile(r"^(lint|typecheck|type-check|check-types|types)(:|$)")
+
+
+def scripts_of(cwd):
+    try:
+        with open(os.path.join(cwd, "package.json")) as f:
+            scripts = json.load(f).get("scripts")
+    except (OSError, ValueError, AttributeError):
+        return {}
+    return scripts if isinstance(scripts, dict) else {}
 
 
 def script_kind(cwd, name, depth=0):
     """The kind of a package.json script, from what it runs."""
-    try:
-        with open(os.path.join(cwd, "package.json")) as f:
-            scripts = json.load(f).get("scripts") or {}
-    except (OSError, ValueError, AttributeError):
-        return None
-    if depth > 4 or not isinstance(scripts, dict) or not isinstance(scripts.get(name), str):
+    scripts = scripts_of(cwd)
+    if depth > 4 or not isinstance(scripts.get(name), str):
         return None
     kinds = set()
     for text in [scripts[n] for n in ("pre" + name, name, "post" + name) if isinstance(scripts.get(n), str)]:
@@ -174,7 +202,10 @@ def script_kind(cwd, name, depth=0):
             if not words or "=" in words[0]:
                 return None
             tool = os.path.basename(words[0])
-            if tool in ("npm", "pnpm", "yarn", "bun", "npx", "bunx", "node", "cargo", "go", "python3", "python", "uv"):
+            if tool == "node" and len(words) == 2 and LINTS.match(name) and \
+                    re.match(r"^(\./)?[\w./-]*\b(check|lint)[\w-]*\.[cm]?js$", words[1]) and ".." not in words[1]:
+                kinds.add("pure")      # the project's own lint: `node scripts/check-imports.mjs`
+            elif tool in ("npm", "pnpm", "yarn", "bun", "npx", "bunx", "node", "cargo", "go", "python3", "python", "uv"):
                 kinds.add(kind_of(words, cwd, depth + 1))
             elif tool in ("biome", "oxlint", "ruff", "ty"):
                 kinds.add(kind_of(words, cwd, depth + 1))
@@ -225,20 +256,54 @@ def listening(procnet="/proc/net"):
     return out
 
 
-def surroundings(root, sub, ports=None):
-    """What the copy leaves out but a test could notice: .env files, the names of other files Git ignores (their contents
-    change with every report and log), and servers here that the project names by port.
-    Part of what a comparison vouches for; when it changes, the command is compared again."""
-    seen, envs = left_out(root), []
+def content(path, most=1 << 20):
+    try:
+        if os.path.isfile(path) and os.path.getsize(path) <= most:
+            with open(path, "rb") as f:
+                return hashlib.sha256(f.read()).hexdigest()
+        return str(os.path.getsize(path))
+    except OSError:
+        return "?"
+
+
+def left_out_contents(root, left):
+    """Contents of the files that aren't copied and that a check could read, one entry each (200 per folder)."""
+    out = []
+    for n in left:
+        if any(match(p, REPORTS) for p in n.rstrip("/").split("/")):
+            continue
+        files, todo = [], [n.rstrip("/")]
+        while todo and len(files) <= 200:
+            p = todo.pop()
+            full = os.path.join(root, p)
+            if os.path.isdir(full) and not os.path.islink(full):
+                with contextlib.suppress(OSError):
+                    todo += [f"{p}/{e}" for e in sorted(os.listdir(full)) if e not in SKIP_DIRS and not match(e, REPORTS)]
+            elif READABLE.search(p):
+                files.append(p)
+        out += [f"{p} {content(os.path.join(root, p))}" for p in files[:200]]
+    return out
+
+
+def surroundings(root, sub, kind="test", ports=None):
+    """What a comparison depended on besides the project's own files, one entry each. Settings: dependencies, scripts and
+    the tools' configuration (SETTINGS, INSTALLED). And what is here but not on the far side: .env files, other files Git
+    ignores by name (numbers in it don't count) and, where a check could read them, by content, and for tests the servers
+    here that the project names by port. A clean comparison holds for every worktree that has no others (known)."""
+    seen, envs = [re.sub(r"\d+", "#", n) for n in left_out(root) if not match(os.path.basename(n.rstrip("/")), SECRETS)], []
+    seen += left_out_contents(root, left_out(root))
     for d in sorted({root, os.path.join(root, sub)}):
+        seen += [f"{n} {content(os.path.join(d, n), 32 << 20)}" for n in INSTALLED if os.path.exists(os.path.join(d, n))]
         with contextlib.suppress(OSError):
             for e in sorted(os.scandir(d), key=lambda e: e.name):
+                if match(e.name, SETTINGS):
+                    seen.append(f"{os.path.relpath(e.path, root)} {content(e.path, 32 << 20)}")
                 if match(e.name, SECRETS):
                     st = e.stat(follow_symlinks=False)
-                    seen.append(f"{os.path.relpath(e.path, root)} {st.st_size} {st.st_mtime_ns}")
+                    seen.append(f"{os.path.relpath(e.path, root)} {content(e.path)}")
                     if stat.S_ISREG(st.st_mode) and ".env" in e.name:
                         envs.append(e.path)
-    ports = sorted(listening() if ports is None else ports)
+    ports = sorted(listening() if ports is None else ports) if kind == "test" else []
     if ports:
         rx = r"(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]):(" + "|".join(map(str, ports)) + r")\b"
         hits = git(root, "grep", "-hoIE", "--untracked", rx).decode(errors="replace").split()    # not the ignored files:
@@ -246,7 +311,13 @@ def surroundings(root, sub, ports=None):
             with contextlib.suppress(OSError), open(p, errors="replace") as f:
                 hits += [m.group(0) for m in re.finditer(rx, f.read(1 << 20))]
         seen += sorted({x.rsplit(":", 1)[1] for x in hits})
-    return hashlib.sha256("\n".join(seen).encode()).hexdigest()[:16]
+    out = sorted({hashlib.sha256(x.encode()).hexdigest()[:12] for x in seen})
+    return out if len(out) <= 500 else [hashlib.sha256("".join(out).encode()).hexdigest()[:12]]
+
+
+def known(around, seen):
+    """Whether everything in around was there when a comparison was clean."""
+    return isinstance(seen, list) and set(around) <= set(seen)
 
 
 def fingerprint(root):
@@ -289,6 +360,8 @@ OURS = re.compile(r"\[treehouse\] [^\n]*\n?")     # the check queue's notices: o
 COUNTS = re.compile(r"\b\d+ (passed|failed|skipped|todo|pending|ignored|filtered|xfailed|xpassed|errors?|warnings?|tests?|"
                     r"problems?|files?)\b|^(Ran \d+|OK\b|FAILED|ok\s|FAIL\b|PASS\b|--- (FAIL|SKIP)|FAIL:|ERROR:|"
                     r"(#|ℹ) (tests|pass|fail|skipped|todo|cancelled) )", re.I)
+MISSING = re.compile(r"cannot find|can't (find|resolve)|could not (find|resolve)|failed to (resolve|load)|unable to resolve|"
+                     r"no such file|does not exist|not found|ENOENT|ModuleNotFound|ImportError|unresolved import", re.I)
 SKIPPED = re.compile(r"\b(\d+) (?:skipped|todo|pending|ignored)\b|\bskipped=(\d+)|(?:#|ℹ) (?:skipped|todo) (\d+)", re.I)
 
 
@@ -322,6 +395,11 @@ class Tail:
 
     def text(self):
         return (CUT if self.cut else "") + b"".join(self.parts).decode(errors="replace")
+
+
+def missing(text):
+    """The lines that say something isn't there, as short hashes: a file the copy left out would show up as one."""
+    return sorted({hashlib.sha256(x.encode()).hexdigest()[:12] for x in lines_of(text) if MISSING.search(x)})
 
 
 def compare(kind, here, there):
@@ -431,14 +509,39 @@ def usual(rec):
 def usable(rec, machine, around, now):
     """Whether a comparison still vouches for this command on that machine."""
     m = (rec.get("machines") or {}).get(machine) or {}
-    return bool(m.get("clean") and m.get("around") == around and now - m.get("at", 0) < RECHECK_DAYS * 86400
+    return bool(m.get("clean") and known(around, m.get("around")) and now - m.get("at", 0) < RECHECK_DAYS * 86400
                 and m.get("s") and m["s"] <= FASTER * usual(rec))
 
 
 def tried(rec, machine, around, now):
     """Compared there not long ago with a bad or slow result: not worth trying again yet."""
     m = (rec.get("machines") or {}).get(machine) or {}
-    return bool(m.get("at") and m.get("around") == around and now - m["at"] < (LOST_S if m.get("lost") else BAD_DAYS * 86400))
+    if m.get("lost"):
+        return now - m["at"] < LOST_S
+    no = m.get("no") or {}
+    if no and now - no["at"] < BAD_DAYS * 86400 and known(no["around"], around):
+        return True       # with nothing more than this here, it already gave another answer
+    return bool(m.get("clean") and known(around, m.get("around")) and now - m["at"] < BAD_DAYS * 86400)
+
+
+def noted(old, new):
+    """A machine's record after another comparison. What was shown for one worktree stays when a second one, with things
+    around it that the first didn't have, gives another answer; without such things the command itself isn't dependable."""
+    old, new = dict(old or {}), dict(new)
+    if new.get("clean"):
+        seen = old.get("around") if new["at"] - old.get("at", 0) < RECHECK_DAYS * 86400 else None
+        if isinstance(seen, list):
+            new["around"] = sorted({*seen, *new["around"]})
+        if old.get("no") and not known(old["no"]["around"], new["around"]):
+            new["no"] = old["no"]
+        return new
+    if new.get("lost"):
+        return dict(old, clean=False, lost=True, at=new["at"], why=new["why"])
+    no = {"around": new["around"], "at": new["at"], "why": new["why"]}
+    if old.get("clean") and not known(new["around"], old.get("around")):
+        return dict(old, no=no)
+    new.pop("around")
+    return dict(new, no=no)
 
 
 def believe(kind, rec, exact, rc, text):
@@ -447,6 +550,8 @@ def believe(kind, rec, exact, rc, text):
         return f"it ended with {rc} there"
     if rc and rec.get("fails_agree", 0) < FAILS_AGREE:
         return "it failed there"
+    if rc and not set(missing(text)) <= set(rec.get("missing") or []):
+        return "something is missing there"
     n = skips(text) if kind == "test" else 0
     if n and n != (rec.get("skips") or {}).get(exact, 0):
         return "it skipped tests there"
@@ -471,11 +576,6 @@ class Job:
             self.name = re.sub(r"[^A-Za-z0-9._-]", "_", base)[:40] or "project"
             self.exact = self.digest(*argv)
             self.key = self.digest(*normal(argv))
-
-    def seen_as(self, around):
-        """A comparison counts for these surroundings only: a worktree without the main folder's .env has its own."""
-        self.key = self.digest(*normal(self.argv), around)
-        return self
 
     def digest(self, *parts):
         return hashlib.sha256("\0".join([self.project, self.sub, *parts]).encode()).hexdigest()[:16]
@@ -609,15 +709,16 @@ def die_with_parent():
 class Run:
     """One run on another machine: copy, run, collect. out(stream, bytes) gets the output as it comes."""
 
-    def __init__(self, job, machine, dest, copy_s, out=None, fresh=False, leave=()):
+    def __init__(self, job, machine, dest, copy_s, out=None, fresh=False, leave=(), src="", rules=()):
         self.job, self.machine, self.dest, self.copy_s = job, machine, dest, copy_s
         self.hidden, self.t0 = left_out(job.root), time.time()
         # leave: files that must be missing there (a comparison: what the run here has just written)
-        self.rules = [*(f"--exclude=/{glob_quote(n)}" for n in cargo_builds(job.root)),
+        self.src = src or job.root      # rules: made when src was set aside
+        self.rules = list(rules) or [*(f"--exclude=/{glob_quote(n)}" for n in cargo_builds(job.root)),
                       *filters(tracked_secrets(job.root), [*self.hidden, *leave])]
         self.out, self.fresh = out, fresh
         self.err = tempfile.TemporaryFile()
-        self.p = None
+        self.p, self.kbs = None, 0
 
     def far(self):
         self.err.seek(0)
@@ -686,19 +787,19 @@ class Run:
                 return d["rc"], text.text(), d["changed"]
 
     def rsync(self, *args, timeout):
-        argv = ["rsync", "-a", "-z", "--zc=lz4", "-e", shlex.join(ssh_argv(self.job.home)), *args]
+        argv = ["rsync", f"--bwlimit={self.kbs}", "-a", "-z", "--zc=lz4", "-e", shlex.join(ssh_argv(self.job.home)), *args]
         try:
             r = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                                timeout=timeout, preexec_fn=die_with_parent)
         except subprocess.TimeoutExpired:
-            raise Lost(f"copying to {self.machine} took too long") from None
+            raise Lost(f"copying to {self.machine} {SLOW}") from None
         if r.returncode:
             why = r.stderr.decode(errors="replace").strip().splitlines() or [f"rsync {r.returncode}"]
             raise Lost(f"copying: {why[-1][:200]}")
 
     def size(self):
         """Bytes a full copy of the project takes."""
-        r = subprocess.run(["rsync", "-an", "--stats", *self.rules, self.job.root + "/",
+        r = subprocess.run(["rsync", "-an", "--stats", *self.rules, self.src + "/",
                             "/nonexistent-treehouse/"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=300,
                            env=dict(os.environ, LC_ALL="C"))
         m = re.search(r"^Total file size: ([\d,.]+)", r.stdout, re.M)
@@ -710,7 +811,7 @@ class Run:
         # copy last filled from another worktree is compared by content and loses its caches (Python's go by size and
         # second too).
         same = ["--modify-window=-1", *(["--checksum", "--delete-excluded"] if self.other else ["--delete"])]
-        self.rsync(*same, *self.rules, self.job.root + "/",
+        self.rsync(*same, *self.rules, self.src + "/",
                    f"{self.dest}:{self.base}/tree/", timeout=self.copy_s)
         for i, d in enumerate(self.job.links()):
             self.rsync(*same, *filters([]), d + "/", f"{self.dest}:{self.base}/link{i}/",
@@ -996,8 +1097,7 @@ def main_run(local, argv):
         if (why := job.stay()):
             stay(why, env)
         mem, now = Memory(home), time.time()
-        around = surroundings(job.root, job.sub)
-        rec = mem.command(job.seen_as(around).key)
+        rec, around = mem.command(job.key), surroundings(job.root, job.sub, job.kind)
         good = [m for m in rec.get("machines") or {} if usable(rec, m, around, now)]
     except Exception as e:  # noqa: BLE001 - a problem here never stops the command
         stay(repr(e), here_env)
@@ -1011,7 +1111,9 @@ def main_run(local, argv):
         if name == me and sbmulti.pick([r for r in rows if not tried(rec, r["name"], around, now)], me) != me:
             sys.exit(run_and_learn(job, mem, local, here_env, around))    # room on a machine it doesn't know yet
         if name != me:
-            rc = run_there(job, mem, rec, next(r for r in rows if r["name"] == name), local, here_env)
+            rc = run_there(job, mem, rec, next(r for r in rows if r["name"] == name), local, here_env, around)
+    except Lost as e:
+        stay(str(e), here_env)
     except Exception as e:  # noqa: BLE001 - before the command ran anywhere, or after its far run came to nothing
         stay(repr(e), here_env)
     if rc is None:
@@ -1019,10 +1121,12 @@ def main_run(local, argv):
     sys.exit(rc)
 
 
-def run_there(job, mem, rec, row, local, here_env):
-    """The exit code, or None when it has to run here."""
+def run_there(job, mem, rec, row, local, here_env, around=()):
+    """The exit code. Raises Lost when it has to run here."""
     name, held, t0 = row["name"], Held(), time.time()
-    run = Run(job, name, row["dest"], max(8.0, usual(rec) * 0.4), out=held)
+    # copying takes longer on a full machine too, and that is when moving helps most
+    full = min(3.0, max(1.0, LOAD / (os.cpu_count() or 1)))
+    run = Run(job, name, row["dest"], max(COPY_MIN, usual(rec) * 0.4) * full, out=held)
 
     def stop(n, _f):
         run.p and run.p.kill()
@@ -1061,11 +1165,14 @@ def run_there(job, mem, rec, row, local, here_env):
     if rc is None:
         with contextlib.suppress(Exception):
             def lost(r):
+                last = r.get("lost") or {}
                 r["lost"] = {"m": name, "at": time.time(), "why": why}
-                if not why.endswith(BUSY):      # not tried again for LOST_S, then compared again
+                # one slow copy is forgiven: the next has less to do. Otherwise it isn't tried again for LOST_S
+                again = why.endswith(SLOW) and not (last.get("why") == why and time.time() - last["at"] < LOST_S)
+                if not (why.endswith(BUSY) or again):
                     r["machines"][name].update(clean=False, lost=True, at=time.time(), why=why)
             mem.command(job.key, lost)
-        return None
+        raise Lost(why)
     # the far result isn't taken on trust: this machine's answer is the one that counts, and the two are compared
     hrc, htext, hs = run_here(local, here_env)
     diff = compare(job.kind, (hrc, htext), (rc, text))
@@ -1073,10 +1180,13 @@ def run_there(job, mem, rec, row, local, here_env):
     def note(r):
         timed(r, hs, htext)
         if diff:
-            r["machines"][name].update(clean=False, why=diff, at=time.time())
+            r["machines"][name].update(clean=False, why=diff, at=time.time(),
+                                       no={"around": around, "at": time.time(), "why": diff})
+            r["machines"][name].pop("around", None)
             r["fails_agree"] = 0
             return
         if hrc:
+            r["missing"] = sorted({*(r.get("missing") or []), *missing(htext)})[-200:]
             r["fails_agree"] = r.get("fails_agree", 0) + 1
         r["skips"] = dict(list((r.get("skips") or {}).items())[-50:], **{job.exact: skips(htext)})
     with contextlib.suppress(Exception):
@@ -1138,57 +1248,109 @@ def main_learn(path, only=""):
     os.nice(5)
     home = pwd.getpwuid(os.getuid()).pw_dir
     mem = Memory(home)
-    with open(os.path.join(mem.dir, "learn.lock"), "w") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)      # one at a time: this is extra work
-        except OSError:
-            return {"why": "another comparison is running"}
+    with contextlib.ExitStack() as locks:
+        locks.held = {}
         os.chdir(d["cwd"])
         cfg, job, now = sb.load_config(), Job(d["argv"], d["cwd"], dict(os.environ), home), time.time()
-        rec = mem.command(job.seen_as(d["around"]).key)
+        rec = mem.command(job.key)
         rows, me = rooms(cfg, job, mem)
         rows = [r for r in rows if r["here"] or (r["name"] == only if only else
                                                  not tried(rec, r["name"], d["around"], now))]
         others = [r for r in rows if not r["here"] and r["ok"] and r["score"] >= sbmulti.REMOTE_MIN]
         if not others:
             return {"why": "no other machine has room"}
+        others = [r for r in others if learn_lock(mem, r["name"], locks)]
+        if not others:
+            return {"why": "another comparison is running"}
         others.sort(key=lambda r: -r["score"])
-        row = next((r for r in others if quick_link(home, r["dest"])), others[0])
+        row = next((r for r in others if quick_link(home, r["dest"])), None)
+        slow, row = row is None, row or others[0]
+        for name, lock in locks.held.items():
+            if name != row["name"]:
+                lock.close()
         out = {"clean": True, "at": now, "around": d["around"], "why": ""}
-        for _ in range(2):      # twice: a flaky command shows itself, and the second copy costs what every later one will
-            if fingerprint(job.root) != d["print"]:
-                return {"why": "the project changed meanwhile"}
-            t0, run = time.time(), Run(job, row["name"], row["dest"], 1800, fresh=True,
-                                       leave=d.get("wrote") or ())
-            try:
-                if run.size() > COPY_MAX:
-                    out.update(clean=False, why="the project is too big to copy")
-                    break
-                rc, text, changed = run.go()
-            except Lost as e:
-                out.update(clean=False, lost=True, why=str(e))
-                break
-            finally:
-                run.close()
-            out["s"], out["files"] = round(time.time() - t0, 1), len(changed)
-            why = compare(job.kind, (d["rc"], d["text"]), (rc, text))
-            if fingerprint(job.root) != d["print"]:
-                return {"why": "the project changed meanwhile"}
-            if why:
+        frozen = tempfile.mkdtemp(prefix="as-it-was-", dir=mem.dir)
+        try:
+            why = freeze(job, d, frozen)
+            if why == TOO_BIG:
                 out.update(clean=False, why=why)
-                break
+            elif why:
+                return {"why": why}
+            else:
+                learn_there(job, d, row, frozen, out, slow)
+        finally:
+            subprocess.run(["rm", "-rf", frozen], check=False)
 
         def note(r):
             r.update(cmd=shlex.join(normal(job.argv))[:200], project=job.name, sub=job.sub, kind=job.kind, at=now)
             if not (r.get("here") or r.get("crowded")):
                 r.update(d["times"])
-            r.setdefault("machines", {})[row["name"]] = out
+            ms = r.setdefault("machines", {})
+            ms[row["name"]] = noted(ms.get(row["name"]), out)
             if out["clean"]:
                 if d["rc"]:      # it failed the same way in both runs there
+                    r["missing"] = sorted({*(r.get("missing") or []), *missing(d["text"])})[-200:]
                     r["fails_agree"] = max(FAILS_AGREE, r.get("fails_agree", 0))
                 r["skips"] = dict(list((r.get("skips") or {}).items())[-50:], **{job.exact: skips(d["text"])})
         mem.command(job.key, note)
         return dict(out, machine=row["name"], here=round(d["s"], 1))
+
+
+def freeze(job, d, to):
+    """The files the run here saw, set aside: agents go on editing while it is compared. Dependencies as hard links.
+    Returns why that isn't possible, or ""."""
+    run = Run(job, "", "", 1800, leave=d.get("wrote") or ())
+    try:
+        if run.size() > COPY_MAX:
+            return TOO_BIG
+        subprocess.run(["rsync", "-a", *(f"--exclude={x}" for x in DEPS), *run.rules, job.root + "/", to + "/"],
+                       stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=600)
+        if fingerprint(job.root) != d["print"]:
+            return "the project changed before its files were set aside"
+        d["rules"] = run.rules
+        for at, dirs, files in os.walk(job.root):
+            for n in DEPS:
+                if n in dirs or n in files:
+                    os.makedirs(os.path.join(to, os.path.relpath(at, job.root)), exist_ok=True)
+                    subprocess.run(["cp", "-al", os.path.join(at, n), os.path.join(to, os.path.relpath(at, job.root), n)],
+                                   stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=600)
+            dirs[:] = [x for x in dirs if x not in SKIP_DIRS]
+    except subprocess.SubprocessError as e:
+        return f"its files couldn't be set aside ({e})"
+    finally:
+        run.close()
+    return ""
+
+
+def learn_lock(mem, machine, locks):
+    """One comparison at a time with each machine: this is extra work, but a long copy over Wi-Fi to one machine must not
+    hold up those with the others."""
+    lock = locks.enter_context(open(os.path.join(mem.dir, f"learn-{re.sub(r'[^A-Za-z0-9.-]', '_', machine)}.lock"), "w"))
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    locks.held[machine] = lock
+    return True
+
+
+def learn_there(job, d, row, frozen, out, slow=False):
+    """Two runs on the other machine compared with the one here, into out."""
+    for _ in range(2):      # twice: a flaky command shows itself, and the second copy costs what every later one will
+        t0, run = time.time(), Run(job, row["name"], row["dest"], 1800, fresh=True, src=frozen, rules=d["rules"])
+        run.kbs = SLOW_KBS if slow else 0
+        try:
+            rc, text, changed = run.go()
+        except Lost as e:
+            out.update(clean=False, lost=True, why=str(e))
+            break
+        finally:
+            run.close()
+        out["s"], out["files"] = round(time.time() - t0, 1), len(changed)
+        why = compare(job.kind, (d["rc"], d["text"]), (rc, text))
+        if why:
+            out.update(clean=False, why=why)
+            break
 
 
 # ---------- the far side ----------
@@ -1342,8 +1504,9 @@ def main_serve():
                     "nobody:x:65534:65534::/var/empty:/bin/false\n")
         with open(base + ".used", "w"):
             pass
-        with contextlib.suppress(OSError):
-            os.unlink(f"{base}/filled")
+        if last is not None:      # from no folder in particular until the copying is done: the next one compares contents
+            with open(f"{base}/filled", "w"):
+                pass
         rust = manifest(f"{base}/tree")
         answer(ok=True, base=rel, other=last != req["root"] and bool(os.listdir(f"{base}/tree")))
         if not stdin.readline():

@@ -2,6 +2,7 @@
 when a far result is believed, and bringing files back. The far side is a stub: no network, no other machine.
     python3 -m unittest tests.test_route -v"""
 
+import contextlib
 import json
 import os
 import subprocess
@@ -44,7 +45,7 @@ class Kinds(Case):
                 "npx tsc --noEmit": "pure", "cargo clippy": "pure", "go vet ./...": "pure", "npx eslint .": "pure",
                 "npx eslint . --fix": None, "python3 -m unittest": "test", "pnpm exec vitest run": "test",
                 "npx vitest run -u": None, "npx vitest --watch": None, "go test ./...": "test", "cargo build": None,
-                "npm install": None, "npm publish": None, "python3 app.py -m unittest": None, "npx next build": None}.items():
+                "npm install": None, "npm publish": None, "npx playwright test": None, "python3 app.py -m unittest": None, "npx next build": None}.items():
             self.assertEqual(r.kind_of(cmd.split(), self.root), want, cmd)
 
     def test_a_script_moves_only_when_all_of_it_is_known(self):
@@ -52,10 +53,14 @@ class Kinds(Case):
             "typecheck": "tsc --noEmit", "test": "tsc -p . && vitest run", "test:db": "scripts/test-db.sh",
             "test:env": ". ./.env; vitest run", "test:pg": "docker compose up -d && vitest run", "lint": "eslint . --fix",
             "check": "npm run typecheck && npm test", "test:hook": "vitest run", "pretest:hook": "node seed.js",
+            "lint:all": "eslint . --cache && node scripts/check-imports.mjs", "seed": "node scripts/check-in.mjs",
+            "lint:x": "node scripts/deploy.mjs", "e2e": "playwright test",
             "loop": "npm run loop", "test:url": "DATABASE_URL=x vitest run"}}))
         for cmd, want in {"npm run typecheck": "pure", "npm test": "test", "pnpm check": "test", "npm run test:db": None,
                           "npm run test:env": None, "npm run test:pg": None, "npm run lint": None, "pnpm test:hook": None,
-                          "npm run loop": None, "npm run test:url": None, "npm run nothing": None}.items():
+                          "npm run loop": None, "npm run test:url": None, "npm run nothing": None,
+                          "pnpm lint:all": "pure", "pnpm seed": None, "pnpm lint:x": None, "pnpm e2e": None,
+                          "pnpm vitest run a.test.ts": "test", "npm vitest run": None, "pnpm exec eslint .": "pure"}.items():
             self.assertEqual(r.kind_of(cmd.split(), self.root), want, cmd)
 
     def test_the_router_itself_is_no_check(self):
@@ -91,7 +96,29 @@ class Stays(Case):
         self.assertNotEqual(a, r.surroundings(self.root, ".", ports=set()), "the other machine never gets that file")
         os.unlink(self.root + "/local.json")
         write(self.root + "/.env", "A=1")
-        self.assertNotEqual(a, r.surroundings(self.root, ".", ports=set()))
+        b = r.surroundings(self.root, ".", ports=set())
+        self.assertNotEqual(a, b)
+        os.utime(self.root + "/.env", (1000, 1000))
+        self.assertEqual(b, r.surroundings(self.root, ".", ports=set()), "another worktree's copy of the same file")
+        write(self.root + "/.env", "A=2")
+        self.assertNotEqual(b, r.surroundings(self.root, ".", ports=set()))
+        self.assertEqual(r.surroundings(self.root, ".", "pure", ports={5432}), r.surroundings(self.root, ".", ports=set()),
+                         "a type check asks no server")
+
+    def test_other_dependencies_settings_or_readable_files_ask_for_a_new_comparison(self):
+        write(self.root + "/.gitignore", "node_modules\ngen-data/\n.ui/\nlocal.json\ncoverage/\n")
+        for n in ("package.json", "pnpm-lock.yaml", "eslint.config.mjs", "tsconfig.json", "local.json", "gen-data/a.json",
+                  "node_modules/.pnpm/lock.yaml", ".ui/state.json", "coverage/a.json", "app.ts"):
+            write(f"{self.root}/{n}", "1")
+        a = r.surroundings(self.root, ".", ports=set())
+        for n in ("package.json", "pnpm-lock.yaml", "eslint.config.mjs", "tsconfig.json", "local.json", "gen-data/a.json",
+                  "node_modules/.pnpm/lock.yaml"):
+            write(f"{self.root}/{n}", "2")
+            self.assertFalse(r.known(r.surroundings(self.root, ".", ports=set()), a), n)
+            write(f"{self.root}/{n}", "1")
+        for n in ("app.ts", ".ui/state.json", "coverage/a.json"):      # copied, or written by tools all the time
+            write(f"{self.root}/{n}", "2")
+        self.assertEqual(r.surroundings(self.root, ".", ports=set()), a)
 
     def test_only_listed_variables_travel(self):
         env = {"CI": "1", "GH_TOKEN": "x", "AWS_SECRET_ACCESS_KEY": "x", "PATH": os.environ["PATH"], "NPM_TOKEN": "x"}
@@ -197,17 +224,42 @@ class Compare(unittest.TestCase):
         self.assertEqual(r.believe("test", {"skips": {"x": 2}}, "x", 0, "5 passed | 2 skipped"), "")
         self.assertTrue(r.believe("pure", {}, "x", 2, "error TS1"), "a file the copy lacks would look like this")
         self.assertEqual(r.believe("pure", {"fails_agree": 2}, "x", 2, "error TS1: 3 skipped"), "")
+        lost = "a.ts(1,1): error TS2307: Cannot find module './local'"
+        self.assertTrue(r.believe("pure", {"fails_agree": 9}, "x", 2, lost), "the copy may lack it")
+        self.assertEqual(r.believe("pure", {"fails_agree": 9, "missing": r.missing(lost)}, "x", 2, lost), "", "it's missing here too")
         self.assertTrue(r.believe("pure", {}, "x", 127, "not found"))
 
     def test_usable(self):
         now = time.time()
-        rec = {"here": [20, 22], "machines": {"oakbox": {"clean": True, "at": now, "around": "a", "s": 9}}}
-        self.assertTrue(r.usable(rec, "oakbox", "a", now))
-        self.assertFalse(r.usable(rec, "oakbox", "b", now), "the surroundings changed")
-        self.assertFalse(r.usable(rec, "oakbox", "a", now + 8 * 86400), "an old comparison")
-        self.assertFalse(r.usable(rec, "birchbox", "a", now), "never compared there")
+        rec = {"here": [20, 22], "machines": {"oakbox": {"clean": True, "at": now, "around": ["a", "b"], "s": 9}}}
+        self.assertTrue(r.usable(rec, "oakbox", ["a"], now) and r.usable(rec, "oakbox", [], now), "nothing here that wasn't then")
+        self.assertFalse(r.usable(rec, "oakbox", ["a", "c"], now), "something new is here")
+        self.assertFalse(r.usable(rec, "oakbox", ["a"], now + 8 * 86400), "an old comparison")
+        self.assertFalse(r.usable(rec, "birchbox", ["a"], now), "never compared there")
         rec["machines"]["oakbox"]["s"] = 21
-        self.assertFalse(r.usable(rec, "oakbox", "a", now), "not sooner")
+        self.assertFalse(r.usable(rec, "oakbox", ["a"], now), "not sooner")
+
+    def test_one_worktrees_comparison_counts_for_the_others(self):
+        now = time.time()
+
+        def after(old, around, clean=True, **more):
+            return r.noted(old, dict({"clean": clean, "at": now, "around": around, "why": "" if clean else "differs", "s": 5}, **more))
+
+        def state(m, around):
+            rec = {"here": [20], "machines": {"oakbox": m}}
+            return r.usable(rec, "oakbox", around, now), r.tried(rec, "oakbox", around, now)
+        first = after(None, ["env", "logs"])
+        self.assertEqual(state(first, ["env"])[0], True)
+        self.assertEqual(state(first, ["env", "slots"]), (False, False), "compared once with the new thing here")
+        both = after(first, ["env", "slots"])
+        self.assertTrue(state(both, ["env", "logs", "slots"])[0])
+        other = after(first, ["env", "db"], clean=False)
+        self.assertEqual((state(other, ["env"])[0], state(other, ["env", "db"])), (True, (False, True)), "only where the db is")
+        gone = after(first, ["env"], clean=False)
+        self.assertEqual((state(gone, ["env"]), state(gone, ["env", "logs"])), ((False, True), (False, True)), "not dependable")
+        away = after(first, ["env"], clean=False, lost=True)
+        self.assertEqual(state(away, ["env"]), (False, True))
+        self.assertTrue(state(after(away, ["env"]), ["env", "logs"])[0], "a machine that was away knows what it knew")
 
 
 class MergeBack(Case):
@@ -262,7 +314,7 @@ class Copying(Case):
         class Here(r.Run):
             def __init__(self):
                 self.job = type("J", (), {"root": src, "links": lambda s: []})()
-                self.rules, self.copy_s, self.dest, self.base, self.other = r.filters([]), 60, "", "", other
+                self.src, self.rules, self.copy_s, self.dest, self.base, self.other = src, r.filters([]), 60, "", "", other
 
             def rsync(self, *args, timeout):
                 *opts, a, b = args
@@ -301,6 +353,31 @@ class Copying(Case):
         run.close()
         self.assertEqual(sorted(os.listdir(self.home + "/far/src-tauri/target/debug")), ["there"])
         self.assertTrue(os.path.exists(self.home + "/far/src-tauri/main.rs"))
+
+    def test_a_long_comparison_holds_up_only_its_own_machine(self):
+        mem = r.Memory(self.home)
+        with contextlib.ExitStack() as a, contextlib.ExitStack() as b:
+            a.held, b.held = {}, {}
+            self.assertTrue(r.learn_lock(mem, "oakbox", a))
+            self.assertFalse(r.learn_lock(mem, "oakbox", b))
+            self.assertTrue(r.learn_lock(mem, "elmbox", b))
+
+    def test_an_edit_during_a_comparison_doesnt_reach_it(self):
+        write(self.root + "/.gitignore", "node_modules\n.env\n")
+        write(self.root + "/a.ts", "as it was")
+        write(self.root + "/.env", "SECRET=1")
+        write(self.root + "/sub/node_modules/x/i.js", "dep")
+        job, to = type("J", (), {"root": self.root})(), self.home + "/frozen"
+        os.makedirs(to)
+        d = {"print": r.fingerprint(self.root)}
+        self.assertEqual(r.freeze(job, d, to), "")
+        with open(self.root + "/a.ts", "w") as f:
+            f.write("edited")
+        with open(to + "/a.ts") as f:
+            self.assertEqual(f.read(), "as it was")
+        self.assertTrue(os.path.samefile(to + "/sub/node_modules/x/i.js", self.root + "/sub/node_modules/x/i.js"))
+        self.assertFalse(os.path.exists(to + "/.env"))
+        self.assertTrue(r.freeze(job, dict(d), self.home + "/late"), "edited before it could be set aside")
 
     def test_an_edit_within_the_same_second_is_copied(self):
         a = self.home + "/a"
@@ -363,9 +440,9 @@ class WholeRun(Case):
         write(self.root + "/t.py", "")
         self.here = self.home + "/here"
 
-    def go(self, far, rsync=0, rc=0, clean=True):
+    def go(self, far, rsync=0, rc=0, clean=True, keep=False):
         """(exit code, output, how often it ran here)"""
-        write(self.bin + "/rsync", f"#!/bin/sh\nexit {rsync}\n", 0o755)
+        write(self.bin + "/rsync", "#!/bin/sh\nexec sleep 30\n" if rsync == "slow" else f"#!/bin/sh\nexit {rsync}\n", 0o755)
         write(self.here, "")
         code = f"""
 import os, sys, time
@@ -379,9 +456,9 @@ sb.load_config = lambda *a: {{"ROUTE_CHECKS": "pure test"}}
 sb.boxes = lambda cfg: {{"birchbox": "100.64.0.1", "oakbox": "100.64.0.2"}}
 r.rooms = lambda cfg, job, mem: ([dict(name="birchbox", here=True, ok=True, score=0.5, dest=""),
                                   dict(name="oakbox", here=False, ok=True, score=9.0, dest="oakbox")], "birchbox")
-argv = ["python3", "-m", "pytest"]
+argv, r.COPY_MIN = ["python3", "-m", "pytest"], 1.0
 job = r.Job(argv, os.getcwd(), dict(os.environ), P.pw_dir)
-r.Memory(P.pw_dir).command(job.seen_as(r.surroundings(job.root, ".")).key, lambda c: c.update(here=[30.0], machines={{"oakbox": dict(
+r.Memory(P.pw_dir).command(job.key, lambda c: {keep} or c.update(here=[{6.0 if rsync == "slow" else 30.0}], machines={{"oakbox": dict(
     clean={clean}, at=time.time(), around=r.surroundings(job.root, "."), s=5.0)}}))
 r.main_run([{self.bin + '/python3'!r}, "-m", "pytest"], argv)
 """
@@ -455,6 +532,14 @@ r.main_run([{self.bin + '/python3'!r}, "-m", "pytest"], argv)
                 with open(self.home + "/.sharedbox/route/state.json") as f:
                     rec = next(iter(json.load(f)["commands"].values()))
                 self.assertEqual(rec["machines"]["oakbox"]["clean"], clean)
+
+    def test_one_slow_copy_is_forgiven_two_are_not(self):
+        for clean in (True, False):
+            self.assertEqual(self.go("ok", rsync="slow", keep=not clean)[2], 1)
+            with open(self.home + "/.sharedbox/route/state.json") as f:
+                rec = next(iter(json.load(f)["commands"].values()))
+            self.assertEqual(rec["machines"]["oakbox"]["clean"], clean)
+            self.assertIn(r.SLOW, rec["lost"]["why"])
 
     def test_a_command_that_gave_another_answer_there_stays(self):
         rc, out, here = self.go("ok", rc=3, clean=False)
