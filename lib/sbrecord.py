@@ -6,7 +6,7 @@ to get in, its role, where its backups go, every account's servers, the other de
 phones) and the laptop reports people sent with `box laptop report`.
 
 How it travels: the record is made once a day (RECORD_EVERY_HOURS), and at once when the machine changes
-(change_key: a restart, a startup file or drive, its role, the machine list). Rosters (lib/sbfed.py) are readable
+(change_key: a restart, a startup file or drive, its role, the machine list, a new or changed laptop report). Rosters (lib/sbfed.py) are readable
 by every account on every machine, so root's fed-sync (every 5 minutes) puts only the friend-level copy (public_copy:
 no serial numbers, card addresses, Wi-Fi name, fstab, devices or accounts) and the full record's digest into this
 machine's signed roster. Root on each other machine fetches the full record only when that digest changes, with a
@@ -836,9 +836,12 @@ def every_s(cfg):
         return 24 * 3600.0
 
 
-def change_key(cfg, me, role, public, boot_dir="/boot"):
+def change_key(cfg, me, role, public, boot_dir="/boot", laptops=()):
     """Changes when the machine itself changes (a restart, a startup file or drive, its name, role, the machine
-    list): then the record is made again at once instead of waiting for the day. Cheap: a few directory listings."""
+    list) or an account's laptop reports do (`laptops`: account_laptops of each): then the record is made again at
+    once instead of waiting for the day. Cheap: a few directory listings and those small files. The same report sent
+    again only has a new time, which doesn't count."""
+    said = [[{k: v for k, v in lp.items() if k != "ts"} for lp in one] for one in laptops]
     boot = ""
     try:
         import sbpower
@@ -846,7 +849,8 @@ def change_key(cfg, me, role, public, boot_dir="/boot"):
     except Exception:  # noqa: BLE001
         pass
     return "|".join((boot, slow_key(boot_dir), me, role, str(bool(public)), str(sorted((cfg.get("BOXES") or "").split())),
-                     str(cfg.get("BACKUP_DIR") or "")))
+                     str(cfg.get("BACKUP_DIR") or ""),
+                     hashlib.sha1(json.dumps(said, sort_keys=True).encode()).hexdigest()))
 
 
 def efi_entries(text):
@@ -986,6 +990,20 @@ def plain_list(home, parts):
         os.close(fd)
 
 
+def account_laptops(uid, home, read_owned_fn):
+    """The laptop reports one account saved (`box laptop report`)."""
+    out = []
+    names = sorted(plain_list(home, [".config", "treehouse", "laptops"]))
+    for f in names[:MAX_LAPTOPS * 2]:
+        if not f.endswith(".json"):
+            continue
+        text = read_owned_fn(home, [".config", "treehouse", "laptops", f], uid)
+        lp = clean_laptop(_json(text[:MAX_LAPTOP_BYTES] if text else "", None))
+        if lp:
+            out.append(lp)
+    return out[:MAX_LAPTOPS]
+
+
 def account_facts(name, uid, home, rec, running_items, server_meta_fn, read_owned_fn, role=""):
     """One account's part of the record (root reads its files with read_owned_fn: every step owned by uid)."""
     servers = []
@@ -999,19 +1017,10 @@ def account_facts(name, uid, home, rec, running_items, server_meta_fn, read_owne
                         "workdir": clean(m.get("workdir"), 200), "running": f"sb-{n}.service" in live})
     containers = sorted({clean(x, 80) for it in running_items or [] if it.get("kind") in ("container", "database")
                          for x in (it.get("names") or [it.get("name")]) if x})
-    laptops = []
-    lap_names = sorted(plain_list(home, [".config", "treehouse", "laptops"]))
-    for f in lap_names[:MAX_LAPTOPS * 2]:
-        if not f.endswith(".json"):
-            continue
-        text = read_owned_fn(home, [".config", "treehouse", "laptops", f], uid)
-        lp = clean_laptop(_json(text[:MAX_LAPTOP_BYTES] if text else "", None))
-        if lp:
-            laptops.append(lp)
     port = (rec or {}).get("t3_port") or (rec or {}).get("port")
     return {"role": role, "servers": servers, "containers": containers[:40],
             "t3_port": port if isinstance(port, int) else None, "home_box": clean((rec or {}).get("home_box"), 63),
-            "laptops": laptops[:MAX_LAPTOPS]}
+            "laptops": account_laptops(uid, home, read_owned_fn)}
 
 
 def write_views(sb, state_dir, docs, owners, uid_gid):
