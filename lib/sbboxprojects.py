@@ -2,6 +2,7 @@
 
 import json
 import os
+import pwd
 import shlex
 import shutil
 import subprocess
@@ -143,6 +144,17 @@ def cmd_me(a):
         print(json.dumps({"ok": True, "sessions": n}) if a.json else f"imported {n} sessions")
     elif a.op == "kit":  # the history code itself, for a laptop's agent to save as ~/me/sbme.py
         sys.stdout.write(sbme.kit())
+    elif a.op == "move":
+        import sbmemove
+        import sbmulti
+        peers = [sbmemove.Peer(n, d, sbmulti.SSH_OPTS, a.account) for n, d in sorted(projects_peers().items())]
+        try:
+            said = (sbmemove.remove(HOME, me_who(), peers, a.account, a.yes) if a.remove_original else
+                    sbmemove.move(HOME, me_box(), me_who(), peers, a.check, a.links, a.account, a.again,
+                                  say=lambda t: print(t, file=sys.stderr, flush=True)))
+            emit({"ok": True, "message": said}, a.json)
+        except sbmemove.Stop as e:
+            emit({"ok": False, "error": str(e)}, a.json)
     elif a.op == "clean":
         sbme.ensure_dir(HOME)
         me_key()
@@ -220,6 +232,23 @@ def me_more():
     """Other homes of this account whose agent sessions belong in ~/me too (ME_MORE_HOMES, sbme.more_homes)."""
     import sbme
     return sbme.more_homes(HOME, CFG.get("ME_MORE_HOMES"))
+
+
+def me_who():
+    """Whose ~/me this is. An admin may have two accounts here: which one is meant is theirs to say (sbmemove.target)."""
+    import sbfed
+    admins = {p.pw_name for p in pwd.getpwall()} & set(sb.admin_users(CFG))
+    return {"main": sbfed.role(CFG) == "primary", "account": ME.pw_name,
+            "accounts": sorted(admins) if ME.pw_name in admins else [ME.pw_name]}
+
+
+def cmd_me_move(a):
+    """Another of this person's machines copies its ~/me here (sbmemove.answer)."""
+    import sbmemove
+    try:
+        print(json.dumps(sbmemove.answer(HOME, me_who(), a.op, a.arg)))
+    except OSError as e:
+        print(json.dumps({"ok": False, "error": str(e)}))
 
 
 def cmd_me_key(a):

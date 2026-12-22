@@ -821,6 +821,17 @@ in `~/me/agents.db` (SQLite). `~/me/AGENTS.md` describes the tables; `~/me/queri
   A second home folder of the same account (a T3 that moved here and kept its old one) is read too when the owner's
   `ME_MORE_HOMES` in `/etc/sharedbox/sharedbox.conf` names it.
   Between machines only the new part of a session travels, compressed.
+- The user's own files in `~/me` (notes, repositories) stay on the machine they were made on. When another machine became the
+  main one, `box me move` on the old one copies them there, once the user wants it; nothing does it by itself. `--check` only says
+  what it would copy. They arrive in a new folder, `~/me/from-MACHINE-DATE/`, never merged with what is there; putting things in
+  their place is up to the user or you. Both sides are compared by content before it says it is done. For gigabytes, run it
+  in the background.
+- It changes nothing and says why when a file is open for writing in any program, a file can't be read or belongs to another
+  account, the main machine doesn't answer or has too little disk, or two machines say they are the main one. Links and Git
+  worktrees that point outside `~/me`: `--links` copies them as they are. The main machine has two accounts of the user:
+  ask which one, then `--account NAME`. Access lists (ACLs) are not copied. A copy that stopped half way ends in `.unfinished` and can go.
+- The originals stay, with a note next to them. `box me move --remove-original` compares again and says what it would delete;
+  add `--yes` only after the user's clear yes, because then the copy is the only one.
 - Laptops: `box laptop setup` has the laptop's agent save this same code there (`box me kit` prints it), index the
   laptop's sessions into its own ~/me/agents.db once a day, and send them to the machines (`box me import`, JSON
   lines on stdin; sessions claiming to be from a treehouse machine are left out). They show up here under the

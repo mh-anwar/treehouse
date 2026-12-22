@@ -28,7 +28,7 @@ from sbboxmachines import (
     cmd_laptop, cmd_maintenance, cmd_power, cmd_record, cmd_shutdown, cmd_tune, cmd_wake, machines_main,
     machines_roles)
 from sbboxprojects import (
-    cmd_cache_pass, cmd_me, cmd_me_export, cmd_me_key, cmd_me_tick, cmd_pass, cmd_projects, cmd_projects_here,
+    cmd_cache_pass, cmd_me, cmd_me_export, cmd_me_key, cmd_me_move, cmd_me_tick, cmd_pass, cmd_projects, cmd_projects_here,
     cmd_projects_sync, cmd_scratch_pass, cmd_teammates, cmd_telegram, cmd_telemetry, cmd_telemetry_export, projects_remote)
 from sbboxportal import LOGIN_KEYS, cmd_login, cmd_portal, cmd_ssh_key
 
@@ -219,13 +219,20 @@ def build_parser():
     s.add_parser("_projects-here").set_defaults(fn=cmd_projects_here)  # another of your machines, over SSH
     x = s.add_parser("me", help="your agent history on all your machines, kept forever: stats, search WORDS, sql QUERY, "
                      "ingest, pull, hidden (which secrets were hidden, never their value), clean (hide them in what was saved "
-                     "before; --check tries it); import and kit are for laptops (box laptop setup) (~/me/AGENTS.md)")
-    x.add_argument("op", nargs="?", default="stats", choices=["stats", "search", "sql", "ingest", "pull", "import", "kit", "hidden", "clean"])
+                     "before; --check tries it), move (copy your own files in ~/me to the main machine); import and kit are for laptops (box laptop setup) (~/me/AGENTS.md)")
+    x.add_argument("op", nargs="?", default="stats", choices=["stats", "search", "sql", "ingest", "pull", "import", "kit", "hidden", "clean", "move"])
     x.add_argument("args", nargs="*"); x.add_argument("--limit", type=int, default=20)
     x.add_argument("--thinking", action="store_true", help="search: include the agents' reasoning")
-    x.add_argument("--check", action="store_true", help="clean: only try it on a copy and compare")
+    x.add_argument("--check", action="store_true", help="clean: only try it on a copy and compare; move: only say what it would copy")
+    x.add_argument("--links", action="store_true", help="move: copy links that point outside ~/me as they are")
+    x.add_argument("--account", default="", help="move: the account on the main machine, when you have two")
+    x.add_argument("--again", action="store_true", help="move: copy everything once more, into another new folder")
+    x.add_argument("--remove-original", action="store_true", help="move: delete what is the same on the main machine now")
+    x.add_argument("--yes", action="store_true", help="move --remove-original: only after the person said yes")
     x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_me)
     s.add_parser("_me-key").set_defaults(fn=cmd_me_key)
+    x = s.add_parser("_me-move"); x.add_argument("op"); x.add_argument("arg", nargs="?", default="")  # another of your machines
+    x.set_defaults(fn=cmd_me_move)
     s.add_parser("_me-tick").set_defaults(fn=cmd_me_tick)  # the janitor tick, as this person
     x = s.add_parser("telemetry", help="what this machine was doing, minute by minute: summary (default), patterns, "
                      "sql QUERY, pull, usage, info (box help telemetry)")
