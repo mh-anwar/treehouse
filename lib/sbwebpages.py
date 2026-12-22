@@ -433,7 +433,7 @@ def owner_page(ip, who, name, rec, result=None, rng="24h", tab="", card="", pre=
             parts.append(cleanup_section(st, btn, slot))
             parts.append(running_section(name, rec, st, btn, slot))
         elif tab == "machines":
-            parts.append(machines_tab(True, None, where, base, btn=btn, slot=slot))
+            parts.append(machines_tab(True, None, where, btn=btn, slot=slot))
         elif tab == "account":
             logins = st.get("logins") or {}
             rows = [r for r in [owner_app_row(st, logins, btn, base)] + owner_login_rows(st, logins, btn)
@@ -678,7 +678,7 @@ def portal_page(ip, who, name, rec, result=None, welcome=False, rng="24h", tab="
             # what's using memory right now, with Stop buttons (lib/sbrunning.py): right under the servers it includes
             parts.append(running_section(name, rec, st, btn, slot))
         elif tab == "machines":
-            parts.append(machines_tab(False, {str(b) for b in (st.get("boxes") or {})}, where, base,
+            parts.append(machines_tab(False, {str(b) for b in (st.get("boxes") or {})}, where,
                                       st.get("t3_links") if isinstance(st.get("t3_links"), dict) else {}))
         else:
             parts += account_tab(who, name, rec, st, logins, tg, team, where, tok, base, btn, slot, rng,

@@ -498,11 +498,10 @@ class Versions(unittest.TestCase):
         self.assertEqual(d["t3_accounts"]["eve"], {"v": "", "s": ""})
         line = sbwebmachines.t3_versions_line(d, {"bob": "Bob"})
         self.assertIn("0.1.13", line)
-        self.assertIn("Bob <code>0.1.12</code>", line)
+        self.assertIn("Bob still has <code>0.1.12</code>", line)
         self.assertIn("T3's own service", line)
-        self.assertIn("1 of 4 asleep", line)
         same = sbwebmachines.t3_versions_line({"t3_target": "0.1.13", "t3_accounts": {"a": {"v": "0.1.13", "s": "running"}}}, {})
-        self.assertIn("on every account.", same)
+        self.assertEqual(same, "")  # nothing to say when every account has the machine's version
 
 
 

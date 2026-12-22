@@ -17,7 +17,7 @@ from sbwebhtml import meter_color, page, size
 from sbwebstats import (
     RANGES, bucket, fmt_cores, friend_limits, last_val, mem_limit, nice_max, peak, real_disk, sample_step, svg_chart,
     user_series)
-from sbwebmachines import LEVEL, box_summary
+from sbwebmachines import LEVEL, box_summary, next_restart
 
 SAMPLE_EVERY = 5
 HISTORY_EVERY = 60
@@ -112,16 +112,6 @@ def dashboard():
 <p class="sub" id="foot"></p><script>{DASH_JS}</script>""", heading="Usage")
 
 
-def reboot_text():
-    """"next reboot Wed 04:00" for the machine line, or "" when no reboot is planned."""
-    rb = sb.reboot_info(sb.load_config())
-    if not rb["at"]:
-        return ""
-    if rb["postponed"]:
-        return f"restart waiting for agents to finish (by {time.strftime('%H:%M %Z', time.localtime(rb['latest']))})"
-    return "next automatic restart " + time.strftime("%a %H:%M %Z", time.localtime(rb["at"]))
-
-
 def you_strip(name, rec, st, btn, rng="24h", base=""):
     """The Usage card's insides: your memory/CPU/disk now, one small memory chart, one line about the machine."""
     e = html.escape
@@ -196,7 +186,7 @@ def machine_line(base=""):
     disk = real_disk()
     if disk:
         bits.append(f"{e(size(disk[1]))} of {e(size(disk[0]))} disk free")
-    rb = reboot_text()
+    rb = next_restart()
     if rb:
         bits.append(e(rb))
     return " · ".join(bits) + (f' · <a href="{base}/me?tab=machines">All machines</a>' if base is not None else "")

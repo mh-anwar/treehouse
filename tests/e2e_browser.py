@@ -1555,9 +1555,9 @@ def boxes_card(browser):
         if len(texts) != 3:
             fail("owner", where, f"expected 3 machines, got {texts}")
         else:
-            this, peer, gone = texts
+            gone, this, peer = texts  # the one with a problem first
             for row, musts in ((this, ["treebox", "Online", "(this machine)"]),
-                               (peer, ["oakbox", "Online", "23% busy", "13 GB", "of 31 GB", "86 GB", "1.2",
+                               (peer, ["oakbox", "Online", "23% busy", "13 GB", "of 31 GB", "86 GB",
                                        "8 cores", "Alice", "dave", "abc1234", "Open its dashboard"]),
                                (gone, ["elmbox", "Offline", "doesn't answer"])):
                 for m in musts:
@@ -1566,13 +1566,15 @@ def boxes_card(browser):
         if not s.page.locator("#machines a[href='http://100.64.0.6:8090/']").count():
             fail("owner", where, "no link to the other machine's dashboard")
         if len(texts) == 3:
-            if "Turn off" not in texts[1] or "Turn on" in texts[1]:
-                fail("owner", where, f"an online machine's card has no Turn off: {texts[1]!r}")
-            if "Turn on" not in texts[2] or "Turn off" in texts[2]:
-                fail("owner", where, f"an offline machine's card has no Turn on: {texts[2]!r}")
+            if "Turn off" not in peer or "Turn on" in peer:
+                fail("owner", where, f"an online machine's card has no Turn off: {peer!r}")
+            if "Turn on" not in gone or "Turn off" in gone:
+                fail("owner", where, f"an offline machine's card has no Turn on: {gone!r}")
+        if "has the most room for new agent work" not in s.page.locator("#machines").inner_text():
+            fail("owner", where, "doesn't say where new agent work has the most room")
         if width == 1280:
             # Turn off asks first: what runs there and the warnings, then the real button; nothing happens before
-            press(s.page, cards.nth(1).locator("button", has_text="Turn off"))
+            press(s.page, cards.nth(2).locator("button", has_text="Turn off"))
             out = s.page.locator("#machines [data-out]").inner_text()
             for m in ("Turn off oakbox?", "alice", "api", "only a power button"):
                 if m not in out:
@@ -1594,7 +1596,7 @@ def boxes_card(browser):
             if s.page.locator("#machines [data-out] .note.ok").count():
                 fail("owner", where, "a check mark for a turn-off that has only started")
             cards = s.page.locator("#machines .mach")
-            press(s.page, cards.nth(2).locator("button", has_text="Turn on"))
+            press(s.page, cards.nth(0).locator("button", has_text="Turn on"))
             out = s.page.locator("#machines [data-out]").inner_text()
             if "wake signal" not in out or "minute or two" not in out or ("power", "wake", "elmbox") not in ROOT_LOG:
                 fail("owner", where, f"Turn on didn't say it was sent: {out!r}")
@@ -1634,6 +1636,47 @@ def boxes_card(browser):
         s.close()
 
 
+def servers_tab(browser):
+    """Your servers: filter and sort in place, the rarely needed things under Details, and the tab with nothing in it and
+    with very many servers."""
+    was = ACCOUNTS[ME]["servers"]
+    names = "Array.from(document.querySelectorAll('#servers .srv > .item:not([hidden]) > div > b')).map(b => b.textContent)"
+    s = Session(browser, "owner", "tok-owner", width=390)
+    page, where = s.page, "servers tab"
+    try:
+        page.goto(url("/_box/me?tab=servers"))
+        page.select_option("#servers [data-so]", "name")
+        if page.evaluate(names) != sorted(x["name"] for x in was):
+            fail("owner", where, f"Sort by name: {page.evaluate(names)}")
+        page.locator("#servers [data-sf=stopped]").click()
+        if page.evaluate(names) != ["watcher"]:
+            fail("owner", where, f"Stopped shows {page.evaluate(names)}")
+        page.reload()
+        if page.evaluate(names) != ["watcher"] or page.locator("#servers [data-so]").input_value() != "name":
+            fail("owner", where, "forgets the filter or the order after a reload")
+        page.locator("#servers [data-sf=all]").click()
+        if page.locator("#servers button", has_text="Remove").first.is_visible():
+            fail("owner", where, "Remove shows without opening Details")
+        item = page.locator("#servers .item", has_text="notes-api")
+        item.locator("summary", has_text="Details").focus()
+        page.keyboard.press("Enter")
+        for must in ("Not protected", "Port 8081", "Remove this server"):
+            if must not in item.inner_text():
+                fail("owner", where, f"Details lacks {must!r}")
+        press(page, item.locator("button", has_text="Protect it"))
+        if not stayed(page) or not page.locator("#servers [data-out] .note").count():
+            fail("owner", where, "Protect it doesn't answer in the card")
+        for n in (0, 80):
+            ACCOUNTS[ME]["servers"] = [{"name": f"app-{i}", "state": "running", "port": str(8100 + i), "about": "word " * 60}
+                                       for i in range(n)]
+            page.goto(url("/_box/me?tab=servers"))
+            inspect(s, f"{where} with {n} servers")
+        s.drain(where)
+    finally:
+        ACCOUNTS[ME]["servers"] = was
+        s.close()
+
+
 def running_card(browser):
     """The Running card (alice: rows, the forgotten-database flag, Stop with its result in the card), the owner's
     Running tab, and group-server descriptions (escaped; a missing one asks for it)."""
@@ -1645,15 +1688,17 @@ def running_card(browser):
     inspect(s, where)
     card = s.page.locator("#running section")
     text = card.inner_text().replace("\xa0", " ") if card.count() else ""
-    for must in ("shop-db", "Supabase · 5 containers", "1.4 GB", "running 3d 2h", "Claude session", "blog",
-                 "Show 1 more", "always get", "Your agent can list"):
+    for must in ("shop-db", "Supabase · 5 containers", "1.4 GB", "running 3d 2h", "Claude session",
+                 "Show 1 more", "always get"):
         if must not in text:
             fail("alice", where, f"card lacks {must!r}")
+    if card.locator(".run b", has_text="blog").count():
+        fail("alice", where, "lists a server that Your servers already shows")
     if card.locator("li").first.locator(".pill.warn").count() != 1:
         fail("alice", where, "a database up 3 days with 1.4G isn't flagged")
     stops = card.locator("details.cf > summary", has_text="Stop")
-    if stops.count() != 4:  # shop-db, blog, mongo, tmux (+0 for the agent and the background line)
-        fail("alice", where, f"expected 4 Stop buttons, got {stops.count()}")
+    if stops.count() != 3:  # shop-db, mongo, tmux (+0 for the agent and the background line)
+        fail("alice", where, f"expected 3 Stop buttons, got {stops.count()}")
     stops.first.click()  # Stop first says what happens, in the page, with the button that does it
     panel = card.locator("details.cf[open] .cfb").first
     if "all 5 of its containers" not in panel.inner_text() or "data is kept" not in panel.inner_text():
@@ -1721,7 +1766,7 @@ def running_card(browser):
         fail("owner", where, f"a browser pop-up appeared: {s.dialogs}")
     s.drain(where)
     # the Machines tab and the per-machine AI accounts
-    for tab, musts in (("machines", ("Machines", "Online", "CPU", "Memory", "Disk", "Load", "Using it now")),
+    for tab, musts in (("machines", ("Machines", "Online", "CPU", "Memory", "Disk", "Using it now")),
                        ("account", ("AI accounts on each machine", "oakbox", "elmbox",
                                     "owner.chatgpt@x.io", "Sign in"))):
         s.page.goto(url(f"/_box/me?tab={tab}"))
@@ -2006,6 +2051,7 @@ def main():
         usage_page(browser)
         keyboard(browser)
         boxes_card(browser)
+        servers_tab(browser)
         running_card(browser)
         in_place(browser)
         w.portal_rate.clear()
