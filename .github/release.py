@@ -9,8 +9,9 @@
                                    every pull request since the newest stable release. A person rewrites it for
                                    people (CONTRIBUTING.md, "Releases") before `gh release create`.
 
-  release.py security              (.github/workflows/security.yml) the newest stable NixOS release with today's
-                                   nixpkgs, as a commit on SECURITY_BRANCH for the tests; nothing when it isn't needed
+  release.py security-plan         (.github/workflows/security.yml) does the newest stable NixOS release need today's
+                                   nixpkgs? Its new flake.lock, nothing when it doesn't
+  release.py security-commit       TAG, LOCK and WHY of the plan (environment) as a commit on SECURITY_BRANCH, to test
   release.py security-publish TAG SHA   the tests passed: release that commit as TAG ([nixos-]vX.Y.Z+1)
 
 Machines install only stable releases unless UPDATE_FOLLOW=nightly. Stdlib only; uses git and gh.
@@ -20,6 +21,7 @@ nixos-vX.Y.Z-nightly...). The Debian/Ubuntu line lives on release/2.4 with plain
 NixOS line only look at plain vX.Y.Z tags, so a Debian/Ubuntu machine never even sees a NixOS-only release and
 stays on its line; the NixOS updater only looks at nixos- tags.
 """
+import base64
 import json
 import os
 import re
@@ -244,33 +246,67 @@ def output(**kw):
         f.writelines(f"{k}={v}\n" for k, v in kw.items())
 
 
-def security():
+def security_plan():
+    """Whether tonight's nixpkgs is worth a release, and the new flake.lock. Changes nothing: this job may not write."""
     base = newest(tags(), stable_only=True)
     if not base:
         print("no stable release of this line yet: nothing to refresh")
         return 0
     tree = os.path.join(tempfile.mkdtemp(), "tree")
     sh("git", "worktree", "add", "--detach", tree, base)
-    lock = os.path.join(tree, "flake.lock")
-    with open(lock) as f:
+    path = os.path.join(tree, "flake.lock")
+    with open(path) as f:
         old = nixpkgs_lock(f.read())
     sh(*NIX, "flake", "update", "nixpkgs", "--flake", tree)
-    with open(lock) as f:
-        new = nixpkgs_lock(f.read())
+    with open(path) as f:
+        text = f.read()
+    new = nixpkgs_lock(text)
     why = security_why(old, new, changed_packages)
     if not why:
         print(f"{base} is fresh enough (nixpkgs {old[0][:12]}, newest {new[0][:12]})")
         return 0
-    if sh("git", "-C", tree, "status", "--porcelain") != "M flake.lock":
-        sys.exit("more than flake.lock changed")
-    git = ("git", "-C", tree, "-c", "user.name=github-actions[bot]",
-           "-c", "user.email=41898282+github-actions[bot]@users.noreply.github.com")
-    sh(*git, "commit", "-qam", f"flake: nixpkgs {time.strftime('%Y-%m-%d', time.gmtime(new[1]))}\n\n{why}")
-    sha = sh(*git, "rev-parse", "HEAD")
-    sh(*git, "push", "--force", "origin", f"{sha}:refs/heads/{SECURITY_BRANCH}")
     checks = json.loads(sh(*NIX, "eval", "--json", f"{tree}#checks.x86_64-linux", "--apply", "builtins.attrNames"))
     print(f"{security_tag(base)}: {why}")
-    output(tag=security_tag(base), sha=sha, tests=json.dumps(checks))
+    output(tag=security_tag(base), why=why, lock=base64.b64encode(text.encode()).decode(), tests=json.dumps(checks))
+    return 0
+
+
+def lock_is_nixpkgs_only(old, new):
+    """The new flake.lock differs from the old one only in which NixOS/nixpkgs commit it pins."""
+    a, b = json.loads(old), json.loads(new)
+    lk = b["nodes"]["nixpkgs"]["locked"]
+    if (lk.get("owner"), lk.get("repo"), lk.get("type")) != ("NixOS", "nixpkgs", "github"):
+        return False
+    a["nodes"]["nixpkgs"]["locked"] = lk
+    return a == b
+
+
+# GitHub refuses the workflow's own token a tag or release on a commit whose workflow files differ from the default
+# branch's. So a security release carries main's workflows; machines never run them.
+WORKFLOWS = ".github/workflows"
+
+
+def security_commit(tag, lock, why):
+    """The commit to test and release: the newest stable release with the planned flake.lock, on SECURITY_BRANCH."""
+    base = newest(tags(), stable_only=True)
+    if not base or security_tag(base) != tag:
+        print(f"{base} came out meanwhile; nothing to do for {tag}")
+        return 0
+    if not lock_is_nixpkgs_only(sh("git", "show", f"{base}:flake.lock"), lock):
+        sys.exit("the planned flake.lock changes more than NixOS's nixpkgs")
+    tree = os.path.join(tempfile.mkdtemp(), "tree")
+    git = ("git", "-C", tree, "-c", "user.name=github-actions[bot]",
+           "-c", "user.email=41898282+github-actions[bot]@users.noreply.github.com")
+    sh("git", "worktree", "add", "--detach", tree, base)
+    with open(os.path.join(tree, "flake.lock"), "w") as f:
+        f.write(lock)
+    sh(*git, "rm", "-rq", "--ignore-unmatch", WORKFLOWS)
+    sh(*git, "checkout", "origin/main", "--", WORKFLOWS)
+    sh(*git, "add", "-A")
+    sh(*git, "commit", "-qm", f"flake: nixpkgs {time.strftime('%Y-%m-%d', time.gmtime(nixpkgs_lock(lock)[1]))}\n\n{why}")
+    sha = sh(*git, "rev-parse", "HEAD")
+    sh(*git, "push", "--force", "origin", f"{sha}:refs/heads/{SECURITY_BRANCH}")
+    output(sha=sha)
     return 0
 
 
@@ -280,9 +316,12 @@ def security_publish(tag, sha):
         print(f"{base} came out meanwhile; not releasing {tag}")
         return 0
     sh("git", "fetch", "-q", "origin", SECURITY_BRANCH)
-    if sh("git", "rev-parse", f"{sha}^") != sh("git", "rev-parse", f"{base}^{{commit}}") or \
-            sh("git", "diff", "--name-only", base, sha) != "flake.lock":
-        sys.exit(f"{sha} isn't {base} with a new flake.lock")
+    changed = [f for f in sh("git", "diff", "--name-only", base, sha).splitlines() if not f.startswith(WORKFLOWS + "/")]
+    if sh("git", "rev-parse", f"{sha}^") != sh("git", "rev-parse", f"{base}^{{commit}}") or changed != ["flake.lock"] or \
+            not lock_is_nixpkgs_only(sh("git", "show", f"{base}:flake.lock"), sh("git", "show", f"{sha}:flake.lock")):
+        sys.exit(f"{sha} isn't {base} with a new nixpkgs")
+    if sh("git", "diff", "--name-only", sha, "origin/main", "--", WORKFLOWS):
+        sys.exit("main's workflows changed during the tests, so GitHub would refuse this release: again tomorrow night")
     why = sh("git", "log", "-1", "--format=%b", sha)
     body = f"Security and bug fixes for the system's packages; treehouse itself is the same as {base}.\n\n{why}\n"
     sh("gh", "release", "create", tag, "--target", sha, "--title", f"treehouse {tag[len(PREFIX) + 1:]} for NixOS",
@@ -315,8 +354,10 @@ def main(argv):
         return nightly("--dry-run" in argv)
     if argv[:1] == ["notes"]:
         return notes(argv[1] if len(argv) > 1 else "origin/main")
-    if argv == ["security"]:
-        return security()
+    if argv == ["security-plan"]:
+        return security_plan()
+    if argv == ["security-commit"]:
+        return security_commit(os.environ["TAG"], base64.b64decode(os.environ["LOCK"]).decode(), os.environ["WHY"])
     if argv[:1] == ["security-publish"] and len(argv) == 3:
         return security_publish(*argv[1:])
     print(__doc__)

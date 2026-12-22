@@ -39,6 +39,7 @@ def git(repo, *args):
 
 class UpdateCase(unittest.TestCase):
     def setUp(self):
+        self.enterContext(mock.patch.object(upd, "my_turn", lambda target: True))
         self.tmp = tempfile.mkdtemp(prefix="sbupd-")
         self.repo = os.path.join(self.tmp, "treehouse")
         os.makedirs(self.repo)

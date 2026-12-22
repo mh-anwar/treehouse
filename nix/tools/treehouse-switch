@@ -8,19 +8,24 @@ requests, an agent's edit of /etc/nixos.
       for up to --timeout seconds (default 300) and switch back if the check fails.
       --confirm: the check also waits for `treehouse-switch confirm` from a NEW connection (an agent on another
       machine reconnecting over SSH proves the machine is reachable from outside), like deploy-rs's magic rollback.
+      --automatic: nobody is watching (the nightly update): refuses (exit 3, nothing changed) a version whose switch
+      would stop running containers.
   treehouse-switch confirm        confirm the running switch (from a new SSH connection)
   treehouse-switch status         the last switch: state, versions, why it was rolled back
   treehouse-switch build [...]    build only (nothing changes)
   treehouse-switch --system PATH  switch to a system built elsewhere (already in this machine's store)
 
-Healthy means: sshd running and listening on port 22; Tailscale online or the default gateway answering; if
+Healthy means: sshd running and listening on port 22; Tailscale online if it was before, else Tailscale or the
+default gateway answering; if
 treehouse is on, its dashboard service running. A version that fails it is recorded in failed.json, so automatic
 updates don't try it again.
 """
 import argparse
 import fcntl
+import glob
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -121,20 +126,63 @@ def treehouse_ok():
     return not on or run(["systemctl", "is-active", "--quiet", "sharedbox-web.service"]).returncode == 0
 
 
-def check(timeout, need_confirm):
+def containers():
+    """How many containers run, of any account's Docker or the system's."""
+    return len(glob.glob("/sys/fs/cgroup/**/docker-*.scope", recursive=True))
+
+
+CONTAINER_UNITS = {"docker.service", "docker.socket", "containerd.service", "podman.service", "podman.socket"}
+
+
+def would_stop_containers(text):
+    """The container units `switch-to-configuration dry-activate` says it would stop or restart."""
+    hit = set()
+    for line in text.splitlines():
+        m = re.search(r"would (?:stop|restart) the following (?:user )?units: (.*)", line)
+        if m:
+            hit |= CONTAINER_UNITS & {u.strip() for u in m.group(1).split(",")}
+    return sorted(hit)
+
+
+def container_risk(new):
+    """Why switching to `new` would stop running containers, or ''. Not knowing counts as yes."""
+    n = containers()
+    if not n:
+        return ""
+    r = run([os.path.join(new, "bin", "switch-to-configuration"), "dry-activate"], stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, text=True)
+    if r.returncode != 0:
+        return f"couldn't tell what it would do to {n} running container(s)"
+    hit = would_stop_containers(r.stdout)
+    return f"it would restart {', '.join(hit)} and stop {n} running container(s)" if hit else ""
+
+
+def check(timeout, need_confirm, need_tailscale=False):
+    """need_tailscale: it was online before the switch. The gateway answering isn't enough then: people and the other
+    machines reach this one over Tailscale, and a version that breaks only that would count as healthy."""
     deadline = time.time() + timeout
-    last = ""
+    last, good = "", 0
     while time.time() < deadline:
-        s, n, t = ssh_ok() and firewall_ok(), tailscale_online() or gateway_ok(), treehouse_ok()
+        s, n, t = ssh_ok() and firewall_ok(), tailscale_online() or not need_tailscale and gateway_ok(), treehouse_ok()
         c = (not need_confirm) or os.path.exists(CONFIRM)
         last = f"ssh={'yes' if s else 'no'} network={'yes' if n else 'no'} treehouse={'yes' if t else 'no'}" + \
             (f" confirmed={'yes' if c else 'no'}" if need_confirm else "")
-        if s and n and t and c:
+        good = good + 1 if s and n and t and c else 0
+        if good >= 3:      # 10 s apart: right after a switch, what is about to stop can still look fine
             log(f"healthy: {last}")
             return True, last
         time.sleep(5)
     log(f"not healthy after {timeout} s: {last}")
     return False, last
+
+
+def wait_for(ok, seconds):
+    end = time.time() + seconds
+    while not ok():
+        if time.time() > end:
+            return False
+        time.sleep(5)
+    return True
 
 
 def activate(system):
@@ -151,6 +199,7 @@ def apply(new, prev, timeout, need_confirm):
         pass
     rec = {"state": "switching", "new": new, "prev": prev, "started": int(time.time())}
     write_json(LAST, rec)
+    had_tailscale = tailscale_online()
     rc = activate(new)
     rec["switch_exit"] = rc   # 4 = some unit failed to start; the health check decides
     if rc not in (0, 4):
@@ -158,7 +207,7 @@ def apply(new, prev, timeout, need_confirm):
         # is still running, but the profile and maybe the boot menu point at the new one
         ok, why = False, f"switch-to-configuration failed (exit {rc})"
     else:
-        ok, why = check(timeout, need_confirm)
+        ok, why = check(timeout, need_confirm, had_tailscale)
     if ok:
         rec.update(state="done", finished=int(time.time()), health=why)
         write_json(LAST, rec)
@@ -167,9 +216,14 @@ def apply(new, prev, timeout, need_confirm):
     rec.update(state="rolling-back", health=why)
     write_json(LAST, rec)
     back = activate(prev)
-    failed = read_json(FAILED, {})
-    failed[new] = {"when": int(time.time()), "why": why}
-    write_json(FAILED, failed)
+    if had_tailscale and "network=no" in why and "ssh=yes" in why and "treehouse=yes" in why \
+            and not wait_for(tailscale_online, 120):
+        # offline on the version before as well: the internet went away meanwhile. The new one may be fine
+        rec["outage"] = True
+    else:
+        failed = read_json(FAILED, {})
+        failed[new] = {"when": int(time.time()), "why": why}
+        write_json(FAILED, failed)
     rec.update(state="rolled-back", finished=int(time.time()), rollback_exit=back)
     write_json(LAST, rec)
     return 1
@@ -184,6 +238,7 @@ def main():
     ap.add_argument("--timeout", type=int, default=300)
     ap.add_argument("--confirm", action="store_true")
     ap.add_argument("--no-wait", action="store_true")
+    ap.add_argument("--automatic", action="store_true")
     ap.add_argument("--system", help="switch to this already built system instead of building the flake")
     ap.add_argument("--new")
     ap.add_argument("--prev")
@@ -221,6 +276,11 @@ def main():
     if new in read_json(FAILED, {}) and os.environ.get("TREEHOUSE_SWITCH_RETRY") != "1":
         raise SystemExit(f"{new} was rolled back before ({read_json(FAILED, {})[new].get('why')}); "
                          "TREEHOUSE_SWITCH_RETRY=1 tries it again")
+    if a.automatic:
+        risk = container_risk(new)
+        if risk:
+            log(f"not switching by itself: {risk}")
+            return 3
     unit = f"treehouse-switch-{int(time.time())}"
     cmd = ["systemd-run", "--unit", unit, "--collect", "--quiet", "--property", "KillMode=process",
            "--setenv", f"PATH={os.environ.get('PATH', '')}",

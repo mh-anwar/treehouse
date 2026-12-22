@@ -64,3 +64,28 @@ def nixos_reboot_required(booted=NIXOS_BOOTED, profile=NIXOS_PROFILE):
         return max(0.0, (time.time() - os.lstat(profile).st_mtime) / 86400)
     except OSError:
         return 0.0
+
+
+def nixos_start_failed(booted=NIXOS_BOOTED, profile=NIXOS_PROFILE, boot_time=None):
+    """The new version's kernel (or initrd) didn't start: this machine has started since the version was installed, and
+    came up on another one (boot counting went back). '' or the version's treehouse commit, "?" if it names none."""
+    if nixos_reboot_required(booted, profile) is None:
+        return ""
+    try:
+        if boot_time is None:
+            with open("/proc/uptime") as f:
+                boot_time = time.time() - float(f.read().split()[0])
+        if os.lstat(profile).st_mtime >= boot_time:
+            return ""
+    except (OSError, ValueError, IndexError):
+        return ""
+    return nixos_commit(profile) or "?"
+
+
+def nixos_commit(system=NIXOS_PROFILE):
+    """The (short) treehouse commit a system was built from, or ''."""
+    try:
+        with open(os.path.join(system, "etc", "treehouse", "version")) as f:
+            return f.read().strip()
+    except OSError:
+        return ""

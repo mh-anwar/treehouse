@@ -412,7 +412,7 @@ class Fleet(unittest.TestCase):
         t, now, since = "abcdef123456", 10_000_000, 10_000_000 - 120
         v = lambda upd, **kw: rec.update_verdict({"update": upd, **kw}, t, now, since)[0]  # noqa: E731
         self.assertEqual(v({"state": "running", "target": t, "started": now - 300}), "wait")
-        stale = {"update": {"state": "running", "target": t, "started": now - 3 * 3600}}  # crashed mid-update
+        stale = {"update": {"state": "running", "target": t, "started": now - 13 * 3600}}  # crashed mid-update
         self.assertEqual(rec.update_verdict(stale, t, now, now - 31 * 60)[0], "go")
         self.assertEqual(v({"state": "done", "commit": t, "finished": now - 60}), "wait")  # settling
         self.assertEqual(v({"state": "done", "commit": t, "finished": now - 3600}), "go")
@@ -982,6 +982,10 @@ class NetworkConfigBroken(unittest.TestCase):
 
 
 class Wiring(unittest.TestCase):
+    def setUp(self):
+        import sbdistro
+        self.enterContext(mock.patch.object(sbdistro, "nixos_reboot_required", lambda *a: None))
+
     def test_the_installer_installs_and_sets_it_up(self):
         with open(os.path.join(ROOT, "install.sh")) as f:
             text = f.read()

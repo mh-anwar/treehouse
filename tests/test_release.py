@@ -1,5 +1,6 @@
 """Nightly releases and stable-release draft notes (.github/release.py): versions, PR numbers, notes. No network."""
 
+import base64
 import importlib.util
 import json
 import os
@@ -103,16 +104,26 @@ class Security(unittest.TestCase):
     def test_no_stable_release_yet(self):
         with mock.patch.object(rel, "tags", lambda: ["nixos-v3.0.0-nightly.20261222.1"]), \
                 mock.patch.object(rel, "sh", side_effect=AssertionError):
-            self.assertEqual(rel.security(), 0)
+            self.assertEqual(rel.security_plan(), 0)
 
     def test_a_real_repository(self):
-        """security makes a commit with only a new flake.lock; publish takes that commit and nothing else."""
+        """The commit has only a new nixpkgs (and main's workflows, or GitHub refuses the release); publish takes that
+        commit and nothing else."""
         with tempfile.TemporaryDirectory() as d:
             up, repo = os.path.join(d, "up.git"), os.path.join(d, "repo")
             real = subprocess.run
             git = lambda *a: real(["git", *a], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()  # noqa: E731
             lock = lambda rev, days: json.dumps({"nodes": {"nixpkgs": {"locked": {  # noqa: E731
-                "rev": rev, "lastModified": days * 86400}}}})
+                "owner": "NixOS", "repo": "nixpkgs", "type": "github", "rev": rev, "lastModified": days * 86400}}}})
+
+            def workflow(text):
+                os.makedirs(os.path.join(repo, rel.WORKFLOWS), exist_ok=True)
+                with open(os.path.join(repo, rel.WORKFLOWS, "x.yml"), "w") as f:
+                    f.write(text)
+                git("add", "-A")
+                git("commit", "-qm", "workflow")
+                git("push", "-q", "origin", "main")
+                git("fetch", "-q", "origin")
             real(["git", "init", "-q", "--bare", up], check=True)
             real(["git", "init", "-q", "-b", "main", repo], check=True)
             git("config", "user.name", "t")
@@ -120,9 +131,9 @@ class Security(unittest.TestCase):
             git("remote", "add", "origin", up)
             with open(os.path.join(repo, "flake.lock"), "w") as f:
                 f.write(lock("a", 100))
-            git("add", "-A")
-            git("commit", "-qm", "one")
+            workflow("old")
             git("tag", "nixos-v3.0.0")
+            workflow("new")
             made, out = [], os.path.join(d, "out")
 
             def run(cmd, **kw):
@@ -137,13 +148,22 @@ class Security(unittest.TestCase):
                     return real(cmd, cwd=repo, **kw)
                 return subprocess.CompletedProcess(cmd, 0, "", "")
             with mock.patch.object(rel.subprocess, "run", run), mock.patch.dict(os.environ, GITHUB_OUTPUT=out):
-                self.assertEqual(rel.security(), 0)
-                with open(out) as f:
-                    got = dict(line.rstrip("\n").split("=", 1) for line in f)
+                rel.security_plan()
+                read = lambda: dict(line.rstrip("\n").split("=", 1) for line in open(out))  # noqa: E731
+                plan = read()
+                lock_text = base64.b64decode(plan["lock"]).decode()
+                with self.assertRaises(SystemExit):         # not NixOS's own nixpkgs
+                    rel.security_commit(plan["tag"], lock_text.replace("NixOS", "someone"), "x")
+                rel.security_commit(plan["tag"], lock_text, plan["why"])
+                got = read()
+                self.assertEqual(git("show", got["sha"] + ":" + rel.WORKFLOWS + "/x.yml"), "new")
                 self.assertEqual((got["tag"], got["tests"]), ("nixos-v3.0.1", '["vm-basics"]'))
                 rel.security_publish(got["tag"], got["sha"])
                 self.assertEqual(made[0][:4], ("gh", "release", "create", "nixos-v3.0.1"))
                 self.assertEqual(made[0][made[0].index("--target") + 1], got["sha"])
+                workflow("newer")                           # main moved on while the tests ran
+                with self.assertRaises(SystemExit):
+                    rel.security_publish(got["tag"], got["sha"])
                 with open(os.path.join(repo, "other"), "w") as f:
                     f.write("x")
                 git("add", "-A")

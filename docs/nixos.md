@@ -356,18 +356,26 @@ must stay readable by the version before, as they already must for the update ro
 **Automatic updates** (`sharedbox-autoupdate.timer`, nightly, `AUTO_UPDATE`): `sharedbox-update --auto` on NixOS
 moves the `treehouse` input of `/etc/nixos/flake.lock` to the newest stable release of the NixOS line, tagged
 `nixos-vX.Y.Z` (`UPDATE_FOLLOW=nightly`: the newest `nixos-…-nightly` pre-release) and runs `treehouse-switch`. Only forward. Linked machines take
-it one at a time, and one that had to switch back stops the rest (`sharedbox-recovery update-gate`); a machine under
-planned maintenance (`box maintenance on`) skips the night. nixpkgs follows the release's own lock (the
+it one at a time, in order of their names (`sharedbox-recovery update-gate`): each waits until every machine before it
+runs the new version well. One that had to switch back, or couldn't start it, stops the rest. One that stops
+answering is waited for up to 2 hours, then the rest don't update that night: the update may be why it is silent. Only a
+machine that was off since before that night is skipped, or one under planned maintenance (`box maintenance on`), which
+doesn't update itself either. Nobody watches this switch, so it also refuses a version that would stop running
+containers (`treehouse-switch --automatic`), and a version that takes Tailscale down counts as unhealthy although the
+local network works. nixpkgs follows the release's own lock (the
 update refuses a lock whose nixpkgs isn't NixOS's own repository), so NixOS security updates arrive with
 treehouse releases (below). A machine on a commit deployed by hand only moves to a release that contains it; until then
 the audit says so. An update that needs a restart (a new kernel) gets it in a night in which no agent is mid-turn
-for a while (`REBOOT_TIME`, up to 2 hours); otherwise it tries again the next night. The dashboard's "Update treehouse" button and `box friends update` run the same.
+(`REBOOT_TIME`, waiting up to 2 hours); otherwise it tries again the next night, and after 3 nights it asks the owner
+once. The planned restarts (`SCHEDULED_REBOOT_DAYS`) skip such a night too. A version that didn't start is not restarted
+into again: the machine runs the one before, the owner is told once, and the other machines don't restart into it. The dashboard's "Update treehouse" button and `box friends update` run the same.
 
 **Security fixes** reach machines without anyone making a release, once the repository variable `SECURITY_RELEASES` is
 `on` (without it the workflow skips every job) and a first stable release exists. Every night `.github/workflows/security.yml` takes the
 newest stable release, updates only its nixpkgs to the newest NixOS channel, and releases that as the next patch version
 (`nixos-vX.Y.Z+1`) after every check of this flake (all VM tests: a bad version, a broken network, a crash, the rescue
-system, ...) passed on that exact commit. Unreleased work on main is never in it. It does so when the packages are a
+system, ...) passed on that exact commit. Unreleased work on main is never in it (only main's
+workflow files are, because GitHub refuses the release otherwise; machines never run them). It does so when the packages are a
 week old, or at once when the kernel, OpenSSH, OpenSSL, Docker or another package in `URGENT` (`.github/release.py`)
 changed. A failed test means no release, and GitHub mails whoever set the schedule. The next release from main
 must have at least as new packages: `release.py notes` refuses otherwise. The audit reports packages older than 3 weeks,
@@ -489,7 +497,7 @@ such a machine over.
 | `eval-sample`, `eval-converted-bios`, `eval-converted-uefi` | A typical configuration, and those of machines moved in place, evaluate and build |
 | `vm-basics` | Boot blessed and recorded as last good, watchdog armed, firewall (private network SSH yes, other ports no, passwords no); the dashboard answers and a friend's account made at runtime survives a switch, a crash and a restart; kernel panic reboots, frozen PID 1 -> watchdog reset; the wired port has the `fq` queue and GRO forwarding; SSH to a machine in `BOXES` reuses one connection |
 | `vm-unreachable` | A version that can't reach its gateway reboots itself 3 times, then the last good one boots and is blessed |
-| `vm-missing-disk` | A version whose initrd waits for a missing disk reboots and falls back |
+| `vm-missing-disk` | A version whose initrd waits for a missing disk reboots and falls back, and gets no nightly restart again |
 | `vm-hang` | A unit that hangs before the system is up: the deadline reboots, the last good version boots |
 | `vm-all-bad` | Every version bad -> the rescue entry boots by itself -> unclaimed, it gives the versions another try |
 | `vm-initrd-ssh` | SSH into the initrd during a held boot |

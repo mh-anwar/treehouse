@@ -11,6 +11,7 @@ Boot stages (GRUB counts attempts in grubenv `th_try`; a boot that reaches the r
 then back to 1.
 """
 
+import datetime
 import ipaddress
 import json
 import re
@@ -514,33 +515,82 @@ def announce_clash(me, order, announced, my_ts, quiet=(), window_s=ANNOUNCE_WIND
 
 UPDATE_SETTLE_S = 10 * 60   # the machine before must have run the new version this long, healthy
 UPDATE_FIRST_WAIT_S = 30 * 60  # how long to wait for the machine before to start its nightly update at all
-UPDATE_RUNNING_MAX_S = 3600    # an update "running" longer than this is stale (sharedbox-update's own limit)
+UPDATE_RUNNING_MAX_S = 12 * 3600  # an update "running" longer than this was cut off (a crash), on an earlier night
+UPDATE_LAST_SEEN_S = 3 * 3600  # a machine off for longer than this when the wait starts was off before tonight's updates
+
+
+def iso_ts(s):
+    """Seconds since 1970 of "2026-01-02T03:04:05.6Z" (Tailscale's LastSeen); 0 when unknown (year 1 means never)."""
+    try:
+        t = datetime.datetime.fromisoformat(str(s).replace("Z", "+00:00")).timestamp()
+        return t if t > 0 else 0
+    except (ValueError, OverflowError):
+        return 0
+
+
+def same_commit(a, b):
+    """Two commits of which either may be shortened (a machine's own version is 7 characters, `target` 12)."""
+    a, b = str(a or ""), str(b or "")
+    n = min(len(a), len(b))
+    return n >= 7 and a[:n] == b[:n]
+
+
+def update_broke(peer, target):
+    """A machine (its recovery-status answer) had to undo `target`, couldn't start it, or was itself stopped by one
+    that did: why, or ''."""
+    upd = peer.get("update") or {}
+    if same_commit(upd.get("start_failed"), target):
+        return "it couldn't start this version and came back on the one before"
+    if same_commit(upd.get("broke"), target) or \
+            upd.get("state") == "rolled_back" and same_commit(upd.get("target"), target):
+        return "it had to undo this update"
+    if same_commit((peer.get("held") or {}).get("target"), target):
+        return "a machine before it had to undo this update"
+    return ""
+
+
+def update_involved(peer, target):
+    """A machine that takes `target` tonight: installing it, has it, or waits for its own turn. If it stops answering
+    now, the update may be why."""
+    upd = peer.get("update") or {}
+    return same_commit((peer.get("gate") or {}).get("target"), target) or same_commit(upd.get("commit"), target) or \
+        upd.get("state") == "running" and same_commit(upd.get("target"), target)
+
+
+def silent_verdict(seen, state, now, since):
+    """A machine before this one that doesn't answer. seen: it answered as part of this update (update_involved);
+    state: what Tailscale says about it ({"online", "last_seen"}), None when it isn't on the tailnet any more.
+    -> "skip" only for a machine that was off before tonight's updates; "wait" for every other silence."""
+    if seen:
+        return "wait"
+    if state is None:
+        return "skip"
+    last = state.get("last_seen") or 0
+    return "skip" if not state.get("online") and last and last < since - UPDATE_LAST_SEEN_S else "wait"
 
 
 def update_verdict(peer, target, now, since, first_wait_s=UPDATE_FIRST_WAIT_S, settle_s=UPDATE_SETTLE_S):
-    """The nightly treehouse update: may this machine install `target` now? peer: the recovery-status answer of the
-    machine right before it that takes the same updates; since: when this machine's gate started.
-    -> ("go"|"wait"|"stop", reason). Only a machine that is installing this update right now (or settling on it, or
-    waiting for its own turn) is waited for, and only briefly: one that is off, failed for its own reasons, can't
-    fast-forward or isn't updating tonight never holds the others. One that had to undo this update, or that was
-    stopped by such a machine before it (`held`), stops them, unless it is trying the same update again right now."""
+    """The nightly treehouse update: may this machine install `target` now? peer: the recovery-status answer of a
+    machine before it that takes the same updates; since: when this machine's gate started.
+    -> ("go"|"wait"|"stop", reason). A machine that is installing this update right now (or settling on it, or
+    waiting for its own turn) is waited for; one that failed for its own reasons, can't fast-forward or isn't updating
+    tonight never holds the others. One that had to undo this update, or was stopped by such a machine, stops them,
+    unless it is trying the same update again right now."""
     upd = peer.get("update") or {}
     t = str(target or "")[:12]
-    if upd.get("state") == "running" and str(upd.get("target") or "")[:12] == t and \
+    if upd.get("state") == "running" and same_commit(upd.get("target"), t) and \
             now - int(upd.get("started") or 0) < UPDATE_RUNNING_MAX_S:
         return "wait", "it is installing this update"
-    if t and str(upd.get("commit") or "")[:12] == t:
+    broke = update_broke(peer, t)
+    if broke:
+        return "stop", broke
+    if same_commit(upd.get("commit"), t):
         if now - int(upd.get("finished") or 0) >= settle_s:
             return "go", ""
         return "wait", "it installed this update minutes ago"
     gate = peer.get("gate") or {}
-    if str(gate.get("target") or "")[:12] == t and now - int(gate.get("since") or 0) < 4 * 3600:
+    if same_commit(gate.get("target"), t) and now - int(gate.get("since") or 0) < 4 * 3600:
         return "wait", "it is waiting for its own turn to install this update"
-    if t and (str(upd.get("broke") or "")[:12] == t or
-              upd.get("state") == "rolled_back" and str(upd.get("target") or "")[:12] == t):
-        return "stop", "it had to undo this update"
-    if t and str((peer.get("held") or {}).get("target") or "")[:12] == t:
-        return "stop", "a machine before it had to undo this update"
     last = max(int(upd.get(k) or 0) for k in ("checked", "started", "finished"))
     if last >= since - 3600:
         return "go", ""  # its nightly update ran tonight and isn't installing this: nothing to wait for

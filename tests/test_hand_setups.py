@@ -37,15 +37,6 @@ class PlannedRestart(unittest.TestCase):
         with mock.patch.object(jan.distro, "nixos_reboot_required", lambda: None):
             jan.cmd_reboot(cfg, args)
         self.assertEqual(called, [])
-        # a new kernel is waiting, and an agent works through the whole wait: not tonight
-        events = []
-        with mock.patch.object(jan.distro, "nixos_reboot_required", lambda: 0.1), \
-                mock.patch.object(jan, "REBOOT_WAIT_MAX", 0), mock.patch.object(jan.sb, "pkg_busy", lambda: False), \
-                mock.patch.object(jan.sb, "limited_accounts", lambda c: {"ada": (1000, None)}), \
-                mock.patch.object(jan.sb, "busy_agents", lambda uids, seconds=0: {9: (1000, "claude")}), \
-                mock.patch.object(jan.sb, "log_event", lambda *a, **k: events.append((a[0], k.get("why")))):
-            jan.cmd_reboot(cfg, args)
-        self.assertEqual((called, events), ([], [("reboot_skipped", "agents are still working")]))
 
     def test_restart_waits_for_the_owners_agents_and_package_installs(self):
         events, out = [], []

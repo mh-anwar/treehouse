@@ -481,6 +481,9 @@ let
               set_default(missingdisk)
               reboot_by_hand()
               back_to_good("missingdisk")
+              # the profile still names the version that didn't start: no restart into it every night
+              out = machine.succeed("/usr/lib/sharedbox/sharedbox-janitor reboot --if-required")
+              assert "didn't start last time" in out, out
 
         if want("hang"):
           with subtest("9. a unit hanging before the system is up: deadline, reboot, fallback"):

@@ -28,6 +28,7 @@ import json
 import os
 import pwd
 import re
+import socket
 import selectors
 import shutil
 import subprocess
@@ -400,6 +401,10 @@ def cmd_tick(cfg, a):
             except Exception as e:  # noqa: BLE001 - one part never stops the rest
                 print(f"{what}: {e!r}", file=sys.stderr)
     if not a.dry_run:
+        try:
+            note_failed_start()
+        except Exception as e:  # noqa: BLE001 - the rest of the tick must still run
+            print(f"failed start: {e!r}", file=sys.stderr)
         try:
             crash_pass(cfg)
         except Exception as e:  # noqa: BLE001 - the rest of the tick must still run
@@ -847,15 +852,95 @@ def after_gate_wait(start, uids):
         time.sleep(60)
 
 
+RESTART_MISSED = os.path.join(sb.STATE_DIR, "restart-missed.json")   # nights an update's restart gave way to agents
+RESTART_ASK_NIGHTS = 3
+
+
+def recovery_cmd(*args, timeout=300):
+    """`sharedbox-recovery ARGS`: its exit code, None when it couldn't run."""
+    try:
+        return subprocess.run([os.path.join(sb.LIB_DIR, "sharedbox-recovery"), *args], timeout=timeout,
+                              capture_output=True).returncode
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def missed_night(cfg):
+    """Agents worked through the whole wait. A waiting update asks the owner once, after RESTART_ASK_NIGHTS nights."""
+    sb.log_event("reboot_skipped", None, why="agents are still working")
+    print("agents are still working: not restarting tonight")
+    try:
+        os.remove(sb.REBOOT_STATE)      # nobody is waiting any more
+    except OSError:
+        pass
+    if distro.nixos_reboot_required() is None:
+        return
+    system = os.path.realpath(distro.NIXOS_PROFILE)
+    st = sb.read_json(RESTART_MISSED, {}) or {}
+    if st.get("for") != system:
+        st = {"for": system, "nights": []}
+    st["nights"] = sorted({*st["nights"], time.strftime("%Y-%m-%d", time.localtime(time.time()))})
+    if len(st["nights"]) >= RESTART_ASK_NIGHTS and not st.get("asked"):
+        st["asked"] = True
+        name = socket.gethostname()
+        recovery_cmd("tell-owner", "--kind", "restart-waiting", "--id", "restart-waiting:" + os.path.basename(system),
+                     "--title", f"{name} needs a restart for a security update, and agents are always working",
+                     "--text", f"An installed update (a new kernel or Docker) only works after {name} restarts. It tried "
+                     f"{len(st['nights'])} nights, and each time agents worked through the 2-hour wait. It keeps trying "
+                     f"every night and never interrupts them. To have it sooner, pick a time and restart {name} from the "
+                     "dashboard. This message comes once per update.")
+    sb.write_json(RESTART_MISSED, st, mode=0o600)
+
+
+def note_failed_start():
+    """A new version that couldn't start: recorded for the other machines (they don't start it either) and told to the
+    owner once. The machine runs the version before; the next release is installed as always."""
+    path = os.path.join(sb.STATE_DIR, "update.json")
+    st = sb.read_json(path, {}) or {}
+    bad = distro.nixos_start_failed()
+    if bad == (st.get("start_failed") or ""):
+        return
+    sb.write_json(path, {**st, "start_failed": bad}, mode=0o644)
+    if not bad:
+        return
+    sb.log_event("update_start_failed", None, commit=bad)
+    name = socket.gethostname()
+    recovery_cmd("tell-owner", "--kind", "start-failed", "--level", "high", "--id", f"start-failed:{bad}",
+                 "--title", f"{name} couldn't start its new version and runs the one before",
+                 "--text", f"{name} restarted into treehouse {bad}, which didn't come up, and went back by itself. It works, "
+                 "without that update's new kernel. It doesn't try this version again at night, and your other machines "
+                 f"don't restart into it. The next release is installed as usual. Ask your agent on {name} to look: "
+                 "journalctl --list-boots, bootctl list.")
+
+
+def warned_restart(cmd, uids, warn_s=5 * 60):
+    """The restart with its 5-minute warning; called off when an agent starts working meanwhile. shutdown's exit code,
+    None when called off."""
+    rc = subprocess.run(cmd).returncode
+    if rc != 0 or not uids:
+        return rc
+    end = time.time() + warn_s - 30
+    while time.time() < end:
+        time.sleep(20)
+        if sb.busy_agents(set(uids), seconds=5):
+            subprocess.run(["/sbin/shutdown", "-c", "Not restarting now: an agent started working."])
+            return None
+    return rc
+
+
 def cmd_reboot(cfg, a):
     """The SCHEDULED_REBOOT_DAYS reboot, and (--if-required, every night) the restart an installed update needs.
-    While any account's agent (a friend's or the owner's) is mid-turn (claude/codex/opencode using CPU) it waits, up
-    to REBOOT_WAIT_MAX, then reboots anyway with 5 minutes' warning (a restart for an update tries again the next night
-    instead: agents often work all night, and the audit reports a restart that waits over 3 days); it also waits for a package install to finish
-    (up to PKG_WAIT_MAX more). Nothing else restarts the machine for updates."""
-    if getattr(a, "if_required", False) and distro.nixos_reboot_required() is None:
-        print("no update needs a restart")
-        return
+    Neither ever interrupts an agent (a friend's or the owner's; mid-turn = claude/codex/opencode using CPU): it waits
+    up to REBOOT_WAIT_MAX for them, then leaves it for another night (missed_night). It also waits for a package
+    install to finish (up to PKG_WAIT_MAX more). A version that didn't start, here or on another machine, gets no
+    restart. Nothing else restarts the machine for updates."""
+    if getattr(a, "if_required", False):
+        if distro.nixos_reboot_required() is None:
+            print("no update needs a restart")
+            return
+        if distro.nixos_start_failed():
+            print("the installed version didn't start last time: not restarting for it again")
+            return
     if cfg.get("HACKATHON") == "1":
         print("hackathon mode is on: skipping the scheduled reboot")
         return
@@ -897,13 +982,12 @@ def cmd_reboot(cfg, a):
         if a.dry_run:
             break
         time.sleep(60)
-    if busy and getattr(a, "if_required", False) and not a.dry_run:
-        try:
-            os.remove(sb.REBOOT_STATE)      # nobody is waiting any more
-        except OSError:
-            pass
-        sb.log_event("reboot_skipped", None, why="agents are still working")
-        print("agents are still working: the restart for updates tries again tomorrow night")
+    if busy and not a.dry_run:
+        return missed_night(cfg)
+    if distro.nixos_reboot_required() is not None and not distro.nixos_start_failed() and not a.dry_run and \
+            recovery_cmd("start-gate", "--target", distro.nixos_commit() or "none") == GATE_REFUSE:
+        sb.log_event("reboot_skipped", None, why="another machine couldn't start this version")
+        print("not restarting: another machine couldn't start the version that is waiting here")
         return
     sched = sb.reboot_schedule_text(cfg)
     what = "restart for updates" if getattr(a, "if_required", False) else "scheduled reboot"
@@ -943,7 +1027,7 @@ def cmd_reboot(cfg, a):
         if why_not:
             sb.log_event("reboot_skipped", None, why=why_not)
             print(f"not restarting tonight: {why_not}")
-            return
+            return missed_night(cfg) if "mid-turn" in why_not else None
         # "back by" now, fresh: a machine that waited for its agents must not let the next one start while it's
         # still up (it would then go down while that one is down)
         try:
@@ -959,13 +1043,15 @@ def cmd_reboot(cfg, a):
                                     "waited": int(time.time() - start)}, mode=0o644)
     sb.log_event("reboot_scheduled", None, waited_min=int((time.time() - start) // 60),
                  why="updates" if getattr(a, "if_required", False) else "schedule")
-    rc = subprocess.run(cmd).returncode
+    rc = warned_restart(cmd, uids)
+    if rc is None:
+        missed_night(cfg)
     if rc != 0 and announced:  # the restart didn't happen: the others stop waiting for it
         try:
             run_gate([gate, "restart-gate", "--why", why, "--phase", "withdraw"])
         except (OSError, subprocess.TimeoutExpired):
             pass
-    sys.exit(rc)
+    sys.exit(rc or 0)
 
 
 CRASH_UNITS_STATE = os.path.join(sb.STATE_DIR, "crash-units.json")
