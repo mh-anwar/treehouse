@@ -79,6 +79,11 @@ class Full(No):
     """That machine takes no more browsers now; another one may."""
 
 
+def own_lock(path):
+    """sbcommon.open_lock, without loading sbcommon while a test waits: only this account may open the file."""
+    return os.fdopen(os.open(path, os.O_RDWR | os.O_CREAT, 0o600), "r+")
+
+
 def say(text):
     with contextlib.suppress(OSError):
         os.write(2, f"[treehouse] {text}\n".encode())
@@ -328,7 +333,7 @@ class Store:
             return {}
 
     def update(self, fn):
-        with open(self.path + ".lock", "w") as lock:
+        with own_lock(self.path + ".lock") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             d = self.read()
             fn(d)
@@ -684,11 +689,13 @@ def main_serve():
 
 
 def setting(name):
+    """One value from the settings file, the last one as everywhere (sbcommon.load_config, without loading it)."""
+    v = ""
     with contextlib.suppress(OSError), open(CONF) as f:
         for ln in f:
             if ln.startswith(name + "="):
-                return ln.partition("=")[2].split("#")[0].strip().strip("\"'")
-    return ""
+                v = ln.partition("=")[2].strip().strip("\"'")
+    return v
 
 
 def limit(cores):
@@ -993,7 +1000,7 @@ def prepare(exe, name, dest, home):
 def main_prepare(exe, dests):
     home = pwd.getpwuid(os.getuid()).pw_dir
     store = Store(home)
-    with open(store.path + ".prepare", "w") as lock:
+    with own_lock(store.path + ".prepare") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:

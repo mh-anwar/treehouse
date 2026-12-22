@@ -7,7 +7,7 @@ let
   browsers = pkgs.playwright-driver.browsers-chromium;
   machine = name: cores: { pkgs, ... }: let ip = if name == "birchbox" then "100.64.0.1" else "100.64.0.2"; in {
     imports = [ self.nixosModules.default ];
-    virtualisation = { inherit cores; memorySize = if name == "birchbox" then 4096 else 8192; diskSize = 8192; };
+    virtualisation = { inherit cores; memorySize = if name == "birchbox" then 7168 else 14336; diskSize = 8192; };
     networking.hostName = name;
     networking.interfaces.eth1.ipv4.addresses = lib.mkForce [
       { address = ip; prefixLength = 24; }
@@ -25,6 +25,7 @@ let
         BOXES = "birchbox=100.64.0.1 oakbox=100.64.0.2";
         WEB_BIND = ip; MAIL_TO = "ada@example.net"; AUTO_UPDATE = "0";
         ROUTE_CHECKS = "pure test browser"; BROWSER_SLOTS = "2";
+        CHECK_SLOTS = "0";      # its queue would let two test runs start at a time, and nothing would meet the limit
       };
     };
     environment.systemPackages = [ pkgs.nodejs pkgs.bubblewrap pkgs.rsync pkgs.fontconfig ];
@@ -64,7 +65,7 @@ let
 in
 pkgs.testers.runNixOSTest {
   name = "treehouse-browsers";
-  nodes = { birchbox = machine "birchbox" 2; oakbox = machine "oakbox" 6; };
+  nodes = { birchbox = machine "birchbox" 2; oakbox = machine "oakbox" 8; };
   testScript = ''
     import json
     start_all()
@@ -76,9 +77,6 @@ pkgs.testers.runNixOSTest {
         m.succeed("loginctl enable-linger bob carol")
         m.wait_for_unit("user@2000.service")
         m.wait_for_unit("user@2001.service")
-
-    # the browser itself, not bubblewrap or a helper of the browser
-    CHROME = "pgrep -f '^[^ ]*chrome[^ ]* .*--remote-debugging-pipe'"
 
     def line(user, port=3000, secs=1):
         return (f"su - {user} -c 'cd app && PATH=/usr/lib/sharedbox/route-bin:$PATH TREEHOUSE_ROUTE=why PORT={port} SECS={secs} "
@@ -103,9 +101,9 @@ pkgs.testers.runNixOSTest {
         oakbox.succeed(f"su - {user} -c 'mkdir -p -m 700 ~/.ssh && echo \"{key}\" > ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys'")
 
     def calm():
-        # room is counted from the load, which the start of a VM fills for a minute
-        oakbox.wait_until_succeeds("awk '{ exit !($1 < 1 && $2 < 1.5) }' /proc/loadavg", timeout=600)
-        birchbox.sleep(16)
+        # the room treehouse itself counts there: the start of a VM, or the run before, fills it for a while
+        birchbox.wait_until_succeeds("su - bob -c 'box boxes' | awk '/^ *oakbox/ && $NF >= 4.5 { f = 1 } END { exit !f }'", timeout=600)
+        birchbox.succeed("rm -f /run/user/*/treehouse-route/browser-rooms.json")
     calm()
 
     with subtest("the first run stays here and gets the other machine ready in the background"):
@@ -115,16 +113,17 @@ pkgs.testers.runNixOSTest {
             birchbox.wait_until_succeeds(f"grep -q '\"ok\": true' /home/{user}/.sharedbox/route/browsers.json", timeout=120)
             print(state(user))
 
+    calm()
     listening = oakbox.succeed("ss -Hltnu | awk '{print $1, $5}' | sort")
 
     with subtest("the next one's browser runs on the machine with room, chosen by itself, and sees the app here"):
         out = run()
-        assert "cores 6" in out and "ended with 0" in out, out
+        assert "cores 8" in out and "ended with 0" in out, out
         assert state()["ran"]["oakbox"]["n"] == 1, state()
         assert "oakbox: 1 browsers ran there" in birchbox.succeed("su - bob -c 'box route'")
 
+    calm()
     birchbox.succeed(line("bob", secs=60) + " >&2 & echo")
-    oakbox.wait_until_succeeds(CHROME, timeout=60)
     oakbox.wait_until_succeeds("pgrep -u bob -f type=renderer", timeout=60)
 
     with subtest("everything the browser starts is in one group with a limit, below the machine's own work"):
@@ -138,9 +137,18 @@ pkgs.testers.runNixOSTest {
         oakbox.succeed("[ $(cat /proc/$(pgrep -u bob -f type=renderer | head -1)/limits | awk '/core file/{print $5}') = 0 ]")
 
     with subtest("another account there can't read what it shows or stores, or drive it"):
-        for f in ("environ", "maps", "mem", "root/tmp", "fd", "cwd/"):
-            for p in oakbox.succeed("pgrep -u bob chrome").split():
-                oakbox.fail(f"su - carol -c 'ls /proc/{p}/{f} && head -c 1 /proc/{p}/{f}' 2>/dev/null | grep -q .")
+        def read(user, path):
+            """What the account can read of a file or list of a folder."""
+            return oakbox.execute(f"su - {user} -c 'if [ -d {path} ]; then ls -A {path}/; else head -c 64 {path} | wc -c; fi' 2>/dev/null")[1].strip()
+        assert read("carol", "/proc/self/environ") == "64" and read("bob", "/proc/self/environ") == "64"
+        for p in oakbox.succeed("pgrep -u bob chrome").split():
+            for f in ("environ", "maps", "smaps", "fd", "root/", "cwd/", "map_files"):
+                assert read("carol", f"/proc/{p}/{f}") in ("", "0"), (p, f)
+        main = oakbox.succeed("pgrep -o -u bob chrome").strip()
+        assert "home" in read("bob", f"/proc/{main}/root/") and read("bob", f"/proc/{main}/environ") == "64"
+        assert "playwright" in oakbox.succeed(f"su - bob -c 'ls -A /proc/{main}/root/tmp'")
+        oakbox.fail("ls /tmp | grep -i playwright")
+        oakbox.succeed("su - bob -c 'ls ~/.cache/treehouse/browsers/*/browser' | grep -q .")
         oakbox.fail("su - carol -c 'ls /home/bob/.cache/treehouse'")
         oakbox.succeed("[ $(stat -c %a /home/bob/.cache/treehouse/browsers) = 700 ]")
         # nothing of it outside bob's home, and nothing listens anywhere
@@ -163,15 +171,17 @@ pkgs.testers.runNixOSTest {
             birchbox.succeed(line("bob" if i % 2 else "carol", port=3100 + i, secs=20) + " >&2 & echo")
         most, seen = 0, set()
         for _ in range(60):
-            got = oakbox.execute(CHROME)[1].split()
+            got = oakbox.execute("ls -d /sys/fs/cgroup/user.slice/user-*/user@*/background.slice/run-*")[1].split()
             most, seen = max(most, len(got)), seen | set(got)
             if birchbox.execute("[ $(cat /home/*/app/log-31* | grep -c 'ended with') = 6 ]")[0] == 0:
                 break
             birchbox.sleep(2)
-        logs = birchbox.succeed("tail -n 9 /home/*/app/log-31*")
+        logs = birchbox.succeed("tail -n 20 /home/*/app/log-31*")
         print(logs, most, seen)
         assert logs.count("ended with 0") == 6, logs
-        assert most == 2, most
+        there = logs.count("cores 8")
+        assert most == 2 and 2 <= there < 6 and logs.count("cores 2") == 6 - there, (most, there, logs)
+        assert "oakbox: it has no room for another browser" in logs, logs
 
     with subtest("the machine with the browser dies: the test says why, the next one runs here"):
         calm()

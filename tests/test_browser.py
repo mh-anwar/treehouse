@@ -97,7 +97,7 @@ class Whole(unittest.TestCase):
         write(f"{d}/bin/ssh", py + SSH, 0o755)
         write(f"{d}/bin/bwrap", py + BWRAP, 0o755)
         write(f"{d}/bin/systemd-run", '#!/bin/bash\nwhile [ "$1" != -- ]; do shift; done; shift; exec "$@"\n', 0o755)
-        write(f"{d}/conf", "BROWSER_SLOTS=2\n")
+        write(f"{d}/conf", "BROWSER_SLOTS=auto\nBROWSER_SLOTS=2\n")
         for i in range(4):
             write(f"{d}/slots/{i}", "", 0o444)
         write(f"{d}/project/.git/HEAD", "")
