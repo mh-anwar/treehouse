@@ -589,6 +589,10 @@ def _replace_session(con, sid, row, messages, tool_rows, blob_rows):
     con.execute("DELETE FROM messages WHERE sid=?", (sid,))
     con.execute("DELETE FROM tool_calls WHERE sid=?", (sid,))
     con.execute("DELETE FROM tool_blobs WHERE sid=?", (sid,))
+    _add_rows(con, sid, row, messages, tool_rows, blob_rows)
+
+
+def _add_rows(con, sid, row, messages, tool_rows, blob_rows):
     con.execute("INSERT OR REPLACE INTO sessions VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", row)
     con.executemany("INSERT INTO messages(sid,seq,ts,role,text) VALUES(?,?,?,?,?)",
                     [(sid, m["seq"], m["ts"], m["role"], m["text"]) for m in messages])
@@ -874,6 +878,24 @@ def _unb64(s):
         return None
 
 
+def _export_tools(con, sid, where="", args=()):
+    out = []
+    for r in con.execute("SELECT t.seq,t.ts,t.name,t.input,t.output,t.dur_s,t.is_error,b.in_len,b.out_len,"
+                         "b.input_z,b.output_z FROM tool_calls t LEFT JOIN tool_blobs b "
+                         f"ON b.sid=t.sid AND b.seq=t.seq WHERE t.sid=?{where} ORDER BY t.seq", (sid, *args)):
+        t = dict(r)
+        t["input_z"], t["output_z"] = _b64(t["input_z"]), _b64(t["output_z"])
+        out.append(t)
+    return out
+
+
+def _tool_rows(sid, tools):
+    """(tool_calls rows, tool_blobs rows) of what _export_tools made."""
+    return ([(sid, t["seq"], t["ts"], t["name"], t["input"], t["output"], t["dur_s"], t["is_error"]) for t in tools],
+            [(sid, t["seq"], t.get("in_len"), t.get("out_len"), _unb64(t.get("input_z")), _unb64(t.get("output_z")))
+             for t in tools if t.get("input_z") or t.get("output_z")])
+
+
 def export_since(home, since, box=None):
     """JSON lines of this machine's sessions updated after `since` (with messages incl. thinking, tool calls and their
     full compressed input/output as base64 "input_z"/"output_z"), for `box me pull`. Opens read-write so an
@@ -885,13 +907,7 @@ def export_since(home, since, box=None):
         d = dict(row)
         d["messages"] = [dict(r) for r in con.execute(
             "SELECT seq,ts,role,text FROM messages WHERE sid=? ORDER BY seq", (d["id"],))]
-        d["tools"] = []
-        for r in con.execute("SELECT t.seq,t.ts,t.name,t.input,t.output,t.dur_s,t.is_error,b.in_len,b.out_len,"
-                             "b.input_z,b.output_z FROM tool_calls t LEFT JOIN tool_blobs b "
-                             "ON b.sid=t.sid AND b.seq=t.seq WHERE t.sid=? ORDER BY t.seq", (d["id"],)):
-            t = dict(r)
-            t["input_z"], t["output_z"] = _b64(t["input_z"]), _b64(t["output_z"])
-            d["tools"].append(t)
+        d["tools"] = _export_tools(con, d["id"])
         yield json.dumps(d, ensure_ascii=False)
 
 
@@ -913,14 +929,124 @@ def import_lines(con, lines, skip_boxes=()):
         if not isinstance(d, dict) or not isinstance(d.get("id"), str) or d.get("box") in skip_boxes:
             continue
         sid = d["id"]
-        tools = d.get("tools", [])
-        blobs = [(sid, t["seq"], t.get("in_len"), t.get("out_len"), _unb64(t.get("input_z")),
-                  _unb64(t.get("output_z"))) for t in tools if t.get("input_z") or t.get("output_z")]
         with con:
             _replace_session(con, sid, [d.get(c) for c in SESSION_COLS], d.get("messages", []),
-                             [(sid, t["seq"], t["ts"], t["name"], t["input"], t["output"], t["dur_s"], t["is_error"])
-                              for t in tools], blobs)
+                             *_tool_rows(sid, d.get("tools", [])))
         n += 1
+    return n
+
+
+# A session that is still going changes all day, and is long: only the parts that changed travel (`box _me-export
+# --parts`). The sender lists its updated sessions with a hash per BLOCK rows, the receiver answers with the blocks it
+# doesn't have, and gets those.
+BLOCK = 64
+
+
+def _blocks(con, sid):
+    """{"3": hash} of one session's messages and tool calls, BLOCK numbers (seq) at a time."""
+    parts = {}
+    for q in ("SELECT seq,ts,role,text FROM messages WHERE sid=? ORDER BY seq,id",
+              "SELECT t.seq,t.ts,t.name,t.input,t.output,t.dur_s,t.is_error,b.in_len,b.out_len,b.input_z,b.output_z "
+              "FROM tool_calls t LEFT JOIN tool_blobs b ON b.sid=t.sid AND b.seq=t.seq WHERE t.sid=? "
+              "ORDER BY t.seq,t.id"):
+        for r in con.execute(q, (sid,)):
+            h = parts.setdefault(str(r[0] // BLOCK), hashlib.blake2b(digest_size=12))
+            h.update(repr(tuple(r)).encode("utf-8", "replace"))
+    return {k: h.hexdigest() for k, h in parts.items()}
+
+
+def export_parts(home, since, box, inp, out):
+    con = connect(db_path(home))
+    con.row_factory = sqlite3.Row
+    # one snapshot for the hashes and the rows: an indexing pass in between can't mix two versions of a session
+    con.execute("BEGIN")
+    ids = [r[0] for r in con.execute("SELECT id FROM sessions WHERE box=? AND updated>? ORDER BY updated",
+                                     (box or socket.gethostname(), since))]
+    for sid in ids:
+        out.write(json.dumps([sid, _blocks(con, sid)]) + "\n")
+    out.write("\n")
+    out.flush()
+    want = json.loads(inp.readline() or "{}")
+    for sid in ids:
+        d = dict(con.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone())
+        d["blocks"] = {}
+        for k in want.get(sid) or []:
+            r = (int(k) * BLOCK, int(k) * BLOCK + BLOCK)
+            d["blocks"][k] = {"messages": [dict(m) for m in con.execute(
+                "SELECT seq,ts,role,text FROM messages WHERE sid=? AND seq>=? AND seq<? ORDER BY seq,id", (sid, *r))],
+                "tools": _export_tools(con, sid, " AND t.seq>=? AND t.seq<?", r)}
+        out.write(json.dumps(d, ensure_ascii=False) + "\n")
+    out.flush()
+    con.close()
+
+
+def import_parts(con, src, reply):
+    """The receiving side of export_parts. Returns how many sessions changed; raises ValueError when the sender
+    stopped early (what arrived whole is stored)."""
+    want, gone, listed = {}, {}, False
+    for line in src:
+        if not line.strip():
+            listed = True
+            break
+        sid, theirs = json.loads(line)
+        mine = _blocks(con, sid)
+        want[sid] = [k for k, h in theirs.items() if mine.get(k) != h]
+        gone[sid] = [k for k in mine if k not in theirs]
+    if not listed:
+        raise ValueError("no list of sessions")
+    reply.write(json.dumps(want) + "\n")
+    reply.flush()
+    n = 0
+    for line in src:
+        d = json.loads(line)
+        sid = d["id"]
+        if sid not in want or set(d["blocks"]) != set(want[sid]):
+            raise ValueError("not what was asked for")
+        with con:
+            for k in want[sid] + gone[sid]:
+                for t in ("messages", "tool_calls", "tool_blobs"):
+                    con.execute(f"DELETE FROM {t} WHERE sid=? AND seq>=? AND seq<?",
+                                (sid, int(k) * BLOCK, int(k) * BLOCK + BLOCK))
+            _add_rows(con, sid, [d.get(c) for c in SESSION_COLS], [m for b in d["blocks"].values() for m in b["messages"]],
+                      *_tool_rows(sid, [t for b in d["blocks"].values() for t in b["tools"]]))
+        n += 1
+    if n != len(want):
+        raise ValueError("stopped early")
+    return n
+
+
+# Compressed, on a connection of its own: a connection shared with other commands (ControlMaster) was opened without
+# compression, and ssh then ignores the option.
+COMPRESSED = ("-o", "ControlPath=none", "-o", "Compression=yes")
+
+
+def _pull_one(con, dest, since, ssh_opts):
+    """Sessions stored from one machine; raises OSError or ValueError."""
+    cmd = ["ssh", *ssh_opts, *COMPRESSED, dest, f"{' '.join(NICE)} box _me-export --since {since:.0f}"]
+    p = subprocess.Popen([*cmd[:-1], cmd[-1] + " --parts"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL, text=True)
+    try:
+        n = import_parts(con, p.stdout, p.stdin)
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        n = e
+    for f in (p.stdout, p.stdin):      # a sender still writing or waiting stops at once
+        try:
+            f.close()
+        except OSError:
+            pass
+    try:
+        p.wait(30)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.wait()
+    if p.returncode == 2:      # an older treehouse there doesn't know --parts: whole sessions
+        p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        n = import_lines(con, p.stdout)
+        p.wait()
+    if p.returncode:
+        raise ValueError(f"exit {p.returncode}")
+    if isinstance(n, Exception):
+        raise ValueError(str(n))
     return n
 
 
@@ -935,17 +1061,10 @@ def pull(home, dests, ssh_opts=()):
         since = float(row[0]) if row else 0.0
         started = time.time()
         try:
-            p = subprocess.Popen(["ssh", *ssh_opts, dest, f"{' '.join(NICE)} box _me-export --since {since:.0f}"],
-                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                 text=True)
-            n = import_lines(con, p.stdout)
-            if p.wait() == 0:
-                con.execute("INSERT OR REPLACE INTO meta VALUES(?,?)", (key, str(started - 60)))
-                con.commit()
-                out[name] = n
-            else:
-                out[name] = f"error (exit {p.returncode})"
-        except OSError as e:
+            out[name] = _pull_one(con, dest, since, ssh_opts)
+            con.execute("INSERT OR REPLACE INTO meta VALUES(?,?)", (key, str(started - 60)))
+            con.commit()
+        except (OSError, ValueError) as e:
             out[name] = f"error ({e})"
     con.close()
     return out
@@ -1127,7 +1246,7 @@ def push(home, hosts, box, run=subprocess.run):
             out[host] = 0
             continue
         try:
-            r = run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", host, "box", "me", "import"],
+            r = run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", *COMPRESSED, host, "box", "me", "import"],
                     input="\n".join(lines) + "\n", capture_output=True, text=True, timeout=3600)
         except (OSError, subprocess.TimeoutExpired) as e:
             out[host] = f"error ({e})"

@@ -1933,7 +1933,8 @@ def pull(home, local_path, peers, ssh_opts=(), now=None, max_mb=2048, raw_days=1
             cmd = " ".join([*NICE, "box", "_telemetry-export", "--since", str(int(since))]
                            + (["--raw-since", str(int(raw))] if raw else []))
             try:
-                p = subprocess.Popen(["ssh", *ssh_opts, "-o", "Compression=yes", dest, cmd],
+                # its own connection: ssh ignores Compression on one shared with other commands (ControlMaster)
+                p = subprocess.Popen(["ssh", *ssh_opts, "-o", "ControlPath=none", "-o", "Compression=yes", dest, cmd],
                                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                      text=True)
                 n = import_lines(con, p.stdout)
