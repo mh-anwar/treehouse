@@ -125,6 +125,7 @@ def cmd_me(a):
     import sbme
     if a.op == "ingest":
         sbme.keep_history(HOME)
+        me_key()
         out = sbme.ingest(HOME, me_box(), verbose=not a.json)
         print(json.dumps(out) if a.json else
               f"indexed {out['parsed']} new or changed sessions ({out['skipped']} unchanged), archived "
@@ -137,12 +138,11 @@ def cmd_me(a):
         names = set(sb.boxes(CFG)) | {me_box()}
         sbme.ensure_dir(HOME)
         con = sbme.connect(sbme.db_path(HOME))
-        n = sbme.import_lines(con, sys.stdin, skip_boxes=names)
+        n = sbme.import_lines(con, sys.stdin, sbme.hider(HOME), skip_boxes=names)
         con.close()
         print(json.dumps({"ok": True, "sessions": n}) if a.json else f"imported {n} sessions")
     elif a.op == "kit":  # the history code itself, for a laptop's agent to save as ~/me/sbme.py
-        with open(sbme.__file__) as f:
-            sys.stdout.write(f.read())
+        sys.stdout.write(sbme.kit())
     elif a.op == "stats":
         out = sbme.stats(HOME)
         if a.json or not out.get("exists"):
@@ -180,6 +180,22 @@ def cmd_me(a):
                 print("\t".join("" if v is None else str(v) for v in r))
 
 
+def me_key():
+    """One tag key for hidden secrets on all of this person's machines (sbme.agree_key)."""
+    import sbme
+    import sbmulti
+    sbme.ensure_dir(HOME)
+    return sbme.agree_key(HOME, sbme.ssh_key_asks(projects_peers().values(), sbmulti.SSH_OPTS))
+
+
+def cmd_me_key(a):
+    """Another of this person's machines asks for the tag key (sbme.agree_key). Never printed to a terminal."""
+    import sbsecrets
+    if sys.stdout.isatty():
+        sys.exit("box _me-key is for your other machines")
+    print(json.dumps(sbsecrets.load_key(os.path.join(HOME, "me"))))
+
+
 ME_TICK_BUDGET = 540   # s; the janitor gives a pass 900: a long first backfill stops here and continues next tick
 
 
@@ -191,6 +207,7 @@ def cmd_me_tick(a):
     ran = False
     if sbme.due(HOME):
         sbme.keep_history(HOME)
+        me_key()
         sbme.ingest(HOME, me_box(), budget=ME_TICK_BUDGET)
         peers = projects_peers()
         if peers:

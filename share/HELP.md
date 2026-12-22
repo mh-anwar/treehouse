@@ -788,6 +788,9 @@ in `~/me/agents.db` (SQLite). `~/me/AGENTS.md` describes the tables; `~/me/queri
   laptop's sessions into its own ~/me/agents.db once a day, and send them to the machines (`box me import`, JSON
   lines on stdin; sessions claiming to be from a treehouse machine are left out). They show up here under the
   laptop's name.
+- Passwords, keys and tokens are hidden before anything is saved or sent: `[hidden:github-token:3fa9c1d2]` stands for one, and
+  the same secret always has the same last part. The agents' own transcripts (`~/.claude`, `~/.codex`, T3) are left as they
+  are, because agents need them to resume: they still hold the originals.
 - Never copy their prompts off the machine or into other people's places.
 
 @@ telemetry

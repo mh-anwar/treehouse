@@ -27,7 +27,7 @@ from sbboxmachines import (
     cmd_laptop, cmd_maintenance, cmd_power, cmd_record, cmd_shutdown, cmd_tune, cmd_wake, machines_main,
     machines_roles)
 from sbboxprojects import (
-    cmd_cache_pass, cmd_me, cmd_me_export, cmd_me_tick, cmd_pass, cmd_projects, cmd_projects_here,
+    cmd_cache_pass, cmd_me, cmd_me_export, cmd_me_key, cmd_me_tick, cmd_pass, cmd_projects, cmd_projects_here,
     cmd_projects_sync, cmd_scratch_pass, cmd_teammates, cmd_telegram, cmd_telemetry, cmd_telemetry_export, projects_remote)
 from sbboxportal import LOGIN_KEYS, cmd_login, cmd_portal, cmd_ssh_key
 
@@ -221,6 +221,7 @@ def build_parser():
     x.add_argument("args", nargs="*"); x.add_argument("--limit", type=int, default=20)
     x.add_argument("--thinking", action="store_true", help="search: include the agents' reasoning")
     x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_me)
+    s.add_parser("_me-key").set_defaults(fn=cmd_me_key)
     s.add_parser("_me-tick").set_defaults(fn=cmd_me_tick)  # the janitor tick, as this person
     x = s.add_parser("telemetry", help="what this machine was doing, minute by minute: summary (default), patterns, "
                      "sql QUERY, pull, usage, info (box help telemetry)")
