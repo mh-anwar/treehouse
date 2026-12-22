@@ -14,6 +14,7 @@ from sbadminaccounts import FriendError, access_add, access_list, friend_remove,
 from sbadmintelegram import telegram_off, telegram_setup
 from sbadminrequests import request_act, requests_list
 from sbadminpower import power_action
+from sbadminproblems import problems_action
 from sbadminmain import machines_action
 from sbadminsync import t3_relink
 
@@ -79,7 +80,7 @@ FRIENDS_ACTIONS = ("friends-list", "friends-remove", "friends-suspend", "friends
                    "friends-access", "friends-requests", "friends-request", "friends-issues",
                    "friends-update", "tune-service", "hackathon", "reboot-hold", "friends-boxes", "telegram-setup",
                    "friends-invites", "friends-invite-cancel", "friends-relink", "power", "backup", "machines",
-                   "maintenance", "janitor")
+                   "maintenance", "janitor", "problems")
 
 
 def last_active_map(days=7, floor=0.05):
@@ -184,6 +185,8 @@ def friends_action(cfg, by, req):
             return hackathon_set(cfg, req, by)
         if act == "janitor":  # `box janitor act on|off`
             return janitor_set(cfg, req, by)
+        if act == "problems":  # `box problems on|off|ask`
+            return problems_action(cfg, by, req)
         if act == "reboot-hold":
             return reboot_hold_set(cfg, req, by)
         if act == "friends-boxes":

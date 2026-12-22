@@ -21,6 +21,7 @@ from sbboxskills import (
 from sbboxaccounts import account_tick
 from sbboxfed import t3_id_renew_pending
 from sbboxcrash import crash_tick, machine_trouble
+from sbboxproblems import problems_tick
 
 # The janitor's tick (every 10 min, root) runs `box _t3-tick` as every account with a T3. Root only reads and decides
 # what it passes in (the target version, the hackathon flag, whether this account's agents used CPU in its own
@@ -475,6 +476,11 @@ def cmd_t3_tick(a):
             crash_tick()
     except Exception as ex:  # noqa: BLE001 - never in the way of T3's tick
         sbcrash.note("box", ex, "crash fixes, in the T3 tick")
+    try:  # problems on the machines, one agent thread each (owner only, main machine, off unless PROBLEM_AGENT)
+        if is_t3_owner():
+            problems_tick()
+    except Exception as ex:  # noqa: BLE001 - never in the way of T3's tick
+        sbcrash.note("box", ex, "problems for the agent, in the T3 tick")
     try:  # remote-recovery alerts that root couldn't hand over right away
         machine_trouble()
     except Exception as ex:  # noqa: BLE001 - never in the way of T3's tick
