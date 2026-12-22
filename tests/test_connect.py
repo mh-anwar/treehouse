@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 import html
 import re
 import urllib.parse
@@ -765,7 +766,7 @@ class Boxes(unittest.TestCase):
         self.assertEqual(set(json.loads(r["body"])), {"v", "name", "version", "ncpu", "load1", "level", "mem",
                                                       "disk_free", "dashboard", "t3", "cpu", "mem_used_b",
                                                       "mem_total_b", "disk_free_b", "disk_total_b", "people",
-                                                      "t3_target", "t3_accounts", "checks", "psi_mem",
+                                                      "t3_target", "t3_accounts", "checks", "psi_mem", "psi_cpu", "psi_io",
                                                       "load5", "mem_avail_b", "agents", "person"})
         self.assertIsInstance(json.loads(r["body"])["person"], bool)  # someone is using it: yes or no, never who
         # per user only the names of who's active now (the Machines tab's "Active now") and which T3 Code version
@@ -831,6 +832,25 @@ class Boxes(unittest.TestCase):
         self.assertIn('href="http://100.64.0.3:3773"', cards["good"])
         self.assertNotIn("javascript:", page)
         self.assertIn("older treehouse", cards["old"])
+        # online but in trouble: the card says what's wrong, and what is short
+        while sbwebmachines.PEERS["good"]["busy"] and time.time() - t0 < 5:
+            time.sleep(0.05)
+        good_d = sbwebmachines.PEERS["good"]["data"]
+        calm = dict(sbwebmachines.box_summary(), level="calm", disk_free=50)   # not how busy the test's machine is
+        for more, says, first in (
+                ({"level": "busy", "psi_cpu": 71, "psi_mem": 30, "psi_io": 3}, "wait for the processor and memory.", True),
+                ({"level": "busy", "psi_cpu": 1, "psi_mem": 20, "psi_io": 2}, "wait for memory.", True),  # 20.04, rounded
+                ({"level": "busy", "psi_mem": 1}, "wait for the processor, memory or disk reads and writes.", True),
+                ({"level": "busy", "psi_cpu": 1, "psi_mem": 1, "psi_io": 60, "disk_free": 4},
+                 "wait for disk reads and writes. It also has only 4% of its disk free.", True),
+                ({"level": "calm", "disk_free": 4}, "It has only 4% of its disk free.", True),
+                ({"level": "moderate", "psi_cpu": 30, "psi_mem": 1, "psi_io": 1}, "sometimes wait for the processor.", False)):
+            with mock.patch.dict(good_d, more), mock.patch.object(sbwebmachines, "box_summary", lambda: calm):
+                hurt = sbwebmachines.machines_section(owner=True)
+            self.assertIn(says, hurt)
+            self.assertEqual(hurt.index("<h3>good</h3>") < hurt.index("<h3>here</h3>"), first, says)
+            self.assertEqual(first, "class='mwhy'" in hurt, says)
+            self.assertNotIn("Normal", hurt.split("<h3>good</h3>")[1].split("</h3>")[0])
         # a friend sees only the machines they have an account on, and no links into the owner's T3
         friend = sbwebmachines.machines_section(owner=False, allowed={"good"})
         self.assertIn("<h3>good</h3>", friend)

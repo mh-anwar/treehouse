@@ -2008,6 +2008,32 @@ def keyboard(browser):
     s.close()
 
 
+def phone_tabs(browser):
+    """On a phone the tabs take one row (two for the owner, whose own tabs are the second), all of them in sight; an
+    overloaded machine says what it's short of on Machines and on the owner's Home."""
+    peer = sbwebmachines.PEERS["oakbox"]["data"]
+    was = dict(peer)
+    peer.update(level="busy", psi_cpu=71.0, psi_mem=30.0, psi_io=3.0)
+    for persona, tok, rows in (("alice", "tok-alice", 1), ("owner", "tok-owner", 2)):
+        for width in (360, 390):
+            s = Session(browser, persona, tok, width=width)
+            s.page.goto(url("/_box/me"))
+            boxes = [a.bounding_box() for a in s.page.locator("nav.tabs a").all()]
+            if len({round(b["y"]) for b in boxes}) != rows or max(b["x"] + b["width"] for b in boxes) > width:
+                fail(persona, f"tabs @{width}", f"not {rows} row(s) inside the screen: {boxes}")
+            if min(b["height"] for b in boxes) < 36:
+                fail(persona, f"tabs @{width}", "too low to tap")
+            if persona == "owner":
+                for path in ("/_box/me", "/_box/me?tab=machines"):
+                    s.page.goto(url(path))
+                    if "programs there wait for the processor and memory" not in s.page.locator("main").inner_text():
+                        fail(persona, path, "doesn't say why oakbox is overloaded")
+            s.drain(f"tabs @{width}")
+            s.close()
+    peer.clear()
+    peer.update(was)
+
+
 def folded_forms(browser):
     """The forms behind a button on Settings and Account: closed on arrival, open by keyboard, and still open with what
     went wrong when the answer is no."""
@@ -2086,6 +2112,7 @@ def main():
         usage_page(browser)
         keyboard(browser)
         folded_forms(browser)
+        phone_tabs(browser)
         boxes_card(browser)
         servers_tab(browser)
         running_card(browser)

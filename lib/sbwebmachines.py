@@ -62,7 +62,7 @@ def box_summary():
          "dashboard": PUBLIC + "/_box/me" if PUBLIC else f"http://{ip}:{CFG['WEB_PORT']}/",
          "t3": "" if not t3.isdigit() else PUBLIC + "/_box/app" if PUBLIC else f"http://{ip}:{t3}"}
     # agent balancing on the other machines (lib/sbbalance.py): memory pressure, free memory and how many agents run
-    d["psi_mem"] = round(b["psi_mem"], 1)
+    d.update((k, round(b[k], 1)) for k in sb.PRESSURE)   # the other two: what an overloaded machine is short of
     d["load5"] = round(b["loadavg"][1], 2)
     d["mem_avail_b"] = b["mem_avail"]
     import sbmulti
@@ -110,7 +110,8 @@ def clean_summary(d):
     out["people"] = [p for p in ppl if isinstance(p, str) and USER_RE.fullmatch(p)][:30] \
         if isinstance(ppl, list) else None
     # what the balancer judges a machine by (sbmulti.score), so "most room" here is what it would say
-    out["psi_mem"], out["load5"] = num(d.get("psi_mem"), 0, 100), num(d.get("load5"), 0, 1e5)
+    out.update((k, num(d.get(k), 0, 100)) for k in sb.PRESSURE)
+    out["load5"] = num(d.get("load5"), 0, 1e5)
     out["mem_avail_b"], out["agents"] = num(d.get("mem_avail_b"), 0, 1 << 60), num(d.get("agents"), 0, 1e5)
     out["person"] = d.get("person") is True
     ncpu = num(d.get("ncpu"), 1, 4096)
@@ -261,20 +262,43 @@ def machine_rows(allowed=None):
     return out
 
 
+WAITS = {"psi_cpu": "the processor", "psi_mem": "memory", "psi_io": "disk reads and writes"}
+DISK_LOW = 10   # % free
+
+
+def waits_for(d):
+    """What programs on a busy or overloaded machine wait for: "the processor and memory". An older treehouse doesn't send
+    all three, so then only what is known to be short, or all three when nothing is."""
+    lim = 1 if d.get("level") == "busy" else 0
+    known = {k: d[k] / sb.PRESSURE[k][lim] for k in WAITS if isinstance(d.get(k), (int, float))}
+    short = [k for k in known if known[k] > 1]
+    if not short and len(known) == len(WAITS):
+        short = [max(known, key=known.get)]   # rounded down to the limit
+    if len(short) == 1:
+        return WAITS[short[0]]
+    words = [WAITS[k] for k in short or WAITS]
+    return ", ".join(words[:-1]) + (" and " if short else " or ") + words[-1]
+
+
+def disk_low(d):
+    return isinstance(d.get("disk_free"), (int, float)) and d["disk_free"] < DISK_LOW
+
+
 def machine_trouble(name, d, st, power):
     """What's wrong with one machine right now, as the end of a sentence about it, or "". Turned off on purpose isn't."""
     if st["state"] == "offline" and st["why"] == "not reachable" and not power_hold(power, name):
         return "doesn't answer. It may be turned off or off the network."
+    if st["state"] != "online":
+        return ""
+    disk = f"has only {d['disk_free']:.0f}% of its disk free." if disk_low(d) else ""
     if d.get("level") == "busy":
-        return "is overloaded: programs there wait for the processor, memory or disk."
-    if isinstance(d.get("disk_free"), (int, float)) and d["disk_free"] < 10:
-        return f"has only {d['disk_free']:.0f}% of its disk free."
-    return ""
+        return f"is overloaded: programs there wait for {waits_for(d)}." + (f" It also {disk}" if disk else "")
+    return disk
 
 
 def most_room(rows):
     """Which of these machines the balancer sees as having the most room for new agent work ("" with balancing off, or
-    fewer than two machines to compare)."""
+    fewer than two machines to compare, or when that one is overloaded: its card says so, and the two would clash)."""
     import sbbalance
     import sbmulti
     on = [(name, d) for name, _, _, d, st in rows if st["state"] == "online" and d]
@@ -282,6 +306,8 @@ def most_room(rows):
         return ""
     speeds = sbmulti.speeds(CFG)
     room, name = max((sbmulti.score(d, speeds.get(n, 1.0)), n) for n, d in on)
+    if dict(on)[name].get("level") == "busy":
+        return ""
     return (f"<b>{html.escape(name)}</b> has the most room for new agent work right now." if room > 0 else
             "No machine has room for more agent work right now; what's running keeps running.")
 
@@ -421,8 +447,15 @@ def machines_section(owner=False, allowed=None, names=None, links=None, btn=None
         off_note = ""
         if st["state"] == "online":
             cls, word = LEVEL.get(d.get("level"), ("ok", ""))
-            if d.get("level") in ("moderate", "busy"):
-                off_note = "<p class='sub' style='margin:8px 0 0'>Programs there wait for the processor, memory or disk.</p>"
+            trouble = machine_trouble(name, d, st, power)
+            if trouble:
+                if d.get("level") != "busy":
+                    cls, word = "warn", "Disk nearly full"
+                see = (" <a href='?tab=running'>See what's running</a>" if owner and here and d.get("level") == "busy"
+                       else "")
+                off_note = f"<p class='mwhy'>It {e(trouble)}{see}</p>"
+            elif d.get("level") == "moderate":
+                off_note = f"<p class='sub' style='margin:8px 0 0'>Programs there sometimes wait for {waits_for(d)}.</p>"
             state = f'<span class="dot {cls}"></span>Online' + (f" · {word}" if word else "") + (
                 "<span class='mut' style='margin-left:6px'>(this machine)</span>" if here else "")
         elif st["state"] == "checking":
