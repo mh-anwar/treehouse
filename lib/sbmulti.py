@@ -111,7 +111,7 @@ def session_numbers(sb, cfg):
     """What load doesn't say: how many agent sessions this machine has (every account) and whether a person is using
     it now. Part of both local_summary and /api/box, so every machine is judged by the same numbers."""
     try:
-        agents = len(sb.agent_processes())
+        agents = sb.agent_sessions()
     except OSError:
         agents = None
     return {"agents": agents, "person": person_here(sb, cfg)}
