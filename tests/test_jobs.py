@@ -199,25 +199,11 @@ class TuneSetup(unittest.TestCase):
         self.tune = load("sbtune_jobs", os.path.join(LIB, "sharedbox-tune"))
         self.d = tempfile.mkdtemp()
         t = self.tune
-        self.saved = (t.LOCAL_BIN, t.REAL_DOCKER, dict(t.OLD_JOBS), t.OLD_JOBS_DROPINS, t.JOBS_LOCK,
-                      t.subprocess.run, sb.CONF_PATH)
+        self.saved = (t.LOCAL_BIN, t.REAL_DOCKER, t.JOBS_LOCK, t.subprocess.run, sb.CONF_PATH)
         t.LOCAL_BIN = os.path.join(self.d, "bin")
         os.makedirs(t.LOCAL_BIN)
         t.REAL_DOCKER = os.path.join(self.d, "real-docker")
         open(t.REAL_DOCKER, "w").close()
-        oldlib = os.path.join(self.d, "boxcap")
-        os.makedirs(oldlib)
-        open(os.path.join(oldlib, "docker"), "w").close()
-        os.symlink(os.path.join(oldlib, "docker"), os.path.join(t.LOCAL_BIN, "docker"))
-        t.OLD_JOBS.update(lib=oldlib, conf=os.path.join(self.d, "boxcap.conf"),
-                          guard=os.path.join(self.d, "agent-guard.service"))
-        with open(t.OLD_JOBS["conf"], "w") as f:
-            f.write("BOXCAP_SLOTS=3\nBOXCAP_SLICE=docker-capped.slice\n")
-        open(t.OLD_JOBS["guard"], "w").close()
-        os.makedirs(os.path.join(self.d, "user@1000.service.d"))
-        self.dropin = os.path.join(self.d, "user@1000.service.d", "90-boxcap.conf")
-        open(self.dropin, "w").close()
-        t.OLD_JOBS_DROPINS = os.path.join(self.d, "user@*.service.d", "90-boxcap.conf")
         t.JOBS_LOCK = os.path.join(self.d, "lock")
         self.calls = []
         t.subprocess.run = lambda cmd, **kw: (self.calls.append(cmd),
@@ -229,20 +215,13 @@ class TuneSetup(unittest.TestCase):
 
     def tearDown(self):
         t = self.tune
-        (t.LOCAL_BIN, t.REAL_DOCKER, old, t.OLD_JOBS_DROPINS, t.JOBS_LOCK, t.subprocess.run, sb.CONF_PATH) = self.saved
-        t.OLD_JOBS.clear()
-        t.OLD_JOBS.update(old)
+        (t.LOCAL_BIN, t.REAL_DOCKER, t.JOBS_LOCK, t.subprocess.run, sb.CONF_PATH) = self.saved
 
-    def test_replaces_hand_install_and_keeps_its_limit(self):
+    def test_links_the_job_wrappers_once(self):
         t = self.tune
-        msg = t.apply_jobs()
-        links = t.job_links()
-        self.assertEqual(os.readlink(os.path.join(t.LOCAL_BIN, "docker")), links["docker"])
-        self.assertEqual(os.readlink(os.path.join(t.LOCAL_BIN, "heavy")), links["heavy"])
-        self.assertIn("DOCKER_JOB_SLOTS=3", rd(self.conf))
-        self.assertIn("kept the job limit of 3", msg)
-        for p in (t.OLD_JOBS["conf"], t.OLD_JOBS["guard"], self.dropin, t.OLD_JOBS["lib"]):
-            self.assertFalse(os.path.exists(p), p)
+        t.apply_jobs()
+        for name, target in t.job_links().items():
+            self.assertEqual(os.readlink(os.path.join(t.LOCAL_BIN, name)), target)
         self.assertIn(["systemctl", "enable", "--now", "sharedbox-agent-guard.service"], self.calls)
         self.assertTrue(os.path.exists(t.JOBS_LOCK))
         self.assertNotIn("linked", t.apply_jobs())   # second run: nothing to do
@@ -257,7 +236,6 @@ class TuneSetup(unittest.TestCase):
 
     def test_own_files_left_alone_and_no_docker_no_link(self):
         t = self.tune
-        os.unlink(os.path.join(t.LOCAL_BIN, "docker"))
         with open(os.path.join(t.LOCAL_BIN, "heavy"), "w") as f:
             f.write("#!/bin/sh\n")
         os.unlink(t.REAL_DOCKER)

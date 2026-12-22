@@ -640,9 +640,3 @@ def summary_row(items):
         row["mem"] += int(it.get("mem") or 0)
         row["rules"][it["rule"]] = row["rules"].get(it["rule"], 0) + 1
     return row
-
-
-RULE_LABELS = {"leftover": "Left by finished agent sessions", "leftover-server": "Servers left by finished agent "
-               "sessions", "orphan-session": "Agent sessions T3 lost", "zombies": "Finished processes never "
-               "collected", "stuck-check": "Checks that seem stuck", "job-container": "Test or build containers "
-               "left running", "deleted-open": "Deleted files still open"}

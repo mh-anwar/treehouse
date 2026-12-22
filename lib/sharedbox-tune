@@ -2212,10 +2212,6 @@ CHECKS += [check_backup, check_backup_serve]
 # - agent-guard: agent sessions get oom_score_adj -500, so the kernel stops a runaway job before the agent.
 LOCAL_BIN = "/usr/local/bin"
 REAL_DOCKER = "/usr/bin/docker"
-OLD_JOBS = {  # what the hand-installed version (boxcap) left; replaced by the files above
-    "lib": "/usr/local/lib/boxcap", "conf": "/etc/boxcap.conf", "guard": "/etc/systemd/system/agent-guard.service",
-}
-OLD_JOBS_DROPINS = "/etc/systemd/system/user@*.service.d/90-boxcap.conf"
 JOBS_LOCK = "/run/lock/treehouse-docker-jobs.lock"
 
 
@@ -2230,18 +2226,6 @@ def link_ok(name, target):
 
 def apply_jobs():
     done = []
-    try:
-        sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", HERE))
-        import sbcommon as sb
-    except Exception:
-        sb = None
-    # the job limit the hand-installed version had keeps applying
-    old = read(OLD_JOBS["conf"], "")
-    m = re.search(r"^BOXCAP_SLOTS=(\d+)", old, re.M)
-    conf_text = read(getattr(sb, "CONF_PATH", "/etc/sharedbox/sharedbox.conf"), "") if sb is not None else ""
-    if m and sb is not None and not re.search(r"^DOCKER_JOB_SLOTS=", conf_text, re.M):
-        sb.set_config({"DOCKER_JOB_SLOTS": m.group(1)})
-        done.append(f"kept the job limit of {m.group(1)}")
     for name, target in job_links().items():
         p = os.path.join(LOCAL_BIN, name)
         if name == "docker" and not os.path.exists(REAL_DOCKER):
@@ -2250,27 +2234,13 @@ def apply_jobs():
         if os.path.lexists(p) and cur is None:
             done.append(f"{p} is someone's own file: left alone")
             continue
-        if cur != target and (cur is None or "boxcap" in cur or cur.startswith(HERE) or not os.path.exists(p)):
+        if cur != target and (cur is None or cur.startswith(HERE) or not os.path.exists(p)):
             tmp = p + ".treehouse-new"
             if os.path.lexists(tmp):
                 os.unlink(tmp)
             os.symlink(target, tmp)
             os.replace(tmp, p)
             done.append(f"{name} linked")
-    # the old agent-guard unit goes; ours takes over
-    if os.path.exists(OLD_JOBS["guard"]):
-        subprocess.run(["systemctl", "disable", "--now", "agent-guard.service"], capture_output=True)
-        os.unlink(OLD_JOBS["guard"])
-        done.append("old agent-guard replaced")
-    for f in glob.glob(OLD_JOBS_DROPINS):
-        os.unlink(f)
-        done.append(f"removed {f}")
-    if os.path.exists(OLD_JOBS["conf"]):
-        os.unlink(OLD_JOBS["conf"])
-    if os.path.isdir(OLD_JOBS["lib"]) and not any(os.path.realpath(os.path.join(LOCAL_BIN, n)).startswith(
-            OLD_JOBS["lib"]) for n in ("docker", "heavy")):
-        import shutil
-        shutil.rmtree(OLD_JOBS["lib"], ignore_errors=True)
     if os.path.isdir(os.path.dirname(JOBS_LOCK)) and not os.path.exists(JOBS_LOCK):
         fd = os.open(JOBS_LOCK, os.O_CREAT | os.O_WRONLY, 0o644)
         os.close(fd)
@@ -2407,7 +2377,6 @@ def main():
     x.add_argument("--json", action="store_true")
     x.set_defaults(fn=cmd_check)
     x = s.add_parser("apply")
-    x.add_argument("--install", action="store_true", help="no effect any more; install.sh passes it")
     x.set_defaults(fn=cmd_apply)
     x = s.add_parser("power", help="watts, package idle states and what blocks them (root samples; others see "
                                    "the last sample)")

@@ -367,7 +367,7 @@ else
 fi
 # every boot, and right now: the runtime half of machine tuning (the rest is NixOS options in the module)
 sb_enable sharedbox-tune.service
-do_ "$LIB/sharedbox-tune" apply --install || warn "box tuning (sharedbox-tune apply) didn't fully apply; see \`box tune\`"
+do_ "$LIB/sharedbox-tune" apply || warn "box tuning (sharedbox-tune apply) didn't fully apply; see \`box tune\`"
 # Remote recovery (docs/recovery.md): the other machines can bring this one back when RECOVERY_SSH=on. RECOVERY=off
 # removes it. Never reboots.
 do_ "$LIB/sharedbox-recovery" setup || warn "remote recovery didn't fully set up (sudo sharedbox-recovery status)"
