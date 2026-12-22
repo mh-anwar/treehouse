@@ -845,6 +845,7 @@ let
         settings = { WEB_BIND = "127.0.0.1"; AUTO_UPDATE = "0"; };
       };
       services.smartd.enable = lib.mkForce false;
+      networking.firewall.trustedInterfaces = [ "eth1" ];     # stands in for Tailscale
       # one that would restart them, as every changed unit did before
       specialisation.dockerRestarts.configuration.systemd = {
         services.docker = { environment.CHANGED = "yes"; restartIfChanged = lib.mkForce true; };
@@ -856,6 +857,7 @@ let
         user.services.docker.environment.CHANGED = "yes";
       };
     };
+    nodes.other = { };
     testScript = { nodes, ... }: let
       dockerChanged = nodes.machine.specialisation.docker.configuration.system.build.toplevel;
       dockerRestarts = nodes.machine.specialisation.dockerRestarts.configuration.system.build.toplevel;
@@ -884,7 +886,13 @@ let
           as_bob(host + "docker load < ${image}")
           assert "from a container" in as_bob(host + "docker run --rm hello:test /bin/echo from a container")
           assert "/nix/store" not in as_bob("grep ExecStart ~/.config/systemd/user/docker.service")
-          machine.succeed("pgrep -u bob -f '^[^ ]*pasta'")
+          # what it publishes arrives whole on another machine, every time (busybox itself, 1.4 MB)
+          as_bob(host + "docker run -d -p 0.0.0.0:8095:80 hello:test /bin/httpd -f -h /bin")
+          machine.wait_until_succeeds("curl -fsS -o /dev/null http://127.0.0.1:8095/echo", timeout=60)
+          address = "${nodes.machine.networking.primaryIPAddress}"
+          other.wait_for_unit("multi-user.target")
+          other.wait_until_succeeds(f"curl -sS -m 5 -o /dev/null http://{address}:8095/nothing-here", timeout=60)
+          print(other.succeed(f"for i in $(seq 40); do curl -sS --connect-timeout 3 -m 6 -o /dev/null -w '%{{size_download}} %{{time_total}}, ' http://{address}:8095/echo || exit 1; done"))
           # all of bob's containers in one group with a limit
           as_bob(host + "docker run -d --name limited hello:test /bin/sleep 9999")
           bobs = "/sys/fs/cgroup/user.slice/user-$(id -u bob).slice/user@$(id -u bob).service/containers.slice"
