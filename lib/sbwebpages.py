@@ -21,11 +21,12 @@ from sbwebhtml import (
 from sbwebevents import events_section
 from sbwebmachines import machine_problems, machines_tab, power_confirm_card, power_unconfirmed_card
 from sbwebusage import activity_section, you_strip
+import sbwebhistory
 from sbwebservers import (
     RUN_OLD, RUN_OLD_MEM, RUN_SHOWN, RUN_STOP_TEXT, cleanup_section, logs_card, oom_notes, running_all_section,
     running_section, servers_section, stop_text)
 from sbwebpeople import (
-    inbox_section, people_section, team_section, telegram_link_card, telegram_row, telegram_setup_section)
+    compose_pre, inbox_section, people_section, team_section, telegram_link_card, telegram_row, telegram_setup_section)
 from sbwebt3app import app_help, owner_app_details, owner_app_row, prompt_body, t3_app_elsewhere
 from sbwebaccount import (
     AGY_T3, ai_accounts_section, archive_date, archive_notice, connect_section, issues_row, owner_login_rows,
@@ -130,19 +131,19 @@ def features_page():
 
 
 # ---------- tabs and in-place results ----------
-# /_box/me is split into tabs, each its own URL (?tab=...). Everyone gets the first four; the owner also gets the
+# /_box/me is split into tabs, each its own URL (?tab=...). Everyone gets the first ones; the owner also gets the
 # admin tabs, in the same bar after a divider. A button's result shows at the top of the card holding the button:
 # with JavaScript the page posts with fetch and swaps that card in place (no reload, no jump to the top); without
 # it, post/redirect/get comes back to the same tab with #card in the URL.
 
-FRIEND_TABS = (("home", "Home"), ("messages", "Messages"), ("servers", "Servers"), ("machines", "Machines"),
+FRIEND_TABS = (("home", "Home"), ("messages", "Messages"), ("history", "History"), ("servers", "Servers"), ("machines", "Machines"),
                ("account", "Account"))
 ADMIN_TABS = (("people", "Friends"), ("running", "All running"), ("settings", "Settings"),
               ("events", "Activity"))
 TAB_ALIAS = {"boxes": "machines"}  # old ?tab= links (the owner-only Boxes tab became everyone's Machines tab)
 # old links and bookmarks to /_box/me#something: which tab that card lives on now (the page's script moves there)
 HASH_TAB = {"start": "home", "app": "home", "people": "home", "activity": "home", "needs": "home",
-            "messages": "messages", "servers": "servers", "shared": "servers", "running": "servers", "logs": "servers", "running-all": "running",
+            "messages": "messages", "history": "history", "servers": "servers", "shared": "servers", "running": "servers", "logs": "servers", "running-all": "running",
             "account": "account", "dash": "account", "team": "account", "telegram": "account", "peers": "account",
             "archive": "account", "more": "account", "projects": "account", "skills": "account",
             "admin": "admin", "friends": "people", "invite": "people", "requests": "people", "boxes": "machines",
@@ -415,6 +416,8 @@ def machine_needs(base):
 def owner_page(ip, who, name, rec, result=None, rng="24h", tab="", card="", pre=None):
     """The owner's /_box/me: their own account (Home, Messages, Servers, Account) and the whole box (admin tabs)
     in one tab bar."""
+    if tab == "history" and not result:
+        return history_page(ip, who, pre, True)
     base = "/_box"
     tok = token_for(ip, who["id"])
     btn = portal_btn(tok, base)
@@ -502,6 +505,32 @@ def portal_bundle(ip, who):
     for t in ths:
         t.join(max(0, deadline - time.time()))
     return st, {k: dict(got.get(k) or {"ok": False, "error": "no answer in time"}) for k in calls}
+
+
+def page_query(q, who_id=""):
+    """What the address asks a tab for, beyond which tab: a message started for someone (Messages), a search or a chat
+    (History). q: parse_qs; who_id: whose search words may be looked up."""
+    return dict(compose_pre(q), history=sbwebhistory.query(q, who_id))
+
+
+def history_page(ip, who, pre, owner):
+    """The History tab on its own: it needs none of the slow status calls the other tabs share."""
+    gate = bool(who.get("cf_jwt"))
+    base = "/_box" if gate or owner else ""
+    h = (pre or {}).get("history") or sbwebhistory.query({})
+    got = {}
+    th = threading.Thread(target=lambda: got.update(core.portal_call(ip, who, "msg", op="inbox")), daemon=True)
+    th.start()
+    res = core.portal_call(ip, who, "history", **{k: v for k, v in h.items() if v and k not in ("w", "lost")})
+    th.join(5)
+    bar = tab_bar(base, page_tabs(owner), "history", {"messages": (len(unread(dict(got))), "")}, owner=owner)
+    try:
+        body = sbwebhistory.history_section(h, res, base, gate, token_for(ip, who["id"]))
+    except Exception as ex:  # noqa: BLE001
+        print(f"history: {type(ex).__name__}", file=sys.stderr, flush=True)  # never the text: it is someone's chat
+        body = "<p class='err'>Couldn't load this part of the page.</p>"
+    return dashboard_end("Owner dashboard" if owner else "My dashboard", [bar, f"<div class='tabc' id='tab-history'>{body}</div>"],
+                         {}, gate or owner, "history")
 
 
 def hackathon_banner(me):
@@ -641,6 +670,8 @@ def portal_page(ip, who, name, rec, result=None, welcome=False, rng="24h", tab="
     `card`: the card a button's result shows in (see result_place)."""
     if who.get("owner"):
         return owner_page(ip, who, name, rec, result, rng, tab, card, pre)
+    if tab == "history" and not result:
+        return history_page(ip, who, pre, False)
     e = html.escape
     tok = token_for(ip, who["id"])
     gate = bool(who.get("cf_jwt"))

@@ -56,6 +56,7 @@ DASHBOARD = {
     "running-ok": "running", "project-keep": "projects", "issues": "issue", "friend-suspend": "friends",
     "friend-resume": "friends", "friend-remove": "friends", "invite-revoke": "friends",
     "backup-password": "backup",  # `box backup` says where the password is; the password itself only shows on the page
+    "history-search": "me",  # the History tab: box me chats|prompts|show
     "power": "power",  # Turn on / Turn off: box power, box wake NAME, box shutdown NAME
     "janitor": "janitor", "janitor-item": "janitor",  # Cleanup: box janitor act on|off, box janitor keep|stop ID
 }

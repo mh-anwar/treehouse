@@ -384,6 +384,9 @@ def opened_as_page(headers):
     return not dest or dest[0].strip().lower() == "document"
 
 
+T3_THREAD_RE = re.compile(r"/[0-9a-f-]{36}/[A-Za-z0-9:._%-]{1,300}")  # T3's page for one thread: /ENVIRONMENT/THREAD
+
+
 def has_t3_session(headers):
     """Does the browser carry a T3 Code session cookie (t3_session_<id>)? Without one T3 asks for a pairing token."""
     return any(p.strip().startswith("t3_session_") for v in values(headers, "cookie") for p in v.split(";"))
@@ -718,6 +721,9 @@ async def handle_request(reader, writer, head, peer):
             if not has_t3_session(headers):
                 # this browser isn't paired with their T3 yet: pair it for them (sharedbox-web /_box/open)
                 return await redirect(writer, "/_box/open")
+        elif method == "GET" and not upgrade and T3_THREAD_RE.fullmatch(raw_path) and opened_as_page(headers) \
+                and not has_t3_session(headers):
+            return await redirect(writer, "/_box/open")  # a link to one thread (History) in a browser T3 doesn't know yet
         host, port = backend_for(user)
         # paired, but with another T3 than the one this address opens now: a page load (also a tab left open) pairs it anew,
         # instead of ending on T3's "paste a pairing token" screen. /pair is where that pairing itself happens
