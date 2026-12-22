@@ -67,6 +67,9 @@ FOUND = [
     ("json", '{{"password": "{}"}}', "correcthorse9"),
     ("yaml", "db:\n  password: {}\n  port: 5432", "correcthorse9"),
     ("toml", 'client_secret = "{}"', lower(32)),
+    ("label, slash, value", "JWT issuer / user:12:3 / JWT secret / {}", lower(64)),
+    ("label and value on two lines", "API key\n{}\n", fake(40)),
+    ("label and value in a table", "| Client secret | {} |", fake(32)),
     ("name and value apart", '{{"name": "API_KEY", "value": "{}"}}', fake(24)),
     ("sshpass", "sshpass -p {} ssh x@y", PW),
     ("mysql", "mysql -u root -p{} app", "Zebra99"),
@@ -88,7 +91,7 @@ KEPT = [
     'cache_key="ab12cd34ef56ab12"', '"password": "Password"', "--token TOKEN", "https://host:443/@scope/pkg", "PASSWORD=<your password>",
     "passed=12 failed=3", "API_KEY=\nMODEL=opus-5", "--pass: #4ade80;", '("RESTIC_PASSWORD", "RESTIC_REPOSITORY")', "PWD=/home/ada/x9",
     'fail("NO_API_KEY", "Set a key in 2 steps")', "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJ" + fake(40), "SHA256:" + fake(43),
-    "password: `${secret}`", "Authorization',\n9f8a7b6c5d4e: next", "the last pass: 7f3ab2c91 pushed", '{"password": "パスワード"}',
+    "secret / commit f4671e3a1b2c3d4e5f60718293a4b5c6d7e8f901", "the secret\nis_a_long_function_name_here(x)", "API key / getting-started-with-keys-2", "password: `${secret}`", "Authorization',\n9f8a7b6c5d4e: next", "the last pass: 7f3ab2c91 pushed", '{"password": "パスワード"}',
     "send the password on stdin: `tool-x9 /dev/stdin`", '"passwd": "shadow"', "upgrade passwd:amd64 1:4.13", "ALL PASS  a1-run-7f3ab2c9-of-d4e5-x9k2", "license_key_id: 12", "the token expired after 30 minutes", "-----BEGIN PRIVATE KEY-----",
 ]
 
