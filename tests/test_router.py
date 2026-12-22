@@ -43,7 +43,7 @@ class RouterFormula(unittest.TestCase):
         self.assertIn("36 min", pick["why"])
 
     def test_fourth_agent_at_15_percent_still_rejected(self):
-        # F1 from review-of-router-sol: 15% left with 3 agents -> lasts 0.75h < 2h -> rejected
+        # 15% left with 3 agents -> lasts 0.75h < 2h -> rejected
         a = sub("sub-a", 0.15, 10, agents=3)
         b = sub("sub-b", 0.84, 98, agents=0)
         pick = sbrouter.choose([a, b], NOW)
@@ -127,11 +127,24 @@ class RouterFormula(unittest.TestCase):
         # If ONLY api_key exists, returns None rather than spending API money
         self.assertIsNone(sbrouter.choose([api], NOW))
         self.assertEqual(sbrouter.evaluate(api, NOW)["state"], "paid_api")
-        # Detect billing modes from real credential layouts
+        # Omitted billing fails closed (treated as unknown, rejected by default)
+        omitted = dict(low_sub)
+        omitted.pop("billing", None)
+        self.assertEqual(sbrouter.evaluate(omitted, NOW)["state"], "unverified_billing")
+        self.assertIsNone(sbrouter.choose([omitted], NOW))
+        # Detect billing modes from real credential layouts & CLI env precedence
         with tempfile.TemporaryDirectory() as home:
             os.makedirs(os.path.join(home, ".claude"))
             with open(os.path.join(home, ".claude", ".credentials.json"), "w") as f:
-                f.write('{"oauth":true}')
+                json.dump({"claudeAiOauth": {"accessToken": "tok", "subscriptionType": "max"}}, f)
+            c_out = os.path.join(home, ".claude-signedout")
+            os.makedirs(c_out)
+            with open(os.path.join(c_out, ".credentials.json"), "w") as f:
+                json.dump({"mcpOAuth": {}}, f)
+            c_console = os.path.join(home, ".claude-console")
+            os.makedirs(c_console)
+            with open(os.path.join(c_console, ".credentials.json"), "w") as f:
+                json.dump({"claudeAiOauth": {"accessToken": "tok", "subscriptionType": "console"}}, f)
             os.makedirs(os.path.join(home, ".codex"))
             with open(os.path.join(home, ".codex", "auth.json"), "w") as f:
                 json.dump({"tokens": {"id_token": "tok"}}, f)
@@ -140,21 +153,31 @@ class RouterFormula(unittest.TestCase):
             with open(os.path.join(c_api, "auth.json"), "w") as f:
                 json.dump({"auth_mode": "api_key", "OPENAI_API_KEY": "sk-test"}, f)
             self.assertEqual(sbrouterusage.detect_billing("claudeAgent", home, proc_env={}), "subscription")
-            self.assertEqual(sbrouterusage.detect_billing("claudeAgent", home, env_map={"ANTHROPIC_API_KEY": "sk"}, proc_env={}), "api_key")
-            self.assertEqual(sbrouterusage.detect_billing("claudeAgent", home, env_map={"ANTHROPIC_BASE_URL": "http://127.0.0.1:8317"}, proc_env={}), "proxy")
+            # Signed-out mcpOAuth-only or Console credentials are NOT treated as flat-rate subscriptions
+            self.assertEqual(sbrouterusage.detect_billing("claudeAgent", home, home_path=c_out, proc_env={}), "unknown")
+            self.assertEqual(sbrouterusage.detect_billing("claudeAgent", home, home_path=c_console, proc_env={}), "unknown")
+            # Process env API key overrides OAuth files (matches real Claude/Codex CLI precedence!)
+            self.assertEqual(sbrouterusage.detect_billing("claudeAgent", home, proc_env={"ANTHROPIC_API_KEY": "sk"}), "api_key")
+            self.assertEqual(sbrouterusage.detect_billing("codex", home, proc_env={"OPENAI_API_KEY": "sk"}), "api_key")
+            self.assertEqual(sbrouterusage.detect_billing("claudeAgent", home, env_map={"CLAUDE_CODE_USE_BEDROCK": "1"}, proc_env={}), "api_key")
+            # Loopback proxy without direct API key -> proxy; external gateway or proxy+API key -> api_key
+            self.assertEqual(sbrouterusage.detect_billing("claudeAgent", home, env_map={"ANTHROPIC_BASE_URL": "http://127.0.0.1:8080"}, proc_env={}), "proxy")
+            self.assertEqual(sbrouterusage.detect_billing("claudeAgent", home, env_map={"ANTHROPIC_BASE_URL": "http://127.0.0.1:8080", "ANTHROPIC_API_KEY": "sk"}, proc_env={}), "api_key")
+            self.assertEqual(sbrouterusage.detect_billing("claudeAgent", home, env_map={"ANTHROPIC_BASE_URL": "https://openrouter.example/v1"}, proc_env={}), "api_key")
             self.assertEqual(sbrouterusage.detect_billing("codex", home, proc_env={}), "subscription")
             self.assertEqual(sbrouterusage.detect_billing("codex", home, home_path=c_api, proc_env={}), "api_key")
 
 
 class RefusalStateMachine(unittest.TestCase):
     def test_refusal_overrides_high_percentage(self):
-        # Incident (b): 70.7% left, but 429 refusals -> skipped
+        # Incident (b): 70.7% left, but 429 refusals -> skipped for refused model only
         g = sub("google-1", 0.707, 96, driver="antigravity")
         c = sub("claude-1", 0.50, 48)
         g = sbrouter.record_refusal(g, 429, NOW, retry_after=120, scope="model", model="gemini-4")
         self.assertEqual(sbrouter.choose([g, c], NOW, model="gemini-4")["id"], "claude-1")
-        # Other model not refused under model-scoped refusal
+        # Other model and unspecified model not blocked by a single model-scoped refusal
         self.assertEqual(sbrouter.evaluate(g, NOW, model="gemini-flash")["state"], "ok")
+        self.assertEqual(sbrouter.evaluate(g, NOW, model="")["state"], "ok")
 
     def test_escalating_429_backoff_and_success_clears(self):
         s = sub("s", 0.80, 48)
@@ -246,13 +269,17 @@ class ReadyLoginsAndHook(unittest.TestCase):
         rst = {"subs": {
             "claude-1": sub("claude-1", 0.10, 10, agents=3, driver="claudeAgent"),
             "claude-2": sub("claude-2", 0.90, 96, agents=0, driver="claudeAgent"),
-            "codex": sub("codex", 0.99, 12, agents=0, driver="codex"),
+            "codex-1": sub("codex-1", 0.20, 12, agents=2, driver="codex"),
+            "codex-2": sub("codex-2", 0.99, 72, agents=0, driver="codex"),
         }, "starts": {}}
-        ready = {"claude-1": "claudeAgent", "claude-2": "claudeAgent", "codex": "codex"}
+        ready = {"claude-1": "claudeAgent", "claude-2": "claudeAgent", "codex-1": "codex", "codex-2": "codex"}
         th = {"model": {"instanceId": "claude-1", "model": "claude-opus-4"}}
-        # Named model -> only considers same driver (claude-2, never codex!)
+        # Named Claude model -> only considers claudeAgent (claude-2, never codex!)
         picked, _ = sbplace.choose_subscription("delegate_task", {"target": {"model": "claude-opus-4"}}, th, rst, ready, NOW)
         self.assertEqual(picked, "claude-2")
+        # Named Codex model called FROM a Claude thread -> resolves codex driver, never claudeAgent!
+        picked_cx, _ = sbplace.choose_subscription("delegate_task", {"target": {"model": "gpt-5.4"}}, th, rst, ready, NOW)
+        self.assertEqual(picked_cx, "codex-2")
         # Explicit instanceId -> untouched
         picked2, _ = sbplace.choose_subscription("delegate_task", {"target": {"providerInstanceId": "claude-1"}}, th, rst, ready, NOW)
         self.assertEqual(picked2, "")
@@ -276,9 +303,12 @@ class ThreadSuccessorProtocol(unittest.TestCase):
                 thread_id TEXT, run_id TEXT, ordinal INTEGER, type TEXT, payload_json TEXT);
             CREATE TABLE orchestration_v2_projection_runtime_requests (
                 runtime_request_id TEXT, thread_id TEXT, status TEXT, resolved_at TEXT);
-            CREATE TABLE projection_thread_messages (thread_id TEXT, text TEXT);
+            CREATE TABLE orchestration_v2_projection_messages (
+                message_id TEXT, thread_id TEXT, payload_json TEXT, search_text TEXT);
+            CREATE TABLE projection_projects (project_id TEXT, workspace_root TEXT);
         """)
         t_iso = "2026-12-22T20:00:00Z"
+        con.execute("INSERT INTO projection_projects VALUES (?,?)", ("p1", "/srv/proj"))
         con.execute("INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,?,?,?)",
                     ("th1", "p1", "Fix auth", "default", "full-access", None, None,
                      json.dumps({"worktreePath": "/wt/a", "modelSelection": {"model": "claude-opus-4"}})))
@@ -300,7 +330,8 @@ class ThreadSuccessorProtocol(unittest.TestCase):
             con.execute("INSERT INTO orchestration_v2_projection_runs VALUES (?,?,?,?,?,?,?,?)",
                         ("cr1", "child1", 1, "running", t_iso, None, "claude-2", "{}"))
         if marker:
-            con.execute("INSERT INTO projection_thread_messages VALUES (?,?)", ("th1", marker))
+            con.execute("INSERT INTO orchestration_v2_projection_messages VALUES (?,?,?,?)",
+                        ("m1", "th1", json.dumps({"text": marker}), marker))
         con.commit()
         con.close()
 
@@ -406,19 +437,21 @@ class ThreadSuccessorProtocol(unittest.TestCase):
                                                t3_exec=lambda a, **k: (-1, {"timeout": True}, "TimeoutExpired"),
                                                active=True, mode="pickup")
                 self.assertEqual(r1["action"], "uncertain_timeout")
-                # Marker now appears in the NEW pickup thread in T3 DB
+                # Marker now appears in the NEW pickup thread in T3 v2 messages table
                 con = sqlite3.connect(os.path.join(home, ".t3", "userdata", "statev2.sqlite"))
-                con.execute("INSERT INTO projection_thread_messages VALUES (?,?)",
-                            ("th-pickup-99", f"$pickup continue {sbroutermoves.marker_for('th1:r1')}"))
+                con.execute("INSERT INTO orchestration_v2_projection_messages VALUES (?,?,?,?)",
+                            ("m99", "th-pickup-99", json.dumps({"text": f"$pickup {sbroutermoves.marker_for('th1:r1')}"}),
+                             f"$pickup continue {sbroutermoves.marker_for('th1:r1')}"))
                 con.commit()
                 con.close()
-                # Next pass detects marker globally and finishes as done with ZERO t3 calls!
+                # Next pass detects marker globally and finishes as done with ZERO t3 calls, recording new_thread_id!
                 calls = []
                 r2 = sbroutermoves.move_thread(home, items[0], rst, now + 60,
                                                t3_exec=lambda a, **k: calls.append(a) or (0, {}, ""),
                                                active=True, mode="pickup")
                 self.assertEqual(r2["action"], "done")
                 self.assertTrue(r2.get("recovered"))
+                self.assertEqual(r2.get("new_thread_id"), "th-pickup-99")
                 self.assertEqual(calls, [])
             finally:
                 if old is None:
@@ -459,6 +492,10 @@ class ThreadSuccessorProtocol(unittest.TestCase):
             }, "starts": {}}
             prov2, _, _, _ = sbroutermoves.choose_target(item_unk, rst_cross, now)
             self.assertEqual(prov2, "")
+            # Known model jumping cross-driver gets a concrete default_model slug (never a bare prefix!)
+            prov3, mdl3, _, _ = sbroutermoves.choose_target(item, rst_cross, now)
+            self.assertEqual(prov3, "codex-1")
+            self.assertIn(".", mdl3)  # e.g. gpt-5.4 or gpt-6.2-sol, not bare "gpt-5"
 
     def test_live_delegates_in_same_worktree_pause_move(self):
         with tempfile.TemporaryDirectory() as home:

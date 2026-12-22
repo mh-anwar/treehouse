@@ -242,11 +242,16 @@ class NodeState:
         self.obs_since_mono = None
 
     def sync_view(self, view, now_mono):
-        """Update local observation from a witness snapshot `(epoch, main, members, counter)`."""
+        """Update local observation from a witness snapshot `(epoch, main, members, counter)`.
+        Ignores stale/out-of-order responses from older epochs or counters."""
         if not isinstance(view, dict) or not view.get("epoch"):
             return
         ep = int(view["epoch"])
         cnt = int(view.get("counter") or 0)
+        if ep < self.highest_epoch_seen:
+            return
+        if ep == self.epoch and self.obs_key is not None and ep == self.obs_key[0] and cnt < self.obs_key[1]:
+            return
         if ep > self.highest_epoch_seen:
             self.highest_epoch_seen = ep
             # Learning a newer epoch where someone else is main fences us immediately
@@ -368,7 +373,7 @@ def candidate_ineligible_reason(m, now, copies_on=False):
 def rank_candidates(machines, now, prefer="", copies_on=False):
     """Rank candidate machines dynamically (best first).
 
-    Order (plan-machines.md):
+    Order (docs/successor.md):
       1. Allowed (candidate_ineligible_reason == "")
       2. Owner's preference (`prefer`)
       3. With copies on: has a usable copy
@@ -433,14 +438,14 @@ def effective_role(cfg, state_dir, me):
 
 def lease_valid(lease_doc, service_name, now_mono, homes=None):
     """Check `/run/sharedbox/main-lease` for `ExecCondition=sharedbox-successor may-run NAME`."""
+    if homes and service_name in homes and not (homes[service_name] or {}).get("movable"):
+        return True  # non-movable local service (e.g. T3 with copies off) is never gated by the main lease
     if not isinstance(lease_doc, dict):
         return False
     if float(lease_doc.get("until_mono") or 0) <= float(now_mono):
         return False
     if int(lease_doc.get("epoch") or 0) <= 0:
         return False
-    if homes and service_name in homes and not (homes[service_name] or {}).get("movable"):
-        return True  # non-movable local service (e.g. T3 with copies off) is never gated by the main lease
     return True
 
 

@@ -2,17 +2,13 @@
 //
 // Stores ONLY one small authority record ({epoch, main, members, counter, boot_id, reply_token,
 // last_seen_ms, restart_until_ms}). Never stores chats, user names, or service secrets.
-// Machines authenticate with Ed25519 signatures (WebCrypto Ed25519); replies are signed by the
-// witness's own Ed25519 key generated inside the Durable Object.
+// Machines authenticate with Ed25519 signatures — accepting BOTH OpenSSH `ssh-keygen -Y sign`
+// SSHSIG envelopes (namespace "treehouse-successor", matching sharedbox-successor) and raw 64-byte
+// base64 Ed25519 signatures. Replies are signed by the witness's own Ed25519 key.
 
 const WAIT_MS_DEFAULT = 600_000;
 const RESTART_MAX_MS = 3_600_000;
-
-function hexToBytes(hex) {
-  const out = new Uint8Array(hex.length / 2);
-  for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
-  return out;
-}
+const NAMESPACE = "treehouse-successor";
 
 function bytesToHex(bytes) {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
@@ -31,26 +27,111 @@ function bytesToB64(bytes) {
   return btoa(s);
 }
 
+function bytesEqual(a, b) {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+  return diff === 0;
+}
+
+function readSshString(buf, off) {
+  if (off + 4 > buf.length) throw new Error("truncated ssh string len");
+  const len = ((buf[off] << 24) | (buf[off + 1] << 16) | (buf[off + 2] << 8) | buf[off + 3]) >>> 0;
+  if (off + 4 + len > buf.length) throw new Error("truncated ssh string data");
+  return [buf.subarray(off + 4, off + 4 + len), off + 4 + len];
+}
+
+function encodeSshString(bytes) {
+  const out = new Uint8Array(4 + bytes.length);
+  const n = bytes.length >>> 0;
+  out[0] = (n >>> 24) & 0xff;
+  out[1] = (n >>> 16) & 0xff;
+  out[2] = (n >>> 8) & 0xff;
+  out[3] = n & 0xff;
+  out.set(bytes, 4);
+  return out;
+}
+
+function concatBytes(...parts) {
+  const total = parts.reduce((acc, p) => acc + p.length, 0);
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.length;
+  }
+  return out;
+}
+
+function extractRawEd25519Pub(storedPub) {
+  const s = String(storedPub || "").trim();
+  if (s.startsWith("ssh-ed25519 ")) {
+    const blob = b64ToBytes(s.split(/\s+/)[1]);
+    const [kt, o1] = readSshString(blob, 0);
+    if (new TextDecoder().decode(kt) !== "ssh-ed25519") throw new Error("not ed25519");
+    const [raw] = readSshString(blob, o1);
+    return raw;
+  }
+  return b64ToBytes(s);
+}
+
 async function sha256Hex(str) {
   const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(str));
   return bytesToHex(new Uint8Array(buf)).slice(0, 32);
 }
 
-async function verifyEd25519(rawPubKeyB64, payloadStr, sigB64) {
+async function verifySignature(storedPub, payloadStr, sigStr, expectedNamespace = NAMESPACE) {
   try {
-    const key = await crypto.subtle.importKey(
-      "raw",
-      b64ToBytes(rawPubKeyB64),
-      { name: "Ed25519" },
-      false,
-      ["verify"]
-    );
-    return await crypto.subtle.verify(
-      "Ed25519",
-      key,
-      b64ToBytes(sigB64),
-      new TextEncoder().encode(payloadStr)
-    );
+    const expectedRawPub = extractRawEd25519Pub(storedPub);
+    if (expectedRawPub.length !== 32) return false;
+    const key = await crypto.subtle.importKey("raw", expectedRawPub, { name: "Ed25519" }, false, ["verify"]);
+    const payloadBytes = new TextEncoder().encode(payloadStr);
+
+    // Path 1: OpenSSH SSHSIG envelope (`ssh-keygen -Y sign -n treehouse-successor`)
+    if (typeof sigStr === "string" && sigStr.includes("BEGIN SSH SIGNATURE")) {
+      const b64 = sigStr
+        .replace(/-----BEGIN SSH SIGNATURE-----/g, "")
+        .replace(/-----END SSH SIGNATURE-----/g, "")
+        .replace(/\s+/g, "");
+      const blob = b64ToBytes(b64);
+      const magic = new TextDecoder().decode(blob.subarray(0, 6));
+      if (magic !== "SSHSIG") return false;
+      const version = ((blob[6] << 24) | (blob[7] << 16) | (blob[8] << 8) | blob[9]) >>> 0;
+      if (version !== 1) return false;
+      let off = 10;
+      const [pubBlob, o1] = readSshString(blob, off); off = o1;
+      const [nsBytes, o2] = readSshString(blob, off); off = o2;
+      const [resBytes, o3] = readSshString(blob, off); off = o3;
+      const [hashAlgBytes, o4] = readSshString(blob, off); off = o4;
+      const [sigBlob] = readSshString(blob, off);
+
+      const ns = new TextDecoder().decode(nsBytes);
+      if (ns !== expectedNamespace) return false;
+      const [pkType, po1] = readSshString(pubBlob, 0);
+      if (new TextDecoder().decode(pkType) !== "ssh-ed25519") return false;
+      const [sigPubRaw] = readSshString(pubBlob, po1);
+      if (!bytesEqual(sigPubRaw, expectedRawPub)) return false;
+
+      const [sigType, so1] = readSshString(sigBlob, 0);
+      if (new TextDecoder().decode(sigType) !== "ssh-ed25519") return false;
+      const [rawSig] = readSshString(sigBlob, so1);
+
+      const hashAlg = new TextDecoder().decode(hashAlgBytes);
+      const webAlg = hashAlg === "sha512" ? "SHA-512" : hashAlg === "sha256" ? "SHA-256" : null;
+      if (!webAlg) return false;
+      const digest = new Uint8Array(await crypto.subtle.digest(webAlg, payloadBytes));
+      const signedData = concatBytes(
+        new TextEncoder().encode("SSHSIG"),
+        encodeSshString(nsBytes),
+        encodeSshString(resBytes),
+        encodeSshString(hashAlgBytes),
+        encodeSshString(digest)
+      );
+      return await crypto.subtle.verify("Ed25519", key, rawSig, signedData);
+    }
+
+    // Path 2: Raw 64-byte base64 Ed25519 signature over payloadStr
+    return await crypto.subtle.verify("Ed25519", key, b64ToBytes(sigStr), payloadBytes);
   } catch {
     return false;
   }
@@ -140,22 +221,23 @@ export class SuccessorWitness {
       return new Response("bad doc", { status: 400 });
     }
     const now = Date.now();
-    // Bootstrap allowed only once when no authority exists yet (requires setup token header)
+    // Bootstrap allowed only once when no authority exists yet (fails closed if BOOTSTRAP_TOKEN is unset!)
     if (url.pathname === "/bootstrap") {
       if (this._loadAuth()) return this._signReply({ ok: false, error: "already initialised" });
-      if (this.env.BOOTSTRAP_TOKEN && request.headers.get("x-bootstrap-token") !== this.env.BOOTSTRAP_TOKEN) {
+      if (!this.env.BOOTSTRAP_TOKEN || request.headers.get("x-bootstrap-token") !== this.env.BOOTSTRAP_TOKEN) {
         return new Response("forbidden", { status: 403 });
       }
       const { main, members, keys, boot_id } = req;
       if (!main || !Array.isArray(members) || !keys || typeof keys !== "object") {
         return this._signReply({ ok: false, error: "invalid bootstrap payload" });
       }
+      // Verify sender signature BEFORE persisting any keys into SQLite
+      const senderPub = keys[sender];
+      if (!senderPub || !(await verifySignature(String(senderPub), docStr, sig))) {
+        return new Response("bad signature", { status: 403 });
+      }
       for (const [m, pub] of Object.entries(keys)) {
         this.sql.exec("INSERT OR REPLACE INTO keys (name, pub_b64) VALUES (?, ?)", m, String(pub));
-      }
-      const pub = this._getKey(sender);
-      if (!pub || !(await verifyEd25519(pub, docStr, sig))) {
-        return new Response("bad signature", { status: 403 });
       }
       const tok = await sha256Hex(`1:1:${main}:${crypto.randomUUID()}`);
       const auth = {
@@ -168,7 +250,7 @@ export class SuccessorWitness {
     }
 
     const pub = this._getKey(sender);
-    if (!pub || !(await verifyEd25519(pub, docStr, sig))) {
+    if (!pub || !(await verifySignature(pub, docStr, sig))) {
       return new Response("bad signature", { status: 403 });
     }
     const auth = this._loadAuth();
@@ -246,6 +328,8 @@ export class SuccessorWitness {
     return new Response("not found", { status: 404 });
   }
 }
+
+export { verifySignature };
 
 export default {
   async fetch(request, env) {

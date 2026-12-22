@@ -28,8 +28,17 @@ ASK_TIMEOUT = 15
 ACTIVE_STATUSES = ("running", "starting", "queued", "pending", "waiting")
 LOG_KEEP = 200
 API_KEY_VARS = ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "XAI_API_KEY")
+CLOUD_BILLING_VARS = ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY")
 PROXY_URL_VARS = ("ANTHROPIC_BASE_URL", "OPENAI_BASE_URL")
 HANDOFF_MODES = ("pickup", "same_thread")
+
+
+def _is_loopback_url(url):
+    try:
+        host = (urllib.parse.urlparse(str(url or "").strip()).hostname or "").lower()
+    except ValueError:
+        return False
+    return host in ("localhost", "127.0.0.1", "::1")
 
 
 def state_path(home):
@@ -151,26 +160,65 @@ def _nonempty(path):
         return False
 
 
+def _claude_oauth_subscription(cred_path):
+    """True iff Claude `.credentials.json` holds a flat-rate OAuth login (not signed-out/mcp-only or Console API)."""
+    if not _nonempty(cred_path):
+        return False
+    try:
+        with open(cred_path) as f:
+            doc = json.load(f)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(doc, dict):
+        return False
+    oauth = doc.get("claudeAiOauth")
+    if not isinstance(oauth, dict):
+        return False
+    if not (oauth.get("accessToken") or oauth.get("refreshToken")):
+        return False
+    sub_type = str(oauth.get("subscriptionType") or "").strip().lower()
+    if sub_type in ("api", "console", "api_key", "payg"):
+        return False
+    return True
+
+
 def detect_billing(driver, home, home_path="", env_map=None, proc_env=None):
     """Classify how a T3 provider instance bills usage without ever storing or printing secrets.
 
+    Respects real CLI auth precedence: environment API keys and cloud-billing flags (Bedrock/Vertex/Foundry)
+    override OAuth credential files, and external base URLs or direct API keys are never mistaken for local proxies.
     Returns:
-      - 'api_key': pay-per-token API key (excluded from automatic routing and failover by default)
-      - 'proxy': custom *_BASE_URL endpoint (e.g. a local subscription pool)
+      - 'api_key': pay-per-token API key or cloud billing (excluded from automatic routing and failover by default)
+      - 'proxy': loopback custom *_BASE_URL endpoint without a direct vendor API key
       - 'subscription': confirmed OAuth subscription login
       - 'unknown': no confirmed credentials found
     """
-    env_map = {k: str(v or "").strip() for k, v in (env_map or {}).items() if str(v or "").strip()}
+    raw_env = {str(k): str(v or "") for k, v in (env_map or {}).items()}
     proc_env = proc_env if proc_env is not None else os.environ
-    # Custom base URL points at a local/external proxy rather than direct vendor API billing
-    if any(env_map.get(k) for k in PROXY_URL_VARS):
-        return "proxy"
-    # Direct API key configured on the instance itself -> pay-per-token
-    if any(env_map.get(k) for k in API_KEY_VARS):
+
+    def eff_env(k):
+        if k in raw_env:
+            return raw_env[k].strip()
+        return str(proc_env.get(k) or "").strip()
+
+    # 1. Explicit cloud pay-per-token billing flags always win
+    if any(eff_env(k).lower() in ("1", "true", "yes", "on") for k in CLOUD_BILLING_VARS):
+        return "api_key"
+    # 2. Direct API keys configured on the instance itself (even alongside a custom base URL -> paid gateway/API!)
+    if any(raw_env.get(k, "").strip() for k in API_KEY_VARS):
+        return "api_key"
+    # 3. Custom base URL: only a loopback URL without a direct vendor API key counts as a local subscription proxy
+    base_url = next((raw_env.get(k, "").strip() for k in PROXY_URL_VARS if raw_env.get(k, "").strip()), "")
+    if base_url:
+        return "proxy" if _is_loopback_url(base_url) else "api_key"
+    if raw_env.get("ANTHROPIC_AUTH_TOKEN", "").strip():
         return "api_key"
 
     if driver == "codex":
-        cdir = home_path or os.path.expanduser(env_map.get("CODEX_HOME") or "") or os.path.join(home, ".codex")
+        # Codex CLI prefers OPENAI_API_KEY / CODEX_API_KEY env over auth.json
+        if eff_env("OPENAI_API_KEY") or eff_env("CODEX_API_KEY"):
+            return "api_key"
+        cdir = home_path or os.path.expanduser(eff_env("CODEX_HOME")) or os.path.join(home, ".codex")
         auth_path = os.path.join(cdir, "auth.json")
         if _nonempty(auth_path):
             try:
@@ -185,25 +233,26 @@ def detect_billing(driver, home, home_path="", env_map=None, proc_env=None):
                     return "api_key"
                 if tokens.get("id_token") or tokens.get("access_token"):
                     return "subscription"
-        if proc_env.get("OPENAI_API_KEY") or proc_env.get("CODEX_API_KEY"):
-            return "api_key"
         return "unknown"
 
     if driver == "claudeAgent":
-        if env_map.get("CLAUDE_CODE_OAUTH_TOKEN"):
-            return "subscription"
-        cdir = home_path or os.path.expanduser(env_map.get("CLAUDE_CONFIG_DIR") or "")
-        if cdir:
-            return "subscription" if _nonempty(os.path.join(cdir, ".credentials.json")) else "unknown"
-        if _nonempty(os.path.join(home, ".claude", ".credentials.json")) or _nonempty(
-                os.path.join(home, ".config", "treehouse", "claude-token")) or proc_env.get("CLAUDE_CODE_OAUTH_TOKEN"):
-            return "subscription"
-        if proc_env.get("ANTHROPIC_API_KEY"):
+        # Claude Code prefers ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN over OAuth files
+        if eff_env("ANTHROPIC_API_KEY") or eff_env("ANTHROPIC_AUTH_TOKEN"):
             return "api_key"
+        if eff_env("CLAUDE_CODE_OAUTH_TOKEN"):
+            return "subscription"
+        cdir = home_path or os.path.expanduser(raw_env.get("CLAUDE_CONFIG_DIR", "").strip())
+        if cdir:
+            return "subscription" if _claude_oauth_subscription(os.path.join(cdir, ".credentials.json")) else "unknown"
+        if _claude_oauth_subscription(os.path.join(home, ".claude", ".credentials.json")) or _nonempty(
+                os.path.join(home, ".config", "treehouse", "claude-token")):
+            return "subscription"
         return "unknown"
 
     if driver == "antigravity":
-        adir = home_path or os.path.expanduser(env_map.get("ANTIGRAVITY_HOME") or "")
+        if eff_env("GEMINI_API_KEY") or eff_env("GOOGLE_API_KEY"):
+            return "api_key"
+        adir = home_path or os.path.expanduser(raw_env.get("ANTIGRAVITY_HOME", "").strip())
         if adir:
             if _nonempty(os.path.join(adir, "antigravity-oauth-token")) or _nonempty(
                     os.path.join(adir, "antigravity-cli", "antigravity-oauth-token")):
@@ -211,8 +260,6 @@ def detect_billing(driver, home, home_path="", env_map=None, proc_env=None):
             return "unknown"
         if _nonempty(os.path.join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token")):
             return "subscription"
-        if proc_env.get("GEMINI_API_KEY") or proc_env.get("GOOGLE_API_KEY"):
-            return "api_key"
         return "unknown"
 
     return "unknown"
@@ -259,10 +306,14 @@ def active_agents_by_instance(home, now=None):
     except sqlite3.Error:
         return {}
     try:
+        cols = {r[1] for r in con.execute("PRAGMA table_info(orchestration_v2_projection_runs)").fetchall()}
+        prov_expr = ("COALESCE(provider_instance_id, provider, json_extract(payload_json, '$.providerInstanceId'))"
+                     if "provider" in cols else
+                     "COALESCE(provider_instance_id, json_extract(payload_json, '$.providerInstanceId'))")
         rows = con.execute(
-            f"SELECT COALESCE(provider_instance_id, provider), COUNT(*) FROM orchestration_v2_projection_runs "
+            f"SELECT {prov_expr}, COUNT(*) FROM orchestration_v2_projection_runs "
             f"WHERE status IN ({statuses}) AND completed_at IS NULL AND requested_at > ? "
-            f"GROUP BY COALESCE(provider_instance_id, provider)",
+            f"GROUP BY {prov_expr}",
             (cutoff,),
         ).fetchall()
         return {str(k): int(v) for k, v in rows if k}
@@ -375,8 +426,8 @@ def update_burn(prev_windows, new_windows, plan_units, prev_burn):
             continue
         old_left, new_left = float(old.get("left") or 0), float(w.get("left") or 0)
         if new_left > old_left + 0.02:
-            # window reset or quota increased: reset burn history
-            return 0.0
+            # this window reset or quota increased: skip only this window, keep other windows' burn
+            continue
         delta = max(0.0, old_left - new_left)
         if delta > 0:
             sz = sbrouter.window_size(w, plan_units)
@@ -384,6 +435,25 @@ def update_burn(prev_windows, new_windows, plan_units, prev_burn):
     if burns:
         return round(max(burns), 5)
     return float(prev_burn or 0.0)
+
+
+def record_start_in_state(st, sub_id, now, n=1):
+    """Record a start (and `last_unknown_start` if the sub has no fresh window) inside `st` in-memory."""
+    starts = st.setdefault("starts", {})
+    kept = [e for e in (starts.get(sub_id) or ()) if isinstance(e, dict) and -60 < now - float(e.get("ts") or 0) < sbrouter.START_GONE_S]
+    kept.append({"ts": int(now), "n": n})
+    starts[sub_id] = kept[-50:]
+    sub = (st.get("subs") or {}).get(sub_id)
+    if isinstance(sub, dict) and not sub.get("windows"):
+        sub["last_unknown_start"] = int(now)
+
+
+def record_start(home, sub_id, now=None, n=1):
+    """Persist a start into router.json so peer `_route-info`, `tick`, and `UNKNOWN_COOLDOWN_S` see it."""
+    now = now or time.time()
+    st = read_state(home)
+    record_start_in_state(st, sub_id, now, n=n)
+    save_state(home, st)
 
 
 def refresh_usage(home, now=None, codex_reader=read_codex_usage):
@@ -411,6 +481,9 @@ def refresh_usage(home, now=None, codex_reader=read_codex_usage):
                 cur["windows"] = wins
                 cur = sbrouter.record_success(cur, now, good_usage=True)
         subs[sid] = cur
+
+    # Prune instances removed or disabled in T3 settings.json (prefs kept separately)
+    subs = {sid: cur for sid, cur in subs.items() if sid in insts}
 
     # Drop stale starts older than START_GONE_S
     starts = st.get("starts") or {}

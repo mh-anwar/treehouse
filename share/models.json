@@ -9,17 +9,17 @@
     "antigravity:ultra": 5.0
   },
   "models": {
-    "claude-opus": {"provider": "claudeAgent", "tier": "top", "plan_mode": true},
-    "claude-sonnet": {"provider": "claudeAgent", "tier": "strong", "plan_mode": true},
-    "claude-haiku": {"provider": "claudeAgent", "tier": "fast", "plan_mode": true},
-    "gpt-5": {"provider": "codex", "tier": "top", "plan_mode": true},
-    "gpt-6": {"provider": "codex", "tier": "top", "plan_mode": true},
-    "codex": {"provider": "codex", "tier": "top", "plan_mode": true},
-    "o3": {"provider": "codex", "tier": "strong", "plan_mode": true},
-    "o4-mini": {"provider": "codex", "tier": "fast", "plan_mode": true},
-    "gemini-2.5-pro": {"provider": "antigravity", "tier": "top", "plan_mode": false},
-    "gemini-3": {"provider": "antigravity", "tier": "top", "plan_mode": false},
-    "gemini-4": {"provider": "antigravity", "tier": "top", "plan_mode": false},
-    "gemini-flash": {"provider": "antigravity", "tier": "fast", "plan_mode": false}
+    "claude-opus": {"provider": "claudeAgent", "tier": "top", "plan_mode": true, "default_model": "claude-opus-4-6"},
+    "claude-sonnet": {"provider": "claudeAgent", "tier": "strong", "plan_mode": true, "default_model": "claude-sonnet-4-6"},
+    "claude-haiku": {"provider": "claudeAgent", "tier": "fast", "plan_mode": true, "default_model": "claude-haiku-4-5"},
+    "gpt-5": {"provider": "codex", "tier": "top", "plan_mode": true, "default_model": "gpt-5.4"},
+    "gpt-6": {"provider": "codex", "tier": "top", "plan_mode": true, "default_model": "gpt-6.2-sol"},
+    "codex": {"provider": "codex", "tier": "top", "plan_mode": true, "default_model": "gpt-5.4"},
+    "o3": {"provider": "codex", "tier": "strong", "plan_mode": true, "default_model": "o3"},
+    "o4-mini": {"provider": "codex", "tier": "fast", "plan_mode": true, "default_model": "o4-mini"},
+    "gemini-2.5-pro": {"provider": "antigravity", "tier": "top", "plan_mode": false, "default_model": "gemini-2.5-pro"},
+    "gemini-3": {"provider": "antigravity", "tier": "top", "plan_mode": false, "default_model": "gemini-3-pro"},
+    "gemini-4": {"provider": "antigravity", "tier": "top", "plan_mode": false, "default_model": "gemini-4-neon"},
+    "gemini-flash": {"provider": "antigravity", "tier": "fast", "plan_mode": false, "default_model": "gemini-2.5-flash"}
   }
 }

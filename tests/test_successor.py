@@ -5,6 +5,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -98,31 +99,47 @@ class WitnessProtocol(unittest.TestCase):
     def test_standalone_witness_http_handler(self):
         mod = load_script("sharedbox-witness")
         with tempfile.TemporaryDirectory() as td:
-            ws = mod.WitnessServer(os.path.join(td, "state.json"), "", "")
-            # Bootstrap
-            code, res = ws.handle("/bootstrap", json.dumps({
-                "sender": "birchbox",
-                "doc": json.dumps({"main": "birchbox", "members": ["birchbox", "oakbox"], "boot_id": "b1"}),
-                "sig": "",
-            }), now=100.0)
+            k_birch = os.path.join(td, "birch")
+            k_oak = os.path.join(td, "oak")
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", k_birch], check=True)
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", k_oak], check=True)
+            signers = os.path.join(td, "allowed_signers")
+            with open(k_birch + ".pub") as fb, open(k_oak + ".pub") as fo, open(signers, "w") as f:
+                f.write(sbfed.signer_line("birchbox", fb.read()) + "\n")
+                f.write(sbfed.signer_line("oakbox", fo.read()) + "\n")
+            state_path = os.path.join(td, "state.json")
+            ws = mod.WitnessServer(state_path, signers, "", now=100.0)
+            # Signed bootstrap
+            w1 = sbfed.wire({"main": "birchbox", "members": ["birchbox", "oakbox"], "boot_id": "b1"},
+                            k_birch, namespace=mod.NAMESPACE)
+            code, res = ws.handle("/bootstrap", json.dumps({"sender": "birchbox", **w1}), now=100.0)
             self.assertEqual(code, 200)
-            body = json.loads(res["doc"])
-            self.assertTrue(body["ok"])
+            self.assertTrue(json.loads(res["doc"])["ok"])
+            # Forged/unsigned request -> 403
+            code_bad, _ = ws.handle("/renew", json.dumps({"sender": "birchbox", "doc": "{}", "sig": ""}), now=105.0)
+            self.assertEqual(code_bad, 403)
             # Health
             code, hres = ws.handle("/health", b"", now=110.0)
             self.assertEqual(code, 200)
             self.assertEqual(json.loads(hres["doc"])["main"], "birchbox")
-            # Takeover after 600s
-            code, tres = ws.handle("/takeover", json.dumps({
-                "sender": "oakbox",
-                "doc": json.dumps({"expected_epoch": 1, "expected_counter": 1, "boot_id": "o1", "observed_wait_s": 600}),
-                "sig": "",
-            }), now=710.0)
+            # Caller cannot bypass wait_s by sending wait_s=0.001
+            w_fast = sbfed.wire({"expected_epoch": 1, "expected_counter": 1, "boot_id": "o1",
+                                 "observed_wait_s": 10, "wait_s": 0.001}, k_oak, namespace=mod.NAMESPACE)
+            code, fres = ws.handle("/takeover", json.dumps({"sender": "oakbox", **w_fast}), now=120.0)
+            self.assertEqual(code, 200)
+            self.assertFalse(json.loads(fres["doc"])["ok"])
+            # Takeover after 600s succeeds
+            w2 = sbfed.wire({"expected_epoch": 1, "expected_counter": 1, "boot_id": "o1", "observed_wait_s": 600},
+                            k_oak, namespace=mod.NAMESPACE)
+            code, tres = ws.handle("/takeover", json.dumps({"sender": "oakbox", **w2}), now=710.0)
             self.assertEqual(code, 200)
             tbody = json.loads(tres["doc"])
             self.assertTrue(tbody["ok"])
             self.assertEqual(tbody["main"], "oakbox")
             self.assertEqual(tbody["epoch"], 2)
+            # Reloading after a witness reboot (clock resets to 10.0) re-seeds last_seen cleanly (does not lock out!)
+            ws2 = mod.WitnessServer(state_path, signers, "", now=10.0)
+            self.assertEqual(ws2.ws.record["last_seen"], 10.0)
 
 
 class DynamicRankingAndChainedRehoming(unittest.TestCase):
@@ -194,6 +211,29 @@ class DynamicRankingAndChainedRehoming(unittest.TestCase):
             r1 = adm.successor_action(cfg, {"op": "take", "confirmed_off": True}, "alice")
             self.assertTrue(r1["ok"], r1)
             self.assertTrue(r1["forced"])
+
+    def test_lease_non_movable_bypass_and_stale_sync_view(self):
+        # Non-movable service (T3 with copies off) is allowed even with no lease!
+        homes = sbsuccessor.default_homes("birchbox", copies_on=False)
+        self.assertTrue(sbsuccessor.lease_valid(None, "t3", 100.0, homes=homes))
+        self.assertFalse(sbsuccessor.lease_valid(None, "site", 100.0, homes=homes))
+        # Stale witness view cannot overwrite main or reset obs_since_mono
+        n = sbsuccessor.NodeState("oakbox", "b1", 0.0)
+        n.sync_view({"epoch": 3, "main": "elmbox", "counter": 5, "members": ["birchbox", "oakbox", "elmbox"]}, 1000.0)
+        self.assertEqual((n.epoch, n.main, n.obs_since_mono), (3, "elmbox", 1000.0))
+        n.sync_view({"epoch": 2, "main": "birchbox", "counter": 1, "members": ["birchbox", "oakbox"]}, 1200.0)
+        self.assertEqual((n.epoch, n.main, n.obs_since_mono), (3, "elmbox", 1000.0))
+        n.sync_view({"epoch": 3, "main": "elmbox", "counter": 4, "members": ["birchbox", "oakbox", "elmbox"]}, 1250.0)
+        self.assertEqual((n.epoch, n.main, n.obs_since_mono), (3, "elmbox", 1000.0))
+
+    def test_witness_server_fails_closed_and_clamps_wait(self):
+        mod = load_script("sharedbox-witness")
+        with tempfile.TemporaryDirectory() as td:
+            # Missing signers file -> fails closed with 403!
+            srv = mod.WitnessServer(os.path.join(td, "state.json"), os.path.join(td, "missing"), "", now=1000.0)
+            code, body = srv.handle("/bootstrap", json.dumps({"sender": "birchbox", "doc": "{}", "sig": "x"}).encode(), now=1000.0)
+            self.assertEqual(code, 403)
+            self.assertFalse(body["ok"])
 
 
 if __name__ == "__main__":

@@ -45,6 +45,9 @@ MIN_MIGRATION_ID = 100
 ACTIVE_RUN_STATUSES = ("running", "starting", "queued", "pending", "waiting")
 DEAD_PHRASES = ("plan has ended", "payment is past due", "past due", "subscription ended",
                 "billing", "could not authenticate", "unauthorized", "revoked", "account suspended")
+QUOTA_PHRASES = ("usage limit", "quota for this period", "reached your", "rate limit exceeded",
+                 "weekly limit", "5-hour", "5 hour", "out of usage", "resource_exhausted", "quota_exceeded")
+MODEL_SCOPED_PHRASES = ("third-party", "switch to gemini", "model_quota_exceeded")
 
 
 def _iso_ts(v):
@@ -58,35 +61,47 @@ def _iso_ts(v):
         return 0.0
 
 
-def classify_failure(failure, now):
+def classify_failure(failure, now, driver=""):
     """Classify a T3 error item's `failure` dict.
 
-    Returns {"action": "wait_t3"|"long_limit"|"dead_account"|"ignore", "status": int, "reset_at": int, "reason": str}.
+    Returns {"action": "wait_t3"|"long_limit"|"dead_account"|"ignore", "status": int,
+             "reset_at": int, "scope": "account"|"model", "reason": str}.
     """
     if not isinstance(failure, dict):
-        return {"action": "ignore", "status": 0, "reset_at": 0, "reason": ""}
+        return {"action": "ignore", "status": 0, "reset_at": 0, "scope": "account", "reason": ""}
     cls = str(failure.get("class") or "").lower()
     code = str(failure.get("code") or "").lower()
     msg = str(failure.get("message") or "")
     mlow = msg.lower()
     reset_at = int(_iso_ts(failure.get("resetAt")))
+    is_model_scoped = driver == "antigravity" or any(p in mlow or p in code for p in MODEL_SCOPED_PHRASES)
+    scope = "model" if is_model_scoped else "account"
 
     if cls == "transport_error" or "529" in code or any(f"_{s}" in code for s in ("500", "502", "503", "504")):
-        return {"action": "ignore", "status": 529 if "529" in code else 500, "reset_at": 0, "reason": msg[:160]}
+        return {"action": "ignore", "status": 529 if "529" in code else 500, "reset_at": 0,
+                "scope": scope, "reason": msg[:160]}
 
-    if cls == "usage_limit" or code in ("api_error_429", "usagelimitexceeded"):
+    is_quota = (cls == "usage_limit"
+                or code in ("api_error_429", "usagelimitexceeded", "resource_exhausted", "quota_exceeded", "model_quota_exceeded")
+                or any(p in mlow for p in QUOTA_PHRASES))
+    if is_quota:
         if reset_at > now and (reset_at - now) < SHORT_LIMIT_S:
-            return {"action": "wait_t3", "status": 429, "reset_at": reset_at, "reason": "short usage limit"}
-        return {"action": "long_limit", "status": 429, "reset_at": reset_at,
+            return {"action": "wait_t3", "status": 429, "reset_at": reset_at, "scope": scope,
+                    "reason": "short usage limit"}
+        # Transient RPM/TPM 429 with no reset timestamp and no explicit quota exhaustion phrase: let T3 retry first
+        if reset_at == 0 and cls != "usage_limit" and not any(p in mlow for p in QUOTA_PHRASES):
+            return {"action": "wait_t3", "status": 429, "reset_at": 0, "scope": scope,
+                    "reason": "transient rate limit"}
+        return {"action": "long_limit", "status": 429, "reset_at": reset_at, "scope": scope,
                 "reason": msg[:160] or "usage limit reached"}
 
     if "401" in code or "402" in code or ("403" in code and any(p in mlow for p in DEAD_PHRASES)) or (
             cls == "provider_error" and any(p in mlow for p in DEAD_PHRASES)):
         status = 401 if "401" in code else 402 if "402" in code else 403
-        return {"action": "dead_account", "status": status, "reset_at": reset_at,
+        return {"action": "dead_account", "status": status, "reset_at": reset_at, "scope": "account",
                 "reason": msg[:160] or "plan ended or account unavailable"}
 
-    return {"action": "ignore", "status": 0, "reset_at": 0, "reason": msg[:160]}
+    return {"action": "ignore", "status": 0, "reset_at": 0, "scope": scope, "reason": msg[:160]}
 
 
 # ---------- durable JSONL journal ----------
@@ -156,8 +171,9 @@ def pickup_text(item, from_label, to_label, reason, key):
     tid = item["thread_id"]
     wt = str(item.get("worktree") or "").strip()
     where = f" Checkout/worktree: {wt}." if wt else ""
+    plan_note = " Keep in plan mode (do not edit files until approved)." if item.get("interaction_mode") == "plan" else ""
     short_reason = str(reason or "subscription limit")[:120]
-    return (f"$pickup Continue thread {tid} (moved from {from_label} to {to_label}: {short_reason}).{where} "
+    return (f"$pickup Continue thread {tid} (moved from {from_label} to {to_label}: {short_reason}).{where}{plan_note} "
             "Keep context lean: check `git status` and recent commits first to see what is already done on disk, "
             "then use `t3_thread_read` on that thread only for the open user requests and decisions—do not replay "
             "full tool logs or redo finished steps, and do not duplicate running delegates. Settle the old thread "
@@ -239,15 +255,26 @@ def scan_failed_threads(home, now=None):
             ).fetchone()
             err_doc = json.loads(err_row[0]) if err_row and err_row[0] else {}
             failure = err_doc.get("failure") if isinstance(err_doc, dict) else None
-            cls = classify_failure(failure, now)
+            prov_str = str(prov_id or rd.get("providerInstanceId") or "")
+            cls = classify_failure(failure, now, driver=("antigravity" if "antigravity" in prov_str.lower() else ""))
             if cls["action"] == "ignore":
                 continue
+            proot = ""
+            if pid:
+                try:
+                    pr = con.execute("SELECT workspace_root FROM projection_projects WHERE project_id = ?", (pid,)).fetchone()
+                    proot = str(pr[0] or "") if pr else ""
+                except sqlite3.Error:
+                    proot = ""
             items.append({
                 "thread_id": tid, "title": str(title or "")[:120], "project_id": str(pid or ""),
-                "worktree": str(td.get("worktreePath") or ""), "interaction_mode": str(imode or "default"),
-                "runtime_mode": str(rmode or "default"), "run_id": rid, "ordinal": int(ordinal or 0),
+                "project_root": proot,
+                "worktree": str(td.get("worktreePath") or ""),
+                "interaction_mode": str(imode or td.get("interactionMode") or "default"),
+                "runtime_mode": str(rmode or td.get("runtimeMode") or "default"),
+                "run_id": rid, "ordinal": int(ordinal or 0),
                 "completed_at": _iso_ts(comp_at),
-                "provider": str(prov_id or rd.get("providerInstanceId") or ""),
+                "provider": prov_str,
                 "model": str(((rd.get("modelSelection") or td.get("modelSelection") or {}).get("model")) or ""),
                 "classification": cls,
             })
@@ -312,13 +339,34 @@ def thread_live_checks(home, thread_id, expected_run_id, worktree, project_id, m
                 elif not worktree and project_id and dd.get("projectId") == project_id and dd.get("parentThreadId") == thread_id:
                     live_delegates += 1
         marker_found = False
+        marker_thread_id = ""
         if marker:
-            # Global lookup catches both same-thread sends and newly created /pickup threads after a timeout.
-            mrow = con.execute(
-                "SELECT COUNT(*) FROM projection_thread_messages WHERE instr(text, ?) > 0",
-                (marker,),
-            ).fetchone()
-            marker_found = bool(mrow and mrow[0])
+            # Global lookup across T3 v2 messages (with fallback to turn_items and legacy table)
+            # catches both same-thread sends and newly created /pickup threads after a timeout.
+            tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            if "orchestration_v2_projection_messages" in tables:
+                mrow = con.execute(
+                    "SELECT thread_id FROM orchestration_v2_projection_messages "
+                    "WHERE instr(COALESCE(search_text, '') || ' ' || COALESCE(payload_json, ''), ?) > 0 LIMIT 1",
+                    (marker,),
+                ).fetchone()
+                if mrow and mrow[0]:
+                    marker_found, marker_thread_id = True, str(mrow[0])
+            if not marker_found and "orchestration_v2_projection_turn_items" in tables:
+                mrow = con.execute(
+                    "SELECT thread_id FROM orchestration_v2_projection_turn_items "
+                    "WHERE type = 'user_message' AND instr(COALESCE(payload_json, ''), ?) > 0 LIMIT 1",
+                    (marker,),
+                ).fetchone()
+                if mrow and mrow[0]:
+                    marker_found, marker_thread_id = True, str(mrow[0])
+            if not marker_found and "projection_thread_messages" in tables:
+                mrow = con.execute(
+                    "SELECT thread_id FROM projection_thread_messages WHERE instr(text, ?) > 0 LIMIT 1",
+                    (marker,),
+                ).fetchone()
+                if mrow and mrow[0]:
+                    marker_found, marker_thread_id = True, str(mrow[0])
         return {
             "ok": True,
             "same_run": latest_run == expected_run_id,
@@ -328,6 +376,7 @@ def thread_live_checks(home, thread_id, expected_run_id, worktree, project_id, m
             "queued_or_active": int(queued_or_active or 0),
             "live_delegates": live_delegates,
             "marker_found": marker_found,
+            "marker_thread_id": marker_thread_id,
         }
     except sqlite3.Error as ex:
         return {"ok": False, "error": str(ex)}
@@ -363,10 +412,19 @@ def lookup_thread(home, thread_id):
         prov = rrow[1] if rrow and rrow[1] else ""
         rd = json.loads(rrow[2]) if rrow and rrow[2] else {}
         model = str(((rd.get("modelSelection") or td.get("modelSelection") or {}).get("model")) or "")
+        proot = ""
+        if pid:
+            try:
+                pr = con.execute("SELECT workspace_root FROM projection_projects WHERE project_id = ?", (pid,)).fetchone()
+                proot = str(pr[0] or "") if pr else ""
+            except sqlite3.Error:
+                proot = ""
         return {
             "thread_id": thread_id, "title": str(title or thread_id)[:120],
-            "project_id": str(pid or ""), "worktree": str(td.get("worktreePath") or ""),
-            "interaction_mode": str(imode or "default"), "runtime_mode": str(rmode or "default"),
+            "project_id": str(pid or ""), "project_root": proot,
+            "worktree": str(td.get("worktreePath") or ""),
+            "interaction_mode": str(imode or td.get("interactionMode") or "default"),
+            "runtime_mode": str(rmode or td.get("runtimeMode") or "default"),
             "run_id": str(rid or ""), "provider": str(prov or rd.get("providerInstanceId") or ""),
             "model": model,
         }
@@ -402,7 +460,9 @@ def choose_target(item, router_state, now, table=None, tried=()):
         pick = sbrouter.choose(same_driver, now, model=cur_model, starts_by_sub=starts,
                                allow_api_billing=False, allow_unverified_billing=False)
         if pick:
-            return pick["id"], cur_model, pick["label"], pick["why"]
+            target_model = cur_model or sbrouter.default_model_for_driver(cur_driver, table=table, plan_mode=plan_mode)
+            if target_model:
+                return pick["id"], target_model, pick["label"], pick["why"]
 
     # 2. Compatible same-tier model on another provider
     fams = sbrouter.compatible_models(cur_model, table, plan_mode=plan_mode)
@@ -423,19 +483,47 @@ def choose_target(item, router_state, now, table=None, tried=()):
                                allow_api_billing=False, allow_unverified_billing=False)
         if pick:
             target_driver = (subs.get(pick["id"]) or {}).get("driver") or ""
-            target_model = next((f for f in fams if (models_map.get(f) or {}).get("provider") == target_driver), cur_model)
-            return pick["id"], target_model, pick["label"], pick["why"]
+            target_model = sbrouter.default_model_for_driver(
+                target_driver, table=table, prefer_families=fams, plan_mode=plan_mode)
+            if target_model:
+                return pick["id"], target_model, pick["label"], pick["why"]
     return "", "", "", ""
+
+
+def _t3_exec_env():
+    env = dict(os.environ)
+    try:
+        import sbboxaccounts
+        import sbboxcore
+        env.update(sbboxcore.user_env())
+        live = sbboxaccounts.t3_live_env(sbboxcore.HOME)
+        if isinstance(live, dict):
+            env.update(live)
+    except Exception:
+        pass
+    return env
 
 
 def _default_t3_exec(args, timeout=30):
     try:
-        r = subprocess.run(["t3", *args, "--json"], capture_output=True, text=True, timeout=timeout,
-                           stdin=subprocess.DEVNULL)
-        try:
-            data = json.loads(r.stdout) if r.stdout.strip() else {}
-        except ValueError:
-            data = {}
+        r = subprocess.run(["t3", *args, "--json"], env=_t3_exec_env(), capture_output=True, text=True,
+                           timeout=timeout, stdin=subprocess.DEVNULL)
+        data = {}
+        for line in reversed((r.stdout or "").strip().splitlines()):
+            try:
+                parsed = json.loads(line)
+                if isinstance(parsed, dict):
+                    data = parsed
+                    break
+            except ValueError:
+                continue
+        if not data and (r.stdout or "").strip():
+            try:
+                parsed = json.loads(r.stdout)
+                if isinstance(parsed, dict):
+                    data = parsed
+            except ValueError:
+                pass
         return r.returncode, data, (r.stderr or r.stdout or "").strip()[:240]
     except subprocess.TimeoutExpired:
         return -1, {"timeout": True}, "TimeoutExpired"
@@ -500,9 +588,13 @@ def move_thread(home, item, router_state, now, t3_exec=_default_t3_exec, check_f
                               "state": "dropped", "reason": chk.get("error") or "check failed"})
         return {"action": "dropped", "key": key, "reason": chk.get("error")}
     if chk.get("marker_found"):
-        append_journal(home, {"ts": int(now), "key": key, "thread_id": tid, "origin_thread_id": origin, "run_id": rid,
-                              "state": "done", "target_provider": target_prov, "reason": "marker already present"})
-        return {"action": "done", "key": key, "recovered": True}
+        rec_new = str(chk.get("marker_thread_id") or "")
+        entry = {"ts": int(now), "key": key, "thread_id": tid, "origin_thread_id": origin, "run_id": rid,
+                 "state": "done", "target_provider": target_prov, "reason": "marker already present"}
+        if rec_new and rec_new != tid:
+            entry["new_thread_id"] = rec_new
+        append_journal(home, entry)
+        return {"action": "done", "key": key, "new_thread_id": rec_new, "recovered": True}
     if not chk.get("same_run"):
         append_journal(home, {"ts": int(now), "key": key, "thread_id": tid, "origin_thread_id": origin, "run_id": rid,
                               "state": "dropped", "reason": "a newer run already started"})
@@ -528,17 +620,17 @@ def move_thread(home, item, router_state, now, t3_exec=_default_t3_exec, check_f
             append_journal(home, {"ts": int(now), "key": key, "thread_id": tid, "origin_thread_id": origin,
                                   "run_id": rid, "state": "dropped", "reason": "thread has queued or active messages"})
             return {"action": "dropped", "key": key, "reason": "thread has queued or active messages"}
-        project_ref = item.get("project_id") or item.get("worktree") or ""
+        project_ref = item.get("project_id") or item.get("project_root") or item.get("worktree") or ""
         if not project_ref:
             append_journal(home, {"ts": int(now), "key": key, "thread_id": tid, "origin_thread_id": origin,
                                   "run_id": rid, "state": "dropped", "reason": "thread has no project or worktree"})
             return {"action": "dropped", "key": key, "reason": "thread has no project or worktree"}
+        if not target_model:
+            return {"action": "no_target", "key": key, "reason": "no concrete target model available"}
         prompt = pickup_text(item, from_label, target_label, cls["reason"], key)
-        args = ["thread", "start", "--provider", target_prov]
-        if target_model or item.get("model"):
-            args += ["--model", target_model or item["model"]]
         title = str(item.get("title") or tid)[:80]
-        args += ["--title", f"Pickup: {title}", project_ref, prompt]
+        args = ["thread", "start", "--provider", target_prov, "--model", target_model,
+                "--title", f"Pickup: {title}", project_ref, prompt]
         rc, data, err = t3_exec(args, timeout=60)
         if rc == -1:
             return {"action": "uncertain_timeout", "key": key, "mode": "pickup", "target_provider": target_prov}
@@ -547,6 +639,7 @@ def move_thread(home, item, router_state, now, t3_exec=_default_t3_exec, check_f
                                   "run_id": rid, "state": "dropped", "reason": f"pickup start failed: {err}"})
             return {"action": "dropped", "key": key, "reason": err}
         new_tid = str((data or {}).get("threadId") or "")
+        sbrouterusage.record_start_in_state(router_state, target_prov, now)
         append_journal(home, {"ts": int(now), "key": key, "thread_id": tid, "origin_thread_id": origin,
                               "new_thread_id": new_tid, "run_id": rid, "state": "done", "mode": "pickup",
                               "from_provider": item["provider"], "target_provider": target_prov,
@@ -558,8 +651,12 @@ def move_thread(home, item, router_state, now, t3_exec=_default_t3_exec, check_f
                 "target_provider": target_prov, "target_model": target_model, "sent": True}
 
     # Mode B (optional): same-thread switch (`t3 thread configure` + guarded `t3 thread send`)
-    cfg_args = ["thread", "configure", tid, "--provider", target_prov, "--model", target_model or item["model"]]
+    if not target_model:
+        return {"action": "no_target", "key": key, "reason": "no concrete target model available"}
+    cfg_args = ["thread", "configure", tid, "--provider", target_prov, "--model", target_model]
     rc, _data, err = t3_exec(cfg_args, timeout=30)
+    if rc == -1:
+        return {"action": "uncertain_timeout", "key": key, "mode": "same_thread", "target_provider": target_prov}
     if rc != 0:
         append_journal(home, {"ts": int(now), "key": key, "thread_id": tid, "origin_thread_id": origin, "run_id": rid,
                               "state": "dropped", "reason": f"configure refused: {err}"})
@@ -567,7 +664,10 @@ def move_thread(home, item, router_state, now, t3_exec=_default_t3_exec, check_f
 
     # Re-check DB directly before sending!
     chk2 = check_fn(home, tid, rid, item["worktree"], item["project_id"], marker=marker)
-    if not chk2.get("ok") or chk2.get("marker_found") or not chk2.get("same_run"):
+    if not chk2.get("ok"):
+        return {"action": "uncertain_check", "key": key, "target_provider": target_prov,
+                "reason": chk2.get("error") or "db check failed"}
+    if chk2.get("marker_found") or not chk2.get("same_run"):
         append_journal(home, {"ts": int(now), "key": key, "thread_id": tid, "origin_thread_id": origin, "run_id": rid,
                               "state": "done", "target_provider": target_prov,
                               "reason": "new run already started on target"})
@@ -591,6 +691,7 @@ def move_thread(home, item, router_state, now, t3_exec=_default_t3_exec, check_f
         return {"action": "dropped", "key": key, "reason": err2}
 
     # Durable done
+    sbrouterusage.record_start_in_state(router_state, target_prov, now)
     append_journal(home, {"ts": int(now), "key": key, "thread_id": tid, "origin_thread_id": origin, "run_id": rid,
                           "state": "done", "mode": "same_thread", "from_provider": item["provider"],
                           "target_provider": target_prov, "target_model": target_model, "why": why})
@@ -616,25 +717,44 @@ def tick(home, cfg, now=None, t3_exec=_default_t3_exec):
         if not ok:
             return {"ok": False, "error": err, "reports": [], "moves": []}
         st = sbrouterusage.read_state(home)
+        seen_ref = {k: v for k, v in (st.get("seen_refusals") or {}).items()
+                    if isinstance(v, (int, float)) and now - float(v) < 2 * ACTIVE_WINDOW_S}
         changed_state = False
         for it in items:
             prov = it["provider"]
             cls = it["classification"]
-            if prov and prov in (st.get("subs") or {}):
+            rkey = move_key(it["thread_id"], it["run_id"])
+            if rkey in seen_ref:
+                continue
+            sub = (st.get("subs") or {}).get(prov)
+            if prov and isinstance(sub, dict):
+                # Do not re-poison a subscription that has already succeeded after this failure
+                if float(sub.get("last_ok") or 0) >= float(it.get("completed_at") or 0) > 0:
+                    seen_ref[rkey] = int(now)
+                    changed_state = True
+                    continue
                 if cls["action"] == "dead_account":
                     st["subs"][prov] = sbrouter.record_refusal(
-                        st["subs"][prov], cls["status"], now, scope="account", reason=cls["reason"])
+                        sub, cls["status"], now, scope="account", reason=cls["reason"])
+                    seen_ref[rkey] = int(now)
                     changed_state = True
                 elif cls["action"] == "long_limit":
                     st["subs"][prov] = sbrouter.record_refusal(
-                        st["subs"][prov], 429, now, model=it["model"], reset_at=cls["reset_at"],
-                        scope="model", reason=cls["reason"], weekly=True)
+                        sub, 429, now, model=it["model"], reset_at=cls["reset_at"],
+                        scope=cls.get("scope") or "account", reason=cls["reason"], weekly=True)
+                    seen_ref[rkey] = int(now)
                     changed_state = True
-        if changed_state:
-            sbrouterusage.save_state(home, st)
+        st["seen_refusals"] = seen_ref
         active = sbrouterusage.successor_enabled(cfg, home)
         mode = sbrouterusage.handoff_mode(cfg, home)
-        results = [move_thread(home, it, st, now, t3_exec=t3_exec, active=active, mode=mode) for it in items]
+        results = []
+        for it in items:
+            res = move_thread(home, it, st, now, t3_exec=t3_exec, active=active, mode=mode)
+            results.append(res)
+            if res.get("action") == "done" and res.get("sent"):
+                changed_state = True
+        if changed_state:
+            sbrouterusage.save_state(home, st)
         reports = [r for r in results if r.get("action") == "reported"]
         if reports:
             rep_path = os.path.join(home, REPORTS_REL)
@@ -647,43 +767,62 @@ def manual_continue(home, cfg, thread_id, same_thread=False, t3_exec=_default_t3
     """Explicit owner/user action (`box router continue THREAD [--same-thread]`).
 
     Defaults to a lean `/pickup` new thread so large prior contexts are not replayed across accounts.
+    Locked and journaled under the thread's latest run key so `tick()` will not spawn a duplicate.
     """
     now = now or time.time()
-    st = sbrouterusage.read_state(home)
-    found = lookup_thread(home, thread_id) or {}
-    item = {
-        "thread_id": thread_id, "title": found.get("title") or thread_id,
-        "project_id": found.get("project_id") or "", "worktree": found.get("worktree") or "",
-        "interaction_mode": found.get("interaction_mode") or "default",
-        "runtime_mode": found.get("runtime_mode") or "default",
-        "run_id": found.get("run_id") or f"manual-{int(now)}", "ordinal": 0, "completed_at": now,
-        "provider": found.get("provider") or "", "model": found.get("model") or "",
-        "classification": {"action": "dead_account", "status": 0, "reset_at": 0, "reason": "manual continue"},
-    }
-    target_prov, target_model, target_label, why = choose_target(item, st, now)
-    if not target_prov:
-        return {"ok": False, "error": "No healthy flat-rate subscription is available to continue this thread."}
-    if not same_thread:
-        from_label = ((st.get("subs") or {}).get(item["provider"]) or {}).get("label") or item["provider"] or "previous subscription"
-        key = move_key(thread_id, f"manual-{int(now)}")
-        prompt = pickup_text(item, from_label, target_label, "manual continue", key)
-        project_ref = item["project_id"] or item["worktree"] or "."
-        args = ["thread", "start", "--provider", target_prov]
-        if target_model or item["model"]:
-            args += ["--model", target_model or item["model"]]
-        args += ["--title", f"Pickup: {item['title'][:80]}", project_ref, prompt]
-        rc, data, err = t3_exec(args, timeout=60)
+    lock_path = journal_path(home) + ".lock"
+    os.makedirs(os.path.dirname(lock_path), mode=0o700, exist_ok=True)
+    import sbcommon as sb
+    with os.fdopen(sb.open_lock(lock_path), "r+") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        st = sbrouterusage.read_state(home)
+        found = lookup_thread(home, thread_id) or {}
+        rid = found.get("run_id") or f"manual-{int(now)}"
+        key = move_key(thread_id, rid)
+        item = {
+            "thread_id": thread_id, "title": found.get("title") or thread_id,
+            "project_id": found.get("project_id") or "", "project_root": found.get("project_root") or "",
+            "worktree": found.get("worktree") or "",
+            "interaction_mode": found.get("interaction_mode") or "default",
+            "runtime_mode": found.get("runtime_mode") or "default",
+            "run_id": rid, "ordinal": 0, "completed_at": now,
+            "provider": found.get("provider") or "", "model": found.get("model") or "",
+            "classification": {"action": "dead_account", "status": 0, "reset_at": 0, "reason": "manual continue"},
+        }
+        target_prov, target_model, target_label, why = choose_target(item, st, now)
+        if not target_prov or not target_model:
+            return {"ok": False, "error": "No healthy flat-rate subscription is available to continue this thread."}
+        journal = read_journal(home)
+        origin = origin_thread_id(journal, thread_id)
+        if not same_thread:
+            from_label = ((st.get("subs") or {}).get(item["provider"]) or {}).get("label") or item["provider"] or "previous subscription"
+            prompt = pickup_text(item, from_label, target_label, "manual continue", key)
+            project_ref = item["project_id"] or item["project_root"] or item["worktree"] or "."
+            args = ["thread", "start", "--provider", target_prov, "--model", target_model,
+                    "--title", f"Pickup: {item['title'][:80]}", project_ref, prompt]
+            rc, data, err = t3_exec(args, timeout=60)
+            if rc != 0:
+                return {"ok": False, "error": f"Could not start a pickup thread: {err}"}
+            new_tid = str((data or {}).get("threadId") or "")
+            sbrouterusage.record_start_in_state(st, target_prov, now)
+            sbrouterusage.save_state(home, st)
+            append_journal(home, {"ts": int(now), "key": key, "thread_id": thread_id, "origin_thread_id": origin,
+                                  "new_thread_id": new_tid, "run_id": rid, "state": "done", "mode": "pickup",
+                                  "from_provider": item["provider"], "target_provider": target_prov,
+                                  "target_model": target_model, "why": "manual continue"})
+            return {"ok": True, "mode": "pickup", "thread_id": new_tid,
+                    "provider": target_prov, "label": target_label, "why": why,
+                    "message": f"Started a lean /pickup thread on {target_label} to continue {thread_id}."}
+        cfg_args = ["thread", "configure", thread_id, "--provider", target_prov, "--model", target_model]
+        rc, _, err = t3_exec(cfg_args, timeout=30)
         if rc != 0:
-            return {"ok": False, "error": f"Could not start a pickup thread: {err}"}
-        return {"ok": True, "mode": "pickup", "thread_id": (data or {}).get("threadId") or "",
-                "provider": target_prov, "label": target_label, "why": why,
-                "message": f"Started a lean /pickup thread on {target_label} to continue {thread_id}."}
-    cfg_args = ["thread", "configure", thread_id, "--provider", target_prov]
-    if target_model or item["model"]:
-        cfg_args += ["--model", target_model or item["model"]]
-    rc, _, err = t3_exec(cfg_args, timeout=30)
-    if rc != 0:
-        return {"ok": False, "error": f"Could not switch {thread_id}: {err}"}
-    return {"ok": True, "mode": "same_thread", "thread_id": thread_id, "provider": target_prov,
-            "label": target_label, "why": why,
-            "message": f"Switched {thread_id} to {target_label}. Send a message there to continue."}
+            return {"ok": False, "error": f"Could not switch {thread_id}: {err}"}
+        sbrouterusage.record_start_in_state(st, target_prov, now)
+        sbrouterusage.save_state(home, st)
+        append_journal(home, {"ts": int(now), "key": key, "thread_id": thread_id, "origin_thread_id": origin,
+                              "run_id": rid, "state": "done", "mode": "same_thread",
+                              "from_provider": item["provider"], "target_provider": target_prov,
+                              "target_model": target_model, "why": "manual continue"})
+        return {"ok": True, "mode": "same_thread", "thread_id": thread_id, "provider": target_prov,
+                "label": target_label, "why": why,
+                "message": f"Switched {thread_id} to {target_label}. Send a message there to continue."}

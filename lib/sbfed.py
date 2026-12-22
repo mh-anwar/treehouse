@@ -70,8 +70,20 @@ class _DirectOpener:
 _OPENER = _DirectOpener()
 
 
-def role(cfg):
-    """primary (default; makes accounts) | secondary (copies them from the primary)."""
+def role(cfg, state_dir=None, me=None):
+    """primary (default; makes accounts) | secondary (copies them from the primary).
+
+    When the Successor rule is armed (`SUCCESSOR_MODE` is watch or active), consults runtime `authority.json`
+    so a boot rollback to an older generation (which reads only BOX_ROLE=secondary) always comes up safely as
+    secondary while the armed fleet follows the current witness-backed primary.
+    """
+    mode = str(cfg.get("SUCCESSOR_MODE") or "off").strip().lower()
+    if mode in ("watch", "active"):
+        import sbcommon as sb
+        import sbsuccessor
+        sd = state_dir if state_dir is not None else sb.STATE_DIR
+        who = me or self_name(sb.boxes(cfg), "", os.uname().nodename)
+        return sbsuccessor.effective_role(cfg, sd, who)
     return "secondary" if str(cfg.get("BOX_ROLE") or "").strip().lower() == "secondary" else "primary"
 
 
@@ -667,9 +679,9 @@ def unwire(w, signers_path, identity, namespace=NAMESPACE, max_bytes=MAX_BYTES):
         return None, "bad JSON"
 
 
-# A trusted machine's key signs its roster and, since power requests, its requests to turn machines on and off
-# (lib/sbpower.py). Older allowed_signers lines name only the roster namespace: upgrade_signers adds the other.
-SIGNER_NAMESPACES = NAMESPACE + ",treehouse-power"
+# A trusted machine's key signs its roster, power requests (lib/sbpower.py), and successor witness messages
+# (lib/sbsuccessor.py). Older allowed_signers lines name fewer namespaces: upgrade_signers adds the rest.
+SIGNER_NAMESPACES = NAMESPACE + ",treehouse-power,treehouse-successor"
 
 
 def signer_line(name, pubkey):
@@ -680,11 +692,17 @@ def signer_line(name, pubkey):
 
 
 def upgrade_signers(text):
-    """allowed_signers with every line we wrote (namespaces="treehouse-roster") also trusted for power requests.
+    """allowed_signers with every line we wrote also trusted for power and successor requests.
     Lines in any other shape are kept as they are."""
-    old = f'namespaces="{NAMESPACE}" '
-    return "".join(ln.replace(old, f'namespaces="{SIGNER_NAMESPACES}" ', 1) if f" {old}" in ln else ln
-                   for ln in (text or "").splitlines(keepends=True))
+    olds = (f'namespaces="{NAMESPACE}" ', f'namespaces="{NAMESPACE},treehouse-power" ')
+    out = []
+    for ln in (text or "").splitlines(keepends=True):
+        for old in olds:
+            if f" {old}" in ln:
+                ln = ln.replace(old, f'namespaces="{SIGNER_NAMESPACES}" ', 1)
+                break
+        out.append(ln)
+    return "".join(out)
 
 
 def fetch_key(ip, port, timeout=5):

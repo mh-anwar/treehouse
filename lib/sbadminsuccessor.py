@@ -1,6 +1,8 @@
 """Root-side management for the Successor rule (`box successor`, docs/successor.md)."""
 
+import glob
 import os
+import subprocess
 import time
 
 import sbcommon as sb
@@ -102,8 +104,10 @@ def successor_test(cfg):
         issues.append("No standby machine is currently eligible to take over.")
     for name, why in sorted(st["ineligible"].items()):
         issues.append(f"{name} is not eligible to take over: {why}.")
-    # Check local role-following units readiness
-    svcs = sbfollow.parse_follows_units(os.path.join(sb.STATE_DIR, "successor", "follows"))
+    # Check local role-following units readiness across user unit directories
+    svcs = []
+    for udir in glob.glob("/home/*/.config/systemd/user"):
+        svcs.extend(sbfollow.parse_follows_units(udir))
     if svcs:
         issues += sbfollow.fleet_readiness_issues({st["me"]: sbfollow.check_local_readiness(svcs)})
     return {"ok": True, "ready": not issues, "issues": issues, "status": st,
@@ -134,11 +138,16 @@ def successor_action(cfg, req, by):
                                                     homes=sbsuccessor.default_homes(main_now or me, copies_on=False))
             os.makedirs(os.path.dirname(AUTH_PATH), mode=0o700, exist_ok=True)
             sb.write_json_durable(AUTH_PATH, ws.snapshot(), mode=0o600)
-        # Arming fail-safe (review-of-sol 1.4): write BOX_ROLE=secondary so an older system boot never acts as primary
-        updates = {"SUCCESSOR_MODE": target_mode, "BOX_ROLE": "secondary"}
+        # Arming fail-safe in active mode: write BOX_ROLE=secondary so an older system boot never acts as primary
+        updates = {"SUCCESSOR_MODE": target_mode}
+        if target_mode == "active":
+            updates["BOX_ROLE"] = "secondary"
         if witness:
             updates["SUCCESSOR_WITNESS"] = witness
         sb.set_config(updates)
+        if os.path.isdir("/run/systemd/system"):
+            subprocess.run(["systemctl", "enable", "--now", "sharedbox-successor.service"],
+                           capture_output=True, check=False, timeout=15)
         sb.log_event("successor_mode", by, mode=target_mode)
         return {"ok": True, "mode": target_mode,
                 "message": f"Successor rule set to {target_mode}. Copies remain off until turned on separately."}
@@ -149,6 +158,9 @@ def successor_action(cfg, req, by):
             sb.set_config({"SUCCESSOR_MODE": "off", "BOX_ROLE": restored_role})
         else:
             sb.set_config({"SUCCESSOR_MODE": "off"})
+        if os.path.isdir("/run/systemd/system"):
+            subprocess.run(["systemctl", "disable", "--now", "sharedbox-successor.service"],
+                           capture_output=True, check=False, timeout=15)
         sb.log_event("successor_mode", by, mode="off")
         return {"ok": True, "mode": "off", "message": f"Successor rule is now off (this machine is {restored_role})."}
     if op == "witness":

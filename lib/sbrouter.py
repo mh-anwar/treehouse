@@ -97,6 +97,32 @@ def compatible_models(model, table, role="", plan_mode=False):
     return out
 
 
+def default_model_for_driver(driver, table=None, prefer_families=(), plan_mode=False):
+    """Concrete model slug for `driver` from share/models.json (never a bare prefix)."""
+    table = table or load_model_table()
+    models = (table or {}).get("models") or {}
+    tiers = list((table or {}).get("tiers") or ["top", "strong", "fast"])
+    for fam in prefer_families or ():
+        v = models.get(fam)
+        if isinstance(v, dict) and v.get("provider") == driver and (not plan_mode or v.get("plan_mode")):
+            return str(v.get("default_model") or fam)
+    candidates = []
+    for fam, v in sorted(models.items()):
+        if not isinstance(v, dict) or v.get("provider") != driver:
+            continue
+        if plan_mode and not v.get("plan_mode"):
+            continue
+        try:
+            rank = tiers.index(v.get("tier"))
+        except ValueError:
+            rank = len(tiers)
+        candidates.append((rank, fam, str(v.get("default_model") or fam)))
+    if not candidates:
+        return ""
+    candidates.sort()
+    return candidates[0][2]
+
+
 # ---------- recent starts and burn ----------
 
 def recent_starts_weight(starts, now, counted_before=0.0):
@@ -171,7 +197,13 @@ def _scope_matches(entry, model):
         return True
     if scope == "model":
         em = str(entry.get("model") or "").strip().lower()
-        return not em or not model or em == str(model).strip().lower()
+        m = str(model or "").strip().lower()
+        if not em:
+            return True
+        if not m:
+            # Unspecified model should not be blocked by a single model-scoped quota refusal.
+            return False
+        return em == m
     return True
 
 
@@ -280,17 +312,18 @@ def record_success(sub, now, model="", good_usage=False):
 # ---------- evaluation and selection ----------
 
 def evaluate(sub, now, model="", a=DEFAULT_AGENT_BURN, recent_starts=0.0, weight=1.0,
-             allow_api_billing=False, allow_unverified_billing=True):
+             allow_api_billing=False, allow_unverified_billing=False):
     """Evaluate one subscription at `now` for one additional agent (or `weight` agents). Returns a structured dict.
 
-    Never selects pay-per-token API-key instances unless `allow_api_billing=True`.
+    Fails closed on billing mode: never selects pay-per-token API-key instances unless `allow_api_billing=True`,
+    and skips unverified/missing billing unless `allow_unverified_billing=True`.
     """
     sid = str(sub.get("id") or "")
     label = str(sub.get("label") or sid)
     pref = str(sub.get("preference") or "normal")
     if pref not in PREFS:
         pref = "normal"
-    billing = str(sub.get("billing") or "subscription").strip().lower()
+    billing = str(sub.get("billing") or "unknown").strip().lower()
     if billing not in BILLING_MODES:
         billing = "unknown"
     plan_units = float(sub.get("plan_units") or 1.0)
@@ -360,9 +393,10 @@ def evaluate(sub, now, model="", a=DEFAULT_AGENT_BURN, recent_starts=0.0, weight
 
 
 def choose(subs, now, model="", eligible_ids=None, a=DEFAULT_AGENT_BURN, starts_by_sub=None, weight=1.0,
-           allow_api_billing=False, allow_unverified_billing=True):
+           allow_api_billing=False, allow_unverified_billing=False):
     """Choose the best subscription for one new start. Never refuses for lack of quota (falls back to least bad),
-    and never selects a pay-per-token API key unless `allow_api_billing=True`.
+    and never selects a pay-per-token API key unless `allow_api_billing=True` (or unverified billing unless
+    `allow_unverified_billing=True`).
 
     Returns None only if no subscription is eligible at all (e.g. all dead/out/short/never/paid_api).
     """
@@ -373,11 +407,12 @@ def choose(subs, now, model="", eligible_ids=None, a=DEFAULT_AGENT_BURN, starts_
         sid = str(s.get("id") or "")
         if allow is not None and sid not in allow:
             continue
+        counted_before = float(s.get("agents_at") or 0.0)
         rs = starts_by_sub.get(sid)
         if isinstance(rs, list):
-            rs = recent_starts_weight(rs, now)
+            rs = recent_starts_weight(rs, now, counted_before=counted_before)
         elif rs is None:
-            rs = recent_starts_weight(s.get("starts") or (), now)
+            rs = recent_starts_weight(s.get("starts") or (), now, counted_before=counted_before)
         ev = evaluate(s, now, model=model, a=a, recent_starts=float(rs or 0.0), weight=weight,
                       allow_api_billing=allow_api_billing, allow_unverified_billing=allow_unverified_billing)
         ev["_last_unknown_start"] = float(s.get("last_unknown_start") or 0)

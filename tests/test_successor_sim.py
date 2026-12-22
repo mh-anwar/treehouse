@@ -213,7 +213,7 @@ class ReviewCounterexampleTraces(unittest.TestCase):
         self.assertEqual(sim.max_active_seen, 1)
 
     def test_sol_peer_confirmation_snapshot_attack_is_safe(self):
-        # Review-of-opus section "The suggested hybrid fails if confirmations are snapshots":
+        # Snapshot confirmations without the own-promise wait fail if two partitions alternate:
         # 00:00 A loses W while B polls W. At +5m B confirms A, A-B cuts immediately. At +10m W would grant B.
         sim = SimCluster(["birchbox", "oakbox"])
         sim.cut_to_w.add("birchbox")

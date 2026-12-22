@@ -219,10 +219,16 @@ def start_on(machine, p, asked=False):
         import sbrouterusage
         if sbrouterusage.router_enabled(CFG, HOME):
             rst = sbrouterusage.read_state(HOME)
-            pick = sbrouter.choose(list((rst.get("subs") or {}).values()), time.time(),
-                                   starts_by_sub=rst.get("starts") or {})
+            subs = rst.get("subs") or {}
+            pick = sbrouter.choose(list(subs.values()), time.time(),
+                                   starts_by_sub=rst.get("starts") or {},
+                                   allow_api_billing=False, allow_unverified_billing=False)
             if pick:
-                agent = [pick["id"], ""]
+                drv = (subs.get(pick["id"]) or {}).get("driver") or ""
+                model = sbrouter.default_model_for_driver(drv)
+                if model:
+                    agent = [pick["id"], model]
+                    sbrouterusage.record_start(HOME, pick["id"])
     req = {"problem": p, "asked": asked, "agent": [x for x in agent if x] if len(agent) == 2 and all(agent) else []}
     if machine == me_box():
         return problem_start(req)

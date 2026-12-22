@@ -4,6 +4,9 @@
 Implements the same single-record conditional-write protocol as share/witness/worker.js using only Python's
 standard library and ssh-keygen -Y signatures, for installs that host the witness on any outside Linux machine
 instead of Cloudflare Workers. Stores one durable fsynced JSON record and zero chats, user names, or secrets.
+
+Uses CLOCK_BOOTTIME in RAM only: on witness process restart, `last_seen` resets to current boottime so a reboot
+of the witness host never carries a stale monotonic clock value forward (safety: starts a fresh WAIT_S window).
 """
 
 import argparse
@@ -23,17 +26,31 @@ NAMESPACE = "treehouse-successor"
 MAX_BODY = 64 << 10
 
 
+def boottime():
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
 class WitnessServer:
-    def __init__(self, state_path, signers_path, key_path):
+    def __init__(self, state_path, signers_path, key_path, now=None):
         self.state_path = state_path
         self.signers_path = signers_path
         self.key_path = key_path
         self.lock = threading.Lock()
-        self.ws = sbsuccessor.WitnessState(sb.read_json(state_path, {}) or {})
+        saved = sb.read_json(state_path, {}) or {}
+        if isinstance(saved, dict) and saved:
+            # Never trust a monotonic clock persisted across a witness host reboot: reset silence window on load.
+            saved = dict(saved)
+            saved["last_seen"] = boottime() if now is None else float(now)
+            saved["restart_until"] = 0.0
+        self.ws = sbsuccessor.WitnessState(saved)
 
     def _save(self):
         os.makedirs(os.path.dirname(self.state_path) or ".", mode=0o700, exist_ok=True)
-        sb.write_json_durable(self.state_path, self.ws.snapshot(), mode=0o600)
+        # Persist authority state without monotonic clock timestamps (re-seeded on load).
+        snap = self.ws.snapshot()
+        snap.pop("last_seen", None)
+        snap.pop("restart_until", None)
+        sb.write_json_durable(self.state_path, snap, mode=0o600)
 
     def _sign_reply(self, body):
         if self.key_path and os.path.exists(self.key_path):
@@ -41,7 +58,7 @@ class WitnessServer:
         return {"doc": json.dumps(body, sort_keys=True), "sig": ""}
 
     def handle(self, path, raw_body, now=None):
-        now = time.monotonic() if now is None else float(now)
+        now = boottime() if now is None else float(now)
         with self.lock:
             if path == "/health":
                 view = self.ws.public_view()
@@ -53,9 +70,11 @@ class WitnessServer:
             sender = str(env.get("sender") or "")
             if not sender or not isinstance(env.get("doc"), str) or not isinstance(env.get("sig"), str):
                 return 400, {"ok": False, "error": "missing signed envelope"}
-            if self.signers_path and os.path.exists(self.signers_path):
-                if not sbfed.verify(env["doc"].encode(), env["sig"], self.signers_path, sender, namespace=NAMESPACE):
-                    return 403, {"ok": False, "error": "bad signature"}
+            # Fail closed: require a configured, existing signers file and valid signature
+            if not self.signers_path or not os.path.exists(self.signers_path):
+                return 403, {"ok": False, "error": "allowed_signers missing"}
+            if not sbfed.verify(env["doc"].encode(), env["sig"], self.signers_path, sender, namespace=NAMESPACE):
+                return 403, {"ok": False, "error": "bad signature"}
             try:
                 req = json.loads(env["doc"])
             except ValueError:
@@ -78,10 +97,10 @@ class WitnessServer:
                     self._save()
                 return 200, self._sign_reply(rep if ok else {"ok": False, "error": why, **rep})
             if path == "/takeover":
+                wait_s = max(sbsuccessor.WAIT_S, float(req.get("wait_s") or sbsuccessor.WAIT_S))
                 ok, rep, why = self.ws.takeover(sender, req.get("expected_epoch", 0), req.get("expected_counter", 0),
                                                 req.get("boot_id", ""), req.get("observed_wait_s", 0), now,
-                                                wait_s=float(req.get("wait_s") or sbsuccessor.WAIT_S),
-                                                why=req.get("why") or "main silent")
+                                                wait_s=wait_s, why=req.get("why") or "main silent")
                 if ok:
                     self._save()
                 return 200, self._sign_reply(rep if ok else {"ok": False, "error": why, **rep})

@@ -38,7 +38,7 @@ let
   # Long-running services restart onto new code when the package changes (their unit files point at the
   # stable /usr/lib/sharedbox path, so the files themselves don't change).
   daemons = [ "sharedbox-web" "sharedbox-checkq" "sharedbox-agent-guard" "sharedbox-gate"
-              "sharedbox-telegram" "sharedbox-cloudflared" "sharedbox-backup-serve" ];
+              "sharedbox-telegram" "sharedbox-cloudflared" "sharedbox-backup-serve" "sharedbox-successor" ];
 
   bash = "/run/current-system/sw/bin/bash";
   # envfs answers /usr/bin/NAME and /bin/NAME from the caller's PATH, then from this folder: a fixed path (the
