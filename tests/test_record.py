@@ -340,6 +340,19 @@ class Daily(unittest.TestCase):
             open(os.path.join(d, "initrd.img-7.1"), "w").close()  # a new startup file: made again at once
             self.assertNotEqual(k1, r.change_key({"BOXES": "a=1 b=2"}, "a", "primary", False, d))
 
+    def test_the_version_is_what_runs(self):
+        up = {"version": "nixos-v3.0.0", "commit_full": "abc1234" + "0" * 33}
+        for runs, says in (("abc1234", "nixos-v3.0.0"), ("def5678", "def5678"), ("", "nixos-v3.0.0")):
+            with mock.patch.multiple(self.adm.sb, read_json=lambda *a: up, tailscale_status=lambda: {}), \
+                    mock.patch.object(r.sbdistro, "nixos_commit", lambda s=None, runs=runs: runs), \
+                    mock.patch.object(r, "_run", lambda *a, **k: ""), tempfile.TemporaryDirectory() as d:
+                self.assertEqual(r.collect(self.adm.sb, dict(self.adm.sb.DEFAULTS), "birchbox", "primary", d)["about"]["version"], says)
+        keys = set()
+        for runs in ("abc1234", "def5678"):
+            with mock.patch.object(r.sbdistro, "nixos_commit", lambda s=None, runs=runs: runs):
+                keys.add(r.change_key({}, "a", "primary", False, "/nonexistent"))
+        self.assertEqual(len(keys), 2)          # made again after a switch, not after a day
+
     def test_a_laptop_report_makes_the_record_again_at_once(self):
         """`box laptop report` says every machine has it within 5 minutes; the same report again changes nothing."""
         with tempfile.TemporaryDirectory() as state, tempfile.TemporaryDirectory() as home:
