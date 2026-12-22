@@ -856,6 +856,9 @@ class Boxes(unittest.TestCase):
         while sbwebmachines.PEERS["good"]["busy"] and time.time() - t0 < 5:
             time.sleep(0.05)
         good_d = sbwebmachines.PEERS["good"]["data"]
+        with mock.patch.object(sbwebmachines.sbdistro, "nixos_commit", lambda s: "abc1234"), \
+                mock.patch.object(sbwebmachines, "_box_cache", []):     # switched to by hand
+            self.assertEqual(sbwebmachines.box_summary()["version"], "abc1234")
         calm = dict(sbwebmachines.box_summary(), level="calm", disk_free=50)   # not how busy the test's machine is
         for more, says, first in (
                 ({"level": "busy", "psi_cpu": 71, "psi_mem": 30, "psi_io": 3}, "wait for the processor and memory.", True),

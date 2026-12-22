@@ -14,7 +14,9 @@ import sys
 import time
 
 import sbcommon as sb
+import sbdistro
 import sbfed
+import sbrecovery
 import sbshared
 from sbadmincore import (
     FED_KEY, FED_SIGNERS, account_lock, die, fed_me, fed_state, gate_delete, gate_dirs, handover_state, run,
@@ -113,8 +115,7 @@ def roster_handover(hs):
 
 
 def installed_commit():
-    st = sb.read_json(os.path.join(sb.STATE_DIR, "update.json"), {}) or {}
-    return str(st.get("commit_full") or st.get("commit") or "")
+    return sbdistro.running_version(sb.read_json(os.path.join(sb.STATE_DIR, "update.json"), {}) or {})
 
 
 BACKUP_FILES = ("REGISTRY", "SHARED_JSON", "CONF_PATH")
@@ -319,7 +320,7 @@ def fed_handover(cfg, to, by, force=False):
         return {"ok": False, "error": f"{to} doesn't follow this machine as the main one (it follows "
                                       f"{', '.join(chk.get('follows') or []) or 'none'}). Nothing changed."}
     mine, theirs = installed_commit(), str(chk.get("commit") or "")
-    if not force and (not mine or mine != theirs):  # --force skips only this check
+    if not force and not (mine and mine == theirs or sbrecovery.same_commit(mine, theirs)):  # --force skips only this check
         return {"ok": False, "error": f"{to} runs another treehouse version ({theirs[:12] or 'unknown'}; this machine "
                                       f"{mine[:12] or 'unknown'}). Update both to the same version first. Nothing "
                                       "changed."}

@@ -390,7 +390,7 @@ def nixos():
 
 def running_commit():
     """The treehouse commit the running system was built from (short), '' when it names none (a local change)."""
-    c = sbdistro.nixos_commit("/run/current-system")
+    c = sbdistro.nixos_commit(sbdistro.NIXOS_RUNNING)
     return c if re.fullmatch(r"[0-9a-f]{7,40}", c) else ""
 
 

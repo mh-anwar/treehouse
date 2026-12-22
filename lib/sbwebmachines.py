@@ -15,6 +15,7 @@ import urllib.request
 import sbbackupauto
 import sbcommon as sb
 import sbcheckq
+import sbdistro
 import sbpower
 import sbrunning
 import sbwebcore as core
@@ -53,7 +54,7 @@ def box_summary():
     name = next((n for n, i in BOX_LIST if i == ip), core.HOST)
     upd = sb.read_json(os.path.join(sb.STATE_DIR, "update.json"), {}) or {}
     disk = real_disk()
-    d = {"v": 1, "name": name, "version": str(upd.get("commit") or "")[:12], "ncpu": b["ncpu"],
+    d = {"v": 1, "name": name, "version": sbdistro.running_version(upd)[:12], "ncpu": b["ncpu"],
          "load1": round(b["loadavg"][0], 2), "level": b["level"], "mem": mem, "disk_free": last.get("disk_free"),
          # added later (older boxes leave them out; clean_summary keeps them optional): CPU busy %, memory and disk
          # in bytes, and who is active now (people who hid their activity with `box where --private` never are)

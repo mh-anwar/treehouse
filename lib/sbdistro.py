@@ -10,6 +10,7 @@ import time
 
 OS_RELEASE = "/etc/os-release"
 NIXOS_BOOTED = "/run/booted-system"
+NIXOS_RUNNING = "/run/current-system"
 NIXOS_PROFILE = "/nix/var/nix/profiles/system"
 
 
@@ -80,6 +81,13 @@ def nixos_start_failed(booted=NIXOS_BOOTED, profile=NIXOS_PROFILE, boot_time=Non
     except (OSError, ValueError, IndexError):
         return ""
     return nixos_commit(profile) or "?"
+
+
+def running_version(update, system=NIXOS_RUNNING):
+    """The treehouse commit this machine runs. update: update.json, which only the updater writes: the system itself says
+    it on NixOS, also after a switch by hand; update.json's longer form when that is the same commit."""
+    runs, last = nixos_commit(system), str(update.get("commit_full") or update.get("commit") or "")
+    return runs if runs and not last.startswith(runs) else last
 
 
 def nixos_commit(system=NIXOS_PROFILE):
