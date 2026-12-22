@@ -42,3 +42,5 @@ jobs:
         run: nix build -L --no-link .#checks.x86_64-linux.vm-backup
       - name: the main machine dies and another one sends exactly one emergency message
         run: nix build -L --no-link .#checks.x86_64-linux.vm-emergency
+      - name: an agent's workspace on another machine survives a power cut on either side
+        run: nix build -L --no-link .#checks.x86_64-linux.vm-workspaces

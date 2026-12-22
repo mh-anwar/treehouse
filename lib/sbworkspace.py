@@ -51,6 +51,7 @@ Stdlib only. Commands and other machines go through run()/far(), which the tests
 import contextlib
 import fcntl
 import fnmatch
+import glob
 import grp
 import hashlib
 import json
@@ -515,7 +516,9 @@ def live(home):
         names = sorted(n for n in os.listdir(d) if n.endswith(".json"))
     except OSError:
         return []
-    return [r for n in names if (r := sbprojects.read_json(os.path.join(d, n), {})).get("id")]
+    rows = [r for n in names if (r := sbprojects.read_json(os.path.join(d, n), {})).get("id")]
+    # a start that a restart of the machine cut off: nothing runs, so `env` starts its services again like stopped ones
+    return [{**r, "state": "ready"} if r["state"] == "starting" and r.get("boot") != sbbalance.boot_id() else r for r in rows]
 
 
 def put(home, rec):
@@ -584,7 +587,7 @@ def arrive(home, req, me, wait=ARRIVE_WAIT, timer=None):
                 slot = free_slot(home, req["key"], recipe, main)
                 rec = {"id": wid, "key": req["key"], "name": req["name"], "worktree": path, "main": main, "slot": slot,
                        "recipe": recipe, "dest": req["dest"], "root": req["root"], "home": req["home"], "others": req["others"],
-                       "machine": req["to"], "since": t0, "state": "starting", "log": os.path.join(d, "logs", wid + ".log")}
+                       "machine": req["to"], "since": t0, "boot": sbbalance.boot_id(), "state": "starting", "log": os.path.join(d, "logs", wid + ".log")}
                 put(home, rec)
         if not found:
             time.sleep(0.3)
@@ -655,7 +658,7 @@ def env_text(home, cwd, wait=900):
         if rec["state"] == "asleep":
             with locked(os.path.join(base_dir(home), rec["name"] + ".lock")):
                 rec = {**rec, "slot": free_slot(home, rec["key"], rec["recipe"], rec["main"]), "since": time.time(),
-                       "state": "starting"}
+                       "boot": sbbalance.boot_id(), "state": "starting"}
                 put(home, rec)
             rec = start(home, rec)
         if rec["state"] == "failed":
@@ -665,8 +668,13 @@ def env_text(home, cwd, wait=900):
             if rc == 0 or again:
                 return must((rc, out), "The services don't answer")
             again = True       # stopped while nobody used them, or by a restart of the machine
-            put(home, {**rec, "state": "starting", "since": time.time()})
-            start(home, {**rec, "since": time.time()})
+            with locked(os.path.join(base_dir(home), rec["name"] + ".lock")):
+                first = (mine(home, cwd) or {}).get("state") == "ready"       # else another shell is starting them
+                rec = {**rec, "since": time.time(), "boot": sbbalance.boot_id(), "state": "starting"}
+                if first:
+                    put(home, rec)
+            if first:
+                start(home, rec)
             continue
         if time.monotonic() > end:
             raise Trouble(f"The services aren't ready after {wait // 60} minutes; {rec['log']} shows where they are.")
@@ -687,7 +695,18 @@ def snapshot(rec):
     agent's index, files and branch stay exactly as they are. (commit, what it holds)."""
     tree = rec["worktree"]
     gd = git(["rev-parse", "--absolute-git-dir"], cwd=tree)
-    idx = os.path.join(gd, "treehouse-index")
+    for old in glob.glob(os.path.join(gd, "treehouse-index*")):       # of a save that a restart cut off
+        if time.time() - os.stat(old).st_ctime > 3600:
+            os.remove(old)
+    idx = os.path.join(gd, f"treehouse-index-{pysecrets.token_hex(4)}")
+    try:
+        return snapshot_with(rec, tree, gd, idx)
+    finally:
+        with contextlib.suppress(OSError):
+            os.remove(idx)
+
+
+def snapshot_with(rec, tree, gd, idx):
     with contextlib.suppress(OSError):
         shutil.copy2(os.path.join(gd, "index"), idx)       # keeps the file times: only changed files are read
     head = git(["rev-parse", "HEAD"], cwd=tree)

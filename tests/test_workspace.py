@@ -47,7 +47,7 @@ def write(path, text, mode=0o644):
 class Machines(unittest.TestCase):
     """birchbox (home) has the project; oakbox and elmbox are empty."""
     def setUp(self):
-        self.top = tempfile.mkdtemp()
+        self.top, self.disk = tempfile.mkdtemp(), 100
         self.addCleanup(shutil.rmtree, self.top, True)
         self.birch, self.oak, self.elm = (os.path.join(self.top, n) for n in ("birch", "oak", "elm"))
         for d in (self.birch, self.oak, self.elm):
@@ -66,7 +66,8 @@ class Machines(unittest.TestCase):
                     "sha": "", "recipe": RECIPE, "base": "dev", "home": "birchbox", "to": "oakbox", "others": {"elmbox": ""},
                     "dest": ""}
         # a path another machine would reach over SSH is just a path here
-        for p in (mock.patch.dict(os.environ, {"HOME": self.elm}), mock.patch.object(ws, "NICE", ())):
+        for p in (mock.patch.dict(os.environ, {"HOME": self.elm}), mock.patch.object(ws, "NICE", ()),
+                  mock.patch.object(ws.shutil, "disk_usage", lambda path: types.SimpleNamespace(free=self.disk * GB))):
             p.start()
             self.addCleanup(p.stop)
 
@@ -142,6 +143,10 @@ class Rehearsal(Machines):
             rehearse({**CALM, "load5": 6})
         with self.assertRaisesRegex(ws.Trouble, "memory"):
             rehearse({**CALM, "mem_avail_b": 5 * GB})
+        self.disk = 19
+        with self.assertRaisesRegex(ws.Trouble, "disk"):
+            rehearse()
+        self.disk = 100
         write(os.path.join(self.oak, ".config/shop/token"), "x")
         with self.assertRaisesRegex(ws.Trouble, "must stay at home"):
             rehearse(absent=["~/.config/shop/token"])
@@ -219,6 +224,19 @@ class Arrive(Machines):
         self.assertEqual(ws.tick(self.oak), 0)
         self.assertEqual(os.listdir(os.path.join(self.oak, "dbs")), [])
 
+    def test_a_start_cut_off_by_a_restart_is_started_again_once(self):
+        rec = self.arrive()
+        os.remove(os.path.join(self.oak, "dbs", "1"))
+        ws.put(self.oak, {**rec, "state": "starting", "boot": "the one before"})
+        starts, real, out = [], ws.start, []
+        with mock.patch.object(ws, "start", lambda *a: (starts.append(1), real(*a))[1]):
+            ts = [threading.Thread(target=lambda: out.append(ws.env_text(self.oak, rec["worktree"]))) for _ in range(4)]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join()
+        self.assertEqual((len(starts), out), (1, ["export DB=db-1\n"] * 4))
+
     def test_asleep_after_a_quiet_half_day_and_back_when_asked(self):
         rec = self.arrive()
         ws.tick(self.oak)
@@ -258,6 +276,13 @@ class WayBack(Machines):
                          {"app.txt", "new.txt", "scripts/db"})
         self.assertEqual(ws.read_text(os.path.join(back, "app.txt")), "half\n")
         self.assertEqual(git(back, "log", "-1", "--format=%s"), "done")
+
+    def test_a_save_cut_off_by_a_restart_does_not_stop_the_next(self):
+        gd = git(self.tree, "rev-parse", "--absolute-git-dir")
+        for n in ("treehouse-index", "treehouse-index.lock"):
+            write(os.path.join(gd, n), "half")
+        self.assertEqual(ws.save(self.oak, self.rec)["saved"]["at"], "home")
+        self.assertEqual([n for n in os.listdir(gd) if n.startswith("treehouse-index-")], [])
 
     def test_unchanged_work_is_not_sent_again(self):
         one = ws.save(self.oak, self.rec)
