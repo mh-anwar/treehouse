@@ -580,8 +580,10 @@ let
                   machine.last_lines.get()
               machine.wait_for_console_text("Reached target.*Multi-User System", timeout=2400)
               time.sleep(5)
-              while select.select([machine.shell], [], [], 3)[0]:      # the greetings of all four starts
-                  machine.shell.recv(65536)
+              shell = machine.shell
+              assert shell is not None
+              while select.select([shell], [], [], 3)[0]:      # the greetings of all four starts
+                  shell.recv(65536)
               machine.connected = True
               back_to_good("hang", connected=True)
               assert started()[boots:] == [hang] * 3 + [good], started()[boots:]
