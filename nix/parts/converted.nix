@@ -7,10 +7,11 @@
 #  - until `promoted`, NixOS never touches the firmware's boot order (the old system stays the default and
 #    every failure lands there), and the old boot loader stays on the EFI fallback path; once promoted,
 #    systemd-boot takes that path (efi-fallback.nix), so the drive boots NixOS in any PC;
-#  - the old system stays in the boot menu as "previous system".
+#  - the old system stays in the boot menu as "previous system" until treehouse-remove-old takes it off (7.2).
 # On a legacy-BIOS machine (`boot = "bios"`) the old system's GRUB stays the boot loader and nothing is ever written
-# to an MBR: NixOS keeps its kernels and its own GRUB entries file in /boot/nixos on the old /boot partition, which
-# the old grub.cfg sources (treehouse-grub-entries; docs/nixos.md 7.1). One-time boots are GRUB's next_entry.
+# to an MBR (unless somebody runs treehouse-grub-disk by hand, 7.3): NixOS keeps its kernels and its own GRUB entries
+# file in /boot/nixos on the old /boot partition, which the old grub.cfg sources (treehouse-grub-entries; docs/nixos.md
+# 7.1). One-time boots are GRUB's next_entry.
 let
   tcfg = config.services.treehouse;
   cfg = tcfg.converted;
@@ -29,14 +30,21 @@ let
     mkdir -p $out/bin
     ln -s ${pkgs.grub2}/bin/grub-editenv ${pkgs.grub2}/bin/grub-script-check $out/bin/
   '';
+  # NixOS's own GRUB on the disk, in place of the old system's (docs/nixos.md 7.3)
+  grubDisk = pkgs.runCommand "treehouse-grub-disk" { buildInputs = [ pkgs.python3 ]; nativeBuildInputs = [ pkgs.makeWrapper ]; } ''
+    install -Dm755 ${../tools/treehouse-grub-disk} $out/bin/treehouse-grub-disk
+    patchShebangs $out/bin
+    wrapProgram $out/bin/treehouse-grub-disk --set TREEHOUSE_GRUB ${pkgs.grub2} --prefix PATH : ${lib.makeBinPath [ pkgs.coreutils pkgs.util-linux pkgs.grub2 ]}
+  '';
   rescueImg = tcfg.rescue.image;
   grubEntriesConfig = pkgs.writeText "treehouse-grub-entries.json" (builtins.toJSON {
     bootMount = "/boot";
     dir = "nixos";
     inherit bootUuid;
     inherit (cfg) promoted;
+    ownMenu = cfg.ownBootMenu;
     generations = tcfg.recovery.generations;
-    reserveMB = cfg.bootReserveMB;
+    reserveMB = if cfg.ownBootMenu then 100 else cfg.bootReserveMB;   # no old system left to update its kernels
     profile = "/nix/var/nix/profiles/system";
     lastGood = "/nix/var/nix/profiles/system-profiles/last-good";
     stateDir = "/var/lib/treehouse/boot";
@@ -92,6 +100,14 @@ in
       });
       default = null;
       description = "bios only: the old system, as an entry of NixOS's own (treehouse-nixos-previous).";
+    };
+    ownBootMenu = mkOption {
+      type = types.bool;
+      default = false;
+      description = ''
+        bios only: NixOS writes GRUB's menu itself (/boot/grub/grub.cfg), with its own boot counter and the rescue
+        system as the last stage, instead of being sourced by the old system's. treehouse-remove-old prepare sets it.
+      '';
     };
     promoted = mkOption {
       type = types.bool;
@@ -165,7 +181,7 @@ in
     boot.loader.supportsInitrdSecrets = true;
     # the bless and boot-ok steps (recovery.nix) rewrite the entries with the running version's settings
     environment.etc."treehouse/grub-entries.json".source = grubEntriesConfig;
-    environment.systemPackages = [ grubEntries grubTools ];
+    environment.systemPackages = [ grubEntries grubTools ] ++ lib.optional cfg.ownBootMenu grubDisk;
     systemd.tmpfiles.rules = [ "d /var/lib/treehouse/boot 0755 root root -" ];
   })
 

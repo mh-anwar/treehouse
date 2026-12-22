@@ -1,0 +1,338 @@
+#!/usr/bin/env python3
+"""treehouse-grub-disk: put NixOS's own GRUB on the disk of a legacy-BIOS machine that was moved in place, in place of
+the old system's (docs/nixos.md 7.3). Not needed for the machine to start: the old GRUB on the disk doesn't change by
+itself and reads NixOS's menu. Wrong bytes here mean a machine that needs somebody in front of it, so:
+  - `build` only makes files on the boot partition;
+  - `test` has the GRUB that is on the disk start the new one, for one boot. A new GRUB that hangs needs the power
+    switched off and on, nothing more: the boot after it is the normal one;
+  - `write` runs only in a boot that came through exactly that new GRUB. It goes next to the old one, into the free
+    half of the disk's BIOS boot partition, is read back, and then ONE sector (the first one of the disk) is
+    rewritten, which switches from one to the other: a power cut leaves the one or the other, both whole;
+  - `undo` writes that one sector back. The old GRUB is still where it was.
+
+  treehouse-grub-disk status          which GRUB each disk starts, and which one started this boot
+  treehouse-grub-disk build
+  treehouse-grub-disk test            then restart; afterwards: status
+  treehouse-grub-disk write DISK      e.g. /dev/sda. One disk at a time, a restart in between
+  treehouse-grub-disk undo DISK
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import time
+
+GRUB = os.environ.get("TREEHOUSE_GRUB", "")
+CONFIG = "/etc/treehouse/grub-entries.json"
+GRUBENV = "/boot/grub/grubenv"
+BIOS_BOOT = "21686148-6449-6e6f-744e-656564454649"
+SECTOR = 512
+# boot.img (the disk's first sector): where the sector number of the rest of GRUB is, the check for a floppy drive
+# that GRUB's own installer switches off on hard disks, and where the disk's signature and partition table begin
+KERNEL_SECTOR, DRIVE_CHECK, KEEP_FROM = 0x5C, 0x66, 440
+# diskboot.img (the first sector of core.img): its last 12 bytes say where the rest is (start, length, segment)
+BLOCKLIST = SECTOR - 12
+
+
+def die(msg):
+    raise SystemExit(f"treehouse-grub-disk: {msg}")
+
+
+def say(msg):
+    print(f"==> {msg}", flush=True)
+
+
+def step(n):
+    """Tests cut the power here (TREEHOUSE_TEST_STOP_AT=N)."""
+    if os.environ.get("TREEHOUSE_TEST_STOP_AT") == str(n):
+        print(f"stopped at step {n}", flush=True)
+        time.sleep(3600)
+
+
+def read(path, default=""):
+    try:
+        with open(path) as f:
+            return f.read()
+    except OSError:
+        return default
+
+
+def config():
+    with open(CONFIG) as f:
+        cfg = json.load(f)
+    if not cfg.get("ownMenu"):
+        die("the boot menu isn't NixOS's own yet (converted.ownBootMenu)")
+    if not os.path.ismount(cfg["bootMount"]):
+        die(f"{cfg['bootMount']} isn't mounted")
+    return cfg
+
+
+def folder(cfg):
+    return os.path.join(cfg["bootMount"], cfg["dir"], "loader")
+
+
+def core_id(core):
+    return hashlib.sha256(core).hexdigest()[:12]
+
+
+def booted_by(cmdline=None):
+    """(id of the NixOS GRUB that started this boot or "", the BIOS boot partition of the disk the BIOS started)."""
+    words = (cmdline if cmdline is not None else read("/proc/cmdline")).split()
+    get = {w.split("=", 1)[0]: w.split("=", 1)[1] for w in words if w.startswith("treehouse.") and "=" in w}
+    return get.get("treehouse.loader", ""), get.get("treehouse.disk", "").lower()
+
+
+# ---------- the bytes ----------
+def patched_core(core, start):
+    """core.img for sector `start` of the disk: its first sector says where the others are."""
+    core = core + b"\0" * (-len(core) % SECTOR)
+    n = len(core) // SECTOR
+    _s, length, segment = struct.unpack_from("<QHH", core, BLOCKLIST)
+    if segment != 0x820 or length != n - 1:
+        die(f"core.img isn't laid out as expected (segment {segment:#x}, {length} of {n - 1} sectors)")
+    return core[:BLOCKLIST] + struct.pack("<QHH", start + 1, n - 1, segment) + core[SECTOR:]
+
+
+def patched_first_sector(boot_img, now, start):
+    """The disk's first sector: boot.img's code pointing at `start`, everything from the disk signature on as it is."""
+    if len(boot_img) != SECTOR or len(now) != SECTOR or now[510:] != b"\x55\xaa":
+        die("the disk's first sector or boot.img isn't what a BIOS starts")
+    b = bytearray(boot_img[:KEEP_FROM] + now[KEEP_FROM:])
+    b[3:0x5A] = now[3:0x5A]            # the BIOS parameter block, as grub-bios-setup keeps it
+    struct.pack_into("<Q", b, KERNEL_SECTOR, start)
+    b[DRIVE_CHECK:DRIVE_CHECK + 2] = b"\x90\x90"
+    return bytes(b)
+
+
+def is_grub(sector):
+    return b"GRUB" in sector and sector[510:] == b"\x55\xaa"
+
+
+def pread(fd, start, n):
+    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)    # from the disk, not from memory
+    out = b""
+    while len(out) < n * SECTOR:
+        b = os.pread(fd, n * SECTOR - len(out), start * SECTOR + len(out))
+        if not b:
+            die("the disk is shorter than expected")
+        out += b
+    return out
+
+
+def pwrite(fd, start, data):
+    if os.pwrite(fd, data, start * SECTOR) != len(data):
+        die("the disk took only a part of the write")
+    os.fsync(fd)
+
+
+def fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def core_at(fd, start):
+    """The GRUB whose first sector is `start`, as the disk has it (None when there is none)."""
+    first = pread(fd, start, 1)
+    s, n, seg = struct.unpack_from("<QHH", first, BLOCKLIST)
+    if seg != 0x820 or s != start + 1 or not 0 < n < 2048:
+        return None
+    return first + pread(fd, s, n)
+
+
+def slots(part_start, part_size, active, active_len, need):
+    """Where the new one goes: the half of the BIOS boot partition the running one isn't in."""
+    half = part_size // 2
+    halves = [(part_start, part_start + half), (part_start + half, part_start + part_size)]
+    if not part_start <= active < part_start + part_size:
+        die("the GRUB on this disk isn't in its BIOS boot partition; not touched")
+    free = [h for h in halves if active + active_len <= h[0] or active >= h[1]]
+    if not free or need > half:
+        die("there is no room for a second GRUB next to the one on this disk; not touched")
+    return free[0][0]
+
+
+def disk_info(disk):
+    disk = os.path.realpath(disk)
+    r = subprocess.run(["sfdisk", "-J", disk], capture_output=True, text=True)
+    if r.returncode != 0:
+        die(f"{disk}: {r.stderr.strip()}")
+    t = json.loads(r.stdout)["partitiontable"]
+    parts = [p for p in t.get("partitions", []) if p["type"].lower() == BIOS_BOOT]
+    if t["label"] != "gpt" or t.get("sectorsize", 512) != 512 or len(parts) != 1:
+        die(f"{disk}: needs a GPT disk with one BIOS boot partition")
+    return {"disk": disk, "start": parts[0]["start"], "size": parts[0]["size"], "part": parts[0]["uuid"].lower(), "id": t["id"].lower()}
+
+
+def saved_sector(info):
+    return f"/var/lib/treehouse/boot/first-sector-{info['id']}.bin"
+
+
+# ---------- commands ----------
+def cmd_status(_a):
+    cfg = config()
+    mine, disk = booted_by()
+    core = b""
+    if os.path.exists(f"{folder(cfg)}/core.img"):
+        with open(f"{folder(cfg)}/core.img", "rb") as f:
+            core = f.read()
+        print(f"built: NixOS's GRUB {core_id(core)}")
+    print(f"this boot: {'NixOS GRUB ' + mine if mine else 'the GRUB that was on the disk before'}")
+    r = subprocess.run(["lsblk", "-dnrpo", "NAME,TYPE"], capture_output=True, text=True)
+    for ln in r.stdout.splitlines():
+        name, kind = ln.split()
+        if kind != "disk":
+            continue
+        try:
+            info = disk_info(name)
+        except SystemExit:
+            continue
+        with open(name, "rb") as f:
+            first = pread(f.fileno(), 0, 1)
+            if not is_grub(first):
+                print(f"{name}: no GRUB in its first sector")
+                continue
+            at = struct.unpack_from("<Q", first, KERNEL_SECTOR)[0]
+            here = core_at(f.fileno(), at)
+        new = bool(core) and here == patched_core(core, at)
+        print(f"{name}: {'NixOS GRUB ' + core_id(core) if new else 'another GRUB (the old system)'} at sector {at}"
+              + (", the BIOS started this disk" if info["part"] == disk else ""))
+    return 0
+
+
+def cmd_build(_a):
+    cfg = config()
+    out = folder(cfg)
+    os.makedirs(f"{out}/grub/i386-pc", exist_ok=True)
+    src = f"{GRUB}/lib/grub/i386-pc"
+    for n in os.listdir(src):
+        if n.endswith((".mod", ".lst")):
+            shutil.copyfile(f"{src}/{n}", f"{out}/grub/i386-pc/{n}.tmp")
+            os.replace(f"{out}/grub/i386-pc/{n}.tmp", f"{out}/grub/i386-pc/{n}")
+    early = f"{out}/early.cfg"
+    with open(early, "w") as f:
+        f.write(f"search.fs_uuid {cfg['bootUuid']} root\nset prefix=(${{root}})/{cfg['dir']}/loader/grub\n")
+    r = subprocess.run([f"{GRUB}/bin/grub-mkimage", "-O", "i386-pc", "-d", src, "-o", f"{out}/core.new", "-c", early,
+                        "-p", f"/{cfg['dir']}/loader/grub", "biosdisk", "part_gpt", "part_msdos", "ext2", "search_fs_uuid",
+                        "normal", "configfile"], capture_output=True, text=True)
+    if r.returncode != 0:
+        die(f"grub-mkimage failed: {r.stderr.strip()}")
+    with open(f"{out}/core.new", "rb") as f:
+        core = f.read()
+    patched_core(core, 2048)      # laid out as `write` needs it
+    with open(f"{out}/grub/grub.cfg", "w") as f:
+        f.write(f"# treehouse: NixOS's own GRUB (treehouse-grub-disk); the menu is the machine's\nset th_loader={core_id(core)}\n"
+                "source \"(${root})/grub/grub.cfg\"\n")
+    os.replace(f"{out}/core.new", f"{out}/core.img")
+    entries = ["treehouse-grub-entries", "--config", CONFIG]
+    if subprocess.run(entries).returncode != 0:     # adds the entry `test` starts, and flushes the partition
+        die("the boot menu couldn't be rewritten")
+    say(f"built NixOS's GRUB {core_id(core)} in {out}; next: treehouse-grub-disk test")
+    return 0
+
+
+def cmd_test(_a):
+    config()
+    if "--id treehouse-nixos-loader-test " not in read("/boot/nixos/grub/entries.cfg"):
+        die("build it first")
+    if subprocess.run(["grub-editenv", GRUBENV, "set", "next_entry=treehouse-nixos-loader-test"]).returncode != 0:
+        die("couldn't set the next boot")
+    say("the next restart goes through the new GRUB, once. Should it hang there, switching the power off and on brings "
+        "the normal start back. After it: treehouse-grub-disk status")
+    return 0
+
+
+def cmd_write(a):
+    cfg = config()
+    info = disk_info(a.disk)
+    with open(f"{folder(cfg)}/core.img", "rb") as f:
+        core = f.read()
+    if booted_by()[0] != core_id(core):
+        die("this boot didn't come through this new GRUB: treehouse-grub-disk test, restart, and run this in that boot")
+    with open(f"{GRUB}/lib/grub/i386-pc/boot.img", "rb") as f:
+        boot_img = f.read()
+    fd = os.open(info["disk"], os.O_RDWR)
+    try:
+        now = pread(fd, 0, 1)
+        if not is_grub(now):
+            die(f"{info['disk']} has no GRUB in its first sector; not touched")
+        active = struct.unpack_from("<Q", now, KERNEL_SECTOR)[0]
+        here = core_at(fd, active)
+        if here is None:
+            die(f"{info['disk']}: can't tell where its GRUB lies; not touched")
+        if here == patched_core(core, active):
+            say(f"{info['disk']} starts this GRUB already")
+            return 0
+        start = slots(info["start"], info["size"], active, len(here) // SECTOR, len(core) // SECTOR + 1)
+        new = patched_core(core, start)
+        save = saved_sector(info)
+        if not os.path.exists(save):
+            with open(save + ".tmp", "wb") as f:
+                f.write(now)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(save + ".tmp", save)
+        fsync_dir(os.path.dirname(save))     # the way back is on the disk before anything on it changes
+        say(f"{info['disk']}: the new GRUB goes to sector {start}, next to the old one at {active}")
+        pwrite(fd, start, new)
+        if pread(fd, start, len(new) // SECTOR) != new or core_at(fd, active) != here:
+            die("what the disk gives back differs; the disk still starts the old GRUB")
+        step(1)
+        first = patched_first_sector(boot_img, now, start)
+        pwrite(fd, 0, first)
+        step(2)
+        if pread(fd, 0, 1) != first:
+            pwrite(fd, 0, now)
+            die("the first sector didn't take; the old one was written back. Check: treehouse-grub-disk status")
+    finally:
+        os.close(fd)
+    say(f"{info['disk']} starts NixOS's GRUB {core_id(core)} from the next restart on; back: treehouse-grub-disk undo {info['disk']}")
+    return 0
+
+
+def cmd_undo(a):
+    info = disk_info(a.disk)
+    try:
+        with open(saved_sector(info), "rb") as f:
+            old = f.read()
+    except OSError:
+        die(f"nothing was written to {info['disk']}")
+    fd = os.open(info["disk"], os.O_RDWR)
+    try:
+        now = pread(fd, 0, 1)
+        if core_at(fd, struct.unpack_from("<Q", old, KERNEL_SECTOR)[0]) is None:
+            die("the old GRUB isn't on the disk any more; not touched")
+        back = old[:KEEP_FROM] + now[KEEP_FROM:]
+        pwrite(fd, 0, back)
+        if pread(fd, 0, 1) != back:
+            die("the first sector didn't take")
+    finally:
+        os.close(fd)
+    os.unlink(saved_sector(info))
+    say(f"{info['disk']} starts the GRUB it had before")
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="treehouse-grub-disk", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("action", choices=["status", "build", "test", "write", "undo"])
+    ap.add_argument("disk", nargs="?")
+    a = ap.parse_args()
+    if os.geteuid() != 0:
+        die("run as root")
+    if (a.action in ("write", "undo")) != bool(a.disk):
+        die(f"{a.action} takes a disk, e.g. /dev/sda" if a.action in ("write", "undo") else f"{a.action} takes no disk")
+    if a.disk and not re.fullmatch(r"/dev/\S+", a.disk):
+        die("name a disk, e.g. /dev/sda")
+    return globals()[f"cmd_{a.action}"](a)
+
+
+if __name__ == "__main__":
+    sys.exit(main() or 0)
