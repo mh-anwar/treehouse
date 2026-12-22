@@ -42,3 +42,5 @@ jobs:
         run: nix build -L --no-link .#checks.x86_64-linux.vm-backup
       - name: the main machine dies and another one sends exactly one emergency message
         run: nix build -L --no-link .#checks.x86_64-linux.vm-emergency
+      - name: ports that containers publish are closed to the home network, open over Tailscale
+        run: nix build -L --no-link .#checks.x86_64-linux.vm-container-ports

@@ -20,6 +20,7 @@
 #               gives bad versions another try and reboots
 #  moved-drive  a drive moved to another PC (empty NVRAM) boots NixOS, not the old system's shim on the removable
 #               path; the firmware entry is re-created; the old system stays reachable
+#  container-ports  what a container publishes is closed to the home network and open over Tailscale
 #  unit-suite   the unit suite (tests/) and the gate test, run by the owner on a real treehouse machine: /etc is
 #               NixOS's, programs are not in /usr/bin, and nothing in /etc/systemd may change
 let
@@ -827,6 +828,119 @@ let
       machine.wait_until_succeeds("grep -rq probe-line-before-the-crash /var/lib/systemd/pstore")
     '';
   };
+  # What a container publishes: closed to the home network (vlan 1), open over Tailscale (vlan 2 stands in for it).
+  containerPortsTest = pkgs.testers.runNixOSTest {
+    name = "treehouse-container-ports";
+    nodes.machine = {
+      imports = [ treehouseModule ];
+      virtualisation = { memorySize = 3072; cores = 4; diskSize = 4096; vlans = [ 1 2 ]; };
+      services.treehouse = {
+        enable = true;
+        owner = "ada";
+        devbox.profile = "minimal";
+        recovery.enable = false;
+        rescue.enable = false;
+        memory.swapSizeGB = 0;
+        settings = { WEB_BIND = "127.0.0.1"; AUTO_UPDATE = "0"; };
+        firewall = { containerPorts = lib.mkDefault false; lanSshFrom = [ "192.168.0.0/16" "2001:db8::/32" ]; };   # as before the table
+      };
+      networking.firewall.trustedInterfaces = [ "eth2" ];
+      services.smartd.enable = lib.mkForce false;
+      specialisation.closed.configuration.services.treehouse.firewall.containerPorts = true;
+      specialisation.one.configuration.services.treehouse.firewall = { containerPorts = true; lanContainerPorts = [ 8080 8082 ]; };
+    };
+    nodes.other = { virtualisation.vlans = [ 1 2 ]; networking.firewall.enable = false; environment.systemPackages = [ pkgs.python3 ]; };
+    testScript = { nodes, ... }: let
+      special = nodes.machine.specialisation;
+      image = pkgs.dockerTools.buildImage { name = "hello"; tag = "test"; copyToRoot = [ pkgs.pkgsStatic.busybox ]; };
+      # says something every time /tmp/say changes, over one connection
+      talk = pkgs.writeText "talk.py" ''
+        import os, socket, sys, time
+        s = socket.create_connection((sys.argv[1], int(sys.argv[2])), 10)
+        for n in range(1, 4):
+            while not os.path.exists(f"/tmp/say{n}"):
+                time.sleep(0.1)
+            s.sendall(b"hi\n")
+            s.settimeout(10)
+            open(f"/tmp/heard{n}", "wb").write(s.recv(10))
+      '';
+    in ''
+      start_all()
+      other.wait_for_unit("multi-user.target")
+      machine.wait_for_unit("docker.service")
+      machine.wait_until_succeeds("test \"$(systemctl show -p ActiveState --value treehouse-setup.service)\" = active", timeout=600)
+      lan4, lan6 = "${nodes.machine.networking.primaryIPAddress}", "${nodes.machine.networking.primaryIPv6Address}"
+      ts4 = machine.succeed("ip -4 -br addr show eth2 | grep -oE '192[.]168[.]2[.][0-9]+'").strip()
+
+      machine.succeed("docker load < ${image} && docker network create --ipv6 six")
+      web = "hello:test /bin/httpd -f -h /bin"
+      machine.succeed(f"docker run -d --name every -p 0.0.0.0:8080:80 -p '[::]:8080:80' {web}")
+      machine.succeed(f"docker run -d --name every6 --network six -p 0.0.0.0:8081:80 -p '[::]:8081:80' {web}")
+      machine.succeed("docker run -d --name echo -p 0.0.0.0:8082:80 hello:test /bin/nc -lk -p 80 -e /bin/cat")
+      machine.succeed("systemd-run --unit=served ${pkgs.python3}/bin/python3 -m http.server 8091 --bind ::")   # like `box serve`
+      other.succeed("systemd-run --unit=outside python3 -m http.server 8070 --bind ::")
+      # an account's own Docker
+      machine.succeed("ssh-keygen -q -t ed25519 -N ''\'\' -f /root/bob && sharedbox-admin add bob --key \"$(cat /root/bob.pub)\"")
+      machine.wait_until_succeeds("systemctl is-active user@$(id -u bob).service")
+      def as_bob(cmd):
+          return machine.succeed(f"su - bob -c 'export XDG_RUNTIME_DIR=/run/user/$(id -u); {cmd}' 2>&1")
+      as_bob("dockerd-rootless-setuptool.sh install")
+      as_bob("export DOCKER_HOST=unix://$XDG_RUNTIME_DIR/docker.sock; docker load < ${image}; docker run -d -p 0.0.0.0:8099:80 " + web)
+      machine.wait_until_succeeds("curl -fsS -o /dev/null http://127.0.0.1:8099/echo")
+
+      def reach(node, host, port):
+          path = "" if port in (8070, 8091) else "echo"
+          return node.execute(f"curl -gfsS -m 3 -o /dev/null http://{host}:{port}/{path}")[0] == 0
+
+      def same_as_ever():
+          for port in (8080, 8081, 8099, 8091):
+              assert reach(machine, "127.0.0.1", port), f"this machine: {port}"
+              assert reach(other, ts4, port), f"Tailscale: {port}"
+          for port in (8091, 8099):     # ordinary programs: never open to the home network
+              assert not reach(other, lan4, port) and not reach(other, f"[{lan6}]", port), port
+          # out of a container, and to another container's published port
+          outside = "${nodes.other.networking.primaryIPAddress}"
+          machine.succeed(f"docker exec every /bin/wget -q -T 5 -O /dev/null http://{outside}:8070/")
+          machine.succeed(f"docker exec every6 /bin/wget -q -T 5 -O /dev/null http://{lan4}:8080/echo")
+
+      other.wait_until_succeeds(f"curl -fsS -m 5 -o /dev/null http://{ts4}:8099/echo")     # its network program needs a moment
+      machine.wait_until_succeeds("curl -fsS -o /dev/null http://127.0.0.1:8081/echo")
+      with subtest("without the table a published port is open to the home network"):
+          assert reach(other, lan4, 8080) and reach(other, lan4, 8081) and reach(other, f"[{lan6}]", 8081)
+          same_as_ever()
+
+      other.succeed(f"systemd-run --unit=talk python3 ${talk} {lan4} 8082")
+      other.succeed("sleep 1; touch /tmp/say1")
+      other.wait_until_succeeds("grep -q hi /tmp/heard1", timeout=20)
+      state = "docker inspect -f '{{.State.Pid}} {{.State.StartedAt}}' every every6 echo; systemctl show -p MainPID docker; systemctl --user -M bob@ show -p MainPID docker"
+      before = machine.succeed(state)
+
+      with subtest("a switch closes it, IPv4 and IPv6; nothing restarts and an open connection goes on"):
+          print(machine.succeed("${special.closed.configuration.system.build.toplevel}/bin/switch-to-configuration test 2>&1"))
+          print(machine.succeed("nft list table inet treehouse-containers"))
+          for host in (lan4, f"[{lan6}]"):
+              for port in (8080, 8081):
+                  assert not reach(other, host, port), (host, port)
+          same_as_ever()
+          assert before == machine.succeed(state)
+          other.succeed("touch /tmp/say2")
+          other.wait_until_succeeds("grep -q hi /tmp/heard2", timeout=20)
+
+      with subtest("a port opened on purpose"):
+          machine.succeed("${special.one.configuration.system.build.toplevel}/bin/switch-to-configuration test 2>&1")
+          assert reach(other, lan4, 8080) and reach(other, f"[{lan6}]", 8080)
+          assert not reach(other, lan4, 8081) and not reach(other, f"[{lan6}]", 8081)
+          same_as_ever()
+          assert before == machine.succeed(state)
+          other.succeed("touch /tmp/say3")
+          other.wait_until_succeeds("grep -q hi /tmp/heard3", timeout=20)
+
+      with subtest("a container started and Docker restarted afterwards are closed too"):
+          machine.succeed("systemctl restart docker && docker start every6")
+          machine.wait_until_succeeds("curl -fsS -o /dev/null http://127.0.0.1:8081/echo")
+          assert not reach(other, lan4, 8081) and not reach(other, f"[{lan6}]", 8081) and reach(other, ts4, 8081)
+    '';
+  };
   accountsTest = pkgs.testers.runNixOSTest {
     name = "treehouse-accounts";
     nodes.machine = {
@@ -918,5 +1032,6 @@ in
   vm-moved-drive = movedDriveTest;
   vm-unit-suite = unitSuiteTest;
   vm-accounts = accountsTest;
+  vm-container-ports = containerPortsTest;
   vm-crash-log = crashLogTest;
 }

@@ -173,6 +173,12 @@ early boot) from private ranges (10/8, 172.16/12, 192.168/16, fe80::/10, fd00::/
 `firewall.lanSshFrom`. SSH is keys only everywhere, root included. NixOS reloads only its own nftables tables
 (`flushRuleset = false`), so Docker's and Tailscale's rules survive every switch. Docker publishes container
 ports on `127.0.0.1` unless a person names an address, so `docker run -p` doesn't open a port to every network.
+Some programs name every address themselves (the Supabase CLI), and a published port skips the input filter. So a
+second table, `treehouse-containers`, lets new connections to published ports in from this machine and Tailscale only,
+IPv4 and IPv6. `firewall.lanContainerPorts = [ 8123 ];` opens one to the private networks on purpose, and
+`firewall.containerPorts = false;` turns the table off. A switch applies it without touching Docker or open
+connections. An account's own Docker and `box serve` are ordinary programs: the first table covers them.
+Other accounts on the machine reach published ports through `127.0.0.1` either way.
 
 `treehouse-firewall-check` follows this table's input rules (never Tailscale's or Docker's) for a new SSH connection
 from Tailscale, or from the local network where Tailscale is off. `treehouse-switch` and the health gate ask it: a
@@ -490,6 +496,7 @@ such a machine over.
 | `vm-backup` | Two linked machines, a second drive in one: a configuration from before BACKUP_AUTO stays as it was; a drive without room is refused; `box backup auto on --all` sets both ends up; snapshots, passing test restores with a database in use, the drive's password on the other machine; a drive that fills up stops the backups, a damaged repository fails the test restore |
 | `vm-emergency` | Three machines and a stand-in for Telegram: only the standby gets a copy of the bot's sign-in and it shows up nowhere else, the main machine dies and exactly one message goes out, from the standby; an emergency elsewhere and "back" are written into that message; off deletes the copy, also one on a machine that was off at the time |
 | `vm-accounts` | The owner's servers run without a login; a friend sets up their own Docker, runs a container and reaches its published port, and all of it is back after a restart; containers are in the limited group, and a switch to a changed Docker unit stops none |
+| `vm-container-ports` | A container that publishes on every address, IPv4 and IPv6: a switch closes it to the home network without restarting Docker or cutting an open connection; this machine, Tailscale, other containers, an account's own Docker and outgoing traffic work as before; a port opened on purpose is reachable |
 | `vm-crash-log` | A machine without UEFI keeps a kernel crash's last lines over the restart |
 | `vm-rescue-image` | The rescue system boots from RAM: SSH with the key from the EFI partition, Tailscale's state copied, watchdog on; unclaimed, it gives the newest versions another try and reboots |
 
