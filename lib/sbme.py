@@ -1615,52 +1615,67 @@ def _compare(live, work):
     return out
 
 
+RAW_OWN = (os.path.join("claude", "projects"), os.path.join("codex", "sessions"), os.path.join("codex", "archived_sessions"))
+
+
+def _own_raw(root):
+    """Paths under ~/me/raw that archive_raw made: (copies, unfinished ones of a stopped pass). Only its own folders and only the names
+    it gives; ~/me is the person's folder and anything else in it, raw/ included, is theirs."""
+    copies, unfinished = [], []
+    for own in RAW_OWN:
+        for dp, _, fns in os.walk(os.path.join(root, own)):
+            for f in sorted(fns):
+                p = os.path.join(dp, f)
+                done = f.removesuffix(".sbme-tmp").removesuffix(".clean-tmp")
+                if not os.path.islink(p) and (done.endswith(".jsonl.xz") or done.endswith(".xz") and os.path.basename(dp) == "tool-results"):
+                    (copies if done == f else unfinished).append(p)
+    return copies, unfinished
+
+
 def clean_raw(home, h, con, extra=(), say=print):
     """Hide secrets in raw copies made before hiding existed (or by older rules). Each is written next to the old one, read back,
     and takes its place with the same modification time, so the archive doesn't copy it again."""
     root = raw_dir(home)
     done = dict(con.execute("SELECT path, mtime_ns FROM raw_files WHERE rules>=?", (sbsecrets.RULES_VERSION,)))
     rep, said = {"files": 0, "changed": 0, "errors": 0}, time.time()
-    for dp, _, fns in os.walk(root):
-        for f in sorted(fns):
-            p = os.path.join(dp, f)
-            if f.endswith("-tmp"):
-                if time.time() - os.stat(p).st_mtime > 3600:       # left by a pass that was stopped
-                    os.unlink(p)
+    copies, unfinished = _own_raw(root)
+    for p in unfinished:
+        if time.time() - os.stat(p).st_mtime > 3600:       # left by a pass that was stopped
+            os.unlink(p)
+    for p in copies:
+        rel = os.path.relpath(p, root)
+        try:
+            st = os.stat(p)
+            if done.get(rel) == st.st_mtime_ns:
                 continue
-            rel = os.path.relpath(p, root)
-            try:
-                st = os.stat(p)
-                if not f.endswith(".xz") or done.get(rel) == st.st_mtime_ns:
-                    continue
-                rep["files"] += 1
-                tmp = p + ".clean-tmp"
-                with lzma.open(p, "rb") as fi, open(tmp, "wb") as fo:
-                    os.chmod(tmp, 0o600)
-                    changed, want = hide_raw(h, fi, fo, extra)
-                if changed:
-                    sha = hashlib.sha256()
-                    with lzma.open(tmp, "rb") as g:
-                        while b := g.read(1 << 20):
-                            sha.update(b)
-                    if sha.hexdigest() != want:
-                        raise ValueError("read back differently")
-                    os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))
-                    if os.stat(p).st_mtime_ns != st.st_mtime_ns:       # the refresh wrote a newer, hidden copy meanwhile
-                        os.unlink(tmp)
-                        continue
-                    os.replace(tmp, p)
-                    rep["changed"] += 1
-                else:
+            rep["files"] += 1
+            tmp = p + ".clean-tmp"
+            with lzma.open(p, "rb") as fi, open(tmp, "wb") as fo:
+                os.chmod(tmp, 0o600)
+                changed, want = hide_raw(h, fi, fo, extra)
+            if changed:
+                sha = hashlib.sha256()
+                with lzma.open(tmp, "rb") as g:
+                    while b := g.read(1 << 20):
+                        sha.update(b)
+                if sha.hexdigest() != want:
+                    raise ValueError("read back differently")
+                os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))
+                if os.stat(p).st_mtime_ns != st.st_mtime_ns:       # the refresh wrote a newer, hidden copy meanwhile
                     os.unlink(tmp)
-                con.execute("INSERT OR REPLACE INTO raw_files VALUES(?,?,?)", (rel, st.st_mtime_ns, sbsecrets.RULES_VERSION))
-                con.commit()
-            except Exception as e:  # noqa: BLE001 - go on with the others; its message could quote the text
-                rep["errors"] += 1
-                say(f"  raw/{rel}: {type(e).__name__}")
-            if time.time() - said > 30:
-                said = time.time()
-                say(f"  {rep['files']} raw files read, {rep['changed']} had secrets")
+                    continue
+                os.replace(tmp, p)
+                rep["changed"] += 1
+            else:
+                os.unlink(tmp)
+            con.execute("INSERT OR REPLACE INTO raw_files VALUES(?,?,?)", (rel, st.st_mtime_ns, sbsecrets.RULES_VERSION))
+            con.commit()
+        except Exception as e:  # noqa: BLE001 - go on with the others; its message could quote the text
+            rep["errors"] += 1
+            say(f"  raw/{rel}: {type(e).__name__}")
+        if time.time() - said > 30:
+            said = time.time()
+            say(f"  {rep['files']} raw files read, {rep['changed']} had secrets")
     return rep
 
 
