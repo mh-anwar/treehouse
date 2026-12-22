@@ -27,7 +27,7 @@ PORTAL_KEYS = ("claude", "codex", "gh", "t3connect", "antigravity")
 
 def handle_owner_pair(cfg, rid, req):
     """The owner opened the public site in a new browser: mint a one-time pairing token for their own T3
-    (OWNER_T3_PORT), so they go straight in instead of seeing T3's "paste a pairing token" screen."""
+    (OWNER_SITE_T3, else OWNER_T3_PORT), so they go straight in instead of seeing T3's "paste a pairing token" screen."""
     email = cf_email(cfg, req.get("cf_jwt")) if cf_mode(cfg) else None
     if not email or email not in sb.owner_emails(cfg) or not cfg.get("OWNER_T3_PORT", "").strip().isdigit():
         return {"ok": False, "error": "not the owner"}
@@ -37,21 +37,25 @@ def handle_owner_pair(cfg, rid, req):
     # T3 may be asleep (`box _t3-tick`): a request to its port wakes it (sb-t3.socket); `t3 pair` needs it running
     host = cfg.get("GATE_BACKEND_HOST") or "tailscale"
     host = sb.tailscale_ip4() if host == "tailscale" else host
+    port, home = sb.owner_site_t3(cfg)
+    if home and (os.path.realpath(home) != home or not os.path.isdir(home) or os.stat(home).st_uid != pw.pw_uid):
+        return {"ok": False, "error": "OWNER_SITE_T3 doesn't name a folder of the owner's account"}
     deadline = time.time() + 45
     while host and time.time() < deadline:
         try:
             with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
-                    f"http://{host}:{int(cfg['OWNER_T3_PORT'])}/api/auth/session", timeout=10):
+                    f"http://{host}:{port}/api/auth/session", timeout=10):
                 break
         except urllib.error.HTTPError:
             break  # it answered
         except (OSError, ValueError):
             time.sleep(1)
     # the owner's own T3 runtime (newest), else the system one
-    bins = sorted(glob.glob(os.path.join(pw.pw_dir, ".t3/runtime/versions/*/t3")), key=os.path.getmtime)
+    bins = sorted(glob.glob(os.path.join(home or pw.pw_dir, ".t3/runtime/versions/*/t3")), key=os.path.getmtime)
     t3 = bins[-1] if bins else "/usr/local/bin/t3"
     try:
-        r = as_user(pw, [t3, "pair", "--ttl", "10m", "--label", "owner (treehouse)"], timeout=60)
+        r = as_user(pw, [t3, "pair", "--ttl", "10m", "--label", "owner (treehouse)"]
+                    + (["--base-dir", os.path.join(home, ".t3")] if home else []), timeout=60)
     except subprocess.TimeoutExpired:
         return {"ok": False, "error": "pairing took too long"}
     m = re.search(r"Pairing URL:\s*(\S+)", r.stdout or "")

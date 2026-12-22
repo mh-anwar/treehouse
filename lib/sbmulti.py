@@ -129,6 +129,8 @@ def person_here(sb, cfg, procnet="/proc/net", proc="/proc", now=None):
     import sbdbidle
     owner = str(cfg.get("OWNER_T3_PORT") or "").strip()
     ports = {int(owner) if owner.isdigit() else 3773}     # everyone's T3: the owner's, then each friend's first port
+    site = str(cfg.get("OWNER_SITE_T3") or "").split()    # and the one the site opens for the owner instead
+    ports |= {int(site[0])} if site and site[0].isdigit() else set()
     first = sb.cfg_int(cfg, "FRIEND_UID_MIN") if cfg.get("FRIEND_UID_MIN") else None
     if first:
         ports |= {sb.port_range(cfg, u.pw_uid)[0] for u in pwd.getpwall() if first <= u.pw_uid < 60000}

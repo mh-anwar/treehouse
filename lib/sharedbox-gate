@@ -103,10 +103,10 @@ def backend_host():
 
 
 def backend_for(user):
-    """(host, port) of `user`'s T3 on this machine: the first port of their block (the owner's: OWNER_T3_PORT)."""
+    """(host, port) of `user`'s T3 on this machine: the first port of their block (the owner's: OWNER_SITE_T3, OWNER_T3_PORT)."""
     if user == OWNER:
-        port = CFG.get("OWNER_T3_PORT", "").strip()
-        return (backend_host(), int(port)) if port.isdigit() else (None, None)
+        port, _home = sb.owner_site_t3(CFG)
+        return (backend_host(), port) if port else (None, None)
     rec = users().get(user)
     if not rec:
         return None, None
