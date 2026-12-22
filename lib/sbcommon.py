@@ -1348,6 +1348,14 @@ def tailscale_whois(ip):
             "node": (node.get("Name") or "").rstrip(".")}
 
 
+def person_whois(cfg, ip):
+    """tailscale_whois for an address that stands for one person, else None. A treehouse machine (this one, or one in
+    BOXES) doesn't: everyone with an account there sends from its address, and Tailscale names the machine's owner."""
+    if ip in ("127.0.0.1", "::1") or ip == tailscale_ip4() or ip in boxes(cfg).values():
+        return None
+    return tailscale_whois(ip)
+
+
 # ---------- public front door (sharedbox-gate) ----------
 
 TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{43}")  # secrets.token_urlsafe(32)

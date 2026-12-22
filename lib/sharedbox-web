@@ -181,8 +181,7 @@ class Handler(BaseHTTPRequestHandler):
         ip = plain_ip(self.client_address[0])
         if ip in ("127.0.0.1", "::1") or ip == core.SELF_IP:
             return ip, None  # local users must not be able to sign up as the owner
-        who = sb.tailscale_whois(ip)
-        return ip, who
+        return ip, sb.person_whois(sb.load_config(), ip)  # read now: a machine added since the start counts too
 
     def tailnet_owner(self):
         """True for the owner over Tailscale: the Tailscale user that owns this machine, or one of

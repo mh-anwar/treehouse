@@ -134,7 +134,7 @@ def handle_portal(cfg, rid, req):
             return {"ok": False, "relogin": True, "error": "your Cloudflare login couldn't be verified; reload"}
     else:
         ip = str(req.get("ip", ""))
-        who = sb.tailscale_whois(ip) if ip else None
+        who = sb.person_whois(cfg, ip) if ip else None
         # re-verify identity ourselves rather than trusting the web process
         if not who or who["id"] != str(req.get("ts_id")) or ip == sb.tailscale_ip4():
             return {"ok": False, "error": "could not verify your Tailscale identity"}
