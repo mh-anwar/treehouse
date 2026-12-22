@@ -62,10 +62,12 @@ BAD_DAYS = 7           # a command that gave another answer there isn't tried ag
 LOST_S = 3600          # one that got no answer there (busy, away, not set up) is tried again after this
 FAILS_AGREE = 2        # failing runs that matched before a failure there is believed without running it here
 COPY_MAX = 6 << 30     # a project bigger than this with its dependencies isn't copied
+COPY_MIN = 8.0         # seconds copying may take at least before the command runs here instead
 DISK_FREE = 0.15       # no new copy on a machine with less of its disk free
 SLOTS = 3              # copies of one project kept per machine, so several checks of it can run there at once
 ROOM = 3.0             # free (speed-weighted) cores that let a machine finish as soon as it did in the comparison
 SENT_LAG_S = 45        # work just sent somewhere isn't in that machine's load yet
+SLOW = "took too long"
 BUSY = "its copies of this project are busy"
 SERVE = os.environ.get("TREEHOUSE_ROUTE_SERVE") or "/usr/lib/sharedbox/sharedbox-route"   # (the variable: tests)
 
@@ -691,7 +693,7 @@ class Run:
             r = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                                timeout=timeout, preexec_fn=die_with_parent)
         except subprocess.TimeoutExpired:
-            raise Lost(f"copying to {self.machine} took too long") from None
+            raise Lost(f"copying to {self.machine} {SLOW}") from None
         if r.returncode:
             why = r.stderr.decode(errors="replace").strip().splitlines() or [f"rsync {r.returncode}"]
             raise Lost(f"copying: {why[-1][:200]}")
@@ -1012,6 +1014,8 @@ def main_run(local, argv):
             sys.exit(run_and_learn(job, mem, local, here_env, around))    # room on a machine it doesn't know yet
         if name != me:
             rc = run_there(job, mem, rec, next(r for r in rows if r["name"] == name), local, here_env)
+    except Lost as e:
+        stay(str(e), here_env)
     except Exception as e:  # noqa: BLE001 - before the command ran anywhere, or after its far run came to nothing
         stay(repr(e), here_env)
     if rc is None:
@@ -1020,9 +1024,11 @@ def main_run(local, argv):
 
 
 def run_there(job, mem, rec, row, local, here_env):
-    """The exit code, or None when it has to run here."""
+    """The exit code. Raises Lost when it has to run here."""
     name, held, t0 = row["name"], Held(), time.time()
-    run = Run(job, name, row["dest"], max(8.0, usual(rec) * 0.4), out=held)
+    # copying takes longer on a full machine too, and that is when moving helps most
+    full = min(3.0, max(1.0, LOAD / (os.cpu_count() or 1)))
+    run = Run(job, name, row["dest"], max(COPY_MIN, usual(rec) * 0.4) * full, out=held)
 
     def stop(n, _f):
         run.p and run.p.kill()
@@ -1061,11 +1067,14 @@ def run_there(job, mem, rec, row, local, here_env):
     if rc is None:
         with contextlib.suppress(Exception):
             def lost(r):
+                last = r.get("lost") or {}
                 r["lost"] = {"m": name, "at": time.time(), "why": why}
-                if not why.endswith(BUSY):      # not tried again for LOST_S, then compared again
+                # one slow copy is forgiven: the next has less to do. Otherwise it isn't tried again for LOST_S
+                again = why.endswith(SLOW) and not (last.get("why") == why and time.time() - last["at"] < LOST_S)
+                if not (why.endswith(BUSY) or again):
                     r["machines"][name].update(clean=False, lost=True, at=time.time(), why=why)
             mem.command(job.key, lost)
-        return None
+        raise Lost(why)
     # the far result isn't taken on trust: this machine's answer is the one that counts, and the two are compared
     hrc, htext, hs = run_here(local, here_env)
     diff = compare(job.kind, (hrc, htext), (rc, text))
@@ -1342,8 +1351,9 @@ def main_serve():
                     "nobody:x:65534:65534::/var/empty:/bin/false\n")
         with open(base + ".used", "w"):
             pass
-        with contextlib.suppress(OSError):
-            os.unlink(f"{base}/filled")
+        if last is not None:      # from no folder in particular until the copying is done: the next one compares contents
+            with open(f"{base}/filled", "w"):
+                pass
         rust = manifest(f"{base}/tree")
         answer(ok=True, base=rel, other=last != req["root"] and bool(os.listdir(f"{base}/tree")))
         if not stdin.readline():

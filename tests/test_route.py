@@ -363,9 +363,9 @@ class WholeRun(Case):
         write(self.root + "/t.py", "")
         self.here = self.home + "/here"
 
-    def go(self, far, rsync=0, rc=0, clean=True):
+    def go(self, far, rsync=0, rc=0, clean=True, keep=False):
         """(exit code, output, how often it ran here)"""
-        write(self.bin + "/rsync", f"#!/bin/sh\nexit {rsync}\n", 0o755)
+        write(self.bin + "/rsync", "#!/bin/sh\nexec sleep 30\n" if rsync == "slow" else f"#!/bin/sh\nexit {rsync}\n", 0o755)
         write(self.here, "")
         code = f"""
 import os, sys, time
@@ -379,9 +379,9 @@ sb.load_config = lambda *a: {{"ROUTE_CHECKS": "pure test"}}
 sb.boxes = lambda cfg: {{"birchbox": "100.64.0.1", "oakbox": "100.64.0.2"}}
 r.rooms = lambda cfg, job, mem: ([dict(name="birchbox", here=True, ok=True, score=0.5, dest=""),
                                   dict(name="oakbox", here=False, ok=True, score=9.0, dest="oakbox")], "birchbox")
-argv = ["python3", "-m", "pytest"]
+argv, r.COPY_MIN = ["python3", "-m", "pytest"], 1.0
 job = r.Job(argv, os.getcwd(), dict(os.environ), P.pw_dir)
-r.Memory(P.pw_dir).command(job.seen_as(r.surroundings(job.root, ".")).key, lambda c: c.update(here=[30.0], machines={{"oakbox": dict(
+r.Memory(P.pw_dir).command(job.seen_as(r.surroundings(job.root, ".")).key, lambda c: {keep} or c.update(here=[{6.0 if rsync == "slow" else 30.0}], machines={{"oakbox": dict(
     clean={clean}, at=time.time(), around=r.surroundings(job.root, "."), s=5.0)}}))
 r.main_run([{self.bin + '/python3'!r}, "-m", "pytest"], argv)
 """
@@ -455,6 +455,14 @@ r.main_run([{self.bin + '/python3'!r}, "-m", "pytest"], argv)
                 with open(self.home + "/.sharedbox/route/state.json") as f:
                     rec = next(iter(json.load(f)["commands"].values()))
                 self.assertEqual(rec["machines"]["oakbox"]["clean"], clean)
+
+    def test_one_slow_copy_is_forgiven_two_are_not(self):
+        for clean in (True, False):
+            self.assertEqual(self.go("ok", rsync="slow", keep=not clean)[2], 1)
+            with open(self.home + "/.sharedbox/route/state.json") as f:
+                rec = next(iter(json.load(f)["commands"].values()))
+            self.assertEqual(rec["machines"]["oakbox"]["clean"], clean)
+            self.assertIn(r.SLOW, rec["lost"]["why"])
 
     def test_a_command_that_gave_another_answer_there_stays(self):
         rc, out, here = self.go("ok", rc=3, clean=False)
