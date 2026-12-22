@@ -192,7 +192,13 @@ def record_self(cfg, me, my_role):
         return None
     try:  # once a day, or at once when something it records about the machine itself changed
         saved = sb.read_json(RECORD_SELF, None)
-        key = sbrecord.change_key(cfg, me, my_role, bool(public_tunnel(cfg)))
+        laptops = []
+        for name, (uid, _) in sorted(sb.limited_accounts(cfg).items()):
+            try:
+                laptops.append(sbrecord.account_laptops(uid, pwd.getpwnam(name).pw_dir, sbrunning._read_owned))
+            except Exception as e:  # noqa: BLE001 - one account's odd files never hide the rest
+                print(f"record {name}: {e!r}", file=sys.stderr)
+        key = sbrecord.change_key(cfg, me, my_role, bool(public_tunnel(cfg)), laptops=laptops)
         if isinstance(saved, dict) and saved.get("key") == key and \
                 time.time() - float(saved.get("ts") or 0) < sbrecord.every_s(cfg):
             return saved

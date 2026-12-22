@@ -1,12 +1,15 @@
 """Tests for lib/sbrecord.py (machine records): parsing, what friends may see, the steps to bring a machine back,
 the roster carrying a record. python3 -m unittest tests.test_record -v"""
 
+import importlib
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "lib"))
@@ -319,6 +322,10 @@ class Slow(unittest.TestCase):
 
 
 class Daily(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.adm = importlib.import_module("sbadminfed")
+
     def test_every(self):
         self.assertEqual(r.every_s({}), 86400)
         self.assertEqual(r.every_s({"RECORD_EVERY_HOURS": "6"}), 6 * 3600)
@@ -332,6 +339,38 @@ class Daily(unittest.TestCase):
             self.assertNotEqual(k1, r.change_key({"BOXES": "a=1 b=2"}, "a", "secondary", False, d))
             open(os.path.join(d, "initrd.img-7.1"), "w").close()  # a new startup file: made again at once
             self.assertNotEqual(k1, r.change_key({"BOXES": "a=1 b=2"}, "a", "primary", False, d))
+
+    def test_a_laptop_report_makes_the_record_again_at_once(self):
+        """`box laptop report` says every machine has it within 5 minutes; the same report again changes nothing."""
+        with tempfile.TemporaryDirectory() as state, tempfile.TemporaryDirectory() as home:
+            made = []
+
+            def fed_sync():
+                with mock.patch.multiple(self.adm, RECORD_SELF=os.path.join(state, "self.json"),
+                                         public_tunnel=lambda cfg: False), \
+                        mock.patch.object(self.adm.os, "geteuid", lambda: 0), \
+                        mock.patch.object(self.adm.sb, "limited_accounts", lambda cfg: {"alice": (os.getuid(), {})}), \
+                        mock.patch.object(self.adm.sb, "owner_account", lambda cfg: None), \
+                        mock.patch.object(self.adm.sb, "port_range", lambda cfg, uid: (20000, 20009)), \
+                        mock.patch.object(self.adm.pwd, "getpwnam", lambda n: mock.Mock(pw_dir=home)), \
+                        mock.patch.object(self.adm.sbrunning, "running", lambda *a: []), \
+                        mock.patch.object(self.adm.sbrecord, "slow_key", lambda d: "k"), \
+                        mock.patch.object(self.adm.sbrecord, "collect", lambda sb, cfg, me, role, st, extra: made.append(
+                            [lp["name"] for lp in extra["accounts"]["alice"]["laptops"]]) or {"ts": time.time()}):
+                    self.adm.record_self({"ADMIN_USERS": ""}, "birchbox", "primary")
+
+            def report(name, ts, **more):
+                d = os.path.join(home, ".config", "treehouse", "laptops")
+                os.makedirs(d, exist_ok=True)
+                with open(os.path.join(d, name + ".json"), "w") as f:
+                    json.dump({"name": name, "ts": ts, **more}, f)
+            for change, want in ((None, 1), (None, 1), (lambda: report("alice-mbp", 100), 2), (None, 2),
+                                 (lambda: report("alice-mbp", 200), 2), (lambda: report("alice-mbp", 300, os="macOS"), 3)):
+                if change:
+                    change()
+                fed_sync()
+                self.assertEqual(len(made), want)
+        self.assertEqual(made, [[], ["alice-mbp"], ["alice-mbp"]])
 
     def test_slow_key_same_in_another_process(self):
         with tempfile.TemporaryDirectory() as d:
