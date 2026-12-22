@@ -256,7 +256,7 @@ DEFAULTS = {
     # agent scratch in /tmp (RAM): a Claude Code session's scratch folder nothing changed in for this many hours is
     # deleted (a /tmp/.pnpm-store after 12 hours with no pnpm running); the janitor tick, hourly. 0 = never
     "SCRATCH_CLEAN_HOURS": "4",
-    "DOCKER_JOB_SLOTS": "auto", "DOCKER_JOB_MEM": "auto",
+    "DOCKER_JOB_SLOTS": "auto", "DOCKER_JOB_MEM": "auto", "DOCKER_MEMORY_MAX": "auto",
     # heavy checks (test runs, type checks, lints, builds) that may run at once on the machine; more wait their turn
     # (lib/sharedbox-checkq). auto = half the cores, at least 2; 0 = no queue. A check holds its slot at most
     # CHECK_HOLD_MAX_MIN minutes (long builds and hung runs can't block the queue)
@@ -778,6 +778,20 @@ def docker_job_mem(cfg, total=None):
         return v
     total = mem_total_bytes() if total is None else total
     return f"{max(4, total // (4 << 30))}g"
+
+
+def docker_memory_max(cfg, total=None, account=False):
+    """Bytes all containers of one Docker may use together (containers.slice): DOCKER_MEMORY_MAX, auto = 60% of the
+    RAM; None = no limit. account: an account's own Docker, which also leaves that account 2 GB for T3 and agents."""
+    v = str(cfg.get("DOCKER_MEMORY_MAX") or "auto").strip().lower()
+    if v in ("0", "off", "no", "false", "infinity"):
+        return None
+    step = 256 << 20
+    n = parse_size(v) if v != "auto" else None
+    n = n or (mem_total_bytes() if total is None else total) * 6 // 10
+    if account:
+        n = min(n, (parse_size(user_limits(cfg)["MEMORY_MAX"]) or n + (2 << 30)) - (2 << 30))
+    return max(1 << 30, n // step * step)
 
 
 def user_slice_low(cfg):

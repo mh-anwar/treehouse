@@ -2206,6 +2206,25 @@ def apply_jobs():
     return "heavy jobs: " + (", ".join(done) or "set")
 
 
+CONTAINERS_CG = "/sys/fs/cgroup/containers.slice"
+
+
+def apply_containers():
+    """The memory limit for all of system Docker's containers together. nix/parts/devbox.nix makes Docker put them in
+    containers.slice from its next start; until then this limits nothing. Lowering a limit below what is in use would
+    stop containers, so then it waits for the next start of the machine."""
+    if not os.path.exists(REAL_DOCKER):
+        return "containers: no Docker"
+    sb = sb_module()
+    limit = sb.docker_memory_max(sb.load_config())
+    used = int(read(f"{CONTAINERS_CG}/memory.current", "0") or 0)
+    if limit and used > limit * 9 // 10:
+        return f"containers: they use {used >> 20} MB, the limit of {limit >> 20} MB waits for the next restart"
+    subprocess.run(["systemctl", "set-property", "--runtime", "containers.slice",
+                    f"MemoryMax={limit or 'infinity'}"], capture_output=True)
+    return "containers: " + (f"at most {limit >> 20} MB together" if limit else "no limit together")
+
+
 def job_slots():
     try:
         sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", HERE))
@@ -2246,7 +2265,7 @@ def cmd_apply(a):
     # the rest (swap, zswap, watchdog, earlyoom, udev rules, limits, sshd, git, ...) is the NixOS configuration's:
     # nix/parts/*.nix
     for step in (apply_kvm, apply_agent_env, apply_agent_caches, apply_cpu_latency,
-                 apply_fstrim_schedule, apply_lru_ttl, apply_governor, apply_thp_defrag, apply_jobs, apply_firmware,
+                 apply_fstrim_schedule, apply_lru_ttl, apply_governor, apply_thp_defrag, apply_jobs, apply_containers, apply_firmware,
                  apply_console_blank, apply_pci_pm, apply_ssh):
         try:
             print(step())

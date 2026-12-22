@@ -798,6 +798,35 @@ let
     '';
   };
   # What an account can do without the owner or root: servers that outlive the login, and its own Docker.
+  # a machine without UEFI crashes: the log of it is there after the restart
+  crashLogTest = pkgs.testers.runNixOSTest {
+    name = "treehouse-crash-log";
+    nodes.machine = {
+      imports = [ treehouseModule ];
+      virtualisation.memorySize = 2048;
+      services.treehouse = {
+        enable = true;
+        owner = "ada";
+        devbox.enable = false;
+        rescue.enable = false;
+        memory.swapSizeGB = 0;
+        recovery = { crashLogInRam = true; initrdSsh.enable = false; };
+        settings.AUTO_UPDATE = "0";
+      };
+      services.smartd.enable = lib.mkForce false;
+    };
+    testScript = ''
+      machine.start(allow_reboot=True)
+      machine.wait_for_unit("multi-user.target")
+      assert "ramoops" in machine.succeed("cat /sys/module/pstore/parameters/backend")
+      machine.succeed("echo 1 > /proc/sys/kernel/sysrq; echo probe-line-before-the-crash > /dev/kmsg; sync")
+      machine.execute("(sleep 1; echo c > /proc/sysrq-trigger) >/dev/null 2>&1 &", check_return=False)
+      machine.connected = False
+      machine.wait_for_unit("multi-user.target")
+      print(machine.execute("journalctl -b -k -o cat | grep -iE 'ramoops|pstore'; uptime; ls -lR /var/lib/systemd/pstore /sys/fs/pstore; journalctl -b -u systemd-pstore")[1])
+      machine.wait_until_succeeds("grep -rq probe-line-before-the-crash /var/lib/systemd/pstore")
+    '';
+  };
   accountsTest = pkgs.testers.runNixOSTest {
     name = "treehouse-accounts";
     nodes.machine = {
@@ -813,8 +842,14 @@ let
         settings = { WEB_BIND = "127.0.0.1"; AUTO_UPDATE = "0"; };
       };
       services.smartd.enable = lib.mkForce false;
+      # another version of both Dockers' units
+      specialisation.docker.configuration.systemd = {
+        services.docker.environment.CHANGED = "yes";
+        user.services.docker.environment.CHANGED = "yes";
+      };
     };
-    testScript = let
+    testScript = { nodes, ... }: let
+      dockerChanged = nodes.machine.specialisation.docker.configuration.system.build.toplevel;
       image = pkgs.dockerTools.buildImage {
         name = "hello"; tag = "test";
         copyToRoot = [ pkgs.pkgsStatic.busybox ];
@@ -841,6 +876,25 @@ let
           assert "from a container" in as_bob(host + "docker run --rm hello:test /bin/echo from a container")
           assert "/nix/store" not in as_bob("grep ExecStart ~/.config/systemd/user/docker.service")
           machine.succeed("pgrep -u bob -f '^[^ ]*pasta'")
+          # all of bob's containers in one group with a limit
+          as_bob(host + "docker run -d --name limited hello:test /bin/sleep 9999")
+          bobs = "/sys/fs/cgroup/user.slice/user-$(id -u bob).slice/user@$(id -u bob).service/containers.slice"
+          machine.succeed(f"ls -d {bobs}/docker-*.scope && test \"$(cat {bobs}/memory.max)\" -lt 3221225472")
+
+      with subtest("system Docker: one limit for all containers; a switch never stops one"):
+          machine.succeed("docker load < ${image} && docker run -d --name db --restart unless-stopped hello:test /bin/sleep 9999")
+          machine.succeed("ls -d /sys/fs/cgroup/containers.slice/docker-*.scope")
+          machine.succeed("/usr/lib/sharedbox/sharedbox-tune apply | grep '^containers: at most'")
+          machine.succeed("test \"$(cat /sys/fs/cgroup/containers.slice/memory.max)\" -lt 3221225472")
+          pids = "docker inspect -f '{{.State.Pid}}' db"
+          before = (machine.succeed(pids), as_bob(host + "docker inspect -f {{.State.Pid}} limited"))
+          units = machine.succeed("systemctl show -p MainPID docker; systemctl --user -M bob@ show -p MainPID docker")
+          print(machine.succeed("${dockerChanged}/bin/switch-to-configuration test 2>&1"))
+          machine.succeed("systemctl cat docker.service | grep -q CHANGED=yes")
+          assert units == machine.succeed("systemctl show -p MainPID docker; systemctl --user -M bob@ show -p MainPID docker")
+          assert before == (machine.succeed(pids), as_bob(host + "docker inspect -f {{.State.Pid}} limited"))
+
+      with subtest("bob's Docker, continued"):
           as_bob(host + "docker run -d --name web -p 8099:80 hello:test /bin/httpd -f -h /bin")
           machine.wait_until_succeeds("curl -fsS -o /dev/null http://127.0.0.1:8099/echo")
           machine.shutdown()
@@ -864,4 +918,5 @@ in
   vm-moved-drive = movedDriveTest;
   vm-unit-suite = unitSuiteTest;
   vm-accounts = accountsTest;
+  vm-crash-log = crashLogTest;
 }

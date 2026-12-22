@@ -509,6 +509,9 @@ Machines are often out of reach, so the network comes back by itself; nobody nee
   command says so) and starts by itself. Databases and servers (`-d` without `--rm`, or `--restart`) are never limited.
   A check of a few minutes may jump the queue: `TREEHOUSE_DOCKER_EXPRESS=1 docker run ...`. Don't work around the
   limit; split the work or ask the user.
+- All your containers together have a memory limit (60% of the machine's RAM unless the owner chose another), so a
+  runaway one can't take the memory of agents. Reached: the biggest program in the containers stops, and
+  `--restart` brings it back.
 - Containers that should outlive your session: `--restart unless-stopped` (the user service starts after reboots).
 - `docker compose` works the same way.
 

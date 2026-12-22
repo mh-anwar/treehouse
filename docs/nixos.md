@@ -145,6 +145,10 @@ common NIC and watchdog drivers are included. Early-boot SSH's keys: the declare
 owner may become root anyway, `ownerPasswordlessSudo`) the owner's own `authorized_keys`, copied into each new
 initrd.
 
+A kernel crash's last lines are kept in `/var/lib/systemd/pstore`: UEFI firmware stores them; on a machine without UEFI
+2 MB of RAM do (`recovery.crashLogInRam`), if its firmware leaves the RAM alone during a restart. Full memory dumps
+(kdump) are off: they reserve RAM all the time and boot a second kernel where a restart is wanted.
+
 ### 3.2 Rescue system (`rescue`)
 
 A small NixOS that runs from RAM (~340 MB on the EFI partition): SSH as root, DHCP on every wired port,
@@ -204,6 +208,11 @@ systemd-oomd at 80 % pressure for 30 s on every user manager, zswap in front of 
 `vm.min_free_kbytes`, watermark and inotify sysctls, nofile limits. sshd, tailscaled and Docker are kept away
 from both OOM killers.
 
+All containers of system Docker share one group, `containers.slice`, with one memory limit (`DOCKER_MEMORY_MAX`, auto =
+60 % of the RAM), and so do the containers of each account's own Docker (that account's limit minus 2 GB, if lower).
+Reached, the kernel stops the biggest program in the containers, never an agent. Test and build containers stay in
+`heavy.slice`. A container joins the group when it is started after Docker itself has restarted.
+
 ### 3.6 Dev tools (`devbox`)
 
 - **nix-ld** with a broad set of libraries: downloaded binaries run (node, the agents' native binaries, T3,
@@ -214,7 +223,8 @@ from both OOM killers.
 - A toolchain in the system: Node, pnpm, bun, Python, uv, pipx, Go, rustup, a JDK, gcc/clang/make/cmake, git,
   gh, ripgrep, fd, jq, yq, sqlite, duckdb, tmux, ffmpeg, ImageMagick, Chromium, xvfb, biome, oxlint, ruff,
   ast-grep, actionlint, typos, restic.
-- Docker (rootful, as treehouse uses it elsewhere; `docker` group for the owner).
+- Docker (rootful, as treehouse uses it elsewhere; `docker` group for the owner). A switch never restarts it, nor an
+  account's own Docker: that would stop every container. A new Docker counts as an update that needs a restart.
 - Compiling C against system libraries needs `nix-shell -p <lib>`; prebuilt wheels and npm binaries don't.
 
 ### 3.7 The rest (`machine`)
@@ -479,7 +489,8 @@ such a machine over.
 | `vm-builders` | Two machines, real `fed-sync`: an ordinary account's build runs on the bigger one and its result comes back, a failing build fails once, fetches stay, that account can't use the key or name a builder, a machine that dies during a build |
 | `vm-backup` | Two linked machines, a second drive in one: a configuration from before BACKUP_AUTO stays as it was; a drive without room is refused; `box backup auto on --all` sets both ends up; snapshots, passing test restores with a database in use, the drive's password on the other machine; a drive that fills up stops the backups, a damaged repository fails the test restore |
 | `vm-emergency` | Three machines and a stand-in for Telegram: only the standby gets a copy of the bot's sign-in and it shows up nowhere else, the main machine dies and exactly one message goes out, from the standby; an emergency elsewhere and "back" are written into that message; off deletes the copy, also one on a machine that was off at the time |
-| `vm-accounts` | The owner's servers run without a login; a friend sets up their own Docker, runs a container and reaches its published port, and all of it is back after a restart |
+| `vm-accounts` | The owner's servers run without a login; a friend sets up their own Docker, runs a container and reaches its published port, and all of it is back after a restart; containers are in the limited group, and a switch to a changed Docker unit stops none |
+| `vm-crash-log` | A machine without UEFI keeps a kernel crash's last lines over the restart |
 | `vm-rescue-image` | The rescue system boots from RAM: SSH with the key from the EFI partition, Tailscale's state copied, watchdog on; unclaimed, it gives the newest versions another try and reboots |
 
 Two things need the internet or another system's disk image, so they are rehearsed by hand in a VM that

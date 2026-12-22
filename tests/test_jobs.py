@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIB = os.path.join(ROOT, "lib")
@@ -193,6 +194,14 @@ class Sizing(unittest.TestCase):
         self.assertEqual(sb.docker_job_slots({"DOCKER_JOB_SLOTS": "0"}), 0)
         self.assertEqual(sb.docker_job_mem({"DOCKER_JOB_MEM": "6g"}), "6g")
 
+    def test_memory_all_containers_share(self):
+        gb = 1 << 30
+        self.assertEqual(sb.docker_memory_max({}, total=32 * gb), 19 * gb)
+        self.assertEqual(sb.docker_memory_max({"DOCKER_MEMORY_MAX": "12G"}, total=32 * gb), 12 * gb)
+        self.assertIsNone(sb.docker_memory_max({"DOCKER_MEMORY_MAX": "off"}, total=32 * gb))
+        with mock.patch.object(sb, "user_limits", lambda cfg: {"MEMORY_MAX": "10G"}):   # the account keeps 2 GB
+            self.assertEqual(sb.docker_memory_max({}, total=32 * gb, account=True), 8 * gb)
+
 
 class TuneSetup(unittest.TestCase):
     def setUp(self):
@@ -225,6 +234,17 @@ class TuneSetup(unittest.TestCase):
         self.assertIn(["systemctl", "enable", "--now", "sharedbox-agent-guard.service"], self.calls)
         self.assertTrue(os.path.exists(t.JOBS_LOCK))
         self.assertNotIn("linked", t.apply_jobs())   # second run: nothing to do
+
+    def test_a_limit_below_what_containers_use_waits(self):
+        t, d = self.tune, self.d
+        t.CONTAINERS_CG = d
+        with mock.patch.object(sb, "docker_memory_max", lambda *a, **k: 8 << 30):
+            for used, applied in ((9 << 30, False), (1 << 30, True)):
+                with open(os.path.join(d, "memory.current"), "w") as f:
+                    f.write(str(used))
+                self.calls.clear()
+                t.apply_containers()
+                self.assertEqual(any("MemoryMax=8589934592" in c for c in self.calls), applied)
 
     def test_on_nixos_the_guard_is_enabled_by_a_file(self):
         attached = sbtestenv.on_nixos(self)
