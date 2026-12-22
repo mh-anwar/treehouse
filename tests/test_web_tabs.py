@@ -20,8 +20,6 @@ import sbwebcore  # noqa: E402
 import sbwebevents  # noqa: E402
 import sbwebhtml  # noqa: E402
 import sbwebpages  # noqa: E402
-import sbwebstats  # noqa: E402
-import sbwebusage  # noqa: E402
 
 LIB = sbtestenv.LIB
 
