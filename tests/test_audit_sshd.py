@@ -17,15 +17,28 @@ SAFE = ["PermitRootLogin prohibit-password", "PasswordAuthentication no", "KbdIn
 
 
 class Sshd(unittest.TestCase):
+    people, keys = [], {}
+
     def ids(self, lines):
         a = sbaudit.Audit({})
-        with mock.patch.object(sbaudit, "run", return_value=(0, "\n".join(lines) + "\n")):
+        with mock.patch.object(sbaudit, "run", return_value=(0, "\n".join(lines) + "\n")), \
+                mock.patch.object(sbaudit.pwd, "getpwall", lambda: self.people), \
+                mock.patch.object(sbaudit, "read", lambda p: self.keys.get(p)):
             a.check_sshd()
         return {f["id"]: f for f in a.findings}
 
     def test_both_spellings_read_the_same(self):
-        self.assertEqual(set(self.ids(SAFE)), {"sshd:rootkey"})
-        self.assertEqual(set(self.ids([line.lower() for line in SAFE])), {"sshd:rootkey"})
+        self.assertEqual(set(self.ids(SAFE)), set())
+        self.assertEqual(set(self.ids([line.lower() for line in SAFE])), set())
+
+    def test_no_group_list_matters_only_for_a_service_account_that_can_log_in(self):
+        lines = [x for x in SAFE if not x.startswith("AllowGroups")]
+        self.assertEqual(set(self.ids(lines)), set())
+        self.people = [type("P", (), {"pw_name": n, "pw_uid": 400, "pw_dir": f"/var/{n}", "pw_shell": "/bin/sh"})()
+                       for n in ("builder", "app")]
+        self.keys = {"/var/builder/.ssh/authorized_keys": 'from="100.64.0.1",restrict ssh-ed25519 AAAA x',
+                     "/var/app/.ssh/authorized_keys": "ssh-ed25519 AAAA x"}
+        self.assertEqual(set(self.ids(lines)), {"sshd:service:app"})
 
     def test_unsafe_values_still_found_in_either_spelling(self):
         bad = ["PermitRootLogin yes", "PasswordAuthentication yes"]

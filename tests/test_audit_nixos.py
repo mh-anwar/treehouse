@@ -29,8 +29,10 @@ class NixOS(unittest.TestCase):
             self.a.check_updates()
             self.assertEqual(self.ids(), [])
             self.a.cfg = {"AUTO_UPDATE": "0"}
-            self.a.check_updates()
-            self.assertEqual(self.ids(), ["unattended"])
+            for days, want in ((3, []), (20, ["unattended"])):   # off is a choice; nobody updating is the finding
+                with mock.patch.object(sbaudit, "system_days", lambda: days):
+                    self.a.check_updates()
+                self.assertEqual(self.ids(), want)
 
     def test_old_packages_and_a_held_update_are_reported(self):
         import json
@@ -70,6 +72,61 @@ class NixOS(unittest.TestCase):
                 self.a.check_watched()
             self.assertEqual([f["title"] for f in self.a.findings], [f"new since last audit: {by_hand}"])
             self.assertEqual(list(self.a.new_baseline["watched"]), [by_hand])
+
+    def test_what_the_configuration_wrote_is_no_finding(self):
+        rule = "ada ALL=(ALL:ALL) NOPASSWD: ALL"
+        for static, want in ((rule, []), ("something else", ["nopasswd"])):
+            self.a.findings = []
+            with mock.patch.object(sbaudit, "read", lambda p: rule if p == "/etc/sudoers" else None), \
+                    mock.patch.object(sbaudit, "sha", lambda p: {"/etc/static/sudoers": static}.get(p, rule)), \
+                    mock.patch.object(sbaudit.glob, "glob", lambda p: []), mock.patch.object(sbaudit.pwd, "getpwall", lambda: []), \
+                    mock.patch.dict(self.a.cfg, sbaudit.sb.DEFAULTS):
+                self.a.check_accounts()
+            self.assertEqual([i for i in self.ids() if i != "privgroup"], want)
+
+    def test_another_systems_files_are_one_finding_and_only_when_accounts_reach_them(self):
+        with tempfile.TemporaryDirectory() as d:
+            copy = os.path.join(d, "backup", "oakbox")
+            for sub in ("usr/bin", "etc"):
+                os.makedirs(os.path.join(copy, sub))
+            open(os.path.join(copy, "etc", "passwd"), "w").close()
+            rows = [f"0 0 4755 {copy}/usr/bin/{n}" for n in ("su", "mount", "passwd")]
+            rows += [f"1000 1000 4755 {d}/mine", f"0 0 4755 {d}/planted"]
+            self.a.baseline = {"setuid": {}}
+            planted = "suidhome" if d.startswith("/tmp/") else "suidnew"
+            for shut, want in ((False, ["suidcopy", planted]), (True, [])):
+                self.a.findings = []
+                with mock.patch.object(sbaudit, "run", lambda cmd, **k: (0, "\n".join(rows) + "\n")), \
+                        mock.patch.object(sbaudit, "out_of_reach", lambda p, seen: shut), \
+                        mock.patch.object(sbaudit, "nosuid_mounts", lambda: []):
+                    self.a.check_setuid()
+                self.assertEqual(self.ids(), want)
+            self.assertEqual(sbaudit.other_system(f"{copy}/usr/bin/su", {}), copy)
+            self.assertEqual(sbaudit.other_system(f"{d}/mine", {}), "")
+        self.assertFalse(sbaudit.out_of_reach("/usr/bin/env", {}))
+
+    def test_a_root_only_folder_above_puts_a_file_out_of_reach(self):
+        def st(path):
+            return type("S", (), {"st_uid": 0, "st_gid": 0, "st_mode": 0o40700 if path == "/srv/keep" else 0o40755})()
+        with mock.patch.object(sbaudit.os, "stat", st):
+            self.assertTrue(sbaudit.out_of_reach("/srv/keep/oakbox/usr/bin/su", {}))
+            self.assertFalse(sbaudit.out_of_reach("/srv/other/su", {}))
+
+    def test_a_friends_own_key_is_theirs(self):
+        people = [type("P", (), {"pw_name": n, "pw_uid": u, "pw_dir": f"/home/{n}", "pw_shell": "/bin/bash"})()
+                  for n, u in (("ada", 1000), ("bob", 2001))]
+        self.a.cfg = dict(sbaudit.sb.DEFAULTS)
+        self.a.baseline = {"keys": {}}
+        with mock.patch.object(sbaudit.pwd, "getpwall", lambda: people), mock.patch.object(sbaudit, "from_config", lambda p: False), \
+                mock.patch.object(sbaudit, "read", lambda p: "ssh-ed25519 AAAAexamplekey x" if p.endswith("authorized_keys") else None):
+            self.a.check_keys()
+        self.assertEqual([f["title"] for f in self.a.findings], ["new SSH key(s) in /home/ada/.ssh/authorized_keys since last audit"])
+
+    def test_a_weekly_finding_is_looked_at_again(self):
+        with tempfile.NamedTemporaryFile() as f:
+            os.chmod(f.name, 0o4755)
+            ids = [{"id": f"suidnew:{f.name}:0:4755"}, {"id": f"worldw:{f.name}"}, {"id": "watched:/etc/x:1"}, {"id": "suidnew:/gone:0:4755"}]
+            self.assertEqual([sbaudit.still_there(x) for x in ids], [True, False, False, False])
 
     def test_no_setuid_search_where_setuid_means_nothing(self):
         mounts = "/dev/sda2 / ext4 rw 0 0\n/dev/sda2 /old-os ext4 rw,nosuid,noatime 0 0\n/dev/sda2 /home ext4 rw 0 0\n"

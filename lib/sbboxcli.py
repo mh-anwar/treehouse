@@ -280,7 +280,7 @@ def build_parser():
                                       "start KEY, done KEY, ask KEY, standby [NAME|off]")
     x.add_argument("op", nargs="?", default="list", choices=["list", "on", "off", "start", "done", "ask", "standby"])
     x.add_argument("key", nargs="?"); x.add_argument("text", nargs="*")
-    x.add_argument("--result", choices=["fixed", "not-ours", "needs-owner"], help="done: how it ended")
+    x.add_argument("--result", choices=["fixed", "nothing", "not-ours", "needs-owner"], help="done: how it ended")
     x.add_argument("--here", action="store_true", help="on, off: this machine only")
     x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_problems)
     x = s.add_parser("telegram", help="phone alerts: status, link, test, notify LEVEL, unlink; (owner) setup, off")

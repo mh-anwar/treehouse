@@ -333,7 +333,8 @@ requests never wait for the owner: a friend's package goes into their own profil
 
 **Problems for an agent.** `PROBLEM_AGENT=on` (off by default; `box problems on` sets it on all linked machines)
 replaces the routine part of that: a problem goes to one agent thread that fixes it, and the owner gets only
-emergencies and decisions. `box help problems` has the behavior, `lib/sbproblems.py` the limits. To fix it in Nix,
+emergencies and decisions: [messages.md](messages.md) lists every message there is. `box help problems` has the
+behavior, `lib/sbproblems.py` the limits. To fix it in Nix,
 set `services.treehouse.settings.PROBLEM_AGENT` on every machine.
 
 **Rolling the OS back doesn't roll treehouse's state back** (config migrations, drop-ins, records). Migrations

@@ -673,12 +673,13 @@ def plain(subject):
     return re.sub(r"^[^\w]+", "", subject).strip()
 
 
-def deliver(cfg, subject, text, page=None, level="normal", summary="", kind="routine"):
+def deliver(cfg, subject, text, page=None, level="normal", summary="", kind="routine", about=""):
     """Send a report or alert where the owner will see it, and never fail because email isn't set up:
       1. email, when MAIL_TO/SMTP are configured (and sending works)
       2. otherwise the owner's inbox (box msg; the Telegram bot pushes it when they linked Telegram), as a message
          from the box itself
       3. otherwise (no owner account, or the inbox refused) only the log (this unit's journal)
+    about: the alert this is about, for a message in everyday words (close_messages goes by it).
     The full text always goes to stdout too when it isn't emailed. Returns 'email', 'inbox' or 'log'."""
     if not sb.notify_now(cfg, plain(subject), text, kind):
         print(f"in the daily digest (NOTIFY=quiet): {subject}")
@@ -700,6 +701,9 @@ def deliver(cfg, subject, text, page=None, level="normal", summary="", kind="rou
             import sbmsg
             host = socket.gethostname()
             body = text if len(text) <= sbmsg.TEXT_MAX else text[:sbmsg.TEXT_MAX - 40] + "\n... (cut; full text in the log)"
+            if about:
+                sbmsg.deliver_system(owner.pw_name, subject, {"context": text, "via": "sharedbox-health", "alert": about}, level)
+                return "inbox"
             sbmsg.deliver_system(owner.pw_name, f"{host}: {plain(subject)}", {
                 "context": (summary or plain(subject))[:1500] + f"\n\nSent to the inbox because {why}.",
                 "report": body, "via": "sharedbox-health",
@@ -754,6 +758,60 @@ def cloudflare_usage(cfg):
     return out
 
 
+DOMAIN = os.path.join(sb.STATE_DIR, "domain.json")   # {"name", "checked", "expires"}
+DOMAIN_SOON = 10 * 86400   # registrars renew by themselves before this; what is left then won't
+
+
+def domain_problem(cfg, now=None, fetch=None):
+    """The public site's domain is about to run out (nobody paid). Asked once a day on the main machine, from the
+    registry itself (RDAP, found through IANA's list), which knows the domain already."""
+    import sbfed
+    import urllib.parse
+    now = now or time.time()
+    host = urllib.parse.urlsplit(str(cfg.get("PUBLIC_URL") or "")).hostname or ""
+    if host.count(".") < 1 or host.endswith(".ts.net") or sbfed.role(cfg) != "primary":
+        return []
+    st = sb.read_json(DOMAIN, {}) or {}
+    if st.get("host") != host or now - float(st.get("checked") or 0) > 86400:
+        name, ends = domain_ends(host, fetch or fetch_json)
+        st = {"host": host, "checked": int(now), "name": name or st.get("name"), "expires": ends or (
+            st.get("expires") if st.get("host") == host else 0)}
+        sb.write_json(DOMAIN, st, mode=0o600)
+    if not st.get("expires") or st["expires"] - now > DOMAIN_SOON:
+        return []
+    day = time.strftime("%Y-%m-%d", time.localtime(st["expires"]))
+    return [("red", f"the domain {st['name']} {'has run out' if st['expires'] < now else 'runs out'} ({day})")]
+
+
+def fetch_json(url):
+    import urllib.request
+    with urllib.request.urlopen(urllib.request.Request(url, headers={"Accept": "application/rdap+json, application/json"}),
+                                timeout=15) as r:
+        return json.loads(r.read(2 << 20))
+
+
+def domain_ends(host, fetch):
+    """(domain, when it runs out) from its registry, ("", 0) when that can't be found out."""
+    import datetime
+    try:
+        tlds = {t: urls for ts, urls in fetch("https://data.iana.org/rdap/dns.json")["services"] for t in ts}
+    except Exception:  # noqa: BLE001 - no network, another format: asked again tomorrow
+        return "", 0
+    parts = host.split(".")
+    for n in range(2, min(len(parts), 4) + 1):   # example.net, then example.co.uk
+        name = ".".join(parts[-n:])
+        urls = [u for u in tlds.get(parts[-1]) or [] if str(u).startswith("https://")]
+        if not urls:
+            return "", 0
+        try:
+            events = fetch(f"{urls[0].rstrip('/')}/domain/{name}").get("events") or []
+            ends = next(e["eventDate"] for e in events if e.get("eventAction") == "expiration")
+            return name, int(datetime.datetime.fromisoformat(ends.replace("Z", "+00:00")).timestamp())
+        except Exception:  # noqa: BLE001 - not the registered name, or the registry doesn't say
+            continue
+    return "", 0
+
+
 VOLATILE_ALERTS = ("disk almost full", "at this week's rate the disk fills", "Cloudflare usage")
 
 
@@ -774,8 +832,9 @@ def cmd_check(cfg, a):
     if stale and stale > 30:
         urgent.append(("red", "metrics sampling has stopped (no new sample for over 30 minutes)"))
     urgent += cloudflare_usage(cfg)
+    urgent += domain_problem(cfg)
     if a.send and sb.problem_agent(cfg):
-        note_problems(cfg, [m for _, m in urgent], g, time.time())
+        note_problems(cfg, for_agent(cfg, g, urgent, problems(cfg, g, [])), g, time.time(), findings + deep_findings(au))
         return
     state = sb.read_json(ALERT_STATE, {}) or {}
     now = time.time()
@@ -819,9 +878,40 @@ TOLD_GONE = 86400        # one that comes back within a day of going away is the
 REPORT = re.compile(r"weekly health:|daily digest:")   # messages that ask nothing of anyone
 
 
-def note_problems(cfg, alerts, g, now):
-    """The hourly check with the problem agent on: this machine's list of problems for the owner's agent, a message only
-    for a new emergency, and messages about what is over marked done."""
+ALONE = 2 * 3600         # nobody read this machine's list for this long: no agent can start, so this check tells the owner
+AGENT_TOO = re.compile(r"disk getting full|coding agent|the nightly security check of installed tools|no metrics recorded")
+
+
+def for_agent(cfg, g, urgent, probs):
+    """The alerts an agent gets: the urgent ones, and what until now only stood in a report: a failed service, tools that
+    don't update, a hole that an update closes. The security check's findings go separately (findings_seen)."""
+    out = [m for _, m in urgent if not m.startswith("security: ")]
+    out += [m for lvl, m in probs if lvl == "yellow" and AGENT_TOO.match(m)]
+    out += [f"failed service: {u}" for u in g["failed_units"] if not u.startswith("sharedbox-")]
+    own = sb.owner_account(cfg)
+    mine = {"machine", own.pw_name if own else ""}
+    v = sb.read_json(os.path.join(sb.STATE_DIR, "vulns.json"), {}) or {}
+    fixable = sorted({f["name"] for f in v.get("findings") or [] if f.get("severity") == "CRITICAL" and f.get("fixed")
+                      and not f.get("exploited") and "on Windows" not in str(f.get("summary"))
+                      and mine & {o for o, _ in f.get("used_by") or []}})
+    return out + [f"critical security holes in installed tools: {n} (`box vulns`)" for n in fixable]
+
+
+def deep_findings(au):
+    """What the weekly full audit found and is still so: the hourly check doesn't search the whole disk. Not what an audit
+    with older rules found: much of that is no finding any more."""
+    last = sb.read_json(sbaudit.LAST, {}) or {}
+    if last.get("rules") != sbaudit.RULES:
+        return []
+    have = {f["id"] for f in au.findings}
+    return [f for f in last.get("findings") or [] if f["id"] not in have and sbaudit.still_there(f)]
+
+
+def note_problems(cfg, alerts, g, now, findings=()):
+    """The hourly check with the problem agent on: this machine's list of problems for the owner's agent, and messages
+    about what is over marked done. Who tells the owner of an emergency: its agent, at once, when only a person can act;
+    the main machine's pass when no agent starts, or it fails (sbproblems.for_owner); this check as the last resort, when
+    that pass doesn't run (ALONE)."""
     import sbfed
     import sbproblems
     boxes = sb.boxes(cfg)
@@ -832,6 +922,7 @@ def note_problems(cfg, alerts, g, now):
     known = {p["key"]: p for p in (sb.read_json(sbproblems.LIST, {}) or {}).get("problems") or [] if sbproblems.valid(p)}
     seen = sbproblems.health_seen(alerts, me, own.pw_name if own else "", now,
                                   (g.get("last_boot") or {}).get("boot_ts") or 0, names)
+    seen += sbproblems.findings_seen(findings, now, me)
     seen += sbproblems.notes_seen(sb.read_issues(now - sbproblems.EVENT_DAYS * 86400), known, now, names)
     d = os.path.dirname(sbproblems.LIST)
     os.makedirs(d, mode=0o750, exist_ok=True)
@@ -841,34 +932,54 @@ def note_problems(cfg, alerts, g, now):
     sb.write_json(sbproblems.LIST, {"v": 1, "host": me, "ts": int(now),
                                     "problems": list(sbproblems.observe(known, seen, now).values())},
                   mode=0o640, owner=(0, gid) if os.geteuid() == 0 else None)
-    told = {k: v for k, v in (sb.read_json(TOLD, {}) or {}).items() if now - v["seen"] < TOLD_GONE}
+    told = sb.read_json(TOLD, {}) or {}
+    for v in told.values():
+        if now - v["seen"] >= TOLD_GONE and v.get("title"):   # over: the main machine's message about it is done
+            tell_main(cfg, v["title"], "", "", "", kind="over")
+    told = {k: v for k, v in told.items() if now - v["seen"] < TOLD_GONE}
     fresh = []
+    read = sb.read_json(os.path.join(own.pw_dir, sbproblems.SEEN_REL), {}) if own else {}
+    read = read.get("ts") if isinstance(read, dict) and isinstance(read.get("ts"), int) else 0
+    alerts = [m for m in alerts if not m.startswith("couldn't check")] \
+        + [f"signs of a break-in: {f['title']}" for f in findings if f["id"].split(":")[0] in sbproblems.BREAK_IN]
     for m in alerts:
-        if not sb.EMERGENCY_RE.search(m):
+        kind = (sbproblems.classify(m, me, "") or {}).get("kind", "")
+        kind = "break-in" if m.startswith("signs of a break-in: ") else kind
+        if kind not in sbproblems.URGENT or not (sb.EMERGENCY_RE.search(m) or kind in ("break-in", "domain")):
             continue
-        t = told.setdefault(alert_key(m), {"sent": 0})
+        t = told.setdefault(alert_key(m), {"sent": 0, "first": int(now)})
         t["seen"] = int(now)
-        if now - t["sent"] > TOLD_AGAIN:
+        lasted = now - t.get("first", now)
+        if lasted >= ALONE and now - read >= ALONE and now - t["sent"] > TOLD_AGAIN:
             t["sent"] = int(now)
-            fresh.append(m)
-    if fresh and not tell_main(cfg, me, fresh):
-        deliver(cfg, f"🔴 ALERT: {fresh[0]}" + (f" (+{len(fresh) - 1} more)" if len(fresh) > 1 else ""),
-                "\n".join(f"- {m}" for m in fresh), level="high", summary="\n".join(f"- {m}" for m in fresh),
-                kind="emergency")
+            fresh.append((m, kind, t["first"]))
+    for m, kind, first in fresh:   # one message each: every one has its own next step
+        title, text = sbproblems.plain(kind, me, "none")
+        key = sbproblems.key_of("break-in", me, next(f["id"].split(":")[0] for f in findings if f["title"] == m.partition(": ")[2])) \
+            if kind == "break-in" else sbproblems.classify(m, me, "")["key"]
+        if sbproblems.asked(key, now, first):   # the agent's own question about it is with the owner already
+            continue
+        if not tell_main(cfg, title, text, f"{alert_key(m)}:{int(now // 86400)}", key):
+            deliver(cfg, title, text, level="high", summary=text, kind="emergency", about=m)
+        else:
+            told[alert_key(m)]["title"] = title
     sb.write_json(TOLD, told, mode=0o600)
     sb.take_digest()   # routine things: nobody is sent them (the dashboard's events have them)
+    if any(q.get("state") == "waiting" for q in (sb.read_json(os.path.join(sb.STATE_DIR, "requests.json"), {}) or {}).get(
+            "requests") or []):   # its path unit only starts it for new ones (sbadminrequests.req_sweep)
+        subprocess.run(["systemctl", "start", "--no-block", "sharedbox-requests.service"], check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if own:
         close_messages(own.pw_name, {alert_key(m) for m in alerts} | set(told))
 
 
-def tell_main(cfg, me, fresh):
+def tell_main(cfg, title, text, aid, key, kind="health"):
     """An emergency on a machine that isn't the main one: to the main one's inbox, or the owner's phone when that one is
     dead (sharedbox-recovery). False: nobody took it, or this is the main machine."""
     import sbfed
     if sbfed.role(cfg) == "primary":
         return False
-    first = plain(fresh[0])
-    req = {"id": alert_key(fresh[0]), "title": f"{me}: {first}", "text": "\n".join(f"- {m}" for m in fresh)}
+    req = {"id": aid, "title": title, "text": text, "problem": key, "kind": kind}
     try:
         return subprocess.run([os.path.join(sb.LIB_DIR, "sharedbox-recovery"), "emergency"], input=json.dumps(req),
                               text=True, stdout=subprocess.DEVNULL, timeout=120).returncode == 0
@@ -888,6 +999,10 @@ def close_messages(owner, current, root=None, as_root=True):
         if m["id"] in done or m.get("from") != sbmsg.SYSTEM_SENDER or brief.get("via") != "sharedbox-health":
             continue
         lines = re.findall(r"^- (.+)$", str(brief.get("context") or ""), re.M)
+        if brief.get("alert"):
+            if alert_key(str(brief["alert"])) not in current:
+                over.append(m["id"])
+            continue
         still = [ln for ln in lines if alert_key(ln) in current and "the box restarted by itself" not in ln]
         if REPORT.search(str(m.get("title"))) or "ALERT:" in str(m.get("title")) and lines and not still:
             over.append(m["id"])

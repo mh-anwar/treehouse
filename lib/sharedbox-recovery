@@ -72,6 +72,7 @@ MAINT_OTHERS_JSON = os.path.join(STATE, "maintenance-others.json")  # marks set 
 MAINT_VIEW_JSON = os.path.join(STATE, "maintenance-view.json")  # {machine: until} quiet now (net-guard reads it)
 ALERTS = os.path.join(STATE, "alerts")
 CARD = "/etc/sharedbox/emergency/telegram.json"  # lib/sbemergency.py: only on the standby
+AGENT_FIRST_S = 80 * 60   # with the problem agent on: how long an agent tries before the owner hears a machine is down
 PHONE_BACK_S = 300  # back this long before the message about it says so
 LKG = os.path.join(STATE, "last-good")          # 0700: the last known good network/ssh/firewall config
 GENERIC_DIR = "/boot/treehouse"
@@ -829,6 +830,14 @@ def alert(cfg, kind, title, text, level="high", about=None, aid=None, relay=True
     alerts_dir(cfg)
     write_json(path, recd, mode=0o640)
     event("recovery_alert", what=kind, about=about, title=title[:120], level=recd["level"])
+    if for_agents(cfg, recd):
+        return agent_alert(cfg, recd, forward=relay, background=bool(frm and frm != name))
+    if sb is not None and sb.problem_agent(cfg) and kind in AGENT_KINDS:   # agents tried for days: now in everyday words
+        what = "may not start again after its next restart" if kind == "boot-check" else "keeps having trouble starting" \
+            if kind == "fallback-boot" else "keeps having the same trouble"
+        title = f"{about} {what}"
+        return deliver_once(cfg, dict(recd, title=title), title, f"{title}. Agents tried for {AGENT_DAYS} days and couldn't fix "
+                            f"it. Tell any agent: what does {about} need from me?", about, forward=relay)
     if inbox_only:
         return deliver_once(cfg, recd, title, text, about, forward=relay, background=bool(frm and frm != name))
     where = []
@@ -857,6 +866,39 @@ def alert(cfg, kind, title, text, level="high", about=None, aid=None, relay=True
             if r.get("ok"):
                 where.append(f"relay:{peer}")
     log(f"alert: {title} -> {', '.join(where) or 'log only'}")
+    return where
+
+
+AGENT_KINDS = ("fallback-boot", "boot-check", "heal", "gate-error", "restart-held", "recovery-login")
+AGENT_DAYS = 3   # an agent gets this many days for one that comes back every day; then the owner hears
+
+
+def for_agents(cfg, recd):
+    """With the problem agent on, trouble a machine can still be reached with goes to the agent's "Machine trouble"
+    thread and to nobody's inbox. A recovery login is only kept (here and on the main machine): machines repair each
+    other that way. What comes back every day has beaten the agent, and is for the owner after all."""
+    if sb is None or not sb.problem_agent(cfg) or recd["kind"] not in AGENT_KINDS + ("agent-down",):
+        return False
+    if recd["kind"] == "agent-down":
+        return True
+    days = set()
+    for f in glob.glob(os.path.join(ALERTS, "*.json")):
+        a = read_json(f)
+        if (a.get("kind"), a.get("about")) == (recd["kind"], recd["about"]) and 0 <= recd["ts"] - int(a.get("ts") or 0) \
+                < (AGENT_DAYS + 1) * 86400:
+            days.add(int(a["ts"]) // 86400)
+    return recd["kind"] == "recovery-login" or len(days) <= AGENT_DAYS
+
+
+def agent_alert(cfg, recd, forward=True, background=False):
+    """To one agent thread: on the main machine when that isn't the one in trouble and it answers, else here."""
+    main = main_machine(cfg)
+    if forward and main and main not in (me(cfg), recd["about"]) and ask(cfg, main, "alert", recd, timeout=20).get("ok"):
+        where = [f"agent:{main}"]
+    else:
+        pw = owner_pw(cfg)
+        where = t3_alert(pw, background) if pw is not None and recd["kind"] != "recovery-login" else []
+    log(f"alert: {recd['title']} -> {', '.join(where) or 'kept'}")
     return where
 
 
@@ -936,23 +978,24 @@ def phone(cfg, recd, title, text, about):
 def phone_say(cfg, kind, title, text, about):
     import sbemergency
     key = about if kind != "health" else f"{about} {title}"[:120]   # down or overdue: the same outage
-    if kind != "health":   # a phone gets what happened and what to do; the diagnosis is for the agent and the log
+    if kind != "health" and "Press its power button" not in text:   # a phone gets what happened and what to do; the diagnosis is for the agent and the log
         text = text.split("\n\n")[0] + "\n\nIt didn't come back by itself. Please check that it has power and network."
     return sbemergency.Phone().say(key, f"{title}\n\n{text}")
 
 
-def close_down_messages(owner, about):
+def close_down_messages(owner, about, title=None):
     """The machine is back: the messages that said it was down are done, instead of one more message. Only those: a
-    sign-in over recovery SSH or a failing disk there is still news."""
+    sign-in over recovery SSH or a failing disk there is still news. title: the message with this title instead."""
     import sbmsg
     root = sbmsg.mail_root()
     done = sbmsg.root_done(owner, root)
+    start = title[:50] if title else (f"{about} is down", f"{about} is off", f"{about} didn't come back")
     over = []
     for m in sbmsg.list_dir(os.path.join(root, owner)):
         b = m.get("brief") if isinstance(m.get("brief"), dict) else {}
         if m["id"] not in done and m.get("from") == sbmsg.SYSTEM_SENDER and b.get("via") == "sharedbox-recovery" \
                 and b.get("machine") == about \
-                and str(m.get("title")).startswith((f"{about} is down", f"{about} didn't come back")):
+                and str(m.get("title")).startswith(start):
             over.append(m["id"])
     if over:
         sbmsg.mark_done(owner, over[:200], root=root)
@@ -976,7 +1019,13 @@ def cmd_emergency(cfg, a):
     if not main or main == me(cfg) or not req.get("title"):
         sys.exit(1)
     recd = {"id": str(req.get("id") or "")[:100], "ts": int(time.time()), "kind": "health", "level": "critical",
-            "title": str(req["title"])[:200], "text": str(req.get("text") or "")[:3000], "from": me(cfg), "about": me(cfg)}
+            "title": str(req["title"])[:200], "text": str(req.get("text") or "")[:3000], "from": me(cfg), "about": me(cfg),
+            "problem": str(req.get("problem") or "")[:16]}
+    if req.get("kind") == "decision":   # a question, never worth the phone: it can wait for the main machine
+        recd.update(kind="decision", level="high")
+    if req.get("kind") == "over":   # an emergency that ended: its message on the main machine is done
+        ask(cfg, main, "alert", dict(recd, kind="over"), timeout=20)
+        return
     if ask(cfg, main, "alert", dict(recd, inbox_only=True), timeout=20).get("ok") \
             or phone(cfg, recd, recd["title"], recd["text"], me(cfg)).get("ok"):
         return
@@ -1234,7 +1283,10 @@ WAITING_TOLD_JSON = os.path.join(STATE, "waiting-told.json")
 
 def tell_waiting(cfg, now):
     """The main machine, once a day between 9 and 21: what waited WAIT_NIGHTS nights on any machine, in one message to
-    the owner, and again after a week at the earliest. It doesn't depend on NOTIFY: nothing else would say it."""
+    the owner, and again after a week at the earliest. It doesn't depend on NOTIFY: nothing else would say it. With the
+    problem agent on an agent gets it instead, as a finding of the security check (sbaudit: "waiting")."""
+    if sb is not None and sb.problem_agent(cfg):
+        return
     hour = time.localtime(now).tm_hour
     st = read_json(WAITING_TOLD_JSON)
     if not 9 <= hour < 21 or now - int(st.get("looked") or 0) < 20 * 3600 or now - int(st.get("told") or 0) < rec.WAIT_AGAIN_S:
@@ -2733,8 +2785,23 @@ def cmd_watch(cfg, a):
                                     "off_on_purpose": False}, now, alert_after)
         if not v or p.get("alerted"):
             continue
+        agent = sb is not None and sb.problem_agent(cfg) and main_machine(cfg) not in (peer, "")
+        if agent and not p.get("agent_ts"):   # an agent first; the owner when it's still away AGENT_FIRST_S later
+            p["agent_ts"] = int(now)
+            if reporter == name:
+                alert(cfg, "agent-down", f"{peer} is down", v[1] + ".", level="high", about=peer,
+                      aid=f"agent-down:{peer}:{int(p['offline_since'])}")
+        if agent and now - p["agent_ts"] < AGENT_FIRST_S:
+            continue
         p["alerted"] = int(now)  # one alert per outage, whichever machine sends it
         if reporter != name:
+            continue
+        if sb is not None and sb.problem_agent(cfg):
+            alert(cfg, v[0], f"{peer} is off", f"{peer} went off at {rec.hm(p['offline_since'])} and didn't come back by itself"
+                  + (", and an agent couldn't bring it back" if agent else "") + ". Press its power button, and check that "
+                  "its power and network cables are in.", level="critical", about=peer,
+                  aid=f"{v[0]}:{peer}:{int(p['offline_since'])}", inbox_only=True)
+            p["alert_sent"] = int(now)
             continue
         lines = [v[1] + "."]
         if p.get("repair_note"):
@@ -2839,6 +2906,15 @@ def cmd_peer_op(cfg, a):
             print(json.dumps(phone_say(cfg, kind, rec.defang(title), rec.defang(text), about) if kind in PHONE_KINDS
                              else {"ok": False, "error": "bad request"}))
             return
+        if args.get("kind") == "over":
+            pw = owner_pw(cfg)
+            print(json.dumps({"ok": True, "where": close_down_messages(pw.pw_name, about, title) if pw and title else []}))
+            return
+        if args.get("problem") and args.get("kind") == "health":
+            import sbproblems
+            if sbproblems.asked(str(args["problem"]), time.time()):   # an agent's question about it is with the owner
+                print(json.dumps({"ok": True, "where": ["asked"]}))
+                return
         if not relay_allowed(frm):
             print(json.dumps({"ok": False, "error": "too many alerts from this machine this hour"}))
             return

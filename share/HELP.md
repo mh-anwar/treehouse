@@ -342,7 +342,9 @@ account. SSH goes through the public site (Cloudflare), so the laptop needs no T
 - Anything else (a config change, a device group like kvm, a higher process limit): `box request "<plain words>"`,
   with what you need and why. The request agent reads it within minutes: it makes reasonable changes that affect
   only you, says when something is already set up, declines what would touch the machine's security or other
-  people (with what to do instead), and passes the rest to the owner. It never grants admin rights.
+  people (with what to do instead), and passes the rest to the owner. It never grants admin rights. While `box problems`
+  is on, the owner is asked only about money, a friend's access, deleting something or a real risk; anything else the
+  agent settles itself, and what didn't work is tried again three times within a day and a half.
 - `box request status` lists yours with their state. When it's answered, `box status` shows it.
 - Something about the machine itself slowed you down or broke: `box issue "<what> | <workaround> | <cost>"` (not
   for bugs in the user's code). `box issues` lists what this account logged. The user can turn these notes off:
@@ -905,7 +907,12 @@ problem; it fixes the machine's settings (with a way back) or treehouse itself (
 The owner gets a message only for an emergency, or for a decision only they can make. No weekly report, no digest, no
 "restarted by itself", and messages about something that is over are marked done.
 - `box problems`: needs you, being worked on, waiting, done lately; `--json`. `box status` has one line about it.
-- At most 3 threads a day over all machines; the same problem at most once a week, in the same thread, 3 times in all.
+- What the security check finds goes there too, one problem per cause. An emergency (a full or failing disk, no backup
+  for a day, a hole being attacked, signs of a break-in) is first in line. Its agent asks the owner at once when only a
+  person can act. The owner also hears when no agent could start for an hour, or the agent failed or gave up.
+- A machine that is off gets an agent first; the owner hears after two hours. Package requests are decided by an agent
+  (`box help requests`): the owner is asked only about money, a friend's access, deleting something or a real risk.
+- At most 3 threads a day over all machines, and 3 more for emergencies; the same problem at most once a week, in the same thread, 3 times in all.
 - `box problems start KEY`: start one now, also on a machine that has the problem (on the main machine; the owner asked).
 - For the agent in the thread: `box problems done KEY "one sentence" --result fixed|not-ours|needs-owner`, and at most
   once per problem `box problems ask KEY "one question"`. Its rules: `~/.local/share/treehouse/crash-review/PROBLEMS.md`.

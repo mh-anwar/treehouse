@@ -62,6 +62,21 @@ class Grouping(unittest.TestCase):
                  for m, r in (("birchbox", rows), ("oakbox", there))}
         self.assertEqual(sorted(len(p["events"]) for p in P.merge(lists).values()), [1, 3])
 
+    def test_the_same_odd_exit_code_is_the_same_thing(self):
+        rows = [note("heavy -- CMD in a background shell exits 147 with no output | ran without it | 15 min", NOW, "a"),
+                note("the check queue pauses a job; a caller of heavy with job control returns 147 at once", NOW, "b"),
+                note("tests fail with exit code 1 on heavy load", NOW, "c")]
+        self.assertEqual(sorted(len(p["events"]) for p in P.observe({}, P.notes_seen(rows, {}, NOW), NOW).values()), [1, 2])
+
+    def test_security_findings_are_one_problem_per_cause(self):
+        f = [{"id": f"suidnew:/srv/a{i}:0:4755", "sev": "medium", "title": f"new setuid/setgid binary: /srv/a{i}"} for i in range(16)]
+        f += [{"id": "worldw:/opt/x", "sev": "high", "title": "world-writable system path: /opt/x", "fix": "chmod o-w /opt/x"},
+              {"id": "sysctl:x", "sev": "low", "title": "x"}, {"id": "exposed:x", "sev": "info", "title": "x"}]
+        for some in (f, f[7:]):   # another count is the same problem
+            got = P.observe({}, P.findings_seen(some, NOW), NOW)
+            self.assertEqual([p["kind"] for p in got.values()], ["security"] * 2)
+            self.assertEqual(set(got), set(P.observe({}, P.findings_seen(f, NOW), NOW)))
+
     def test_a_group_keeps_its_key_as_notes_come_and_go(self):
         first = P.observe({}, P.notes_seen([note("old node version breaks the package build")], {}, NOW), NOW)
         later = P.observe(first, P.notes_seen([note("package build breaks with an old node version", NOW + DAY)], first,
@@ -80,9 +95,22 @@ class Limits(unittest.TestCase):
             self.assertEqual(bool(P.plan(m, [], t + HOUR)), i == 2, i)
 
     def test_a_state_must_last_two_checks(self):
-        m = P.merge({"birchbox": list(P.observe({}, seen([BACKUPS]), NOW).values())})
+        unit = "failed service: smartd.service"
+        m = P.merge({"birchbox": list(P.observe({}, seen([unit]), NOW).values())})
         self.assertEqual(P.plan(m, [], NOW), "")
-        self.assertTrue(P.plan(P.merge({"birchbox": lasting(BACKUPS)}), [], NOW))
+        self.assertTrue(P.plan(P.merge({"birchbox": lasting(unit)}), [], NOW))
+        failed = "treehouse's update failed: no space"   # whoever is updating gets longer
+        self.assertEqual(P.plan(P.merge({"birchbox": lasting(failed)}), [], NOW), "")
+        self.assertTrue(P.plan(P.merge({"birchbox": lasting(failed, since=NOW - 7 * HOUR)}), [], NOW))
+
+    def test_an_emergency_goes_first_at_once_and_has_threads_of_its_own(self):
+        small = {f"m{i}": lasting(f"failed service: {w}.service", f"m{i}") for i, w in enumerate(("alpha", "bravo", "delta", "echo"))}
+        new = list(P.observe({}, seen([BACKUPS]), NOW).values())
+        m = P.merge(dict(small, birchbox=new))
+        self.assertEqual(m[P.plan(m, [], NOW)]["kind"], "backups")
+        busy = [{"key": k, "ts": NOW} for k, p in m.items() if p["kind"] == "unit"][:3]
+        self.assertEqual(m[P.plan(m, busy, NOW)]["kind"], "backups")
+        self.assertEqual(P.plan(m, busy + [{"key": new[0]["key"], "ts": NOW}], NOW), "")
 
     def test_three_threads_a_day_over_all_machines(self):
         lists = {f"m{i}": lasting(FULL, f"m{i}") for i in range(6)}
@@ -110,9 +138,12 @@ class Limits(unittest.TestCase):
         key = P.plan(m, [], NOW)
         self.assertEqual(P.plan(m, [{"key": key, "ts": NOW - 30 * DAY, "result": "needs-owner"}], NOW), "")
 
-    def test_never_on_a_machine_that_has_it(self):
+    def test_a_machine_with_it_comes_last_and_one_with_a_bad_disk_never(self):
         p = next(iter(P.merge({"birchbox": lasting(BACKUPS)}).values()))
-        self.assertEqual(P.machines_for(p, {"birchbox": 20.0, "oakbox": 1.0, "elmbox": 4.0}), ["elmbox", "oakbox"])
+        room = {"birchbox": 20.0, "oakbox": 1.0, "elmbox": 4.0}
+        self.assertEqual(P.machines_for(p, room), ["elmbox", "oakbox", "birchbox"])
+        p = next(iter(P.merge({"birchbox": lasting(FULL)}).values()))
+        self.assertEqual(P.machines_for(p, room), ["elmbox", "oakbox"])
         self.assertEqual(P.machines_for(p, {"birchbox": 20.0}), [])
 
 
@@ -187,9 +218,10 @@ class Health(unittest.TestCase):
         loader.exec_module(self.h)
         self.h.TOLD = os.path.join(d, "told.json")
         self.sent, self.closed, self.issues = [], [], []
-        self.h.deliver = lambda cfg, subject, text, **kw: self.sent.append((subject, kw["kind"]))
+        self.h.deliver = lambda cfg, subject, text, **kw: self.sent.append((text, kw["kind"]))
         self.h.close_messages = lambda owner, current: self.closed.append(current)
-        me = types.SimpleNamespace(pw_name="ada", pw_gid=os.getgid(), pw_uid=os.getuid())
+        me = types.SimpleNamespace(pw_name="ada", pw_gid=os.getgid(), pw_uid=os.getuid(), pw_dir=d)
+        self.home = d
         for obj, name, value in ((P, "LIST", os.path.join(d, "p", "list.json")), (sb, "DIGEST", os.path.join(d, "digest")),
                                  (sb, "owner_account", lambda cfg: me), (sb, "read_issues", lambda since: self.issues)):
             self.addCleanup(setattr, obj, name, getattr(obj, name))
@@ -206,10 +238,93 @@ class Health(unittest.TestCase):
         self.assertEqual(os.stat(P.LIST).st_mode & 0o777, 0o640)
         self.assertTrue(self.check([], NOW + HOUR)["backups"]["closed"])
 
-    def test_an_emergency_is_said_once_while_it_flaps(self):
+    def read_by_the_main_machine(self, now):
+        path = os.path.join(self.home, P.SEEN_REL)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            json.dump({"ts": now}, f)
+
+    def test_while_the_main_machine_reads_the_list_this_check_says_nothing(self):
         for h in range(48):
-            self.check([FULL] if h % 3 else [], NOW + h * HOUR)
+            self.read_by_the_main_machine(NOW + h * HOUR - 600)
+            self.check([FULL], NOW + h * HOUR)
+        self.assertEqual(self.sent, [])
+
+    def test_when_nobody_reads_the_list_the_owner_hears_within_two_hours_once_in_everyday_words(self):
+        self.read_by_the_main_machine(NOW - 60)   # then never again
+        for h in range(48):
+            self.check([FULL] if h % 3 != 1 else [], NOW + h * HOUR)
+            self.assertEqual(len(self.sent), h >= 2, h)
         self.assertEqual([k for _, k in self.sent], ["emergency"])
+        self.assertIn("almost out of disk space", self.sent[0][0])
+        self.assertNotRegex(self.sent[0][0], r"`|sudo|/|%")
+
+    def test_no_message_when_the_agent_asked_already(self):
+        path = os.path.join(tempfile.mkdtemp(), "asked.json")   # and nobody reads the list
+        with mock.patch.object(P, "ASKED", path), mock.patch.object(self.h.socket, "gethostname", lambda: "birchbox"), \
+                mock.patch.object(sb, "boxes", lambda cfg: {}):
+            with open(path, "w") as f:
+                json.dump({seen([FULL])[0]["key"]: NOW}, f)
+            for h in range(20):
+                self.check([FULL], NOW + h * HOUR)
+        self.assertEqual(self.sent, [])
+
+    def test_findings_saved_under_older_rules_start_nothing(self):
+        path = os.path.join(self.home, "last.json")
+        finding = {"id": "suidnew:/old-os/usr/bin/su:0:4755", "sev": "medium", "title": "new setuid/setgid binary: /old-os/usr/bin/su"}
+        now = types.SimpleNamespace(findings=[])
+        with mock.patch.object(self.h.sbaudit, "LAST", path), mock.patch.object(self.h.sbaudit, "still_there", lambda f: True):
+            for rules, want in ((None, 0), (self.h.sbaudit.RULES, 1)):
+                sb.write_json(path, {"ts": 1, "rules": rules, "findings": [finding]})
+                self.assertEqual(len(self.h.deep_findings(now)), want)
+
+    def test_a_break_in_is_urgent_and_a_false_alarm_is_not_sent(self):
+        found = [{"id": "revshell:ada:bash", "sev": "high", "title": "shell with its input wired to a TCP connection (reverse shell)"}]
+        for h in range(4):
+            self.h.note_problems(self.cfg, [], {}, NOW + h * HOUR, found)
+        self.assertEqual([k for _, k in self.sent], ["emergency"])
+        self.assertIn("someone broke in", self.sent[0][0])
+        p = [q for q in sb.read_json(P.LIST, {})["problems"] if q["kind"] == "break-in"]
+        m = P.merge({"birchbox": p})
+        key = P.plan(m, [], NOW + 3 * HOUR)
+        self.assertEqual(m[key]["kind"], "break-in")
+        self.assertEqual(P.machines_for(m[key], {"birchbox": 9.0, "oakbox": 1.0}), ["oakbox"])
+        done = [{"key": key, "ts": NOW + HOUR, "result": "nothing", "done": NOW + HOUR}]
+        self.assertEqual((P.for_owner(m, done, NOW + 9 * HOUR), P.plan(m, done, NOW + 9 * DAY)), ([], ""))
+
+    def test_a_domain_nobody_renews_is_told_from_the_registry(self):
+        asked = []
+
+        def fetch(url, ends=NOW + 5 * DAY):
+            asked.append(url)
+            if "iana" in url:
+                return {"services": [[["net"], ["https://rdap.example/"]]]}
+            if not url.endswith("/example.net"):
+                raise OSError("404")
+            return {"events": [{"eventAction": "expiration", "eventDate": self.h.time.strftime("%Y-%m-%dT%H:%M:%SZ", self.h.time.gmtime(ends))}]}
+        cfg = dict(sb.DEFAULTS, PUBLIC_URL="https://box.example.net", BOX_ROLE="primary")
+        with mock.patch.object(self.h, "DOMAIN", os.path.join(self.home, "domain.json")):
+            got = self.h.domain_problem(cfg, NOW, fetch)
+            self.assertRegex(got[0][1], r"^the domain example\.net runs out")
+            self.h.domain_problem(cfg, NOW + HOUR, fetch)
+            self.assertEqual(len(asked), 2)                       # once a day
+            self.assertEqual(self.h.domain_problem(cfg, NOW + 2 * DAY, lambda u: fetch(u, NOW + 300 * DAY)), [])
+            self.assertEqual(self.h.domain_problem(dict(cfg, BOX_ROLE="secondary"), NOW, fetch), [])
+        self.assertEqual(P.classify(got[0][1], "birchbox", "ada")["kind"], "domain")
+
+    def test_what_only_stood_in_a_report_goes_to_an_agent(self):
+        g = {"failed_units": ["smartd.service", "sharedbox-web.service"]}
+        probs = [("yellow", "coding agent update failed: x"), ("yellow", "CPU hit 94°C"), ("yellow", "3 medium security finding(s)")]
+        with mock.patch.object(sb, "STATE_DIR", tempfile.mkdtemp()):
+            with open(os.path.join(sb.STATE_DIR, "vulns.json"), "w") as f:
+                json.dump({"findings": [dict({"name": n, "severity": "CRITICAL", "fixed": ["2"], "used_by": [[who, "x"]]}, **k)
+                                        for n, who, k in (("libmine", "ada", {}), ("libfriend", "bob", {}),
+                                                          ("libwin", "ada", {"summary": "Command injection on Windows"}),
+                                                          ("libnofix", "machine", {"fixed": []}))]}, f)
+            got = self.h.for_agent(self.cfg, g, [("red", BACKUPS), ("red", "security: x")], probs)
+        self.assertEqual(got, [BACKUPS, "coding agent update failed: x", "failed service: smartd.service",
+                               "critical security holes in installed tools: libmine (`box vulns`)"])
+        self.assertNotIn(None, [P.classify(m, "birchbox", "ada") for m in got])
 
     def test_off_is_the_default(self):
         self.assertFalse(sb.problem_agent(sb.DEFAULTS))
