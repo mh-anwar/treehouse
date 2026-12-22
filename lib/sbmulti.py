@@ -428,8 +428,9 @@ def mirror_rel(host, root):
 def rsync_argv(root, is_git, dest, rel, with_git=False):
     """rsync the project to dest:~/rel. Git projects: .gitignore files are the filter (dir-merge, so nested ones
     count) and --delete removes what was deleted here; ignored things on the far side (its node_modules, build
-    outputs) are excluded and so never deleted. -z: the machines may talk over Wi-Fi."""
-    argv = ["rsync", "-az", "--delete", "--mkpath", "-e", shlex.join(["ssh", *SSH_OPTS])]
+    outputs) are excluded and so never deleted. -z: the machines may talk over Wi-Fi. --modify-window=-1: times to the
+    nanosecond; by default a file saved again in the same second at the same size counts as unchanged."""
+    argv = ["rsync", "-az", "--modify-window=-1", "--delete", "--mkpath", "-e", shlex.join(["ssh", *SSH_OPTS])]
     if is_git:
         argv += ["--filter=:- .gitignore"]
         if not with_git:
