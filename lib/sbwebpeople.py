@@ -197,12 +197,13 @@ def telegram_setup_section(tg, tok, base, slot=None):
         body = (f"<p style='margin-top:0'><span class='dot ok'></span><b>On</b> as "
                 f"<a href='https://t.me/{e(tg.get('bot') or '')}' target='_blank' rel='noopener'>@{e(tg.get('bot') or '')}</a>. "
                 "Each person connects their own phone from their Account tab (Phone alerts).</p>"
-                "<p class='sub'>To use a different bot, paste its token below (<a href='https://core.telegram.org/"
-                "bots/tutorial#obtain-your-bot-token' target='_blank' rel='noopener'>how to get one</a>).</p>"
-                + ask(portal_btn(tok, base), "telegram-setup", "Turn off Telegram",
+                "<div class='acts'>" + ask(portal_btn(tok, base), "telegram-setup", "Turn off Telegram",
                       "Nobody on this machine gets phone alerts until it's on again. Everyone's phone connections "
                       "are kept and work again when you turn it back on.", "",
-                      "<input type='hidden' name='op' value='off'>", go="Turn it off for everyone"))
+                      "<input type='hidden' name='op' value='off'>", go="Turn it off for everyone")
+                + "<details class='sdet'><summary class='btn sm secondary'>Use a different bot</summary><div class='sdb'>"
+                "<div class='sub'>Paste its token (<a href='https://core.telegram.org/bots/tutorial#obtain-your-bot-token' "
+                "target='_blank' rel='noopener'>how to get one</a>).</div>")
     else:
         body = ("<p style='margin-top:0'><span class='dot'></span><b>Off</b>. With it on, people get their messages on "
                 "their phone, and can set their status or ask where someone is by texting the bot.</p><ol class='steps'>"
@@ -218,7 +219,16 @@ def telegram_setup_section(tg, tok, base, slot=None):
             + f"<form method='post' action='{base}/me' class='inv'>{hidden(tok, action='telegram-setup')}"
             "<input type='password' name='tgtoken' required autocomplete='off' placeholder='token from BotFather' "
             "aria-label='Bot token from BotFather'><button class='sm'>"
-            + ("Switch to this bot" if tg.get("ready") else "Turn on Telegram") + "</button></form></section></div>")
+            + ("Switch to this bot" if tg.get("ready") else "Turn on Telegram") + "</button></form>"
+            + ("</div></details></div>" if tg.get("ready") else "") + "</section></div>")
+
+
+def day(text):
+    """A YYYY-MM-DD date the way the rest of the site writes it (Nov 19)."""
+    try:
+        return time.strftime("%b %-d", time.strptime(str(text)[:10], "%Y-%m-%d"))
+    except ValueError:
+        return str(text)
 
 
 def team_section(team, names, tok, base, slot=None):
@@ -236,7 +246,7 @@ def team_section(team, names, tok, base, slot=None):
                "in your app. You can remove their access any time.</p>")
     if grants:
         out.append("<ul class='rows'>" + "".join(
-            f"<li><span class='k'>{e(nm(g['to']))}</span><span class='d'>has access" + (f" since {e(g['since'])}" if g.get("since") else "")
+            f"<li><span class='k'>{e(nm(g['to']))}</span><span class='d'>has access" + (f" since {e(day(g['since']))}" if g.get("since") else "")
             + (f" · last used {e(g['last'])}" if g.get("last") else "") + "</span><span class='a'>"
             f"<form method='post' action='{base}/me' style='display:inline'>{hidden(tok, action='team', op='revoke', to=g['to'])}"
             "<button class='sm danger'>Remove access</button></form></span></li>" for g in grants) + "</ul>")

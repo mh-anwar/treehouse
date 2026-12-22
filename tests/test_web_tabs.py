@@ -249,6 +249,8 @@ class Antigravity(unittest.TestCase):
         page = sbwebaccount.ai_accounts_section({"box": "here", "boxes": {}}, {"antigravity": {"ok": False}}, btn, "tok", "/_box")
         self.assertIn("Google Gemini", page)
         self.assertIn("Sign in to Google Gemini on", page)
+        self.assertNotIn("T3 keeps its own sign-in", page)  # only once there is a sign-in to use in T3
+        page = sbwebaccount.ai_accounts_section({"box": "here", "boxes": {}}, {"antigravity": {"ok": True}}, btn, "tok", "/_box")
         self.assertIn("T3 keeps its own sign-in", page)
         rows = sbwebaccount.owner_login_rows({"accounts": {"gh": "octo"}}, {"claude": {"ok": True}, "gh": {"ok": True}}, btn)
         self.assertEqual([r[0] for r in rows], ["GitHub"])  # Claude/ChatGPT/Google: the per-machine table

@@ -331,7 +331,7 @@ class Card(unittest.TestCase):
         self.assertIn("left alone", out)
         self.assertEqual(out.count(">Stop syncing<"), 2)
         self.assertIn("copies already there are kept", out)
-        self.assertEqual(out.count("Sync to all my machines"), 1)
+        self.assertEqual(out.count(">Sync to all my machines<"), 1)
         self.assertIn("1 project not on GitHub yet", out)
         self.assertNotIn("<bad>", out)
         self.assertIn("name=\"op\" value=\"off\"", out)

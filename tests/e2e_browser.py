@@ -269,7 +269,7 @@ ACCOUNTS = {  # what `box _portal status` would say for each account
 PROJECTS = {  # what `box _portal status` says under "projects" (lib/sbprojects.py summary), per account
     "alice": {"ok": True, "every": 1800, "last_sync": NOW - 300, "missing": [],
               "boxes": {"oakbox": {"last_sync": NOW - 300, "error": ""},
-                        "elmbox": {"last_sync": NOW - 300, "error": "Not connected yet. Your boxes connect to each other by themselves within a few minutes; if this stays for a day, the owner can fix it."}},
+                        "elmbox": {"last_sync": NOW - 300, "error": "Not connected yet. Your machines connect to each other by themselves within a few minutes; if this stays for a day, the owner can fix it."}},
               "projects": [
                   {"name": "blog", "url": "https://github.com/alice/blog.git", "available": True, "why": "",
                    "everywhere": True, "boxes": {"oakbox": {"state": "current", "note": "", "t3": True},
@@ -1619,6 +1619,7 @@ def boxes_card(browser):
             fail("alice", where, "a friend sees Turn on / Turn off")
         # her per-machine AI accounts: a different Claude account on oakbox, and Sign in there
         s.page.goto(url("/_box/me?tab=account"))
+        s.page.evaluate("document.querySelectorAll('#accounts details.sdet').forEach(d => d.open = true)")
         acct = s.page.locator("#accounts").inner_text() if s.page.locator("#accounts").count() else ""
         for m in ("alice@example.com", "alice.work@example.com", "Its own account", "Not connected yet"):
             if m not in acct:
@@ -2007,6 +2008,40 @@ def keyboard(browser):
     s.close()
 
 
+def folded_forms(browser):
+    """The forms behind a button on Settings and Account: closed on arrival, open by keyboard, and still open with what
+    went wrong when the answer is no."""
+    s = Session(browser, "owner", "tok-owner", width=390)
+    page = s.page
+    page.goto(url("/_box/me?tab=settings"))
+    where = "hackathon form"
+    until = page.locator("#hk-until")
+    if until.is_visible():
+        fail("owner", where, "open on arrival")
+    page.locator("#hackathon summary", has_text="Set it up").focus()
+    page.keyboard.press("Enter")
+    until.fill("2020-01-01T10:00")
+    press(page, page.locator("#hackathon button", has_text="Turn on hackathon mode"))
+    if not stayed(page) or not page.locator("#hackathon [data-out] .note.bad").count() or not until.is_visible():
+        fail("owner", where, "a refused time doesn't keep the form open with the reason")
+    said = page.locator("#hackathon [data-out]").inner_text()
+    if "--" in said:
+        fail("owner", where, f"shows a command's own words: {said!r}")
+    if page.locator("#telegram-setup input[name=tgtoken]").is_visible():
+        fail("owner", "Telegram bot", "asks for a new token though the bot works")
+    s.drain(where)
+    page.goto(url("/_box/me?tab=account"))
+    where = "AI accounts"
+    if page.locator("#accounts select").first.is_visible():
+        fail("owner", where, "the subscription choices are open on arrival")
+    page.locator("#accounts summary", has_text="Change").first.focus()
+    page.keyboard.press("Enter")
+    if not page.locator("#accounts select").first.is_visible():
+        fail("owner", where, "Change doesn't open with Enter")
+    s.drain(where)
+    s.close()
+
+
 def usage_page(browser):
     """The owner's Usage page on the Tailscale address: fits a phone, fills in, and says so when the machine stops
     answering."""
@@ -2050,6 +2085,7 @@ def main():
         tailnet_view()
         usage_page(browser)
         keyboard(browser)
+        folded_forms(browser)
         boxes_card(browser)
         servers_tab(browser)
         running_card(browser)

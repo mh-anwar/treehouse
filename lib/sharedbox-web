@@ -369,6 +369,8 @@ class Handler(BaseHTTPRequestHandler):
             elif op != "off":
                 return refuse("unknown action", "hackathon")
             res = root("hackathon", **kw)
+            if str(res.get("error") or "").startswith("--until"):  # root's words are for the command
+                res = dict(res, error="Pick an end time that hasn't passed yet, at most 7 days from now.")
             if res.get("ok"):
                 res = dict(res, message="Hackathon mode is on." if res.get("active") else "Hackathon mode is off.")
             return answer(res, _view="hackathon")

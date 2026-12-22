@@ -84,6 +84,11 @@ def ai_accounts_section(st, logins, btn, tok, base, slot=None):
         return out
     groups = {k: groups_of(k) for k in keys}
 
+    def mates(k, b):
+        """The other machines on this one's subscription, when it's one they picked (not the shared account)."""
+        g = groups[k].get(b, "")
+        return sorted(m for m, mg in groups[k].items() if g and m != b and mg == g)
+
     def share_form(k, b, is_here):
         gs = groups[k]
         g = gs.get(b, "")
@@ -91,13 +96,13 @@ def ai_accounts_section(st, logins, btn, tok, base, slot=None):
         for m, mg in sorted(gs.items()):
             if m != b and mg != g:
                 others.setdefault(mg, []).append(m)
-        mates = sorted(m for m, mg in gs.items() if m != b and mg == g)
+        same = mates(k, b)
         shared = others.pop("", None)  # the shared group has its own entry
         if not g:
             cur = "all"
-        elif mates:
-            cur = mates[0]
-            others[g] = mates
+        elif same:
+            cur = same[0]
+            others[g] = same
         else:
             cur = "none"
         opts = [("all", "Shared account" + (f" ({', '.join(shared)})" if shared else ""))] \
@@ -110,6 +115,13 @@ def ai_accounts_section(st, logins, btn, tok, base, slot=None):
                 f"</select><button class='sm secondary' aria-label='Use this {e(ACCOUNT_LABEL[k])} subscription on "
                 f"{e(b)}'>Use</button></form>")
 
+    signed = {(k, m) for k in keys for m, v in peers.items() if v.get("ssh") and (v.get("logins") or {}).get(k)}
+    signed |= {(k, here) for k in keys if (logins.get(k) or {}).get("ok")}
+
+    def more(word, name, body):
+        return (f"<details class='sdet'><summary class='linkbtn' aria-label='{e(name, quote=True)}'>{e(word)}</summary>"
+                f"<div class='sdb'>{body}</div></details>")
+
     def cell(k, b, is_here, ok, who):
         label = ACCOUNT_LABEL[k]
         td = f"<td data-label='{e(label)}'"
@@ -119,14 +131,19 @@ def ai_accounts_section(st, logins, btn, tok, base, slot=None):
         share = share_form(k, b, is_here) if multi else ""
         if ok:
             name = e(who) if who else "Signed in"
-            out_btn = ask(btn, "logout" if is_here else "peer-logout", f"Sign out of {label} on {b}",
+            out_btn = ask(btn, "logout" if is_here else "peer-logout", "Sign out",
                           f"Agents on {e(b)} stop using this {e(label)} account until you sign in again, maybe with a "
-                          "different one.", k, box_f, go="Sign out", link=True)
-            return f"{td}><div><span class='dot ok'></span>{name}{share}<div class='sub'>{out_btn}</div></div></td>"
+                          "different one." + (" Your other machines stay signed in." if multi else ""), k, box_f,
+                          go="Sign out", what=f"{label} on {b}")
+            return (f"{td}><div><span class='dot ok'></span>{name}"
+                    + more("Change", f"Change {label} on {b}", share + out_btn) + "</div></td>")
         verb = btn("login" if is_here else "peer-login", "Sign in", k, extra=box_f, primary=False, small=True,
                    attrs=f" aria-label='Sign in to {label} on {e(b)}'")
         return (f"{td}><div><span class='dot'></span><span class='mut'>Not signed in</span>"
-                f"<div style='margin-top:6px'>{verb}</div>{share}</div></td>")
+                f"<div style='margin-top:6px'>{verb}</div>"
+                + (more("Use another machine's", f"Use another machine's {label} on {b}", share)
+                   if share and any(kk == k and m != b for kk, m in signed) else
+                   more("Change", f"Change {label} on {b}", share) if share and mates(k, b) else "") + "</div></td>")
 
     trs = []
     trs.append(f"<tr><th scope='row'>{e(here)}<div class='sub'>this machine</div></th>" + "".join(
@@ -141,23 +158,18 @@ def ai_accounts_section(st, logins, btn, tok, base, slot=None):
         trs.append(f"<tr><th scope='row'>{e(b)}</th>" + "".join(
             cell(k, b, False, got.get(k) if k in got else None, acc.get(k, ""))
             for k in keys) + "</tr>")
-    checked = st.get("boxes_checked") or 0
-    foot = ["Each machine keeps its own sign-ins, so you can use a different account on each one."]
+    foot = []
     if multi:
-        foot.append("Machines on the same subscription share one sign-in: sign in on one and the others get it. "
-                    "Signing out on one machine here gives that machine its own.")
-    if "antigravity" in keys:
-        foot.append("Gemini runs through Antigravity, Google's coding agent. To use it inside T3, turn on Antigravity in "
-                    "T3's Settings, Providers, and sign in there "
-                    "once more: T3 keeps its own sign-in.")
-    if multi and checked:
-        foot.append(f"Other machines last checked {ago_text(checked)}.")
+        foot.append("Machines on the same subscription share one sign-in: sign in on one and the others get it.")
+    if (logins.get("antigravity") or {}).get("ok"):
+        foot.append("To use Gemini inside T3, turn on Antigravity in T3's Settings, Providers, and sign in there once "
+                    "more: T3 keeps its own sign-in.")
     head = "".join(f"<th>{e(ACCOUNT_LABEL[k])}</th>" for k in keys)
     return ("<div class='blk' id='accounts' data-card='accounts'><h2>AI accounts on each machine</h2>"
             "<section class='sec'>" + (slot or NO_SLOT)("accounts")
             + f"<div class='tw'><table class='acct'><thead><tr><th>Machine</th>{head}</tr></thead><tbody>"
             + "".join(trs) + "</tbody></table></div>"
-            + f"<p class='sub' style='margin-bottom:0'>{' '.join(foot)}</p></section></div>")
+            + (f"<p class='sub' style='margin-bottom:0'>{' '.join(foot)}</p>" if foot else "") + "</section></div>")
 
 
 def peer_card(res, tok, base):
@@ -224,7 +236,7 @@ def skills_section(st, tok, base, btn, slot=None):
     if repo and state.get("repo") == repo:
         names = [str(n) for n in state.get("skills") or []]
         if state.get("error"):
-            lines.append(f"<p class='bad' style='margin:0 0 8px'>{e(str(state['error']))}</p>")
+            lines.append(f"<p class='err' style='margin:0 0 8px'>{e(str(state['error']))}</p>")
         lines.append(f"<p style='margin:0 0 8px'><span class='dot{' ok' if names and not state.get('error') else ''}'>"
                      f"</span>{len(names)} skill{'' if len(names) == 1 else 's'} from "
                      f"<a href='https://github.com/{e(repo)}'>{e(repo)}</a>"
@@ -244,9 +256,8 @@ def skills_section(st, tok, base, btn, slot=None):
             "</div></form>")
     return (card_head("skills", "Your skills")
             + (slot or NO_SLOT)("skills") + "".join(lines) + form
-            + "<p class='sub' style='margin:8px 0 0'>Each folder with a SKILL.md in that repo becomes a skill for "
-            "Claude Code, Codex and opencode, in every project on every one of your machines. Changes you push to it "
-            "arrive within an hour. " + off + "</p></section></div>")
+            + "<div class='sub' style='margin:8px 0 0'>Each folder with a SKILL.md in it becomes a skill for your agents "
+            "on all your machines. Changes you push arrive within an hour. " + off + "</div></section></div>")
 
 
 def projects_section(st, tok, base, slot=None):
@@ -290,11 +301,11 @@ def projects_section(st, tok, base, slot=None):
             act = ask(portal_btn(tok, base), "projects", "Stop syncing",
                       f"{e(n)} stops syncing to {e(where)}. The copies already there are kept, but they no longer "
                       "update when you push.", n, '<input type="hidden" name="op" value="off">',
-                      go=f"Stop syncing {n}")
+                      go=f"Stop syncing {n}", what=n)
         else:
             d = "<span class='sub'>Only on this machine</span>"
             act = f"<form method='post' action='{base}/me'>{hidden(tok, action='projects', key=n, op='on')}" \
-                  "<button class='secondary sm'>Sync to all my machines</button></form>"
+                  f"<button class='secondary sm' aria-label='Sync to all my machines: {e(n)}'>Sync to all my machines</button></form>"
         items.append(f"<li><span class='k mono'>{e(n)}</span><span class='d'>{d}</span><span class='a'>{act}</span></li>")
     out = [head, slot("projects"),
            f"<p class='sub' style='margin-top:0'>Sync a project to {e(where)} so you can work on it there too. Each copy "
@@ -346,7 +357,7 @@ def archive_notice(name, tok, base, slot=None):
     slot = slot or NO_SLOT
     if not out and slot.card != "archive":
         return ""
-    return (card_head("archive", "Archive", "sec warnsec")
+    return (card_head("archive", "Archive")
             + slot("archive") + ("".join(out) or "<p class='mut'>Nothing archived right now.</p>") + "</section></div>")
 
 

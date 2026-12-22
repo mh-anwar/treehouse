@@ -222,7 +222,7 @@ def own_events(name, n=8):
 EVENT_PLACE = {"user_created": "people#friends", "user_removed": "people#friends", "user_suspended": "people#friends",
                "user_resumed": "people#friends", "invite_created": "people#invite", "invite_used": "people#friends",
                "invite_revoked": "people#invite", "cf_access": "people#friends", "tools_updated": "settings#update",
-               "tools_added": "settings#update", "tools_removed": "settings#update", "skill_shared": "home",
+               "tools_added": "settings#update", "tools_removed": "settings#update",
                "shared_created": "servers#shared", "shared_described": "servers#shared", "shared_set": "servers#shared",
                "shared_start": "servers#shared", "shared_stop": "servers#shared", "shared_restart": "servers#shared",
                "shared_removed": "servers#shared", "oom_kill": "running", "running_stopped": "running",
@@ -232,6 +232,8 @@ EVENT_PLACE = {"user_created": "people#friends", "user_removed": "people#friends
                "hackathon_resume_failed": "running",
                "telegram_linked": "settings#telegram-setup", "telegram_off": "settings#telegram-setup",
                "balance": "machines", "janitor_error": "machines", "boxes_set": "machines"}
+EVENT_TAB = {"people": "Friends", "settings": "Settings", "servers": "Servers", "running": "All running",
+             "machines": "Machines"}   # the tabs those are on, as the tab bar names them
 EVENT_ATTENTION = {"oom_kill", "over_budget", "disk_pressure", "janitor_error", "admin_drop_refused",
                    "shared_drop_refused", "backup_failed", "backup_prune_failed", "backup_records_unusable",
                    "backup_odd_snapshots", "treehouse_update_failed", "treehouse_update_rolled_back",
@@ -261,7 +263,7 @@ def events_section(n_events=40):
         + (f" <span class='pill'>×{cnt}</span>" if cnt > 1 else "")
         + (" <span class='pill warn attn'>Needs attention</span>" if ev.get("kind") in EVENT_ATTENTION
            and time.time() - float(ev.get("ts") or 0) < 2 * 86400 else "")
-        + (f" · <a href='/_box/me?tab={EVENT_PLACE[ev.get('kind')]}'>Open</a>"
+        + (f" · <a href='/_box/me?tab={EVENT_PLACE[ev.get('kind')]}'>Open {EVENT_TAB[EVENT_PLACE[ev.get('kind')].split('#')[0]]}</a>"
            if ev.get("kind") in EVENT_PLACE else "") + "</li>" for _, ev, cnt in folded)
-        or "<li class='mut'>nothing yet</li>") + "</ul></section>")
+        or "<li class='mut'>Nothing yet</li>") + "</ul></section>")
     return "".join(out)

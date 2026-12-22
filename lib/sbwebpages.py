@@ -452,11 +452,11 @@ def owner_page(ip, who, name, rec, result=None, rng="24h", tab="", card="", pre=
             elif tab == "running":
                 parts.append(running_all_section(ip, who, btn, name, slot))
             elif tab == "settings":
+                parts.append(update_section(btn, slot))
                 prev = core.portal_call(ip, who, "hackathon-preview")
                 parts.append(hackathon_section(btn, slot, prev.get("servers") if prev.get("ok") else None))
-                parts.append(cleanup_settings_section(btn, slot))
                 parts.append(telegram_setup_section(tg, tok, base, slot))
-                parts.append(update_section(btn, slot))
+                parts.append(cleanup_settings_section(btn, slot))
             else:
                 parts.append(events_section())
     except Exception as ex:  # noqa: BLE001
@@ -772,6 +772,7 @@ PLAIN_ERRORS = {
     "bad request": "That button didn't work, probably because this page is out of date. Refresh it and try again.",
     "no such server": "That server isn't there any more. Refresh the page to see your servers now.",
     "unknown server": "That server isn't there any more. Refresh the page to see your servers now.",
+    "unknown machine": "That machine isn't one of yours any more. Refresh the page to see your machines now.",
     "unknown login": "That sign-in isn't available here. Refresh the page and try again.",
     "no such project": "That project isn't there any more. Refresh the page.",
     "no answer in time": "This machine didn't answer in time. Try again in a minute.",
