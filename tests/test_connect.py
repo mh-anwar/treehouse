@@ -871,6 +871,12 @@ class Boxes(unittest.TestCase):
             self.assertEqual(hurt.index("<h3>good</h3>") < hurt.index("<h3>here</h3>"), first, says)
             self.assertEqual(first, "class='mwhy'" in hurt, says)
             self.assertNotIn("Normal", hurt.split("<h3>good</h3>")[1].split("</h3>")[0])
+        with mock.patch.dict(good_d, cpu=17.0, ncpu=24):   # how many cores are in use, not only a share of them
+            self.assertIn("4.1 <small>of 24 cores</small>", sbwebmachines.machines_section(owner=True))
+        # the disk alone makes a machine "Busy", never "Overloaded": background jobs waiting for it count too
+        for psi, level in (({"io": 95}, "moderate"), ({"io": 95, "memory": 30}, "busy"), ({"cpu": 70}, "busy"), ({"io": 5}, "calm")):
+            with mock.patch.object(sbwebmachines.sb, "read_psi", lambda k, psi=psi: {"some": psi.get(k, 0.0)}):
+                self.assertEqual(sbwebmachines.sb.box_load()["level"], level, psi)
         # a friend sees only the machines they have an account on, and no links into the owner's T3
         friend = sbwebmachines.machines_section(owner=False, allowed={"good"})
         self.assertIn("<h3>good</h3>", friend)

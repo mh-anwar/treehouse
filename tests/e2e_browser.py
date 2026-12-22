@@ -1562,7 +1562,7 @@ def boxes_card(browser):
         else:
             gone, this, peer = texts  # the one with a problem first
             for row, musts in ((this, ["treebox", "Online", "(this machine)"]),
-                               (peer, ["oakbox", "Online", "23% busy", "13 GB", "of 31 GB", "86 GB",
+                               (peer, ["oakbox", "Online", "1.8 of 8 cores", "23%", "13 GB", "of 31 GB", "86 GB",
                                        "8 cores", "Alice", "dave", "abc1234", "Open its dashboard"]),
                                (gone, ["elmbox", "Offline", "doesn't answer"])):
                 for m in musts:
