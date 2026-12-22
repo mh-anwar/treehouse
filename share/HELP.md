@@ -780,6 +780,36 @@ and reported, never overwritten, reset or deleted. Each copy is added to T3 on t
 Turning a project off stops the syncing; the copies stay. Work done on another machine reaches this one through git
 (push there, pull here), like any clone.
 
+@@ workspaces
+Some projects need more than code: their own test database, an app server, a browser. Normally their agents always start
+on the project's own machine. When the owner has turned workspaces on (off by default), such an agent can start on
+another machine too, after that machine has rehearsed it: one complete start of the project by itself, in the background.
+If you were started that way, the end of your task says so. Then:
+- In each shell that runs the app or its tests: `eval "$(box workspace env)"`. It waits until the services are ready and
+  sets the variables that point at them. They're yours alone; other agents of the project have their own.
+- Your commits and uncommitted files are saved to the project's own machine every minute, without touching your files.
+  Not saved: what Git ignores. `box workspace` names those, and says if saving fails. Put results in your answer.
+- `box workspace claim migration` gives a number no other machine has, if the project says how. Without that, or when
+  its origin doesn't answer, there is no number: never pick one yourself.
+- Production, merging and files kept only in the main checkout work only on the project's own machine. The keys for
+  them aren't here on purpose: don't look for them, stop and say so in your answer.
+On the project's own machine: `box workspace` lists work saved from other machines, `box workspace restore ID` opens it
+in a new checkout (its commits, and the rest uncommitted again), `box workspace prepare NAME` rehearses the project on
+machine NAME now. Saved work is dropped a week after everything in it is on a branch, else after 30 days.
+Letting a project use this: write `.treehouse/workspace.toml` in it.
+  up, env, down      commands that start its services, print `export` lines for them, and remove them. Use $SLOT in
+                     names and ports so several can run side by side; without it, one agent at a time
+  slots, busy        how many fit, and a command that succeeds when $SLOT is in use by something else
+  setup, install     packages of one checkout; things a machine needs once
+  check              a quick browser test that proves the app works, for the rehearsal
+  base               the branch checkouts build on, kept as it is on the project's own machine
+  carry              Docker volumes to bring along: volume, image, and optionally info (a file with its version), lock
+  secrets            names that get made-up values in .env.local; real ones never leave the project's own machine
+  absent, locked     paths that must not exist on the other machine; folders kept read-only there
+  claim              for each kind of number, the command that prints the next free one (a script may instead claim
+                     each number itself: `box workspace claim migration N`, exit 3 = taken, try the next)
+  memory_gb, stay    what one agent needs with all of it running; words in a task that keep it at home
+
 @@ msg
 The inbox: short, structured messages between the accounts on this machine. Root delivers them, so the sender is
 always real and nobody can write into anyone else's inbox. A message is a **card** (title, level, due: what a

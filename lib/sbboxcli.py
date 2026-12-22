@@ -30,7 +30,8 @@ from sbboxmachines import (
 from sbboxprojects import (
     cmd_cache_pass, cmd_me, cmd_me_export, cmd_me_key, cmd_me_move, cmd_me_private_peer,
     cmd_me_tick, cmd_pass, cmd_projects, cmd_projects_here,
-    cmd_projects_sync, cmd_scratch_pass, cmd_teammates, cmd_telegram, cmd_telemetry, cmd_telemetry_export, projects_remote)
+    cmd_projects_sync, cmd_scratch_pass, cmd_teammates, cmd_telegram, cmd_telemetry, cmd_telemetry_export, projects_remote,
+    projects_t3_add)
 from sbboxportal import LOGIN_KEYS, cmd_login, cmd_portal, cmd_ssh_key
 
 TG_OPS = ("status", "link", "test", "notify", "unlink", "setup", "off")
@@ -351,6 +352,8 @@ def build_parser():
     sbbalance.add_parsers(s, sb, CFG, ME.pw_name, HOME)
     import sbplace  # noqa: E402  (`box balance`, the hook that places new sessions)
     sbplace.add_parsers(s, sb, CFG, ME.pw_name, HOME, projects_remote)
+    import sbworkspace  # noqa: E402  (a project's database and app on another machine)
+    sbworkspace.add_parsers(s, sb, CFG, ME.pw_name, HOME, projects_t3_add)
     import sbroute  # noqa: E402
     sbroute.add_parsers(s, CFG, HOME)
     import sbsuite  # noqa: E402

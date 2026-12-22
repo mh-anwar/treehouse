@@ -50,7 +50,7 @@ class FakeWorld:
         self.th = {"project": "p-here", "root": ROOT, "worktree": TREE, "runtime": "full-access", "interaction": "default",
                    "model": {"instanceId": "claudeAgent", "model": "big-model", "options": [{"id": "effort", "value": "high"}]}}
         self.facts = {"url": URL, "sha": SHA, "branch": "main", "tip": True}
-        self.env_needs, self.offered = "", []
+        self.env_needs, self.offered, self.services = "", [], None
         self.ties, self.is_warm, self.hot, self.jobs, self.asked = "", False, False, [], []
         self.__dict__.update(kw)
 
@@ -63,7 +63,8 @@ class FakeWorld:
     def infos(self, names): return {n: self.info[n] for n in names if n in self.info}
     def background(self, *a, stdin=None): self.jobs.append((a, stdin))
     def dest(self, name): return name
-    def checkout_ties(self, root): return self.ties
+    def checkout_ties(self, root, services=True): return self.ties or (self.env_needs if services else "")
+    def workspace(self, tree, root): return self.services
     def only_here(self, root, rel, sha): return "which isn't committed" if rel == "notes.md" else ""
     def private(self, root, text): return ""
     def local_env(self, root): return self.env_needs
@@ -114,6 +115,44 @@ class Place(unittest.TestCase):
         self.assertEqual(set(to), {"oakbox", "elmbox", "birchbox"})
         self.assertGreater(to.count("oakbox"), to.count("elmbox"))
         self.assertGreater(to.count("elmbox"), to.count("birchbox"))
+
+    def services(self, ready=("oakbox",), **kw):
+        """A project with its own database, which `ready` machines have rehearsed."""
+        needs = p.sbworkspace.check_recipe({"up": "db up", "env": "db env", "down": "db down", "memory_gb": 3, "stay": ["merge pass"]})
+        w = FakeWorld(services=needs, env_needs="its .env.local points at a service on this machine", **kw)
+        for n in ready:
+            w.info[n]["workspaces"] = {"github.com/ada/shop": {"recipe": p.sbworkspace.recipe_id(needs), "contents": "x", "ts": 1}}
+        return w
+
+    def test_work_that_needs_a_database_goes_where_one_can_run(self):
+        w = self.services()
+        e, out = self.go(w)
+        self.assertEqual(e["to"], "oakbox")
+        self.assertIn("box workspace env", out["updatedInput"]["task"])
+        self.assertIn('this only works on birchbox', out["updatedInput"]["task"])
+        jobs = {a[0]: json.loads(stdin) for a, stdin in w.jobs}
+        self.assertEqual(jobs["_workspace-go"], {"root": ROOT, "tree": TREE, "sha": SHA})
+        self.assertIn("_workspace-prepare", jobs)
+
+    def test_a_machine_that_has_not_rehearsed_it_gets_nothing_and_is_asked_once(self):
+        w = self.services(ready=())
+        self.stays("ready to run its database", w)
+        self.stays("ready to run its database", w, task="two")
+        self.assertEqual([a for a, _ in w.jobs], [("_workspace-prepare",)])
+        w = self.services()
+        w.services = {**w.services, "memory_gb": 4}       # rehearsed with other settings
+        self.stays("ready to run its database", w)
+
+    def test_memory_for_the_database_and_app_counts_starts_on_their_way(self):
+        w = self.services(hot=True)
+        w.data["oakbox"]["mem_avail_b"] = 13 * GB          # 6.4 are kept free: room for two of 3
+        self.assertEqual([self.go(w, task=f"job {i}")[0]["to"] for i in range(3)], ["oakbox", "oakbox", "birchbox"])
+
+    def test_a_task_the_project_keeps_at_home_stays(self):
+        self.stays("the task mentions merge pass", self.services(), task="Do the merge pass")
+
+    def test_reviews_only_read_so_they_need_no_database(self):
+        self.assertEqual(self.go(self.services(ready=()), role="review")[0]["to"], "oakbox")
 
     def test_starts_at_the_same_moment_see_each_other(self):
         """Twenty hooks at once, each its own process: none may decide on numbers another one has already used."""

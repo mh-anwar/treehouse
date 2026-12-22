@@ -458,6 +458,12 @@ def cmd_t3_tick(a):
         t3_agents_weight()
     except OSError:
         pass
+    try:  # work in progress here is saved to its own machine every minute; the timer for that doesn't survive a restart
+        import sbworkspace
+        if sbworkspace.live(HOME):
+            sbworkspace.start_timer(HOME)
+    except Exception as ex:  # noqa: BLE001 - never in the way of T3's tick
+        sbcrash.note("box", ex, "workspaces, in the T3 tick")
     try:  # the person's own skills repo: hourly, or daily while a webhook brings pushes (lib/sbskillsrepo.py)
         if skills_repo_conf()["repo"]:
             before = int((sb.read_json(skills_repo_paths()[2], {}) or {}).get("ts") or 0)
