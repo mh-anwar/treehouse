@@ -120,37 +120,52 @@ the test runner, the app and the database stay. Off by default: add `browser` to
 - **How it gets in**: for a command that names a browser test, `sharedbox-route-shim` loads a small Node hook
   (`NODE_OPTIONS`). It hands a headless Chromium started with `--remote-debugging-pipe` to `sharedbox-browser`; Python's
   Playwright starts its browser from Node too. A test started some other way (`node my-test.mjs`) runs here.
-- **One ssh connection carries everything**: the debugging pipe, the browser's connections, files. No debugging port, no
-  other port and no socket file exists on any machine, so no other account can reach the browser or the app through it.
-- **`localhost` is still the agent's machine**: the browser runs in a network namespace with only loopback, behind a
-  SOCKS proxy whose far end opens each connection where the agent is. Any port works, two agents can use the same one,
-  cookies, redirects and secure-context rules are unchanged, and the page can't reach the other machine or its network.
-- **The other side** (bubblewrap, as for checks): system read-only, empty home and `/tmp`, no processes of anyone. Everything
-  the browser starts is in one group of the account's `background.slice` (Chromium can't move itself out: no systemd to
-  ask in there), below the account's own work, 4 GB at most, first to go when memory runs out, gone when the ssh
-  connection or the test ends.
-- **Room for that machine's own work**: at most `BROWSER_SLOTS` browsers (`auto`: half its cores) for all accounts
-  together, counted there with locks on root's files in `/run/treehouse/browsers`; none while less than a quarter of its
-  cores or memory is free. A browser it turns down asks the next machine, then starts here.
+- **One ssh connection carries everything**: the debugging pipe, the browser's network, files. No debugging port and no other
+  port is open on any machine, so no other account can reach the browser or the app through it.
+- **The network is the agent's machine's**: the browser has a network namespace whose only card is a wire (Ethernet frames
+  over ssh) to `passt` on the agent's machine, which makes the connections there, as the agent's account. The browser
+  itself connects to the real addresses, so Chromium's own rules (a public page may not ask a local server), its errors,
+  WebRTC, `navigator.onLine` and a proxy the test sets work as here. Names are looked up on the agent's machine, its hosts
+  file included. Every TCP port that listens on the agent's loopback listens on the browser's too, as soon as it does there,
+  so `localhost:3000` is the agent's app and two agents can use the same port. A SOCKS proxy (the first version) was
+  simpler, but Chromium skips the public-to-local check for anything behind a proxy: a test passed that should fail.
+- **The other side** (bubblewrap, as for checks): system read-only, empty home and `/tmp`, no processes of anyone, no
+  privileges, no way to that machine's network or its other sockets.
+- **That machine's own work comes first**: all browsers are in `browsers.slice` (weight 20 against 100 for everything else
+  together, at most 60% of the memory), each in its own group with 2 GB. Only root can put a process there, so a small
+  socket-started service does (`nix/parts/browsers.nix`, `sharedbox-browser place`): no input, one answer. It counts places
+  for all accounts together: `BROWSER_SLOTS` (`auto`: half the cores), at most what 60% of the memory holds at 2 GB each, and
+  none while less than a quarter of the cores or memory would be left; ones that just started count at what they will
+  use. A browser it turns down asks the next machine, then starts here. When memory runs out they go first.
 - **Other accounts there** see that a browser runs and its options (`ps`), nothing else: its files and `/tmp` are in its
-  own mounts, its connections in its own network, crash dumps are off, and the copies of browsers are in a folder only
-  its account can open.
-- **The same browser**: the exact Playwright build and the account's own fonts are copied once, in the background; until
-  then browsers start here. A machine with other system fonts, or whose link is slower than 5 ms (Wi-Fi), isn't used.
-- **Where**: the roomiest ready machine with at least 3 free cores and more room than this one; browsers started together
-  count, so they spread out.
-- **Files**: uploads, `--use-file-for-fake-video-capture` and the like go along; downloads come back before the test hears
-  of them; screenshots, videos and traces already travel over the pipe.
-- **What stays here**: windows, saved profiles, extensions, a proxy of the test's own, `--remote-debugging-port`
-  (agent-browser, agentsurf), Firefox, WebKit. A `file://` page, a proxy per context or an extension that a test asks for
-  only later gets a clear error, and that project's browsers stay here for a week.
+  own mounts, its connections in its own network, a proxy's password isn't on a command line, crash dumps are off, and the
+  copies of browsers are in a folder only its account can open. Any account can take places; all that does is keep
+  browsers away.
+- **What comes back isn't trusted**: a download is saved only as a plain file name in a folder the test runner itself named.
+- **The same browser**: the exact Playwright build and the account's own fonts are copied once, in the background on a
+  connection of their own; until then browsers start here. Not used: a machine with other system fonts, or whose link
+  takes over 5 ms (Wi-Fi). A check that fails for a reason that can pass is repeated after 10 minutes, any other after a day.
+- **Where**: the roomiest ready machine with at least 3 free cores and more room than this one.
+- **Files**: uploads go along under another path (the page sees only the name), so any folder works; the fake camera's and
+  microphone's files too. Downloads come back before the test hears of them; screenshots, videos and traces already travel
+  over the pipe. Over 256 MB up, or 2 GB with everything else down: stays here.
+- **What stays here**: windows, saved profiles, extensions, options that name a file, `--remote-debugging-port` (agent-browser,
+  agentsurf), Firefox, WebKit. A `file://` page or an extension that a test asks for only later gets a clear error, and
+  that project's browsers stay here for a week.
 - **When something goes wrong**: before the browser there has answered, it simply starts here and nobody notices. After
-  that, a lost machine is a browser crash: that test fails, its output says why, and browsers start here for 10 minutes.
-- **Differences a test could see**: `navigator.hardwareConcurrency` is the other machine's, the server address a response
-  reports is the proxy's, and at most 32 connections to all sites together can be open per browser.
+  that, a lost machine is a browser crash: that test fails, its output says why, and browsers start here for 10 minutes. A
+  test runner that is busy or paused is no lost machine: up to 256 MB are kept for it. A page that needs more than the
+  2 GB crashes, the output says so, and that project's browsers stay here for a week.
+- **Differences a test could see** (`nix/tests/browser-features.spec.js` compares about 90 things): the other machine's
+  `navigator.hardwareConcurrency`, `navigator.deviceMemory` and storage quota. Not carried: UDP to `localhost` (HTTP/3 or
+  WebTransport to a local server), certificates installed only in the account's own browser store, sound and video
+  devices, programs for other link types. A local connection is accepted before the server here has: one that refuses right
+  then shows as reset.
+- **Off**: `box route browsers off` for one account, within one browser start; running ones finish. Copies nobody uses go
+  with the weekly clean.
 
-`TREEHOUSE_ROUTE=local CMD` keeps one here, `TREEHOUSE_ROUTE=why CMD` says why one stayed, `box route` shows what moved.
-Tests: `tests/test_browser.py`, `vm-browsers`.
+`TREEHOUSE_ROUTE=local CMD` keeps one here, `TREEHOUSE_ROUTE=why CMD` says why one stayed, `box route browsers` shows
+the machines and why one isn't used. Tests: `tests/test_browser.py`, `vm-browsers`, `vm-browser-features`.
 
 SSH destination order: `~/.sharedbox/boxes.json` `{"name": "user@host"}`, then a `~/.ssh/config` Host whose
 HostName is the box's IP (e.g. an owner's `Host oakbox` alias for a differently named account there), then `<same user>@<tailscale ip>`.

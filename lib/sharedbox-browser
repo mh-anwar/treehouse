@@ -2,7 +2,8 @@
 """sharedbox-browser: a test browser on the machine with room (lib/sbbrowser.py has the design).
   sharedbox-browser start BROWSER ARGS...      in the browser's place (browser-hook.cjs starts it)
   sharedbox-browser prepare BROWSER NAME=DEST  copy a browser to other machines and check them (background)
-  sharedbox-browser serve | ready KEY | echo   the other machine's side, over ssh"""
+  sharedbox-browser serve | ready KEY | echo   the other machine's side, over ssh
+  sharedbox-browser place                      as root, for a connection: into the machine's group for browsers"""
 import os
 import sys
 
@@ -25,6 +26,8 @@ def main():
         sbbrowser.main_serve()
     elif op == "ready":
         sbbrowser.main_ready(sys.argv[2])
+    elif op == "place":
+        sbbrowser.main_place()
     elif op == "echo":
         sbbrowser.main_echo()
     else:

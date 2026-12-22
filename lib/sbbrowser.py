@@ -5,9 +5,10 @@ Playwright starts Chromium as a child process and talks to it over two pipes (`-
 3 and 4). The hook (browser-hook.cjs) puts `sharedbox-browser` in the browser's place. That starts the same
 browser on a machine with room and carries everything over one ssh connection:
 - the two debugging pipes, so there is no debugging port on any machine, for anyone;
-- the browser's network. It runs with none of its own (a network namespace with only loopback), behind a SOCKS proxy that
-  opens every connection on the agent's machine. So `localhost:3000` is the agent's own app, on any port, with the same
-  cookies and secure-context rules, two agents can use the same port, and nothing of the other machine can be reached;
+- the browser's network. It runs in a network namespace of its own whose only card is a wire to the agent's machine, where
+  passt makes the connections. The browser connects by itself, to the real addresses: what it allows a public or a local
+  page, its errors, WebRTC and a proxy the test sets are the same as here. Every port that listens on this machine's
+  loopback listens on the browser's loopback too (Ports), so `localhost:3000` is the agent's own app;
 - files: what a test uploads goes along just before the browser is told to read it, a download comes back before the test
   hears that it finished.
 
@@ -21,6 +22,7 @@ Stdlib only.
 import contextlib
 import fcntl
 import hashlib
+import ipaddress
 import json
 import os
 import pwd
@@ -38,30 +40,40 @@ import time
 
 import sbsandbox
 
-PROTO = 1
+PROTO = 2
 WINDOW = 1 << 20       # bytes of one connection on their way before the other side has passed them on
 CHUNK = 1 << 16
+HOLD = 256 << 20       # what is kept for a test runner that is busy with something else
+NET_MAX = 8 << 20      # packets waiting for the wire; more are dropped, as any network does
 READY_S = 8.0          # a browser that hasn't answered there by then starts here
-BEAT_S, SILENT_S = 2, 15
-AWAY_S = 600           # after a lost machine
+BEAT_S, SILENT = 2, 8  # a side that says nothing for this many beats is gone
+AWAY_S = 600           # after a lost machine, or a check of one that failed
 FULL_S = 30            # after one that has no room
 STAY_S = 7 * 86400     # a project whose tests need something that can't move
-FRESH_S = 7 * 86400    # how long a machine's copy of a browser counts as checked
+CHECK_S = 86400        # how long a machine's copy of a browser and its link count as checked
+FRESH_S = 7 * 86400    # and how long they are used while they are checked again
 ROOM = 3.0             # free (speed-weighted) cores on the other machine
-RTT_MS = 5.0           # a slower or jumpier link (Wi-Fi) makes tests slower than a full machine does
+RTT_MS = 5.0           # a slower link (Wi-Fi) makes tests slower than a full machine does
+COPY_KBS = 40000       # copying a browser leaves room on the link for the ones that run
 FILE_MAX = 256 << 20
 KIT_DAYS = 14
 FULL = "it has no room for another browser"
 TAKES = 0.7            # cores one test's browser uses on average
-MEMORY = 4 << 30       # what one browser may use there
+MEMORY = 2 << 30       # what one browser may use there
+SHARE = 0.6            # of the machine's memory, for all browsers together (nix/parts/browsers.nix has it too)
 KITS = ".cache/treehouse/browsers"
 SERVE = os.environ.get("TREEHOUSE_BROWSER_SERVE") or "/usr/lib/sharedbox/sharedbox-browser"   # (the variable: tests)
 HEAD = struct.Struct(">cIQ")      # kind, connection, length
 SYSTEM = "/run/current-system"
-SLOTS = os.environ.get("TREEHOUSE_BROWSER_SLOTS") or "/run/treehouse/browsers"      # nix/parts/core.nix (the variable: tests)
+PLACES = os.environ.get("TREEHOUSE_BROWSER_PLACES") or "/run/treehouse/browsers.sock"      # (the variable: tests)
+GROUP = "/sys/fs/cgroup/browsers.slice"
 CONF = os.environ.get("TREEHOUSE_CONF") or "/etc/sharedbox/sharedbox.conf"
 PROBE = 2000000001     # the id of the one question asked before the test runner's first
-ENV = re.compile(r"^(TZ|LANG|LC_\w+)$")
+ENV = re.compile(r"^(TZ|LANG|LANGUAGE|LC_\w+|(https?|ftp|all|no)_proxy|(HTTPS?|FTP|ALL|NO)_PROXY)$")
+BOX = "/tmp/treehouse"      # files there: up/N/NAME (uploads), down/N/NAME (downloads), profile
+# the browser's own end of the wire, the gateway and the name server; ranges nobody uses for a real network
+NET4, NET6 = ("192.0.0.2", "192.0.0.1", "192.0.0.3"), ("2001:db8::2", "2001:db8::1")
+MTU = 65520
 
 
 def loop(coro_of):
@@ -91,33 +103,99 @@ def say(text):
 
 # ---------- what may move ----------
 
+INPUTS = ("--use-file-for-fake-video-capture", "--use-file-for-fake-audio-capture")
+
+
 def looked_at(argv):
-    """(the browser's profile folder, local files the options name). Raises No."""
-    args = argv[1:]
-    if "--remote-debugging-pipe" not in args:
+    """(its options as they are there, files they name: {path here: path there}). Raises No."""
+    args, files = [], {}
+    if "--remote-debugging-pipe" not in argv:
         raise No("only a browser driven over a pipe can move")
-    if not any(a.split("=")[0] == "--headless" for a in args):
+    if not any(a.split("=")[0] == "--headless" for a in argv):
         raise No("it has a window")
-    profile, files = "", []
-    for a in args:
+    for a in argv[1:]:
         name, _, v = a.partition("=")
-        if name in ("--proxy-server", "--proxy-pac-url", "--proxy-auto-detect", "--host-resolver-rules"):
-            raise No("the test uses its own proxy or name lookup")
+        path, mark, more = v.partition("%")       # sound.wav%noloop
         if name == "--user-data-dir":
-            profile = v
-        elif v.startswith("/") and os.path.isfile(v):
-            if os.path.getsize(v) > FILE_MAX:
+            if os.path.isdir(v) and os.listdir(v):
+                raise No("it has a saved profile")
+            if not re.match(r"^(playwright|puppeteer)", os.path.basename(v)):
+                raise No("its profile is kept")
+            a = f"{name}={BOX}/profile"
+        elif name in INPUTS and os.path.isfile(path):
+            if os.path.getsize(path) > FILE_MAX:
                 raise No(f"{name} names a big file")
-            files.append(v)
-        elif any(p.startswith("/") and os.path.exists(p) for p in v.split(",")):
-            raise No(f"{name} names a folder here")      # an extension
+            to = files.setdefault(os.path.abspath(path), f"up/{len(files)}/{os.path.basename(path)}")
+            a = f"{name}={BOX}/{to}{mark}{more}"
+        elif any(p.startswith(("/", "file:")) for p in v.split(",")):
+            raise No(f"{name} names a file or folder here")      # an extension, a log
         elif not a.startswith("-") and not a.startswith("about:"):
             raise No("it opens a page by itself")
-    if profile and os.path.isdir(profile) and os.listdir(profile):
-        raise No("it has a saved profile")
-    if profile and not re.match(r"^(playwright|puppeteer)", os.path.basename(profile)):
-        raise No("its profile is kept")
-    return profile, files
+        args.append(a)
+    return args, files
+
+
+def time_zone(path="/etc/localtime"):
+    """This machine's time zone: the other one may have another."""
+    for p in (os.path.realpath(path), os.readlink(path) if os.path.islink(path) else ""):
+        if m := re.search(r"zoneinfo/(.+)$", p):
+            return m.group(1)
+    if os.path.exists(path):
+        raise No("this machine's time zone has no name")
+    return "UTC"
+
+
+def names_here():
+    """How this machine finds addresses: (its hosts file, its resolver settings with the wire's name server)."""
+    out = []
+    for path in ("/etc/hosts", "/etc/resolv.conf"):
+        with contextlib.suppress(OSError), open(path, errors="replace") as f:
+            out.append(f.read())
+            continue
+        out.append("")
+    keep = [ln for ln in out[1].splitlines() if re.match(r"\s*(search|domain|options)\b", ln)]
+    if re.search(r"^\s*nameserver\b", out[1], re.M):
+        keep.insert(0, f"nameserver {NET4[2]}")
+    return out[0], "\n".join(keep) + "\n"
+
+
+def listening():
+    """The TCP ports open on this machine's loopback: [family, address, port] each. Asked from the kernel directly, listeners
+    only: /proc/net/tcp lists every connection, too much to read ten times a second."""
+    got = set()
+    with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 4) as s:       # NETLINK_SOCK_DIAG
+        for fam in (socket.AF_INET, socket.AF_INET6):
+            s.send(struct.pack("=IHHII", 72, 20, 0x301, 0, 0) + struct.pack("=BBBBI", fam, 6, 0, 0, 1 << 10) + bytes(48))
+            more = True
+            while more:
+                b = s.recv(1 << 20)
+                while len(b) >= 16:
+                    n, kind = struct.unpack_from("=IH", b)
+                    if kind != 20:       # the end, or an error
+                        more = False
+                        break
+                    ip = ipaddress.ip_address(b[24:28] if fam == socket.AF_INET else b[24:40])
+                    port = int.from_bytes(b[20:22], "big")
+                    if fam == socket.AF_INET6 and ip.ipv4_mapped:
+                        ip = ip.ipv4_mapped
+                    if ip.is_unspecified:
+                        got.add((4, "0.0.0.0", port))
+                        if fam == socket.AF_INET6:
+                            got.add((6, "::", port))
+                    elif ip.is_loopback:
+                        got.add((ip.version, str(ip), port))
+                    b = b[(n + 3) & ~3:]
+    every = {(v, p) for v, a, p in got if a in ("0.0.0.0", "::")}
+    return sorted([v, a, p] for v, a, p in got if (v, p) not in every or a in ("0.0.0.0", "::"))
+
+
+def has_ipv6():
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as s:
+            s.connect(("2001:4860:4860::8888", 53))      # sends nothing
+        return True
+    except OSError:
+        return False
 
 
 def sizes(d):
@@ -159,12 +237,12 @@ def frame(kind, sid=0, body=b""):
 
 
 class Mux:
-    """Frames over one ssh connection. Each of the browser's connections is a numbered one here, and stops at WINDOW
-    bytes until the far end has passed them on, so a slow one never holds up the others or fills memory."""
+    """Frames over one ssh connection. Each of the browser's connections to localhost is a numbered one here, and stops at
+    WINDOW bytes until the far end has passed them on, so a slow one never holds up the others or fills memory."""
 
     def __init__(self, reader, writer):
         self.r, self.w = reader, writer
-        self.conns, self.heard = {}, time.monotonic()
+        self.conns, self.quiet, self.busy = {}, 0, False
 
     def send(self, kind, sid=0, body=b""):
         self.w.write(frame(kind, sid, body))
@@ -172,20 +250,31 @@ class Mux:
     async def next(self):
         kind, sid, n = HEAD.unpack(await self.r.readexactly(HEAD.size))
         body = await self.r.readexactly(n) if n else b""
-        self.heard = time.monotonic()
+        self.quiet = 0
         return kind, sid, body
 
-    async def beat(self, lost):
+    async def beat(self, lost, most=SILENT):
+        """Counted in beats, not by the clock: a process that was paused (the check queue does that) wasn't listening. Nor
+        is one that waits for its own test runner or browser."""
         while True:
             self.send(b"k")
             await asyncio.sleep(BEAT_S)
-            if time.monotonic() - self.heard > SILENT_S:
+            self.quiet = 0 if self.busy else self.quiet + 1
+            if self.quiet > most:
                 lost()
                 return
 
-    def join(self, sid, reader, writer):
-        c = self.conns[sid] = Conn(self, sid, reader, writer)
-        c.tasks = [asyncio.ensure_future(c.out()), asyncio.ensure_future(c.back())]
+    async def hand(self, w, body):
+        """To the test runner or the browser: kept for it up to HOLD while it doesn't read, so the rest goes on."""
+        w.write(body)
+        self.busy = True
+        await w.drain()
+        self.busy = False
+
+    def join(self, sid):
+        """What the other side sends for this connection is kept from now on; Conn.start when it is open here."""
+        c = self.conns[sid] = Conn(self, sid)
+        return c
 
     def on(self, kind, sid, body):
         """A frame that belongs to a connection; False when it's something else."""
@@ -198,10 +287,17 @@ class Mux:
 
 
 class Conn:
-    def __init__(self, mux, sid, reader, writer):
-        self.mux, self.sid, self.r, self.w = mux, sid, reader, writer
+    def __init__(self, mux, sid):
+        self.mux, self.sid, self.r, self.w = mux, sid, None, None
         self.q, self.left, self.more = asyncio.Queue(), WINDOW, asyncio.Event()
         self.ends, self.tasks = 0, []
+
+    def start(self, reader, writer):
+        self.r, self.w = reader, writer
+        if self.mux.conns.get(self.sid) is not self:      # the browser gave up meanwhile
+            writer.transport.abort()
+            return
+        self.tasks = [asyncio.ensure_future(self.out()), asyncio.ensure_future(self.back())]
 
     def got(self, kind, body):
         if kind == b"d":
@@ -251,10 +347,15 @@ class Conn:
         if self.mux.conns.pop(self.sid, None):
             if tell:
                 self.mux.send(b"x", self.sid)
-            self.w.transport.abort()
+            if not self.w:
+                return
+            # closed with a reset, as the other end was
+            with contextlib.suppress(OSError):
+                self.w.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
             for t in self.tasks:
                 if t is not asyncio.current_task():
                     t.cancel()
+            self.w.transport.abort()
 
 
 class Messages:
@@ -285,34 +386,56 @@ async def pipe_in(f):
     return r
 
 
-async def pipe_out(f):
+async def pipe_out(f, high=None):
     here = asyncio.get_running_loop()
     t, p = await here.connect_write_pipe(asyncio.streams.FlowControlMixin, raw(f, "wb"))
+    t.set_write_buffer_limits(high)
     return asyncio.StreamWriter(t, p, None, here)
 
 
-def file_frames(path, sent):
-    """The frames that put a file on the other side at the same path. Unchanged ones go once."""
+def file_frames(path, to):
+    """The frames that put a file on the other side as `to`, under BOX."""
     st = os.stat(path)
-    if not stat.S_ISREG(st.st_mode) or st.st_size > FILE_MAX:
-        raise OSError("it isn't a file, or it is over 256 MB")
-    if sent.get(path) == (st.st_size, st.st_mtime_ns):
-        return
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError("it isn't a file")
+    if st.st_size > FILE_MAX:
+        raise OSError("it is over 256 MB")
     with open(path, "rb") as f:
         first = True
         while (b := f.read(4 << 20)) or first:
-            yield json.dumps({"p": path, "first": first, "ns": st.st_mtime_ns}).encode() + b"\n" + b
+            yield json.dumps({"p": to, "first": first, "ns": st.st_mtime_ns}).encode() + b"\n" + b
             first = False
-    sent[path] = (st.st_size, st.st_mtime_ns)
 
 
 def put_file(body):
+    """There, for the browser to read."""
     head, _, data = body.partition(b"\n")
     d = json.loads(head)
-    os.makedirs(os.path.dirname(d["p"]), exist_ok=True)
-    with open(d["p"], "wb" if d["first"] else "ab") as f:
+    path = os.path.join(BOX, d["p"])
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb" if d["first"] else "ab") as f:
         f.write(data)
-    os.utime(d["p"], ns=(d["ns"], d["ns"]))
+    os.utime(path, ns=(d["ns"], d["ns"]))
+
+
+def save_download(folders, body):
+    """Here. What comes from there isn't trusted: only a plain name, only in a folder the test runner itself named, and never
+    through a link."""
+    head, _, data = body.partition(b"\n")
+    d = json.loads(head)
+    n, name = d["d"], d["n"]
+    if type(n) is not int or not 0 <= n < len(folders) or type(name) is not str or name in ("", ".", "..") or re.search(r"[/\0]", name):
+        raise ValueError("a download with an odd name")
+    os.makedirs(folders[n], exist_ok=True)
+    at = os.open(folders[n], os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        how = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | (os.O_TRUNC if d["first"] else os.O_APPEND)
+        fd = os.open(name, how, 0o666, dir_fd=at)
+    finally:
+        os.close(at)
+    with os.fdopen(fd, "wb") as f:
+        if stat.S_ISREG(os.fstat(fd).st_mode):
+            f.write(data)
 
 
 # ---------- here: in the browser's place ----------
@@ -348,12 +471,6 @@ class Store:
     def stays(self, root, why):
         self.update(lambda d: d.setdefault("stay", {}).__setitem__(root, {"at": time.time(), "why": why}))
 
-    def count(self, machine, took):
-        def add(d):
-            r = d.setdefault("ran", {}).setdefault(machine, {"n": 0, "s": 0, "cpu": 0})
-            r.update(n=r["n"] + 1, s=round(r["s"] + took["s"], 1), cpu=round(r["cpu"] + took["cpu"], 1), at=time.time())
-        self.update(add)
-
 
 def project(cwd):
     d = cwd
@@ -367,7 +484,6 @@ def project(cwd):
 def survey(home, cache):
     """sbroute's view of the machines, at most 10 seconds old: a test run starts many browsers."""
     with contextlib.suppress(OSError, ValueError), open(cache) as f:
-        fcntl.flock(f, fcntl.LOCK_SH)
         d = json.load(f)
         if 0 <= time.time() - d["at"] < 10:
             return d["on"], d["rows"]
@@ -385,21 +501,6 @@ def survey(home, cache):
     return on, rows
 
 
-def taken(cache, name):
-    """Another browser is on its way there: several started at once, by one test run or by several agents, spread out
-    instead of all choosing the machine that was emptiest a moment ago."""
-    with contextlib.suppress(OSError, ValueError, KeyError), open(cache, "r+") as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
-        d = json.load(f)
-        for r in d["rows"]:
-            if r["name"] == name:
-                r["score"] = round(r["score"] - TAKES, 2)
-        text = json.dumps(d)
-        f.seek(0)
-        f.write(text)
-        f.truncate()
-
-
 def choose(rows, known, away, key, now, system):
     """(the machine's row, or None, the machines worth getting ready): the roomiest one that has this browser, a quick
     link, and more room than here."""
@@ -409,16 +510,16 @@ def choose(rows, known, away, key, now, system):
     get, best = [], None
     for r in free:
         k = (known.get(r["name"]) or {}).get(key) or {}
-        if not k or now - k["at"] > FRESH_S or k.get("system") != system:
+        if k.get("system") != system or now > k.get("until", 0):
             get.append(r)
-        elif k.get("ok") and not best:
+        if k.get("ok") and k["system"] == system and now - k["at"] < FRESH_S and not best:
             best = r
     return best, get
 
 
-def ssh(home):
+def ssh(home, own="b"):
     import sbroute
-    return sbroute.ssh_argv(home, "b")
+    return sbroute.ssh_argv(home, own)
 
 
 def start_here(argv, why=""):
@@ -433,7 +534,11 @@ def main_browser(argv):
     try:
         if os.environ.get("TREEHOUSE_ROUTE") == "local":
             raise No("asked to")
-        profile, files = looked_at(argv)
+        if os.path.exists(os.path.join(home, ".sharedbox", "route", "browsers-off")):
+            raise No("turned off (box route browsers on)")
+        args, files = looked_at(argv)
+        if not shutil.which("passt"):
+            raise No("passt isn't installed")
         store, root, now = Store(home), project(os.getcwd()), time.time()
         mem = store.read()
         s = (mem.get("stay") or {}).get(root)
@@ -443,9 +548,12 @@ def main_browser(argv):
         os.makedirs(run, mode=0o700, exist_ok=True)
         k = kit(argv[0], home)
         cache = os.path.join(run, "browser-rooms.json")
+        hosts, dns = names_here()
+        env = {n: v for n, v in os.environ.items() if ENV.match(n)}
+        env.setdefault("TZ", time_zone())
         hello = {"v": PROTO, "key": k["key"], "exe": k["exe"], "dir": k["dir"], "fonts": k["fonts"], "home": home,
                  "user": pwd.getpwuid(os.getuid()).pw_name, "uid": os.getuid(), "host": socket.gethostname().split(".")[0],
-                 "args": argv[1:], "profile": profile, "env": {n: v for n, v in os.environ.items() if ENV.match(n)}}
+                 "args": args, "env": env, "hosts": hosts, "dns": dns, "ipv6": has_ipv6(), "ports": listening()}
         full = ""
         while True:
             on, rows = survey(home, cache)
@@ -457,7 +565,6 @@ def main_browser(argv):
                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             if not row:
                 raise No(full or "no other machine is ready with more room")
-            taken(cache, row["name"])
             try:
                 loop(Near(row, hello, files, store, root).go)
             except Full as e:       # the next roomiest, then
@@ -471,11 +578,22 @@ def main_browser(argv):
 class Near:
     def __init__(self, row, hello, files, store, root):
         self.row, self.key, self.store, self.root = row, hello["key"], store, root
-        self.sent, self.t0, self.over = {}, time.monotonic(), False
+        self.sent, self.folders, self.over, self.ports = {}, [], False, hello["ports"]
+        self.err = os.memfd_create("err")
         self.p = subprocess.Popen([*row["ssh"], row["dest"], f"exec {shlex.quote(SERVE)} serve"], stdin=subprocess.PIPE,
-                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
-        self.first = [frame(b"F", 0, x) for f in files for x in file_frames(f, self.sent)] + \
+                                  stdout=subprocess.PIPE, stderr=self.err, bufsize=0)
+        # the end of the browser's wire: passt makes its connections from this machine, as this account. It ends with us:
+        # its side of the socket closes
+        self.net, wire = socket.socketpair()
+        self.passt = subprocess.Popen(
+            ["passt", "-f", "-q", "-F", str(wire.fileno()), "-a", NET4[0], "-n", "29", "-g", NET4[1], "--dns-forward", NET4[2],
+             *(["-a", NET6[0], "-g", NET6[1]] if hello["ipv6"] else ["-4"]), "-m", str(MTU), "--no-map-gw", "--no-dhcp",
+             "--no-ndp", "--no-dhcpv6", "--no-ra", "-t", "none", "-u", "none"],
+            pass_fds=[wire.fileno()], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        wire.close()
+        self.first = [frame(b"F", 0, x) for f, to in files.items() for x in file_frames(f, to)] + \
             [frame(b"H", 0, json.dumps(hello).encode())]
+        self.ups = len(files)
         if not files:      # (with files it could block; the loop writes those)
             self.p.stdin.write(self.first.pop())
 
@@ -487,8 +605,10 @@ class Near:
             kind, body = await asyncio.wait_for(self.ready(), READY_S)
         except (TimeoutError, asyncio.TimeoutError, OSError, asyncio.IncompleteReadError):
             self.stop()
-            self.store.away(self.row["name"], "it didn't answer")
-            raise No(f"{self.row['name']} didn't answer") from None
+            said = os.pread(self.err, 1 << 16, 0).decode(errors="replace").strip().splitlines()
+            why = "it didn't answer" + (f" ({said[-1][:200]})" if said else "")
+            self.store.away(self.row["name"], why)
+            raise No(f"{self.row['name']}: {why}") from None
         if kind != b"R":
             self.stop()
             why = json.loads(body).get("why") if kind == b"N" else "an odd answer"
@@ -502,24 +622,25 @@ class Near:
         # from here on the browser is there: nothing of the test runner's was read before this line
         for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             asyncio.get_running_loop().add_signal_handler(s, self.end, 128 + s)
-        self.cmd, self.ans = await pipe_in(3), await pipe_out(4)
-        tasks = [asyncio.ensure_future(self.commands()), asyncio.ensure_future(self.m.beat(self.lost))]
+        self.cmd, self.ans = await pipe_in(3), await pipe_out(4, HOLD)
+        net_in, self.net_out = await asyncio.open_connection(sock=self.net)
+        self.tasks = [asyncio.ensure_future(t) for t in (
+            self.commands(), self.m.beat(self.lost), self.packets(net_in), self.watch_ports())]
         try:
             await self.answers()
         except (OSError, asyncio.IncompleteReadError):
             self.lost()
-        for t in tasks:
-            t.cancel()
 
     async def ready(self):
         while True:
             kind, _, body = await self.m.next()
-            if kind not in (b"k", b"O", b"E"):      # what the browser prints while it starts
+            if kind not in (b"k", b"O", b"E", b"n"):      # what the browser prints and asks while it starts
                 return kind, body
 
     def stop(self):
-        with contextlib.suppress(ProcessLookupError):
-            self.p.kill()
+        for p in (self.p, self.passt):
+            with contextlib.suppress(ProcessLookupError):
+                p.kill()
 
     def end(self, rc):
         self.stop()
@@ -530,98 +651,145 @@ class Near:
         if self.over:
             self.end(1)
         name = self.row["name"]
-        say(f"the browser of this test ran on {name}, and the connection to it broke. The test failed because of that, not "
-            "because of your code: run it again. Browsers start on this machine for the next 10 minutes.")
+        say(f"the browser of this test ran on {name} and is gone: the machine, the connection to it or treehouse's part there "
+            "ended. The test failed because of that, not because of your code: run it again. Browsers start on this machine "
+            "for the next 10 minutes.")
         with contextlib.suppress(OSError):
-            self.store.away(name, "the connection broke during a test")
+            self.store.away(name, "a browser there was lost during a test")
         self.end(1)
 
-    def refuse(self, msg, why, stay=True):
+    def refuse(self, msg, why):
         """An answer that says why, instead of a page or file that would quietly be another one."""
         d = json.loads(msg)
-        why = f"treehouse ran this browser on {self.row['name']}, where {why}. " + \
-            ("This project's browsers start here from now on: run it again." if stay else "")
+        why = f"treehouse ran this browser on {self.row['name']}, where {why}. This project's browsers start here from now on: " \
+            "run it again."
         say(why)
-        if stay:
-            self.store.stays(self.root, why.partition(". ")[0])
+        self.store.stays(self.root, why.partition(". ")[0])
         out = {"id": d.get("id"), "error": {"code": -32000, "message": why}}
         if d.get("sessionId"):
             out["sessionId"] = d["sessionId"]
         self.ans.write(json.dumps(out).encode() + b"\0")
 
+    def upload(self, path):
+        """Its path there. A file or folder that hasn't changed goes once."""
+        path = os.path.abspath(path)
+        files = [os.path.join(r, n) for r, _, ns in sorted(os.walk(path)) for n in ns] if os.path.isdir(path) else [path]
+        now = [(f, os.stat(f).st_size, os.stat(f).st_mtime_ns) for f in files]
+        old, to = self.sent.get(path, (None, ""))
+        if old != now:
+            to = f"up/{self.ups}/{os.path.basename(path)}"
+            self.ups += 1
+            for f in files:
+                for x in file_frames(f, to + f[len(path):]):
+                    self.m.send(b"F", 0, x)
+            self.sent[path] = (now, to)
+        return f"{BOX}/{to}"
+
     def along(self, msg):
-        """What a command needs on the other side first. False: it was answered here."""
+        """A command as it is there, with the files it names sent ahead. None: it was answered here."""
         top = msg[:400]
-        if b"setFileInputFiles" in top:
-            for f in json.loads(msg)["params"].get("files") or []:
-                try:
-                    names = [os.path.join(r, n) for r, _, ns in os.walk(f) for n in ns] if os.path.isdir(f) else [f]
-                    for n in names:
-                        for x in file_frames(n, self.sent):
-                            self.m.send(b"F", 0, x)
-                except OSError as e:
-                    self.refuse(msg, f"{f} couldn't be copied ({e})", stay=False)
-                    return False
-        elif b'"file://' in top and b"Page.navigate" in top:
+        if b"setFileInputFiles" in top or (b"dispatchDragEvent" in top and b'"files"' in msg):
+            d = json.loads(msg)
+            at = d["params"] if b"setFileInputFiles" in top else d["params"].get("data") or {}
+            try:
+                at["files"] = [self.upload(f) for f in at.get("files") or []]
+            except OSError as e:
+                self.refuse(msg, f"a file to upload couldn't be copied ({e})")
+                return None
+            return json.dumps(d).encode()
+        if b"etDownloadBehavior" in top:
+            d = json.loads(msg)
+            if folder := d["params"].get("downloadPath"):
+                if folder not in self.folders:
+                    self.folders.append(folder)
+                d["params"]["downloadPath"] = f"{BOX}/down/{self.folders.index(folder)}"
+            return json.dumps(d).encode()
+        if b'"file:' in top and (b"Page.navigate" in top or b"createTarget" in top):
             self.refuse(msg, "it can't open files of this machine")
-            return False
-        elif b"createBrowserContext" in top and b'"proxyServer"' in msg:
-            self.refuse(msg, "the proxy of this test can't be used")
-            return False
-        elif b"Extensions.loadUnpacked" in top:
+            return None
+        if b"Extensions.loadUnpacked" in top:
             self.refuse(msg, "it can't load an extension from this machine")
-            return False
-        elif b"Browser.close" in top:
+            return None
+        if b"Browser.close" in top:
             self.over = True
-        return True
+        return msg
 
     async def commands(self):
         """From the test runner to the browser."""
         got = Messages()
         while b := await self.cmd.read(1 << 20):
-            out = [m for m in got.add(b) if self.along(m)]
+            out = [x for m in got.add(b) if (x := self.along(m)) is not None]
             if out:
+                self.tell_ports()       # a server the test has just started or stopped
                 self.m.send(b"C", 0, b"\0".join(out) + b"\0")
                 await self.m.w.drain()
         self.end(0)          # the test runner is gone
 
+    def tell_ports(self):
+        now = listening()
+        if now != self.ports:
+            self.ports = now
+            self.m.send(b"L", 0, json.dumps(now).encode())
+
+    async def watch_ports(self):
+        while True:
+            await asyncio.sleep(0.1)
+            self.tell_ports()
+
+    async def packets(self, r):
+        while b := await r.read(1 << 18):
+            self.m.send(b"n", 0, b)
+            await self.m.w.drain()
+
     async def answers(self):
-        """From the browser to the test runner, and the browser's connections to the app."""
+        """From the browser to the test runner, and the browser's network."""
         while True:
             kind, sid, body = await self.m.next()
             if kind == b"C":
-                self.ans.write(body)
-                await self.ans.drain()
+                if self.folders and len(body) < 1 << 16 and b"Progress" in body:      # filePath of a finished download
+                    for i, f in enumerate(self.folders):
+                        body = body.replace(f'"{BOX}/down/{i}/'.encode(), json.dumps(f.rstrip("/") + "/").encode()[:-1])
+                await self.m.hand(self.ans, body)
             elif self.m.on(kind, sid, body):
                 pass
+            elif kind == b"n":
+                if self.net_out.transport.get_write_buffer_size() < NET_MAX:
+                    self.net_out.write(body)
             elif kind == b"s":
-                asyncio.ensure_future(self.open(sid, json.loads(body)))
+                asyncio.ensure_future(self.open(self.m.join(sid), json.loads(body)))      # joined now: its data may be next
             elif kind == b"F":
-                put_file(body)
+                try:
+                    save_download(self.folders, body)
+                except (OSError, ValueError, KeyError, TypeError) as e:
+                    say(f"a download from the browser on {self.row['name']} wasn't saved: {e}")
             elif kind in (b"O", b"E"):
                 with contextlib.suppress(OSError):
                     os.write(1 if kind == b"O" else 2, body)
+            elif kind == b"M":
+                say(f"the browser of this test ran on {self.row['name']}, where a page needed more than the {MEMORY >> 30} GB "
+                    "a browser gets there and was stopped. This project's browsers start here from now on: run it again.")
+                self.store.stays(self.root, f"a page needed more than {MEMORY >> 30} GB")
             elif kind == b"X":
-                d = json.loads(body)
-                with contextlib.suppress(OSError):
-                    self.store.count(self.row["name"], {"s": time.monotonic() - self.t0, "cpu": d["cpu"]})
+                rc = json.loads(body)["rc"]
+                self.ans.transport.set_write_buffer_limits(0)
+                self.m.busy = True
+                await self.ans.drain()
                 self.stop()
-                if d["rc"] < 0:
-                    signal.signal(-d["rc"], signal.SIG_DFL) if -d["rc"] not in (9, 19) else None
-                    os.kill(os.getpid(), -d["rc"])
-                os._exit(d["rc"])
+                if rc < 0:
+                    signal.signal(-rc, signal.SIG_DFL) if -rc not in (9, 19) else None
+                    os.kill(os.getpid(), -rc)
+                os._exit(rc)
 
-    async def open(self, sid, to):
-        host = "localhost" if to["h"].endswith(".localhost") else to["h"]
+    async def open(self, c, to):
+        """A connection to localhost."""
         try:
-            r, w = await asyncio.wait_for(asyncio.open_connection(host, to["p"], limit=CHUNK, happy_eyeballs_delay=0.2), 30)
-        except socket.gaierror:
-            self.m.send(b"o", sid, b"\4")
-        except (OSError, TimeoutError, asyncio.TimeoutError):
-            self.m.send(b"o", sid, b"\5")
+            if not ipaddress.ip_address(to["h"]).is_loopback:
+                raise OSError
+            r, w = await asyncio.wait_for(asyncio.open_connection(to["h"], int(to["p"]), limit=CHUNK), 30)
+        except (OSError, ValueError, TimeoutError, asyncio.TimeoutError):
+            c.gone()
         else:
-            self.m.send(b"o", sid, b"\0")
-            self.m.join(sid, r, w)
+            c.start(r, w)
 
 
 # ---------- there ----------
@@ -650,7 +818,8 @@ def fine(h):
                 and (h["exe"].startswith(h["dir"] + "/") if h["dir"] else h["exe"].startswith("/nix/store/"))
                 and not re.match(r"/(nix|etc|usr|run|proc|dev|bin|lib|sys|var)/", (h["dir"] or "/home/x") + "/")
                 and re.fullmatch(r"[a-z_][a-z0-9_.-]{0,31}", h["user"]) and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", h["host"])
-                and all(isinstance(a, str) for a in h["args"]))
+                and all(isinstance(a, str) for a in (*h["args"], *h["env"], *h["env"].values(), h["hosts"], h["dns"]))
+                and all(map(ENV.match, h["env"])))
 
 
 def main_serve():
@@ -674,103 +843,89 @@ def main_serve():
         os.utime(f"{base}/ready")
     elif not os.path.exists(h["exe"]):
         say_no("this version of the browser isn't there")
-    if not room() or take_slot() is None:
-        say_no(FULL)
-    fd = os.memfd_create("browser", 0)
-    os.write(fd, json.dumps(dict(h, files=[f.decode("latin-1") for f in files])).encode())
-    os.set_inheritable(fd, True)
+    if (why := ask_place()):
+        say_no(why)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))      # a crash would leave the page's contents on this machine's disk
-    with contextlib.suppress(OSError):
-        with open("/proc/self/oom_score_adj", "w") as f:      # when memory runs out this goes before anyone's work
-            f.write("900")
-        os.nice(5)
-    argv = [*group(), *sandbox_argv(h, base, fd)]
+    keep = []
+    all_of_it = json.dumps(dict(h, files=[f.decode("latin-1") for f in files]))
+    for name, text in (("browser", all_of_it), ("hosts", h["hosts"]), ("dns", h["dns"])):
+        keep.append(os.memfd_create(name, 0))
+        os.write(keep[-1], text.encode())
+        os.lseek(keep[-1], 0, os.SEEK_SET)
+    keep.append(wire(h["ipv6"]))
+    for fd in keep:
+        os.set_inheritable(fd, True)
+    argv = sandbox_argv(h, base, *keep)
     os.execvp(argv[0], argv)
 
 
-def setting(name):
-    """One value from the settings file, the last one as everywhere (sbcommon.load_config, without loading it)."""
-    v = ""
-    with contextlib.suppress(OSError), open(CONF) as f:
-        for ln in f:
-            if ln.startswith(name + "="):
-                v = ln.partition("=")[2].strip().strip("\"'")
-    return v
+def ask_place():
+    """"" when this process now is in the machine's group for browsers (main_place), else why not."""
+    try:
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(5)
+            s.connect(PLACES)
+            said = s.recv(100).decode()
+    except OSError:
+        return "it isn't set up for browsers"
+    return "" if said == "ok" else said or "it couldn't make a place for the browser"
 
 
-def limit(cores):
-    """How many browsers of other machines this one runs at a time, all accounts together."""
-    v = setting("BROWSER_SLOTS")
-    return min(int(v), 64) if v.isdigit() else max(1, cores // 2)
+def wire(ipv6):
+    """A network namespace with loopback and one card, whose cable is the descriptor this returns. Made before the sandbox, in a
+    user namespace of its own, so nothing in the sandbox needs or has any privilege."""
+    uid, gid = os.getuid(), os.getgid()
+    os.unshare(os.CLONE_NEWUSER | os.CLONE_NEWNET)
+    for name, text in (("setgroups", "deny"), ("uid_map", f"0 {uid} 1"), ("gid_map", f"0 {gid} 1")):
+        with open(f"/proc/self/{name}", "w") as f:
+            f.write(text)
+    fd = os.open("/dev/net/tun", os.O_RDWR | os.O_NONBLOCK)
+    fcntl.ioctl(fd, 0x400454ca, struct.pack("16sH22x", b"eth0", 0x1002))      # TUNSETIFF: whole frames, no extra header
+    todo = ["link set lo up", f"link set eth0 mtu {MTU} up", f"addr add {NET4[0]}/29 dev eth0", f"route add default via {NET4[1]}"]
+    if ipv6:
+        todo += [f"addr add {NET6[0]}/64 dev eth0 nodad", f"route add ::/0 via {NET6[1]} dev eth0"]
+    subprocess.run(["ip", "-batch", "-"], input="\n".join(todo) + "\n", text=True, check=True, stdout=subprocess.DEVNULL)
+    with open("/proc/sys/net/ipv4/ip_unprivileged_port_start", "w") as f:       # localhost:80 is a port like any other
+        f.write("0")
+    return fd
 
 
-def room(load=None, cores=None, meminfo="/proc/meminfo"):
-    """Whether this machine has a quarter of its cores and of its memory (3 GB at least) left for its own work."""
-    cores, load = cores or os.cpu_count() or 1, os.getloadavg()[0] if load is None else load
-    with open(meminfo) as f:
-        m = {ln.split(":")[0]: int(ln.split()[1]) << 10 for ln in f if ln.startswith(("MemTotal", "MemAvailable"))}
-    return load + TAKES <= cores - max(1, cores / 4) and m["MemAvailable"] >= max(3 << 30, m["MemTotal"] / 4)
-
-
-def take_slot():
-    """One of the machine's places for a browser. The files are root's and only readable, so nobody can swap one; the lock
-    belongs to the browser's processes and ends with them. None: no place, or a machine that isn't set up for it."""
-    for i in range(limit(os.cpu_count() or 1)):
-        with contextlib.suppress(OSError):
-            fd = os.open(f"{SLOTS}/{i}", os.O_RDONLY)
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                return fcntl.fcntl(fd, fcntl.F_DUPFD, 100)      # kept by what runs next, and off 3 and 4 (run_there)
-            except OSError:
-                pass
-            finally:
-                os.close(fd)
-    return None
-
-
-def group():
-    """A group of its own for everything the browser starts, below this account's own work here. Chromium moves itself
-    out of the group it was started in when it can ask systemd; in the sandbox there is no way to."""
-    run = f"/run/user/{os.getuid()}"
-    if not os.path.exists(f"{run}/systemd/private") or not shutil.which("systemd-run"):
-        return []
-    os.environ["XDG_RUNTIME_DIR"] = run
-    return ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--slice=background.slice", "-p", "CPUWeight=20",
-            "-p", f"MemoryMax={MEMORY}", "-p", "MemorySwapMax=0", "--"]
-
-
-def sandbox_argv(h, base, fd):
-    """This machine's system read-only, an empty home and /tmp, no processes of anyone, and no network at all."""
-    a = [*sbsandbox.system_argv(h["host"], h["uid"]), "--unshare-net", "--tmpfs", "/tmp", "--dir", h["home"],
-         "--dir", "/run/treehouse-user", "--ro-bind", os.path.dirname(os.path.abspath(__file__)), "/run/treehouse-lib"]
+def sandbox_argv(h, base, fd, hosts, dns, tap):
+    """This machine's system read-only, an empty home and /tmp, no processes of anyone, and no way to this machine's network or
+    name service: names are looked up where the agent is."""
+    a = [*sbsandbox.system_argv(h["host"], h["uid"]), "--cap-drop", "ALL", "--tmpfs", "/tmp", "--dir", h["home"], "--tmpfs", "/run/systemd",
+         "--dir", "/run/treehouse-user", "--ro-bind", os.path.dirname(os.path.abspath(__file__)), "/run/treehouse-lib", "--tmpfs", "/etc"]
+    for e in sorted(os.scandir("/etc"), key=lambda e: e.name):
+        if e.name not in ("hosts", "resolv.conf"):
+            a += ["--symlink", os.readlink(e.path), e.path] if e.is_symlink() else ["--ro-bind-try", e.path, e.path]
+    a += ["--ro-bind-data", str(hosts), "/etc/hosts", "--ro-bind-data", str(dns), "/etc/resolv.conf"]
     if h["dir"]:
         a += ["--ro-bind", f"{base}/browser", h["dir"]]
     for i, f in enumerate(h["fonts"]):
         a += ["--ro-bind-try", f"{base}/fonts{i}", os.path.join(h["home"], f)]
+    # the agent's own variables aren't here: other accounts can read a command line, and a proxy's address can hold a password
     env = {n: v for n, v in os.environ.items() if re.match(r"^(PATH|NIX_LD\w*|LD_LIBRARY_PATH|LOCALE_ARCHIVE|TZDIR)$", n)}
-    env.update({n: str(v) for n, v in h["env"].items() if ENV.match(n)}, HOME=h["home"], USER=h["user"], TMPDIR="/tmp",
-               XDG_RUNTIME_DIR="/run/treehouse-user")
+    env.update(HOME=h["home"], USER=h["user"], TMPDIR="/tmp", XDG_RUNTIME_DIR="/run/treehouse-user")
     a.append("--clearenv")
     for n, v in sorted(env.items()):
         a += ["--setenv", n, v]
     return [*a, "--chdir", "/tmp", "--", os.path.realpath(sys.executable), "-I", "-c",
-            "import sys; sys.path.insert(0, '/run/treehouse-lib'); import sbbrowser; sbbrowser.run_there(int(sys.argv[1]))", str(fd)]
+            "import sys; sys.path.insert(0, '/run/treehouse-lib'); import sbbrowser; sbbrowser.run_there(*map(int, sys.argv[1:]))",
+            str(fd), str(tap)]
 
 
-def run_there(fd):
-    """Inside the sandbox: the browser, its proxy, and the frames to the agent's machine on stdin and stdout."""
+def run_there(fd, tap):
+    """Inside the sandbox: the browser, its network, and the frames to the agent's machine on stdin and stdout."""
     with os.fdopen(fd, "rb") as f:
-        f.seek(0)
         h = json.loads(f.read())
+    os.makedirs(f"{BOX}/profile", mode=0o700, exist_ok=True)
     for x in h["files"]:
         put_file(x.encode("latin-1"))
-    if h["profile"]:
-        os.makedirs(h["profile"], mode=0o700, exist_ok=True)
+    tap = fcntl.fcntl(tap, fcntl.F_DUPFD_CLOEXEC, 30)
     # the browser wants its pipes at 3 and 4: take those numbers before anything else does
-    cr, cw = os.pipe()
-    ar, aw = os.pipe()
-    ends = [fcntl.fcntl(x, fcntl.F_DUPFD_CLOEXEC, 20) for x in (cr, cw, ar, aw)]
-    for x in (cr, cw, ar, aw):
+    low = [*os.pipe(), *os.pipe()]
+    ends = [fcntl.fcntl(x, fcntl.F_DUPFD_CLOEXEC, 20) for x in low]
+    for x in low:
         os.close(x)
     for x in ends:
         with contextlib.suppress(OSError):
@@ -779,19 +934,15 @@ def run_there(fd):
     os.dup2(ends[3], 4)
     os.close(ends[0])
     os.close(ends[3])
-    loop(Far(h, ends[1], ends[2]).go)
+    loop(Far(h, ends[1], ends[2], tap).go)
 
 
 class Far:
-    def __init__(self, h, cmd, ans):
-        self.h, self.cmd_fd, self.ans_fd = h, cmd, ans
-        self.n, self.waiting, self.folders, self.sent, self.names = 0, {}, [], {}, {}
-        self.failed, self.used = b"ERR_CONNECTION_REFUSED", {}
-        self.proxy = socket.create_server(("127.0.0.1", 0), backlog=128)
-        self.p = subprocess.Popen(
-            [h["exe"], *[a for a in h["args"] if not a.startswith("--proxy-bypass-list")],
-             f"--proxy-server=socks5://127.0.0.1:{self.proxy.getsockname()[1]}", "--proxy-bypass-list=<-loopback>"],
-            pass_fds=(3, 4), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+    def __init__(self, h, cmd, ans, tap):
+        self.h, self.cmd_fd, self.ans_fd, self.tap = h, cmd, ans, tap
+        self.n, self.up, self.servers, self.names, self.wet = 0, False, {}, {}, bytearray()
+        self.p = subprocess.Popen([h["exe"], *h["args"]], pass_fds=(3, 4), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, bufsize=0, env=dict(os.environ, **h["env"]))
         os.close(3)
         os.close(4)
         os.write(cmd, json.dumps({"id": PROBE, "method": "Browser.getVersion"}).encode() + b"\0")
@@ -799,29 +950,45 @@ class Far:
     async def go(self):
         inp = await pipe_in(0)
         self.m = Mux(inp, await pipe_out(1))
-        await asyncio.start_server(self.socks, sock=self.proxy, limit=CHUNK)
-        self.cmd, self.ans = await pipe_out(self.cmd_fd), await pipe_in(self.ans_fd)
+        await self.mirror(self.h["ports"])
+        asyncio.get_running_loop().add_reader(self.tap, self.packets)
+        self.cmd, self.ans = await pipe_out(self.cmd_fd, HOLD), await pipe_in(self.ans_fd)
         out = [asyncio.ensure_future(self.text(await pipe_in(f), kind)) for f, kind in ((self.p.stdout, b"O"), (self.p.stderr, b"E"))]
-        asyncio.ensure_future(self.commands())
-        asyncio.ensure_future(self.count())
-        asyncio.ensure_future(self.m.beat(lambda: os._exit(1)))
+        # a lost agent's machine: only what is left here waits for it, so there is no hurry
+        self.tasks = [asyncio.ensure_future(t) for t in (self.commands(), self.m.beat(lambda: os._exit(1), 60), self.watch())]
         await self.answers()
         rc = await asyncio.to_thread(self.p.wait)
         await asyncio.wait(out, timeout=1)
-        self.m.send(b"X", 0, json.dumps({"rc": rc, "cpu": round(sum(self.used.values()), 1)}).encode())
+        self.stopped()
+        self.m.send(b"X", 0, json.dumps({"rc": rc}).encode())
         await self.m.w.drain()
-        await asyncio.sleep(2)       # the near side ends this
+        await asyncio.sleep(20)       # the near side ends this
         os._exit(0)
 
-    async def count(self):
-        """Processor time of everything in the sandbox. Looked at now and then: Chromium's helpers end without anyone
-        being told what they used."""
+    async def watch(self):
+        """What the browser starts goes first when this machine runs out of memory: Chromium itself puts its pages lower. And
+        whether one was stopped because of the group's own limit."""
+        mine = {"1", str(os.getpid())}
         while True:
             for p in filter(str.isdigit, os.listdir("/proc")):
-                with contextlib.suppress(OSError, IndexError), open(f"/proc/{p}/stat") as f:
-                    c = f.read().rsplit(")", 1)[1].split()
-                    self.used[p] = (int(c[11]) + int(c[12])) / os.sysconf("SC_CLK_TCK")
+                if p not in mine:
+                    with contextlib.suppress(OSError), open(f"/proc/{p}/oom_score_adj", "r+") as f:
+                        if int(f.read()) < 900:
+                            f.write("900")
+            if self.stopped():
+                return
             await asyncio.sleep(1)
+
+    def stopped(self):
+        """Tells the other side, once, when something here was stopped for memory."""
+        with contextlib.suppress(OSError, IndexError):
+            with open("/proc/self/cgroup") as f:
+                group = "/sys/fs/cgroup" + f.read().split("::")[1].strip()
+            with open(f"{group}/memory.events") as f:
+                if re.search(r"^oom_kill [1-9]", f.read(), re.M) and not self.up:
+                    self.up = True
+                    self.m.send(b"M")
+        return self.up
 
     async def text(self, r, kind):
         while b := await r.read(CHUNK):
@@ -833,95 +1000,179 @@ class Far:
             while True:
                 kind, sid, body = await self.m.next()
                 if kind == b"C":
-                    if b"downloadPath" in body:
-                        self.folder(body)
-                    self.cmd.write(body)
-                    await self.cmd.drain()
+                    for d in re.findall(rf"{BOX}/down/\d+".encode(), body):
+                        os.makedirs(d, exist_ok=True)
+                    await self.m.hand(self.cmd, body)
                 elif self.m.on(kind, sid, body):
                     pass
-                elif kind == b"o":
-                    f = self.waiting.pop(sid, None)
-                    if f and not f.done():
-                        f.set_result(body[0])
+                elif kind == b"n":
+                    self.wire_in(body)
+                elif kind == b"L":
+                    await self.mirror(json.loads(body))
                 elif kind == b"F":
                     put_file(body)
         except (OSError, asyncio.IncompleteReadError):
             os._exit(1)
-
-    def folder(self, body):
-        for m in body.split(b"\0"):
-            if b"setDownloadBehavior" in m[:400]:
-                d = json.loads(m)["params"].get("downloadPath")
-                if d and d not in self.folders:
-                    os.makedirs(d, exist_ok=True)
-                    self.folders.append(d)
 
     async def answers(self):
         got = Messages()
         while b := await self.ans.read(1 << 20):
             out = []
             for m in got.add(b):
-                if self.n == 0 and m.startswith(b'{"id":%d' % PROBE):
+                if m.startswith(b'{"id":%d' % PROBE):
                     self.m.send(b"R")
                     continue
-                top = m[:400]
-                if b'"Browser.download' in top:
+                if b".download" in m[:400]:       # its file goes ahead of the news that it finished
                     if out:
                         self.m.send(b"C", 0, b"\0".join(out) + b"\0")
                         out = []
                     await self.download(json.loads(m))
-                elif len(m) < 8192 and b"ERR_SOCKS_CONNECTION_" in m:      # the errors it would have had there
-                    m = m.replace(b"ERR_SOCKS_CONNECTION_FAILED", self.failed)
                 out.append(m)
             if out:
                 self.m.send(b"C", 0, b"\0".join(out) + b"\0")
                 await self.m.w.drain()
 
     async def download(self, d):
-        """A finished download's file goes ahead of the news that it finished."""
         p = d.get("params") or {}
-        if d.get("method") == "Browser.downloadWillBegin":
+        if str(d.get("method")).endswith(".downloadWillBegin"):
             self.names[p.get("guid")] = p.get("suggestedFilename") or ""
         elif p.get("state") == "completed":
-            for f in [os.path.join(x, n) for x in self.folders for n in (p["guid"], self.names.get(p["guid"])) if n]:
-                if os.path.isfile(f):
-                    out = list(file_frames(f, self.sent))
-                    os.unlink(f)
-                    for x in out:
-                        self.m.send(b"F", 0, x)
-                    await self.m.w.drain()
-                    return
+            down = f"{BOX}/down"
+            for i in sorted(os.listdir(down)) if os.path.isdir(down) else ():
+                for n in {os.path.basename(p.get("filePath") or ""), p.get("guid"), self.names.get(p.get("guid"))} - {"", None}:
+                    path = f"{down}/{i}/{n}"
+                    if os.path.isfile(path):
+                        with open(path, "rb") as f:
+                            os.unlink(path)
+                            first = True
+                            while (b := f.read(4 << 20)) or first:
+                                self.m.send(b"F", 0, json.dumps({"d": int(i), "n": n, "first": first}).encode() + b"\n" + b)
+                                await self.m.w.drain()
+                                first = False
+                        return
 
-    async def socks(self, r, w):
-        """One connection of the browser: where to, then the agent's machine opens it."""
-        try:
-            _, n = await r.readexactly(2)
-            await r.readexactly(n)
-            w.write(b"\5\0")
-            _, cmd, _, kind = await r.readexactly(4)
-            if kind == 1:
-                host = socket.inet_ntop(socket.AF_INET, await r.readexactly(4))
-            elif kind == 4:
-                host = socket.inet_ntop(socket.AF_INET6, await r.readexactly(16))
-            else:
-                host = (await r.readexactly((await r.readexactly(1))[0])).decode()
-            port = int.from_bytes(await r.readexactly(2), "big")
-            if cmd != 1:
-                w.close()
-                return
-            self.n += 1
-            sid = self.n
-            f = self.waiting[sid] = asyncio.get_running_loop().create_future()
-            self.m.send(b"s", sid, json.dumps({"h": host, "p": port}).encode())
-            code = await f
-            w.write(bytes([5, code, 0, 1, 0, 0, 0, 0, 0, 0]))
-            if code:       # the browser has one error for all of these; the test sees the one it would have had there
-                self.failed = b"ERR_NAME_NOT_RESOLVED" if code == 4 else b"ERR_CONNECTION_REFUSED"
-                w.close()
-                return
-            self.m.join(sid, r, w)
-        except (OSError, asyncio.IncompleteReadError):
-            w.close()
+    # the wire
+
+    def packets(self):
+        """From the browser's card to the agent's machine."""
+        out = []
+        with contextlib.suppress(BlockingIOError):
+            for _ in range(32):
+                if not (b := os.read(self.tap, 1 << 17)):
+                    asyncio.get_running_loop().remove_reader(self.tap)
+                    break
+                out += [len(b).to_bytes(4, "big"), b]
+        if out and self.m.w.transport.get_write_buffer_size() < NET_MAX:
+            self.m.send(b"n", 0, b"".join(out))
+
+    def wire_in(self, body):
+        self.wet += body
+        at = 0
+        while len(self.wet) - at >= 4:
+            n = int.from_bytes(self.wet[at:at + 4], "big")
+            if len(self.wet) - at - 4 < n:
+                break
+            with contextlib.suppress(OSError):
+                os.write(self.tap, self.wet[at + 4:at + 4 + n])
+            at += 4 + n
+        del self.wet[:at]
+
+    # the agent's localhost
+
+    async def mirror(self, ports):
+        """Listen here on what listens there."""
+        want = {tuple(x) for x in ports}
+        for k in self.servers.keys() - want:
+            self.servers.pop(k).close()
+        for v, a, p in want - self.servers.keys():
+            s = socket.socket(socket.AF_INET if v == 4 else socket.AF_INET6)
+            try:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                if v == 6:
+                    s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                s.bind((a, p))
+                self.servers[v, a, p] = await asyncio.start_server(self.connected, sock=s, limit=CHUNK, backlog=1024)
+            except OSError:
+                s.close()
+
+    async def connected(self, r, w):
+        self.n += 1
+        host, port = w.get_extra_info("sockname")[:2]
+        self.m.send(b"s", self.n, json.dumps({"h": host, "p": port}).encode())
+        self.m.join(self.n).start(r, w)
+
+
+# ---------- the machine's places for browsers ----------
+
+def setting(name):
+    """One value from the settings file, the last one as everywhere (sbcommon.load_config, without loading it)."""
+    v = ""
+    with contextlib.suppress(OSError), open(CONF) as f:
+        for ln in f:
+            if ln.startswith(name + "="):
+                v = ln.partition("=")[2].strip().strip("\"'")
+    return v
+
+
+def memory(path="/proc/meminfo"):
+    """(all of it, what is available), in bytes."""
+    with open(path) as f:
+        m = {ln.split(":")[0]: int(ln.split()[1]) << 10 for ln in f if ln.startswith(("MemTotal", "MemAvailable"))}
+    return m["MemTotal"], m["MemAvailable"]
+
+
+def limit(cores, total):
+    """How many browsers of other machines this one runs at a time, all accounts together: BROWSER_SLOTS, or half its cores,
+    and never more than SHARE of its memory holds when each uses all it may."""
+    v = setting("BROWSER_SLOTS")
+    return min(int(v) if v.isdigit() else max(1, cores // 2), int(total * SHARE // MEMORY))
+
+
+def room(running, load, cores, total, free):
+    """Whether this machine has a quarter of its cores and of its memory left for its own work with one more browser. running:
+    (age in seconds, bytes used) of each: the load and the memory of one that has just started don't show yet."""
+    soon = TAKES * (1 + sum(age < 60 for age, _ in running))
+    held = sum(max(0, (1 << 30) - used) for _, used in running) + (1 << 30)
+    return load + soon <= cores - max(1, cores / 4) and free - held >= max(2 << 30, total / 4)
+
+
+def places(group=GROUP):
+    out = []
+    with contextlib.suppress(OSError):
+        for e in os.scandir(group):
+            if e.name.endswith(".scope"):
+                with contextlib.suppress(OSError), open(f"{e.path}/memory.current") as f:
+                    out.append((time.time() - e.stat().st_mtime, int(f.read())))
+    return out
+
+
+def main_place():
+    """As root, for one connection to PLACES (nix/parts/browsers.nix): moves the process that connected into a group of its own in
+    browsers.slice, which every other work on the machine comes before, or says that there is no room. Nothing is read from
+    it. An account can't put its processes into another group than its own by itself, and all accounts weigh the same."""
+    s = socket.socket(fileno=0)
+    pid, uid, _ = struct.unpack("3i", s.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    with own_lock(PLACES + ".lock") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        now, cores, (total, free) = places(), os.cpu_count() or 1, memory()
+        if len(now) >= limit(cores, total) or not room(now, os.getloadavg()[0], cores, total, free):
+            s.sendall(FULL.encode())
+            return
+        if os.stat(f"/proc/{pid}").st_uid != uid:
+            return
+        name = f"browser-{uid}-{pid}.scope"
+        props = {"PIDs": ("au", "1", str(pid)), "Slice": ("s", os.path.basename(GROUP)), "MemoryMax": ("t", str(MEMORY)),
+                 "MemorySwapMax": ("t", "0"), "TasksMax": ("t", "2048"), "OOMPolicy": ("s", "continue"),
+                 "CollectMode": ("s", "inactive-or-failed")}
+        subprocess.run(["busctl", "call", "--quiet", "org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager",
+                        "StartTransientUnit", "ssa(sv)a(sa(sv))", name, "fail", str(len(props)),
+                        *[x for k, v in props.items() for x in (k, *v)], "0"], check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+        for _ in range(200):
+            with open(f"/proc/{pid}/cgroup") as f:
+                if name in f.read():
+                    s.sendall(b"ok")
+                    return
+            time.sleep(0.01)
 
 
 # ---------- getting a machine ready ----------
@@ -934,11 +1185,14 @@ def main_ready(key):
     os.chmod(base, 0o700)
     for n in os.listdir(base):
         with contextlib.suppress(OSError):
-            old = time.time() - os.stat(os.path.join(base, n, "ready")).st_mtime > KIT_DAYS * 86400
+            d, days = os.path.join(base, n), KIT_DAYS
+            if not os.path.exists(os.path.join(d, "ready")):       # half a copy: nobody is still at it a day later
+                days = 1
+            old = time.time() - os.stat(os.path.join(d, "ready") if days > 1 else d).st_mtime > days * 86400
             if old and n != key and re.fullmatch(r"[0-9a-f]{16}", n):
-                shutil.rmtree(os.path.join(base, n))
+                shutil.rmtree(d)
     disk = os.statvfs(home)
-    print(json.dumps({"v": PROTO, "fonts": system_fonts(), "tools": bool(shutil.which("bwrap") and shutil.which("rsync")),
+    print(json.dumps({"v": PROTO, "fonts": system_fonts(), "tools": all(map(shutil.which, ("bwrap", "rsync", "ip"))) and os.path.exists(PLACES),
                       "disk": disk.f_bavail / disk.f_blocks > 0.1}))
 
 
@@ -948,7 +1202,7 @@ def main_echo():
 
 
 def link_ms(argv):
-    """The slowest-but-one of 40 short round trips over ssh."""
+    """What three of four short round trips over ssh take at most. (The slowest ones say how busy this machine is.)"""
     p = subprocess.Popen([*argv, f"exec {shlex.quote(SERVE)} echo"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                          stderr=subprocess.DEVNULL, bufsize=0)
     times = []
@@ -968,30 +1222,31 @@ def link_ms(argv):
     finally:
         p.kill()
         p.wait()
-    return sorted(times[1:])[-2]
+    return sorted(times[1:])[29]
 
 
 def prepare(exe, name, dest, home):
-    """The browser and the account's fonts on that machine, and whether it is worth using. The record to keep."""
+    """The browser and the account's fonts on that machine, and whether it is worth using. The record to keep; "soon": what
+    is wrong may be over in minutes."""
     k, argv = kit(exe, home), [*ssh(home), dest]
     r = subprocess.run([*argv, f"exec {shlex.quote(SERVE)} ready {k['key']}"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
                        timeout=60)
     try:
         d = json.loads(r.stdout)
     except ValueError:
-        return k["key"], {"ok": False, "why": "it doesn't answer, or runs an older treehouse"}
+        return k["key"], {"ok": False, "why": "it doesn't answer, or runs an older treehouse", "soon": True}
     if d.get("v") != PROTO or not d["tools"] or not d["disk"]:
-        return k["key"], {"ok": False, "why": "its disk is nearly full" if not d.get("disk") else "a tool is missing there"}
+        return k["key"], {"ok": False, "why": "its disk is nearly full" if not d.get("disk") else "it isn't set up for browsers"}
     if d["fonts"] != system_fonts():
         return k["key"], {"ok": False, "why": "its fonts aren't the same"}
     ms = link_ms(argv)
     if ms > RTT_MS:
-        return k["key"], {"ok": False, "why": f"the link is slow ({ms:.0f} ms)"}
-    e = shlex.join(ssh(home))
+        return k["key"], {"ok": False, "why": f"the link is slow ({ms:.0f} ms)", "soon": True}
+    e = shlex.join(ssh(home, "c"))       # not on the connection that browsers use
     todo = [(k["dir"], "browser")] if k["dir"] else []
     todo += [(os.path.join(home, f), f"fonts{i}") for i, f in enumerate(k["fonts"])]
     for src, to in todo:
-        subprocess.run(["rsync", "-aL", "--delete", "-e", e, src + "/", f"{dest}:{KITS}/{k['key']}/{to}/"], check=True,
+        subprocess.run(["rsync", "-aL", "--delete", f"--bwlimit={COPY_KBS}", "-e", e, src + "/", f"{dest}:{KITS}/{k['key']}/{to}/"], check=True,
                        stdin=subprocess.DEVNULL, timeout=900)
     subprocess.run([*argv, f"touch {KITS}/{k['key']}/ready"], check=True, stdin=subprocess.DEVNULL, timeout=30)
     return k["key"], {"ok": True, "ms": round(ms, 1)}
@@ -1012,8 +1267,10 @@ def main_prepare(exe, dests):
             except No:
                 return
             except (OSError, subprocess.SubprocessError) as e:
-                key, rec = kit(exe, home)["key"], {"ok": False, "why": str(e)[:200]}
-            rec.update(at=time.time(), system=os.path.realpath(SYSTEM), browser=os.path.basename(os.path.dirname(os.path.dirname(exe))))
+                key, rec = kit(exe, home)["key"], {"ok": False, "why": str(e)[:200], "soon": True}
+            now = time.time()
+            rec.update(at=now, until=now + (AWAY_S if rec.pop("soon", False) else CHECK_S), system=os.path.realpath(SYSTEM),
+                       browser=os.path.basename(os.path.dirname(os.path.dirname(exe))))
             store.update(lambda d, n=name, k=key, r=rec: d.setdefault("kits", {}).setdefault(n, {}).__setitem__(k, r))
             print(f"{name}: {json.dumps(rec)}")
 
@@ -1021,10 +1278,8 @@ def main_prepare(exe, dests):
 def lines(home, now=None):
     """What `box route` says about browsers."""
     d, now, out = Store(home).read(), now or time.time(), []
-    for m, r in sorted((d.get("ran") or {}).items()):
-        out.append(f"  {m}: {r['n']} browsers ran there, {r['cpu'] / 60:.0f} processor-minutes that this machine didn't spend")
     for m, ks in sorted((d.get("kits") or {}).items()):
-        out += [f"  {m}: not used for {r['browser']}: {r.get('why')}" for r in ks.values() if not r.get("ok")]
+        out += [f"  {m}: ready for {r['browser']}" if r.get("ok") else f"  {m}: not used for {r['browser']}: {r.get('why')}" for r in ks.values()]
     for m, a in sorted((d.get("away") or {}).items()):
         if now < a.get("until", 0):
             out.append(f"  {m}: not used for a few minutes: {a['why']}")

@@ -252,6 +252,7 @@ Headless browsers work without root (system libraries are installed). Never ask 
   (`--headless=new` for Selenium); add `--disable-dev-shm-usage`. `xvfb-run` if something insists on a display.
 - Where the owner turned it on (`browser` in ROUTE_CHECKS), the headless Chromium of a Playwright test may run on another
   machine while your app stays here; nothing to change. A test that lost its browser says so: run it again.
+  `box route browsers off` keeps yours here, `TREEHOUSE_ROUTE=local CMD` one run's.
 - Reuse one browser and close pages; leaked Chrome processes eat your RAM limit.
 - If Chrome still won't start, `ldd <chrome> | grep "not found"` and `box install` those exact packages.
 

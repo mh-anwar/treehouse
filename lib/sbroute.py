@@ -938,10 +938,11 @@ def say(text):
 
 def kinds_on(cfg, home):
     """The kinds that move: ROUTE_CHECKS for the machine, `box route off` for one account."""
-    if os.path.exists(os.path.join(home, ".sharedbox", "route", "off")):
+    d = os.path.join(home, ".sharedbox", "route")
+    if os.path.exists(os.path.join(d, "off")):
         return ()
     want = str(os.environ.get("TREEHOUSE_ROUTE_ON") or cfg.get("ROUTE_CHECKS") or "").replace(",", " ").split()
-    return tuple(k for k in KINDS if k in want)
+    return tuple(k for k in KINDS if k in want and not (k == "browser" and os.path.exists(os.path.join(d, "browsers-off"))))
 
 
 SHIMS = "/usr/lib/sharedbox/route-bin"
@@ -967,6 +968,20 @@ def cmd_route(cfg, home, a):
     """`box route`: what moves, what was learned; on/off for this account; forget: compare everything again."""
     mem = Memory(home)
     off = os.path.join(mem.dir, "off")
+    if a.op == "browsers":
+        if a.which == "off":
+            with open(os.path.join(mem.dir, "browsers-off"), "w"):
+                pass
+            print("Browsers of tests start on this machine from now on. Ones that run elsewhere now finish there.")
+        elif a.which == "on":
+            with contextlib.suppress(OSError):
+                os.unlink(os.path.join(mem.dir, "browsers-off"))
+            print("Browsers of tests may run on another machine again." if "browser" in kinds_on(cfg, home)
+                  else "Moving browsers isn't turned on for this machine.")
+        else:
+            import sbbrowser
+            print("\n".join(sbbrowser.lines(home) or ["No browser has moved yet."]))
+        return
     if a.op == "off":
         with open(off, "w"):
             pass
@@ -1009,7 +1024,8 @@ def cmd_route(cfg, home, a):
 
 def add_parsers(s, cfg, home):
     x = s.add_parser("route", help="checks that run on another machine by themselves: what moves and why (on | off | forget)")
-    x.add_argument("op", nargs="?", default="status", choices=["status", "on", "off", "forget"])
+    x.add_argument("op", nargs="?", default="status", choices=["status", "on", "off", "forget", "browsers"])
+    x.add_argument("which", nargs="?", choices=["on", "off"], help="browsers on | off: only the browsers of tests")
     x.add_argument("--json", action="store_true")
     x.set_defaults(fn=lambda a: cmd_route(cfg, home, a))
 
