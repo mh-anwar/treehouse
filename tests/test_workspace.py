@@ -237,6 +237,20 @@ class Arrive(Machines):
                 t.join()
         self.assertEqual((len(starts), out), (1, ["export DB=db-1\n"] * 4))
 
+    def test_an_agent_that_asks_before_its_start_has_arrived_waits_for_it(self):
+        tree = self.checkout()
+        out = []
+        t = threading.Thread(target=lambda: out.append(ws.env_text(self.oak, tree)))
+        t.start()
+        time.sleep(0.5)
+        self.assertEqual(out, [])
+        with mock.patch.object(ws, "refresh_base"):
+            ws.arrive(self.oak, self.req, "ada", wait=10)
+        t.join(20)
+        self.assertEqual(out, ["export DB=db-1\n"])
+        with self.assertRaisesRegex(ws.Trouble, "no workspace"):       # at home there is nothing to wait for
+            ws.env_text(self.birch, self.root)
+
     def test_asleep_after_a_quiet_half_day_and_back_when_asked(self):
         rec = self.arrive()
         ws.tick(self.oak)

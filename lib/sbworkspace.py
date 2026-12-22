@@ -77,6 +77,7 @@ READY_FOR = 7 * 86400        # a rehearsal older than this no longer says enough
 REFRESH_EVERY = 86400        # lockfile, migrations or the project's scripts changed: rehearsed again, at most daily
 ARRIVE_WAIT = 180            # how long the other machine waits for T3 to make the checkout
 FRESH_WAIT = 15              # and how long a start waits for a newer version of a carried volume
+CLAIM_WAIT = 60              # how long `env` waits for the start of a checkout that nothing has claimed yet
 ARRIVE_EARLY = 10            # and T3 may have made it this long before the other machine heard of it
 SAVE_EVERY = 60
 SLEEP_AFTER = 12 * 3600      # nothing changed for this long: its services are removed (`env` starts them again)
@@ -648,11 +649,21 @@ def mine(home, cwd):
                  or cwd.startswith(os.path.realpath(r["worktree"]) + "/")), None)
 
 
+def rehearsed_here(home, cwd):
+    """`cwd` is a checkout of a project this machine has rehearsed, so of one whose home is elsewhere."""
+    rc, common, _ = sbprojects.run_git(["rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=cwd)
+    roots = {v.get("root") for v in sbprojects.read_json(os.path.join(base_dir(home), "ready.json"), {}).values()}
+    return rc == 0 and os.path.dirname(common.strip()) in roots
+
+
 def env_text(home, cwd, wait=900):
     """The services' variables for the workspace in `cwd`, once they're ready."""
-    end, again = time.monotonic() + wait, False
+    end, again, soon = time.monotonic() + wait, False, time.monotonic() + CLAIM_WAIT
     while True:
         rec = mine(home, cwd)
+        if not rec and time.monotonic() < soon and rehearsed_here(home, cwd):
+            time.sleep(0.3)       # a quick agent: its start is still on its way from home
+            continue
         if not rec:
             raise Trouble("This checkout has no workspace. On the project's own machine use the project's own commands.")
         if rec["state"] == "asleep":
