@@ -232,6 +232,7 @@ def build_parser():
     x = s.add_parser("_telemetry-export"); x.add_argument("--since", type=float, default=0)
     x.add_argument("--raw-since", type=float); x.set_defaults(fn=cmd_telemetry_export)  # another machine, over SSH
     x = s.add_parser("_me-export"); x.add_argument("--since", type=float, default=0)
+    x.add_argument("--parts", action="store_true")
     x.set_defaults(fn=cmd_me_export)  # another of your machines, over SSH
     x = s.add_parser("_portal"); x.add_argument("action"); x.add_argument("key", nargs="?")
     x.add_argument("arg", nargs="?"); x.set_defaults(fn=cmd_portal)

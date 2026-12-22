@@ -783,6 +783,7 @@ in `~/me/agents.db` (SQLite). `~/me/AGENTS.md` describes the tables; `~/me/queri
 - `box me stats`, `box me search WORDS` (`--thinking` to include the agents' reasoning), `box me sql "SELECT ..."`
   (read-only, `--json`).
 - Kept fresh automatically every ~15 minutes on every machine; now: `box me ingest`, `box me pull`.
+  Between machines only the new part of a session travels, compressed.
 - Laptops: `box laptop setup` has the laptop's agent save this same code there (`box me kit` prints it), index the
   laptop's sessions into its own ~/me/agents.db once a day, and send them to the machines (`box me import`, JSON
   lines on stdin; sessions claiming to be from a treehouse machine are left out). They show up here under the

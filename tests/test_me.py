@@ -1,12 +1,15 @@
 """Tests for lib/sbme.py (~/me/agents.db). Fake Claude Code and Codex transcripts in a temp home; no network, no root:
     python3 -m unittest tests.test_me -v"""
 
+import io
 import json
 import os
 import sys
 import tempfile
+import threading
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sbtestenv  # noqa: E402,F401  (first: shared conf/state for the run)
@@ -173,6 +176,97 @@ class MeTest(unittest.TestCase):
             st = sbme.stats(other)
             self.assertEqual((st["sessions"], st["messages"]), (2, 5))
             self.assertEqual(len(sbme.search(other, "beads")), 2)
+
+    def test_a_growing_session_sends_only_its_new_part(self):
+        path = os.path.join(self.home, ".claude/projects/p/long.jsonl")
+        t = "2026-11-21T10:{:02d}:{:02d}.000Z"
+        talk = [{"type": "user", "timestamp": t.format(i // 60, i % 60), "message": {"content": f"line {i} " + "x" * 500}}
+                for i in range(400)]
+        write(path, talk[:300])
+        sbme.ingest(self.home, "boxb")
+        size = {}
+
+        def sync(con):
+            """One pull over two pipes, as over ssh."""
+            r1, w1 = os.pipe()
+            r2, w2 = os.pipe()
+            sent = []
+
+            def send():
+                class Out:
+                    def __init__(self, f):
+                        self.f = f
+
+                    def write(self, x):
+                        sent.append(len(x))
+                        self.f.write(x)
+
+                    def flush(self):
+                        self.f.flush()
+                with os.fdopen(r2) as inp, os.fdopen(w1, "w") as out:
+                    sbme.export_parts(self.home, 0, "boxb", inp, Out(out))
+            th = threading.Thread(target=send)
+            th.start()
+            with os.fdopen(r1) as src, os.fdopen(w2, "w") as reply:
+                n = sbme.import_parts(con, src, reply)
+            th.join()
+            size["sent"] = sum(sent)
+            return n
+
+        def rows(home):
+            return [sbme.sql(home, q)[1] for q in (
+                "SELECT sid,seq,ts,role,text FROM messages ORDER BY sid,seq",
+                "SELECT sid,seq,name,input,output,is_error FROM tool_calls ORDER BY sid,seq",
+                "SELECT sid,seq,in_len,out_len FROM tool_blobs ORDER BY sid,seq",
+                "SELECT id,prompts,tool_calls FROM sessions ORDER BY id")]
+        with tempfile.TemporaryDirectory() as other:
+            sbme.ensure_dir(other)
+            con = sbme.connect(sbme.db_path(other))
+            sync(con)
+            self.assertEqual(rows(other), rows(self.home))
+            first = size["sent"]
+            write(path, talk)
+            sbme.ingest(self.home, "boxb")
+            sync(con)
+            self.assertEqual(rows(other), rows(self.home))
+            self.assertLess(size["sent"], first / 2)
+            sync(con)
+            self.assertLess(size["sent"], 5000)          # nothing changed: only the lists
+            write(path, talk[:10])                       # a rewritten, shorter transcript: the rest goes
+            sbme.ingest(self.home, "boxb")
+            sync(con)
+            self.assertEqual(rows(other), rows(self.home))
+            with self.assertRaises(ValueError):          # the sender died
+                sbme.import_parts(con, io.StringIO(""), io.StringIO())
+            con.close()
+
+    def test_pull_from_an_older_treehouse_and_a_dead_machine(self):
+        """A fake ssh runs this code's exporter; `old` refuses --parts as an older version's argparse does."""
+        sbme.ingest(self.home, "boxb")
+        bindir = os.path.join(self.home, "bin")
+        os.makedirs(bindir)
+        with open(os.path.join(bindir, "ssh"), "w") as f:
+            f.write(f"""#!{sys.executable}
+import sys
+sys.path.insert(0, {os.path.dirname(sbme.__file__)!r})
+import sbme
+dest, cmd = sys.argv[-2:]
+parts = "--parts" in cmd
+if dest == "dead": sys.exit(255)
+if dest == "old" and parts: sys.exit(2)
+if parts: sbme.export_parts({self.home!r}, 0, "boxb", sys.stdin, sys.stdout)
+else: print(*sbme.export_since({self.home!r}, 0, "boxb"), sep="\\n")
+""")
+        os.chmod(os.path.join(bindir, "ssh"), 0o755)
+        with mock.patch.dict(os.environ, PATH=bindir + ":" + os.environ["PATH"]):
+            for dest in ("new", "old"):
+                with tempfile.TemporaryDirectory() as other:
+                    sbme.ensure_dir(other)
+                    self.assertEqual(sbme.pull(other, {"boxb": dest}), {"boxb": 2})
+                    self.assertEqual(sbme.stats(other)["messages"], 5)
+            with tempfile.TemporaryDirectory() as other:
+                sbme.ensure_dir(other)
+                self.assertEqual(sbme.pull(other, {"boxb": "dead"}), {"boxb": "error (exit 255)"})
 
     def test_keep_history(self):
         p = os.path.join(self.home, ".claude/settings.json")

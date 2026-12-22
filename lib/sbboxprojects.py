@@ -212,6 +212,11 @@ def cmd_me_export(a):
     """Another of this person's boxes pulls the sessions this machine indexed (`box me pull`), as JSON lines."""
     import sbme
     if not os.path.exists(sbme.db_path(HOME)):
+        if a.parts:
+            print()          # nothing indexed yet: an empty list, which is an answer
+        return
+    if a.parts:
+        sbme.export_parts(HOME, a.since, me_box(), sys.stdin, sys.stdout)
         return
     for line in sbme.export_since(HOME, a.since, me_box()):
         print(line)
