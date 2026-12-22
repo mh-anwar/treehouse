@@ -169,7 +169,11 @@ def fake_friend_users(reg=None):
     return out
 
 
-sb.friend_users = fake_friend_users  # the only system lookup we replace: these accounts aren't real Linux users
+sb.friend_users = fake_friend_users  # these accounts aren't real Linux users
+# this machine's load, fixed: the pages say "Busy" and list a busy machine first, so the real numbers would make the
+# checks depend on what else runs on the machine
+sb.box_load = lambda: {"level": "calm", "ncpu": 8, "loadavg": [1.5, 1.2, 1.0], "psi_cpu": 2.0, "psi_mem": 0.0, "psi_io": 1.0,
+                       "mem_total": 32 << 30, "mem_avail": 18 << 30, "disk_total": 500 << 30, "disk_free": 300 << 30}
 
 lines = []
 cum = {"alice": 0, "bob": 0, ME: 0}
@@ -826,6 +830,7 @@ class PeerBox(BaseHTTPRequestHandler):  # another treehouse box answering /api/b
 PEER_PORT = free_port()
 serve(PEER_PORT, PeerBox)
 sbwebmachines.peer_url = lambda ip: f"http://127.0.0.1:{PEER_PORT if ip == '100.64.0.6' else free_port()}/api/box"  # "gone": refused
+sbwebmachines.PEER_EVERY = 3600  # asked once, here: a run slower than 3 x 30 s must not turn the others "Offline"
 sbwebmachines.peers_tick()
 for _ in range(100):
     if not any(p["busy"] for p in sbwebmachines.PEERS.values()):
