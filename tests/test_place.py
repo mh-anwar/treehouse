@@ -50,7 +50,7 @@ class FakeWorld:
         self.th = {"project": "p-here", "root": ROOT, "worktree": TREE, "runtime": "full-access", "interaction": "default",
                    "model": {"instanceId": "claudeAgent", "model": "big-model", "options": [{"id": "effort", "value": "high"}]}}
         self.facts = {"url": URL, "sha": SHA, "branch": "main", "tip": True}
-        self.env_needs = ""
+        self.env_needs, self.offered = "", []
         self.ties, self.is_warm, self.hot, self.jobs, self.asked = "", False, False, [], []
         self.__dict__.update(kw)
 
@@ -67,6 +67,7 @@ class FakeWorld:
     def only_here(self, root, rel, sha): return "which isn't committed" if rel == "notes.md" else ""
     def private(self, root, text): return ""
     def local_env(self, root): return self.env_needs
+    def offer(self, root, sha, old=()): self.offered.append((root, sha, old))
     def origin_key(self, root): return "github.com/ada/shop" if root == ROOT else ""
     def is_dir(self, path): return True
     def warm(self, root): return self.is_warm
@@ -359,8 +360,12 @@ class Place(unittest.TestCase):
         w.info["oakbox"]["back"] = ""                                  # it can't reach this machine: the next best can
         e, out = self.go(w)
         self.assertEqual(e["to"], "elmbox")
-        self.assertRegex(out["updatedInput"]["task"], f"git fetch -q --upload-pack='[^']*' ada@birchbox:{TREE} {SHA} && "
-                                                      f"git switch -q --detach {SHA}")
+        self.assertIn(f"git fetch -q ada@birchbox:{TREE} {SHA} && git switch -q --detach {SHA}", out["updatedInput"]["task"])
+        self.assertEqual(w.offered, [(TREE, SHA, [])])
+        self.state["offered"] = {"/tmp\nold": 1000.0 - 90000}
+        self.go(w, task="a day later")
+        self.assertEqual(w.offered[-1], (TREE, SHA, [["/tmp", "old"]]))
+        self.assertEqual(list(self.state["offered"]), [f"{TREE}\n{SHA}"])
         got = self.go(FakeWorld(facts=only_here), tool="t3_thread_launch", workspaceStrategy={
             "type": "worktree", "baseRef": "cart"})[1]["updatedInput"]
         self.assertIn(f"ada@birchbox:{ROOT} {SHA}", got["message"])
@@ -560,12 +565,18 @@ class Checkout(unittest.TestCase):
         """The command the task gives, against a server without protocol 2 (ssh servers drop its variable)."""
         sha = self.git("rev-parse", "HEAD", cwd=self.repo)
         self.commit("later")
+        self.git("commit", "--amend", "-qm", "and its branch no longer has it", cwd=self.repo)
+        w = p.World.__new__(p.World)
+        self.assertTrue(w.offer(self.repo, sha))
+        self.assertEqual(self.git("branch", "--format=%(refname)", cwd=self.repo), "refs/heads/main")    # nothing people see
         child = os.path.join(self.d, "child")
         self.git("init", "-q", child)
         cmd = re.search(r"`(git fetch.*?)`", p.pin_text(sha, f"{self.repo} {sha}")).group(1)
         old = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "protocol.version", "GIT_CONFIG_VALUE_0": "0"}
         subprocess.run(cmd, shell=True, check=True, cwd=child, capture_output=True, env={**os.environ, **old})
         self.assertEqual(self.git("rev-parse", "HEAD", cwd=child), sha)
+        w.offer(self.repo, self.git("rev-parse", "HEAD", cwd=self.repo), [(self.repo, sha)])
+        self.assertNotIn(sha, self.git("for-each-ref", "refs/treehouse", cwd=self.repo))
 
     def test_files_that_only_this_checkout_has(self):
         w, sha = p.World.__new__(p.World), self.git("rev-parse", "HEAD", cwd=self.repo)

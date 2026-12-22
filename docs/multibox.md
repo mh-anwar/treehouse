@@ -273,7 +273,7 @@ running from it, or a named file that Git ignores. A localhost service (a databa
 work here, in a new worktree too, except a `review` or `research` delegate, which only reads: elsewhere there is neither the
 file nor the service, and treehouse never copies either. A new worktree never gets uncommitted changes, here or there,
 so they don't hold it. Commits that aren't pushed don't either: the new session fetches the exact commit from this
-checkout over SSH (nothing is pushed anywhere; the command allows a commit that is no longer its branch's newest), on machines that said they can reach this one. Only machines in BOXES can receive work: a linked laptop never does.
+checkout over SSH (nothing is pushed anywhere; a ref under `refs/treehouse/` keeps it fetchable for a day after its branch has moved on), on machines that said they can reach this one. Only machines in BOXES can receive work: a linked laptop never does.
 
 **The project there.** `box _route-info` over SSH gives each machine's T3 projects by repository and which agent
 logins it has; cached in `~/.sharedbox/route-peers.json`, used for up to a day, read again in the background after

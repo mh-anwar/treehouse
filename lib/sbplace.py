@@ -422,10 +422,7 @@ def choose(here, room, usable, struggling=False, warm=False, cores=0):
 def pin_text(sha, source="origin"):
     """How a session gets to commit `sha`. A check first (its new checkout is usually there already), and a command that
     can't discard anything: agents rightly refuse a `git reset --hard` they can't trace to the person."""
-    why = ""
-    if source != "origin":      # over SSH a server only hands out its branches' newest commits, unless it is told otherwise
-        why = " It isn't pushed, so it comes from the checkout of the session that started you."
-        source = "--upload-pack='git -c uploadpack.allowAnySHA1InWant=true upload-pack' " + source
+    why = "" if source == "origin" else " It isn't pushed, so it comes from the checkout of the session that started you."
     return (f"The task is about commit {sha}. If `git rev-parse HEAD` shows another one, run "
             f"`git fetch -q {source} && git switch -q --detach {sha}` first; if that fails, stop and say so.{why}")
 
@@ -705,6 +702,14 @@ class World:
         out = sbprojects.run_git(["check-ignore", "--", *have], cwd=root, timeout=2)[1] if have else ""
         return out.split("\n")[0]
 
+    def offer(self, root, sha, old=()):
+        """Let other machines fetch `sha` from this checkout for a day, also once its branch has moved on: over SSH, Git
+        only hands out commits a ref points to. A ref of ours does that; asking the new session to override the server's
+        rule instead made one refuse. old: [(checkout, commit)] whose day is over."""
+        for tree, was in old:
+            sbprojects.run_git(["update-ref", "-d", "refs/treehouse/" + was], cwd=tree, timeout=2)
+        return sbprojects.run_git(["update-ref", "refs/treehouse/" + sha, sha], cwd=root, timeout=2)[0] == 0
+
     def local_env(self, root):
         return local_env(root)
 
@@ -943,6 +948,14 @@ def _place(event, w, store, now):
     source = "origin"
     if to in known["here_only"] or facts and not facts["branch"] and not on_origin:
         source = shlex.quote(f"{known['infos'][to]['back']}:{tree}") + " " + sha
+
+        def offered(s):
+            day_over = [k for k, t in (s.get("offered") or {}).items() if not 0 <= now - t < 82800 and k != f"{tree}\n{sha}"]
+            for k in day_over:
+                del s["offered"][k]
+            stamp(s, "offered", f"{tree}\n{sha}", now)
+            return [k.split("\n") for k in day_over if os.path.isdir(k.split("\n")[0])]
+        w.offer(tree, sha, store(offered))
     plan = {"to": to, "here": here, "env": known["envs"][to], "project": known["has"][to], "sha": sha,
             "why": why.partition(" (")[0], "base": "" if to in known["here_only"] else (facts or {}).get("branch", ""), "source": source, "dest": w.dest(to),
             "own": own, "home": w.home, "thread": th, "scratch": scratch}
