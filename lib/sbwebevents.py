@@ -106,6 +106,8 @@ EVENT_TEXT = {
     "janitor_container_stopped": "the cleanup stopped a test container of {user}'s whose command had ended",
     "janitor_zombies_nudged": "the cleanup reminded a program of {user}'s to collect its finished processes",
     "janitor_mode": "{user} set the cleanup to {mode}",
+    "problem_agent": "{user} turned handing problems to an agent {mode}",
+    "problem_asked": "an agent asked {user} for a decision about a problem",
     "drop_junk_removed": "an unexpected file in a request folder was removed",
     "fed_packages": "installed {packages} to match the other machines",
     "fed_trust": "this machine now trusts {box}",

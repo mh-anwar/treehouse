@@ -1,11 +1,13 @@
 """Problems for an agent instead of messages: noticing, grouping, limits, masking (lib/sbproblems.py, sharedbox-health)."""
 import importlib.machinery
 import importlib.util
+import json
 import os
 import sys
 import tempfile
 import types
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -212,6 +214,24 @@ class Health(unittest.TestCase):
     def test_off_is_the_default(self):
         self.assertFalse(sb.problem_agent(sb.DEFAULTS))
         self.assertTrue(sb.quiet(self.cfg))
+
+
+class Notes(unittest.TestCase):
+    def test_a_users_odd_file_cant_stop_the_check(self):
+        """The file is the user's own: times of the wrong type, in the future or not numbers at all."""
+        home = tempfile.mkdtemp()
+        me = types.SimpleNamespace(pw_name="bob", pw_uid=os.getuid(), pw_dir=home)
+        path = os.path.join(home, sb.ISSUES_REL)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        now = int(sb.time.time())
+        with open(path, "w") as f:
+            for ts in (str(now), now, now + 9 * DAY, None, [1]):
+                f.write(json.dumps({"ts": ts, "text": "the build cache fills up"}) + "\n")
+            f.write('{"ts": 1e999, "text": "x"}\n{"ts": NaN, "text": "x"}\n')
+        with mock.patch.object(sb.pwd, "getpwall", lambda: [me]):
+            rows = sb.read_issues()
+        self.assertEqual([r["ts"] for r in rows], [now, now])
+        self.assertEqual(len(P.notes_seen(rows, {}, now)), 2)
 
 
 class ClosingMessages(unittest.TestCase):

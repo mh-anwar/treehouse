@@ -35,6 +35,7 @@ from sbboxaccounts import (
     t3_json)
 from sbboxfed import PEER_LOGINS, portal_peer_code, portal_peer_login, portal_peer_logout, t3_env_id, t3_links_view
 from sbboxcrash import crash_list
+from sbboxproblems import PORTAL_PROBLEMS
 
 
 def portal_status():
@@ -543,6 +544,12 @@ def cmd_portal(a):
             except ValueError:
                 req = {}
             out = crash_list(req) if is_t3_owner() else {"ok": False, "error": "only the owner"}
+        elif a.action in PORTAL_PROBLEMS:  # federation: the main machine's pass over everyone's problems
+            try:
+                req = json.loads("" if sys.stdin.isatty() else sys.stdin.read(1 << 20) or "{}")
+            except ValueError:
+                req = {}
+            out = PORTAL_PROBLEMS[a.action](req) if is_t3_owner() else {"ok": False, "error": "only the owner"}
         elif a.action == "skills-repo-hook" and a.key in ("check", "pull"):  # GitHub's message, from root
             import sbskillsrepo as sr
             msg = skills_repo_hook_msg()

@@ -30,7 +30,8 @@ import sbreport
 
 _STATE = os.environ.get("SHAREDBOX_STATE", "/var/lib/sharedbox")
 LIST = os.path.join(_STATE, "problems", "list.json")    # root's: what's wrong on this machine, 0640 for the owner
-STATE_REL = ".sharedbox/problems.json"                  # the owner's: the threads started here, and the merged view
+STATE_REL = ".sharedbox/problems.json"                  # the owner's: the threads started on this machine
+VIEW_REL = ".sharedbox/problems-view.json"              # the owner's, on the main machine: every machine's, merged
 FOLDER_REL = ".local/state/treehouse/problems"          # the owner's: <key>/problem.md for the agent, its report.md
 RULES = "PROBLEMS.md"
 SCHEMA = 1

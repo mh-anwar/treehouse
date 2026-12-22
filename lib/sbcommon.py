@@ -918,10 +918,10 @@ def read_issues(since=0, users=None, limit=1 << 20):
         for line in data.splitlines():
             try:
                 r = json.loads(line)
-                ts = float(r.get("ts", 0))
-            except (ValueError, TypeError, AttributeError):
+                ts = r["ts"] = int(float(r.get("ts", 0)))
+            except (ValueError, TypeError, AttributeError, OverflowError):
                 continue
-            if ts >= since and isinstance(r.get("text"), str):
+            if since <= ts <= time.time() + 3600 and isinstance(r.get("text"), str):
                 r["user"] = pw.pw_name  # the file's owner, not whatever the line claims
                 r["kind"] = r.get("kind") if r.get("kind") in ISSUE_KINDS else "other"
                 out.append(r)

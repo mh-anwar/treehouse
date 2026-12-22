@@ -18,6 +18,7 @@ from sbboxt3 import cmd_t3, cmd_t3_wake
 from sbboxskills import cmd_skills_repo
 from sbboxfed import cmd_fed_user
 from sbboxcrash import cmd_crash, cmd_machine_trouble
+from sbboxproblems import cmd_problems
 from sbboxt3tick import cmd_t3_tick
 from sbboxstatus import cmd_backup, cmd_hackathon, cmd_reboot, cmd_status, cmd_swarm
 from sbboxrules import (
@@ -264,6 +265,13 @@ def build_parser():
                                    "PROVIDER MODEL|default, on, off, test")
     x.add_argument("op", nargs="?", default="list", choices=["list", "agent", "on", "off", "test", "rules"])
     x.add_argument("args", nargs="*"); x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_crash)
+    x = s.add_parser("problems", help="(owner) problems on the machines and the agent threads fixing them: list, on, off, "
+                                      "start KEY, done KEY, ask KEY")
+    x.add_argument("op", nargs="?", default="list", choices=["list", "on", "off", "start", "done", "ask"])
+    x.add_argument("key", nargs="?"); x.add_argument("text", nargs="*")
+    x.add_argument("--result", choices=["fixed", "not-ours", "needs-owner"], help="done: how it ended")
+    x.add_argument("--here", action="store_true", help="on, off: this machine only")
+    x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_problems)
     x = s.add_parser("telegram", help="phone alerts: status, link, test, notify LEVEL, unlink; (owner) setup, off")
     x.add_argument("op", nargs="?", choices=TG_OPS); x.add_argument("level", nargs="?")
     x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_telegram)

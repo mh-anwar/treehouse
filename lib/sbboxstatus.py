@@ -510,6 +510,9 @@ def cmd_status(a):
     if n_unread:
         lines.append(f"Inbox: {n_unread} unread of {n_open} open message(s)"
                      + (" (mention it; `box msg inbox` when your user asks)" if a.agent else " (box msg inbox)"))
+    from sbboxproblems import status_line
+    if status_line():
+        lines.append(status_line())
     if a.agent and g["friend"]:
         lines.append("Rules: projects are git repos in ~ (archived after "
                      f"{CFG['PROJECT_TTL_DAYS']} idle days, only if fully pushed), ~/keep is never touched; servers via "
