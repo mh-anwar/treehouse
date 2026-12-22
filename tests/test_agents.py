@@ -49,6 +49,22 @@ class Which(unittest.TestCase):
             self.assertIsNone(a.t3_scope_provider(unit), unit)
 
 
+class Sessions(unittest.TestCase):
+    def test_a_launcher_its_program_and_its_search_tool_are_one_session(self):
+        """Counted as three, a 24-core machine with idle sessions looked full and got no work."""
+        import sbcommon as sb
+        with tempfile.TemporaryDirectory() as proc:
+            for pid, parent, argv0 in ((10, 1, "/bin/sh"), (11, 10, "/opt/x/claude.exe"), (12, 11, "/bin/bash"), (13, 12, "ugrep"),
+                                       (14, 12, "claude"), (20, 1, "/opt/y/codex")):
+                os.mkdir(f"{proc}/{pid}")
+                with open(f"{proc}/{pid}/stat", "w") as f:
+                    f.write(f"{pid} (a (b) c) S {parent} 0 0")
+                with open(f"{proc}/{pid}/cmdline", "w") as f:
+                    f.write(argv0 + "\0--x\0")
+            agents = {p: (1000, "claude", 0) for p in (10, 11, 13, 14, 20, 99)}      # 99 has just ended
+            self.assertEqual(sb.agent_sessions(proc, agents), 3)      # 10, the one its shell started (14), and 20
+
+
 class SameListsEverywhere(unittest.TestCase):
     def test_oom_guard_names_every_agent(self):
         with open(os.path.join(ROOT, "bin", "sharedbox-agent-guard")) as f:

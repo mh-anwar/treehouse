@@ -88,7 +88,7 @@ def local_signals(sb):
     b = sb.box_load()
     ncpu = b["ncpu"] or 1
     return {"mem_psi": round(b["psi_mem"], 1), "load_per_core": round(b["loadavg"][1] / ncpu, 2),
-            "free_gb": round(b["mem_avail"] / (1 << 30), 1), "agents": len(sb.agent_processes()),
+            "free_gb": round(b["mem_avail"] / (1 << 30), 1), "agents": sb.agent_sessions(),
             "ncpu": ncpu, "mem_total": b["mem_total"]}
 
 

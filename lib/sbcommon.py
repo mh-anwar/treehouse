@@ -1185,6 +1185,23 @@ def agent_processes(uids=None, pids=None):
     return out
 
 
+def agent_sessions(proc="/proc", agents=None):
+    """How many agent sessions run here, every account's. One session is often two processes with an agent's name (a
+    launcher script and the program it starts), and Claude Code's own search tools run from its binary: neither is
+    another session. An agent started by an agent's shell is."""
+    a, n = agent_processes() if agents is None else agents, 0
+    for pid in a:
+        try:
+            with open(f"{proc}/{pid}/stat") as f:
+                parent = int(f.read().rsplit(")", 1)[1].split()[1])
+            with open(f"{proc}/{pid}/cmdline", "rb") as f:
+                name = os.path.basename(f.read(4096).split(b"\0")[0])
+        except (OSError, ValueError, IndexError):
+            continue
+        n += parent not in a and name not in (b"ugrep", b"rg", b"bfs")
+    return n
+
+
 def _tree_ticks(root_pids):
     """CPU ticks of each root pid plus all its descendants (builds, tests, dev servers it started)."""
     kids, ticks = {}, {}
