@@ -7,6 +7,9 @@ runs, the time until the agent was told.
 
 ## Handing back an earlier result: not built
 
+**Don't build this again without new numbers.** It would need a new measurement in which identical checks repeat far more
+often than below, and a way to show that the kinds of checks it covers never change their answer on the same files.
+
 The idea: a check that passed on exactly the same files isn't run again; the agent gets the earlier output.
 
 | | |
@@ -23,7 +26,7 @@ The idea: a check that passed on exactly the same files isn't run again; the age
   from outside, and 15 % of the repeats show that it matters.
 - **It costs what it saves for the rest.** Being sure means looking at every file the check could read, ignored ones and
   dependencies included, for each check: 0.02 to 2 s in the projects measured, plus 1 to 39 s to read them once in each
-  new worktree. Spread over all type checks and lints that is about the 0.8 hours it could save.
+  new worktree. Over all type checks and lints that is, by a rough estimate, about the 0.8 hours it could save.
 
 A silent mode that only records would have cost the same on each check, for a saving already known to be this small.
 
@@ -32,8 +35,8 @@ This is a replay of what agents ran, not of what was in their folders: a change 
 
 ## A reminder for helper agents: built (`lib/sbsuite.py`)
 
-385 helper sessions started a whole suite 1,148 times, 13.2 hours. 739 of these runs, 7.2 hours, were not the session's
-first: the most a reminder at the first one can save. The code isn't combined yet, so those runs prove little that the
+385 helper sessions started a whole suite 1,148 times, 13.2 hours. 739 of these runs, 7.2 hours, were by
+Claude Code helpers that had already started one in the same session: the most a reminder at the first one can save. The code isn't combined yet, so those runs prove little that the
 helper's own tests don't.
 
 - **What the agent sees**: one line next to the result of the command, once per session. It goes through Claude Code's
