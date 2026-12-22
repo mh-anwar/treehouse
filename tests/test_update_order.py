@@ -350,8 +350,18 @@ class Switch(unittest.TestCase):
         self.assertEqual(switch.would_stop_containers("would NOT restart the following changed units: docker.service"), [])
         out = lambda rc, t: (lambda *a, **k: subprocess.CompletedProcess(a, rc, t, ""))  # noqa: E731
         for n, rc, t, risky in ((3, 0, text, True), (0, 0, text, False), (3, 0, "would start: x", False), (3, 1, "", True)):
-            with mock.patch.object(switch, "containers", lambda n=n: n), mock.patch.object(switch, "run", out(rc, t)):
+            with mock.patch.multiple(switch, containers=lambda n=n: n, run=out(rc, t), restarts_user_docker=lambda new: False):
                 self.assertEqual(bool(switch.container_risk("/nix/store/x")), risky)
+
+    def test_an_accounts_own_docker_counts_too(self):
+        d = tempfile.mkdtemp(prefix="sbswitch-")
+        self.addCleanup(shutil.rmtree, d, True)
+        for name, text in (("a", "x=1\n"), ("b", "x=2\n"), ("c", "x=2\nX-RestartIfChanged=false\n")):
+            os.makedirs(os.path.join(d, name, os.path.dirname(switch.USER_DOCKER)))
+            with open(os.path.join(d, name, switch.USER_DOCKER), "w") as f:
+                f.write(text)
+        risk = lambda new: switch.restarts_user_docker(os.path.join(d, new), os.path.join(d, "a"))  # noqa: E731
+        self.assertEqual([risk("a"), risk("b"), risk("c")], [False, True, False])
 
     def apply(self, tailscale):
         """One switch where Tailscale's state is tailscale(system running now)."""

@@ -144,6 +144,23 @@ def would_stop_containers(text):
     return sorted(hit)
 
 
+USER_DOCKER = "etc/systemd/user/docker.service.d/overrides.conf"
+
+
+def restarts_user_docker(new, now="/run/current-system"):
+    """An account's own Docker would restart: dry-activate says nothing about accounts' units."""
+    old_text, new_text = (read_text(os.path.join(s, USER_DOCKER)) for s in (now, new))
+    return new_text != old_text and not re.search(r"^X-RestartIfChanged=false$", new_text, re.M)
+
+
+def read_text(path):
+    try:
+        with open(path) as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
 def container_risk(new):
     """Why switching to `new` would stop running containers, or ''. Not knowing counts as yes."""
     n = containers()
@@ -153,7 +170,7 @@ def container_risk(new):
             stderr=subprocess.STDOUT, text=True)
     if r.returncode != 0:
         return f"couldn't tell what it would do to {n} running container(s)"
-    hit = would_stop_containers(r.stdout)
+    hit = would_stop_containers(r.stdout) + (["accounts' own Docker"] if restarts_user_docker(new) else [])
     return f"it would restart {', '.join(hit)} and stop {n} running container(s)" if hit else ""
 
 
