@@ -31,11 +31,8 @@ Run `hostnamectl; cat /etc/os-release; id; systemctl --version | head -1; python
 - **NixOS** (`ID=nixos` in /etc/os-release): go on with step 1.
 - **A machine that already runs treehouse on Debian/Ubuntu**: it moves to NixOS in place, keeping its files, accounts
   and settings: [docs/nixos.md](docs/nixos.md) section 7. Skip the rest of this file.
-- **Any other Linux**: treehouse 3 and later is a NixOS add-on. Tell the owner the two ways and let them choose:
-  install NixOS on the machine first (this erases what is on it unless they keep a disk apart; then start here
-  again), or keep their Debian 12+/Ubuntu 22.04+ and use the 2.4 line, which gets fixes only:
-  `git clone -b release/2.4 https://github.com/mh-anwar/treehouse ~/treehouse`, and follow **that** folder's
-  INSTALL.md instead of this one.
+- **Any other Linux**: treehouse is a NixOS add-on. Tell the owner that NixOS has to be installed on the machine first,
+  and that this erases what is on it unless they keep a disk apart; then start here again.
 
 ## 1. Ask first (one message, all at once)
 1. **Admins:** which accounts on this machine are the owner's own? They are never limited. Suggest the

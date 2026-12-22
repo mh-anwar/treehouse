@@ -489,11 +489,9 @@ block there); the root filesystem may be on LVM.
 
 ## 8. What the Debian/Ubuntu install did that NixOS does not
 
-From 3.0 treehouse is NixOS only. Debian/Ubuntu (and Arch) machines stay on the 2.4 line (branch `release/2.4`,
-plain `vX.Y.Z` tags, fixes only): their updater never sees a NixOS-line release (`nixos-vX.Y.Z`), so nothing fails
-at night, and main's `install.sh` run by hand there stops with one line before changing anything. Section 7 moves
-such a machine over.
-
+From 3.0 treehouse is NixOS only; section 7 moves an older machine over. Until then nothing fails there at night: its
+updater only looks at plain `vX.Y.Z` tags, never at `nixos-vX.Y.Z`, and `install.sh` run by hand stops with one line
+before changing anything.
 
 | On Debian/Ubuntu | On NixOS |
 |---|---|
