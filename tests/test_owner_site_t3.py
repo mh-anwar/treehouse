@@ -3,6 +3,7 @@
 
 import os
 import pwd
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -61,6 +62,43 @@ class OwnerSiteT3(unittest.TestCase):
                 if os.getuid() or bad != "/etc":
                     ran, asked, out = self.pair("3775 " + bad, home)
                     self.assertEqual((ran, out["ok"]), ([], False), bad)
+
+
+@unittest.skipUnless(shutil.which("openssl"), "openssl makes the test key")
+class OnlyTheOwnerIsPaired(unittest.TestCase):
+    """A pairing for the owner's T3 is made by root alone, for a sign-in to the site whose signature it checks itself: not for a
+    friend, and not for a request that reached the page or root without passing Cloudflare and the front door."""
+
+    def test_a_pairing_needs_the_owner_s_own_signed_sign_in(self):
+        import test_access
+        t = test_access.Verify
+        t.setUpClass()
+        self.addCleanup(t.tearDownClass)
+        t = t()
+        good = t.token(email="owner@x.io")
+        head, claims, sig = good.split(".")
+        friend = t.token(email="friend@x.io")
+        ran = []
+
+        def as_user(_pw, cmd, **_kw):
+            ran.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, "Pairing URL: http://x/pair#token=t\n", "")
+        me = pwd.getpwuid(os.getuid())
+        cfg = {"OWNER_T3_PORT": "3773", "GATE_BACKEND_HOST": "127.0.0.1", "PUBLIC_MODE": "cloudflare", "CF_OWNER_EMAILS": "owner@x.io"}
+        with mock.patch.dict(sbadminportal.cf_email.__globals__, _verifier=t.verifier()), \
+                mock.patch.multiple(sbadminportal, cf_mode=lambda c: True, owner_t3_user=lambda c: me, as_user=as_user), \
+                mock.patch.object(sb, "log_event", lambda *a, **k: None), \
+                mock.patch.object(sbadminportal.urllib.request, "build_opener", lambda *a: mock.MagicMock()):
+            def ask(**req):
+                return sbadminportal.handle_owner_pair(cfg, "r", req)
+            for what, req in (("a friend's own sign-in", {"cf_jwt": friend}),
+                              ("a friend who says to be the owner", {"cf_jwt": friend, "email": "owner@x.io", "cf_email": "owner@x.io"}),
+                              ("the owner's claims under a friend's signature", {"cf_jwt": ".".join((head, claims, friend.split(".")[2]))}),
+                              ("no signature", {"cf_jwt": f"{head}.{claims}."}), ("no sign-in", {}), ("an empty one", {"cf_jwt": ""}),
+                              ("only an address", {"cf_jwt": "owner@x.io"}), ("an old one", {"cf_jwt": t.token(email="owner@x.io", exp=1)}),
+                              ("one for another site", {"cf_jwt": t.token(email="owner@x.io", aud=["b" * 20])})):
+                self.assertEqual((ask(**req).get("ok"), ran), (False, []), what)
+            self.assertEqual((ask(cf_jwt=good)["ok"], len(ran)), (True, 1))
 
 
 if __name__ == "__main__":
