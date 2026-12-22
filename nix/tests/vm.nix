@@ -852,7 +852,7 @@ let
     nodes.other = { virtualisation.vlans = [ 1 2 ]; networking.firewall.enable = false; environment.systemPackages = [ pkgs.python3 ]; };
     testScript = { nodes, ... }: let
       special = nodes.machine.specialisation;
-      image = pkgs.dockerTools.buildImage { name = "hello"; tag = "test"; copyToRoot = [ pkgs.pkgsStatic.busybox ]; };
+      image = pkgs.dockerTools.buildImage { name = "hello"; tag = "test"; copyToRoot = [ pkgs.pkgsStatic.busybox (pkgs.writeTextDir "www/echo" "hi\n") ]; };
       # says something every time /tmp/say changes, over one connection
       talk = pkgs.writeText "talk.py" ''
         import os, socket, sys, time
@@ -873,7 +873,7 @@ let
       ts4 = machine.succeed("ip -4 -br addr show eth2 | grep -oE '192[.]168[.]2[.][0-9]+'").strip()
 
       machine.succeed("docker load < ${image} && docker network create --ipv6 six")
-      web = "hello:test /bin/httpd -f -h /bin"
+      web = "hello:test /bin/httpd -f -h /www"     # a few bytes: this is about reaching a port, not about downloads
       machine.succeed(f"docker run -d --name every -p 0.0.0.0:8080:80 -p '[::]:8080:80' {web}")
       machine.succeed(f"docker run -d --name every6 --network six -p 0.0.0.0:8081:80 -p '[::]:8081:80' {web}")
       machine.succeed("docker run -d --name echo -p 0.0.0.0:8082:80 hello:test /bin/nc -lk -p 80 -e /bin/cat")
@@ -888,9 +888,9 @@ let
       as_bob("export DOCKER_HOST=unix://$XDG_RUNTIME_DIR/docker.sock; docker load < ${image}; docker run -d -p 0.0.0.0:8099:80 " + web)
       machine.wait_until_succeeds("curl -fsS -o /dev/null http://127.0.0.1:8099/echo")
 
-      def reach(node, host, port):      # a closed port never connects; an open one may be slow to deliver on a busy machine
+      def reach(node, host, port):
           path = "" if port in (8070, 8091) else "echo"
-          return node.execute(f"curl -gfsS --connect-timeout 3 -m 60 -o /dev/null http://{host}:{port}/{path}")[0] == 0
+          return node.execute(f"curl -gfsS -m 10 --connect-timeout 3 -o /dev/null http://{host}:{port}/{path}")[0] == 0
 
       def same_as_ever():
           for port in (8080, 8081, 8099, 8091):
