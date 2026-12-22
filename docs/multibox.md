@@ -277,7 +277,7 @@ checkout over SSH (nothing is pushed anywhere; the command allows a commit that 
 logins it has; cached in `~/.sharedbox/route-peers.json`, used for up to a day, read again in the background after
 10 minutes. When the best machine lacks the project, this start goes to the next best (or stays) and the project is
 cloned and added to T3 there in the background (the same code as `box projects`: a folder that is something else is
-left alone), so the next start can go. A provider that isn't signed in there rules the machine out.
+left alone), so the next start can go. A machine that couldn't take it leaves the turn to the next one for 6 hours. A provider that isn't signed in there rules the machine out.
 
 **Never in the way.** A start here costs about 0.2-0.3 s, one that moves about the same with a warm cache. The whole
 hook has 4 seconds; a machine that doesn't answer in 1.5 s is skipped for a minute. Any error, timeout or missing piece

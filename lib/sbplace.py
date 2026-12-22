@@ -48,7 +48,7 @@ import sbbalance
 import sbprojects
 
 LOG_REL = os.path.join(".sharedbox", "placements.jsonl")       # one line per decision, newest last
-STATE_REL = os.path.join(".sharedbox", "route-state.json")     # {"seen", "down", "prepare", "bad": times by key, "moved":
+STATE_REL = os.path.join(".sharedbox", "route-state.json")     # {"seen", "down", "prepare", "cant", "bad": times by key, "moved":
 #                                                                {call: [[machine, tool call]]}, "sent": see count()}
 PEERS_REL = os.path.join(".sharedbox", "route-peers.json")     # {machine: its _route-info + "ts", "asked": {machine: when}}
 OFF_REL = os.path.join(".sharedbox", "balance-off")
@@ -62,6 +62,7 @@ DOWN_FOR = 60             # a machine that didn't answer isn't asked again for t
 BAD_FOR = 600             # a machine where a start failed gets no new ones for this long
 RETRY_WINDOW = 1800       # the same call again within this: the moved one failed, so it runs here
 PREPARE_EVERY = 3600      # bringing a missing project to a machine is tried at most this often
+CANT_FOR = 6 * 3600       # a machine that couldn't take a project isn't the one to bring it to for this long
 PENDING_FULL, PENDING_GONE = 180, 600   # a start counts as PENDING_CORES for 3 minutes, then fades until 10
 WARM_ROOM = 0.5           # installed dependencies are worth staying for while this share of the cores is free
 DISK_FREE = 15            # % of a machine's disk: with less, sessions from elsewhere (checkouts, dependencies) don't go there
@@ -857,11 +858,14 @@ def _place(event, w, store, now):
             if not linked:
                 return here_since("it needs commits that are only on this machine")
         able = {n for n in linked if n in infos and all(x in (infos[n].get("ready") or {}) for x in logins)}
-        top = best(able)
-        if top == here:
+        if best(able) == here:
             return here_since("the machines with more room didn't say what they have" if not infos else
                               "its agent isn't signed in on a machine with more room")
         has = known["has"] = {n: infos[n].get("scratch") if scratch else infos[n]["projects"].get(project) for n in able}
+        # the roomiest machine that has the project or could get it: one that couldn't leaves the turn to the next
+        top = best({n for n in able if has.get(n) or not recent(s, "cant", f"{n}:{project}", now, CANT_FOR)})
+        if top == here:
+            return here_since("the machines with more room couldn't get a copy of its project (box balance)")
         note = ""
         if not has.get(top) and not scratch:
             if not recent(s, "prepare", f"{top}:{project}", now, PREPARE_EVERY):
@@ -972,6 +976,8 @@ def route_prepare(w, name, req, remote):
     ans = remote(w.dest(name), {"projects": [{"name": base, "url": url}]})
     row = (ans.get("results") or [{}])[0] if isinstance(ans, dict) else {}
     ok = bool(row.get("t3"))
+    if not ok:
+        with_state(w.home)(lambda s: stamp(s, "cant", f"{name}:{repo_key(url)}", time.time()))
     write_log(w.home, {"ts": time.time(), "tool": "prepare", "title": base, "from": w.here(), "to": "", "on": name,
                        "why": f"{base} is on {name} now" if ok else
                        f"{base} couldn't be put on {name}: " + str(row.get("note") or (ans or {}).get("error") or "?")[:160]})
