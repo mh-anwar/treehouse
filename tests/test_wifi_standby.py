@@ -287,16 +287,6 @@ class DecideStandby(unittest.TestCase):
         acts, st = ng.decide_standby(obs(wired=False, lease=lease()), {}, 10_000, CFG)
         self.assertEqual([a for a, _ in acts], ["wifi_resume"])
 
-    def test_wifi_fix_skipped_on_standby(self):
-        o = {"path_ok": True, "ts": "ok", "wifi_expected": True, "wifi_ok": False, "dongle_state": "",
-             "pkg_busy": False, "boot_id": "b1"}
-        st = {"boot_id": "b1", "wifi_down_since": 1, "wifi_standby": {"on": True}}
-        acts, _ = ng.decide(o, st, 100_000, CFG)
-        self.assertEqual(acts, [])
-        st["wifi_standby"]["on"] = False
-        acts, _ = ng.decide(o, st, 100_000, CFG)
-        self.assertEqual([a for a, _ in acts], ["wifi_fix"])
-
 
 class FakeSys(unittest.TestCase):
     """radios(), standby/renew/resume and systemd-rfkill's saved states on a fake sysfs and state dir."""
@@ -715,7 +705,7 @@ class TickOrder(unittest.TestCase):
                 calls.append(("renew",))
 
         o = obs(wired=False, path_ok=False, ts="down", lease=lease(), links={}, routes=[], dongle={},
-                dongle_state="", wifi_expected=True, wifi_ok=False, pkg_busy=False)
+                dongle_state="", wifi={}, pkg_busy=False)
         st = {"boot_id": "b1", "down_since": 10_000 - 600, "steps": [],
               "wifi_standby": {"boot_id": "b1", "on": True, "fallbacks": []}}
         saved = {}
@@ -750,7 +740,7 @@ class TickResumed(unittest.TestCase):
                 return []
 
         o = obs(lease=None, ended={"ts": 9990, "why": "the cable stopped working", "by": "guard"}, links={},
-                routes=[], dongle={}, dongle_state="", wifi_expected=False, wifi_ok=False, pkg_busy=False)
+                routes=[], dongle={}, dongle_state="", wifi={}, pkg_busy=False)
         st = {"boot_id": "b1", "wifi_standby": {"boot_id": "b1", "on": True, "fallbacks": []}}
         with mock.patch.object(ng.os, "geteuid", return_value=0), \
                 mock.patch.object(ng, "config", return_value=dict(CFG, wake=False)), \

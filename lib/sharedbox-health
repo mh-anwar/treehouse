@@ -453,6 +453,22 @@ def backup_failing(st, last_ok, last_try, now):
     return []
 
 
+NET_GUARD = os.path.join(sb.STATE_DIR, "net-guard.json")
+SPARE_DOWN_S = 15 * 60      # net-guard has restarted and re-plugged it by then. A problem needs two hourly checks
+
+
+def spare_problems(st, now):
+    """A Wi-Fi adapter that worked, and has no connection while another link carries the machine: nobody notices, and
+    the machine is offline when that one goes too."""
+    out = []
+    for n, s in sorted((st.get("spares") or {}).items()):
+        if s.get("worked") and s.get("down") and now - s["down"] >= SPARE_DOWN_S and now - (st.get("checked") or 0) < 3600:
+            tried = f", re-plugged {s['resets']} time(s) in software" if s.get("resets") else ""
+            out.append(("yellow", f"a spare Wi-Fi adapter is down: {n} for {(now - s['down']) / 3600:.1f} h{tried}. The "
+                                  "machine is online over another link only"))
+    return out
+
+
 def problems(cfg, g, findings):
     """(level, message) list; level 'red' or 'yellow'."""
     p = []
@@ -471,6 +487,7 @@ def problems(cfg, g, findings):
         p.append(("red", "treehouse services failed: " + ", ".join(ours[:6])))
     if others:
         p.append(("yellow", "failed services: " + ", ".join(others[:6])))
+    p += spare_problems(sb.read_json(NET_GUARD, {}) or {}, time.time())
     for x in g.get("stopped_services") or []:
         # one message per service: the hourly alert sends each once, then reminds weekly while it stays down
         p.append(("red", f"{x['user']}'s `box serve` service {x['name']} is down and won't restart: {x['why']}"
@@ -879,7 +896,7 @@ REPORT = re.compile(r"weekly health:|daily digest:")   # messages that ask nothi
 
 
 ALONE = 2 * 3600         # nobody read this machine's list for this long: no agent can start, so this check tells the owner
-AGENT_TOO = re.compile(r"disk getting full|coding agent|no metrics recorded")
+AGENT_TOO = re.compile(r"disk getting full|a spare Wi-Fi adapter is down|coding agent|no metrics recorded")
 
 
 def for_agent(cfg, g, urgent, probs):

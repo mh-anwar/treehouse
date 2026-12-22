@@ -13,8 +13,13 @@ restarted, and a dongle whose USB device is there but whose network interface va
 (USB `authorized` 0 -> 1). When a gateway answers and only Tailscale is offline, only tailscaled is restarted (at
 NET_GUARD_RESTART_MIN, then every 15 min): the local network works, so it is left alone. After NET_GUARD_REBOOT_MIN (20), only if no gateway answers on any link: reboot, at most
 once per NET_GUARD_REBOOT_EVERY_HOURS (6), never while a system update runs; the reason is kept for `box tune` and
-`box telemetry`. With the box up on a cable, a Wi-Fi link that stays dead is restarted in the background (at most
-every 30 min) so it is ready to take over. Plain code, no agent.
+`box telemetry`. Plain code, no agent.
+
+A spare: a Wi-Fi adapter without a connection while another link carries the machine. It is brought back so it can take
+over: its supplicant is restarted after NET_GUARD_RESTART_MIN (5) and then every 30 min, and a USB one that still hangs
+5 minutes later is re-plugged in software (some drivers can't wake their chip any more and say so for ever), 3 times
+at most until it works again. Never the adapter that carries the traffic: that is looked at again right before. One
+that worked before and stays down is on record (`spares` in the state) and becomes a problem in the hourly check.
 
 Machines wake each other: while another treehouse machine (BOXES) is online and on the same LAN, its network
 card's address is remembered; when it drops off Tailscale for NET_GUARD_WAKE_AFTER_MIN (3), every machine that
@@ -68,7 +73,9 @@ DEFAULTS = {"NET_GUARD": "1", "NET_GUARD_RECONFIGURE_MIN": "2", "NET_GUARD_RESTA
 WAKE_EVERY_S = 5 * 60           # a machine that stays offline gets a Wake-on-LAN packet this often
 LEARN_EVERY_S = 60 * 60         # how often an online peer's LAN address is looked up again
 REPEAT_RESTART_S = 15 * 60      # while still down, networkd/tailscaled are restarted again this often
-WIFI_FIX_EVERY_S = 30 * 60      # background repair of a dead Wi-Fi link while the cable carries the box
+WIFI_FIX_EVERY_S = 30 * 60      # background repair of a spare Wi-Fi adapter while another link carries the box
+SPARE_RESETS = 3                # re-plugs of a spare that stays down; more won't help (out of range, broken)
+SPARE_FORGET_S = 30 * 86400     # a spare that last worked longer ago than this isn't one any more
 HISTORY = 30                    # actions kept in the state file
 FALLBACK_WINDOW_S = 6 * 3600    # standbys that ended because something failed, counted over this long...
 STANDBY_BACKOFF = (1, 5, 15, 30)  # ...make the next one wait this many times WIFI_STANDBY_AFTER_MIN
@@ -295,14 +302,14 @@ def observe(st):
     for n, ln in wifi_links.items():
         if ln["usb"]:
             dongle = dict(ln["usb"], iface=n)
-    if wifi_links:
-        dongle_state = "ok"
-    elif dongle.get("usb"):
+    dongle_state = "ok" if wifi_links else ""
+    if dongle.get("usb") and dongle["usb"] not in [(ln["usb"] or {}).get("usb") for ln in wifi_links.values()]:
         d = os.path.join(SYS_USB, dongle["usb"])
         here = f"{read(d + '/idVendor')}:{read(d + '/idProduct')}"
-        dongle_state = "no_netdev" if here == dongle.get("id") else "gone"
-    else:
-        dongle_state = ""
+        if here == dongle.get("id"):
+            dongle_state = "no_netdev"      # also beside another Wi-Fi adapter that works
+        elif not wifi_links:
+            dongle_state = "gone"
     conf = wifi_configured()
     ts = tailscale_state()
     standby = {"wired_ok": False, "wired_why": "", "radios": [], "lease": None, "ended": None, "guard_ok": False,
@@ -323,10 +330,24 @@ def observe(st):
     return {**standby, "links": links, "path_ok": any(r["ok"] for r in routes) or ts == "ok", "ts": ts,
             "routes": [f"{r['dev']} via {r['gateway'] or '-'}: {'ok' if r['ok'] else 'no answer'}" for r in routes
                        if r["dev"] not in links],
-            "wifi_conf": conf, "wifi_expected": bool(conf) and (bool(wifi_links) or dongle_state == "no_netdev"),
-            "wifi_ok": any(ln["gw_ok"] or (ln["carrier"] and ln["ipv4"]) for ln in wifi_links.values()),
+            "wifi_conf": conf,             "wifi": wifi_state(wifi_links, dongle, dongle_state) if conf else {},
             "dongle": dongle, "dongle_state": dongle_state, "pkg_busy": pkg_busy(),
             "boot_id": read("/proc/sys/kernel/random/boot_id")}
+
+
+def wifi_state(wifi_links, dongle, dongle_state):
+    """{adapter: {"ok", "usb"}}: every Wi-Fi adapter that should be connected. One that is switched off (rfkill: a
+    standby, or by hand) isn't here; a dongle whose interface vanished is."""
+    out = {n: {"ok": ln["gw_ok"] or bool(ln["carrier"] and ln["ipv4"]), "usb": (ln["usb"] or {}).get("usb", "")}
+           for n, ln in wifi_links.items() if not radio_off(n)}
+    if dongle_state == "no_netdev" and dongle.get("iface"):
+        out[dongle["iface"]] = {"ok": False, "usb": dongle["usb"]}
+    return out
+
+
+def radio_off(iface, sys_net=SYS_NET):
+    return any(read(os.path.join(d, f)) == "1" for d in glob.glob(os.path.join(sys_net, iface, "phy80211", "rfkill*"))
+               for f in ("soft", "hard"))
 
 
 def guard_works(g, now, boot):
@@ -382,13 +403,13 @@ def describe(obs):
 # ---------------------------------------------------------------- deciding (pure: unit-tested)
 
 def decide(obs, st, now, cfg):
-    """(actions, new state). obs: observe()'s dict (only path_ok, ts, wifi_expected, wifi_ok, dongle_state,
-    pkg_busy, boot_id are used). Actions: list of (name, detail); names: recovered, reconfigure, restart,
-    ts_restart, usb_reset, reboot, reboot_blocked, wifi_fix."""
+    """(actions, new state). obs: observe()'s dict (only path_ok, ts, dongle_state, pkg_busy, boot_id
+    are used). Actions: list of (name, detail); names: recovered, reconfigure, restart, ts_restart, usb_reset, reboot,
+    reboot_blocked."""
     st = dict(st)
     acts = []
     if st.get("boot_id") != obs.get("boot_id"):   # a new boot: an outage from before it doesn't count
-        st.update(boot_id=obs.get("boot_id"), down_since=None, steps=[], blocked=None, wifi_down_since=None)
+        st.update(boot_id=obs.get("boot_id"), down_since=None, steps=[], blocked=None)
     healthy = obs["path_ok"] and obs["ts"] != "down"
     st["checked"] = now
     if healthy:
@@ -396,17 +417,6 @@ def decide(obs, st, now, cfg):
             acts.append(("recovered", f"network back after {dur(now - st['down_since'])}"))
             st["last_outage"] = {"start": st["down_since"], "end": now, "steps": st.get("steps") or []}
         st.update(down_since=None, steps=[], blocked=None)
-        # the cable carries the box but the Wi-Fi is dead: fix it now, so it can take over when the cable goes
-        if obs.get("wifi_expected") and not obs.get("wifi_ok") and not (st.get("wifi_standby") or {}).get("on"):
-            st["wifi_down_since"] = st.get("wifi_down_since") or now
-            if now - st["wifi_down_since"] >= cfg["t2"] and now - (st.get("last_wifi_fix") or 0) >= WIFI_FIX_EVERY_S:
-                acts.append(("wifi_fix", f"Wi-Fi down for {dur(now - st['wifi_down_since'])} while the box is "
-                                         "up on another link"))
-                if obs.get("dongle_state") == "no_netdev":
-                    acts.append(("usb_reset", "the dongle is on USB but has no network interface"))
-                st["last_wifi_fix"] = now
-        else:
-            st["wifi_down_since"] = None
         return acts, st
     st["down_since"] = st.get("down_since") or now
     down = now - st["down_since"]
@@ -448,6 +458,44 @@ def decide(obs, st, now, cfg):
         acts.append(("reboot", f"no working network for {dur(down)}"))
         st["last_reboot"] = {"ts": now, "down_s": int(down)}
     st["steps"] = steps
+    return acts, st
+
+
+def decide_spares(obs, st, now, cfg):
+    """(actions, new state) for Wi-Fi adapters without a connection while the machine is online: each such one is a
+    spare, whatever the others do. Actions: (wifi_fix | spare_reset, adapter, detail). st["spares"]: {adapter: {"worked":
+    when it last did, "down": since, "fixed": last repair, "resets"}}."""
+    st = dict(st)
+    old, new, acts, wifi = st.get("spares") or {}, {}, [], obs.get("wifi") or {}
+    online = obs["path_ok"] and obs["ts"] != "down" and not (st.get("wifi_standby") or {}).get("on")
+    for n, s in old.items():        # not there now (unplugged, switched off): only when it last worked is kept
+        if n not in wifi and now - (s.get("worked") or 0) < SPARE_FORGET_S:
+            new[n] = {"worked": s["worked"]}
+    for n, w in sorted(wifi.items()):
+        s = dict(old.get(n) or {})
+        if w["ok"]:
+            if s.get("down") and s.get("fixed"):
+                acts.append(("spare_back", n, f"connected again after {dur(now - s['down'])}"))
+            new[n] = {"worked": now}
+            continue
+        new[n] = s
+        if not online or st.get("boot_id") != s.get("boot"):    # an outage of the machine, or a start, has its own steps
+            s.update(down=None, fixed=0, resets=0, boot=st.get("boot_id"))
+            if not online:
+                continue
+        s["down"] = s.get("down") or now
+        down = now - s["down"]
+        if not cfg["t2"] or down < cfg["t2"]:
+            continue
+        said = f"no connection for {dur(down)} while the machine is online on another link"
+        if w["usb"] and s["fixed"] and s["resets"] < SPARE_RESETS and \
+                now - s["fixed"] >= (WIFI_FIX_EVERY_S if s["resets"] else cfg["t2"]):
+            s.update(fixed=now, resets=s["resets"] + 1)
+            acts.append(("spare_reset", n, said))
+        elif now - s["fixed"] >= WIFI_FIX_EVERY_S:
+            s["fixed"] = now
+            acts.append(("wifi_fix", n, said))
+    st["spares"] = new
     return acts, st
 
 
@@ -667,12 +715,6 @@ def act(name, obs):
     elif name == "ts_restart":
         if unit_exists("tailscaled.service"):
             systemctl("restart", "tailscaled.service")
-    elif name == "wifi_fix":
-        for n, ln in links.items():
-            if ln["kind"] == "wifi":
-                restart_wifi(n)
-                if nd:
-                    run(["networkctl", "reconfigure", n])
     elif name == "usb_reset":
         if obs.get("dongle", {}).get("usb"):
             usb_reset(obs["dongle"]["usb"])
@@ -685,6 +727,24 @@ def act(name, obs):
             return
         run(["journalctl", "--sync"], 20)
         systemctl("reboot")
+
+
+def act_spare(name, iface, obs):
+    """What was done, or '' when a second look says no: the other link may have gone in the meantime, and then this one
+    is what carries the machine next."""
+    if name == "wifi_fix":
+        restart_wifi(iface)
+        if networkd_active():
+            run(["networkctl", "reconfigure", iface])
+        return "supplicant restarted"
+    if name == "spare_reset":
+        usb = obs["wifi"][iface]["usb"]
+        carriers = [r["dev"] for r in default_routes() if gateway_answers(r["gateway"], r["dev"])]
+        if read(os.path.join(SYS_NET, iface, "carrier")) == "1" or not carriers or iface in carriers or \
+                any((usb_of(d) or {}).get("usb") == usb for d in carriers):
+            return ""
+        return "re-plugged in software" if usb_reset(usb) else ""
+    return ""
 
 
 def journal_notice(msg):
@@ -979,6 +1039,14 @@ def cmd_tick(a):
             save_state(st)
         if name not in ("recovered", "reboot_blocked"):
             act(name, obs)
+    try:
+        sacts, st = decide_spares(obs, st, now, cfg)
+        for name, iface, detail in sacts:
+            did = "" if name == "spare_back" else act_spare(name, iface, obs)
+            if did or name == "spare_back":
+                log(st, name, f"{iface}: {detail}" + (f": {did}" if did else ""))
+    except Exception as e:  # noqa: BLE001 - a spare must never break the repair of the machine's own network
+        print(f"net-guard: spare Wi-Fi: {e!r}", file=sys.stderr)
     if cfg["wake"]:
         try:
             enable_wol(st, obs.get("boot_id"))

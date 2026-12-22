@@ -479,6 +479,8 @@ Machines are often out of reach, so the network comes back by itself; nobody nee
   re-applies the config after 2 min, restarts the network service and Tailscale (and re-plugs a wedged dongle in
   software) after 5 min, and reboots only after 20 min with no working link, at most once every 6 hours and never
   during a package install. The owner can change the minutes (NET_GUARD_* in sharedbox.conf).
+- A Wi-Fi adapter that hangs beside a link that works is restarted after 5 min and re-plugged in software after 10
+  (USB ones, 3 times at most), never the one that carries the traffic. One that stays down is listed in `box problems`.
 - `box tune` shows the links, whether Wi-Fi works with any dongle, and net-guard's state and last action;
   `sharedbox-netguard status` the details; `box telemetry` lists what net-guard did (net_guard events).
 - You can't change the network (no sudo, and a mistake cuts the box off). If `box tune` says net-guard rebooted the
