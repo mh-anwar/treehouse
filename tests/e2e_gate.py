@@ -280,6 +280,17 @@ def run_tests():
     for path, extra in (("/pair", [old, page]), ("/api/x", [old, page]), ("/assets/a.js", [old, "Sec-Fetch-Dest: script"]), ("/x", [old])):
         c, h, b = req(path, "O", extra=extra)
         check(f"paired with another T3: {path} is not a page of T3 -> passed on", c == 200, (c, h))
+    # a friend who holds the owner's cookie still only ever gets their own T3; without a sign-in nobody gets as far as a pairing
+    COOKIE_NAMES[31000] = "t3_session_alice"
+    c, h, b = req("/", "A", extra=["Cookie: t3_session_new=s; tb_open=1", page])
+    check("friend with the owner's T3 cookie -> pairs their own, never the owner's T3", c == 303 and hv(h, "location") == ["/_box/open"], (c, h))
+    c, h, b = req("/", "A", extra=["Cookie: t3_session_new=s; t3_session_alice=s; tb_open=1", page])
+    check("friend with both cookies -> their own T3", c == 200 and json.loads(b).get("port") == 31000, (c, b[:200]))
+    del COOKIE_NAMES[31000]
+    for path in ("/", "/draft/abc"):
+        c, h, b = req(path, None, extra=[new, page, "X-Sharedbox-Cf-Email: owner@x.io", "X-Sharedbox-Cf-Jwt: O"])
+        check(f"no sign-in, even with the right cookie and forged headers: {path} -> no T3, no pairing",
+              b"31018" not in b and hv(h, "location") != ["/_box/open"], (c, h, b[:200]))
     COOKIE_NAMES[31018] = "t3_session_newer"      # T3 got a new identity: asked again at once
     c, h, b = req("/", "O", extra=["Cookie: t3_session_newer=s; tb_open=1", page])
     check("a T3 with a new identity and its own cookie -> T3", c == 200, (c, h))
