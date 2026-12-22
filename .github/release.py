@@ -281,6 +281,17 @@ def lock_is_nixpkgs_only(old, new):
     return a == b
 
 
+def on_nixos_channel(lock):
+    """The pinned commit is on NixOS's own channel branch. Asked separately: GitHub also serves commits of forks under
+    the original's name, and only the channel has been through NixOS's tests."""
+    node = json.loads(lock)["nodes"]["nixpkgs"]
+    ref = str((node.get("original") or {}).get("ref") or "")
+    if not re.fullmatch(r"nixos-\d\d\.\d\d", ref):
+        return False
+    return sh("gh", "api", f"repos/NixOS/nixpkgs/compare/{node['locked']['rev']}...{ref}", "--jq", ".status",
+              check=False) in ("ahead", "identical")
+
+
 # GitHub refuses the workflow's own token a tag or release on a commit whose workflow files differ from the default
 # branch's. So a security release carries main's workflows; machines never run them.
 WORKFLOWS = ".github/workflows"
@@ -294,6 +305,8 @@ def security_commit(tag, lock, why):
         return 0
     if not lock_is_nixpkgs_only(sh("git", "show", f"{base}:flake.lock"), lock):
         sys.exit("the planned flake.lock changes more than NixOS's nixpkgs")
+    if not on_nixos_channel(lock):
+        sys.exit("the planned nixpkgs isn't on NixOS's channel branch")
     tree = os.path.join(tempfile.mkdtemp(), "tree")
     git = ("git", "-C", tree, "-c", "user.name=github-actions[bot]",
            "-c", "user.email=41898282+github-actions[bot]@users.noreply.github.com")

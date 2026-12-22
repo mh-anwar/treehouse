@@ -1250,6 +1250,34 @@ def _tree_ticks(root_pids):
     return out
 
 
+def busiest_program(root, seconds=2.0):
+    """The name of the program using the most CPU among an agent process and everything it started ('' if none)."""
+    def below():
+        kids = {}
+        for pid in filter(str.isdigit, os.listdir("/proc")):
+            try:
+                with open(f"/proc/{pid}/stat") as f:
+                    raw = f.read()
+            except OSError:
+                continue
+            st = raw.rsplit(")", 1)[1].split()
+            kids.setdefault(int(st[1]), []).append(int(pid))
+            info[int(pid)] = (int(st[11]) + int(st[12]), raw[raw.index("(") + 1:raw.rindex(")")])
+        out, todo = {}, [root]
+        while todo:
+            p = todo.pop()
+            if p in info and p not in out:
+                out[p] = info[p]
+                todo += kids.get(p, [])
+        return out
+    info = {}
+    before = below()
+    time.sleep(seconds)
+    used = {p: t - before.get(p, (0,))[0] for p, (t, _) in below().items()}
+    top = max(used, key=used.get, default=None)
+    return printable(info[top][1])[:40] if top and used[top] > 0 else ""
+
+
 def busy_agents(uids=None, pids=None, seconds=3.0, min_cpu_pct=1.0):
     """{pid: (uid, agent)} of agent processes that, with everything they started, used CPU during a short sample:
     an agent mid-turn (streaming, running a build or tests). One waiting for its user's next message uses ~none."""

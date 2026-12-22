@@ -1058,11 +1058,11 @@ class Wiring(unittest.TestCase):
 
     def test_an_update_hold_ends_whenever_the_gate_lets_this_machine_go(self):
         with tempfile.TemporaryDirectory() as d:
-            held = os.path.join(d, "update-held.json")
+            held = os.path.join(d, "update-round.json")
             for code in (0, rec.REFUSE):
                 with open(held, "w") as f:
                     f.write("{}")
-                with mock.patch.object(recovery, "UPDATE_HELD_JSON", held), \
+                with mock.patch.object(recovery, "UPDATE_ROUND_JSON", held), \
                         mock.patch.object(recovery, "update_gate", lambda cfg, a, c=code: sys.exit(c)), \
                         self.assertRaises(SystemExit):
                     recovery.cmd_update_gate({}, None)

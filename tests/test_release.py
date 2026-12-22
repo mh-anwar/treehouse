@@ -113,7 +113,7 @@ class Security(unittest.TestCase):
             up, repo = os.path.join(d, "up.git"), os.path.join(d, "repo")
             real = subprocess.run
             git = lambda *a: real(["git", *a], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()  # noqa: E731
-            lock = lambda rev, days: json.dumps({"nodes": {"nixpkgs": {"locked": {  # noqa: E731
+            lock = lambda rev, days: json.dumps({"nodes": {"nixpkgs": {"original": {"ref": "nixos-26.11"}, "locked": {  # noqa: E731
                 "owner": "NixOS", "repo": "nixpkgs", "type": "github", "rev": rev, "lastModified": days * 86400}}}})
 
             def workflow(text):
@@ -134,9 +134,12 @@ class Security(unittest.TestCase):
             workflow("old")
             git("tag", "nixos-v3.0.0")
             workflow("new")
-            made, out = [], os.path.join(d, "out")
+            made, out, channel = [], os.path.join(d, "out"), ["diverged"]
 
             def run(cmd, **kw):
+                if cmd[:2] == ("gh", "api"):
+                    self.assertIn("repos/NixOS/nixpkgs/compare/b...nixos-26.11", cmd)
+                    return subprocess.CompletedProcess(cmd, 0, channel[0], "")
                 if cmd[0] == "gh":
                     made.append(cmd)
                 elif cmd[0] == "nix" and "update" in cmd:
@@ -154,6 +157,9 @@ class Security(unittest.TestCase):
                 lock_text = base64.b64decode(plan["lock"]).decode()
                 with self.assertRaises(SystemExit):         # not NixOS's own nixpkgs
                     rel.security_commit(plan["tag"], lock_text.replace("NixOS", "someone"), "x")
+                with self.assertRaises(SystemExit):         # a commit that isn't on the channel branch
+                    rel.security_commit(plan["tag"], lock_text, plan["why"])
+                channel[0] = "ahead"
                 rel.security_commit(plan["tag"], lock_text, plan["why"])
                 got = read()
                 self.assertEqual(git("show", got["sha"] + ":" + rel.WORKFLOWS + "/x.yml"), "new")

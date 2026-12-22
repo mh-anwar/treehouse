@@ -22,6 +22,7 @@ _loader = importlib.machinery.SourceFileLoader("sbupdate_t", os.path.join(LIB, "
 upd = importlib.util.module_from_spec(importlib.util.spec_from_loader("sbupdate_t", _loader))
 _loader.exec_module(upd)
 sb = upd.sb
+import sbrecovery  # noqa: E402
 # these tests are the Debian/Ubuntu updater (the 2.4 line's logic, still in this code); main itself is the NixOS
 # line, whose updater on any other distro only says so (LineTests below)
 LINE = upd.release_line()
@@ -458,7 +459,7 @@ class NixOSUpdate(unittest.TestCase):
             self.ran.clear()
             with mock.patch.object(upd, "contains", lambda *a: asked.append(a) or has_it):
                 rc, out = self.update()
-            self.assertEqual((rc, "treehouse-switch" in self.ran, bool(self.state()["held"])), (0, has_it, not has_it))
+            self.assertEqual((rc, "treehouse-switch" in self.ran, "update" in sbrecovery.read_waits(self.tmp)), (0, has_it, not has_it))
         self.assertEqual(asked[0], ("mh-anwar/treehouse", "c" * 40, self.NEW))
 
     def test_old_ubuntu_line_settings_change_nothing(self):

@@ -14,6 +14,7 @@ then back to 1.
 import datetime
 import ipaddress
 import json
+import os
 import re
 import shlex
 import time
@@ -549,19 +550,11 @@ def update_broke(peer, target):
     return ""
 
 
-def update_involved(peer, target):
-    """A machine that takes `target` tonight: installing it, has it, or waits for its own turn. If it stops answering
-    now, the update may be why."""
-    upd = peer.get("update") or {}
-    return same_commit((peer.get("gate") or {}).get("target"), target) or same_commit(upd.get("commit"), target) or \
-        upd.get("state") == "running" and same_commit(upd.get("target"), target)
-
-
-def silent_verdict(seen, state, now, since):
-    """A machine before this one that doesn't answer. seen: it answered as part of this update (update_involved);
-    state: what Tailscale says about it ({"online", "last_seen"}), None when it isn't on the tailnet any more.
+def silent_verdict(waited, state, since):
+    """A machine before this one that doesn't answer. waited: this one already waited for it with this update, tonight
+    or on an earlier night (UPDATE_ROUND_JSON), so the update may be why; state: what Tailscale says about it ({"online", "last_seen"}), None when it isn't on the tailnet any more.
     -> "skip" only for a machine that was off before tonight's updates; "wait" for every other silence."""
-    if seen:
+    if waited:
         return "wait"
     if state is None:
         return "skip"
@@ -597,6 +590,77 @@ def update_verdict(peer, target, now, since, first_wait_s=UPDATE_FIRST_WAIT_S, s
     if now - since < first_wait_s:
         return "wait", "its nightly update hasn't started yet"
     return "go", ""
+
+
+# ---------------------------------------------------------------- what waits for the owner
+# One record per machine of everything that keeps an update or a restart from happening, night after night. The main
+# machine reads every machine's and tells the owner once for all of them (waiting_message).
+
+WAIT_NIGHTS = 3            # the owner hears of something that waited this many nights
+WAIT_AGAIN_S = 7 * 86400   # and of anything that still waits at most this often
+WAIT_OVER_S = 8 * 86400    # not noted again for this long: it is over (planned restarts come twice a week)
+
+
+def waits_path(state_dir):
+    return os.path.join(state_dir, "recovery", "waiting.json")
+
+
+def read_waits(state_dir, boot=0, now=None):
+    """{"restart"|"update"|"start": {"since", "last", "nights", "night", "why", "fix"}}. A restart that happened since (boot: when
+    this machine started) isn't waited for any more."""
+    try:
+        with open(waits_path(state_dir)) as f:
+            d = json.load(f)
+        now = time.time() if now is None else now
+        return {k: v for k, v in d.items() if v["last"] > now - WAIT_OVER_S and not (k == "restart" and v["since"] < boot)}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {}
+
+
+def note_wait(state_dir, what, why, fix, now, boot=0):
+    """`what` didn't happen tonight. why: a sentence's end ("oakbox can't restart: WHY"); fix: the one thing to do. The
+    nights add up whatever the reason and whichever version waits; the last reason is kept."""
+    d = read_waits(state_dir, boot, now)
+    night = datetime.datetime.fromtimestamp(now).strftime("%Y-%m-%d")
+    w = d.get(what) or {"since": int(now), "nights": 0, "night": ""}
+    d[what] = {**w, "nights": w["nights"] + (w["night"] != night), "night": night, "last": int(now), "why": why[:300], "fix": fix[:300]}
+    save_waits(state_dir, d)
+
+
+def clear_wait(state_dir, what):
+    d = read_waits(state_dir)
+    if d.pop(what, None):
+        save_waits(state_dir, d)
+
+
+def save_waits(state_dir, d):
+    path = waits_path(state_dir)
+    os.makedirs(os.path.dirname(path), mode=0o755, exist_ok=True)
+    with open(path + ".tmp", "w") as f:
+        json.dump(d, f)
+    os.replace(path + ".tmp", path)
+
+
+WAIT_TEXT = {"restart": "couldn't restart", "update": "couldn't install the newest version",
+             "start": "couldn't start its new version and runs the one before"}
+
+
+def waiting_message(waits):
+    """(title, text) of the one message about every machine ({name: read_waits}), or None when nothing waited long
+    enough. Machines that wait for the same reason share a line."""
+    lines, names = {}, set()
+    for name in sorted(waits):
+        for what, w in sorted((waits[name] or {}).items()):
+            if what in WAIT_TEXT and isinstance(w, dict) and int(w.get("nights") or 0) >= WAIT_NIGHTS:
+                lines.setdefault((what, str(w.get("why") or ""), str(w.get("fix") or "")), []).append((name, int(w["nights"])))
+                names.add(name)
+    if not lines:
+        return None
+    out = [f"{' and '.join(n for n, _ in who)} {WAIT_TEXT[what]} for {max(k for _, k in who)} nights: {why}. {fix}"
+           for (what, why, fix), who in lines.items()]
+    title = f"{', '.join(sorted(names))}: an update or restart is waiting"
+    return title, "\n\n".join(out) + "\n\nNothing is urgent: every machine works and keeps trying at night. This comes at most " \
+        "once a week."
 
 
 # ---------------------------------------------------------------- planned maintenance

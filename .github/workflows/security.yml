@@ -51,6 +51,7 @@ jobs:
       - id: push
         run: python3 .github/release.py security-commit
         env:
+          GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.plan.outputs.tag }}
           LOCK: ${{ needs.plan.outputs.lock }}
           WHY: ${{ needs.plan.outputs.why }}

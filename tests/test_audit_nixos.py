@@ -46,10 +46,10 @@ class NixOS(unittest.TestCase):
                 self.a.check_updates()
                 self.assertEqual(self.ids(), want)
             self.a.findings = []
-            with open(os.path.join(d, "update.json"), "w") as f:
-                json.dump({"held": "why"}, f)
+            for night in range(3):
+                sbaudit.sbrecovery.note_wait(d, "update", "why", "fix", 1_800_000_000 + night * 86400)
             self.a.check_updates()
-            self.assertIn("update-held", self.ids())
+            self.assertIn("waiting", self.ids())
 
     def test_a_kernel_waiting_for_a_reboot_is_reported(self):
         with mock.patch.object(sbaudit.distro, "nixos_reboot_required", return_value=5.0):

@@ -358,23 +358,27 @@ moves the `treehouse` input of `/etc/nixos/flake.lock` to the newest stable rele
 `nixos-vX.Y.Z` (`UPDATE_FOLLOW=nightly`: the newest `nixos-…-nightly` pre-release) and runs `treehouse-switch`. Only forward. Linked machines take
 it one at a time, in order of their names (`sharedbox-recovery update-gate`): each waits until every machine before it
 runs the new version well. One that had to switch back, or couldn't start it, stops the rest. One that stops
-answering is waited for up to 2 hours, then the rest don't update that night: the update may be why it is silent. Only a
-machine that was off since before that night is skipped, or one under planned maintenance (`box maintenance on`), which
+answering is waited for up to 2 hours, then the rest don't update that night, nor on the next ones until it answers or a
+newer release comes: the update may be why it is silent. Only a machine that was off since before that update is skipped, or one under planned maintenance (`box maintenance on`), which
 doesn't update itself either. Nobody watches this switch, so it also refuses a version that would stop running
 containers (`treehouse-switch --automatic`), and a version that takes Tailscale down counts as unhealthy although the
 local network works. nixpkgs follows the release's own lock (the
 update refuses a lock whose nixpkgs isn't NixOS's own repository), so NixOS security updates arrive with
 treehouse releases (below). A machine on a commit deployed by hand only moves to a release that contains it; until then
 the audit says so. An update that needs a restart (a new kernel) gets it in a night in which no agent is mid-turn
-(`REBOOT_TIME`, waiting up to 2 hours); otherwise it tries again the next night, and after 3 nights it asks the owner
-once. The planned restarts (`SCHEDULED_REBOOT_DAYS`) skip such a night too. A version that didn't start is not restarted
-into again: the machine runs the one before, the owner is told once, and the other machines don't restart into it. The dashboard's "Update treehouse" button and `box friends update` run the same.
+(`REBOOT_TIME`, waiting up to 2 hours); otherwise it tries again the next night, and the
+nights are counted whichever version waits. The planned restarts (`SCHEDULED_REBOOT_DAYS`) skip such a night too. A version that didn't start is not restarted
+into again: the machine runs the one before, and the other machines don't restart into it (they ask right before restarting).
+
+Whatever keeps an update or a restart from happening is noted on the machine (`recovery/waiting.json`). After 3 nights the
+main machine tells the owner, during the day: one message for all machines, with the reason (which account and program
+kept a machine busy, which machine doesn't answer) and the one thing to do, again after a week at the earliest. The dashboard's "Update treehouse" button and `box friends update` run the same.
 
 **Security fixes** reach machines without anyone making a release, once the repository variable `SECURITY_RELEASES` is
 `on` (without it the workflow skips every job) and a first stable release exists. Every night `.github/workflows/security.yml` takes the
 newest stable release, updates only its nixpkgs to the newest NixOS channel, and releases that as the next patch version
 (`nixos-vX.Y.Z+1`) after every check of this flake (all VM tests: a bad version, a broken network, a crash, the rescue
-system, ...) passed on that exact commit. Unreleased work on main is never in it (only main's
+system, ...) passed on that exact commit. The new nixpkgs has to be on NixOS's own channel branch. Unreleased work on main is never in it (only main's
 workflow files are, because GitHub refuses the release otherwise; machines never run them). It does so when the packages are a
 week old, or at once when the kernel, OpenSSH, OpenSSL, Docker or another package in `URGENT` (`.github/release.py`)
 changed. A failed test means no release, and GitHub mails whoever set the schedule. The next release from main

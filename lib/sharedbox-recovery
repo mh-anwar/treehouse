@@ -1092,6 +1092,12 @@ def restart_gate(cfg, a):
     if phase == "withdraw":
         withdraw(cfg, why)
         sys.exit(0)
+    if phase in ("announce", "all") and len(bx) > 1:
+        # asked last, not before the wait: the machine before this one may have tried that version meanwhile
+        bad = failed_elsewhere(cfg)
+        if bad:
+            note_wait("restart", bad, "Ask your agent to look at it; the next release goes on by itself.")
+            refuse(cfg, "restart", bad)
     if phase == "announce":
         if len(bx) > 1:
             verdict, reason = rec.restart_verdict(name, peer_states(cfg), time.time(),
@@ -1128,11 +1134,8 @@ def restart_gate(cfg, a):
         if verdict == "stop":  # no alert of its own: the outage gets one alert, from the watch
             refuse(cfg, "restart", reason)
         if time.time() > deadline:
-            refuse(cfg, "restart", f"still waiting: {reason}", ((cfg, "restart-late",
-                   f"{name} skipped its restart: {reason} for too long",
-                   f"{name} waited {num(cfg, 'RESTART_WAIT_MAX_MIN')} minutes for its turn ({reason}) and gave up "
-                   f"for tonight. It tries again at its next scheduled restart."),
-                   {"level": "normal", "aid": f"restart-late:{name}:{int(now // 86400)}"}))
+            note_wait("restart", reason, "Ask your agent to look at that machine.")
+            refuse(cfg, "restart", f"still waiting: {reason}")
         if not told:
             log(f"waiting: {reason}")
             told = True
@@ -1176,8 +1179,77 @@ def note_peer_restart(frm, args, now=None):
 
 # ================================================================ treehouse updates, one machine at a time
 
+def note_wait(what, why, fix):
+    """This machine's update or restart didn't happen tonight (rec.note_wait): the main machine tells the owner."""
+    try:
+        rec.note_wait(STATE_DIR, what, why, fix, time.time(), boot_time())
+    except Exception as e:  # noqa: BLE001 - a note must never change what the gate decided
+        warn(f"couldn't note the wait: {e!r}")
+
+
+def pending_version():
+    """The treehouse commit the next start would run, when it brings another kernel or Docker; else ''."""
+    try:
+        import sbdistro
+        return "" if sbdistro.nixos_reboot_required() is None or sbdistro.nixos_start_failed() else sbdistro.nixos_commit()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def failed_elsewhere(cfg):
+    """Why this machine shouldn't start the version that waits for its restart: another one couldn't, or restarted
+    tonight and doesn't say how it went. '' = nothing against it."""
+    target = pending_version()
+    if not target:
+        return ""
+    bx, held, ann = boxes(cfg), quiet_peers(cfg), read_json(PEERS_JSON)
+    ts = tailscale_peers(bx)
+    for p in update_order(bx):
+        if p == me(cfg) or p in held or not (ts.get(p) or {}).get("online"):
+            continue
+        for left in (2, 1, 0):
+            got = ask(cfg, p, "recovery-status", timeout=20)
+            if got.get("ok") or not left:
+                break
+            time.sleep(30)          # just back from its restart: its dashboard may still be starting
+        why = rec.update_broke(got, target)
+        if why:
+            return f"{p}: {why}"
+        if not got.get("ok") and time.time() - int((ann.get(p) or {}).get("ts") or 0) < 6 * 3600:
+            return f"{p} restarted tonight and doesn't answer"
+    return ""
+
+
+WAITING_TOLD_JSON = os.path.join(STATE, "waiting-told.json")
+
+
+def tell_waiting(cfg, now):
+    """The main machine, once a day between 9 and 21: what waited WAIT_NIGHTS nights on any machine, in one message to
+    the owner, and again after a week at the earliest. It doesn't depend on NOTIFY: nothing else would say it."""
+    hour = time.localtime(now).tm_hour
+    st = read_json(WAITING_TOLD_JSON)
+    if not 9 <= hour < 21 or now - int(st.get("looked") or 0) < 20 * 3600 or now - int(st.get("told") or 0) < rec.WAIT_AGAIN_S:
+        return
+    bx, name = boxes(cfg), me(cfg)
+    if len(bx) > 1 and main_machine(cfg) != name:
+        return
+    waits = {name: rec.read_waits(STATE_DIR, boot_time(), now)}
+    if len(bx) > 1:
+        ts = tailscale_peers(bx)
+        for p in bx:
+            if p != name and (ts.get(p) or {}).get("online"):
+                got = ask(cfg, p, "recovery-status", timeout=20).get("waiting")
+                waits[p] = got if isinstance(got, dict) else {}
+    msg = rec.waiting_message(waits)
+    write_json(WAITING_TOLD_JSON, {"looked": int(now), "told": int(now) if msg else int(st.get("told") or 0)})
+    if msg:
+        alert(cfg, "waiting", rec.defang(msg[0]), rec.defang(msg[1]), level="normal", relay=False, aid=f"waiting:{int(now)}")
+
+
 UPDATE_GATE_JSON = os.path.join(STATE, "update-gate.json")  # this machine waiting for its turn (others see it)
-UPDATE_HELD_JSON = os.path.join(STATE, "update-held.json")  # an update this machine didn't take: it broke one before
+# this update so far, kept over the nights until this machine takes it or a newer one comes: {"target", "waited": the
+# machines it waited for, "held": one before it broke}
+UPDATE_ROUND_JSON = os.path.join(STATE, "update-round.json")
 STAGGER_WAIT_MAX_S = 90 * 60  # a slot further away than this isn't waited for (bounds the gate's run time)
 
 
@@ -1202,14 +1274,18 @@ def update_gate(cfg, a):
     if len(bx) < 2:
         sys.exit(0)
     if name not in bx:
-        refuse(cfg, "update", "this machine isn't in its own list of linked machines (BOXES), so it has no turn")
+        why = "it isn't in its own list of linked machines, so it has no turn"
+        note_wait("update", why, "Ask your agent to add it to that list.")
+        refuse(cfg, "update", why)
     order = update_order(bx)
     before = order[:order.index(name)]
     since = time.time()
     deadline = since + num(cfg, "RESTART_WAIT_MAX_MIN") * 60
     target = (a.target or "")[:12]
     held = quiet_peers(cfg)  # turned off on purpose, or under planned maintenance: never waited for
-    told, seen = "", set()
+    told, rnd = "", read_json(UPDATE_ROUND_JSON)
+    if rnd.get("target") != target:
+        rnd = {"target": target, "waited": []}
     try:
         while True:
             ts = tailscale_peers(bx)
@@ -1224,31 +1300,28 @@ def update_gate(cfg, a):
                     broke = rec.update_broke(got, target)
                     if not broke and (not got.get("auto", True) or got.get("follow", "") != follow_mode(cfg)):
                         continue
-                    if rec.update_involved(got, target):
-                        seen.add(p)
                     verdict, reason = rec.update_verdict(got, target, time.time(), since)
                     if verdict == "stop":
-                        write_json(UPDATE_HELD_JSON, {"target": target, "by": p, "ts": int(time.time())})
-                        refuse(cfg, "update", f"{p}: {reason}", ((cfg, "update-held",
-                               f"{name} didn't install the treehouse update: it failed on a machine before it",
-                               f"{p}: {reason} (treehouse {target}), so {name} (and the machines after it) stay on the "
-                               f"current version until a working one comes out or that machine installs it. The update's "
-                               f"own log is /var/lib/sharedbox/update.log on the machine where it failed."),
-                               {"level": "high", "aid": f"update-held:{target}:{name}"}))
+                        write_json(UPDATE_ROUND_JSON, {**rnd, "held": True})
+                        note_wait("update", f"{p}: {reason}", f"Ask your agent to look at {p}; the next release goes on by itself.")
+                        refuse(cfg, "update", f"{p}: {reason}")
                     if verdict == "wait":
                         waits.append((p, reason))
-                elif rec.silent_verdict(p in seen, st, time.time(), since) == "wait":
+                elif rec.silent_verdict(p in rnd["waited"], st, since) == "wait":
                     waits.append((p, "it doesn't answer, maybe because of this update"))
             if not waits:
                 sys.exit(0)
             why = "; ".join(f"{p}: {reason}" for p, reason in waits)
             if time.time() > deadline:
                 event("update_gate_timeout", peer=waits[0][0], reason=waits[0][1])
-                refuse(cfg, "update", f"not tonight: {why}", ((cfg, "update-waiting",
-                       f"{name} didn't install the treehouse update tonight",
-                       f"It waited {num(cfg, 'RESTART_WAIT_MAX_MIN')} minutes for its turn ({why}). It tries again tomorrow "
-                       f"night, and this message comes once per update."),
-                       {"level": "normal", "aid": f"update-waiting:{target}:{name}"}))
+                p = waits[0][0]
+                note_wait("update", why, f"Ask your agent to look at {p}, or to mark it as under maintenance: then the "
+                                         "others go on.")
+                refuse(cfg, "update", f"not tonight: {why}")
+            new = [p for p, _ in waits if p not in rnd["waited"]]
+            if new:
+                rnd["waited"] += new
+                write_json(UPDATE_ROUND_JSON, rnd)
             if told != why:
                 log(f"waiting: {why}")
                 told = why
@@ -1259,24 +1332,6 @@ def update_gate(cfg, a):
             os.remove(UPDATE_GATE_JSON)
         except OSError:
             pass
-
-
-def cmd_start_gate(cfg, a):
-    """Before a restart into `target`: did another machine fail to start it? Exit 0 go, 75 not into this version."""
-    bx = boxes(cfg)
-    ts = tailscale_peers(bx) if len(bx) > 1 else {}
-    for p in update_order(bx):
-        if p == me(cfg) or not (ts.get(p) or {}).get("online"):
-            continue
-        why = rec.update_broke(ask(cfg, p, "recovery-status", timeout=20), a.target)
-        if why:
-            print(f"{p}: {why}")
-            sys.exit(rec.REFUSE)
-
-
-def cmd_tell_owner(cfg, a):
-    """One message to the owner per --id, ever (the janitor's: a version that didn't start, a restart that waits)."""
-    alert(cfg, a.kind, a.title, a.text, level=a.level, aid=f"{a.id}:{me(cfg)}")
 
 
 def fail_open(what, fn, cfg, a):
@@ -1326,7 +1381,7 @@ def cmd_update_gate(cfg, a):
     except SystemExit as e:
         if e.code in (0, None):  # going ahead, whatever the reason: this machine holds nobody back any more
             try:
-                os.remove(UPDATE_HELD_JSON)
+                os.remove(UPDATE_ROUND_JSON)
             except OSError:
                 pass
         raise
@@ -2600,6 +2655,10 @@ def cmd_watch(cfg, a):
     RECOVERY_REPAIR_MIN and a single alert (the owner's inbox) after RECOVERY_ALERT_MIN, from one machine only, once
     its own fallbacks had their time; "back" follows only an alert that was sent. A machine under planned
     maintenance or turned off on purpose gets none of it."""
+    try:
+        tell_waiting(cfg, time.time())
+    except Exception as e:  # noqa: BLE001 - the watch itself must still run
+        warn(f"waiting: {e!r}")
     if not on(cfg, "RECOVERY"):
         try:
             os.remove(MAINT_VIEW_JSON)  # nobody keeps it current now: net-guard must not go on trusting it
@@ -2791,7 +2850,7 @@ def cmd_peer_op(cfg, a):
     elif op == "recovery-status":
         upd = read_json(os.path.join(STATE_DIR, "update.json"))
         gate = read_json(UPDATE_GATE_JSON)
-        held = read_json(UPDATE_HELD_JSON)
+        rnd = read_json(UPDATE_ROUND_JSON)
         # "auto": this machine installs updates by itself tonight (automatic updates on, not in hackathon mode)
         auto = (cfg.get("AUTO_UPDATE") or "1").strip().lower() not in ("0", "no", "off", "false") and \
             cfg.get("HACKATHON") != "1"
@@ -2800,7 +2859,8 @@ def cmd_peer_op(cfg, a):
                           "update": {k: upd.get(k) for k in ("state", "commit", "failed_commit", "target", "finished",
                                                              "started", "checked", "broke")} | {"start_failed": start_failed()},
                           "gate": {k: gate.get(k) for k in ("target", "since")} if gate else {},
-                          "held": {"target": held.get("target")} if held.get("target") else {},
+                          "held": {"target": rnd.get("target")} if rnd.get("held") else {},
+                          "waiting": rec.read_waits(STATE_DIR, boot_time()),
                           "uptime": float(read("/proc/uptime", "0").split()[0] or 0)}))
     else:
         print(json.dumps({"ok": False, "error": "unknown request"}))
@@ -2900,14 +2960,6 @@ def main():
     x.add_argument("--phase", choices=("all", "wait", "announce", "withdraw"), default="all")
     x.set_defaults(fn=cmd_restart_gate)
     s.add_parser("setup").set_defaults(fn=lambda cfg, a: setup(cfg))
-    x = s.add_parser("start-gate")
-    x.add_argument("--target", required=True)
-    x.set_defaults(fn=cmd_start_gate)
-    x = s.add_parser("tell-owner")
-    for k in ("kind", "id", "title", "text"):
-        x.add_argument("--" + k, required=True)
-    x.add_argument("--level", choices=["high", "normal"], default="normal")
-    x.set_defaults(fn=cmd_tell_owner)
     x = s.add_parser("update-gate")
     x.add_argument("--target", required=True)
     x.set_defaults(fn=cmd_update_gate)
