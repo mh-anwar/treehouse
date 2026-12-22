@@ -269,7 +269,9 @@ half of this machine's cores are free.
 service on localhost or a file or folder that exists here, however it is spelled (`~`, `$HOME`, `file://`). Paths into the
 checkout itself are made relative instead, unless what they name isn't in the commit the new session gets;
 attachments; for work in the caller's own checkout also uncommitted changes, a server
-running from it, a localhost service in its `.env`, or a named file that Git ignores. A new worktree never gets uncommitted changes, here or there,
+running from it, or a named file that Git ignores. A localhost service (a database) in the project's `.env` files keeps all
+work here, in a new worktree too, except a `review` or `research` delegate, which only reads: elsewhere there is neither the
+file nor the service, and treehouse never copies either. A new worktree never gets uncommitted changes, here or there,
 so they don't hold it. Commits that aren't pushed don't either: the new session fetches the exact commit from this
 checkout over SSH (nothing is pushed anywhere; the command allows a commit that is no longer its branch's newest), on machines that said they can reach this one. Only machines in BOXES can receive work: a linked laptop never does.
 
@@ -277,7 +279,9 @@ checkout over SSH (nothing is pushed anywhere; the command allows a commit that 
 logins it has; cached in `~/.sharedbox/route-peers.json`, used for up to a day, read again in the background after
 10 minutes. When the best machine lacks the project, this start goes to the next best (or stays) and the project is
 cloned and added to T3 there in the background (the same code as `box projects`: a folder that is something else is
-left alone), so the next start can go. A machine that couldn't take it leaves the turn to the next one for 6 hours. A provider that isn't signed in there rules the machine out.
+left alone), so the next start can go. A machine that couldn't take it leaves the turn to the next one for 6 hours, and `box balance`
+says why it couldn't. A copy cloned from the folder on this machine counts as the same project; the new session then always
+fetches its commit from here, because "origin" means something else there. A provider that isn't signed in there rules the machine out.
 
 **Never in the way.** A start here costs about 0.2-0.3 s, one that moves about the same with a warm cache. The whole
 hook has 4 seconds; a machine that doesn't answer in 1.5 s is skipped for a minute. Any error, timeout or missing piece

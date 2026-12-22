@@ -180,8 +180,8 @@ def fingerprint(session, tool, inp):
 
 
 def call_result(path, call):
-    """What became of an earlier tool call, from Claude Code's transcript: "failed", "ok", "running" (no result yet), or
-    "" when it doesn't say (Codex)."""
+    """What became of an earlier tool call, from Claude Code's transcript: "failed", "ok", "running" (no result yet; the
+    calls of one message only get there once all their hooks have answered), or "" without a transcript (Codex)."""
     if not path or not call:
         return ""
     try:
@@ -190,7 +190,6 @@ def call_result(path, call):
             lines = [ln for ln in f.read().split(b"\n") if call.encode() in ln]
     except OSError:
         return ""
-    began = False
     for ln in lines:
         try:
             blocks = json.loads(ln)["message"]["content"]
@@ -199,8 +198,7 @@ def call_result(path, call):
         for b in blocks if isinstance(blocks, list) else []:
             if isinstance(b, dict) and b.get("type") == "tool_result" and b.get("tool_use_id") == call:
                 return "failed" if b.get("is_error") else "ok"
-            began = began or isinstance(b, dict) and b.get("type") == "tool_use" and b.get("id") == call
-    return "running" if began else ""
+    return "running"
 
 
 # ---------- the checkout ----------
@@ -233,6 +231,11 @@ def checkout_ties(root, git=sbprojects.run_git, listening=None):
         return "the checkout has uncommitted changes" if rc == 0 else "git status didn't answer"
     if (listening or serves_from)(root):
         return "a server is running from the checkout"
+    return local_env(root)
+
+
+def local_env(root):
+    """Why work in this folder needs a service of this machine (a database, say), going by its .env files, or ""."""
     for name in (".env", ".env.local", ".env.development", ".env.test"):
         try:
             with open(os.path.join(root, name), errors="replace") as f:
@@ -319,7 +322,7 @@ def scratch_root(root):
 def route_info(home, git=sbprojects.run_git, back=""):
     """What another machine asks for before it starts a session here: this account's T3 projects by repository (never
     their contents), the agent logins that work, and `back`: how this machine reaches the asking one ("" if it can't). A repository with several folders in T3 answers with its main one."""
-    projects, scratch = {}, ""
+    projects, scratch, clones = {}, "", {}
     for pid, root in t3_rows(home, "SELECT project_id, workspace_root FROM projection_projects WHERE deleted_at IS NULL "
                                    "AND archived_at IS NULL"):
         if scratch_root(root):
@@ -331,16 +334,30 @@ def route_info(home, git=sbprojects.run_git, back=""):
         rc, url, _ = git(["config", "--get", "remote.origin.url"], cwd=root, timeout=5)
         if rc != 0 or not url.strip():
             continue
+        if CLONE_RE.fullmatch(url.strip()):
+            clones[url.strip()] = pid       # of a folder on some machine: only that one can say which project it is
         rank = (not main, len(root), root)
         key = repo_key(url)
         if key not in projects or rank < projects[key][0]:
             projects[key] = (rank, pid)
-    return {"v": 1, "projects": {k: p for k, (_, p) in projects.items()}, "scratch": scratch, "ready": ready_logins(home),
+    return {"v": 1, "projects": {k: p for k, (_, p) in projects.items()}, "scratch": scratch, "clones": clones, "ready": ready_logins(home),
             "back": back}
 
 
 def repo_key(url):
     return sbprojects.norm_url(url).lower()
+
+
+CLONE_RE = re.compile(r"(?:ssh://)?(?:[\w.-]+@)?([\w.-]+)(?::\d+(?=/)|:)?(/\S+)")
+
+
+def clone_of(url, mine):
+    """The folder on this machine that `url`, another machine's origin, names ("" when it isn't one). mine: this
+    machine's name and address."""
+    m = CLONE_RE.fullmatch(url)
+    if not m or not {m.group(1), m.group(1).split(".")[0]} & (set(mine) - {None, ""}):
+        return ""
+    return os.path.normpath(m.group(2))
 
 
 def ready_logins(home, env=None):
@@ -688,6 +705,14 @@ class World:
         out = sbprojects.run_git(["check-ignore", "--", *have], cwd=root, timeout=2)[1] if have else ""
         return out.split("\n")[0]
 
+    def local_env(self, root):
+        return local_env(root)
+
+    def origin_key(self, root):
+        rc, url, _ = sbprojects.run_git(["config", "--get", "remote.origin.url"], cwd=root, timeout=2) \
+            if os.path.isdir(root) else (1, "", "")
+        return repo_key(url) if rc == 0 and url.strip() else ""
+
     def is_dir(self, path):
         return os.path.isdir(path)
 
@@ -739,7 +764,7 @@ def _place(event, w, store, now):
     before = store(lambda s: (s.get("moved") or {}).get(key) if recent(s, "seen", key, now, RETRY_WINDOW) else None) or []
     before = [[before, ""]] if isinstance(before, str) else before      # [[machine, tool call]]
     if before:     # a retry of a start that failed there runs here; one more of the same (three reviewers, say) doesn't
-        ends = [call_result(event.get("transcript_path"), c) for _, c in before]
+        ends = [call_result("" if codex else event.get("transcript_path"), c) for _, c in before]
         bad = next((i for i, e in enumerate(ends) if e == "failed"), None)
         if tool == "create_threads" or bad is not None or "" in ends:
             moved_to = before[len(before) - 1 if bad is None else bad][0]
@@ -805,6 +830,10 @@ def _place(event, w, store, now):
                 why = f"the task uses {rel}, which Git ignores"
             if why:
                 return stay(why)
+        if not shared and inp.get("role") not in ("research", "review"):    # a review only reads
+            why = w.local_env(root)
+            if why:
+                return stay(why)
         warm = shared and w.warm(tree)
         # T3 starts a linked delegate's checkout from whatever branch the project is on there (its newest commit on the
         # origin), so its commit is always named; a launch names its base itself
@@ -830,7 +859,7 @@ def _place(event, w, store, now):
     if tool == "create_threads":
         logins = [(t.get("target") or {}).get("providerInstanceId") or logins[0] for t in inp["threads"]]
     project = "scratch" if scratch else repo_key(facts["url"])
-    known = {}      # links and projects: only asked for when the work could move
+    known, clones = {}, {}      # links and projects: only asked for when the work could move
     jobs = []
 
     def decide(s):
@@ -862,10 +891,16 @@ def _place(event, w, store, now):
             return here_since("the machines with more room didn't say what they have" if not infos else
                               "its agent isn't signed in on a machine with more room")
         has = known["has"] = {n: infos[n].get("scratch") if scratch else infos[n]["projects"].get(project) for n in able}
+        for n, pid in (clones if sha else {}).items():
+            if n in able and not has[n] and infos[n].get("back"):
+                has[n] = pid
+                known["here_only"].add(n)
         # the roomiest machine that has the project or could get it: one that couldn't leaves the turn to the next
         top = best({n for n in able if has.get(n) or not recent(s, "cant", f"{n}:{project}", now, CANT_FOR)})
         if top == here:
-            return here_since("the machines with more room couldn't get a copy of its project (box balance)")
+            whys = {f"{n}: {t}" for n in able if (t := (s.get("cant_why") or {}).get(f"{n}:{project}"))}
+            return here_since("the machines with more room couldn't get a copy of its project"
+                              + (f" ({'; '.join(sorted(whys))})" if whys else ""))
         note = ""
         if not has.get(top) and not scratch:
             if not recent(s, "prepare", f"{top}:{project}", now, PREPARE_EVERY):
@@ -890,7 +925,15 @@ def _place(event, w, store, now):
         links.start()
         infos = w.infos(sorted(fit))
         links.join()
-        known.update(envs=envs, infos=infos)
+        known.update(envs=envs, infos=infos, here_only=set())
+        # a machine whose copy was cloned from the folder here has the project, but its origin is this machine's branches:
+        # only for work whose exact commit the new session fetches from here
+        mine = {here, w.boxes.get(here)}
+        for n, i in infos.items() if facts and sha else ():
+            for url, pid in (i.get("clones") or {}).items():
+                folder = clone_of(url, mine)
+                if folder and w.origin_key(folder) == project:
+                    clones[n] = pid
         got = store(decide)
     for n in jobs:
         w.background("_route-prepare", n, stdin=json.dumps({"url": facts["url"]}))
@@ -898,10 +941,10 @@ def _place(event, w, store, now):
     if to == here:
         return stay(why, counted=True)
     source = "origin"
-    if facts and not facts["branch"] and not on_origin:
+    if to in known["here_only"] or facts and not facts["branch"] and not on_origin:
         source = shlex.quote(f"{known['infos'][to]['back']}:{tree}") + " " + sha
     plan = {"to": to, "here": here, "env": known["envs"][to], "project": known["has"][to], "sha": sha,
-            "why": why.partition(" (")[0], "base": (facts or {}).get("branch", ""), "source": source, "dest": w.dest(to),
+            "why": why.partition(" (")[0], "base": "" if to in known["here_only"] else (facts or {}).get("branch", ""), "source": source, "dest": w.dest(to),
             "own": own, "home": w.home, "thread": th, "scratch": scratch}
     if tool == "create_threads":
         return ({**entry, "to": "", "why": f"asked to start them on {to}: {why}"},
@@ -976,11 +1019,16 @@ def route_prepare(w, name, req, remote):
     ans = remote(w.dest(name), {"projects": [{"name": base, "url": url}]})
     row = (ans.get("results") or [{}])[0] if isinstance(ans, dict) else {}
     ok = bool(row.get("t3"))
+    reason = str(row.get("note") or (ans or {}).get("error") or "?")[:160]
     if not ok:
-        with_state(w.home)(lambda s: stamp(s, "cant", f"{name}:{repo_key(url)}", time.time()))
+        def cant(s):
+            stamp(s, "cant", f"{name}:{repo_key(url)}", time.time())
+            s["cant_why"] = {k: v for k, v in (s.get("cant_why") or {}).items() if k in s["cant"]}
+            s["cant_why"][f"{name}:{repo_key(url)}"] = reason
+        with_state(w.home)(cant)
     write_log(w.home, {"ts": time.time(), "tool": "prepare", "title": base, "from": w.here(), "to": "", "on": name,
                        "why": f"{base} is on {name} now" if ok else
-                       f"{base} couldn't be put on {name}: " + str(row.get("note") or (ans or {}).get("error") or "?")[:160]})
+                       f"{base} couldn't be put on {name}: " + reason})
     w.refresh([name], 20)
     return ok
 
