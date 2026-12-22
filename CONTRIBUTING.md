@@ -12,7 +12,7 @@ No build step, no dependencies to install.
 - **Friends are non-technical by default.** If a feature needs a terminal, it also needs a browser path
   or an agent path.
 - **Stdlib only** in `lib/`. If you really need a dependency, open an issue first.
-- **NixOS only on main.** Packages, units and kernel settings belong in `nix/`. Debian/Ubuntu fixes go to `release/2.4`.
+- **NixOS only.** Packages, units and kernel settings belong in `nix/`.
 
 ## Checking your change
 
@@ -42,12 +42,10 @@ Then test on a throwaway NixOS VM, and walk through the join page with a second 
 
 ## Releases
 
-Two release lines. **main is the NixOS line** (`RELEASE_LINE` = `nixos`): its tags are `nixos-vX.Y.Z` and
-`nixos-vX.Y.Z-nightly.YYYYMMDD.N`, starting at 3.0.0, and only NixOS machines install them. **The Debian/Ubuntu
-line** is the `release/2.4` branch with plain `vX.Y.Z` tags, for fixes only. Updaters of the 2.4 line match only
-plain `vX.Y.Z` tags, so a Debian/Ubuntu machine never even sees a NixOS-line release and stays on 2.4; run by hand
-there, main's `install.sh` stops with one line before changing anything. Everything below applies to both lines
-with the line's own tag names (`release.py` reads `RELEASE_LINE`).
+Tags are `nixos-vX.Y.Z` and `nixos-vX.Y.Z-nightly.YYYYMMDD.N` (`RELEASE_LINE` = `nixos`), starting at 3.0.0; read them
+for the plain `vX.Y.Z` below. Plain `vX.Y.Z` tags and the `release/2.4` branch are history, from before treehouse was
+NixOS only: they stay published, get no more releases, and never get a tag again (an old machine that still follows them
+would install it).
 
 Every machine installs the newest stable release by itself the night it comes out (`sharedbox-update --auto`),
 so a stable release is what ships; merging to main alone reaches no machine. Two kinds:
