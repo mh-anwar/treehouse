@@ -15,7 +15,7 @@ Layers, all run on every text (Hider.find):
 4. held: the exact values in this account's own .env and credential files, read at run time, compared in memory.
 5. learned: a value found once by 1-3 in a session is hidden everywhere else in it, also where nothing marks it.
 Every layer also reads the text with JSON escapes, %XX, HTML entities and terminal colours undone (up to MAX_PEEL
-times: JSON in JSON in JSON), with a key broken over lines joined, and inside base64 text.
+times: JSON in JSON in JSON, as an agent that reads other agents' transcripts stores it), with a key broken over lines joined, and inside base64 text.
 """
 
 import base64
@@ -29,8 +29,8 @@ import re
 import secrets
 import time
 
-RULES_VERSION = 1       # bump when the rules catch more: `box me clean` then goes over saved history again
-MAX_PEEL = 4
+RULES_VERSION = 2       # bump when the rules catch more: `box me clean` then goes over saved history again
+MAX_PEEL = 12           # readings of one text, each with one more layer of escapes undone; it stops when nothing is left to undo
 B64_MAX = 4 << 20       # base64 text longer than this is not opened
 LONG_RUN = 6000         # an unbroken run this long is a picture or an encrypted block, not a place where names stand
 KEY_FILE = ".hide-key"
@@ -183,7 +183,8 @@ your-password yourpassword your_password your-token your_token your-secret your-
 encrypted plaintext plain manual auto never always read write all public private internal ok okay error failed denied accepted enter reset forgot
 new old current confirm same see the that this and not for with from was were has have are can must should will would only also then when where which
 value values field input output type name data result response request header headers cookie cookies session sessions auth oauth oauth2 jwt
-unknown disabled enabled require requires needed saved stored rotated leaked exposed found used unused generated random strong weak""".split())
+unknown disabled enabled require requires needed saved stored rotated leaked exposed found used unused generated random strong weak
+amd64 arm64 i386 armhf x86_64 x64""".split())
 _BAD_TAIL = re.compile(r"(?:ids?|names?|count|counts|urls?|uri|paths?|files?|filename|dir|types?|hash|hashes|sha\d*|digest|length|len|limit|limits|expir\w*|ttl"
                        r"|at|age|field|env|ref|refs|regex|re|pattern|header|label|labels|placeholder|title|text|hint|help|error|errors|usage|budget|size|total|cost"
                        r"|price|used|left|remaining|max|min|per\w*|index|format|version|source|sources|provider|status|state|valid|exists?|present|required|enabled"
@@ -602,7 +603,8 @@ class Hider:
                 if m["q"] and t[m.end():m.end() + 1] != m["q"]:        # a quoted sentence or command, not one word
                     continue
                 add(*m.span("v"), "said-password", lambda v: v[0] not in "+,)" and bool(m["q"]) and len(v) >= 6 and not _word_like(v) and not re.search(r"[(){}$]", v)
-                    or any(c.isdigit() for c in v) and any(c.isalpha() for c in v) and not _word_like(v) and not re.search(r"[(){}\[\]$=/]", v) and not _DOTTED.match(v)
+                    or any(c.isdigit() for c in v) and any(c.isalpha() for c in v) and (not _word_like(v) or bool(re.match(r"^[a-z]{3,}\d{1,4}$", v)) and re.search(r"[:=]\s*$|\b(?:is|was)\s+$", t[max(0, m.start("v") - 6):m.start("v")]) is not None)
+                    and not re.search(r"[(){}\[\]$=/]", v) and not _DOTTED.match(v)
                     or len(v) >= 6 and bool(re.search(r"[!@#%^&*?+~]", v)) and any(c.isalpha() for c in v) and not re.search(r"[(){}\[\]$=/]|\*\*", v))
         if "pair" in low or "token:" in low:       # T3's one-time pairing codes
             for m in _PAIR.finditer(t):
@@ -821,8 +823,8 @@ def _merge(text, spans):
     for a, b, k, v in spans:
         if a < b and _backslashes(text, a) % 2:       # never start inside an escape (\nTOKEN) or end inside one: JSON stays JSON
             a += 5 if text[a] == "u" else 1
-        if a < b and b < len(text) and _backslashes(text, b) % 2:
-            b -= 1
+        if a < b and b < len(text) and text[b - 1] == "\\":       # the backslashes before a quote belong to the quote, all of them
+            b = max(a, b - _backslashes(text, b))
         if a < b and not any(a < y and b > x for x, y in marks):
             fixed.append((a, b, k, v))
     fixed.sort(key=lambda s: (s[0], -s[1]))
