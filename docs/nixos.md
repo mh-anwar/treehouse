@@ -439,23 +439,28 @@ such a machine over.
 
 ## 9. Tests
 
-`nix flake check` runs NixOS VM tests (QEMU q35 has the same Intel TCO watchdog as real machines):
+`nix build -L --no-link .#checks.x86_64-linux.NAME` runs one (QEMU q35 has the same Intel TCO watchdog as real machines);
+`nix flake check` runs them all. The code is in `nix/tests/`:
 
 | Test | Proves |
 |---|---|
-| `eval-sample` | A typical configuration evaluates and builds |
-| `setup` | A fresh NixOS VM + `treehouse-setup` -> dashboard answers, `box` works, a friend account made by treehouse keeps its uid, linger and subuid across a switch and a reboot, that friend's T3 starts, `install.sh --state-only` is idempotent, a fixed setting wins and is refused by `set_config` |
-| `recovery-basics` | Boot blessed and recorded as last good, watchdog armed, firewall (private network SSH yes, other ports no, passwords no), kernel panic reboots, frozen PID 1 -> watchdog reset |
-| `recovery-unreachable` | A version that can't reach its gateway reboots itself 3 times, then the last good one boots and is blessed |
-| `recovery-missing-disk` | A version whose initrd waits for a missing disk reboots and falls back |
-| `recovery-all-bad` | Every version bad -> the rescue entry boots by itself -> unclaimed, it gives the versions another try |
-| `recovery-initrd-ssh` | SSH into the initrd during a held boot |
-| `switch-rollback` | `treehouse-switch` to a version that cuts SSH: switched back by itself |
-| `moved-drive` | A promoted machine whose removable path holds a shim + fbx64 stand-in for the old system: with empty NVRAM it lands on the old system (the bug); after a switch, empty NVRAM boots NixOS and the firmware entry is re-created; fbx64's entry ahead of it is moved back; the old system boots from the menu; a full EFI partition leaves the old loader intact |
-| `unit-suite` | The unit suite and the gate test pass when the owner runs them on a treehouse machine, and change none of its units |
+| `eval-sample`, `eval-converted-bios`, `eval-converted-uefi` | A typical configuration, and those of machines moved in place, evaluate and build |
+| `vm-basics` | Boot blessed and recorded as last good, watchdog armed, firewall (private network SSH yes, other ports no, passwords no); the dashboard answers and a friend's account made at runtime survives a switch, a crash and a restart; kernel panic reboots, frozen PID 1 -> watchdog reset |
+| `vm-unreachable` | A version that can't reach its gateway reboots itself 3 times, then the last good one boots and is blessed |
+| `vm-missing-disk` | A version whose initrd waits for a missing disk reboots and falls back |
+| `vm-hang` | A unit that hangs before the system is up: the deadline reboots, the last good version boots |
+| `vm-all-bad` | Every version bad -> the rescue entry boots by itself -> unclaimed, it gives the versions another try |
+| `vm-initrd-ssh` | SSH into the initrd during a held boot |
+| `vm-switch` | `treehouse-switch` to a version that cuts SSH: switched back by itself |
+| `vm-moved-drive` | A promoted machine whose removable path holds a shim + fbx64 stand-in for the old system: with empty NVRAM it lands on the old system (the bug); after a switch, empty NVRAM boots NixOS and the firmware entry is re-created; fbx64's entry ahead of it is moved back; the old system boots from the menu; a full EFI partition leaves the old loader intact |
+| `vm-unit-suite` | The unit suite and the gate test pass when the owner runs them on a treehouse machine, and change none of its units |
 | `vm-builders` | Two machines, real `fed-sync`: an ordinary account's build runs on the bigger one and its result comes back, a failing build fails once, fetches stay, that account can't use the key or name a builder, a machine that dies during a build |
-| `accounts` | The owner's servers run without a login; a friend sets up their own Docker, runs a container and reaches its published port, and all of it is back after a restart |
-| `convert` | An Ubuntu-like VM with treehouse data: harden, prepare (boot order and old EFI files unchanged), one-time boots return to the old system, the trial NixOS sees the same homes, host keys and accounts, promote |
+| `vm-accounts` | The owner's servers run without a login; a friend sets up their own Docker, runs a container and reaches its published port, and all of it is back after a restart |
+| `vm-rescue-image` | The rescue system boots from RAM: SSH with the key from the EFI partition, Tailscale's state copied, watchdog on; unclaimed, it gives the newest versions another try and reboots |
+
+Two things need the internet or another system's disk image, so they are rehearsed by hand in a VM that
+`nix/tests/uefi-vm.sh` starts: `treehouse-setup` on a fresh NixOS (`nix build .#test-fresh-image`), and
+`treehouse-convert` on an Ubuntu image (harden, prepare, one-time boots back to the old system, promote).
 
 ## 10. Known limits
 

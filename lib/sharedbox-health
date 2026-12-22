@@ -28,6 +28,7 @@ import sbcommon as sb  # noqa: E402
 import sbagents  # noqa: E402
 import sbaudit  # noqa: E402
 import sbmail  # noqa: E402
+from sbtelemetry import boot_reason  # noqa: E402
 
 HDIR = os.path.join(sb.STATE_DIR, "health")
 METRICS = os.path.join(HDIR, "metrics.jsonl")
@@ -215,28 +216,7 @@ def journal(args, since):
 # ---------------------------------------------------------------- restarts and stopped services
 
 LAST_BOOT = os.path.join(HDIR, "last-boot.json")   # world-readable: `box tune` reports the reason
-WDIOF_CARDRESET = 0x20   # watchdog bootstatus bit: the last reset came from the watchdog
 PSTORE_DIRS = ("/var/lib/systemd/pstore", "/sys/fs/pstore")
-
-
-def boot_reason(bootstatus, prev_last, pstore_new):
-    """How the previous boot ended: 'watchdog' | 'panic' | 'unclean' | 'clean' | 'unknown'.
-    prev_last: the previous boot's last journal entry (dict from `journalctl -o json`) or None."""
-    try:
-        if int(bootstatus or 0) & WDIOF_CARDRESET:
-            return "watchdog"
-    except ValueError:
-        pass
-    if pstore_new:
-        return "panic"
-    if not prev_last:
-        return "unknown"
-    msg = str(prev_last.get("MESSAGE") or "")
-    ident = str(prev_last.get("SYSLOG_IDENTIFIER") or "")
-    if msg == "Journal stopped" or ident == "systemd-shutdown" or msg.startswith(("Received SIGTERM from PID 1",
-                                                                                 "systemd-journald stopped")):
-        return "clean"
-    return "unclean"
 
 
 def last_boot_info():

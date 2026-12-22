@@ -539,7 +539,6 @@ TOOLS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sharedbox-tool
 NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,30}")
 KEEP_DAYS = 14             # snapshots first seen in the last 14 days are never forgotten (BACKUP_SERVE_KEEP_DAYS)
 CLOCK_SKEW = 3600          # ... or this much newer (clocks drift)
-STALE_HOURS = 36           # `box tune`: a kept machine with no new snapshot for this long
 RETRY_LOCK = ["--retry-lock", "30m"]   # the hourly backups hold locks for minutes; wait rather than fail the prune
 POLICY = (("hourly", 24, "%Y%m%d%H"), ("daily", 7, "%Y%m%d"), ("weekly", 4, "%G%V"), ("monthly", 3, "%Y%m"))
 REMOTE_TIMEOUT = 15        # seconds: asking another machine for its newest snapshot (sharedbox-admin waits on it)

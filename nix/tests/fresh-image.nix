@@ -2,7 +2,7 @@
 # A disk image that looks like a fresh NixOS install (what the graphical or minimal installer leaves): UEFI with
 # systemd-boot, a 1 GB EFI partition, NetworkManager, the person's own account in wheel with an SSH key, and
 # /etc/nixos/configuration.nix as the installer writes it. For trying `treehouse-setup` end to end in a VM
-# with internet access (nix/tests/fresh-vm.sh). Build: nix build .#test-fresh-image
+# with internet access (nix/tests/uefi-vm.sh). Build: nix build .#test-fresh-image
 let
   key = pkgs.runCommand "fresh-vm-key" { nativeBuildInputs = [ pkgs.openssh ]; } ''
     mkdir $out; ssh-keygen -q -t ed25519 -N "" -C fresh-vm -f $out/id
