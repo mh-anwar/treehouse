@@ -360,12 +360,15 @@ it one at a time, in order of their names (`sharedbox-recovery update-gate`): ea
 runs the new version well. One that had to switch back, or couldn't start it, stops the rest. One that stops
 answering is waited for up to 2 hours, then the rest don't update that night, nor on the next ones until it answers or a
 newer release comes: the update may be why it is silent. Only a machine that was off since before that update is skipped, or one under planned maintenance (`box maintenance on`), which
-doesn't update itself either. Nobody watches this switch, so it also refuses a version that would stop running
+doesn't update itself either. It never disturbs work (`lib/sbbusy.py`, the same for restarts): the new version is built first, then the machine waits up
+to half an hour until no agent here works, no T3 here has a turn or subagent running (on any machine), and no linked
+machine runs something here or moves data with it; otherwise it leaves it for another night and the machines after it go
+on. Nobody watches this switch, so it also refuses a version that would stop running
 containers (`treehouse-switch --automatic`), and a version that takes Tailscale down counts as unhealthy although the
 local network works. nixpkgs follows the release's own lock (the
 update refuses a lock whose nixpkgs isn't NixOS's own repository), so NixOS security updates arrive with
 treehouse releases (below). A machine on a commit deployed by hand only moves to a release that contains it; until then
-the audit says so. An update that needs a restart (a new kernel) gets it in a night in which no agent is mid-turn
+the audit says so. An update that needs a restart (a new kernel) gets it in a night in which nothing works
 (`REBOOT_TIME`, waiting up to 2 hours); otherwise it tries again the next night, and the
 nights are counted whichever version waits. The planned restarts (`SCHEDULED_REBOOT_DAYS`) skip such a night too. A version that didn't start is not restarted
 into again: the machine runs the one before, and the other machines don't restart into it (they ask right before restarting).

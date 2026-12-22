@@ -37,6 +37,7 @@ import time
 
 sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", "/usr/lib/sharedbox"))
 import sbcommon as sb  # noqa: E402
+import sbbusy  # noqa: E402
 import sbdistro as distro  # noqa: E402
 import sbrunning  # noqa: E402
 import sbweekly  # noqa: E402
@@ -835,7 +836,7 @@ def own_maintenance():
         return False
 
 
-def after_gate_wait(start, uids):
+def after_gate_wait(cfg, start, uids):
     """After the recovery gate: '' to restart now, else why not tonight. A package install still gets its time; agents
     mid-turn are waited for only while the agents' wait (REBOOT_WAIT_MAX from the start) lasts, and nothing restarts
     once the whole window (REBOOT_WAIT_MAX + PKG_WAIT_MAX) has passed."""
@@ -844,7 +845,7 @@ def after_gate_wait(start, uids):
         now = time.time()
         if now >= window:
             return "the night's restart window passed while it waited for its turn"
-        busy = sb.busy_agents(set(uids), seconds=5) if uids else {}
+        busy = sbbusy.reasons(cfg, set(uids))
         if busy and now >= start + REBOOT_WAIT_MAX:
             return "agents are mid-turn and the wait for them is over"
         if not busy and not sb.pkg_busy():
@@ -861,17 +862,8 @@ def missed_night(cfg, busy=None):
         os.remove(sb.REBOOT_STATE)      # nobody is waiting any more
     except OSError:
         pass
-    who = sorted({f"{user_name(uid)}: {agent}" + (f" running {prog}" if prog and prog != agent else "")
-                  for pid, (uid, agent) in (busy or {}).items() for prog in [sb.busiest_program(pid)]})
-    note_wait("restart", "agents worked all night (" + (", ".join(who[:4]) or "one started again and again") + ")",
+    note_wait("restart", "agents worked all night (" + (", ".join((busy or [])[:4]) or "one started again and again") + ")",
               f"Restart {socket.gethostname()} from the dashboard when it suits you.")
-
-
-def user_name(uid):
-    try:
-        return pwd.getpwuid(uid).pw_name
-    except KeyError:
-        return str(uid)
 
 
 def note_wait(what, why, fix):
@@ -892,16 +884,16 @@ def note_failed_start():
     note_wait("start", f"treehouse {bad} didn't come up", "Ask your agent there to look; the next release is installed as usual.")
 
 
-def warned_restart(cmd, uids, warn_s=5 * 60):
+def warned_restart(cfg, cmd, uids, warn_s=5 * 60):
     """The restart with its 5-minute warning; called off when an agent starts working meanwhile. shutdown's exit code,
-    or the busy agents when called off."""
+    or what called it off (sbbusy.reasons)."""
     rc = subprocess.run(cmd).returncode
     if rc != 0 or not uids:
         return rc
     end = time.time() + warn_s - 30
     while time.time() < end:
         time.sleep(20)
-        busy = sb.busy_agents(set(uids), seconds=5)
+        busy = sbbusy.reasons(cfg, set(uids))
         if busy:
             subprocess.run(["/sbin/shutdown", "-c", "Not restarting now: an agent started working."])
             return busy
@@ -935,7 +927,7 @@ def cmd_reboot(cfg, a):
     uids = {uid: n for n, (uid, _rec) in sb.limited_accounts(cfg).items()}  # every account, the owner's too
     told = pkg_told = False
     while True:
-        busy = sb.busy_agents(set(uids), seconds=5) if uids else {}
+        busy = sbbusy.reasons(cfg, set(uids))
         pkg = sb.pkg_busy()
         now = time.time()
         # agents get up to REBOOT_WAIT_MAX; a package install is never cut (it'd leave the system half-upgraded),
@@ -950,7 +942,7 @@ def cmd_reboot(cfg, a):
                 break
             time.sleep(30)
             continue
-        users = sorted({uids.get(u, "?") for u, _ in busy.values()})
+        users = sorted({w.split(":", 1)[0] for w in busy if ": " in w})
         if not told:
             sb.log_event("reboot_postponed", None, users=users, until=int(deadline))
             if not a.dry_run:
@@ -998,11 +990,11 @@ def cmd_reboot(cfg, a):
         # the gate may have waited hours (this machine's turn, the one before it): agents may be mid-turn again, and
         # a restart must not land in the morning. Agents busy now, or the night's window over: not tonight. (A gate
         # that answered at once changed nothing: the wait above still holds.)
-        why_not = after_gate_wait(start, uids) if time.time() - gate_start > GATE_QUICK_S else ""
+        why_not = after_gate_wait(cfg, start, uids) if time.time() - gate_start > GATE_QUICK_S else ""
         if why_not:
             print(f"not restarting tonight: {why_not}")
             if "mid-turn" in why_not:
-                return missed_night(cfg, sb.busy_agents(set(uids), seconds=5))
+                return missed_night(cfg, sbbusy.reasons(cfg, set(uids)))
             sb.log_event("reboot_skipped", None, why=why_not)
             return
         # "back by" now, fresh: a machine that waited for its agents must not let the next one start while it's
@@ -1020,15 +1012,15 @@ def cmd_reboot(cfg, a):
                                     "waited": int(time.time() - start)}, mode=0o644)
     sb.log_event("reboot_scheduled", None, waited_min=int((time.time() - start) // 60),
                  why="updates" if getattr(a, "if_required", False) else "schedule")
-    rc = warned_restart(cmd, uids)
-    if isinstance(rc, dict):
+    rc = warned_restart(cfg, cmd, uids)
+    if isinstance(rc, list):
         missed_night(cfg, rc)
     if rc != 0 and announced:  # the restart didn't happen: the others stop waiting for it
         try:
             run_gate([gate, "restart-gate", "--why", why, "--phase", "withdraw"])
         except (OSError, subprocess.TimeoutExpired):
             pass
-    sys.exit(0 if isinstance(rc, dict) else rc)
+    sys.exit(0 if isinstance(rc, list) else rc)
 
 
 CRASH_UNITS_STATE = os.path.join(sb.STATE_DIR, "crash-units.json")

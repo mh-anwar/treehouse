@@ -1250,32 +1250,42 @@ def _tree_ticks(root_pids):
     return out
 
 
+def process_table():
+    """{pid: (parent, name, CPU ticks used)}"""
+    out = {}
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                raw = f.read()
+        except OSError:
+            continue
+        st = raw.rsplit(")", 1)[1].split()
+        out[int(pid)] = (int(st[1]), raw[raw.index("(") + 1:raw.rindex(")")], int(st[11]) + int(st[12]))
+    return out
+
+
+def tree_of(root, procs):
+    """A process and everything it started, from process_table()."""
+    kids = {}
+    for p, v in procs.items():
+        kids.setdefault(v[0], []).append(p)
+    out, todo = [], [root]
+    while todo:
+        p = todo.pop()
+        if p in procs and p not in out:
+            out.append(p)
+            todo += kids.get(p, [])
+    return out
+
+
 def busiest_program(root, seconds=2.0):
     """The name of the program using the most CPU among an agent process and everything it started ('' if none)."""
-    def below():
-        kids = {}
-        for pid in filter(str.isdigit, os.listdir("/proc")):
-            try:
-                with open(f"/proc/{pid}/stat") as f:
-                    raw = f.read()
-            except OSError:
-                continue
-            st = raw.rsplit(")", 1)[1].split()
-            kids.setdefault(int(st[1]), []).append(int(pid))
-            info[int(pid)] = (int(st[11]) + int(st[12]), raw[raw.index("(") + 1:raw.rindex(")")])
-        out, todo = {}, [root]
-        while todo:
-            p = todo.pop()
-            if p in info and p not in out:
-                out[p] = info[p]
-                todo += kids.get(p, [])
-        return out
-    info = {}
-    before = below()
+    before = process_table()
     time.sleep(seconds)
-    used = {p: t - before.get(p, (0,))[0] for p, (t, _) in below().items()}
+    now = process_table()
+    used = {p: now[p][2] - before[p][2] if p in before else now[p][2] for p in tree_of(root, now)}
     top = max(used, key=used.get, default=None)
-    return printable(info[top][1])[:40] if top and used[top] > 0 else ""
+    return printable(now[top][1])[:40] if top and used[top] > 0 else ""
 
 
 def busy_agents(uids=None, pids=None, seconds=3.0, min_cpu_pct=1.0):

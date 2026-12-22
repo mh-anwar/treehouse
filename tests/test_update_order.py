@@ -18,6 +18,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIB = os.path.join(ROOT, "lib")
 sys.path.insert(0, os.path.join(ROOT, "tests"))
 import sbtestenv  # noqa: E402,F401
+import sbbusy  # noqa: E402
 import sbcommon as sb  # noqa: E402
 import sbdistro  # noqa: E402
 import sbrecovery as rec  # noqa: E402
@@ -194,7 +195,7 @@ class Fleet(unittest.TestCase):
 
     # ---------- the updater with that gate ----------
 
-    def update(self, switch_rc=0, last=None, locked=NEW, new_packages=100, was=OLD, before=None):
+    def update(self, switch_rc=0, last=None, locked=NEW, new_packages=100, was=OLD, before=None, busy=lambda: []):
         """sharedbox-update --auto on this machine: (exit code, commands run, update.json)."""
         flake, ran = os.path.join(self.tmp, "flake"), []
         os.makedirs(flake, exist_ok=True)
@@ -214,6 +215,8 @@ class Fleet(unittest.TestCase):
             elif name == "nix":
                 self.assertIn(f"github:mh-anwar/treehouse/{NEW}", cmd)      # the commit, never a tag that could move
                 write_lock(locked, new_packages)
+            elif name == "treehouse-switch" and cmd[1] == "build":
+                ran[-1] = "build"
             elif name == "treehouse-switch":
                 self.assertIn("--automatic", cmd)
                 rc = switch_rc
@@ -227,6 +230,7 @@ class Fleet(unittest.TestCase):
                 mock.patch.object(sb, "STATE_DIR", self.tmp), \
                 mock.patch.object(sb, "load_config", lambda *a, **k: {"AUTO_UPDATE": "1"}), \
                 mock.patch.object(sb, "log_event", lambda *a, **k: None), \
+                mock.patch.object(sbbusy, "reasons", lambda cfg, uids=None: busy()), \
                 mock.patch.object(sys, "argv", ["sharedbox-update", "--auto"]), \
                 contextlib.redirect_stdout(io.StringIO()):
             try:
@@ -243,7 +247,7 @@ class Fleet(unittest.TestCase):
         self.assertEqual(self.update()[:2], (0, ["sharedbox-recovery"]))
         self.now, self.peers["birchbox"] = T0, good
         rc, ran, st = self.update()
-        self.assertEqual((rc, ran, st["state"]), (0, ["sharedbox-recovery", "nix", "treehouse-switch"], "done"))
+        self.assertEqual((rc, ran, st["state"]), (0, ["sharedbox-recovery", "nix", "build", "treehouse-switch"], "done"))
 
     def test_containers_a_wrong_commit_and_older_packages_install_nothing(self):
         rc, _, st = self.update(switch_rc=3)
@@ -253,6 +257,25 @@ class Fleet(unittest.TestCase):
         self.assertEqual((rc, self.rev, "treehouse-switch" in ran), (1, OLD, False))
         rc, ran, st = self.update(new_packages=90)
         self.assertEqual((rc, self.rev, "treehouse-switch" in ran), (1, OLD, False))
+
+    def test_an_install_never_disturbs_anybodys_work(self):
+        """Agents, or work of another machine here, all night: the next night, and the machines after it go on."""
+        for night in range(3):
+            self.now = T0 + night * 86400
+            rc, ran, st = self.update(busy=lambda: ["ada: claude running node", "elmbox runs nix-daemon here"])
+            self.assertEqual((rc, self.rev, "treehouse-switch" in ran), (0, OLD, False))
+        verdict = rec.update_verdict({"update": st}, NEW, self.now, self.now - 1800)
+        self.assertEqual(verdict[0], "go")
+        title, text = rec.waiting_message({"oakbox": rec.read_waits(self.tmp, now=self.now)})
+        self.assertIn("oakbox couldn't install the newest version for 3 nights: agents worked all night (ada: claude "
+                      "running node, elmbox runs nix-daemon here)", text)
+        # they finish after ten minutes; one quiet look between two steps isn't enough
+        self.now, end = T0 + 4 * 86400, T0 + 4 * 86400 + 600
+        looks = []
+        rc, ran, st = self.update(busy=lambda: looks.append(self.now) or (["x"] if self.now < end and len(looks) != 3 else []))
+        self.assertEqual((rc, ran[-1], st["state"]), (0, "treehouse-switch", "done"))
+        self.assertGreaterEqual(self.now, end)
+        self.assertEqual(rec.read_waits(self.tmp, now=self.now), {})
 
     def test_put_right_by_hand_lets_the_others_go_on(self):
         st = self.update(was=NEW, before={"state": "rolled_back", "target": NEW[:12], "broke": NEW[:12]})[2]
@@ -289,7 +312,9 @@ class FailedStart(unittest.TestCase):
                                          nixos_start_failed=lambda *a: real["nixos_start_failed"](j("booted"), j("profile"), self.boot),
                                          nixos_commit=lambda *a: real["nixos_commit"](j("profile"))),
                      mock.patch.multiple(jan, REBOOT_WAIT_MAX=0, own_maintenance=lambda: False, run_gate=self.run_gate,
-                                         user_name=lambda uid: "ada", GATE_QUICK_S=1e9),
+                                         GATE_QUICK_S=1e9),
+                     mock.patch.object(sbbusy, "account", lambda uid: "ada"),
+                     mock.patch.object(sb, "agent_processes", lambda uids: {}),    # not whoever runs this test
                      mock.patch.multiple(recovery, STATE=self.tmp, STATE_DIR=self.tmp, PEERS_JSON=j("peers.json"),
                                          MAINT_PEERS_JSON=j("m.json"), WAITING_TOLD_JSON=j("told.json"),
                                          boxes=lambda cfg: dict(BOXES), me=lambda cfg: "oakbox",
@@ -444,6 +469,57 @@ class OneMessage(unittest.TestCase):
                 main_machine=lambda cfg: "birchbox", ask=mock.Mock(side_effect=AssertionError)), \
                 mock.patch.object(recovery.time, "localtime", lambda t=0: type("T", (), {"tm_hour": 12})()):
             recovery.tell_waiting({}, T0)
+
+
+class Busy(unittest.TestCase):
+    """What counts as work an install or a restart would disturb."""
+    SS = ("0 0 100.64.0.3:22 100.64.0.2:51000 users:((\"sshd-session\",pid=10,fd=4))\n"
+          "\t bbr rto:203 bytes_sent:%d bytes_acked:5 bytes_received:100 segs_out:3\n"
+          "0 0 [::ffff:100.64.0.3]:%d [::ffff:100.64.0.4]:52000 users:((\"chrome\",pid=30,fd=9))\n"
+          "\t cubic bytes_sent:%d bytes_received:7\n"
+          "0 0 192.0.2.1:443 192.0.2.9:4000\n\t cubic bytes_sent:%d\n")
+
+    def machines(self, before, after, procs, port=9222):
+        looks = iter([before, after])
+        with mock.patch.object(sbbusy, "ss", lambda: sbbusy.connections(self.SS % ((n := next(looks))[0], port, *n[1:]))), \
+                mock.patch.object(sb, "boxes", lambda cfg: dict(BOXES)), \
+                mock.patch.object(sb, "tailscale_ip4", lambda: BOXES["oakbox"]), \
+                mock.patch.object(sb, "process_table", lambda: procs), mock.patch.object(sbbusy.time, "sleep", lambda s: None):
+            return sbbusy.machines({"WEB_PORT": "8090"})
+
+    def test_work_of_linked_machines(self):
+        kept = {10: (1, "sshd-session", 0), 11: (10, "sshd-session", 0)}
+        check = {**kept, 12: (11, "bash", 0), 13: (12, "pytest", 5)}
+        quiet, moved = (0, 0, 0), (0, 90_000, 0)
+        self.assertEqual(self.machines(quiet, quiet, kept), [])                       # a kept connection
+        self.assertEqual(self.machines(quiet, quiet, check), ["birchbox runs pytest here"])
+        self.assertEqual(self.machines(quiet, moved, kept), ["elmbox moves data with this machine"])    # its browser here
+        self.assertEqual(self.machines(quiet, moved, kept, port=8090), [])            # the dashboard, asked by the others
+        self.assertEqual(self.machines(quiet, (0, 0, 90_000), kept), [])              # not a linked machine
+
+    def test_an_agent_that_waits_for_another_machine(self):
+        with mock.patch.object(sb, "busy_agents", lambda uids, seconds=0: {}), \
+                mock.patch.object(sbbusy, "account", lambda uid: "ada"), \
+                mock.patch.object(sb, "agent_processes", lambda uids: {20: (1000, "claude", 5)}):
+            for child, want in (("ssh", ["ada: claude waiting for a command on another machine"]), ("bash", [])):
+                with mock.patch.object(sb, "process_table", lambda: {20: (1, "claude", 5), 21: (20, child, 0)}):
+                    self.assertEqual(sbbusy.agents({1000}), want)
+
+    def test_t3_answers_for_its_account_and_no_answer_counts_as_busy(self):
+        me = os.getuid()
+        for rc, out, want in ((0, "[]", 0), (0, '["a subagent is running"]', 1), (1, "", 1), (0, "junk", 1)):
+            with mock.patch.object(sbbusy.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, rc, out, "")):
+                self.assertEqual(len(sbbusy.t3({me})), want)
+
+    def test_box_busy(self):
+        box = sbtestenv.load_box()
+        import sbboxt3tick
+        with mock.patch.object(sbboxt3tick, "t3_db_work", lambda: (["a subagent is running", "an agent is waiting for an answer"], 0, 0)), \
+                mock.patch.object(sbboxt3tick, "t3_proc_work", lambda: ["a program is running in a T3 terminal"]), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            sbboxt3tick.cmd_busy(None)
+        self.assertEqual(out.getvalue().strip(), '["a subagent is running"]')
+        self.assertTrue(box)
 
 
 class Switch(unittest.TestCase):

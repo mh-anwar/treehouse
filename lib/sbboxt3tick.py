@@ -445,6 +445,13 @@ def t3_agents_weight():
     return False
 
 
+def cmd_busy(a):
+    """Work this account's T3 has going, as a JSON list (lib/sbbusy.py asks before an install or a restart). A question
+    waiting for the person isn't work."""
+    why = [w for w in t3_db_work()[0] if w != "an agent is waiting for an answer"]
+    print(json.dumps(why + [w for w in t3_proc_work() if "agent" in w]))
+
+
 def cmd_t3_tick(a):
     try:
         t3_agents_weight()

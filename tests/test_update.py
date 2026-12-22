@@ -405,6 +405,7 @@ class NixOSUpdate(unittest.TestCase):
                      mock.patch.object(upd, "remote_release_tags",
                                        lambda repo, nightly: {"nixos-v3.0.0": self.OLD, "nixos-v3.1.0": self.NEW}),
                      mock.patch.object(sb, "STATE_DIR", self.tmp), mock.patch.object(sb, "LIB_DIR", self.tmp),
+                     mock.patch.object(upd.sbbusy, "wait_quiet", lambda *a: []),   # test_update_order.py has the real one
                      mock.patch.object(sb, "load_config", lambda *a, **k: dict(self.cfg)),
                      mock.patch.object(sb, "log_event", lambda *a, **k: None)):
             what.start()
@@ -415,6 +416,8 @@ class NixOSUpdate(unittest.TestCase):
 
     def run_cmd(self, cmd, **kw):
         name = os.path.basename(cmd[0])
+        if cmd[1:2] == ["build"]:
+            return subprocess.CompletedProcess(cmd, 0, "", "")
         self.ran.append(name)
         rc = 0
         if name == "sharedbox-recovery":

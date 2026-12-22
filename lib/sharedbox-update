@@ -32,12 +32,14 @@ import urllib.request
 
 sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", "/usr/lib/sharedbox"))
 import sbcommon as sb  # noqa: E402
+import sbbusy  # noqa: E402
 
 STATUS = os.path.join(sb.STATE_DIR, "update.json")
 LOG = os.path.join(sb.STATE_DIR, "update.log")
 HEALTH_WAIT = 90        # seconds the dashboard gets to come back after an install
 TEST_TIMEOUT = 900      # the unit suite takes ~1.5 min on a busy machine
 FETCH_TIMEOUT = 180
+QUIET_WAIT_S = 1800     # for agents to finish before an automatic install; the other machines wait meanwhile
 RELEASES = "refs/treehouse-releases/"   # origin's release tags, fetched here so the owner's own tags are untouched
 RELEASE_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")   # stable releases: no v2.1.0-rc1, no install-counter
 NIGHTLY_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)-nightly\.(\d{8})\.(\d+)$")   # .github/release.py nightly
@@ -545,6 +547,16 @@ def nixos_update(cfg, auto, by):
         lk = node.get("locked") or {}
         if lk.get("repo") == "nixpkgs" and lk.get("owner") != "NixOS":
             fail(f"the new version takes nixpkgs from {lk.get('owner')}/nixpkgs, not NixOS/nixpkgs: not installing it")
+    if auto:
+        # built first: only the switch itself disturbs anybody, and it follows the last look at once
+        if subprocess.run(["treehouse-switch", "build", "--flake", flake], stdout=subprocess.DEVNULL).returncode != 0:
+            fail("the new version couldn't be built; this machine is as it was")
+        why = sbbusy.wait_quiet(cfg, QUIET_WAIT_S)
+        if why:
+            restore()
+            status(state="done")      # not installing any more: the machines after this one may
+            return hold("agents worked all night (" + ", ".join(why[:4]) + ")",
+                        "Press Update treehouse on its dashboard when it suits you.")
     # the button is a person's decision: it may also try a version again that was undone before
     env = os.environ if auto else {**os.environ, "TREEHOUSE_SWITCH_RETRY": "1"}
     r = subprocess.run(["treehouse-switch", "--flake", flake, *(["--automatic"] if auto else [])], env=env)
