@@ -36,10 +36,7 @@ let
     networking.interfaces.eth1.ipv4.addresses = lib.mkForce [ { address = ips.${name}; prefixLength = 24; } ];
     networking.firewall.trustedInterfaces = [ "eth1" ];
     boot.loader.grub.enable = false;
-    environment.systemPackages = [
-      pkgs.git pkgs.python3
-      (pkgs.writeShellScriptBin "t3" "exit 0")      # `t3 project add`
-    ];
+    environment.systemPackages = [ pkgs.git pkgs.python3 ];
     services.treehouse = {
       enable = true;
       owner = "ada";
@@ -97,7 +94,7 @@ pkgs.testers.runNixOSTest {
         m.succeed("su - ada -c 'git config --global user.name ada; git config --global user.email ada@example.net; mkdir -p trees .t3/userdata; "
                   "python3 -c \"import sqlite3; sqlite3.connect(\\\".t3/userdata/statev2.sqlite\\\").execute(\\\"create table projection_projects "
                   "(project_id, workspace_root, deleted_at, archived_at)\\\")\"'")
-        ada(m, "true")
+        ada(m, "mkdir -p .local/bin && printf '#!/bin/sh\nexit 0\n' > .local/bin/t3 && chmod +x .local/bin/t3")      # `t3 project add`
     birchbox.succeed("su - ada -c 'git init -q --bare origin.git; git init -q -b dev shop; cd shop; mkdir -p scripts .treehouse; cp ${db} scripts/db; "
                      "cp ${recipe} .treehouse/workspace.toml; echo one > app.txt; git add -A; git commit -qm first; "
                      "git remote add origin ada@${ips.birchbox}:origin.git; git push -q origin dev' >&2")
