@@ -62,6 +62,7 @@ BAD_DAYS = 7           # a command that gave another answer there isn't tried ag
 LOST_S = 3600          # one that got no answer there (busy, away, not set up) is tried again after this
 FAILS_AGREE = 2        # failing runs that matched before a failure there is believed without running it here
 COPY_MAX = 6 << 30     # a project bigger than this with its dependencies isn't copied
+SLOW_KBS = 4000        # a comparison's copying over a slow link (Wi-Fi) leaves room for everyone else on it
 COPY_MIN = 8.0         # seconds copying may take at least before the command runs here instead
 DISK_FREE = 0.15       # no new copy on a machine with less of its disk free
 SLOTS = 3              # copies of one project kept per machine, so several checks of it can run there at once
@@ -717,7 +718,7 @@ class Run:
                       *filters(tracked_secrets(job.root), [*self.hidden, *leave])]
         self.out, self.fresh = out, fresh
         self.err = tempfile.TemporaryFile()
-        self.p = None
+        self.p, self.kbs = None, 0
 
     def far(self):
         self.err.seek(0)
@@ -786,7 +787,7 @@ class Run:
                 return d["rc"], text.text(), d["changed"]
 
     def rsync(self, *args, timeout):
-        argv = ["rsync", "-a", "-z", "--zc=lz4", "-e", shlex.join(ssh_argv(self.job.home)), *args]
+        argv = ["rsync", f"--bwlimit={self.kbs}", "-a", "-z", "--zc=lz4", "-e", shlex.join(ssh_argv(self.job.home)), *args]
         try:
             r = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                                timeout=timeout, preexec_fn=die_with_parent)
@@ -1247,11 +1248,8 @@ def main_learn(path, only=""):
     os.nice(5)
     home = pwd.getpwuid(os.getuid()).pw_dir
     mem = Memory(home)
-    with open(os.path.join(mem.dir, "learn.lock"), "w") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)      # one at a time: this is extra work
-        except OSError:
-            return {"why": "another comparison is running"}
+    with contextlib.ExitStack() as locks:
+        locks.held = {}
         os.chdir(d["cwd"])
         cfg, job, now = sb.load_config(), Job(d["argv"], d["cwd"], dict(os.environ), home), time.time()
         rec = mem.command(job.key)
@@ -1261,8 +1259,15 @@ def main_learn(path, only=""):
         others = [r for r in rows if not r["here"] and r["ok"] and r["score"] >= sbmulti.REMOTE_MIN]
         if not others:
             return {"why": "no other machine has room"}
+        others = [r for r in others if learn_lock(mem, r["name"], locks)]
+        if not others:
+            return {"why": "another comparison is running"}
         others.sort(key=lambda r: -r["score"])
-        row = next((r for r in others if quick_link(home, r["dest"])), others[0])
+        row = next((r for r in others if quick_link(home, r["dest"])), None)
+        slow, row = row is None, row or others[0]
+        for name, lock in locks.held.items():
+            if name != row["name"]:
+                lock.close()
         out = {"clean": True, "at": now, "around": d["around"], "why": ""}
         frozen = tempfile.mkdtemp(prefix="as-it-was-", dir=mem.dir)
         try:
@@ -1272,7 +1277,7 @@ def main_learn(path, only=""):
             elif why:
                 return {"why": why}
             else:
-                learn_there(job, d, row, frozen, out)
+                learn_there(job, d, row, frozen, out, slow)
         finally:
             subprocess.run(["rm", "-rf", frozen], check=False)
 
@@ -1317,10 +1322,23 @@ def freeze(job, d, to):
     return ""
 
 
-def learn_there(job, d, row, frozen, out):
+def learn_lock(mem, machine, locks):
+    """One comparison at a time with each machine: this is extra work, but a long copy over Wi-Fi to one machine must not
+    hold up those with the others."""
+    lock = locks.enter_context(open(os.path.join(mem.dir, f"learn-{re.sub(r'[^A-Za-z0-9.-]', '_', machine)}.lock"), "w"))
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    locks.held[machine] = lock
+    return True
+
+
+def learn_there(job, d, row, frozen, out, slow=False):
     """Two runs on the other machine compared with the one here, into out."""
     for _ in range(2):      # twice: a flaky command shows itself, and the second copy costs what every later one will
         t0, run = time.time(), Run(job, row["name"], row["dest"], 1800, fresh=True, src=frozen, rules=d["rules"])
+        run.kbs = SLOW_KBS if slow else 0
         try:
             rc, text, changed = run.go()
         except Lost as e:

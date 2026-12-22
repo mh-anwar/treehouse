@@ -2,6 +2,7 @@
 when a far result is believed, and bringing files back. The far side is a stub: no network, no other machine.
     python3 -m unittest tests.test_route -v"""
 
+import contextlib
 import json
 import os
 import subprocess
@@ -352,6 +353,14 @@ class Copying(Case):
         run.close()
         self.assertEqual(sorted(os.listdir(self.home + "/far/src-tauri/target/debug")), ["there"])
         self.assertTrue(os.path.exists(self.home + "/far/src-tauri/main.rs"))
+
+    def test_a_long_comparison_holds_up_only_its_own_machine(self):
+        mem = r.Memory(self.home)
+        with contextlib.ExitStack() as a, contextlib.ExitStack() as b:
+            a.held, b.held = {}, {}
+            self.assertTrue(r.learn_lock(mem, "oakbox", a))
+            self.assertFalse(r.learn_lock(mem, "oakbox", b))
+            self.assertTrue(r.learn_lock(mem, "elmbox", b))
 
     def test_an_edit_during_a_comparison_doesnt_reach_it(self):
         write(self.root + "/.gitignore", "node_modules\n.env\n")
