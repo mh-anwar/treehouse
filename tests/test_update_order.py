@@ -302,6 +302,17 @@ class Fleet(unittest.TestCase):
         rc, ran, st = self.update(keep=True, running=NEW)
         self.assertEqual((ran, self.rev, st["state"]), ([], NEW, "done"))
 
+    def test_two_updates_never_run_at_once(self):
+        second = []
+
+        def press_the_button():
+            if not second:
+                second.append(None)
+                second[0] = self.update(keep=True)[1]
+            return []
+        self.assertIn("treehouse-switch", self.update(busy=press_the_button)[1])
+        self.assertEqual((second[0], self.rev), ([], NEW))
+
     def test_the_first_machine_is_remembered_until_this_one_has_installed(self):
         """The first has the update and runs well, this one is busy; then the first dies."""
         self.peers["birchbox"] = lambda t: {"update": {"state": "done", "commit": NEW[:12], "finished": T0 - 7200}}

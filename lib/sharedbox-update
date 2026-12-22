@@ -17,6 +17,7 @@ Every update is all or nothing:
 Writes /var/lib/sharedbox/update.json for the dashboard (state running | done | failed | rolled_back | current).
 Exits non-zero when an update failed, so the unit shows as failed and the hourly health check emails the owner.
 """
+import fcntl
 import glob
 import json
 import os
@@ -492,6 +493,20 @@ def nixos_update(cfg, auto, by):
         return
     flake = NIXOS_FLAKE
     lockfile = os.path.join(flake, "flake.lock")
+    one = sb.open_lock(os.path.join(sb.STATE_DIR, "update.lock"))
+    try:
+        fcntl.flock(one, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:     # the button during the nightly one: two would undo each other's flake.lock
+        os.close(one)
+        print("an update is already running")
+        return
+    try:
+        nixos_update_locked(cfg, auto, by, flake, lockfile)
+    finally:
+        os.close(one)
+
+
+def nixos_update_locked(cfg, auto, by, flake, lockfile):
     undo_cut_off(lockfile)
     lock = nixos_lock(flake)
     th = nixos_input(lock, "treehouse")
