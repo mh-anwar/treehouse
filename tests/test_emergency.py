@@ -238,7 +238,7 @@ class Route(Base):
         clock = [NOW]
         for name, value in (("WATCH_JSON", os.path.join(self.d, "watch.json")), ("MAINT_VIEW_JSON", os.path.join(self.d, "mv.json")),
                             ("PEERS_JSON", os.path.join(self.d, "peers.json")), ("me", lambda cfg: "elmbox"), ("boxes", lambda cfg: BOXES),
-                            ("on", lambda cfg, k: True), ("nixos", lambda: False), ("main_machine", lambda cfg: main[0]),
+                            ("on", lambda cfg, k: True), ("housekeeping", lambda *a: None), ("main_machine", lambda cfg: main[0]),
                             ("peer_marks", lambda cfg, now: {}), ("maint_now", lambda *a: {}), ("holds_now", set),
                             ("event", lambda *a, **k: None), ("repair_peer", lambda *a: ""), ("probe", lambda *a: {}),
                             ("diag_text", lambda *a: "jargon"), ("tailscale_peers", lambda bx: self.net),

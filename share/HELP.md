@@ -164,16 +164,11 @@ shallow 5 s / 18 MB.
 @@ recovery
 (owner) Nobody should ever have to go to a machine. What treehouse does by itself (full design:
 /usr/share/sharedbox/recovery.md):
-- Before every restart (scheduled, after updates, net-guard's, even a manual `reboot`) the startup chain is checked:
-  every disk the startup image waits for exists, every fstab mount can succeed, GRUB's entries point at real files.
-  What can be repaired is (rebuilt startup image, GRUB menu, a missing disk made optional); a scheduled restart that
-  still wouldn't come back is skipped and the owner told.
-- No startup can hang: the startup image restarts after 10 minutes, the system after 20 when SSH and Tailscale
-  still aren't up (3 in emergency mode), a panic after 10 s, a freeze through the hardware watchdog. Each failed start
-  moves GRUB to the next entry: safe mode (generic startup image, optional mounts, fsck repairs), the previous kernel,
-  rescue mode (only network, SSH, Tailscale; after 6 hours with nobody logged in it tries a normal start again), then,
-  with recovery SSH on, startup-image rescue (network and recovery SSH, the disk not mounted). The owner hears which.
-  A normal start uses the GRUB default you chose (with none chosen, the newest kernel's own entry, never a broken hand-written one that sorts first); RECOVERY=off (or RECOVERY_BOOT=off) switches all of this off.
+- A new system version gets 3 tries to start healthy (SSH up, and Tailscale online or the router answering). One that
+  doesn't is left behind and the last good version starts instead; with none left, a small rescue system starts from
+  memory (network, SSH, Tailscale) and gives the versions another try after 30 minutes without a sign-in.
+- No startup can hang: every stage has a deadline after which it restarts, a panic restarts after 10 s, a freeze
+  through the hardware watchdog.
 - The machines watch each other: one that drops off, or doesn't come back from a restart, is probed on every path,
   woken, and repaired over recovery SSH when it answers on the LAN. Only if it still isn't back after its own
   fallbacks had their time (40 minutes) does the owner hear, once, in the main machine's inbox (and Telegram), with

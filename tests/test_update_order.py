@@ -364,7 +364,6 @@ class FailedStart(unittest.TestCase):
                                          MAINT_PEERS_JSON=j("m.json"), WAITING_TOLD_JSON=j("told.json"),
                                          boxes=lambda cfg: dict(BOXES), me=lambda cfg: "oakbox",
                                          quiet_peers=lambda cfg, now=None: set(), boot_time=lambda: self.boot,
-                                         check=lambda *a, **k: (True, {}), print_check=lambda *a, **k: None,
                                          announce=lambda *a: T0, event=lambda *a, **k: None, ask=self.ask,
                                          main_machine=lambda cfg: "oakbox", reboot_base=lambda cfg, now: 0,
                                          tailscale_peers=lambda bx: {n: {"online": True} for n in bx},
