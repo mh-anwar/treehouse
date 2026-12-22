@@ -26,6 +26,7 @@ import subprocess
 import time
 
 import sbme
+import sbmeshare
 import sbsecrets
 
 SPARE = 5 << 30           # free bytes the main machine must have left after the copy
@@ -34,7 +35,9 @@ FOLDER = re.compile(r"from-[A-Za-z0-9._-]{1,63}-\d{4}-\d\d-\d\d(-\d+)?(\.unfinis
 NOTE = re.compile(r"COPIED-TO-([A-Za-z0-9._-]{1,63})-AS-(from-[A-Za-z0-9._-]+)\.md")
 HISTORY = re.compile(r"(agents|telemetry)\.db(-wal|-shm|-journal)?|agents\.db\.clean-tmp(-wal|-shm|-journal)?|sbme\.py|"
                      r"\.lock|\.clean-lock|\.clean-log|(AGENTS\.md|queries\.md)\.sbme-tmp|"
-                     + re.escape(sbsecrets.KEY_FILE) + r"(\.sbme-tmp)?")
+                     + re.escape(sbsecrets.KEY_FILE) + r"(\.sbme-tmp)?|"
+                     # `box me share`: marks merge between machines by themselves, and chats made ready to share stay in one place
+                     + re.escape(sbmeshare.PRIVATE_FILE) + r"(\.lock|\.sbme-tmp)?|" + re.escape(sbmeshare.SHARED_DIR))
 RAW_OURS = {"claude", "codex"}   # what sbme.archive_raw makes in ~/me/raw
 
 

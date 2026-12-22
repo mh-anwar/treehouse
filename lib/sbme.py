@@ -306,6 +306,9 @@ def connect(path, readonly=False):
         con.execute("PRAGMA synchronous=NORMAL")
         con.executescript(SCHEMA)
         migrate(con)
+        if new:                # nothing in it from before secrets were hidden
+            con.execute("INSERT OR REPLACE INTO meta VALUES('hidden', ?)", (str(sbsecrets.RULES_VERSION),))
+            con.commit()
     con.create_function("unz", 1, unz, deterministic=True)
     return con
 
@@ -1748,7 +1751,7 @@ def _end_log(path, wait=300):
         time.sleep(1)
 
 
-def clean(home=None, swap=True, raw=True, say=print):
+def clean(home=None, swap=True, raw=True, say=print, more=()):
     """Hide secrets in everything ~/me saved before. Safe to stop and start again (it goes on where it was), and the refresh goes on
     meanwhile. With swap=False it only builds the new database, compares it and throws it away."""
     home = home or os.path.expanduser("~")
@@ -1767,7 +1770,7 @@ def clean(home=None, swap=True, raw=True, say=print):
             raise RuntimeError("it is already running")
     t0 = time.time()
     connect(path).close()                       # its tables are up to date
-    h = hider(home)
+    h = hider(home, more)
     print_of = h.tag("clean")                     # the tag key it was started with: another one means other tags
     live = connect(path, readonly=True)
     live.isolation_level = None
@@ -1901,6 +1904,12 @@ def sql(home, query):
     rows = cur.fetchall()
     con.close()
     return cols, rows
+
+
+def cleaned(con):
+    """Whether everything saved in this history was gone over with today's rules: `clean` ran, or it began after hiding existed."""
+    row = con.execute("SELECT v FROM meta WHERE k='hidden'").fetchone()
+    return bool(row) and row[0].isdigit() and int(row[0]) >= sbsecrets.RULES_VERSION
 
 
 def hidden(home=None):
