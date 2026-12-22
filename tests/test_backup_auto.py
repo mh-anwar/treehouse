@@ -302,14 +302,13 @@ class T3Copy(unittest.TestCase):
                 con.execute("CREATE TABLE t (x)")
                 con.executemany("INSERT INTO t VALUES (?)", [(i,) for i in range(1000)])
                 con.commit()   # still in the -wal: a plain copy of the file would miss it
-                cmd = [sys.executable, "-I", os.path.join(LIB, "sbbackupauto.py"), "copy-db", src, dst]
-                subprocess.run(cmd, check=True)
+                self.assertEqual(auto.copy_db(src, dst), 0)
                 auto.check_db(dst)
                 with contextlib.closing(sqlite3.connect(f"file:{dst}?immutable=1", uri=True)) as c:
                     self.assertEqual(c.execute("SELECT count(*) FROM t").fetchone()[0], 1000)
                 was = os.stat(dst).st_ino
                 os.utime(dst, (time.time() + 5,) * 2)
-                subprocess.run(cmd, check=True)
+                self.assertEqual(auto.copy_db(src, dst), 0)
                 self.assertEqual(os.stat(dst).st_ino, was)
 
 
