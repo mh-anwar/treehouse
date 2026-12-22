@@ -1276,7 +1276,6 @@ def main_learn(path, only=""):
         raise
     finally:
         if why:
-            os.chdir(d["cwd"])
             mem.stayed(Job(d["argv"], d["cwd"], dict(os.environ), home), why)
     return out
 
