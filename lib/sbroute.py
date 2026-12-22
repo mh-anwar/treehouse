@@ -946,11 +946,16 @@ SHIMS = "/usr/lib/sharedbox/route-bin"
 
 
 def session_path(cfg, home, env=os.environ, shims=SHIMS):
-    """At the start of a Claude Code session (its hook runs `box status --agent`): the shims go first on the PATH of the
-    session's commands. The other agents get them from their launcher (sharedbox-tools)."""
+    """At the start of a Claude Code session (its hook runs `box status --agent`), for the shell of the session's commands:
+    no job control, and the shims first on the PATH. The other agents get the PATH from their launcher (sharedbox-tools).
+    Job control: Claude Code copies `set -o monitor` from the interactive shell. A shell with it takes a check the queue
+    pauses (SIGSTOP, sharedbox-checkq) for one that ended with 147 and goes on to the next command while it still runs."""
     f = env.get("CLAUDE_ENV_FILE")
-    if f and kinds_on(cfg, home) and sb.boxes(cfg) and os.path.isdir(shims):
-        with open(f, "a") as out:
+    if not f:
+        return
+    with open(f, "a") as out:
+        out.write("set +m\n")
+        if kinds_on(cfg, home) and sb.boxes(cfg) and os.path.isdir(shims):
             out.write(f'export PATH="{shims}:$PATH"\n')
 
 
