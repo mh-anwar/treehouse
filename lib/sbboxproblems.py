@@ -212,8 +212,8 @@ def problems_tick(now=None):
 
 
 def hand_over(p, room, before=()):
-    """Start the thread on the first machine that can, first the ones where it has a thread already (`before`). When every machine has the problem, none may run its agent by
-    itself: the owner is asked, once."""
+    """Start the thread on the first machine that can, first the ones where it has a thread already (`before`). When
+    every machine has the problem, none may run its agent by itself: the owner is asked, once."""
     everywhere = {*sb.boxes(CFG), me_box()}
     if p["kind"] != "note" and everywhere <= set(p["on"]):   # only root knows whether it asked before
         problem_ask({"key": p["key"], "on": me_box(), "text":
