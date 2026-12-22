@@ -269,6 +269,15 @@ class Health(unittest.TestCase):
                 self.check([FULL], NOW + h * HOUR)
         self.assertEqual(self.sent, [])
 
+    def test_findings_saved_under_older_rules_start_nothing(self):
+        path = os.path.join(self.home, "last.json")
+        finding = {"id": "suidnew:/old-os/usr/bin/su:0:4755", "sev": "medium", "title": "new setuid/setgid binary: /old-os/usr/bin/su"}
+        now = types.SimpleNamespace(findings=[])
+        with mock.patch.object(self.h.sbaudit, "LAST", path), mock.patch.object(self.h.sbaudit, "still_there", lambda f: True):
+            for rules, want in ((None, 0), (self.h.sbaudit.RULES, 1)):
+                sb.write_json(path, {"ts": 1, "rules": rules, "findings": [finding]})
+                self.assertEqual(len(self.h.deep_findings(now)), want)
+
     def test_a_break_in_is_urgent_and_a_false_alarm_is_not_sent(self):
         found = [{"id": "revshell:ada:bash", "sev": "high", "title": "shell with its input wired to a TCP connection (reverse shell)"}]
         for h in range(4):

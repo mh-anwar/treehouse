@@ -33,6 +33,8 @@ AUDIT_DIR = os.path.join(sb.STATE_DIR, "audit")
 LAST = os.path.join(AUDIT_DIR, "last.json")
 BASELINE = os.path.join(AUDIT_DIR, "baseline.json")
 
+RULES = 2   # raised when a check reports less than before: findings saved under older rules are not looked at again
+
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2, "info": 3}
 TAILNET4 = ipaddress.ip_network("100.64.0.0/10")
 TAILNET6 = ipaddress.ip_network("fd7a:115c:a1e0::/48")
@@ -601,7 +603,7 @@ class Audit:
             for k in ("setuid",):
                 base[k] = self.baseline.get(k, base.get(k))
         sb.write_json(BASELINE, base, mode=0o600)
-        sb.write_json(LAST, {"ts": int(time.time()), "findings": self.findings, "facts": self.facts},
+        sb.write_json(LAST, {"ts": int(time.time()), "rules": RULES, "findings": self.findings, "facts": self.facts},
                       mode=0o600)
         return new, resolved
 

@@ -898,8 +898,11 @@ def for_agent(cfg, g, urgent, probs):
 
 
 def deep_findings(au):
-    """What the weekly full audit found and is still so: the hourly check doesn't search the whole disk."""
+    """What the weekly full audit found and is still so: the hourly check doesn't search the whole disk. Not what an audit
+    with older rules found: much of that is no finding any more."""
     last = sb.read_json(sbaudit.LAST, {}) or {}
+    if last.get("rules") != sbaudit.RULES:
+        return []
     have = {f["id"] for f in au.findings}
     return [f for f in last.get("findings") or [] if f["id"] not in have and sbaudit.still_there(f)]
 
