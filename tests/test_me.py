@@ -685,5 +685,105 @@ class FullHistoryTest(unittest.TestCase):
         self.assertEqual(sbme.ingest(self.home, "boxa")["t3"], {"threads": 1, "sessions": 1})
 
 
+class SecondHomeTest(unittest.TestCase):
+    """ME_MORE_HOMES: a T3 that moved here from another machine ("old") and kept its home folder."""
+
+    def setUp(self):
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        self.home, self.hub = (os.path.join(os.path.realpath(t.name), n) for n in ("me-home", "hub"))
+        write(os.path.join(self.home, ".claude/projects/-p/s1.jsonl"), claude_lines())
+        self.moved = os.path.join(self.hub, ".claude/projects/-p/s2.jsonl")
+        write(self.moved, claude_lines("s2"))
+
+    def ids(self):
+        return [r[0] for r in sbme.sql(self.home, "SELECT id FROM sessions ORDER BY id")[1]]
+
+    def test_off_unless_set_and_only_own_folders(self):
+        sbme.ingest(self.home, "here", more=sbme.more_homes(self.home, ""))
+        self.assertEqual(self.ids(), ["here:claude:s1"])
+        os.symlink(self.hub, self.hub + "-link")
+        os.mkdir(os.path.join(self.home, "inside"))
+        bad = f"{self.hub}-link {self.home} {self.home}/inside {os.path.dirname(self.home)} hub /nowhere /etc"
+        self.assertEqual(sbme.more_homes(self.home, bad) if os.getuid() else [], [])
+        self.assertEqual(sbme.more_homes(self.home, f"{self.hub} {self.hub}/"), [self.hub])
+
+    def test_a_secret_only_the_second_home_holds_is_hidden(self):
+        secret = "Zq8vT2mXw4Lr7KpN"
+        os.makedirs(os.path.join(self.hub, "app"))
+        with open(os.path.join(self.hub, "app/.env"), "w") as f:
+            f.write(f"SERVICE_PASSWORD={secret}\n")
+        write(self.moved, claude_lines("s2") + [{"type": "user", "timestamp": "2026-11-21T10:02:00.000Z",
+                                                 "message": {"content": f"it answers to {secret} now"}}])
+        sbme.ingest(self.home, "here", more=[self.hub])
+        self.assertEqual(self.ids(), ["here:claude:s1", "here:claude:s2"])
+        text = " ".join(r[0] or "" for r in sbme.sql(self.home, "SELECT text FROM messages WHERE sid='here:claude:s2'")[1])
+        self.assertIn("it answers to [hidden:", text)
+        import lzma
+        with lzma.open(os.path.join(self.home, "me/raw/claude/projects/-p/s2.jsonl.xz"), "rt") as f:
+            self.assertNotIn(secret, text + f.read())
+
+    def test_a_moved_session_goes_on_as_the_one_it_was(self):
+        with tempfile.TemporaryDirectory() as t:       # the old machine indexed it at this path; ~/me here has that copy
+            old = os.path.join(t, "old")
+            sbme.ensure_dir(old)
+            con = sbme.connect(sbme.db_path(old))
+            sbme.store(con, "old", self.moved, sbme.parse(self.moved), sbme.hider(old))
+            con.commit()
+            con.close()
+            lines = list(sbme.export_since(old, 0, "old"))
+        sbme.ensure_dir(self.home)
+        con = sbme.connect(sbme.db_path(self.home))
+        sbme.import_lines(con, lines, sbme.hider(self.home))
+        con.close()
+        sid = self.ids()[0]
+        self.assertTrue(sid.startswith("old:claude:"))
+        r = sbme.ingest(self.home, "here", more=[self.hub])
+        self.assertEqual((self.ids(), r["parsed"], r["skipped"]), (["here:claude:s1", sid], 1, 1))      # unchanged: not a second time
+        self.assertFalse(os.path.exists(os.path.join(self.home, "me/raw/claude/projects/-p/s2.jsonl.xz")))
+        write(self.moved, claude_lines("s2") + [{"type": "user", "timestamp": "2026-11-21T10:02:00.000Z",
+                                                 "message": {"content": "and the giraffe"}}])
+        os.utime(self.moved, (time.time() + 5, time.time() + 5))
+        with mock.patch.object(sbme, "FRESH_S", -60):
+            sbme.ingest(self.home, "here", more=[self.hub])
+        self.assertEqual(self.ids(), ["here:claude:s1", sid])
+        self.assertEqual([x[1] for x in sbme.search(self.home, "giraffe")], ["old"])
+        # an agent of the second home, whose ~/me is a link to this one, does the same by hand
+        os.symlink(os.path.join(self.home, "me"), os.path.join(self.hub, "me"))
+        self.assertEqual((sbme.ingest(self.hub, "here")["errors"], self.ids()), (0, ["here:claude:s1", sid]))
+
+    def test_both_t3s_threads(self):
+        for home, env, tid, title in ((self.home, "envA", "a1", "Mine"), (self.hub, "envB", "b1", "Hub")):
+            t3_store(home, env, tid, title)
+        r = sbme.ingest(self.home, "here", more=[self.hub])
+        self.assertEqual(r["t3"], {"threads": 2, "sessions": 2})
+        self.assertEqual(sbme.sql(self.home, "SELECT title,link FROM t3_threads ORDER BY title")[1],
+                         [("Hub", "t3-thread://v2/envB/b1"), ("Mine", "t3-thread://v2/envA/a1")])
+        self.assertEqual(sbme.ingest(self.home, "here", more=[self.hub])["t3"], {"threads": 0, "sessions": 0})
+
+
+def t3_store(home, env, tid, title):
+    import sqlite3
+    ud = os.path.join(home, ".t3/userdata")
+    os.makedirs(ud)
+    with open(os.path.join(ud, "environment-id"), "w") as f:
+        f.write(env + "\n")
+    t3 = sqlite3.connect(os.path.join(ud, "statev2.sqlite"))
+    t3.executescript(f"""
+        CREATE TABLE orchestration_v2_projection_threads(thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT, default_provider TEXT,
+          created_at TEXT, updated_at TEXT, archived_at TEXT, deleted_at TEXT, payload_json TEXT);
+        CREATE TABLE orchestration_v2_projection_provider_threads(provider_thread_id TEXT PRIMARY KEY, thread_id TEXT, provider TEXT,
+          updated_at TEXT, payload_json TEXT);
+        CREATE TABLE projection_projects(project_id TEXT PRIMARY KEY, title TEXT, workspace_root TEXT);
+        CREATE TABLE orchestration_v2_projection_messages(message_id TEXT PRIMARY KEY, thread_id TEXT, role TEXT, created_at TEXT,
+          payload_json TEXT);
+        INSERT INTO orchestration_v2_projection_threads VALUES('{tid}', 'p', '{title}', 'opencode', '2026-11-22T10:00:00Z',
+          '2026-11-22T10:05:00Z', NULL, NULL, '{{}}');
+        INSERT INTO orchestration_v2_projection_messages VALUES('m', '{tid}', 'user', '2026-11-22T10:00:01Z', '{{"text": "hello"}}');
+    """)
+    t3.commit()
+    t3.close()
+
+
 if __name__ == "__main__":
     unittest.main()

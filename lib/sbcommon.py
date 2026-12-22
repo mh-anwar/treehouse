@@ -244,6 +244,9 @@ DEFAULTS = {
     # a T3 Code with no client connected and no agent work for this many hours goes to sleep (its socket stays, so
     # the next visit wakes it in a few seconds). Never during hackathon mode or while anything runs. 0 = never.
     "T3_IDLE_STOP_HOURS": "1",
+    # more home folders whose agent sessions go into their account's ~/me (space-separated): a T3 that moved here from another
+    # machine and kept its old home, e.g. /home/old. Read by the account that owns the folder (lib/sbme.py more_homes). Empty: none
+    "ME_MORE_HOMES": "",
     # database containers nobody used for this long (no outside connection, no agent working on their project)
     # are stopped (lib/sbdbidle.py); 0 = never
     "DB_IDLE_STOP_HOURS": "2",
