@@ -179,6 +179,10 @@ DEFAULTS = {
     # when there is something in it). The NixOS module defaults to quiet (docs/nixos.md section 5).
     "NOTIFY": "all",
     "DIGEST_TIME": "09",
+    # on: health alerts, notes agents keep leaving (`box issue`) and the owner's servers that keep failing go to one
+    # agent thread per problem (lib/sbproblems.py, `box problems`); the owner gets only emergencies and decisions, no
+    # reports and no digest. The same on every linked machine.
+    "PROBLEM_AGENT": "off",
     "MAIL_FROM": "",
     "SMTP_HOST": "smtp.gmail.com",
     "SMTP_PORT": "587",
@@ -1400,8 +1404,13 @@ EMERGENCY_RE = re.compile(
     r"didn't come back|couldn't recover|can't recover|is unreachable|data loss|needs a person", re.I)
 
 
+def problem_agent(cfg):
+    """Problems go to an agent thread instead of messages (lib/sbproblems.py)."""
+    return str(cfg.get("PROBLEM_AGENT") or "").strip().lower() in ("1", "on", "yes", "true")
+
+
 def quiet(cfg):
-    return (cfg.get("NOTIFY") or "all").strip().lower() == "quiet"
+    return problem_agent(cfg) or (cfg.get("NOTIFY") or "all").strip().lower() == "quiet"
 
 
 def notify_now(cfg, subject, text="", kind="routine", now=None):

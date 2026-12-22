@@ -762,6 +762,9 @@ def cmd_check(cfg, a):
     if stale and stale > 30:
         urgent.append(("red", "metrics sampling has stopped (no new sample for over 30 minutes)"))
     urgent += cloudflare_usage(cfg)
+    if a.send and sb.problem_agent(cfg):
+        note_problems(cfg, [m for _, m in urgent], g, time.time())
+        return
     state = sb.read_json(ALERT_STATE, {}) or {}
     now = time.time()
     # same alert at most daily; ones that stay true for days (a stopped service, a past restart) weekly
@@ -794,6 +797,76 @@ def cmd_check(cfg, a):
         sb.write_json(ALERT_STATE, state, mode=0o600)
     else:
         print(text)
+
+
+# ---------- problems for the agent instead of messages (lib/sbproblems.py, PROBLEM_AGENT=on) ----------
+
+TOLD = os.path.join(sb.STATE_DIR, "problems", "told.json")   # emergencies the owner heard about: {alert: {sent, seen}}
+TOLD_AGAIN = 7 * 86400   # an emergency that stays is said again this often
+TOLD_GONE = 86400        # one that comes back within a day of going away is the same one
+REPORT = re.compile(r"weekly health:|daily digest:")   # messages that ask nothing of anyone
+
+
+def note_problems(cfg, alerts, g, now):
+    """The hourly check with the problem agent on: this machine's list of problems for the owner's agent, a message only
+    for a new emergency, and messages about what is over marked done."""
+    import sbfed
+    import sbproblems
+    boxes = sb.boxes(cfg)
+    host = socket.gethostname()
+    me = (sbfed.self_name(boxes, sb.tailscale_ip4(), host) if boxes else "") or host
+    own = sb.owner_account(cfg)
+    names = {me, host, *boxes, *(p.pw_name for p in pwd.getpwall() if 1000 <= p.pw_uid < 60000)}
+    known = {p["key"]: p for p in (sb.read_json(sbproblems.LIST, {}) or {}).get("problems") or [] if sbproblems.valid(p)}
+    seen = sbproblems.health_seen(alerts, me, own.pw_name if own else "", now,
+                                  (g.get("last_boot") or {}).get("boot_ts") or 0, names)
+    seen += sbproblems.notes_seen(sb.read_issues(now - sbproblems.EVENT_DAYS * 86400), known, now, names)
+    d = os.path.dirname(sbproblems.LIST)
+    os.makedirs(d, mode=0o750, exist_ok=True)
+    gid = own.pw_gid if own else 0
+    if os.geteuid() == 0:
+        os.chown(d, 0, gid)
+    sb.write_json(sbproblems.LIST, {"v": 1, "host": me, "ts": int(now),
+                                    "problems": list(sbproblems.observe(known, seen, now).values())},
+                  mode=0o640, owner=(0, gid) if os.geteuid() == 0 else None)
+    told = {k: v for k, v in (sb.read_json(TOLD, {}) or {}).items() if now - v["seen"] < TOLD_GONE}
+    fresh = []
+    for m in alerts:
+        if not sb.EMERGENCY_RE.search(m):
+            continue
+        t = told.setdefault(alert_key(m), {"sent": 0})
+        t["seen"] = int(now)
+        if now - t["sent"] > TOLD_AGAIN:
+            t["sent"] = int(now)
+            fresh.append(m)
+    if fresh:
+        deliver(cfg, f"🔴 ALERT: {fresh[0]}" + (f" (+{len(fresh) - 1} more)" if len(fresh) > 1 else ""),
+                "\n".join(f"- {m}" for m in fresh), level="high", summary="\n".join(f"- {m}" for m in fresh),
+                kind="emergency")
+    sb.write_json(TOLD, told, mode=0o600)
+    sb.take_digest()   # routine things: nobody is sent them (the dashboard's events have them)
+    if own:
+        close_messages(own.pw_name, {alert_key(m) for m in alerts} | set(told))
+
+
+def close_messages(owner, current, root=None, as_root=True):
+    """Mark the health messages in the owner's inbox done that are over: reports, digests, restarts, and alerts none of
+    whose problems is in `current` (alert_key texts) any more. Returns their ids."""
+    import sbmsg
+    root = root or sbmsg.mail_root()
+    done = sbmsg.root_done(owner, root)
+    over = []
+    for m in sbmsg.list_dir(os.path.join(root, owner)):
+        brief = m.get("brief") if isinstance(m.get("brief"), dict) else {}
+        if m["id"] in done or m.get("from") != sbmsg.SYSTEM_SENDER or brief.get("via") != "sharedbox-health":
+            continue
+        lines = re.findall(r"^- (.+)$", str(brief.get("context") or ""), re.M)
+        still = [ln for ln in lines if alert_key(ln) in current and "the box restarted by itself" not in ln]
+        if REPORT.search(str(m.get("title"))) or "ALERT:" in str(m.get("title")) and lines and not still:
+            over.append(m["id"])
+    for i in range(0, len(over), 200):
+        sbmsg.mark_done(owner, over[i:i + 200], root=root, as_root=as_root)
+    return over
 
 
 def send_digest(cfg, now=None):
