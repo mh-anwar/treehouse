@@ -86,6 +86,10 @@ class Stays(Case):
         a = r.surroundings(self.root, ".", ports=set())
         self.assertEqual(a, r.surroundings(self.root, ".", ports={9999}))
         self.assertNotEqual(a, r.surroundings(self.root, ".", ports={5432}))
+        write(self.root + "/.gitignore", "local.json\n")
+        write(self.root + "/local.json", "{}")
+        self.assertNotEqual(a, r.surroundings(self.root, ".", ports=set()), "the other machine never gets that file")
+        os.unlink(self.root + "/local.json")
         write(self.root + "/.env", "A=1")
         self.assertNotEqual(a, r.surroundings(self.root, ".", ports=set()))
 
@@ -148,6 +152,18 @@ class Compare(unittest.TestCase):
         self.assertTrue(r.compare("test", (1, "FAIL: test_a (t.A)\nRan 2 tests\n"), (1, "FAIL: test_b (t.A)\nRan 2 tests\n")))
         self.assertTrue(r.compare("pure", (1, "a.ts(1,2): error TS1\n"), (1, "a.ts(1,3): error TS1\n")))
         self.assertTrue(r.compare("test", (0, "all fine"), (0, "all good")), "no counts: the whole output counts")
+
+    def test_only_so_much_output_is_kept(self):
+        t = r.Tail()
+        for _ in range(40):
+            t.add(b"x" * (1 << 18))
+        self.assertLessEqual(t.size, r.OUT_MAX + (1 << 18))
+        self.assertTrue(r.compare("pure", (0, t.text()), (0, t.text())), "never called the same")
+        h = r.Held()
+        h.write = lambda *a: None
+        for _ in range(40):
+            h(b"o", b"x" * (1 << 18))
+        self.assertTrue(h.flowing and not h.parts)
 
     def test_choose(self):
         def row(name, score, ok=True):
@@ -225,17 +241,87 @@ class MergeBack(Case):
             self.assertEqual(r.inside(self.root, bad), "", bad)
 
 
+class Copying(Case):
+    """What a copy kept from an earlier run holds after the next one, with the real rsync."""
+
+    def fill(self, src, other):
+        class Here(r.Run):
+            def __init__(self):
+                self.job = type("J", (), {"root": src, "links": lambda s: []})()
+                self.rules, self.copy_s, self.dest, self.base, self.other = r.filters([]), 60, "", "", other
+
+            def rsync(self, *args, timeout):
+                *opts, a, b = args
+                subprocess.run(["rsync", "-a", *opts, a, b.replace(":/tree/", far)], check=True)
+        far = self.home + "/far/"
+        os.makedirs(far, exist_ok=True)
+        Here().copy()
+        return far
+
+    def test_another_worktrees_files_never_stay(self):
+        a, b = self.home + "/a", self.home + "/b"
+        for d, text, ns in ((a, "ver=1", 100), (b, "ver=2", 900_000_000)):
+            write(d + "/v.py", text)
+            write(d + "/same.py", text)
+            write(d + "/node_modules/x/i.js", text)
+            os.utime(d + "/v.py", ns=(0, 10**18 + ns))
+            os.utime(d + "/same.py", ns=(0, 10**18))        # equal to the nanosecond, too
+        far = self.fill(a, True)
+        write(far + "__pycache__/v.pyc", "made there from a")
+        write(far + "target/debug/x", "made there from a")
+        self.fill(a, False)
+        self.assertTrue(os.path.exists(far + "__pycache__/v.pyc"), "the same folder keeps its caches")
+        self.fill(b, True)
+        for n in ("v.py", "same.py", "node_modules/x/i.js"):
+            with open(far + n) as f:
+                self.assertEqual(f.read(), "ver=2", n)
+        self.assertFalse(os.path.exists(far + "__pycache__") or os.path.exists(far + "target"))
+
+    def test_an_edit_within_the_same_second_is_copied(self):
+        a = self.home + "/a"
+        for text, ns in (("ver=1", 100), ("ver=2", 900_000_000)):
+            write(a + "/v.py", text)
+            os.utime(a + "/v.py", ns=(0, 10**18 + ns))
+            far = self.fill(a, False)
+        with open(far + "v.py") as f:
+            self.assertEqual(f.read(), "ver=2")
+
+    def test_cargo_starts_over_after_an_edit_made_during_the_last_run(self):
+        ended = self.home + "/ended"
+        self.assertTrue(r.stale({"a": [1, 5]}, {"a": [1, 6]}, ended), "nobody knows when the last run ended")
+        write(ended, "")
+        now = time.time_ns()
+        self.assertFalse(r.stale({"a": [1, 5]}, {"a": [1, 5]}, ended))
+        self.assertTrue(r.stale({"a": [1, 5]}, {"a": [1, now - 10**10]}, ended))
+        self.assertFalse(r.stale({"a": [1, 5]}, {"a": [1, now + 10**11]}, ended))
+        self.assertTrue(r.stale({"a": [1, 5]}, {}, ended))
+
+    def test_which_copy(self):
+        req = {"project": "p", "name": "p", "root": "/w/a"}
+        self.assertEqual(r.slot(req, self.home)[2], "it has no copy of this project")
+        rel, lock, last = r.slot(dict(req, fresh=True), self.home)
+        self.assertIsNone(last)
+        self.assertEqual(r.slot(req, self.home)[2], r.BUSY, "a comparison is filling it")
+        write(f"{self.home}/{rel}/filled", "/w/b")
+        self.assertEqual(r.slot(req, self.home)[2], r.BUSY)
+        lock.close()
+        rel, lock, last = r.slot(req, self.home)
+        lock.close()
+        self.assertEqual(last, "/w/b")
+
+
 FAR = r'''
 # stands in for ssh: the far side of one run, as FAR says
 import json, os, sys, time
 def frame(k, b=b""): os.write(1, k + len(b).to_bytes(4, "big") + b)
 sys.stdin.readline(); how = os.environ["FAR"]
 if how == "down": sys.stderr.write("ssh: connect: No route to host\n"); sys.exit(255)
-if how == "busy": print(json.dumps({"ok": False, "why": "no free copy there"}), flush=True); sys.exit(0)
+if how == "busy": print(json.dumps({"ok": False, "why": "its copies of this project are busy"}), flush=True); sys.exit(0)
 print(json.dumps({"ok": True, "base": "x"}), flush=True); sys.stdin.readline()
 print(json.dumps({"ok": True}), flush=True)
 frame(b"o", b"from there: 5 passed\n")
 if how == "dies": sys.exit(0)
+if how == "hangs": time.sleep(30)
 if how == "killed": frame(b"x", b'{"rc": null}'); sys.exit(0)
 frame(b"x", json.dumps({"rc": 1 if how == "fails" else 0, "changed": []}).encode()); sys.stdin.read()
 '''
@@ -270,7 +356,7 @@ r.rooms = lambda cfg, job, mem: ([dict(name="birchbox", here=True, ok=True, scor
                                   dict(name="oakbox", here=False, ok=True, score=9.0, dest="oakbox")], "birchbox")
 argv = ["python3", "-m", "pytest"]
 job = r.Job(argv, os.getcwd(), dict(os.environ), P.pw_dir)
-r.Memory(P.pw_dir).command(job.key, lambda c: c.update(here=[30.0], machines={{"oakbox": dict(
+r.Memory(P.pw_dir).command(job.seen_as(r.surroundings(job.root, ".")).key, lambda c: c.update(here=[30.0], machines={{"oakbox": dict(
     clean={clean}, at=time.time(), around=r.surroundings(job.root, "."), s=5.0)}}))
 r.main_run([{self.bin + '/python3'!r}, "-m", "pytest"], argv)
 """
@@ -278,6 +364,8 @@ r.main_run([{self.bin + '/python3'!r}, "-m", "pytest"], argv)
                    XDG_RUNTIME_DIR=self.home)
         for k in ("TREEHOUSE_ROUTED", "SHAREDBOX_REMOTE"):
             env.pop(k, None)
+        if getattr(self, "start", None):
+            return self.start([sys.executable, "-c", code], env)
         if getattr(self, "reader", False):      # `CMD | head` that has already closed its end
             r_, w_ = os.pipe()
             os.close(r_)
@@ -310,6 +398,38 @@ r.main_run([{self.bin + '/python3'!r}, "-m", "pytest"], argv)
             with self.subTest(clean=clean):
                 self.reader = True
                 self.assertEqual(self.go(far, clean=clean)[2], want)
+
+    def test_stopped_while_it_runs_there_it_passes_on_what_it_printed(self):
+        def start(argv, env):
+            p = subprocess.Popen(argv, cwd=self.root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+            time.sleep(3)
+            p.terminate()
+            return p.communicate(timeout=20)[0], p.returncode
+        self.start = start
+        self.assertEqual(self.go("hangs"), (b"from there: 5 passed\n", 128 + 15))
+
+    def test_a_non_blocking_output_with_a_slow_reader_gets_everything(self):
+        write(self.bin + "/python3", '#!/bin/sh\nhead -c 3000000 /dev/zero; echo\n', 0o755)
+
+        def start(argv, env):
+            r_, w_ = os.pipe()
+            os.set_blocking(w_, False)
+            p = subprocess.Popen(argv, cwd=self.root, env=env, stdin=subprocess.DEVNULL, stdout=w_, stderr=subprocess.PIPE)
+            os.close(w_)
+            time.sleep(2)
+            with open(r_, "rb") as f:
+                n = len(f.read())
+            return n, p.wait(20), p.stderr.read()
+        self.start = start
+        self.assertEqual(self.go("ok", clean=False), (3000001, 0, b""))
+
+    def test_a_lost_run_is_not_tried_there_again_at_once(self):
+        for far, clean in (("dies", False), ("busy", True)):
+            with self.subTest(far=far):
+                self.go(far)
+                with open(self.home + "/.sharedbox/route/state.json") as f:
+                    rec = next(iter(json.load(f)["commands"].values()))
+                self.assertEqual(rec["machines"]["oakbox"]["clean"], clean)
 
     def test_a_command_that_gave_another_answer_there_stays(self):
         rc, out, here = self.go("ok", rc=3, clean=False)
