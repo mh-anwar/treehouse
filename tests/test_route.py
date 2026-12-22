@@ -277,6 +277,17 @@ class Copying(Case):
                 self.assertEqual(f.read(), "ver=2", n)
         self.assertFalse(os.path.exists(far + "__pycache__") or os.path.exists(far + "target"))
 
+    def test_nested_cargo_builds_stay(self):
+        write(self.root + "/.gitignore", "target/\n")
+        for n in ("src-tauri/target/debug/big", "src-tauri/main.rs"):
+            write(f"{self.root}/{n}", "x")
+        write(self.home + "/far/src-tauri/target/debug/there", "x")
+        run = r.Run(type("J", (), {"root": self.root})(), "oakbox", "", 60)
+        subprocess.run(["rsync", "-a", "--delete", *run.rules, self.root + "/", self.home + "/far/"], check=True)
+        run.close()
+        self.assertEqual(sorted(os.listdir(self.home + "/far/src-tauri/target/debug")), ["there"])
+        self.assertTrue(os.path.exists(self.home + "/far/src-tauri/main.rs"))
+
     def test_an_edit_within_the_same_second_is_copied(self):
         a = self.home + "/a"
         for text, ns in (("ver=1", 100), ("ver=2", 900_000_000)):

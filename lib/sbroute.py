@@ -538,11 +538,20 @@ def ssh_argv(home):
     return ["ssh", *opts]
 
 
+def ignored(root):
+    names = git(root, "ls-files", "-oi", "--exclude-standard", "--directory", "-z").decode("utf-8", "surrogateescape")
+    return [n for n in names.split("\0") if n]
+
+
+def cargo_builds(root):
+    """Cargo's build folders below the top one (src-tauri/target): gigabytes. Not copied; the copy there keeps its own."""
+    return [n for n in ignored(root) if n.endswith("/target/")]
+
+
 def left_out(root):
     """The files and folders Git ignores that aren't copied."""
-    names = git(root, "ls-files", "-oi", "--exclude-standard", "--directory", "-z").decode("utf-8", "surrogateescape")
     out = []
-    for n in filter(None, names.split("\0")):
+    for n in ignored(root):
         base = os.path.basename(n.rstrip("/"))
         if base not in DEPS and base not in SKIP_DIRS and not match(base, GENERATED):
             out.append(n)
@@ -584,7 +593,8 @@ class Run:
         self.job, self.machine, self.dest, self.copy_s = job, machine, dest, copy_s
         self.hidden, self.t0 = left_out(job.root), time.time()
         # leave: files that must be missing there (a comparison: what the run here has just written)
-        self.rules = filters(tracked_secrets(job.root), [*self.hidden, *leave])
+        self.rules = [*(f"--exclude=/{glob_quote(n)}" for n in cargo_builds(job.root)),
+                      *filters(tracked_secrets(job.root), [*self.hidden, *leave])]
         self.out, self.fresh = out, fresh
         self.err = tempfile.TemporaryFile()
         self.p = None
@@ -1311,15 +1321,18 @@ def main_serve():
             pass
         with contextlib.suppress(OSError):
             os.unlink(f"{base}/filled")
-        rust = manifest(f"{base}/tree") if os.path.isdir(f"{base}/tree/target") else None
+        rust = manifest(f"{base}/tree")
         answer(ok=True, base=rel, other=last != req["root"] and bool(os.listdir(f"{base}/tree")))
         if not stdin.readline():
             return None
         with open(f"{base}/filled", "w") as f:
             f.write(req["root"])
         before = manifest(f"{base}/tree")
-        if rust is not None and stale(rust, before, f"{base}/ended"):
-            shutil.rmtree(f"{base}/tree/target", ignore_errors=True)
+        if stale(rust, before, f"{base}/ended"):
+            for d, dirs, _ in os.walk(f"{base}/tree"):
+                if os.path.isfile(f"{d}/target/CACHEDIR.TAG"):      # Cargo's, not a source folder of that name
+                    shutil.rmtree(f"{d}/target", ignore_errors=True)
+                dirs[:] = [x for x in dirs if x not in SKIP_DIRS]
         answer(ok=True)
         try:
             return serve_command(req, base, home, before)
