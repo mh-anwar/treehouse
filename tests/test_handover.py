@@ -1254,11 +1254,22 @@ class AfterTheHandOver(TwoMachines):
 
         def user_json(pw, args, payload=None, timeout=120):
             calls.append((pw.pw_name, args, payload))
-            return {"ok": True}
+            return answer
+        answer = {"ok": True, "away": []}
         owner = mock.Mock(pw_name="ada", pw_dir="/home/ada", pw_uid=1000)
         with mock.patch.object(sb, "owner_account", lambda cfg: owner), mock.patch.object(adm, "user_json", user_json):
             self.sync("birchbox")
             self.sync("birchbox")
+            first = len([1 for n, _, _ in calls if n == "ada"])
+            st = self.get("birchbox", os.path.join("fed", "state.json"))
+            st["linked"]["owner-list:ada"], answer["away"] = 0, ["oakbox"]
+            self.put(self.m["birchbox"], os.path.join("fed", "state.json"), st)
+            self.sync("birchbox")   # one machine is away
+            left = self.get("birchbox", os.path.join("fed", "state.json"))["linked"]["owner-list:ada"] + adm.sbfed.LINK_EVERY - time.time()
+        self.assertEqual(first, 1)
+        self.assertTrue(3000 < left <= 3600, left)          # one didn't answer: again in an hour
+        self.assertTrue(calls[-1][2]["note"])
+        calls = [c for c in calls if c[0] == "ada"][:1]
         mine = [(a, p) for n, a, p in calls if n == "ada"]
         self.assertEqual(len(mine), 1)                      # every LINK_EVERY, not at every sync
         self.assertEqual((mine[0][0], sorted(mine[0][1]["peers"]), mine[0][1]["only_t3"], mine[0][1]["force"]),

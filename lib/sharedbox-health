@@ -879,7 +879,7 @@ REPORT = re.compile(r"weekly health:|daily digest:")   # messages that ask nothi
 
 
 ALONE = 2 * 3600         # nobody read this machine's list for this long: no agent can start, so this check tells the owner
-AGENT_TOO = re.compile(r"disk getting full|coding agent|the nightly security check of installed tools|no metrics recorded")
+AGENT_TOO = re.compile(r"disk getting full|coding agent|no metrics recorded")
 
 
 def for_agent(cfg, g, urgent, probs):
@@ -888,6 +888,7 @@ def for_agent(cfg, g, urgent, probs):
     out = [m for _, m in urgent if not m.startswith("security: ")]
     out += [m for lvl, m in probs if lvl == "yellow" and AGENT_TOO.match(m)]
     out += [f"failed service: {u}" for u in g["failed_units"] if not u.startswith("sharedbox-")]
+    out += stopped_jobs(cfg, time.time(), g.get("uptime_days", 1) * 86400)
     own = sb.owner_account(cfg)
     mine = {"machine", own.pw_name if own else ""}
     v = sb.read_json(os.path.join(sb.STATE_DIR, "vulns.json"), {}) or {}
@@ -895,6 +896,38 @@ def for_agent(cfg, g, urgent, probs):
                       and not f.get("exploited") and "on Windows" not in str(f.get("summary"))
                       and mine & {o for o, _ in f.get("used_by") or []}})
     return out + [f"critical security holes in installed tools: {n} (`box vulns`)" for n in fixable]
+
+
+def stopped_jobs(cfg, now, up_s):
+    """Jobs that should leave a fresh mark and haven't: nothing fails when one just stops running, so nobody noticed.
+    The text has no time in it: one stopped job stays one problem."""
+    if up_s < 3 * 3600:   # it was off: they catch up first
+        return []
+    own = sb.owner_account(cfg)
+    linked = len(sb.boxes(cfg)) > 1
+    state = lambda *p: os.path.join(sb.STATE_DIR, *p)  # noqa: E731
+    jobs = [("the list of the other machines, made twice a day", 3, linked and own and
+             os.path.join(own.pw_dir, ".sharedbox", "boxes-state.json"), "ts"),
+            ("the exchange between the machines, every few minutes", 1, linked and state("fed", "state.json"), ""),
+            ("the weekly report with the full security check", 9, sbaudit.LAST, "ts"),
+            ("the nightly cleanup", 3, state("janitor-state.json"), ""),
+            ("the check of installed tools for security holes, every night", 3, state("vulns.json"), "checked"),
+            ("the upkeep of T3 and the agents, every ten minutes", 1, state("t3.json"), "")]
+    out = []
+    for name, days, path, field in jobs:
+        if not path:
+            continue
+        try:   # a file nobody ever made is a machine that is new, or has that off
+            at = os.path.getmtime(path)
+        except OSError:
+            continue
+        if field:   # the job's own word: other things write to the file too
+            d = sb.read_json(path, {})
+            v = d.get(field) if isinstance(d, dict) else None
+            at = v if isinstance(v, (int, float)) and v > 0 else at
+        if now - at > days * 86400:
+            out.append(f"a regular job has stopped: {name}")
+    return out
 
 
 def deep_findings(au):

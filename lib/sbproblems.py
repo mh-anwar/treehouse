@@ -64,6 +64,7 @@ KINDS = (
     (r"the box restarted by itself", "restarts", "a machine keeps restarting by itself", False),
     (r"treehouse services failed", "services", "part of treehouse isn't running", False),
     (r"failed service: ", "unit", "a service of the machine failed", False),
+    (r"a regular job has stopped: ", "job", "a regular job stopped running", False),
     (r"coding agent", "tools", "the coding agents don't update", False),
     (r"security hole being exploited", "exploited", "an installed tool has a security hole being used right now", False),
     (r"critical security holes in installed tools", "holes", "installed tools have known security holes", False),
@@ -159,7 +160,7 @@ def classify(message, machine, owner, names=()):
         about = ""
         if kind == "disk-health":
             about = message.split()[1]
-        elif kind in ("services", "exploited", "holes", "unit"):
+        elif kind in ("services", "exploited", "holes", "unit", "job"):
             about = " ".join(sorted(words(message, names)))
         return {"key": key_of(kind, machine if own else "", about), "kind": kind}
     return {"key": key_of("health", " ".join(sorted(words(message, names)))), "kind": "health"}

@@ -202,12 +202,15 @@ def fed_sync(cfg, a=None):
             if r.get("notes"):
                 fed_log(st, f"{name}: " + "; ".join(r["notes"])[:300])
     # the owner isn't in the registry, and their sign-ins and keys are their own: only the T3 links between the machines
-    # are kept working (they end after a month, and new sessions can't move over one that has)
+    # are kept working (they end after a month, and new sessions can't move over one that has), and which machines answer
+    # is noted (box's fed_peers: without it everything that goes to "the other machines" quietly goes nowhere)
+    # ("owner-list": a name of its own, so the first pass that notes it runs at the first sync after an update)
     owner = sb.owner_account(cfg)
-    if owner and owner.pw_name not in local_uids and now - st["linked"].get("owner:" + owner.pw_name, 0) > sbfed.LINK_EVERY:
+    if owner and owner.pw_name not in local_uids and now - st["linked"].get("owner-list:" + owner.pw_name, 0) > sbfed.LINK_EVERY:
         r = user_json(owner, ["link"], {"peers": {p: ip for p, ip in boxes.items() if p != me}, "self": me, "home": True,
-                                        "force": force, "only_t3": True}, timeout=600)
-        st["linked"]["owner:" + owner.pw_name] = now
+                                        "force": force, "only_t3": True, "note": True}, timeout=600)
+        # a machine that didn't answer is tried again in an hour, not in half a day
+        st["linked"]["owner-list:" + owner.pw_name] = now - (sbfed.LINK_EVERY - 3600 if r.get("away") or not r.get("ok") else 0)
         if r.get("notes"):
             fed_log(st, f"{owner.pw_name}: " + "; ".join(r["notes"])[:300])
     sb.write_json(FED_STATE, st, mode=0o600)
