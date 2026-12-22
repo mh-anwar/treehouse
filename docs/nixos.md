@@ -359,8 +359,18 @@ moves the `treehouse` input of `/etc/nixos/flake.lock` to the newest stable rele
 it one at a time, and one that had to switch back stops the rest (`sharedbox-recovery update-gate`); a machine under
 planned maintenance (`box maintenance on`) skips the night. nixpkgs follows the release's own lock (the
 update refuses a lock whose nixpkgs isn't NixOS's own repository), so NixOS security updates arrive with
-treehouse releases. An update that needs a reboot (kernel, systemd) gets it at the next `REBOOT_TIME` through the
-existing wait-for-agents path. The dashboard's "Update treehouse" button and `box friends update` run the same.
+treehouse releases (below). A machine on a commit deployed by hand only moves to a release that contains it; until then
+the audit says so. An update that needs a restart (a new kernel) gets it in a night in which no agent is mid-turn
+for a while (`REBOOT_TIME`, up to 2 hours); otherwise it tries again the next night. The dashboard's "Update treehouse" button and `box friends update` run the same.
+
+**Security fixes** reach machines without anyone making a release. Every night `.github/workflows/security.yml` takes the
+newest stable release, updates only its nixpkgs to the newest NixOS channel, and releases that as the next patch version
+(`nixos-vX.Y.Z+1`) after every check of this flake (all VM tests: a bad version, a broken network, a crash, the rescue
+system, ...) passed on that exact commit. Unreleased work on main is never in it. It does so when the packages are a
+week old, or at once when the kernel, OpenSSH, OpenSSL, Docker or another package in `URGENT` (`.github/release.py`)
+changed. A failed test means no release, and GitHub mails whoever set the schedule. The next release from main
+must have at least as new packages: `release.py notes` refuses otherwise. The audit reports packages older than 3 weeks,
+whatever the reason (no release, updates off, a held update).
 
 ## 7. Moving an existing treehouse machine onto NixOS
 

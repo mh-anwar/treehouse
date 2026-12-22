@@ -1,0 +1,75 @@
+name: security
+# Security fixes for the machines: every night, the newest stable NixOS release of treehouse again with today's
+# nixpkgs (the channel NixOS itself has tested) and nothing else changed. Made when the packages are a week old, or at
+# once when something exposed changed (kernel, OpenSSH, OpenSSL, ...). Every VM test has to pass first; machines then
+# install it one at a time and go back by themselves if it isn't healthy (docs/nixos.md section 6).
+on:
+  schedule:
+    - cron: "23 3 * * *"   # done before machines update (~02:30 their time)
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: security
+  cancel-in-progress: false
+jobs:
+  candidate:
+    if: github.repository_owner == 'mh-anwar'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write      # the branch the tests run on
+    outputs:
+      tag: ${{ steps.make.outputs.tag }}
+      sha: ${{ steps.make.outputs.sha }}
+      tests: ${{ steps.make.outputs.tests }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - uses: cachix/install-nix-action@v31
+      - id: make
+        run: python3 .github/release.py security
+        env:
+          GH_TOKEN: ${{ github.token }}
+  test:
+    needs: candidate
+    if: needs.candidate.outputs.tag != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        check: ${{ fromJSON(needs.candidate.outputs.tests) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.candidate.outputs.sha }}
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            system-features = nixos-test benchmark big-parallel kvm
+      - name: KVM for the VM tests
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+      - run: nix build -L --no-link ".#checks.x86_64-linux.$CHECK"
+        env:
+          CHECK: ${{ matrix.check }}
+  release:
+    needs: [candidate, test]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write      # the tag and the release
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - run: python3 .github/release.py security-publish "$TAG" "$SHA"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.candidate.outputs.tag }}
+          SHA: ${{ needs.candidate.outputs.sha }}

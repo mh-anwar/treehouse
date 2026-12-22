@@ -6,8 +6,8 @@ import importlib.machinery
 import importlib.util
 import os
 import sys
-import tempfile
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIB = os.path.join(ROOT, "lib")
@@ -30,16 +30,24 @@ jan = load("sbjan_hand", os.path.join(LIB, "sharedbox-janitor"))
 class PlannedRestart(unittest.TestCase):
     def test_janitor_restarts_only_when_an_update_needs_it(self):
         called = []
-        self.addCleanup(setattr, jan, "REBOOT_REQUIRED", jan.REBOOT_REQUIRED)
         self.addCleanup(setattr, jan.subprocess, "run", jan.subprocess.run)
         jan.subprocess.run = lambda *a, **k: called.append(a)
-        jan.REBOOT_REQUIRED = os.path.join(tempfile.mkdtemp(), "reboot-required")
         cfg = dict(jan.sb.DEFAULTS, HACKATHON="", REBOOT_HOLD_UNTIL="")
-        jan.cmd_reboot(cfg, type("A", (), {"dry_run": True, "if_required": True})())
+        args = type("A", (), {"dry_run": False, "if_required": True})()
+        with mock.patch.object(jan.distro, "nixos_reboot_required", lambda: None):
+            jan.cmd_reboot(cfg, args)
         self.assertEqual(called, [])
+        # a new kernel is waiting, and an agent works through the whole wait: not tonight
+        events = []
+        with mock.patch.object(jan.distro, "nixos_reboot_required", lambda: 0.1), \
+                mock.patch.object(jan, "REBOOT_WAIT_MAX", 0), mock.patch.object(jan.sb, "pkg_busy", lambda: False), \
+                mock.patch.object(jan.sb, "limited_accounts", lambda c: {"ada": (1000, None)}), \
+                mock.patch.object(jan.sb, "busy_agents", lambda uids, seconds=0: {9: (1000, "claude")}), \
+                mock.patch.object(jan.sb, "log_event", lambda *a, **k: events.append((a[0], k.get("why")))):
+            jan.cmd_reboot(cfg, args)
+        self.assertEqual((called, events), ([], [("reboot_skipped", "agents are still working")]))
 
     def test_restart_waits_for_the_owners_agents_and_package_installs(self):
-        from unittest import mock
         events, out = [], []
         cfg = dict(jan.sb.DEFAULTS, HACKATHON="", REBOOT_HOLD_UNTIL="")
         dry = type("A", (), {"dry_run": True, "if_required": False})()

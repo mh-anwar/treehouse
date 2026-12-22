@@ -60,7 +60,11 @@ so a stable release is what ships; merging to main alone reaches no machine. Two
 - **Stable (by hand).** Made by a person when a nightly has run well. Version `vMAJOR.MINOR.PATCH`: major when
   people must notice (a feature removed, a new requirement, settings converted), minor for new features, patch
   for fixes only. Other pre-releases (`v2.1.0-rc1`) are never installed by themselves.
-- Making a stable one: `python3 .github/release.py notes <nightly tag>` prints every pull request since the last
+- **Security (automatic, NixOS line).** `.github/workflows/security.yml`: the newest stable with newer packages only, as
+  the next patch version, after every VM test passed (docs/nixos.md, section 6). GitHub stops scheduled workflows after
+  60 days without a commit in the repository.
+- Making a stable one: first bring main's packages up to date (`nix flake update nixpkgs`), since a
+  release may not go back to older ones. `python3 .github/release.py notes <nightly tag>` prints every pull request since the last
   stable as a draft; rewrite it per the next point, then `gh release create vX.Y.Z --target <that nightly's
   commit> --title "treehouse X.Y.Z" --notes-file NOTES.md`. A pull request body may carry a `## Release note`
   section in plain words; the draft uses it in place of the title.

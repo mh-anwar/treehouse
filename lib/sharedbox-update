@@ -18,6 +18,7 @@ Writes /var/lib/sharedbox/update.json for the dashboard (state running | done | 
 Exits non-zero when an update failed, so the unit shows as failed and the hourly health check emails the owner.
 """
 import glob
+import json
 import os
 import pwd
 import re
@@ -26,6 +27,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 
 sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", "/usr/lib/sharedbox"))
 import sbcommon as sb  # noqa: E402
@@ -409,6 +411,14 @@ def remote_release_tags(repo, nightly):
     return {t: c for t, c in tags.items() if nixos_version_key(t, nightly)}
 
 
+def contains(repo, old, new):
+    """True when the commit `new` has everything `old` has (GitHub's comparison; the machine has no checkout)."""
+    url = f"https://api.github.com/repos/{repo}/compare/{old}...{new}?per_page=1"
+    req = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": "treehouse"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return json.loads(r.read(64 << 20)).get("status") in ("ahead", "identical")
+
+
 def nixos_update(cfg, auto, by):
     """Move the treehouse input of /etc/nixos to the newest release and switch with automatic rollback. Only
     forward; the new lock must still take nixpkgs from NixOS's own repository."""
@@ -441,15 +451,31 @@ def nixos_update(cfg, auto, by):
         return
     tag = max(tags, key=lambda t: nixos_version_key(t, nightly))
     target = tags[tag]
-    cur_tag = st.get("version") or next((t for t, c in tags.items() if c == installed), "")
+    # by the commit, not by what the last update recorded: someone may have switched to another one by hand since
+    cur_tag = next((t for t, c in tags.items() if c == installed), "") or \
+        (st.get("version") if st.get("commit_full") == installed else "") or ""
     if installed == target:
-        status(checked=int(time.time()), commit=target[:12], commit_full=target, version=tag)
+        status(checked=int(time.time()), commit=target[:12], commit_full=target, version=tag, held="")
         print(f"already on {tag}")
         return
     if cur_tag and nixos_version_key(cur_tag, True) and nixos_version_key(tag, True) <= nixos_version_key(cur_tag, True):
         status(checked=int(time.time()))
         print(f"{tag} doesn't follow the installed {cur_tag}; not installing it")
         return
+    if not (cur_tag and nixos_version_key(cur_tag, True)) and installed:
+        # a commit of its own, not a release (deployed by hand): a release from before it, or one that only adds
+        # security fixes to an older release, would take newer work away
+        try:
+            ahead = contains(repo, installed, target)
+        except (OSError, ValueError) as e:
+            status(state="failed", finished=int(time.time()), by=by, error=f"couldn't compare versions: {e}"[:400])
+            sys.exit(1)
+        if not ahead:
+            why = f"this machine runs {installed[:12]}, which {tag} doesn't contain; it waits for a release that does"
+            status(checked=int(time.time()), held=why)
+            print(why)
+            return
+    status(held="")
     if auto and not my_turn(target):
         return
     old = None

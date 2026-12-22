@@ -1,9 +1,13 @@
 """Nightly releases and stable-release draft notes (.github/release.py): versions, PR numbers, notes. No network."""
 
 import importlib.util
+import json
 import os
 import re
+import subprocess
+import tempfile
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _spec = importlib.util.spec_from_file_location("sbrelease_t", os.path.join(ROOT, ".github", "release.py"))
@@ -76,6 +80,80 @@ class NixOSLine(unittest.TestCase):
         for t in ("nixos-v3.0.0", "nixos-v3.1.0-nightly.20261230.9"):
             self.assertIsNone(old_stable.match(t))
             self.assertIsNone(old_nightly.match(t))
+
+
+class Security(unittest.TestCase):
+    """The nightly check for security fixes: the last stable release with newer packages."""
+    def setUp(self):
+        rel.use_line("nixos-")
+        self.addCleanup(rel.use_line, "nixos-" if rel.release_line() == "nixos" else "")
+
+    def test_the_next_patch_of_the_newest_stable(self):
+        self.assertEqual(rel.security_tag("nixos-v3.1.9"), "nixos-v3.1.10")
+
+    def test_weekly_or_at_once(self):
+        day, old = 86400, ("a", 100 * 86400)
+        none, ssh = (lambda *a: []), (lambda *a: ["OpenSSH"])
+        self.assertEqual(rel.security_why(old, ("a", 200 * day), ssh), "")          # same packages
+        self.assertEqual(rel.security_why(old, ("b", 99 * day), ssh), "")           # never back
+        self.assertEqual(rel.security_why(old, ("b", 103 * day), none), "")
+        self.assertIn("OpenSSH", rel.security_why(old, ("b", 101 * day), ssh))
+        self.assertTrue(rel.security_why(old, ("b", 107 * day), none))
+
+    def test_no_stable_release_yet(self):
+        with mock.patch.object(rel, "tags", lambda: ["nixos-v3.0.0-nightly.20261222.1"]), \
+                mock.patch.object(rel, "sh", side_effect=AssertionError):
+            self.assertEqual(rel.security(), 0)
+
+    def test_a_real_repository(self):
+        """security makes a commit with only a new flake.lock; publish takes that commit and nothing else."""
+        with tempfile.TemporaryDirectory() as d:
+            up, repo = os.path.join(d, "up.git"), os.path.join(d, "repo")
+            real = subprocess.run
+            git = lambda *a: real(["git", *a], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()  # noqa: E731
+            lock = lambda rev, days: json.dumps({"nodes": {"nixpkgs": {"locked": {  # noqa: E731
+                "rev": rev, "lastModified": days * 86400}}}})
+            real(["git", "init", "-q", "--bare", up], check=True)
+            real(["git", "init", "-q", "-b", "main", repo], check=True)
+            git("config", "user.name", "t")
+            git("config", "user.email", "t@example.net")
+            git("remote", "add", "origin", up)
+            with open(os.path.join(repo, "flake.lock"), "w") as f:
+                f.write(lock("a", 100))
+            git("add", "-A")
+            git("commit", "-qm", "one")
+            git("tag", "nixos-v3.0.0")
+            made, out = [], os.path.join(d, "out")
+
+            def run(cmd, **kw):
+                if cmd[0] == "gh":
+                    made.append(cmd)
+                elif cmd[0] == "nix" and "update" in cmd:
+                    with open(os.path.join(cmd[-1], "flake.lock"), "w") as f:
+                        f.write(lock("b", 108))
+                elif cmd[0] == "nix":
+                    return subprocess.CompletedProcess(cmd, 0, '["vm-basics"]' if "--apply" in cmd else "{}", "")
+                else:
+                    return real(cmd, cwd=repo, **kw)
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            with mock.patch.object(rel.subprocess, "run", run), mock.patch.dict(os.environ, GITHUB_OUTPUT=out):
+                self.assertEqual(rel.security(), 0)
+                with open(out) as f:
+                    got = dict(line.rstrip("\n").split("=", 1) for line in f)
+                self.assertEqual((got["tag"], got["tests"]), ("nixos-v3.0.1", '["vm-basics"]'))
+                rel.security_publish(got["tag"], got["sha"])
+                self.assertEqual(made[0][:4], ("gh", "release", "create", "nixos-v3.0.1"))
+                self.assertEqual(made[0][made[0].index("--target") + 1], got["sha"])
+                with open(os.path.join(repo, "other"), "w") as f:
+                    f.write("x")
+                git("add", "-A")
+                git("commit", "-qm", "more than packages")
+                with self.assertRaises(SystemExit):
+                    rel.security_publish("nixos-v3.0.1", git("rev-parse", "HEAD"))
+                # a stable release from main must not go back to older packages
+                git("tag", "nixos-v3.0.1", got["sha"])
+                self.assertIn("older packages", rel.older_packages("main"))
+
 
 if __name__ == "__main__":
     unittest.main()

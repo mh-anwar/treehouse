@@ -9,6 +9,10 @@
                                    every pull request since the newest stable release. A person rewrites it for
                                    people (CONTRIBUTING.md, "Releases") before `gh release create`.
 
+  release.py security              (.github/workflows/security.yml) the newest stable NixOS release with today's
+                                   nixpkgs, as a commit on SECURITY_BRANCH for the tests; nothing when it isn't needed
+  release.py security-publish TAG SHA   the tests passed: release that commit as TAG ([nixos-]vX.Y.Z+1)
+
 Machines install only stable releases unless UPDATE_FOLLOW=nightly. Stdlib only; uses git and gh.
 
 Release lines (RELEASE_LINE at the repo root): main is the NixOS line, tagged nixos-vX.Y.Z (and
@@ -21,6 +25,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -186,8 +191,120 @@ def nightly(dry_run):
     return 0
 
 
+# ---------- security releases ----------
+
+SECURITY_BRANCH = "security-candidate"
+SECURITY_DAYS = 7      # a release at least this often, as long as nixpkgs moves
+# what a stranger or another account can reach first: a change in one of these doesn't wait for the week to end
+URGENT = {"Linux": "linuxPackages.kernel", "OpenSSH": "openssh", "OpenSSL": "openssl", "systemd": "systemd", "sudo": "sudo",
+          "glibc": "glibc", "Tailscale": "tailscale", "Docker": "docker", "runc": "runc", "containerd": "containerd",
+          "Nix": "nix", "cloudflared": "cloudflared", "curl": "curl", "git": "git"}
+NIX = ("nix", "--extra-experimental-features", "nix-command flakes")
+
+
+def nixpkgs_lock(text):
+    """(rev, date) of the nixpkgs a flake.lock pins; ("", 0) when it has none."""
+    lk = (json.loads(text or "{}").get("nodes", {}).get("nixpkgs") or {}).get("locked") or {}
+    return lk.get("rev", ""), int(lk.get("lastModified") or 0)
+
+
+def security_tag(stable):
+    a, b, c = map(int, STABLE_RE.match(stable).groups())
+    return f"{PREFIX}v{a}.{b}.{c + 1}"
+
+
+def package_versions(rev):
+    """{name: version and patches} of URGENT in that nixpkgs. Fixes often come as a patch to the same version."""
+    want = "; ".join(f'"{k}" = d p.{v}' for k, v in URGENT.items())
+    expr = (f'let p = (builtins.getFlake "github:NixOS/nixpkgs/{rev}").legacyPackages.x86_64-linux; '
+            "d = x: [ (x.version or \"\") (map (y: baseNameOf (toString y)) (x.patches or [ ])) ]; in { " + want + "; }")
+    return json.loads(sh(*NIX, "eval", "--impure", "--json", "--expr", expr))
+
+
+def security_why(old, new, changed):
+    """Why tonight's nixpkgs is worth a release: OLD and NEW are (rev, date); CHANGED(old rev, new rev) names packages.
+    '' when it isn't."""
+    if not new[0] or new[0] == old[0] or new[1] <= old[1]:
+        return ""
+    names = changed(old[0], new[0])
+    if names:
+        return "New versions of " + ", ".join(names) + "."
+    if new[1] - old[1] >= SECURITY_DAYS * 86400:
+        return "A week of package updates."
+    return ""
+
+
+def changed_packages(old, new):
+    a, b = package_versions(old), package_versions(new)
+    return [k for k in URGENT if a.get(k) != b.get(k)]
+
+
+def output(**kw):
+    with open(os.environ.get("GITHUB_OUTPUT", "/dev/stdout"), "a") as f:
+        f.writelines(f"{k}={v}\n" for k, v in kw.items())
+
+
+def security():
+    base = newest(tags(), stable_only=True)
+    if not base:
+        print("no stable release of this line yet: nothing to refresh")
+        return 0
+    tree = os.path.join(tempfile.mkdtemp(), "tree")
+    sh("git", "worktree", "add", "--detach", tree, base)
+    lock = os.path.join(tree, "flake.lock")
+    with open(lock) as f:
+        old = nixpkgs_lock(f.read())
+    sh(*NIX, "flake", "update", "nixpkgs", "--flake", tree)
+    with open(lock) as f:
+        new = nixpkgs_lock(f.read())
+    why = security_why(old, new, changed_packages)
+    if not why:
+        print(f"{base} is fresh enough (nixpkgs {old[0][:12]}, newest {new[0][:12]})")
+        return 0
+    if sh("git", "-C", tree, "status", "--porcelain") != "M flake.lock":
+        sys.exit("more than flake.lock changed")
+    git = ("git", "-C", tree, "-c", "user.name=github-actions[bot]",
+           "-c", "user.email=41898282+github-actions[bot]@users.noreply.github.com")
+    sh(*git, "commit", "-qam", f"flake: nixpkgs {time.strftime('%Y-%m-%d', time.gmtime(new[1]))}\n\n{why}")
+    sha = sh(*git, "rev-parse", "HEAD")
+    sh(*git, "push", "--force", "origin", f"{sha}:refs/heads/{SECURITY_BRANCH}")
+    checks = json.loads(sh(*NIX, "eval", "--json", f"{tree}#checks.x86_64-linux", "--apply", "builtins.attrNames"))
+    print(f"{security_tag(base)}: {why}")
+    output(tag=security_tag(base), sha=sha, tests=json.dumps(checks))
+    return 0
+
+
+def security_publish(tag, sha):
+    base = newest(tags(), stable_only=True)
+    if not base or security_tag(base) != tag:
+        print(f"{base} came out meanwhile; not releasing {tag}")
+        return 0
+    sh("git", "fetch", "-q", "origin", SECURITY_BRANCH)
+    if sh("git", "rev-parse", f"{sha}^") != sh("git", "rev-parse", f"{base}^{{commit}}") or \
+            sh("git", "diff", "--name-only", base, sha) != "flake.lock":
+        sys.exit(f"{sha} isn't {base} with a new flake.lock")
+    why = sh("git", "log", "-1", "--format=%b", sha)
+    body = f"Security and bug fixes for the system's packages; treehouse itself is the same as {base}.\n\n{why}\n"
+    sh("gh", "release", "create", tag, "--target", sha, "--title", f"treehouse {tag[len(PREFIX) + 1:]} for NixOS",
+       "--notes", body)
+    return 0
+
+
+def older_packages(target):
+    """Why a stable release of TARGET would take security fixes away again, or ''."""
+    base = newest(tags(), stable_only=True)
+    if not base:
+        return ""
+    was, now = (nixpkgs_lock(sh("git", "show", f"{r}:flake.lock", check=False)) for r in (base, target))
+    return "" if now[1] >= was[1] else (f"{target} has older packages than {base}: on main, run "
+                                        "`nix flake update nixpkgs`, merge that, and release after it")
+
+
 def notes(target):
     since = newest(tags(), stable_only=True)
+    if older_packages(target):
+        print(older_packages(target), file=sys.stderr)
+        return 1
     print(f"<!-- draft: changes from {since or 'the start'} to {target}; rewrite for people before release -->")
     print(render(changes(since, target)))
     return 0
@@ -198,6 +315,10 @@ def main(argv):
         return nightly("--dry-run" in argv)
     if argv[:1] == ["notes"]:
         return notes(argv[1] if len(argv) > 1 else "origin/main")
+    if argv == ["security"]:
+        return security()
+    if argv[:1] == ["security-publish"] and len(argv) == 3:
+        return security_publish(*argv[1:])
     print(__doc__)
     return 2
 

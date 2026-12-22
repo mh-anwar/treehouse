@@ -85,6 +85,10 @@ def sha(path):
         return None
 
 
+NIXOS_LOCK = "/etc/nixos/flake.lock"
+PACKAGES_OLD_DAYS = 21      # a security release comes at least every week or so (.github/release.py)
+
+
 class Audit:
     def __init__(self, cfg):
         self.cfg = cfg
@@ -457,6 +461,19 @@ class Audit:
         if not on:
             self.add("unattended", "medium", "automatic updates are off, so security fixes wait for someone to update",
                      "", "turn automatic updates on, or update by hand every week")
+        held = (sb.read_json(os.path.join(sb.STATE_DIR, "update.json"), {}) or {}).get("held")
+        if on and held:
+            self.add("update-held", "medium", "updates don't install here", held, "install a release that contains it")
+        # what the running configuration was built from: nixpkgs carries every package's security fixes
+        nodes = (sb.read_json(NIXOS_LOCK, {}) or {}).get("nodes") or {}
+        made = [int(lk.get("lastModified") or 0) for lk in ((n.get("locked") or {}) for n in nodes.values())
+                if lk.get("repo") == "nixpkgs"]
+        if made and max(made):
+            old = (time.time() - max(made)) / 86400
+            self.facts["packages_from_days"] = round(old, 1)
+            if old > PACKAGES_OLD_DAYS:
+                self.add("packages-old", "medium", f"the system's packages are {old:.0f} days old: newer security fixes "
+                         "aren't here", "", "install the newest treehouse release")
         age = distro.nixos_reboot_required()
         if age is not None:
             self.facts["reboot_required_days"] = round(age, 1)

@@ -36,6 +36,7 @@ import time
 
 sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", "/usr/lib/sharedbox"))
 import sbcommon as sb  # noqa: E402
+import sbdistro as distro  # noqa: E402
 import sbrunning  # noqa: E402
 import sbweekly  # noqa: E402
 
@@ -799,7 +800,6 @@ def cmd_weekly(cfg, a):
 
 # ---------- scheduled reboot ----------
 
-REBOOT_REQUIRED = "/var/run/reboot-required"
 GATE_TIMEOUT = 4 * 3600   # above the gate's own bounded waits: stagger <=90 min, turn <=2 h, check+repair minutes
 GATE_QUICK_S = 300        # a gate that took longer than this waited for something: agents are checked again
 GATE_REFUSE = 75          # sharedbox-recovery's "not now" (anything else lets the restart go ahead)
@@ -850,9 +850,10 @@ def after_gate_wait(start, uids):
 def cmd_reboot(cfg, a):
     """The SCHEDULED_REBOOT_DAYS reboot, and (--if-required, every night) the restart an installed update needs.
     While any account's agent (a friend's or the owner's) is mid-turn (claude/codex/opencode using CPU) it waits, up
-    to REBOOT_WAIT_MAX, then reboots anyway with 5 minutes' warning; it also waits for a package install to finish
+    to REBOOT_WAIT_MAX, then reboots anyway with 5 minutes' warning (a restart for an update tries again the next night
+    instead: agents often work all night, and the audit reports a restart that waits over 3 days); it also waits for a package install to finish
     (up to PKG_WAIT_MAX more). Nothing else restarts the machine for updates."""
-    if getattr(a, "if_required", False) and not os.path.exists(REBOOT_REQUIRED):
+    if getattr(a, "if_required", False) and distro.nixos_reboot_required() is None:
         print("no update needs a restart")
         return
     if cfg.get("HACKATHON") == "1":
@@ -896,6 +897,14 @@ def cmd_reboot(cfg, a):
         if a.dry_run:
             break
         time.sleep(60)
+    if busy and getattr(a, "if_required", False) and not a.dry_run:
+        try:
+            os.remove(sb.REBOOT_STATE)      # nobody is waiting any more
+        except OSError:
+            pass
+        sb.log_event("reboot_skipped", None, why="agents are still working")
+        print("agents are still working: the restart for updates tries again tomorrow night")
+        return
     sched = sb.reboot_schedule_text(cfg)
     what = "restart for updates" if getattr(a, "if_required", False) else "scheduled reboot"
     msg = (f"{sb.brand(cfg)}: {what} in 5 minutes" + (f"; it reboots {sched}" if sched else "")
