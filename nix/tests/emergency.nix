@@ -163,7 +163,8 @@ pkgs.testers.runNixOSTest {
         print(out)
         assert "Not told yet: oakbox" in out, out
         oakbox.start()
-        oakbox.wait_for_unit("sharedbox-web.service", timeout=900)
+        oakbox.wait_for_unit("treehouse-setup.service", timeout=900)
+        birchbox.wait_until_succeeds("timeout 2 bash -c '</dev/tcp/100.64.0.2/8090'", timeout=300)
         oakbox.succeed(f"test -e {CARD}")   # it couldn't know yet
         birchbox.succeed("sed -i 's/\"tried\": [0-9]*/\"tried\": 0/' /var/lib/sharedbox/recovery/standby-sent.json")   # 10 minutes later
         watch(birchbox)
