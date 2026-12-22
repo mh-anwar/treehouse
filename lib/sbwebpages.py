@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 
+import sbbackupauto
 import sbcommon as sb
 import sbrunning
 import sbwebcore as core
@@ -160,6 +161,7 @@ VIEW_PLACE = {"running-ctl": ("servers", "running"), "serve-ctl": ("servers", "s
               "invite": ("people", "invite"), "hackathon": ("settings", "hackathon"),
               "serve-describe": ("servers", "servers"), "shared-describe": ("servers", "shared"),
               "running-ok": ("home", "needs"), "project-keep": ("home", "needs"), "issues": ("account", "account"),
+              "backup-password": ("home", "needs"),
               "friend": ("people", "friends"), "invite-revoke": ("people", "invite"),
               "telegram-setup": ("settings", "telegram-setup"), "request-update": ("settings", "update"),
               "power": ("machines", "machines"), "power-ask": ("machines", "machines"),
@@ -285,6 +287,16 @@ def needs_items(base, msg, st, name, btn=None):
         out.append((f"<b>{e(p['name'])}</b> hasn't been opened for {e(CFG['PROJECT_TTL_DAYS'])} days and moves to the "
                     f"archive{' ' + e(when) if when else ' soon'}. You can bring it back later.", acts))
     return out
+
+
+def backup_password_item(btn):
+    """The owner's "Needs you", once: nobody else holds the password of this machine's own backup drive."""
+    st = sb.read_json(os.path.join(sb.STATE_DIR, "backup.json"), {}) or {}
+    if not (str(sb.load_config().get("BACKUP_DIR") or "").strip() and sbbackupauto.pass_untold(st)):
+        return []
+    return [(f"The password that opens <b>{html.escape(here_name())}</b>'s backups is only on its system drive. If that "
+             "drive dies, the backups can't be opened. Keep the password in your password manager.",
+             btn("backup-password", "Show the password", small=True))]
 
 
 def glossary_section():
@@ -423,7 +435,8 @@ def owner_page(ip, who, name, rec, result=None, rng="24h", tab="", card="", pre=
             parts.append("<section class='start' id='start' data-card='start'>" + slot("start")
                          + owner_start(name, st, btn, bool(sb.registry().get("users"))) + "</section>")
             parts.append(hackathon_banner(name))
-            parts.append(needs_section(machine_needs(base) + needs_items(base, msg, st, name, btn=btn), slot))
+            parts.append(needs_section(machine_needs(base) + needs_items(base, msg, st, name, btn=btn)
+                                       + backup_password_item(btn), slot))
             parts.append(people_section(where, name, tok, base, slot))
         elif tab == "messages":
             parts.append(inbox_section(msg, where, tok, base, bool(tg.get("linked")), slot,
@@ -791,6 +804,10 @@ def portal_result(res, btn, base=""):
     view = str(res.get("_view") or "")
     if view.endswith("-logs"):
         return logs_card(res, btn, base)
+    if view == "backup-password":
+        return (f"<div class='card'><h3>Backup password of {e(here_name())}</h3><p>Save it in your password manager. It "
+                "opens the backups on this machine's second drive when the machine itself is gone.</p>"
+                f"<pre style='white-space:pre-wrap;user-select:all'>{e(str(res.get('secret') or ''))}</pre></div>")
     if view == "boost":  # older pages: boosts are gone, root explains why
         return notice(e(str(res.get("message") or "Memory limits are automatic now.")))
     if view == "power":  # turning on or off has only started: in progress, not a check mark

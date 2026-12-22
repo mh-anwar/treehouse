@@ -19,7 +19,8 @@ from sbadminaccounts import handle_boost
 from sbadmininvites import InviteError, invite_account
 from sbadmintelegram import handle_telegram, telegram_off, telegram_setup
 from sbadminpower import power_action
-from sbadminowner import OWNER_FRIEND_ACTIONS, hackathon_set, janitor_set, owner_friend_act, running_stop_any
+from sbadminowner import (
+    OWNER_FRIEND_ACTIONS, backup_password, hackathon_set, janitor_set, owner_friend_act, running_stop_any)
 
 PORTAL_KEYS = ("claude", "codex", "gh", "t3connect", "antigravity")
 
@@ -80,6 +81,7 @@ OWNER_PORTAL_ACTIONS += ("serve-describe", "shared-describe", "running-ok", "pro
 
 OWNER_PORTAL_ACTIONS += OWNER_FRIEND_ACTIONS
 OWNER_PORTAL_ACTIONS += ("power",)  # the Machines tab's Turn on / Turn off (lib/sbpower.py)
+OWNER_PORTAL_ACTIONS += ("backup-password",)  # Home's "Needs you": the backup drive's password (lib/sbbackupauto.py)
 ACCOUNT_KEYS = ("claude", "codex", "antigravity")  # logins each machine can have its own account for
 
 
@@ -155,6 +157,8 @@ def handle_portal(cfg, rid, req):
             return telegram_setup(cfg, req.get("token"), by=name)
         if req.get("action") == "self-update":
             return start_update(cfg, name)
+        if req.get("action") == "backup-password":
+            return backup_password(name)
         if req.get("action") == "running-all":
             return running_all(cfg)
         if req.get("action") == "running-stop-any":  # All running's Stop: anyone's item, as that account
