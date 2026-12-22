@@ -63,6 +63,7 @@ KINDS = (
     (r"treehouse's (last )?update", "update", "treehouse's update failed", False),
     (r"the box restarted by itself", "restarts", "a machine keeps restarting by itself", False),
     (r"treehouse services failed", "services", "part of treehouse isn't running", False),
+    (r"a spare Wi-Fi adapter is down: ", "spare-wifi", "a spare Wi-Fi adapter doesn't connect any more", True),
     (r"failed service: ", "unit", "a service of the machine failed", False),
     (r"a regular job has stopped: ", "job", "a regular job stopped running", False),
     (r"coding agent", "tools", "the coding agents don't update", False),

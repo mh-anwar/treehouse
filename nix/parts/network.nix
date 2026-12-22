@@ -103,7 +103,9 @@ in
       };
       environment.systemPackages = [ pkgs.wpa_supplicant pkgs.iw ];
       hardware.enableRedistributableFirmware = lib.mkDefault true;
-      # Realtek USB Wi-Fi (rtw88) loses its link in the driver's deep power saving
+      # Realtek USB Wi-Fi (rtw88) loses its link in the driver's deep power saving. The driver also powers the chip
+      # down while it has no connection (ips), with no setting to stop that, and sometimes can't wake it again:
+      # net-guard re-plugs a spare adapter that hangs (lib/sharedbox-netguard, decide_spares).
       boot.extraModprobeConfig = "options rtw88_core disable_lps_deep=y";
     })
   ]);
