@@ -175,7 +175,7 @@ shallow 5 s / 18 MB.
   a "Machine trouble" thread in the owner's T3 where an agent starts fixing it (by email too when the main machine is
   the one down); a back note follows only that alert.
 - Planned work (reinstalling a machine, moving it to another OS, new hardware): on that machine, first
-  `box maintenance on [--hours N] [--why "new disk"]`. The other machines then don't alert, wake, repair or wait for
+  `box maintenance on [--hours N] [--why "new disk"]`. The other machines then send it no new work and don't alert, wake, repair or wait for
   it, and its own scheduled restart and nightly update wait. Without `--hours` the mark ends by itself once the
   machine is back and has been up 20 minutes (or after 24 hours); with `--hours` it lasts exactly that long.
   `box maintenance off` ends it now, `box maintenance` shows every mark (who set it, when, why, until when).

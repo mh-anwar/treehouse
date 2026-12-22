@@ -1,13 +1,16 @@
 """Tests for lib/sbmulti.py (multi-box planning). Stdlib only, no network, no SSH:
     python3 -m unittest tests.test_multi -v"""
 
+import io
 import json
 import os
 import subprocess
 import sys
 import shutil
 import tempfile
+import time
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -237,6 +240,43 @@ class PeerAnswers(unittest.TestCase):
         self.assertEqual(d["level"], "")
         self.assertNotIn("\x1b", d["why"])
         self.assertGreater(sbmulti.score(d), 0)
+
+
+class Maintenance(unittest.TestCase):
+    """A machine marked for planned work gets no checks, builds, sessions or test browsers: they all go by its score."""
+
+    def setUp(self):
+        import sbcommon as sb
+        self.sb, self.folder = sb, os.path.join(tempfile.mkdtemp(), "recovery")
+        os.makedirs(self.folder)
+        p = mock.patch.object(sb, "STATE_DIR", os.path.dirname(self.folder))
+        p.start()
+        self.addCleanup(p.stop)
+        self.addCleanup(shutil.rmtree, os.path.dirname(self.folder))
+
+    def write(self, name, data):
+        with open(os.path.join(self.folder, name), "w") as f:
+            json.dump(data, f)
+
+    def answer(self, **kw):
+        body = io.BytesIO(json.dumps({"v": 1, "name": "oakbox", "ncpu": 16, "load1": 0, **kw}).encode())
+        with mock.patch.object(m._OPENER, "open", lambda *a, **k: body):
+            return m.fetch_box("100.64.0.2", 1)[0]
+
+    def test_a_marked_machine_has_no_room(self):
+        self.assertEqual(m.score(self.answer()), 16.0)
+        self.assertEqual(m.score(self.answer(maintenance=True)), 0.0)            # it says so itself
+        self.write("maintenance-view.json", {"oakbox": time.time() + 60})
+        self.assertEqual(m.score(self.answer()), 0.0)                            # it can't: marked from another machine
+        self.write("maintenance-view.json", {"oakbox": time.time() - 60})
+        self.assertEqual(m.score(self.answer()), 16.0)                           # over
+
+    def test_its_own_mark_counts_at_once_and_ends_at_once(self):
+        now = int(time.time())
+        self.write("maintenance.json", {"at": now - 5, "until": now + 3600})
+        self.assertTrue(m.local_summary(self.sb, "birchbox")["maintenance"])
+        self.write("maintenance.json", {"at": now - 5, "until": now + 3600, "cleared": now})
+        self.assertFalse(m.local_summary(self.sb, "birchbox")["maintenance"])
 
 if __name__ == "__main__":
     unittest.main()
