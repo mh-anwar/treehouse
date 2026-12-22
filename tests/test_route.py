@@ -149,6 +149,15 @@ class Compare(unittest.TestCase):
         self.assertTrue(r.compare("pure", (1, "a.ts(1,2): error TS1\n"), (1, "a.ts(1,3): error TS1\n")))
         self.assertTrue(r.compare("test", (0, "all fine"), (0, "all good")), "no counts: the whole output counts")
 
+    def test_choose(self):
+        def row(name, score, ok=True):
+            return {"name": name, "score": score, "ok": ok, "here": name == "oakbox"}
+        rows = [row("oakbox", 7.0), row("birchbox", 6.5), row("elmbox", 20.0)]
+        self.assertEqual(r.choose(rows, ["birchbox"], "oakbox"), "birchbox", "known faster and free: goes, idle here or not")
+        self.assertEqual(r.choose([row("oakbox", 7.0), row("birchbox", 2.0)], ["birchbox"], "oakbox"), "oakbox")
+        self.assertEqual(r.choose([row("oakbox", 0.5), row("birchbox", 2.0)], ["birchbox"], "oakbox"), "birchbox")
+        self.assertEqual(r.choose([row("oakbox", 0.5), row("birchbox", 9.0, False)], ["birchbox"], "oakbox"), "oakbox")
+
     def test_believe(self):
         self.assertEqual(r.believe("test", {}, "x", 0, "5 passed"), "")
         self.assertTrue(r.believe("test", {}, "x", 1, "1 failed"), "a failure there is confirmed here")
@@ -156,7 +165,8 @@ class Compare(unittest.TestCase):
         self.assertTrue(r.believe("test", {"fails_agree": 9}, "x", 137, ""))
         self.assertTrue(r.believe("test", {}, "x", 0, "5 passed | 2 skipped"))
         self.assertEqual(r.believe("test", {"skips": {"x": 2}}, "x", 0, "5 passed | 2 skipped"), "")
-        self.assertEqual(r.believe("pure", {}, "x", 2, "error TS1"), "")
+        self.assertTrue(r.believe("pure", {}, "x", 2, "error TS1"), "a file the copy lacks would look like this")
+        self.assertEqual(r.believe("pure", {"fails_agree": 2}, "x", 2, "error TS1: 3 skipped"), "")
         self.assertTrue(r.believe("pure", {}, "x", 127, "not found"))
 
     def test_usable(self):
@@ -325,6 +335,28 @@ class Shim(Case):
         for k, v in (("TREEHOUSE_ROUTE", "local"), ("TREEHOUSE_ROUTED", "1"), ("SHAREDBOX_REMOTE", "1")):
             self.assertEqual(self.run_shim("test", **{k: v}), (4, "real test"), k)
 
+
+    def test_a_nix_build_whose_machine_vanished_runs_again_once(self):
+        d, jobs, n = self.home + "/route-bin", self.home + "/jobs.json", self.home + "/n"
+        os.makedirs(d)
+        os.symlink(SHIM, d + "/nix")
+        inside = ["develop", "-c", "npm", "run", "build"]     # someone's own command: never started twice
+        for lost, rc, runs, args in (("yes", 1, 2, ["build", ".#x"]), ("no", 1, 1, ["build", ".#x"]),
+                                     ("yes", 0, 1, ["build", ".#x"]), ("yes", 1, 1, inside),
+                                     ("yes", 1, 2, ["-L", "build", "--argstr", "run", "x"]), ("yes", 1, 2, ["flake", "check"]),
+                                     ("yes", 1, 1, ["flake", "update"])):
+            write(n, "")
+            write(jobs, '{"jobs": [], "lost": {}, "dropped": 0}')
+            write(self.home + "/real/nix", f"""#!/bin/sh
+echo x >> {n}
+[ {lost} = yes ] && printf '{{"jobs": [], "lost": {{}}, "dropped": %s}}' "$(date +%s)" > {jobs}
+[ "$(wc -l < {n})" -gt 1 ] && exit 0
+exit {rc}
+""", 0o755)
+            p = subprocess.run([d + "/nix", *args], capture_output=True, text=True, env={
+                "PATH": f"{d}:{self.home}/real:{os.environ['PATH']}", "TREEHOUSE_NIX_JOBS": jobs})
+            with open(n) as f:
+                self.assertEqual((len(f.readlines()), p.returncode), (runs, 0 if runs == 2 else rc), (lost, rc, p.stderr))
 
     def test_it_never_calls_itself(self):
         """NixOS answers /usr/bin/python3 with the first python3 on PATH: the shim, asked under another name."""

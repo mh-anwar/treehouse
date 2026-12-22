@@ -176,13 +176,15 @@ class Jobs:
         self.path = path
 
     def update(self, fn):
-        """fn(state) under the lock; state: {"jobs": [{m, cores, t, pid}], "lost": {machine: ts}}. Returns fn's result."""
+        """fn(state) under the lock; state: {"jobs": [{m, cores, t, pid}], "lost": {machine: ts},
+        "dropped": ts}. Returns fn's result."""
         import sbcommon as sb
         with sb.file_lock(self.path + ".lock", wait=10):
             now = time.time()
             st = read_json(self.path, {}) or {}
             st = {"jobs": [j for j in st.get("jobs") or [] if now - j["t"] < 5 * LOAD_LAG_S],
-                  "lost": {m: t for m, t in (st.get("lost") or {}).items() if now - t < LOST_S}}
+                  "lost": {m: t for m, t in (st.get("lost") or {}).items() if now - t < LOST_S},
+                  "dropped": st.get("dropped") or 0}    # when a build last ended for want of any machine (route shim)
             out = fn(st)
             tmp = self.path + ".tmp"
             with open(tmp, "w") as f:

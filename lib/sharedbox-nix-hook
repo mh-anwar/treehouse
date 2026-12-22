@@ -178,6 +178,8 @@ def main():
                 jobs.update(lambda st: st["lost"].__setitem__(gone, time.time()))
                 name, proc = place(jobs, anywhere, argv, settings, peers, asked)
             if proc is None:
+                with contextlib.suppress(Exception):    # agents' `nix` runs the command again by itself (route shim)
+                    jobs.update(lambda st: st.__setitem__("dropped", int(time.time())))
                 note("no other machine has room; run the command again and it builds here")
                 return 1
             note(f"building it again on {name}")

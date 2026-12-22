@@ -230,7 +230,7 @@ up in the store of the machine that asked, with the same output and exit code. N
   `services.treehouse.nixBuilders.enable = false` where the machines have different administrators.
 - **Failures.** A machine that doesn't answer in 1.5 s gets nothing. One that vanishes during a build is replaced by
   the next with room; when none is left the build stops and says so, and it isn't asked again for 10 minutes, so the
-  same command builds here.
+  same command builds here. Agents' `nix build` and `nix flake check` do that by themselves (`bin/sharedbox-route-shim`).
 - `--builders ""` (or `--option builders ""`) builds here; builders you set yourself are used as they are.
 
 ## 4. treehouse itself on NixOS

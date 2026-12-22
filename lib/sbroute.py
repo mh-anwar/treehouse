@@ -12,7 +12,7 @@ A wrong answer is far worse than a slow one, so nothing moves on a guess:
 - Same surroundings. The far side runs the command at the same path, under the same account and machine name, with the
   same tool versions, in a private /tmp, home and network: a database or server of that machine can't be reached, so a
   test that needs one here fails the comparison instead of passing by accident (sandbox_argv).
-- Confirm surprises. A test run that fails there, or skips tests this exact command wasn't seen to skip, runs again
+- Confirm surprises. A command that fails there, or skips tests this exact command wasn't seen to skip, runs again
   here before anyone sees a result, until failures have proved to agree too (believe).
 - Lost is not failed. The far side reports the exit code itself; without that report (machine gone, link cut, killed
   for memory) the command runs here. ssh's, the sandbox's or the network helper's exit code is never used.
@@ -62,6 +62,7 @@ FAILS_AGREE = 2        # failing runs that matched before a failure there is bel
 COPY_MAX = 6 << 30     # a project bigger than this with its dependencies isn't copied
 DISK_FREE = 0.15       # no new copy on a machine with less of its disk free
 SLOTS = 3              # copies of one project kept per machine, so several checks of it can run there at once
+ROOM = 3.0             # free (speed-weighted) cores that let a machine finish as soon as it did in the comparison
 SENT_LAG_S = 45        # work just sent somewhere isn't in that machine's load yet
 SERVE = os.environ.get("TREEHOUSE_ROUTE_SERVE") or "/usr/lib/sharedbox/sharedbox-route"   # (the variable: tests)
 
@@ -374,8 +375,11 @@ class Memory:
     def sent(self, machine):
         def add(d):
             d["sent"] = [s for s in d.get("sent") or [] if time.time() - s["t"] < SENT_LAG_S]
-            d["sent"].append({"m": machine, "t": time.time()})
+            d["sent"].append({"m": machine, "t": time.time(), "pid": os.getpid()})
         self.update(add)
+
+    def ended(self):
+        self.update(lambda d: d.__setitem__("sent", [s for s in d.get("sent") or [] if s.get("pid") != os.getpid()]))
 
 
 def usable(rec, machine, around, now):
@@ -393,13 +397,11 @@ def tried(rec, machine, around, now):
 
 def believe(kind, rec, exact, rc, text):
     """"" when a far run's result can be handed over as it is, else why it runs here first."""
-    if kind == "pure":
-        return "" if rc < 126 else f"it ended with {rc} there"
     if rc >= 126:
         return f"it ended with {rc} there"
     if rc and rec.get("fails_agree", 0) < FAILS_AGREE:
         return "it failed there"
-    n = skips(text)
+    n = skips(text) if kind == "test" else 0
     if n and n != (rec.get("skips") or {}).get(exact, 0):
         return "it skipped tests there"
     return ""
@@ -832,6 +834,14 @@ def rooms(cfg, job, mem):
     return rows, me
 
 
+def choose(rows, good, me):
+    """The machine for a command that was compared on the machines in good, where it was faster than here: the roomiest
+    of them that is as free as it was then, even when this machine is idle too; else one with clearly more room."""
+    rows = [r for r in rows if r["here"] or r["name"] in good]
+    free = [r for r in rows if not r["here"] and r["ok"] and r["score"] >= ROOM]
+    return max(free, key=lambda r: r["score"])["name"] if free else sbmulti.pick(rows, me)
+
+
 def write_all(fd, data):
     while data:
         data = data[os.write(fd, data):]
@@ -926,7 +936,7 @@ def main_run(local, argv):
     rc = None
     try:
         rows, me = rooms(cfg, job, mem)
-        name = sbmulti.pick([r for r in rows if r["here"] or r["name"] in good], me)
+        name = choose(rows, good, me)
         if name == me and sbmulti.pick([r for r in rows if not tried(rec, r["name"], around, now)], me) != me:
             sys.exit(run_and_learn(job, mem, local, here_env, around))    # room on a machine it doesn't know yet
         if name != me:
@@ -960,6 +970,8 @@ def run_there(job, mem, rec, row, local, here_env):
         rc = None
     finally:
         run.close()
+        with contextlib.suppress(Exception):
+            mem.ended()
         for s, h in old.items():
             signal.signal(s, h)
     took = time.time() - t0
@@ -986,6 +998,7 @@ def run_there(job, mem, rec, row, local, here_env):
         r["here"] = [*(r.get("here") or []), round(hs, 1)][-3:]
         if diff:
             r["machines"][name].update(clean=False, why=diff, at=time.time())
+            r["fails_agree"] = 0
             return
         if hrc:
             r["fails_agree"] = r.get("fails_agree", 0) + 1
@@ -1092,6 +1105,8 @@ def main_learn(path, only=""):
             r["here"] = r.get("here") or [round(d["s"], 1)]
             r.setdefault("machines", {})[row["name"]] = out
             if out["clean"]:
+                if d["rc"]:      # it failed the same way in both runs there
+                    r["fails_agree"] = max(FAILS_AGREE, r.get("fails_agree", 0))
                 r["skips"] = dict(list((r.get("skips") or {}).items())[-50:], **{job.exact: skips(d["text"])})
         mem.command(job.key, note)
         return dict(out, machine=row["name"], here=round(d["s"], 1))

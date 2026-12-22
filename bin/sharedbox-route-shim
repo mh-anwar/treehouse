@@ -1,5 +1,5 @@
 #!/bin/bash
-# First on agents' PATH as npm, npx, pnpm, bun, cargo, go, python3 and uv (route-bin/): a type check, lint or test run
+# First on agents' PATH as npm, npx, pnpm, bun, cargo, go, python3, uv and nix (route-bin/): a type check, lint or test run
 # goes to sharedbox-route, which may run it on another machine (lib/sbroute.py). Everything else becomes the real
 # program right here, a few milliseconds later. TREEHOUSE_ROUTE=local CMD keeps one command here.
 n=${0##*/}; real=; R=${SHAREDBOX_LIB:-/usr/lib/sharedbox}/sharedbox-route
@@ -9,6 +9,25 @@ IFS=:; for d in $PATH; do
   [ -x "$d/$n" ] && [ ! -d "$d/$n" ] && [ ! "$d/$n" -ef "$R-shim" ] && { real=$d/$n; break; }
 done; unset IFS
 [ -n "$real" ] || { echo "$n: command not found" >&2; exit 127; }
+if [ "$n" = nix ]; then
+  # Nix moves builds itself (sharedbox-nix-hook). When the machine a build ran on vanished and no other had room, Nix can
+  # only fail: the same command again builds here, since that machine isn't asked for a while.
+  # The subcommand is the first word that is one: `nix develop -c npm run build` is somebody's own command, not a build.
+  again=
+  for a in "$@"; do case $a in
+    build) again=1; break ;;
+    flake) case " $* " in *" flake check "*) again=1 ;; esac; break ;;
+    develop|run|shell|eval|store|profile|print-dev-env|copy|fmt|repl|search|log|path-info) break ;;
+  esac; done
+  [ -n "$again" ] || exec "$real" "$@"
+  t0=$(date +%s); "$real" "$@"; rc=$?
+  J=${TREEHOUSE_NIX_JOBS:-/run/treehouse/nix-jobs.json}
+  t=$(sed -n 's/.*"dropped": \([0-9]*\).*/\1/p' "$J" 2>/dev/null)
+  if [ $rc -ne 0 ] && [ "${t:-0}" -ge "$t0" ]; then
+    echo "[treehouse] the machine building this went away; building it here" >&2; exec "$real" "$@"
+  fi
+  exit $rc
+fi
 [ -z "${TREEHOUSE_ROUTED:-}${SHAREDBOX_REMOTE:-}" ] && [ "${TREEHOUSE_ROUTE:-}" != local ] && [ ! -t 1 ] && [ -x "$R" ] &&
 case "$n $* " in
   *"/sharedbox-route "*) ;;
