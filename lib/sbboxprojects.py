@@ -143,6 +143,34 @@ def cmd_me(a):
         print(json.dumps({"ok": True, "sessions": n}) if a.json else f"imported {n} sessions")
     elif a.op == "kit":  # the history code itself, for a laptop's agent to save as ~/me/sbme.py
         sys.stdout.write(sbme.kit())
+    elif a.op == "clean":
+        sbme.ensure_dir(HOME)
+        me_key()
+        os.nice(10)
+        try:
+            out = sbme.clean(HOME, swap=not a.check, say=lambda t: print(t, file=sys.stderr, flush=True))
+        except (RuntimeError, TimeoutError, ValueError, OSError) as e:
+            sys.exit(f"box me clean: {e}. The database is as it was; raw copies cleaned so far stay clean.")
+        if a.json or out.get("nothing"):
+            print(json.dumps(out) if a.json else "nothing saved yet")
+        else:
+            n = sum(out["hidden"].values())
+            raw = out.get("raw") or {"changed": 0, "errors": 0}
+            print(f"{'would hide' if a.check else 'hid'} {n} places in {out['sessions']} sessions: "
+                  + (", ".join(f"{v} {k}" for k, v in sorted(out["hidden"].items(), key=lambda x: -x[1])) or "none")
+                  + f". Raw copies: {raw['changed']} had secrets. Nothing else changed: every row was compared.")
+            if raw["errors"]:
+                sys.exit(f"{raw['errors']} raw copies could not be read or written: run it again")
+    elif a.op == "hidden":
+        rows = sbme.hidden(HOME)
+        if a.json:
+            print(json.dumps(rows))
+        elif not rows:
+            print("nothing hidden so far")
+        day = lambda t: time.strftime("%Y-%m-%d", time.localtime(t)) if t else "?"  # noqa: E731
+        for r in [] if a.json else rows:
+            print(f"{r['tag']}  {r['kind']:<18} last seen {day(r['last'])}  {r['times']:>4} times in {r['sessions']} sessions on "
+                  f"{', '.join(r['machines'])} ({', '.join(r['projects'])})" + (f"  in use: {r['held']}" if r["held"] else ""))
     elif a.op == "stats":
         out = sbme.stats(HOME)
         if a.json or not out.get("exists"):

@@ -823,6 +823,9 @@ in `~/me/agents.db` (SQLite). `~/me/AGENTS.md` describes the tables; `~/me/queri
 - Passwords, keys and tokens are hidden before anything is saved or sent: `[hidden:github-token:3fa9c1d2]` stands for one, and
   the same secret always has the same last part. The agents' own transcripts (`~/.claude`, `~/.codex`, T3) are left as they
   are, because agents need them to resume: they still hold the originals.
+- `box me hidden`: which secrets were hidden (kind, where, when last seen, and the file that still holds it), never a value.
+  `box me clean` hides them in history saved before this existed: it builds a new database next to the old one, compares every
+  row, then swaps (about 15 minutes per GB, 4 GB of free disk per GB; stop and start it as you like; `--check` changes nothing).
 - Never copy their prompts off the machine or into other people's places.
 
 @@ telemetry

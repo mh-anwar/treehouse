@@ -16,6 +16,7 @@ import tempfile
 import time
 import unittest
 import zlib
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sbtestenv  # noqa: E402,F401  (first: shared conf/state for the run)
@@ -495,7 +496,138 @@ class EveryWayIn(Home):
                             found.add(f"{f}:{fn.name}")
         self.assertEqual(found, self.WRITERS)
 
-    WRITERS = {"sbme.py:_write", "sbme.py:ingest_t3"}         # ingest_t3: thread titles, hidden there
+    # ingest_t3: thread titles, hidden there; _put and _rest: the clean-up, which writes only what _hide_loaded returned
+    WRITERS = {"sbme.py:_write", "sbme.py:ingest_t3", "sbme.py:_put", "sbme.py:_rest"}
+
+class Clean(Home):
+    """`box me clean` on a history saved before hiding existed."""
+
+    def setUp(self):
+        super().setUp()
+        for i in range(4):
+            transcript(self.home, f"s{i}")
+        transcript(self.home, "teach", [{"type": "user", "timestamp": "2027-01-01T00:00:09Z", "message": {"content": f"DB_PASSWORD={self.TAUGHT}"}}])
+        transcript(self.home, "bare", [{"type": "user", "timestamp": "2027-01-01T00:00:09Z", "message": {"content": f"I used {self.TAUGHT} there"}}])
+        find, values = X.Hider.find, X.Hider.find_values
+        X.Hider.find = X.Hider.find_values = lambda *a, **k: []            # as an older version stored it
+        try:
+            sbme.ingest(self.home, "birchbox")
+        finally:
+            X.Hider.find, X.Hider.find_values = find, values
+        con = sbme.connect(sbme.db_path(self.home))
+        con.execute("DELETE FROM raw_files")
+        con.execute("INSERT INTO t3_threads(box, thread_id, title) VALUES('birchbox', 't', ?)", (f"use {GH}",))
+        con.execute("INSERT INTO messages(sid,seq,ts,role,text) VALUES('lost',1,1,'user',?)", (f"password={PW}",))     # no session row
+        con.execute("INSERT INTO messages(sid,seq,ts,role,text) VALUES('gone',1,1,'user',?)", (GH,))
+        con.execute("DELETE FROM messages WHERE sid='gone'")                # stays in a free page
+        con.commit()
+        con.close()
+        self.assertIn(GH, everything(self.home))
+        sbme._HIDERS.clear()
+
+    TAUGHT = "Osprey" + "-Lantern-" + "77"
+
+    def counts(self):
+        return {k: sbme.stats(self.home)[k] for k in ("sessions", "messages", "thinking", "tool_calls", "full_tool_io")}
+
+    def test_clean(self):
+        before = self.counts()
+        raw = os.path.join(self.home, "me/raw/claude/projects/-w/s1.jsonl.xz")
+        mtime = os.stat(raw).st_mtime_ns
+        ids = sbme.sql(self.home, "SELECT id, sid, seq FROM messages ORDER BY id")
+        r = sbme.clean(self.home, say=lambda t: None)
+        self.assertTrue(r["ok"])
+        self.assertEqual((r["raw"]["files"], r["raw"]["changed"], r["raw"]["errors"]), (6, 6, 0))
+        self.assertClean(self.home)
+        self.assertNotIn("Osprey", everything(self.home))                  # also where nothing said it was a password
+        self.assertEqual(self.counts(), before)
+        self.assertEqual(sbme.sql(self.home, "SELECT id, sid, seq FROM messages ORDER BY id"), ids)
+        self.assertEqual(os.stat(raw).st_mtime_ns, mtime)
+        self.assertEqual(len(sbme.search(self.home, "walrus", thinking=True)), 6)
+        self.assertEqual(sorted(f for f in os.listdir(os.path.join(self.home, "me")) if "clean-tmp" in f or f.endswith(("-wal", "-shm"))), [])
+        self.assertEqual(sbme.ingest(self.home, "birchbox")["raw"]["copied"], 0)
+        again = sbme.clean(self.home, say=lambda t: None)                   # nothing left to do
+        self.assertEqual((again["raw"]["files"], again["sessions"]), (0, r["sessions"]))
+        self.assertClean(self.home)
+
+    def test_hidden_lists_without_values(self):
+        sbme.clean(self.home, say=lambda t: None)
+        with open(os.path.join(self.home, ".env"), "w") as f:
+            f.write(f"GH_TOKEN={GH}\n")
+        sbme._HIDERS.clear()
+        rows = sbme.hidden(self.home)
+        gh = next(r for r in rows if r["kind"] == "github-token")
+        self.assertEqual((gh["held"], gh["sessions"], gh["machines"], gh["projects"]), ("~/.env", 6, ["birchbox"], ["w"]))
+        self.assertTrue(any("password" in r["kind"] and not r["held"] for r in rows))
+        self.assertNotIn(PW, json.dumps(rows))
+
+    def test_check_changes_nothing(self):
+        r = sbme.clean(self.home, swap=False, say=lambda t: None)
+        self.assertGreater(r["hidden"]["github-token"], 6)
+        self.assertIn(GH, everything(self.home))
+        self.assertFalse([f for f in os.listdir(os.path.join(self.home, "me")) if "clean-tmp" in f])
+
+    def test_stopped_and_refreshed_meanwhile(self):
+        load, n = sbme._load, []
+
+        def dies(con, sid):
+            n.append(sid)
+            if len(n) > 5:
+                raise KeyboardInterrupt
+            return load(con, sid)
+        sbme._load = dies
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                sbme.clean(self.home, say=lambda t: None)
+        finally:
+            sbme._load = load
+        self.assertIn(GH, everything(self.home))
+        transcript(self.home, "s1", [{"type": "user", "timestamp": "2027-01-01T00:00:09Z", "message": {"content": "a pelican came by"}}])
+        os.utime(os.path.join(self.home, ".claude/projects/-w/s1.jsonl"), (time.time() - 60,) * 2)
+        transcript(self.home, "new")
+        sbme.ingest(self.home, "birchbox")
+        r = sbme.clean(self.home, say=lambda t: None)
+        self.assertEqual(r["sessions"], 8)
+        self.assertEqual(len(sbme.search(self.home, "pelican")), 1)
+        self.assertClean(self.home)
+
+    def test_a_rule_that_wrecks_text_stops_it(self):
+        apply = X.Hider.apply
+        X.Hider.apply = lambda self, t, spans: apply(self, t, spans).replace("walrus", "") if spans else t
+        try:
+            with self.assertRaises(ValueError):
+                sbme.clean(self.home, say=lambda t: None)
+        finally:
+            X.Hider.apply = apply
+        self.assertEqual(len(sbme.search(self.home, "walrus", thinking=True)), 6)
+
+    def test_somebody_reading_during_the_swap(self):
+        """An open reader keeps the old log alive; swapping then would bring the old text into the new file."""
+        con = sbme.connect(sbme.db_path(self.home), readonly=True)
+        con.execute("BEGIN")
+        con.execute("SELECT count(*) FROM messages").fetchone()
+        w = sbme.connect(sbme.db_path(self.home))
+        w.execute("INSERT INTO meta VALUES('x','y')")
+        w.commit()
+        w.close()
+        end = sbme._end_log
+        with mock.patch.object(sbme, "_end_log", lambda p: end(p, wait=0)), self.assertRaises(RuntimeError):
+            sbme.clean(self.home, say=lambda t: None)
+        self.assertIn(GH, everything(self.home))                            # not swapped
+        con.close()
+        sbme.clean(self.home, say=lambda t: None)
+        self.assertClean(self.home)
+
+    def test_needs_disk(self):
+        with mock.patch.object(sbme.shutil, "disk_usage", return_value=mock.Mock(free=1000)), self.assertRaises(RuntimeError):
+            sbme.clean(self.home, say=lambda t: None)
+
+    def test_waits_for_writers(self):
+        con = sbme.connect(sbme.db_path(self.home))
+        with self.assertRaises(TimeoutError):
+            sbme._lock(os.path.join(self.home, "me"), exclusive=True, wait=0)
+        con.close()
+        sbme._lock(os.path.join(self.home, "me"), exclusive=True, wait=0).close()
 
 
 if __name__ == "__main__":
