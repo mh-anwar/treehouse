@@ -421,7 +421,7 @@ class Hook(unittest.TestCase):
             self.assertEqual(w.envs(wait=False), {})
             for age, e, want, calls in ((7200, env, {"oakbox": "e1"}, 1), (30, env, {"oakbox": "e1"}, 0),
                                         (90, {**env, "status": "unreachable"}, {}, 1),
-                                        (30, {**env, "lastError": "The linked environment no longer accepts this link."}, {}, 0),
+                                        (30, {**env, "lastError": "The link to oakbox lost its credential. Link it again."}, {}, 0),
                                         (30, {**env, "expiresAt": "2020-01-01T00:00:00Z"}, {}, 0)):
                 later.reset_mock()
                 with open(path, "w") as f:
