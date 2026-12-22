@@ -188,6 +188,15 @@ router or DNS, the same in every stage: initrd, rescue, system). NetworkManager,
 Wi-Fi, leaves ethernet alone. The initrd and rescue system ask DHCP with the MAC as client id, the system with
 the machine-id's DUID: their IPv4 addresses can differ, so peers use the link-local address or Tailscale.
 
+`network.tuneWired` (on by default, whoever runs the network) sets every wired port as it first appears, in the
+initrd: UDP GRO forwarding (Tailscale's own advice), the largest buffers the port has, Energy-Efficient Ethernet
+off, and the `fq` queue. After a switch the settings apply from the next restart, because larger buffers restart
+the port. Only the first matching `.link` file counts: `networking.interfaces.NAME.wakeOnLan` makes one for that
+port, which then needs these lines too. `box tune` shows what each port really has.
+
+SSH between machines reuses one connection each (`/etc/ssh/ssh_config.d/60-sharedbox-mux.conf`, written from
+`BOXES`; ssh reads that folder first).
+
 ### 3.5 Memory (`memory`)
 
 The numbers `sharedbox-tune` applies elsewhere, as NixOS options: earlyoom with treehouse's prefer/avoid lists,
@@ -445,7 +454,7 @@ such a machine over.
 | unattended-upgrades, apt timers moved to the night | NixOS updates arrive with treehouse releases |
 | netplan (wired any-port file), ufw | networkd and nftables in the module |
 | Wi-Fi moved to treehouse's any-dongle config (`wifi-setup`) | Left to the person's NetworkManager; net-guard's Wi-Fi standby is idle |
-| sysctl.d, modules-load.d, udev rules, limits.d, sshd drop-ins, /etc/gitconfig written at install or by tune | NixOS options in the module, from the same values (`etc/sysctl-*.conf` is read by the module) |
+| sysctl.d, modules-load.d, udev rules, wired port settings, limits.d, sshd drop-ins, /etc/gitconfig written at install or by tune | NixOS options in the module, from the same values (`etc/sysctl-*.conf` is read by the module) |
 | GRUB recovery entries, initramfs checks | systemd-boot counting, per-version initrds, the rescue entry |
 | `/etc/cron.allow` limits | No cron on a treehouse NixOS machine |
 
@@ -457,7 +466,7 @@ such a machine over.
 | Test | Proves |
 |---|---|
 | `eval-sample`, `eval-converted-bios`, `eval-converted-uefi` | A typical configuration, and those of machines moved in place, evaluate and build |
-| `vm-basics` | Boot blessed and recorded as last good, watchdog armed, firewall (private network SSH yes, other ports no, passwords no); the dashboard answers and a friend's account made at runtime survives a switch, a crash and a restart; kernel panic reboots, frozen PID 1 -> watchdog reset |
+| `vm-basics` | Boot blessed and recorded as last good, watchdog armed, firewall (private network SSH yes, other ports no, passwords no); the dashboard answers and a friend's account made at runtime survives a switch, a crash and a restart; kernel panic reboots, frozen PID 1 -> watchdog reset; the wired port has the `fq` queue and GRO forwarding; SSH to a machine in `BOXES` reuses one connection |
 | `vm-unreachable` | A version that can't reach its gateway reboots itself 3 times, then the last good one boots and is blessed |
 | `vm-missing-disk` | A version whose initrd waits for a missing disk reboots and falls back |
 | `vm-hang` | A unit that hangs before the system is up: the deadline reboots, the last good version boots |

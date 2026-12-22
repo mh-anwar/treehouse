@@ -325,6 +325,18 @@ let
               # treehouse's own units: the timers are on
               for u in ["sharedbox-janitor.timer", "sharedbox-tick.timer", "sharedbox-fed.timer", "sharedbox-health-sample.timer"]:
                   machine.succeed(f"systemctl is-active {u}")
+              # a wired port as the .link file says, and the queue it got in the initrd (eth1 and eth2 have NixOS's own file)
+              print(machine.succeed("tc qdisc show; udevadm info /sys/class/net/eth0 2>&1 | grep LINK_FILE; ethtool -k eth0 | grep gro"))
+              machine.succeed("tc qdisc show dev eth0 | grep -qw fq")
+              machine.fail("tc qdisc show dev eth0 | grep -q pfifo_fast")
+              machine.succeed("ethtool -k eth0 | grep -q 'rx-udp-gro-forwarding: on'")
+              # one reused SSH connection per machine in BOXES
+              machine.succeed("cd /usr/lib/sharedbox && python3 -c 'import sbcommon as s; s.set_config({\"BOXES\": \"oakbox=100.64.0.3\"})'")
+              machine.succeed("/usr/lib/sharedbox/sharedbox-tune apply")
+              machine.succeed("su - ada -c 'ssh -G 100.64.0.3' | grep -qi '^controlmaster auto'")
+              machine.fail("su - ada -c 'ssh -G 100.64.0.9' | grep -qi '^controlmaster auto'")
+              machine.succeed("cd /usr/lib/sharedbox && python3 -c 'import sbcommon as s; s.set_config({\"BOXES\": \"\"})'")
+              machine.succeed("/usr/lib/sharedbox/sharedbox-tune apply && test ! -e /etc/ssh/ssh_config.d/60-sharedbox-mux.conf")
               # the state step again: idempotent
               machine.succeed("systemctl restart treehouse-setup.service")
               # a friend account made by treehouse itself

@@ -913,10 +913,9 @@ def check_agent_env():
                     "every run gets slower and RAM fills", "treehouse")]
 
 
-# SSH between this owner's machines: reuse one connection (a fresh login is ~170 ms, a reused one ~9 ms; lanes and
-# federation make thousands a day), skip regenerating the login message on every login (54 ms each), and accept
-# bursts (MaxStartups 10:30:100 drops 30% of new connections past 10 at once). sshd reads its part at its next
-# start; treehouse never restarts sshd.
+# SSH between this owner's machines: reuse one connection (measured on 3 machines: a fresh login 110-190 ms, a reused
+# one 15-30 ms; federation and agents make thousands a day). nix/parts/core.nix makes ssh read the file. The
+# keepalive ends a shared connection whose machine went away, so later commands don't hang on it.
 SSH_MUX = "/etc/ssh/ssh_config.d/60-sharedbox-mux.conf"
 PAM_SSHD = "/etc/pam.d/sshd"
 
@@ -932,7 +931,17 @@ def ssh_mux_body():
         return ""
     return (f"{MANAGED}: one reused connection per machine of this owner's (BOXES)\n"
             f"Host {' '.join(hosts)}\n    ControlMaster auto\n    ControlPath ~/.ssh/cm-%C\n"
-            "    ControlPersist 10m\n")
+            "    ControlPersist 10m\n    ServerAliveInterval 15\n    ServerAliveCountMax 3\n")
+
+
+def apply_ssh():
+    body = ssh_mux_body()
+    if body:
+        write_if_changed(SSH_MUX, body)
+        return "ssh: connections to your other machines are reused"
+    if read(SSH_MUX, "").startswith(MANAGED):
+        os.unlink(SSH_MUX)
+    return "ssh: no other machines"
 
 
 def check_ssh():
@@ -940,7 +949,7 @@ def check_ssh():
     if ssh_mux_body():
         out.append(finding("ssh reuses connections between your machines", read(SSH_MUX, "") == ssh_mux_body().strip(),
                            "yes" if read(SSH_MUX, "") else "no", "yes",
-                           "a fresh login costs ~170 ms, a reused connection ~9 ms", "treehouse"))
+                           "a fresh login costs 110-190 ms, a reused connection 15-30 ms", "treehouse"))
     return out
 
 
@@ -1056,12 +1065,10 @@ def check_sata_lpm():
                     "starts", "treehouse")]
 
 
-# Wired NIC tuning: Tailscale UDP GRO forwarding (live-safe, 2-4x WireGuard throughput), plus larger RX/TX ring
-# buffers (prevents tx_dropped on 256-entry e1000e defaults) and EEE off (removes 17 us wake latency and e1000e
-# link flaps) via udev on boot/link-add so install.sh never bounces a live link.
-# TEST=: the boot image (initramfs) copies rules from /etc/udev/rules.d but not treehouse itself, so without it the
-# rule logs "Failed to find and pin callout binary" on every boot; it runs again from the real root moments later.
-NIC_RULE = "/etc/udev/rules.d/90-sharedbox-nic.rules"
+# Wired ports: Tailscale UDP GRO forwarding (2-4x WireGuard throughput), the largest RX/TX buffers (256 entries, many
+# drivers' default, drop packets in bursts), EEE off (17 us wake latency, e1000e link flaps) and the fq queue.
+# nix/parts/network.nix sets them with this file (tuneWired), before the port first comes up.
+NIC_LINK = "/etc/systemd/network/80-treehouse-wired.link"
 NIC_RING_TARGET = 4096
 
 
@@ -1152,8 +1159,8 @@ def nic_qdiscs(iface):
 def nic_qdisc_stale(iface):
     """True when the port still has the kernel's old built-in queue (pfifo_fast) although treehouse sets fq.
 
-    Ubuntu's boot image brings the wired port up before net.core.default_qdisc=fq can apply (systemd-sysctl
-    there logs "Couldn't write 'fq'"), and a port keeps the queue it got when it first came up, so fq (per-flow
+    A port keeps the queue it got when it first came up, which is before net.core.default_qdisc=fq applies when the
+    startup image brings the network up without knowing about it: then fq (per-flow
     fairness and pacing for BBR) never reached the wired port. Only pfifo_fast counts: a queue someone chose
     (cake, fq_codel for traffic shaping) is left alone."""
     want = read("/proc/sys/net/core/default_qdisc")
@@ -1161,51 +1168,10 @@ def nic_qdisc_stale(iface):
     return bool(q) and bool(want) and want != "pfifo_fast" and "pfifo_fast" in q
 
 
-def tune_nic_iface(iface, live_only=True):
-    et = ethtool_bin()
-    if not et or not os.path.exists(f"/sys/class/net/{iface}/device"):
-        return []
-    done = []
-    # Replace the root queue with the default (a multi-queue port gets a fresh mq, whose per-queue children are the
-    # default). Live-safe: the link stays up; only packets queued at that instant are dropped and TCP resends them.
-    # (`tc qdisc del ... root` can't be used: the kernel refuses to delete its built-in handle-0 queue.)
-    if nic_qdisc_stale(iface):
-        want = read("/proc/sys/net/core/default_qdisc")
-        root = ["handle", "1:", "mq"] if (nic_qdiscs(iface) or [""])[0] == "mq" else [want]
-        if subprocess.run([tc_bin(), "qdisc", "replace", "dev", iface, "root"] + root, capture_output=True,
-                          text=True, timeout=5).returncode == 0:
-            done.append("queue=" + want)
-    gro = nic_udp_gro_state(iface)
-    if gro is not None and (not gro[0] or gro[1]):
-        args = [et, "-K", iface, "rx-udp-gro-forwarding", "on"]
-        if gro[1]:
-            args += ["rx-gro-list", "off"]
-        if subprocess.run(args, capture_output=True, text=True, timeout=5).returncode == 0:
-            done.append("udp-gro-forwarding")
-    if live_only:
-        return done
-    rings = nic_ring_state(iface)
-    if rings:
-        crx, ctx, mrx, mtx = rings
-        wrx, wtx = min(NIC_RING_TARGET, mrx), min(NIC_RING_TARGET, mtx)
-        if crx < wrx or ctx < wtx:
-            if subprocess.run([et, "-G", iface, "rx", str(wrx), "tx", str(wtx)],
-                              capture_output=True, text=True, timeout=5).returncode == 0:
-                done.append(f"rings={wrx}/{wtx}")
-    if nic_eee_enabled(iface) is True:
-        if subprocess.run([et, "--set-eee", iface, "eee", "off"],
-                          capture_output=True, text=True, timeout=5).returncode == 0:
-            done.append("eee=off")
-    return done
-
-
 def check_nic():
-    if tune_setting("TUNE_NIC", "auto") in ("0", "no", "off") or not ethtool_bin():
+    if not os.path.exists(NIC_LINK) or not ethtool_bin():   # tuneWired = false: the owner's own settings
         return []
     ports = wired_ports()
-    if not ports:
-        return []
-    rule_ok = read(NIC_RULE, "").startswith(MANAGED)
     out = []
     for p in ports:
         gro = nic_udp_gro_state(p)
@@ -1219,9 +1185,8 @@ def check_nic():
             stale = nic_qdisc_stale(p)
             out.append(finding(f"NIC {p} queue discipline", not stale, "pfifo_fast" if stale else "default (fq)",
                                "fq (net.core.default_qdisc)",
-                               "the port came up during early boot with the old pfifo_fast queue, before fq could "
-                               "apply: no per-flow fairness, so one big transfer delays SSH and T3 traffic. "
-                               "Treehouse switches it at every boot", "treehouse"))
+                               "no per-flow fairness with the old pfifo_fast queue, so one big transfer delays SSH and "
+                               "T3 traffic. Set when the machine starts", "treehouse"))
         rings = nic_ring_state(p)
         eee = nic_eee_enabled(p)
         pending = []
@@ -1230,24 +1195,11 @@ def check_nic():
         if eee is True:
             pending.append("EEE on")
         if rings or eee is not None:
-            out.append(finding(f"NIC {p} ring buffers and EEE off", (not pending) or rule_ok,
-                               (", ".join(pending) + ("; set for next restart" if rule_ok else ""))
-                               if pending else "optimal", "max rings (up to 4096), EEE off",
+            out.append(finding(f"NIC {p} ring buffers and EEE off", not pending, ", ".join(pending) or "optimal",
+                               "max rings (up to 4096), EEE off",
                                "tiny 256-entry rings drop packets under burst load and EEE adds wake latency / "
-                               "e1000e link flaps", "treehouse"))
+                               "e1000e link flaps. Set when the machine starts", "treehouse"))
     return out
-
-
-def cmd_nic_setup(a):
-    if os.geteuid() != 0:
-        sys.exit("sharedbox-tune nic-setup: needs root")
-    if tune_setting("TUNE_NIC", "auto") in ("0", "no", "off"):
-        return
-    targets = wired_ports() if a.all else ([a.iface] if a.iface else [])
-    for p in targets:
-        d = tune_nic_iface(p, live_only=False)
-        if d:
-            print(f"{p}: {', '.join(d)}")
 
 
 # Per-user Node 24 compile cache: measured -36.5% to -40.3% on `t3 --version` (895 ms -> ~540-568 ms) and -13.8%
@@ -2292,7 +2244,7 @@ def cmd_apply(a):
     # nix/parts/*.nix
     for step in (apply_kvm, apply_agent_env, apply_agent_caches, apply_cpu_latency,
                  apply_fstrim_schedule, apply_lru_ttl, apply_governor, apply_thp_defrag, apply_jobs, apply_firmware,
-                 apply_console_blank, apply_pci_pm):
+                 apply_console_blank, apply_pci_pm, apply_ssh):
         try:
             print(step())
         except (OSError, subprocess.SubprocessError) as e:
@@ -2390,10 +2342,6 @@ def main():
     x.set_defaults(fn=cmd_bench)
     x = s.add_parser("revert", help="root: take back every file apply wrote (uninstall.sh runs it)")
     x.set_defaults(fn=cmd_revert)
-    x = s.add_parser("nic-setup")
-    x.add_argument("iface", nargs="?", default="")
-    x.add_argument("--all", action="store_true")
-    x.set_defaults(fn=cmd_nic_setup)
     a = p.parse_args()
     a.fn(a)
 

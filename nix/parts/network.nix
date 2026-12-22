@@ -15,6 +15,7 @@ in
 {
   options.services.treehouse.network = {
     enable = lib.mkEnableOption "treehouse's wired network (systemd-networkd, DHCP on every ethernet port)";
+    tuneWired = lib.mkEnableOption "the wired port settings below (largest buffers, no EEE, UDP GRO forwarding, the fq queue)" // { default = true; };
     wifi = lib.mkEnableOption ''
       treehouse's Wi-Fi for any dongle, as on other distros: wpa_supplicant on every Wi-Fi interface the moment it
       appears, with /etc/sharedbox/wifi/wpa_supplicant.conf (root-only, never in the Nix store), DHCP through
@@ -29,6 +30,36 @@ in
         useRoutingFeatures = lib.mkDefault "none";
       };
     }
+    (lib.mkIf cfg.tuneWired {
+      # Every wired port, whoever runs the network (udev applies .link files, networkd isn't needed). It is also in
+      # the initrd, which brings the port up for early-boot SSH: larger buffers restart a port that is already up.
+      # Only the first matching .link file counts, so the names come from systemd's own 99-default.link.
+      systemd.network.links."80-treehouse-wired" = {
+        matchConfig = { Type = "ether"; Kind = "!*"; };
+        linkConfig = {
+          NamePolicy = "keep kernel database onboard slot path";
+          AlternativeNamesPolicy = "database onboard slot path mac";
+          MACAddressPolicy = "persistent";
+          # Tailscale's advice for Linux: WireGuard packets stay batched on their way through the machine
+          GenericReceiveOffloadUDPForwarding = true;
+          GenericReceiveOffloadList = false;
+        };
+        # Many drivers start with 256 entries and drop packets in bursts (nixpkgs refuses "max" in linkConfig).
+        # Energy-Efficient Ethernet adds wake-up latency, and makes some Intel ports (e1000e) lose the link.
+        extraConfig = ''
+          [Link]
+          RxBufferSize=max
+          TxBufferSize=max
+
+          [EnergyEfficientEthernet]
+          Enable=no
+        '';
+      };
+      # A port keeps the queue it got when it first came up, and the initrd brings it up: without this there it keeps
+      # the kernel's old pfifo_fast (no pacing for BBR, and one big transfer delays SSH).
+      boot.initrd.kernelModules = [ "sch_fq" ];
+      boot.initrd.systemd.contents."/etc/sysctl.d/60-treehouse-queue.conf".text = "net.core.default_qdisc = fq\n";
+    })
     (lib.mkIf cfg.enable {
       networking.useNetworkd = true;
       networking.useDHCP = false;
@@ -66,6 +97,8 @@ in
       };
       environment.systemPackages = [ pkgs.wpa_supplicant pkgs.iw ];
       hardware.enableRedistributableFirmware = lib.mkDefault true;
+      # Realtek USB Wi-Fi (rtw88) loses its link in the driver's deep power saving
+      boot.extraModprobeConfig = "options rtw88_core disable_lps_deep=y";
     })
   ]);
 }
