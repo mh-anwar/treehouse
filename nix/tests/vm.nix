@@ -337,6 +337,10 @@ let
               machine.fail("su - ada -c 'ssh -G 100.64.0.9' | grep -qi '^controlmaster auto'")
               machine.succeed("cd /usr/lib/sharedbox && python3 -c 'import sbcommon as s; s.set_config({\"BOXES\": \"\"})'")
               machine.succeed("/usr/lib/sharedbox/sharedbox-tune apply && test ! -e /etc/ssh/ssh_config.d/60-sharedbox-mux.conf")
+              # a switch from a version that had a folder of links: a program that has it mounted keeps it
+              machine.succeed("rm /run/treehouse-bin; mkdir -p /run/treehouse-bin /mnt/held; ln -s /bin/sh /run/treehouse-bin/sh")
+              machine.succeed("mount --bind /run/treehouse-bin /mnt/held && /run/current-system/activate >&2")
+              machine.succeed("test -L /mnt/held/sh && test -L /run/treehouse-bin && test -x /usr/bin/env && umount /mnt/held")
               # the state step again: idempotent
               machine.succeed("systemctl restart treehouse-setup.service")
               # a friend account made by treehouse itself
