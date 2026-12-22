@@ -157,7 +157,7 @@ class Daemon:
                     continue
                 d, _ = sbmulti.fetch_box(ip, port)
                 c = (d or {}).get("checks")
-                if isinstance(c, dict) and c.get("slots"):
+                if isinstance(c, dict) and c.get("slots") and not d.get("maintenance"):
                     n = c["slots"] - (c.get("holding") or 0) - (c.get("waiting") or 0)
                     if n > 0:
                         free.append((n, name))

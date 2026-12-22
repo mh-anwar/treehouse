@@ -104,7 +104,21 @@ def local_summary(sb, name, cfg=None):
     return {"v": 1, "name": name, "ncpu": b["ncpu"], "load1": round(b["loadavg"][0], 2), "level": b["level"],
             "mem": mem, "disk_free": free, "checks": sbcheckq.checks_summary(sbcheckq.read_state()),
             "psi_mem": round(b["psi_mem"], 1), "load5": round(b["loadavg"][1], 2), "mem_avail_b": b["mem_avail"],
-            "mem_total_b": b["mem_total"], **session_numbers(sb, cfg)}
+            "mem_total_b": b["mem_total"], "maintenance": in_maintenance(sb, name, here=True), **session_numbers(sb, cfg)}
+
+
+def in_maintenance(sb, name, here=False, now=None):
+    """Planned work on machine NAME right now (`box maintenance on`): it gets no new work, whoever asks. From this machine's
+    list of marks (lib/sharedbox-recovery, every minute); here: this machine's own mark too, which counts at once."""
+    import sbrecovery
+    now = time.time() if now is None else now
+    folder = os.path.join(sb.STATE_DIR, "recovery")
+    marks = sb.read_json(os.path.join(folder, "maintenance-view.json"), {})
+    until = marks.get(name) if isinstance(marks, dict) else 0
+    if isinstance(until, (int, float)) and until > now:
+        return True
+    own = sb.read_json(os.path.join(folder, "maintenance.json"), None) if here else None
+    return sbrecovery.mark_active(sbrecovery.clean_mark(own, now), now)
 
 
 def session_numbers(sb, cfg):
@@ -215,6 +229,9 @@ def fetch_box(ip, port, timeout=API_TIMEOUT):
             d = json.loads(r.read(16385))
         d = clean_box(d)
         if d:
+            import sbcommon
+            # its own word, or a mark set for it from another machine (one that can't say so itself)
+            d["maintenance"] = d.get("maintenance") is True or in_maintenance(sbcommon, d.get("name"))
             return d, ""
         return None, "odd answer"
     except urllib.error.HTTPError as ex:
@@ -241,7 +258,7 @@ def score(d, speed=1.0, pending=0.0):
     (local_summary or /api/box; fields an older treehouse leaves out aren't judged). pending: cores of work already
     sent there that its numbers don't show yet, so several starts in a row spread out instead of all picking the
     machine that was emptiest a moment ago."""
-    if not d:
+    if not d or d.get("maintenance") is True:
         return 0.0
     ncpu = d.get("ncpu") or 0
     mem = d.get("mem")
@@ -400,6 +417,7 @@ def cmd_boxes(sb, cfg, user, home, as_json=False):
               f"{d.get('level', ''):<9} mem {d.get('mem', '?')}%  disk free {d.get('disk_free', '?')}%  "
               + (f"agents {d['agents']}  " if isinstance(d.get("agents"), int) else "")
               + ("someone is using it  " if d.get("person") is True else "")
+              + ("maintenance: gets no new work  " if d.get("maintenance") is True else "")
               + f"{cq}room {r['score']}" + ("" if r["ok"] else f"  ({r['why']})"))
     print(f"best place for heavy work now: {best}" + (" (here)" if best == me else
                                                       "  ->  box run --anywhere -- CMD"))

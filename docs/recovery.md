@@ -22,7 +22,9 @@ tooling: `sharedbox-recovery maintenance on|off [--hours N] [--why W] [--json]`)
 machines:
 - never send the "is down" alert for it (so no "Machine trouble" thread either), never wake it (Wake-on-LAN, net-guard),
   never log in over recovery SSH to repair it;
-- never wait for it or stop because of it in the restart gate (restarts one at a time) or the update gate.
+- never wait for it or stop because of it in the restart gate (restarts one at a time) or the update gate;
+- send it no new work: checks, Nix builds, agent sessions and test browsers that move by themselves go elsewhere. New
+  work started on it moves away when another machine has room. What already runs there goes on: look before a restart.
 
 A power hold (`box shutdown`, "turned off on purpose") already has the same effect. The marked machine's own
 scheduled restart and nightly update also wait, like `box reboot hold`. With `--hours` the mark lasts exactly that
