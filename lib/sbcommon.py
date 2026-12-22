@@ -1020,6 +1020,10 @@ def disk_free(path="/home"):
     return total, free
 
 
+# % of the last minute some program waited for it: from here on a machine is "moderate", and from here on "busy"
+PRESSURE = {"psi_cpu": (25, 60), "psi_mem": (5, 20), "psi_io": (15, 40)}
+
+
 def box_load():
     """Box-wide pressure summary used by `box status` and the dashboard."""
     total, free = disk_free()
@@ -1028,17 +1032,14 @@ def box_load():
     cpu = read_psi("cpu").get("some", 0.0)
     mem = read_psi("memory").get("some", 0.0)
     io = read_psi("io").get("some", 0.0)
-    if cpu > 60 or mem > 20 or io > 40:
-        level = "busy"
-    elif cpu > 25 or mem > 5 or io > 15:
-        level = "moderate"
-    else:
-        level = "calm"
+    now = {"psi_cpu": cpu, "psi_mem": mem, "psi_io": io}
+    over = max(sum(now[k] > lim for lim in PRESSURE[k]) for k in now)
+    level = ("calm", "moderate", "busy")[over]
     return {
         "level": level,
         "ncpu": os.cpu_count(),
         "loadavg": [float(x) for x in la],
-        "psi_cpu": cpu, "psi_mem": mem, "psi_io": io,
+        **now,
         "mem_total": mi.get("MemTotal", 0),
         "mem_avail": mi.get("MemAvailable", 0),
         "disk_total": total, "disk_free": free,
