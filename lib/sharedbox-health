@@ -906,7 +906,10 @@ def stopped_jobs(cfg, now, up_s):
     own = sb.owner_account(cfg)
     linked = len(sb.boxes(cfg)) > 1
     state = lambda *p: os.path.join(sb.STATE_DIR, *p)  # noqa: E731
-    jobs = [("the list of the other machines, made twice a day", 3, linked and own and
+    # right after an update to the first version that makes this list, an old one may lie there: wait for the first pass
+    passes = (sb.read_json(state("fed", "state.json"), {}) or {}).get("linked") or {}
+    listed = own and ("owner-list:" + own.pw_name in passes or own.pw_name in passes)
+    jobs = [("the list of the other machines, made twice a day", 3, linked and listed and
              os.path.join(own.pw_dir, ".sharedbox", "boxes-state.json"), "ts"),
             ("the exchange between the machines, every few minutes", 1, linked and state("fed", "state.json"), ""),
             ("the weekly report with the full security check", 9, sbaudit.LAST, "ts"),

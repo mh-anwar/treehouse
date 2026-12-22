@@ -268,6 +268,18 @@ else: print(*sbme.export_since({self.home!r}, 0, "boxb"), sep="\\n")
                 sbme.ensure_dir(other)
                 self.assertEqual(sbme.pull(other, {"boxb": "dead"}), {"boxb": "error (exit 255)"})
 
+    def test_a_machine_never_reached_is_asked_rarely(self):
+        sbme.ensure_dir(self.home)
+        both = {"birchbox": "ada@100.64.0.1", "oakbox": "ada@100.64.0.2"}
+        self.assertEqual(sbme.worth_asking(self.home, both), both)       # nothing tried yet
+        with mock.patch.object(sbme, "_pull_one", lambda con, h, dest, since, opts: 0):
+            sbme.pull(self.home, {"birchbox": both["birchbox"]})
+        with mock.patch.object(sbme, "_pull_one", side_effect=ValueError("exit 255")):
+            sbme.pull(self.home, both)
+        self.assertEqual(list(sbme.worth_asking(self.home, both)), ["birchbox"])     # it answered before: asked every time
+        with mock.patch.object(sbme.time, "time", return_value=sbme.time.time() + 7 * 3600):
+            self.assertEqual(sbme.worth_asking(self.home, both), both)
+
     def test_keep_history(self):
         p = os.path.join(self.home, ".claude/settings.json")
         os.makedirs(os.path.dirname(p), exist_ok=True)
