@@ -226,7 +226,7 @@ let
         ssh = "ssh -i /root/id -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 -o BatchMode=yes";
       in
       ''
-        import time
+        import select, time
         SCEN = set("${lib.concatStringsSep " " scenarios}".split())
         def want(k):
             return k in SCEN
@@ -286,11 +286,19 @@ let
                         print("[wait_new_boot] still booting:", e)
             raise Exception("no reboot within the time limit")
 
-        def wait_on(system, label, timeout=2400):
+        def started():
+            """The versions this machine started, oldest first."""
+            lines = machine.succeed("journalctl -q -o cat _TRANSPORT=kernel --grep 'Command line:.*init='")
+            out = [x.split("init=")[1].split("/init")[0] for x in lines.splitlines() if "Kernel command line" not in x]
+            print("started:", out)
+            return out
+
+        def wait_on(system, label, timeout=2400, connected=False):
             deadline = time.time() + timeout
             while time.time() < deadline:
                 try:
-                    machine.connected = False
+                    machine.connected = connected
+                    connected = False
                     machine.wait_for_unit("multi-user.target", timeout=900)
                     print(f"[{label}] up on:", gen_label(), current())
                     if current() == system:
@@ -300,8 +308,8 @@ let
                     print(f"[{label}] waiting:", e)
             raise Exception(f"[{label}] never came up on the expected version")
 
-        def back_to_good(label, timeout=2400):
-            wait_on(good, label, timeout)
+        def back_to_good(label, connected=False):
+            wait_on(good, label, connected=connected)
             # on trial again, or known to be good: then nothing is counted
             machine.wait_until_succeeds("systemctl -q is-active systemd-bless-boot.service || test ! -e /sys/firmware/efi/efivars/LoaderBootCountPath-*", timeout=300)
             print(machine.succeed("journalctl --list-boots | tail -8"))
@@ -549,10 +557,7 @@ let
               boots = int(machine.succeed("journalctl --list-boots -q | wc -l"))
               reboot_by_hand()
               back_to_good("never-started")
-              lines = machine.succeed("journalctl -q -o cat _TRANSPORT=kernel --grep 'Command line:.*init='")
-              started = [x.split("init=")[1].split("/init")[0] for x in lines.splitlines() if "Kernel command line" not in x]
-              print(started)
-              assert started[boots:] == [newest] * 3 + [good], started[boots:]
+              assert started()[boots:] == [newest] * 3 + [good], started()[boots:]
               assert menu()[newest] == "0-3"
 
         if want("missingdisk"):
@@ -567,8 +572,19 @@ let
         if want("hang"):
           with subtest("9. a unit hanging before the system is up: deadline, reboot, fallback"):
               set_default(hang)
+              boots = int(machine.succeed("journalctl --list-boots -q | wc -l"))
               reboot_by_hand()
-              back_to_good("hang", timeout=3000)
+              # Not a word to the hanging starts: a command sent to one that restarts swallows the greeting of the next
+              # start's shell, and the test then waits for it forever. Only the good version gets this far.
+              while not machine.last_lines.empty():
+                  machine.last_lines.get()
+              machine.wait_for_console_text("Reached target.*Multi-User System", timeout=2400)
+              time.sleep(5)
+              while select.select([machine.shell], [], [], 3)[0]:      # the greetings of all four starts
+                  machine.shell.recv(65536)
+              machine.connected = True
+              back_to_good("hang", connected=True)
+              assert started()[boots:] == [hang] * 3 + [good], started()[boots:]
 
         if want("allbad"):
           with subtest("10. every version bad: the rescue entry boots by itself; fixed from inside it"):
