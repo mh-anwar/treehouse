@@ -357,7 +357,7 @@ def done(a):
     key = full_key(a.key or "", [r["key"] for r in runs])
     said = sbproblems.clean(" ".join(a.text), 300)
     if a.result not in ("fixed", "not-ours", "needs-owner") or not said:
-        sys.exit('Usage: box problems done KEY --result fixed|not-ours|needs-owner "one sentence"')
+        sys.exit('Usage: box problems done KEY "one sentence" --result fixed|not-ours|needs-owner')
     next(r for r in reversed(runs) if r["key"] == key).update(result=a.result, said=said, done=int(time.time()))
     save(state_path(), {"runs": runs})
     print("Noted." + (" Ask the one thing you need: box problems ask " + key[:6] + ' "..."'

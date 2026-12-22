@@ -68,7 +68,7 @@ Only one is sent per problem, so put everything in it. Never use another way to 
 Write `<folder>/report.md`: **Verdict**, **Evidence**, **Fix** (what changed, the pull request), **Undo** (how to go
 back). Then always:
 
-    box problems done <key> --result fixed|not-ours|needs-owner "one plain sentence"
+    box problems done <key> "one plain sentence" --result fixed|not-ours|needs-owner
 
 `fixed`: it's gone, or a pull request fixes it. `needs-owner`: you asked. Then settle this thread (T3's
 `t3_thread_organize`, action `settle`), except after `needs-owner`. If the problem comes back, the same thread gets it

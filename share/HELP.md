@@ -850,7 +850,7 @@ The owner gets a message only for an emergency, or for a decision only they can 
 - `box problems`: needs you, being worked on, waiting, done lately; `--json`. `box status` has one line about it.
 - At most 3 threads a day over all machines; the same problem at most once a week, in the same thread, 3 times in all.
 - `box problems start KEY`: start one now, also on a machine that has the problem (on the main machine; the owner asked).
-- For the agent in the thread: `box problems done KEY --result fixed|not-ours|needs-owner "one sentence"`, and at most
+- For the agent in the thread: `box problems done KEY "one sentence" --result fixed|not-ours|needs-owner`, and at most
   once per problem `box problems ask KEY "one question"`. Its rules: `~/.local/share/treehouse/crash-review/PROBLEMS.md`.
 - It never deletes data, stops servers, touches friends' accounts, changes sign-ins, spends money or restarts a machine.
 - It uses the agent and model of `box crash agent`. Crashes in treehouse itself stay in their own thread (`box help crashes`).
