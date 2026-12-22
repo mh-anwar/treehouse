@@ -37,6 +37,7 @@ let
   # fileSystems, so without this the tests ran with NixOS's stock /usr/bin, which has only env and sh.
   treehouseModule = {
     imports = [ self.nixosModules.default ];
+    nix.settings.min-free = 0; # the default is bigger than these disks: every build would start with a cleanup
     fileSystems = lib.mkVMOverride {
       "/usr/bin".options = lib.mkOverride 9 [ "bind-mount=/bin" "fallback-path=/run/treehouse-bin" "nofail" ];
     };

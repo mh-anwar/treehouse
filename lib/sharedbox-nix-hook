@@ -59,14 +59,16 @@ class Rooms:
                 t.start()
             for t in ts:
                 t.join(ASK_S + 0.5)
-            self.others = {n: self.multi.score(d, self.speeds.get(n, 1.0)) for n, d in dict(got).items() if d}
+            self.others = {n: self.multi.score(d, self.speeds.get(n, 1.0)) for n, d in dict(got).items()
+                           if d and not nr.low_disk(d)}
             self.asked = time.time()
         return dict(self.others, **{self.me: self.here()})
 
 
 def start(argv, settings, peer, asked):
     """Nix's own hook with one machine to choose from: the process once that machine took the build, else None."""
-    env = dict(os.environ, NIX_SSHOPTS="-o ConnectTimeout=5 -o ServerAliveInterval=10 -o ServerAliveCountMax=3")
+    # 90 s: keep-alives wait behind gigabytes of results on a busy link, and a machine given up on starts all over
+    env = dict(os.environ, NIX_SSHOPTS="-o ConnectTimeout=5 -o ServerAliveInterval=15 -o ServerAliveCountMax=6")
     p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                          pass_fds=(4, 5), env=env)
     line = nr.builder_line(peer)
@@ -119,7 +121,7 @@ def main():
     if not builders or not peers:              # `--builders ''`, or no other machine
         say("# decline-permanently")
         return 0
-    jobs, rooms = nr.Jobs(), None
+    jobs, rooms, wifi = nr.Jobs(), None, nr.on_wifi()
     while True:
         try:
             if wire.string() != "try":
@@ -140,7 +142,7 @@ def main():
 
                     def hand_out(st, free=free):
                         now = time.time()
-                        m = nr.choose(job, me, free, peers, st["jobs"], now, system, features, st["lost"])
+                        m = nr.choose(job, me, free, peers, st["jobs"], now, system, features, st["lost"], wifi)
                         st["jobs"].append({"m": m or me, "cores": job["cores"], "t": now, "pid": os.getpid() if m else 0})
                         return m
                     name, proc = place(jobs, hand_out, argv, settings, peers, asked)
@@ -170,7 +172,7 @@ def main():
 
             def anywhere(st):
                 free, now = dict(rooms.all(), **{me: 0.0}), time.time()
-                m = nr.choose(dict(job, small=False), me, free, peers, st["jobs"], now, system, features, st["lost"])
+                m = nr.choose(dict(job, small=False), me, free, peers, st["jobs"], now, system, features, st["lost"], wifi)
                 if m:
                     st["jobs"].append({"m": m, "cores": job["cores"], "t": now, "pid": os.getpid()})
                 return m

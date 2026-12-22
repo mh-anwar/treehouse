@@ -37,6 +37,8 @@ SMALL_ROOM = 2.0              # free cores this machine needs to keep glue build
 BUILD_FAILED = re.compile(rb"build of .{0,300} on .{0,200} failed: ")   # Nix: the build failed, not the connection
 BEAT, MIN_MORE = 1.5, 1.0     # as sbmulti.pick: another machine must have clearly more room
 LOAD_LAG_S = 60.0             # a build just handed out isn't in the machine's 1-minute load yet
+FULL = 1.0                    # free cores below which a build goes over Wi-Fi rather than wait here
+DISK_MIN = 15.0               # % of its disk a machine needs free to be sent builds: their inputs and results stay there
 LOST_S = 600                  # a machine that vanished during a build isn't asked again for this long
 
 
@@ -53,7 +55,20 @@ def offer(marker=MARKER, key=KEY):
     except OSError:
         return None
     feats = [x for x in m.get("features") or [] if x != "kvm" or os.path.exists("/dev/kvm")]
-    return clean_offer({"key": pub, "system": m.get("system"), "features": feats})
+    return clean_offer({"key": pub, "system": m.get("system"), "features": feats, "wifi": on_wifi()})
+
+
+def on_wifi(routes="/proc/net/route", net="/sys/class/net"):
+    """Whether this machine reaches the others over Wi-Fi. A VM test's inputs and disk images are gigabytes: over Wi-Fi
+    the copying takes longer than the build, and several at once stall the link until SSH gives the machine up."""
+    try:
+        with open(routes) as f:
+            rows = [ln.split() for ln in f.read().splitlines()[1:]]
+        ways = [(int(r[6]), r[0]) for r in rows if r[1] == "00000000"]
+    except (OSError, IndexError, ValueError):
+        return False
+    used = [name for metric, name in ways if metric == min(ways)[0]]
+    return bool(used) and all(os.path.isdir(os.path.join(net, n, "wireless")) for n in used)
 
 
 def clean_offer(d):
@@ -66,7 +81,8 @@ def clean_offer(d):
         return None
     feats = d.get("features")
     feats = [f for f in feats if isinstance(f, str) and FEATURE_RE.fullmatch(f)] if isinstance(feats, list) else []
-    return {"key": sbfed.key_id(key), "system": system, "features": sorted(set(feats))[:20]}
+    out = {"key": sbfed.key_id(key), "system": system, "features": sorted(set(feats))[:20]}
+    return dict(out, wifi=True) if d.get("wifi") is True else out
 
 
 def peers_from(boxes, me, docs, now):
@@ -141,22 +157,27 @@ def drv_job(text, features=()):
 
 # ---------- which machine ----------
 
+def low_disk(d):
+    """Whether a machine's numbers (sbmulti.local_summary) say builds would fill its disk. Unknown isn't low."""
+    return isinstance(d.get("disk_free"), (int, float)) and d["disk_free"] < DISK_MIN
+
+
 def reserved(jobs, name, now):
     """Cores of builds handed to `name` a moment ago that its load average doesn't show yet."""
     return sum(j["cores"] * math.exp(-(now - j["t"]) / LOAD_LAG_S) for j in jobs
                if j.get("m") == name and now >= j["t"])
 
 
-def choose(job, here, rooms, peers, jobs, now, system, features, lost=()):
+def choose(job, here, rooms, peers, jobs, now, system, features, lost=(), wifi=False):
     """The machine to build on, or None for here. here: this machine's name; rooms: {machine: free cores}
-    (sbmulti.score; this machine included, one that didn't answer missing); jobs: recent hand-outs from here."""
+    (sbmulti.score; this machine included, one that didn't answer missing); jobs: recent hand-outs from here; wifi: this machine is on Wi-Fi."""
     room = {n: r - reserved(jobs, n, now) for n, r in rooms.items()}
     mine = max(0.0, room.get(here, 0.0))
     if job is None or (job["small"] and mine >= SMALL_ROOM):
         return None
     ok = [n for n, p in peers.items() if room.get(n, 0) > 0 and n not in lost and p["system"] == system
-          and set(features) <= set(p["features"])]
-    best = max(ok, key=lambda n: (room[n], n), default=None)
+          and set(features) <= set(p["features"]) and (mine < FULL or not (wifi or p.get("wifi")))]
+    best = max(ok, key=lambda n: (not peers[n].get("wifi"), room[n], n), default=None)
     if best is not None and room[best] >= mine * BEAT and room[best] - mine >= MIN_MORE:
         return best
     return None
