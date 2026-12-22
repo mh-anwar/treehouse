@@ -44,7 +44,7 @@ class Laptop(unittest.TestCase):
                 sent[argv[-4]] = input
                 sbme.ensure_dir(srv)
                 con = sbme.connect(sbme.db_path(srv))
-                sbme.import_lines(con, input.splitlines(), skip_boxes={"birchbox"})
+                sbme.import_lines(con, input.splitlines(), sbme.hider(srv), skip_boxes={"birchbox"})
                 con.close()
                 return subprocess.CompletedProcess(argv, 0, "", "")
 
@@ -71,7 +71,7 @@ class Laptop(unittest.TestCase):
             lines = list(sbme.export_since(lap, 0, "birchbox"))
             sbme.ensure_dir(srv)
             con = sbme.connect(sbme.db_path(srv))
-            self.assertEqual(sbme.import_lines(con, lines + ["not json", "[1]"], skip_boxes={"birchbox"}), 0)
+            self.assertEqual(sbme.import_lines(con, lines + ["not json", "[1]"], sbme.hider(srv), skip_boxes={"birchbox"}), 0)
             con.close()
 
 

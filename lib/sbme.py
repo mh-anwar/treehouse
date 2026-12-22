@@ -27,6 +27,11 @@ What is stored (agents.db):
 - raw/: xz copies of every transcript file at its path relative to the home folder (raw/claude/projects/...,
   raw/codex/sessions/...), refreshed when the source's size or mtime changes, never deleted when the source goes.
 
+Secrets are hidden before anything is stored or sent (lib/sbsecrets.py): transcripts being indexed (store), raw copies
+(archive_raw), T3 titles, sessions from other machines and laptops (import_lines, so an older version there can't bring
+them back) and what goes out (export_since). `clean` does the same to what was saved before. The agents' own transcripts
+are never changed: they need them to resume.
+
 Runs AS THE ACCOUNT (the janitor calls `box _me-tick` at the lowest priority every ~15 minutes; `box me ingest` by
 hand). Incremental: a file is parsed and archived again only when its size or mtime changed; PARSER_VERSION bumps
 re-parse every file once (the old rows stay until the new ones replace them, and a pass that runs out of time
@@ -35,20 +40,28 @@ the account's own fed SSH login) so one agents.db holds every machine. Stdlib on
 """
 
 import base64
-import lzma
 import hashlib
+import io
 import json
+import lzma
 import os
 import re
-import shutil
 import socket
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 import zlib
 from datetime import datetime
+
+import sbsecrets          # `kit()` puts it inside the laptop's copy: without it nothing here may run (fail closed)
+
+try:
+    import fcntl
+except ImportError:       # Windows laptops: one job writes there, nothing to lock out
+    fcntl = None
 
 ME_DIR = "me"
 DB_NAME = "agents.db"
@@ -91,6 +104,10 @@ CREATE TABLE IF NOT EXISTS t3_threads(
   box TEXT NOT NULL, thread_id TEXT NOT NULL, provider TEXT, native_id TEXT, sid TEXT, title TEXT, cwd TEXT,
   created REAL, updated REAL, updated_iso TEXT, archived REAL, deleted REAL, link TEXT,
   PRIMARY KEY(box, thread_id));
+CREATE TABLE IF NOT EXISTS raw_files(    -- raw copies whose secrets are hidden, and by which version of the rules
+  path TEXT PRIMARY KEY, mtime_ns INTEGER, rules INTEGER);
+CREATE TABLE IF NOT EXISTS parts(        -- sessions from other machines: the sender's hash of each part stored (import_parts)
+  sid TEXT NOT NULL, part TEXT NOT NULL, hash TEXT, PRIMARY KEY(sid, part));
 CREATE INDEX IF NOT EXISTS t3_threads_native ON t3_threads(native_id);
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(text, content='messages', content_rowid='id',
   tokenize='porter unicode61');
@@ -117,6 +134,8 @@ efficiency, inbox or boxes. It is private to them (mode 0700).
 - `raw/`: xz copies of the agents' original transcript files (`xzcat raw/claude/projects/.../ID.jsonl.xz`), kept
   even after the agent deletes its own.
 - Refreshed every ~15 minutes automatically (`box me ingest` and `box me pull` to do it now).
+- Passwords, keys and tokens are hidden before anything is saved here: `[hidden:github-token:3fa9c1d2]` stands for one, and
+  the same secret always has the same last part. The agents' own transcripts (`~/.claude`, `~/.codex`, T3) still hold them.
 - Never paste their prompts anywhere outside this machine.
 """
 
@@ -167,7 +186,8 @@ SELECT date(started,'unixepoch','localtime') AS day, count(*) AS sessions, round
 
 # sha256 of every guide text ever shipped: a file still matching one was never edited, so it is safe to refresh
 # (tests/test_me.py fails when the current texts aren't in it: add their hashes whenever they change)
-OLD_GUIDES = {"7abf33f7262628897cbc48c61dc9fd7307a93fd4841183f0e3c4fba9e8607f0b",   # AGENTS.md, schema 1
+OLD_GUIDES = {"e67e2ff10aea32d1d22f2e2691033db6ad5c6ac5152520021a7a3ef3d8bf914d",   # AGENTS.md
+              "7abf33f7262628897cbc48c61dc9fd7307a93fd4841183f0e3c4fba9e8607f0b",   # AGENTS.md, schema 1
               "1ac62e9ae4c7449a01da7e4592dafb5e78ac5a71d984ebdf5b03e93a751c67b9",   # AGENTS.md
               "9a45b9724efd39dd367838425fc42a049d54b24c8b3573efc3462de4ace40af3",   # AGENTS.md
               "366e2c7ec7d3e1d29b2c8e4e8b684ca4ec003dbd7d5be6a0512b66d208370b57",   # queries.md, schema 1
@@ -241,12 +261,44 @@ def unz(b):
         return None
 
 
+LOCK_WAIT = 3000          # s a writer waits for `clean` to put the new file in place (well under a minute)
+
+
+class _Con(sqlite3.Connection):
+    """Writers hold a shared lock on ~/me/.lock while connected, so `clean` never swaps the file under one."""
+    lock = None
+
+    def close(self):
+        super().close()
+        if self.lock:
+            self.lock.close()
+            self.lock = None
+
+
+def _lock(folder, exclusive=False, wait=LOCK_WAIT):
+    """An open, locked ~/me/.lock (close it to let go). TimeoutError when it stays taken."""
+    f = open(os.path.join(folder, ".lock"), "a")
+    end = time.time() + wait
+    while fcntl:
+        try:
+            fcntl.flock(f, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+            break
+        except OSError:
+            if time.time() >= end:
+                f.close()
+                raise TimeoutError("~/me is being cleaned or indexed by another command")
+            time.sleep(0.5)
+    return f
+
+
 def connect(path, readonly=False):
     if readonly:
         con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=30)
     else:
+        held = _lock(os.path.dirname(path))
         new = not os.path.exists(path)
-        con = sqlite3.connect(path, timeout=30)
+        con = sqlite3.connect(path, timeout=30, factory=_Con)
+        con.lock = held
         if new:
             os.chmod(path, 0o600)
         con.execute("PRAGMA journal_mode=WAL")
@@ -554,6 +606,101 @@ def parse(path):
     return summarize(s)
 
 
+# ---------- hiding secrets ----------
+
+_HIDERS = {}
+
+
+def hider(home=None):
+    """This account's Hider: its tag key and the secrets its own files hold (read once per run, kept in memory only)."""
+    home = home or os.path.expanduser("~")
+    d = sbsecrets.ensure_key(me_dir(home))
+    h = _HIDERS.get((home, d["key"]))
+    if not h:
+        held, h_where = sbsecrets.held_values(home)
+        held.add(d["key"], "held")
+        h = _HIDERS[(home, d["key"])] = sbsecrets.Hider(bytes.fromhex(d["key"]), held)
+        h.where = h_where
+    return h
+
+
+def agree_key(home, asks):
+    """One tag key on all of a person's machines, so the same secret has the same tag everywhere. `asks`: functions that return
+    another machine's key ({"key", "made"}) or None. The oldest key wins; after a day a machine's key is settled."""
+    folder = me_dir(home)
+    mine = sbsecrets.load_key(folder)
+    if mine and time.time() - mine["made"] > 86400:
+        return mine
+    best = mine
+    for ask in asks:
+        try:
+            d = ask()
+            if isinstance(d, dict) and isinstance(d.get("made"), (int, float)) and len(bytes.fromhex(d["key"])) >= 32 \
+                    and (best is None or (d["made"], d["key"]) < (best["made"], best["key"])):
+                best = {"key": d["key"], "made": d["made"]}
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            continue
+    if best and best is not mine:
+        sbsecrets.save_key(folder, best)
+    return best or sbsecrets.ensure_key(folder)
+
+
+def ssh_key_asks(dests, ssh_opts=()):
+    """For agree_key: ask each `ssh DEST box _me-key`."""
+    def ask(dest):
+        r = subprocess.run(["ssh", *ssh_opts, dest, "box", "_me-key"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           timeout=30)
+        return json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else None
+    return [lambda d=d: ask(d) for d in dests]
+
+
+def _short(h, short, full, spans, values):
+    """A cut-down text (tool_calls.input/output) of `full`, with the same stretches hidden, also one the cut went through."""
+    if not short or not full:
+        return h.hide(short, extra=(values,))
+    head = short[:-1] if short.endswith("…") else short
+    if full.startswith(head):
+        return h.apply(short, [(a, min(b, len(head)), k, v) for a, b, k, v in spans if a < len(head)])
+    return h.hide(short, extra=(values,))
+
+
+def hide_session(h, s, known=None):
+    """Hide the secrets in one session, in place: {"title", "cwd", "path", "messages": [{"text"}], "tools": [{"input", "output",
+    "full_in", "full_out"}]}. What is found anywhere in it is then hidden everywhere in it. `known`: a sbsecrets.Tagged with secrets
+    hidden in this session before. Returns the Values it learned (in memory only)."""
+    learned = sbsecrets.Values()
+
+    def find(t):
+        spans = h.find(t, extra=(known,) if known and known.all else ()) if isinstance(t, str) else []
+        for _, _, k, v in spans:
+            if sbsecrets.teachable(k, v):
+                learned.add(v, k)
+        return spans
+
+    for m in s["messages"]:
+        m["text"] = h.apply(m["text"], find(m["text"]))
+    for t in s["tools"]:
+        for short, full in (("input", "full_in"), ("output", "full_out")):
+            if not t.get(full):
+                t[short] = h.apply(t[short], find(t[short]))
+                continue
+            spans = find(t[full])
+            own = sbsecrets.Values()
+            for _, _, k, v in spans:
+                own.add(v, k)
+            t[short] = _short(h, t[short], t[full], spans, own)
+            t[full] = h.apply(t[full], spans)
+    for k in ("title", "cwd", "path"):
+        s[k] = h.apply(s[k], find(s[k])) if s.get(k) else s.get(k)
+    if learned.all:
+        again = [(m, "text") for m in s["messages"]] + [(s, k) for k in ("title", "cwd", "path")] \
+            + [(t, k) for t in s["tools"] for k in ("input", "output", "full_in", "full_out")]
+        for d, k in again:
+            if d.get(k) and learned.maybe(d[k]):
+                d[k] = h.apply(d[k], h.find_values(d[k], learned))
+    return learned
+
+
 # ---------- storing ----------
 
 def sources(home):
@@ -580,36 +727,50 @@ def _z(s):
     return zlib.compress(s.encode("utf-8", "replace"), 6) if s else None
 
 
-def _blob_rows(sid, tools):
-    return [(sid, t["seq"], t.get("in_len"), t.get("out_len"), _z(t.get("full_in")), _z(t.get("full_out")))
-            for t in tools if t.get("full_in") or t.get("full_out")]
-
-
-def _replace_session(con, sid, row, messages, tool_rows, blob_rows):
-    con.execute("DELETE FROM messages WHERE sid=?", (sid,))
-    con.execute("DELETE FROM tool_calls WHERE sid=?", (sid,))
-    con.execute("DELETE FROM tool_blobs WHERE sid=?", (sid,))
-    _add_rows(con, sid, row, messages, tool_rows, blob_rows)
-
-
-def _add_rows(con, sid, row, messages, tool_rows, blob_rows):
-    con.execute("INSERT OR REPLACE INTO sessions VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", row)
+def _write(con, h, d, parts=None):
+    """THE one place that writes a session's rows, wherever they come from: it hides the secrets itself (tests/test_me_secrets.py
+    fails when another function writes these tables). `d`: the SESSION_COLS, "messages" and "tools" with their full texts in "full_in"
+    and "full_out". `parts`: only these parts of the session (seq // BLOCK) are replaced; the rest stays as it was stored."""
+    sid, rest, known = d["id"], [], None
+    if parts is not None:
+        # what stays knows secrets by their tags; what comes may teach some that stand bare in what stays
+        def stays(q):
+            return [r[1:] for r in con.execute(q, (sid,)) if r[0] // BLOCK not in parts]
+        rest = [("messages", "text", i, t) for i, t in stays("SELECT seq, id, text FROM messages WHERE sid=?")]
+        for i, a, b in stays("SELECT seq, id, input, output FROM tool_calls WHERE sid=?"):
+            rest += [("tool_calls", "input", i, a), ("tool_calls", "output", i, b)]
+        for i, a, b in stays("SELECT seq, rowid, input_z, output_z FROM tool_blobs WHERE sid=?"):
+            rest += [("tool_blobs", "input_z", i, unz(a)), ("tool_blobs", "output_z", i, unz(b))]
+        known = sbsecrets.Tagged(h, {m[2]: m[1] for *_, t in rest if t for m in sbsecrets.MARK.finditer(t)})
+    learned = hide_session(h, d, known)        # before the first write: it can take a while, and a write locks the others out
+    for t in ("messages", "tool_calls", "tool_blobs", "parts"):
+        if parts is None:
+            con.execute(f"DELETE FROM {t} WHERE sid=?", (sid,))
+        elif t != "parts":
+            con.executemany(f"DELETE FROM {t} WHERE sid=? AND seq>=? AND seq<?", [(sid, k * BLOCK, k * BLOCK + BLOCK) for k in parts])
+    for table, col, i, t in rest if learned.all else ():
+        new = h.apply(t, h.find_values(t, learned)) if t and learned.maybe(t) else t
+        if new != t and table == "messages":          # its index follows inserts and deletes, not updates
+            row = con.execute("SELECT id,sid,seq,ts,role FROM messages WHERE id=?", (i,)).fetchone()
+            con.execute("DELETE FROM messages WHERE id=?", (i,))
+            con.execute("INSERT INTO messages VALUES(?,?,?,?,?,?)", (*row, new))
+        elif new != t:
+            con.execute(f"UPDATE {table} SET {col}=? WHERE rowid=?", (_z(new) if table == "tool_blobs" else new, i))
+    con.execute(f"INSERT OR REPLACE INTO sessions VALUES({','.join('?' * len(SESSION_COLS))})", [d.get(c) for c in SESSION_COLS])
     con.executemany("INSERT INTO messages(sid,seq,ts,role,text) VALUES(?,?,?,?,?)",
-                    [(sid, m["seq"], m["ts"], m["role"], m["text"]) for m in messages])
+                    [(sid, m["seq"], m["ts"], m["role"], m["text"]) for m in d["messages"]])
     con.executemany("INSERT INTO tool_calls(sid,seq,ts,name,input,output,dur_s,is_error) VALUES(?,?,?,?,?,?,?,?)",
-                    tool_rows)
-    con.executemany("INSERT OR REPLACE INTO tool_blobs VALUES(?,?,?,?,?,?)", blob_rows)
+                    [(sid, t["seq"], t["ts"], t["name"], t["input"], t["output"], t["dur_s"], t["is_error"]) for t in d["tools"]])
+    con.executemany("INSERT OR REPLACE INTO tool_blobs VALUES(?,?,?,?,?,?)",
+                    [(sid, t["seq"], t.get("in_len"), t.get("out_len"), _z(t.get("full_in")), _z(t.get("full_out")))
+                     for t in d["tools"] if t.get("full_in") or t.get("full_out")])
 
 
-def store(con, box, path, s):
+def store(con, box, path, s, h):
+    """Store a parsed session."""
     sid = f"{box}:{s['agent']}:{s['session']}"
-    row = (sid, box, s["agent"], s["session"], s.get("parent"), path, s["cwd"], s["title"], s["model"],
-           s["started"], s["ended"], s["wall_s"], s["active_s"], s["idle_gaps"], s["prompts"],
-           s["tool_calls"], s["tool_s"], s["errors"], s["interrupts"], s["compactions"], s["out_tokens"],
-           s["cache_read_tokens"], time.time())
-    _replace_session(con, sid, row, s["messages"],
-                     [(sid, t["seq"], t["ts"], t["name"], t["input"], t["output"], t["dur_s"], t["is_error"])
-                      for t in s["tools"]], _blob_rows(sid, s["tools"]))
+    d = {**s, "id": sid, "box": box, "path": path, "updated": time.time(), "tool_calls": s["tool_calls"]}
+    _write(con, h, d)
     return sid
 
 
@@ -617,8 +778,64 @@ def _left(deadline):
     return deadline is None or time.time() < deadline
 
 
-def archive_raw(home, deadline=None):
-    """xz copy of every raw transcript into ~/me/raw/<path relative to home, leading dot dropped>.xz. A copy is
+RAW_CHUNK = 4 << 20
+
+
+def _chunks(f):
+    """A transcript (JSON lines) line by line, any other text in pieces of ~4 MB that end at a line end and not inside a key."""
+    line = f.readline()
+    if line.startswith("{"):
+        while line:
+            yield line
+            line = f.readline()
+        return
+    buf, n = [], 0
+    while line:
+        buf.append(line)
+        n += len(line)
+        if n >= RAW_CHUNK and ("-----BEGIN" not in "".join(buf[-300:]) or n > 2 * RAW_CHUNK):
+            yield "".join(buf)
+            buf, n = [], 0
+        line = f.readline(RAW_CHUNK)
+    yield "".join(buf)
+
+
+def hide_raw(h, src, dst, extra=()):
+    """Write the raw transcript `src` (a binary file object) to `dst` (a binary file object), xz-compressed, secrets hidden.
+    Bytes that aren't UTF-8 pass through unchanged. Returns (whether anything was hidden, sha256 of the text written)."""
+    learned, changed, sha = sbsecrets.Values(), False, hashlib.sha256()
+    fi = io.TextIOWrapper(src, encoding="utf-8", errors="surrogateescape", newline="")
+    with tempfile.SpooledTemporaryFile(32 << 20, dir=os.path.dirname(dst.name)) as mid:
+        for part in _chunks(fi):
+            spans = h.find(part, extra=extra)
+            for _, _, k, v in spans:
+                if sbsecrets.teachable(k, v):
+                    learned.add(v, k)
+            new = h.apply(part, spans)
+            if not sbsecrets.only_hidden(part, new):
+                raise ValueError("hiding changed more than secrets")
+            changed = changed or bool(spans)
+            b = new.encode("utf-8", "surrogateescape")
+            mid.write(len(b).to_bytes(8, "big") + b)
+        fi.detach()
+        mid.seek(0)
+        with lzma.LZMAFile(dst, "wb", preset=RAW_PRESET) as fo:
+            while n := mid.read(8):
+                b = mid.read(int.from_bytes(n, "big"))
+                if learned.all:
+                    t = b.decode("utf-8", "surrogateescape")
+                    if learned.maybe(t):
+                        new = h.apply(t, h.find_values(t, learned))
+                        if not sbsecrets.only_hidden(t, new):
+                            raise ValueError("hiding changed more than secrets")
+                        b = new.encode("utf-8", "surrogateescape")
+                sha.update(b)
+                fo.write(b)
+    return changed, sha.hexdigest()
+
+
+def archive_raw(home, h, con, deadline=None):
+    """xz copy, secrets hidden, of every raw transcript into ~/me/raw/<path relative to home, leading dot dropped>.xz. A copy is
     made again when the source's mtime differs from the copy's (the copy carries the source's mtime); copies are
     never deleted, so the archive outlives the agents' own cleanup. Returns {"files", "copied", "mb_in"}."""
     root = raw_dir(home)
@@ -649,15 +866,16 @@ def archive_raw(home, deadline=None):
                 made.add(d)
             tmp = dst + ".sbme-tmp"
             with open(src, "rb") as fi, open(tmp, "wb") as raw:
-                os.fchmod(raw.fileno(), 0o600)
-                with lzma.LZMAFile(raw, "wb", preset=RAW_PRESET) as fo:
-                    shutil.copyfileobj(fi, fo, 1 << 20)
+                os.chmod(tmp, 0o600)
+                hide_raw(h, fi, raw)
             os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))
             os.replace(tmp, dst)
+            con.execute("INSERT OR REPLACE INTO raw_files VALUES(?,?,?)", (os.path.relpath(dst, root), st.st_mtime_ns, sbsecrets.RULES_VERSION))
+            con.commit()
             rep["copied"] += 1
             rep["mb_in"] += st.st_size / 1e6
-        except OSError as e:
-            print(f"me raw: {src}: {e!r}", file=sys.stderr)
+        except Exception as e:  # noqa: BLE001 - one bad file must not stop the rest; never the message: it could quote the text
+            print(f"me raw: {src}: {type(e).__name__}", file=sys.stderr)
     rep["mb_in"] = round(rep["mb_in"], 1)
     return rep
 
@@ -765,7 +983,7 @@ def _t3_thread_items(t3, tid, s):
             s["messages"].append({"seq": i, "ts": t, "role": role, "text": text})
 
 
-def ingest_t3(con, home, box, deadline=None):
+def ingest_t3(con, home, box, h, deadline=None):
     """T3 Code's own thread store: titles/links of every thread (t3_threads) and, for providers whose transcripts we
     don't read (OpenCode, Antigravity, ...), the thread's messages as a session (agent = provider). Read-only and
     incremental (threads updated since the last pass); a T3 schema we don't know is skipped quietly."""
@@ -800,10 +1018,10 @@ def ingest_t3(con, home, box, deadline=None):
                          "times": []}
                     _t3_thread_items(t3, tid, s)
                     if s["messages"] or s["tools"]:
-                        store(con, box, f"t3:{tid}", summarize(s))
+                        store(con, box, f"t3:{tid}", summarize(s), h)
                         rep["sessions"] += 1
                 con.execute("INSERT OR REPLACE INTO t3_threads VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                            (box, tid, prov, native, sid, title, cwd, _ts(created), _ts(updated), updated,
+                            (box, tid, prov, native, sid, h.hide(title), h.hide(cwd), _ts(created), _ts(updated), updated,
                              _ts(archived), _ts(deleted), f"t3-thread://v2/{env}/{tid}" if env else None))
                 con.execute("INSERT OR REPLACE INTO meta VALUES(?,?)", (f"t3_since:{box}", updated))
             rep["threads"] += 1
@@ -824,8 +1042,9 @@ def ingest(home=None, box=None, limit=None, verbose=False, budget=None):
     t0 = time.time()
     deadline = t0 + budget if budget else None
     rep = {"files": 0, "parsed": 0, "skipped": 0, "errors": 0}
-    rep["raw"] = archive_raw(home, deadline)
+    h = hider(home)
     con = connect(db_path(home))
+    rep["raw"] = archive_raw(home, h, con, deadline)
     seen = {p: (sz, mt) for p, sz, mt in con.execute("SELECT path,size,mtime FROM files")}
     for path in sources(home):
         rep["files"] += 1
@@ -847,18 +1066,18 @@ def ingest(home=None, box=None, limit=None, verbose=False, budget=None):
                 con.execute("INSERT OR REPLACE INTO files VALUES(?,?,?,?,?)", (path, st.st_size, st.st_mtime, "", box))
                 continue
             with con:
-                sid = store(con, box, path, s)
+                sid = store(con, box, path, s, h)
                 con.execute("INSERT OR REPLACE INTO files VALUES(?,?,?,?,?)", (path, st.st_size, st.st_mtime, sid, box))
             rep["parsed"] += 1
             if verbose:
                 print(f"indexed {sid}", file=sys.stderr)
         except Exception as e:  # noqa: BLE001 - one bad file must not stop the rest
             rep["errors"] += 1
-            print(f"me: {path}: {e!r}", file=sys.stderr)
+            print(f"me: {path}: {type(e).__name__}", file=sys.stderr)      # not its message: it could quote the text
         if limit and rep["parsed"] >= limit:
             break
     con.commit()
-    rep["t3"] = ingest_t3(con, home, box, deadline)
+    rep["t3"] = ingest_t3(con, home, box, h, deadline)
     con.commit()
     con.close()
     rep["seconds"] = round(time.time() - t0, 1)
@@ -878,22 +1097,46 @@ def _unb64(s):
         return None
 
 
-def _export_tools(con, sid, where="", args=()):
-    out = []
-    for r in con.execute("SELECT t.seq,t.ts,t.name,t.input,t.output,t.dur_s,t.is_error,b.in_len,b.out_len,"
-                         "b.input_z,b.output_z FROM tool_calls t LEFT JOIN tool_blobs b "
-                         f"ON b.sid=t.sid AND b.seq=t.seq WHERE t.sid=?{where} ORDER BY t.seq", (sid, *args)):
-        t = dict(r)
-        t["input_z"], t["output_z"] = _b64(t["input_z"]), _b64(t["output_z"])
-        out.append(t)
-    return out
+def _export_tools(con, sid):
+    return [dict(r) for r in con.execute(
+        "SELECT t.seq,t.ts,t.name,t.input,t.output,t.dur_s,t.is_error,b.in_len,b.out_len,b.input_z,b.output_z FROM tool_calls t "
+        "LEFT JOIN tool_blobs b ON b.sid=t.sid AND b.seq=t.seq WHERE t.sid=? ORDER BY t.seq,t.id", (sid,))]
 
 
-def _tool_rows(sid, tools):
-    """(tool_calls rows, tool_blobs rows) of what _export_tools made."""
-    return ([(sid, t["seq"], t["ts"], t["name"], t["input"], t["output"], t["dur_s"], t["is_error"]) for t in tools],
-            [(sid, t["seq"], t.get("in_len"), t.get("out_len"), _unb64(t.get("input_z")), _unb64(t.get("output_z")))
-             for t in tools if t.get("input_z") or t.get("output_z")])
+FULL_MAX = 8 * TOOL_FULL_MAX   # bytes a stored full input/output may unpack to
+
+
+def _unpack(b):
+    """A blob from another machine -> text, None when it isn't one (or unpacks to more than any machine stores)."""
+    try:
+        d = zlib.decompressobj()
+        out = d.decompress(b, FULL_MAX)
+        return None if d.unconsumed_tail else out.decode("utf-8", "replace")
+    except (zlib.error, TypeError):
+        return None
+
+
+def _outgoing(con, h, sid):
+    """One session as it leaves this machine. Hidden again on the way out, the whole session at once: rows stored before hiding
+    existed leave clean too."""
+    d = dict(con.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone())
+    d["messages"] = [dict(r) for r in con.execute("SELECT seq,ts,role,text FROM messages WHERE sid=? ORDER BY seq,id", (sid,))]
+    d["tools"] = _export_tools(con, sid)
+    for t in d["tools"]:
+        t["full_in"], t["full_out"] = unz(t.pop("input_z")), unz(t.pop("output_z"))
+    hide_session(h, d)
+    for t in d["tools"]:
+        t["input_z"], t["output_z"] = _b64(_z(t.pop("full_in"))), _b64(_z(t.pop("full_out")))
+    return d
+
+
+def _incoming(d):
+    """Make a session from another machine what _write takes: its texts unpacked, anything that isn't text dropped."""
+    d["messages"] = [m for m in d.get("messages") or [] if isinstance(m.get("text"), str)]
+    d["tools"] = d.get("tools") or []
+    for t in d["tools"]:
+        t["full_in"], t["full_out"] = _unpack(_unb64(t.pop("input_z", None))), _unpack(_unb64(t.pop("output_z", None)))
+    return d
 
 
 def export_since(home, since, box=None):
@@ -903,12 +1146,10 @@ def export_since(home, since, box=None):
     con = connect(db_path(home))
     con.row_factory = sqlite3.Row
     box = box or socket.gethostname()
-    for row in con.execute("SELECT * FROM sessions WHERE box=? AND updated>? ORDER BY updated", (box, since)):
-        d = dict(row)
-        d["messages"] = [dict(r) for r in con.execute(
-            "SELECT seq,ts,role,text FROM messages WHERE sid=? ORDER BY seq", (d["id"],))]
-        d["tools"] = _export_tools(con, d["id"])
-        yield json.dumps(d, ensure_ascii=False)
+    h = hider(home)
+    ids = [i for i, in con.execute("SELECT id FROM sessions WHERE box=? AND updated>? ORDER BY updated", (box, since))]
+    for sid in ids:
+        yield json.dumps(_outgoing(con, h, sid), ensure_ascii=False)
 
 
 SESSION_COLS = ["id", "box", "agent", "session", "parent", "path", "cwd", "title", "model", "started", "ended",
@@ -916,10 +1157,10 @@ SESSION_COLS = ["id", "box", "agent", "session", "parent", "path", "cwd", "title
                 "compactions", "out_tokens", "cache_read_tokens", "updated"]
 
 
-def import_lines(con, lines, skip_boxes=()):
+def import_lines(con, lines, h, skip_boxes=()):
     """Store what export_since printed on another machine (older boxes send no blobs: those sessions just lack them).
     skip_boxes: sessions that say they're from one of these are left out (a laptop's push never replaces what a
-    treehouse machine indexed itself)."""
+    treehouse machine indexed itself). `h` (hider(home)) hides secrets in all of it: the sender may run an older version."""
     n = 0
     for line in lines:
         try:
@@ -928,10 +1169,8 @@ def import_lines(con, lines, skip_boxes=()):
             continue
         if not isinstance(d, dict) or not isinstance(d.get("id"), str) or d.get("box") in skip_boxes:
             continue
-        sid = d["id"]
         with con:
-            _replace_session(con, sid, [d.get(c) for c in SESSION_COLS], d.get("messages", []),
-                             *_tool_rows(sid, d.get("tools", [])))
+            _write(con, h, _incoming(d))
         n += 1
     return n
 
@@ -967,29 +1206,32 @@ def export_parts(home, since, box, inp, out):
     out.write("\n")
     out.flush()
     want = json.loads(inp.readline() or "{}")
+    h = hider(home)
     for sid in ids:
-        d = dict(con.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone())
+        d = _outgoing(con, h, sid) if want.get(sid) else dict(con.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone())
+        msgs, tools = d.pop("messages", []), d.pop("tools", [])
+        d["title"], d["cwd"], d["path"] = h.hide(d["title"]), h.hide(d["cwd"]), h.hide(d["path"])
         d["blocks"] = {}
         for k in want.get(sid) or []:
-            r = (int(k) * BLOCK, int(k) * BLOCK + BLOCK)
-            d["blocks"][k] = {"messages": [dict(m) for m in con.execute(
-                "SELECT seq,ts,role,text FROM messages WHERE sid=? AND seq>=? AND seq<? ORDER BY seq,id", (sid, *r))],
-                "tools": _export_tools(con, sid, " AND t.seq>=? AND t.seq<?", r)}
+            d["blocks"][k] = {"messages": [m for m in msgs if m["seq"] // BLOCK == int(k)],
+                              "tools": [t for t in tools if t["seq"] // BLOCK == int(k)]}
         out.write(json.dumps(d, ensure_ascii=False) + "\n")
     out.flush()
     con.close()
 
 
-def import_parts(con, src, reply):
+def import_parts(con, src, reply, h):
     """The receiving side of export_parts. Returns how many sessions changed; raises ValueError when the sender
     stopped early (what arrived whole is stored)."""
-    want, gone, listed = {}, {}, False
+    want, gone, lists, listed = {}, {}, {}, False
     for line in src:
         if not line.strip():
             listed = True
             break
         sid, theirs = json.loads(line)
-        mine = _blocks(con, sid)
+        # hiding can leave other text here than there, so what counts is the hash the sender gave for each part when we stored it
+        mine = dict(con.execute("SELECT part, hash FROM parts WHERE sid=?", (sid,))) or _blocks(con, sid)
+        lists[sid] = theirs
         want[sid] = [k for k, h in theirs.items() if mine.get(k) != h]
         gone[sid] = [k for k in mine if k not in theirs]
     if not listed:
@@ -1002,13 +1244,13 @@ def import_parts(con, src, reply):
         sid = d["id"]
         if sid not in want or set(d["blocks"]) != set(want[sid]):
             raise ValueError("not what was asked for")
+        blocks = d.pop("blocks")
+        d["messages"] = [m for b in blocks.values() for m in b["messages"]]
+        d["tools"] = [t for b in blocks.values() for t in b["tools"]]
         with con:
-            for k in want[sid] + gone[sid]:
-                for t in ("messages", "tool_calls", "tool_blobs"):
-                    con.execute(f"DELETE FROM {t} WHERE sid=? AND seq>=? AND seq<?",
-                                (sid, int(k) * BLOCK, int(k) * BLOCK + BLOCK))
-            _add_rows(con, sid, [d.get(c) for c in SESSION_COLS], [m for b in d["blocks"].values() for m in b["messages"]],
-                      *_tool_rows(sid, [t for b in d["blocks"].values() for t in b["tools"]]))
+            _write(con, h, _incoming(d), parts=[int(k) for k in want[sid] + gone[sid]])
+            con.execute("DELETE FROM parts WHERE sid=?", (sid,))
+            con.executemany("INSERT INTO parts VALUES(?,?,?)", [(sid, k, v) for k, v in lists[sid].items()])
         n += 1
     if n != len(want):
         raise ValueError("stopped early")
@@ -1020,13 +1262,13 @@ def import_parts(con, src, reply):
 COMPRESSED = ("-o", "ControlPath=none", "-o", "Compression=yes")
 
 
-def _pull_one(con, dest, since, ssh_opts):
+def _pull_one(con, h, dest, since, ssh_opts):
     """Sessions stored from one machine; raises OSError or ValueError."""
     cmd = ["ssh", *ssh_opts, *COMPRESSED, dest, f"{' '.join(NICE)} box _me-export --since {since:.0f}"]
     p = subprocess.Popen([*cmd[:-1], cmd[-1] + " --parts"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                          stderr=subprocess.DEVNULL, text=True)
     try:
-        n = import_parts(con, p.stdout, p.stdin)
+        n = import_parts(con, p.stdout, p.stdin, h)
     except (OSError, ValueError, KeyError, TypeError) as e:
         n = e
     for f in (p.stdout, p.stdin):      # a sender still writing or waiting stops at once
@@ -1041,7 +1283,7 @@ def _pull_one(con, dest, since, ssh_opts):
         p.wait()
     if p.returncode == 2:      # an older treehouse there doesn't know --parts: whole sessions
         p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-        n = import_lines(con, p.stdout)
+        n = import_lines(con, p.stdout, h)
         p.wait()
     if p.returncode:
         raise ValueError(f"exit {p.returncode}")
@@ -1061,7 +1303,7 @@ def pull(home, dests, ssh_opts=()):
         since = float(row[0]) if row else 0.0
         started = time.time()
         try:
-            out[name] = _pull_one(con, dest, since, ssh_opts)
+            out[name] = _pull_one(con, hider(home), dest, since, ssh_opts)
             con.execute("INSERT OR REPLACE INTO meta VALUES(?,?)", (key, str(started - 60)))
             con.commit()
         except (OSError, ValueError) as e:
@@ -1261,6 +1503,18 @@ def push(home, hosts, box, run=subprocess.run):
     return out
 
 
+def kit():
+    """This file for a laptop, in one piece: sbsecrets.py goes in front as text."""
+    with open(sbsecrets.__file__, encoding="utf-8") as f:
+        inner = f.read()
+    with open(__file__, encoding="utf-8") as f:
+        mine = f.read()
+    return ("import sys as _sys\nimport types as _types\n"
+            f"_code = {inner!r}\n"
+            '_m = _types.ModuleType("sbsecrets")\n_sys.modules["sbsecrets"] = _m\nexec(compile(_code, "sbsecrets.py", "exec"), _m.__dict__)\n'
+            + mine)
+
+
 def main(argv=None):
     import argparse
     p = argparse.ArgumentParser(prog="sbme.py", description="Agent history kept forever in ~/me/agents.db (treehouse).")
@@ -1268,6 +1522,8 @@ def main(argv=None):
     x = s.add_parser("ingest", help="index this computer's Claude Code, Codex and T3 sessions")
     x.add_argument("--box", help="this computer's name in the history (default: its hostname)")
     x.add_argument("--budget", type=float, default=600, help="stop after this many seconds; the next run continues")
+    x.add_argument("--with", dest="hosts", action="append", default=[], metavar="HOST",
+                   help="a machine to agree on the tag key with, so the same secret has the same tag there")
     x = s.add_parser("push", help="send what this computer indexed to treehouse machines (ssh HOST box me import)")
     x.add_argument("hosts", nargs="+")
     x.add_argument("--box")
@@ -1281,6 +1537,13 @@ def main(argv=None):
     box = (getattr(a, "box", None) or socket.gethostname().split(".")[0]).lower()
     if a.op == "ingest":
         keep_history(home)
+        ensure_dir(home)
+        hosts = list(a.hosts)
+        if not hosts and os.path.exists(db_path(home)):     # the machines it already sends to
+            con = connect(db_path(home), readonly=True)
+            hosts = [k[7:] for k, in con.execute("SELECT k FROM meta WHERE k LIKE 'pushed:%'")]
+            con.close()
+        agree_key(home, ssh_key_asks(hosts, ("-o", "BatchMode=yes", "-o", "ConnectTimeout=15")))
         print(json.dumps(ingest(home, box, budget=a.budget)))
     elif a.op == "push":
         print(json.dumps(push(home, a.hosts, box)))

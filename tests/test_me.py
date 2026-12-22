@@ -170,8 +170,8 @@ class MeTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as other:
             sbme.ensure_dir(other)
             con = sbme.connect(sbme.db_path(other))
-            self.assertEqual(sbme.import_lines(con, lines), 2)
-            self.assertEqual(sbme.import_lines(con, lines), 2)          # idempotent
+            self.assertEqual(sbme.import_lines(con, lines, sbme.hider(other)), 2)
+            self.assertEqual(sbme.import_lines(con, lines, sbme.hider(other)), 2)          # idempotent
             con.close()
             st = sbme.stats(other)
             self.assertEqual((st["sessions"], st["messages"]), (2, 5))
@@ -208,7 +208,7 @@ class MeTest(unittest.TestCase):
             th = threading.Thread(target=send)
             th.start()
             with os.fdopen(r1) as src, os.fdopen(w2, "w") as reply:
-                n = sbme.import_parts(con, src, reply)
+                n = sbme.import_parts(con, src, reply, sbme.hider(other))
             th.join()
             size["sent"] = sum(sent)
             return n
@@ -237,7 +237,7 @@ class MeTest(unittest.TestCase):
             sync(con)
             self.assertEqual(rows(other), rows(self.home))
             with self.assertRaises(ValueError):          # the sender died
-                sbme.import_parts(con, io.StringIO(""), io.StringIO())
+                sbme.import_parts(con, io.StringIO(""), io.StringIO(), sbme.hider(other))
             con.close()
 
     def test_pull_from_an_older_treehouse_and_a_dead_machine(self):
@@ -427,6 +427,13 @@ class FullHistoryTest(unittest.TestCase):
         self.assertEqual(st["thinking"], 3)                 # claude s2, its subagent, codex
         self.assertEqual(st["full_tool_io"], 4)             # Write input, ls description, cat output, exec input+output
 
+    def raw(self, deadline=None):
+        con = sbme.connect(sbme.db_path(self.home))
+        try:
+            return sbme.archive_raw(self.home, sbme.hider(self.home), con, deadline)
+        finally:
+            con.close()
+
     def test_raw_archive(self):
         import lzma
         r = sbme.ingest(self.home, "boxa")["raw"]
@@ -438,10 +445,10 @@ class FullHistoryTest(unittest.TestCase):
         self.assertTrue(os.path.exists(os.path.join(self.home, "me/raw/codex/sessions/2026/11/22/rollout-cx2.jsonl.xz")))
         self.assertTrue(os.path.exists(os.path.join(self.home,
                                                     "me/raw/claude/projects/-home-x-q/s2/subagents/agent-a1.jsonl.xz")))
-        self.assertEqual(sbme.archive_raw(self.home)["copied"], 0)          # unchanged: nothing copied
+        self.assertEqual(self.raw()["copied"], 0)          # unchanged: nothing copied
         write(self.cl, claude_lines_v2() + [{"type": "user", "timestamp": "2026-11-22T09:01:00.000Z",
                                              "message": {"content": "more"}}])
-        self.assertEqual(sbme.archive_raw(self.home)["copied"], 1)
+        self.assertEqual(self.raw()["copied"], 1)
         with lzma.open(dst, "rb") as f:
             self.assertIn(b'"more"', f.read())
         os.remove(self.cl)                                                  # the agent deletes its transcript
@@ -454,8 +461,8 @@ class FullHistoryTest(unittest.TestCase):
         with open(tr, "w") as f:
             f.write("saved output")
         os.utime(tr, (time.time() - 120,) * 2)
-        self.assertTrue(sbme.archive_raw(self.home, deadline=time.time() - 1).get("partial"))
-        self.assertEqual(sbme.archive_raw(self.home)["copied"], 1)
+        self.assertTrue(self.raw(deadline=time.time() - 1).get("partial"))
+        self.assertEqual(self.raw()["copied"], 1)
 
     def test_budget_stops_and_resumes(self):
         r = sbme.ingest(self.home, "boxa", budget=1e-9)                    # out of time at once
@@ -495,8 +502,8 @@ class FullHistoryTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as other:
             sbme.ensure_dir(other)
             con = sbme.connect(sbme.db_path(other))
-            self.assertEqual(sbme.import_lines(con, lines), 3)
-            self.assertEqual(sbme.import_lines(con, lines), 3)
+            self.assertEqual(sbme.import_lines(con, lines, sbme.hider(other)), 3)
+            self.assertEqual(sbme.import_lines(con, lines, sbme.hider(other)), 3)
             old = []                                                        # what an older box sends: no blobs
             for x in lines:
                 d = json.loads(x)
@@ -510,7 +517,7 @@ class FullHistoryTest(unittest.TestCase):
                                           "AND output_z IS NOT NULL")
             self.assertEqual(rows[0][0], LONG[:sbme.TOOL_FULL_MAX])
             con = sbme.connect(sbme.db_path(other))
-            self.assertEqual(sbme.import_lines(con, old), 3)
+            self.assertEqual(sbme.import_lines(con, old, sbme.hider(other)), 3)
             con.close()
             self.assertEqual(sbme.stats(other)["full_tool_io"], 0)
 
