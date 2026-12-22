@@ -36,6 +36,7 @@ REQ_OPEN = ("new", "queued", "installing", "approved", "reviewing", "waiting")
 REQ_KEEP_DAYS = 30
 REQ_INSTALL_TIMEOUT = 1800
 FYI_EVERY = 3600
+MAIL_WITHIN = 3 * 86400   # an unsent request older than this is only listed, not sent
 
 
 class _Locked:
@@ -275,7 +276,9 @@ def req_link(cfg):
 
 
 def req_mail_owner(cfg):
-    """One email per request that needs the owner (never twice), and the hourly FYI of automatic installs."""
+    """One email per request that needs the owner (never twice), and the hourly FYI of automatic installs.
+    A request that waited longer than MAIL_WITHIN unsent (messages were only set up later) stays on the dashboard:
+    telling the owner about it weeks later is only confusing."""
     import sbmail
     if not sbmail.configured(cfg):
         return
@@ -284,6 +287,7 @@ def req_mail_owner(cfg):
         todo = [dict(r) for r in db["requests"].values() if r.get("state") == "waiting" and not r.get("mailed")]
         for r in todo:
             db["requests"][r["id"]]["mailed"] = int(time.time())  # before sending: at most one email each
+        todo = [r for r in todo if time.time() - (r.get("ts") or 0) < MAIL_WITHIN]
         fyi = []
         if db["fyi"] and time.time() - db.get("last_fyi", 0) >= FYI_EVERY:
             fyi, db["fyi"], db["last_fyi"] = db["fyi"], [], int(time.time())

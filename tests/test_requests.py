@@ -23,6 +23,7 @@ TMP = tempfile.mkdtemp(prefix="sbreq-")
 
 adm = sbtestenv.load_admin()
 REQ_INGEST = adm.req_ingest  # RequestLoop replaces it
+REQ_MAIL_OWNER = adm.req_mail_owner  # this one too
 # other test modules may have loaded sbcommon with their own (now deleted) state dir: use ours
 adm.REQ_DB, adm.REQ_LOCK, adm.REQ_WORKER_LOCK = (os.path.join(TMP, n) for n in ("db.json", ".lock", ".wlock"))
 
@@ -81,6 +82,22 @@ class RequestLoop(unittest.TestCase):
         self.run_worker()
         r = adm.req_db()["requests"][rid]
         self.assertEqual((r["state"], r["auto"], self.installs), ("installed", True, [(["postgresql"], "ada")]))
+
+    def test_a_request_from_weeks_ago_is_listed_but_not_sent(self):
+        import sbmail
+        sent = []
+        old, new = self.put("waiting", "sudo"), "bob-2"
+        adm.req_update(lambda db: db["requests"].update({
+            old: dict(db["requests"][old], ts=int(time.time()) - 23 * 86400),
+            new: dict(db["requests"][old], id=new, user="bob", packages=["postgresql"], ts=int(time.time()))}))
+        with mock.patch.object(sbmail, "configured", lambda cfg: True), \
+                mock.patch.object(sbmail, "send", lambda cfg, subject, body, **k: sent.append(body)):
+            REQ_MAIL_OWNER(adm.sb.load_config())
+            REQ_MAIL_OWNER(adm.sb.load_config())
+        self.assertEqual(len(sent), 1)
+        self.assertIn("bob asked", sent[0])
+        self.assertNotIn("ada asked", sent[0])
+        self.assertEqual(adm.req_db()["requests"][old]["state"], "waiting")
 
     def test_wrong_name_closes_without_mail(self):
         rid = self.put("new", "nosuchpackage")
