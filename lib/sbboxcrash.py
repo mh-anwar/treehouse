@@ -199,7 +199,10 @@ def crash_tick(now=None):
     crash_link_keep(view)
     here = crash_incidents(sbcrash.INCIDENTS)
     seen = {sbcrash.host_name(): set(here)}  # each machine that answered: the incidents it has now
+    since = sbcrash.system_since()
     for key, fm in here.items():  # this machine's own, from root's tick
+        if fm.get("mode") != "link" and since and fm["last_seen_ts"] < since:
+            continue
         try:
             if os.path.getmtime(crash_copy_path(key, fm.get("host"))) >= fm["last_seen_ts"]:
                 continue
@@ -220,7 +223,7 @@ def crash_tick(now=None):
     if crash_links_gone(seen, state):
         os.makedirs(os.path.dirname(crash_state_path()), exist_ok=True)
         sb.write_json(crash_state_path(), state, mode=0o600)
-    key = sbcrash.plan(crash_incidents(home), state, now)
+    key = sbcrash.plan(crash_alive(crash_incidents(home), src), state, now)
     if not key:
         return {"ok": True, "started": ""}
     import sblinkfix
@@ -247,14 +250,36 @@ def crash_tick(now=None):
     return {"ok": True, "started": key, "thread": tid}
 
 
+def crash_alive(incidents, src):
+    """The incidents worth an agent: without those from code that changed or went away since (sbcrash.dead)."""
+    def git(*args):
+        try:
+            r = subprocess.run(["git", "-C", src, *args], capture_output=True, text=True, errors="replace", timeout=30)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        return r.stdout if r.returncode == 0 else None
+    out, now_version = {}, sbcrash.installed()
+    for key, fm in incidents.items():
+        try:
+            with open(os.path.join(fm["dir"], "incident.md")) as f:
+                why = sbcrash.dead(f.read(200000), now_version, git)
+        except OSError:
+            continue
+        if not why:
+            out[key] = fm
+    return out
+
+
 def crash_list(req=None):
     """federation: this machine's incidents (root's folders, readable by the owner), for the machine that fixes.
     req: what that machine says about T3 link incidents ({"links": {key: {sent, result}}}), kept here for root's
     tick to show on this machine's dashboards (lib/sblinkfix.py)."""
     if isinstance(req, dict) and isinstance(req.get("links"), dict):
         crash_link_keep(req["links"])
-    out = []
+    out, since = [], sbcrash.system_since()
     for fm in crash_incidents(sbcrash.INCIDENTS).values():
+        if fm.get("mode") != "link" and since and fm["last_seen_ts"] < since:
+            continue   # from before this machine ran NixOS (only this machine knows when that was)
         try:
             with open(os.path.join(fm["dir"], "incident.md")) as f:
                 out.append(f.read(200000))

@@ -1042,7 +1042,7 @@ def crash_pass(cfg):
     os.makedirs(sbcrash.INCIDENTS, mode=0o750, exist_ok=True)
     if gid is not None:
         os.chown(sbcrash.INCIDENTS, 0, gid)
-    version = str((sb.read_json(os.path.join(sb.STATE_DIR, "update.json"), {}) or {}).get("commit_full") or "")
+    version = sbcrash.installed()
     seen = sb.read_json(CRASH_UNITS_STATE, {}) or {}
     out = subprocess.run(["systemctl", "list-units", "--failed", "--plain", "--no-legend", "--type=service",
                           "sharedbox-*"], capture_output=True, text=True, timeout=30).stdout
@@ -1110,7 +1110,7 @@ def link_pass(cfg, users, now=None):
     incs = sblinkfix.gather(accounts, me, list(boxes), now) if me else {}
     own = sb.owner_account(cfg)
     gid = own.pw_gid if own and os.geteuid() == 0 else None  # the owner's group reads them (crash_pass sets it up)
-    version = str((sb.read_json(os.path.join(sb.STATE_DIR, "update.json"), {}) or {}).get("commit_full") or "")
+    version = sbcrash.installed()
     os.makedirs(sbcrash.INCIDENTS, mode=0o750, exist_ok=True)
     for k, inc in incs.items():
         text = sblinkfix.incident_text(k, inc, sbcrash.host_name(), version, sbcrash.REPO, sbcrash.render)

@@ -5,6 +5,7 @@ which incident the one crash thread gets next (a day's limit, once a week per cr
 
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -185,6 +186,48 @@ class Plan(unittest.TestCase):
                      "settle this thread"):
             self.assertIn(must, p)
         self.assertEqual(sc.thread_title("birchbox"), "Crashes on birchbox")
+
+
+class Dead(unittest.TestCase):
+    """No agent for a crash whose code has changed or gone, or that happened on the system before NixOS."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        os.mkdir(os.path.join(self.d, "lib"))
+        self.git("init", "-q")
+        self.commit({"box": "import x\n\n\ndef a():\n    return 1\n\n\ndef b():\n    return 2\n\n\ndef c():\n    return 3\n"})
+        self.old = self.git("rev-parse", "HEAD").strip()
+        # a moved to another file as it was, b changed, c went away
+        self.commit({"box": "import y\n", "sbmoved.py": "# moved\ndef a():\n    return 1  # the same\n\n\ndef b():\n    return 4\n"})
+        self.new = self.git("rev-parse", "HEAD").strip()
+
+    def git(self, *args):
+        r = subprocess.run(["git", "-C", self.d, "-c", "user.name=x", "-c", "user.email=x@example.net", *args], capture_output=True,
+                           text=True)
+        return r.stdout if r.returncode == 0 else None
+
+    def commit(self, files):
+        for n, text in files.items():
+            write(os.path.join(self.d, "lib", n), text)
+        self.git("add", "-A")
+        self.git("commit", "-qm", "x")
+
+    def why(self, func, path="/usr/lib/sharedbox/box", version=None, **k):
+        text = f"---\nservice: box\nversion: {version or self.old}\nmode: fix\n---\n\n## Traceback\n\n  File \"{path}\", line 9, in {func}\n"
+        return sc.dead(text, self.new, self.git, **k)
+
+    def test_only_code_that_is_still_there_gets_an_agent(self):
+        self.assertEqual(self.why("a"), "")
+        self.assertIn("changed", self.why("b"))
+        self.assertIn("gone", self.why("c"))
+        self.assertEqual(self.why("b", version=self.new), "")
+        self.assertEqual(self.why("b", version="unknown"), "")                                   # unknown is never dead
+        self.assertEqual(self.why("b", path=f"/nix/store/abc-treehouse-{self.new[:7]}/lib/sharedbox/box"), "")   # its own word
+
+    def test_a_copy_somebody_changes_and_the_system_before(self):
+        self.assertIn("somebody", self.why("a", path="/home/ada/work/lib/sbmoved.py"))
+        self.assertIn("before NixOS", self.why("a", since=100, last_seen=50))
+        self.assertEqual(self.why("a", since=100, last_seen=150), "")
 
 
 class Rules(unittest.TestCase):
