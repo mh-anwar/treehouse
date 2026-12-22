@@ -98,8 +98,9 @@ off for one account.
   worktree is compared by content and loses its caches); never `.env*`, keys, tokens or
   credential files, and only listed environment variables.
 - **What a comparison covers**: this command in every worktree of the project, as long as nothing is here that wasn't
-  there in a clean comparison: `.env` files (by content), other files Git ignores (by name), and for tests the servers
-  named here. Something new is compared once more and then known too. More than 4 MB of output isn't compared.
+  there in a clean comparison: dependencies (lockfile and what is installed), scripts and tool settings, `.env` files,
+  other files Git ignores (by name, and by content where a check could read them), and for tests the servers named here.
+  Something new is compared once more and then known too. More than 4 MB of output isn't compared.
 - **Edits meanwhile** don't matter: the files the command saw are set aside right after it ends.
 - **When something goes wrong**: the far side writes the exit code down itself. Without it (machine gone, link cut, copy
   failed, stopped for memory) the command runs here. A command that fails there, or skips tests it

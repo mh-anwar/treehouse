@@ -104,6 +104,21 @@ class Stays(Case):
         self.assertEqual(r.surroundings(self.root, ".", "pure", ports={5432}), r.surroundings(self.root, ".", ports=set()),
                          "a type check asks no server")
 
+    def test_other_dependencies_settings_or_readable_files_ask_for_a_new_comparison(self):
+        write(self.root + "/.gitignore", "node_modules\ngen-data/\n.ui/\nlocal.json\ncoverage/\n")
+        for n in ("package.json", "pnpm-lock.yaml", "eslint.config.mjs", "tsconfig.json", "local.json", "gen-data/a.json",
+                  "node_modules/.pnpm/lock.yaml", ".ui/state.json", "coverage/a.json", "app.ts"):
+            write(f"{self.root}/{n}", "1")
+        a = r.surroundings(self.root, ".", ports=set())
+        for n in ("package.json", "pnpm-lock.yaml", "eslint.config.mjs", "tsconfig.json", "local.json", "gen-data/a.json",
+                  "node_modules/.pnpm/lock.yaml"):
+            write(f"{self.root}/{n}", "2")
+            self.assertFalse(r.known(r.surroundings(self.root, ".", ports=set()), a), n)
+            write(f"{self.root}/{n}", "1")
+        for n in ("app.ts", ".ui/state.json", "coverage/a.json"):      # copied, or written by tools all the time
+            write(f"{self.root}/{n}", "2")
+        self.assertEqual(r.surroundings(self.root, ".", ports=set()), a)
+
     def test_only_listed_variables_travel(self):
         env = {"CI": "1", "GH_TOKEN": "x", "AWS_SECRET_ACCESS_KEY": "x", "PATH": os.environ["PATH"], "NPM_TOKEN": "x"}
         j = r.Job(["python3", "-m", "pytest"], self.root, env, self.home)

@@ -98,6 +98,17 @@ GENERATED = ("dist", "build", "generated", "__generated__", ".generated", "gen",
 SECRETS = (".env", ".env.*", "*.env", "*.pem", "*.key", "*.p12", "*.pfx", "*.jks", "*.keystore", "id_rsa*", "id_ed25519*",
            "id_ecdsa*", ".npmrc", ".netrc", ".pypirc", ".envrc", "credentials*", "*credentials.json",
            "service-account*.json", ".aws", ".ssh", ".gnupg", ".docker", ".kube")
+# what decides how a check behaves: dependencies as declared and as installed, scripts, and the tools' settings
+SETTINGS = ("package.json", "package-lock.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "yarn.lock", "bun.lock", "bun.lockb",
+            "tsconfig*.json", "jsconfig.json", "eslint.config.*", ".eslintrc*", ".eslintignore", "vite.config.*", "vitest*.config.*",
+            "vitest.workspace.*", "jest.config.*", "babel.config.*", ".babelrc*", ".mocharc*", "biome.json*", ".oxlintrc.json",
+            "next.config.*", "pyproject.toml", "setup.cfg", "tox.ini", "pytest.ini", "conftest.py", "ruff.toml", ".ruff.toml", "uv.lock",
+            "poetry.lock", "requirements*.txt", ".python-version", "Cargo.toml", "Cargo.lock", "rust-toolchain*", "clippy.toml",
+            ".clippy.toml", "go.mod", "go.sum", "go.work", ".gitignore")
+INSTALLED = ("node_modules/.pnpm/lock.yaml", "node_modules/.package-lock.json", "node_modules/.yarn-state.yml", ".venv/pyvenv.cfg")
+# ignored files a check could read: their contents count too, except in folders that tools fill with state and reports
+READABLE = re.compile(r"\.([cm]?[jt]sx?|json|ya?ml|toml|ini|cfg|py|rs|go|css|html|graphql|sql|csv)$")
+REPORTS = (".*", "coverage", "*report*", "test-results", "logs", "log", "tmp", "temp", "out", "cache", "*cache*", "*.log")
 SKIP_DIRS = {"node_modules", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".turbo",
              ".git", ".next", "target"}
 
@@ -244,22 +255,51 @@ def listening(procnet="/proc/net"):
     return out
 
 
+def content(path, most=1 << 20):
+    try:
+        if os.path.isfile(path) and os.path.getsize(path) <= most:
+            with open(path, "rb") as f:
+                return hashlib.sha256(f.read()).hexdigest()
+        return str(os.path.getsize(path))
+    except OSError:
+        return "?"
+
+
+def left_out_contents(root, left):
+    """Contents of the files that aren't copied and that a check could read, one entry each (200 per folder)."""
+    out = []
+    for n in left:
+        if any(match(p, REPORTS) for p in n.rstrip("/").split("/")):
+            continue
+        files, todo = [], [n.rstrip("/")]
+        while todo and len(files) <= 200:
+            p = todo.pop()
+            full = os.path.join(root, p)
+            if os.path.isdir(full) and not os.path.islink(full):
+                with contextlib.suppress(OSError):
+                    todo += [f"{p}/{e}" for e in sorted(os.listdir(full)) if e not in SKIP_DIRS and not match(e, REPORTS)]
+            elif READABLE.search(p):
+                files.append(p)
+        out += [f"{p} {content(os.path.join(root, p))}" for p in files[:200]]
+    return out
+
+
 def surroundings(root, sub, kind="test", ports=None):
-    """What is here and not on the far side, one entry each: .env files with their contents, the names of other files Git
-    ignores (their contents change with every report and log; numbers in them don't count), and for tests the servers here
-    that the project names by port. A comparison showed that these make no difference, so it holds for every worktree that
-    has no others (known)."""
+    """What a comparison depended on besides the project's own files, one entry each. Settings: dependencies, scripts and
+    the tools' configuration (SETTINGS, INSTALLED). And what is here but not on the far side: .env files, other files Git
+    ignores by name (numbers in it don't count) and, where a check could read them, by content, and for tests the servers
+    here that the project names by port. A clean comparison holds for every worktree that has no others (known)."""
     seen, envs = [re.sub(r"\d+", "#", n) for n in left_out(root) if not match(os.path.basename(n.rstrip("/")), SECRETS)], []
+    seen += left_out_contents(root, left_out(root))
     for d in sorted({root, os.path.join(root, sub)}):
+        seen += [f"{n} {content(os.path.join(d, n), 32 << 20)}" for n in INSTALLED if os.path.exists(os.path.join(d, n))]
         with contextlib.suppress(OSError):
             for e in sorted(os.scandir(d), key=lambda e: e.name):
+                if match(e.name, SETTINGS):
+                    seen.append(f"{os.path.relpath(e.path, root)} {content(e.path, 32 << 20)}")
                 if match(e.name, SECRETS):
                     st = e.stat(follow_symlinks=False)
-                    what = str(st.st_size)
-                    if e.is_file() and st.st_size < 1 << 20:
-                        with contextlib.suppress(OSError), open(e.path, "rb") as f:
-                            what = hashlib.sha256(f.read()).hexdigest()
-                    seen.append(f"{os.path.relpath(e.path, root)} {what}")
+                    seen.append(f"{os.path.relpath(e.path, root)} {content(e.path)}")
                     if stat.S_ISREG(st.st_mode) and ".env" in e.name:
                         envs.append(e.path)
     ports = sorted(listening() if ports is None else ports) if kind == "test" else []
