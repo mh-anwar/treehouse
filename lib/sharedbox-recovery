@@ -1283,7 +1283,10 @@ WAITING_TOLD_JSON = os.path.join(STATE, "waiting-told.json")
 
 def tell_waiting(cfg, now):
     """The main machine, once a day between 9 and 21: what waited WAIT_NIGHTS nights on any machine, in one message to
-    the owner, and again after a week at the earliest. It doesn't depend on NOTIFY: nothing else would say it."""
+    the owner, and again after a week at the earliest. It doesn't depend on NOTIFY: nothing else would say it. With the
+    problem agent on an agent gets it instead, as a finding of the security check (sbaudit: "waiting")."""
+    if sb is not None and sb.problem_agent(cfg):
+        return
     hour = time.localtime(now).tm_hour
     st = read_json(WAITING_TOLD_JSON)
     if not 9 <= hour < 21 or now - int(st.get("looked") or 0) < 20 * 3600 or now - int(st.get("told") or 0) < rec.WAIT_AGAIN_S:

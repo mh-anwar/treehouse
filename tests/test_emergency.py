@@ -217,6 +217,20 @@ class Route(Base):
         r.alert(dict(on, PROBLEM_AGENT="off"), "heal", "t", "x")
         self.assertEqual(len(inbox), 1)
 
+    def test_an_update_that_waits_is_an_agents_too(self):
+        r, sent = load_recovery(), []
+        noon = r.time.mktime((2026, 12, 21, 12, 0, 0, 0, 0, -1))
+        waits = {"update": {"nights": r.rec.WAIT_NIGHTS, "why": "w", "fix": "f", "since": int(noon) - 9 * 86400}}
+        for obj, name, value in ((r, "WAITING_TOLD_JSON", os.path.join(self.d, "told.json")), (r, "boxes", lambda cfg: {}),
+                                 (r, "me", lambda cfg: "birchbox"), (r.rec, "read_waits", lambda *a: waits),
+                                 (r.rec, "waiting_message", lambda w: ("t", "x")),
+                                 (r, "alert", lambda cfg, kind, *a, **k: sent.append(kind))):
+            self.patch(obj, name, value)
+        r.tell_waiting({"PROBLEM_AGENT": "on"}, noon)
+        self.assertEqual(sent, [])
+        r.tell_waiting({}, noon)
+        self.assertEqual(sent, ["waiting"])
+
     def test_an_agent_first_when_another_machine_is_off_then_one_step_for_the_owner(self):
         r, sent = load_recovery(), []
         cfg = {"PROBLEM_AGENT": "on"}

@@ -54,6 +54,7 @@ One problem is one message, whoever sends it, until it is over and happens again
 | A failed service, one of the owner's servers that keeps failing, updates that fail, coding agents that don't update, critical holes an update closes, a disk getting full, three restarts by itself in 14 days, three alike `box issue` notes in 14 days | The same |
 | The emergencies above, until one of those rows applies | The same, first in line |
 | A machine that started in a fallback mode, wouldn't start again, held its restart, or has a broken recovery path; another machine that is off, in the first 2 hours | The "Machine trouble" thread |
+| An update or a restart for security fixes that has waited for several nights, packages that are weeks old | The same, as findings of the security check |
 | Crashes in treehouse itself | The "Crashes on ..." thread |
 | Every `box request` | The request agent decides: installs it, finds another way, or says what the asker can do. What didn't work is tried again after 1, 6 and 24 hours |
 
