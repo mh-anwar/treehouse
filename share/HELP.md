@@ -804,7 +804,8 @@ Letting a project use this: write `.treehouse/workspace.toml` in it.
   carry              Docker volumes to bring along: volume, image, and optionally info (a file with its version), lock
   secrets            names that get made-up values in .env.local; real ones never leave the project's own machine
   absent, locked     paths that must not exist on the other machine; folders kept read-only there
-  claim              for each kind of number, the command that prints the next free one
+  claim              for each kind of number, the command that prints the next free one (a script may instead claim
+                     each number itself: `box workspace claim migration N`, exit 3 = taken, try the next)
   memory_gb, stay    what one agent needs with all of it running; words in a task that keep it at home
 
 @@ msg

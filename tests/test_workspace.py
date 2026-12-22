@@ -2,13 +2,13 @@
 per machine, a project whose "database" is a file, no network, SSH, Docker or T3:
     python3 -m unittest tests.test_workspace -v"""
 
-import json
 import multiprocessing
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -117,6 +117,23 @@ class Rehearsal(Machines):
         git(os.path.join(self.oak, "shop"), "remote", "set-url", "origin", "https://github.com/bob/other")
         with self.assertRaisesRegex(ws.Trouble, "different repo"):
             self.rehearse()
+
+    def test_starts_at_the_same_moment_can_all_fetch_the_base(self):
+        self.rehearse()
+        git(self.root, "commit", "-q", "--allow-empty", "-m", "newer")
+        main, src, bad = os.path.join(self.oak, "shop"), self.root, []
+
+        def one():
+            try:
+                ws.refresh_base(main, self.req, src)
+            except ws.Trouble as ex:
+                bad.append(ex)
+        ts = [threading.Thread(target=one) for _ in range(8)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        self.assertEqual((bad, git(main, "log", "-1", "--format=%s", "dev")), ([], "newer"))
 
     def test_only_a_calm_machine_without_productions_key_and_one_at_a_time(self):
         def rehearse(data=CALM, **kw):
@@ -261,14 +278,16 @@ class WayBack(Machines):
         self.assertEqual(ws.save(self.oak, new)["saved"]["ref"], new["saved"]["ref"])
 
     def test_home_off_another_machine_takes_it_and_home_gets_it_later(self):
+        first = ws.save(self.oak, self.rec)
         write(os.path.join(self.tree, "new.txt"), "new\n")
         os.rename(self.root, self.root + ".off")
-        rec = ws.save(self.oak, self.rec)
+        rec = ws.save(self.oak, first)
         self.assertEqual(rec["saved"]["at"], "elmbox")
         safe = os.path.join(self.elm, ws.DIR_REL, "safe/shop.git")
         self.assertEqual(git(safe, "show", rec["saved"]["ref"] + ":new.txt"), "new")
         os.rename(self.root + ".off", self.root)
-        self.assertEqual(ws.save(self.oak, rec)["saved"]["at"], "home")
+        back = ws.save(self.oak, rec)["saved"]
+        self.assertEqual((back["at"], back["notes"], back["ref"]), ("home", [], first["saved"]["ref"]))
         self.assertEqual(len(ws.saved_work(self.root)), 1)
 
     def test_no_machine_takes_it_is_said_and_services_stay(self):
@@ -333,6 +352,13 @@ class Claims(Machines):
         ws.reserve(other, "migration", "9933", "x")
         with mock.patch.object(ws, "load", return_value={"claim": {"migration": "bash scripts/next"}}):
             self.assertEqual(ws.claim(self.root, self.birch, "migration"), "9934")
+
+    def test_a_project_script_that_claims_by_itself_is_not_refused_its_own_number(self):
+        with mock.patch.dict(os.environ, TREEHOUSE_CLAIMING="migration"):
+            self.assertEqual(ws.claim(self.root, self.birch, "migration", "9933"), "9933")
+        self.assertEqual(ws.claims(self.root, "migration"), set())
+        self.assertEqual(ws.claim(self.root, self.birch, "migration", "9933"), "9933")
+        self.assertEqual(ws.claims(self.root, "migration"), {"9933"})
 
     def test_without_a_shared_way_a_moved_agent_gets_no_number(self):
         self.req["recipe"] = {**RECIPE, "locked": [".git/numbers"]}

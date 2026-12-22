@@ -316,6 +316,58 @@ Not covered: whether T3 itself is slow is not measured. A session that's already
 (`t3_thread_handoff` exists, but moving a live session and its dev servers is the agent's call). Work only another
 machine's agents just placed is seen once their sessions run.
 
+## Agents with their database, app and browser (lib/sbworkspace.py, off by default)
+
+Balancing keeps work that needs a localhost service on this machine. `WORKSPACES=1` (on every machine that takes part)
+lifts that for a project that says how its services start (`.treehouse/workspace.toml`; `box help workspaces` lists the
+keys), and only toward a machine that has proved it can run them.
+
+**Rehearse, then move.** `box _workspace-prepare` runs in the background whenever such work starts here (at most
+hourly). It picks the machine with the most free memory that isn't ready. That machine makes a copy of the project with this
+machine's own base branch, brings the carried Docker volumes, installs what is missing, and does one complete start in a
+throwaway checkout: packages, services, the project's `check` (a browser test), stop, remove. Only then is it ready. It
+refuses when it's busy (load above half its cores), short of memory or under 20 GB of free disk, while another rehearsal
+runs, when a path in `absent` exists (production's key), or when other accounts could read Docker's data. A start never
+waits for a rehearsal: it runs here and a later one can move.
+
+*Ready ends* when the project's file or lib/sbworkspace.py changes, after 7 days, and when a start there fails. Changed
+lockfiles, migrations or project scripts don't end it (every start installs packages and applies migrations itself), but
+it is rehearsed again after a day.
+
+**A moved start.** The hook decides as before, with two more conditions: ready, and free memory above the machine's reserve
+for `memory_gb` plus the same for every start on its way. This machine counts as full by the same sum. In parallel with T3's
+start, `box _workspace-go` tells the other machine; it fast-forwards the base branch, waits for the checkout T3 makes
+(`.git/worktrees`), gives it a free `$SLOT` and runs `setup` and `up` side by side. The agent works meanwhile, and
+`eval "$(box workspace env)"` waits for the services. A newer carried volume is waited for at most 15 s; after that it's
+for the next start. Without `$SLOT` in `up`, two agents of the project couldn't be kept apart, so only one goes there at a time.
+
+**The way back.** A timer saves every workspace each minute: a commit made with its own index (the agent's index, files
+and branch don't change) with everything Git doesn't ignore, pushed over SSH to `refs/treehouse/away/MACHINE/ID` in this
+machine's repository; its branch goes to `refs/heads` too when that is new or a fast-forward. While this machine is off,
+the next one in BOXES keeps it in a bare repository. Never to the project's origin: uncommitted files can hold keys. What Git
+ignores is listed in the commit and in `box workspace`. A ref someone changed here is kept and the work saved under
+a second name. Services are removed when the checkout is gone, and put to sleep after 12 quiet hours.
+
+**Numbers that must be unique** (migrations): `box workspace claim KEY N` pushes a commit to
+`refs/treehouse/claims/KEY/N` in the origin with "only if it doesn't exist", which the origin decides, so no machine of
+ours has to be on. It holds the number, the branch name and the time. Unreachable origin: no number. Claims never expire by
+themselves, because the branch may be on a machine that's off. A project without this keeps its numbers home: `locked` makes its
+own counter read-only on other machines.
+
+**What is guessed.** `stay` words keep a task here (production, merging). They miss some, so a moved agent is also told that
+such work only happens here and that there are no keys to look for, and the rehearsal checks that there are none.
+
+Considered and not used: one database shared over the network (every query waits for Wi-Fi, one machine off stops all);
+shared homes; dev containers (slow builds, Docker inside Docker, agents run outside them); one machine that hands out
+numbers (off means nobody gets one); a range of numbers per machine (migrations run in order, so late low numbers break a
+release); spare databases kept running (about 330 MB each, for the 27 s a start takes beside the agent's first reading).
+
+**Threads that already run** stay a person's choice. T3's handoff (0.1.17) carries the messages, commits and uncommitted
+files into a new thread, but no tool results, ignored files or database, needs a click, and refuses while subagents work.
+
+Not covered: Supabase or Compose projects without a file (their work stays here as before); `create_threads`; starts for
+which the caller chose the machine. Tests: `tests/test_workspace.py`, and the placement part in `tests/test_place.py`.
+
 ## Turning machines on and off (lib/sbpower.py)
 
 The owner turns any machine on or off from another one: `box power` (list), `box wake NAME`, `box shutdown NAME`,

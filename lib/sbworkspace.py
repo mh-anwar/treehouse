@@ -305,7 +305,13 @@ def ensure_copy(home, req):
 
 
 def refresh_base(path, req, src):
-    """Its base branch as it is at home. Only ever forward, never over work that is there."""
+    """Its base branch as it is at home. Only ever forward, never over work that is there. One at a time: Git refuses a
+    second fetch in the same repository."""
+    with locked(os.path.join(path, ".git", "treehouse-base.lock")):
+        fetch_base(path, req, src)
+
+
+def fetch_base(path, req, src):
     ref = f"refs/remotes/home/{req['base']}"
     git(["fetch", "-q", src, f"+refs/heads/{req['base']}:{ref}"], cwd=path, timeout=600, what="fetching from home")
     if sbprojects.run_git(["rev-parse", "-q", "--verify", "refs/heads/" + req["base"]], cwd=path)[0] != 0:
@@ -716,7 +722,7 @@ def save(home, rec, put_=put):
     if same and old.get("at") == "home":
         return rec
     ref, notes = f"{AWAY}/{rec['machine']}/{old.get('name') or rec['id']}", []
-    ok, err = push_one(rec["worktree"], rec["dest"], rec["root"], commit, ref, old.get("commit") if old.get("at") == "home" else "")
+    ok, err = push_one(rec["worktree"], rec["dest"], rec["root"], commit, ref, old.get("home") or "")
     if not ok and re.search("stale info|rejected|already exists", err):       # not what we left there: keep both
         old = {**old, "name": f"{rec['id']}-{int(time.time())}"}
         notes.append(f"{ref} on {rec['home']} was changed there; kept, and this work saved next to it")
@@ -739,7 +745,9 @@ def save(home, rec, put_=put):
         done, err = push_one(rec["worktree"], rec["dest"], rec["root"], "HEAD", "refs/heads/" + info["branch"])
         if not done:
             notes.append(f"{info['branch']} on {rec['home']} has work of its own; left alone, and this one is in {ref}")
-    rec = {**{k: v for k, v in rec.items() if k != "save_error"}, "saved": {**info, "commit": commit, "at": at, "ref": ref, "name": old.get("name") or "", "ts": time.time(),
+    # "home": what this machine last left there, also while another one is holding newer work
+    rec = {**{k: v for k, v in rec.items() if k != "save_error"}, "saved": {**info, "commit": commit, "at": at,
+                            "home": commit if at == "home" else old.get("home") or "", "ref": ref, "name": old.get("name") or "", "ts": time.time(),
                             "notes": notes}}
     put_(home, rec)
     return rec
@@ -928,6 +936,8 @@ def claim(root, home, key, number=""):
     a higher one when this is refused). Else the project file's `claim` command says which are free here."""
     who = sbprojects.run_git(["branch", "--show-current"], cwd=root)[1].strip() or "(no branch)"
     if number:
+        if os.environ.get("TREEHOUSE_CLAIMING") == key:      # the project's own script, run from below: reserved there
+            return number
         return number if reserve(root, key, number, who) else ""
     rec = mine(home, root)
     main = os.path.dirname(git(["rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=root))
@@ -939,7 +949,7 @@ def claim(root, home, key, number=""):
                       f"yourself; stop, and say in your answer that the work needs one from {where}.")
     taken = claims(root, key)
     for _ in range(500):
-        n = must(run(cmd, cwd=root, env=user_env(home), timeout=60), f"`{cmd}` failed").strip().splitlines()[-1].strip()
+        n = must(run(cmd, cwd=root, env=user_env(home, TREEHOUSE_CLAIMING=key), timeout=60), f"`{cmd}` failed").strip().splitlines()[-1].strip()
         if n not in taken and reserve(root, key, n, who):
             return n
         taken.add(n)
@@ -947,8 +957,8 @@ def claim(root, home, key, number=""):
 
 
 def drop_claim(root, key, number, remote="origin"):
-    """Give a number back. Only by hand or by a project's own cleanup, never by age: its branch may be on a machine that
-    is off."""
+    """Give a number back. Only by hand, never by age or because it has landed: its branch may be on a machine that is off,
+    and a machine that hasn't fetched the landed one would take the number again."""
     ref = f"{CLAIMS}/{key}/{number}"
     return sbprojects.run_git(["push", "-q", "--no-verify", remote, ":" + ref], cwd=root, timeout=60)[0] == 0
 
