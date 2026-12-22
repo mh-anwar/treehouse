@@ -902,6 +902,10 @@ Claude Code here checks each shell command before it runs (`/usr/lib/sharedbox/s
 - A loop that polls a background task's output file: you're told when it ends; the loop only blocks the chat.
 When a case really needs one of these, add the comment `# treehouse: ok` to the command. The user can remove the
 hook from `~/.claude/settings.json`; it isn't put back. Codex, Gemini and opencode have no guard: the rules say the same.
+The same hook tells an agent that got its task from another one (a subagent, a T3 delegate) once, when it starts a whole
+test suite, that testing its own change is usually enough. The command runs as it would have. The project's rules, the
+user or the brief win when they ask for a full run. Off: `box suite-note off` (all projects), `box suite-note off --project`,
+or `TREEHOUSE_SUITE_NOTE=off npm test` for one command.
 
 @@ rules
 Every agent here (Claude, Codex, Gemini, opencode) loads the same rules from its own file (`~/.claude/CLAUDE.md`,

@@ -12,11 +12,15 @@ refusal names. Everything else passes untouched; this never rewrites a command.
   a loop polling a background
   task's output file          the agent is told when a background task ends; the loop only blocks the chat.
 
+It also tells a helper agent once that it needn't run a whole test suite (lib/sbsuite.py). That is a line for the agent
+next to the command's result: the command runs as it would have.
+
 `# treehouse: ok` anywhere in the command lets it run anyway (for the rare case the rule doesn't fit).
-Input: the hook's JSON on stdin. Output: nothing (allowed) or a deny decision. Never fails closed: any error allows.
+Input: the hook's JSON on stdin. Output: nothing (allowed), a deny decision, or a line of context. Never fails closed: any error allows.
 Stdlib only, no site packages (-S): it runs before every shell command, so it has to start in a few milliseconds."""
 
 import json
+import os
 import re
 import sys
 
@@ -50,6 +54,8 @@ POLL_WHY = ("Don't poll a background task's output in a loop: you are told when 
             "loop only blocks the chat. End your turn or do other work; read the output file when told it finished.")
 
 
+# a command that may run tests: only then is sbsuite loaded
+SUITE = re.compile(r"\b(?:tests?|t|vitest|jest|mocha|pytest|unittest|nextest)\b")
 HEREDOC = re.compile(r"<<(-?)\s*(['\"]?)([A-Za-z_][\w-]*)\2")
 
 
@@ -83,6 +89,20 @@ def decide(tool_input):
     return None
 
 
+def suite_note(ev):
+    """The reminder for a helper agent (lib/sbsuite.py), or "". Whatever goes wrong there is silence."""
+    env = os.environ
+    cmd = str((ev.get("tool_input") or {}).get("command") or "")
+    if not (ev.get("agent_id") or env.get("T3CODE_THREAD_ID")) or not SUITE.search(cmd):
+        return ""
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+        import sbsuite
+        return sbsuite.note(ev, strip_heredocs(cmd), os.path.expanduser("~"), env)
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def main():
     try:
         ev = json.load(sys.stdin)
@@ -95,6 +115,8 @@ def main():
         why += f" (If this case really needs it, add the comment `# {OVERRIDE}` to the command.)"
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                                  "permissionDecisionReason": why}}))
+    elif (line := suite_note(ev)):    # no decision in it: whether the command may run is asked as always
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": line}}))
 
 
 if __name__ == "__main__":
