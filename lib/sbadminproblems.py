@@ -1,6 +1,9 @@
 """Root's side of `box problems`: the switch, and an agent's one question to the owner."""
 
+import json
 import os
+import socket
+import subprocess
 import time
 
 import sbcommon as sb
@@ -22,6 +25,8 @@ def problems_action(cfg, by, req):
         return {"ok": True, "message": f"Problems going to an agent is {op} on this machine."}
     if op == "ask":
         return ask_owner(cfg, req)
+    if op == "standby":
+        return standby_set(cfg, by, req.get("name"))
     return {"ok": False, "error": "Choose on or off."}
 
 
@@ -53,3 +58,41 @@ def ask_owner(cfg, req, now=None):
         sb.write_json(ASKED, asked, mode=0o600)
     sb.log_event("problem_asked", own.pw_name, key=key)
     return {"ok": True, "sent": True, "message": "The owner has your question."}
+
+
+def standby_set(cfg, by, name):
+    """`box problems standby [NAME|off]` on the main machine: which machine may write to the owner's phone when this one
+    is dead. It gets a copy of the bot's sign-in; every machine is told now, and the ones that are off later."""
+    import sbemergency
+    import sbfed
+    boxes = sb.boxes(cfg)
+    me = sbfed.self_name(boxes, sb.tailscale_ip4(), socket.gethostname())
+    if sbfed.role(cfg) != "primary":
+        return {"ok": False, "error": "Run this on the main machine: only it has the Telegram bot."}
+    if name is None:
+        now = sbemergency.standby(cfg, True)
+        left = (sb.read_json(sbemergency.SENT, {}) or {}).get("left") or []
+        return {"ok": True, "message": (f"{now} writes to your phone when this machine is dead."
+                                        if now else "No machine can write to your phone when this one is dead.")
+                + (f" Not told yet: {', '.join(left)}." if left else "")}
+    name = "" if name == "off" else str(name)
+    if name and (name not in boxes or name == me):
+        return {"ok": False, "error": "Choose one of your other machines: " + ", ".join(m for m in boxes if m != me) + "."}
+    if name and not sbemergency.make_card(cfg):
+        return {"ok": False, "error": "Connect Telegram to your account here first; that is what the other machine uses."}
+    try:
+        sb.set_config({"EMERGENCY_STANDBY": name or "off"})
+    except sb.LockedSetting:
+        return {"ok": False, "error": "This is fixed in this machine's NixOS configuration; change it there."}
+    sb.log_event("emergency_standby", by, machine=name or "off")
+    try:
+        r = subprocess.run([os.path.join(sb.LIB_DIR, "sharedbox-recovery"), "standby"], capture_output=True, text=True,
+                           timeout=50)
+        left = json.loads(r.stdout.strip().splitlines()[-1]).get("left") or []
+    except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
+        left = [m for m in boxes if m != me]
+    said = (f"{name} writes to your phone when this machine is dead." if name else
+            "Off: no other machine keeps a copy of the Telegram sign-in." if not left else
+            "Off. A copy of the Telegram sign-in is deleted from a machine once it hears this.")
+    return {"ok": True, "left": left, "message": said + (
+        f" Not told yet: {', '.join(left)}. This machine keeps trying." if left else "")}

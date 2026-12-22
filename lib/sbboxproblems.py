@@ -294,6 +294,12 @@ def cmd_problems(a):
         return switch(a)
     if a.op == "done":
         return done(a)
+    if a.op == "standby":
+        res = ask_root({"op": "standby", "name": a.key})
+        if not res.get("ok"):
+            sys.exit(res.get("error") or "That didn't work.")
+        print(res["message"])
+        return
     main = main_machine()
     if a.op == "ask":
         key = full_key(a.key or "", [r["key"] for r in my_runs()])

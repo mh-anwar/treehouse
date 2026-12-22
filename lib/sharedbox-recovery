@@ -16,6 +16,8 @@ network, and the owner hears about it. Design and failure model: docs/recovery.m
   ssh NAME [CMD...]                    root: a shell (or command) on another machine over recovery SSH, by any path
   probe NAME                           root: every path to another machine, and what answers
   peer-op                              sharedbox-admin: a signed request from another machine (restart, alert)
+  emergency                            sharedbox-health: an emergency here, to the main machine or the standby
+  standby                              sharedbox-admin: tell every machine which one can reach the owner's phone
   alert --test                         send a test alert the way a real one goes
   maintenance [on|off] [--machine NAME] [--hours N] [--why W]
                                        planned work on this machine, or on NAME (one that can't say so itself, e.g.
@@ -69,6 +71,8 @@ MAINT_PEERS_JSON = os.path.join(STATE, "maintenance-peers.json")  # marks the ot
 MAINT_OTHERS_JSON = os.path.join(STATE, "maintenance-others.json")  # marks set here about other machines (public)
 MAINT_VIEW_JSON = os.path.join(STATE, "maintenance-view.json")  # {machine: until} quiet now (net-guard reads it)
 ALERTS = os.path.join(STATE, "alerts")
+CARD = "/etc/sharedbox/emergency/telegram.json"  # lib/sbemergency.py: only on the standby
+PHONE_BACK_S = 300  # back this long before the message about it says so
 LKG = os.path.join(STATE, "last-good")          # 0700: the last known good network/ssh/firewall config
 GENERIC_DIR = "/boot/treehouse"
 BOOT_OK_FLAG = "/run/treehouse-boot-ok"
@@ -879,8 +883,15 @@ def deliver_once(cfg, recd, title, text, about, forward=True, background=False):
         if r.get("ok"):
             log(f"alert: {title} -> {main}")
             return [f"relay:{main}"]
+    if forward and main != name and recd["level"] == "critical":   # the main machine didn't take it
+        r = phone(cfg, recd, title, text, about)
+        if r.get("ok"):
+            log(f"alert: {title} -> the owner's phone, from {r['from']}")
+            return [f"phone:{r['from']}"]
     where = []
     pw = owner_pw(cfg)
+    if pw is not None and recd.get("kind") == "back" and sb.problem_agent(cfg):
+        return close_down_messages(pw.pw_name, about)
     if pw is not None:
         try:
             import sbmsg
@@ -901,6 +912,73 @@ def deliver_once(cfg, recd, title, text, about, forward=True, background=False):
             warn(f"alert email failed: {e!r}")
     log(f"alert: {title} -> {', '.join(where) or 'log only'}")
     return where
+
+
+PHONE_KINDS = ("down", "overdue", "health")
+
+
+def phone(cfg, recd, title, text, about):
+    """Have the standby (lib/sbemergency.py) send the owner's phone one message about this, once per outage."""
+    import sbemergency
+    name = me(cfg)
+    to = sbemergency.standby(cfg, main_machine(cfg) == name)
+    if not to or to == about and recd.get("kind") != "health" or recd.get("kind") not in PHONE_KINDS:
+        return {"ok": False}
+    if to == name:
+        r = phone_say(cfg, recd["kind"], title, text, about)
+    else:
+        r = ask(cfg, to, "alert", dict(recd, title=title, text=text, phone=True), timeout=45)
+    if not r.get("ok"):
+        warn(f"alert: {to} couldn't reach the owner's phone: {r.get('error')}")
+    return dict(r, **{"from": to})
+
+
+def phone_say(cfg, kind, title, text, about):
+    import sbemergency
+    key = about if kind != "health" else f"{about} {title}"[:120]   # down or overdue: the same outage
+    if kind != "health":   # a phone gets what happened and what to do; the diagnosis is for the agent and the log
+        text = text.split("\n\n")[0] + "\n\nIt didn't come back by itself. Please check that it has power and network."
+    return sbemergency.Phone().say(key, f"{title}\n\n{text}")
+
+
+def close_down_messages(owner, about):
+    """The machine is back: the messages that said it was down are done, instead of one more message."""
+    import sbmsg
+    root = sbmsg.mail_root()
+    done = sbmsg.root_done(owner, root)
+    over = []
+    for m in sbmsg.list_dir(os.path.join(root, owner)):
+        b = m.get("brief") if isinstance(m.get("brief"), dict) else {}
+        if m["id"] not in done and m.get("from") == sbmsg.SYSTEM_SENDER and b.get("via") == "sharedbox-recovery" \
+                and b.get("machine") == about:
+            over.append(m["id"])
+    if over:
+        sbmsg.mark_done(owner, over[:200], root=root)
+    return ["closed"]
+
+
+def cmd_standby(cfg, a):
+    """For sharedbox-admin, after the setting changed: tell every machine now. Prints who doesn't know yet."""
+    import sbemergency
+    if main_machine(cfg) != me(cfg):
+        print(json.dumps({"ok": False, "error": "Only the main machine chooses it."}))
+        return
+    print(json.dumps(dict(sbemergency.push(cfg, me(cfg), lambda p, op, args: ask(cfg, p, op, args), force=True), ok=True)))
+
+
+def cmd_emergency(cfg, a):
+    """stdin: {"id", "title", "text"} from this machine's hourly check: an emergency goes where the owner looks, the
+    main machine's inbox, else the standby. Exit 1 when neither took it (the check then tells this machine's inbox)."""
+    req = rec.parse_json(sys.stdin.read(65536), {}) or {}
+    main = main_machine(cfg)
+    if not main or main == me(cfg) or not req.get("title"):
+        sys.exit(1)
+    recd = {"id": str(req.get("id") or "")[:100], "ts": int(time.time()), "kind": "health", "level": "critical",
+            "title": str(req["title"])[:200], "text": str(req.get("text") or "")[:3000], "from": me(cfg), "about": me(cfg)}
+    if ask(cfg, main, "alert", dict(recd, inbox_only=True), timeout=20).get("ok") \
+            or phone(cfg, recd, recd["title"], recd["text"], me(cfg)).get("ok"):
+        return
+    sys.exit(1)
 
 
 def t3_alert(pw, background=False):
@@ -2489,6 +2567,9 @@ def cmd_watch(cfg, a):
             pass
         return
     now = time.time()
+    if os.path.exists(CARD):
+        import sbemergency
+        sbemergency.expire(now)
     if nixos():   # heal's timer isn't on there (nothing to heal by hand), this one is
         housekeeping(cfg, now)
     bx = boxes(cfg)
@@ -2496,6 +2577,9 @@ def cmd_watch(cfg, a):
     if len(bx) < 2 or name not in bx:
         return
     st = read_json(WATCH_JSON)
+    if main_machine(cfg) == name:
+        import sbemergency
+        sbemergency.push(cfg, name, lambda peer, op, args: ask(cfg, peer, op, args), now)
     ts = tailscale_peers(bx)
     online = {n for n in bx if (ts.get(n) or {}).get("online")} | {name}
     marks = peer_marks(cfg, now)
@@ -2570,6 +2654,10 @@ def cmd_watch(cfg, a):
             p["maint_done"] = m["at"]
             event("maintenance_over", peer=peer)
     write_json(WATCH_JSON, st)
+    if os.path.exists(CARD):   # this machine is the standby
+        import sbemergency
+        sbemergency.Phone().tick({n for n in online if n != name
+                                  and now - int((st.get(n) or {}).get("online_since") or now) >= PHONE_BACK_S})
 
 
 def diag_text(cfg, peer, diag, name):
@@ -2630,6 +2718,11 @@ def cmd_peer_op(cfg, a):
         about = about if about in boxes(cfg) else frm
         title = re.sub(r"[\x00-\x1f]", " ", str(args.get("title") or ""))[:200]
         text = re.sub(r"[\x00-\x08\x0b-\x1f]", " ", str(args.get("text") or ""))[:6000]
+        if args.get("phone") is True:   # the main machine is dead and this one can reach the owner's phone
+            kind = str(args.get("kind") or "")
+            print(json.dumps(phone_say(cfg, kind, rec.defang(title), rec.defang(text), about) if kind in PHONE_KINDS
+                             else {"ok": False, "error": "bad request"}))
+            return
         if not relay_allowed(frm):
             print(json.dumps({"ok": False, "error": "too many alerts from this machine this hour"}))
             return
@@ -2639,6 +2732,12 @@ def cmd_peer_op(cfg, a):
         where = alert(cfg, str(args.get("kind") or "relay")[:40], title, text, level=level, about=about, aid=aid,
                       relay=False, frm=frm, inbox_only=args.get("inbox_only") is True)
         print(json.dumps({"ok": True, "where": where}))
+    elif op == "standby":
+        if frm != main_machine(cfg):
+            print(json.dumps({"ok": False, "error": "only the main machine chooses the standby"}))
+            return
+        import sbemergency
+        print(json.dumps(sbemergency.take(cfg, me(cfg), args)))
     elif op == "recovery-status":
         upd = read_json(os.path.join(STATE_DIR, "update.json"))
         gate = read_json(UPDATE_GATE_JSON)
@@ -2775,6 +2874,8 @@ def main():
     x.add_argument("cmd", nargs=argparse.REMAINDER)
     x.set_defaults(fn=cmd_ssh)
     s.add_parser("peer-op").set_defaults(fn=cmd_peer_op)
+    s.add_parser("emergency").set_defaults(fn=cmd_emergency)
+    s.add_parser("standby").set_defaults(fn=cmd_standby)
     x = s.add_parser("maintenance")
     x.add_argument("op", nargs="?", choices=("on", "off", "status"), default="status")
     x.add_argument("--machine", default="", help="another machine (one that can't announce it, e.g. being reinstalled)")

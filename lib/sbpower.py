@@ -43,7 +43,7 @@ SKEW = 120                             # a request older (or newer) than this is
 OPS = ("status", "off", "wake", "hold", "main-check", "take-main",  # main-check, take-main: sbfed hand-over
        "record",  # this machine's full record (lib/sbrecord.py): only for root on another machine
        "backup",  # automatic backups (lib/sbbackupauto.py): room here, keeping that machine's backups, its password
-       "restart", "alert", "recovery-status", "maintenance")  # remote recovery (sharedbox-recovery peer-op)
+       "restart", "alert", "recovery-status", "maintenance", "standby")  # remote recovery (sharedbox-recovery peer-op)
 OFF_DELAY_S = 15                       # the machine powers off this long after saying yes, so the answer gets out
 HOLD_MAX_DAYS = 90
 MAC_RE = re.compile(r"[0-9a-f]{2}(:[0-9a-f]{2}){5}")

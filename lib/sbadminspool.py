@@ -458,7 +458,7 @@ def handle_peer_power(cfg, rid, req):
             at = now
         power_note_hold(box, min(at, now), by)
         return {"ok": True}
-    if op in ("restart", "alert", "recovery-status", "maintenance"):  # remote recovery: restarts one at a time,
+    if op in ("restart", "alert", "recovery-status", "maintenance", "standby"):  # remote recovery: restarts one at a time,
         # alerts relayed, planned-maintenance marks
         try:
             r = subprocess.run([os.path.join(sb.LIB_DIR, "sharedbox-recovery"), "peer-op"], capture_output=True,
