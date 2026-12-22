@@ -342,7 +342,9 @@ class Shim(Case):
         os.symlink(SHIM, d + "/nix")
         inside = ["develop", "-c", "npm", "run", "build"]     # someone's own command: never started twice
         for lost, rc, runs, args in (("yes", 1, 2, ["build", ".#x"]), ("no", 1, 1, ["build", ".#x"]),
-                                     ("yes", 0, 1, ["build", ".#x"]), ("yes", 1, 1, inside)):
+                                     ("yes", 0, 1, ["build", ".#x"]), ("yes", 1, 1, inside),
+                                     ("yes", 1, 2, ["-L", "build", "--argstr", "run", "x"]), ("yes", 1, 2, ["flake", "check"]),
+                                     ("yes", 1, 1, ["flake", "update"])):
             write(n, "")
             write(jobs, '{"jobs": [], "lost": {}, "dropped": 0}')
             write(self.home + "/real/nix", f"""#!/bin/sh

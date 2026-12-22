@@ -12,7 +12,14 @@ done; unset IFS
 if [ "$n" = nix ]; then
   # Nix moves builds itself (sharedbox-nix-hook). When the machine a build ran on vanished and no other had room, Nix can
   # only fail: the same command again builds here, since that machine isn't asked for a while.
-  case " $* " in *" develop "*|*" run "*|*" shell "*) exec "$real" "$@" ;; *" build "*|*" flake check "*) ;; *) exec "$real" "$@" ;; esac
+  # The subcommand is the first word that is one: `nix develop -c npm run build` is somebody's own command, not a build.
+  again=
+  for a in "$@"; do case $a in
+    build) again=1; break ;;
+    flake) case " $* " in *" flake check "*) again=1 ;; esac; break ;;
+    develop|run|shell|eval|store|profile|print-dev-env|copy|fmt|repl|search|log|path-info) break ;;
+  esac; done
+  [ -n "$again" ] || exec "$real" "$@"
   t0=$(date +%s); "$real" "$@"; rc=$?
   J=${TREEHOUSE_NIX_JOBS:-/run/treehouse/nix-jobs.json}
   t=$(sed -n 's/.*"dropped": \([0-9]*\).*/\1/p' "$J" 2>/dev/null)
