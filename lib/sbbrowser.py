@@ -49,6 +49,7 @@ ROOM = 3.0             # free (speed-weighted) cores on the other machine
 RTT_MS = 5.0           # a slower or jumpier link (Wi-Fi) makes tests slower than a full machine does
 FILE_MAX = 256 << 20
 KIT_DAYS = 14
+FULL = "enough browsers run there"
 KITS = ".cache/treehouse/browsers"
 SERVE = os.environ.get("TREEHOUSE_BROWSER_SERVE") or "/usr/lib/sharedbox/sharedbox-browser"   # (the variable: tests)
 HEAD = struct.Struct(">cIQ")      # kind, connection, length
@@ -457,7 +458,8 @@ class Near:
         if kind != b"R":
             self.stop()
             why = json.loads(body).get("why") if kind == b"N" else "an odd answer"
-            self.store.update(lambda d: ((d.get("kits") or {}).get(self.row["name"]) or {}).pop(self.key, None))
+            if why != FULL:      # its copy is gone or old: made again
+                self.store.update(lambda d: ((d.get("kits") or {}).get(self.row["name"]) or {}).pop(self.key, None))
             self.store.away(self.row["name"], why)
             raise No(f"{self.row['name']}: {why}")
         # from here on the browser is there: nothing of the test runner's was read before this line
@@ -644,7 +646,7 @@ def main_serve():
         except OSError:
             os.close(lock)
     else:
-        say_no("enough browsers run there")
+        say_no(FULL)
     fd = os.memfd_create("browser", 0)
     os.write(fd, json.dumps(dict(h, files=[f.decode("latin-1") for f in files])).encode())
     os.set_inheritable(fd, True)
@@ -890,7 +892,8 @@ def link_ms(argv):
 def prepare(exe, name, dest, home):
     """The browser and the account's fonts on that machine, and whether it is worth using. The record to keep."""
     k, argv = kit(exe, home), [*ssh(home), dest]
-    r = subprocess.run([*argv, f"exec {shlex.quote(SERVE)} ready {k['key']}"], capture_output=True, text=True, timeout=60)
+    r = subprocess.run([*argv, f"exec {shlex.quote(SERVE)} ready {k['key']}"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                       timeout=60)
     try:
         d = json.loads(r.stdout)
     except ValueError:
