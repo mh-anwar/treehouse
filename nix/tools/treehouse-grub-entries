@@ -23,6 +23,12 @@ names one of these (treehouse-convert next-boot). Promoted, it picks the default
 current one is recorded bad), 2 or not counted -> the last good one, 3 -> the old system's normal entry
 (treehouse-nixos-previous), 4 -> the old system's rescue stage. The choice comes last in the file, after every entry.
 
+With ownMenu (converted.ownBootMenu, once the old system is on its way out: docs/nixos.md 7.2) it also writes the menu
+itself, /boot/grub/grub.cfg, with the boot counter in it, and the third stage is the rescue system: 1 the current
+version, 2 the last good one, 3 the rescue system (30 minutes, then it restarts), 4 the last good one again. The old
+system's grub.cfg is kept next to it and goes back when ownMenu is turned off. GRUB itself (what the disk's first
+sectors load, and its modules in /boot/grub/i386-pc) is not touched.
+
 GRUB's `fallback` only takes entry numbers, never ids, so nothing relies on it: every `linux` and `initrd` line
 reboots when it fails (the counter then moves on; a one-time boot lands in the old system). Every entry passes the
 counter on (treehouse.try=, treehouse.once=) so the booted system knows how it was chosen.
@@ -31,6 +37,8 @@ GRUB reads ext4 without its journal, so after writing, the journal is flushed to
 anything the old entries named is deleted.
 """
 import argparse
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -257,11 +265,13 @@ def render(cfg, sel, plan_files):
     root = f"search --no-floppy --fs-uuid --set=root {uuid}"
     promo = promoted(cfg)
     L = ["# treehouse: NixOS's boot entries. Rewritten at every switch by treehouse-grub-entries; do not edit.",
-         "# The old system's grub.cfg sources this file (its /etc/grub.d/43_treehouse-nixos; docs/nixos.md 7.1).",
+         "# /boot/grub/grub.cfg sources this file (docs/nixos.md 7.1).",
          f"# promoted: {'yes' if promo else 'no (NixOS boots only when next_entry names it)'}", ""]
     good = sel["good"]
     has_fallback = bool(good) and good != sel["default"]
     how = "treehouse.try=${th_try} treehouse.once=${boot_once}"
+    if cfg.get("ownMenu"):    # which GRUB and which disk started this boot (treehouse-grub-disk)
+        how += " treehouse.loader=${th_loader} treehouse.disk=${th_disk}"
 
     def body(kernel, opts, initrds):
         # GRUB's fallback can't name ids: a load that fails reboots (the counter moves on; a one-time boot lands in
@@ -292,6 +302,12 @@ def render(cfg, sel, plan_files):
                  "--id treehouse-nixos-rescue {")
         L.extend(body(f"{d}/rescue/bzImage", f"{rescue['cmdline']} {how}", [f"{d}/rescue/initrd"]))
     prev = cfg.get("previous")
+    core = os.path.join(cfg["bootMount"], cfg["dir"].strip("/"), "loader", "core.img")
+    if cfg.get("ownMenu") and os.path.exists(core):
+        # NixOS's own GRUB, started from the one on the disk: only ever for one boot (treehouse-grub-disk test)
+        L += ["menuentry 'treehouse: try the new boot loader' --class os --id treehouse-nixos-loader-test {",
+              "\tinsmod multiboot", "\tinsmod ext2", f"\t{root}",
+              f"\tif multiboot {d}/loader/core.img; then true; else reboot; fi", "}"]
     if prev:
         L.append(f"menuentry {grub_quote(prev.get('title') or 'previous system (before NixOS)')} --class os "
                  "--id treehouse-nixos-previous {")
@@ -308,10 +324,94 @@ def render(cfg, sel, plan_files):
               f'  if [ -z "${{th_try}}" ]; then set default="{second}"',
               f'  elif [ "${{th_try}}" = 1 ]; then set default="{first}"',
               f'  elif [ "${{th_try}}" = 2 ]; then set default="{second}"']
-        if prev:
+        if cfg.get("ownMenu"):
+            L += [f'  elif [ "${{th_try}}" = 3 ]; then set default="{"treehouse-nixos-rescue" if rescue else second}"',
+                  f'  else set default="{second}"']
+        elif prev:
             L.append('  elif [ "${th_try}" = 3 ]; then set default="treehouse-nixos-previous"')
         L += ["  fi", "fi"]
     return "\n".join(L) + "\n"
+
+
+MENU_MARK = "# treehouse: this boot menu is written by NixOS"
+
+
+def menu(cfg):
+    """grub.cfg of a machine whose boot menu is NixOS's: the one-time entry, the boot counter, then entries.cfg. Every
+    way through it ends in an entry that boots or restarts by itself; it never waits for a key."""
+    d = "/" + cfg["dir"].strip("/")
+    rescue = cfg.get("rescue")
+    L = [MENU_MARK + " (treehouse-grub-entries; docs/nixos.md 7.2); do not edit",
+         "insmod part_gpt", "insmod part_msdos", "insmod ext2",
+         'set th_boot="${root}"',
+         f"search --no-floppy --fs-uuid --set=th_boot {cfg['bootUuid']}",
+         'set th_env="(${th_boot})/grub/grubenv"',
+         "probe --set=th_disk --part-uuid (hd0,1)",
+         "set default=0", "set timeout_style=menu", "set timeout=3",
+         'if [ -s "${th_env}" ]; then',
+         '  load_env -f "${th_env}" next_entry th_try',
+         '  if [ -n "${next_entry}" ]; then',
+         '    set default="${next_entry}"', "    set next_entry=", '    save_env -f "${th_env}" next_entry',
+         "    set boot_once=true",
+         '  elif [ "${th_try}" = 1 ]; then set th_try=2',
+         '  elif [ "${th_try}" = 2 ]; then set th_try=3',
+         '  elif [ "${th_try}" = 3 ]; then set th_try=4',
+         "  else set th_try=1", "  fi",
+         '  if [ -z "${boot_once}" ]; then save_env -f "${th_env}" th_try; fi',
+         "fi",
+         f'if [ -f "(${{th_boot}}){d}/grub/entries.cfg" ]; then source "(${{th_boot}}){d}/grub/entries.cfg"; fi']
+    # when entries.cfg is gone these are the first ones, so `default=0` is the rescue system
+    if rescue:
+        L += ["menuentry 'treehouse rescue (nothing else could be read)' --class os --id treehouse-last-rescue {",
+              f"\tif linux (${{th_boot}}){d}/rescue/bzImage {rescue['cmdline']}; then true; else reboot; fi",
+              f"\tif initrd (${{th_boot}}){d}/rescue/initrd; then true; else reboot; fi", "}"]
+    L += ["menuentry 'Restart' --class os --id treehouse-restart {", "\treboot", "}"]
+    return "\n".join(L) + "\n"
+
+
+def write_checked(path, text, check):
+    """text into path: whole or not at all, and only when GRUB can parse it."""
+    new = path + ".new"
+    with open(new, "w") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    if check and os.path.exists(check):
+        r = subprocess.run([check, new], capture_output=True, text=True)
+        if r.returncode != 0:
+            os.unlink(new)
+            die(f"the new {os.path.basename(path)} doesn't parse ({r.stdout.strip()} {r.stderr.strip()}); the old one stays")
+    os.replace(new, path)
+    fd = os.open(os.path.dirname(path), os.O_RDONLY)
+    os.fsync(fd)
+    os.close(fd)
+
+
+def install_menu(cfg):
+    """/boot/grub/grub.cfg: ours with ownMenu (the old system's is kept), the old system's again without it."""
+    path = os.path.join(cfg["bootMount"], "grub", "grub.cfg")
+    old = path + ".old-system"
+    mine = read(path).startswith(MENU_MARK)
+    if cfg.get("ownMenu"):
+        if not mine and os.path.exists(path):
+            copy_verified(path, old)
+        settle(cfg)
+        if read(path) != menu(cfg):
+            write_checked(path, menu(cfg), cfg.get("grubScriptCheck"))
+            say(f"{path} is NixOS's own")
+    elif mine and os.path.exists(old):
+        copy_verified(old, path)
+        say(f"{path} is the old system's again")
+
+
+@contextlib.contextmanager
+def one_at_a_time(cfg):
+    """A switch and the steps after a boot (blessing it, recording a bad version) may both write the menu: the second
+    waits for the first, then looks at the versions afresh."""
+    os.makedirs(cfg["stateDir"], exist_ok=True)
+    with open(os.path.join(cfg["stateDir"], "grub-entries.lock"), "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
 
 
 def install(cfg, toplevel=None, dry=False):
@@ -319,6 +419,8 @@ def install(cfg, toplevel=None, dry=False):
     if not cfg.get("allowNotMounted") and not boot_is_right(cfg):
         die(f"{boot} isn't the boot partition (UUID {cfg['bootUuid']}) or isn't mounted: NixOS's boot entries "
             "are only written there")
+    if cfg.get("ownMenu") and not promoted(cfg):
+        die("the boot menu can't be NixOS's own before NixOS is promoted (treehouse-convert promote)")
     top = os.path.join(boot, cfg["dir"].strip("/"))
     kdir, gdir, rdir = (os.path.join(top, x) for x in ("kernels", "grub", "rescue"))
     sel = build(cfg, toplevel)
@@ -360,7 +462,7 @@ def install(cfg, toplevel=None, dry=False):
             if not drop:
                 need = (new_bytes(systems) + reserve - free_bytes(boot)) // MB + 1
                 die(f"not enough room on {boot}: {need} MB more are needed for the current version, the last good "
-                    f"one and the rescue system while keeping {reserve // MB} MB free for the old system")
+                    f"one and the rescue system while keeping {reserve // MB} MB free")
             systems.remove(drop)
             say(f"not enough room on {boot}: leaving out {drop}")
         per_system = {s: per_system[s] for s in systems}
@@ -390,21 +492,9 @@ def install(cfg, toplevel=None, dry=False):
                 copy_verified(src, os.path.join(rdir, nme))
             with open(os.path.join(rdir, "source"), "w") as f:
                 f.write(rescue_src)
-        new = os.path.join(gdir, "entries.cfg.new")
-        with open(new, "w") as f:
-            f.write(text)
-            f.flush()
-            os.fsync(f.fileno())
-        check = cfg.get("grubScriptCheck")
-        if check and os.path.exists(check):
-            r = subprocess.run([check, new], capture_output=True, text=True)
-            if r.returncode != 0:
-                os.unlink(new)
-                die(f"the new entries.cfg doesn't parse ({r.stdout.strip()} {r.stderr.strip()}); the old one stays")
-        os.replace(new, os.path.join(gdir, "entries.cfg"))
-        fd = os.open(gdir, os.O_RDONLY)
-        os.fsync(fd)
-        os.close(fd)
+        write_checked(os.path.join(gdir, "entries.cfg"), text, cfg.get("grubScriptCheck"))
+        settle(cfg)
+        install_menu(cfg)
         settle(cfg)
         # only now: files no entry names any more
         for nme in os.listdir(kdir):
@@ -430,7 +520,8 @@ def main():
     a = ap.parse_args()
     with open(a.config) as f:
         cfg = json.load(f)
-    install(cfg, a.toplevel, dry=a.dry_run)
+    with contextlib.nullcontext() if a.dry_run else one_at_a_time(cfg):
+        install(cfg, a.toplevel, dry=a.dry_run)
     return 0
 
 

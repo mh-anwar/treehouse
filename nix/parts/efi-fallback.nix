@@ -8,7 +8,8 @@
 #  - at every switch, after `bootctl`: systemd-boot is copied to the removable path (treehouse-efi-fallback);
 #  - at every boot: the same (the old system, booted from the menu, may have put its own loader back), then a
 #    firmware entry for \EFI\systemd\systemd-boot*.efi on this ESP when there is none, first in the boot order,
-#    and never behind an entry for the old system's loader (what shim's fbx64.efi adds when it runs).
+#    and never behind an entry for the old system's loader (what shim's fbx64.efi adds when it runs); then a second
+#    entry for the copy, so a firmware that can't read the first file starts the copy.
 # Only where NixOS owns the firmware's boot entries (boot.loader.efi.canTouchEfiVariables): a machine moved in
 # place gets it at `promote`; before that the old system stays the default and keeps the removable path.
 let

@@ -2,12 +2,18 @@
 /boot (nix/tools/treehouse-grub-entries), and treehouse-convert's BIOS helpers. No root, no GRUB needed (entries
 are parsed with grub-script-check when it is installed)."""
 from importlib.machinery import SourceFileLoader
+import fcntl
 import importlib.util
+import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
+import sys
 import tempfile
+import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -24,6 +30,8 @@ def load(name):
 
 ge = load("treehouse-grub-entries")
 conv = load("treehouse-convert")
+gd = load("treehouse-grub-disk")
+gd_booted_by = gd.booted_by
 GRUB_SCRIPT_CHECK = shutil.which("grub-script-check")
 
 
@@ -253,6 +261,143 @@ class Entries(unittest.TestCase):
             ge.install(self.cfg)
             r = subprocess.run([GRUB_SCRIPT_CHECK, str(self.boot / "nixos" / "grub" / "entries.cfg")])
             self.assertEqual(r.returncode, 0)
+
+
+    def own_menu(self):
+        self.cfg.update(promoted=True, ownMenu=True, previous=None)
+        (self.boot / "grub").mkdir(exist_ok=True)
+        (self.boot / "grub" / "grub.cfg").write_text("old menu")
+        ge.install(self.cfg)
+
+    def test_own_menu_replaces_the_old_systems_and_gives_it_back(self):
+        self.three()
+        self.own_menu()
+        cfg = self.boot / "grub" / "grub.cfg"
+        self.assertTrue(cfg.read_text().startswith(ge.MENU_MARK))
+        ge.install(self.cfg)
+        self.assertEqual((self.boot / "grub" / "grub.cfg.old-system").read_text(), "old menu")
+        self.assertIn('elif [ "${th_try}" = 3 ]; then set default="treehouse-nixos-rescue"', self.text())
+        self.assertIn('else set default="treehouse-nixos-fallback"', self.text())
+        self.assertNotIn("loader-test", self.text())
+        self.cfg["ownMenu"] = False
+        ge.install(self.cfg)
+        self.assertEqual(cfg.read_text(), "old menu")
+
+    def test_two_at_once_take_turns(self):
+        """A switch right after a boot met the boot's own rewrite: both used entries.cfg.new, and the switch failed."""
+        self.three()
+        conf = Path(self.tmp) / "cfg.json"
+        conf.write_text(json.dumps(self.cfg))
+        with patch.object(sys, "argv", ["x", "--config", str(conf)]):
+            second = threading.Thread(target=ge.main)
+            with open(self.state / "grub-entries.lock", "w") as f:
+                fcntl.flock(f, fcntl.LOCK_EX)
+                second.start()
+                second.join(0.5)
+                self.assertTrue(second.is_alive())
+                self.assertFalse((self.boot / "nixos").exists())
+            second.join(20)
+        self.assertIn("--id treehouse-nixos {", self.text())
+
+    def test_own_menu_waits_for_promotion(self):
+        self.three()
+        self.cfg.update(ownMenu=True, promoted=False)
+        with self.assertRaises(SystemExit):
+            ge.install(self.cfg)
+        self.assertFalse((self.boot / "nixos").exists())
+
+    @unittest.skipUnless(GRUB_SCRIPT_CHECK, "grub-script-check not installed")
+    def test_own_menu_parses(self):
+        self.three()
+        self.own_menu()
+        self.assertEqual(subprocess.run([GRUB_SCRIPT_CHECK, str(self.boot / "grub" / "grub.cfg")]).returncode, 0)
+
+
+class GrubOnTheDisk(unittest.TestCase):
+    """treehouse-grub-disk: the bytes it writes, on a file laid out like a disk whose GRUB is another system's."""
+    START, SIZE = 2048, 2048
+
+    def core(self, sectors, fill):
+        return bytearray(fill * 500) + struct.pack("<QHH", 2, sectors - 1, 0x820) + fill * (512 * (sectors - 1) - 100)
+
+    def setUp(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        self.disk, self.grub = tmp / "disk", tmp / "grub"
+        self.boot_img = bytearray(b"\xeb\x63" + b"NEW GRUB".ljust(508, b"n") + b"\x55\xaa")
+        old_first = bytearray(b"\xeb\x63" + b"OLD GRUB".ljust(508, b"o") + b"\x55\xaa")
+        struct.pack_into("<Q", old_first, gd.KERNEL_SECTOR, self.START)
+        self.old_core = gd.patched_core(bytes(self.core(117, b"O")), self.START)
+        d = bytearray(4 * 1024 * 1024)
+        d[:512] = old_first
+        d[self.START * 512:self.START * 512 + len(self.old_core)] = self.old_core
+        d[4096 * 512:] = b"P" * (len(d) - 4096 * 512)
+        self.disk.write_bytes(d)
+        self.before = bytes(d)
+        (self.grub / "lib/grub/i386-pc").mkdir(parents=True)
+        (self.grub / "lib/grub/i386-pc/boot.img").write_bytes(self.boot_img)
+        (tmp / "boot/nixos/loader").mkdir(parents=True)
+        self.new = bytes(self.core(212, b"N"))
+        (tmp / "boot/nixos/loader/core.img").write_bytes(self.new)
+        info = {"disk": str(self.disk), "start": self.START, "size": self.SIZE, "part": "p", "id": "i"}
+        for name, value in {"GRUB": str(self.grub), "config": lambda: {"bootMount": str(tmp / "boot"), "dir": "nixos"},
+                            "disk_info": lambda d: info, "saved_sector": lambda i: str(tmp / "saved"),
+                            "booted_by": lambda: (self.via, "p")}.items():
+            p = patch.object(gd, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        self.via = gd.core_id(self.new)
+        self.arg = SimpleNamespace(disk=str(self.disk))
+
+    def test_write_goes_beside_the_old_one_and_undo_gives_the_first_sector_back(self):
+        gd.cmd_write(self.arg)
+        d = self.disk.read_bytes()
+        at = struct.unpack_from("<Q", d, gd.KERNEL_SECTOR)[0]
+        self.assertEqual(at, self.START + self.SIZE // 2)
+        self.assertEqual(struct.unpack_from("<QHH", d, at * 512 + gd.BLOCKLIST), (at + 1, len(self.new) // 512, 0x820))
+        self.assertEqual(d[(at + 1) * 512:(at + 1) * 512 + len(self.new) - 512], self.new[512:])
+        # everything else is as it was: the signature and partition table, the old GRUB, the partitions behind it
+        self.assertEqual(d[gd.KEEP_FROM:at * 512], self.before[gd.KEEP_FROM:at * 512])
+        self.assertEqual(d[4096 * 512:], self.before[4096 * 512:])
+        gd.cmd_write(self.arg)       # there already: nothing happens
+        self.assertEqual(self.disk.read_bytes(), d)
+        gd.cmd_undo(self.arg)
+        self.assertEqual(self.disk.read_bytes()[:at * 512], self.before[:at * 512])
+
+    def test_the_way_back_is_on_the_disk_before_the_disk_changes(self):
+        """A power cut right after the switch lost the saved sector: its folder entry was still only in memory."""
+        steps, write = [], gd.pwrite
+        with patch.object(gd, "fsync_dir", lambda p: steps.append(("saved", (Path(p) / "saved").exists()))), \
+                patch.object(gd, "pwrite", lambda fd, at, data: (steps.append(at), write(fd, at, data))):
+            gd.cmd_write(self.arg)
+        self.assertEqual(steps, [("saved", True), self.START + self.SIZE // 2, 0])
+
+    def test_a_newer_one_goes_into_the_other_half_and_undo_still_finds_the_first(self):
+        gd.cmd_write(self.arg)
+        self.assertEqual(gd.slots(2048, 2048, 3072, 213, 214), 2048)
+
+    def test_not_written_unless_this_boot_came_through_it(self):
+        self.via = ""
+        with self.assertRaises(SystemExit):
+            gd.cmd_write(self.arg)
+        self.assertEqual(self.disk.read_bytes(), self.before)
+
+    def test_refuses_what_it_does_not_know(self):
+        for change in (lambda d: d.__setitem__(slice(2, 10), b"SOMELOAD"),                       # not GRUB
+                       lambda d: struct.pack_into("<Q", d, gd.KERNEL_SECTOR, 63),               # not in the partition
+                       lambda d: d.__setitem__(slice(self.START * 512, self.START * 512 + 512), bytes(512))):   # no core there
+            d = bytearray(self.before)
+            change(d)
+            self.disk.write_bytes(d)
+            with self.assertRaises(SystemExit):
+                gd.cmd_write(self.arg)
+            self.assertEqual(self.disk.read_bytes(), bytes(d))
+        with self.assertRaises(SystemExit):
+            gd.slots(2048, 2048, 2048, 1100, 214)      # the old one reaches into the other half
+
+    def test_which_grub_started_this_boot(self):
+        self.assertEqual(gd_booted_by("init=/x treehouse.loader=ab12 treehouse.disk=C6B8-1"), ("ab12", "c6b8-1"))
+        self.assertEqual(gd_booted_by("init=/x treehouse.loader= treehouse.disk="), ("", ""))
 
 
 class ConvertBios(unittest.TestCase):

@@ -4,7 +4,8 @@
 #   treehouse-efi-fallback files ESP            systemd-boot on the EFI removable path (\EFI\BOOT\BOOTX64.EFI)
 #   treehouse-efi-fallback boot ESP [OLD]       the same, then a firmware entry for systemd-boot on this ESP
 #                                               when there is none, first in the boot order; an entry for the old
-#                                               system's loader OLD (/EFI/ubuntu/shimx64.efi) never ahead of it
+#                                               system's loader OLD (/EFI/ubuntu/shimx64.efi) never ahead of it;
+#                                               and a second entry, for the copy on the removable path, right after it
 #
 # A firmware that has no boot entry for this drive (another PC, a cleared NVRAM, a firmware update that dropped
 # its entries) starts the removable path. Until NixOS owns the firmware's boot entries (a machine moved in place,
@@ -150,5 +151,32 @@ if [ -n "$reorder" ]; then
   fi
 else
   say "firmware entry: Boot$mine, boot order ${order:-empty}"
+fi
+
+# ---------- the second firmware entry ----------
+# A firmware that can't load the first entry's file starts the next one in the boot order: the copy on the removable
+# path, so one damaged loader file doesn't stop the machine. Many firmwares list the drive by themselves (an entry
+# for this partition that names no file starts the removable path): then that one is it. Best effort, never an error.
+second_entries() {
+  efibootmgr -v 2>/dev/null | tr A-Z a-z | U="$partuuid" P="\\efi\\boot\\boot$arch.efi" awk '
+    /^boot[0-9a-f]{4}/ && index($0, ENVIRON["U"]) && (index($0, ENVIRON["P"]) || !index($0, ".efi")) {
+      print toupper(substr($1, 5, 4)) }'
+}
+order=$(efibootmgr 2>/dev/null | sed -n 's/^BootOrder: //p' | tr a-z A-Z)
+second=""
+if is_sdboot "$fb"; then
+  second=$(second_entries | head -1)
+  if [ -z "$second" ]; then
+    efibootmgr --create-only --disk "/dev/$disk" --part "$part" --label "treehouse NixOS (second copy)" \
+      --loader "$(printf '\\EFI\\BOOT\\BOOT%s.EFI' "$ARCH")" >/dev/null 2>&1
+    second=$(second_entries | head -1)
+    if [ -n "$second" ]; then say "second firmware entry: created Boot$second (the copy on the removable path)"
+    else say "couldn't create a second firmware entry"; fi
+  fi
+fi
+if [ -n "$second" ] && [ -z "$(pos "$second")" ]; then
+  new=$(printf '%s\n' "$order" | tr , '\n' | S="$second" M="$mine" awk '{ print } $0 == ENVIRON["M"] { print ENVIRON["S"] }' | grep . | paste -sd,)
+  if efibootmgr --bootorder "$new" >/dev/null 2>&1; then say "boot order: Boot$second after Boot$mine: $new"
+  else say "couldn't put Boot$second in the boot order"; fi
 fi
 exit $rc

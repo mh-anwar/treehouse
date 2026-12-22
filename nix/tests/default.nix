@@ -89,4 +89,4 @@ in
   vm-builders = import ./builders.nix { inherit self pkgs lib; };
   vm-backup = import ./backup.nix { inherit self pkgs lib; };
   vm-emergency = import ./emergency.nix { inherit self pkgs lib; };
-} // vm
+} // vm // import ./converted.nix { inherit self pkgs lib nixpkgs; }
