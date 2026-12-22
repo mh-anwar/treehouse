@@ -890,12 +890,19 @@ def warned_restart(cfg, cmd, uids, warn_s=5 * 60):
     rc = subprocess.run(cmd).returncode
     if rc != 0 or not uids:
         return rc
-    end = time.time() + warn_s - 30
-    while time.time() < end:
+    off = []
+
+    def call_off():
+        if not off:
+            off.append(subprocess.run(["/sbin/shutdown", "-c", "Not restarting now: an agent started working."]))
+    end = time.time() + warn_s
+    while time.time() < end - 40:
         time.sleep(20)
-        busy = sbbusy.reasons(cfg, set(uids))
+        # called off first, then the reason: finding that out takes a while. The last looks are the quick one only, or
+        # the answer would come after the restart
+        busy = sbbusy.reasons(cfg, set(uids), call_off) if time.time() < end - 100 else sbbusy.agents(set(uids), call_off)
         if busy:
-            subprocess.run(["/sbin/shutdown", "-c", "Not restarting now: an agent started working."])
+            call_off()
             return busy
     return rc
 

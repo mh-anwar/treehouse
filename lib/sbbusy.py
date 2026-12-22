@@ -31,9 +31,12 @@ def account(uid):
         return str(uid)
 
 
-def agents(uids):
-    """["ada: claude running node", ...]"""
+def agents(uids, found=None):
+    """["ada: claude running node", ...]. found() is called as soon as it is clear that there are any: naming what they
+    run takes seconds for each."""
     busy = sb.busy_agents(set(uids), seconds=SAMPLE_S)
+    if busy and found:
+        found()
     out = {f"{account(uid)}: {agent}" + (f" running {p}" if p and p != agent else "")
            for pid, (uid, agent) in busy.items() for p in [sb.busiest_program(pid)]}
     if not out:
@@ -114,11 +117,11 @@ def ssh_command(pids):
     return (min(below), procs[max(below)][1]) if below else None
 
 
-def reasons(cfg, uids=None):
-    """[why not now], [] when an install or a restart disturbs nobody. The cheap questions first."""
+def reasons(cfg, uids=None, found=None):
+    """[why not now], [] when an install or a restart disturbs nobody. The cheap questions first; found: see agents()."""
     if uids is None:
         uids = {uid for uid, _ in sb.limited_accounts(cfg).values()}
-    out = agents(uids) if uids else []
+    out = agents(uids, found) if uids else []
     if out or os.geteuid() != 0:
         return out
     try:

@@ -22,6 +22,7 @@ import json
 import os
 import pwd
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -33,6 +34,8 @@ import urllib.request
 sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", "/usr/lib/sharedbox"))
 import sbcommon as sb  # noqa: E402
 import sbbusy  # noqa: E402
+import sbdistro  # noqa: E402
+import sbrecovery  # noqa: E402
 
 STATUS = os.path.join(sb.STATE_DIR, "update.json")
 LOG = os.path.join(sb.STATE_DIR, "update.log")
@@ -374,6 +377,7 @@ def installed_commit(src, st):
 
 
 # ---------- NixOS: a new flake lock + treehouse-switch (docs/nixos.md section 6) ----------
+BEFORE_UPDATE = ".before-update"   # flake.lock as it was, while an update runs
 NIXOS_FLAKE = os.environ.get("TREEHOUSE_FLAKE", "/etc/nixos")
 UPSTREAM = "mh-anwar/treehouse"
 SWITCH_LAST = "/var/lib/treehouse/switch/last.json"   # treehouse-switch's own record of its last change
@@ -381,6 +385,26 @@ SWITCH_LAST = "/var/lib/treehouse/switch/last.json"   # treehouse-switch's own r
 
 def nixos():
     return os.path.exists("/etc/NIXOS")
+
+
+def running_commit():
+    """The treehouse commit the running system was built from (short), '' when it names none (a local change)."""
+    c = sbdistro.nixos_commit("/run/current-system")
+    return c if re.fullmatch(r"[0-9a-f]{7,40}", c) else ""
+
+
+def undo_cut_off(lockfile):
+    """An update that was cut off (a power cut, a kill) before its switch left the new version in flake.lock: put the old
+    lock back. One cut off after it only left the copy."""
+    before = lockfile + BEFORE_UPDATE
+    if not os.path.exists(before):
+        return
+    now = (nixos_input(sb.read_json(lockfile, {}) or {}, "treehouse").get("locked") or {}).get("rev", "")
+    if running_commit() and sbrecovery.same_commit(running_commit(), now):
+        os.remove(before)
+    else:
+        print("the last update was cut off before it was installed: starting again")
+        os.replace(before, lockfile)
 
 
 def nixos_lock(flake):
@@ -416,13 +440,16 @@ def remote_release_tags(repo, nightly):
 
 
 def note_wait(why, fix):
-    import sbrecovery
     sbrecovery.note_wait(sb.STATE_DIR, "update", why, fix, time.time())
 
 
 def clear_wait():
-    import sbrecovery
+    """The newest release runs here: nothing waits, and who installed it before this machine no longer matters."""
     sbrecovery.clear_wait(sb.STATE_DIR, "update")
+    try:
+        os.remove(sbrecovery.round_path(sb.STATE_DIR))
+    except OSError:
+        pass
 
 
 def hold(why, fix):
@@ -465,6 +492,7 @@ def nixos_update(cfg, auto, by):
         return
     flake = NIXOS_FLAKE
     lockfile = os.path.join(flake, "flake.lock")
+    undo_cut_off(lockfile)
     lock = nixos_lock(flake)
     th = nixos_input(lock, "treehouse")
     orig = th.get("original") or {}
@@ -486,13 +514,22 @@ def nixos_update(cfg, auto, by):
     # by the commit, not by what the last update recorded: someone may have switched to another one by hand since
     cur_tag = next((t for t, c in tags.items() if c == installed), "") or \
         (st.get("version") if st.get("commit_full") == installed else "") or ""
-    if installed == target:
+    if sbdistro.nixos_start_failed() and sbrecovery.same_commit(sbdistro.nixos_start_failed(), target):
+        status(checked=int(time.time()))
+        print(f"{tag} is installed, but it didn't start here: waiting for the next release")
+        return
+    running = running_commit()
+    if installed == target and (not running or sbrecovery.same_commit(running, target)):
         # also after someone put it right by hand: the machines after this one stop holding back
         status(state="done", checked=int(time.time()), commit=target[:12], commit_full=target, version=tag, broke="",
                failed_commit="", error="")
         clear_wait()
         print(f"already on {tag}")
         return
+    if installed == target:
+        print(f"{tag} is in the lock file, but this machine runs {running}: installing it")
+        installed = next((c for c in (st.get("commit_full") or "", *tags.values()) if sbrecovery.same_commit(c, running)), running)
+        cur_tag = next((t for t, c in tags.items() if c == installed), "")
     if cur_tag and nixos_version_key(cur_tag, True) and nixos_version_key(tag, True) <= nixos_version_key(cur_tag, True):
         status(checked=int(time.time()))
         print(f"{tag} doesn't follow the installed {cur_tag}; not installing it")
@@ -513,19 +550,16 @@ def nixos_update(cfg, auto, by):
             return hold(why, "The next stable release that has it goes on by itself.")
     if auto and not my_turn(target):
         return
-    old = None
-    if os.path.exists(lockfile):
-        with open(lockfile) as f:
-            old = f.read()
+    before = lockfile + BEFORE_UPDATE
+    if os.path.exists(lockfile):        # kept beside it until this update ends, however it ends
+        shutil.copy2(lockfile, before + ".tmp")
+        os.replace(before + ".tmp", before)
     began = int(time.time())
     status(state="running", started=began, by=by, error="", target=target[:12])   # the commit: what update-gate asks
 
     def restore():
-        if old is not None:   # the flake's pinned versions as they were (written atomically)
-            tmp = lockfile + ".restore"
-            with open(tmp, "w") as f:
-                f.write(old)
-            os.replace(tmp, lockfile)
+        if os.path.exists(before):
+            os.replace(before, lockfile)
 
     def fail(why, state="failed"):
         restore()
@@ -578,6 +612,8 @@ def nixos_update(cfg, auto, by):
         fail("the new version couldn't be built or switched to; this machine is as it was")
     status(state="done", finished=int(time.time()), commit=target[:12], commit_full=target, version=tag,
            subject=f"treehouse {tag}", broke="", failed_commit="")
+    if os.path.exists(before):
+        os.remove(before)
     clear_wait()
     sb.log_event("treehouse_updated", by, commit=tag)
     print(f"treehouse {tag} is running")

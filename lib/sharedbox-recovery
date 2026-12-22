@@ -1075,6 +1075,12 @@ def withdraw(cfg, why):
         event("restart_withdrawn", why=why)
 
 
+def updating():
+    """The nightly update runs. (`is-active` says no while a oneshot job works: it is "activating" then.)"""
+    return run(["systemctl", "show", "-p", "ActiveState", "--value", "sharedbox-autoupdate.service"], 20)[1].strip() in \
+        ("active", "activating", "reloading")
+
+
 def restart_gate(cfg, a):
     """Called by the janitor right before a scheduled restart. Exit 0: go ahead. Phases (--phase):
       wait      this machine's turn (stagger slot, an update in progress, the others' restarts), then the startup
@@ -1092,6 +1098,8 @@ def restart_gate(cfg, a):
     if phase == "withdraw":
         withdraw(cfg, why)
         sys.exit(0)
+    if phase == "announce" and updating():
+        refuse(cfg, "restart", "the treehouse update is running")
     if phase in ("announce", "all") and len(bx) > 1:
         # asked last, not before the wait: the machine before this one may have tried that version meanwhile
         bad = failed_elsewhere(cfg)
@@ -1123,8 +1131,9 @@ def restart_gate(cfg, a):
             time.sleep(target - now)
     deadline = time.time() + num(cfg, "RESTART_WAIT_MAX_MIN") * 60
     told = False
-    while not a.no_wait and run(["systemctl", "is-active", "-q", "sharedbox-autoupdate.service"], 20)[0] == 0 \
-            and time.time() < deadline:  # never restart in the middle of a treehouse update
+    while not a.no_wait and updating():  # never restart in the middle of a treehouse update
+        if time.time() > deadline:
+            refuse(cfg, "restart", "the treehouse update is still running")
         time.sleep(30)
     while len(bx) > 1 and not a.no_wait:
         verdict, reason = rec.restart_verdict(name, peer_states(cfg), time.time(),
@@ -1247,9 +1256,7 @@ def tell_waiting(cfg, now):
 
 
 UPDATE_GATE_JSON = os.path.join(STATE, "update-gate.json")  # this machine waiting for its turn (others see it)
-# this update so far, kept over the nights until this machine takes it or a newer one comes: {"target", "waited": the
-# machines it waited for, "held": one before it broke}
-UPDATE_ROUND_JSON = os.path.join(STATE, "update-round.json")
+UPDATE_ROUND_JSON = rec.round_path(STATE_DIR)
 STAGGER_WAIT_MAX_S = 90 * 60  # a slot further away than this isn't waited for (bounds the gate's run time)
 
 
@@ -1290,7 +1297,7 @@ def update_gate(cfg, a):
         while True:
             ts = tailscale_peers(bx)
             here = (ts.get("_self") or {}).get("online")
-            waits = []
+            waits, first = [], []
             for p in before:
                 if p in held:
                     continue
@@ -1307,8 +1314,14 @@ def update_gate(cfg, a):
                         refuse(cfg, "update", f"{p}: {reason}")
                     if verdict == "wait":
                         waits.append((p, reason))
+                    elif rec.same_commit((got.get("update") or {}).get("commit"), target):
+                        first.append(p)     # if it dies before this one has installed it too, that may be why
                 elif rec.silent_verdict(p in rnd["waited"], st, since) == "wait":
                     waits.append((p, "it doesn't answer, maybe because of this update"))
+            new = [p for p in [*first, *(p for p, _ in waits)] if p not in rnd["waited"]]
+            if new:
+                rnd["waited"] += new
+                write_json(UPDATE_ROUND_JSON, rnd)
             if not waits:
                 sys.exit(0)
             why = "; ".join(f"{p}: {reason}" for p, reason in waits)
@@ -1318,10 +1331,6 @@ def update_gate(cfg, a):
                 note_wait("update", why, f"Ask your agent to look at {p}, or to mark it as under maintenance: then the "
                                          "others go on.")
                 refuse(cfg, "update", f"not tonight: {why}")
-            new = [p for p, _ in waits if p not in rnd["waited"]]
-            if new:
-                rnd["waited"] += new
-                write_json(UPDATE_ROUND_JSON, rnd)
             if told != why:
                 log(f"waiting: {why}")
                 told = why
@@ -1379,11 +1388,9 @@ def cmd_update_gate(cfg, a):
     try:
         fail_open("update", update_gate, cfg, a)
     except SystemExit as e:
-        if e.code in (0, None):  # going ahead, whatever the reason: this machine holds nobody back any more
-            try:
-                os.remove(UPDATE_ROUND_JSON)
-            except OSError:
-                pass
+        rnd = read_json(UPDATE_ROUND_JSON)
+        if e.code in (0, None) and rnd.pop("held", None):  # going ahead: this machine holds nobody back any more
+            write_json(UPDATE_ROUND_JSON, rnd)
         raise
 
 

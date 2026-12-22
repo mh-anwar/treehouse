@@ -601,6 +601,12 @@ WAIT_AGAIN_S = 7 * 86400   # and of anything that still waits at most this often
 WAIT_OVER_S = 8 * 86400    # not noted again for this long: it is over (planned restarts come twice a week)
 
 
+def round_path(state_dir):
+    """This update so far, kept over the nights until it runs here or a newer one comes: {"target", "waited": the machines
+    that take it before this one, "held": one of them broke}."""
+    return os.path.join(state_dir, "recovery", "update-round.json")
+
+
 def waits_path(state_dir):
     return os.path.join(state_dir, "recovery", "waiting.json")
 

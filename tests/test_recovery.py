@@ -1061,12 +1061,14 @@ class Wiring(unittest.TestCase):
             held = os.path.join(d, "update-round.json")
             for code in (0, rec.REFUSE):
                 with open(held, "w") as f:
-                    f.write("{}")
+                    f.write('{"target": "abcdef123456", "waited": ["birchbox"], "held": true}')
                 with mock.patch.object(recovery, "UPDATE_ROUND_JSON", held), \
                         mock.patch.object(recovery, "update_gate", lambda cfg, a, c=code: sys.exit(c)), \
                         self.assertRaises(SystemExit):
                     recovery.cmd_update_gate({}, None)
-                self.assertEqual(os.path.exists(held), code != 0)
+                with open(held) as f:
+                    left = json.load(f)
+                self.assertEqual((left.get("held", False), left["waited"]), (code != 0, ["birchbox"]))
 
     def test_a_machine_marked_for_maintenance_skips_its_own_restart(self):
         import sbcommon as sb

@@ -53,7 +53,7 @@ class Fleet(unittest.TestCase):
         self.offline = {}      # name: seconds since 1970 it was last seen
         j = lambda f: os.path.join(self.tmp, f)  # noqa: E731
         for what in (mock.patch.multiple(recovery, STATE=self.tmp, STATE_DIR=self.tmp, UPDATE_GATE_JSON=j("gate.json"),
-                                         UPDATE_ROUND_JSON=j("round.json"), PEERS_JSON=j("peers.json"),
+                                         UPDATE_ROUND_JSON=rec.round_path(self.tmp), PEERS_JSON=j("peers.json"),
                                          WAITING_TOLD_JSON=j("told.json"), boot_time=lambda: 0, boxes=lambda cfg: dict(BOXES),
                                          me=lambda cfg: self.me, quiet_peers=lambda cfg, now=None: set(),
                                          event=lambda *a, **k: None, ask=self.ask, tailscale_peers=self.tailscale,
@@ -149,7 +149,6 @@ class Fleet(unittest.TestCase):
         self.now = T0 + 86400
         self.peers["birchbox"] = lambda t: {"update": {"state": "done", "commit": NEW[:12], "finished": T0 + 80000}}
         self.assertEqual(self.gate()[0], 0)
-        self.assertFalse(os.path.exists(os.path.join(self.tmp, "round.json")))
 
     def test_missing_from_its_own_list_is_noted(self):
         self.me = "elsewhere"
@@ -163,7 +162,7 @@ class Fleet(unittest.TestCase):
         self.assertEqual(self.gate()[0], rec.REFUSE)
         for ago, want in ((20 * MIN, rec.REFUSE), (9 * 3600, 0), (0, 0)):
             self.now = T0
-            os.remove(os.path.join(self.tmp, "round.json")) if os.path.exists(os.path.join(self.tmp, "round.json")) else None
+            shutil.rmtree(os.path.join(self.tmp, "recovery"), True)
             self.offline = {"birchbox": T0 - ago}
             if not ago:
                 self.offline, self.peers["birchbox"] = {}, lambda t: {"auto": False}
@@ -195,7 +194,8 @@ class Fleet(unittest.TestCase):
 
     # ---------- the updater with that gate ----------
 
-    def update(self, switch_rc=0, last=None, locked=NEW, new_packages=100, was=OLD, before=None, busy=lambda: []):
+    def update(self, switch_rc=0, last=None, locked=NEW, new_packages=100, was=OLD, before=None, busy=lambda: [],
+               running=None, killed=False, keep=False):
         """sharedbox-update --auto on this machine: (exit code, commands run, update.json)."""
         flake, ran = os.path.join(self.tmp, "flake"), []
         os.makedirs(flake, exist_ok=True)
@@ -204,8 +204,10 @@ class Fleet(unittest.TestCase):
         def write_lock(rev, day):
             sb.write_json(lock, {"nodes": {"treehouse": {"locked": {"rev": rev}}, "nixpkgs": {"locked": {
                 "repo": "nixpkgs", "owner": "NixOS", "lastModified": day}}}})
-        write_lock(was, 100)
-        sb.write_json(os.path.join(self.tmp, "update.json"), before or {})
+        self.runs = running or was
+        if not keep:            # keep: the next night, with what the last one left
+            write_lock(was, 100)
+            sb.write_json(os.path.join(self.tmp, "update.json"), before or {})
 
         def run(cmd, **kw):
             name, rc = os.path.basename(cmd[0]), 0
@@ -220,6 +222,7 @@ class Fleet(unittest.TestCase):
             elif name == "treehouse-switch":
                 self.assertIn("--automatic", cmd)
                 rc = switch_rc
+                self.runs = self.runs if rc else NEW
                 sb.write_json(os.path.join(self.tmp, "last.json"), {"started": int(self.now) + 1, **(last or {})})
             return subprocess.CompletedProcess(cmd, rc, "", "")
         open(os.path.join(self.tmp, "sharedbox-recovery"), "w").close()
@@ -231,6 +234,8 @@ class Fleet(unittest.TestCase):
                 mock.patch.object(sb, "load_config", lambda *a, **k: {"AUTO_UPDATE": "1"}), \
                 mock.patch.object(sb, "log_event", lambda *a, **k: None), \
                 mock.patch.object(sbbusy, "reasons", lambda cfg, uids=None: busy()), \
+                mock.patch.object(upd, "running_commit", lambda: self.runs[:7]), \
+                mock.patch.object(sbdistro, "nixos_start_failed", lambda *a: ""), \
                 mock.patch.object(sys, "argv", ["sharedbox-update", "--auto"]), \
                 contextlib.redirect_stdout(io.StringIO()):
             try:
@@ -238,6 +243,8 @@ class Fleet(unittest.TestCase):
                 rc = 0
             except SystemExit as e:
                 rc = e.code
+            except KeyboardInterrupt:       # killed: nothing after it runs
+                rc = "killed"
         self.rev = sb.read_json(lock)["nodes"]["treehouse"]["locked"]["rev"]
         return rc, ran, sb.read_json(os.path.join(self.tmp, "update.json"))
 
@@ -276,6 +283,33 @@ class Fleet(unittest.TestCase):
         self.assertEqual((rc, ran[-1], st["state"]), (0, "treehouse-switch", "done"))
         self.assertGreaterEqual(self.now, end)
         self.assertEqual(rec.read_waits(self.tmp, now=self.now), {})
+
+    def test_an_update_cut_off_before_its_switch_is_done_the_next_night(self):
+        def power_cut():
+            raise KeyboardInterrupt
+        self.assertEqual(self.update(busy=power_cut)[0], "killed")
+        self.assertEqual((self.rev, self.runs), (NEW, OLD))              # what it leaves behind
+        self.now += 86400
+        rc, ran, st = self.update(keep=True, running=OLD)
+        self.assertEqual((rc, ran[-1], st["commit_full"], self.runs), (0, "treehouse-switch", NEW, NEW))
+        self.assertEqual(os.listdir(os.path.join(self.tmp, "flake")), ["flake.lock"])
+        # the lock alone names the new version, with nothing left that says why
+        rc, ran, st = self.update(was=NEW, running=OLD)
+        self.assertEqual((ran[-1], self.runs), ("treehouse-switch", NEW))
+        # cut off right after the switch: it runs, and stays
+        with open(os.path.join(self.tmp, "flake", "flake.lock.before-update"), "w") as f:
+            f.write("{}")
+        rc, ran, st = self.update(keep=True, running=NEW)
+        self.assertEqual((ran, self.rev, st["state"]), ([], NEW, "done"))
+
+    def test_the_first_machine_is_remembered_until_this_one_has_installed(self):
+        """The first has the update and runs well, this one is busy; then the first dies."""
+        self.peers["birchbox"] = lambda t: {"update": {"state": "done", "commit": NEW[:12], "finished": T0 - 7200}}
+        self.assertIn("treehouse-switch", [*self.update()[1]])
+        self.assertFalse(os.path.exists(rec.round_path(self.tmp)))       # installed: forgotten
+        self.assertNotIn("treehouse-switch", self.update(busy=lambda: ["ada: claude"])[1])
+        self.offline["birchbox"], self.now = T0 + 5000, T0 + 86400
+        self.assertEqual(self.update()[1], ["sharedbox-recovery"])
 
     def test_put_right_by_hand_lets_the_others_go_on(self):
         st = self.update(was=NEW, before={"state": "rolled_back", "target": NEW[:12], "broke": NEW[:12]})[2]
@@ -335,7 +369,7 @@ class FailedStart(unittest.TestCase):
                      mock.patch.object(jan.subprocess, "run", self.run_cmd)):
             what.start()
             self.addCleanup(what.stop)
-        self.clock, self.busy, self.told, self.peer = T0, lambda: False, [], lambda t: {}
+        self.clock, self.busy, self.told, self.peer, self.updating = T0, lambda: False, [], lambda t: {}, "inactive"
 
     def set_profile_time(self, t):
         os.utime(os.path.join(self.tmp, "profile"), (t, t), follow_symlinks=False)
@@ -350,7 +384,7 @@ class FailedStart(unittest.TestCase):
     def run_gate(self, cmd):
         """The real restart gate, as the janitor calls it."""
         a = type("A", (), {"why": "updates", "delay_min": 5, "no_wait": False, "phase": cmd[-1]})()
-        with mock.patch.object(recovery, "run", lambda cmd, t=0: (3, "", "")), contextlib.redirect_stderr(io.StringIO()):
+        with mock.patch.object(recovery, "run", lambda cmd, t=0: (3, self.updating + "\n", "")), contextlib.redirect_stderr(io.StringIO()):
             try:
                 recovery.cmd_restart_gate({"RECOVERY": "on"}, a)
             except SystemExit as e:
@@ -446,10 +480,20 @@ class FailedStart(unittest.TestCase):
         self.clock += 7200
         self.assertEqual(rec.read_waits(self.tmp, self.boot, self.clock), {})
 
-    def test_an_agent_that_starts_during_the_warning_calls_it_off(self):
-        self.busy = lambda: self.clock > T0 + 60
-        self.assertFalse(self.night())
-        self.assertIn("-c", [c[1] for c in self.ran if c[0] == "/sbin/shutdown"])
+    def test_work_that_starts_during_the_warning_calls_it_off_before_it_is_named(self):
+        for after in (60, 230):                         # also close to the end
+            self.clock = T0
+            self.busy = lambda after=after: self.clock > T0 + after
+            with mock.patch.object(sb, "busiest_program", lambda pid: self.ran.append(("named",)) or "node"):
+                self.assertFalse(self.night())
+            did = [c[1] if c[0] == "/sbin/shutdown" else c[0] for c in self.ran]
+            self.assertLess(did.index("-c"), did.index("named"))
+            self.assertLess(self.clock, T0 + 300)
+
+    def test_no_restart_while_an_update_runs(self):
+        for state, restarts in (("activating", False), ("inactive", True)):
+            self.clock, self.updating = T0, state
+            self.assertEqual(self.night(), restarts)
 
 
 class OneMessage(unittest.TestCase):
@@ -514,7 +558,8 @@ class Busy(unittest.TestCase):
     def test_box_busy(self):
         box = sbtestenv.load_box()
         import sbboxt3tick
-        with mock.patch.object(sbboxt3tick, "t3_db_work", lambda: (["a subagent is running", "an agent is waiting for an answer"], 0, 0)), \
+        with mock.patch.object(sbboxt3tick, "t3_db_work", lambda: (["a subagent is running", "an agent is waiting for an answer",
+                                                                        "a scheduled task is due"], 0, 0)), \
                 mock.patch.object(sbboxt3tick, "t3_proc_work", lambda: ["a program is running in a T3 terminal"]), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
             sbboxt3tick.cmd_busy(None)
