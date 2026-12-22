@@ -333,13 +333,13 @@ else
     sb_enable --now sharedbox-autoupdate.timer
 fi
 sb_enable --now sharedbox-fed.timer
-# backups to a second drive (sharedbox-backup): off until BACKUP_DIR is set. A hand-made restic setup in
-# /etc/treehouse-backup is taken over first (same repository and password; its timer and script go).
+# backups (sharedbox-backup): hourly once BACKUP_DIR is set, or while BACKUP_AUTO=on looks for a place. A hand-made
+# restic setup in /etc/treehouse-backup is taken over first (same repository and password; its timer and script go).
 do_ "$LIB/sharedbox-backup" adopt || warn "the hand-made backup wasn't taken over (see sharedbox-backup adopt)"
 if [[ -n $(conf_get BACKUP_DIR) || -n $(conf_get BACKUP_SERVE_DIR) ]] && ! command -v restic >/dev/null; then
     warn "add restic to the NixOS configuration: backups can't run without it"
 fi
-if [[ -n $(conf_get BACKUP_DIR) ]]; then
+if [[ -n $(conf_get BACKUP_DIR) || $(conf_get BACKUP_AUTO) =~ ^(on|1|yes|true)$ ]]; then
     sb_enable --now sharedbox-backup.timer
 else
     sb_disable --now sharedbox-backup.timer 2>/dev/null || true

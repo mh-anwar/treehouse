@@ -304,6 +304,10 @@ def cmd_backup(a):
         sys.exit(f"box backup {op} takes one machine name (only forget takes several snapshot IDs)")
     if op == "status":
         req = {"action": "backup", "op": "status"}
+    elif op == "auto":
+        if arg not in ("on", "off"):
+            sys.exit("usage: box backup auto on|off [--all]   (--all: on every linked machine too)")
+        req = {"action": "backup", "op": "auto", "on": arg == "on", "all": a.all}
     elif op == "serve" and arg == "off":
         req = {"action": "backup", "op": "serve-off"}
     elif op == "serve" and arg == "reset-records":
@@ -335,8 +339,9 @@ def cmd_backup(a):
         key = fetch_backup_key(arg)
         req = {"action": "backup", "op": "to", "name": arg, "key": key}
     else:
-        sys.exit("usage: box backup [status|serve [off]|allow MACHINE|deny MACHINE|forget MACHINE ID...|to MACHINE]")
-    res = admin_request(req, 600 if op in ("serve", "to", "allow", "forget") else 180, wipe=op == "key")
+        sys.exit("usage: box backup [status|auto on|off [--all]|serve [off]|allow MACHINE|deny MACHINE|forget MACHINE ID...|"
+                 "to MACHINE]")
+    res = admin_request(req, 600 if op in ("auto", "serve", "to", "allow", "forget") else 180, wipe=op == "key")
     if not res.get("ok"):
         sys.exit(res.get("error", "that didn't work"))
     if op == "key":
@@ -378,7 +383,7 @@ def backup_status_text(d):
         return fmt_ts(ts) if ts else "never"
     out = []
     if not d.get("on"):
-        out.append("Backups: off. Back up to another of your machines: box backup to MACHINE (box help backup).")
+        out += [str(d.get("line") or "Backups: off") + ".", *(d.get("notes") or [])]
     else:
         to = d.get("where") or d.get("repo")
         line = f"Backups: every hour to {to}; last one {when(d.get('last_ok'))}"
@@ -391,6 +396,10 @@ def backup_status_text(d):
         out.append(line + ".")
         if d.get("kind") == "rest":
             out.append(f"Old snapshots are thinned out by {to}; this machine can only add new ones.")
+        t = d.get("test") or {}
+        if t.get("good"):
+            out.append(f"Last test restore that worked: {when(t['good'])}.")
+        out += d.get("notes") or []
     sv = d.get("serving") or {}
     if sv.get("dir"):
         out.append(f"Keeping other machines' backups in {sv['dir']} at {sv.get('listen') or '?'} "

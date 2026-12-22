@@ -477,6 +477,7 @@ such a machine over.
 | `vm-moved-drive` | A promoted machine whose removable path holds a shim + fbx64 stand-in for the old system: with empty NVRAM it lands on the old system (the bug); after a switch, empty NVRAM boots NixOS and the firmware entry is re-created; fbx64's entry ahead of it is moved back; the old system boots from the menu; a full EFI partition leaves the old loader intact |
 | `vm-unit-suite` | The unit suite and the gate test pass when the owner runs them on a treehouse machine, and change none of its units |
 | `vm-builders` | Two machines, real `fed-sync`: an ordinary account's build runs on the bigger one and its result comes back, a failing build fails once, fetches stay, that account can't use the key or name a builder, a machine that dies during a build |
+| `vm-backup` | Two linked machines, a second drive in one: a configuration from before BACKUP_AUTO stays as it was; a drive without room is refused; `box backup auto on --all` sets both ends up; snapshots, passing test restores with a database in use, the drive's password on the other machine; a drive that fills up stops the backups, a damaged repository fails the test restore |
 | `vm-accounts` | The owner's servers run without a login; a friend sets up their own Docker, runs a container and reaches its published port, and all of it is back after a restart |
 | `vm-rescue-image` | The rescue system boots from RAM: SSH with the key from the EFI partition, Tailscale's state copied, watchdog on; unclaimed, it gives the newest versions another try and reboots |
 

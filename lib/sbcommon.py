@@ -226,6 +226,9 @@ DEFAULTS = {
     # tested first, checked after, the previous version put back if anything fails (lib/sharedbox-update).
     # 0 = only the button. UPDATE_FOLLOW=nightly: nightly test releases too; =branch: every new commit of origin/UPDATE_BRANCH
     "AUTO_UPDATE": "1",
+    # automatic backups (lib/sbbackupauto.py). Empty = nobody chose, the same as off: a machine from before this
+    # setting keeps what it has. New installs start with "on" (etc/sharedbox.conf)
+    "BACKUP_AUTO": "",
     "UPDATE_FOLLOW": "releases",
     # serve group servers on the public site (/s/NAME/)? Off: any member can edit a group server's code, and on the
     # same site as everyone's T3 Code a malicious script there could act as whoever opens it. Tailnet links only.

@@ -338,15 +338,26 @@ def reboot_hold_set(cfg, req, by):
 TUNE_STATE = os.path.join(sb.STATE_DIR, "tune.json")
 
 
-def backup_action(req, by):
-    """`box backup ...` from an admin: lib/sharedbox-backup does the work (its answer may carry a backup key, a
-    secret: the reply file is readable by the admin who asked only)."""
+def backup_module():
+    """lib/sharedbox-backup, a program without .py, loaded as a module."""
     import importlib.machinery
     import importlib.util
     loader = importlib.machinery.SourceFileLoader("sbbackup", os.path.join(sb.LIB_DIR, "sharedbox-backup"))
     bk = importlib.util.module_from_spec(importlib.util.spec_from_loader("sbbackup", loader))
     loader.exec_module(bk)
-    return bk.admin(req, by)
+    return bk
+
+
+def backup_action(req, by):
+    """`box backup ...` from an admin: lib/sharedbox-backup does the work (its answer may carry a backup key, a
+    secret: the reply file is readable by the admin who asked only)."""
+    return backup_module().admin(req, by)
+
+
+def backup_peer(cfg, me, frm, args, by):
+    """Root on another machine about its backups (lib/sbbackupauto.py; the request's signature is already checked)."""
+    import sbbackupauto
+    return sbbackupauto.answer_peer(backup_module().this(), cfg, me, frm, args, by)
 
 
 def tune_service(op, unit, by):
