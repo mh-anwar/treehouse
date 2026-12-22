@@ -410,47 +410,47 @@ class ConvertBios(unittest.TestCase):
         e.mkdir()
         (e / "passwd").write_text(
             "root:x:0:0:root:/root:/bin/bash\n"
-            "gandalf:x:1001:1001::/home/gandalf:/bin/bash\n"
-            "pippin:x:1002:1002::/home/pippin:/bin/bash\n"
-            "davehooda:x:2000:2000::/home/davehooda:/bin/bash\n"
+            "carol:x:1001:1001::/home/carol:/bin/bash\n"
+            "ada:x:1002:1002::/home/ada:/bin/bash\n"
+            "bob:x:2000:2000::/home/bob:/bin/bash\n"
             "nixbld1:x:30001:30000::/var/empty:/sbin/nologin\n"
             "nobody:x:65534:65534::/nonexistent:/usr/sbin/nologin\n")
-        (e / "shadow").write_text("gandalf:H1:1::::::\npippin:H2:1::::::\ndavehooda:!:1::::::\nnixbld1:!:1::::::\n")
+        (e / "shadow").write_text("carol:H1:1::::::\nada:H2:1::::::\nbob:!:1::::::\nnixbld1:!:1::::::\n")
         (e / "group").write_text(
-            "sudo:x:27:gandalf,pippin\n"
-            "gandalf:x:1001:\npippin:x:1002:\n"
-            "ssh-users:x:1003:gandalf,pippin,davehooda\n"
-            "davehooda:x:2000:\n"
-            "friends:x:2999:davehooda\n"
+            "sudo:x:27:carol,ada\n"
+            "carol:x:1001:\nada:x:1002:\n"
+            "ssh-users:x:1003:carol,ada,bob\n"
+            "bob:x:2000:\n"
+            "friends:x:2999:bob\n"
             "nixbld:x:30000:nixbld1\n")
-        (e / "subuid").write_text("davehooda:100000:65536\ngandalf:165536:65536\npippin:231072:65536\n")
+        (e / "subuid").write_text("bob:100000:65536\ncarol:165536:65536\nada:231072:65536\n")
         return e
 
     def test_every_person_is_carried_and_sudo_becomes_wheel(self):
         users, passwd, shadow, group = conv.carry_accounts(1002, etc=str(self.etc()))
-        self.assertEqual(users, ["gandalf", "pippin", "davehooda"])
-        self.assertIn("gandalf:x:1001:1001::/home/gandalf:/run/current-system/sw/bin/bash", passwd)
+        self.assertEqual(users, ["carol", "ada", "bob"])
+        self.assertIn("carol:x:1001:1001::/home/carol:/run/current-system/sw/bin/bash", passwd)
         self.assertEqual(len(shadow), 3)
-        self.assertIn("wheel:x:1:gandalf", group)                 # the owner gets wheel from the module
-        self.assertIn("ssh-users:x:1003:gandalf,davehooda", group)  # a declared group: once, owner left out
+        self.assertIn("wheel:x:1:carol", group)                 # the owner gets wheel from the module
+        self.assertIn("ssh-users:x:1003:carol,bob", group)  # a declared group: once, owner left out
         self.assertEqual(sum(1 for g in group if g.startswith("ssh-users:")), 1)
         self.assertFalse(any(g.startswith(("nixbld", "sudo:")) for g in group))
 
     def test_owner_subids(self):
         e = self.etc()
-        self.assertEqual(conv.owner_subid("pippin", etc=str(e)), 231072)
+        self.assertEqual(conv.owner_subid("ada", etc=str(e)), 231072)
         self.assertIsNone(conv.owner_subid("nobody", etc=str(e)))
 
     def test_extra_sudoers(self):
         d = self.tmp / "sudoers.d"
         d.mkdir()
         (d / "README").write_text("# read me\n")
-        (d / "90-pippin").write_text("pippin ALL=(ALL) NOPASSWD:ALL\n")
-        (d / "hk").write_text("# hackathon\n%friends ALL=(pippin) NOPASSWD: /opt/hk/bin/hk\n")
+        (d / "90-ada").write_text("ada ALL=(ALL) NOPASSWD:ALL\n")
+        (d / "hk").write_text("# hackathon\n%friends ALL=(ada) NOPASSWD: /opt/hk/bin/hk\n")
         (d / "old.bak").write_text("ignored ALL=(ALL) ALL\n")
         (d / "sharedbox-x").write_text("ignored ALL=(ALL) ALL\n")
-        self.assertEqual(conv.extra_sudoers("pippin", d=str(d)),
-                         [f"# {d}/hk", "%friends ALL=(pippin) NOPASSWD: /opt/hk/bin/hk"])
+        self.assertEqual(conv.extra_sudoers("ada", d=str(d)),
+                         [f"# {d}/hk", "%friends ALL=(ada) NOPASSWD: /opt/hk/bin/hk"])
 
     def test_grub_d_block_and_strip(self):
         script = conv.grub_d_script("e381-uuid")
@@ -486,12 +486,12 @@ class ConvertBios(unittest.TestCase):
             self.assertEqual(conv.previous_linux(str(b))["args"], "root=/dev/mapper/vg-lv ro panic=10")
 
     def test_bios_configuration(self):
-        facts = {"host": "aspenbox", "tz": "UTC", "owner": "pippin", "owner_uid": 1002, "owner_subid": 231072,
+        facts = {"host": "aspenbox", "tz": "UTC", "owner": "ada", "owner_uid": 1002, "owner_subid": 231072,
                  "keys": ["ssh-ed25519 AAAA x"], "swap_gb": 8, "generations": 4, "boot_mb": 1945, "wifi": False,
                  "mitigations_off": True, "ids": {"sshUsers": 1003}, "data": [], "root_uuid": "ROOT",
                  "root_fstype": "ext4", "boot_mode": "bios", "boot": {"uuid": "BOOT", "fstype": "ext4"},
                  "previous": {"kernel": "/vmlinuz", "initrd": "/initrd.img", "args": "root=/dev/mapper/vg-lv ro"},
-                 "binds": ["/home", "/opt/hk"], "sudoers": ["# /etc/sudoers.d/hk", "%friends ALL=(pippin) NOPASSWD: ${X}"]}
+                 "binds": ["/home", "/opt/hk"], "sudoers": ["# /etc/sudoers.d/hk", "%friends ALL=(ada) NOPASSWD: ${X}"]}
         _flake, nix = conv.configs(facts, "github:mh-anwar/treehouse")
         self.assertIn('boot = "bios";', nix)
         self.assertIn('bootDevice = "/dev/disk/by-uuid/BOOT";', nix)
