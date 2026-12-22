@@ -1,6 +1,6 @@
 #!/usr/bin/python3 -I
 """sharedbox-browser: a test browser on the machine with room (lib/sbbrowser.py has the design).
-  sharedbox-browser start BROWSER ARGS...      in the browser's place (sharedbox-browser-hook.cjs starts it)
+  sharedbox-browser start BROWSER ARGS...      in the browser's place (browser-hook.cjs starts it)
   sharedbox-browser prepare BROWSER NAME=DEST  copy a browser to other machines and check them (background)
   sharedbox-browser serve | ready KEY | echo   the other machine's side, over ssh"""
 import os

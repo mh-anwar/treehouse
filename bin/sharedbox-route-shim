@@ -33,7 +33,7 @@ fi
 if [ -z "${TREEHOUSE_ROUTED:-}${SHAREDBOX_REMOTE:-}" ] && [ "${TREEHOUSE_ROUTE:-}" != local ] && [ ! -t 1 ]; then
   case "$n $*" in "cargo "*|"go "*) ;; *playwright*|*puppeteer*|*e2e*|*browser*)
     on=${TREEHOUSE_ROUTE_ON:-$(sed -n 's/^ROUTE_CHECKS=//p' "${TREEHOUSE_CONF:-/etc/sharedbox/sharedbox.conf}" 2>/dev/null | tail -1)}
-    H=${R%-route}-browser-hook.cjs
+    H=${R%/*}/browser-hook.cjs
     case "$on" in *browser*) [ -r "$H" ] && export NODE_OPTIONS="--require=$H${NODE_OPTIONS:+ $NODE_OPTIONS}" ;; esac ;;
   esac
 fi

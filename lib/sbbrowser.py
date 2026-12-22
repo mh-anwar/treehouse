@@ -2,7 +2,7 @@
 (docs/multibox.md, "Browsers that move").
 
 Playwright starts Chromium as a child process and talks to it over two pipes (`--remote-debugging-pipe`, file descriptors
-3 and 4). The hook (sharedbox-browser-hook.cjs) puts `sharedbox-browser` in the browser's place. That starts the same
+3 and 4). The hook (browser-hook.cjs) puts `sharedbox-browser` in the browser's place. That starts the same
 browser on a machine with room and carries everything over one ssh connection:
 - the two debugging pipes, so there is no debugging port on any machine, for anyone;
 - the browser's network. It runs with none of its own (a network namespace with only loopback), behind a SOCKS proxy that
@@ -25,6 +25,7 @@ import json
 import os
 import pwd
 import re
+import resource
 import shlex
 import shutil
 import signal
@@ -43,17 +44,22 @@ CHUNK = 1 << 16
 READY_S = 8.0          # a browser that hasn't answered there by then starts here
 BEAT_S, SILENT_S = 2, 15
 AWAY_S = 600           # after a lost machine
+FULL_S = 30            # after one that has no room
 STAY_S = 7 * 86400     # a project whose tests need something that can't move
 FRESH_S = 7 * 86400    # how long a machine's copy of a browser counts as checked
 ROOM = 3.0             # free (speed-weighted) cores on the other machine
 RTT_MS = 5.0           # a slower or jumpier link (Wi-Fi) makes tests slower than a full machine does
 FILE_MAX = 256 << 20
 KIT_DAYS = 14
-FULL = "enough browsers run there"
+FULL = "it has no room for another browser"
+TAKES = 0.7            # cores one test's browser uses on average
+MEMORY = 4 << 30       # what one browser may use there
 KITS = ".cache/treehouse/browsers"
 SERVE = os.environ.get("TREEHOUSE_BROWSER_SERVE") or "/usr/lib/sharedbox/sharedbox-browser"   # (the variable: tests)
 HEAD = struct.Struct(">cIQ")      # kind, connection, length
 SYSTEM = "/run/current-system"
+SLOTS = os.environ.get("TREEHOUSE_BROWSER_SLOTS") or "/run/treehouse/browsers"      # nix/parts/core.nix (the variable: tests)
+CONF = os.environ.get("TREEHOUSE_CONF") or "/etc/sharedbox/sharedbox.conf"
 PROBE = 2000000001     # the id of the one question asked before the test runner's first
 ENV = re.compile(r"^(TZ|LANG|LC_\w+)$")
 
@@ -67,6 +73,10 @@ def loop(coro_of):
 
 class No(Exception):
     """The browser starts here, for this reason."""
+
+
+class Full(No):
+    """That machine takes no more browsers now; another one may."""
 
 
 def say(text):
@@ -327,8 +337,8 @@ class Store:
                 json.dump(d, f)
             os.replace(tmp, self.path)
 
-    def away(self, machine, why):
-        self.update(lambda d: d.setdefault("away", {}).__setitem__(machine, {"at": time.time(), "why": why}))
+    def away(self, machine, why, secs=AWAY_S):
+        self.update(lambda d: d.setdefault("away", {}).__setitem__(machine, {"until": time.time() + secs, "why": why}))
 
     def stays(self, root, why):
         self.update(lambda d: d.setdefault("stay", {}).__setitem__(root, {"at": time.time(), "why": why}))
@@ -352,6 +362,7 @@ def project(cwd):
 def survey(home, cache):
     """sbroute's view of the machines, at most 10 seconds old: a test run starts many browsers."""
     with contextlib.suppress(OSError, ValueError), open(cache) as f:
+        fcntl.flock(f, fcntl.LOCK_SH)
         d = json.load(f)
         if 0 <= time.time() - d["at"] < 10:
             return d["on"], d["rows"]
@@ -369,12 +380,27 @@ def survey(home, cache):
     return on, rows
 
 
+def taken(cache, name):
+    """Another browser is on its way there: several started at once, by one test run or by several agents, spread out
+    instead of all choosing the machine that was emptiest a moment ago."""
+    with contextlib.suppress(OSError, ValueError, KeyError), open(cache, "r+") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        d = json.load(f)
+        for r in d["rows"]:
+            if r["name"] == name:
+                r["score"] = round(r["score"] - TAKES, 2)
+        text = json.dumps(d)
+        f.seek(0)
+        f.write(text)
+        f.truncate()
+
+
 def choose(rows, known, away, key, now, system):
     """(the machine's row, or None, the machines worth getting ready): the roomiest one that has this browser, a quick
     link, and more room than here."""
     here = next((r["score"] for r in rows if r["here"]), 0.0)
     free = sorted((r for r in rows if not r["here"] and r["ok"] and r["score"] >= ROOM and r["score"] > here
-                   and now - (away.get(r["name"]) or {}).get("at", 0) > AWAY_S), key=lambda r: -r["score"])
+                   and now > (away.get(r["name"]) or {}).get("until", 0)), key=lambda r: -r["score"])
     get, best = [], None
     for r in free:
         k = (known.get(r["name"]) or {}).get(key) or {}
@@ -411,23 +437,26 @@ def main_browser(argv):
         run = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}", "treehouse-route")
         os.makedirs(run, mode=0o700, exist_ok=True)
         k = kit(argv[0], home)
-        on, rows = survey(home, os.path.join(run, "browser-rooms.json"))
-        to = os.environ.get("TREEHOUSE_BROWSER_ON")      # one machine, whatever the room: tests and measurements
-        if to:
-            row, get = next(r for r in rows if r["name"] == to), []
-        else:
-            if not on:
-                raise No("moving browsers is off")
-            row, get = choose(rows, mem.get("kits") or {}, mem.get("away") or {}, k["key"], now, os.path.realpath(SYSTEM))
-        if get:      # in the background, for the next ones
-            subprocess.Popen([SERVE, "prepare", argv[0], *(f"{r['name']}={r['dest']}" for r in get)], start_new_session=True,
-                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if not row:
-            raise No("no other machine is ready with more room")
+        cache = os.path.join(run, "browser-rooms.json")
         hello = {"v": PROTO, "key": k["key"], "exe": k["exe"], "dir": k["dir"], "fonts": k["fonts"], "home": home,
                  "user": pwd.getpwuid(os.getuid()).pw_name, "uid": os.getuid(), "host": socket.gethostname().split(".")[0],
                  "args": argv[1:], "profile": profile, "env": {n: v for n, v in os.environ.items() if ENV.match(n)}}
-        loop(Near(row, hello, files, store, root).go)
+        full = ""
+        while True:
+            on, rows = survey(home, cache)
+            if not on:
+                raise No("moving browsers is off")
+            row, get = choose(rows, mem.get("kits") or {}, mem.get("away") or {}, k["key"], now, os.path.realpath(SYSTEM))
+            if get and not full:      # in the background, for the next ones
+                subprocess.Popen([SERVE, "prepare", argv[0], *(f"{r['name']}={r['dest']}" for r in get)], start_new_session=True,
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if not row:
+                raise No(full or "no other machine is ready with more room")
+            taken(cache, row["name"])
+            try:
+                loop(Near(row, hello, files, store, root).go)
+            except Full as e:       # the next roomiest, then
+                full, mem = str(e), store.read()
     except No as e:
         start_here(argv, str(e))
     except Exception as e:  # noqa: BLE001 - whatever is wrong with treehouse, the browser starts
@@ -458,8 +487,11 @@ class Near:
         if kind != b"R":
             self.stop()
             why = json.loads(body).get("why") if kind == b"N" else "an odd answer"
-            if why != FULL:      # its copy is gone or old: made again
-                self.store.update(lambda d: ((d.get("kits") or {}).get(self.row["name"]) or {}).pop(self.key, None))
+            if why == FULL:
+                self.store.away(self.row["name"], why, FULL_S)
+                raise Full(f"{self.row['name']}: {why}")
+            # its copy is gone or old: made again
+            self.store.update(lambda d: ((d.get("kits") or {}).get(self.row["name"]) or {}).pop(self.key, None))
             self.store.away(self.row["name"], why)
             raise No(f"{self.row['name']}: {why}")
         # from here on the browser is there: nothing of the test runner's was read before this line
@@ -637,25 +669,67 @@ def main_serve():
         os.utime(f"{base}/ready")
     elif not os.path.exists(h["exe"]):
         say_no("this version of the browser isn't there")
-    for i in range(max(2, (os.cpu_count() or 2))):      # browsers of this account at a time; the lock goes with the process
-        lock = os.open(os.path.join(home, KITS, f"slot{i}"), os.O_RDWR | os.O_CREAT, 0o600)
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            os.set_inheritable(lock, True)
-            break
-        except OSError:
-            os.close(lock)
-    else:
+    if not room() or take_slot() is None:
         say_no(FULL)
     fd = os.memfd_create("browser", 0)
     os.write(fd, json.dumps(dict(h, files=[f.decode("latin-1") for f in files])).encode())
     os.set_inheritable(fd, True)
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))      # a crash would leave the page's contents on this machine's disk
     with contextlib.suppress(OSError):
         with open("/proc/self/oom_score_adj", "w") as f:      # when memory runs out this goes before anyone's work
             f.write("900")
         os.nice(5)
-    argv = sandbox_argv(h, base, fd)
+    argv = [*group(), *sandbox_argv(h, base, fd)]
     os.execvp(argv[0], argv)
+
+
+def setting(name):
+    with contextlib.suppress(OSError), open(CONF) as f:
+        for ln in f:
+            if ln.startswith(name + "="):
+                return ln.partition("=")[2].split("#")[0].strip().strip("\"'")
+    return ""
+
+
+def limit(cores):
+    """How many browsers of other machines this one runs at a time, all accounts together."""
+    v = setting("BROWSER_SLOTS")
+    return min(int(v), 64) if v.isdigit() else max(1, cores // 2)
+
+
+def room(load=None, cores=None, meminfo="/proc/meminfo"):
+    """Whether this machine has a quarter of its cores and of its memory (3 GB at least) left for its own work."""
+    cores, load = cores or os.cpu_count() or 1, os.getloadavg()[0] if load is None else load
+    with open(meminfo) as f:
+        m = {ln.split(":")[0]: int(ln.split()[1]) << 10 for ln in f if ln.startswith(("MemTotal", "MemAvailable"))}
+    return load + TAKES <= cores - max(1, cores / 4) and m["MemAvailable"] >= max(3 << 30, m["MemTotal"] / 4)
+
+
+def take_slot():
+    """One of the machine's places for a browser. The files are root's and only readable, so nobody can swap one; the lock
+    belongs to the browser's processes and ends with them. None: no place, or a machine that isn't set up for it."""
+    for i in range(limit(os.cpu_count() or 1)):
+        with contextlib.suppress(OSError):
+            fd = os.open(f"{SLOTS}/{i}", os.O_RDONLY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fcntl.fcntl(fd, fcntl.F_DUPFD, 100)      # kept by what runs next, and off 3 and 4 (run_there)
+            except OSError:
+                pass
+            finally:
+                os.close(fd)
+    return None
+
+
+def group():
+    """A group of its own for everything the browser starts, below this account's own work here. Chromium moves itself
+    out of the group it was started in when it can ask systemd; in the sandbox there is no way to."""
+    run = f"/run/user/{os.getuid()}"
+    if not os.path.exists(f"{run}/systemd/private") or not shutil.which("systemd-run"):
+        return []
+    os.environ["XDG_RUNTIME_DIR"] = run
+    return ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--slice=background.slice", "-p", "CPUWeight=20",
+            "-p", f"MemoryMax={MEMORY}", "-p", "MemorySwapMax=0", "--"]
 
 
 def sandbox_argv(h, base, fd):
@@ -850,6 +924,7 @@ def main_ready(key):
     home = pwd.getpwuid(os.getuid()).pw_dir
     base = os.path.join(home, KITS)
     os.makedirs(os.path.join(base, key), mode=0o700, exist_ok=True)
+    os.chmod(base, 0o700)
     for n in os.listdir(base):
         with contextlib.suppress(OSError):
             old = time.time() - os.stat(os.path.join(base, n, "ready")).st_mtime > KIT_DAYS * 86400
@@ -944,7 +1019,7 @@ def lines(home, now=None):
     for m, ks in sorted((d.get("kits") or {}).items()):
         out += [f"  {m}: not used for {r['browser']}: {r.get('why')}" for r in ks.values() if not r.get("ok")]
     for m, a in sorted((d.get("away") or {}).items()):
-        if now - a["at"] < AWAY_S:
+        if now < a.get("until", 0):
             out.append(f"  {m}: not used for a few minutes: {a['why']}")
     for p, s in sorted((d.get("stay") or {}).items()):
         if now - s["at"] < STAY_S:

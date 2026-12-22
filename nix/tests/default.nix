@@ -87,6 +87,7 @@ in
     assert !(lib.elem "nosuid" convertedUefi.config.fileSystems."/old-os".options);
     convertedUefi.config.system.build.toplevel;
   vm-builders = import ./builders.nix { inherit self pkgs lib; };
+  vm-browsers = import ./browsers.nix { inherit self pkgs lib; };
   vm-backup = import ./backup.nix { inherit self pkgs lib; };
   vm-emergency = import ./emergency.nix { inherit self pkgs lib; };
 } // vm // import ./converted.nix { inherit self pkgs lib nixpkgs; }

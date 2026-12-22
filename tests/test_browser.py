@@ -35,6 +35,7 @@ pwd.getpwuid = lambda u: type("P", (), {"pw_dir": %r, "pw_name": "alice"})
 sys.path.insert(0, %r)
 import sbbrowser as b
 b.SILENT_S, b.BEAT_S = 2, 0.3
+b.room = lambda: True
 b.main_serve() if sys.argv[1] == "serve" else b.main_browser(sys.argv[2:])
 '''
 SSH = '''
@@ -95,6 +96,10 @@ class Whole(unittest.TestCase):
         write(f"{d}/side", py + SIDE % (f"{d}/home", LIB), 0o755)
         write(f"{d}/bin/ssh", py + SSH, 0o755)
         write(f"{d}/bin/bwrap", py + BWRAP, 0o755)
+        write(f"{d}/bin/systemd-run", '#!/bin/bash\nwhile [ "$1" != -- ]; do shift; done; shift; exec "$@"\n', 0o755)
+        write(f"{d}/conf", "BROWSER_SLOTS=2\n")
+        for i in range(4):
+            write(f"{d}/slots/{i}", "", 0o444)
         write(f"{d}/project/.git/HEAD", "")
         key = b.kit(self.exe, f"{d}/home")["key"]
         write(f"{d}/home/{b.KITS}/{key}/ready", "")
@@ -119,16 +124,17 @@ class Whole(unittest.TestCase):
             ["bash", "-c", f'exec "$@" 3<&{cr} 4>&{aw} {cr}<&- {aw}>&-', "x", f"{self.d}/side", "start", self.exe, "--headless",
              "--remote-debugging-pipe", *extra], pass_fds=(cr, aw), stderr=subprocess.PIPE, cwd=self.d + "/project",
             env=dict(os.environ, PATH=f"{self.d}/bin:{os.environ['PATH']}", XDG_RUNTIME_DIR=self.d + "/run",
-                     TREEHOUSE_BROWSER_SERVE=self.d + "/side", TREEHOUSE_ROUTE="why", **env))
+                     TREEHOUSE_BROWSER_SERVE=self.d + "/side", TREEHOUSE_ROUTE="why",
+                     TREEHOUSE_BROWSER_SLOTS=self.d + "/slots", TREEHOUSE_CONF=self.d + "/conf", **env))
         os.close(cr)
         os.close(aw)
-        w, r, self.n, self.events = os.fdopen(cw, "wb", 0), os.fdopen(ar, "rb"), 0, []
+        p, w, r, self.n, self.events = self.p, os.fdopen(cw, "wb", 0), os.fdopen(ar, "rb"), 0, []
 
         def done():
             w.close()
-            self.p.kill()
-            self.p.wait()
-            self.p.stderr.close()
+            p.kill()
+            p.wait()
+            p.stderr.close()
             r.close()
         self.addCleanup(done)
 
@@ -206,6 +212,20 @@ class Whole(unittest.TestCase):
         self.assertIn("can't open files of this machine", ask("Page.navigate", url="file:///x.html")["message"])
         self.assertEqual(self.start()("Browser.getVersion"), {"side": "here"})
 
+    def test_a_machine_takes_only_so_many(self):
+        """The limit is the machine's own: what the asking side knew a moment ago doesn't count."""
+        first = [self.start() for _ in range(2)]
+        self.assertEqual([a("Browser.getVersion") for a in first], [{"side": "there"}] * 2)
+        self.assertEqual(self.start()("Browser.getVersion"), {"side": "here"})
+        with self.assertRaises(EOFError):
+            first[0]("Browser.close")
+        time.sleep(0.5)
+        with open(self.state) as f:
+            d = json.load(f)
+        self.assertLess(d["away"]["oakbox"]["until"], time.time() + b.FULL_S + 1)
+        write(self.state, json.dumps(dict(d, away={})))
+        self.assertEqual(self.start()("Browser.getVersion"), {"side": "there"})
+
     def test_a_full_machine_is_left_alone(self):
         self.room(1.0)
         self.assertEqual(self.start()("Browser.getVersion"), {"side": "here"})
@@ -238,9 +258,24 @@ class Decide(unittest.TestCase):
         self.assertEqual(b.choose(rows, {"b": {"k": ok}, "c": {"k": ok}}, {}, "k", 1e6 + 1, "s")[0]["name"], "b")
         best, get = b.choose(rows, {"b": {"k": dict(ok, ok=False)}}, {}, "k", 1e6 + 1, "s")
         self.assertEqual((best, [r["name"] for r in get]), (None, ["c"]))
-        self.assertEqual(b.choose(rows, {"b": {"k": ok}, "c": {"k": ok}}, {"b": {"at": 1e6}}, "k", 1e6 + 1, "s")[0]["name"], "c")
+        self.assertEqual(b.choose(rows, {"b": {"k": ok}, "c": {"k": ok}}, {"b": {"until": 1e6 + 9}}, "k", 1e6 + 1, "s")[0]["name"], "c")
         self.assertIsNone(b.choose(rows, {"b": {"k": ok}}, {}, "k", 1e6 + 1, "after an update")[0])
         self.assertIsNone(b.choose([row("a", 9.5, True), row("b", 9)], {"b": {"k": ok}}, {}, "k", 1e6 + 1, "s")[0])
+
+    def test_room_is_left_for_the_machines_own_work(self):
+        with tempfile.TemporaryDirectory() as d:
+            for free, load, cores, want in ((9, 1.0, 8, True), (9, 5.5, 8, False), (3.5, 0, 8, False), (9, 0, 2, True), (9, 0.5, 2, False)):
+                write(d + "/m", f"MemTotal: {16 << 20} kB\nMemAvailable: {int(free * (1 << 20))} kB\n")
+                self.assertEqual(b.room(load, cores, d + "/m"), want, (free, load, cores))
+        self.assertEqual((b.limit(12), b.limit(1)), (6, 1))
+
+    def test_browsers_started_together_spread_out(self):
+        with tempfile.TemporaryDirectory() as d:
+            write(d + "/c", json.dumps({"rows": [{"name": "b", "score": 5}, {"name": "c", "score": 4.5}]}))
+            for _ in range(2):
+                b.taken(d + "/c", "b")
+            with open(d + "/c") as f:
+                self.assertEqual([r["score"] for r in json.load(f)["rows"]], [3.6, 4.5])
 
     def test_a_request_cannot_mount_over_the_system(self):
         h = {"v": b.PROTO, "key": "0" * 16, "exe": "/home/alice/.cache/x/chrome", "dir": "/home/alice/.cache/x", "home": "/home/alice",
@@ -265,14 +300,14 @@ class Shim(unittest.TestCase):
             os.mkdir(d + "/route-bin")
             os.symlink(SHIM, d + "/route-bin/pnpm")
             write(d + "/real/pnpm", '#!/bin/sh\necho "$NODE_OPTIONS"\n', 0o755)
-            write(d + "/lib/sharedbox-browser-hook.cjs", "")
+            write(d + "/lib/browser-hook.cjs", "")
 
             def run(conf, *argv, **env):
                 write(d + "/conf", conf)
                 return subprocess.run([d + "/route-bin/pnpm", *argv], capture_output=True, text=True, env={
                     "PATH": f"{d}/route-bin:{d}/real:{os.environ['PATH']}", "SHAREDBOX_LIB": d + "/lib",
                     "TREEHOUSE_CONF": d + "/conf", **env}).stdout.strip()
-            on, hook = 'ROUTE_CHECKS="pure test browser"\n', f"--require={d}/lib/sharedbox-browser-hook.cjs"
+            on, hook = 'ROUTE_CHECKS="pure test browser"\n', f"--require={d}/lib/browser-hook.cjs"
             self.assertEqual(run(on, "exec", "playwright", "test"), hook)
             self.assertEqual(run(on, "test:e2e", NODE_OPTIONS="--inspect"), hook + " --inspect")
             self.assertEqual(run('ROUTE_CHECKS="pure test"\n', "test:e2e"), "")

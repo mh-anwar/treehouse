@@ -56,6 +56,6 @@ in
         PermitUserRC no
       Match all
     '';
-    systemd.tmpfiles.rules = [ "d /var/lib/treehouse/nix 0755 root root -" "d /run/treehouse 0755 root root -" ];
+    systemd.tmpfiles.rules = [ "d /var/lib/treehouse/nix 0755 root root -" ];
   };
 }

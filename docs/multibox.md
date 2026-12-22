@@ -125,11 +125,20 @@ the test runner, the app and the database stay. Off by default: add `browser` to
 - **`localhost` is still the agent's machine**: the browser runs in a network namespace with only loopback, behind a
   SOCKS proxy whose far end opens each connection where the agent is. Any port works, two agents can use the same one,
   cookies, redirects and secure-context rules are unchanged, and the page can't reach the other machine or its network.
-- **The other side** (bubblewrap, as for checks): system read-only, empty home and `/tmp`, no processes of anyone, low
-  priority, first to go when memory runs out.
+- **The other side** (bubblewrap, as for checks): system read-only, empty home and `/tmp`, no processes of anyone. Everything
+  the browser starts is in one group of the account's `background.slice` (Chromium can't move itself out: no systemd to
+  ask in there), below the account's own work, 4 GB at most, first to go when memory runs out, gone when the ssh
+  connection or the test ends.
+- **Room for that machine's own work**: at most `BROWSER_SLOTS` browsers (`auto`: half its cores) for all accounts
+  together, counted there with locks on root's files in `/run/treehouse/browsers`; none while less than a quarter of its
+  cores or memory is free. A browser it turns down asks the next machine, then starts here.
+- **Other accounts there** see that a browser runs and its options (`ps`), nothing else: its files and `/tmp` are in its
+  own mounts, its connections in its own network, crash dumps are off, and the copies of browsers are in a folder only
+  its account can open.
 - **The same browser**: the exact Playwright build and the account's own fonts are copied once, in the background; until
   then browsers start here. A machine with other system fonts, or whose link is slower than 5 ms (Wi-Fi), isn't used.
-- **Where**: the roomiest ready machine with at least 3 free cores and more room than this one.
+- **Where**: the roomiest ready machine with at least 3 free cores and more room than this one; browsers started together
+  count, so they spread out.
 - **Files**: uploads, `--use-file-for-fake-video-capture` and the like go along; downloads come back before the test hears
   of them; screenshots, videos and traces already travel over the pipe.
 - **What stays here**: windows, saved profiles, extensions, a proxy of the test's own, `--remote-debugging-port`
@@ -141,7 +150,7 @@ the test runner, the app and the database stay. Off by default: add `browser` to
   reports is the proxy's, and at most 32 connections to all sites together can be open per browser.
 
 `TREEHOUSE_ROUTE=local CMD` keeps one here, `TREEHOUSE_ROUTE=why CMD` says why one stayed, `box route` shows what moved.
-Tests: `tests/test_browser.py`.
+Tests: `tests/test_browser.py`, `vm-browsers`.
 
 SSH destination order: `~/.sharedbox/boxes.json` `{"name": "user@host"}`, then a `~/.ssh/config` Host whose
 HostName is the box's IP (e.g. an owner's `Host oakbox` alias for a differently named account there), then `<same user>@<tailscale ip>`.

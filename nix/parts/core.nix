@@ -264,6 +264,9 @@ lib.mkIf cfg.enable (lib.mkMerge [ {
   programs.nix-ld.enable = true;
 
   systemd.tmpfiles.rules = [
+    # places for browsers of other machines (lib/sbbrowser.py take_slot): locked, never written
+    "d /run/treehouse 0755 root root -"
+    "d /run/treehouse/browsers 0755 root root -"
     "d /var/lib/treehouse 0755 root root -"
     "d /etc/profile.d 0755 root root -"
     "d /srv/teams 0755 root root -"
@@ -273,7 +276,7 @@ lib.mkIf cfg.enable (lib.mkMerge [ {
     # each account's T3 socket proxy unit uses this path
     "d /usr/lib/systemd 0755 root root -"
     "L+ /usr/lib/systemd/systemd-socket-proxyd - - - - ${config.systemd.package}/lib/systemd/systemd-socket-proxyd"
-  ];
+  ] ++ map (n: "f /run/treehouse/browsers/${toString n} 0444 root root -") (lib.range 0 63);
   environment.extraInit = ''
     case ":$PATH:" in *":/usr/local/bin:"*) ;; *) export PATH="/usr/local/bin:/usr/local/sbin:$PATH" ;; esac
   '';
