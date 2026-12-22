@@ -112,6 +112,37 @@ off for one account.
 What stays: builds, job containers, commands that aren't in a Git project, and tools started by path
 (`node_modules/.bin/vitest`, `.venv/bin/python`). Tests: `tests/test_route.py`.
 
+### Browsers that move
+
+`lib/sbbrowser.py`: the headless browser of a Playwright (or Puppeteer `pipe: true`) test runs on a machine with room;
+the test runner, the app and the database stay. Off by default: add `browser` to `ROUTE_CHECKS`. Projects change nothing.
+
+- **How it gets in**: for a command that names a browser test, `sharedbox-route-shim` loads a small Node hook
+  (`NODE_OPTIONS`). It hands a headless Chromium started with `--remote-debugging-pipe` to `sharedbox-browser`; Python's
+  Playwright starts its browser from Node too. A test started some other way (`node my-test.mjs`) runs here.
+- **One ssh connection carries everything**: the debugging pipe, the browser's connections, files. No debugging port, no
+  other port and no socket file exists on any machine, so no other account can reach the browser or the app through it.
+- **`localhost` is still the agent's machine**: the browser runs in a network namespace with only loopback, behind a
+  SOCKS proxy whose far end opens each connection where the agent is. Any port works, two agents can use the same one,
+  cookies, redirects and secure-context rules are unchanged, and the page can't reach the other machine or its network.
+- **The other side** (bubblewrap, as for checks): system read-only, empty home and `/tmp`, no processes of anyone, low
+  priority, first to go when memory runs out.
+- **The same browser**: the exact Playwright build and the account's own fonts are copied once, in the background; until
+  then browsers start here. A machine with other system fonts, or whose link is slower than 5 ms (Wi-Fi), isn't used.
+- **Where**: the roomiest ready machine with at least 3 free cores and more room than this one.
+- **Files**: uploads, `--use-file-for-fake-video-capture` and the like go along; downloads come back before the test hears
+  of them; screenshots, videos and traces already travel over the pipe.
+- **What stays here**: windows, saved profiles, extensions, a proxy of the test's own, `--remote-debugging-port`
+  (agent-browser, agentsurf), Firefox, WebKit. A `file://` page, a proxy per context or an extension that a test asks for
+  only later gets a clear error, and that project's browsers stay here for a week.
+- **When something goes wrong**: before the browser there has answered, it simply starts here and nobody notices. After
+  that, a lost machine is a browser crash: that test fails, its output says why, and browsers start here for 10 minutes.
+- **Differences a test could see**: `navigator.hardwareConcurrency` is the other machine's, the server address a response
+  reports is the proxy's, and at most 32 connections to all sites together can be open per browser.
+
+`TREEHOUSE_ROUTE=local CMD` keeps one here, `TREEHOUSE_ROUTE=why CMD` says why one stayed, `box route` shows what moved.
+Tests: `tests/test_browser.py`.
+
 SSH destination order: `~/.sharedbox/boxes.json` `{"name": "user@host"}`, then a `~/.ssh/config` Host whose
 HostName is the box's IP (e.g. an owner's `Host oakbox` alias for a differently named account there), then `<same user>@<tailscale ip>`.
 

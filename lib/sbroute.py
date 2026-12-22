@@ -661,12 +661,13 @@ class Lost(Exception):
     """No trustworthy result came back; the command runs here."""
 
 
-def ssh_argv(home):
+def ssh_argv(home, own=""):
+    """ssh with one lasting connection per machine; own: apart from the others, so their copying doesn't hold it up."""
     d = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}", "treehouse-route")
     opts = [*sbmulti.SSH_OPTS, "-o", "ConnectTimeout=4", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3"]
     with contextlib.suppress(OSError):
         os.makedirs(d, mode=0o700, exist_ok=True)
-        opts += ["-o", "ControlMaster=auto", "-o", f"ControlPath={d}/%C", "-o", "ControlPersist=60"]
+        opts += ["-o", "ControlMaster=auto", "-o", f"ControlPath={d}/%C{own}", "-o", "ControlPersist=60"]
     return ["ssh", *opts]
 
 

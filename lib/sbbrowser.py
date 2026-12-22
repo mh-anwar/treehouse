@@ -359,7 +359,7 @@ def survey(home, cache):
     cfg = sb.load_config()
     on = "browser" in sbroute.kinds_on(cfg, home) and bool(sb.boxes(cfg))
     rows, _ = sbroute.rooms(cfg, type("Job", (), {"home": home}), sbroute.Memory(home))
-    rows = [{**{k: r[k] for k in ("name", "here", "ok", "score", "dest")}, "ssh": sbroute.ssh_argv(home)} for r in rows]
+    rows = [{**{k: r[k] for k in ("name", "here", "ok", "score", "dest")}, "ssh": sbroute.ssh_argv(home, "b")} for r in rows]
     tmp = f"{cache}.{os.getpid()}"
     with contextlib.suppress(OSError):
         with open(tmp, "w") as f:
@@ -386,7 +386,7 @@ def choose(rows, known, away, key, now, system):
 
 def ssh(home):
     import sbroute
-    return sbroute.ssh_argv(home)
+    return sbroute.ssh_argv(home, "b")
 
 
 def start_here(argv, why=""):
@@ -703,7 +703,7 @@ class Far:
     def __init__(self, h, cmd, ans):
         self.h, self.cmd_fd, self.ans_fd = h, cmd, ans
         self.n, self.waiting, self.folders, self.sent, self.names = 0, {}, [], {}, {}
-        self.failed = b"ERR_CONNECTION_REFUSED"
+        self.failed, self.used = b"ERR_CONNECTION_REFUSED", {}
         self.proxy = socket.create_server(("127.0.0.1", 0), backlog=128)
         self.p = subprocess.Popen(
             [h["exe"], *[a for a in h["args"] if not a.startswith("--proxy-bypass-list")],
@@ -720,15 +720,25 @@ class Far:
         self.cmd, self.ans = await pipe_out(self.cmd_fd), await pipe_in(self.ans_fd)
         out = [asyncio.ensure_future(self.text(await pipe_in(f), kind)) for f, kind in ((self.p.stdout, b"O"), (self.p.stderr, b"E"))]
         asyncio.ensure_future(self.commands())
+        asyncio.ensure_future(self.count())
         asyncio.ensure_future(self.m.beat(lambda: os._exit(1)))
         await self.answers()
         rc = await asyncio.to_thread(self.p.wait)
         await asyncio.wait(out, timeout=1)
-        t = os.times()
-        self.m.send(b"X", 0, json.dumps({"rc": rc, "cpu": round(t.children_user + t.children_system + t.user + t.system, 2)}).encode())
+        self.m.send(b"X", 0, json.dumps({"rc": rc, "cpu": round(sum(self.used.values()), 1)}).encode())
         await self.m.w.drain()
         await asyncio.sleep(2)       # the near side ends this
         os._exit(0)
+
+    async def count(self):
+        """Processor time of everything in the sandbox. Looked at now and then: Chromium's helpers end without anyone
+        being told what they used."""
+        while True:
+            for p in filter(str.isdigit, os.listdir("/proc")):
+                with contextlib.suppress(OSError, IndexError), open(f"/proc/{p}/stat") as f:
+                    c = f.read().rsplit(")", 1)[1].split()
+                    self.used[p] = (int(c[11]) + int(c[12])) / os.sysconf("SC_CLK_TCK")
+            await asyncio.sleep(1)
 
     async def text(self, r, kind):
         while b := await r.read(CHUNK):
