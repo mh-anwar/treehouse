@@ -309,7 +309,12 @@ def build_parser():
                    choices=["status", "on", "off", "successor", "prefer", "reserve", "never", "default",
                             "why", "continue", "refresh"])
     x.add_argument("arg", nargs="?")
-    x.add_argument("--new-thread", action="store_true", help="continue: start a new thread instead of switching in place")
+    x.add_argument("--mode", choices=["pickup", "same-thread"],
+                   help="successor: lean /pickup new thread (default) or in-place same-thread switch")
+    x.add_argument("--same-thread", action="store_true",
+                   help="continue: switch the thread in place instead of starting a lean /pickup thread")
+    x.add_argument("--new-thread", action="store_true",
+                   help="continue: start a lean /pickup thread (the default)")
     x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_router)
     s.add_parser("_router-tick").set_defaults(fn=cmd_router_tick)
     x = s.add_parser("successor", help="(owner) automatic failover of the main role: status, watch, on, off, prefer, "

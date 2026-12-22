@@ -17,16 +17,17 @@ sys.path.insert(0, sbtestenv.LIB)
 import sbplace  # noqa: E402
 import sbrouter  # noqa: E402
 import sbroutermoves  # noqa: E402
+import sbrouterusage  # noqa: E402
 
 NOW = 1_800_000_000
 
 
 def sub(sid, week_left, week_reset_h, agents=0, plan_units=1.0, short_left=1.0, short_reset_h=4.0,
-        driver="claudeAgent", pref="normal", burn=0.0, read_age=60):
+        driver="claudeAgent", pref="normal", burn=0.0, read_age=60, billing="subscription"):
     wins = [{"kind": "week", "left": week_left, "resets_at": NOW + int(week_reset_h * 3600), "read_at": NOW - read_age}]
     if short_left is not None:
         wins.append({"kind": "5h", "left": short_left, "resets_at": NOW + int(short_reset_h * 3600), "read_at": NOW - read_age})
-    return {"id": sid, "label": sid, "driver": driver, "plan_units": plan_units, "agents": agents,
+    return {"id": sid, "label": sid, "driver": driver, "billing": billing, "plan_units": plan_units, "agents": agents,
             "burn": burn, "preference": pref, "windows": wins}
 
 
@@ -101,6 +102,48 @@ class RouterFormula(unittest.TestCase):
         stale["last_unknown_start"] = NOW - 60
         fresh_low = sub("low", 0.04, 48, read_age=60)
         self.assertEqual(sbrouter.choose([stale, fresh_low], NOW)["id"], "low")
+
+    def test_5h_window_protection_and_proxy_preference(self):
+        # High weekly % but 10% 5h left -> demoted behind healthy 5h subscription
+        low5h = sub("low-5h", 0.90, 24, short_left=0.10, short_reset_h=0.4)
+        healthy = sub("healthy", 0.70, 72, short_left=0.80, short_reset_h=4.0)
+        self.assertFalse(sbrouter.evaluate(low5h, NOW)["fits"])
+        self.assertEqual(sbrouter.choose([low5h, healthy], NOW)["id"], "healthy")
+        # Below 30% 5h tapers score smoothly so fresher 5h wins on otherwise equal plans
+        tapering = sub("taper", 0.80, 48, short_left=0.20, short_reset_h=3.0)
+        fresh = sub("fresh", 0.80, 48, short_left=0.90, short_reset_h=3.0)
+        self.assertGreater(sbrouter.evaluate(fresh, NOW)["score"], sbrouter.evaluate(tapering, NOW)["score"])
+        # Direct subscription slightly preferred over proxy when both are equal
+        direct = sub("direct", 0.80, 48, billing="subscription")
+        proxied = sub("proxied", 0.80, 48, billing="proxy")
+        self.assertEqual(sbrouter.choose([direct, proxied], NOW)["id"], "direct")
+
+    def test_billing_safety_never_picks_api_key_automatically(self):
+        api = sub("api-paid", 1.0, 168, billing="api_key")
+        low_sub = sub("flat-sub", 0.02, 10, short_left=0.05, billing="subscription")
+        # Even when the only flat-rate subscription is critically low, api_key is never chosen
+        pick = sbrouter.choose([api, low_sub], NOW)
+        self.assertEqual(pick["id"], "flat-sub")
+        # If ONLY api_key exists, returns None rather than spending API money
+        self.assertIsNone(sbrouter.choose([api], NOW))
+        self.assertEqual(sbrouter.evaluate(api, NOW)["state"], "paid_api")
+        # Detect billing modes from real credential layouts
+        with tempfile.TemporaryDirectory() as home:
+            os.makedirs(os.path.join(home, ".claude"))
+            with open(os.path.join(home, ".claude", ".credentials.json"), "w") as f:
+                f.write('{"oauth":true}')
+            os.makedirs(os.path.join(home, ".codex"))
+            with open(os.path.join(home, ".codex", "auth.json"), "w") as f:
+                json.dump({"tokens": {"id_token": "tok"}}, f)
+            c_api = os.path.join(home, ".codex-api")
+            os.makedirs(c_api)
+            with open(os.path.join(c_api, "auth.json"), "w") as f:
+                json.dump({"auth_mode": "api_key", "OPENAI_API_KEY": "sk-test"}, f)
+            self.assertEqual(sbrouterusage.detect_billing("claudeAgent", home, proc_env={}), "subscription")
+            self.assertEqual(sbrouterusage.detect_billing("claudeAgent", home, env_map={"ANTHROPIC_API_KEY": "sk"}, proc_env={}), "api_key")
+            self.assertEqual(sbrouterusage.detect_billing("claudeAgent", home, env_map={"ANTHROPIC_BASE_URL": "http://127.0.0.1:8317"}, proc_env={}), "proxy")
+            self.assertEqual(sbrouterusage.detect_billing("codex", home, proc_env={}), "subscription")
+            self.assertEqual(sbrouterusage.detect_billing("codex", home, home_path=c_api, proc_env={}), "api_key")
 
 
 class RefusalStateMachine(unittest.TestCase):
@@ -291,23 +334,30 @@ class ThreadSuccessorProtocol(unittest.TestCase):
                 self.assertEqual(rep["action"], "reported")
                 self.assertEqual(calls, [])
 
-                # Active switch: configures claude-2 and sends once; second call is idempotent (already_handled)
-                res = sbroutermoves.move_thread(home, items[0], rst, now, t3_exec=lambda a, **k: calls.append(a) or (0, {}, ""), active=True)
+                # Active switch (default lean /pickup mode): starts a fresh thread with compact prompt, idempotent!
+                res = sbroutermoves.move_thread(home, items[0], rst, now,
+                                                t3_exec=lambda a, **k: calls.append(a) or (0, {"threadId": "th-new"}, ""),
+                                                active=True)
                 self.assertEqual(res["action"], "done")
+                self.assertEqual(res["mode"], "pickup")
                 self.assertEqual(res["target_provider"], "claude-2")
-                self.assertEqual(len(calls), 2)
-                self.assertEqual(calls[0][:3], ["thread", "configure", "th1"])
-                self.assertEqual(calls[1][:3], ["thread", "send", "th1"])
-                res2 = sbroutermoves.move_thread(home, items[0], rst, now, t3_exec=lambda a, **k: calls.append(a) or (0, {}, ""), active=True)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0][:4], ["thread", "start", "--provider", "claude-2"])
+                prompt_sent = calls[0][-1]
+                self.assertIn("$pickup", prompt_sent)
+                self.assertIn("/wt/a", prompt_sent)
+                self.assertLess(len(prompt_sent), 700)
+                res2 = sbroutermoves.move_thread(home, items[0], rst, now,
+                                                 t3_exec=lambda a, **k: calls.append(a) or (0, {}, ""), active=True)
                 self.assertEqual(res2["action"], "already_handled")
-                self.assertEqual(len(calls), 2)
+                self.assertEqual(len(calls), 1)
             finally:
                 if old is None:
                     os.environ.pop("T3CODE_HOME", None)
                 else:
                     os.environ["T3CODE_HOME"] = old
 
-    def test_held_messages_switch_only_and_never_send(self):
+    def test_same_thread_mode_and_held_messages_never_send(self):
         with tempfile.TemporaryDirectory() as home:
             old = os.environ.get("T3CODE_HOME")
             os.environ["T3CODE_HOME"] = os.path.join(home, ".t3")
@@ -330,7 +380,7 @@ class ThreadSuccessorProtocol(unittest.TestCase):
 
                 res = sbroutermoves.move_thread(home, items[0], rst, now,
                                                 t3_exec=lambda a, **k: calls.append(a) or (0, {}, ""),
-                                                check_fn=fake_check, active=True)
+                                                check_fn=fake_check, active=True, mode="same_thread")
                 self.assertEqual(res["action"], "switched_only_held")
                 self.assertEqual(len(calls), 1)  # configure only, NEVER send!
             finally:
@@ -339,7 +389,7 @@ class ThreadSuccessorProtocol(unittest.TestCase):
                 else:
                     os.environ["T3CODE_HOME"] = old
 
-    def test_timeout_recovery_checks_marker_never_resends(self):
+    def test_timeout_recovery_checks_marker_globally_never_resends(self):
         with tempfile.TemporaryDirectory() as home:
             old = os.environ.get("T3CODE_HOME")
             os.environ["T3CODE_HOME"] = os.path.join(home, ".t3")
@@ -351,21 +401,22 @@ class ThreadSuccessorProtocol(unittest.TestCase):
                     "claude-1": sub("claude-1", 0.50, 48, driver="claudeAgent"),
                     "claude-2": sub("claude-2", 0.80, 72, driver="claudeAgent"),
                 }, "starts": {}}
-                # First try: configure succeeds, send times out (-1) even though T3 actually accepted it
-                def timeout_send(args, **kw):
-                    return (-1, {"timeout": True}, "TimeoutExpired") if args[1] == "send" else (0, {}, "")
-                r1 = sbroutermoves.move_thread(home, items[0], rst, now, t3_exec=timeout_send, active=True)
+                # First try: `t3 thread start` times out (-1) even though T3 actually created the pickup thread
+                r1 = sbroutermoves.move_thread(home, items[0], rst, now,
+                                               t3_exec=lambda a, **k: (-1, {"timeout": True}, "TimeoutExpired"),
+                                               active=True, mode="pickup")
                 self.assertEqual(r1["action"], "uncertain_timeout")
-                # Marker now appears in T3 DB
+                # Marker now appears in the NEW pickup thread in T3 DB
                 con = sqlite3.connect(os.path.join(home, ".t3", "userdata", "statev2.sqlite"))
                 con.execute("INSERT INTO projection_thread_messages VALUES (?,?)",
-                            ("th1", f"continue {sbroutermoves.marker_for('th1:r1')}"))
+                            ("th-pickup-99", f"$pickup continue {sbroutermoves.marker_for('th1:r1')}"))
                 con.commit()
                 con.close()
-                # Next pass detects marker and finishes as done with ZERO t3 calls!
+                # Next pass detects marker globally and finishes as done with ZERO t3 calls!
                 calls = []
                 r2 = sbroutermoves.move_thread(home, items[0], rst, now + 60,
-                                               t3_exec=lambda a, **k: calls.append(a) or (0, {}, ""), active=True)
+                                               t3_exec=lambda a, **k: calls.append(a) or (0, {}, ""),
+                                               active=True, mode="pickup")
                 self.assertEqual(r2["action"], "done")
                 self.assertTrue(r2.get("recovered"))
                 self.assertEqual(calls, [])
@@ -374,6 +425,40 @@ class ThreadSuccessorProtocol(unittest.TestCase):
                     os.environ.pop("T3CODE_HOME", None)
                 else:
                     os.environ["T3CODE_HOME"] = old
+
+    def test_pickup_chain_cap_and_api_key_excluded_from_failover(self):
+        with tempfile.TemporaryDirectory() as home:
+            now = NOW
+            # Chain th1 -> th2 -> th3 -> th4: after 3 moves, th4 hits MAX_MOVES_24H cap
+            sbroutermoves.append_journal(home, {"ts": now - 300, "key": "th1:r1", "thread_id": "th1", "origin_thread_id": "th1", "new_thread_id": "th2", "state": "done"})
+            sbroutermoves.append_journal(home, {"ts": now - 200, "key": "th2:r1", "thread_id": "th2", "origin_thread_id": "th1", "new_thread_id": "th3", "state": "done"})
+            sbroutermoves.append_journal(home, {"ts": now - 100, "key": "th3:r1", "thread_id": "th3", "origin_thread_id": "th1", "new_thread_id": "th4", "state": "done"})
+            item = {"thread_id": "th4", "title": "Chain", "project_id": "p1", "worktree": "", "interaction_mode": "default",
+                    "runtime_mode": "default", "run_id": "r1", "ordinal": 1, "completed_at": now - 50,
+                    "provider": "claude-1", "model": "claude-opus-4",
+                    "classification": {"action": "dead_account", "status": 403, "reset_at": 0, "reason": "ended"}}
+            rst = {"subs": {
+                "claude-1": sub("claude-1", 0.50, 48, driver="claudeAgent"),
+                "claude-2": sub("claude-2", 0.80, 72, driver="claudeAgent"),
+            }, "starts": {}}
+            res = sbroutermoves.move_thread(home, item, rst, now, active=True)
+            self.assertEqual(res["action"], "cap_reached")
+            # Failover NEVER chooses a pay-per-token API key or unknown billing instance
+            rst_api = {"subs": {
+                "claude-1": sub("claude-1", 0.10, 10, driver="claudeAgent"),
+                "claude-api": sub("claude-api", 1.0, 168, driver="claudeAgent", billing="api_key"),
+                "claude-unk": sub("claude-unk", 1.0, 168, driver="claudeAgent", billing="unknown"),
+            }, "starts": {}}
+            prov, _, _, _ = sbroutermoves.choose_target(item, rst_api, now)
+            self.assertEqual(prov, "")
+            # Unknown model slug does not blindly jump to another driver
+            item_unk = dict(item, model="custom-unknown-model-v9")
+            rst_cross = {"subs": {
+                "claude-1": sub("claude-1", 0.10, 10, driver="claudeAgent"),
+                "codex-1": sub("codex-1", 0.90, 96, driver="codex"),
+            }, "starts": {}}
+            prov2, _, _, _ = sbroutermoves.choose_target(item_unk, rst_cross, now)
+            self.assertEqual(prov2, "")
 
     def test_live_delegates_in_same_worktree_pause_move(self):
         with tempfile.TemporaryDirectory() as home:

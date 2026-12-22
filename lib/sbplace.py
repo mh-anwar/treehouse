@@ -513,7 +513,8 @@ def choose_subscription(tool, inp, th, router_state, ready_map, now, sub_sent=No
     for sid in subs_map:
         combined = list((router_state.get("starts") or {}).get(sid) or ()) + list((sub_sent or {}).get(sid) or ())
         starts_by[sid] = sbrouter.recent_starts_weight(combined, now)
-    pick = sbrouter.choose(eligible, now, model=named_model, starts_by_sub=starts_by)
+    pick = sbrouter.choose(eligible, now, model=named_model, starts_by_sub=starts_by,
+                           allow_api_billing=False, allow_unverified_billing=False)
     if not pick:
         return "", ""
     return pick["id"], pick["why"]

@@ -307,6 +307,7 @@ DEFAULTS = {
     # Usage-aware subscription router (lib/sbrouter.py) and thread successor (lib/sbroutermoves.py): off by default.
     "ROUTER": "0",
     "ROUTER_SUCCESSOR": "off",
+    "ROUTER_HANDOFF": "pickup",
 }
 
 

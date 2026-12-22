@@ -20,6 +20,7 @@ def _status_data(now=None):
         "ok": True,
         "on": sbrouterusage.router_enabled(CFG, HOME),
         "successor_on": sbrouterusage.successor_enabled(CFG, HOME),
+        "handoff_mode": sbrouterusage.handoff_mode(CFG, HOME),
         "updated_at": int(st.get("updated_at") or 0),
         "subscriptions": evals,
         "decisions": sbrouterusage.read_decisions(HOME, 15),
@@ -35,7 +36,8 @@ def _status_text(d, now=None):
         lines.append("Smart subscription routing is off (turn on: box router on).")
     else:
         lines.append("Smart subscription routing is on (turn off: box router off).")
-    lines.append("Thread successor: " + ("on (same-thread switch)." if d["successor_on"] else "report only (off)."))
+    mode_lbl = "lean /pickup thread" if d.get("handoff_mode") == "pickup" else "same-thread switch"
+    lines.append("Thread successor: " + (f"on ({mode_lbl})." if d["successor_on"] else f"report only (off; mode: {mode_lbl})."))
     for ev in d["subscriptions"]:
         lines.append("  " + sbrouter.explain_sub(ev, now))
     if d["decisions"]:
@@ -71,10 +73,14 @@ def cmd_router(a):
     if op == "successor":
         arg = (a.arg or "").strip().lower()
         if arg not in ("on", "off"):
-            sys.exit("Usage: box router successor on|off")
+            sys.exit("Usage: box router successor on|off [--mode pickup|same-thread]")
+        mode = getattr(a, "mode", None)
+        if mode:
+            sbrouterusage.set_handoff_mode(HOME, mode)
         sbrouterusage.set_flag(HOME, sbrouterusage.ROUTER_SUCCESSOR_ON_REL, arg == "on")
-        return emit({"ok": True, "successor_on": arg == "on",
-                     "message": f"Thread successor is now {'on' if arg == 'on' else 'off'}."}, a.json)
+        cur_mode = sbrouterusage.handoff_mode(CFG, HOME)
+        return emit({"ok": True, "successor_on": arg == "on", "handoff_mode": cur_mode,
+                     "message": f"Thread successor is now {'on' if arg == 'on' else 'off'} (mode: {cur_mode})."}, a.json)
     if op in ("prefer", "reserve", "never", "default"):
         if not a.arg:
             sys.exit(f"Usage: box router {op} SUBSCRIPTION")
@@ -92,9 +98,10 @@ def cmd_router(a):
                      "message": f"{last.get('label') or last.get('sub')}: {last.get('why') or ''}"}, a.json)
     if op == "continue":
         if not a.arg:
-            sys.exit("Usage: box router continue THREAD")
+            sys.exit("Usage: box router continue THREAD [--same-thread]")
         import sbroutermoves
-        res = sbroutermoves.manual_continue(HOME, CFG, a.arg, new_thread=bool(getattr(a, "new_thread", False)))
+        same = bool(getattr(a, "same_thread", False)) and not bool(getattr(a, "new_thread", False))
+        res = sbroutermoves.manual_continue(HOME, CFG, a.arg, same_thread=same)
         return emit(res, a.json)
     if op == "refresh":
         sbrouterusage.refresh_usage(HOME)

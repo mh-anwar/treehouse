@@ -22,10 +22,14 @@ import sbrouter
 ROUTER_REL = os.path.join(".sharedbox", "router.json")
 ROUTER_ON_REL = os.path.join(".sharedbox", "router-on")
 ROUTER_SUCCESSOR_ON_REL = os.path.join(".sharedbox", "router-successor-on")
+ROUTER_HANDOFF_MODE_REL = os.path.join(".sharedbox", "router-handoff-mode")
 ROUTER_LOG_REL = os.path.join(".sharedbox", "router-decisions.jsonl")
 ASK_TIMEOUT = 15
 ACTIVE_STATUSES = ("running", "starting", "queued", "pending", "waiting")
 LOG_KEEP = 200
+API_KEY_VARS = ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "XAI_API_KEY")
+PROXY_URL_VARS = ("ANTHROPIC_BASE_URL", "OPENAI_BASE_URL")
+HANDOFF_MODES = ("pickup", "same_thread")
 
 
 def state_path(home):
@@ -40,10 +44,35 @@ def router_enabled(cfg, home):
 
 
 def successor_enabled(cfg, home):
-    """Automatic same-thread switch on limit/dead account. Off by default."""
+    """Automatic thread continuation on limit/dead account. Off by default."""
     if str(cfg.get("ROUTER_SUCCESSOR") or "off").strip().lower() in ("1", "on", "true", "yes", "active"):
         return True
     return os.path.exists(os.path.join(home, ROUTER_SUCCESSOR_ON_REL))
+
+
+def handoff_mode(cfg, home):
+    """How automatic thread continuation hands off work: 'pickup' (default, lean new thread) or 'same_thread'."""
+    p = os.path.join(home, ROUTER_HANDOFF_MODE_REL)
+    try:
+        with open(p) as f:
+            v = f.read().strip().lower().replace("-", "_")
+        if v in HANDOFF_MODES:
+            return v
+    except OSError:
+        pass
+    v = str(cfg.get("ROUTER_HANDOFF") or "pickup").strip().lower().replace("-", "_")
+    return v if v in HANDOFF_MODES else "pickup"
+
+
+def set_handoff_mode(home, mode):
+    m = str(mode or "pickup").strip().lower().replace("-", "_")
+    if m not in HANDOFF_MODES:
+        raise ValueError(f"unknown handoff mode: {mode}")
+    p = os.path.join(home, ROUTER_HANDOFF_MODE_REL)
+    os.makedirs(os.path.dirname(p), mode=0o700, exist_ok=True)
+    with os.fdopen(os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        f.write(m + "\n")
+    return m
 
 
 def set_flag(home, rel, on):
@@ -115,8 +144,82 @@ def t3_base(home):
     return os.path.join(os.environ.get("T3CODE_HOME") or os.path.join(home, ".t3"), "userdata")
 
 
-def provider_instances(home):
-    """Enabled T3 provider instances from settings.json: {id: {driver, label, home_path, env}}."""
+def _nonempty(path):
+    try:
+        return os.path.getsize(path) > 0
+    except OSError:
+        return False
+
+
+def detect_billing(driver, home, home_path="", env_map=None, proc_env=None):
+    """Classify how a T3 provider instance bills usage without ever storing or printing secrets.
+
+    Returns:
+      - 'api_key': pay-per-token API key (excluded from automatic routing and failover by default)
+      - 'proxy': custom *_BASE_URL endpoint (e.g. a local subscription pool)
+      - 'subscription': confirmed OAuth subscription login
+      - 'unknown': no confirmed credentials found
+    """
+    env_map = {k: str(v or "").strip() for k, v in (env_map or {}).items() if str(v or "").strip()}
+    proc_env = proc_env if proc_env is not None else os.environ
+    # Custom base URL points at a local/external proxy rather than direct vendor API billing
+    if any(env_map.get(k) for k in PROXY_URL_VARS):
+        return "proxy"
+    # Direct API key configured on the instance itself -> pay-per-token
+    if any(env_map.get(k) for k in API_KEY_VARS):
+        return "api_key"
+
+    if driver == "codex":
+        cdir = home_path or os.path.expanduser(env_map.get("CODEX_HOME") or "") or os.path.join(home, ".codex")
+        auth_path = os.path.join(cdir, "auth.json")
+        if _nonempty(auth_path):
+            try:
+                with open(auth_path) as f:
+                    doc = json.load(f)
+            except (OSError, ValueError):
+                doc = {}
+            if isinstance(doc, dict):
+                tokens = doc.get("tokens") if isinstance(doc.get("tokens"), dict) else {}
+                auth_mode = str(doc.get("auth_mode") or "").lower()
+                if auth_mode == "api_key" or (doc.get("OPENAI_API_KEY") and not (tokens.get("id_token") or tokens.get("access_token"))):
+                    return "api_key"
+                if tokens.get("id_token") or tokens.get("access_token"):
+                    return "subscription"
+        if proc_env.get("OPENAI_API_KEY") or proc_env.get("CODEX_API_KEY"):
+            return "api_key"
+        return "unknown"
+
+    if driver == "claudeAgent":
+        if env_map.get("CLAUDE_CODE_OAUTH_TOKEN"):
+            return "subscription"
+        cdir = home_path or os.path.expanduser(env_map.get("CLAUDE_CONFIG_DIR") or "")
+        if cdir:
+            return "subscription" if _nonempty(os.path.join(cdir, ".credentials.json")) else "unknown"
+        if _nonempty(os.path.join(home, ".claude", ".credentials.json")) or _nonempty(
+                os.path.join(home, ".config", "treehouse", "claude-token")) or proc_env.get("CLAUDE_CODE_OAUTH_TOKEN"):
+            return "subscription"
+        if proc_env.get("ANTHROPIC_API_KEY"):
+            return "api_key"
+        return "unknown"
+
+    if driver == "antigravity":
+        adir = home_path or os.path.expanduser(env_map.get("ANTIGRAVITY_HOME") or "")
+        if adir:
+            if _nonempty(os.path.join(adir, "antigravity-oauth-token")) or _nonempty(
+                    os.path.join(adir, "antigravity-cli", "antigravity-oauth-token")):
+                return "subscription"
+            return "unknown"
+        if _nonempty(os.path.join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token")):
+            return "subscription"
+        if proc_env.get("GEMINI_API_KEY") or proc_env.get("GOOGLE_API_KEY"):
+            return "api_key"
+        return "unknown"
+
+    return "unknown"
+
+
+def provider_instances(home, proc_env=None):
+    """Enabled T3 provider instances from settings.json: {id: {driver, label, home_path, env_names, billing}}."""
     try:
         with open(os.path.join(t3_base(home), "settings.json")) as f:
             inst = json.load(f).get("providerInstances") or {}
@@ -132,12 +235,14 @@ def provider_instances(home):
         if driver not in ("claudeAgent", "codex", "antigravity"):
             continue
         hp = str(v.get("homePath") or "").strip()
+        exp_hp = os.path.expanduser(hp) if hp else ""
         env_map = {}
         for e in v.get("environment") or []:
             if isinstance(e, dict) and e.get("name"):
                 env_map[str(e["name"])] = str(e.get("value") or "")
+        billing = detect_billing(driver, home, home_path=exp_hp, env_map=env_map, proc_env=proc_env)
         out[sid] = {"id": sid, "driver": driver, "label": str(v.get("displayName") or sid),
-                    "home_path": os.path.expanduser(hp) if hp else "", "env_names": sorted(env_map)}
+                    "home_path": exp_hp, "env_names": sorted(env_map), "billing": billing}
     return out
 
 
@@ -293,10 +398,11 @@ def refresh_usage(home, now=None, codex_reader=read_codex_usage):
     for sid, info in insts.items():
         cur = dict(subs.get(sid) or {})
         cur.update(id=sid, driver=info["driver"], label=cur.get("label") or info["label"],
+                   billing=info.get("billing") or "unknown",
                    agents=agents.get(sid, 0), agents_at=int(now),
                    preference=prefs.get(sid, cur.get("preference") or "normal"),
                    plan_units=float(cur.get("plan_units") or 1.0))
-        if info["driver"] == "codex":
+        if info["driver"] == "codex" and info.get("billing") == "subscription":
             wins, err = codex_reader(info["home_path"], now=now)
             if err == 401:
                 cur = sbrouter.record_refusal(cur, 401, now, scope="account", reason="sign-in expired")
@@ -332,6 +438,7 @@ def summary_for_peer(home, now=None):
             continue
         out[sid] = {
             "id": sid, "driver": s.get("driver") or "", "label": s.get("label") or sid,
+            "billing": s.get("billing") or "unknown",
             "agents": int(s.get("agents") or 0), "burn": float(s.get("burn") or 0.0),
             "plan_units": float(s.get("plan_units") or 1.0),
             "windows": list(s.get("windows") or ()),

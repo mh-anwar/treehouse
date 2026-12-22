@@ -59,9 +59,12 @@ install_code() {
     for f in "$SRC"/lib/sb*.py; do do_ install -m 644 "$f" "$LIB/$(basename "$f")"; done
     for f in box sharedbox-admin sharedbox-janitor sharedbox-web sharedbox-tools sharedbox-health sharedbox-update \
              sharedbox-gate sharedbox-tune sharedbox-backup sharedbox-checkq sharedbox-recovery \
-             sharedbox-netguard sharedbox-wifi-guard sharedbox-successor sharedbox-witness; do
+             sharedbox-netguard sharedbox-wifi-guard; do
         do_ install -m 755 "$SRC/lib/$f" "$LIB/$f"
     done
+    # machine successor daemon and standalone witness (docs/successor.md; off by default)
+    do_ install -m 755 "$SRC/lib/sharedbox-successor" "$LIB/sharedbox-successor"
+    do_ install -m 755 "$SRC/lib/sharedbox-witness" "$LIB/sharedbox-witness"
     # shell helpers (bin/: not Python, so they stay out of lib/'s lint and compile checks)
     for f in sharedbox-docker sharedbox-heavy sharedbox-agent-guard sharedbox-route-shim; do
         do_ install -m 755 "$SRC/bin/$f" "$LIB/$f"

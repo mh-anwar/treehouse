@@ -23,6 +23,9 @@ HORIZON_H = 2.0            # minimum runway expected for a new session (or until
 RESET_FLOOR_H = 1.0        # floor on reset time in score denominator so an imminent reset can't dominate everything
 DEFAULT_AGENT_BURN = 0.05  # default units/hour per active agent before learned burn replaces it
 SHORT_WINDOW_SHARE = 0.125 # default 5-hour window size as a share of a weekly plan (1/8)
+SHORT_LOW_FRAC = 0.15      # below 15% left on a 5h window: demote so healthy subscriptions take new work first
+SHORT_TAPER_FRAC = 0.30    # below 30% left on a 5h window: taper score smoothly before hitting the 5h wall
+PROXY_WEIGHT = 0.85        # slight preference for direct subscriptions over opaque proxies (preserves native caches)
 FIRST_REQ_UNITS = 0.005    # minimum remaining units needed to cover a first request (~6 min of agent work)
 FRESH_MAX_S = 900          # readings under 15 min are taken as fact
 STALE_MAX_S = 3600         # readings 15-60 min are extrapolated; older than 60 min count as unknown
@@ -36,6 +39,7 @@ DEFAULT_WINDOW_H = {"5h": 5.0, "day": 24.0, "week": 168.0, "month": 720.0}
 WINDOW_ORDER = {"5h": 1, "day": 2, "week": 3, "month": 4}
 PREFS = ("normal", "prefer", "reserve", "never")
 PREF_WEIGHT = {"normal": 1.0, "prefer": 2.0, "reserve": 1.0, "never": 0.0}
+BILLING_MODES = ("subscription", "proxy", "api_key", "unknown")
 ROLE_DOWNGRADE = {"research", "test"}
 
 
@@ -275,25 +279,36 @@ def record_success(sub, now, model="", good_usage=False):
 
 # ---------- evaluation and selection ----------
 
-def evaluate(sub, now, model="", a=DEFAULT_AGENT_BURN, recent_starts=0.0):
-    """Evaluate one subscription at `now` for one additional agent. Returns a structured dict."""
+def evaluate(sub, now, model="", a=DEFAULT_AGENT_BURN, recent_starts=0.0, weight=1.0,
+             allow_api_billing=False, allow_unverified_billing=True):
+    """Evaluate one subscription at `now` for one additional agent (or `weight` agents). Returns a structured dict.
+
+    Never selects pay-per-token API-key instances unless `allow_api_billing=True`.
+    """
     sid = str(sub.get("id") or "")
     label = str(sub.get("label") or sid)
     pref = str(sub.get("preference") or "normal")
     if pref not in PREFS:
         pref = "normal"
+    billing = str(sub.get("billing") or "subscription").strip().lower()
+    if billing not in BILLING_MODES:
+        billing = "unknown"
     plan_units = float(sub.get("plan_units") or 1.0)
     agents = float(sub.get("agents") or 0.0)
     measured = float(sub.get("burn") or 0.0)
-    burn_with_new = effective_burn(measured, agents, recent_starts, a=a, extra=1.0)
+    burn_with_new = effective_burn(measured, agents, recent_starts, a=a, extra=max(0.1, float(weight or 1.0)))
     ref_state, ref_why, ref_until = refusal_state(sub, now, model)
-    base = {"id": sid, "label": label, "preference": pref, "agents": int(agents),
+    base = {"id": sid, "label": label, "preference": pref, "billing": billing, "agents": int(agents),
             "recent_starts": round(float(recent_starts), 2), "plan_units": plan_units,
             "state": ref_state, "refusal_reason": ref_why, "until": ref_until,
             "fits": False, "unknown": False, "score": 0.0, "min_lasts_h": 0.0,
             "longest_lasts_h": 0.0, "longest_reset_h": 0.0, "windows": [], "why": ""}
     if pref == "never":
         return dict(base, state="never", why="excluded by preference")
+    if billing == "api_key" and not allow_api_billing:
+        return dict(base, state="paid_api", why="pay-per-token API key (excluded from automatic routing)")
+    if billing == "unknown" and not allow_unverified_billing:
+        return dict(base, state="unverified_billing", why="billing mode unverified (skipped)")
     if ref_state != "ok":
         return dict(base, why=ref_why or ref_state)
 
@@ -310,10 +325,11 @@ def evaluate(sub, now, model="", a=DEFAULT_AGENT_BURN, recent_starts=0.0):
         reset_h = max(0.0, (resets_at - now) / 3600.0) if resets_at > now else DEFAULT_WINDOW_H.get(kind, 168.0)
         needed_h = min(reset_h, HORIZON_H) if resets_at > now else HORIZON_H
         has_first_req = left_units >= FIRST_REQ_UNITS
-        w_fits = has_first_req and lasts_h >= needed_h
+        short_ok = kind != "5h" or rem >= SHORT_LOW_FRAC
+        w_fits = has_first_req and short_ok and lasts_h >= needed_h
         win_results.append({"kind": kind, "left": round(rem, 4), "size": sz, "left_units": left_units,
                             "lasts_h": lasts_h, "reset_h": reset_h, "resets_at": int(resets_at),
-                            "has_first_req": has_first_req, "fits": w_fits})
+                            "has_first_req": has_first_req, "short_ok": short_ok, "fits": w_fits})
 
     if not win_results:
         return dict(base, state="unknown", unknown=True, why="usage unknown")
@@ -328,19 +344,27 @@ def evaluate(sub, now, model="", a=DEFAULT_AGENT_BURN, recent_starts=0.0):
     all_fit = all(w["fits"] for w in win_results)
     shortest = min(win_results, key=lambda x: x["lasts_h"])
     longest = max(win_results, key=lambda x: (WINDOW_ORDER.get(x["kind"], 3), x["size"]))
-    score = (longest["lasts_h"] / max(longest["reset_h"], RESET_FLOOR_H)) * PREF_WEIGHT[pref]
+    # Taper score smoothly when the 5-hour window drops below 30%, so work shifts before hitting the 5h wall.
+    short_wins = [w for w in win_results if w["kind"] == "5h"]
+    short_factor = min(1.0, min(w["left"] for w in short_wins) / SHORT_TAPER_FRAC) if short_wins else 1.0
+    proxy_factor = PROXY_WEIGHT if billing == "proxy" and pref != "prefer" else 1.0
+    score = (longest["lasts_h"] / max(longest["reset_h"], RESET_FLOOR_H)) * PREF_WEIGHT[pref] * short_factor * proxy_factor
+    low_short = next((w for w in win_results if not w["short_ok"]), None)
     why = (f"lasts {fmt_hours(shortest['lasts_h'])}" if all_fit else
            f"{shortest['kind']} window too low for a request" if not shortest["has_first_req"] else
+           f"5h window low ({int(round(low_short['left'] * 100))}% left)" if low_short else
            f"lasts only {fmt_hours(shortest['lasts_h'])} with {int(agents)} active")
     return dict(base, state="ok", fits=all_fit, score=score, min_lasts_h=shortest["lasts_h"],
                 longest_lasts_h=longest["lasts_h"], longest_reset_h=longest["reset_h"],
                 windows=win_results, why=why)
 
 
-def choose(subs, now, model="", eligible_ids=None, a=DEFAULT_AGENT_BURN, starts_by_sub=None):
-    """Choose the best subscription for one new start. Never refuses for lack of quota (falls back to least bad).
+def choose(subs, now, model="", eligible_ids=None, a=DEFAULT_AGENT_BURN, starts_by_sub=None, weight=1.0,
+           allow_api_billing=False, allow_unverified_billing=True):
+    """Choose the best subscription for one new start. Never refuses for lack of quota (falls back to least bad),
+    and never selects a pay-per-token API key unless `allow_api_billing=True`.
 
-    Returns None only if no subscription is eligible at all (e.g. all dead/out/short/never).
+    Returns None only if no subscription is eligible at all (e.g. all dead/out/short/never/paid_api).
     """
     starts_by_sub = starts_by_sub or {}
     allow = set(eligible_ids) if eligible_ids is not None else None
@@ -354,7 +378,8 @@ def choose(subs, now, model="", eligible_ids=None, a=DEFAULT_AGENT_BURN, starts_
             rs = recent_starts_weight(rs, now)
         elif rs is None:
             rs = recent_starts_weight(s.get("starts") or (), now)
-        ev = evaluate(s, now, model=model, a=a, recent_starts=float(rs or 0.0))
+        ev = evaluate(s, now, model=model, a=a, recent_starts=float(rs or 0.0), weight=weight,
+                      allow_api_billing=allow_api_billing, allow_unverified_billing=allow_unverified_billing)
         ev["_last_unknown_start"] = float(s.get("last_unknown_start") or 0)
         evals.append(ev)
 
@@ -429,10 +454,15 @@ def explain_sub(ev, now):
         return f"{ev['label']}: refusing requests{back}"
     if st == "never":
         return f"{ev['label']}: excluded"
+    if st == "paid_api":
+        return f"{ev['label']}: pay-per-token API key (skipped automatically)"
+    if st == "unverified_billing":
+        return f"{ev['label']}: billing mode unverified (skipped)"
     if st == "unknown":
         return f"{ev['label']}: usage unknown"
     ag = ev.get("agents") or 0
     ag_txt = f"{ag} agent{'s' if ag != 1 else ''}" if ag else "idle"
     rst = f", resets in {fmt_hours(ev['longest_reset_h'])}" if ev.get("longest_reset_h") else ""
     pref = f" [{ev['preference']}]" if ev.get("preference") not in (None, "normal") else ""
-    return f"{ev['label']}: lasts about {fmt_hours(ev['min_lasts_h'])}{rst} ({ag_txt}){pref}"
+    proxy = " [proxy]" if ev.get("billing") == "proxy" else ""
+    return f"{ev['label']}: lasts about {fmt_hours(ev['min_lasts_h'])}{rst} ({ag_txt}){pref}{proxy}"
