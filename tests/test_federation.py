@@ -159,6 +159,19 @@ class SshAndT3(unittest.TestCase):
         self.assertEqual(f.known_hosts_lines({"oakbox": "100.64.0.12"}, {"oakbox": d}),
                          ["oakbox,100.64.0.12 " + f.key_id(fake_key("host"))])
 
+    def test_the_owners_keys_are_only_fingerprints(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.mkdir(os.path.join(d, ".ssh"))
+            for name, text in (("id_ed25519.pub", fake_key("own")), ("id_junk.pub", "hello"), ("other.pub", fake_key("other"))):
+                with open(os.path.join(d, ".ssh", name), "w") as fh:
+                    fh.write(text + "\n")
+            os.mkfifo(os.path.join(d, ".ssh", "id_pipe.pub"))
+            got = f.account_key_prints(d)
+        self.assertEqual(got, [f.key_print(f.key_id(fake_key("own")) + " another label")])
+        doc = f.build_roster("oakbox", "secondary", {}, 1, NOW, owner_keys=got + ["junk", 1])
+        self.assertEqual(doc["owner_keys"], got)
+        self.assertNotIn(fake_key("own").split()[1], f.encode(doc).decode())
+
     def test_pair_token(self):
         self.assertEqual(f.pair_token("http://1.2.3.4:20000/pair#token=ABC123"), "ABC123")
         self.assertEqual(f.pair_token("http://1.2.3.4:20000/pair?token=XYZ"), "XYZ")

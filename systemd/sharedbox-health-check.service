@@ -7,4 +7,5 @@ Type=oneshot
 ExecStart=/usr/lib/sharedbox/sharedbox-health check --send
 Nice=10
 IOSchedulingClass=idle
-TimeoutStartSec=15min
+# it may look again 12 minutes later (KEYS_AGAIN)
+TimeoutStartSec=30min

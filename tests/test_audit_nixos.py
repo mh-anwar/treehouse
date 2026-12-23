@@ -11,6 +11,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sbtestenv  # noqa: E402,F401  (first: shared conf/state for the run)
 import sbaudit  # noqa: E402
+from test_federation import fake_key  # noqa: E402
 
 
 class NixOS(unittest.TestCase):
@@ -121,6 +122,46 @@ class NixOS(unittest.TestCase):
                 mock.patch.object(sbaudit, "read", lambda p: "ssh-ed25519 AAAAexamplekey x" if p.endswith("authorized_keys") else None):
             self.a.check_keys()
         self.assertEqual([f["title"] for f in self.a.findings], ["new SSH key(s) in /home/ada/.ssh/authorized_keys since last audit"])
+
+    def keys_found(self, lines, baseline, cfg=None, docs=None):
+        """Titles of what the key check says about ada's file (the owner account) with these lines."""
+        ada = type("P", (), {"pw_name": "ada", "pw_uid": 1000, "pw_dir": "/home/ada", "pw_shell": "/bin/bash"})()
+        self.a.cfg, self.a.findings, self.a.baseline = {**sbaudit.sb.DEFAULTS, **(cfg or {})}, [], baseline
+        with mock.patch.object(sbaudit.pwd, "getpwall", lambda: [ada]), mock.patch.object(sbaudit, "from_config", lambda p: False), \
+                mock.patch.object(sbaudit.sb, "owner_account", lambda c: ada), \
+                mock.patch.object(sbaudit.sb, "read_json", lambda p, d=None: {"docs": docs or {}}), \
+                mock.patch.object(sbaudit, "read", lambda p: "\n".join(lines) if p.endswith("authorized_keys") else None):
+            self.a.check_keys()
+        return self.ids()
+
+    def test_a_key_with_a_known_keys_label_is_new(self):
+        mine, other = (f"{fake_key(n)} ada@birchbox fleet" for n in ("mine", "other"))
+        self.assertEqual(self.keys_found([mine], {}), [])
+        base = self.a.new_baseline
+        self.assertEqual(self.keys_found([mine], base), [])
+        self.assertEqual(self.keys_found([mine, other], base), ["newkey"])
+        limited = 'command="/bin/true" ' + mine
+        self.assertEqual(self.keys_found([limited], {}), [])
+        self.assertEqual(self.keys_found([mine], self.a.new_baseline), ["newkey"])   # its restriction went away
+        old = {"keys": {"/home/ada/.ssh/authorized_keys": [mine.split()[-2][-12:]]}}   # saved before whole lines counted
+        self.assertEqual(self.keys_found([mine], old), [])
+        self.assertEqual(self.keys_found([mine, fake_key("third") + " eve"], old), ["newkey"])
+
+    def test_a_linked_machines_own_key_is_known(self):
+        import time
+        now, key = time.time(), fake_key("oak") + " ada@oakbox"
+        cfg = {"BOXES": "birchbox=100.64.0.1 oakbox=100.64.0.2"}
+        doc = {"ts": now, "owner_keys": [sbaudit.sbfed.key_print(key)]}
+        base = {"key_lines": {}}
+        self.assertEqual(self.keys_found([key], base, cfg, {"oakbox": doc}), [])
+        for why, c, docs, lines in (
+                ("another key with its label", cfg, {"oakbox": doc}, [key, fake_key("eve") + " ada@oakbox"]),
+                ("not a linked machine", {"BOXES": ""}, {"oakbox": doc}, [key]),
+                ("a machine that went silent", cfg, {"oakbox": {**doc, "ts": now - 30 * 86400}}, [key]),
+                ("a roster without keys", cfg, {"oakbox": {"ts": now}}, [key]),
+                ("the key with options", cfg, {"oakbox": doc}, ['command="/bin/sh" ' + key])):
+            with self.subTest(why):
+                self.assertEqual(self.keys_found(lines, base, c, docs), ["newkey"])
 
     def test_a_weekly_finding_is_looked_at_again(self):
         with tempfile.NamedTemporaryFile() as f:

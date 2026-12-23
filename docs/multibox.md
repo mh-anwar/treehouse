@@ -207,7 +207,8 @@ Mirroring (a)'s *result* (same UID, groups, limits, port block) with (d)'s *tran
 - `sharedbox-fed.timer` (every 5 min, oneshot `sharedbox-admin fed-sync`) on every box:
   1. Builds this box's roster: each friend's name, uid, status, limits, home box, their per-user box-to-box
      public key (`~/.ssh/id_treehouse`, made as the user on first use) and, on the home box only, the keys
-     the user added themselves (their laptop). Plus this box's SSH host key. Signed with `ssh-keygen -Y sign`
+     the user added themselves (their laptop). Plus this box's SSH host key, and fingerprints of the owner account's keys
+     here (`~/.ssh/id_*.pub`): the others' security check knows them, they authorize nothing. Signed with `ssh-keygen -Y sign`
      (namespace `treehouse-roster`), written to `/var/lib/sharedbox/fed/roster.json`, served by sharedbox-web
      at `GET /api/peer/roster` to BOXES IPs only (same check as `/api/box`).
   2. Pulls the other boxes' rosters, verifies the signature *for that box's name*, refuses older serials
@@ -271,6 +272,8 @@ run` mirrors are caches, removed by the weekly clean once unused for MIRROR_KEEP
 
 - Root on any trusted box can add keys to any friend on the others (rosters contribute keys). All boxes are
   the owner's; `allowed_signers` is the trust list.
+- The owner account on a trusted box can name a key in that box's roster, and the others' security check then doesn't
+  report it as new. That account can already sign in to them; any other new key is still reported.
 - T3's linked-environment polling may wake a friend's socket-activated T3 on the other box now and then; watch
   memory on oakbox after the first day.
 - `t3 environment link` is a T3 CLI surface that may change; a failed link is logged (`fed-status`) and

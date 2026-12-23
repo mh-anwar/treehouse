@@ -27,6 +27,8 @@ Stdlib only.
 
 import base64
 import calendar
+import glob
+import hashlib
 import json
 import os
 import re
@@ -103,6 +105,28 @@ def key_id(line):
     return f"{p[0]} {p[1]}" if len(p) >= 2 else line
 
 
+PRINT_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def key_print(line):
+    """SHA-256 of a plain public key, whatever its comment; "" for anything else, a line with options too."""
+    k = clean_key(line)
+    return hashlib.sha256(key_id(k).encode()).hexdigest() if k else ""
+
+
+def account_key_prints(home):
+    """Fingerprints of an account's own SSH keys (~/.ssh/id_*.pub), for its machine's roster."""
+    out = set()
+    for p in sorted(glob.glob(os.path.join(glob.escape(home), ".ssh", "id_*.pub")))[:MAX_KEYS]:
+        try:
+            if os.path.isfile(p):   # never wait on a pipe
+                with open(p, errors="replace") as f:
+                    out.add(key_print(f.read(16 << 10)))
+        except OSError:
+            continue
+    return sorted(out - {""})
+
+
 def managed_block(text, lines):
     """text with our BEGIN..END block replaced by `lines` (appended when missing, removed when lines is empty).
     Everything outside the block is the user's and is kept byte for byte."""
@@ -136,7 +160,7 @@ def own_keys(authorized_text):
 
 def build_roster(box, box_role, users, serial, now, host_key="", power=None, holds=None,
                  handover=None, public=False, record=None, record_sha="", recovery=None, maintenance=None,
-                 maintenance_for=None, nix=None):
+                 maintenance_for=None, nix=None, owner_keys=None):
     """users: {name: {uid, status, home, limits, keys}}. Keys are cleaned here; bad entries dropped.
     power: this machine's wired ports and LANs (sbpower.self_report), so the others can turn it on after it's off;
     holds: {box: {at, by}} machines turned off on purpose, so a machine that was off at the time learns it too.
@@ -152,7 +176,9 @@ def build_roster(box, box_role, users, serial, now, host_key="", power=None, hol
     maintenance: this machine's planned-maintenance mark ({at, until, why, cleared}; sbrecovery.clean_mark), so the
     others don't alert about it, wake it or wait for it, even the ones that were off when it was set.
     maintenance_for: {machine: mark} marks set here for other machines that can't announce one themselves.
-    nix: this machine's public key and build features for Nix builds across machines (sbnixremote.offer)."""
+    nix: this machine's public key and build features for Nix builds across machines (sbnixremote.offer).
+    owner_keys: fingerprints of the owner account's SSH keys here (account_key_prints), so the security check on the others
+    knows them. They authorize nothing, and no key or comment is in them: every account can read a roster."""
     out = {}
     for name, u in sorted(users.items()):
         if not NAME_RE.fullmatch(name) or not isinstance(u.get("uid"), int):
@@ -192,6 +218,9 @@ def build_roster(box, box_role, users, serial, now, host_key="", power=None, hol
             doc["maintenance_for"] = {n: m for n, m in marks.items() if m}
     if nix:
         doc["nix"] = nix
+    prints = [k for k in owner_keys or [] if isinstance(k, str) and PRINT_RE.fullmatch(k)][:MAX_KEYS]
+    if prints:
+        doc["owner_keys"] = prints
     if public:  # the tunnel id it runs (True when it doesn't know it)
         doc["public"] = public if isinstance(public, str) and re.fullmatch(r"[A-Za-z0-9-]{1,64}", public) else True
     if isinstance(record_sha, str) and re.fullmatch(r"[0-9a-f]{64}", record_sha):

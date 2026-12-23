@@ -113,6 +113,7 @@ def fed_sync(cfg, a=None):
             sbpower.write_power(POWER_FILE, cur.get("machines") or {}, my_holds)
     hs = handover_state()
     my_record = record_self(cfg, me, my_role)
+    owner = sb.owner_account(cfg)
     # rosters are readable by every account here and on the other machines: only the friend-level copy goes in,
     # with the full record's digest; root on the others fetches the full one with a signed request (record_full)
     doc = sbfed.build_roster(me, my_role, users, time.time_ns() // 1_000_000, now, host_key,
@@ -123,7 +124,7 @@ def fed_sync(cfg, a=None):
                              maintenance=sb.read_json(os.path.join(sb.STATE_DIR, "recovery", "maintenance.json"), None),
                              maintenance_for=sb.read_json(os.path.join(sb.STATE_DIR, "recovery",
                                                                        "maintenance-others.json"), None),
-                             nix=nix_offer())
+                             nix=nix_offer(), owner_keys=sbfed.account_key_prints(owner.pw_dir) if owner else None)
     why = "this machine's record is too big for its roster: the others get only its full record" \
         if my_record and "record" not in doc else ""
     if st["applied"].get("record_too_big", "") != why:
@@ -205,7 +206,6 @@ def fed_sync(cfg, a=None):
     # are kept working (they end after a month, and new sessions can't move over one that has), and which machines answer
     # is noted (box's fed_peers: without it everything that goes to "the other machines" quietly goes nowhere)
     # ("owner-list": a name of its own, so the first pass that notes it runs at the first sync after an update)
-    owner = sb.owner_account(cfg)
     if owner and owner.pw_name not in local_uids and now - st["linked"].get("owner-list:" + owner.pw_name, 0) > sbfed.LINK_EVERY:
         r = user_json(owner, ["link"], {"peers": {p: ip for p, ip in boxes.items() if p != me}, "self": me, "home": True,
                                         "force": force, "only_t3": True, "note": True}, timeout=600)
