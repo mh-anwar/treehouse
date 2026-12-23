@@ -19,7 +19,8 @@ Stdlib only.
 import json
 import os
 
-HORIZON_H = 2.0            # minimum runway expected for a new session (or until reset if sooner)
+HORIZON_H = 2.0            # minimum runway expected on weekly/day windows (or until reset if sooner)
+SHORT_HORIZON_H = 1.0      # minimum runway expected on 5h windows (a full 1x plan with 1 agent lasts 1.25h -> fits)
 RESET_FLOOR_H = 1.0        # floor on reset time in score denominator so an imminent reset can't dominate everything
 DEFAULT_AGENT_BURN = 0.05  # default units/hour per active agent before learned burn replaces it
 SHORT_WINDOW_SHARE = 0.125 # default 5-hour window size as a share of a weekly plan (1/8)
@@ -356,7 +357,8 @@ def evaluate(sub, now, model="", a=DEFAULT_AGENT_BURN, recent_starts=0.0, weight
         lasts_h = left_units / burn_with_new if burn_with_new > 0 else 0.0
         resets_at = float(w.get("resets_at") or 0)
         reset_h = max(0.0, (resets_at - now) / 3600.0) if resets_at > now else DEFAULT_WINDOW_H.get(kind, 168.0)
-        needed_h = min(reset_h, HORIZON_H) if resets_at > now else HORIZON_H
+        horizon = SHORT_HORIZON_H if kind == "5h" else HORIZON_H
+        needed_h = min(reset_h, horizon) if resets_at > now else horizon
         has_first_req = left_units >= FIRST_REQ_UNITS
         short_ok = kind != "5h" or rem >= SHORT_LOW_FRAC
         w_fits = has_first_req and short_ok and lasts_h >= needed_h
@@ -440,13 +442,24 @@ def choose(subs, now, model="", eligible_ids=None, a=DEFAULT_AGENT_BURN, starts_
         winner = max(fit_reserve, key=lambda e: (round(e["score"], 9), e["min_lasts_h"], e["id"]))
         return _result(winner, evals, all_low=False, note="using reserved subscription")
 
-    # 4. Fallback: none fits -> pick non-refused subscription whose shortest window lasts longest
+    # 4. Fallback: none fits -> respect preference (non-reserve before reserve) and 5h health
+    #    (prefer non-reserve ok with healthy 5h -> non-reserve unknown -> non-reserve low ok -> reserve).
     alive = [e for e in evals if e["state"] in ("ok", "unknown")]
     if not alive:
         return None
-    ok_alive = [e for e in alive if e["state"] == "ok"]
-    pool = ok_alive or alive
-    winner = max(pool, key=lambda e: (round(e["min_lasts_h"], 9), round(e["score"], 9), e["id"]))
+    non_res = [e for e in alive if e["preference"] != "reserve"]
+    tier = non_res or alive
+    ok_short_healthy = [e for e in tier if e["state"] == "ok" and all(w.get("short_ok", True) for w in e.get("windows") or ())]
+    unk_ready = [e for e in tier if e["state"] == "unknown" and now - e["_last_unknown_start"] >= UNKNOWN_COOLDOWN_S]
+    ok_any = [e for e in tier if e["state"] == "ok"]
+    if ok_short_healthy:
+        winner = max(ok_short_healthy, key=lambda e: (round(e["min_lasts_h"], 9), round(e["score"], 9), e["id"]))
+    elif unk_ready:
+        winner = min(unk_ready, key=lambda e: (e["_last_unknown_start"], e["id"]))
+    elif ok_any:
+        winner = max(ok_any, key=lambda e: (round(e["min_lasts_h"], 9), round(e["score"], 9), e["id"]))
+    else:
+        winner = min(tier, key=lambda e: (e["_last_unknown_start"], e["id"]))
     return _result(winner, evals, all_low=True, note="all subscriptions are low; picked the one that lasts longest")
 
 

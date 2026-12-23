@@ -132,10 +132,12 @@ def successor_action(cfg, req, by):
             return {"ok": False, "error": "Automatic mode requires an outside witness (or use watch mode first)."}
         cur_role = sbfed.role(cfg)
         main_now = me if cur_role == "primary" else (followed_primaries(cfg, time.time()) or [""])[0]
+        if not main_now:
+            return {"ok": False, "error": "Cannot arm Successor while the current main machine is unknown."}
         auth = sb.read_json(AUTH_PATH, {}) or {}
         if not auth.get("epoch"):
-            ws = sbsuccessor.WitnessState.bootstrap(main_now or me, sorted(boxes), _boot_id(), time.time(),
-                                                    homes=sbsuccessor.default_homes(main_now or me, copies_on=False))
+            ws = sbsuccessor.WitnessState.bootstrap(main_now, sorted(boxes), _boot_id(), time.time(),
+                                                    homes=sbsuccessor.default_homes(main_now, copies_on=False))
             os.makedirs(os.path.dirname(AUTH_PATH), mode=0o700, exist_ok=True)
             sb.write_json_durable(AUTH_PATH, ws.snapshot(), mode=0o600)
         # Arming fail-safe in active mode: write BOX_ROLE=secondary so an older system boot never acts as primary

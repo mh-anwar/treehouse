@@ -160,6 +160,17 @@ def _nonempty(path):
         return False
 
 
+def _claude_has_api_key_helper(config_dir):
+    """True if Claude's settings.json defines `apiKeyHelper` (supplies a pay-per-token API key dynamically)."""
+    p = os.path.join(config_dir, "settings.json")
+    try:
+        with open(p) as f:
+            doc = json.load(f)
+        return isinstance(doc, dict) and bool(str(doc.get("apiKeyHelper") or "").strip())
+    except (OSError, ValueError):
+        return False
+
+
 def _claude_oauth_subscription(cred_path):
     """True iff Claude `.credentials.json` holds a flat-rate OAuth login (not signed-out/mcp-only or Console API)."""
     if not _nonempty(cred_path):
@@ -228,20 +239,22 @@ def detect_billing(driver, home, home_path="", env_map=None, proc_env=None):
                 doc = {}
             if isinstance(doc, dict):
                 tokens = doc.get("tokens") if isinstance(doc.get("tokens"), dict) else {}
-                auth_mode = str(doc.get("auth_mode") or "").lower()
-                if auth_mode == "api_key" or (doc.get("OPENAI_API_KEY") and not (tokens.get("id_token") or tokens.get("access_token"))):
+                auth_mode = str(doc.get("auth_mode") or "").strip().lower()
+                if auth_mode in ("api_key", "apikey") or (doc.get("OPENAI_API_KEY") and not (tokens.get("id_token") or tokens.get("access_token"))):
                     return "api_key"
                 if tokens.get("id_token") or tokens.get("access_token"):
                     return "subscription"
         return "unknown"
 
     if driver == "claudeAgent":
-        # Claude Code prefers ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN over OAuth files
+        # Claude Code prefers ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN / apiKeyHelper over OAuth files
         if eff_env("ANTHROPIC_API_KEY") or eff_env("ANTHROPIC_AUTH_TOKEN"):
+            return "api_key"
+        cdir = home_path or os.path.expanduser(raw_env.get("CLAUDE_CONFIG_DIR", "").strip())
+        if _claude_has_api_key_helper(cdir or os.path.join(home, ".claude")):
             return "api_key"
         if eff_env("CLAUDE_CODE_OAUTH_TOKEN"):
             return "subscription"
-        cdir = home_path or os.path.expanduser(raw_env.get("CLAUDE_CONFIG_DIR", "").strip())
         if cdir:
             return "subscription" if _claude_oauth_subscription(os.path.join(cdir, ".credentials.json")) else "unknown"
         if _claude_oauth_subscription(os.path.join(home, ".claude", ".credentials.json")) or _nonempty(
@@ -363,7 +376,8 @@ def read_codex_usage(codex_home="", base_env=None, now=None):
     """Query `codex app-server` `account/rateLimits/read` (official Codex protocol, uses no quota).
     Returns (windows, error_code): error_code is 401 when unauthorized, 0 otherwise."""
     now = now or time.time()
-    env = {k: v for k, v in (base_env if base_env is not None else os.environ).items() if k != "OPENAI_API_KEY"}
+    env = {k: v for k, v in (base_env if base_env is not None else os.environ).items()
+           if k not in ("OPENAI_API_KEY", "CODEX_API_KEY")}
     if codex_home:
         env["CODEX_HOME"] = codex_home
     try:

@@ -508,6 +508,10 @@ def choose_subscription(tool, inp, th, router_state, ready_map, now, sub_sent=No
         if not info or not info.get("provider"):
             return "", ""  # unknown named model: do not guess driver
         req_driver = str(info["provider"])
+    else:
+        # Without an explicit model, stay on the parent thread's driver so inherited model slugs stay valid.
+        cur_inst = str(((th or {}).get("model") or {}).get("instanceId") or "")
+        req_driver = (ready_map or {}).get(cur_inst) or (subs_map.get(cur_inst) or {}).get("driver") or ""
     eligible = []
     for sid, s in subs_map.items():
         if not isinstance(s, dict):

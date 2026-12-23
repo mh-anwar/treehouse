@@ -278,13 +278,28 @@ def cmd_run(a):
                             cmd_fence(a)
                             held_permit = False
                     elif rep.get("epoch"):
+                        prev_ep = node.epoch
                         node.sync_view(rep, boottime())
+                        if node.epoch > prev_ep and rep.get("main"):
+                            # Durably record the newer witness epoch so `box successor off` never restores stale primary!
+                            sb.write_json_durable(auth_path, {
+                                "v": 1, "epoch": int(rep["epoch"]), "main": str(rep["main"]),
+                                "members": list(rep.get("members") or node.members),
+                                "counter": int(rep.get("counter") or 0),
+                            }, mode=0o600)
                         _save_runtime(node)
                 else:
                     with urllib.request.urlopen(witness_url.rstrip("/") + "/health", timeout=10) as r:
                         outer = json.loads(r.read(65536))
                     view = _decode_witness_reply(outer)
+                    prev_ep = node.epoch
                     node.sync_view(view, boottime())
+                    if node.epoch > prev_ep and view.get("main"):
+                        sb.write_json_durable(auth_path, {
+                            "v": 1, "epoch": int(view["epoch"]), "main": str(view["main"]),
+                            "members": list(view.get("members") or node.members),
+                            "counter": int(view.get("counter") or 0),
+                        }, mode=0o600)
                     extra_wait = _rank_extra_wait(cfg, me)
                     if extra_wait is not None and node.candidate_ready(boottime()) and (
                             node.observed_wait(boottime()) >= wait_s + extra_wait):

@@ -375,7 +375,7 @@ class ThreadSuccessorProtocol(unittest.TestCase):
                 self.assertEqual(len(calls), 1)
                 self.assertEqual(calls[0][:4], ["thread", "start", "--provider", "claude-2"])
                 prompt_sent = calls[0][-1]
-                self.assertIn("$pickup", prompt_sent)
+                self.assertIn("Pick up and continue", prompt_sent)
                 self.assertIn("/wt/a", prompt_sent)
                 self.assertLess(len(prompt_sent), 700)
                 res2 = sbroutermoves.move_thread(home, items[0], rst, now,
@@ -551,6 +551,65 @@ class ThreadSuccessorProtocol(unittest.TestCase):
             on_sum = sbrouterusage.summary_for_peer(home, cfg={"ROUTER": "1"}, now=NOW)
             self.assertIn("claude-1", on_sum)
             self.assertNotIn("secret provider error text", json.dumps(on_sum))
+
+    def test_5h_fallback_prefers_unknown_over_low_5h_and_respects_reserve(self):
+        # Full 1x plan with 1 active agent lasts 1.25h on 5h -> cleanly fits under SHORT_HORIZON_H=1.0
+        full1x = sub("full-1x", 1.0, 168, agents=1, short_left=1.0, short_reset_h=4.0)
+        self.assertTrue(sbrouter.evaluate(full1x, NOW)["fits"])
+        # Low-5h Codex (10% left) must NOT beat an idle unknown Claude account in fallback!
+        low_codex = sub("codex", 0.80, 72, short_left=0.10, short_reset_h=2.0, driver="codex")
+        idle_claude = {"id": "claude", "label": "claude", "driver": "claudeAgent", "billing": "subscription",
+                       "plan_units": 1.0, "agents": 0, "burn": 0.0, "preference": "normal", "windows": []}
+        self.assertEqual(sbrouter.choose([low_codex, idle_claude], NOW)["id"], "claude")
+        # Non-reserve beats reserve in fallback
+        res_sub = sub("res", 0.04, 10, short_left=0.5, pref="reserve")
+        norm_sub = sub("norm", 0.03, 10, short_left=0.5, pref="normal")
+        self.assertEqual(sbrouter.choose([res_sub, norm_sub], NOW)["id"], "norm")
+
+    def test_limit_recovery_guard_and_unconfirmed_timeout_stops_retrying(self):
+        with tempfile.TemporaryDirectory() as home:
+            item = {"thread_id": "th-lr", "title": "LR", "project_id": "p1", "project_root": "/srv/p1",
+                    "worktree": "", "interaction_mode": "default", "runtime_mode": "full-access", "run_id": "r1",
+                    "ordinal": 1, "completed_at": NOW - 300, "provider": "claude-1", "model": "claude-opus-4",
+                    "classification": {"action": "long_limit", "status": 429, "reset_at": NOW + 3600, "reason": "limit"}}
+            rst = {"subs": {
+                "claude-1": sub("claude-1", 0.10, 10, driver="claudeAgent"),
+                "claude-2": sub("claude-2", 0.80, 72, driver="claudeAgent"),
+            }, "starts": {}}
+            # T3 limitRecovery armed -> wait_t3_limit_recovery (never spawns duplicate agent!)
+            chk_lr = lambda *a, **k: {"ok": True, "same_run": True, "pending_requests": 0, "queued_or_active": 0,
+                                      "live_delegates": 0, "limit_recovery_armed": True, "marker_found": False}
+            r_lr = sbroutermoves.move_thread(home, item, rst, NOW, check_fn=chk_lr, active=True, mode="pickup")
+            self.assertEqual(r_lr["action"], "wait_t3_limit_recovery")
+            # Timeout with NO marker appearing on next tick -> marks uncertain_manual and stops retrying!
+            chk_ok = lambda *a, **k: {"ok": True, "same_run": True, "pending_requests": 0, "queued_or_active": 0,
+                                      "live_delegates": 0, "limit_recovery_armed": False, "marker_found": False}
+            r1 = sbroutermoves.move_thread(home, item, rst, NOW,
+                                           t3_exec=lambda a, **k: (-1, {"timeout": True}, "TimeoutExpired"),
+                                           check_fn=chk_ok, active=True, mode="pickup")
+            self.assertEqual(r1["action"], "uncertain_timeout")
+            calls = []
+            r2 = sbroutermoves.move_thread(home, item, rst, NOW + 60,
+                                           t3_exec=lambda a, **k: calls.append(a) or (0, {}, ""),
+                                           check_fn=chk_ok, active=True, mode="pickup")
+            self.assertEqual(r2["action"], "uncertain_manual")
+            self.assertEqual(calls, [])
+            # Third tick sees journaled 'uncertain' and returns already_handled
+            r3 = sbroutermoves.move_thread(home, item, rst, NOW + 120, check_fn=chk_ok, active=True, mode="pickup")
+            self.assertEqual(r3["action"], "already_handled")
+
+    def test_codex_apikey_spelling_and_claude_api_key_helper(self):
+        with tempfile.TemporaryDirectory() as home:
+            os.makedirs(os.path.join(home, ".codex"))
+            with open(os.path.join(home, ".codex", "auth.json"), "w") as f:
+                json.dump({"auth_mode": "apikey", "OPENAI_API_KEY": "sk", "tokens": {"id_token": "old"}}, f)
+            self.assertEqual(sbrouterusage.detect_billing("codex", home, proc_env={}), "api_key")
+            os.makedirs(os.path.join(home, ".claude"))
+            with open(os.path.join(home, ".claude", ".credentials.json"), "w") as f:
+                json.dump({"claudeAiOauth": {"accessToken": "tok", "subscriptionType": "max"}}, f)
+            with open(os.path.join(home, ".claude", "settings.json"), "w") as f:
+                json.dump({"apiKeyHelper": "/usr/local/bin/get-key"}, f)
+            self.assertEqual(sbrouterusage.detect_billing("claudeAgent", home, proc_env={}), "api_key")
 
 
 if __name__ == "__main__":

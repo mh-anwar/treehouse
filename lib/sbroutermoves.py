@@ -167,13 +167,13 @@ def continuation_text(from_label, to_label, reason, key):
 
 
 def pickup_text(item, from_label, to_label, reason, key):
-    """Compact `/pickup` continuation prompt (bounded, zero raw context dump) for a fresh thread."""
+    """Compact continuation prompt (bounded, zero raw context dump) for a fresh thread across any driver."""
     tid = item["thread_id"]
     wt = str(item.get("worktree") or "").strip()
     where = f" Checkout/worktree: {wt}." if wt else ""
     plan_note = " Keep in plan mode (do not edit files until approved)." if item.get("interaction_mode") == "plan" else ""
     short_reason = str(reason or "subscription limit")[:120]
-    return (f"$pickup Continue thread {tid} (moved from {from_label} to {to_label}: {short_reason}).{where}{plan_note} "
+    return (f"Pick up and continue thread {tid} (moved from {from_label} to {to_label}: {short_reason}).{where}{plan_note} "
             "Keep context lean: check `git status` and recent commits first to see what is already done on disk, "
             "then use `t3_thread_read` on that thread only for the open user requests and decisions—do not replay "
             "full tool logs or redo finished steps, and do not duplicate running delegates. Settle the old thread "
@@ -298,8 +298,22 @@ def scan_failed_threads(home, now=None):
         con.close()
 
 
-def thread_live_checks(home, thread_id, expected_run_id, worktree, project_id, marker=""):
+def _has_active_limit_recovery(td, now):
+    """True if T3 itself armed `limitRecovery` (autoResume) on this thread so spawning a second thread would clash."""
+    if not isinstance(td, dict):
+        return False
+    lr = td.get("limitRecovery")
+    if not isinstance(lr, dict):
+        return False
+    if lr.get("autoResume") is False:
+        return False
+    reset_at = _iso_ts(lr.get("resetAt"))
+    return bool(lr.get("autoResume") or (reset_at and reset_at > now))
+
+
+def thread_live_checks(home, thread_id, expected_run_id, worktree, project_id, marker="", now=None):
     """Re-inspect T3's DB directly before acting. Returns dict of safety flags."""
+    now = now or time.time()
     path = db_path(home)
     if not os.path.exists(path):
         return {"ok": False, "error": "database missing"}
@@ -317,6 +331,7 @@ def thread_live_checks(home, thread_id, expected_run_id, worktree, project_id, m
         td = json.loads(trow[2]) if trow[2] else {}
         if td.get("settledAt"):
             return {"ok": False, "error": "thread settled"}
+        limit_recovery_armed = _has_active_limit_recovery(td, now)
         latest = con.execute(
             "SELECT run_id, status FROM orchestration_v2_projection_runs WHERE thread_id = ? ORDER BY ordinal DESC LIMIT 1",
             (thread_id,),
@@ -354,23 +369,39 @@ def thread_live_checks(home, thread_id, expected_run_id, worktree, project_id, m
         marker_found = False
         marker_thread_id = ""
         if marker:
-            # Global lookup across T3 v2 messages (with fallback to turn_items and legacy table)
-            # catches both same-thread sends and newly created /pickup threads after a timeout.
+            # Time-bounded lookup across T3 v2 messages & turn_items (avoids full-scanning multi-GB DBs).
             tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            since_iso = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(now - 2 * ACTIVE_WINDOW_S))
             if "orchestration_v2_projection_messages" in tables:
-                mrow = con.execute(
-                    "SELECT thread_id FROM orchestration_v2_projection_messages "
-                    "WHERE instr(COALESCE(search_text, '') || ' ' || COALESCE(payload_json, ''), ?) > 0 LIMIT 1",
-                    (marker,),
-                ).fetchone()
+                mcols = {r[1] for r in con.execute("PRAGMA table_info(orchestration_v2_projection_messages)").fetchall()}
+                if "updated_at" in mcols:
+                    mrow = con.execute(
+                        "SELECT thread_id FROM orchestration_v2_projection_messages "
+                        "WHERE updated_at > ? AND instr(COALESCE(search_text, '') || ' ' || COALESCE(payload_json, ''), ?) > 0 LIMIT 1",
+                        (since_iso, marker),
+                    ).fetchone()
+                else:
+                    mrow = con.execute(
+                        "SELECT thread_id FROM orchestration_v2_projection_messages "
+                        "WHERE instr(COALESCE(search_text, '') || ' ' || COALESCE(payload_json, ''), ?) > 0 LIMIT 1",
+                        (marker,),
+                    ).fetchone()
                 if mrow and mrow[0]:
                     marker_found, marker_thread_id = True, str(mrow[0])
             if not marker_found and "orchestration_v2_projection_turn_items" in tables:
-                mrow = con.execute(
-                    "SELECT thread_id FROM orchestration_v2_projection_turn_items "
-                    "WHERE type = 'user_message' AND instr(COALESCE(payload_json, ''), ?) > 0 LIMIT 1",
-                    (marker,),
-                ).fetchone()
+                tcols = {r[1] for r in con.execute("PRAGMA table_info(orchestration_v2_projection_turn_items)").fetchall()}
+                if "updated_at" in tcols:
+                    mrow = con.execute(
+                        "SELECT thread_id FROM orchestration_v2_projection_turn_items "
+                        "WHERE updated_at > ? AND type = 'user_message' AND instr(COALESCE(payload_json, ''), ?) > 0 LIMIT 1",
+                        (since_iso, marker),
+                    ).fetchone()
+                else:
+                    mrow = con.execute(
+                        "SELECT thread_id FROM orchestration_v2_projection_turn_items "
+                        "WHERE type = 'user_message' AND instr(COALESCE(payload_json, ''), ?) > 0 LIMIT 1",
+                        (marker,),
+                    ).fetchone()
                 if mrow and mrow[0]:
                     marker_found, marker_thread_id = True, str(mrow[0])
             if not marker_found and "projection_thread_messages" in tables:
@@ -388,6 +419,7 @@ def thread_live_checks(home, thread_id, expected_run_id, worktree, project_id, m
             "pending_requests": int(pending_req or 0),
             "queued_or_active": int(queued_or_active or 0),
             "live_delegates": live_delegates,
+            "limit_recovery_armed": limit_recovery_armed,
             "marker_found": marker_found,
             "marker_thread_id": marker_thread_id,
         }
@@ -558,7 +590,7 @@ def move_thread(home, item, router_state, now, t3_exec=_default_t3_exec, check_f
     cls = item["classification"]
     journal = read_journal(home)
     for e in reversed(journal):
-        if e.get("key") == key and e.get("state") in ("done", "dropped", "switched_only_held"):
+        if e.get("key") == key and e.get("state") in ("done", "dropped", "switched_only_held", "uncertain"):
             return {"action": "already_handled", "key": key, "state": e["state"]}
 
     # Wait for grace on long limits (dead accounts act immediately)
@@ -608,10 +640,21 @@ def move_thread(home, item, router_state, now, t3_exec=_default_t3_exec, check_f
             entry["new_thread_id"] = rec_new
         append_journal(home, entry)
         return {"action": "done", "key": key, "new_thread_id": rec_new, "recovered": True}
+    if prior_intent:
+        # Prior attempt timed out and marker still cannot be confirmed: stop retrying automatically to prevent duplicates!
+        append_journal(home, {"ts": int(now), "key": key, "thread_id": tid, "origin_thread_id": origin, "run_id": rid,
+                              "state": "uncertain", "target_provider": target_prov,
+                              "reason": "previous move timed out and could not be confirmed; manual check needed"})
+        return {"action": "uncertain_manual", "key": key,
+                "reason": "previous move timed out and could not be confirmed"}
     if not chk.get("same_run"):
         append_journal(home, {"ts": int(now), "key": key, "thread_id": tid, "origin_thread_id": origin, "run_id": rid,
                               "state": "dropped", "reason": "a newer run already started"})
         return {"action": "dropped", "key": key, "reason": "newer run already started"}
+    if chk.get("limit_recovery_armed") and mode == "pickup":
+        # T3 itself will auto-resume the original thread at resetAt; spawning a pickup thread would cause two agents in one checkout!
+        return {"action": "wait_t3_limit_recovery", "key": key,
+                "reason": "T3 auto-resume is armed for this thread; skipping pickup to avoid duplicate agents"}
     if chk.get("live_delegates"):
         return {"action": "wait_delegates", "key": key, "reason": "live delegates still running in checkout"}
     if chk.get("pending_requests"):
