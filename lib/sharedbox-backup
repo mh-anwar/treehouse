@@ -328,6 +328,11 @@ def cmd_run(a, cfg=None, run=subprocess.run, now=None):
             if r.returncode:
                 return fail(st, now, f"restic init at {repo} failed: {scrub(r.stderr, env).strip()[-200:]}")
         st["made"] = repo
+    if auto.first_backup(st, repo) and (st.get("first") or {}).get("repo") != repo:
+        # it sends everything, for hours on a slow link: health and `box backup` can tell that from a stopped backup.
+        # Kept through failed attempts, so the time health allows for it counts from the first one
+        st["first"] = {"repo": repo, "to": where(repo, cfg), "since": int(now)}
+        save(st)
     live = auto.copy_t3(cfg, run) if auto.on(cfg) else []
     with tempfile.NamedTemporaryFile("w", prefix="sb-backup-excl-", delete=False) as f:
         f.write("\n".join(excludes(repo, live)) + "\n")
@@ -357,6 +362,7 @@ def cmd_run(a, cfg=None, run=subprocess.run, now=None):
               added=summary.get("data_added", 0), files=summary.get("total_files_processed", 0),
               partial=r.returncode == 3)
     st.pop("locked_since", None)
+    st.pop("first", None)
     if kind == "rest":
         # append-only: this machine can't forget or prune; the machine that serves the repository does it daily
         st["pruned_by"] = "target"

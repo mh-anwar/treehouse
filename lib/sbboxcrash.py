@@ -236,6 +236,20 @@ def crash_tick(now=None):
     else:
         pick = ["--provider", state["provider"], "--model", state["model"]] \
             if state.get("provider") and state.get("model") else []
+        if not pick:
+            import sbrouter
+            import sbrouterusage
+            if sbrouterusage.router_enabled(CFG, HOME):
+                rst = sbrouterusage.read_state(HOME)
+                subs = rst.get("subs") or {}
+                chosen = sbrouter.choose(list(subs.values()), now, starts_by_sub=rst.get("starts") or {},
+                                         allow_api_billing=False, allow_unverified_billing=False)
+                if chosen:
+                    drv = (subs.get(chosen["id"]) or {}).get("driver") or ""
+                    mdl = sbrouter.default_model_for_driver(drv)
+                    if mdl:
+                        pick = ["--provider", chosen["id"], "--model", mdl]
+                        sbrouterusage.record_start(HOME, chosen["id"], now)
         got = crash_t3("thread", "start", "--title", sbcrash.thread_title(me_box()), *pick, src, msg, "--json")
         tid = str(got.get("threadId") or "") if isinstance(got, dict) else ""
     if not tid or isinstance(got, dict) and got.get("error"):

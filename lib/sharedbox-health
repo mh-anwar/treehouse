@@ -421,9 +421,18 @@ BACKUP_STALE_S = 3 * 3600
 BACKUP_LOCKED_S = 7 * 3600
 
 
+BACKUP_FIRST_S = 86400
+
+
+def backup_running():
+    return run(["systemctl", "is-active", "sharedbox-backup.service"]).strip() == "activating"   # a oneshot at work
+
+
 def backup_problems(cfg, now=None, up_days=1):
     """Hourly backups that keep failing (a drive not mounted or full, a lost password file, the keeping machine off).
     Over 24 hours without one, or a failed test restore, is an emergency (sbcommon.EMERGENCY_RE goes by these texts).
+    The first backup to a new place sends everything, for hours on a slow link: while it runs, for up to a day, the age
+    of the last one (at the place before) is no alert. One that failed still is (backup_failing).
     Backups that are off are never a problem. up_days: a machine that was switched off gets 3 hours to catch up.
     Stable text: the hourly alert sends a message once, then reminds weekly while it stays."""
     if not str(cfg.get("BACKUP_DIR") or "").strip():
@@ -435,7 +444,9 @@ def backup_problems(cfg, now=None, up_days=1):
     import sbbackupauto   # here: the sample that runs every minute doesn't need it
     if sbbackupauto.tested(st).get("ok") is False:
         p.append(("red", "the weekly test restore of the backups failed: they may not be usable (box backup says why)"))
-    if last_ok and now - last_ok > 86400 and up_days > 0.125:
+    first = sbbackupauto.first_started(cfg, st)
+    sending = first and now - first["since"] < BACKUP_FIRST_S and backup_running()
+    if last_ok and now - last_ok > 86400 and up_days > 0.125 and not sending:
         return p + [("red", "no backup for over 24 hours (box backup says why)")]
     return p + backup_failing(st, last_ok, last_try, now)
 

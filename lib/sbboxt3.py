@@ -301,6 +301,7 @@ def t3_write_units(host, env):
     sock = ["[Unit]", "Description=T3 Code port (wakes T3 on the first connection)", "",
             "[Socket]", f"ListenStream={listen}", "FreeBind=yes", f"Service={T3_PROXY}", "",
             "[Install]", "WantedBy=sockets.target", ""]
+    os.makedirs(UNIT_DIR, exist_ok=True)  # the T3 tick calls this too, on an account that may have no user units yet
     changed = False
     for name, lines in ((T3_UNIT, t3), (T3_PROXY, proxy), (T3_SOCKET, sock)):
         path, body = os.path.join(UNIT_DIR, name), "\n".join(lines)
@@ -320,7 +321,6 @@ def t3_write_units(host, env):
 
 def t3_ensure(host, port, env, quiet=False):
     """Make sure the T3 units are current, the socket is on, and T3 is starting. Doesn't wait for it."""
-    os.makedirs(UNIT_DIR, exist_ok=True)
     if t3_legacy(host):
         return  # an older T3 is running (maybe mid-task): leave it; it switches over when it next restarts
     if t3_write_units(host, env) and not listening(host, int(env["T3CODE_PORT"])):

@@ -353,6 +353,20 @@ class Tick(unittest.TestCase):
         self.assertFalse(janitor.valid_t3_reply(dict(out, state="hacked")))
 
 
+class UnitFiles(unittest.TestCase):
+    def test_an_account_without_user_units_gets_its_folder(self):
+        """The T3 tick writes the units itself (not only t3_ensure): an account that never had a user unit has no
+        ~/.config/systemd/user yet, and the tick crashed on it every 10 minutes."""
+        units = os.path.join(tempfile.mkdtemp(dir=TMP), "config", "systemd", "user")
+        sctl = []
+        with mock.patch.object(box, "UNIT_DIR", units), mock.patch.object(box, "t3_ports", lambda: (20000, 20099)), \
+                mock.patch.object(box, "is_friend", lambda: True), \
+                mock.patch.object(box, "sctl", lambda *a, **k: sctl.append(a)):
+            self.assertTrue(box.t3_write_units("100.64.0.5", {"T3CODE_PORT": "20099"}))
+        self.assertEqual(sorted(os.listdir(units)), sorted([box.T3_UNIT, box.T3_PROXY, box.T3_SOCKET]))
+        self.assertIn(("daemon-reload",), sctl)
+
+
 class JanitorPass(unittest.TestCase):
     """The tick's t3 pass: which accounts, what root passes in, what it records."""
 

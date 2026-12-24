@@ -62,6 +62,11 @@ install_code() {
              sharedbox-netguard sharedbox-wifi-guard; do
         do_ install -m 755 "$SRC/lib/$f" "$LIB/$f"
     done
+    # machine successor daemon and standalone witness (docs/successor.md; off by default)
+    do_ install -m 755 "$SRC/lib/sharedbox-successor" "$LIB/sharedbox-successor"
+    do_ install -m 755 "$SRC/lib/sharedbox-witness" "$LIB/sharedbox-witness"
+    do_ install -d -m 755 "$SHARE/witness"
+    do_ install -m 644 "$SRC/share/witness/worker.js" "$SHARE/witness/worker.js"
     # shell helpers (bin/: not Python, so they stay out of lib/'s lint and compile checks)
     for f in sharedbox-docker sharedbox-heavy sharedbox-agent-guard sharedbox-route-shim; do
         do_ install -m 755 "$SRC/bin/$f" "$LIB/$f"
@@ -220,6 +225,10 @@ if [[ ! -e $ETC/sharedbox.conf ]]; then
     if [[ -n $ADMINS ]]; then do_ sed -i "s/^ADMIN_USERS=.*/ADMIN_USERS=$ADMINS/" "$ETC/sharedbox.conf"; fi
 else
     say "keeping existing $ETC/sharedbox.conf (new settings use built-in defaults; see $SRC/etc/sharedbox.conf)"
+    # one written before the first start names no owner, and then nobody could use the owner commands
+    if [[ -n $ADMINS && -z $(conf_get ADMIN_USERS) ]]; then
+        do_ sed -i '/^ADMIN_USERS=/d' "$ETC/sharedbox.conf"; do_ sh -c "echo 'ADMIN_USERS=$ADMINS' >> '$ETC/sharedbox.conf'"
+    fi
 fi
 if [[ -n $PROFILE ]]; then
     if grep -q '^TOOLS_PROFILE=' "$ETC/sharedbox.conf" 2>/dev/null; then
@@ -248,6 +257,8 @@ do_ ln -sfn "$LIB/sharedbox-recovery" /usr/local/sbin/sharedbox-recovery
 do_ ln -sfn "$LIB/sharedbox-tune" /usr/local/sbin/sharedbox-tune
 do_ ln -sfn "$LIB/sharedbox-netguard" /usr/local/sbin/sharedbox-netguard
 do_ ln -sfn "$LIB/sharedbox-backup" /usr/local/sbin/sharedbox-backup
+do_ ln -sfn "$LIB/sharedbox-successor" /usr/local/sbin/sharedbox-successor
+do_ ln -sfn "$LIB/sharedbox-witness" /usr/local/sbin/sharedbox-witness
 
 say "state directory"
 do_ install -d -m 755 "$STATE"

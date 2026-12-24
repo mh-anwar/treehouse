@@ -79,8 +79,20 @@ class _DirectOpener:
 _OPENER = _DirectOpener()
 
 
-def role(cfg):
-    """primary (default; makes accounts) | secondary (copies them from the primary)."""
+def role(cfg, state_dir=None, me=None):
+    """primary (default; makes accounts) | secondary (copies them from the primary).
+
+    When the Successor rule is armed (`SUCCESSOR_MODE` is active), consults runtime `authority.json`
+    so a boot rollback to an older generation (which reads only BOX_ROLE=secondary) always comes up safely as
+    secondary while the armed fleet follows the current witness-backed primary.
+    """
+    mode = str(cfg.get("SUCCESSOR_MODE") or "off").strip().lower()
+    if mode == "active":
+        import sbcommon as sb
+        import sbsuccessor
+        sd = state_dir if state_dir is not None else sb.STATE_DIR
+        who = me or self_name(sb.boxes(cfg), "", os.uname().nodename)
+        return sbsuccessor.effective_role(cfg, sd, who)
     return "secondary" if str(cfg.get("BOX_ROLE") or "").strip().lower() == "secondary" else "primary"
 
 
@@ -167,7 +179,7 @@ def own_keys(authorized_text):
 
 def build_roster(box, box_role, users, serial, now, host_key="", power=None, holds=None,
                  handover=None, public=False, record=None, record_sha="", recovery=None, maintenance=None,
-                 maintenance_for=None, nix=None, settings=None, owner_keys=None):
+                 maintenance_for=None, nix=None, settings=None, witness=None, owner_keys=None):
     """users: {name: {uid, status, home, limits, keys}}. Keys are cleaned here; bad entries dropped.
     power: this machine's wired ports and LANs (sbpower.self_report), so the others can turn it on after it's off;
     holds: {box: {at, by}} machines turned off on purpose, so a machine that was off at the time learns it too.
@@ -184,6 +196,7 @@ def build_roster(box, box_role, users, serial, now, host_key="", power=None, hol
     others don't alert about it, wake it or wait for it, even the ones that were off when it was set.
     maintenance_for: {machine: mark} marks set here for other machines that can't announce one themselves.
     nix: this machine's public key and build features for Nix builds across machines (sbnixremote.offer).
+    witness: on the main machine, the outside witness the others use too (sbwitness.clean_offer).
     settings: on the main machine, the shared settings the others compare theirs with (shared_settings).
     owner_keys: fingerprints of the owner account's SSH keys here (account_key_prints), so the security check on the others
     knows them. They authorize nothing, and no key or comment is in them: every account can read a roster."""
@@ -226,6 +239,11 @@ def build_roster(box, box_role, users, serial, now, host_key="", power=None, hol
             doc["maintenance_for"] = {n: m for n, m in marks.items() if m}
     if nix:
         doc["nix"] = nix
+    if witness and box_role == "primary":
+        import sbwitness
+        offer = sbwitness.clean_offer(witness)
+        if offer:
+            doc["witness"] = offer
     if settings and box_role == "primary":
         doc["settings"] = clean_settings(settings)
     prints = [k for k in owner_keys or [] if isinstance(k, str) and PRINT_RE.fullmatch(k)][:MAX_KEYS]
@@ -334,7 +352,7 @@ def plan_accounts(upstream, local, passwd, uid_lo, uid_hi, peers=None):
             continue
         if rec.get("home_box") != box:
             old = rec.get("home_box")
-            if not old or not handed_over(old, upstream, (peers or {}).get(old)):
+            if not old or not handed_over(old, upstream, (peers or {}).get(old), peers=peers):
                 out.append(("conflict", name, "a local account here, not a copy from " + box))
                 continue
             out.append(("rehome", name, old))
@@ -391,27 +409,52 @@ def clean_handover(h):
     return out
 
 
-def handed_over(old, new_doc, old_doc=None):
-    """Did machine `old` hand the main role to the machine whose roster is new_doc? Only `old`'s own signed roster
-    can say so: it is a secondary now that says "to": new (and, when both carry one, the same hand-over id). The new
-    main machine's "from" alone is never enough: any linked machine could claim it."""
+def handed_over(old, new_doc, old_doc=None, peers=None):
+    """Did machine `old` hand the main role to the machine whose roster is new_doc (directly, or along a signed chain
+    A -> B -> C through `peers`)? Every hop requires the previous holder's own signed roster saying role=secondary
+    and a non-pending "to": next (and matching hand-over id on the final hop when both carry one). The new main
+    machine's "from" alone is never enough: any linked machine could claim it."""
     if not isinstance(new_doc, dict) or new_doc.get("role") != "primary":
         return False
-    if not isinstance(old_doc, dict) or old_doc.get("role") != "secondary":
+    target = new_doc.get("box")
+    if not target or not old or old == target:
         return False
-    oh, nh = old_doc.get("handover") or {}, new_doc.get("handover") or {}
-    if oh.get("to") != new_doc.get("box") or oh.get("pending"):
-        return False
-    return not (nh.get("from") == old and nh.get("id") and oh.get("id") and nh["id"] != oh["id"])
+    nh = new_doc.get("handover") or {}
+    docs = dict(peers or {})
+    if old_doc is not None:
+        docs[old] = old_doc
+    cur, seen = old, {old}
+    while True:
+        cdoc = docs.get(cur)
+        if not isinstance(cdoc, dict) or cdoc.get("role") != "secondary":
+            return False
+        oh = cdoc.get("handover") or {}
+        nxt = oh.get("to")
+        if not nxt or oh.get("pending"):
+            return False
+        if nxt == target:
+            return not (nh.get("from") == cur and nh.get("id") and oh.get("id") and nh["id"] != oh["id"])
+        if nxt in seen or not peers:
+            return False
+        seen.add(nxt)
+        cur = nxt
 
 
-def public_sites(docs, now, me="", tunnel=""):
+def public_sites(docs, now, me="", tunnel="", superseded_before=None):
     """The other machines whose recent roster (PUBLIC_FRESH_S) says they run the public site's tunnel connector
-    for this tunnel (rosters name it; a bare true from an older version counts for any tunnel)."""
+    for this tunnel (rosters name it; a bare true from an older version counts for any tunnel).
+    superseded_before: {peer: ts} of peers whose main role was superseded at ts; their pre-takeover roster is ignored
+    once it is at least 600 s old (past the takeover fence window) so a dead main doesn't block the site for 15 min."""
+    sup = superseded_before or {}
     out = []
     for p, d in docs.items():
         pub = d.get("public") if isinstance(d, dict) and p != me else None
-        if not pub or now - int(d.get("ts") or 0) > PUBLIC_FRESH_S:
+        if not pub:
+            continue
+        ts = int(d.get("ts") or 0)
+        if now - ts > PUBLIC_FRESH_S:
+            continue
+        if p in sup and ts <= int(sup[p] or 0) and now - ts >= 600:
             continue
         if pub is True or not tunnel or pub == tunnel:
             out.append(p)
@@ -477,15 +520,18 @@ def check_handover(doc, frm, me, now, hid):
     return True, ""
 
 
-def merge_handover(users, local, passwd, uid_lo, uid_hi, frm):
+def merge_handover(users, local, passwd, uid_lo, uid_hi, frm, peers=None, frm_doc=None, skip_bad=False):
     """What this machine's account records become when it takes the main role from `frm`.
 
     users: frm's records; local: this machine's; passwd: {name: uid} here.
+    peers, frm_doc: when supplied, a local copy whose home_box handed over to `frm` along a signed chain is accepted
+    instead of rejected.
+    skip_bad: when True (emergency/automatic takeover), an odd account is quarantined (skipped and reported in
+    problems) rather than failing the whole take-over.
     Returns (records, taken, skipped, problems). records: the complete new registry "users" (this machine's
     records not in the package are kept as they are); taken: the friends whose home is now this machine; skipped:
     friends that stay where they are (suspended ones never copied here, and records frm itself only holds as copies
-    from elsewhere); problems: reasons to refuse the whole hand-over (an active friend not copied here yet, a uid
-    that differs, an account here that isn't a copy from frm)."""
+    from elsewhere); problems: reasons to refuse a planned hand-over (or notes when skip_bad is True)."""
     out = {n: dict(r) for n, r in local.items()}
     taken, skipped, problems = [], [], []
     for name, rec in sorted(users.items()):
@@ -495,23 +541,35 @@ def merge_handover(users, local, passwd, uid_lo, uid_hi, frm):
             continue
         if not NAME_RE.fullmatch(name) or not isinstance(uid, int) or not uid_lo <= uid <= uid_hi:
             problems.append(f"{name}: not a friend account (uid {uid})")
+            if skip_bad:
+                skipped.append(name)
             continue
         here = passwd.get(name)
         if here is None:
             if rec.get("status", "active") == "active":
                 problems.append(f"{name} has no account here yet (the next sync copies it; try again in a few "
                                 "minutes)")
+                if skip_bad:
+                    skipped.append(name)
             else:
                 skipped.append(name)
             continue
         if here != uid:
             problems.append(f"{name} has uid {here} here, {uid} there")
+            if skip_bad:
+                skipped.append(name)
             continue
         if name not in local:
             problems.append(f"{name} is an account here that isn't a copy of the friend's")
+            if skip_bad:
+                skipped.append(name)
             continue
-        if local[name].get("home_box") != frm:
+        old_home = local[name].get("home_box")
+        if old_home != frm and not (old_home and frm_doc and handed_over(old_home, frm_doc, (peers or {}).get(old_home),
+                                                                         peers=peers)):
             problems.append(f"{name} here is not a copy from {frm}")
+            if skip_bad:
+                skipped.append(name)
             continue
         new = {k: v for k, v in rec.items() if k != "home_box"}
         new["uid"] = uid
@@ -698,9 +756,9 @@ def unwire(w, signers_path, identity, namespace=NAMESPACE, max_bytes=MAX_BYTES):
         return None, "bad JSON"
 
 
-# A trusted machine's key signs its roster and, since power requests, its requests to turn machines on and off
-# (lib/sbpower.py). Older allowed_signers lines name only the roster namespace: upgrade_signers adds the other.
-SIGNER_NAMESPACES = NAMESPACE + ",treehouse-power"
+# A trusted machine's key signs its roster, power requests (lib/sbpower.py), and successor witness messages
+# (lib/sbsuccessor.py). Older allowed_signers lines name fewer namespaces: upgrade_signers adds the rest.
+SIGNER_NAMESPACES = NAMESPACE + ",treehouse-power,treehouse-successor"
 
 
 def signer_line(name, pubkey):
@@ -711,11 +769,17 @@ def signer_line(name, pubkey):
 
 
 def upgrade_signers(text):
-    """allowed_signers with every line we wrote (namespaces="treehouse-roster") also trusted for power requests.
+    """allowed_signers with every line we wrote also trusted for power and successor requests.
     Lines in any other shape are kept as they are."""
-    old = f'namespaces="{NAMESPACE}" '
-    return "".join(ln.replace(old, f'namespaces="{SIGNER_NAMESPACES}" ', 1) if f" {old}" in ln else ln
-                   for ln in (text or "").splitlines(keepends=True))
+    olds = (f'namespaces="{NAMESPACE}" ', f'namespaces="{NAMESPACE},treehouse-power" ')
+    out = []
+    for ln in (text or "").splitlines(keepends=True):
+        for old in olds:
+            if f" {old}" in ln:
+                ln = ln.replace(old, f'namespaces="{SIGNER_NAMESPACES}" ', 1)
+                break
+        out.append(ln)
+    return "".join(out)
 
 
 def fetch_key(ip, port, timeout=5):

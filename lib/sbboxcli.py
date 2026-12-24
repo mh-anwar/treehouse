@@ -33,6 +33,8 @@ from sbboxprojects import (
     cmd_projects_sync, cmd_scratch_pass, cmd_teammates, cmd_telegram, cmd_telemetry, cmd_telemetry_export, projects_remote,
     projects_t3_add)
 from sbboxportal import LOGIN_KEYS, cmd_login, cmd_portal, cmd_ssh_key
+from sbboxrouter import cmd_router, cmd_router_tick
+from sbboxsuccessor import cmd_copies, cmd_successor
 
 TG_OPS = ("status", "link", "test", "notify", "unlink", "setup", "off")
 
@@ -301,6 +303,32 @@ def build_parser():
     x.add_argument("--result", choices=["fixed", "nothing", "not-ours", "needs-owner"], help="done: how it ended")
     x.add_argument("--here", action="store_true", help="on, off: this machine only")
     x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_problems)
+    x = s.add_parser("router", help="subscription usage, smart routing choices, and thread successor: status, on, off, "
+                                    "successor on|off, prefer|reserve|never|default NAME, why THREAD, continue THREAD")
+    x.add_argument("op", nargs="?", default="status",
+                   choices=["status", "on", "off", "successor", "prefer", "reserve", "never", "default",
+                            "why", "continue", "refresh"])
+    x.add_argument("arg", nargs="?")
+    x.add_argument("--mode", choices=["pickup", "same-thread"],
+                   help="successor: lean /pickup new thread (default) or in-place same-thread switch")
+    x.add_argument("--same-thread", action="store_true",
+                   help="continue: switch the thread in place instead of starting a lean /pickup thread")
+    x.add_argument("--new-thread", action="store_true",
+                   help="continue: start a lean /pickup thread (the default)")
+    x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_router)
+    s.add_parser("_router-tick").set_defaults(fn=cmd_router_tick)
+    x = s.add_parser("successor", help="(owner) automatic failover of the main role: status, watch, on, off, prefer, "
+                                       "exclude, allow, setup, witness, test, take")
+    x.add_argument("op", nargs="?", default="status",
+                   choices=["status", "setup", "watch", "on", "active", "off", "prefer", "exclude", "allow",
+                            "witness", "test", "take"])
+    x.add_argument("arg", nargs="?")
+    x.add_argument("--witness", help="setup: the address of a referee you run yourself (default: Cloudflare)")
+    x.add_argument("--i-switched-it-off", action="store_true",
+                   help="take: confirm the old main machine is switched off before manual takeover")
+    x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_successor)
+    x = s.add_parser("copies", help="whether chat and project copies between machines are on or off (off by default)")
+    x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_copies)
     x = s.add_parser("telegram", help="phone alerts: status, link, test, notify LEVEL, unlink; (owner) setup, off")
     x.add_argument("op", nargs="?", choices=TG_OPS); x.add_argument("level", nargs="?")
     x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_telegram)

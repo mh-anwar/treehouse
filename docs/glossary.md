@@ -14,6 +14,8 @@ Generated from `GLOSSARY` in lib/sbcommon.py by tests/glossary_doc.py. The dashb
 - **Friend**: Someone with an account on the machine. The owner runs the machines and invites friends.
 - **Request**: Something an agent asks the owner for: a program to install for everyone, or a setting to change.
 - **Archive**: Where a project nobody opened for a while goes, once all its work is saved on GitHub. You can bring it back from your Account tab.
+- **Successor**: The rule that moves the main role to another machine automatically if the main machine stops answering. Off by default; copies of your chats are a separate setting.
+- **Subscription**: One AI sign-in with its own usage allowance (for example Claude 1 or ChatGPT 1). The router spreads new agent sessions across your subscriptions.
 
 ## Rules for anything people read
 
