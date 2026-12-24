@@ -194,7 +194,7 @@ def boxes_line(names, host):
 JOIN = """import sys
 sys.path.insert(0, "/usr/lib/sharedbox")
 import sbcommon
-sbcommon.set_config({"BOX_ROLE": "secondary", "BOXES": sys.argv[1]})
+sbcommon.set_config({"BOX_ROLE": "secondary", "BOXES": sys.argv[1], "SHARE_SETTINGS": "on"})
 """
 
 

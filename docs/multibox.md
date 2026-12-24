@@ -267,6 +267,19 @@ run` mirrors are caches, removed by the weekly clean once unused for MIRROR_KEEP
 3. Within 10 minutes (or `sharedbox-admin fed-sync --force` on each) the accounts are mirrored.
    `sharedbox-admin fed-status` shows what each side did.
 
+### The same settings everywhere
+
+The primary's roster also carries the settings meant to be the same on every machine (`SHARED_SETTINGS` in `lib/sbfed.py`: updates,
+restart days, limits per person, who may join, ...), with defaults filled in. Each secondary compares them with its own:
+
+- `SHARE_SETTINGS=on`: takes them over and applies them. A machine set up with `--join` or the USB installer starts this way,
+  so it matches the others from its first sync.
+- `report` (the default): changes nothing; `sharedbox-admin fed-status` and the health check name what differs.
+- `SETTINGS_OWN="TASKS_MAX REBOOT_TIME"`: what this machine keeps for itself.
+
+CPU protections are part of the NixOS configuration and need a restart, so those are only ever reported. Settings fixed in
+`services.treehouse.settings` stay as they are there.
+
 ### Risks and limits
 
 - Root on any trusted box can add keys to any friend on the others (rosters contribute keys). All boxes are
