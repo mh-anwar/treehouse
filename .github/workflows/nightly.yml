@@ -1,27 +1,56 @@
 name: nightly
 # A test release of main every night, before machines update (~02:30 their time): only machines with
-# UPDATE_FOLLOW=nightly install it. Stable releases (vX.Y.Z) are made by hand: CONTRIBUTING.md, "Releases".
+# UPDATE_FOLLOW=nightly install it. Every VM test runs on that commit first. Nights without a change on main cost
+# one job of a few seconds. Stable releases (vX.Y.Z) are made by hand: CONTRIBUTING.md, "Releases".
 on:
   schedule:
-    - cron: "17 5 * * *"   # off the hour, when GitHub's scheduled jobs are busiest
+    - cron: "17 4 * * *"   # off the hour, when GitHub's scheduled jobs are busiest; the tests take ~40 minutes
   workflow_dispatch:
 permissions:
-  contents: write    # create the tag and the pre-release
-  actions: read      # see whether main's checks passed
-  pull-requests: read
+  contents: read
 concurrency:
   group: nightly
   cancel-in-progress: false
 jobs:
-  nightly:
+  plan:
     if: github.repository_owner == 'mh-anwar' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read      # see whether main's checks passed
+    outputs:
+      sha: ${{ steps.plan.outputs.sha }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: main
           fetch-depth: 0
-      - name: nightly release when main moved and its checks passed
-        run: python3 .github/release.py nightly
+      - id: plan
+        run: python3 .github/release.py nightly-plan
         env:
           GH_TOKEN: ${{ github.token }}
+  test:
+    needs: plan
+    if: needs.plan.outputs.sha != ''
+    uses: ./.github/workflows/checks.yml
+    with:
+      ref: ${{ needs.plan.outputs.sha }}
+  release:
+    needs: [ plan, test ]
+    if: needs.plan.outputs.sha != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write    # create the tag and the pre-release
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          fetch-depth: 0
+      - name: the nightly release of the tested commit
+        run: python3 .github/release.py nightly "$SHA"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.plan.outputs.sha }}

@@ -40,6 +40,13 @@ Then test on a throwaway NixOS VM, and walk through the join page with a second 
   "owner's choice", "as requested", "per X" or similar in PRs, commit messages or code comments, and never quote
   someone's prompts or reactions.
 
+## What GitHub checks
+
+`.github/workflows/checks.yml` runs the quick checks (3 minutes) for every pull request and every push to main. When they
+pass, a pull request also gets the NixOS VM tests its files need (`.github/vm_tests.py` has the rules; add a new test
+there). A draft gets the quick checks only, so keep work in progress a draft and push finished steps, not every edit.
+`gh workflow run checks --ref BRANCH` runs all of them. The nightly runs all of them on main.
+
 ## Releases
 
 Tags are `nixos-vX.Y.Z` and `nixos-vX.Y.Z-nightly.YYYYMMDD.N` (`RELEASE_LINE` = `nixos`), starting at 3.0.0; read them
@@ -51,7 +58,7 @@ Every machine installs the newest stable release by itself the night it comes ou
 so a stable release is what ships; merging to main alone reaches no machine. Two kinds:
 
 - **Nightly (automatic).** `.github/workflows/nightly.yml` runs every night before machines update. When main
-  moved since the newest release and main's checks passed, it publishes a GitHub pre-release
+  moved since the newest release, it runs every VM test on that commit; when they pass, it publishes a GitHub pre-release
   `vX.Y.Z-nightly.YYYYMMDD.N` (X.Y.Z = the next minor after the newest stable), notes listing each pull request.
   Only machines with `UPDATE_FOLLOW=nightly` install nightlies; they test what the next stable will be.
   `gh workflow run nightly` makes one now.

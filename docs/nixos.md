@@ -622,7 +622,7 @@ before changing anything.
 ## 9. Tests
 
 `nix build -L --no-link .#checks.x86_64-linux.NAME` runs one (QEMU q35 has the same Intel TCO watchdog as real machines);
-`nix flake check` runs them all. The code is in `nix/tests/`:
+`nix flake check` runs them all; which ones GitHub runs, and when, is in `.github/workflows/checks.yml` and `.github/vm_tests.py`. The code is in `nix/tests/`:
 
 | Test | Proves |
 |---|---|
