@@ -1,4 +1,4 @@
-"""The weekly health report and hourly alerts never fail because email isn't set up: they go to the owner's inbox
+"""The weekly health report and hourly alerts never fail because email isn't set up: they go to the owner account's inbox
 (box msg, pushed by the Telegram bot), else only to the log, and the unit exits 0.
     python3 -m unittest tests.test_health_fallback -v"""
 

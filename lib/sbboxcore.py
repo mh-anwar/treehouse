@@ -31,7 +31,7 @@ def my_limits():
     rec = sb.registry().get("users", {}).get(ME.pw_name)
     lim = sb.user_limits(CFG, rec)
     if not rec and ME.pw_name in sb.admin_users(CFG):
-        # the janitor never enforces a disk budget on the owner's accounts: theirs is only what their agents are
+        # the janitor never enforces a disk budget on the owner accounts: theirs is only what their agents are
         # told to stay within, so they set it themselves (`box limits disk N`)
         own = sb.read_json(OWNER_LIMITS, {}) or {}
         if str(own.get("DISK_BUDGET_GB", "")).isdigit():
@@ -140,7 +140,7 @@ def tail(screen, n=4):
 def portal_url():
     """The user's dashboard: the public site when there is one (works anywhere), else the tailnet page."""
     pub = sb.public_url(CFG)
-    # the Tailscale IP, not the name: friends who joined the owner's tailnet as shared-in users can't resolve it
+    # the Tailscale IP, not the name: friends who joined this tailnet as shared-in users can't resolve it
     return f"{pub}/_box/me" if pub else f"http://{sb.tailscale_ip4() or socket.gethostname()}:{CFG['WEB_PORT']}/me"
 
 
@@ -178,7 +178,7 @@ def fed_peers():
 
 
 def projects_peers():
-    """{box: ssh destination} for every other machine in BOXES (federation's `Host <box>` block, the owner's alias, or
+    """{box: ssh destination} for every other machine in BOXES (federation's `Host <box>` block, the owner account's alias, or
     user@ip: sbmulti.ssh_dest). {} when this is the only box."""
     import sbfed
     import sbmulti

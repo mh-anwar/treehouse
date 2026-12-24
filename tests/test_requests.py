@@ -159,7 +159,7 @@ class RequestAgent(RequestLoop):
         r = self.text()
         self.assertEqual((r["state"], r["by"]), ("done", "agent"))
         self.assertEqual(self.ran, [("ada", ["usermod -aG kvm ada"])])
-        self.assertTrue(any(f.get("agent") for f in adm.req_db()["fyi"]))  # the owner's hourly FYI
+        self.assertTrue(any(f.get("agent") for f in adm.req_db()["fyi"]))  # the owner account's hourly FYI
 
     def test_blocked_or_failed_command_waits_for_owner(self):
         self.answer("do", ["usermod -aG sudo ada"])

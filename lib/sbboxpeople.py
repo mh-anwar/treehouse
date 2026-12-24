@@ -15,7 +15,7 @@ from sbboxagents import request_line
 def cmd_invite(a):
     """Ask root for a one-time invite link. Only accounts in ADMIN_USERS get an answer."""
     if ME.pw_name not in sb.admin_users(CFG):
-        sys.exit("only the owner's accounts can invite people. "
+        sys.exit("only the owner accounts can invite people. "
                  "Ask the owner, or `box request \"invite <name>\"`.")
     rid = f"{os.getpid()}{int(time.time() * 1000)}{os.urandom(4).hex()}"
     req = {"action": "invite", "note": (a.note or "")[:120], "days": a.days, "tailscale": a.tailscale,
@@ -104,7 +104,7 @@ def cmd_friends(a):
         sys.exit(f"box friends: {msg}")
 
     if ME.pw_name not in sb.admin_users(CFG):
-        fail("only the owner's accounts can manage friends. Ask the owner.")
+        fail("only the owner accounts can manage friends. Ask the owner.")
     act, args = a.action or "list", list(a.args or [])
     need = {"remove": 1, "suspend": 1, "resume": 1, "email": 2}
     if act == "relink" and len(args) not in (1, 2):
@@ -242,7 +242,7 @@ def cmd_shared(a):
                       f"{fmt_ts(x['updated']) if x.get('updated') else ''}")
         done({"ok": True, "servers": servers})
     if ME.pw_name not in sb.admin_users(CFG) and not is_friend():
-        done({"ok": False, "error": "only friends and the owner's accounts can manage shared servers"})
+        done({"ok": False, "error": "only friends and the owner accounts can manage shared servers"})
     if not a.name:
         done({"ok": False, "error": f"usage: box shared {a.action} NAME"})
     if not sbshared.NAME_RE.match(a.name):
@@ -369,7 +369,7 @@ def cmd_skills(a):
         print(f"removed {a.name}" if removed else f"{a.name} isn't installed from the catalog (your own skills are left alone)")
     elif a.action in ("share", "unshare"):
         if ME.pw_name not in sb.admin_users(CFG):
-            sys.exit("only the owner's accounts can publish skills. Ask the owner, "
+            sys.exit("only the owner accounts can publish skills. Ask the owner, "
                      "or `box request \"share skill <name>\"`.")
         if a.action == "unshare":
             res = admin_request({"action": "unshare-skill", "name": a.name}, 30)

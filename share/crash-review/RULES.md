@@ -5,7 +5,7 @@ version: 1
 # Crash review rules
 
 Shipped with treehouse (share/crash-review/, copied to `~/.local/share/treehouse/crash-review/`
-on every machine and the owner's laptop). Not a skill: watchers point agents at this file.
+on every machine and on linked laptops). Not a skill: watchers point agents at this file.
 
 The one rulebook for every crash watcher (a laptop's desktop watchdog, treehouse's
 own crash watcher). Watchers only collect evidence and hand the folder to

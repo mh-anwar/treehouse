@@ -582,7 +582,7 @@ class Web(unittest.TestCase):
         sbwebcore.portal_call = portal_call
         who = w.cf_who("friend@example.com", "jwt")
         pages = {t: sbwebpages.portal_page("gate", who, "sam", rec, tab=t) for t in ("home", "messages", "servers", "account")}
-        for t in ("", "nope", "people", "requests"):  # no tab, an unknown one, the owner's: Home
+        for t in ("", "nope", "people", "requests"):  # no tab, an unknown one, the owner account: Home
             self.assertIn("data-tab='home' class='on' aria-current='page'", sbwebpages.portal_page("gate", who, "sam", rec, tab=t))
         want = {"home": ("id='start'", "id='needs'", "id='people'"), "messages": ("id='messages'",),
                 "servers": ("Your servers", "id='running'"), "account": ("id='account'", "id='dash'")}
@@ -710,7 +710,7 @@ class Web(unittest.TestCase):
 
 
 class Boxes(unittest.TestCase):
-    """The Boxes card: /api/box answers only boxes listed in BOXES, a dead box never slows the owner's page,
+    """The Boxes card: /api/box answers only boxes listed in BOXES, a dead box never slows the owner page,
     and the old tailnet page (/ and /api/state: everyone's usage) is for the owner only."""
     OWNER = {"id": "111", "login": "me@github", "display": "Me", "node": "laptop"}
     FRIEND = {"id": "222", "login": "sam@github", "display": "Sam", "node": "sam-laptop"}
@@ -758,8 +758,8 @@ class Boxes(unittest.TestCase):
         return out
 
     def test_a_treehouse_machine_is_never_the_owner(self):
-        """Tailscale says every one of the owner's machines is the owner, but friends with an account there send from
-        its address too. The owner's own laptop still counts."""
+        """Tailscale says every linked machine is the owner, but friends with an account there send from
+        its address too. A laptop signed in as the owner still counts."""
         self.set_boxes("here=100.64.0.1 other=100.64.0.2")
         sb = self.w.sb
         with mock.patch.object(sb, "tailscale_whois", return_value=self.OWNER), \
@@ -790,7 +790,7 @@ class Boxes(unittest.TestCase):
                                                       "load5", "mem_avail_b", "agents", "person", "maintenance", "backup"})
         self.assertIsInstance(json.loads(r["body"])["person"], bool)  # someone is using it: yes or no, never who
         # per user only the names of who's active now (the Machines tab's "Active now") and which T3 Code version
-        # each account runs (the owner's Machines card), never their usage
+        # each account runs (the owner Machines card), never their usage
         self.assertIsInstance(json.loads(r["body"])["people"], list)
         self.assertEqual(self.get("/api/box", ip="::ffff:100.64.0.2")["code"], 200)
         self.assertEqual(self.get("/api/box", ip="100.64.0.3")["code"], 403)  # a friend's laptop on the tailnet
@@ -880,7 +880,7 @@ class Boxes(unittest.TestCase):
         for psi, level in (({"io": 95}, "moderate"), ({"io": 95, "memory": 30}, "busy"), ({"cpu": 70}, "busy"), ({"io": 5}, "calm")):
             with mock.patch.object(sbwebmachines.sb, "read_psi", lambda k, psi=psi: {"some": psi.get(k, 0.0)}):
                 self.assertEqual(sbwebmachines.sb.box_load()["level"], level, psi)
-        # a friend sees only the machines they have an account on, and no links into the owner's T3
+        # a friend sees only the machines they have an account on, and no links into the owner T3
         friend = sbwebmachines.machines_section(owner=False, allowed={"good"})
         self.assertIn("<h3>good</h3>", friend)
         self.assertNotIn("<h3>dead</h3>", friend)

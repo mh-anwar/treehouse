@@ -16,7 +16,7 @@ concurrency:
 # may write, and they run nothing but GitHub's own checkout and this repository's release.py.
 jobs:
   plan:
-    # the owner's switch, off until it is set: gh variable set SECURITY_RELEASES --body on (or Settings > Variables)
+    # off until it is switched on: gh variable set SECURITY_RELEASES --body on (or Settings > Variables)
     if: vars.SECURITY_RELEASES == 'on'
     runs-on: ubuntu-24.04
     timeout-minutes: 20

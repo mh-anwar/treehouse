@@ -8,7 +8,7 @@ Capture (every machine, always on, nothing leaves the machine):
 Root's tick turns them into incident folders in INCIDENTS, one per crash (its dedupe key), readable by the owner.
 
 Fix (only the owner, only on the machine whose treehouse source checkout, UPDATE_SOURCE, is a T3 project there;
-elsewhere it's empty or just a checkout): the owner's tick copies this machine's new
+elsewhere it's empty or just a checkout): the owner account's tick copies this machine's new
 incidents into their home, fetches the other machines' over federation SSH (`box _portal crash-list`; one copy
 per machine, combined into one incident per crash), and hands each and hands each to ONE standing T3 thread, "Crashes on <machine>" (`t3 thread send`;
 started once, on the provider and model they chose with `box crash agent`), with a prompt that points it at the
@@ -35,10 +35,10 @@ import traceback
 _STATE = os.environ.get("SHAREDBOX_STATE", "/var/lib/sharedbox")
 DROP = os.path.join(_STATE, "crashes")        # 1733: one JSON file per crash, written by whoever crashed
 INCIDENTS = os.path.join(_STATE, "incidents")  # root's: <key>/incident.md, group-readable by the owner
-STATE_REL = ".sharedbox/crash-state.json"     # the owner's: dispatched keys, running thread, settings
+STATE_REL = ".sharedbox/crash-state.json"     # the owner account: dispatched keys, running thread, settings
 RULES_FILES = ("RULES.md", "dedupe_key.py", "T3-LINKS.md", "PROBLEMS.md")  # share/crash-review
 RULES_REL = ".local/share/treehouse/crash-review"  # each account's copy (and the laptop's, by skills-follow.py)
-HOME_INCIDENTS_REL = ".local/state/treehouse/incidents"  # the owner's copies, where the agent writes report.md
+HOME_INCIDENTS_REL = ".local/state/treehouse/incidents"  # the owner account's copies, where the agent writes report.md
 REPO = "mh-anwar/treehouse"
 SCHEMA = 1
 FIXES_PER_DAY = 3
@@ -318,11 +318,11 @@ def prune(incidents_dir, now=None):
             pass
 
 
-# ---------- dispatch (the owner's tick) ----------
+# ---------- dispatch (the owner account's tick) ----------
 
 def plan(incidents, state, now):
     """The one incident to hand to the crash thread now, or None. incidents: {key: frontmatter with
-    last_seen_ts}; state: the owner's crash-state.json. FIXES_PER_DAY a day, the same key at most once per
+    last_seen_ts}; state: the owner account's crash-state.json. FIXES_PER_DAY a day, the same key at most once per
     SAME_KEY_EVERY, and only incidents seen again since their last run (a fixed bug that stays away stays done).
     A T3 link incident (mode "link", lib/sblinkfix.py) is sent once: its key changes with the error, and its runs
     are dropped when it recovers. Link incidents have their own FIXES_PER_DAY (runs say mode "link"). One per tick;

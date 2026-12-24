@@ -857,7 +857,7 @@ let
           assert landed() == "nixos"
     '';
   };
-  # The same tests lint.yml runs on Ubuntu. They must not depend on, or write to, the machine they run on; on NixOS
+  # The same tests checks.yml runs on Ubuntu. They must not depend on, or write to, the machine they run on; on NixOS
   # treehouse enables units by writing files, so a test that forgets to fake that shows up only here.
   unitSuiteTest = pkgs.testers.runNixOSTest {
     name = "treehouse-unit-suite";
@@ -1079,7 +1079,7 @@ let
 
       machine.wait_for_unit("multi-user.target")
 
-      with subtest("the owner's servers run without a login"):
+      with subtest("the owner account's servers run without a login"):
           machine.wait_until_succeeds("test -e /var/lib/systemd/linger/ada")
           machine.wait_until_succeeds("systemctl is-active user@$(id -u ada).service")
 

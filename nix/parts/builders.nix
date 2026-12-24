@@ -1,5 +1,5 @@
 { config, lib, pkgs, ... }:
-# Nix builds on whichever of the owner's machines has room (docs/nixos.md 3.8; lib/sbnixremote.py). Agents type
+# Nix builds on whichever linked machine has room (docs/nixos.md 3.8; lib/sbnixremote.py). Agents type
 # `nix build` as always: this machine's Nix daemon asks treehouse's hook per derivation and hands the build to
 # another machine's daemon over SSH, on Tailscale. No service of its own and no new port. Without other machines in
 # BOXES it does nothing.
@@ -10,7 +10,7 @@ let
 in
 {
   options.services.treehouse.nixBuilders = {
-    enable = lib.mkEnableOption "Nix builds on the owner's other machines when they have more room" // {
+    enable = lib.mkEnableOption "Nix builds on the linked machines when they have more room" // {
       default = true;
     };
   };
@@ -28,7 +28,7 @@ in
       builders = lib.mkForce "@/etc/treehouse/nix-builders";
       # a builder fetches what the public cache has by itself instead of through the machine that asked
       builders-use-substitutes = true;
-      # only root on the owner's other machines signs in as this account; the daemon there has already applied its
+      # only root on the linked machines signs in as this account; the daemon there has already applied its
       # own rules to whoever asked. Friends are not trusted users anywhere.
       trusted-users = [ "treehouse-nix" ];
     };

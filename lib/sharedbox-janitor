@@ -140,7 +140,7 @@ def valid_reply(rep):
 # ---------- tick (every 10 minutes) ----------
 # T3 Code, as every account that has one (`box _t3-tick`, lib/box): restart onto the box's version when idle, sleep
 # after T3_IDLE_STOP_HOURS with no client and no work (not in hackathon mode), wake for scheduled tasks, and the
-# owner's one-time move from T3's own t3code.service to sb-t3. Root decides the inputs (target version, hackathon,
+# owner T3's one-time move from T3's own t3code.service to sb-t3. Root decides the inputs (target version, hackathon,
 # which accounts' agents used CPU in one shared sample) and records the answers in t3.json and the event log.
 
 T3_EVENTS = {"asleep": "t3_asleep", "restarted": "t3_restarted", "restart-failed": "t3_restart_failed",
@@ -156,7 +156,7 @@ def valid_t3_reply(r):
 
 
 def t3_accounts(cfg, users):
-    """{name: pwd entry} of accounts that have a T3 to look after: friends with the T3 socket, and the owner's own
+    """{name: pwd entry} of accounts that have a T3 to look after: friends with the T3 socket, and the owner
     account (sb-t3 once moved, or T3's own t3code.service before that)."""
     out = {}
     for name in users:
@@ -167,20 +167,20 @@ def t3_accounts(cfg, users):
         if os.path.exists(os.path.join(pw.pw_dir, ".config", "systemd", "user", "sb-t3.socket")):
             out[name] = pw
     own = sb.owner_account(cfg)
-    # the owner's: also on a new machine where they never had a T3 (their tick sets up `box t3` for them)
+    # the owner account: also on a new machine where they never had a T3 (their tick sets up `box t3` for them)
     if own and own.pw_name not in out and (shutil.which("t3") or any(
             os.path.exists(os.path.join(own.pw_dir, ".config", "systemd", "user", u))
             for u in ("sb-t3.socket", "t3code.service"))):
         out[own.pw_name] = own
-    for pw in former_owners(cfg, own, users):  # their T3 still holds the owner's port: their tick gives it up
+    for pw in former_owners(cfg, own, users):  # their T3 still holds the owner account's port: their tick gives it up
         out.setdefault(pw.pw_name, pw)
     return out
 
 
 def former_owners(cfg, own, users):
-    """Accounts whose T3 ran as the owner's (box t3's t3-managed mark) but aren't the owner any more, and whose
+    """Accounts whose T3 ran as the owner account's (box t3's t3-managed mark) but aren't the owner any more, and whose
     tick hasn't stopped that T3 yet (no t3-retired mark). None while the configured owner account doesn't exist
-    here: settings copied from another machine must never shut the real owner's T3 down."""
+    here: settings copied from another machine must never shut the T3 of the real owner down."""
     out = []
     if own is None:
         return out
@@ -703,7 +703,7 @@ def cmd_run(cfg, a):
 
 
 def owner_cache_passes(cfg, users, a):
-    """The owner's own accounts get no budget and no project archiving, but caches nothing has used for
+    """The owner accounts get no budget and no project archiving, but caches nothing has used for
     CACHE_TTL_DAYS (and what uv/pnpm can prune) still go: they otherwise grow without end."""
     names = set(sb.admin_users(cfg))
     owner = sb.owner_account(cfg)
@@ -730,7 +730,7 @@ def owner_cache_passes(cfg, users, a):
 # ---------- weekly safe cleanup (lib/sbweekly.py) ----------
 
 def weekly_accounts(cfg):
-    """Every account the weekly pass covers: active friends, ADMIN_USERS and the owner's account."""
+    """Every account the weekly pass covers: active friends, ADMIN_USERS and the owner account."""
     users = sb.friend_users()
     names = {n for n, r in users.items() if r.get("status", "active") == "active"} | set(sb.admin_users(cfg))
     owner = sb.owner_account(cfg)
@@ -873,7 +873,7 @@ def note_wait(what, why, fix):
 
 
 def note_failed_start():
-    """A new version that couldn't start: on record for the owner's message. The other machines see it as well
+    """A new version that couldn't start: on record for the owner account's message. The other machines see it as well
     (sharedbox-recovery asks live) and don't start it either."""
     import sbrecovery
     bad = distro.nixos_start_failed()
@@ -909,7 +909,7 @@ def warned_restart(cfg, cmd, uids, warn_s=5 * 60):
 
 def cmd_reboot(cfg, a):
     """The SCHEDULED_REBOOT_DAYS reboot, and (--if-required, every night) the restart an installed update needs.
-    Neither ever interrupts an agent (a friend's or the owner's; mid-turn = claude/codex/opencode using CPU): it waits
+    Neither ever interrupts an agent (of a friend or the owner; mid-turn = claude/codex/opencode using CPU): it waits
     up to REBOOT_WAIT_MAX for them, then leaves it for another night (missed_night). It also waits for a package
     install to finish (up to PKG_WAIT_MAX more). A version that didn't start, here or on another machine, gets no
     restart. Nothing else restarts the machine for updates."""
@@ -931,7 +931,7 @@ def cmd_reboot(cfg, a):
         return
     start = time.time()
     deadline = start + REBOOT_WAIT_MAX
-    uids = {uid: n for n, (uid, _rec) in sb.limited_accounts(cfg).items()}  # every account, the owner's too
+    uids = {uid: n for n, (uid, _rec) in sb.limited_accounts(cfg).items()}  # every account, the owner account too
     told = pkg_told = False
     while True:
         busy = sbbusy.reasons(cfg, set(uids))
@@ -1035,7 +1035,7 @@ CRASH_UNITS_STATE = os.path.join(sb.STATE_DIR, "crash-units.json")
 
 def crash_pass(cfg):
     """Crashes in treehouse itself (lib/sbcrash.py): failed sharedbox-* units and the records programs dropped
-    become incident folders the owner's account can read; its own tick starts an agent to fix them."""
+    become incident folders the owner account can read; its own tick starts an agent to fix them."""
     import sbcrash
     own = sb.owner_account(cfg)
     gid = own.pw_gid if own else None
@@ -1089,8 +1089,8 @@ def read_owned_json(path, uid, limit=1 << 20):
 
 def link_pass(cfg, users, now=None):
     """T3 links that keep failing (lib/sblinkfix.py): each account's ~/.sharedbox/t3-links.json -> one incident per
-    pair of machines and kind of error, for the owner's crash-fixing agent; incidents whose links all work again
-    are removed. Then the agent's word on them (the owner's copy) is published for the dashboards."""
+    pair of machines and kind of error, for the owner account's crash-fixing agent; incidents whose links all work again
+    are removed. Then the agent's word on them (the owner account's copy) is published for the dashboards."""
     import socket
 
     import sbcrash
@@ -1109,7 +1109,7 @@ def link_pass(cfg, users, now=None):
             accounts[name] = {"links": links, "t3": t3.get(name) if isinstance(t3.get(name), dict) else {}}
     incs = sblinkfix.gather(accounts, me, list(boxes), now) if me else {}
     own = sb.owner_account(cfg)
-    gid = own.pw_gid if own and os.geteuid() == 0 else None  # the owner's group reads them (crash_pass sets it up)
+    gid = own.pw_gid if own and os.geteuid() == 0 else None  # the owner account's group reads them (crash_pass sets it up)
     version = sbcrash.installed()
     os.makedirs(sbcrash.INCIDENTS, mode=0o750, exist_ok=True)
     for k, inc in incs.items():
@@ -1174,7 +1174,7 @@ SWEEP_MAX_ACTS = 5             # actions per pass: each may take a few minutes, 
 
 
 def sweep_accounts(cfg):
-    """{uid: passwd entry} of the accounts whose processes the janitor looks at: active friends, the owner's
+    """{uid: passwd entry} of the accounts whose processes the janitor looks at: active friends, the owner
     accounts. Never root or system accounts."""
     names = {n for n, r in sb.friend_users().items() if r.get("status", "active") == "active"}
     names |= set(sb.admin_users(cfg))

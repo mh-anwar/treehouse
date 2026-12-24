@@ -1,4 +1,4 @@
-"""The owner's link pass writes down which machines answer: without it everything meant for "the other machines" went
+"""The owner account's link pass writes down which machines answer: without it everything meant for "the other machines" went
 nowhere, for weeks, with no error. Sign-ins are never copied by it, and who shares a subscription stays as chosen."""
 import contextlib
 import importlib

@@ -6,7 +6,7 @@ account's home (~/.local/share/docker/containers/ID/config.v2.json), so only the
 anyone else gets the container's process names instead.
 
 Used by `box running` and `box status --agent` (as the user), the dashboard's "Running" card (through
-`box _portal status`, as the user) and the owner's "Running" tab (root, every account).
+`box _portal status`, as the user) and the owner "Running" tab (root, every account).
 Stdlib only, no subprocesses: it runs at every agent session start.
 """
 
@@ -94,7 +94,7 @@ def mem_used(path):
 
 
 # ---------- what a `box serve` server is for (its unit file's X-Treehouse-* lines; systemd ignores X- keys) ----------
-# Written by `box serve add/describe/keep/hackathon`, read by `box serve ls`, the dashboard, the owner's All running
+# Written by `box serve add/describe/keep/hackathon`, read by `box serve ls`, the dashboard, the owner All running
 # tab, the janitor (never stops a keep-running server) and hackathon mode (pauses only servers that allow it).
 META_KEYS = {"About": "about", "Project": "project", "By": "by", "Agent": "agent", "Thread": "thread",
              "Created": "created", "Importance": "importance", "Url": "url", "KeepRunning": "keep",
@@ -271,7 +271,7 @@ T3_SCOPE_RE = re.compile(r"^t3code-([a-z0-9]+(?:-[a-z]+)*)-[0-9a-f]{6,}\.scope$"
 def _unit_kind(unit, procs):
     """(kind, display name, how to stop it or None)."""
     joined = " ".join(procs)
-    if unit in ("t3code.service", "sb-t3.service"):  # stoppable only from the owner's All running tab
+    if unit in ("t3code.service", "sb-t3.service"):  # stoppable only from the owner All running tab
         return "t3", "T3", "t3"
     if unit == "sb-t3.socket":
         return "t3", "T3", None

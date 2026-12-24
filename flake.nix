@@ -41,7 +41,7 @@
         usb-auto = pkgs.writeShellApplication {
           name = "treehouse-usb-auto";
           runtimeInputs = [ pkgs.xorriso pkgs.python3 pkgs.coreutils ];
-          text = ''exec python3 ${./nix/tools/treehouse-usb-auto} --image ${self.packages.${system}.installer}/iso/treehouse-installer.iso "$@"'';
+          text = ''TREEHOUSE_LIB=${./lib} exec python3 ${./nix/tools/treehouse-usb-auto} --image ${self.packages.${system}.installer}/iso/treehouse-installer.iso "$@"'';
         };
         # a disk image like a fresh NixOS install, to try treehouse-setup on (nix/tests/uefi-vm.sh)
         test-fresh-image = import ./nix/tests/fresh-image.nix { inherit pkgs lib nixpkgs; };

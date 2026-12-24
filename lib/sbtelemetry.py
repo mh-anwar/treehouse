@@ -9,7 +9,7 @@ the detectors are SQL plus a little arithmetic. Agents come in only when someone
 Storage: one SQLite file per box, STATE_DIR/telemetry/telemetry.db (WAL while the collector writes). Raw rows are
 kept TELEMETRY_RAW_DAYS (14), hourly roll-ups and events TELEMETRY_KEEP_DAYS (400); the file is capped at
 TELEMETRY_MAX_MB (oldest raw days go first). Privacy is plain file permissions:
-  telemetry.db          everything; root:<owner's private group> 0640 (the owner reads it, nobody else)
+  telemetry.db          everything; root:<owner account's private group> 0640 (the owner reads it, nobody else)
   users/<name>.db       the same schema holding only that account's rows plus the machine-wide ones;
                         root:<their private group> 0640
 Readers open these read-only and immutable (the directory isn't theirs, so they can't create the -shm file a WAL

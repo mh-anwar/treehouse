@@ -40,7 +40,7 @@ class Tabs(unittest.TestCase):
             self.assertEqual(sbwebpages.resolve_tab(t), t)
             self.assertEqual(sbwebpages.resolve_tab(t, owner=True), t)
         for t in ("", "nope", "people", "requests", "settings", "admin", "<x>"):
-            self.assertEqual(sbwebpages.resolve_tab(t), "home", t)  # a friend never gets the owner's tabs
+            self.assertEqual(sbwebpages.resolve_tab(t), "home", t)  # a friend never gets the owner tabs
         self.assertEqual(sbwebpages.resolve_tab("settings", owner=True), "settings")
         self.assertEqual(sbwebpages.resolve_tab("admin", owner=True), "people")  # old ?tab=admin / #admin links
         self.assertEqual(sbwebpages.resolve_tab("requests", owner=True), "people")  # the Requests tab is gone
@@ -207,7 +207,7 @@ class Posts(unittest.TestCase):
 
 class Antigravity(unittest.TestCase):
     """Sign in with Google Gemini: the start card offers it, the paste-code finish says how to turn it on in T3,
-    the owner's Account tab has the same logins as friends."""
+    the owner Account tab has the same logins as friends."""
     EMAIL, handler, post, tearDown = Posts.EMAIL, Posts.handler, Posts.post, Posts.tearDown
     card = staticmethod(Posts.card)
 
@@ -266,7 +266,7 @@ class Antigravity(unittest.TestCase):
             self.assertIn(act, w.OWNER_ACTIONS)
             self.assertIn(act, adm.OWNER_PORTAL_ACTIONS)
         self.assertIn("antigravity", adm.PORTAL_KEYS)
-        # every action the owner's page may send, root lets the owner's account do
+        # every action the owner page may send, root lets the owner account do
         self.assertEqual(set(w.OWNER_ACTIONS) - set(adm.OWNER_PORTAL_ACTIONS), set())
 
 

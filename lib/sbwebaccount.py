@@ -34,7 +34,7 @@ AGY_T3 = ("To use Gemini in T3, open T3's Settings &gt; Providers &gt; Antigravi
 
 
 def owner_login_rows(st, logins, btn):
-    """The owner's GitHub row (Claude, ChatGPT and Google are in the per-machine table above it)."""
+    """The owner GitHub row (Claude, ChatGPT and Google are in the per-machine table above it)."""
     g = logins.get("gh")
     if not g:
         return []

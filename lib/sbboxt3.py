@@ -32,13 +32,13 @@ def cmd_t3_wake(a):
 
 T3_SOCKET = "sb-t3.socket"        # holds the friend's T3 port; the first connection starts T3 (e.g. after a reboot)
 
-T3_OLD = "t3code.service"         # T3's own boot service (`t3 up`, the desktop app): the owner's T3 before the move
-T3_MANAGED_MARK = os.path.join(HOME, ".sharedbox", "t3-managed")  # the owner's T3 runs as sb-t3; t3code.service can't
+T3_OLD = "t3code.service"         # T3's own boot service (`t3 up`, the desktop app): the owner T3 before the move
+T3_MANAGED_MARK = os.path.join(HOME, ".sharedbox", "t3-managed")  # the owner T3 runs as sb-t3; t3code.service can't
 T3_OLD_DROPIN = os.path.join(UNIT_DIR, T3_OLD + ".d", "sb-managed.conf")
 T3_OWNER_JSON = os.path.join(HOME, ".sharedbox", "t3-owner.json")  # {"listen": "all"|"tailscale", "moved": ts}
 T3_TICK_STATE = os.path.join(HOME, ".sharedbox", "t3-tick.json")   # last time work/clients were seen (the tick)
-# The owner account changed (OWNER_T3_USER, or the first ADMIN_USERS): this account's T3 held the owner's port, which
-# the new owner's T3 needs, so the tick stops and disables it here (its data is kept). Back to being the owner: on.
+# The owner account changed (OWNER_T3_USER, or the first ADMIN_USERS): this account's T3 held the owner T3 port, which
+# the new owner T3 needs, so the tick stops and disables it here (its data is kept). Back to being the owner: on.
 T3_RETIRED_MARK = os.path.join(HOME, ".sharedbox", "t3-retired")
 T3_BACKUP = os.path.join(HOME, ".t3", "sb-backup", "statev2-before-move.sqlite")
 PROXYD = "/usr/lib/systemd/systemd-socket-proxyd"
@@ -140,13 +140,13 @@ def t3_app_paired():
 
 
 def is_t3_owner():
-    """This is the owner's own account (OWNER_T3_USER, default the first ADMIN_USERS), not a friend's."""
+    """This is the owner account (OWNER_T3_USER, default the first ADMIN_USERS), not a friend's."""
     pw = sb.owner_account(CFG)
     return bool(pw) and pw.pw_uid == ME.pw_uid and not is_friend()
 
 
 def owner_t3_ports():
-    """(public, inner) for the owner's T3: OWNER_T3_PORT (default 3773, T3's own default, so paired apps keep
+    """(public, inner) for the owner T3: OWNER_T3_PORT (default 3773, T3's own default, so paired apps keep
     working) and OWNER_T3_INNER_PORT (default the next port)."""
     pub = CFG.get("OWNER_T3_PORT", "").strip()
     pub = int(pub) if pub.isdigit() else 3773
@@ -155,7 +155,7 @@ def owner_t3_ports():
 
 
 def t3_ports():
-    """(public, inner) ports of this account's T3 under `box t3`: a friend's block (first, last), the owner's once it
+    """(public, inner) ports of this account's T3 under `box t3`: a friend's block (first, last), the owner T3's once it
     has moved from T3's own t3code.service (T3_MANAGED_MARK), else None."""
     if is_friend():
         return ports()
@@ -166,7 +166,7 @@ def t3_ports():
 
 def t3_service_env():
     """KEY=VALUE lines of ~/.t3/service.env (what T3's own boot service gave its server, e.g. DOCKER_HOST): the
-    owner's sb-t3 keeps them. Host and port come from `box t3`."""
+    owner account's sb-t3 keeps them. Host and port come from `box t3`."""
     out = {}
     try:
         with open(os.path.join(HOME, ".t3", "service.env")) as f:
@@ -182,11 +182,11 @@ def t3_service_env():
 
 def t3_env():
     """(tailscale ip, public T3 port, env for `t3 serve`/`t3 pair`). T3 itself listens on the inner port (a friend's
-    block's last port; the owner's OWNER_T3_INNER_PORT)."""
+    block's last port; the owner T3's OWNER_T3_INNER_PORT)."""
     r = t3_ports()
     host = sb.tailscale_ip4()
     if not r or not host:
-        sys.exit("box t3: needs a friend account (or the owner's, once its T3 has moved to `box t3`) and Tailscale "
+        sys.exit("box t3: needs a friend account (or the owner account, once its T3 has moved to `box t3`) and Tailscale "
                  "running on the machine")
     env = t3_service_env() if not is_friend() else {}
     env.update({"T3CODE_HOST": host, "T3CODE_PORT": str(r[1]), "T3CODE_PROJECT_ROOT": HOME, "T3CODE_NO_BROWSER": "1"})
@@ -276,7 +276,7 @@ def listening(host, port):
 def t3_write_units(host, env):
     """Write the T3, proxy and socket user units. True if any changed (then daemon-reload has run)."""
     public, inner = t3_ports()[0], env["T3CODE_PORT"]
-    # the owner's T3 keeps answering where T3's own service listened: every address (its LAN mode) or Tailscale's
+    # the owner T3 keeps answering where T3's own service listened: every address (its LAN mode) or Tailscale's
     listen = str(public) if not is_friend() and (sb.read_json(T3_OWNER_JSON, {}) or {}).get("listen") == "all" \
         else f"{host}:{public}"
     # started = answering; gives up at once if T3 itself exited (a bad port, a database it can't open)
@@ -333,7 +333,7 @@ def t3_ensure(host, port, env, quiet=False):
 
 
 def owner_t3():
-    """(host, port) of the owner's own T3 (OWNER_T3_PORT) when this is the owner's account, else None."""
+    """(host, port) of the owner T3 (OWNER_T3_PORT) when this is the owner account, else None."""
     pw, port = sb.owner_account(CFG), CFG.get("OWNER_T3_PORT", "").strip()
     if not pw or pw.pw_uid != ME.pw_uid or not port.isdigit():
         return None
@@ -346,17 +346,17 @@ def cmd_t3(a):
         return t3_versions(a)
     owner_t3_fresh()
     own = owner_t3() if is_t3_owner() and not t3_ports() else None
-    if own or (is_t3_owner() and not t3_ports()):  # the owner's T3 still runs as T3's own t3code.service
+    if own or (is_t3_owner() and not t3_ports()):  # the owner T3 still runs as T3's own t3code.service
         host, port = own or (sb.tailscale_ip4() or "127.0.0.1", owner_t3_ports()[0])
         up = listening(host, port) or listening("127.0.0.1", port)
         move = (f"{BRAND} moves it to `box t3` (stable releases, sleeps when unused) the first time no agent has "
                 f"worked in it for {sb.cfg_int(CFG, 'T3_RESTART_QUIET_MIN')} minutes.")
         if a.action == "status":
             pub = f"; on the public site: {sb.public_url(CFG)}/" if sb.public_url(CFG) and own else ""
-            print(f"T3 (the owner's own, T3's t3code.service): {'running' if up else 'NOT running'} on port "
+            print(f"T3 (of the owner account, T3's t3code.service): {'running' if up else 'NOT running'} on port "
                   f"{port}{pub}. " + (move if t3_old_installed() else ""))
             return
-        sys.exit(f"box t3 {a.action}: this is the owner's account; its T3 still runs as T3's own t3code.service "
+        sys.exit(f"box t3 {a.action}: this is the owner account; its T3 still runs as T3's own t3code.service "
                  f"on port {port} ({'running' if up else 'not running'}). " + (move if t3_old_installed() else ""))
     if not shutil.which("t3"):
         sys.exit('T3 is not installed on this machine. Ask the owner: box request "install t3 (npm)"')
@@ -461,7 +461,7 @@ def t3_running_version():
 def owner_t3_fresh():
     """A new machine's owner never had T3's own t3code.service (nothing to move): their T3 runs under `box t3` from
     the start, like a friend's, on OWNER_T3_PORT. Marks it so, once; True when it did. Not while a T3 already runs
-    as this account or anything holds the owner's T3 ports: an owner who runs T3 some other way keeps it (the socket
+    as this account or anything holds the owner T3 ports: an owner who runs T3 some other way keeps it (the socket
     couldn't bind now and would take the port from it at the next restart)."""
     if (not is_t3_owner() or os.path.exists(T3_MANAGED_MARK) or os.path.exists(T3_RETIRED_MARK)
             or t3_old_installed() or not shutil.which("t3")):

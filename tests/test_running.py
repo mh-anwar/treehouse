@@ -95,7 +95,7 @@ class Running(unittest.TestCase):
         self.assertEqual((it["blog"]["kind"], it["blog"]["stop"]), ("server", "server"))
         self.assertEqual(it["citysim"]["kind"], "database")         # a server running dolt
         self.assertEqual((it["Claude session"]["kind"], it["Claude session"]["stop"]), ("agent", None))
-        # T3 Code: stoppable only from the owner's All running tab (the person's own card shows no Stop for it)
+        # T3 Code: stoppable only from the owner All running tab (the person's own card shows no Stop for it)
         self.assertEqual((it["T3"]["kind"], it["T3"]["stop"]), ("t3", "t3"))
         self.assertEqual((it["tmux terminal"]["kind"], it["tmux terminal"]["stop"]), ("terminal", "unit"))
         self.assertEqual((it["SSH login"]["kind"], it["SSH login"]["stop"]), ("login", None))

@@ -1,5 +1,5 @@
 """The Servers tab (lib/sharedbox-web): a person's servers and the group's, what's running, what finished agent sessions
-left behind, server logs, and the owner's All running tab."""
+left behind, server logs, and the owner All running tab."""
 
 import html
 import json
@@ -75,7 +75,7 @@ def oom_notes(name, days=2):
 
 
 def run_rows(items, btn=None, user=None, viewer=None):
-    """<li> rows for the Running card. btn=None: read-only. user: whose items these are, on the owner's All running
+    """<li> rows for the Running card. btn=None: read-only. user: whose items these are, on the owner All running
     tab (Stop then asks naming them when it isn't the viewer's own, and T3 Code gets a Stop there)."""
     e = html.escape
     rows = []
@@ -231,7 +231,7 @@ def cleanup_section(st, btn, slot=None):
 
 
 def running_all_section(ip, who, btn=None, viewer=None, slot=None):
-    """The owner's All running tab: what every account on the machine runs (root collects it, with container names),
+    """The owner All running tab: what every account on the machine runs (root collects it, with container names),
     with Stop buttons. Stopping someone else's thing, or any T3 Code, first says whose it is and what happens; a
     keep-running server asks a second time. The result shows at the top of this card."""
     e = html.escape

@@ -1,8 +1,8 @@
-"""Emergencies when the main machine is dead: one other machine (the standby) can reach the owner's phone by itself.
+"""Emergencies when the main machine is dead: one other machine (the standby) can reach the owner by phone on its own.
 
 The Telegram bot runs on the main machine only, so when that one dies nothing else can say so. With EMERGENCY_STANDBY=NAME
 (empty = off; `box problems standby NAME`) the main machine's root gives NAME's root a copy of what one message needs:
-the bot's token and the owner's chat (CARD, root 0600). The standby only ever sends with it, it never polls, so the bot
+the bot's token and the owner chat (CARD, root 0600). The standby only ever sends with it, it never polls, so the bot
 on the main machine isn't disturbed. The setting lives on the main machine; it tells the others which machine it is
 (PEER_FILE), so any of them can ask the standby.
 
@@ -41,7 +41,7 @@ def valid_card(c):
 
 
 def make_card(cfg):
-    """The main machine's copy to hand over: {"token", "chat"}, or None when the bot or the owner's phone isn't set up."""
+    """The main machine's copy to hand over: {"token", "chat"}, or None when the bot or the owner chat isn't set up."""
     own = sb.owner_account(cfg)
     link = sbtelegram.Store(sbtelegram.state_dir(sb)).get("links").get(own.pw_name) if own else None
     c = {"token": sbtelegram.read_token(cfg.get("TELEGRAM_TOKEN_FILE") or "/etc/sharedbox/telegram-token"),
@@ -74,7 +74,7 @@ def push(cfg, me, ask, now=None, force=False):
             return {"name": "", "left": []}   # never used; "off" with nothing noted: the note was lost, so tell everyone
     card = make_card(cfg) if name else None
     peers = [m for m in sb.boxes(cfg) if m != me]
-    if force or st.get("name") != name or st.get("card") != digest(card):   # force: the owner's command. SENT can be
+    if force or st.get("name") != name or st.get("card") != digest(card):   # force: an explicit command. SENT can be
         # gone (a crash right after it was written), so "off" must not depend on it: a copy would stay behind
         left = peers
     else:
@@ -187,7 +187,7 @@ class Phone:
     def say(self, about, text):
         """Tell the owner about `about` once. ok: said, said before, or kept for the next minute."""
         if not self.api:
-            return {"ok": False, "error": "this machine can't reach the owner's phone"}
+            return {"ok": False, "error": "this machine can't reach the owner by phone"}
 
         def go(st):
             if about in st["open"] or about in st["queue"]:
