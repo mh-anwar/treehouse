@@ -141,6 +141,30 @@ class Room(Base):
         self.assertFalse(os.path.exists(repo))
         self.assertIn("not enough room", json.loads(rd(bk.STATE))["error"])
 
+    def test_the_first_backup_says_since_when_it_runs(self):
+        self.remote()
+        self.conf(BACKUP_DIR=self.URL)
+        cfg, now = sb.load_config(sb.CONF_PATH), time.time()
+        bk.save({"last_ok": now - 50 * 3600, "repo": self.URL, "sent_to": ""})   # as `box backup to` leaves it
+        during = []
+
+        def run(cmd, code=1, **kw):
+            if "backup" in cmd:
+                during.append(auto.notes(cfg, bk.load(), now + 7300))
+                return subprocess.CompletedProcess(cmd, code, "", "")
+            return self.run(cmd, **kw)
+        with mock.patch.object(auto, "estimate", lambda *a: GB), mock.patch.object(auto, "ask_peer", lambda *a, **kw: {}), \
+                mock.patch.object(bk, "reachable", lambda *a, **kw: True):
+            bk.cmd_run(mock.Mock(prune=False), cfg, run=run, now=now)
+            bk.cmd_run(mock.Mock(prune=False), cfg, run=run, now=now + 3600)
+            self.assertEqual(bk.load()["first"]["since"], int(now))   # a failed attempt doesn't start the day again
+            bk.cmd_run(mock.Mock(prune=False), cfg, run=lambda c, **kw: run(c, 0, **kw), now=now + 7200)
+            bk.cmd_run(mock.Mock(prune=False), cfg, run=lambda c, **kw: run(c, 0, **kw), now=now + 7300)
+        self.assertEqual(len(during), 4)
+        for said in during[:3]:
+            self.assertIn("The first backup to birchbox started 2 hours ago", " ".join(said))
+        self.assertEqual((during[3], "first" in bk.load()), ([], False))
+
     def test_the_keepers_answer_counts_and_silence_doesnt(self):
         self.conf(BACKUP_AUTO="on")
         cfg = sb.load_config(sb.CONF_PATH)

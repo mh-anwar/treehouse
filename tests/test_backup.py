@@ -1518,6 +1518,14 @@ class BackupAlert(unittest.TestCase):
         old = state(last_ok=now - 25 * 3600, last_try=now - 25 * 3600, error="")
         self.assertRegex(old[0][1], sb.EMERGENCY_RE)
         self.assertEqual(health.backup_problems({"BACKUP_DIR": "/mnt/b"}, now, up_days=0.01), [])
+        # the first backup to a new place sends everything: no alert while it runs, for a day; a failed one still is
+        place = {"repo": "/mnt/b", "to": "/mnt/b", "since": now - 3600}
+        for running, first, error, alerts in ((True, place, "", 0), (False, place, "", 1), (True, place, "no room", 1),
+                                              (True, dict(place, since=now - 25 * 3600), "", 1),
+                                              (True, dict(place, repo="/mnt/c"), "", 1), (True, None, "", 1)):
+            health.backup_running = lambda running=running: running
+            got = state(last_ok=now - 50 * 3600, last_try=now - 50 * 3600, error=error, first=first)
+            self.assertEqual(len(got), alerts, (running, first, error))
         first = state(last_ok=now - 8 * 3600, last_try=now, error="x")   # the same problem all along, for its agent
         self.assertEqual(*[sbproblems.classify(p[0][1], "birchbox", "ada") for p in (first, old)])
         bad = state(last_ok=now - 60, last_try=now - 60, error="", repo="/mnt/b", test={"repo": "/mnt/b", "ok": False})

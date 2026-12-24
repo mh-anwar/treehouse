@@ -109,12 +109,16 @@ def test_text(t):
     return f"The test restore failed: {t.get('error')}. These backups may not be usable; the next test is tomorrow."
 
 
-def notes(cfg, st):
+def notes(cfg, st, now=None):
     """What `box backup` says under the first line: each thing once, and only what there is to know."""
     if not str(cfg.get("BACKUP_DIR") or "").strip():
         why = (st.get("auto") or {}).get("why")
         return [f"Nowhere to back up to yet: {why}. Checked again every hour."] if on(cfg) and why else []
     out, t = [], tested(st)
+    first = first_started(cfg, st)
+    if first:
+        out.append(f"The first backup to {first['to']} started {ago(first['since'], now or time.time())}. It sends "
+                   "everything, so it can take hours.")
     if t.get("skipped") or t.get("ok") is False:
         out.append(test_text(t))
     p = st.get("pass") or {}
@@ -225,6 +229,12 @@ def free_total(path):
 def first_backup(st, repo):
     """Whether nothing from here has reached `repo` yet (states from before `sent_to` kept the last good one's)."""
     return st.get("sent_to", st.get("repo") if st.get("last_ok") else "") != repo
+
+
+def first_started(cfg, st):
+    """{repo, to, since} of the first backup to the place the backups go to now, until one has got there; else {}."""
+    f = st.get("first")
+    return f if isinstance(f, dict) and f.get("repo") == str(cfg.get("BACKUP_DIR") or "").strip() else {}
 
 
 def no_room(bk, cfg, st, repo, kind, now, ask=None):
