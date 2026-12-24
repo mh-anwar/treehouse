@@ -398,6 +398,9 @@ let
               # a package-changing switch: accounts, groups, subuids, linger and the treehouse state stay
               machine.succeed(f"{extrapkg}/bin/switch-to-configuration switch")
               machine.succeed("env -i PATH=/usr/local/bin:/usr/bin:/bin hello")
+              # an account's own programs (uv tool install, pipx), on an account without a ~/.profile
+              machine.succeed("su - bob -c 'mkdir -p ~/.local/bin && printf \"#!/bin/sh\\n\" > ~/.local/bin/own-tool && chmod 755 ~/.local/bin/own-tool'")
+              machine.succeed("su - bob -c 'test ! -e ~/.profile && own-tool'")
               machine.succeed(f"{good}/bin/switch-to-configuration switch")
               machine.succeed(f"test \"$(id -u bob)\" = {bob_uid}")
               machine.succeed("id -nG bob | grep -qw friends")

@@ -275,6 +275,7 @@ lib.mkIf cfg.enable (lib.mkMerge [ {
     "d /usr/lib/systemd 0755 root root -"
     "L+ /usr/lib/systemd/systemd-socket-proxyd - - - - ${config.systemd.package}/lib/systemd/systemd-socket-proxyd"
   ];
+  environment.localBinInPath = true;   # ~/.local/bin: where `uv tool install` and pipx put an account's own programs
   environment.extraInit = ''
     case ":$PATH:" in *":/usr/local/bin:"*) ;; *) export PATH="/usr/local/bin:/usr/local/sbin:$PATH" ;; esac
   '';
