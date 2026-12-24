@@ -231,6 +231,7 @@ g.VERIFIER = FakeVerifier()
 # every throwaway backend here runs as this account: it is the friend's (or the group servers') program, so the
 # gate's check of which account answers /p/PORT and /s/NAME (the connection's server uid) expects this one
 g.app_owner_uid = lambda kind, key, user, port: os.getuid()
+g.t3_uid = lambda user: os.getuid()
 
 ACCOUNTS = {  # what `box _portal status` would say for each account
     "alice": {"boxes": {"oakbox": {"ssh": True, "logins": {"claude": True, "gh": True, "t3connect": False,

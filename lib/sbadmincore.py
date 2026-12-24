@@ -79,6 +79,8 @@ def write_dropins(cfg, name, rec, uid):
     os.makedirs(d, exist_ok=True)
     with open(os.path.join(d, "60-sharedbox.conf"), "w") as f:
         f.write("\n".join(lines) + "\n")
+    if rec is not None:
+        write_port_rules(cfg, uid)
     # older versions: friends' user managers first in line for the OOM killer, and runtime CPU/RAM values the
     # busy-box guard set (they'd override the drop-in above until a reboot). Everyone is equal now.
     for old in (os.path.join(SYSTEMD_DIR, f"user@{uid}.service.d", "60-sharedbox.conf"),
@@ -95,11 +97,29 @@ def write_dropins(cfg, name, rec, uid):
                 pass
 
 
+SHARED_SLICE = "sharedbox-shared.slice"   # sbshared.SLICE
+PORTS_DROPIN = "61-sharedbox-ports.conf"
+
+
+def write_port_rules(cfg, *new):
+    """Friends' programs, and the group servers' (their code is anyone's to edit), can't take a port people sign in through
+    (sb.service_ports): the kernel refuses the bind, also while the real service restarts or sleeps. Every account's list
+    has all the others' T3 ports, so a new account changes them all. The caller reloads systemd."""
+    uids = {int(r["uid"]) for r in sb.friend_users().values()} | set(new)
+    for unit, own in [(f"user-{u}.slice", u) for u in sorted(uids)] + [(SHARED_SLICE, None)]:
+        d = os.path.join(SYSTEMD_DIR, unit + ".d")
+        os.makedirs(d, exist_ok=True)
+        ports = sb.service_ports(cfg, uids - {own})
+        with open(os.path.join(d, PORTS_DROPIN), "w") as f:
+            f.write("\n".join(["# managed by sharedbox: ports of treehouse and of other accounts' T3", "[Slice]",
+                               *(f"SocketBindDeny=tcp:{p}" for p in ports)]) + "\n")
+
+
 def remove_dropins(uid):
     for d in (f"user-{uid}.slice.d", f"user@{uid}.service.d"):
-        p = os.path.join(SYSTEMD_DIR, d, "60-sharedbox.conf")
-        if os.path.exists(p):
-            os.unlink(p)
+        for p in (os.path.join(SYSTEMD_DIR, d, n) for n in ("60-sharedbox.conf", PORTS_DROPIN)):
+            if os.path.exists(p):
+                os.unlink(p)
         try:
             os.rmdir(os.path.join(SYSTEMD_DIR, d))
         except OSError:
@@ -109,7 +129,10 @@ def remove_dropins(uid):
 # ---------- registry ----------
 
 def save_registry(reg):
-    sb.write_json(sb.REGISTRY, reg, mode=0o644)
+    """users.json, whole or not at all also after a power cut, and then the same beside it, for when the file is damaged
+    later (sb.registry)."""
+    sb.write_json_durable(sb.REGISTRY, reg, mode=0o644)
+    sb.write_json_durable(sb.REGISTRY + ".copy", reg, mode=0o644)
 
 
 ACCOUNT_LOCK = os.path.join(sb.STATE_DIR, ".accounts.lock")
@@ -190,12 +213,19 @@ def require_friend(name):
     return reg, reg["users"][name]
 
 
-def next_uid(cfg):
+def next_uid(cfg, reg=None):
+    """The next account number, never one that was used before: the linked machines keep a removed friend's account and files
+    under it, and would refuse a new friend with the same number. last_uid in users.json remembers it, and the
+    linked machines' rosters know the ones removed before that was kept."""
     lo, hi = sb.cfg_int(cfg, "FRIEND_UID_MIN"), sb.cfg_int(cfg, "FRIEND_UID_MAX")
-    used = {p.pw_uid for p in pwd.getpwall()} | {g.gr_gid for g in grp.getgrall()}
-    for uid in range(lo, hi + 1):
-        if uid not in used:
-            return uid
+    reg = sb.registry() if reg is None else reg
+    used = {p.pw_uid for p in pwd.getpwall()} | {g.gr_gid for g in grp.getgrall()} | {int(reg.get("last_uid") or 0)}
+    for doc in fed_state()["docs"].values():
+        users = doc.get("users") if isinstance(doc, dict) else None
+        used |= {u["uid"] for u in (users or {}).values() if isinstance(u, dict) and isinstance(u.get("uid"), int)}
+    uid = max([lo - 1, *(u for u in used if lo <= u <= hi)]) + 1
+    if uid <= hi:
+        return uid
     raise RuntimeError("no free uid in friend range")
 
 

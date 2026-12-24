@@ -273,6 +273,14 @@ def listening(host, port):
         return False
 
 
+def foreign_listener(host, port):
+    """Shell that ends with an error when another account's program listens on host:port (/proc/net/tcp: state 0A, the uid)."""
+    a = "".join(f"{int(x):02X}" for x in reversed(host.split("."))) if host.count(".") == 3 else "-"
+    return (f"while read -r _ l _ s _ _ _ u _; do [ \"$s\" = 0A ] && [ \"$u\" != \"$(id -u)\" ] && "
+            f"case $l in {a}:{int(port):04X}|00000000:{int(port):04X}|{'0' * 32}:{int(port):04X}) exit 1;; esac; "
+            "done < <(cat /proc/net/tcp /proc/net/tcp6 2>/dev/null); ")
+
+
 def t3_write_units(host, env):
     """Write the T3, proxy and socket user units. True if any changed (then daemon-reload has run)."""
     public, inner = t3_ports()[0], env["T3CODE_PORT"]
@@ -280,7 +288,8 @@ def t3_write_units(host, env):
     listen = str(public) if not is_friend() and (sb.read_json(T3_OWNER_JSON, {}) or {}).get("listen") == "all" \
         else f"{host}:{public}"
     # started = answering; gives up at once if T3 itself exited (a bad port, a database it can't open)
-    ready = (f"for i in $(seq 600); do c=$(curl -s -o /dev/null -w %{{http_code}} --max-time 2 "
+    # First: nobody else's program listens there (it took the port while T3 slept, and would get this account's sign-in)
+    ready = (foreign_listener(host, inner) + f"for i in $(seq 600); do c=$(curl -s -o /dev/null -w %{{http_code}} --max-time 2 "
              f"http://{host}:{inner}/api/auth/session); [ \"$c\" = 200 ] && exit 0; "
              "[ -n \"$MAINPID\" ] && ! kill -0 \"$MAINPID\" 2>/dev/null && exit 1; sleep 0.5; done; exit 1")
     t3 = ["[Unit]", "Description=T3 Code (box t3; " + T3_SOCKET + " starts it)",

@@ -47,6 +47,7 @@ g.VERIFIER = FakeVerifier()
 # every throwaway backend here runs as this account: it is the friend's (or the group servers') program
 OWNER_UID = {"uid": os.getuid()}
 g.app_owner_uid = lambda kind, key, user, port: OWNER_UID["uid"]
+REAL_T3_UID, g.t3_uid = g.t3_uid, lambda user: OWNER_UID["uid"]
 
 
 COOKIE_NAMES = {}  # port -> what a T3 there says its session cookie is called
@@ -260,6 +261,12 @@ def run_tests():
     check("/ with marker but browser not paired -> /_box/open", c == 303 and hv(h, "location") == ["/_box/open"], (c, h))
     c, h, b = req("/", "O", extra=["Cookie: t3_session_9=s; tb_open=1"])
     check("owner + marker -> owner T3", c == 200 and json.loads(b).get("port") == 31018, (c, b[:200]))
+    OWNER_UID["uid"] = os.getuid() + 1   # another account's program answers on T3's port: it gets no request, so no session
+    for who in ("A", "O"):
+        c, h, b = req("/x", who, extra=["Cookie: t3_session_1=secret; tb_open=1", "Sec-Fetch-Dest: document"])
+        check(f"T3's port answered by another account ({who}) -> 502", c == 502 and b"Not this server" in b, (c, b[:120]))
+    OWNER_UID["uid"] = os.getuid()
+    check("whose T3 it must be", REAL_T3_UID("alice") == 2000 and REAL_T3_UID("nobody") == -1, (REAL_T3_UID("alice"), REAL_T3_UID("nobody")))
     c, h, b = req("/", "O", extra=["Cookie: t3_session_9=s"])
     check("owner bookmark -> dashboard", c == 303 and hv(h, "location") == ["/_box/me"], (c, h))
     c, h, b = req("/", "N", extra=["Cookie: tb_open=1"])

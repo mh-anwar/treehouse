@@ -761,7 +761,20 @@ def recent_events(n=50):
 # ---------- registry ----------
 
 def registry():
-    return read_json(REGISTRY, {"users": {}})
+    """users.json. Only a missing file means nobody: a damaged one is read from the copy beside it, and with neither
+    this raises, because "no friends" would suspend everybody on the linked machines."""
+    for path in (REGISTRY, REGISTRY + ".copy"):
+        try:
+            with open(path) as f:
+                d = json.load(f)
+            if isinstance(d, dict) and isinstance(d.get("users"), dict):
+                return d
+        except FileNotFoundError:
+            if path == REGISTRY:
+                return {"users": {}}
+        except ValueError:
+            pass
+    raise RuntimeError(f"{REGISTRY} is damaged, and so is the copy beside it")
 
 
 def friend_users(reg=None):
@@ -785,6 +798,21 @@ def port_range(cfg, uid):
     idx = uid - cfg_int(cfg, "FRIEND_UID_MIN")
     base = cfg_int(cfg, "PORT_BASE") + idx * cfg_int(cfg, "PORT_BLOCK")
     return base, base + cfg_int(cfg, "PORT_BLOCK") - 1
+
+
+def service_ports(cfg, uids=()):
+    """Ports people sign in through: the website, its front door, the backup server, the owner T3 and the T3 of every account in
+    `uids` (first and last port of its block: what people open, and what T3 listens on once it is awake). A program of
+    another account on one of them, while its service restarts or sleeps, would be handed other people's sign-ins."""
+    out = {cfg_int(cfg, "WEB_PORT"), cfg_int(cfg, "GATE_PORT")}
+    if str(cfg.get("BACKUP_SERVE_PORT") or "8484").isdigit():
+        out.add(int(cfg.get("BACKUP_SERVE_PORT") or 8484))
+    pub, inner = (str(cfg.get(k) or "").strip() for k in ("OWNER_T3_PORT", "OWNER_T3_INNER_PORT"))
+    pub = int(pub) if pub.isdigit() else 3773
+    out |= {pub, int(inner) if inner.isdigit() else pub + 1, owner_site_t3(cfg)[0] or pub}
+    for uid in uids:
+        out |= set(port_range(cfg, uid))
+    return sorted(p for p in out if 0 < p < 65536)
 
 
 LIMIT_KEYS = ("CPU_WEIGHT", "IO_WEIGHT", "MEMORY_LOW", "MEMORY_HIGH", "MEMORY_MAX", "MEMORY_SWAP_MAX", "TASKS_MAX",
