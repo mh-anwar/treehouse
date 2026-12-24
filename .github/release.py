@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Nightly test releases of treehouse, and draft notes for the stable ones made by hand.
 
-  release.py nightly [--dry-run]   (.github/workflows/nightly.yml) make vX.Y.Z-nightly.YYYYMMDD.N, a GitHub
-                                   pre-release of main, when main moved since the newest release (stable or
-                                   nightly) and main's checks passed. X.Y.Z is the next minor after the newest
-                                   stable release.
+  release.py nightly-plan          (.github/workflows/nightly.yml) the commit tonight's nightly is made of: main, when
+                                   it moved since the newest release (stable or nightly) and its quick checks passed.
+                                   The VM tests then run on it
+  release.py nightly SHA [--dry-run]   make vX.Y.Z-nightly.YYYYMMDD.N, a GitHub pre-release, of that tested commit.
+                                   X.Y.Z is the next minor after the newest stable release.
   release.py notes [TARGET]        print a draft of notes for a stable release of TARGET (default origin/main):
                                    every pull request since the newest stable release. A person rewrites it for
                                    people (CONTRIBUTING.md, "Releases") before `gh release create`.
@@ -52,7 +53,7 @@ def use_line(prefix):
 use_line("nixos-" if release_line() == "nixos" else "")
 PLAIN_STABLE_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 PR_RE = re.compile(r"\(#(\d+)\)\s*$|^Merge pull request #(\d+)\b")
-CHECKS_WORKFLOW = "lint.yml"
+CHECKS_WORKFLOW = "checks.yml"
 
 
 def version_key(tag):
@@ -166,10 +167,9 @@ def checks_passed(sha):
     return "no"
 
 
-def nightly(dry_run):
+def nightly_plan():
     target = sh("git", "rev-parse", "origin/main^{commit}")
-    all_tags = tags()
-    last = newest(all_tags)
+    last = newest(tags())
     if last and sh("git", "rev-parse", f"{last}^{{commit}}") == target:
         print(f"nothing new on main since {last}")
         return 0
@@ -177,6 +177,19 @@ def nightly(dry_run):
     if passed != "yes":
         print(f"main ({target[:12]}) checks: {passed}; no nightly tonight")
         return 1 if passed == "no" else 0
+    print(f"testing {target} for tonight's nightly")
+    output(sha=target)
+    return 0
+
+
+def nightly(sha, dry_run):
+    """The release of the commit that was tested, also when main has moved on since."""
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        print("nightly needs the full commit that was tested")
+        return 2
+    target = sh("git", "rev-parse", f"{sha}^{{commit}}")
+    all_tags = tags()
+    last = newest(all_tags)
     tag = nightly_tag(newest(all_tags, stable_only=True), time.strftime("%Y%m%d", time.gmtime()),
                       os.environ.get("GITHUB_RUN_NUMBER", "0"), plain_stable())
     body = (f"Nightly test release of main. Only machines set to follow nightly releases install it.\n\n"
@@ -363,8 +376,10 @@ def notes(target):
 
 
 def main(argv):
-    if argv[:1] == ["nightly"]:
-        return nightly("--dry-run" in argv)
+    if argv == ["nightly-plan"]:
+        return nightly_plan()
+    if argv[:1] == ["nightly"] and len(argv) > 1:
+        return nightly(argv[1], "--dry-run" in argv)
     if argv[:1] == ["notes"]:
         return notes(argv[1] if len(argv) > 1 else "origin/main")
     if argv == ["security-plan"]:

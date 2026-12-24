@@ -41,8 +41,8 @@ def pair_expires(now, minutes=29):
 def ts_facts(status, rec):
     """What the machine's own `tailscale status --json` says about a friend's Tailscale account, for the setup prompt.
     Pure: `status` is that JSON (or None), `rec` their users.json record. Returns {"login", "mode"}:
-    mode "sharee" (the machine is shared with them and has seen their devices), "member" (they are in the owner's
-    tailnet), "reverse" (only their own computer is shared INTO the owner's tailnet: the machine can reach it, but the
+    mode "sharee" (the machine is shared with them and has seen their devices), "member" (they are in this machine's
+    tailnet), "reverse" (only their own computer is shared INTO this machine's tailnet: the machine can reach it, but the
     box isn't shared back), "none" (no device of theirs seen) or "" (unknown)."""
     rec = rec or {}
     login, ts_id = rec.get("login") or "", str(rec.get("ts_id") or "")
@@ -74,7 +74,7 @@ def _facts(ts_login, ts_mode, apps):
     if ts_login:
         out.append({
             "sharee": f"- The machine is shared with the Tailscale account {ts_login}, and it has seen that account's devices.",
-            "member": f"- {ts_login} is a member of the machine owner's tailnet.",
+            "member": f"- {ts_login} is a member of the tailnet this machine is in.",
             "reverse": f"- The machine is NOT shared with the Tailscale account {ts_login} yet. (A computer of that account "
                        f"is shared with the owner, which only lets the machine reach it, not the other way round.)",
             "none": f"- The machine hasn't seen any device of the Tailscale account {ts_login} yet. That's normal if "

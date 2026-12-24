@@ -104,7 +104,7 @@ def backend_host():
 
 
 def backend_for(user):
-    """(host, port) of `user`'s T3 on this machine: the first port of their block (the owner's: OWNER_SITE_T3, OWNER_T3_PORT)."""
+    """(host, port) of `user`'s T3 on this machine: the first port of their block (the owner account: OWNER_SITE_T3, OWNER_T3_PORT)."""
     if user == OWNER:
         port, _home = sb.owner_site_t3(CFG)
         return (backend_host(), port) if port else (None, None)
@@ -356,7 +356,7 @@ OWNER = "\0owner"  # never a valid username
 
 
 def owner_t3(email):
-    """CF_OWNER_EMAILS may reach the owner's own T3 Code (on this box, OWNER_T3_PORT) when that is set."""
+    """CF_OWNER_EMAILS may reach the owner T3 Code (on this box, OWNER_T3_PORT) when that is set."""
     return (CFG.get("OWNER_T3_PORT", "").strip().isdigit()
             and str(email or "").strip().lower() in sb.owner_emails(CFG))
 
@@ -432,7 +432,7 @@ def cf_user(email):
 
 
 def cf_identity(email):
-    """The friend account for this email, else OWNER for the owner's own T3 (T3's pairing is the second lock).
+    """The friend account for this email, else OWNER for the owner T3 (T3's pairing is the second lock).
     An unknown email re-reads the registry: someone who just signed up through an invite is sent straight to their
     dashboard and may click "Open T3" before the cache would expire. (Only emails Cloudflare Access lets in
     get here, so this is rare and cheap.)"""

@@ -117,9 +117,9 @@ OWNER_APP_LINK = ("Your T3 isn't linked to a T3 account yet, so the T3 app can't
 
 
 def owner_app_details(st):
-    """The owner's "Open T3 app", next to "Open T3 in this browser": how to sign in once their own T3 Code is
+    """The owner "Open T3 app", next to "Open T3 in this browser": how to sign in once their own T3 Code is
     linked to T3 Connect (`box _portal status` reads the same data folder), else what to ask their agent. The
-    owner's T3 is their own server, not the friends' sb-t3 unit, so there is no dashboard sign-in for it."""
+    owner T3 is their own server, not the friends' sb-t3 unit, so there is no dashboard sign-in for it."""
     if not CFG.get("OWNER_T3_PORT", "").strip().isdigit():
         return ""
     t3c = (st.get("logins") or {}).get("t3connect")
@@ -130,7 +130,7 @@ def owner_app_details(st):
 
 
 def owner_app_row(st, logins, btn, base):
-    """(label, description, action) for the owner's Account tab, or None when T3 isn't on this machine."""
+    """(label, description, action) for the owner Account tab, or None when T3 isn't on this machine."""
     t3c = (st.get("logins") or {}).get("t3connect")
     if not t3c or not CFG.get("OWNER_T3_PORT", "").strip().isdigit():
         return None

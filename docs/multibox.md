@@ -2,7 +2,7 @@
 
 Two or more boxes on one tailnet; the examples call them birchbox (the primary) and oakbox. `BOXES=` in
 sharedbox.conf lists them, each box's sharedbox-web answers
-`GET /api/box` to the other, and the owner's dashboard shows a Boxes card. The gate has a `backend_for(user)`
+`GET /api/box` to the other, and the owner dashboard shows a Boxes card. The gate has a `backend_for(user)`
 hook for putting a user's T3 on another box. This note covers what to build on top of that.
 
 ## Efficiency or leave it to T3?
@@ -168,7 +168,7 @@ the test runner, the app and the database stay. Off by default: add `browser` to
 the machines and why one isn't used. Tests: `tests/test_browser.py`, `vm-browsers`, `vm-browser-features`.
 
 SSH destination order: `~/.sharedbox/boxes.json` `{"name": "user@host"}`, then a `~/.ssh/config` Host whose
-HostName is the box's IP (e.g. an owner's `Host oakbox` alias for a differently named account there), then `<same user>@<tailscale ip>`.
+HostName is the box's IP (e.g. a hand-written `Host oakbox` alias for a differently named account there), then `<same user>@<tailscale ip>`.
 
 Tests: `tests/test_multi.py` covers scoring, the pick margin, the shard plan, identity, rsync argv, the prep
 key, and the remote script, run with local `sh`, including its exit code and kill-on-stdin-close.
@@ -230,7 +230,7 @@ Mirroring (a)'s *result* (same UID, groups, limits, port block) with (d)'s *tran
      --pairing-code <token from box _portal t3-pair there> --access full-access`), renewing a week before T3's
      30-day expiry. Both boxes do this, so the link goes both ways. From the home box only: copies the GitHub
      token (`gh auth token | ssh B gh auth login --with-token`) and the git identity if B has none.
-     The owner's account isn't in the registry and gets the T3 links only, no keys or sign-ins. A link T3 says must be
+     The owner account isn't in the registry and gets the T3 links only, no keys or sign-ins. A link T3 says must be
      linked again (refused there, credential lost) is made anew whatever its expiry says.
 - Friends reach B **through their usual T3**: a linked environment is server-to-server (A's T3 talks to B's T3
   over the tailnet), so it works from the public Cloudflare site with no Tailscale on the friend's laptop.
@@ -268,10 +268,23 @@ run` mirrors are caches, removed by the weekly clean once unused for MIRROR_KEEP
 3. Within 10 minutes (or `sharedbox-admin fed-sync --force` on each) the accounts are mirrored.
    `sharedbox-admin fed-status` shows what each side did.
 
+### The same settings everywhere
+
+The primary's roster also carries the settings meant to be the same on every machine (`SHARED_SETTINGS` in `lib/sbfed.py`: updates,
+restart days, limits per person, who may join, ...), with defaults filled in. Each secondary compares them with its own:
+
+- `SHARE_SETTINGS=on`: takes them over and applies them. A machine set up with `--join` or the USB installer starts this way,
+  so it matches the others from its first sync.
+- `report` (the default): changes nothing; `sharedbox-admin fed-status` and the health check name what differs.
+- `SETTINGS_OWN="TASKS_MAX REBOOT_TIME"`: what this machine keeps for itself.
+
+CPU protections are part of the NixOS configuration and need a restart, so those are only ever reported. Settings fixed in
+`services.treehouse.settings` stay as they are there.
+
 ### Risks and limits
 
-- Root on any trusted box can add keys to any friend on the others (rosters contribute keys). All boxes are
-  the owner's; `allowed_signers` is the trust list.
+- Root on any trusted box can add keys to any friend on the others (rosters contribute keys). All boxes belong to
+  the same owner; `allowed_signers` is the trust list.
 - The owner account on a trusted box can name a key in that box's roster, and the others' security check then doesn't
   report it as new. That account can already sign in to them; any other new key is still reported.
 - T3's linked-environment polling may wake a friend's socket-activated T3 on the other box now and then; watch
@@ -281,7 +294,7 @@ run` mirrors are caches, removed by the weekly clean once unused for MIRROR_KEEP
   for the crash-fixing agent (lib/sblinkfix.py, rules in share/crash-review/T3-LINKS.md): one per pair of
   boxes and kind of error, sent once, removed when the links work again. Its state shows on the Machines tab
   and in `box boxes`.
-- The owner's own accounts are not mirrored (they may have different names on each box): the owner keeps
+- The owner accounts are not mirrored (they may have different names on each box): the owner keeps
   an `ssh oakbox` alias.
 - A friend's files on B are separate: an agent that edits on B must push to git (said in `box help boxes`).
 
@@ -608,7 +621,7 @@ A third machine re-homes its copies only on the old primary's own roster. If the
 hand-over, the third machine keeps reporting those friends as "not a copy from NAME" conflicts and changes nothing
 for them (suspends and limits from NAME wait) until the old primary is back and publishes its roster.
 Not moved: homes, group servers' folders, the public site's config and token files, mail and Telegram settings,
-the owner's own services. The public site, mail and Telegram should move right away (until then invites and
+the owner account's services. The public site, mail and Telegram should move right away (until then invites and
 sign-ups fail); the rest are copies of files the agent makes by hand (rsync while the friends' sessions are
 stopped), then the installer on both machines. The public site guard (`sharedbox-admin cloudflare guard`, run by
 install.sh before it starts the tunnel connector) refuses when either source says another machine runs it:
@@ -622,5 +635,5 @@ address, tells them apart. Exit 0 allows, 1 refuses (the installer disables an a
 installer then leaves the unit as it is, so not knowing never switches the public site off.
 `install.sh --take-over-public-site` and `cloudflare enable --take-over` override. The crash-fixing agent runs only
 on the primary, so it follows the role. When the owner
-account changes on a machine to another account that exists there, the old owner's sb-t3 (t3-managed mark) is stopped and disabled by its own tick
-(t3-retired mark, data kept), so the new owner's T3 can take the owner's T3 port.
+account changes on a machine to another account that exists there, the old owner account's sb-t3 (t3-managed mark) is stopped and disabled by its own tick
+(t3-retired mark, data kept), so the new owner T3 can take the owner T3 port.

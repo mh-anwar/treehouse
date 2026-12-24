@@ -21,6 +21,7 @@ from sbadminaccounts import FriendError, add_to_shared, friend_resume, friend_su
 from sbadminpower import power_ask
 
 FED_ROSTER = os.path.join(sb.STATE_DIR, sbfed.ROSTER_REL)
+FED_DRIFT = os.path.join(sb.STATE_DIR, "fed", "settings-drift.json")   # what fed-status and the health check show
 
 
 def fed_init(cfg, a=None):

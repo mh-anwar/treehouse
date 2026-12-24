@@ -124,7 +124,7 @@ pkgs.testers.runNixOSTest {
         for m in boxes:
             m.fail(f"test -e {CARD}")   # off: no copy anywhere
 
-    with subtest("the owner's command gives one machine a copy only root can read"):
+    with subtest("an explicit command gives one machine a copy only root can read"):
         print(birchbox.succeed("su - ada -c 'box problems standby oakbox'"))
         oakbox.succeed(f"test $(stat -c %a:%U {CARD}) = 600:root")
         elmbox.fail(f"test -e {CARD}")
@@ -135,9 +135,13 @@ pkgs.testers.runNixOSTest {
         assert not calls("sendMessage")
         birchbox.succeed("sync")   # a machine that has been up for longer than this test's minute
         birchbox.crash()
-        for _ in range(6):
+        for _ in range(12):
             watch(elmbox, oakbox)
-            oakbox.sleep(25)
+            if calls("sendMessage"):
+                break
+            oakbox.sleep(10)
+        for _ in range(2):   # and it stays one message
+            watch(elmbox, oakbox)
         sent = calls("sendMessage")
         print(sent)
         assert len(sent) == 1 and sent[0][2] == "100.64.0.2", sent
@@ -151,7 +155,12 @@ pkgs.testers.runNixOSTest {
         birchbox.start()
         birchbox.wait_for_unit("sharedbox-web.service", timeout=900)
         watch(elmbox, oakbox)
-        oakbox.sleep(310)
+        assert "is back" not in calls("editMessageText")[-1][1]["text"]   # not yet: it could go away again
+        for m in (elmbox, oakbox):   # five minutes later
+            state = json.loads(m.succeed("cat /var/lib/sharedbox/recovery/watch.json"))
+            assert state["birchbox"]["online_since"], state
+            state["birchbox"]["online_since"] -= 310
+            m.succeed(f"cat > /var/lib/sharedbox/recovery/watch.json <<'EOF'\n{json.dumps(state)}\nEOF")
         watch(elmbox, oakbox)
         assert len(calls("sendMessage")) == 1, calls("sendMessage")
         assert "birchbox is back" in calls("editMessageText")[-1][1]["text"]

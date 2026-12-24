@@ -13,7 +13,7 @@ How it runs:
 - The choice lives on the machine where it was made (~/.sharedbox/projects.json). That machine pushes it: root's
   `sharedbox-janitor tick` (every 10 min) runs `box _projects-sync` AS THE USER under nice/ionice, which, when
   due (every SYNC_EVERY, or right after the choice changed), SSHes to each other machine in BOXES as the same user
-  (the `Host <box>` block and per-user key federation writes; the owner's own alias works too) and runs
+  (the `Host <box>` block and per-user key federation writes; the owner account's alias works too) and runs
   `nice ionice box _projects-here` there with the list of {name, url}.
 - On the other machine, as that person: ~/NAME missing -> blobless clone from the project's remote (GitHub; never
   from this machine, so only pushed work travels). ~/NAME is that same repo -> git fetch, then fast-forward only when

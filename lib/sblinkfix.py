@@ -8,12 +8,12 @@ pairing T3 refuses, a T3 that won't start, an address that moved), so:
     failed FILE_AFTER_FAILS times in a row, or for FILE_AFTER_S, into an incident in sbcrash.INCIDENTS (mode
     "link"): one per pair of machines and kind of error, listing every account it hits, so one cause is one
     report. Its key changes when the error changes; the folder goes away once every link in it works again.
-  * the owner's tick on the machine that fixes crashes fetches it with the crash incidents (`_portal
+  * the owner account's tick on the machine that fixes crashes fetches it with the crash incidents (`_portal
     crash-list`) and hands it once to the same one thread, with share/crash-review/T3-LINKS.md as its rules
     (sbcrash.plan: a link incident is never sent twice; it gets a new key if the error changes, and is sent
     again if it comes back after it recovered).
   * what the agent found goes back the same way: the fixing machine sends every machine the state of its link
-    incidents (sent when, the verdict), the owner's account there keeps it in AGENT_REL, and root's tick
+    incidents (sent when, the verdict), the owner account there keeps it in AGENT_REL, and root's tick
     publishes it in STATUS for the dashboard's Machines tab and `box boxes` (no account names in STATUS: anyone
     on the machine may read it).
 
@@ -30,7 +30,7 @@ MODE = "link"
 FILE_AFTER_FAILS = 2          # failed tries in a row (the pass retries after a day, a day, then a week)
 FILE_AFTER_S = 86400          # or failing for this long
 STATUS = "/var/lib/sharedbox/t3-link-agent.json"      # root's, 0644: per incident, the agent's state (no names)
-AGENT_REL = ".local/state/treehouse/link-agent.json"  # the owner's: the fixing machine's word on each incident
+AGENT_REL = ".local/state/treehouse/link-agent.json"  # the owner account: the fixing machine's word on each incident
 CLASS_LEN = 64                # an error's kind: the start of its text, once addresses and names are taken out
 
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
@@ -186,7 +186,7 @@ def verdict(report):
 
 def status(incidents, agent):
     """STATUS: {key: {machines, error, accounts (how many), sent, result}} for this machine's link incidents.
-    agent: AGENT_REL as the owner's account keeps it (from the fixing machine)."""
+    agent: AGENT_REL as the owner account keeps it (from the fixing machine)."""
     agent = agent if isinstance(agent, dict) else {}
     out = {}
     for k, inc in incidents.items():

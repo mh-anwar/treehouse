@@ -5,7 +5,7 @@
         [--zone Europe/Berlin] [--join birchbox [--others cedarbox,...]] [--authkey-file FILE] [--passwordless-sudo]
         [--like-this-machine] [--wifi NAME [--wifi-password-file FILE]]
 
---like-this-machine: made on a treehouse machine, the stick copies that machine's shared settings (SHARED below: limits, updates,
+--like-this-machine: made on a treehouse machine, the stick copies that machine's shared settings (limits, updates,
 who may join, ...), so the new machine doesn't start with treehouse's defaults instead. --wifi: used when no cable has internet.
 It adds the answers to the finished image, outside the Nix store (which every account can read). With --authkey-file
 the image holds a Tailscale key (and with --wifi that network's password): use a one-time key that expires soon, and delete the image once the machine is up.
@@ -18,20 +18,15 @@ import subprocess
 import sys
 import tempfile
 
-# settings meant to be the same on every linked machine; what belongs to one machine (role, addresses, sign-ins, memory) stays out
-SHARED = ("AUTO_UPDATE", "BACKUP_AUTO", "DISK_BUDGET_GB", "JANITOR_MODE", "JOIN_MODE", "NOTIFY", "PROBLEM_AGENT",
-          "REBOOT_TIME", "SCHEDULED_REBOOT_DAYS", "SECURITY_RELEASES", "T3_IDLE_STOP_HOURS", "TASKS_MAX",
-          "TUNE_CPU_MITIGATIONS", "UPDATE_REBOOT")
-
 
 def shared_settings():
-    """The values in use here, defaults included: an older settings file leaves out what a newer template sets."""
-    sys.path.insert(0, os.environ.get("TREEHOUSE_LIB") or "/usr/lib/sharedbox")
+    """The shared settings as they are in use on this machine (lib/sbfed.py: SHARED_SETTINGS)."""
+    sys.path.insert(0, os.environ["TREEHOUSE_LIB"])
     import sbcommon
+    import sbfed
     if not os.access(sbcommon.CONF_PATH, os.R_OK):
         raise SystemExit("--like-this-machine: this isn't a treehouse machine, or its settings can't be read (use sudo)")
-    cfg = sbcommon.load_config()
-    return {k: str(cfg[k]) for k in SHARED if cfg.get(k) is not None}
+    return sbfed.shared_settings(sbcommon.load_config())
 
 
 ap = argparse.ArgumentParser(prog="treehouse-usb-auto")

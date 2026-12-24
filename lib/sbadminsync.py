@@ -15,7 +15,7 @@ from sbadmincore import FED_KEY, FED_SIGNERS, FED_STATE, fed_me, fed_state, hand
 from sbadminpublic import public_tunnel
 from sbadminaccounts import FriendError, friend_record
 from sbadminpower import POWER_FILE, power_lock
-from sbadminfed import FED_ROSTER, fed_apply_accounts, fed_autotrust, fed_log, record_self, records_publish, user_json
+from sbadminfed import FED_DRIFT, FED_ROSTER, fed_apply_accounts, fed_autotrust, fed_log, record_self, records_publish, user_json
 from sbadminmain import (
     fed_finish_handover, fed_lock, fed_watch_abandoned, handover_abandoned, handover_recover, roster_handover)
 
@@ -124,7 +124,8 @@ def fed_sync(cfg, a=None):
                              maintenance=sb.read_json(os.path.join(sb.STATE_DIR, "recovery", "maintenance.json"), None),
                              maintenance_for=sb.read_json(os.path.join(sb.STATE_DIR, "recovery",
                                                                        "maintenance-others.json"), None),
-                             nix=nix_offer(), owner_keys=sbfed.account_key_prints(owner.pw_dir) if owner else None)
+                             nix=nix_offer(), settings=sbfed.shared_settings(cfg) if my_role == "primary" else None,
+                             owner_keys=sbfed.account_key_prints(owner.pw_dir) if owner else None)
     why = "this machine's record is too big for its roster: the others get only its full record" \
         if my_record and "record" not in doc else ""
     if st["applied"].get("record_too_big", "") != why:
@@ -246,8 +247,41 @@ def fed_follow(cfg, st, my_role, peers, now):
             fed_log(st, clash)
     if my_role == "secondary" and len(mains) == 1:
         fed_apply_accounts(cfg, st, peers[mains[0]], peers)
+        try:
+            fed_settings(cfg, st, peers[mains[0]], now)
+        except Exception as e:  # noqa: BLE001 - never in the way of the accounts
+            print(f"fed-sync: settings: {e!r}", file=sys.stderr)
         return True
     return False
+
+
+def fed_settings(cfg, st, doc, now):
+    """Compare the main machine's shared settings (its roster's `settings`) with this machine's. SHARE_SETTINGS=on takes them over,
+    report (the default) only says what differs, off does nothing. What differs is in FED_DRIFT for fed-status and the
+    health check."""
+    mode = str(cfg.get("SHARE_SETTINGS") or "report").strip().lower()
+    drift = {}
+    if mode != "off" and doc.get("settings") and sbfed.fresh(doc, now):
+        drift = sbfed.settings_drift(sbfed.shared_settings(cfg), doc["settings"], cfg.get("SETTINGS_OWN"))
+        fixed = sb.nix_settings()
+        take = {k: v[1] for k, v in drift.items() if k not in fixed and k not in sbfed.NIX_ONLY} if mode == "on" else {}
+        if take:
+            sb.set_config(take)
+            # limits, timers and services follow the file: the same step as after an update
+            run(["systemctl", "restart", "--no-block", "treehouse-setup.service"], check=False)
+            fed_log(st, f"settings now match {doc['box']}: " + ", ".join(f"{k}={v}" for k, v in sorted(take.items())))
+            sb.log_event("fed_settings", None, box=doc["box"], settings=", ".join(sorted(take)))
+            drift = {k: v for k, v in drift.items() if k not in take}
+    seen = sb.read_json(FED_DRIFT, {}) or {}
+    if (seen.get("main"), seen.get("differs") or {}) != (doc.get("box"), drift):
+        sb.write_json(FED_DRIFT, {"main": doc.get("box"), "differs": drift, "since": int(now)}, mode=0o644)
+
+
+def drift_lines():
+    d = sb.read_json(FED_DRIFT, {}) or {}
+    return [f"{k}: {mine or '(empty)'} here, {theirs or '(empty)'} on {d.get('main')}"
+            + (f" (set {sbfed.NIX_ONLY[k]} in /etc/nixos/treehouse.nix, treehouse-switch, restart)" if k in sbfed.NIX_ONLY else "")
+            for k, (mine, theirs) in sorted((d.get("differs") or {}).items())]
 
 
 def fed_power(boxes, me, my_role, now, st, power, my_holds):
@@ -284,6 +318,9 @@ def fed_status(cfg, a):
               + (f"; last problem: {st['applied'].get('err:' + peer)}" if st["applied"].get("err:" + peer) else ""))
     if st["applied"].get("mains"):
         print("main machine: " + st["applied"]["mains"])
+    if sbfed.role(cfg) == "secondary" and drift_lines():
+        print("settings that differ from the main machine (SHARE_SETTINGS=on takes them over, SETTINGS_OWN keeps some):")
+        print("\n".join("  " + x for x in drift_lines()))
     hs = handover_state()
     if hs.get("pending"):
         print(f"hand-over to {hs.get('to')}: not confirmed yet")

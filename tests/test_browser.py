@@ -237,7 +237,7 @@ class Whole(unittest.TestCase):
         self.side(ask)
         kids = subprocess.run(["pgrep", "-P", str(self.p.pid)], capture_output=True, text=True).stdout.split()
         subprocess.run(["kill", "-9", *kids], check=True)
-        with self.assertRaises(EOFError):
+        with self.assertRaises((EOFError, BrokenPipeError)):     # gone before the question, or before the answer
             ask("Browser.getVersion")
         self.assertEqual(self.p.wait(5), 1)
         self.assertIn("run it again", self.p.stderr.read().decode())

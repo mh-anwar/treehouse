@@ -23,7 +23,7 @@ class SetConfig(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.path = os.path.join(self.tmp, "sharedbox.conf")
         with open(self.path, "w") as f:
-            f.write("# owner's note\nMEMORY_HIGH=8G\n#MEMORY_MAX=1G\nPUBLIC_URL=https://x.example\nMEMORY_HIGH=9G\n")
+            f.write("# local note\nMEMORY_HIGH=8G\n#MEMORY_MAX=1G\nPUBLIC_URL=https://x.example\nMEMORY_HIGH=9G\n")
         os.chmod(self.path, 0o640)
 
     def read(self):
@@ -33,7 +33,7 @@ class SetConfig(unittest.TestCase):
     def test_rewrites_in_place_keeps_comments_mode_and_drops_shadowing_duplicates(self):
         sb.set_config({"MEMORY_HIGH": "16G", "BOOST_HOURS": "2"}, self.path)
         lines = self.read().splitlines()
-        self.assertEqual(lines[:4], ["# owner's note", "MEMORY_HIGH=16G", "#MEMORY_MAX=1G", "PUBLIC_URL=https://x.example"])
+        self.assertEqual(lines[:4], ["# local note", "MEMORY_HIGH=16G", "#MEMORY_MAX=1G", "PUBLIC_URL=https://x.example"])
         self.assertEqual(lines.count("MEMORY_HIGH=16G"), 1)
         self.assertNotIn("MEMORY_HIGH=9G", lines)  # a later duplicate would have won over the new value
         self.assertEqual(lines[-1], "BOOST_HOURS=2")

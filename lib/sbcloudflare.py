@@ -470,7 +470,7 @@ def setup(cfg, c, host, owners, log=print):
         if not sb.EMAIL_RE.fullmatch(o):
             raise CFError(f"{o!r} isn't an email address")
     if not owners:
-        raise CFError("give the owner's email (--owner-email you@example.com): it's always allowed in")
+        raise CFError("give the owner email (--owner-email you@example.com): it's always allowed in")
     port = sb.cfg_int(cfg, "GATE_PORT")
     hours = max(1, min(int(cfg.get("CF_SESSION_HOURS") or 720), 8760))
     acct = find_account(c, cfg, host)

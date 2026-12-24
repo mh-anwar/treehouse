@@ -9,7 +9,7 @@
   sharedbox-admin remove USER [--archive]
   sharedbox-admin requests [--done ID]            package/other requests filed with `box request`
   sharedbox-admin issues [--days N] [--user U] [--raw]   what agents logged with `box issue` (all users)
-  sharedbox-admin reapply                         rewrite every account's limit drop-ins, owner's too (+ shared-sync)
+  sharedbox-admin reapply                         rewrite every account's limit drop-ins, owner account too (+ shared-sync)
   sharedbox-admin shared-sync                     shared servers: dirs, slice, SHARED_GROUP membership
   sharedbox-admin shared ls | ACTION NAME ...     act on a shared server as root (same as `box shared`)
   sharedbox-admin telegram setup | status | off   the machine's Telegram bot (setup reads the @BotFather token on stdin)

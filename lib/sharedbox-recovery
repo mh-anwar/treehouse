@@ -14,7 +14,7 @@ network, and the owner hears about it. Design and failure model: docs/recovery.m
   probe NAME                           root: every path to another machine, and what answers
   peer-op                              sharedbox-admin: a signed request from another machine (restart, alert)
   emergency                            sharedbox-health: an emergency here, to the main machine or the standby
-  standby                              sharedbox-admin: tell every machine which one can reach the owner's phone
+  standby                              sharedbox-admin: tell every machine which one can reach the owner by phone
   alert --test                         send a test alert the way a real one goes
   maintenance [on|off] [--machine NAME] [--hours N] [--why W]
                                        planned work on this machine, or on NAME (one that can't say so itself, e.g.
@@ -292,7 +292,7 @@ def safe_id(s):
 
 
 def alerts_dir(cfg):
-    """root:<owner's group> 0750: the owner's `box _machine-trouble` reads it, nobody else."""
+    """root:<owner account's group> 0750: the owner account's `box _machine-trouble` reads it, nobody else."""
     os.makedirs(ALERTS, mode=0o750, exist_ok=True)
     pw = owner_pw(cfg)
     try:
@@ -322,8 +322,8 @@ def owner_pw(cfg):
 
 
 def alert(cfg, kind, title, text, level="high", about=None, aid=None, relay=True, frm=None, ts=None, inbox_only=False):
-    """Tell the owner, on every channel this machine has, once per alert id: email, the owner's inbox (Telegram
-    pushes it when linked), the "Machine trouble" T3 thread (the owner's tick on a machine whose T3 has the
+    """Tell the owner, on every channel this machine has, once per alert id: email, the owner account's inbox (Telegram
+    pushes it when linked), the "Machine trouble" T3 thread (the owner account's tick on a machine whose T3 has the
     treehouse source), and the other machines (relay) for the channels they have. Returns where it went."""
     name = me(cfg)
     about = about or name
@@ -412,7 +412,7 @@ def agent_alert(cfg, recd, forward=True, background=False):
 
 
 def main_machine(cfg):
-    """The main machine's name (where the owner's inbox, Telegram and T3 are), or ""."""
+    """The main machine's name (where the owner account's inbox, Telegram and T3 are), or ""."""
     try:
         import sbfed
         if sbfed.role(cfg) == "primary":
@@ -437,7 +437,7 @@ def deliver_once(cfg, recd, title, text, about, forward=True, background=False):
     if forward and main != name and recd["level"] == "critical":   # the main machine didn't take it
         r = phone(cfg, recd, title, text, about)
         if r.get("ok"):
-            log(f"alert: {title} -> the owner's phone, from {r['from']}")
+            log(f"alert: {title} -> the owner by phone, from {r['from']}")
             return [f"phone:{r['from']}"]
     where = []
     pw = owner_pw(cfg)
@@ -469,7 +469,7 @@ PHONE_KINDS = ("down", "overdue", "health")
 
 
 def phone(cfg, recd, title, text, about):
-    """Have the standby (lib/sbemergency.py) send the owner's phone one message about this, once per outage."""
+    """Have the standby (lib/sbemergency.py) send the owner one phone message about this, once per outage."""
     import sbemergency
     name = me(cfg)
     to = sbemergency.standby(cfg, main_machine(cfg) == name)
@@ -480,7 +480,7 @@ def phone(cfg, recd, title, text, about):
     else:
         r = ask(cfg, to, "alert", dict(recd, title=title, text=text, phone=True), timeout=45)
     if not r.get("ok"):
-        warn(f"alert: {to} couldn't reach the owner's phone: {r.get('error')}")
+        warn(f"alert: {to} couldn't reach the owner by phone: {r.get('error')}")
     return dict(r, **{"from": to})
 
 
@@ -542,8 +542,8 @@ def cmd_emergency(cfg, a):
 
 
 def t3_alert(pw, background=False):
-    """Run the owner's `box _machine-trouble` now (it sends new alerts to the T3 thread when this machine's T3 has
-    the treehouse source as a project). Best effort; the owner's 10-minute tick catches up otherwise. background:
+    """Run the owner account's `box _machine-trouble` now (it sends new alerts to the T3 thread when this machine's T3 has
+    the treehouse source as a project). Best effort; the owner account's 10-minute tick catches up otherwise. background:
     an alert another machine sent here: it gets its answer at once (it waits only 20 s, then delivers it itself),
     and the T3 thread starts on its own (up to 3 minutes)."""
     if not os.path.isdir(f"/run/user/{pw.pw_uid}"):
@@ -1273,7 +1273,7 @@ def login_alert(cfg, r, now=None):
 
 
 def cmd_login_alert(cfg, a):
-    """login.sh, in the background, right after a recovery login: the note -> the owner's alert."""
+    """login.sh, in the background, right after a recovery login: the note -> the owner account's alert."""
     f = os.path.realpath(a.note)
     if os.path.dirname(f) != os.path.join(STATE, "logins") or not f.endswith(".json"):
         return
@@ -1466,7 +1466,7 @@ def heal_own_mark(cfg, now):
 
 def cmd_watch(cfg, a):
     """Every minute: the other machines. One that drops off unplanned gets a repair try over recovery SSH after
-    RECOVERY_REPAIR_MIN and a single alert (the owner's inbox) after RECOVERY_ALERT_MIN, from one machine only, once
+    RECOVERY_REPAIR_MIN and a single alert (the owner account's inbox) after RECOVERY_ALERT_MIN, from one machine only, once
     its own fallbacks had their time; "back" follows only an alert that was sent. A machine under planned
     maintenance or turned off on purpose gets none of it."""
     try:
@@ -1655,7 +1655,7 @@ def cmd_peer_op(cfg, a):
         about = about if about in boxes(cfg) else frm
         title = re.sub(r"[\x00-\x1f]", " ", str(args.get("title") or ""))[:200]
         text = re.sub(r"[\x00-\x08\x0b-\x1f]", " ", str(args.get("text") or ""))[:6000]
-        if args.get("phone") is True:   # the main machine is dead and this one can reach the owner's phone
+        if args.get("phone") is True:   # the main machine is dead and this one can reach the owner by phone
             kind = str(args.get("kind") or "")
             print(json.dumps(phone_say(cfg, kind, rec.defang(title), rec.defang(text), about) if kind in PHONE_KINDS
                              else {"ok": False, "error": "bad request"}))
