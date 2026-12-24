@@ -62,7 +62,7 @@ class Machines(unittest.TestCase):
         return os.path.join(self.d, n)
 
     def keygen(self, n):
-        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", self.path(n)], check=True)
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"ada@{n}", "-f", self.path(n)], check=True)
 
     @unittest.skipUnless(shutil.which("node"), "needs Node")
     def start(self):
@@ -89,6 +89,7 @@ class Machines(unittest.TestCase):
             self.register(me="nobody")
         self.assertEqual(self.register(), ["birchbox", "oakbox"])
         health = json.dumps(w.fetch(self.url, "/health"))
+        self.assertNotIn("@", health)
         for n, k in self.keys.items():
             self.assertNotIn(n, health)
             self.assertNotIn(w.member_id(k), health)
@@ -155,7 +156,7 @@ class Standalone(Machines):
 
     def start(self):
         mod = load_script("sharedbox-witness")
-        self.keygen("witness")
+        self.keygen("witness")          # its comment says ada@witness
         self.allowed = os.path.join(self.d, "allowed")
         for n in ("birchbox", "oakbox"):
             self.add_signer(n)

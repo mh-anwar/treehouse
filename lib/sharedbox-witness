@@ -55,7 +55,8 @@ class WitnessServer:
     def _sign_reply(self, body):
         if self.key_path and os.path.exists(self.key_path):
             with open(self.key_path + ".pub") as f:
-                return dict(sbfed.wire(body, self.key_path, namespace=NAMESPACE), pub=f.read().strip())
+                pub = sbfed.key_id(sbfed.clean_key(f.read()))     # without its comment, which names the machine
+            return dict(sbfed.wire(body, self.key_path, namespace=NAMESPACE), pub=pub)
         return {"doc": json.dumps(body, sort_keys=True), "sig": ""}
 
     def handle(self, path, raw_body, now=None):
