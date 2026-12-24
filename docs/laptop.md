@@ -1,7 +1,7 @@
-# Making the owner's laptop faster (instructions for an AI agent)
+# Making a personal laptop faster (instructions for an AI agent)
 
 A running list of changes that made real Linux laptops faster, quieter, cooler or last longer on battery. Use it
-when you run on the owner's own laptop (for example while installing treehouse from it, INSTALL.md step 0), or
+when you run on a personal laptop (for example while installing treehouse from it, INSTALL.md step 0), or
 when they ask. Add to it whenever you find something that helps: what it is, why, a measured number if you have
 one, which hardware it applies to, and the risk. Write it for every laptop, never about one person's machine.
 

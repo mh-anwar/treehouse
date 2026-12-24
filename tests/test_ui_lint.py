@@ -77,7 +77,7 @@ def web_texts(path):
 def said_texts(path, keys=("error", "message", "note", "hint"), calls=True):
     """What a CLI or root answer says to a person: print()/sys.exit()/fail() arguments (calls=True: sbbox*.py, which
     friends' agents relay), and "error"/"message" values (root's answers, which pages and `box` show as they are).
-    sharedbox-admin's own prints go to the owner's root terminal, so they aren't checked."""
+    sharedbox-admin's own prints go to the owner account's root terminal, so they aren't checked."""
     with open(os.path.join(LIB, path)) as f:
         tree = ast.parse(f.read())
     out = []
@@ -101,9 +101,24 @@ def said_texts(path, keys=("error", "message", "note", "hint"), calls=True):
     return out
 
 
-# Lines that really must name these: what `box` says to the owner's own agent about the owner's own machine setup,
+# Lines that really must name these: what `box` says to the owner account's agent about setting up the machine,
 # where the command is the only way to do it. Each stays short and goes to the owner, never to a friend.
-OWNER_ONLY = re.compile(r"owner's (own )?agent|on the machine itself|OWNER_T3_USER|ssh_keys|fed-init")
+OWNER_ONLY = re.compile(r"owner account's agent|on the machine itself|OWNER_T3_USER|ssh_keys|fed-init")
+
+
+class NeutralWording(unittest.TestCase):
+    def test_the_owner_is_an_account_not_a_person(self):
+        """AGENTS.md, Shipping: "the owner account", "the owner dashboard"; never the possessive form."""
+        possessive, bad = re.compile(r"\bowner(?:['\u2019]s|s['\u2019])\b", re.I), []
+        for d, dirs, files in os.walk(ROOT):
+            dirs[:] = [x for x in dirs if x not in (".git", "__pycache__", "node_modules", "result", "img")]
+            for f in files:
+                p = os.path.join(d, f)
+                if os.path.islink(p) or f.endswith((".pyc", ".png", ".lock")):
+                    continue
+                with open(p, encoding="utf-8", errors="replace") as fh:
+                    bad += [f"{os.path.relpath(p, ROOT)}:{n}" for n, ln in enumerate(fh, 1) if possessive.search(ln)]
+        self.assertEqual(bad, [])
 
 
 class NoInternalNames(unittest.TestCase):

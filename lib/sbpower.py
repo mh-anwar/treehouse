@@ -1,5 +1,5 @@
-"""Turning the owner's machines on and off from another one: the dashboard's Turn on / Turn off, `box wake NAME`,
-`box shutdown NAME`. Only on the owner's click or command: treehouse never powers a machine off by itself.
+"""Turning the linked machines on and off from another one: the dashboard's Turn on / Turn off, `box wake NAME`,
+`box shutdown NAME`. Only on an explicit click or command: treehouse never powers a machine off by itself.
 
 How a machine is turned on: Wake-on-LAN. A "magic packet" (6 x 0xff, then the wired network card's address 16
 times) sent as a broadcast on the LAN makes a switched-off machine start, when its BIOS allows it (sharedbox-tune

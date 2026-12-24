@@ -1,4 +1,4 @@
-"""The machine's activity log as sentences (lib/sharedbox-web): the owner's Activity tab and each person's own activity."""
+"""The machine's activity log as sentences (lib/sharedbox-web): the owner Activity tab and each person's own activity."""
 
 import html
 import re
@@ -183,7 +183,7 @@ EVENT_INTERNAL = {"msg"}
 
 
 def event_text(ev):
-    """One events.jsonl line as a plain sentence (owner's log, and each friend's own activity)."""
+    """One events.jsonl line as a plain sentence (owner account's log, and each friend's own activity)."""
     e = html.escape
     kind = str(ev.get("kind") or "?")
     if kind == "balance":

@@ -35,7 +35,7 @@ def create_user(cfg, name, key, login=None, ts_id=None, node=None, email=None):
     else:
         key = ""
     if email and email.strip().lower() in sb.owner_emails(cfg):
-        # an account with the owner's email would get the owner's public-site sign-in (friend accounts are looked
+        # an account with the owner email would get the owner sign-in on the public site (friend accounts are looked
         # up first): never, on any path (a typed email on the Tailscale join page isn't verified)
         return None, "that email belongs to the owner of this machine"
     reg = sb.registry()
@@ -149,7 +149,7 @@ def cmd_access(cfg, a):
 # ---------- owner self-serve: `box friends` (admin drop) and the sharedbox-admin commands share these ----------
 
 # Each returns a dict (or raises FriendError with a message for the owner) and never weakens a check:
-# the owner's own accounts (ADMIN_USERS, OWNER_T3_USER, root) are never removed or suspended from here,
+# the owner accounts (ADMIN_USERS, OWNER_T3_USER, root) are never removed or suspended from here,
 # emails are validated, and the Cloudflare allow list stays under CF_SEAT_LIMIT (sbcloudflare.update_policy).
 
 class FriendError(Exception):
@@ -157,7 +157,7 @@ class FriendError(Exception):
 
 
 def friend_record(cfg, name, changing=True, lockout=False):
-    """(registry, record) of a friend account, refusing anything that is one of the owner's own accounts, and any
+    """(registry, record) of a friend account, refusing anything that is one of the owner accounts, and any
     change while a hand-over waits: the new main machine has a copy from before it, and this machine follows that
     copy afterwards (a suspend or removal made here now would be undone)."""
     name = str(name or "").strip()
@@ -165,7 +165,7 @@ def friend_record(cfg, name, changing=True, lockout=False):
         raise FriendError(f"{sb.printable(name)[:40]!r} isn't a username")
     owner = sb.owner_account(cfg)
     if name == "root" or name in sb.admin_users(cfg) or (owner and owner.pw_name == name):
-        raise FriendError(f"{name} is one of the owner's own accounts; those can't be changed from here")
+        raise FriendError(f"{name} is one of the owner accounts; those can't be changed from here")
     if changing and account_changes_paused():
         raise FriendError(account_changes_paused(lockout))
     reg = sb.registry()
@@ -324,7 +324,7 @@ def access_add(cfg, email, user=None, by="root"):
     if user:
         friend_record(cfg, user)
         if email in sb.owner_emails(cfg):
-            raise FriendError(f"{email} is one of the owner's own emails, so it can't sign in as a friend.")
+            raise FriendError(f"{email} is one of the owner emails, so it can't sign in as a friend.")
         other = sb.email_taken(email)
         if other and other != user:
             raise FriendError(f"{email} already belongs to {other}")

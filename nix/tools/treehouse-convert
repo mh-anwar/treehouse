@@ -234,7 +234,7 @@ def configs(facts, url):
             L.append(f"      {{ mountPoint = {nix_str(d['mount'])}; uuid = {nix_str(d['uuid'])}; fsType = {nix_str(d['fstype'])}; }}")
         L.append("    ];")
     if facts.get("owner_subid") and facts["owner_subid"] != 100000:
-        L.append(f"    ownerSubIdStart = {facts['owner_subid']};  # the owner's subordinate ids on the old system")
+        L.append(f"    ownerSubIdStart = {facts['owner_subid']};  # the owner account's subordinate ids on the old system")
     L += ["    converted = {",
           "      enable = true;",
           f"      device = {nix_str('/dev/disk/by-uuid/' + facts['root_uuid'])};",
@@ -313,7 +313,7 @@ def carry_accounts(owner_uid, etc="/etc"):
 
 
 def owner_subid(owner, etc="/etc"):
-    """The first of the owner's subordinate uids on the old system (rootless containers' files are owned by them)."""
+    """The first of the owner account's subordinate uids on the old system (rootless containers' files are owned by them)."""
     try:
         for line in open(f"{etc}/subuid"):
             p = line.strip().split(":")
@@ -325,7 +325,7 @@ def owner_subid(owner, etc="/etc"):
 
 
 def extra_sudoers(owner, d="/etc/sudoers.d"):
-    """Rules in /etc/sudoers.d that aren't treehouse's own or the owner's passwordless sudo (NixOS gets that from
+    """Rules in /etc/sudoers.d that aren't treehouse's own or the owner account's passwordless sudo (NixOS gets that from
     ownerPasswordlessSudo): carried verbatim into treehouse.nix."""
     out = []
     try:

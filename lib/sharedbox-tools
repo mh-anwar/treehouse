@@ -676,7 +676,7 @@ def remove_stale_shims(names):
 
 
 def agents_lock():
-    """One agent sync at a time (the nightly timer vs. an owner's `install`)."""
+    """One agent sync at a time (the nightly timer vs. an `install` by hand)."""
     import fcntl
     os.makedirs(sb.AGENTS_DIR, mode=0o755, exist_ok=True)
     f = os.fdopen(sb.open_lock(os.path.join(sb.AGENTS_DIR, ".lock")), "r+")
@@ -1296,7 +1296,7 @@ def updated_lines(kind, out):
 
 def android_install(cfg, dry):
     root = cfg.get("ANDROID_SDK_ROOT", "/opt/android-sdk")
-    log(f"Android SDK in {root} (accepting the Android SDK license on the owner's behalf)")
+    log(f"Android SDK in {root} (accepting the Android SDK license)")
     if dry:
         print("    would download cmdline-tools, then sdkmanager platform-tools, platforms, build-tools")
         return

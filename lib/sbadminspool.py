@@ -1,4 +1,4 @@
-"""Everything dropped for root: joins, portal actions, messages, group servers, the owner's requests."""
+"""Everything dropped for root: joins, portal actions, messages, group servers, the owner account's requests."""
 
 from concurrent.futures import ThreadPoolExecutor
 import glob
@@ -329,7 +329,7 @@ def handle_invite_join(cfg, rid, req):
         return {"ok": False, "error": "that email already has an account here; open the start page"}
     if err or eerr:
         return {"ok": False, "error": err or eerr}
-    # an invite is the owner's approval, so JOIN_MODE (open/closed) doesn't apply; MAX_USERS does
+    # an invite is an approval by the owner, so JOIN_MODE (open/closed) doesn't apply; MAX_USERS does
     rec, err = create_user(cfg, name, "", login="cloudflare", email=email or None)
     if err:
         return {"ok": False, "error": err}

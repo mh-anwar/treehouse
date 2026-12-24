@@ -1,4 +1,4 @@
-"""The owner's machines: power, records, laptop, tune."""
+"""The linked machines: power, records, laptop, tune."""
 
 import argparse
 import json
@@ -379,14 +379,14 @@ def cmd_tune_shell():
 
 def cmd_tune(a):
     """The machine's own efficiency (kernel, memory, disk, network): read-only report from sharedbox-tune.
-    `box tune disable|enable NAME`: the owner's accounts switch a service from sharedbox-tune's fixed list."""
+    `box tune disable|enable NAME`: the owner accounts switch a service from sharedbox-tune's fixed list."""
     if a.op == "shell":
         return cmd_tune_shell()
     if a.op:
         if a.op not in ("disable", "enable") or not a.unit:
             sys.exit("usage: box tune [--json]  |  box tune shell  |  box tune disable NAME  |  box tune enable NAME")
         if ME.pw_name not in sb.admin_users(CFG):
-            sys.exit("box tune: only the owner's accounts can switch services. Suggest it to the owner.")
+            sys.exit("box tune: only the owner accounts can switch services. Suggest it to the owner.")
         res = admin_request({"action": "tune-service", "op": a.op, "unit": a.unit}, 180)
         if not isinstance(res, dict) or not res.get("ok"):
             sys.exit(f"box tune: {(res or {}).get('error') or 'failed'}")

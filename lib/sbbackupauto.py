@@ -122,7 +122,7 @@ def notes(cfg, st):
         out.append("The password that opens this backup is also kept on " + ", ".join(p["on"]) + ".")
     elif pass_untold(st):
         out.append("The password that opens this backup is only on this machine's system drive. If that drive dies, "
-                   "the backup can't be opened: the owner's dashboard shows it, to keep somewhere else.")
+                   "the backup can't be opened: the owner dashboard shows it, to keep somewhere else.")
     return out
 
 
@@ -637,7 +637,7 @@ def pass_untold(st):
 
 
 def show_pass(bk, by):
-    """The owner's dashboard: the password, to keep somewhere else."""
+    """The owner dashboard: the password, to keep somewhere else."""
     if bk.repo_kind(bk.config()["repo"]) not in ("local", "sftp") or not os.path.exists(bk.PASS_FILE):
         raise ValueError("this machine has no backup drive with a password of its own")
     with open(bk.PASS_FILE) as f:
@@ -866,7 +866,7 @@ def restore_and_compare(bk, restic, env, host, owner, run, popen):
 
 
 def check_db(path):
-    """The owner's restored T3 database opens and is whole (friends' are only compared: root opens no file of theirs)."""
+    """The owner account's restored T3 database opens and is whole (friends' are only compared: root opens no file of theirs)."""
     try:
         con = sqlite3.connect(f"file:{urllib.parse.quote(path)}?immutable=1", uri=True)
         try:

@@ -24,7 +24,7 @@ or a browser click. Keep your messages short and plain.
 
 ## 0. Where are you?
 Run `hostnamectl; cat /etc/os-release; id; systemctl --version | head -1; python3 --version`.
-- If you are **not** on the server (e.g. you're on the owner's laptop), ask for the server's SSH address,
+- If you are **not** on the server (e.g. you're on a personal laptop), ask for the server's SSH address,
   check `ssh <server> true` works, and run every command below over `ssh <server> '…'`. When the install is
   done, offer to make the laptop itself faster with [docs/laptop.md](docs/laptop.md) (suggestions only, light
   checks, nothing changed without a yes).
@@ -37,7 +37,7 @@ Run `hostnamectl; cat /etc/os-release; id; systemctl --version | head -1; python
   they pick there. Afterwards go on with step 1, skipping step 3's setup command.
 
 ## 1. Ask first (one message, all at once)
-1. **Admins:** which accounts on this machine are the owner's own? They are never limited. Suggest the
+1. **Admins:** which accounts on this machine belong to the owner? They are never limited. Suggest the
    current user (`id -un`).
 2. **Email for alerts** (weekly health report, urgent problems, security alerts). Suggest skipping it
    for now if they don't have a Gmail address handy.
@@ -60,9 +60,9 @@ Run `hostnamectl; cat /etc/os-release; id; systemctl --version | head -1; python
    Anything else installs later in about a minute with `box install PKG`, no admin needed.
 
 ## 2. Before you start
-- Run the setup from the owner's account with `sudo`: that account becomes the owner's in treehouse.
+- Run the setup from the owner account with `sudo`: that account becomes the owner account in treehouse.
 - **SSH key:** SSH takes keys only once the owner has one in `~/.ssh/authorized_keys`. If you came in over SSH with a
-  password, add the owner's public key first.
+  password, add the owner account's public key first.
 - **Extra disks** are mounted only when their label starts with `data`, or when you name them (`--data-disk UUID`).
   Nothing is ever formatted.
 
@@ -70,14 +70,14 @@ Run `hostnamectl; cat /etc/os-release; id; systemctl --version | head -1; python
 ```
 sudo nix --extra-experimental-features 'nix-command flakes' run github:mh-anwar/treehouse#setup
 ```
-It checks the machine, writes `/etc/nixos/{flake.nix,treehouse.nix,treehouse-packages.json}` beside the owner's own
+It checks the machine, writes `/etc/nixos/{flake.nix,treehouse.nix,treehouse-packages.json}` beside the existing
 configuration, switches, prints a Tailscale sign-in link and restarts once. Run it in the background and send the
 owner **only that link** to open and approve. If `/etc/nixos` already is a flake, it prints the lines to add instead.
 What each step does, and joining a second machine (`--join NAME`): [docs/nixos.md](docs/nixos.md) section 2.
 
 Tell the owner what will change in 5-8 plain bullets before you run it. Mention the parts that matter on a machine
 already in use: the janitor archives git projects untouched for 20 days in *friends'* homes, and only once they're
-fully pushed (restorable for 14 days); every account, the owner's included, gets the same limits (16 GB RAM
+fully pushed (restorable for 14 days); every account, the owner account included, gets the same limits (16 GB RAM
 guaranteed, no CPU cap); the firewall lets in Tailscale and SSH from private networks only; and the machine restarts
 twice a week (Wed and Sun at 04:00; it waits up to 2 hours for agents that are mid-turn).
 
@@ -131,7 +131,7 @@ connections, so nothing on the box listens on the internet.
      hostname and their email: `sudo bash /usr/share/sharedbox/cloudflare-setup.sh`
 3. Pick the hostname yourself (e.g. `treehouse.<domain>`, a subdomain that has no DNS record yet, so no existing
    site is touched), then run:
-   `sudo sharedbox-admin cloudflare setup --hostname <host> --owner-email <owner's email>`
+   `sudo sharedbox-admin cloudflare setup --hostname <host> --owner-email <owner email>`
    It turns on Zero Trust if it isn't on yet (free plan, a team name picked for them). It also creates the
    tunnel, DNS record, email-code login and Access app, and starts `cloudflared` with the gate.
    It is safe to re-run. If it names a missing permission, the owner edits the token and you run it again.
@@ -156,7 +156,7 @@ this machine → **Share…**. `box invite` prints the matching message.
 - `curl -s http://$(tailscale ip -4 | head -1):8090/healthz` prints `ok`. This is the real check: before
   Tailscale is signed in the website restarts every 2 minutes and `is-active` can still say "active".
 - `sudo sharedbox-health report | head -40` reads sensibly
-- `box shared ls` runs (as the owner's account) and `sudo sharedbox-admin shared-sync` lists the friends and
+- `box shared ls` runs (as the owner account) and `sudo sharedbox-admin shared-sync` lists the friends and
   admins in `sbshared` (the group that may edit shared servers)
 
 Fix anything that's down (`journalctl -u <unit> -n 40`) before you report success.
@@ -169,7 +169,7 @@ would cost them. Never turn off a service yourself. Anything that would help eve
 into treehouse (see "Making boxes efficient" in CLAUDE.md).
 
 ## 7. Invite the first friend
-Run `box invite --note "<who>"` as the owner's account (no sudo; it works for every account of question 1) and give the
+Run `box invite --note "<who>"` as the owner account (no sudo; it works for every account of question 1) and give the
 owner the message it prints, ready to paste to a friend. With the Cloudflare public link, add the friend's email: `box invite --email sam@example.com --note "Sam"`. That email is
 allowed in through Cloudflare Access, and the friend logs in with it from then on. With a public link,
 `box invite` creates the friend's account right away (name from `--username`, else picked per

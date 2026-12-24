@@ -669,7 +669,7 @@ def cmd_projects_here(a):
 
 
 def cmd_cache_pass(a):
-    """The janitor's pass for the owner's own accounts: stale caches only (see sbclean.run_cache_pass)."""
+    """The janitor's pass for the owner accounts: stale caches only (see sbclean.run_cache_pass)."""
     import sbclean
     json.dump(sbclean.run_cache_pass(json.load(sys.stdin)), sys.stdout)
 

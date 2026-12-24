@@ -36,7 +36,7 @@ def problems_action(cfg, by, req):
 
 
 def ask_owner(cfg, req, now=None):
-    """One plain message with one decision, in the owner's inbox (and Telegram). Each problem asks once a month at most,
+    """One plain message with one decision, in the owner account's inbox (and Telegram). Each problem asks once a month at most,
     whichever machine its agent runs on."""
     import sbfed
     import sbmsg
@@ -97,7 +97,7 @@ def tell_owner(cfg, req, now=None):
 
 
 def standby_set(cfg, by, name):
-    """`box problems standby [NAME|off]` on the main machine: which machine may write to the owner's phone when this one
+    """`box problems standby [NAME|off]` on the main machine: which machine may message the owner by phone when this one
     is dead. It gets a copy of the bot's sign-in; every machine is told now, and the ones that are off later."""
     import sbemergency
     import sbfed

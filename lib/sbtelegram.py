@@ -6,7 +6,7 @@ root for a one-time code and shows a t.me link (and a QR code for a laptop). Ope
 bot, which ties that chat to the account. Nobody types a username or a token.
 
   /etc/sharedbox/telegram-token          the bot token from @BotFather (0600 root; `sharedbox-admin telegram setup`,
-                                         or the owner's dashboard)
+                                         or the owner dashboard)
   STATE_DIR/telegram/                    0700 root
       links.json   {user: {chat, handle, since, notify: all|important|off}}
       codes.json   {code: {user, exp}}   one-time link codes, 15 minutes

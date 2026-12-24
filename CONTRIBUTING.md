@@ -36,9 +36,9 @@ Then test on a throwaway NixOS VM, and walk through the join page with a second 
 - Say in the PR what you tested and where.
 - A PR description is a durable record: what was built, removed and changed (a before -> after table for anything
   people see), the reason for each decision, how it was tested, known limits and follow-ups.
-- Give reasons, not people: write the technical or product reason for a decision. Never write "the owner wanted",
-  "owner's choice", "as requested", "per X" or similar in PRs, commit messages or code comments, and never quote
-  someone's prompts or reactions.
+- Give reasons, not people: write the technical or product reason for a decision. Never write "as requested", "per X" or
+  similar in PRs, commit messages or code comments, and never quote someone's prompts or reactions. Use neutral terms
+  ("the owner account", "linked machines"), not possessives of a person.
 
 ## Releases
 

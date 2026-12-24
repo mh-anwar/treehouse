@@ -47,7 +47,7 @@ The module is split into parts that can each be turned off:
 | `network` | off; setup turns it on for wired machines | DHCP on every wired port, fixed link-local addresses (3.4). Tailscale is on either way. |
 | `memory` | on | earlyoom, systemd-oomd, zswap and a swap file, the memory sysctls (3.5). |
 | `devbox` | on | Prebuilt binaries run (nix-ld), `#!/bin/bash`-style scripts run (envfs), the usual toolchain, Docker (3.6). |
-| `nixBuilders` | on | Nix builds run on the owner's other machine with the most room, by themselves (3.8). Nothing without other machines in `BOXES`. |
+| `nixBuilders` | on | Nix builds run on the linked machine with the most room, by themselves (3.8). Nothing without other machines in `BOXES`. |
 | `machine` | on | SSH keys-only, time sync, SMART, firmware updates, a bounded journal, store cleanup that always keeps the last versions, data disks (3.7). |
 | `converted` | off | The layout of a machine moved in place from another Linux (section 7). |
 
@@ -168,7 +168,7 @@ waiting for a keyboard.
 | Kernel | `panic=10`, `softlockup_panic=1`, `nmi_watchdog=panic` on the command line (active from the first second); panic on oops; hung tasks only log | Panics and lockups, also before the watchdog is armed |
 | PID 1 crash | `systemd.crash_action=reboot` | systemd itself crashing |
 | Crash logs | efi-pstore + systemd-pstore | The last kernel messages, readable after the reboot |
-| Early-boot SSH | Port 2222, its own host key, the owner's keys; DHCP and a fixed link-local address; every common wired NIC driver | Fixing a boot problem over the local network |
+| Early-boot SSH | Port 2222, its own host key, the owner account's keys; DHCP and a fixed link-local address; every common wired NIC driver | Fixing a boot problem over the local network |
 
 **A drive moved to another PC** comes up on NixOS by itself. The new PC's firmware has no boot entry for it, so it
 starts the removable path, which holds systemd-boot: the same menu, boot counting, health gate and fallbacks as
@@ -184,7 +184,7 @@ entry this machine boots by is never written. This runs only where NixOS owns th
 
 Nothing here needs a per-machine value: the gateway is read from the routing table when the gate runs, all
 common NIC and watchdog drivers are included. Early-boot SSH's keys: the declared `ownerKeys`, plus (when the
-owner may become root anyway, `ownerPasswordlessSudo`) the owner's own `authorized_keys`, copied into each new
+owner may become root anyway, `ownerPasswordlessSudo`) the owner account's own `authorized_keys`, copied into each new
 initrd.
 
 A kernel crash's last lines are kept in `/var/lib/systemd/pstore`: UEFI firmware stores them; on a machine without UEFI
@@ -284,7 +284,7 @@ a build that finds less than 40 GB free first deletes unused store paths until 8
 
 ### 3.8 Nix builds on the other machines (`nixBuilders`)
 
-`nix build`, `nix flake check` and NixOS VM tests run on whichever of the owner's machines has room; the result ends
+`nix build`, `nix flake check` and NixOS VM tests run on whichever linked machine has room; the result ends
 up in the store of the machine that asked, with the same output and exit code. Nobody types anything different.
 
 - **Who decides.** Nix's daemon asks a *build hook* once per derivation. treehouse's
@@ -331,7 +331,7 @@ are on, backups, `sharedbox-tune apply`, agent rules). The same code runs on eve
 zswap, watchdog, earlyoom, SATA link power, sshd, journald, limits) is set in the module, and `box tune` checks both.
 
 **Accounts made at runtime survive rebuilds.** Users stay mutable (`useradd` from invites and federation
-works). Linger is left alone (`users.manageLingering = false`; a unit turns the owner's on once, so their servers
+works). Linger is left alone (`users.manageLingering = false`; a unit turns the owner account's on once, so their servers
 run without a login), and the subordinate uid/gid ranges of runtime
 accounts are saved and merged back after every switch. New accounts get the real bash path
 (`/run/current-system/sw/bin/bash`; sshd refuses envfs's `/bin/bash`). The owner keeps their uid; treehouse's
@@ -347,7 +347,7 @@ and every account's user manager (their T3 and what it starts).
 
 **Package requests** (`box request install`): a friend's package goes into their own Nix profile
 (`nix profile install nixpkgs#NAME`, as that account: no root, no system change, nothing for anyone else's PATH).
-System-wide packages are the owner's: `/etc/nixos/treehouse-packages.json` + `treehouse-switch`.
+System-wide packages are managed by the owner: `/etc/nixos/treehouse-packages.json` + `treehouse-switch`.
 
 ## 5. Declared configuration and runtime state
 
@@ -462,7 +462,7 @@ every failure lands in it. `treehouse-convert` does each step; each step can be 
    counting across a restart (never relied on).
 2. **`prepare`, while the old system runs:** writes the NixOS configuration (`/nixos/etc/nixos`), builds it (or
    takes one built on another machine), installs it into a folder of the existing root filesystem (`/nixos`),
-   and copies the identity: SSH host keys, machine-id, the owner's and friends' account lines with their uids,
+   and copies the identity: SSH host keys, machine-id, the owner account's and friends' account lines with their uids,
    groups and the real bash path, linger, subuids, the `/usr/local` shims, a copy of Tailscale's state, and the
    service accounts' ids. It holds scheduled restarts (`REBOOT_HOLD_UNTIL`, 7 days). Then systemd-boot, the
    NixOS entries and the rescue entry go onto the existing EFI partition **without touching the firmware's boot
@@ -646,7 +646,7 @@ before changing anything.
 | `vm-backup` | Two linked machines, a second drive in one: a configuration from before BACKUP_AUTO stays as it was; a drive without room is refused; `box backup auto on --all` sets both ends up; snapshots, passing test restores with a database in use, the drive's password on the other machine; a drive that fills up stops the backups, a damaged repository fails the test restore |
 | `vm-emergency` | Three machines and a stand-in for Telegram: only the standby gets a copy of the bot's sign-in and it shows up nowhere else, the main machine dies and exactly one message goes out, from the standby; an emergency elsewhere and "back" are written into that message; off deletes the copy, also one on a machine that was off at the time |
 | `vm-workspaces` | Two machines, one agent at work on the other with its own service: a power cut there (also half way through a second start and a save) and one at home. Saved work is home before it, saving goes on after it, services come back when asked for, nothing is saved twice |
-| `vm-accounts` | The owner's servers run without a login; a friend sets up their own Docker, runs a container and reaches its published port, and all of it is back after a restart; containers are in the limited group, and a switch to a changed Docker unit stops none |
+| `vm-accounts` | The owner account's servers run without a login; a friend sets up their own Docker, runs a container and reaches its published port, and all of it is back after a restart; containers are in the limited group, and a switch to a changed Docker unit stops none |
 | `vm-container-ports` | A container that publishes on every address, IPv4 and IPv6: a switch closes it to the home network without restarting Docker or cutting an open connection; this machine, Tailscale, other containers, an account's own Docker and outgoing traffic work as before; a port opened on purpose is reachable |
 | `vm-crash-log` | A machine without UEFI keeps a kernel crash's last lines over the restart |
 | `vm-rescue-image` | The rescue system boots from RAM: SSH with the key from the EFI partition, Tailscale's state copied, watchdog on; unclaimed, it gives the newest versions another try and reboots |

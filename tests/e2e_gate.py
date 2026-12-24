@@ -259,7 +259,7 @@ def run_tests():
     c, h, b = req("/", "A", extra=["Cookie: tb_open=1"])
     check("/ with marker but browser not paired -> /_box/open", c == 303 and hv(h, "location") == ["/_box/open"], (c, h))
     c, h, b = req("/", "O", extra=["Cookie: t3_session_9=s; tb_open=1"])
-    check("owner + marker -> owner's own T3", c == 200 and json.loads(b).get("port") == 31018, (c, b[:200]))
+    check("owner + marker -> owner T3", c == 200 and json.loads(b).get("port") == 31018, (c, b[:200]))
     c, h, b = req("/", "O", extra=["Cookie: t3_session_9=s"])
     check("owner bookmark -> dashboard", c == 303 and hv(h, "location") == ["/_box/me"], (c, h))
     c, h, b = req("/", "N", extra=["Cookie: tb_open=1"])
@@ -280,10 +280,10 @@ def run_tests():
     for path, extra in (("/pair", [old, page]), ("/api/x", [old, page]), ("/assets/a.js", [old, "Sec-Fetch-Dest: script"]), ("/x", [old])):
         c, h, b = req(path, "O", extra=extra)
         check(f"paired with another T3: {path} is not a page of T3 -> passed on", c == 200, (c, h))
-    # a friend who holds the owner's cookie still only ever gets their own T3; without a sign-in nobody gets as far as a pairing
+    # a friend who holds the owner account's cookie still only ever gets their own T3; without a sign-in nobody gets as far as a pairing
     COOKIE_NAMES[31000] = "t3_session_alice"
     c, h, b = req("/", "A", extra=["Cookie: t3_session_new=s; tb_open=1", page])
-    check("friend with the owner's T3 cookie -> pairs their own, never the owner's T3", c == 303 and hv(h, "location") == ["/_box/open"], (c, h))
+    check("friend with the owner T3 cookie -> pairs their own, never the owner T3", c == 303 and hv(h, "location") == ["/_box/open"], (c, h))
     c, h, b = req("/", "A", extra=["Cookie: t3_session_new=s; t3_session_alice=s; tb_open=1", page])
     check("friend with both cookies -> their own T3", c == 200 and json.loads(b).get("port") == 31000, (c, b[:200]))
     del COOKIE_NAMES[31000]

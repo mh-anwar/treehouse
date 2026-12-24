@@ -11,7 +11,7 @@ Design (docs/multibox.md):
 - Load comes from each machine's existing GET /api/box (sharedbox-web, port WEB_PORT, answers only boxes in BOXES),
   so `box boxes` costs one small HTTP call per box and no SSH.
 - Work runs over plain SSH as the same user on the other machine. Destination: a Host in ~/.ssh/config whose
-  HostName is the machine's IP (the owner's alias, or the `Host <box>` block federation writes for every friend,
+  HostName is the machine's IP (the owner account's alias, or the `Host <box>` block federation writes for every friend,
   with their per-user ~/.ssh/id_treehouse key and pinned host keys: lib/sbfed.py), else ~/.sharedbox/boxes.json {"name": "user@host"}, else
   <same username>@<tailscale ip> (what the provisioner sets up for friends).
 - The project goes to a persistent mirror on the other machine (~/.sharedbox/mirror/<slug>), synced with rsync
@@ -142,7 +142,7 @@ def person_here(sb, cfg, procnet="/proc/net", proc="/proc", now=None):
     import pwd
     import sbdbidle
     owner = str(cfg.get("OWNER_T3_PORT") or "").strip()
-    ports = {int(owner) if owner.isdigit() else 3773}     # everyone's T3: the owner's, then each friend's first port
+    ports = {int(owner) if owner.isdigit() else 3773}     # everyone's T3: the owner account, then each friend's first port
     site = str(cfg.get("OWNER_SITE_T3") or "").split()    # and the one the site opens for the owner instead
     ports |= {int(site[0])} if site and site[0].isdigit() else set()
     first = sb.cfg_int(cfg, "FRIEND_UID_MIN") if cfg.get("FRIEND_UID_MIN") else None
@@ -732,9 +732,9 @@ def cmd_boxes_setup(sb, cfg, user, home, box_bin):
 
 def add_parsers(s, sb, cfg, user, home, box_bin, main_fn=None, roles_fn=None, record_fn=None):
     """The argparse hook lib/box calls: `box boxes` and `box run`. main_fn: `box machines main NAME` (the owner moves
-    the main role); roles_fn: the owner's line about which machine is the main one, after the status."""
+    the main role); roles_fn: the owner account's line about which machine is the main one, after the status."""
     x = s.add_parser("boxes", aliases=["machines"],
-                     help="load on each of the owner's machines and the best place for heavy work (also: box machines; "
+                     help="load on each linked machine and the best place for heavy work (also: box machines; "
                           "owner: main NAME makes NAME the main machine)")
     x.add_argument("op", nargs="?", default="status", choices=["status", "setup", "login", "main", "record"])
     x.add_argument("key", nargs="?", help="login: claude | codex | gh; main: the machine; record: a machine (box record)")

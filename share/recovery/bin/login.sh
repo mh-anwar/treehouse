@@ -1,7 +1,7 @@
 #!/bin/sh
 # treehouse recovery SSH: the forced command for every recovery login (authorized_keys command=). Plain sh on
 # purpose: it must work when Python or treehouse itself is what's broken. It writes the journal and the event log,
-# leaves a note, starts the owner's alert in the background (heal sends it later if Python can't), then runs what
+# leaves a note, starts the owner account's alert in the background (heal sends it later if Python can't), then runs what
 # was asked, or a shell. What was asked is never recorded: it may carry a secret.
 who=$(printf '%s' "${1:-unknown}" | tr -cd 'a-z0-9-' | cut -c1-31)
 from=$(printf '%s' "${SSH_CLIENT%% *}" | tr -cd '0-9a-fA-F.:%a-z' | cut -c1-64)

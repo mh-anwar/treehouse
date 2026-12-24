@@ -1,7 +1,7 @@
 { config, lib, pkgs, modulesPath, ... }:
 # The rescue system: a small NixOS that runs from RAM (docs/nixos.md 3.2). It is the same for every machine:
 #  - SSH as root, with the keys in /treehouse/authorized_keys on the EFI partition (written by the machine at
-#    every switch and whenever the owner's keys change; public keys only);
+#    every switch and whenever the owner account's keys change; public keys only);
 #  - DHCP and a fixed MAC-derived link-local address on every wired port; Tailscale with the machine's identity;
 #    SSH only from private networks and Tailscale;
 #  - the hardware watchdog;

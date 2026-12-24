@@ -67,7 +67,7 @@ OWNER_ACTIONS = ("serve-ctl", "serve-logs", "shared-ctl", "shared-logs", "runnin
                  "serve-set",  # allows only these
                  "self-update", "invite", "boost", "hackathon",
                  "msg", "where", "telegram", "telegram-setup", "restore", "projects",
-                 "login", "code", "check", "peer-login", "peer-check",  # the owner's own AI / GitHub logins
+                 "login", "code", "check", "peer-login", "peer-check",  # the owner account's AI / GitHub logins
                  "peer-code", "logout", "peer-logout", "account-share",  # per-machine AI accounts (Account tab)
                  "skills-repo",  # the Account tab's "Your skills"
                  "serve-describe", "shared-describe", "running-ok", "project-keep", "issues",  # finish a job in place
@@ -206,7 +206,7 @@ class Handler(BaseHTTPRequestHandler):
             if not self.tailnet_owner():
                 return self.send(403, '{"error": "only the owner"}', "application/json")
             self.send(200, json.dumps(api_state()), "application/json")
-        elif path == "/api/box":  # box-level numbers for the owner's other machines (BOXES), nobody else
+        elif path == "/api/box":  # box-level numbers for the linked machines (BOXES), nobody else
             if not peer_allowed(self.client_address[0]):
                 return self.refuse_peer()
             self.send(200, json.dumps(box_summary()), "application/json")
@@ -562,7 +562,7 @@ def cf_who(email, jwt):
 
 
 def cf_owner_who(email, jwt):
-    """The owner (CF_OWNER_EMAILS, with no friend account on that email) as the owner's own account
+    """The owner (CF_OWNER_EMAILS, with no friend account on that email) as the owner account
     (OWNER_T3_USER, default the first ADMIN_USERS). Root re-checks the token and the email for every action."""
     email = (email or "").strip().lower()
     if not email or not jwt or email not in sb.owner_emails(CFG) or sb.email_taken(email):
@@ -589,7 +589,7 @@ def agent_identity(handler):
         return who, None
     email = handler.cf_email() or ""
     if email in sb.owner_emails(CFG):
-        return None, (403, f"{email} is the owner's login and has no friend account here. Sign in to the machine "
+        return None, (403, f"{email} is the owner login and has no friend account here. Sign in to the machine "
                            "as yourself the usual way.")
     return None, (403, f"no account on this machine for {email or 'this login'}; ask the person who runs it to "
                        "invite this email")
@@ -711,7 +711,7 @@ class GateHandler(Handler):
             return self.send(200, invite_page(arg, email=self.cf_email()))
         if kind == "login":
             return self.redirect("/")
-        if kind == "settings":  # the owner's settings live in the dashboard's Admin area
+        if kind == "settings":  # the owner account's settings live in the dashboard's Admin area
             return self.redirect("/_box/me?tab=settings")
         if kind in ("direct-on", "direct-off"):  # remember: visiting the site opens T3 directly (or the dashboard)
             c = ("tb_direct=1; Path=/; Max-Age=31536000" if kind == "direct-on" else "tb_direct=; Path=/; Max-Age=0")
@@ -725,7 +725,7 @@ class GateHandler(Handler):
             return self.redirect("/", [("Set-Cookie", "tb_open=1; Path=/; Max-Age=60; Secure; HttpOnly; SameSite=Lax")])
         who = self.who()
         if kind == "open" and (not who or who.get("owner")) and CF and self.cf_email() in sb.owner_emails(CFG):
-            # the owner's own T3: root checks the Access token itself and mints the pairing token
+            # the owner T3: root checks the Access token itself and mints the pairing token
             if self.limited("open:owner", 10):
                 return self.send(429, landing(self.cf_email()))
             res = core.spool_call({"action": "owner-pair", "cf_jwt": self.headers.get("X-Sharedbox-Cf-Jwt") or ""}, wait=60)

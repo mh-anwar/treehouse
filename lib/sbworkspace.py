@@ -39,7 +39,7 @@ Rules:
   waits for it: it runs at home, and a later one can move.
 - The agent starts at once, its services beside it; `box workspace env` waits for them.
 - Nothing is stranded: while a workspace lives, its commits and uncommitted files are saved every minute as a ref in
-  home's repository (refs/treehouse/away/MACHINE/ID), by SSH between the owner's machines, never to the project's
+  home's repository (refs/treehouse/away/MACHINE/ID), by SSH between the linked machines, never to the project's
   origin. The agent's index and files aren't touched. Services go away only after the last save arrived.
 - Nothing at home is overwritten: a ref that isn't what this machine last wrote is kept and a new name used.
 - A claimed number is a ref in the origin, made only if it doesn't exist: the origin decides who was first, so no
@@ -737,7 +737,7 @@ def snapshot_with(rec, tree, gd, idx):
 
 
 def push_one(tree, dest, root, spec, ref, lease=None):
-    """(worked, answer) of one ref to another of the owner's machines."""
+    """(worked, answer) of one ref to another linked machine."""
     r = sbprojects.run_git(["push", "-q", "--no-verify", *([f"--force-with-lease={ref}:{lease}"] if lease is not None else []),
                             url(dest, root), f"{spec}:{ref}"], cwd=tree, timeout=300)
     return r[0] == 0, r[2]
@@ -745,7 +745,7 @@ def push_one(tree, dest, root, spec, ref, lease=None):
 
 def save(home, rec, put_=put):
     """Commits and uncommitted files of a workspace, in home's repository, or while home is off in a repository on another
-    of the owner's machines. Returns the workspace with "saved"; Trouble when no machine took it."""
+    of the linked machines. Returns the workspace with "saved"; Trouble when no machine took it."""
     commit, info = snapshot(rec)
     old = rec.get("saved") or {}
     same = all(old.get(k) == info[k] for k in ("head", "tree", "branch"))
