@@ -31,6 +31,7 @@ The treehouse repo is a flake:
 | `packages.<system>.treehouse` | treehouse's code (`lib/`, `bin/`, `share/`, `systemd/`) as a package; scripts point at store paths. |
 | `packages.<system>.rescue` | The rescue system (kernel + initrd, runs from RAM, ~340 MB) every machine keeps on its EFI partition. |
 | `packages.<system>.setup` | `treehouse-setup`, `treehouse-switch`, `treehouse-convert`, `treehouse-remove-old` (also on every treehouse machine's PATH). |
+| `packages.<system>.installer` | A USB stick that installs NixOS with treehouse on an empty drive (section 2.1). |
 | `apps.<system>.setup` | The one command that turns a fresh NixOS into a treehouse machine (section 2). |
 | `apps.<system>.convert` | Moves a running Debian/Ubuntu treehouse machine onto NixOS in place (section 7). |
 | `checks.<system>.*` | An evaluation check and the NixOS VM tests (section 9). |
@@ -99,11 +100,50 @@ and clicks one Tailscale sign-in link. That's all. An agent can run the same com
    boot chain, watchdog and health gate are proven while the person is still around, not at the first
    unattended restart.
 
-**Another machine** joins with `setup --join NAME` (NAME: the main machine's name on the tailnet). That sets
-`BOX_ROLE=secondary` and `BOXES` here. The main machine adds the new one to its own `BOXES` (`box` on the main
+**Another machine** joins with `setup --join NAME` (NAME: the main machine's name on the tailnet). After the
+Tailscale sign-in that writes `BOX_ROLE=secondary` and `BOXES` (names with their Tailscale addresses) into
+`sharedbox.conf` here. The main machine adds the new one to its own `BOXES` (`box` on the main
 machine, or its dashboard); from then on treehouse's existing federation takes over: each machine pins the
 other's signing key on first contact over Tailscale and mirrors friends' accounts with the same uids. Same
 tailnet, as before.
+
+### 2.1 An empty drive: the USB installer (`installer`)
+
+For a computer without NixOS, one USB stick does both. `nix build .#installer` makes
+`result/iso/treehouse-installer.iso` (~2 GB); write it to a stick (4 GB or more, erased) with balenaEtcher, Rufus or
+`dd`. The computer needs UEFI, Secure Boot off, internet (cable or Wi-Fi) and a drive of 60 GB or more.
+
+The stick starts `treehouse-install` (`nix/tools/treehouse-install`) on the screen by itself:
+
+1. **Questions, all before anything is written**: Wi-Fi when there is no cable; the drive (SATA first, each with its
+   size, model, serial number and what is on it; never the stick itself); names for the machine and the admin
+   account, a password; SSH keys from a GitHub account; whether agents may use full control without the password;
+   time zone; the main machine to join, if any; the Tailscale sign-in, as a code to scan. Then a summary, and the
+   word ERASE.
+2. **The drive**: GPT, a 2 GB EFI partition, the rest ext4. Old LVM or RAID on that drive is let go first. No other
+   drive is written to; filesystems labelled `data*` are mounted, as in setup.
+3. **The system**: `/etc/nixos` as setup writes it (`treehouse.nix` comes from the same code), locked to the newest
+   stable release, installed with `nixos-install`. There is no plain NixOS in between and no switch: the first start is
+   already treehouse, and it has to pass the health gate like every new version.
+4. **What moves over**: the Tailscale sign-in (the stick's own Tailscale is stopped first, so only one ever uses it)
+   and the Wi-Fi network. The password goes only into `/etc/shadow`, never into `/etc/nixos`.
+
+**A stick that asks nothing** (`nix run .#usb-auto -- --help`): the same image with the answers added, for setting up
+another machine. Plug it in, start the computer from it, walk away. It takes the **first drive** (SATA by port number, then
+NVMe; never a USB one), shows for a minute what it will erase, installs and restarts from that drive.
+
+- It never asks. Without internet or a drive it waits and goes on by itself; a failed installation is tried three times.
+- Internet: a cable, or the network given with `--wifi`.
+- A computer with treehouse on **any** drive is left alone and turned off, so a stick left in, or put into the wrong
+  machine, erases nothing. An installation that was cut off doesn't count as one.
+- `--like-this-machine` copies the shared settings of the machine it is made on (limits, updates, who may join, CPU protections, ...: `SHARED` in
+  `nix/tools/treehouse-usb-auto`). Without it the new machine starts with treehouse's defaults.
+- The account has no password (SSH keys and Tailscale only). The image can hold a one-time Tailscale key and a Wi-Fi password:
+  it is made outside the Nix store, readable by its owner only. If the key fails, the installation goes on, and the machine
+  is reachable by SSH on the home network.
+
+The drive starts in another computer too (3.1). A computer that started the stick the legacy way is told how to
+change that, and nothing is written.
 
 ## 3. The machine layer (what keeps a machine reachable)
 
@@ -611,8 +651,9 @@ before changing anything.
 | `vm-crash-log` | A machine without UEFI keeps a kernel crash's last lines over the restart |
 | `vm-rescue-image` | The rescue system boots from RAM: SSH with the key from the EFI partition, Tailscale's state copied, watchdog on; unclaimed, it gives the newest versions another try and reboots |
 
-Two things need the internet or another system's disk image, so they are rehearsed by hand in a VM that
-`nix/tests/uefi-vm.sh` starts: `treehouse-setup` on a fresh NixOS (`nix build .#test-fresh-image`), and
+The USB installer (2.1) needs the internet: it is rehearsed by hand in a UEFI VM with an empty SATA disk and the image as
+a USB disk; `tests/test_nixos_installer.py` covers its decisions. Two more things need the internet or another system's
+disk image, so they are rehearsed in a VM that `nix/tests/uefi-vm.sh` starts: `treehouse-setup` on a fresh NixOS (`nix build .#test-fresh-image`), and
 `treehouse-convert` on an Ubuntu image (harden, prepare, one-time boots back to the old system, promote).
 
 ## 10. Known limits

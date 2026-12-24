@@ -133,7 +133,7 @@ the test runner, the app and the database stay. Off by default: add `browser` to
   privileges, no way to that machine's network or its other sockets.
 - **That machine's own work comes first**: all browsers are in `browsers.slice` (weight 20 against 100 for everything else
   together, at most 60% of the memory), each in its own group with 2 GB. Only root can put a process there, so a small
-  socket-started service does (`nix/parts/browsers.nix`, `sharedbox-browser place`): no input, one answer. It counts places
+  socket-started service does (`nix/parts/browsers.nix`, `/usr/lib/sharedbox/sharedbox-browser place`): no input, one answer. It counts places
   for all accounts together: `BROWSER_SLOTS` (`auto`: half the cores), at most what 60% of the memory holds at 2 GB each, and
   none while less than a quarter of the cores or memory would be left; ones that just started count at what they will
   use. A browser it turns down asks the next machine, then starts here. When memory runs out they go first.

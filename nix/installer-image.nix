@@ -1,0 +1,47 @@
+{ self, nixpkgs }:
+{ config, lib, pkgs, modulesPath, ... }:
+# The USB stick that turns an empty drive into a treehouse machine (docs/nixos.md 2.1): NixOS's own installer image
+# with one program on the screen, treehouse-install. It holds what only treehouse builds (the rescue system, its
+# code), so an install downloads the rest from NixOS's cache and compiles next to nothing.
+let
+  own = self.packages.${pkgs.stdenv.hostPlatform.system};
+  install = pkgs.runCommand "treehouse-install" { nativeBuildInputs = [ pkgs.makeWrapper ]; buildInputs = [ pkgs.python3 ]; } ''
+    install -Dm755 ${./tools/treehouse-install} $out/bin/treehouse-install
+    patchShebangs $out/bin
+    # the generated treehouse.nix is setup's own (one place decides what a new machine gets)
+    wrapProgram $out/bin/treehouse-install --set TREEHOUSE_SETUP_SOURCE ${./tools/treehouse-setup} \
+      --set TREEHOUSE_ZONEINFO ${pkgs.tzdata}/share/zoneinfo \
+      --prefix PATH : ${lib.makeBinPath (with pkgs; [ coreutils util-linux gptfdisk dosfstools e2fsprogs lvm2 mdadm
+        systemd efibootmgr git curl openssh networkmanager tailscale nixos-install-tools nix iproute2 ])}
+  '';
+in
+{
+  imports = [ "${modulesPath}/installer/cd-dvd/installation-cd-minimal.nix" ];
+
+  networking.hostName = "treehouse-usb";
+  image.baseName = lib.mkForce "treehouse-installer";
+  isoImage.volumeID = "TREEHOUSE_USB";
+  isoImage.appendToMenuLabel = " (treehouse installer)";
+  isoImage.squashfsCompression = "zstd -Xcompression-level 15";
+  boot.loader.timeout = lib.mkForce 5;
+  # driver messages would land in the middle of the questions
+  boot.consoleLogLevel = lib.mkForce 3;
+
+  nix.settings.experimental-features = [ "nix-command" "flakes" ];
+  # the nixpkgs treehouse is locked to, and treehouse's own packages: the install takes them from the stick
+  nix.registry.nixpkgs.flake = nixpkgs;
+  system.extraDependencies = [ own.rescue own.treehouse own.setup ];
+
+  # Signed in here and copied to the drive, so the new machine is reachable from its first start. Unencrypted, as the
+  # rescue system reads it, and because a key held by this PC's security chip would be useless once the drive moves.
+  services.tailscale = { enable = true; extraDaemonFlags = [ "--encrypt-state=false" "--hardware-attestation=false" ]; };
+
+  # nobody can sign in over the network: the accounts of an installer image have no password
+  services.openssh.enable = lib.mkForce false;
+
+  environment.systemPackages = [ install ];
+  services.getty.helpLine = lib.mkForce "To start the treehouse installer again: sudo treehouse-install";
+  programs.bash.loginShellInit = ''
+    if [ "$(tty)" = /dev/tty1 ]; then sudo ${install}/bin/treehouse-install; fi
+  '';
+}
