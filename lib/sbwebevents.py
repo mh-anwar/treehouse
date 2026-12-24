@@ -117,6 +117,7 @@ EVENT_TEXT = {
     "emergency_standby": "{user} chose which machine writes to the owner when the main one is dead: {machine}",
     "drop_junk_removed": "an unexpected file in a request folder was removed",
     "fed_packages": "installed {packages} to match the other machines",
+    "fed_settings": "settings now match {box}: {settings}",
     "fed_trust": "this machine now trusts {box}",
     "invite_revoked": "{user} cancelled an invite",
     "main_handed_over": "the main role moved to {to}",

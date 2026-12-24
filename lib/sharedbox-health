@@ -510,6 +510,10 @@ def problems(cfg, g, findings):
     elif lu and time.time() - lu.get("ts", 0) > 3 * 86400:
         p.append(("yellow", "coding agents haven't updated in 3+ days (sharedbox-tools-update.timer)"))
     p += vuln_problems()
+    dr = sb.read_json(os.path.join(sb.STATE_DIR, "fed", "settings-drift.json"), {}) or {}
+    if dr.get("differs") and cfg.get("BOX_ROLE") == "secondary" and time.time() - float(dr.get("since") or 0) > 3600:
+        p.append(("yellow", f"settings differ from {dr.get('main')}: {', '.join(sorted(dr['differs']))} "
+                            "(sudo sharedbox-admin fed-status shows both)"))
     if g["disk_errors"]:
         # No count in the text: the hourly alert dedups on the message, so a changing count
         # re-sent the same alert every hour. Name the devices instead (a new device = new alert).
