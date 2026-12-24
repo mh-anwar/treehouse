@@ -112,7 +112,7 @@ class Security(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             up, repo = os.path.join(d, "up.git"), os.path.join(d, "repo")
             real = subprocess.run
-            git = lambda *a: real(["git", *a], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()  # noqa: E731
+            git = lambda *a: real(["git", "-c", "tag.gpgsign=false", "-c", "commit.gpgsign=false", *a], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()  # noqa: E731
             lock = lambda rev, days: json.dumps({"nodes": {"nixpkgs": {"original": {"ref": "nixos-26.11"}, "locked": {  # noqa: E731
                 "owner": "NixOS", "repo": "nixpkgs", "type": "github", "rev": rev, "lastModified": days * 86400}}}})
 
