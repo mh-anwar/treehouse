@@ -313,6 +313,24 @@ class Health(unittest.TestCase):
         done = [{"key": key, "ts": NOW + HOUR, "result": "nothing", "done": NOW + HOUR}]
         self.assertEqual((P.for_owner(m, done, NOW + 9 * HOUR), P.plan(m, done, NOW + 9 * DAY)), ([], ""))
 
+    def test_a_new_key_is_looked_at_again_after_the_next_exchange(self):
+        """A machine just linked isn't in the rosters yet. Never a wait with something urgent, or on a machine alone."""
+        key = {"id": "newkey:/home/ada/.ssh/authorized_keys:1", "sev": "medium", "title": "new SSH key(s)", "detail": "", "fix": ""}
+        shell = {"id": "revshell:ada:bash", "sev": "high", "title": "a reverse shell", "detail": "", "fix": ""}
+        two, full = "birchbox=100.64.0.1 oakbox=100.64.0.2", [("red", FULL)]
+        for looks, boxes, urgent, waits, last in (([[key], []], two, [], 1, []), ([[key], [key]], two, [], 1, [key]),
+                                                  ([[key]], "", [], 0, [key]), ([[key, shell]], two, [], 0, [key, shell]),
+                                                  ([[key]], two, full, 0, [key]), ([[]], two, [], 0, [])):
+            left, slept, noted = list(looks), [], []
+            with mock.patch.object(self.h.sbaudit, "Audit", lambda cfg: types.SimpleNamespace(run_all=lambda deep: left.pop(0))), \
+                    mock.patch.object(self.h, "gather", lambda cfg, since: {}), mock.patch.object(self.h, "for_agent", lambda *a: []), \
+                    mock.patch.object(self.h, "problems", lambda *a: urgent), mock.patch.object(self.h, "deep_findings", lambda au: []), \
+                    mock.patch.object(self.h, "cloudflare_usage", lambda cfg: []), mock.patch.object(self.h, "domain_problem", lambda cfg: []), \
+                    mock.patch.object(self.h, "METRICS", "/nonexistent"), mock.patch.object(self.h.time, "sleep", slept.append), \
+                    mock.patch.object(self.h, "note_problems", lambda cfg, alerts, g, now, found: noted.append(found)):
+                self.h.cmd_check(dict(self.cfg, BOXES=boxes), types.SimpleNamespace(send=True))
+            self.assertEqual((len(slept), noted, left), (waits, [last], []))
+
     def test_a_domain_nobody_renews_is_told_from_the_registry(self):
         asked = []
 

@@ -4,7 +4,8 @@ Run as root by `sharedbox-health audit` and by the weekly report. Read-only: it 
 the system. Each finding has a stable id so the report can say what is new since last time.
 
 A finding is something to act on. What needs no action isn't one: files the machine's NixOS configuration writes,
-another system's files kept on this disk (an old install, a backup copy) that no account can use, a friend's own key.
+another system's files kept on this disk (an old install, a backup copy) that no account can use, a friend's own key, an
+owner-account key from a linked machine whose signed roster names it.
 
 Areas: network exposure, sshd, privileged groups/sudo, home isolation, SSH key and persistence
 changes, setuid inventory, world-writable system paths,
@@ -27,6 +28,7 @@ import time
 
 import sbcommon as sb
 import sbdistro as distro
+import sbfed
 import sbrecovery
 
 AUDIT_DIR = os.path.join(sb.STATE_DIR, "audit")
@@ -357,18 +359,25 @@ class Audit:
                              f"chown {pw.pw_name} {p}; chmod go-w {p}")
 
     def check_keys(self):
-        keys = {}
+        keys, lines_of = {}, {}
         for pw in pwd.getpwall():
             for p in key_files(pw):
                 txt = None if from_config(p) else read(p)
                 if txt is None:
                     continue
                 lines = key_lines(txt)
-                keys[p] = [l.split()[-2][-12:] if len(l.split()) >= 2 else l[:12] for l in lines]
+                lines_of[p] = {hashlib.sha256(l.encode()).hexdigest(): l for l in lines}
+                keys[p] = sorted(lines_of[p])
                 for l in lines:
                     if re.match(r"\S+=", l) and pw.pw_uid == 0:
                         self.add(f"rootkeyopt:{sha_str(l)}", "low", "root authorized_keys has key options", l[:120])
-        prev = self.baseline.get("keys")
+        # The whole line counts: part of it (the comment, before) can be copied onto another key, and dropping a
+        # restriction like command= matters too. A baseline from before that is compared its own way until the next save.
+        prev, name = self.baseline.get("key_lines"), lambda h, l: h
+        if prev is None:
+            prev, name = self.baseline.get("keys"), lambda h, l: old_key_name(l)
+        own = sb.owner_account(self.cfg) if prev is not None else None
+        linked = linked_owner_keys(self.cfg, time.time()) if own else set()
         friends = {os.path.join(pw.pw_dir, "") for pw in pwd.getpwall()
                    if sb.cfg_int(self.cfg, "FRIEND_UID_MIN") <= pw.pw_uid <= sb.cfg_int(self.cfg, "FRIEND_UID_MAX")} \
             if prev is not None else set()
@@ -376,13 +385,15 @@ class Audit:
             for p, ks in keys.items():
                 if p.startswith(tuple(friends)):   # a friend's own laptop on their own account: theirs to add
                     continue
-                added = set(ks) - set(prev.get(p, []))
+                before = set(prev.get(p, []))
+                added = {h[:12] for h in ks if name(h, lines_of[p][h]) not in before
+                         and not (own and p in key_files(own) and sbfed.key_print(lines_of[p][h]) in linked)}
                 if added:
                     self.add(f"newkey:{p}:{','.join(sorted(added))}", "medium",
                              f"new SSH key(s) in {p} since last audit",
                              "Expected if a laptop or another linked machine was just added. Otherwise this is "
                              "how attackers keep access.", f"review {p}")
-        self.new_baseline["keys"] = keys
+        self.new_baseline["key_lines"] = keys
 
     # ------------------------------------------------------------------ persistence / tampering
     def check_watched(self):
@@ -619,6 +630,24 @@ def key_files(pw):
 
 def key_lines(txt):
     return sorted(ln.strip() for ln in (txt or "").splitlines() if ln.strip() and not ln.startswith("#"))
+
+
+def old_key_name(line):
+    """How baselines without "key_lines" remember a key."""
+    w = line.split()
+    return w[-2][-12:] if len(w) >= 2 else line[:12]
+
+
+def linked_owner_keys(cfg, now):
+    """Fingerprints of the owner account's keys on the linked machines, from their rosters: fed-sync checked each one's
+    signature before it kept it. Only machines in BOXES that still publish."""
+    docs = (sb.read_json(os.path.join(sb.STATE_DIR, sbfed.STATE_REL), {}) or {}).get("docs") or {}
+    out = set()
+    for name in sb.boxes(cfg):
+        d = docs.get(name)
+        if sbfed.fresh(d, now) and isinstance(d.get("owner_keys"), list):
+            out |= {k for k in d["owner_keys"][:sbfed.MAX_KEYS] if isinstance(k, str) and sbfed.PRINT_RE.fullmatch(k)}
+    return out
 
 
 def running_hours(pid):

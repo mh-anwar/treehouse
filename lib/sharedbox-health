@@ -853,8 +853,18 @@ def alert_key(m):
     return next((k for k in VOLATILE_ALERTS if m.startswith(k)), m)
 
 
+# A machine that was just linked names its keys in its next roster: one 5-minute pass there to publish it, one here to
+# fetch it, and their own run time. A new key that is the only news is looked at again after that, then reported.
+KEYS_AGAIN = 12 * 60
+
+
+def new_keys(findings):
+    return [f for f in findings if f["id"].startswith("newkey:")]
+
+
 def cmd_check(cfg, a):
     """Hourly: email only about urgent things that weren't already reported."""
+    import sbproblems
     since = time.time() - 2 * 3600
     au = sbaudit.Audit(cfg)
     findings = au.run_all(deep=False)
@@ -866,6 +876,11 @@ def cmd_check(cfg, a):
     urgent += cloudflare_usage(cfg)
     urgent += domain_problem(cfg)
     if a.send and sb.problem_agent(cfg):
+        if not urgent and new_keys(findings) and len(sb.boxes(cfg)) > 1 \
+                and not any(f["id"].split(":")[0] in sbproblems.BREAK_IN for f in findings):
+            time.sleep(KEYS_AGAIN)
+            au = sbaudit.Audit(cfg)
+            findings = au.run_all(deep=False)
         note_problems(cfg, for_agent(cfg, g, urgent, problems(cfg, g, [])), g, time.time(), findings + deep_findings(au))
         return
     state = sb.read_json(ALERT_STATE, {}) or {}
