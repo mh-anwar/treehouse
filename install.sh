@@ -7,7 +7,7 @@
 #   install.sh --state-only           the same as a dry run: print what would happen, change nothing
 #   install.sh --code-to DIR          copy treehouse's code to DIR/lib/sharedbox and DIR/share/sharedbox (nix/package.nix)
 #   options for --state-only:
-#     --admins alice,bob              the owner's accounts, when the config file is created
+#     --admins alice,bob              the owner accounts, when the config file is created
 #     --tools full|minimal            TOOLS_PROFILE
 #     --mail-to you@gmail.com         where health reports and alerts go
 #     --take-over-public-site         run the public site here though another machine runs it
@@ -65,6 +65,8 @@ install_code() {
     # machine successor daemon and standalone witness (docs/successor.md; off by default)
     do_ install -m 755 "$SRC/lib/sharedbox-successor" "$LIB/sharedbox-successor"
     do_ install -m 755 "$SRC/lib/sharedbox-witness" "$LIB/sharedbox-witness"
+    do_ install -d -m 755 "$SHARE/witness"
+    do_ install -m 644 "$SRC/share/witness/worker.js" "$SHARE/witness/worker.js"
     # shell helpers (bin/: not Python, so they stay out of lib/'s lint and compile checks)
     for f in sharedbox-docker sharedbox-heavy sharedbox-agent-guard sharedbox-route-shim; do
         do_ install -m 755 "$SRC/bin/$f" "$LIB/$f"
@@ -324,7 +326,7 @@ m.t3_policy(cfg, False)
 say "systemd units"
 do_ install -d -m 755 "$UNIT_DIR"
 do_ systemctl daemon-reload
-# equal limits for every account, the owner's included (guaranteed RAM, no CPU cap, equal weight), and shared servers:
+# equal limits for every account, the owner account included (guaranteed RAM, no CPU cap, equal weight), and shared servers:
 # slice limits, folder owners, SHARED_GROUP = friends + admins (never starts/stops a server)
 do_ "$LIB/sharedbox-admin" reapply >/dev/null
 sb_enable --now sharedbox-provision.path sharedbox-requests.path sharedbox-janitor.timer \
@@ -419,10 +421,10 @@ fi
 # Guard answers: 0 go ahead, 10 another machine runs it, anything else couldn't tell (the connector is left as it is:
 # a crash exits 1, and not knowing must never switch the public site off)
 CF_GUARD=0
-# the owner's sign-in on the public site opens their own T3 only when its port is set here (it's easy to leave
+# the owner sign-in on the public site opens their own T3 only when its port is set here (it's easy to leave
 # behind when the public site moves to another machine with the main role)
 if [[ -n $PUBLIC_URL && $PUBLIC_MODE == cloudflare && -n $(conf_get CF_OWNER_EMAILS) && -z $(conf_get OWNER_T3_PORT) ]]; then
-    warn "public site: the owner's T3 port isn't set, so the owner's sign-in can't open their T3 there; set OWNER_T3_PORT (usually 3773) in $ETC/sharedbox.conf and run the installer again"
+    warn "public site: the owner T3 port isn't set, so the owner sign-in can't open their T3 there; set OWNER_T3_PORT (usually 3773) in $ETC/sharedbox.conf and run the installer again"
 fi
 if [[ -n $PUBLIC_URL && $PUBLIC_MODE == cloudflare && -e $CF_ENV ]] && command -v cloudflared >/dev/null \
         && [[ $APPLY == 1 ]]; then
@@ -454,7 +456,7 @@ REPORT_AT=$(conf_get HEALTH_REPORT_TIME); REPORT_AT=${REPORT_AT:-Mon 09:00}
 say "health: metrics every 5 min, urgent check hourly, weekly report $REPORT_AT"
 do_ sh -c "printf '[Unit]\\nDescription=sharedbox health: weekly report ($REPORT_AT)\\n\\n[Timer]\\nOnCalendar=${REPORT_AT% *} *-*-* ${REPORT_AT#* }\\nPersistent=true\\nRandomizedDelaySec=5min\\n\\n[Install]\\nWantedBy=timers.target\\n' > $UNIT_DIR/sharedbox-health-report.timer"
 do_ systemctl daemon-reload
-# A report or alert without email set up goes to the owner's inbox (or the log) and exits 0, so a box without
+# A report or alert without email set up goes to the owner account's inbox (or the log) and exits 0, so a box without
 # MAIL_TO no longer ends up with a failed unit: clear one left from before, and turn the weekly timer back on where it
 # was switched off by hand because of that failure (enable --now is what re-enables it on every install/update).
 do_ systemctl reset-failed sharedbox-health-report.service sharedbox-health-check.service 2>/dev/null || true

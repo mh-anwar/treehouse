@@ -26,6 +26,12 @@ def _format_status(d):
     if d.get("stays"):
         lines.append("Stays behind: " + ", ".join(d["stays"]) + ".")
     lines.append("Outside witness: " + (d.get("witness") or "none (manual button only).") )
+    w = d.get("watching")
+    if w:
+        last = f"last contact {w['last_s']} s ago" if w.get("last_s") is not None else "no contact yet"
+        lines.append(f"Watching only, nothing moves by itself: {last}"
+                     + (f", now failing: {w['error']}" if w.get("error") else "")
+                     + f". This machine would have taken over {w.get('would') or 0} times.")
     if d.get("prefer"):
         lines.append(f"Preferred next machine: {d['prefer']}.")
     if d.get("excluded"):
@@ -46,7 +52,7 @@ def cmd_successor(a):
         req["confirmed_off"] = bool(getattr(a, "i_switched_it_off", False))
         if not req["confirmed_off"]:
             sys.exit("Manual takeover requires --i-switched-it-off to confirm the old main machine is off.")
-    res = admin_request(req, 60)
+    res = admin_request(req, 300 if op == "setup" else 60)
     if a.json:
         print(json.dumps(res, indent=2))
         return

@@ -896,7 +896,7 @@ def serve_op(op, u):
 def portal_running_stop(key, force=False):
     """Stop one item of the Running card. The key is matched against the live list again, so only this account's
     own containers and units can be named. Containers: `docker stop` (they stay stopped across reboots until started
-    again); `box serve` servers: disabled + stopped; T3 (only the owner's All running tab offers it): stopped,
+    again); `box serve` servers: disabled + stopped; T3 (only the owner All running tab offers it): stopped,
     it starts again when the person next opens T3; other units (terminals, browsers, user services): stopped.
     A server marked keep running needs force (the page asks a second time)."""
     it = sbrunning.find(sbrunning.with_meta(sbrunning.running(ME.pw_uid, HOME), HOME), key)

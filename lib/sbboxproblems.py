@@ -172,7 +172,7 @@ def problem_ask(req):
                      "on": str(req.get("on") or "")[:64]})
 
 
-# ---------- the main machine's pass (the owner's 10-minute tick) ----------
+# ---------- the main machine's pass (the owner account's 10-minute tick) ----------
 
 def gather(st):
     """Every machine's list and threads: ({machine: entries}, runs). A machine that doesn't answer keeps what it said
@@ -338,7 +338,7 @@ def show(v):
 
 def cmd_problems(a):
     if not is_t3_owner():
-        sys.exit("Only the owner's agents look after problems on the machines. Yours: `box issue \"what happened\"`.")
+        sys.exit("Only the owner account's agents look after problems on the machines. Yours: `box issue \"what happened\"`.")
     if a.op in ("on", "off"):
         return switch(a)
     if a.op == "done":

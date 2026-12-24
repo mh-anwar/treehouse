@@ -36,7 +36,7 @@ in
       "efi/treehouse-rescue/initrd" = "${img}/initrd";
     };
     boot.loader.systemd-boot.extraEntries."nixos-zz-rescue.conf" = ''
-      title treehouse rescue (runs from RAM; SSH as root with the owner's keys)
+      title treehouse rescue (runs from RAM; SSH as root with the owner account's keys)
       version 0
       sort-key zz-treehouse-rescue
       linux /efi/treehouse-rescue/bzImage

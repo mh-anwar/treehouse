@@ -9,7 +9,7 @@ Copying chats and projects between machines (`box copies`) is a separate setting
 1. **One outside witness decides.** Only the outside witness grants the main role via a single conditional write
    (CAS) on `{epoch, main, members, counter}`. There is no custom voting quorum or shrinking electorate.
    - **Cloudflare Worker + SQLite Durable Object** (`share/witness/worker.js`): stores only that one small record,
-     zero user names, zero chats, and zero secrets.
+     zero user names, zero chats, and zero secrets. Machines are codes made from their roster keys, never names.
    - **Standalone Linux host** (`lib/sharedbox-witness`): stdlib Python HTTP server speaking the exact same signed
      protocol for installs without Cloudflare.
 2. **Timing inequality (all on `CLOCK_BOOTTIME`, never wall-clock):**
@@ -46,19 +46,38 @@ records, compatible version, enough free disk) are ordered by:
 
 Ranking never moves the role off a living main machine; it only decides who goes first when the main machine dies.
 
-## Trusting the witness
+## Setting up the witness (`box successor setup`)
 
-Install its public signing key on each machine before watch mode or activation. Use an OpenSSH allowed-signers
-file at `/etc/sharedbox/successor/witness_signers` with identity `witness`, namespace `treehouse-successor`
-and the verified `ssh-ed25519` public key. Both implementations return OpenSSH signatures. Never trust a
-key just because it is in the reply. A missing key, an unsigned response or a signature mismatch cannot grant
-a lease. Confirm the witness is bootstrapped with the correct members and has the same key after a restart
-before giving it control. A successful local test does not establish that the remote witness is configured.
+Run it on the main machine. It turns nothing on:
+
+1. Installs `share/witness/worker.js` on the Cloudflare account of the public site. It uses
+   `/etc/sharedbox/cloudflare-workers-token` (permission: Account, Workers Scripts, Edit), else the site's own token.
+   With `--witness URL` it uses a witness run elsewhere instead (`lib/sharedbox-witness`); the command prints the lines its
+   `allowed_signers` file needs.
+2. Fetches the witness's public key over HTTPS once and keeps it in `/etc/sharedbox/successor/witness_signers`. From then on
+   every reply must carry that key's signature. A different key at the same address is refused, never replaced.
+3. Registers every linked machine by its code and roster key, with a one-time password that is removed again.
+
+Run it again after linking another machine. The main machine's signed roster carries the witness's address and key, so the
+others trust the same one within minutes.
+
+**What the witness knows:** codes, which code is the main machine, counters and times. `/health` is public and only says whether
+machines are registered; `/view` answers registered machines.
+
+**A lost reply:** a renewal has to echo the last reply. When that reply got lost, the witness refuses once and sends a new token,
+without counting the machine as heard from; echoing that token renews. A machine that can send but not receive never gets it.
+
+## Watching first (`box successor watch`)
+
+The main machine reports in, and the others note each time they would have taken over (`/var/lib/sharedbox/successor/watch.jsonl`,
+`box successor` counts them). Roles, services and settings stay as they are, and the role still comes from `BOX_ROLE`. Linked
+machines start and stop watching with the main one. Arming (`box successor on`) is never passed on: it is a command on each machine.
 
 ## Commands
 
 ```bash
 box successor                              # status, main machine, dynamic takeover order
+box successor setup [--witness URL]        # on the main machine: install or update the witness, register the machines
 box successor watch                        # watch-only mode: logs what it would do, never switches
 box successor on --witness URL             # arm automatic takeover with an outside witness
 box successor off                          # turn off the Successor rule

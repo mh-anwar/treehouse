@@ -66,11 +66,12 @@ class WitnessProtocol(unittest.TestCase):
         ws = sbsuccessor.WitnessState.bootstrap("birchbox", ["birchbox", "oakbox"], "boot-1", 100.0)
         tok1 = ws.record["reply_token"]
         # Wrong ack on same boot_id -> refused (one-way partition cannot renew!)
-        ok, _, why = ws.renew("birchbox", 1, "boot-1", "wrong-tok", 130.0)
+        ok, refused, why = ws.renew("birchbox", 1, "boot-1", "wrong-tok", 130.0)
         self.assertFalse(ok)
         self.assertIn("proof", why)
-        # Valid ack -> succeeds and rotates token
-        ok, rep, _ = ws.renew("birchbox", 1, "boot-1", tok1, 130.0)
+        self.assertEqual((ws.record["counter"], ws.record["last_seen"]), (1, 100.0))
+        # Echoing the token of the refusal proves replies arrive -> succeeds and rotates it
+        ok, rep, _ = ws.renew("birchbox", 1, "boot-1", refused["challenge"], 130.0)
         self.assertTrue(ok)
         self.assertNotEqual(rep["reply_token"], tok1)
         # Clean reboot (new boot_id) -> succeeds without old RAM token (gives last main first chance!)
@@ -121,7 +122,7 @@ class WitnessProtocol(unittest.TestCase):
             # Health
             code, hres = ws.handle("/health", b"", now=110.0)
             self.assertEqual(code, 200)
-            self.assertEqual(json.loads(hres["doc"])["main"], "birchbox")
+            self.assertEqual(json.loads(hres["doc"]), {"ok": True, "ready": True})     # public: no machine in it
             # Caller cannot bypass wait_s by sending wait_s=0.001
             w_fast = sbfed.wire({"expected_epoch": 1, "expected_counter": 1, "boot_id": "o1",
                                  "observed_wait_s": 10, "wait_s": 0.001}, k_oak, namespace=mod.NAMESPACE)

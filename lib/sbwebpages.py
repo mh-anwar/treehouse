@@ -171,13 +171,13 @@ CARD_RE = re.compile(r"[a-z][a-z-]{0,30}")
 
 
 def page_tabs(owner=False):
-    """[(key, label)] in the tab bar: everyone's tabs, then the owner's admin tabs."""
+    """[(key, label)] in the tab bar: everyone's tabs, then the owner admin tabs."""
     return FRIEND_TABS + (ADMIN_TABS if owner else ())
 
 
 def resolve_tab(tab, owner=False):
     """The tab to show for ?tab=: unknown or someone else's tab -> Home. "admin" and "requests" (old links to the
-    owner's admin area; friends' requests are handled by an agent now) -> Friends. "boxes" -> Machines."""
+    owner admin area; friends' requests are handled by an agent now) -> Friends. "boxes" -> Machines."""
     if owner and tab in ("admin", "requests"):
         return "people"
     tab = TAB_ALIAS.get(tab, tab)
@@ -186,7 +186,7 @@ def resolve_tab(tab, owner=False):
 
 def place_of(res, owner=False):
     """(tab, card) for a button's result, from what was pressed. Logins land in the start card, except GitHub
-    (an Account row) and the owner's (their logins are Account rows)."""
+    (an Account row) and the owner (their logins are Account rows)."""
     view, key = str((res or {}).get("_view") or ""), str((res or {}).get("key") or "")
     if view in VIEW_PLACE:
         return VIEW_PLACE[view]
@@ -291,7 +291,7 @@ def needs_items(base, msg, st, name, btn=None):
 
 
 def backup_password_item(btn):
-    """The owner's "Needs you", once: nobody else holds the password of this machine's own backup drive."""
+    """The owner "Needs you", once: nobody else holds the password of this machine's own backup drive."""
     st = sb.read_json(os.path.join(sb.STATE_DIR, "backup.json"), {}) or {}
     if not (str(sb.load_config().get("BACKUP_DIR") or "").strip() and sbbackupauto.pass_untold(st)):
         return []
@@ -373,7 +373,7 @@ def dashboard_end(title, out, st, gate=True, tab="home"):
 
 
 def owner_start(name, st, btn, friends):
-    """The owner's start card: Open T3. On a machine where no AI account is signed in yet (just installed), the three
+    """The owner start card: Open T3. On a machine where no AI account is signed in yet (just installed), the three
     things to do first instead, the first one live."""
     e = html.escape
     has_t3 = CFG.get("OWNER_T3_PORT", "").strip().isdigit()
@@ -399,7 +399,7 @@ def owner_start(name, st, btn, friends):
 
 
 def machine_needs(base):
-    """What's wrong with the machines right now, for the owner's "Needs you": one that doesn't answer (unless it was
+    """What's wrong with the machines right now, for the owner "Needs you": one that doesn't answer (unless it was
     turned off on purpose), one that's overloaded or nearly out of disk, an update that failed."""
     e = html.escape
     out, go = [], link_btn(f"{base}/me?tab=machines", "Open Machines")
@@ -414,7 +414,7 @@ def machine_needs(base):
 
 
 def owner_page(ip, who, name, rec, result=None, rng="24h", tab="", card="", pre=None):
-    """The owner's /_box/me: their own account (Home, Messages, Servers, Account) and the whole box (admin tabs)
+    """The owner /_box/me: their own account (Home, Messages, Servers, Account) and the whole box (admin tabs)
     in one tab bar."""
     if tab == "history" and not result:
         return history_page(ip, who, pre, True)
@@ -908,7 +908,7 @@ def landing(email=None):
 <p>This is a private {e(BRAND)} machine: a computer friends share, where AI agents build things for them.</p>
 <p>You're signed in as <b>{e(email or '?')}</b>{"" if owner else ", but there's no account for that email here"}.</p>
 {"<p>You're the owner, but this machine couldn't find your own account on it. Ask your agent on the machine "
- "to check which account the owner's login should open.</p>" if owner else
+ "to check which account the owner login should open.</p>" if owner else
  f"<p>To get in, ask the person who runs this machine to invite <b>{e(email or 'your email')}</b>. They get a "
  "message to send you with a link; open it while signed in with this email and you're in.</p>"}
 <p class="mut">Wrong email? Sign out, then sign in with the email your friend invited.</p>

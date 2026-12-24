@@ -1,4 +1,4 @@
-"""T3 Code's upkeep every 10 minutes: restarts onto the machine's version, sleep, the owner's move."""
+"""T3 Code's upkeep every 10 minutes: restarts onto the machine's version, sleep, the owner T3's move."""
 
 import json
 import os
@@ -39,7 +39,7 @@ from sbboxproblems import problems_tick
 
 T3_DONE = ("completed", "failed", "cancelled", "interrupted", "rolled_back", "resolved", "expired")
 T3_STALE = 86400  # a row still "running" after a day without an update is a leftover from a crash
-T3_MOVE_RETRY = 86400  # a failed move of the owner's T3 is tried again after this long (or for a new version)
+T3_MOVE_RETRY = 86400  # a failed move of the owner T3 is tried again after this long (or for a new version)
 
 
 def iso_ts(v):
@@ -226,19 +226,19 @@ def t3_stage(db):
 
 
 def t3_retire(out, port):
-    """This account was the owner's and isn't any more: its T3 gives the owner's port up. Stopped and disabled, so
+    """This account was the owner account and isn't any more: its T3 gives the owner T3 port up. Stopped and disabled, so
     it doesn't come back at boot; ~/.t3 and everything else stays. The mark keeps t3code.service off too."""
     sctl("disable", "--now", T3_SOCKET, capture=True)
     sctl("stop", T3_PROXY, T3_UNIT, capture=True)
     os.makedirs(os.path.dirname(T3_RETIRED_MARK), exist_ok=True)
     sb.write_json(T3_RETIRED_MARK, {"at": int(time.time()), "port": port}, mode=0o600)
     out.update(state="off", action="retired",
-               why=f"no longer the owner's account: its T3 gave up port {port} for the owner's T3 (data kept)")
+               why=f"no longer the owner account: its T3 gave up port {port} for the owner T3 (data kept)")
     return out
 
 
 def t3_move_owner(plan):
-    """The owner's one-time move from t3code.service to sb-t3 (see the comment above). Returns "" or the problem;
+    """The owner T3's one-time move from t3code.service to sb-t3 (see the comment above). Returns "" or the problem;
     on a problem t3code.service is running again."""
     db = t3_db_path()
     ver, why = t3_stage(db)
@@ -310,7 +310,7 @@ def t3_move_owner(plan):
 
 def t3_prune_runtimes(keep):
     """Remove ~/.t3/runtime/versions/* no process runs and that aren't in `keep` (T3 prunes its own on start, but
-    keeps whatever t3code.service names: the owner's launcher pinned at install time held ~260 MB)."""
+    keeps whatever t3code.service names: the owner account's launcher pinned at install time held ~260 MB)."""
     base = os.path.join(HOME, ".t3", "runtime", "versions")
     used = set()
     for pid in os.listdir("/proc"):
@@ -339,12 +339,12 @@ def t3_tick(plan, now=None):
            "idle_min": 0, "owner": is_t3_owner()}
     if not shutil.which("t3") or not sb.tailscale_ip4():
         return out
-    if owner_t3_fresh():   # a new machine: the owner's T3 starts out under `box t3`, waking on its port
+    if owner_t3_fresh():   # a new machine: the owner T3 starts out under `box t3`, waking on its port
         host, _port, env = t3_env()
         t3_write_units(host, env)
         sctl("daemon-reload", capture=True)
         sctl("enable", "--now", T3_SOCKET, capture=True)
-        out["action"], out["why"] = "set-up", "the owner's T3 runs under box t3 from the start"
+        out["action"], out["why"] = "set-up", "the owner T3 runs under box t3 from the start"
     st = sb.read_json(T3_TICK_STATE, {}) or {}
     work, last_work, last_client = t3_db_work(now=now)
     work += t3_proc_work()
@@ -364,7 +364,7 @@ def t3_tick(plan, now=None):
         if is_t3_owner() and os.path.exists(T3_RETIRED_MARK):  # the owner account again: its T3 comes back
             os.unlink(T3_RETIRED_MARK)
             sctl("enable", "--now", T3_SOCKET, capture=True)
-            out.update(action="woke", why="this is the owner's account again")
+            out.update(action="woke", why="this is the owner account again")
     if is_t3_owner() and not t3_ports():  # still T3's own t3code.service
         if not t3_old_installed():
             return out
@@ -379,7 +379,7 @@ def t3_tick(plan, now=None):
             return out
         if now - st.get("move_failed", 0) < T3_MOVE_RETRY and st.get("move_target") == target:
             out["why"] = f"the last move failed ({st.get('move_why', '')[:200]}); trying again later"
-            return out  # each try restarts the owner's T3: once a day, or sooner when the box gets a new version
+            return out  # each try restarts the owner T3: once a day, or sooner when the box gets a new version
         why = t3_move_owner(plan)
         if why:
             save(move_failed=int(now), move_why=why[:300], move_target=target)
@@ -414,7 +414,7 @@ def t3_tick(plan, now=None):
     if work:
         return out
     if target and out["version"] and out["version"] != target and now - work_ts >= quiet:
-        t3_write_units(host, env)  # a changed unit (the owner's env, a port) applies with this restart
+        t3_write_units(host, env)  # a changed unit (the owner account's env, a port) applies with this restart
         r = sctl("restart", T3_UNIT, capture=True)  # the socket stays: open tabs and apps reconnect by themselves
         new = t3_running_version()
         out.update(action="restarted" if r.returncode == 0 else "restart-failed", version=new or out["version"],

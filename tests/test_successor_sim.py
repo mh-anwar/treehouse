@@ -120,6 +120,8 @@ class SimCluster:
                     self.running_until[name] = max(self.running_until[name], self.t + rem + sbsuccessor.STOP_S / self.rates[name])
                 elif rep:
                     nd.sync_view(rep, nc)
+                    if rep.get("challenge"):        # a reply got lost: the next renewal echoes this one's token
+                        nd.last_ack_token = rep["challenge"]
             self.inflight.append((self.t + delay_back, at_node))
         self.inflight.append((self.t + delay_out, at_witness))
 
@@ -201,6 +203,15 @@ class ReviewCounterexampleTraces(unittest.TestCase):
             self.assertLessEqual(len(sim.active_mains()), 1)
         self.assertEqual(sim.ws.record["main"], "oakbox")
         self.assertEqual(sim.max_active_seen, 1)
+
+    def test_one_lost_reply_does_not_end_a_healthy_main(self):
+        sim = SimCluster(["birchbox", "oakbox"])
+        for i in range(90):
+            (sim.cut_from_w.add if i == 5 else sim.cut_from_w.discard)("birchbox")
+            sim.renew_main("birchbox")
+            sim.poll_and_maybe_takeover("oakbox")
+            sim.step(20.0)
+        self.assertEqual((sim.ws.record["main"], sim.ws.record["epoch"]), ("birchbox", 1))
 
     def test_delayed_reply_does_not_extend_permit(self):
         sim = SimCluster(["birchbox", "oakbox"])

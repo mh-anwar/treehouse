@@ -52,12 +52,12 @@ HANDOVER_WAIT_S = 240     # how long the hand-over follows the take-over before 
 HANDOVER_POLL_S = 3
 TAKE_ASK_S = 45           # the take-main request: below sharedbox-web's 60-second wait for root
 JOB_GRACE_S = 60          # a job systemd-run just started may not show as running yet
-HANDOVER_LEFT = ("Left to do by hand (box help machines): move the public site settings (with the owner's T3 port, "
+HANDOVER_LEFT = ("Left to do by hand (box help machines): move the public site settings (with the owner T3 port, "
                  "or the owner can't open T3 through the public site), email and Telegram settings to {to} "
                  "now and run the installer on both machines (until then friends still sign in here, but invites "
                  "and sign-ups only work once the public site is on {to}); copy the friends' home folders and the "
                  "group servers' folders to {to}, start the friends' services there and stop them here, and start the "
-                 "group servers there; check that the owner's T3 runs "
+                 "group servers there; check that the owner T3 runs "
                  "on {to}. Everyone's own files in ~/me stay here until they copy them: box me move. "
                  "To undo, run box machines main {me} on {to}: restoring the backups by hand leaves the "
                  "other machines' copies pointing at {to}.")

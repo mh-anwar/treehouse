@@ -33,6 +33,16 @@
             ln -s ${b.netbootRamdisk}/initrd $out/initrd
           '';
         setup = pkgs.callPackage ./nix/tools.nix { inherit self; };
+        # a USB stick that installs NixOS with treehouse on an empty drive (docs/nixos.md 2.1)
+        installer = (lib.nixosSystem {
+          modules = [ (import ./nix/installer-image.nix { inherit self nixpkgs; }) { nixpkgs.hostPlatform = system; } ];
+        }).config.system.build.isoImage;
+        # the same stick with the answers on it: it asks nothing (treehouse-usb-auto --help)
+        usb-auto = pkgs.writeShellApplication {
+          name = "treehouse-usb-auto";
+          runtimeInputs = [ pkgs.xorriso pkgs.python3 pkgs.coreutils ];
+          text = ''TREEHOUSE_LIB=${./lib} exec python3 ${./nix/tools/treehouse-usb-auto} --image ${self.packages.${system}.installer}/iso/treehouse-installer.iso "$@"'';
+        };
         # a disk image like a fresh NixOS install, to try treehouse-setup on (nix/tests/uefi-vm.sh)
         test-fresh-image = import ./nix/tests/fresh-image.nix { inherit pkgs lib nixpkgs; };
       });

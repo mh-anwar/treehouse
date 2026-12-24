@@ -109,7 +109,7 @@ peers_lock = threading.Lock()
 
 
 def box_ip():
-    """The address friends' devices reach this machine by: its Tailscale IP. Friends who joined the owner's tailnet
+    """The address friends' devices reach this machine by: its Tailscale IP. Friends who joined this tailnet
     as shared-in users can't resolve the short MagicDNS name, so it is never used in an address."""
     if SELF_IP:
         return SELF_IP

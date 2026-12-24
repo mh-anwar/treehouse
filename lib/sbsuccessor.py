@@ -107,7 +107,10 @@ class WitnessState:
             return False, self.public_view(), f"stale epoch {epoch} (current {r['epoch']})"
         same_boot = str(boot_id) == str(r.get("boot_id") or "")
         if same_boot and str(ack_token or "") != str(r.get("reply_token") or ""):
-            return False, self.public_view(), "missing proof of previous reply"
+            # The last reply may have been lost. Echoing this new token proves the main machine hears replies again; until
+            # then nothing counts as renewed (counter and last_seen stay).
+            r["reply_token"] = _reply_token(r["epoch"], r["counter"], r["main"])
+            return False, dict(self.public_view(), challenge=r["reply_token"]), "missing proof of previous reply"
         # Advance counter and issue a fresh reply token
         r["counter"] = int(r["counter"]) + 1
         r["boot_id"] = str(boot_id)
@@ -375,7 +378,7 @@ def rank_candidates(machines, now, prefer="", copies_on=False):
 
     Order (docs/successor.md):
       1. Allowed (candidate_ineligible_reason == "")
-      2. Owner's preference (`prefer`)
+      2. The preferred machine (`prefer`)
       3. With copies on: has a usable copy
       4. More free disk room
       5. Name (deterministic tie-break)
@@ -417,13 +420,13 @@ def movable_services(homes):
 
 
 def effective_role(cfg, state_dir, me):
-    """Runtime role when Successor is armed, falling back to BOX_ROLE when off.
+    """Runtime role when Successor is armed (active), else BOX_ROLE: watching decides nothing.
 
     When Successor is armed, sharedbox.conf keeps BOX_ROLE=secondary everywhere so a boot rollback to an older
     generation that doesn't read authority.json always comes up safely as secondary.
     """
     mode = str(cfg.get("SUCCESSOR_MODE") or "off").strip().lower()
-    if mode not in ("watch", "active"):
+    if mode != "active":
         return "secondary" if str(cfg.get("BOX_ROLE") or "").strip().lower() == "secondary" else "primary"
     path = os.path.join(state_dir, AUTHORITY_REL)
     try:

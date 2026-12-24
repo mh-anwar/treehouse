@@ -31,7 +31,7 @@ RETIRED_AGENT_FILES = ["AGENTS.md"]
 
 def cmd_limits(a):
     if ME.pw_name not in sb.admin_users(CFG) or sb.registry().get("users", {}).get(ME.pw_name):
-        sys.exit("box limits: only the owner's own accounts set their limits here. To get more disk or memory, ask "
+        sys.exit("box limits: only the owner accounts set their limits here. To get more disk or memory, ask "
                  "the owner: box request \"more disk please, because ...\"")
     if a.what == "disk" and a.value:
         if not a.value.isdigit() or not 1 <= int(a.value) <= 100000:
@@ -70,7 +70,7 @@ def render_rules(notices=()):
     if ME.pw_name in sb.admin_users(CFG):
         invite = ("`box invite --email <their email> --note \"<who>\"` (lets that email through Cloudflare)"
                   if sb.public_mode(CFG) == "cloudflare" else "`box invite --note \"<who>\"` (`--json` for the link)")
-        extras.append(f"- This is the OWNER's account. Invite a friend: {invite}, then give the owner the message it "
+        extras.append(f"- This is the OWNER account. Invite a friend: {invite}, then give the owner the message it "
                       "prints. Friends and their requests: `box friends` (`box help friends`). The machine's own "
                       "efficiency: `box tune` (read-only; at setup, after updates, when it feels slow).")
     import sbbalance
@@ -145,7 +145,7 @@ def check_slots_text():
 
 
 def machines_text():
-    """`box help machines`: the owner's other machines, from BOXES (never hard-coded hosts or hardware)."""
+    """`box help machines`: the linked machines, from BOXES (never hard-coded hosts or hardware)."""
     others = [(n, ip) for n, ip in sb.boxes(CFG).items() if n != machine_name()]
     if not others:
         return "Right now it's the only one."
@@ -247,7 +247,7 @@ def sudo_mode():
         groups = {grp.getgrgid(g).gr_name for g in os.getgroups()}
     except (KeyError, OSError):
         groups = set()
-    # a sudoers.d grant (e.g. the owner's account) isn't a group: admins and the owner always ask sudo itself
+    # a sudoers.d grant (e.g. the owner account) isn't a group: admins and the owner always ask sudo itself
     trusted = ME.pw_name in sb.admin_users(CFG) or ME.pw_name == (getattr(sb.owner_account(CFG), "pw_name", ""))
     if not (groups & {"sudo", "wheel", "admin"} or trusted) or not shutil.which("sudo"):
         return "no"
@@ -322,7 +322,7 @@ TOPIC_LINES = {  # `box help`: one line per topic (a test checks every topic has
     "recovery": "(owner) machines that fix each other: startup fallback, alerts, recovery SSH",
     "docker": "Docker for your account",
     "hackathon": "hackathon mode: what changes while it's on",
-    "machines": "the owner's other machines, and when to move work there",
+    "machines": "the linked machines, and when to move work there",
     "projects": "the same project on all the user's machines",
     "workspaces": "agents whose project needs a database or an app, on another machine",
     "msg": "messages between people and their agents",
@@ -335,7 +335,7 @@ TOPIC_LINES = {  # `box help`: one line per topic (a test checks every topic has
     "problems": "problems on the machines, each handed to one agent thread that fixes it",
     "rules": "the rules every agent gets, and the user's own rules on all their machines",
     "settings": "everything on the dashboard, as commands",
-    "backup": "the hourly backup, and backing up to another of the owner's machines",
+    "backup": "the hourly backup, and backing up to another linked machine",
     "records": "everything about each machine and laptop, for the day one doesn't come back",
     "words": "the words treehouse uses with people",
     "commands": "every box command, one line each",

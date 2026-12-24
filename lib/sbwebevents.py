@@ -1,4 +1,4 @@
-"""The machine's activity log as sentences (lib/sharedbox-web): the owner's Activity tab and each person's own activity."""
+"""The machine's activity log as sentences (lib/sharedbox-web): the owner Activity tab and each person's own activity."""
 
 import html
 import re
@@ -117,6 +117,8 @@ EVENT_TEXT = {
     "emergency_standby": "{user} chose which machine writes to the owner when the main one is dead: {machine}",
     "drop_junk_removed": "an unexpected file in a request folder was removed",
     "fed_packages": "installed {packages} to match the other machines",
+    "successor_setup": "{user} registered the machines with the outside referee: {machines}",
+    "fed_settings": "settings now match {box}: {settings}",
     "fed_trust": "this machine now trusts {box}",
     "invite_revoked": "{user} cancelled an invite",
     "main_handed_over": "the main role moved to {to}",
@@ -184,7 +186,7 @@ EVENT_INTERNAL = {"msg"}
 
 
 def event_text(ev):
-    """One events.jsonl line as a plain sentence (owner's log, and each friend's own activity)."""
+    """One events.jsonl line as a plain sentence (owner account's log, and each friend's own activity)."""
     e = html.escape
     kind = str(ev.get("kind") or "?")
     if kind == "balance":

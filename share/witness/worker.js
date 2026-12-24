@@ -1,7 +1,8 @@
 // treehouse Successor witness: Cloudflare Worker + one SQLite-backed Durable Object.
 //
 // Stores ONLY one small authority record ({epoch, main, members, counter, boot_id, reply_token,
-// last_seen_ms, restart_until_ms}). Never stores chats, user names, or service secrets.
+// last_seen_ms, restart_until_ms}). Machines are coded ids (lib/sbwitness.py), never names. Never stores chats, user
+// names, or service secrets. /health is public and says only whether a record exists; /view needs a member's signature.
 // Machines authenticate with Ed25519 signatures — accepting BOTH OpenSSH `ssh-keygen -Y sign`
 // SSHSIG envelopes (namespace "treehouse-successor", matching sharedbox-successor) and raw 64-byte
 // base64 Ed25519 signatures. Replies are signed by the witness's own Ed25519 key.
@@ -218,10 +219,7 @@ export class SuccessorWitness {
       const auth = this._loadAuth();
       return this._signReply({
         ok: true,
-        epoch: auth ? auth.epoch : 0,
-        main: auth ? auth.main : "",
-        counter: auth ? auth.counter : 0,
-        members: auth ? auth.members : [],
+        ready: Boolean(auth),
       });
     }
     if (request.method !== "POST") {
@@ -279,6 +277,12 @@ export class SuccessorWitness {
       return new Response("bad signature", { status: 403 });
     }
 
+    if (url.pathname === "/view") {
+      const auth = this._loadAuth();
+      if (!auth) return this._signReply({ ok: false, error: "not initialised" });
+      return this._signReply({ ok: true, epoch: auth.epoch, main: auth.main, counter: auth.counter, members: auth.members });
+    }
+
     if (url.pathname === "/renew") {
       // Pre-compute token BEFORE synchronous read-check-write so no await yields the Durable Object event loop!
       const nextTok = await sha256Hex(`renew:${sender}:${crypto.randomUUID()}`);
@@ -290,7 +294,11 @@ export class SuccessorWitness {
       }
       const sameBoot = String(req.boot_id || "") === String(auth.boot_id || "");
       if (sameBoot && String(req.ack_token || "") !== String(auth.reply_token || "")) {
-        return this._signReply({ ok: false, error: "missing proof of previous reply", epoch: auth.epoch, main: auth.main, counter: auth.counter, members: auth.members });
+        // The last reply may have been lost. Echoing this new token proves the main machine hears replies again; until
+        // then the record doesn't count as renewed (counter and last_seen stay).
+        auth.reply_token = nextTok;
+        this._saveAuth(auth);
+        return this._signReply({ ok: false, error: "missing proof of previous reply", challenge: nextTok, epoch: auth.epoch, main: auth.main, counter: auth.counter, members: auth.members });
       }
       auth.counter += 1;
       auth.boot_id = String(req.boot_id || "");

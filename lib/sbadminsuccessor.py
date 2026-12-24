@@ -1,6 +1,7 @@
 """Root-side management for the Successor rule (`box successor`, docs/successor.md)."""
 
 import glob
+import json
 import os
 import subprocess
 import time
@@ -9,10 +10,11 @@ import sbcommon as sb
 import sbfed
 import sbfollow
 import sbsuccessor
-from sbadmincore import fed_me, fed_state, handover_state
+import sbunits
+import sbwitness
+from sbadmincore import FED_KEY, fed_me, fed_state, handover_state
 from sbadminmain import followed_primaries
 
-WITNESS_SIGNERS = "/etc/sharedbox/successor/witness_signers"
 CONF_REL = os.path.join("successor", "config.json")
 AUTH_PATH = os.path.join(sb.STATE_DIR, sbsuccessor.AUTHORITY_REL)
 CONF_PATH = os.path.join(sb.STATE_DIR, CONF_REL)
@@ -36,6 +38,109 @@ def _boot_id():
         return "unknown"
 
 
+UNIT = "sharedbox-successor.service"
+WATCH_NOW = "/run/sharedbox/successor-watch.json"
+WATCH_LOG = os.path.join(sb.STATE_DIR, "successor", "watch.jsonl")
+
+
+def _daemon(on):
+    if not os.path.isdir("/run/systemd/system"):
+        return
+    if on:
+        sbunits.enable([UNIT])
+        subprocess.run(["systemctl", "restart", UNIT], capture_output=True, check=False, timeout=30)   # reads the settings anew
+    else:
+        sbunits.disable([UNIT], now=True)
+
+
+def _watching(now):
+    """What the watch saw: {"last_s", "error", "would", "since"}: how often this machine would have taken over."""
+    cur = sb.read_json(WATCH_NOW, {}) or {}
+    would, since = 0, 0
+    try:
+        with open(WATCH_LOG) as f:
+            for line in f:
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue
+                since = since or int(e.get("ts") or 0)
+                would += e.get("event") == "would_takeover"
+    except OSError:
+        pass
+    return {"last_s": int(now - cur["ts"]) if cur.get("ts") else None, "error": str(cur.get("error") or ""),
+            "main": cur.get("main") or "", "would": would, "since": since}
+
+
+def witness_offer(cfg):
+    """For the main machine's roster: the witness, so the others trust the same one, and whether they watch with it."""
+    url, key = str(cfg.get("SUCCESSOR_WITNESS") or "").strip(), sbwitness.trusted_key()
+    if not url or not key:
+        return None
+    return {"url": url, "key": key, "watch": str(cfg.get("SUCCESSOR_MODE") or "off").strip().lower() == "watch"}
+
+
+def follow_witness(cfg, offer):
+    """A secondary uses the main machine's witness and watches when it does. Never arms anything: that is a command on each
+    machine, and an armed machine keeps what it has. Returns what changed."""
+    offer = sbwitness.clean_offer(offer)
+    mode = str(cfg.get("SUCCESSOR_MODE") or "off").strip().lower()
+    if mode == "active":
+        return []
+    if not offer:
+        if mode == "watch":
+            sb.set_config({"SUCCESSOR_MODE": "off"})
+            _daemon(False)
+            return ["the main machine has no referee any more: watching is off"]
+        return []
+    out, want = [], "watch" if offer["watch"] else "off"
+    if sbwitness.trusted_key() != offer["key"]:
+        sbwitness.write_signers(offer["key"])
+        out.append("trusts the main machine's referee now")
+    if (cfg.get("SUCCESSOR_WITNESS") or "") != offer["url"] or mode != want:
+        sb.set_config({"SUCCESSOR_WITNESS": offer["url"], "SUCCESSOR_MODE": want})
+        out.append("watches who would take over" if want == "watch" else "uses the main machine's referee; watching is off")
+    if out:
+        _daemon(want == "watch")
+    return out
+
+
+def successor_setup(cfg, req, by, me, boxes):
+    """`box successor setup [--witness URL]` on the main machine: a referee on Cloudflare (or the one at URL), trusted and with
+    every linked machine registered. Turns nothing on. Run again after adding a machine."""
+    if sbfed.role(cfg) != "primary":
+        return {"ok": False, "error": "Run this on the main machine."}
+    if len(boxes) < 2:
+        return {"ok": False, "error": "Link another machine first."}
+    keys = sbwitness.member_keys(me, boxes)
+    missing = sorted(set(boxes) - set(keys))
+    if missing:
+        return {"ok": False, "error": "These machines aren't trusted here yet: " + ", ".join(missing) + ". They are a few "
+                                      "minutes after being linked."}
+    url, c, token = str(req.get("witness") or "").strip(), None, ""
+    try:
+        if not url:
+            import secrets
+            c = sbwitness.cf_client(cfg)
+            url, token = sbwitness.cf_install(cfg, c), secrets.token_urlsafe(32)
+            sbwitness.cf_secret(cfg, c, token)
+        try:
+            names = sbwitness.setup(url, me, keys, _boot_id(), FED_KEY, token=token)
+        finally:
+            if c:
+                sbwitness.cf_secret(cfg, c, None)
+    except sbwitness.WitnessError as e:
+        lines = "" if c else ("\nIts allowed_signers file needs these lines:\n" + "\n".join(
+            sbfed.signer_line(sbwitness.member_id(k), k) for k in keys.values()))
+        return {"ok": False, "error": str(e) + lines}
+    except Exception as e:  # noqa: BLE001 - CFError and network errors carry a readable text
+        return {"ok": False, "error": str(e).splitlines()[0][:300]}
+    sb.set_config({"SUCCESSOR_WITNESS": url})
+    sb.log_event("successor_setup", by, machines=", ".join(names))
+    return {"ok": True, "witness": url, "message": f"The referee knows {len(names)} machines: {', '.join(names)}. Nothing is "
+                                                   "turned on. Next: box successor watch"}
+
+
 def successor_status(cfg):
     """Complete plain status of the Successor rule for CLI and dashboard."""
     boxes, me, now = sb.boxes(cfg), fed_me(cfg), time.time()
@@ -48,7 +153,7 @@ def successor_status(cfg):
     auth = sb.read_json(AUTH_PATH, {}) or {}
     role = sbsuccessor.effective_role(cfg, sb.STATE_DIR, me)
     mains = [me] if role == "primary" else followed_primaries(cfg, now)
-    main = auth.get("main") if mode in ("watch", "active") and auth.get("main") else (mains[0] if len(mains) == 1 else "")
+    main = auth.get("main") if mode == "active" and auth.get("main") else (mains[0] if len(mains) == 1 else "")
 
     docs = fed_state()["docs"]
     candidates = []
@@ -88,6 +193,7 @@ def successor_status(cfg):
         "moves": ["accounts", "invites", "website", "phone alerts", "role-following servers"],
         "stays": ([] if copies_on else ["T3 chats and projects (copies are off)"]),
         "role_locked": "BOX_ROLE" in sb.nix_settings(),
+        **({"watching": _watching(now)} if mode == "watch" else {}),
     }
 
 
@@ -101,7 +207,7 @@ def successor_test(cfg):
         issues.append("This machine's role is fixed in its NixOS settings and cannot move automatically.")
     if st["mode"] == "active" and not st["witness"]:
         issues.append("Automatic takeover requires an outside witness URL; without one only the manual button works.")
-    if not os.path.isfile(WITNESS_SIGNERS):
+    if not os.path.isfile(sbwitness.SIGNERS):
         issues.append("The trusted key of the outside witness is missing.")
     if not st["order"]:
         issues.append("No standby machine is currently eligible to take over.")
@@ -126,14 +232,26 @@ def successor_action(cfg, req, by):
         return successor_status(cfg)
     if op == "test":
         return successor_test(cfg)
+    if op == "setup":
+        return successor_setup(cfg, req, by, me, boxes)
     if op in ("watch", "on", "active"):
         if "BOX_ROLE" in sb.nix_settings():
             return {"ok": False, "error": "Remove BOX_ROLE from this machine's NixOS settings before arming Successor."}
         target_mode = "watch" if op == "watch" else "active"
         witness = str(req.get("witness") or cfg.get("SUCCESSOR_WITNESS") or "").strip()
+        if target_mode == "watch":
+            if not witness or not os.path.isfile(sbwitness.SIGNERS):
+                return {"ok": False, "error": "Set up the referee first: box successor setup"}
+            if str(cfg.get("SUCCESSOR_MODE") or "off") == "active":
+                return {"ok": False, "error": "Automatic takeover is on. Turn it off first: box successor off"}
+            sb.set_config({"SUCCESSOR_MODE": "watch", "SUCCESSOR_WITNESS": witness})
+            _daemon(True)
+            sb.log_event("successor_mode", by, mode="watch")
+            return {"ok": True, "mode": "watch", "message": "Watching only: nothing moves by itself. The other machines "
+                                                            "join in within a few minutes. box successor shows what it saw."}
         if target_mode == "active" and not witness:
             return {"ok": False, "error": "Automatic mode requires an outside witness (or use watch mode first)."}
-        if witness and not os.path.isfile(WITNESS_SIGNERS):
+        if witness and not os.path.isfile(sbwitness.SIGNERS):
             return {"ok": False, "error": "Install the trusted key of the outside witness before enabling it."}
         cur_role = sbfed.role(cfg)
         main_now = me if cur_role == "primary" else (followed_primaries(cfg, time.time()) or [""])[0]
@@ -152,22 +270,23 @@ def successor_action(cfg, req, by):
         if witness:
             updates["SUCCESSOR_WITNESS"] = witness
         sb.set_config(updates)
-        if os.path.isdir("/run/systemd/system"):
-            subprocess.run(["systemctl", "enable", "--now", "sharedbox-successor.service"],
-                           capture_output=True, check=False, timeout=15)
+        _daemon(True)
         sb.log_event("successor_mode", by, mode=target_mode)
         return {"ok": True, "mode": target_mode,
                 "message": f"Successor rule set to {target_mode}. Copies remain off until turned on separately."}
     if op == "off":
+        if str(cfg.get("SUCCESSOR_MODE") or "off") != "active":     # watching never touched the role
+            sb.set_config({"SUCCESSOR_MODE": "off"})
+            _daemon(False)
+            sb.log_event("successor_mode", by, mode="off")
+            return {"ok": True, "mode": "off", "message": "Successor rule is now off."}
         auth = sb.read_json(AUTH_PATH, {}) or {}
         restored_role = "primary" if auth.get("main") == me else "secondary"
         if "BOX_ROLE" not in sb.nix_settings():
             sb.set_config({"SUCCESSOR_MODE": "off", "BOX_ROLE": restored_role})
         else:
             sb.set_config({"SUCCESSOR_MODE": "off"})
-        if os.path.isdir("/run/systemd/system"):
-            subprocess.run(["systemctl", "disable", "--now", "sharedbox-successor.service"],
-                           capture_output=True, check=False, timeout=15)
+        _daemon(False)
         sb.log_event("successor_mode", by, mode="off")
         return {"ok": True, "mode": "off", "message": f"Successor rule is now off (this machine is {restored_role})."}
     if op == "witness":

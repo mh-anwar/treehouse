@@ -96,7 +96,7 @@ def power_status_here(cfg):
 
 def power_off_here(cfg, by, force=False, asker=""):
     """Tell the others this machine is being turned off on purpose (so nobody wakes it), then power off in a few
-    seconds, cleanly (systemd stops every service and account). Never reached without the owner's yes.
+    seconds, cleanly (systemd stops every service and account). Never reached without confirmation.
     asker: the machine that asked for this (it notes the hold itself once this answers). With other machines on and
     none of them told, it refuses (their net-guard would wake it within minutes) unless force."""
     me, now = fed_me(cfg), time.time()
@@ -139,7 +139,7 @@ def power_wake_here(cfg, args):
 
 
 def power_action(cfg, by, req):
-    """The owner's Turn on / Turn off (dashboard) and `box wake|shutdown|power` (admin drop). op: list | status |
+    """The owner Turn on / Turn off (dashboard) and `box wake|shutdown|power` (admin drop). op: list | status |
     off | wake; box: a name in BOXES."""
     op, box = str(req.get("op") or ""), str(req.get("box") or "").lower()
     boxes = sb.boxes(cfg)

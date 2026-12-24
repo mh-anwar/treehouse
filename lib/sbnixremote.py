@@ -1,4 +1,4 @@
-"""Nix builds run on whichever of the owner's machines has room (docs/nixos.md, "Nix builds on the other machines").
+"""Nix builds run on whichever linked machine has room (docs/nixos.md, "Nix builds on the other machines").
 
 Agents type `nix build` / `nix flake check` as always. The Nix daemon asks a build hook, once per derivation, whether
 another machine should build it; treehouse's hook (lib/sharedbox-nix-hook) answers with a look at every machine's load

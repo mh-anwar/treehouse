@@ -1,4 +1,4 @@
-"""Who uses what on this machine (lib/sharedbox-web): the live sampler and the owner's Usage page on the Tailscale
+"""Who uses what on this machine (lib/sharedbox-web): the live sampler and the owner Usage page on the Tailscale
 address, the Usage card, and Home's Activity."""
 
 import html

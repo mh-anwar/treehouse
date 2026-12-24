@@ -11,7 +11,7 @@ AI coding agents.
 | Install treehouse on a machine | [INSTALL.md](INSTALL.md), start to finish. The human only clicks links, types codes, or says yes. |
 | Use a machine that already runs treehouse | `box help` (the same text as [share/HELP.md](share/HELP.md)); the rules every agent there gets are [share/AGENTS.md](share/AGENTS.md). |
 | Link several machines | [docs/multibox.md](docs/multibox.md) |
-| Make the owner's own laptop faster | [docs/laptop.md](docs/laptop.md) (suggest, change only after a yes; add what you learn) |
+| Make a personal laptop faster | [docs/laptop.md](docs/laptop.md) (suggest, change only after a yes; add what you learn) |
 | Change treehouse itself | The rest of this file. |
 
 ## Something in treehouse is broken: report it
@@ -59,7 +59,7 @@ are in CONTRIBUTING.md.
   (`--state-only`, at boot and after every switch); units, packages and the network are in `nix/` (docs/nixos.md).
 - Friends' T3 Code: `sb-t3.socket` holds their T3 port (first of their block) and starts T3 on the first connection;
   T3 listens on the block's last port on the same Tailscale IP (never loopback: T3 then revokes pairings and
-  Connect). The owner's T3 runs the same way (OWNER_T3_PORT, default 3773, held by the socket) once the tick has
+  Connect). The owner T3 runs the same way (OWNER_T3_PORT, default 3773, held by the socket) once the tick has
   moved it off T3's own `t3code.service`. `sharedbox-janitor tick` (every 10 min) runs `box _t3-tick` as each of
   those accounts: restarts T3 onto the box's version (T3_CHANNEL, stable by default; /etc/t3code/policy.json makes
   T3 refuse nightlies) once nothing has run in it for T3_RESTART_QUIET_MIN, puts it to sleep after
@@ -118,13 +118,15 @@ Every treehouse box should feel fast even when everyone is busy, and what one bo
   account names, people's names, friends, hardware, or project names from the machine you're on, in code,
   comments, tests, docs, commits or PRs. Use made-up examples: boxes `birchbox`/`oakbox`, people `alice`/`bob`/
   `ada`, IPs `100.64.0.x`, domain `example.net`. Design notes describe the general case ("a slower box on
-  Wi-Fi"), not the owner's current setup.
+  Wi-Fi"), not a specific installation.
 - PR descriptions are the record future agents search: what changed (a before -> after table for UI), why, what
   was removed, how it was tested, known limits. State each decision with its technical or product reason. Never
-  attribute it to a person ("the owner wanted", "owner's choice", "as requested", "per the owner") in PRs,
-  commits or code comments, and never quote anyone's prompts.
+  attribute it to a person ("as requested", "per X") in PRs, commits or code comments, and never quote anyone's prompts.
+- **Neutral wording** everywhere in this repo, PRs and commits included. The owner is an account type, not a person to
+  talk about: write "the owner account", "the owner dashboard", "linked machines", "shared settings", never the
+  possessive form (tests/test_ui_lint.py checks the files).
 - The agent account has no sudo; never ask for root. To deploy: a release tagged `nixos-vX.Y.Z` (made by a person,
-  CONTRIBUTING.md), then `box friends update` (or the owner's "Update treehouse" button). It moves the `treehouse`
+  CONTRIBUTING.md), then `box friends update` (or the owner "Update treehouse" button). It moves the `treehouse`
   input of `/etc/nixos` to that release and runs `treehouse-switch`; check `/var/lib/sharedbox/update.json`.
   Every machine also does this by itself each night (~02:30, `sharedbox-update --auto`, AUTO_UPDATE): only forward,
   and a version that doesn't come up healthy is switched back. So a stable release ships to every machine the next

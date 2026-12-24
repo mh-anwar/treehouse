@@ -1,4 +1,4 @@
-"""T3 Code on one release channel, idle restarts onto the box's version, sleep, and the owner's move off T3's own
+"""T3 Code on one release channel, idle restarts onto the box's version, sleep, and the owner T3's move off T3's own
 t3code.service (`box _t3-tick`, the janitor tick's t3 pass, the Machines card's version line).
 Stdlib only: a synthetic T3 database, fake /proc/net/tcp, every systemctl call recorded instead of run.
     python3 -m unittest tests.test_t3_idle -v"""
@@ -338,7 +338,7 @@ class Tick(unittest.TestCase):
         out = self.tick()
         self.assertEqual(out["action"], "move-failed")
         self.assertIn("didn't start", out["why"])
-        self.now += 600  # each try restarts the owner's T3: not again every tick
+        self.now += 600  # each try restarts the owner T3: not again every tick
         out = self.tick()
         self.assertEqual(out["action"], "")
         self.assertIn("trying again later", out["why"])
@@ -427,7 +427,7 @@ class JanitorPass(unittest.TestCase):
 
 
 class OwnerChange(unittest.TestCase):
-    """The owner account changed on this machine: the old owner's sb-t3 gives the owner's T3 port up (data kept),
+    """The owner account changed on this machine: the old owner account's sb-t3 gives the owner T3 port up (data kept),
     and comes back if the account is the owner again."""
 
     sctl, tick = Tick.sctl, Tick.tick

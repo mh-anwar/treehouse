@@ -82,7 +82,7 @@ DEFAULTS = {
     # web dashboard + join page; "tailscale" = bind to this box's tailscale IPv4
     "WEB_BIND": "tailscale",
     "WEB_PORT": "8090",
-    # the owner's other treehouse boxes on this tailnet, "name=tailscale-ip ..." (same line on every box)
+    # the linked boxes on this tailnet, "name=tailscale-ip ..." (same line on every box)
     "BOXES": "",
     # primary: accounts are made here (invites, public site). secondary: copies the primary's accounts (same
     # uid, limits, keys) every 5 minutes, refuses invites (sharedbox-admin fed-sync; docs/multibox.md)
@@ -96,12 +96,12 @@ DEFAULTS = {
     # per-friend port block: PORT_BASE + index*PORT_BLOCK .. +PORT_BLOCK-1
     "PORT_BASE": "20000",
     "PORT_BLOCK": "100",
-    # per-user resource limits (systemd slice properties). The same for everyone, the owner's accounts included:
+    # per-user resource limits (systemd slice properties). The same for everyone, the owner accounts included:
     # no CPU cap (CPUWeight shares CPU fairly when several people want it at once). Memory is dynamic:
     # MEMORY_LOW is each account's guaranteed share (the kernel takes memory back from whoever is above theirs
     # first), MEMORY_MAX=auto lets anyone use the whole box minus MEMORY_RESERVE while nobody else needs it.
     # No soft limit (MEMORY_HIGH=infinity): a soft limit stalls an account that reaches it instead of freeing
-    # memory, which froze the owner's account for 20 minutes on 2026-11-20. When memory really runs out,
+    # memory, which froze the owner account for 20 minutes on 2026-11-20. When memory really runs out,
     # systemd-oomd stops the cgroup causing it (OOM_PRESSURE_LIMIT for OOM_PRESSURE_SECONDS).
     # Changing them: sudo sharedbox-admin reapply
     "CPU_WEIGHT": "100",
@@ -158,7 +158,7 @@ DEFAULTS = {
     # actionlint, typos); 0 = skip
     "TOOLS_MODERN": "1",
     "ANDROID_SDK_ROOT": "/opt/android-sdk",
-    # the request agent (lib/sbreqagent.py): a headless Claude, run as the owner's account with read-only tools,
+    # the request agent (lib/sbreqagent.py): a headless Claude, run as the owner account with read-only tools,
     # decides every free-text request: does it, says it's already done,
     # declines it, or asks the owner. Root runs what it asks for only after a fixed blocklist, in a locked-down
     # unit. At most REQUEST_AGENT_DAILY reviews a day; past that, or when it can't run, the owner is emailed.
@@ -182,11 +182,11 @@ DEFAULTS = {
     # when there is something in it). The NixOS module defaults to quiet (docs/nixos.md section 5).
     "NOTIFY": "all",
     "DIGEST_TIME": "09",
-    # on: health alerts, notes agents keep leaving (`box issue`) and the owner's servers that keep failing go to one
+    # on: health alerts, notes agents keep leaving (`box issue`) and the owner account's servers that keep failing go to one
     # agent thread per problem (lib/sbproblems.py, `box problems`); the owner gets only emergencies and decisions, no
     # reports and no digest. The same on every linked machine.
     "PROBLEM_AGENT": "off",
-    # the machine that can reach the owner's phone when the main one is dead (lib/sbemergency.py): it gets a copy of the
+    # the machine that can reach the owner by phone when the main one is dead (lib/sbemergency.py): it gets a copy of the
     # Telegram bot's token. Empty: none. Set on the main machine (`box problems standby NAME`).
     "EMERGENCY_STANDBY": "",
     "MAIL_FROM": "",
@@ -223,14 +223,14 @@ DEFAULTS = {
     "CF_OWNER_EMAILS": "",
     # most emails allowed through Cloudflare Access (Zero Trust Free = 50 users; stay well under, never pay)
     "CF_SEAT_LIMIT": "40",
-    # port of the owner's own T3 Code on GATE_BACKEND_HOST; set it to let CF_OWNER_EMAILS open it on the public site
+    # port of the owner T3 Code on GATE_BACKEND_HOST; set it to let CF_OWNER_EMAILS open it on the public site
     "OWNER_T3_PORT": "",
-    # another T3 of the owner's account for the public site to open and sign in to instead: its port and its home folder,
+    # another T3 of the owner account for the public site to open and sign in to instead: its port and its home folder,
     # "3775 /home/old" (a T3 that moved here from another machine). The one on OWNER_T3_PORT stays as it is. Empty: that one
     "OWNER_SITE_T3": "",
-    # this machine's checkout of treehouse, if it has one: where the owner's crash fixer works (lib/sbcrash.py)
+    # this machine's checkout of treehouse, if it has one: where the owner account's crash fixer works (lib/sbcrash.py)
     "UPDATE_SOURCE": "",
-    # every night ~02:30 the newest release on GitHub when it is newer (lib/sharedbox-update). 0 = only the owner's
+    # every night ~02:30 the newest release on GitHub when it is newer (lib/sharedbox-update). 0 = only the owner dashboard's
     # "Update treehouse" button. UPDATE_FOLLOW=nightly: the nightly test releases of main too
     "AUTO_UPDATE": "1",
     # automatic backups (lib/sbbackupauto.py). Empty = nobody chose, the same as off: a machine from before this
@@ -241,7 +241,7 @@ DEFAULTS = {
     # same site as everyone's T3 Code a malicious script there could act as whoever opens it. Tailnet links only.
     "SHARED_PUBLIC_LINKS": "no",
     "OWNER_T3_USER": "",   # account that runs that T3 (default: the first ADMIN_USERS)
-    # T3 Code release channel for every account on this box (the owner's too): stable = npm's `latest` release, and
+    # T3 Code release channel for every account on this box (the owner account too): stable = npm's `latest` release, and
     # /etc/t3code/policy.json makes T3 refuse nightly/preview builds (the desktop app's "update server" included);
     # nightly = npm's `nightly` tag. A new version reaches a running T3 when it restarts while idle (below).
     "T3_CHANNEL": "stable",
@@ -274,7 +274,7 @@ DEFAULTS = {
     "ROUTE_CHECKS": "pure test",
     # a T3 on an older version than the box's restarts once nothing has run in it for this many minutes
     "T3_RESTART_QUIET_MIN": "20",
-    # the owner's T3 under `box t3`: sb-t3.socket holds the public port (OWNER_T3_PORT, else 3773) and T3 itself
+    # the owner T3 under `box t3`: sb-t3.socket holds the public port (OWNER_T3_PORT, else 3773) and T3 itself
     # listens on this one (empty = the public port + 1)
     "OWNER_T3_INNER_PORT": "",
     "CF_TOKEN_FILE": "/etc/sharedbox/cloudflare-token",
@@ -284,7 +284,7 @@ DEFAULTS = {
     # `sharedbox-admin cloudflare setup|ssh`; set SSH_HOST before that to pick the hostname, or "off".
     "SSH_HOST": "",
     "CF_SSH_APP_ID": "",
-    # Telegram bot (sbtelegram.py): the token from @BotFather; set it on the owner's dashboard or with
+    # Telegram bot (sbtelegram.py): the token from @BotFather; set it on the owner dashboard or with
     # `sharedbox-admin telegram setup` (reads it from stdin)
     "TELEGRAM_TOKEN_FILE": "/etc/sharedbox/telegram-token",
     # group-owned shared servers (box shared): code in SHARED_DIR/NAME, every friend and admin may edit and
@@ -410,7 +410,7 @@ HACKATHON_RETRY_HOURS = 24   # after hackathon mode, a paused server whose start
 
 def hackathon_candidates(cfg):
     """Root: [{"user", "name", "about"}] of the `box serve` servers hackathon mode would pause (their owner allowed it,
-    not keep running), for the owner's Settings tab, before they turn it on."""
+    not keep running), for the owner Settings tab, before they turn it on."""
     out = []
     for user, (uid, _rec) in sorted(limited_accounts(cfg).items()):
         try:
@@ -468,7 +468,7 @@ def hackathon_servers(cfg, active):
         return f"paused {n} server{'s' if n != 1 else ''}" if n else ""
     # A start that failed stays here and the next tick tries it again (hackathon_reconcile), for up to
     # HACKATHON_RETRY_HOURS. A server removed since (`box serve rm`: its unit file is gone), one its owner stopped
-    # since (`box serve stop` disables it) or an account that's gone is dropped: the owner's choice stands.
+    # since (`box serve stop` disables it) or an account that's gone is dropped: a deliberate stop stands.
     left, now = {}, int(time.time())
     since = st.get("retry_since") if isinstance(st.get("retry_since"), int) else now
     give_up = now - since >= HACKATHON_RETRY_HOURS * 3600
@@ -533,7 +533,7 @@ def t3_channel(cfg):
 
 def t3_policy(cfg):
     """T3's managed policy document (schemaVersion 1). Only `limits.updates` is set: with allowNightly false every
-    T3 on the box (the owner's desktop app asking the server to update included) refuses nightly/preview builds.
+    T3 on the box (the owner desktop app asking the server to update included) refuses nightly/preview builds.
     Nothing else changes; T3 shows "Managed by <brand>" next to updates."""
     doc = {"schemaVersion": 1, "organization": brand(cfg),
            "limits": {"updates": {"mode": "auto", "allowNightly": t3_channel(cfg) == "nightly"}}}
@@ -1422,7 +1422,7 @@ def tailscale_status():
 
 
 def t3_https_port(port):
-    """The https port Tailscale serves an account's T3 on (`tailscale serve`, janitor tick): the owner's 3773 ->
+    """The https port Tailscale serves an account's T3 on (`tailscale serve`, janitor tick): the owner T3's 3773 ->
     13773, a friend's 20000+ block -> 40000+ (clear of every friend block). The T3 app and T3's links between
     machines refuse plain http to a bare 100.x address, and a browser on an https page can't fetch http at all."""
     return port + 10000 if port < 10000 else port + 20000
@@ -1526,7 +1526,7 @@ def owner_emails(cfg):
 
 
 def owner_account(cfg):
-    """The owner's own Linux account (OWNER_T3_USER, default the first ADMIN_USERS) as a pwd entry, else None.
+    """The owner account (OWNER_T3_USER, default the first ADMIN_USERS) as a pwd entry, else None.
     CF_OWNER_EMAILS act as this account on the public site (their T3 Code and their /_box/me page)."""
     name = (cfg.get("OWNER_T3_USER") or "").strip() or next(iter(admin_users(cfg)), "")
     try:
@@ -1682,7 +1682,7 @@ def _write_nix_block(path, fixed):
 
 def owner_site_t3(cfg):
     """(port, home) of the T3 the public site opens for the owner: what OWNER_SITE_T3 names, else (OWNER_T3_PORT, None). (None, None)
-    when the owner's T3 isn't on this machine's site. Who makes a sign-in for it checks the folder's owner (sbadminportal.py)."""
+    when the owner T3 isn't on this machine's site. Who makes a sign-in for it checks the folder's owner (sbadminportal.py)."""
     own = str(cfg.get("OWNER_T3_PORT") or "").strip()
     if not own.isdigit():
         return None, None
@@ -1869,10 +1869,10 @@ def validate_pubkey(key):
     return norm, None
 
 
-# ---------- equal limits for every account, the owner's included ----------
+# ---------- equal limits for every account, the owner account included ----------
 
 def limited_accounts(cfg):
-    """{name: (uid, registry record or None)}: every friend plus the owner's own accounts (ADMIN_USERS,
+    """{name: (uid, registry record or None)}: every friend plus the owner accounts (ADMIN_USERS,
     OWNER_T3_USER). All of them get the same slice limits."""
     out = {n: (r["uid"], r) for n, r in friend_users().items()}
     names = set(admin_users(cfg))

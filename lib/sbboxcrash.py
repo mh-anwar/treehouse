@@ -34,7 +34,7 @@ def trouble_prompt(alerts, here, names):
     """The agent's message. Only fields checked against fixed lists go in (what happened, which machine, when):
     an alert's own words can come from another machine, and this agent has sudo, so they are never pasted here.
     The agent reads the details itself, as data."""
-    parts = [f"Treehouse's remote recovery on {here} reports trouble with the owner's machines. The owner never "
+    parts = [f"Treehouse's remote recovery on {here} reports trouble with the linked machines. The owner never "
              "goes to a machine: fix it from here. Tools (this account has sudo): `sudo sharedbox-recovery status` "
              "(this machine), `sudo sharedbox-recovery probe NAME` (every path to another machine: Tailscale, LAN, "
              "link-local, recovery SSH, startup-image rescue), `sudo sharedbox-recovery ssh NAME [command]` (a root "
@@ -57,7 +57,7 @@ def trouble_prompt(alerts, here, names):
 
 
 def machine_trouble(now=None):
-    """The owner's tick (and root, right after an alert): new remote-recovery alerts go to one standing T3 thread
+    """The owner account's tick (and root, right after an alert): new remote-recovery alerts go to one standing T3 thread
     on this machine when its T3 has the treehouse source as a project. -> {"ok", "sent"}"""
     now = now or time.time()
     if not is_t3_owner():
@@ -182,7 +182,7 @@ def crash_thread(state, src):
 
 
 def crash_tick(now=None):
-    """The owner's tick. On the machine that fixes (the main machine, when treehouse's source checkout is a T3
+    """The owner account's tick. On the machine that fixes (the main machine, when treehouse's source checkout is a T3
     project there): gather this machine's crashes and every other machine's (`_portal crash-list`), then hand the
     next one to the one crash thread. Anywhere else nothing: that machine fetches these. Returns what it did, for
     `box crash`."""
@@ -318,7 +318,7 @@ def crash_link_view(state):
 
 
 def crash_link_keep(links):
-    """Keep the fixing machine's word on T3 link incidents in this (the owner's) account; root's tick reads it."""
+    """Keep the fixing machine's word on T3 link incidents in this (the owner) account; root's tick reads it."""
     import sblinkfix
     clean = {}
     for k, v in list(links.items())[:500]:

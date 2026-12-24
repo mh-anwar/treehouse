@@ -56,6 +56,13 @@ NAME_RE = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
 STATUSES = ("active", "suspended")
 LIMIT_KEYS = ("CPU_WEIGHT", "IO_WEIGHT", "MEMORY_LOW", "MEMORY_HIGH", "MEMORY_MAX", "MEMORY_SWAP_MAX", "TASKS_MAX",
               "DISK_BUDGET_GB")
+# Settings meant to be the same on every linked machine (docs/multibox.md, "The same settings everywhere"). What belongs to one machine
+# stays out: its role, addresses, sign-ins, memory and folders.
+SHARED_SETTINGS = ("AUTO_UPDATE", "BACKUP_AUTO", "DISK_BUDGET_GB", "JANITOR_MODE", "JOIN_MODE", "NOTIFY", "PROBLEM_AGENT",
+                   "REBOOT_TIME", "SCHEDULED_REBOOT_DAYS", "T3_IDLE_STOP_HOURS", "TASKS_MAX", "TUNE_CPU_MITIGATIONS",
+                   "UPDATE_REBOOT")
+NIX_ONLY = {"TUNE_CPU_MITIGATIONS": "services.treehouse.machine.cpuMitigations"}     # needs a new system version and a restart
+SETTING_RE = re.compile(r"[A-Za-z0-9 ._:/@,+%=-]{0,64}")
 class _DirectOpener:
     """urllib straight to the tailnet, never a proxy. Built at the first request, not at import: building it loads
     the TLS CA bundle (~12 ms of CPU), which every per-minute timer that only imports this module paid on each run."""
@@ -73,12 +80,12 @@ _OPENER = _DirectOpener()
 def role(cfg, state_dir=None, me=None):
     """primary (default; makes accounts) | secondary (copies them from the primary).
 
-    When the Successor rule is armed (`SUCCESSOR_MODE` is watch or active), consults runtime `authority.json`
+    When the Successor rule is armed (`SUCCESSOR_MODE` is active), consults runtime `authority.json`
     so a boot rollback to an older generation (which reads only BOX_ROLE=secondary) always comes up safely as
     secondary while the armed fleet follows the current witness-backed primary.
     """
     mode = str(cfg.get("SUCCESSOR_MODE") or "off").strip().lower()
-    if mode in ("watch", "active"):
+    if mode == "active":
         import sbcommon as sb
         import sbsuccessor
         sd = state_dir if state_dir is not None else sb.STATE_DIR
@@ -148,7 +155,7 @@ def own_keys(authorized_text):
 
 def build_roster(box, box_role, users, serial, now, host_key="", power=None, holds=None,
                  handover=None, public=False, record=None, record_sha="", recovery=None, maintenance=None,
-                 maintenance_for=None, nix=None):
+                 maintenance_for=None, nix=None, settings=None, witness=None):
     """users: {name: {uid, status, home, limits, keys}}. Keys are cleaned here; bad entries dropped.
     power: this machine's wired ports and LANs (sbpower.self_report), so the others can turn it on after it's off;
     holds: {box: {at, by}} machines turned off on purpose, so a machine that was off at the time learns it too.
@@ -164,7 +171,9 @@ def build_roster(box, box_role, users, serial, now, host_key="", power=None, hol
     maintenance: this machine's planned-maintenance mark ({at, until, why, cleared}; sbrecovery.clean_mark), so the
     others don't alert about it, wake it or wait for it, even the ones that were off when it was set.
     maintenance_for: {machine: mark} marks set here for other machines that can't announce one themselves.
-    nix: this machine's public key and build features for Nix builds across machines (sbnixremote.offer)."""
+    nix: this machine's public key and build features for Nix builds across machines (sbnixremote.offer).
+    witness: on the main machine, the outside witness the others use too (sbwitness.clean_offer).
+    settings: on the main machine, the shared settings the others compare theirs with (shared_settings)."""
     out = {}
     for name, u in sorted(users.items()):
         if not NAME_RE.fullmatch(name) or not isinstance(u.get("uid"), int):
@@ -204,6 +213,13 @@ def build_roster(box, box_role, users, serial, now, host_key="", power=None, hol
             doc["maintenance_for"] = {n: m for n, m in marks.items() if m}
     if nix:
         doc["nix"] = nix
+    if witness and box_role == "primary":
+        import sbwitness
+        offer = sbwitness.clean_offer(witness)
+        if offer:
+            doc["witness"] = offer
+    if settings and box_role == "primary":
+        doc["settings"] = clean_settings(settings)
     if public:  # the tunnel id it runs (True when it doesn't know it)
         doc["public"] = public if isinstance(public, str) and re.fullmatch(r"[A-Za-z0-9-]{1,64}", public) else True
     if isinstance(record_sha, str) and re.fullmatch(r"[0-9a-f]{64}", record_sha):
@@ -238,6 +254,38 @@ def check_roster(doc, peer, last_serial, now):
 
 def fresh(doc, now):
     return isinstance(doc, dict) and now - int(doc.get("ts") or 0) <= MAX_AGE
+
+
+def clean_settings(d):
+    """Only the shared keys, with values sharedbox.conf can hold."""
+    return {k: str(d[k]) for k in SHARED_SETTINGS if isinstance(d, dict) and isinstance(d.get(k), (str, int))
+            and SETTING_RE.fullmatch(str(d[k]))}
+
+
+def shared_settings(cfg, cmdline=None):
+    """This machine's values of the shared settings, defaults included: an older sharedbox.conf leaves out what a newer
+    template sets. The CPU protections are read from the running system: on NixOS the conf line decides nothing."""
+    if cmdline is None:
+        try:
+            with open("/proc/cmdline") as f:
+                cmdline = f.read()
+        except OSError:
+            cmdline = ""
+    out = {k: str(cfg[k]) for k in SHARED_SETTINGS if cfg.get(k) is not None}
+    out["TUNE_CPU_MITIGATIONS"] = "off" if "mitigations=off" in cmdline.split() else "auto"
+    return clean_settings(out)
+
+
+def settings_drift(mine, theirs, own=""):
+    """{key: [here, on the main machine]} for shared settings that differ. own: SETTINGS_OWN, the keys this machine keeps for itself.
+    An empty value and "off" are the same choice for a switch."""
+    keep = set(re.split(r"[\s,]+", str(own or "")))
+    same = {"": "off", "0": "off", "no": "off", "false": "off", "1": "on", "yes": "on", "true": "on"}
+
+    def norm(k, v):
+        return same.get(v.lower(), v) if k in ("AUTO_UPDATE", "BACKUP_AUTO", "PROBLEM_AGENT") else v
+    return {k: [mine.get(k, ""), v] for k, v in clean_settings(theirs).items()
+            if k not in keep and norm(k, mine.get(k, "")) != norm(k, v)}
 
 
 def plan_accounts(upstream, local, passwd, uid_lo, uid_hi, peers=None):

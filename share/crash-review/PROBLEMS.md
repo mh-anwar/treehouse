@@ -5,7 +5,7 @@ version: 2
 # Problem rules
 
 Shipped with treehouse (share/crash-review/, copied to `~/.local/share/treehouse/crash-review/`). For the agent whose
-thread is titled `Fixing: ...`: treehouse noticed a problem on one or more of the owner's machines and gave it to you
+thread is titled `Fixing: ...`: treehouse noticed a problem on one or more linked machines and gave it to you
 instead of sending the owner a message. The owner reads almost nothing, so finish it yourself.
 
 ## What you get
@@ -27,11 +27,11 @@ You may:
 - repair a machine's own settings when you can undo it. First write the undo into `<folder>/report.md` (the old value, a
   copy of the file, or the command that goes back), then change it, then check that it worked. Undo it if it didn't;
 - free space only with treehouse's own cleanup (`box clean`), which clears only what rebuilds itself;
-- start a server of the owner's that failed (`box serve` on its machine), after you know why it failed.
+- start a server of the owner account that failed (`box serve` on its machine), after you know why it failed.
 
 You never:
 - delete data: files, databases, volumes, backups, branches, logs, archives;
-- stop, pause or remove the owner's servers, databases or containers;
+- stop, pause or remove the owner account's servers, databases or containers;
 - touch a friend's account, files, servers or projects, or read their projects;
 - change sign-ins, keys, passwords, tokens, who may get in, SSH, the network or the firewall;
 - buy anything, or change a plan or a limit that could cost money;
@@ -52,13 +52,13 @@ You never:
 4. Security findings (`kind: security`): `sudo sharedbox-health audit --quick` shows them again. One finding is one cause,
    however many files it names. A real one: close it (file permissions, a setting), undo written down first. A false
    alarm, or one nobody has to act on: fix the check in treehouse (`lib/sbaudit.py`), so it isn't reported any more.
-   Keys, passwords and who may get in are the owner's: ask.
+   Keys, passwords and who may get in are for the owner to decide: ask.
 5. Treehouse's own fault, or something every treehouse machine would have: fix it in the repo as RULES.md (next to this
    file) steps 5 and 6 say: a new worktree, its checks, a pull request signed as a self-heal with
    `Self-healed: <key>`. The repo is public: no machine names, IPs, accounts or people's names in it, and nothing copied
    from the evidence that could hold them. Never merge, never deploy.
 6. Only this machine's setup: repair it, with the undo written down first.
-7. Something in the owner's own project: don't change the project. Say what is wrong in the report, result `not-ours`.
+7. Something in a project of the owner account: don't change the project. Say what is wrong in the report, result `not-ours`.
 
 ## When only a person can decide: ask at once
 

@@ -24,12 +24,13 @@ import sbcommon as sb  # noqa: E402
 import sbfed  # noqa: E402
 import sbfollow  # noqa: E402
 import sbsuccessor  # noqa: E402
+import sbwitness  # noqa: E402
 
-NAMESPACE = "treehouse-successor"
 PROBE_FILE = os.path.join(sb.STATE_DIR, "successor", ".write-probe")
 WATCH_LOG = os.path.join(sb.STATE_DIR, "successor", "watch.jsonl")
 RUNTIME_STATE = "/run/sharedbox/successor-runtime.json"   # tmpfs: survives daemon restart, clears on reboot
-WITNESS_SIGNERS = "/etc/sharedbox/successor/witness_signers"
+WATCH_NOW = "/run/sharedbox/successor-watch.json"   # what `box successor` shows while watching
+WATCH_LOG_MAX = 1 << 20
 MOVABLE_SYSTEM_UNITS = ("sharedbox-cloudflared.service", "sharedbox-telegram.service")
 RANK_STAGGER_S = 30.0
 
@@ -184,29 +185,13 @@ def _promote_movable_services():
                        capture_output=True, check=False, timeout=30)
 
 
-def _decode_witness_reply(outer, witness_signers=WITNESS_SIGNERS):
-    if not witness_signers or not os.path.isfile(witness_signers):
-        raise ValueError("no trusted witness key installed")
-    if not isinstance(outer, dict) or not isinstance(outer.get("doc"), str) or not isinstance(outer.get("sig"), str):
-        raise ValueError("missing signed witness reply")
-    if not sbfed.verify(outer["doc"].encode(), outer["sig"], witness_signers, "witness", namespace=NAMESPACE):
-        raise ValueError("witness reply signature failed")
-    return json.loads(outer["doc"])
-
-
-def _witness_post(url, path, sender, payload, key_path, timeout=10, witness_signers=WITNESS_SIGNERS):
-    wire = sbfed.wire(payload, key_path, namespace=NAMESPACE) if key_path and os.path.exists(key_path) else {
-        "doc": json.dumps(payload, sort_keys=True), "sig": ""}
-    body = json.dumps({"sender": sender, **wire}).encode()
-    req = urllib.request.Request(url.rstrip("/") + path, data=body,
-                                 headers={"Content-Type": "application/json"}, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        outer = json.loads(r.read(65536))
-    return _decode_witness_reply(outer, witness_signers=witness_signers)
+_decode_witness_reply = sbwitness.decode
 
 
 def _watch_log(entry):
     os.makedirs(os.path.dirname(WATCH_LOG), mode=0o700, exist_ok=True)
+    if os.path.exists(WATCH_LOG) and os.path.getsize(WATCH_LOG) > WATCH_LOG_MAX:
+        os.replace(WATCH_LOG, WATCH_LOG + ".1")
     with open(WATCH_LOG, "a") as f:
         f.write(json.dumps(entry, sort_keys=True) + "\n")
 
@@ -224,6 +209,28 @@ def _rank_extra_wait(cfg, me):
         return 0.0
 
 
+def watch_pass(node, send, seen, clock=None, extra_wait=None, log=_watch_log):
+    """One look in watch mode. The main machine reports in at the witness, which moves nothing; the others only note when they
+    would have taken over. No service, setting, lease or role changes. seen: what was logged already."""
+    clock = clock or boottime
+    view = send("/view", {})
+    node.sync_view(view, clock())
+    if node.main == node.name:
+        sent, rep = sbwitness.renew(node, send, clock)
+        if rep.get("ok"):
+            node.last_ack_token = str(rep.get("reply_token") or "")
+            node.sync_view(rep, clock())
+        elif seen.get("refused") != rep.get("error"):
+            log({"ts": int(time.time()), "event": "renewal_refused", "error": str(rep.get("error"))[:160]})
+        seen["refused"] = "" if rep.get("ok") else rep.get("error")
+    elif extra_wait is not None and node.candidate_ready(clock()) and node.observed_wait(clock()) >= node.wait_s + extra_wait:
+        if seen.get("would") != node.obs_key:       # once per silence
+            seen["would"] = node.obs_key
+            log({"ts": int(time.time()), "event": "would_takeover", "from": node.main, "epoch": node.epoch,
+                 "observed_wait_s": round(node.observed_wait(clock()), 1)})
+    return {"ts": int(time.time()), "main": node.main, "silent_s": round(node.observed_wait(clock())), "error": ""}
+
+
 def cmd_run(a):
     cfg = sb.load_config()
     mode = str(cfg.get("SUCCESSOR_MODE") or "off").strip().lower()
@@ -235,37 +242,30 @@ def cmd_run(a):
     boxes = sb.boxes(cfg)
     me = sbfed.self_name(boxes, "", os.uname().nodename)
     key_path = os.path.join(sbfed.FED_ETC, "box_ed25519")
+
+    def send(path, payload):
+        keys = sbwitness.member_keys(me, boxes)
+        return sbwitness.named(sbwitness.post(witness_url, path, sbwitness.member_id(keys.get(me)), payload, key_path), keys)
     # CLOCK_BOOTTIME is already seconds since kernel boot, so boot_mono is 0.0 (not daemon restart time).
     node = sbsuccessor.NodeState(me, boot_id(), 0.0, permit_s=permit_s, stop_s=stop_s, wait_s=wait_s)
     auth_path = os.path.join(sb.STATE_DIR, sbsuccessor.AUTHORITY_REL)
     auth = sb.read_json(auth_path, {}) or {}
-    if isinstance(auth, dict) and auth.get("epoch"):
+    if mode == "active" and isinstance(auth, dict) and auth.get("epoch"):
         node.sync_view(auth, boottime())
     _load_runtime(node)
     held_permit = node.permit_until_mono > 0
+    seen = {}
 
     while True:
         if witness_url:
             try:
                 if mode == "watch":
-                    # Watch mode is strictly read-only: NEVER POST to /renew or /takeover!
-                    with urllib.request.urlopen(witness_url.rstrip("/") + "/health", timeout=10) as r:
-                        outer = json.loads(r.read(65536))
-                    view = _decode_witness_reply(outer)
-                    node.sync_view(view, boottime())
-                    if node.main == me:
-                        _watch_log({"ts": int(time.time()), "event": "would_renew", "epoch": node.epoch})
-                    else:
-                        extra_wait = _rank_extra_wait(cfg, me)
-                        if extra_wait is not None and node.candidate_ready(boottime()) and (
-                                node.observed_wait(boottime()) >= wait_s + extra_wait):
-                            _watch_log({"ts": int(time.time()), "event": "would_takeover",
-                                        "epoch": node.epoch, "observed_wait_s": round(node.observed_wait(boottime()), 1)})
+                    now = watch_pass(node, send, seen, extra_wait=_rank_extra_wait(cfg, me))
+                    _save_runtime(node)
+                    seen["error"] = ""
+                    sb.write_json(WATCH_NOW, now, mode=0o644)
                 elif node.main == me and probe_control_write():
-                    send_m = boottime()
-                    rep = _witness_post(witness_url, "/renew", me,
-                                        {"epoch": node.epoch, "boot_id": node.boot_id, "ack_token": node.last_ack_token},
-                                        key_path)
+                    send_m, rep = sbwitness.renew(node, send, boottime)
                     if rep.get("ok") and node.on_witness_grant_or_renew(send_m, rep, boottime()):
                         _save_runtime(node)
                         # Verified suspend-aware fence timer is a prerequisite for publishing a lease!
@@ -289,9 +289,7 @@ def cmd_run(a):
                             }, mode=0o600)
                         _save_runtime(node)
                 else:
-                    with urllib.request.urlopen(witness_url.rstrip("/") + "/health", timeout=10) as r:
-                        outer = json.loads(r.read(65536))
-                    view = _decode_witness_reply(outer)
+                    view = send("/view", {})
                     prev_ep = node.epoch
                     node.sync_view(view, boottime())
                     if node.epoch > prev_ep and view.get("main"):
@@ -304,11 +302,11 @@ def cmd_run(a):
                     if extra_wait is not None and node.candidate_ready(boottime()) and (
                             node.observed_wait(boottime()) >= wait_s + extra_wait):
                         send_m = boottime()
-                        rep = _witness_post(witness_url, "/takeover", me, {
+                        rep = send("/takeover", {
                             "expected_epoch": node.epoch, "expected_counter": (node.obs_key or (0, 0))[1],
                             "boot_id": node.boot_id, "observed_wait_s": node.observed_wait(boottime()),
                             "wait_s": wait_s,
-                        }, key_path)
+                        })
                         if rep.get("ok") and node.on_witness_grant_or_renew(send_m, rep, boottime()):
                             sb.write_json_durable(auth_path, rep, mode=0o600)
                             _save_runtime(node)
@@ -322,7 +320,12 @@ def cmd_run(a):
                                 cmd_fence(a)
                                 held_permit = False
             except (OSError, ValueError, urllib.error.URLError) as ex:
-                _watch_log({"ts": int(time.time()), "event": "witness_error", "error": str(ex)[:160]})
+                if seen.get("error") != str(ex)[:160]:      # once per kind, not every 15 seconds
+                    _watch_log({"ts": int(time.time()), "event": "witness_error", "error": str(ex)[:160]})
+                seen["error"] = str(ex)[:160]
+                if mode == "watch":
+                    sb.write_json(WATCH_NOW, {"ts": int(time.time()), "main": node.main, "error": seen["error"],
+                                              "silent_s": round(node.observed_wait(boottime()))}, mode=0o644)
         if mode == "active" and held_permit and node.must_fence(boottime()):
             cmd_fence(a)
             disarm_fence_timer()

@@ -319,7 +319,7 @@ def _sctl(*args):
 def handle(cfg, user, req):
     """Carry out one request for `user` (already identified by the caller). Returns the reply dict."""
     if not may_use(cfg, user):
-        return {"ok": False, "error": "only friends and the machine owner's accounts can manage shared servers"}
+        return {"ok": False, "error": "only friends and the owner accounts can manage shared servers"}
     action, name = req.get("action"), req.get("name")
     if action not in ACTIONS:
         return {"ok": False, "error": f"unknown action; one of {', '.join(ACTIONS)}"}

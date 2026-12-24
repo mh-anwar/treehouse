@@ -1,6 +1,6 @@
 """The request agent: a headless agent decides the `box request`s the package rules don't settle by themselves.
 
-Runs inside sharedbox-requests.service (root). The agent never gets root: it runs as the owner's own account with
+Runs inside sharedbox-requests.service (root). The agent never gets root: it runs as the owner account with
 only read-only look-around commands, and answers with a decision plus the exact commands it wants run. Root then
 checks every command against FORBIDDEN (a fixed list: sign-in, admin rights, the network, the firewall, the kernel,
 boot, other accounts' files, deleting folders, piping downloads into a shell) and runs the ones that pass one at a
@@ -153,7 +153,7 @@ def sandbox_argv(user, cmd, timeout=600):
 
 def deciding_prompt(rec, host, asked):
     """The same with the problem agent on: this agent decides, and only four kinds of thing reach the owner."""
-    who = (f"`{rec.get('user')}`, the owner's own account: it was written by one of the owner's agents, which already has "
+    who = (f"`{rec.get('user')}`, the owner account: it was written by one of the owner account's agents, which already has "
            "admin rights here" if rec.get("owner") else f"`{rec.get('user')}`, a friend's account")
     held = f"\nWhat happened so far: {rec['reason']}\n" if rec.get("reason") else "\n"
     near = f"\nPackages in nixpkgs with names or descriptions like it:\n{rec['near']}\n" if rec.get("near") else ""
@@ -180,7 +180,7 @@ cat of /proc and /sys/fs/cgroup, box help). Then answer with one decision:
 - decline: it would hurt other people or the machine's security, isn't really a request, or can't be done. Say in
   `reason` how they get the same result themselves: a tool in their home (`npm i -g`, `uv tool install`, `cargo
   install`), a container, a server of their own with `box serve add`, `box msg` for a message to someone.
-- ask_owner: only when it is really the owner's decision, one of these four, named in `owner_about`:
+- ask_owner: only for a decision that needs the owner, one of these four, named in `owner_about`:
   money (it costs something), friends (who gets access, or more access), deleting (something that can't be brought back),
   security (a real risk for the machine or for others, and the asker can't do without it). Not because you're unsure:
   then choose the careful way that works, or decline and say what they can do. Write `summary` for someone who doesn't

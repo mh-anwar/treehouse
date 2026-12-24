@@ -54,15 +54,15 @@ class WitnessServer:
 
     def _sign_reply(self, body):
         if self.key_path and os.path.exists(self.key_path):
-            return sbfed.wire(body, self.key_path, namespace=NAMESPACE)
+            with open(self.key_path + ".pub") as f:
+                return dict(sbfed.wire(body, self.key_path, namespace=NAMESPACE), pub=f.read().strip())
         return {"doc": json.dumps(body, sort_keys=True), "sig": ""}
 
     def handle(self, path, raw_body, now=None):
         now = boottime() if now is None else float(now)
         with self.lock:
             if path == "/health":
-                view = self.ws.public_view()
-                return 200, self._sign_reply({"ok": True, **view})
+                return 200, self._sign_reply({"ok": True, "ready": bool(self.ws.record)})
             try:
                 env = json.loads(raw_body)
             except ValueError:
@@ -90,11 +90,14 @@ class WitnessServer:
                 return 200, self._sign_reply({"ok": True, "epoch": r["epoch"], "main": r["main"],
                                               "members": r["members"], "counter": r["counter"],
                                               "reply_token": r["reply_token"]})
+            if path == "/view":
+                if not self.ws.record:
+                    return 200, self._sign_reply({"ok": False, "error": "not initialised"})
+                return 200, self._sign_reply({"ok": True, **self.ws.public_view()})
             if path == "/renew":
                 ok, rep, why = self.ws.renew(sender, req.get("epoch", 0), req.get("boot_id", ""),
                                              req.get("ack_token", ""), now)
-                if ok:
-                    self._save()
+                self._save()     # also a refusal may have issued a new token
                 return 200, self._sign_reply(rep if ok else {"ok": False, "error": why, **rep})
             if path == "/takeover":
                 wait_s = max(sbsuccessor.WAIT_S, float(req.get("wait_s") or sbsuccessor.WAIT_S))

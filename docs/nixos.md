@@ -31,6 +31,7 @@ The treehouse repo is a flake:
 | `packages.<system>.treehouse` | treehouse's code (`lib/`, `bin/`, `share/`, `systemd/`) as a package; scripts point at store paths. |
 | `packages.<system>.rescue` | The rescue system (kernel + initrd, runs from RAM, ~340 MB) every machine keeps on its EFI partition. |
 | `packages.<system>.setup` | `treehouse-setup`, `treehouse-switch`, `treehouse-convert`, `treehouse-remove-old` (also on every treehouse machine's PATH). |
+| `packages.<system>.installer` | A USB stick that installs NixOS with treehouse on an empty drive (section 2.1). |
 | `apps.<system>.setup` | The one command that turns a fresh NixOS into a treehouse machine (section 2). |
 | `apps.<system>.convert` | Moves a running Debian/Ubuntu treehouse machine onto NixOS in place (section 7). |
 | `checks.<system>.*` | An evaluation check and the NixOS VM tests (section 9). |
@@ -46,7 +47,7 @@ The module is split into parts that can each be turned off:
 | `network` | off; setup turns it on for wired machines | DHCP on every wired port, fixed link-local addresses (3.4). Tailscale is on either way. |
 | `memory` | on | earlyoom, systemd-oomd, zswap and a swap file, the memory sysctls (3.5). |
 | `devbox` | on | Prebuilt binaries run (nix-ld), `#!/bin/bash`-style scripts run (envfs), the usual toolchain, Docker (3.6). |
-| `nixBuilders` | on | Nix builds run on the owner's other machine with the most room, by themselves (3.8). Nothing without other machines in `BOXES`. |
+| `nixBuilders` | on | Nix builds run on the linked machine with the most room, by themselves (3.8). Nothing without other machines in `BOXES`. |
 | `machine` | on | SSH keys-only, time sync, SMART, firmware updates, a bounded journal, store cleanup that always keeps the last versions, data disks (3.7). |
 | `converted` | off | The layout of a machine moved in place from another Linux (section 7). |
 
@@ -99,11 +100,50 @@ and clicks one Tailscale sign-in link. That's all. An agent can run the same com
    boot chain, watchdog and health gate are proven while the person is still around, not at the first
    unattended restart.
 
-**Another machine** joins with `setup --join NAME` (NAME: the main machine's name on the tailnet). That sets
-`BOX_ROLE=secondary` and `BOXES` here. The main machine adds the new one to its own `BOXES` (`box` on the main
+**Another machine** joins with `setup --join NAME` (NAME: the main machine's name on the tailnet). After the
+Tailscale sign-in that writes `BOX_ROLE=secondary` and `BOXES` (names with their Tailscale addresses) into
+`sharedbox.conf` here. The main machine adds the new one to its own `BOXES` (`box` on the main
 machine, or its dashboard); from then on treehouse's existing federation takes over: each machine pins the
 other's signing key on first contact over Tailscale and mirrors friends' accounts with the same uids. Same
 tailnet, as before.
+
+### 2.1 An empty drive: the USB installer (`installer`)
+
+For a computer without NixOS, one USB stick does both. `nix build .#installer` makes
+`result/iso/treehouse-installer.iso` (~2 GB); write it to a stick (4 GB or more, erased) with balenaEtcher, Rufus or
+`dd`. The computer needs UEFI, Secure Boot off, internet (cable or Wi-Fi) and a drive of 60 GB or more.
+
+The stick starts `treehouse-install` (`nix/tools/treehouse-install`) on the screen by itself:
+
+1. **Questions, all before anything is written**: Wi-Fi when there is no cable; the drive (SATA first, each with its
+   size, model, serial number and what is on it; never the stick itself); names for the machine and the admin
+   account, a password; SSH keys from a GitHub account; whether agents may use full control without the password;
+   time zone; the main machine to join, if any; the Tailscale sign-in, as a code to scan. Then a summary, and the
+   word ERASE.
+2. **The drive**: GPT, a 2 GB EFI partition, the rest ext4. Old LVM or RAID on that drive is let go first. No other
+   drive is written to; filesystems labelled `data*` are mounted, as in setup.
+3. **The system**: `/etc/nixos` as setup writes it (`treehouse.nix` comes from the same code), locked to the newest
+   stable release, installed with `nixos-install`. There is no plain NixOS in between and no switch: the first start is
+   already treehouse, and it has to pass the health gate like every new version.
+4. **What moves over**: the Tailscale sign-in (the stick's own Tailscale is stopped first, so only one ever uses it)
+   and the Wi-Fi network. The password goes only into `/etc/shadow`, never into `/etc/nixos`.
+
+**A stick that asks nothing** (`nix run .#usb-auto -- --help`): the same image with the answers added, for setting up
+another machine. Plug it in, start the computer from it, walk away. It takes the **first drive** (SATA by port number, then
+NVMe; never a USB one), shows for a minute what it will erase, installs and restarts from that drive.
+
+- It never asks. Without internet or a drive it waits and goes on by itself; a failed installation is tried three times.
+- Internet: a cable, or the network given with `--wifi`.
+- A computer with treehouse on **any** drive is left alone and turned off, so a stick left in, or put into the wrong
+  machine, erases nothing. An installation that was cut off doesn't count as one.
+- `--like-this-machine` copies the shared settings of the machine it is made on (limits, updates, who may join, CPU protections, ...: `SHARED_SETTINGS` in
+  `lib/sbfed.py`). Without it the new machine starts with treehouse's defaults.
+- The account has no password (SSH keys and Tailscale only). The image can hold a one-time Tailscale key and a Wi-Fi password:
+  it is made outside the Nix store, readable by its owner only. If the key fails, the installation goes on, and the machine
+  is reachable by SSH on the home network.
+
+The drive starts in another computer too (3.1). A computer that started the stick the legacy way is told how to
+change that, and nothing is written.
 
 ## 3. The machine layer (what keeps a machine reachable)
 
@@ -128,7 +168,7 @@ waiting for a keyboard.
 | Kernel | `panic=10`, `softlockup_panic=1`, `nmi_watchdog=panic` on the command line (active from the first second); panic on oops; hung tasks only log | Panics and lockups, also before the watchdog is armed |
 | PID 1 crash | `systemd.crash_action=reboot` | systemd itself crashing |
 | Crash logs | efi-pstore + systemd-pstore | The last kernel messages, readable after the reboot |
-| Early-boot SSH | Port 2222, its own host key, the owner's keys; DHCP and a fixed link-local address; every common wired NIC driver | Fixing a boot problem over the local network |
+| Early-boot SSH | Port 2222, its own host key, the owner account's keys; DHCP and a fixed link-local address; every common wired NIC driver | Fixing a boot problem over the local network |
 
 **A drive moved to another PC** comes up on NixOS by itself. The new PC's firmware has no boot entry for it, so it
 starts the removable path, which holds systemd-boot: the same menu, boot counting, health gate and fallbacks as
@@ -144,7 +184,7 @@ entry this machine boots by is never written. This runs only where NixOS owns th
 
 Nothing here needs a per-machine value: the gateway is read from the routing table when the gate runs, all
 common NIC and watchdog drivers are included. Early-boot SSH's keys: the declared `ownerKeys`, plus (when the
-owner may become root anyway, `ownerPasswordlessSudo`) the owner's own `authorized_keys`, copied into each new
+owner may become root anyway, `ownerPasswordlessSudo`) the owner account's own `authorized_keys`, copied into each new
 initrd.
 
 A kernel crash's last lines are kept in `/var/lib/systemd/pstore`: UEFI firmware stores them; on a machine without UEFI
@@ -244,7 +284,7 @@ a build that finds less than 40 GB free first deletes unused store paths until 8
 
 ### 3.8 Nix builds on the other machines (`nixBuilders`)
 
-`nix build`, `nix flake check` and NixOS VM tests run on whichever of the owner's machines has room; the result ends
+`nix build`, `nix flake check` and NixOS VM tests run on whichever linked machine has room; the result ends
 up in the store of the machine that asked, with the same output and exit code. Nobody types anything different.
 
 - **Who decides.** Nix's daemon asks a *build hook* once per derivation. treehouse's
@@ -291,7 +331,7 @@ are on, backups, `sharedbox-tune apply`, agent rules). The same code runs on eve
 zswap, watchdog, earlyoom, SATA link power, sshd, journald, limits) is set in the module, and `box tune` checks both.
 
 **Accounts made at runtime survive rebuilds.** Users stay mutable (`useradd` from invites and federation
-works). Linger is left alone (`users.manageLingering = false`; a unit turns the owner's on once, so their servers
+works). Linger is left alone (`users.manageLingering = false`; a unit turns the owner account's on once, so their servers
 run without a login), and the subordinate uid/gid ranges of runtime
 accounts are saved and merged back after every switch. New accounts get the real bash path
 (`/run/current-system/sw/bin/bash`; sshd refuses envfs's `/bin/bash`). The owner keeps their uid; treehouse's
@@ -307,7 +347,7 @@ and every account's user manager (their T3 and what it starts).
 
 **Package requests** (`box request install`): a friend's package goes into their own Nix profile
 (`nix profile install nixpkgs#NAME`, as that account: no root, no system change, nothing for anyone else's PATH).
-System-wide packages are the owner's: `/etc/nixos/treehouse-packages.json` + `treehouse-switch`.
+System-wide packages are managed by the owner: `/etc/nixos/treehouse-packages.json` + `treehouse-switch`.
 
 ## 5. Declared configuration and runtime state
 
@@ -422,7 +462,7 @@ every failure lands in it. `treehouse-convert` does each step; each step can be 
    counting across a restart (never relied on).
 2. **`prepare`, while the old system runs:** writes the NixOS configuration (`/nixos/etc/nixos`), builds it (or
    takes one built on another machine), installs it into a folder of the existing root filesystem (`/nixos`),
-   and copies the identity: SSH host keys, machine-id, the owner's and friends' account lines with their uids,
+   and copies the identity: SSH host keys, machine-id, the owner account's and friends' account lines with their uids,
    groups and the real bash path, linger, subuids, the `/usr/local` shims, a copy of Tailscale's state, and the
    service accounts' ids. It holds scheduled restarts (`REBOOT_HOLD_UNTIL`, 7 days). Then systemd-boot, the
    NixOS entries and the rescue entry go onto the existing EFI partition **without touching the firmware's boot
@@ -606,13 +646,14 @@ before changing anything.
 | `vm-backup` | Two linked machines, a second drive in one: a configuration from before BACKUP_AUTO stays as it was; a drive without room is refused; `box backup auto on --all` sets both ends up; snapshots, passing test restores with a database in use, the drive's password on the other machine; a drive that fills up stops the backups, a damaged repository fails the test restore |
 | `vm-emergency` | Three machines and a stand-in for Telegram: only the standby gets a copy of the bot's sign-in and it shows up nowhere else, the main machine dies and exactly one message goes out, from the standby; an emergency elsewhere and "back" are written into that message; off deletes the copy, also one on a machine that was off at the time |
 | `vm-workspaces` | Two machines, one agent at work on the other with its own service: a power cut there (also half way through a second start and a save) and one at home. Saved work is home before it, saving goes on after it, services come back when asked for, nothing is saved twice |
-| `vm-accounts` | The owner's servers run without a login; a friend sets up their own Docker, runs a container and reaches its published port, and all of it is back after a restart; containers are in the limited group, and a switch to a changed Docker unit stops none |
+| `vm-accounts` | The owner account's servers run without a login; a friend sets up their own Docker, runs a container and reaches its published port, and all of it is back after a restart; containers are in the limited group, and a switch to a changed Docker unit stops none |
 | `vm-container-ports` | A container that publishes on every address, IPv4 and IPv6: a switch closes it to the home network without restarting Docker or cutting an open connection; this machine, Tailscale, other containers, an account's own Docker and outgoing traffic work as before; a port opened on purpose is reachable |
 | `vm-crash-log` | A machine without UEFI keeps a kernel crash's last lines over the restart |
 | `vm-rescue-image` | The rescue system boots from RAM: SSH with the key from the EFI partition, Tailscale's state copied, watchdog on; unclaimed, it gives the newest versions another try and reboots |
 
-Two things need the internet or another system's disk image, so they are rehearsed by hand in a VM that
-`nix/tests/uefi-vm.sh` starts: `treehouse-setup` on a fresh NixOS (`nix build .#test-fresh-image`), and
+The USB installer (2.1) needs the internet: it is rehearsed by hand in a UEFI VM with an empty SATA disk and the image as
+a USB disk; `tests/test_nixos_installer.py` covers its decisions. Two more things need the internet or another system's
+disk image, so they are rehearsed in a VM that `nix/tests/uefi-vm.sh` starts: `treehouse-setup` on a fresh NixOS (`nix build .#test-fresh-image`), and
 `treehouse-convert` on an Ubuntu image (harden, prepare, one-time boots back to the old system, promote).
 
 ## 10. Known limits

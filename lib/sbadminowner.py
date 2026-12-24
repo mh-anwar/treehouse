@@ -1,4 +1,4 @@
-"""The owner's own actions, from `box` and the website: friends, machine settings, updates."""
+"""The owner account's actions, from `box` and the website: friends, machine settings, updates."""
 
 import json
 import os
@@ -43,7 +43,7 @@ def running_stop_any(cfg, by, req):
 
 
 def owner_friend_act(cfg, by, req):
-    """The owner's dashboard: pause (suspend), resume or remove a friend (removing keeps a tarball of their home
+    """The owner dashboard: pause (suspend), resume or remove a friend (removing keeps a tarball of their home
     first), revoke an unused invite link, and list the servers hackathon mode would pause. Answers are finished
     sentences the page shows as they are."""
     action, key = req.get("action"), str(req.get("key") or "")
@@ -364,7 +364,7 @@ def backup_peer(cfg, me, frm, args, by):
 
 
 def backup_password(by):
-    """The owner's dashboard: the password of this machine's own backup drive, to keep somewhere else."""
+    """The owner dashboard: the password of this machine's own backup drive, to keep somewhere else."""
     import sbbackupauto
     try:
         return {"ok": True, "secret": sbbackupauto.show_pass(backup_module().this(), by)}
