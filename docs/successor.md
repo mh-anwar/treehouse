@@ -46,6 +46,15 @@ records, compatible version, enough free disk) are ordered by:
 
 Ranking never moves the role off a living main machine; it only decides who goes first when the main machine dies.
 
+## Trusting the witness
+
+Install its public signing key on each machine before watch mode or activation. Use an OpenSSH allowed-signers
+file at `/etc/sharedbox/successor/witness_signers` with identity `witness`, namespace `treehouse-successor`
+and the verified `ssh-ed25519` public key. Both implementations return OpenSSH signatures. Never trust a
+key just because it is in the reply. A missing key, an unsigned response or a signature mismatch cannot grant
+a lease. Confirm the witness is bootstrapped with the correct members and has the same key after a restart
+before giving it control. A successful local test does not establish that the remote witness is configured.
+
 ## Commands
 
 ```bash

@@ -137,6 +137,22 @@ async function verifySignature(storedPub, payloadStr, sigStr, expectedNamespace 
   }
 }
 
+// Match the Linux witness: an armored OpenSSH signature checked by ssh-keygen -Y verify.
+async function signReply(key, publicBytes, payload) {
+  const utf8 = new TextEncoder();
+  const text = (s) => encodeSshString(utf8.encode(s));
+  const magic = utf8.encode("SSHSIG");
+  const fields = concatBytes(text(NAMESPACE), text(""), text("sha512"));
+  const hash = new Uint8Array(await crypto.subtle.digest("SHA-512", utf8.encode(payload)));
+  const signed = concatBytes(magic, fields, encodeSshString(hash));
+  const sig = new Uint8Array(await crypto.subtle.sign("Ed25519", key, signed));
+  const sshKey = (bytes) => concatBytes(text("ssh-ed25519"), encodeSshString(bytes));
+  const envelope = concatBytes(magic, new Uint8Array([0, 0, 0, 1]),
+    encodeSshString(sshKey(publicBytes)), fields, encodeSshString(sshKey(sig)));
+  return ["-----BEGIN SSH SIGNATURE-----", ...bytesToB64(envelope).match(/.{1,70}/g),
+    "-----END SSH SIGNATURE-----", ""].join("\n");
+}
+
 export class SuccessorWitness {
   constructor(state, env) {
     this.state = state;
@@ -171,7 +187,7 @@ export class SuccessorWitness {
     return rows.length ? rows[0].pub_b64 : null;
   }
 
-  async _signReply(body) {
+  async _keyPair() {
     let pair = await this.state.storage.get("witness_key");
     if (!pair) {
       const kp = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
@@ -181,10 +197,17 @@ export class SuccessorWitness {
       };
       await this.state.storage.put("witness_key", pair);
     }
+    return pair;
+  }
+
+  async _signReply(body) {
+    // Requests arriving together on first start must see the same key.
+    this.keyPromise ??= this._keyPair().catch((error) => { this.keyPromise = null; throw error; });
+    const pair = await this.keyPromise;
     const privKey = await crypto.subtle.importKey("jwk", pair.priv, { name: "Ed25519" }, false, ["sign"]);
     const payload = JSON.stringify(body);
-    const sig = await crypto.subtle.sign("Ed25519", privKey, new TextEncoder().encode(payload));
-    return new Response(JSON.stringify({ doc: payload, sig: bytesToB64(new Uint8Array(sig)), pub: pair.pub }), {
+    const sig = await signReply(privKey, b64ToBytes(pair.pub), payload);
+    return new Response(JSON.stringify({ doc: payload, sig, pub: pair.pub }), {
       headers: { "content-type": "application/json" },
     });
   }

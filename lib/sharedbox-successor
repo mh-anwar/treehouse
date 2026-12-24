@@ -185,12 +185,12 @@ def _promote_movable_services():
 
 
 def _decode_witness_reply(outer, witness_signers=WITNESS_SIGNERS):
-    if not isinstance(outer, dict) or not isinstance(outer.get("doc"), str):
-        return outer
-    if witness_signers and os.path.exists(witness_signers):
-        sig = str(outer.get("sig") or "")
-        if not sig or not sbfed.verify(outer["doc"].encode(), sig, witness_signers, "witness", namespace=NAMESPACE):
-            raise ValueError("witness reply signature failed")
+    if not witness_signers or not os.path.isfile(witness_signers):
+        raise ValueError("no trusted witness key installed")
+    if not isinstance(outer, dict) or not isinstance(outer.get("doc"), str) or not isinstance(outer.get("sig"), str):
+        raise ValueError("missing signed witness reply")
+    if not sbfed.verify(outer["doc"].encode(), outer["sig"], witness_signers, "witness", namespace=NAMESPACE):
+        raise ValueError("witness reply signature failed")
     return json.loads(outer["doc"])
 
 

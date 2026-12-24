@@ -12,6 +12,7 @@ import sbsuccessor
 from sbadmincore import fed_me, fed_state, handover_state
 from sbadminmain import followed_primaries
 
+WITNESS_SIGNERS = "/etc/sharedbox/successor/witness_signers"
 CONF_REL = os.path.join("successor", "config.json")
 AUTH_PATH = os.path.join(sb.STATE_DIR, sbsuccessor.AUTHORITY_REL)
 CONF_PATH = os.path.join(sb.STATE_DIR, CONF_REL)
@@ -100,6 +101,8 @@ def successor_test(cfg):
         issues.append("This machine's role is fixed in its NixOS settings and cannot move automatically.")
     if st["mode"] == "active" and not st["witness"]:
         issues.append("Automatic takeover requires an outside witness URL; without one only the manual button works.")
+    if not os.path.isfile(WITNESS_SIGNERS):
+        issues.append("The trusted key of the outside witness is missing.")
     if not st["order"]:
         issues.append("No standby machine is currently eligible to take over.")
     for name, why in sorted(st["ineligible"].items()):
@@ -130,6 +133,8 @@ def successor_action(cfg, req, by):
         witness = str(req.get("witness") or cfg.get("SUCCESSOR_WITNESS") or "").strip()
         if target_mode == "active" and not witness:
             return {"ok": False, "error": "Automatic mode requires an outside witness (or use watch mode first)."}
+        if witness and not os.path.isfile(WITNESS_SIGNERS):
+            return {"ok": False, "error": "Install the trusted key of the outside witness before enabling it."}
         cur_role = sbfed.role(cfg)
         main_now = me if cur_role == "primary" else (followed_primaries(cfg, time.time()) or [""])[0]
         if not main_now:
