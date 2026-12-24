@@ -136,8 +136,8 @@ NVMe; never a USB one), shows for a minute what it will erase, installs and rest
 - Internet: a cable, or the network given with `--wifi`.
 - A computer with treehouse on **any** drive is left alone and turned off, so a stick left in, or put into the wrong
   machine, erases nothing. An installation that was cut off doesn't count as one.
-- `--like-this-machine` copies the shared settings of the machine it is made on (limits, updates, who may join, CPU protections, ...: `SHARED` in
-  `nix/tools/treehouse-usb-auto`). Without it the new machine starts with treehouse's defaults.
+- `--like-this-machine` copies the shared settings of the machine it is made on (limits, updates, who may join, CPU protections, ...: `SHARED_SETTINGS` in
+  `lib/sbfed.py`). Without it the new machine starts with treehouse's defaults.
 - The account has no password (SSH keys and Tailscale only). The image can hold a one-time Tailscale key and a Wi-Fi password:
   it is made outside the Nix store, readable by its owner only. If the key fails, the installation goes on, and the machine
   is reachable by SSH on the home network.

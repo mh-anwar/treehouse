@@ -513,7 +513,7 @@ def linked(a):
         a["join"] = ""
         print("  Not linked to your other machines: Tailscale here doesn't know them. Your agent can do it later.")
         return {}
-    return {"BOX_ROLE": "secondary", "BOXES": line}
+    return {"BOX_ROLE": "secondary", "BOXES": line, "SHARE_SETTINGS": "on"}
 
 
 def conf_text(template, settings):
