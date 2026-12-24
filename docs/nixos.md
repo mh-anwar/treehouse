@@ -139,8 +139,9 @@ NVMe; never a USB one), shows for a minute what it will erase, installs and rest
 - `--like-this-machine` copies the shared settings of the machine it is made on (limits, updates, who may join, CPU protections, ...: `SHARED_SETTINGS` in
   `lib/sbfed.py`). Without it the new machine starts with treehouse's defaults.
 - The account has no password (SSH keys and Tailscale only). The image can hold a one-time Tailscale key and a Wi-Fi password:
-  it is made outside the Nix store, readable by its owner only. If the key fails, the installation goes on, and the machine
-  is reachable by SSH on the home network.
+  it is made outside the Nix store, readable by its owner only. `--join` needs a one-time key. If sign-in fails, a named
+  machine is unknown or the target drive has no unique serial number, the unattended installer stops before erasing it.
+  Joining machines start with sign-ups closed until they receive the main machine's choices.
 
 The drive starts in another computer too (3.1). A computer that started the stick the legacy way is told how to
 change that, and nothing is written.
@@ -655,6 +656,21 @@ The USB installer (2.1) needs the internet: it is rehearsed by hand in a UEFI VM
 a USB disk; `tests/test_nixos_installer.py` covers its decisions. Two more things need the internet or another system's
 disk image, so they are rehearsed in a VM that `nix/tests/uefi-vm.sh` starts: `treehouse-setup` on a fresh NixOS (`nix build .#test-fresh-image`), and
 `treehouse-convert` on an Ubuntu image (harden, prepare, one-time boots back to the old system, promote).
+
+### Keeping a second backup on another drive
+
+On a machine that already keeps backups, add `backupMirror = "/data2";` under `services.treehouse`.
+The folder must be the mount point of a different physical drive declared in `dataDisks`. Leave it unset
+on machines without a spare drive. Nothing is formatted. The timer checks hourly for completed snapshots,
+including this machine's own local or remote treehouse backup and each machine it accepts backups from.
+It copies the newest hourly snapshot with `restic copy`, so a broken source or a deleted snapshot does not
+erase the second copy. A remote source uses the network. The first copy can take hours.
+
+`journalctl -u sharedbox-backup-mirror` shows which machines have copies. A listing check is not a test
+restore. For a restore use the same recovery password as the original with the independent repository at
+`/data2/treehouse-mirror/NAME`. Keep recovery credentials on a separate machine. **No automatic removal**:
+monitor free space; a copy won't start below 10% free. The two drives on the same machine do not protect
+against losing that machine. Keep another copy elsewhere.
 
 ## 10. Known limits
 
