@@ -16,6 +16,7 @@ from sbadminpublic import public_tunnel
 from sbadminaccounts import FriendError, friend_record
 from sbadminpower import POWER_FILE, power_lock
 from sbadminfed import FED_DRIFT, FED_ROSTER, fed_apply_accounts, fed_autotrust, fed_log, record_self, records_publish, user_json
+from sbadminsuccessor import follow_witness, witness_offer
 from sbadminmain import (
     fed_finish_handover, fed_lock, fed_watch_abandoned, handover_abandoned, handover_recover, roster_handover)
 
@@ -123,7 +124,8 @@ def fed_sync(cfg, a=None):
                              maintenance=sb.read_json(os.path.join(sb.STATE_DIR, "recovery", "maintenance.json"), None),
                              maintenance_for=sb.read_json(os.path.join(sb.STATE_DIR, "recovery",
                                                                        "maintenance-others.json"), None),
-                             nix=nix_offer(), settings=sbfed.shared_settings(cfg) if my_role == "primary" else None)
+                             nix=nix_offer(), settings=sbfed.shared_settings(cfg) if my_role == "primary" else None,
+                             witness=witness_offer(cfg) if my_role == "primary" else None)
     why = "this machine's record is too big for its roster: the others get only its full record" \
         if my_record and "record" not in doc else ""
     if st["applied"].get("record_too_big", "") != why:
@@ -250,6 +252,12 @@ def fed_follow(cfg, st, my_role, peers, now):
             fed_settings(cfg, st, peers[mains[0]], now)
         except Exception as e:  # noqa: BLE001 - never in the way of the accounts
             print(f"fed-sync: settings: {e!r}", file=sys.stderr)
+        try:
+            if sbfed.fresh(peers[mains[0]], now):
+                for text in follow_witness(cfg, peers[mains[0]].get("witness")):
+                    fed_log(st, text)
+        except Exception as e:  # noqa: BLE001
+            print(f"fed-sync: witness: {e!r}", file=sys.stderr)
         return True
     return False
 

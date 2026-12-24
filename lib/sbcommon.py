@@ -297,6 +297,17 @@ DEFAULTS = {
     "SHARED_MAX": "20",
     "SHARED_MEMORY_MAX": "4G",
     "SHARED_CPU_QUOTA": "200%",
+    # Successor rule (lib/sbsuccessor.py): automatic failover of the main role. Off by default.
+    # off | watch (logs what it would do, never switches) | active (takes over after SUCCESSOR_WAIT_MIN)
+    "SUCCESSOR_MODE": "off",
+    "SUCCESSOR_WAIT_MIN": "10",
+    "SUCCESSOR_WITNESS": "",
+    # Copying chats and projects between machines is a separate setting and off by default.
+    "SUCCESSOR_COPIES": "off",
+    # Usage-aware subscription router (lib/sbrouter.py) and thread successor (lib/sbroutermoves.py): off by default.
+    "ROUTER": "0",
+    "ROUTER_SUCCESSOR": "off",
+    "ROUTER_HANDOFF": "pickup",
 }
 
 
@@ -688,6 +699,35 @@ def write_json(path, data, mode=0o644, owner=None):
         raise
 
 
+def write_json_durable(path, data, mode=0o644, owner=None):
+    """Power-loss-safe atomic JSON write: fsync file, atomic replace, fsync parent directory."""
+    d = os.path.dirname(path) or "."
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".tmp-")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f, indent=2, sort_keys=True)
+            f.flush()
+            os.fsync(f.fileno())
+            os.fchmod(f.fileno(), mode)
+            if owner is not None:
+                os.fchown(f.fileno(), owner[0], owner[1])
+        os.replace(tmp, path)
+        try:
+            dfd = os.open(d, os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except OSError:
+            pass
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
+
+
 def agent_slug(name):
     """'@anthropic-ai/claude-code' -> 'anthropic-ai+claude-code' (a directory name)"""
     return name.lstrip("@").replace("/", "+")
@@ -904,6 +944,10 @@ GLOSSARY = (
     ("Request", "Something an agent asks the owner for: a program to install for everyone, or a setting to change."),
     ("Archive", "Where a project nobody opened for a while goes, once all its work is saved on GitHub. You can bring "
                 "it back from your Account tab."),
+    ("Successor", "The rule that moves the main role to another machine automatically if the main machine stops "
+                  "answering. Off by default; copies of your chats are a separate setting."),
+    ("Subscription", "One AI sign-in with its own usage allowance (for example Claude 1 or ChatGPT 1). The router "
+                     "spreads new agent sessions across your subscriptions."),
 )
 
 

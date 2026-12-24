@@ -342,7 +342,12 @@ def route_info(home, git=sbprojects.run_git, back=""):
         key = repo_key(url)
         if key not in projects or rank < projects[key][0]:
             projects[key] = (rank, pid)
-    return {"v": 1, "projects": {k: p for k, (_, p) in projects.items()}, "scratch": scratch, "clones": clones, "ready": ready_logins(home),
+    import sbcommon as sb
+    import sbrouterusage
+    cfg = sb.load_config()
+    return {"v": 1, "projects": {k: p for k, (_, p) in projects.items()}, "scratch": scratch, "clones": clones,
+            "ready": ready_logins(home), "billing": sbrouterusage.billing_for_peer(home),
+            "router": sbrouterusage.summary_for_peer(home, cfg=cfg),
             "back": back, "workspaces": sbworkspace.ready_info(home)}
 
 
@@ -362,9 +367,28 @@ def clone_of(url, mine):
     return os.path.normpath(m.group(2))
 
 
+def _instance_home(v, env_key):
+    """Custom profile folder for a T3 provider instance (homePath or an explicit env var), or ""."""
+    hp = str(v.get("homePath") or "").strip()
+    if hp:
+        return os.path.expanduser(hp)
+    for e in v.get("environment") or []:
+        if isinstance(e, dict) and e.get("name") == env_key and str(e.get("value") or "").strip():
+            return os.path.expanduser(str(e["value"]).strip())
+    return ""
+
+
+def _nonempty_file(path):
+    try:
+        return os.path.getsize(path) > 0
+    except OSError:
+        return False
+
+
 def ready_logins(home, env=None):
     """T3 provider instances that can run a session here: {instance id: driver}. Reads which settings are filled in,
-    never sends or prints a value."""
+    never sends or prints a value. Respects each instance's own profile folder (homePath / CLAUDE_CONFIG_DIR /
+    CODEX_HOME) so a second sign-in of the same company is checked in its own folder, not the default one."""
     env = os.environ if env is None else env
     try:
         with open(os.path.join(t3_base(home), "settings.json")) as f:
@@ -372,18 +396,31 @@ def ready_logins(home, env=None):
     except (OSError, ValueError):
         inst = {}
     inst = {"claudeAgent": {"driver": "claudeAgent"}, "codex": {"driver": "codex"}, **inst}
-    # the same files as `box login` (AGENTS): Claude's own sign-in, or the token shared by the machines
-    files = {"claudeAgent": ((".claude/.credentials.json", ".config/treehouse/claude-token"),
-                             ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN")),
-             "codex": ((".codex/auth.json",), ("OPENAI_API_KEY", "CODEX_API_KEY"))}
+    # driver -> (default relative files, profile filename when homePath is set, home env var, auth env keys)
+    specs = {
+        "claudeAgent": ((".claude/.credentials.json", ".config/treehouse/claude-token"),
+                        ".credentials.json", "CLAUDE_CONFIG_DIR",
+                        ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN")),
+        "codex": ((".codex/auth.json",), "auth.json", "CODEX_HOME", ("OPENAI_API_KEY", "CODEX_API_KEY")),
+        "antigravity": ((".gemini/antigravity-cli/antigravity-oauth-token",),
+                        "antigravity-oauth-token", "ANTIGRAVITY_HOME", ("GEMINI_API_KEY", "GOOGLE_API_KEY")),
+    }
     out = {}
     for name, v in inst.items():
-        if not isinstance(v, dict) or v.get("enabled") is False or v.get("driver") not in files:
+        if not isinstance(v, dict) or v.get("enabled") is False or v.get("driver") not in specs:
             continue
-        rels, keys = files[v["driver"]]
-        own = {e.get("name") for e in v.get("environment") or [] if isinstance(e, dict)}
-        if own & set(keys) or any(env.get(k) for k in keys) or any(
-                os.path.exists(os.path.join(home, x)) for x in rels):
+        rels, custom_file, home_var, keys = specs[v["driver"]]
+        own = {e.get("name") for e in v.get("environment") or [] if isinstance(e, dict) and e.get("value") != ""}
+        if own & set(keys):
+            out[name] = v["driver"]
+            continue
+        custom = _instance_home(v, home_var)
+        if custom:
+            if _nonempty_file(os.path.join(custom, custom_file)) or (
+                    v["driver"] == "antigravity" and _nonempty_file(os.path.join(custom, "antigravity-cli", custom_file))):
+                out[name] = v["driver"]
+            continue
+        if any(env.get(k) for k in keys) or any(os.path.exists(os.path.join(home, x)) for x in rels):
             out[name] = v["driver"]
     return out
 
@@ -436,6 +473,87 @@ def note_for_child(here, to, sha, dest, source="origin"):
             f"That session can't see files here, so put everything it needs in your final answer. If you commit, do it on a "
             f"branch, don't merge, and end with the branch and the folder, so it can run "
             f"`git fetch {dest}:<folder> <branch>`.")
+
+
+def choose_subscription(tool, inp, th, router_state, ready_map, now, sub_sent=None, require_ready=False):
+    """Choose a subscription (provider instance id) when the router is enabled.
+
+    Never changes a model explicitly named by the caller: if a model is named, resolves that model's required driver
+    from share/models.json (never the calling thread's driver!) and only switches among ready instances of that driver.
+    Never overrides an explicitly chosen provider instance. Never picks pay-per-token API keys or unverified billing.
+    Returns (sub_id, why) or ("", "").
+    """
+    import sbrouter
+    if tool not in ("delegate_task", "t3_thread_launch") or not isinstance(router_state, dict):
+        return "", ""
+    subs_map = router_state.get("subs") or {}
+    if len(subs_map) < 2:
+        return "", ""
+    if require_ready and not ready_map:
+        return "", ""
+    launch = tool == "t3_thread_launch"
+    if launch:
+        ms = inp.get("modelSelection") if isinstance(inp.get("modelSelection"), dict) else {}
+        explicit_inst = ms.get("instanceId")
+        named_model = ms.get("model") or ""
+    else:
+        tg = inp.get("target") if isinstance(inp.get("target"), dict) else {}
+        explicit_inst = tg.get("providerInstanceId")
+        named_model = tg.get("model") or ""
+    if explicit_inst:
+        return "", ""
+    req_driver = ""
+    if named_model:
+        info = sbrouter.model_info(named_model, sbrouter.load_model_table())
+        if not info or not info.get("provider"):
+            return "", ""  # unknown named model: do not guess driver
+        req_driver = str(info["provider"])
+    else:
+        # Without an explicit model, stay on the parent thread's driver so inherited model slugs stay valid.
+        cur_inst = str(((th or {}).get("model") or {}).get("instanceId") or "")
+        req_driver = (ready_map or {}).get(cur_inst) or (subs_map.get(cur_inst) or {}).get("driver") or ""
+    eligible = []
+    for sid, s in subs_map.items():
+        if not isinstance(s, dict):
+            continue
+        if ready_map is not None and (require_ready or ready_map) and sid not in ready_map:
+            continue
+        if req_driver and s.get("driver") != req_driver:
+            continue
+        eligible.append(s)
+    if len(eligible) < 2:
+        return "", ""
+    starts_by = {}
+    for sid, s in subs_map.items():
+        combined = list((router_state.get("starts") or {}).get(sid) or ()) + list((sub_sent or {}).get(sid) or ())
+        counted_before = float((s or {}).get("agents_at") or 0.0) if isinstance(s, dict) else 0.0
+        starts_by[sid] = sbrouter.recent_starts_weight(combined, now, counted_before=counted_before)
+    pick = sbrouter.choose(eligible, now, model=named_model, starts_by_sub=starts_by,
+                           allow_api_billing=False, allow_unverified_billing=False)
+    if not pick:
+        return "", ""
+    return pick["id"], pick["why"]
+
+
+def rewrite_subscription(tool, inp, sub_id, th=None):
+    """Return a copy of `inp` with only its provider instance pointed at `sub_id` (keeping any named model)."""
+    out = json.loads(json.dumps(inp))
+    if tool == "delegate_task":
+        out["target"] = {**(out.get("target") or {}), "providerInstanceId": sub_id}
+        return out
+    ms = dict(out.get("modelSelection") or (th or {}).get("model") or {})
+    ms["instanceId"] = sub_id
+    out["modelSelection"] = ms
+    return out
+
+
+def count_sub(state, sub_id, now, n=1):
+    """Record a recent subscription start under the same state lock so bursts spread."""
+    import sbrouter
+    subs = state.setdefault("sub_sent", {})
+    kept = [e for e in subs.get(sub_id) or [] if -60 < now - e.get("ts", 0) < sbrouter.START_GONE_S]
+    kept.append({"ts": now, "n": n})
+    subs[sub_id] = kept[-50:]
 
 
 def rewrite(tool, inp, plan):
@@ -770,7 +888,44 @@ def _place(event, w, store, now):
     if tool == "create_threads" and isinstance(inp.get("threads"), list):
         entry["n"] = len(inp["threads"])
 
-    def stay(why, counted=False, **kw):
+    def _route_local_sub(th_local, counted=False):
+        """Apply subscription routing even when staying on this machine (whenever ROUTER is enabled)."""
+        import sbrouterusage
+        if not sbrouterusage.router_enabled(w.cfg, w.home) or tool not in ("delegate_task", "t3_thread_launch"):
+            return None
+        if codex and event.get("permission_mode") != "bypassPermissions" and (th_local or {}).get("runtime") != "full-access":
+            return None
+        rst = sbrouterusage.read_state(w.home)
+        local_ready = ready_logins(w.home)
+
+        def _pick_and_reserve(s):
+            picked, pwhy = choose_subscription(tool, inp, th_local, rst, local_ready, now,
+                                               sub_sent=s.get("sub_sent") or {}, require_ready=True)
+            if picked:
+                count_sub(s, picked, now)
+            return picked, pwhy
+
+        picked, pwhy = store(_pick_and_reserve)
+        cur_inst = str(((th_local or {}).get("model") or {}).get("instanceId") or "")
+        if picked and picked != cur_inst:
+            sbrouterusage.record_start(w.home, picked, now)
+            sbrouterusage.append_decision(w.home, {"ts": int(now), "tool": tool, "title": entry["title"],
+                                                   "sub": picked, "label": (rst.get("subs") or {}).get(picked, {}).get("label", picked),
+                                                   "machine": here, "why": pwhy})
+            out = {"updatedInput": rewrite_subscription(tool, inp, picked, th_local),
+                   "additionalContext": f"treehouse routed this to subscription {picked} ({pwhy})."}
+            if codex:
+                out["permissionDecision"] = "allow"
+            return {**entry, "sub": picked, "why": pwhy}, out, counted
+        if picked:
+            sbrouterusage.record_start(w.home, picked, now)
+        return None
+
+    def stay(why, counted=False, allow_sub=True, th_local=None, **kw):
+        if allow_sub:
+            routed = _route_local_sub(th_local, counted=counted)
+            if routed is not None:
+                return routed
         return {**entry, "why": why, **kw}, None, counted
     why = stay_reason(tool, inp)
     if why == "explicit":     # T3 knows the machine by id: count the start there
@@ -778,9 +933,9 @@ def _place(event, w, store, now):
         ids = [((t.get("target") or {}).get("environmentId") if tool == "create_threads" else None)
                for t in inp.get("threads") or [{}]]
         env = inp.get("environmentId") or (inp.get("target") or {}).get("environmentId") or ids[0]
-        return stay("the caller chose the machine", to=envs.get(env, ""))
+        return stay("the caller chose the machine", allow_sub=False, to=envs.get(env, ""))
     if why:
-        return stay(why)
+        return stay(why, th_local=w.thread(event.get("session_id")))
     key, call = fingerprint(entry["session"], tool, inp), str(event.get("tool_use_id") or "")
     before = store(lambda s: (s.get("moved") or {}).get(key) if recent(s, "seen", key, now, RETRY_WINDOW) else None) or []
     before = [[before, ""]] if isinstance(before, str) else before      # [[machine, tool call]]
@@ -919,7 +1074,26 @@ def _place(event, w, store, now):
             linked = {n for n in linked if n in infos and infos[n].get("back")}
             if not linked:
                 return here_since("it needs commits that are only on this machine")
-        able = {n for n in linked if n in infos and all(x in (infos[n].get("ready") or {}) for x in logins)}
+        # Never automatically route a flat-rate subscription onto a remote pay-per-token API key
+        import sbrouterusage
+        local_subs = (sbrouterusage.read_state(w.home).get("subs") or {}) if os.path.exists(sbrouterusage.state_path(w.home)) else {}
+        router_on = sbrouterusage.router_enabled(w.cfg, w.home)
+
+        def peer_billing_ok(n):
+            pb_map = infos[n].get("billing") or {}
+            prouter = infos[n].get("router") or {}
+            for x in logins:
+                if not x:
+                    continue
+                pb = pb_map.get(x) or (prouter.get(x) or {}).get("billing")
+                lb = (local_subs.get(x) or {}).get("billing")
+                if pb == "api_key" and lb != "api_key":
+                    return False
+                if router_on and pb not in ("subscription", "proxy"):
+                    return False
+            return True
+        able = {n for n in linked if n in infos and all(x in (infos[n].get("ready") or {}) for x in logins)
+                and peer_billing_ok(n)}
         if best(able) == here:
             return here_since("the machines with more room didn't say what they have" if not infos else
                               "its agent isn't signed in on a machine with more room")
@@ -985,7 +1159,7 @@ def _place(event, w, store, now):
         w.background("_route-prepare", n, stdin=json.dumps({"url": facts["url"]}))
     to, why = got
     if to == here:
-        return stay(why, counted=True)
+        return stay(why, counted=True, th_local=th)
     source = "origin"
     if to in known["here_only"] or facts and not facts["branch"] and not on_origin:
         source = shlex.quote(f"{known['infos'][to]['back']}:{tree}") + " " + sha
@@ -1006,10 +1180,35 @@ def _place(event, w, store, now):
                 {"permissionDecision": "deny", "permissionDecisionReason": launches_instead(inp, plan)}, True)
     if needs:
         w.background("_workspace-go", to, stdin=json.dumps({"root": root, "tree": tree, "sha": sha}))
-    out = {"updatedInput": rewrite(tool, inp, plan), "additionalContext": told(plan, tool)}
+    rewritten = rewrite(tool, inp, plan)
+    picked_sub = ""
+    import sbrouterusage
+    if sbrouterusage.router_enabled(w.cfg, w.home) and tool in ("delegate_task", "t3_thread_launch"):
+        peer_info = (known.get("infos") or {}).get(to) or {}
+        peer_ready = peer_info.get("ready") or {}
+        peer_subs = peer_info.get("router") or {}
+        # Evaluate the target machine's own router/billing summary atomically under lock (never local router.json).
+        peer_rst = {"subs": peer_subs, "starts": {}}
+
+        def _pick_remote(s):
+            p, w_why = choose_subscription(tool, inp, th, peer_rst, peer_ready, now,
+                                           sub_sent=s.get("sub_sent") or {}, require_ready=True)
+            if p:
+                count_sub(s, p, now)
+            return p, w_why
+
+        picked, pwhy = store(_pick_remote)
+        if picked:
+            picked_sub = picked
+            sbrouterusage.record_start(w.home, picked, now)
+            rewritten = rewrite_subscription(tool, rewritten, picked, th)
+            sbrouterusage.append_decision(w.home, {"ts": int(now), "tool": tool, "title": entry["title"],
+                                                   "sub": picked, "label": (peer_subs.get(picked) or {}).get("label", picked),
+                                                   "machine": to, "why": pwhy})
+    out = {"updatedInput": rewritten, "additionalContext": told(plan, tool)}
     if codex:
         out["permissionDecision"] = "allow"
-    return {**entry, "to": to, "why": why}, out, True
+    return {**entry, "to": to, **({"sub": picked_sub} if picked_sub else {}), "why": why}, out, True
 
 
 def run_hook(sb, cfg, user, home, stdin):
@@ -1021,7 +1220,9 @@ def run_hook(sb, cfg, user, home, stdin):
     event, entry, out, w = {}, None, None, None
     try:
         event = json.loads(stdin.read() or "{}")
-        if not isinstance(event, dict) or not is_on(cfg, home) or len(sb.boxes(cfg)) < 2:
+        import sbrouterusage
+        has_multi_sub = sbrouterusage.router_enabled(cfg, home) and len((sbrouterusage.read_state(home).get("subs") or {})) >= 2
+        if not isinstance(event, dict) or (not is_on(cfg, home) and not has_multi_sub) or (len(sb.boxes(cfg)) < 2 and not has_multi_sub):
             return
         signal.signal(signal.SIGALRM, late)
         signal.setitimer(signal.ITIMER_REAL, DEADLINE)

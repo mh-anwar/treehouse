@@ -111,7 +111,14 @@ def public_guard(cfg):
             print(f"public site guard: couldn't ask Cloudflare ({str(e).splitlines()[0][:200]})", file=sys.stderr)
     boxes, now = sb.boxes(cfg), time.time()
     docs = {p: d for p, d in fed_state()["docs"].items() if p in boxes} if len(boxes) > 1 else {}
-    peers = sbfed.public_sites(docs, now, fed_me(cfg) if boxes else "", cfg.get("CF_TUNNEL_ID") or "")
+    sup = {}
+    if sbfed.role(cfg) == "primary":
+        from sbadmincore import handover_state
+        hs = handover_state()
+        if hs.get("from") and hs.get("state") == "done" and hs.get("at"):
+            sup[hs["from"]] = int(hs["at"])
+    peers = sbfed.public_sites(docs, now, fed_me(cfg) if boxes else "", cfg.get("CF_TUNNEL_ID") or "",
+                               superseded_before=sup)
     if conns:  # this machine's own connector that just stopped can still be listed for a minute
         own = own_connector_ids()
         if own is None:

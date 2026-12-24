@@ -213,8 +213,23 @@ def rooms():
 
 def start_on(machine, p, asked=False):
     crash = sb.read_json(crash_state_path(), {}) or {}   # the same agent as for crashes (`box crash agent`)
-    req = {"problem": p, "asked": asked,
-           "agent": [crash["provider"], crash["model"]] if crash.get("provider") and crash.get("model") else []}
+    agent = [crash["provider"], crash["model"]] if crash.get("provider") and crash.get("model") else []
+    if not agent:
+        import sbrouter
+        import sbrouterusage
+        if sbrouterusage.router_enabled(CFG, HOME):
+            rst = sbrouterusage.read_state(HOME)
+            subs = rst.get("subs") or {}
+            pick = sbrouter.choose(list(subs.values()), time.time(),
+                                   starts_by_sub=rst.get("starts") or {},
+                                   allow_api_billing=False, allow_unverified_billing=False)
+            if pick:
+                drv = (subs.get(pick["id"]) or {}).get("driver") or ""
+                model = sbrouter.default_model_for_driver(drv)
+                if model:
+                    agent = [pick["id"], model]
+                    sbrouterusage.record_start(HOME, pick["id"])
+    req = {"problem": p, "asked": asked, "agent": [x for x in agent if x] if len(agent) == 2 and all(agent) else []}
     if machine == me_box():
         return problem_start(req)
     return remote(machine, "problem-start", req, timeout=240)
