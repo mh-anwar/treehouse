@@ -451,6 +451,21 @@ def backup_problems(cfg, now=None, up_days=1):
     return p + backup_failing(st, last_ok, last_try, now)
 
 
+PRUNE_FAILING_S = 2.5 * 86400     # a cleanup runs daily: three in a row have failed
+
+
+def cleanup_problems(now=None):
+    """Old backups that can't be cleaned up, here or for the machines this one keeps them for: new ones go on arriving, so
+    nobody notices until the drive is full."""
+    now = now or time.time()
+    own = sb.read_json(os.path.join(sb.STATE_DIR, "backup.json"), {}) or {}
+    kept = (sb.read_json(os.path.join(sb.STATE_DIR, "backup-serve.json"), {}) or {}).get("machines") or {}
+    since = {"this machine": own.get("prune_failing") if own.get("prune_error") else 0,
+             **{n: (m.get("prune") or {}).get("failing") for n, m in kept.items() if m.get("allowed", True)}}
+    names = sorted(n for n, t in since.items() if t and now - float(t) > PRUNE_FAILING_S)
+    return [("yellow", f"old backups of {', '.join(names)} can't be cleaned up, so the drive fills up (box tune says why)")] if names else []
+
+
 def backup_failing(st, last_ok, last_try, now):
     if not (st.get("error") and last_try):
         return []
@@ -504,7 +519,7 @@ def problems(cfg, g, findings):
         p.append(("red", f"{x['user']}'s `box serve` service {x['name']} is down and won't restart: {x['why']}"
                          + (" (fix: `box serve rm` it, then `box serve add` it again from a lasting folder)"
                             if x.get("folder_gone") else " (`box serve logs " + x["name"] + "` says why)")))
-    p += backup_problems(cfg, up_days=g.get("uptime_days", 1))
+    p += backup_problems(cfg, up_days=g.get("uptime_days", 1)) + cleanup_problems()
     up = sb.read_json(os.path.join(sb.STATE_DIR, "update.json"), {}) or {}
     if up.get("state") in ("failed", "rolled_back") and time.time() - float(up.get("finished") or 0) < 2 * 86400:
         p.append(("red", ("treehouse's update to " + str(up.get("failed_commit") or "?") + " failed its checks; the "

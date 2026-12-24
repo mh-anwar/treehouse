@@ -36,6 +36,8 @@ except Exception:
     sbunits, UNIT_DIR = None, "/etc/systemd/system"
 SYSCTL_INSTALLED = "/etc/sysctl.d/60-sharedbox-*.conf"
 SYSCTL_REPO = os.path.join(os.path.dirname(HERE), "etc", "sysctl-*.conf")  # running from a checkout
+# the package on NixOS, whose configuration sets the same values itself (nix/parts/core.nix reads these files)
+SYSCTL_NIX = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__)))), "share", "treehouse", "src", "etc", "sysctl-*.conf")
 
 
 def read(path, default=""):
@@ -53,7 +55,7 @@ def sysctl_path(key):
 def shipped_sysctls():
     """{key: (value, file, why)} from treehouse's sysctl files: the installed ones, plus a checkout's own when run
     from one (so a setting added to the repo shows up as missing before it's deployed)."""
-    files = sorted(glob.glob(SYSCTL_INSTALLED)) + sorted(glob.glob(SYSCTL_REPO))
+    files = sorted(glob.glob(SYSCTL_INSTALLED)) + sorted(glob.glob(SYSCTL_REPO)) or sorted(glob.glob(SYSCTL_NIX))
     out = {}
     for fn in files:
         why = []

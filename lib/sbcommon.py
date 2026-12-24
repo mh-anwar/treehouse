@@ -758,6 +758,18 @@ def recent_events(n=50):
     return out
 
 
+DOCKER_CLI = ("/run/current-system/sw/bin/docker", "/usr/bin/docker", "/usr/local/bin/docker", "/bin/docker")
+
+
+def real_docker(paths=DOCKER_CLI):
+    """The Docker command itself, or None. Never treehouse's own `docker` (bin/sharedbox-docker), which waits for a slot: on
+    NixOS /usr/bin/docker is that one too (envfs), and called from a service it only answers "cannot execute"."""
+    for p in paths:
+        if os.access(p, os.X_OK) and os.path.basename(os.path.realpath(p)) != "sharedbox-docker":
+            return p
+    return None
+
+
 # ---------- registry ----------
 
 def registry():

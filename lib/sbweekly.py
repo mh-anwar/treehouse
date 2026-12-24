@@ -31,6 +31,7 @@ import subprocess
 import time
 
 import sbclean
+import sbcommon as sb
 
 DAY = 86400
 WEEK = 7 * DAY
@@ -61,7 +62,6 @@ PNPM_STORE = ".local/share/pnpm/store"
 # every path a deletion may start from; safe_target refuses anything else
 ALLOWED = tuple(r for r, *_ in DIR_TARGETS + AGED_TARGETS) + (PLAYWRIGHT, UV_DIR, PNPM_STORE)
 
-DOCKER_BIN = ("/usr/bin/docker", "/usr/local/bin/docker", "/bin/docker")
 BUILD_CACHE_AGE = "168h"   # build cache unused for 7 days
 STALE_AGE = "720h"         # stopped containers / unused images created more than 30 days ago
 
@@ -271,11 +271,8 @@ def mirror_pass(home, plan, dry, in_use, paths_now=None):
 # ---------- docker ----------
 
 def docker_bin():
-    """The real docker CLI (not a wrapper in ~/.local/bin), or None."""
-    for p in DOCKER_BIN:
-        if os.access(p, os.X_OK):
-            return p
-    return None
+    """The real docker CLI (no wrapper), or None."""
+    return sb.real_docker()
 
 
 CONTAINERS_REASON = "Docker containers stopped over 30 days ago, holding no data"
@@ -386,9 +383,9 @@ def docker_pass(sock, dry, label):
     exe = docker_bin()
     if not exe or not _sock_ok(sock):
         return []
-    rc, _, _ = _docker(exe, ["-H", f"unix://{sock}", "version", "--format", "{{.Server.Version}}"], 30)
-    if rc != 0:
-        return []  # daemon not answering: leave it alone
+    rc, _, err = _docker(exe, ["-H", f"unix://{sock}", "version", "--format", "{{.Server.Version}}"], 30)
+    if rc != 0:     # daemon not answering: leave it alone, and say so
+        return [{"path": f"{label}: docker", "bytes": 0, "reason": "Docker couldn't be asked", "error": err.strip()[-200:] or f"exit {rc}"}]
     rows = []
     rc, out, _ = _docker(exe, ["-H", f"unix://{sock}", "ps", "-a", "--filter", "status=exited", "--filter",
                                "status=created", "--filter", "status=dead", "--format",
@@ -571,7 +568,7 @@ def plan_from(cfg, dry):
 REASONS = ({r for _, r, _ in DIR_TARGETS} | {r for _, r, _ in AGED_TARGETS}
            | {r for _a, r in docker_commands("x")}   # the same list docker_pass runs: never out of step
            | {MIRROR_REASON, "old Playwright build", "uv cache (over the size cap)", "uv cache prune", "pnpm store prune",
-              CONTAINERS_REASON, "journal trim", "journal over the size cap", "journal entries older than the cap"})
+              CONTAINERS_REASON, "Docker couldn't be asked", "journal trim", "journal over the size cap", "journal entries older than the cap"})
 
 
 def by_reason(rows):

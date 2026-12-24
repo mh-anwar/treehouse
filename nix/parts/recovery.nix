@@ -189,15 +189,16 @@ in
         wantedBy = [ "multi-user.target" ];
         after = [ "local-fs.target" ];
         serviceConfig.Type = "oneshot";
-        path = [ pkgs.coreutils pkgs.gnugrep pkgs.util-linux ];
+        path = [ pkgs.coreutils pkgs.gnugrep pkgs.util-linux pkgs.getent ];
         script = ''
           mkdir -p /var/lib/treehouse/recovery
+          home=$(getent passwd ${lib.escapeShellArg tcfg.owner} | cut -d: -f6)
+          [ -n "$home" ] || { echo "no home folder found for ${tcfg.owner}: their own keys would be missing" >&2; exit 1; }
           tmp=$(mktemp)
           { printf '%s\n' ${lib.escapeShellArgs tcfg.ownerKeys}
             ${lib.optionalString tcfg.ownerPasswordlessSudo ''
             # the owner can already become root, so their own key file may open root's rescue too
-            home=$(getent passwd ${lib.escapeShellArg tcfg.owner} | cut -d: -f6)
-            [ -n "$home" ] && [ -f "$home/.ssh/authorized_keys" ] && cat "$home/.ssh/authorized_keys"
+            [ -f "$home/.ssh/authorized_keys" ] && cat "$home/.ssh/authorized_keys"
             ''}            [ -f /root/.ssh/authorized_keys ] && cat /root/.ssh/authorized_keys
           } | grep -E '^(ssh-|ecdsa-|sk-)' | grep -v -E '(^|[ ,])(command|from)=' | sort -u > "$tmp" || true
           install -m 0644 "$tmp" ${runtimeKeys}; rm -f "$tmp"

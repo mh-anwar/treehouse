@@ -2,6 +2,8 @@
 their project; never under a keep-running entry. Stdlib only, no root, no Docker.
     python3 -m unittest discover -s tests -v"""
 
+import io
+import contextlib
 import os
 import sys
 import tempfile
@@ -144,6 +146,23 @@ class Scope(unittest.TestCase):
             acts = d.run({"DB_IDLE_STOP_HOURS": "2"}, [])
         self.assertEqual([a[1] for a in acts], ["app"])
         self.assertEqual(len(stopped), 1)
+
+    def test_docker_that_cannot_be_asked_is_not_no_databases(self):
+        """On NixOS the path led to treehouse's own `docker`, which failed, and every machine read that as "no databases"."""
+        with contextlib.redirect_stderr(io.StringIO()) as err, mock.patch.object(d, "_docker", lambda *a, **k: (126, "", "cannot execute")):
+            self.assertIsNone(d.stacks("docker", "/x.sock"))
+        self.assertIn("cannot execute", err.getvalue())
+        with mock.patch.object(d, "_docker", lambda *a, **k: (0, "", "")):
+            self.assertEqual(d.stacks("docker", "/x.sock"), {})
+        with tempfile.TemporaryDirectory() as t:
+            ours, real, link = (os.path.join(t, n) for n in ("sharedbox-docker", "docker-29", "docker"))
+            for p in (ours, real):
+                with open(p, "w") as f:
+                    f.write("#!/bin/sh\n")
+                os.chmod(p, 0o755)
+            os.symlink(ours, link)
+            self.assertIsNone(d.sb.real_docker((link, os.path.join(t, "none"))))
+            self.assertEqual(d.sb.real_docker((link, real)), real)
 
     def test_socket_must_be_the_accounts_own(self):
         import socket as so

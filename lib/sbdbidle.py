@@ -31,6 +31,7 @@ import socket
 import stat
 import struct
 import subprocess
+import sys
 import time
 
 import sbagents
@@ -41,7 +42,6 @@ STATE = os.path.join(sb.STATE_DIR, "db-idle.json")
 KEEP_FILE = os.path.join(".config", "treehouse", "keep-running")
 STOP_TIMEOUT = 60          # seconds a database gets to flush and shut down cleanly before Docker kills it
 GROUP_LABELS = ("com.docker.compose.project", "com.supabase.cli.project")
-DOCKER_BIN = ("/usr/bin/docker", "/usr/local/bin/docker")
 
 
 def idle_hours(cfg):
@@ -163,7 +163,7 @@ def busy_here(uids, keys):
 # ---------- docker ----------
 
 def docker_bin():
-    return next((p for p in DOCKER_BIN if os.access(p, os.X_OK)), None)
+    return sb.real_docker()
 
 
 def _docker(exe, sock, args, timeout=60):
@@ -178,9 +178,12 @@ def _docker(exe, sock, args, timeout=60):
 
 def stacks(exe, sock):
     """{stack name: [member]} of running containers that are, or belong to a stack with, a database.
-    member: {id, name, image, pid, started, network, ips}."""
-    rc, out, _ = _docker(exe, sock, ["ps", "-q", "--no-trunc"])
-    ids = out.split() if rc == 0 else []
+    member: {id, name, image, pid, started, network, ips}. None when Docker couldn't be asked (that isn't "none")."""
+    rc, out, err = _docker(exe, sock, ["ps", "-q", "--no-trunc"])
+    if rc != 0:
+        print(f"databases: {exe} at {sock} failed ({rc}): {err.strip()[-200:]}", file=sys.stderr)
+        return None
+    ids = out.split()
     if not ids:
         return {}
     rc, out, _ = _docker(exe, sock, ["inspect", *ids])
@@ -324,6 +327,8 @@ def run(cfg, users, now=None, dry=False):
     seen, actions = {}, []
     for acct, sock, pw0 in daemons:
         found = stacks(exe, sock)
+        if found is None:       # keep what is known about its databases: nobody saw them stop
+            seen.update({k: v for k, v in state.items() if k.startswith(f"{acct or 'system'}/")})
         if not found:
             continue
         for stack, members in sorted(found.items()):
