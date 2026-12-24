@@ -1,5 +1,6 @@
 """Test browsers on another machine (lib/sbbrowser.py): the whole way with stand-ins for ssh, bubblewrap and Chromium,
 and the decisions about what may move and where."""
+import contextlib
 import fcntl
 import http.server
 import json
@@ -165,6 +166,25 @@ class Whole(unittest.TestCase):
                     return d.get("result", d.get("error"))
                 self.events.append(d)
         return ask
+
+    def test_only_the_browser_is_marked_to_go_first(self):
+        """It once marked every program of the account, the databases and the systemd manager too."""
+        other = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(lambda: (other.kill(), other.wait()))
+        with open(f"/proc/{other.pid}/oom_score_adj") as f:
+            before = f.read()
+        ask = self.start()
+        self.assertEqual(self.side(ask), "there")
+        marked, until = [], time.time() + 20
+        while not marked and time.time() < until:
+            time.sleep(0.5)
+            for p in b.family(self.p.pid):
+                with contextlib.suppress(OSError), open(f"/proc/{p}/cmdline") as c, open(f"/proc/{p}/oom_score_adj") as f:
+                    if "/box/" in c.read() and f.read().strip() == "900":
+                        marked.append(p)
+        self.assertTrue(marked)
+        with open(f"/proc/{other.pid}/oom_score_adj") as f:
+            self.assertEqual(f.read(), before)
 
     def side(self, ask):
         return ask("Browser.getVersion")["side"]
