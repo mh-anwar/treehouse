@@ -61,7 +61,7 @@ comes back after the links worked again.
 5. Something only the owner can do (hardware, a sign-in, a decision): say exactly what, and leave
    the thread unsettled.
 
-Never stop processes by name; never restart the owner's own T3 (this thread runs in it).
+Never stop processes by name; never restart the owner T3 (this thread runs in it).
 
 ## Output: report.md
 

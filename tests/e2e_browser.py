@@ -92,7 +92,7 @@ OWNER_T3_PORT = PORT_BASE + 75
 SHARED_BASE = PORT_BASE + 60
 TS_IP = "100.64.0.5"  # the box's Tailscale IP in every address a friend sees (never its short name)
 PUBLIC = f"https://treehouse.test:{TLS_PORT}"
-ME = pwd.getpwuid(os.getuid()).pw_name  # the owner's own account must exist on the system
+ME = pwd.getpwuid(os.getuid()).pw_name  # the owner account must exist on the system
 UIDS = {"alice": 2000, "bob": 2001, "carol": 2002, "dave": 2003, "erin": 2004}
 PORT_OF = {u: PORT_BASE + (uid - 2000) * 10 for u, uid in UIDS.items()}
 
@@ -262,7 +262,7 @@ ACCOUNTS = {  # what `box _portal status` would say for each account
          "boxes": {"oakbox": {"ssh": True, "logins": {"claude": True, "codex": True, "antigravity": False},
                                    "accounts": {"claude": "owner@x.io", "codex": "owner.chatgpt@x.io"}},
                    "elmbox": {"ssh": True, "logins": {"claude": False, "codex": False, "antigravity": False}}},
-         "servers": [{"name": "site", "state": "running", "port": "8080", "about": "The owner's portfolio site",
+         "servers": [{"name": "site", "state": "running", "port": "8080", "about": "A portfolio site",
                       "importance": "safe-to-stop", "hackathon": "pause", "by": ME, "agent": "Codex"},
                      # enough servers for the filter and sort bar; "voicehub" was made during a hackathon
                      {"name": "voicehub", "state": "running", "about": "Voice-built apps hub from the hackathon",
@@ -428,7 +428,7 @@ def _fake_root(req):
                                 "telegram-setup", "restore", "projects", "running-stop-any", "serve-set", "login",
                                 "code", "check", "peer-login", "peer-check", "peer-code", "logout", "peer-logout",
                                 "power", "history"):
-        return {"ok": False, "error": "not available for the owner's account"}
+        return {"ok": False, "error": "not available for the owner account"}
     if action == "power":  # root: Turn on / Turn off (lib/sbpower.py); nothing is really turned off here
         if not owner:
             return {"ok": False, "error": "not the owner"}
@@ -507,7 +507,7 @@ def _fake_root(req):
         if not owner:
             return {"ok": False, "error": "not available for this account"}
         if action == "hackathon-preview":
-            return {"ok": True, "servers": [{"user": ME, "name": "site", "about": "The owner's portfolio site"}]}
+            return {"ok": True, "servers": [{"user": ME, "name": "site", "about": "A portfolio site"}]}
         if action == "invite-revoke":
             return {"ok": True, "message": "Invite cancelled. Its link no longer works."}
         reg = sb.registry()
@@ -1552,7 +1552,7 @@ def start_cards(browser):
 def boxes_card(browser):
     """The Machines tab (everyone): one card per machine (this one, a live one with full numbers, an offline one).
     The owner sees all of BOXES with links; alice sees the machines she has an account on, without links to the
-    owner's T3. Old ?tab=boxes links land on Machines."""
+    owner T3. Old ?tab=boxes links land on Machines."""
     for width, scheme in ((1280, "dark"), (390, "light")):
         s = Session(browser, "owner", "tok-owner", width=width, scheme=scheme)
         s.page.goto(url("/_box/me?tab=boxes"))
@@ -1627,7 +1627,7 @@ def boxes_card(browser):
             if m not in body:
                 fail("alice", where, f"lacks {m!r}")
         if s.page.locator("#machines a[href*='3773']").count() or "treehouse version" in body:
-            fail("alice", where, "a friend sees the owner's links or versions")
+            fail("alice", where, "a friend sees the owner account's links or versions")
         if s.page.locator("#machines button", has_text="Turn").count():
             fail("alice", where, "a friend sees Turn on / Turn off")
         # her per-machine AI accounts: a different Claude account on oakbox, and Sign in there
@@ -1744,7 +1744,7 @@ def history_tab(browser):
 
 
 def running_card(browser):
-    """The Running card (alice: rows, the forgotten-database flag, Stop with its result in the card), the owner's
+    """The Running card (alice: rows, the forgotten-database flag, Stop with its result in the card), the owner
     Running tab, and group-server descriptions (escaped; a missing one asks for it)."""
     import copy
     saved = copy.deepcopy(RUNNING)
@@ -1788,7 +1788,7 @@ def running_card(browser):
     s.drain(where)
     s.close()
     RUNNING.clear()
-    RUNNING.update(copy.deepcopy(saved))  # alice stopped shop-db above; the owner's tab starts from the full list
+    RUNNING.update(copy.deepcopy(saved))  # alice stopped shop-db above; the owner tab starts from the full list
     s = Session(browser, "owner", "tok-owner")
     s.page.goto(url("/_box/me?tab=running"))
     where = "owner running tab"
@@ -1808,7 +1808,7 @@ def running_card(browser):
         return panel.inner_text(), panel.locator("button")
     # someone else's database: the panel names whose it is, the result shows in the card, no jump
     s.page.evaluate("window.scrollTo(0, 400)")
-    row = s.page.locator(".runall li", has_text="shop-db")  # alice's (the owner's copy is called notes-index)
+    row = s.page.locator(".runall li", has_text="shop-db")  # alice's (the owner account's copy is called notes-index)
     said, go = stop_says(row)
     if "This is alice's" not in said:
         fail("owner", where, f"Stop on alice's database didn't say whose it is: {said!r}")
@@ -2077,7 +2077,7 @@ def keyboard(browser):
 
 def phone_tabs(browser):
     """On a phone the tabs take one row (two for the owner, whose own tabs are the second), all of them in sight; an
-    overloaded machine says what it's short of on Machines and on the owner's Home."""
+    overloaded machine says what it's short of on Machines and on the owner Home."""
     peer = sbwebmachines.PEERS["oakbox"]["data"]
     was = dict(peer)
     peer.update(level="busy", psi_cpu=71.0, psi_mem=30.0, psi_io=3.0)
@@ -2136,7 +2136,7 @@ def folded_forms(browser):
 
 
 def usage_page(browser):
-    """The owner's Usage page on the Tailscale address: fits a phone, fills in, and says so when the machine stops
+    """The owner Usage page on the Tailscale address: fits a phone, fills in, and says so when the machine stops
     answering."""
     class Tailnet(w.Handler):
         def ident(self):

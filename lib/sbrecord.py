@@ -22,7 +22,7 @@ STATE_DIR/records/:
   view-<user>.json  0640 root:<user's group>: what that account may read, for every machine:
                     {"v", "here", "ts", "machines": {name: {"ts", "here", "record"}}}; rewritten only when a
                     record in it changes (the times come from heard.json: with_heard)
-                    The owner's accounts get everything. A friend gets the machine itself (no serial numbers,
+                    The owner accounts get everything. A friend gets the machine itself (no serial numbers,
                     network card addresses, Wi-Fi name, fstab or other people's servers) plus their own servers
                     and laptops.
 `box machines record [NAME]` prints a view as text, with the steps to bring the machine back worked out from its
@@ -468,7 +468,7 @@ def clean_record(r, peer):
 
 
 def view(rec, account, owner):
-    """What `account` may read of one record. The owner's accounts: everything. Friends: the machine, without
+    """What `account` may read of one record. The owner accounts: everything. Friends: the machine, without
     serial numbers, network card addresses, the Wi-Fi name, fstab, other devices or other accounts."""
     if owner or not isinstance(rec, dict):
         return rec
@@ -577,7 +577,7 @@ def recovery(rec, others, stale):
                      "button, or a smart plug turns it off and on if its BIOS powers on after a power cut.")
     ts_ip = (rec.get("about") or {}).get("tailscale_ip")
     lan = [i for i in net.get("interfaces") or [] if i.get("kind") in ("cable", "Wi-Fi") and i.get("ipv4")]
-    user = acc.get("owner") or "the owner's account"
+    user = acc.get("owner") or "the owner account"
     if ts_ip:
         steps.append(f"Over Tailscale: `ssh {me}` from another machine (or {user}@{ts_ip}).")
     if lan:
@@ -710,7 +710,7 @@ def render(doc, name, now=None, account=""):
     if acc:
         L += ["", "## Getting in", ""]
         if acc.get("owner"):
-            L.append(f"- Owner's account: {acc['owner']}" + (f"; admins: {', '.join(acc['admins'])}"
+            L.append(f"- Owner account: {acc['owner']}" + (f"; admins: {', '.join(acc['admins'])}"
                                                              if acc.get("admins") else ""))
         L.append(f"- SSH port {acc.get('ssh_port', 22)}; from the local network: {acc.get('lan_ssh') or 'unknown'}")
         for k in acc.get("host_keys") or []:

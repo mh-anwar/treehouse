@@ -10,7 +10,7 @@ happened, what they have to do, and one step. It never has a command, a file nam
 |---|---|
 | The main machine is off for 40 minutes | "birchbox went off at 14:02 and didn't come back by itself. Press its power button, and check that its power and network cables are in." |
 | Another machine is off for 2 hours, and an agent couldn't bring it back | The same |
-| An agent found that only a person can decide or act: a drive that is dying, signs of a break-in, a full disk where only the owner's own things are left to delete, money, a domain that ran out, who may get in. It asks at once, once a month per problem at most | "The disk in oakbox is failing. It needs a new one, about 60 dollars. Tell any agent: order it." |
+| An agent found that only a person can decide or act: a drive that is dying, signs of a break-in, a full disk where only the owner account's files are left to delete, money, a domain that ran out, who may get in. It asks at once, once a month per problem at most | "The disk in oakbox is failing. It needs a new one, about 60 dollars. Tell any agent: order it." |
 | A request that costs money, gives a friend access, deletes something or is a real risk. Asked once; unanswered for 14 days it closes | "bob asks for something: he wants a paid tool, 5 dollars a month. Tell any agent: yes or no to bob's request." |
 | An emergency no agent solves (the next table says how soon) | "oakbox is almost out of disk space. No agent could start on it. Tell any agent: show me what takes the most space on oakbox. Then say what may go." |
 | A machine has the same start-up trouble for more than 3 days in a row | "oakbox may not start again after its next restart. Agents tried for 3 days and couldn't fix it. Tell any agent: what does oakbox need from me?" |
@@ -51,7 +51,7 @@ One problem is one message, whoever sends it, until it is over and happens again
 | What | Which agent |
 |---|---|
 | Security findings, one problem per cause, whatever the count | A thread of its own (`lib/sbproblems.py`) |
-| A failed service, one of the owner's servers that keeps failing, updates that fail, coding agents that don't update, critical holes an update closes, a disk getting full, three restarts by itself in 14 days, three alike `box issue` notes in 14 days | The same |
+| A failed service, one of the owner account's servers that keeps failing, updates that fail, coding agents that don't update, critical holes an update closes, a disk getting full, three restarts by itself in 14 days, three alike `box issue` notes in 14 days | The same |
 | The emergencies above, until one of those rows applies | The same, first in line |
 | A machine that started in a fallback mode, wouldn't start again, held its restart, or has a broken recovery path; another machine that is off, in the first 2 hours | The "Machine trouble" thread |
 | An update or a restart for security fixes that has waited for several nights, packages that are weeks old | The same, as findings of the security check |

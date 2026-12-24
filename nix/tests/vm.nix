@@ -1079,7 +1079,7 @@ let
 
       machine.wait_for_unit("multi-user.target")
 
-      with subtest("the owner's servers run without a login"):
+      with subtest("the owner account's servers run without a login"):
           machine.wait_until_succeeds("test -e /var/lib/systemd/linger/ada")
           machine.wait_until_succeeds("systemctl is-active user@$(id -u ada).service")
 

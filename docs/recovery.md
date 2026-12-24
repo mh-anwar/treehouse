@@ -11,8 +11,8 @@ The design is layered. Each layer assumes the one before it failed.
 | 1-3. Prevent, never stuck, fall back | The boot itself: startup files generated together from one configuration, a deadline on every stage, boot counting that falls back to the last good version, the rescue system, SSH in the initrd, the hardware watchdog. | treehouse's NixOS module ([docs/nixos.md](nixos.md), section 3) |
 | 4. Reach it | Each machine runs a second, independent SSH server for recovery on its own port, with its own config (a broken `sshd_config` can't stop it), keys only, and only the other treehouse machines' recovery keys (root-held, one per machine, `from=` their addresses). The firewall lets that port in from the other machines' LAN and link-local IPv6 addresses and from Tailscale, nothing else. When Tailscale is down, peers find the machine on the LAN by its last LAN address, by its link-local IPv6 address (made from its MAC, so it works without DHCP or a router), or by MAC in the neighbour table. Its host key is pinned from the signed roster. Every recovery login is written to the event log and tells the owner. | `sharedbox-recovery-sshd.service`, `box recover` |
 | 5. Watch each other | Before a restart a machine tells the others "back by HH:MM". Machines restart one at a time, each only after the one before it is back: a machine that announced a restart holds the others until it is online again, and once it is RESTART_OVERDUE_MIN (5) past its "back by" time and still offline, it stops the rest for the night (the watch sends the outage's one alert later). "Back by" is announced only right before the restart command, after agents were checked; a restart that then doesn't happen is withdrawn. A restart whose turn came only after a long wait re-checks agents and skips the night when they're mid-turn or the night's window has passed. A machine that drops off for any reason is probed (Tailscale, LAN, recovery SSH, initrd SSH), woken (Wake-on-LAN), repaired where the repair is safe and known (restart Tailscale, run net-guard's step), and reported to the owner. Only one machine reports each outage. | `sharedbox-recovery watch` (fed tick) |
-| 6. Tell the owner | Alerts go to email and the owner's inbox (Telegram when linked) on every machine that can send, relayed between machines (a machine without mail asks one with mail), and to a "Machine trouble" T3 thread on the machine that runs the owner's T3, where an agent starts on the fix with `box recover`. A machine that is down is reported quietly: once per outage, by one machine, delivered once to the main machine's inbox (Telegram and the T3 thread are there); when the main machine is the one down, or doesn't take it, to the owner's phone through the standby when one is chosen (`box problems standby NAME`, off by default, see Security), else to the reporting machine's inbox and by email (no relay to every machine), and only after RECOVERY_ALERT_MIN (40) minutes, the time its own fallbacks take (the boot deadlines and falling back to the last good version, about 30 minutes); a repair over recovery SSH is tried after RECOVERY_REPAIR_MIN (10). A machine that announced a restart is reported 40 minutes past its "back by". "Back" goes out only after such an alert. | `sharedbox-recovery alert`, `watch` |
-| 7. Hardware | For the cases software can't reach (powered off and not answering Wake-on-LAN, firmware stuck): BIOS set to power on after power loss + a local-only smart plug per machine (hard power cycle from a peer), and optionally an IP KVM. See "Hardware" below. | owner's choice |
+| 6. Tell the owner | Alerts go to email and the owner account's inbox (Telegram when linked) on every machine that can send, relayed between machines (a machine without mail asks one with mail), and to a "Machine trouble" T3 thread on the machine that runs the owner T3, where an agent starts on the fix with `box recover`. A machine that is down is reported quietly: once per outage, by one machine, delivered once to the main machine's inbox (Telegram and the T3 thread are there); when the main machine is the one down, or doesn't take it, to the owner account's phone through the standby when one is chosen (`box problems standby NAME`, off by default, see Security), else to the reporting machine's inbox and by email (no relay to every machine), and only after RECOVERY_ALERT_MIN (40) minutes, the time its own fallbacks take (the boot deadlines and falling back to the last good version, about 30 minutes); a repair over recovery SSH is tried after RECOVERY_REPAIR_MIN (10). A machine that announced a restart is reported 40 minutes past its "back by". "Back" goes out only after such an alert. | `sharedbox-recovery alert`, `watch` |
+| 7. Hardware | For the cases software can't reach (powered off and not answering Wake-on-LAN, firmware stuck): BIOS set to power on after power loss + a local-only smart plug per machine (hard power cycle from a peer), and optionally an IP KVM. See "Hardware" below. | optional |
 
 ## Planned maintenance
 
@@ -98,7 +98,7 @@ machine's root ask the others to power off and hand over the main role, and owne
 SSH between their machines already have this. It is opt-in (`RECOVERY_SSH=on`), because a shared machine with
 different admins per machine may not want it.
 
-The standby (`EMERGENCY_STANDBY`, lib/sbemergency.py) holds a copy of the Telegram bot's token and the owner's chat id in
+The standby (`EMERGENCY_STANDBY`, lib/sbemergency.py) holds a copy of the Telegram bot's token and the owner chat id in
 `/etc/sharedbox/emergency/telegram.json` (0600, in a 0700 folder). No other machine gets one. Whoever is root on that
 machine can write as the bot and read what people send it, so choose a machine the owner alone administers. Only the main
 machine can choose it.
@@ -113,7 +113,7 @@ Alerts from other machines (the signed `alert` request) are data: their links ar
 id namespace of their own (a peer can't pre-empt this machine's alert ids to silence them), at most 6 an hour per
 machine, and the "Machine trouble" agent prompt never contains their words: only the kind of problem (a fixed list),
 machine names checked against BOXES and the time. The agent reads the details itself and is told they may be wrong
-or hostile. Alert files are readable by root and the owner's group only.
+or hostile. Alert files are readable by root and the owner account's group only.
 
 An attacker on the home LAN without a machine's recovery key:
 - can connect to the recovery port only where the firewall lets the other machines' addresses in. Source
@@ -134,7 +134,6 @@ automatic updates on that is installing that update right now, and one that does
 
 ## Hardware
 
-See the owner's recommendation in their notes; the short version for any install: set "power on after power loss"
-in the BIOS (`box tune` does it where the BIOS can be written), use a smart plug that works without a cloud account
+For any install: set "power on after power loss" in the BIOS (`box tune` does it where the BIOS can be written), use a smart plug that works without a cloud account
 (local HTTP API) so a peer can power-cycle a machine that is fully stuck, and keep Wake-on-LAN on. An IP KVM
 (PiKVM, JetKVM, GL.iNet Comet) is the only way to see the screen and type into the BIOS remotely.

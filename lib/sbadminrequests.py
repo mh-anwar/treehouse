@@ -169,7 +169,7 @@ def never_installed(cfg, names):
 def req_check(cfg, rec):
     """Decide a package request: ("install", names, "") / ("waiting", [], why) / ("unknown", [], why), which closes it
     without bothering the owner. A requested package goes into the requester's own Nix profile (no root, no system change, nothing
-    on anyone else's PATH), so it needs no owner's OK; REQUEST_NEVER still holds, and the name must exist in nixpkgs.
+    on anyone else's PATH), so it needs no approval; REQUEST_NEVER still holds, and the name must exist in nixpkgs.
     docs/nixos.md section 4."""
     pkgs = [p for p in (rec.get("packages") or []) if p]
     if not pkgs:
@@ -242,7 +242,7 @@ def req_finish(cfg, rid, state, reason="", by=None, installed=None, auto=None):
 
 
 def write_request_views(cfg, db=None):
-    """The open requests for the owner's dashboard (REQUESTS_JSON, 0640 root:sharedbox), and each friend's own
+    """The open requests for the owner dashboard (REQUESTS_JSON, 0640 root:sharedbox), and each friend's own
     requests in USER_STATE/<user>/requests.json (0640 root:<their group>) for `box request status`."""
     db = db or req_db()
     recs = sorted(db["requests"].values(), key=lambda r: r.get("ts", 0))
@@ -577,7 +577,7 @@ def req_agent(cfg, r):
 
 
 def req_fyi_agent(r, ans, outcome):
-    """A line in the owner's hourly FYI email: what the request agent decided and did."""
+    """A line in the owner account's hourly FYI email: what the request agent decided and did."""
     cmds = "; ".join(ans.get("commands") or [])
     pk = " ".join(ans.get("packages") or [])
     line = f"{outcome}: {ans.get('summary') or req_summary(r)[:120]}" + (f" [ran: {cmds[:200]}]" if cmds else "") \
@@ -587,7 +587,7 @@ def req_fyi_agent(r, ans, outcome):
 
 
 def request_act(cfg, rid, op, by="root", reason=""):
-    """The owner's answer to a request: approve (install it) / done / decline."""
+    """The answer to a request: approve (install it) / done / decline."""
     rid = os.path.basename(str(rid or "").strip())
     rid = rid[:-4] if rid.endswith(".txt") else rid
     if op not in ("approve", "done", "decline"):
@@ -637,5 +637,5 @@ def cmd_requests(cfg, a):
         print(f"{sb.printable(r['id'])}  [{r['state']}]\n  {fmt_t(r['ts'])}  {r['user']}: "
               f"{sb.printable(req_summary(r))}" + (f"\n  ({r['reason']})" if r.get("reason") else ""))
     if reqs:
-        print("\nanswer: box friends requests approve|done|decline ID (as the owner's account), "
+        print("\nanswer: box friends requests approve|done|decline ID (as the owner account), "
               "or sharedbox-admin requests --done ID")

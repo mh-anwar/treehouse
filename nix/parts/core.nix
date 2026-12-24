@@ -172,16 +172,16 @@ lib.mkIf cfg.enable (lib.mkMerge [ {
         ++ lib.optional config.virtualisation.docker.enable "docker";
       openssh.authorizedKeys.keys = cfg.ownerKeys;
       shell = pkgs.bashInteractive;
-      # a converted machine keeps the owner's old range: files of rootless containers are owned by those ids
+      # a converted machine keeps the owner account's old range: files of rootless containers are owned by those ids
       subUidRanges = [ { startUid = cfg.ownerSubIdStart; count = 65536; } ];
       subGidRanges = [ { startGid = cfg.ownerSubIdStart; count = 65536; } ];
     };
     root.openssh.authorizedKeys.keys = cfg.ownerKeys;
   };
-  # Friends get this when their account is made (sbadminaccounts.py). The owner's account comes from this file, and
+  # Friends get this when their account is made (sbadminaccounts.py). The owner account comes from this file, and
   # without it their servers (`box serve`) stop when their last SSH session ends and don't start at boot.
   systemd.services.treehouse-owner-linger = {
-    description = "treehouse: the owner's servers run without a login";
+    description = "treehouse: the owner account's servers run without a login";
     wantedBy = [ "multi-user.target" ];
     after = [ "systemd-logind.service" ];
     unitConfig.ConditionPathExists = "!/var/lib/systemd/linger/${cfg.owner}";

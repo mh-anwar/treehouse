@@ -124,7 +124,7 @@ pkgs.testers.runNixOSTest {
         for m in boxes:
             m.fail(f"test -e {CARD}")   # off: no copy anywhere
 
-    with subtest("the owner's command gives one machine a copy only root can read"):
+    with subtest("an explicit command gives one machine a copy only root can read"):
         print(birchbox.succeed("su - ada -c 'box problems standby oakbox'"))
         oakbox.succeed(f"test $(stat -c %a:%U {CARD}) = 600:root")
         elmbox.fail(f"test -e {CARD}")

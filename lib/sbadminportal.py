@@ -39,7 +39,7 @@ def handle_owner_pair(cfg, rid, req):
     host = sb.tailscale_ip4() if host == "tailscale" else host
     port, home = sb.owner_site_t3(cfg)
     if home and (os.path.realpath(home) != home or not os.path.isdir(home) or os.stat(home).st_uid != pw.pw_uid):
-        return {"ok": False, "error": "OWNER_SITE_T3 doesn't name a folder of the owner's account"}
+        return {"ok": False, "error": "OWNER_SITE_T3 doesn't name a folder of the owner account"}
     deadline = time.time() + 45
     while host and time.time() < deadline:
         try:
@@ -50,7 +50,7 @@ def handle_owner_pair(cfg, rid, req):
             break  # it answered
         except (OSError, ValueError):
             time.sleep(1)
-    # the owner's own T3 runtime (newest), else the system one
+    # the owner T3 runtime (newest), else the system one
     bins = sorted(glob.glob(os.path.join(home or pw.pw_dir, ".t3/runtime/versions/*/t3")), key=os.path.getmtime)
     t3 = bins[-1] if bins else "/usr/local/bin/t3"
     try:
@@ -65,7 +65,7 @@ def handle_owner_pair(cfg, rid, req):
     return {"ok": True, "pair_url": m.group(1)}
 
 
-# what the owner's /_box/me page may do as the owner's own account: the dashboard's server controls, and the same
+# what the owner /_box/me page may do as the owner account: the dashboard's server controls, and the same
 # AI / GitHub logins friends get (login, code, check, peer-login, peer-check: checked below exactly as for a friend).
 # Their SSH keys and T3 Code are their own business, set up on the box itself.
 OWNER_PORTAL_ACTIONS = ("status", "serve-ls", "shared-ls", "serve-ctl", "serve-logs", "shared-ctl", "serve-set",
@@ -75,16 +75,16 @@ OWNER_PORTAL_ACTIONS = ("status", "serve-ls", "shared-ls", "serve-ctl", "serve-l
 OWNER_PORTAL_ACTIONS += ("hackathon",)  # the dashboard's Settings tab: same as `box hackathon on|off`
 OWNER_PORTAL_ACTIONS += ("janitor",)  # the Settings tab's Cleanup card: same as `box janitor act on|off`
 OWNER_PORTAL_ACTIONS += ("janitor-item",)  # the Servers tab's Cleanup card: Keep / Stop (box janitor keep|stop ID)
-OWNER_PORTAL_ACTIONS += ("login", "code", "check", "peer-login", "peer-check")  # the owner's Account tab logins
+OWNER_PORTAL_ACTIONS += ("login", "code", "check", "peer-login", "peer-check")  # the owner Account tab logins
 # the Account tab's per-machine AI accounts: sign in / sign out on one machine, and the code for a sign-in there
 OWNER_PORTAL_ACTIONS += ("peer-code", "logout", "peer-logout", "account-share")
 OWNER_PORTAL_ACTIONS += ("skills-repo",)  # the Account tab's "Your skills" (box skills repo)
 # the buttons that finish a job on its own tab: server descriptions, "still need it?", "keep this project", problem
-# reports on/off (as the owner's own account, like a friend), and the Friends tab's pause/resume/remove/revoke
+# reports on/off (as the owner account, like a friend), and the Friends tab's pause/resume/remove/revoke
 OWNER_PORTAL_ACTIONS += ("serve-describe", "shared-describe", "running-ok", "project-keep", "issues")
 
 OWNER_PORTAL_ACTIONS += OWNER_FRIEND_ACTIONS
-OWNER_PORTAL_ACTIONS += ("history",)  # the History tab: the owner's own old chats (box me chats|prompts|show)
+OWNER_PORTAL_ACTIONS += ("history",)  # the History tab: the owner account's old chats (box me chats|prompts|show)
 OWNER_PORTAL_ACTIONS += ("power",)  # the Machines tab's Turn on / Turn off (lib/sbpower.py)
 OWNER_PORTAL_ACTIONS += ("backup-password",)  # Home's "Needs you": the backup drive's password (lib/sbbackupauto.py)
 ACCOUNT_KEYS = ("claude", "codex", "antigravity")  # logins each machine can have its own account for
@@ -93,7 +93,7 @@ ACCOUNT_KEYS = ("claude", "codex", "antigravity")  # logins each machine can hav
 def handle_team(name, pw, req):
     """Teammates' agents in this account's T3. Each half runs as its own account (`box _portal team`): the T3's
     owner mints a one-time pairing link labelled for the teammate, the teammate's T3 links it at the access
-    level the owner picked. Revoking ends the session on the owner's side and forgets the link on the other."""
+    level the owner picked. Revoking ends the session on this side and forgets the link on the other."""
     op = req.get("op")
     mates = sorted(n for n, r in sb.friend_users().items() if n != name and r.get("status", "active") == "active")
     if op == "list":
@@ -133,7 +133,7 @@ def handle_portal(cfg, rid, req):
         email = cf_email(cfg, req.get("cf_jwt")) if cf_mode(cfg) else None
         name, _ = sb.user_by_email(email) if email else (None, None)
         if not name and email and email in sb.owner_emails(cfg) and not sb.email_taken(email):
-            pw = owner_t3_user(cfg)  # CF_OWNER_EMAILS act as the owner's own account (never a friend's)
+            pw = owner_t3_user(cfg)  # CF_OWNER_EMAILS act as the owner account (never a friend's)
             if not pw:
                 return {"ok": False, "error": "OWNER_T3_USER doesn't exist"}
             name, owner = pw.pw_name, True
@@ -150,12 +150,12 @@ def handle_portal(cfg, rid, req):
             return {"ok": False, "error": "no account for this Tailscale login yet"}
     if owner:
         if req.get("action") not in OWNER_PORTAL_ACTIONS:
-            return {"ok": False, "error": "not available for the owner's account"}
+            return {"ok": False, "error": "not available for the owner account"}
         if req.get("action") == "boost":
             return handle_boost(cfg, name, req)
         if req.get("action") == "telegram":
             return handle_telegram(cfg, name, req)
-        if req.get("action") == "telegram-setup":  # the owner's Settings tab: paste the @BotFather token, or off
+        if req.get("action") == "telegram-setup":  # the owner Settings tab: paste the @BotFather token, or off
             if req.get("op") == "off":
                 telegram_off(cfg, by=name)
                 return {"ok": True, "message": "Telegram is off. Everyone's phone connections are kept and work again when it's back on."}
@@ -172,7 +172,7 @@ def handle_portal(cfg, rid, req):
             return hackathon_set(cfg, {k: req.get(k) for k in ("op", "until", "users")}, name)
         if req.get("action") == "janitor":  # {"op": "act"|"report"}: the cleanup may stop leftovers, or only report
             return janitor_set(cfg, req, name)
-        if req.get("action") == "invite":  # the owner's dashboard: same as `box invite --email ... --note ...`
+        if req.get("action") == "invite":  # the owner dashboard: same as `box invite --email ... --note ...`
             try:
                 res = invite_account(cfg, None, str(req.get("note") or "")[:120], by=name,
                                      email=str(req.get("email") or "")[:300] or None)

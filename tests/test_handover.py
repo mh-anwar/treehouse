@@ -694,7 +694,7 @@ class HandOver(TwoMachines):
         self.assertTrue(res["ok"], res)
         self.assertEqual(res["taken"], ["dave"])
         self.assertIn("email and Telegram settings to oakbox now", res["message"])
-        self.assertIn("the owner's T3 port", res["message"])   # left behind, the owner lost T3 on the public site
+        self.assertIn("the owner T3 port", res["message"])   # left behind, the owner lost T3 on the public site
         self.assertIn("run box machines main birchbox on oakbox", res["message"])
         # oakbox: the main machine, with the full records (emails), the group server (unit written, not started),
         # the skill, the invite; its roster says so at once

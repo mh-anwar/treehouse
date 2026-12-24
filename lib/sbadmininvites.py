@@ -133,7 +133,7 @@ def invite_account(cfg, days=None, note=None, by=None, email=None, username=None
     if taken:
         raise InviteError(f"{email} already belongs to the account {taken}")
     if email in sb.owner_emails(cfg):
-        raise InviteError(f"{email} is the owner's own sign-in: an invite needs the friend's email")
+        raise InviteError(f"{email} is the owner sign-in: an invite needs the friend's email")
     if username:
         username = username.strip().lower()
         if username in sb.registry().get("users", {}):
@@ -146,7 +146,7 @@ def invite_account(cfg, days=None, note=None, by=None, email=None, username=None
     err = cf_access(cfg, add=[email], quiet=True)
     if err:
         raise InviteError(f"couldn't allow {email} in Cloudflare Access: {err}")
-    # an invite is the owner's approval, so JOIN_MODE doesn't apply; MAX_USERS does (inside create_user)
+    # an invite is an approval by the owner, so JOIN_MODE doesn't apply; MAX_USERS does (inside create_user)
     with account_lock():  # the record is finished in one go: a sign-up or a hand-over package never sees half of it
         rec, err = create_user(cfg, username, "", login="cloudflare", email=email or None)
         if not err:

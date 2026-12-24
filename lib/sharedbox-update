@@ -1,7 +1,7 @@
 #!/usr/bin/python3 -I
 """sharedbox-update: move this machine to the newest treehouse release, as root (docs/nixos.md section 6).
 
-  sharedbox-update [BY]     the owner's "Update treehouse" button / `box friends update`
+  sharedbox-update [BY]     the owner "Update treehouse" button / `box friends update`
   sharedbox-update --auto   nightly (sharedbox-autoupdate.timer): the same, unless AUTO_UPDATE=0, hackathon mode,
                             planned maintenance or another machine's turn says not tonight
 

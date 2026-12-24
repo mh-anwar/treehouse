@@ -36,7 +36,7 @@ in
       type = types.str;
       example = "ada";
       description = ''
-        The owner's account (uid 1000). It is treehouse's admin, its SSH keys open the rescue system and
+        The owner account (uid 1000). It is treehouse's admin, its SSH keys open the rescue system and
         early-boot SSH, and it may use sudo.
       '';
     };
@@ -46,7 +46,7 @@ in
       default = [ ];
       description = ''
         SSH public keys of the owner (laptops, the owner account on their other machines). Added to the owner
-        account, root, early-boot SSH and the rescue system. Keys in the owner's ~/.ssh/authorized_keys count
+        account, root, early-boot SSH and the rescue system. Keys in the owner account's ~/.ssh/authorized_keys count
         too: they are copied to the rescue system and early-boot SSH at every switch.
       '';
     };
@@ -54,7 +54,7 @@ in
     ownerPasswordlessSudo = mkOption {
       type = types.bool;
       default = false;
-      description = "Let the owner (and so the owner's agents) use sudo without a password.";
+      description = "Let the owner (and so the owner account's agents) use sudo without a password.";
     };
 
     settings = mkOption {
@@ -123,7 +123,7 @@ in
       type = types.int;
       default = 100000;
       description = ''
-        First of the owner's 65536 subordinate uids and gids (rootless containers). A converted machine keeps the
+        First of the owner account's 65536 subordinate uids and gids (rootless containers). A converted machine keeps the
         old system's value, so files its rootless containers made keep their owners.
       '';
     };

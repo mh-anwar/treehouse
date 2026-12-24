@@ -63,7 +63,7 @@ def daemon_reload():
 # ---------- limits ----------
 
 def write_dropins(cfg, name, rec, uid):
-    """The same limits for every account (friends and the owner's own): no CPU cap, equal CPU/IO weight."""
+    """The same limits for every account (friends and owner): no CPU cap, equal CPU/IO weight."""
     lim = sb.user_limits(cfg, rec)
     lines = ["# managed by sharedbox: edit with sharedbox-admin limits " + name + " (or sharedbox.conf + reapply)",
              "[Slice]"]
@@ -421,7 +421,7 @@ def owner_t3_user(cfg):
 
 
 def running_all(cfg):
-    """The owner's Running tab: what runs for every account on the machine (root reads container names too)."""
+    """The owner Running tab: what runs for every account on the machine (root reads container names too)."""
     accts = []
     for name, (uid, rec) in sorted(sb.limited_accounts(cfg).items()):
         try:

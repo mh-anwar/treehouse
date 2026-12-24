@@ -132,7 +132,7 @@ def kernel_file(plan, system):
 
 
 def initrd_file(plan, system, workdir):
-    """The initrd, with the version's initrd secrets appended (early-boot SSH's host key and the owner's keys), named
+    """The initrd, with the version's initrd secrets appended (early-boot SSH's host key and the owner account's keys), named
     by the hash of the result as systemd-boot's builder does: versions with the same initrd and secrets share it."""
     i = real(os.path.join(system, "initrd"))
     if not i:

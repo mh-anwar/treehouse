@@ -64,11 +64,11 @@ class PublicModes(unittest.TestCase):
             for mode in ('closed', 'approve', 'invalid'):
                 self.assertFalse(admin.handle_join(dict(cfg, JOIN_MODE=mode), 'id', req)['ok'])
             create.assert_not_called()
-            # another treehouse machine: its accounts all send from this address, which Tailscale says is its owner's
+            # another treehouse machine: its accounts all send from this address, which Tailscale says belongs to its owner
             fleet = dict(cfg, BOXES='here=100.64.0.1 other=100.64.0.2')
             self.assertFalse(admin.handle_join(fleet, 'id', req)['ok'])
             create.assert_not_called()
-            # the owner's email typed on the join page would get the owner's public-site sign-in: refused
+            # the owner email typed on the join page would get the owner account's public-site sign-in: refused
             with patch.object(sb, 'owner_emails', return_value=['owner@example.com']):
                 res = admin.handle_join(cfg, 'id', dict(req, email='Owner@example.com'))
             self.assertFalse(res['ok'])

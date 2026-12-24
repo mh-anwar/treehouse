@@ -3,7 +3,7 @@
 
     sudo nix --extra-experimental-features 'nix-command flakes' run github:mh-anwar/treehouse#setup
 
-  --owner NAME        the owner's account (default: the account that ran sudo)
+  --owner NAME        the owner account (default: the account that ran sudo)
   --join MACHINE      this machine joins MACHINE's treehouse (same tailnet)
   --treehouse URL     flake reference treehouse comes from (default: the newest stable release on GitHub)
   --no-switch         write the files, don't switch (prints what would happen)
@@ -85,7 +85,7 @@ def generations_for(size_mb):
 
 
 def owner_keys(home, name):
-    """The owner's SSH keys: their own ~/.ssh/authorized_keys and the ones their NixOS configuration declares
+    """The owner account's SSH keys: their own ~/.ssh/authorized_keys and the ones their NixOS configuration declares
     (users.users.NAME.openssh.authorizedKeys, written to /etc/ssh/authorized_keys.d/NAME)."""
     keys = []
     for path in (os.path.join(home, ".ssh", "authorized_keys"), f"/etc/ssh/authorized_keys.d/{name}"):

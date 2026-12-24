@@ -7,7 +7,7 @@
 #  - the hardware watchdog, armed by systemd in the initrd and the system;
 #  - every wait has a deadline (devices 60 s, emergency shells, the initrd, the gate), each ending in a reboot;
 #  - kernel panics, oopses and lockups reboot; pstore keeps the log;
-#  - SSH in the initrd (port 2222, its own host key, the owner's keys).
+#  - SSH in the initrd (port 2222, its own host key, the owner account's keys).
 let
   tcfg = config.services.treehouse;
   cfg = tcfg.recovery;
@@ -83,7 +83,7 @@ let
       nix-env -p ${lastGood} --delete-generations old || true
     fi
   '';
-  # Keys for early-boot SSH and the rescue system that were added after the last switch (the owner's
+  # Keys for early-boot SSH and the rescue system that were added after the last switch (the owner account's
   # ~/.ssh/authorized_keys), refreshed by treehouse-recovery-keys; copied into each new initrd.
   runtimeKeys = "/var/lib/treehouse/recovery/authorized_keys";
   # Every common wired NIC driver, so early-boot SSH works whatever card the machine has (a few MB).
@@ -182,10 +182,10 @@ in
       # crash logs survive the reboot (efi-pstore), moved to /var/lib/systemd/pstore at the next boot
       systemd.services.systemd-pstore.wantedBy = [ "sysinit.target" ];
 
-      # The keys early-boot SSH and the rescue system accept beyond services.treehouse.ownerKeys: the owner's
+      # The keys early-boot SSH and the rescue system accept beyond services.treehouse.ownerKeys: the owner account's
       # ~/.ssh/authorized_keys (keys added after the last switch). Public keys only.
       systemd.services.treehouse-recovery-keys = {
-        description = "treehouse: copy the owner's SSH keys for early-boot SSH and the rescue system";
+        description = "treehouse: copy the owner account's SSH keys for early-boot SSH and the rescue system";
         wantedBy = [ "multi-user.target" ];
         after = [ "local-fs.target" ];
         serviceConfig.Type = "oneshot";

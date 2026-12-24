@@ -193,7 +193,7 @@ def check_disk():
     return out
 
 
-# services a server rarely needs; each is the owner's call (a desktop box may use them)
+# services a server rarely needs; each is optional to turn off (a desktop box may use them)
 DESKTOP_LEFTOVERS = {
     "gdm.service": "a login screen; holds a desktop session's memory on a box nobody sits at",
     "sddm.service": "a login screen (see gdm)",
@@ -236,7 +236,7 @@ def check_services():
                     for u in running)
     out.append(finding("services a server rarely needs", not running, ", ".join(running) or "none", "none",
                        (why + ". Turn off only what the owner confirms nobody uses: `box tune disable NAME` "
-                        "(owner's account, no sudo; `box tune enable NAME` undoes it)") if running else "", "owner"))
+                        "(owner account, no sudo; `box tune enable NAME` undoes it)") if running else "", "owner"))
     return out
 
 
@@ -888,7 +888,7 @@ def check_agent_env():
                     "every run gets slower and RAM fills", "treehouse")]
 
 
-# SSH between this owner's machines: reuse one connection (measured on 3 machines: a fresh login 110-190 ms, a reused
+# SSH between linked machines: reuse one connection (measured on 3 machines: a fresh login 110-190 ms, a reused
 # one 15-30 ms; federation and agents make thousands a day). nix/parts/core.nix makes ssh read the file. The
 # keepalive ends a shared connection whose machine went away, so later commands don't hang on it.
 SSH_MUX = "/etc/ssh/ssh_config.d/60-sharedbox-mux.conf"
@@ -903,7 +903,7 @@ def ssh_mux_body():
     hosts = [h for name, ip in fleet.items() for h in (name, ip)]
     if not hosts:
         return ""
-    return (f"{MANAGED}: one reused connection per machine of this owner's (BOXES)\n"
+    return (f"{MANAGED}: one reused connection per linked machine (BOXES)\n"
             f"Host {' '.join(hosts)}\n    ControlMaster auto\n    ControlPath ~/.ssh/cm-%C\n"
             "    ControlPersist 10m\n    ServerAliveInterval 15\n    ServerAliveCountMax 3\n")
 
@@ -1143,7 +1143,7 @@ def nic_qdisc_stale(iface):
 
 
 def check_nic():
-    if not os.path.exists(NIC_LINK) or not ethtool_bin():   # tuneWired = false: the owner's own settings
+    if not os.path.exists(NIC_LINK) or not ethtool_bin():   # tuneWired = false: local settings apply
         return []
     ports = wired_ports()
     out = []

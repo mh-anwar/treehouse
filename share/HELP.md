@@ -172,7 +172,7 @@ shallow 5 s / 18 MB.
 - The machines watch each other: one that drops off, or doesn't come back from a restart, is probed on every path,
   woken, and repaired over recovery SSH when it answers on the LAN. Only if it still isn't back after its own
   fallbacks had their time (40 minutes) does the owner hear, once, in the main machine's inbox (and Telegram), with
-  a "Machine trouble" thread in the owner's T3 where an agent starts fixing it (by email too when the main machine is
+  a "Machine trouble" thread in the owner T3 where an agent starts fixing it (by email too when the main machine is
   the one down); a back note follows only that alert.
 - Planned work (reinstalling a machine, moving it to another OS, new hardware): on that machine, first
   `box maintenance on [--hours N] [--why "new disk"]`. The other machines then send it no new work and don't alert, wake, repair or wait for
@@ -188,7 +188,7 @@ shallow 5 s / 18 MB.
   it looks offline for good.
 - Recovery SSH (RECOVERY_SSH=on): a second SSH server on its own port and config that only the other machines'
   root-held recovery keys can use, from their addresses, also when Tailscale is down (LAN, link-local IPv6).
-Commands (root, so `sudo` on the owner's account): `sharedbox-recovery status`, `check [--repair]`,
+Commands (root, so `sudo` on the owner account): `sharedbox-recovery status`, `check [--repair]`,
 `probe NAME` (every path to a machine), `ssh NAME [command]` (a root shell there by whichever path works),
 `alert --test`, `maintenance [on|off]` (what `box maintenance` runs). Fix the problem behind an alert, then say in
 plain words what it was.
@@ -276,7 +276,7 @@ The coding agents (`claude`, `codex`, `opencode`, `t3`, Google's `antigravity` /
 and update automatically every night, for everyone. `box updates` shows the installed versions.
 
 @@ t3
-T3 is installed on the machine like the other agents, on one release channel for every account, the owner's too
+T3 is installed on the machine like the other agents, on one release channel for every account, the owner account too
 (stable unless the owner set T3_CHANNEL=nightly). T3 itself refuses other channels here: its update buttons and
 `t3 update` say T3 is managed by treehouse and only stable releases can be installed.
 - Each account's T3 runs under `box t3` (`box t3 status`, `logs`, `pair`). A new version reaches a running T3 when
@@ -286,7 +286,7 @@ T3 is installed on the machine like the other agents, on one release channel for
   when someone opens it (dashboard, app, link). Never during hackathon mode, never with scheduled tasks on.
   Don't wake or restart it yourself to "keep it alive"; it doesn't need that.
 - `box t3 versions [--json]`: every account's T3 version and state on this machine (from the last 10-minute check).
-- The owner's account: T3's own `t3code.service` (from `t3 up` or the desktop app) is moved to `box t3` the first
+- The owner account: T3's own `t3code.service` (from `t3 up` or the desktop app) is moved to `box t3` the first
   quiet moment, once; if the new one doesn't answer, the old one is put back. Afterwards don't run `t3 up`,
   `t3 update`, `t3 service ...` or `t3 doctor --fix` there: they reinstall `t3code.service`, which is kept off on
   purpose. If T3 says the server was "started by hand", that's expected.
@@ -349,12 +349,12 @@ account. SSH goes through the public site (Cloudflare), so the laptop needs no T
   `box issue off` (`box issue on` again).
 
 @@ friends
-Only on the owner's own accounts; the machine does the work, no sudo. Add `--json` to any of these.
+Only on the owner accounts; the machine does the work, no sudo. Add `--json` to any of these.
 - `box friends`: every friend (username, email, status, joined, disk, last active), open requests.
-- The owner's All running tab can stop anyone's servers, databases and T3 (it says whose first).
+- The owner All running tab can stop anyone's servers, databases and T3 (it says whose first).
 - `box friends remove NAME [--archive]` deletes the account and its files (`--archive` keeps a copy first);
   `box friends suspend NAME` / `resume NAME` locks them out / lets them back (files kept). Confirm with the
-  owner before remove. The owner's own accounts can't be changed here. The Friends tab has the same buttons.
+  owner before remove. The owner accounts can't be changed here. The Friends tab has the same buttons.
 - `box friends email NAME EMAIL`: link an email to an account and let it sign in on the public site.
   `box friends access`: who may sign in, and how many of the site's seats are used.
 - `box invite --email E --note "who"`: make an account and a message to send them. `box friends invites` lists
@@ -363,10 +363,10 @@ Only on the owner's own accounts; the machine does the work, no sudo. Add `--jso
   once; what the agent did itself is in an hourly email). `box friends requests approve ID` installs a package
   request (even one the machine would never install by itself); `done ID` once it's handled (e.g. a setting the
   owner changed for them); `decline ID --why "..."`. The friend's agent is told either way.
-- `box limits disk N`: the owner's own disk budget (whole GB), only what their agents are told to stay within.
+- `box limits disk N`: the owner account's disk budget (whole GB), only what their agents are told to stay within.
   Friends get the machine's standard limits; the owner changes those on the machine itself.
 - `box friends issues [--days N]`: what everyone's agents logged with `box issue`, most widespread first.
-- `box friends boxes "NAME=IP NAME=IP"`: the owner's treehouse machines (Tailscale IPs, this one included), shown
+- `box friends boxes "NAME=IP NAME=IP"`: the linked machines (Tailscale IPs, this one included), shown
   in everyone's Machines tab. Run the same line on every machine; `box friends boxes` shows it.
 - `box friends relink NAME [MACHINE]`: link NAME's T3 with their T3 on their other machines (or one) now, skipping
   the wait after failed tries; only their T3 links change.
@@ -423,7 +423,7 @@ How to look further, agent-first:
      if they maintain treehouse, propose the change there.
    - Depends on this machine (a desktop service, swap size, a router setting, CPU power mode): a suggestion for the
      owner, in plain words, with what it costs and what they'd lose. Never switch it yourself.
-4. Never trade safety or the owner's stuff for speed: nothing that restarts the network, reboots, drops security
+4. Never trade safety or data for speed: nothing that restarts the network, reboots, drops security
    updates, or turns off something someone may use. You can't use sudo; the owner (or a treehouse update) applies it.
 Places worth a look: zswap/swap/hugepages, inotify and open-file limits, disk trim and free space, I/O scheduler,
 TCP congestion control and buffers, Tailscale direct vs relayed peers, the Cloudflare tunnel protocol, what's
@@ -528,7 +528,7 @@ on; `box hackathon` shows the state. While on:
   again when it ends. Servers marked keep running, group servers and everything else keep running.
 It ends by itself at its end time. Owner only: `box hackathon on --until "YYYY-MM-DD HH:MM" --users name1,name2`
 (or `--hours N`), `box hackathon off`.
-At hackathon start, agents run `box hackathon check --fix` as their own user (the owner's agents and each friend's).
+At hackathon start, agents run `box hackathon check --fix` as their own user (the owner account's agents and each friend's).
 It checks every machine: reachable over SSH, T3 running and linked here, Claude/Codex/Antigravity signed in, the
 projects kept on all machines there and in T3 (`--repo NAME` for one project), SSH from each machine to the others.
 `--fix` does the safe automatic steps (choose the `--repo` project for all machines, `box boxes setup`, start T3,
@@ -540,7 +540,7 @@ agents. `box hackathon on` runs the check once and prints its summary.
   `box swarm join --who <name>` as themselves (`box swarm --help`; only on machines that have the swarm harness).
 
 @@ machines
-The owner's machines (this one is {host}). {machines}
+The linked machines (this one is {host}). {machines}
 Each machine has its own memory, disk and files. Before moving work, look at them: `box boxes` shows each one's
 cores, load, free memory and whether you can sign in there. Move a job to another machine only when all hold:
 1. {host} is contended: load is above about three quarters of its cores, or you're near your own limits.
@@ -600,7 +600,7 @@ copy from before, and this machine follows it afterwards, so a change made here 
 right away, do it on NAME once it is the main machine. If NAME is gone for good, `box machines main --abandon` on
 this machine drops the hand-over and keeps this machine the main one; it needs NAME's own word that it didn't take
 over. Only when NAME can't be reached and was already asked does `box machines main NAME --abandon --force` give it
-up without that, after the owner's yes: if NAME did take over and comes back, this machine becomes a secondary then
+up without that, after the owner confirms: if NAME did take over and comes back, this machine becomes a secondary then
 and every account change made here meanwhile has to be redone on NAME (box machines lists them). Until NAME answers,
 this machine starts no new hand-over; the same command again with NAME, with no hand-over waiting, stops asking it,
 only while NAME can't be reached and shows no sign of having taken over (then two machines may say they are the main
@@ -611,13 +611,13 @@ restarts in the middle finishes or undoes its part at its next sync, so the two 
 an agent: run it without `--yes`, tell the person what moves, and only after their yes run
 `box machines main NAME --yes`.
 Right after it, move the public site settings (PUBLIC_*, CF_*, and OWNER_T3_PORT: without it the public site can't
-reach the owner's T3 on NAME), email and Telegram settings and their token files to NAME, clear them on the
+reach the owner T3 on NAME), email and Telegram settings and their token files to NAME, clear them on the
 old machine and run the installer on both: until then friends still sign in through the old machine, but invites
 and sign-ups don't work. The public site refuses to start on NAME while Cloudflare or another machine's roster from
 the last 15 minutes shows the old machine still running it (if it can't tell, it leaves the public site as it is); the installer's
 `--take-over-public-site` overrides that once the old one is really off. Then, with the friends' sessions stopped,
 copy their home folders and the group servers' folders to NAME (then `box shared start SERVER` there), and make sure
-the owner's T3 and the owner's own servers run on NAME. A friend's services on NAME were read before their home
+the owner T3 and the owner account's servers run on NAME. A friend's services on NAME were read before their home
 arrived, so for each friend whose home you copied, on NAME:
 `sudo systemctl --user -M FRIEND@ daemon-reload && sudo systemctl --user -M FRIEND@ start default.target sb-t3.socket`
 (their `box serve` servers and T3 start from the copied files). On the old machine their servers would now run
@@ -628,8 +628,8 @@ machine moves its copies of the friends' accounts to NAME only after it has seen
 While the old machine stays off, a third machine reports those accounts as conflicts and leaves them as they are,
 which is safe; it moves them as soon as the old machine is back. To undo, run `box machines main OLD` on NAME: that is the
 only clean way back. Restoring the backups by hand leaves every other machine's copies pointing at NAME.
-When the owner account on a machine changes to another account that exists there, the old owner's T3 gives up the
-owner's T3 port by itself at the next tick (its data is kept).
+When the owner account on a machine changes to another account that exists there, the old owner T3 gives up the
+owner T3 port by itself at the next tick (its data is kept).
 
 @@ power
 Owner only: turning the machines on and off from another one. Treehouse never turns a machine off by itself.
@@ -643,7 +643,7 @@ Owner only: turning the machines on and off from another one. Treehouse never tu
   `box shutdown NAME --yes`. It turns off cleanly about 15 seconds later and lists the machines that were told
   to leave it off. If other machines are on but none of them could be told, it refuses (they would wake it again
   within minutes); `--force` turns it off anyway.
-- The owner's dashboard has the same: Turn on / Turn off on each machine's card (Machines tab).
+- The owner dashboard has the same: Turn on / Turn off on each machine's card (Machines tab).
 - A machine turned off this way stays off: the other machines don't wake it (they do wake one that drops off by
   itself, like after a power cut) until it's turned on again.
 
@@ -712,7 +712,7 @@ start with it on; a machine from before this setting stays as it was until someo
 - A backup folder set up by hand (below) is kept when automatic backups are turned on or off. To move to a new
   drive: `box backup to KEEPER` when it is in another machine.
 
-By hand, the backup goes either to a folder on this machine's second drive, or to another of the owner's machines:
+By hand, the backup goes either to a folder on this machine's second drive, or to another linked machine:
 1. On the machine that keeps them (KEEPER; a second drive there is best): `box backup serve --dir FOLDER` (a new
    or empty folder on that drive, apart from KEEPER's own backups). It runs restic's backup server on KEEPER's
    Tailscale address only, using at most 90% of half that drive (or of what is free, if less) for all the
@@ -757,7 +757,7 @@ By hand, the backup goes either to a folder on this machine's second drive, or t
   the drive still opens when the system drive dies: put it in a linked machine and, as root there, `sudo sh -c 'jq -r
   .passwords[0].password /etc/sharedbox/backup-kept/MACHINE.json | restic -r /mnt/DRIVE/FOLDER --no-lock
   --password-command /usr/bin/cat snapshots'` (older passwords follow as `passwords[1]`, ...). The same machine
-  installed again under its old name asks for its password by itself. With no linked machine, the owner's dashboard
+  installed again under its old name asks for its password by itself. With no linked machine, the owner dashboard
   shows it once under "Needs you", to keep in a password manager.
 - For a backup on another machine, both ends keep the password in root-only files. KEEPER's copies of the machines'
   passwords only go into KEEPER's own backup when that is on a local drive, never to another machine (whose root could
@@ -854,7 +854,7 @@ in `~/me/agents.db` (SQLite). `~/me/AGENTS.md` describes the tables; `~/me/queri
   and answers, `--full` for every step). The dashboard's History tab shows the same; its "Continue in a new chat" gives a
   prompt that starts with `box me show`.
 - Kept fresh automatically every ~15 minutes on every machine; now: `box me ingest`, `box me pull`.
-  A second home folder of the same account (a T3 that moved here and kept its old one) is read too when the owner's
+  A second home folder of the same account (a T3 that moved here and kept its old one) is read too when
   `ME_MORE_HOMES` in `/etc/sharedbox/sharedbox.conf` names it.
   Between machines only the new part of a session travels, compressed.
 - The user's own files in `~/me` (notes, repositories) stay on the machine they were made on. When another machine became the
@@ -921,7 +921,7 @@ own repos (GitHub's alerts, Dependabot). Sources: OSV.dev, and CISA's list of ho
 
 @@ crashes
 When treehouse itself crashes (one of its programs, `box` included, or a treehouse service that failed), the machine
-records it in a crash report; nothing leaves your machines. On the owner's machine where treehouse's source is a T3
+records it in a crash report; nothing leaves your machines. On the machine where treehouse's source is a T3
 project, ONE
 T3 thread, "Crashes on <machine>", gets each new crash: its agent finds the cause, fixes it in a worktree of its
 own, runs the tests and opens a PR signed as a self-heal (title `self-heal(...)`, label `self-heal`). It never
@@ -944,8 +944,8 @@ if it came back.
   too (`box crash rules`).
 
 @@ problems
-Off until the owner's agent runs `box problems on` (for all the owner's machines; `off` the same way, `--here` for one).
-While it's on, what used to be an alert goes to an agent instead: health alerts, servers of the owner's that keep
+Off until the owner account's agent runs `box problems on` (for all the linked machines; `off` the same way, `--here` for one).
+While it's on, what used to be an alert goes to an agent instead: health alerts, servers of the owner account that keep
 failing, notes agents keep leaving with `box issue` (three alike in 14 days), a machine that restarts by itself (three
 times in 14 days). Each distinct problem gets ONE T3 thread, on the machine with the most room that doesn't have the
 problem; it fixes the machine's settings (with a way back) or treehouse itself (a PR), then settles itself.
@@ -962,7 +962,7 @@ The owner gets a message only for an emergency, or for a decision only they can 
 - For the agent in the thread: `box problems done KEY "one sentence" --result fixed|not-ours|needs-owner`, and at most
   once per problem `box problems ask KEY "one question"`. Its rules: `~/.local/share/treehouse/crash-review/PROBLEMS.md`.
 - It never deletes data, stops servers, touches friends' accounts, changes sign-ins, spends money or restarts a machine.
-- When the main machine itself is dead, nobody can reach the owner's phone: the Telegram bot runs there. `box problems
+- When the main machine itself is dead, nobody can reach the owner by phone: the Telegram bot runs there. `box problems
   standby NAME` (on the main machine; off by default, ask the owner first) gives one other machine a copy of the bot's
   sign-in, readable only by root there. It then sends one message per outage, adds later trouble and "back" to that same
   message, and never reads the bot's chats. `box problems standby` shows it, `box problems standby off` deletes the copy
@@ -1005,7 +1005,7 @@ results). Never send them to the page for something listed here.
 - Logins (Claude, ChatGPT, GitHub, Google/Antigravity, T3 app): `box login` (see `box help logins`).
 - Telegram phone alerts: `box telegram status`; `box telegram link` prints a one-time t.me link, the user opens it
   on their phone and presses Start; then `box telegram test`, `box telegram notify all|important|off`,
-  `box telegram unlink`. "Telegram isn't set up on this machine yet": the owner's agent runs `box telegram setup`
+  `box telegram unlink`. "Telegram isn't set up on this machine yet": the owner account's agent runs `box telegram setup`
   first.
 - Messages and status: `box msg` (`box help msg`), `box where --set "..."`, `box where --private|--public`.
 - Servers and what's running: `box serve` (with `describe`, `keep NAME on|off`, `hackathon NAME pause|keep`),

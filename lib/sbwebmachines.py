@@ -70,7 +70,7 @@ def box_summary():
     import sbmulti
     d.update(sbmulti.session_numbers(sb, CFG))   # agent sessions, and whether a person is using this machine now
     d["maintenance"] = sbmulti.in_maintenance(sb, name, here=True)
-    # every account's T3 Code version and state (the janitor tick's t3.json): the owner's Machines card shows drift
+    # every account's T3 Code version and state (the janitor tick's t3.json): the owner Machines card shows drift
     t3s = sb.read_json(sb.T3_STATE, {}) or {}
     d["checks"] = sbcheckq.checks_summary(sbcheckq.read_state())
     d["t3_target"] = str(t3s.get("target") or sb.t3_box_version())
@@ -319,7 +319,7 @@ def most_room(rows):
 
 
 def machine_problems():
-    """[(machine, what's wrong)] now, for the owner's "Needs you"."""
+    """[(machine, what's wrong)] now, for the owner "Needs you"."""
     power = sbpower.read_power(os.path.join(sb.STATE_DIR, sbpower.POWER_REL))
     bad = [(name, machine_trouble(name, d, st, power)) for name, _, _, d, st in machine_rows()]
     return [x for x in bad if x[1]]
@@ -334,7 +334,7 @@ def machines_tab(owner, allowed, where, links=None, btn=None, slot=None):
 
 
 def t3_versions_line(d, names):
-    """The owner's Machines card: the accounts whose T3 isn't on the machine's version yet; "" when all are."""
+    """The owner Machines card: the accounts whose T3 isn't on the machine's version yet; "" when all are."""
     e = html.escape
     target, acc = d.get("t3_target") or "", d.get("t3_accounts") or {}
     behind = sorted((n, r) for n, r in acc.items() if r.get("v") and r.get("v") != target)
@@ -381,7 +381,7 @@ def power_hold(power, name):
 
 
 def power_controls(btn, name, here, state, power):
-    """A machine card's Turn on / Turn off (the owner's only; treehouse never turns a machine off by itself).
+    """A machine card's Turn on / Turn off (owner only; treehouse never turns a machine off by itself).
     Turn off first asks what runs there (power-ask), and the confirmation card says it before anything happens."""
     e = html.escape
     rep = (power.get("machines") or {}).get(name)

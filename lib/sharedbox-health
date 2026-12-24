@@ -256,7 +256,7 @@ def last_boot_info():
 
 
 def prev_boot_tail(n=6):
-    """The previous boot's last log lines (root-only: they go in the owner's email, not the world-readable file)."""
+    """The previous boot's last log lines (root-only: they go in the email to the owner, not the world-readable file)."""
     return [l[:220] for l in run(["journalctl", "-b", "-1", "-n", str(n), "-o", "short-iso", "--no-pager", "-q"])
             .splitlines() if l.strip()]
 
@@ -697,7 +697,7 @@ def plain(subject):
 def deliver(cfg, subject, text, page=None, level="normal", summary="", kind="routine", about=""):
     """Send a report or alert where the owner will see it, and never fail because email isn't set up:
       1. email, when MAIL_TO/SMTP are configured (and sending works)
-      2. otherwise the owner's inbox (box msg; the Telegram bot pushes it when they linked Telegram), as a message
+      2. otherwise the owner account's inbox (box msg; the Telegram bot pushes it when they linked Telegram), as a message
          from the box itself
       3. otherwise (no owner account, or the inbox refused) only the log (this unit's journal)
     about: the alert this is about, for a message in everyday words (close_messages goes by it).
@@ -965,7 +965,7 @@ def deep_findings(au):
 
 
 def note_problems(cfg, alerts, g, now, findings=()):
-    """The hourly check with the problem agent on: this machine's list of problems for the owner's agent, and messages
+    """The hourly check with the problem agent on: this machine's list of problems for the owner account's agent, and messages
     about what is over marked done. Who tells the owner of an emergency: its agent, at once, when only a person can act;
     the main machine's pass when no agent starts, or it fails (sbproblems.for_owner); this check as the last resort, when
     that pass doesn't run (ALONE)."""
@@ -1031,7 +1031,7 @@ def note_problems(cfg, alerts, g, now, findings=()):
 
 
 def tell_main(cfg, title, text, aid, key, kind="health"):
-    """An emergency on a machine that isn't the main one: to the main one's inbox, or the owner's phone when that one is
+    """An emergency on a machine that isn't the main one: to the main one's inbox, or to the owner by phone when that one is
     dead (sharedbox-recovery). False: nobody took it, or this is the main machine."""
     import sbfed
     if sbfed.role(cfg) == "primary":
@@ -1045,7 +1045,7 @@ def tell_main(cfg, title, text, aid, key, kind="health"):
 
 
 def close_messages(owner, current, root=None, as_root=True):
-    """Mark the health messages in the owner's inbox done that are over: reports, digests, restarts, and alerts none of
+    """Mark the health messages in the owner account's inbox done that are over: reports, digests, restarts, and alerts none of
     whose problems is in `current` (alert_key texts) any more. Returns their ids."""
     import sbmsg
     root = root or sbmsg.mail_root()

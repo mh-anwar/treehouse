@@ -1,4 +1,4 @@
-"""OWNER_SITE_T3: the public site opens another T3 of the owner's account.
+"""OWNER_SITE_T3: the public site opens another T3 of the owner account.
     python3 -m unittest tests.test_owner_site_t3 -v"""
 
 import os
@@ -66,7 +66,7 @@ class OwnerSiteT3(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("openssl"), "openssl makes the test key")
 class OnlyTheOwnerIsPaired(unittest.TestCase):
-    """A pairing for the owner's T3 is made by root alone, for a sign-in to the site whose signature it checks itself: not for a
+    """A pairing for the owner T3 is made by root alone, for a sign-in to the site whose signature it checks itself: not for a
     friend, and not for a request that reached the page or root without passing Cloudflare and the front door."""
 
     def test_a_pairing_needs_the_owner_s_own_signed_sign_in(self):
@@ -93,7 +93,7 @@ class OnlyTheOwnerIsPaired(unittest.TestCase):
                 return sbadminportal.handle_owner_pair(cfg, "r", req)
             for what, req in (("a friend's own sign-in", {"cf_jwt": friend}),
                               ("a friend who says to be the owner", {"cf_jwt": friend, "email": "owner@x.io", "cf_email": "owner@x.io"}),
-                              ("the owner's claims under a friend's signature", {"cf_jwt": ".".join((head, claims, friend.split(".")[2]))}),
+                              ("the owner account's claims under a friend's signature", {"cf_jwt": ".".join((head, claims, friend.split(".")[2]))}),
                               ("no signature", {"cf_jwt": f"{head}.{claims}."}), ("no sign-in", {}), ("an empty one", {"cf_jwt": ""}),
                               ("only an address", {"cf_jwt": "owner@x.io"}), ("an old one", {"cf_jwt": t.token(email="owner@x.io", exp=1)}),
                               ("one for another site", {"cf_jwt": t.token(email="owner@x.io", aud=["b" * 20])})):

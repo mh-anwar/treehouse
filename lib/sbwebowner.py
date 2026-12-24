@@ -1,4 +1,4 @@
-"""The owner's cards (lib/sharedbox-web): friends and invites, hackathon mode, cleanup, and updating treehouse."""
+"""The owner cards (lib/sharedbox-web): friends and invites, hackathon mode, cleanup, and updating treehouse."""
 
 import html
 import os
@@ -70,7 +70,7 @@ def allowed_emails():
 
 
 def update_section(btn, slot=None):
-    """The owner's "Update treehouse" button and how the last update went."""
+    """The owner "Update treehouse" button and how the last update went."""
     e = html.escape
     st = sb.read_json(os.path.join(sb.STATE_DIR, "update.json"), {}) or {}
     state = st.get("state")
