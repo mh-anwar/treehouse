@@ -59,7 +59,8 @@ The numbers at the top are measured before and after. Built for how agents work:
 
 ## Requirements
 
-A machine with [NixOS](https://nixos.org/download/) on it. Give treehouse to your agent (above) and it sets up the rest.
+A machine with [NixOS](https://nixos.org/download/) on it. Give treehouse to your agent (above) and it sets up the rest. For an
+empty drive, your agent can make a USB stick that installs NixOS and treehouse together.
 
 ## More
 

@@ -99,7 +99,8 @@ lib.mkIf cfg.enable (lib.mkMerge [ {
         serviceConfig = {
           Type = "oneshot";
           RemainAfterExit = true;
-          ExecStart = "${pkg}/share/treehouse/src/install.sh --apply --state-only --no-tools";
+          # --admins: only when it makes sharedbox.conf (a new machine); an existing one keeps its own list
+          ExecStart = "${pkg}/share/treehouse/src/install.sh --apply --state-only --no-tools --admins ${cfg.owner}";
           TimeoutStartSec = "15min";
         };
       };
