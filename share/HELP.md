@@ -693,7 +693,7 @@ Not included, so a restore doesn't bring it back:
 - Databases in use elsewhere (Postgres, MySQL, SQLite files a program is writing to) are at best copied as they lie
   on the disk, and such a copy may not open. Dump those too. T3's own database is the exception: with automatic
   backups on, a consistent copy is made first and backed up from /var/lib/sharedbox/backup-t3/NAME/statev2.sqlite
-  (put it back as ~/.t3/userdata/statev2.sqlite, with T3 stopped and no -wal or -shm file next to it).
+  (NAME@site for a separate T3 home configured by OWNER_SITE_T3; put it back in the corresponding home as ~/.t3/userdata/statev2.sqlite, with T3 stopped and no -wal or -shm file next to it).
 - Caches, build outputs, node_modules, and anything on other drives.
 
 Automatic backups: `box backup auto on` (`--all`: on every linked machine; `off` turns it off again). New installs

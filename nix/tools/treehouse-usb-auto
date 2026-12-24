@@ -45,6 +45,11 @@ ap.add_argument("--wifi-password-file")
 ap.add_argument("--out", required=True)
 a = ap.parse_args()
 
+if a.join and (not a.authkey_file or not open(a.authkey_file).read().strip()):
+    ap.error("--join needs --authkey-file with a fresh one-time Tailscale key")
+if a.join and a.host == a.join:
+    ap.error("--host and --join must name different machines")
+
 # keys with options (command=...) are for one job, not for signing in
 keys = [k.strip() for k in open(a.keys) if re.match(r"(ssh-|ecdsa-|sk-)", k.strip())]
 if not keys:

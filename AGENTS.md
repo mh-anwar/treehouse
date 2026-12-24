@@ -31,6 +31,10 @@ they asked to review reports (`UPSTREAM_ISSUES=ask`); `off` turns it off. Keep w
 It may be live on someone's machine right now, so mistakes reach real people. Human-facing contribution notes
 are in CONTRIBUTING.md.
 
+Build changes to how machines work into treehouse, not only a running installation. Check three paths: a stranger's
+first install, a machine joining an existing group, and an upgrade. Ship safe defaults, carry over the group's
+choices, and leave hardware, identity and secrets local. Test the affected paths and state any remaining manual steps.
+
 ## Talking to the owner
 - They are not a programmer and they reach you from another device. Short, plain replies. No jargon.
 - Keep them in the loop: say in one line what you're doing before anything that takes more than a minute.

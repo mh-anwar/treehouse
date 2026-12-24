@@ -10,6 +10,7 @@ in
   imports = [
     ./parts/core.nix
     ./parts/machine.nix
+    ./parts/backup-mirror.nix
     ./parts/recovery.nix
     ./parts/rescue.nix
     ./parts/firewall.nix

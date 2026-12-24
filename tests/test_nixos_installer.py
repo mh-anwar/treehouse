@@ -98,6 +98,28 @@ class Unattended(unittest.TestCase):
         self.assertEqual(self.alone([d] * 4, install=ti.Failed("x")), (3, None))
         self.assertEqual(self.alone([d] + [[disk("sda", serial="2")]] * 3), (0, None))              # another drive: not erased
 
+    def test_unidentified_or_duplicate_drive_is_never_erased(self):
+        d = disk("sda", serial="duplicate")
+        for drives in ([disk("sda")], [d, {**d, "name": "sdb"}]):
+            with mock.patch.object(ti, "list_disks", return_value=drives), self.assertRaises(ti.Failed):
+                ti.same_drive_alone({"disk": drives[0]})
+
+    def test_join_checks_before_partition_and_never_falls_back_to_primary(self):
+        a = {"join": "birchbox", "host": "oakbox", "authkey": "one-use"}
+        with mock.patch.object(ti, "partition") as erase, mock.patch.object(ti, "tailscale_key") as signin, \
+                mock.patch.object(ti.setup, "boxes_line") as peers, mock.patch("builtins.print"):
+            signin.return_value = False
+            with self.assertRaises(ti.Failed):
+                ti.install(a, "test")
+            signin.return_value = True
+            peers.return_value = ("", ["birchbox"])
+            with self.assertRaises(ti.Failed):
+                ti.install(a, "test")
+            erase.assert_not_called()
+            peers.return_value = ("birchbox=100.64.0.1 oakbox=100.64.0.2", [])
+            self.assertEqual(ti.linked(a), {"BOX_ROLE": "secondary", "SHARE_SETTINGS": "on", "JOIN_MODE": "closed",
+                                            "BOXES": peers.return_value[0]})
+
     def test_shared_settings_come_along(self):
         a = {"owner": "ada", "keys": [], "nopasswd": True, "wifi": None}
         off = ti.setup.treehouse_nix(ti.facts({**a, "settings": {"TUNE_CPU_MITIGATIONS": "off"}}, []))

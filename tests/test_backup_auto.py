@@ -318,6 +318,21 @@ class PasswordAlone(Base):
 
 
 class T3Copy(unittest.TestCase):
+    def test_moved_site_keeps_both_databases_and_uses_the_account_identity(self):
+        with tempfile.TemporaryDirectory() as root:
+            site = os.path.realpath(root) + "/moved"
+            os.mkdir(site)
+            pw = mock.Mock(pw_name="ada", pw_dir=root, pw_uid=os.getuid())
+            cfg = {"OWNER_T3_PORT": "3773", "OWNER_SITE_T3": "3775 " + site}
+            with mock.patch.object(sb, "limited_accounts", return_value={"ada": ()}), \
+                    mock.patch.object(sb, "owner_account", return_value=pw), mock.patch.object(auto.pwd, "getpwnam", return_value=pw):
+                self.assertEqual(list(auto.t3_sources(cfg)), [("ada", pw, os.path.join(root, auto.T3_DB)),
+                                                             ("ada@site", pw, os.path.join(site, auto.T3_DB))])
+                self.assertEqual(len(list(auto.t3_sources(dict(cfg, OWNER_SITE_T3="3775 " + root)))), 1)
+                pw.pw_uid += 1
+                with self.assertRaises(ValueError):
+                    list(auto.t3_sources(cfg))
+
     def test_a_database_in_use_is_copied_whole_and_only_when_it_changed(self):
         with tempfile.TemporaryDirectory() as d:
             src, dst = os.path.join(d, "statev2.sqlite"), os.path.join(d, "copy")

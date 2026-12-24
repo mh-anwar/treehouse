@@ -692,19 +692,36 @@ def fetch_pass(bk, cfg, repo, ask, run):
 
 # ---------- T3's databases ----------
 
-def copy_t3(cfg, run=subprocess.run):
-    """A consistent copy of each account's T3 database, made by SQLite as that account, for this backup. Returns the
-    live files to leave out of it (a plain copy of a database in use may not open). An account whose copy couldn't be
-    made keeps its live files in the backup: better than nothing."""
-    os.makedirs(T3_COPIES, mode=0o711, exist_ok=True)
-    os.chmod(T3_COPIES, 0o711)
-    names, out = set(), []
+def site_copy(cfg, owner):
+    """Separate slot for the T3 the public site opens after a move. '@' cannot occur in a treehouse account."""
+    home = sb.owner_site_t3(cfg)[1]
+    if home and owner and os.path.realpath(owner.pw_dir) != os.path.realpath(home):
+        return owner.pw_name + "@site", home
+    return None
+
+
+def t3_sources(cfg):
     for name in sorted(sb.limited_accounts(cfg)):
         try:
             pw = pwd.getpwnam(name)
         except KeyError:
             continue
-        db = os.path.join(pw.pw_dir, T3_DB)
+        yield name, pw, os.path.join(pw.pw_dir, T3_DB)
+    owner = sb.owner_account(cfg)
+    extra = site_copy(cfg, owner)
+    if extra:
+        name, home = extra
+        if os.path.realpath(home) != home or not os.path.isdir(home) or os.stat(home).st_uid != owner.pw_uid:
+            raise ValueError("OWNER_SITE_T3 must name a folder belonging to the owner")
+        yield name, owner, os.path.join(home, T3_DB)
+
+
+def copy_t3(cfg, run=subprocess.run):
+    """Copy each T3 as its account, including a moved site. Exclude live files only after a successful copy."""
+    os.makedirs(T3_COPIES, mode=0o711, exist_ok=True)
+    os.chmod(T3_COPIES, 0o711)
+    names, out = set(), []
+    for name, pw, db in t3_sources(cfg):
         if not os.path.exists(db):
             continue
         names.add(name)
@@ -894,11 +911,13 @@ def restore_test(bk, cfg, st, repo, env, now, run=subprocess.run, popen=subproce
     old = st.get("test") if (st.get("test") or {}).get("repo") == repo else {}
     t = {"repo": repo, "ts": int(now), **({"good": old["good"]} if old.get("good") else {})}
     owner = sb.owner_account(cfg)
+    site = site_copy(cfg, owner)
+    check_owner = site[0] if site else (owner.pw_name if owner else "")
     m = bk.REST_URL_RE.fullmatch(repo)
     try:
         try:
             t["files"], t["t3"] = restore_and_compare(bk, bk.ensure_restic(run), env, host or bk.socket.gethostname(),
-                                                      owner.pw_name if owner else "", run, popen)
+                                                      check_owner, run, popen)
         except (ValueError, OSError, subprocess.SubprocessError) as e:
             if m and not bk.reachable(m["ip"], m["port"]):
                 raise Untested(f"{bk.where(repo, cfg)} stopped answering") from e

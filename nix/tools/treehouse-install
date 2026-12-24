@@ -425,7 +425,7 @@ def tailscale_key(host, key):
     if r.returncode == 0 and tailscale_state().get("BackendState") == "Running":
         print("  Signed in.")
         return True
-    print(f"  The key on the stick didn't work: {(r.stderr or '').strip()[-200:]}")
+    print("  Tailscale did not accept the key on the stick.")
     return False
 
 
@@ -508,12 +508,10 @@ def linked(a):
     """The settings that link this machine to the existing ones."""
     if not a["join"]:
         return {}
-    line, unknown = setup.boxes_line([a["join"], *a.get("others", [])], a["host"])
-    if a["join"] in unknown or a["host"] in unknown:
-        a["join"] = ""
-        print("  Not linked to your other machines: Tailscale here doesn't know them. Your agent can do it later.")
-        return {}
-    return {"BOX_ROLE": "secondary", "BOXES": line, "SHARE_SETTINGS": "on"}
+    try:
+        return setup.join_settings(a["join"], a["host"], a.get("others", []))
+    except ValueError as e:
+        raise Failed(f"Cannot join {a['join']}: {e}") from None
 
 
 def conf_text(template, settings):
@@ -527,14 +525,22 @@ def write_settings(a):
     pkg = os.path.dirname(os.path.dirname(os.readlink(f"{MNT}/usr/lib/sharedbox")))
     template = open(f"{MNT}{pkg}/share/treehouse/src/etc/sharedbox.conf").read()
     write(f"{MNT}/etc/sharedbox/sharedbox.conf", conf_text(template, {
-        **(a.get("settings") or {}), "ADMIN_USERS": a["owner"], **linked(a)}))
+        **(a.get("settings") or {}), "ADMIN_USERS": a["owner"], **a["membership"]}))
 
 
 def install(a, url):
     title("1 of 3  Preparing the drive")
-    partition(a["disk"]["name"])
-    if a.get("authkey"):        # only now: the key works once, and a stopped installation shouldn't use it up
+    if a.get("authkey"):
         a["tailscale"] = tailscale_key(a["host"], a["authkey"])
+        if not a["tailscale"]:
+            raise Failed("Tailscale sign-in failed. Make a new stick with a fresh one-time key.")
+    a["membership"] = linked(a)
+    # A sign-in may have taken a while. Confirm the same physical device immediately before writing.
+    if not a["password"]:
+        same_drive_alone(a)
+    else:
+        same_drive(a)
+    partition(a["disk"]["name"])
     title("2 of 3  Downloading and installing (several GB; the time depends on your internet)")
     write_config(a, url, os.environ.get("TREEHOUSE_NIXOS_RELEASE") or setup.nixos_release())
     run(["nixos-install", "--root", MNT, "--flake", f"path:{MNT}/etc/nixos#{a['host']}", "--no-root-passwd",
@@ -544,11 +550,11 @@ def install(a, url):
         run(["nixos-enter", "--root", MNT, "-c", "chpasswd"], "Setting the password",
             input=f"{a['owner']}:{a['password']}\n", text=True, stderr=subprocess.DEVNULL)
     write_settings(a)
+    check_result(a)
     if a["tailscale"]:
         copy_tailscale()
-    check_result(a)
-    os.unlink(f"{MNT}/{UNFINISHED}")
     run(["sync"], "Writing everything to the drive")
+    os.unlink(f"{MNT}/{UNFINISHED}")
     run(["umount", "-R", MNT], "Writing everything to the drive")
 
 
@@ -682,10 +688,12 @@ def alone(a):
             told = True
         time.sleep(10)
     a["wifi"] = connect_alone(a["net"])
+    announced = False
     for attempt in range(1, AUTO_TRIES + 1):
         try:
             version, url = treehouse_source()
-            if attempt == 1:
+            if not announced:
+                announced = True
                 summary(a, version)
                 for left in range(AUTO_WAIT_S, 0, -1):
                     print(f"\rStarting by itself in {left} seconds. Ctrl+C stops it. ", end="", flush=True)
@@ -709,10 +717,13 @@ def alone(a):
 
 def same_drive_alone(a):
     """By model and serial number: what is on it changes between two tries, and so can its name."""
-    now = [d for d in list_disks() if drive_line(d) == drive_line(a["disk"])]
-    if len(now) != 1 and not any(d["name"] == a["disk"]["name"] for d in now):
-        raise Failed("The drive this started with is gone.")
-    a["disk"] = next((d for d in now if d["name"] == a["disk"]["name"]), now[0])
+    disk = a["disk"]
+    if not (disk.get("serial") or "").strip():
+        raise Failed("No serial number: cannot identify the drive safely.")
+    now = [d for d in list_disks() if all(d.get(k) == disk.get(k) for k in ("serial", "size", "model", "tran"))]
+    if len(now) != 1 or holds_treehouse(now[0]):
+        raise Failed("The original drive is missing, ambiguous or already has treehouse.")
+    a["disk"] = now[0]
 
 
 if __name__ == "__main__":

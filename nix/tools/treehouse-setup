@@ -191,24 +191,33 @@ def boxes_line(names, host):
     return " ".join(f"{n}={ips[n]}" for n in names if n in ips), [n for n in names if n not in ips]
 
 
-JOIN = """import sys
+def join_settings(main, host, others=()):
+    """Both setup paths join the same way. Never silently start a second primary."""
+    if main == host:
+        raise ValueError("the main machine and the joining machine need different names")
+    line, unknown = boxes_line(list(dict.fromkeys([main, *others])), host)
+    if unknown:
+        raise ValueError("Tailscale doesn't know " + ", ".join(unknown))
+    return {"BOX_ROLE": "secondary", "BOXES": line, "SHARE_SETTINGS": "on", "JOIN_MODE": "closed"}
+
+
+JOIN = """import json, sys
 sys.path.insert(0, "/usr/lib/sharedbox")
 import sbcommon
-sbcommon.set_config({"BOX_ROLE": "secondary", "BOXES": sys.argv[1], "SHARE_SETTINGS": "on"})
+sbcommon.set_config(json.loads(sys.argv[1]))
 """
 
 
 def join(main, host):
-    """Runtime settings, not treehouse.nix: a machine added later, or the main role moving, changes them again."""
-    line, unknown = boxes_line([main], host)
-    if unknown:
-        warn(f"not linked: Tailscale here doesn't know {', '.join(unknown)}. Once it does, run this setup again")
-        return
-    sh(["systemctl", "start", "treehouse-setup.service"])   # makes sharedbox.conf on the first start; this waits for it
-    if subprocess.run(["python3", "-I", "-c", JOIN, line]).returncode != 0:
-        warn(f"couldn't link this machine to {main}")
-        return
-    say(f"linked to {main}; now add this machine there: ask your agent on {main} to add {line.split()[-1]}")
+    """Runtime settings, not treehouse.nix: adding a machine or moving the main role changes them again."""
+    try:
+        settings = join_settings(main, host)
+    except ValueError as e:
+        raise SystemExit(f"Not linked to {main}: {e}. Check sign-in and retry setup.") from None
+    sh(["systemctl", "start", "treehouse-setup.service"])
+    if subprocess.run(["python3", "-I", "-c", JOIN, json.dumps(settings)]).returncode != 0:
+        raise SystemExit(f"Couldn't link this machine to {main}.")
+    say(f"this side is set up; ask your agent on {main} to add {settings['BOXES'].split()[-1]}")
 
 
 # ---------- the files ----------
