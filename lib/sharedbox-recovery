@@ -292,14 +292,17 @@ def safe_id(s):
 
 
 def alerts_dir(cfg):
-    """root:<owner account's group> 0750: the owner account's `box _machine-trouble` reads it, nobody else."""
+    """root:<owner account's group> 0750: the owner account's `box _machine-trouble` reads it, nobody else.
+    Returns that group: each alert file gets it too (root:root 0640 files in it were unreadable to the owner)."""
     os.makedirs(ALERTS, mode=0o750, exist_ok=True)
     pw = owner_pw(cfg)
+    gid = pw.pw_gid if pw else 0
     try:
-        os.chown(ALERTS, 0, pw.pw_gid if pw else 0)
+        os.chown(ALERTS, 0, gid)
         os.chmod(ALERTS, 0o750)
     except OSError:
         pass
+    return gid
 
 
 def relay_allowed(frm, now=None):
@@ -336,8 +339,12 @@ def alert(cfg, kind, title, text, level="high", about=None, aid=None, relay=True
     recd = {"id": aid, "ts": int(ts or time.time()), "kind": kind, "title": title[:200], "text": text[:6000],
             "level": level if level in ("critical", "high", "normal", "low") else "high",
             "from": frm or name, "about": about, "relayed": not relay}
-    alerts_dir(cfg)
+    gid = alerts_dir(cfg)
     write_json(path, recd, mode=0o640)
+    try:
+        os.chown(path, 0, gid)
+    except OSError:
+        pass
     event("recovery_alert", what=kind, about=about, title=title[:120], level=recd["level"])
     if for_agents(cfg, recd):
         return agent_alert(cfg, recd, forward=relay, background=bool(frm and frm != name))
