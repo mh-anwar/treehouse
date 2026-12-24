@@ -170,6 +170,23 @@ class Heavy(unittest.TestCase):
                             "cat /proc/self/oom_score_adj"], env=env, capture_output=True, text=True, timeout=20)
         self.assertEqual(r.stdout.strip(), "900")
 
+    def test_the_queues_mark_names_this_process(self):
+        env = dict(os.environ, TREEHOUSE_HEAVY_PLAIN="1", TREEHOUSE_HEAVY_HERE="1", TREEHOUSE_CHECKQ="job:1",
+                   SHAREDBOX_LIB=os.path.join(os.path.dirname(BIN), "lib"))
+        r = subprocess.run([os.path.join(BIN, "sharedbox-heavy"), "sh", "-c", "echo $TREEHOUSE_CHECKQ $$"], env=env,
+                           capture_output=True, text=True, timeout=600)
+        mark, pid = r.stdout.split()
+        self.assertEqual(mark, f"job:{pid}")
+
+    def test_systemd_run_leaves_the_command_as_it_is(self):
+        """systemd-run replaces ${x} and $$ in a command by itself: `rm -rf "${dir}/x"` became `rm -rf /x`."""
+        lib = os.path.join(os.path.dirname(BIN), "lib")
+        for f in (os.path.join(BIN, "sharedbox-heavy"), os.path.join(lib, "sbreqagent.py"), os.path.join(lib, "sbboxaccounts.py")):
+            starts = [ln for ln in rd(f).splitlines() if re.search(r'exec systemd-run |= \["systemd-run"|\(\["systemd-run"', ln)]
+            self.assertTrue(starts, f)
+            for ln in starts:
+                self.assertIn("--expand-environment=no", ln, f)
+
     def test_usage(self):
         r = subprocess.run([os.path.join(BIN, "sharedbox-heavy")], capture_output=True, text=True, timeout=20)
         self.assertEqual(r.returncode, 2)

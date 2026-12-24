@@ -75,6 +75,14 @@ class Classify(unittest.TestCase):
         self.assertEqual(self.c("bash ./build.sh", {"TREEHOUSE_CHECKQ": "job"}), "heavy bash")
         self.assertIsNone(self.c(f"node {NM}/.bin/vitest run", {"TREEHOUSE_CHECKQ": "off"}))
 
+    def test_heavys_mark_is_for_one_process(self):
+        """Chromium's crash handlers inherit the environment and detach: 22 of them once stood in line on an idle machine."""
+        env = {"TREEHOUSE_CHECKQ": "job:41"}
+        self.assertEqual(q.classify(["bash", "./build.sh"], env, 41), "heavy bash")
+        self.assertIsNone(q.classify(["/x/chrome_crashpad_handler", "--monitor-self"], env, 42))
+        self.assertIsNone(q.classify(["/x/chrome_crashpad_handler"], env))
+        self.assertEqual(q.classify(["pytest"], env, 42), "pytest")      # what is a check by itself still is one
+
     def test_slots(self):
         self.assertEqual(q.slots({}, 8), 4)
         self.assertEqual(q.slots({}, 2), 2)

@@ -28,11 +28,13 @@ if [ -z "${TREEHOUSE_HEAVY_HERE:-}${SHAREDBOX_REMOTE:-}" ] && [ -f "$LIB/sbcheck
     TREEHOUSE_HEAVY_HERE=1 TREEHOUSE_CHECKQ=off exec box run --anywhere -- "$@"
   fi
 fi
-export TREEHOUSE_CHECKQ=${TREEHOUSE_CHECKQ:-job}   # the check queue counts this command (and only it, not its children)
+# the check queue counts this process (every exec below keeps its number), not what it starts and what detaches from it
+[ "${TREEHOUSE_CHECKQ:-}" = off ] || export TREEHOUSE_CHECKQ=job:$$
 export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 if [ -z "${TREEHOUSE_HEAVY_PLAIN:-}" ] && TREEHOUSE_CHECKQ=off systemd-run --user --scope --quiet --collect --slice=heavy.slice \
      -p MemoryMax="$MEM" -p CPUWeight="$W" -- true 2>/dev/null; then
-  exec systemd-run --user --scope --quiet --collect --slice=heavy.slice -p MemoryMax="$MEM" -p CPUWeight="$W" \
+  # without --expand-environment=no it would replace ${x} and $$ in CMD itself, mostly by nothing
+  exec systemd-run --user --scope --quiet --collect --expand-environment=no --slice=heavy.slice -p MemoryMax="$MEM" -p CPUWeight="$W" \
      -- /bin/bash -c 'echo 900 > /proc/self/oom_score_adj 2>/dev/null; exec "$@"' heavy "$@"
 fi
 # no systemd user manager here (a cron job, a container): still the first to go when memory runs out, lower priority

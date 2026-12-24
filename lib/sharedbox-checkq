@@ -194,7 +194,7 @@ class Daemon:
         env = q.read_env(pid)
         if self.only_test and env.get("TREEHOUSE_CHECKQ_TEST") != "1":
             return
-        what = q.classify(argv, env)
+        what = q.classify(argv, env, pid)
         if not what or q.in_container(pid) or self.owner_of_check(pid):
             return
         w = q.weight(argv, what, self.ncpu, self.queue.slots)

@@ -160,7 +160,7 @@ def sandbox_argv(user, cmd, timeout=600):
         props = [("ReadOnlyPaths=" + " ".join("-" + p for p in ro if p != "/etc/ld.so.preload"))
                  if x.startswith("ReadOnlyPaths=") else x for x in props]
         props.append("BindReadOnlyPaths=/dev/null:/etc/ld.so.preload")
-    argv = ["systemd-run", "--quiet", "--wait", "--pipe", "--collect", "--service-type=exec",
+    argv = ["systemd-run", "--quiet", "--wait", "--pipe", "--collect", "--expand-environment=no", "--service-type=exec",
             "--unit", f"sharedbox-request-{os.getpid()}-{abs(hash(cmd)) % 100000}"]
     for p in props:
         argv += ["-p", p]
