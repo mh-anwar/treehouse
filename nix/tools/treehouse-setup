@@ -365,12 +365,6 @@ def main():
     say("writing " + ", ".join(sorted(files)))
     for p, t in files.items():
         write(p, t)
-    if a.join:
-        conf = "/etc/sharedbox/sharedbox.conf"
-        os.makedirs(os.path.dirname(conf), mode=0o755, exist_ok=True)
-        existing = open(conf).read() if os.path.exists(conf) else ""
-        if not re.search(r"^BOX_ROLE=", existing, re.M):
-            write(conf, existing + ("" if not existing or existing.endswith("\n") else "\n") + "BOX_ROLE=secondary\n")
     if existing_flake:
         say(f"{ETC_NIXOS}/flake.nix is your own flake: add these and run treehouse-switch:")
         print(f"    inputs.treehouse.url = {nix_str(url)};\n"

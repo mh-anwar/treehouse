@@ -1,5 +1,9 @@
 # Successor rule for machines
 
+**State: watching only.** `box successor on` is refused until the armed mode is finished: services have to start again when a
+permit is renewed after an outage, a returning former main machine has to be fenced, the role has to end with the permit, and all
+machines have to use the wait time the witness stores. What follows describes the design.
+
 The Successor rule automatically moves the main role to another machine if the main machine stops answering,
 all the way down to the last surviving machine (`birchbox -> oakbox -> elmbox -> ashbox`). It is **off by default**.
 Copying chats and projects between machines (`box copies`) is a separate setting and also **off by default**.

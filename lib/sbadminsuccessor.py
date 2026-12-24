@@ -234,7 +234,10 @@ def successor_action(cfg, req, by):
         return successor_test(cfg)
     if op == "setup":
         return successor_setup(cfg, req, by, me, boxes)
-    if op in ("watch", "on", "active"):
+    if op in ("on", "active"):
+        return {"ok": False, "error": "Automatic takeover can't be turned on yet: bringing the website back after an outage and "
+                                      "stopping a main machine that returns aren't finished. Watching works: box successor watch"}
+    if op == "watch":
         if "BOX_ROLE" in sb.nix_settings():
             return {"ok": False, "error": "Remove BOX_ROLE from this machine's NixOS settings before arming Successor."}
         target_mode = "watch" if op == "watch" else "active"

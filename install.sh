@@ -225,6 +225,10 @@ if [[ ! -e $ETC/sharedbox.conf ]]; then
     if [[ -n $ADMINS ]]; then do_ sed -i "s/^ADMIN_USERS=.*/ADMIN_USERS=$ADMINS/" "$ETC/sharedbox.conf"; fi
 else
     say "keeping existing $ETC/sharedbox.conf (new settings use built-in defaults; see $SRC/etc/sharedbox.conf)"
+    # one written before the first start names no owner, and then nobody could use the owner commands
+    if [[ -n $ADMINS && -z $(conf_get ADMIN_USERS) ]]; then
+        do_ sed -i '/^ADMIN_USERS=/d' "$ETC/sharedbox.conf"; do_ sh -c "echo 'ADMIN_USERS=$ADMINS' >> '$ETC/sharedbox.conf'"
+    fi
 fi
 if [[ -n $PROFILE ]]; then
     if grep -q '^TOOLS_PROFILE=' "$ETC/sharedbox.conf" 2>/dev/null; then

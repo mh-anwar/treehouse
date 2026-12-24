@@ -200,6 +200,14 @@ class Fleet(unittest.TestCase):
             adm.follow_witness(now, None)
             self.assertEqual(conf.call_args[0][0], {"SUCCESSOR_MODE": "off"})
 
+    def test_arming_is_refused_for_now(self):
+        adm = sbtestenv.load_admin()
+        cfg = dict(sb.DEFAULTS, BOXES="birchbox=100.64.0.1 oakbox=100.64.0.2", SUCCESSOR_WITNESS="https://witness.example.net")
+        with mock.patch.object(adm, "fed_me", return_value="birchbox"), mock.patch.object(sb, "set_config") as conf:
+            for op in ("on", "active"):
+                self.assertFalse(adm.successor_action(cfg, {"op": op}, "ada")["ok"])
+            conf.assert_not_called()
+
     def test_watching_never_decides_the_role(self):
         with tempfile.TemporaryDirectory() as d:
             os.makedirs(d + "/successor")
