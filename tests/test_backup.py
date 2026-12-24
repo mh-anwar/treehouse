@@ -1233,12 +1233,19 @@ class KeeperRestic(unittest.TestCase):
                 subprocess.run(["restic", "backup", "--quiet", "--stdin"], input=str(i), text=True, env=env, check=True, timeout=120)
             ids = [x["id"] for x in bk.list_snapshots(rec, subprocess.run)[0]]
             p = subprocess.Popen(["restic", "backup", "--quiet", "--stdin"], stdin=subprocess.PIPE, env=env)
-            until = time.time() + 60
-            while not os.listdir(os.path.join(rec["repo"], "locks")) and time.time() < until:
-                time.sleep(0.1)
-            p.kill()
-            p.wait()
-            p.stdin.close()
+            try:
+                # A temporary file appears here before restic publishes the lock under its content ID.
+                # Killing it at that point leaves nothing for prune to refuse.
+                locks = os.path.join(rec["repo"], "locks")
+                until = time.monotonic() + 60
+                while not any(re.fullmatch(r"[0-9a-f]{64}", name) for name in os.listdir(locks)):
+                    self.assertIsNone(p.poll(), "backup exited before taking its lock")
+                    self.assertLess(time.monotonic(), until, "restic never published its lock")
+                    time.sleep(0.1)
+            finally:
+                p.kill()
+                p.wait()
+                p.stdin.close()
             self.assertIn("lock", bk.serve_restic(rec, ["prune"], timeout=120)[1])
             with mock.patch.object(bk, "give_back", lambda *a: ""), mock.patch.object(bk, "plan_forget", lambda *a: [ids[0]]), \
                     mock.patch.object(bk, "drop_records", lambda *a: ""), mock.patch.object(bk, "RETRY_LOCK", []):
