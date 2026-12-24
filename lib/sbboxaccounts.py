@@ -637,7 +637,7 @@ def portal_login_start(key, console=False):
     wrapped = ["sh", "-c", run + '; echo "[login exited $?]"; sleep 300', "sh", *cmd]
     tm = ["tmux", "-L", LOGIN_SOCK, "new-session", "-d", "-s", key, "-x", "250", "-y", "60", "--", *wrapped]
     # a scope under the user's own systemd keeps it alive after the (root-run) caller exits
-    r = subprocess.run(["systemd-run", "--user", "--scope", "--quiet", "--collect", "--", *tm],
+    r = subprocess.run(["systemd-run", "--user", "--scope", "--quiet", "--collect", "--expand-environment=no", "--", *tm],
                        env=user_env(), capture_output=True, text=True, timeout=30)
     if r.returncode != 0:
         subprocess.run(tm, env=user_env(), capture_output=True, timeout=30)

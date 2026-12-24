@@ -82,14 +82,16 @@ def _watching(rest):
     return any(a in WATCH or a.startswith("--watch") for a in rest)
 
 
-def classify(argv, env=None):
+def classify(argv, env=None, pid=None):
     """A label ("vitest", "cargo test", ...) when argv starts a heavy check, else None. env: the process's
-    environment as a dict, when known (TREEHOUSE_CHECKQ=job marks anything as a check, =off as none)."""
+    environment as a dict, when known (TREEHOUSE_CHECKQ=job marks anything as a check, =off as none). `heavy` marks one
+    process, job:PID: everything it starts inherits the mark, and what detaches from it (Chromium's crash handlers) is no
+    check of its own. Counted as one, it held a slot and the next were paused, which hung the browsers they belong to."""
     env = env or {}
     mark = str(env.get("TREEHOUSE_CHECKQ") or "").lower()
     if mark == "off":
         return None
-    if mark == "job":
+    if mark == "job" or (pid and mark == f"job:{pid}"):
         return "heavy " + os.path.basename(argv[0]) if argv else "heavy"
     if not argv:
         return None
