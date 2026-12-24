@@ -164,6 +164,23 @@ class Scope(unittest.TestCase):
             self.assertIsNone(d.sb.real_docker((link, os.path.join(t, "none"))))
             self.assertEqual(d.sb.real_docker((link, real)), real)
 
+    def test_unobserved_time_cannot_count_as_idle(self):
+        now = 1_000_000.0
+        for replies in ([(1, "", "offline")], [(0, "pg", ""), (1, "", "timeout")],
+                        [(0, "pg", ""), (0, "[]", "")], [(0, "pg", ""), (0, "{", "")]):
+            with self.subTest(replies=replies), contextlib.redirect_stderr(io.StringIO()) as err, \
+                    mock.patch.object(d, "docker_bin", return_value="docker"), \
+                    mock.patch.object(d, "accounts", return_value={"amy": self.pw}), \
+                    mock.patch.object(d, "own_socket", return_value=True), \
+                    mock.patch.object(d, "system_docker_running", return_value=False), \
+                    mock.patch.object(d, "_docker", side_effect=replies), \
+                    mock.patch.object(d.sb, "read_json", return_value={"amy/pg": {"used": now - 3 * H}}), \
+                    mock.patch.object(d.sb, "write_json") as save:
+                self.assertEqual(d.run({"DB_IDLE_STOP_HOURS": "2"}, [], now=now), [])
+                saved = save.call_args.args[1].get("amy/pg", {})
+                self.assertFalse(d.decide(saved, "pg", [member()], 0, 0, now + 600, 2)[1])
+                self.assertIn("docker", err.getvalue())
+
     def test_socket_must_be_the_accounts_own(self):
         import socket as so
         sock = os.path.join(self.d, "docker.sock")

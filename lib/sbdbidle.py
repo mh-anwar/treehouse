@@ -186,13 +186,18 @@ def stacks(exe, sock):
     ids = out.split()
     if not ids:
         return {}
-    rc, out, _ = _docker(exe, sock, ["inspect", *ids])
+    rc, out, err = _docker(exe, sock, ["inspect", *ids])
     try:
-        info = json.loads(out) if rc == 0 else []
+        info = json.loads(out) if rc == 0 else None
     except ValueError:
-        return {}
+        info = None
+    if (not isinstance(info, list) or len(info) != len(ids)
+            or {str(c.get("Id")) for c in info if isinstance(c, dict)} != set(ids)):
+        why = err.strip()[-200:] if rc else "incomplete or invalid container list"
+        print(f"databases: {exe} inspect at {sock} failed ({rc}): {why}", file=sys.stderr)
+        return None
     groups = {}
-    for c in info if isinstance(info, list) else []:
+    for c in info:
         cfg = c.get("Config") or {}
         labels = cfg.get("Labels") or {}
         name = (c.get("Name") or "").lstrip("/")
@@ -327,8 +332,8 @@ def run(cfg, users, now=None, dry=False):
     seen, actions = {}, []
     for acct, sock, pw0 in daemons:
         found = stacks(exe, sock)
-        if found is None:       # keep what is known about its databases: nobody saw them stop
-            seen.update({k: v for k, v in state.items() if k.startswith(f"{acct or 'system'}/")})
+        # A failed check is not evidence of idleness. Drop that daemon's timers so the
+        # next successful sighting starts a full quiet period, even after a long outage.
         if not found:
             continue
         for stack, members in sorted(found.items()):
