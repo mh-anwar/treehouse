@@ -4,7 +4,7 @@
     sudo nix --extra-experimental-features 'nix-command flakes' run github:mh-anwar/treehouse#setup
 
   --owner NAME        the owner's account (default: the account that ran sudo)
-  --join MACHINE      this machine joins MACHINE's treehouse (same tailnet): BOX_ROLE=secondary, BOXES
+  --join MACHINE      this machine joins MACHINE's treehouse (same tailnet)
   --treehouse URL     flake reference treehouse comes from (default: the newest stable release on GitHub)
   --no-switch         write the files, don't switch (prints what would happen)
   --no-tailscale      don't sign in to Tailscale now
@@ -172,6 +172,45 @@ def ram_gb():
     return 8
 
 
+def boxes_line(names, host):
+    """BOXES for this machine: "NAME=IP ..." of the named machines and this one, from Tailscale (signed in).
+    (line, names Tailscale doesn't know)."""
+    try:
+        st = json.loads(sh(["tailscale", "status", "--json"]).stdout)
+    except ValueError:
+        st = {}
+    ips = {}
+    for p in (st.get("Peer") or {}).values():
+        v4 = [i for i in p.get("TailscaleIPs") or [] if ":" not in i]
+        if v4:
+            ips.setdefault((p.get("DNSName") or p.get("HostName") or "").split(".")[0].lower(), v4[0])
+    mine = [i for i in (st.get("Self") or {}).get("TailscaleIPs") or [] if ":" not in i]
+    if mine:
+        ips[host] = mine[0]
+    names = [*names, host]
+    return " ".join(f"{n}={ips[n]}" for n in names if n in ips), [n for n in names if n not in ips]
+
+
+JOIN = """import sys
+sys.path.insert(0, "/usr/lib/sharedbox")
+import sbcommon
+sbcommon.set_config({"BOX_ROLE": "secondary", "BOXES": sys.argv[1]})
+"""
+
+
+def join(main, host):
+    """Runtime settings, not treehouse.nix: a machine added later, or the main role moving, changes them again."""
+    line, unknown = boxes_line([main], host)
+    if unknown:
+        warn(f"not linked: Tailscale here doesn't know {', '.join(unknown)}. Once it does, run this setup again")
+        return
+    sh(["systemctl", "start", "treehouse-setup.service"])   # makes sharedbox.conf on the first start; this waits for it
+    if subprocess.run(["python3", "-I", "-c", JOIN, line]).returncode != 0:
+        warn(f"couldn't link this machine to {main}")
+        return
+    say(f"linked to {main}; now add this machine there: ask your agent on {main} to add {line.split()[-1]}")
+
+
 # ---------- the files ----------
 FLAKE = """{{
   # Written by treehouse-setup. configuration.nix and hardware-configuration.nix are yours, as before;
@@ -204,12 +243,16 @@ def treehouse_nix(f):
     L.append(f"    ownerPasswordlessSudo = {'true' if f['nopasswd'] else 'false'};")
     if not f["keys"]:
         L.append("    machine.sshPasswords = true;  # no SSH key yet: add one, then set this to false")
+    if not f.get("mitigations", True):
+        L.append("    machine.cpuMitigations = false;  # opt-in: faster, less protection between accounts")
     if f["public_ssh"]:
         L.append("    # SSH sessions were open from these addresses during setup; remove them once Tailscale works")
         L.append("    firewall.lanSshFrom = [ \"10.0.0.0/8\" \"172.16.0.0/12\" \"192.168.0.0/16\" \"fe80::/10\" \"fd00::/8\" "
                  + " ".join(nix_str(a + ("/128" if ":" in a else "/32")) for a in f["public_ssh"]) + " ];")
     L.append(f"    network.enable = {'true' if f['wired'] else 'false'};"
              + ("  # a wired port has a link" if f["wired"] else "  # no wired link: the network stays as you set it up"))
+    if f.get("wifi"):
+        L.append("    network.wifi = true;  # /etc/sharedbox/wifi/wpa_supplicant.conf")
     L.append(f"    recovery.generations = {f['generations']};  # EFI partition: {f['esp_mb']} MB")
     if not f["sdboot"]:
         L.append("    # no systemd-boot here: boot counting and the rescue entry need UEFI with systemd-boot")
@@ -286,8 +329,6 @@ def main():
     }
     spare = unmounted_disks()
     f["disks"] = [d for d in spare if d["label"].lower().startswith("data") or d["uuid"] in a.data_disk]
-    if a.join:
-        f["settings"].update({"BOX_ROLE": "secondary", "BOXES": f"{a.join},{host}"})
 
     say("this machine")
     print(f"    name {host}; owner {owner} (uid {pw.pw_uid}); {len(f['keys'])} SSH key(s) from {owner}'s authorized_keys")
@@ -349,6 +390,8 @@ def main():
         if state != "Running":
             say("Tailscale: open the link below to sign this machine in (setup waits)")
             subprocess.run(["tailscale", "up", "--ssh=false", "--qr=false"])
+    if a.join:
+        join(a.join.lower(), host.lower())
     say("done")
     ip = sh(["tailscale", "ip", "-4"]).stdout.strip().splitlines()
     print(f"    dashboard: http://{ip[0] if ip else '<tailscale address>'}:8090/")
