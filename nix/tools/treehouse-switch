@@ -344,8 +344,8 @@ def main():
     if a.action == "build":
         print(new)
         return 0
-    prev = os.path.realpath(PROFILE)
-    if os.path.realpath(new) == prev and os.path.realpath("/run/current-system") == prev:
+    prev = os.path.realpath("/run/current-system")   # what runs and works, not the profile: `nixos-rebuild boot` moves that alone
+    if os.path.realpath(new) == prev == os.path.realpath(PROFILE):
         log("already running this version")
         return 0
     if new in read_json(FAILED, {}) and os.environ.get("TREEHOUSE_SWITCH_RETRY") != "1":

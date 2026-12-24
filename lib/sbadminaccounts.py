@@ -6,6 +6,7 @@ import json
 import os
 import pwd
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -44,7 +45,7 @@ def create_user(cfg, name, key, login=None, ts_id=None, node=None, email=None):
     if len(reg["users"]) >= sb.cfg_int(cfg, "MAX_USERS"):
         return None, "the machine is full (MAX_USERS reached) — ask the admin"
 
-    uid = next_uid(cfg)
+    uid = next_uid(cfg, reg)
     gecos = f"sharedbox {login or ''}".strip()
     run(["useradd", "--create-home", "--uid", str(uid), "--user-group",
          "--groups", cfg["FRIENDS_GROUP"], "--shell", sb.bash_path(),
@@ -66,6 +67,7 @@ def create_user(cfg, name, key, login=None, ts_id=None, node=None, email=None):
     if email:
         rec["email"] = email
     reg["users"][name] = rec
+    reg["last_uid"] = max(uid, int(reg.get("last_uid") or 0))
     save_registry(reg)
 
     write_dropins(cfg, name, rec, uid)
@@ -262,7 +264,8 @@ def _friend_delete(cfg, name, rec, pw, out, warnings, by):
             run(["gpasswd", "-a", name, cfg["SSH_GROUP"]], check=False, stdout=subprocess.DEVNULL)
         raise FriendError(f"{name} was not removed: " + account_changes_paused(True) + " Their sessions were stopped; "
                           "nothing was deleted.")
-    run(["crontab", "-r", "-u", name], check=False, stderr=subprocess.DEVNULL)
+    if shutil.which("crontab"):  # NixOS has none unless cron is turned on
+        run(["crontab", "-r", "-u", name], check=False, stderr=subprocess.DEVNULL)
     kill_stragglers(name)
     r = run(["userdel", "-r", name], check=False, capture_output=True, text=True)
     if r.returncode != 0:
@@ -281,6 +284,7 @@ def _friend_delete(cfg, name, rec, pw, out, warnings, by):
             warnings.append(f"Cloudflare Access not updated: {err}")
     reg = sb.registry()  # re-read: stop/kill took a while
     reg["users"].pop(name, None)
+    reg["last_uid"] = max(pw.pw_uid, int(reg.get("last_uid") or 0))   # never given out again (next_uid)
     save_registry(reg)
     sb.log_event("user_removed", name, by=by, archive=out)
     return {"ok": True, "username": name, "archive": out, "warnings": warnings,

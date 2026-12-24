@@ -105,6 +105,43 @@ class Unattended(unittest.TestCase):
         self.assertNotIn("cpuMitigations", ti.setup.treehouse_nix(ti.facts(a, [])))
         self.assertEqual(ti.conf_text("TASKS_MAX=2048\nX=1\n", {"TASKS_MAX": "8192"}), "X=1\nTASKS_MAX=8192\n")
 
+    def looked_at(self, parts):
+        """parts: [(filesystem, files on it or None when it can't be mounted)]"""
+        now = {}
+
+        def sh(cmd, **kw):
+            r = mock.Mock(returncode=0, stdout="")
+            if cmd[0] == "lsblk":
+                r.stdout = "\n".join(f"/dev/sda{i} {fs}" for i, (fs, _f) in enumerate(parts))
+            elif cmd[0] == "mount":
+                now["files"] = parts[int(cmd[-2][-1])][1]
+                r.returncode = 1 if now["files"] is None else 0
+            return r
+
+        def there(p):
+            return any(f == p.removeprefix("/run/treehouse-look/") for f in now["files"])
+
+        def match(pattern):
+            import fnmatch
+            pat = pattern.removeprefix("/run/treehouse-look/")
+            return [f for f in now["files"] if fnmatch.fnmatchcase(f, pat) and f.count("/") == pat.count("/")]
+        with mock.patch.object(ti, "sh", sh), mock.patch.object(ti.os, "makedirs"), \
+                mock.patch.object(ti.os.path, "exists", there), mock.patch.object(ti.glob, "glob", match):
+            return ti.holds_treehouse({"name": "sda"})
+
+    def test_a_treehouse_it_cannot_look_into_is_left_alone(self):
+        esp, other = ("vfat", ["loader/entries/nixos-generation-3.conf"]), ("vfat", ["EFI/Microsoft/Boot/bootmgfw.efi"])
+        self.assertTrue(self.looked_at([other, ("ext4", ["etc/sharedbox"])]))
+        self.assertTrue(self.looked_at([esp, ("btrfs", ["root/etc/nixos/treehouse.nix"])]))        # a subvolume
+        self.assertTrue(self.looked_at([esp, ("crypto_LUKS", None)]))
+        self.assertTrue(self.looked_at([esp, ("zfs_member", None)]))
+        self.assertTrue(self.looked_at([esp, ("ext4", None)]))                                      # damaged
+        # what the stick is for: other systems, encrypted or not, and a plain NixOS
+        self.assertFalse(self.looked_at([other, ("crypto_LUKS", None)]))
+        self.assertFalse(self.looked_at([other, ("ntfs", None)]))
+        self.assertFalse(self.looked_at([esp, ("ext4", ["etc/nixos/configuration.nix"])]))
+        self.assertFalse(self.looked_at([esp, ("ext4", [ti.UNFINISHED, "etc/sharedbox"])]))         # cut off half way
+
     def test_answers_without_a_way_in_are_refused(self):
         good = {"host": "oakbox", "owner": "ada", "keys": ["ssh-ed25519 AAAA ada"]}
         with mock.patch("builtins.open"), mock.patch.object(ti, "check_zone", return_value=None):

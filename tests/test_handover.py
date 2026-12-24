@@ -1005,7 +1005,7 @@ class CrashSafety(TwoMachines):
     # every run's own bookkeeping, which changes whatever the outcome
     BOOKKEEPING = re.compile(r"[a-z]+/(fed/(state|roster|handover-state|handover-run|handover-history|"
                              r"handover-abandoned|power|nonces)\.json(\.lock)?|fed/handover-backup-[^/]+(/.*)?|"
-                             r"fed/\.lock|\.accounts\.lock|\.shared\.lock|etc/\.sharedbox\.conf\.lock)$")
+                             r"fed/\.lock|users\.json\.copy|\.accounts\.lock|\.shared\.lock|etc/\.sharedbox\.conf\.lock)$")
     # what the hand-over itself changes (compared in detail by converged)
     HANDOVER = re.compile(r"[a-z]+/(users\.json|shared\.json|gecos\.json|etc/sharedbox\.conf|"
                           r"(gate/invites|skills|systemd)/.+)$")
@@ -1142,6 +1142,9 @@ class CrashSafety(TwoMachines):
         self.assertFalse(adm.taking_over(hb), (label, hb))
         self.assertFalse(os.path.exists(os.path.join(self.m["birchbox"]["dir"], "fed", "handover.json")), label)
         self.assertEqual(sorted([a["role"], b["role"]]), ["primary", "secondary"], label)
+        if label == "no kill":
+            for n in ("birchbox", "oakbox"):
+                self.assertEqual(self.get(n, "users.json.copy"), self.get(n, "users.json"), n)
         docs = {"birchbox": self.roster_of("birchbox"), "oakbox": self.roster_of("oakbox")}
         main = "oakbox" if b["role"] == "primary" else "birchbox"
         self.assertEqual(f.primaries(docs, time.time()), [main], label)  # a third machine sees one main machine

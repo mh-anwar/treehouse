@@ -208,6 +208,17 @@ def not_this_server(port):
                 "isn't opened here. Start the server again (<a href='/_box/me'>your page</a>), then reload.")
 
 
+def t3_uid(user):
+    """The account whose T3 the main address opens for `user`, or None when T3 is on another machine (GATE_BACKEND_HOST)."""
+    host = CFG.get("GATE_BACKEND_HOST") or "tailscale"
+    if host not in ("tailscale", "localhost", "127.0.0.1", "::1", sb.tailscale_ip4()):
+        return None
+    if user == OWNER:
+        pw = sb.owner_account(CFG)
+        return pw.pw_uid if pw else -1
+    return int((users().get(user) or {}).get("uid") or -1)
+
+
 def app_owner_uid(kind, key, user, port):
     """The account whose program may answer this app link: the group servers' account for a group server, the
     friend for a port of their range. A link is only proxied to a server socket of that account (server_uid):
@@ -803,7 +814,9 @@ async def handle_request(reader, writer, head, peer):
             msg = ("Your T3 isn't running right now. Open <a href='/_box/open'>this link</a> to start it, "
                    "or use <a href='/_box/me'>your page</a>.")
         return await refuse(writer, 502, "Not running", msg)
-    if prefix:
+    if not prefix and not to_web:       # the same for T3 itself: it gets the visitor's T3 session
+        want = t3_uid(user)
+    if prefix or want is not None:
         # only the friend's (or the group servers') own program is proxied: another account can listen on a port of
         # their range while their server is down, and its page would run on the same origin as their T3, with their
         # cookies. Checked on the connection we got, so nothing can start listening between a check and the connect.

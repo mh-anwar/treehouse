@@ -14,6 +14,7 @@ left in, or put into the wrong machine, erases nothing.
   TREEHOUSE_INSTALL_TS_ARGS  extra arguments for `tailscale up` (tests)
 """
 import getpass
+import glob
 import importlib.machinery
 import importlib.util
 import json
@@ -163,25 +164,33 @@ def choose_disk():
 
 
 def holds_treehouse(d):
-    """Is there a treehouse machine on this drive? Looked at read-only."""
+    """Is there a treehouse machine on this drive? Looked at read-only. What can't be looked into (an encrypted system, ZFS, a
+    damaged one) counts as one when a NixOS starts from this drive: better a stick that does nothing than a wiped machine."""
     look = "/run/treehouse-look"
     os.makedirs(look, exist_ok=True)
     sh(["vgchange", "-ay"])
     sh(["udevadm", "settle", "--timeout=20"])
+    nixos = closed = False
     for line in sh(["lsblk", "-nrpo", "NAME,FSTYPE", f"/dev/{d['name']}"]).stdout.splitlines():
         name, _, fs = line.partition(" ")
-        opts = {"ext4": "ro,noload", "xfs": "ro,norecovery", "btrfs": "ro"}.get(fs)
-        if not opts or sh(["mount", "-t", fs, "-o", opts, name, look]).returncode != 0:
+        # subvolid=5: the whole btrfs, with a root that is one of its subvolumes
+        opts = {"ext4": "ro,noload", "xfs": "ro,norecovery", "btrfs": "ro,subvolid=5", "vfat": "ro"}.get(fs)
+        if not opts:
+            closed = closed or fs not in ("", "swap", "LVM2_member", "ntfs", "iso9660")
+            continue
+        if sh(["mount", "-t", fs, "-o", opts, name, look]).returncode != 0:
+            closed = True
             continue
         try:
             if os.path.exists(f"{look}/{UNFINISHED}"):
                 continue        # an installation that was cut off: not a machine yet
-            if any(os.path.exists(f"{look}/{p}") for p in (
-                    "etc/sharedbox", "etc/nixos/treehouse.nix", "nixos/etc/sharedbox", "nixos/etc/nixos/treehouse.nix")):
+            nixos = nixos or bool(glob.glob(f"{look}/loader/entries/nixos-*") or glob.glob(f"{look}/EFI/nixos/*"))
+            if any(glob.glob(f"{look}/{top}{p}") for top in ("", "*/", "*/*/") for p in (
+                    "etc/sharedbox", "etc/nixos/treehouse.nix")):
                 return True
         finally:
             sh(["umount", look])
-    return False
+    return nixos and closed
 
 
 def auto_disk(disks, taken):

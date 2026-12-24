@@ -1083,10 +1083,33 @@ let
           machine.wait_until_succeeds("test -e /var/lib/systemd/linger/ada")
           machine.wait_until_succeeds("systemctl is-active user@$(id -u ada).service")
 
-      with subtest("a friend sets up their own Docker, and it is back after a restart"):
+      with subtest("nobody's program can take a port others sign in through, and a number is never given out twice"):
           machine.wait_until_succeeds("test \"$(systemctl show -p ActiveState --value treehouse-setup.service)\" = active", timeout=600)
           machine.succeed("ssh-keygen -q -t ed25519 -N ''\'\' -f /root/bob && sharedbox-admin add bob --key \"$(cat /root/bob.pub)\"")
           machine.wait_until_succeeds("systemctl is-active user@$(id -u bob).service")
+          key = "$(cat /root/bob.pub)"
+          bind = "${pkgs.python3}/bin/python3 -c 'import socket,sys; socket.socket(socket.AF_INET6 if sys.argv[1]==\"6\" else socket.AF_INET).bind((\"::\" if sys.argv[1]==\"6\" else \"127.0.0.1\", int(sys.argv[2])))'"
+
+          def may(who, port, family=4):
+              return machine.execute(f"systemd-run --quiet --wait --pipe --collect --machine={who}@ --user {bind} {family} {port} 2>&1")[0] == 0
+          # the website, its front door, the owner T3 (awake and asleep); then what bob may use
+          machine.succeed("systemctl stop sharedbox-web.service")
+          for port in (8090, 8091, 3773, 3774):
+              assert not may("bob", port) and not may("bob", port, 6), port
+          machine.succeed("systemctl start sharedbox-web.service")
+          for port in (20001, 20099, 5173, 8080):
+              assert may("bob", port), port
+          machine.succeed(f"sharedbox-admin add carol --key \"{key}\"")   # while bob's programs run
+          machine.wait_until_succeeds("systemctl is-active user@$(id -u carol).service")
+          assert machine.succeed("id -u carol").strip() == "2001"
+          assert not may("bob", 20100) and not may("bob", 20199) and may("bob", 20101)     # only her T3's two
+          assert not may("carol", 20099) and may("carol", 20199)
+          machine.succeed("sharedbox-admin remove carol")
+          machine.fail("id carol")
+          machine.succeed(f"sharedbox-admin add dave --key \"{key}\"")
+          assert machine.succeed("id -u dave").strip() == "2002"
+
+      with subtest("a friend sets up their own Docker, and it is back after a restart"):
           machine.fail("su - bob -c 'test -w /run/docker.sock'")
           print(as_bob("dockerd-rootless-setuptool.sh install"))
           host = "export DOCKER_HOST=unix://$XDG_RUNTIME_DIR/docker.sock; "
