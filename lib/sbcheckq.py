@@ -239,6 +239,39 @@ def kind(argv):
     return None
 
 
+def script_kind(argv):
+    """kind(), and for `sh -c "..."` a test run when one of its commands is one (`heavy --anywhere -- sh -c 'pytest; tail log'`)."""
+    if len(argv) != 3 or os.path.basename(argv[0]) not in ("sh", "bash") or argv[1] != "-c":
+        return kind(argv)
+    import shlex
+    try:
+        lex = shlex.shlex(argv[2].replace("\n", " ; "), posix=True, punctuation_chars=True)
+        lex.whitespace_split = True
+        words = list(lex)
+    except ValueError:
+        return None
+    parts, cur = [], []
+    for w in [*words, ";"]:
+        if w and set(w) <= set("();<>|&"):
+            parts.append(cur)
+            cur = []
+        else:
+            cur.append(w)
+    return "test" if any(p and kind(p) == "test" for p in parts) else None
+
+
+def overloaded():
+    """More runnable work than cores, for a while: a full machine whatever its queue says (agents run much that isn't a check)."""
+    try:
+        one, five, _ = os.getloadavg()
+    except OSError:
+        return False
+    return min(one, five) >= OVERLOAD * (os.cpu_count() or 1)
+
+
+OVERLOAD = 1.25
+
+
 def default_slots(ncpu):
     """CHECK_SLOTS=auto: half the cores, at least 2 (a 4-core machine still runs a check and a build at once)."""
     return max(2, (ncpu or 2) // 2)
@@ -473,13 +506,13 @@ def read_state(path=STATE):
 
 def main(argv):
     """`sbcheckq.py kind CMD...` prints pure|test|none; `sbcheckq.py full` exits 0 when this machine's queue is
-    full (for bin/sharedbox-heavy)."""
+    full or the machine is overloaded (for bin/sharedbox-heavy)."""
     import time
     if argv[:1] == ["kind"]:
-        print(kind(argv[1:]) or "none")
+        print(script_kind(argv[1:]) or "none")
         return 0
     if argv[:1] == ["full"]:
-        return 0 if queue_full(read_state(), time.time()) else 1
+        return 0 if queue_full(read_state(), time.time()) or overloaded() else 1
     print(main.__doc__)
     return 2
 

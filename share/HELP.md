@@ -123,10 +123,10 @@ open. `box janitor` shows yours, each with an id and why; `box janitor --json` f
   A file you changed meanwhile is kept; the other version is written as `FILE.treehouse-remote`.
   `TREEHOUSE_ROUTE=local CMD` keeps one here, `TREEHOUSE_ROUTE=why CMD` says why it stayed, `box route` lists what
   moves, `box route off` keeps all of yours here.
-- Other machines by hand: when this one's slots are full, `heavy` runs type checks and lints that change no file
+- Other machines by hand: when this one's slots are full or it is overloaded, `heavy` runs type checks and lints that change no file
   (`tsc --noEmit`, `eslint` without `--fix`, `pnpm typecheck`/`lint`, `cargo check`/`clippy`, `go vet`) on the
   machine with free slots (`box run`: the project is copied there, its dependencies installed once, output streamed
-  back). `heavy --anywhere -- CMD` moves test runs too: only for tests that don't need this machine's databases or
+  back). `heavy --anywhere -- CMD` sends a test run to the machine with the most room, always: only for tests that don't need this machine's databases or
   servers. Builds stay here (their output belongs here). `box boxes` shows every machine's slots.
 
 @@ git
