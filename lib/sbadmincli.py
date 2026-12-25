@@ -14,7 +14,8 @@
   sharedbox-admin shared ls | ACTION NAME ...     act on a shared server as root (same as `box shared`)
   sharedbox-admin telegram setup | status | off   the machine's Telegram bot (setup reads the @BotFather token on stdin)
   sharedbox-admin telegram-bot                    run the bot (sharedbox-telegram.service)
-  sharedbox-admin telegram-phone NAME             the bot's /phone: a friend's address and one-time code, as JSON
+  sharedbox-admin telegram-phone NAME             the bot's /phone: that person's address and one-time code, as JSON
+  sharedbox-admin telegram-chat NAME              the bot's agent chat: one request for that person's T3 (JSON on stdin)
   sharedbox-admin invite [--days N] [--note TEXT] [--tailscale] [--email ADDR]   a message to paste to a new
                                                   friend (Cloudflare creates the account and allows --email;
                                                   --no-create offers an email-bound signup link instead)
@@ -49,7 +50,7 @@ from sbadminaccounts import (
     cmd_access, cmd_add, cmd_boost, cmd_kill, cmd_limits, cmd_list, cmd_reapply, cmd_remove, cmd_resume,
     cmd_shared_sync, cmd_suspend)
 from sbadmininvites import cmd_invite
-from sbadmintelegram import cmd_telegram, cmd_telegram_bot, cmd_telegram_phone
+from sbadmintelegram import cmd_telegram, cmd_telegram_bot, cmd_telegram_chat, cmd_telegram_phone
 from sbadminrequests import cmd_requests, process_requests
 from sbadminfed import fed_init, fed_key, fed_trust
 from sbadminmain import cmd_fed_handover, cmd_fed_handover_job, cmd_fed_take_main
@@ -106,6 +107,7 @@ def main():
     x.set_defaults(fn=cmd_telegram)
     s.add_parser("telegram-bot").set_defaults(fn=cmd_telegram_bot)
     x = s.add_parser("telegram-phone"); x.add_argument("name"); x.set_defaults(fn=cmd_telegram_phone)
+    x = s.add_parser("telegram-chat"); x.add_argument("name"); x.set_defaults(fn=cmd_telegram_chat)
     x = s.add_parser("shared"); x.add_argument("action", choices=("ls",) + sbshared.ACTIONS)
     x.add_argument("name", nargs="?"); x.add_argument("--port", type=int)
     x.add_argument("-n", "--lines", type=int, default=100)

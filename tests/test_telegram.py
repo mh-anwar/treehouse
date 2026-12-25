@@ -111,21 +111,39 @@ class BotTest(unittest.TestCase):
         import sbadmintelegram as at
         out = unittest.mock.Mock(stdout='a warning\n{"code": "ABC123"}\n')
         with unittest.mock.patch.object(at.subprocess, "run", return_value=out) as ran:
-            self.assertEqual(at.phone_code({}, "alice"), {"code": "ABC123"})
-        argv, kw = ran.call_args[0][0], ran.call_args[1]
+            self.assertEqual(at.outside({}, "telegram-phone", "alice"), {"code": "ABC123"})
+            at.outside({}, "telegram-chat", "alice", '{"text": "a secret plan"}')
+        self.assertNotIn("secret", str(ran.call_args[0]))
+        self.assertIn("secret", ran.call_args[1]["input"])
+        argv, kw = ran.call_args_list[0][0][0], ran.call_args_list[0][1]
         self.assertEqual((argv[0], argv[-2:], kw["capture_output"]), ("systemd-run", ["telegram-phone", "alice"], True))
         self.assertIn("--pipe", argv)
 
-    def test_phone_code_never_for_the_owner_account(self):
-        adm = sbtestenv.load_admin()
+    def test_an_admin_account_needs_an_unlocked_chat_right_before_anything_runs(self):
+        sbtestenv.load_admin()
         import sbadmintelegram as at
-        with unittest.mock.patch.object(at, "as_user", side_effect=AssertionError("ran for the owner")), \
+        ran = []
+
+        def as_user(pw, cmd, **kw):
+            ran.append(cmd)
+            return unittest.mock.Mock(returncode=0, stdout='{"ok": true, "code": "ABC123"}')
+        self.link("root")
+        with unittest.mock.patch.object(at, "as_user", as_user), \
+             unittest.mock.patch.object(at, "tg_store", lambda: self.store), \
+             unittest.mock.patch.object(at.sbmsg, "recipients", lambda sb, cfg: ["root"]), \
              unittest.mock.patch.object(at.sb, "friend_users", return_value={"alice": {}}), \
+             unittest.mock.patch.object(at.sb, "owner_site_t3", return_value=(None, None)), \
              unittest.mock.patch.object(at.sb, "owner_account", return_value=None):
-            self.assertTrue(adm)
-            for user, cfg in (("root", {"ADMIN_USERS": "root"}), ("stranger", {"ADMIN_USERS": ""}),
-                              ("alice", {"ADMIN_USERS": "alice"})):
-                self.assertIn("Ask your agent", at.phone_code_here(cfg, user)["error"])
+            cfg = {"ADMIN_USERS": "root"}
+            self.assertEqual([at.needs_pin(cfg, u) for u in ("root", "stranger", "alice")], [True, True, False])
+            for user in ("root", "alice"):  # no PIN yet; not connected
+                self.assertIn("error", at.phone_code_here(cfg, user))
+                self.assertIn("error", at.chat_here(cfg, user, '{"op": "send", "text": "x"}'))
+            self.assertEqual(ran, [])
+            self.store.put("pins", {"root": {"open": {"chat": 11, "last": at.time.time()}}})
+            self.assertEqual(at.phone_code_here(cfg, "root")["code"], "ABC123")
+            self.assertTrue(at.chat_here(cfg, "root", '{"op": "send", "text": "a secret plan"}')["ok"])
+            self.assertNotIn("secret", str(ran))
 
     def test_link_with_code_once(self):
         code = self.link()

@@ -165,7 +165,7 @@ def process_shared_drop(cfg):
         elif isinstance(req, dict) and req.get("action") == "presence":
             res = handle_presence(boosters[owner], req)
         elif isinstance(req, dict) and req.get("action") == "telegram" \
-                and req.get("op") in ("status", "link", "unlink", "notify", "test"):
+                and req.get("op") in ("status", "link", "unlink", "notify", "test", "pin-reset"):
             res = handle_telegram(cfg, boosters[owner], req)  # `box telegram`: the Account tab's Telegram row
         elif isinstance(req, dict) and req.get("action") == "t3-team" and owner in allowed:
             try:  # `box teammates`: the Account tab's "Let a teammate's agents work in your T3"
