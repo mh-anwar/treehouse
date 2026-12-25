@@ -500,6 +500,7 @@ class Account(unittest.TestCase):
         self.settings(defaultModelSelection={"instanceId": "claudeAgent", "model": "m"})
         env = {"T3CODE_HOME": self.d}
         for p in (unittest.mock.patch.dict(os.environ, env), unittest.mock.patch.object(self.c, "awake", lambda: True),
+                  unittest.mock.patch.object(self.c, "HOME", self.d),     # an earlier test's folder may be gone
                   unittest.mock.patch.object(self.c, "user_env", lambda: {"PATH": self.d + "/bin"}),
                   unittest.mock.patch.object(self.c, "billings", lambda: self.bill),
                   unittest.mock.patch.object(self.c, "GRACE_S", 0), unittest.mock.patch.object(self.c, "WAIT_S", 0),
