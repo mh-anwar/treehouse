@@ -50,7 +50,7 @@ class FakeWorld:
         self.th = {"project": "p-here", "root": ROOT, "worktree": TREE, "runtime": "full-access", "interaction": "default",
                    "model": {"instanceId": "claudeAgent", "model": "big-model", "options": [{"id": "effort", "value": "high"}]}}
         self.facts = {"url": URL, "sha": SHA, "branch": "main", "tip": True}
-        self.env_needs, self.offered, self.services = "", [], None
+        self.env_needs, self.offered, self.services, self.bills = "", [], None, {}
         self.ties, self.is_warm, self.hot, self.jobs, self.asked = "", False, False, [], []
         self.__dict__.update(kw)
 
@@ -69,6 +69,7 @@ class FakeWorld:
     def only_here(self, root, rel, sha): return "which isn't committed" if rel == "notes.md" else ""
     def private(self, root, text): return ""
     def local_env(self, root): return self.env_needs
+    def billing(self): return self.bills
     def offer(self, root, sha, old=()): self.offered.append((root, sha, old))
     def origin_key(self, root): return "github.com/ada/shop" if root == ROOT else ""
     def is_dir(self, path): return True
@@ -423,6 +424,14 @@ class Place(unittest.TestCase):
         self.assertEqual({k: got[k] for k in ("starts", "moved", "chosen", "kept", "asked")},
                          {"starts": 3, "moved": 1, "chosen": 1, "kept": 1, "asked": 1})
         self.assertEqual(got["why"], ["the task is about this machine"])
+
+    def test_a_subscription_never_becomes_a_paid_key_but_the_same_endpoint_may_move(self):
+        w = FakeWorld(bills={"claudeAgent": "subscription"})
+        for n in w.info:
+            w.info[n]["billing"] = {"claudeAgent": "api_key"}
+        self.stays("isn't signed in on a machine with more room", w)
+        w.bills = {"claudeAgent": "api_key"}                       # paid here as well: the caller's own choice
+        self.assertEqual(self.go(w, task="b")[0]["to"], "oakbox")
 
     def test_a_machine_that_isnt_in_the_list_never_gets_work(self):
         w = FakeWorld(links={"laptop": "e-laptop", "oakbox": "e-oak"})

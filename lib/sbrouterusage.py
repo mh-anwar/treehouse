@@ -33,12 +33,17 @@ PROXY_URL_VARS = ("ANTHROPIC_BASE_URL", "OPENAI_BASE_URL")
 HANDOFF_MODES = ("pickup", "same_thread")
 
 
-def _is_loopback_url(url):
+def _is_own_url(url):
+    """On this machine or one of the linked ones (BOXES, by address or Tailscale name): the person's own proxy, which one
+    machine can run for all of them. No vendor or gateway has such an address."""
     try:
         host = (urllib.parse.urlparse(str(url or "").strip()).hostname or "").lower()
     except ValueError:
         return False
-    return host in ("localhost", "127.0.0.1", "::1")
+    if host in ("localhost", "127.0.0.1", "::1"):
+        return True
+    boxes = sb.boxes(sb.load_config())
+    return bool(host) and (host in boxes.values() or host in boxes or host.endswith(".ts.net") and host.split(".")[0] in boxes)
 
 
 def state_path(home):
@@ -200,7 +205,7 @@ def detect_billing(driver, home, home_path="", env_map=None, proc_env=None):
     override OAuth credential files, and external base URLs or direct API keys are never mistaken for local proxies.
     Returns:
       - 'api_key': pay-per-token API key or cloud billing (excluded from automatic routing and failover by default)
-      - 'proxy': loopback custom *_BASE_URL endpoint without a direct vendor API key
+      - 'proxy': custom *_BASE_URL endpoint on this or a linked machine, without a direct vendor API key
       - 'subscription': confirmed OAuth subscription login
       - 'unknown': no confirmed credentials found
     """
@@ -218,10 +223,10 @@ def detect_billing(driver, home, home_path="", env_map=None, proc_env=None):
     # 2. Direct API keys configured on the instance itself (even alongside a custom base URL -> paid gateway/API!)
     if any(raw_env.get(k, "").strip() for k in API_KEY_VARS):
         return "api_key"
-    # 3. Custom base URL: only a loopback URL without a direct vendor API key counts as a local subscription proxy
+    # 3. Custom base URL: only one on the person's own machines without a direct vendor API key counts as a subscription proxy
     base_url = next((raw_env.get(k, "").strip() for k in PROXY_URL_VARS if raw_env.get(k, "").strip()), "")
     if base_url:
-        return "proxy" if _is_loopback_url(base_url) else "api_key"
+        return "proxy" if _is_own_url(base_url) else "api_key"
     if raw_env.get("ANTHROPIC_AUTH_TOKEN", "").strip():
         return "api_key"
 

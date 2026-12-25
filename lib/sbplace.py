@@ -917,6 +917,10 @@ class World:
             sbprojects.run_git(["update-ref", "-d", "refs/treehouse/" + was], cwd=tree, timeout=2)
         return sbprojects.run_git(["update-ref", "refs/treehouse/" + sha, sha], cwd=root, timeout=2)[0] == 0
 
+    def billing(self):
+        import sbrouterusage
+        return sbrouterusage.billing_for_peer(self.home)
+
     def local_env(self, root):
         return local_env(root)
 
@@ -1186,6 +1190,7 @@ def _place(event, w, store, now):
         import sbrouterusage
         local_subs = (sbrouterusage.read_state(w.home).get("subs") or {}) if os.path.exists(sbrouterusage.state_path(w.home)) else {}
         router_on = sbrouterusage.router_enabled(w.cfg, w.home)
+        mine = known.get("billing") or {}      # without the router there is no state to ask: what the sign-in itself says
 
         def peer_billing_ok(n):
             pb_map = infos[n].get("billing") or {}
@@ -1194,7 +1199,7 @@ def _place(event, w, store, now):
                 if not x:
                     continue
                 pb = pb_map.get(x) or (prouter.get(x) or {}).get("billing")
-                lb = (local_subs.get(x) or {}).get("billing")
+                lb = (local_subs.get(x) or {}).get("billing") or mine.get(x)
                 if pb == "api_key" and lb != "api_key":
                     return False
                 if router_on and pb not in ("subscription", "proxy"):
@@ -1254,7 +1259,7 @@ def _place(event, w, store, now):
         links.start()
         infos = w.infos(sorted(fit))
         links.join()
-        known.update(envs=envs, infos=infos, here_only=set())
+        known.update(envs=envs, infos=infos, here_only=set(), billing=w.billing())
         # a machine whose copy was cloned from the folder here has the project, but its origin is this machine's branches:
         # only for work whose exact commit the new session fetches from here
         mine = {here, w.boxes.get(here)}
