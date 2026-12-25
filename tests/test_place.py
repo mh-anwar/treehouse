@@ -223,6 +223,12 @@ class Place(unittest.TestCase):
         w = FakeWorld(links={"oakbox": "e-oak"})
         w.info["oakbox"]["projects"] = {}
         self.stays("don't have its project", w, task="third")
+        w = FakeWorld()
+        for n in w.info:
+            w.info[n]["projects"] = {}
+        self.state.clear()
+        self.stays("getting a copy", w, task="fourth")               # the next best gets one as well
+        self.assertEqual([a[1] for a, _ in w.jobs], ["oakbox", "elmbox"])
 
     def test_a_machine_that_couldnt_take_the_project_leaves_the_turn_to_the_next(self):
         """Its folder of that name held something else: every start then stayed on a full machine, hour after hour."""

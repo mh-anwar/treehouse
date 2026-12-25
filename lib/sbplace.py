@@ -71,6 +71,7 @@ RETRY_WINDOW = 1800       # the same call again within this: the moved one faile
 ASK_EVERY = 1800          # a session is asked at most this often whether its work can run elsewhere
 NEARLY_FULL = 0.15        # ... and only while less than this share of the cores is free here (or it is struggling)
 PREPARE_EVERY = 3600      # bringing a missing project to a machine is tried at most this often
+PREPARE_AT_ONCE = 2       # ... on this many machines, the roomiest first
 CANT_FOR = 6 * 3600       # a machine that couldn't take a project isn't the one to bring it to for this long
 PENDING_FULL, PENDING_GONE = 180, 600   # a start counts as PENDING_CORES for 3 minutes, then fades until 10
 WARM_ROOM = 0.5           # installed dependencies are worth staying for while this share of the cores is free
@@ -799,8 +800,12 @@ class World:
         return sbbalance.env_map(ok, self.boxes, self.claims())
 
     def here_ids(self):
-        """The environment ids of this account's T3s on this machine."""
-        return {env_id(t3_base(self.home)), env_id(os.path.join(self.home, ".t3", "userdata")), *site_env_ids(self.cfg)} - {""}
+        """The environment ids of this account's T3s on this machine: the one this runs in, the one `box t3` runs (in the
+        account's own home; a second T3 can have another), and the one the public site opens."""
+        import pwd
+        homes = {self.home, pwd.getpwuid(os.getuid()).pw_dir}
+        return {env_id(t3_base(self.home)), *(env_id(os.path.join(h, ".t3", "userdata")) for h in homes),
+                *site_env_ids(self.cfg)} - {""}
 
     def claims(self):
         """{environmentId: (machine, whether new sessions go to it)}, as each machine said itself. An address can lead to
@@ -1031,7 +1036,7 @@ def _place(event, w, store, now):
             return True
         if not entry["session"] or not store(first):
             return stay(why, wanted=to, **kw)
-        text = ask_text(here, to, envs[to], why, kind, mine.get("load1") or 0, cores, room[to])
+        text = ask_text(here, to, envs[to], why, kind, max(mine.get("load1") or 0, mine.get("load5") or 0), cores, room[to])
         return ({**entry, "to": "", "wanted": to, "asked": True, "why": f"asked if it can run on {to}: {why}"},
                 {"permissionDecision": "deny", "permissionDecisionReason": text}, True)
     why = stay_reason(tool, inp)
@@ -1223,9 +1228,13 @@ def _place(event, w, store, now):
                               + (f" ({'; '.join(sorted(whys))})" if whys else ""))
         note = ""
         if not has.get(top) and not scratch and not needs:
-            if not recent(s, "prepare", f"{top}:{project}", now, PREPARE_EVERY):
-                stamp(s, "prepare", f"{top}:{project}", now)
-                jobs.append(top)
+            # the next best too: one copy is one machine to go to, and that one fills up
+            lack = sorted((n for n in able if not has.get(n) and room[n] > 0
+                           and not recent(s, "cant", f"{n}:{project}", now, CANT_FOR)), key=lambda n: (n != top, -room[n]))
+            for n in lack[:PREPARE_AT_ONCE]:
+                if not recent(s, "prepare", f"{n}:{project}", now, PREPARE_EVERY):
+                    stamp(s, "prepare", f"{n}:{project}", now)
+                    jobs.append(n)
             note = f" ({top} has more room and is getting a copy of the project)"
         to = best({n for n in able if has.get(n)})
         if to == here:
