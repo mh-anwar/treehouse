@@ -13,7 +13,7 @@ import urllib.parse
 import sbcommon as sb
 import sbconnect
 from sbboxcore import (
-    BRAND, CFG, HOME, ME, T3_PROXY, T3_UNIT, UNIT_DIR, fed_ssh, fmt_ts, is_friend, portal_url, ports,
+    BRAND, CFG, HOME, ME, T3_PROXY, T3_UNIT, UNIT_DIR, fed_ssh, fmt_ts, is_friend, me_box, portal_url, ports,
     projects_peers, sctl, sd_escape, user_env)
 
 
@@ -367,6 +367,8 @@ def cmd_t3(a):
             return
         sys.exit(f"box t3 {a.action}: this is the owner account; its T3 still runs as T3's own t3code.service "
                  f"on port {port} ({'running' if up else 'not running'}). " + (move if t3_old_installed() else ""))
+    if a.action == "phone":
+        return t3_phone(a)
     if not shutil.which("t3"):
         sys.exit('T3 is not installed on this machine. Ask the owner: box request "install t3 (npm)"')
     host, port, env = t3_env()
@@ -555,11 +557,23 @@ def my_ts_identity():
     return {k: str(rec.get(k) or "") for k in ("email", "ts_id", "login")}
 
 
-def t3_app_here(ident=None):
+PHONE_HOURS = 24  # a phone code's life: the person installs two apps and signs in first, maybe later that day
+
+
+def phone_hours(v):
+    """A phone code's life in hours: 1 to PHONE_HOURS, else PHONE_HOURS."""
+    return v if isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= PHONE_HOURS else PHONE_HOURS
+
+
+def t3_app_here(ident=None, phone=0):
     """This machine's part of the all-machines setup prompt: a one-time pairing link for the T3 app (portal_t3) plus
     what this machine's own Tailscale says about the person's account. `ident` comes from the machine that asked
-    (their home machine knows their email and Tailscale id; a copy of the account here may not)."""
-    out = portal_t3(True, app=True)
+    (their home machine knows their email and Tailscale id; a copy of the account here may not). phone: a code for
+    `box t3 phone` that works that many hours, with its own label (it isn't the laptop's app: t3_app_sessions)."""
+    if phone:
+        out = dict(portal_t3(True, label=f"{ME.pw_name}'s phone", ttl=f"{phone}h"), hours=phone)
+    else:
+        out = portal_t3(True, app=True)
     rec = {k: v for k, v in (ident or {}).items() if v} or my_ts_identity()
     ts = sbconnect.ts_facts(sb.tailscale_status(), rec)
     import sbfed
@@ -569,6 +583,41 @@ def t3_app_here(ident=None):
 
 
 FLEET_PEER_TIMEOUT = 240  # the first T3 start on a machine downloads T3 (~1-2 min)
+
+
+def t3_phone(a):
+    """`box t3 phone [--on MACHINE]`: the address and a one-time code of this person's own T3 for the T3 app on their
+    phone, with the steps to pass on. Without --on it's their home machine: an agent may run on any machine with
+    room, but the person's threads are at home."""
+    rec = (sb.registry().get("users") or {}).get(ME.pw_name) or {}
+    here, peers = me_box(), projects_peers()
+    want = (getattr(a, "on", None) or "").strip().lower()
+    if want and want != here and want not in peers:
+        sys.exit(f"box t3 phone: {sb.printable(want)} isn't one of your machines ({', '.join([here, *sorted(peers)])})")
+    home = rec.get("home_box")
+    box = want or (home if home in peers else here)
+    status, ident = sb.tailscale_status() or {}, my_ts_identity()
+    hours = phone_hours(getattr(a, "hours", None))
+    if box == here:
+        m = t3_app_here(ident, phone=hours)
+        m["box"] = here
+    else:
+        m = fleet_peer_link(box, peers[box], dict(ident, phone=hours))
+    if not m.get("pair_url"):
+        sys.exit(f"box t3 phone: no code from {box}: {m.get('error') or 'no answer'}")
+    login, mode = m.get("ts_login") or "", m.get("ts_mode") or ""
+    if is_t3_owner() and not login:  # no friend record: the machine is on the owner account's own tailnet
+        me = (status.get("Self") or {}).get("UserID")
+        login, mode = str(((status.get("User") or {}).get(str(me)) or {}).get("LoginName") or ""), "member"
+        login = login if "@" in login else ""  # a tagged machine has no person's account
+    lasts = f"{m['hours']} hour{'s' * (m['hours'] != 1)}" if m.get("hours") else "30 minutes"  # an older treehouse there: its usual link
+    others = [n for n in sorted([here, *peers]) if n != box]
+    if getattr(a, "json", False):
+        print(json.dumps({"ok": True, "box": box, "address": sbconnect.app_origin(m["pair_url"]),
+                          "code": sbconnect.pair_code(m["pair_url"]), "lasts": lasts, "ts_login": login,
+                          "email": ident["email"], "ts_mode": mode, "other_machines": others}, indent=2))
+        return
+    print(sbconnect.phone_text(dict(m, ts_mode=mode), others, ts_login=login, email=ident["email"], lasts=lasts))
 
 
 def fleet_peer_link(name, dest, ident):
@@ -598,6 +647,8 @@ def fleet_peer_link(name, dest, ident):
         return dict(row, error=str(ans.get("error") or "no pairing link")[:200])
     row.update(pair_url=ans["pair_url"], ts_login=str(ans.get("ts_login") or ""), ts_mode=str(ans.get("ts_mode") or ""),
                apps=[a for a in ans.get("apps") or () if isinstance(a, dict)])
+    if isinstance(ans.get("hours"), int):
+        row["hours"] = ans["hours"]
     return row
 
 

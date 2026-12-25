@@ -302,6 +302,10 @@ account. SSH goes through the public site (Cloudflare), so the laptop needs no T
 - If they ask how: point them to that page and its Copy button. Don't walk them through it in a terminal; their
   laptop's agent registers its own key. Only when the user hands you a public key themselves, add it with
   `box ssh-key add < key.pub`.
+- **Their phone** (they want T3 on it, or ask for a pairing link, code or token for it): run `box t3 phone` and pass
+  on the steps it prints, address and code included. The code works once, for a day, and opens the user's own T3
+  on their home machine; `--on MACHINE` for another of their machines. Do it yourself, for this user only: nobody needs
+  to ask the owner, and a code for someone else's T3 would hand over that person's whole account.
 - The T3 app on their phone or laptop: once they sign in to a T3 account (`box login t3connect`, or Set up the T3 app
   under Advanced on Home) the app finds this machine by itself, no Tailscale needed. The older way, the T3 desktop
   app over Tailscale: Home's "Get setup instructions" (or `box t3 app-link --all --prompt`) gives their laptop's agent
@@ -1006,8 +1010,9 @@ results). Never send them to the page for something listed here.
 - Logins (Claude, ChatGPT, GitHub, Google/Antigravity, T3 app): `box login` (see `box help logins`).
 - Telegram phone alerts: `box telegram status`; `box telegram link` prints a one-time t.me link, the user opens it
   on their phone and presses Start; then `box telegram test`, `box telegram notify all|important|off`,
-  `box telegram unlink`. "Telegram isn't set up on this machine yet": the owner account's agent runs `box telegram setup`
-  first.
+  `box telegram unlink`. With only their phone at hand, a friend sends the bot /phone: it answers with the steps and a
+  one-hour code for the T3 app (never for the owner account). "Telegram isn't set up on this machine yet": the
+  owner account's agent runs `box telegram setup` first.
 - Messages and status: `box msg` (`box help msg`), `box where --set "..."`, `box where --private|--public`.
 - Servers and what's running: `box serve` (with `describe`, `keep NAME on|off`, `hackathon NAME pause|keep`),
   `box shared`, `box running`; `box running stop KEY` only when the user asks.
@@ -1017,7 +1022,8 @@ results). Never send them to the page for something listed here.
 - Projects on all your machines: `box projects everywhere NAME on|off`. Archived projects: `box restore [NAME]`.
 - Teammates' agents in your T3: `box teammates ls`, `box teammates allow NAME --access read-only|approval-required|
   full-access`, `box teammates stop NAME`.
-- SSH key for this account: `box ssh-key add < key.pub`. T3 in the browser or app: `box t3 pair`, `box t3 app-link [--all]`;
+- SSH key for this account: `box ssh-key add < key.pub`. T3 in the browser or app: `box t3 pair`, `box t3 app-link [--all]`,
+  on their phone: `box t3 phone [--on MACHINE]`;
   T3 won't start: `box t3 logs`.
 - Home's "Still need it?": `box running keep KEY` (don't ask for a week) or `box running stop KEY`. A project about to
   move to the archive: `box projects keep NAME`. Problem reports for the owner: `box issue off|on`.

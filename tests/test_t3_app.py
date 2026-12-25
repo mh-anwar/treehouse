@@ -180,6 +180,61 @@ class Fleet(unittest.TestCase):
         self.assertEqual(row["error"], "T3 is still starting")
 
 
+class Phone(unittest.TestCase):
+    """`box t3 phone`: the link is to the person's home machine, wherever their agent happens to run."""
+    PAIR = "https://oakbox.tn.ts.net:40300/pair#token=T"
+
+    def run_phone(self, home="oakbox", on=None, answer=None, hours=None):
+        import contextlib
+        import io
+        import types
+        asked = {}
+
+        def peer(name, dest, ident):
+            asked.update(peer=name, ident=ident)
+            return dict(box=name, **(answer or {"pair_url": self.PAIR, "hours": 24, "ts_mode": "sharee"}))
+
+        def portal(pair, app=False, label=None, ttl="30m"):
+            asked.update(app=app, label=label, ttl=ttl)
+            return {"ok": True, "pair_url": self.PAIR.replace("oakbox", "birchbox")}
+        ident = {"email": "ada@example.net", "ts_id": "", "login": ""}
+        out = io.StringIO()
+        with unittest.mock.patch.multiple(
+                box, me_box=lambda: "birchbox", projects_peers=lambda: {"oakbox": "oakbox", "elmbox": "elmbox"},
+                my_ts_identity=lambda: ident, fleet_peer_link=peer, portal_t3=portal, is_t3_owner=lambda: False), \
+             unittest.mock.patch.multiple(
+                box.sb, registry=lambda: {"users": {box.ME.pw_name: {"home_box": home}}},
+                tailscale_status=lambda: None, tailscale_ip4=lambda: "100.64.0.5"), contextlib.redirect_stdout(out):
+            box.t3_phone(types.SimpleNamespace(on=on, json=False, hours=hours))
+        return out.getvalue(), asked
+
+    def test_agent_elsewhere_links_the_home_machine(self):
+        text, asked = self.run_phone()
+        self.assertEqual((asked["peer"], asked["ident"]["phone"]), ("oakbox", 24))
+        self.assertNotIn("/pair", text)  # a link gets tapped, and the browser then uses up the code
+        for part in ("Address: `https://oakbox.tn.ts.net:40300`", "Code: `T`", "within 24 hours", "ada@example.net", "birchbox, elmbox"):
+            self.assertIn(part, text)
+
+    def test_home_here_has_its_own_label_and_a_day(self):
+        text, asked = self.run_phone(home=None)
+        self.assertEqual((asked["app"], asked["label"], asked["ttl"]), (False, f"{box.ME.pw_name}'s phone", "24h"))
+        for hours, ttl in ((1, "1h"), (0, "24h"), (99, "24h")):
+            self.assertEqual(self.run_phone(home=None, hours=hours)[1]["ttl"], ttl)
+        self.assertIn("birchbox.tn.ts.net", text)
+
+    def test_on_picks_the_machine_and_older_ones_say_30_minutes(self):
+        text, asked = self.run_phone(on="elmbox", answer={"pair_url": self.PAIR})
+        self.assertEqual(asked["peer"], "elmbox")
+        self.assertIn("within 30 minutes", text)
+
+    def test_failures_say_why(self):
+        for kw, why in (({"on": "ashbox"}, "isn't one of your machines"),
+                        ({"answer": {"error": "oakbox is offline"}}, "oakbox is offline")):
+            with self.assertRaises(SystemExit) as ex:
+                self.run_phone(**kw)
+            self.assertIn(why, str(ex.exception))
+
+
 class FedT3Link(unittest.TestCase):
     def test_magicdns_name_for_peer_links(self):
         orig = box.sb.tailscale_status
