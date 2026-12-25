@@ -569,11 +569,12 @@ Files are NOT shared between machines: push to git, use `box run`, or keep a pro
 (`box help projects`).
 Agents themselves: a new T3 thread or delegate starts on the machine with room. In Claude Code and Codex this happens by
 itself: the call is moved before it runs (you're told where), and the result's ids work as usual. It goes by cores, memory,
-sessions already there, whether someone is using the machine, and what was started in the last minutes. These stay
-on {host}: a task that says "this machine" (write that to keep one here), names a machine, uses a localhost port or a
-file that's only here; a delegate with isolation "shared" that edits this checkout (reviews, research and tests move
-when it's clean); any call with an environmentId you
-chose. create_threads can't move, so you may be given the t3_thread_launch calls to make instead. If a moved call
+sessions already there, whether someone is using the machine, and what was started in the last minutes. So don't
+say in a task where it runs, and don't choose an environmentId, unless the work really needs that machine: every machine has the
+same account, tools, rules and sign-ins. For a file that is only here write {host}:/path; the new session copies it first.
+Give work that edits files its own checkout (isolation worktree). What ties a task here (a localhost port, uncommitted work,
+a local file, a word like "this machine", a shared checkout) keeps it on {host}; when {host} is nearly full and another machine isn't, you're asked once
+whether it really has to stay. create_threads can't move, so you may be given the t3_thread_launch calls to make instead. If a moved call
 fails, make it again: it runs here. A moved agent's files are on that machine: its answer names the folder and branch
 to `git fetch`. `box balance` shows where the latest ones went and why; `box balance off` turns it off for your account.
 Agents without the hook: `box pick` names the machine and its T3 environmentId, to pass as `environmentId`

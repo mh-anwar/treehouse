@@ -194,15 +194,22 @@ def write_json(path, d):
 
 # ---------- T3 environment ids ----------
 
-def env_map(envs, names):
+def env_map(envs, names, claims=None):
     """{machine name: environmentId} from `t3 environment list --json`, for the machines in BOXES. A linked
     environment is matched by its label (federation links name them after the machine) or by the host in its URL;
     one T3 says can't be reached is left out, and one that has to be linked again: refused there or its credential
-    lost (T3 still calls that one reachable)."""
-    out = {}
+    lost (T3 still calls that one reachable). claims: {environmentId: (machine, whether new sessions go to it)} as the
+    machines say themselves; it beats label and address, which can lead to a T3 on another machine."""
+    out, claims = {}, claims or {}
+    told = {n for n, first in claims.values() if first}
     for e in envs if isinstance(envs, list) else []:
         if not isinstance(e, dict) or not e.get("environmentId") or e.get("status") not in (None, "reachable") \
                 or "link it again" in str(e.get("lastError")).lower():
+            continue
+        if e["environmentId"] in claims:
+            name, first = claims[e["environmentId"]]
+            if first and name in names:
+                out.setdefault(name, str(e["environmentId"]))
             continue
         hosts = {str(e.get("label") or "").strip().lower()}
         for u in e.get("urls") or []:
@@ -210,7 +217,7 @@ def env_map(envs, names):
             if m:
                 hosts |= {m.group(1).lower(), m.group(1).lower().split(".")[0]}
         for n, ip in names.items():
-            if n.lower() in hosts or ip in hosts:
+            if n not in told and (n.lower() in hosts or ip in hosts):
                 out.setdefault(n, str(e["environmentId"]))
     return out
 

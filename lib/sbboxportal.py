@@ -56,6 +56,7 @@ def portal_status():
         out["t3"]["state"] = str(mine.get("state") or "") if isinstance(mine, dict) else ""  # root's last tick
         out["t3"]["version"] = t3_running_version() or (str(mine.get("version") or "") if isinstance(mine, dict)
                                                          else "")
+        out["t3_port"] = r[0]
         out["t3_id"] = t3_env_id()  # the federation pass spots machines copied from one another (fed_link_t3)
     name, email = git_ident()
     out["git"] = {"name": name, "email": email}

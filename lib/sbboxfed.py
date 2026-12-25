@@ -98,7 +98,8 @@ def fed_link_t3(peer, ip, st, notes, me, force):
     st: `box _portal status` there. Never wakes a sleeping T3 (here or there) when the link it remembers is still
     good, and waits after failures (sbfed.link_skip). True if linked."""
     import sbfed
-    lo = t3_ports()[0]
+    lo = st.get("t3_port")     # its own word: an owner account's T3 can have another port there (OWNER_T3_PORT)
+    lo = lo if isinstance(lo, int) and not isinstance(lo, bool) and 1024 <= lo < 65536 else t3_ports()[0]
     url = f"http://{ts_dns_name(ip) or ip}:{lo}"
     now = time.time()
     links = sb.read_json(T3_LINKS, {}) or {}

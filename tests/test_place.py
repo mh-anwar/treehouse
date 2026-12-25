@@ -55,6 +55,7 @@ class FakeWorld:
         self.__dict__.update(kw)
 
     def here(self): return "birchbox"
+    def here_ids(self): return {"e-birch", "e-birch-site"}
     def thread(self, session): return self.th
     def project_root(self, pid): return ROOT
     def struggling(self): return self.hot
@@ -364,6 +365,59 @@ class Place(unittest.TestCase):
             self.stays("it was given", tool="t3_thread_launch", workspaceStrategy=ws)
         self.stays("attachments", tool="t3_thread_launch", attachments=[{"id": "1"}])
 
+    # ---- asked once whether it really has to stay
+
+    def full(self, **kw):
+        w = FakeWorld(hot=True, **kw)
+        w.data["birchbox"].update(load1=20.0, load5=20.0)
+        return w
+
+    def test_a_full_machine_asks_once_before_keeping_work_for_its_wording(self):
+        for i, (kw, how) in enumerate((
+                (dict(task="You work on Shop, on this machine (birchbox), in your own new checkout."), "leave out what says so"),
+                (dict(task="First read /etc/../tmp/brief.md"), "birchbox:/path"),
+                (dict(isolation="shared", role="implementation"), 'isolation "worktree"'),
+                (dict(target={"environmentId": "e-birch-site"}), "leave out the environment id, or use e-oak (oakbox)"))):
+            with mock.patch.object(p.os.path, "lexists", return_value=True), \
+                 mock.patch.object(p.text_ties, "__defaults__", ((), lambda path: True)):
+                e, out = self.go(self.full(), session=f"s{i}", **kw)
+                self.assertEqual((e["to"], e["wanted"], out["permissionDecision"]), ("", "oakbox", "deny"), kw)
+                self.assertIn(how, out["permissionDecisionReason"])
+                again, out = self.go(self.full(), session=f"s{i}", **kw)        # it insists: runs here, no second question
+                self.assertEqual((again["to"], out, again["wanted"]), ("birchbox", None, "oakbox"))
+                later, out = self.go(self.full(), session=f"s{i}", now=1000.0 + p.ASK_EVERY, **kw)
+                self.assertTrue(later["asked"])
+
+    def test_reworded_it_moves(self):
+        w = self.full()
+        self.assertTrue(self.go(w, task="Work on this machine: fix the cart")[0]["asked"])
+        e, out = self.go(w, task="Fix the cart as birchbox:/data/shop/brief.md says")
+        self.assertEqual(e["to"], "oakbox")
+        self.assertIn("as birchbox:/data/shop/brief.md says", out["updatedInput"]["task"])
+        self.assertIn("copy it first (rsync -a)", out["updatedInput"]["task"])
+
+    def test_nobody_is_asked_without_a_reason_to(self):
+        self.stays("this machine", task="Run it on this machine")                 # it has room itself
+        w = self.full(links={})
+        self.stays("this machine", w, task="Run it on this machine")              # nowhere linked to go
+        w = self.full()
+        for n in w.links:
+            w.data[n].update(load1=30.0, load5=30.0)
+        self.stays("this machine", w, task="Run it on this machine")              # the others are full too
+        self.stays("localhost:3000", self.full(), task="Test http://localhost:3000/cart")     # a real tie
+        self.assertEqual(self.go(self.full(), target={"environmentId": "e-elm"})[0]["to"], "elmbox")
+
+    def test_the_week_in_numbers(self):
+        w = self.full()
+        self.go(w, task="Work on this machine")
+        self.go(w, task="Work on this machine")
+        self.go(w, task="Fix the cart")
+        self.go(w, target={"environmentId": "e-elm"})
+        got = p.week(self.log, 1001.0)
+        self.assertEqual({k: got[k] for k in ("starts", "moved", "chosen", "kept", "asked")},
+                         {"starts": 3, "moved": 1, "chosen": 1, "kept": 1, "asked": 1})
+        self.assertEqual(got["why"], ["the task is about this machine"])
+
     def test_a_machine_that_isnt_in_the_list_never_gets_work(self):
         w = FakeWorld(links={"laptop": "e-laptop", "oakbox": "e-oak"})
         self.assertNotIn("e-laptop", {self.go(w, task=str(i))[0]["to"] for i in range(20)})
@@ -382,7 +436,7 @@ class Place(unittest.TestCase):
             self.assertIn(why, p.text_ties(text, ["birchbox", "oakbox"], "/home/ada", exists=have.__contains__), text)
         for text in ("Add a route /api/cart and see /etc/hosts", "Never use localhost in links", "Fix https://x.dev/home/ada",
                      "the oakboxes page", f"Fix {TREE}/a.py", "and/or", "Read ~/other/none.txt",
-                     "See http://localhost.example.net/x", "Start here: README.md", f"Fix $HOME/{TREE[10:]}/a.py"):
+                     "See oakbox:/srv/x/a.csv and ada@oakbox:~/b", "See http://localhost.example.net/x", "Start here: README.md", f"Fix $HOME/{TREE[10:]}/a.py"):
             self.assertEqual(p.text_ties(text, ["birchbox", "oakbox"], "/home/ada", [TREE], have.__contains__), "", text)
         self.stays("names elmbox", task="Deploy to elmbox")
         self.stays("isn't committed", task=f"Follow {TREE}/notes.md")

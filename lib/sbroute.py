@@ -47,6 +47,7 @@ import tempfile
 import termios
 import time
 
+import sbagents
 import sbcheckq
 import sbcommon as sb
 import sbmulti
@@ -234,9 +235,35 @@ def git(root, *args, **kw):
     return r.stdout if r.returncode in (0, 1) else b""
 
 
-def odd_env(root, env):
-    """Environment variables that don't travel and that the project names."""
-    names = [n for n in env if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", n) and not match(n, ENV_PASS + ENV_OWN)]
+def agent_env(pid=None, proc="/proc"):
+    """The environment of the agent's program that started this command, {} when none did. What a command has from there
+    (a sign-in, T3's own PORT) was set for the agent, not for the project."""
+    pid = os.getppid() if pid is None else pid
+    for _ in range(40):
+        p = sbagents.read_proc(pid, proc) if pid > 1 else None
+        if not p:
+            return {}
+        if sbagents.which(*p):
+            try:
+                with open(f"{proc}/{pid}/environ", "rb") as f:
+                    return dict(x.split("=", 1) for x in f.read().decode(errors="replace").split("\0") if "=" in x)
+            except OSError:
+                return {}
+        try:
+            with open(f"{proc}/{pid}/stat") as f:
+                pid = int(f.read().rsplit(")", 1)[1].split()[1])
+        except (OSError, IndexError, ValueError):
+            return {}
+    return {}
+
+
+def odd_env(root, env, given=None):
+    """Environment variables that don't travel and that the project names. given: the agent's own (agent_env); one with
+    the same value there isn't the project's. It doesn't travel either: a test that does need it fails the comparison
+    (Learn first) and stays here."""
+    given = given or {}
+    names = [n for n in env if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", n) and not match(n, ENV_PASS + ENV_OWN)
+             and given.get(n) != env[n]]
     if not names:
         return []
     found = git(root, "grep", "-hoIwF", "--untracked", *[x for n in names for x in ("-e", n)])
@@ -604,7 +631,7 @@ class Job:
             return f"it names a path outside the project ({p})"
         if stdin_has_data():
             return "it reads input"
-        if self.kind == "test" and (odd := odd_env(self.root, self.env)):    # compilers and linters read none
+        if self.kind == "test" and (odd := odd_env(self.root, self.env, agent_env())):    # compilers and linters read none
             return "the project uses environment variables that stay here (" + ", ".join(odd[:4]) + ")"
         return ""
 

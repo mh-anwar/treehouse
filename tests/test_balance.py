@@ -122,6 +122,16 @@ class Peers(unittest.TestCase):
                          {"oakbox": "e-oak", "elmbox": "e-elm"})
         self.assertEqual(b.env_map(None, {"oakbox": "100.64.0.2"}), {})
 
+    def test_what_a_machine_says_about_its_t3_beats_the_address(self):
+        """An old address that only forwards to a T3 on another machine must not look like a T3 there."""
+        envs = [{"environmentId": "moved", "label": "hub", "urls": ["http://elmbox.tn.ts.net:3773"]},
+                {"environmentId": "own", "label": "x", "urls": ["http://elmbox.tn.ts.net:3783"]},
+                {"environmentId": "site", "label": "oakbox", "urls": []}]
+        names = {"oakbox": "100.64.0.2", "elmbox": "100.64.0.3"}
+        self.assertEqual(b.env_map(envs, names, {"moved": ("oakbox", True), "own": ("elmbox", True), "site": ("oakbox", False)}),
+                         {"oakbox": "moved", "elmbox": "own"})
+        self.assertEqual(b.env_map(envs[:1], names, {"other": ("elmbox", True)}), {})
+
     def test_peers_are_judged_by_their_own_size(self):
         small = {"mem_psi": 0, "load_per_core": 0.1, "free_gb": 2.5, "agents": 7, "ncpu": 4, "mem_total": 16 * GB}
         big = {"mem_psi": 0, "load_per_core": 0.1, "free_gb": 2.5, "agents": 7, "ncpu": 32, "mem_total": 128 * GB}

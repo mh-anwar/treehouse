@@ -128,7 +128,8 @@ def session_numbers(sb, cfg):
         agents = sb.agent_sessions()
     except OSError:
         agents = None
-    return {"agents": agents, "person": person_here(sb, cfg)}
+    import sbnixremote
+    return {"agents": agents, "person": person_here(sb, cfg), "wifi": sbnixremote.on_wifi()}
 
 
 def person_here(sb, cfg, procnet="/proc/net", proc="/proc", now=None):
@@ -253,6 +254,9 @@ def used_cores(d, pending=0.0):
     return max(load, expected) + max(0.0, pending)
 
 
+WIFI_SHARE = 0.5     # checkouts, dependencies and results have to travel: a machine on Wi-Fi counts for half its room
+
+
 def score(d, speed=1.0, pending=0.0):
     """Room for more work, in speed-weighted cores; 0 when the machine shouldn't take more. d: a machine's numbers
     (local_summary or /api/box; fields an older treehouse leaves out aren't judged). pending: cores of work already
@@ -272,7 +276,7 @@ def score(d, speed=1.0, pending=0.0):
         gb = 1 << 30
         spare = avail / gb - max(2.0, total / gb * 0.1)   # the machine keeps this much free for everyone
         free = min(free, spare / CORE_MEM_GB - max(0.0, pending))
-    free = max(0.0, free) * speed
+    free = max(0.0, free) * speed * (WIFI_SHARE if d.get("wifi") is True else 1.0)
     free *= {"busy": 0.3, "moderate": 0.7}.get(d.get("level"), 1.0)
     if isinstance(d.get("disk_free"), (int, float)) and d["disk_free"] < 5:
         free = 0.0
