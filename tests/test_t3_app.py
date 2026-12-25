@@ -184,7 +184,7 @@ class Phone(unittest.TestCase):
     """`box t3 phone`: the link is to the person's home machine, wherever their agent happens to run."""
     PAIR = "https://oakbox.tn.ts.net:40300/pair#token=T"
 
-    def run_phone(self, home="oakbox", on=None, answer=None):
+    def run_phone(self, home="oakbox", on=None, answer=None, hours=None):
         import contextlib
         import io
         import types
@@ -205,12 +205,12 @@ class Phone(unittest.TestCase):
              unittest.mock.patch.multiple(
                 box.sb, registry=lambda: {"users": {box.ME.pw_name: {"home_box": home}}},
                 tailscale_status=lambda: None, tailscale_ip4=lambda: "100.64.0.5"), contextlib.redirect_stdout(out):
-            box.t3_phone(types.SimpleNamespace(on=on, json=False))
+            box.t3_phone(types.SimpleNamespace(on=on, json=False, hours=hours))
         return out.getvalue(), asked
 
     def test_agent_elsewhere_links_the_home_machine(self):
         text, asked = self.run_phone()
-        self.assertEqual((asked["peer"], asked["ident"]["phone"]), ("oakbox", True))
+        self.assertEqual((asked["peer"], asked["ident"]["phone"]), ("oakbox", 24))
         self.assertNotIn("/pair", text)  # a link gets tapped, and the browser then uses up the code
         for part in ("Address: `https://oakbox.tn.ts.net:40300`", "Code: `T`", "within 24 hours", "ada@example.net", "birchbox, elmbox"):
             self.assertIn(part, text)
@@ -218,6 +218,8 @@ class Phone(unittest.TestCase):
     def test_home_here_has_its_own_label_and_a_day(self):
         text, asked = self.run_phone(home=None)
         self.assertEqual((asked["app"], asked["label"], asked["ttl"]), (False, f"{box.ME.pw_name}'s phone", "24h"))
+        for hours, ttl in ((1, "1h"), (0, "24h"), (99, "24h")):
+            self.assertEqual(self.run_phone(home=None, hours=hours)[1]["ttl"], ttl)
         self.assertIn("birchbox.tn.ts.net", text)
 
     def test_on_picks_the_machine_and_older_ones_say_30_minutes(self):

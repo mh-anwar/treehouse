@@ -22,7 +22,7 @@ from sbboxserve import (
     portal_project_keep, portal_running_ok, portal_running_stop, portal_server_meta, portal_server_name,
     portal_unit_port, rewrite_meta, running_ok_keys, serve_meta, serve_op)
 from sbboxt3 import (
-    is_t3_owner, portal_t3, t3_app_fleet, t3_app_here, t3_app_paired, t3_env, t3_live_env, t3_ports,
+    is_t3_owner, phone_hours, portal_t3, t3_app_fleet, t3_app_here, t3_app_paired, t3_env, t3_live_env, t3_ports,
     t3_running_version, t3_up)
 from sbboxskills import (
     skills_repo_conf, skills_repo_hook_msg, skills_repo_nudge, skills_repo_paths, skills_repo_push, skills_repo_set,
@@ -504,7 +504,7 @@ def cmd_portal(a):
                 ident = {}
             ident = ident if isinstance(ident, dict) else {}
             out = t3_app_here({k: str(ident.get(k) or "")[:200] for k in ("email", "ts_id", "login")},
-                              phone=ident.get("phone") is True)
+                              phone=phone_hours(ident["phone"]) if ident.get("phone") else 0)
         elif a.action == "t3-pair-all":  # the dashboard's all-machines setup prompt
             out = t3_app_fleet()
         elif a.action == "login-start" and a.key in PORTAL_LOGINS:

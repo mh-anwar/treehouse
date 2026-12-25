@@ -18,6 +18,12 @@ Everything a person does in Telegram goes through the same code as `box msg` / `
 sbwhere.handle), as the linked account, so the rules (rate limits, masking, who may message whom) are the same.
 Messages are information: the bot never runs anything from one.
 
+/phone (or "connect my phone") answers with the steps and a one-time code that connects the T3 app to the person's own
+T3, for someone who has only their phone. That code opens their whole account, so: private chats that are connected
+only, a code for PHONE_HOURS, the message is deleted once the code has run out, and never for the owner account (it can
+run anything on every machine; whoever gets into its Telegram must not get that too).
+      phone.json   [{chat, message, exp}]   messages with a code, to delete
+
 Stdlib only. The network part (api) is injected so tests run without Telegram.
 """
 
@@ -26,21 +32,26 @@ import json
 import os
 import re
 import secrets
+import threading
 import time
 import urllib.error
 import urllib.request
 
+import sbconnect
 import sbmsg
 import sbwhere
 
 CODE_TTL = 15 * 60
 REPLY_TTL = 10 * 60
+PHONE_HOURS = 1
+PHONE_RE = re.compile(r"\b(?:connect|set ?up|link|pair|add|use)\b.*\b(?:phone|iphone|android|t3)\b", re.I)
 NOTIFY = ("all", "important", "off")
 CODE_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
 API = "https://api.telegram.org/bot{token}/{method}"
 LEVEL_LABEL = {"critical": "URGENT", "high": "High", "normal": "", "low": "Low"}
 HELP = ("Here's what I can do:\n"
         "/inbox  your open messages\n"
+        "/phone  connect the T3 app on this phone, no computer needed\n"
         "/where NAME  where someone is (just /where for everyone)\n"
         "/away TEXT  set your status, e.g. /away in class till 3pm\n"
         "/back  clear your status\n"
@@ -184,6 +195,25 @@ def card_buttons(m):
                                  {"text": "Reply", "callback_data": f"reply:{m['id']}"}]]}
 
 
+def phone_card(m):
+    """The steps for `box t3 phone --json`'s answer. Address and code apart, each one tap to copy, never one link: the
+    phone's browser would open it and use up the code."""
+    if m.get("ts_login"):
+        account = f"with <b>{esc(m['ts_login'])}</b>"
+    else:
+        account = "with the account you accepted the Tailscale invite with" + (
+            f" (usually <b>{esc(m['email'])}</b>)" if m.get("email") else "")
+    return (f"1. Install <b>Tailscale</b>, sign in {account} and turn it on.\n"
+            f"2. Install the T3 app (T3 Code in the stores): <a href=\"{sbconnect.T3_IOS}\">iPhone</a> or "
+            f"<a href=\"{sbconnect.T3_ANDROID}\">Android</a>.\n"
+            "3. In the T3 app, go to Settings, Environments, Add environment. Tap each of these to copy it, fill them "
+            "in, then tap the check mark:\n\n"
+            f"Address\n<code>{esc(m['address'])}</code>\n\nCode\n<code>{esc(m['code'])}</code>\n\n"
+            f"<b>{esc(m.get('box'))}</b> then shows up in the app with your threads. Keep Tailscale on while you use it.\n\n"
+            f"The code works once, within {esc(m.get('lasts'))}. It opens your whole T3, so don't share it. "
+            "Need a new one? Send /phone again.")
+
+
 def split_away(text):
     """'in class till 3pm' -> ('in class', '3pm'). The time part is only taken if it parses."""
     m = re.match(r"^(.*?)\s+(?:till|til|until|back at|back by|back)\s+(.+)$", text.strip(), re.I)
@@ -209,11 +239,13 @@ class Bot:
     `members()` -> names who may use the inbox; `deliver(user, req)` -> reply dict (root's handle_msg)."""
 
     def __init__(self, sb, cfg, store, api, members, deliver, mail_root=None, now=time.time, as_root=True,
-                 where_path=None):
+                 where_path=None, phone=None):
         self.sb, self.cfg, self.store, self.api = sb, cfg, store, api
         self.as_root, self.where_path = as_root, where_path
         self.members, self.deliver, self.now = members, deliver, now
         self.mail_root = mail_root or sbmsg.mail_root()
+        self.phone = phone   # phone(user) -> {"address", "code", ...} or {"error": why}; slow (T3 may have to wake up)
+        self.phone_busy, self.phone_lock = set(), threading.Lock()
 
     def send(self, chat, text, markup=None, **kw):
         p = {"chat_id": chat, "text": text, "parse_mode": "HTML", "disable_web_page_preview": True, **kw}
@@ -282,6 +314,8 @@ class Bot:
             return self.send(chat, "Status cleared.")
         if cmd == "/inbox":
             return self.inbox(chat, user)
+        if cmd == "/phone" or not cmd.startswith("/") and PHONE_RE.search(text):
+            return self.start_phone(chat, user)
         if cmd in ("/quiet", "/loud"):
             set_notify(self.store, user, "important" if cmd == "/quiet" else "all")
             return self.send(chat, "Only urgent messages and ones due within a day from now on." if cmd == "/quiet"
@@ -291,6 +325,52 @@ class Bot:
             self.sb.log_event("telegram_unlinked", user)
             return self.send(chat, "Disconnected. You can connect again from your treehouse page.")
         return self.send(chat, HELP)
+
+    def start_phone(self, chat, user):
+        """Answer /phone from a thread: waking a T3 can take a minute, and the bot serves everyone."""
+        if not self.phone or user not in self.members():
+            return self.send(chat, "That isn't available for your account.")
+        with self.phone_lock:
+            if user in self.phone_busy:
+                return self.send(chat, "Still getting your code. One moment.")
+            self.phone_busy.add(user)
+        self.send(chat, "Getting your code. This can take a minute.")
+        t = threading.Thread(target=self.send_phone, args=(chat, user), daemon=True)
+        t.start()
+        return t
+
+    def send_phone(self, chat, user):
+        try:
+            res = self.phone(user)
+            if not res.get("code") or not res.get("address"):
+                return self.send(chat, esc(res.get("error") or "Couldn't get a code. Try again in a minute."))
+            if user_for_chat(self.store, chat) != user:  # disconnected meanwhile
+                return None
+            sent = self.send(chat, phone_card(res)) or {}
+            self.sb.log_event("telegram_phone_code", user, box=res.get("box"))
+            if sent.get("message_id"):
+                with self.phone_lock:
+                    self.store.put("phone", self.store.get("phone", []) + [
+                        {"chat": chat, "message": sent["message_id"], "exp": int(self.now() + PHONE_HOURS * 3600)}])
+        except Exception as e:  # noqa: BLE001 - never a silent chat; the code is in no log
+            print(f"telegram: phone code for {user}: {type(e).__name__}", flush=True)
+            self.send(chat, "Couldn't get a code. Try again in a minute.")
+        finally:
+            with self.phone_lock:
+                self.phone_busy.discard(user)
+
+    def drop_phone_cards(self):
+        """Delete the messages whose code has run out."""
+        with self.phone_lock:
+            rows = self.store.get("phone", [])
+            due = [r for r in rows if r.get("exp", 0) <= self.now()]
+            if due:
+                self.store.put("phone", [r for r in rows if r not in due])
+        for r in due:
+            try:
+                self.api("deleteMessage", {"chat_id": r.get("chat"), "message_id": r.get("message")})
+            except Exception as e:  # noqa: BLE001 - deleted by the person already, or the chat is blocked
+                print(f"telegram: couldn't delete a used-up phone code message: {e}", flush=True)
 
     def on_button(self, q):
         chat = ((q.get("message") or {}).get("chat") or {}).get("id")
@@ -423,6 +503,7 @@ def run(bot, api, info_path, poll=10, log=print, sleep=time.sleep, clock=time.mo
             me = api("getMe", {})
             api("setMyCommands", {"commands": [
                 {"command": "inbox", "description": "Your open messages"},
+                {"command": "phone", "description": "Connect the T3 app on this phone"},
                 {"command": "where", "description": "Where someone is"},
                 {"command": "away", "description": "Set your status, e.g. in class till 3pm"},
                 {"command": "back", "description": "Clear your status"},
@@ -449,6 +530,7 @@ def run(bot, api, info_path, poll=10, log=print, sleep=time.sleep, clock=time.mo
                 except Exception as e:  # noqa: BLE001 - one bad update never stops the bot
                     log(f"telegram: update {u.get('update_id')}: {e!r}")
             bot.push_new()
+            bot.drop_phone_cards()
         except Exception as e:  # noqa: BLE001 - network trouble: back off and keep going
             log(f"telegram: {e}")
             time.sleep(15)

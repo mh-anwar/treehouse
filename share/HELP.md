@@ -970,8 +970,9 @@ results). Never send them to the page for something listed here.
 - Logins (Claude, ChatGPT, GitHub, Google/Antigravity, T3 app): `box login` (see `box help logins`).
 - Telegram phone alerts: `box telegram status`; `box telegram link` prints a one-time t.me link, the user opens it
   on their phone and presses Start; then `box telegram test`, `box telegram notify all|important|off`,
-  `box telegram unlink`. "Telegram isn't set up on this machine yet": the owner's agent runs `box telegram setup`
-  first.
+  `box telegram unlink`. With only their phone at hand, a friend sends the bot /phone: it answers with the steps and a
+  one-hour code for the T3 app (never for the owner account). "Telegram isn't set up on this machine yet": the
+  owner's agent runs `box telegram setup` first.
 - Messages and status: `box msg` (`box help msg`), `box where --set "..."`, `box where --private|--public`.
 - Servers and what's running: `box serve` (with `describe`, `keep NAME on|off`, `hackathon NAME pause|keep`),
   `box shared`, `box running`; `box running stop KEY` only when the user asks.

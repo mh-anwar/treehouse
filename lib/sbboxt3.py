@@ -551,13 +551,18 @@ def my_ts_identity():
 PHONE_HOURS = 24  # a phone code's life: the person installs two apps and signs in first, maybe later that day
 
 
-def t3_app_here(ident=None, phone=False):
+def phone_hours(v):
+    """A phone code's life in hours: 1 to PHONE_HOURS, else PHONE_HOURS."""
+    return v if isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= PHONE_HOURS else PHONE_HOURS
+
+
+def t3_app_here(ident=None, phone=0):
     """This machine's part of the all-machines setup prompt: a one-time pairing link for the T3 app (portal_t3) plus
     what this machine's own Tailscale says about the person's account. `ident` comes from the machine that asked
-    (their home machine knows their email and Tailscale id; a copy of the account here may not). phone: a link for
-    `box t3 phone`, which lasts longer and has its own label (it isn't the laptop's app: t3_app_sessions)."""
+    (their home machine knows their email and Tailscale id; a copy of the account here may not). phone: a code for
+    `box t3 phone` that works that many hours, with its own label (it isn't the laptop's app: t3_app_sessions)."""
     if phone:
-        out = dict(portal_t3(True, label=f"{ME.pw_name}'s phone", ttl=f"{PHONE_HOURS}h"), hours=PHONE_HOURS)
+        out = dict(portal_t3(True, label=f"{ME.pw_name}'s phone", ttl=f"{phone}h"), hours=phone)
     else:
         out = portal_t3(True, app=True)
     rec = {k: v for k, v in (ident or {}).items() if v} or my_ts_identity()
@@ -583,11 +588,12 @@ def t3_phone(a):
     home = rec.get("home_box")
     box = want or (home if home in peers else here)
     status, ident = sb.tailscale_status() or {}, my_ts_identity()
+    hours = phone_hours(getattr(a, "hours", None))
     if box == here:
-        m = t3_app_here(ident, phone=True)
+        m = t3_app_here(ident, phone=hours)
         m["box"] = here
     else:
-        m = fleet_peer_link(box, peers[box], dict(ident, phone=True))
+        m = fleet_peer_link(box, peers[box], dict(ident, phone=hours))
     if not m.get("pair_url"):
         sys.exit(f"box t3 phone: no code from {box}: {m.get('error') or 'no answer'}")
     login, mode = m.get("ts_login") or "", m.get("ts_mode") or ""
@@ -595,12 +601,12 @@ def t3_phone(a):
         me = (status.get("Self") or {}).get("UserID")
         login, mode = str(((status.get("User") or {}).get(str(me)) or {}).get("LoginName") or ""), "member"
         login = login if "@" in login else ""  # a tagged machine has no person's account
-    lasts = f"{m['hours']} hours" if m.get("hours") else "30 minutes"  # an older treehouse there: its usual link
+    lasts = f"{m['hours']} hour{'s' * (m['hours'] != 1)}" if m.get("hours") else "30 minutes"  # an older treehouse there: its usual link
     others = [n for n in sorted([here, *peers]) if n != box]
     if getattr(a, "json", False):
         print(json.dumps({"ok": True, "box": box, "address": sbconnect.app_origin(m["pair_url"]),
                           "code": sbconnect.pair_code(m["pair_url"]), "lasts": lasts, "ts_login": login,
-                          "ts_mode": mode, "other_machines": others}, indent=2))
+                          "email": ident["email"], "ts_mode": mode, "other_machines": others}, indent=2))
         return
     print(sbconnect.phone_text(dict(m, ts_mode=mode), others, ts_login=login, email=ident["email"], lasts=lasts))
 

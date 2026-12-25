@@ -1,7 +1,10 @@
 """Messages between people, and the machine's Telegram bot (sbtelegram.py)."""
 
+import json
 import os
+import pwd
 import re
+import subprocess
 import sys
 import time
 
@@ -10,7 +13,7 @@ import sbmsg
 import sbtelegram
 import sbunits
 import sbwhere
-from sbadmincore import die, run
+from sbadmincore import as_user, die, run
 
 TELEGRAM_UNIT = "sharedbox-telegram.service"
 
@@ -117,6 +120,41 @@ def cmd_telegram(cfg, a):
             print(f"  {u:<16} {r.get('handle') or '?':<20} notify {r.get('notify', 'all')}")
 
 
+def phone_code(cfg, user):
+    """The bot's /phone, as its answer. The bot's own unit can't see home folders or accounts' runtime folders
+    (ProtectHome), so systemd runs this one step in a unit of its own; its output comes back through the pipe, never
+    the journal."""
+    try:
+        r = run(["systemd-run", "--quiet", "--pipe", "--wait", "--collect", "--property=RuntimeMaxSec=300",
+                 f"--setenv=PATH={os.environ.get('PATH', '')}", os.path.join(sb.LIB_DIR, "sharedbox-admin"),
+                 "telegram-phone", user], check=False, capture_output=True, text=True, timeout=330)
+        return json.loads((r.stdout.strip().splitlines() or ["{}"])[-1])
+    except (ValueError, OSError, subprocess.TimeoutExpired):
+        return {}
+
+
+def cmd_telegram_phone(cfg, a):
+    print(json.dumps(phone_code_here(cfg, a.name)))
+
+
+def phone_code_here(cfg, user):
+    """`box t3 phone --json` run as that person. Never for the owner account or another admin account:
+    a T3 of theirs can run anything on the machines, so getting into their Telegram must not be enough for it."""
+    owner = sb.owner_account(cfg)
+    if user in sb.admin_users(cfg) or owner and owner.pw_name == user or user not in sb.friend_users():
+        return {"error": "Your account runs this machine, so I don't send its code here. Ask your agent in T3 instead: "
+                         "connect my phone."}
+    try:
+        r = as_user(pwd.getpwnam(user), [sys.executable, "-I", os.path.join(sb.LIB_DIR, "box"), "t3", "phone", "--json",
+                                         "--hours", str(sbtelegram.PHONE_HOURS)], timeout=300)
+        if r.returncode == 0:
+            return json.loads(r.stdout)
+        why = (r.stderr.strip().splitlines() or [""])[-1]  # box's own words: "box t3 phone: no code from NAME: why"
+        return {"error": why.removeprefix("box t3 phone: ")[:200]} if why.startswith("box t3") else {}
+    except (KeyError, ValueError, OSError, subprocess.TimeoutExpired):
+        return {}
+
+
 def cmd_telegram_bot(cfg, a):
     token = sbtelegram.read_token(cfg["TELEGRAM_TOKEN_FILE"])
     if not token:
@@ -128,7 +166,7 @@ def cmd_telegram_bot(cfg, a):
 
     def deliver(user, req):
         return handle_msg(user, req, set(members()))
-    bot = sbtelegram.Bot(sb, cfg, tg_store(), api, members, deliver)
+    bot = sbtelegram.Bot(sb, cfg, tg_store(), api, members, deliver, phone=lambda user: phone_code(cfg, user))
     sbtelegram.run(bot, api, sbtelegram.bot_info_path(sb), log=lambda m: print(m, flush=True))
 
 

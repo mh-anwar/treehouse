@@ -183,6 +183,7 @@ def build_parser():
                                                     "versions"])
     x.add_argument("--prompt", action="store_true", help="app-link: print the setup steps for an agent on the laptop")
     x.add_argument("--all", action="store_true", help="app-link: a link from every treehouse machine you have an account on")
+    x.add_argument("--hours", type=int, help="phone: how long the code works (1 to 24, default 24)")
     x.add_argument("--on", metavar="MACHINE", help="phone: your T3 on that machine (default: your home machine)")
     x.add_argument("--json", action="store_true",
                    help="versions, phone, or app-link --all: as JSON (links and per-machine problems)")
