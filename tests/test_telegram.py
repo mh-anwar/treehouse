@@ -2,7 +2,9 @@
 import os
 import sys
 import tempfile
+import threading
 import unittest
+import unittest.mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sbtestenv  # noqa: E402,F401  (first: shared conf/state for the run)
@@ -67,6 +69,63 @@ class BotTest(unittest.TestCase):
     def send(self, frm, to, title, level="normal"):
         return sbmsg.deliver(frm, {"to": to, "title": title, "level": level, "brief": {"context": "ctx here"}},
                              {"alice", "bob"}, now=self.t, root=self.mail, as_root=False)
+
+    CODE = {"ok": True, "box": "birchbox", "address": "https://birchbox.tn.ts.net:40000", "code": "ABC123", "lasts": "1 hour",
+            "ts_login": "", "email": "alice@example.net"}
+
+    def ask_phone(self, text="/phone", chat=11, answer=None):
+        self.bot.phone = lambda user: dict(answer or self.CODE, asked=user)
+        before = len(self.api.calls)
+        self.bot.api = lambda m, p: self.api(m, p) or {"message_id": 77}
+        self.text(chat, text)
+        for t in threading.enumerate():
+            if t is not threading.current_thread() and t.daemon:
+                t.join(5)
+        return [p["text"] for m, p in self.api.calls[before:] if m == "sendMessage"]
+
+    def test_phone_code_only_for_a_connected_chat(self):
+        self.assertNotIn("ABC123", "".join(self.ask_phone()))
+        self.link()
+        for text in ("/phone", "Connect my phone please"):
+            card = self.ask_phone(text)[-1]
+            for part in ("<code>https://birchbox.tn.ts.net:40000</code>", "<code>ABC123</code>", "within 1 hour",
+                         "alice@example.net"):
+                self.assertIn(part, card)
+            self.assertNotIn("/pair", card)  # a link gets tapped, and the browser then uses up the code
+        self.assertIn("no such luck", self.ask_phone(answer={"error": "no such luck"})[-1])
+        self.bot.members = lambda: ["bob"]  # alice was suspended
+        self.assertNotIn("ABC123", "".join(self.ask_phone()))
+
+    def test_phone_code_message_is_deleted_when_the_code_ran_out(self):
+        self.link()
+        self.ask_phone()
+        self.bot.drop_phone_cards()
+        self.assertNotIn("deleteMessage", [m for m, _ in self.api.calls])
+        self.t += tg.PHONE_HOURS * 3600
+        self.bot.drop_phone_cards()
+        self.bot.drop_phone_cards()
+        self.assertEqual([p for m, p in self.api.calls if m == "deleteMessage"], [{"chat_id": 11, "message_id": 77}])
+
+    def test_phone_step_runs_outside_the_bots_unit(self):
+        sbtestenv.load_admin()
+        import sbadmintelegram as at
+        out = unittest.mock.Mock(stdout='a warning\n{"code": "ABC123"}\n')
+        with unittest.mock.patch.object(at.subprocess, "run", return_value=out) as ran:
+            self.assertEqual(at.phone_code({}, "alice"), {"code": "ABC123"})
+        argv, kw = ran.call_args[0][0], ran.call_args[1]
+        self.assertEqual((argv[0], argv[-2:], kw["capture_output"]), ("systemd-run", ["telegram-phone", "alice"], True))
+        self.assertIn("--pipe", argv)
+
+    def test_phone_code_never_for_the_owner_account(self):
+        adm = sbtestenv.load_admin()
+        import sbadmintelegram as at
+        with unittest.mock.patch.object(at, "as_user", side_effect=AssertionError("ran for the owner")), \
+             unittest.mock.patch.object(at.sb, "friend_users", return_value={"alice": {}}), \
+             unittest.mock.patch.object(at.sb, "owner_account", return_value=None):
+            self.assertTrue(adm)
+            for user, cfg in (("root", {"ADMIN_USERS": "root"}), ("stranger", {"ADMIN_USERS": ""}),
+                              ("alice", {"ADMIN_USERS": "alice"})):
+                self.assertIn("Ask your agent", at.phone_code_here(cfg, user)["error"])
 
     def test_link_with_code_once(self):
         code = self.link()

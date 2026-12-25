@@ -149,6 +149,7 @@ EVENT_TEXT = {
     "team_removed": "{user} removed the team {team}",
     "telegram_setup": "{user} set up the Telegram bot",
     "telegram_unlinked": "{user} disconnected Telegram",
+    "telegram_phone_code": "{user} got a code for the T3 app on their phone from the Telegram bot",
     "team_repo_problem": "{user}'s team {team} has a repository problem: {why}",
     "team_repo_replaced": "the team {team}'s repository wasn't safe to keep using, so it was set aside and an empty one put in its place ({why})",
     "treehouse_update_warning": "a treehouse update couldn't get the newest version first and used the copy already on this machine: {warning}",

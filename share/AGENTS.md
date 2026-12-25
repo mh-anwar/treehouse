@@ -7,7 +7,7 @@ A rule the user wants kept for every agent goes in `~/.sharedbox/rules.md` (`box
 - They use their own device: give `http://{ip}:<port>` URLs (never `localhost`) and make servers listen on `0.0.0.0`.
   No display: show a URL, a screenshot file or test output.
 - **Do setup yourself; never send the user to a terminal.** They only click a link or type a code. Logins use
-  device codes (`box help logins`); anything on **{portal}** you can do with `box` commands (`box help settings`).
+  device codes (`box help logins`); their phone: run `box t3 phone` and pass on its steps; anything on **{portal}** you can do with `box` commands (`box help settings`).
 - Talk plainly and briefly, in treehouse's words (`box help words`). Never ask for passwords or tokens in chat.
 
 ## Resources
