@@ -830,16 +830,20 @@ class Boxes(unittest.TestCase):
         ports = {"100.64.0.2": hole.getsockname()[1], "100.64.0.3": good, "100.64.0.4": self.serve(404, "no")}
         sbwebmachines.peer_url = lambda ip: f"http://127.0.0.1:{ports[ip]}/api/box"
         self.set_boxes("here=100.64.0.1 dead=100.64.0.2 good=100.64.0.3 old=100.64.0.4")
+        # Time the peer requests and render, not the runner's process scan. Only the dead peer is in trouble.
+        calm = dict(sbwebmachines.box_summary(), level="calm", disk_free=50)
         t0 = time.time()
         sbwebmachines.peers_tick()
-        page = sbwebmachines.machines_section(owner=True)
+        with mock.patch.object(sbwebmachines, "box_summary", lambda: calm):
+            page = sbwebmachines.machines_section(owner=True)
         self.assertLess(time.time() - t0, 0.3, "rendering waited for a peer")
         self.assertIn("Checking", page)
         while any(p["busy"] for p in sbwebmachines.PEERS.values()) and time.time() - t0 < 5:
             time.sleep(0.05)
         self.assertLess(time.time() - t0, 2, "the dead box's fetch didn't time out")
         sbwebmachines.peers_tick()  # the next poll: nothing piles up, the dead box is asked again
-        page = sbwebmachines.machines_section(owner=True)
+        with mock.patch.object(sbwebmachines, "box_summary", lambda: calm):
+            page = sbwebmachines.machines_section(owner=True)
         cards = {m.group(1): m.group(0) for m in re.finditer(r'<div class="mach card"><div class="mh"><h3>([a-z]+)</h3>'
                                                               r'.*?(?=<div class="mach card">|<p class=\'sub\'>These numbers)', page, re.S)}
         self.assertEqual(list(cards), ["dead", "here", "good", "old"])  # the one with a problem first
@@ -859,7 +863,6 @@ class Boxes(unittest.TestCase):
         with mock.patch.object(sbwebmachines.sbdistro, "nixos_commit", lambda s: "abc1234"), \
                 mock.patch.object(sbwebmachines, "_box_cache", []):     # switched to by hand
             self.assertEqual(sbwebmachines.box_summary()["version"], "abc1234")
-        calm = dict(sbwebmachines.box_summary(), level="calm", disk_free=50)   # not how busy the test's machine is
         for more, says, first in (
                 ({"level": "busy", "psi_cpu": 71, "psi_mem": 30, "psi_io": 3}, "wait for the processor and memory.", True),
                 ({"level": "busy", "psi_cpu": 1, "psi_mem": 20, "psi_io": 2}, "wait for memory.", True),  # 20.04, rounded

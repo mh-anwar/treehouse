@@ -336,6 +336,9 @@ let
             machine.succeed("systemctl show -p RuntimeWatchdogUSec | grep -q '1min'")
             # the rescue system's keys are on the EFI partition
             machine.wait_until_succeeds("grep -q client-test-key /boot/treehouse/authorized_keys")
+            # ... with a key the owner account added later
+            machine.succeed("install -d -m 700 -o ada /home/ada/.ssh && echo 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJ7pQkZxqk1Vw8yq0l2mG5s3l1cYw2m8b1mZf3kq9xYz added-later' >> /home/ada/.ssh/authorized_keys")
+            machine.wait_until_succeeds("grep -q added-later /boot/treehouse/authorized_keys")
 
         if want("basics"):
           with subtest("2. firewall"):
@@ -988,6 +991,12 @@ let
       as_bob("dockerd-rootless-setuptool.sh install")
       as_bob("export DOCKER_HOST=unix://$XDG_RUNTIME_DIR/docker.sock; docker load < ${image}; docker run -d -p 0.0.0.0:8099:80 " + web)
       machine.wait_until_succeeds("curl -fsS -o /dev/null http://127.0.0.1:8099/echo")
+      # what treehouse itself asks Docker, with the janitor's own code: a running database is found, in both kinds of Docker
+      machine.succeed("docker run -d --name some-postgres hello:test /bin/sleep 9999")
+      as_bob("export DOCKER_HOST=unix://$XDG_RUNTIME_DIR/docker.sock; docker run -d --name bobs-postgres hello:test /bin/sleep 9999")
+      ask = "import sys; sys.path.insert(0, '/usr/lib/sharedbox'); import sbdbidle as d; print(sorted(d.stacks(d.docker_bin(), sys.argv[1])))"
+      for sock, name in (("/var/run/docker.sock", "some-postgres"), ("/run/user/$(id -u bob)/docker.sock", "bobs-postgres")):
+          assert name in machine.succeed(f'${pkgs.python3}/bin/python3 -I -c "{ask}" {sock}'), sock
 
       def reach(node, host, port):
           path = "" if port in (8070, 8091) else "echo"
