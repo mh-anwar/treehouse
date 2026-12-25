@@ -787,7 +787,7 @@ class Boxes(unittest.TestCase):
                                                       "disk_free", "dashboard", "t3", "cpu", "mem_used_b",
                                                       "mem_total_b", "disk_free_b", "disk_total_b", "people",
                                                       "t3_target", "t3_accounts", "checks", "psi_mem", "psi_cpu", "psi_io",
-                                                      "load5", "mem_avail_b", "agents", "person", "maintenance", "backup"})
+                                                      "load5", "mem_avail_b", "agents", "person", "wifi", "maintenance", "backup"})
         self.assertIsInstance(json.loads(r["body"])["person"], bool)  # someone is using it: yes or no, never who
         # per user only the names of who's active now (the Machines tab's "Active now") and which T3 Code version
         # each account runs (the owner Machines card), never their usage
