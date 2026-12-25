@@ -502,9 +502,9 @@ def cmd_portal(a):
                 ident = json.loads(sys.stdin.read(4096) or "{}")
             except ValueError:
                 ident = {}
-            ident = {k: str(ident.get(k) or "")[:200] for k in ("email", "ts_id", "login")} \
-                if isinstance(ident, dict) else {}
-            out = t3_app_here(ident)
+            ident = ident if isinstance(ident, dict) else {}
+            out = t3_app_here({k: str(ident.get(k) or "")[:200] for k in ("email", "ts_id", "login")},
+                              phone=ident.get("phone") is True)
         elif a.action == "t3-pair-all":  # the dashboard's all-machines setup prompt
             out = t3_app_fleet()
         elif a.action == "login-start" and a.key in PORTAL_LOGINS:

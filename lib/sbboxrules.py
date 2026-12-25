@@ -312,7 +312,7 @@ TOPIC_LINES = {  # `box help`: one line per topic (a test checks every topic has
     "skills": "extra abilities for agents, installed on request",
     "updates": "how the coding agents stay up to date",
     "t3": "T3's version, its restarts onto new releases, and sleep when unused",
-    "connect": "the user's laptop agent and the T3 app",
+    "connect": "the T3 app on the user's phone or laptop, and their laptop's agent",
     "requests": "asking the owner for a program or a change; problem reports",
     "friends": "(owner) friends, invites, requests, the machine list",
     "lean": "finding and fixing wasted memory and CPU",

@@ -94,8 +94,7 @@ for a fresh one.</p>{one}"""
 
 
 T3_DOWNLOAD = "https://t3.codes/download"
-T3_IOS = "https://apps.apple.com/us/app/t3-code-remote-claude-more/id6787819824"
-T3_ANDROID = "https://play.google.com/store/apps/details?id=com.t3tools.t3code"
+T3_IOS, T3_ANDROID = sbconnect.T3_IOS, sbconnect.T3_ANDROID
 
 
 def app_help(more=""):

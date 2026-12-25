@@ -17,6 +17,8 @@ import time
 import urllib.parse
 
 ALIAS = "treehouse"
+T3_IOS = "https://apps.apple.com/us/app/t3-code-remote-claude-more/id6787819824"
+T3_ANDROID = "https://play.google.com/store/apps/details?id=com.t3tools.t3code"
 
 
 def t3_app_link(pair_url):
@@ -32,10 +34,52 @@ def app_origin(pair_url):
     return f"{u.scheme}://{u.netloc}" if u.scheme in ("http", "https") and u.netloc else ""
 
 
+def pair_code(pair_url):
+    """The one-time code in a pairing URL (.../pair#token=CODE), or ""."""
+    return (urllib.parse.parse_qs(urllib.parse.urlsplit(pair_url or "").fragment).get("token") or [""])[0]
+
+
 def pair_expires(now, minutes=29):
     """When a pairing link minted at `now` (epoch seconds, after `t3 pair --ttl 30m`) runs out, as "YYYY-MM-DD HH:MM
     UTC" for the prompt (a minute early: the link was minted just before)."""
     return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(now + minutes * 60))
+
+
+def phone_text(m, others=(), *, ts_login="", email="", lasts="24 hours"):
+    """What `box t3 phone` prints: the steps an agent passes on to its user, word for word, to get the T3 app on their
+    phone connected to their own T3, then notes for the agent. Address and code apart, never the pairing link: people
+    tap a link, and the phone's browser then uses up the code. `m`: {box, pair_url, ts_mode}; `others`: the user's other
+    machines; `email`: theirs, when Tailscale's name for them isn't known; `lasts`: how long the link works. A phone has no agent to fix things, so the steps are complete."""
+    origin, box = app_origin(m.get("pair_url")), m.get("box") or "this machine"
+    code = pair_code(m.get("pair_url"))
+    if not origin or not code:
+        return ""
+    account = f"**{ts_login}**" if ts_login else ("the account you accepted this machine's Tailscale invite with"
+                                                  + (f" (usually **{email}**)" if email else ""))
+    text = f"""Pass these steps on to the user as they are (the code is private: only to them, in this chat):
+
+1. On your phone, install **Tailscale**, sign in with {account} and turn it on.
+2. Install the T3 app (T3 Code in the stores): [iPhone]({T3_IOS}) or [Android]({T3_ANDROID}).
+3. In the T3 app, go to Settings, Environments, Add environment. Under "Or enter the address and code", fill in these two and tap the check mark:
+
+Address: `{origin}`
+Code: `{code}`
+
+**{box}** then shows up in the app with your threads. The code works once, within {lasts}. Keep Tailscale on while you use the app.
+
+For you, the agent:
+- The code opens this user's own T3 and nobody else's. "The environment credential is invalid" in the app: the code was
+  used or has expired. Run this again for a new one.
+- Never join address and code into one link: tapped, it opens in the phone's browser and uses up the code.
+"""
+    if m.get("ts_mode") in ("none", "reverse", ""):
+        text += (f"- {box} hasn't seen a device of the user's Tailscale account just now. That's normal when their devices are "
+                 f"off. If the app can't connect with Tailscale on, the owner has to share {box} with that account.\n")
+    if others:
+        text += (f"- One machine is enough to start: agents on {box} can also work on the user's other machines "
+                 f"({', '.join(others)}). The app lists only the threads of machines added to it; to add another one: "
+                 f"box t3 phone --on MACHINE\n")
+    return text
 
 
 def ts_facts(status, rec):

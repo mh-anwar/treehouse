@@ -743,7 +743,8 @@ def account_tab(who, name, rec, st, logins, tg, team, where, tok, base, btn, slo
     mail = (rec or {}).get("email") or ""
     if CF and gate:
         more.append(f"<h3>Your phone</h3><p>Open <b>{e(PUBLIC)}</b> on your phone and sign in with "
-                    f"<b>{e(who.get('login', ''))}</b>.</p>")
+                    f"<b>{e(who.get('login', ''))}</b>.</p><p>Want the T3 app there? Tell your agent: "
+                    "<b>Connect my phone</b>. It gives you the steps and a code.</p>")
     elif CF and PUBLIC:  # the tailnet page: the way off Tailscale is the public site
         more.append("<h3>Without Tailscale</h3><p>" + (
             f"Open <a href='{e(PUBLIC)}/'>{e(PUBLIC)}</a> and sign in with <b>{e(mail)}</b>." if mail else
