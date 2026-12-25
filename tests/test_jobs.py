@@ -202,6 +202,19 @@ class Guard(unittest.TestCase):
             self.assertFalse(rx.match(name), name)
 
 
+    def test_what_an_agent_starts_does_not_outlive_everybodys_servers(self):
+        with tempfile.TemporaryDirectory() as d:
+            for pid, comm, uid, score in ((10, "claude", 1000, 200), (11, "bash", 1000, -500), (12, "python3", 1000, -500),
+                                          (13, "node", 1000, 200), (14, "sshd", 0, -500), (15, "tailscaled", 0, -900), (16, "cargo", 1000, 900)):
+                os.mkdir(f"{d}/{pid}")
+                for name, text in (("comm", comm), ("status", f"Name:\t{comm}\nUid:\t{uid}\t{uid}"), ("oom_score_adj", score)):
+                    with open(f"{d}/{pid}/{name}", "w") as f:
+                        f.write(f"{text}\n")
+            subprocess.run([os.path.join(BIN, "sharedbox-agent-guard")], env=dict(os.environ, GUARD_ONCE="1", GUARD_PROC=d), check=True, timeout=60)
+            got = {int(p): int(rd(f"{d}/{p}/oom_score_adj")) for p in os.listdir(d)}
+        self.assertEqual(got, {10: -500, 11: 300, 12: 300, 13: 200, 14: -500, 15: -900, 16: 900})
+
+
 class Sizing(unittest.TestCase):
     def test_auto_and_set(self):
         g = 1 << 30
