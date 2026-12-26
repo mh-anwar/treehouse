@@ -536,6 +536,8 @@ def problems(cfg, g, findings):
     elif lu and time.time() - lu.get("ts", 0) > 3 * 86400:
         p.append(("yellow", "coding agents haven't updated in 3+ days (sharedbox-tools-update.timer)"))
     p += vuln_problems()
+    import sbagentcheck
+    p += [("yellow", m) for m in sbagentcheck.problems(sb.read_json(os.path.join(sb.STATE_DIR, sbagentcheck.STATE), {}) or {})]
     dr = sb.read_json(os.path.join(sb.STATE_DIR, "fed", "settings-drift.json"), {}) or {}
     if dr.get("differs") and cfg.get("BOX_ROLE") == "secondary" and time.time() - float(dr.get("since") or 0) > 3600:
         p.append(("yellow", f"settings differ from {dr.get('main')}: {', '.join(sorted(dr['differs']))} "
@@ -941,7 +943,7 @@ REPORT = re.compile(r"weekly health:|daily digest:")   # messages that ask nothi
 
 
 ALONE = 2 * 3600         # nobody read this machine's list for this long: no agent can start, so this check tells the owner
-AGENT_TOO = re.compile(r"disk getting full|a spare Wi-Fi adapter is down|coding agent|no metrics recorded")
+AGENT_TOO = re.compile(r"disk getting full|a spare Wi-Fi adapter is down|coding agent|no metrics recorded|agents can't use ")
 
 
 def for_agent(cfg, g, urgent, probs):
