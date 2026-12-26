@@ -105,7 +105,8 @@ lib.mkIf cfg.enable (lib.mkMerge [ {
         };
       };
       # The coding agents and their toolchains, once, in the background (sharedbox-tools; nightly updates
-      # come from sharedbox-tools-update.timer).
+      # come from sharedbox-tools-update.timer). A step that failed (a website down, no network yet) leaves tools-retry:
+      # it tries again after 2 minutes, then less often up to every half hour, 12 times, and again at the next start.
       treehouse-tools-first = {
         description = "treehouse: first download of the coding agents and toolchains";
         wantedBy = [ "multi-user.target" ];
@@ -113,12 +114,21 @@ lib.mkIf cfg.enable (lib.mkMerge [ {
         wants = [ "network-online.target" ];
         before = [ "shutdown.target" ];
         conflicts = [ "shutdown.target" ];
-        unitConfig = { ConditionPathExists = "!/var/lib/sharedbox/tools.json"; DefaultDependencies = false; };
+        unitConfig = {
+          ConditionPathExists = [ "|!/var/lib/sharedbox/tools.json" "|/var/lib/sharedbox/tools-retry" ];
+          DefaultDependencies = false;
+          StartLimitIntervalSec = "1d";
+          StartLimitBurst = 12;
+        };
         path = [ "/usr/local" "/run/wrappers" "/run/current-system/sw" ];
         serviceConfig = {
           Type = "oneshot";
           ExecStart = "/usr/lib/sharedbox/sharedbox-tools install";
           TimeoutStartSec = "2h";
+          Restart = "on-failure";
+          RestartSec = "2min";
+          RestartSteps = 4;
+          RestartMaxDelaySec = "30min";
           Nice = 10;
         };
       };
@@ -278,6 +288,8 @@ lib.mkIf cfg.enable (lib.mkMerge [ {
   environment.localBinInPath = true;   # ~/.local/bin: where `uv tool install` and pipx put an account's own programs
   environment.extraInit = ''
     case ":$PATH:" in *":/usr/local/bin:"*) ;; *) export PATH="/usr/local/bin:/usr/local/sbin:$PATH" ;; esac
+    # last, so they replace nothing: where `go install` and `cargo install` put an account's own programs
+    case ":$PATH:" in *":$HOME/go/bin:"*) ;; *) export PATH="$PATH:$HOME/go/bin:$HOME/.cargo/bin" ;; esac
   '';
   # treehouse's login summary and the agent environment sharedbox-tune writes (/etc/profile.d/60-sharedbox-*.sh)
   environment.loginShellInit = ''

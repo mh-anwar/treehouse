@@ -47,6 +47,8 @@ sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", os.path.dirname(os.path.realp
 import sbcommon as sb  # noqa: E402
 
 TOOLS_JSON = os.path.join(sb.STATE_DIR, "tools.json")
+# there while a step of the first download failed: treehouse-tools-first.service (nix/parts/core.nix) then tries again
+TOOLS_RETRY = os.path.join(sb.STATE_DIR, "tools-retry")
 EXTRA = sb.TOOLS_LOCAL   # lines: "npm NAME@VERSION" (pinned at `add`); a moved machine also has "apt NAME" lines, unused here
 ANDROID_REPO = "https://dl.google.com/android/repository/"
 NPM_PREFIX = "/usr/local"
@@ -1394,6 +1396,18 @@ def write_status(last_update=None):
     return v
 
 
+def note_retry(errors):
+    """Leave or remove TOOLS_RETRY. Written before tools.json, so a power cut in between can't hide the failure."""
+    if errors:
+        with open(TOOLS_RETRY, "w") as f:
+            f.write("\n".join(errors[:20]) + "\n")
+    else:
+        try:
+            os.unlink(TOOLS_RETRY)
+        except FileNotFoundError:
+            pass
+
+
 def t3_policy(cfg, dry):
     """/etc/t3code/policy.json: every T3 on the box stays on T3_CHANNEL (see sbcommon.t3_policy)."""
     if dry:
@@ -1456,7 +1470,8 @@ def cmd_install(cfg, a):
         except Exception as e:  # noqa: BLE001 - no network: the installed one keeps serving
             errors.append(f"rest-server: {e}")
     if not dry:
-        for k, v in sorted(write_status().items()):
+        note_retry(errors)
+        for k, v in sorted(write_status({"ts": int(time.time()), "ok": not errors, "errors": errors[:20]}).items()):
             print(f"    {v['label']:<14} {v['version']}")
     for e in errors:
         print(f"    error: {e}", file=sys.stderr)
@@ -1520,6 +1535,8 @@ def cmd_update(cfg, a):
         except Exception as e:
             traceback.print_exc()
             errors.append(f"{label}: {e}")
+    if not errors:   # a failed night leaves the file as it is: it is about the first download, the next night tries again anyway
+        note_retry([])
     write_status({"ts": started, "ok": not errors, "errors": errors[:20]})
     sb.log_event("tools_updated" if not errors else "tools_update_failed", None, errors=errors[:20])
     log("known security holes in what's installed (OSV.dev + CISA's exploited list)")
