@@ -19,6 +19,7 @@ from sbadminaccounts import handle_boost
 from sbadmininvites import InviteError, invite_account
 from sbadmintelegram import handle_telegram, telegram_off, telegram_setup
 from sbadminpower import power_action
+from sbadminjoin import joining_action
 from sbadminowner import (
     OWNER_FRIEND_ACTIONS, backup_password, hackathon_set, janitor_set, owner_friend_act, running_stop_any)
 
@@ -87,6 +88,7 @@ OWNER_PORTAL_ACTIONS += OWNER_FRIEND_ACTIONS
 OWNER_PORTAL_ACTIONS += ("history",)  # the History tab: the owner account's old chats (box me chats|prompts|show)
 OWNER_PORTAL_ACTIONS += ("power",)  # the Machines tab's Turn on / Turn off (lib/sbpower.py)
 OWNER_PORTAL_ACTIONS += ("backup-password",)  # Home's "Needs you": the backup drive's password (lib/sbbackupauto.py)
+OWNER_PORTAL_ACTIONS += ("machines",)  # the Machines tab's Add a machine, Cancel and Remove (lib/sbadminjoin.py)
 ACCOUNT_KEYS = ("claude", "codex", "antigravity")  # logins each machine can have its own account for
 
 
@@ -181,6 +183,9 @@ def handle_portal(cfg, rid, req):
             return {"ok": True, "invite_message": res.get("message", ""), "invite_user": res.get("username") or ""}
         if req.get("action") == "power":  # the Machines tab's Turn on / Turn off
             return power_action(cfg, name, req)
+        if req.get("action") == "machines":  # not `join`, `follow` or moving the main role: those are commands
+            return (joining_action(cfg, name, req) if req.get("op") in ("add", "cancel", "remove-ask", "remove", "joining") else
+                    {"ok": False, "error": "unknown action"})
         if req.get("action") in OWNER_FRIEND_ACTIONS:  # the Friends and Settings tabs' buttons
             return owner_friend_act(cfg, name, req)
         rec = {}

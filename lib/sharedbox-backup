@@ -1015,12 +1015,15 @@ def serve_allow(name, run=subprocess.run):
                                    f"box backup to {this_machine()}"}
 
 
-def serve_deny(name, run=subprocess.run):
+def serve_deny(name, run=subprocess.run, new_password=False):
+    """new_password: the machine was removed; should another one get its name, the old one's password opens nothing."""
     path = os.path.join(SERVE_ETC, f"{name}.json")
     rec = read_secret_json(path) if NAME_RE.fullmatch(name or "") else {}
     if not rec:
         raise ValueError(f"{name} doesn't send backups here")
     rec["allowed"] = False
+    if new_password:
+        rec["password"] = secrets.token_urlsafe(32)
     write_secret_json(path, rec)
     serve_apply(run)
     sb.log_event("backup_serve_deny", None, machine=name)

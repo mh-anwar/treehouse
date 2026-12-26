@@ -4,7 +4,9 @@
     sudo nix --extra-experimental-features 'nix-command flakes' run github:mh-anwar/treehouse#setup
 
   --owner NAME        the owner account (default: the account that ran sudo)
-  --join MACHINE      this machine joins MACHINE's treehouse (same tailnet)
+  --join-code-file F  this machine joins the others with the code in F (- for standard input), made on the main machine
+                      with `box machines add NAME`; it is linked with all of them by itself
+  --join MACHINE      without a code: links to MACHINE only (same tailnet); every other machine is told by hand
   --treehouse URL     flake reference treehouse comes from (default: the newest stable release on GitHub)
   --no-switch         write the files, don't switch (prints what would happen)
   --no-tailscale      don't sign in to Tailscale now
@@ -220,6 +222,14 @@ def join(main, host):
     say(f"this side is set up; ask your agent on {main} to add {settings['BOXES'].split()[-1]}")
 
 
+def join_with_code(code, host):
+    """sharedbox-join.service does the rest, over the restart below. The code goes through a pipe, never a command line."""
+    sh(["systemctl", "start", "treehouse-setup.service"])
+    r = subprocess.run(["/usr/local/sbin/sharedbox-admin", "join-start", "--name", host], input=code + "\n", text=True)
+    if r.returncode != 0:
+        raise SystemExit("Not joined (the reason is above). Once that is solved: box machines join")
+
+
 # ---------- the files ----------
 FLAKE = """{{
   # Written by treehouse-setup. configuration.nix and hardware-configuration.nix are yours, as before;
@@ -294,6 +304,7 @@ def main():
     ap = argparse.ArgumentParser(prog="treehouse-setup")
     ap.add_argument("--owner")
     ap.add_argument("--join")
+    ap.add_argument("--join-code-file")
     ap.add_argument("--treehouse", default=os.environ.get("TREEHOUSE_FLAKE_URL", DEFAULT_URL))
     ap.add_argument("--no-switch", action="store_true")
     ap.add_argument("--no-tailscale", action="store_true")
@@ -301,6 +312,11 @@ def main():
     ap.add_argument("--data-disk", action="append", default=[])
     ap.add_argument("--no-reboot", action="store_true")
     a = ap.parse_args()
+    if a.join and a.join_code_file:
+        ap.error("--join-code-file already says which machines: leave out --join")
+    code = ""
+    if a.join_code_file:
+        code = (sys.stdin if a.join_code_file == "-" else open(a.join_code_file)).readline().strip()
 
     say("checks")
     if os.geteuid() != 0:
@@ -399,13 +415,15 @@ def main():
         if state != "Running":
             say("Tailscale: open the link below to sign this machine in (setup waits)")
             subprocess.run(["tailscale", "up", "--ssh=false", "--qr=false"])
-    if a.join:
+    if code:
+        join_with_code(code, host.lower())
+    elif a.join:
         join(a.join.lower(), host.lower())
     say("done")
     ip = sh(["tailscale", "ip", "-4"]).stdout.strip().splitlines()
     print(f"    dashboard: http://{ip[0] if ip else '<tailscale address>'}:8090/")
     print("    the coding agents are downloading in the background (journalctl -fu treehouse-tools-first)")
-    print("    next: `box invite` for friends" + ("" if a.join else "; on another machine: treehouse-setup --join " + host))
+    print("    next: `box invite` for friends" + ("" if a.join or code else "; for another machine: box machines add NAME, then type its code there"))
     if not a.no_reboot:
         say("restarting once to prove the new boot chain (it comes back by itself; if the new version doesn't "
             "come up healthy, the one before boots instead)")

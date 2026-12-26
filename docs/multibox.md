@@ -175,7 +175,8 @@ key, and the remote script, run with local `sh`, including its exit code and kil
 
 ## What each box needs
 
-1. `BOXES` naming every box (`box friends boxes "NAME=IP NAME=IP"`); optional: `BOX_SPEED=oakbox=0.45` on every box.
+1. `BOXES` naming every box: `box machines add NAME` does it everywhere (docs/joining.md); by hand
+   `box friends boxes "NAME=IP NAME=IP"` on each. Optional: `BOX_SPEED=oakbox=0.45` on every box.
 2. Owner: works with an `ssh oakbox` alias in ~/.ssh/config. Friends: federation ("Accounts across boxes") gives them
    the account and keys on the other box. Until then `box run` runs here for them.
 
@@ -263,6 +264,8 @@ DISK_LOW_FREE_PCT (20) of the disk free, they go after 2 unused days, checked ev
 
 ### Setting it up
 
+`box machines add oakbox` on birchbox, and its code on the new machine: docs/joining.md. By hand, without a code:
+
 1. On the new box: `treehouse-setup --join birchbox` (docs/nixos.md section 2) sets `BOX_ROLE=secondary` and `BOXES`.
 2. On birchbox: add the new box to `BOXES` (`box friends boxes`). The boxes then trust each other's keys on first
    contact ("Key exchange is automatic" below).
@@ -285,7 +288,7 @@ CPU protections are part of the NixOS configuration and need a restart, so those
 ### Risks and limits
 
 - Root on any trusted box can add keys to any friend on the others (rosters contribute keys). All boxes belong to
-  the same owner; `allowed_signers` is the trust list.
+  the same owner; `allowed_signers` is the trust list. How a machine gets into it and out again: docs/joining.md.
 - The owner account on a trusted box can name a key in that box's roster, and the others' security check then doesn't
   report it as new. That account can already sign in to them; any other new key is still reported.
 - T3's linked-environment polling may wake a friend's socket-activated T3 on the other box now and then; watch
@@ -497,7 +500,8 @@ Each box serves its public roster-signing key at `/api/peer/key` to the boxes in
 On its first `fed-sync`, a box pins the key of every BOXES peer it doesn't trust yet (trust on first contact
 over Tailscale, which authenticates which machine owns an IP). Pinned keys are never replaced automatically; a
 changed key is logged in `fed-status` and needs `sharedbox-admin fed-trust '<line>'` by hand. The manual
-fed-key / fed-trust steps above are only needed for that case. Still set `BOX_ROLE=secondary` on secondaries.
+fed-key / fed-trust steps above are only needed for that case. A machine that joined with a code never pins this way: every
+key comes from the main machine's signed list (docs/joining.md). Still set `BOX_ROLE=secondary` on secondaries.
 
 ### Moving the main role (`box machines main NAME`)
 Flipping `BOX_ROLE` by hand on two machines is not enough: the roster has no emails (the public front door matches
@@ -622,7 +626,8 @@ NAME` (`box machines main NAME` for the owner), run on the primary:
    roster is no newer than `at`, so a rogue `from` claim can't hide a live primary. `plan_accounts` gets the peers'
    rosters and turns a copy whose `home_box` is the old primary into a `rehome` (registry and passwd comment) only
    when the old primary's own roster says it handed the role to the upstream primary (ids must match). Two primaries
-   that neither supersedes: no secondary follows either; fed-sync logs it once, `fed-status` and `box machines`
+   that neither supersedes: a secondary goes on following the one it followed before, or neither when it knows none (docs/joining.md,
+   "Whom a machine follows"); fed-sync logs it once, `fed-status` and `box machines`
    show it.
 Undo: `box machines main OLD` on NAME. Restoring the `handover-backup-*` files by hand only changes one machine;
 every third machine's copies already point at NAME and won't move back.

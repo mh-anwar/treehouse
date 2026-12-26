@@ -17,6 +17,7 @@ from sbadminpower import power_action
 from sbadminproblems import problems_action
 from sbadminsuccessor import successor_action
 from sbadminmain import machines_action
+from sbadminjoin import joining_action
 from sbadminsync import t3_relink
 
 OWNER_FRIEND_ACTIONS = ("friend-suspend", "friend-resume", "friend-remove", "invite-revoke", "hackathon-preview")
@@ -201,7 +202,8 @@ def friends_action(cfg, by, req):
         if act == "backup":  # `box backup`: backups to another machine, or keeping other machines' backups here
             return backup_action(req, by)
         if act == "machines":  # `box machines [main NAME]`
-            return machines_action(cfg, by, req)
+            res = joining_action(cfg, by, req)
+            return machines_action(cfg, by, req) if res is None else res
         if act == "maintenance":  # `box maintenance [on|off]`
             return maintenance_action(req, by)
         if act == "tune-service":
@@ -230,7 +232,8 @@ def boxes_set(value, by):
     sb.set_config({"BOXES": line})
     sb.log_event("boxes_set", by, boxes=line)
     return {"ok": True, "boxes": parsed,
-            "message": f"BOXES={line}. The dashboard shows them within a minute. Put the same line on every machine."
+            "message": f"BOXES={line}. The dashboard shows them within a minute. Put the same line on every machine. "
+                       "(box machines add NAME links a new machine by itself, everywhere.)"
             if line else "BOXES cleared: the dashboard no longer shows other machines."}
 
 

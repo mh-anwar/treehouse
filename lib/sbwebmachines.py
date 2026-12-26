@@ -16,6 +16,7 @@ import sbbackupauto
 import sbcommon as sb
 import sbcheckq
 import sbdistro
+import sbfed
 import sbpower
 import sbrunning
 import sbwebcore as core
@@ -222,10 +223,117 @@ def handover_body(ip, hid):
     return body if to and sb.boxes(CFG).get(to) == ip else None
 
 
+_conf_seen = [0]
+
+
 def peer_allowed(ip):
+    """May this address read what the machines tell each other? BOXES is read again when its file changed: a machine that was just
+    added asks within the same second, and one that was just removed is out at once."""
     ip = plain_ip(ip)
+    if ip in ("127.0.0.1", "::1") or ip == core.SELF_IP:
+        return True
+    try:
+        changed = os.stat(sb.CONF_PATH).st_mtime_ns
+    except OSError:
+        changed = 0
+    if changed != _conf_seen[0]:
+        now = set(sb.boxes(sb.load_config()).values())
+        with peers_lock:
+            _conf_seen[0] = changed
+            PEER_IPS.clear()
+            PEER_IPS.update(now)
     with peers_lock:
-        return ip in ("127.0.0.1", "::1") or ip == core.SELF_IP or ip in PEER_IPS
+        return ip in PEER_IPS
+
+
+# ---------- adding and removing machines (lib/sbadminjoin.py; root writes the view, the owner Machines tab shows it) ----------
+
+JOINS_VIEW = os.path.join(sb.STATE_DIR, "fed", "joins-view.json")
+JOINS_SHOW_S = 86400      # a machine that joined completely, or a code that ended, stays on the tab this long
+
+
+def joins_view():
+    v = sb.read_json(JOINS_VIEW, {}) or {}
+    return v if isinstance(v, dict) else {}
+
+
+def is_main():
+    """Only the main machine adds and removes others."""
+    try:
+        return sbfed.role(sb.load_config(), sb.STATE_DIR, here_name()) == "primary"
+    except (OSError, ValueError):
+        return False
+
+
+def joins_waiting():
+    """Could a new machine join right now? If not, /api/peer/join isn't there."""
+    return joins_view().get("open") is True
+
+
+JOIN_DOT = {"joined": "ok", "incomplete": "warn", "expired": "mut", "cancelled": "mut", "removed": "mut"}
+
+
+def join_rows(btn, now):
+    """New machines on their way, and what is left of removed ones."""
+    e, out, v = html.escape, [], joins_view()
+    for j in v.get("joining") or []:
+        name, state = str(j.get("name") or ""), str(j.get("state") or "")
+        if state in ("joined", "expired", "cancelled", "removed") and now - float(j.get("ended") or 0) > JOINS_SHOW_S:
+            continue
+        mark = "<span class='spin'></span>" if j.get("waiting") else f"<span class='dot {JOIN_DOT.get(state, 'warn')}'></span>"
+        until = f" The code works until {time.strftime('%a %H:%M %Z', time.localtime(j['expires']))}." if j.get("expires") else ""
+        steps = "".join(f"<li>{e(str(s.get('text') or ''))}</li>" for s in j.get("steps") or [])
+        lack = "".join(f"<li>{e(str(m.get('text') or ''))}" + (f" {e(str(m['fix']))}" if m.get("fix") else "") + "</li>"
+                       for m in j.get("missing") or [])
+        warn = "".join(f"<p><span class='dot warn'></span>{e(str(w))}</p>" for w in j.get("warnings") or [])
+        off = btn("machines", "Cancel the code", name, extra="<input type='hidden' name='op' value='cancel'>", small=True,
+                  primary=False) if state in ("open", "installing") else ""
+        out.append(f"<div class='jn'><p>{mark}{e(str(j.get('message') or '')).replace(e(name), f'<b>{e(name)}</b>', 1)}{until}</p>{warn}"
+                   + (f"<p class='sub'>Still missing:</p><ul class='sub'>{lack}</ul>" if lack else "")
+                   + (f"<details><summary>What happened so far</summary><ul class='sub'>{steps}</ul></details>" if steps else "") + off + "</div>")
+    for r in v.get("removed") or []:
+        if now - float(r.get("at") or 0) > 7 * JOINS_SHOW_S:
+            continue
+        on = [str(x) for x in r.get("still_listed_on") or []]
+        left = "".join(f"<li>{e(str(x))}</li>" for x in r.get("left") or [])
+        wait = f" {e(', '.join(on))} still {'lists' if len(on) == 1 else 'list'} it, until back on and up to date." if on else ""
+        out.append(f"<div class='jn'><p><span class='dot {'warn' if on else 'mut'}'></span><b>{e(str(r.get('name')))}</b> was removed.{wait}</p>"
+                   + (f"<details><summary>What removing it can't take back</summary><ul class='sub'>{left}</ul></details>" if left else "") + "</div>")
+    return "".join(out)
+
+
+def add_machine_card(btn):
+    """Owner, on the main machine: "Add a machine", and how far the new ones are."""
+    if not is_main():
+        return ("<div class='card' style='margin-top:12px'><h3>Add a machine</h3><p class='sub'>Machines are added on the main machine's "
+                "dashboard.</p></div>")
+    form = btn("machines", "Make a code", "", extra=(
+        "<input type='hidden' name='op' value='add'>"
+        "<label>Name for the new machine <input name='name' required maxlength='31' pattern='[A-Za-z][A-Za-z0-9\\-]*' "
+        "autocapitalize='none' autocomplete='off' spellcheck='false'></label>"
+        "<label class='ck'><input type='checkbox' name='owner_ssh' value='1'> Let my own account sign in from it on my other machines. "
+        "Your agents there can then use the others too; leave it off for a machine other people can get at.</label>"), attrs=" class='jf'")
+    return (f"<div class='card' style='margin-top:12px'><h3>Add a machine</h3>{join_rows(btn, time.time())}"
+            "<p class='sub'>You get a code. Start the new computer from the treehouse stick and type it in when it asks, or give it to your "
+            f"agent. The new machine then links with all the others by itself.</p>{form}</div>")
+
+
+def machine_added_card(res):
+    """The code, shown this once."""
+    e, name = html.escape, str(res.get("name") or "")
+    until = time.strftime("%a %H:%M %Z", time.localtime(float(res.get("expires") or 0)))
+    return (f"<div class='cfb' style='margin-bottom:16px'><p><b>The code for {e(name)}</b></p><p><code class='jc'>{e(str(res.get('code') or ''))}</code></p>"
+            f"<p>Type it on the new computer when the treehouse stick asks for it. It works once, for the name {e(name)}, until {e(until)}, and "
+            "isn't shown again. Whoever has it can add a computer to your machines, so don't send it to anyone.</p></div>")
+
+
+def machine_remove_card(res, btn):
+    """Remove, second step: what it means, then the button."""
+    e, box = html.escape, str(res.get("box") or "")
+    lines = "".join(f"<p><span class='dot warn'></span>{e(str(w))}</p>" for w in res.get("warnings") or [])
+    return (f"<div class='cfb' style='margin-bottom:16px'><p><b>Remove {e(box)}?</b></p>{lines}<div class='cfa'>"
+            + btn("machines", f"Remove {box}", box, extra="<input type='hidden' name='op' value='remove'>", small=True, danger=True)
+            + "<a href='?tab=machines#machines' class='cfx'>Cancel</a></div></div>")
 
 
 def next_restart():
@@ -448,7 +556,7 @@ def machines_section(owner=False, allowed=None, names=None, links=None, btn=None
     rows = machine_rows(allowed)
     power = sbpower.read_power(os.path.join(sb.STATE_DIR, sbpower.POWER_REL))
     rows.sort(key=lambda r: not machine_trouble(r[0], r[3], r[4], power))  # stable: this machine stays first otherwise
-    cards = []
+    cards, main_here = [], bool(owner and btn) and is_main()
     for name, ip, here, d, st in rows:
         off_note = ""
         if st["state"] == "online":
@@ -530,17 +638,20 @@ def machines_section(owner=False, allowed=None, names=None, links=None, btn=None
             lk = []
         lk = "".join(f"<div class='mf sub'><span class='dot warn'></span>{e(x)}</div>" for x in lk)
         pw = power_controls(btn, name, here, st["state"], power) if owner and btn else ""
+        if owner and btn and not here and main_here:
+            pw += "<div class='mf sub'>" + btn("machines", "Remove this machine", name, small=True, primary=False, link=True, what=name,
+                                           extra="<input type='hidden' name='op' value='remove-ask'>") + "</div>"
         cards.append(f'<div class="mach card"><div class="mh"><h3>{e(name)}</h3><div class="mst">{state}</div></div>'
                      f'{off_note}{body}{extra}{lk}{pw}</div>')
     intro = " ".join(x for x in (
         "" if owner else "The machines your account is on. Your files stay on the machine they're on.", most_room(rows)) if x)
-    succ = ""
+    succ = add_machine_card(btn) if owner and btn else ""
     if owner and len(BOX_LIST) >= 2:
         mode = str(CFG.get("SUCCESSOR_MODE") or "off").strip().lower()
         copies = str(CFG.get("SUCCESSOR_COPIES") or "off").strip().lower()
         pill = "ok" if mode == "active" else "warn" if mode == "watch" else "mut"
         label = {"active": "On", "watch": "Watch only", "off": "Off"}.get(mode, mode)
-        succ = (f"<div class='card' style='margin-top:12px'><h3>Successor rule "
+        succ += (f"<div class='card' style='margin-top:12px'><h3>Successor rule "
                 f"<span class='pill {pill}'>{html.escape(label)}</span></h3>"
                 f"<p class='sub'>Automatic failover of the main role if the main machine stops answering. "
                 f"Chat and project copies are {'on' if copies == 'on' else 'off (chats stay on their own machine)'}.</p></div>")

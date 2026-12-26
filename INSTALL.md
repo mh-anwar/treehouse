@@ -73,7 +73,8 @@ sudo nix --extra-experimental-features 'nix-command flakes' run github:mh-anwar/
 It checks the machine, writes `/etc/nixos/{flake.nix,treehouse.nix,treehouse-packages.json}` beside the existing
 configuration, switches, prints a Tailscale sign-in link and restarts once. Run it in the background and send the
 owner **only that link** to open and approve. If `/etc/nixos` already is a flake, it prints the lines to add instead.
-What each step does, and joining a second machine (`--join NAME`): [docs/nixos.md](docs/nixos.md) section 2.
+What each step does, and joining other machines (`box machines add NAME` on the main one, its code in `--join-code-file FILE` here):
+[docs/nixos.md](docs/nixos.md) section 2, [docs/joining.md](docs/joining.md).
 
 Tell the owner what will change in 5-8 plain bullets before you run it. Mention the parts that matter on a machine
 already in use: the janitor archives git projects untouched for 20 days in *friends'* homes, and only once they're

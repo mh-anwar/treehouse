@@ -136,6 +136,9 @@ def successor_setup(cfg, req, by, me, boxes):
     except Exception as e:  # noqa: BLE001 - CFError and network errors carry a readable text
         return {"ok": False, "error": str(e).splitlines()[0][:300]}
     sb.set_config({"SUCCESSOR_WITNESS": url})
+    import sbjoin
+    os.makedirs(os.path.dirname(CONF_PATH), mode=0o700, exist_ok=True)     # whom it knows: a machine added later is missing there
+    sb.write_json(os.path.join(os.path.dirname(CONF_PATH), "registered.json"), {n: sbjoin.short(k) for n, k in keys.items()}, mode=0o600)
     sb.log_event("successor_setup", by, machines=", ".join(names))
     return {"ok": True, "witness": url, "message": f"The referee knows {len(names)} machines: {', '.join(names)}. Nothing is "
                                                    "turned on. Next: box successor watch"}

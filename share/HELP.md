@@ -186,7 +186,7 @@ shallow 5 s / 18 MB.
   336) it lasts exactly that long, even if NAME rejoins briefly in between. `off` works from any machine, whichever
   one set the mark. When the mark ends while the machine is still away, it gets the usual 40 minutes before an alert.
 - The machines know each other by their Tailscale address in the machine list. A reinstalled machine that signs in
-  to Tailscale anew usually gets a new one: update the list on every machine (`box friends boxes "NAME=IP ..."`), or
+  to Tailscale anew usually gets a new one: add it again with `box machines add NAME --replace` (`box help joining`), or
   it looks offline for good.
 - Recovery SSH (RECOVERY_SSH=on): a second SSH server on its own port and config that only the other machines'
   root-held recovery keys can use, from their addresses, also when Tailscale is down (LAN, link-local IPv6).
@@ -374,8 +374,8 @@ Only on the owner accounts; the machine does the work, no sudo. Add `--json` to 
 - `box limits disk N`: the owner account's disk budget (whole GB), only what their agents are told to stay within.
   Friends get the machine's standard limits; the owner changes those on the machine itself.
 - `box friends issues [--days N]`: what everyone's agents logged with `box issue`, most widespread first.
-- `box friends boxes "NAME=IP NAME=IP"`: the linked machines (Tailscale IPs, this one included), shown
-  in everyone's Machines tab. Run the same line on every machine; `box friends boxes` shows it.
+- `box friends boxes` shows the linked machines. `box machines add NAME` links a new one everywhere (`box help joining`); to
+  set the list by hand, run `box friends boxes "NAME=IP NAME=IP"` (Tailscale IPs, this one included) with the same line on every machine.
 - `box friends relink NAME [MACHINE]`: link NAME's T3 with their T3 on their other machines (or one) now, skipping
   the wait after failed tries; only their T3 links change.
 - `box friends update`: install the newest treehouse on this machine now (the Settings tab's button does the same).
@@ -549,6 +549,7 @@ agents. `box hackathon on` runs the check once and prints its summary.
 
 @@ machines
 The linked machines (this one is {host}). {machines}
+Adding or removing one: `box help joining`.
 Each machine has its own memory, disk and files. Before moving work, look at them: `box boxes` shows each one's
 cores, load, free memory and whether you can sign in there. Move a job to another machine only when all hold:
 1. {host} is contended: load is above about three quarters of its cores, or you're near your own limits.
@@ -587,7 +588,8 @@ spawn_agent) always run here; send their heavy commands elsewhere with `box run`
 Changing the main machine (owner only). One machine is the main one: invites and sign-ups happen there, it keeps
 the friends' full account records (with the emails the public site signs them in by), the group servers, the
 shared skills and open invites, and it alone runs the agent that fixes treehouse crashes. `box machines` (for the
-owner) ends with which machine is the main one, and warns when two say they are: then the others follow neither.
+owner) ends with which machine is the main one, and warns when two say they are: the others go on
+following the one they followed before.
 `box machines main NAME`, run on the main machine, moves the role to NAME:
 1. It checks that NAME answers, is a secondary that follows this machine, runs the same treehouse version
    (`--force` skips only this check) and already has a copy of every active friend's account, from this machine,
@@ -639,6 +641,29 @@ which is safe; it moves them as soon as the old machine is back. To undo, run `b
 only clean way back. Restoring the backups by hand leaves every other machine's copies pointing at NAME.
 When the owner account on a machine changes to another account that exists there, the old owner T3 gives up the
 owner T3 port by itself at the next tick (its data is kept).
+
+@@ joining
+Owner only, on the main machine: adding and removing machines. The new machine does the work itself.
+- `box machines add NAME [--hours N] --json`: a code for one new machine of that name; it works once, for 4 hours (at most 72).
+  The answer is the only place it is shown. Whoever has it can add a computer that then reaches all the others, so keep it out of
+  logs, messages and command lines, and never put it in a file that stays. Ask the person whether their own account should also be able to sign
+  in from the new machine on the others (`--owner-ssh`): their agents there need it to use the other machines; leave it off when
+  others can get at that computer. `--replace`: a machine of that name was set up again.
+- Give the code to the new machine:
+  - at the treehouse stick, the person types it when the installer asks;
+  - a stick that asks nothing: `nix run github:mh-anwar/treehouse#usb-auto -- --host NAME --join-code-file FILE ...` (`--help` for the rest);
+  - a computer that runs NixOS: `treehouse-setup --join-code-file FILE` (`-` reads standard input);
+  - a treehouse machine that stands alone: `box machines join` there, with the code on standard input.
+- `box machines joining NAME --follow [--json]` says each step until it is done. Exit code 0: linked with every machine, nothing missing. 3: it
+  joined, but something is missing, and the lines say what; tell the person exactly that, not that it worked. 1: it didn't join.
+  A machine that is off links by itself when it is back. `box machines check [NAME]` looks again at any time.
+- `box machines cancel NAME` ends a code nobody used. When another computer tried the same code afterwards, ask the person at once which address is
+  theirs; if the one that joined isn't, remove it.
+- `box machines remove NAME`: without `--yes` it only says what that means; show the person, and with their yes run it with `--yes`. It then
+  leaves every list, its keys and T3 links go on every machine, and it is told. Pass on the "Left to do" lines (its Tailscale entry, sign-ins that
+  were copied to it, backups it kept). Its own files stay on it.
+- `box machines owner-ssh NAME on|off` changes that choice later. `box machines follow NAME`, on a machine that isn't the main one: takes its list of
+  machines from NAME now; only when the old main machine is gone for good and can't say so itself.
 
 @@ power
 Owner only: turning the machines on and off from another one. Treehouse never turns a machine off by itself.

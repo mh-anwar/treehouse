@@ -21,6 +21,7 @@ from sbadminaccounts import FriendError, add_to_shared, friend_resume, friend_su
 from sbadminpower import power_ask
 
 FED_ROSTER = os.path.join(sb.STATE_DIR, sbfed.ROSTER_REL)
+MACHINES_BOOK = os.path.join(sb.STATE_DIR, "fed", "machines.json")     # lib/sbadminjoin.py
 FED_DRIFT = os.path.join(sb.STATE_DIR, "fed", "settings-drift.json")   # what fed-status and the health check show
 
 
@@ -64,6 +65,38 @@ def fed_key(cfg, a=None):
     print(line)
 
 
+def signers_keys():
+    """{machine: public key} trusted here (allowed_signers)."""
+    out = {}
+    try:
+        with open(FED_SIGNERS) as f:
+            for ln in f:
+                m = re.match(r"(\S+) .*?((?:ssh-|ecdsa-|sk-)\S+ [A-Za-z0-9+/=]+)", ln)
+                if m and not ln.startswith("#"):
+                    out[m[1]] = m[2]
+    except OSError:
+        pass
+    return out
+
+
+def signers_edit(add=None, drop=(), keep=None, fn=None):
+    """Change allowed_signers, one writer at a time. add: {machine: key}, in place of what was trusted for that name; drop:
+    names no longer trusted; keep: only these stay (before add); fn: any other rewrite of the text."""
+    with sb.file_lock(FED_SIGNERS + ".lock", wait=60):
+        try:
+            with open(FED_SIGNERS) as f:
+                old = f.read()
+        except OSError:
+            old = ""
+        new = fn(old) if fn else old
+        gone = set(drop) | set(add or {})
+        rows = [ln for ln in new.splitlines() if ln.strip() and ln.split()[0] not in gone and (keep is None or ln.split()[0] in keep)]
+        rows += [ln for ln in (sbfed.signer_line(n, k) for n, k in (add or {}).items()) if ln]
+        new = "".join(ln + "\n" for ln in rows)
+        if new != old:
+            sbfed.write_private(FED_SIGNERS, new, mode=0o600)
+
+
 def fed_trust(cfg, a):
     parts = (a.line or "").split(None, 1)
     m = re.search(r"((?:ssh-|ecdsa-|sk-)\S+ [A-Za-z0-9+/=]+)", a.line or "")
@@ -74,8 +107,7 @@ def fed_trust(cfg, a):
     if name not in sb.boxes(cfg):
         die(f"{name} isn't in BOXES on this machine; add it first: box friends boxes \"NAME=IP ...\"")
     fed_init(cfg)
-    keep = [ln for ln in open(FED_SIGNERS).read().splitlines() if ln.strip() and ln.split()[0] != name]
-    sbfed.write_private(FED_SIGNERS, "\n".join(keep + [line]) + "\n", mode=0o600)
+    signers_edit(add={name: m.group(1)})
     sb.log_event("fed_trust", None, box=name)
     print(f"trusting {name}'s roster")
 
@@ -85,6 +117,8 @@ def fed_autotrust(cfg, boxes, me, st):
     (WireGuard already authenticates which machine owns that IP). Pinned keys are never replaced automatically:
     a changed key is logged and needs `sharedbox-admin fed-trust` by hand."""
     have = {ln.split()[0] for ln in open(FED_SIGNERS).read().splitlines() if ln.strip()}
+    if (sb.read_json(MACHINES_BOOK, {}) or {}).get("joined"):
+        return  # this machine joined with a code: every key comes from the main machine's signed list (lib/sbadminjoin.py)
     for name, ip in boxes.items():
         if name == me or name in have:
             continue
@@ -92,8 +126,7 @@ def fed_autotrust(cfg, boxes, me, st):
         line = sbfed.signer_line(name, key or "")
         if not line:
             continue  # not reachable yet or an older version: try again next sync
-        with open(FED_SIGNERS, "a") as f:
-            f.write(line + "\n")
+        signers_edit(add={name: key})
         sb.log_event("fed_trust", None, box=name, how="first contact")
         fed_log(st, f"trusting {name}'s roster (first contact, key {sbfed.key_id(key)[:60]}...)")
 
@@ -113,15 +146,41 @@ def user_json(pw, args, payload=None, timeout=120):
         return {"ok": False, "error": f"{type(ex).__name__}"}
 
 
+def half_made(home_box, uids, registered):
+    """Copies from `home_box` that a crash left between useradd and the registry: {name, "gid:N"} whose name, number and comment
+    are the copy's own. Without this they'd count as someone else's account for ever."""
+    out = set()
+    for name, uid in uids.items():
+        if name in registered:
+            continue
+        try:
+            p = pwd.getpwnam(name)
+            ours = p.pw_uid == uid and p.pw_gecos == f"sharedbox copy from {home_box}"
+        except KeyError:
+            p, ours = None, True
+        try:
+            group = grp.getgrgid(uid).gr_name == name
+        except KeyError:
+            group = False
+        if ours and p:
+            out.add(name)
+        if ours and group:
+            out.add(f"gid:{uid}")
+    return out
+
+
 def mirror_create(cfg, name, uid, home_box):
     """A copy of the primary's account: same name, uid = gid, groups, shell, limits, port block. No key yet
     (fed-sync writes the managed authorized_keys block next)."""
     lo, hi = sb.cfg_int(cfg, "FRIEND_UID_MIN"), sb.cfg_int(cfg, "FRIEND_UID_MAX")
     if not lo <= uid <= hi:
         raise FriendError(f"uid {uid} outside the friends' range")
-    run(["groupadd", "--gid", str(uid), name])
-    run(["useradd", "--create-home", "--uid", str(uid), "--gid", str(uid), "--groups", cfg["FRIENDS_GROUP"],
-         "--shell", sb.bash_path(), "--comment", f"sharedbox copy from {home_box}", "-K", "HOME_MODE=0700", name])
+    half = half_made(home_box, {name: uid}, {})      # stopped between these steps before: go on from there
+    if f"gid:{uid}" not in half:
+        run(["groupadd", "--gid", str(uid), name])
+    if name not in half:
+        run(["useradd", "--create-home", "--uid", str(uid), "--gid", str(uid), "--groups", cfg["FRIENDS_GROUP"],
+             "--shell", sb.bash_path(), "--comment", f"sharedbox copy from {home_box}", "-K", "HOME_MODE=0700", name])
     run(["usermod", "-p", "*", name])
     add_to_shared(cfg, name)
     pw = pwd.getpwnam(name)
@@ -150,6 +209,10 @@ def fed_apply_accounts(cfg, st, doc, peers=None):
     passwd = {p.pw_name: p.pw_uid for p in pwd.getpwall()}
     passwd.update({f"gid:{g.gr_gid}": g.gr_name for g in grp.getgrall()})
     lo, hi = sb.cfg_int(cfg, "FRIEND_UID_MIN"), sb.cfg_int(cfg, "FRIEND_UID_MAX")
+    uids = {n: u["uid"] for n, u in doc["users"].items() if sbfed.NAME_RE.fullmatch(n) and isinstance(u, dict)
+            and isinstance(u.get("uid"), int) and lo <= u["uid"] <= hi}
+    for k in half_made(doc["box"], uids, local):
+        passwd.pop(k, None)
     for action, name, detail in sbfed.plan_accounts(doc, local, passwd, lo, hi, peers):
         try:
             if action == "rehome":  # its home machine handed the main role to doc's machine

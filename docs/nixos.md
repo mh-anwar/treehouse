@@ -100,8 +100,10 @@ and clicks one Tailscale sign-in link. That's all. An agent can run the same com
    boot chain, watchdog and health gate are proven while the person is still around, not at the first
    unattended restart.
 
-**Another machine** joins with `setup --join NAME` (NAME: the main machine's name on the tailnet). After the
-Tailscale sign-in that writes `BOX_ROLE=secondary` and `BOXES` (names with their Tailscale addresses) into
+**Another machine** joins with a code: `box machines add NAME` on the main machine shows it, and
+`setup --join-code-file FILE` here (`-` reads it from standard input) links this machine with all the others by itself
+([joining.md](joining.md)). Without a code, `setup --join NAME` (NAME: the main machine's name on the tailnet) links to the main
+machine only: after the Tailscale sign-in that writes `BOX_ROLE=secondary` and `BOXES` (names with their Tailscale addresses) into
 `sharedbox.conf` here. The main machine adds the new one to its own `BOXES` (`box` on the main
 machine, or its dashboard); from then on treehouse's existing federation takes over: each machine pins the
 other's signing key on first contact over Tailscale and mirrors friends' accounts with the same uids. Same
@@ -118,8 +120,9 @@ The stick starts `treehouse-install` (`nix/tools/treehouse-install`) on the scre
 1. **Questions, all before anything is written**: Wi-Fi when there is no cable; the drive (SATA first, each with its
    size, model, serial number and what is on it; never the stick itself); names for the machine and the admin
    account, a password; SSH keys from a GitHub account; whether agents may use full control without the password;
-   time zone; the main machine to join, if any; the Tailscale sign-in, as a code to scan. Then a summary, and the
-   word ERASE.
+   time zone; the code from the main machine, if there is one (its Machines tab, Add a machine; a machine's name works too, and
+   links to that one only); the Tailscale sign-in, as a code to scan. The code is tried right away, so a wrong one is asked
+   for again. Then a summary, and the word ERASE.
 2. **The drive**: GPT, a 2 GB EFI partition, the rest ext4. Old LVM or RAID on that drive is let go first. No other
    drive is written to; filesystems labelled `data*` are mounted, as in setup.
 3. **The system**: `/etc/nixos` as setup writes it (`treehouse.nix` comes from the same code), locked to the newest
@@ -138,6 +141,9 @@ NVMe; never a USB one), shows for a minute what it will erase, installs and rest
   machine, erases nothing. An installation that was cut off doesn't count as one.
 - `--like-this-machine` copies the shared settings of the machine it is made on (limits, updates, who may join, CPU protections, ...: `SHARED_SETTINGS` in
   `lib/sbfed.py`). Without it the new machine starts with treehouse's defaults.
+- `--join-code-file` takes a code from `box machines add NAME --hours 24 --json`: the machine then joins all the others by itself at its
+  first start. A code that isn't accepted stops the installation before anything is erased. Whoever holds such a stick can add a
+  computer until the code is used or ends, so make it just before use; `box machines cancel NAME` ends it.
 - The account has no password (SSH keys and Tailscale only). The image can hold a one-time Tailscale key and a Wi-Fi password:
   it is made outside the Nix store, readable by its owner only. `--join` needs a one-time key. If sign-in fails, a named
   machine is unknown or the target drive has no unique serial number, the unattended installer stops before erasing it.

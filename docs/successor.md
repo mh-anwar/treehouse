@@ -62,7 +62,7 @@ Run it on the main machine. It turns nothing on:
    every reply must carry that key's signature. A different key at the same address is refused, never replaced.
 3. Registers every linked machine by its code and roster key, with a one-time password that is removed again.
 
-Run it again after linking another machine. The main machine's signed roster carries the witness's address and key, so the
+Run it again after linking another machine; until then `box machines check` names it as missing. The main machine's signed roster carries the witness's address and key, so the
 others trust the same one within minutes.
 
 **What the witness knows:** codes, which code is the main machine, counters and times. `/health` is public and only says whether

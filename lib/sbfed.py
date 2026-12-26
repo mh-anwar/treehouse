@@ -179,7 +179,7 @@ def own_keys(authorized_text):
 
 def build_roster(box, box_role, users, serial, now, host_key="", power=None, holds=None,
                  handover=None, public=False, record=None, record_sha="", recovery=None, maintenance=None,
-                 maintenance_for=None, nix=None, settings=None, witness=None, owner_keys=None):
+                 maintenance_for=None, nix=None, settings=None, witness=None, owner_keys=None, machines=None):
     """users: {name: {uid, status, home, limits, keys}}. Keys are cleaned here; bad entries dropped.
     power: this machine's wired ports and LANs (sbpower.self_report), so the others can turn it on after it's off;
     holds: {box: {at, by}} machines turned off on purpose, so a machine that was off at the time learns it too.
@@ -199,7 +199,9 @@ def build_roster(box, box_role, users, serial, now, host_key="", power=None, hol
     witness: on the main machine, the outside witness the others use too (sbwitness.clean_offer).
     settings: on the main machine, the shared settings the others compare theirs with (shared_settings).
     owner_keys: fingerprints of the owner account's SSH keys here (account_key_prints), so the security check on the others
-    knows them. They authorize nothing, and no key or comment is in them: every account can read a roster."""
+    knows them. They authorize nothing, and no key or comment is in them: every account can read a roster.
+    machines: what lib/sbjoin.py needs: the main machine's `list` of machines, or whom this one takes it from (`list_from`); `links`
+    (whose key it trusts, and when it last read their roster); `differs`; `backup_on`; `owner_ssh`. The readers check each."""
     out = {}
     for name, u in sorted(users.items()):
         if not NAME_RE.fullmatch(name) or not isinstance(u.get("uid"), int):
@@ -249,6 +251,9 @@ def build_roster(box, box_role, users, serial, now, host_key="", power=None, hol
     prints = [k for k in owner_keys or [] if isinstance(k, str) and PRINT_RE.fullmatch(k)][:MAX_KEYS]
     if prints:
         doc["owner_keys"] = prints
+    for k in ("list", "list_from", "links", "differs", "backup_on", "owner_ssh"):
+        if (machines or {}).get(k) is not None:
+            doc[k] = machines[k]
     if public:  # the tunnel id it runs (True when it doesn't know it)
         doc["public"] = public if isinstance(public, str) and re.fullmatch(r"[A-Za-z0-9-]{1,64}", public) else True
     if isinstance(record_sha, str) and re.fullmatch(r"[0-9a-f]{64}", record_sha):
@@ -260,6 +265,10 @@ def build_roster(box, box_role, users, serial, now, host_key="", power=None, hol
 
 def encode(doc):
     return json.dumps(doc, sort_keys=True, separators=(",", ":")).encode()
+
+
+ROSTER_DICTS = ("handover", "holds", "links", "list", "list_from", "maintenance", "maintenance_for", "nix", "owner_ssh", "power", "record",
+                "recovery", "settings", "witness")
 
 
 def check_roster(doc, peer, last_serial, now):
@@ -276,9 +285,13 @@ def check_roster(doc, peer, last_serial, now):
         return False, "older than one already seen (replay?)"
     if doc["ts"] > now + SKEW:
         return False, "from the future (clock?)"
+    if doc["serial"] > (now + SKEW) * 1000:      # milliseconds: a huge one would lock out every later roster of that name
+        return False, "a serial from the future"
     if not isinstance(doc.get("users"), dict):
         return False, "no users"
-    return True, ""
+    ok = all(isinstance(u, dict) and isinstance(u.get("keys") or [], list) and isinstance(u.get("limits") or {}, dict) for u in doc["users"].values()) \
+        and all(isinstance(doc[k], (dict, type(None))) for k in ROSTER_DICTS if k in doc)
+    return (True, "") if ok else (False, "malformed")     # one machine's odd roster must not stop the others' syncs
 
 
 def fresh(doc, now):
