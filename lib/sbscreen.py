@@ -20,10 +20,10 @@ import time
 WIDTH = 78
 KINDS = {       # heading, what it means for the person, colours
     "wait": ("PLEASE WAIT", "Nothing to do. This goes on by itself.", "1;37;44"),
-    "act": ("YOUR TURN", "This goes on once you have done the step below.", "1;30;43"),
+    "act": ("YOUR TURN", "This goes on once you have done the step below.", "30;43"),
     "broken": ("SOMETHING BROKE", "This doesn't go on by itself.", "1;37;41"),
-    "partly": ("READY, BUT SOMETHING IS MISSING", "You can use the machine. Part of it isn't there yet.", "1;30;43"),
-    "ready": ("READY", "The setup is finished.", "1;30;42"),
+    "partly": ("READY, BUT SOMETHING IS MISSING", "You can use the machine. Part of it isn't there yet.", "30;43"),
+    "ready": ("READY", "The setup is finished.", "30;42"),
 }
 STICK, MACHINE = "the USB installer", "an installed machine"
 
