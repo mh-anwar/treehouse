@@ -245,7 +245,9 @@ def look_at(c, a):
     if commit:
         check(out("cat /etc/treehouse/version") == commit.group(1)[:7], "it runs exactly the version that is tested")
     check(out("sudo stat -c %a /etc/sharedbox/wifi/wpa_supplicant.conf") == "600", "the Wi-Fi password is root's alone")
-    check(out(f"sudo grep -rlF {WIFI_PASSWORD} /etc/nixos /var/log /run/treehouse /nix/var 2>/dev/null") == "", "and nowhere else")
+    # written so that it doesn't find itself: sudo puts every command into the log
+    found = out(f"sudo grep -rlE '{WIFI_PASSWORD[:-1]}[{WIFI_PASSWORD[-1]}]' /etc /var/log /var/lib /run/treehouse /home /root 2>/dev/null").split()
+    check(found == ["/etc/sharedbox/wifi/wpa_supplicant.conf"], f"and nowhere else ({', '.join(found)})")
     newer = out("sudo find /etc/ssh /var/lib/treehouse/initrd -name 'ssh_host_*_key' -printf '%T@ %p\\n'").splitlines()
     began = c.states()[0]["updated"]
     check(len(newer) >= 2 and all(float(x.split()[0]) > 1.7e9 for x in newer), f"SSH host keys made for this machine ({len(newer)}, {began})")
