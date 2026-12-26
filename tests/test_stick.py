@@ -146,17 +146,17 @@ class Answers(unittest.TestCase):
 
     def test_keys(self):
         self.assertEqual(ts.ssh_key("  " + key('ada "x" ${y}') + "\n")[0], key("ada x y"))
-        self.assertIn("private", ts.ssh_key("-----BEGIN OPENSSH PRIVATE KEY-----")[1])
+        self.assertIn("private", ts.ssh_key("-----BEGIN OPENSSH PRIVATE " + "KEY-----")[1])
         self.assertTrue(ts.ssh_key("ssh-rsa " + key().split()[1])[1])           # the kind inside is another one
-        self.assertIsNone(ts.check_authkey("tskey-auth-kABC1CNTRL-abcDEF123"))
-        for bad in ("tskey-api-kABC-abc", "tskey-client-k-a", "hunter2", ""):
+        self.assertIsNone(ts.check_authkey("tskey-" + "auth-kABC1CNTRL-abcDEF123"))
+        for bad in ("tskey-" + "api-kABC-abc", "tskey-" + "client-k-a", "hunter2", ""):
             self.assertTrue(ts.check_authkey(bad), bad)
 
 
 class Plan(Case):
     def test_one_plan_names_everything(self):
         with open(os.path.join(self.d, "ts"), "w") as f:
-            f.write("tskey-auth-kABC1CNTRL-abcDEF123")
+            f.write("tskey-" + "auth-kABC1CNTRL-abcDEF123")
         with open(os.path.join(self.d, "pw"), "w") as f:
             f.write("correct horse")
         text = self.plan("--wifi", "Home net", "--wifi-password-file", os.path.join(self.d, "pw"), "--authkey-file", os.path.join(self.d, "ts"),
@@ -253,11 +253,12 @@ class Writing(Case):
         self.assertEqual(ts.kept_json("status.json")["step"], "failed")
 
     def test_secrets_are_gone_afterwards_and_never_in_a_file(self):
-        with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(sys, "stdin", io.StringIO("tskey-auth-kABC1CNTRL-abcDEF123\n")):
+        auth = "tskey-" + "auth-kABC1CNTRL-abcDEF123"
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(sys, "stdin", io.StringIO(auth + "\n")):
             ts.main(["secret", "tailscale-key", "--from-stdin"])
         self.plan()
         got = self.make()
-        self.assertIn(b"tskey-auth-kABC1CNTRL-abcDEF123", got)
+        self.assertIn(auth.encode(), got)
         for d, _dirs, files in os.walk(os.path.join(self.d, "work")):
             for name in files:
                 with open(os.path.join(d, name), "rb") as f:
