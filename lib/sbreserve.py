@@ -267,7 +267,7 @@ def grew(point, homes, owners, user_of, now=None, most=4, timeout=600):
     def records():
         left = b""
         while time.monotonic() < end:
-            chunk = p.stdout.read(1 << 16)
+            chunk = p.stdout.read1(1 << 16)
             if not chunk:
                 return
             *done, left = (left + chunk).split(b"\0")

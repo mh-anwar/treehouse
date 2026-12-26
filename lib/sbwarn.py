@@ -210,7 +210,10 @@ def waiting(proc="/proc"):
                 with open(base + "/status") as f:
                     kv = dict(line.split(":", 1) for line in f if ":" in line)
                 turns = int(kv["voluntary_ctxt_switches"]) + int(kv["nonvoluntary_ctxt_switches"])
-                out[f"{tid}.{rest[19]}"] = [turns, head.partition("(")[2], int(kv["Uid"].split()[0])]
+                name = head.partition("(")[2]
+                if name.startswith("/"):   # started by a path that was cut off: the program's file says more
+                    name = os.path.basename(os.readlink(f"{proc}/{pid}/exe"))
+                out[f"{tid}.{rest[19]}"] = [turns, name, int(kv["Uid"].split()[0])]
             except (OSError, ValueError, KeyError, IndexError):
                 continue
     return out
