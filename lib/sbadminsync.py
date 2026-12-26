@@ -85,11 +85,16 @@ def fed_accounts(cfg, friends):
 
 
 def fed_forget(cfg, st, boxes):
-    """Machines that were removed, and what the accounts here still have of them."""
+    """Machines that were removed, and what the accounts here still have of them. Their open connections go last, once their keys are
+    gone (end of the pass)."""
+    if len(boxes) >= 2 and not forget_waiting():
+        return
     friends = sb.friend_users()
     forget_gone(st, fed_accounts(cfg, friends))
     if len(boxes) < 2 and any(k.startswith("keys:") for k in st["applied"]):
         fed_alone(cfg, st, friends)
+    if len(boxes) < 2:
+        forget_gone(st, fed_accounts(cfg, friends), keys_gone=True)
 
 
 def fed_pull(cfg, st, boxes, me, now):
@@ -255,6 +260,7 @@ def fed_sync_once(cfg, a=None):
     before, boxes = boxes, sb.boxes(cfg)
     if me not in boxes or len(boxes) < 2:
         sb.write_json(FED_STATE, st, mode=0o600)
+        sync_again()     # the last other machine left: the next pass clears what the accounts have of it
         return
     if boxes != before:
         fed_pull(cfg, st, {n: ip for n, ip in boxes.items() if before.get(n) != ip}, me, now)
@@ -295,12 +301,15 @@ def fed_sync_once(cfg, a=None):
             st["linked"][name] = now
             if r.get("notes"):
                 fed_log(st, f"{name}: " + "; ".join(r["notes"])[:300])
+    keys_left = [n for n in local_uids if "keys:" + n not in st["applied"]]
     # the owner isn't in the registry, and their sign-ins and keys are their own: only the T3 links between the machines
     # are kept working (they end after a month, and new sessions can't move over one that has), and which machines answer
     # is noted (box's fed_peers: without it everything that goes to "the other machines" quietly goes nowhere)
     # ("owner-list": a name of its own, so the first pass that notes it runs at the first sync after an update)
     if owner and owner.pw_name not in local_uids:
         fed_owner(st, owner, boxes, me, docs, now, force)
+    if forget_waiting() and not keys_left:
+        forget_gone(st, fed_accounts(cfg, friends), keys_gone=True)
     sb.write_json(FED_STATE, st, mode=0o600)
     joins_publish()     # how far new machines are, for the website
     # 5. which machines may build Nix derivations for each other (lib/sbnixremote.py)

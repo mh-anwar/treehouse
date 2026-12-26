@@ -729,10 +729,11 @@ def forget_waiting():
     return bool(book_load()["forget"])
 
 
-def forget_gone(st, accounts):
+def forget_gone(st, accounts, keys_gone=False):
     """Machines that were removed or replaced, by command or by the main machine's list: every account forgets its T3 link with them
     and ends the sessions they opened here, and their backups are no longer taken. accounts: {name: passwd entry}. A list changed by
-    hand (box friends boxes) ends none of that: it may be a moment's edit."""
+    hand (box friends boxes) ends none of that: it may be a moment's edit. keys_gone: its keys are out of every account now, so what
+    is still open from its address (SSH keeps a connection for reuse) is cut and can't come back."""
     for k, f in list(book_load()["forget"].items()):
         name, done = f["name"], list(f.get("done") or [])
         for a, pw in accounts.items():
@@ -750,7 +751,11 @@ def forget_gone(st, accounts):
                 done.append("backups")             # it never sent any
             except Exception as e:  # noqa: BLE001 - tried again at the next sync
                 print(f"forget {name}: backups: {e!r}", file=sys.stderr)
-        over = {*accounts, "backups"} <= set(done)
+        if keys_gone and "connections" not in done:
+            if f.get("ip"):
+                run(["ss", "-K", "dst", f["ip"]], check=False, capture_output=True)
+            done.append("connections")
+        over = {*accounts, "backups", "connections"} <= set(done)
         with join_lock():
             book = book_load()
             if over or time.time() - float(f.get("at") or 0) > FORGET_TRIES_S:
