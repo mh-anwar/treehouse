@@ -265,6 +265,24 @@ class JanitorBusy(unittest.TestCase):
         self.assertEqual(sorted(plans), ["ada", "bob"])
         self.assertTrue(all(p["only_mirrors"] and p["mirror_keep_days"] == sbweekly.MIRROR_LOW_DAYS for p in plans.values()))
 
+    def test_tmp_leftovers_go_sooner_on_a_low_disk(self):
+        """Owner accounts have a pass of their own: it follows the low disk too. A shorter TMP_TTL_DAYS stays."""
+        from types import SimpleNamespace
+        plans, j = [], self.jan
+
+        def run(_pw, plan, *_a, **_k):
+            plans.append(plan["tmp_ttl_days"])
+            return {"deleted": [], "freed": 0}
+        a = SimpleNamespace(user=None, dry_run=False)
+        cfg = {"CACHE_TTL_DAYS": "30", "TMP_TTL_DAYS": "2"}
+        with mock.patch.object(j.sb, "admin_users", return_value=["ada"]), \
+                mock.patch.object(j.sb, "owner_account", return_value=None), \
+                mock.patch.object(j.pwd, "getpwnam"), mock.patch.object(j, "user_pass", side_effect=run):
+            j.owner_cache_passes(cfg, {}, a, False)
+            j.owner_cache_passes(cfg, {}, a, True)
+        self.assertEqual(plans, [2, 1])
+        self.assertEqual(j.tmp_ttl_days({"TMP_TTL_DAYS": "0"}, True), 0)
+
 
 
 class ReasonsList(unittest.TestCase):
