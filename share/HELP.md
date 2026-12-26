@@ -670,7 +670,7 @@ Owner only: turning the machines on and off from another one. Treehouse never tu
 - A drive that is "Not in use" (for an agent of the owner account). Look at what is on it first: `lsblk -f`, and mount it read-only if it has
   files. Formatting deletes everything on it for good: say in plain words which drive (model, size) and what is on it, and do it
   only after a clear yes to exactly that from the owner. Then `sudo mkfs.ext4 -L data /dev/PARTITION`, add its UUID to
-  `services.treehouse.dataDisks` in /etc/nixos/treehouse.nix (`{ mountPoint = "/data"; uuid = "..."; fsType = "ext4"; }`) and run
+  `services.treehouse.dataDisks` in /etc/nixos/treehouse.nix (`{{ mountPoint = "/data"; uuid = "..."; fsType = "ext4"; }}`) and run
   `sudo treehouse-switch`. A missing drive never stops the machine from starting. treehouse uses it from the next hour on.
 - Leave a drive alone: `SPARE_DRIVES_SKIP=/data` in /etc/sharedbox/sharedbox.conf; `SPARE_DRIVES=off` for all of them.
 @@ records
