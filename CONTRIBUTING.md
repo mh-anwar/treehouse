@@ -61,7 +61,8 @@ so a stable release is what ships; merging to main alone reaches no machine. Two
   moved since the newest release, it runs every VM test on that commit; when they pass, it publishes a GitHub pre-release
   `vX.Y.Z-nightly.YYYYMMDD.N` (X.Y.Z = the next minor after the newest stable), notes listing each pull request.
   Only machines with `UPDATE_FOLLOW=nightly` install nightlies; they test what the next stable will be.
-  `gh workflow run nightly` makes one now.
+  `gh workflow run nightly` makes one now. It also builds the USB installer image and installs a machine from it
+  (`.github/workflows/image.yml`); the release gets exactly the file that passed.
 - **Stable (by hand).** Made by a person when a nightly has run well. Version `vMAJOR.MINOR.PATCH`: major when
   people must notice (a feature removed, a new requirement, settings converted), minor for new features, patch
   for fixes only. Other pre-releases (`v2.1.0-rc1`) are never installed by themselves.
@@ -75,6 +76,8 @@ so a stable release is what ships; merging to main alone reaches no machine. Two
   stable as a draft; rewrite it per the next point, then `gh release create vX.Y.Z --target <that nightly's
   commit> --title "treehouse X.Y.Z" --notes-file NOTES.md`. A pull request body may carry a `## Release note`
   section in plain words; the draft uses it in place of the title.
+  The release then gets its installer image by itself (`release-image.yml`): the one of the nightly made of the same commit, or one that
+  is built and tested first. Until it is there, new sticks use the release before it.
 - Notes are for people, not agents: what's new with measured numbers first, then what changed or was removed and
   what to do about it. Plain words, no commit hashes or config keys.
 - Never move or delete a published tag; a bad release is fixed by the next patch release.

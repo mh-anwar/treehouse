@@ -545,6 +545,14 @@ agents. `box hackathon on` runs the check once and prints its summary.
 - To start a swarm for an idea, the agent runs `box swarm start "<idea>" --who <name>`; teammates' agents run
   `box swarm join --who <name>` as themselves (`box swarm --help`; only on machines that have the swarm harness).
 
+@@ newmachine
+A new machine from an old or empty PC: the user plugs a USB stick (4 GB or more) into {host}, and you do the rest here, no terminal
+for them. `treehouse-stick look --json`, then `treehouse-stick plan ... --like-this-machine --join MAIN`: send the user the whole
+plan. It names every drive that gets erased. Only after their "go" to that plan: `treehouse-stick make --go CODE` in the background,
+`treehouse-stick status`. A name alone is never a yes to erasing. Needs the owner account. The steps, and what they do at the PC:
+https://github.com/mh-anwar/treehouse/blob/main/docs/usb-stick.md
+A photo of a machine's own screen with a code like TH-21: docs/screen-codes.md in the same place; on that machine `treehouse-screen --json`.
+
 @@ machines
 The linked machines (this one is {host}). {machines}
 Each machine has its own memory, disk and files. Before moving work, look at them: `box boxes` shows each one's
