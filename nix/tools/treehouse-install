@@ -229,7 +229,7 @@ def choose_disk():
         disks = list_disks()
         for i, d in enumerate(disks, 1):
             small = "  (too small: 60 GB is the least)" if int(d["size"]) < MIN_BYTES else ""
-            print(f"  {i}. {drive_short(d)}{small}\n     on it now: {contents(d, names=not screen.photographed)}")
+            print(f"  {i}. {drive_short(d)}{small}\n     on it now: {on_it(d)}")
         if not disks:
             print("  No drive found. Check that it is plugged in (data and power).")
         a = input("Number of the drive, or Enter to look again: ").strip()
@@ -296,6 +296,12 @@ def holds_data(d):
     if contents(d) == "empty":
         return not blank(d)
     return on_drive(d) != "unfinished"
+
+
+def on_it(d, names=True):
+    """contents() for a person who decides whether to erase it: "empty" only when it really is."""
+    what = contents(d, names)
+    return "data, but no partitions (wiped, or encrypted as a whole)" if what == "empty" and not blank(d) else what
 
 
 def is_wanted(d, want):
@@ -826,7 +832,7 @@ def main():
 
 def summary(a, version):
     title("Ready")
-    print(f"  Drive:    {drive_short(a['disk'])}\n  On it:    {contents(a['disk'])}\n"
+    print(f"  Drive:    {drive_short(a['disk'])}\n  On it:    {on_it(a['disk'])}\n"
           f"  Machine:  {a['host']}, account {a['owner']}\n  Installs: treehouse {version}\n\n"
           "Everything on that drive will be deleted. The other drives are not touched.")
 
@@ -925,12 +931,19 @@ def find_drive(a):
         if why == "treehouse":
             a["here"] = treehouse_drive(disks)
             return None
-        inside = [f"{drive_short(x)}: {contents(x, names=False)}" for x in disks if x.get("tran") != "usb"]
+        there = [x for x in disks if x.get("tran") != "usb"]
+        inside = [f"{i}. {drive_short(x)}: {on_it(x, names=False)}" for i, x in enumerate(there, 1)]
         if why == "which":
             screen.show("TH-14", drives=inside)
-            d = choose_disk()
-            print(f"\nEverything on {drive_short(d)} will be deleted.")
-            if input("Type ERASE to start, anything else to choose again: ").strip() == "ERASE":
+            n = input("  Number of the drive, or Enter to look again: ").strip()
+            d = there[int(n) - 1] if n.isdigit() and 1 <= int(n) <= len(there) else None
+            if not d:
+                continue
+            if int(d["size"]) < MIN_BYTES:
+                input("  That one is too small: 60 GB is the least. Enter to go on: ")
+                continue
+            print(f"\n  Everything on {drive_short(d)} will be deleted.")
+            if input("  Type ERASE to start, anything else to choose again: ").strip() == "ERASE":
                 a["picked"] = True
                 return d
             continue
@@ -954,7 +967,7 @@ def alone(a):
             if not announced:
                 announced = True
                 for left in range(AUTO_WAIT_S, 0, -10):
-                    screen.show("TH-15", seconds=left, drives=[drive_short(a["disk"]) + ": " + contents(a["disk"], names=False)])
+                    screen.show("TH-15", seconds=left, drives=[drive_short(a["disk"]) + ": " + on_it(a["disk"], names=False)])
                     time.sleep(10)
             same_drive_alone(a)
             install(a, url)

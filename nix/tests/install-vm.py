@@ -180,6 +180,7 @@ def refuse(a):
     try:
         st = c.wait_code(["TH-14"], 10)
         check(st["erased"] is None and len(st["data"]["drives"]) == 2, "two drives with data: it asks, and lists both")
+        check(not any("empty" in d for d in st["data"]["drives"]), "neither is called empty, though they have no partitions")
         time.sleep(90)          # longer than the announcement before an erase
         check(c.states()[-1]["code"] == "TH-14", "it goes on asking")
     finally:

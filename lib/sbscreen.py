@@ -20,7 +20,7 @@ import time
 WIDTH = 78
 KINDS = {       # heading, what it means for the person, colours
     "wait": ("PLEASE WAIT", "Nothing to do. This goes on by itself.", "1;37;44"),
-    "act": ("YOUR TURN", "This goes on once you have done the step below.", "30;43"),
+    "act": ("YOUR TURN", "This goes on once you have done that.", "30;43"),
     "broken": ("SOMETHING BROKE", "This doesn't go on by itself.", "1;37;41"),
     "partly": ("READY, BUT SOMETHING IS MISSING", "You can use the machine. Part of it isn't there yet.", "30;43"),
     "ready": ("READY", "The setup is finished.", "30;42"),
@@ -196,7 +196,7 @@ def render(state, qr="", colour=True):
         para(f"ERASED: {plain(state['erased'])}. No other drive was touched." if state["erased"] else
              "Nothing has been erased.")
         for d in state["data"].get("drives", [])[:8]:
-            para("- " + plain(d))
+            para(plain(d))
     for name, how in state["steps"]:
         out.append(f"  {('[' + how + ']').ljust(11)} {plain(name)}")
     if state["data"].get("written"):

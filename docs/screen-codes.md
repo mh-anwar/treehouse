@@ -9,7 +9,7 @@ same state as data, and the installer keeps its own in `/run/treehouse/installer
 | Kind | Heading | Meaning |
 |---|---|---|
 | wait | PLEASE WAIT | Nothing to do. This goes on by itself. |
-| act | YOUR TURN | This goes on once you have done the step below. |
+| act | YOUR TURN | This goes on once you have done that. |
 | broken | SOMETHING BROKE | This doesn't go on by itself. |
 | partly | READY, BUT SOMETHING IS MISSING | You can use the machine. Part of it isn't there yet. |
 | ready | READY | The setup is finished. |

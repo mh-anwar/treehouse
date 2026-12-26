@@ -112,6 +112,7 @@ class Unattended(unittest.TestCase):
                 f.write(b"someone's files")
                 f.flush()
                 self.assertTrue(ti.holds_data(d))
+                self.assertNotIn("empty", ti.on_it(d))          # nobody erases it because the screen says so
         self.assertTrue(ti.holds_data(disk("gone")))            # can't be read
         with mock.patch.object(ti, "on_drive", return_value="unfinished"):
             self.assertFalse(ti.holds_data(disk("sda", children=[{"fstype": "ext4"}])))
@@ -122,7 +123,7 @@ class Unattended(unittest.TestCase):
         codes, order, wrote = [], [], []
         with mock.patch.object(ti, "list_disks", side_effect=disks), mock.patch.object(ti, "install", side_effect=install) as ins, \
                 mock.patch.object(ti, "holds_treehouse", return_value=taken), mock.patch.object(ti, "connect_alone"), \
-                mock.patch.object(ti, "holds_data", return_value=holds), mock.patch.object(ti, "stick_answers", return_value=notes or {}), \
+                mock.patch.object(ti, "holds_data", return_value=holds), mock.patch.object(ti, "on_it", return_value="ext4"), mock.patch.object(ti, "stick_answers", return_value=notes or {}), \
                 mock.patch.object(ti, "write_answers", side_effect=lambda d: wrote.append(d) or True), \
                 mock.patch.object(ti, "boot_entry", return_value=entry), mock.patch.object(ti, "esp_of", return_value=esp), \
                 mock.patch.dict(os.environ), \
