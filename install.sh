@@ -82,6 +82,7 @@ install_code() {
     do_ install -m 755 "$SRC/lib/sharedbox-nix-hook" "$LIB/sharedbox-nix-hook"    # NixOS: nix/parts/builders.nix
     do_ install -m 644 "$SRC/share/AGENTS.md" "$SHARE/AGENTS.md"
     do_ install -m 644 "$SRC/share/HELP.md" "$SHARE/HELP.md"
+    do_ install -m 644 "$SRC/share/update-floor" "$SHARE/update-floor"   # sharedbox-update: how far back a machine may go
     # remote recovery (docs/recovery.md): what another machine's login over recovery SSH runs
     do_ rm -rf "$SHARE/recovery"
     do_ cp -r "$SRC/share/recovery" "$SHARE/recovery"

@@ -85,6 +85,17 @@ Use the glossary in [docs/glossary.md](docs/glossary.md) (generated from `GLOSSA
 page, `box` message, help topic and agent rule. `tests/test_ui_lint.py` fails on internal names (config keys,
 `sudo` commands, "sharedbox", "provisioner") in user-facing text.
 
+## Withdrawing a release
+
+When the next patch release takes longer than the damage allows: `python3 .github/release.py withdraw nixos-vX.Y.Z "One
+sentence that says why."` prints what machines will do, and with `--publish` does it, for good. Machines that don't have
+the release skip it from then on; those on it go to the best other version the next night, like any update (docs/nixos.md section 6).
+Then release the fix: every newer release ends the matter.
+
+`share/update-floor` is the lowest version a machine that ran this one may go back to. Raise it to the version being made when
+its migration writes something older versions can't read, or when it closes a hole nobody may reopen. Never below 3.1.0:
+older versions don't know about withdrawals and would install the bad one again.
+
 ## The design rule: agents do the work
 
 People using treehouse (owners and friends) should never set things up by hand. Their AI agent, on the box or

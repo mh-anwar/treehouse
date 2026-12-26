@@ -69,6 +69,20 @@ def allowed_emails():
     return out
 
 
+def withdrawn_text(st):
+    """A release its makers took back: what that means for this machine."""
+    w = st.get("withdrawn")
+    if not isinstance(w, dict) or not w.get("tag"):
+        return ""
+    e, ver = html.escape, re.sub(r"^(nixos-)?v", "", str(w["tag"]))
+    why = str(w.get("why") or "").strip()
+    why = f" {e(why)}{'' if why.endswith(('.', '!', '?')) else '.'}" if why else ""
+    if w.get("here"):
+        return (f" <b>Version {e(ver)} was withdrawn.</b>{why} The best other version goes on by itself, at the latest when "
+                "the next one comes out.")
+    return f" Version {e(ver)} was withdrawn, so this machine doesn't install it.{why}"
+
+
 def update_section(btn, slot=None):
     """The owner "Update treehouse" button and how the last update went."""
     e = html.escape
@@ -87,6 +101,7 @@ def update_section(btn, slot=None):
                 f"{e(ago_text(st.get('finished', 0)))}.")
     else:
         line = "Installs the newest treehouse on this machine and refreshes everyone's agent rules."
+    line += withdrawn_text(st)
     if (CFG.get("AUTO_UPDATE") or "1").strip().lower() not in ("0", "no", "off", "false") and state != "running":
         line += (" New releases install by themselves the night they come out; if one fails its checks, the version "
                  "before is put back.")
