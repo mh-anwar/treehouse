@@ -66,8 +66,12 @@ Each row: what goes wrong, how it is noticed, what happens by itself, and the re
 | Root filesystem corruption | fsck in the initrd | `fsck.repair=yes`; the deadline | initrd SSH, the rescue system |
 | A change that cuts the network, the firewall or sshd | `treehouse-switch`, the health gate | the version before is put back | initrd SSH |
 | Network down at runtime (cable, router, Wi-Fi) | net-guard (no gateway), peers (offline) | net-guard's steps (reconfigure, restart, USB re-plug, reboot) | recovery SSH over another link, or link-local IPv6 |
-| Tailscale broken, logged out, expired | net-guard (Tailscale offline while the gateway answers), peers | net-guard restarts tailscaled; peers restart it over recovery SSH | recovery SSH over the LAN; a logged-out node needs a new sign-in from the owner (the alert says so) |
-| Disk full | health check | the usual cleanups (journal, treehouse's own caches) | recovery SSH |
+| Tailscale broken, logged out, expired | net-guard (Tailscale offline while the gateway answers), peers | net-guard restarts tailscaled; peers restart it over recovery SSH | recovery SSH over the LAN; a signed-out node needs a new sign-in from the owner: the message has the link. The hourly check says so 21 days before it happens, and the other machines see that its sign-in ran out |
+| Disk full | every minute: less than half the reserve is left | the reserve (2% of the disk, at most 4 GB, `DISK_RESERVE`) is let go, so T3 can save and start again; a problem names what grew; the usual cleanups run at once | recovery SSH |
+| A data drive missing or full | hourly check, against `dataDisks` | the machine starts without it (`nofail`); a problem says that its files now land on the main disk | |
+| Restarts at night, but asks for a passphrase | hourly check | a problem, before it happens | early-boot SSH takes the passphrase |
+| Lid closed, sleep key, a desktop that suspends | | off: a machine never sleeps unless `machine.allowSleep` is on | |
+| Programs that wait for a dead drive | the same thread waiting for 10 minutes without being woken once | none: they can't be stopped; a problem | restart |
 | Out of memory / overload | earlyoom, systemd-oomd, heavy.slice | stops the biggest job, never sshd/tailscaled | recovery SSH |
 | Kernel panic at runtime | `kernel.panic=10`, panic_on_oops, lockup panics | restart | |
 | Full hang (kernel alive, PID 1 not) | hardware watchdog (60 s, also in the initrd) | hardware reset | |

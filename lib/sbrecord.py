@@ -33,6 +33,7 @@ Pure logic plus small I/O helpers that take their inputs explicitly, so it's uni
 """
 
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -562,6 +563,55 @@ def ago(ts, now):
     return "just now"
 
 
+def missing_drives(rec):
+    """Folders this machine's start waits for whose drive is no longer among its drives: [folder]. From its last record:
+    mounted at start without `nofail`, by a UUID that no drive had."""
+    have = {str(u).lower() for d in rec.get("drives") or [] for u in [d.get("uuid")] + [p.get("uuid") for p in d.get("parts") or []] if u}
+    out = []
+    for r in rec.get("fstab") or []:
+        m = re.fullmatch(r"(?:UUID=|/dev/disk/by-uuid/)([0-9A-Fa-f-]+)", str(r.get("what") or ""))
+        if have and m and m[1].lower() not in have and "nofail" not in str(r.get("options") or "").split(","):
+            out.append(str(r.get("where")))
+    return sorted(out)
+
+
+def link_local(mac):
+    """The IPv6 address a network card gives itself, the same in every stage of a start: fe80:: made from its MAC."""
+    b = [int(x, 16) for x in mac.split(":")] if re.fullmatch(r"([0-9a-f]{2}:){5}[0-9a-f]{2}", mac or "") else []
+    return str(ipaddress.IPv6Address(bytes([0xfe, 0x80, *[0] * 6, b[0] ^ 2, b[1], b[2], 0xff, 0xfe, *b[3:]]))) if b else ""
+
+
+def start_steps(me, user, ts_ip, net, boot, missing):
+    """A machine that stops while starting (nix/parts/recovery.nix, rescue.nix; docs/nixos.md section 3)."""
+    steps = ["Give it 40 minutes first. A start that fails restarts by itself: three tries for a new version, then the last "
+             "version that worked, then a small rescue system. Switching it off in between starts that over."]
+    if ts_ip and boot.get("rescue") is not False and not boot.get("asks"):   # it takes the sign-in from the system drive
+        steps.append(f"The rescue system answers at the same Tailscale address, as root with {user}'s SSH key: `ssh -o "
+                     f"StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@{ts_ip}` (it has a host key of its own). There, "
+                     "run `touch /run/treehouse-claimed` first, or it restarts after 30 minutes; the drives aren't mounted, `lsblk -f` "
+                     "lists them.")
+    cable = next((i for i in net.get("interfaces") or [] if i.get("kind") == "cable"), {})
+    port = boot.get("early_ssh", 2222)
+    if port and cable:
+        at = [x for x in ((cable.get("ipv4") or [""])[0].split("/")[0], link_local(cable.get("mac"))) if x]
+        steps.append(f"While it is still starting, with its cable in: from a machine on the same network, `ssh -p {port} root@ADDRESS` "
+                     f"with {user}'s SSH key" + (". ADDRESS: " + ", or ".join(at) + (" (add % and your own network card's name)"
+                                                 if at[-1].startswith("fe80") else "") if at else "")
+                     + ". `journalctl -b` shows what it waits for, `systemctl reboot` tries again."
+                     + (" It waits for a passphrase at every start: `systemd-tty-ask-password-agent --query` takes it."
+                        if boot.get("asks") else ""))
+    if missing:
+        steps.append(f"Its configuration waits for a drive that isn't there any more (for {', '.join(missing)}), in every version, so "
+                     "each start fails until it is back or taken out. Plug the drive in again. Or, from the rescue system: mount its "
+                     "system drive on /mnt and its EFI partition on /mnt/boot, take that folder out of /mnt/etc/nixos (or give it "
+                     "the option `nofail`), then `nixos-enter --root /mnt -c 'nixos-rebuild boot'`, and restart.")
+    older = ("choose an older NixOS version, or \"treehouse rescue\"" if str(boot.get("firmware") or "UEFI").startswith("UEFI") else
+             "choose \"treehouse rescue\", or an older version")
+    steps.append(f"At the keyboard: press an arrow key as soon as the boot menu shows (it waits 3 seconds) and {older}. Nothing can "
+                 "be typed into the menu's entries: that is switched off.")
+    return steps
+
+
 def recovery(rec, others, stale):
     """The steps to bring this machine back, worked out from its own facts: [str]."""
     me = rec.get("machine", "?")
@@ -588,16 +638,7 @@ def recovery(rec, others, stale):
         elif acc.get("lan_ssh"):
             steps.append(f"SSH from the local network is blocked by its firewall (Tailscale only), so when Tailscale "
                          f"is down only the keyboard gets in. Its last local address was {addr}.")
-    missing = sorted({u for f in boot.get("initrd") or [] for u in f.get("missing") or []})
-    if missing:
-        steps.append("Its startup files wait for a drive that isn't there any more (" + ", ".join(missing) +
-                     "), so it stops during startup. At the keyboard: in the boot menu press `e`, add "
-                     "`rd.hostonly=0 fstab=0` to the line starting with `linux`, press Ctrl-X; once it's up run "
-                     "`mount -o remount,rw /; mount -a; dracut --force --regenerate-all`.")
-    else:
-        steps.append("Stuck while starting (seen at the keyboard): in the boot menu choose the previous kernel "
-                     "(Advanced options); if it stops waiting for a drive, press `e`, add `rd.hostonly=0 fstab=0` "
-                     "to the `linux` line and press Ctrl-X.")
+    steps += start_steps(me, user, ts_ip, net, boot, missing_drives(rec))
     bk = tr.get("backup") or {}
     if bk.get("where") or bk.get("set"):
         to = f" to {bk['where']}" if bk.get("where") else ""
@@ -859,6 +900,16 @@ def efi_entries(text):
     return [clean(ln, 160) for ln in (text or "").splitlines() if re.match(r"Boot(Order|Current|\d{4})", ln)][:12]
 
 
+def start_facts(d):
+    """From the NixOS configuration (nix/parts/machine.nix): the early-boot SSH port (0: off), whether there is a rescue
+    system, whether a start asks for a passphrase."""
+    if not isinstance(d, dict):
+        return {}
+    import sbwarn
+    return {"early_ssh": d["earlySsh"] if type(d.get("earlySsh")) is int else 2222, "rescue": d.get("rescue") is not False,
+            "asks": any(not sbwarn.unlocks_itself(str(x.get("device") or "")) for x in d.get("asksAtStart") or [])}
+
+
 def collect(sb, cfg, me, role, state_dir, extra=None, now=None):
     """This machine's facts, as root. extra: what fed-sync already knows (main role, public site, accounts' servers).
     Never raises for a missing tool: a fact it can't read is left out."""
@@ -920,7 +971,7 @@ def collect(sb, cfg, me, role, state_dir, extra=None, now=None):
                        "size": st.f_blocks * st.f_frsize, "used": (st.f_blocks - st.f_bfree) * st.f_frsize})
     boot = {"firmware": "UEFI" if os.path.isdir("/sys/firmware/efi") else "BIOS (legacy)",
             "cmdline": clean(_read("/proc/cmdline"), 400), "grub": grub_cmdline(_read("/etc/default/grub", 16384)),
-            "initrd": initrd, "efi": efi_entries(_run(["efibootmgr"], 10))}
+            "initrd": initrd, "efi": efi_entries(_run(["efibootmgr"], 10)), **start_facts(_json(_read("/etc/treehouse/machine.json", 1 << 16)))}
     ifs = interfaces(_run(["ip", "-j", "addr", "show"]))
     wifi = next((i["name"] for i in ifs if i["kind"] == "Wi-Fi" and i["state"] == "up"), "")
     ssid = ""

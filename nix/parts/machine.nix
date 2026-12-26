@@ -4,6 +4,17 @@ let
   tcfg = config.services.treehouse;
   cfg = tcfg.machine;
   keep = tcfg.recovery.generations;
+  # Drives that may ask for a passphrase at every start: opened in the initrd without a key file or a network key. Whether the
+  # computer's security chip opens one is written in the drive's header, not here (lib/sbwarn.py reads it).
+  asksAtStart = lib.mapAttrsToList (name: d: { inherit name; device = toString d.device; })
+    (lib.filterAttrs (name: d: d.keyFile == null && !(config.boot.initrd.clevis.enable
+      && config.boot.initrd.clevis.devices ? ${name})) config.boot.initrd.luks.devices);
+  # What the hourly check needs to know about the configuration (lib/sbwarn.py). Drives: every filesystem of its own that
+  # holds files; not the system, its boot partitions, or what lives in memory or on the network.
+  drives = lib.filter (fs: lib.elem fs.fsType [ "ext2" "ext3" "ext4" "xfs" "btrfs" "f2fs" "ntfs3" "exfat" ]
+      && !(lib.elem "bind" fs.options) && !(lib.elem fs.mountPoint [ "/" "/home" "/nix" "/nix/store" "/usr" "/var" ])
+      && !(lib.hasPrefix "/boot" fs.mountPoint) && !(lib.hasPrefix "/efi" fs.mountPoint))
+    (lib.attrValues config.fileSystems);
 in
 {
   options.services.treehouse.machine = {
@@ -19,6 +30,15 @@ in
       description = ''
         CPU side-channel protections. false trades protection between accounts for ~5-15 % on older Intel CPUs:
         only for a machine shared with people you trust.
+      '';
+    };
+    allowSleep = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Let this machine go to sleep: when a laptop's lid closes, from a desktop's menu or a sleep key, or with
+        `systemctl suspend`. Off by default: a machine that sleeps is gone for everyone who works on it, and nothing but a
+        key press or Wake-on-LAN brings it back. The power button turns the machine off cleanly either way.
       '';
     };
   };
@@ -83,6 +103,24 @@ in
     services.udev.extraRules = ''
       SUBSYSTEM=="scsi_host", KERNEL=="host*", TEST=="link_power_management_policy", RUN+="${pkgs.runtimeShell} -c 'echo max_performance > /sys%p/link_power_management_policy 2>/dev/null || :'"
     '';
+
+    environment.etc."treehouse/machine.json".text = builtins.toJSON {
+      dataDisks = map (d: { inherit (d) mountPoint uuid; }) tcfg.dataDisks;
+      drives = map (fs: fs.mountPoint) drives;
+      inherit asksAtStart;
+      # how to get in when it doesn't come up, for its record on the other machines (lib/sbrecord.py)
+      earlySsh = if tcfg.recovery.enable && tcfg.recovery.initrdSsh.enable then tcfg.recovery.initrdSsh.port else 0;
+      rescue = tcfg.rescue.enable && (config.boot.loader.systemd-boot.enable || tcfg.converted.enable);
+    };
+
+    # Never asleep by itself (allowSleep). Without the targets no program can suspend it either; the lid and the sleep keys
+    # are told to do nothing, or logind would try and log an error each time. The power button stays as it is: virtual
+    # machines are shut down with it.
+    systemd.targets = lib.mkIf (!cfg.allowSleep) (lib.genAttrs
+      [ "sleep" "suspend" "hibernate" "hybrid-sleep" "suspend-then-hibernate" ] (_: { enable = lib.mkDefault false; }));
+    services.logind.settings.Login = lib.mkIf (!cfg.allowSleep) (lib.genAttrs
+      [ "HandleLidSwitch" "HandleLidSwitchExternalPower" "HandleLidSwitchDocked" "HandleSuspendKey" "HandleHibernateKey"
+        "IdleAction" ] (_: lib.mkDefault "ignore"));
 
     # extra disks: never formatted; a missing one never stops a boot
     fileSystems = lib.listToAttrs (map (d: lib.nameValuePair d.mountPoint {
