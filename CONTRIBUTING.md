@@ -94,8 +94,9 @@ on their own laptop, does ~all of it; the human only clicks a link or types a co
   Then the smallest possible human step.
 - No screens that ask people to paste tokens, open a terminal, run sudo, or know what SSH is.
 - The website is a dashboard first. Every page needs an obvious next step; no dead ends, no jargon.
-- Agent rules stay lean (`share/AGENTS.md`, ~1k tokens, loaded every session); details go in
-  `share/HELP.md` (`box help <topic>`), read on demand.
+- Agent rules stay lean (`share/AGENTS.md`, loaded every session; a test holds them to 870 words with what lib/sbboxrules.py
+  adds); details go in `share/HELP.md` (`box help <topic>`), read on demand. What keeps going wrong and how to get out of it
+  is the topic `known`.
 - Before shipping, walk the flow as a non-technical friend and as their agent.
 
 ## Install numbers

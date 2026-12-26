@@ -106,6 +106,12 @@ open. `box janitor` shows yours, each with an id and why; `box janitor --json` f
   up until someone stops them. If one that nothing uses has been up for days, tell the user in a line; don't stop it
   yourself. Stopped containers stay stopped across reboots until started again (`docker start NAME`, `supabase
   start`, `docker compose up -d`).
+- Heavy work goes under `heavy -- CMD`, so that job stops and not your session (`box help checks`).
+
+@@ checks
+Run the narrowest check that proves your change, and the whole suite once per job, on the combined result. Don't write tests
+that repeat existing ones, and delete throwaway tests before you finish. A helper that starts a whole suite is told once that its own change
+is enough (`box help guard`).
 - Heavy work: run builds, test suites and data jobs as `heavy -- CMD` (e.g. `heavy -- npm test`). It runs in its own
   group: if memory runs out, that job stops, not your agent session, and your quick commands stay fast meanwhile.
   Output and exit code are unchanged.
@@ -327,11 +333,8 @@ account. SSH goes through the public site (Cloudflare), so the laptop needs no T
   ends with the T3 app connected to all their machines.
 
 @@ requests
-- Already on every machine (full profile): build tools and headers (gcc, clang, cmake, ninja, mold, sccache, the
-  usual -dev libraries), Python/Node/Go/Rust/Java/Ruby/PHP/.NET/Elixir, pytest, Tauri/GTK/WebKit, Playwright's
-  libraries, ffmpeg, ImageMagick, LaTeX, LibreOffice, pandoc, poppler, tesseract, graphviz, QEMU, Noto fonts with
-  emoji and CJK, psql/mysql/redis clients, gdb, valgrind, strace, shellcheck, just, hyperfine, delta, xh, fzf,
-  fd, bat, yq (jq for YAML/TOML).
+- Already on this machine: {tools}. Libraries that downloaded programs need (GTK, Mesa, NSS, ALSA...) are there too. **Headers of system
+  libraries aren't**: a build that wants `openssl/ssl.h` runs in `nix-shell -p openssl pkg-config --run "CMD"` (`box help known`).
 - Faster modern tools, preinstalled; prefer them in new projects and for quick checks: **Biome** (format + lint,
   instead of ESLint + Prettier), **oxlint** (ESLint's rules, 50-100x faster), **pnpm**, **Bun**, **ast-grep**
   (structural search/rewrite; `ast-grep`, not `sg`), **ruff** (instead of flake8/black/isort), **ty** (instead of
@@ -1046,3 +1049,80 @@ secret prompt if your app has one) and `box telegram off`; hackathon mode `box h
 automatic backups `box backup auto on|off [--all]` (`box help backup`);
 turning machines on and off `box power`, `box wake NAME`, `box shutdown NAME` (`box help power`).
 Every other command, one line each: `box help commands`.
+
+@@ known
+Problems that have come up more than once or cost someone a lot of time. Every entry: what you see, how to check that it is this one, what
+to do, what is still open. Not here and it is treehouse's or the machine's fault? Report it (your rules say how), so the next agent finds it.
+
+**A database that worked before refuses connections**
+- See: `connection refused` on 5432, 54321 or the like, often after a break of some hours or a restart.
+- Check: `docker ps -a --filter status=exited` lists its container.
+- Do: `docker start NAME`, or `supabase start`, or `docker compose start` in its project. The data is there. Always on: a line with its name
+  in `~/.config/treehouse/keep-running`, and `--restart unless-stopped` for restarts of the machine.
+- Open: nothing. It is stopped on purpose after {db_idle} without a connection.
+
+**The user can't open your server, but `curl localhost` works**
+- See: the link times out or is refused on their device.
+- Check: `ss -ltn "sport = :PORT"`. `127.0.0.1` or `[::1]` means that only this machine reaches it.
+- Do: listen on `0.0.0.0` and give `http://{ip}:PORT`. Their device has to be signed in to Tailscale.
+- Open: a port that a container publishes is closed to the home network on purpose. The owner can open one in the machine's
+  configuration: `firewall.lanContainerPorts`.
+
+**A test, build or `heavy` returns 147 at once, without output**
+- See: exit code 147, and the check still runs later.
+- Check: `set -o | grep monitor` says `on` in the shell that started it.
+- Do: `set +m`, then run it again. The check only waits its turn; a shell with job control takes that for its end.
+- Open: Claude Code sessions get `set +m` at their start. Other agents and sessions from before that don't.
+
+**A program disappears with 137, `Killed` or "out of memory"**
+- See: a build, test run or browser ends without an error of its own.
+- Check: `box status` names what was stopped to free memory; `box running` shows what uses the most now.
+- Do: fewer workers (`--maxWorkers=2`, `-j4`), one big job at a time, under `heavy -- CMD`. Don't restart it unchanged.
+- Open: nothing. Without it the whole machine would freeze.
+
+**A build says `fatal error: openssl/ssl.h: No such file`, or a crate can't find a system library**
+- See: a C, Rust or Python package with native parts doesn't build; the same project builds on another Linux.
+- Check: the missing name ends in `.h` or `.pc`.
+- Do: `nix-shell -p openssl pkg-config --run "CMD"`, with the libraries it names (`nix search nixpkgs WORD`). `box install` doesn't help:
+  it adds programs, not headers.
+- Open: each project needs its own list; a `shell.nix` in the project keeps it.
+
+**An installer or a document wants `apt`, `install-deps` or a file under /etc**
+- See: `apt: command not found`, or `Read-only file system` when writing under /etc.
+- Check: `readlink -f /etc/FILE` starts with `/nix/store`: the system configuration makes it.
+- Do: programs: `box install PKG`. Playwright: skip `install-deps`, its libraries are here. Settings of the machine: an account with sudo changes
+  `/etc/nixos` and runs `sudo treehouse-switch`, which goes back by itself when the machine isn't healthy; every other account: `box request`.
+- Open: nothing.
+
+**`duckdb-cli` or another preinstalled Python tool says `ModuleNotFoundError` about itself**
+- See: `No module named 'duckdb_cli'`.
+- Check: `readlink -f /opt/sharedbox/uv-tools/duckdb-cli/bin/python` ends in `sharedbox-route-shim`.
+- Do: `duckdb` is the same program without Python. For another tool: `uv tool install NAME` puts a working copy in your account.
+- Open: the machine's copies are installed with a Python that is a wrapper (issue 239).
+
+**T3 delegates of one provider stay at "starting"**
+- See: no error, no answer, for many minutes; a delegate of another provider starts at once.
+- Check: an earlier delegate of that provider ended with 429 or "usage limit". All of them wait until that limit resets.
+- Do: give the work to another provider or do it yourself, and cancel the waiting ones. Another model of the same provider, a new
+  message or a new delegate doesn't help.
+- Open: T3 keeps the limit for the whole provider, also when it has several accounts behind it (issue 276).
+
+**An agent on another machine says "Not logged in" although `box login claude --machines` says it shares your subscription**
+- See: `claude -p` there fails; `box login claude --check` there says it is fine.
+- Check: `ssh MACHINE claude auth status` says `"loggedIn": false`.
+- Do: `box login claude --on MACHINE --logout`, then `box login claude --on MACHINE` and give the user the link.
+- Open: sharing a sign-in reports success without trying it (issue 274).
+
+**A machine still runs an old version of treehouse**
+- See: a fix is released, but this machine behaves as before.
+- Check: `jq '{{state, version, error}}' /var/lib/sharedbox/update.json`. If `/var/lib/sharedbox/recovery/waiting.json` exists, it says what
+  the update waits for.
+- Do: usually nothing: machines update one after another at night, when nobody works on them. One that is off for longer: `box maintenance on
+  --machine NAME`, so the others stop waiting for it. Now: the owner account, `box friends update` on that machine.
+- Open: one machine that doesn't answer holds back those after it, on purpose: the update may be why it is silent.
+
+**A reinstalled machine looks offline for good**
+- See: it runs, but `box boxes` can't reach it.
+- Check: `tailscale status` shows another address for it than `box friends boxes`.
+- Do: the owner account runs `box friends boxes "NAME=IP NAME=IP"` with the new address, the same line on every machine.
+- Open: a machine that signs in to Tailscale anew gets a new address, and the list isn't corrected by itself.

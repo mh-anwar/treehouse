@@ -50,42 +50,31 @@ def render_rules(notices=()):
     with open(os.path.join(sb.SHARE_DIR, "AGENTS.md")) as f:
         tpl = f.read()
     tv = tools()
-    order = ["node", "python3", "uv", "go", "rustup", "java", "gcc", "git", "gh", "rg", "fd", "jq", "sqlite3",
-             "tmux", "xvfb-run"]
-    tl = ", ".join(f"{tv[k]['label']} {tv[k]['version']}".strip() for k in order if k in tv) \
-        or "run `box agents` to see what's installed"
     sdk = CFG["ANDROID_SDK_ROOT"]
     android = ""
     if os.path.isdir(sdk):
-        android = (f"\n- Android: SDK at `{sdk}` (`ANDROID_HOME` is set), JDK 21, latest platforms/build-tools. "
-                   "It's read-only. If a project pins a missing platform/build-tools version, raise "
-                   "`compileSdk`/`buildToolsVersion` to an installed one (`ls $ANDROID_HOME/platforms`) "
-                   "or `box request` it. ")
+        android = (f"- Android: SDK at `{sdk}` (`ANDROID_HOME`), JDK 21, read-only. A project that pins a missing version: raise "
+                   "`compileSdk`/`buildToolsVersion` to an installed one, or `box request` it.")
     extras = []
     if "xvfb-run" in tv:
         extras.append("- Headless browsers (Playwright/Selenium/Puppeteer): install into your home and keep "
                       "the browser's sandbox on (it works here); `box help browsers` first.")
     if android:
-        extras.append(android.lstrip("\n"))
+        extras.append(android)
     if ME.pw_name in sb.admin_users(CFG):
-        invite = ("`box invite --email <their email> --note \"<who>\"` (lets that email through Cloudflare)"
-                  if sb.public_mode(CFG) == "cloudflare" else "`box invite --note \"<who>\"` (`--json` for the link)")
-        extras.append(f"- This is the OWNER account. Invite a friend: {invite}, then give the owner the message it "
-                      "prints. Friends and their requests: `box friends` (`box help friends`). The machine's own "
-                      "efficiency: `box tune` (read-only; at setup, after updates, when it feels slow).")
+        extras.append("- This is the OWNER account: friends, invites and requests are `box help friends`, the machine's efficiency "
+                      "`box tune`.")
     import sbbalance
     if len(sb.boxes(CFG)) > 1 and sbbalance.enabled(CFG):
-        extras.append("- Other machines: T3 threads and delegates start on the machine with room. In Claude Code and Codex "
-                      "that happens by itself: don't write in the task where it runs and don't pick a machine, except when the "
-                      f"work needs something only {me_box()} has. Files only here: write {me_box()}:/path in the task and it copies them. "
-                      "`box balance` shows where they went; elsewhere pass the T3 environmentId `box pick` prints. `box help machines`.")
+        extras.append("- Other machines: T3 threads and delegates start where there is room, in Claude Code and Codex by themselves. "
+                      f"Don't choose or write where, unless the work needs something only {me_box()} has; a file only here is "
+                      f"{me_box()}:/path. Other agents: `box pick` (`box help machines`).")
     if "gh" in tv:
-        extras.append("- GitHub: `gh` is installed; if `gh auth status` fails, sign the user in yourself "
-                      "(`box help logins`). Clones and CI: `box help git`.")
+        extras.append("- GitHub: if `gh auth status` fails, sign the user in yourself (`box help logins`). Clones and CI: `box help git`.")
     nt = ""
     if notices:
         nt = "## Current notices (updated by the janitor)\n" + "\n".join(f"- {n}" for n in notices)
-    return tpl.format(**rule_fields(tl, extras, nt))
+    return tpl.format(**rule_fields(extras, nt))
 
 
 BASE_PATH_NOTE = ("It's served under that path (prefix stripped, `X-Forwarded-Prefix` set), so an app that "
@@ -135,8 +124,7 @@ def db_idle_rule():
     """The AGENTS.md sentence about idle databases, or nothing where they never stop."""
     if db_idle_hours() <= 0:
         return ""
-    return (f" Databases\n  nobody used for {db_idle_text()} stop by themselves, data kept: if one is down, start it "
-            "(`docker start NAME`).")
+    return (f" Databases\n  nobody used for {db_idle_text()} stop by themselves, data kept: `docker start NAME` brings one back.")
 
 
 def check_slots_text():
@@ -154,15 +142,16 @@ def machines_text():
             + ". Their hardware differs, so check before you move work there.")
 
 
-def more_tools_text():
-    """The rest of the rules' "Preinstalled:" line: only what this machine's tools profile really installs."""
-    if sb.tools_profile(CFG) != "full":
-        return "."
-    if not sb.modern_tools_on(CFG):
-        return "; also build headers, Tauri/GTK/WebKit, ffmpeg, ImageMagick, LaTeX, LibreOffice, yq."
-    return ("; also build headers, Tauri/GTK/WebKit, ffmpeg, ImageMagick, LaTeX, LibreOffice, yq, and fast\n"
-            "  modern tools (Biome, oxlint, pnpm, Bun, ast-grep, ruff, ty): prefer them in new projects (`box help "
-            "requests`).\n  Also DuckDB (SQL on CSV/Parquet/JSON files), actionlint and typos.")
+def tools_text():
+    """`box help requests`: what this machine really has. Names only: an agent asks --version when it matters."""
+    tv = tools()
+    out = [tv[k]["label"] for k in ("node", "python3", "uv", "go", "rustup", "java", "gcc", "git", "gh", "rg", "fd", "jq", "sqlite3",
+                                    "tmux", "xvfb-run") if k in tv]
+    if sb.tools_profile(CFG) == "full":
+        out += ["clang", "cmake", "ninja", "mold", "sccache", "Ruby", "PHP", ".NET", "Elixir", "ffmpeg", "ImageMagick", "LaTeX", "LibreOffice",
+                "pandoc", "poppler", "tesseract", "graphviz", "QEMU", "Noto fonts with emoji and CJK", "psql/mysql/redis clients", "gdb",
+                "valgrind", "strace", "shellcheck", "just", "hyperfine", "delta", "xh", "fzf", "bat", "yq (jq for YAML/TOML)"]
+    return ", ".join(out) or "run `box agents` to see"
 
 
 def docker_shared():
@@ -175,7 +164,7 @@ def docker_rootless():
     return bool(shutil.which("dockerd-rootless-setuptool.sh"))
 
 
-def rule_fields(tl="", extras=(), nt=""):
+def rule_fields(extras=(), nt=""):
     """Values for the {placeholders} in AGENTS.md (always loaded) and HELP.md (`box help`, on demand)."""
     lim = my_limits()
     r = ports() or (0, 0)
@@ -205,7 +194,6 @@ def rule_fields(tl="", extras=(), nt=""):
         t3_quiet=CFG.get("T3_RESTART_QUIET_MIN") or "20", t3_idle=t3_idle_text(), db_idle=db_idle_text(), db_idle_rule=db_idle_rule(),
         backup_note=backup_note(),
         docker_jobs=(sb.docker_job_slots(CFG) or "any number of"), docker_job_mem=sb.docker_job_mem(CFG),
-        more_tools=more_tools_text(),
         ports_line=(f"Ports: **{r[0]}-{r[1]}** only (the first and last are the user's T3)." if r != (0, 0) else
                     "Ports: no fixed range for this account; check `ss -ltn` and pick a free one."),
         project_ttl=CFG["PROJECT_TTL_DAYS"], warn=CFG["WARN_DAYS"],
@@ -215,7 +203,7 @@ def rule_fields(tl="", extras=(), nt=""):
         reboot_days=(f"It also reboots {sb.reboot_schedule_text(CFG)}, whether or not there are updates; that "
                      "reboot waits up to 2 hours while an agent is mid-turn.") if reboot_days() else "",
         archive_days=CFG["ARCHIVE_DAYS"], brand=BRAND,
-        tools=tl, extras="\n".join(extras), notices=nt, portal=portal_url(), shared_dir=CFG["SHARED_DIR"],
+        tools=tools_text(), extras="\n".join(extras), notices=nt, portal=portal_url(), shared_dir=CFG["SHARED_DIR"],
         sudo_section=(HAS_SUDO.format(user=ME.pw_name, host=socket.gethostname()) if sudo_mode() == "yes" else NO_SUDO),
         serve_public=(f"\n- Public link (behind this site's sign-in, only for this user): `{sb.public_url(CFG)}/p/<port>/` (any port of the range but the first)."
                       f" {BASE_PATH_NOTE}" if sb.public_url(CFG) else ""),
@@ -229,14 +217,11 @@ def rule_fields(tl="", extras=(), nt=""):
                                     sb.cfg_int(CFG, "SHARED_PORT_BASE") + sb.cfg_int(CFG, "SHARED_PORT_COUNT") - 1))
 
 
-NO_SUDO = ("## No sudo, ever\n- Never run `sudo`/`apt`/`pacman` or ask anyone for root. Tools go in your home "
-           "(`npm i -g X`, `uv tool install X`,\n  `pipx install X`, `cargo install X`, `go install X@latest`); system "
-           "packages: `box install PKG` (nixpkgs names, no approval, ~1 min, only for you).")
-HAS_SUDO = ("## Installing software (this account has sudo)\n- `{user}` can use `sudo` without a password on {host}. "
-            "Tools go in your home (`npm i -g X`, `uv tool install X`,\n  `pipx install X`, `cargo install X`, "
-            "`go install X@latest`); system packages: `box install PKG` (nixpkgs names; `apt` doesn't exist here).\n"
-            "  `sudo` only for machine setup the task needs; never for other people's accounts, SSH, the firewall,\n"
-            "  networking or the kernel unless the user asked. Say what you ran.")
+HOME_TOOLS = ("Tools go in your home (`npm i -g`, `uv tool install`, `pipx`, `cargo install`, `go install`), system packages "
+              "through `box install PKG`\n  (nixpkgs names; there is no `apt`). Never a copy of the coding agents, nor their self-updaters.")
+NO_SUDO = "- No sudo, ever: don't run it and don't ask anyone for root. " + HOME_TOOLS
+HAS_SUDO = ("- " + HOME_TOOLS + "\n- `{user}` can use `sudo` without a password on {host}: only for machine setup the task needs, and say what you "
+            "ran. Never for other people's\n  accounts, SSH, the firewall, the network or the kernel unless the user asked.")
 
 
 def sudo_mode():
@@ -322,6 +307,8 @@ TOPIC_LINES = {  # `box help`: one line per topic (a test checks every topic has
     "network": "how the machine recovers its network by itself",
     "recovery": "(owner) machines that fix each other: startup fallback, alerts, recovery SSH",
     "docker": "Docker for your account",
+    "checks": "tests, type checks and builds: turns, memory, running on another machine",
+    "known": "known problems: what you see, how to check, what to do, what is still open",
     "hackathon": "hackathon mode: what changes while it's on",
     "machines": "the linked machines, and when to move work there",
     "projects": "the same project on all the user's machines",
