@@ -92,7 +92,7 @@ KEPT = [
     "passed=12 failed=3", "API_KEY=\nMODEL=opus-5", "--pass: #4ade80;", '("RESTIC_PASSWORD", "RESTIC_REPOSITORY")', "PWD=/home/ada/x9",
     'fail("NO_API_KEY", "Set a key in 2 steps")', "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJ" + fake(40), "SHA256:" + fake(43),
     "secret / commit f4671e3a1b2c3d4e5f60718293a4b5c6d7e8f901", "the secret\nis_a_long_function_name_here(x)", "API key / getting-started-with-keys-2", "password: `${secret}`", "Authorization',\n9f8a7b6c5d4e: next", "the last pass: 7f3ab2c91 pushed", '{"password": "パスワード"}',
-    "send the password on stdin: `tool-x9 /dev/stdin`", '"passwd": "shadow"', "upgrade passwd:amd64 1:4.13", "ALL PASS  a1-run-7f3ab2c9-of-d4e5-x9k2", "license_key_id: 12", "the token expired after 30 minutes", "-----BEGIN PRIVATE KEY-----",
+    "send the password on stdin: `tool-x9 /dev/stdin`", '"passwd": "shadow"', "upgrade passwd:amd64 1:4.13", "ALL PASS  a1-run-7f3ab2c9-of-d4e5-x9k2", "license_key_id: 12", "the token expired after 30 minutes", "-----BEGIN PRIVATE " + "KEY-----",
 ]
 
 
@@ -198,7 +198,7 @@ class Detect(unittest.TestCase):
         self.assertEqual(json.loads(a.hide(json.dumps(json.dumps({"password": PW}))))[14:], a.hide(json.dumps({"password": PW}))[14:])
 
     def test_no_runaway(self):
-        for t in ("A" * 60000, "a" * 5000, "Aa" * 20000, "a/" * 30000, "\\" * 50000, "password=" * 8000, '"' * 30000, "-----BEGIN PRIVATE KEY-----\n" * 400,
+        for t in ("A" * 60000, "a" * 5000, "Aa" * 20000, "a/" * 30000, "\\" * 50000, "password=" * 8000, '"' * 30000, ("-----BEGIN PRIVATE " + "KEY-----\n") * 400,
                   "://" * 20000, "a-" * 20000, "eyJ" * 20000, "a: " * 20000, "\n".join(["A" * 76] * 400), "Cookie: " * 5000, "%41" * 20000,
                   "curl " * 8000, "x@" * 20000, "=" * 40000):
             t0 = time.time()
@@ -678,6 +678,32 @@ class Clean(Home):
             sbme._lock(os.path.join(self.home, "me"), exclusive=True, wait=0)
         con.close()
         sbme._lock(os.path.join(self.home, "me"), exclusive=True, wait=0).close()
+
+
+class RepoHasNoSecretLiterals(unittest.TestCase):
+    def test_no_secret_literals_in_repo(self):
+        """Public repo: fake keys in tests must be built at runtime (e.g. 'ASIA' + '...') so scanners never flag them."""
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        pats = [(k, ns, re.compile(p)) for k, ns, p in X._FORMATS] + [
+            ("tailscale-key", ("tskey-",), re.compile(r"(?<![A-Za-z0-9])tskey-(?:auth|api|client|scim|webhook)-[A-Za-z0-9_-]+")),
+            ("github-token", ("ghp_", "gho_", "ghu_", "ghs_", "ghr_"), re.compile(r"(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9]{20,}")),
+        ]
+        bad = []
+        for d, dirs, files in os.walk(root):
+            dirs[:] = [x for x in dirs if x not in (".git", "__pycache__", "node_modules", "result", "img")]
+            for name in files:
+                p = os.path.join(d, name)
+                if os.path.islink(p) or name.endswith((".pyc", ".png", ".lock")):
+                    continue
+                with open(p, encoding="utf-8", errors="replace") as f:
+                    for n, ln in enumerate(f, 1):
+                        lo = ln.lower()
+                        for kind, needles, pat in pats:
+                            if any(s in lo for s in needles) and pat.search(ln):
+                                bad.append(f"{os.path.relpath(p, root)}:{n} ({kind})")
+                        if X._PEM.search(ln):
+                            bad.append(f"{os.path.relpath(p, root)}:{n} (pem)")
+        self.assertEqual(bad, [])
 
 
 if __name__ == "__main__":
