@@ -588,6 +588,8 @@ class TwoMachines(unittest.TestCase):
             "HANDOVER_RUN": os.path.join(d, "fed", "handover-run.json"),
             "HANDOVER_HISTORY": os.path.join(d, "fed", "handover-history.json"),
             "HANDOVER_ABANDONED": os.path.join(d, "fed", "handover-abandoned.json"),
+            **{k: os.path.join(d, "fed", v) for k, v in {"BOOK": "machines.json", "MACHINES_BOOK": "machines.json", "JOINS": "joins.json",
+               "JOINS_VIEW": "joins-view.json", "SYNC_ASKED": "sync-asked", "FED_DRIFT": "settings-drift.json"}.items()},
             "ACCOUNT_LOCK": os.path.join(d, ".accounts.lock"), "POWER_FILE": os.path.join(d, "fed", "power.json"),
             "POWER_NONCES": os.path.join(d, "fed", "nonces.json"), "fed_me": lambda c: name,
             "run": self.fake_run(m), "installed_commit": lambda: m.get("commit", "abc123"),
@@ -601,6 +603,7 @@ class TwoMachines(unittest.TestCase):
                     mock.patch.object(adm.pwd, "getpwnam", getpwnam),
                     # this machine's own groups never decide anything here
                     mock.patch.object(adm.grp, "getgrall", lambda: []),
+                    mock.patch.object(adm.grp, "getgrgid", lambda g: (_ for _ in ()).throw(KeyError(g))),
                     mock.patch.object(adm.grp, "getgrnam", lambda n: (_ for _ in ()).throw(KeyError(n)))]
         self.cur.append(name)
         try:

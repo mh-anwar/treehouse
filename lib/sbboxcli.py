@@ -25,7 +25,7 @@ from sbboxrules import (
     MAIN_COMMANDS, cmd_help, cmd_init_home, cmd_limits, cmd_rules, cmd_rules_export, cmd_rules_import,
     cmd_sync_rules)
 from sbboxmachines import (
-    cmd_laptop, cmd_maintenance, cmd_power, cmd_record, cmd_shutdown, cmd_tune, cmd_wake, machines_main,
+    cmd_laptop, cmd_maintenance, cmd_power, cmd_record, cmd_shutdown, cmd_tune, cmd_wake, machines_join, machines_main,
     machines_roles)
 from sbboxprojects import (
     cmd_cache_pass, cmd_me, cmd_me_export, cmd_me_key, cmd_me_move, cmd_me_private_peer,
@@ -380,7 +380,7 @@ def build_parser():
     # ---- multi-box (lib/sbmulti.py): `box boxes`, `box run --anywhere` ----
     import sbmulti  # noqa: E402
     sbmulti.add_parsers(s, sb, CFG, ME.pw_name, HOME, os.path.abspath(sys.argv[0]), main_fn=machines_main,
-                        roles_fn=machines_roles, record_fn=cmd_record)
+                        roles_fn=machines_roles, record_fn=cmd_record, join_fn=machines_join)
     import sbbalance  # noqa: E402  (`box pick`)
     sbbalance.add_parsers(s, sb, CFG, ME.pw_name, HOME)
     import sbplace  # noqa: E402  (`box balance`, the hook that places new sessions)

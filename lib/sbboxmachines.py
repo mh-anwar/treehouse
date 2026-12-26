@@ -9,7 +9,7 @@ import time
 
 import sbcommon as sb
 import sbrunning
-from sbboxcore import CFG, HOME, ME
+from sbboxcore import CFG, HOME, ME, emit, read_secret
 from sbboxask import admin_request
 from sbboxshell import tune_shell
 
@@ -151,6 +151,121 @@ def machines_roles(a):
     for k in ("warning", "pending", "notes"):
         if res.get(k):
             print(res[k])
+    for j in res.get("joining") or []:
+        print(f"{j['message']} (box machines joining {j['name']})")
+
+
+# ---------- adding and removing machines (lib/sbadminjoin.py) ----------
+
+FOLLOW_POLL_S = 5
+JOIN_EXIT = {"joined": 0, "incomplete": 3}     # anything else that ended: 1
+
+
+def join_lines(j, seen=()):
+    """What is new about a machine that is joining, as lines for a person."""
+    out = [s["text"] for s in j.get("steps") or [] if s["text"] not in seen]
+    out += [f"Careful: {w}" for w in j.get("warnings") or [] if f"Careful: {w}" not in seen]
+    return [sb.printable(x) for x in out]
+
+
+def join_missing(j):
+    return [sb.printable("Missing: " + m["text"] + (f" {m['fix']}" if m.get("fix") else "")) for m in j.get("missing") or []]
+
+
+def join_follow(name, as_json):
+    """Say each step until the new machine has joined, or it ended some other way. Exit code: JOIN_EXIT."""
+    seen, last = [], None
+    while True:
+        j = admin_request({"action": "machines", "op": "joining", "box": name}, 60)
+        if not j.get("ok"):
+            return emit(j, as_json)
+        if as_json:
+            if j != last:
+                print(json.dumps(j), flush=True)
+        else:
+            for ln in join_lines(j, seen):
+                seen.append(ln)
+                print(ln, flush=True)
+        last = j
+        if not j.get("waiting"):
+            break
+        time.sleep(FOLLOW_POLL_S)
+    if not as_json:
+        print("\n".join([sb.printable(j["message"]), *join_missing(j)]))
+    sys.exit(JOIN_EXIT.get(j["state"], 1))
+
+
+def machines_join(a):
+    """`box machines add|joining|cancel|remove|check|follow|owner-ssh|join`."""
+    if ME.pw_name not in sb.admin_users(CFG):
+        sys.exit(f"box machines {a.op}: only the owner can add or remove machines.")
+    name = (a.key or "").strip().lower()
+    if a.op in ("add", "cancel", "remove", "follow", "owner-ssh") and not name:
+        sys.exit(f"usage: box machines {a.op} NAME" + (" on|off" if a.op == "owner-ssh" else ""))
+    req = {"action": "machines", "op": a.op, "box": name}
+    if a.op == "add":
+        res = admin_request(dict(req, hours=a.hours, replace=a.replace, owner_ssh=a.owner_ssh), 60, wipe=True)
+        if not res.get("ok"):
+            return emit(res, a.json)
+        if a.json:
+            print(json.dumps(res), flush=True)
+        else:
+            until = time.strftime("%a %H:%M %Z", time.localtime(res["expires"]))
+            print(f"The code for {name}, once, until {until}:\n\n    {res['code']}\n\n"
+                  "Start the new computer from the treehouse stick and type it in when it asks for the main machine. A computer that runs "
+                  "NixOS already: treehouse-setup --join-code-file FILE. A stick that asks nothing: usb-auto --join-code-file FILE (box help "
+                  "joining). Whoever has the code can add a computer, so show it to nobody else.\n"
+                  f"How far it is: box machines joining {name} --follow", flush=True)
+        return join_follow(name, a.json) if a.follow else None
+    if a.op == "joining":
+        if name and a.follow:
+            return join_follow(name, a.json)
+        res = admin_request(req, 60)
+        if a.json or not res.get("ok"):
+            return emit(res, a.json)
+        rows = [res] if name else res.get("joining") or []
+        for j in rows:
+            print("\n  ".join([sb.printable(j["message"]), *join_lines(j), *join_missing(j)]))
+        for r in [] if name else res.get("removed") or []:
+            on = r.get("still_listed_on") or []
+            print("\n  ".join([f"{r['name']} was removed." + (f" Still listed on {', '.join(on)}." if on else ""), *map(sb.printable, r["left"])]))
+        here = None if name else res.get("here")
+        if here and here.get("text"):
+            print(sb.printable(here["text"]))
+        elif not name and not rows and not res.get("removed"):
+            print("No machine is being added. box machines add NAME makes a code for one.")
+        return None
+    if a.op == "remove":
+        ask = admin_request(dict(req, op="remove-ask"), 60)
+        if not ask.get("ok") or a.json and not a.yes:
+            return emit(ask, a.json)
+        if not a.yes:
+            print("\n".join(map(sb.printable, ask["warnings"])))
+            if not sys.stdin.isatty():
+                sys.exit(f"Nothing was removed. Tell the person the lines above; with their yes, run: box machines remove {name} --yes")
+            if input(f"Remove {name}? Type its name to confirm: ").strip().lower() != name:
+                sys.exit("Nothing was removed.")
+        res = admin_request(req, 120)
+        return emit(res, a.json, "\n".join([str(res.get("message")), *(f"Left to do: {x}" for x in res.get("left") or [])]))
+    if a.op == "check":
+        res = admin_request(req, 60)
+        if a.json or not res.get("ok"):
+            emit(res, a.json)
+        else:
+            for n, gaps in (res.get("machines") or {}).items():
+                print("\n  ".join([f"{n}: " + ("linked with every machine, nothing is missing." if not gaps else "something is missing."),
+                                   *join_missing({"missing": gaps})]))
+            if not res.get("machines"):
+                print("This machine isn't linked with others.")
+        sys.exit(0 if res.get("complete") else JOIN_EXIT["incomplete"])
+    if a.op == "owner-ssh":
+        if a.state not in ("on", "off"):
+            sys.exit("usage: box machines owner-ssh NAME on|off")
+        return emit(admin_request(dict(req, on=a.state == "on"), 60), a.json)
+    if a.op == "join":     # on the new machine
+        code = read_secret("Code from the main machine (box machines add NAME there makes it): ").strip()
+        return emit(admin_request(dict(req, code=code, name=name or None), 60), a.json)
+    return emit(admin_request(req, 60), a.json)
 
 
 HANDOVER_FOLLOW_S = 660  # above the hand-over's worst case (checks 30 s + lock 90 s + ask 45 s + follow 260 s)

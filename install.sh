@@ -349,6 +349,8 @@ else
     sb_enable --now sharedbox-autoupdate.timer
 fi
 sb_enable --now sharedbox-fed.timer
+# a new machine that carries a code from the main one joins the others by itself (does nothing without the code's file)
+sb_enable --now sharedbox-join.path
 # backups (sharedbox-backup): hourly once BACKUP_DIR is set, or while BACKUP_AUTO=on looks for a place. A hand-made
 # restic setup in /etc/treehouse-backup is taken over first (same repository and password; its timer and script go).
 do_ "$LIB/sharedbox-backup" adopt || warn "the hand-made backup wasn't taken over (see sharedbox-backup adopt)"

@@ -34,7 +34,7 @@ let
                    # the other machines: an alert and a wake-up only for one that dropped off unplanned and didn't
                    # come back by itself (planned work: `box maintenance on`)
                    "sharedbox-recovery-watch" ];
-  alwaysPaths = [ "sharedbox-provision" "sharedbox-requests" ];
+  alwaysPaths = [ "sharedbox-provision" "sharedbox-requests" "sharedbox-join" ];
   # Long-running services restart onto new code when the package changes (their unit files point at the
   # stable /usr/lib/sharedbox path, so the files themselves don't change).
   daemons = [ "sharedbox-web" "sharedbox-checkq" "sharedbox-agent-guard" "sharedbox-gate"

@@ -8,6 +8,7 @@ import time
 
 import sbcommon as sb
 import sbfed
+import sbjoin
 import sbnixremote
 import sbpower
 import sbrecord
@@ -15,10 +16,15 @@ from sbadmincore import FED_KEY, FED_SIGNERS, FED_STATE, fed_me, fed_state, hand
 from sbadminpublic import public_tunnel
 from sbadminaccounts import FriendError, friend_record
 from sbadminpower import POWER_FILE, power_lock
-from sbadminfed import FED_DRIFT, FED_ROSTER, fed_apply_accounts, fed_autotrust, fed_log, record_self, records_publish, user_json
+from sbadminfed import (
+    FED_DRIFT, FED_ROSTER, MACHINES_BOOK, fed_apply_accounts, fed_autotrust, fed_log, record_self, records_publish, signers_edit,
+    signers_keys, user_json)
 from sbadminsuccessor import follow_witness, witness_offer
 from sbadminmain import (
     fed_finish_handover, fed_lock, fed_watch_abandoned, handover_abandoned, handover_recover, roster_handover)
+from sbadminjoin import (
+    fed_alone, forget_gone, joins_publish, joins_settle, list_follow, list_for_roster, machine_key, nudge, others_of, owner_access, owner_offer,
+    sync_again, sync_asked_since, sync_pace)
 
 
 def t3_relink(cfg, name, box, by):
@@ -56,9 +62,71 @@ def t3_relink(cfg, name, box, by):
 
 
 def fed_sync(cfg, a=None):
+    """One pass, and another when a machine said meanwhile that it has news (at most two more: the timer goes on anyway)."""
+    for _ in range(3):
+        sync_pace()
+        start = time.time()
+        fed_sync_once(cfg, a)
+        if not sync_asked_since(start):
+            return
+        cfg = sb.load_config()
+
+
+def fed_accounts(cfg, friends):
+    """{name: passwd entry} of every account whose T3 may be linked with other machines."""
+    out = {}
+    owner = sb.owner_account(cfg)
+    for name in [n for n, r in friends.items() if r.get("status", "active") == "active"] + ([owner.pw_name] if owner else []):
+        try:
+            out[name] = pwd.getpwnam(name)
+        except KeyError:
+            pass
+    return out
+
+
+def fed_forget(cfg, st, boxes, me):
+    """Machines that left the list, and what the accounts here still have of them."""
+    friends = sb.friend_users()
+    if isinstance(st.get("known"), dict) and any(n not in boxes for n in st["known"]) or st.get("forget"):
+        forget_gone(st, boxes, me, fed_accounts(cfg, friends))
+    else:
+        st["known"] = others_of(boxes, me)
+    if len(boxes) < 2 and any(k.startswith("keys:") for k in st["applied"]):
+        fed_alone(cfg, st, friends)
+
+
+def fed_pull(cfg, st, boxes, me, now):
+    """The other machines' rosters (signed, newer than the last one seen), into st."""
+    port = cfg.get("WEB_PORT", "8090")
+    for peer, ip in boxes.items():
+        if peer == me:
+            continue
+        w, why = sbfed.fetch(ip, port)
+        pdoc = None
+        if w is not None:
+            pdoc, why = sbfed.unwire(w, FED_SIGNERS, peer)
+        if pdoc is not None:
+            ok, why = sbfed.check_roster(pdoc, peer, st["serial"].get(peer, 0), now)
+            if ok:
+                st["serial"][peer] = pdoc["serial"]
+                st["docs"][peer] = pdoc
+        if why and st["applied"].get("err:" + peer) != why:
+            fed_log(st, f"{peer}: {why}")
+        st["applied"]["err:" + peer] = why
+
+
+def fed_sync_once(cfg, a=None):
     force = bool(getattr(a, "force", False))
+    joins_settle(cfg)            # a machine being added or removed when this one stopped: finished first
+    cfg = sb.load_config()
     boxes = sb.boxes(cfg)
     if len(boxes) < 2 or not os.path.exists(FED_KEY):
+        if os.path.exists(FED_STATE):
+            st = fed_state()
+            if st.get("known") or st.get("forget") or st["docs"] or st["applied"]:      # the last other machine left
+                fed_forget(cfg, st, boxes, fed_me(cfg))
+                st["docs"] = {}
+                sb.write_json(FED_STATE, st, mode=0o600)
         # one machine, or federation not set up (fed-init): only this machine's own record
         me = fed_me(cfg)
         records_publish(cfg, me, record_self(cfg, me, sbfed.role(cfg)), {})
@@ -80,6 +148,7 @@ def fed_sync(cfg, a=None):
         return
     st = fed_state()
     fed_autotrust(cfg, boxes, me, st)
+    fed_forget(cfg, st, boxes, me)
     friends = sb.friend_users()
     # 1. this box's roster: each account's box-to-box key (made on first use) and, on its home box, the
     #    keys the user added themselves (their laptop)
@@ -117,6 +186,14 @@ def fed_sync(cfg, a=None):
     owner = sb.owner_account(cfg)
     # rosters are readable by every account here and on the other machines: only the friend-level copy goes in,
     # with the full record's digest; root on the others fetches the full one with a signed request (record_full)
+    owner_ssh = owner_offer(owner, boxes)
+
+    def about_machines():    # again after the list was taken over: `cfg` and `boxes` are the new ones then
+        nonlocal owner_ssh
+        owner_ssh = owner_ssh or owner_offer(owner, boxes)
+        d = sb.read_json(FED_DRIFT, {}) or {}
+        return {**list_for_roster(cfg, boxes, me, my_role), "links": sbjoin.links_of(boxes, me, signers_keys(), st["docs"]),
+                "owner_ssh": owner_ssh, "differs": sorted(d.get("differs") or {})[:40] if my_role == "secondary" else None}
     doc = sbfed.build_roster(me, my_role, users, time.time_ns() // 1_000_000, now, host_key,
                              power, my_holds, roster_handover(hs), public=public_tunnel(cfg),
                              record=sbrecord.public_copy(my_record),
@@ -127,7 +204,7 @@ def fed_sync(cfg, a=None):
                                                                        "maintenance-others.json"), None),
                              nix=nix_offer(), settings=sbfed.shared_settings(cfg) if my_role == "primary" else None,
                              witness=witness_offer(cfg) if my_role == "primary" else None,
-                             owner_keys=sbfed.account_key_prints(owner.pw_dir) if owner else None)
+                             owner_keys=sbfed.account_key_prints(owner.pw_dir) if owner else None, machines=about_machines())
     why = "this machine's record is too big for its roster: the others get only its full record" \
         if my_record and "record" not in doc else ""
     if st["applied"].get("record_too_big", "") != why:
@@ -140,23 +217,16 @@ def fed_sync(cfg, a=None):
             print("fed-sync: the main role moved during this run; the next run publishes", file=sys.stderr)
             return
         sb.write_json(FED_ROSTER, sbfed.wire(doc, FED_KEY), mode=0o644)
-    # 2. the other boxes' rosters (signed, newer than the last one seen)
-    port = cfg.get("WEB_PORT", "8090")
-    for peer, ip in boxes.items():
-        if peer == me:
-            continue
-        w, why = sbfed.fetch(ip, port)
-        pdoc = None
-        if w is not None:
-            pdoc, why = sbfed.unwire(w, FED_SIGNERS, peer)
-        if pdoc is not None:
-            ok, why = sbfed.check_roster(pdoc, peer, st["serial"].get(peer, 0), now)
-            if ok:
-                st["serial"][peer] = pdoc["serial"]
-                st["docs"][peer] = pdoc
-        if why and st["applied"].get("err:" + peer) != why:
-            fed_log(st, f"{peer}: {why}")
-        st["applied"]["err:" + peer] = why
+    # 2. the other boxes' rosters (signed, newer than the last one seen). The main machine tells the others first when its list of
+    #    machines changed, so they take it over now.
+    if my_role == "primary":
+        said = sbjoin.short(machine_key()) + str(sb.token_hash(json.dumps(doc.get("list"), sort_keys=True)))
+        added = any(e["at"] for e in ((doc.get("list") or {}).get("machines") or {}).values())
+        if st["applied"].get("list-said") != said and ("list-said" in st["applied"] or added):
+            nudge(cfg, [p for p in boxes if p != me])
+        st["applied"]["list-said"] = said
+    heard = set(st["docs"])
+    fed_pull(cfg, st, boxes, me, now)
     # 2a. machine records: every account's view of every machine, from the rosters just fetched
     records_publish(cfg, me, my_record, {p: d for p, d in st["docs"].items() if p in boxes})
     # 2b. what every machine needs to turn the others on and off (lib/sbpower.py): wake addresses, and which
@@ -171,15 +241,36 @@ def fed_sync(cfg, a=None):
         my_role = fed_finish_handover(cfg, st, me, now, friends)
     # 3. a secondary copies the primary's accounts (fresh rosters only: a box that's been down for days
     #    never suspends anyone). Two machines that both say they are the main one: follow neither, and say so.
+    listed = False
     with fed_lock(300) as got:  # a hand-over must not change the role while accounts are copied
-        if got and sbfed.role(sb.load_config()) == my_role and \
-                fed_follow(cfg, st, my_role, {p: d for p, d in st["docs"].items() if p in boxes and p != me}, now):
-            friends = sb.friend_users()
+        if got and sbfed.role(sb.load_config()) == my_role:
+            others = {p: d for p, d in st["docs"].items() if p in boxes and p != me}
+            if fed_follow(cfg, st, my_role, others, now):
+                old, friends = friends, sb.friend_users()
+                if set(friends) - set(old):
+                    sync_again()     # the new accounts' keys are made and published at the start of a pass
+            listed = list_follow(cfg, st, my_role, others, now)
+    # 3a. BOXES as it is now: the list just taken over, or a machine added or removed here while this ran. New ones are read
+    #     at once, ones that left are forgotten.
+    cfg = sb.load_config()
+    before, boxes = boxes, sb.boxes(cfg)
+    if me not in boxes or len(boxes) < 2:
+        sb.write_json(FED_STATE, st, mode=0o600)
+        return
+    if boxes != before:
+        fed_pull(cfg, st, {n: ip for n, ip in boxes.items() if before.get(n) != ip}, me, now)
+        fed_forget(cfg, st, boxes, me)
+    # a machine heard for the first time can read this one's roster too now: it may have tried in vain a moment ago
+    nudge(cfg, [n for n in boxes if n != me and (n not in before and listed or n in st["docs"] and n not in heard)])
+    # 3b. what this machine's links look like now goes out in its roster at once, and the main machine hears of a change
+    fed_say_links(cfg, st, doc, about_machines(), my_role, hs)
     # 4. keys + ssh config + pinned host keys, then (as the user) T3 links, gh token, git identity
     docs = {p: d for p, d in st["docs"].items() if p in boxes}
     local_uids = {n: r["uid"] for n, r in friends.items() if r.get("status", "active") == "active"}
     keys = sbfed.merge_keys(local_uids, docs, now)
-    kh = sbfed.known_hosts_lines(boxes, docs)
+    known = sb.read_json(MACHINES_BOOK, {}) or {}    # a new machine's host key, until its own roster says it
+    host_keys = {n: {"host_key": e.get("host_key")} for n, e in (known.get("machines") or {}).items()}
+    kh = sbfed.known_hosts_lines(boxes, {**host_keys, **docs})
     for name, uid in sorted(local_uids.items()):
         try:
             pw = pwd.getpwnam(name)
@@ -209,20 +300,65 @@ def fed_sync(cfg, a=None):
     # are kept working (they end after a month, and new sessions can't move over one that has), and which machines answer
     # is noted (box's fed_peers: without it everything that goes to "the other machines" quietly goes nowhere)
     # ("owner-list": a name of its own, so the first pass that notes it runs at the first sync after an update)
-    if owner and owner.pw_name not in local_uids and now - st["linked"].get("owner-list:" + owner.pw_name, 0) > sbfed.LINK_EVERY:
-        r = user_json(owner, ["link"], {"peers": {p: ip for p, ip in boxes.items() if p != me}, "self": me, "home": True,
-                                        "force": force, "only_t3": True, "note": True}, timeout=600)
-        # a machine that didn't answer is tried again in an hour, not in half a day
-        st["linked"]["owner-list:" + owner.pw_name] = now - (sbfed.LINK_EVERY - 3600 if r.get("away") or not r.get("ok") else 0)
-        if r.get("notes"):
-            fed_log(st, f"{owner.pw_name}: " + "; ".join(r["notes"])[:300])
+    if owner and owner.pw_name not in local_uids:
+        fed_owner(st, owner, boxes, me, docs, now, force)
     sb.write_json(FED_STATE, st, mode=0o600)
+    joins_publish()     # how far new machines are, for the website
     # 5. which machines may build Nix derivations for each other (lib/sbnixremote.py)
     if os.path.exists(sbnixremote.MARKER):
         builders = sbnixremote.peers_from(boxes, me, docs, now)
         if sbnixremote.apply_peers(me, builders):
             fed_log(st, "Nix builds: " + (", ".join(sorted(builders)) or "this machine only"))
             sb.write_json(FED_STATE, st, mode=0o600)
+
+
+def fed_say_links(cfg, st, doc, about, my_role, hs):
+    """Publish the roster again when what it says about the machines changed during this run, and tell the main machine when a
+    link came or went (not when only its age did)."""
+    def shape(links):
+        return {n: [v["key"], bool(v["ts"])] for n, v in (links or {}).items()}
+    fresh = {k: v for k, v in about.items() if v is not None}
+    changed = shape(fresh.get("links")) != shape(doc.get("links")) or \
+        any(fresh.get(k) != doc.get(k) for k in ("list", "list_from", "differs", "backup_on", "owner_ssh"))
+    if changed:
+        doc = {**{k: v for k, v in doc.items() if k not in about}, **fresh, "serial": max(doc["serial"] + 1, time.time_ns() // 1_000_000),
+               "ts": int(time.time())}
+        with fed_lock(120) as got:
+            if got and sbfed.role(sb.load_config()) == my_role and handover_state() == hs:
+                sb.write_json(FED_ROSTER, sbfed.wire(doc, FED_KEY), mode=0o644)
+    now_said = json.dumps([shape(fresh.get("links")), fresh.get("differs"), sorted(doc["users"])], sort_keys=True)
+    if my_role == "secondary" and st["applied"].get("links-said") != now_said:
+        main = (fresh.get("list_from") or {}).get("main")
+        if main:
+            nudge(cfg, [main])
+        st["applied"]["links-said"] = now_said
+
+
+def fed_owner(st, owner, boxes, me, docs, now, force):
+    """The owner account's part: with machines that joined with a code, its SSH between them (sbjoin.owner_may); the T3 links."""
+    name = owner.pw_name
+    payload = owner_access(boxes, me, docs, now)
+    h, changed = sb.token_hash(json.dumps(payload, sort_keys=True)), False
+    if any(payload.values()) and st["applied"].get("keys:" + name) != h or not any(payload.values()) and "keys:" + name in st["applied"]:
+        if user_json(owner, ["apply"], payload, timeout=60).get("ok"):
+            changed = True
+            if any(payload.values()):
+                st["applied"]["keys:" + name] = h
+            else:
+                st["applied"].pop("keys:" + name)
+    peers = {p: ip for p, ip in boxes.items() if p != me}
+    if changed or force or st["applied"].get("owner-peers") not in (None, peers) \
+            or now - st["linked"].get("owner-list:" + name, 0) > sbfed.LINK_EVERY:
+        r = user_json(owner, ["link"], {"peers": peers, "self": me, "home": True, "force": force, "only_t3": True, "note": True},
+                      timeout=600)
+        # a machine that didn't answer is tried again in an hour, not in half a day; a new one at every sync for its first hour
+        away = r.get("away") or ([] if r.get("ok") else sorted(peers))
+        new = [p for p in away if now - int(((sb.read_json(MACHINES_BOOK, {}) or {}).get("machines") or {}).get(p, {}).get("at") or 0) < 3600]
+        st["linked"]["owner-list:" + name] = now - (sbfed.LINK_EVERY if new else sbfed.LINK_EVERY - 3600 if away else 0)
+        st["applied"].update({"owner-away": away, "owner-t3": r.get("t3_failed") or {}})
+        if r.get("notes"):
+            fed_log(st, f"{name}: " + "; ".join(r["notes"])[:300])
+    st["applied"]["owner-peers"] = peers
 
 
 def nix_offer():
@@ -304,13 +440,7 @@ def fed_power(boxes, me, my_role, now, st, power, my_holds):
                                     machines, now, own={p: d.get("holds") for p, d in docs.items()})
         sbpower.write_power(POWER_FILE, machines, holds)
     # allowed_signers written before power requests existed trust each key for rosters only
-    try:
-        text = open(FED_SIGNERS).read()
-        up = sbfed.upgrade_signers(text)
-        if up != text:
-            sbfed.write_private(FED_SIGNERS, up, mode=0o600)
-    except OSError:
-        pass
+    signers_edit(fn=sbfed.upgrade_signers)
 
 
 def fed_status(cfg, a):
