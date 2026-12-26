@@ -1185,6 +1185,9 @@ class TheMainMachine(Group):
         self.assertEqual(os.stat(self.path("birchbox", "fed/joins-view.json")).st_mode & 0o777, 0o640)
         self.assertEqual(os.stat(self.path("birchbox", "fed/joins.json")).st_mode & 0o777, 0o600)
         self.ask("birchbox", "cancel", "cedarbox")
+        self.assertTrue(sb.read_json(self.path("birchbox", "fed/joins-view.json"))["open"])       # a machine that has it is told no
+        self.ahead += adm.VERIFY_KEEP_S + 60
+        self.sync("birchbox")
         self.assertFalse(sb.read_json(self.path("birchbox", "fed/joins-view.json"))["open"])
 
     def test_follow_is_only_for_a_machine_that_says_it_is_the_main_one(self):

@@ -1048,8 +1048,8 @@ def join_was_done(cfg, main_ip):
 
 
 def join_finish(name, main):
+    join_note("joined", name, main, f"{name} joined {main}.")      # said before the code goes: a stop in between says it again
     join_end()
-    join_note("joined", name, main, f"{name} joined {main}.")
     sb.log_event("machine_join_done", None, main=main)
     join_first_syncs(main)
 
