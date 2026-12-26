@@ -394,7 +394,7 @@ def look():
             "note": "Linux inside Windows can't see USB sticks: run this with Windows' own Python." if wsl else "",
             "treehouse_machine": treehouse_here(), "sticks": [d for d in ds if not d["why_not"]],
             "refused": [{"dev": d["dev"], "model": d["model"], "why": d["why_not"]} for d in ds if d["why_not"] and d["usb"]],
-            "free_here": shutil.disk_usage(work_dir()).free, "time_zone": zone_here(), "ssh_keys": keys_here(),
+            "free_here": shutil.disk_usage(os.path.expanduser("~")).free, "time_zone": zone_here(), "ssh_keys": keys_here(),
             "tailscale_machines": tailnet(), "account": re.sub(r"[^a-z0-9-]", "", os.path.basename(os.path.expanduser("~")).lower()),
             "password_step": password_step()}
 
@@ -973,13 +973,14 @@ def eject(dev):
     if WINDOWS:
         return False
     if shutil.which("udisksctl"):
-        return sh(["udisksctl", "power-off", "--no-user-interaction", "-b", dev], 60).returncode == 0
-    return False
+        sh(["udisksctl", "power-off", "--no-user-interaction", "-b", dev], 60)
+    return True                 # everything is on the stick already (it was read back), and nothing has it mounted for writing
 
 
 def elevated_windows(a):
     """Windows asks once whether this may change the computer; the part that writes runs in that second, allowed process."""
     args = ",".join("'" + x.replace("'", "''") + "'" for x in (f'"{os.path.abspath(__file__)}"', "--dir", f'"{work_dir()}"', "make", "--go", a.go))
+    drop("status.json")
     p = subprocess.Popen(["powershell", "-NoProfile", "-Command",
                           f"Start-Process -FilePath '{sys.executable}' -ArgumentList {args} -Verb RunAs -WindowStyle Hidden -Wait"])
     last = None

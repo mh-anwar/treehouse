@@ -18,6 +18,9 @@ on:
              nix/parts/first-start.nix, lib/sbscreen.py, lib/treehouse-screen, .github/workflows/image.yml ]
 permissions:
   contents: read
+concurrency:       # a new push to a pull request replaces its run; a release never loses its own
+  group: image-${{ inputs.ref || github.ref }}
+  cancel-in-progress: ${{ !inputs.ref }}
 jobs:
   build:
     if: ${{ inputs.ref || !github.event.pull_request.draft }}
