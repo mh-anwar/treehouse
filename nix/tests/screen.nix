@@ -8,6 +8,10 @@ pkgs.testers.runNixOSTest {
     imports = [ self.nixosModules.default ];
     virtualisation = { cores = 4; memorySize = 6144; diskSize = 8192; };
     networking.hostName = "birchbox";
+    # the /usr/bin of a real machine, which the PATH of an agent depends on (see treehouseModule in vm.nix)
+    fileSystems = lib.mkVMOverride {
+      "/usr/bin".options = lib.mkOverride 9 [ "bind-mount=/bin" "fallback-path=/run/treehouse-bin" "nofail" ];
+    };
     boot.loader.grub.enable = false;
     services.treehouse = {
       enable = true;
@@ -97,11 +101,11 @@ pkgs.testers.runNixOSTest {
 
     with subtest("it is in the agent's own control group, and ends with the agent"):
         group = machine.succeed("cat /proc/$(systemctl show -P MainPID agent-bob)/cgroup")
-        for p in ("Xvnc", "jwm", "xterm"):
-            assert machine.succeed(f"cat /proc/$(pgrep -u bob -x {p})/cgroup") == group, p
+        for p in ("[X]vnc :", "[j]wm -f", "[x]term"):
+            assert machine.succeed(f"cat /proc/$(pgrep -o -u bob -f '{p}')/cgroup") == group, p
         machine.succeed("kill -9 $(systemctl show -P MainPID agent-bob)")
-        machine.wait_until_fails("pgrep -u bob -x 'Xvnc|jwm|xterm'", timeout=20)
-        machine.succeed(f"test -z \"$(ls {folder})\" && test ! -e /tmp/.X11-unix/X{d[1:]} && pgrep -u carol -x Xvnc")
+        machine.wait_until_fails("pgrep -u bob -f '[X]vnc :|[j]wm -f|[x]term'", timeout=20)
+        machine.succeed(f"test -z \"$(ls {folder})\" && test ! -e /tmp/.X11-unix/X{d[1:]} && pgrep -u carol -f '[X]vnc :'")
     machine.succeed("systemctl stop agent-carol")
 
     with subtest("after an update every account's tools are tried, and what fails is on the list"):
