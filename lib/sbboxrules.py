@@ -337,6 +337,7 @@ TOPIC_LINES = {  # `box help`: one line per topic (a test checks every topic has
     "rules": "the rules every agent gets, and the user's own rules on all their machines",
     "settings": "everything on the dashboard, as commands",
     "backup": "the hourly backup, and backing up to another linked machine",
+    "drives": "this machine's drives, what each is used for, and setting one up",
     "records": "everything about each machine and laptop, for the day one doesn't come back",
     "words": "the words treehouse uses with people",
     "commands": "every box command, one line each",

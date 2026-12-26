@@ -43,7 +43,7 @@ Never ask for passwords or tokens in chat.
 - Caches (`~/.cache`, `~/.npm`, `~/.gradle/caches`, …) unused for {cache_ttl} days are deleted. Over the disk budget,
   caches and build outputs (`node_modules`, `target/`, `.venv`, …) go right away, then archives (oldest first).
   A project itself is only ever archived, never deleted straight away. Unpushed work is never deleted.
-- `/tmp` files older than {tmp_ttl} days are deleted.{scratch_note}
+- `/tmp` files older than {tmp_ttl} days are deleted (after 1 day while the disk is low).{scratch_note}
 - Once a week caches that rebuild themselves are cleared too (`box help clean`).
 - Paths from the user's computer (`~/Downloads`, `C:\...`) don't exist here and the clipboard isn't shared. To hand
   over a file, push it to git or serve it on a port and give them the link; never ask them to copy it in a terminal.
@@ -656,6 +656,24 @@ Owner only: turning the machines on and off from another one. Treehouse never tu
 - A machine turned off this way stays off: the other machines don't wake it (they do wake one that drops off by
   itself, like after a power cut) until it's turned on again.
 
+@@ drives
+`box drives`: every drive of this machine, how it is doing, what it is used for, and why not when it isn't.
+- treehouse looks at them every hour. A second drive that is built in, mounted at every start and healthy is used by itself:
+  for backups (`box help backup`), and for idle temporary files.
+- Idle temporary files: once less than 40% of the system's disk is free, folders in /tmp of 100 MB and more that nobody used
+  for 6 hours move to that drive. A link stays in their place, so the path works as before. They are kept for up to 14
+  days there, less when that drive runs short of room. What is in use never moves. Other accounts can't open them there: share
+  files in a folder of the group, not in /tmp.
+- To keep such a folder, copy the files and not the link: `cp -rL /tmp/x ~/x` or `cp -r /tmp/x/. ~/x`. (When only the link was
+  moved, treehouse brings the files to it before it clears the drive.)
+- A drive that stops answering, reports damaged spots or gets new connection errors is left alone, and it goes on the list of
+  problems. Drives on USB are never used by themselves.
+- A drive that is "Not in use" (for an agent of the owner account). Look at what is on it first: `lsblk -f`, and mount it read-only if it has
+  files. Formatting deletes everything on it for good: say in plain words which drive (model, size) and what is on it, and do it
+  only after a clear yes to exactly that from the owner. Then `sudo mkfs.ext4 -L data /dev/PARTITION`, add its UUID to
+  `services.treehouse.dataDisks` in /etc/nixos/treehouse.nix (`{{ mountPoint = "/data"; uuid = "..."; fsType = "ext4"; }}`) and run
+  `sudo treehouse-switch`. A missing drive never stops the machine from starting. treehouse uses it from the next hour on.
+- Leave a drive alone: `SPARE_DRIVES_SKIP=/data` in /etc/sharedbox/sharedbox.conf; `SPARE_DRIVES=off` for all of them.
 @@ records
 Every machine keeps a record of itself and the last copy of every other machine's record, so when one goes down
 the others still know everything about it. `box record` lists the machines and laptops (and prints the full
@@ -968,6 +986,14 @@ The owner gets a message only for an emergency, or for a decision only they can 
 - A machine that is off gets an agent first; the owner hears after two hours. Package requests are decided by an agent
   (`box help requests`): the owner is asked only about money, a friend's access, deleting something or a real risk.
 - At most 3 threads a day over all machines, and 3 more for emergencies; the same problem at most once a week, in the same thread, 3 times in all.
+- Found early, while there is time: a Tailscale sign-in that runs out within 21 days (or has), a data drive that isn't mounted
+  or fills up, a passphrase that somebody must type after the nightly restart, programs stuck on a drive that doesn't
+  answer, memory that runs out again and again, T3 Connect that no longer reaches this T3. Each only after two checks an
+  hour apart. The Tailscale ones go straight to the owner, with the link: no agent can click there. Something a person
+  switched off (Tailscale, a machine under `box maintenance`) is never reported.
+- A full disk: a few GB are held back in a file and let go when the disk is nearly full (checked every minute), so T3 can
+  still save and start. The problem names what grew in the day before, and the normal cleanups run at once. It buys time,
+  no more: a program that writes without end fills that too. The file is made again once there is room.
 - `box problems start KEY`: start one now, also on a machine that has the problem (on the main machine; the owner asked).
 - For the agent in the thread: `box problems done KEY "one sentence" --result fixed|not-ours|needs-owner`, and at most
   once per problem `box problems ask KEY "one question"`. Its rules: `~/.local/share/treehouse/crash-review/PROBLEMS.md`.

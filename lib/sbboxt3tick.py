@@ -411,6 +411,9 @@ def t3_tick(plan, now=None):
     client_ts = max(last_client, st.get("client_ts", 0), now if clients else 0, started)
     save(work_ts=work_ts, client_ts=client_ts)
     out["idle_min"] = int((now - max(work_ts, client_ts)) // 60)
+    if out["owner"] and (now - st.get("connect_ts", 0) >= CONNECT_EVERY or st.get("connect_bad")):
+        out["connect"] = t3_connect_state()   # None: not linked
+        save(connect_ts=now, connect_bad=(out["connect"] or {}).get("ok") is False)
     if work:
         return out
     if target and out["version"] and out["version"] != target and now - work_ts >= quiet:
@@ -433,6 +436,21 @@ def t3_tick(plan, now=None):
                    why="no client and no work for " + (f"{m // 60} h {m % 60} min" if m >= 60 else f"{m} min"))
         save(work_ts=0, client_ts=0)
     return out
+
+
+CONNECT_EVERY = 3500   # hourly; every tick while it is unreachable, so "it works again" is known soon
+
+
+def t3_connect_state():
+    """Can other devices reach this T3 through T3 Connect? T3 knows (it asks for its own public address): {"ok", "cause"},
+    None when it isn't linked. About a second."""
+    import sbwarn
+    try:
+        r = subprocess.run(["t3", "connect", "status", "--json"], capture_output=True, text=True, errors="replace",
+                           timeout=60, stdin=subprocess.DEVNULL, env=dict(user_env(), T3CODE_TELEMETRY_ENABLED="false"))
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return sbwarn.connect_answer(r.stdout)
 
 
 def t3_agents_weight():

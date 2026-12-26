@@ -28,7 +28,7 @@ from sbboxmachines import (
     cmd_laptop, cmd_maintenance, cmd_power, cmd_record, cmd_shutdown, cmd_tune, cmd_wake, machines_main,
     machines_roles)
 from sbboxprojects import (
-    cmd_cache_pass, cmd_me, cmd_me_export, cmd_me_key, cmd_me_move, cmd_me_private_peer,
+    cmd_cache_pass, cmd_drives, cmd_drives_pass, cmd_me, cmd_me_export, cmd_me_key, cmd_me_move, cmd_me_private_peer,
     cmd_me_tick, cmd_pass, cmd_projects, cmd_projects_here,
     cmd_projects_sync, cmd_scratch_pass, cmd_teammates, cmd_telegram, cmd_telemetry, cmd_telemetry_export, projects_remote,
     projects_t3_add)
@@ -127,6 +127,8 @@ def build_parser():
     x.add_argument("--raw", action="store_true", help=argparse.SUPPRESS)  # `key`: only `box backup to` over SSH
     x.add_argument("--json", action="store_true")
     x.set_defaults(fn=cmd_backup)
+    x = s.add_parser("drives", help="every drive of this machine: how it is doing, what it is used for (box help drives)")
+    x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_drives)
     x = s.add_parser("record", help="everything about each machine and laptop, kept on every machine, for the day "
                      "one doesn't come back: hardware, drives, startup, network, how to get in, servers, backups "
                      "(box help records)")
@@ -365,6 +367,7 @@ def build_parser():
     x.add_argument("topic", nargs="?"); x.set_defaults(fn=cmd_help)
     s.add_parser("_pass").set_defaults(fn=cmd_pass)
     s.add_parser("_cache-pass").set_defaults(fn=cmd_cache_pass)
+    s.add_parser("_drives-pass").set_defaults(fn=cmd_drives_pass)   # sharedbox-drives.timer, as each account
     s.add_parser("_scratch-pass").set_defaults(fn=cmd_scratch_pass)  # the janitor tick, as each account
     s.add_parser("_weekly-clean").set_defaults(fn=cmd_weekly_clean)
     s.add_parser("_t3-wake").set_defaults(fn=cmd_t3_wake)  # older janitors, for a T3 that isn't running

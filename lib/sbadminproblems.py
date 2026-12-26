@@ -80,14 +80,20 @@ def tell_owner(cfg, req, now=None):
     key, kind, on = (str(req.get(k) or "") for k in ("key", "kind", "on"))
     own = sb.owner_account(cfg)
     if not sb.problem_agent(cfg) or not own or sbfed.role(cfg) != "primary" or not sbproblems.KEY_RE.fullmatch(key) \
-            or kind not in sbproblems.URGENT or on not in {*sb.boxes(cfg), socket.gethostname()}:
+            or kind not in sbproblems.URGENT + sbproblems.PERSON or on not in {*sb.boxes(cfg), socket.gethostname()}:
         return {"ok": False, "error": "That can't be sent from here."}
     os.makedirs(os.path.dirname(ASKED), mode=0o750, exist_ok=True)
     with sb.file_lock(ASKED + ".lock", wait=20):
         asked = {k: t for k, t in (sb.read_json(ASKED, {}) or {}).items() if now - t < ASK_AGAIN}
         if sbproblems.asked(key, now, req["since"] if type(req.get("since")) is int else 0):
             return {"ok": True, "sent": False}
-        title, text = sbproblems.plain(kind, on, str(req.get("why") or ""))
+        link, own_server = "", False
+        if kind in sbproblems.PERSON:   # linked machines are on one tailnet: this one's server is that one's too
+            import sbwarn
+            own_server = sbwarn.own_server(sbwarn.tailscale_api("prefs"))
+            if on == sbfed.self_name(sb.boxes(cfg), sb.tailscale_ip4(), socket.gethostname()):
+                link = sbwarn.sign_in_link()
+        title, text = sbproblems.plain(kind, on, str(req.get("why") or ""), link, own_server)
         sbmsg.deliver_system(own.pw_name, title[:60], {"context": text, "via": "problems", "problem": key[:6]}, level="high",
                              as_root=os.geteuid() == 0)
         asked[key] = now

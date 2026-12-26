@@ -666,7 +666,7 @@ let
       sh("cp ${clientKey}/id /tmp/id && chmod 600 /tmp/id")
       out = ""
       for i in range(40):
-          r = subprocess.run(SSH + " 'hostname; test -s /run/treehouse-ts/tailscaled.state && echo ts-state-copied; systemctl is-active tailscaled; cat /sys/class/watchdog/watchdog0/state'", shell=True, capture_output=True, text=True)
+          r = subprocess.run(SSH + " 'hostname; test -s /run/treehouse-ts/tailscaled.state && echo ts-state-copied; systemctl is-active tailscaled; cat /sys/class/watchdog/watchdog0/state; command -v nixos-enter'", shell=True, capture_output=True, text=True)
           if r.returncode == 0:
               out = r.stdout
               break
@@ -675,6 +675,7 @@ let
       assert "treehouse-rescue" in out, "no SSH into the rescue system with the key from the EFI partition"
       assert "ts-state-copied" in out, "the Tailscale state wasn't copied"
       assert "active" in out.split("ts-state-copied", 1)[1], "the watchdog isn't active"
+      assert "bin/nixos-enter" in out, "the steps in a machine's record (lib/sbrecord.py) need nixos-enter"
       rescue.wait_for_console_text("gave the newest versions another try", timeout=300)
       rescue.wait_for_console_text("reboot", timeout=120)
       rescue.wait_for_shutdown()

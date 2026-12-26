@@ -72,6 +72,23 @@ def _lstat(p):
         return None
 
 
+IDLE_FOLDER = "treehouse-idle"   # on a second drive: idle folders from /tmp (lib/sbdrives.py)
+
+
+def on_other_drive(path):
+    """A link to an idle folder on a second drive that is mounted: lib/sbdrives.py removes both together. With the drive gone
+    the link leads nowhere and ages like anything else in /tmp. Never looks at the drive itself: it may not answer."""
+    try:
+        target = os.readlink(path)
+        top, found, _ = target.partition(f"/{IDLE_FOLDER}/{os.getuid()}/")
+        if not found:
+            return False
+        with open("/proc/self/mountinfo") as f:
+            return any(ln.split()[4] == top for ln in f)
+    except (OSError, IndexError):
+        return False
+
+
 def _is_real_dir(p):
     st = _lstat(p)
     return st is not None and stat.S_ISDIR(st.st_mode)
@@ -678,7 +695,7 @@ def clean_caches(plan, home, now, cwds, over, dry):
             if e.name.startswith(TMP_SKIP_PREFIX):
                 continue
             st = _lstat(e.path)
-            if not st or st.st_uid != me or stat.S_ISSOCK(st.st_mode):
+            if not st or st.st_uid != me or stat.S_ISSOCK(st.st_mode) or on_other_drive(e.path):
                 continue
             # Claude Code nests every project's scratchpad under one /tmp/claude-<uid> folder, so the parent stays
             # hot while any session runs; judge each child folder on its own so dead scratchpads don't sit in tmpfs RAM.
