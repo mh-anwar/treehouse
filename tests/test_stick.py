@@ -298,7 +298,9 @@ class Release(Case):
             with open(os.path.join(self.d, name), "wb") as f:
                 f.write(body)
         image = {**m, "parts": [{**p, "url": f"file://{self.d}/{p['name']}"} for p in m["parts"]]}
-        with mock.patch.object(ts.time, "sleep"):
+        with mock.patch.object(ts.shutil, "disk_usage", return_value=mock.Mock(free=10**8)), self.assertRaises(ts.Stop):
+            ts.fetch(image, lambda *a, **k: None)           # no room: said before the download
+        with mock.patch.object(ts.time, "sleep"), mock.patch.object(ts.shutil, "disk_usage", return_value=mock.Mock(free=10**12)):
             whole = ts.fetch(image, lambda *a, **k: None)
             with open(whole, "rb") as f:
                 self.assertEqual(f.read(), data)
