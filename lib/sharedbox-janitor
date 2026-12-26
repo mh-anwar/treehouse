@@ -441,6 +441,7 @@ def cmd_tick(cfg, a):
         projects_everywhere(cfg, users)
 
 
+TMP_LOW_DAYS = 1      # leftovers in /tmp while the disk is low (less than DISK_LOW_FREE_PCT free)
 SCRATCH_EVERY = 3600  # the agent scratch pass runs at most this often
 
 
@@ -654,7 +655,7 @@ def cmd_run(cfg, a):
                 "force_caches": critical,
                 "project_ttl_days": sb.cfg_int(cfg, "PROJECT_TTL_DAYS") * scale,
                 "cache_ttl_days": sb.cfg_int(cfg, "CACHE_TTL_DAYS") * scale,
-                "tmp_ttl_days": sb.cfg_int(cfg, "TMP_TTL_DAYS"),
+                "tmp_ttl_days": tmp_ttl_days(cfg, low),
                 "warn_days": sb.cfg_int(cfg, "WARN_DAYS"),
                 "archive_days": sb.cfg_int(cfg, "ARCHIVE_DAYS"),
                 "worktree_idle_days": int(cfg.get("WORKTREE_IDLE_DAYS", "7") or 0) * scale,
@@ -688,7 +689,7 @@ def cmd_run(cfg, a):
             # events.jsonl is world-readable: keep the friend-controlled error text in the journal only
             sb.log_event("janitor_error", name, error=type(e).__name__)
             print(f"{name}: error: {str(e)[-1000:]!r}", file=sys.stderr)
-    owner_cache_passes(cfg, users, a)
+    owner_cache_passes(cfg, users, a, low)
     if low:
         low_disk_copies(cfg, a)
     if not a.dry_run:
@@ -704,14 +705,20 @@ def cmd_run(cfg, a):
                           for k, v in usage_out["users"].items()}, indent=2))
 
 
-def owner_cache_passes(cfg, users, a):
+def tmp_ttl_days(cfg, low):
+    """Days a leftover in /tmp stays unused before it goes: TMP_TTL_DAYS, at most TMP_LOW_DAYS while the disk is low."""
+    days = sb.cfg_int(cfg, "TMP_TTL_DAYS")
+    return min(days, TMP_LOW_DAYS) if low else days
+
+
+def owner_cache_passes(cfg, users, a, low):
     """The owner accounts get no budget and no project archiving, but caches nothing has used for
     CACHE_TTL_DAYS (and what uv/pnpm can prune) still go: they otherwise grow without end."""
     names = set(sb.admin_users(cfg))
     owner = sb.owner_account(cfg)
     if owner:
         names.add(owner.pw_name)
-    plan = {"cache_ttl_days": sb.cfg_int(cfg, "CACHE_TTL_DAYS"), "tmp_ttl_days": sb.cfg_int(cfg, "TMP_TTL_DAYS"),
+    plan = {"cache_ttl_days": sb.cfg_int(cfg, "CACHE_TTL_DAYS"), "tmp_ttl_days": tmp_ttl_days(cfg, low),
             "dry_run": a.dry_run}
     for name in sorted(names - set(users)):
         if a.user and name != a.user:
