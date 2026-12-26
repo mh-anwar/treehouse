@@ -57,7 +57,8 @@ choices, and leave hardware, identity and secrets local. Test the affected paths
 - `lib/box`: starts the CLI friends' agents use. Its code is in `lib/sbbox*.py`, one module per part, each importing
   only ones listed before it: core, ask, shell, agents, serve, people, t3, chat, skills, accounts, fed, crash, problems, t3tick, status,
   rules, machines, projects, portal, then `sbboxcli.py` (all commands and options). Tests: `sbtestenv.load_box()`. `share/AGENTS.md` + `share/HELP.md`: the rules every agent on the
-  box gets (keep AGENTS.md lean, ~1k tokens; details go in HELP.md).
+  box gets. Keep AGENTS.md short: a rule stays there when breaking it does damage, or every session needs it; the rest is a
+  topic in HELP.md. A problem that came up twice gets an entry in the topic `known` (See, Check, Do, Open), taken out when it is fixed.
 - `install.sh`: must stay additive and idempotent. Never restart sshd/tailscale/network/firewall, never reboot.
   On NixOS it only copies the code for the package (`--code-to`) and keeps the state outside the configuration
   (`--state-only`, at boot and after every switch); units, packages and the network are in `nix/` (docs/nixos.md).

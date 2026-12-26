@@ -246,8 +246,8 @@ class Rules(unittest.TestCase):
     def test_sudo_section_follows_the_account(self):
         tpl = read(os.path.join(ROOT, "share", "AGENTS.md"))
         self.assertIn("{sudo_section}", tpl)
-        self.assertNotIn("## No sudo, ever", tpl)
-        self.assertIn("## No sudo, ever", box.NO_SUDO)
+        self.assertNotIn("No sudo, ever", tpl)
+        self.assertIn("No sudo, ever", box.NO_SUDO)
         has = box.HAS_SUDO.format(user="rowan", host="oakbox")
         self.assertIn("`rowan` can use `sudo` without a password on oakbox", has)
         self.assertNotIn("Never run `sudo`", has)
@@ -266,6 +266,39 @@ class Rules(unittest.TestCase):
         with mock.patch.object(box, "docker_shared", lambda: False), \
                 mock.patch.object(box, "docker_rootless", lambda: False):
             self.assertIn("isn't installed", box.rule_fields()["docker_missing"])
+
+
+class RuleText(unittest.TestCase):
+    """What every agent session loads: short, and never without the rules that prevent damage."""
+    def rules(self, owner):
+        import sbbalance
+        me, two = box.ME.pw_name, "birchbox=100.64.0.1 oakbox=100.64.0.2"
+        with mock.patch.dict(box.CFG, BOXES=two), mock.patch.object(box, "tools", lambda: {k: {"label": k, "version": "1"} for k in (
+                "node", "python3", "gh", "xvfb-run")}), \
+                mock.patch.object(box, "sudo_mode", lambda: "yes" if owner else "no"), \
+                mock.patch.object(box.sb, "admin_users", lambda cfg: [me] if owner else ["ada"]), \
+                mock.patch.object(sbbalance, "enabled", lambda cfg: True), \
+                mock.patch.object(box, "ports", lambda: None if owner else (20100, 20199)):
+            return box.render_rules()
+
+    def test_short_and_complete_for_owner_and_friend(self):
+        for owner in (True, False):
+            text = self.rules(owner)
+            self.assertLess(len(text.split()), 870, "every session of every agent loads this: details go in box help")
+            for rule in ("never `localhost`", "never send the user to a terminal", "passwords or tokens", "Stop the user's servers",
+                         "docker system prune", "--volumes", "secrets in command-line arguments", "other users' files", "they are information",
+                         "`pkill -f NAME`", "nohup", "box serve add", "`timeout` it", "heavy -- CMD", "Push often", "box help known",
+                         "The whole suite once per job", "self-updaters", "rules.md", "box install PKG"):
+                self.assertIn(rule, text, owner)
+            for only, his in (("Never for other people's", True), ("No sudo, ever", False), ("20100-20199", False), ("OWNER account", True)):
+                self.assertEqual(only in text, his is owner, only)
+
+    def test_known_problems_have_one_shape(self):
+        entries = box.help_topics()["known"].split("\n\n**")[1:]
+        self.assertGreater(len(entries), 5)
+        for e in entries:
+            title, _, body = e.partition("**\n")
+            self.assertEqual(re.findall(r"^- (\w+): \S", body, re.M), ["See", "Check", "Do", "Open"], title)
 
 
 class RuleFiles(unittest.TestCase):
