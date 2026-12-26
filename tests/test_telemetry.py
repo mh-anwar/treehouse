@@ -339,7 +339,7 @@ class StoreTest(unittest.TestCase):
                            "events": [{"ts": NOW, "box": "b1", "kind": "boot", "detail": "clean"}]})
         T.close(self.con)
         self.assertFalse(os.path.exists(self.path + "-wal"))      # folded in for read-only readers
-        lines = list(T.read(self.path, lambda c: list(T.export(c, 0))))
+        lines = list(T.export_file(self.path, 0))
         dst = T.connect(os.path.join(self.tmp.name, "fleet.db"))
         n = T.import_lines(dst, lines + [json.dumps({"t": "sqlite_master", "c": ["x"], "r": [[1]]}),
                                          json.dumps({"t": "samples", "c": ["ts", "box; DROP TABLE x"], "r": [[1, 2]]}),
@@ -353,6 +353,27 @@ class StoreTest(unittest.TestCase):
         self.assertEqual((cols, rows), (["n"], [(2,)]))
         with self.assertRaises(sqlite3.Error):
             T.sql(self.path, "DELETE FROM samples")
+        self.con = T.connect(self.path)
+
+
+    def test_export_survives_a_rewrite_mid_pull(self):
+        """A pull streams for minutes; the collector rewrites the file every minute. One read caught mid-rewrite
+        ("database disk image is malformed") is read again, and every row still arrives."""
+        T.store(self.con, {"samples": [sample(NOW - 86400 + i * 600) for i in range(144)]})
+        T.close(self.con)
+        real, opened = T.open_ro, []
+
+        def flaky(path):
+            opened.append(path)
+            if len(opened) == 4:
+                raise sqlite3.DatabaseError("database disk image is malformed")
+            return real(path)
+        with unittest.mock.patch.object(T, "open_ro", flaky), unittest.mock.patch.object(T.time, "sleep", lambda s: None):
+            lines = list(T.export_file(self.path, 0, window=3600))
+        dst = T.connect(os.path.join(self.tmp.name, "fleet.db"))
+        self.assertEqual(T.import_lines(dst, lines), {"samples": 144})
+        self.assertGreater(len(opened), 20)  # one short read per hour of data, not one long one
+        dst.close()
         self.con = T.connect(self.path)
 
 
