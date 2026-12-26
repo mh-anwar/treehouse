@@ -9,6 +9,7 @@ in
 {
   imports = [
     ./parts/core.nix
+    ./parts/first-start.nix
     ./parts/machine.nix
     ./parts/backup-mirror.nix
     ./parts/recovery.nix

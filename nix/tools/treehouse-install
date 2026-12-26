@@ -5,14 +5,19 @@ stick (nix/installer-image.nix) and is the only program a person sees there.
 Every question comes first, then one confirmation; nothing is written to any drive before that. After it, no more
 questions: partition, install the newest treehouse release, restart into a treehouse machine.
 
-A stick made with treehouse-usb-auto carries the answers in /iso/treehouse-auto.json: then nobody is ever asked anything.
-It takes the first drive (SATA by port, then NVMe), shows what it will erase for a minute, installs and restarts. What is
-missing (internet, a drive) it waits for. A computer with treehouse on any of its drives is left alone: a stick that was
-left in, or put into the wrong machine, erases nothing.
+A stick made with treehouse-stick carries the answers in /iso/treehouse-auto.json: then it goes on by itself. It takes the
+drive the answers name, else the only drive, else the first empty one, shows for a minute what it will erase, installs and
+restarts. When every one of several drives holds data it erases none and asks. What is missing (internet, a drive) it waits
+for. A computer that already has treehouse is started from its own drive: a stick that was left in, or put into the wrong
+machine, erases nothing and stops nothing.
+
+What it does is one state with a fixed code (lib/sbscreen.py): on the screen, in /run/treehouse/installer.json, and as a line of
+JSON on the first serial port. The output of the programs it runs goes to /run/treehouse/install.log.
 
   TREEHOUSE_INSTALL_FLAKE    install this flake reference instead of the newest release (tests)
   TREEHOUSE_INSTALL_TS_ARGS  extra arguments for `tailscale up` (tests)
 """
+import email.utils
 import getpass
 import glob
 import importlib.machinery
@@ -20,6 +25,7 @@ import importlib.util
 import json
 import os
 import re
+import select
 import shutil
 import subprocess
 import sys
@@ -33,35 +39,98 @@ AUTO = "/iso/treehouse-auto.json"
 AUTO_WAIT_S = 60
 AUTO_TRIES = 3
 UNFINISHED = ".treehouse-installing"     # on the drive until the installation is complete
-RESERVED = {"root", "nixos", "nobody", "sharedbox", "sbshared", "friends", "daemon", "sshd", "messagebus", "wheel",
-            "users", "docker", "adm", "kvm", "ssh-users", "systemd-journal"}
+STATE, LOG = "/run/treehouse/installer.json", "/run/treehouse/install.log"
+HANDOVER_S = 1800             # starting the computer's own drive again within this time: the firmware ignored the last try
 
 
 class Failed(Exception):
-    """Something a person has to know about; the text is shown as it is."""
+    """Something a person has to know about; the text is shown as it is. code: its screen (lib/sbscreen.py)."""
+    def __init__(self, text, code="TH-39"):
+        super().__init__(text)
+        self.code = code
 
 
-def load_setup():
-    path = os.environ.get("TREEHOUSE_SETUP_SOURCE") or \
-        os.path.join(os.path.dirname(os.path.realpath(__file__)), "treehouse-setup")
-    loader = importlib.machinery.SourceFileLoader("treehouse_setup", path)
-    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("treehouse_setup", loader))
+def load(name, env):
+    path = os.environ.get(env) or os.path.join(os.path.dirname(os.path.realpath(__file__)), name)
+    mod_name = name.replace("-", "_")
+    loader = importlib.machinery.SourceFileLoader(mod_name, path)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(mod_name, loader))
     sys.dont_write_bytecode = True
     loader.exec_module(mod)
     return mod
 
 
-setup = load_setup()
+setup = load("treehouse-setup", "TREEHOUSE_SETUP_SOURCE")
+stick = load("treehouse-stick", "TREEHOUSE_STICK_SOURCE")      # the answers: checked by the same code that made them
+sys.path.insert(0, os.environ.get("TREEHOUSE_LIB") or
+                os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "..", "lib"))
+import sbscreen  # noqa: E402
+
+check_name, check_owner = stick.check_name, stick.check_owner
+
+
+class Screen:
+    """The one state this installation is in, for the person, their agent and tests."""
+    STEPS = ("Prepare the drive", "Download and install", "Finish")
+
+    def __init__(self):
+        self.erased, self.code, self.since, self.step = None, None, None, None
+
+    def show(self, code, draw=True, step=None, **data):
+        """step: 0 to 2, the one that runs now; 3 when all are done."""
+        if code != self.code:
+            self.code, self.since = code, time.time()
+        self.step = step if step is not None else self.step
+        steps = [] if self.step is None else [
+            (name, "done" if i < self.step else "now" if i == self.step else "next") for i, name in enumerate(self.STEPS)]
+        st = sbscreen.make(code, self.erased, data, self.since, steps=steps)
+        try:
+            sbscreen.write(st, STATE)
+            fd = os.open("/dev/ttyS0", os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)
+            try:
+                os.write(fd, ("treehouse-state " + json.dumps(st) + "\r\n").encode())
+            finally:
+                os.close(fd)
+        except OSError:
+            pass                    # no serial port, or nowhere to write: the screen is what counts
+        if draw:
+            print("\033[2J\033[H" + sbscreen.render(st), flush=True)
+
+
+screen = Screen()
+
+
+def log(text):
+    try:
+        os.makedirs(os.path.dirname(LOG), exist_ok=True)
+        with open(LOG, "a") as f:
+            f.write(f"{time.strftime('%H:%M:%S')} {text}\n")
+    except OSError:
+        pass
 
 
 def sh(cmd, **kw):
     return subprocess.run(cmd, capture_output=True, text=True, **kw)
 
 
-def run(cmd, what, **kw):
-    r = subprocess.run(cmd, **kw)
-    if r.returncode != 0:
-        raise Failed(f"{what} failed.")
+def run(cmd, what, code="TH-36", watch=None, **kw):
+    """One step of the installation. Its output goes to the log; watch() is called every few seconds while it runs."""
+    os.makedirs(os.path.dirname(LOG), exist_ok=True)
+    log("+ " + " ".join(cmd))
+    given = kw.pop("input", None)
+    with open(LOG, "a") as out:
+        p = subprocess.Popen(cmd, stdin=subprocess.PIPE if given is not None else subprocess.DEVNULL, stdout=out,
+                             stderr=subprocess.STDOUT, text=True, **kw)
+        if given is not None:
+            p.communicate(given)
+        while p.poll() is None:
+            try:
+                p.wait(5)
+            except subprocess.TimeoutExpired:
+                if watch:
+                    watch()
+    if p.returncode != 0:
+        raise Failed(f"{what} failed.", code)
 
 
 def title(text):
@@ -115,8 +184,8 @@ def pick_disks(tree, exclude):
     return sorted(found, key=lambda d: (order.get(d.get("tran") or "", 2), port(d), d["name"]))
 
 
-def contents(d):
-    """What is on a drive, in words, so nobody erases the wrong one."""
+def contents(d, names=True):
+    """What is on a drive, in words, so nobody erases the wrong one. names: with the names people gave their partitions."""
     bits = []
 
     def walk(nodes):
@@ -124,7 +193,7 @@ def contents(d):
             if n.get("fstype"):
                 names = {"LVM2_member": "an old Linux system (LVM)", "ntfs": "Windows files (ntfs)", "vfat": "vfat", "crypto_LUKS": "encrypted data",
                          "BitLocker": "encrypted Windows files"}
-                bits.append(names.get(n["fstype"], n["fstype"]) + (f' "{n["label"]}"' if n.get("label") else ""))
+                bits.append(names.get(n["fstype"], n["fstype"]) + (f' "{n["label"]}"' if names and n.get("label") else ""))
             walk(n.get("children") or [])
     walk([d])
     if bits:
@@ -139,12 +208,18 @@ def drive_line(d):
     return f"{kind}, {int(d['size']) / 10**9:.0f} GB, {model}" + (f", serial {serial}" if serial else "")
 
 
+def drive_short(d):
+    """For a screen that may be photographed: enough to recognize the drive, not its whole serial number."""
+    serial = (d.get("serial") or "").strip()
+    return drive_line({**d, "serial": ""}) + (f", serial number ending in {serial[-4:]}" if serial else "")
+
+
 def list_disks():
     r = sh(["lsblk", "-Jb", "-o", "NAME,TYPE,SIZE,RO,TRAN,HCTL,MODEL,SERIAL,FSTYPE,LABEL"])
     try:
         return pick_disks(json.loads(r.stdout), usb_disks())
     except ValueError:
-        raise Failed("Couldn't read the list of drives.")
+        raise Failed("Couldn't read the list of drives.", "TH-33")
 
 
 def choose_disk():
@@ -153,7 +228,7 @@ def choose_disk():
         disks = list_disks()
         for i, d in enumerate(disks, 1):
             small = "  (too small: 60 GB is the least)" if int(d["size"]) < MIN_BYTES else ""
-            print(f"  {i}. {drive_line(d)}{small}\n     on it now: {contents(d)}")
+            print(f"  {i}. {drive_short(d)}{small}\n     on it now: {contents(d)}")
         if not disks:
             print("  No drive found. Check that it is plugged in (data and power).")
         a = input("Number of the drive, or Enter to look again: ").strip()
@@ -163,14 +238,15 @@ def choose_disk():
             print("  That one is too small.")
 
 
-def holds_treehouse(d):
-    """Is there a treehouse machine on this drive? Looked at read-only. What can't be looked into (an encrypted system, ZFS, a
-    damaged one) counts as one when a NixOS starts from this drive: better a stick that does nothing than a wiped machine."""
+def on_drive(d):
+    """"treehouse" when there is a treehouse machine on this drive, "unfinished" for an installation that was cut off, else "".
+    Looked at read-only. What can't be looked into (an encrypted system, ZFS, a damaged one) counts as treehouse when a NixOS
+    starts from this drive: better a stick that does nothing than a wiped machine."""
     look = "/run/treehouse-look"
     os.makedirs(look, exist_ok=True)
     sh(["vgchange", "-ay"])
     sh(["udevadm", "settle", "--timeout=20"])
-    nixos = closed = False
+    nixos = closed = unfinished = False
     for line in sh(["lsblk", "-nrpo", "NAME,FSTYPE", f"/dev/{d['name']}"]).stdout.splitlines():
         name, _, fs = line.partition(" ")
         # subvolid=5: the whole btrfs, with a root that is one of its subvolumes
@@ -183,22 +259,66 @@ def holds_treehouse(d):
             continue
         try:
             if os.path.exists(f"{look}/{UNFINISHED}"):
-                continue        # an installation that was cut off: not a machine yet
+                unfinished = True        # not a machine yet
+                continue
             nixos = nixos or bool(glob.glob(f"{look}/loader/entries/nixos-*") or glob.glob(f"{look}/EFI/nixos/*"))
             if any(glob.glob(f"{look}/{top}{p}") for top in ("", "*/", "*/*/") for p in (
                     "etc/sharedbox", "etc/nixos/treehouse.nix")):
-                return True
+                return "treehouse"
         finally:
             sh(["umount", look])
-    return nixos and closed
+    return "treehouse" if nixos and closed else "unfinished" if unfinished else ""
 
 
-def auto_disk(disks, taken):
-    """The drive an unattended install takes, the first one: (drive, "") or (None, why there is none)."""
+def holds_treehouse(d):
+    return on_drive(d) == "treehouse"
+
+
+def blank(d):
+    """Nothing at all is written at the places looked at: the start, the end and 200 more in between. A drive whose partition
+    table is gone, or that is encrypted as a whole, looks empty to lsblk and still holds somebody's data."""
+    size = int(d["size"])
+    try:
+        with open(f"/dev/{d['name']}", "rb") as f:
+            for off in [0, max(0, size - (1 << 20)), *(size // 201 * i for i in range(1, 201))]:
+                f.seek(off // 4096 * 4096)
+                b = f.read(1 << 20 if off in (0, size - (1 << 20)) else 4096)
+                if b.strip(b"\0") and b.strip(b"\xff"):
+                    return False
+    except OSError:
+        return False
+    return True
+
+
+def holds_data(d):
+    """Something is on it that isn't this installer's own unfinished work."""
+    if contents(d) == "empty":
+        return not blank(d)
+    return on_drive(d) != "unfinished"
+
+
+def is_wanted(d, want):
+    """Is this the drive the plan named? By model and the end of its serial number."""
+    serial, model = (d.get("serial") or "").strip(), " ".join((d.get("model") or "").split())
+    return bool(serial) and serial.endswith(want["serial_end"]) and want.get("model", "").lower() in model.lower()
+
+
+def auto_disk(disks, taken, holds, want=None):
+    """The drive an unattended installation takes: (drive, "") or (None, why there is none). Never one that holds data while
+    there are other drives, unless the plan named it: nobody is here to say which one was meant."""
     if any(taken(d) for d in disks):
         return None, "treehouse"
-    fits = [d for d in disks if d.get("tran") in ("sata", "nvme") and int(d["size"]) >= MIN_BYTES]
-    return (fits[0], "") if fits else (None, "no drive")
+    inside = [d for d in disks if d.get("tran") != "usb"]
+    fits = [d for d in inside if d.get("tran") in ("sata", "nvme") and int(d["size"]) >= MIN_BYTES]
+    if want:
+        named = [d for d in fits if is_wanted(d, want)]
+        return (named[0], "") if len(named) == 1 else (None, "not here")
+    if not fits:
+        return None, "no drive"
+    if len(inside) == 1:
+        return fits[0], ""
+    free = [d for d in fits if not holds(d)]
+    return (free[0], "") if free else (None, "which")
 
 
 def part(disk, n):
@@ -226,25 +346,48 @@ def partition(disk):
     for line in reversed(sh(["lsblk", "-nrpo", "NAME,TYPE", dev]).stdout.splitlines()):
         if line.endswith(" part"):
             sh(["wipefs", "-qa", line.split()[0]])
-    run(["wipefs", "-qa", dev], "Erasing the drive")
-    run(["sgdisk", "--zap-all", dev], "Erasing the drive", stdout=subprocess.DEVNULL)
+    run(["wipefs", "-qa", dev], "Erasing the drive", "TH-34")
+    run(["sgdisk", "--zap-all", dev], "Erasing the drive", "TH-34")
     run(["sgdisk", f"-n1:0:+{ESP_MB}M", "-t1:ef00", "-c1:treehouse-boot", "-n2:0:0", "-t2:8304", "-c2:treehouse",
-         dev], "Partitioning the drive", stdout=subprocess.DEVNULL)
+         dev], "Partitioning the drive", "TH-34")
     sh(["partprobe", dev])
     sh(["udevadm", "settle", "--timeout=30"])
-    run(["mkfs.vfat", "-F32", "-n", "TH-BOOT", part(disk, 1)], "Formatting the drive", stdout=subprocess.DEVNULL)
-    run(["mkfs.ext4", "-qF", "-L", "treehouse", part(disk, 2)], "Formatting the drive")
+    run(["mkfs.vfat", "-F32", "-n", "TH-BOOT", part(disk, 1)], "Formatting the drive", "TH-34")
+    run(["mkfs.ext4", "-qF", "-L", "treehouse", part(disk, 2)], "Formatting the drive", "TH-34")
     sh(["udevadm", "settle", "--timeout=30"])
     os.makedirs(MNT, exist_ok=True)
-    run(["mount", part(disk, 2), MNT], "Mounting the drive")
+    run(["mount", part(disk, 2), MNT], "Mounting the drive", "TH-34")
     os.makedirs(f"{MNT}/boot", exist_ok=True)
-    run(["mount", "-o", "umask=0077", part(disk, 1), f"{MNT}/boot"], "Mounting the drive")
+    run(["mount", "-o", "umask=0077", part(disk, 1), f"{MNT}/boot"], "Mounting the drive", "TH-34")
     write(f"{MNT}/{UNFINISHED}", "")
 
 
 # ---------- network ----------
+def set_clock(headers):
+    """The clock from an answer's Date line, when it is off by more than two minutes: with a clock that is years behind (an empty
+    battery on the main board) every certificate looks invalid, and the installation would stop at "no internet"."""
+    m = re.search(r"^date:\s*(.+?)\s*$", headers, re.M | re.I)
+    try:
+        there = email.utils.parsedate_to_datetime(m.group(1)).timestamp() if m else 0
+    except (TypeError, ValueError):
+        return False
+    if there < 1735689600 or abs(there - time.time()) < 120:      # nobody's clock is before 2025
+        return False
+    time.clock_settime(time.CLOCK_REALTIME, there)
+    screen.since = there
+    log("the clock was wrong: set from the internet")
+    return True
+
+
 def online():
-    return sh(["curl", "-sfI", "--max-time", "8", "-o", "/dev/null", "https://cache.nixos.org/nix-cache-info"]).returncode == 0
+    test = ["curl", "-sfI", "--max-time", "8", "https://cache.nixos.org/nix-cache-info"]
+    r = sh(test)
+    if r.returncode == 60:          # the certificate isn't valid at this computer's time: ask for the time without one
+        if set_clock(sh(["curl", "-sI", "--max-time", "8", "http://cache.nixos.org/nix-cache-info"]).stdout):
+            r = sh(test)
+    if r.returncode == 0:
+        set_clock(r.stdout)
+    return r.returncode == 0
 
 
 def nmcli_fields(line):
@@ -257,7 +400,7 @@ def wifi_conf(ssid, password):
     password work as typed."""
     L = ["ctrl_interface=/run/wpa_supplicant", "network={", f"  ssid={ssid.encode().hex()}", "  scan_ssid=1"]
     if password:
-        L += ["  key_mgmt=WPA-PSK WPA-PSK-SHA256 SAE", f'  psk="{password}"', "  ieee80211w=1"]
+        L += ["  key_mgmt=WPA-PSK WPA-PSK-SHA256 SAE", "  psk=" + (password if len(password) == 64 else f'"{password}"'), "  ieee80211w=1"]
     else:
         L += ["  key_mgmt=NONE"]
     return "\n".join(L + ["}", ""])
@@ -303,12 +446,9 @@ def connect():
 
 def connect_alone(wifi):
     """Like connect(), with nobody there: the cable, else the network on the stick, for as long as it takes."""
-    title("Internet")
-    told = False
     while True:
         for _ in range(5):
             if online():
-                print("  Connected by cable.")
                 return None
             time.sleep(2)
         if wifi:
@@ -318,27 +458,13 @@ def connect_alone(wifi):
             r = sh(["nmcli", "--ask", "device", "wifi", "connect", ssid], input=pw + "\n") if pw else \
                 sh(["nmcli", "device", "wifi", "connect", ssid])
             if r.returncode == 0 and online():
-                print(f"  Connected to {ssid}.")
                 return wifi_conf(ssid, pw)
             sh(["nmcli", "connection", "delete", "id", ssid])
-        if not told:
-            print("  No internet yet. This goes on by itself once there is a cable" +
-                  (f" or {wifi['name']} is in reach." if wifi else "."), flush=True)
-            told = True
+        screen.show("TH-12")
         time.sleep(10)
 
 
 # ---------- the questions ----------
-def check_name(a):
-    if not re.fullmatch(r"[a-z][a-z0-9-]{0,30}", a) or a.endswith("-"):
-        return "Small letters, digits and dashes, starting with a letter."
-    return None
-
-
-def check_owner(a):
-    return check_name(a) or ("That name is taken by the system." if a in RESERVED else None)
-
-
 def check_zone(a):
     base = os.environ.get("TREEHOUSE_ZONEINFO", "/etc/zoneinfo")
     ok = re.fullmatch(r"[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+){0,2}", a) and os.path.isfile(os.path.join(base, a))
@@ -357,8 +483,7 @@ def new_password():
 
 
 def parse_keys(text):
-    return [k.strip() for k in text.splitlines()
-            if re.fullmatch(r"(ssh-|ecdsa-|sk-)[A-Za-z0-9@.-]+ [A-Za-z0-9+/=]+( [\w@.+ -]*)?", k.strip())]
+    return [k for k, _problem in map(stick.ssh_key, text.splitlines()) if k]
 
 
 def github_keys():
@@ -420,30 +545,29 @@ def newest_release(tags_text):
 
 
 def tailscale_key(host, key):
-    """Sign in with the key on the stick. Without it the machine is still reachable on the home network, by SSH key."""
-    title("Tailscale")
+    """Sign in with the one-time key on the stick."""
+    screen.show("TH-18")
     sh(["systemctl", "start", "tailscaled"])        # a second try: the first one may have stopped it
     if tailscale_state().get("BackendState") == "Running":
-        print("  Already signed in.")
         return True
     fd = os.open("/run/treehouse-ts-key", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
         f.write(key)
-    r = sh(["tailscale", "up", "--ssh=false", f"--hostname={host}", "--auth-key=file:/run/treehouse-ts-key", "--timeout=90s"])
-    os.unlink("/run/treehouse-ts-key")
-    if r.returncode == 0 and tailscale_state().get("BackendState") == "Running":
-        print("  Signed in.")
-        return True
-    print("  Tailscale did not accept the key on the stick.")
-    return False
+    try:
+        r = sh(["tailscale", "up", "--ssh=false", f"--hostname={host}", "--auth-key=file:/run/treehouse-ts-key", "--timeout=90s"])
+    finally:
+        os.unlink("/run/treehouse-ts-key")
+    return r.returncode == 0 and tailscale_state().get("BackendState") == "Running"
 
 
-def treehouse_source():
-    if os.environ.get("TREEHOUSE_INSTALL_FLAKE"):
-        return "test version", os.environ["TREEHOUSE_INSTALL_FLAKE"]
+def treehouse_source(a):
+    """What gets installed: the newest stable release, unless the answers name something else (a test of an unreleased one)."""
+    given = os.environ.get("TREEHOUSE_INSTALL_FLAKE") or a.get("source")
+    if given:
+        return "test version", given
     found = newest_release(sh(["git", "ls-remote", "--tags", f"https://github.com/{REPO}"]).stdout)
     if not found:
-        raise Failed("Couldn't look up the newest treehouse release on GitHub.")
+        raise Failed("Couldn't look up the newest treehouse release on GitHub.", "TH-35")
     return found[0].removeprefix("nixos-"), f"github:{REPO}/{found[1]}"
 
 
@@ -486,8 +610,7 @@ def write(path, text, mode=0o644):
 
 def write_config(a, url, release):
     etc = f"{MNT}/etc/nixos"
-    run(["nixos-generate-config", "--root", MNT], "Looking at the hardware", stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL)
+    run(["nixos-generate-config", "--root", MNT], "Looking at the hardware")
     q = setup.nix_str
     write(f"{etc}/configuration.nix", CONFIGURATION.format(
         host=q(a["host"]), zone=q(a["zone"]), owner=q(a["owner"]), release=q(release)))
@@ -497,7 +620,7 @@ def write_config(a, url, release):
     write(f"{etc}/flake.nix", setup.FLAKE.format(url=q(setup.DEFAULT_URL), host=a["host"]))
     # the release by its commit in flake.lock, the way treehouse's own updates do it
     run(["nix", "flake", "lock", f"path:{etc}", "--override-input", "treehouse", url],
-        "Downloading treehouse")
+        "Downloading treehouse", "TH-35")
     if a["wifi"]:
         write(f"{MNT}/etc/sharedbox/wifi/wpa_supplicant.conf", a["wifi"], 0o600)
         os.chmod(f"{MNT}/etc/sharedbox/wifi", 0o700)
@@ -520,7 +643,7 @@ def linked(a):
     try:
         return setup.join_settings(a["join"], a["host"], a.get("others", []))
     except ValueError as e:
-        raise Failed(f"Cannot join {a['join']}: {e}") from None
+        raise Failed(f"Cannot join {a['join']}: {e}", "TH-32") from None
 
 
 def conf_text(template, settings):
@@ -537,27 +660,33 @@ def write_settings(a):
         **(a.get("settings") or {}), "ADMIN_USERS": a["owner"], **a["membership"]}))
 
 
+def written():
+    st = os.statvfs(MNT)
+    return stick.gb((st.f_blocks - st.f_bfree) * st.f_frsize)
+
+
 def install(a, url):
-    title("1 of 3  Preparing the drive")
     if a.get("authkey"):
         a["tailscale"] = tailscale_key(a["host"], a["authkey"])
         if not a["tailscale"]:
-            raise Failed("Tailscale sign-in failed. Make a new stick with a fresh one-time key.")
+            raise Failed("Tailscale sign-in failed. Make a new stick with a fresh one-time key.", "TH-31")
     a["membership"] = linked(a)
     # A sign-in may have taken a while. Confirm the same physical device immediately before writing.
     if not a["password"]:
         same_drive_alone(a)
     else:
         same_drive(a)
+    screen.erased = drive_short(a["disk"])
+    screen.show("TH-20", step=0)
     partition(a["disk"]["name"])
-    title("2 of 3  Downloading and installing (several GB; the time depends on your internet)")
+    screen.show("TH-21", step=1, written=written())
     write_config(a, url, os.environ.get("TREEHOUSE_NIXOS_RELEASE") or setup.nixos_release())
     run(["nixos-install", "--root", MNT, "--flake", f"path:{MNT}/etc/nixos#{a['host']}", "--no-root-passwd",
-         "--no-channel-copy"], "The installation")
-    title("3 of 3  Finishing")
+         "--no-channel-copy"], "The installation", watch=lambda: screen.show("TH-21", written=written()))
+    screen.show("TH-22", step=2)
     if a["password"]:
         run(["nixos-enter", "--root", MNT, "-c", "chpasswd"], "Setting the password",
-            input=f"{a['owner']}:{a['password']}\n", text=True, stderr=subprocess.DEVNULL)
+            input=f"{a['owner']}:{a['password']}\n")
     write_settings(a)
     check_result(a)
     if a["tailscale"]:
@@ -565,6 +694,7 @@ def install(a, url):
     run(["sync"], "Writing everything to the drive")
     os.unlink(f"{MNT}/{UNFINISHED}")
     run(["umount", "-R", MNT], "Writing everything to the drive")
+    sh(["hwclock", "--systohc", "--utc"])       # the first start has the right time before it has a network
 
 
 def check_result(a):
@@ -578,7 +708,7 @@ def check_result(a):
         ("the account's password", not a["password"] or re.search(rf"^{re.escape(a['owner'])}:\$", shadow, re.M)),
     ) if not ok]
     if missing:
-        raise Failed("The installation ended without " + ", ".join(missing) + ".")
+        raise Failed("The installation ended without " + ", ".join(missing) + ".", "TH-37")
 
 
 def questions():
@@ -599,48 +729,94 @@ def questions():
     return a
 
 
+def stick_answers():
+    """What is in the answers file: {} on a stick nobody added answers to."""
+    try:
+        with open(AUTO) as f:
+            d = json.load(f)
+    except FileNotFoundError:
+        return {}
+    except ValueError:
+        raise Failed("The answers on this stick can't be read. Make the stick again.", "TH-30")
+    return d if isinstance(d, dict) else {}
+
+
 def auto_answers():
     """The answers on the stick, checked like typed ones, or None: this stick asks."""
-    try:
-        d = json.load(open(AUTO))
-    except FileNotFoundError:
+    d = stick_answers()
+    if not d.get("host"):
         return None
-    except ValueError:
-        raise Failed("The answers on this stick can't be read. Make the stick again.")
-    a = {"host": d.get("host", ""), "owner": d.get("owner", ""), "password": "", "keys": parse_keys("\n".join(d.get("keys", []))),
+    a = {"host": d["host"], "owner": d.get("owner", ""), "password": "", "keys": parse_keys("\n".join(d.get("keys", []))),
          "nopasswd": bool(d.get("nopasswd")), "zone": d.get("zone", "UTC"), "join": d.get("join", ""),
-         "others": d.get("others", []), "authkey": d.get("authkey", ""), "tailscale": False, "net": d.get("wifi"),
-         "settings": {k: str(v) for k, v in (d.get("settings") or {}).items()}}
-    bad = [k for k, v in a["settings"].items() if not re.fullmatch(r"[A-Z][A-Z0-9_]*", k) or "\n" in v]
-    problem = (f"The setting {bad[0]!r} can't be used." if bad else None) or check_name(a["host"]) or check_owner(a["owner"]) or check_zone(a["zone"]) or \
-        next((p for p in map(check_name, [a["join"] or "x", *a["others"]]) if p), None)
-    if problem or not a["keys"]:        # no password either: without a key nobody could get in
-        raise Failed(f"The answers on this stick aren't complete. {problem or 'There is no SSH key.'} Make the stick again.")
+         "others": d.get("others", []), "authkey": d.get("authkey", ""), "tailscale": False, "wifi": d.get("wifi"),
+         "drive": d.get("drive"), "source": d.get("source", ""), "settings": {k: str(v) for k, v in (d.get("settings") or {}).items()}}
+    problem = stick.problem_with(a) or check_zone(a["zone"])
+    if problem:
+        raise Failed(f"The answers on this stick aren't complete. {problem} Make the stick again.", "TH-30")
+    a["net"] = a["wifi"]
     return a
+
+
+def write_answers(d):
+    """Replace the answers file on the stick itself (this system only has it mounted for reading). False: couldn't."""
+    disks = [n for n in usb_disks() if not n.startswith(("loop", "sr", "zram"))]
+    if len(disks) != 1:
+        return False
+    try:
+        fd = os.open(f"/dev/{disks[0]}", os.O_RDWR)
+        try:
+            place, size = stick.answers_place(lambda off, n: stick.full_read(fd, off, n))
+            data = stick.answers_bytes(d, size)
+            stick.full_write(fd, place, data)
+            stick.flush(fd)
+            return stick.full_read(fd, place, size) == data
+        finally:
+            os.close(fd)
+    except (OSError, stick.Stop) as e:
+        log(f"couldn't write the answers file: {e}")
+        return False
+
+
+def pressed(seconds):
+    """Did somebody press Enter within this time?"""
+    try:
+        if select.select([sys.stdin], [], [], seconds)[0]:
+            sys.stdin.readline()
+            return True
+    except (OSError, ValueError):
+        time.sleep(seconds)
+    return False
 
 
 def main():
     if os.geteuid() != 0:
         raise SystemExit("run it with sudo")
-    asks = not os.path.exists(AUTO)
-    print("\033[2J\033[H\033[1mtreehouse installer\033[0m\n\nThis puts NixOS and treehouse on a drive in this computer. " +
-          ("Nothing is changed until you\ntype ERASE at the end of the questions. Ctrl+C stops it." if asks else
-           "It goes on by itself:\nit erases the first drive, installs and restarts. Ctrl+C stops it."))
     if not os.path.isdir("/sys/firmware/efi"):
-        raise Failed("This computer started the USB stick the old way (legacy BIOS). treehouse needs UEFI.\n"
-                     "Restart, open the boot menu (often F12, F9 or Esc) and pick the USB entry that says UEFI.\n"
-                     "If there is none, turn UEFI on and Legacy/CSM off in the computer's setup (often F2, F10 or Del).")
+        raise Failed("This computer started the USB stick the old way (legacy BIOS). treehouse needs UEFI.", "TH-16")
+    screen.show("TH-10", draw=False)
     a = auto_answers()
     if a:
         return alone(a)
+    print("\033[2J\033[H\033[1mtreehouse installer\033[0m\n\nThis puts NixOS and treehouse on a drive in this computer. "
+          "Nothing is changed until you\ntype ERASE at the end of the questions. Ctrl+C stops it.")
+    here = treehouse_drive(list_disks())
+    if here:        # a stick that was left in must not keep a machine from coming back after a restart
+        print("\nThis computer already has treehouse, and it starts by itself in a minute.\n"
+              "To install again instead, press Enter now.", flush=True)
+        if not pressed(60):
+            return hand_over(here)
+    if stick_answers().get("used"):
+        print("\nThis stick has already set up a machine, and its answers are gone. You can answer the questions here.")
+    screen.show("TH-11", draw=False)
     a = questions()
-    version, url = treehouse_source()
+    version, url = treehouse_source(a)
     summary(a, version)
     if input("Type ERASE to start, anything else to stop: ").strip() != "ERASE":
         print("Stopped. Nothing was changed.")
         return 0
     same_drive(a)
     install(a, url)
+    screen.show("TH-23", draw=False, step=3)
     done(a)
     input("Take the USB stick out and press Enter to restart. ")
     subprocess.run(["systemctl", "reboot"])
@@ -649,7 +825,7 @@ def main():
 
 def summary(a, version):
     title("Ready")
-    print(f"  Drive:    {drive_line(a['disk'])}\n  On it:    {contents(a['disk'])}\n"
+    print(f"  Drive:    {drive_short(a['disk'])}\n  On it:    {contents(a['disk'])}\n"
           f"  Machine:  {a['host']}, account {a['owner']}\n  Installs: treehouse {version}\n\n"
           "Everything on that drive will be deleted. The other drives are not touched.")
 
@@ -658,67 +834,131 @@ def same_drive(a):
     """The same drive still? Names can move when something is plugged in or out while this waits."""
     now = next((d for d in list_disks() if d["name"] == a["disk"]["name"]), None)
     if not now or drive_line(now) != drive_line(a["disk"]):
-        raise Failed("The drives changed since you picked one. Nothing was erased.")
+        raise Failed("The drives changed since you picked one. Nothing was erased.", "TH-33")
 
 
 def done(a):
     title("treehouse is installed")
-    print("After the restart, give it about 10 minutes to download the coding agents.")
+    print("After the restart, the screen shows how far the setup is and says when everything is ready.")
     if a["tailscale"]:
         print(f"  Dashboard: http://{a['host']}:8090/ from any device signed in to your Tailscale")
     else:
-        print(f"  Sign in on it as {a['owner']} and run: sudo tailscale up")
+        print("  It then shows a code to scan: sign in to Tailscale with it.")
     if a["join"]:
         print(f"  Then ask your agent on {a['join']} to add the machine {a['host']}.")
 
 
-def start_from_drive():
-    """The next start comes from the new system, also when the firmware prefers USB sticks."""
-    m = re.search(r"^Boot([0-9A-F]{4})\*? Linux Boot Manager", sh(["efibootmgr"]).stdout, re.M)
-    if m:
-        sh(["efibootmgr", "-q", "-n", m.group(1)])
+# ---------- the computer's own drive ----------
+def treehouse_drive(disks):
+    return next((d for d in disks if holds_treehouse(d)), None)
+
+
+def boot_entry(d):
+    """The number of the firmware's entry that starts this drive; made when there is none. "" when the firmware refuses."""
+    esp = None
+    for line in sh(["lsblk", "-nrpo", "NAME,PARTTYPE,PARTUUID,PARTN", f"/dev/{d['name']}"]).stdout.splitlines():
+        f = line.split()
+        if len(f) == 4 and f[1].lower() == "c12a7328-f81f-11d2-ba4b-00a0c93ec93b":
+            esp = f
+            break
+    if not esp:
+        return ""
+
+    def known():
+        for line in sh(["efibootmgr", "-v"]).stdout.splitlines():
+            m = re.match(r"Boot([0-9A-F]{4})\*? ", line)
+            if m and esp[2].lower() in line.lower():
+                return m.group(1)
+        return ""
+    if not known():
+        sh(["efibootmgr", "-q", "-C", "-d", f"/dev/{d['name']}", "-p", esp[3], "-L", "treehouse", "-l", r"\EFI\BOOT\BOOTX64.EFI"])
+    return known()
+
+
+def start_from_drive(d, for_good=False):
+    """The next start comes from this drive, also when the firmware prefers USB sticks. for_good: every start after it too."""
+    entry = boot_entry(d)
+    if not entry:
+        return False
+    if for_good:
+        m = re.search(r"^BootOrder: ([0-9A-F,]+)", sh(["efibootmgr"]).stdout, re.M)
+        order = [entry, *(x for x in (m.group(1).split(",") if m else []) if x != entry)]
+        sh(["efibootmgr", "-q", "-o", ",".join(order)])
+    return sh(["efibootmgr", "-q", "-n", entry]).returncode == 0
+
+
+def hand_over(d):
+    """This computer has treehouse already: start that, erase nothing. A firmware that comes back to the stick gets a stronger
+    request the second time. After that a person has to take the stick out; it still tries again every 10 minutes."""
+    now, notes = time.time(), stick_answers()
+    before = [t for t in notes.get("handed") or [] if isinstance(t, (int, float)) and 0 <= now - t < HANDOVER_S]
+    ok = start_from_drive(d, for_good=bool(before))
+    write_answers({**notes, "handed": [*before, int(now)][-5:]})
+    if ok and len(before) < 2:
+        screen.show("TH-24")
+        time.sleep(15)
+    else:
+        screen.show("TH-25")
+        time.sleep(600)
+    subprocess.run(["systemctl", "reboot"])
+    return 0
+
+
+# ---------- with nobody there ----------
+def find_drive(a):
+    """The drive to install on, waited for as long as it takes; None when this computer has treehouse (a["here"])."""
+    while True:
+        disks = list_disks()
+        d, why = auto_disk(disks, holds_treehouse, holds_data, a.get("drive"))
+        if d:
+            return d
+        if why == "treehouse":
+            a["here"] = treehouse_drive(disks)
+            return None
+        inside = [f"{drive_short(x)}: {contents(x, names=False)}" for x in disks if x.get("tran") != "usb"]
+        if why == "which":
+            screen.show("TH-14", drives=inside)
+            d = choose_disk()
+            print(f"\nEverything on {drive_short(d)} will be deleted.")
+            if input("Type ERASE to start, anything else to choose again: ").strip() == "ERASE":
+                a["picked"] = True
+                return d
+            continue
+        screen.show("TH-17" if why == "not here" else "TH-13", drives=inside)
+        time.sleep(10)
 
 
 def alone(a):
-    """The whole installation with nobody there: it never asks, and waits for what is missing."""
-    told = False
-    while True:
-        a["disk"], why = auto_disk(list_disks(), holds_treehouse)
-        if a["disk"]:
-            break
-        if why == "treehouse":
-            print("\nThis computer already has treehouse on one of its drives, so nothing is erased.\n"
-                  "Take the USB stick out and start it again. It turns off in a minute.", flush=True)
-            time.sleep(60)
-            subprocess.run(["systemctl", "poweroff"])
-            return 0
-        if not told:
-            print("\nNo SATA or NVMe drive of 60 GB or more yet. This goes on by itself once there is one.", flush=True)
-            told = True
-        time.sleep(10)
+    """The whole installation with nobody there. It asks only when going on could erase the wrong drive."""
+    os.environ["TZ"] = a["zone"]
+    time.tzset()
+    a["disk"] = find_drive(a)
+    if not a["disk"]:
+        return hand_over(a["here"])
     a["wifi"] = connect_alone(a["net"])
-    announced = False
+    announced = bool(a.get("picked"))
     for attempt in range(1, AUTO_TRIES + 1):
         try:
-            version, url = treehouse_source()
+            _version, url = treehouse_source(a)
             if not announced:
                 announced = True
-                summary(a, version)
-                for left in range(AUTO_WAIT_S, 0, -1):
-                    print(f"\rStarting by itself in {left} seconds. Ctrl+C stops it. ", end="", flush=True)
-                    time.sleep(1)
-                print()
+                for left in range(AUTO_WAIT_S, 0, -10):
+                    screen.show("TH-15", seconds=left, drives=[drive_short(a["disk"]) + ": " + contents(a["disk"], names=False)])
+                    time.sleep(10)
             same_drive_alone(a)
             install(a, url)
             break
         except Failed as e:
+            log(str(e))
             if attempt == AUTO_TRIES:
                 raise
-            print(f"\n{e} Trying again in a minute ({attempt + 1} of {AUTO_TRIES}).", flush=True)
+            screen.show("TH-26", next=attempt + 1, tries=AUTO_TRIES)
             time.sleep(60)
-    done(a)
-    start_from_drive()
-    print("Restarting.", flush=True)
+    # the key was used up and the Wi-Fi password is on the machine now: neither stays on a stick that ends up in a drawer
+    if not write_answers({"used": int(time.time())}):
+        log("the answers are still on the stick")
+    start_from_drive(a["disk"])
+    screen.show("TH-23", step=3)
     time.sleep(10)
     subprocess.run(["systemctl", "reboot"])
     return 0
@@ -728,10 +968,11 @@ def same_drive_alone(a):
     """By model and serial number: what is on it changes between two tries, and so can its name."""
     disk = a["disk"]
     if not (disk.get("serial") or "").strip():
-        raise Failed("No serial number: cannot identify the drive safely.")
+        raise Failed("No serial number: cannot identify the drive safely.", "TH-33")
+    sh(["umount", "-R", MNT])       # after a try that failed: a mounted drive can't be looked into
     now = [d for d in list_disks() if all(d.get(k) == disk.get(k) for k in ("serial", "size", "model", "tran"))]
     if len(now) != 1 or holds_treehouse(now[0]):
-        raise Failed("The original drive is missing, ambiguous or already has treehouse.")
+        raise Failed("The original drive is missing, ambiguous or already has treehouse.", "TH-33")
     a["disk"] = now[0]
 
 
@@ -739,8 +980,15 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except Failed as e:
-        print(f"\n{e}\n\nTo try again: sudo treehouse-install", file=sys.stderr)
+        log(str(e))
+        screen.show(e.code)
+        print(f"  {e}\n\n  To try again: sudo treehouse-install", file=sys.stderr)
         sys.exit(1)
     except (KeyboardInterrupt, EOFError):
         print("\nStopped. To start again: sudo treehouse-install")
+        sys.exit(1)
+    except Exception:       # noqa: BLE001 - a bug still ends in a screen with a code, not in a page of Python
+        import traceback
+        log(traceback.format_exc())
+        screen.show("TH-39")
         sys.exit(1)
