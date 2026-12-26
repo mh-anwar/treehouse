@@ -31,7 +31,7 @@ def attach(d):
         f = os.path.join(d, "drive.dmg")
         run("hdiutil", "create", "-size", "64m", "-layout", "NONE", f)
         dev = run("hdiutil", "attach", "-nomount", f).split()[0]
-        return dev, lambda: run("hdiutil", "detach", "-force", dev)
+        return dev, lambda: subprocess.run(["hdiutil", "detach", "-force", dev], capture_output=True)   # gone when it was ejected
     if ts.WINDOWS:
         f = os.path.join(d, "drive.vhdx")
         diskpart(f'create vdisk file="{f}" maximum=64 type=fixed', "attach vdisk")
@@ -44,9 +44,12 @@ def attach(d):
     return dev, lambda: run("sudo", "-n", "losetup", "-d", dev)
 
 
-def read_back(dev, n):
-    if ts.MAC or ts.WINDOWS:
-        fd = os.open(dev.replace("/dev/disk", "/dev/rdisk"), os.O_RDONLY | getattr(os, "O_BINARY", 0))
+def read_back(dev, n, d):
+    if ts.MAC:          # ejecting takes a virtual drive away; its file has the same bytes
+        with open(os.path.join(d, "drive.dmg"), "rb") as f:
+            return f.read(n)
+    if ts.WINDOWS:
+        fd = os.open(dev, os.O_RDONLY | os.O_BINARY)
         try:
             return ts.full_read(fd, 0, n)
         finally:
@@ -77,9 +80,9 @@ def main():
             allow = {"TREEHOUSE_STICK_TEST_DRIVE": dev}
             plan = json.loads(tool("plan", "--stick", dev, *answers, "--json", **allow))
             tool("make", "--go", "0" * 8, ok=False, **allow)
-            assert not read_back(dev, 1 << 20).strip(b"\0"), "nothing is written without the go of this plan"
+            assert not read_back(dev, 1 << 20, d).strip(b"\0"), "nothing is written without the go of this plan"
             print(tool("make", "--go", plan["go"], **allow))
-            got = read_back(dev, len(data))
+            got = read_back(dev, len(data), d)
             place, size = ts.answers_place(lambda o, n: got[o:o + n])
             assert got[:place] + got[place + size:] == data[:place] + data[place + size:], "the image is on the drive"
             assert json.loads(got[place:place + size])["host"] == "oakbox", "and the answers are in it"

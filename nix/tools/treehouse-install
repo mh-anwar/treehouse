@@ -191,9 +191,9 @@ def contents(d, names=True):
     def walk(nodes):
         for n in nodes:
             if n.get("fstype"):
-                names = {"LVM2_member": "an old Linux system (LVM)", "ntfs": "Windows files (ntfs)", "vfat": "vfat", "crypto_LUKS": "encrypted data",
+                kinds = {"LVM2_member": "an old Linux system (LVM)", "ntfs": "Windows files (ntfs)", "vfat": "vfat", "crypto_LUKS": "encrypted data",
                          "BitLocker": "encrypted Windows files"}
-                bits.append(names.get(n["fstype"], n["fstype"]) + (f' "{n["label"]}"' if names and n.get("label") else ""))
+                bits.append(kinds.get(n["fstype"], n["fstype"]) + (f' "{n["label"]}"' if names and n.get("label") else ""))
             walk(n.get("children") or [])
     walk([d])
     if bits:
@@ -853,14 +853,18 @@ def treehouse_drive(disks):
     return next((d for d in disks if holds_treehouse(d)), None)
 
 
-def boot_entry(d):
-    """The number of the firmware's entry that starts this drive; made when there is none. "" when the firmware refuses."""
-    esp = None
+def esp_of(d):
+    """[device, type, id, number] of the partition a computer starts this drive from, or None."""
     for line in sh(["lsblk", "-nrpo", "NAME,PARTTYPE,PARTUUID,PARTN", f"/dev/{d['name']}"]).stdout.splitlines():
         f = line.split()
         if len(f) == 4 and f[1].lower() == "c12a7328-f81f-11d2-ba4b-00a0c93ec93b":
-            esp = f
-            break
+            return f
+    return None
+
+
+def boot_entry(d):
+    """The number of the firmware's entry that starts this drive; made when there is none. "" when the firmware refuses."""
+    esp = esp_of(d)
     if not esp:
         return ""
 
@@ -890,6 +894,11 @@ def start_from_drive(d, for_good=False):
 def hand_over(d):
     """This computer has treehouse already: start that, erase nothing. A firmware that comes back to the stick gets a stronger
     request the second time. After that a person has to take the stick out; it still tries again every 10 minutes."""
+    if not esp_of(d):
+        screen.show("TH-19", drives=[drive_short(d)])
+        time.sleep(600)
+        subprocess.run(["systemctl", "reboot"])
+        return 0
     now, notes = time.time(), stick_answers()
     before = [t for t in notes.get("handed") or [] if isinstance(t, (int, float)) and 0 <= now - t < HANDOVER_S]
     ok = start_from_drive(d, for_good=bool(before))

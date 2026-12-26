@@ -9,6 +9,7 @@ permissions:
   contents: read
 jobs:
   drive:
+    name: a virtual drive on ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:

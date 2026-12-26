@@ -58,6 +58,10 @@ CODES = {
               "The answers name a drive (docs/usb-stick.md, --drive). Compare it with the drives on this screen; is it the right "
               "computer?"),
     "TH-18": (STICK, "wait", "Signing in to Tailscale", "", "Nothing. If it ends in TH-31, the key on the stick can't be used."),
+    "TH-19": (STICK, "act", "A drive holds a copy of a treehouse system",
+              "The drive below can't start by itself, but it may be the only copy of somebody's machine, so nothing is erased. Take "
+              "that drive out, then start the computer again.",
+              "A data or backup drive with a treehouse system's files on it, without a boot partition. Ask whose it is before anything else."),
     "TH-20": (STICK, "wait", "Preparing the drive", "", "Nothing."),
     "TH-21": (STICK, "wait", "Downloading and installing",
               "Several GB are downloaded. How long that takes depends on your internet connection.",

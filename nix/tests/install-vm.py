@@ -119,7 +119,7 @@ class Computer:
                     self.shot(st["code"])
                 if st["code"] in codes:
                     return st
-                if st["kind"] == "broken" or st["code"] in ("TH-13", "TH-14", "TH-16", "TH-17", "TH-25"):
+                if st["kind"] == "broken" or st["code"] in ("TH-13", "TH-14", "TH-16", "TH-17", "TH-19", "TH-25"):
                     raise Wrong(f"the installer stopped at {st['code']}, not {' or '.join(codes)}: {st['data']}")
             time.sleep(2)
         self.shot("timeout")

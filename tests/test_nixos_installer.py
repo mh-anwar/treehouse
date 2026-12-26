@@ -42,7 +42,12 @@ class Drives(unittest.TestCase):
     def test_what_is_on_it(self):
         self.assertEqual(ti.contents(disk("sda")), "empty")
         self.assertEqual(ti.contents(disk("sda", children=[{"name": "sda1"}])), "partitions without files")
-        self.assertIn('ext4 "photos"', ti.contents(disk("sda", children=[{"fstype": "ext4", "label": "photos"}])))
+        full = disk("sda", children=[{"fstype": "ext4", "label": "photos"}], serial="S5Y7NX0R1234")
+        self.assertIn('ext4 "photos"', ti.contents(full))
+        # on a screen that gets photographed: no names people gave, no whole serial number
+        self.assertEqual(ti.contents(full, names=False), "ext4")
+        self.assertIn("1234", ti.drive_short(full))
+        self.assertNotIn("NX0R", ti.drive_short(full))
 
     def test_partition_names(self):
         self.assertEqual(ti.part("sda", 2), "/dev/sda2")
@@ -111,7 +116,7 @@ class Unattended(unittest.TestCase):
         with mock.patch.object(ti, "on_drive", return_value="unfinished"):
             self.assertFalse(ti.holds_data(disk("sda", children=[{"fstype": "ext4"}])))
 
-    def alone(self, disks, taken=False, install=None, notes=None, holds=False, entry="0004", typed=None):
+    def alone(self, disks, taken=False, install=None, notes=None, holds=False, entry="0004", typed=None, esp=True):
         """(installations, last system command, codes shown)"""
         a = {"host": "oakbox", "owner": "ada", "join": "", "tailscale": False, "net": None, "zone": "UTC"}
         codes, order, wrote = [], [], []
@@ -119,7 +124,8 @@ class Unattended(unittest.TestCase):
                 mock.patch.object(ti, "holds_treehouse", return_value=taken), mock.patch.object(ti, "connect_alone"), \
                 mock.patch.object(ti, "holds_data", return_value=holds), mock.patch.object(ti, "stick_answers", return_value=notes or {}), \
                 mock.patch.object(ti, "write_answers", side_effect=lambda d: wrote.append(d) or True), \
-                mock.patch.object(ti, "boot_entry", return_value=entry), mock.patch.dict(os.environ), \
+                mock.patch.object(ti, "boot_entry", return_value=entry), mock.patch.object(ti, "esp_of", return_value=esp), \
+                mock.patch.dict(os.environ), \
                 mock.patch.object(ti.screen, "show", side_effect=lambda code, **kw: codes.append(code)), \
                 mock.patch.object(ti, "treehouse_source", return_value=("v3", "x")), mock.patch.object(ti.time, "sleep"), \
                 mock.patch.object(ti, "sh", side_effect=lambda c, **k: order.append(c) or mock.Mock(returncode=0, stdout="BootOrder: 0001,0004\n")), \
@@ -158,6 +164,7 @@ class Unattended(unittest.TestCase):
         self.assertIn(["efibootmgr", "-q", "-o", "0004,0001"], self.boot)
         self.assertEqual(self.alone(d, taken=True, notes={"handed": [now - 180, now - 90]})[2], ["TH-25"])
         self.assertEqual(self.alone(d, taken=True, entry="")[2], ["TH-25"])
+        self.assertEqual(self.alone(d, taken=True, esp=None), (0, "reboot", ["TH-19"]))        # a copy that can't start
         self.assertEqual(self.alone(d, taken=True, notes={"handed": [now - 9e4, now - 8e4]})[2], ["TH-24"])    # restarts days apart
 
     def test_unidentified_or_duplicate_drive_is_never_erased(self):
