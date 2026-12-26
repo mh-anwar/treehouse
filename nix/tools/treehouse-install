@@ -927,11 +927,11 @@ def find_drive(a):
     """The drive to install on, waited for as long as it takes; None when this computer has treehouse (a["here"])."""
     while True:
         disks = list_disks()
-        d, why = auto_disk(disks, holds_treehouse, holds_data, a.get("drive"))
+        a["here"] = treehouse_drive(disks)      # once: looking into every partition can take a while
+        d, why = auto_disk(disks, lambda x: x is a["here"], holds_data, a.get("drive"))
         if d:
             return d
         if why == "treehouse":
-            a["here"] = treehouse_drive(disks)
             return None
         there = [x for x in disks if x.get("tran") != "usb"]
         inside = [f"{i}. {drive_short(x)}: {on_it(x, names=False)}" for i, x in enumerate(there, 1)]
