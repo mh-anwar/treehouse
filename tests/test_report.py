@@ -24,8 +24,8 @@ class Scrub(unittest.TestCase):
     def test_personal_details_removed(self):
         host = socket.gethostname()
         text = (f"failed on {host} at 100.64.1.2 and fd7a:115c:a1e0::1 for owner@example.org via box.example.org "
-                "and laptop.tail1234.ts.net; token=hunter2 ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123 "
-                "AKIAABCDEFGHIJKLMNOP in /home/someone/proj, beta down; loopback 127.0.0.1 ok")
+                "and laptop.tail1234.ts.net; token=hunter2 " + "ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123 "
+                + "AKIA" + "ABCDEFGHIJKLMNOP in /home/someone/proj, beta down; loopback 127.0.0.1 ok")
         out = sbreport.scrub(text, CFG)
         for leaked in (host, "100.64.1.2", "fd7a:115c", "owner@example.org", "box.example.org", "tail1234",
                        "hunter2", "ghp_", "AKIA", "/home/someone", "beta"):
@@ -40,7 +40,7 @@ class Scrub(unittest.TestCase):
                            ("s3cr3tpass", "postgres://admin:s3cr3tpass@db:5432/app"),
                            ("admin:", "postgres://admin:s3cr3tpass@db:5432/app"),
                            ("aB3/dE+fG7", "key aB3/dE+fG7hI9jK1lM3nO5pQ7rS9tU1vW3xY5zA7bC9= end"),
-                           ("eyJhbGci", "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl"),
+                           ("eyJhbGci", "jwt " + "eyJ" + "hbGciOiJIUzI1NiJ9." + "eyJ" + "zdWIiOiIxIn0.c2lnbmF0dXJl"),
                            ("3c:7c:3f:aa:bb:cc", "link/ether 3c:7c:3f:aa:bb:cc brd"),
                            ("someone/private-repo", "remote: git@github.com:someone/private-repo.git")):
             self.assertNotIn(leak, sbreport.scrub(text, {}), text)
@@ -68,7 +68,7 @@ class Scrub(unittest.TestCase):
 
     def test_every_known_key_format_goes(self):
         for key in ("hf_" + "a1B2" * 9, "AIza" + "b2C3d" * 7, "glpat-" + "x9Y8" * 5, "sk_live_" + "a1B2" * 6,
-                    "ASIAABCDEFGHIJKLMNOP", "xapp-1-" + "A1b2" * 6, "npm_" + "a1B2" * 9):
+                    "ASIA" + "ABCDEFGHIJKLMNOP", "xapp-1-" + "A1b2" * 6, "npm_" + "a1B2" * 9):
             self.assertNotIn(key[:14], sbreport.scrub(f"it printed {key} and stopped", {}), key[:6])
 
     def test_project_names_in_paths(self):
@@ -115,7 +115,7 @@ class Scrub(unittest.TestCase):
         self.assertIn("x at <ip>", r.stdout)
 
     def test_title_scrubbed_before_cut(self):
-        long = "x" * 90 + " ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123"
+        long = "x" * 90 + " ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123"
         title, _ = sbreport.build(long, cfg=CFG)
         self.assertNotIn("ghp_A", title)
 

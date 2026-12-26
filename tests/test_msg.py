@@ -38,7 +38,7 @@ class ScrubTest(unittest.TestCase):
 
     def test_secrets_are_masked(self):
         for secret in ("ghp_" + "a1B2" * 9, "sk-ant-" + "x" * 40, "AKIA" + "ABCDEFGHIJKLMNOP",
-                       "123456789:" + "A" * 35, "eyJhbGciOiJI.eyJzdWIiOiIx.SflKxwRJSMeKKF2"):
+                       "123456789:" + "A" * 35, "eyJ" + "hbGciOiJI." + "eyJ" + "zdWIiOiIx.SflKxwRJSMeKKF2"):
             out, n = sbmsg.mask(f"use {secret} please")
             self.assertNotIn(secret, out, secret)
             self.assertEqual(n, 1, secret)
