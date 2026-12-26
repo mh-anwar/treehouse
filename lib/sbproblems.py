@@ -53,7 +53,7 @@ MAX_OPEN = 200               # entries in one machine's list
 KEY_RE = re.compile(r"[0-9a-f]{16}")
 
 # What an alert is about: pattern, kind, the words people read, and whether each machine's is a problem of its own (its
-# disk) or the same one everywhere (a bad update). First match wins.
+# disk) or the same one everywhere (a bad update). First match wins. A group in the pattern tells two of a kind apart.
 KINDS = (
     (r"disk almost full|disk getting full|at this week's rate the disk fills", "disk-full", "the disk is filling up", True),
     (r"disk/filesystem errors", "disk-errors", "the disk reports errors", True),
@@ -70,6 +70,14 @@ KINDS = (
     (r"security hole being exploited", "exploited", "an installed tool has a security hole being used right now", False),
     (r"critical security holes in installed tools", "holes", "installed tools have known security holes", False),
     (r"the domain \S+ (runs out|has run out)", "domain", "the web address runs out", False),
+    (r"this machine's Tailscale sign-in runs out (soon|in a few days)", "sign-in-ends", "a machine's Tailscale sign-in runs out", True),
+    (r"this machine is signed out of Tailscale", "signed-out", "a machine is signed out of Tailscale", True),
+    (r"the drive for (.+?) isn't mounted", "drive-missing", "a data drive isn't there, so its files go to the main disk", True),
+    (r"the drive at (.+?) is almost full", "drive-full", "a data drive is filling up", True),
+    (r"somebody has to type a passphrase at every start", "passphrase", "a machine that restarts at night waits for a passphrase", True),
+    (r"programs have been stuck waiting for a drive", "stuck", "programs wait for a drive that doesn't answer", True),
+    (r"the memory ran out again and again", "memory", "a machine keeps running out of memory", True),
+    (r"T3 Connect is set up but", "t3-connect", "T3 can't be reached through T3 Connect", True),
     (r"metrics sampling has stopped|no metrics recorded|the nightly security check of installed tools", "sampling", "the machine stopped measuring itself", False),
     (r"Cloudflare usage|couldn't check Cloudflare", "cloudflare", "the public site's free plan is running out", False),
 )
@@ -79,7 +87,8 @@ LABELS = {k: words for _, k, words, _ in KINDS} | {
     "break-in": "signs that someone broke in", "security": "a security check found something", "health": "a health check failed"}
 URGENT = ("break-in", "disk-errors", "disk-health", "disk-full", "backups", "backup-test", "exploited", "cloudflare",
           "domain")   # first in line, at once
-UNFIT = ("break-in", "disk-errors", "disk-health", "disk-full")   # a machine with one of these can't be trusted to run its agent
+PERSON = ("sign-in-ends", "signed-out")   # only a person can do it (a click in their own account): no agent, they are asked
+UNFIT = ("break-in", "disk-errors", "disk-health", "disk-full", "stuck")   # a machine with one of these can't be trusted to run its agent
 BREAK_IN = ("ldpreload", "memfd", "revshell", "miner", "uid0", "suidhome")   # the security check's findings that say so
 START_WITHIN = 3600          # an urgent problem no agent started on for this long goes to the owner
 WORK_WITHIN = 4 * 3600       # and one an agent has been at for this long, and is still there
@@ -152,7 +161,8 @@ def classify(message, machine, owner, names=()):
     if m:
         return {"key": key_of("server", machine, m[1], m[2]), "kind": "server"} if m[1] == owner else None
     for rx, kind, _, own in KINDS:
-        if not re.match(rx, message):
+        m = re.match(rx, message)
+        if not m:
             continue
         if kind == "services":
             units = [u.strip() for u in message.partition(":")[2].split(",") if u.strip()]
@@ -163,6 +173,8 @@ def classify(message, machine, owner, names=()):
             about = message.split()[1]
         elif kind in ("services", "exploited", "holes", "unit", "job"):
             about = " ".join(sorted(words(message, names)))
+        elif kind in ("sign-in-ends", "drive-missing", "drive-full"):
+            about = m[1]
         return {"key": key_of(kind, machine if own else "", about), "kind": kind}
     return {"key": key_of("health", " ".join(sorted(words(message, names)))), "kind": "health"}
 
@@ -295,10 +307,17 @@ def merge(lists, known=None):
     return out
 
 
+def lasted(p):
+    """Two hourly checks in a row saw it."""
+    return p["last"] - p["since"] >= OPEN_FOR
+
+
 def due(p, runs, now):
     """Is this problem ready for a thread now? runs: those of this problem. (True, "") or (False, why not)."""
     if not p["on"]:
         return False, "gone"
+    if p["kind"] in PERSON:
+        return False, "person" if lasted(p) else "new"
     last = max((r["ts"] for r in runs), default=0)
     need = EVENTS.get(p["kind"])
     if need:
@@ -331,10 +350,14 @@ def plan(problems, runs, now):
 
 def for_owner(problems, runs, now):
     """Urgent problems no agent gets solved: [(key, why)]. why: "none" (no agent could start), "stopped" (it failed or
-    gave up), "still" (it's done, or at it for hours, and the problem is still there). An agent that knows it can't fix
-    something doesn't come here: it asks the owner itself, at once."""
+    gave up), "still" (it's done, or at it for hours, and the problem is still there), "person" (PERSON: no agent is even
+    started). An agent that knows it can't fix something doesn't come here: it asks the owner itself, at once."""
     out = []
     for p in problems.values():
+        if p["kind"] in PERSON:
+            if p["on"] and lasted(p):
+                out.append((p["key"], "person"))
+            continue
         if p["kind"] not in URGENT or not p["on"]:
             continue
         mine = [r for r in runs if r["key"] == p["key"] and r["ts"] >= p["since"] - 86400]
@@ -401,10 +424,25 @@ def prompt(p, folder, rules, source, again=False):
 
 WHY = {"none": "No agent could start on it.", "stopped": "An agent looked at it and couldn't fix it.",
        "still": "An agent worked on it and it is still there."}
+MACHINES_PAGE = "https://login.tailscale.com/admin/machines"
 
 
-def plain(kind, machine, why="still"):
-    """An emergency in everyday words: (title, what happened and the one thing to do)."""
+def plain(kind, machine, why="still", link="", own_server=False):
+    """An emergency in everyday words: (title, what happened and the one thing to do). link: a fresh one to sign in with
+    (signed-out), when that machine itself is asking. own_server: these machines use a control server of their own, so
+    Tailscale's website doesn't know them."""
+    if kind == "sign-in-ends":
+        what = f"{machine}'s Tailscale sign-in runs out soon"
+        return what, f"{what}. Then you can't reach it any more, not even its T3. " + (
+            f"Turn off the key expiry of {machine} on your own Tailscale server." if own_server else
+            f"Open {MACHINES_PAGE}, click the three dots next to {machine}, then Disable key expiry.")
+    if kind == "signed-out":
+        what = f"{machine} is signed out of Tailscale"
+        return what, f"{what}, so you can't reach it, not even its T3. " + (
+            f"Open {link} and sign in." if link else
+            f"Extend the key of {machine} on your own Tailscale server." if own_server else
+            f"Open {MACHINES_PAGE}, click the three dots next to {machine}, then Temporarily extend key. After that click "
+            "the same dots again, then Disable key expiry.")
     disk = f"The disk may stop working any day. Tell any agent: which new disk does {machine} need? Then order it."
     what, do = {
         "break-in": ("shows signs that someone broke in", f"Tell any agent: take {machine} offline and check it for a break-in."),
@@ -430,6 +468,11 @@ def view(problems, runs, now):
     out = {k: [] for k in ("working", "fixed", "yours", "waiting", "small")}
     for p in sorted(problems.values(), key=lambda p: -p["last"]):
         mine = sorted((r for r in runs if r["key"] == p["key"]), key=lambda r: r["ts"])
+        if p["kind"] in PERSON and p["on"] and lasted(p):
+            out["yours"].append({"key": p["key"], "kind": p["kind"], "what": LABELS[p["kind"]], "machines": p["on"],
+                                 "last": p["last"], "text": p["lines"][-1][2] if p["lines"] else "",
+                                 "said": plain(p["kind"], p["on"][0])[1]})
+            continue
         row = {"key": p["key"], "kind": p["kind"], "what": LABELS[p["kind"]], "machines": p["on"] or p["seen_on"],
                "last": p["last"], "text": p["lines"][-1][2] if p["lines"] else ""}
         ok, why = due(p, mine, now)

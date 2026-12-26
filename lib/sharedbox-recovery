@@ -238,7 +238,8 @@ def tailscale_peers(bx):
         if p is None:
             continue
         addrs = [a.rsplit(":", 1)[0].strip("[]") for a in (p.get("Addrs") or []) + [p.get("CurAddr") or ""] if a]
-        res[name] = {"online": bool(p.get("Online")), "last_seen": rec.iso_ts(p.get("LastSeen")), "addrs": rec.clean_addrs(addrs)}
+        res[name] = {"online": bool(p.get("Online")), "last_seen": rec.iso_ts(p.get("LastSeen")), "addrs": rec.clean_addrs(addrs),
+                     "expired": p.get("Expired") is True}
     self_st = st.get("Self") or {}
     res["_self"] = {"online": bool(self_st.get("Online", st.get("BackendState") == "Running")),
                     "state": st.get("BackendState") or ("" if code == 0 else "not running")}
@@ -494,7 +495,7 @@ def phone(cfg, recd, title, text, about):
 def phone_say(cfg, kind, title, text, about):
     import sbemergency
     key = about if kind != "health" else f"{about} {title}"[:120]   # down or overdue: the same outage
-    if kind != "health" and "Press its power button" not in text:   # a phone gets what happened and what to do; the diagnosis is for the agent and the log
+    if kind != "health" and "Press its power button" not in text and "signed out of Tailscale" not in title:   # a phone gets what happened and what to do; the diagnosis is for the agent and the log
         text = text.split("\n\n")[0] + "\n\nIt didn't come back by itself. Please check that it has power and network."
     return sbemergency.Phone().say(key, f"{title}\n\n{text}")
 
@@ -505,7 +506,8 @@ def close_down_messages(owner, about, title=None):
     import sbmsg
     root = sbmsg.mail_root()
     done = sbmsg.root_done(owner, root)
-    start = title[:50] if title else (f"{about} is down", f"{about} is off", f"{about} didn't come back")
+    start = title[:50] if title else (f"{about} is down", f"{about} is off", f"{about} didn't come back",
+                                             f"{about} is signed out of Tailscale")
     over = []
     for m in sbmsg.list_dir(os.path.join(root, owner)):
         b = m.get("brief") if isinstance(m.get("brief"), dict) else {}
@@ -1546,6 +1548,14 @@ def cmd_watch(cfg, a):
                                     "off_on_purpose": False}, now, alert_after)
         if not v or p.get("alerted"):
             continue
+        if (ts.get(peer) or {}).get("expired"):   # it runs, but its sign-in ran out: an agent can't help, a button neither
+            p["alerted"] = int(now)
+            if reporter == name:
+                title, text = signed_out_text(peer)
+                alert(cfg, v[0], title, text, level="critical", about=peer,
+                      aid=f"{v[0]}:{peer}:{int(p['offline_since'])}", inbox_only=True)
+                p["alert_sent"] = int(now)
+            continue
         agent = sb is not None and sb.problem_agent(cfg) and main_machine(cfg) not in (peer, "")
         if agent and not p.get("agent_ts"):   # an agent first; the owner when it's still away AGENT_FIRST_S later
             p["agent_ts"] = int(now)
@@ -1592,6 +1602,12 @@ def cmd_watch(cfg, a):
         import sbemergency
         sbemergency.Phone().tick({n for n in online if n != name
                                   and now - int((st.get(n) or {}).get("online_since") or now) >= PHONE_BACK_S})
+
+
+def signed_out_text(peer):
+    import sbproblems
+    import sbwarn
+    return sbproblems.plain("signed-out", peer, own_server=sbwarn.own_server(sbwarn.tailscale_api("prefs")))
 
 
 def diag_text(cfg, peer, diag, name):
