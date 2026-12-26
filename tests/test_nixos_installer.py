@@ -152,6 +152,7 @@ class Unattended(unittest.TestCase):
         two = [disk("sda", serial="1"), disk("sdb", serial="2")]
         n, _did, codes = self.alone([two] * 9, holds=True, typed=["2", "yes", "2", "ERASE"])
         self.assertEqual((n, codes[0], "TH-15" in codes), (1, "TH-14", False))
+        self.addCleanup(setattr, ti.screen, "photographed", False)
         with self.assertRaises(EOFError):                                                           # nobody there: nothing happens
             self.alone([two] * 9, holds=True, typed=EOFError)
 

@@ -75,6 +75,7 @@ class Screen:
 
     def __init__(self):
         self.erased, self.code, self.since, self.step = None, None, None, None
+        self.photographed = False       # with nobody at the keyboard, the only thing done with this screen: nothing private
 
     def show(self, code, draw=True, step=None, **data):
         """step: 0 to 2, the one that runs now; 3 when all are done."""
@@ -228,7 +229,7 @@ def choose_disk():
         disks = list_disks()
         for i, d in enumerate(disks, 1):
             small = "  (too small: 60 GB is the least)" if int(d["size"]) < MIN_BYTES else ""
-            print(f"  {i}. {drive_short(d)}{small}\n     on it now: {contents(d)}")
+            print(f"  {i}. {drive_short(d)}{small}\n     on it now: {contents(d, names=not screen.photographed)}")
         if not disks:
             print("  No drive found. Check that it is plugged in (data and power).")
         a = input("Number of the drive, or Enter to look again: ").strip()
@@ -939,6 +940,7 @@ def find_drive(a):
 
 def alone(a):
     """The whole installation with nobody there. It asks only when going on could erase the wrong drive."""
+    screen.photographed = True
     os.environ["TZ"] = a["zone"]
     time.tzset()
     a["disk"] = find_drive(a)
@@ -991,7 +993,7 @@ if __name__ == "__main__":
     except Failed as e:
         log(str(e))
         screen.show(e.code)
-        print(f"  {e}\n\n  To try again: sudo treehouse-install", file=sys.stderr)
+        print(("" if screen.photographed else f"  {e}\n\n") + f"  What happened exactly: {LOG}\n  To try again: sudo treehouse-install", file=sys.stderr)
         sys.exit(1)
     except (KeyboardInterrupt, EOFError):
         print("\nStopped. To start again: sudo treehouse-install")
