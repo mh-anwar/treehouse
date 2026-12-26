@@ -1664,10 +1664,13 @@ def cmd_drives(cfg, a):
                 print(f"{pw.pw_name}: idle files error: {str(e)[-300:]!r}", file=sys.stderr)
                 continue
             room = max(0, room - rep["bytes"] + rep["freed"])
+            for q in (q for d in state["drives"] for q in d["places"] if q["point"] == p["point"]):
+                q["held"], q["free"] = max(0, q["held"] + rep["bytes"] - rep["freed"]), q["free"] - rep["bytes"] + rep["freed"]
             if rep["moved"] or rep["freed"]:
                 print(f"{pw.pw_name}: {rep['moved']} idle folders moved to {p['point']} ({sb.human(rep['bytes'])}), "
                       f"{sb.human(rep['freed'])} old ones cleared there, {rep['back']} brought back")
                 sb.log_event("idle_moved", pw.pw_name, bytes=rep["bytes"], freed=rep["freed"])
+    sb.write_json(dr.STATE, state, mode=0o644)
 
 
 def tmp_in_memory():

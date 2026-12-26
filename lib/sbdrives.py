@@ -417,7 +417,7 @@ def idle_pass(plan, now=None, in_use=sbclean.my_paths, search=links_in_home, hom
 # ---------- for people ----------
 
 def size_text(n):
-    return f"{n / 1e12:.1f} TB" if n >= 1e12 else f"{n / GB:.0f} GB"
+    return f"{n / (1 << 40):.1f} TB" if n >= 1 << 40 else f"{n / (1 << 30):.0f} GB" if n >= 1 << 30 else f"{n >> 20} MB"
 
 
 def lines(state):

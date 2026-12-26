@@ -49,7 +49,8 @@ pkgs.testers.runNixOSTest {
     with subtest("with room on the system's disk nothing moves"):
         for who in ("ada", "bob"):
             machine.succeed(f"su - {who} -c 'mkdir -p /tmp/{who}-work/sub && head -c 150M /dev/urandom > /tmp/{who}-work/sub/big && chmod 700 /tmp/{who}-work'")
-        sums = machine.succeed("sha256sum /tmp/*-work/sub/big")
+        # each as its own account: in /tmp the kernel lets nobody else follow somebody's link, not even root
+        sums = [machine.succeed(f"su - {who} -c 'sha256sum /tmp/{who}-work/sub/big'") for who in ("ada", "bob")]
         machine.succeed("date -s '+7 hours'")
         look()
         machine.fail("test -L /tmp/ada-work")
@@ -61,7 +62,8 @@ pkgs.testers.runNixOSTest {
         machine.succeed("su - ada -c 'mkdir /tmp/in-use && head -c 150M /dev/zero > /tmp/in-use/x'")
         look()
         machine.succeed("test -L /tmp/ada-work && test -L /tmp/bob-work && test -d /tmp/in-use && test ! -L /tmp/in-use")
-        assert machine.succeed("sha256sum /tmp/*-work/sub/big") == sums
+        assert [machine.succeed(f"su - {who} -c 'sha256sum /tmp/{who}-work/sub/big'") for who in ("ada", "bob")] == sums
+        machine.succeed("su - ada -c 'box drives' | grep -q '300 MB of it in idle temporary files'")
         machine.succeed("su - bob -c 'echo more > /tmp/bob-work/sub/new && cat /tmp/bob-work/sub/new'")
         machine.fail("su - ada -c 'ls /tmp/bob-work/'")
         machine.fail("su - bob -c 'touch /data/treehouse-idle/x'")

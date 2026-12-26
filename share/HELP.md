@@ -662,7 +662,8 @@ Owner only: turning the machines on and off from another one. Treehouse never tu
   for backups (`box help backup`), and for idle temporary files.
 - Idle temporary files: once less than 40% of the system's disk is free, folders in /tmp of 100 MB and more that nobody used
   for 6 hours move to that drive. A link stays in their place, so the path works as before. They are kept for up to 14
-  days there, less when that drive runs short of room. What is in use never moves.
+  days there, less when that drive runs short of room. What is in use never moves. Other accounts can't open them there: share
+  files in a folder of the group, not in /tmp.
 - To keep such a folder, copy the files and not the link: `cp -rL /tmp/x ~/x` or `cp -r /tmp/x/. ~/x`. (When only the link was
   moved, treehouse brings the files to it before it clears the drive.)
 - A drive that stops answering, reports damaged spots or gets new connection errors is left alone, and it goes on the list of
