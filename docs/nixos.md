@@ -441,6 +441,23 @@ changed. A failed test means no release, and GitHub mails whoever set the schedu
 must have at least as new packages: `release.py notes` refuses otherwise. The audit reports packages older than 3 weeks,
 whatever the reason (no release, updates off, a held update).
 
+**A withdrawn release.** A release tag can't be moved or deleted, so a bad release is taken back with a second tag on the same
+commit: `nixos-vX.Y.Z-withdrawn` (`.github/release.py withdraw`), protected by the same rule. The updater reads both in one
+`git ls-remote`:
+- A machine that doesn't have the release skips it. One that runs it goes to the best other version, the same night and
+  the same way as any update: one linked machine at a time, built first, only when nothing works there, checked, undone if
+  unhealthy. Newer is better than older.
+- Back only down to the floor: the highest `share/update-floor` of any release that ran on the machine (kept in `update.json`),
+  and not to system packages more than 21 days older than the installed ones. If nothing fits, it stays and says so.
+- The list is read again right before the switch, which can be hours after the first look. Without an answer from GitHub
+  nothing is installed, and nothing goes back.
+- Nothing is remembered as "available": a failure or a wait about a release that was withdrawn since is cleared.
+- A withdrawal counts only on the commit of the release it names. So none can be made in advance or for a range of versions, and
+  every newer release ends it. Whoever may make tags could withdraw each new one: when machines had nothing newer to install
+  for 14 days because of withdrawals, they say so like any other wait (above), and the audit reports old packages after 21.
+- Versions before 3.1.0 don't know withdrawals. A machine still on one installs a withdrawn release first, and leaves it the night after when
+  there is a better one.
+
 **Removing treehouse.** First, as each account: `python3 -I /usr/lib/sharedbox/sbhooks.py remove` (treehouse's hooks in
 its Claude Code settings call programs that go away). Then take the module and `services.treehouse` out of the
 configuration and switch with `nixos-rebuild` (`treehouse-switch` goes too). Accounts, homes, `/etc/sharedbox` and

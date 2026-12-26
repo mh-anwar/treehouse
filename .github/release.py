@@ -15,6 +15,10 @@
   release.py security-commit       TAG, LOCK and WHY of the plan (environment) as a commit on SECURITY_BRANCH, to test
   release.py security-publish TAG SHA   the tests passed: release that commit as TAG ([nixos-]vX.Y.Z+1)
 
+  release.py withdraw TAG "WHY" [--publish]   take a bad release back: machines skip it, those on it go to the best other
+                                   one, and what that is gets printed. WHY is one sentence for the people who read it on
+                                   their dashboard. Nothing is made without --publish, and nothing takes it back after
+
 Machines install only stable releases unless UPDATE_FOLLOW=nightly. Stdlib only; uses git and gh.
 
 Release lines (RELEASE_LINE at the repo root): main is the NixOS line, tagged nixos-vX.Y.Z (and
@@ -66,6 +70,23 @@ def version_key(tag):
         a, b, c, day, n = map(int, m.groups())
         return (a, b, c, 0, day, n)
     return None
+
+
+WITHDRAWN = "-withdrawn"   # the tag that takes a release back, on the same commit (lib/sharedbox-update)
+
+
+def commit_of(ref):
+    return sh("git", "rev-parse", "--verify", "-q", f"{ref}^{{commit}}", check=False)
+
+
+def withdrawn(tags):
+    """The releases among TAGS that were taken back, as the machines see it: only a tag on the release's own commit counts."""
+    return {t for t in tags if version_key(t) and t + WITHDRAWN in tags and commit_of(t) == commit_of(t + WITHDRAWN)}
+
+
+def floor_of(tag):
+    """The lowest version a machine that ran TAG may go back to, as a version key; None when it names none."""
+    return version_key(f"{PREFIX}v" + sh("git", "show", f"{tag}:share/update-floor", check=False).strip())
 
 
 def newest(tags, stable_only=False):
@@ -228,6 +249,22 @@ def security_tag(stable):
     return f"{PREFIX}v{a}.{b}.{c + 1}"
 
 
+def security_from():
+    """(the release a security release is built on, its tag): the newest stable one that stands, numbered after every one
+    there is, the withdrawn ones too. ("", "") when that would take machines back below what a withdrawn one requires: they'd
+    install it as a newer version."""
+    every = tags()
+    gone = withdrawn(every)
+    base = newest([t for t in every if t not in gone], stable_only=True)
+    if not base:
+        return "", ""
+    for t in gone:
+        if STABLE_RE.match(t) and version_key(t) > version_key(base) and (floor_of(t) or version_key(t)) > version_key(base):
+            print(f"{t} was withdrawn and machines on it can't go back to {base}: this needs a new release made by hand")
+            return "", ""
+    return base, security_tag(newest(every, stable_only=True))
+
+
 def package_versions(rev):
     """{name: version and patches} of URGENT in that nixpkgs. Fixes often come as a patch to the same version."""
     want = "; ".join(f'"{k}" = d p.{v}' for k, v in URGENT.items())
@@ -261,9 +298,9 @@ def output(**kw):
 
 def security_plan():
     """Whether tonight's nixpkgs is worth a release, and the new flake.lock. Changes nothing: this job may not write."""
-    base = newest(tags(), stable_only=True)
+    base, tag = security_from()
     if not base:
-        print("no stable release of this line yet: nothing to refresh")
+        print("no stable release of this line to refresh")
         return 0
     tree = os.path.join(tempfile.mkdtemp(), "tree")
     sh("git", "worktree", "add", "--detach", tree, base)
@@ -279,8 +316,8 @@ def security_plan():
         print(f"{base} is fresh enough (nixpkgs {old[0][:12]}, newest {new[0][:12]})")
         return 0
     checks = json.loads(sh(*NIX, "eval", "--json", f"{tree}#checks.x86_64-linux", "--apply", "builtins.attrNames"))
-    print(f"{security_tag(base)}: {why}")
-    output(tag=security_tag(base), why=why, lock=base64.b64encode(text.encode()).decode(), tests=json.dumps(checks))
+    print(f"{tag}: {why}")
+    output(tag=tag, why=why, lock=base64.b64encode(text.encode()).decode(), tests=json.dumps(checks))
     return 0
 
 
@@ -312,9 +349,9 @@ WORKFLOWS = ".github/workflows"
 
 def security_commit(tag, lock, why):
     """The commit to test and release: the newest stable release with the planned flake.lock, on SECURITY_BRANCH."""
-    base = newest(tags(), stable_only=True)
-    if not base or security_tag(base) != tag:
-        print(f"{base} came out meanwhile; nothing to do for {tag}")
+    base, now = security_from()
+    if not base or now != tag:
+        print(f"another release came out or was withdrawn meanwhile; nothing to do for {tag}")
         return 0
     if not lock_is_nixpkgs_only(sh("git", "show", f"{base}:flake.lock"), lock):
         sys.exit("the planned flake.lock changes more than NixOS's nixpkgs")
@@ -337,9 +374,9 @@ def security_commit(tag, lock, why):
 
 
 def security_publish(tag, sha):
-    base = newest(tags(), stable_only=True)
-    if not base or security_tag(base) != tag:
-        print(f"{base} came out meanwhile; not releasing {tag}")
+    base, now = security_from()
+    if not base or now != tag:
+        print(f"another release came out or was withdrawn meanwhile; not releasing {tag}")
         return 0
     sh("git", "fetch", "-q", "origin", SECURITY_BRANCH)
     changed = [f for f in sh("git", "diff", "--name-only", base, sha).splitlines() if not f.startswith(WORKFLOWS + "/")]
@@ -355,6 +392,40 @@ def security_publish(tag, sha):
     return 0
 
 
+def withdraw(tag, why, publish):
+    """A second tag instead of touching the first: release tags are protected against being moved or deleted, and so is this
+    one (same prefix), so nobody can take a withdrawal back or make one silently disappear either."""
+    every = tags()
+    gone = withdrawn(every)
+    why = " ".join(why.split())
+    if not version_key(tag) or tag not in every:
+        sys.exit(f"{tag} isn't a release of this line")
+    if tag in gone:
+        sys.exit(f"{tag} is withdrawn already")
+    if tag + WITHDRAWN in every:
+        sys.exit(f"{tag + WITHDRAWN} exists on another commit, so machines ignore it; release a newer version instead")
+    if not 15 <= len(why) <= 300:
+        sys.exit("say why in one sentence of 15 to 300 characters: people read it on their dashboard")
+    stable = bool(STABLE_RE.match(tag))
+    stand = [t for t in every if t not in gone and t != tag and version_key(t) and (STABLE_RE.match(t) or not stable)]
+    low = floor_of(tag)
+    ahead = [t for t in stand if version_key(t) > version_key(tag)]
+    to = newest(ahead) or newest([t for t in stand if low and low <= version_key(t)])
+    print(f"machines that don't have {tag} skip it: they stay on, or take, {newest(stand) or 'what they have'}")
+    print(f"machines that run {tag} " + (f"go {'on' if ahead else 'back'} to {to} the next night" if to else
+          "stay on it: it allows no older version. Release a fixed one soon; that is what helps them"))
+    if not publish:
+        print("nothing was made. The same with --publish withdraws it, for good")
+        return 0
+    sh("git", "tag", "-a", tag + WITHDRAWN, "-m", why, commit_of(tag))
+    sh("git", "push", "origin", f"refs/tags/{tag + WITHDRAWN}")      # what machines go by; the rest is for readers
+    sh("gh", "release", "edit", tag, "--prerelease", "--title", f"treehouse {tag[len(PREFIX) + 1:]} (withdrawn)")
+    if stable and newest(stand, stable_only=True):
+        sh("gh", "release", "edit", newest(stand, stable_only=True), "--latest")
+    print(f"{tag} is withdrawn")
+    return 0
+
+
 def older_packages(target):
     """Why a stable release of TARGET would take security fixes away again, or ''."""
     base = newest(tags(), stable_only=True)
@@ -366,7 +437,8 @@ def older_packages(target):
 
 
 def notes(target):
-    since = newest(tags(), stable_only=True)
+    every = tags()
+    since = newest([t for t in every if t not in withdrawn(every)], stable_only=True)
     if older_packages(target):
         print(older_packages(target), file=sys.stderr)
         return 1
@@ -388,6 +460,8 @@ def main(argv):
         return security_commit(os.environ["TAG"], base64.b64decode(os.environ["LOCK"]).decode(), os.environ["WHY"])
     if argv[:1] == ["security-publish"] and len(argv) == 3:
         return security_publish(*argv[1:])
+    if argv[:1] == ["withdraw"] and len([a for a in argv if a != "--publish"]) == 3:
+        return withdraw(*[a for a in argv[1:] if a != "--publish"], "--publish" in argv)
     print(__doc__)
     return 2
 
