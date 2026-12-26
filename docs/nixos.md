@@ -283,6 +283,29 @@ side-channel protections on unless `machine.cpuMitigations = false`, data disks,
 (never by age: an age rule deletes the only good fallback of a machine nobody changed for a while). Between those,
 a build that finds less than 40 GB free first deletes unused store paths until 80 GB are (`nix.settings.min-free`, `max-free`).
 
+The machine never sleeps: `sleep.target` and its kind are masked, and the lid and the sleep keys do nothing. NixOS's own
+default is to suspend, and a machine that sleeps is gone for everyone who works on it. `machine.allowSleep = true;` gives that
+back. The power button still turns it off cleanly (virtual machines are shut down with it).
+
+**A full disk.** `DISK_RESERVE` (auto: 2% of the disk, 256 MB to 4 GB, none under 8 GB) is held back in a file and let go when less than
+half of that is left (`lib/sbreserve.py`, checked every minute). What a full disk does, measured with T3 0.1.17 on a small ext4
+image: a running T3 stays up but saves nothing, and saves again as soon as there is room; one that starts on a full disk exits,
+so every restart and every wake-up fails. The reserve is time, not a limit.
+
+**No disk quotas**, on purpose. ext4 can count each account's space, but switching that on for an existing system isn't safe
+(tried in a VM, kernel 6.18, e2fsprogs 1.47):
+- on a mounted system only the old way works (quota files, called deprecated by its own tools), and what programs write while it
+  counts is missed: 48 MB of 145 MB in the test, for good;
+- the ext4 feature needs the disk unmounted, so it would be switched on in the initrd. That works and counts right, but from
+  then on an initrd without the `quota_v2` module can't mount the disk at all ("Failed to enable quota tracking"). The version
+  before and the last good one don't have it, so the change takes away the very fallback a machine relies on (3.1);
+- it wouldn't limit the biggest users either: what containers write belongs to root or to subordinate ids, not to the account.
+  An account at its limit went on writing through those;
+- an account at its limit is a full disk for that account: its T3 stops saving.
+
+`/etc/treehouse/machine.json` holds what the hourly check needs to know about the configuration: the data disks, the drives, which
+of them ask for a passphrase at start, the early-boot SSH port.
+
 ### 3.8 Nix builds on the other machines (`nixBuilders`)
 
 `nix build`, `nix flake check` and NixOS VM tests run on whichever linked machine has room; the result ends
@@ -646,6 +669,7 @@ before changing anything.
 | `vm-browser-features` | 100 things a page can do or see (addresses, public to local requests, WebRTC, uploads, time zone, fonts, errors), with the browser here and there: every value the same but the listed ones |
 | `vm-backup` | Two linked machines, a second drive in one: a configuration from before BACKUP_AUTO stays as it was; a drive without room is refused; `box backup auto on --all` sets both ends up; snapshots, passing test restores with a database in use, the drive's password on the other machine; a drive that fills up stops the backups, a damaged repository fails the test restore |
 | `vm-emergency` | Three machines and a stand-in for Telegram: only the standby gets a copy of the bot's sign-in and it shows up nowhere else, the main machine dies and exactly one message goes out, from the standby; an emergency elsewhere and "back" are written into that message; off deletes the copy, also one on a machine that was off at the time |
+| `vm-full-disk` | One account fills the disk: another one's T3 can't save, and can't start; the minute timer lets the reserve go, that T3 is back by itself, the problem list names the folder that grew, nobody's files are deleted, and the reserve comes back with the room. A data drive that isn't mounted, a program stuck on a suspended drive next to a busy one; no sleep, and the power button shuts down cleanly |
 | `vm-workspaces` | Two machines, one agent at work on the other with its own service: a power cut there (also half way through a second start and a save) and one at home. Saved work is home before it, saving goes on after it, services come back when asked for, nothing is saved twice |
 | `vm-accounts` | The owner account's servers run without a login; a friend sets up their own Docker, runs a container and reaches its published port, and all of it is back after a restart; containers are in the limited group, and a switch to a changed Docker unit stops none |
 | `vm-container-ports` | A container that publishes on every address, IPv4 and IPv6: a switch closes it to the home network without restarting Docker or cutting an open connection; this machine, Tailscale, other containers, an account's own Docker and outgoing traffic work as before; a port opened on purpose is reachable |

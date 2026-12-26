@@ -966,6 +966,14 @@ The owner gets a message only for an emergency, or for a decision only they can 
 - A machine that is off gets an agent first; the owner hears after two hours. Package requests are decided by an agent
   (`box help requests`): the owner is asked only about money, a friend's access, deleting something or a real risk.
 - At most 3 threads a day over all machines, and 3 more for emergencies; the same problem at most once a week, in the same thread, 3 times in all.
+- Found early, while there is time: a Tailscale sign-in that runs out within 21 days (or has), a data drive that isn't mounted
+  or fills up, a passphrase that somebody must type after the nightly restart, programs stuck on a drive that doesn't
+  answer, memory that runs out again and again, T3 Connect that no longer reaches this T3. Each only after two checks an
+  hour apart. The Tailscale ones go straight to the owner, with the link: no agent can click there. Something a person
+  switched off (Tailscale, a machine under `box maintenance`) is never reported.
+- A full disk: a few GB are held back in a file and let go when the disk is nearly full (checked every minute), so T3 can
+  still save and start. The problem names what grew in the day before, and the normal cleanups run at once. It buys time,
+  no more: a program that writes without end fills that too. The file is made again once there is room.
 - `box problems start KEY`: start one now, also on a machine that has the problem (on the main machine; the owner asked).
 - For the agent in the thread: `box problems done KEY "one sentence" --result fixed|not-ours|needs-owner`, and at most
   once per problem `box problems ask KEY "one question"`. Its rules: `~/.local/share/treehouse/crash-review/PROBLEMS.md`.
