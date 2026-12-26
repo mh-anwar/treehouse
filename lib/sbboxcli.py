@@ -205,7 +205,7 @@ def build_parser():
     x = s.add_parser("issue", help="note what about the machine slowed you down, for the owner; on|off for this account")
     x.add_argument("--kind", "-k", default="other", choices=sb.ISSUE_KINDS)
     x.add_argument("text", nargs="+"); x.set_defaults(fn=cmd_issue)
-    x = s.add_parser("report-bug", help="a bug in treehouse itself: report it to the treehouse project (scrubbed)")
+    x = s.add_parser("report-bug", help="a bug in treehouse itself: a public report to the treehouse project (names and keys removed)")
     x.add_argument("text", nargs="+")
     x.add_argument("--log"); x.add_argument("--title")
     x.add_argument("--dry-run", action="store_true"); x.add_argument("--send", action="store_true")

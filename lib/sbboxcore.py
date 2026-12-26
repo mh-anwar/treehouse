@@ -113,7 +113,7 @@ T3_PROXY = "sb-t3-proxy.service"  # passes connections from that port to T3's ow
 
 
 def user_env():
-    return dict(os.environ, PATH=f"{HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin",
+    return dict(os.environ, PATH=f"{HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin:{HOME}/go/bin:{HOME}/.cargo/bin",
                 XDG_RUNTIME_DIR=f"/run/user/{ME.pw_uid}")
 
 
