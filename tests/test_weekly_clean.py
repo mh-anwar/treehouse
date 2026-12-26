@@ -247,6 +247,24 @@ class JanitorBusy(unittest.TestCase):
         self.assertIn("idle", logged)
         self.assertNotIn("busy", logged)
 
+    def test_low_disk_run_asks_every_account_for_the_copies_only(self):
+        from types import SimpleNamespace
+        plans, j = {}, self.jan
+        who = {n: SimpleNamespace(pw_name=n, pw_uid=1, pw_dir="/nonexistent") for n in ("ada", "bob")}
+
+        def run(pw, plan, *_a, **_k):
+            plans[pw.pw_name] = plan
+            if pw.pw_name == "ada":
+                raise RuntimeError("broken home")       # must not stop bob's
+            return {"deleted": [], "freed": 0}
+        a = SimpleNamespace(user=None, dry_run=False)
+        with mock.patch.object(j, "weekly_accounts", return_value=who), mock.patch.object(j, "user_pass", side_effect=run):
+            j.low_disk_copies({"WEEKLY_CLEAN": "0"}, a)
+            self.assertEqual(plans, {})
+            j.low_disk_copies({"WEEKLY_CLEAN": "1"}, a)
+        self.assertEqual(sorted(plans), ["ada", "bob"])
+        self.assertTrue(all(p["only_mirrors"] and p["mirror_keep_days"] == sbweekly.MIRROR_LOW_DAYS for p in plans.values()))
+
 
 
 class ReasonsList(unittest.TestCase):

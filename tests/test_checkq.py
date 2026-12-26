@@ -75,6 +75,27 @@ class Classify(unittest.TestCase):
         self.assertEqual(self.c("bash ./build.sh", {"TREEHOUSE_CHECKQ": "job"}), "heavy bash")
         self.assertIsNone(self.c(f"node {NM}/.bin/vitest run", {"TREEHOUSE_CHECKQ": "off"}))
 
+    def test_a_script_with_a_test_run_in_it_is_one(self):
+        for cmd, want in (("python3 -m pytest -q > log 2>&1; tail log", "test"), ("cd app && npx vitest run\necho done", "test"),
+                          ("echo pytest", None), ("npm run build && ls", None), ("echo 'open", None)):
+            self.assertEqual(q.script_kind(["sh", "-c", cmd]), want, cmd)
+        self.assertEqual(q.script_kind(["npx", "tsc", "--noEmit"]), "pure")
+
+    def test_heavy_anywhere_doesnt_wait_for_a_full_queue(self):
+        """A machine at twice its cores with free slots kept every test run."""
+        import subprocess
+        import tempfile
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with tempfile.TemporaryDirectory() as d:
+            with open(d + "/box", "w") as f:
+                f.write("#!/bin/sh\necho moved: \"$@\"\n")
+            os.chmod(d + "/box", 0o755)
+            env = {**os.environ, "PATH": d + ":" + os.environ["PATH"], "SHAREDBOX_LIB": root + "/lib", "TREEHOUSE_HEAVY_HERE": "",
+                   "SHAREDBOX_REMOTE": "", "TREEHOUSE_ROUTE": "local"}
+            got = subprocess.run([root + "/bin/sharedbox-heavy", "--anywhere", "--", "python3", "-m", "unittest", "x"], env=env,
+                                 capture_output=True, text=True, timeout=60)
+        self.assertEqual(got.stdout, "moved: run --anywhere -- python3 -m unittest x\n", got.stderr)
+
     def test_heavys_mark_is_for_one_process(self):
         """Chromium's crash handlers inherit the environment and detach: 22 of them once stood in line on an idle machine."""
         env = {"TREEHOUSE_CHECKQ": "job:41"}

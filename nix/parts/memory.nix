@@ -16,16 +16,17 @@ in
   };
 
   config = lib.mkIf (tcfg.enable && cfg.enable) {
-    # earlyoom stops the biggest heavy job (builds, tests, python) a few seconds before RAM runs out, never agents,
-    # ssh, T3 or system services. The kernel's own OOM killer acts only after minutes of thrashing, and systemd-oomd
-    # goes by memory pressure over 30 s; earlyoom is the fast last line. It goes by RAM only (free swap 100%): swap
-    # here is mostly zswap.
+    # earlyoom stops the biggest program a few seconds before RAM runs out, never agents, ssh, T3 or system services. It
+    # goes by the kernel's score: size, plus what `heavy` (900), Chromium's pages (300) and agent-guard (300 for what an
+    # agent starts) add. No --prefer list: that adds 300, as much as 30% of the RAM, so a 10 MB Python page went before
+    # a 9 GB build. The kernel's own OOM killer acts only after minutes of thrashing, and systemd-oomd goes by memory
+    # pressure over 30 s; earlyoom is the fast last line. It goes by RAM only (free swap 100%): swap here is mostly zswap.
     # Bracket classes ([+], [.]) survive systemd's unescaping and match literally in POSIX ERE.
     # Not in --avoid: node, node-MainThread, MainThread. Node 24 renames its main thread, so every Node program (dev
     # servers, `vercel dev`, build daemons) shows up as MainThread; avoiding it made the 1-1.5 GB processes that fill
     # a machine unkillable, and earlyoom spent ~500 kills on small processes (other people's servers included) while
     # the machine thrashed into a watchdog reset. Agents and T3 keep their own names (claude, codex, t3, ...); T3's
-    # 16-50 MB `t3.mjs` launcher is named MainThread but earlyoom takes the biggest process first.
+    # 16-50 MB `t3.mjs` launcher is named MainThread but scores low.
     services.earlyoom = {
       enable = true;
       freeMemThreshold = 8;
@@ -35,9 +36,14 @@ in
       reportInterval = 600;
       enableNotifications = false;
       extraArgs = [
-        "--prefer" "^(python|python3|python3[.][0-9]+|pytest|cargo|rustc|cc1|cc1plus|gcc|g[+][+]|clang|clang[+][+]|ld|lld|mold|dolt|java|node-worker|tsc|esbuild|vitest|jest|vite|chrome|chromium|qemu-system-x86|go)$"
         "--avoid" "^(sshd|sshd-session|systemd|systemd-.*|tailscaled|t3|t3-resource-mon|claude|claude[.]exe|codex|codex-exec|opencode|antigravity|agy|dockerd|containerd|containerd-shim.*|rootlesskit|slirp4netns|pasta.*|earlyoom|bash|tmux.*|gc|deid|sharedbox-gate|sharedbox-web|sharedbox-admin|sharedbox-netgu|cloudflared|cli-proxy-api|nix-daemon)$"
       ];
+    };
+
+    # `heavy` jobs of one account, all together (each has its own limit too; system Docker's are in the system's heavy.slice)
+    systemd.user.slices.heavy = {
+      description = "treehouse: heavy jobs of this account, all together";
+      sliceConfig = { MemoryHigh = "60%"; MemoryMax = "75%"; CPUWeight = 40; ManagedOOMMemoryPressure = "kill"; ManagedOOMMemoryPressureLimit = "60%"; };
     };
 
     systemd.oomd = {

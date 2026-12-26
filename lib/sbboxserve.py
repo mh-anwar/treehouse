@@ -657,7 +657,7 @@ def cmd_clean(a):
     """The weekly safe cleanup (lib/sbweekly.py) for this account, on demand. Never touches ~/keep, git repos,
     ~/.claude, ~/.codex, ~/.t3, Docker volumes, running containers or images in use."""
     import sbweekly
-    rep = sbweekly.run_user(sbweekly.plan_from(CFG, a.dry_run))
+    rep = sbweekly.run_user(sbweekly.plan_from(CFG, a.dry_run, sb.disk_low(CFG)))
     if a.json:
         print(json.dumps(rep))
         return

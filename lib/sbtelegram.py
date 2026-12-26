@@ -18,15 +18,19 @@ Everything a person does in Telegram goes through the same code as `box msg` / `
 sbwhere.handle), as the linked account, so the rules (rate limits, masking, who may message whom) are the same.
 Messages are information: the bot never runs anything from one.
 
+Everything else a person types goes to their own agent (sbtgchat.py: the chat, its PIN, its state files).
+
 /phone (or "connect my phone") answers with the steps and a one-time code that connects the T3 app to the person's own
 T3, for someone who has only their phone. That code opens their whole account, so: private chats that are connected
-only, a code for PHONE_HOURS, the message is deleted once the code has run out, and never for the owner account (it can
-run anything on every machine; whoever gets into its Telegram must not get that too).
+only, a code for PHONE_HOURS, the message is deleted once the code has run out, and behind the same PIN as the agent (the
+owner account can run anything on every machine; whoever gets into its Telegram must not get that too).
       phone.json   [{chat, message, exp}]   messages with a code, to delete
 
 Stdlib only. The network part (api) is injected so tests run without Telegram.
 """
 
+import contextlib
+import fcntl
 import html
 import json
 import os
@@ -39,17 +43,21 @@ import urllib.request
 
 import sbconnect
 import sbmsg
+import sbtgchat
 import sbwhere
 
 CODE_TTL = 15 * 60
 REPLY_TTL = 10 * 60
 PHONE_HOURS = 1
-PHONE_RE = re.compile(r"\b(?:connect|set ?up|link|pair|add|use)\b.*\b(?:phone|iphone|android|t3)\b", re.I)
+# the whole message, not a part of it: "add a phone field to the form" is for the agent
+PHONE_RE = re.compile(r"\W*(?:(?:please|can you|could you|help me|how (?:do|can) i|i want to)\s+)*"
+                      r"(?:connect|set ?up|link|pair|add)\s+(?:(?:my|this|the|a|new)\s+)*(?:phone|iphone|android|t3)"
+                      r"(?:\s+(?:app|please|here|to t3|on my phone))*\W*", re.I)
 NOTIFY = ("all", "important", "off")
 CODE_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
 API = "https://api.telegram.org/bot{token}/{method}"
 LEVEL_LABEL = {"critical": "URGENT", "high": "High", "normal": "", "low": "Low"}
-HELP = ("Here's what I can do:\n"
+HELP = (sbtgchat.HELP +
         "/inbox  your open messages\n"
         "/phone  connect the T3 app on this phone, no computer needed\n"
         "/where NAME  where someone is (just /where for everyone)\n"
@@ -99,6 +107,16 @@ class Store:
     def put(self, name, data):
         _save(os.path.join(self.d, f"{name}.json"), data)
 
+    @contextlib.contextmanager
+    def edit(self, name):
+        """Change a file that several threads, or the dashboard's side, write too."""
+        os.makedirs(self.d, mode=0o700, exist_ok=True)
+        with open(os.path.join(self.d, f".{name}.lock"), "a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            data = self.get(name)
+            yield data
+            self.put(name, data)
+
 
 # ---------- linking (root, from the dashboard) ----------
 
@@ -113,10 +131,11 @@ def new_code(store, user, now=None):
 
 
 def status(store, user):
-    rec = store.get("links").get(user)
+    rec, pin = store.get("links").get(user), store.get("pins").get(user)
+    lock = {"pin": bool(pin), "blocked": bool(pin) and pin.get("wrong", 0) >= sbtgchat.TRIES}
     if not rec:
-        return {"linked": False}
-    return {"linked": True, "handle": rec.get("handle") or "", "since": rec.get("since"),
+        return {"linked": False, **lock}
+    return {"linked": True, **lock, "handle": rec.get("handle") or "", "since": rec.get("since"),
             "notify": rec.get("notify") if rec.get("notify") in NOTIFY else "important"}
 
 
@@ -124,6 +143,9 @@ def unlink(store, user):
     links = store.get("links")
     rec = links.pop(user, None)
     store.put("links", links)
+    with store.edit("pins") as pins:  # connected again, the chat asks for the PIN
+        if user in pins:
+            pins[user]["open"] = {}
     return rec
 
 
@@ -239,13 +261,17 @@ class Bot:
     `members()` -> names who may use the inbox; `deliver(user, req)` -> reply dict (root's handle_msg)."""
 
     def __init__(self, sb, cfg, store, api, members, deliver, mail_root=None, now=time.time, as_root=True,
-                 where_path=None, phone=None):
+                 where_path=None, phone=None, ask=None, strict=lambda user: False):
         self.sb, self.cfg, self.store, self.api = sb, cfg, store, api
         self.as_root, self.where_path = as_root, where_path
         self.members, self.deliver, self.now = members, deliver, now
         self.mail_root = mail_root or sbmsg.mail_root()
         self.phone = phone   # phone(user) -> {"address", "code", ...} or {"error": why}; slow (T3 may have to wake up)
         self.phone_busy, self.phone_lock = set(), threading.Lock()
+        self.chat = sbtgchat.Chat(self, ask, strict)  # the person's agent
+
+    def user_of(self, chat):
+        return user_for_chat(self.store, chat)
 
     def send(self, chat, text, markup=None, **kw):
         p = {"chat_id": chat, "text": text, "parse_mode": "HTML", "disable_web_page_preview": True, **kw}
@@ -262,14 +288,14 @@ class Bot:
             chat = (msg.get("chat") or {}).get("id")
             if chat is None or (msg.get("chat") or {}).get("type") != "private":
                 return None  # groups: never (a group chat isn't one person)
-            return self.on_text(chat, msg.get("from") or {}, str(msg.get("text") or ""))
+            return self.on_text(chat, msg.get("from") or {}, str(msg.get("text") or ""), msg.get("message_id"))
         except sbmsg.MsgError as e:
             chat = ((upd.get("message") or {}).get("chat") or {}).get("id") \
                 or (((upd.get("callback_query") or {}).get("message") or {}).get("chat") or {}).get("id")
             if chat is not None:
                 self.send(chat, esc(str(e)))
 
-    def on_text(self, chat, frm, text):
+    def on_text(self, chat, frm, text, message=None):
         now = self.now()
         cmd, _, arg = text.strip().partition(" ")
         cmd = cmd.split("@")[0].lower()
@@ -294,7 +320,10 @@ class Bot:
         p = pend.pop(str(chat), None)
         if p:
             self.store.put("pending", pend)
-        if p and p.get("exp", 0) > now and text and not text.startswith("/"):
+        if p and p.get("pin"):
+            if text and not text.startswith("/"):
+                return self.chat.on_pin(chat, user, p, text, message)
+        elif p and p.get("exp", 0) > now and text and not text.startswith("/"):
             return self.reply(chat, user, p["reply_to"], text)
         if cmd in ("/help", "/start"):
             return self.send(chat, HELP)
@@ -314,7 +343,7 @@ class Bot:
             return self.send(chat, "Status cleared.")
         if cmd == "/inbox":
             return self.inbox(chat, user)
-        if cmd == "/phone" or not cmd.startswith("/") and PHONE_RE.search(text):
+        if cmd == "/phone" or PHONE_RE.fullmatch(text):
             return self.start_phone(chat, user)
         if cmd in ("/quiet", "/loud"):
             set_notify(self.store, user, "important" if cmd == "/quiet" else "all")
@@ -324,12 +353,23 @@ class Bot:
             unlink(self.store, user)
             self.sb.log_event("telegram_unlinked", user)
             return self.send(chat, "Disconnected. You can connect again from your treehouse page.")
-        return self.send(chat, HELP)
+        mine = cmd in ("/pin", "/lock", "/new", "/threads", "/project", "/projects")
+        if not mine and cmd.startswith("/"):
+            return self.send(chat, HELP)
+        if not self.chat.ask or user not in self.members():
+            return self.send(chat, "That isn't available for your account.")
+        if mine:
+            return self.chat.command(chat, user, cmd, arg, message)
+        if not text.strip():
+            return self.send(chat, "I can only read text here. Send files and pictures to your agent in T3.")
+        return self.chat.say(chat, user, text) if self.chat.allowed(chat, user, text) else None
 
     def start_phone(self, chat, user):
         """Answer /phone from a thread: waking a T3 can take a minute, and the bot serves everyone."""
         if not self.phone or user not in self.members():
             return self.send(chat, "That isn't available for your account.")
+        if not self.chat.allowed(chat, user, "/phone"):  # the code opens everything the agent can
+            return None
         with self.phone_lock:
             if user in self.phone_busy:
                 return self.send(chat, "Still getting your code. One moment.")
@@ -377,6 +417,9 @@ class Bot:
         data = str(q.get("data") or "")
         user = user_for_chat(self.store, chat)
         act, _, mid = data.partition(":")
+        if user and act in ("threads", "projects", "answer") and user in self.members():
+            note = self.chat.on_button(chat, user, act, mid)
+            return self.api("answerCallbackQuery", {"callback_query_id": q.get("id"), "text": note})
         if not user or act not in ("seen", "done", "reply") or not sbmsg.ID_RE.match(mid):
             return self.api("answerCallbackQuery", {"callback_query_id": q.get("id"), "text": "Not available"})
         m = sbmsg._load(os.path.join(self.mail_root, user, f"{mid}.json"))
@@ -502,6 +545,7 @@ def run(bot, api, info_path, poll=10, log=print, sleep=time.sleep, clock=time.mo
         try:
             me = api("getMe", {})
             api("setMyCommands", {"commands": [
+                *sbtgchat.COMMANDS,
                 {"command": "inbox", "description": "Your open messages"},
                 {"command": "phone", "description": "Connect the T3 app on this phone"},
                 {"command": "where", "description": "Where someone is"},
@@ -520,6 +564,8 @@ def run(bot, api, info_path, poll=10, log=print, sleep=time.sleep, clock=time.mo
             raise
     _save(info_path, {"username": me.get("username"), "ok": True, "checked": int(time.time())}, 0o644)
     log(f"telegram: running as @{me.get('username')}")
+    if bot:
+        bot.chat.resume()
     while True:
         try:
             ups = api("getUpdates", {"timeout": poll, "offset": offset, "allowed_updates": ["message", "callback_query"]})

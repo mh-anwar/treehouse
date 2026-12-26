@@ -26,6 +26,11 @@ new session's commit doesn't have); for work in the caller's own checkout also u
 ignores, a server running from it, a localhost database in its .env, or a role that edits files. Commits that aren't pushed don't tie it when the other machine can reach this one over SSH: the
 new session fetches the exact commit straight from this checkout, and nothing is pushed anywhere. A worktree never gets uncommitted changes, on this machine or another, so those don't tie it.
 
+Asked once: when another machine clearly has more room and this one is nearly full, a start that would stay only because of
+how the caller put it (its words, a file here, "shared", this machine's own id) isn't kept here silently. The call is
+refused once with the numbers and what to change (ask_text); the same call again runs here. At most once per session in
+ASK_EVERY. Everyday wording ("other agents work on this machine too") used to pin nearly every start to a full machine.
+
 Never in the way: everything slow runs in parallel under DEADLINE, what other machines say about projects is cached and
 refreshed in the background, a machine that didn't answer is skipped for a minute, and any error, timeout or missing
 piece starts the session here. If a rewritten start fails, making the same call again runs it here.
@@ -54,7 +59,8 @@ STATE_REL = os.path.join(".sharedbox", "route-state.json")     # {"seen", "down"
 PEERS_REL = os.path.join(".sharedbox", "route-peers.json")     # {machine: its _route-info + "ts", "asked": {machine: when}}
 OFF_REL = os.path.join(".sharedbox", "balance-off")
 LOG_KEEP = 300
-DEADLINE = 4.0            # the whole hook; a session takes longer than this to start anyway
+DEADLINE = 12.0           # the whole hook, normally under a second. Generous: it's slow when this machine is overloaded,
+#                           which is exactly when starting the session elsewhere matters
 PEER_TIMEOUT = 1.5        # one machine's numbers
 INFO_WAIT = 2.5           # the first question about its projects, over SSH; later ones come from the cache
 INFO_FRESH = 600          # older than this: used, and read again in the background
@@ -62,7 +68,10 @@ INFO_MAX = 86400
 DOWN_FOR = 60             # a machine that didn't answer isn't asked again for this long
 BAD_FOR = 600             # a machine where a start failed gets no new ones for this long
 RETRY_WINDOW = 1800       # the same call again within this: the moved one failed, so it runs here
+ASK_EVERY = 1800          # a session is asked at most this often whether its work can run elsewhere
+NEARLY_FULL = 0.15        # ... and only while less than this share of the cores is free here (or it is struggling)
 PREPARE_EVERY = 3600      # bringing a missing project to a machine is tried at most this often
+PREPARE_AT_ONCE = 2       # ... on this many machines, the roomiest first
 CANT_FOR = 6 * 3600       # a machine that couldn't take a project isn't the one to bring it to for this long
 PENDING_FULL, PENDING_GONE = 180, 600   # a start counts as PENDING_CORES for 3 minutes, then fades until 10
 WARM_ROOM = 0.5           # installed dependencies are worth staying for while this share of the cores is free
@@ -91,13 +100,20 @@ QUOTED_RE = re.compile(r"([\"'`])(~/|/)([^\"'`\n]* [^\"'`\n]*)\1")     # a path 
 WORD_RE = re.compile(r"[\w.@+-][\w.@+/-]*")
 
 
+def far_paths(names):
+    """NAME:/path or NAME:~/path, a file on a machine that is said to be there."""
+    return re.compile(r"(?<![\w@./-])(?:[\w.-]+@)?(?:" + "|".join(map(re.escape, names)) + r")(?:\.[\w.-]+)?:(?=~?/)[^\s\"'`)]+", re.I)
+
+
 def unfold(text, home):
     """$HOME and file:// written out, so a path is found however it's spelled."""
     return re.sub(r"\bfile://(?=/)", "", re.sub(r"\$(?:HOME\b|\{HOME\})", lambda _: home, text))
 
 
 def text_ties(text, names, home, own=(), exists=os.path.lexists):
-    """Why the text needs this machine, or "". own: folders whose paths are rewritten for the other machine."""
+    """Why the text needs this machine, or "". own: folders whose paths are rewritten for the other machine. A file written
+    as NAME:/path is no tie: whoever reads that copies it from there."""
+    text = far_paths(names).sub(" ", text)
     for n in names:
         if re.search(rf"(?<![\w-]){re.escape(n)}(?![\w-])", text, re.I):
             return f"the task names {n}"
@@ -122,8 +138,8 @@ def localize(text, own, home):
     """Paths into the caller's checkout (/home/me/app/x or ~/app/x), as paths in the new one."""
     for o in sorted(own, key=len, reverse=True):
         for form in ("file://" + o, o, *(o.replace(home + "/", h + "/", 1) for h in ("~", "$HOME", "${HOME}"))):
-            text = re.sub(r"(?<![\w.~/-])" + re.escape(form) + "/", "./", text)
-            text = re.sub(r"(?<![\w.~/-])" + re.escape(form) + r"(?![\w/-])", "your checkout", text)
+            text = re.sub(r"(?<![\w.~/-])(?<!\w:)" + re.escape(form) + "/", "./", text)
+            text = re.sub(r"(?<![\w.~/-])(?<!\w:)" + re.escape(form) + r"(?![\w/-])", "your checkout", text)
     return text
 
 
@@ -139,6 +155,9 @@ def own_paths(text, own, home):
     return out
 
 
+SHARED = "it edits files in the caller's own checkout"
+
+
 def stay_reason(tool, inp):
     """Why this call can't or shouldn't start elsewhere, from the call alone. "explicit": the caller chose."""
     if tool == "delegate_task":
@@ -146,7 +165,7 @@ def stay_reason(tool, inp):
         if t.get("environmentId"):
             return "explicit"
         if inp.get("isolation") != "worktree" and inp.get("role") not in READ_ROLES:
-            return "it edits files in the caller's own checkout"
+            return SHARED
     elif tool == "t3_thread_launch":
         ws = inp.get("workspaceStrategy") if isinstance(inp.get("workspaceStrategy"), dict) else {}
         if inp.get("environmentId"):
@@ -172,6 +191,23 @@ def call_text(tool, inp):
     if tool == "create_threads":
         return "\n".join(str(t.get("prompt") or "") + "\n" + str(t.get("title") or "") for t in inp["threads"])
     return str(inp.get("title") or "") + "\n" + str(inp.get("task" if tool == "delegate_task" else "message") or "")
+
+
+ASK_HOW = {
+    "words": "leave out what says so (other machines have the same account, tools, rules and sign-ins)",
+    "files": "write files it needs as {here}:/path, so it copies them itself first (rsync over SSH works between the machines)",
+    "shared": "give it isolation \"worktree\" and commit what it needs; its answer names the branch to fetch",
+    "explicit": "leave out the environment id, or use {env} ({to}) with a projectId from t3_project_list there",
+}
+
+
+def ask_text(here, to, env, why, kind, load, cores, room):
+    how = ASK_HOW[kind].format(here=here, to=to, env=env)
+    return (f"treehouse: {here} is full (load {load:g} on {cores} cores) and {to} has about {room:g} cores free. This would "
+            f"start on {here} because {why}. Does it really need {here}?\n"
+            f"- It doesn't: {how}. Then make the call again and it starts where there's room.\n"
+            f"- It does (a service, hardware or a lot of data that is only there): make the same call again, it runs here. "
+            f"You won't be asked again for {ASK_EVERY // 60} minutes; keep it in mind for your next starts.")
 
 
 def fingerprint(session, tool, inp):
@@ -282,6 +318,21 @@ def t3_base(home):
     return os.path.join(os.environ.get("T3CODE_HOME") or os.path.join(home, ".t3"), "userdata")
 
 
+def env_id(base):
+    """The environment id of the T3 with this data folder, or ""."""
+    try:
+        with open(os.path.join(base, "environment-id")) as f:
+            return f.read(100).strip()
+    except OSError:
+        return ""
+
+
+def site_env_ids(cfg):
+    """The T3 the public site opens for the owner account, when that is another one than `box t3` runs (OWNER_SITE_T3)."""
+    site = str(cfg.get("OWNER_SITE_T3") or "").split()
+    return {env_id(os.path.join(site[1], ".t3", "userdata"))} - {""} if len(site) == 2 else set()
+
+
 def t3_rows(home, sql, args=()):
     import sqlite3
     con = sqlite3.connect(f"file:{os.path.join(t3_base(home), 'statev2.sqlite')}?mode=ro", uri=True, timeout=0.5)
@@ -346,6 +397,7 @@ def route_info(home, git=sbprojects.run_git, back=""):
     import sbrouterusage
     cfg = sb.load_config()
     return {"v": 1, "projects": {k: p for k, (_, p) in projects.items()}, "scratch": scratch, "clones": clones,
+            "env": env_id(t3_base(home)), "envs": sorted(site_env_ids(cfg)),
             "ready": ready_logins(home), "billing": sbrouterusage.billing_for_peer(home),
             "router": sbrouterusage.summary_for_peer(home, cfg=cfg),
             "back": back, "workspaces": sbworkspace.ready_info(home)}
@@ -466,8 +518,9 @@ def pin_text(sha, source="origin"):
             f"`git fetch -q {source} && git switch -q --detach {sha}` first; if that fails, stop and say so.{why}")
 
 
-def note_for_child(here, to, sha, dest, source="origin"):
+def note_for_child(here, to, sha, dest, source="origin", far=False):
     pin = pin_text(sha, source) + " " if sha else ""
+    pin += f"A file written as {here}:/path is on that machine: copy it first (rsync -a). " if far else ""
     return (f"\n\nYou are on {to}, already in a new checkout of your own: the folder you started in (don't make another one). "
             f"The session that started you works on {here}. {pin}"
             f"That session can't see files here, so put everything it needs in your final answer. If you commit, do it on a "
@@ -561,7 +614,8 @@ def rewrite(tool, inp, plan):
     (what `git fetch` gets it from), base (a branch of the origin), dest (how that machine reaches this work back), own, thread, scratch."""
     out = json.loads(json.dumps(inp))
     services = plan.get("services") or ""
-    note = note_for_child(plan["here"], plan["to"], plan["sha"], plan["dest"], plan["source"]) + services
+    note = note_for_child(plan["here"], plan["to"], plan["sha"], plan["dest"], plan["source"],
+                          bool(far_paths([plan["here"]]).search(call_text(tool, inp)))) + services
     if tool == "delegate_task":
         out["task"] = localize(out["task"], plan["own"], plan["home"]) + note
         out["target"] = {**(out.get("target") or {}), "environmentId": plan["env"], "projectId": plan["project"]}
@@ -613,7 +667,7 @@ def launches_instead(inp, plan):
 def told(plan, tool):
     """One line for the calling agent about a moved start."""
     s = (f"treehouse started this on {plan['to']} ({plan['why']}). Follow it with the ids in the result, as usual. "
-         f"If the call failed, make the same call again: it runs here. To keep work here, write \"on this machine\" "
+         f"If the call failed, make the same call again: it runs here. Only work that needs this machine: say \"on this machine\" "
          f"in the task.")
     if tool == "delegate_task":
         s += " Its files are there: its answer names the branch and folder to `git fetch` from."
@@ -743,7 +797,26 @@ class World:
             self.background("_route-refresh")
         ok = [e for e in envs if isinstance(e, dict) and e.get("access") in (None, "full-access")
               and not 0 < sbbalance.iso_time(e.get("expiresAt")) < now]
-        return sbbalance.env_map(ok, self.boxes)
+        return sbbalance.env_map(ok, self.boxes, self.claims())
+
+    def here_ids(self):
+        """The environment ids of this account's T3s on this machine: the one this runs in, the one `box t3` runs (in the
+        account's own home; a second T3 can have another), and the one the public site opens."""
+        import pwd
+        homes = {self.home, pwd.getpwuid(os.getuid()).pw_dir}
+        return {env_id(t3_base(self.home)), *(env_id(os.path.join(h, ".t3", "userdata")) for h in homes),
+                *site_env_ids(self.cfg)} - {""}
+
+    def claims(self):
+        """{environmentId: (machine, whether new sessions go to it)}, as each machine said itself. An address can lead to
+        a T3 that runs elsewhere (one that moved), so what a machine says about its own beats the address."""
+        out, me = {}, self.here()
+        for n, i in (self.sb.read_json(os.path.join(self.home, PEERS_REL), {}) or {}).items():
+            if isinstance(i, dict) and n in self.boxes and n != me:
+                out.update({x: (n, False) for x in i.get("envs") or [] if x})
+                if i.get("env"):
+                    out[i["env"]] = (n, True)
+        return {**out, **{x: (me, True) for x in self.here_ids()}}
 
     def infos(self, names):
         """{machine: its _route-info}: the cache, or asked now (in parallel, INFO_WAIT) for a machine that never answered.
@@ -844,6 +917,10 @@ class World:
             sbprojects.run_git(["update-ref", "-d", "refs/treehouse/" + was], cwd=tree, timeout=2)
         return sbprojects.run_git(["update-ref", "refs/treehouse/" + sha, sha], cwd=root, timeout=2)[0] == 0
 
+    def billing(self):
+        import sbrouterusage
+        return sbrouterusage.billing_for_peer(self.home)
+
     def local_env(self, root):
         return local_env(root)
 
@@ -927,13 +1004,56 @@ def _place(event, w, store, now):
             if routed is not None:
                 return routed
         return {**entry, "why": why, **kw}, None, counted
+    seen = {}
+
+    def look():
+        """The machines' numbers, once per call: {"rows", "data", "speeds", "struggling", "fit"}."""
+        if not seen:
+            down = store(lambda s: [n for n in w.boxes if recent(s, "down", n, now, DOWN_FOR)
+                                    or recent(s, "bad", n, now, BAD_FOR)])
+            rows = w.numbers(here, [n for n in down if n != here])
+            lost = [r["name"] for r in rows if not r["data"]]
+            if lost:
+                store(lambda s: [stamp(s, "down", n, now) for n in lost])
+            rows = [r for r in rows if r["data"]]
+            seen.update(rows=rows, data={r["name"]: r["data"] for r in rows}, speeds=w.speeds(), struggling=w.struggling(),
+                        fit={r["name"] for r in rows if r["name"] != here
+                             and not sbbalance.peer_reasons(w.cfg, sbbalance.peer_signals(r["data"]))
+                             and (r["data"].get("disk_free") is None or r["data"]["disk_free"] >= DISK_FREE)})
+        return seen
+
+    def ask_or_stay(why, kind, **kw):
+        """The start stays for a reason the caller can take away: asked about it once while this machine is nearly full."""
+        import sbmulti
+        at, envs = look(), w.envs(wait=False)
+        room = rooms(at["rows"], at["speeds"], pending(store(lambda s: s.get("sent") or []), now), sbmulti.PENDING_CORES)
+        mine = at["data"].get(here) or {}
+        cores = mine.get("ncpu") or 0
+        to = choose(here, room, {n for n in at["fit"] if envs.get(n)}, at["struggling"])
+        if to == here or not at["struggling"] and room.get(here, 0) >= cores * NEARLY_FULL:
+            return stay(why, **kw)
+
+        def first(s):
+            if recent(s, "asked", entry["session"], now, ASK_EVERY):
+                return False
+            stamp(s, "asked", entry["session"], now)
+            return True
+        if not entry["session"] or not store(first):
+            return stay(why, wanted=to, **kw)
+        text = ask_text(here, to, envs[to], why, kind, max(mine.get("load1") or 0, mine.get("load5") or 0), cores, room[to])
+        return ({**entry, "to": "", "wanted": to, "asked": True, "why": f"asked if it can run on {to}: {why}"},
+                {"permissionDecision": "deny", "permissionDecisionReason": text}, True)
     why = stay_reason(tool, inp)
     if why == "explicit":     # T3 knows the machine by id: count the start there
         envs = {v: k for k, v in w.envs(wait=False).items()}
         ids = [((t.get("target") or {}).get("environmentId") if tool == "create_threads" else None)
                for t in inp.get("threads") or [{}]]
         env = inp.get("environmentId") or (inp.get("target") or {}).get("environmentId") or ids[0]
+        if tool != "create_threads" and (env in w.here_ids() or envs.get(env) == here):
+            return ask_or_stay("the call names this machine's own T3", "explicit", allow_sub=False)
         return stay("the caller chose the machine", allow_sub=False, to=envs.get(env, ""))
+    if why == SHARED:
+        return ask_or_stay(why, "shared", th_local=w.thread(event.get("session_id")))
     if why:
         return stay(why, th_local=w.thread(event.get("session_id")))
     key, call = fingerprint(entry["session"], tool, inp), str(event.get("tool_use_id") or "")
@@ -973,8 +1093,10 @@ def _place(event, w, store, now):
     text = call_text(tool, inp)
     names = list(w.boxes)
     why = text_ties(text, names, w.home, own)
-    if why:
+    if why and PORT_RE.search(why):
         return stay(why)
+    if why:
+        return ask_or_stay(why, "files" if "which is on" in why else "words")
     ws = inp.get("workspaceStrategy") if isinstance(inp.get("workspaceStrategy"), dict) else {}
     shared = not launch and inp.get("isolation") != "worktree"
     facts, sha, warm, on_origin = None, "", False, False
@@ -1026,20 +1148,10 @@ def _place(event, w, store, now):
     if needs and (tool == "create_threads" or launch and not inp.get("message")):
         return stay("it needs its database, and this way of starting can't bring that")
     # the machines
-    down = store(lambda s: [n for n in w.boxes if recent(s, "down", n, now, DOWN_FOR)
-                            or recent(s, "bad", n, now, BAD_FOR)])
-    rows = w.numbers(here, [n for n in down if n != here])
-    lost = [r["name"] for r in rows if not r["data"]]
-    if lost:
-        store(lambda s: [stamp(s, "down", n, now) for n in lost])
-    rows = [r for r in rows if r["data"]]
     import sbmulti
-    speeds, struggling = w.speeds(), w.struggling()
-    cores = next(r["data"].get("ncpu") or 0 for r in rows if r["name"] == here)
-    fit = {r["name"] for r in rows if r["name"] != here
-           and not sbbalance.peer_reasons(w.cfg, sbbalance.peer_signals(r["data"]))
-           and (r["data"].get("disk_free") is None or r["data"]["disk_free"] >= DISK_FREE)}
-    data = {r["name"]: r["data"] for r in rows}
+    at = look()
+    rows, data, speeds, struggling, fit = (at[k] for k in ("rows", "data", "speeds", "struggling", "fit"))
+    cores = data[here].get("ncpu") or 0
     login = (target.get("modelSelection") or {}).get("instanceId") if launch else target.get("providerInstanceId")
     logins = [login or (th["model"] or {}).get("instanceId")]
     if tool == "create_threads":
@@ -1078,6 +1190,7 @@ def _place(event, w, store, now):
         import sbrouterusage
         local_subs = (sbrouterusage.read_state(w.home).get("subs") or {}) if os.path.exists(sbrouterusage.state_path(w.home)) else {}
         router_on = sbrouterusage.router_enabled(w.cfg, w.home)
+        mine = known.get("billing") or {}      # without the router there is no state to ask: what the sign-in itself says
 
         def peer_billing_ok(n):
             pb_map = infos[n].get("billing") or {}
@@ -1086,7 +1199,7 @@ def _place(event, w, store, now):
                 if not x:
                     continue
                 pb = pb_map.get(x) or (prouter.get(x) or {}).get("billing")
-                lb = (local_subs.get(x) or {}).get("billing")
+                lb = (local_subs.get(x) or {}).get("billing") or mine.get(x)
                 if pb == "api_key" and lb != "api_key":
                     return False
                 if router_on and pb not in ("subscription", "proxy"):
@@ -1120,9 +1233,13 @@ def _place(event, w, store, now):
                               + (f" ({'; '.join(sorted(whys))})" if whys else ""))
         note = ""
         if not has.get(top) and not scratch and not needs:
-            if not recent(s, "prepare", f"{top}:{project}", now, PREPARE_EVERY):
-                stamp(s, "prepare", f"{top}:{project}", now)
-                jobs.append(top)
+            # the next best too: one copy is one machine to go to, and that one fills up
+            lack = sorted((n for n in able if not has.get(n) and room[n] > 0
+                           and not recent(s, "cant", f"{n}:{project}", now, CANT_FOR)), key=lambda n: (n != top, -room[n]))
+            for n in lack[:PREPARE_AT_ONCE]:
+                if not recent(s, "prepare", f"{n}:{project}", now, PREPARE_EVERY):
+                    stamp(s, "prepare", f"{n}:{project}", now)
+                    jobs.append(n)
             note = f" ({top} has more room and is getting a copy of the project)"
         to = best({n for n in able if has.get(n)})
         if to == here:
@@ -1142,7 +1259,7 @@ def _place(event, w, store, now):
         links.start()
         infos = w.infos(sorted(fit))
         links.join()
-        known.update(envs=envs, infos=infos, here_only=set())
+        known.update(envs=envs, infos=infos, here_only=set(), billing=w.billing())
         # a machine whose copy was cloned from the folder here has the project, but its origin is this machine's branches:
         # only for work whose exact commit the new session fetches from here
         mine = {here, w.boxes.get(here)}
@@ -1293,6 +1410,19 @@ def route_prepare(w, name, req, remote):
 
 # ---------- `box balance` ----------
 
+def week(log, now):
+    """The last 7 days in numbers: is this doing anything? {"starts", "moved", "chosen": the caller sent it elsewhere,
+    "asked", "kept": stayed although another machine had clearly more room, "why": the commonest reasons for that}."""
+    import collections
+    rows = [e for e in log if now - e["ts"] < 7 * 86400 and e.get("tool") in TOOLS and not e.get("asked")]
+    away = [e for e in rows if e.get("to") and e.get("from") and e["to"] != e["from"]]
+    chosen = [e for e in away if e.get("why") == "the caller chose the machine"]
+    kept = [e for e in rows if e.get("wanted")]
+    return {"starts": len(rows), "moved": len(away) - len(chosen), "chosen": len(chosen), "kept": len(kept),
+            "asked": sum(1 for e in log if e.get("asked") and now - e["ts"] < 7 * 86400),
+            "why": [w for w, _ in collections.Counter(re.sub(r"uses \S+", "uses files", e.get("why", "")) for e in kept).most_common(3)]}
+
+
 def report(w, n=15):
     import sbmulti
     log, now, here = read_log(w.home), time.time(), w.here()
@@ -1303,6 +1433,7 @@ def report(w, n=15):
             "machines": [{"name": r["name"], "room": room.get(r["name"]), "cores": (r["data"] or {}).get("ncpu"),
                           "agents": (r["data"] or {}).get("agents"), "person": (r["data"] or {}).get("person"),
                           "maintenance": (r["data"] or {}).get("maintenance") is True, "recent_starts": round(just.get(r["name"], 0), 1)} for r in rows],
+            "week": week(log, now),
             "decisions": log[-n:] if n else []}
 
 
@@ -1322,11 +1453,16 @@ def report_text(r):
                      f" agent sessions" + (f", {m['recent_starts']:g} just started" if m["recent_starts"] else "")
                      + (", marked for maintenance: gets no new work" if m.get("maintenance") else "")
                      + (", someone is using it" if m["person"] else "") + (" (here)" if m["name"] == r["here"] else ""))
+    s = r.get("week") or {}
+    if s.get("starts"):
+        lines.append(f"Last 7 days: {s['starts']} starts, {s['moved']} moved by themselves, {s['chosen']} sent elsewhere by the agent"
+                     + (f", {s['kept']} kept here although another machine had more room ({'; '.join(s['why'])})" if s["kept"] else "")
+                     + (f". Agents were asked {s['asked']} times if work could move" if s["asked"] else "") + ".")
     lines.append("Latest starts:" if r["decisions"] else "No starts yet.")
     for e in reversed(r["decisions"]):
         to, frm = e.get("to"), e.get("from")
         where = ("project copy" if e.get("tool") == "prepare" else f"moved to {to}" if to and to != frm else
-                 "asked to move" if str(e.get("why", "")).startswith("asked to start") else "stayed here")
+                 "asked to move" if str(e.get("why", "")).startswith(("asked to start", "asked if")) else "stayed here")
         if e.get("why") == "the caller chose the machine":
             where = f"on {to or 'another machine'}"
         lines.append(f"  {sbmulti.ago(e['ts']):<9} {where:<22} {str(e.get('title') or e.get('tool'))[:44]:<44}  {e.get('why', '')}"

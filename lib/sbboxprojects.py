@@ -720,6 +720,10 @@ def cmd_telegram(a):
         if a.level not in ("all", "important", "off"):
             sys.exit("box telegram notify all|important|off")
         req["level"] = a.level
+    if op == "pin":
+        if a.level != "reset":
+            sys.exit("box telegram pin reset  (the PIN itself is chosen in the Telegram chat, with /pin)")
+        req["op"] = "pin-reset"
     res = shared_request(req, 60)
     if op == "status" and res.get("ok"):
         if not res.get("ready"):
@@ -728,7 +732,9 @@ def cmd_telegram(a):
                        if ME.pw_name in sb.admin_users(CFG) else "The owner turns it on."))
         elif res.get("linked"):
             text = (f"Telegram connected ({res.get('handle') or 'linked'}) to @{res.get('bot')}, "
-                    f"notify: {res.get('notify') or 'all'}.")
+                    f"notify: {res.get('notify') or 'all'}."
+                    + (" Agent chat is locked after too many wrong PINs: `box telegram pin reset`." if res.get("blocked")
+                       else ""))
         else:
             text = f"Telegram is available (@{res.get('bot')}) but not connected: `box telegram link`."
         return emit(res, a.json, text)

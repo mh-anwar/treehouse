@@ -2,6 +2,8 @@
 their project; never under a keep-running entry. Stdlib only, no root, no Docker.
     python3 -m unittest discover -s tests -v"""
 
+import io
+import contextlib
 import os
 import sys
 import tempfile
@@ -144,6 +146,40 @@ class Scope(unittest.TestCase):
             acts = d.run({"DB_IDLE_STOP_HOURS": "2"}, [])
         self.assertEqual([a[1] for a in acts], ["app"])
         self.assertEqual(len(stopped), 1)
+
+    def test_docker_that_cannot_be_asked_is_not_no_databases(self):
+        """On NixOS the path led to treehouse's own `docker`, which failed, and every machine read that as "no databases"."""
+        with contextlib.redirect_stderr(io.StringIO()) as err, mock.patch.object(d, "_docker", lambda *a, **k: (126, "", "cannot execute")):
+            self.assertIsNone(d.stacks("docker", "/x.sock"))
+        self.assertIn("cannot execute", err.getvalue())
+        with mock.patch.object(d, "_docker", lambda *a, **k: (0, "", "")):
+            self.assertEqual(d.stacks("docker", "/x.sock"), {})
+        with tempfile.TemporaryDirectory() as t:
+            ours, real, link = (os.path.join(t, n) for n in ("sharedbox-docker", "docker-29", "docker"))
+            for p in (ours, real):
+                with open(p, "w") as f:
+                    f.write("#!/bin/sh\n")
+                os.chmod(p, 0o755)
+            os.symlink(ours, link)
+            self.assertIsNone(d.sb.real_docker((link, os.path.join(t, "none"))))
+            self.assertEqual(d.sb.real_docker((link, real)), real)
+
+    def test_unobserved_time_cannot_count_as_idle(self):
+        now = 1_000_000.0
+        for replies in ([(1, "", "offline")], [(0, "pg", ""), (1, "", "timeout")],
+                        [(0, "pg", ""), (0, "[]", "")], [(0, "pg", ""), (0, "{", "")]):
+            with self.subTest(replies=replies), contextlib.redirect_stderr(io.StringIO()) as err, \
+                    mock.patch.object(d, "docker_bin", return_value="docker"), \
+                    mock.patch.object(d, "accounts", return_value={"amy": self.pw}), \
+                    mock.patch.object(d, "own_socket", return_value=True), \
+                    mock.patch.object(d, "system_docker_running", return_value=False), \
+                    mock.patch.object(d, "_docker", side_effect=replies), \
+                    mock.patch.object(d.sb, "read_json", return_value={"amy/pg": {"used": now - 3 * H}}), \
+                    mock.patch.object(d.sb, "write_json") as save:
+                self.assertEqual(d.run({"DB_IDLE_STOP_HOURS": "2"}, [], now=now), [])
+                saved = save.call_args.args[1].get("amy/pg", {})
+                self.assertFalse(d.decide(saved, "pg", [member()], 0, 0, now + 600, 2)[1])
+                self.assertIn("docker", err.getvalue())
 
     def test_socket_must_be_the_accounts_own(self):
         import socket as so

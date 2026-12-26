@@ -367,15 +367,16 @@ def cmd_run(a, cfg=None, run=subprocess.run, now=None):
         # append-only: this machine can't forget or prune; the machine that serves the repository does it daily
         st["pruned_by"] = "target"
     elif a.prune or time.localtime(now).tm_hour == 5:
+        run([restic, "unlock"], env=env, capture_output=True, text=True)   # see UNLOCK
         p = run([restic, "forget", *RETRY_LOCK, "--tag", "hourly", *KEEP, "--prune", "--quiet"], env=env,
                 capture_output=True, text=True)
         if p.returncode == 0:
-            st.update(pruned=int(now), prune_error="")
+            st.update(pruned=int(now), prune_error="", prune_failing=0)
         else:
             why = scrub(p.stderr, env).strip()[-200:] or f"restic forget failed ({p.returncode})"
             if not st.get("prune_error"):
                 sb.log_event("backup_prune_failed", None, why=why)
-            st["prune_error"] = why
+            st.update(prune_error=why, prune_failing=int(st.get("prune_failing") or now))
     save(st)
     if kind in ("local", "sftp"):
         auto.share_pass(this(), cfg, st, repo, now)
@@ -589,6 +590,10 @@ NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,30}")
 KEEP_DAYS = 14             # snapshots first seen in the last 14 days are never forgotten (BACKUP_SERVE_KEEP_DAYS)
 CLOCK_SKEW = 3600          # ... or this much newer (clocks drift)
 RETRY_LOCK = ["--retry-lock", "30m"]   # the hourly backups hold locks for minutes; wait rather than fail the prune
+# A backup that was cut off (power, memory) leaves its lock behind. New backups go on beside it, but every cleanup is refused
+# until somebody unlocks, so old snapshots fill the drive. `restic unlock` before a cleanup removes only locks whose
+# owner is gone: older than 30 minutes without a sign of life, or of an ended process on this machine.
+UNLOCK = ["unlock"]
 POLICY = (("hourly", 24, "%Y%m%d%H"), ("daily", 7, "%Y%m%d"), ("weekly", 4, "%G%V"), ("monthly", 3, "%Y%m"))
 REMOTE_TIMEOUT = 15        # seconds: asking another machine for its newest snapshot (sharedbox-admin waits on it)
 
@@ -1334,6 +1339,7 @@ def prune_one(name, rec, mine, run, now, wanted=False):
                           + f": kept and never counted. {name} may be broken into, or its clock is wrong; have a look "
                             f"(box backup forget {name} ID... removes the ones that aren't wanted)")
     forget = plan_forget(trusted, now, keep_days())
+    serve_restic(rec, UNLOCK, run)
     for i in range(0, len(forget), 200):
         chunk = forget[i:i + 200]
         _r, err = serve_restic(rec, ["forget", *RETRY_LOCK, "--quiet", *chunk], run, timeout=7200)
@@ -1450,6 +1456,7 @@ def serve_prune(run=subprocess.run, now=None):
             if res["error"] and not prev.get("error"):
                 sb.log_event("backup_prune_failed", None, machine=name, why=res["error"])
             res["ok"] = not res["error"]
+            res["failing"] = 0 if res["ok"] else int(prev.get("failing") or now)
             ms.setdefault(name, {})["prune"] = res
             # a forget after this prune started wants another one
             if res["ok"] and int(ms[name].get("prune_wanted") or 0) <= int(now):

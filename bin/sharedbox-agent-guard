@@ -1,20 +1,26 @@
 #!/bin/bash
 # agent-guard: agent sessions (claude, codex, opencode, antigravity, gemini, T3) are the LAST thing the kernel's out-of-memory killer
-# picks: every 20 s, an agent process whose oom_score_adj is above GUARD_ADJ (-500) is lowered to it. T3 starts
-# agents at a high score, so a runaway build in the same account would otherwise outlive the agent. It only lowers
-# agents' scores; it never stops anything. Programs an agent starts later inherit the lower score, so the biggest
-# of them still goes first; `heavy -- CMD` and test/build containers set theirs to 900 (first to go).
+# picks: every 10 s, an agent process whose oom_score_adj is above GUARD_ADJ (-500) is lowered to it. T3 starts
+# agents at a high score, so a runaway build in the same account would otherwise outlive the agent.
+# What an agent starts inherits the low score, and a build at -500 outlives everybody's small servers (at 200): those are put
+# at GUARD_CHILD (300), a little before servers of the same size. `heavy -- CMD` and test/build containers set theirs to 900
+# (first to go). Only the score this script gave is ever raised, and it never stops anything.
 # Node programs (dev servers, builds) are not agents: Node 24 names its main thread MainThread, so they're left out.
-ADJ=${GUARD_ADJ:--500}
+ADJ=${GUARD_ADJ:--500} CHILD=${GUARD_CHILD:-300} PROC=${GUARD_PROC:-/proc}
 # the names: lib/sbagents.py GUARD_COMMS (tests/test_agents.py keeps this line equal to it)
 AGENTS='^(claude|claude\.exe|codex|codex-exec|opencode|antigravity|agy|gemini|aider|cursor-agent|t3|t3-resource-mon)$'
 while :; do
-  for d in /proc/[0-9]*; do
-    read -r c < "$d/comm" 2>/dev/null || continue
-    [[ "$c" =~ $AGENTS ]] || continue
+  for d in "$PROC"/[0-9]*; do
     read -r cur < "$d/oom_score_adj" 2>/dev/null || continue
-    [ "$cur" -gt "$ADJ" ] && echo "$ADJ" > "$d/oom_score_adj" 2>/dev/null
-  done
+    [ "$cur" -lt "$ADJ" ] && continue
+    read -r c < "$d/comm" 2>/dev/null || continue
+    if [[ "$c" =~ $AGENTS ]]; then
+      [ "$cur" -gt "$ADJ" ] && echo "$ADJ" > "$d/oom_score_adj"
+    elif [ "$cur" = "$ADJ" ]; then
+      uid=0; while read -r k v _; do [ "$k" = Uid: ] && { uid=$v; break; }; done < "$d/status"
+      [ "$uid" -ge 1000 ] && echo "$CHILD" > "$d/oom_score_adj"
+    fi
+  done 2>/dev/null
   [ -n "${GUARD_ONCE:-}" ] && exit 0
-  sleep 20
+  sleep 10
 done

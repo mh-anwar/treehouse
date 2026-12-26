@@ -252,7 +252,7 @@ SSH between machines reuses one connection each (`/etc/ssh/ssh_config.d/60-share
 
 ### 3.5 Memory (`memory`)
 
-The numbers `sharedbox-tune` applies elsewhere, as NixOS options: earlyoom with treehouse's prefer/avoid lists,
+The numbers `sharedbox-tune` applies elsewhere, as NixOS options: earlyoom with treehouse's avoid list,
 systemd-oomd at 80 % pressure for 30 s on every user manager, zswap in front of a swap file (size from RAM),
 `vm.min_free_kbytes`, watermark and inotify sysctls, nofile limits. sshd, tailscaled and Docker are kept away
 from both OOM killers.

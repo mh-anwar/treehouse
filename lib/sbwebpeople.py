@@ -154,16 +154,18 @@ def telegram_row(tg, tok, base, owner=False):
         quiet = tg.get("notify", "important") == "important"
         return ("Phone alerts",
                 f"<span class='dot ok'></span>Telegram, as {e(tg.get('handle') or 'you')}. "
-                + ("You get urgent messages and ones due within a day." if quiet else "You get every message."),
+                + ("You get urgent messages and ones due within a day." if quiet else "You get every message.")
+                + (" Your agent is locked there after too many wrong PINs. Ask an agent in T3 to reset the PIN."
+                   if tg.get("blocked") else " You can also write to your agent there."),
                 form("test", "Send a test alert") + " "
                 + form("notify", "Send me every message" if quiet else "Send me only urgent ones",
                        extra={"level": "all" if quiet else "important"})
                 + " " + ask(portal_btn(tok, base), "telegram", "Disconnect Telegram",
-                            "Your phone stops getting alerts. Your messages still show on this page, and you can "
-                            "connect again any time.", "", "<input type='hidden' name='op' value='unlink'>",
+                            "Your phone stops getting alerts, and you can't write to your agent from there. Your "
+                            "messages still show on this page, and you can connect again any time.", "", "<input type='hidden' name='op' value='unlink'>",
                             go="Disconnect"))
     return ("Phone alerts", "<span class='dot'></span>Off for you. The machine's Telegram bot is ready: connect your "
-            "phone to get your messages there.",
+            "phone to get your messages and write to your agent there.",
             form("link", "Connect Telegram", primary=True))
 
 

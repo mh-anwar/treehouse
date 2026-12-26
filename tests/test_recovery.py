@@ -616,6 +616,49 @@ class AlertReallySends(unittest.TestCase):
             self.assertTrue(os.path.exists(os.path.join(d, "down_oakbox_1.json")))
 
 
+    def test_each_alert_file_gets_the_owner_accounts_group(self):
+        """The folder was root:<the owner account's group> 0750 but each file root:root 0640: the owner account's
+        T3 tick couldn't read a single alert, and crashed on the first one."""
+        with tempfile.TemporaryDirectory() as d:
+            chowned = []
+            with mock.patch.object(recovery, "ALERTS", d), \
+                    mock.patch.object(recovery, "me", lambda cfg: "birchbox"), \
+                    mock.patch.object(recovery, "boxes", lambda cfg: {}), \
+                    mock.patch.object(recovery, "owner_pw", lambda cfg: mock.Mock(pw_gid=4242, pw_name="ada")), \
+                    mock.patch.object(recovery, "t3_alert", lambda pw, background=False: []), \
+                    mock.patch.object(recovery, "for_agents", lambda cfg, recd: False), \
+                    mock.patch.object(recovery, "run", lambda *a, **k: (0, "", "")), \
+                    mock.patch.object(recovery.os, "chown", lambda p, u, g: chowned.append((p, u, g))), \
+                    mock.patch.dict(sys.modules, {"sbmsg": mock.Mock(TITLE_MAX=60)}), \
+                    mock.patch.object(recovery.sb, "log_event", lambda *a, **k: None):
+                recovery.alert({}, "down", "oakbox is down", "text", about="oakbox", aid="down:oakbox:1", relay=False)
+            self.assertIn((os.path.join(d, "down_oakbox_1.json"), 0, 4242), chowned)
+            self.assertIn((d, 0, 4242), chowned)
+
+    def test_an_unreadable_alert_is_skipped_not_a_crash(self):
+        box = sbtestenv.load_box()
+        with tempfile.TemporaryDirectory() as d:
+            for n in ("a_root_only", "b_readable"):
+                with open(os.path.join(d, n + ".json"), "w") as f:
+                    json.dump({"id": n, "ts": 1_800_000_000, "kind": "down", "about": "oakbox"}, f)
+            real = box.sb.read_json
+
+            def read_json(path, default=None):
+                if "root_only" in path:
+                    raise PermissionError(13, "Permission denied", path)
+                return real(path, default)
+            sent = []
+            with mock.patch.object(box, "TROUBLE_ALERTS", d), mock.patch.object(box, "is_t3_owner", lambda: True), \
+                    mock.patch.object(box, "crash_source", lambda: "/src"), \
+                    mock.patch.object(box, "trouble_state_path", lambda: os.path.join(d, "state", "t.json")), \
+                    mock.patch.object(box, "crash_t3", lambda *a, **k: [] if a[:2] == ("thread", "list")
+                                      else sent.append(a) or {"threadId": "t1"}), \
+                    mock.patch.object(box.sb, "read_json", read_json):
+                out = box.machine_trouble(now=1_800_000_100)
+        self.assertEqual(out["sent"], 1)
+        self.assertEqual(len(sent), 1)
+
+
 class Wiring(unittest.TestCase):
     def setUp(self):
         import sbdistro

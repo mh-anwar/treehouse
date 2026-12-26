@@ -24,6 +24,7 @@ from sbboxserve import (
 from sbboxt3 import (
     is_t3_owner, phone_hours, portal_t3, t3_app_fleet, t3_app_here, t3_app_paired, t3_env, t3_live_env, t3_ports,
     t3_running_version, t3_up)
+from sbboxchat import t3_chat
 from sbboxskills import (
     skills_repo_conf, skills_repo_hook_msg, skills_repo_nudge, skills_repo_paths, skills_repo_push, skills_repo_set,
     skills_repo_sync)
@@ -56,6 +57,7 @@ def portal_status():
         out["t3"]["state"] = str(mine.get("state") or "") if isinstance(mine, dict) else ""  # root's last tick
         out["t3"]["version"] = t3_running_version() or (str(mine.get("version") or "") if isinstance(mine, dict)
                                                          else "")
+        out["t3_port"] = r[0]
         out["t3_id"] = t3_env_id()  # the federation pass spots machines copied from one another (fed_link_t3)
     name, email = git_ident()
     out["git"] = {"name": name, "email": email}
@@ -505,6 +507,12 @@ def cmd_portal(a):
             ident = ident if isinstance(ident, dict) else {}
             out = t3_app_here({k: str(ident.get(k) or "")[:200] for k in ("email", "ts_id", "login")},
                               phone=phone_hours(ident["phone"]) if ident.get("phone") else 0)
+        elif a.action == "t3-chat":  # agent chat in Telegram (sbboxchat.py; JSON on stdin)
+            try:
+                req = json.loads(sys.stdin.read(200000) or "{}")
+            except ValueError:
+                req = {}
+            out = t3_chat(req if isinstance(req, dict) else {})
         elif a.action == "t3-pair-all":  # the dashboard's all-machines setup prompt
             out = t3_app_fleet()
         elif a.action == "login-start" and a.key in PORTAL_LOGINS:

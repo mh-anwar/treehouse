@@ -11,11 +11,13 @@ import time
 import sbcommon as sb
 import sbmsg
 import sbtelegram
+import sbtgchat
 import sbunits
 import sbwhere
 from sbadmincore import as_user, die, run
 
 TELEGRAM_UNIT = "sharedbox-telegram.service"
+CHAT_S = 900  # one agent chat request: sbboxchat.WAIT_S plus a T3 that has to start
 
 
 def tg_store():
@@ -36,6 +38,11 @@ def handle_telegram(cfg, name, req):
     store = tg_store()
     if op == "status":
         return {"ok": True, "ready": bool(bot), "bot": bot or "", **sbtelegram.status(store, name)}
+    if op == "pin-reset":  # `box telegram pin reset`: the account's own agent, never the chat
+        if not sbtgchat.pin_reset(store, name):
+            return {"ok": True, "message": "There is no PIN. /pin in the Telegram chat sets one."}
+        sb.log_event("telegram_pin_reset", name)
+        return {"ok": True, "message": "The PIN is gone. Send /pin in the Telegram chat to choose a new one."}
     if not bot:
         return {"ok": False, "error": "Telegram isn't set up on this machine yet. The owner adds it on their dashboard."}
     try:
@@ -120,16 +127,60 @@ def cmd_telegram(cfg, a):
             print(f"  {u:<16} {r.get('handle') or '?':<20} notify {r.get('notify', 'all')}")
 
 
-def phone_code(cfg, user):
-    """The bot's /phone, as its answer. The bot's own unit can't see home folders or accounts' runtime folders
-    (ProtectHome), so systemd runs this one step in a unit of its own; its output comes back through the pipe, never
-    the journal."""
+def outside(cfg, cmd, user, text="", timeout=300):
+    """`sharedbox-admin cmd USER` for the bot, its JSON answer. The bot's own unit can't see home folders or accounts'
+    runtime folders (ProtectHome), so systemd runs this one step in a unit of its own; what goes in and comes back goes
+    through the pipe, never an argument or the journal."""
     try:
-        r = run(["systemd-run", "--quiet", "--pipe", "--wait", "--collect", "--property=RuntimeMaxSec=300",
-                 f"--setenv=PATH={os.environ.get('PATH', '')}", os.path.join(sb.LIB_DIR, "sharedbox-admin"),
-                 "telegram-phone", user], check=False, capture_output=True, text=True, timeout=330)
-        return json.loads((r.stdout.strip().splitlines() or ["{}"])[-1])
+        r = run(["systemd-run", "--quiet", "--pipe", "--wait", "--collect", f"--property=RuntimeMaxSec={timeout}",
+                 f"--setenv=PATH={os.environ.get('PATH', '')}", os.path.join(sb.LIB_DIR, "sharedbox-admin"), cmd, user],
+                check=False, capture_output=True, text=True, input=text, timeout=timeout + 30)
+        got = json.loads((r.stdout.strip().splitlines() or ["{}"])[-1])
+        return got if isinstance(got, dict) else {}
     except (ValueError, OSError, subprocess.TimeoutExpired):
+        return {}
+
+
+def needs_pin(cfg, user):
+    """The owner account and other admin accounts: a T3 of theirs can run anything on the machines, so getting into their
+    Telegram must not be enough for it."""
+    owner = sb.owner_account(cfg)
+    return user in sb.admin_users(cfg) or bool(owner) and owner.pw_name == user or user not in sb.friend_users()
+
+
+def telegram_gate(cfg, user):
+    """The bot checks this before it asks; here once more, right before something runs as that person. "" = go on."""
+    link = tg_store().get("links").get(user)
+    if not link or user not in sbmsg.recipients(sb, cfg):
+        return "That isn't available for your account."
+    return "Your agent is locked here. Send me a message to unlock it." if sbtgchat.gate(
+        tg_store(), user, link.get("chat"), needs_pin(cfg, user), time.time()) else ""
+
+
+def cmd_telegram_chat(cfg, a):
+    print(json.dumps(chat_here(cfg, a.name, sys.stdin.read(200000))))
+
+
+def chat_here(cfg, user, text):
+    """One agent chat request (sbboxchat.py), run as that person."""
+    try:
+        req = json.loads(text)
+        waits = req.get("op") == "wait"  # shows nothing yet: the bot holds the answer back while the chat is locked
+        why = "" if waits and user in sbmsg.recipients(sb, cfg) else telegram_gate(cfg, user)
+        if why:
+            return {"ok": False, "error": why}
+        pw, owner = pwd.getpwnam(user), sb.owner_account(cfg)
+        port, home = sb.owner_site_t3(cfg)
+        if home and owner and owner.pw_name == user:  # the T3 the public site opens for them
+            if os.path.realpath(home) != home or not os.path.isdir(home) or os.stat(home).st_uid != pw.pw_uid:
+                return {"ok": False, "error": "The T3 chosen for the public site isn't set up right, so I can't use it here. "
+                                              "Ask your agent in T3 to check it."}
+            if home != pw.pw_dir.rstrip("/"):
+                req["site"] = [port, home]
+        r = as_user(pw, [sys.executable, "-I", os.path.join(sb.LIB_DIR, "box"), "_portal", "t3-chat"],
+                    input_text=json.dumps(req), timeout=CHAT_S)
+        return json.loads((r.stdout.strip().splitlines() or ["{}"])[-1])
+    except (KeyError, ValueError, OSError, subprocess.TimeoutExpired):
         return {}
 
 
@@ -138,18 +189,19 @@ def cmd_telegram_phone(cfg, a):
 
 
 def phone_code_here(cfg, user):
-    """`box t3 phone --json` run as that person. Never for the owner account or another admin account:
-    a T3 of theirs can run anything on the machines, so getting into their Telegram must not be enough for it."""
-    owner = sb.owner_account(cfg)
-    if user in sb.admin_users(cfg) or owner and owner.pw_name == user or user not in sb.friend_users():
-        return {"error": "Your account runs this machine, so I don't send its code here. Ask your agent in T3 instead: "
-                         "connect my phone."}
+    """`box t3 phone --json` run as that person."""
+    why = telegram_gate(cfg, user)
+    if why:
+        return {"error": why}
     try:
         r = as_user(pwd.getpwnam(user), [sys.executable, "-I", os.path.join(sb.LIB_DIR, "box"), "t3", "phone", "--json",
                                          "--hours", str(sbtelegram.PHONE_HOURS)], timeout=300)
         if r.returncode == 0:
             return json.loads(r.stdout)
         why = (r.stderr.strip().splitlines() or [""])[-1]  # box's own words: "box t3 phone: no code from NAME: why"
+        if "t3code.service" in why:  # the owner T3 before treehouse runs it
+            return {"error": "Your T3 still starts by itself instead of through treehouse, so I can't make a code for it "
+                             "yet. Ask your agent here instead: connect the T3 app on my phone."}
         return {"error": why.removeprefix("box t3 phone: ")[:200]} if why.startswith("box t3") else {}
     except (KeyError, ValueError, OSError, subprocess.TimeoutExpired):
         return {}
@@ -166,7 +218,9 @@ def cmd_telegram_bot(cfg, a):
 
     def deliver(user, req):
         return handle_msg(user, req, set(members()))
-    bot = sbtelegram.Bot(sb, cfg, tg_store(), api, members, deliver, phone=lambda user: phone_code(cfg, user))
+    bot = sbtelegram.Bot(sb, cfg, tg_store(), api, members, deliver, strict=lambda user: needs_pin(cfg, user),
+                         phone=lambda user: outside(cfg, "telegram-phone", user),
+                         ask=lambda user, req: outside(cfg, "telegram-chat", user, json.dumps(req), CHAT_S))
     sbtelegram.run(bot, api, sbtelegram.bot_info_path(sb), log=lambda m: print(m, flush=True))
 
 

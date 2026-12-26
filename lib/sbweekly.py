@@ -14,7 +14,8 @@ Never touched, by construction and re-checked before every deletion (safe_target
   - ~/keep, ~/.claude, ~/.codex, ~/.t3, and anything inside a git repository
   - anything outside the fixed list of cache folders below, and anything reached through a symlink
 One more thing goes, by its own rules (mirror_targets): copies of projects that `box run` on another machine keeps
-here (~/.sharedbox/mirror/), once unused for MIRROR_KEEP_DAYS and not in use.
+here (~/.sharedbox/mirror/), once unused for MIRROR_KEEP_DAYS and not in use. While the disk is low that is
+MIRROR_LOW_DAYS, and the janitor looks at every run instead of once a week.
 
 Nothing here stops a running program: a cache whose tool is running right now (npm, go, pip, chrome, ...) is left
 for next week. A Docker daemon that isn't running is never started.
@@ -31,6 +32,7 @@ import subprocess
 import time
 
 import sbclean
+import sbcommon as sb
 
 DAY = 86400
 WEEK = 7 * DAY
@@ -61,7 +63,6 @@ PNPM_STORE = ".local/share/pnpm/store"
 # every path a deletion may start from; safe_target refuses anything else
 ALLOWED = tuple(r for r, *_ in DIR_TARGETS + AGED_TARGETS) + (PLAYWRIGHT, UV_DIR, PNPM_STORE)
 
-DOCKER_BIN = ("/usr/bin/docker", "/usr/local/bin/docker", "/bin/docker")
 BUILD_CACHE_AGE = "168h"   # build cache unused for 7 days
 STALE_AGE = "720h"         # stopped containers / unused images created more than 30 days ago
 
@@ -186,6 +187,7 @@ def select_targets(home, now=None, running=frozenset(), in_use=frozenset()):
 MIRROR_DIR = os.path.join(".sharedbox", "mirror")
 MIRROR_RE = re.compile(r"^[A-Za-z0-9._-]{1,40}-[0-9a-f]{10}$")   # sbmulti.mirror_rel: <folder name>-<10 hex>
 MIRROR_REASON = "box run copy of a project, unused"
+MIRROR_LOW_DAYS = 2.0   # with less than DISK_LOW_FREE_PCT free: a copy costs one more sync, a full disk stops everyone
 
 
 def mirror_last_used(path, now):
@@ -271,11 +273,8 @@ def mirror_pass(home, plan, dry, in_use, paths_now=None):
 # ---------- docker ----------
 
 def docker_bin():
-    """The real docker CLI (not a wrapper in ~/.local/bin), or None."""
-    for p in DOCKER_BIN:
-        if os.access(p, os.X_OK):
-            return p
-    return None
+    """The real docker CLI (no wrapper), or None."""
+    return sb.real_docker()
 
 
 CONTAINERS_REASON = "Docker containers stopped over 30 days ago, holding no data"
@@ -386,9 +385,9 @@ def docker_pass(sock, dry, label):
     exe = docker_bin()
     if not exe or not _sock_ok(sock):
         return []
-    rc, _, _ = _docker(exe, ["-H", f"unix://{sock}", "version", "--format", "{{.Server.Version}}"], 30)
-    if rc != 0:
-        return []  # daemon not answering: leave it alone
+    rc, _, err = _docker(exe, ["-H", f"unix://{sock}", "version", "--format", "{{.Server.Version}}"], 30)
+    if rc != 0:     # daemon not answering: leave it alone, and say so
+        return [{"path": f"{label}: docker", "bytes": 0, "reason": "Docker couldn't be asked", "error": err.strip()[-200:] or f"exit {rc}"}]
     rows = []
     rc, out, _ = _docker(exe, ["-H", f"unix://{sock}", "ps", "-a", "--filter", "status=exited", "--filter",
                                "status=created", "--filter", "status=dead", "--format",
@@ -463,11 +462,15 @@ def native_pruners(home, plan, running, dry):
 # ---------- the passes ----------
 
 def run_user(plan):
-    """One account's weekly pass, run AS that account. plan: {"dry_run": bool, "uv_clean_gb": number}."""
+    """One account's weekly pass, run AS that account. plan: {"dry_run": bool, "uv_clean_gb": number}; with
+    "only_mirrors" just the project copies (the janitor's run on a low disk: caches in daily use stay)."""
     home = os.path.expanduser("~")
     dry = bool(plan.get("dry_run"))
-    running = running_tools()
     in_use = sbclean.my_paths()
+    if plan.get("only_mirrors"):
+        rows = mirror_pass(home, plan, dry, in_use)
+        return {"deleted": rows, "freed": sum(r["bytes"] for r in rows), "dry_run": dry}
+    running = running_tools()
     rows = []
     for path, reason in select_targets(home, running=running, in_use=in_use):
         if safe_target(path, home):  # checked again right before deleting
@@ -558,11 +561,14 @@ def due(cfg, last, now=None):
     return time.strftime("%a", time.localtime(now)) == weekday(cfg) or bool(last and now - last > 8 * DAY)
 
 
-def plan_from(cfg, dry):
+def plan_from(cfg, dry, low=False):
+    """low: the disk has less than DISK_LOW_FREE_PCT free. MIRROR_KEEP_DAYS=0 (never) holds then too."""
     try:
         keep = max(0.0, float(cfg.get("MIRROR_KEEP_DAYS", 7)))
     except (TypeError, ValueError):
         keep = 7.0
+    if low:
+        keep = min(keep, MIRROR_LOW_DAYS)
     return {"dry_run": bool(dry), "uv_clean_gb": float(cfg.get("UV_CACHE_CLEAN_GB") or 10), "mirror_keep_days": keep,
             "journal_keep_days": int(cfg.get("JOURNAL_KEEP_DAYS") or 40),
             "journal_max_size": str(cfg.get("JOURNAL_MAX_SIZE") or "5G")}
@@ -571,7 +577,7 @@ def plan_from(cfg, dry):
 REASONS = ({r for _, r, _ in DIR_TARGETS} | {r for _, r, _ in AGED_TARGETS}
            | {r for _a, r in docker_commands("x")}   # the same list docker_pass runs: never out of step
            | {MIRROR_REASON, "old Playwright build", "uv cache (over the size cap)", "uv cache prune", "pnpm store prune",
-              CONTAINERS_REASON, "journal trim", "journal over the size cap", "journal entries older than the cap"})
+              CONTAINERS_REASON, "Docker couldn't be asked", "journal trim", "journal over the size cap", "journal entries older than the cap"})
 
 
 def by_reason(rows):

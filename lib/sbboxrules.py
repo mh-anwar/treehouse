@@ -14,7 +14,7 @@ import time
 import sbcommon as sb
 import sbhooks
 from sbboxcore import (
-    BRAND, CFG, HOME, ME, OWNER_LIMITS, STATUS_FILE, backup_note, fed_remote_json, machine_name, my_limits,
+    BRAND, CFG, HOME, ME, OWNER_LIMITS, STATUS_FILE, backup_note, fed_remote_json, machine_name, me_box, my_limits,
     portal_url, ports, projects_peers, reboot_days, size_text)
 from sbboxagents import tools
 from sbboxaccounts import T3_PROJECT_DIR, T3_PROJECT_DIR_MARK
@@ -63,8 +63,8 @@ def render_rules(notices=()):
                    "or `box request` it. ")
     extras = []
     if "xvfb-run" in tv:
-        extras.append("- Headless browsers (Playwright/Selenium/Puppeteer): install into your home, launch with "
-                      "`--no-sandbox`; `box help browsers` first.")
+        extras.append("- Headless browsers (Playwright/Selenium/Puppeteer): install into your home and keep "
+                      "the browser's sandbox on (it works here); `box help browsers` first.")
     if android:
         extras.append(android.lstrip("\n"))
     if ME.pw_name in sb.admin_users(CFG):
@@ -76,8 +76,9 @@ def render_rules(notices=()):
     import sbbalance
     if len(sb.boxes(CFG)) > 1 and sbbalance.enabled(CFG):
         extras.append("- Other machines: T3 threads and delegates start on the machine with room. In Claude Code and Codex "
-                      "that happens by itself (write \"on this machine\" in the task to keep one here; `box balance` shows "
-                      "where they went); elsewhere pass the T3 environmentId `box pick` prints. `box help machines`.")
+                      "that happens by itself: don't write in the task where it runs and don't pick a machine, except when the "
+                      f"work needs something only {me_box()} has. Files only here: write {me_box()}:/path in the task and it copies them. "
+                      "`box balance` shows where they went; elsewhere pass the T3 environmentId `box pick` prints. `box help machines`.")
     if "gh" in tv:
         extras.append("- GitHub: `gh` is installed; if `gh auth status` fails, sign the user in yourself "
                       "(`box help logins`). Clones and CI: `box help git`.")

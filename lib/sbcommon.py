@@ -126,7 +126,8 @@ DEFAULTS = {
     "WEEKLY_CLEAN": "1",
     "WEEKLY_CLEAN_DAY": "Sun",
     "UV_CACHE_CLEAN_GB": "10",
-    # `box run` project copies here (~/.sharedbox/mirror/) unused this many days go in the weekly clean; 0 = never
+    # `box run` project copies here (~/.sharedbox/mirror/) unused this many days go in the weekly clean; 0 = never.
+    # With less than DISK_LOW_FREE_PCT free: after 2 days, checked every 6 hours
     "MIRROR_KEEP_DAYS": "7",
     "JOURNAL_KEEP_DAYS": "40",
     "JOURNAL_MAX_SIZE": "5G",
@@ -758,6 +759,18 @@ def recent_events(n=50):
     return out
 
 
+DOCKER_CLI = ("/run/current-system/sw/bin/docker", "/usr/bin/docker", "/usr/local/bin/docker", "/bin/docker")
+
+
+def real_docker(paths=DOCKER_CLI):
+    """The Docker command itself, or None. Never treehouse's own `docker` (bin/sharedbox-docker), which waits for a slot: on
+    NixOS /usr/bin/docker is that one too (envfs), and called from a service it only answers "cannot execute"."""
+    for p in paths:
+        if os.access(p, os.X_OK) and os.path.basename(os.path.realpath(p)) != "sharedbox-docker":
+            return p
+    return None
+
+
 # ---------- registry ----------
 
 def registry():
@@ -1118,6 +1131,13 @@ def disk_free(path="/home"):
     total = st.f_blocks * st.f_frsize
     free = st.f_bavail * st.f_frsize
     return total, free
+
+
+def disk_low(cfg, total=None, free=None):
+    """Less than DISK_LOW_FREE_PCT of the disk is free (measured now unless given)."""
+    if total is None:
+        total, free = disk_free()
+    return 100 * free / total < float(cfg.get("DISK_LOW_FREE_PCT") or DEFAULTS["DISK_LOW_FREE_PCT"])
 
 
 # % of the last minute some program waited for it: from here on a machine is "moderate", and from here on "busy"

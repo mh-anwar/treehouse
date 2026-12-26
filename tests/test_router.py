@@ -9,6 +9,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sbtestenv  # noqa: E402,F401
@@ -164,6 +165,12 @@ class RouterFormula(unittest.TestCase):
             self.assertEqual(sbrouterusage.detect_billing("claudeAgent", home, env_map={"ANTHROPIC_BASE_URL": "http://127.0.0.1:8080"}, proc_env={}), "proxy")
             self.assertEqual(sbrouterusage.detect_billing("claudeAgent", home, env_map={"ANTHROPIC_BASE_URL": "http://127.0.0.1:8080", "ANTHROPIC_API_KEY": "sk"}, proc_env={}), "api_key")
             self.assertEqual(sbrouterusage.detect_billing("claudeAgent", home, env_map={"ANTHROPIC_BASE_URL": "https://openrouter.example/v1"}, proc_env={}), "api_key")
+            # One machine's proxy for the whole group is the person's own as well
+            with unittest.mock.patch.object(sbrouterusage.sb, "boxes", return_value={"oakbox": "100.64.0.2"}):
+                for url, want in (("http://100.64.0.2:8080", "proxy"), ("http://oakbox.tn.ts.net:8080", "proxy"),
+                                  ("http://100.64.0.9:8080", "api_key"), ("https://oakbox.example.com", "api_key")):
+                    self.assertEqual(sbrouterusage.detect_billing("claudeAgent", home, proc_env={}, env_map={
+                        "ANTHROPIC_BASE_URL": url, "ANTHROPIC_AUTH_TOKEN": "t"}), want, url)
             self.assertEqual(sbrouterusage.detect_billing("codex", home, proc_env={}), "subscription")
             self.assertEqual(sbrouterusage.detect_billing("codex", home, home_path=c_api, proc_env={}), "api_key")
 

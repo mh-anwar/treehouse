@@ -374,7 +374,7 @@ class RemoteSource(Base):
         self.assertTrue(os.path.exists(bk.PASS_FILE))
         self.run.calls.clear()
         self.assertEqual(self.go(repo, hour=5), 0)
-        self.assertEqual(self.run.verbs(), ["backup", "forget"])
+        self.assertEqual(self.run.verbs(), ["backup", "unlock", "forget"])
         os.unlink(bk.PASS_FILE)                 # made by this machine for that address: never silently remade
         self.assertEqual(self.go(repo), 1)
 
@@ -1021,7 +1021,7 @@ class Serve(Base):
         self.prune_at(now)
         pw = json.loads(rd(os.path.join(bk.SERVE_ETC, "oakbox.json")))["repo_password"]
         restic = [i for i, c in enumerate(self.run.calls) if c[0] != "systemctl"]
-        self.assertEqual({self.run.calls[i][1] for i in restic}, {"snapshots", "forget", "prune"})
+        self.assertEqual({self.run.calls[i][1] for i in restic}, {"snapshots", "unlock", "forget", "prune"})
         for i in restic:
             self.assertEqual(self.run.inputs[i], pw)
             self.assertEqual(self.run.raw[i][1:3], ["--password-command", "/usr/bin/cat"])
@@ -1083,6 +1083,7 @@ class Serve(Base):
         self.run.rc["prune"] = 0
         bk.serve_prune(self.run, now=now)
         self.assertEqual(self.events.count("backup_prune_failed"), 1)
+        self.assertEqual(json.loads(rd(bk.SERVE_STATE))["machines"]["oakbox"]["prune"]["failing"], 0)
         self.run.rc["snapshots"] = 1                        # can't even list: no forget at all
         self.run.calls.clear()
         self.assertEqual(bk.serve_prune(self.run, now=now), 1)
@@ -1217,6 +1218,40 @@ class KeeperRestic(unittest.TestCase):
             self.assertNotIn("y" * 40, err)
         finally:
             bk.as_serve_user, bk.SERVE_CACHE = saved
+
+    @unittest.skipUnless(bk.shutil.which("restic") and os.path.exists(bk.PASSWORD_COMMAND), "restic isn't installed")
+    def test_a_backup_that_was_cut_off_does_not_stop_the_cleanup(self):
+        """Real restic: a killed backup's lock refuses every forget until it is unlocked, and the cleanup does that itself."""
+        d = tempfile.mkdtemp()
+        self.addCleanup(bk.shutil.rmtree, d, True)
+        rec = {"repo": os.path.join(d, "repo"), "repo_password": "x" * 40}
+        env = {k: v for k, v in os.environ.items() if not k.startswith("RESTIC_")}
+        env.update(RESTIC_REPOSITORY=rec["repo"], RESTIC_PASSWORD="x" * 40, RESTIC_CACHE_DIR=os.path.join(d, "cache"))
+        with mock.patch.object(bk, "as_serve_user", list), mock.patch.object(bk, "SERVE_CACHE", os.path.join(d, "cache")):
+            self.assertEqual(bk.serve_restic(rec, ["init"], timeout=120)[1], "")
+            for i in range(2):
+                subprocess.run(["restic", "backup", "--quiet", "--stdin"], input=str(i), text=True, env=env, check=True, timeout=120)
+            ids = [x["id"] for x in bk.list_snapshots(rec, subprocess.run)[0]]
+            p = subprocess.Popen(["restic", "backup", "--quiet", "--stdin"], stdin=subprocess.PIPE, env=env)
+            try:
+                # A temporary file appears here before restic publishes the lock under its content ID.
+                # Killing it at that point leaves nothing for prune to refuse.
+                locks = os.path.join(rec["repo"], "locks")
+                until = time.monotonic() + 60
+                while not any(re.fullmatch(r"[0-9a-f]{64}", name) for name in os.listdir(locks)):
+                    self.assertIsNone(p.poll(), "backup exited before taking its lock")
+                    self.assertLess(time.monotonic(), until, "restic never published its lock")
+                    time.sleep(0.1)
+            finally:
+                p.kill()
+                p.wait()
+                p.stdin.close()
+            self.assertIn("lock", bk.serve_restic(rec, ["prune"], timeout=120)[1])
+            with mock.patch.object(bk, "give_back", lambda *a: ""), mock.patch.object(bk, "plan_forget", lambda *a: [ids[0]]), \
+                    mock.patch.object(bk, "drop_records", lambda *a: ""), mock.patch.object(bk, "RETRY_LOCK", []):
+                res, _did = bk.prune_one("oakbox", rec, {}, subprocess.run, time.time())
+            self.assertEqual(res["error"], "")
+            self.assertEqual([x["id"] for x in bk.list_snapshots(rec, subprocess.run)[0]], [ids[1]])
 
 
 class ServeFolderAndUnits(unittest.TestCase):

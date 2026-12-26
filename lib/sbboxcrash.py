@@ -69,7 +69,10 @@ def machine_trouble(now=None):
     sent = {k: v for k, v in (state.get("sent") or {}).items() if now - float(v or 0) < 14 * 86400}
     new = []
     for f in sorted(glob.glob(os.path.join(TROUBLE_ALERTS, "*.json"))):
-        a = sb.read_json(f, None)
+        try:
+            a = sb.read_json(f, None)
+        except OSError:  # one root left unreadable (an older version): skip it, never the whole pass
+            continue
         if not isinstance(a, dict) or a.get("id") in sent or a.get("kind") not in TROUBLE_KINDS:
             continue
         if now - int(a.get("ts") or 0) > 2 * 86400:

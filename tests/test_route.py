@@ -87,6 +87,23 @@ class Stays(Case):
         self.assertIn("DATABASE_URL", self.job("python3 -m pytest", {"DATABASE_URL": "secret"}))
         self.assertNotIn("secret", self.job("python3 -m pytest", {"DATABASE_URL": "secret"}))
 
+    def test_what_the_agents_program_was_given_is_not_the_projects(self):
+        """T3 gives every agent a PORT and a sign-in: they kept every test of every project that says PORT here."""
+        write(self.root + "/app.py", "os.environ['PORT'], os.environ['API_TOKEN']")
+        env = {"PORT": "3773", "API_TOKEN": "t"}
+        self.assertIn("API_TOKEN, PORT", self.job("python3 -m pytest", env))
+        with mock.patch.object(r, "agent_env", return_value=dict(env)):
+            self.assertEqual(self.job("python3 -m pytest", env), "")
+            self.assertIn("(PORT)", self.job("python3 -m pytest", {**env, "PORT": "4000"}))
+
+    def test_agent_env_is_read_from_the_nearest_agent(self):
+        proc = os.path.join(self.home, "proc")
+        for pid, comm, ppid, env in ((9, "bash", 8, "PORT=1"), (8, "claude", 7, "PORT=2\0A=b=c"), (7, "t3", 1, "PORT=3")):
+            for name, text in (("comm", comm), ("cmdline", comm), ("stat", f"{pid} ({comm}) S {ppid} 0"), ("environ", env)):
+                write(f"{proc}/{pid}/{name}", text)
+        self.assertEqual(r.agent_env(9, proc), {"PORT": "2", "A": "b=c"})
+        self.assertEqual(r.agent_env(7, proc), {})
+
     def test_a_server_the_project_names_or_a_changed_env_file_asks_for_a_new_comparison(self):
         write(self.root + "/conf.py", "URL = 'localhost:5432'")
         a = r.surroundings(self.root, ".", ports=set())

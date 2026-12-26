@@ -21,7 +21,7 @@ an agent may **suggest** one, but must ask its owner before installing it.
 | `modernize` | "modernize" | Rebases an old PR and decides if it should still exist | Uses `leaving-pr-comments` |
 | `leaving-pr-comments` | (automatic) | Formats comments an agent posts on your behalf | |
 | `skill-creator` | "make a skill" | Writes, tests and improves skills (then `box skills share` it) | Runs `claude -p` for evals |
-| `webapp-testing` | (automatic) | Drives a local web app with Playwright to test it | Pass `--no-sandbox` to Chromium on this box |
+| `webapp-testing` | (automatic) | Drives a local web app with Playwright to test it | Launch with `chromium_sandbox=True`: the sandbox works here |
 | `frontend-design` | (automatic) | Distinctive visual design for new or reworked UI | |
 | `mcp-builder` | "build an MCP server" | Guide + eval harness for writing MCP servers | Evals need an Anthropic API key |
 

@@ -236,6 +236,21 @@ def t3_pair_once(ttl, label, run_env):
     return url, r.stderr + r.stdout
 
 
+def t3_move(host, env):
+    """Restart T3 on the installed version and wait until it answers, never under a working agent. "" or why not."""
+    if t3_db_state()[0]:
+        return ("Your T3 on this machine is still running an older version, and an agent is working in it right now. It "
+                "moves to the new version when it next restarts: try again once the agent has finished.")
+    sctl("restart", T3_UNIT, capture=True)
+    deadline = time.time() + 150
+    while not t3_up(host, env):
+        if time.time() > deadline:
+            return "T3 is restarting on its new version. Try again in a minute."
+        time.sleep(2)
+    time.sleep(2)
+    return ""
+
+
 def t3_pair_run(host, env, ttl, label, run_env):
     """(pairing URL, "") or (None, why). T3 updates every night, but a running T3 keeps its version until it restarts,
     and a newer `t3 pair` refuses to touch the older server's database (ServerOwnsDatabaseError). Then, when no agent
@@ -243,16 +258,9 @@ def t3_pair_run(host, env, ttl, label, run_env):
     url, out = t3_pair_once(ttl, label, run_env)
     if url or T3_SKEW not in out:
         return url, "" if url else t3_error_line(out)
-    if t3_db_state()[0]:
-        return None, ("Your T3 on this machine is still running an older version, and an agent is working in it right now. It "
-                      "moves to the new version when it next restarts: try again once the agent has finished.")
-    sctl("restart", T3_UNIT, capture=True)
-    deadline = time.time() + 150
-    while not t3_up(host, env):
-        if time.time() > deadline:
-            return None, "T3 is restarting on its new version. Try again in a minute."
-        time.sleep(2)
-    time.sleep(2)
+    why = t3_move(host, env)
+    if why:
+        return None, why
     url, out = t3_pair_once(ttl, label, run_env)
     return url, "" if url else t3_error_line(out)
 
@@ -295,7 +303,7 @@ def t3_write_units(host, env):
     t3 = ["[Unit]", "Description=T3 Code (box t3; " + T3_SOCKET + " starts it)",
           "StartLimitIntervalSec=600", "StartLimitBurst=10", "",
           "[Service]", "WorkingDirectory=%h",
-          "Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin",
+          "Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin:%h/go/bin:%h/.cargo/bin",
           "Environment=T3CODE_TELEMETRY_ENABLED=false"]  # no usage telemetry from a shared box
     t3 += [f"Environment={k}={sd_escape(v)}" for k, v in env.items()]
     t3 += ["ExecStart=/usr/local/bin/t3 serve",

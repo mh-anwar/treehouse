@@ -952,6 +952,18 @@ def run_there(fd, tap):
     loop(Far(h, ends[1], ends[2], tap).go)
 
 
+def family(pid):
+    """This process and everything below it."""
+    below = {}
+    for p in filter(str.isdigit, os.listdir("/proc")):
+        with contextlib.suppress(OSError, IndexError, ValueError), open(f"/proc/{p}/stat") as f:
+            below.setdefault(int(f.read().rpartition(")")[2].split()[1]), []).append(int(p))
+    out = [pid]
+    for p in out:
+        out += below.get(p, [])
+    return out
+
+
 class Far:
     def __init__(self, h, cmd, ans, tap):
         self.h, self.cmd_fd, self.ans_fd, self.tap = h, cmd, ans, tap
@@ -982,14 +994,13 @@ class Far:
 
     async def watch(self):
         """What the browser starts goes first when this machine runs out of memory: Chromium itself puts its pages lower. And
-        whether one was stopped because of the group's own limit."""
-        mine = {"1", str(os.getpid())}
+        whether one was stopped because of the group's own limit. Only the browser's own processes: in the sandbox there is
+        nothing else to see, but without one (the tests) every program of the account would be marked."""
         while True:
-            for p in filter(str.isdigit, os.listdir("/proc")):
-                if p not in mine:
-                    with contextlib.suppress(OSError), open(f"/proc/{p}/oom_score_adj", "r+") as f:
-                        if int(f.read()) < 900:
-                            f.write("900")
+            for p in family(self.p.pid):
+                with contextlib.suppress(OSError, ValueError), open(f"/proc/{p}/oom_score_adj", "r+") as f:
+                    if int(f.read()) < 900:
+                        f.write("900")
             if self.stopped():
                 return
             await asyncio.sleep(1)

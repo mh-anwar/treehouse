@@ -21,8 +21,8 @@ machine's hardware, file it upstream so it gets fixed for everyone:
 
     python3 ~/treehouse/lib/sbreport.py "what you ran, what happened, what you expected" [--log FILE]
 
-(`box report-bug ...` is the same once treehouse is installed.) It removes hostnames, account names, IPs, emails,
-domains and secrets, adds the treehouse version and the distro, then opens a GitHub issue with the GitHub CLI if
+(`box report-bug ...` is the same once treehouse is installed.) The issue is public. It removes machine, account, people's and project
+names, IPs, emails, domains and secrets (describe treehouse's part only all the same), adds the treehouse version and the distro, then opens a GitHub issue with the GitHub CLI if
 it's signed in, or prints a prefilled link for the human to click. Show the human the report before sending if
 they asked to review reports (`UPSTREAM_ISSUES=ask`); `off` turns it off. Keep working around the problem.
 
@@ -55,7 +55,7 @@ choices, and leave hardware, identity and secrets local. Test the affected paths
   core, public, accounts, invites, telegram, requests, power, fed, main, sync, problems, owner, portal, spool, then `sbadmincli.py`.
   Tests: `sbtestenv.load_admin()`.
 - `lib/box`: starts the CLI friends' agents use. Its code is in `lib/sbbox*.py`, one module per part, each importing
-  only ones listed before it: core, ask, shell, agents, serve, people, t3, skills, accounts, fed, crash, problems, t3tick, status,
+  only ones listed before it: core, ask, shell, agents, serve, people, t3, chat, skills, accounts, fed, crash, problems, t3tick, status,
   rules, machines, projects, portal, then `sbboxcli.py` (all commands and options). Tests: `sbtestenv.load_box()`. `share/AGENTS.md` + `share/HELP.md`: the rules every agent on the
   box gets (keep AGENTS.md lean, ~1k tokens; details go in HELP.md).
 - `install.sh`: must stay additive and idempotent. Never restart sshd/tailscale/network/firewall, never reboot.
@@ -82,7 +82,7 @@ Run only what the change needs:
 - Look-only changes (layout, CSS, copy), ~15 s: `tests/e2e_browser.py . --shots DIR --shots-only`, then
   actually look at the screenshots that changed (dark and light, 1280 and 390 wide) before saying it's fixed.
 - Links, buttons, forms or flows changed: the full `tests/e2e_browser.py` (~8 min), in the background only,
-  once before the deploy, not after every edit. Chromium: `~/.cache/ms-playwright/chromium-*/`, `--no-sandbox`.
+  once before the deploy, not after every edit. Chromium: `~/.cache/ms-playwright/chromium-*/`.
 - Say plainly what you did not check.
 
 ## Making boxes efficient

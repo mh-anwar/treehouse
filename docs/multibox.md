@@ -258,7 +258,8 @@ Mirroring (a)'s *result* (same UID, groups, limits, port block) with (d)'s *tran
 
 Limits, janitor, tick, agent rules, `box` CLI: identical code and the same sharedbox.conf (except BOX_ROLE and
 public-site settings). Limits are copied per user. Projects are not shared: git is the source of truth; `box
-run` mirrors are caches, removed by the weekly clean once unused for MIRROR_KEEP_DAYS (7).
+run` mirrors are caches, removed by the weekly clean once unused for MIRROR_KEEP_DAYS (7). With less than
+DISK_LOW_FREE_PCT (20) of the disk free, they go after 2 unused days, checked every 6 hours.
 
 ### Setting it up
 
@@ -338,8 +339,15 @@ minutes by this account (each counts as a core for 3 minutes, then fades until 1
 only for clearly more room (1.5x and one core). The choice and its count are one step under a lock, so starts at the same
 moment see each other and spread. So on a calm 8-core machine with an idle 24-core one, the first
 starts go to the big one, later ones spread. A machine past its limits (struggling, below) sends work to any machine
-with room and receives none, and neither does one with less than 15% of its disk free. A shared delegate leaves installed dependencies behind, so it only moves once less than
+with room and receives none; one on Wi-Fi counts for half its room (checkouts and dependencies have to travel); and neither does one with less than 15% of its disk free. A shared delegate leaves installed dependencies behind, so it only moves once less than
 half of this machine's cores are free.
+
+**Asked before staying.** Reasons that lie only in how the caller put it (it says "this machine", names a machine or a file that is
+here, isolation `shared` for work that edits files, the id of this machine's own T3) used to keep a start here silently. In
+one group of machines that was nearly every start: agents write such sentences by habit, and one machine ran at twice its
+cores while four idled. Now, when this machine is struggling or has less than 15% of its cores free and another clearly has
+more room, the call is refused once with the numbers and what to change. Made again as it was, it runs here, and that
+session isn't asked again for 30 minutes. A file written as `NAME:/path` is no tie: the new session is told to copy it.
 
 **What stays here:** a machine the caller named by id; a task that names a machine, says "this machine", uses a
 service on localhost or a file or folder that exists here, however it is spelled (`~`, `$HOME`, `file://`). Paths into the
@@ -360,7 +368,7 @@ says why it couldn't. A copy cloned from the folder on this machine counts as th
 fetches its commit from here, because "origin" means something else there. A provider that isn't signed in there rules the machine out.
 
 **Never in the way.** A start here costs about 0.2-0.3 s, one that moves about the same with a warm cache. The whole
-hook has 4 seconds; a machine that doesn't answer in 1.5 s is skipped for a minute. Any error, timeout or missing piece
+hook has 12 seconds (an overloaded machine is slow to answer, which is when moving matters most); a machine that doesn't answer in 1.5 s is skipped for a minute. Any error, timeout or missing piece
 runs the call unchanged; what it was waiting for is then read in the background for the next start. T3's links, which take
 seconds to read, are used for up to a day and read again in the background. If a moved start fails, the same call again
 runs here, and that machine gets no new ones for 10 minutes. Claude Code's transcript says whether the first call failed, so
@@ -368,7 +376,8 @@ several starts with the same task are not taken for retries; Codex's doesn't, so
 doesn't, is only balanced where nobody is asked: approvals off, or a T3 thread with full access.
 
 **Seeing and stopping it.** `box balance` shows each machine's room and the latest starts with the reason and how long
-the decision took (`~/.sharedbox/placements.jsonl`). `box balance off|on` is per account, `BALANCE=0` per machine.
+the decision took (`~/.sharedbox/placements.jsonl`), and the last 7 days in numbers: starts, moved, kept here although another
+machine had more room, and the commonest reasons for that. `box balance off|on` is per account, `BALANCE=0` per machine.
 
 **Struggling** (`box pick`, lib/sbbalance.py) = any of memory pressure (PSI some avg60) >= BALANCE_MEM_PSI (10%), load5
 per core >= BALANCE_LOAD_PER_CORE (1.5; load1 jumps with every test run), free memory < BALANCE_MIN_FREE_GB (auto: 10% of

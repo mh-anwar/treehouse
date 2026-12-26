@@ -67,7 +67,9 @@ it is on the dashboard, in `box problems` or in the logs. Messages about somethi
 ## Only when asked for
 
 The test alert, the test email, the Telegram test, and the note a machine sends while it is being moved to NixOS.
-Messages from other people (`box msg`) aren't treehouse's own. Friends get one email before a project of theirs is
+In Telegram also the answers of the person's own agent: only in a conversation they started or chose there, once it's done
+or needs an answer, plus one line when it takes longer (lib/sbtgchat.py). Messages from other people (`box msg`) aren't
+treehouse's own, and never reach that agent. Friends get one email before a project of theirs is
 archived.
 
 ## What the security check no longer reports, and what that misses

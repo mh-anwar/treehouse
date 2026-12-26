@@ -36,7 +36,7 @@ from sbboxportal import LOGIN_KEYS, cmd_login, cmd_portal, cmd_ssh_key
 from sbboxrouter import cmd_router, cmd_router_tick
 from sbboxsuccessor import cmd_copies, cmd_successor
 
-TG_OPS = ("status", "link", "test", "notify", "unlink", "setup", "off")
+TG_OPS = ("status", "link", "test", "notify", "unlink", "pin", "setup", "off")
 
 
 def cmd_team(a):
@@ -205,7 +205,7 @@ def build_parser():
     x = s.add_parser("issue", help="note what about the machine slowed you down, for the owner; on|off for this account")
     x.add_argument("--kind", "-k", default="other", choices=sb.ISSUE_KINDS)
     x.add_argument("text", nargs="+"); x.set_defaults(fn=cmd_issue)
-    x = s.add_parser("report-bug", help="a bug in treehouse itself: report it to the treehouse project (scrubbed)")
+    x = s.add_parser("report-bug", help="a bug in treehouse itself: a public report to the treehouse project (names and keys removed)")
     x.add_argument("text", nargs="+")
     x.add_argument("--log"); x.add_argument("--title")
     x.add_argument("--dry-run", action="store_true"); x.add_argument("--send", action="store_true")
@@ -333,7 +333,8 @@ def build_parser():
     x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_successor)
     x = s.add_parser("copies", help="whether chat and project copies between machines are on or off (off by default)")
     x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_copies)
-    x = s.add_parser("telegram", help="phone alerts: status, link, test, notify LEVEL, unlink; (owner) setup, off")
+    x = s.add_parser("telegram", help="your agent and alerts on your phone: status, link, test, notify LEVEL, unlink, pin "
+                                      "reset; (owner) setup, off")
     x.add_argument("op", nargs="?", choices=TG_OPS); x.add_argument("level", nargs="?")
     x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_telegram)
     x = s.add_parser("login", help="the dashboard's logins: claude, codex, gh, antigravity, t3connect (lists them "

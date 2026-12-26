@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sbtestenv  # noqa: E402,F401  (first: shared conf/state for the run)
@@ -121,6 +122,16 @@ class Peers(unittest.TestCase):
         self.assertEqual(b.env_map(envs, {"oakbox": "100.64.0.2", "elmbox": "100.64.0.3", "ashbox": "100.64.0.4"}),
                          {"oakbox": "e-oak", "elmbox": "e-elm"})
         self.assertEqual(b.env_map(None, {"oakbox": "100.64.0.2"}), {})
+
+    def test_what_a_machine_says_about_its_t3_beats_the_address(self):
+        """An old address that only forwards to a T3 on another machine must not look like a T3 there."""
+        envs = [{"environmentId": "moved", "label": "hub", "urls": ["http://elmbox.tn.ts.net:3773"]},
+                {"environmentId": "own", "label": "x", "urls": ["http://elmbox.tn.ts.net:3783"]},
+                {"environmentId": "site", "label": "oakbox", "urls": []}]
+        names = {"oakbox": "100.64.0.2", "elmbox": "100.64.0.3"}
+        self.assertEqual(b.env_map(envs, names, {"moved": ("oakbox", True), "own": ("elmbox", True), "site": ("oakbox", False)}),
+                         {"oakbox": "moved", "elmbox": "own"})
+        self.assertEqual(b.env_map(envs[:1], names, {"other": ("elmbox", True)}), {})
 
     def test_peers_are_judged_by_their_own_size(self):
         small = {"mem_psi": 0, "load_per_core": 0.1, "free_gb": 2.5, "agents": 7, "ncpu": 4, "mem_total": 16 * GB}
@@ -392,6 +403,21 @@ class Mirrors(unittest.TestCase):
         self.assertEqual(sbweekly.plan_from({}, False)["mirror_keep_days"], 7.0)
         self.assertEqual(sbweekly.plan_from({"MIRROR_KEEP_DAYS": "0"}, False)["mirror_keep_days"], 0.0)
         self.assertEqual(sbweekly.plan_from({"MIRROR_KEEP_DAYS": "x"}, False)["mirror_keep_days"], 7.0)
+
+    def test_a_low_disk_shortens_the_wait_but_0_still_means_never(self):
+        for setting, want in (("7", sbweekly.MIRROR_LOW_DAYS), ("1", 1.0), ("0", 0.0)):
+            self.assertEqual(sbweekly.plan_from({"MIRROR_KEEP_DAYS": setting}, False, low=True)["mirror_keep_days"], want)
+
+    def test_only_the_copies_when_asked(self):
+        old, recent = self.mirror("app-0123456789", 4, stamp_days=4), self.mirror("api-bbbbbbbbbb", 4, stamp_days=1)
+        cache = os.path.join(self.home, ".npm", "_cacache", "x")
+        touch(cache, 4)
+        plan = {**sbweekly.plan_from({}, False, low=True), "only_mirrors": True}
+        with mock.patch.dict(os.environ, {"HOME": self.home}):
+            rep = sbweekly.run_user(plan)
+        self.assertEqual({r["reason"] for r in rep["deleted"]}, {sbweekly.MIRROR_REASON})
+        self.assertFalse(os.path.exists(old))
+        self.assertTrue(os.path.exists(recent) and os.path.exists(cache))
 
 
 if __name__ == "__main__":
