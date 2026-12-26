@@ -25,7 +25,8 @@ import sbcommon as sb
 import sbdistro
 import sbfed
 import sbjoin
-from sbadmincore import FED_KEY, FED_STATE, fed_me, fed_state, handover_state, run
+from sbadmincore import FED_KEY, FED_STATE, accounts_locked, fed_me, fed_state, handover_state, run, save_registry
+from sbadminaccounts import FriendError, friend_suspend, set_comment
 from sbadminpower import power_ask, power_online
 from sbadminfed import FED_ROSTER, MACHINES_BOOK, fed_init, fed_log, signers_edit, signers_keys, user_json
 from sbadminmain import fed_sync_soon, followed_primaries
@@ -35,9 +36,11 @@ JOINS_VIEW = os.path.join(sb.STATE_DIR, "fed", "joins-view.json")
 BOOK = MACHINES_BOOK
 JOIN_FILE = os.path.join(sbfed.FED_ETC, "join.json")
 JOIN_RESULT = os.path.join(sb.STATE_DIR, "fed", "join-result.json")
+REGISTERED = os.path.join(sb.STATE_DIR, "successor", "registered.json")     # whom the referee knows (lib/sbadminsuccessor.py)
 SYNC_ASKED = os.path.join(sb.STATE_DIR, "fed", "sync-asked")
 JOINS_OPEN = 8               # codes waiting at once
 JOINS_KEEP_S = 7 * 86400     # how long a finished, cancelled or expired one stays listed
+VERIFY_KEEP_S = sbjoin.MAX_HOURS * 3600 + sbjoin.GIVE_UP_S     # the longest a code works, and the longest a machine tries it
 REMOVALS_KEEP_S = 30 * 86400
 FORGET_TRIES_S = 7 * 86400   # an account whose T3 can't be asked: tried at every sync for this long
 TRY_S = (15, 120)            # the new machine asks again after this long, slower each time
@@ -64,24 +67,25 @@ def joins_save(joins):
 
 
 def joins_publish(joins=None):
-    """What the website shows: how far each new machine is and what is left of removed ones. No verifier, no key. `open`: a code
-    could still be used, so /api/peer/join answers."""
+    """What the website shows: how far each new machine is and what is left of removed ones. No verifier, no key. `open`: a computer
+    could still try a code, a used or ended one too, so /api/peer/join answers."""
     cfg, now = sb.load_config(), time.time()
     joins = joins_load() if joins is None else joins
-    view = {"joining": [], "removed": [], "main": sbfed.role(cfg) == "primary",
-            "open": any(j.get("verify") and j.get("state") in ("open", "recording", "recorded") for j in joins.values())}
+    view = {"joining": [], "removed": [],
+            "open": any(j.get("verify") for j in joins.values())}
     for n, j in sorted(joins.items()):
         try:
             view["joining"].append(dict(join_progress(cfg, n, j, now), ended=j.get("ended") or j.get("at")))
         except Exception as e:  # noqa: BLE001 - one odd entry never hides the others
             print(f"joining {n}: {e!r}", file=sys.stderr)
-    if view["main"]:
+    if sbfed.role(cfg) == "primary":
         view["removed"] = removals_view(cfg)
     try:
         gid = grp.getgrnam(cfg["SERVICE_USER"]).gr_gid
     except KeyError:
         gid = None
-    if sb.read_json(JOINS_VIEW, None) == json.loads(json.dumps(view)):
+    old = sb.read_json(JOINS_VIEW, None)
+    if old == json.loads(json.dumps(view)) or old is None and not view["joining"] and not view["removed"]:
         return
     os.makedirs(os.path.dirname(JOINS_VIEW), exist_ok=True)
     sb.write_json(JOINS_VIEW, view, mode=0o640, owner=(0, gid) if gid is not None and os.geteuid() == 0 else None)
@@ -90,7 +94,7 @@ def joins_publish(joins=None):
 def book_load():
     d = sb.read_json(BOOK, {}) or {}
     d = d if isinstance(d, dict) else {}
-    for k in ("machines", "removed", "removals"):
+    for k in ("machines", "removed", "removals", "forget"):
         if not isinstance(d.get(k), dict):
             d[k] = {}
     return d
@@ -216,7 +220,7 @@ def handle_peer_join(cfg, rid, req):
     body, ip = req.get("wire"), str(req.get("ip") or "").removeprefix("::ffff:")
     if not isinstance(body, dict):
         return JOIN_REFUSED
-    name = sbjoin.peek_name(body)
+    name, say = sbjoin.peek_name(body), []
     with join_lock():
         joins_settle_locked(cfg)
         cfg = sb.load_config()
@@ -229,11 +233,13 @@ def handle_peer_join(cfg, rid, req):
             j["wrong"] = {"n": int((j.get("wrong") or {}).get("n") or 0) + 1, "ip": ip[:45], "at": int(time.time())}
             joins_save(joins)
             return JOIN_REFUSED
-        res = join_decide(cfg, joins, name, doc, body, ip)
+        res = join_decide(cfg, joins, name, doc, body, ip, say)
+    for args in say:          # outside the lock: a slow mail server must not hold up the next one
+        tell_owner(cfg, *args)
     return {"ok": True, "answer": sbjoin.make_answer(j["verify"], body, res, FED_KEY if res.get("key") else "")}
 
 
-def join_decide(cfg, joins, name, doc, body, ip):
+def join_decide(cfg, joins, name, doc, body, ip, say):
     """The answer to a request that proved the code. `final`: asking again won't help."""
     j, now = joins[name], int(time.time())
     boxes, me, my_ip = sb.boxes(cfg), fed_me(cfg), sb.tailscale_ip4()
@@ -250,9 +256,11 @@ def join_decide(cfg, joins, name, doc, body, ip):
     if j["state"] in ("recording", "recorded") and not same:
         j["other"] = {"ip": ip, "at": now}
         sb.log_event("machine_code_twice", None, machine=name, first=j.get("ip"), second=ip)
-        join_alarm(cfg, name, j, ip)
+        join_alarm(name, j, ip, say)
         joins_save(joins)
         return no("another computer used this code already")
+    if same and j["state"] == "recorded" and j.get("ip") != ip:
+        return no("this machine joined from another address before; add it again with --replace")
     if j["state"] == "cancelled":
         return no("this code was cancelled")
     if j["state"] == "open" and now > float(j.get("expires") or 0):
@@ -276,7 +284,7 @@ def join_decide(cfg, joins, name, doc, body, ip):
     pins = signers_keys()
     if key == machine_key() or any(sbfed.key_id(k) == key for n, k in pins.items() if n != name):
         return no("that key belongs to another machine")
-    if not same or j.get("ip") != ip or j["state"] == "recording":
+    if j["state"] != "recorded":      # after that, the same machine only gets the same answer again
         host = sbfed.clean_key(doc.get("host_key") or "")
         j.update(state="recording", key=key, ip=ip, at=j.get("at") or now, host_key=sbfed.key_id(host) if host else "",
                  version=str(doc.get("version") or "")[:40])
@@ -284,8 +292,8 @@ def join_decide(cfg, joins, name, doc, body, ip):
         join_record(cfg, joins, name)
         cfg = sb.load_config()
         fed_sync_soon()
-        tell_owner(cfg, f"{name} joined your machines", f"{name} ({ip}) proved its code and is linked with the others now. If that "
-                   f"wasn't you: box machines remove {name}")
+        say.append((f"{name} joined your machines", f"{name} ({ip}) proved its code and is linked with the others now. If that "
+                    f"wasn't you: box machines remove {name}"))
     lst = sbjoin.make_list(sb.boxes(cfg), me, signers_keys(), machine_key(), book_load())
     return {"ok": True, "name": name, "main": me, "main_ip": my_ip, "key": machine_key(), "list": lst}
 
@@ -309,15 +317,15 @@ def tell_owner(cfg, subject, text, urgent=False):
         print(f"inbox: {e!r}", file=sys.stderr)
 
 
-def join_alarm(cfg, name, j, ip):
+def join_alarm(name, j, ip, say):
     """Two computers proved the same code: one of them is a stranger. Said once, at once."""
     if j.get("alarmed"):
         return
     j["alarmed"] = True
-    tell_owner(cfg, f"Two computers used the code for {name}", f"{j.get('ip')} joined as {name}, then {ip} tried the same code and was "
+    say.append((f"Two computers used the code for {name}", f"{j.get('ip')} joined as {name}, then {ip} tried the same code and was "
                f"refused. If a stick or a code got into someone else's hands, the one that joined may be theirs. Compare {j.get('ip')} "
                f"with the Tailscale address of your own computer; if it isn't the same, remove {name} on the Machines tab "
-               f"(box machines remove {name}).", urgent=True)
+               f"(box machines remove {name}).", True))
 
 
 def join_record(cfg, joins, name):
@@ -329,6 +337,7 @@ def join_record(cfg, joins, name):
     book = book_load()
     if old and sbfed.key_id(old) != j["key"]:      # --replace: the old machine of this name is out for good
         book["removed"][sbjoin.short(old)] = {"name": name, "at": int(time.time())}
+        forget_note(book["forget"], name, boxes.get(name) or "", old)
         forget_state(name)
     book["removed"].pop(sbjoin.short(j["key"]), None)
     book["removals"].pop(name, None)
@@ -370,8 +379,8 @@ def joins_settle_locked(cfg):
         elif j.get("state") == "open" and now > float(j.get("expires") or 0):
             j.update(state="expired", ended=int(now))
             changed = True
-        elif j.get("state") == "recorded" and j.get("verify") and now - float(j.get("at") or now) > 86400:
-            j.pop("verify")        # long done: nothing answers to this code any more
+        elif j.get("verify") and j.get("state") not in ("open", "recording") and now - float(j.get("created") or 0) > VERIFY_KEEP_S:
+            j.pop("verify")        # nothing can still try this code: until then a second computer is refused and reported
             changed = True
     if changed:
         joins_save(joins)
@@ -428,7 +437,9 @@ def remove_record(cfg, name):
     boxes = sb.boxes(sb.load_config())
     boxes.pop(name, None)
     boxes_write(boxes)
+    forget_state(name)
     book["machines"].pop(name, None)
+    forget_note(book["forget"], name, r.get("ip") or "", r.get("key") or "")
     if r.get("key"):
         book["removed"][sbjoin.short(r["key"])] = {"name": name, "at": int(r.get("at") or time.time())}
     signers_edit(drop=[name])
@@ -440,7 +451,7 @@ def removal_left(cfg, name, boxes, told):
     """What removing a machine can't take back, as finished sentences."""
     out = []
     if not told.get("ok"):
-        out.append(f"{name} couldn't be told ({told.get('error') or 'it is off'}). It has no access any more, but it still "
+        out.append(f"{name} couldn't be told ({sb.printable(str(told.get('error') or 'it is off'))[:200]}). It has no access any more, but it still "
                    "counts itself in until it is set up again.")
     if name not in signers_keys():
         out.append(f"This machine never had {name}'s key, so it can't tell the others which one to forget: take {name} out of the list "
@@ -448,6 +459,10 @@ def removal_left(cfg, name, boxes, told):
     out.append(f"{name} is still in the Tailscale network: remove it there too, if it is gone for good.")
     out.append(f"Sign-ins that were copied to {name} (GitHub, Claude) still work there. If it was lost or stolen, sign out "
                "of them everywhere and sign in again.")
+    out.append(f"Whoever controlled {name} could sign in as any friend on the other machines while it was linked. If it was in the wrong hands, "
+               "check those accounts there for keys, servers and scheduled jobs nobody knows.")
+    if name in (sb.read_json(REGISTERED, None) or {}):
+        out.append(f"The referee of the Successor rule still counts {name} in: box successor setup.")
     keeps = backups_kept_on(cfg, name)
     if keeps:
         out.append(f"{name} kept the backups of {', '.join(keeps)}: choose another place for them (box backup).")
@@ -489,24 +504,47 @@ def owner_key_left(cfg, name, doc):
 
 
 def unlinked_here(cfg, frm, by):
-    """The main machine removed this one: stand alone from now on. Accounts, files and servers stay."""
-    book = book_load()
-    main = book.get("main") or next(iter(followed_primaries(cfg, time.time())), "")
-    if frm != main:
-        return {"ok": False, "error": f"{frm} isn't the main machine this one follows"}
-    fixed = sorted({"BOXES", "BOX_ROLE"} & set(sb.nix_settings()))
-    if fixed:
-        return {"ok": False, "error": f"{', '.join(fixed)} is fixed in its NixOS configuration"}
-    updates = {"BOXES": "", "BOX_ROLE": "primary"}
-    if str(cfg.get("SUCCESSOR_MODE") or "off").strip().lower() == "watch":
-        updates["SUCCESSOR_MODE"] = "off"
-    sb.set_config(updates)
-    signers_edit(keep=[])
-    book_save({"machines": {}, "removed": {}, "removals": {}})
+    """The main machine removed this one: stand alone from now on. Accounts, files and servers stay. Only from the machine this one
+    follows: a main machine follows nobody, and what `frm` says about its own role doesn't count."""
+    with join_lock():
+        book = book_load()
+        if sbfed.role(cfg) != "secondary" or not book.get("main") or book["main"] != frm:
+            return {"ok": False, "error": f"{frm} isn't the main machine this one follows"}
+        fixed = sorted({"BOXES", "BOX_ROLE"} & set(sb.nix_settings()))
+        if fixed:
+            return {"ok": False, "error": f"{', '.join(fixed)} is fixed in its NixOS configuration"}
+        gone, pins = {}, signers_keys()
+        for n, ip in sb.boxes(cfg).items():
+            if n != fed_me(cfg):
+                forget_note(gone, n, ip, pins.get(n) or "")
+        book_save({"machines": {}, "removed": {}, "removals": {}, "forget": {**book["forget"], **gone}})
+        updates = {"BOXES": "", "BOX_ROLE": "primary"}
+        if str(cfg.get("SUCCESSOR_MODE") or "off").strip().lower() == "watch":
+            updates["SUCCESSOR_MODE"] = "off"
+        sb.set_config(updates)
+        signers_edit(keep=[])
     sb.write_json(JOIN_RESULT, {"state": "removed", "main": frm, "at": int(time.time())}, mode=0o644)
     sb.log_event("machine_unlinked", by, main=frm)
     fed_sync_soon()
     return {"ok": True}
+
+
+# ---------- every machine: whom it follows ----------
+
+def main_followed(peers, now):
+    """(the main machine this secondary follows, what is wrong about it): sbjoin.main_of with what this machine knows."""
+    return sbjoin.main_of(book_load().get("main") or "", fed_me(sb.load_config()), peers, handover_state(), now)
+
+
+def i_am_main(me):
+    """The main machine follows nobody: whom it followed before must not count any more."""
+    with join_lock():
+        book = book_load()
+        if book.get("main") and book["main"] != me:
+            book["main"] = me
+            for k in ("why", "joined"):
+                book.pop(k, None)
+            book_save(book)
 
 
 # ---------- every machine: the list, and what changes with it ----------
@@ -523,29 +561,46 @@ def list_for_roster(cfg, boxes, me, my_role):
 
 
 def list_follow(cfg, st, my_role, peers, now):
-    """A secondary takes new and removed machines from the main machine's signed list. True when BOXES changed."""
+    """A secondary takes new and removed machines from the signed list of the main machine it follows. True when BOXES changed."""
     if my_role != "secondary":
         return False
-    mains = sbfed.primaries(peers, now)
-    if len(mains) != 1 or not sbfed.fresh(peers[mains[0]], now):
+    frm, _ = main_followed(peers, now)
+    if not frm or not sbfed.fresh(peers[frm], now):
         return False
-    frm, doc, me = mains[0], peers[mains[0]], fed_me(cfg)
     with join_lock():
         book = book_load()
-        before = repr(book)
-        if not sbjoin.follows(book.get("main"), me, doc, peers, handover_state()):
-            why = f"{frm} says it is the main machine, but {book['main']} hasn't said so: its list of machines is not taken over"
-            if st["applied"].get("list") != why:
-                st["applied"]["list"] = why
-                fed_log(st, why + f" (box machines follow {frm} here accepts it)")
-            return False
-        st["applied"]["list"] = ""
+        before = json.dumps(book, sort_keys=True)
         book["main"] = frm
-        lst = sbjoin.clean_list(doc.get("list"))
-        changed = list_apply(cfg, st, book, lst, me, frm) if lst else False
-        if repr(book) != before:
+        lst = sbjoin.clean_list(peers[frm].get("list"))
+        changed = list_apply(cfg, st, book, lst, fed_me(cfg), frm) if lst else False
+        if json.dumps(book, sort_keys=True) != before:
             book_save(book)
+    copies_settle(cfg, st, peers[frm], book)
     return changed
+
+
+@accounts_locked
+def copies_settle(cfg, st, doc, book):
+    """Accounts copied from a machine that was removed: the main machine's own friend with that number is its copy now; any other is
+    suspended (a member can only have brought it in by calling itself the main machine)."""
+    gone = {r["name"] for r in book["removed"].values()} - set(sb.boxes(sb.load_config()))
+    reg, users = sb.registry(), doc.get("users") or {}
+    for name, rec in sorted(reg["users"].items()):
+        if not isinstance(rec, dict) or rec.get("home_box") not in gone:
+            continue
+        u = users.get(name) or {}
+        if u.get("uid") == rec.get("uid") and u.get("home") in (None, doc["box"]):
+            rec["home_box"] = doc["box"]
+            save_registry(reg)
+            set_comment(name, f"sharedbox copy from {doc['box']}")
+            fed_log(st, f"{name} is a copy from {doc['box']} now (the machine it came from was removed)")
+        elif rec.get("status", "active") == "active":
+            try:
+                friend_suspend(cfg, name, by=f"fed:{doc['box']}")
+                fed_log(st, f"suspended {name}: it came from a machine that was removed")
+            except (FriendError, OSError) as e:
+                fed_log(st, f"suspending {name} failed: {e}")
+            reg = sb.registry()
 
 
 def list_apply(cfg, st, book, lst, me, frm):
@@ -577,6 +632,9 @@ def list_apply(cfg, st, book, lst, me, frm):
         book["why"] = "its list of machines is fixed in its NixOS configuration"
         return False
     replaced = [n for n in drop if n in new]       # gone and back under the same name: a machine that was set up anew
+    for n in drop:
+        forget_note(book["forget"], n, boxes.get(n) or "", pins.get(n) or "")
+    book_save(book)
     signers_edit(add={n: k for n, k in add.items() if n not in replaced})
     if drop:       # names go before keys, keys come before names
         boxes_write({n: ip for n, ip in new.items() if n not in replaced})
@@ -601,7 +659,8 @@ def machine_follow(cfg, by, name):
         return {"ok": False, "error": "This is the main machine itself."}
     if name not in sb.boxes(cfg) or name == fed_me(cfg):
         return {"ok": False, "error": f"{name or 'That'} isn't one of the other machines."}
-    if name not in followed_primaries(cfg, time.time()):
+    doc = fed_state()["docs"].get(name)
+    if not sbfed.fresh(doc, time.time()) or doc.get("role") != "primary":
         return {"ok": False, "error": f"{name} doesn't say it is the main machine."}
     with join_lock():
         book = book_load()
@@ -661,41 +720,46 @@ def owner_offer(owner, boxes):
 
 # ---------- every machine: forgetting one that left ----------
 
-def others_of(boxes, me):
-    return {n: ip for n, ip in boxes.items() if n != me}
+def forget_note(todo, name, ip, key):
+    """Write down that this machine left (book["forget"]), by its key: the same name may belong to a new machine a moment later."""
+    todo.setdefault(sbjoin.short(key) or f"ip:{ip}", {"name": name, "ip": ip, "at": int(time.time()), "done": []})
 
 
-def forget_gone(st, boxes, me, accounts):
-    """Machines that left the list since the last sync, by command or by hand: every account forgets its T3 link with them and
-    ends the sessions they opened here, and their backups are no longer taken. accounts: {name: passwd entry}."""
-    known, todo, now = st.get("known"), st.setdefault("forget", {}), time.time()
-    if isinstance(known, dict):
-        for n, ip in known.items():
-            if n != me and n not in boxes and ip not in boxes.values():
-                todo[n] = {"ip": ip, "at": int(now), "done": []}
-    st["known"] = others_of(boxes, me)
-    for name, f in list(todo.items()):
-        if name in boxes or now - float(f.get("at") or 0) > FORGET_TRIES_S:
-            todo.pop(name)
-            continue
-        st["docs"].pop(name, None)
+def forget_waiting():
+    return bool(book_load()["forget"])
+
+
+def forget_gone(st, accounts):
+    """Machines that were removed or replaced, by command or by the main machine's list: every account forgets its T3 link with them
+    and ends the sessions they opened here, and their backups are no longer taken. accounts: {name: passwd entry}. A list changed by
+    hand (box friends boxes) ends none of that: it may be a moment's edit."""
+    for k, f in list(book_load()["forget"].items()):
+        name, done = f["name"], list(f.get("done") or [])
         for a, pw in accounts.items():
-            if a not in f["done"] and user_json(pw, ["forget"], {"name": name, "ip": f["ip"]}, timeout=180).get("ok"):
-                f["done"].append(a)
-        if "backups" not in f["done"]:
+            if a not in done and user_json(pw, ["forget"], {"name": name, "ip": f["ip"]}, timeout=180).get("ok"):
+                done.append(a)
+                st["linked"].pop(a, None)          # a new machine of that name is linked again in this pass
+                st["linked"].pop("owner-list:" + a, None)
+        if "backups" not in done:
             try:
                 from sbadminowner import backup_module
-                backup_module().serve_deny(name)
+                backup_module().serve_deny(name, new_password=True)
                 fed_log(st, f"{name} can't send backups here any more; the ones it sent are kept")
+                done.append("backups")
             except ValueError:
-                pass               # it never sent any
+                done.append("backups")             # it never sent any
             except Exception as e:  # noqa: BLE001 - tried again at the next sync
                 print(f"forget {name}: backups: {e!r}", file=sys.stderr)
-                continue
-            f["done"].append("backups")
-        if set(accounts) <= set(f["done"]):
-            todo.pop(name)
-            fed_log(st, f"{name} is forgotten: no T3 links or sessions with it are left")
+        over = {*accounts, "backups"} <= set(done)
+        with join_lock():
+            book = book_load()
+            if over or time.time() - float(f.get("at") or 0) > FORGET_TRIES_S:
+                book["forget"].pop(k, None)
+                fed_log(st, f"{name} is forgotten: no T3 links or sessions with it are left" if over else
+                        f"{name}: T3 of {', '.join(sorted(set(accounts) - set(done)))} couldn't be asked to forget it")
+            elif k in book["forget"]:
+                book["forget"][k]["done"] = done
+            book_save(book)
 
 
 def fed_alone(cfg, st, friends):
@@ -765,7 +829,7 @@ def machine_gaps(cfg, name, now=None):
     now = now or time.time()
     st, boxes, me = fed_state(), sb.boxes(cfg), fed_me(cfg)
     docs = {p: d for p, d in st["docs"].items() if p in boxes}
-    out = sbjoin.gaps(name, me, boxes, signers_keys(), machine_key(), roster_here(), docs, now)
+    out = sbjoin.gaps(name, me, boxes, signers_keys(), machine_key(), roster_here(), docs, now, power_online(cfg, me))
     if out and out[0]["what"] in ("roster", "off") and out[0]["machine"] == name:
         return out
     owner = sb.owner_account(cfg)
@@ -775,7 +839,7 @@ def machine_gaps(cfg, name, now=None):
     if known.get(name):
         out.append(sbjoin.gap("t3", name, f"T3 on {me} isn't linked with T3 on {name} yet: {known[name]}"))
     if str(cfg.get("SUCCESSOR_WITNESS") or "").strip():
-        reg = sb.read_json(os.path.join(sb.STATE_DIR, "successor", "registered.json"), None)
+        reg = sb.read_json(REGISTERED, None)
         if isinstance(reg, dict) and reg.get(name) != sbjoin.short(signers_keys().get(name) or ""):
             out.append(sbjoin.gap("referee", name, f"The referee of the Successor rule doesn't know {name} yet.",
                                   f"On {me}: box successor setup"))
@@ -945,6 +1009,8 @@ def join_run(cfg, a=None):
             join_note("failed", name, main_ip, "The main machine never accepted the code. Make a new one there.")
             join_end()
             return
+        if join_was_done(cfg, main_ip):
+            return join_finish(name, book_load()["main"])
         why = join_not_here(cfg, name)
         if why:
             join_note("failed", name, main_ip, why)
@@ -962,11 +1028,7 @@ def join_run(cfg, a=None):
             if doc and doc.get("ok"):
                 why = join_take(cfg, name, main_ip, doc)
                 if not why:
-                    join_end()
-                    join_note("joined", name, doc["main"], f"{name} joined {doc['main']}.")
-                    sb.log_event("machine_join_done", None, main=doc["main"])
-                    join_first_syncs(doc["main"])
-                    return
+                    return join_finish(name, doc["main"])
             elif doc:
                 why = doc.get("error") or "it said no"
                 if doc.get("final"):
@@ -977,6 +1039,19 @@ def join_run(cfg, a=None):
         join_note("waiting", name, main_ip, f"Not joined yet. {why} It tries again by itself.")
         _join_sleep(wait)
         wait = min(TRY_S[1], wait * 2)
+
+
+def join_was_done(cfg, main_ip):
+    """Stopped after joining, before the code was deleted?"""
+    book = book_load()
+    return bool(book.get("joined")) and sbfed.role(cfg) == "secondary" and sb.boxes(cfg).get(book.get("main") or "") == main_ip
+
+
+def join_finish(name, main):
+    join_end()
+    join_note("joined", name, main, f"{name} joined {main}.")
+    sb.log_event("machine_join_done", None, main=main)
+    join_first_syncs(main)
 
 
 def join_take(cfg, name, main_ip, doc):
@@ -990,7 +1065,7 @@ def join_take(cfg, name, main_ip, doc):
         return "its answer lists another key for this machine"
     signers_edit(keep=[], add={n: e["key"] for n, e in lst["machines"].items() if n != name})
     book_save({"main": main, "joined": int(time.time()), "removed": lst["removed"], "removals": {},
-               "machines": {n: e for n, e in lst["machines"].items() if e["at"]}})
+               "forget": book_load()["forget"], "machines": {n: e for n, e in lst["machines"].items() if e["at"]}})
     sb.set_config({"BOX_ROLE": "secondary", "SHARE_SETTINGS": "on", "JOIN_MODE": "closed",
                    "BOXES": " ".join(f"{n}={e['ip']}" for n, e in lst["machines"].items())})
     return ""

@@ -16,6 +16,7 @@ import sbbackupauto
 import sbcommon as sb
 import sbcheckq
 import sbdistro
+import sbfed
 import sbpower
 import sbrunning
 import sbwebcore as core
@@ -256,6 +257,14 @@ def joins_view():
     return v if isinstance(v, dict) else {}
 
 
+def is_main():
+    """Only the main machine adds and removes others."""
+    try:
+        return sbfed.role(sb.load_config(), sb.STATE_DIR, here_name()) == "primary"
+    except (OSError, ValueError):
+        return False
+
+
 def joins_waiting():
     """Could a new machine join right now? If not, /api/peer/join isn't there."""
     return joins_view().get("open") is True
@@ -295,12 +304,12 @@ def join_rows(btn, now):
 
 def add_machine_card(btn):
     """Owner, on the main machine: "Add a machine", and how far the new ones are."""
-    if joins_view().get("main") is False or sb.load_config().get("BOX_ROLE", "").strip().lower() == "secondary":
+    if not is_main():
         return ("<div class='card' style='margin-top:12px'><h3>Add a machine</h3><p class='sub'>Machines are added on the main machine's "
                 "dashboard.</p></div>")
     form = btn("machines", "Make a code", "", extra=(
         "<input type='hidden' name='op' value='add'>"
-        "<label>Name for the new machine <input name='name' required maxlength='31' pattern='[A-Za-z][A-Za-z0-9-]*' "
+        "<label>Name for the new machine <input name='name' required maxlength='31' pattern='[A-Za-z][A-Za-z0-9\\-]*' "
         "autocapitalize='none' autocomplete='off' spellcheck='false'></label>"
         "<label class='ck'><input type='checkbox' name='owner_ssh' value='1'> Let my own account sign in from it on my other machines. "
         "Your agents there can then use the others too; leave it off for a machine other people can get at.</label>"), attrs=" class='jf'")
@@ -547,7 +556,7 @@ def machines_section(owner=False, allowed=None, names=None, links=None, btn=None
     rows = machine_rows(allowed)
     power = sbpower.read_power(os.path.join(sb.STATE_DIR, sbpower.POWER_REL))
     rows.sort(key=lambda r: not machine_trouble(r[0], r[3], r[4], power))  # stable: this machine stays first otherwise
-    cards = []
+    cards, main_here = [], bool(owner and btn) and is_main()
     for name, ip, here, d, st in rows:
         off_note = ""
         if st["state"] == "online":
@@ -629,7 +638,7 @@ def machines_section(owner=False, allowed=None, names=None, links=None, btn=None
             lk = []
         lk = "".join(f"<div class='mf sub'><span class='dot warn'></span>{e(x)}</div>" for x in lk)
         pw = power_controls(btn, name, here, st["state"], power) if owner and btn else ""
-        if owner and btn and not here and joins_view().get("main"):
+        if owner and btn and not here and main_here:
             pw += "<div class='mf sub'>" + btn("machines", "Remove this machine", name, small=True, primary=False, link=True, what=name,
                                            extra="<input type='hidden' name='op' value='remove-ask'>") + "</div>"
         cards.append(f'<div class="mach card"><div class="mh"><h3>{e(name)}</h3><div class="mst">{state}</div></div>'

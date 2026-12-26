@@ -135,7 +135,8 @@ class Rehome(unittest.TestCase):
 
 
 class Follow(unittest.TestCase):
-    """fed-sync's step 3: a secondary follows the one main machine; with two it follows neither and says so."""
+    """fed-sync's step 3: a secondary follows the one main machine; with two it goes on following the one it knows, or
+    neither when it knows none, and says so."""
 
     def follow(self, role, docs):
         applied = []
@@ -1007,7 +1008,7 @@ class CrashSafety(TwoMachines):
 
     # every run's own bookkeeping, which changes whatever the outcome
     BOOKKEEPING = re.compile(r"[a-z]+/(fed/(state|roster|handover-state|handover-run|handover-history|"
-                             r"handover-abandoned|power|nonces)\.json(\.lock)?|fed/handover-backup-[^/]+(/.*)?|"
+                             r"handover-abandoned|power|nonces|machines|settings-drift)\.json(\.lock)?|fed/handover-backup-[^/]+(/.*)?|"
                              r"fed/\.lock|users\.json\.copy|\.accounts\.lock|\.shared\.lock|etc/\.sharedbox\.conf\.lock)$")
     # what the hand-over itself changes (compared in detail by converged)
     HANDOVER = re.compile(r"[a-z]+/(users\.json|shared\.json|gecos\.json|etc/sharedbox\.conf|"

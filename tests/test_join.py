@@ -150,7 +150,8 @@ class TheList(unittest.TestCase):
         self.assertFalse(j.follows("birchbox", "oakbox", new, {"birchbox": doc("birchbox")}, {}))     # the old one says nothing
         said = doc("birchbox", "secondary", handover={"to": "elmbox", "id": hid, "at": 1})
         self.assertTrue(j.follows("birchbox", "oakbox", new, {"birchbox": said}, {}))
-        self.assertFalse(j.follows("birchbox", "birchbox", new, {}, {}))                              # this one was the main machine itself
+        self.assertFalse(j.follows("birchbox", "birchbox", new, {}, {"to": "oakbox", "done": 5}))     # this one handed over to another
+        self.assertTrue(j.follows("birchbox", "birchbox", new, {}, {}))                               # its role was set by hand
         self.assertTrue(j.follows("birchbox", "birchbox", new, {}, {"to": "elmbox", "done": 5}))
 
     def test_the_owner_accounts_ssh(self):
@@ -426,8 +427,8 @@ class Group(unittest.TestCase):
         with self.on(n) as cfg:
             adm.join_run(cfg)
 
-    def join(self, code=None, n="cedarbox", **kw):
-        self.assertTrue(self.start(code or self.code(n, **kw), n)["ok"])
+    def join(self, code=None, n="cedarbox", name=None, **kw):
+        self.assertTrue(self.start(code or self.code(n, **kw), n, name)["ok"])
         self.run_join(n)
         self.pump()
 
@@ -483,10 +484,7 @@ class Joining(Group):
 
     def test_a_machine_that_is_off_is_named_and_catches_up(self):
         self.m["elmbox"]["down"] = True
-        self.join()
-        self.ahead += 1200
-        for n in ("oakbox", "cedarbox", "birchbox"):
-            self.sync(n)
+        self.join()                      # said at once: Tailscale knows, nobody has to wait for its roster to get old
         got = self.state()
         self.assertEqual((got["state"], [(m["what"], m["machine"]) for m in got["missing"]]), ("incomplete", [("off", "elmbox")]), got)
         self.assertNotIn("cedarbox", self.boxes("elmbox"))
@@ -761,7 +759,7 @@ class Attacks(Group):
                 lst = j.make_list(self.boxes("cedarbox"), "cedarbox", adm.signers_keys(), adm.machine_key(), adm.book_load())
                 lst["machines"]["mallory"] = {"ip": IPS["mallory"], "key": f.key_id(self.pub("mallory")), "at": int(time.time())}
                 lst["removed"] = {j.short(self.pub("elmbox")): {"name": "elmbox", "at": int(time.time())}}
-                doc = f.build_roster("cedarbox", "primary", {}, int(time.time() * 1000) + 10**6, time.time(), machines={"list": lst}, **kw)
+                doc = f.build_roster("cedarbox", "primary", {}, int(time.time() * 1000) + 1000, time.time(), machines={"list": lst}, **kw)
                 adm.sb.write_json(adm.FED_ROSTER, f.wire(doc, adm.FED_KEY))
                 self.assertTrue(cfg)
         rogue()
@@ -776,12 +774,115 @@ class Attacks(Group):
             self.assertNotIn("mallory", self.boxes(n), n)
             self.assertIn("elmbox", self.boxes(n), n)
             with self.on(n):
-                self.assertIn("hasn't said so", adm.fed_state()["applied"]["list"])
+                self.assertIn("hasn't said so", adm.fed_state()["applied"]["mains"])
         # it can't remove others by asking them either, nor make codes
         with self.on("cedarbox") as cfg:
             self.assertFalse(adm.power_ask(cfg, "oakbox", "unlinked")["ok"])
         self.assertEqual(set(self.boxes("oakbox")), {*self.LINKED, "cedarbox"})
         self.assertFalse(self.ask("cedarbox", "add", "mallory")["ok"])
+
+    def claims(self, n, **kw):
+        """Machine n turned bad: from now on its roster says it is the main machine."""
+        with self.on(n):
+            doc = f.build_roster(n, "primary", kw.pop("users", {}), int(time.time() * 1000), time.time(), **kw)
+            adm.sb.write_json(adm.FED_ROSTER, f.wire(doc, adm.FED_KEY))
+
+    def test_nobody_dissolves_the_group_from_the_main_machine(self):
+        """`unlinked` is for a machine that follows the sender. The main one follows nobody, whatever a member claims."""
+        self.join()
+        for n in ("cedarbox", "elmbox"):
+            self.claims(n)
+            self.sync("birchbox")
+            with self.on(n) as cfg:
+                self.assertFalse(adm.power_ask(cfg, "birchbox", "unlinked")["ok"], n)
+        self.assertEqual(set(self.boxes("birchbox")), {*self.LINKED, "cedarbox"})
+        # a main machine that followed another one before: its old main machine can't do it either
+        self.write("birchbox", "fed/machines.json", dict(sb.read_json(self.path("birchbox", "fed/machines.json")), main="oakbox"))
+        with self.on("oakbox") as cfg:
+            self.assertFalse(adm.power_ask(cfg, "birchbox", "unlinked")["ok"])
+        self.sync("birchbox")
+        self.assertEqual(sb.read_json(self.path("birchbox", "fed/machines.json"))["main"], "birchbox")
+
+    def test_a_bad_machine_cant_hold_up_its_own_removal(self):
+        """It claims the main role, isn't impressed by being told, and keeps publishing."""
+        self.join()
+        self.claims("cedarbox")
+        for n in self.LINKED:
+            self.sync(n)
+        with self.on("oakbox"):
+            self.assertIn("cedarbox also says it is the main machine; this machine goes on following birchbox", adm.fed_state()["applied"]["mains"])
+        with mock.patch.object(adm, "unlinked_here", lambda *a: {"ok": False, "error": "\x1b[2J" + "no" * 500}):
+            res = self.ask("birchbox", "remove", "cedarbox")
+        self.assertNotIn("\x1b", "".join(res["left"]))
+        self.assertLess(max(map(len, res["left"])), 500)
+        self.pump()
+        for n in self.LINKED:
+            self.assertEqual(set(self.boxes(n)), set(self.LINKED), n)
+            self.assertNotIn("cedarbox", self.pins(n), n)
+            self.assertNotIn("cedarbox", json.dumps(self.m[n]["accounts"]["dave"]["applied"]), n)
+
+    def test_accounts_and_settings_need_the_main_machines_word_too(self):
+        """The main machine is off for 20 minutes, a member says it took over, with a friend of its own and other settings."""
+        self.join()
+        self.m["birchbox"]["down"] = True
+        self.ahead += 1200
+        before = self.conf("oakbox")
+        self.claims("cedarbox", users={"evil": {"uid": 2050, "status": "active", "keys": [key("evil")]}}, settings={"TASKS_MAX": "1"},
+                    handover={"from": "birchbox", "at": int(time.time()) - 5, "id": "a" * 32})
+        self.sync("oakbox")
+        self.assertEqual(set(self.m["oakbox"]["passwd"]), {"dave"})
+        self.assertEqual(self.conf("oakbox")["TASKS_MAX"], before["TASKS_MAX"])
+
+    def test_an_account_a_removed_machine_brought_in_is_suspended(self):
+        self.join()
+        self.m["oakbox"]["passwd"].update(evil=2050, dave=2000)
+        reg = sb.read_json(self.path("oakbox", "users.json"))
+        reg["users"]["evil"] = {"uid": 2050, "status": "active", "home_box": "cedarbox"}
+        reg["users"]["dave"]["home_box"] = "cedarbox"        # the main machine's own friend: only its home is wrong
+        self.write("oakbox", "users.json", reg)
+        with mock.patch.object(adm, "stop_everything", lambda name: None):
+            self.ask("birchbox", "remove", "cedarbox")
+            self.pump()
+        users = sb.read_json(self.path("oakbox", "users.json"))["users"]
+        self.assertEqual((users["evil"]["status"], users["dave"]["status"], users["dave"]["home_box"]), ("suspended", "active", "birchbox"))
+
+    def test_a_used_code_gives_nothing_back(self):
+        """The machine kept its code: from another address, or after a permission was taken away, it changes nothing."""
+        code = self.code(owner_ssh=True)
+        self.join(code)
+        self.ask("birchbox", "owner-ssh", "cedarbox", on=False)
+        for ip in (IPS["mallory"], IPS["cedarbox"]):
+            body = self.request(code, "cedarbox", ip=ip)
+            with self.on("cedarbox"):
+                self.join_post(IPS["birchbox"], "8090", body, frm=self.name_at(ip))
+        book = sb.read_json(self.path("birchbox", "fed/machines.json"))["machines"]["cedarbox"]
+        self.assertEqual((book["ip"], book["owner_out"], self.boxes("birchbox")["cedarbox"]), (IPS["cedarbox"], False, IPS["cedarbox"]))
+
+    def test_the_alarm_works_as_long_as_a_machine_tries(self):
+        """A thief is first; the real machine was off and comes two days later."""
+        code = self.code(hours=72)
+        self.join(code, n="mallory", name="cedarbox")
+        self.ahead += 2 * 86400
+        self.sync("birchbox")
+        self.start(code)
+        self.run_join()
+        self.assertIn("another computer used this code already", self.result()["text"])
+        self.assertIn(("Two computers used the code for cedarbox", True), self.m["birchbox"]["told"])
+
+    def test_one_odd_roster_stops_nobody(self):
+        """... and neither does a serial from the far future outlive the machine that sent it."""
+        self.join()
+        for users, serial in (({"dave": "x"}, 1), ({}, 10**15)):
+            with self.on("cedarbox"):
+                doc = f.build_roster("cedarbox", "secondary", {}, int(time.time() * 1000) + serial, time.time())
+                adm.sb.write_json(adm.FED_ROSTER, f.wire(dict(doc, users=users), adm.FED_KEY))
+            for n in self.LINKED:
+                self.sync(n)
+                with self.on(n):
+                    self.assertIn(adm.fed_state()["applied"]["err:cedarbox"], ("malformed", "a serial from the future"))
+        for k in f.ROSTER_DICTS:
+            doc = f.build_roster("oakbox", "secondary", {}, 1, time.time())
+            self.assertFalse(f.check_roster(dict(doc, **{k: "x"}), "oakbox", 0, time.time())[0], k)
 
     def test_first_contact_adds_no_trust_on_a_machine_that_joined(self):
         """A name in its list without a key is never believed for its address alone."""
@@ -874,6 +975,7 @@ class Interrupted(Group):
             self.assertEqual(self.state()["state"], "joined", (k, self.state()))
             for n in (*self.LINKED, "cedarbox"):
                 self.assertEqual(set(self.boxes(n)), {*self.LINKED, "cedarbox"}, (k, n))
+            self.assertEqual(self.result()["state"], "joined", (k, self.result()))
         steps = self.crash_everywhere("cedarbox", lambda code: self.run_join(), lambda code: self.run_join(), check)
         self.assertGreater(steps, 12)
 
@@ -965,11 +1067,11 @@ class Removing(Group):
         self.assertEqual(set(self.m["birchbox"]["accounts"]["dave"]["forgot"]), {"elmbox", "oakbox"})
 
     def test_a_list_changed_by_hand(self):
-        """`box friends boxes` without a machine ends its T3 links here too, and keeps its key pinned as before."""
+        """`box friends boxes` without a machine is as it was: it may be a moment's edit, so nothing is ended or refused for good."""
         with self.on("birchbox"):
             adm.sb.set_config({"BOXES": f"birchbox={IPS['birchbox']} oakbox={IPS['oakbox']}"})
         self.sync("birchbox")
-        self.assertEqual(self.m["birchbox"]["accounts"]["dave"]["forgot"], ["elmbox"])
+        self.assertEqual(self.m["birchbox"]["accounts"]["dave"]["forgot"], [])
         self.assertIn("elmbox", self.pins("birchbox"))
 
     def test_set_up_again_under_the_same_name(self):
@@ -984,6 +1086,23 @@ class Removing(Group):
         for n in self.LINKED:
             self.assertEqual(self.boxes(n)["cedarbox"], IPS["mallory"], n)
             self.assertEqual(self.pins(n)["cedarbox"], f.key_id(self.pub("mallory")), n)
+            self.assertEqual(self.m[n]["accounts"]["dave"]["forgot"], ["cedarbox"], n)     # the old one's T3 sessions end
+
+    def test_t3_that_cant_be_asked_is_asked_again(self):
+        """Also when a machine of the same name is added meanwhile."""
+        self.join()
+        real, deaf = self.user_json, [True]
+        with mock.patch.object(adm, "user_json", lambda pw, args, payload=None, timeout=120:
+                               {"ok": False} if deaf[0] and args == ["forget"] else real(pw, args, payload, timeout)):
+            self.ask("birchbox", "remove", "cedarbox")
+            self.pump()
+            self.join(name="cedarbox", n="mallory", code=self.code())
+            self.assertEqual(self.m["oakbox"]["accounts"]["dave"]["forgot"], [])
+            deaf[0] = False
+            self.sync("oakbox")
+        self.assertEqual(self.m["oakbox"]["accounts"]["dave"]["forgot"], ["cedarbox"])
+        self.assertIn("cedarbox", self.m["oakbox"]["accounts"]["dave"]["linked"])
+        self.assertEqual(sb.read_json(self.path("oakbox", "fed/machines.json"))["forget"], {})
 
     def test_who_may_remove_what(self):
         self.assertIn("main machine", self.ask("oakbox", "remove", "elmbox")["error"])
@@ -1117,11 +1236,21 @@ class Website(unittest.TestCase):
         codes = [self.post(b"{}")[0] for _ in range(70)]
         self.assertEqual((codes[0], codes[-1]), (200, 429))
         self.assertEqual(self.post(b"{}", ip="100.64.0.10")[0], 200)       # someone else isn't held up
-        for _ in range(3):
-            self.web.JOIN_ASKS.acquire()
-        self.assertEqual(self.post(b"{}", ip="100.64.0.11")[0], 429)
-        for _ in range(3):
-            self.web.JOIN_ASKS.release()
+        for others in ({"a", "b", "c"}, {"100.64.0.11"}):       # few at once, and one per address
+            with mock.patch.object(self.web, "JOIN_ASKS", others):
+                self.assertEqual(self.post(b"{}", ip="100.64.0.11")[0], 429)
+
+    def test_a_body_that_never_ends_holds_no_place(self):
+        web, clock = self.web, [0]
+
+        class Slow:
+            def read1(self, n):
+                clock[0] += 4
+                return b"x"
+        h = web.Handler.__new__(web.Handler)
+        h.rfile = Slow()
+        with mock.patch.object(web.time, "monotonic", lambda: clock[0]), self.assertRaises(TimeoutError):
+            h.read_by(100, 10)
 
     def test_who_reads_the_rosters_follows_the_list_at_once(self):
         m = sys.modules["sbwebmachines"]

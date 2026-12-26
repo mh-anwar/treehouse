@@ -323,12 +323,12 @@ def fed_forget_peer(name, ip):
         envs, sessions = (json.loads(t3(*a) or "null") for a in (("environment", "list", "--json"), ("auth", "session", "list", "--json")))
         if not isinstance(envs, list) or not isinstance(sessions, list):
             return {"ok": False, "error": "T3 didn't answer"}
-        hosts = {ip, ts_dns_name(ip)} - {""}
+        hosts = {ip, ts_dns_name(ip) if ip else ""} - {""}
         old = [str(e.get("environmentId")) for e in envs if isinstance(e, dict)
                and any(sbconnect.url_host(u) in hosts for u in e.get("urls") or [])]
         opened = [str(s.get("sessionId")) for s in sessions if isinstance(s, dict) and isinstance(s.get("client"), dict)
                   and (s["client"].get("label") == link_label(name)
-                       or str(s["client"].get("ipAddress") or "").removeprefix("::ffff:") == ip)]
+                       or ip and str(s["client"].get("ipAddress") or "").removeprefix("::ffff:") == ip)]
         ok = all([t3("environment", "unlink", x) is not None for x in old] + [t3("auth", "session", "revoke", x) is not None for x in opened])
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return {"ok": False, "error": "T3 didn't answer"}
@@ -394,7 +394,7 @@ def cmd_fed_user(a):
         print(json.dumps({"ok": True, "notes": notes, "away": sorted(p for p, v in peers.items() if not v.get("ssh")), "t3_failed": failed}))
     elif a.action == "forget":
         name, ip = str(req.get("name") or ""), str(req.get("ip") or "")
-        print(json.dumps(fed_forget_peer(name, ip) if sb.BOX_NAME_RE.fullmatch(name) and sb.BOX_IP_RE.fullmatch(ip) else
+        print(json.dumps(fed_forget_peer(name, ip) if sb.BOX_NAME_RE.fullmatch(name) and (not ip or sb.BOX_IP_RE.fullmatch(ip)) else
                          {"ok": False, "error": "bad request"}))
     else:
         print(json.dumps({"ok": False, "error": "unknown action"}))

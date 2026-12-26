@@ -135,7 +135,8 @@ pkgs.testers.runNixOSTest {
         for m in (birchbox, oakbox, cedarbox):
             m.wait_until_succeeds("grep -q '^BOXES=.*cedarbox=100.64.0.9' /etc/sharedbox/sharedbox.conf", timeout=300)
         assert trusted(cedarbox) == set(before) and "cedarbox" in trusted(oakbox)
-        assert "missing" not in box(birchbox, "machines check oakbox")[1].replace("elmbox is off", ""), box(birchbox, "machines check oakbox")
+        code, out = box(birchbox, "machines check oakbox")      # and nothing else is
+        assert code == 3 and out.count("Missing:") == 1 and "elmbox is off" in out, (code, out)
 
     with subtest("accounts, and SSH between the machines"):
         cedarbox.wait_until_succeeds("id dave", timeout=300)

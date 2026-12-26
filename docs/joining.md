@@ -34,7 +34,7 @@ page is about.
 ### What a new machine gets
 
 Friends' accounts, shared settings, keys, T3 links, Nix builders and wake addresses come through the federation that was there
-already. New is the owner account's SSH: the machines from before can sign in on the new one as the owner account (its T3 links and agent
+already (docs/multibox.md). New is the owner account's SSH: the machines from before can sign in on the new one as the owner account (its T3 links and agent
 balancing need that). The other direction is off unless it was asked for (`--owner-ssh`, a checkbox on the dashboard, later
 `box machines owner-ssh cedarbox on`), because on most installs that account is root. Between two machines that were linked before,
 nothing changes.
@@ -43,10 +43,15 @@ nothing changes.
 
 On the main machine: out of `BOXES`, its key out of `allowed_signers`, the key's fingerprint into `removed`. The others do the same
 from the signed list. On each machine every account loses the removed machine's keys, SSH names and T3 links, T3 sessions which
-that machine opened there are ended, and its backups are no longer accepted (the ones it sent are kept). The removed machine is told,
-when it is on, and then stands alone: no list, no trusted keys, its own main machine. Its accounts and files stay.
+that machine opened there are ended, and its backups are no longer accepted (the ones it sent are kept, its password is replaced).
+Accounts that were copied *from* it are suspended, unless they are the main machine's own friends. What can't be done at once (T3 doesn't
+answer) is written down with the machine's key and tried at every sync for a week, also when a new machine has its name by then. The
+removed machine is told, when it is on, and then stands alone: no list, no trusted keys, its own main machine. Its accounts and files stay.
 
-The result names what removing can't take back: the Tailscale device, sign-ins copied to it (GitHub, Claude), backups others keep
+A list edited by hand (`box friends boxes`) does none of this: the machine is no longer asked or listened to, as before.
+
+The result names what removing can't take back: the Tailscale device, sign-ins copied to it (GitHub, Claude), what someone who controlled it
+left in friends' accounts elsewhere while it was linked (root there can sign in as them), the Successor rule's referee, backups others keep
 there, and keys someone wrote by hand into the owner account's `authorized_keys`. Those are named, never deleted: the removed machine is the
 one that says which keys are its own, and it could name the owner account's laptop.
 
@@ -58,6 +63,16 @@ the new machine joins, not before.
 Each change is written down before it is made and can be repeated (`joins_settle`, `join_take`). The tests stop the machines before
 every single lasting change, in a join and in a removal; afterwards the next sync finishes it. To undo a join: `box machines cancel`
 while the code is unused, `box machines remove` afterwards.
+
+## Whom a machine follows
+
+Each secondary remembers the main machine it follows (`main` in `fed/machines.json`, from the code's answer, or from the first sync after
+the update). Accounts, shared settings, the referee and the list all come from that one (`sbjoin.main_of`):
+
+- While it says it is the main machine, others who say so too change nothing; that is logged and shown.
+- Another one is followed only when the remembered one's own signed roster says it handed the role over.
+- When the old main machine is gone for good and can't say so: `box machines follow NEWMAIN` on each machine.
+- The main machine follows nobody. `unlinked`, the request that makes a machine stand alone, counts only from the machine it follows.
 
 ## The proof
 
@@ -81,17 +96,17 @@ offline, and it needs no cryptography that Python's standard library doesn't hav
 | Who, with what | What happens |
 |---|---|
 | A tailnet device that takes the planned name or address | Nothing: without the code's proof every request gets the same "not accepted". While no code is waiting, `/api/peer/join` is a 404. |
-| Guessing codes | 95 bits. 60 requests in 10 minutes per address and 3 at once reach root, so guessing can't hold up other work. Wrong tries are counted and shown. They don't end the code: then anyone could stop a join. |
+| Guessing codes, or keeping the door busy | 95 bits. 60 requests in 10 minutes and one at a time per address, 3 at once in all reach root, and only complete ones (10 seconds for the body). Wrong tries are counted and shown. They don't end the code: then anyone could stop a join. |
 | Asking which names are expected | An unknown name and a wrong code get the same answer. |
 | A recorded request, sent again | The address in it must be the sender's, so it fails from anywhere else. From the same address it changes nothing. |
 | A request changed on the way | The proof covers every byte, and the signature the key. |
 | Someone who answers in the main machine's place | They can't make the answer's proof. The new machine believes nothing, changes nothing and keeps trying; what they saw doesn't help them. |
 | Someone who reads the main machine's files or a backup | They find the verifier: not enough to join. With it they could answer a new machine in the main one's place while that code is open; the file is root only. |
-| **A stolen stick or code** | Whoever proves it first joins, under the planned name. This is the real risk, so: it works once, for hours, and is visible while open; the owner account is told when a machine joined; when a second computer proves the same code, it is refused and the owner account is told at once, with both addresses. `box machines remove` then puts the first one out everywhere. A stick with a code also holds a Tailscale key, so make both short-lived. |
+| **A stolen stick or code** | Whoever proves it first joins, under the planned name. This is the real risk, so: it works once, for hours, and is visible while open; the owner account is told when a machine joined; when a second computer proves the same code, it is refused and the owner account is told at once, with both addresses (for as long as any machine could still be trying it: 6 days). `box machines remove` then puts the first one out everywhere. A stick with a code also holds a Tailscale key, so make both short-lived. |
 | Two computers at the same moment | One lock: exactly one gets in. |
 | A friend's account on a linked machine | It can't make codes (the owner account only, checked by root from the request file's owner), and a request from a linked machine's address, or the main machine's own, is refused even with the code. |
 | A new machine that registers someone else's key | The request must be signed with that key, and keys already in use are refused. |
-| **A new machine that turns bad** | It is a member, with what members can do. It can't bring in others: a machine takes the list only from the main machine it already follows, and moves to another only when the followed one says in its own signed roster that it handed the role over. "I am the main machine now" isn't enough, also when the main one has been off for days. It gets no owner-account sign-in elsewhere unless that was chosen. |
+| **A new machine that turns bad** | It is a member, with what members can do. It can't bring in others, add accounts, change settings, dissolve the group or stop its own removal by calling itself the main machine, also when the real one has been off for days ("Whom a machine follows"). A roster of the wrong shape is ignored as a whole. Its used code changes nothing any more. It gets no owner-account sign-in elsewhere unless that was chosen. |
 | A renamed machine, or one with another name than planned | Names in the list belong to keys and addresses, not to host names, so renaming a linked one changes nothing. A code only works for its planned name. |
 | The main role moves during a join | The hand-over is refused while a code is open or the new main machine doesn't know the new one yet. If it moves anyway, the old main machine says no for good and the new machine stops. |
 | The main machine is gone for good | The others keep their list and take no changes until the owner account says on each: `box machines follow NEWMAIN`. |
@@ -107,6 +122,8 @@ that way. The list has at most 32 machines and remembers 64 removed keys.
 
 The new roster fields are ignored by older versions, and a roster without them changes nothing. Machines linked by hand have `at: 0` in the
 list, and only a machine that joined with a code takes those over: existing groups keep exactly the list they have, also where two
-machines' lists differ. A secondary that hasn't been updated can't take a new machine over by itself; it shows up as missing, with
+machines' lists differ. One thing is stricter for them too: after the first sync, a secondary no longer follows another main machine on that
+machine's word alone. A planned hand-over isn't affected; when the old main machine is turned off for good before the others heard
+from it, they wait for it or for `box machines follow`. A secondary that hasn't been updated can't take a new machine over by itself; it shows up as missing, with
 what to do, and catches up after its update. The code needs the new version on the main machine and on the new one.
 `treehouse-setup --join NAME` and `box friends boxes` work as before.

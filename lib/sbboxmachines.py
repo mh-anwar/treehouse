@@ -433,7 +433,7 @@ def machines_main(a):
             ov = admin_request({"action": "machines", "op": "list"}, 60)
             if name in (ov.get("watched") or []) and ov.get("waiting") != name:  # stop asking about an earlier one
                 lost = (f"This machine stops asking {name} about the hand-over given up earlier. If {name} took over, "
-                        "two machines will say they are the main one, the others follow neither, and nothing fixes "
+                        "two machines will say they are the main one, the others stay with the one they know, and nothing fixes "
                         "it automatically.")
             if not a.yes:
                 if a.json or not sys.stdin.isatty():

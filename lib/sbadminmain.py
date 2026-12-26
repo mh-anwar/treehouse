@@ -815,7 +815,7 @@ def machines_abandon(cfg, by, force=False, name=""):
                 sb.log_event("main_handover_abandoned_forgotten", by, to=name)
                 return {"ok": True, "message": f"This machine no longer asks {name} about the hand-over given up "
                                                f"earlier. If {name} took over after all, two machines say they are "
-                                               "the main one, and the others follow neither."}
+                                               "the main one, and the others stay with the one they know."}
             return {"ok": False, "error": "No hand-over is waiting here."}
         if hs.get("stepping"):
             return {"ok": False, "error": f"{hs.get('to')} took over; this machine is finishing stepping down."}
@@ -935,7 +935,7 @@ def machines_overview(cfg):
     every = sorted(set(mains) | ({me} if my_role == "primary" else set()))
     warn = ""
     if len(every) > 1:
-        warn = (f"{' and '.join(every)} all say they are the main machine. The other machines follow none of them "
+        warn = (f"{' and '.join(every)} all say they are the main machine. The other machines go on following the one they know "
                 "until one hands over (box machines main NAME on it) or is set back to a secondary.")
     pending = ""
     if hs.get("pending"):

@@ -330,15 +330,35 @@ def plan(lst, boxes, pins, me, frm, everything=False):
 
 
 def follows(pin, me, doc, docs, handover):
-    """May this machine take the machine list from `doc` (the roster of the one main machine it sees)? Stricter than for accounts:
-    `pin` is the machine it took the list from before. Another one counts only when the pinned machine itself says, in its own
-    signed roster, that it handed the main role over (or this machine was the main one and handed it over)."""
+    """May this machine, which followed `pin` as the main machine so far, follow the one whose roster is `doc`? Only when `pin` itself
+    says, in its own signed roster, that it handed the main role over (or this machine was the main one and handed it over).
+    What the other one says about itself never counts: any linked machine can say it."""
     box = doc.get("box")
     if not pin or pin == box:
         return True
-    if pin == me:
-        return bool(handover.get("done")) and handover.get("to") == box
+    if pin == me:       # its role set by hand, without a hand-over: as if it never followed anyone
+        return not handover.get("done") or handover.get("to") == box
     return sbfed.handed_over(pin, doc, (docs or {}).get(pin), peers=docs)
+
+
+def main_of(pin, me, docs, handover, now):
+    """(the machine this secondary follows, or "", what is wrong about it in words). For accounts, settings and the list alike. While
+    the one it followed so far says it is the main machine, others who say so too change nothing: otherwise any linked machine
+    could stop the rest from hearing the main one, its own removal included."""
+    claims = sorted(p for p, d in docs.items() if isinstance(d, dict) and d.get("role") == "primary" and sbfed.fresh(d, now))
+    if pin and pin != me and pin in claims:
+        rest = [p for p in claims if p != pin]
+        return pin, (f"{' and '.join(rest)} also {'says it is' if len(rest) == 1 else 'say they are'} the main machine; this machine "
+                     f"goes on following {pin}") if rest else ""
+    mains = sbfed.primaries(docs, now)
+    if len(mains) > 1:
+        return "", f"{' and '.join(mains)} all say they are the main machine: following none of them"
+    if not mains:
+        return "", ""
+    if follows(pin, me, docs[mains[0]], docs, handover):
+        return mains[0], ""
+    return "", (f"{mains[0]} says it is the main machine, but {pin} hasn't said so: nothing is taken from it (box machines follow {mains[0]} "
+                "here accepts it, when the old one is gone for good)")
 
 
 def owner_may(frm, to, machines):
@@ -366,10 +386,18 @@ def clean_links(d):
             if NAME_RE.fullmatch(str(n)) and isinstance(v, dict) and PRINT_RE.fullmatch(str(v.get("key")))}
 
 
+def clean_from(d):
+    """A roster's `list_from`: whom that machine follows, and why it couldn't take something over. Short plain text: people and
+    agents read it on the main machine."""
+    d = d if isinstance(d, dict) else {}
+    main, why = str(d.get("main") or ""), str(d.get("why") or "")
+    return {"main": main if NAME_RE.fullmatch(main) else "", "why": re.sub(r"[^\x20-\x7e]", "", why)[:200]}
+
+
 def one_way(a, b, doc, key, main):
     """What keeps machine `a` (its roster doc) from working with `b` (whose key is `key`): a gap, or None."""
     links = clean_links(doc.get("links"))
-    lf = doc.get("list_from") if isinstance(doc.get("list_from"), dict) else {}
+    lf = clean_from(doc.get("list_from"))
     if links is None:
         return gap("old", a, f"{a} runs an older treehouse that can't link with {b} by itself.",
                    f"Update treehouse on {a}: box friends update there.")
@@ -392,13 +420,16 @@ def gap(what, machine, text, fix="", off=False):
     return {"what": what, "machine": machine, "text": text, "fix": fix, "waits_for_machine": off}
 
 
-def gaps(name, me, boxes, pins, my_key, my_doc, docs, now):
+def gaps(name, me, boxes, pins, my_key, my_doc, docs, now, online=None):
     """Everything still missing between `name` and the other machines, as the main machine `me` sees it. Empty = complete.
-    my_doc: this machine's own newest roster; docs: the others'."""
+    my_doc: this machine's own newest roster; docs: the others'; online: the machines Tailscale sees now (None: not known, then a
+    machine counts as off once its roster is OFF_S old)."""
+    def away(n):
+        return online is not None and n not in online or now - int((docs.get(n) or {}).get("ts") or 0) > OFF_S
     d = docs.get(name)
     if not isinstance(d, dict) or not pins.get(name):
         return [gap("roster", name, f"{name} hasn't reported to {me} yet.")]
-    if now - int(d.get("ts") or 0) > OFF_S:
+    if away(name):
         return [gap("off", name, f"{name} is off or doesn't answer.", off=True)]
     out = []
     mine = {n: u for n, u in (my_doc.get("users") or {}).items() if u.get("status") == "active" and u.get("home") == me}
@@ -415,7 +446,7 @@ def gaps(name, me, boxes, pins, my_key, my_doc, docs, now):
         if peer == name:
             continue
         doc, key = (my_doc, my_key) if peer == me else (docs.get(peer), pins.get(peer))
-        if peer != me and (not isinstance(doc, dict) or now - int(doc.get("ts") or 0) > OFF_S):
+        if peer != me and (not isinstance(doc, dict) or away(peer)):
             out.append(gap("off", peer, f"{peer} is off or doesn't answer. It links with {name} by itself when it is back.", off=True))
         elif not key:
             out.append(gap("key", peer, f"{me} doesn't know {peer}'s key yet, so {name} can't trust it."))

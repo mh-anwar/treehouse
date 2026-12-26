@@ -626,7 +626,8 @@ NAME` (`box machines main NAME` for the owner), run on the primary:
    roster is no newer than `at`, so a rogue `from` claim can't hide a live primary. `plan_accounts` gets the peers'
    rosters and turns a copy whose `home_box` is the old primary into a `rehome` (registry and passwd comment) only
    when the old primary's own roster says it handed the role to the upstream primary (ids must match). Two primaries
-   that neither supersedes: no secondary follows either; fed-sync logs it once, `fed-status` and `box machines`
+   that neither supersedes: a secondary goes on following the one it followed before, or neither when it knows none (docs/joining.md,
+   "Whom a machine follows"); fed-sync logs it once, `fed-status` and `box machines`
    show it.
 Undo: `box machines main OLD` on NAME. Restoring the `handover-backup-*` files by hand only changes one machine;
 every third machine's copies already point at NAME and won't move back.

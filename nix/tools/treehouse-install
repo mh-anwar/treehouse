@@ -450,7 +450,9 @@ def treehouse_source():
 # ---------- joining the other machines with a code (lib/sbjoin.py) ----------
 def join_module():
     """treehouse's lib/sbjoin.py: beside the installer on the stick, or a treehouse machine's own."""
-    sys.path.insert(0, os.environ.get("TREEHOUSE_LIB") or "/usr/lib/sharedbox")
+    lib = os.environ.get("TREEHOUSE_LIB") or "/usr/lib/sharedbox"
+    if lib not in sys.path:
+        sys.path.append(lib)
     import sbjoin
     return sbjoin
 

@@ -267,6 +267,10 @@ def encode(doc):
     return json.dumps(doc, sort_keys=True, separators=(",", ":")).encode()
 
 
+ROSTER_DICTS = ("handover", "holds", "links", "list", "list_from", "maintenance", "maintenance_for", "nix", "owner_ssh", "power", "record",
+                "recovery", "settings", "witness")
+
+
 def check_roster(doc, peer, last_serial, now):
     """(ok, why). ok=False: ignore it entirely (keep the last good one)."""
     if not isinstance(doc, dict) or doc.get("v") != 1:
@@ -281,9 +285,13 @@ def check_roster(doc, peer, last_serial, now):
         return False, "older than one already seen (replay?)"
     if doc["ts"] > now + SKEW:
         return False, "from the future (clock?)"
+    if doc["serial"] > (now + SKEW) * 1000:      # milliseconds: a huge one would lock out every later roster of that name
+        return False, "a serial from the future"
     if not isinstance(doc.get("users"), dict):
         return False, "no users"
-    return True, ""
+    ok = all(isinstance(u, dict) and isinstance(u.get("keys") or [], list) and isinstance(u.get("limits") or {}, dict) for u in doc["users"].values()) \
+        and all(isinstance(doc[k], (dict, type(None))) for k in ROSTER_DICTS if k in doc)
+    return (True, "") if ok else (False, "malformed")     # one machine's odd roster must not stop the others' syncs
 
 
 def fresh(doc, now):

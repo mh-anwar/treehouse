@@ -52,7 +52,7 @@ FLASH = {}  # id -> (time, who id, result): a button's outcome shown on the GET 
 ALLOWED_HOSTS = set()  # Host header values we answer to (DNS rebinding guard), filled in main()
 GATE_SOCK = os.environ.get("SHAREDBOX_WEB_SOCK", "/run/sharedbox-web/gate.sock")
 rate = {}       # ip or "what:who" -> deque[ts] of join posts and the gate's limited requests
-JOIN_ASKS = threading.BoundedSemaphore(3)  # new machines' requests at root at once: strangers can't fill its queue
+JOIN_ASKS, JOIN_ASKS_LOCK = set(), threading.Lock()  # addresses whose join request is at root now
 portal_rate = {}  # tailscale id -> deque[ts] of portal posts
 portal_poll = {}  # tailscale id -> last automatic login check
 
@@ -268,6 +268,21 @@ class Handler(BaseHTTPRequestHandler):
                                "ip": ip}, wait=60)
         self.send(200, json.dumps(res), "application/json")
 
+    def read_by(self, n, seconds):
+        """The body, whole within `seconds`: a client that sends a byte now and then is cut off."""
+        end, data = time.monotonic() + seconds, b""
+        while len(data) < n:
+            left = end - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("too slow")
+            if getattr(self, "connection", None):
+                self.connection.settimeout(left)
+            part = self.rfile.read1(n - len(data))
+            if not part:
+                break
+            data += part
+        return data
+
     def peer_join(self):
         """A new machine asks to be linked (lib/sbjoin.py). It isn't in BOXES yet, so any device on the tailnet reaches this: while
         no code is waiting it doesn't exist, and otherwise root checks the proof. This process learns nothing it could join with."""
@@ -277,16 +292,22 @@ class Handler(BaseHTTPRequestHandler):
         n = self.body_size()
         if not 0 <= n <= 32768:
             return self.send(413, '{"error": "too large"}', "application/json")
-        if over_limit(rate, "join:" + ip, 60) or not JOIN_ASKS.acquire(blocking=False):
+        try:
+            wire = json.loads(self.read_by(n, 10) or b"{}")
+            wire = {k: str(wire.get(k) or "")[:16384] for k in ("doc", "proof", "sig")}
+        except (ValueError, AttributeError, OSError):
+            return self.send(400, '{"error": "bad request"}', "application/json")
+        with JOIN_ASKS_LOCK:       # one at a time per address, few at once in all: strangers can't fill root's queue
+            busy = ip in JOIN_ASKS or len(JOIN_ASKS) >= 3 or over_limit(rate, "join:" + ip, 60)
+            if not busy:
+                JOIN_ASKS.add(ip)
+        if busy:
             return self.send(429, '{"error": "too many tries"}', "application/json")
         try:
-            wire = json.loads(self.rfile.read(n) or b"{}")
-            wire = {k: str(wire.get(k) or "")[:16384] for k in ("doc", "proof", "sig")}
             res = core.spool_call({"action": "peer-join", "wire": wire, "ip": ip}, wait=60)
-        except (ValueError, AttributeError):
-            return self.send(400, '{"error": "bad request"}', "application/json")
         finally:
-            JOIN_ASKS.release()
+            with JOIN_ASKS_LOCK:
+                JOIN_ASKS.discard(ip)
         self.send(200, json.dumps(res.get("answer") or {"error": "not accepted"}), "application/json")
 
     def do_POST(self):

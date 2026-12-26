@@ -23,7 +23,7 @@ from sbadminsuccessor import follow_witness, witness_offer
 from sbadminmain import (
     fed_finish_handover, fed_lock, fed_watch_abandoned, handover_abandoned, handover_recover, roster_handover)
 from sbadminjoin import (
-    fed_alone, forget_gone, joins_publish, joins_settle, list_follow, list_for_roster, machine_key, nudge, others_of, owner_access, owner_offer,
+    fed_alone, forget_gone, forget_waiting, i_am_main, main_followed, joins_publish, joins_settle, list_follow, list_for_roster, machine_key, nudge, owner_access, owner_offer,
     sync_again, sync_asked_since, sync_pace)
 
 
@@ -84,13 +84,10 @@ def fed_accounts(cfg, friends):
     return out
 
 
-def fed_forget(cfg, st, boxes, me):
-    """Machines that left the list, and what the accounts here still have of them."""
+def fed_forget(cfg, st, boxes):
+    """Machines that were removed, and what the accounts here still have of them."""
     friends = sb.friend_users()
-    if isinstance(st.get("known"), dict) and any(n not in boxes for n in st["known"]) or st.get("forget"):
-        forget_gone(st, boxes, me, fed_accounts(cfg, friends))
-    else:
-        st["known"] = others_of(boxes, me)
+    forget_gone(st, fed_accounts(cfg, friends))
     if len(boxes) < 2 and any(k.startswith("keys:") for k in st["applied"]):
         fed_alone(cfg, st, friends)
 
@@ -123,8 +120,8 @@ def fed_sync_once(cfg, a=None):
     if len(boxes) < 2 or not os.path.exists(FED_KEY):
         if os.path.exists(FED_STATE):
             st = fed_state()
-            if st.get("known") or st.get("forget") or st["docs"] or st["applied"]:      # the last other machine left
-                fed_forget(cfg, st, boxes, fed_me(cfg))
+            if st["docs"] or st["applied"] or forget_waiting():      # the last other machine left
+                fed_forget(cfg, st, boxes)
                 st["docs"] = {}
                 sb.write_json(FED_STATE, st, mode=0o600)
         # one machine, or federation not set up (fed-init): only this machine's own record
@@ -147,8 +144,10 @@ def fed_sync_once(cfg, a=None):
         print(f"fed-sync: this machine ({me}) isn't in BOXES", file=sys.stderr)
         return
     st = fed_state()
+    if my_role == "primary":
+        i_am_main(me)
     fed_autotrust(cfg, boxes, me, st)
-    fed_forget(cfg, st, boxes, me)
+    fed_forget(cfg, st, boxes)
     friends = sb.friend_users()
     # 1. this box's roster: each account's box-to-box key (made on first use) and, on its home box, the
     #    keys the user added themselves (their laptop)
@@ -259,7 +258,7 @@ def fed_sync_once(cfg, a=None):
         return
     if boxes != before:
         fed_pull(cfg, st, {n: ip for n, ip in boxes.items() if before.get(n) != ip}, me, now)
-        fed_forget(cfg, st, boxes, me)
+        fed_forget(cfg, st, boxes)
     # a machine heard for the first time can read this one's roster too now: it may have tried in vain a moment ago
     nudge(cfg, [n for n in boxes if n != me and (n not in before and listed or n in st["docs"] and n not in heard)])
     # 3b. what this machine's links look like now goes out in its roster at once, and the main machine hears of a change
@@ -371,27 +370,25 @@ def nix_offer():
 
 
 def fed_follow(cfg, st, my_role, peers, now):
-    """Step 3 of fed-sync: a secondary copies the accounts of the one main machine. Two (or a main machine seeing
-    another): nobody is followed, logged once and shown by fed-status and `box machines`. True if it applied."""
-    mains = sbfed.primaries(peers, now)
-    clash = ""
-    if my_role == "primary" and mains:
-        clash = f"this machine and {' and '.join(mains)} all say they are the main machine"
-    elif len(mains) > 1:
-        clash = f"{' and '.join(mains)} all say they are the main machine: following none of them"
+    """Step 3 of fed-sync: a secondary copies the accounts of the one main machine it follows (sbjoin.main_of). What is wrong about
+    that (another one says it is the main machine too) is logged once and shown by fed-status and `box machines`. True if it
+    applied."""
+    main, clash = main_followed(peers, now) if my_role == "secondary" else ("", "")
+    if my_role == "primary" and sbfed.primaries(peers, now):
+        clash = f"this machine and {' and '.join(sbfed.primaries(peers, now))} all say they are the main machine"
     if st["applied"].get("mains", "") != clash:
         st["applied"]["mains"] = clash
         if clash:
             fed_log(st, clash)
-    if my_role == "secondary" and len(mains) == 1:
-        fed_apply_accounts(cfg, st, peers[mains[0]], peers)
+    if main:
+        fed_apply_accounts(cfg, st, peers[main], peers)
         try:
-            fed_settings(cfg, st, peers[mains[0]], now)
+            fed_settings(cfg, st, peers[main], now)
         except Exception as e:  # noqa: BLE001 - never in the way of the accounts
             print(f"fed-sync: settings: {e!r}", file=sys.stderr)
         try:
-            if sbfed.fresh(peers[mains[0]], now):
-                for text in follow_witness(cfg, peers[mains[0]].get("witness")):
+            if sbfed.fresh(peers[main], now):
+                for text in follow_witness(cfg, peers[main].get("witness")):
                     fed_log(st, text)
         except Exception as e:  # noqa: BLE001
             print(f"fed-sync: witness: {e!r}", file=sys.stderr)

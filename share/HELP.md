@@ -586,7 +586,8 @@ spawn_agent) always run here; send their heavy commands elsewhere with `box run`
 Changing the main machine (owner only). One machine is the main one: invites and sign-ups happen there, it keeps
 the friends' full account records (with the emails the public site signs them in by), the group servers, the
 shared skills and open invites, and it alone runs the agent that fixes treehouse crashes. `box machines` (for the
-owner) ends with which machine is the main one, and warns when two say they are: then the others follow neither.
+owner) ends with which machine is the main one, and warns when two say they are: the others go on
+following the one they followed before.
 `box machines main NAME`, run on the main machine, moves the role to NAME:
 1. It checks that NAME answers, is a secondary that follows this machine, runs the same treehouse version
    (`--force` skips only this check) and already has a copy of every active friend's account, from this machine,
