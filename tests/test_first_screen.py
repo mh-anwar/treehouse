@@ -22,7 +22,7 @@ def load():
 
 
 screen = load()
-READY = {"setup": "done", "tools": "done", "tools_there": True, "missing": [], "updated_since": False, "tailscale": "Running", "link": "",
+READY = {"setup": "done", "tools": "done", "tools_there": True, "missing": [], "incomplete": False, "tailscale": "Running", "link": "",
          "online": True, "dashboard": True, "uptime": 300, "ready_before": False, "restart": {}, "restart_why": "", "old_version": False,
          "machine": "oakbox", "port": "8090"}
 
@@ -42,11 +42,12 @@ class Decided(unittest.TestCase):
             self.assertEqual(screen.decide({**READY, **change})[0], code, change)
 
     def test_ready_never_hides_what_is_missing(self):
-        for change in ({"tools": "failed"}, {"tools": "retry"}, {"missing": ["codex"]}, {"tools": "failed", "tools_there": False}):
+        for change in ({"tools": "retry", "incomplete": True}, {"missing": ["codex"]}, {"tools": "failed", "tools_there": False},
+                       {"tools": "waiting", "incomplete": True}):
             code, data, steps = screen.decide({**READY, **change})
             self.assertEqual((code, dict(steps)["Coding agents"]), ("TH-61", "missing"), change)
-        self.assertIn("by itself", screen.decide({**READY, "tools": "retry"})[1]["again"])
-        self.assertEqual(screen.decide({**READY, "tools": "failed", "updated_since": True})[0], "TH-60")    # a later update has it all
+        self.assertIn("by itself", screen.decide({**READY, "tools": "retry", "incomplete": True})[1]["again"])
+        self.assertEqual(screen.decide({**READY, "tools": "failed"})[0], "TH-60")    # a later update has it all
         self.assertEqual(screen.missing_tools({"agents": {"@openai/codex": {"current": None}, "t3": {"current": "1.0.0"}}}), ["codex"])
 
     def test_a_restart_says_why_first(self):

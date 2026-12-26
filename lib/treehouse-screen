@@ -21,6 +21,7 @@ import sbcommon as sb  # noqa: E402
 import sbdistro as distro  # noqa: E402
 import sbscreen  # noqa: E402
 
+TOOLS_RETRY = os.path.join(sb.STATE_DIR, "tools-retry")    # sharedbox-tools: a step of the first download failed
 STATE = "/run/treehouse/first-start.json"
 RESTART = "/run/treehouse/restart.json"
 ISSUE = "/run/issue.d/treehouse.issue"
@@ -39,7 +40,7 @@ def unit(name):
     """'running', 'retry' (systemd starts it again by itself), 'failed', 'done' or 'waiting' (not started yet)."""
     kv = dict(ln.partition("=")[::2] for ln in sh(["systemctl", "show", name, "-p", "ActiveState,SubState,Result,ConditionResult,"
                                                    "ExecMainExitTimestampMonotonic,Type"]).stdout.splitlines())
-    if kv.get("SubState") == "auto-restart":
+    if kv.get("SubState", "").startswith("auto-restart"):
         return "retry"
     if kv.get("ActiveState") in ("activating", "reloading"):
         return "running"
@@ -87,7 +88,7 @@ def gather():
     if not pending and time.time() - note.get("ts", 0) > 900:
         note = {}               # said long ago, and the machine is still up: that restart didn't happen
     return {"setup": unit("treehouse-setup.service"), "tools": unit("treehouse-tools-first.service"), "tools_there": bool(tools),
-            "missing": missing_tools(tools), "updated_since": bool((tools.get("last_update") or {}).get("ok")), "tailscale": ts, "link": link,
+            "missing": missing_tools(tools), "incomplete": os.path.exists(TOOLS_RETRY), "tailscale": ts, "link": link,
             "online": ts == "Running" or sh(["curl", "-sfI", "--max-time", "8", "-o", "/dev/null",
                                              "https://cache.nixos.org/nix-cache-info"]).returncode == 0,
             "dashboard": answers(cfg), "uptime": uptime(), "ready_before": os.path.exists(DONE),
@@ -100,8 +101,8 @@ def decide(f):
     """(code, data, steps) from the facts. The first thing that keeps the machine from being ready is what it says."""
     signed_in = f["tailscale"] == "Running"
     tools_run = f["tools"] == "running" or f["tools"] == "waiting" and not f["tools_there"]
-    # a nightly update that went through has everything the first download missed
-    tools_short = not tools_run and (f["missing"] or f["tools"] in ("failed", "retry") and not f["updated_since"])
+    # not the unit's last result: a nightly update that went through has everything the first download missed
+    tools_short = not tools_run and (f["missing"] or f["incomplete"] or not f["tools_there"])
     steps = [("Set up", {"failed": "failed", "done": "done"}.get(f["setup"], "now")),
              ("Internet", "done" if f["online"] else "missing"),
              ("Tailscale", "done" if signed_in else "your turn"),
