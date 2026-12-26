@@ -327,7 +327,7 @@ class Health(unittest.TestCase):
                     mock.patch.object(self.h, "problems", lambda *a: urgent), mock.patch.object(self.h, "deep_findings", lambda au: []), \
                     mock.patch.object(self.h, "cloudflare_usage", lambda cfg: []), mock.patch.object(self.h, "domain_problem", lambda cfg: []), \
                     mock.patch.object(self.h, "METRICS", "/nonexistent"), mock.patch.object(self.h.time, "sleep", slept.append), \
-                    mock.patch.object(self.h, "note_problems", lambda cfg, alerts, g, now, found: noted.append(found)):
+                    mock.patch.object(self.h, "note_problems", lambda cfg, alerts, g, now, found, steps: noted.append(found)):
                 self.h.cmd_check(dict(self.cfg, BOXES=boxes), types.SimpleNamespace(send=True))
             self.assertEqual((len(slept), noted, left), (waits, [last], []))
 

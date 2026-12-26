@@ -430,6 +430,14 @@ Whatever keeps an update or a restart from happening is noted on the machine (`r
 main machine tells the owner, during the day: one message for all machines, with the reason (which account and program
 kept a machine busy, which machine doesn't answer) and the one thing to do, again after a week at the earliest. The dashboard's "Update treehouse" button and `box friends update` run the same.
 
+**What an update can't do.** `treehouse.nix` is written once, at setup; an update moves only the version. A release brings the
+rare change that no program can make as a step (`share/update-steps/`, `lib/sbnews.py`; when one is right: CONTRIBUTING.md).
+Every machine evaluates the steps at its hourly check, with checks that look at the machine itself:
+`/etc/treehouse/options.json` says which `services.treehouse` options its configuration chose. An open step becomes a
+problem for one agent (`box problems`); with that off, the owner dashboard and `box status` say it. The record is
+`/var/lib/sharedbox/update-steps.json`. What each release changed ships with it (`share/whatsnew/`) and is on the dashboard's Update card
+and in `box news`, with every version in between when a machine skipped some.
+
 **Security fixes** reach machines without anyone making a release, once the repository variable `SECURITY_RELEASES` is
 `on` (without it the workflow skips every job) and a first stable release exists. Every night `.github/workflows/security.yml` takes the
 newest stable release, updates only its nixpkgs to the newest NixOS channel, and releases that as the next patch version

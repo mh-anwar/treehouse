@@ -340,7 +340,7 @@ def nixos_update_locked(cfg, auto, by, flake, lockfile):
                       "release goes on by itself.")
             fail("the new version didn't come up healthy and was switched back (treehouse-switch status)", "rolled_back")
         fail("the new version couldn't be built or switched to; this machine is as it was")
-    status(state="done", finished=int(time.time()), commit=target[:12], commit_full=target, version=tag,
+    status(state="done", finished=int(time.time()), commit=target[:12], commit_full=target, version=tag, previous=cur_tag,
            subject=f"treehouse {tag}", broke="", failed_commit="")
     if os.path.exists(before):
         os.remove(before)

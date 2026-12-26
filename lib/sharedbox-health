@@ -890,13 +890,15 @@ def cmd_check(cfg, a):
         urgent.append(("red", "metrics sampling has stopped (no new sample for over 30 minutes)"))
     urgent += cloudflare_usage(cfg)
     urgent += domain_problem(cfg)
+    steps = update_steps(cfg) if a.send else []
     if a.send and sb.problem_agent(cfg):
         if not urgent and new_keys(findings) and len(sb.boxes(cfg)) > 1 \
                 and not any(f["id"].split(":")[0] in sbproblems.BREAK_IN for f in findings):
             time.sleep(KEYS_AGAIN)
             au = sbaudit.Audit(cfg)
             findings = au.run_all(deep=False)
-        note_problems(cfg, for_agent(cfg, g, urgent, problems(cfg, g, [])), g, time.time(), findings + deep_findings(au))
+        note_problems(cfg, for_agent(cfg, g, urgent, problems(cfg, g, [])), g, time.time(), findings + deep_findings(au),
+                      steps)
         return
     state = sb.read_json(ALERT_STATE, {}) or {}
     now = time.time()
@@ -1005,7 +1007,19 @@ def deep_findings(au):
     return [f for f in last.get("findings") or [] if f["id"] not in have and sbaudit.still_there(f)]
 
 
-def note_problems(cfg, alerts, g, now, findings=()):
+def update_steps(cfg):
+    """What the installed version still needs from somebody here (lib/sbnews.py), as problems. The check itself goes on
+    whatever happens in it; the last answer then stands, so a problem never closes because it couldn't be looked at."""
+    import sbnews
+    try:
+        got = sbnews.check(cfg)
+    except Exception as e:  # noqa: BLE001
+        print(f"update steps: {e!r}", file=sys.stderr)
+        got = None
+    return sbnews.seen(got, time.time())
+
+
+def note_problems(cfg, alerts, g, now, findings=(), steps=()):
     """The hourly check with the problem agent on: this machine's list of problems for the owner account's agent, and messages
     about what is over marked done. Who tells the owner of an emergency: its agent, at once, when only a person can act;
     the main machine's pass when no agent starts, or it fails (sbproblems.for_owner); this check as the last resort, when
@@ -1021,6 +1035,7 @@ def note_problems(cfg, alerts, g, now, findings=()):
     seen = sbproblems.health_seen(alerts, me, own.pw_name if own else "", now,
                                   (g.get("last_boot") or {}).get("boot_ts") or 0, names)
     seen += sbproblems.findings_seen(findings, now, me)
+    seen += steps
     seen += sbproblems.notes_seen(sb.read_issues(now - sbproblems.EVENT_DAYS * 86400), known, now, names)
     d = os.path.dirname(sbproblems.LIST)
     os.makedirs(d, mode=0o750, exist_ok=True)

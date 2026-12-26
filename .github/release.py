@@ -8,7 +8,9 @@
                                    X.Y.Z is the next minor after the newest stable release.
   release.py notes [TARGET]        print a draft of notes for a stable release of TARGET (default origin/main):
                                    every pull request since the newest stable release. A person rewrites it for
-                                   people (CONTRIBUTING.md, "Releases") before `gh release create`.
+                                   people (CONTRIBUTING.md, "Releases") as share/whatsnew/X.Y.Z.md, before the release
+  release.py ready X.Y.Z TARGET    may TARGET be released as X.Y.Z? It has its share/whatsnew/X.Y.Z.md, a version after
+                                   every other stable one, and packages at least as new
 
   release.py security-plan         (.github/workflows/security.yml) does the newest stable NixOS release need today's
                                    nixpkgs? Its new flake.lock, nothing when it doesn't
@@ -375,6 +377,23 @@ def notes(target):
     return 0
 
 
+def ready(version, target):
+    """The last look before a stable release made by hand. The machines show share/whatsnew/X.Y.Z.md from the release itself,
+    so it has to be in the commit: a text written on GitHub afterwards reaches no dashboard."""
+    tag, bad = f"{PREFIX}v{version}", []
+    if not STABLE_RE.match(tag):
+        bad.append(f"{version} isn't a version like 3.1.0")
+    elif newest(tags(), stable_only=True) and version_key(tag) <= version_key(newest(tags(), stable_only=True)):
+        bad.append(f"{tag} doesn't come after {newest(tags(), stable_only=True)}")
+    if not re.search(r"^- ", sh("git", "show", f"{target}:share/whatsnew/{version}.md", check=False), re.M):
+        bad.append(f"{target} has no share/whatsnew/{version}.md that says what changed")
+    if older_packages(target):
+        bad.append(older_packages(target))
+    print("\n".join(bad) or f"ready: gh release create {tag} --target {sh('git', 'rev-parse', target + '^{commit}')} "
+          f"--title 'treehouse {version} for NixOS' --notes-file share/whatsnew/{version}.md")
+    return 1 if bad else 0
+
+
 def main(argv):
     if argv == ["nightly-plan"]:
         return nightly_plan()
@@ -382,6 +401,8 @@ def main(argv):
         return nightly(argv[1], "--dry-run" in argv)
     if argv[:1] == ["notes"]:
         return notes(argv[1] if len(argv) > 1 else "origin/main")
+    if argv[:1] == ["ready"] and len(argv) == 3:
+        return ready(*argv[1:])
     if argv == ["security-plan"]:
         return security_plan()
     if argv == ["security-commit"]:

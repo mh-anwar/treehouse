@@ -278,6 +278,9 @@ user service; it holds one SSH connection open and pulls the moment the machine 
 @@ updates
 The coding agents (`claude`, `codex`, `opencode`, `t3`, Google's `antigravity` / `agy`) are installed by the owner
 and update automatically every night, for everyone. `box updates` shows the installed versions.
+- treehouse itself installs its newest release at night, when nothing works on the machine. `box news` says what the
+  installed one changed. The rare step an update can't do by itself is listed there too: `box news STEP` says why, what to do
+  and what restarts; `box news --check` has the machine look whether it worked. It is done when the machine says so.
 
 @@ t3
 T3 is installed on the machine like the other agents, on one release channel for every account, the owner account too

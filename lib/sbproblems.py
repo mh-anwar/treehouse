@@ -76,7 +76,7 @@ KINDS = (
 SERVER = re.compile(r"(\S+)'s `box serve` service (\S+) is down")
 LABELS = {k: words for _, k, words, _ in KINDS} | {
     "server": "one of your servers keeps failing", "note": "agents keep running into the same thing",
-    "break-in": "signs that someone broke in", "security": "a security check found something", "health": "a health check failed"}
+    "update-step": "an update needs a step that no program can make", "break-in": "signs that someone broke in", "security": "a security check found something", "health": "a health check failed"}
 URGENT = ("break-in", "disk-errors", "disk-health", "disk-full", "backups", "backup-test", "exploited", "cloudflare",
           "domain")   # first in line, at once
 UNFIT = ("break-in", "disk-errors", "disk-health", "disk-full")   # a machine with one of these can't be trusted to run its agent

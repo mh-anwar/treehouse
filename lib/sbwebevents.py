@@ -159,6 +159,7 @@ EVENT_TEXT = {
     "maintenance": "{user} turned planned maintenance {op} for {machine} (no down alerts or waiting for it)",
     "treehouse_updated": "treehouse was updated to {commit}",
     "treehouse_update_failed": "a treehouse update failed (the update panel in Settings says why)",
+    "update_step": "a step the last update needs is now {state}: {step}",
     "treehouse_update_rolled_back": "a treehouse update failed its checks; the version before was put back",
     "update_start_failed": "the new version {commit} didn't start, so the machine went back to the one before by itself",
     "treehouse_update_started": "{user} started a treehouse update",
