@@ -246,6 +246,21 @@ are always kept running: nothing on the machine stops them by itself, and they r
 - Never touched by the automatic cleanup; doesn't count toward your disk limit.{shared_public}
 
 @@ browsers
+Which one: to show the user a page or have them sign in to a website, T3's own browser. To run tests, a headless one (below).
+A page in T3's browser (agents in a T3 thread; tools `preview_*`):
+- `preview_open` with the address: a tab beside the chat, on the user's computer and phone alike, over the public link and
+  over Tailscale. It runs on this machine, so `http://localhost:PORT` works and nothing has to be opened to the outside.
+- A sign-in: open the site's own sign-in page, say in one line what to do (press Take control in the browser tab,
+  sign in, press Release control), end your turn, and look with `preview_snapshot` when they say it's done. Never ask for the
+  password, and never type one you were given in chat. Passkeys don't work there: another way to sign in, or their own browser.
+- While they have control your clicks are refused; that isn't an error, wait. In a new turn an old tab can count as another
+  agent's: open the address again, the sign-in is still there.
+- **A sign-in stays in the browser profile, and every agent of this account can use it from then on, in every thread.** Say so
+  before they sign in to mail, a bank, a shop or an admin page, and offer the profile that forgets (`profileId` `incognito`).
+Agents outside T3 (a terminal, SSH) have no such browser. To show a page: a link the user can open (`box serve`, or
+`http://{ip}:PORT`). For a sign-in or anything they must do in a browser here: `box screen run -- chromium URL`, then
+`box screen view` prints a link where they take over (`box help screen`); that sign-in ends with the screen.
+
 Headless browsers work without root (system libraries are installed). Never ask for sudo/admin for one.
 - Playwright: `pip install playwright && playwright install chromium` in the project venv (or
   `npx playwright install chromium`). Skip `install-deps`. Selenium 4.6+: Selenium Manager downloads Chrome itself.
@@ -259,6 +274,33 @@ Headless browsers work without root (system libraries are installed). Never ask 
   `box route browsers off` keeps yours here, `TREEHOUSE_ROUTE=local CMD` one run's.
 - Reuse one browser and close pages; leaked Chrome processes eat your RAM limit.
 - If Chrome still won't start, `ldd <chrome> | grep "not found"` and `box install` those exact packages.
+
+@@ screen
+A private screen for programs with a window (Electron, Tauri, GTK, Qt, a full browser): this machine has no display.
+    box screen run -- CMD [ARGS]      opens the screen if needed, starts CMD, returns when its window is there and drawn
+    box screen shot                   a picture (PNG path) once the screen stands still; --window ID, --region X,Y,W,H
+    box screen click X Y              --double, --button right, --hold ctrl; also: move X Y, scroll X Y STEPS
+    box screen drag X1 Y1 X2 Y2       box screen type "TEXT" (or - for stdin)      box screen key ctrl+s Return F5
+    box screen windows                IDs, places; --focus ID, --fill ID (full size), --close ID
+    box screen view                   a link where the user watches and takes over; box screen wait: until they give it back
+    box screen status | ls | env | stop
+Every command takes `--json` (`run`: before the `--`); `--shot` after click, move, scroll, drag, type and key also takes the picture.
+- Work by looking: a picture, one step with `--shot`, the next. The answer says when nothing changed or the screen was still moving:
+  believe that over what you expected. "runs, but it hasn't shown a window yet" is not started: read the log it names.
+- The user watches: in T3, `box screen view`, then `preview_open` with that link (it works once, for 15 minutes), and tell
+  them to press Take control in the browser tab, then Take over on the page. Outside T3, or with `--device`, the link is for
+  their own browser. While they have it, commands that press, start or close something stop with "paused" (exit code 3):
+  `box screen wait`, then look again. Pictures still work, so take none while they sign in.
+- It belongs to this agent session and ends with it, with everything on it. Two at once: `--screen NAME`; give each subagent its
+  own. Its programs count towards your memory (the empty screen is about 60 MB, a browser 350 to 500 MB more): `stop` it when
+  you're done.
+- Each screen has its own browser profile, deleted at the end: a sign-in there is gone with it. Other programs use this account's
+  usual settings; `--own-settings` gives them empty ones, also for one that refuses to open twice.
+- Only this account can see it: it has a key, and nothing of it is on the network. The viewer page listens on this machine
+  (with a link for their own browser also on Tailscale) and shows nothing without its link.
+- Not there: sound, video cards (3D is slow), copying text out of the screen to the user's own clipboard. Websites and web apps:
+  `preview_*` or a headless browser is lighter (`box help browsers`).
+- "aren't on this machine": `box install tigervnc jwm`.
 
 @@ skills
 This machine has a catalog of agent skills: `box skills` lists, `box skills show NAME` prints one. None are active until
@@ -968,6 +1010,9 @@ The owner gets a message only for an emergency, or for a decision only they can 
 - A machine that is off gets an agent first; the owner hears after two hours. Package requests are decided by an agent
   (`box help requests`): the owner is asked only about money, a friend's access, deleting something or a real risk.
 - At most 3 threads a day over all machines, and 3 more for emergencies; the same problem at most once a week, in the same thread, 3 times in all.
+- After a treehouse update, once the machine is quiet, each account tries what its agents need (every tool on their PATH, Node, a
+  click in a browser, a private screen, T3). What fails is listed here and tried again every six hours. Now: `box check`; it
+  names what it couldn't try, so never report that as working.
 - `box problems start KEY`: start one now, also on a machine that has the problem (on the main machine; the owner asked).
 - For the agent in the thread: `box problems done KEY "one sentence" --result fixed|not-ours|needs-owner`, and at most
   once per problem `box problems ask KEY "one question"`. Its rules: `~/.local/share/treehouse/crash-review/PROBLEMS.md`.

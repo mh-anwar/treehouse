@@ -14,7 +14,8 @@ from sbboxcore import BRAND, CFG, HOME, ME, T3_PROXY, T3_UNIT, fed_peers, is_fri
 from sbboxt3 import (
     T3_AGENTS_SLICE, T3_AGENTS_WEIGHT, T3_BACKUP, T3_MANAGED_MARK, T3_OLD, T3_OLD_DROPIN, T3_OWNER_JSON,
     T3_RETIRED_MARK, T3_SOCKET, T3_TICK_STATE, is_t3_owner, listening, owner_t3_fresh, owner_t3_ports, t3_db_state,
-    t3_ensure, t3_env, t3_old_installed, t3_ports, t3_running_version, t3_runtime_info, t3_up, t3_write_units)
+    t3_ensure, t3_env, t3_live_env, t3_old_installed, t3_ports, t3_running_version, t3_runtime_info, t3_up, t3_write_units)
+from sbboxagents import tools
 from sbboxskills import (
     skills_repo_conf, skills_repo_guess, skills_repo_hook_ensure, skills_repo_nudge, skills_repo_paths,
     skills_repo_set, skills_repo_sync)
@@ -512,3 +513,24 @@ def cmd_t3_tick(a):
     except ValueError:
         plan = {}
     print(json.dumps(t3_tick(plan if isinstance(plan, dict) else {})))
+
+
+def cmd_agent_check(a):
+    """`box check`, and the same for the janitor (lib/sbagentcheck.py)."""
+    import sbagentcheck as ac
+
+    def t3():
+        if not t3_ports():
+            return ac.item("t3", "not-tried", "this account has no T3 here that treehouse runs")
+        host, _, env = t3_env()
+        if not t3_up(host, env):
+            return ac.item("t3", "not-tried", "it is asleep, and starts when somebody opens it")
+        return ac.item("t3", "ok") if t3_http_ok(host, int(t3_live_env(host, env)["T3CODE_PORT"])) else \
+            ac.item("t3", "failed", "it runs, but doesn't answer")
+    if not a.quiet and not a.json:
+        print("Trying what agents need here. This takes up to a minute.", flush=True)
+    names = [n for n in tools() if n not in ("claude", "codex", "antigravity", "opencode")]
+    r = ac.check(HOME, ME.pw_name, ME.pw_uid, [*names, "box"], t3, ac.box_command())
+    print(json.dumps({"results": r}) if a.json else ac.text(r))
+    if not a.quiet:
+        sys.exit(1 if any(x["state"] == "failed" for x in r) else 0)

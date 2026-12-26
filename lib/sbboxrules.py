@@ -65,6 +65,8 @@ def render_rules(notices=()):
     if "xvfb-run" in tv:
         extras.append("- Headless browsers (Playwright/Selenium/Puppeteer): install into your home and keep "
                       "the browser's sandbox on (it works here); `box help browsers` first.")
+    extras.append("- To show a page, or have the user sign in to a website: T3's browser (`preview_open`; they press Take "
+                  "control). Programs with a window: `box screen` (`box help screen`).")
     if android:
         extras.append(android.lstrip("\n"))
     if ME.pw_name in sb.admin_users(CFG):
@@ -309,7 +311,8 @@ TOPIC_LINES = {  # `box help`: one line per topic (a test checks every topic has
     "reboots": "nightly restarts: what comes back, what doesn't",
     "servers": "keeping a server running: describe it, protect it, logs",
     "shared": "group servers the whole group owns",
-    "browsers": "headless Chrome and Playwright without root",
+    "browsers": "showing a page, sign-ins to websites, and headless browsers for tests",
+    "screen": "a private screen for desktop programs, which the user can watch and take over",
     "skills": "extra abilities for agents, installed on request",
     "updates": "how the coding agents stay up to date",
     "t3": "T3's version, its restarts onto new releases, and sleep when unused",

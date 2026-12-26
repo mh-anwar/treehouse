@@ -373,6 +373,35 @@ def oom_append(path, rec, group):
     os.replace(tmp, path)
 
 
+def agent_check_pass(cfg):
+    """After a treehouse update: does the machine still work the way each account's agents find it (lib/sbagentcheck.py)?
+    Only while nothing else is going on; until then the last answer stays, and says which version it is about."""
+    import sbagentcheck as ac
+    import sbreport
+    path = os.path.join(sb.STATE_DIR, ac.STATE)
+    st, version, now = sb.read_json(path, {}) or {}, sbreport.version(), time.time()
+    accts = {n: uid for n, (uid, rec) in sb.limited_accounts(cfg).items()
+             if (rec or {}).get("status", "active") == "active" and os.path.isdir(f"/run/user/{uid}")}
+    todo = ac.due(st, accts, version, now)
+    if not todo:
+        return
+    recs = {n: r for n, r in (st.get("accounts") or {}).items() if n in accts}
+    for name in todo:
+        if ac.free_memory() < ac.ROOM or sbbusy.reasons(cfg):
+            return
+        rec = {"version": version, "ts": int(time.time())}
+        try:
+            rec["results"] = user_pass(pwd.getpwnam(name), {}, "_agent-check", check=ac.valid, prefix=("nice", "-n", "10"))[
+                "results"]
+        except Exception as e:  # noqa: BLE001 - one account's trouble must not stop the others
+            rec["error"] = str(e)[-300:]
+            rec["results"] = (recs.get(name) or {}).get("results") or []
+        recs[name] = rec
+        sb.write_json(path, {"accounts": recs}, mode=0o600)
+        bad = [x["name"] for x in rec["results"] if x["state"] == "failed"]
+        print(f"{name}: agent check: " + (rec.get("error") or ("fails: " + ", ".join(bad) if bad else "nothing failed")))
+
+
 def cmd_tick(cfg, a):
     if not a.dry_run:
         try:
@@ -422,6 +451,11 @@ def cmd_tick(cfg, a):
             t3_pass(cfg, users)
         except Exception as e:  # noqa: BLE001 - the rest of the tick must still run
             print(f"t3: {e!r}", file=sys.stderr)
+    if not a.dry_run:
+        try:
+            agent_check_pass(cfg)
+        except Exception as e:  # noqa: BLE001 - the rest of the tick must still run
+            print(f"agent check: {e!r}", file=sys.stderr)
     if not a.dry_run:
         try:
             import sbdbidle

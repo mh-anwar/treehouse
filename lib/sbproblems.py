@@ -66,6 +66,7 @@ KINDS = (
     (r"a spare Wi-Fi adapter is down: ", "spare-wifi", "a spare Wi-Fi adapter doesn't connect any more", True),
     (r"failed service: ", "unit", "a service of the machine failed", False),
     (r"a regular job has stopped: ", "job", "a regular job stopped running", False),
+    (r"agents can't use ", "agent-view", "something agents need doesn't work", False),
     (r"coding agent", "tools", "the coding agents don't update", False),
     (r"security hole being exploited", "exploited", "an installed tool has a security hole being used right now", False),
     (r"critical security holes in installed tools", "holes", "installed tools have known security holes", False),
@@ -161,6 +162,8 @@ def classify(message, machine, owner, names=()):
         about = ""
         if kind == "disk-health":
             about = message.split()[1]
+        elif kind == "agent-view":     # what it is, whichever accounts and whatever the error says today
+            about = message.partition(" (as ")[0]
         elif kind in ("services", "exploited", "holes", "unit", "job"):
             about = " ".join(sorted(words(message, names)))
         return {"key": key_of(kind, machine if own else "", about), "kind": kind}
