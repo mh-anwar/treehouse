@@ -128,7 +128,7 @@ class Computer:
     def ssh(self, command, timeout=60):
         return subprocess.run(["ssh", "-p", str(self.port), "-i", self.key, "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
                                "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=5", "-o", "BatchMode=yes", "ada@127.0.0.1", command],
-                              capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+                              capture_output=True, text=True, errors="replace", timeout=timeout, stdin=subprocess.DEVNULL)
 
     def wait_ssh(self, minutes, not_boot=""):
         end = time.time() + minutes * 60
