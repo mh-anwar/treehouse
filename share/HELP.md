@@ -250,8 +250,10 @@ Headless browsers work without root (system libraries are installed). Never ask 
 - Playwright: `pip install playwright && playwright install chromium` in the project venv (or
   `npx playwright install chromium`). Skip `install-deps`. Selenium 4.6+: Selenium Manager downloads Chrome itself.
   A real Chrome: `npx -y @puppeteer/browsers install chrome@stable --path ~/.local/share/chrome`.
-- Always launch with `--no-sandbox` (this kernel blocks Chrome's sandbox for normal users) and headless
-  (`--headless=new` for Selenium); add `--disable-dev-shm-usage`. `xvfb-run` if something insists on a display.
+- Keep the browser's own sandbox on: it works here and keeps a bad web page away from your files and sign-ins. Never add
+  `--no-sandbox`; Playwright turns the sandbox off unless you launch with `chromiumSandbox: true` (Python:
+  `chromium_sandbox=True`). Only inside a container that blocks it is `--no-sandbox` needed.
+- Headless (`--headless=new` for Selenium); add `--disable-dev-shm-usage`. `xvfb-run` if something insists on a display.
 - Where the owner turned it on (`browser` in ROUTE_CHECKS), the headless Chromium of a Playwright test may run on another
   machine while your app stays here; nothing to change. A test that lost its browser says so: run it again.
   `box route browsers off` keeps yours here, `TREEHOUSE_ROUTE=local CMD` one run's.

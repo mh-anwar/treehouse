@@ -63,8 +63,8 @@ def render_rules(notices=()):
                    "or `box request` it. ")
     extras = []
     if "xvfb-run" in tv:
-        extras.append("- Headless browsers (Playwright/Selenium/Puppeteer): install into your home, launch with "
-                      "`--no-sandbox`; `box help browsers` first.")
+        extras.append("- Headless browsers (Playwright/Selenium/Puppeteer): install into your home and keep "
+                      "the browser's sandbox on (it works here); `box help browsers` first.")
     if android:
         extras.append(android.lstrip("\n"))
     if ME.pw_name in sb.admin_users(CFG):
