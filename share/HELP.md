@@ -291,7 +291,7 @@ Every command takes `--json` (`run`: before the `--`); `--shot` after click, mov
   them to press Take control in the browser tab, then Take over on the page. Outside T3, or with `--device`, the link is for
   their own browser. While they have it your commands stop with "paused" (exit code 3): `box screen wait`, then look again.
 - It belongs to this agent session and ends with it, with everything on it. Two at once: `--screen NAME`; give each subagent its
-  own. Its programs count towards your memory (the empty screen is about 50 MB, a browser 350 to 500 MB more): `stop` it when
+  own. Its programs count towards your memory (the empty screen is about 60 MB, a browser 350 to 500 MB more): `stop` it when
   you're done.
 - Each screen has its own browser profile, deleted at the end: a sign-in there is gone with it. Other programs use this account's
   usual settings; `--own-settings` gives them empty ones, also for one that refuses to open twice.

@@ -87,7 +87,7 @@ pkgs.testers.runNixOSTest {
 
     with subtest("the viewer listens on this machine only, and shows another account nothing"):
         link = box("bob", "view")
-        machine.succeed("ss -Hltnu | awk '{print $1, $5}' | sort > /tmp/after; diff /tmp/before /tmp/after > /tmp/new; cat /tmp/new >&2; "
+        machine.succeed("ss -Hltnu | awk '{print $1, $5}' | sort > /tmp/after; diff /tmp/before /tmp/after > /tmp/new || true; cat /tmp/new >&2; "
                         "test $(grep -c '^>' /tmp/new) = 1 && grep -q '^> tcp 127.0.0.1:' /tmp/new")
         url, key = link["url"].split("#k=")
         machine.succeed(f"su - carol -c 'curl -sf {url}' | grep -q 'Take over'")
