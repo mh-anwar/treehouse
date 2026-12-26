@@ -1869,21 +1869,40 @@ def pull_due(home, every=3600, now=None):
         close(con)
 
 
-def export(con, since=0, raw_since=None):
-    """JSON lines of rows newer than `since` (minute rows: newer than raw_since), for another machine's pull."""
+EXPORT_WINDOW = 6 * 3600  # export_file(): one short read per table per this much time
+
+
+def export_file(path, since=0, raw_since=None, window=EXPORT_WINDOW):
+    """JSON lines of rows newer than `since` (minute rows: newer than raw_since), for another machine's pull, from
+    a file the collector rewrites every minute. One long read over a pull's whole stream (minutes over
+    ssh) was sure to meet a rewrite and die with "database disk image is malformed". Here each read covers one time
+    window and is retried like any other reader's (read()). A window sent twice is harmless: import_lines replaces or
+    ignores rows it already has."""
+    def table_cols(con):
+        return {t: [r[1] for r in con.execute(f"PRAGMA table_info({t})")] for t in EXPORT_TABLES}
+    cols_of = read(path, table_cols)
     for table in EXPORT_TABLES:
+        cols = cols_of[table]
+        if not cols:
+            continue
         s = raw_since if table in RAW_TABLES and raw_since is not None else since
-        cols = columns(con, table)
-        cur = con.execute(f"SELECT {','.join(cols)} FROM {table} WHERE ts > ?", (s - PULL_MARGIN,))
-        while True:
-            chunk = cur.fetchmany(2000)
-            if not chunk:
-                break
-            yield json.dumps({"t": table, "c": cols, "r": chunk}, separators=(",", ":"))
+        lo = s - PULL_MARGIN
+        first, last = read(path, lambda con, t=table, lo=lo: con.execute(
+            f"SELECT min(ts), max(ts) FROM {t} WHERE ts > ?", (lo,)).fetchone())
+        if first is None:
+            continue
+        a = max(lo, int(first) - 1)
+        while a < last:
+            b = a + window
+            rows = read(path, lambda con, t=table, c=cols, a=a, b=b: con.execute(
+                f"SELECT {','.join(c)} FROM {t} WHERE ts > ? AND ts <= ?", (a, b)).fetchall())
+            for i in range(0, len(rows), 2000):
+                yield json.dumps({"t": table, "c": cols, "r": rows[i:i + 2000]}, separators=(",", ":"))
+            a = b
 
 
 def import_lines(con, lines):
-    """Rows from export() into this database. Tables and columns must be ones this schema has (the other machine's
+    """Rows from export_file() into this database. Tables and columns must be ones this schema has (the other machine's
     text is never trusted as SQL)."""
     counts = {}
     for line in lines:
@@ -1918,11 +1937,7 @@ def pull(home, local_path, peers, ssh_opts=(), now=None, max_mb=2048, raw_days=1
         if local_path:
             since, raw = since_for("local")
             try:
-                src = open_ro(local_path)
-                try:
-                    n = import_lines(con, export(src, since, raw))
-                finally:
-                    src.close()
+                n = import_lines(con, export_file(local_path, since, raw))
                 meta_set(con, "pulled:local", now)
                 con.commit()
                 out["here"] = sum(n.values())
