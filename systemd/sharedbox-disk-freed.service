@@ -3,6 +3,8 @@ Description=sharedbox: the disk was nearly full and its reserve was let go; say 
 
 [Service]
 Type=oneshot
+# first: a T3 that failed to start on the full disk until systemd gave up on it gets its port back now, not in 10 minutes
+ExecStart=-/bin/sh -c 'systemctl start --no-block sharedbox-tick.service'
 ExecStart=-/usr/lib/sharedbox/sharedbox-health freed
 # the problem is on the list now, not at the next hourly check
 ExecStart=-/bin/sh -c 'systemctl start --no-block sharedbox-health-check.service'

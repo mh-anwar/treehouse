@@ -14,8 +14,9 @@ let
         print("Pairing URL: http://100.64.0.1:1/pair#token=x" if sys.argv[1:2] == ["pair"] else "0.1.17"); sys.exit(0)
     d = os.path.expanduser("~/.t3/userdata"); os.makedirs(d, exist_ok=True)
     time.sleep(8)   # what the real one needs before it gives up
-    with open(d + "/settings.json", "w") as f:
+    with open(d + "/settings.new", "w") as f:   # a new file: writing over the old one would reuse its space
         f.write("{}" + " " * 20000); f.flush(); os.fsync(f.fileno())
+    os.replace(d + "/settings.new", d + "/settings.json")
     con = sqlite3.connect(d + "/stand-in.sqlite", isolation_level=None)
     con.execute("PRAGMA journal_mode=WAL"); con.execute("CREATE TABLE IF NOT EXISTS m (x)")
     class H(http.server.BaseHTTPRequestHandler):
@@ -82,6 +83,15 @@ pkgs.testers.runNixOSTest {
         print(json.dumps(out, indent=1))
         return out
 
+    def fill():
+        """The disk, by ada, to the last block. Not by root, who may use ext4's last 5%. Taken, not written: the test needs no
+        gigabytes of real writes for it. ext4 gives a little back once the last writes have settled: that goes too."""
+        left = int(machine.succeed("df --output=avail -B1M / | tail -1")) - 20
+        machine.succeed(f"su - ada -c 'mkdir -p ~/render && fallocate -l {left}M ~/render/frames'")
+        for _ in range(6):
+            machine.execute("su - ada -c 'cat /dev/zero >> ~/render/rest'; sync")
+        assert int(machine.succeed("df --output=avail / | tail -1")) < 16, machine.succeed("df /")
+
     def long_ago(path, *keys):
         """What a file says began at these times began 15 minutes earlier: the test doesn't wait for it."""
         machine.succeed(f"""python3 - <<'P'
@@ -121,13 +131,8 @@ pkgs.testers.runNixOSTest {
         url = f"curl -s -o /dev/null -m 30 -w '%{{http_code}}' http://100.64.0.1:{port}"
         machine.wait_until_succeeds(f"{url}/save | grep -q 200", timeout=120)
         machine.succeed("systemctl stop sharedbox-health-sample.timer")   # first without it: what a full disk does
-        # as ada, not as root: root may use ext4's last 5%, accounts may not. Taken, not written: the test needs no gigabytes
-        # of real writes for it; only the last few MB are
-        left = int(machine.succeed("df --output=avail -B1M / | tail -1")) - 20
-        machine.succeed(f"su - ada -c 'mkdir -p ~/render && fallocate -l {left}M ~/render/frames'")
-        machine.execute("su - ada -c 'cat /dev/zero > ~/render/rest'")
+        fill()
         print(machine.succeed("df -h /"))
-        assert int(machine.succeed("df --output=avail / | tail -1")) < 1024
         code = machine.succeed(f"for i in 1 2 3 4 5; do {url}/save; echo; done").split()
         assert code[-1] == "507", code
         machine.succeed(f"{url}/ | grep -q 200")            # it runs, it just can't save
@@ -188,14 +193,13 @@ pkgs.testers.runNixOSTest {
     with subtest("full for so long that systemd gave up on that T3: it is back once there is room"):
         machine.succeed("cd /usr/lib/sharedbox && python3 -c 'import sbcommon as s; s.set_config({\"DISK_RESERVE\": \"off\"})'")
         machine.succeed(f"{HEALTH} sample && test ! -e {RESERVE}")
-        left = int(machine.succeed("df --output=avail -B1M / | tail -1")) - 20
-        machine.succeed(f"su - ada -c 'fallocate -l {left}M ~/render/frames'")
-        machine.execute("su - ada -c 'cat /dev/zero > ~/render/rest'")
+        fill()
         machine.execute(f"{ctl} restart sb-t3.service")
         for _ in range(40):   # its app keeps trying to connect, as apps do
-            machine.execute(f"{url}/")
+            machine.fail(f"{url}/ | grep -q 200")
             time.sleep(5)
         print(machine.execute(f"{ctl} status --no-pager sb-t3.socket sb-t3-proxy.service sb-t3.service")[1])
+        machine.succeed("journalctl --no-pager -o cat | grep -q 'sb-t3.service: Start request repeated too quickly'")
         machine.succeed("rm /home/ada/render/*")
         machine.succeed("systemctl start sharedbox-tick.service")   # every 10 minutes
         machine.wait_until_succeeds(f"{url}/save | grep -q 200", timeout=120)

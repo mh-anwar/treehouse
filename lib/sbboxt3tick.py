@@ -396,7 +396,15 @@ def t3_tick(plan, now=None):
     inner = int(env["T3CODE_PORT"])
     t3_write_units(host, env)  # current unit files (a change applies at T3's next start; nothing restarts here)
     if not t3_up(host, env):
-        wakes = sctl("is-active", T3_SOCKET, capture=True).stdout.strip() == "active"
+        socket = sctl("is-active", T3_SOCKET, capture=True).stdout.strip()
+        if socket == "failed" and sctl("is-enabled", T3_SOCKET, capture=True).stdout.strip() == "enabled":
+            # T3 failed to start so often (a full disk, for one) that systemd closed its port for good. Open it again: the next
+            # visit starts T3. `box t3 stop` disables the socket, so one that a person stopped stays stopped.
+            sctl("reset-failed", T3_SOCKET, T3_PROXY, T3_UNIT, capture=True)
+            if sctl("start", T3_SOCKET, capture=True).returncode == 0:
+                socket = "active"
+                out.update(action="woke", why="its port had closed after too many failed starts")
+        wakes = socket == "active"
         out["state"] = "asleep" if wakes else "off"
         t3_id_renew_pending()
         if wakes and t3_db_state()[1]:  # scheduled tasks: T3 skips a fixed-time run it was down for

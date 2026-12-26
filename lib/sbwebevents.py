@@ -72,6 +72,7 @@ EVENT_TEXT = {
     "over_budget": "{user} went over their disk limit",
     "deleted": "the automatic cleanup removed {user}'s {path}",
     "disk_pressure": "the disk is getting full",
+    "disk_reserve_freed": "the disk was nearly full, so the space kept back for that was let go",
     "janitor_error": "the cleanup job hit an error",
     "cloudflare_setup": "the public site was set up ({host})",
     "cloudflare_ssh": "SSH through Cloudflare was turned on",
@@ -244,7 +245,7 @@ EVENT_PLACE = {"user_created": "people#friends", "user_removed": "people#friends
                "shared_created": "servers#shared", "shared_described": "servers#shared", "shared_set": "servers#shared",
                "shared_start": "servers#shared", "shared_stop": "servers#shared", "shared_restart": "servers#shared",
                "shared_removed": "servers#shared", "oom_kill": "running", "running_stopped": "running",
-               "over_budget": "people#friends", "deleted": "people#friends", "disk_pressure": "machines",
+               "over_budget": "people#friends", "deleted": "people#friends", "disk_pressure": "machines", "disk_reserve_freed": "machines",
                "hackathon_set": "settings#hackathon", "hackathon_on": "settings#hackathon",
                "hackathon_off": "settings#hackathon", "hackathon_paused": "running", "hackathon_resumed": "running",
                "hackathon_resume_failed": "running",
@@ -252,7 +253,7 @@ EVENT_PLACE = {"user_created": "people#friends", "user_removed": "people#friends
                "balance": "machines", "janitor_error": "machines", "boxes_set": "machines"}
 EVENT_TAB = {"people": "Friends", "settings": "Settings", "servers": "Servers", "running": "All running",
              "machines": "Machines"}   # the tabs those are on, as the tab bar names them
-EVENT_ATTENTION = {"oom_kill", "over_budget", "disk_pressure", "janitor_error", "admin_drop_refused",
+EVENT_ATTENTION = {"oom_kill", "over_budget", "disk_pressure", "disk_reserve_freed", "janitor_error", "admin_drop_refused",
                    "shared_drop_refused", "backup_failed", "backup_test_failed", "backup_prune_failed",
                    "backup_records_unusable", "backup_odd_snapshots", "treehouse_update_failed", "treehouse_update_rolled_back", "update_start_failed",
                    "main_take_failed", "main_handover_unconfirmed", "vuln_scan_failed", "request_agent_failed",

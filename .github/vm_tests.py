@@ -30,7 +30,7 @@ TESTS = {
     "vm-emergency": ["nix/tests/emergency.nix", "lib/sbemergency.py", "lib/sharedbox-recovery", "lib/sbrecovery.py", "lib/sbproblems.py",
                      "lib/sb*problems.py", "lib/sbtelegram.py", *FED],
     "vm-full-disk": ["nix/tests/full-disk.nix", "nix/parts/machine.nix", "lib/sbreserve.py", "lib/sbwarn.py", "lib/sharedbox-health",
-                     "systemd/sharedbox-disk-freed.service", "systemd/sharedbox-health*", *FED, *SETUP],
+                     "systemd/sharedbox-disk-freed.service", "systemd/sharedbox-health*", *SETUP],
     "vm-workspaces": ["nix/tests/workspaces.nix", "lib/sbworkspace.py", "lib/sbmulti.py"],
     "vm-container-ports": ["nix/tests/vm.nix", "nix/parts/firewall.nix", "nix/parts/devbox.nix", "nix/rootless-docker.sh"],
 }
