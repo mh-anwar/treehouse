@@ -144,6 +144,18 @@ def drive_problems(facts, table, now_files=None, space=sbreserve.free_total, the
     return out
 
 
+def drive_trouble(state):
+    """Drives that sharedbox-janitor's hourly look (lib/sbdrives.py) found something wrong with, besides what SMART's own
+    verdict says (sharedbox-health reports that)."""
+    out = []
+    for d in state.get("drives") or []:
+        why = [w for w in d.get("why") or [] if "failing" not in w]
+        if d.get("trouble") and why:
+            out.append(("red", f"the drive {d.get('model') or d.get('name')} has trouble: {'; '.join(why)}. If nobody acts, what "
+                               "is on it may be lost"))
+    return out
+
+
 # ---------- a passphrase at start ----------
 
 def unlocks_itself(dev):
@@ -303,6 +315,10 @@ def warnings(sb, cfg, now, maintenance=False):
         root = sbreserve.mount_of("/", table)
         return drive_problems(facts(), table, root_dev=root and root[3])
 
+    def trouble():
+        import sbdrives
+        return drive_trouble(sb.read_json(sbdrives.STATE, {}) or {})
+
     def memory():
         import sbtelemetry
         path = os.path.join(sbtelemetry.telemetry_dir(sb.STATE_DIR), "telemetry.db")
@@ -313,7 +329,7 @@ def warnings(sb, cfg, now, maintenance=False):
         return connect_problems(((sb.read_json(sb.T3_STATE, {}) or {}).get("accounts") or {}).get(own.pw_name if own else ""), now)
 
     out = []
-    for look in ([] if maintenance else [tailscale, drives]) + [
+    for look in ([] if maintenance else [tailscale, drives, trouble]) + [
             lambda: passphrase_problems(facts(), cfg), lambda: stuck_problems(sb.read_json(stuck_path(sb), {}) or {}, now),
             memory, connect]:
         try:

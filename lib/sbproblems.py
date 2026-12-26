@@ -74,6 +74,7 @@ KINDS = (
     (r"this machine is signed out of Tailscale", "signed-out", "a machine is signed out of Tailscale", True),
     (r"the drive for (.+?) isn't mounted", "drive-missing", "a data drive isn't there, so its files go to the main disk", True),
     (r"the drive at (.+?) is almost full", "drive-full", "a data drive is filling up", True),
+    (r"the drive (.+?) has trouble: ", "drive-trouble", "a drive has trouble", True),
     (r"somebody has to type a passphrase at every start", "passphrase", "a machine that restarts at night waits for a passphrase", True),
     (r"programs have been stuck waiting for a drive", "stuck", "programs wait for a drive that doesn't answer", True),
     (r"the memory ran out again and again", "memory", "a machine keeps running out of memory", True),
@@ -173,7 +174,7 @@ def classify(message, machine, owner, names=()):
             about = message.split()[1]
         elif kind in ("services", "exploited", "holes", "unit", "job"):
             about = " ".join(sorted(words(message, names)))
-        elif kind in ("sign-in-ends", "drive-missing", "drive-full"):
+        elif kind in ("sign-in-ends", "drive-missing", "drive-full", "drive-trouble"):
             about = m[1]
         return {"key": key_of(kind, machine if own else "", about), "kind": kind}
     return {"key": key_of("health", " ".join(sorted(words(message, names)))), "kind": "health"}

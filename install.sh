@@ -334,7 +334,7 @@ do_ systemctl daemon-reload
 # slice limits, folder owners, SHARED_GROUP = friends + admins (never starts/stops a server)
 do_ "$LIB/sharedbox-admin" reapply >/dev/null
 sb_enable --now sharedbox-provision.path sharedbox-requests.path sharedbox-janitor.timer \
-    sharedbox-tools-update.timer sharedbox-tick.timer sharedbox-sweep.timer
+    sharedbox-tools-update.timer sharedbox-tick.timer sharedbox-sweep.timer sharedbox-drives.timer
 # check queue: test runs, type checks, lints and builds take turns (CHECK_SLOTS). A restart continues anything it
 # had paused, then picks up the new code.
 sb_enable sharedbox-checkq.service

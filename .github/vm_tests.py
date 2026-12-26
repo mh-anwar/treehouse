@@ -31,6 +31,8 @@ TESTS = {
                      "lib/sb*problems.py", "lib/sbtelegram.py", *FED],
     "vm-full-disk": ["nix/tests/full-disk.nix", "nix/parts/machine.nix", "lib/sbreserve.py", "lib/sbwarn.py", "lib/sharedbox-health",
                      "systemd/sharedbox-disk-freed.service", "systemd/sharedbox-health*", *FED, *SETUP],
+    "vm-drives": ["nix/tests/drives.nix", "lib/sbdrives.py", "lib/sbclean.py", "lib/sharedbox-janitor", "lib/sbbackupauto.py",
+                  "systemd/sharedbox-drives.*", *FED, *SETUP],
     "vm-workspaces": ["nix/tests/workspaces.nix", "lib/sbworkspace.py", "lib/sbmulti.py"],
     "vm-container-ports": ["nix/tests/vm.nix", "nix/parts/firewall.nix", "nix/parts/devbox.nix", "nix/rootless-docker.sh"],
 }

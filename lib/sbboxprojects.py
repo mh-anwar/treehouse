@@ -680,6 +680,19 @@ def cmd_scratch_pass(a):
     json.dump(sbclean.run_scratch_pass(json.load(sys.stdin)), sys.stdout)
 
 
+def cmd_drives_pass(a):
+    """sharedbox-drives.timer: this account's idle folders in /tmp, to a second drive and later off it (sbdrives)."""
+    import sbdrives
+    json.dump(sbdrives.idle_pass(json.load(sys.stdin)), sys.stdout)
+
+
+def cmd_drives(a):
+    """`box drives`: every drive of this machine, what it is used for, and why not when it isn't."""
+    import sbdrives
+    state = sb.read_json(sbdrives.STATE, {}) or {}
+    print(sbdrives.dump(state) if a.json else "\n".join(sbdrives.lines(state)))
+
+
 def cmd_pass(a):
     import sbclean
     plan = json.load(sys.stdin)

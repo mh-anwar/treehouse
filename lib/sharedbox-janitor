@@ -31,6 +31,7 @@ import re
 import socket
 import selectors
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -62,7 +63,7 @@ def du(path):
         return None
 
 
-def user_pass(pw, plan, cmd="_pass", check=None, prefix=()):
+def user_pass(pw, plan, cmd="_pass", check=None, prefix=(), timeout=PASS_TIMEOUT):
     env = {"HOME": pw.pw_dir, "USER": pw.pw_name, "LOGNAME": pw.pw_name,
            "PATH": "/usr/local/bin:/usr/bin:/bin", "XDG_RUNTIME_DIR": f"/run/user/{pw.pw_uid}",
            "SHAREDBOX_LIB": sb.LIB_DIR, "SHAREDBOX_SHARE": sb.SHARE_DIR,
@@ -73,7 +74,7 @@ def user_pass(pw, plan, cmd="_pass", check=None, prefix=()):
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         env=env, cwd=pw.pw_dir)
     out, err = bytearray(), bytearray()
-    deadline = time.monotonic() + PASS_TIMEOUT
+    deadline = time.monotonic() + timeout
     try:
         try:
             p.stdin.write(json.dumps(plan).encode())
@@ -87,7 +88,7 @@ def user_pass(pw, plan, cmd="_pass", check=None, prefix=()):
             while sel.get_map():
                 left = deadline - time.monotonic()
                 if left <= 0:
-                    raise RuntimeError(f"timed out after {PASS_TIMEOUT}s")
+                    raise RuntimeError(f"timed out after {timeout}s")
                 for key, _ in sel.select(left):
                     chunk = os.read(key.fd, 1 << 16)
                     if not chunk:
@@ -1501,6 +1502,179 @@ def sweep_publish(sc, accts, found, log, now):
     sb.write_json(SWEEP_SUMMARY, summary, mode=0o644)
 
 
+# ---------- the other drives (lib/sbdrives.py; sharedbox-drives.timer, hourly) ----------
+
+def drive_places(cfg, tree, old):
+    """[{point, uuid, free, total, held, backups, room, why}] for every mounted filesystem that isn't on the system's drive.
+    Whatever touches a drive first does so in a process that can be left behind."""
+    import sbbackupauto as ba
+    import sbclean
+    import sbdrives as dr
+    boot = dr.boot_id()
+    devices = set()
+    for p in ("/", "/home", "/tmp", sb.STATE_DIR):
+        _, out = dr.ask(["findmnt", "-n", "-o", "SOURCE,FSTYPE", "--target", p], 30)
+        src, _, fs = (out.strip().splitlines() or [""])[-1].rpartition(" ")
+        if fs != "tmpfs":
+            devices.add(re.sub(r"\[.*\]$", "", src.strip()))
+    try:
+        with open("/etc/fstab") as f:
+            fstab = f.read()
+    except OSError:
+        fstab = ""
+    plenty = 1 << 60
+    fit, why = ba.judge_drives(tree, fstab, devices, lambda m: (plenty, plenty), lambda m: True, 0)
+    uuids = {m: p["uuid"] for d in dr.inventory(tree) for p in d["parts"] for m in p["mounts"]}
+    skip, out = str(cfg.get("SPARE_DRIVES_SKIP") or "").split(), []
+    for w in why:
+        point = w.split(" ")[0]
+        if not w.endswith("on the same drive as the files"):
+            out.append({"point": point, "uuid": uuids.get(point, ""), "free": 0, "total": 0, "held": 0, "backups": False,
+                        "room": 0, "why": [w]})
+    for m in sorted(fit):
+        r = {"point": m, "uuid": uuids.get(m, ""), "free": 0, "total": 0, "held": 0, "backups": False, "room": 0, "why": []}
+        out.append(r)
+        if (old.get("hangs") or {}).get(r["uuid"]) == boot:
+            r["why"].append(f"the drive at {m} stopped answering, so nothing is put on it until this machine restarts")
+            r["hangs"] = True
+            continue
+        said, r["free"], r["total"] = dr.probe(m)
+        if said != "ok":
+            r["hangs"] = said == "hangs"
+            r["why"].append({"hangs": f"the drive at {m} stopped answering, so nothing is put on it until this machine restarts",
+                             "differs": f"the drive at {m} gave back something else than was written to it"}.get(
+                                 said, f"nothing can be written to {m}"))
+            r["broken"] = said == "differs"
+            continue
+        if not ba.top_is_safe(cfg)(m):
+            r["why"].append(f"other accounts can write to {m} itself")
+            continue
+        inside = m.rstrip("/") + "/"
+        r["backups"] = any(str(cfg.get(k) or "").startswith(inside) for k in ("BACKUP_DIR", "BACKUP_SERVE_DIR")) \
+            or dr.has_backups(m)
+        idle = inside + dr.FOLDER
+        r["held"] = sbclean.tree_size(idle) if os.path.isdir(idle) and not os.path.islink(idle) else 0
+        if m in skip:
+            r["why"].append(f"{m} is left alone, as set for this machine")
+        else:
+            r["room"] = dr.room_for_idle(r["free"], r["total"], r["held"], r["backups"], ba.margin)
+    return out
+
+
+def idle_folder(point, pw):
+    """<drive>/treehouse-idle/<uid>, that account's alone, in a folder only root can write in. None: something else is there."""
+    import sbdrives as dr
+    top = os.path.join(point, dr.FOLDER)
+    own = os.path.join(top, str(pw.pw_uid))
+    for path, uid, gid, mode in ((top, 0, 0, 0o755), (own, pw.pw_uid, pw.pw_gid, 0o700)):
+        try:
+            os.mkdir(path, 0o700)
+            os.chown(path, uid, gid)
+            os.chmod(path, mode)
+        except FileExistsError:
+            pass
+        st = os.lstat(path)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid or st.st_mode & 0o022:
+            return None
+    return own
+
+
+def idle_accounts(cfg):
+    names = set(sb.friend_users()) | set(sb.admin_users(cfg))
+    owner = sb.owner_account(cfg)
+    if owner:
+        names.add(owner.pw_name)
+    for n in sorted(names):
+        try:
+            pw = pwd.getpwnam(n)
+        except KeyError:
+            continue
+        if pw.pw_uid:
+            yield pw
+
+
+def drive_use(d, places, spot):
+    """What a drive is used for, in a sentence."""
+    here = [p for p in places if p["point"] in {m for q in d["parts"] for m in q["mounts"]}]
+    if any(m == "/" for q in d["parts"] for m in q["mounts"]):
+        return here, "The system and everyone's files are on it."
+    if not here and d["removable"]:
+        return here, "Removable, so treehouse puts nothing on it."
+    if not here:
+        kinds = sorted({q["fstype"] for q in d["parts"] if q["fstype"]})
+        return here, (f"Not in use: what is on it ({', '.join(kinds)}) isn't opened at the start." if kinds else
+                      "Not in use: it is empty.") + " An agent can set it up (box help drives)."
+    uses = (["backups"] if any(p["backups"] for p in here) else []) + \
+        (["idle temporary files"] if spot and any(p is spot for p in here) else [])
+    return here, f"Used for {' and '.join(uses)}." if uses else "treehouse puts nothing on it now."
+
+
+def cmd_drives(cfg, a):
+    """Look at every drive, then let each account's idle folders in /tmp go to the best one besides the system's."""
+    import sbdrives as dr
+    old = sb.read_json(dr.STATE, {}) or {}
+    _, out = dr.ask(["lsblk", "-J", "-b", "-o", "NAME,PATH,TYPE,SIZE,MODEL,TRAN,ROTA,RM,HOTPLUG,FSTYPE,UUID,MOUNTPOINTS"], 30)
+    try:
+        tree = json.loads(out)
+    except ValueError:
+        sys.exit("the drives can't be listed")
+    boot, places, rows = dr.boot_id(), drive_places(cfg, tree, old), dr.inventory(tree)
+    was = {d.get("name"): d.get("counts") for d in old.get("drives") or []}
+    for d in rows:
+        mine = [p for p in places if p["point"] in {m for q in d["parts"] for m in q["mounts"]}]
+        d["counts"], bad = {}, []
+        if not any(p.get("hangs") for p in mine):   # smartctl would hang on it as well
+            d["counts"], bad = dr.smart_verdict(dr.ask(["smartctl", "-H", "-A", "/dev/" + d["name"]], 60)[1],
+                                                was.get(d["name"]) if old.get("boot") == boot else None)
+        d["bad"] = bad
+        for p in mine:
+            if bad:
+                p["room"] = 0
+                p["why"] += [f"the drive at {p['point']} can't be relied on: {w}" for w in bad]
+    on = str(cfg.get("SPARE_DRIVES") or "auto").strip().lower() not in ("off", "0", "no", "false")
+    spot = dr.choose(places) if on else None
+    total, free = sb.disk_free("/tmp")
+    move = bool(spot) and (100 * free / total < dr.MOVE_BELOW_PCT or tmp_in_memory())
+    state = {"ts": int(time.time()), "boot": boot, "hangs": {p["uuid"]: boot for p in places if p.get("hangs")}, "drives": []}
+    for d in rows:
+        here, use = drive_use(d, places, spot)
+        state["drives"].append({**{k: d[k] for k in ("name", "model", "kind", "size", "removable", "counts")}, "use": use,
+                                "why": sorted({w for p in here for w in p["why"]} | (set() if here else set(d["bad"]))),
+                                "trouble": bool(d["bad"]) or any(p.get("hangs") or p.get("broken") for p in here),
+                                "places": [{k: p[k] for k in ("point", "free", "total", "held", "backups")}
+                                           for p in here if p["total"]]})
+    if a.dry_run:
+        print("\n".join(dr.lines(state)))
+        return
+    sb.write_json(dr.STATE, state, mode=0o644)   # before anything is moved: it says which drive hangs
+    for p in places:
+        if not p["total"] or p.get("broken") or not (p is spot or p["held"]):
+            continue
+        room = p["room"]
+        for pw in idle_accounts(cfg):
+            own = idle_folder(p["point"], pw)
+            if not own:
+                continue
+            plan = {"dest": own, "room": room, "want": 20 * dr.GB, "move": move and p is spot,
+                    "min_days": max(1, sb.cfg_int(cfg, "TMP_TTL_DAYS")), "keep_days": dr.KEEP_DAYS}
+            try:
+                rep = user_pass(pw, plan, "_drives-pass", check=lambda r: isinstance(r, dict) and all(
+                    _is_int(r.get(k)) for k in ("moved", "bytes", "freed", "back")), timeout=dr.PASS_S + 1800)
+            except Exception as e:  # one account's trouble must not stop the others
+                print(f"{pw.pw_name}: idle files error: {str(e)[-300:]!r}", file=sys.stderr)
+                continue
+            room = max(0, room - rep["bytes"] + rep["freed"])
+            if rep["moved"] or rep["freed"]:
+                print(f"{pw.pw_name}: {rep['moved']} idle folders moved to {p['point']} ({sb.human(rep['bytes'])}), "
+                      f"{sb.human(rep['freed'])} old ones cleared there, {rep['back']} brought back")
+                sb.log_event("idle_moved", pw.pw_name, bytes=rep["bytes"], freed=rep["freed"])
+
+
+def tmp_in_memory():
+    with open("/proc/self/mountinfo") as f:
+        return any(ln.split()[4] == "/tmp" and " - tmpfs " in ln for ln in f)
+
+
 def main():
     if os.geteuid() != 0:
         sys.exit("sharedbox-janitor: must run as root")
@@ -1522,6 +1696,7 @@ def main():
     x = s.add_parser("sweep"); x.add_argument("--dry-run", action="store_true")
     x.add_argument("--state", help="with --dry-run: keep waiting times in this file instead of the real state")
     x.set_defaults(fn=cmd_sweep)
+    x = s.add_parser("drives"); x.add_argument("--dry-run", action="store_true"); x.set_defaults(fn=cmd_drives)
     # T3 over https (t3_https_pass): run at each install/update, when an account is created, and before a pairing link
     s.add_parser("t3-https").set_defaults(fn=lambda cfg, a: t3_https_pass(cfg, sb.friend_users()))
     a = p.parse_args()

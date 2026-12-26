@@ -656,6 +656,23 @@ Owner only: turning the machines on and off from another one. Treehouse never tu
 - A machine turned off this way stays off: the other machines don't wake it (they do wake one that drops off by
   itself, like after a power cut) until it's turned on again.
 
+@@ drives
+`box drives`: every drive of this machine, how it is doing, what it is used for, and why not when it isn't.
+- treehouse looks at them every hour. A second drive that is built in, mounted at every start and healthy is used by itself:
+  for backups (`box help backup`), and for idle temporary files.
+- Idle temporary files: once less than 40% of the system's disk is free, folders in /tmp of 100 MB and more that nobody used
+  for 6 hours move to that drive. A link stays in their place, so the path works as before. They are kept for up to 14
+  days there, less when that drive runs short of room. What is in use never moves.
+- To keep such a folder, copy the files and not the link: `cp -rL /tmp/x ~/x` or `cp -r /tmp/x/. ~/x`. (When only the link was
+  moved, treehouse brings the files to it before it clears the drive.)
+- A drive that stops answering, reports damaged spots or gets new connection errors is left alone, and it goes on the list of
+  problems. Drives on USB are never used by themselves.
+- A drive that is "Not in use" (for an agent of the owner account). Look at what is on it first: `lsblk -f`, and mount it read-only if it has
+  files. Formatting deletes everything on it for good: say in plain words which drive (model, size) and what is on it, and do it
+  only after a clear yes to exactly that from the owner. Then `sudo mkfs.ext4 -L data /dev/PARTITION`, add its UUID to
+  `services.treehouse.dataDisks` in /etc/nixos/treehouse.nix (`{ mountPoint = "/data"; uuid = "..."; fsType = "ext4"; }`) and run
+  `sudo treehouse-switch`. A missing drive never stops the machine from starting. treehouse uses it from the next hour on.
+- Leave a drive alone: `SPARE_DRIVES_SKIP=/data` in /etc/sharedbox/sharedbox.conf; `SPARE_DRIVES=off` for all of them.
 @@ records
 Every machine keeps a record of itself and the last copy of every other machine's record, so when one goes down
 the others still know everything about it. `box record` lists the machines and laptops (and prints the full

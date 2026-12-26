@@ -132,6 +132,8 @@ DEFAULTS = {
     "JOURNAL_KEEP_DAYS": "40",
     "JOURNAL_MAX_SIZE": "5G",
     "TMP_TTL_DAYS": "2",
+    "SPARE_DRIVES": "auto",       # idle folders in /tmp go to a second drive (lib/sbdrives.py); off = only look
+    "SPARE_DRIVES_SKIP": "",      # mount points to leave alone
     "WARN_DAYS": "3",
     # an expired project is moved to ~/.sharedbox/archive/ (restorable: `box restore NAME`) and deleted this
     # many days later; archives still count toward the disk budget and go first when someone is over it

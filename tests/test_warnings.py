@@ -245,7 +245,7 @@ class Together(unittest.TestCase):
         self.assertLessEqual(set(P.PERSON) | set(P.UNFIT) - {"break-in"}, kinds)
         with open(os.path.join(HERE, "..", "share", "crash-review", "PROBLEMS.md")) as f:
             rules = f.read()
-        for k in ("drive-missing", "drive-full", "passphrase", "stuck", "memory", "t3-connect"):
+        for k in ("drive-missing", "drive-full", "drive-trouble", "passphrase", "stuck", "memory", "t3-connect"):
             self.assertRegex(rules, rf"kind: {re.escape(k)}\b", "the agent's rules say nothing about it")
 
 
