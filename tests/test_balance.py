@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sbtestenv  # noqa: E402,F401  (first: shared conf/state for the run)
@@ -392,6 +393,21 @@ class Mirrors(unittest.TestCase):
         self.assertEqual(sbweekly.plan_from({}, False)["mirror_keep_days"], 7.0)
         self.assertEqual(sbweekly.plan_from({"MIRROR_KEEP_DAYS": "0"}, False)["mirror_keep_days"], 0.0)
         self.assertEqual(sbweekly.plan_from({"MIRROR_KEEP_DAYS": "x"}, False)["mirror_keep_days"], 7.0)
+
+    def test_a_low_disk_shortens_the_wait_but_0_still_means_never(self):
+        for setting, want in (("7", sbweekly.MIRROR_LOW_DAYS), ("1", 1.0), ("0", 0.0)):
+            self.assertEqual(sbweekly.plan_from({"MIRROR_KEEP_DAYS": setting}, False, low=True)["mirror_keep_days"], want)
+
+    def test_only_the_copies_when_asked(self):
+        old, recent = self.mirror("app-0123456789", 4, stamp_days=4), self.mirror("api-bbbbbbbbbb", 4, stamp_days=1)
+        cache = os.path.join(self.home, ".npm", "_cacache", "x")
+        touch(cache, 4)
+        plan = {**sbweekly.plan_from({}, False, low=True), "only_mirrors": True}
+        with mock.patch.dict(os.environ, {"HOME": self.home}):
+            rep = sbweekly.run_user(plan)
+        self.assertEqual({r["reason"] for r in rep["deleted"]}, {sbweekly.MIRROR_REASON})
+        self.assertFalse(os.path.exists(old))
+        self.assertTrue(os.path.exists(recent) and os.path.exists(cache))
 
 
 if __name__ == "__main__":

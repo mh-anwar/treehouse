@@ -258,7 +258,8 @@ Mirroring (a)'s *result* (same UID, groups, limits, port block) with (d)'s *tran
 
 Limits, janitor, tick, agent rules, `box` CLI: identical code and the same sharedbox.conf (except BOX_ROLE and
 public-site settings). Limits are copied per user. Projects are not shared: git is the source of truth; `box
-run` mirrors are caches, removed by the weekly clean once unused for MIRROR_KEEP_DAYS (7).
+run` mirrors are caches, removed by the weekly clean once unused for MIRROR_KEEP_DAYS (7). With less than
+DISK_LOW_FREE_PCT (20) of the disk free, they go after 2 unused days, checked every 6 hours.
 
 ### Setting it up
 

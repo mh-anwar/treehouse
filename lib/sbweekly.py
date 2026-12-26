@@ -14,7 +14,8 @@ Never touched, by construction and re-checked before every deletion (safe_target
   - ~/keep, ~/.claude, ~/.codex, ~/.t3, and anything inside a git repository
   - anything outside the fixed list of cache folders below, and anything reached through a symlink
 One more thing goes, by its own rules (mirror_targets): copies of projects that `box run` on another machine keeps
-here (~/.sharedbox/mirror/), once unused for MIRROR_KEEP_DAYS and not in use.
+here (~/.sharedbox/mirror/), once unused for MIRROR_KEEP_DAYS and not in use. While the disk is low that is
+MIRROR_LOW_DAYS, and the janitor looks at every run instead of once a week.
 
 Nothing here stops a running program: a cache whose tool is running right now (npm, go, pip, chrome, ...) is left
 for next week. A Docker daemon that isn't running is never started.
@@ -186,6 +187,7 @@ def select_targets(home, now=None, running=frozenset(), in_use=frozenset()):
 MIRROR_DIR = os.path.join(".sharedbox", "mirror")
 MIRROR_RE = re.compile(r"^[A-Za-z0-9._-]{1,40}-[0-9a-f]{10}$")   # sbmulti.mirror_rel: <folder name>-<10 hex>
 MIRROR_REASON = "box run copy of a project, unused"
+MIRROR_LOW_DAYS = 2.0   # with less than DISK_LOW_FREE_PCT free: a copy costs one more sync, a full disk stops everyone
 
 
 def mirror_last_used(path, now):
@@ -463,11 +465,15 @@ def native_pruners(home, plan, running, dry):
 # ---------- the passes ----------
 
 def run_user(plan):
-    """One account's weekly pass, run AS that account. plan: {"dry_run": bool, "uv_clean_gb": number}."""
+    """One account's weekly pass, run AS that account. plan: {"dry_run": bool, "uv_clean_gb": number}; with
+    "only_mirrors" just the project copies (the janitor's run on a low disk: caches in daily use stay)."""
     home = os.path.expanduser("~")
     dry = bool(plan.get("dry_run"))
-    running = running_tools()
     in_use = sbclean.my_paths()
+    if plan.get("only_mirrors"):
+        rows = mirror_pass(home, plan, dry, in_use)
+        return {"deleted": rows, "freed": sum(r["bytes"] for r in rows), "dry_run": dry}
+    running = running_tools()
     rows = []
     for path, reason in select_targets(home, running=running, in_use=in_use):
         if safe_target(path, home):  # checked again right before deleting
@@ -558,11 +564,14 @@ def due(cfg, last, now=None):
     return time.strftime("%a", time.localtime(now)) == weekday(cfg) or bool(last and now - last > 8 * DAY)
 
 
-def plan_from(cfg, dry):
+def plan_from(cfg, dry, low=False):
+    """low: the disk has less than DISK_LOW_FREE_PCT free. MIRROR_KEEP_DAYS=0 (never) holds then too."""
     try:
         keep = max(0.0, float(cfg.get("MIRROR_KEEP_DAYS", 7)))
     except (TypeError, ValueError):
         keep = 7.0
+    if low:
+        keep = min(keep, MIRROR_LOW_DAYS)
     return {"dry_run": bool(dry), "uv_clean_gb": float(cfg.get("UV_CACHE_CLEAN_GB") or 10), "mirror_keep_days": keep,
             "journal_keep_days": int(cfg.get("JOURNAL_KEEP_DAYS") or 40),
             "journal_max_size": str(cfg.get("JOURNAL_MAX_SIZE") or "5G")}

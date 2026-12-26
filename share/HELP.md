@@ -57,6 +57,8 @@ account is retried a few hours later). It only clears what rebuilds itself:
 - your Docker daemon (only if it's running): build cache unused for 7 days, untagged images, images built over 30
   days ago that no container uses (they re-download or rebuild), and containers stopped over 30 days ago that hold
   no data (no volume, not a database)
+- copies of projects from your other machines (`box run`, checks that moved), unused for a week; when the disk is low,
+  after 2 days and without waiting for the weekly run
 Never touched: Docker volumes (database data), running containers, images in use, `~/keep`, anything in a git
 repo, `~/.claude`, `~/.codex`, `~/.t3`. A cache whose tool is running right now (npm, go, pip, chrome, ...) waits for next week.
 - One exception: the git worktrees agents leave behind (`<repo>/.claude/worktrees/`, `~/.t3/worktrees/`,
