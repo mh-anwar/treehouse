@@ -8,9 +8,11 @@
 Stdlib only and runnable from a fresh clone, because install failures are the bugs that matter most.
 
 What leaves the machine: the description, the last lines of --log, and the treehouse version, distro, kernel,
-Python and systemd versions. Before anything is sent, the text is scrubbed: this machine's hostname, every local
-account name, home paths, IPv4/IPv6 addresses, emails, Tailscale names, the domains in sharedbox.conf and anything
-that looks like a token or key are replaced with placeholders.
+Python and systemd versions. Reports are public, so before anything is sent the text is scrubbed. Replaced with
+placeholders: machine and account names, people's names, GitHub sign-ins, project names (in paths, in folder names made
+from paths, and on their own), IP and MAC addresses, emails, phone numbers, Tailscale names, the domains in
+sharedbox.conf, everything lib/sbsecrets.py knows as a key, token or password, and the exact secrets in this account's
+own credential and .env files.
 
 How it's sent (UPSTREAM_ISSUES in /etc/sharedbox/sharedbox.conf):
   auto (default)  `gh issue create` when the GitHub CLI is signed in; otherwise a prefilled link to open
@@ -20,6 +22,8 @@ At most 5 reports a day per account, and the same title only once a day.
 """
 
 import argparse
+import functools
+import glob
 import ipaddress
 import json
 import os
@@ -42,6 +46,8 @@ LOG_LINES = 80
 URL_MAX = 7000   # GitHub rejects very long prefilled links
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)   # python3 -I leaves the script's own folder out
+import sbsecrets  # noqa: E402   (missing: no report at all, rather than one that isn't scrubbed)
 
 
 def conf():
@@ -109,7 +115,7 @@ def context():
 
 SECRET_RES = [
     re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"),
-    re.compile(r"\b(?:sk-[A-Za-z0-9_-]{16,}|xox[abpr]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|tskey-[A-Za-z0-9-]{10,})\b"),
+    re.compile(r"\b(?:sk-[A-Za-z0-9_-]{16,}|xox[abpr]-[A-Za-z0-9-]{10,}|A[KS]IA[0-9A-Z]{16}|tskey-[A-Za-z0-9-]{10,})\b"),
     re.compile(r"\b[A-Fa-f0-9]{32,}\b"),
     re.compile(r"\b[A-Za-z0-9+_-]{40,}={0,2}"),   # long base64-ish runs (no "/": keeps file paths)
     re.compile(r"\beyJ[\w-]+\.[\w-]+\.[\w-]*"),   # JWTs (each part alone is too short for the rule above)
@@ -133,11 +139,82 @@ EMAIL_RE = re.compile(r"(?<![\w.+-])[\w.+-]+@[\w-]+(?:\.[\w-]+)+\b")
 IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 IPV6_RE = re.compile(r"(?<![\w:])[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?![\w:])")   # checked by ipaddress
 TSNET_RE = re.compile(r"(?<![\w.-])[\w-]+(?:\.[\w-]+)*\.ts\.net\b")
+PHONE_RE = re.compile(r"(?<![\w+])\+\d[\d ().-]{7,18}\d(?!\w)")
 KEEP_IPS = {"127.0.0.1", "0.0.0.0", "255.255.255.255"}
+# Project names in paths. First folders that hold projects, then the names tools make from a whole path:
+# /tmp/claude-1000/-home-alice-shop, ~/.claude/projects/-home-alice-shop
+_NAME = r"[^/\s:'\"`<>|;,)\]]+"
+_HOLDS = r"(?:services|keep|code|projects?|src|dev|work|repos?|git|worktrees|documents|desktop|teams)"
+PROJECT_PATH_RES = [
+    (re.compile(rf"(\.t3/(?:worktrees|projects)/){_NAME}"), r"\1<project>"),
+    (re.compile(r"(?<![\w-])-(?:home|Users|root|srv)-[\w.-]+"), "-<path>"),
+    (re.compile(rf"/(?:home|Users)/{_NAME}/{_HOLDS}/{_NAME}", re.I), "/home/<user>/<project>"),
+    (re.compile(rf"((?<![\w/])~/|/root/|/srv/teams/)(?:{_HOLDS}/)?(?!\.){_NAME}", re.I), r"\1<project>"),
+    # a dot folder like .claude or .t3 stays: it's treehouse's or a tool's
+    (re.compile(rf"/(?:home|Users)/{_NAME}(/(?![.<]){_NAME})?"),
+     lambda m: "/home/<user>" + ("/<project>" if m.group(1) else "")),
+]
+# project folders with a name like these are ordinary words in a report; in a path they still go
+PLAIN_WORDS = set("""treehouse sharedbox server servers client web website site app apps api backend frontend docs doc test tests
+testing tools tool scripts script demo example examples infra config nix nixos home user users project projects path main
+master build dist lib bin src code data work repo repos git github skills notes plugin plugins package packages mobile
+desktop bot worker cli core common shared static public private secret machine email person box browser database backup
+backups service services install installer update python node docker linux agent agents claude codex opencode""".split())
+
+
+def _toplevel(home):
+    """Names of this account's project folders."""
+    out = set()
+    for pat in ("*", "code/*", "Code/*", "projects/*", "src/*", "dev/*", "work/*", "repos/*"):
+        out |= {os.path.basename(os.path.dirname(p)) for p in glob.glob(os.path.join(home, pat, ".git"))}
+    for pat in (".t3/projects/*", ".t3/worktrees/*", "services/*"):
+        out |= {os.path.basename(p) for p in glob.glob(os.path.join(home, pat)) if os.path.isdir(p)}
+    return out
+
+
+@functools.lru_cache(maxsize=4)
+def account_words(home):
+    """((word, placeholder), ...) of what this account can see: its projects, its people, its GitHub name, and the other
+    devices and people on its tailnet."""
+    words = {(n.lower(), "<project>") for n in _toplevel(home)}
+    logins = set()
+    try:
+        with open(os.path.join(home, ".config", "gh", "hosts.yml"), errors="replace") as f:
+            text = f.read()
+        logins |= set(re.findall(r"(?m)^\s+user:\s*([\w-]+)\s*$", text))
+        logins |= set(re.findall(r"(?m)^ {8}([\w-]+):\s*$", text))    # several sign-ins: users: NAME:
+    except OSError:
+        pass
+    words |= {(n.lower(), "<github-name>") for n in logins if n.lower() != UPSTREAM_REPO.split("/")[0].lower()}
+    _, me = run(["git", "config", "--global", "user.name"])
+    people = {me} | {p.pw_gecos.split(",")[0] for p in pwd.getpwall() if p.pw_uid >= 1000}
+    try:
+        ts = json.loads(run(["tailscale", "status", "--json"])[1] or "{}")
+        for d in [ts.get("Self") or {}, *(ts.get("Peer") or {}).values()]:
+            for n in (d.get("HostName"), str(d.get("DNSName") or "").split(".")[0]):
+                words.add((str(n or "").lower(), "<machine>"))
+        for u in (ts.get("User") or {}).values():
+            people.add(str(u.get("DisplayName") or ""))
+            words.add((str(u.get("LoginName") or "").split("@")[0].lower(), "<user>"))
+    except (ValueError, AttributeError, TypeError):
+        pass
+    words |= {(n.strip().lower(), "<person>") for n in people if " " in n.strip()}
+    return tuple(w for w in words if len(w[0]) >= 3 and w[0] not in PLAIN_WORDS and w[0] != "localhost"
+                 and w[0] != UPSTREAM_REPO.split("/")[0].lower())
+
+
+@functools.lru_cache(maxsize=4)
+def hider(home):
+    """lib/sbsecrets.py's detector, knowing the exact secrets in this account's files. The key only makes its tags."""
+    try:
+        held = sbsecrets.held_values(home, sbsecrets.held_files(home, budget=5.0))[0]
+    except Exception:  # noqa: BLE001 - an unreadable file: the known formats are still found
+        held = None
+    return sbsecrets.Hider(os.urandom(16), held)
 
 
 def private_words(cfg):
-    """(word, placeholder) pairs: this machine's names, accounts and configured domains/names."""
+    """(word, placeholder) pairs: this machine's names, accounts and configured domains/names, and account_words."""
     words = []
     for h in {socket.gethostname(), socket.getfqdn(), platform.node()}:
         if h and h not in ("localhost", "localhost.localdomain"):
@@ -153,7 +230,9 @@ def private_words(cfg):
                 continue
             if len(tok) >= 3 and not IPV4_RE.fullmatch(tok):
                 words.append((tok, "<configured-name>"))
-    return sorted(set(words), key=lambda w: -len(w[0]))   # longest first: a domain before its parts
+    seen = {w for w, _ in words}
+    words += [w for w in account_words(os.path.expanduser("~")) if w[0] not in seen]
+    return sorted(set(words), key=lambda w: (-len(w[0]), w))   # longest first: a domain before its parts
 
 
 def cap_line(line):
@@ -168,6 +247,7 @@ def cap_line(line):
 def scrub(text, cfg=None):
     cfg = conf() if cfg is None else cfg
     text = "\n".join(cap_line(ln) for ln in text.split("\n"))
+    text = sbsecrets.MARK.sub("<secret>", hider(os.path.expanduser("~")).hide(text))
     text = KV_SECRET_RE.sub(lambda m: m.group(1) + "<secret>", text)
     text = BEARER_RE.sub(lambda m: m.group(1) + " <secret>", text)
     text = URL_CRED_RE.sub(lambda m: m.group(1) + "<user>:<secret>@", text)
@@ -178,6 +258,7 @@ def scrub(text, cfg=None):
     text = GITHUB_RE.sub(lambda m: m.group(0) if f"{m.group(2)}/{m.group(3)}".lower().removesuffix(".git")
                          == UPSTREAM_REPO.lower() else m.group(1) + "<owner>/<repo>", text)
     text = EMAIL_RE.sub("<email>", text)
+    text = PHONE_RE.sub("<phone>", text)
     text = MAC_RE.sub("<mac>", text)
     text = TSNET_RE.sub("<tailnet-name>", text)
     text = IPV4_RE.sub(lambda m: m.group(0) if m.group(0) in KEEP_IPS else "<ip>", text)
@@ -189,9 +270,8 @@ def scrub(text, cfg=None):
         except ValueError:
             return m.group(0)
     text = IPV6_RE.sub(v6, text)
-    # the project folder goes too (a dot folder like .claude or .t3 stays: it's treehouse's or a tool's)
-    text = re.sub(r"/home/[^/\s:'\"]+(/[^./\s:'\"][^/\s:'\"]*)?", lambda m: "/home/<user>" + ("/<project>" if m.group(1)
-                                                                                   else ""), text)
+    for rx, to in PROJECT_PATH_RES:
+        text = rx.sub(to, text)
     for word, ph in private_words(cfg):
         # any case, and "-", "_" and "." count as separators: sb-alice.service, alice_db, OAKBOX.local
         text = re.sub(rf"(?<![A-Za-z0-9]){re.escape(word)}(?![A-Za-z0-9])", ph, text, flags=re.I)
@@ -305,7 +385,9 @@ def main(argv=None):
     kind, where = send(title, body)
     remember(title, where)
     if kind == "issue":
-        print(f"Reported to the treehouse project: {where}\nKeep working around it.")
+        print(f"Reported to the treehouse project: {where}\nThe report is public. Read it once: if it still names a "
+              "person, a project or anything private, take that out with `gh issue edit` and tell the user. Keep working "
+              "around the problem.")
     else:
         print("The GitHub CLI isn't signed in here, so ask the person to open this link and press Submit "
               f"(the report is already filled in, personal details removed):\n{where}")

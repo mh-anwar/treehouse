@@ -54,6 +54,8 @@ Whenever something of the machine or treehouse fails you, report it, also when y
 nobody reports. Once per problem, no secrets, never the user's own code; then keep going and tell the user in one line.
 - treehouse itself (a `box` command fails or says something untrue, work that should move or start doesn't, a link, server
   or sign-in it runs breaks, its help is wrong): `box report-bug "<what you ran, what happened, what you expected>"`.
+  These reports are public: describe treehouse's part only. No names of people, projects, clients or machines, nothing
+  from the user's files or chats (names and keys it recognises are removed, but don't rely on that).
 - This machine (slow, broken, a missing program, a limit): `box issue --kind <slow|broken|missing|limit|confusing|other>
   "<what> | <workaround> | <cost>"`.
 

@@ -3,6 +3,7 @@
 
 import os
 import socket
+import subprocess
 import sys
 import tempfile
 import time
@@ -64,6 +65,54 @@ class Scrub(unittest.TestCase):
         self.assertNotIn("oakbox", out.lower())
         self.assertNotIn("example", out.lower())
         self.assertIn("the treehouse installer", out)   # the product's own name stays
+
+    def test_every_known_key_format_goes(self):
+        for key in ("hf_" + "a1B2" * 9, "AIza" + "b2C3d" * 7, "glpat-" + "x9Y8" * 5, "sk_live_" + "a1B2" * 6,
+                    "ASIAABCDEFGHIJKLMNOP", "xapp-1-" + "A1b2" * 6, "npm_" + "a1B2" * 9):
+            self.assertNotIn(key[:14], sbreport.scrub(f"it printed {key} and stopped", {}), key[:6])
+
+    def test_project_names_in_paths(self):
+        for text in ("/home/alice/.t3/worktrees/moonshop/t3-1a2b/x.py", "/home/alice/.t3/projects/moonshop",
+                     "/tmp/claude-1000/-home-alice-moonshop/tasks/1", "~/.claude/projects/-home-alice-moonshop/a.jsonl",
+                     "/home/alice/moonshop/src", "/home/alice/services/moonshop/run.sh", "~/moonshop/a", "~/code/moonshop",
+                     "/Users/alice/Code/moonshop", "/srv/teams/moonshop/x", 'cd "/home/alice/moonshop"'):
+            out = sbreport.scrub(text, {})
+            self.assertNotIn("moonshop", out, text)
+            self.assertNotIn("alice", out, text)
+        for kept in ("/usr/lib/sharedbox/sbserve.py", "~/.claude/settings.json", "/var/lib/sharedbox/update.json", "a well-known -data-set"):
+            self.assertEqual(sbreport.scrub(kept, {}), kept)
+
+    def test_names_this_account_knows(self):
+        with tempfile.TemporaryDirectory() as home:
+            for d in ("moonshop/.git", "server/.git", ".t3/worktrees/acme-portal", ".config/gh"):
+                os.makedirs(os.path.join(home, d))
+            with open(os.path.join(home, ".config/gh/hosts.yml"), "w") as f:
+                f.write("github.com:\n    users:\n        ada-l:\n            oauth_token: x\n    user: ada-l\n")
+            with open(os.path.join(home, ".env"), "w") as f:
+                f.write("SHOP_PASSWORD=plum7tree9\n")
+            tailnet = ('{"Self": {"HostName": "oakbox"}, "Peer": {"k": {"HostName": "adas-phone", "DNSName": "adas-phone.x.ts.net."}},'
+                       ' "User": {"1": {"LoginName": "ada.love@example.org", "DisplayName": "Ada Love"}}}')
+
+            def run(cmd, timeout=10):
+                return (0, tailnet) if cmd[0] == "tailscale" else (0, "Ada Lovelace") if cmd[0] == "git" else (1, "")
+            sbreport.account_words.cache_clear()
+            sbreport.hider.cache_clear()
+            try:
+                with mock.patch.dict(os.environ, {"HOME": home}), mock.patch.object(sbreport, "run", run):
+                    out = sbreport.scrub("Ada Lovelace (ada-l, Ada Love) moved Moonshop and acme-portal from oakbox to adas-phone; "
+                                         "the server at treehouse said plum7tree9, call +1 416 555 0100", {})
+            finally:
+                sbreport.account_words.cache_clear()
+                sbreport.hider.cache_clear()
+        for leaked in ("ada", "love", "moonshop", "acme", "oakbox", "phone;", "plum7", "555"):
+            self.assertNotIn(leaked, out.lower(), out)
+        self.assertIn("the server at treehouse said <secret>", out)   # ordinary words stay readable
+
+    def test_runs_alone_from_a_checkout(self):
+        r = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "lib", "sbreport.py"), "x at 100.64.0.9", "--dry-run"],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("x at <ip>", r.stdout)
 
     def test_title_scrubbed_before_cut(self):
         long = "x" * 90 + " ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123"
