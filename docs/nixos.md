@@ -30,7 +30,7 @@ The treehouse repo is a flake:
 | `nixosModules.default` | Everything below. Importing it and setting `services.treehouse.enable = true` (the setup command does both) turns a NixOS machine into a treehouse machine. |
 | `packages.<system>.treehouse` | treehouse's code (`lib/`, `bin/`, `share/`, `systemd/`) as a package; scripts point at store paths. |
 | `packages.<system>.rescue` | The rescue system (kernel + initrd, runs from RAM, ~340 MB) every machine keeps on its EFI partition. |
-| `packages.<system>.setup` | `treehouse-setup`, `treehouse-switch`, `treehouse-convert`, `treehouse-remove-old` (also on every treehouse machine's PATH). |
+| `packages.<system>.setup` | `treehouse-setup`, `treehouse-switch`, `treehouse-convert`, `treehouse-remove-old`, `treehouse-stick` (also on every treehouse machine's PATH). |
 | `packages.<system>.installer` | A USB stick that installs NixOS with treehouse on an empty drive (section 2.1). |
 | `apps.<system>.setup` | The one command that turns a fresh NixOS into a treehouse machine (section 2). |
 | `apps.<system>.convert` | Moves a running Debian/Ubuntu treehouse machine onto NixOS in place (section 7). |
@@ -47,6 +47,7 @@ The module is split into parts that can each be turned off:
 | `network` | off; setup turns it on for wired machines | DHCP on every wired port, fixed link-local addresses (3.4). Tailscale is on either way. |
 | `memory` | on | earlyoom, systemd-oomd, zswap and a swap file, the memory sysctls (3.5). |
 | `devbox` | on | Prebuilt binaries run (nix-ld), `#!/bin/bash`-style scripts run (envfs), the usual toolchain, Docker (3.6). |
+| `firstStart` | on | The login screen says how far the setup is, until everything is ready (2.2). |
 | `nixBuilders` | on | Nix builds run on the linked machine with the most room, by themselves (3.8). Nothing without other machines in `BOXES`. |
 | `machine` | on | SSH keys-only, time sync, SMART, firmware updates, a bounded journal, store cleanup that always keeps the last versions, data disks (3.7). |
 | `converted` | off | The layout of a machine moved in place from another Linux (section 7). |
@@ -109,42 +110,73 @@ tailnet, as before.
 
 ### 2.1 An empty drive: the USB installer (`installer`)
 
-For a computer without NixOS, one USB stick does both. `nix build .#installer` makes
-`result/iso/treehouse-installer.iso` (~2 GB); write it to a stick (4 GB or more, erased) with balenaEtcher, Rufus or
-`dd`. The computer needs UEFI, Secure Boot off, internet (cable or Wi-Fi) and a drive of 60 GB or more.
+For a computer without NixOS, one USB stick does both. Making it is [usb-stick.md](usb-stick.md); this is how it
+works. The computer needs UEFI, Secure Boot off, internet (cable or Wi-Fi) and a drive of 60 GB or more.
 
-The stick starts `treehouse-install` (`nix/tools/treehouse-install`) on the screen by itself:
+**One image for everyone.** Each release has `treehouse-installer.iso` (about 1.9 GB; in parts if it ever passes
+GitHub's 2 GiB per file), its checksums, a description (`treehouse-installer.json`) and `treehouse-stick`. The image
+holds no secret, no SSH host key and no machine identity. It has room for answers: `/treehouse-auto.json`, 64 KB,
+empty. `treehouse-stick` finds that place in the image and fills it in while it writes the stick, so no program
+besides Python is needed, and no copy with secrets is made on the way. `nix build .#installer` builds the image, `nix
+run .#usb-auto -- --help` adds answers to it as a file.
 
-1. **Questions, all before anything is written**: Wi-Fi when there is no cable; the drive (SATA first, each with its
-   size, model, serial number and what is on it; never the stick itself); names for the machine and the admin
-   account, a password; SSH keys from a GitHub account; whether agents may use full control without the password;
-   time zone; the main machine to join, if any; the Tailscale sign-in, as a code to scan. Then a summary, and the
-   word ERASE.
+**Writing it** (`nix/tools/treehouse-stick`, one file, standard library only): a drive counts only when it is on USB,
+removable, writable, big enough and not in use by the running system. The go code is a checksum of the plan: the
+stick's model, size and serial number, the answers and the image. Right before opening the drive all of it is compared
+again. Only the opening needs an administrator, so nothing else runs as one: macOS' own `authopen` hands over the open
+drive, on Linux a few lines as root do (through `sudo` or the desktop's password window) after unmounting it and with
+`O_EXCL`; Windows can't hand over an open drive, there the writing process itself is the allowed one. The first 4 MB
+are written last, after everything else was read back: a stick that was cut off, is broken or smaller than it claims
+never starts.
+
+**On the computer** `treehouse-install` starts on the screen by itself:
+
+1. **Which drive.** With answers: the one they name (`--drive`); else the only built-in drive; else the first empty
+   one (SATA by port number, then NVMe). Empty means nothing is written on it, not that its partition table is gone.
+   When all of several drives hold data, or the named one isn't there, nothing is erased and the screen says so. It
+   shows for a minute what it will erase, compares model, size and serial number again and starts. Without answers it
+   asks, all questions first, then the word ERASE. USB drives never count.
 2. **The drive**: GPT, a 2 GB EFI partition, the rest ext4. Old LVM or RAID on that drive is let go first. No other
    drive is written to; filesystems labelled `data*` are mounted, as in setup.
 3. **The system**: `/etc/nixos` as setup writes it (`treehouse.nix` comes from the same code), locked to the newest
-   stable release, installed with `nixos-install`. There is no plain NixOS in between and no switch: the first start is
-   already treehouse, and it has to pass the health gate like every new version.
-4. **What moves over**: the Tailscale sign-in (the stick's own Tailscale is stopped first, so only one ever uses it)
-   and the Wi-Fi network. The password goes only into `/etc/shadow`, never into `/etc/nixos`.
+   stable release, installed with `nixos-install`. There is no plain NixOS in between and no switch: the first start
+   is already treehouse, and it has to pass the health gate like every new version.
+4. **What moves over**: a Tailscale sign-in (the stick's own Tailscale is stopped first, so only one ever uses it) and
+   the Wi-Fi network. A password goes only into `/etc/shadow`, never into `/etc/nixos`. With answers the account has
+   none (SSH keys and Tailscale only).
+5. **Afterwards** the answers on the stick are overwritten: the one-time key is used up and the Wi-Fi password is on
+   the machine.
 
-**A stick that asks nothing** (`nix run .#usb-auto -- --help`): the same image with the answers added, for setting up
-another machine. Plug it in, start the computer from it, walk away. It takes the **first drive** (SATA by port number, then
-NVMe; never a USB one), shows for a minute what it will erase, installs and restarts from that drive.
-
-- It never asks. Without internet or a drive it waits and goes on by itself; a failed installation is tried three times.
-- Internet: a cable, or the network given with `--wifi`.
-- A computer with treehouse on **any** drive is left alone and turned off, so a stick left in, or put into the wrong
-  machine, erases nothing. An installation that was cut off doesn't count as one.
-- `--like-this-machine` copies the shared settings of the machine it is made on (limits, updates, who may join, CPU protections, ...: `SHARED_SETTINGS` in
-  `lib/sbfed.py`). Without it the new machine starts with treehouse's defaults.
-- The account has no password (SSH keys and Tailscale only). The image can hold a one-time Tailscale key and a Wi-Fi password:
-  it is made outside the Nix store, readable by its owner only. `--join` needs a one-time key. If sign-in fails, a named
-  machine is unknown or the target drive has no unique serial number, the unattended installer stops before erasing it.
+- What is missing (internet, a drive) it waits for; a failed installation is tried three times. `--join` needs a
+  one-time Tailscale key; when that sign-in fails or a named machine is unknown, it stops before erasing anything.
   Joining machines start with sign-ups closed until they receive the main machine's choices.
+- A computer whose clock is years behind gets the time from the internet first (every certificate would look invalid),
+  and keeps it.
+- **A computer that already has treehouse** is started from its own drive, through the firmware's one-time start;
+  nothing is erased. So a stick that was left in doesn't keep a machine from coming back after a restart. If the
+  firmware comes back to the stick, that drive goes first in the boot order; if that doesn't help either, the screen
+  asks to take the stick out, and it tries again every 10 minutes. A stick without answers does the same after a
+  minute, unless somebody presses Enter to install again.
 
-The drive starts in another computer too (3.1). A computer that started the stick the legacy way is told how to
-change that, and nothing is written.
+The drive starts in another computer too (3.1). A computer that started the stick the legacy way is told how to change
+that, and nothing is written.
+
+### 2.2 What the screen says (`firstStart`)
+
+A new machine's own screen is the only thing a person has until it is reachable. The stick and the installed machine
+show one state at a time from one table (`lib/sbconsole.py`, [screen-codes.md](screen-codes.md)): please wait, your
+turn, something broke, ready, or ready but something is missing; whether anything was erased; and a fixed code to
+photograph. The state is data first (`/run/treehouse/installer.json` on the stick, also one line of JSON per change on
+the first serial port; `treehouse-screen --json` on the machine) and chosen from facts: exit codes, unit states,
+Tailscale's status, `tools.json`. The screen shows only the table's sentences: no account, address, network name, key
+or program output. Drives appear with the last 4 characters of their serial number.
+
+On the installed machine `treehouse-first-start.service` writes the text into `/run/issue.d`, which the login prompt
+shows above itself, and ends when everything is ready. Until the machine was ready once, it also starts the Tailscale
+sign-in and shows its code; later it never does, so that nobody at the keyboard can take a machine that was signed out
+into their own network. A restart that a treehouse program causes (the health gate, the network guard, updates, the
+regular one) is announced there with its reason. A deadline that systemd or the watchdog enforces can't say anything
+first. `services.treehouse.firstStart.enable = false` turns it off.
 
 ## 3. The machine layer (what keeps a machine reachable)
 
@@ -649,12 +681,17 @@ before changing anything.
 | `vm-workspaces` | Two machines, one agent at work on the other with its own service: a power cut there (also half way through a second start and a save) and one at home. Saved work is home before it, saving goes on after it, services come back when asked for, nothing is saved twice |
 | `vm-accounts` | The owner account's servers run without a login; a friend sets up their own Docker, runs a container and reaches its published port, and all of it is back after a restart; containers are in the limited group, and a switch to a changed Docker unit stops none |
 | `vm-container-ports` | A container that publishes on every address, IPv4 and IPv6: a switch closes it to the home network without restarting Docker or cutting an open connection; this machine, Tailscale, other containers, an account's own Docker and outgoing traffic work as before; a port opened on purpose is reachable |
+| `vm-first-start` | The login screen without internet, with a sign-in waiting, with the coding agents missing (never "ready"), ready; a planned restart shows up and goes away again; signed out later it offers no sign-in |
 | `vm-crash-log` | A machine without UEFI keeps a kernel crash's last lines over the restart |
 | `vm-rescue-image` | The rescue system boots from RAM: SSH with the key from the EFI partition, Tailscale's state copied, watchdog on; unclaimed, it gives the newest versions another try and reboots |
 
-The USB installer (2.1) needs the internet: it is rehearsed by hand in a UEFI VM with an empty SATA disk and the image as
-a USB disk; `tests/test_nixos_installer.py` covers its decisions. Two more things need the internet or another system's
-disk image, so they are rehearsed in a VM that `nix/tests/uefi-vm.sh` starts: `treehouse-setup` on a fresh NixOS (`nix build .#test-fresh-image`), and
+The USB installer (2.1) needs the internet, so its test isn't a Nix check: `nix/tests/install-vm.py` makes a stick
+from an image with `treehouse-stick`, starts a UEFI computer from it as a USB drive its firmware prefers, and looks at
+the result (what it proves is at its top). `.github/workflows/image.yml` runs it on the exact file before a release
+publishes it, with the right clock and with one that is years behind, and `install-check.yml` every night on the
+published release; `tests/test_nixos_installer.py` covers the decisions, `stick.yml` writes to virtual drives on
+macOS, Windows and Linux. Two more things need the internet or another system's disk image, so they are rehearsed in a
+VM that `nix/tests/uefi-vm.sh` starts: `treehouse-setup` on a fresh NixOS (`nix build .#test-fresh-image`), and
 `treehouse-convert` on an Ubuntu image (harden, prepare, one-time boots back to the old system, promote).
 
 ### Keeping a second backup on another drive

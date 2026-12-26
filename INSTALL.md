@@ -31,10 +31,9 @@ Run `hostnamectl; cat /etc/os-release; id; systemctl --version | head -1; python
 - **NixOS** (`ID=nixos` in /etc/os-release): go on with step 1.
 - **A machine that already runs treehouse on Debian/Ubuntu**: it moves to NixOS in place, keeping its files, accounts
   and settings: [docs/nixos.md](docs/nixos.md) section 7. Skip the rest of this file.
-- **Any other system, or an empty drive**: treehouse is a NixOS add-on. Build the USB installer on any machine with Nix
-  (`nix build github:mh-anwar/treehouse#installer`, [docs/nixos.md](docs/nixos.md) section 2.1) and give the owner the
-  image: it installs NixOS and treehouse together and asks its questions on the screen. Tell them it erases the drive
-  they pick there. Afterwards go on with step 1, skipping step 3's setup command.
+- **Any other system, or an empty drive**: treehouse is a NixOS add-on. Make a USB stick from the person's own computer with
+  [docs/usb-stick.md](docs/usb-stick.md): you show one plan, they say go, and the stick installs NixOS and treehouse
+  together. It erases the stick and a drive in the new machine; the plan names both. Afterwards go on with step 4.
 
 ## 1. Ask first (one message, all at once)
 1. **Admins:** which accounts on this machine belong to the owner? They are never limited. Suggest the

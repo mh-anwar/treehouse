@@ -732,6 +732,7 @@ def act(name, obs):
         if os.path.exists(gate) and run([gate, "check", "--repair", "--quiet", "--why", "net-guard"], 1800)[0] == 75:
             journal_notice("net-guard: not restarting: the startup chain wouldn't come back (sharedbox-recovery status)")
             return
+        run([os.path.join(os.path.dirname(gate), "treehouse-screen"), "restarting", "net-guard"], 30)
         run(["journalctl", "--sync"], 20)
         systemctl("reboot")
 

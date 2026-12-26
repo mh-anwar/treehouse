@@ -58,7 +58,7 @@ class Nightly(unittest.TestCase):
             sh.assert_not_called()
         with open(os.path.join(ROOT, ".github", "workflows", "nightly.yml")) as f:
             text = f.read()
-        self.assertRegex(text, r"needs: \[ plan, test \]")
+        self.assertRegex(text, r"needs: \[ plan, test, image \]")
         self.assertEqual(len(re.findall(r"contents: write", text)), 1)      # only the job that publishes
 
 

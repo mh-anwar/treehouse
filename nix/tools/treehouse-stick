@@ -1,0 +1,1180 @@
+#!/usr/bin/env python3
+"""treehouse-stick: make a USB stick that sets up a treehouse machine (docs/usb-stick.md). For an AI agent on macOS, Linux or
+Windows, or on a treehouse machine the stick is plugged into. One file, Python 3.9 or newer, nothing to install.
+
+  treehouse-stick look                    read-only: this computer, its USB sticks, SSH keys and time zone
+  treehouse-stick secret tailscale-key    ask for a secret in a private window (or: --from-stdin, --from-file FILE)
+  treehouse-stick secret wifi-password
+  treehouse-stick plan --stick DEV --host NAME --owner NAME [...]    check every answer and print ONE plan. Changes nothing
+  treehouse-stick make --go CODE          after the person said "go" to that plan: download, write, read back, eject
+  treehouse-stick status                  how far `make` is (run `make` in the background, look with this)
+  treehouse-stick image --out FILE        only download and check the release's image (exit status 3: no release has one)
+  treehouse-stick file --image ISO --out FILE [...]    the same answers on an image file, no drive involved
+  treehouse-stick forget                  delete everything this program keeps here (secrets, download, plan)
+
+Add --json to look, plan, status and make for data instead of text.
+
+How it stays safe: only a removable USB drive that holds no part of the running system can be chosen; the go code belongs to
+one plan (that drive by model, size and serial number, those answers); the drive is compared again right before it is
+opened, and then only that open file is written. The part that makes the stick start comes last, after everything else was
+read back, so a stick that was cut off or is damaged never starts half an installer.
+
+The image is the same for everyone and holds no secret. Its answers file (/treehouse-auto.json) has a fixed size, mostly
+empty: the answers go into it while the image is written, so no copy with secrets is ever made on this computer.
+"""
+import argparse
+import base64
+import binascii
+import contextlib
+import hashlib
+import json
+import os
+import platform
+import plistlib
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+if sys.version_info < (3, 9):
+    raise SystemExit("treehouse-stick needs Python 3.9 or newer")
+
+REPO = "mh-anwar/treehouse"
+KEYS_URL = "https://login.tailscale.com/admin/settings/keys"
+MANIFEST = "treehouse-installer.json"
+ANSWERS_NAME = "treehouse-auto.json"
+ANSWERS_SIZE = 64 * 1024
+CHUNK = 4 << 20                 # a multiple of every sector size
+HEAD = 4 << 20                  # the partition table and the start of the file system: written last
+SECRETS = {"tailscale-key": "authkey", "wifi-password": "wifi"}
+MAC, WINDOWS = sys.platform == "darwin", os.name == "nt"
+RESERVED = {"root", "nixos", "nobody", "sharedbox", "sbshared", "friends", "daemon", "sshd", "messagebus", "wheel",
+            "users", "docker", "adm", "kvm", "ssh-users", "systemd-journal"}
+
+
+class Stop(Exception):
+    """Something to tell the person or their agent, as it is."""
+    status = 1
+
+
+class NoImage(Stop):
+    status = 3                  # not an error of this computer: there is nothing to download yet
+
+
+def sh(cmd, timeout=60, **kw):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, **kw)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return subprocess.CompletedProcess(cmd, 127, "", str(e))
+
+
+def gb(n):
+    return f"{int(n) / 10**9:.1f} GB" if int(n) < 10 * 10**9 else f"{int(n) / 10**9:.0f} GB"
+
+
+# ---------- the answers: checked here, while somebody can still correct them, and again by the installer ----------
+def check_name(a):
+    if not re.fullmatch(r"[a-z][a-z0-9-]{0,30}", a or "") or a.endswith("-"):
+        return "Small letters, digits and dashes, starting with a letter."
+    return None
+
+
+def check_owner(a):
+    return check_name(a) or ("That name is taken by the system." if a in RESERVED else None)
+
+
+def check_zone(a, zones=None):
+    """zones: the names the image knows. Without a list, only the form can be checked."""
+    ok = re.fullmatch(r"[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+){0,2}", a or "") and (not zones or a in zones)
+    return None if ok else "Write it like America/Toronto or Europe/Berlin (a big city in your time zone)."
+
+
+def check_wifi(name, password):
+    if not name or len(name.encode()) > 32 or re.search(r"[\x00-\x1f\x7f]", name):
+        return "A Wi-Fi name has 1 to 32 characters."
+    if password and not re.fullmatch(r"[\x20-\x7e]{8,63}|[0-9a-fA-F]{64}", password):
+        return "A Wi-Fi password has 8 to 63 plain characters."
+    return None
+
+
+def check_authkey(key):
+    if re.match(r"tskey-(api|client|scim|webhook)-", key or ""):
+        return "That is another kind of Tailscale key. It has to be an auth key (it starts with tskey-auth-)."
+    if not re.fullmatch(r"tskey-auth-[A-Za-z0-9]+-[A-Za-z0-9]+", key or ""):
+        return "That isn't a Tailscale auth key (it starts with tskey-auth-)."
+    return None
+
+
+def ssh_key(line):
+    """(the key on one clean line, None) or (None, what is wrong with it)."""
+    line = (line or "").strip()
+    if "PRIVATE KEY" in line:
+        return None, "That is a private key. The public one is in the file that ends in .pub."
+    m = re.fullmatch(r"((?:ssh|ecdsa|sk)-[A-Za-z0-9@.-]+)\s+([A-Za-z0-9+/]+=*)(?:\s+(.*))?", line)
+    if not m:
+        return None, "That isn't an SSH public key."
+    try:
+        raw = base64.b64decode(m.group(2), validate=True)
+        n = int.from_bytes(raw[:4], "big")
+        inside = raw[4:4 + n].decode("ascii")
+    except (binascii.Error, ValueError):
+        inside, raw, n = "", b"", 0
+    if inside != m.group(1) or len(raw) < 4 + n + 32:
+        return None, "That SSH public key is damaged or cut off."
+    note = re.sub(r"[^\w@.+ -]", "", m.group(3) or "", flags=re.A).strip()[:60]
+    return " ".join(x for x in (m.group(1), m.group(2), note) if x), None
+
+
+def key_line(key):
+    kind, blob, *note = key.split(" ", 2)
+    digest = base64.b64encode(hashlib.sha256(base64.b64decode(blob)).digest()).decode().rstrip("=")
+    return f"{note[0] if note else kind} (SHA256:{digest[:12]}...)"
+
+
+def problem_with(a, zones=None):
+    """The first thing wrong with a complete set of answers, or None. The installer asks the same function."""
+    settings = a.get("settings") or {}
+    for k, v in settings.items():
+        if not re.fullmatch(r"[A-Z][A-Z0-9_]*", str(k)) or re.search(r"[\r\n\0]", str(v)):
+            return f"The setting {k!r} can't be used."
+    names = [a.get("join") or "x", *(a.get("others") or [])]
+    p = check_name(a.get("host")) or check_owner(a.get("owner")) or check_zone(a.get("zone"), zones) or \
+        next((x for x in map(check_name, names) if x), None)
+    if p:
+        return p
+    if a.get("join") and a["host"] in names:
+        return "The new machine needs a name of its own, not one of the machines it joins."
+    if not a.get("keys"):       # there is no password either: nobody could get in
+        return "There is no SSH key."
+    bad = [ssh_key(k)[1] for k in a["keys"]]
+    if any(bad):
+        return next(b for b in bad if b)
+    if a.get("wifi"):
+        return check_wifi(a["wifi"].get("name", ""), a["wifi"].get("password", ""))
+    return None
+
+
+# ---------- the answers file inside the image ----------
+def answers_place(read_at):
+    """(offset, size) of the answers file in an ISO 9660 image or a stick. read_at(offset, length) -> bytes."""
+    pvd = read_at(16 * 2048, 2048)
+    if pvd[:6] != b"\x01CD001":
+        raise Stop("That isn't a treehouse installer image.")
+    root = pvd[156:190]
+    start, size = int.from_bytes(root[2:6], "little"), int.from_bytes(root[10:14], "little")
+    if size > 1 << 20:
+        raise Stop("That isn't a treehouse installer image.")
+    d, i = read_at(start * 2048, size), 0
+    while i < len(d):
+        n = d[i]
+        if n == 0:                  # records don't cross a sector: the rest of this one is empty
+            i = (i // 2048 + 1) * 2048
+            continue
+        name = d[i + 33:i + 33 + d[i + 32]].decode("ascii", "replace").split(";")[0].rstrip(".").lower()
+        # ISO 9660 may shorten or change a name; the full one is in the extension after it
+        if name.replace("_", "-") == ANSWERS_NAME or ANSWERS_NAME.encode() in d[i:i + n]:
+            return int.from_bytes(d[i + 2:i + 6], "little") * 2048, int.from_bytes(d[i + 10:i + 14], "little")
+        i += n
+    raise Stop("This installer image is too old: it has no place for answers.")
+
+
+def answers_bytes(answers, size=ANSWERS_SIZE):
+    raw = json.dumps(answers).encode()
+    if len(raw) > size:
+        raise Stop("The answers are too long: use fewer SSH keys.")
+    return raw + b" " * (size - len(raw))
+
+
+# ---------- what is plugged in ----------
+def lsblk_drives(tree):
+    """Linux: lsblk's JSON as drives."""
+    out = []
+    for d in tree.get("blockdevices", []):
+        if d.get("type") not in ("disk", "loop"):
+            continue
+        found, mounts = [], []
+
+        def walk(nodes):
+            for n in nodes:
+                if n.get("fstype"):
+                    found.append(n["fstype"] + (f" \"{n['label']}\"" if n.get("label") else ""))
+                if n.get("mountpoint"):
+                    mounts.append(n["mountpoint"])
+                walk(n.get("children") or [])
+        walk([d])
+        yes = (True, 1, "1")
+        out.append({"dev": d["path"], "model": " ".join(((d.get("vendor") or "") + " " + (d.get("model") or "")).split()),
+                    "serial": (d.get("serial") or "").strip(), "size": int(d.get("size") or 0), "usb": d.get("tran") == "usb",
+                    "removable": d.get("rm") in yes, "readonly": d.get("ro") in yes, "virtual": d.get("type") == "loop",
+                    "system": any(m == "[SWAP]" or not m.startswith(("/media/", "/run/media/", "/mnt/")) for m in mounts),
+                    "contents": found})
+    return out
+
+
+def mac_serials(registry):
+    """{disk name: USB serial number} from `ioreg -a -r -c IOUSBHostDevice -l` (a tree: the disk hangs below its stick)."""
+    out = {}
+
+    def walk(node, serial):
+        serial = node.get("USB Serial Number") or node.get("kUSBSerialNumberString") or serial
+        if node.get("BSD Name") and serial:
+            out[node["BSD Name"]] = str(serial).strip()
+        for c in node.get("IORegistryEntryChildren") or []:
+            walk(c, serial)
+    for n in registry if isinstance(registry, list) else [registry]:
+        walk(n, "")
+    return out
+
+
+def mac_drives(listing, info, serials):
+    """macOS: `diskutil list -plist`, a function for `diskutil info -plist DISK`, and the serial numbers."""
+    out = []
+    for d in listing.get("AllDisksAndPartitions", []):
+        name = d["DeviceIdentifier"]
+        i = info(name)
+        parts = d.get("Partitions") or []
+        found = [str(p.get("Content") or "") + (f" \"{p['VolumeName']}\"" if p.get("VolumeName") else "") for p in parts]
+        if d.get("VolumeName"):
+            found.append(f"\"{d['VolumeName']}\"")
+        mounts = [p.get("MountPoint") for p in [d, *parts] if p.get("MountPoint")]
+        virtual = i.get("VirtualOrPhysical") == "Virtual" or i.get("BusProtocol") == "Disk Image"
+        out.append({"dev": "/dev/" + name, "model": " ".join(str(i.get("MediaName") or i.get("IORegistryEntryName") or "").split()),
+                    "serial": serials.get(name, ""), "size": int(i.get("TotalSize") or i.get("Size") or d.get("Size") or 0),
+                    "usb": i.get("BusProtocol") == "USB" and not i.get("Internal"),
+                    "removable": bool(i.get("RemovableMedia") or i.get("Removable")), "readonly": not i.get("WritableMedia", True),
+                    "virtual": virtual, "system": any(not m.startswith("/Volumes/") for m in mounts), "contents": found})
+    return out
+
+
+WIN_DRIVES = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+$media = @{}; Get-CimInstance Win32_DiskDrive | ForEach-Object { $media[[int]$_.Index] = $_.MediaType }
+@(Get-Disk | ForEach-Object {
+  $n = $_.Number
+  $vol = @(Get-Partition -DiskNumber $n | ForEach-Object { $v = $_ | Get-Volume; if ($v) { "$($v.FileSystem) `"$($v.FileSystemLabel)`" $($_.DriveLetter)" } })
+  @{ number = $n; model = "$($_.FriendlyName)"; serial = "$($_.SerialNumber)"; size = $_.Size; bus = "$($_.BusType)"; media = "$($media[[int]$n])"
+     readonly = $_.IsReadOnly; system = ($_.IsSystem -or $_.IsBoot); contents = $vol }
+}) | ConvertTo-Json -Depth 4 -Compress
+"""
+
+
+def win_drives(found):
+    """Windows: what WIN_DRIVES prints."""
+    out = []
+    for d in found if isinstance(found, list) else [found] if found else []:
+        c = d.get("contents") or []
+        out.append({"dev": f"\\\\.\\PhysicalDrive{d['number']}", "model": " ".join((d.get("model") or "").split()),
+                    "serial": (d.get("serial") or "").strip().strip("\0"), "size": int(d.get("size") or 0), "usb": d.get("bus") == "USB",
+                    "removable": "removable" in (d.get("media") or "").lower(), "readonly": bool(d.get("readonly")),
+                    "virtual": "Virtual" in (d.get("bus") or ""), "system": bool(d.get("system")),
+                    "contents": [" ".join(x.split()) for x in ([c] if isinstance(c, str) else c)]})
+    return out
+
+
+def powershell(script, timeout=120):
+    return sh(["powershell", "-NoProfile", "-NonInteractive", "-Command", script], timeout)
+
+
+def drives():
+    try:
+        if MAC:
+            def info(name):
+                return plistlib.loads(sh(["diskutil", "info", "-plist", name]).stdout.encode())
+            reg = sh(["ioreg", "-a", "-r", "-c", "IOUSBHostDevice", "-l"]).stdout.encode()
+            return mac_drives(plistlib.loads(sh(["diskutil", "list", "-plist"]).stdout.encode()), info,
+                              mac_serials(plistlib.loads(reg)) if reg.strip() else {})
+        if WINDOWS:
+            return win_drives(json.loads(powershell(WIN_DRIVES).stdout or "[]"))
+        return lsblk_drives(json.loads(sh(["lsblk", "-Jb", "-o", "NAME,PATH,TYPE,SIZE,RO,RM,TRAN,VENDOR,MODEL,SERIAL,LABEL,FSTYPE,"
+                                           "MOUNTPOINT"]).stdout))
+    except (ValueError, KeyError, plistlib.InvalidFileException) as e:
+        raise Stop(f"Couldn't read the list of drives: {e}") from None
+
+
+def why_not(d, need=0):
+    """Why this drive may not be written, or ''. The rules have no switch: TREEHOUSE_STICK_TEST_DRIVE only ever allows a
+    virtual drive (a file), for the tests."""
+    if d["virtual"] and os.environ.get("TREEHOUSE_STICK_TEST_DRIVE") == d["dev"]:
+        return ""
+    if not d["usb"]:
+        return "it isn't a USB drive"
+    if d["system"]:
+        return "this computer is using it"
+    if not d["removable"]:
+        return "it is a USB hard disk or SSD, not a stick"
+    if d["readonly"]:
+        return "it is write-protected"
+    if d["size"] < max(need, 10**6):
+        return "it is empty (a card reader without a card)" if d["size"] < 10**6 else f"it is too small ({gb(need)} is the least)"
+    return ""
+
+
+def identity(d):
+    return {k: d[k] for k in ("model", "serial", "size")}
+
+
+def drive_line(d):
+    return f"{d['model'] or 'USB drive'}, {gb(d['size'])}" + (f", serial number {d['serial']}" if d["serial"] else ", no serial number")
+
+
+def the_drive(want, need=0):
+    """The drive of the plan, looked up again now. By what it is, never by its name alone: names move between drives."""
+    found = [d for d in drives() if identity(d) == identity(want)]
+    if not found:
+        raise Stop("The USB stick of this plan isn't plugged in any more, or it is another one. Nothing was written.")
+    if len(found) > 1:
+        raise Stop("Two USB sticks look exactly the same. Take one out. Nothing was written.")
+    if found[0]["dev"] != want["dev"]:
+        raise Stop("The USB stick was plugged in again since the plan. Make a new plan. Nothing was written.")
+    if why_not(found[0], need):
+        raise Stop(f"This drive can't be used: {why_not(found[0], need)}. Nothing was written.")
+    return found[0]
+
+
+# ---------- what else the plan needs to know about this computer ----------
+def zone_here():
+    if WINDOWS:
+        return ""               # Windows has names of its own: the agent translates `tzutil /g`
+    m = re.search(r"zoneinfo(?:\.default)?/(.+)$", os.path.realpath("/etc/localtime"))
+    return m.group(1) if m else ""
+
+
+def keys_here():
+    d, out = os.path.expanduser("~/.ssh"), []
+    for f in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+        if f.endswith(".pub"):
+            with contextlib.suppress(OSError):
+                with open(os.path.join(d, f), errors="replace") as fh:
+                    key, _p = ssh_key(fh.readline())
+                    if key:
+                        out.append({"file": os.path.join(d, f), "key": key, "shown": key_line(key)})
+    return out
+
+
+def tailnet():
+    """The machine names Tailscale knows here, or None when it isn't signed in or installed."""
+    exe = shutil.which("tailscale") or ("/Applications/Tailscale.app/Contents/MacOS/Tailscale" if MAC else "tailscale")
+    try:
+        d = json.loads(sh([exe, "status", "--json"], 15).stdout)
+    except ValueError:
+        return None
+    if d.get("BackendState") != "Running":
+        return None
+    peers = [d.get("Self") or {}, *(d.get("Peer") or {}).values()]
+    return sorted({(p.get("DNSName") or p.get("HostName") or "").split(".")[0].lower() for p in peers} - {""})
+
+
+def treehouse_here():
+    return os.path.isfile("/etc/treehouse/version") and os.path.isfile("/usr/lib/sharedbox/sbfed.py")
+
+
+def password_step():
+    """What the person has to do so that the stick can be written, in words. '' when nothing."""
+    if WINDOWS:
+        import ctypes
+        return "" if ctypes.windll.shell32.IsUserAnAdmin() else "Click Yes in the Windows window that asks whether Python may make changes."
+    if os.geteuid() == 0:
+        return ""
+    if MAC:
+        return "Type your Mac's password (or use Touch ID) in the macOS window that asks to change the USB stick."
+    if sh(["sudo", "-n", "true"], 10).returncode == 0:
+        return ""
+    if shutil.which("pkexec") and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        return "Type this computer's password in the window that asks for it."
+    return "NOT POSSIBLE FROM HERE: this account can't write to a drive without a password, and there is no window to ask in."
+
+
+def look():
+    wsl = not (MAC or WINDOWS) and "microsoft" in platform.release().lower()
+    ds = [{**d, "why_not": why_not(d)} for d in drives()]
+    return {"system": "macOS" if MAC else "Windows" if WINDOWS else "Linux", "machine": platform.machine(),
+            "note": "Linux inside Windows can't see USB sticks: run this with Windows' own Python." if wsl else "",
+            "treehouse_machine": treehouse_here(), "sticks": [d for d in ds if not d["why_not"]],
+            "refused": [{"dev": d["dev"], "model": d["model"], "why": d["why_not"]} for d in ds if d["why_not"] and d["usb"]],
+            "free_here": shutil.disk_usage(os.path.expanduser("~")).free, "time_zone": zone_here(), "ssh_keys": keys_here(),
+            "tailscale_machines": tailnet(), "account": re.sub(r"[^a-z0-9-]", "", os.path.basename(os.path.expanduser("~")).lower()),
+            "password_step": password_step()}
+
+
+# ---------- this program's own folder ----------
+WORK = None
+
+
+def work_dir():
+    d = WORK or os.environ.get("TREEHOUSE_STICK_DIR") or os.path.join(os.path.expanduser("~"), ".treehouse-stick")
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    if not WINDOWS:             # a home folder on Windows is private to its account already
+        st = os.stat(d)
+        if st.st_uid != os.geteuid() and os.geteuid() != 0:
+            raise Stop(f"{d} belongs to another account.")
+        os.chmod(d, 0o700)
+    return d
+
+
+def keep(name, data):
+    path = os.path.join(work_dir(), name)
+    fd = os.open(path + ".new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(data if isinstance(data, str) else json.dumps(data, indent=1))
+    os.replace(path + ".new", path)
+    return path
+
+
+def kept(name):
+    with contextlib.suppress(OSError):
+        with open(os.path.join(work_dir(), name)) as f:
+            return f.read()
+    return ""
+
+
+def kept_json(name):
+    try:
+        return json.loads(kept(name))
+    except ValueError:
+        return {}
+
+
+def drop(*names):
+    for n in names:
+        with contextlib.suppress(OSError):
+            os.unlink(os.path.join(work_dir(), n))
+
+
+def secret_window(what):
+    """Ask in a window of the system, so that a secret never goes through a chat. None: there is no window here."""
+    label = {"tailscale-key": "Paste the one-time Tailscale key for the new treehouse machine.",
+             "wifi-password": "Type the password of the Wi-Fi network the new treehouse machine should use."}[what]
+    if MAC:
+        r = sh(["osascript", "-e", f'text returned of (display dialog "{label}" with title "treehouse" default answer "" '
+                'with hidden answer buttons {"Cancel", "OK"} default button "OK")'], 600)
+    elif WINDOWS:
+        r = powershell(f"(Get-Credential -UserName 'treehouse' -Message '{label}').GetNetworkCredential().Password", 600)
+    elif os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
+        if shutil.which("zenity"):
+            r = sh(["zenity", "--password", "--title", label], 600)
+        elif shutil.which("kdialog"):
+            r = sh(["kdialog", "--title", "treehouse", "--password", label], 600)
+        else:
+            return None
+    else:
+        return None
+    if r.returncode != 0:
+        raise Stop("The window was closed without an answer.")
+    return r.stdout.rstrip("\r\n")
+
+
+def cmd_secret(a):
+    if a.from_stdin:
+        value = sys.stdin.readline().rstrip("\r\n")
+    elif a.from_file:
+        with open(a.from_file) as f:
+            value = f.read().strip("\r\n")
+    else:
+        value = secret_window(a.what)
+        if value is None:
+            raise Stop("There is no window to ask in here. Put it in a private file with your own secret prompt and use --from-file.")
+    if a.what == "tailscale-key":
+        value = value.strip()
+        problem = check_authkey(value)
+    else:
+        problem = check_wifi("x", value) or (None if value else "That was empty.")
+    if problem:
+        raise Stop(problem)
+    keep(a.what, value)
+    print("Saved for this stick. It is deleted here once the stick is made.")
+
+
+# ---------- the image ----------
+def curl(*args, timeout=60):
+    if not shutil.which("curl"):
+        raise Stop("curl is missing on this computer.")
+    r = sh(["curl", "-fsSL", "--retry", "4", "--connect-timeout", "20", *args], timeout)
+    if r.returncode:
+        raise Stop("GitHub didn't answer. Check this computer's internet connection and try again.")
+    return r.stdout
+
+
+def newest_with_image(releases, tag=""):
+    """(tag, {asset name: URL}) of the newest stable release that has an image, or of the release TAG."""
+    def key(r):
+        m = re.fullmatch(r"nixos-v(\d+)\.(\d+)\.(\d+)", r.get("tag_name", ""))
+        return tuple(map(int, m.groups())) if m else None
+    fits = []
+    for r in releases:
+        assets = {x["name"]: x["browser_download_url"] for x in r.get("assets", [])}
+        if MANIFEST in assets and not r.get("draft"):
+            if tag and r["tag_name"] == tag:
+                return tag, assets
+            if not tag and key(r) and not r.get("prerelease"):
+                fits.append((key(r), r["tag_name"], assets))
+    if not fits:
+        raise NoImage(f"The release {tag} has no installer image." if tag else "No treehouse release has an installer image yet.")
+    return max(fits, key=lambda x: x[0])[1:]
+
+
+def check_manifest(m):
+    ok = isinstance(m, dict) and m.get("answers") == 1 and re.fullmatch(r"[0-9a-f]{64}", str(m.get("sha256"))) and \
+        re.fullmatch(r"[0-9a-f]{40}", str(m.get("commit"))) and m.get("parts") and all(
+            re.fullmatch(r"[A-Za-z0-9._-]+", str(p.get("name"))) and re.fullmatch(r"[0-9a-f]{64}", str(p.get("sha256")))
+            and isinstance(p.get("size"), int) for p in m["parts"]) and sum(p["size"] for p in m["parts"]) == m.get("size")
+    if not ok:
+        raise Stop("This treehouse release describes its image in a way this program doesn't know. Get the newest treehouse-stick.")
+    return m
+
+
+def find_image(tag=""):
+    tag, assets = newest_with_image(json.loads(curl(f"https://api.github.com/repos/{REPO}/releases?per_page=100")), tag)
+    m = check_manifest(json.loads(curl(assets[MANIFEST])))
+    parts = [{**p, "url": assets.get(p["name"], "")} for p in m["parts"]]
+    if not all(p["url"].startswith("https://") for p in parts):
+        raise Stop(f"The release {tag} is still being published. Try again in a few minutes.")
+    return {"tag": tag, "commit": m["commit"], "size": m["size"], "sha256": m["sha256"], "parts": parts, "zones": m.get("zones") or []}
+
+
+def sha256_of(path, progress=None):
+    h, done = hashlib.sha256(), 0
+    with open(path, "rb") as f:
+        while True:
+            b = f.read(CHUNK)
+            if not b:
+                return h.hexdigest()
+            h.update(b)
+            done += len(b)
+            if progress:
+                progress(done)
+
+
+def local_image(path):
+    size = os.path.getsize(path)
+    return {"tag": "", "file": os.path.abspath(path), "size": size, "sha256": sha256_of(path), "commit": "", "zones": []}
+
+
+def fetch(image, report):
+    """The image as one checked file here. A download that was cut off goes on where it stopped."""
+    if image.get("file"):
+        if sha256_of(image["file"]) != image["sha256"]:
+            raise Stop("The image file changed since the plan.")
+        return image["file"]
+    whole = os.path.join(work_dir(), f"installer-{image['sha256'][:16]}.iso")
+    if os.path.exists(whole) and os.path.getsize(whole) == image["size"] and sha256_of(whole) == image["sha256"]:
+        return whole
+    left = image["size"] - sum(os.path.getsize(p) for p in _part_files(image) if os.path.exists(p))
+    if shutil.disk_usage(work_dir()).free < left + 10**9:
+        raise Stop(f"This computer needs {gb(left + 10**9)} of free space for the download.")
+    before = 0
+    for p, path in zip(image["parts"], _part_files(image)):
+        for again in (False, True):
+            if os.path.exists(path) and os.path.getsize(path) > p["size"]:
+                os.unlink(path)
+            cmd = ["curl", "-fsSL", "-C", "-", "--retry", "8", "--retry-delay", "3", "--connect-timeout", "20", "-o", path, p["url"]]
+            have = os.path.getsize(path) if os.path.exists(path) else 0
+            if have < p["size"]:
+                proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                while proc.poll() is None:
+                    report("download", before + (os.path.getsize(path) if os.path.exists(path) else 0), image["size"])
+                    time.sleep(1)
+                if proc.returncode:
+                    raise Stop("The download stopped. Run the same command again: it goes on where it stopped.")
+            if sha256_of(path) == p["sha256"]:
+                break
+            os.unlink(path)             # damaged: once more from the start
+            if again:
+                raise Stop("The download is damaged: its checksum is wrong. Nothing was written. Try again later.")
+        before += p["size"]
+    first, *rest = _part_files(image)
+    with open(first, "ab") as out:
+        for path in rest:
+            with open(path, "rb") as f:
+                shutil.copyfileobj(f, out, CHUNK)
+            os.unlink(path)
+    if sha256_of(first) != image["sha256"]:
+        os.unlink(first)
+        raise Stop("The download is damaged: its checksum is wrong. Nothing was written. Try again later.")
+    os.replace(first, whole)
+    return whole
+
+
+def _part_files(image):
+    return [os.path.join(work_dir(), f"part-{p['sha256'][:16]}") for p in image.get("parts", [])]
+
+
+# ---------- the plan ----------
+def shared_settings():
+    """--like-this-machine: the shared settings as they are in use on this treehouse machine (lib/sbfed.py)."""
+    sys.path.insert(0, os.environ.get("TREEHOUSE_LIB", "/usr/lib/sharedbox"))
+    try:
+        import sbcommon
+        import sbfed
+    except ImportError:
+        raise Stop("--like-this-machine only works on a treehouse machine.") from None
+    if not os.access(sbcommon.CONF_PATH, os.R_OK):
+        raise Stop("This machine's settings can't be read by this account.")
+    return {k: str(v) for k, v in sbfed.shared_settings(sbcommon.load_config()).items()}
+
+
+def drive_wanted(text):
+    """--drive "MODEL:END-OF-SERIAL" or just the end of the serial number: the one drive in the new machine that may be erased."""
+    model, _, serial = text.rpartition(":")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{4,}", serial.strip()):
+        raise Stop("--drive needs at least the last 4 characters of the drive's serial number, e.g. --drive 'Samsung SSD 870:1234'")
+    return {"model": " ".join(model.split()), "serial_end": serial.strip()}
+
+
+def answers_from(a, image):
+    """The answers without secrets, checked. A problem here is one sentence for the person."""
+    keys = []
+    for path in a.keys or []:
+        try:
+            with open(os.path.expanduser(path), errors="replace") as f:
+                lines = [x for x in f if x.strip() and not x.lstrip().startswith("#")]
+        except OSError:
+            raise Stop(f"The SSH key file {path} can't be read.") from None
+        for line in lines:
+            if re.match(r"\s*(command|from|restrict|no-|permit|environment)", line):
+                continue                # a key with options is for one job, not for signing in
+            key, problem = ssh_key(line)
+            if problem:
+                raise Stop(f"{path}: {problem}")
+            if key not in keys:
+                keys.append(key)
+    if a.new_key and not keys:
+        keys = [NEW_KEY]
+    ans = {"v": 1, "host": a.host, "owner": a.owner, "zone": a.zone or zone_here(), "keys": keys, "join": a.join,
+           "others": [o for o in a.others.split(",") if o], "nopasswd": bool(a.passwordless_sudo), "wifi": {"name": a.wifi} if a.wifi else None,
+           "drive": drive_wanted(a.drive) if a.drive else None,
+           "settings": shared_settings() if a.like_this_machine else {}}
+    if a.source:
+        ans["source"] = a.source
+    checked = {**ans, "keys": [k for k in keys if k != NEW_KEY] or ([SAMPLE_KEY] if keys else [])}
+    problem = problem_with(checked, image.get("zones") or system_zones())
+    if problem:
+        raise Stop(problem)
+    return ans
+
+
+NEW_KEY = "(a new key, made on this computer)"
+SAMPLE_KEY = "ssh-ed25519 " + base64.b64encode(b"\0\0\0\x0bssh-ed25519\0\0\0\x20" + b"\0" * 32).decode()
+
+
+def system_zones():
+    try:
+        import zoneinfo
+        return zoneinfo.available_timezones()
+    except ImportError:
+        return set()
+
+
+def secrets_for(a):
+    """{authkey, wifi password} from the private files. Read again when the stick is written."""
+    def one(path, name):
+        if path:
+            try:
+                with open(path) as f:
+                    return f.read().strip("\r\n")
+            except OSError:
+                raise Stop(f"{path} can't be read.") from None
+        return kept(name)
+    key = "" if a["screen_signin"] else one(a["authkey_file"], "tailscale-key").strip()
+    pw = one(a["wifi_password_file"], "wifi-password") if a["wifi"] else ""
+    if key and check_authkey(key):
+        raise Stop(check_authkey(key))
+    if a["wifi"]:
+        if not pw and not a["wifi_open"]:
+            raise Stop("The Wi-Fi password is missing: treehouse-stick secret wifi-password (or --wifi-open for a network without one).")
+        if check_wifi(a["wifi"], pw):
+            raise Stop(check_wifi(a["wifi"], pw))
+    if a["join"] and not key:
+        raise Stop("A machine that joins others needs a one-time Tailscale key first: treehouse-stick secret tailscale-key")
+    return {"authkey": key, "wifi": pw}
+
+
+def go_code(plan):
+    body = {k: plan[k] for k in ("stick", "answers", "image", "secrets")}
+    return hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()[:8]
+
+
+def plan_text(p):
+    a, s = p["answers"], p["stick"]
+    want = a["drive"]
+    target = (f"The drive {want['model'] + ' ' if want['model'] else ''}whose serial number ends in {want['serial_end']}. If it isn't there, "
+              "nothing is erased." if want else
+              "The only built-in drive, WHATEVER IS ON IT. With several drives: an empty one; if all of them hold data, nothing is "
+              "erased and its screen asks which one.")
+    copied = ["SSH key: " + (k if k == NEW_KEY else key_line(k)) for k in a["keys"]]
+    if a["wifi"]:
+        copied.append(f"The Wi-Fi network {a['wifi']['name']}" + (" and its password" if p["secrets"]["wifi"] else "")
+                      + " (stays on the new machine, removed from the stick)")
+    if p["secrets"]["authkey"]:
+        copied.append("A one-time Tailscale key (used once, then removed from the stick)")
+    if a["settings"]:
+        copied.append(f"{len(a['settings'])} shared settings of this treehouse machine")
+    signins = [p["password_step"]] if p["password_step"] else []
+    signins.append("Tailscale: nothing to do, the key signs the new machine in." if p["secrets"]["authkey"] else
+                   "Tailscale: when the new machine shows a code on its screen, scan it with your phone and approve.")
+    signins.append("Your AI account (Claude, ChatGPT or Google): later, on the new machine's dashboard.")
+    out = ["THE PLAN (nothing has been changed yet)", "", "Will be ERASED:",
+           f"  1. The USB stick in this computer: {drive_line(s)}", f"     On it now: {', '.join(s['contents']) or 'nothing found'}",
+           f"  2. In the new machine: {target}", "Not touched: every other drive, here and there.", "", "The new machine:",
+           f"  Name {a['host']}, account {a['owner']}, time zone {a['zone']}" + (f", joins {', '.join([a['join'], *a['others']])}" if a["join"] else ""),
+           "  Agents of that account " + ("have full control of the machine without a password" if a["nopasswd"] else
+                                          "can't change the system. You can, over SSH as root with the key below."),
+           "", "Copied to it:", *("  - " + c for c in copied), "", "What you do yourself:", *("  - " + x for x in signins),
+           "  - Plug the stick into the new machine and start it from the stick (Secure Boot has to be off).", "",
+           f"Downloads: {gb(p['image']['size'])} here (deleted afterwards), several GB on the new machine.", "",
+           "Say \"go\" to do exactly this."]
+    return "\n".join(out)
+
+
+def cmd_plan(a):
+    image = local_image(a.image) if a.image else find_image(a.release)
+    names = {a.stick, "/dev/" + a.stick, "\\\\.\\PhysicalDrive" + a.stick}
+    found = [d for d in drives() if d["dev"] in names]
+    if not found:
+        raise Stop(f"There is no drive {a.stick}. treehouse-stick look lists them.")
+    if why_not(found[0], image["size"]):
+        raise Stop(f"{a.stick} can't be used: {why_not(found[0], image['size'])}.")
+    files = {"wifi": a.wifi, "wifi_open": a.wifi_open, "join": a.join, "screen_signin": a.signin_on_screen,
+             "authkey_file": os.path.abspath(a.authkey_file) if a.authkey_file else "",
+             "wifi_password_file": os.path.abspath(a.wifi_password_file) if a.wifi_password_file else ""}
+    answers = answers_from(a, image)
+    sec = secrets_for(files)
+    image.pop("zones", None)
+    step = password_step()
+    if step.startswith("NOT POSSIBLE"):
+        raise Stop(step[len("NOT POSSIBLE FROM HERE: "):].capitalize())
+    plan = {"stick": found[0], "answers": answers, "image": image, "files": files, "password_step": step,
+            "secrets": {k: hashlib.sha256(v.encode()).hexdigest()[:16] if v else "" for k, v in sec.items()}}
+    plan["go"] = go_code(plan)
+    taken = a.host in (tailnet() or [])
+    keep("plan.json", plan)
+    drop("status.json")
+    if a.json:
+        print(json.dumps({"plan": plan_text(plan), "go": plan["go"], "warning": f"{a.host} is taken in Tailscale" if taken else ""}))
+        return
+    print(plan_text(plan))
+    print(f"\n[for the agent] After the person said go to THIS plan: treehouse-stick make --go {plan['go']}")
+    if taken:
+        print(f"[for the agent] Tailscale already has a machine called {a.host}: the new one would get another address name. Pick another name.")
+
+
+# ---------- writing ----------
+def open_as_root(dev, want):
+    """Linux: this same file, as root, looks at the drive once more, unmounts it, opens it (refused while anything uses it) and
+    hands over nothing but the open drive. Everything else keeps running as the person."""
+    how = ["sudo", "-n"] if sh(["sudo", "-n", "true"], 10).returncode == 0 else ["pkexec"]
+    d = tempfile.mkdtemp(prefix="ts-")
+    path = os.path.join(d, "s")
+    try:
+        with socket.socket(socket.AF_UNIX) as srv:
+            srv.bind(path)
+            srv.listen(1)
+            env = ["env", f"PATH={os.environ.get('PATH', '')}", f"TREEHOUSE_STICK_TEST_DRIVE={os.environ.get('TREEHOUSE_STICK_TEST_DRIVE', '')}"]
+            p = subprocess.Popen([*how, *env, sys.executable, "-I", os.path.abspath(__file__), "_open", dev, json.dumps(identity(want)), path],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            srv.settimeout(0.5)
+            while True:
+                try:
+                    c, _ = srv.accept()
+                    break
+                except socket.timeout:
+                    if p.poll() is not None:
+                        raise Stop((p.stderr.read().strip().splitlines() or ["The password window was closed. Nothing was written."])[-1]) from None
+            with c:
+                _msg, fds, _f, _a = socket.recv_fds(c, 16, 1)
+            err = p.communicate()[1]
+            if not fds:
+                raise Stop((err.strip().splitlines() or ["The stick couldn't be opened."])[-1])
+            return fds[0]
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def open_linux(dev):
+    """As root: nothing on it stays mounted, and O_EXCL refuses a drive that anything still uses."""
+    for line in sh(["lsblk", "-nrpo", "NAME,MOUNTPOINT", dev]).stdout.splitlines():
+        name, _, mount = line.partition(" ")
+        if mount and sh(["umount", name]).returncode:
+            raise Stop("A program still uses the USB stick. Close its window and try again.")
+    try:
+        return os.open(dev, os.O_RDWR | os.O_EXCL)
+    except OSError as e:
+        raise Stop(f"The stick couldn't be opened: {e.strerror}. Nothing was written.") from None
+
+
+def cmd_open(a):
+    want = {**json.loads(a.identity), "dev": a.dev}
+    the_drive(want)
+    fd = open_linux(a.dev)
+    with socket.socket(socket.AF_UNIX) as c:
+        c.connect(a.socket)
+        socket.send_fds(c, [b"1"], [fd])
+
+
+def open_mac(dev):
+    """macOS' own helper asks for the password in its own window and hands over the open drive (man authopen)."""
+    if sh(["diskutil", "unmountDisk", dev], 120).returncode:
+        raise Stop("A program still uses the USB stick. Close its window and try again.")
+    raw = dev.replace("/dev/disk", "/dev/rdisk")
+    if os.geteuid() == 0:
+        return os.open(raw, os.O_RDWR)
+    ours, theirs = socket.socketpair()
+    with ours, theirs:
+        p = subprocess.Popen(["/usr/libexec/authopen", "-stdoutpipe", "-o", str(os.O_RDWR), raw], stdout=theirs, stderr=subprocess.DEVNULL)
+        theirs.close()
+        try:
+            _msg, fds, _f, _a = socket.recv_fds(ours, 64, 1)
+        except OSError:
+            fds = []
+        p.wait()
+    if not fds:
+        raise Stop("macOS didn't allow writing to the stick (the window was closed, or the password was wrong). Nothing was written.")
+    return fds[0]
+
+
+def open_windows(dev):
+    n = re.fullmatch(r"\\\\\.\\PhysicalDrive(\d+)", dev).group(1)
+    r = powershell(f"$ErrorActionPreference='Stop'; if ((Get-Disk -Number {n}).PartitionStyle -ne 'RAW') "
+                   f"{{ Clear-Disk -Number {n} -RemoveData -RemoveOEM -Confirm:$false }}")
+    if r.returncode:
+        raise Stop("Windows didn't let go of the USB stick. Close every window that shows it and try again.")
+    return os.open(dev, os.O_RDWR | os.O_BINARY)
+
+
+def open_drive(want):
+    if MAC:
+        return open_mac(want["dev"])
+    if WINDOWS:
+        return open_windows(want["dev"])
+    if os.geteuid() == 0:
+        return open_linux(want["dev"])
+    return open_as_root(want["dev"], want)
+
+
+def full_read(fd, off, n):
+    os.lseek(fd, off, os.SEEK_SET)
+    out = b""
+    while len(out) < n:
+        b = os.read(fd, n - len(out))
+        if not b:
+            break
+        out += b
+    return out
+
+
+def full_write(fd, off, data):
+    os.lseek(fd, off, os.SEEK_SET)
+    view = memoryview(data)
+    while view:
+        view = view[os.write(fd, view):]
+
+
+def flush(fd):
+    os.fsync(fd)
+    if hasattr(os, "posix_fadvise"):        # reading back must ask the stick, not this computer's memory
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+
+
+def image_chunks(path, answers):
+    """(offset, bytes) of the image with the answers in their place, in whole chunks. Nothing with secrets goes to a file."""
+    with open(path, "rb") as f:
+        def read_at(off, n):
+            f.seek(off)
+            return f.read(n)
+        place, size = answers_place(read_at)
+        fill = answers_bytes(answers, size)
+        off = 0
+        while True:
+            b = read_at(off, CHUNK)
+            if not b:
+                return
+            lo, hi = max(place, off), min(place + size, off + len(b))
+            if lo < hi:
+                b = b[:lo - off] + fill[lo - place:hi - place] + b[hi - off:]
+            yield off, b + b"\0" * (-len(b) % 4096)
+            off += CHUNK
+
+
+def write_image(fd, path, answers, report):
+    """Everything but the start, read back; then the start, read back. A stick is only ever startable when all of it is right."""
+    total, sums, head = os.path.getsize(path), {}, None
+    try:
+        for off, b in image_chunks(path, answers):
+            if off < HEAD:
+                head = b
+                full_write(fd, 0, b"\0" * len(b))       # an old system on the stick mustn't start either
+                continue
+            sums[off] = (len(b), hashlib.sha256(b).digest())
+            full_write(fd, off, b)
+            if not off % (16 * CHUNK):
+                flush(fd)
+            report("write", off + len(b), total)
+        flush(fd)
+        for off, (n, want) in sums.items():
+            if hashlib.sha256(full_read(fd, off, n)).digest() != want:
+                raise Stop("The stick doesn't give back what was written: it is broken, or smaller than it claims. Use another one.")
+            report("read back", off + n, total)
+        full_write(fd, 0, head)
+        flush(fd)
+        if full_read(fd, 0, len(head)) != head:
+            raise Stop("The stick doesn't give back what was written: it is broken. Use another one.")
+    except OSError as e:
+        raise Stop(f"The stick stopped working while it was written ({e.strerror}). Plug it in again or use another one.") from None
+
+
+class Report:
+    """How far it is: status.json for an agent that looks now and then, a line every 5 % for one that reads along."""
+    def __init__(self, as_json=False):
+        self.as_json, self.last, self.wrote = as_json, None, 0.0
+
+    def __call__(self, step, done=0, total=0, **more):
+        pct = min(100, int(done * 100 / total)) if total else 0
+        mark = (step, pct // 5)
+        if mark == self.last and time.time() - self.wrote < 2:
+            return
+        st = {"step": step, "percent": pct, "done": done, "total": total, "updated": int(time.time()), "pid": os.getpid(), **more}
+        keep("status.json", st)
+        self.wrote = time.time()
+        if mark != self.last:
+            print(json.dumps(st) if self.as_json else f"{step}: {pct} %" if total else more.get("message") or step, flush=True)
+        self.last = mark
+
+
+def new_ssh_key():
+    path = os.path.join(os.path.expanduser("~"), ".ssh", "id_ed25519")
+    if not os.path.exists(path):
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        if sh(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", path], stdin=subprocess.DEVNULL).returncode:
+            raise Stop("Couldn't make an SSH key on this computer.")
+    with open(path + ".pub") as f:
+        key, problem = ssh_key(f.readline())
+    if problem:
+        raise Stop(problem)
+    return key
+
+
+def full_answers(plan):
+    sec = secrets_for({**plan["files"]})
+    if {k: hashlib.sha256(v.encode()).hexdigest()[:16] if v else "" for k, v in sec.items()} != plan["secrets"]:
+        raise Stop("A password or key changed since the plan. Make a new plan.")
+    a = dict(plan["answers"])
+    a["keys"] = [new_ssh_key() if k == NEW_KEY else k for k in a["keys"]]
+    a["authkey"] = sec["authkey"]
+    if a["wifi"]:
+        a["wifi"] = {**a["wifi"], "password": sec["wifi"]}
+    return a
+
+
+def eject(dev):
+    if MAC:
+        return sh(["diskutil", "eject", dev], 60).returncode == 0
+    if WINDOWS:
+        return False
+    if shutil.which("udisksctl"):
+        sh(["udisksctl", "power-off", "--no-user-interaction", "-b", dev], 60)
+    return True                 # everything is on the stick already (it was read back), and nothing has it mounted for writing
+
+
+def elevated_windows(a):
+    """Windows asks once whether this may change the computer; the part that writes runs in that second, allowed process."""
+    args = ",".join("'" + x.replace("'", "''") + "'" for x in (f'"{os.path.abspath(__file__)}"', "--dir", f'"{work_dir()}"', "make", "--go", a.go))
+    drop("status.json")
+    p = subprocess.Popen(["powershell", "-NoProfile", "-Command",
+                          f"Start-Process -FilePath '{sys.executable}' -ArgumentList {args} -Verb RunAs -WindowStyle Hidden -Wait"])
+    last = None
+    while p.poll() is None:
+        st = kept_json("status.json")
+        if st and (st["step"], st["percent"] // 5) != last:
+            last = (st["step"], st["percent"] // 5)
+            print(json.dumps(st) if a.json else f"{st['step']}: {st['percent']} %", flush=True)
+        time.sleep(1)
+    st = kept_json("status.json")
+    if st.get("step") != "done":
+        raise Stop(st.get("message") or "Windows didn't allow it. Nothing was written.")
+
+
+def cmd_make(a):
+    plan = kept_json("plan.json")
+    if not plan:
+        raise Stop("There is no plan. Make one first, show it to the person and wait for their go.")
+    if a.go != plan.get("go") or go_code(plan) != plan["go"]:
+        raise Stop("That go code belongs to another plan. Show the person the current plan and wait for their go.")
+    the_drive(plan["stick"], plan["image"]["size"])
+    if WINDOWS and password_step():
+        return elevated_windows(a)
+    report = Report(a.json)
+    fd = None
+    try:
+        path = fetch(plan["image"], report)
+        answers = full_answers(plan)
+        report("open", message=plan["password_step"] or "Opening the stick")
+        the_drive(plan["stick"], plan["image"]["size"])     # the download may have taken an hour
+        fd = open_drive(plan["stick"])
+        write_image(fd, path, answers, report)
+        os.close(fd)
+        fd = None
+        out = eject(plan["stick"]["dev"])
+    except (Stop, KeyboardInterrupt) as e:
+        report("failed", message=str(e) or "Stopped.")
+        raise
+    finally:
+        if fd is not None:
+            os.close(fd)
+    drop("plan.json", *SECRETS)
+    if not a.keep_download and not plan["image"].get("file"):
+        drop(os.path.basename(path))
+    left = [f for f in (plan["files"]["authkey_file"], plan["files"]["wifi_password_file"]) if f]
+    report("done", 1, 1, host=answers["host"], owner=answers["owner"],
+           message="The stick is ready and was read back completely." + (" Take it out." if out else " Eject it, then take it out."))
+    if not a.json:
+        print("The stick is ready and was read back completely." + (" It can be taken out." if out else " Eject it before taking it out."))
+        for f in left:
+            print(f"Delete this file now, its content is on the stick: {f}")
+        print(f"Next: start the new machine from it. Its screen says what is going on; the codes are in\n"
+              f"https://github.com/{REPO}/blob/main/docs/screen-codes.md")
+
+
+def cmd_status(a):
+    st = kept_json("status.json")
+    if not st:
+        print(json.dumps({"step": "none"}) if a.json else "Nothing is being written.")
+        return
+    alive = st["step"] in ("done", "failed") or time.time() - st["updated"] < 900
+    if not alive:
+        st["step"], st["message"] = "failed", "It stopped without a word. Run make again."
+    print(json.dumps(st) if a.json else f"{st['step']}: {st['percent']} %" + (f"  {st['message']}" if st.get("message") else ""))
+
+
+def cmd_image(a):
+    """The release's image as it is: it asks its questions on the screen, and any other program can write it to a stick."""
+    if os.path.exists(a.out):
+        raise Stop(f"{a.out} is already there.")
+    image = find_image(a.release)
+    shutil.move(fetch(image, Report()), a.out)
+    print(f"{a.out}: the installer of {image['tag']}, {gb(image['size'])}, checksum right")
+
+
+def cmd_file(a):
+    """An image file with the answers: for a virtual machine, or to be written with another program."""
+    if os.path.exists(a.out):
+        raise Stop(f"{a.out} is already there.")
+    files = {"wifi": a.wifi, "wifi_open": a.wifi_open, "join": a.join, "authkey_file": a.authkey_file, "wifi_password_file": a.wifi_password_file,
+             "screen_signin": a.signin_on_screen}
+    answers = answers_from(a, {})
+    if NEW_KEY in answers["keys"]:
+        raise Stop("--new-key is for a stick that is written here.")
+    sec = secrets_for(files)
+    answers["authkey"] = sec["authkey"]
+    if answers["wifi"]:
+        answers["wifi"]["password"] = sec["wifi"]
+    fd = os.open(a.out, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+    with os.fdopen(fd, "wb") as f:
+        for _off, b in image_chunks(a.image, answers):
+            f.write(b)
+    print(f"{a.out}: {answers['host']}, account {answers['owner']}, {len(answers['keys'])} key(s)"
+          + (", with a Tailscale key: delete the file once the machine is up" if sec["authkey"] else ""))
+
+
+def cmd_look(a):
+    d = look()
+    if a.json:
+        print(json.dumps(d))
+        return
+    print(f"This computer: {d['system']} ({d['machine']}), {gb(d['free_here'])} free" + (", a treehouse machine" if d["treehouse_machine"] else ""))
+    if d["note"]:
+        print(d["note"])
+    print("USB sticks that can be used:" if d["sticks"] else "No USB stick that can be used is plugged in.")
+    for s in d["sticks"]:
+        print(f"  {s['dev']}  {drive_line(s)}\n      on it now: {', '.join(s['contents']) or 'nothing found'}")
+    for s in d["refused"]:
+        print(f"  not {s['dev']} ({s['model']}): {s['why']}")
+    print("SSH keys: " + (", ".join(f"{k['file']} {k['shown']}" for k in d["ssh_keys"]) or "none (plan --new-key makes one)"))
+    print(f"Time zone: {d['time_zone'] or 'unknown'}")
+    print("Tailscale: " + ("not signed in here" if d["tailscale_machines"] is None else "signed in; names taken: " + ", ".join(d["tailscale_machines"])))
+    print("To write: " + (d["password_step"] or "no password needed"))
+
+
+def cmd_forget(a):
+    shutil.rmtree(work_dir())
+    print("Deleted.")
+
+
+def main(argv=None):
+    global WORK
+    ap = argparse.ArgumentParser(prog="treehouse-stick", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--dir", help="keep plan, secrets and download here instead of ~/.treehouse-stick")
+    s = ap.add_subparsers(dest="cmd", required=True)
+
+    def answers(x):
+        x.add_argument("--host", required=True, help="the new machine's name")
+        x.add_argument("--owner", required=True, help="the account on it")
+        x.add_argument("--keys", action="append", help="file with SSH public keys that may sign in (repeatable)")
+        x.add_argument("--new-key", action="store_true", help="no SSH key here yet: make one on this computer")
+        x.add_argument("--zone", default="", help="time zone, e.g. Europe/Berlin (default: this computer's)")
+        x.add_argument("--drive", default="", help="the one drive that may be erased there: MODEL:END-OF-SERIAL, or the end of its serial number")
+        x.add_argument("--wifi", default="", help="Wi-Fi network for when no cable has internet")
+        x.add_argument("--wifi-open", action="store_true", help="that network has no password")
+        x.add_argument("--wifi-password-file", default="", help="instead of `secret wifi-password`")
+        x.add_argument("--authkey-file", default="", help="instead of `secret tailscale-key`")
+        x.add_argument("--signin-on-screen", action="store_true", help="no Tailscale key: the new machine shows a code to scan")
+        x.add_argument("--join", default="", help="the main treehouse machine this one joins (needs a one-time Tailscale key)")
+        x.add_argument("--others", default="", help="its other machines, with commas")
+        x.add_argument("--passwordless-sudo", action="store_true", help="agents of the account may set up the machine by themselves")
+        x.add_argument("--like-this-machine", action="store_true", help="on a treehouse machine: take its shared settings along")
+        x.add_argument("--source", default="", help=argparse.SUPPRESS)      # tests: install this instead of the newest release
+
+    x = s.add_parser("look")
+    x.add_argument("--json", action="store_true")
+    x.set_defaults(fn=cmd_look)
+    x = s.add_parser("secret")
+    x.add_argument("what", choices=sorted(SECRETS))
+    x.add_argument("--from-stdin", action="store_true")
+    x.add_argument("--from-file", default="")
+    x.set_defaults(fn=cmd_secret)
+    x = s.add_parser("plan")
+    x.add_argument("--stick", required=True, help="the USB stick, as `look` names it")
+    x.add_argument("--release", default="", help="another release than the newest stable one")
+    x.add_argument("--image", default="", help="an installer image on this computer instead of the release's")
+    x.add_argument("--json", action="store_true")
+    answers(x)
+    x.set_defaults(fn=cmd_plan)
+    x = s.add_parser("make")
+    x.add_argument("--go", required=True, help="the code of the plan the person said go to")
+    x.add_argument("--keep-download", action="store_true", help="for a second stick")
+    x.add_argument("--json", action="store_true")
+    x.set_defaults(fn=cmd_make)
+    x = s.add_parser("status")
+    x.add_argument("--json", action="store_true")
+    x.set_defaults(fn=cmd_status)
+    x = s.add_parser("image")
+    x.add_argument("--out", required=True)
+    x.add_argument("--release", default="")
+    x.set_defaults(fn=cmd_image)
+    x = s.add_parser("file")
+    x.add_argument("--image", required=True)
+    x.add_argument("--out", required=True)
+    answers(x)
+    x.set_defaults(fn=cmd_file)
+    s.add_parser("forget").set_defaults(fn=cmd_forget)
+    x = s.add_parser("_open")
+    x.add_argument("dev")
+    x.add_argument("identity")
+    x.add_argument("socket")
+    x.set_defaults(fn=cmd_open)
+    a = ap.parse_args(argv)
+    WORK = a.dir
+    a.fn(a)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Stop as e:
+        print(e, file=sys.stderr)
+        sys.exit(e.status)
+    except KeyboardInterrupt:
+        print("Stopped.", file=sys.stderr)
+        sys.exit(1)

@@ -1,0 +1,227 @@
+#!/usr/bin/python3 -I
+"""treehouse-screen: what an installed machine says on its own login screen (lib/sbconsole.py, docs/screen-codes.md).
+
+  treehouse-screen [--json]             the state now
+  treehouse-screen watch                (root, treehouse-first-start.service) keep the login screen right until everything is ready
+  treehouse-screen restarting WHY       (root) say why the machine is about to restart by itself (sbconsole.RESTARTS)
+
+`watch` decides from facts only: the state of units, Tailscale's own status, tools.json, a pending restart. The text goes into
+/run/issue.d, which the login prompt shows by itself, so there is always a prompt below it and nothing else to trust. It ends
+once everything is ready; a pending restart starts it again.
+"""
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", os.path.dirname(os.path.realpath(__file__))))
+import sbcommon as sb  # noqa: E402
+import sbdistro as distro  # noqa: E402
+import sbconsole  # noqa: E402
+
+TOOLS_RETRY = os.path.join(sb.STATE_DIR, "tools-retry")    # sharedbox-tools: a step of the first download failed
+STATE = "/run/treehouse/first-start.json"
+RESTART = "/run/treehouse/restart.json"
+ISSUE = "/run/issue.d/treehouse.issue"
+DONE = "/var/lib/treehouse/first-start.json"       # everything was ready once: when
+SLOW_DASHBOARD_S = 600
+
+
+def sh(cmd, timeout=20):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return subprocess.CompletedProcess(cmd, 127, "", "")
+
+
+def unit(name):
+    """'running', 'retry' (systemd starts it again by itself), 'failed', 'done' or 'waiting' (not started yet)."""
+    kv = dict(ln.partition("=")[::2] for ln in sh(["systemctl", "show", name, "-p", "ActiveState,SubState,Result,ConditionResult,"
+                                                   "ExecMainExitTimestampMonotonic,Type"]).stdout.splitlines())
+    if kv.get("SubState", "").startswith("auto-restart"):
+        return "retry"
+    if kv.get("ActiveState") in ("activating", "reloading"):
+        return "running"
+    if kv.get("ActiveState") == "failed" or kv.get("Result", "success") != "success":
+        return "failed"
+    if kv.get("ActiveState") == "active" or kv.get("ExecMainExitTimestampMonotonic", "0") not in ("0", ""):
+        return "done"
+    return "waiting"
+
+
+def uptime():
+    with open("/proc/uptime") as f:
+        return float(f.read().split()[0])
+
+
+def tailscale():
+    """(state, sign-in link)"""
+    try:
+        d = json.loads(sh(["tailscale", "status", "--json", "--peers=false"]).stdout)
+        return d.get("BackendState") or "", d.get("AuthURL") or ""
+    except ValueError:
+        return "", ""
+
+
+def answers(cfg):
+    ip = sb.tailscale_ip4() if cfg.get("WEB_BIND", "tailscale") == "tailscale" else cfg["WEB_BIND"]
+    return bool(ip) and sh(["curl", "-sf", "--noproxy", "*", "--max-time", "5", "-o", "/dev/null",
+                            f"http://{ip}:{cfg.get('WEB_PORT', '8090')}/healthz"]).returncode == 0
+
+
+def missing_tools(tools):
+    """The coding agents that should be there and aren't, by the names people know."""
+    out = []
+    for name, d in sorted((tools.get("agents") or {}).items()):
+        if not (d or {}).get("current"):
+            out.append(name.rsplit("/", 1)[-1])
+    return out
+
+
+def gather():
+    cfg = sb.load_config()
+    ts, link = tailscale()
+    tools = sb.read_json(sb.TOOLS_JSON, {}) or {}
+    pending, note = sb.pending_shutdown(), sb.read_json(RESTART, {}) or {}
+    if not pending and time.time() - note.get("ts", 0) > 900:
+        note = {}               # said long ago, and the machine is still up: that restart didn't happen
+    return {"setup": unit("treehouse-setup.service"), "tools": unit("treehouse-tools-first.service"), "tools_there": bool(tools),
+            "missing": missing_tools(tools), "incomplete": os.path.exists(TOOLS_RETRY), "tailscale": ts, "link": link,
+            "online": ts == "Running" or sh(["curl", "-sfI", "--max-time", "8", "-o", "/dev/null",
+                                             "https://cache.nixos.org/nix-cache-info"]).returncode == 0,
+            "dashboard": answers(cfg), "uptime": uptime(), "ready_before": os.path.exists(DONE),
+            "restart": {**note, "at": pending} if pending else note,
+            "restart_why": sb.reboot_info(cfg).get("why") if pending else "", "old_version": bool(distro.nixos_start_failed()),
+            "machine": socket.gethostname(), "port": cfg.get("WEB_PORT", "8090")}
+
+
+def decide(f):
+    """(code, data, steps) from the facts. The first thing that keeps the machine from being ready is what it says."""
+    signed_in = f["tailscale"] == "Running"
+    tools_run = f["tools"] == "running" or f["tools"] == "waiting" and not f["tools_there"]
+    # not the unit's last result: a nightly update that went through has everything the first download missed
+    tools_short = not tools_run and (f["missing"] or f["incomplete"] or not f["tools_there"])
+    steps = [("Set up", {"failed": "failed", "done": "done"}.get(f["setup"], "now")),
+             ("Internet", "done" if f["online"] else "missing"),
+             ("Tailscale", "done" if signed_in else "your turn"),
+             ("Dashboard", "done" if f["dashboard"] else "next" if not signed_in else "now"),
+             ("Coding agents", "now" if tools_run else "missing" if tools_short else "done")]
+    r = f["restart"]
+    if r:
+        why = r.get("why") or f["restart_why"]
+        at = sbconsole.clock(r["at"]) if r.get("at") else "now"
+        text = sbconsole.RESTARTS.get(why, sbconsole.RESTARTS["other"]).format(at=at)
+        return "TH-54", {"why": text, "reason": why or "other"}, []
+    if f["setup"] == "failed":
+        return "TH-70", {}, steps
+    if f["setup"] != "done":
+        return "TH-50", {}, steps
+    if not f["online"]:
+        return "TH-53", {}, steps
+    if not signed_in:
+        if f["ready_before"]:
+            return "TH-56", {}, steps
+        # Tailscale itself is still starting, or the link is on its way
+        return ("TH-52", {"link": f["link"]}, steps) if f["link"] else ("TH-50", {}, steps)
+    if not f["dashboard"]:
+        return ("TH-71" if f["uptime"] > SLOW_DASHBOARD_S else "TH-50"), {}, steps
+    if tools_run:
+        return "TH-51", {}, steps
+    if tools_short:
+        return "TH-61", {"missing": ", ".join(f["missing"]) or "some of the coding agents and tools",
+                         "again": "Another try follows by itself." if f["tools"] == "retry" else "Ask your agent."}, steps
+    if f["old_version"]:
+        return "TH-62", {}, steps
+    return "TH-60", {"machine": f["machine"], "port": f["port"]}, steps
+
+
+def qr(link):
+    return sh(["qrencode", "-t", "UTF8", "-m", "2", "-l", "L", link]).stdout if link else ""
+
+
+def show(state):
+    sbconsole.write(state, STATE)
+    text = sbconsole.render(state, qr(state["data"].get("link")))
+    os.makedirs(os.path.dirname(ISSUE), exist_ok=True)
+    with open(ISSUE + ".new", "w") as f:
+        # the prompt reads backslashes as its own codes; what was on the screen before goes away
+        f.write("\033[H\033[2J" + text.replace("\\", "\\\\") + "\n")
+    os.replace(ISSUE + ".new", ISSUE)
+    sh(["agetty", "--reload"])      # nothing happens where somebody is typing or signed in
+
+
+class SignIn:
+    """`tailscale up` waits for the person; the link comes from Tailscale's status. Only on a machine that has never been ready
+    and that started with treehouse: treehouse-setup shows its own link while it sets a machine up."""
+    def __init__(self):
+        self.p = None
+
+    def keep(self, f):
+        wanted = f["tailscale"] == "NeedsLogin" and f["online"] and not f["ready_before"] and \
+            os.path.exists("/run/booted-system/etc/treehouse/version")
+        if wanted and (self.p is None or self.p.poll() is not None):
+            self.p = subprocess.Popen(["tailscale", "up", "--ssh=false", f"--hostname={socket.gethostname()}"],
+                                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def quiet_start():
+    """systemd prints "Started ..." on this screen until the last unit of the start is up, which includes the long first download: over
+    the text, with account names in it. From here on this screen says it better (systemd(1), SIGRTMIN+21; until the next start)."""
+    try:
+        os.kill(1, signal.SIGRTMIN + 21)
+    except OSError:
+        pass
+
+
+def watch():
+    quiet_start()
+    last, since, drawn, began, signin = None, None, 0.0, time.monotonic(), SignIn()
+    while True:
+        f = gather()
+        signin.keep(f)
+        code, data, steps = decide(f)
+        now = time.time()
+        if last != (code, data, steps):
+            since = now if last is None or last[0] != code else since
+        if last != (code, data, steps) or time.monotonic() - drawn > 300:
+            show(sbconsole.make(code, None, data, since, steps=steps))
+            print(f"{code} {sbconsole.CODES[code][2]}", flush=True)
+            last, drawn = (code, data, steps), time.monotonic()
+        if code == "TH-60":
+            if not f["ready_before"]:
+                sb.write_json(DONE, {"ready": int(now)}, mode=0o644)
+            return 0
+        waited = time.monotonic() - began
+        time.sleep(5 if waited < 1800 else 60 if waited < 7200 else 300)
+
+
+def restarting(why):
+    if why not in sbconsole.RESTARTS:
+        sys.exit("why: " + ", ".join(sbconsole.RESTARTS))
+    os.makedirs(os.path.dirname(RESTART), exist_ok=True)
+    sb.write_json(RESTART, {"why": why, "ts": int(time.time())}, mode=0o644)
+    show(sbconsole.make("TH-54", None, {"why": sbconsole.RESTARTS[why].format(at="now"), "reason": why}))
+    return 0
+
+
+def main(argv):
+    if argv[:1] == ["watch"]:
+        return watch()
+    if argv[:1] == ["restarting"] and len(argv) == 2:
+        return restarting(argv[1])
+    if argv not in ([], ["--json"]):
+        print(__doc__)
+        return 2
+    st = sbconsole.read(STATE)
+    if not st:
+        print("{}" if argv else "Nothing was shown since this machine started.")
+        return 1
+    print(json.dumps(st) if argv else sbconsole.render(st, colour=False), end="\n" if argv else "")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

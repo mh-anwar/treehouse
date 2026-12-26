@@ -15,6 +15,14 @@
   release.py security-commit       TAG, LOCK and WHY of the plan (environment) as a commit on SECURITY_BRANCH, to test
   release.py security-publish TAG SHA   the tests passed: release that commit as TAG ([nixos-]vX.Y.Z+1)
 
+  release.py image-files ISO DIR SHA   (image.yml) the USB installer image of commit SHA as files for a release: the image, in
+                                   parts when it is over GitHub's limit for one file, treehouse-stick, and a description
+                                   with every checksum
+  release.py image-check DIR SHA256    those files are complete and are exactly the image that was tested
+  release.py image-copy TAG        (release-image.yml) give the stable release TAG the image of the nightly made of the same
+                                   commit: that file passed the installation test. Without one: need=build
+  release.py image-attach TAG DIR SHA256
+
 Machines install only stable releases unless UPDATE_FOLLOW=nightly. Stdlib only; uses git and gh.
 
 Release lines (RELEASE_LINE at the repo root): main is the NixOS line, tagged nixos-vX.Y.Z (and
@@ -23,9 +31,11 @@ NixOS line only look at plain vX.Y.Z tags, so a Debian/Ubuntu machine never even
 stays on its line; the NixOS updater only looks at nixos- tags.
 """
 import base64
+import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -183,7 +193,7 @@ def nightly_plan():
 
 
 def nightly(sha, dry_run):
-    """The release of the commit that was tested, also when main has moved on since."""
+    """The release of the commit that was tested, also when main has moved on since, with the installer image that was tested."""
     if not re.fullmatch(r"[0-9a-f]{40}", sha):
         print("nightly needs the full commit that was tested")
         return 2
@@ -202,7 +212,7 @@ def nightly(sha, dry_run):
     with open(notes, "w") as f:
         f.write(body)
     sh("gh", "release", "create", tag, "--target", target, "--prerelease", "--latest=false",
-       "--title", f"treehouse {tag[len(PREFIX) + 1:]}" + (" for NixOS" if PREFIX else ""), "--notes-file", notes)
+       "--title", f"treehouse {tag[len(PREFIX) + 1:]}" + (" for NixOS" if PREFIX else ""), "--notes-file", notes, *tested_image())
     return 0
 
 
@@ -351,8 +361,111 @@ def security_publish(tag, sha):
     why = sh("git", "log", "-1", "--format=%b", sha)
     body = f"Security and bug fixes for the system's packages; treehouse itself is the same as {base}.\n\n{why}\n"
     sh("gh", "release", "create", tag, "--target", sha, "--title", f"treehouse {tag[len(PREFIX) + 1:]} for NixOS",
-       "--notes", body)
+       "--notes", body, *tested_image())
     return 0
+
+
+# ---------- the USB installer image ----------
+# GitHub takes files under 2 GiB. One part is a complete image that any other program can write too, so there are more only when
+# there have to be.
+PART_MAX = 2_000_000_000
+IMAGE, IMAGE_INFO, STICK = "treehouse-installer.iso", "treehouse-installer.json", "treehouse-stick.py"
+
+
+def file_sha(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while b := f.read(1 << 22):
+            h.update(b)
+    return h.hexdigest()
+
+
+def image_files(iso, out, sha):
+    import zoneinfo
+    os.makedirs(out)
+    size, parts, whole = os.path.getsize(iso), [], hashlib.sha256()
+    count = -(-size // PART_MAX)
+    with open(iso, "rb") as f:
+        for i in range(count):
+            name = IMAGE if count == 1 else f"{IMAGE}.part{i + 1}"
+            h, left = hashlib.sha256(), PART_MAX
+            with open(os.path.join(out, name), "wb") as p:
+                while left and (b := f.read(min(1 << 22, left))):
+                    for x in (h, whole):
+                        x.update(b)
+                    p.write(b)
+                    left -= len(b)
+            parts.append({"name": name, "size": os.path.getsize(os.path.join(out, name)), "sha256": h.hexdigest()})
+    shutil.copyfile(os.path.join(HERE, "nix", "tools", "treehouse-stick"), os.path.join(out, STICK))
+    with open(os.path.join(out, IMAGE + ".sha256"), "w") as f:
+        f.writelines(f"{p['sha256']}  {p['name']}\n" for p in parts)
+    with open(os.path.join(out, IMAGE_INFO), "w") as f:
+        json.dump({"answers": 1, "commit": sha, "size": size, "sha256": whole.hexdigest(), "parts": parts,
+                   "zones": sorted(zoneinfo.available_timezones())}, f, indent=1)
+    output(sha256=whole.hexdigest())
+    return 0
+
+
+def image_check(d, sha256):
+    """The files to attach, the description last: treehouse-stick only takes a release that has it."""
+    with open(os.path.join(d, IMAGE_INFO)) as f:
+        info = json.load(f)
+    whole = hashlib.sha256()
+    for p in info["parts"]:
+        path = os.path.join(d, os.path.basename(p["name"]))
+        if os.path.getsize(path) != p["size"] or file_sha(path) != p["sha256"]:
+            sys.exit(f"{p['name']} isn't the file that was described")
+        with open(path, "rb") as f:
+            while b := f.read(1 << 22):
+                whole.update(b)
+    if not whole.hexdigest() == info["sha256"] == sha256:
+        sys.exit("this isn't the image that was tested")
+    names = [*(p["name"] for p in info["parts"]), IMAGE + ".sha256", STICK, IMAGE_INFO]
+    return [os.path.join(d, n) for n in names]
+
+
+def tested_image():
+    """The files of the image job, when this version has an installer image (IMAGE_SHA256 is what the test was given)."""
+    return image_check(os.environ["IMAGE_DIR"], os.environ["IMAGE_SHA256"]) if os.environ.get("IMAGE_SHA256") else []
+
+
+def image_attach(tag, d, sha256):
+    for path in image_check(d, sha256):
+        sh("gh", "release", "upload", tag, path, "--clobber")
+    return 0
+
+
+def same_commit_nightly(tag, releases, commit_of):
+    """The newest nightly with an image, made of the commit TAG is."""
+    want = commit_of(tag)
+    fits = [r["tag_name"] for r in releases if NIGHTLY_RE.match(r["tag_name"]) and not r.get("draft")
+            and any(a["name"] == IMAGE_INFO for a in r.get("assets", [])) and commit_of(r["tag_name"]) == want]
+    return max(fits, key=version_key) if fits else ""
+
+
+def image_copy(tag):
+    if not STABLE_RE.match(tag):
+        print(f"{tag} isn't a stable release of this line")
+        return 0
+    releases = json.loads(sh("gh", "api", "repos/{owner}/{repo}/releases?per_page=100"))
+    if any(r["tag_name"] == tag and any(a["name"] == IMAGE_INFO for a in r["assets"]) for r in releases):
+        print(f"{tag} has its image")
+        return 0
+    commit = sh("git", "rev-parse", f"{tag}^{{commit}}")
+    found = same_commit_nightly(tag, releases, lambda t: sh("git", "rev-parse", "-q", "--verify", f"{t}^{{commit}}", check=False))
+    if not found:
+        has = sh("git", "cat-file", "-t", f"{commit}:nix/tests/install-vm.py", check=False) == "blob"
+        print(f"no nightly of {commit[:12]} has an image" + ("" if has else ", and this version has no installer test: no image"))
+        output(**({"need": "build", "sha": commit} if has else {}))
+        return 0
+    d = tempfile.mkdtemp(dir=os.environ.get("RUNNER_TEMP"))
+    sh("gh", "release", "download", found, "--dir", d)
+    with open(os.path.join(d, IMAGE_INFO)) as f:
+        info = json.load(f)
+    if info["commit"] != commit:
+        sys.exit(f"the image of {found} is of another commit")
+    print(f"the image of {found}")
+    return image_attach(tag, d, info["sha256"])
 
 
 def older_packages(target):
@@ -382,6 +495,14 @@ def main(argv):
         return nightly(argv[1], "--dry-run" in argv)
     if argv[:1] == ["notes"]:
         return notes(argv[1] if len(argv) > 1 else "origin/main")
+    if argv[:1] == ["image-files"] and len(argv) == 4:
+        return image_files(*argv[1:])
+    if argv[:1] == ["image-check"] and len(argv) == 3:
+        return 0 if image_check(*argv[1:]) else 1
+    if argv[:1] == ["image-copy"] and len(argv) == 2:
+        return image_copy(argv[1])
+    if argv[:1] == ["image-attach"] and len(argv) == 4:
+        return image_attach(*argv[1:])
     if argv == ["security-plan"]:
         return security_plan()
     if argv == ["security-commit"]:

@@ -323,6 +323,7 @@ TOPIC_LINES = {  # `box help`: one line per topic (a test checks every topic has
     "recovery": "(owner) machines that fix each other: startup fallback, alerts, recovery SSH",
     "docker": "Docker for your account",
     "hackathon": "hackathon mode: what changes while it's on",
+    "newmachine": "set up a new machine from an old or empty PC with a USB stick",
     "machines": "the linked machines, and when to move work there",
     "projects": "the same project on all the user's machines",
     "workspaces": "agents whose project needs a database or an app, on another machine",

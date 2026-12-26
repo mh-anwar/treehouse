@@ -1,0 +1,44 @@
+name: install-check
+# Every night: does the published installer still install today's stable release? Downloaded the way treehouse-stick does it, so a
+# change at GitHub, NixOS's cache, npm or Tailscale that breaks new installations is noticed before a person with a stick does.
+# About 40 minutes of one runner. GitHub mails whoever set the schedule when it fails.
+on:
+  schedule:
+    - cron: "41 6 * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  install:
+    if: github.repository_owner == 'mh-anwar' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - id: image
+        name: the newest release's image
+        run: |
+          status=0; python3 nix/tools/treehouse-stick image --out "$RUNNER_TEMP/image.iso" || status=$?
+          case $status in 0) echo "have=yes" >> "$GITHUB_OUTPUT" ;; 3) echo "no release has an image yet" >> "$GITHUB_STEP_SUMMARY" ;; *) exit 1 ;; esac
+      - name: room on the disk, KVM
+        if: steps.image.outputs.have
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache/CodeQL
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c  # v32.1.1
+        if: steps.image.outputs.have
+      - if: steps.image.outputs.have
+        run: |
+          nix shell --inputs-from . nixpkgs#qemu_kvm nixpkgs#openssh -c \
+            python3 nix/tests/install-vm.py --image "$RUNNER_TEMP/image.iso" --only install --work "$RUNNER_TEMP/vm"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: always() && steps.image.outputs.have
+        with:
+          name: screens
+          path: |
+            ${{ runner.temp }}/vm/*/*.png
+            ${{ runner.temp }}/vm/*/*.log
+          retention-days: 7

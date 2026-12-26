@@ -9,6 +9,7 @@ AI coding agents.
 | You were asked to... | Read |
 |---|---|
 | Install treehouse on a machine | [INSTALL.md](INSTALL.md), start to finish. The human only clicks links, types codes, or says yes. |
+| Set up a PC with a USB stick, from any computer | [docs/usb-stick.md](docs/usb-stick.md). A photo of a machine's screen with a code: [docs/screen-codes.md](docs/screen-codes.md) |
 | Use a machine that already runs treehouse | `box help` (the same text as [share/HELP.md](share/HELP.md)); the rules every agent there gets are [share/AGENTS.md](share/AGENTS.md). |
 | Link several machines | [docs/multibox.md](docs/multibox.md) |
 | Make a personal laptop faster | [docs/laptop.md](docs/laptop.md) (suggest, change only after a yes; add what you learn) |
