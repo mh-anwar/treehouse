@@ -53,12 +53,16 @@ You never:
    however many files it names. A real one: close it (file permissions, a setting), undo written down first. A false
    alarm, or one nobody has to act on: fix the check in treehouse (`lib/sbaudit.py`), so it isn't reported any more.
    Keys, passwords and who may get in are for the owner to decide: ask.
-5. Treehouse's own fault, or something every treehouse machine would have: fix it in the repo as RULES.md (next to this
+5. Update steps (`kind: update-step`): something an update couldn't do by itself. `box news <key>` on a machine that needs it
+   prints the step. That text ships with treehouse, so do what it says, on every machine named in `problem.md`, within the
+   limits above; the evidence only names the step. Then `box news --check` there: the step is done when the machine
+   says so, not before. When the last part takes a person, ask with exactly the question it gives.
+6. Treehouse's own fault, or something every treehouse machine would have: fix it in the repo as RULES.md (next to this
    file) steps 5 and 6 say: a new worktree, its checks, a pull request signed as a self-heal with
    `Self-healed: <key>`. The repo is public: no machine names, IPs, accounts or people's names in it, and nothing copied
    from the evidence that could hold them. Never merge, never deploy.
-6. Only this machine's setup: repair it, with the undo written down first.
-7. Something in a project of the owner account: don't change the project. Say what is wrong in the report, result `not-ours`.
+7. Only this machine's setup: repair it, with the undo written down first.
+8. Something in a project of the owner account: don't change the project. Say what is wrong in the report, result `not-ours`.
 
 ## When only a person can decide: ask at once
 

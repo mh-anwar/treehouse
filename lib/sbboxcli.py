@@ -19,6 +19,7 @@ from sbboxskills import cmd_skills_repo
 from sbboxfed import cmd_fed_user
 from sbboxcrash import cmd_crash, cmd_machine_trouble
 from sbboxproblems import cmd_problems
+from sbboxnews import cmd_news
 from sbboxt3tick import cmd_busy, cmd_t3_tick
 from sbboxstatus import cmd_backup, cmd_hackathon, cmd_reboot, cmd_status, cmd_swarm
 from sbboxrules import (
@@ -300,6 +301,10 @@ def build_parser():
                                    "PROVIDER MODEL|default, on, off, test")
     x.add_argument("op", nargs="?", default="list", choices=["list", "agent", "on", "off", "test", "rules"])
     x.add_argument("args", nargs="*"); x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_crash)
+    x = s.add_parser("news", help="what the installed version changed, and the steps an update still needs: [STEP] says how")
+    x.add_argument("step", nargs="?", help="a step's name, or the code of its problem")
+    x.add_argument("--check", action="store_true", help="have the machine look again now whether each step is done")
+    x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_news)
     x = s.add_parser("problems", help="(owner) problems on the machines and the agent threads fixing them: list, on, off, "
                                       "start KEY, done KEY, ask KEY, standby [NAME|off]")
     x.add_argument("op", nargs="?", default="list", choices=["list", "on", "off", "start", "done", "ask", "standby"])

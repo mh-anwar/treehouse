@@ -11,6 +11,7 @@ import time
 
 import sbbackupauto
 import sbcommon as sb
+import sbnews
 import sbrunning
 import sbwebcore as core
 from sbwebassets import START_JS
@@ -410,6 +411,9 @@ def machine_needs(base):
         out.append(("<b>The last treehouse update didn't work.</b> "
                     + ("The version before is running." if upd["state"] == "rolled_back" else ""),
                     link_btn(f"{base}/me?tab=settings#update", "See why")))
+    if not sb.problem_agent(CFG):   # with it on, an agent has them, and asks here itself
+        out += [(f"<b>The last update needs a step on this machine.</b> {e(d['title'])}.",
+                 link_btn(f"{base}/me?tab=settings#update", "See what to do")) for _, d in sbnews.open_steps()[:3]]
     return out
 
 

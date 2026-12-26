@@ -1,0 +1,30 @@
+since = "3.1.0"
+title = "This machine was set up to join others but isn't linked to them"
+why = """
+Setup of version 3.0 with --join wrote the list of linked machines into the system configuration, without addresses and
+where nothing can change it afterwards. So this machine sees no other machine, and adding one is refused. Since 3.1 setup
+keeps the list with the settings that can change."""
+do = """
+1. On the main machine: `box friends boxes` prints the list, NAME=ADDRESS for each. This machine has to be in it with its
+   own Tailscale address (`tailscale ip -4` here). Add it there if it is missing: `box friends boxes "LIST"`.
+2. Here: sudo cp -p /etc/nixos/treehouse.nix /etc/nixos/treehouse.nix.before-step
+   Then take the line that starts with BOXES out of `settings = { ... }` in /etc/nixos/treehouse.nix. Leave BOX_ROLE: without it
+   this machine would count as a second main machine.
+3. sudo treehouse-switch   (it goes back by itself if the machine doesn't stay healthy)
+4. Here: box friends boxes "LIST"   with the list of step 1, word for word.
+To go back: copy the .before-step file over treehouse.nix and run treehouse-switch again."""
+restarts = "The dashboard, for a few seconds. No agent, server, database or T3 stops."
+by = "agent"
+
+[[when]]
+check = "declared"
+key = "BOXES"
+matches = '^[^=]+$'
+
+[[done]]
+check = "declared"
+key = "BOXES"
+not = true
+
+[[done]]
+check = "linked"

@@ -1,4 +1,4 @@
-{ config, lib, pkgs, ... }:
+{ config, lib, pkgs, options, ... }:
 # treehouse itself: the package at its usual paths, its units, accounts, state, PATH, and the state setup
 # (install.sh --state-only) after every switch. docs/nixos.md section 4.
 let
@@ -40,6 +40,19 @@ let
   daemons = [ "sharedbox-web" "sharedbox-checkq" "sharedbox-agent-guard" "sharedbox-gate"
               "sharedbox-telegram" "sharedbox-cloudflared" "sharedbox-backup-serve" "sharedbox-successor" ];
 
+  # What this machine's configuration says, for the checks of update steps (lib/sbnews.py): treehouse.nix is written once,
+  # at setup, so only the evaluated options tell which newer ones it never heard of. "set": chosen by a configuration, not a
+  # default; "value" only for plain ones (a package or a submodule would pull its build in).
+  plain = v: builtins.isBool v || builtins.isInt v || builtins.isString v || v == null;
+  optionFacts = path: opts: lib.concatLists (lib.mapAttrsToList (name: o:
+    let here = path ++ [ name ]; in
+    if !(lib.isOption o) then optionFacts here o
+    else let v = builtins.tryEval o.value; in [ (lib.nameValuePair (lib.concatStringsSep "." here) ({
+      set = o.highestPrio < (lib.mkDefault null).priority;
+    } // lib.optionalAttrs (o.isDefined && v.success && plain v.value) {
+      value = if builtins.isString v.value then builtins.unsafeDiscardStringContext v.value else v.value;
+    })) ]) opts);
+
   bash = "/run/current-system/sw/bin/bash";
   # envfs answers /usr/bin/NAME and /bin/NAME from the caller's PATH, then from this folder: a fixed path (the
   # /usr/bin mount never changes between versions) that points at this version's links, setuid wrappers first.
@@ -71,6 +84,7 @@ lib.mkIf cfg.enable (lib.mkMerge [ {
     "# Set by the NixOS configuration (services.treehouse.settings). These keys win over sharedbox.conf.\n"
     + settingsText;
   environment.etc."treehouse/version".text = "${pkg.version}\n";
+  environment.etc."treehouse/options.json".text = builtins.toJSON (lib.listToAttrs (optionFacts [ ] options.services.treehouse));
   # Codex sends new sessions to the machine with room too (the file says why it is machine-wide). An owner with their own
   # requirements sets this to their file.
   environment.etc."codex/requirements.toml".source = lib.mkDefault ../../etc/codex-requirements.toml;

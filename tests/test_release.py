@@ -55,6 +55,15 @@ class Notes(unittest.TestCase):
 
 
 
+class Ready(unittest.TestCase):
+    def test_a_stable_release_brings_its_own_text(self):
+        def sh(*a, check=True):
+            return "- Something new" if a[:2] == ("git", "show") and a[2].endswith("whatsnew/3.1.0.md") else ""
+        with mock.patch.object(rel, "sh", sh), mock.patch.object(rel, "older_packages", lambda t: ""), \
+                mock.patch.object(rel, "tags", lambda: ["nixos-v3.0.0", "nixos-v3.2.0-nightly.20261224.1"]), mock.patch("builtins.print"):
+            self.assertEqual([rel.ready(v, "abc") for v in ("3.1.0", "3.2.0", "3.0.0", "v3.1.0")], [0, 1, 1, 1])
+
+
 class NixOSLine(unittest.TestCase):
     """main's NixOS line: nixos-vX.Y.Z tags, which updaters of the 2.4 line never match."""
     def setUp(self):

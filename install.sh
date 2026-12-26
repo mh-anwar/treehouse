@@ -94,6 +94,12 @@ install_code() {
     do_ install -d -m 755 "$SHARE/crash-review"
     do_ install -m 644 "$SRC/share/crash-review/RULES.md" "$SRC/share/crash-review/dedupe_key.py" \
         "$SRC/share/crash-review/T3-LINKS.md" "$SRC/share/crash-review/PROBLEMS.md" "$SHARE/crash-review/"
+    # what each release changed, and the steps an update needs from somebody (lib/sbnews.py)
+    for d in whatsnew update-steps; do
+        do_ rm -rf "$SHARE/$d"
+        do_ cp -r "$SRC/share/$d" "$SHARE/$d"
+        do_ chmod -R u=rwX,go=rX "$SHARE/$d"
+    done
     do_ rm -rf "$SHARE/skel"
     do_ cp -r "$SRC/share/skel" "$SHARE/skel"
     do_ chmod -R u=rwX,go=rX "$SHARE/skel"

@@ -6,9 +6,10 @@ import re
 import time
 
 import sbcommon as sb
+import sbnews
 import sbrunning
 import sbwebstats
-from sbwebcore import CF, CFG
+from sbwebcore import CF, CFG, here_name
 from sbwebhtml import NO_SLOT, ago_text, ask, card_head, size
 from sbwebstats import RANGES, last_active, sample_step
 
@@ -82,7 +83,7 @@ def update_section(btn, slot=None):
         line = (f"<span style='color:var(--bad)'>The update to <code>{e(str(st.get('failed_commit') or '?'))}</code> "
                 f"failed its checks, so the version before was put back:</span> {e(str(st.get('error') or '?'))}")
     elif state == "done":
-        ver = str(st.get("version") or "").removeprefix("v")
+        ver = sbnews.installed(st)
         line = (f"Version {e(ver) if ver else '<code>' + e(str(st.get('commit') or '?')[:12]) + '</code>'}, installed "
                 f"{e(ago_text(st.get('finished', 0)))}.")
     else:
@@ -93,7 +94,35 @@ def update_section(btn, slot=None):
     line += " Installing restarts this dashboard for about a minute; nobody's servers, agents or T3 stop."
     return (card_head("update", "Update treehouse")
             + (slot or NO_SLOT)("update") + "<ul class='rows'><li><span class='d'>" + line + "</span><span class='a'>"
-            + btn("self-update", "Install the latest treehouse", primary=False, small=True) + "</span></li></ul></section></div>")
+            + btn("self-update", "Install the latest treehouse", primary=False, small=True) + "</span></li></ul>"
+            + update_steps_html() + whatsnew_html(st) + "</section></div>")
+
+
+def update_steps_html():
+    """What the installed version still needs from somebody on this machine."""
+    e = html.escape
+    todo = sbnews.open_steps()
+    if not todo:
+        return ""
+    agent = sb.problem_agent(sb.load_config())
+    rows = "".join(f"<li><b>{e(d['title'])}.</b> " + (
+        "An agent looks after it and asks you if it needs you." if agent else
+        f"Tell any agent: do the update step {e(n)} on {e(here_name())}.") + "</li>" for n, d in todo)
+    return f"<h3 style='margin:16px 0 4px'>Still needed</h3><ul class='hkl'>{rows}</ul>"
+
+
+def whatsnew_html(st):
+    """What the installed version changed, in the words of its release: open for a week after an update."""
+    e = html.escape
+    got = sbnews.changes(sbnews.installed(st), sbnews.shown(st.get("previous")))
+    if not got:
+        return ""
+    body = "".join((f"<h3 style='margin:0'>{e(v)}</h3>" if len(got) > 1 else "") + "".join(
+        (f"<b>{e(h)}</b>" if h else "") + "<ul class='hkl'>" + "".join(f"<li>{e(i)}</li>" for i in items) + "</ul>"
+        for h, items in parts) for v, parts in got)
+    fresh = st.get("state") == "done" and time.time() - float(st.get("finished") or 0) < 7 * 86400
+    return (f"<details class='sdet'{' open' if fresh else ''}><summary class='btn sm secondary'>What changed in {e(got[0][0])}"
+            f"</summary><div class='sdb'>{body}</div></details>")
 
 
 def box_section(n_events=30, btn=None, slot=None, where=None):

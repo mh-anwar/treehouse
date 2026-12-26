@@ -79,7 +79,12 @@ let
 in
 {
   # a switch must not restart the network: every machine that is reached over it has agents working on it
-  eval-sample = assert !sample.config.systemd.services.systemd-networkd.restartIfChanged; sample.config.system.build.toplevel;
+  eval-sample = assert !sample.config.systemd.services.systemd-networkd.restartIfChanged;
+    # what the checks of update steps read: a choice of the configuration, one it never made, and no value for a list
+    assert let o = builtins.fromJSON sample.config.environment.etc."treehouse/options.json".text; in
+      o."network.wifi" == { set = true; value = true; } && o."backupMirror" == { set = false; value = null; }
+      && o.ownerKeys == { set = true; };
+    sample.config.system.build.toplevel;
   eval-converted-bios = convertedBios.config.system.build.toplevel;
   eval-converted-uefi = assert convertedUefi.config.systemd.services ? treehouse-efi-fallback;
     # the old system's setuid programs, and only them: a mount option would also reach the folders bound from it

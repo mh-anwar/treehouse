@@ -122,6 +122,8 @@ g = load("gate", "lib/sharedbox-gate")
 w = load("web", "lib/sharedbox-web")
 import sbaccess  # noqa: E402
 import sbcommon as sb  # noqa: E402
+import sbdistro  # noqa: E402
+sbdistro.NIXOS_RUNNING = "/nonexistent"   # not the version of the machine the test runs on
 import sbhistory  # noqa: E402
 import sbwebcore  # noqa: E402
 import sbwebmachines  # noqa: E402
@@ -190,7 +192,9 @@ for i in range(7 * 288, 0, -1):
     lines.append(json.dumps({"ts": ts, "cpu": 20 + (i % 40), "load1": 1.5, "mem": 45.0, "disk_free": 61.0,
                              "disk_free_b": 300 * 2**30, "temp": 55, "users": users}))
 write("health/metrics.jsonl", "\n".join(lines) + "\n")
-write("update.json", {"state": "done", "finished": NOW - 7200, "commit": "abc1234", "subject": "Fix things"})
+write("update.json", {"state": "done", "finished": NOW - 7200, "commit": "abc1234", "commit_full": "abc1234", "subject": "Fix things",
+                      "version": "nixos-v3.1.0", "previous": "nixos-v3.0.0"})
+write("update-steps.json", {"v": 1, "ts": NOW, "steps": {"linked-list-in-configuration": {"state": "open", "since": NOW - 3600}}})
 write("usage.json", {"generated": NOW - 600, "users": {
     "alice": {"disk": 3 * 2**30, "budget": 40 * 2**30, "projects": 4, "services": [{"name": "blog", "state": "running"}],
               "pending_deletions": ["old-site"], "pending": [{"name": "old-site", "on": NOW + 3 * 86400}], "archives": [{"name": "toy", "until": NOW + 5 * 86400}]},
