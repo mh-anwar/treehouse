@@ -35,7 +35,7 @@ in
       pathConfig.PathExists = "/run/systemd/shutdown/scheduled";
     };
     environment.systemPackages = [
-      (pkgs.runCommandLocal "treehouse-screen" { } "mkdir -p $out/bin; ln -s /usr/lib/sharedbox/treehouse-screen $out/bin/treehouse-screen")
+      (pkgs.writeShellScriptBin "treehouse-screen" ''exec /usr/lib/sharedbox/treehouse-screen "$@"'')
     ];
   };
 }
