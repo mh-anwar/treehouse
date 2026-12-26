@@ -43,6 +43,7 @@ You hear from it only when something needs you.
 | Never loses work | Projects are archived only when untouched for 20 days and fully pushed. |
 | Several machines | Link them: same accounts everywhere, heavy jobs go to the least busy one. [More](docs/multibox.md) |
 | Dashboard and alerts | Live use per person, email and Telegram alerts. |
+| Watch and take over | Your agent shows a web page or a desktop program; you watch it on your phone or laptop, take over to sign in or click, and hand it back. |
 | Only a phone | Write to your own agent in Telegram; it works in your T3 on the machine and answers there. |
 
 ## What it tunes

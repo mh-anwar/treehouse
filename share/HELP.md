@@ -289,14 +289,15 @@ Every command takes `--json` (`run`: before the `--`); `--shot` after click, mov
   believe that over what you expected. "runs, but it hasn't shown a window yet" is not started: read the log it names.
 - The user watches: in T3, `box screen view`, then `preview_open` with that link (it works once, for 15 minutes), and tell
   them to press Take control in the browser tab, then Take over on the page. Outside T3, or with `--device`, the link is for
-  their own browser. While they have it your commands stop with "paused" (exit code 3): `box screen wait`, then look again.
+  their own browser. While they have it, commands that press, start or close something stop with "paused" (exit code 3):
+  `box screen wait`, then look again. Pictures still work, so take none while they sign in.
 - It belongs to this agent session and ends with it, with everything on it. Two at once: `--screen NAME`; give each subagent its
   own. Its programs count towards your memory (the empty screen is about 60 MB, a browser 350 to 500 MB more): `stop` it when
   you're done.
 - Each screen has its own browser profile, deleted at the end: a sign-in there is gone with it. Other programs use this account's
   usual settings; `--own-settings` gives them empty ones, also for one that refuses to open twice.
-- Only this account can see it: it has a key, and nothing of it is on the network. The viewer page listens on this machine and
-  shows nothing without its link.
+- Only this account can see it: it has a key, and nothing of it is on the network. The viewer page listens on this machine
+  (with a link for their own browser also on Tailscale) and shows nothing without its link.
 - Not there: sound, video cards (3D is slow), copying text out of the screen to the user's own clipboard. Websites and web apps:
   `preview_*` or a headless browser is lighter (`box help browsers`).
 - "aren't on this machine": `box install tigervnc jwm`.

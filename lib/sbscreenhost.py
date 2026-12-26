@@ -357,6 +357,7 @@ class Host:
 
     async def do_run(self, q):
         """Start a program and wait until it shows a window: a process that runs is not yet something to look at."""
+        self.mine()             # a new window would take the keyboard away from the person
         before, had = {w["id"] for w in await self.windows()}, set(self.running())
         n = len(self.apps) + 1
         log = os.path.join(self.files, f"program-{n}.log")
@@ -611,6 +612,7 @@ class Host:
         return await self.view.link(q.get("address"), q.get("ports"))
 
     async def do_stop(self, q):
+        self.mine()             # it ends with the agent session anyway
         asyncio.get_running_loop().call_later(0.05, self.end, "it was stopped")
         return {"stopped": self.s["id"]}
 

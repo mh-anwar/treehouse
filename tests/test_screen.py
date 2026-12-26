@@ -236,7 +236,8 @@ class Viewer(unittest.IsolatedAsyncioTestCase):
         p.send(t="take")
         self.assertEqual((await p.next("state"))["control"], "you")
         for what in (self.h.do_type({"text": "a"}), self.h.do_click({"x": 1, "y": 1}), self.h.do_key({"keys": ["F5"]}),
-                     self.h.do_drag({"from": [0, 0], "to": [5, 3]}), self.h.do_scroll({"x": 1, "y": 1, "steps": 1})):
+                     self.h.do_drag({"from": [0, 0], "to": [5, 3]}), self.h.do_scroll({"x": 1, "y": 1, "steps": 1}),
+                     self.h.do_run({}), self.h.do_stop({})):
             with self.assertRaisesRegex(rfb.ScreenError, "a person has taken over"):
                 await what
         self.assertEqual((await self.h.do_wait({"seconds": 0.05}))["control"], "person")

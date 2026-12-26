@@ -81,7 +81,7 @@ function say(t){$('say').textContent=t}
 function control(who){
   mine=who==='you';pic.classList.toggle('mine',mine);$('keys').hidden=!mine;
   $('take').hidden=!who;$('take').textContent=mine?'Give back':'Take over';
-  if(who)say(mine?'You have the screen. Your agent waits.':who==='someone'?'Someone else has the screen.':'You are watching your agent.');
+  if(who)say(mine?'You have the screen. Your agent waits, and can still see it.':who==='someone'?'Someone else has the screen.':'You are watching your agent.');
   if(!mine)kb.blur();
   place();
 }
