@@ -622,7 +622,7 @@ def cmd_run(cfg, a):
     now = int(time.time())
     box = sb.box_load()
     free_pct = 100 * box["disk_free"] / box["disk_total"]
-    low = free_pct < float(cfg["DISK_LOW_FREE_PCT"])
+    low = sb.disk_low(cfg, box["disk_total"], box["disk_free"])
     critical = free_pct < float(cfg["DISK_CRITICAL_FREE_PCT"])
     scale = 0.5 if low else 1.0
     grace = 0 if critical else sb.cfg_int(cfg, "OVER_BUDGET_GRACE_HOURS") * 3600
@@ -689,6 +689,8 @@ def cmd_run(cfg, a):
             sb.log_event("janitor_error", name, error=type(e).__name__)
             print(f"{name}: error: {str(e)[-1000:]!r}", file=sys.stderr)
     owner_cache_passes(cfg, users, a)
+    if low:
+        low_disk_copies(cfg, a)
     if not a.dry_run:
         sb.write_json(STATE, state, mode=0o600)
         sb.write_json(sb.USAGE, usage_out, mode=0o644)
@@ -727,6 +729,29 @@ def owner_cache_passes(cfg, users, a):
             print(f"{name}: cache pass error: {str(e)[-500:]!r}", file=sys.stderr)
 
 
+def low_disk_copies(cfg, a):
+    """The disk is low: copies of other machines' projects go now once unused for MIRROR_LOW_DAYS, in every account.
+    The weekly clean alone would leave them up to 13 days (7 unused, then the next Sunday). Agents mid-turn don't
+    matter here: a copy in use, or used lately, stays."""
+    if not sbweekly.enabled(cfg):
+        return
+    plan = {**sbweekly.plan_from(cfg, a.dry_run, low=True), "only_mirrors": True}
+    for name, pw in weekly_accounts(cfg).items():
+        if a.user and name != a.user:
+            continue
+        try:
+            rep = user_pass(pw, plan, "_weekly-clean", check=_weekly_reply)
+        except Exception as e:  # one account's trouble must not stop the others
+            print(f"{name}: project copies error: {str(e)[-500:]!r}", file=sys.stderr)
+            continue
+        if a.dry_run:
+            for d in rep["deleted"]:
+                print(f"{name}: would delete {sb.human(d['bytes']):>8} {sb.printable(d['path'])}  "
+                      f"({sb.printable(d['reason'])})")
+        elif rep["freed"] > 50 << 20:
+            sb.log_event("caches_pruned", name, bytes=rep["freed"])
+
+
 # ---------- weekly safe cleanup (lib/sbweekly.py) ----------
 
 def weekly_accounts(cfg):
@@ -757,7 +782,7 @@ def weekly_pass(cfg, dry, force, only=None):
     journal). Logs one weekly_clean event per account with what was freed."""
     st = sb.read_json(WEEKLY_STATE, {}) or {}
     now = time.time()
-    plan = sbweekly.plan_from(cfg, dry)
+    plan = sbweekly.plan_from(cfg, dry, sb.disk_low(cfg))
     if not (force or dry) and not sbweekly.enabled(cfg):
         return
     accounts = {n: pw for n, pw in weekly_accounts(cfg).items() if not only or n == only}
