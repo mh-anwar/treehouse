@@ -1,0 +1,25 @@
+name: stick
+# treehouse-stick runs on people's own computers: on each system it writes a small image to a virtual drive and reads it back
+# (tests/stick_drive.py). Only for changes to it; a few minutes.
+on:
+  pull_request:
+    paths: [ nix/tools/treehouse-stick, tests/test_stick.py, tests/stick_drive.py, .github/workflows/stick.yml ]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  drive:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, run: "python3 tests/stick_drive.py" }
+          # the Python that comes with macOS' own developer tools, the oldest one it has to work with; root, because nobody
+          # can type a password here
+          - { os: macos-15, run: "/usr/bin/python3 -m unittest tests/test_stick.py && sudo /usr/bin/python3 tests/stick_drive.py" }
+          - { os: windows-2025, run: "python tests/stick_drive.py" }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - run: ${{ matrix.run }}

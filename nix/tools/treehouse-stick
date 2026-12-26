@@ -8,6 +8,7 @@ Windows, or on a treehouse machine the stick is plugged into. One file, Python 3
   treehouse-stick plan --stick DEV --host NAME --owner NAME [...]    check every answer and print ONE plan. Changes nothing
   treehouse-stick make --go CODE          after the person said "go" to that plan: download, write, read back, eject
   treehouse-stick status                  how far `make` is (run `make` in the background, look with this)
+  treehouse-stick image --out FILE        only download and check the release's image (exit status 3: no release has one)
   treehouse-stick file --image ISO --out FILE [...]    the same answers on an image file, no drive involved
   treehouse-stick forget                  delete everything this program keeps here (secrets, download, plan)
 
@@ -56,6 +57,11 @@ RESERVED = {"root", "nixos", "nobody", "sharedbox", "sbshared", "friends", "daem
 
 class Stop(Exception):
     """Something to tell the person or their agent, as it is."""
+    status = 1
+
+
+class NoImage(Stop):
+    status = 3                  # not an error of this computer: there is nothing to download yet
 
 
 def sh(cmd, timeout=60, **kw):
@@ -505,7 +511,7 @@ def newest_with_image(releases, tag=""):
             if not tag and key(r) and not r.get("prerelease"):
                 fits.append((key(r), r["tag_name"], assets))
     if not fits:
-        raise Stop(f"The release {tag} has no installer image." if tag else "No treehouse release has an installer image yet.")
+        raise NoImage(f"The release {tag} has no installer image." if tag else "No treehouse release has an installer image yet.")
     return max(fits, key=lambda x: x[0])[1:]
 
 
@@ -1040,6 +1046,15 @@ def cmd_status(a):
     print(json.dumps(st) if a.json else f"{st['step']}: {st['percent']} %" + (f"  {st['message']}" if st.get("message") else ""))
 
 
+def cmd_image(a):
+    """The release's image as it is: it asks its questions on the screen, and any other program can write it to a stick."""
+    if os.path.exists(a.out):
+        raise Stop(f"{a.out} is already there.")
+    image = find_image(a.release)
+    shutil.move(fetch(image, Report()), a.out)
+    print(f"{a.out}: the installer of {image['tag']}, {gb(image['size'])}, checksum right")
+
+
 def cmd_file(a):
     """An image file with the answers: for a virtual machine, or to be written with another program."""
     if os.path.exists(a.out):
@@ -1132,6 +1147,10 @@ def main(argv=None):
     x = s.add_parser("status")
     x.add_argument("--json", action="store_true")
     x.set_defaults(fn=cmd_status)
+    x = s.add_parser("image")
+    x.add_argument("--out", required=True)
+    x.add_argument("--release", default="")
+    x.set_defaults(fn=cmd_image)
     x = s.add_parser("file")
     x.add_argument("--image", required=True)
     x.add_argument("--out", required=True)
@@ -1154,7 +1173,7 @@ if __name__ == "__main__":
         sys.exit(main())
     except Stop as e:
         print(e, file=sys.stderr)
-        sys.exit(1)
+        sys.exit(e.status)
     except KeyboardInterrupt:
         print("Stopped.", file=sys.stderr)
         sys.exit(1)

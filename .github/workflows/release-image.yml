@@ -1,0 +1,61 @@
+name: release-image
+# A stable release, made by a person, gets the installer image of the nightly it was made of: the same commit, and exactly the file
+# that passed the installation test. Without such a nightly the image is built and tested here first.
+on:
+  release:
+    types: [ published ]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: a stable release, e.g. nixos-v3.1.0
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: release-image-${{ inputs.tag || github.event.release.tag_name }}
+jobs:
+  copy:
+    if: ${{ inputs.tag || !github.event.release.prerelease }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: write      # the files of the release
+    outputs:
+      need: ${{ steps.copy.outputs.need }}
+      sha: ${{ steps.copy.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+      - id: copy
+        run: python3 .github/release.py image-copy "$TAG"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.event.release.tag_name }}
+  image:
+    needs: copy
+    if: needs.copy.outputs.need == 'build'
+    uses: ./.github/workflows/image.yml
+    with:
+      ref: ${{ needs.copy.outputs.sha }}
+  attach:
+    needs: [ copy, image ]
+    if: needs.image.outputs.sha256 != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write      # the files of the release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: main
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: installer
+          path: ${{ runner.temp }}/installer
+      - run: python3 .github/release.py image-attach "$TAG" "$RUNNER_TEMP/installer" "$SHA256"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.event.release.tag_name }}
+          SHA256: ${{ needs.image.outputs.sha256 }}
