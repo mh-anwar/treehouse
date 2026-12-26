@@ -60,6 +60,9 @@ pkgs.testers.runNixOSTest {
     oakbox.succeed("touch /tmp/online")
     shows("TH-52", "login.tailscale.com/a/0123456789")
     oakbox.screenshot("sign-in")
+    # the start isn't over while the coding agents download, and systemd would go on printing over the screen
+    oakbox.succeed("systemd-run --unit=loud-unit true")
+    assert "loud-unit" not in oakbox.get_tty_text("1")
     oakbox.succeed("""echo '{"BackendState":"Running"}' > /tmp/tailscale.json""")
     shows("TH-61", "SOMETHING IS MISSING")
     assert dict(map(tuple, state()["steps"]))["Coding agents"] == "missing"

@@ -273,6 +273,7 @@ def look_at(c, a):
     check(re.fullmatch(r"https://login\.tailscale\.com/a/\w+", st["data"].get("link", "")), "a link to sign in to Tailscale")
     tty = out("sudo cat /dev/vcs1")
     check("TH-52" in tty and "oakbox login:" in tty, "the login screen shows it, with the prompt below")
+    check("Started" not in tty and "ada" not in tty.lower().split(), "and nothing else, no account name")
     check(out("systemctl is-active boot-complete.target") == "active", "the first start passed the health gate")
     failed = out("systemctl --failed --plain --no-legend")
     check(failed == "", f"no service failed ({failed or 'none'})")
