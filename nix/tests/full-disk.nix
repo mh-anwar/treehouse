@@ -44,6 +44,10 @@ pkgs.testers.runNixOSTest {
       emptyDiskImages = [ 600 200 ];
       fileSystems."/data" = { device = "/dev/disk/by-uuid/${uuid}"; fsType = "ext4"; options = [ "nofail" "x-systemd.device-timeout=5s" ]; };
     };
+    # core.nix's /usr/bin (every system program): a VM replaces all of fileSystems, and T3's unit runs seq, sleep and curl
+    fileSystems = lib.mkVMOverride {
+      "/usr/bin".options = lib.mkOverride 9 [ "bind-mount=/bin" "fallback-path=/run/treehouse-bin" "nofail" ];
+    };
     networking.hostName = "birchbox";
     networking.interfaces.eth1.ipv4.addresses = lib.mkForce [ { address = "100.64.0.1"; prefixLength = 24; } ];
     networking.firewall.trustedInterfaces = [ "eth1" ];
@@ -86,7 +90,8 @@ pkgs.testers.runNixOSTest {
     def shift(x):
         if isinstance(x, dict):
             return {{k: v - 900 if k in {keys!r} else shift(v) for k, v in x.items()}}
-        return [*x[:3], x[3] - 900] if isinstance(x, list) and len(x) == 4 else x
+        # a waiting thread: only one that was seen the same at both looks
+        return [*x[:3], x[3] - 900] if isinstance(x, list) and len(x) == 4 and x[3] < d["ts"] else x
     json.dump(shift(d), open("{path}", "w"))
     P""")
 
@@ -174,11 +179,26 @@ pkgs.testers.runNixOSTest {
         long_ago(STUCK)
         machine.succeed(f"cat {STUCK} >&2")
         text = problems()["stuck"]
-        assert "dd (root)" in text, text
+        assert "coreutils (root)" in text and "dd (root)" not in text, text   # the busy one is waiting at every look too
         machine.succeed("systemctl stop busy; dmsetup resume slow")
         machine.wait_until_fails("systemctl is-active stuck")
         machine.succeed(f"python3 -c 'import json; p=\"{STUCK}\"; d=json.load(open(p)); d[\"ts\"] -= 400; json.dump(d, open(p, \"w\"))'; {HEALTH} sample")
         assert "stuck" not in problems()
+
+    with subtest("full for so long that systemd gave up on that T3: it is back once there is room"):
+        machine.succeed("cd /usr/lib/sharedbox && python3 -c 'import sbcommon as s; s.set_config({\"DISK_RESERVE\": \"off\"})'")
+        machine.succeed(f"{HEALTH} sample && test ! -e {RESERVE}")
+        left = int(machine.succeed("df --output=avail -B1M / | tail -1")) - 20
+        machine.succeed(f"su - ada -c 'fallocate -l {left}M ~/render/frames'")
+        machine.execute("su - ada -c 'cat /dev/zero > ~/render/rest'")
+        machine.execute(f"{ctl} restart sb-t3.service")
+        for _ in range(40):   # its app keeps trying to connect, as apps do
+            machine.execute(f"{url}/")
+            time.sleep(5)
+        print(machine.execute(f"{ctl} status --no-pager sb-t3.socket sb-t3-proxy.service sb-t3.service")[1])
+        machine.succeed("rm /home/ada/render/*")
+        machine.succeed("systemctl start sharedbox-tick.service")   # every 10 minutes
+        machine.wait_until_succeeds(f"{url}/save | grep -q 200", timeout=120)
 
     with subtest("the power button turns it off cleanly"):
         machine.send_monitor_command("system_powerdown")
