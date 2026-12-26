@@ -452,11 +452,13 @@ def connect():
 
 
 def connect_alone(wifi):
-    """Like connect(), with nobody there: the cable, else the network on the stick, for as long as it takes."""
+    """Like connect(), with nobody there: the cable, else the network on the stick, for as long as it takes. That network
+    goes to the machine either way, as the plan said: it may be installed at a cable and used without one."""
+    conf = wifi_conf(wifi["name"], wifi.get("password", "")) if wifi else None
     while True:
         for _ in range(5):
             if online():
-                return None
+                return conf
             time.sleep(2)
         if wifi:
             ssid, pw = wifi["name"], wifi.get("password", "")
@@ -465,7 +467,7 @@ def connect_alone(wifi):
             r = sh(["nmcli", "--ask", "device", "wifi", "connect", ssid], input=pw + "\n") if pw else \
                 sh(["nmcli", "device", "wifi", "connect", ssid])
             if r.returncode == 0 and online():
-                return wifi_conf(ssid, pw)
+                return conf
             sh(["nmcli", "connection", "delete", "id", ssid])
         screen.show("TH-12")
         time.sleep(10)

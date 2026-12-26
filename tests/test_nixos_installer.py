@@ -258,6 +258,11 @@ class Written(unittest.TestCase):
         self.assertIn("psk=" + "a1" * 32 + "\n", ti.wifi_conf("x", "a1" * 32))     # the key itself, not a password: no quotes
         self.assertEqual(ti.nmcli_fields(r"a\:b\\c:70"), ["a:b\\c", "70"])
 
+    def test_the_network_of_the_plan_goes_along_at_a_cable_too(self):
+        with mock.patch.object(ti, "online", return_value=True):
+            self.assertIn("psk=", ti.connect_alone({"name": "Home net", "password": "eight888"}))
+            self.assertIsNone(ti.connect_alone(None))
+
     def test_treehouse_nix(self):
         a = {"owner": "ada", "host": "oakbox", "join": "birchbox", "keys": [], "nopasswd": True, "wifi": "x"}
         text = ti.setup.treehouse_nix(ti.facts(a, []))
