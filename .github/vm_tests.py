@@ -29,7 +29,7 @@ TESTS = {
                   "etc/sharedbox.conf", *FED, *SETUP],
     "vm-emergency": ["nix/tests/emergency.nix", "lib/sbemergency.py", "lib/sharedbox-recovery", "lib/sbrecovery.py", "lib/sbproblems.py",
                      "lib/sb*problems.py", "lib/sbtelegram.py", *FED],
-    "vm-first-start": ["nix/tests/first-start.nix", "nix/parts/first-start.nix", "lib/treehouse-screen", "lib/sbscreen.py"],
+    "vm-first-start": ["nix/tests/first-start.nix", "nix/parts/first-start.nix", "lib/treehouse-screen", "lib/sbconsole.py"],
     "vm-workspaces": ["nix/tests/workspaces.nix", "lib/sbworkspace.py", "lib/sbmulti.py"],
     "vm-container-ports": ["nix/tests/vm.nix", "nix/parts/firewall.nix", "nix/parts/devbox.nix", "nix/rootless-docker.sh"],
 }

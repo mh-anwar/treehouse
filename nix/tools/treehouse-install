@@ -11,7 +11,7 @@ restarts. When every one of several drives holds data it erases none and asks. W
 for. A computer that already has treehouse is started from its own drive: a stick that was left in, or put into the wrong
 machine, erases nothing and stops nothing.
 
-What it does is one state with a fixed code (lib/sbscreen.py): on the screen, in /run/treehouse/installer.json, and as a line of
+What it does is one state with a fixed code (lib/sbconsole.py): on the screen, in /run/treehouse/installer.json, and as a line of
 JSON on the first serial port. The output of the programs it runs goes to /run/treehouse/install.log.
 
   TREEHOUSE_INSTALL_FLAKE    install this flake reference instead of the newest release (tests)
@@ -44,7 +44,7 @@ HANDOVER_S = 1800             # starting the computer's own drive again within t
 
 
 class Failed(Exception):
-    """Something a person has to know about; the text is shown as it is. code: its screen (lib/sbscreen.py)."""
+    """Something a person has to know about; the text is shown as it is. code: its screen (lib/sbconsole.py)."""
     def __init__(self, text, code="TH-39"):
         super().__init__(text)
         self.code = code
@@ -64,7 +64,7 @@ setup = load("treehouse-setup", "TREEHOUSE_SETUP_SOURCE")
 stick = load("treehouse-stick", "TREEHOUSE_STICK_SOURCE")      # the answers: checked by the same code that made them
 sys.path.insert(0, os.environ.get("TREEHOUSE_LIB") or
                 os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "..", "lib"))
-import sbscreen  # noqa: E402
+import sbconsole  # noqa: E402
 
 check_name, check_owner = stick.check_name, stick.check_owner
 
@@ -84,9 +84,9 @@ class Screen:
         self.step = step if step is not None else self.step
         steps = [] if self.step is None else [
             (name, "done" if i < self.step else "now" if i == self.step else "next") for i, name in enumerate(self.STEPS)]
-        st = sbscreen.make(code, self.erased, data, self.since, steps=steps)
+        st = sbconsole.make(code, self.erased, data, self.since, steps=steps)
         try:
-            sbscreen.write(st, STATE)
+            sbconsole.write(st, STATE)
             fd = os.open("/dev/ttyS0", os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)
             try:
                 os.write(fd, ("treehouse-state " + json.dumps(st) + "\r\n").encode())
@@ -95,7 +95,7 @@ class Screen:
         except OSError:
             pass                    # no serial port, or nowhere to write: the screen is what counts
         if draw:
-            print("\033[2J\033[H" + sbscreen.render(st), flush=True)
+            print("\033[2J\033[H" + sbconsole.render(st), flush=True)
 
 
 screen = Screen()

@@ -15,7 +15,7 @@ on:
   pull_request:
     types: [ opened, synchronize, reopened, ready_for_review ]
     paths: [ nix/installer-image.nix, nix/tools/treehouse-install, nix/tools/treehouse-setup, nix/tools/treehouse-stick, nix/tests/install-vm.py,
-             nix/parts/first-start.nix, lib/sbscreen.py, lib/treehouse-screen, .github/workflows/image.yml ]
+             nix/parts/first-start.nix, lib/sbconsole.py, lib/treehouse-screen, .github/workflows/image.yml ]
 permissions:
   contents: read
 concurrency:       # a new push to a pull request replaces its run; a release never loses its own

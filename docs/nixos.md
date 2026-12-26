@@ -164,7 +164,7 @@ that, and nothing is written.
 ### 2.2 What the screen says (`firstStart`)
 
 A new machine's own screen is the only thing a person has until it is reachable. The stick and the installed machine
-show one state at a time from one table (`lib/sbscreen.py`, [screen-codes.md](screen-codes.md)): please wait, your
+show one state at a time from one table (`lib/sbconsole.py`, [screen-codes.md](screen-codes.md)): please wait, your
 turn, something broke, ready, or ready but something is missing; whether anything was erased; and a fixed code to
 photograph. The state is data first (`/run/treehouse/installer.json` on the stick, also one line of JSON per change on
 the first serial port; `treehouse-screen --json` on the machine) and chosen from facts: exit codes, unit states,

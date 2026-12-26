@@ -231,7 +231,7 @@ def read(path):
 def document():
     """docs/screen-codes.md"""
     out = ["# The codes on a treehouse screen", "",
-           "Generated from `CODES` in lib/sbscreen.py by tests/screen_codes_doc.py.", "",
+           "Generated from `CODES` in lib/sbconsole.py by tests/screen_codes_doc.py.", "",
            "The USB installer and a new machine's login screen always show one state with a fixed code. A person sends a photo of the",
            "screen (nothing private is on it); you look the code up here. On the machine itself `treehouse-screen --json` prints the",
            "same state as data, and the installer keeps its own in `/run/treehouse/installer.json`.", "",

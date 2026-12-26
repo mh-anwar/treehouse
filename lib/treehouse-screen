@@ -1,9 +1,9 @@
 #!/usr/bin/python3 -I
-"""treehouse-screen: what an installed machine says on its own login screen (lib/sbscreen.py, docs/screen-codes.md).
+"""treehouse-screen: what an installed machine says on its own login screen (lib/sbconsole.py, docs/screen-codes.md).
 
   treehouse-screen [--json]             the state now
   treehouse-screen watch                (root, treehouse-first-start.service) keep the login screen right until everything is ready
-  treehouse-screen restarting WHY       (root) say why the machine is about to restart by itself (sbscreen.RESTARTS)
+  treehouse-screen restarting WHY       (root) say why the machine is about to restart by itself (sbconsole.RESTARTS)
 
 `watch` decides from facts only: the state of units, Tailscale's own status, tools.json, a pending restart. The text goes into
 /run/issue.d, which the login prompt shows by itself, so there is always a prompt below it and nothing else to trust. It ends
@@ -19,7 +19,7 @@ import time
 sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", os.path.dirname(os.path.realpath(__file__))))
 import sbcommon as sb  # noqa: E402
 import sbdistro as distro  # noqa: E402
-import sbscreen  # noqa: E402
+import sbconsole  # noqa: E402
 
 TOOLS_RETRY = os.path.join(sb.STATE_DIR, "tools-retry")    # sharedbox-tools: a step of the first download failed
 STATE = "/run/treehouse/first-start.json"
@@ -111,8 +111,8 @@ def decide(f):
     r = f["restart"]
     if r:
         why = r.get("why") or f["restart_why"]
-        at = sbscreen.clock(r["at"]) if r.get("at") else "now"
-        text = sbscreen.RESTARTS.get(why, sbscreen.RESTARTS["other"]).format(at=at)
+        at = sbconsole.clock(r["at"]) if r.get("at") else "now"
+        text = sbconsole.RESTARTS.get(why, sbconsole.RESTARTS["other"]).format(at=at)
         return "TH-54", {"why": text, "reason": why or "other"}, []
     if f["setup"] == "failed":
         return "TH-70", {}, steps
@@ -142,8 +142,8 @@ def qr(link):
 
 
 def show(state):
-    sbscreen.write(state, STATE)
-    text = sbscreen.render(state, qr(state["data"].get("link")))
+    sbconsole.write(state, STATE)
+    text = sbconsole.render(state, qr(state["data"].get("link")))
     os.makedirs(os.path.dirname(ISSUE), exist_ok=True)
     with open(ISSUE + ".new", "w") as f:
         # the prompt reads backslashes as its own codes; what was on the screen before goes away
@@ -176,8 +176,8 @@ def watch():
         if last != (code, data, steps):
             since = now if last is None or last[0] != code else since
         if last != (code, data, steps) or time.monotonic() - drawn > 300:
-            show(sbscreen.make(code, None, data, since, steps=steps))
-            print(f"{code} {sbscreen.CODES[code][2]}", flush=True)
+            show(sbconsole.make(code, None, data, since, steps=steps))
+            print(f"{code} {sbconsole.CODES[code][2]}", flush=True)
             last, drawn = (code, data, steps), time.monotonic()
         if code == "TH-60":
             if not f["ready_before"]:
@@ -188,11 +188,11 @@ def watch():
 
 
 def restarting(why):
-    if why not in sbscreen.RESTARTS:
-        sys.exit("why: " + ", ".join(sbscreen.RESTARTS))
+    if why not in sbconsole.RESTARTS:
+        sys.exit("why: " + ", ".join(sbconsole.RESTARTS))
     os.makedirs(os.path.dirname(RESTART), exist_ok=True)
     sb.write_json(RESTART, {"why": why, "ts": int(time.time())}, mode=0o644)
-    show(sbscreen.make("TH-54", None, {"why": sbscreen.RESTARTS[why].format(at="now"), "reason": why}))
+    show(sbconsole.make("TH-54", None, {"why": sbconsole.RESTARTS[why].format(at="now"), "reason": why}))
     return 0
 
 
@@ -204,11 +204,11 @@ def main(argv):
     if argv not in ([], ["--json"]):
         print(__doc__)
         return 2
-    st = sbscreen.read(STATE)
+    st = sbconsole.read(STATE)
     if not st:
         print("{}" if argv else "Nothing was shown since this machine started.")
         return 1
-    print(json.dumps(st) if argv else sbscreen.render(st, colour=False), end="\n" if argv else "")
+    print(json.dumps(st) if argv else sbconsole.render(st, colour=False), end="\n" if argv else "")
     return 0
 
 
