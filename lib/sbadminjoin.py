@@ -908,6 +908,7 @@ def join_not_here(cfg, me):
 
 def join_note(state, name, main, text):
     """What people may see on the new machine itself."""
+    os.makedirs(os.path.dirname(JOIN_RESULT), exist_ok=True)
     sb.write_json(JOIN_RESULT, {"state": state, "name": name, "main": main, "text": text, "at": int(time.time())}, mode=0o644)
 
 

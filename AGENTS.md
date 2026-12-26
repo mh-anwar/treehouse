@@ -10,7 +10,7 @@ AI coding agents.
 |---|---|
 | Install treehouse on a machine | [INSTALL.md](INSTALL.md), start to finish. The human only clicks links, types codes, or says yes. |
 | Use a machine that already runs treehouse | `box help` (the same text as [share/HELP.md](share/HELP.md)); the rules every agent there gets are [share/AGENTS.md](share/AGENTS.md). |
-| Link several machines | [docs/multibox.md](docs/multibox.md) |
+| Link several machines | [docs/joining.md](docs/joining.md) (add, remove), [docs/multibox.md](docs/multibox.md) |
 | Make a personal laptop faster | [docs/laptop.md](docs/laptop.md) (suggest, change only after a yes; add what you learn) |
 | Change treehouse itself | The rest of this file. |
 
@@ -52,7 +52,7 @@ choices, and leave hardware, identity and secrets local. Test the affected paths
 - `lib/sharedbox-gate`: the public front door (proxy, logins, routing to T3).
 - `lib/sharedbox-admin`: root-side actions the website and `box` ask for (messages it returns show up
   on the site verbatim, so write them as finished sentences). Its code is in `lib/sbadmin*.py` the same way as `box`:
-  core, public, accounts, invites, telegram, requests, power, fed, main, sync, problems, owner, portal, spool, then `sbadmincli.py`.
+  core, public, accounts, invites, telegram, requests, power, fed, main, join, sync, problems, owner, portal, spool, then `sbadmincli.py`.
   Tests: `sbtestenv.load_admin()`.
 - `lib/box`: starts the CLI friends' agents use. Its code is in `lib/sbbox*.py`, one module per part, each importing
   only ones listed before it: core, ask, shell, agents, serve, people, t3, chat, skills, accounts, fed, crash, problems, t3tick, status,

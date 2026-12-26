@@ -447,6 +447,76 @@ def treehouse_source():
     return found[0].removeprefix("nixos-"), f"github:{REPO}/{found[1]}"
 
 
+# ---------- joining the other machines with a code (lib/sbjoin.py) ----------
+def join_module():
+    """treehouse's lib/sbjoin.py: beside the installer on the stick, or a treehouse machine's own."""
+    sys.path.insert(0, os.environ.get("TREEHOUSE_LIB") or "/usr/lib/sharedbox")
+    import sbjoin
+    return sbjoin
+
+
+def check_join(a):
+    """A machine's name, or the code its main machine showed."""
+    if not a:
+        return None
+    sbjoin = join_module()
+    if not sbjoin.looks_like_code(a):
+        return check_name(a)
+    try:
+        sbjoin.read_code(a)
+    except ValueError as e:
+        return str(e)
+    return None
+
+
+def split_join(a):
+    """The answer to "which machine should this one join": a code goes to join_code, a name stays in join."""
+    if a["join"] and join_module().looks_like_code(a["join"]):
+        a["join_code"], a["join"] = a["join"], ""
+    return a
+
+
+def try_code(a):
+    """Ask the main machine whether it takes this code, before anything is erased: (True, its name), (False, why not), or
+    (None, why it couldn't be asked). Uses nothing up."""
+    sbjoin = join_module()
+    mine = [i for i in (tailscale_state().get("Self") or {}).get("TailscaleIPs") or [] if ":" not in i]
+    if not mine:
+        return None, "this machine isn't signed in to Tailscale"
+    doc, why = sbjoin.ask("check", a["join_code"], a["host"], mine[0])
+    if doc is None:
+        return (None if "doesn't answer" in why else False), why
+    return bool(doc.get("ok")), str(doc.get("main") if doc.get("ok") else doc.get("error"))
+
+
+def confirm_code(a):
+    """The interactive stick: a wrong code is asked for again now, not found out after the installation."""
+    while a.get("join_code"):
+        if not a["tailscale"]:
+            print("The code can be checked once this machine is signed in to Tailscale; it joins by itself then.")
+            return
+        ok, text = try_code(a)
+        if ok:
+            print(f"  The code is right: this machine joins {text} by itself after the installation.")
+            return
+        print(f"  The main machine: {text}.")
+        if ok is None and yes("Go on? It joins by itself once the main machine answers."):
+            return
+        a["join_code"] = ask(f"Code for {a['host']} (Enter to go on without joining)", "", check_join)
+        split = split_join({"join": a["join_code"], "join_code": ""})
+        a["join_code"], a["join"] = split["join_code"], split["join"]
+
+
+def write_join(a):
+    """The code goes to the drive, readable by root only; treehouse uses it at the first start and deletes it."""
+    if a.get("join_code"):
+        d = f"{MNT}/etc/sharedbox/fed"
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        os.chmod(d, 0o700)
+        write(f"{d}/join.json", json.dumps({"v": 1, "code": join_module().read_code(a["join_code"])[1], "name": a["host"],
+                                            "made": int(time.time())}), 0o600)
+
+
 # ---------- the files ----------
 CONFIGURATION = """{{ ... }}:
 # This machine's own configuration, written by the treehouse installer. treehouse's part is in treehouse.nix.
@@ -515,6 +585,8 @@ def copy_tailscale():
 
 def linked(a):
     """The settings that link this machine to the existing ones."""
+    if a.get("join_code"):      # the machines and their keys come with the main machine's answer, never from Tailscale names
+        return {"BOX_ROLE": "secondary", "SHARE_SETTINGS": "on", "JOIN_MODE": "closed"}
     if not a["join"]:
         return {}
     try:
@@ -543,6 +615,10 @@ def install(a, url):
         a["tailscale"] = tailscale_key(a["host"], a["authkey"])
         if not a["tailscale"]:
             raise Failed("Tailscale sign-in failed. Make a new stick with a fresh one-time key.")
+    if a.get("join_code") and not a["password"]:
+        ok, text = try_code(a)
+        if ok is False:
+            raise Failed(f"The code on this stick isn't accepted: {text}. Make a new stick with a new code.")
     a["membership"] = linked(a)
     # A sign-in may have taken a while. Confirm the same physical device immediately before writing.
     if not a["password"]:
@@ -559,6 +635,7 @@ def install(a, url):
         run(["nixos-enter", "--root", MNT, "-c", "chpasswd"], "Setting the password",
             input=f"{a['owner']}:{a['password']}\n", text=True, stderr=subprocess.DEVNULL)
     write_settings(a)
+    write_join(a)
     check_result(a)
     if a["tailscale"]:
         copy_tailscale()
@@ -593,9 +670,12 @@ def questions():
     a["nopasswd"] = yes("Let them do that without asking for your password?")
     a["zone"] = ask("Time zone", "UTC", check_zone)
     print("Do you already have a treehouse machine that this one should join?")
-    a["join"] = ask("Name of your main machine (Enter if this is the first)", "",
-                    lambda x: None if not x else check_name(x) or ("That's this machine." if x == a["host"] else None))
+    print(f"Then get a code for {a['host']} there: Machines, Add a machine (or: box machines add {a['host']}).")
+    a["join"] = ask("The code (Enter if this is the first machine)", "",
+                    lambda x: check_join(x) or ("That's this machine." if x == a["host"] else None))
+    split_join(a)
     a["tailscale"] = tailscale_signin(a["host"])
+    confirm_code(a)
     return a
 
 
@@ -609,11 +689,11 @@ def auto_answers():
         raise Failed("The answers on this stick can't be read. Make the stick again.")
     a = {"host": d.get("host", ""), "owner": d.get("owner", ""), "password": "", "keys": parse_keys("\n".join(d.get("keys", []))),
          "nopasswd": bool(d.get("nopasswd")), "zone": d.get("zone", "UTC"), "join": d.get("join", ""),
-         "others": d.get("others", []), "authkey": d.get("authkey", ""), "tailscale": False, "net": d.get("wifi"),
+         "others": d.get("others", []), "join_code": d.get("join_code", ""), "authkey": d.get("authkey", ""), "tailscale": False, "net": d.get("wifi"),
          "settings": {k: str(v) for k, v in (d.get("settings") or {}).items()}}
     bad = [k for k, v in a["settings"].items() if not re.fullmatch(r"[A-Z][A-Z0-9_]*", k) or "\n" in v]
     problem = (f"The setting {bad[0]!r} can't be used." if bad else None) or check_name(a["host"]) or check_owner(a["owner"]) or check_zone(a["zone"]) or \
-        next((p for p in map(check_name, [a["join"] or "x", *a["others"]]) if p), None)
+        next((p for p in map(check_name, [a["join"] or "x", *a["others"]]) if p), None) or (check_join(a["join_code"]) if a["join_code"] else None)
     if problem or not a["keys"]:        # no password either: without a key nobody could get in
         raise Failed(f"The answers on this stick aren't complete. {problem or 'There is no SSH key.'} Make the stick again.")
     return a
@@ -668,6 +748,8 @@ def done(a):
         print(f"  Dashboard: http://{a['host']}:8090/ from any device signed in to your Tailscale")
     else:
         print(f"  Sign in on it as {a['owner']} and run: sudo tailscale up")
+    if a.get("join_code"):
+        print("  It joins your other machines by itself; the main machine's Machines tab shows how far it is.")
     if a["join"]:
         print(f"  Then ask your agent on {a['join']} to add the machine {a['host']}.")
 

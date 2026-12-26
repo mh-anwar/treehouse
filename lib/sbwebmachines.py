@@ -272,14 +272,14 @@ def join_rows(btn, now):
         if state in ("joined", "expired", "cancelled", "removed") and now - float(j.get("ended") or 0) > JOINS_SHOW_S:
             continue
         mark = "<span class='spin'></span>" if j.get("waiting") else f"<span class='dot {JOIN_DOT.get(state, 'warn')}'></span>"
-        until = f" It works until {time.strftime('%a %H:%M %Z', time.localtime(j['expires']))}." if j.get("expires") else ""
+        until = f" The code works until {time.strftime('%a %H:%M %Z', time.localtime(j['expires']))}." if j.get("expires") else ""
         steps = "".join(f"<li>{e(str(s.get('text') or ''))}</li>" for s in j.get("steps") or [])
         lack = "".join(f"<li>{e(str(m.get('text') or ''))}" + (f" {e(str(m['fix']))}" if m.get("fix") else "") + "</li>"
                        for m in j.get("missing") or [])
         warn = "".join(f"<p><span class='dot warn'></span>{e(str(w))}</p>" for w in j.get("warnings") or [])
         off = btn("machines", "Cancel the code", name, extra="<input type='hidden' name='op' value='cancel'>", small=True,
                   primary=False) if state in ("open", "installing") else ""
-        out.append(f"<div class='jn'><p>{mark}<b>{e(name)}</b>: {e(str(j.get('message') or ''))}{until}</p>{warn}"
+        out.append(f"<div class='jn'><p>{mark}{e(str(j.get('message') or '')).replace(e(name), f'<b>{e(name)}</b>', 1)}{until}</p>{warn}"
                    + (f"<p class='sub'>Still missing:</p><ul class='sub'>{lack}</ul>" if lack else "")
                    + (f"<details><summary>What happened so far</summary><ul class='sub'>{steps}</ul></details>" if steps else "") + off + "</div>")
     for r in v.get("removed") or []:
@@ -630,7 +630,7 @@ def machines_section(owner=False, allowed=None, names=None, links=None, btn=None
         lk = "".join(f"<div class='mf sub'><span class='dot warn'></span>{e(x)}</div>" for x in lk)
         pw = power_controls(btn, name, here, st["state"], power) if owner and btn else ""
         if owner and btn and not here and joins_view().get("main"):
-            pw += "<div class='mf'>" + btn("machines", "Remove this machine", name, small=True, primary=False, link=True, what=name,
+            pw += "<div class='mf sub'>" + btn("machines", "Remove this machine", name, small=True, primary=False, link=True, what=name,
                                            extra="<input type='hidden' name='op' value='remove-ask'>") + "</div>"
         cards.append(f'<div class="mach card"><div class="mh"><h3>{e(name)}</h3><div class="mst">{state}</div></div>'
                      f'{off_note}{body}{extra}{lk}{pw}</div>')

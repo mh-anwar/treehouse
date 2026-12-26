@@ -10,6 +10,7 @@ let
     patchShebangs $out/bin
     # the generated treehouse.nix is setup's own (one place decides what a new machine gets)
     wrapProgram $out/bin/treehouse-install --set TREEHOUSE_SETUP_SOURCE ${./tools/treehouse-setup} \
+      --set TREEHOUSE_LIB ${../lib} \
       --set TREEHOUSE_ZONEINFO ${pkgs.tzdata}/share/zoneinfo \
       --prefix PATH : ${lib.makeBinPath (with pkgs; [ coreutils util-linux gptfdisk dosfstools e2fsprogs lvm2 mdadm
         systemd efibootmgr git curl openssh networkmanager tailscale nixos-install-tools nix iproute2 ])}

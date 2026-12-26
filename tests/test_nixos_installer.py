@@ -4,6 +4,7 @@ import importlib.machinery
 import importlib.util
 import os
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -120,6 +121,41 @@ class Unattended(unittest.TestCase):
             self.assertEqual(ti.linked(a), {"BOX_ROLE": "secondary", "SHARE_SETTINGS": "on", "JOIN_MODE": "closed",
                                             "BOXES": peers.return_value[0]})
 
+    def test_a_code_is_tried_before_anything_is_erased(self):
+        code = ti.join_module().new_code("100.64.0.1")
+        a = {"join": "", "join_code": code, "host": "oakbox", "authkey": "one-use", "password": ""}
+        with mock.patch.object(ti, "partition") as erase, mock.patch.object(ti, "tailscale_key", return_value=True), \
+                mock.patch.object(ti, "try_code", return_value=(False, "this code has expired")), mock.patch("builtins.print"):
+            with self.assertRaises(ti.Failed) as e:
+                ti.install(a, "test")
+        self.assertIn("this code has expired", str(e.exception))
+        erase.assert_not_called()
+        # neither the main machine's name nor an address from Tailscale: those come with its answer
+        self.assertEqual(ti.linked(a), {"BOX_ROLE": "secondary", "SHARE_SETTINGS": "on", "JOIN_MODE": "closed"})
+
+    def test_what_the_main_machine_says_to_a_code(self):
+        a = {"join_code": ti.join_module().new_code("100.64.0.1"), "host": "oakbox"}
+        me = {"Self": {"TailscaleIPs": ["fd7a::2", "100.64.0.2"]}}
+        for answer, want in ((({"ok": True, "main": "birchbox"}, ""), (True, "birchbox")),
+                             (({"ok": False, "error": "this code was cancelled"}, ""), (False, "this code was cancelled")),
+                             ((None, "it doesn't accept this code for this machine's name"), (False, "it doesn't accept this code for this machine's name")),
+                             ((None, "it doesn't answer"), (None, "it doesn't answer"))):
+            with mock.patch.object(ti, "tailscale_state", return_value=me), mock.patch.object(ti.join_module(), "ask", return_value=answer) as ask:
+                self.assertEqual(ti.try_code(a), want)
+            self.assertEqual(ask.call_args[0], ("check", a["join_code"], "oakbox", "100.64.0.2"))
+
+    def test_the_code_on_the_drive(self):
+        code = ti.join_module().new_code("100.64.0.1")
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(ti, "MNT", d):
+            ti.write_join({"join_code": "", "host": "oakbox"})
+            self.assertEqual(os.listdir(d), [])
+            ti.write_join({"join_code": code.lower(), "host": "oakbox"})
+            path = os.path.join(d, "etc/sharedbox/fed/join.json")
+            self.assertEqual((os.stat(path).st_mode & 0o777, os.stat(os.path.dirname(path)).st_mode & 0o777), (0o600, 0o700))
+            with open(path) as f:
+                doc = ti.json.load(f)
+        self.assertEqual((doc["name"], doc["code"]), ("oakbox", code.replace("-", "")))
+
     def test_shared_settings_come_along(self):
         a = {"owner": "ada", "keys": [], "nopasswd": True, "wifi": None}
         off = ti.setup.treehouse_nix(ti.facts({**a, "settings": {"TUNE_CPU_MITIGATIONS": "off"}}, []))
@@ -212,6 +248,14 @@ class Written(unittest.TestCase):
         for bad in ("Ada", "root", "sharedbox", "1a", "a b", "a-", "", 'a"'):
             self.assertTrue(ti.check_owner(bad), bad)
         self.assertTrue(ti.check_zone("../../etc/passwd"))
+
+    def test_a_code_or_a_name(self):
+        code = ti.join_module().new_code("100.64.0.1")
+        self.assertEqual(ti.split_join({"join": code}), {"join": "", "join_code": code})
+        self.assertEqual(ti.split_join({"join": "birchbox"}), {"join": "birchbox"})
+        self.assertIsNone(ti.check_join(code))
+        self.assertIn("typing mistake", ti.check_join(code[:-1]))
+        self.assertTrue(ti.check_join("Birch Box"))
 
     def test_keys(self):
         good = "ssh-ed25519 AAAAC3Nz+/= ada@laptop"

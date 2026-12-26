@@ -2,11 +2,14 @@
 """treehouse-usb-auto: a USB installer image that asks nothing (docs/nixos.md 2.1).
 
     nix run .#usb-auto -- --host oakbox --owner ada --keys ~/.ssh/authorized_keys --out oakbox.iso \\
-        [--zone Europe/Berlin] [--join birchbox [--others cedarbox,...]] [--authkey-file FILE] [--passwordless-sudo]
+        [--zone Europe/Berlin] [--join-code-file FILE | --join birchbox [--others cedarbox,...]] [--authkey-file FILE]
+        [--passwordless-sudo]
         [--like-this-machine] [--wifi NAME [--wifi-password-file FILE]]
 
 --like-this-machine: made on a treehouse machine, the stick copies that machine's shared settings (limits, updates,
 who may join, ...), so the new machine doesn't start with treehouse's defaults instead. --wifi: used when no cable has internet.
+--join-code-file: a code for this machine, made on the main one (box machines add oakbox --hours 24 --json); then it joins the others by
+itself. With --join instead, someone adds it on every machine by hand afterwards.
 It adds the answers to the finished image, outside the Nix store (which every account can read). With --authkey-file
 the image holds a Tailscale key (and with --wifi that network's password): use a one-time key that expires soon, and delete the image once the machine is up.
 """
@@ -37,6 +40,7 @@ ap.add_argument("--keys", required=True, help="file with the SSH public keys tha
 ap.add_argument("--zone", default="UTC")
 ap.add_argument("--join", default="", help="the main treehouse machine")
 ap.add_argument("--others", default="", help="its other machines, with commas")
+ap.add_argument("--join-code-file", help="file with the code from `box machines add` on the main machine (- for standard input)")
 ap.add_argument("--authkey-file")
 ap.add_argument("--passwordless-sudo", action="store_true")
 ap.add_argument("--like-this-machine", action="store_true", help="take this treehouse machine's settings along")
@@ -45,8 +49,19 @@ ap.add_argument("--wifi-password-file")
 ap.add_argument("--out", required=True)
 a = ap.parse_args()
 
-if a.join and (not a.authkey_file or not open(a.authkey_file).read().strip()):
-    ap.error("--join needs --authkey-file with a fresh one-time Tailscale key")
+join_code = ""
+if a.join_code_file:
+    sys.path.insert(0, os.environ["TREEHOUSE_LIB"])
+    import sbjoin
+    if a.join or a.others:
+        ap.error("--join-code-file already says which machines: leave out --join and --others")
+    try:
+        join_code = (sys.stdin if a.join_code_file == "-" else open(a.join_code_file)).readline().strip()
+        sbjoin.read_code(join_code)
+    except (OSError, ValueError) as e:
+        ap.error(f"--join-code-file: {e}")
+if (a.join or join_code) and (not a.authkey_file or not open(a.authkey_file).read().strip()):
+    ap.error("joining needs --authkey-file with a fresh one-time Tailscale key")
 if a.join and a.host == a.join:
     ap.error("--host and --join must name different machines")
 
@@ -57,7 +72,7 @@ if not keys:
 if os.path.exists(a.out):
     raise SystemExit(f"{a.out} is already there")
 answers = {"host": a.host, "owner": a.owner, "keys": keys, "zone": a.zone, "join": a.join,
-           "others": [o for o in a.others.split(",") if o], "nopasswd": a.passwordless_sudo,
+           "others": [o for o in a.others.split(",") if o], "join_code": join_code, "nopasswd": a.passwordless_sudo,
            "settings": shared_settings() if a.like_this_machine else {},
            "wifi": {"name": a.wifi, "password": open(a.wifi_password_file).read().strip("\r\n") if a.wifi_password_file else ""}
            if a.wifi else None,
@@ -69,4 +84,5 @@ with tempfile.TemporaryDirectory() as d:
         json.dump(answers, fh)
     subprocess.run(["xorriso", "-report_about", "WARNING", "-indev", a.image, "-outdev", a.out, "-boot_image", "any", "replay",
                     "-map", f, "/treehouse-auto.json"], check=True)
-print(f"{a.out}: {a.host}, account {a.owner}, {len(keys)} key(s){', with a Tailscale key' if answers['authkey'] else ''}")
+print(f"{a.out}: {a.host}, account {a.owner}, {len(keys)} key(s){', with a Tailscale key' if answers['authkey'] else ''}"
+      f"{' and a code for joining: whoever has this stick can add a computer to your machines until it is used' if join_code else ''}")

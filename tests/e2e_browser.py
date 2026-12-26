@@ -147,6 +147,17 @@ write("fed/power.json", {"v": 1, "holds": {}, "machines": {
         "role": "primary" if n == "treebox" else "secondary", "ts": NOW - 60}
     for i, n in enumerate(("treebox", "oakbox", "elmbox"))}})
 
+# new and removed machines, as root publishes them (lib/sbadminjoin.py)
+write("fed/joins-view.json", {"main": True, "open": True, "joining": [
+    {"name": "pinebox", "state": "installing", "waiting": True, "message": "pinebox showed its code and is being installed.", "expires": NOW + 9000,
+     "ended": None, "missing": [], "warnings": [], "steps": [{"text": "The code was made."}, {"text": "The installer showed the code, from 100.64.0.8."}]},
+    {"name": "aspenbox", "state": "incomplete", "waiting": False, "message": "aspenbox joined, but something is missing.", "ended": NOW - 4000,
+     "missing": [{"text": "elmbox is off or doesn't answer. It links with aspenbox by itself when it is back.", "fix": ""}], "expires": None,
+     "warnings": ["Another computer (100.64.0.66) tried the same code afterwards and was refused. If 100.64.0.7 isn't aspenbox's own address, "
+                  "remove aspenbox."], "steps": [{"text": "The code was made."}]}],
+    "removed": [{"name": "oldbox", "at": NOW - 3600, "told": True, "still_listed_on": ["elmbox"],
+                 "left": ["oldbox is still in the Tailscale network: remove it there too, if it is gone for good."]}]})
+
 # every account's T3 Code on this box (the janitor tick's t3.json): one on the box's version, one asleep
 write("t3.json", {"ts": NOW - 120, "target": "0.1.13", "channel": "stable", "accounts": {
     "alice": {"state": "running", "version": "0.1.13", "clients": 1, "idle_min": 0, "busy": []},
@@ -428,8 +439,16 @@ def _fake_root(req):
                                 "boost", "hackathon", "running-stop", "running-all", "msg", "where", "telegram",
                                 "telegram-setup", "restore", "projects", "running-stop-any", "serve-set", "login",
                                 "code", "check", "peer-login", "peer-check", "peer-code", "logout", "peer-logout",
-                                "power", "history"):
+                                "power", "machines", "history"):
         return {"ok": False, "error": "not available for the owner account"}
+    if action == "machines":  # root: Add a machine, Cancel, Remove (lib/sbadminjoin.py)
+        op, box = req.get("op"), req.get("box")
+        ROOT_LOG.append(("machines", op, box))
+        if op == "add":
+            return {"ok": True, "name": box, "main": "treebox", "code": "00001-7K4MX-9QDPB-3VWTN-H6RJ2", "expires": NOW + 4 * 3600}
+        if op == "remove-ask":
+            return {"ok": True, "box": box, "warnings": [f"{box} loses its access to the other machines, and they lose theirs to it."]}
+        return {"ok": True, "message": f"The code for {box} doesn't work any more." if op == "cancel" else f"{box} is removed and knows it."}
     if action == "power":  # root: Turn on / Turn off (lib/sbpower.py); nothing is really turned off here
         if not owner:
             return {"ok": False, "error": "not the owner"}
@@ -1614,6 +1633,25 @@ def boxes_card(browser):
             out = s.page.locator("#machines [data-out]").inner_text()
             if "wake signal" not in out or "minute or two" not in out or ("power", "wake", "elmbox") not in ROOT_LOG:
                 fail("owner", where, f"Turn on didn't say it was sent: {out!r}")
+            text = s.page.locator("#machines").inner_text()
+            for m in ("pinebox showed its code", "elmbox is off", "Another computer (100.64.0.66)", "oldbox was removed", "Add a machine"):
+                if m not in text:
+                    fail("owner", where, f"the Machines tab doesn't say {m!r}")
+            s.page.locator("#machines input[name='name']").fill("CedarBox")
+            press(s.page, s.page.locator("#machines button", has_text="Make a code"))
+            out = s.page.locator("#machines [data-out]").inner_text()
+            if "00001-7K4MX" not in out or ("machines", "add", "cedarbox") not in ROOT_LOG:
+                fail("owner", where, f"no code after Make a code: {out!r}")
+            if SHOTS:
+                s.page.screenshot(path=os.path.join(SHOTS, f"owner-machines-code-{width}-{scheme}.png"), full_page=True)
+            press(s.page, s.page.locator("#machines button", has_text="Cancel the code"))
+            press(s.page, s.page.locator("#machines .mach", has_text="oakbox").locator("button", has_text="Remove this machine").first)
+            out = s.page.locator("#machines [data-out]").inner_text()
+            if "Remove oakbox?" not in out or ("machines", "remove", "oakbox") in ROOT_LOG:
+                fail("owner", where, f"Remove didn't ask first: {out!r}")
+            press(s.page, s.page.locator("#machines [data-out] button", has_text="Remove oakbox"))
+            if ("machines", "remove", "oakbox") not in ROOT_LOG or ("machines", "cancel", "pinebox") not in ROOT_LOG:
+                fail("owner", where, "Remove or Cancel didn't reach root")
         s.drain(where)
         s.close()
     for width in (1280, 390):

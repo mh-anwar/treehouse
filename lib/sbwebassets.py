@@ -167,7 +167,7 @@ details.sdet{display:inline-block}details.sdet>summary{list-style:none}details.s
 .mach .m h4{margin:0 0 2px;font-size:13px;font-weight:500;color:var(--mut)}.mach .mv{font-size:17px;font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap}
 .mach .mv small{font-size:13px;color:var(--mut);font-weight:400}.mach .m .bar{margin-top:6px}.mach .m .sub{margin-top:4px;font-size:12px}
 .jn{margin:0 0 12px;padding:0 0 12px;border-bottom:1px solid var(--line)}.jn p{margin:0 0 6px}.jn ul{margin:4px 0 8px}
-.jf{display:block!important}.jf label{display:block;margin:0 0 12px}.jf label.ck{font-size:14px;color:var(--mut)}.jc{font-size:20px;letter-spacing:.04em;overflow-wrap:anywhere}
+.jf{display:block!important}.jf label{display:block;margin:0 0 12px}.jf label.ck{font-size:14px;color:var(--mut)}.mf.sub .linkbtn{font-size:13px}.jc{font-size:20px;letter-spacing:.04em;overflow-wrap:anywhere}
 .mach .mw{margin-top:16px;padding-top:12px;border-top:1px solid var(--line);font-size:14px}.mach .mf{margin-top:8px}
 form.skrepo .row{display:flex;gap:8px;align-items:center}form.skrepo input{flex:1;min-width:0;max-width:360px}
 form.acsh{display:flex;flex-wrap:wrap;align-items:center;gap:4px 6px;margin:8px 0 0}form.acsh label{margin:0;flex-basis:100%}

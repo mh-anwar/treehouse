@@ -29,6 +29,8 @@ TESTS = {
                   "etc/sharedbox.conf", *FED, *SETUP],
     "vm-emergency": ["nix/tests/emergency.nix", "lib/sbemergency.py", "lib/sharedbox-recovery", "lib/sbrecovery.py", "lib/sbproblems.py",
                      "lib/sb*problems.py", "lib/sbtelegram.py", *FED],
+    "vm-joining": ["nix/tests/joining.nix", "lib/sbjoin.py", "lib/sbadminjoin.py", "lib/sbadminowner.py", "lib/sbboxfed.py",
+                   "systemd/sharedbox-join.*", "systemd/sharedbox-fed.*", *FED],
     "vm-workspaces": ["nix/tests/workspaces.nix", "lib/sbworkspace.py", "lib/sbmulti.py"],
     "vm-container-ports": ["nix/tests/vm.nix", "nix/parts/firewall.nix", "nix/parts/devbox.nix", "nix/rootless-docker.sh"],
 }

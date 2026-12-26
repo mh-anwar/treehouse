@@ -1074,6 +1074,66 @@ class TheMainMachine(Group):
         self.assertFalse(self.ask("birchbox", "follow", "oakbox")["ok"])
 
 
+class Website(unittest.TestCase):
+    """/api/peer/join of the real sharedbox-web handler: what a stranger's device can reach."""
+
+    @classmethod
+    def setUpClass(cls):
+        import importlib.machinery
+        import importlib.util
+        loader = importlib.machinery.SourceFileLoader("sbweb_join", os.path.join(ROOT, "lib", "sharedbox-web"))
+        cls.web = importlib.util.module_from_spec(importlib.util.spec_from_loader("sbweb_join", loader))
+        loader.exec_module(cls.web)
+
+    def post(self, body, ip="100.64.0.9", waiting=True, root=None):
+        web, sent = self.web, []
+        h = web.Handler.__new__(web.Handler)
+        h.client_address, h.path, h.headers, h.rfile = (ip, 1), "/api/peer/join", {"Content-Length": str(len(body))}, io.BytesIO(body)
+        h.send = lambda code, text, *a, **kw: sent.append((code, text))
+        calls = []
+        with mock.patch.object(web, "joins_waiting", lambda: waiting), mock.patch.object(web.core, "SELF_IP", "100.64.0.1"), \
+                mock.patch.object(web.core, "spool_call", lambda req, wait: calls.append(req) or (root or {"ok": True, "answer": {"doc": "x"}})):
+            h.do_POST()
+        return sent[0][0], json.loads(sent[0][1]), calls
+
+    def setUp(self):
+        self.web.rate.clear()
+
+    def test_it_isnt_there_unless_a_code_is_waiting(self):
+        self.assertEqual(self.post(b"{}", waiting=False), (404, {"error": "not found"}, []))
+        for ip in ("127.0.0.1", "::1", "100.64.0.1"):        # accounts on the main machine itself
+            self.assertEqual(self.post(b"{}", ip=ip)[0], 404, ip)
+
+    def test_root_gets_three_strings_and_the_address(self):
+        code, ans, calls = self.post(json.dumps({"doc": "d" * 20000, "proof": "p", "sig": "s", "ip": "1.2.3.4", "action": "power"}).encode(),
+                                     ip="::ffff:100.64.0.9")
+        self.assertEqual((code, ans), (200, {"doc": "x"}))
+        self.assertEqual(calls, [{"action": "peer-join", "ip": "100.64.0.9", "wire": {"doc": "d" * 16384, "proof": "p", "sig": "s"}}])
+        self.assertEqual(self.post(b"{}", root={"ok": False, "error": "internal detail"})[1], {"error": "not accepted"})
+
+    def test_a_stranger_cant_flood_root(self):
+        self.assertEqual(self.post(b"[]")[0], 400)
+        self.assertEqual(self.post(b"x" * 40000)[0], 413)
+        codes = [self.post(b"{}")[0] for _ in range(70)]
+        self.assertEqual((codes[0], codes[-1]), (200, 429))
+        self.assertEqual(self.post(b"{}", ip="100.64.0.10")[0], 200)       # someone else isn't held up
+        for _ in range(3):
+            self.web.JOIN_ASKS.acquire()
+        self.assertEqual(self.post(b"{}", ip="100.64.0.11")[0], 429)
+        for _ in range(3):
+            self.web.JOIN_ASKS.release()
+
+    def test_who_reads_the_rosters_follows_the_list_at_once(self):
+        m = sys.modules["sbwebmachines"]
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(sb, "CONF_PATH", os.path.join(d, "c")), \
+                mock.patch.object(sb, "load_config", lambda path=None: REAL_LOAD(os.path.join(d, "c"))), mock.patch.object(m, "PEER_IPS", set()):
+            for line, want in (("BOXES=a=100.64.0.1 b=100.64.0.9", True), ("BOXES=a=100.64.0.1", False)):
+                with open(os.path.join(d, "c"), "w") as fh:
+                    fh.write(line + "\n")
+                os.utime(os.path.join(d, "c"), ns=(1, 1 + want))
+                self.assertEqual(m.peer_allowed("100.64.0.9"), want)
+
+
 class Commands(unittest.TestCase):
     def box(self, argv, answers, tty=False):
         box, sent = sbtestenv.load_box(), []
