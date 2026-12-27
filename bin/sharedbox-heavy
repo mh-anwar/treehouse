@@ -7,14 +7,15 @@
 # are or the machine is overloaded, type checks and lints that change no file run on another machine with a free slot
 # instead (box run). With --anywhere a test run goes to the machine with the most room, always (only for tests that don't
 # need this machine's databases or servers).
-# Defaults: -m a quarter of the RAM (at least 4G), -w 50. Output, exit code and Ctrl-C behave as if CMD ran directly.
+# Defaults: -m a quarter of the RAM (at least 4G), -w 50. Output, exit code and Ctrl-C behave as if CMD ran directly;
+# a job that was stopped for its memory says so in one more line, with the -m that gives it more.
 mem_kb=$(awk '/MemTotal/{print $2}' /proc/meminfo); g=$(( mem_kb / 4194304 )); [ "$g" -lt 4 ] && g=4
 MEM=${HEAVY_MEM:-${g}G}; W=${HEAVY_WEIGHT:-50}; ANY=
 while [ $# -gt 0 ]; do case "$1" in
   -m) MEM=$2; shift 2 ;; -w) W=$2; shift 2 ;; -a|--anywhere) ANY=1; shift ;; --) shift; break ;;
-  -h|--help) sed -n 2,9p "$0"; exit 0 ;; *) break ;;
+  -h|--help) sed -n 2,10p "$0"; exit 0 ;; *) break ;;
 esac; done
-[ $# -eq 0 ] && { sed -n 5,9p "$0" >&2; exit 2; }
+[ $# -eq 0 ] && { sed -n 5,10p "$0" >&2; exit 2; }
 LIB=${SHAREDBOX_LIB:-/usr/lib/sharedbox}
 # a check that is known to give the same result sooner on another machine goes there before it takes a slot here
 if [ -z "${TREEHOUSE_HEAVY_HERE:-}${SHAREDBOX_REMOTE:-}${TREEHOUSE_ROUTED:-}${TREEHOUSE_HEAVY_ASKED:-}$ANY" ] && [ "${TREEHOUSE_ROUTE:-}" != local ] \
@@ -35,8 +36,10 @@ export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 if [ -z "${TREEHOUSE_HEAVY_PLAIN:-}" ] && TREEHOUSE_CHECKQ=off systemd-run --user --scope --quiet --collect --slice=heavy.slice \
      -p MemoryMax="$MEM" -p CPUWeight="$W" -- true 2>/dev/null; then
   # without --expand-environment=no it would replace ${x} and $$ in CMD itself, mostly by nothing
+  # sharedbox-heavy-run stays behind CMD and says so when the job was stopped for its memory
+  RUN=(); [ -x "$LIB/sharedbox-heavy-run" ] && RUN=("$LIB/sharedbox-heavy-run" "$MEM")
   exec systemd-run --user --scope --quiet --collect --expand-environment=no --slice=heavy.slice -p MemoryMax="$MEM" -p CPUWeight="$W" \
-     -- /bin/bash -c 'echo 900 > /proc/self/oom_score_adj 2>/dev/null; exec "$@"' heavy "$@"
+     -- "${RUN[@]}" /bin/bash -c 'echo 900 > /proc/self/oom_score_adj 2>/dev/null; exec "$@"' heavy "$@"
 fi
 # no systemd user manager here (a cron job, a container): still the first to go when memory runs out, lower priority
 echo 900 > /proc/self/oom_score_adj 2>/dev/null

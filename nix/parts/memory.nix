@@ -17,10 +17,11 @@ in
 
   config = lib.mkIf (tcfg.enable && cfg.enable) {
     # earlyoom stops the biggest program a few seconds before RAM runs out, never agents, ssh, T3 or system services. It
-    # goes by the kernel's score: size, plus what `heavy` (900), Chromium's pages (300) and agent-guard (300 for what an
-    # agent starts) add. No --prefer list: that adds 300, as much as 30% of the RAM, so a 10 MB Python page went before
-    # a 9 GB build. The kernel's own OOM killer acts only after minutes of thrashing, and systemd-oomd goes by memory
-    # pressure over 30 s; earlyoom is the fast last line. It goes by RAM only (free swap 100%): swap here is mostly zswap.
+    # goes by the kernel's score: size, plus what `heavy` (900), Chromium's pages (300) and agent-guard (20 for what an
+    # agent starts) add; agent-guard also takes away the 200 systemd gives an account's services. No --prefer list:
+    # that adds 300, as much as 30% of the RAM, so a 10 MB Python page went before a 9 GB build. The kernel's own OOM
+    # killer acts only after minutes of thrashing, and systemd-oomd goes by memory pressure over 30 s; earlyoom is the
+    # fast last line. It goes by RAM only (free swap 100%): swap here is mostly zswap.
     # Bracket classes ([+], [.]) survive systemd's unescaping and match literally in POSIX ERE.
     # Not in --avoid: node, node-MainThread, MainThread. Node 24 renames its main thread, so every Node program (dev
     # servers, `vercel dev`, build daemons) shows up as MainThread; avoiding it made the 1-1.5 GB processes that fill

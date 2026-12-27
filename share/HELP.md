@@ -108,7 +108,8 @@ open. `box janitor` shows yours, each with an id and why; `box janitor --json` f
   start`, `docker compose up -d`).
 - Heavy work: run builds, test suites and data jobs as `heavy -- CMD` (e.g. `heavy -- npm test`). It runs in its own
   group: if memory runs out, that job stops, not your agent session, and your quick commands stay fast meanwhile.
-  Output and exit code are unchanged.
+  Output and exit code are unchanged. A job may use a quarter of the RAM. One that needs more is stopped and says so:
+  run it with fewer workers or `heavy -m 12G -- CMD`; the same command again ends the same way.
 - Checks take turns: at most {check_slots} test runs, type checks, lints and builds run at once on the machine
   (vitest, jest, playwright test, tsc, eslint, next/vite build, pytest, cargo build/test/check/clippy, go test/build,
   anything under `heavy`), whoever started them and however. A new one over that is paused before it does any

@@ -196,6 +196,20 @@ def read_my_issues(since=0):
     return out
 
 
+def memory_note(d, limit):
+    """The note about processes stopped for memory, "" when there is nothing to tell. d: how much the account's counters
+    grew: `oom_kill` processes stopped, `oom` limits reached anywhere inside the account, `oom_own` the account's own. A
+    job stopped at a limit set for that job alone (`heavy`, a container) isn't one: whoever started it is told there."""
+    if d["oom_kill"] <= 0:
+        return ""
+    if d["oom_own"] > 0:
+        return f"{d['oom_kill']} process(es) of {ME.pw_name} were OOM-killed (hard RAM limit {limit})"
+    if d["oom_kill"] > d["oom"]:
+        return (f"{d['oom_kill'] - d['oom']} process(es) of {ME.pw_name} were stopped because the whole machine ran out "
+                "of memory (no limit of the account was reached)")
+    return ""
+
+
 def auto_issues():
     """Log slowdowns the agent can't see itself: RAM soft-limit throttling, CPU throttling, OOM kills.
 
@@ -206,7 +220,10 @@ def auto_issues():
     try:
         with open(os.path.join(path, "memory.events")) as f:
             ev = dict(l.split() for l in f if l.strip())
+        with open(os.path.join(path, "memory.events.local")) as f:
+            own = dict(l.split() for l in f if l.strip())
         cur["mem_high"], cur["oom_kill"] = int(ev.get("high", 0)), int(ev.get("oom_kill", 0))
+        cur["oom"], cur["oom_own"] = int(ev.get("oom", 0)), int(own.get("oom", 0))
         with open(os.path.join(path, "cpu.stat")) as f:
             cs = dict(l.split() for l in f if l.strip())
         cur["throttled_usec"] = int(cs.get("throttled_usec", 0))
@@ -218,12 +235,16 @@ def auto_issues():
     if prev:
         cg = sb.read_cgroup(path) or {}
         d_high = cur["mem_high"] - prev.get("mem_high", 0)
-        d_oom = cur["oom_kill"] - prev.get("oom_kill", 0)
+        keys = ("oom_kill", "oom", "oom_own")
+        was = prev if "oom" in prev else cur          # counted by an older version: its kills can't be told apart
+        if any(cur[k] < was.get(k, 0) for k in keys):  # they count from 0 again after a restart
+            was = {}
+        d_oom = {k: cur[k] - was.get(k, 0) for k in keys}
         d_thr = (cur["throttled_usec"] - prev.get("throttled_usec", 0)) / 1e6
         found = []
-        if d_oom > 0:
-            found.append(("oom", "limit", f"{d_oom} process(es) of {ME.pw_name} were OOM-killed "
-                          f"(hard RAM limit {sb.size_text(cg.get('mem_max')) if cg.get('mem_max') else 'max'})"))
+        oom = memory_note(d_oom, sb.size_text(cg.get("mem_max")) if cg.get("mem_max") else "max")
+        if oom:
+            found.append(("oom", "limit", oom))
         if d_high > 100:
             found.append(("mem_high", "slow", f"RAM soft limit hit {d_high} times since last session "
                           f"(memory.high {sb.size_text(cg.get('mem_high')) if cg.get('mem_high') else 'max'}, "

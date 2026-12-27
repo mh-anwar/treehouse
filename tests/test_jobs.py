@@ -7,6 +7,7 @@ import importlib.machinery
 import importlib.util
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -187,9 +188,50 @@ class Heavy(unittest.TestCase):
             for ln in starts:
                 self.assertIn("--expand-environment=no", ln, f)
 
+    def test_a_job_stopped_for_its_memory_says_so(self):
+        run = load("heavy_run", os.path.join(LIB, "sharedbox-heavy-run"))
+        ram = 32 << 30
+        self.assertEqual(run.why({"oom": 0, "oom_kill": 0}, "7G", ram), "")
+        text = run.why({"oom": 2, "oom_kill": 1}, "7G", ram)
+        self.assertIn("own memory limit (7G)", text)
+        self.assertIn("heavy -m 14G -- CMD", text)
+        self.assertIn("the machine", run.why({"oom": 0, "oom_kill": 1}, "7G", ram))
+        self.assertEqual([run.more(*a) for a in (("7G", ram), ("20G", ram), ("24G", ram), ("4096M", ram), ("80M", ram), ("50%", ram))],
+                         ["14G", "24G", "", "8G", "1G", ""])
+
+    def test_the_process_behind_a_job_changes_nothing(self):
+        run = [sys.executable, "-I", os.path.join(LIB, "sharedbox-heavy-run"), "7G", "/bin/sh", "-c"]
+        r = subprocess.run([*run, "cat; exit 3"], input="hi", capture_output=True, text=True, timeout=60)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (3, "hi", ""))
+        self.assertEqual(subprocess.run([*run, "kill -TERM $$"], timeout=60).returncode, -signal.SIGTERM)
+        for sig, code in ((signal.SIGTERM, 5), (signal.SIGINT, 6)):   # passed on, and CMD decides how it ends
+            p = subprocess.Popen([*run, "trap 'exit 5' TERM; trap 'exit 6' INT; echo up; while :; do sleep 0.1; done"],
+                                 stdout=subprocess.PIPE, text=True)
+            p.stdout.readline()
+            p.send_signal(sig)
+            self.assertEqual(p.wait(60), code)
+            p.stdout.close()
+        p = subprocess.Popen([*run, "echo $$; exec sleep 600"], stdout=subprocess.PIPE, text=True)
+        p.stdout.readline()
+        p.kill()
+        self.assertEqual(p.stdout.read(), "")   # ends only when CMD is gone too
+        p.wait(60)
+        p.stdout.close()
+
     def test_usage(self):
         r = subprocess.run([os.path.join(BIN, "sharedbox-heavy")], capture_output=True, text=True, timeout=20)
         self.assertEqual(r.returncode, 2)
+
+
+class Note(unittest.TestCase):
+    def test_only_what_nobody_was_told(self):
+        box = sbtestenv.load_box()
+        said = lambda **d: box.memory_note({"oom_kill": 0, "oom": 0, "oom_own": 0, **d}, "28 GB")  # noqa: E731
+        self.assertEqual(said(), "")
+        self.assertEqual(said(oom_kill=1, oom=2), "")                       # a job's own limit: `heavy` said it
+        self.assertIn("hard RAM limit 28 GB", said(oom_kill=5, oom=5, oom_own=5))
+        self.assertIn("2 process(es)", said(oom_kill=3, oom=1))
+        self.assertIn("the whole machine ran out", said(oom_kill=3, oom=1))
 
 
 class Guard(unittest.TestCase):
@@ -205,14 +247,17 @@ class Guard(unittest.TestCase):
     def test_what_an_agent_starts_does_not_outlive_everybodys_servers(self):
         with tempfile.TemporaryDirectory() as d:
             for pid, comm, uid, score in ((10, "claude", 1000, 200), (11, "bash", 1000, -500), (12, "python3", 1000, -500),
-                                          (13, "node", 1000, 200), (14, "sshd", 0, -500), (15, "tailscaled", 0, -900), (16, "cargo", 1000, 900)):
+                                          (13, "node", 1000, 200), (14, "sshd", 0, -500), (15, "tailscaled", 0, -900), (16, "cargo", 1000, 900),
+                                          (17, "dbus-daemon", 0, 200),
+                                          (18, "systemd", 1000, 100), (19, "(sd-pam)", 1000, 100), (20, "python3", 1000, 100)):
                 os.mkdir(f"{d}/{pid}")
                 for name, text in (("comm", comm), ("status", f"Name:\t{comm}\nUid:\t{uid}\t{uid}"), ("oom_score_adj", score)):
                     with open(f"{d}/{pid}/{name}", "w") as f:
                         f.write(f"{text}\n")
             subprocess.run([os.path.join(BIN, "sharedbox-agent-guard")], env=dict(os.environ, GUARD_ONCE="1", GUARD_PROC=d), check=True, timeout=60)
             got = {int(p): int(rd(f"{d}/{p}/oom_score_adj")) for p in os.listdir(d)}
-        self.assertEqual(got, {10: -500, 11: 300, 12: 300, 13: 200, 14: -500, 15: -900, 16: 900})
+        self.assertEqual(got, {10: -500, 11: 20, 12: 20, 13: 0, 14: -500, 15: -900, 16: 900, 17: 200,
+                               18: 0, 19: 0, 20: 100})
 
 
 class Sizing(unittest.TestCase):
