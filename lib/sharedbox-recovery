@@ -406,11 +406,34 @@ def for_agents(cfg, recd):
     return recd["kind"] == "recovery-login" or len(days) <= AGENT_DAYS
 
 
+def mark_handed(cfg, recd, to):
+    """Remember on this machine that the stored alert was accepted by another machine, so the owner tick here does
+    not hand the same outage to a second thread. Keep the file's owner group readable for the owner account's tick."""
+    if not recd.get("id"):
+        return
+    path = os.path.join(ALERTS, safe_id(str(recd["id"])) + ".json")
+    stored = read_json(path, None)
+    if not isinstance(stored, dict):
+        return
+    stored["handed_over"] = to
+    try:
+        gid = os.stat(path).st_gid
+    except OSError:
+        gid = None
+    write_json(path, stored, mode=0o640)
+    if gid is not None:
+        try:
+            os.chown(path, 0, gid)
+        except OSError:
+            pass
+
+
 def agent_alert(cfg, recd, forward=True, background=False):
     """To one agent thread: on the main machine when that isn't the one in trouble and it answers, else here."""
     main = main_machine(cfg)
     if forward and main and main not in (me(cfg), recd["about"]) and ask(cfg, main, "alert", recd, timeout=20).get("ok"):
         where = [f"agent:{main}"]
+        mark_handed(cfg, recd, main)
     else:
         pw = owner_pw(cfg)
         where = t3_alert(pw, background) if pw is not None and recd["kind"] != "recovery-login" else []
@@ -439,6 +462,7 @@ def deliver_once(cfg, recd, title, text, about, forward=True, background=False):
     if forward and main and main not in (name, about):
         r = ask(cfg, main, "alert", dict(recd, inbox_only=True), timeout=20)
         if r.get("ok"):
+            mark_handed(cfg, recd, main)
             log(f"alert: {title} -> {main}")
             return [f"relay:{main}"]
     if forward and main != name and recd["level"] == "critical":   # the main machine didn't take it
