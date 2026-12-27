@@ -25,7 +25,7 @@ AGENT_RE = re.compile(r"claude|codex|opencode|gemini|antigravity|aider|cursor-ag
 # the account's own plumbing: shown as one "background" line, never stoppable from here
 SYSTEM_UNITS = re.compile(r"^(init\.scope|docker\.service|dbus\.service|dbus-broker\.service|pipewire.*|wireplumber.*|"
                           r"xdg-.*|at-spi.*|gpg-agent.*|ssh-agent.*|gnome-keyring.*|gvfs.*|evolution.*|tracker.*|"
-                          r"systemd-.*|containerd\.service|snap\..*|filter-chain.*|sharedbox-.*|"
+                          r"systemd-.*|containerd\.service|snap\..*|filter-chain.*|sharedbox-.*|treehouse-ssh-.*|"
                           r"sb-t3-proxy\.service)$")
 MAX_PIDS = 200          # per cgroup, for names and start times
 KEY_RE = re.compile(r"^[cu]:[A-Za-z0-9][A-Za-z0-9_.@:-]{0,160}$")
@@ -366,7 +366,9 @@ def running(uid, home=None, now=None):
         items.append(g)
     if background:
         names = [u.rsplit(".", 1)[0] for u in background["units"]]
-        background["detail"] = ", ".join(sorted(set("Docker engine" if n == "docker" else n for n in names)))[:200]
+        background["detail"] = ", ".join(sorted(set(
+            "Docker engine" if n == "docker" else "SSH to linked machines" if n.startswith("treehouse-ssh-") else n
+            for n in names)))[:200]
         items.append(background)
     for it in items:
         it["age"] = int(now - it["since"]) if it.get("since") else None

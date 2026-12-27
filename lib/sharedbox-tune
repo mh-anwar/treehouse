@@ -892,8 +892,11 @@ def check_agent_env():
 
 # SSH between linked machines: reuse one connection (measured on 3 machines: a fresh login 110-190 ms, a reused
 # one 15-30 ms; federation and agents make thousands a day). nix/parts/core.nix makes ssh read the file. The
-# keepalive ends a shared connection whose machine went away, so later commands don't hang on it.
+# keepalive ends a shared connection whose machine went away, so later commands don't hang on it. No command owns the
+# shared connection (`ControlMaster no`): bin/sharedbox-ssh-share opens it in a unit of its own, so it outlives the
+# session that asked first.
 SSH_MUX = "/etc/ssh/ssh_config.d/60-sharedbox-mux.conf"
+SSH_SHARE = "/usr/lib/sharedbox/sharedbox-ssh-share"
 
 
 def ssh_mux_body():
@@ -906,8 +909,9 @@ def ssh_mux_body():
     if not hosts:
         return ""
     return (f"{MANAGED}: one reused connection per linked machine (BOXES)\n"
-            f"Host {' '.join(hosts)}\n    ControlMaster auto\n    ControlPath ~/.ssh/cm-%C\n"
-            "    ControlPersist 10m\n    ServerAliveInterval 15\n    ServerAliveCountMax 3\n")
+            f"Host {' '.join(hosts)}\n    ServerAliveInterval 15\n    ServerAliveCountMax 3\n"
+            f"Match host \"{','.join(hosts)}\" exec \"{SSH_SHARE} %C %n %r %p\"\n"
+            "    ControlMaster no\n    ControlPath ~/.ssh/th-%C\n")
 
 
 def apply_ssh():

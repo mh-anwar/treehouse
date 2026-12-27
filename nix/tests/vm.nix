@@ -374,8 +374,8 @@ let
               # one reused SSH connection per machine in BOXES
               machine.succeed("cd /usr/lib/sharedbox && python3 -c 'import sbcommon as s; s.set_config({\"BOXES\": \"oakbox=100.64.0.3\"})'")
               machine.succeed("/usr/lib/sharedbox/sharedbox-tune apply")
-              machine.succeed("su - ada -c 'ssh -G 100.64.0.3' | grep -qi '^controlmaster auto'")
-              machine.fail("su - ada -c 'ssh -G 100.64.0.9' | grep -qi '^controlmaster auto'")
+              machine.succeed("su - ada -c 'ssh -G 100.64.0.3' | grep -qi '^serveraliveinterval 15'")
+              machine.fail("su - ada -c 'ssh -G 100.64.0.9' | grep -qi '^serveraliveinterval 15'")
               machine.succeed("cd /usr/lib/sharedbox && python3 -c 'import sbcommon as s; s.set_config({\"BOXES\": \"\"})'")
               machine.succeed("/usr/lib/sharedbox/sharedbox-tune apply && test ! -e /etc/ssh/ssh_config.d/60-sharedbox-mux.conf")
               # a switch from a version that had a folder of links: a program that has it mounted keeps it
