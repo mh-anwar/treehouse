@@ -1,5 +1,5 @@
 [Unit]
-Description=sharedbox: hourly backup to a second drive (BACKUP_DIR)
+Description=sharedbox: looks every hour if a backup is due (BACKUP_EVERY_HOURS)
 
 [Timer]
 OnCalendar=hourly

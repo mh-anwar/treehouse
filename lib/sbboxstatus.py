@@ -289,7 +289,7 @@ def cmd_hackathon(a):
 
 
 def cmd_backup(a):
-    """`box backup`: where this machine's hourly backup goes, and (owner) backing up to another machine or keeping
+    """`box backup`: where this machine's backup goes and how often, and (owner) backing up to another machine or keeping
     other machines' backups here. Secrets only travel on stdin and in root-only replies (box help backup)."""
     op, arg = a.op or "status", a.arg or ""
     owner = ME.pw_name in sb.admin_users(CFG)
@@ -308,6 +308,12 @@ def cmd_backup(a):
         if arg not in ("on", "off"):
             sys.exit("usage: box backup auto on|off [--all]   (--all: on every linked machine too)")
         req = {"action": "backup", "op": "auto", "on": arg == "on", "all": a.all}
+    elif op == "every":
+        if arg not in map(str, sb.BACKUP_EVERY):
+            sys.exit("usage: box backup every HOURS [--at HOUR] [--all]   (HOURS: "
+                     + ", ".join(map(str, sb.BACKUP_EVERY)) + "; --at: the hour one of them starts, 0 to 23; "
+                     "--all: on every linked machine too)")
+        req = {"action": "backup", "op": "every", "hours": int(arg), "at": a.at, "all": a.all}
     elif op == "serve" and arg == "off":
         req = {"action": "backup", "op": "serve-off"}
     elif op == "serve" and arg == "reset-records":
@@ -339,9 +345,9 @@ def cmd_backup(a):
         key = fetch_backup_key(arg)
         req = {"action": "backup", "op": "to", "name": arg, "key": key}
     else:
-        sys.exit("usage: box backup [status|auto on|off [--all]|serve [off]|allow MACHINE|deny MACHINE|forget MACHINE ID...|"
+        sys.exit("usage: box backup [status|auto on|off [--all]|every HOURS [--at HOUR] [--all]|serve [off]|allow MACHINE|deny MACHINE|forget MACHINE ID...|"
                  "to MACHINE]")
-    res = admin_request(req, 600 if op in ("auto", "serve", "to", "allow", "forget") else 180, wipe=op == "key")
+    res = admin_request(req, 600 if op in ("auto", "every", "serve", "to", "allow", "forget") else 180, wipe=op == "key")
     if not res.get("ok"):
         sys.exit(res.get("error", "that didn't work"))
     if op == "key":
@@ -386,7 +392,7 @@ def backup_status_text(d):
         out += [str(d.get("line") or "Backups: off") + ".", *(d.get("notes") or [])]
     else:
         to = d.get("where") or d.get("repo")
-        line = f"Backups: every hour to {to}; last one {when(d.get('last_ok'))}"
+        line = f"Backups: {d.get('often') or 'every hour'} to {to}; last one {when(d.get('last_ok'))}"
         if d.get("remote_last"):
             line += f", newest snapshot there {when(d['remote_last'])}"
         elif d.get("remote_error"):

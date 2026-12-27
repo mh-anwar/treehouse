@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""Hourly backups of the machine (restic), to a second drive or to another treehouse machine; off until BACKUP_DIR
+"""Regular backups of the machine (restic), to a second drive or to another treehouse machine; off until BACKUP_DIR
 is set.
 
 BACKUP_DIR is where the backups go:
@@ -18,6 +18,10 @@ Backed up: /home, /root, /etc, /srv, /usr/local, /var/lib/sharedbox, /var/lib/ta
 (+ BACKUP_PATHS), without what rebuilds itself (caches, node_modules, build outputs, Docker images and containers,
 swap). T3 worktrees are included: they hold agents' work that isn't pushed yet.
 Docker volumes are left out too: a database's files copied while it runs aren't a usable backup.
+How often: BACKUP_EVERY_HOURS (`box backup every`), every hour unless chosen otherwise. The timer always looks once an
+hour and `run --due` starts a backup when the last good one is older than the last time one was due: a backup that
+failed, or was missed while the machine was off, is made up for within the hour, and a wait for a place goes on hourly.
+Snapshots carry the tag "hourly" however often they are made: it marks the ones that may be thinned out.
 Snapshots kept: 24 hourly, 7 daily, 4 weekly, 3 monthly, per machine (pruned once a day: at 05:00 by the machine
 itself for a folder or sftp; by sharedbox-backup-prune.timer on the machine that serves a rest: repository, which
 also keeps everything from the last 14 days).
@@ -32,7 +36,7 @@ repository password stay in /etc/sharedbox/backup-serve/ (root only). Old snapsh
 machine, sorted by when each snapshot arrived (noted every 10 minutes by sharedbox-backup-check.timer), never by
 the date the sending machine wrote into it (see "Pruning is decided here" below).
 
-    sharedbox-backup run [--prune]          one backup (the hourly sharedbox-backup.timer)
+    sharedbox-backup run [--prune] [--due]  one backup (--due: only when it's time, for sharedbox-backup.timer)
     sharedbox-backup test                   test-restore a sample of the newest snapshot now (weekly by itself, below)
     sharedbox-backup status [--json]        last backup, its size, where it goes (as root: the newest snapshot there)
     sharedbox-backup adopt                  take over a hand-made restic setup (/etc/treehouse-backup) if there is one
@@ -273,6 +277,13 @@ def excludes(repo, extra=()):
     return lines
 
 
+def due(cfg, st, repo, now):
+    """Is it time for a backup? Always when they run every hour, after a failed one, and for a new place."""
+    return (sb.backup_every(cfg) == 1 or bool(st.get("error")) or not st.get("last_ok")
+            or st.get("sent_to", st.get("repo")) != repo or st["last_ok"] < sb.backup_slot(cfg, now)
+            or st["last_ok"] > now)
+
+
 def cmd_run(a, cfg=None, run=subprocess.run, now=None):
     cfg = sb.load_config(sb.CONF_PATH) if cfg is None else cfg
     now = now or time.time()
@@ -284,6 +295,9 @@ def cmd_run(a, cfg=None, run=subprocess.run, now=None):
     if not repo:
         print("backups are waiting for a place: " + str((st.get("auto") or {}).get("why") or "none found")
               if auto.on(cfg) else "backups are off (BACKUP_DIR is empty)")
+        return 0
+    if getattr(a, "due", False) and not due(cfg, st, repo, now):
+        print(f"no backup is due: they run {sb.backup_often(cfg)}, the last one was {fmt(st['last_ok'])}")
         return 0
     kind = repo_kind(repo)
     if not kind:
@@ -366,7 +380,8 @@ def cmd_run(a, cfg=None, run=subprocess.run, now=None):
     if kind == "rest":
         # append-only: this machine can't forget or prune; the machine that serves the repository does it daily
         st["pruned_by"] = "target"
-    elif a.prune or time.localtime(now).tm_hour == 5:
+    elif a.prune or time.localtime(now).tm_hour == 5 or (
+            5 not in sb.backup_hours(cfg) and now - float(st.get("pruned") or 0) > 20 * 3600):
         run([restic, "unlock"], env=env, capture_output=True, text=True)   # see UNLOCK
         p = run([restic, "forget", *RETRY_LOCK, "--tag", "hourly", *KEEP, "--prune", "--quiet"], env=env,
                 capture_output=True, text=True)
@@ -427,7 +442,7 @@ def status_data(run=subprocess.run, live=None):
     cfg, st = sb.load_config(sb.CONF_PATH), load()
     repo = config(cfg)["repo"]
     out = {**st, "on": bool(repo), "repo": repo, "kind": repo_kind(repo) if repo else "", "where": where(repo),
-           "mode": auto.mode(cfg), "line": auto.line(cfg, st), "notes": auto.notes(cfg, st)}
+           "often": sb.backup_often(cfg), "mode": auto.mode(cfg), "line": auto.line(cfg, st), "notes": auto.notes(cfg, st)}
     live = os.geteuid() == 0 if live is None else live
     m = REST_URL_RE.fullmatch(repo)
     if m and live and not reachable(m["ip"], m["port"], timeout=3):
@@ -456,7 +471,7 @@ def status_text(d):
     else:
         to = {"local": f"to {d['repo']}", "rest": f"to {d['where']} ({d['repo']})",
               "sftp": f"to {d['repo']}"}.get(d["kind"], f"to {d['repo']} (not an address this understands)")
-        line = f"backups: hourly {to}; last {fmt(d.get('last_ok'))}"
+        line = f"backups: {d.get('often') or 'every hour'} {to}; last {fmt(d.get('last_ok'))}"
         if "remote_last" in d and d["remote_last"]:
             line += f"; newest snapshot there {fmt(d['remote_last'])}"
         elif d.get("remote_error"):
@@ -589,7 +604,7 @@ TOOLS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sharedbox-tool
 NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,30}")
 KEEP_DAYS = 14             # snapshots first seen in the last 14 days are never forgotten (BACKUP_SERVE_KEEP_DAYS)
 CLOCK_SKEW = 3600          # ... or this much newer (clocks drift)
-RETRY_LOCK = ["--retry-lock", "30m"]   # the hourly backups hold locks for minutes; wait rather than fail the prune
+RETRY_LOCK = ["--retry-lock", "30m"]   # the machines' backups hold locks for minutes; wait rather than fail the prune
 # A backup that was cut off (power, memory) leaves its lock behind. New backups go on beside it, but every cleanup is refused
 # until somebody unlocks, so old snapshots fill the drive. `restic unlock` before a cleanup removes only locks whose
 # owner is gone: older than 30 minutes without a sign of life, or of an ended process on this machine.
@@ -1551,8 +1566,8 @@ def use_remote(line, machine="", run=subprocess.run):
     _enable(run, ["sharedbox-backup.timer"], now=True)
     sb.log_event("backup_target_set", None, to=who)
     note = f" The backups made so far stay in {old}." if old and old != blob["url"] else ""
-    return {"ok": True, "message": f"This machine now backs up to {who} every hour, into a repository of its own "
-                                   f"there (the first backup sends everything).{note}"}
+    return {"ok": True, "message": f"This machine now backs up to {who} {sb.backup_often(sb.load_config(sb.CONF_PATH))}, "
+                                   f"into a repository of its own there (the first backup sends everything).{note}"}
 
 
 def admin(req, by=None, run=subprocess.run):
@@ -1565,6 +1580,9 @@ def admin(req, by=None, run=subprocess.run):
         if op == "auto":
             do = auto.switch_all if req.get("all") else auto.switch
             return {"ok": True, "message": do(this(), bool(req.get("on")), by, run)}
+        if op == "every":
+            do = auto.set_every_all if req.get("all") else auto.set_every
+            return {"ok": True, "message": do(this(), req.get("hours"), req.get("at"), by)}
         if op == "serve":
             upd = {}
             if req.get("dir"):
@@ -1648,6 +1666,7 @@ def main():
     s = ap.add_subparsers(dest="cmd", required=True)
     x = s.add_parser("run")
     x.add_argument("--prune", action="store_true")
+    x.add_argument("--due", action="store_true")
     x = s.add_parser("status")
     x.add_argument("--json", action="store_true")
     s.add_parser("adopt")

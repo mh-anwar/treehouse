@@ -681,7 +681,7 @@ all` everything; `--json` for scripts. `box machines record NAME` is the same.
   accounts the machines already swap every 5 minutes (that is also how "not heard from" is known); the full record
   goes only machine to machine, asked for with a signed request whenever it changed, and is kept where no account
   can read it (each account reads only its own view). Each machine keeps the last copy it got. The records are
-  also in the hourly backup.
+  also in the regular backup.
 - Laptops: every machine already sees the laptops on the tailnet (address, system, last seen). For more, and for a
   copy that's there even when every machine is down, `box laptop setup` prints a prompt for the laptop's own
   agent: it collects the laptop's facts (model, serial number, drive, encryption, battery, no secrets) and sends
@@ -691,10 +691,15 @@ all` everything; `--json` for scripts. `box machines record NAME` is the same.
   `rm ~/.config/treehouse/laptops/NAME.json`.
 
 @@ backup
-Every hour the machine backs up homes (T3 worktrees included: unpushed agent work), settings and treehouse's own
+Every hour, unless the owner chose otherwise, the machine backs up homes (T3 worktrees included: unpushed agent work), settings and treehouse's own
 state, without caches, build outputs or Docker data. 24 hourly, 7 daily, 4 weekly and 3 monthly snapshots are kept.
 `box backup` says whether they are on, where they go, when the last one ran and when a test restore last worked (for
 the owner, also the newest snapshot on the other end). The rest is owner only.
+
+How often: `box backup every HOURS` (owner; 1, 2, 3, 4, 6, 8, 12 or 24; `--at HOUR`: the hour of the day one of them
+starts, 0 to 23; `--all`: on every linked machine). `box backup every 12 --at 1` = at 01:00 and 13:00. A backup that failed,
+or was missed while the machine was off, is tried again within the hour. Fewer backups = more work lost when a drive
+dies: up to that many hours. The alerts go by the chosen hours.
 
 Not included, so a restore doesn't bring it back:
 - Docker volumes and images. Data in a container: dump it into the project folder first (`docker exec NAME pg_dump
@@ -717,7 +722,7 @@ start with it on; a machine from before this setting stays as it was until someo
 - Test restore: every week a sample of files and a copy of T3's database are restored from the newest snapshot into
   a private folder, compared with the originals and deleted. `box backup` shows the result; a failed one is an
   urgent alert and is tried again the next day. It is a sample: damage to a few other files can go unnoticed.
-- On, but no backup for over 24 hours: an urgent alert. Off is never an alert, and neither is the first backup to a
+- On, but no backup for over 24 hours (48 when they run once a day): an urgent alert. Off is never an alert, and neither is the first backup to a
   new place while it runs (for up to a day): it sends everything, and `box backup` says since when.
 - A backup folder set up by hand (below) is kept when automatic backups are turned on or off. To move to a new
   drive: `box backup to KEEPER` when it is in another machine.
@@ -732,7 +737,7 @@ By hand, the backup goes either to a folder on this machine's second drive, or t
    of its own; the first backup sends everything.
 3. On MACHINE: `box backup to KEEPER`. It fetches MACHINE's key from KEEPER over SSH by itself (the key is a
    secret: it's never shown, and there's no need to copy it), checks that KEEPER lets it in, then switches the
-   hourly backup there. Backups made before stay where they were. `box backup` on MACHINE then shows the newest
+   regular backup there. Backups made before stay where they were. `box backup` on MACHINE then shows the newest
    snapshot on KEEPER.
 - MACHINE can only add snapshots, never delete or change them, so a machine that is broken into can't wipe its
   own backups. Every 10 minutes KEEPER notes (root only) which snapshots have arrived, and daily it thins out old
