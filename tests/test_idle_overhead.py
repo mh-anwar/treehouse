@@ -86,6 +86,8 @@ class EndMoveHoldTest(unittest.TestCase):
             with self.subTest(action=action), \
                     patch.object(sys, "argv", ["treehouse-convert", action]), \
                     patch.object(self.conv, target, return_value=0) as fn, \
+                    patch.object(self.conv, "old_system_gone", return_value=False), \
+                    patch.object(self.conv, "read_text", return_value=""), \
                     patch.object(self.conv, "end_move_hold") as hold:
                 self.assertEqual(self.conv.main(), 0)
                 fn.assert_called_once()
