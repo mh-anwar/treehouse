@@ -61,6 +61,7 @@ KINDS = (
     (r"backups have stopped|no backup for over 24 hours", "backups", "backups have stopped", False),
     (r"the weekly test restore of the backups failed", "backup-test", "a backup couldn't be restored in its test", True),
     (r"treehouse's (last )?update", "update", "treehouse's update failed", False),
+    (r"T3 of \S+ has lost its threads", "t3-lost", "T3 doesn't have its threads any more", True),
     (r"the box restarted by itself", "restarts", "a machine keeps restarting by itself", False),
     (r"treehouse services failed", "services", "part of treehouse isn't running", False),
     (r"a spare Wi-Fi adapter is down: ", "spare-wifi", "a spare Wi-Fi adapter doesn't connect any more", True),
@@ -78,7 +79,7 @@ LABELS = {k: words for _, k, words, _ in KINDS} | {
     "server": "one of your servers keeps failing", "note": "agents keep running into the same thing",
     "break-in": "signs that someone broke in", "security": "a security check found something", "health": "a health check failed"}
 URGENT = ("break-in", "disk-errors", "disk-health", "disk-full", "backups", "backup-test", "exploited", "cloudflare",
-          "domain")   # first in line, at once
+          "domain", "t3-lost")   # first in line, at once
 UNFIT = ("break-in", "disk-errors", "disk-health", "disk-full")   # a machine with one of these can't be trusted to run its agent
 BREAK_IN = ("ldpreload", "memfd", "revshell", "miner", "uid0", "suidhome")   # the security check's findings that say so
 START_WITHIN = 3600          # an urgent problem no agent started on for this long goes to the owner
@@ -417,6 +418,8 @@ def plain(kind, machine, why="still"):
         "backup-test": ("has backups that may not work", f"Tell any agent: fix the backups on {machine}."),
         "exploited": ("has a program with a security hole that is being attacked", "Tell any agent: remove the program with the "
                       f"security hole from {machine}."),
+        "t3-lost": ("has a T3 that can't find its threads", f"Tell any agent: find the T3 threads of {machine} and put them "
+                    "back."),
         "cloudflare": ("has almost all free places on the public site in use", "Nothing is charged, but new people can't get in "
                        "once it is full. Tell any agent who may lose access."),
         "domain": ("runs a site whose web address runs out soon", "The site stops when it does. Sign in where you bought the "

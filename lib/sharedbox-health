@@ -519,6 +519,9 @@ def problems(cfg, g, findings):
         p.append(("red", f"{x['user']}'s `box serve` service {x['name']} is down and won't restart: {x['why']}"
                          + (" (fix: `box serve rm` it, then `box serve add` it again from a lasting folder)"
                             if x.get("folder_gone") else " (`box serve logs " + x["name"] + "` says why)")))
+    for name, r in sorted(((sb.read_json(sb.T3_STATE, {}) or {}).get("accounts") or {}).items()):
+        if r.get("lost"):
+            p.append(("red", f"T3 of {name} has lost its threads: {r['lost']}"))
     p += backup_problems(cfg, up_days=g.get("uptime_days", 1)) + cleanup_problems()
     up = sb.read_json(os.path.join(sb.STATE_DIR, "update.json"), {}) or {}
     if up.get("state") in ("failed", "rolled_back") and time.time() - float(up.get("finished") or 0) < 2 * 86400:

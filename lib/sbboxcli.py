@@ -14,7 +14,7 @@ from sbboxserve import (
     cmd_boost, cmd_clean, cmd_heavy, cmd_janitor, cmd_ports, cmd_restore, cmd_running, cmd_serve, cmd_vulns,
     cmd_weekly_clean, cmd_worktrees)
 from sbboxpeople import cmd_friends, cmd_invite, cmd_shared, cmd_skills
-from sbboxt3 import cmd_t3, cmd_t3_wake
+from sbboxt3 import cmd_t3, cmd_t3_guard, cmd_t3_wake
 from sbboxskills import cmd_skills_repo
 from sbboxfed import cmd_fed_user
 from sbboxcrash import cmd_crash, cmd_machine_trouble
@@ -186,6 +186,7 @@ def build_parser():
                                                     "versions"])
     x.add_argument("--prompt", action="store_true", help="app-link: print the setup steps for an agent on the laptop")
     x.add_argument("--all", action="store_true", help="app-link: a link from every treehouse machine you have an account on")
+    x.add_argument("--empty", action="store_true", help="start: begin again without the threads T3 had, when they are gone for good")
     x.add_argument("--hours", type=int, help="phone: how long the code works (1 to 24, default 24)")
     x.add_argument("--on", metavar="MACHINE", help="phone: your T3 on that machine (default: your home machine)")
     x.add_argument("--json", action="store_true",
@@ -369,6 +370,7 @@ def build_parser():
     s.add_parser("_weekly-clean").set_defaults(fn=cmd_weekly_clean)
     s.add_parser("_t3-wake").set_defaults(fn=cmd_t3_wake)  # older janitors, for a T3 that isn't running
     s.add_parser("_busy").set_defaults(fn=cmd_busy)
+    s.add_parser("_t3-guard").set_defaults(fn=cmd_t3_guard)
     s.add_parser("_t3-tick").set_defaults(fn=cmd_t3_tick)
     s.add_parser("_machine-trouble").set_defaults(fn=cmd_machine_trouble)  # root, right after a recovery alert  # the janitor tick, as each account: versions, sleep
     s.add_parser("_sync-rules").set_defaults(fn=cmd_sync_rules)
