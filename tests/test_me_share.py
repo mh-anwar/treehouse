@@ -185,6 +185,18 @@ class Share(unittest.TestCase):
                     mod.me_private_sync(True)
         self.assertTrue(box)
 
+    def test_an_empty_request_is_no_answer_not_a_crash(self):
+        """A machine whose ssh connection broke before the request arrived got nothing on stdin, and `box _me-private`
+        crashed. Now it says no request arrived and exits 1, which the sender already counts as "can't be reached"."""
+        import io
+        box = sbtestenv.load_box()
+        for sent in ("", "not json", '{"marks": []}'):
+            with mock.patch.object(sys, "stdin", io.StringIO(sent)), self.assertRaises(SystemExit) as cm:
+                box.stdin_json("_me-private", list)
+            self.assertIn("no request arrived", str(cm.exception.code))
+        with mock.patch.object(sys, "stdin", io.StringIO('{"dry_run": true}')):
+            self.assertEqual(box.stdin_json("_pass"), {"dry_run": True})
+
     def test_a_project_is_private_by_its_name(self):
         """Another account's home, a T3 worktree, other capitals, a trailing slash: the same project."""
         for n, cwd in enumerate(("/home/ada/taxes", "/home/adaq/taxes/2026", "/home/ada/.t3/worktrees/taxes/t3-1b5c", "/home/ada/Taxes/", "/home/ada/taxes-wt", "/home/ada/shop")):
