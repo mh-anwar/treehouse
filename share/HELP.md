@@ -487,8 +487,8 @@ Machines are often out of reach, so the network comes back by itself; nobody nee
   `box tune` says "Wi-Fi on standby (cable works)" or "Wi-Fi in use". The owner can turn it off
   (WIFI_STANDBY=off in sharedbox.conf; it takes effect within 15 s) or change the 2 minutes (WIFI_STANDBY_AFTER_MIN).
 - net-guard checks every minute (links, address, default route, gateway, Tailscale). While the network stays down it
-  re-applies the config after 2 min, restarts the network service and Tailscale (and re-plugs a wedged dongle in
-  software) after 5 min, and reboots only after 20 min with no working link, at most once every 6 hours and never
+  re-applies the config after 2 min, restarts the network service and Tailscale (and re-plugs a USB Wi-Fi
+  adapter without a connection in software) after 5 min, and reboots only after 20 min with no working link, at most once every 6 hours and never
   during a package install. The owner can change the minutes (NET_GUARD_* in sharedbox.conf).
 - A Wi-Fi adapter that hangs beside a link that works is restarted after 5 min and re-plugged in software after 10
   (USB ones, 3 times at most until it has worked for an hour), never the one that carries the traffic. One that stays down is listed in `box problems`.

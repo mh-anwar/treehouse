@@ -9,11 +9,12 @@ What a tick checks: every physical link (cable/association, IPv4 address), the d
 route's gateway answers a ping, and Tailscale. The box is "down" when no gateway answers or Tailscale (logged in)
 is offline. While down, after NET_GUARD_RECONFIGURE_MIN (2): links up + `networkctl reconfigure`, Wi-Fi supplicant
 restarted, `networkctl reload`. After NET_GUARD_RESTART_MIN (5), then every 15 min: systemd-networkd and tailscaled
-restarted, and a dongle whose USB device is there but whose network interface vanished is re-plugged in software
-(USB `authorized` 0 -> 1). When a gateway answers and only Tailscale is offline, only tailscaled is restarted (at
-NET_GUARD_RESTART_MIN, then every 15 min): the local network works, so it is left alone. After NET_GUARD_REBOOT_MIN (20), only if no gateway answers on any link: reboot, at most
-once per NET_GUARD_REBOOT_EVERY_HOURS (6), never while a system update runs; the reason is kept for `box tune` and
-`box telemetry`. Plain code, no agent.
+restarted, and a USB Wi-Fi adapter that has no connection, or whose network interface vanished, is re-plugged in
+software (USB `authorized` 0 -> 1): some drivers can't wake their chip any more, and only that or a reboot helps. When
+a gateway answers and only Tailscale is offline, only tailscaled is restarted (at NET_GUARD_RESTART_MIN, then every
+15 min): the local network works, so it is left alone. After NET_GUARD_REBOOT_MIN (20), only if no gateway answers on
+any link: reboot, at most once per NET_GUARD_REBOOT_EVERY_HOURS (6), never while a system update runs; the reason is
+kept for `box tune` and `box telemetry`. Plain code, no agent.
 
 A spare: a Wi-Fi adapter without a connection while another link carries the machine. It is brought back so it can take
 over: its supplicant is restarted after NET_GUARD_RESTART_MIN (5) and then every 30 min, and a USB one that still hangs
@@ -38,6 +39,9 @@ the Wi-Fi to reconnect (the checker restarts a supplicant that hasn't, 50 s late
 own timer, its own small file, so a bug or crash here can only leave the Wi-Fi on): see that file. Each time a
 standby ends because something failed, the next one waits longer (x5, x15, x30, at most 1 h) for 6 h, so a flaky
 cable can't switch the Wi-Fi on and off all day.
+
+The system's own "is the network online" check runs once, at boot or when networkd restarts, and stays failed when the
+network came later than it waits. Once the network works, the tick runs it again, so a failed one is a real one.
 
 Every action goes to the journal (identifier sharedbox-netguard, lines "net-guard: ACTION ..." that telemetry turns
 into net_guard events) and to /var/lib/sharedbox/events.jsonl. State: /var/lib/sharedbox/net-guard.json.
@@ -77,6 +81,8 @@ WIFI_FIX_EVERY_S = 30 * 60      # background repair of a spare Wi-Fi adapter whi
 SPARE_RESETS = 3                # re-plugs of a spare that stays down; more won't help (out of range, broken)
 SPARE_STEADY_S = 60 * 60        # it counts as working again after this long; one that keeps hanging isn't re-plugged for ever
 SPARE_FORGET_S = 30 * 86400     # a spare that last worked longer ago than this isn't one any more
+ONLINE_UNITS = ("systemd-networkd-wait-online.service", "NetworkManager-wait-online.service")
+ONLINE_RETRY_S = 60 * 60        # one that fails although the network works is run again this often, not every minute
 HISTORY = 30                    # actions kept in the state file
 FALLBACK_WINDOW_S = 6 * 3600    # standbys that ended because something failed, counted over this long...
 STANDBY_BACKOFF = (1, 5, 15, 30)  # ...make the next one wait this many times WIFI_STANDBY_AFTER_MIN
@@ -312,6 +318,7 @@ def observe(st):
         elif not wifi_links:
             dongle_state = "gone"
     conf = wifi_configured()
+    wifi = wifi_state(wifi_links, dongle, dongle_state) if conf else {}
     ts = tailscale_state()
     standby = {"wired_ok": False, "wired_why": "", "radios": [], "lease": None, "ended": None, "guard_ok": False,
                "ts_ok": False, "ts_why": ""}
@@ -331,7 +338,7 @@ def observe(st):
     return {**standby, "links": links, "path_ok": any(r["ok"] for r in routes) or ts == "ok", "ts": ts,
             "routes": [f"{r['dev']} via {r['gateway'] or '-'}: {'ok' if r['ok'] else 'no answer'}" for r in routes
                        if r["dev"] not in links],
-            "wifi_conf": conf,             "wifi": wifi_state(wifi_links, dongle, dongle_state) if conf else {},
+            "wifi_conf": conf, "wifi": wifi, "stuck_usb": stuck_usb(links, wifi, dongle, dongle_state),
             "dongle": dongle, "dongle_state": dongle_state, "pkg_busy": pkg_busy(),
             "boot_id": read("/proc/sys/kernel/random/boot_id")}
 
@@ -343,6 +350,16 @@ def wifi_state(wifi_links, dongle, dongle_state):
            for n, ln in wifi_links.items() if not radio_off(n)}
     if dongle_state == "no_netdev" and dongle.get("iface"):
         out[dongle["iface"]] = {"ok": False, "usb": dongle["usb"]}
+    return out
+
+
+def stuck_usb(links, wifi, dongle, dongle_state):
+    """The USB devices worth a re-plug while the machine is offline: Wi-Fi adapters that should be connected and have no
+    link (a hung driver looks just like that), and one whose network interface vanished."""
+    out = [w["usb"] for n, w in sorted(wifi.items())
+           if w["usb"] and not w["ok"] and not (links.get(n) or {}).get("carrier")]
+    if dongle_state == "no_netdev" and dongle["usb"] not in out:
+        out.append(dongle["usb"])
     return out
 
 
@@ -404,7 +421,7 @@ def describe(obs):
 # ---------------------------------------------------------------- deciding (pure: unit-tested)
 
 def decide(obs, st, now, cfg):
-    """(actions, new state). obs: observe()'s dict (only path_ok, ts, dongle_state, pkg_busy, boot_id
+    """(actions, new state). obs: observe()'s dict (only path_ok, ts, stuck_usb, pkg_busy, boot_id
     are used). Actions: list of (name, detail); names: recovered, reconfigure, restart, ts_restart, usb_reset, reboot,
     reboot_blocked."""
     st = dict(st)
@@ -450,8 +467,8 @@ def decide(obs, st, now, cfg):
                                                            or now - last >= REPEAT_RESTART_S):
         name = "ts_restart" if ts_only else "restart"
         acts.append((name, f"{'Tailscale offline' if ts_only else 'down'} {dur(down)}"))
-        if obs.get("dongle_state") == "no_netdev" and not ts_only:
-            acts.append(("usb_reset", "the dongle is on USB but has no network interface"))
+        if obs.get("stuck_usb") and not ts_only:
+            acts.append(("usb_reset", "a USB Wi-Fi adapter is there but has no connection"))
         st["last_restart"] = now
         if name not in steps:
             steps.append(name)
@@ -723,8 +740,10 @@ def act(name, obs):
         if unit_exists("tailscaled.service"):
             systemctl("restart", "tailscaled.service")
     elif name == "usb_reset":
-        if obs.get("dongle", {}).get("usb"):
-            usb_reset(obs["dongle"]["usb"])
+        back = {(ln["usb"] or {}).get("usb") for ln in physical_links().values() if ln["carrier"]}
+        for usb in obs["stuck_usb"]:
+            if usb not in back:     # connected again since the restart just before this: leave it alone
+                usb_reset(usb)
     elif name == "reboot":
         # remote recovery: never restart into a startup that won't come back (sharedbox-recovery repairs what it can;
         # exit 75 = it would still hang, so the machine stays up and reachable on whatever link works)
@@ -752,6 +771,23 @@ def act_spare(name, iface, obs):
             return ""
         return "re-plugged in software" if usb_reset(usb) else ""
     return ""
+
+
+def recheck_online(st, now):
+    """Run a failed "is the network online" check again once the network works. Returns the units started."""
+    if st.get("down_since"):
+        st.pop("online_retry", None)
+        return []
+    rc, out = run(["systemctl", "list-units", "--failed", "--plain", "--no-legend", *ONLINE_UNITS], 10)
+    failed = [ln.split()[0] for ln in out.splitlines() if ln.split()] if rc == 0 else []
+    if not failed:
+        st.pop("online_retry", None)
+        return []
+    if now - (st.get("online_retry") or 0) < ONLINE_RETRY_S:
+        return []
+    st["online_retry"] = now
+    systemctl("start", "--no-block", *failed)
+    return failed
 
 
 def journal_notice(msg):
@@ -1054,6 +1090,8 @@ def cmd_tick(a):
                 log(st, name, f"{iface}: {detail}" + (f": {did}" if did else ""))
     except Exception as e:  # noqa: BLE001 - a spare must never break the repair of the machine's own network
         print(f"net-guard: spare Wi-Fi: {e!r}", file=sys.stderr)
+    for unit in recheck_online(st, now):
+        journal_notice(f"net-guard: online_check the network works: running {unit} again, it had failed")
     if cfg["wake"]:
         try:
             enable_wol(st, obs.get("boot_id"))
