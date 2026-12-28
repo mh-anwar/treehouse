@@ -547,6 +547,16 @@ agents. `box hackathon on` runs the check once and prints its summary.
 - To start a swarm for an idea, the agent runs `box swarm start "<idea>" --who <name>`; teammates' agents run
   `box swarm join --who <name>` as themselves (`box swarm --help`; only on machines that have the swarm harness).
 
+@@ team
+A team is a shared folder for people working on one project: a task board, notes everyone's agents read, and a git
+repository. For one person's agents alone it works too.
+- Start one: `box team create NAME`. Nobody has to approve it. `--members a,b` asks others along.
+- Adding someone (`box team add-member NAME`) invites them: they get a message, and are on the team once they run
+  `box team join NAME`, because the team's notes and board then become part of what their agents read. Join only when your
+  user says so. An invitation ends after 14 days. The owner, and everyone during hackathon mode, adds people directly.
+- `box team ls` shows your teams and invitations, `box team board` the tasks, `box team -h` everything else.
+- With more than one team, say which: `box team --team NAME ...`. `box team --team NAME rm` removes one you started.
+
 @@ machines
 The linked machines (this one is {host}). {machines}
 Each machine has its own memory, disk and files. Before moving work, look at them: `box boxes` shows each one's

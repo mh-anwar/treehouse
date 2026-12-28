@@ -288,5 +288,67 @@ class TeamTest(unittest.TestCase):
         self.assertIn("haiku", sbteam.crew_cmd("claude", None, "p", "/x"))
 
 
+
+class WhoIsOnATeam(unittest.TestCase):
+    """A friend starts a team without asking anyone; other people are on it only once they said yes themselves."""
+
+    def setUp(self):
+        import sbcommon as sb
+        import sbmsg
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.told, self.shared = [], []
+
+        def new_repo(base, members):
+            return tempfile.mkdtemp(dir=base)
+        for obj, name, fake in (
+                (sb, "STATE_DIR", os.path.join(tmp.name, "state")), (sb, "log_event", lambda *a, **k: None),
+                (sb, "admin_users", lambda cfg: ["boss"]),
+                (sb, "active_friend", lambda n, users=None: {"status": "active"} if n in ("ada", "kai", "lin") else None),
+                (sbteam.pwd, "getpwnam", lambda n: n), (sbteam.os, "chown", lambda *a, **k: None),
+                (sbteam, "_new_repo", new_repo), (sbteam, "secure_team", lambda *a: ""), (sbteam, "_drop_acl", lambda *a: None),
+                (sbteam, "_acl", lambda path, members, recursive=False: self.shared.append(tuple(members))),
+                (sbmsg, "deliver_system", lambda to, title, brief, **k: self.told.append((to, title)))):
+            p = mock.patch.object(obj, name, fake)
+            p.start()
+            self.addCleanup(p.stop)
+        self.cfg = {"TEAMS_DIR": os.path.join(tmp.name, "teams")}
+
+    def ask(self, user, action, name="alpha", *members, **cfg):
+        return sbteam.handle(dict(self.cfg, **cfg), user, {"action": action, "name": name, "members": list(members)})
+
+    def test_a_friend_starts_a_team_and_others_join_by_themselves(self):
+        res = self.ask("ada", "team-create", "alpha", "kai")
+        self.assertEqual((res["ok"], res["members"], res["invited"]), (True, ["ada"], ["kai"]))
+        self.assertEqual(self.told, [("kai", "ada invites you to team alpha")])
+        self.assertFalse(any("kai" in m for m in self.shared), "no access before the yes")
+        self.assertFalse(self.ask("lin", "team-join")["ok"], "nobody invited lin")
+        self.assertFalse(self.ask("kai", "team-add", "alpha", "lin")["ok"], "an invited person isn't on the team yet")
+        self.ask("ada", "team-add", "alpha", "kai")
+        self.assertEqual(len(self.told), 1, "asked once")
+        res = self.ask("kai", "team-join")
+        self.assertEqual((res["members"], res["invited"]), (["ada", "kai"], []))
+        self.assertIn(("kai",), self.shared)
+
+    def test_an_invitation_can_be_taken_back_and_runs_out(self):
+        self.ask("ada", "team-create", "alpha", "kai", "lin")
+        self.ask("ada", "team-remove", "alpha", "kai")
+        self.assertFalse(self.ask("kai", "team-join")["ok"])
+        with mock.patch.object(sbteam.time, "time", lambda now=time.time(): now + (sbteam.INVITE_DAYS + 1) * 86400):
+            self.assertFalse(self.ask("lin", "team-join")["ok"])
+
+    def test_the_owner_and_hackathon_mode_add_people_directly(self):
+        self.assertEqual(self.ask("boss", "team-create", "alpha", "ada")["members"], ["ada", "boss"])
+        self.assertEqual(self.ask("ada", "team-add", "alpha", "kai", HACKATHON="1")["members"], ["ada", "boss", "kai"])
+        self.assertEqual(self.told, [])
+
+    def test_who_may_not_start_one(self):
+        self.assertFalse(self.ask("gone", "team-create")["ok"])
+        for i in range(sbteam.FRIEND_TEAMS):
+            self.assertTrue(self.ask("ada", "team-create", f"team{i}")["ok"])
+        self.assertIn("already started", self.ask("ada", "team-create", "onemore")["error"])
+        self.assertTrue(self.ask("kai", "team-create", "onemore")["ok"], "each person has their own count")
+
+
 if __name__ == "__main__":
     unittest.main()

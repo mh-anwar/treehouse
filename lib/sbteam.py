@@ -32,6 +32,7 @@ Stdlib only. Everything but handle()/sync() runs unprivileged as the calling use
 """
 
 import argparse
+import contextlib
 import ctypes
 import ctypes.util
 import difflib
@@ -716,11 +717,79 @@ def _drop_acl(path, users):
     _run(["setfacl", "-R", "-P", "-x", ",".join(f"u:{u},d:u:{u}" for u in users), "--", path])
 
 
-def may_create(cfg, user, members):
+FRIEND_TEAMS = 5        # teams a friend may have started at once, outside hackathon mode
+INVITE_DAYS = 14        # an invitation nobody answered ends after this
+
+
+def adds_directly(cfg, user):
+    """Whether `user` puts others on a team without asking them: the owner, and everyone while hackathon mode is on. Being
+    on a team puts its notes and board into that person's agents' rules (rules_section), so otherwise they say yes
+    themselves (`box team join`)."""
+    import sbcommon as sb
+    return user in sb.admin_users(cfg) or cfg.get("HACKATHON") == "1"
+
+
+def may_create(cfg, user):
+    """"" or why not. A team of one's own changes nothing for anyone else, so a friend needs nobody's yes for it."""
     import sbcommon as sb
     if user in sb.admin_users(cfg):
-        return True
-    return cfg.get("HACKATHON") == "1" and user in members and bool(sb.active_friend(user))
+        return ""
+    if not sb.active_friend(user):
+        return "only people with an account here can create teams"
+    if cfg.get("HACKATHON") == "1":
+        return ""
+    d = os.path.dirname(meta_path("x"))
+    mine = [m for m in (sb.read_json(os.path.join(d, f), None) for f in (os.listdir(d) if os.path.isdir(d) else [])
+                        if f.endswith(".json")) if isinstance(m, dict) and m.get("created_by") == user]
+    if len(mine) >= FRIEND_TEAMS:
+        return f"you already started {len(mine)} teams, the most one person can have; remove one first (box team --team NAME rm)"
+    return ""
+
+
+def invited(meta, now=None):
+    """{who: {"by", "ts"}} of the team's invitations that still count."""
+    now = now or time.time()
+    inv = meta.get("invited")
+    return {u: i for u, i in (inv if isinstance(inv, dict) else {}).items()
+            if isinstance(i, dict) and now - (i.get("ts") or 0) < INVITE_DAYS * 86400}
+
+
+def invite(name, meta, user, people):
+    """Note the invitations in `meta` and tell each person once. Returns who was invited now."""
+    import sbmsg
+    inv, new = invited(meta), []
+    for u in people:
+        if u in meta["members"] or u in inv:
+            continue
+        inv[u] = {"by": user, "ts": int(time.time())}
+        new.append(u)
+        try:
+            sbmsg.deliver_system(u, f"{user} invites you to team {name}"[:sbmsg.TITLE_MAX], {
+                "context": f"{user} would like you on their team {name}: a shared task board, notes and code for a project. "
+                           f"If you join, your agents read the team's notes and board. Tell your agent: join team {name} "
+                           f"(it runs `box team join {name}`). If you don't want to, do nothing.", "via": "team"},
+                as_root=os.geteuid() == 0)
+        except (sbmsg.MsgError, OSError) as e:   # the invitation counts anyway: `box team ls` shows it
+            print(f"team {name}: couldn't tell {u}: {e!r}", file=sys.stderr)
+    meta["invited"] = inv
+    return new
+
+
+def my_invites(cfg=None):
+    """[(team, who invited)] for the calling user, as far as they can read it."""
+    import sbcommon as sb
+    d, out = os.path.dirname(meta_path("x")), []
+    try:
+        names = sorted(f[:-5] for f in os.listdir(d) if f.endswith(".json"))
+    except OSError:
+        return []
+    for n in names:
+        with contextlib.suppress(OSError):
+            m = sb.read_json(meta_path(n), None)
+            i = invited(m).get(me()) if isinstance(m, dict) and NAME_RE.match(n) else None
+            if i:
+                out.append((n, str(i.get("by") or "")))
+    return out
 
 
 def _eligible(cfg, name):
@@ -753,7 +822,7 @@ Every agent reads this first. Keep it short; put decisions here (or `box team de
 
 
 def handle(cfg, user, req):
-    """Root: team-create | team-add | team-remove | team-rm. `user` is already identified by the caller."""
+    """Root: team-create | team-add | team-join | team-remove | team-rm. `user` is already identified by the caller."""
     import sbcommon as sb
     action, name = req.get("action"), req.get("name")
     if not isinstance(name, str) or not NAME_RE.match(name):
@@ -766,14 +835,18 @@ def handle(cfg, user, req):
     d = os.path.join(base, name)
     mp = meta_path(name)
     meta = sb.read_json(mp, None) if os.path.isdir(d) else None
+    asked = []
     if action == "team-create":
         members = list(dict.fromkeys([user] + members if user not in sb.admin_users(cfg) or user in members
                                      else members + [user]))
         bad = [m for m in members if not _eligible(cfg, m)]
         if bad:
             return {"ok": False, "error": f"not box users (friends or the owner): {', '.join(bad)}"}
-        if not may_create(cfg, user, members):
-            return {"ok": False, "error": "only the owner can create teams (members can too while hackathon mode is on)"}
+        why = may_create(cfg, user)
+        if why:
+            return {"ok": False, "error": why}
+        others = [] if adds_directly(cfg, user) else [m for m in members if m != user]
+        members = [m for m in members if m not in others]
         if os.path.lexists(d):
             return {"ok": False, "error": f"team {name} already exists ({d})"}
         os.makedirs(base, mode=0o755, exist_ok=True)
@@ -794,14 +867,23 @@ def handle(cfg, user, req):
             with open(os.open(os.path.join(d, fn), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o660), "w") as f:
                 f.write(text)
         meta = {"name": name, "members": members, "created_by": user, "created": int(time.time())}
+        asked = invite(name, meta, user, others)
     elif not meta:
         return {"ok": False, "error": f"no team called {name}"}
-    elif user not in sb.admin_users(cfg) and user not in meta.get("members", []):
+    elif action == "team-join" and user in meta.get("members", []):
+        return {"ok": True, "message": f"you're already on team {name} ({d})", "dir": d, "members": meta["members"]}
+    elif action == "team-join" and not (user in invited(meta) and _eligible(cfg, user)):
+        return {"ok": False, "error": f"nobody invited you to team {name}; ask someone on it: box team add-member {user}"}
+    elif action != "team-join" and user not in sb.admin_users(cfg) and user not in meta.get("members", []):
         return {"ok": False, "error": f"you're not on team {name}"}
-    elif action == "team-add":
+    elif action == "team-add" and (not members or not all(_eligible(cfg, m) for m in members)):
         bad = [m for m in members if not _eligible(cfg, m)]
-        if bad or not members:
-            return {"ok": False, "error": f"not box users: {', '.join(bad)}" if bad else "who? --members a,b"}
+        return {"ok": False, "error": f"not box users: {', '.join(bad)}" if bad else "who? --members a,b"}
+    elif action == "team-add" and not adds_directly(cfg, user):
+        asked = invite(name, meta, user, members)
+    elif action in ("team-add", "team-join"):
+        if action == "team-join":
+            members = [user]
         _acl(d, members)
         for e in os.listdir(d):   # everything but repo.git, whose top stays root's (secure_team gives its share)
             if e != REPO:
@@ -810,6 +892,7 @@ def handle(cfg, user, req):
                 except RuntimeError:
                     pass
         meta["members"] = list(dict.fromkeys(meta["members"] + members))
+        meta["invited"] = {u: i for u, i in invited(meta).items() if u not in members}
         try:
             warn = secure_team(base, name, meta["members"])
         except Exception as e:  # noqa: BLE001
@@ -819,6 +902,7 @@ def handle(cfg, user, req):
     elif action == "team-remove":
         _drop_acl(d, members)
         meta["members"] = [m for m in meta["members"] if m not in members]
+        meta["invited"] = {u: i for u, i in invited(meta).items() if u not in members}
         try:   # repo.git's top is immutable, so the walk above couldn't drop them there
             secure_team(base, name, meta["members"])
         except Exception:  # noqa: BLE001
@@ -841,9 +925,11 @@ def handle(cfg, user, req):
         return {"ok": False, "error": "unknown team action"}
     os.makedirs(os.path.dirname(mp), mode=0o755, exist_ok=True)
     sb.write_json(mp, meta, mode=0o644)
-    sb.log_event(action.replace("-", "_"), user, team=name, members=meta["members"])
-    return {"ok": True, "message": f"team {name}: {', '.join(meta['members'])} ({d})", "dir": d,
-            "members": meta["members"]}
+    sb.log_event(action.replace("-", "_"), user, team=name, members=meta["members"], **({"invited": asked} if asked else {}))
+    waiting = sorted(invited(meta))
+    return {"ok": True, "message": f"team {name}: {', '.join(meta['members'])} ({d})"
+            + (f"\ninvited, on the team once they say yes: {', '.join(waiting)}" if waiting else ""), "dir": d,
+            "members": meta["members"], "invited": waiting}
 
 
 # ---------- per-user units: inbox relay + crew ----------
@@ -1094,6 +1180,7 @@ def main(argv, cfg, request=None):
     s = p.add_subparsers(dest="cmd")
     x = s.add_parser("create"); x.add_argument("name"); x.add_argument("--members", default="")
     x = s.add_parser("add-member"); x.add_argument("members")
+    x = s.add_parser("join"); x.add_argument("name")
     x = s.add_parser("remove-member"); x.add_argument("members")
     s.add_parser("rm")
     s.add_parser("ls")
@@ -1141,8 +1228,14 @@ def main(argv, cfg, request=None):
         return res
 
     if a.cmd in (None, "ls"):
-        mine = my_teams(cfg)
-        out({"teams": mine}, "\n".join(mine) or "you're not in a team (box team create NAME --members a,b)")
+        mine, inv = my_teams(cfg), my_invites(cfg)
+        out({"teams": mine, "invites": [{"team": t, "by": by} for t, by in inv]},
+            "\n".join([*(mine or ["you're not in a team (box team create NAME --members a,b)"]),
+                       *(f"{by} invited you to {t}: box team join {t}" for t, by in inv)]))
+        return 0
+    if a.cmd == "join":
+        res = root({"action": "team-join", "name": a.name})
+        out(res, res["message"] + "\nnext: box team --team " + a.name + " board")
         return 0
     if a.cmd == "create":
         res = root({"action": "team-create", "name": a.name,
