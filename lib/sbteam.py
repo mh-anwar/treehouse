@@ -184,7 +184,9 @@ def read_events(tdir, since=0, offset=0):
     except FileNotFoundError:
         return [], offset
     end = data.rfind(b"\n") + 1  # a line still being written (never, under flock; but be safe) waits
-    return list(_entries(data[:end], since)), offset + end
+    out = list(_entries(data[:end], since))
+    sbteammerge.confirm(tdir, out)
+    return out, offset + end
 
 
 def fold(events):
@@ -437,7 +439,7 @@ def fmt_event(ev, now=None):
     txt = txt.replace("\n", " ") if isinstance(txt, str) else ""
     to = f" -> {ev['to']}" if ev.get("to") else ""
     ref = f" #{ev['task']}" if ev.get("task") else f" {ev['path']}" if ev.get("path") else ""
-    return f"[{ev['id']}] {ago(ev.get('ts'), now)} {who}{to} {t}{ref}: {txt}"[:400]
+    return f"[{ev['id']}] {ago(ev.get('ts'), now)} {who}{to} {t}{ref}{sbteammerge.note(ev)}: {txt}"[:400]
 
 
 def summary(name, cfg=None, recent=15):
@@ -1402,6 +1404,7 @@ def main(argv, cfg, request=None):
         out(res, res["message"])
         return 0
     ctx = Context(name, tdir, user, label, cfg, out)
+    ctx.events()       # what landed counts once this account has seen it on the remote: before anything is decided
     for part in PARTS:
         code = part.run(a, ctx)
         if code is not None:

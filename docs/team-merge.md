@@ -23,7 +23,7 @@ The project has a file `.treehouse/checks.toml` on the target branch:
 
 ```toml
 version = 1
-land = "push"                  # leave out: only checking. "hosted": the host's own merge queue
+land = "push"                  # leave out: only checking
 targets = ["main"]             # the branches changes may land on
 required = ["suite"]           # every candidate runs these, always
 first = ["types"]              # quick ones that run before the others
@@ -32,14 +32,13 @@ toolchain = [["node", "--version"]]
 
 [checks.suite]
 run = ["python3", "-m", "unittest", "discover", "-s", "tests"]
-runner = "unittest"            # unittest, pytest, node, jest, vitest, go, cargo or plain
+runner = "unittest"            # unittest, pytest, node, jest, vitest, go, cargo or exit-code
 timeout = 1800                 # seconds, without the wait for a turn
 
 [checks.types]
 run = ["npx", "tsc", "--noEmit"]
-runner = "plain"
+runner = "exit-code"           # not a test runner: its exit code is proof enough
 dir = "ui"
-portable = true                # may run on another machine
 
 [checks.ui]
 run = ["npx", "vitest", "run"]
@@ -66,18 +65,23 @@ The paths come from the difference itself; a rename counts as the old and the ne
 no pattern, or is a lock file, build configuration, a shared path, a symbolic link, a submodule or the list of checks; when a task
 changes a file it didn't announce or provides an interface to others; and when a chosen check found no tests.
 
-A check passes when its runner says so and a test ran. "No tests found" is never a pass: pytest and unittest exit with 5, other
-runners with 0, so their output is read too. `plain` is for programs that aren't test runners, and only their exit code counts. A
-custom reporter that hides the number of tests makes a check fail for that reason.
+A check passes when its runner says so and its output shows that at least one test passed. Skipped tests don't count, and "no tests
+found" is never a pass, whatever the exit code. `go test` shows its tests only with `-v`. A runner whose output shows nothing (a quiet
+mode, a custom reporter) doesn't pass; when its exit code is enough for the project, the file says so with `runner = "exit-code"`.
+
+Checks run on this machine, through the check queue where there is one. The time limit starts when the check does.
 
 A long queue or a deadline changes the size of a batch (a deadline halves it), never what is checked.
 
 ## Order
 
 A task is ready when its build is published, its review passed or isn't needed, and everything the plan says it waits for (`needs`,
-`requires`) is done or goes before it in the same batch. Stacked work is recognised by its history: a change that contains another
-task's commit never lands before that task, declared or not, and one on an older version of it has to be brought up to date.
-A `parent` in the plan only groups tasks and holds nothing back. Independent tests from the review are merged and landed with the build they belong to.
+`requires`) is done or goes before it in the same batch. Something it needs that landed has to be on the target still. An interface nobody provides and a file somebody else
+has locked hold it too. A `parent` in the plan only groups tasks and holds nothing back.
+
+The history of a change and of its independent tests is looked at, too. With another task's commit in it, declared or not, it lands only
+after or with that task, and only if that task's review lets it. The same commit under two tasks needs both verdicts. With an older or
+returned version of another task in it, it has to be brought up to date. Independent tests from the review are merged and landed with the build they belong to.
 
 ## When something fails
 
@@ -85,7 +89,8 @@ A `parent` in the plan only groups tasks and holds nothing back. Independent tes
   gets its turn after that landed.
 - **A check fails:** the same candidate runs that check once more. Fails again: the batch is split until the change is found, within
   the budget. It goes back with the command and the end of its output (sign-ins and home folders removed). What needs it waits.
-- **Failed, then passed:** held, both results kept. `flaky = "allow"` lets it through.
+- **Failed, then passed:** held, both results kept, and the same candidate isn't tried again. A new commit, or a target that moved, makes
+  another candidate. `flaky = "allow"` lets it through.
 - **The target fails too:** everything is held and nobody is blamed.
 - **The machine ran out of memory, or the budget is used up:** held, nobody is blamed.
 
@@ -97,24 +102,50 @@ stays in the private copy under `refs/failed/`, the full output in the folder th
 
 - One run per repository and target. It renews its claim while it works; a run that died is noticed at once by the same account, and
   after 15 minutes by others.
-- A green result counts for this exact commit, base, choice of checks and toolchain, only in the account that ran it. Notes on the
-  board are news, not proof: every teammate can write there. When the target moves, everything is built and checked again.
-- Right before the push the board confirms, under its lock, that every task still has the same commits and verdict. The remote takes the
-  push only while the target is where it was tested. Nothing is ever forced over somebody's work.
-- A task is done only when the remote has the tested commit on the target. After a lost answer the next `check` or `land` looks there
-  first. While a task is queued, `box team done` refuses it.
-- The queue pushes with the account's own rights, and the host's protections and approvals apply.
+- The commits of every task, build and tests, are fixed when the candidate is made. A green result counts for this exact commit, base,
+  choice of checks and toolchain, only in the account that ran it.
+- Right before the push the board is asked again, under its lock: the same entries, commits, verdicts, plans and dependencies, also of
+  other tasks whose work comes along. Anything different starts over with a new candidate. So does every landing: what is left is planned
+  again from the target and its list of checks as they are then.
+- Files are checked out exactly as they are stored. A project that needs a filter such as Git LFS is refused, with the reason.
+- Everything goes to one address, looked up once. Of the account's git settings only how it signs in and connects is used, never one that
+  sends a push elsewhere. A folder with a checkout stands for its `origin`. A repository somebody works in is refused.
+- The remote takes the push only while the target is where it was tested. Nothing is ever forced over somebody's work. The queue
+  pushes with the account's own rights, and the host's protections and approvals apply.
+- After a lost answer the next `check` or `land` asks the remote first. It needs neither the list of checks nor the branch for that.
 
-## With the host's own merge queue
+## What the board proves, and what not
 
-With `land = "hosted"` nothing is pushed from here. `land` finds the open pull request whose head is exactly the task's commit, hands it to
-GitHub's merge queue and records the result on a later call, once the merged commit is on the target. If the branch has no merge queue it stops,
-because "merge" would then mean at once and untested.
+Every teammate can write any line on the board by hand. So a landing on it is only a note. Each account looks at the real remote itself, and
+a task is done for it once every commit of that landing is on the target. For the team's own repository this happens by itself. For
+another one, `box team merge status --repo ADDRESS` does it, and accounts that merged there look again on every `status`. Until then the
+landing shows as unconfirmed, and tasks that need it wait.
+
+Somebody who writes the board by hand **can't**:
+- finish a queued task without its commits being on the target, by a landing or by `done`;
+- make the queue land something without its own green checks, or make a red result green;
+- change what lands after it was judged, or send it to another repository.
+
+They **can**:
+- write a verdict or a published commit in somebody else's name. The queue believes the attempts and the review as the board has them, so
+  a review is as strong as the trust among those who can write there;
+- hold others up: take the claim, return or withdraw changes, lock files;
+- mark a task done that was never in the queue.
+
+Whoever may push to the repository can land without the queue anyway. Protect the branch at its host where that matters.
+
+## With a host's own merge queue
+
+The queue doesn't hand changes to a merge queue such as GitHub's. That one may squash them, and it decides later and elsewhere, so the
+commits that were judged here couldn't be found on the target, and a change taken back in the meantime could still land. In such a
+project leave `land` out: `check` tests the changes together, and people or agents use the host's queue as before.
 
 ## Limits
 
 - Checks run code from teammates as the account that calls `check` or `land`, like running their branch by hand. Working copies
   keep accidents apart; they are no wall against a teammate who means harm.
 - Submodules aren't fetched into the working copy.
+- Whether a repository on another machine has a checkout can't be seen from here. Git refuses such a push unless its people changed that.
+- An address that only works through a rewriting rule in the git settings has to be given in full.
 - Ignored files (installed packages) stay between the checks of one candidate; tracked and new files are put back.
 - "Fewer than one each" in `status` compares test runs with the number of landed tasks. It doesn't count focused checks.
