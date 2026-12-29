@@ -171,15 +171,24 @@ def fold(events):
     """Current state: tasks, locks, last activity per identity, decisions."""
     tasks, locks, seen, decisions, briefs = {}, {}, {}, [], []
     state = {"tasks": tasks, "locks": locks, "seen": seen, "decisions": decisions, "briefs": briefs}
+    now = 0
     for ev in events:
+        if not isinstance(ev.get("by", ""), str) or not isinstance(ev.get("as", ""), str):
+            continue
+        ts = ev.get("ts", 0)
+        if type(ts) not in (int, float) or not 0 <= ts < 2**53:
+            continue
+        now = max(now, ts)
         t, who = ev.get("type"), ident(ev.get("by", "?"), ev.get("as", ""))
         seen[who] = ev.get("ts", 0)
         if t == "task":
             tasks[ev["id"]] = {"id": ev["id"], "title": ev.get("text", ""), "for": ev.get("to"), "by": who,
                                "state": "open", "owner": None, "ts": ev.get("ts"), "result": None,
                                "last": ev.get("ts")}
-        elif t in ("claim", "progress", "done", "release", "blocked") and ev.get("task") in tasks:
+        elif t in ("claim", "progress", "done", "release", "blocked") and type(ev.get("task")) is int and ev["task"] in tasks:
             k = tasks[ev["task"]]
+            if k.get("attempts") and sbteamattempt.check(state, ev):
+                continue
             k["last"] = ev.get("ts")
             if t == "claim":
                 k.update(state="claimed", owner=who)
@@ -191,9 +200,9 @@ def fold(events):
                 k.update(state="open", owner=None)
             elif t == "blocked":
                 k.update(state="blocked", note=ev.get("text"))
-        elif t == "lock":
+        elif t == "lock" and isinstance(ev.get("path"), str):
             locks[ev.get("path")] = {"by": who, "why": ev.get("text"), "ts": ev.get("ts"), "id": ev["id"]}
-        elif t == "unlock":
+        elif t == "unlock" and isinstance(ev.get("path"), str):
             locks.pop(ev.get("path"), None)
         elif t == "decision":
             decisions.append(ev)
@@ -201,6 +210,7 @@ def fold(events):
             briefs.append(ev)
         for part in PARTS:
             part.fold(state, ev)
+    sbteamattempt.expire(state, now)
     return state
 
 
@@ -245,7 +255,11 @@ def append(tdir, ev, check=True):
             data = f.read()
         events = [e for e in map(_parse, data.splitlines()) if e]
         if check:
-            err = _check(fold(events), ev)
+            state = fold(events)
+            replay = sbteamattempt.prepare(state, ev, os.path.join(tdir, REPO), round(time.time(), 3))
+            if replay is not None:
+                return next(e for e in events if e["id"] == replay)
+            err = _check(state, ev)
             if err:
                 raise ValueError(err)
         if ev.pop("steal", None) and ev.get("type") == "claim":
@@ -257,6 +271,8 @@ def append(tdir, ev, check=True):
         if data and not data.endswith(b"\n"):
             line = b"\n" + line  # a torn line from a killed writer never glues onto ours
         os.write(fd, line)
+        if ev.get("type") == "attempt" and ev.get("late"):
+            raise ValueError("This generation was replaced. Its late commit is recorded for inspection.")
         return stored
     finally:
         os.close(fd)  # releases the lock

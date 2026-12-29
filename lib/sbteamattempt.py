@@ -1,27 +1,612 @@
-"""Managed attempts at a task (#314): versioned claims, recovery of interrupted work, handoff to another coordinator.
+"""Versioned team work, interrupted launches and coordinator handoffs. See docs/team-attempt.md."""
 
-A part of `box team` (lib/sbteam.py lists them); the contract between the parts is docs/team-work.md. What it adds to the
-folded board: k["attempts"]. Stdlib only, runs as the calling user, and never imports sbteam: run() gets a Context."""
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess
+import time
 
-TYPES = ()
+import sbteamplan
+
+TYPES = ("attempt", "handoff")
+STAGES = ("build", "test", "review", "integrate")
+ROLES = ("builder", "tester", "reviewer", "integrator")
+OPS = ("start", "takeover", "renew", "uncertain", "publish", "fail", "accept")
+REVS = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+LABEL = re.compile(r"[a-z_][a-z0-9_-]{0,31}(?:/[A-Za-z0-9_.:-]{1,40})?")
+LAUNCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}")
+LEASE = 900
+
+
+def current(k, stage="build"):
+    return next((a for a in reversed(k.get("attempts", ())) if a["stage"] == stage), None)
+
+
+def published(k, stage="build"):
+    a = current(k, stage)
+    return a["commit"] if a and a["state"] in ("published", "accepted") else ""
+
+
+def _matches(pattern, value):
+    return isinstance(value, str) and bool(pattern.fullmatch(value))
+
+
+def _branch(s):
+    return (isinstance(s, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_./-]{0,199}", s)
+            and ".." not in s and not s.startswith("refs/")
+            and all(p and not p.startswith(".") and not p.endswith((".", ".lock")) for p in s.split("/")))
+
+
+def _number(n):
+    return type(n) is int and 0 < n < 2**63
+
+
+def _timestamp(n):
+    return type(n) in (int, float) and 0 <= n < 2**53
+
+
+def _who(e):
+    user, label = e.get("by"), e.get("as", "")
+    if not isinstance(user, str) or not isinstance(label, str):
+        return ""
+    return user + ("/" + label if label else "")
+
+
+def _task(state, e):
+    return state["tasks"].get(e["task"]) if _number(e.get("task")) else None
+
+
+def _authorized(k, a, who):
+    return who in (k["by"], k["owner"], a["who"])
+
+
+def _generation(k, stage, gen):
+    return next((a for a in k.get("attempts", ()) if a["stage"] == stage and a["gen"] == gen), None)
+
+
+def _inputs_match(k, a):
+    if a["stage"] not in ("review", "integrate"):
+        return True
+    return a.get("inputs") == {s: published(k, s) for s in ("build", "test") if published(k, s)}
+
+
+def _validate(k, e):
+    op, stage, gen = e.get("op"), e.get("stage"), e.get("gen")
+    who, commit = _who(e), e.get("commit", "")
+    if not k or op not in OPS or stage not in STAGES or not _number(gen) or not _matches(LABEL, who):
+        return "Check the task, stage, participant and generation."
+    if commit != "" and not _matches(REVS, commit):
+        return "Use a full commit id."
+    a = current(k, stage)
+    if e.get("late"):
+        old = _generation(k, stage, gen)
+        if not old or old["state"] != "superseded" or old["who"] != who or not commit:
+            return "That result does not belong to a replaced worker."
+        return
+    if k["state"] == "done":
+        return "This task is already done."
+    if op in ("start", "takeover"):
+        if gen != (a["gen"] + 1 if a else 1):
+            return "The generation changed. Read the board again."
+        if op == "start" and a:
+            return "This stage already has an attempt. Check its status before taking over."
+        if op == "takeover":
+            if not a or not _authorized(k, a, who):
+                return "Only the worker, task owner or task creator can take over."
+            if a["state"] == "accepted":
+                return "This result was already accepted."
+            if e.get("child") in ("running", "unknown") or (
+                    a["state"] != "failed" and e.get("child") not in ("failed", "not-started")):
+                return "Check the worker first. A missed update does not prove it stopped."
+            if a["state"] == "published":
+                return "Verify the published result first."
+        if stage == "build" and not a and k["owner"] and k["owner"] != who:
+            return "Ask the task owner to start the build."
+        if not _matches(LABEL, e.get("worker", who)) or e.get("role", ROLES[STAGES.index(stage)]) not in ROLES:
+            return "Choose a worker and role."
+        if not _matches(LAUNCH, e.get("launch")) or not _matches(REVS, e.get("base")) or not _branch(e.get("out")):
+            return "Use a short launch id, a full base commit and a relative branch name."
+        inputs = e.get("inputs", {})
+        if not isinstance(inputs, dict) or not all(s in STAGES and _matches(REVS, r) for s, r in inputs.items()):
+            return "Use full input revisions."
+    else:
+        if not a or a["gen"] != gen or e.get("launch", a["launch"]) != a["launch"]:
+            return "This generation is no longer current."
+        if who != a["who"] and not (op in ("fail", "uncertain", "accept", "publish")
+                                    and _authorized(k, a, who)):
+            return "Only the current worker can do that."
+        if op in ("publish", "accept") and not _inputs_match(k, a):
+            return "The input revisions changed. Start a fresh review or integration."
+        if op == "accept":
+            if a["state"] != "published" or not commit or commit != a["commit"]:
+                return "Verify the current published revision before accepting it."
+        elif op == "fail" and a["state"] == "published":
+            if commit != a["commit"]:
+                return "Name the published revision that failed verification."
+        elif a["state"] not in ("running", "uncertain") and not (op == "publish" and a["state"] == "failed"):
+            return "This attempt has ended."
+        if op == "publish" and not commit:
+            return "Name the published commit."
+    if op in ("start", "takeover", "renew"):
+        if not _number(e.get("ttl", LEASE)) or e.get("ttl", LEASE) > 86400:
+            return "Choose a lease between 1 and 86400 seconds."
+
+
+def _apply(k, e):
+    op, stage, ts = e["op"], e["stage"], e["ts"]
+    a = current(k, stage)
+    if e.get("late"):
+        old = _generation(k, stage, e["gen"])
+        late = old.setdefault("late", [])
+        if e["commit"] not in late:
+            late.append(e["commit"])
+        return
+    if op in ("start", "takeover"):
+        if a:
+            a["state"] = "superseded"
+        worker = e.get("worker", _who(e))
+        if stage == "build" and (not k["owner"] or (a and k["owner"] == a["who"])):
+            k.update(owner=worker, state="claimed")
+        a = dict(stage=stage, role=e.get("role", ROLES[STAGES.index(stage)]), gen=e["gen"], who=worker,
+                 launch=e["launch"], base=e["base"], out=e["out"], inputs=e.get("inputs", {}),
+                 started=ts, commit="", start_id=e["id"])
+        k.setdefault("attempts", []).append(a)
+    if op in ("start", "takeover", "renew"):
+        a.update(state="running", until=ts + e.get("ttl", LEASE))
+    else:
+        a["state"] = {"publish": "published", "fail": "failed", "uncertain": "uncertain", "accept": "accepted"}[op]
+    if e.get("commit"):
+        a["commit"] = e["commit"]
+    if op == "fail" and e.get("rejected") is True:
+        a["rejected"] = True
+    a.update(last=ts, event=e["id"])
+    k["last"] = ts
+
+
+def expire(state, now):
+    """Expiry is a view of the board, never a new claim."""
+    for k in state["tasks"].values():
+        for a in k.get("attempts", ()):
+            if a["state"] == "running" and a["until"] <= now:
+                a["state"] = "uncertain"
 
 
 def fold(state, ev):
-    """Apply one event to the board's state."""
+    t = ev.get("type")
+    if t not in TYPES or not _timestamp(ev.get("ts")) or not _number(ev.get("id")):
+        return
+    k = _task(state, ev)
+    if t == "attempt":
+        if not _validate(k, ev):
+            _apply(k, ev)
+    elif not _handoff_error(state, ev):
+        _handoff_fold(state, ev)
+
+
+def _dependencies(state, k):
+    blockers = getattr(sbteamplan, "blockers", None)
+    if blockers:
+        return blockers(state, k)
+    return [{"task": i} for i in k.get("plan", {}).get("needs", [])
+            if state["tasks"].get(i, {}).get("state") != "done"]
 
 
 def check(state, ev):
-    """Why this event may not be added now (asked under the board's lock), or None."""
+    t = ev.get("type")
+    k = _task(state, ev)
+    if t == "handoff":
+        return _handoff_error(state, ev)
+    if t == "attempt":
+        error = _validate(k, ev)
+        if error:
+            return error
+        if ev["op"] in ("start", "takeover"):
+            if state.get("freeze") or _dependencies(state, k):
+                return "New work is paused or the task still has unmet dependencies."
+            if k["state"] == "blocked":
+                return "Resolve the blocker before starting."
+            for stage, rev in ev.get("inputs", {}).items():
+                if published(k, stage) != rev:
+                    return "The inputs changed. Read the board again."
+        return
+    if k and k.get("attempts"):
+        if t in ("done", "release") and (current(k) or "gen" in ev):
+            return "This task has managed work. Report the result with its stage and generation."
+        if t == "claim" and current(k) and k["owner"] != _who(ev):
+            return "This build has a worker. Check its attempt before taking over."
+
+
+def _git(repo, *args):
+    # No ambient checkout, user aliases, replacements or lazy fetches.
+    env = {"PATH": os.environ["PATH"], "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+           "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1", "LC_ALL": "C"}
+    try:
+        if os.path.islink(repo):
+            raise ValueError("Check the team repository before retrying.")
+        p = subprocess.run(["git", "--git-dir=" + repo, "-c", "safe.directory=" + os.path.abspath(repo),
+                            *args], env=env, capture_output=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        raise ValueError("The team repository is unavailable. Try again later.") from None
+    return p.returncode, p.stdout.strip()
+
+
+def _probe(repo, a, commit=""):
+    """A reachable commit, an absent result, or an error. Never treat a broken repository as empty."""
+    ref = "refs/heads/" + a["out"]
+    code, raw = _git(repo, "show-ref", "--verify", "--hash", "--", ref)
+    if code:
+        # A missing ref and a broken repository both return 128 without --quiet.
+        status, _ = _git(repo, "show-ref", "--verify", "--quiet", "--", ref)
+        if status != 1:
+            raise ValueError("The team repository is unavailable. Check it before retrying.")
+        raw = b""
+    tip = raw.decode("ascii", "replace")
+    candidate = commit or a.get("commit")
+    if candidate and candidate != tip:
+        status, kind = _git(repo, "cat-file", "-t", candidate)
+        if status == 0 and kind == b"commit":
+            code, refs = _git(repo, "for-each-ref", "--count=1", "--format=%(objectname)",
+                              "--contains=" + candidate, "refs/heads", "refs/tags")
+            if code:
+                raise ValueError("The team repository could not confirm the commit.")
+            if refs:
+                return candidate
+    if tip:
+        status, kind = _git(repo, "cat-file", "-t", tip)
+        if status or kind != b"commit" or not _matches(REVS, tip):
+            raise ValueError("Check the output branch before retrying.")
+    return tip
+
+
+def prepare(state, e, repo, now):
+    """Under flock, fill in the event or return the id of an event that already counts."""
+    k = _task(state, e)
+    if e["type"] == "handoff":
+        e["ts"] = now
+        return _prepare_handoff(state, e)
+    if not k or e["type"] not in ("attempt", "done", "release"):
+        return
+    stage, op, who = e.get("stage", "build"), e.get("op"), _who(e)
+    a = current(k, stage)
+    if e["type"] != "attempt" and not a:
+        return
+    gen = e.get("gen")
+    if e["type"] == "attempt" and op in ("start", "takeover"):
+        for task in state["tasks"].values():
+            for old in task.get("attempts", ()):
+                if old["launch"] == e.get("launch"):
+                    if task is k and old["stage"] == stage:
+                        return old["start_id"]
+                    raise ValueError("That launch id belongs to another task or stage.")
+        if op == "takeover":
+            if not a or not _number(gen) or gen != a["gen"] or not _authorized(k, a, who):
+                raise ValueError("Only the current worker, task owner or task creator can replace this generation.")
+            if a["state"] == "accepted":
+                raise ValueError("This result was already accepted.")
+            commit = e.pop("commit", "")
+            if commit and not _matches(REVS, commit):
+                raise ValueError("Use a full commit id.")
+            found = _probe(repo, a, commit)
+            if found and not (a.get("rejected") and found == a["commit"]):
+                if a["state"] == "published":
+                    return a["event"]
+                e.update(op="publish", launch=a["launch"], commit=found, recovered=True, ts=now)
+                return
+            e.setdefault("base", a["base"])
+            e.setdefault("role", a["role"])
+        e["gen"] = a["gen"] + 1 if a else 1
+        e.setdefault("out", f"team/{k['id']}/{stage}/{e['gen']}")
+        if any(old["out"] == e["out"] for task in state["tasks"].values() for old in task.get("attempts", ())):
+            raise ValueError("Use a new output branch for each attempt.")
+        if stage in ("review", "integrate"):
+            if not published(k) or current(k, "test") and not published(k, "test"):
+                raise ValueError("Wait for the build and any independent tests to be published.")
+            e["inputs"] = {s: published(k, s) for s in ("build", "test") if published(k, s)}
+    elif a and _number(gen):
+        old = _generation(k, stage, gen)
+        if old and old is not a and old["who"] == who and _matches(REVS, e.get("commit")):
+            if e["commit"] in old.get("late", ()):
+                raise ValueError("This generation was replaced. The late commit is already recorded.")
+            commit = e["commit"]
+            e.clear()
+            user, _, label = who.partition("/")
+            e.update(type="attempt", by=user, task=k["id"], stage=stage, gen=gen, op="publish",
+                     launch=old["launch"], late=True, commit=commit)
+            if label:
+                e["as"] = label
+        elif e["type"] == "attempt" and gen == a["gen"] and e.get("launch", a["launch"]) == a["launch"]:
+            e.setdefault("launch", a["launch"])
+            if _authorized(k, a, who):
+                if op in ("publish", "accept") and a["commit"] == e.get("commit") and (
+                        a["state"] == "accepted" or op == "publish" and a["state"] == "published"):
+                    return a["event"]
+                if op == "fail" and a["state"] == "failed" and e.get("commit", a["commit"]) == a["commit"]:
+                    return a["event"]
+            if op == "fail":
+                if who != a["who"] and e.get("child") not in ("failed", "not-started"):
+                    raise ValueError("Confirm that the worker failed or never started.")
+                if a["state"] == "published":
+                    e["rejected"] = True
+            if op == "publish" and _matches(REVS, e.get("commit")) and _probe(repo, a, e["commit"]) != e["commit"]:
+                raise ValueError("Push that commit to the team repository before publishing.")
+    if e["type"] == "attempt":
+        e["ts"] = now
+
+
+def _status(k, a, repo):
+    state = a["state"]
+    if not _inputs_match(k, a):
+        return "uncertain", "The inputs changed. Check the worker and repeat this stage on the new revisions.", ""
+    try:
+        found = _probe(repo, a)
+    except ValueError:
+        return "uncertain", "Check the team repository before deciding whether to retry.", ""
+    if found and not (a.get("rejected") and found == a["commit"]):
+        return "verify", "Verify this published commit. Do not launch another worker.", found
+    if state == "failed":
+        return "retryable", "Take over with a new launch id and the current generation.", ""
+    if state == "running":
+        return "waiting", "Wait for the worker or renew its claim.", ""
+    return "uncertain", "Check the worker and its branch. Confirm failure before taking over.", ""
+
+
+def _report(state, repo):
+    rows = []
+    for k in state["tasks"].values():
+        if k["state"] == "done":
+            continue
+        for stage in STAGES:
+            a = current(k, stage)
+            if a and a["state"] != "accepted":
+                status, action, found = _status(k, a, repo)
+                rows.append(dict(task=k["id"], stage=stage, gen=a["gen"], who=a["who"], launch=a["launch"],
+                                 out=a["out"], status=status, next=action, commit=found))
+    return rows
+
+
+# Decision ids identify coordination outcomes. Conversations never enter the log.
+ANSWERS = ("approved", "declined", "revise", "pause")
+ACTIONS = ("check", "verify", "dispatch", "decide", "wait")
+
+
+def _key(e):
+    return (e["task"], e["role"], e["gen"], e["decision"])
+
+
+def _pending(state):
+    return [d for d in state.get("requests", {}).values() if not d.get("received")]
+
+
+def _snapshot(state, action):
+    tasks = []
+    for k in state["tasks"].values():
+        if k["state"] == "done":
+            continue
+        waiting = [b["task"] for b in _dependencies(state, k) if _number(b.get("task"))]
+        attempts = [{f: a[f] for f in ("stage", "role", "gen", "base", "commit", "state")}
+                    for s in STAGES if (a := current(k, s))]
+        tasks.append(dict(task=k["id"], needs=waiting, attempts=attempts))
+    decisions = [{f: d[f] for f in ("task", "role", "gen", "decision", "recipient")} for d in _pending(state)]
+    return dict(outstanding=tasks, decisions=decisions, next=action)
+
+
+def _handoff_error(state, e):
+    op, who = e.get("op"), _who(e)
+    if not _matches(LABEL, who):
+        return "Check the participant."
+    if op == "save":
+        if e.get("next") not in ACTIONS:
+            return "Choose the next action."
+        return
+    k = _task(state, e)
+    if not k or not _number(e.get("gen")) or not _number(e.get("decision")) or e.get("role") not in ROLES:
+        return "Name the task, role, generation and decision number."
+    d = state.get("requests", {}).get(_key(e))
+    if op == "ask":
+        a = current(k, e.get("stage"))
+        if d or not a or a["gen"] != e["gen"] or a["role"] != e["role"] or not _authorized(k, a, who):
+            return "Ask as a participant in the current attempt with a new decision number."
+    elif not d or d.get("received"):
+        return "There is no pending request for this decision."
+    elif op == "reply":
+        if d.get("answer") or e.get("answer") not in ANSWERS:
+            return "Choose one answer for this decision."
+    elif who != d["recipient"]:
+        return "Only the recipient can collect or redirect this reply."
+    elif op == "redirect":
+        if not _matches(LABEL, e.get("recipient")) or "/" not in e["recipient"]:
+            return "Name the new participant as account/label."
+    elif op != "receive" or not d.get("answer"):
+        return "Wait for an answer."
+
+
+def _handoff_fold(state, e):
+    op = e["op"]
+    if op == "save":
+        expire(state, e["ts"])
+        # Rebuild from the prefix so a hand-written snapshot can't introduce arbitrary text.
+        state.setdefault("handoffs", []).append(dict(id=e["id"], **_snapshot(state, e["next"])))
+        return
+    requests = state.setdefault("requests", {})
+    key = _key(e)
+    if op == "ask":
+        requests[key] = dict(task=e["task"], role=e["role"], gen=e["gen"], decision=e["decision"],
+                             recipient=_who(e), request=e["id"])
+    elif op == "reply":
+        requests[key].update(answer=e["answer"], reply=e["id"])
+    elif op == "redirect":
+        requests[key].update(recipient=e["recipient"], redirected=e["id"])
+    else:
+        requests[key]["received"] = e["id"]
+
+
+def _prepare_handoff(state, e):
+    op = e.get("op")
+    if op == "save":
+        expire(state, e["ts"])
+        e.update(_snapshot(state, e.get("next", "check")))
+        return
+    if not _number(e.get("task")) or not _number(e.get("gen")) or not _number(e.get("decision")):
+        return
+    a = _generation(_task(state, e) or {}, e.get("stage"), e["gen"])
+    if not a:
+        raise ValueError("Check the task, stage and generation.")
+    e["role"] = a["role"]
+    d = state.get("requests", {}).get(_key(e))
+    if d:
+        if op == "ask" and d["recipient"] == _who(e) and not d.get("redirected"):
+            return d["request"]
+        if op == "reply" and d.get("answer") and d["answer"] == e.get("answer"):
+            return d["reply"]
+
+
+def _route(ctx, e):
+    # Only the originating thread may collect as this participant, even if a label is reused.
+    key = json.dumps([ctx.who, e["task"], e["stage"], e["gen"], e["decision"]]).encode()
+    return ctx.private("decision-" + hashlib.sha256(key).hexdigest())
+
+
+def _decision(a, ctx):
+    e = dict(type="handoff", op=a.op, task=a.id, stage=a.stage, gen=a.gen, decision=a.decision)
+    if a.op == "reply":
+        e["answer"] = a.answer
+    elif a.op == "redirect":
+        e["recipient"] = a.recipient
+    thread = os.environ.get("T3CODE_THREAD_ID", "")
+    if a.op == "ask":
+        if not all(_number(i) for i in (a.id, a.gen, a.decision)):
+            raise ValueError("Name the task, generation and decision number.")
+        path = _route(ctx, e)
+        try:
+            with open(path, "x") as f:
+                json.dump(thread, f)
+        except FileExistsError:
+            with open(path) as f:
+                if json.load(f) != thread:
+                    raise ValueError("This decision belongs to another thread.") from None
+    if a.op in ("receive", "redirect"):
+        state = ctx.state()
+        attempt = _generation(_task(state, e) or {}, a.stage, a.gen)
+        if not attempt:
+            raise ValueError("Check the task, stage and generation.")
+        e["role"] = attempt["role"]
+        d = state.get("requests", {}).get(_key(e))
+        if not d or d["recipient"] != ctx.who:
+            raise ValueError("Only the recipient can collect or redirect this reply.")
+        if not d.get("redirected"):
+            try:
+                with open(_route(ctx, e)) as f:
+                    if json.load(f) != thread:
+                        raise ValueError("This decision belongs to another thread.")
+            except FileNotFoundError:
+                raise ValueError("Return to the account and machine that asked for this decision.") from None
+    event = ctx.append(e)
+    if a.op == "receive":
+        ctx.out(dict(ok=True, decision=a.decision, answer=d["answer"]), f"Decision {a.decision} was {d['answer']}.")
+    else:
+        ctx.out(dict(ok=True, id=event["id"]), f"Decision {a.decision} recorded.")
 
 
 def arguments(sub, commands):
-    """Add this part's commands to argparse's subparsers, and its options to the ones in `commands` (task, claim)."""
+    def parser(name):
+        p = sub.add_parser(name)
+        p.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+        return p
+
+    p = parser("attempt")
+    p.add_argument("op", choices=(*OPS[:-1], "show"))
+    p.add_argument("id", type=int)
+    p.add_argument("--stage", choices=STAGES, default="build")
+    p.add_argument("--role", choices=ROLES)
+    p.add_argument("--gen", type=int)
+    p.add_argument("--launch")
+    p.add_argument("--base")
+    p.add_argument("--commit")
+    p.add_argument("--out")
+    p.add_argument("--worker")
+    p.add_argument("--ttl", type=int, help="seconds before checking on a quiet worker")
+    p.add_argument("--child", choices=("failed", "not-started", "unknown", "running"))
+    parser("recover")
+    p = parser("handoff")
+    p.add_argument("op", choices=("save", "show", "ask", "reply", "redirect", "receive"))
+    p.add_argument("id", nargs="?", type=int)
+    p.add_argument("--next", choices=ACTIONS, default="check")
+    p.add_argument("--stage", choices=STAGES, default="build")
+    p.add_argument("--gen", type=int)
+    p.add_argument("--decision", type=int)
+    p.add_argument("--answer", choices=ANSWERS)
+    p.add_argument("--recipient")
 
 
 def fields(a, ctx):
-    """What this part's options add to the event of an ordinary command."""
     return {}
 
 
+def _read(ctx):
+    state = ctx.state()
+    expire(state, time.time())
+    return state
+
+
+def _attempt(a, ctx):
+    gen = a.gen
+    if a.op != "show":
+        ev = dict(type="attempt", op=a.op, task=a.id, stage=a.stage)
+        for key in ("gen", "launch", "base", "commit", "out", "role", "worker", "ttl", "child"):
+            value = getattr(a, key)
+            if value is not None:
+                ev[key] = value
+        stored = ctx.append(ev)
+        gen = stored["gen"]
+    k = _read(ctx)["tasks"].get(a.id)
+    if not k:
+        raise ValueError("Check the task number.")
+    history = [x for x in k.get("attempts", ()) if x["stage"] == a.stage]
+    attempt = _generation(k, a.stage, gen) if gen is not None else current(k, a.stage)
+    if not attempt:
+        raise ValueError("No matching attempt. Check the stage and generation.")
+    result = dict(ok=True, task=a.id, attempt=attempt)
+    if a.op == "show":
+        result["attempts"] = history
+    lines = [f"#{a.id} {a.stage} generation {x['gen']} ({x['who']}) {x['state']} {x['out']} {x['commit']}".strip()
+             + "".join(f"\nLate commit {r}" for r in x.get("late", ())) for x in
+             (history if a.op == "show" and gen is None else [attempt])]
+    ctx.out(result, "\n".join(lines))
+
+
 def run(a, ctx):
-    """Do the command if it is this part's: its exit code. None: not mine."""
+    if a.cmd not in ("attempt", "handoff", "recover"):
+        return
+    try:
+        if a.cmd == "attempt":
+            _attempt(a, ctx)
+        elif a.cmd == "recover":
+            state = _read(ctx)
+            rows = _report(state, ctx.repo)
+            pending = _pending(state)
+            lines = [f"#{r['task']} {r['stage']} {r['status']}. {r['next']} {r['commit']}".strip() for r in rows]
+            lines += [f"#{d['task']} decision {d['decision']} waits for " +
+                      (d["recipient"] if d.get("answer") else "an answer") + "." for d in pending]
+            ctx.out(dict(ok=True, rows=rows, decisions=_snapshot(state, "check")["decisions"]),
+                    "\n".join(lines) or "Nothing needs recovery.")
+        elif a.op == "save":
+            saved = ctx.append(dict(type="handoff", op="save", next=a.next))
+            ctx.out(dict(ok=True, saved=saved), f"Saved the handoff at event {saved['id']}.")
+        elif a.op == "show":
+            state = _read(ctx)
+            saved = (state.get("handoffs") or [None])[-1]
+            live = _snapshot(state, saved["next"] if saved else "check")
+            lines = [f"Next action is {live['next']}. Read the current board before starting work."]
+            lines += [f"#{k['task']} waits for {k['needs']}." if k["needs"] else f"#{k['task']} is outstanding."
+                      for k in live["outstanding"]]
+            lines += [f"#{d['task']} decision {d['decision']} for {d['recipient']}." for d in live["decisions"]]
+            ctx.out(dict(ok=True, saved=saved, current=live), "\n".join(lines))
+        else:
+            _decision(a, ctx)
+    except (ValueError, OSError) as ex:
+        msg = str(ex) if isinstance(ex, ValueError) else "Check access to the team and your private folder."
+        ctx.out(dict(ok=False, error=msg), msg)
+        return 1
+    return 0
