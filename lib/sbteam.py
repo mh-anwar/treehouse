@@ -143,6 +143,8 @@ def resolve(name=None, cfg=None):
 # ---------- the board ----------
 
 MAX_EVENT_ID = 2**53
+# Allow holes from damaged lines, but a stray huge id must not exhaust the board.
+MAX_EVENT_GAP = 65536
 
 
 def _event_id(ev):
@@ -162,7 +164,7 @@ def _entries(data, since=0):
     """On disk the log only advances. Ignore duplicates and lines behind its high water mark."""
     for line in data.splitlines():
         ev = _parse(line)
-        if _usable(ev) and ev["id"] > since:
+        if _usable(ev) and since < ev["id"] <= since + MAX_EVENT_GAP:
             since = ev["id"]
             yield ev
 
@@ -184,7 +186,8 @@ def read_events(tdir, since=0, offset=0):
     except FileNotFoundError:
         return [], offset
     end = data.rfind(b"\n") + 1  # a line still being written (never, under flock; but be safe) waits
-    return list(_entries(data[:end], since)), offset + end
+    entries = _entries(data[:end], since if offset else 0)
+    return [ev for ev in entries if ev["id"] > since], offset + end
 
 
 def fold(events):
@@ -196,7 +199,7 @@ def fold(events):
              "freeze": None}
     last = 0
     for ev in sorted(filter(_usable, events), key=lambda e: e["id"]):
-        if ev["id"] == last:
+        if not last < ev["id"] <= last + MAX_EVENT_GAP:
             continue   # an id counts once, the first line that has it
         last, now = ev["id"], ev.get("ts", 0)  # The latest board write wins, including after a clock correction.
         t, who = ev.get("type"), ident(ev.get("by", "?"), ev.get("as", ""))
@@ -403,8 +406,9 @@ def wait_for(tdir, user, label="", mode="me", since=None, timeout=540.0):
     w = Watch(tdir)  # before reading, so nothing slips in between
     try:
         events, off = read_events(tdir)
+        cursor = events[-1]["id"] if events else 0
         if since is None:
-            since = events[-1]["id"] if events else 0
+            since = cursor
         mine = tasks_by(events, user, label)
         deadline = time.monotonic() + timeout
         pending = [e for e in events if e["id"] > since]
@@ -417,7 +421,10 @@ def wait_for(tdir, user, label="", mode="me", since=None, timeout=540.0):
             if left <= 0:
                 return []
             w.wait(left)
-            pending, off = read_events(tdir, since, off)
+            new, off = read_events(tdir, cursor, off)
+            if new:
+                cursor = new[-1]["id"]
+            pending = [e for e in new if e["id"] > since]
     finally:
         w.close()
 

@@ -514,10 +514,12 @@ class AttemptTest(unittest.TestCase):
         self.assertEqual(folded["tasks"][1]["title"], "Build a page")
         self.assertEqual(attempts.current(folded["tasks"][1])["gen"], 1)
         with self.board.open("a") as f:
-            f.write(json.dumps(dict(id=2**53 - 1, type="msg")) + "\n")
-        self.assertEqual(self.post(type="msg")["id"], 2**53)
-        with self.assertRaises(ValueError):
-            self.post(type="task")
+            for n in (2**53 - 1, 2**53, 14):
+                f.write(json.dumps(dict(id=n, type="msg")) + "\n")
+        self.assertEqual([e["id"] for e in team.read_events(self.folder, 13)[0]], [14])
+        self.assertFalse(team.read_events(self.folder, 2**53 - 2)[0])
+        self.assertEqual(self.post(type="msg")["id"], 15)
+        self.assertEqual(self.post(type="task")["id"], 16)
 
     def test_reply_between_read_and_receipt_and_interrupted_print(self):
         self.start()
