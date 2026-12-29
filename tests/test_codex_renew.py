@@ -407,6 +407,9 @@ class Renewing(Fleet):
         self.assertEqual(self.net.put, [])                   # oakbox may be in a private group with one of them
         self.assertEqual(self.ash.box.account_groups("codex")["birchbox"]["waits"], ["oakbox"])
         self.assertEqual(self.ash.box.account_groups("codex")["ashbox"]["waits"], ["oakbox"])
+        r = self.ash.box.account_share("codex", "ashbox", "birchbox")       # "the same as this one", asked on it: it can't be sure either
+        self.assertFalse(r["ok"])
+        self.assertIn("oakbox has been off since the update", r["error"])
         self.oak.up = True
         for m in (self.birch, self.ash):
             m.box.account_tick()
