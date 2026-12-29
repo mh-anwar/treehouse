@@ -26,6 +26,7 @@ import threading
 import time
 import urllib.parse
 
+import sbcommon
 import sbteamattempt
 import sbteamchecks as checks
 import sbteamplan
@@ -249,7 +250,7 @@ def saw(repo, target, commit, members):
     """Remember that every one of these commits is on the target of the real remote. Only for who has just looked."""
     path, key = _seen_file(), _landing(repo, target, commit, members)
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path + ".lock", "w") as f:
+    with os.fdopen(sbcommon.open_lock(path + ".lock"), "w") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
         try:
             with open(path) as old:
