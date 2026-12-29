@@ -130,7 +130,7 @@ class Needs(unittest.TestCase):
     def test_an_answer_is_rebuilt_from_what_has_the_right_form(self):
         q = c.question(c.needs(project=SHOP, commit=SHA, tools=["node >=22"]), "claudeAgent", "claudeAgent", "m")
         good = World().said["oakbox"]
-        good["sign_ins"]["claudeAgent"].update(plan=plan(0.5, 5000), paused={"until": 5000, "at": 900})
+        good["sign_ins"]["claudeAgent"].update(plan=plan(0.5, 5000), paused={"until": 5000, "at": 900, "all": True})
         self.assertEqual(c.clean_answer(good, q, 1000)["sign_ins"], good["sign_ins"])
         for odd in (None, [], "x", {}, {"v": True}, {"v": 2}):
             self.assertIsNone(c.clean_answer(odd, q, 1000))
@@ -512,7 +512,7 @@ class Start(unittest.TestCase):
 
     def test_a_damaged_ledger_moves_nothing_and_stays_as_it_is(self):
         good = {"v": 1, "starts": [{"task": "t", "request": "", "to": "x", "id": "i", "call": "c", "state": "open", "sub": "", "model": "", "ts": 1.0,
-                                    "attempt": 1, "marked": True}]}
+                                    "attempt": 1, "marked": True, "block": True}]}
         for raw in ("", "{", "[]", "null", '{"v": 1}', '{"v": 2, "starts": []}', '{"v": 1, "starts": [1]}', '{"v": 1, "starts": [{"ts": 1}]}', "[" * 100000,
                     json.dumps(good).replace('"ts": 1.0', '"ts": NaN'), json.dumps(good).replace('"open"', '"odd"')):
             self.again()
@@ -520,8 +520,8 @@ class Start(unittest.TestCase):
             with open(self.book.path, "w") as f:
                 f.write(raw)
             w = World()
-            e, out = self.go(w)
-            self.assertEqual((e["to"], out), ("birchbox", None), raw[:50])
+            self.assertIn("can't be read", self.refused(w), raw[:50])
+            self.assertIn("without clientRequestId", self.refused(w, text="An ordinary task", clientRequestId="r1"))
             self.assertEqual(self.to(w, text="An ordinary task"), "oakbox")          # placed as it always was
             with open(self.book.path) as f:
                 self.assertEqual(f.read(), raw)
@@ -529,11 +529,58 @@ class Start(unittest.TestCase):
         os.utime(self.book.path, (old, old))                 # nothing it held would still count
         self.assertEqual(self.to(World(), text=block() + "b"), "oakbox")
 
-    def test_a_ledger_that_cant_be_written_moves_nothing(self):
-        w = World()
+    def test_a_start_that_cant_be_written_down_is_refused(self):
         with mock.patch.object(st.Ledger, "_save", side_effect=st.Damaged("full")):
-            e, out = self.go(w)
-        self.assertEqual((e["to"], out, [x["to"] for x in self.state["sent"]]), ("birchbox", None, ["birchbox"]))
+            self.refused(World())
+        self.assertEqual(self.state["sent"], [])
+
+    def test_a_start_that_was_confirmed_isnt_repeated_when_the_ledger_breaks(self):
+        w = World()
+        e, _ = self.go(w)
+        self.assertEqual(e["to"], "oakbox")
+        with open(self.book.path, "w") as f:
+            f.write("{")
+        for kw in ({}, {"transcript": self.answered("call1", "started", error=False)}, {"codex": True}):
+            self.refused(w, now=1300.0, **kw)
+
+    def refused(self, w, **kw):
+        e, out = self.go(w, **kw)
+        self.assertEqual((e["to"], (out or {}).get("permissionDecision")), ("", "deny"), e)
+        return out["permissionDecisionReason"]
+
+    def test_a_request_id_is_tracked_with_and_without_a_block(self):
+        for first, then in ((dict(text="Fix the cart"), {}), ({}, dict(text="Fix the cart")), (dict(text="Fix the cart"), dict(text="Fix the cart")),
+                            (dict(tool="create_threads", task=None, message=None, threads=[{"prompt": "a"}]), {})):
+            self.again()
+            w = World()
+            for d in ([w.data["oakbox"], w.data["elmbox"]] if "threads" in first else []):       # it can only start here
+                d.update(load1=30, load5=30)
+            e, out = self.go(w, clientRequestId="r1", **first)
+            self.assertIn("start", e)
+            self.assertIn(e["start"], json.dumps(out["updatedInput"]))
+            w.threads = {(e["to"], e["start"]): "t-9"}
+            self.held(w, "t-9", now=1300.0, clientRequestId="r1", **then)
+            self.assertTrue(self.to(w, now=1300.0, text=block(project=SHOP, attempt=2), clientRequestId="r1"))
+        self.again()                                         # different ids without a block are different wishes, as ever
+        self.assertTrue(self.to(World(), text="Fix the cart", clientRequestId="r1"))
+        self.assertTrue(self.to(World(), text="Fix the cart", clientRequestId="r2"))
+        self.assertTrue(self.to(World(), text="Fix the cart"))
+
+    def test_attempts_only_go_up(self):
+        no = failure("invalid_request")
+        w = World()
+        self.go(w)
+        self.go(w, text=block(project=SHOP, attempt=2))
+        self.assertTrue(self.to(w, text=block(project=SHOP, attempt=2), transcript=self.answered("call2", no)))
+        self.book.change(1000.0, lambda rows: rows.pop(0))         # the first one is over; the second was refused, its retry runs
+        self.book.change(1000.0, lambda rows: rows.pop())
+        self.assertTrue(self.to(w, text="Fix the cart", transcript=self.answered("call2", no)))
+        self.assertEqual([r["attempt"] for r in self.rows()], [2, 2])
+        w.threads = {(self.rows()[-1]["to"], self.rows()[-1]["id"]): "t-9"}
+        for text in (block(project=SHOP, attempt=2), block(project=SHOP), "Fix the cart"):
+            self.held(w, "attempt: 3", now=1300.0, text=text)
+        self.assertTrue(self.to(w, now=1300.0, text=block(project=SHOP, attempt=5)))
+        self.held(w, "attempt: 6", now=1301.0, text=block(project=SHOP, attempt=3))
 
     def test_what_isnt_settled_is_never_pushed_out_and_a_day_ends_it(self):
         w = World()
@@ -554,11 +601,12 @@ class Start(unittest.TestCase):
         rnd = random.Random(7)
         for _ in range(150):
             self.again()
-            w, now, running, last, attempt = World(), 1000.0, 0, None, 1
+            w, now, running, last, attempt, block_seen = World(), 1000.0, 0, None, 1, False
             for _ in range(8):
                 w.mute = {n for n in w.boxes if rnd.random() < 0.25}
-                text = rnd.choice([block(project=SHOP, attempt=attempt), "Fix the cart"]) if last else block(project=SHOP, attempt=attempt)
-                inp = {"clientRequestId": "r"} if rnd.random() < 0.4 else {}
+                text = rnd.choice([block(project=SHOP, attempt=attempt), "Fix the cart"])
+                block_seen = block_seen or "needs" in text
+                inp = {"clientRequestId": "r"} if not block_seen or rnd.random() < 0.4 else {}       # with neither it would be another wish
                 e, out = self.go(w, now=now, text=text, transcript=last, codex=rnd.random() < 0.3, **inp)
                 self.assertLess(running if e["to"] else 0, 1, "a second one started")
                 if e["to"]:
@@ -605,6 +653,62 @@ class Start(unittest.TestCase):
             signs = {"x": {"s": sign_in(allowance="a" * 16, worked=worked)}, "y": {"s": sign_in(allowance="a" * 16, paused={"until": 5000, "at": 900})}}
             got = c.shared(signs, {}, "x", 1000)
             self.assertEqual({got[("x", "s")]["paused"], got[("y", "s")]["paused"]}, {want}, worked)
+
+    def test_a_pause_is_remembered_while_its_machine_is_silent_or_busy(self):
+        def world(**paused):
+            w = World()
+            for n, a in (("birchbox", "b" * 16), ("oakbox", "a" * 16), ("elmbox", "a" * 16)):
+                w.said[n]["sign_ins"]["claudeAgent"]["allowance"] = a
+            w.said["elmbox"]["sign_ins"]["claudeAgent"]["paused"] = paused or None
+            return w
+        for quiet in ("silent", "busy", "gone"):
+            for scope, model, to in ((True, "m", "birchbox"), (False, "m", "oakbox"), (False, "big-model", "birchbox")):
+                self.again()
+                self.assertEqual(self.to(world(until=5000, at=900, all=scope), text=block() + "a"), "birchbox")
+                w = world()
+                if quiet == "silent":
+                    w.mute = {"elmbox"}
+                elif quiet == "busy":
+                    w.data["elmbox"].update(load1=40, load5=40)
+                else:
+                    w.data["elmbox"] = None
+                self.assertEqual(self.to(w, now=2000.0, text=block() + "b", target={"model": model}), to, (quiet, scope, model))
+                self.assertEqual(self.to(w, now=5001.0, text=block() + "c", target={"model": model}), "oakbox")       # over
+        self.again()
+        self.to(world(until=5000, at=900), text=block() + "a")
+        w = world()                                          # newer proof: it worked there since
+        w.mute = {"elmbox"}
+        w.said["oakbox"]["sign_ins"]["claudeAgent"]["worked"] = 950
+        self.assertEqual(self.to(w, now=1700.0, text=block() + "b"), "oakbox")
+
+    def test_a_pause_a_machine_reported_in_the_background_counts_too(self):
+        w = World()
+        for n, a in (("birchbox", "b" * 16), ("oakbox", "a" * 16)):
+            w.said[n]["sign_ins"]["claudeAgent"]["allowance"] = a
+        w.data["elmbox"] = None
+        w.info["elmbox"]["paused"] = [{"sign_in": "x", "allowance": "a" * 16, "scope": "account", "for": "", "until": 5000, "at": 900}, 7]
+        self.assertEqual(self.to(w), "birchbox")
+
+    def test_a_sign_in_named_in_the_block_is_binding(self):
+        """Also on this machine, and also when the task has to stay here."""
+        import sbrouterusage
+        w = World(cfg={"ROUTER": "1"})
+        w.th["model"] = {"instanceId": "work", "model": "big-model"}
+        w.logins = lambda: {"work": "claudeAgent", "spare": "claudeAgent"}
+        subs = {}
+        for d in w.said.values():
+            d["sign_ins"] = {"work": sign_in(plan=plan(0.2, 90000), allowance="a" * 16), "spare": sign_in(plan=plan(1.0, 90000), allowance="b" * 16)}
+        for sid, left in (("work", 0.2), ("spare", 1.0)):
+            subs[sid] = {"id": sid, "driver": "claudeAgent", "billing": "subscription", "windows": [
+                {"kind": "week", "left": left, "resets_at": 90000, "read_at": 990}]}
+        sbrouterusage.save_state(w.home, {"subs": subs})
+        with mock.patch.object(p, "ready_logins", return_value={"work": "claudeAgent", "spare": "claudeAgent"}):
+            for text, sid in ((block(), "spare"), (block(provider="work"), None), (block(provider="claude"), "spare")):
+                for stays in ("", " Run it on this machine"):
+                    self.again()
+                    _, out = self.go(w, text=text + stays)
+                    want = None if stays and "provider" in text else sid
+                    self.assertEqual((out["updatedInput"].get("target") or {}).get("providerInstanceId"), want, (text, stays))
 
     def test_two_machines_on_one_plan_and_a_third_on_another_while_it_is_used_up(self):
         """Hosts on allowance A are out, the one on B fills up, and commands run everywhere all the while."""

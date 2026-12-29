@@ -37,6 +37,7 @@ TOOL_RE = re.compile(r"([A-Za-z0-9][A-Za-z0-9_.+-]{0,40})(?:\s+(.*)|((?:[<>=]).*
 PROGRAM_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,40}")     # a plain name, never a path
 ID_RE = re.compile(r"[\w.:@-]{1,200}")
 DEST_RE = re.compile(r"(?!-)[A-Za-z0-9._@-]{1,100}")            # user@machine, as sbmulti.ssh_dest takes it
+HASH_RE = re.compile("[0-9a-f]{16}")                            # sbpause.allowance
 VERSION_RE = re.compile(r"\d{1,9}(?:\.\d{1,9}){0,5}")
 SPEC_RE = re.compile(r"(>=|<=|==|=|>|<)?\s*v?(\d+(?:\.\d+)*)")
 START_RE = re.compile(r"th-[0-9a-f]{16}")       # lib/sbstarts.py
@@ -177,14 +178,14 @@ def clean_sign_in(d, now):
     if not isinstance(d, dict) or not isinstance(d.get("driver"), str) or d["driver"] not in PROGRAMS:
         return None
     out = {"driver": d["driver"], "billing": d["billing"] if d.get("billing") in ("subscription", "proxy", "api_key") else "unknown",
-           "never": d.get("never") is not False, "allowance": word(d.get("allowance"), re.compile("[0-9a-f]{16}")),
+           "never": d.get("never") is not False, "allowance": word(d.get("allowance"), HASH_RE),
            "worked": number(d.get("worked"), 0, now + 60) or 0, "seen": None, "paused": None, "plan": None}
     seen = d.get("seen")
     if isinstance(seen, dict) and number(seen.get("at"), 1, now + 60) and type(seen.get("ok")) is bool:
         out["seen"] = {"at": seen["at"], "ok": seen["ok"], "offers": seen["offers"] if type(seen.get("offers")) is bool else None}
     p = d.get("paused")
     if isinstance(p, dict) and number(p.get("until"), 1, now + 400 * 86400) and number(p.get("at"), 0, now + 60) is not None:
-        out["paused"] = {"until": p["until"], "at": p["at"]}
+        out["paused"] = {"until": p["until"], "at": p["at"], "all": p.get("all") is not False}      # for every model, unless it says otherwise
     plan = d.get("plan")
     if isinstance(plan, dict) and isinstance(plan.get("windows"), list) and len(plan["windows"]) <= 8:
         wins = [{k: w.get(k) for k in ("kind", "left", "resets_at", "read_at", "size") if w.get(k) is not None} for w in plan["windows"] if isinstance(w, dict)]
@@ -288,13 +289,36 @@ def same_allowance(a, b, now):
     the same resets, else the same name (sign-ins are copied under it). Always asked about two, never passed on: what may be the same
     as two known allowances doesn't make those two one."""
     (sa, x), (sb, y) = a, b
-    if x["driver"] != y["driver"]:
-        return ""
     if x["allowance"] and y["allowance"]:
         return "yes" if x["allowance"] == y["allowance"] else ""
+    if x["driver"] != y["driver"]:
+        return ""
     wa, wb = live_windows(x, now), live_windows(y, now)
     both = wa.keys() & wb.keys()
     return "maybe" if (all(abs(wa[k] - wb[k]) <= SAME_RESET for k in both) if both else sa == sb) else ""
+
+
+def only_paused(driver, allowance, until, at):
+    """A sign-in of which only a pause is known."""
+    return {"driver": driver, "billing": "unknown", "never": False, "allowance": allowance, "worked": 0, "seen": None, "plan": None,
+            "paused": {"until": until, "at": at}}
+
+
+def hear(kept, signs, model, now):
+    """What to remember about used-up allowances: [{"machine", "sid", "driver", "allowance", "model" ("" for every one), "until", "at"}]. A machine that
+    answers replaces what it said before; one that is silent or busy takes nothing back. A pause goes when its time is over."""
+    out = [e for e in kept if isinstance(e, dict) and all(isinstance(e.get(k), str) for k in ("machine", "sid", "driver", "allowance", "model"))
+           and number(e.get("until"), now) and number(e.get("at")) is not None and not (
+               e["sid"] in signs.get(e["machine"], {}) and e["model"] in ("", model))] if isinstance(kept, list) else []
+    for n, mine in signs.items():
+        for sid, x in mine.items():
+            p, r = x["paused"], x["plan"] or {}
+            stops = [(p["until"], p["at"], "" if p["all"] else model)] if p else []
+            if r.get("refused") in ("out", "short"):
+                stops.append((r["until"], now, model))
+            out += [{"machine": n, "sid": sid, "driver": x["driver"], "allowance": x["allowance"], "model": m, "until": until, "at": at}
+                    for until, at, m in stops if until > now]
+    return out[-500:]
 
 
 def shared(signs, sent, here, now):

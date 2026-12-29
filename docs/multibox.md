@@ -459,25 +459,27 @@ each machine's reasons; the same call again starts here.
 *One allowance counts once.* Two sign-ins on different machines are one allowance when their ids agree (a hash, `sbpause.allowance`), and two
 when they differ. Where one has no id it is a guess: the same reset times, else the same name. Sign-ins are always compared two by two, so an
 unnamed one that may be the same as two known ones doesn't join those. Each sees the agents, starts, refusals and pauses of all that may be
-its own. A pause ends early only when the same allowance worked after it. A nearly used up plan is taken only when no other is left. With the
-router on, another sign-in of the same company may take the task, never one other than the caller named.
+its own. A pause ends early only when the same allowance worked after it, and is remembered while the machine that reported it is silent or busy. A nearly used up plan is taken only when no other is left. With the
+router on, another sign-in of the same company may take the task, never one other than the call or the block names (`provider:` with a sign-in's own name).
 
 *At the start.* Answers are kept for 10 minutes. One that refused is asked again at the next start, and the chosen machine right before its
 start, this one too, unless it answered within 15 seconds. When it refuses then, or doesn't answer, one other is tried, then none. A
 machine without room, or one that refused this very start, gets nothing.
 
-*Never twice* (lib/sbstarts.py). Every start of such a task goes into a ledger (`~/.sharedbox/route-starts.json`) at one place, under its lock,
-right before the hook answers: moved, kept here, sent to a machine the caller chose, or insisted on. The new session's text carries the start's
-id. The same task again, with or without its block, with another title, model or machine, or by another start method, is held until it is known
-what became of the first:
+*Never twice* (lib/sbstarts.py). A call with a block or a `clientRequestId` is reserved in a ledger (`~/.sharedbox/route-starts.json`), and there is
+one way to that: `reserve` in lib/sbplace.py, under the ledger's lock, as the last thing before the hook answers, wherever the start goes:
+moved, kept here, sent to a machine the caller chose, or insisted on. Without the reservation it is refused, also when time runs out, something
+fails, or the ledger can't be read or written. The new session's text carries the start's id. The same work is the same session with the same
+request id, or with the same text when one of the two calls had a block; another title, model, machine or start method doesn't make it other work.
+It is held until it is known what became of the first:
 - T3 said in the transcript that it started: the same request id is held, one more without it is a wish.
 - T3 refused it in its own form, with a code it only uses before it starts anything: one other machine is tried.
 - Anything else, a cut-off transcript or none (Codex) included: the first machine is asked for a thread with that id. There is one: the
   call is refused and names it. It can't be told, or the start is less than two minutes old: refused until it is known.
 
-A line `attempt: 2` in the block is always a way on, and a start counts for a day. When the ledger can't be read or written, a task with a block
-starts where the call was made and nothing is moved; the file stays as it is for a day. When the hook runs out of time, the call runs as it was
-and the ledger says so, except while it isn't known what became of an earlier start: then it is refused.
+Every refusal says how to go on. A higher `attempt: 2` in the block is a new wish; attempts of one piece of work only go up, and a call without a
+block belongs to the last one. A call with neither block nor request id is never held, unless it repeats the text of one that had a block: that is
+also the way on when the ledger can't be read. A start counts for a day, and a damaged ledger is left as it is for a day.
 Limits: T3 offers no way to withdraw a request, so one that arrives more than two minutes after it was sent, once another start was allowed, would
 still run. A thread launched without a first message can't say what it needs. `create_threads` ignores the block; the launches it is turned into
 don't.

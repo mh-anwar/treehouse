@@ -1,18 +1,18 @@
-"""The ledger of starts: a task that says what it needs starts once (lib/sbplace.py place()).
+"""The ledger of starts: a call that carries a request id, or says what its task needs, starts once (lib/sbplace.py place()).
 
-Every start of such a task is written here, wherever it goes: moved, kept here, insisted on, or started here because the hook ran out of
-time. The same task again, with or without its block, is first held against it. What counts as the same: the same session and text
-(spaces and the block aside) or the same request id. Another model, title or machine doesn't make it another task; a line
-"attempt: 2" in the block does.
+There is one way to such a start: add(), under the lock, as the last thing before the hook answers. Without it nothing starts: a hook that
+runs out of time or can't trust the ledger refuses the call. The same work is the same session with the same request id, or with the same
+text (spaces and the block aside) when one of the two has a block. Another model, title or machine doesn't make it other work. A higher
+"attempt: 2" in the block does, and the attempts of one piece of work only go up: a call without a block belongs to the last one.
 
 What became of an earlier start is known only by
   its result in the agent's transcript, when T3 says it started
   T3's own refusal, word for word in the form T3 gives it, with a code that T3 only uses before it starts anything (refusal())
   the machine it went to, asked for the thread whose first message has this start's id
 Everything else, a cut-off transcript included, is unclear, and nothing else starts until it is known. A start stays in the ledger for a
-day. "attempt: 2" is always a way on.
+day. There is always a way on, and every refusal says it: a higher attempt, or a call with neither id nor block, which is never tracked.
 
-The file is written whole, under a lock. One that can't be read is left as it is, and Damaged is raised: then nothing is moved.
+The file is written whole, under a lock. One that can't be read is left as it is, and Damaged is raised.
 Stdlib only.
 """
 
@@ -28,13 +28,21 @@ import time
 
 FILE_REL = os.path.join(".sharedbox", "route-starts.json")
 KEEP = 86400             # both how long a start counts and how long a damaged ledger is respected
-MOST = 3000              # more unsettled starts than this in a day is no ledger any more
+MOST = 10000             # more unsettled starts than this in a day is no ledger any more
 SETTLE = 120             # a start that isn't on its machine this long after it was sent isn't on its way any more
 TRIES_FOR = 1800         # a refusal counts against another try for this long
 STATES = ("open", "started", "refused")
 TEXTS = ("task", "request", "to", "id", "call", "state", "sub", "model")
 BEFORE_ANYTHING = ("model_unavailable", "invalid_request", "target_required", "capability_denied", "runtime_mode_escalation_denied",
                    "interaction_mode_escalation_denied", "thread_credential_required")
+
+
+PLAIN = ("Look in T3 for its thread. If it isn't running, make the call without clientRequestId and without a treehouse-needs block: then it "
+         "starts like any other.")
+NO_TIME = ("there was no time to make sure that it runs only once",
+           f"treehouse: there was no time to make sure that this runs only once, so nothing was started. Make the same call again. {PLAIN}")
+NO_LEDGER = ("what started before can't be read",
+             f"treehouse: the record of earlier starts can't be read, so it isn't known if this already runs, and nothing was started. {PLAIN}")
 
 
 class Damaged(Exception):
@@ -56,10 +64,15 @@ def request_key(session, rid):
     return _hash("request", session, str(rid)) if rid else ""
 
 
-def matching(rows, tasks, request, attempt):
-    """The starts of the same work, oldest first. attempt None: a task without a block, which may be any of them."""
-    return sorted((e for e in rows if attempt in (None, e["attempt"]) and (e["task"] in tasks or request and e["request"] == request)),
-                  key=lambda e: e["ts"])
+def same(rows, work):
+    """Every start of this work, oldest first. work: {"tasks", "request", "attempt" (None without a block), "block"}."""
+    return sorted((e for e in rows if work["request"] and e["request"] == work["request"]
+                   or e["task"] in work["tasks"] and (work["block"] or e["block"])), key=lambda e: e["ts"])
+
+
+def against(rows, work):
+    """Those that stand in its way: not the ones before a higher attempt."""
+    return [e for e in same(rows, work) if e["attempt"] >= (work["attempt"] or 0)]
 
 
 def new_id():
@@ -101,7 +114,8 @@ def _alive(e, now):
 
 def _good(e):
     return isinstance(e, dict) and all(isinstance(e.get(k), str) and len(e[k]) <= 300 for k in TEXTS) and e["state"] in STATES \
-        and type(e.get("ts")) in (int, float) and math.isfinite(e["ts"]) and type(e.get("attempt")) is int and type(e.get("marked")) is bool
+        and type(e.get("ts")) in (int, float) and math.isfinite(e["ts"]) and type(e.get("attempt")) is int \
+        and type(e.get("marked")) is bool and type(e.get("block")) is bool
 
 
 class Ledger:
@@ -175,14 +189,19 @@ class Ledger:
 
 # ---------- what became of it ----------
 
-def settle(rows, request, now, ended, ask):
+def way_on(rows, work):
+    on = max((e["attempt"] for e in same(rows, work)), default=1) + 1
+    return (f"To start it once more on purpose, put a treehouse-needs block with the line \"attempt: {on}\" in the task"
+            + (", and give the call another clientRequestId." if work["request"] else "."))
+
+
+def settle(rows, work, now, ended, ask):
     """What became of the earlier starts of this work: {"seen": ids that are settled, "refused": rows that certainly didn't start,
-    lately and since the last that did, "marks": {id: state}, "held": (why, text) when nothing may start now}.
+    lately and since the last that did, "marks": {id: state}, "held": (why, text) when nothing may start now}. rows: the whole ledger.
     ended(row): result() of its call. ask(row): the thread it became on its machine, "" for none, None when that can't be told."""
     out = {"seen": set(), "refused": [], "marks": {}, "held": None}
-    on = max((e["attempt"] for e in rows), default=1) + 1
-    more = f"To start it once more on purpose, put a treehouse-needs block with the line \"attempt: {on}\" in the task."
-    for e in rows:
+    more, request = way_on(rows, work), work["request"]
+    for e in against(rows, work):
         where = e["to"] or "another machine"
         end = e["state"] if e["state"] != "open" else ended(e)
         if end == "started":
@@ -213,15 +232,14 @@ def settle(rows, request, now, ended, ask):
     return out
 
 
-def mark(rows, marks):
+def add(rows, work, settled, start):
+    """Reserve one start, under the lock: "" when it may go ahead, else the text that refuses it. settled: settle()'s answer; a start it
+    didn't see is another call's, which was first. start: "to", "id", "ts", "call", "marked", "sub", "model"."""
     for e in rows:
-        if e["id"] in marks:
-            e["state"] = marks[e["id"]]
-
-
-def add(rows, tasks, request, attempt, seen, row):
-    """Write a start down, unless one that nobody looked at yet is there: then somebody else was first. Returns whether it may start."""
-    if any(e["id"] not in seen and e["state"] != "refused" for e in matching(rows, tasks, request, attempt)):
-        return False
-    rows.append(row)
-    return True
+        e["state"] = settled["marks"].get(e["id"], e["state"])
+    if any(e["id"] not in settled["seen"] and e["state"] != "refused" for e in against(rows, work)):
+        return f"treehouse: the same work was started a moment ago by another call. Follow that one. {way_on(rows, work)}"
+    before = same(rows, work)       # the attempt only goes up, and work that had a block is still known by its text without one
+    rows.append({**start, "task": work["tasks"][0] if work["tasks"] else "", "request": work["request"], "state": "open",
+                 "block": work["block"] or any(e["block"] for e in before), "attempt": max([work["attempt"] or 1, *(e["attempt"] for e in before)])})
+    return ""
