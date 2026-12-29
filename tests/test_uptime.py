@@ -44,6 +44,20 @@ class PublicAvailability(unittest.TestCase):
             self.assertIsNone(up.public_sample(cfg, run))
         run.assert_not_called()
 
+    def test_independent_observer_checks_both_routes_without_hosting_the_site(self):
+        cfg = {"PUBLIC_UPTIME": "https://house.example.org/_box/healthz",
+               "PUBLIC_UPTIME_TEAM": "oak.cloudflareaccess.com"}
+        target = up.public_target(cfg)
+        self.assertEqual(target, up.public_target(self.cfg))
+        get = mock.Mock(side_effect=[self.login, (405, "", b"This address only takes messages from GitHub.")])
+        self.assertEqual(up.public_probe(target, get), {"entry": "login", "gate": "ok"})
+        self.assertEqual(get.call_args_list, [mock.call("house.example.org", "/_box/healthz"),
+                                              mock.call("house.example.org", "/_hook/github")])
+        for invalid in ("oak.example.com", "oak.cloudflareaccess.com/other", "https://oak.cloudflareaccess.com"):
+            self.assertIsNone(up.public_target(dict(cfg, PUBLIC_UPTIME_TEAM=invalid)))
+        for value in ("on", "off", "https://house.example.org/healthz"):
+            self.assertIsNone(up.public_target(dict(cfg, PUBLIC_UPTIME=value)))
+
     def test_access_login_and_down_tunnel_are_distinct(self):
         target = up.public_target(self.cfg)
         get = mock.Mock(side_effect=[self.login, (502, "", b"error")])

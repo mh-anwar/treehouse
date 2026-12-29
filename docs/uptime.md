@@ -13,6 +13,11 @@ with an independent network connection if possible. The setting stays local to t
 
 - For the installed Cloudflare site set `PUBLIC_UPTIME=on` alongside its existing `PUBLIC_MODE=cloudflare`,
   `PUBLIC_URL` and `CF_TEAM_DOMAIN`. The observer checks `/_box/healthz` and the public tunnel separately.
+- To check the same Cloudflare site from a second machine, set
+  `PUBLIC_UPTIME=https://house.example.org/_box/healthz` and
+  `PUBLIC_UPTIME_TEAM=oak.cloudflareaccess.com` on that machine. Replace both public names.
+  Leave the observer’s site settings alone. It needs no tunnel token, account or signing key.
+  Its results stay on that machine. Give it a working alert route that survives loss of the hub.
 - For another HTTPS proxy set `PUBLIC_UPTIME=https://house.example.org/healthz` or use
   `https://house.example.org/_box/healthz` for the gate route. Replace the example host with the
   site's public DNS name. This checks only the chosen route.

@@ -211,6 +211,7 @@ DEFAULTS = {
     # public front door (sharedbox-gate behind Cloudflare Tunnel + Access); empty PUBLIC_URL = off
     "PUBLIC_URL": "",
     "PUBLIC_UPTIME": "off",
+    "PUBLIC_UPTIME_TEAM": "",
     "GATE_PORT": "8091",
     # where friends' T3 Code listens, as seen from the gate: "tailscale" = this box's Tailscale IPv4
     # (that's what `box t3` binds T3 to), or an explicit address

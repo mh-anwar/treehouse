@@ -82,8 +82,8 @@ STATES = {"ok": True, "login": True, "down": False, "unknown": None}
 def public_target(cfg):
     """Opt in to the installed public site, or a reverse proxy serving an existing health route."""
     setting = str(cfg.get("PUBLIC_UPTIME") or "").strip()
-    cloud = setting.lower() == "on"
-    if cloud:
+    installed = setting.lower() == "on"
+    if installed:
         if str(cfg.get("PUBLIC_MODE") or "").strip().lower() != "cloudflare":
             return None
         setting = str(cfg.get("PUBLIC_URL") or "").strip()
@@ -93,8 +93,14 @@ def public_target(cfg):
     host = match[1]
     if len(host) > 253 or not re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", host):
         return None
+    team = str(cfg.get("CF_TEAM_DOMAIN" if installed else "PUBLIC_UPTIME_TEAM") or "").strip().lower()
+    if not installed and team:
+        # An independent observer needs only the two public names. It never enables the gate.
+        if match[2] != "/_box/healthz" or not re.fullmatch(
+                r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.cloudflareaccess\.com", team):
+            return None
+    cloud = installed or bool(team)
     path = "/_box/healthz" if cloud or match[2] == "/_box/healthz" else "/healthz"
-    team = str(cfg.get("CF_TEAM_DOMAIN") or "").strip().lower() if cloud else ""
     key = hashlib.sha256(f"{host} {path} {cloud} {team}".encode()).hexdigest()[:16]
     return {"host": host, "path": path, "team": team, "cloud": cloud, "key": key}
 
