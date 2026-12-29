@@ -179,6 +179,15 @@ class Plan(unittest.TestCase):
         self.assertEqual(sc.plan(self.inc(a=now), old, now), "a")  # came back after a week
         self.assertIsNone(sc.plan(self.inc(a=now - week - 20), old, now))  # not seen since its run: done
 
+    def test_a_reviewed_crash_stays_done_after_the_main_role_moves(self):
+        """The new main machine's state has no run for a crash the old one reviewed; its report.md says it's done.
+        A crash after that report is sent again."""
+        now = self.NOW
+        done = {"a": {"last_seen_ts": now - 86400, "report_ts": now - 86000}}
+        self.assertIsNone(sc.plan(done, {}, now))
+        self.assertEqual(sc.plan({"a": dict(done["a"], last_seen_ts=now - 60)}, {}, now), "a")  # crashed again
+        self.assertEqual(sc.plan({"a": {"last_seen_ts": now - 60, "report_ts": 0}}, {}, now), "a")  # no report yet
+
     def test_same_crash_on_two_machines_is_one_incident(self):
         def copy(host, first, last, count, tb):
             return sc.render({"schema": 1, "service": "box", "host": host, "first_seen": first, "last_seen": last,
