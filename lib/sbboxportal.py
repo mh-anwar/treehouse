@@ -34,7 +34,7 @@ from sbboxaccounts import (
     claude_token_info, gh_finish, login_account, mark_setup_done, portal_logged_in, portal_login_code,
     portal_login_start, portal_login_wait, portal_logout, save_claude_token, set_account_group, set_claude_group,
     t3_json)
-from sbboxfed import PEER_LOGINS, portal_peer_code, portal_peer_login, portal_peer_logout, t3_env_id, t3_links_view
+from sbboxfed import PEER_LOGINS, link_label, portal_peer_code, portal_peer_login, portal_peer_logout, t3_env_id, t3_links_view
 from sbboxcrash import crash_list
 from sbboxproblems import PORTAL_PROBLEMS
 
@@ -498,7 +498,8 @@ def cmd_portal(a):
         elif a.action == "shared-logs":
             out = portal_shared_logs(a.key)
         elif a.action in ("t3-start", "t3-pair"):
-            out = portal_t3(a.action == "t3-pair", app=a.key == "app")
+            peer = str(a.key or "").removeprefix("from-") if str(a.key or "").startswith("from-") else ""   # another machine links itself
+            out = portal_t3(a.action == "t3-pair", app=a.key == "app", label=link_label(peer) if sb.BOX_NAME_RE.fullmatch(peer) else None)
         elif a.action == "t3-app-here":  # another machine's t3_app_fleet asking (JSON on stdin: email, ts_id, login)
             try:
                 ident = json.loads(sys.stdin.read(4096) or "{}")

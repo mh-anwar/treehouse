@@ -19,7 +19,8 @@ from sbwebhtml import (
     CHECK, NO_SLOT, Slot, archive_text, ask, card_head, display_names, limits_text, link_btn, notice, owner_link,
     page, plural, portal_btn, safe_url, size)
 from sbwebevents import events_section
-from sbwebmachines import machine_problems, machines_tab, power_confirm_card, power_unconfirmed_card
+from sbwebmachines import (
+    machine_added_card, machine_problems, machine_remove_card, machines_tab, power_confirm_card, power_unconfirmed_card)
 from sbwebusage import activity_section, you_strip
 import sbwebhistory
 from sbwebservers import (
@@ -165,6 +166,7 @@ VIEW_PLACE = {"running-ctl": ("servers", "running"), "serve-ctl": ("servers", "s
               "backup-password": ("home", "needs"),
               "friend": ("people", "friends"), "invite-revoke": ("people", "invite"),
               "telegram-setup": ("settings", "telegram-setup"), "request-update": ("settings", "update"),
+              **{"machine-" + op: ("machines", "machines") for op in ("add", "cancel", "remove-ask", "remove")},
               "power": ("machines", "machines"), "power-ask": ("machines", "machines"),
               "janitor-item": ("servers", "cleanup"), "janitor": ("settings", "cleanup-settings")}
 CARD_RE = re.compile(r"[a-z][a-z-]{0,30}")
@@ -221,6 +223,10 @@ def result_html(res, btn, tok, base):
         return peer_card(res, tok, base)
     if view == "power-ask" and res.get("ok"):
         return power_confirm_card(res, btn)
+    if view == "machine-add" and res.get("ok"):
+        return machine_added_card(res)
+    if view == "machine-remove-ask" and res.get("ok"):
+        return machine_remove_card(res, btn)
     if view == "power" and res.get("unconfirmed"):
         return power_unconfirmed_card(res, btn)
     return portal_result(res, btn, base)
@@ -851,7 +857,7 @@ def portal_result(res, btn, base=""):
         return notice(e(sb.printable(str(res.get("message") or "Done."))[:300]), "busy" if res.get("_busy") else "ok")
     if view in ("hackathon", "msg", "where", "telegram", "telegram-setup", "restore", "team", "ai-account",
                 "serve-set", "running-any", "serve-describe", "shared-describe", "running-ok", "project-keep",
-                "issues", "friend", "invite-revoke", "janitor", "janitor-item"):
+                "issues", "friend", "invite-revoke", "janitor", "janitor-item", "machine-cancel", "machine-remove"):
         return notice(e(sb.printable(str(res.get("message") or "Done."))[:300]))
     if view.endswith("-ctl") or view == "request-update":
         msg = res.get("message") or f"{res.get('key', '')}: done"

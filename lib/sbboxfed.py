@@ -132,7 +132,8 @@ def fed_link_t3(peer, ip, st, notes, me, force):
             return []
     envs, ok = t3_links(), True
     if sbfed.link_due(envs, url, now):
-        pr = fed_remote_json(peer, "box _portal t3-pair", timeout=240)
+        # its name on the session there says which machine opened it, so it can be ended when this machine is removed
+        pr = fed_remote_json(peer, "box _portal t3-pair" + (f" from-{me}" if sb.BOX_NAME_RE.fullmatch(me or "") else ""), timeout=240)
         tok = sbfed.pair_token(pr.get("pair_url", ""))
         if tok:
             r = subprocess.run(sbfed.link_argv(url, tok), env=user_env(), capture_output=True, text=True,
@@ -298,6 +299,42 @@ def portal_peer_logout(key, box):
     return r if r.get("ok") else {"ok": False, "error": str(r.get("error") or f"{box} didn't answer.")[:300]}
 
 
+def link_label(machine):
+    return f"{machine} (linked machine)"
+
+
+def fed_forget_peer(name, ip):
+    """A machine left the linked ones: this account's T3 forgets its link to it, and the sessions it opened here end. ok: False
+    when T3 couldn't be asked (fed-sync tries again)."""
+    import sbconnect
+    for path, part in ((FED_STATE, "peers"), (T3_LINKS, "")):
+        st = sb.read_json(path, {}) or {}
+        d = st.get(part) if part else st
+        if isinstance(d, dict) and d.pop(name, None) is not None:
+            sb.write_json(path, st, mode=0o600)
+    db = os.path.join(os.environ.get("T3CODE_HOME") or os.path.join(HOME, ".t3"), "userdata", "statev2.sqlite")
+    if not shutil.which("t3") or not os.path.exists(db):
+        return {"ok": True, "ended": 0}
+
+    def t3(*args):
+        r = subprocess.run(["t3", *args], env=user_env(), capture_output=True, text=True, timeout=60)
+        return r.stdout if r.returncode == 0 else None
+    try:
+        envs, sessions = (json.loads(t3(*a) or "null") for a in (("environment", "list", "--json"), ("auth", "session", "list", "--json")))
+        if not isinstance(envs, list) or not isinstance(sessions, list):
+            return {"ok": False, "error": "T3 didn't answer"}
+        hosts = {ip, ts_dns_name(ip) if ip else ""} - {""}
+        old = [str(e.get("environmentId")) for e in envs if isinstance(e, dict)
+               and any(sbconnect.url_host(u) in hosts for u in e.get("urls") or [])]
+        opened = [str(s.get("sessionId")) for s in sessions if isinstance(s, dict) and isinstance(s.get("client"), dict)
+                  and (s["client"].get("label") == link_label(name)
+                       or ip and str(s["client"].get("ipAddress") or "").removeprefix("::ffff:") == ip)]
+        ok = all([t3("environment", "unlink", x) is not None for x in old] + [t3("auth", "session", "revoke", x) is not None for x in opened])
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return {"ok": False, "error": "T3 didn't answer"}
+    return {"ok": ok, "ended": len(opened), "unlinked": len(old)}
+
+
 def cmd_fed_user(a):
     import sbfed
     try:
@@ -352,6 +389,12 @@ def cmd_fed_user(a):
                 peers[peer] = {**{k: was[k] for k in ("account_groups", "claude_group", "claude_own") if k in was}, **v}
         if not req.get("only_t3") or req.get("note"):
             sb.write_json(FED_STATE, {"ts": int(time.time()), "self": req.get("self"), "peers": peers}, mode=0o600)
-        print(json.dumps({"ok": True, "notes": notes, "away": sorted(p for p, v in peers.items() if not v.get("ssh"))}))
+        links = sb.read_json(T3_LINKS, {}) or {}
+        failed = {p: str(links[p].get("why") or "")[:200] for p in peers if isinstance(links.get(p), dict) and links[p].get("fails")}
+        print(json.dumps({"ok": True, "notes": notes, "away": sorted(p for p, v in peers.items() if not v.get("ssh")), "t3_failed": failed}))
+    elif a.action == "forget":
+        name, ip = str(req.get("name") or ""), str(req.get("ip") or "")
+        print(json.dumps(fed_forget_peer(name, ip) if sb.BOX_NAME_RE.fullmatch(name) and (not ip or sb.BOX_IP_RE.fullmatch(ip)) else
+                         {"ok": False, "error": "bad request"}))
     else:
         print(json.dumps({"ok": False, "error": "unknown action"}))

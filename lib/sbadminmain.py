@@ -278,6 +278,12 @@ def take_status(chk, pub):
     return {}
 
 
+def joining_known(to, name):
+    """Has `to` taken over that `name` is linked now (its roster's links), or doesn't it say (an older version)?"""
+    doc = fed_state()["docs"].get(to) or {}
+    return to == name or not isinstance(doc.get("links"), dict) or name in doc["links"]
+
+
 def handover_not_ready(cfg, me, to):
     """Why this machine can't start handing the main role to `to` now ("" = it can). --force skips none of it."""
     boxes = sb.boxes(cfg)
@@ -299,6 +305,13 @@ def handover_not_ready(cfg, me, to):
                 "minutes); see box machines. If that machine is gone for good: box machines main --abandon.")
     if taking_over(hs):
         return "This machine is still settling the hand-over it took. Try again in a few minutes."
+    joins = sb.read_json(os.path.join(sb.STATE_DIR, "fed", "joins.json"), {}) or {}     # lib/sbadminjoin.py
+    now = time.time()
+    for name, j in sorted(joins.items()):      # its code names this machine: it couldn't join the new main one with it
+        if j.get("state") == "recording" or j.get("state") == "open" and float(j.get("expires") or 0) > now:
+            return f"{name} is being added right now. Wait until it has joined, or cancel that first: box machines cancel {name}"
+        if j.get("state") == "recorded" and not joining_known(to, name):
+            return f"{to} doesn't know {name} yet, which joined a moment ago. Try again in a few minutes."
     for w in handover_abandoned():  # it may be a main machine: a second hand-over would make two
         return (f"{w.get('to')} hasn't answered yet about the hand-over given up here, and it may have taken over. "
                 "Every sync asks it; once it answers, this machine can hand over again. See box machines.")
@@ -802,7 +815,7 @@ def machines_abandon(cfg, by, force=False, name=""):
                 sb.log_event("main_handover_abandoned_forgotten", by, to=name)
                 return {"ok": True, "message": f"This machine no longer asks {name} about the hand-over given up "
                                                f"earlier. If {name} took over after all, two machines say they are "
-                                               "the main one, and the others follow neither."}
+                                               "the main one, and the others stay with the one they know."}
             return {"ok": False, "error": "No hand-over is waiting here."}
         if hs.get("stepping"):
             return {"ok": False, "error": f"{hs.get('to')} took over; this machine is finishing stepping down."}
@@ -922,7 +935,7 @@ def machines_overview(cfg):
     every = sorted(set(mains) | ({me} if my_role == "primary" else set()))
     warn = ""
     if len(every) > 1:
-        warn = (f"{' and '.join(every)} all say they are the main machine. The other machines follow none of them "
+        warn = (f"{' and '.join(every)} all say they are the main machine. The other machines go on following the one they know "
                 "until one hands over (box machines main NAME on it) or is set back to a secondary.")
     pending = ""
     if hs.get("pending"):
@@ -937,6 +950,8 @@ def machines_overview(cfg):
     return {"ok": True, "machines": rows, "here": me, "warning": warn, "pending": pending, "notes": notes,
             "waiting": hs.get("to") if hs.get("pending") else "",
             "watched": sorted({str(w.get("to")) for w in handover_abandoned()}),
+            "joining": [j for j in (sb.read_json(os.path.join(sb.STATE_DIR, "fed", "joins-view.json"), {}) or {}).get("joining") or []
+                        if j.get("waiting") or j.get("missing")],
             "last": {k: hs.get(k) for k in ("to", "from", "at") if hs.get(k)}}
 
 

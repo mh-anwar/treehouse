@@ -101,8 +101,10 @@ and clicks one Tailscale sign-in link. That's all. An agent can run the same com
    boot chain, watchdog and health gate are proven while the person is still around, not at the first
    unattended restart.
 
-**Another machine** joins with `setup --join NAME` (NAME: the main machine's name on the tailnet). After the
-Tailscale sign-in that writes `BOX_ROLE=secondary` and `BOXES` (names with their Tailscale addresses) into
+**Another machine** joins with a code: `box machines add NAME` on the main machine shows it, and
+`setup --join-code-file FILE` here (`-` reads it from standard input) links this machine with all the others by itself
+([joining.md](joining.md)). Without a code, `setup --join NAME` (NAME: the main machine's name on the tailnet) links to the main
+machine only: after the Tailscale sign-in that writes `BOX_ROLE=secondary` and `BOXES` (names with their Tailscale addresses) into
 `sharedbox.conf` here. The main machine adds the new one to its own `BOXES` (`box` on the main
 machine, or its dashboard); from then on treehouse's existing federation takes over: each machine pins the
 other's signing key on first contact over Tailscale and mirrors friends' accounts with the same uids. Same
@@ -149,6 +151,9 @@ never starts.
 
 - What is missing (internet, a drive) it waits for; a failed installation is tried three times. `--join` needs a
   one-time Tailscale key; when that sign-in fails or a named machine is unknown, it stops before erasing anything.
+- `--join-code-file` takes a code from `box machines add NAME --hours 24 --json`: the machine then joins all the others by itself at its
+  first start. A code that isn't accepted stops the installation before anything is erased. Whoever holds such a stick can add a
+  computer until the code is used or ends, so make it just before use; `box machines cancel NAME` ends it.
   Joining machines start with sign-ups closed until they receive the main machine's choices.
 - A computer whose clock is years behind gets the time from the internet first (every certificate would look invalid),
   and keeps it.

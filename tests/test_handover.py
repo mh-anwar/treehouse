@@ -135,7 +135,8 @@ class Rehome(unittest.TestCase):
 
 
 class Follow(unittest.TestCase):
-    """fed-sync's step 3: a secondary follows the one main machine; with two it follows neither and says so."""
+    """fed-sync's step 3: a secondary follows the one main machine; with two it goes on following the one it knows, or
+    neither when it knows none, and says so."""
 
     def follow(self, role, docs):
         applied = []
@@ -588,6 +589,8 @@ class TwoMachines(unittest.TestCase):
             "HANDOVER_RUN": os.path.join(d, "fed", "handover-run.json"),
             "HANDOVER_HISTORY": os.path.join(d, "fed", "handover-history.json"),
             "HANDOVER_ABANDONED": os.path.join(d, "fed", "handover-abandoned.json"),
+            **{k: os.path.join(d, "fed", v) for k, v in {"BOOK": "machines.json", "MACHINES_BOOK": "machines.json", "JOINS": "joins.json",
+               "JOINS_VIEW": "joins-view.json", "SYNC_ASKED": "sync-asked", "FED_DRIFT": "settings-drift.json"}.items()},
             "ACCOUNT_LOCK": os.path.join(d, ".accounts.lock"), "POWER_FILE": os.path.join(d, "fed", "power.json"),
             "POWER_NONCES": os.path.join(d, "fed", "nonces.json"), "fed_me": lambda c: name,
             "run": self.fake_run(m), "installed_commit": lambda: m.get("commit", "abc123"),
@@ -601,6 +604,7 @@ class TwoMachines(unittest.TestCase):
                     mock.patch.object(adm.pwd, "getpwnam", getpwnam),
                     # this machine's own groups never decide anything here
                     mock.patch.object(adm.grp, "getgrall", lambda: []),
+                    mock.patch.object(adm.grp, "getgrgid", lambda g: (_ for _ in ()).throw(KeyError(g))),
                     mock.patch.object(adm.grp, "getgrnam", lambda n: (_ for _ in ()).throw(KeyError(n)))]
         self.cur.append(name)
         try:
@@ -1004,7 +1008,7 @@ class CrashSafety(TwoMachines):
 
     # every run's own bookkeeping, which changes whatever the outcome
     BOOKKEEPING = re.compile(r"[a-z]+/(fed/(state|roster|handover-state|handover-run|handover-history|"
-                             r"handover-abandoned|power|nonces)\.json(\.lock)?|fed/handover-backup-[^/]+(/.*)?|"
+                             r"handover-abandoned|power|nonces|machines|settings-drift)\.json(\.lock)?|fed/handover-backup-[^/]+(/.*)?|"
                              r"fed/\.lock|users\.json\.copy|\.accounts\.lock|\.shared\.lock|etc/\.sharedbox\.conf\.lock)$")
     # what the hand-over itself changes (compared in detail by converged)
     HANDOVER = re.compile(r"[a-z]+/(users\.json|shared\.json|gecos\.json|etc/sharedbox\.conf|"

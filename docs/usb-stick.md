@@ -40,6 +40,7 @@ for one of 4 GB or more and look again. If macOS says the stick isn't readable, 
 | `--wifi NAME` | Only when the new machine has no network cable. Then `secret wifi-password` |
 | `--drive MODEL:END` | Only when the PC has several drives and one was chosen |
 | Tailscale | No key: the new machine shows a code to scan. A PC without a screen, or one that joins other machines, needs a key: the person opens https://login.tailscale.com/admin/settings/keys, clicks **Generate auth key** (Reusable: off) and pastes it into the window of `secret tailscale-key` |
+| `--join-code-file FILE` | For unattended joining, use a private file with the code from `box machines add NAME --hours 24 --json` and a one-time Tailscale key. The installer checks membership before erasing a drive. Remove the private file after use. |
 | `--join MAIN [--others A,B]` | When they already have treehouse machines. On a treehouse machine also `--like-this-machine` |
 
 ## 3. Plan and go

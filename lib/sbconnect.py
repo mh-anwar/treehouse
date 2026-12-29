@@ -400,6 +400,13 @@ def split_pair_url(url):
     return f"{u.scheme}://{u.netloc}", tok
 
 
+def url_host(url):
+    try:
+        return urllib.parse.urlsplit(str(url)).hostname or ""
+    except ValueError:
+        return ""
+
+
 def team_grants(sessions):
     """`t3 auth session list --json` -> [{"to", "session", "since", "last"}]: the teammates whose agents can work in
     this T3 now (sessions labelled by team_label, not revoked)."""
