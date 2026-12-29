@@ -145,9 +145,9 @@ def resolve(name=None, cfg=None):
 def _parse(line):
     try:
         ev = json.loads(line)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
-    return ev if isinstance(ev, dict) and isinstance(ev.get("id"), int) else None
+    return ev if isinstance(ev, dict) and type(ev.get("id")) is int else None
 
 
 def read_events(tdir, since=0, offset=0):
@@ -170,17 +170,29 @@ def read_events(tdir, since=0, offset=0):
 def fold(events):
     """Current state: tasks, locks, last activity per identity, decisions."""
     tasks, locks, seen, decisions, briefs = {}, {}, {}, [], []
+    now = 0
     state = {"tasks": tasks, "locks": locks, "seen": seen, "decisions": decisions, "briefs": briefs,
              "freeze": None}
     for ev in events:
+        if not isinstance(ev, dict) or type(ev.get("id")) is not int:
+            continue
+        if not isinstance(ev.get("by", ""), str) or not isinstance(ev.get("as", ""), str):
+            continue
+        ts = ev.get("ts", 0)
+        if type(ts) not in (int, float) or not 0 <= ts < 2**53:
+            continue
+        now = ts  # The latest board write wins, including after a clock correction.
         t, who = ev.get("type"), ident(ev.get("by", "?"), ev.get("as", ""))
         seen[who] = ev.get("ts", 0)
         if t == "task":
             tasks[ev["id"]] = {"id": ev["id"], "title": ev.get("text", ""), "for": ev.get("to"), "by": who,
                                "state": "open", "owner": None, "ts": ev.get("ts"), "result": None,
                                "last": ev.get("ts")}
-        elif t in ("claim", "progress", "done", "release", "blocked") and ev.get("task") in tasks:
+        elif (t in ("claim", "progress", "done", "release", "blocked")
+              and type(ev.get("task")) is int and ev["task"] in tasks):
             k = tasks[ev["task"]]
+            if k.get("attempts") and sbteamattempt.check(state, ev):
+                continue
             k["last"] = ev.get("ts")
             if t == "claim":
                 k.update(state="claimed", owner=who)
@@ -192,9 +204,9 @@ def fold(events):
                 k.update(state="open", owner=None)
             elif t == "blocked":
                 k.update(state="blocked", note=ev.get("text"))
-        elif t == "lock":
+        elif t == "lock" and isinstance(ev.get("path"), str):
             locks[ev.get("path")] = {"by": who, "why": ev.get("text"), "ts": ev.get("ts"), "id": ev["id"]}
-        elif t == "unlock":
+        elif t == "unlock" and isinstance(ev.get("path"), str):
             locks.pop(ev.get("path"), None)
         elif t == "decision":
             decisions.append(ev)
@@ -202,6 +214,7 @@ def fold(events):
             briefs.append(ev)
         for part in PARTS:
             part.fold(state, ev)
+    sbteamattempt.expire(state, now)
     return state
 
 
@@ -246,7 +259,13 @@ def append(tdir, ev, check=True):
             data = f.read()
         events = [e for e in map(_parse, data.splitlines()) if e]
         if check:
-            err = _check(fold(events), ev)
+            state = fold(events)
+            now = round(time.time(), 3)
+            sbteamattempt.expire(state, now)
+            replay = sbteamattempt.prepare(state, ev, os.path.join(tdir, REPO), now)
+            if replay is not None:
+                return next(e for e in events if e["id"] == replay)
+            err = _check(state, ev)
             if err:
                 raise ValueError(err)
         if ev.pop("steal", None) and ev.get("type") == "claim":
@@ -258,6 +277,8 @@ def append(tdir, ev, check=True):
         if data and not data.endswith(b"\n"):
             line = b"\n" + line  # a torn line from a killed writer never glues onto ours
         os.write(fd, line)
+        if ev.get("type") == "attempt" and ev.get("late"):
+            raise ValueError("This generation was replaced. Its late commit is recorded for inspection.")
         return stored
     finally:
         os.close(fd)  # releases the lock
@@ -390,6 +411,7 @@ def summary(name, cfg=None, recent=15):
     d = os.path.join(teams_dir(cfg), name)
     events, _ = read_events(d)
     st = fold(events)
+    sbteamattempt.expire(st, time.time())
     meta = {}
     try:
         with open(meta_path(name)) as f:

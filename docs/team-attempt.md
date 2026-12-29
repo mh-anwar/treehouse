@@ -1,0 +1,137 @@
+# Interrupted team work
+
+Use `box team recover --json` after a lost connection or a coordinator restart.
+It reads the board and the team repository. It never starts a worker, sends a
+message, pushes a branch or changes the board. The foreman can point out a
+quiet task but cannot give it to another worker.
+
+## Start and renew
+
+A manual task can still use `box team claim`, `progress`, `release` and
+`done`. For a worker that may need replacing, record an attempt **before**
+asking it to start. For example, in the team clone, use the agreed base commit.
+
+```sh
+base=$(git rev-parse HEAD)
+box team --as lead attempt start 7 --launch page-1 --base "$base" --worker alice/page --json
+box team --as lead attempt start 7 --stage test --launch cases-1 --base "$base" --worker bob/cases --json
+```
+
+Each stage has its own generation, starting at 1. The stages are `build`
+(the default), `test`, `review` and `integrate`. Their roles are builder,
+tester, reviewer and integrator. The last two stages record the exact build
+and test revisions and generations. Start them after the outputs are
+published. The planner checks dependencies before work starts.
+
+Use one public launch id per request across the team. Retry a lost answer
+with the same id. It returns the existing attempt, even if that attempt has
+since ended. Check the worker before dispatching anything. Never use a
+thread id, password or other private value as a launch id or label.
+
+The output is a new branch in the team repository. By default the first
+build above uses `team/7/build/1`. To choose another, give a relative branch
+name with `--out`. Each new generation needs its own branch. A previous
+manual claimant can start a worker and keep ownership. Progress, tests and
+review do not transfer the task. Once a build has an attempt, use its
+generation for updates. A plain `done`, `release` or forced claim cannot
+bypass it.
+
+```sh
+box team --as page attempt renew 7 --gen 1 --ttl 900
+box team --as page attempt show 7 --json
+```
+
+The default lease is 900 seconds. Give a duration of 1 to 86400 seconds.
+The machine writing the board sets the time. Only the named worker can
+renew. Record a known commit with `renew --commit` before pushing so the
+coordinator can find it even if the branch moves. After the authorized push
+to the team repository, report the full commit id.
+
+```sh
+box team --as page attempt publish 7 --gen 1 --commit "$(git rev-parse HEAD)" --json
+```
+
+Publication requires a reachable commit. A repeated report has no additional
+effect. The merge queue still has to verify the tested commit on the real
+target before the task is done. The internal `accept` event checks the
+generation and published commit. There is no command to skip those checks.
+
+## Decide what to resume
+
+| Recovery status | Next step |
+| --- | --- |
+| waiting | Check the existing worker by launch id. Let it continue or renew. |
+| uncertain | Check the worker and team repository. A missed update, lost connection or unreadable repository leaves the claim in place. |
+| verify | Inspect the exact commit. Continue with verification, keeping the existing generation. |
+| retryable | A failure was confirmed. Check again before replacing the worker. |
+
+A worker can report its own failure with `attempt fail 7 --gen 1`. To mark
+a lost connection, use `attempt uncertain 7 --gen 1`. To record a failed
+verification of a published result, give its exact `--commit` with `fail`.
+
+The task creator, task owner or current worker can explicitly take over.
+Check the child in the tool that started it. Supply `--child not-started`
+or `--child failed` only after confirming that outcome. If the board already
+records failure, the extra confirmation is optional.
+
+```sh
+box team --as lead attempt takeover 7 --gen 1 --launch page-2 --child failed --worker ada/page --json
+```
+
+Here `--gen` is the generation to replace. Supply `--commit` if the child
+reported a revision just before contact was lost. Under the board lock,
+takeover checks the old branch and known revisions again. A published result
+goes back to verification. Otherwise a confirmed failure can advance to
+generation 2. Inspect the returned generation and state before launching.
+No automatic takeover runs. A late commit stays with its old generation
+in `attempt show 7 --json` under `late`. It cannot finish the replacement.
+
+After an interrupted review, run `box team review status 7 --json` and
+resume the indicated step. Reuse an observation only for matching inputs.
+After a changed candidate, use a fresh review. After a lost acknowledgement
+of integration, check the merge queue and the real target before trying
+again. A branch in the team repository alone cannot prove integration.
+
+## Leave a handoff
+
+```sh
+box team handoff save --next verify --json
+box team handoff show --json
+```
+
+Choose `check`, `verify`, `dispatch`, `decide` or `wait`. The saved summary
+contains outstanding task numbers, remaining dependencies, stage revisions
+and unresolved decisions. Compare it with the current summary and run
+`recover` again before dispatch. Keep conversations, local paths and
+credentials off the board.
+
+## Collect a decision
+
+Use a positive decision number. A decision belongs to the participant who
+asked, keyed by task, role, generation and decision number. For example,
+the worker asks on its own account, a teammate records an outcome and the
+original worker collects it.
+
+```sh
+box team --as page handoff ask 7 --gen 1 --decision 3
+box team --as lead handoff reply 7 --gen 1 --decision 3 --answer approved
+box team --as page handoff receive 7 --gen 1 --decision 3
+```
+
+Only the coordination outcome (`approved`, `declined`, `revise` or `pause`)
+belongs on the shared board. Keep the discussion in the private thread.
+Use the original `--stage` on all three commands for other stages. Repeating
+an answer does not queue a second delivery.
+
+Collection is explicit. A T3 request keeps its thread id in the asking
+account's private team folder. Return to that thread on the same machine
+to collect. Outside T3 use a distinct participant label. A missing recipient
+leaves the answer pending, even after a takeover. There is no fallback to a
+default inbox or another linked session. Only the recipient can transfer
+the decision explicitly, for example with
+`box team --as page handoff redirect 7 --gen 1 --decision 3 --recipient ada/page`.
+The named participant can then collect it with the original decision key.
+
+Existing boards need no conversion. A new team or a teammate joining later
+reads the same events. A teammate needs their own participant label and
+access to the team repository. No new service or sign-in is required.
