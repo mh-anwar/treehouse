@@ -384,10 +384,10 @@ def alert(cfg, kind, title, text, level="high", about=None, aid=None, relay=True
     try:
         import sbmail
         if sbmail.configured(cfg):
-            sbmail.send(cfg, title, text + f"\n\n(from treehouse on {name})")
+            sbmail.send(cfg, title, text + f"\n\n(from treehouse on {name})", retry=True)
             where.append("email")
     except Exception as e:  # noqa: BLE001
-        warn(f"alert email failed: {e!r}")
+        warn(f"alert email failed: {type(e).__name__}")
     pw = owner_pw(cfg)
     telegram = os.path.exists(cfg.get("TELEGRAM_TOKEN_FILE") or "/etc/sharedbox/telegram-token")
     if pw is not None and (relay or telegram or not where):
@@ -456,8 +456,8 @@ def main_machine(cfg):
 
 def deliver_once(cfg, recd, title, text, about, forward=True, background=False):
     """A machine-down note, delivered once where the owner looks: the main machine's inbox (Telegram, T3) when that
-    isn't the machine that's down and it takes the note; otherwise this machine's inbox, plus email when this machine
-    isn't the main one (its inbox may be one nobody opens). Never relayed to every machine."""
+    isn't the machine that's down and it takes the note, otherwise this machine's inbox.
+    The machine that takes the alert also emails it when configured. Never relayed to every machine."""
     name = me(cfg)
     main = main_machine(cfg)
     if offer_alert(cfg, recd, main, forward, about, inbox=True):
@@ -482,14 +482,13 @@ def deliver_once(cfg, recd, title, text, about, forward=True, background=False):
         except Exception as e:  # noqa: BLE001
             warn(f"alert inbox failed: {e!r}")
         where += t3_alert(pw, background)
-    if main != name:
-        try:
-            import sbmail
-            if sbmail.configured(cfg):
-                sbmail.send(cfg, title, text + f"\n\n(from treehouse on {name})")
-                where.append("email")
-        except Exception as e:  # noqa: BLE001
-            warn(f"alert email failed: {e!r}")
+    try:
+        import sbmail
+        if sbmail.configured(cfg):
+            sbmail.send(cfg, title, text + f"\n\n(from treehouse on {name})", retry=True)
+            where.append("email")
+    except Exception as e:  # noqa: BLE001
+        warn(f"alert email failed: {type(e).__name__}")
     log(f"alert: {title} -> {', '.join(where) or 'log only'}")
     return where
 

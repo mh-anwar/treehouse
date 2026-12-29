@@ -252,6 +252,38 @@ class BotTest(unittest.TestCase):
         self.assertIn("First", self.api.texts()[-1])
         self.assertEqual(sum("First" in text for text in self.api.texts()), 1)
 
+    def test_restart_between_dispatch_and_ack_never_runs_an_update_twice(self):
+        offsets = []
+        def poll(method, params):
+            if method == "getMe":
+                return {"id": 77, "username": "bot"}
+            if method == "getUpdates":
+                offsets.append(params["offset"])
+                if len(offsets) > 2:
+                    raise _Stop()
+                return [{"update_id": 81}]
+        with unittest.mock.patch.object(self.bot.chat, "resume"), \
+                unittest.mock.patch.object(self.bot, "handle", side_effect=_Stop) as handle:
+            for _ in range(2):
+                with self.assertRaises(_Stop):
+                    tg.run(self.bot, poll, os.path.join(self.d, "info"), log=lambda m: None)
+            handle.assert_called_once()
+            self.assertEqual(offsets, [None, 82, 82])
+
+    def test_long_poll_failure_still_pushes_alerts(self):
+        self.link()
+        self.send("bob", "alice", "Drive offline", level="critical")
+        def poll(method, params):
+            if method == "getMe":
+                return {"id": 77, "username": "bot"}
+            if method == "getUpdates":
+                raise TimeoutError()
+        def stop(_):
+            raise _Stop()
+        with unittest.mock.patch.object(self.bot.chat, "resume"), self.assertRaises(_Stop):
+            tg.run(self.bot, poll, os.path.join(self.d, "info"), sleep=stop, log=lambda m: None)
+        self.assertIn("Drive offline", self.api.texts(11)[-1])
+
     def test_buttons_done_and_reply(self):
         self.link()
         mid = self.send("bob", "alice", "Fix CI")["id"]

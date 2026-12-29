@@ -449,7 +449,7 @@ class DownAlertDelivery(unittest.TestCase):
         self.assertEqual(self.deliver("oakbox", "birchbox", "birchbox"), {"ask": [], "inbox": 1, "email": 1})
         self.assertEqual(self.deliver("oakbox", "birchbox", "elmbox", relay_ok=False),
                          {"ask": [("birchbox", True)], "inbox": 1, "email": 1})
-        self.assertEqual(self.deliver("birchbox", "birchbox", "oakbox"), {"ask": [], "inbox": 1, "email": 0})
+        self.assertEqual(self.deliver("birchbox", "birchbox", "oakbox"), {"ask": [], "inbox": 1, "email": 1})
 
 
 class RecoverySsh(unittest.TestCase):

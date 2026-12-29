@@ -701,18 +701,40 @@ def run(bot, api, info_path, poll=10, log=print, sleep=time.sleep, clock=time.mo
     _save(info_path, {"username": me.get("username"), "ok": True, "checked": int(time.time())}, 0o644)
     log(f"telegram: running as @{me.get('username')}")
     if bot:
+        import sbcommon as sb
         bot.chat.resume()
+        os.makedirs(bot.store.d, mode=0o700, exist_ok=True)
+        checkpoint = os.path.join(bot.store.d, "poll.json")
+        saved = bot.store.get("poll")
+        if saved.get("bot") == me.get("id"):
+            offset = saved.get("offset")
+        last = saved.get("ts", 0)
     while True:
+        trouble = False
         try:
+            # Telegram can randomize the next update number after a week of inactivity.
+            if bot and not 0 <= bot.now() - last < 2 * 86400:
+                offset = None
             ups = api("getUpdates", {"timeout": poll, "offset": offset, "allowed_updates": ["message", "callback_query"]})
             for u in ups or []:
+                if offset is not None and u["update_id"] < offset:
+                    continue
+                # Reserve before dispatch. A restart before the next long poll must never launch an agent twice.
+                last = int(bot.now())
+                sb.write_json_durable(checkpoint, {"bot": me.get("id"), "offset": u["update_id"] + 1, "ts": last}, mode=0o600)
                 offset = u["update_id"] + 1
                 try:
                     bot.handle(u)
                 except Exception as e:  # noqa: BLE001 - one bad update never stops the bot
-                    log(f"telegram: update {u.get('update_id')}: {e!r}")
+                    log(f"telegram: update {u.get('update_id')}: {type(e).__name__}")
+        except Exception as e:  # noqa: BLE001 - still try delivery when long polling is unavailable
+            trouble = True
+            log(f"telegram: poll: {type(e).__name__}")
+        try:
             bot.push_new()
             bot.drop_phone_cards()
         except Exception as e:  # noqa: BLE001 - network trouble: back off and keep going
-            log(f"telegram: {e}")
-            time.sleep(15)
+            trouble = True
+            log(f"telegram: delivery: {type(e).__name__}")
+        if trouble:
+            sleep(15)

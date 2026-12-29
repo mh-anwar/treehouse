@@ -41,7 +41,7 @@ def email_notice(cfg, key, title, text):
     try:
         if sbmail.configured(cfg):
             sbmail.send(cfg, title, f"{text}\n\nProblem {key[:6]}. Open your Telegram inbox and choose Ask my agent "
-                        "to follow up. Email replies do not start work.")
+                        "to follow up. Email replies do not start work.", retry=True)
     except Exception as e:  # noqa: BLE001 - the inbox delivery succeeded, never repeat it because mail failed
         sb.log_event("problem_mail_failed", None, key=key, error=type(e).__name__)
 
