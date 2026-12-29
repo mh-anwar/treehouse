@@ -212,6 +212,20 @@ for name in sys.argv[1:]:
 """
 
 
+def nix_error(text):
+    """What went wrong, in one line, from Nix's output. Its last line says nothing: after a refusal comes a page of ways around it."""
+    text = re.sub(r"\x1b\[[0-9;]*m", "", text)
+    m = re.search(r"Refusing to evaluate package '([^']+)'.*? because it (is marked as insecure|has an unfree license[^\n]*)", text, re.S)
+    if m and "insecure" in m[2]:
+        known = re.search(r"Known issues:\s*\n(.*?)(?:\n\s*\n|\Z)", text[m.end():], re.S)
+        why = " ".join(known[1].split()).removeprefix("- ") if known else ""
+        return (f"{m[1]} has known security problems, so Nix refuses it" + (f": {why}" if why else ""))[:400]
+    if m:
+        return f"{m[1]} isn't free software, and Nix refuses it without a permission in this machine's configuration"
+    errors = [e.strip() for e in re.findall(r"^\s*error:[ \t]*(\S.*)$", text, re.M)]
+    return (errors or [ln.strip() for ln in text.splitlines() if ln.strip()] or ["Nix gave no reason"])[-1][:300]
+
+
 def req_install(names, user):
     """Into the user's own Nix profile, as that user. (ok, error or note)."""
     if not user or user == "root":
@@ -224,7 +238,7 @@ def req_install(names, user):
     except subprocess.TimeoutExpired:
         return False, f"the install took over {REQ_INSTALL_TIMEOUT // 60} minutes and was stopped"
     if r.returncode != 0:
-        return False, ((r.stderr or r.stdout or "").strip().splitlines() or [""])[-1][:200]
+        return False, nix_error(r.stderr or r.stdout or "")
     try:
         verify = run(["runuser", "-u", user, "--", sys.executable, "-I", "-c", PROFILE_CHECK, *names],
                      check=False, capture_output=True, text=True, timeout=60)
