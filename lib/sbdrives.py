@@ -50,6 +50,28 @@ PROBE_S = 90                        # a busy hard disk takes seconds for the pro
 PROBE_BYTES = 4 << 20
 WORN_PCT = 90
 PART, MOVING = ".partial-", ".treehouse-moving-"
+IDLE_TAG = "user.treehouse.idle"
+
+
+def enabled(cfg, point):
+    return (str(cfg.get("SPARE_DRIVES") or "auto").strip().lower() == "auto"
+            and point not in str(cfg.get("SPARE_DRIVES_SKIP") or "").split())
+
+
+def idle_tag(path, name):
+    """Bind the cleanup label to this directory. Copying a tree with cp -a must not authorize its deletion."""
+    st = os.lstat(path)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        raise ValueError("unexpected idle folder")
+    return os.fsencode(f"v1:{st.st_uid}:{st.st_ino}:{name}")
+
+
+def managed(path):
+    try:
+        name = os.path.basename(path).removeprefix(PART)
+        return os.getxattr(path, IDLE_TAG, follow_symlinks=False) == idle_tag(path, name)
+    except (OSError, ValueError):
+        return False
 
 
 # ---------- commands that may never come back ----------
@@ -250,8 +272,16 @@ def move_out(path, dest, in_use=sbclean.my_paths):
     dst = os.path.join(dest, os.path.basename(path)[:80] + "-" + secrets.token_hex(3))
     part = os.path.join(dest, PART + os.path.basename(dst))
     size = sbclean.tree_size(path)
+    if os.path.lexists(dst):
+        return 0
     try:
-        if not copy(path, part) or sbclean._changed_since(path, start) or sbclean._inside(path, in_use()):
+        os.mkdir(part, 0o700)
+    except OSError:
+        return 0
+    try:
+        # A missing label (including filesystems without xattrs) leaves the original in place.
+        os.setxattr(part, IDLE_TAG, idle_tag(part, os.path.basename(dst)), follow_symlinks=False)
+        if not copy(path, part) or not managed(part) or sbclean._changed_since(path, start) or sbclean._inside(path, in_use()):
             return 0
         os.rename(part, dst)
         try:
@@ -259,6 +289,8 @@ def move_out(path, dest, in_use=sbclean.my_paths):
         except OSError:
             sbclean._remove_tree(dst)
             return 0
+    except (OSError, ValueError):
+        return 0
     finally:
         if os.path.lexists(part):
             sbclean._remove_tree(part)
@@ -267,17 +299,15 @@ def move_out(path, dest, in_use=sbclean.my_paths):
 
 
 def tidy(folder):
-    """A pass that was cut off left something stepped aside: back to its place if that is empty, else it is a leftover."""
+    """Restore a stepped-aside folder only when the original path is empty. Never delete by prefix."""
     for n in list_names(folder):
-        if not n.startswith(MOVING):
+        if not re.fullmatch(re.escape(MOVING) + r"[0-9a-f]{6}-.+", n):
             continue
         p, was = os.path.join(folder, n), os.path.join(folder, n[len(MOVING) + 7:])
         with contextlib.suppress(OSError):
             if os.lstat(p).st_uid != os.getuid():
                 continue
-            if os.path.lexists(was):
-                sbclean._remove_tree(p)
-            else:
+            if not os.path.lexists(was):
                 os.rename(p, was)
 
 
@@ -362,6 +392,8 @@ def idle_pass(plan, now=None, in_use=sbclean.my_paths, search=links_in_home, hom
     old = []
     for n in list_names(dest):
         p = os.path.join(dest, n)
+        if not managed(p):
+            continue
         if n.startswith(PART):   # a pass was cut off while it copied: passes of one account never overlap
             sbclean._remove_tree(p)
         elif not sbclean._inside(p, used):
@@ -380,6 +412,8 @@ def idle_pass(plan, now=None, in_use=sbclean.my_paths, search=links_in_home, hom
                 if p in wanted and not bring_back(p, wanted[p], lambda: shutil.disk_usage(home).free):
                     continue
                 rep["back"] += p in wanted
+            if not managed(p):
+                continue
             gone.append(p)
             n = sbclean.tree_size(p)
             if p in linked:

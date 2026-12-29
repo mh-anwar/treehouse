@@ -1572,7 +1572,7 @@ def drive_places(cfg, tree, old):
     plenty = 1 << 60
     fit, why = ba.judge_drives(tree, fstab, devices, lambda m: (plenty, plenty), lambda m: True, 0)
     uuids = {m: p["uuid"] for d in dr.inventory(tree) for p in d["parts"] for m in p["mounts"]}
-    skip, out = str(cfg.get("SPARE_DRIVES_SKIP") or "").split(), []
+    out = []
     for w in why:
         point = w.split(" ")[0]
         if not w.endswith("on the same drive as the files"):
@@ -1584,6 +1584,9 @@ def drive_places(cfg, tree, old):
         if (old.get("hangs") or {}).get(r["uuid"]) == boot:
             r["why"].append(f"the drive at {m} stopped answering, so nothing is put on it until this machine restarts")
             r["hangs"] = True
+            continue
+        if not dr.enabled(cfg, m):
+            r["why"].append(f"{m} is left alone, as set for this machine")
             continue
         said, r["free"], r["total"] = dr.probe(m)
         if said != "ok":
@@ -1601,10 +1604,7 @@ def drive_places(cfg, tree, old):
             or dr.has_backups(m)
         idle = inside + dr.FOLDER
         r["held"] = sbclean.tree_size(idle) if os.path.isdir(idle) and not os.path.islink(idle) else 0
-        if m in skip:
-            r["why"].append(f"{m} is left alone, as set for this machine")
-        else:
-            r["room"] = dr.room_for_idle(r["free"], r["total"], r["held"], r["backups"], ba.margin)
+        r["room"] = dr.room_for_idle(r["free"], r["total"], r["held"], r["backups"], ba.margin)
     return out
 
 
@@ -1678,8 +1678,7 @@ def cmd_drives(cfg, a):
             if bad:
                 p["room"] = 0
                 p["why"] += [f"the drive at {p['point']} can't be relied on: {w}" for w in bad]
-    on = str(cfg.get("SPARE_DRIVES") or "auto").strip().lower() not in ("off", "0", "no", "false")
-    spot = dr.choose(places) if on else None
+    spot = dr.choose(places)
     total, free = sb.disk_free("/tmp")
     move = bool(spot) and (100 * free / total < dr.MOVE_BELOW_PCT or tmp_in_memory())
     state = {"ts": int(time.time()), "boot": boot, "hangs": {p["uuid"]: boot for p in places if p.get("hangs")}, "drives": []}
@@ -1695,7 +1694,7 @@ def cmd_drives(cfg, a):
         return
     sb.write_json(dr.STATE, state, mode=0o644)   # before anything is moved: it says which drive hangs
     for p in places:
-        if not p["total"] or p.get("broken") or not (p is spot or p["held"]):
+        if not dr.enabled(cfg, p["point"]) or not p["total"] or p["why"] or not (p is spot or p["held"]):
             continue
         room = p["room"]
         for pw in idle_accounts(cfg):

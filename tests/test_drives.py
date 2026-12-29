@@ -23,6 +23,11 @@ ATA = """SMART overall-health self-assessment test result: {}
 
 
 class Look(unittest.TestCase):
+    def test_off_and_excluded_mounts_get_no_idle_pass(self):
+        self.assertTrue(D.enabled({}, "/data"))
+        self.assertFalse(D.enabled({"SPARE_DRIVES": "off"}, "/data"))
+        self.assertFalse(D.enabled({"SPARE_DRIVES_SKIP": "/spare /data"}, "/data"))
+
     def test_health(self):
         self.assertEqual(D.smart_verdict(ATA.format("PASSED", 0, 15)), ({"reallocated": 0, "pending": 0, "cable": 15}, []))
         self.assertEqual(D.smart_verdict(ATA.format("PASSED", 0, 15), {"cable": 15})[1], [])       # old errors stay counted
@@ -157,10 +162,32 @@ class Idle(unittest.TestCase):
         p = self.folder("render")
         aside = D.swap(p, "", lambda a, b: None)
         self.assertFalse(os.path.lexists(p))
-        os.makedirs(self.dest + "/" + D.PART + "x")
+        part = self.dest + "/" + D.PART + "x"
+        os.makedirs(part)
+        os.setxattr(part, D.IDLE_TAG, D.idle_tag(part, "x"))
         self.go(move=False)
         self.assertTrue(os.path.exists(p + "/a") and not os.path.exists(aside))
         self.assertEqual(self.copies(), [])
+
+    def test_unmanaged_entries_and_copied_labels_are_never_cleaned(self):
+        p = self.folder("render")
+        self.go()
+        shutil.copytree(os.readlink(p), self.dest + "/duplicate", symlinks=True)
+        os.makedirs(self.dest + "/" + D.PART + "other")
+        original = self.folder("personal")
+        os.makedirs(self.tmp + "/" + D.MOVING + "123abc-personal")
+        self.go(days=20, move=False)
+        self.assertEqual(self.copies(), [D.PART + "other", "duplicate"])
+        self.assertTrue(os.path.isdir(original))
+        self.assertTrue(os.path.isdir(self.tmp + "/" + D.MOVING + "123abc-personal"))
+
+    def test_failed_label_keeps_the_original(self):
+        p = self.folder("render")
+        with mock.patch.object(os, "setxattr", side_effect=OSError):
+            self.assertEqual(self.go()["moved"], 0)
+        self.assertEqual(self.copies(), [])
+        self.assertFalse(os.path.islink(p))
+        self.assertTrue(os.path.isfile(p + "/a"))
 
     def test_old_ones_go_with_their_link(self):
         p = self.folder("render")
