@@ -124,6 +124,13 @@ pkgs.testers.runNixOSTest {
         for m in boxes:
             m.fail(f"test -e {CARD}")   # off: no copy anywhere
 
+    with subtest("a legacy username-only link cannot authorize standby alerts"):
+        birchbox.fail("su - ada -c 'box problems standby oakbox'")
+        oakbox.fail(f"test -e {CARD}")
+        uid = int(birchbox.succeed("id -u ada"))
+        links = {"ada": {"uid": uid, "session": "new-test-link", "chat": 42, "notify": "all"}}
+        birchbox.succeed(f"echo '{json.dumps(links)}' > /var/lib/sharedbox/telegram/links.json")
+
     with subtest("an explicit command gives one machine a copy only root can read"):
         print(birchbox.succeed("su - ada -c 'box problems standby oakbox'"))
         oakbox.succeed(f"test $(stat -c %a:%U {CARD}) = 600:root")
