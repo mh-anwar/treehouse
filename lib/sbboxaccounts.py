@@ -1,5 +1,6 @@
 """AI and GitHub sign-ins: which account each one is, sharing them between machines, signing in and out."""
 
+import contextlib
 import datetime
 import json
 import os
@@ -11,11 +12,12 @@ import subprocess
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import sbcommon as sb
 import sbconnect
 from sbboxcore import (
-    CFG, CLAUDE_TOKEN_RE, FED_STATE, HOME, T3_UNIT, fed_nudge, fed_peers, fed_read, fed_send_json, me_box, sctl,
+    CFG, CLAUDE_TOKEN_RE, FED_STATE, HOME, T3_UNIT, UNIT_DIR, fed_nudge, fed_peers, fed_read, fed_send_json, me_box, sctl,
     tail, user_env)
 from sbboxagents import (
     AGENTS, GH_HOSTS, PORTAL_LOGINS, SIGNED_OUT, file_version, gh_ok, git_ident, logged_in, nonempty, saved_sign_in)
@@ -122,30 +124,55 @@ def claude_login_dead():
     return not status if isinstance(status, bool) else None
 
 
-def codex_dead():
-    """`codex login status` only reads the file. Reading the plan's limits goes to ChatGPT and uses nothing up."""
+@contextlib.contextmanager
+def _codex_server(limit):
+    """Codex's own server on the saved sign-in: (send, answers), or None when it doesn't start. Gone after `limit` seconds."""
     env = {k: v for k, v in user_env().items() if k not in ("OPENAI_API_KEY", "CODEX_API_KEY")}
-    env["CODEX_HOME"] = os.path.dirname(CODEX_AUTH)
+    env.update(CODEX_HOME=os.path.dirname(CODEX_AUTH), TREEHOUSE_CODEX_CHECKED="1")   # its launcher would ask us again
     try:
         p = subprocess.Popen(["codex", "app-server"], env=env, cwd="/", stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              stderr=subprocess.DEVNULL, text=True, errors="replace", start_new_session=True)
     except OSError:
-        return None
+        yield None
+        return
 
     def stop():  # the whole group: the command is a wrapper around the real program
         try:
             os.killpg(p.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-    timer = threading.Timer(ASK_LIMIT, stop)
-    timer.start()
-    try:
-        for m in ({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "treehouse", "version": "1"}}},
-                  {"method": "initialized"}, {"id": 3, "method": "account/read", "params": {"refreshToken": False}}):
+
+    def send(*messages):
+        for m in messages:
             p.stdin.write(json.dumps(m) + "\n")
         p.stdin.flush()
-        for line in p.stdout:
-            d = _answer((0, line, ""))
+    timer = threading.Timer(limit, stop)
+    timer.start()
+    try:
+        send({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "treehouse", "version": "1"}}}, {"method": "initialized"})
+        yield send, (_answer((0, line, "")) for line in p.stdout)
+    except OSError:
+        pass
+    finally:
+        timer.cancel()
+        stop()
+        try:
+            p.communicate(timeout=2)
+        except subprocess.TimeoutExpired:
+            p.stdout.close()
+            p.wait(timeout=2)
+
+
+def codex_dead():
+    """`codex login status` only reads the file. Reading the plan's limits goes to ChatGPT and uses nothing up."""
+    end = _codex_times(fed_read(CODEX_AUTH))[1]
+    # near its end Codex renews first: stopping it in the middle would lose the renewed sign-in
+    with _codex_server(RENEW_LIMIT if end and end < time.time() + 600 else ASK_LIMIT) as server:
+        if not server:
+            return None
+        send, answers = server
+        send({"id": 3, "method": "account/read", "params": {"refreshToken": False}})
+        for d in answers:
             if d.get("id") not in (2, 3):
                 continue
             if d.get("error"):
@@ -160,20 +187,9 @@ def codex_dead():
                     return True
                 if not isinstance(result.get("account"), dict) or result["account"].get("type") != "chatgpt":
                     return None  # API key or another provider: this check only verifies subscriptions
-                p.stdin.write(json.dumps({"id": 2, "method": "account/rateLimits/read"}) + "\n")
-                p.stdin.flush()
+                send({"id": 2, "method": "account/rateLimits/read"})
             else:
                 return False if isinstance(result.get("rateLimits"), dict) else None
-    except OSError:
-        pass
-    finally:
-        timer.cancel()
-        stop()
-        try:
-            p.communicate(timeout=2)
-        except subprocess.TimeoutExpired:
-            p.stdout.close()
-            p.wait(timeout=2)
     return None
 
 
@@ -239,8 +255,18 @@ def sign_in_state(key):
 
 
 def ask_tool(key):
-    """True for a confirmed sign-in, False for a rejection, None for an inconclusive check.
-    Serialize probes of the same saved credentials. Never mark a newer file with an older answer."""
+    """True for a confirmed sign-in, False for a rejection, None for an inconclusive check. A rejected ChatGPT sign-in is
+    only over when no machine sharing it has a newer one."""
+    works = _ask_tool(key)
+    if works is False and key == "codex" and codex_fetch():
+        works = _ask_tool(key)
+    if works is False and key == "codex" and os.path.exists(CODEX_DUE):
+        codex_due(time.time())      # the next start asks the group again
+    return works
+
+
+def _ask_tool(key):
+    """Serialize probes of the same saved credentials. Never mark a newer file with an older answer."""
     path = sign_in_path(key)
     version = file_version(path)
     if not version:
@@ -349,11 +375,14 @@ def portal_logout(key):
 def _logout_files(key):
     files = {"claude": [os.path.join(HOME, ".claude", ".credentials.json"), CLAUDE_TOKEN],
              "codex": [os.path.join(HOME, ".codex", "auth.json")], "antigravity": [AGY_TOKEN]}[key]
-    for f in files:
-        try:
-            os.unlink(f)
-        except FileNotFoundError:
-            pass
+    with _codex_file() if key == "codex" else contextlib.nullcontext():
+        for f in files:
+            try:
+                os.unlink(f)
+            except FileNotFoundError:
+                pass
+    if key == "codex":
+        _codex_note(had="", ended=0)
     if key == "antigravity":
         try:
             os.unlink(AGY_CHECK)
@@ -367,8 +396,7 @@ def _logout_files(key):
 # copied between them (the newest wins). Each person's linked machines start in their shared group ("").
 # An explicit choice always wins, including private groups created before the machine was updated.
 # What is copied: Claude's one-year token (`claude setup-token`), Codex's ~/.codex/auth.json, Antigravity's token
-# file. Codex's refresh token rotates when used: the machine that refreshes first gets the new one and the tick copies
-# it to the rest of the group within ~10 minutes (Codex re-reads auth.json when it changes, same account only).
+# file. Codex's refresh token rotates when used: see "one ChatGPT sign-in, many machines" below.
 # CLAUDE_OWN stays as the marker older treehouse versions read for "not in the shared Claude group".
 ACCOUNTS_CONF = os.path.join(HOME, ".config", "treehouse", "accounts.json")
 GROUP_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
@@ -464,6 +492,8 @@ def _set_account_group(key, g):
         conf.setdefault("stale", {})[key] = _file_hash(ACCOUNT_FILES[key])
     os.makedirs(os.path.dirname(ACCOUNTS_CONF), mode=0o700, exist_ok=True)
     sb.write_json(ACCOUNTS_CONF, conf, mode=0o600)
+    if key == "codex":
+        _codex_note(had="", ended=0, others=[])     # chosen now: whatever was ended or refused before no longer counts
     if key == "claude":  # older machines read only this marker
         if g:
             with open(CLAUDE_OWN, "w") as f:
@@ -498,6 +528,7 @@ def accounts_info():
     accounts = {k: {"group": account_group(k), "age": account_age(k)} for k in ACCOUNT_FILES}
     for key in ("claude", "codex"):
         accounts[key]["state"] = sign_in_state(key)
+    accounts["codex"]["renewing"] = codex_renewing()
     return {"ok": True, "accounts": accounts}
 
 
@@ -533,14 +564,17 @@ def account_write(key, text, age, expected=None):
         return save_claude_token(text.strip(), mtime=age)
     path = ACCOUNT_FILES[key]
     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.realpath(path)))
     try:
         with os.fdopen(fd, "w") as f:
             f.write(text)
         os.utime(tmp, (age, age))
-        if expected is not None and file_version(path) != expected:
-            return False  # the provider refreshed its own file while we were preparing the copy
-        os.replace(tmp, path)
+        with _codex_file() if key == "codex" else contextlib.nullcontext():
+            if expected is not None and file_version(path) != expected:
+                return False  # the provider refreshed its own file while we were preparing the copy
+            os.replace(tmp, os.path.realpath(path))
+    except TimeoutError:
+        return False
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
@@ -587,30 +621,53 @@ def _account_put(key, req):
         refreshed = _codex_refresh(req["text"])
         if refreshed != age and (refreshed is not None or current > 1):
             return {"ok": True, "kept": True}  # never replace a rotation with a copy dated by its file time
+        if age <= _codex_ended():
+            return {"ok": True, "kept": True}  # signed out here since: only a later sign-in counts
     conf = _accounts_conf()
     if version and key != "claude" and key not in conf.get("groups", {}):
         # Upgrades can find a different subscription or an API key already in use here. Only an
         # explicit group choice may replace it. Compare locally, never publish provider IDs.
         old = account_read(key)
         if not old or not _same_subscription(key, old, req["text"]):
+            if key == "codex":
+                _codex_note(others=(_codex_notes().get("others") or [])[-7:] + [age])
             return {"ok": True, "kept": True, "different_account": True}
+    if key == "codex" and current > 1:
+        old = account_read(key)
+        made, new = _codex_times(old)[0], _codex_times(req["text"])[0]
+        if made and new and new < made and _same_subscription(key, old, req["text"]):
+            return {"ok": True, "kept": True}  # ChatGPT's own clock decides when a machine's clock is off
     if not account_write(key, req["text"], age, expected=version):
         return {"ok": True, "kept": True}
     if (conf.get("stale") or {}).pop(key, None):
         sb.write_json(ACCOUNTS_CONF, conf, mode=0o600)
+    if key == "codex":
+        _codex_note(had=file_version(CODEX_AUTH), ended=0)
+        codex_due()
     return {"ok": True}
 
 
-def peer_accounts(peer):
+def peer_accounts(peer, timeout=60):
     """{key: {"group", "age"}} on another machine; an older treehouse answers only for Claude."""
-    info = fed_send_json(peer, "box _portal accounts-info", timeout=60)
+    info = fed_send_json(peer, "box _portal accounts-info", timeout=timeout)
     if info.get("ok") and isinstance(info.get("accounts"), dict):
         return {k: v for k, v in info["accounts"].items() if k in ACCOUNT_FILES and isinstance(v, dict)}
-    old = fed_send_json(peer, "box _portal claude-token-info", timeout=60)
+    if info.get("error") == "no answer":
+        return None
+    old = fed_send_json(peer, "box _portal claude-token-info", timeout=timeout)
     if not old.get("ok"):
         return None
     g = old["group"] if isinstance(old.get("group"), str) else (peer if old.get("own") else "")
     return {"claude": {"group": g, "age": int(old.get("mtime") or 0), "old": True}}
+
+
+def _at_once(ask, peers):
+    """{machine: ask(machine)}, all at the same time: one that sleeps must not hold up the others."""
+    peers = list(peers)
+    if not peers:
+        return {}
+    with ThreadPoolExecutor(min(16, len(peers))) as pool:
+        return dict(zip(peers, pool.map(ask, peers)))
 
 
 def account_push(peers, notes=None, keys=None, infos=None):
@@ -624,13 +681,15 @@ def account_push(peers, notes=None, keys=None, infos=None):
             mine[k] = (text, account_group(k), age, version)
     if not mine:
         return
-    there = {peer: (infos or {}).get(peer) or peer_accounts(peer) or {} for peer in peers}
+    there = {peer: v or {} for peer, v in _at_once(lambda p: (infos or {}).get(p) or peer_accounts(p), peers).items()}
     for k in mine:         # before anything is sent: who shares this one's sign-in since before
         if any(str((v.get(k) or {}).get("group")) == me_box() for v in there.values()):
             with sb.file_lock(ACCOUNTS_CONF + ".lock"):
                 if keep_named_group(k, me_box()):
                     mine[k] = (mine[k][0], me_box(), *mine[k][2:])
-    for peer in peers:
+
+    def send(peer):
+        said = []
         for k, (text, g, age, version) in mine.items():
             v = there[peer].get(k)
             if not v or str(v.get("group")) != g or int(v.get("age") or 0) >= age:
@@ -643,10 +702,14 @@ def account_push(peers, notes=None, keys=None, infos=None):
             else:
                 r = fed_send_json(peer, "box _portal account-put",
                                     json.dumps({"key": k, "text": text, "age": age, "group": g}), timeout=60)
-            if notes is not None and r.get("different_account"):
-                notes.append(f"{peer} kept a different {ACCOUNT_LABELS[k]} sign-in. Sign out there and choose Shared account to replace it.")
-            elif r.get("ok") and not r.get("kept") and notes is not None:
-                notes.append(f"{ACCOUNT_LABELS[k]} sign-in copied to {peer}")
+            if r.get("different_account"):
+                said.append(f"{peer} kept a different {ACCOUNT_LABELS[k]} sign-in. Sign out there and choose Shared account to replace it.")
+            elif r.get("ok") and not r.get("kept"):
+                said.append(f"{ACCOUNT_LABELS[k]} sign-in copied to {peer}")
+        return said
+    for said in _at_once(send, peers).values():
+        if notes is not None:
+            notes.extend(said)
 
 
 def claude_push(peers, notes=None):
@@ -738,16 +801,323 @@ def account_share(key, choice, box=None):
 
 
 def account_tick():
-    """From the janitor's tick, about every 10 minutes: copy ChatGPT / Google sign-ins to the machines sharing them
-    (Codex rotates its refresh token, so the group must get the new one soon). Claude goes with the link pass."""
+    """From the janitor's tick, about every 10 minutes: copy ChatGPT / Google sign-ins to the machines sharing them, for
+    whoever missed it when it changed, and renew the ChatGPT one in time. Claude goes with the link pass."""
     claude_use_machines()
     if len(sb.boxes(CFG)) < 2:
-        return
+        return codex_due(off=True)
     peers = (sb.read_json(FED_STATE, {}) or {}).get("peers") or {}
     keys = [k for k in ("codex", "antigravity") if account_read(k) and any(  # someone shares it (as last seen)
         isinstance(v, dict) and (v.get("account_groups") or {}).get(k, "") == account_group(k) for v in peers.values())]
+    codex_ended_here()
     if keys:
         account_push(sorted(fed_peers()), keys=keys)
+    if "codex" in keys:
+        codex_watch()
+        codex_fresh()
+    else:
+        codex_due(off=True)
+
+
+# ---------- one ChatGPT sign-in, many machines ----------
+#
+# How Codex 0.180.0 renews (codex-rs/login/src/auth/manager.rs): in the last 5 minutes of the access token's life, or when
+# ChatGPT answers 401. Right before, it reads auth.json again and takes a newer one of the same account instead. The refresh
+# token works once: a second machine that sends it gets "already used", keeps the old sign-in, and takes a newer file at its
+# next request, without a restart. All copies end at the same moment, so every busy machine would renew in the same minutes.
+# Hence: 1. one machine renews long before (codex_fresh), 2. a changed file goes out at once (codex_watch), 3. a start with
+# an old copy, and a rejected sign-in, ask the group first (codex_fresh, codex_fetch). `codex login` and `codex logout` end
+# the old sign-in at ChatGPT, for every machine.
+
+RENEW_AHEAD = 86400     # at most this long before the end; a quarter of its life when that is shorter
+RENEW_LIMIT = 60        # Codex itself gives up after 45 s
+RENEW_AGAIN = 3600      # after one that didn't work
+CODEX_LIFE = 8 * 86400  # Codex's own rule for a sign-in that doesn't say when it ends
+START_ROOM = 600        # a start with less than this left asks the group first
+CODEX_NOTES = os.path.join(HOME, ".sharedbox", "codex-sign-in.json")    # had, ended, others, tried; never the sign-in
+CODEX_CLAIM = os.path.join(HOME, ".sharedbox", "codex-renewing")
+CODEX_DUE = os.path.join(HOME, ".sharedbox", "codex-due")       # from when a start asks first; codex's launcher reads it
+ASKING, RENEWING = 1, 2
+
+
+def _write(path, text, mode=0o600):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp-")
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+        os.fchmod(f.fileno(), mode)
+    os.replace(tmp, path)
+
+
+def _codex_times(text):
+    """(made, ends) of a saved sign-in by ChatGPT's clock, None for what it doesn't say."""
+    try:
+        claims = _jwt_claims(json.loads(text)["tokens"]["access_token"])
+    except (ValueError, KeyError, TypeError):
+        return None, None
+    return tuple(int(v) if type(v) in (int, float) and 0 < v < 1 << 40 else None for v in (claims.get("iat"), claims.get("exp")))
+
+
+def _codex_end(text):
+    """(when it ends, how long before that the group renews it)"""
+    made, end = _codex_times(text)
+    if not end:
+        return (_codex_refresh(text) or int(time.time())) + CODEX_LIFE, RENEW_AHEAD
+    return end, min(RENEW_AHEAD, max(0, end - made) // 4) if made else RENEW_AHEAD
+
+
+def _codex_file():
+    """Codex's own lock on auth.json: neither side replaces the file while the other is at it."""
+    path = os.path.realpath(CODEX_AUTH)
+    return sb.file_lock(path + ".lock", wait=5, poll=0.02) if os.path.isdir(os.path.dirname(path)) else contextlib.nullcontext()
+
+
+def _codex_notes():
+    d = sb.read_json(CODEX_NOTES, {})
+    return d if isinstance(d, dict) else {}
+
+
+def _codex_note(**changes):
+    os.makedirs(os.path.dirname(CODEX_NOTES), exist_ok=True)
+    with sb.file_lock(CODEX_NOTES + ".lock", wait=5):
+        old = _codex_notes()
+        new = {k: v for k, v in dict(old, **changes).items() if v}
+        if new != old:
+            sb.write_json(CODEX_NOTES, new, mode=0o600)
+
+
+def _codex_ended():
+    """When this machine's sign-in was ended with `codex logout` (or its file removed), 0 when it wasn't."""
+    version, notes = file_version(CODEX_AUTH), _codex_notes()
+    if version:
+        if notes.get("had") != version or notes.get("ended"):
+            _codex_note(had=version, ended=0)
+        return 0
+    if notes.get("had"):
+        _codex_note(had="", ended=int(time.time()))
+        return int(time.time())
+    return notes["ended"] if type(notes.get("ended")) is int else 0
+
+
+def codex_ended_here():
+    with sb.file_lock(ACCOUNTS_CONF + ".lock"):     # not while a copy is being put in place
+        return _codex_ended()
+
+
+def codex_due(at=None, off=False):
+    """Write down from when a start of Codex asks the group first (the launcher only compares two numbers)."""
+    text = "" if off else account_read("codex")
+    try:
+        if not text:
+            os.unlink(CODEX_DUE)
+            return
+        due = str(int(at if at is not None else _codex_end(text)[0] - START_ROOM))
+        if fed_read(CODEX_DUE).strip() != due:
+            _write(CODEX_DUE, due + "\n")
+    except OSError:
+        pass
+
+
+def codex_renewing():
+    """0, ASKING (about to) or RENEWING, on this machine."""
+    try:
+        if time.time() - os.path.getmtime(CODEX_CLAIM) > 2 * RENEW_LIMIT:
+            return 0  # that program is gone
+        return int(fed_read(CODEX_CLAIM).strip() or 0)
+    except (OSError, ValueError):
+        return 0
+
+
+def codex_mates():
+    """{machine: what it says about its ChatGPT sign-in} for those in this one's group that answer now."""
+    if len(sb.boxes(CFG)) < 2:
+        return {}
+    g, out = account_group("codex"), {}
+    for peer, v in _at_once(lambda p: peer_accounts(p, timeout=15), sorted(fed_peers())).items():
+        v = (v or {}).get("codex")
+        if v and str(v.get("group")) == g:
+            out[peer] = dict(v, age=v["age"] if type(v.get("age")) is int else 0,
+                             renewing=v["renewing"] if type(v.get("renewing")) is int else None)
+    return out
+
+
+def _codex_newer(mates):
+    """Those with a newer sign-in of this account, newest first. One this machine refused as another account isn't."""
+    mine, others = account_age("codex"), _codex_notes().get("others") or []
+    return sorted((m for m, v in mates.items() if v["age"] > max(1, mine) and v["age"] not in others and v.get("state") != "rejected"),
+                  key=lambda m: -mates[m]["age"])
+
+
+def codex_fetch(mates=None):
+    """Have a machine of the group with a newer ChatGPT sign-in send it here now. True when this one's changed."""
+    version = file_version(CODEX_AUTH)
+    if not version:
+        return False    # signed out here: nobody asks for it back
+    for peer in _codex_newer(codex_mates() if mates is None else mates)[:3]:
+        fed_send_json(peer, f"box _portal account-push codex {shlex.quote(me_box())}", timeout=30)
+        if file_version(CODEX_AUTH) != version:
+            return True
+    return file_version(CODEX_AUTH) != version
+
+
+def _codex_arrives(version, until):
+    """Wait for the sign-in another machine is renewing right now. False once nobody is and none came."""
+    while time.monotonic() < until:
+        for _ in range(4):
+            if file_version(CODEX_AUTH) != version:
+                return True
+            time.sleep(0.5)
+        if not any(v["renewing"] for v in codex_mates().values()):
+            break
+    return file_version(CODEX_AUTH) != version
+
+
+@contextlib.contextmanager
+def _codex_claim():
+    """Say to the group that this machine renews: yields a function that changes how far it is."""
+    def say(phase):
+        _write(CODEX_CLAIM, f"{phase}\n")
+    say(ASKING)
+    try:
+        yield say
+    finally:
+        try:
+            os.unlink(CODEX_CLAIM)
+        except FileNotFoundError:
+            pass
+
+
+def _codex_my_turn(me):
+    """This machine says it is about to renew. True when no other one does. Whoever is already renewing goes first, then the
+    first name; one that comes later sees this one and waits, so two never go together."""
+    for _ in range(15):
+        mates = codex_mates()
+        busy = {m: v["renewing"] for m, v in mates.items() if v["renewing"]}
+        if _codex_newer(mates) or any(p == RENEWING or m < me for m, p in busy.items()):
+            return False
+        if not busy:
+            return True
+        time.sleep(1)
+    return False
+
+
+@contextlib.contextmanager
+def _unbroken():
+    """Ctrl-C in the terminal that started this must not lose a sign-in that was renewed but not saved yet."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    was = {n: signal.signal(n, signal.SIG_IGN) for n in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+    try:
+        yield
+    finally:
+        for n, h in was.items():
+            signal.signal(n, h)
+
+
+def _codex_renew():
+    """Codex renews its own sign-in and saves it. True when it did."""
+    version = file_version(CODEX_AUTH)
+    with _unbroken(), _codex_server(RENEW_LIMIT) as server:
+        if server:
+            send, answers = server
+            send({"id": 3, "method": "account/read", "params": {"refreshToken": True}})
+            next((d for d in answers if d.get("id") == 3), None)    # what it says doesn't matter: the file does
+    return file_version(CODEX_AUTH) != version
+
+
+def codex_fresh(starting=False):
+    """Keep this machine's shared ChatGPT sign-in from running out. From the tick: near the end, one machine of the group
+    renews it for all. starting: Codex starts here with an old copy, so take the group's newer one, or renew it now."""
+    text, now = account_read("codex"), time.time()
+    if not text or account_age("codex") <= 1:       # just moved to another group: that one's sign-in counts
+        return codex_due(off=True)
+    end, ahead = _codex_end(text)
+    left, dead = end - now, not saved_sign_in(CODEX_AUTH)
+    if left > ahead and not dead:
+        return codex_due()
+    os.makedirs(os.path.dirname(CODEX_CLAIM), exist_ok=True)
+    try:
+        with sb.file_lock(CODEX_CLAIM + ".lock", wait=20 if starting else 0):
+            version = file_version(CODEX_AUTH)
+            if account_read("codex") == text:
+                urgent, until = starting and left < START_ROOM, time.monotonic() + 45
+                # two that step back for each other try again; without a start to hold up, the next tick is soon enough
+                while _codex_freshen(left, ahead, dead, urgent) == "waits" and urgent:
+                    if _codex_arrives(version, until) or time.monotonic() > until:
+                        break
+    except TimeoutError:
+        return
+    text = account_read("codex")
+    # still old (nobody answered): the next start asks again, but not every one within a minute
+    soon = time.time() + 60
+    codex_due(max(_codex_end(text)[0] - START_ROOM, soon) if text and saved_sign_in(CODEX_AUTH) else soon)
+
+
+def _codex_freshen(left, ahead, dead, urgent):
+    """"waits" when another machine is at it."""
+    me, version = me_box(), file_version(CODEX_AUTH)
+    mates = codex_mates()
+    if not mates or codex_fetch(mates) or _codex_newer(mates):
+        return None     # alone, Codex renews by itself; a newer one that didn't arrive yet must not be renewed past
+    if any(v["renewing"] for v in mates.values()):
+        return "waits"
+    tried = _codex_notes().get("tried") or {}
+    if dead or tried.get("version") == version and time.time() - tried.get("at", 0) < (60 if urgent else RENEW_AGAIN):
+        return None
+    # the first name renews; the next one only after a while, when that one can't. An older treehouse never does.
+    turns = sorted([me, *(m for m, v in mates.items() if v["renewing"] is not None and v["age"] == account_age("codex"))])
+    if not urgent and left > ahead - turns.index(me) * ahead / (2 * len(turns)):
+        return None
+    with _codex_claim() as say:
+        if not _codex_my_turn(me):
+            return "waits"
+        say(RENEWING)
+        done = file_version(CODEX_AUTH) != version or _codex_renew()
+        if done:
+            codex_changed()     # before the claim goes: whoever waits for it has it then
+    if not done:
+        _codex_note(tried={"version": version, "at": int(time.time())})
+        ask_tool("codex")       # used up elsewhere, or only no connection: every list says which
+    return None
+
+
+def codex_changed():
+    """auth.json changed: to the group at once, before anyone uses an old copy."""
+    for _ in range(3):
+        version = file_version(CODEX_AUTH)
+        codex_ended_here()
+        if not version:
+            return codex_due(off=True)
+        account_push(sorted(fed_peers()), keys=("codex",))
+        if file_version(CODEX_AUTH) == version:
+            break
+    codex_due()
+
+
+CODEX_UNIT = "treehouse-codex-sign-in"
+CODEX_UNITS = {
+    ".path": ["[Unit]", "Description=Sends a renewed ChatGPT sign-in to this person's machines", "",
+              "[Path]", "PathChanged=%h/.codex/auth.json", "", "[Install]", "WantedBy=paths.target", ""],
+    ".service": ["[Unit]", "Description=Sends a renewed ChatGPT sign-in to this person's machines", "StartLimitIntervalSec=0", "",
+                 "[Service]", "Type=oneshot", "Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin",
+                 "ExecStart=/usr/local/bin/box _portal account-changed codex", "TimeoutStartSec=300", ""]}
+
+
+def codex_watch():
+    """Notice a renewal the moment Codex saves it. The tick repairs this and covers whatever it misses."""
+    changed = False
+    os.makedirs(UNIT_DIR, exist_ok=True)
+    for ext, lines in CODEX_UNITS.items():
+        path, body = os.path.join(UNIT_DIR, CODEX_UNIT + ext), "\n".join(lines)
+        if fed_read(path) != body:
+            _write(path, body, 0o644)
+            changed = True
+    if changed:
+        sctl("daemon-reload", capture=True)
+    if changed or sctl("is-active", CODEX_UNIT + ".path", capture=True).returncode:
+        sctl("reset-failed", CODEX_UNIT + ".path", capture=True)
+        sctl("enable", "--now", CODEX_UNIT + ".path", capture=True)
 
 
 def tmux(*args):

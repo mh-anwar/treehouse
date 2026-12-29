@@ -91,10 +91,12 @@ def acct(group="", age=0, text=None):
 
 class AccountGroups(unittest.TestCase):
     def setUp(self):
-        for f in (*box.ACCOUNT_FILES.values(), box.ACCOUNTS_CONF, box.CLAUDE_OWN, box.FED_STATE):
+        for f in (*box.ACCOUNT_FILES.values(), box.ACCOUNTS_CONF, box.CLAUDE_OWN, box.FED_STATE, box.CODEX_NOTES, box.CODEX_DUE):
             if os.path.exists(f):
                 os.unlink(f)
-        for p in (mock.patch.object(box, "me_box", return_value="birchbox"), mock.patch.object(box, "fed_nudge")):
+        # renewing is tests/test_codex_renew.py: here no Codex starts and this account's units stay as they are
+        for p in (mock.patch.object(box, "me_box", return_value="birchbox"), mock.patch.object(box, "fed_nudge"),
+                  mock.patch.object(box, "codex_watch"), mock.patch.object(box, "codex_fresh")):
             p.start()
             self.addCleanup(p.stop)
 
