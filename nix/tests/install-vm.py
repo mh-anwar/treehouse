@@ -206,19 +206,30 @@ def named(a, drives):
     os.unlink(stick)
 
 
+def contains_answer(path):
+    """Keep memory bounded alongside the 6 GiB guest, including matches across chunk boundaries."""
+    marker = WIFI_PASSWORD.encode()
+    carry = b""
+    with open(path, "rb") as f:
+        while chunk := f.read(1 << 20):
+            data = carry + chunk
+            if marker in data:
+                return True
+            carry = data[1 - len(marker):]
+    return False
+
+
 def install(a):
     drive = used_drive(a, "drive.img")
     stick = make_stick(a, "stick", "--drive", "Test Drive:1234")
-    with open(stick, "rb") as f:
-        check(WIFI_PASSWORD.encode() in f.read(), "the answers are on the stick")
+    check(contains_answer(stick), "the answers are on the stick")
     c = Computer(a.work, "install", stick, [(drive, "raw", "NEWDRIVE1234")], a.clock)
     c.key = a.key
     try:
         c.wait_code(["TH-20"], 20)
         st = c.wait_code(["TH-23"], a.minutes)
         check("Test Drive" in (st["erased"] or ""), "the screen says which drive was erased")
-        with open(stick, "rb") as f:
-            check(WIFI_PASSWORD.encode() not in f.read(), "the stick holds no secret any more")
+        check(not contains_answer(stick), "the stick holds no secret any more")
         c.shot("restart")
         boot = c.wait_ssh(15)
         say("the machine started from its own drive, with the stick still in")
