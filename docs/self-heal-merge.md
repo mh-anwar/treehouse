@@ -18,6 +18,10 @@ signature and tests before merging. A merge makes no release and changes no runn
    `ssh-ed25519` and the base64 value separated by one space. Omit the comment. Keep the private key out of GitHub.
    Give the repair agent the path to its signing key in `TREEHOUSE_REPAIR_SIGNER` and the exact repository name
    in `TREEHOUSE_REPAIR_REPO` (for example `ada/treehouse`). Other accounts need no setup.
+   For the threads treehouse starts itself (`box problems`, `box crash`), put both in `~/.config/treehouse/repair-signer.json` of the
+   account they run in: `{"key": "/path/to/key", "repo": "ada/treehouse"}`. The key file belongs to that account, mode 0600. Every
+   process of that account can then sign, so do this only where the account's own GitHub sign-in can already merge there; an
+   isolated account is stricter.
 4. To turn this off, remove the variable and cancel any running **Merge signed repairs** jobs. To rotate the key,
    replace the public value and restart the isolated agent with the matching signer. A changed key requires a new
    signature for pending fixes.
