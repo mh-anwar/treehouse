@@ -1,0 +1,116 @@
+#!/usr/bin/python3 -I
+"""sharedbox-heavy-run LIMIT CMD ARGS...: what bin/sharedbox-heavy starts inside a job's own memory group.
+
+It runs CMD and stays behind it, so that a job stopped for its memory says so. All its agent saw was "Killed" or exit
+code 143, which reads like a passing problem: one ran the same build five times, each stopped at the same limit. The
+group is gone a moment after its last process, so only a process in it can still read why.
+CMD's output, exit code and signals are as if it ran directly: a signal sent to this process goes to CMD, and what ends
+CMD ends this process the same way."""
+
+import ctypes
+import os
+import resource
+import signal
+import sys
+
+FORWARD = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGQUIT, signal.SIGUSR1, signal.SIGUSR2)
+SI_KERNEL = 0x80      # Ctrl-C in a terminal: the kernel sent it to CMD too
+PR_SET_PDEATHSIG = 1
+MOST = 0.75           # of the RAM: what heavy.slice allows all heavy jobs of an account together (nix/parts/memory.nix)
+UNITS = {"K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40}
+
+
+def group_events(proc="/proc/self/cgroup", root="/sys/fs/cgroup"):
+    """memory.events of the group this process is in, as {name: count}."""
+    try:
+        with open(proc) as f:
+            path = next(ln.rstrip("\n")[3:] for ln in f if ln.startswith("0::"))
+        with open(f"{root}{path}/memory.events") as f:
+            return {k: int(v) for k, v in (ln.split() for ln in f)}
+    except (OSError, ValueError, StopIteration):
+        return {}
+
+
+def more(limit, ram):
+    """Twice the limit in whole GB, at most what the machine allows; "" when that isn't more."""
+    try:
+        now = float(limit.rstrip("KMGT")) * UNITS.get(limit[-1:], 1)
+    except ValueError:
+        return ""
+    gb = int(min(max(2 * now, UNITS["G"]), MOST * ram) / UNITS["G"])
+    return f"{gb}G" if gb * UNITS["G"] > now else ""
+
+
+def why(ev, limit, ram):
+    """What to tell whoever started the job, "" when memory had nothing to do with it. The kernel counts `oom` where a
+    limit was reached, and `oom_kill` where a process was stopped."""
+    if not ev.get("oom_kill"):
+        return ""
+    if not ev.get("oom"):
+        return ("[treehouse] the machine, or all heavy jobs of this account together, ran out of memory, and this job was "
+                "stopped first. Nothing is wrong with the job itself: run it again when fewer others run (`box status`).")
+    big = more(limit, ram)
+    return (f"[treehouse] this job was stopped because it reached its own memory limit ({limit}). The same command will "
+            "be stopped again: give it fewer workers"
+            + (f", or more memory: `heavy -m {big} -- CMD`." if big else "; this machine can't give it much more memory."))
+
+
+def start(cmd, mask):
+    """CMD as a child that ends with this process, with the signal mask this one was started with."""
+    libc = ctypes.CDLL(None)
+    me = os.getpid()
+    pid = os.fork()
+    if pid:
+        return pid
+    try:
+        libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL)
+        if os.getppid() != me:
+            os._exit(137)
+        for s in (signal.SIGPIPE, signal.SIGXFSZ):   # Python ignores these, and a program would inherit that
+            signal.signal(s, signal.SIG_DFL)
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        os.execv(cmd[0], cmd)
+    except OSError as e:
+        os.write(2, f"heavy: {cmd[0]}: {e.strerror}\n".encode())
+    finally:
+        os._exit(127)
+
+
+def wait(pid):
+    """CMD's exit status; signals that arrive meanwhile are passed on."""
+    while True:
+        s = signal.sigwaitinfo({signal.SIGCHLD, *FORWARD})
+        if s.si_signo != signal.SIGCHLD:
+            if s.si_code != SI_KERNEL:
+                os.kill(pid, s.si_signo)   # not reaped yet, so the number is still CMD's
+            continue
+        done, status = os.waitpid(pid, os.WNOHANG)
+        if done:
+            return status
+
+
+def main(argv):
+    if len(argv) < 2:
+        sys.exit("usage: sharedbox-heavy-run LIMIT CMD ARGS...   (started by `heavy`)")
+    limit, cmd = argv[0], argv[1:]
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGCHLD, *FORWARD})
+    status = wait(start(cmd, mask))
+    text = why(group_events(), limit, os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES"))
+    if text:
+        try:
+            os.write(2, (text + "\n").encode())
+        except OSError:
+            pass
+    if os.WIFSIGNALED(status):
+        s = os.WTERMSIG(status)
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))   # CMD left its own
+        if s not in (signal.SIGKILL, signal.SIGSTOP):
+            signal.signal(s, signal.SIG_DFL)
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, {s})
+        os.kill(os.getpid(), s)
+    os._exit(os.waitstatus_to_exitcode(status) if os.WIFEXITED(status) else 1)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

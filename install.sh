@@ -71,6 +71,7 @@ install_code() {
     for f in sharedbox-docker sharedbox-heavy sharedbox-agent-guard sharedbox-route-shim sharedbox-ssh-share; do
         do_ install -m 755 "$SRC/bin/$f" "$LIB/$f"
     done
+    do_ install -m 755 "$SRC/lib/sharedbox-heavy-run" "$LIB/sharedbox-heavy-run"   # Python, so it lives in lib/
     # checks that move by themselves (lib/sbroute.py): the programs agents start them with
     do_ install -m 755 "$SRC/lib/sharedbox-route" "$LIB/sharedbox-route"
     # test browsers that move (lib/sbbrowser.py): off unless ROUTE_CHECKS has "browser" in it
