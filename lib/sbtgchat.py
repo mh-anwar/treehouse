@@ -363,11 +363,11 @@ class Chat:
         return self.post(chat, res.get("last") or "", most=1)
 
     # -- a message to the agent --
-    def say(self, chat, user, text):
+    def say(self, chat, user, text, fresh=False):
         with self.store.edit("outbox") as box:
             if (box.get(str(chat)) or {}).get("user") != user:
                 box[str(chat)] = {"user": user, "texts": [], "sending": False}
-            box[str(chat)]["texts"].append(text)
+            box[str(chat)]["texts"].append({"fresh": text} if fresh else text)
         self.typing(chat)
         return self.run(("out", chat), self.hand_over, chat)
 
@@ -378,8 +378,11 @@ class Chat:
             return False
         user, c = box["user"], self.here(chat, box["user"])
         self.mark_sending(chat)
-        res = self.ask(user, {"op": "send", "text": box["texts"][0], "thread": c.get("thread"),
-                              "project": c.get("project")})
+        item = box["texts"][0]
+        # Keep the destination with the queued request, even across a restart or a slow previous send.
+        target = {} if isinstance(item, dict) else c
+        res = self.ask(user, {"op": "send", "text": item["fresh"] if isinstance(item, dict) else item,
+                              "thread": target.get("thread"), "project": target.get("project")})
         self.sent(chat)
         if self.bot.user_of(chat) != user:
             return False

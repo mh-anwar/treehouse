@@ -206,6 +206,23 @@ class BotTest(unittest.TestCase):
         self.assertEqual(sorted(t.split("<b>")[-1].split("<")[0] for t in self.api.texts(11)),
                          ["Due soon", "Urgent one"])
 
+    def test_delivery_retries_after_newer_messages_and_restart(self):
+        self.link()
+        self.t += 10
+        self.send("bob", "alice", "First", level="critical")
+        with unittest.mock.patch.object(self.bot, "send", side_effect=OSError("network")):
+            self.bot.push_new()
+        self.t += 10
+        self.send("bob", "alice", "Second", level="critical")
+        self.bot.push_new()
+        self.assertIn("Second", self.api.texts()[-1])
+        self.bot.store = tg.Store(self.store.d)
+        self.t += 25
+        self.bot.push_new()
+        self.bot.push_new()
+        self.assertIn("First", self.api.texts()[-1])
+        self.assertEqual(sum("First" in text for text in self.api.texts()), 1)
+
     def test_buttons_done_and_reply(self):
         self.link()
         mid = self.send("bob", "alice", "Fix CI")["id"]

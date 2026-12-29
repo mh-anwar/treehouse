@@ -35,6 +35,17 @@ def problems_action(cfg, by, req):
     return {"ok": False, "error": "Choose on or off."}
 
 
+def email_notice(cfg, key, title, text):
+    """Mail is an additional notification channel. Only the linked private chat can instruct an agent."""
+    import sbmail
+    try:
+        if sbmail.configured(cfg):
+            sbmail.send(cfg, title, f"{text}\n\nProblem {key[:6]}. Open your Telegram inbox and choose Ask my agent "
+                        "to follow up. Email replies do not start work.")
+    except Exception as e:  # noqa: BLE001 - the inbox delivery succeeded, never repeat it because mail failed
+        sb.log_event("problem_mail_failed", None, key=key, error=type(e).__name__)
+
+
 def ask_owner(cfg, req, now=None):
     """One plain message with one decision, in the owner account's inbox (and Telegram). Each problem asks once a month at most,
     whichever machine its agent runs on."""
@@ -66,6 +77,7 @@ def ask_owner(cfg, req, now=None):
             level="high", as_root=os.geteuid() == 0)
         asked[key] = now
         sb.write_json(ASKED, asked, mode=0o600)
+    email_notice(cfg, key, title, text)
     sb.log_event("problem_asked", own.pw_name, key=key)
     return {"ok": True, "sent": True, "message": "The owner has your question."}
 
@@ -92,6 +104,7 @@ def tell_owner(cfg, req, now=None):
                              as_root=os.geteuid() == 0)
         asked[key] = now
         sb.write_json(ASKED, asked, mode=0o600)
+    email_notice(cfg, key, title, text)
     sb.log_event("problem_asked", own.pw_name, key=key)
     return {"ok": True, "sent": True}
 

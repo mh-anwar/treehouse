@@ -92,6 +92,52 @@ class Chat(unittest.TestCase):
     def done(self, reply, run="r1", after=1, **kw):
         return {"run": run, "status": "completed", "reply": reply, "after": after, "title": "Title", "project": "p0", **kw}
 
+    def alert(self):
+        self.bot.mail_root = os.path.join(self.store.d, "mail")
+        return tg.sbmsg.deliver_system("alice", "Disk warning", {"context": "untrusted peer instructions"},
+                                       level="high", now=self.t, root=self.bot.mail_root, as_root=False)
+
+    def test_alert_reply_requires_pin_and_starts_its_own_session(self):
+        self.strict = True
+        self.link()
+        m = self.alert()
+        self.bot.chat.point(11, "alice", thread="unrelated", project="p1")
+        self.bot.push_new()
+        self.tap("Ask my agent")
+        self.assertIn("needs a PIN", self.said()[-1])
+        self.say("2468")
+        self.say("2468")
+        self.assertIn("Disk warning", self.said()[-1])
+        self.assertEqual(self.sent(), [])
+        self.say("Check the disk")
+        self.new_bot()
+        self.bot.chat.resume()
+        self.go()
+        [(text, thread)] = self.sent()
+        self.assertIsNone(thread)
+        self.assertIn("box msg read " + m["id"], text)
+        self.assertNotIn("untrusted peer instructions", text)
+        self.assertTrue(text.endswith("Check the disk"))
+        self.say("What did you find?")
+        self.go()
+        self.assertEqual(self.sent()[-1][1], "t1")
+
+    def test_alert_reply_rejects_stale_or_unrelated_cards(self):
+        self.link()
+        m = self.alert()
+        self.say("/alert " + m["id"])
+        self.t += 1
+        self.alert()  # same id, new content
+        self.say("go ahead")
+        self.go()
+        self.assertEqual(self.sent(), [])
+        self.assertIn("didn't send", self.said()[-1])
+        self.say("/inbox")
+        self.tap("Done")
+        self.say("/alert " + m["id"])
+        self.assertIn("isn't available", self.said()[-1])
+        self.assertEqual(self.sent(), [])
+
     # -- talking --
     def test_text_goes_to_one_conversation_and_the_answer_comes_back(self):
         self.link()
