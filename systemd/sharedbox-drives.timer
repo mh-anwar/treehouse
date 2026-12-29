@@ -1,0 +1,10 @@
+[Unit]
+Description=Look at the drives every hour
+
+[Timer]
+OnBootSec=20min
+OnUnitInactiveSec=1h
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=timers.target

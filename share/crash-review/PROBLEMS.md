@@ -67,6 +67,9 @@ You never:
      why (a damaged filesystem: never repair one without a backup of it; ask). Mount it only when nothing was written into
      its folder meanwhile, or that would be hidden: say what is there. Not found: ask the owner to check its cable.
    - a drive that fills up (`kind: drive-full`): find out what grows there and why it isn't cleaned up. Deleting is for the owner.
+   - a drive with trouble (`kind: drive-trouble`): `box drives` on that machine says what. It stopped answering: only a restart, often
+     only switching the power off, brings it back: ask. New connection errors: ask the owner to reseat or change its cable.
+     Damaged spots: say what is only on that drive and ask for a new one. treehouse itself puts nothing on it meanwhile.
    - a passphrase at every start (`kind: passphrase`): ask at once which one they want. Either the machine unlocks itself with its
      security chip (whoever carries the whole machine off can then start it; the drive alone stays locked), or it stops
      restarting at night (updates then wait for a person).

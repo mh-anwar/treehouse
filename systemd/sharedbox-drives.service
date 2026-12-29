@@ -1,0 +1,14 @@
+[Unit]
+Description=sharedbox: look at the drives, and move idle temporary files to a second one
+
+[Service]
+# its own service: a drive that stops answering holds up this one, never the cleanups
+Type=oneshot
+ExecStart=/usr/lib/sharedbox/sharedbox-janitor drives
+Nice=19
+IOSchedulingClass=idle
+CPUWeight=10
+TimeoutStartSec=6h
+# what waits for a dead drive can't be stopped: it is left behind, and the next look still starts
+KillMode=process
+MemoryMax=1G

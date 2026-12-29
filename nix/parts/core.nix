@@ -30,6 +30,7 @@ let
   alwaysServices = [ "sharedbox-web" "sharedbox-checkq" "sharedbox-tune" "sharedbox-agent-guard" ];
   alwaysTimers = [ "sharedbox-janitor" "sharedbox-tools-update" "sharedbox-tick" "sharedbox-fed"
                    "sharedbox-health-sample" "sharedbox-health-check" "sharedbox-wifi-guard"
+                   "sharedbox-drives"  # idle folders in /tmp go to a second drive (SPARE_DRIVES)
                    "sharedbox-sweep"   # the smart janitor (reports only unless JANITOR_MODE=act)
                    # the other machines: an alert and a wake-up only for one that dropped off unplanned and didn't
                    # come back by itself (planned work: `box maintenance on`)
