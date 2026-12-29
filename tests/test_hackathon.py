@@ -138,6 +138,13 @@ class ProbeTest(unittest.TestCase):
         self.assertEqual((asked, out["unverified"]), (["claude", "codex"], []))
         out = probe({"claude": {"ok": False, "state": "rejected"}, "codex": {"ok": False, "state": "unverified"}})
         self.assertEqual((out["signins"]["claude"], out["unverified"]), (False, ["codex"]))
+        asked.clear()
+        del logins["codex"]["verified"]      # an older treehouse says "done" for any saved sign-in
+        out = probe({"claude": good})
+        self.assertEqual((asked, out["unverified"], out["old_check"]), (["claude"], ["codex"], True))
+        rows = h.assess({n: {"reachable": True, "probe": dict(good_probe(n), unverified=["codex"], old_check=True)} for n in BOXES},
+                        "alpha", BOXES, [], envs_all())
+        self.assertEqual(rows[1]["problems"][0]["next"], "box friends update (on %s)" % rows[1]["machine"])
         logins["claude"]["verified"] = logins["codex"]["verified"] = True
         asked.clear()
         probe({})

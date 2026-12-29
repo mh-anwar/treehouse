@@ -171,7 +171,8 @@ def fold(events):
     """Current state: tasks, locks, last activity per identity, decisions."""
     tasks, locks, seen, decisions, briefs = {}, {}, {}, [], []
     now = 0
-    state = {"tasks": tasks, "locks": locks, "seen": seen, "decisions": decisions, "briefs": briefs}
+    state = {"tasks": tasks, "locks": locks, "seen": seen, "decisions": decisions, "briefs": briefs,
+             "freeze": None}
     for ev in events:
         if not isinstance(ev, dict) or type(ev.get("id")) is not int:
             continue
@@ -299,6 +300,8 @@ def relevant(ev, user, label="", mode="me", my_tasks=()):
         return t in ("done", "blocked", "release") and str(ev.get("task")) == mode[5:]
     to = ev.get("to")
     mine = to in (user, ident(user, label)) if to else False
+    if t == "review":
+        return mine
     if t in ("msg", "task"):
         return mine or (not to and t == "task") or (to in ("all", "everyone") and t == "msg")
     if t in ("done", "blocked", "release"):

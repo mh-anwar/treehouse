@@ -7,11 +7,10 @@
 
 It hears every program start from the kernel (the proc connector, so nothing is missed between polls; /proc is
 polled every second when that isn't available). A new check over CHECK_SLOTS is stopped (SIGSTOP) before it does
-any work and continued (SIGCONT) when a slot frees: the account with the fewest running checks first, then the
-oldest. Its stderr, when it's a pipe or a terminal, gets one line saying it waits and one when it starts. A waiting
-check that is sent HUP/INT/QUIT/TERM is continued at once so it can exit. The state is in /run/sharedbox/checkq.json
-(no names or commands of other accounts: uid and the tool's name only). A check that uses many cores takes several
-slots; Nix builds, VMs and job containers are measured, never paused, and take slots too (sbcheckq.py). CHECK_SLOTS=0 turns the queue off.
+any work and continued (SIGCONT) when a slot frees. The weighted policy starts in report mode. Pipes and terminals
+get one line saying a check waits and one when it starts. A waiting check that is sent HUP/INT/QUIT/TERM is continued
+at once so it can exit. Only totals are public. Nix builds, VMs and job containers are measured, never paused, and
+take slots too. CHECK_SLOTS=0 turns the queue off.
 """
 
 import os
@@ -28,7 +27,7 @@ sys.path.insert(0, os.environ.get("SHAREDBOX_LIB", os.path.dirname(os.path.realp
 import sbcommon as sb  # noqa: E402
 import sbcheckq as q  # noqa: E402
 
-STATE = "/run/sharedbox/checkq.json"
+STATE = q.STATE
 NETLINK_CONNECTOR = 11
 CN_IDX_PROC = 1
 PROC_CN_MCAST_LISTEN = 1
@@ -40,6 +39,15 @@ HOST = socket.gethostname()
 
 def log(msg):
     print(time.strftime("%H:%M:%S ") + msg, flush=True)
+
+
+def difference(reason, before, after):
+    def describe(rec):
+        if rec is None:
+            return "wait"
+        kind = "foreground" if rec["interactive"] else "batch"
+        return f"start {kind} (weight {rec['w']})"
+    log(f"comparison {reason}: {describe(before)} -> {describe(after)}")
 
 
 def connector():
@@ -119,10 +127,17 @@ def nix_builders():
 class Daemon:
     def __init__(self, observe=False, only_test=False):
         cfg = sb.load_config()
-        self.queue = q.Queue(q.slots(cfg, os.cpu_count()), sb.cfg_int(cfg, "CHECK_HOLD_MAX_MIN") * 60 or 1800)
+        self.queue = q.Queue(q.slots(cfg, os.cpu_count()), sb.cfg_int(cfg, "CHECK_HOLD_MAX_MIN") * 60 or 1800,
+                             mode=cfg.get("CHECK_FAIR", "report"), headroom=cfg.get("CHECK_HEADROOM") == "on",
+                             difference=difference)
+        self.generation = time.monotonic_ns()
+        self.views = {}
+        self.recovery = None
+        self.hz = os.sysconf("SC_CLK_TCK")
         self.observe, self.only_test = observe, only_test
         self.wrote = 0.0
         self.peers_line = ""
+        self.peers_at = 0.0
         self.ncpu = os.cpu_count() or 1
         self.meter, self.measured, self.vms = q.Meter(), 0.0, set()
         self.builders = nix_builders()
@@ -143,29 +158,28 @@ class Daemon:
         me = sb.tailscale_ip4()
         while True:
             try:
+                started = time.monotonic()
                 self.peers_line = self.peer_line(sbmulti, cfg, port, me)
+                self.peers_at = started
             except Exception as e:  # noqa: BLE001 - the hint is optional; never stop the queue over it
                 log(f"peers: {e!r}")
             time.sleep(30)
 
     @staticmethod
     def peer_line(sbmulti, cfg, port, me):
-        if True:
-            free = []
-            for name, ip in sb.boxes(cfg).items():
-                if ip == me:
-                    continue
-                d, _ = sbmulti.fetch_box(ip, port)
-                c = (d or {}).get("checks")
-                if isinstance(c, dict) and c.get("slots") and not d.get("maintenance"):
-                    n = c["slots"] - (c.get("holding") or 0) - (c.get("waiting") or 0)
-                    if n > 0:
-                        free.append((n, name))
-            if not free:
-                return ""
-            n, name = max(free)
-            return (f" {name} has {n} free: `heavy --anywhere -- CMD` runs checks that don't need this machine's "
-                    "databases or servers there.")
+        free = []
+        for name, ip in sb.boxes(cfg).items():
+            if ip == me:
+                continue
+            data, _ = sbmulti.fetch_box(ip, port)
+            n = q.peer_room(data)
+            if n and sbmulti.score(data) > 0:
+                free.append((n, name))
+        if not free:
+            return ""
+        n, name = max(free)
+        return (f" {name} reported {n} free slots. For future tests that need no local databases or servers, "
+                "try heavy --anywhere.")
 
     def owner_of_check(self, pid):
         """Is an ancestor already a tracked check (then this process is part of it)?"""
@@ -198,10 +212,26 @@ class Daemon:
         if not what or q.in_container(pid) or self.owner_of_check(pid):
             return
         w = q.weight(argv, what, self.ncpu, self.queue.slots)
-        verdict = self.queue.add(pid, st["uid"], what, now, w)
+        born, foreground = q.session(pid, st["uid"])
+        verdict = self.queue.add(pid, st["uid"], what, now, w, interactive=foreground,
+                                 frees=env.get("TREEHOUSE_FREES"), priority=env.get("TREEHOUSE_PRIORITY"))
         if verdict == "wait":
+            # A rescan can find work that has been writing files for minutes. Only a heavy job that still waits for its
+            # turn, and has started nothing, is safe to pause after its first moments.
+            fresh = born is not None and time.clock_gettime(time.CLOCK_BOOTTIME) - born / self.hz < q.FRESH_S
+            if not fresh and not q.before_turn(pid, argv):
+                self.queue.release(pid, now)
+                self.write_state(now)
+                return
+            if not self.observe and foreground and self.queue.mode == "on" and self.queue.fits(w, now):
+                admitted = self.queue.admit(now)
+                self.resume([p for p in admitted if p != pid], now)
+                if pid in admitted:
+                    self.write_state(now)
+                    return
+            self.queue.waiting[pid]["born"] = born
             if self.observe:
-                log(f"would queue {pid} uid {st['uid']} {what} (#{self.queue.position(pid)})")
+                log(f"would queue check (weight {w})")
                 self.queue.release(pid, now)
                 return
             try:
@@ -210,14 +240,12 @@ class Daemon:
                 self.resume(self.queue.gone(pid, now), now)   # gone() may admit waiters: they must be continued
                 self.write_state(now)
                 return
-            n = len(self.queue.counted(now))
-            busy = " and Nix builds, VMs or containers" if self.queue.others else ""
-            tell(pid, f"{n} check{'' if n == 1 else 's'}{busy} already run on {HOST}; this {what} waits its turn (#{self.queue.position(pid)} in "
-                      "line) and starts by itself. Don't stop it; do other work meanwhile."
-                      + self.peers_line)
-            log(f"queued {pid} uid {st['uid']} {what} (#{self.queue.position(pid)})")
-        else:
-            log(f"running {pid} uid {st['uid']} {what}")
+            self.write_state(now)
+            tell(pid, f"Your check waits its turn on {HOST} and starts by itself. "
+                      + self.queue.wait_reason(pid, now) + (self.peers_line if now - self.peers_at < 60 else ""))
+            log(f"queued check (weight {w})")
+            return
+        log(f"running check (weight {w})")
         self.write_state(now)
 
     def resume(self, pids, now):
@@ -230,7 +258,7 @@ class Daemon:
             except ProcessLookupError:
                 todo += self.queue.gone(pid, now)   # the slot it held goes to the next one, which must be continued
                 continue
-            tell(pid, f"starting {rec.get('what', 'the check')} now (waited {int(rec.get('waited', 0))} s)")
+            tell(pid, f"Your check is starting after {int(rec.get('waited', 0))} s.")
             log(f"resumed {pid} after {int(rec.get('waited', 0))} s")
 
     def on_exit(self, pid, now):
@@ -241,12 +269,15 @@ class Daemon:
     def tick(self, now):
         """Every second: drop the dead (missed exit events), let killed waiters go, admit anyone a slot freed for
         (a check that outlived CHECK_HOLD_MAX_MIN stops holding one)."""
+        changed = False
         for pid in list(self.queue.running) + list(self.queue.waiting):
             if not os.path.exists(f"/proc/{pid}"):
+                changed = True
                 self.resume(self.queue.gone(pid, now), now)   # the waiters gone() admits are still stopped
         for pid in list(self.queue.waiting):
             st = q.read_status(pid)
             if st and q.wants_to_die(st["pending"]):
+                changed = True
                 self.queue.release(pid, now)
                 try:
                     os.kill(pid, signal.SIGCONT)
@@ -255,8 +286,9 @@ class Daemon:
                 log(f"let {pid} go: it was told to stop while waiting")
         if now - self.measured >= 5:
             self.measure(now)
-        self.resume(self.queue.admit(now), now)
-        if now - self.wrote >= 5:
+        admitted = self.queue.admit(now)
+        self.resume(admitted, now)
+        if changed or admitted or now - self.wrote >= 5:
             self.write_state(now)
 
     def scan(self, now):
@@ -267,11 +299,27 @@ class Daemon:
 
     def write_state(self, now):
         self.wrote = now
-        snap = self.queue.snapshot(now)
-        snap["ts"] = int(time.time())
+        recovery = [{"pid": p, "uid": r["uid"], "born": r.get("born")} for p, r in self.queue.waiting.items()]
         try:
             os.makedirs(os.path.dirname(STATE), exist_ok=True)
-            sb.write_json(STATE, snap, mode=0o644)
+            if recovery != self.recovery:
+                sb.write_json(STATE, {"waiting": recovery}, mode=0o600)
+                self.recovery = recovery
+            snap = self.queue.snapshot(now)
+            snap.update(ts=int(time.time()), generation=self.generation)
+            sb.write_json(STATE + ".summary", snap)
+            folder = STATE + ".users"
+            os.makedirs(folder, mode=0o711, exist_ok=True)
+            views = self.queue.accounts(now)
+            for uid, view in views.items():
+                if view != self.views.get(uid):
+                    sb.write_json(f"{folder}/{uid}", dict(view, generation=self.generation), mode=0o400, owner=(uid, -1))
+            for uid in self.views.keys() - views.keys():
+                try:
+                    os.unlink(f"{folder}/{uid}")
+                except FileNotFoundError:
+                    pass
+            self.views = views
         except OSError:
             pass
 
@@ -292,6 +340,8 @@ class Daemon:
             pid = r.get("pid") if isinstance(r, dict) else None
             st = q.read_status(pid) if isinstance(pid, int) else None
             if st and st.get("state") == "T" and st.get("uid") == r.get("uid"):
+                if r.get("born") is not None and q.session(pid, st["uid"])[0] != r["born"]:
+                    continue
                 try:
                     os.kill(pid, signal.SIGCONT)
                     log(f"continued {pid}, left stopped by an earlier run")
@@ -300,6 +350,7 @@ class Daemon:
 
     def run(self):
         self.recover()
+        self.write_state(time.monotonic())
         if len(sb.boxes(sb.load_config())) > 1:
             threading.Thread(target=self.watch_peers, daemon=True).start()
         s = connector()

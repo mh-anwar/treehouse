@@ -29,6 +29,7 @@ from sbwebservers import (
     running_section, servers_section, stop_text)
 from sbwebpeople import (
     compose_pre, inbox_section, people_section, team_section, telegram_link_card, telegram_row, telegram_setup_section)
+from sbwebteam import has_teams, placements_card, team_work_card
 from sbwebt3app import app_help, owner_app_details, owner_app_row, prompt_body, t3_app_elsewhere
 from sbwebaccount import (
     AGY_T3, ai_accounts_section, archive_date, archive_notice, connect_section, issues_row, owner_login_rows,
@@ -144,12 +145,12 @@ ADMIN_TABS = (("people", "Friends"), ("running", "All running"), ("settings", "S
               ("events", "Activity"))
 TAB_ALIAS = {"boxes": "machines"}  # old ?tab= links (the owner-only Boxes tab became everyone's Machines tab)
 # old links and bookmarks to /_box/me#something: which tab that card lives on now (the page's script moves there)
-HASH_TAB = {"start": "home", "app": "home", "people": "home", "activity": "home", "needs": "home",
+HASH_TAB = {"start": "home", "app": "home", "people": "home", "activity": "home", "needs": "home", "team-work": "home",
             "messages": "messages", "history": "history", "servers": "servers", "shared": "servers", "running": "servers", "logs": "servers", "running-all": "running",
             "account": "account", "dash": "account", "team": "account", "telegram": "account", "peers": "account",
             "archive": "account", "more": "account", "projects": "account", "skills": "account",
             "admin": "admin", "friends": "people", "invite": "people", "requests": "people", "boxes": "machines",
-            "machines": "machines",
+            "machines": "machines", "placements": "machines",
             "settings": "settings", "hackathon": "settings", "telegram-setup": "settings", "update": "settings",
             "cleanup": "servers", "cleanup-settings": "settings",
             "events": "events"}
@@ -431,7 +432,7 @@ def owner_page(ip, who, name, rec, result=None, rng="24h", tab="", card="", pre=
     base = "/_box"
     tok = token_for(ip, who["id"])
     btn = portal_btn(tok, base)
-    st, more_data = portal_bundle(ip, who)
+    st, more_data = portal_bundle(ip, who, tab)
     shared, msg, where, tg = (more_data[k] for k in ("shared", "msg", "where", "tg"))
     view = str((result or {}).get("_view") or "")
     if result and not card:
@@ -450,6 +451,7 @@ def owner_page(ip, who, name, rec, result=None, rng="24h", tab="", card="", pre=
             parts.append(hackathon_banner(name))
             parts.append(needs_section(machine_needs(base) + needs_items(base, msg, st, name, btn=btn)
                                        + backup_password_item(btn), slot))
+            parts.append(team_work_card(more_data.get("work"), display_names(where)))
             parts.append(people_section(where, name, tok, base, slot))
         elif tab == "messages":
             parts.append(inbox_section(msg, where, tok, base, bool(tg.get("linked")), slot,
@@ -459,7 +461,7 @@ def owner_page(ip, who, name, rec, result=None, rng="24h", tab="", card="", pre=
             parts.append(cleanup_section(st, btn, slot))
             parts.append(running_section(name, rec, st, btn, slot))
         elif tab == "machines":
-            parts.append(machines_tab(True, None, where, btn=btn, slot=slot))
+            parts += [machines_tab(True, None, where, btn=btn, slot=slot), placements_card(more_data.get("work"))]
         elif tab == "account":
             logins = st.get("logins") or {}
             rows = [r for r in [owner_app_row(st, logins, btn, base)] + owner_login_rows(st, logins, btn)
@@ -498,11 +500,13 @@ def page_script():
     return f"<script>window.SB_FAIL={json.dumps(fail).replace('</', '<\\/')};{START_JS}</script>"
 
 
-def portal_bundle(ip, who):
+def portal_bundle(ip, who, tab=""):
     """Root's answers for one page view, fetched at once: status (the slow one), shared servers, inbox,
     who's here and Telegram. A missing answer becomes {"ok": False}; the page still renders."""
     calls = {"shared": ("shared-ls", {}), "msg": ("msg", {"op": "inbox"}), "where": ("where", {"op": "list"}),
              "tg": ("telegram", {"op": "status"}), "team": ("team", {"op": "list"})}
+    if resolve_tab(tab) in ("home", "machines") and has_teams():     # the two tabs that show it
+        calls["work"] = ("team-work", {})
     got = {}
 
     def one(k, action, kw):
@@ -686,7 +690,7 @@ def portal_page(ip, who, name, rec, result=None, welcome=False, rng="24h", tab="
     tok = token_for(ip, who["id"])
     gate = bool(who.get("cf_jwt"))
     base = "/_box" if gate else ""
-    st, more_data = portal_bundle(ip, who)
+    st, more_data = portal_bundle(ip, who, tab)
     shared, msg, where, tg, team = (more_data[k] for k in ("shared", "msg", "where", "tg", "team"))
     logins = st.get("logins") or {}
     btn = portal_btn(tok, base)
@@ -720,6 +724,7 @@ def portal_page(ip, who, name, rec, result=None, welcome=False, rng="24h", tab="
     try:
         if tab == "home":
             parts += [start, hackathon_banner(name), needs_section(needs_items(base, msg, st, name, btn=btn), slot),
+                      team_work_card(more_data.get("work"), display_names(where)),
                       people_section(where, name, tok, base, slot), activity_part(name),
                       "" if gate else glossary_section()]
         elif tab == "messages":
@@ -734,6 +739,7 @@ def portal_page(ip, who, name, rec, result=None, welcome=False, rng="24h", tab="
         elif tab == "machines":
             parts.append(machines_tab(False, {str(b) for b in (st.get("boxes") or {})}, where,
                                       st.get("t3_links") if isinstance(st.get("t3_links"), dict) else {}))
+            parts.append(placements_card(more_data.get("work")))
         else:
             parts += account_tab(who, name, rec, st, logins, tg, team, where, tok, base, btn, slot, rng,
                                  on_tailnet, gate, more_open=card == "more" and bool(result),

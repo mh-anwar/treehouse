@@ -1,5 +1,6 @@
 """The dashboard's buttons as commands: `box _portal` (run as the user by sharedbox-admin) and `box login`."""
 
+import functools
 import json
 import os
 import re
@@ -13,14 +14,14 @@ import sbcommon as sb
 import sbconnect
 import sbrunning
 from sbboxcore import (
-    BOX, CFG, FED_STATE, HOME, ME, UNIT_DIR, emit, fed_peers, me_box, projects_peers, read_secret,
+    BOX, CFG, FED_STATE, HOME, ME, UNIT_DIR, emit, fed_peers, fed_send_json, me_box, projects_peers, read_secret,
     sctl, user_env)
 from sbboxask import issues_on, set_issues, shared_request
 from sbboxagents import PORTAL_LOGINS, git_ident
 from sbboxserve import (
     PORTAL_SERVER_OPS, janitor_keep, janitor_stop, janitor_view, list_services, portal_own_server,
     portal_project_keep, portal_running_ok, portal_running_stop, portal_server_meta, portal_server_name,
-    portal_unit_port, rewrite_meta, running_ok_keys, serve_meta, serve_op)
+    portal_unit_port, running_ok_keys, serve_meta, server_lock, ServerBusy, note_applied, _rewrite_meta, _serve_op)
 from sbboxt3 import (
     is_t3_owner, phone_hours, portal_t3, t3_app_fleet, t3_app_here, t3_app_paired, t3_env, t3_live_env, t3_ports,
     t3_running_version, t3_up)
@@ -29,8 +30,9 @@ from sbboxskills import (
     skills_repo_conf, skills_repo_hook_msg, skills_repo_nudge, skills_repo_paths, skills_repo_push, skills_repo_set,
     skills_repo_sync)
 from sbboxaccounts import (
+    claude_use_machines,
     ACCOUNT_FILES, ACCOUNT_KEYS, ACCOUNT_LABELS, ACCOUNT_MAX, GROUP_RE, account_group, account_groups,
-    account_push, account_put, account_share, accounts_info, claude_own, claude_push,
+    account_push, account_put, account_share, accounts_info, claude_own, claude_push, codex_changed, codex_fresh,
     claude_token_info, gh_finish, login_account, mark_setup_done, portal_logged_in, portal_login_code,
     portal_login_start, portal_login_wait, portal_logout, set_account_group, set_claude_group,
     sign_in_state, t3_json)
@@ -211,6 +213,22 @@ def portal_serve_ls():
     return {"ok": True, "servers": sorted(servers, key=lambda s: s["name"])}
 
 
+def server_change(fn):
+    """A dashboard action that changes one of this account's servers: what it reads and what it writes are one step."""
+    @functools.wraps(fn)
+    def change(name, *rest):
+        own = portal_own_server(name)
+        if not own:
+            return {"ok": False, "error": "No such server. Refresh the page."}
+        try:
+            with server_lock(f"sb-{own}.service"):
+                return fn(own, *rest)
+        except ServerBusy as ex:
+            return {"ok": False, "error": str(ex)}
+    return change
+
+
+@server_change
 def portal_serve_set(name, what, value):
     """The dashboard's per-server switches: keep running (on|off), pause during hackathons (pause|keep)."""
     name = portal_own_server(name)
@@ -231,10 +249,11 @@ def portal_serve_set(name, what, value):
                else f"{name} keeps running during hackathons.")
     else:
         return {"ok": False, "error": "unknown action"}
-    rewrite_meta(name, meta)
+    _rewrite_meta(name, meta)
     return {"ok": True, "name": name, "message": msg}
 
 
+@server_change
 def portal_serve_describe(name, req):
     """What a server is for, from the dashboard: the same check and record as `box serve describe`."""
     import sbshared
@@ -248,7 +267,7 @@ def portal_serve_describe(name, req):
     meta["about"] = about
     if req.get("importance") in ("important", "safe-to-stop") and not meta.get("keep"):
         meta["importance"] = req["importance"]
-    rewrite_meta(name, meta)
+    _rewrite_meta(name, meta)
     return {"ok": True, "name": name, "message": f"Saved. {name}: {about}"}
 
 
@@ -265,6 +284,7 @@ def portal_shared_describe(name, text):
     return dict(out, name=name)
 
 
+@server_change
 def portal_serve_ctl(name, op):
     name = portal_own_server(name)
     if not name or op not in PORTAL_SERVER_OPS + ("rm",):
@@ -276,9 +296,10 @@ def portal_serve_ctl(name, op):
             os.unlink(os.path.join(UNIT_DIR, u))
         except FileNotFoundError:
             pass
+        note_applied(u, None)
         sctl("daemon-reload", capture=True)
         return {"ok": True, "name": name, "op": op, "state": "removed", "message": f"{name}: removed"}
-    r = serve_op(op, f"sb-{name}.service")
+    r = _serve_op(op, f"sb-{name}.service")
     if r.returncode != 0:
         return {"ok": False, "error": f"{op} {name} failed: " + (r.stderr or r.stdout or "").strip()[-300:]}
     state = next((s["state"] for s in list_services() if s["name"] == name), "stopped")
@@ -508,6 +529,9 @@ def cmd_portal(a):
             ident = ident if isinstance(ident, dict) else {}
             out = t3_app_here({k: str(ident.get(k) or "")[:200] for k in ("email", "ts_id", "login")},
                               phone=phone_hours(ident["phone"]) if ident.get("phone") else 0)
+        elif a.action == "t3-tell":
+            import sbtell
+            out = sbtell.receive(sys.stdin, sb.boxes(CFG))
         elif a.action == "t3-chat":  # agent chat in Telegram (sbboxchat.py; JSON on stdin)
             try:
                 req = json.loads(sys.stdin.read(200000) or "{}")
@@ -520,6 +544,8 @@ def cmd_portal(a):
             if a.key == "claude" and a.arg == "local":  # an older machine explicitly requested a private login
                 claude_own(True)
             out = portal_login_start(a.key, console=a.arg == "console")
+        elif a.action == "login-fix" and a.key == "claude":
+            out = claude_use_machines()
         elif a.action == "logout" and a.key in ACCOUNT_KEYS:
             out = portal_logout(a.key)
         elif a.action == "login-code" and a.key in PORTAL_LOGINS:
@@ -625,9 +651,15 @@ def cmd_portal(a):
             set_account_group(a.key, "" if a.arg == "-" else a.arg)  # another machine's account_share
             out = {"ok": True}
         elif a.action == "account-push" and a.key in ACCOUNT_FILES:  # this machine has the group's newest sign-in
-            notes = []
-            account_push(sorted(fed_peers()), notes, keys=(a.key,))
+            notes, peers = [], fed_peers()     # arg: only the machine that asks (an older treehouse sends to all)
+            account_push([a.arg] if a.arg in peers else sorted(peers), notes, keys=(a.key,))
             out = {"ok": True, "notes": notes}
+        elif a.action == "account-changed" and a.key == "codex":  # its file changed (the unit from codex_watch)
+            codex_changed()
+            out = {"ok": True}
+        elif a.action == "account-fresh" and a.key == "codex":  # codex's launcher, when this machine's copy is old
+            codex_fresh(starting=True)
+            out = {"ok": True}
         elif a.action == "claude-push":
             notes = []
             claude_push(sorted(fed_peers()), notes)
@@ -648,6 +680,9 @@ def cmd_portal(a):
             except ValueError:
                 req = None
             out = portal_team(req) if isinstance(req, dict) else {"ok": False, "error": "bad request"}
+        elif a.action == "team-work":  # the dashboard's Team work card: a summary of the boards this account is on
+            import sbteamview
+            out = sbteamview.answer(CFG, ME.pw_name, ME.pw_uid, HOME, time.time())
         elif a.action == "history":  # the dashboard's History tab: only reads ~/me (JSON on stdin)
             import sbhistory
             try:
@@ -713,6 +748,14 @@ def cmd_login(a):
         if a.key not in ACCOUNT_FILES:
             sys.exit(f"box login: --share-with is for {', '.join(ACCOUNT_FILES)}")
         return emit(account_share(a.key, a.share_with, a.on), a.json)
+    if getattr(a, "fix", False):
+        if a.key != "claude":
+            sys.exit("box login: --fix is for claude")
+        if a.on and a.on != me_box():
+            if a.on not in fed_peers():
+                sys.exit(f"box login: {a.on} isn't connected to this machine")
+            return emit(fed_send_json(a.on, "box _portal login-fix claude", timeout=120), a.json)
+        return emit(claude_use_machines(), a.json)
     if a.on or a.logout:
         if a.key not in ACCOUNT_KEYS + (PEER_LOGINS if not a.logout else ()):
             sys.exit(f"box login: --on / --logout work for: {', '.join(ACCOUNT_KEYS)}" + ("" if a.logout else ", t3connect"))
