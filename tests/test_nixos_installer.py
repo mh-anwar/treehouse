@@ -245,7 +245,14 @@ class Unattended(unittest.TestCase):
             plan = json.load(f)
         self.assertNotIn(code.replace("-", ""), (text + json.dumps(plan)).replace("-", ""))
         answers = test_stick.ts.full_answers(plan)
-        with mock.patch.object(ti, "stick_answers", return_value=answers):
+        # The installer checks the image's zone files. CI hosts need not have /etc/zoneinfo.
+        zones = os.path.join(stick.d, "zoneinfo")
+        os.makedirs(os.path.join(zones, "Europe"))
+        with mock.patch.dict(os.environ, TREEHOUSE_ZONEINFO=zones), mock.patch.object(ti, "stick_answers", return_value=answers):
+            with self.assertRaisesRegex(ti.Failed, "time zone"):
+                ti.auto_answers()
+            with open(os.path.join(zones, "Europe", "Berlin"), "xb"):
+                pass
             self.assertEqual(ti.auto_answers()["join_code"], code.replace("-", ""))
         with open(secret, "w") as f:
             f.write(ti.join_module().new_code("100.64.0.1"))
