@@ -56,20 +56,22 @@ class Machine:
     """One machine: the modules loaded for a home of its own."""
 
     def __init__(self, name, net):
-        self.name, self.net, self.up, self.old = name, net, True, False
+        self.name, self.net, self.up, self.old, self.drop = name, net, True, False, ()
         self.home = tempfile.mkdtemp(prefix=f"sbrenew-{name}-")
         home, os.environ["HOME"] = os.environ.get("HOME"), self.home
         try:
             self.box = sbtestenv.load_box()
         finally:
             os.environ["HOME"] = home
+        self.started = []
         b = self.box
         b.me_box = lambda: name
         b.fed_nudge = lambda: None
         b.codex_watch = lambda: None
-        b.fed_peers = lambda: {m: "" for m in net.m if m != name}
+        b.sctl = lambda *a, **k: self.started.append(a)
+        b.fed_peers = lambda: {m: "" for m, v in net.m.items() if m != name and v.up}
         b.fed_send_json = self.send
-        b._codex_server = self.codex
+        self.real_server, b._codex_server = b._codex_server, self.codex
         b.codex_dead = self.dead
 
     @property
@@ -103,100 +105,299 @@ class Machine:
 
     def send(self, peer, cmd, input_text=None, timeout=120):
         to = self.net.m[peer]
-        if not (self.up and to.up):
+        act, *args = cmd.split()[2:]
+        if not (self.up and to.up) or act in to.drop:
             return {"ok": False, "error": "no answer"}
         self.net.calls.append((self.name, peer, cmd))
-        act, *args = cmd.split()[2:]
         if act == "accounts-info":
             info = to.box.accounts_info()
             if to.old:
-                info["accounts"]["codex"].pop("renewing")
+                info["accounts"] = {k: {"group": v["group"], "age": v["age"]} for k, v in info["accounts"].items()}
             return info
         if act == "account-put":
-            return to.box.account_put(json.loads(input_text))
+            req = json.loads(input_text)
+            self.net.put.append((self.name, peer, json.loads(req["text"])["tokens"]["refresh_token"]))
+            if to.old:      # by the machines' clocks, whatever ChatGPT says
+                b = to.box
+                if req["group"] != b.account_group("codex") or req["age"] <= b.account_age("codex"):
+                    return {"ok": True, "kept": True}
+                to.write(req["text"])
+                return {"ok": True}
+            return to.box.account_put(req)
         if act == "account-push":
             to.box.account_push([args[1]] if len(args) > 1 else sorted(to.box.fed_peers()), keys=("codex",))
             return {"ok": True}
+        if act == "account-renew-ok" and not to.old:
+            return to.box.codex_promise(json.loads(input_text))
+        if act == "account-group-set":
+            error = to.box.set_account_group(args[0], "" if args[1] == "-" else args[1])
+            return {"ok": not error, "error": error}
         return {"ok": False, "error": "unknown action"}
 
 
 class Net:
     def __init__(self, *names):
-        self.m, self.calls, self.chatgpt = {}, [], ChatGPT()
+        self.m, self.calls, self.put, self.chatgpt = {}, [], [], ChatGPT()
         for n in names:
             self.m[n] = Machine(n, self)
 
 
-class Renewing(unittest.TestCase):
+NEAR = 9 * DAY + 60     # how old a sign-in is when its group renews it: a day before its end
+
+
+class Fleet(unittest.TestCase):
     def setUp(self):
         self.net = Net("ashbox", "birchbox", "oakbox")
-        self.ash, self.birch, self.oak = self.net.m.values()
-        for m in self.net.m.values():
+        self.ash, self.birch, self.oak = self.all = tuple(self.net.m.values())
+        for m in self.all:
             self.addCleanup(shutil.rmtree, m.home, True)
         for p in (mock.patch.object(self.ash.box.sb, "boxes", return_value=dict.fromkeys(self.net.m, "")),
-                  mock.patch.object(self.ash.box.time, "sleep", lambda s, real=time.sleep: real(min(s, 0.02)))):
+                  *(mock.patch.object(m.box, "WORK_WAIT", 0.3) for m in self.all)):
             p.start()
             self.addCleanup(p.stop)
 
     def all_have(self, text, *machines):
-        for m in machines or self.net.m.values():
+        for m in machines or self.all:
             m.write(text)
+            m.box.codex_observe()
+
+    def ready(self, text):
+        """As after the first tick of each: everyone has it, and knows who shares with whom."""
+        self.all_have(text)
+        for m in self.all:
+            m.box.account_tick()
+        self.net.calls.clear()
 
     def rts(self):
-        return [m.rt for m in self.net.m.values()]
+        return [m.rt for m in self.all]
 
+    @contextlib.contextmanager
+    def renewing(self, m):
+        """While m's renewal is under way: ChatGPT renewed it, and Codex hasn't saved it yet."""
+        begun, go, real = threading.Event(), threading.Event(), m.renew
+
+        def slow():
+            begun.set()
+            go.wait(20)
+            return real()
+        m.renew = slow
+        t = threading.Thread(target=m.box.codex_pass)
+        t.start()
+        self.assertTrue(begun.wait(10))
+        try:
+            yield
+        finally:
+            m.renew = real
+            go.set()
+            t.join(20)
+
+
+class Renewing(Fleet):
     def test_one_machine_renews_long_before_the_end_and_all_have_it_at_once(self):
         self.all_have(sign_in("rt-0", 8 * DAY))
-        for m in self.net.m.values():
-            m.box.codex_fresh()
-        self.assertEqual(self.net.chatgpt.asked, [])         # two days left: nothing to do, nobody asked
-        self.assertEqual(self.net.calls, [])
-        self.all_have(sign_in("rt-0", 9 * DAY + 60))
-        self.oak.box.codex_fresh()
-        self.birch.box.codex_fresh()
-        self.assertEqual(self.net.chatgpt.asked, [])         # not their turn
-        self.ash.box.codex_fresh()
+        for m in self.all:
+            m.box.codex_pass()
+        self.assertEqual((self.net.chatgpt.asked, self.net.calls), ([], []))     # two days left: nobody even asks
+        self.all_have(sign_in("rt-0", NEAR))
+        self.oak.box.codex_pass()
+        self.birch.box.codex_pass()
+        self.assertEqual(self.net.chatgpt.asked, [])         # not the first name
+        self.ash.box.codex_pass()
         self.assertEqual(self.rts(), ["rt-1"] * 3)
-        for m in self.net.m.values():
-            m.box.codex_fresh()
+        for m in self.all:
+            m.box.codex_pass()
         self.assertEqual(self.net.chatgpt.asked, ["rt-0"])
 
-    def test_the_next_one_renews_when_the_first_is_away_old_or_cannot(self):
-        for case in ("away", "old", "cannot"):
+    def test_no_renewal_ahead_unless_every_machine_agrees(self):
+        """One lost answer, an older treehouse or a machine that is off: not now."""
+        for case in ("off", "old", "accounts-info", "account-renew-ok", "busy", "promised", ""):
             with self.subTest(case):
                 self.setUp()
-                self.ash.up, self.ash.old = case != "away", case == "old"
-                self.all_have(sign_in("rt-0", 9 * DAY + 60))
-                self.birch.box.codex_fresh()
-                if case == "cannot":
-                    self.assertEqual(self.net.chatgpt.asked, [])
-                    self.all_have(sign_in("rt-0", 9 * DAY + DAY // 3))
-                    self.birch.box.codex_fresh()
-                self.assertEqual(self.birch.rt, "rt-1")
-                self.assertEqual(self.oak.rt, "rt-1")
-                self.assertEqual(self.ash.rt, "rt-0" if case == "away" else "rt-1")
+                self.ready(sign_in("rt-0", NEAR))
+                self.oak.up, self.oak.old = case != "off", case == "old"
+                self.oak.drop = (case,)
+                if case == "promised":
+                    self.assertTrue(self.ash.box.codex_promise({"from": "oakbox", "who": "x", "issued": 1 << 39})["ok"])
+                with self.oak.box._account_work(("codex",), 0) if case == "busy" else contextlib.nullcontext():
+                    for m in self.all:
+                        m.box.codex_pass()
+                self.assertEqual(self.net.chatgpt.asked, [] if case else ["rt-0"])
 
-    def test_all_starting_at_the_same_moment_with_a_copy_that_ran_out(self):
-        self.all_have(sign_in("rt-0", 11 * DAY))
-        ts = [threading.Thread(target=m.box.codex_fresh, args=(True,)) for m in self.net.m.values()]
+    def test_two_that_both_think_it_is_their_turn(self):
+        self.ready(sign_in("rt-0", NEAR))
+        self.birch.box.me_box = lambda: "aaa"                # it takes itself for the first, and so does ashbox
+        ts = [threading.Thread(target=m.box.codex_pass) for m in (self.ash, self.birch)]
         for t in ts:
             t.start()
         for t in ts:
-            t.join(30)
-        self.assertEqual(self.net.chatgpt.asked, ["rt-0"])
+            t.join(20)
+        for m in self.all:
+            m.box.codex_pass()
+        self.assertLessEqual(len(self.net.chatgpt.asked), 1)
+
+    def test_a_group_change_waits_for_a_renewal(self):
+        self.all_have(sign_in("rt-0", NEAR), self.ash, self.birch)
+        self.oak.write(sign_in("rt-b", 3600, who="bob"))
+        self.oak.box.set_account_group("codex", "work")
+        for m in self.all:
+            m.box.account_tick()
+        with self.renewing(self.ash):
+            self.assertIn("Try again", self.ash.box.set_account_group("codex", "work"))
+            self.assertIn("Try again", self.ash.box.portal_logout("codex")["error"])
+        self.assertEqual(self.rts(), ["rt-1", "rt-1", "rt-b"])
+        self.assertEqual(self.ash.box.set_account_group("codex", "work"), "")
+        self.ash.renew()                                     # Codex renews what it brought along, in the new group
+        self.ash.box.codex_changed()
+        self.assertEqual(self.oak.rt, "rt-b")
+        self.assertNotIn(("ashbox", "oakbox"), [p[:2] for p in self.net.put])    # it never even left
+        self.oak.box.codex_changed()
+        self.assertEqual(self.ash.rt, "rt-b")                # and the group's own takes its place
+
+    def test_back_in_a_group_of_the_same_account_with_the_only_good_copy(self):
+        self.all_have(sign_in("rt-0", DAY))
+        self.assertEqual(self.ash.box.set_account_group("codex", "ashbox"), "")
+        self.ash.renew()
+        self.ash.box.codex_changed()
+        self.assertEqual(self.rts(), ["rt-1", "rt-0", "rt-0"])
+        self.assertEqual(self.ash.box.set_account_group("codex", ""), "")
+        self.birch.box.codex_changed()
+        self.ash.box.codex_pass()
         self.assertEqual(self.rts(), ["rt-1"] * 3)
 
-    def test_back_from_sleep_a_start_takes_the_newer_one_instead_of_using_the_old(self):
-        self.all_have(sign_in("rt-0", 9 * DAY + 60))
+    def test_two_accounts_in_one_group_stay_apart(self):
+        self.all_have(sign_in("rt-0", NEAR), self.ash, self.birch)
+        self.oak.write(sign_in("rt-b", 60, who="bob"))
+        for chosen in (False, True):
+            if chosen:
+                for m in self.all:
+                    self.assertEqual(m.box.set_account_group("codex", "work"), "")
+                    with m.box.sb.file_lock(m.box.ACCOUNTS_CONF + ".lock"):
+                        m.box._not_stale("codex")
+            for m in self.all:
+                m.box.codex_changed()
+            self.assertEqual(self.rts(), ["rt-0", "rt-0", "rt-b"])
+        self.assertEqual(self.net.put, [])
+
+    def test_an_upgraded_private_group_is_found_before_anything_is_sent(self):
+        """birchbox and ashbox shared one since before the upgrade; only ashbox knows. A targeted request must not leak it."""
+        self.all_have(sign_in("rt-0", DAY), self.ash, self.birch)
+        self.oak.write(sign_in("rt-old", 2 * DAY))
+        self.ash.box.sb.write_json(self.mk(self.ash.box.ACCOUNTS_CONF), {"groups": {"codex": "birchbox"}})
+        self.ash.up = False
+        self.birch.box.account_push(["oakbox"], keys=("codex",))
+        self.assertEqual(self.net.put, [])                   # not certain while ashbox doesn't answer
+        self.ash.up = True
+        self.birch.box.account_push(["oakbox"], keys=("codex",))
+        self.assertEqual(self.net.put, [])
+        self.assertEqual(self.birch.box.account_group("codex"), "birchbox")
+        self.birch.write(sign_in("rt-1"))
+        self.birch.box.codex_changed()
+        self.assertEqual(self.rts(), ["rt-1", "rt-1", "rt-old"])
+
+    def test_the_receivers_own_upgraded_group_is_found_too(self):
+        self.oak.write(sign_in("rt-new", 60))
+        self.birch.write(sign_in("rt-0", DAY))
+        self.ash.box.sb.write_json(self.mk(self.ash.box.ACCOUNTS_CONF), {"groups": {"codex": "birchbox"}})
+        for up in (False, True):
+            self.ash.up = up
+            self.birch.old = not self.birch.old              # also when that one can't say that it isn't sure
+            self.oak.box.account_push(["birchbox"], keys=("codex",))
+            self.assertEqual(self.net.put, [])
+
+    def mk(self, path):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        return path
+
+    def test_once_everyone_was_heard_a_machine_that_is_off_holds_nothing_up(self):
+        self.all_have(sign_in("rt-0", DAY))
+        for m in self.all:
+            m.box.account_tick()
         self.oak.up = False
-        self.ash.box.codex_fresh()
-        self.assertEqual(self.rts(), ["rt-1", "rt-1", "rt-0"])
-        self.oak.write(sign_in("rt-0", 11 * DAY))
-        self.oak.up = True
-        self.oak.box.codex_fresh(starting=True)
+        self.ash.renew()
+        self.ash.box.codex_changed()
+        self.assertEqual(self.birch.rt, "rt-1")
+
+    def test_sign_out_hands_the_only_good_copy_over_first(self):
+        self.all_have(sign_in("rt-0", DAY))
+        self.ash.renew()                                     # saved, not delivered
+        self.assertTrue(self.ash.box.portal_logout("codex")["ok"])
+        self.assertEqual(self.rts(), ["", "rt-1", "rt-1"])
+
+    def test_sign_out_says_so_when_nobody_can_take_it(self):
+        self.all_have(sign_in("rt-0", DAY))
+        for m in self.all:
+            m.box.account_tick()
+        self.birch.up = self.oak.up = False
+        self.ash.renew()
+        for error in (self.ash.box.portal_logout("codex").get("error"), self.ash.box.set_account_group("codex", "work")):
+            self.assertIn("birchbox, oakbox", error)
+        self.assertEqual((self.ash.rt, self.ash.box.account_group("codex")), ("rt-1", ""))
+        self.birch.up = True
+        self.ash.box.codex_changed()
+        self.birch.up = False
+        self.assertTrue(self.ash.box.portal_logout("codex")["ok"])   # birchbox has it since
+
+    def test_clocks_that_are_off_change_nothing(self):
+        self.all_have(sign_in("rt-0", 3600))
+        good = sign_in("rt-1", 60, clock=-7200)              # renewed by a machine two hours behind
+        self.ash.write(good)
+        self.ash.box.codex_changed()
+        self.assertEqual(self.rts(), ["rt-1"] * 3)
+        self.oak.write(sign_in("rt-0", 3600))
+        self.assertTrue(self.oak.box.codex_fetch())
         self.assertEqual(self.oak.rt, "rt-1")
-        self.assertEqual(self.net.chatgpt.asked, ["rt-0"])
-        self.assertGreater(int(self.oak.box.fed_read(self.oak.box.CODEX_DUE)), time.time() + 9 * DAY)
+        self.birch.write(sign_in("rt-0", 3600, clock=7200))  # and an old one by a machine ahead
+        self.birch.box.codex_changed()
+        self.assertEqual(self.ash.rt, "rt-1")
+
+    def test_equal_or_unknown_issue_times_replace_nothing(self):
+        now = int(time.time())
+        with mock.patch.object(time, "time", return_value=now):
+            a, b = sign_in("rt-a", 60), sign_in("rt-b", 60, clock=300)
+        d = json.loads(b)
+        d["tokens"]["access_token"] = "unreadable"
+        for other in (b, json.dumps(d)):
+            for first, second in ((a, other), (other, a)):
+                self.ash.write(first)
+                self.birch.write(second)
+                self.ash.box.codex_changed()
+                self.birch.box.codex_changed()
+                self.assertEqual((self.ash.box.account_read("codex"), self.birch.box.account_read("codex")), (first, second))
+
+    def test_an_older_treehouse_gets_only_what_is_surely_newer(self):
+        self.oak.old = True
+        self.all_have(sign_in("rt-0", 3600))
+        self.oak.write(sign_in("rt-1", 60, clock=-7200))     # the good one; its clock says it is the older
+        self.ash.box.codex_changed()
+        self.assertEqual(self.oak.rt, "rt-1")
+        self.all_have(sign_in("rt-0", 3600))
+        self.ash.write(sign_in("rt-1"))
+        self.ash.box.codex_changed()
+        self.assertEqual(self.rts(), ["rt-1"] * 3)           # it had what this machine had before
+
+    def test_signed_out_on_purpose_stays_signed_out(self):
+        for case in ("five minutes ahead", "before the first tick"):
+            with self.subTest(case):
+                self.setUp()
+                for m in self.all:
+                    m.write(sign_in("rt-0", 60, clock=300))
+                self.oak.box.codex_observe()                 # the launcher does this before `codex logout`
+                os.unlink(self.oak.box.CODEX_AUTH)
+                self.ash.box.account_push(["birchbox", "oakbox"], keys=("codex",))
+                self.assertTrue(self.oak.box.account_put({"key": "codex", "group": "", "sure": True, "text": self.ash.box.account_read("codex"),
+                                                          "age": self.ash.box.account_age("codex")})["kept"])
+                self.assertFalse(self.oak.box.codex_fetch())
+                self.assertEqual(self.oak.rt, "")
+                self.ash.write(sign_in("rt-new"))            # a later sign-in counts again
+                self.ash.box.codex_changed()
+                self.assertEqual(self.rts(), ["rt-new"] * 3)
+        self.assertTrue(self.birch.box.portal_logout("codex")["ok"])     # `box login codex --logout`: out of the group
+        self.ash.write(sign_in("rt-newer", -4))
+        self.ash.box.codex_changed()
+        self.assertEqual(self.rts(), ["rt-newer", "", "rt-newer"])
+        self.assertEqual(self.birch.box.set_account_group("codex", ""), "")  # back by choice: what the group has, at once
+        self.ash.box.account_push(["birchbox"], keys=("codex",))
+        self.assertEqual(self.birch.rt, "rt-newer")
 
     def test_already_used_asks_the_group_before_it_is_called_signed_out(self):
         self.all_have(sign_in("rt-0", 11 * DAY))
@@ -207,49 +408,33 @@ class Renewing(unittest.TestCase):
         self.assertEqual(self.oak.box.sign_in_state("codex"), "verified")
 
     def test_ended_at_chatgpt_for_everyone_says_so_and_stops_asking(self):
-        self.all_have(sign_in("rt-0", 9 * DAY + DAY - 60))
+        self.ready(sign_in("rt-0", 11 * DAY - 7 * 3600, life=11 * DAY))
         self.net.chatgpt.good = set()
-        self.ash.box.codex_fresh()
-        self.assertEqual(self.ash.box.sign_in_state("codex"), "rejected")
+        with mock.patch.object(self.ash.box, "codex_dead", return_value=True):
+            self.ash.box.codex_pass()
         self.assertEqual(self.ash.box.account_groups("codex")["ashbox"]["state"], "rejected")
-        n = len(self.net.chatgpt.asked)
-        self.ash.box.codex_fresh()
-        self.assertEqual(len(self.net.chatgpt.asked), n)
+        self.ash.box.codex_pass()
+        self.assertEqual(self.net.chatgpt.asked, ["rt-0"])
         self.birch.write(sign_in("rt-new"))                  # signed in again on another one
         self.birch.box.codex_changed()
         self.assertEqual(self.rts(), ["rt-new"] * 3)
         self.assertEqual(self.ash.box.sign_in_state("codex"), "saved")
 
-    def test_alone_or_offline_codex_renews_by_itself(self):
-        self.all_have(sign_in("rt-0", 9 * DAY + 60))
-        self.ash.up = False
-        self.ash.box.codex_fresh()
-        self.assertEqual(self.net.chatgpt.asked, [])
-        self.assertFalse(os.path.exists(self.ash.box.CODEX_CLAIM))
-
-    def test_a_renewal_that_fails_is_not_repeated_every_ten_minutes(self):
-        self.all_have(sign_in("rt-0", 9 * DAY + 60))
-        with mock.patch.object(self.ash.box, "_codex_renew", return_value=False) as renew:
-            self.ash.box.codex_fresh()
-            self.ash.box.codex_fresh()
-            renew.assert_called_once()
-        self.assertEqual(self.ash.box.sign_in_state("codex"), "verified")    # only no connection: it still works
-
-    def test_two_groups_and_another_account_stay_apart(self):
-        self.all_have(sign_in("rt-0", 9 * DAY + 60), self.ash, self.birch)
-        self.birch.box.set_account_group("codex", "work")
-        self.oak.write(sign_in("rt-b", 60, who="bob"))       # in the shared group since before, another account
-        self.ash.box.codex_fresh()
-        self.assertEqual(self.rts(), ["rt-1", "rt-0", "rt-b"])    # a newer sign-in of somebody else doesn't stop the renewal
-        self.assertFalse(self.birch.box.codex_fetch())
-
-    def test_an_older_file_never_replaces_a_newer_one(self):
-        new, old = sign_in("rt-1", 60, clock=-7200), sign_in("rt-0", 3600)
-        self.ash.write(new)                                  # renewed there with a clock two hours behind
-        req = {"key": "codex", "group": "", "text": old, "age": self.ash.box._codex_refresh(old)}
-        self.assertGreater(req["age"], self.ash.box.account_age("codex"))
-        self.assertTrue(self.ash.box.account_put(req)["kept"])
-        self.assertEqual(self.ash.rt, "rt-1")
+    def test_a_start_waits_two_seconds_at_most_and_never_renews(self):
+        self.all_have(sign_in("rt-0", 11 * DAY))
+        t = time.monotonic()
+        self.oak.box.codex_start()                           # the unit has everything to do with slow machines
+        self.assertLess(time.monotonic() - t, 2.6)
+        self.assertEqual(self.oak.started, [("start", "--no-block", "treehouse-codex-sign-in-renew.service")])
+        self.assertEqual(self.net.calls, [])
+        self.assertGreater(int(self.oak.box.fed_read(self.oak.box.CODEX_DUE)), time.time() + 50)
+        for m in self.all:
+            m.box.codex_pass()
+        self.assertEqual(self.net.chatgpt.asked, [])         # Codex may be at it this very moment
+        self.ash.write(sign_in("rt-1"))
+        self.oak.box.sctl = lambda *a, **k: self.oak.box.codex_pass()
+        self.oak.box.codex_start()
+        self.assertEqual(self.oak.rt, "rt-1")
 
     def test_a_copy_waits_while_codex_saves(self):
         self.ash.write(sign_in("rt-0", DAY))
@@ -267,32 +452,41 @@ class Renewing(unittest.TestCase):
         t.join(10)
         self.assertEqual(self.ash.rt, "rt-1")
 
-    def test_signed_out_on_purpose_stays_signed_out(self):
-        self.all_have(sign_in("rt-0", DAY))
-        for m in self.net.m.values():
-            m.box.codex_changed()
-        os.unlink(self.oak.box.CODEX_AUTH)                   # `codex logout`
-        self.ash.box.account_push(["birchbox", "oakbox"], keys=("codex",))
-        self.assertFalse(self.oak.box.codex_fetch())
-        self.assertEqual(self.oak.rt, "")
-        self.ash.write(sign_in("rt-new", -2))                # a new sign-in counts again
-        self.ash.box.codex_changed()
-        self.assertEqual(self.rts(), ["rt-new"] * 3)
-        self.birch.box.portal_logout("codex")                # `box login codex --logout`: out of the group
-        self.ash.write(sign_in("rt-newer", -4))
-        self.ash.box.codex_changed()
-        self.assertEqual(self.rts(), ["rt-newer", "", "rt-newer"])
-        self.birch.box.set_account_group("codex", "")        # and back in by choice: what the group has, at once
-        self.ash.box.account_push(["birchbox"], keys=("codex",))
-        self.assertEqual(self.birch.rt, "rt-newer")
-
     def test_nothing_secret_leaves_the_file(self):
-        self.all_have(sign_in("rt-0", 11 * DAY))
-        self.ash.box.codex_fresh(starting=True)
+        self.ready(sign_in("rt-0", NEAR))
+        self.ash.box.codex_pass()
+        self.assertEqual(self.rts(), ["rt-1"] * 3)
         self.assertNotIn("rt-", "".join(c for *_, c in self.net.calls))
-        for m in self.net.m.values():
+        for m in self.all:
+            said = json.dumps(m.box.accounts_info())
             for name in os.listdir(os.path.join(m.home, ".sharedbox")):
-                self.assertNotIn("rt-", m.box.fed_read(os.path.join(m.home, ".sharedbox", name)))
+                said += m.box.fed_read(os.path.join(m.home, ".sharedbox", name))
+            for secret in ("rt-", "acc-ada", "ada@", jwt(sub="ada")[:20]):
+                self.assertNotIn(secret, said)
+
+
+class OwnProcess(unittest.TestCase):
+    def test_a_renewal_outlives_whoever_waits_for_it(self):
+        """A Codex that has used the token up and saves the new one only after the deadline, and has more to say than fits a pipe."""
+        m = Machine("ashbox", None)
+        self.addCleanup(shutil.rmtree, m.home, True)
+        m.write(sign_in("rt-0", NEAR))
+        with open(os.path.join(m.home, "new"), "w") as f:
+            f.write(sign_in("rt-1"))
+        os.makedirs(os.path.join(m.home, ".local", "bin"))
+        path = os.path.join(m.home, ".local", "bin", "codex")
+        with open(path, "w") as f:
+            f.write('#!/bin/sh\nread a; read b; read c\nsleep 1.5\nhead -c 200000 /dev/zero | tr "\\0" "x"\n'
+                    'echo\ncp ~/new "$CODEX_HOME/n" && mv "$CODEX_HOME/n" "$CODEX_HOME/auth.json"\n')
+        os.chmod(path, 0o755)
+        with mock.patch.dict(os.environ, HOME=m.home), m.real_server(0.3) as (send, answers):
+            send({"id": 3, "method": "account/read", "params": {"refreshToken": True}})
+            self.assertEqual(list(answers), [])
+        for _ in range(100):
+            if m.rt == "rt-1":
+                break
+            time.sleep(0.1)
+        self.assertEqual(m.rt, "rt-1")
 
 
 class Watch(unittest.TestCase):
@@ -312,6 +506,7 @@ class Watch(unittest.TestCase):
 
 class Launcher(unittest.TestCase):
     """What codex's launcher does before it starts Codex."""
+    slow = ""
 
     def asks(self, due, *args, **env):
         d = tempfile.mkdtemp(prefix="sbshim-")
@@ -321,23 +516,35 @@ class Launcher(unittest.TestCase):
             with open(os.path.join(d, ".sharedbox", "codex-due"), "w") as f:
                 f.write(f"{int(time.time()) + due}\n")
         with open(os.path.join(d, "box"), "w") as f:
-            f.write('#!/bin/sh\necho "$@" >> "$HOME/asked"\necho noise\n')
+            f.write('#!/bin/sh\necho "$@" >> "$HOME/asked"\necho noise\n' + self.slow)
         os.chmod(os.path.join(d, "box"), 0o755)
         text = tools.shim_text({}, "@openai/codex", "codex")
         text = text[:text.index("exec ")] + 'echo "started $*"\n'
         r = subprocess.run(["sh", "-c", text, "codex", *args], env={"HOME": d, "PATH": d + ":" + os.environ["PATH"], **env},
                            capture_output=True, text=True)
         self.assertEqual((r.stdout, r.stderr), (f"started {' '.join(args)}\n", ""))
-        return os.path.exists(os.path.join(d, "asked"))
+        try:
+            with open(os.path.join(d, "asked")) as f:
+                return f.read().split()[1]
+        except FileNotFoundError:
+            return None
 
     def test_only_an_old_shared_copy_asks_first(self):
-        self.assertTrue(self.asks(-5, "app-server"))
-        self.assertTrue(self.asks(-5, "app-server", CODEX_HOME=""))
-        self.assertFalse(self.asks(500, "app-server"))
-        self.assertFalse(self.asks(None, "app-server"))
-        self.assertFalse(self.asks(-5, "login"))
-        self.assertFalse(self.asks(-5, "app-server", CODEX_HOME="/elsewhere"))
-        self.assertFalse(self.asks(-5, "app-server", TREEHOUSE_CODEX_CHECKED="1"))
+        self.assertEqual(self.asks(-5, "app-server"), "account-fresh")
+        self.assertEqual(self.asks(-5, "app-server", CODEX_HOME=""), "account-fresh")
+        self.assertIsNone(self.asks(500, "app-server"))
+        self.assertIsNone(self.asks(None, "app-server"))
+        self.assertIsNone(self.asks(-5, "app-server", CODEX_HOME="/elsewhere"))
+        self.assertIsNone(self.asks(-5, "app-server", TREEHOUSE_CODEX_CHECKED="1"))
+
+    def test_a_sign_out_is_noted_first(self):
+        self.assertEqual(self.asks(None, "logout"), "account-noted")
+        self.assertEqual(self.asks(-5, "-c", "x=1", "login"), "account-noted")
+
+    def test_a_box_that_hangs_holds_a_start_up_for_three_seconds(self):
+        self.slow, t = "exec sleep 20\n", time.monotonic()
+        self.assertEqual(self.asks(-5, "app-server"), "account-fresh")
+        self.assertLess(time.monotonic() - t, 4.5)
 
 
 if __name__ == "__main__":

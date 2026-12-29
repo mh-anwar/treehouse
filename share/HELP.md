@@ -25,9 +25,10 @@ The user's linked machines share AI subscriptions by default. Other people never
   groups; `box login KEY --share-with all|none|MACHINE [--on MACHINE]` moves a machine to the shared one, its own,
   or the same one as MACHINE, and copies that group's sign-in there at once. Signing out on one machine gives it
   its own again.
-- ChatGPT: one machine renews the shared sign-in ahead of time and the others get it at once. "Refresh token was already
-  used" on one machine: `box login codex --check` there takes the newer one from the others; only when that fails, sign in
-  again. To sign out one machine, `box login codex --logout`: `codex logout` ends the sign-in for all of them.
+- ChatGPT: when all machines answer and are up to date, one renews the shared sign-in ahead of time; the others get it
+  at once. A machine signed in to another account keeps that one until you sign out there. Codex says on one machine that
+  the refresh token was already used: `box login codex --check` there takes the newer one from the others; only when that
+  fails, sign in again. To sign out one machine, `box login codex --logout`: `codex logout` ends it for all of them.
   `box login codex --other-boxes` starts ChatGPT (or the T3 app) on every other machine at once.
 - Antigravity inside T3: T3 keeps its own sign-in; the user turns it on in T3's Settings > Providers > Antigravity
   and signs in there once more.
@@ -1276,9 +1277,10 @@ to do, what is still open. Not here and it is treehouse's or the machine's fault
 **A delegate that failed on a usage limit starts again hours later**
 - See: T3 sends it "Continue where you left off." after the reset, also when somebody else did the work meanwhile.
 - Check: `box paused` shows what restarts by itself and when; `box status` counts them.
-- Do: `box paused cancel ID` (its thread or task id). `task_cancel` right when you give the work to somebody else is enough too: treehouse
-  calls the restart off within 10 minutes, also when an identical task finished it or the parent thread is archived. If it only looks taken
-  over, it is shown and left alone. Runs already: `task_cancel` with its task id. To go on when T3 plans nothing: `box paused resume ID`.
+- Do: `task_cancel` when you give its work to somebody else: treehouse calls the restart off within 10 minutes if T3 didn't. Or
+  `box paused cancel ID` (its whole thread or task id). Anything that only looks taken over is shown and left alone: you decide.
+  Runs already: `task_cancel` with the task id `box paused` shows. To go on when T3 plans nothing: `box paused resume ID`; that wins
+  over an earlier cancellation.
 - Open: a reset within those 10 minutes can be faster. On a machine that doesn't answer it is called off once it does.
 
 **A machine still runs an old version of treehouse**
