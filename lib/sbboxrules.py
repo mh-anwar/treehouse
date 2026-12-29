@@ -218,7 +218,7 @@ def rule_fields(tl="", extras=(), nt=""):
         tools=tl, extras="\n".join(extras), notices=nt, portal=portal_url(), shared_dir=CFG["SHARED_DIR"],
         sudo_section=(HAS_SUDO.format(user=ME.pw_name, host=socket.gethostname()) if sudo_mode() == "yes" else NO_SUDO),
         serve_public=(f"\n- Public link (behind this site's sign-in, only for this user): `{sb.public_url(CFG)}/p/<port>/` (any port of the range but the first)."
-                      f" {BASE_PATH_NOTE}" if sb.public_url(CFG) else ""),
+                      f" {BASE_PATH_NOTE}" if sb.public_url(CFG) and r != (0, 0) else ""),  # the gate opens only ports of a range
         shared_public=(f"\n- Public link (behind this site's sign-in, for every member): `{sb.public_url(CFG)}/s/NAME/`."
                        f" {BASE_PATH_NOTE}" if sb.public_url(CFG) and sb.cfg_bool(CFG, "SHARED_PUBLIC_LINKS") else ""),
         connect=connect_text(),
