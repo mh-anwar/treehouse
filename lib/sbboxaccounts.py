@@ -201,19 +201,36 @@ def claude_other_copy():
 
 
 def claude_use_machines():
-    """Let `claude` start the machine's copy again, where Claude Code's own installer put a link to its copy in front of it.
-    Only that link changes, and only when it leads to a copy without a sign-in. True when it did."""
-    versions = os.path.realpath(os.path.join(HOME, ".local", "share", "claude", "versions"))
-    if not claude_other_copy() or not os.path.islink(CLAUDE_FIRST) \
-            or os.path.dirname(os.path.realpath(CLAUDE_FIRST)) != versions:
-        return False
-    tmp = f"{CLAUDE_FIRST}.treehouse-{os.getpid()}"
+    """`box login claude --fix`: put the machine's Claude Code in the place of the account's own copy. Only on request, and only
+    after the machine's one was seen to work with the shared token. What was there is kept beside it."""
+    other = claude_other_copy()
+    if not other:
+        return {"ok": True, "message": "Nothing to do: `claude` here isn't a copy without a sign-in."}
+    if ask_tool("claude") is not True:
+        return {"ok": False, "error": "The shared Claude sign-in couldn't be confirmed, so nothing was changed. "
+                                      "Check it: box login claude --check"}
+    e = {k: v for k, v in user_env().items() if not k.startswith(("CLAUDE", "ANTHROPIC"))}
     try:
-        os.symlink(CLAUDE_SHIM, tmp)
-        os.replace(tmp, CLAUDE_FIRST)
-    except OSError:
-        return False
-    return True
+        r = subprocess.run([CLAUDE_SHIM, "auth", "status"], env=e, cwd="/", stdin=subprocess.DEVNULL, capture_output=True,
+                           text=True, errors="replace", timeout=60)
+        works = r.returncode == 0 and _answer((0, r.stdout, "")).get("loggedIn") is True
+    except (OSError, subprocess.TimeoutExpired):
+        works = False
+    if not works:
+        return {"ok": False, "error": "The machine's own Claude Code doesn't start or doesn't see the sign-in, so nothing was changed."}
+    kept = f"{other}.before-treehouse-{int(time.time())}"
+    try:
+        os.rename(other, kept)          # takes whatever is there now, also when it changed a moment ago
+        try:
+            os.symlink(CLAUDE_SHIM, other)
+        except OSError:
+            if not os.path.lexists(other):
+                os.rename(kept, other)
+            raise
+    except OSError as ex:
+        return {"ok": False, "error": f"Couldn't replace {other.replace(HOME, '~', 1)}: {ex.strerror}."}
+    return {"ok": True, "message": f"`claude` here starts the machine's copy now, which uses the shared sign-in. The one before "
+                                   f"is kept: {kept.replace(HOME, '~', 1)}"}
 
 
 def sign_in_path(key):
@@ -740,7 +757,6 @@ def account_share(key, choice, box=None):
 def account_tick():
     """From the janitor's tick, about every 10 minutes: copy ChatGPT / Google sign-ins to the machines sharing them
     (Codex rotates its refresh token, so the group must get the new one soon). Claude goes with the link pass."""
-    claude_use_machines()
     if len(sb.boxes(CFG)) < 2:
         return
     peers = (sb.read_json(FED_STATE, {}) or {}).get("peers") or {}
@@ -910,10 +926,10 @@ def portal_login_wait(key, seconds):
             return {"ok": False, "state": "rejected", "error": f"{label} rejected the saved sign-in. Sign in again: box login {key}"}
         if result is None:
             return {"ok": False, "state": "unverified", "error": f"Couldn't verify the saved {label} sign-in. Try again: box login {key} --check"}
-        if key == "claude" and not claude_use_machines() and claude_other_copy():
+        if key == "claude" and claude_other_copy():
             return {"ok": False, "state": "other-copy", "error": "The shared Claude sign-in works, but `claude` here starts "
-                    f"another copy of Claude Code ({CLAUDE_FIRST.replace(HOME, '~', 1)}) that doesn't use it. Remove that "
-                    "copy, and the machine's own runs instead."}
+                    f"another copy of Claude Code ({CLAUDE_FIRST.replace(HOME, '~', 1)}) that doesn't use it. To start the "
+                    "machine's own instead: box login claude --fix (the other copy is kept)"}
         return {"ok": True, "done": True}
     deadline = time.time() + seconds
     while time.time() < deadline:
