@@ -25,9 +25,10 @@ The user's linked machines share AI subscriptions by default. Other people never
   groups; `box login KEY --share-with all|none|MACHINE [--on MACHINE]` moves a machine to the shared one, its own,
   or the same one as MACHINE, and copies that group's sign-in there at once. Signing out on one machine gives it
   its own again.
-- ChatGPT: one machine renews the shared sign-in ahead of time and the others get it at once. "Refresh token was already
-  used" on one machine: `box login codex --check` there takes the newer one from the others; only when that fails, sign in
-  again. To sign out one machine, `box login codex --logout`: `codex logout` ends the sign-in for all of them.
+- ChatGPT: when all machines answer and are up to date, one renews the shared sign-in ahead of time; the others get it
+  at once. A machine signed in to another account keeps that one until you sign out there. Codex says on one machine that
+  the refresh token was already used: `box login codex --check` there takes the newer one from the others; only when that
+  fails, sign in again. To sign out one machine, `box login codex --logout`: `codex logout` ends it for all of them.
   `box login codex --other-boxes` starts ChatGPT (or the T3 app) on every other machine at once.
 - Antigravity inside T3: T3 keeps its own sign-in; the user turns it on in T3's Settings > Providers > Antigravity
   and signs in there once more.
