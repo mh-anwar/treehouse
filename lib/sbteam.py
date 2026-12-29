@@ -155,11 +155,7 @@ def _parse(line):
         ev = json.loads(line)
     except (ValueError, RecursionError):
         return None
-    if not _event_id(ev):
-        return None
-    if "text" in ev and not isinstance(ev["text"], str):
-        ev.pop("text")
-    return ev
+    return ev if _usable(ev) else None
 
 
 def _entries(data, since=0):
@@ -169,6 +165,14 @@ def _entries(data, since=0):
         if ev and ev["id"] > since:
             since = ev["id"]
             yield ev
+
+
+def _usable(ev):
+    """Can everybody who reads the board work with this line? Members can write anything into the file."""
+    return (_event_id(ev) > 0
+            and all(isinstance(ev.get(f, ""), str) for f in ("by", "as"))
+            and all(ev.get(f) is None or isinstance(ev[f], str) for f in ("text", "to"))
+            and type(ev.get("ts", 0)) in (int, float) and 0 <= ev.get("ts", 0) < 2**53)
 
 
 def read_events(tdir, since=0, offset=0):
@@ -184,27 +188,21 @@ def read_events(tdir, since=0, offset=0):
 
 
 def fold(events):
-    """Current state: tasks, locks, last activity per identity, decisions."""
+    """Current state: tasks, locks, last activity per identity, decisions. The ids are the order, whatever order the events
+    come in: this is the one place that sorts them."""
     tasks, locks, seen, decisions, briefs = {}, {}, {}, [], []
     now = 0
     state = {"tasks": tasks, "locks": locks, "seen": seen, "decisions": decisions, "briefs": briefs,
              "freeze": None}
-    # A caller may supply an unordered snapshot. Keep the first event for each id.
     last = 0
-    for ev in sorted(events, key=_event_id):
-        if _event_id(ev) <= last:
-            continue
-        last = ev["id"]
-        if not isinstance(ev.get("by", ""), str) or not isinstance(ev.get("as", ""), str):
-            continue
-        ts = ev.get("ts", 0)
-        if type(ts) not in (int, float) or not 0 <= ts < 2**53:
-            continue
-        now = ts  # The latest board write wins, including after a clock correction.
+    for ev in sorted(filter(_usable, events), key=lambda e: e["id"]):
+        if ev["id"] == last:
+            continue   # an id counts once, the first line that has it
+        last, now = ev["id"], ev.get("ts", 0)  # The latest board write wins, including after a clock correction.
         t, who = ev.get("type"), ident(ev.get("by", "?"), ev.get("as", ""))
         seen[who] = ev.get("ts", 0)
         if t == "task":
-            tasks[ev["id"]] = {"id": ev["id"], "title": ev.get("text", ""), "for": ev.get("to"), "by": who,
+            tasks[ev["id"]] = {"id": ev["id"], "title": ev.get("text") or "", "for": ev.get("to"), "by": who,
                                "state": "open", "owner": None, "ts": ev.get("ts"), "result": None,
                                "last": ev.get("ts")}
         elif (t in ("claim", "progress", "done", "release", "blocked")
@@ -215,6 +213,7 @@ def fold(events):
                 continue
             k["last"] = ev.get("ts")
             if t == "claim":
+                sbteamplan.starting(state, ev)
                 k.update(state="claimed", owner=who)
             elif t == "progress":
                 k["note"] = ev.get("text")
@@ -474,22 +473,36 @@ def board_text(name, tdir, since=0, recent=12):
     events, _ = read_events(tdir)
     st, now = fold(events), time.time()
     out = [f"team {name} — {len(events)} events (box team wait --for me to block for the next one)"]
+    preview = sbteamplan.plan(st, now)
+    rows, fr = {r["id"]: r for r in preview["rows"]}, st["freeze"]
     act = [k for k in st["tasks"].values() if k["state"] in ("claimed", "blocked")]
     opn = [k for k in st["tasks"].values() if k["state"] == "open"]
+    if fr:
+        out.append(f"{'NEW WORK IS PAUSED' if fr['mode'] == 'freeze' else 'DEADLINE, BROAD NEW WORK WAITS'} by {fr['by']}: "
+                   f"{fr['why'] or 'no reason given'}")
+    # With everything paused the line above says it once. Suggestions switched off: needs hold nothing back.
+    wait = [k for k in opn if rows[k["id"]]["state"] in ("blocked", "clarify", "draft")
+            and preview["suggestions"] and not (fr and fr["mode"] == "freeze")]
+    waiting = {k["id"] for k in wait}
+    opn = [k for k in opn if k["id"] not in waiting]
     if act:
         out.append("IN PROGRESS:")
         out += [f"  #{k['id']} {k['title'][:90]} — {k['owner']}"
                 + (f" BLOCKED: {k.get('note')}" if k["state"] == "blocked" else "")
-                + f" (last update {ago(k['last'], now)} ago)" for k in act]
+                + f" (last update {ago(k['last'], now)} ago)"
+                + (f"\n      {rows[k['id']]['why']}" if rows[k["id"]]["state"] == "clarify" else "") for k in act]
     if opn:
-        out.append("OPEN (claim before working):")
+        out.append("OPEN (paused, don't claim yet):" if fr and fr["mode"] == "freeze" else "OPEN (claim before working):")
         out += [f"  #{k['id']} {k['title'][:90]}" + (f" (for {k['for']})" if k["for"] else "") for k in opn]
+    if wait:
+        out.append("NOT READY YET (box team plan says more):")
+        out += [f"  #{k['id']} {k['title'][:90]} — {rows[k['id']]['why']}" for k in wait]
     if st["locks"]:
         out.append("BEING EDITED (don't touch):")
         out += [f"  {p} — {v['by']}: {v.get('why') or ''}" for p, v in st["locks"].items()]
     if st["decisions"]:
         out.append("DECISIONS:")
-        out += [f"  [{e['id']}] {e.get('text', '')[:160]}" for e in st["decisions"][-5:]]
+        out += [f"  [{e['id']}] {(e.get('text') or '')[:160]}" for e in st["decisions"][-5:]]
     tail = [e for e in events if e["id"] > since][-recent:] if since else events[-recent:]
     if tail:
         out.append("RECENT:" if not since else f"SINCE #{since}:")

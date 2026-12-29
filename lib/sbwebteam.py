@@ -18,10 +18,9 @@ STAGE = {"build": "", "test": "testing", "review": "reviewing", "integrate": "me
          "to-merge": "built, not merged yet"}
 COUNT = {"need": "waiting for a decision", "active": "being worked on", "blocked": "blocked", "ready": "ready",
          "done": "finished in the last 3 days"}
-MERGE = {"queued": "waiting", "pending": "waiting", "waiting": "waiting", "ready": "waiting", "checking": "being checked",
-         "testing": "being checked", "running": "being checked", "merging": "being merged", "landing": "being merged",
-         "failed": "failed", "conflict": "in conflict", "held": "on hold", "blocked": "on hold"}
-MERGE_OVER = ("landed", "merged", "done", "accepted", "dropped", "removed", "superseded")
+MERGE = {"queued": "waiting", "pushing": "being merged", "hosted": "with the project's own merge queue",
+         "back": "returned to the agent that built it"}       # the states of lib/sbteammerge.py
+MERGE_OVER = ("landed",)
 # what to say about a machine a session didn't go to (the reasons of lib/sbplace.py; others are shown as they are)
 NOT_THERE = {"no worker information": "it didn't say what it can run", "the T3 link changed": "its T3 link changed",
              "worker information is being refreshed": "its information was being refreshed",

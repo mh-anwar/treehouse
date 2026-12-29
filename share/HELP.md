@@ -628,6 +628,11 @@ repository. For one person's agents alone it works too.
   `box team join NAME`, because the team's notes and board then become part of what their agents read. Join only when your
   user says so. An invitation ends after 14 days. The owner, and everyone during hackathon mode, adds people directly.
 - `box team ls` shows your teams and invitations, `box team board` the tasks, `box team -h` everything else.
+- `box team plan`: what is ready, what waits and why. Tasks say what they need and which files they change (`box team task`, later
+  `box team update`). `box team freeze "why"` pauses new work until `box team unfreeze`; started work goes on.
+- `box team attempt` records who works on a task and what came out, so interrupted work is found again (`box team recover`).
+  `box team review` adds independent tests and a two-step review to a task that needs them. `box team merge` brings finished work together
+  after its checks. All are optional; `box team plan -h` and the like explain each.
 - With more than one team, say which: `box team --team NAME ...`. `box team --team NAME rm` removes one you started.
 
 @@ machines
@@ -665,6 +670,9 @@ a local file, a word like "this machine", a shared checkout) keeps it on {host};
 whether it really has to stay. create_threads can't move, so you may be given the t3_thread_launch calls to make instead. If a moved call
 fails, make it again: it runs here. A moved agent's files are on that machine: its answer names the folder and branch
 to `git fetch`. `box balance` shows where the latest ones went and why; `box balance off` turns it off for your account.
+A task that needs something special says so in its text, in a block that starts with three backticks and `treehouse-needs`. Every
+line is optional: `project: github.com/ada/shop`, `commit:` (complete), `tools: node >=22, ffmpeg`, `isolation: worktree`,
+`provider:`, `model:`. Only machines that have all of it are considered; `box balance --explain` says which, and why not the others.
 Delegates that a usage limit stopped, that wait for one or that restart after it: `box paused`.
 Agents without the hook: `box pick` names the machine and its T3 environmentId, to pass as `environmentId`
 (t3_thread_launch) or `target.environmentId` (delegate_task). Subagents inside your own process (the Agent tool,

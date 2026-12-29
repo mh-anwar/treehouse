@@ -117,11 +117,11 @@ class Summary(Case):
     def test_freeze_and_merge(self):
         self.board({"type": "task", "text": "Schema"})
         self.parts(freeze={"mode": "freeze", "why": "Demo <b>now</b>", "by": "bob", "ts": NOW - 60},
-                   merge={"queue": [{"state": "queued"}, {"state": "queued"}, {"state": "failed"}, {"state": "landed"}, 3]})
+                   merge={"entries": dict(enumerate([{"state": "queued"}, {"state": "queued"}, {"state": "back"}, {"state": "landed"}, 3]))})
         page = self.card()
         self.assertIn("New work is frozen", page)
         self.assertIn("Demo &lt;b&gt;now&lt;/b&gt;", page)
-        self.assertIn("Merge queue: 2 waiting, 1 failed.", page)
+        self.assertIn("Merge queue: 2 waiting, 1 returned to the agent that built it.", page)
         for odd in (None, 3, "x", [], {}, {"on": True}):
             self.assertEqual(v._merge(odd), {})
 

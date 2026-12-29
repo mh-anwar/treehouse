@@ -22,7 +22,6 @@ MAX_BYTES = 64 << 10
 TITLE, WHY, NAME = 120, 240, 60
 PLACED, PLACED_FOR = 5, 7 * 86400
 STAGES = ("build", "test", "review", "integrate")
-MERGE_LISTS = ("queue", "entries", "items", "tasks")
 PLAN_GROUP = {"ready": "ready", "blocked": "blocked", "draft": "blocked", "clarify": "need", "active": "active",
               "done": "done"}
 TASK_GROUP = {"open": "ready", "claimed": "active", "blocked": "blocked", "done": "done"}
@@ -150,10 +149,8 @@ def _pick(rows, user):
 
 def _merge(m):
     """The merge queue in numbers: {state: how many}."""
-    if isinstance(m, dict):
-        m = next((m[k] for k in MERGE_LISTS if isinstance(m.get(k), (list, dict))), m)
-    out = {}
-    for x in (m.values() if isinstance(m, dict) else m if isinstance(m, list) else ()):
+    entries, out = m.get("entries") if isinstance(m, dict) else None, {}
+    for x in entries.values() if isinstance(entries, dict) else ():
         s = short(x.get("state"), 20) if isinstance(x, dict) else ""
         if s and (s in out or len(out) < 12):
             out[s] = out.get(s, 0) + 1
