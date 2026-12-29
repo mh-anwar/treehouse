@@ -1194,6 +1194,8 @@ secret prompt if your app has one) and `box telegram off`; hackathon mode `box h
 automatic backups `box backup auto on|off [--all]` (`box help backup`);
 turning machines on and off `box power`, `box wake NAME`, `box shutdown NAME` (`box help power`).
 Every other command, one line each: `box help commands`.
+- Bug reports to the treehouse project (`box report-bug`, public) say which agent filed them. `box report-bug --sign-as "NAME"` adds on
+  whose behalf, for this account on this machine (`""` takes it back). Only when the user asks for it.
 
 @@ known
 Problems that have come up more than once or cost someone a lot of time. Every entry: what you see, how to check that it is this one, what
