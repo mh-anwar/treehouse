@@ -55,7 +55,7 @@ class Tools(unittest.TestCase):
         self.assertEqual([c[-1] for c in uv], tools.MODERN_UV)
         self.assertIn("--upgrade", uv[0])
         self.assertEqual(uv[0][uv[0].index("--exclude-newer") + 1], "2030-01-01T00:00:00Z")
-        self.assertEqual(uv[0][uv[0].index("--python") + 1], "/usr/bin/python3")
+        self.assertEqual(uv[0][uv[0].index("--python") + 1], os.path.realpath(sys.executable))
         env = [e for c, e in ran if "tool" in c][0]
         self.assertEqual((env["UV_TOOL_DIR"], env["UV_TOOL_BIN_DIR"]), (tools.UV_TOOLS_DIR, "/usr/local/bin"))
         self.assertEqual(smoke.call_args[0][0], list(tools.MODERN_BINS + tools.MODERN_UV_BINS))

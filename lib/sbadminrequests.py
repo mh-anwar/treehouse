@@ -189,6 +189,29 @@ def req_check(cfg, rec):
     return "install", pkgs, ""
 
 
+# Run this as the asker. Only the user's process follows links in the profile.
+PROFILE_CHECK = """
+import json, os, subprocess, sys
+from pathlib import Path
+doc = json.loads(subprocess.check_output(["nix", "--extra-experimental-features", "nix-command flakes",
+                                         "profile", "list", "--json"]))
+home = Path.home()
+bins = [home / ".nix-profile/bin", home / ".local/state/nix/profile/bin"]
+for name in sys.argv[1:]:
+    paths = [Path(p) for entry in doc["elements"].values()
+             if entry.get("active", True) and entry.get("attrPath", "").split(".", 2)[-1] == name
+             for p in entry.get("storePaths", [])]
+    if not paths or not all(path.exists() for path in paths):
+        sys.exit(1)
+    for path in paths:
+        for command in (path / "bin").glob("*"):
+            if command.is_file() and os.access(command, os.X_OK):
+                if not any((folder / command.name).is_file() and (folder / command.name).samefile(command)
+                           for folder in bins):
+                    sys.exit(2)
+"""
+
+
 def req_install(names, user):
     """Into the user's own Nix profile, as that user. (ok, error or note)."""
     if not user or user == "root":
@@ -202,7 +225,14 @@ def req_install(names, user):
         return False, f"the install took over {REQ_INSTALL_TIMEOUT // 60} minutes and was stopped"
     if r.returncode != 0:
         return False, ((r.stderr or r.stdout or "").strip().splitlines() or [""])[-1][:200]
-    return True, "installed into your own Nix profile (~/.nix-profile/bin, on your PATH)"
+    try:
+        verify = run(["runuser", "-u", user, "--", sys.executable, "-I", "-c", PROFILE_CHECK, *names],
+                     check=False, capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        return False, "Nix finished but checking the profile timed out"
+    if verify.returncode:
+        return False, "Nix finished but the package or its commands are missing from your profile on this machine"
+    return True, "installed and checked in your Nix profile on this machine"
 
 
 def req_finish(cfg, rid, state, reason="", by=None, installed=None, auto=None):
