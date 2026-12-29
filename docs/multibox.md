@@ -409,7 +409,7 @@ says why it couldn't. A copy cloned from the folder on this machine counts as th
 fetches its commit from here, because "origin" means something else there. A provider that isn't signed in there rules the machine out.
 
 **Never in the way.** A start here costs about 0.2-0.3 s, one that moves about the same with a warm cache. The whole
-hook has 6 seconds, and ends within 7 whatever hangs (an overloaded machine is slow to answer, which is when moving matters most); a machine that doesn't answer in 1.5 s is skipped for a minute. Any error, timeout or missing piece
+hook has 5.5 seconds, and ends within 7 whatever hangs (an overloaded machine is slow to answer, which is when moving matters most); a machine that doesn't answer in 1.5 s is skipped for a minute. Any error, timeout or missing piece
 runs the call unchanged; what it was waiting for is then read in the background for the next start. T3's links, which take
 seconds to read, are used for up to a day and read again in the background. If a moved start fails, the same call again
 runs here, and that machine gets no new ones for 10 minutes. Claude Code's transcript says whether the first call failed, so
@@ -468,14 +468,18 @@ machine without room, or one that refused this very start, gets nothing.
 
 *Never twice* (lib/sbstarts.py). A call with a block or a `clientRequestId` is reserved in a ledger (`~/.sharedbox/route-starts.json`), and there is
 one way to that: `reserve` in lib/sbplace.py, under the ledger's lock, as the last thing before the hook answers, wherever the start goes:
-moved, kept here, sent to a machine the caller chose, or insisted on. Without the reservation it is refused, also when time runs out, something
-fails, or the ledger can't be read or written. The new session's text carries the start's id. The same work is the same session with the same
+moved, kept here, sent to a machine the caller chose, or insisted on. Without the reservation a call with a block is refused, also when time runs
+out, something fails, or the ledger can't be read or written. The new session's text carries the start's id. The same work is the same session with the same
 request id, or with the same text when one of the two calls had a block; another title, model, machine or start method doesn't make it other work.
 It is held until it is known what became of the first:
 - T3 said in the transcript that it started: the same request id is held, one more without it is a wish.
 - T3 refused it in its own form, with a code it only uses before it starts anything: one other machine is tried.
 - Anything else, a cut-off transcript or none (Codex) included: the first machine is asked for a thread with that id. There is one: the
   call is refused and names it. It can't be told, or the start is less than two minutes old: refused until it is known.
+
+A call with a request id and no block that only ever went to this machine's T3 is T3's own matter: T3 answers a repeated id with the first result.
+Its text gets no id, its repeats go there unchanged and are never refused, and no other machine is asked. When the ledger can't be used in time,
+it starts here too, unless the ledger, the state file or the log says that this id was moved.
 
 Every refusal says how to go on. A higher `attempt: 2` in the block is a new wish; attempts of one piece of work only go up, and a call without a
 block belongs to the last one. A call with neither block nor request id is never held, unless it repeats the text of one that had a block: that is

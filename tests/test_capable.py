@@ -520,8 +520,15 @@ class Start(unittest.TestCase):
             with open(self.book.path, "w") as f:
                 f.write(raw)
             w = World()
+            w.home = os.path.dirname(os.path.dirname(self.book.path))
             self.assertIn("can't be read", self.refused(w), raw[:50])
-            self.assertIn("without clientRequestId", self.refused(w, text="An ordinary task", clientRequestId="r1"))
+            self.assertIn("without clientRequestId", self.refused(w, text=block() + "b", clientRequestId="r1"))
+            for _ in range(3):                               # an id alone: T3 here can tell a repeat itself
+                e, out = self.go(w, text="An ordinary task", clientRequestId="r1")
+                self.assertEqual((e["to"], out), ("birchbox", None))
+            self.state["away"] = {st.request_key("s1", "r2"): 1000.0}
+            p.with_state(w.home)(lambda s: s.update(self.state))
+            self.refused(w, text="An ordinary task", clientRequestId="r2")
             self.assertEqual(self.to(w, text="An ordinary task"), "oakbox")          # placed as it always was
             with open(self.book.path) as f:
                 self.assertEqual(f.read(), raw)
@@ -550,17 +557,16 @@ class Start(unittest.TestCase):
 
     def test_a_request_id_is_tracked_with_and_without_a_block(self):
         for first, then in ((dict(text="Fix the cart"), {}), ({}, dict(text="Fix the cart")), (dict(text="Fix the cart"), dict(text="Fix the cart")),
-                            (dict(tool="create_threads", task=None, message=None, threads=[{"prompt": "a"}]), {})):
+                            ):
             self.again()
             w = World()
-            for d in ([w.data["oakbox"], w.data["elmbox"]] if "threads" in first else []):       # it can only start here
-                d.update(load1=30, load5=30)
             e, out = self.go(w, clientRequestId="r1", **first)
             self.assertIn("start", e)
             self.assertIn(e["start"], json.dumps(out["updatedInput"]))
             w.threads = {(e["to"], e["start"]): "t-9"}
             self.held(w, "t-9", now=1300.0, clientRequestId="r1", **then)
             self.assertTrue(self.to(w, now=1300.0, text=block(project=SHOP, attempt=2), clientRequestId="r1"))
+            self.assertIn("away", self.state)
         self.again()                                         # different ids without a block are different wishes, as ever
         self.assertTrue(self.to(World(), text="Fix the cart", clientRequestId="r1"))
         self.assertTrue(self.to(World(), text="Fix the cart", clientRequestId="r2"))
@@ -572,6 +578,46 @@ class Start(unittest.TestCase):
         w.threads = {("oakbox", e["start"]): "t-9"}
         self.held(w, "t-9", now=1300.0)
         self.held(w, "t-9", now=1301.0, text="Fix the cart")
+
+    def test_an_id_that_only_went_to_this_t3_goes_there_again_unchanged(self):
+        for kw in (dict(text="Fix the cart on this machine"), dict(tool="create_threads", task=None, message=None, threads=[{"prompt": "on this machine"}]),
+                   dict(text="Fix the cart on this machine", target={"environmentId": "e-birch"})):
+            self.again()
+            w = World()
+            w.started = mock.Mock(side_effect=AssertionError("asked a machine"))
+            e, out = self.go(w, clientRequestId="r1", **kw)
+            self.assertEqual((e["to"], out, len(self.rows())), ("birchbox", None, 1))
+            w = World()                                      # meanwhile the others are much roomier, and T3 said all kinds of things
+            w.started = mock.Mock(side_effect=AssertionError("asked a machine"))
+            for said in (None, "Request timed out", failure("invalid_request")):
+                e, out = self.go(w, now=1300.0, clientRequestId="r1", transcript=said and self.answered("call1", said), **kw)
+                self.assertEqual((e["to"], out, len(self.rows()), w.asks), ("birchbox", None, 1, []))
+        e, out = self.go(World(), text="Fix the cart", clientRequestId="r1")          # the id counts, T3 judges the text
+        self.assertEqual((e["to"], out), ("birchbox", None))
+        self.held(World(), "can't be found out", now=1300.0, text=block(), clientRequestId="r1")       # with a block it is tracked as ever
+
+    def test_a_repeat_here_keeps_the_sign_in_the_first_one_got(self):
+        w = World()
+        e, _ = self.go(w, text="On this machine", clientRequestId="r1")
+        self.book.change(1000.0, lambda rows: rows[0].update(sub="second"))
+        _, out = self.go(w, text="On this machine", clientRequestId="r1")
+        self.assertEqual(out, {"updatedInput": {"task": "On this machine", "title": "Cart", "isolation": "worktree", "clientRequestId": "r1",
+                                                "target": {"providerInstanceId": "second"}}})
+        _, out = self.go(w, text="On this machine", clientRequestId="r1", target={"providerInstanceId": "second"})
+        self.assertIsNone(out)
+
+    def test_two_hooks_with_one_id_both_reach_this_t3(self):
+        w, inner = World(), []
+        w.data["birchbox"] = base.box(64)
+
+        def meanwhile(**kw):
+            w.git_facts = lambda *a, **k: w.facts
+            inner.append(self.go(World(data=w.data), text="Fix the cart", clientRequestId="r1"))
+            return w.facts
+        w.git_facts = lambda *a, **k: meanwhile()
+        e, out = self.go(w, text="Fix the cart", clientRequestId="r1")
+        self.assertEqual([(x[0]["to"], x[1]) for x in (*inner, (e, out))], [("birchbox", None)] * 2)
+        self.assertEqual(len(self.rows()), 1)
 
     def test_attempts_only_go_up(self):
         no = failure("invalid_request")
@@ -608,18 +654,19 @@ class Start(unittest.TestCase):
         rnd = random.Random(7)
         for _ in range(150):
             self.again()
-            w, now, running, last, attempt, block_seen = World(), 1000.0, 0, None, 1, False
+            w, now, running, last, attempt, block_seen = World(), 1000.0, "", None, 1, False
             for _ in range(8):
                 w.mute = {n for n in w.boxes if rnd.random() < 0.25}
                 text = rnd.choice([block(project=SHOP, attempt=attempt), "Fix the cart"])
                 block_seen = block_seen or "needs" in text
                 inp = {"clientRequestId": "r"} if not block_seen or rnd.random() < 0.4 else {}       # with neither it would be another wish
                 e, out = self.go(w, now=now, text=text, transcript=last, codex=rnd.random() < 0.3, **inp)
-                self.assertLess(running if e["to"] else 0, 1, "a second one started")
+                if e["to"] and running:      # T3 answers a repeated id itself, on the machine that knows it
+                    self.assertTrue(e.get("duplicate") and e["to"] == running == "birchbox" and inp, "a second one started")
                 if e["to"]:
                     really = rnd.random() < 0.5
                     if really:
-                        running += 1
+                        running = running or e["to"]
                         if "start" in e:
                             w.threads[(e["to"], e["start"])] = "t-1"
                     # T3 says nothing started only when that is so

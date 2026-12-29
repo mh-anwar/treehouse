@@ -78,9 +78,9 @@ CHECKS_REL = os.path.join(".sharedbox", "route-checks.json")   # {machine:questi
 DRY_REL = os.path.join(".sharedbox", "balance-dry-run")
 OFF_REL = os.path.join(".sharedbox", "balance-off")
 LOG_KEEP = 300
-DEADLINE = 6.0            # the whole hook, normally under a second. Generous: it's slow when this machine is overloaded,
+DEADLINE = 5.5            # the whole hook, normally under a second. Generous: it's slow when this machine is overloaded,
 #                           which is exactly when starting the session elsewhere matters. Codex gives a hook 10 seconds
-LEAVE_BY = 7.0            # whatever hangs, also where a signal can't reach: the process ends, and the call runs as it was
+LEAVE_BY = 6.5            # whatever hangs, also where a signal can't reach: the process ends, and the call runs as it was
 PEER_TIMEOUT = 1.5        # one machine's numbers
 INFO_WAIT = 2.5           # the first question about its projects, over SSH; later ones come from the cache
 INFO_FRESH = 600          # older than this: used, and read again in the background
@@ -92,6 +92,7 @@ CHECK_AGAIN = 15          # the chosen machine is asked again right before the s
 TOOL_WAIT = 1.5           # one program's --version
 LINKS_WAIT = 2.5          # T3's links, read for the first time
 ASK_LEFT = 2.0            # with less than this many seconds left no machine is asked again
+LEDGER_WAIT = 0.5         # for the ledger's lock, when T3 can tell a repeat itself
 NOTE_WAIT = 0.1           # what is said about used-up plans; it is looked up while the machine is chosen
 PLANS_WAIT = 0.2          # which plans are used up here, for the router
 MAX_TRIES = 2             # machines a refused start is tried on: the first, and one other
@@ -1639,14 +1640,36 @@ def place(event, w, store, now):
     w.work = work if work["request"] or work["block"] else None
     plain = {"ts": now, "tool": tool, "title": str(inp.get("title") or "")[:80], "from": here, "to": "", "session": str(event.get("session_id") or "")[:40]}
 
+    if work["request"]:
+        plain["request"] = work["request"]       # may_run_here looks for it in the log
+
     def hold(why, text):
         return {**plain, "why": why, "duplicate": True}, {"permissionDecision": "deny", "permissionDecisionReason": text}
+
+    def untracked():
+        """The ledger is no help. T3 here can tell a repeated id itself, as long as nothing says that it went elsewhere."""
+        if work["block"] or not may_run_here(w.home, here, work, now):
+            return hold(*sbstarts.NO_LEDGER)
+        store(lambda s: count(s, here, now))
+        return {**plain, "to": here, "why": "the record of earlier starts can't be used, so it starts here"}, None
+
+    def again(first):
+        """The same request at the same T3, which answers with the first result: as the first call went there."""
+        out = None
+        sel = (inp.get("modelSelection") if tool == "t3_thread_launch" else inp.get("target")) or {}
+        if first["sub"] and first["sub"] != (sel.get("instanceId") or sel.get("providerInstanceId")):
+            out = {"updatedInput": rewrite_subscription(tool, inp, first["sub"], w.thread(event.get("session_id"))),
+                   **({"permissionDecision": "allow"} if codex else {})}
+        return {**plain, "to": here, "why": "the same request again: T3 here knows it", "duplicate": True}, out
     try:
         rows = book.read(now)
     except sbstarts.Damaged:
         if w.work:
-            return hold(*sbstarts.NO_LEDGER)
+            return untracked()
         rows = []
+    if first := sbstarts.only_here(rows, work, here):
+        return again(first)
+    by_id = bool(work["request"]) and not work["block"] and not any(e["block"] for e in sbstarts.same(rows, work))
     if sbstarts.against(rows, work):
         w.work, path = work, "" if codex else event.get("transcript_path")
         settled = sbstarts.settle(rows, work, now, lambda e: sbstarts.result(tool_result(path, e["call"])), lambda e: w.started(e["to"], e["id"]))
@@ -1659,6 +1682,8 @@ def place(event, w, store, now):
                          for e in settled["refused"] if e["new"] and e["to"] != here])
     entry, out, counted = _place(event, w, store, now, {**said, "tried": settled["refused"]})
     who = entry.pop("plan", ""), entry.pop("model", "")
+    if work["request"]:
+        entry["request"] = work["request"]
     if entry["to"] and not counted:
         store(lambda s: count(s, entry["to"], now, entry.get("n", 1)))
     if (out or {}).get("permissionDecision") == "deny":
@@ -1668,28 +1693,53 @@ def place(event, w, store, now):
         out = {**(out or {}), "additionalContext": " ".join(x for x in ((out or {}).get("additionalContext"), text) if x)}
     if w.work:
         try:
-            out, taken = reserve(event, call, w, now, book, settled, entry["to"], out, who)
+            out, taken = reserve(event, call, w, now, book, settled, entry["to"], out, who, by_id)
+            first = sbstarts.only_here(book.read(now), work, here) if taken else None
         except sbstarts.Damaged:
-            taken = sbstarts.NO_LEDGER[1]
+            store(lambda s: uncount(s, entry["to"], now))
+            return untracked() if by_id else hold("its start couldn't be reserved", sbstarts.NO_LEDGER[1])
         if taken:
             store(lambda s: uncount(s, entry["to"], now))
-            return hold("its start couldn't be reserved" if taken == sbstarts.NO_LEDGER[1] else "the same work is being started by another call", taken)
+            return again(first) if first else hold("the same work is being started by another call", taken)
         entry["start"] = w.start
+        if work["request"] and entry["to"] != here:
+            store(lambda s: stamp(s, "away", work["request"], now))
     return entry, out
 
 
-def reserve(event, call, w, now, book, settled, to, out, who):
+def may_run_here(home, here, work, now, call=""):
+    """Whether a call with a request id and no block may go to this machine's T3 although it isn't reserved: not when anything says that the id
+    went to another machine: the ledger, the state file or the log. It is written down when that takes no waiting."""
+    def look(rows):
+        live = [e for e in sbstarts.against(rows, work) if e["state"] != "refused"]
+        if not live and here:
+            rows.append({"task": work["tasks"][0] if work["tasks"] else "", "request": work["request"], "attempt": 1, "block": False, "to": here,
+                         "id": sbstarts.new_id(), "ts": now, "state": "open", "call": call, "marked": False, "sub": "", "model": ""})
+        return not any(e["block"] or here and e["to"] != here for e in live)
+    book = sbstarts.Ledger(home)
+    for ask in (lambda: book.change(now, look, wait=0.2), lambda: look(book.read(now))):
+        with contextlib.suppress(sbstarts.Damaged):
+            return ask()
+    with contextlib.suppress(OSError, ValueError, AttributeError, RecursionError):
+        with open(os.path.join(home, STATE_REL)) as f:
+            if recent(json.load(f), "away", work["request"], now, sbstarts.KEEP):
+                return False
+    return not any(e.get("request") == work["request"] and e.get("to") and e["to"] != e.get("from") and now - e["ts"] < sbstarts.KEEP for e in read_log(home))
+
+
+def reserve(event, call, w, now, book, settled, to, out, who, by_id):
     """The one way to a start of tracked work: (the output with the start's id in its text, "") once it is in the ledger, or (output, why it may
-    not start)."""
+    not start). by_id: only its request id is tracked; on this machine T3 compares its text, which stays as it is."""
     tool, inp, codex = call
     final = (out or {}).get("updatedInput") or inp
     asks = codex and event.get("permission_mode") != "bypassPermissions" and (w.thread(event.get("session_id")) or {}).get("runtime") != "full-access"
     start = w.start = sbstarts.new_id()
-    marked = None if asks else with_note(tool, final, sbstarts.note(start))      # Codex takes a changed call only with a yes to its own question
+    marked = None if asks or by_id and to == w.here() else with_note(tool, final, sbstarts.note(start))      # Codex takes a changed call only with a yes to its own question
     sel = (final.get("modelSelection") if tool == "t3_thread_launch" else final.get("target")) or {}
     taken = book.change(now, lambda rows: sbstarts.add(rows, w.work, settled, {
         "to": to, "id": start, "ts": now, "call": str(event.get("tool_use_id") or "")[:200], "marked": bool(marked),
-        "sub": str(who[0] or sel.get("instanceId") or sel.get("providerInstanceId") or "")[:200], "model": str(who[1] or sel.get("model") or "")[:200]}))
+        "sub": str(who[0] or sel.get("instanceId") or sel.get("providerInstanceId") or "")[:200], "model": str(who[1] or sel.get("model") or "")[:200]}),
+        wait=LEDGER_WAIT if by_id else None)
     if marked and not taken:
         out = {**(out or {}), "updatedInput": marked, **({"permissionDecision": "allow"} if codex else {})}
     return out, taken
@@ -2230,10 +2280,15 @@ def run_hook(sb, cfg, user, home, stdin, leave=os._exit):
         return True
 
     def held():
-        return {"permissionDecision": "deny", "permissionDecisionReason": sbstarts.NO_TIME[1]} if work or w and w.work else None
+        mine = w and w.work or work
+        if not mine or not mine["block"] and mine["request"] and may_run_here(home, w.here() if w else "", mine, now, str(event.get("tool_use_id") or "")[:200]):
+            return None
+        return {"permissionDecision": "deny", "permissionDecisionReason": sbstarts.NO_TIME[1]}
 
     def give_up():
-        say(held())
+        unsure = work or w and w.work      # the look itself may hang: then nothing says that an id was moved
+        say(later(held, {"permissionDecision": "deny", "permissionDecisionReason": sbstarts.NO_TIME[1]} if unsure and (
+            unsure["block"] or not unsure["request"]) else None)(0.4))
         leave(0)
 
     def late(*_):
@@ -2257,7 +2312,9 @@ def run_hook(sb, cfg, user, home, stdin, leave=os._exit):
         signal.setitimer(signal.ITIMER_REAL, 0)
     except (Exception, Late) as ex:  # noqa: BLE001 - a broken hook must never stop an agent from starting a thread
         signal.setitimer(signal.ITIMER_REAL, 0)
-        out, event = held(), event if isinstance(event, dict) else {}
+        event = event if isinstance(event, dict) else {}
+        release(w, now)
+        out = held()
         inp = event.get("tool_input") if isinstance(event.get("tool_input"), dict) else {}
         said = "took too long" if isinstance(ex, Late) else f"after an error ({type(ex).__name__})"
         entry = {"ts": now, "tool": str(event.get("tool_name") or "").rsplit("__", 1)[-1][-40:], "from": "", "to": "",
@@ -2265,7 +2322,6 @@ def run_hook(sb, cfg, user, home, stdin, leave=os._exit):
                  "why": sbstarts.NO_TIME[0] if out else "took too long, started here" if isinstance(ex, Late) else f"started here {said}"}
         if out:
             entry["duplicate"] = True
-            release(w, now)
         if isinstance(ex, Late) and w:      # what it was waiting for is ready next time
             try:
                 w.background("_route-refresh")
@@ -2435,7 +2491,7 @@ def report_text(r):
         where = ("project copy" if e.get("tool") == "prepare" else f"moved to {to}" if to and to != frm else
                  "asked to move" if str(e.get("why", "")).startswith(("asked to start", "asked if")) else "stayed here")
         if e.get("duplicate"):
-            where = "repeat held"
+            where = "the same request" if to else "repeat held"
         if e.get("tool") == "compare":
             where = "dry run: the same" if e.get("would") == e.get("real") else f"dry run: {e.get('would') or 'nowhere'}"
         if e.get("why") == "the caller chose the machine":

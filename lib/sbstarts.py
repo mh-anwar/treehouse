@@ -1,6 +1,8 @@
 """The ledger of starts: a call that carries a request id, or says what its task needs, starts once (lib/sbplace.py place()).
 
-There is one way to such a start: add(), under the lock, as the last thing before the hook answers. Without it nothing starts: a hook that
+A call with an id and no block that stays on one machine is T3's own matter: T3 answers a repeated id with the first result. So its text is left
+alone, a repeat goes to the same T3 unchanged (only_here), and trouble with the ledger stops it only when something says that the id was
+moved (lib/sbplace.py may_run_here). For all other tracked work there is one way to a start: add(), under the lock, as the last thing before the hook answers. Without it nothing starts: a hook that
 runs out of time or can't trust the ledger refuses the call. The same work is the same session with the same request id, or with the same
 text (spaces and the block aside) when one of the two has a block. Another model, title or machine doesn't make it other work. A higher
 "attempt: 2" in the block does, and the attempts of one piece of work only go up: a call without a block belongs to the last one.
@@ -73,6 +75,13 @@ def same(rows, work):
 def against(rows, work):
     """Those that stand in its way: not the ones before a higher attempt."""
     return [e for e in same(rows, work) if e["attempt"] >= (work["attempt"] or 0)]
+
+
+def only_here(rows, work, here):
+    """The first start of this request id when all that count went to this machine's T3 and none had a block, else None."""
+    live = [e for e in against(rows, work) if e["state"] != "refused"]
+    return live[0] if live and work["request"] and not work["block"] and all(
+        e["to"] == here and e["request"] == work["request"] and not e["block"] for e in live) else None
 
 
 def new_id():

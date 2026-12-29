@@ -820,12 +820,72 @@ class Hook(unittest.TestCase):
             raise RuntimeError("x")
         with mock.patch.object(p, "DEADLINE", 0.1), mock.patch.object(p.World, "background"):
             for place in (boom, lambda *a: time.sleep(5)):
-                for ev in (self.NEEDS, json.dumps(named)):
+                self.assertEqual(self.run_hook(stdin=json.dumps(named), place=place), "")      # an id alone: T3 here knows it
+                for ev in (self.NEEDS, ):
                     out = json.loads(self.run_hook(stdin=ev, place=place))["hookSpecificOutput"]
                     self.assertEqual(out["permissionDecision"], "deny")
                     self.assertIn("without clientRequestId and without a treehouse-needs block", out["permissionDecisionReason"])
                     self.assertTrue(p.read_log(self.home)[-1]["duplicate"])
                 self.assertEqual(self.run_hook(stdin=json.dumps(plain), place=place), "")
+
+    def test_an_id_that_went_elsewhere_isnt_started_here_when_the_hook_fails(self):
+        """The ledger, the state file and the log each know it alone."""
+        ev = {**json.loads(self.NEEDS), "tool_input": {"task": "Fix it", "clientRequestId": "r1"}}
+        work = p.tracked(ev, False)
+        row = {"task": "t", "request": work["request"], "attempt": 1, "to": "oakbox", "id": "th-1", "ts": time.time(), "state": "open", "call": "", "sub": "",
+               "model": "", "marked": True, "block": False}
+
+        def ledger(home):
+            p.sbstarts.Ledger(home).change(time.time(), lambda rows: rows.append(row))
+
+        def state(home):
+            p.with_state(home)(lambda s: p.stamp(s, "away", work["request"], time.time()))
+
+        def log(home):
+            os.makedirs(os.path.join(home, ".sharedbox"), exist_ok=True)
+            p.write_log(home, {"ts": time.time(), "tool": "delegate_task", "from": "birchbox", "to": "oakbox", "request": work["request"]})
+
+        def boom(event, w, store, now):
+            w.name = "birchbox"
+            raise RuntimeError("x")
+        for knows in (ledger, state, log, None):
+            home = tempfile.mkdtemp()
+            if knows:
+                knows(home)
+            if knows is not ledger:
+                os.makedirs(os.path.join(home, ".sharedbox"), exist_ok=True)
+                with open(p.sbstarts.Ledger(home).path, "w") as f:
+                    f.write("{")
+            with mock.patch.object(p, "place", boom):
+                out = self.hook_in(home, json.dumps(ev))
+            self.assertEqual("deny" in out, bool(knows), knows)
+
+    def test_an_id_repeated_ten_times_here_is_never_held_whatever_the_ledger(self):
+        """As it always was: the call reaches T3 unchanged each time, and T3 answers with the first result."""
+        import fcntl
+        fake = FakeWorld()
+        with mock.patch.multiple(p.World, here=lambda w: "birchbox", thread=lambda w, s: fake.th, start_note=lambda *a: "", background=lambda *a, **k: None,
+                                 envs=lambda w, wait=True: {}, numbers=lambda w, here, skip: [{"name": "birchbox", "data": box(24)}], speeds=lambda w: {},
+                                 struggling=lambda w: False, started=mock.Mock(side_effect=AssertionError("asked a machine"))), \
+                mock.patch.object(p, "LEDGER_WAIT", 0.05):
+            for state in ("fine", "damaged", "locked"):
+                home = tempfile.mkdtemp()
+                path = p.sbstarts.Ledger(home).path
+                os.makedirs(os.path.dirname(path))
+                if state == "damaged":
+                    with open(path, "w") as f:
+                        f.write("{")
+                with open(path + ".lock", "w") as lock:
+                    if state == "locked":
+                        fcntl.flock(lock, fcntl.LOCK_EX)
+                    for i in range(10):
+                        ev = json.dumps({**json.loads(self.NEEDS), "tool_use_id": f"c{i}", "permission_mode": "bypassPermissions",
+                                         "tool_input": {"task": "Restart it on this machine", "clientRequestId": "r1"}})
+                        self.assertEqual(self.hook_in(home, ev), "", (state, i))
+                self.assertEqual({e["to"] for e in p.read_log(home)}, {"birchbox"})
+                if state == "fine":
+                    self.assertEqual(len(p.sbstarts.Ledger(home).read(time.time())), 1)
+                    self.assertFalse(p.sbstarts.Ledger(home).read(time.time())[0]["marked"])
 
     def test_a_timeout_never_lets_the_same_work_start_twice(self):
         """Another hook moved this very request while this one was choosing, and then its time was up."""
