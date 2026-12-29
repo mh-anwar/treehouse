@@ -1,4 +1,5 @@
 """Copy completed snapshots, never an in-progress repository tree. Run by backup-mirror.nix."""
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -56,7 +57,8 @@ def copy_latest(source, password, host, folder):
                               '--group-by', '', '--latest', '1'))
     if not snaps:
         return None
-    snap = snaps[0]
+    # --latest gives one snapshot per set of backed-up folders, oldest first: once a folder was added, the first is stale
+    snap = max(snaps, key=lambda s: datetime.fromisoformat(s['time']))
     dest = folder / host
     if dest.parent != folder or dest.is_symlink() or not host or host in ('.', '..'):
         raise ValueError('invalid mirror directory')
