@@ -348,9 +348,11 @@ T3 is installed on the machine like the other agents, on one release channel for
   Don't wake or restart it yourself to "keep it alive"; it doesn't need that.
 - `box t3 versions [--json]`: every account's T3 version and state on this machine (from the last 10-minute check).
 - A delegate with a private return address can send progress to its parent with `box t3 tell [--json]`.
-  Use the example in the task. Standard input takes the address on the first line, then the update (up to
-  2,000 characters). Keep the address private. It works for six hours. Retry with exactly the same text.
-  If delivery stays uncertain, include the update in the final answer. T3 queues updates while the parent is busy.
+  Use the file tool and private temporary file described in the task. Put the six-hour address on the first
+  line, then the update (up to 2,000 characters). Keep both out of shell commands. Remove the file afterwards.
+  A delegate can send six updates per minute and 60 in all. Each parent can receive 12 per minute.
+  Retry with exactly the same text. If delivery stays uncertain, include the update in your final answer.
+  T3 queues updates while the parent is busy.
 - The owner account: T3's own `t3code.service` (from `t3 up` or the desktop app) is moved to `box t3` the first
   quiet moment, once; if the new one doesn't answer, the old one is put back. Afterwards don't run `t3 up`,
   `t3 update`, `t3 service ...` or `t3 doctor --fix` there: they reinstall `t3code.service`, which is kept off on

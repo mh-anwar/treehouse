@@ -51,6 +51,7 @@ import time
 
 import sbbalance
 import sbprojects
+import sbtell
 import sbworkspace
 
 LOG_REL = os.path.join(".sharedbox", "placements.jsonl")       # one line per decision, newest last
@@ -1104,6 +1105,9 @@ def _place(event, w, store, now):
         text = ask_text(here, to, envs[to], why, kind, max(mine.get("load1") or 0, mine.get("load5") or 0), cores, room[to])
         return ({**entry, "to": "", "wanted": to, "asked": True, "why": f"asked if it can run on {to}: {why}"},
                 {"permissionDecision": "deny", "permissionDecisionReason": text}, True)
+    task = str(inp.get("task") or "") if tool == "delegate_task" else ""
+    needs_tell = "t3_thread_send" in task.lower()
+    base = os.path.dirname(t3_base(w.home))
     why = stay_reason(tool, inp)
     if why == "explicit":     # T3 knows the machine by id: count the start there
         envs = {v: k for k, v in w.envs(wait=False).items()}
@@ -1112,7 +1116,20 @@ def _place(event, w, store, now):
         env = inp.get("environmentId") or (inp.get("target") or {}).get("environmentId") or ids[0]
         if tool != "create_threads" and (env in w.here_ids() or envs.get(env) == here):
             return ask_or_stay("the call names this machine's own T3", "explicit", allow_sub=False)
-        return stay("the caller chose the machine", allow_sub=False, to=envs.get(env, ""))
+        to = envs.get(env, "")
+        if task and to:
+            caller = w.thread(event.get("session_id")) or {}
+            allowed = not codex or event.get("permission_mode") == "bypassPermissions" or caller.get("runtime") == "full-access"
+            if allowed and caller.get("id") and (not needs_tell or sbtell.parent_target(task, caller["id"])):
+                info = w.infos([to]).get(to, {})
+                if sbtell.supported(info, env, caller) and -60 <= now - info.get("ts", now) <= INFO_FRESH:
+                    address = sbtell.try_note(here, to, caller["id"], base)
+                    if address:
+                        out = {"updatedInput": {**inp, "task": task + address}}
+                        if codex:
+                            out["permissionDecision"] = "allow"
+                        return {**entry, "to": to, "why": "the caller chose the machine"}, out, False
+        return stay("the caller chose the machine", allow_sub=False, to=to)
     if why == SHARED:
         return ask_or_stay(why, "shared", th_local=w.thread(event.get("session_id")))
     if why:
@@ -1168,6 +1185,8 @@ def _place(event, w, store, now):
     # questions of MCP servers). Claude Code needs no such word.
     if codex and event.get("permission_mode") != "bypassPermissions" and th["runtime"] != "full-access":
         return stay("Codex asks before its tools run")
+    if needs_tell and not sbtell.parent_target(task, th.get("id")):
+        return stay("the message recipient may be a different thread", th_local=th)
     # which checkout, at which commit
     launch = tool == "t3_thread_launch"
     target = inp if launch else inp.get("target") or {}
@@ -1306,7 +1325,7 @@ def _place(event, w, store, now):
                 rejected[n] = "the T3 link changed"
             elif "ts" in info and not -60 <= now - info["ts"] <= INFO_FRESH:
                 rejected[n] = "worker information is being refreshed"
-            elif tool == "delegate_task" and "t3_thread_send" in text and n not in known["tell"]:
+            elif needs_tell and n not in known["tell"]:
                 rejected[n] = "it cannot send updates to the parent thread"
             elif not peer_billing_ok(n):
                 rejected[n] = "incompatible billing"
@@ -1362,6 +1381,11 @@ def _place(event, w, store, now):
         to = best({n for n in able if has.get(n)})
         if to == here:
             return here_since("the machines with more room don't have its project" + note)
+        if needs_tell:
+            # Reserve the address before recording a move. A failed reservation counts only here.
+            known["address"] = sbtell.try_note(here, to, th["id"], base)
+            if not known["address"]:
+                return here_since("could not save the return address for updates")
         stamp(s, "seen", key, now)
         moved = s.setdefault("moved", {})
         moved[key] = [*(moved.get(key) if isinstance(moved.get(key), list) else []), [to, call]][-20:]
@@ -1380,8 +1404,7 @@ def _place(event, w, store, now):
         infos = w.infos(sorted(fit))
         links.join()
         known.update(envs=envs, infos=infos, here_only=set(), billing=w.billing())
-        known["tell"] = {n for n, i in infos.items() if th.get("id") and i.get("tell") is True
-                         and i.get("env") and i["env"] == envs.get(n)}
+        known["tell"] = {n for n, i in infos.items() if sbtell.supported(i, envs.get(n), th)}
         # a machine whose copy was cloned from the folder here has the project, but its origin is this machine's branches:
         # only for work whose exact commit the new session fetches from here
         mine = {here, w.boxes.get(here)}
@@ -1423,8 +1446,7 @@ def _place(event, w, store, now):
         w.background("_workspace-go", to, stdin=json.dumps({"root": root, "tree": tree, "sha": sha}))
     rewritten = rewrite(tool, inp, plan)
     if tool == "delegate_task" and to in known["tell"]:
-        import sbtell
-        rewritten["task"] += sbtell.note(here, to, th["id"], os.path.dirname(t3_base(w.home)))
+        rewritten["task"] += known.get("address") or sbtell.try_note(here, to, th["id"], base)
     picked_sub = ""
     import sbrouterusage
     if sbrouterusage.router_enabled(w.cfg, w.home) and tool in ("delegate_task", "t3_thread_launch"):
