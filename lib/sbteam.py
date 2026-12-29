@@ -155,14 +155,14 @@ def _parse(line):
         ev = json.loads(line)
     except (ValueError, RecursionError):
         return None
-    return ev if _usable(ev) else None
+    return ev if _event_id(ev) else None
 
 
 def _entries(data, since=0):
     """On disk the log only advances. Ignore duplicates and lines behind its high water mark."""
     for line in data.splitlines():
         ev = _parse(line)
-        if ev and ev["id"] > since:
+        if _usable(ev) and ev["id"] > since:
             since = ev["id"]
             yield ev
 

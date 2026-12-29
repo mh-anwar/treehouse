@@ -140,8 +140,8 @@ def _validate(k, e):
     else:
         if not a or a["gen"] != gen or e.get("launch", a["launch"]) != a["launch"]:
             return "This generation is no longer current."
-        if who != a["who"] and not (op in ("fail", "uncertain", "accept", "publish")
-                                    and _authorized(k, a, who)):
+        if _account(who) != _account(a["who"]) and not (op in ("fail", "uncertain", "accept", "publish")
+                                                        and _coordinator(k, who)):
             return "Only the current worker can do that."
         if op in ("publish", "accept") and not _inputs_match(k, a):
             return "The input revisions changed. Start a fresh review or integration."
@@ -159,7 +159,7 @@ def _validate(k, e):
             return "The base commit is not a build result."
         if op == "publish" and not commit:
             return "Name the published commit."
-    if (op == "fail" and a["state"] != "published" and who != a["who"]
+    if (op == "fail" and a["state"] != "published" and _account(who) != _account(a["who"])
             and e.get("child") not in ("failed", "not-started")):
         return "Confirm that the worker failed or never started."
     if op == "fail" and e.get("child") in ("unknown", "running"):
@@ -226,7 +226,7 @@ def expire(state, now):
 
 def fold(state, ev):
     t = ev.get("type")
-    if t not in TYPES or not _timestamp(ev.get("ts")):
+    if t not in TYPES or "id" not in ev or not _timestamp(ev.get("ts")):
         return
     k = _task(state, ev)
     if t == "attempt":
@@ -369,8 +369,9 @@ def _launch(state, k, e, repo):
     e.setdefault("out", f"team/{k['id']}/{stage}/{e['gen']}")
     if not _branch(e["out"]):
         raise ValueError("Choose a new relative branch name.")
-    if _exists(repo, "refs/heads/" + e["out"]):
-        raise ValueError("That branch already exists. Use a new output branch.")
+    ref = "refs/heads/" + e["out"]
+    if _exists(repo, ref) or _git(repo, "symbolic-ref", "--quiet", "HEAD") == (0, ref.encode()):
+        raise ValueError("Choose a new output branch separate from the default branch.")
     if any(old["out"] == e["out"] for task in state["tasks"].values() for old in task.get("attempts", ())):
         raise ValueError("Use a new output branch for each attempt.")
     if stage in ("review", "integrate"):
@@ -416,6 +417,8 @@ def prepare(state, e, repo, now):
                 if op == "fail" and a["state"] == "failed" and e.get("commit", a["commit"]) == a["commit"]:
                     return a["event"]
             if op == "publish" and _matches(REVS, e.get("commit")):
+                if stage == "build" and e["commit"] == a["base"]:
+                    raise ValueError("The base commit is not a build result.")
                 found = _probe(repo, a, e["commit"])
                 if not found:
                     raise ValueError("Push that commit to the team repository before publishing.")
@@ -617,7 +620,11 @@ def _prepare_handoff(state, e):
 def _route(ctx, e):
     # Only the originating thread may collect as this participant, even if a label is reused.
     key = json.dumps([ctx.who, e["task"], e["stage"], e["gen"], e["decision"]]).encode()
-    return ctx.private("decision-" + hashlib.sha256(key).hexdigest())
+    path = ctx.private("decision-" + hashlib.sha256(key).hexdigest())
+    # An older client could leave an empty file before the request reached the board.
+    if os.path.isfile(path) and os.path.getsize(path) == 0:
+        return path + ".retry"
+    return path
 
 
 def _decision(a, ctx):
@@ -773,6 +780,8 @@ def run(a, ctx):
         elif a.op in ("transfer", "unblock"):
             ev = dict(type="handoff", op=a.op, task=a.id)
             if a.op == "transfer":
+                if a.recipient and a.recipient == os.environ.get("T3CODE_THREAD_ID"):
+                    raise ValueError("Use the coordinator account name.")
                 ev["recipient"] = a.recipient
             stored = ctx.append(ev)
             ctx.out(dict(ok=True, event=stored), f"Task #{a.id} updated.")
@@ -793,6 +802,10 @@ def run(a, ctx):
             ctx.out(dict(ok=True, saved=saved, current=live), "\n".join(lines))
         else:
             _decision(a, ctx)
+    except json.JSONDecodeError:
+        msg = "Check the private decision route before collecting this reply."
+        ctx.out(dict(ok=False, error=msg), msg)
+        return 1
     except (ValueError, OSError) as ex:
         msg = str(ex) if isinstance(ex, ValueError) else "Check access to the team and your private folder."
         ctx.out(dict(ok=False, error=msg), msg)

@@ -666,3 +666,33 @@ class AttemptTest(unittest.TestCase):
         self.assertEqual([e["type"] for e in conflicts], ["claim", "done"])
         self.assertEqual(conflicts[-1]["text"], "branch page")
         self.assertEqual(self.task()["owner"], "bob")
+
+    def test_unborn_default_branch_is_reserved_and_worker_account_can_renew(self):
+        self.git("symbolic-ref", "HEAD", "refs/heads/future")
+        with self.assertRaises(ValueError):
+            self.start(out="future")
+        self.start(worker="bob/page")
+        self.cli("attempt", "renew", 1, "--gen", 1, user="bob", label="restarted")
+        self.cli("attempt", "renew", 1, "--gen", 1, user="ada", label="page", ok=False)
+        self.assertEqual(attempts.current(self.task())["who"], "bob/page")
+
+    def test_old_empty_route_can_be_retried_without_replacing_a_valid_one(self):
+        self.start()
+        ctx = team.Context("alpha", self.folder, "alice", "", {}, None)
+        path = Path(attempts._route(ctx, dict(task=1, stage="build", gen=1, decision=3)))
+        path.touch()
+        args = ("handoff", "ask", 1, "--gen", 1, "--decision", 3)
+        self.cli(*args, thread="original")
+        self.cli(*args, thread="other", ok=False)
+        self.assertEqual(path.read_bytes(), b"")
+
+    def test_checkpoint_disagreement_does_not_hide_either_commit(self):
+        self.start(out="page")
+        tip = self.push("page")
+        other = self.push("different", "another result")
+        self.cli("attempt", "publish", 1, "--gen", 1, "--commit", other, ok=False)
+        report = self.cli("recover")
+        self.assertEqual(report["late"][0]["commit"], other)
+        self.assertEqual(report["rows"][0]["commit"], tip)
+        self.cli("attempt", "publish", 1, "--gen", 1, "--commit", tip)
+        self.assertEqual(attempts.published(self.task()), tip)
