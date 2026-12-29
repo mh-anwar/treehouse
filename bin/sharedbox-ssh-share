@@ -1,0 +1,26 @@
+#!/bin/sh
+# sharedbox-ssh-share HASH HOST USER PORT: ssh asks this before each connection to a linked machine (`Match exec` in
+# /etc/ssh/ssh_config.d/60-sharedbox-mux.conf, written by sharedbox-tune). Yes (0): a shared connection is open, use it.
+# No (1): connect directly; the shared one opens meanwhile, for the next command.
+#
+# It runs in a unit of its own. With `ControlMaster auto` it belonged to whichever agent session or timer connected
+# first, and when that one ended, systemd stopped the connection and every other session's commands on it (exit 255).
+PATH="$PATH:/run/current-system/sw/bin:/usr/bin:/bin"
+name="treehouse-ssh-$1" sock="$HOME/.ssh/th-$1"
+# ssh binds SOCK.RANDOM and links it to SOCK: listed there only while something listens, unlike a file left by a crash
+grep -qF "$sock." /proc/net/unix 2>/dev/null && exit 0
+[ -z "$TREEHOUSE_SSH_SHARE" ] || exit 1      # the shared connection itself, reading the same settings
+uid=$(id -u)
+if [ "$uid" = 0 ]; then
+  run=/run; set -- "$@" --system
+else
+  run=/run/user/$uid; set -- "$@" --user
+  export XDG_RUNTIME_DIR="$run"
+fi
+# One try per 10 minutes: where the account's own key doesn't get in, each try is a failed login over there
+[ -d "$run" ] && [ -z "$(find "$run/$name" -mmin -10 2>/dev/null)" ] && : 2>/dev/null >"$run/$name" || exit 1
+systemd-run "$5" --collect --quiet --no-block --unit="$name" --description="Shared SSH connection to $2" \
+  -p Type=forking --setenv=TREEHOUSE_SSH_SHARE=1 --setenv=SSH_AUTH_SOCK="$SSH_AUTH_SOCK" \
+  ssh -Nf -o ControlMaster=auto -o ControlPath="$sock" -o ControlPersist=10m -o BatchMode=yes -o ConnectTimeout=10 \
+  -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -l "$3" -p "$4" "$2" >/dev/null 2>&1 </dev/null
+exit 1

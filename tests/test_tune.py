@@ -6,6 +6,8 @@ import glob
 import importlib.machinery
 import importlib.util
 import os
+import shutil
+import socket
 import sys
 import subprocess
 import tempfile
@@ -143,17 +145,48 @@ class WiredNic(unittest.TestCase):
 
 class SshReuse(unittest.TestCase):
     def test_written_for_the_other_machines_and_removed_without_any(self):
-        mux = os.path.join(tempfile.mkdtemp(), "ssh_config.d", "mux.conf")
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        mux, share = os.path.join(d, "ssh_config.d", "mux.conf"), os.path.join(d, "share")
         fleet = mock.Mock(boxes=lambda conf: {"oakbox": "100.64.0.3"})
-        with mock.patch.multiple(tune, SSH_MUX=mux, sb_module=lambda: fleet):
+
+        def ssh(host, is_open):
+            with open(share, "w") as f:
+                f.write(f"#!/bin/sh\nexit {0 if is_open else 1}\n")
+            os.chmod(share, 0o755)
+            return subprocess.run(["ssh", "-G", "-F", mux, host], capture_output=True, text=True).stdout
+        with mock.patch.multiple(tune, SSH_MUX=mux, SSH_SHARE=share, sb_module=lambda: fleet):
             tune.apply_ssh()
-            out = subprocess.run(["ssh", "-G", "-F", mux, "100.64.0.3"], capture_output=True, text=True).stdout
-            self.assertIn("controlmaster auto", out)
-            self.assertIn("controlpersist 600", out)
+            self.assertIn("/.ssh/th-", ssh("100.64.0.3", True))
+            closed = ssh("100.64.0.3", False)
+            self.assertNotIn("/.ssh/th-", closed)
+            self.assertIn("serveraliveinterval 15", closed)
+            self.assertNotIn("/.ssh/th-", ssh("100.64.0.9", True))
+            # no command may become the connection others use: it would end with that command's session
+            self.assertNotIn("controlmaster auto", ssh("100.64.0.3", True))
             self.assertTrue(tune.check_ssh()[0]["ok"])
             fleet.boxes = lambda conf: {}
             tune.apply_ssh()
             self.assertFalse(os.path.exists(mux))
+
+    def test_shared_connection_is_used_only_while_open_and_starts_in_its_own_unit(self):
+        home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, home)
+        os.makedirs(os.path.join(home, ".ssh"))
+        script = os.path.join(ROOT, "bin", "sharedbox-ssh-share")
+
+        def ask(**env):
+            return subprocess.run([script, "abc", "oakbox", "ada", "22"], env={"PATH": os.environ["PATH"], "HOME": home, **env},
+                                  capture_output=True).returncode
+        # TREEHOUSE_SSH_SHARE: the shared connection's own ssh, which never starts another
+        self.assertEqual(ask(TREEHOUSE_SSH_SHARE="1"), 1)
+        path = os.path.join(home, ".ssh", "th-abc")
+        with socket.socket(socket.AF_UNIX) as s:
+            s.bind(path + ".Xy12")
+            s.listen()
+            os.link(path + ".Xy12", path)
+            self.assertEqual(ask(TREEHOUSE_SSH_SHARE="1"), 0)
+        self.assertEqual(ask(TREEHOUSE_SSH_SHARE="1"), 1)   # the file is still there, nobody listens
 
 
 class AgentLayerOptimizations(unittest.TestCase):
