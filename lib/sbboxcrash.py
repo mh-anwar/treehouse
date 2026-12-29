@@ -127,7 +127,8 @@ def crash_source():
 
 
 def crash_incidents(root):
-    """{key: frontmatter + last_seen_ts (the file's mtime) + dir} of the incident folders under root."""
+    """{key: frontmatter + last_seen_ts (the file's mtime) + report_ts (report.md's, 0 without one) + dir} of the
+    incident folders under root."""
     out = {}
     try:
         names = os.listdir(root)
@@ -140,7 +141,11 @@ def crash_incidents(root):
         try:
             with open(p) as f:
                 fm, _ = sbcrash.parse(f.read(200000))
-            out[n] = dict(fm, last_seen_ts=int(os.path.getmtime(p)), dir=os.path.dirname(p))
+            try:
+                report_ts = int(os.path.getmtime(os.path.join(root, n, "report.md")))
+            except OSError:
+                report_ts = 0
+            out[n] = dict(fm, last_seen_ts=int(os.path.getmtime(p)), report_ts=report_ts, dir=os.path.dirname(p))
         except OSError:
             continue
     return out

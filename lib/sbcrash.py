@@ -326,7 +326,9 @@ def plan(incidents, state, now):
     SAME_KEY_EVERY, and only incidents seen again since their last run (a fixed bug that stays away stays done).
     A T3 link incident (mode "link", lib/sblinkfix.py) is sent once: its key changes with the error, and its runs
     are dropped when it recovers. Link incidents have their own FIXES_PER_DAY (runs say mode "link"). One per tick;
-    the thread runs them one after another."""
+    the thread runs them one after another. An incident whose folder already has a report.md written after its last
+    crash (report_ts) is done, even with no run in this state: the main role can move to another machine, whose
+    state never saw the run, but the report travels with the folder."""
     if state.get("off"):
         return None
     runs = state.get("runs") or []
@@ -340,6 +342,8 @@ def plan(incidents, state, now):
     best = None
     for key, fm in sorted(incidents.items()):
         seen = fm.get("last_seen_ts") or 0
+        if fm.get("mode") != "link" and (fm.get("report_ts") or 0) >= seen > 0:
+            continue
         if key in last and (fm.get("mode") == "link" or now - last[key] < SAME_KEY_EVERY or seen <= last[key]):
             continue
         if used.get(fm.get("mode") == "link", 0) >= FIXES_PER_DAY:
