@@ -54,7 +54,8 @@ class FakeWorld:
         self.facts = {"url": URL, "sha": SHA, "branch": "main", "tip": True}
         self.env_needs, self.offered, self.services, self.bills = "", [], None, {}
         self.ties, self.is_warm, self.hot, self.jobs, self.asked = "", False, False, [], []
-        self.pauses, self.note = {}, ""
+        self.pauses, self.note, self.unsettled, self.track, self.wrote = {}, "", None, None, ""
+        self.book = p.sbstarts.Ledger(tempfile.mkdtemp())
         self.__dict__.update(kw)
 
     def here(self): return "birchbox"
@@ -64,7 +65,7 @@ class FakeWorld:
     def struggling(self): return self.hot
     def speeds(self): return {}
     def envs(self, wait=True): return self.links
-    def infos(self, names): return {n: self.info[n] for n in names if n in self.info}
+    def infos(self, names, wait=True): return {n: self.info[n] for n in names if n in self.info}
     def background(self, *a, stdin=None): self.jobs.append((a, stdin))
     def dest(self, name): return name
     def checkout_ties(self, root, services=True): return self.ties or (self.env_needs if services else "")
@@ -79,6 +80,12 @@ class FakeWorld:
     def warm(self, root): return self.is_warm
     def empty(self, path): return True
     def dry_run(self): return False
+    def later(self, fn, default):
+        take = p.later(fn, default)
+        return lambda wait: take(5)
+    def ledger(self): return self.book
+    def logins(self): return {"claudeAgent": "claudeAgent"}
+    def left(self): return 6.0
     def paused(self, instance, model, now): return self.pauses.get(instance)
     def start_note(self, thread, instance, model, now): return self.note and f"{self.note}:{thread}:{instance}:{model}"
 
@@ -795,12 +802,64 @@ class Hook(unittest.TestCase):
                     json.dump({"ts": time.time() - age, "envs": [e]}, f)
                 self.assertEqual((w.envs(), later.call_count), (want, calls), (age, e))
 
-    def test_an_error_after_the_choice_forgets_the_start_that_never_went(self):
-        p.with_state(self.home)(lambda s: s.update(launches=[{"id": "a", "call": "c1"}, {"id": "b", "call": "c2"}]))
-        def boom(*a):
+    NEEDS = json.dumps({"tool_name": "mcp__t3__delegate_task", "tool_use_id": "c2", "session_id": "s", "tool_input": {
+        "task": "Fix it\n```treehouse-needs\ntools: node\n```"}})
+
+    def test_a_failure_after_the_choice_leaves_a_start_here_in_the_ledger(self):
+        def boom(event, w, store, now):
+            w.track, w.at_home, w.wrote = (["task"], "", 1), "birchbox", "th-1"
+            w.ledger().change(now, lambda rows: rows.append({"task": "task", "request": "", "attempt": 1, "to": "oakbox", "id": "th-1", "ts": now,
+                                                             "state": "open", "call": "c2", "sub": "", "model": "", "marked": True}))
             raise RuntimeError("x")
-        self.run_hook(stdin='{"tool_name": "mcp__t3__delegate_task", "tool_use_id": "c2", "tool_input": {}}', place=boom)
-        self.assertEqual([e["id"] for e in p.with_state(self.home)(lambda s: s["launches"])], ["a"])
+        self.assertEqual(self.run_hook(stdin=self.NEEDS, place=boom), "")
+        (row,) = p.sbstarts.Ledger(self.home).read(time.time())
+        self.assertEqual((row["to"], row["marked"], row["state"]), ("birchbox", False, "open"))
+
+    def test_time_up_while_an_earlier_start_is_unsettled_holds_the_call(self):
+        def stuck(event, w, store, now):
+            w.unsettled = ("not clear", "treehouse: not clear")
+            time.sleep(5)
+        with mock.patch.object(p, "DEADLINE", 0.1), mock.patch.object(p.World, "background"):
+            out = json.loads(self.run_hook(stdin=self.NEEDS, place=stuck))["hookSpecificOutput"]
+        self.assertEqual(out["permissionDecision"], "deny")
+        self.assertTrue(p.read_log(self.home)[-1]["duplicate"])
+
+    def test_the_process_ends_also_where_no_signal_gets_through(self):
+        """A program in C or a disk that hangs: Python never gets to run the alarm."""
+        import signal
+        import threading
+        left = threading.Event()
+
+        def deaf(*a):
+            signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGALRM])
+            try:
+                self.assertTrue(left.wait(5))
+                time.sleep(0.05)
+            finally:
+                signal.signal(signal.SIGALRM, signal.SIG_IGN)
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, [signal.SIGALRM])
+            return {"ts": 1, "to": "oakbox"}, {"updatedInput": {}}
+        out, t = io.StringIO(), time.monotonic()
+        with mock.patch.object(p, "DEADLINE", 0.05), mock.patch.object(p, "LEAVE_BY", 0.2), mock.patch.object(p, "place", deaf), \
+                mock.patch("sys.stdout", out):
+            p.run_hook(self.sb, {}, "ada", self.home, io.StringIO(self.NEEDS), leave=lambda code: left.set())
+        self.assertLess(time.monotonic() - t, 2)
+        self.assertEqual(out.getvalue(), "")         # its answer comes too late: there is only one
+
+    def test_the_whole_hook_leaves_in_time_with_everything_hanging(self):
+        """Its own process, a ledger and a state somebody else holds locked, a T3 that never answers."""
+        self.assertLess(p.LEAVE_BY, 8)
+        code = ("import sys, io, time, fcntl, os, json; sys.path[:0] = ['tests', 'lib']; import sbtestenv, sbplace as p, types\n"
+                "home = sys.argv[1]; p.DEADLINE, p.LEAVE_BY = 0.6, 0.9; os.makedirs(home + '/.sharedbox', exist_ok=True)\n"
+                "for f in (p.STATE_REL, p.sbstarts.FILE_REL):\n    fd = os.open(os.path.join(home, f) + '.lock', os.O_RDWR | os.O_CREAT); fcntl.flock(fd, fcntl.LOCK_EX)\n"
+                "p.World.here = lambda w: 'birchbox'; p.World.thread = p.World.envs = p.World.numbers = lambda *a, **k: time.sleep(60)\n"
+                "sb = types.SimpleNamespace(boxes=lambda cfg: {'birchbox': '100.64.0.1', 'oakbox': '100.64.0.2'}, read_json=lambda p, d: d)\n"
+                "p.run_hook(sb, {}, 'ada', home, io.StringIO(sys.argv[2]))")
+        t = time.monotonic()
+        r = subprocess.run([sys.executable, "-c", code, self.home, self.NEEDS], capture_output=True, text=True, timeout=30,
+                           cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
+        self.assertLess(time.monotonic() - t, 4)
 
     def test_the_dry_run_goes_on_after_the_answer(self):
         w = p.World(self.sb, {}, "ada", self.home)
@@ -813,10 +872,11 @@ class Hook(unittest.TestCase):
         self.assertEqual(json.loads(later.call_args[1]["stdin"])["to"], "oakbox")
         self.assertNotIn("compare", p.read_log(self.home)[-1])
 
-    def test_a_slow_note_is_left_out(self):
-        w = p.World(self.sb, {}, "ada", self.home)
-        with mock.patch.object(p, "NOTE_WAIT", 0.05), mock.patch.object(p.sbpause, "start_note", side_effect=lambda *a: time.sleep(0.5) or "late"):
-            self.assertEqual(w.start_note("t", "s", "m", 1.0), "")
+    def test_a_slow_lookup_on_the_side_is_left_out(self):
+        t = time.monotonic()
+        self.assertEqual(p.later(lambda: time.sleep(5) or "late", "")(0.05), "")
+        self.assertEqual(p.later(lambda: 1 / 0, "none")(1), "none")
+        self.assertLess(time.monotonic() - t, 2)
 
     def test_off_switches(self):
         self.assertEqual(self.run_hook(cfg={"BALANCE": "0"}), "")
