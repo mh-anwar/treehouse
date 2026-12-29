@@ -3,11 +3,14 @@ all, a renewal goes out at once, and an old copy asks the group before it is cal
 home of its own with the real code in it; ChatGPT, Codex and the way between the machines are made up.
     python3 -m unittest tests.test_codex_renew -v"""
 
+import argparse
 import base64
 import contextlib
 import datetime
+import io
 import json
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -92,6 +95,12 @@ class Machine:
                 self.renew()
         yield send, iter([{"id": 3}])
 
+    def tick(self):
+        os.makedirs(os.path.dirname(self.box.FED_STATE), exist_ok=True)
+        self.box.sb.write_json(self.box.FED_STATE, {"peers": {n: {"ssh": True} for n in self.net.m if n != self.name}})
+        self.box.account_tick()
+        self.box.codex_pass()
+
     def renew(self):
         new = self.net.chatgpt.renew(self.rt)
         if new:
@@ -123,10 +132,11 @@ class Machine:
                     return {"ok": True, "kept": True}
                 to.write(req["text"])
                 return {"ok": True}
-            return to.box.account_put(req)
+            return to.box.account_put(dict(req, sender=self.name))
         if act == "account-push":
-            to.box.account_push([args[1]] if len(args) > 1 else sorted(to.box.fed_peers()), keys=("codex",))
-            return {"ok": True}
+            notes = []
+            to.box.account_push([args[1]] if len(args) > 1 else sorted(to.box.fed_peers()), notes, keys=("codex",))
+            return {"ok": True, "notes": notes}
         if act == "account-renew-ok" and not to.old:
             return to.box.codex_promise(json.loads(input_text))
         if act == "account-group-set":
@@ -261,7 +271,7 @@ class Renewing(Fleet):
         self.assertEqual(self.rts(), ["rt-1", "rt-0", "rt-0"])
         self.assertEqual(self.ash.box.set_account_group("codex", ""), "")
         self.birch.box.codex_changed()
-        self.ash.box.codex_pass()
+        self.ash.tick()
         self.assertEqual(self.rts(), ["rt-1"] * 3)
 
     def test_two_accounts_in_one_group_stay_apart(self):
@@ -549,6 +559,256 @@ class Renewing(Fleet):
                 said += m.box.fed_read(os.path.join(m.home, ".sharedbox", name))
             for secret in ("rt-", "acc-ada", "ada@", jwt(sub="ada")[:20]):
                 self.assertNotIn(secret, said)
+
+
+class Sharing(Fleet):
+    """Who shares with whom, and what `box login codex --share-with` answers."""
+
+    def private_pair(self):
+        """ashbox is in birchbox's group since 3.1, and only ashbox knows."""
+        self.ash.box.sb.write_json(self.conf(self.ash), {"groups": {"codex": "birchbox"}})
+
+    def conf(self, m):
+        os.makedirs(os.path.dirname(m.box.ACCOUNTS_CONF), exist_ok=True)
+        return m.box.ACCOUNTS_CONF
+
+    def ticks(self, n=1):
+        for _ in range(n):
+            for m in self.all:
+                if m.up:
+                    m.tick()
+
+    def test_a_split_pair_doesnt_pull_others_into_the_old_group(self):
+        self.private_pair()
+        self.ash.write(sign_in("rt-b", 60, who="bob"))
+        self.oak.write(sign_in("rt-0", 60))
+        self.ticks()
+        self.assertTrue(self.birch.box.account_share("codex", "all")["ok"])
+        self.oak.box.account_share("codex", "birchbox")
+        self.ticks()
+        self.assertEqual(self.oak.box.account_group("codex"), "")
+        self.assertEqual(self.rts(), ["rt-b", "rt-0", "rt-0"])
+
+    def test_a_sign_in_brought_into_an_empty_group_reaches_everyone(self):
+        self.ash.box.set_account_group("codex", "ashbox")
+        self.ash.write(sign_in("rt-0", 60))
+        self.ash.box.codex_changed()
+        said = self.ash.box.account_share("codex", "all")
+        self.assertEqual(self.rts(), ["rt-0"] * 3)
+        self.assertNotIn("yet", said["message"])
+
+    def test_going_private_while_one_is_off_still_lets_others_join(self):
+        self.ticks()
+        self.ash.write(sign_in("rt-0", 60))
+        self.oak.up = False
+        self.assertTrue(self.ash.box.account_share("codex", "none")["ok"])
+        self.birch.box.account_share("codex", "ashbox")
+        self.ticks()
+        self.assertEqual(self.birch.rt, "rt-0")
+
+    def test_the_answer_says_when_another_account_stays(self):
+        self.ready(sign_in("rt-0", 60))
+        self.oak.write(sign_in("rt-b", 30, who="bob"))
+        for ask, on in ((self.oak, None), (self.ash, "oakbox")):
+            said = ask.box.account_share("codex", "all", on)
+            self.assertIn("oakbox kept a different ChatGPT sign-in. Sign out there", said["message"])
+            self.assertEqual(self.rts(), ["rt-0", "rt-0", "rt-b"])
+
+    def test_leaving_with_a_sign_in_that_was_never_elsewhere(self):
+        for way in ("out", "none"):
+            with self.subTest(way):
+                self.setUp()
+                self.ticks()
+                self.birch.up = self.oak.up = False
+                self.ash.write(sign_in("rt-0", 60))
+                self.ash.box.codex_changed()
+                said = self.ash.box.portal_logout("codex") if way == "out" else self.ash.box.account_share("codex", "none")
+                self.assertTrue(said["ok"], said)
+
+    def test_a_refusal_gives_advice_for_what_was_asked(self):
+        self.ready(sign_in("rt-0", DAY))
+        self.birch.up = self.oak.up = False
+        self.ash.write(sign_in("rt-1", 60))
+        self.assertIn("codex logout", self.ash.box.portal_logout("codex")["error"])
+        self.assertNotIn("logout", self.ash.box.account_share("codex", "none")["error"])
+
+    def test_signing_out_hands_over_to_one_that_has_none_yet(self):
+        self.ticks()
+        self.ash.write(sign_in("rt-0", 60))
+        self.assertTrue(self.ash.box.portal_logout("codex")["ok"])
+        self.assertIn("rt-0", self.rts()[1:])
+        self.setUp()
+        self.ready(sign_in("rt-0", 60))
+        for m in (self.birch, self.oak):                     # signed out there on purpose: nobody needs it
+            os.unlink(m.box.CODEX_AUTH)
+        self.assertTrue(self.ash.box.portal_logout("codex")["ok"])
+        self.assertEqual(self.rts(), ["", "", ""])
+
+    def test_a_private_sign_in_never_meets_an_old_partner_that_is_off(self):
+        for heard in (True, False):
+            with self.subTest(heard=heard):
+                self.setUp()
+                self.private_pair()
+                self.ash.write(sign_in("rt-b", 60, who="bob"))
+                self.birch.box.set_account_group("codex", "")
+                if heard:
+                    self.ticks()
+                self.ash.up = False
+                self.birch.box.codex_observe()
+                self.birch.write(sign_in("rt-0", 90))
+                self.assertTrue(self.birch.box.account_share("codex", "none")["ok"])
+                self.ash.up = True
+                self.ticks(2)
+                self.assertEqual((self.ash.rt, self.birch.rt), ("rt-b", "rt-0"))
+
+    def test_the_waiting_message_comes_once(self):
+        self.all_have(sign_in("rt-0", DAY))
+        self.oak.up = False
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch.object(self.ash.box, "portal_logged_in", return_value=True):
+            self.ash.box.cmd_login(argparse.Namespace(key="codex", machines=True, json=False))
+        self.assertEqual(out.getvalue().count("Turn it on once"), 1)
+        self.assertIn("--share-with all --on ashbox, then box login codex --share-with all --on birchbox", out.getvalue())
+
+
+FIRST, HOW_MANY = int(os.environ.get("SEED", 0)), int(os.environ.get("SEEDS", 40))     # more by hand: SEED=1000 SEEDS=500
+
+
+class RandomSharing(Fleet):
+    """Random sequences of what people do, checked after every step against what is really true."""
+    conf, ticks = Sharing.conf, Sharing.ticks
+
+    def begin(self, seed):
+        self.setUp()
+        self.r, self.n, self.log = random.Random(seed), 0, []
+        self.made_in, self.ended = {}, set()
+        self.life, self.good = {}, set()        # {refresh token: the first one of that sign-in}, those ChatGPT still takes
+        self.accounts = {self.ash.box._who("codex", sign_in("x", who=w)): w for w in ("ada", "bob")}
+        if self.r.random() < 0.5:
+            joined, named = self.r.sample(self.all, 2)
+            self.ash.box.sb.write_json(self.conf(joined), {"groups": {"codex": named.name}})
+            self.log.append(f"{joined.name} is in {named.name}'s group since 3.1")
+        for m in self.all:
+            self.check_copies(m)
+
+    def true_group(self, m):
+        g = m.box.account_group("codex")
+        chosen = "codex" in m.box._accounts_conf().get("groups", {})
+        return m.name if not g and not chosen and any(o.box.account_group("codex") == m.name for o in self.all if o is not m) else g
+
+    def who(self, m):
+        return m.box._who("codex", m.box.account_read("codex"))
+
+    def check_copies(self, m):
+        real = m.box.account_put
+
+        def put(req):
+            frm = self.net.m[req["sender"]]
+            before, rt, stale, group = self.who(m), m.rt, m.box._is_stale("codex"), self.true_group(m)
+            out = real(req)
+            if not out.get("kept") and self.true_group(frm) != group:
+                self.wrong.append(f"{frm.name} gave its sign-in to {m.name}, which is in another group")
+            if not out.get("kept") and before and not stale and before != self.who(m):
+                self.wrong.append(f"{frm.name} replaced another account on {m.name}")
+            # Never back to an older copy. Another sign-in of the account, the group's, may be spent here while its good copy is on a
+            # machine that is off; and after `codex logout` somewhere nobody can know that the copies are dead before one is used
+            now = self.life.get(m.rt)
+            if before == self.who(m) and rt in self.good and m.rt not in self.good and (
+                    now == self.life[rt] or now not in self.ended and now not in {self.life[t] for t in self.good}):
+                self.wrong.append(f"{frm.name} replaced the good sign-in on {m.name} by a spent one")
+            return out
+        m.box.account_put, self.wrong = put, []
+
+    def sign(self, m, who, life=None):
+        self.n += 1
+        rt = f"rt-{self.n}"
+        self.life[rt], self.made_in[rt] = life or rt, self.true_group(m)
+        self.good.add(rt)
+        m.write(sign_in(rt, 100000 - 10 * self.n, who=who))
+
+    def step(self):
+        up = [m for m in self.all if m.up]
+        m, said = self.r.choice(up), None
+        do = self.r.choice(("in", "in", "renew", "renew", "out", "codex logout", "share", "share", "share", "power", "power", "tick", "tick"))
+        old = {o: (o.rt, self.true_group(o), self.who(o)) for o in self.all}
+        if do == "in" and not m.rt:
+            self.sign(m, self.r.choice(("ada", "ada", "bob")))
+        elif do == "renew" and m.rt in self.good:
+            self.good.discard(old[m][0])
+            self.sign(m, self.accounts[old[m][2]], self.life[old[m][0]])
+        elif do == "codex logout" and m.rt:
+            m.box.codex_observe()                            # as the launcher does
+            self.ended.add(self.life[old[m][0]])
+            self.good = {t for t in self.good if self.life[t] not in self.ended}
+            os.unlink(m.box.CODEX_AUTH)
+        elif do == "out":
+            said = m.box.portal_logout("codex")
+        elif do == "share":
+            asked, m = m, self.r.choice(up)
+            to = self.r.choice(["all", "all", "none", *(o.name for o in up if o is not m)])
+            do = f"share with {to}, asked on {asked.name}"
+            said = asked.box.account_share("codex", to, m.name)
+        elif do == "power":
+            m = self.r.choice(self.all)
+            m.up = not m.up or len(up) == 1
+        elif do == "tick":
+            m.tick()
+        else:
+            return
+        self.log.append(f"{m.name}: {do} {'' if m.up else '(off)'} {said or ''}")
+        if do in ("in", "renew", "codex logout") and self.r.random() < 0.6:
+            m.box.codex_changed()
+            self.log.append(f"{m.name}: noticed")
+        self.assertEqual(self.wrong, [])
+        if said and said["ok"]:
+            self.nothing_lost(m, old)
+            if do == "out":
+                self.assertEqual(m.rt, "")
+            else:
+                self.answer(m, said["message"])
+        elif said:
+            self.assertEqual((bool(m.rt), self.true_group(m)), (bool(old[m][0]), old[m][1]), "refused, but changed")
+
+    def answer(self, m, text):
+        mates = [o for o in self.all if o is not m and o.up and o.box.account_group("codex") == m.box.account_group("codex")]
+        for o in mates:
+            self.assertIn(o.name, text)
+        others = {self.who(o) for o in mates} - {""}
+        if m.rt:
+            self.assertEqual(bool(others - {self.who(m)}), f"{m.name} kept a different" in text, "what it says isn't so")
+        elif others:
+            self.assertIn("doesn't have the others' sign-in yet", text)
+
+    def nothing_lost(self, left, old):
+        """The group a machine left still has the good sign-in, if another machine there had it too or was there to take it."""
+        rt, group, who = old[left]
+        if rt not in self.good or self.true_group(left) == group or self.made_in[rt] != group:
+            return      # made in another group: whoever renews first there ends this group's copy (docs/multibox.md)
+        rest = [o for o in self.all if o is not left and old[o][1] == group]
+        if any(self.life.get(old[o][0]) == self.life[rt] for o in rest):
+            self.assertTrue(any(o.rt in self.good and self.who(o) == who for o in rest), "the group lost its sign-in")
+
+    def all_arrived(self):
+        for g in {self.true_group(m) for m in self.all}:
+            mates = [m for m in self.all if self.true_group(m) == g]
+            if len({self.who(m) for m in mates} - {""}) == 1 and any(m.rt in self.good for m in mates):
+                for m in mates:
+                    if not m.box._codex_notes().get("ended"):
+                        self.assertIn(m.rt, self.good, f"{m.name} never got it")
+
+    def test_random_sequences(self):
+        for seed in range(FIRST, FIRST + HOW_MANY):
+            self.begin(seed)
+            try:
+                for _ in range(14):
+                    self.step()
+                for m in self.all:
+                    m.up = True
+                self.ticks(3)
+                self.assertEqual(self.wrong, [])
+                self.all_arrived()
+            except AssertionError as e:
+                raise AssertionError(f"seed {seed}: {e}\n" + "\n".join(self.log) + f"\n{self.rts()} good: {self.good}") from None
 
 
 class OwnProcess(unittest.TestCase):
