@@ -1,6 +1,4 @@
 """The check queue (lib/sbcheckq.py): which programs are heavy checks, and who runs next. Pure logic, no root."""
-import contextlib
-import io
 import os
 import sys
 import tempfile
@@ -108,7 +106,7 @@ class Classify(unittest.TestCase):
         self.assertEqual(q.classify(["pytest"], env, 42), "pytest")      # what is a check by itself still is one
 
     def test_a_heavy_job_is_named_after_its_command(self):
-        argv = ["python3", "-I", "/x/sharedbox-heavy-run", "--turn", "systemd-run", "--", "/bin/bash", "-c", 'exec "$@"', "heavy", "/usr/bin/npx", "tsc"]
+        argv = ["python3", "-I", "/x/sharedbox-heavy-run", "7G", "/bin/bash", "-c", 'exec "$@"', "heavy", "/usr/bin/npx", "tsc"]
         self.assertEqual(q.classify(argv, {"TREEHOUSE_CHECKQ": "job:41"}, 41), "heavy npx")
 
     def turn(self, snaps, ppid=1):
@@ -125,7 +123,7 @@ class Classify(unittest.TestCase):
         got = q.wait_turn(41, read, lambda p: {"ppid": ppid if p == 41 else 1}, pause, lambda: now[0])
         return got, int(now[0]) - 1000
 
-    def test_heavy_waits_for_its_turn_before_it_connects_to_systemd(self):
+    def test_heavy_waits_for_its_turn(self):
         mine, other = {"pid": 41}, {"pid": 7}
         line = {"running": [other], "waiting": [mine]}
         self.assertEqual(self.turn([{"running": [other]}, line, {"running": [mine]}]), ("run", 2))
@@ -141,30 +139,30 @@ class Classify(unittest.TestCase):
         self.assertEqual(self.turn([*slow, {"running": [], "waiting": [{"pid": 41}]}, {"running": [{"pid": 41}]}]), ("run", 21))
         self.assertEqual(self.turn([{"running": [], "ts": 1000}]), ("none", q.TURN_STALE + 1))
 
-    def test_a_queue_that_never_saw_it_is_asked_once_more(self):
-        with mock.patch.object(q, "wait_turn", lambda pid: "unlisted"), mock.patch.object(q.os, "getuid", lambda: 1000), \
-                mock.patch.dict(os.environ), mock.patch.object(q.os, "execv", side_effect=InterruptedError) as again, \
-                mock.patch.object(q.os, "execvp", side_effect=FileNotFoundError(2, "no")) as cmd, mock.patch("signal.signal"), \
-                contextlib.redirect_stderr(io.StringIO()):
-            with self.assertRaises(InterruptedError):
-                q.turn(["x"], ["me", "--turn", "x"])
-            again.assert_called_once_with("me", ["me", "--turn", "x"])
-            self.assertEqual(q.turn(["x"], ["me", "--turn", "x"]), 127)
-            cmd.assert_called_once()
-            self.assertNotIn("TREEHOUSE_TURN_AGAIN", os.environ)
+    def test_the_queue_never_pauses_systemd_run(self):
+        """Paused with its connection to systemd open, it came back to a closed one and the job never ran."""
+        env, rest = {"TREEHOUSE_CHECKQ": "job:41"}, ["/x/sharedbox-heavy-run", "7G", "/bin/bash", "-c", 'exec "$@"', "heavy", "cargo", "build"]
+        self.assertIsNone(q.classify(["systemd-run", "--user", "--scope", "--", *rest], env, 41))
+        self.assertEqual(q.classify(["python3", "-I", *rest], env, 41), "heavy cargo")
+        self.assertEqual(q.classify(rest[2:], env, 41), "heavy cargo")      # without the program behind the job
 
-    def test_turn_becomes_the_command(self):
-        import subprocess
-        run = [sys.executable, "-I", os.path.join(os.path.dirname(q.__file__), "sharedbox-heavy-run"), "--turn"]
-        env = {**os.environ, "TREEHOUSE_CHECKQ": "off", "TREEHOUSE_TURN_AGAIN": "1"}
-        with mock.patch.dict(os.environ, env):
-            code = ("import sys; sys.path.insert(0, %r); import sbcheckq as q; q.wait_turn = lambda pid: 'none'; "
-                    "q.turn(['sh', '-c', 'grep SigIgn /proc/self/status; exit 3'], [])" % os.path.dirname(q.__file__))
-            r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
-        self.assertEqual(r.returncode, 3, r.stderr)
-        self.assertFalse(int(r.stdout.split()[1], 16) & 1 << 12, "SIGPIPE is ignored")
-        r = subprocess.run([*run, "/no/such"], capture_output=True, text=True, timeout=120, env=env)
-        self.assertEqual(r.returncode, 127, r.stderr)
+    def test_a_heavy_job_starts_nothing_before_its_turn(self):
+        import importlib.machinery
+        import importlib.util
+        path = os.path.join(os.path.dirname(q.__file__), "sharedbox-heavy-run")
+        loader = importlib.machinery.SourceFileLoader("heavy_run_turn", path)
+        run = importlib.util.module_from_spec(importlib.util.spec_from_loader("heavy_run_turn", loader))
+        loader.exec_module(run)
+        asked = []
+        with mock.patch.object(q, "wait_turn", asked.append), mock.patch.object(run.os, "getuid", lambda: 1000), \
+                mock.patch.object(run.signal, "signal"), mock.patch.dict(os.environ, TREEHOUSE_CHECKQ="off"):
+            run.my_turn()
+            os.environ["TREEHOUSE_CHECKQ"] = "job:1"        # the mark of the job this one is a part of
+            run.my_turn()
+            self.assertEqual(asked, [])
+            os.environ["TREEHOUSE_CHECKQ"] = f"job:{os.getpid()}"
+            run.my_turn()
+            self.assertEqual(asked, [os.getpid()])
 
     def test_slots(self):
         self.assertEqual(q.slots({}, 8), 4)
@@ -239,7 +237,7 @@ class Weights(unittest.TestCase):
         self.assertEqual(self.w("cargo build", 8, 0), 1)            # queue off
 
     def test_heavy_weighs_what_it_runs(self):
-        argv = ["systemd-run", "--user", "-p", "MemoryMax=8G", "--", "/bin/bash", "-c", 'exec "$@"', "heavy"]
+        argv = ["python3", "-I", "/x/sharedbox-heavy-run", "8G", "/bin/bash", "-c", 'exec "$@"', "heavy"]
         what = q.classify(argv, {"TREEHOUSE_CHECKQ": "job"})
         self.assertEqual(q.weight(argv + ["cargo", "build"], what, 8, 4), 2)
         self.assertEqual(q.weight(argv + ["python3", "x.py"], what, 8, 4), 1)
