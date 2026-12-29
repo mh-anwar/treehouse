@@ -205,6 +205,8 @@ class Tick(unittest.TestCase):
         self.calls.append(args)
         if args[0] == "restart":
             self.st["version"] = "0.1.13"
+        if args[:2] == ("start", box.T3_SOCKET):
+            self.st["socket"] = "active"
         out = self.st["socket"] if args[:2] == ("is-active", box.T3_SOCKET) else ""
         if args[:2] == ("is-enabled", box.T3_SOCKET):
             out = self.st.get("enabled", "enabled")
@@ -304,7 +306,7 @@ class Tick(unittest.TestCase):
     def test_a_port_that_systemd_gave_up_on_opens_again_never_one_a_person_closed(self):
         self.st.update(up=False, socket="failed")
         out = self.tick()
-        self.assertEqual((out["state"], out["action"]), ("asleep", "woke"))
+        self.assertEqual((out["state"], out["action"]), ("asleep", "revived"))
         self.assertIn(("start", box.T3_SOCKET), self.calls)
         for st in ({"socket": "failed", "enabled": "disabled"}, {"socket": "inactive"}):   # `box t3 stop`
             self.calls.clear()

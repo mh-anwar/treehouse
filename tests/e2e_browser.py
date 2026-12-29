@@ -792,6 +792,8 @@ class FakeT3(BaseHTTPRequestHandler):
                               "const t=new URLSearchParams(location.hash.slice(1)).get('token');"
                               "fetch('/api/pair',{method:'POST',body:t}).then(r=>{if(r.ok)location.replace('/');"
                               "else document.getElementById('s').textContent='PAIRING FAILED'})</script>")
+        if path == "/" + history_data.THREAD and paired:
+            return self.reply(200, "<!doctype html><title>Fake T3 Code</title><h1>Conversation</h1>")
         if path == "/":
             if paired:
                 return self.reply(200, f"<!doctype html><title>Fake T3 Code</title><h1>T3 on {self.server.server_port}</h1>")
@@ -1161,6 +1163,10 @@ def crawl(browser, persona, token, start="/_box/me", depth=3, cookie=False, expe
         seen_pages.add(key)
 
         def arrive():
+            # Each replay is an independent visit, including replays at maximum depth.
+            w.portal_rate.clear()
+            w.rate.clear()
+            w.portal_poll.clear()
             page.goto(url(path))
             for st in steps:
                 if not submit(page, st):
@@ -1214,8 +1220,6 @@ def crawl(browser, persona, token, start="/_box/me", depth=3, cookie=False, expe
                 continue
             seen_forms.add(fsig)
             queue.append((path, steps + (sig,)))
-        w.portal_rate.clear()  # the per-person form rate limit (30 / 10 min): the crawl is far busier than a person
-        w.rate.clear()
     for t in tabs:
         if (t.path + "?" + t.query, ()) not in seen_pages:
             fail(persona, "crawl", f"tab {t.query} never visited")
@@ -1773,10 +1777,9 @@ def history_tab(browser):
     page.goto(url(link))
     if urllib.parse.urlsplit(page.url).path != "/pair":
         fail("alice", where, f"Open in T3 in a browser T3 doesn't know yet leads to {page.url}")
-    s.expect_codes = {404}  # the stand-in T3 has no page for a thread
     page.context.add_cookies([{"name": "t3_session_x", "value": "1", "url": url("/")}])
     page.goto(url(link))
-    if urllib.parse.urlsplit(page.url).path != "/" + history_data.THREAD:
+    if urllib.parse.urlsplit(page.url).path != "/" + history_data.THREAD or page.locator("h1").inner_text() != "Conversation":
         fail("alice", where, f"Open in T3 leads to {page.url}")
     s.drain(where)
     s.close()

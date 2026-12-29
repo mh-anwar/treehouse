@@ -21,9 +21,9 @@ class Picked(unittest.TestCase):
         everything = [*vm.EVAL, *vm.TESTS]
         for paths, want in (
                 (["README.md", "docs/nixos.md", "tests/test_web_tabs.py", "lib/sbwebpages.py"], []),
-                (["lib/sbbackupauto.py"], ["vm-backup"]),
+                (["lib/sbbackupauto.py"], ["vm-backup", "vm-drives"]),
                 (["lib/sbnixremote.py", "docs/nixos.md"], ["vm-builders"]),
-                (["lib/sbfed.py"], ["vm-builders", "vm-backup", "vm-emergency", "vm-joining"]),
+                (["lib/sbfed.py"], ["vm-builders", "vm-backup", "vm-emergency", "vm-full-disk", "vm-drives", "vm-joining"]),
                 (["nix/tests/default.nix"], vm.EVAL),
                 (["nix/parts/something-new.nix"], everything), (["flake.lock"], everything)):
             self.assertEqual(vm.needed(paths), want, paths)

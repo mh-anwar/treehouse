@@ -76,7 +76,9 @@ pkgs.testers.runNixOSTest {
         look()
         machine.fail("test -L /tmp/ada-work")
         machine.succeed("test ! -L /home/bob/mine && test -f /home/bob/mine/sub/big && grep -q more /home/bob/mine/sub/new")
-        assert machine.succeed("find /data/treehouse-idle -type f").strip() == ""
+        # The formerly busy folder is now 15 days idle and may itself have moved.
+        machine.succeed("su - ada -c 'test -s /tmp/in-use/x'")
+        assert machine.succeed("find /data/treehouse-idle -type f ! -name x").strip() == ""
 
     with subtest("a drive that stops answering"):
         machine.succeed("dmsetup suspend --noflush --nolockfs second")
