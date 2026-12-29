@@ -167,6 +167,13 @@ class DeadSignIn(unittest.TestCase):
                 self.assertIn("my own wrapper", f.read())
             self.assertIn("Nothing to do", box.claude_use_machines()["message"])
 
+    def test_codex_that_ends_at_once_says_nothing_about_the_sign_in(self):
+        self.save(box.CODEX_AUTH)
+        gone = mock.Mock(pid=0)
+        gone.stdin.write.side_effect = BrokenPipeError
+        with mock.patch.object(box.subprocess, "Popen", return_value=gone), mock.patch.object(box.os, "killpg", side_effect=ProcessLookupError):
+            self.assertIsNone(box.codex_dead())
+
     def test_check_racing_a_replacement_stays_unverified(self):
         self.save(box.CODEX_AUTH)
         def changed():

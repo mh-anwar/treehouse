@@ -265,6 +265,29 @@ class ServeMeta(unittest.TestCase):
         self.assertIn("still under way", said[0])
         self.assertIn("still under way", said[1]["error"])
 
+    def test_a_stop_from_the_page_sees_keep_running_that_was_just_set(self):
+        did, keep = [], [False]
+        item = {"key": "u:sb-web.service", "name": "web", "stop": "server", "unit": "sb-web.service", "keep": False}
+
+        def stop(force=False):
+            return box.portal_running_stop(item["key"], force)
+        with mock.patch.object(box.sbrunning, "running", lambda *a: []), mock.patch.object(box.sbrunning, "with_meta", lambda *a: []), \
+                mock.patch.object(box.sbrunning, "find", lambda *a: item), mock.patch.object(box, "serve_meta", lambda n: {"keep": keep[0]}), \
+                mock.patch.object(box, "_serve_op", lambda op, u: did.append(op) or subprocess.CompletedProcess([], 0, "", "")):
+            said = []
+            t = threading.Thread(target=lambda: said.append(stop()))
+            with box.server_lock("sb-web.service"):
+                t.start()
+                t.join(0.3)
+                keep[0] = True          # `box serve add --keep-running` ends, and the stop gets its turn
+            t.join(30)
+            self.assertIn("marked keep running", said[0]["error"])
+            self.assertEqual(did, [])
+            self.assertTrue(stop(force=True)["ok"])
+            keep[0] = False
+            self.assertTrue(stop()["ok"])
+        self.assertEqual(did, ["stop", "stop"])
+
     def test_the_dashboard_reads_and_writes_a_server_in_one_step(self):
         """A pause for hackathons, chosen on the page, undid a keep running that came between."""
         units, inside, go = tempfile.mkdtemp(dir=TMP), threading.Event(), threading.Event()

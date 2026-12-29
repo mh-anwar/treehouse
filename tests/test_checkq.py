@@ -281,6 +281,22 @@ class ScheduledChecks(unittest.TestCase):
             want = [3] * 4 if now <= 40 else [0, 4, 4, 4]
             self.assertEqual([accounts.count(uid) for uid in range(4)], want)
 
+    def test_old_backlog_cannot_take_every_slot_from_new_accounts(self):
+        for foreground in (False, True):
+            queue = q.Queue(12, mode="on")
+            for pid in range(180):
+                queue.add(pid, 1, "batch", 0)
+            for now in (60, 120, 180):
+                for pid in list(queue.running):
+                    queue.gone(pid, now)
+            for pid in range(180, 183):
+                queue.add(pid, pid, "check", 200, interactive=foreground)
+            for pid in list(queue.running):
+                queue.gone(pid, 240)
+            for pid in range(180, 183):
+                self.assertIn(pid, queue.running)
+                self.assertEqual(queue.running[pid]["waited"], 40)
+
     def test_overnight_batch_ages_under_continuous_interactive_arrivals(self):
         queue = q.Queue(2, mode="on")
         queue.add(1, 1, "batch", 0)
@@ -448,6 +464,34 @@ class DaemonResume(unittest.TestCase):
                 with mock.patch.object(d.sb, "load_config", return_value={**d.sb.DEFAULTS, **cfg}):
                     self.assertEqual(d.Daemon().queue.mode, want)
 
+    def test_live_exec_in_an_old_process_matches_original_admissions(self):
+        # A launcher can spend seconds preparing before it becomes the check, keeping its PID.
+        d, daemon = self.daemon()
+        daemon.observe, daemon.only_test = False, False
+        daemon.builders, daemon.ncpu, daemon.hz = set(), 4, 100
+        daemon.peers_line, daemon.peers_at = "", 0
+
+        def status(pid):
+            return {"uid": 1002 if pid == 4 else 1001, "ppid": 1}
+
+        for mode in ("report", "off", "on"):
+            with self.subTest(mode=mode), mock.patch.object(q, "read_status", side_effect=status), \
+                    mock.patch.object(q, "read_env", return_value={}), mock.patch.object(d, "log"), \
+                    mock.patch.object(q, "read_argv", return_value=["pytest"]), mock.patch.object(d, "tell"), \
+                    mock.patch.object(q, "in_container", return_value=False), mock.patch.object(daemon, "write_state"), \
+                    mock.patch.object(q, "session", return_value=(700, False)), mock.patch.object(d.os, "kill") as kill, \
+                    mock.patch.object(d.time, "clock_gettime", return_value=10):
+                daemon.queue = q.Queue(2, mode=mode)
+                for pid in range(1, 5):
+                    daemon.on_exec(pid, 10)
+                self.assertEqual(list(daemon.queue.running), [1, 2])
+                self.assertEqual(list(daemon.queue.waiting), [3, 4])
+                daemon.on_exit(1, 11)
+                daemon.on_exit(2, 12)
+                # The original daemon stops the overflow, then resumes the less busy account first.
+                self.assertEqual(kill.call_args_list, [mock.call(3, d.signal.SIGSTOP), mock.call(4, d.signal.SIGSTOP),
+                                                      mock.call(4, d.signal.SIGCONT), mock.call(3, d.signal.SIGCONT)])
+
     def test_new_launch_only_and_descendants_share_one_charge(self):
         d, daemon = self.daemon()
         daemon.queue = q.Queue(1, mode="on")
@@ -472,7 +516,8 @@ class DaemonResume(unittest.TestCase):
             daemon.on_exec(3, 10)
             self.assertFalse(daemon.queue.tracked(3))
             session.return_value = (1, False)
-            daemon.on_exec(4, 10)  # missed a long-running job
+            with mock.patch.object(d.os, "listdir", return_value=["4"]):
+                daemon.scan(10)  # missed a long-running job
             self.assertIn(4, daemon.queue.running)
             session.return_value = (999, False)
             argv.return_value = ["systemd-run"]
@@ -484,8 +529,9 @@ class DaemonResume(unittest.TestCase):
             argv.return_value = ["python3", "-I", "/x/sharedbox-heavy-run", "7G", "pytest"]
             for pid, waits in ((5, True), (6, False)):
                 env["TREEHOUSE_CHECKQ"] = f"job:{pid}"
-                with mock.patch.object(q, "before_turn", return_value=waits):
-                    daemon.on_exec(pid, 10)
+                with mock.patch.object(q, "before_turn", return_value=waits), \
+                        mock.patch.object(d.os, "listdir", return_value=[str(pid)]):
+                    daemon.scan(10)
                 self.assertEqual(pid in daemon.queue.waiting, waits)
             daemon.queue.waiting.pop(5)
             daemon.release_all()
@@ -551,6 +597,51 @@ class DaemonResume(unittest.TestCase):
             daemon.tick(2)
         kill.assert_called_once_with(11, d.signal.SIGCONT)
         write.assert_called_once_with(2)
+        self.assertFalse(daemon.queue.waiting)
+
+    def test_vanished_waiter_can_admit_the_new_arrival_during_resume(self):
+        d, daemon = self.daemon()
+        daemon.queue = q.Queue(1, hold_max_s=5, mode="on")
+        daemon.queue.add(1, 1000, "check", 0)
+        daemon.queue.add(2, 1000, "check", 1, interactive=True)
+        daemon.observe, daemon.only_test = False, False
+        daemon.builders, daemon.ncpu, daemon.hz = set(), 4, 100
+        with mock.patch.object(q, "read_status", return_value={"uid": 1001, "ppid": 1}), \
+                mock.patch.object(q, "read_argv", return_value=["pytest"]), mock.patch.object(q, "read_env", return_value={}), \
+                mock.patch.object(q, "in_container", return_value=False), mock.patch.object(q, "session", return_value=(999, True)), \
+                mock.patch.object(d.time, "clock_gettime", return_value=10), mock.patch.object(daemon, "write_state") as write, \
+                mock.patch.object(d.os, "kill", side_effect=[ProcessLookupError, None]) as kill, \
+                mock.patch.object(d, "tell"), mock.patch.object(d, "log"):
+            daemon.on_exec(3, 10)
+        self.assertEqual(kill.call_args_list, [mock.call(2, d.signal.SIGCONT), mock.call(3, d.signal.SIGCONT)])
+        self.assertEqual(daemon.queue.counted(10), [3])
+        self.assertFalse(daemon.queue.waiting)
+        write.assert_called_once_with(10)
+
+    def test_shutdown_between_grant_and_continue_finishes_the_round(self):
+        d, daemon = self.daemon()
+        daemon.observe = daemon.only_test = False
+        daemon.queue = q.Queue(1)
+        for pid in (1, 2, 3):
+            daemon.queue.add(pid, 1000, "check", 0)
+        gone = daemon.queue.gone
+
+        def stop_after_grant(pid, now):
+            admitted = gone(pid, now)
+            self.assertEqual(admitted, [2])
+            install.call_args.args[1](d.signal.SIGTERM, None)
+            return admitted
+
+        with mock.patch.object(daemon, "recover"), mock.patch.object(daemon, "write_state"), \
+                mock.patch.object(d.sb, "boxes", return_value={}), mock.patch.object(d, "connector"), \
+                mock.patch.object(d.signal, "signal") as install, mock.patch.object(d.os, "kill") as kill, \
+                mock.patch.object(d, "events", return_value=[("exit", 1)]), mock.patch.object(d, "log"), \
+                mock.patch.object(d.select, "select", side_effect=[([1], [], [])]), mock.patch.object(d, "tell"), \
+                mock.patch.object(d.time, "monotonic", return_value=1), mock.patch.object(daemon, "tick"), \
+                mock.patch.object(daemon.queue, "gone", side_effect=stop_after_grant):
+            daemon.run()
+        self.assertEqual(install.call_args.args[0], d.signal.SIGTERM)
+        self.assertEqual(kill.call_args_list, [mock.call(2, d.signal.SIGCONT), mock.call(3, d.signal.SIGCONT)])
         self.assertFalse(daemon.queue.waiting)
 
     def test_a_slot_freed_by_a_vanished_process_continues_the_next_one(self):

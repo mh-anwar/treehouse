@@ -261,6 +261,15 @@ def peer_reasons(cfg, sig):
     return struggle_reasons(sig, thresholds(cfg, sig.get("ncpu") or 1, sig.get("mem_total") or 0))
 
 
+def unfit(cfg, data, disk_free):
+    """Why a machine with these numbers takes no new sessions from elsewhere, or "". Nothing about who keeps it busy."""
+    if data.get("maintenance") is True:
+        return "it is in maintenance"
+    if data.get("disk_free") is not None and data["disk_free"] < disk_free:
+        return "it has too little disk space for a new checkout"
+    return "it is busy past its limits" if peer_reasons(cfg, peer_signals(data)) else ""
+
+
 def pick(sb, cfg, user, home, now=None, refresh_envs=False):
     """Where a new agent session should start now, by the same numbers and rule as the hook (lib/sbplace.py), but
     without looking at a particular project. A dict for --json."""

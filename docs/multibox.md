@@ -405,6 +405,66 @@ doesn't, is only balanced where nobody is asked: approvals off, or a T3 thread w
 the decision took (`~/.sharedbox/placements.jsonl`), and the last 7 days in numbers: starts, moved, kept here although another
 machine had more room, and the commonest reasons for that. `box balance off|on` is per account, `BALANCE=0` per machine.
 
+**What a task needs** (lib/sbcapable.py). T3's tools have no field for it, so an agent writes it into the task (or the message
+of a launch). A task without the block is placed as described above.
+
+    ```treehouse-needs
+    project: github.com/ada/shop
+    commit: 0123456789abcdef0123456789abcdef01234567
+    tools: node >=22 <25, ffmpeg
+    isolation: worktree
+    provider: codex
+    model: some-model
+    ```
+
+Every line is optional. The project is the repository's address and the commit is complete, because a folder name or a branch
+proves nothing. The call still decides what starts: where it contradicts the block (another project, model or provider, no
+checkout of its own) it is refused once with what to correct.
+
+*Filtered first, scored after.* Each machine answers `box _route-check` over SSH: its T3 projects, whether it has the commit,
+the programs and their versions, and what `_route-info` says about sign-ins. Each check is yes, no or unknown:
+
+| Check | Yes | No | Unknown |
+|---|---|---|---|
+| Project | its T3 has that repository | a copy couldn't be made | it can get a copy; made in the background for a later start |
+| Commit | it is there, on the project's origin, or fetchable from this machine | nowhere to fetch it from | this machine doesn't know the commit either |
+| Tool | installed, in that version | missing or another version | the version can't be read |
+| Program, sign-in | installed; saved | not installed; not saved | |
+| Provider | T3 confirmed the sign-in and lists the model, within 6 hours | not accepted, or the model was refused in the last 10 minutes | no recent check, or the model isn't listed |
+| Allowance | | used up (lib/sbpause.py), or it would use a paid key | |
+
+One "no" refuses a machine, one "unknown" leaves it out for now, and only the rest are scored. This machine is judged as well: when it
+lacks something, the task goes to one that doesn't, however much room there is here. It may still take a task when something is
+only unknown. No model is called to find any of this out. When no machine qualifies, the call is refused once with
+each machine's reasons; the same call again starts here.
+
+*One allowance counts once.* Sign-ins on several machines are one allowance when their ids agree (a hash, `sbpause.allowance`), else
+when their usage resets at the same moment, else when they have the same name. Such machines share the agents, starts, refusals and
+pauses of all of them. A nearly used up plan is taken only when no other is left. With the router on, another sign-in of the same
+company may take the task, never one other than the caller named.
+
+*At the start.* Answers are kept for 10 minutes. One that refused is asked again at the next start, and the chosen one right before
+its start, unless it answered within 15 seconds. When it refuses then, or doesn't answer, one other is tried, then none.
+
+*Never twice.* Each such start gets an id in its text. When the same call comes again, the hook reads in the transcript what T3 said
+about the first. A clear refusal: one other machine is tried. Anything else, or no transcript (Codex): the first machine is asked if
+a thread with that id exists. It does: the call is refused and names the thread. The machine doesn't answer, or the start is less
+than two minutes old: the call is refused until that is clear. A line `attempt: 2` in the block makes it another task. Limits: T3
+offers no way to withdraw a request, so one that arrives more than two minutes after it was sent, once another machine was tried, would
+still start. A thread launched without a first message can't say what it needs. `create_threads` ignores the block; the launches it is
+turned into don't.
+
+*Seeing it.* `box balance --explain` (with `--json`) says which machines can run a task, which can't and which aren't known, with
+reasons and nothing about who else works there: `--needs FILE` reads a task, or `--project`, `--commit`, `--tool "node >=22"`,
+`--provider`, `--model`. `--shell` is for a command: it needs no sign-in and no T3 there, and `box run --on NAME` runs it. `box balance --dry-run on`
+leaves every start where it goes today and logs beside it where its needs would have sent it; for a task without the block those are
+its project, commit and model. The second opinion is worked out after the hook has answered. `box balance` counts for the last 7 days how
+long choosing took, starts refused before they began, and those that then started elsewhere. The log holds machines, reasons and names of
+tools: no task text, project or commit.
+
+**Used-up plans** (lib/sbpause.py). For every start, a machine whose sign-in is known to be used up for that model isn't chosen, and the
+answer to the caller says when T3 may hold the new session, or when an earlier delegate restarts by itself.
+
 **Struggling** (`box pick`, lib/sbbalance.py) = any of memory pressure (PSI some avg60) >= BALANCE_MEM_PSI (10%), load5
 per core >= BALANCE_LOAD_PER_CORE (1.5; load1 jumps with every test run), free memory < BALANCE_MIN_FREE_GB (auto: 10% of
 RAM, at least 2 GB), agent processes (claude/codex/opencode, every account) >= BALANCE_MAX_AGENTS (auto: 3 per core).

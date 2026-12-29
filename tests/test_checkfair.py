@@ -108,6 +108,30 @@ class Fair(unittest.TestCase):
             running, = queue.gone(running, n)
         self.assertEqual(running, 1)
 
+    def test_age_turn_is_per_account_and_expires_from_grant(self):
+        queue = Queue(3, mode="on")
+        for pid in range(6):
+            queue.add(pid, 1, "batch", 0)
+        queue.add(6, 2, "batch", 1)
+        self.assertEqual(queue.gone(0, 130), [3])
+        self.assertEqual(queue.gone(1, 130), [6])  # next oldest eligible account
+        queue.add(7, 3, "terminal", 240, interactive=True)
+        self.assertEqual(queue.gone(2, 249), [7])
+        queue.add(8, 4, "terminal", 250, interactive=True)
+        self.assertEqual(queue.gone(3, 250), [4])
+
+    def test_age_for_a_wide_job_is_spent_only_when_it_fits(self):
+        queue = Queue(4, mode="on")
+        for pid in range(4):
+            queue.add(pid, 1, "batch", 0)
+        queue.add(4, 1, "wide", 1, 2)
+        queue.add(5, 1, "batch", 2)
+        queue.add(6, 2, "terminal", 120, interactive=True)
+        self.assertEqual(queue.gone(0, 121), [])
+        self.assertEqual(queue.admit(122), [])
+        self.assertEqual(queue.gone(1, 125), [4])
+        self.assertEqual(queue.gone(2, 126), [6])
+
     def test_wide_head_holds_room_and_ages_across_accounts(self):
         queue = Queue(4, mode="on")
         for pid in range(4):
