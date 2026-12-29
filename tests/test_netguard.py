@@ -153,9 +153,49 @@ class Decide(unittest.TestCase):
         acts, st = ng.decide(obs(path_ok=True, ts="n/a"), {"boot_id": "b1"}, 1000, CFG)
         self.assertEqual((acts, st["down_since"]), ([], None))
 
-    def test_dongle_without_interface_gets_usb_reset_with_the_restart(self):
-        out, _ = self.run_outage(330, obs(path_ok=False, ts="down", dongle_state="no_netdev"))
+    def test_stuck_usb_wifi_gets_usb_reset_with_the_restart(self):
+        out, _ = self.run_outage(330, obs(path_ok=False, ts="down", stuck_usb=["2-1"]))
         self.assertEqual(out, [(120, ["reconfigure"]), (300, ["restart", "usb_reset"])])
+        # only Tailscale is offline: the local network works and is left alone
+        out, _ = self.run_outage(330, obs(path_ok=True, ts="down", stuck_usb=["2-1"]))
+        self.assertEqual(out, [(300, ["ts_restart"])])
+
+    def test_which_usb_adapters_are_stuck(self):
+        hung, good = {"ok": False, "usb": "2-1"}, {"ok": True, "usb": "2-1"}
+        self.assertEqual(ng.stuck_usb({"wlan0": {"carrier": False}}, {"wlan0": hung}, {}, "ok"), ["2-1"])
+        self.assertEqual(ng.stuck_usb({"wlan0": {"carrier": True}}, {"wlan0": hung}, {}, "ok"), [])   # no address: not hung
+        self.assertEqual(ng.stuck_usb({"wlan0": {"carrier": False}}, {"wlan0": good}, {}, "ok"), [])
+        self.assertEqual(ng.stuck_usb({"wlan0": {"carrier": False}}, {"wlan0": {"ok": False, "usb": ""}}, {}, "ok"), [])
+        gone = {"iface": "wlan0", "usb": "2-1"}     # its interface vanished, with and without treehouse's Wi-Fi config
+        self.assertEqual(ng.stuck_usb({}, {"wlan0": hung}, gone, "no_netdev"), ["2-1"])
+        self.assertEqual(ng.stuck_usb({}, {}, gone, "no_netdev"), ["2-1"])
+
+    def test_one_that_reconnected_meanwhile_isnt_replugged(self):
+        for carrier, want in ((False, ["2-1"]), (True, [])):
+            done = []
+            links = {"wlan0": {"carrier": carrier, "usb": {"usb": "2-1"}}, "eno1": {"carrier": False, "usb": None}}
+            with mock.patch.multiple(ng, physical_links=lambda: links, usb_reset=done.append, run=lambda *a: (0, "")):
+                ng.act("usb_reset", {"links": links, "stuck_usb": ["2-1"]})
+            self.assertEqual(done, want)
+
+    def test_failed_online_check_runs_again_once_the_network_works(self):
+        unit, ran, failed = ng.ONLINE_UNITS[0], [], [True]
+
+        def run(cmd, timeout=30):
+            if cmd[1] == "start":
+                ran.append(cmd)
+            return 0, f"{unit} loaded failed failed Wait\n" if failed[0] and cmd[1] == "list-units" else ""
+        with mock.patch.object(ng, "run", run):
+            st = {"down_since": 900}
+            self.assertEqual(ng.recheck_online(st, 1000), [])       # still offline: the failure is true
+            st["down_since"] = None
+            self.assertEqual(ng.recheck_online(st, 10_000), [unit])
+            self.assertEqual(ng.recheck_online(st, 10_060), [])     # fails all the same: not every minute
+            self.assertEqual(ng.recheck_online(st, 13_600), [unit])
+            failed[0] = False
+            self.assertEqual(ng.recheck_online(st, 13_660), [])
+            self.assertNotIn("online_retry", st)
+        self.assertEqual(ran, [["systemctl", "start", "--no-block", unit]] * 2)
 
     def test_dongle_gone_from_usb_gets_no_usb_reset(self):
         out, _ = self.run_outage(330, obs(path_ok=False, ts="down", dongle_state="gone"))
