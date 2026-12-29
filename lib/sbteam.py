@@ -278,6 +278,8 @@ def relevant(ev, user, label="", mode="me", my_tasks=()):
         return t in ("done", "blocked", "release") and str(ev.get("task")) == mode[5:]
     to = ev.get("to")
     mine = to in (user, ident(user, label)) if to else False
+    if t == "review":
+        return mine
     if t in ("msg", "task"):
         return mine or (not to and t == "task") or (to in ("all", "everyone") and t == "msg")
     if t in ("done", "blocked", "release"):
