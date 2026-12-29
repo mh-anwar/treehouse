@@ -522,6 +522,22 @@ def unit_run_lines(u):
         return None
 
 
+def applied_path(u):
+    return os.path.join(HOME, ".sharedbox", "serve-applied", u + ".json")
+
+
+def note_applied(u, lines):
+    """Remember what a server was last started with (None: forget it). A lost note costs one restart, never a wrong answer."""
+    try:
+        if lines is None:
+            os.unlink(applied_path(u))
+        else:
+            os.makedirs(os.path.dirname(applied_path(u)), mode=0o700, exist_ok=True)
+            sb.write_json(applied_path(u), lines, mode=0o600)
+    except OSError:
+        pass
+
+
 def cmd_serve(a):
     act = a.action
     if act == "ls":
@@ -564,10 +580,14 @@ def cmd_serve(a):
             print(why, file=sys.stderr)
         r = ports()
         port, before = o.port, unit_run_lines(u)
-        if before and port is None and (r or any("$PORT" in x or "${PORT}" in x for x in cmd)):
-            old = portal_unit_port(a.name)      # a changed server keeps its port: links to it go on working
-            if old.isdigit() and (not r or r[0] < int(old) < r[1]):
+        ran = bool(before) and sctl("is-active", u, capture=True).stdout.strip() in ("active", "activating", "reloading")
+        old = portal_unit_port(a.name) if before and port is None else ""
+        if old.isdigit():      # a changed server keeps its port: links to it go on working
+            if ran or not port_in_use(int(old)):
                 port = int(old)
+            elif not r:
+                sys.exit(f"{a.name} had port {old}, and something else uses that now. Pick a free one (`ss -ltn` lists the ones "
+                         f"in use) and add it: box serve add {a.name} --port N ...")
         if not r and port is None and any("$PORT" in x or "${PORT}" in x for x in cmd):
             sys.exit("This account has no fixed port range, so there's no $PORT to give: pick a free port (`ss -ltn` "
                      f"lists the ones in use) and add it: box serve add {a.name} --port N ...")
@@ -586,12 +606,15 @@ def cmd_serve(a):
                     importance="important" if o.important or o.keep_running else "safe-to-stop",
                     hackathon="pause" if o.hackathon_pause and not o.keep_running else "")
         os.makedirs(UNIT_DIR, exist_ok=True)
-        ran = bool(before) and sctl("is-active", u, capture=True).stdout.strip() in ("active", "activating", "reloading")
+        followed = sb.read_json(applied_path(u), None)     # what the running one was started with, when that is known
+        note_applied(u, None)       # unknown until the start below has worked, so a retry after a failure restarts it
         with open(os.path.join(UNIT_DIR, u), "w") as f:
             f.write(serve_unit_text(a.name, wd, port, cmd, meta))
         sctl("daemon-reload")
-        changed = unit_run_lines(u) != before
+        changed = unit_run_lines(u) != followed
         r2 = serve_op("restart" if ran and changed else "start", u)     # start leaves a running one as it is
+        if r2.returncode == 0 and ran and not changed:
+            note_applied(u, followed)
         if r2.returncode and r2.stderr:
             print(r2.stderr.strip()[-300:], file=sys.stderr)
         if r2.returncode == 0 and ran and not changed:
@@ -658,6 +681,7 @@ def cmd_serve(a):
             os.unlink(os.path.join(UNIT_DIR, u))
         except FileNotFoundError:
             pass
+        note_applied(u, None)
         sctl("daemon-reload")
         print(f"removed {a.name}")
         return
@@ -911,8 +935,15 @@ def serve_op(op, u):
     """stop = stays off across reboots too; start/restart = on, and back after a reboot (like group servers)."""
     if op == "restart":
         r = sctl("enable", u, capture=True)
-        return r if r.returncode else sctl("restart", u, capture=True)
-    return sctl(*{"start": ("enable", "--now"), "stop": ("disable", "--now")}[op], u, capture=True)
+        r = r if r.returncode else sctl("restart", u, capture=True)
+        if r.returncode == 0:
+            note_applied(u, unit_run_lines(u))
+        return r
+    fresh = op == "start" and sctl("is-active", u, capture=True).stdout.strip() in ("inactive", "failed")
+    r = sctl(*{"start": ("enable", "--now"), "stop": ("disable", "--now")}[op], u, capture=True)
+    if fresh and r.returncode == 0:      # start leaves a running one as it is: then nothing new was applied
+        note_applied(u, unit_run_lines(u))
+    return r
 
 
 def portal_running_stop(key, force=False):
