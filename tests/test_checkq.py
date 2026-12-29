@@ -2,6 +2,7 @@
 import os
 import sys
 import tempfile
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -103,6 +104,39 @@ class Classify(unittest.TestCase):
         self.assertIsNone(q.classify(["/x/chrome_crashpad_handler", "--monitor-self"], env, 42))
         self.assertIsNone(q.classify(["/x/chrome_crashpad_handler"], env))
         self.assertEqual(q.classify(["pytest"], env, 42), "pytest")      # what is a check by itself still is one
+
+    def test_a_heavy_job_is_named_after_its_command(self):
+        argv = ["python3", "-I", "/x/sbcheckq.py", "turn", "systemd-run", "--", "/bin/bash", "-c", 'exec "$@"', "heavy", "/usr/bin/npx", "tsc"]
+        self.assertEqual(q.classify(argv, {"TREEHOUSE_CHECKQ": "job:41"}, 41), "heavy npx")
+
+    def turn(self, snaps, ppid=1):
+        """(did it get its turn, how often it looked) with the queue's state file saying each of `snaps`, the last one for good."""
+        looks = []
+
+        def read():
+            looks.append(1)
+            snap = snaps[min(len(looks), len(snaps)) - 1]
+            return snap and {"slots": 4, "ts": time.time(), **snap}
+        got = q.wait_turn(41, read, lambda p: {"ppid": ppid if p == 41 else 1}, lambda s: None)
+        return got, len(looks)
+
+    def test_heavy_waits_for_its_turn_before_it_connects_to_systemd(self):
+        mine, other = {"pid": 41}, {"pid": 7}
+        self.assertEqual(self.turn([{"running": [other]}, {"running": [other], "waiting": [mine]}, {"running": [mine]}]), (True, 3))
+        self.assertEqual(self.turn([{"running": [other]}]), (False, q.TURN_LOOKS))      # never listed: it goes on
+        self.assertEqual(self.turn([{"running": [other]}], ppid=7), (True, 1))          # part of a check that runs
+        for off in (None, {"slots": 0}, {"ts": 5}):                                     # no queue here, or a dead one
+            self.assertEqual(self.turn([off]), (False, 1))
+
+    def test_turn_becomes_the_command(self):
+        import subprocess
+        import sys
+        run = [sys.executable, "-I", q.__file__, "turn"]
+        r = subprocess.run([*run, "sh", "-c", "grep SigIgn /proc/self/status; exit 3"], capture_output=True, text=True, timeout=60,
+                           env={**os.environ, "TREEHOUSE_CHECKQ": "off"})
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertFalse(int(r.stdout.split()[1], 16) & 1 << 12, "SIGPIPE is ignored")
+        self.assertEqual(subprocess.run([*run, "/no/such"], capture_output=True, timeout=60).returncode, 127)
 
     def test_slots(self):
         self.assertEqual(q.slots({}, 8), 4)

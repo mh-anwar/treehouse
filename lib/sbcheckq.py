@@ -22,6 +22,7 @@ Stdlib only; no I/O except the small /proc readers at the bottom, which take the
 
 import os
 import re
+import sys
 
 # argv[0] basenames that run scripts: the script decides what it is
 SCRIPT_RUNNERS = re.compile(r"^(node|nodejs|node\d+|bun|deno)$")
@@ -92,7 +93,8 @@ def classify(argv, env=None, pid=None):
     if mark == "off":
         return None
     if mark == "job" or (pid and mark == f"job:{pid}"):
-        return "heavy " + os.path.basename(argv[0]) if argv else "heavy"
+        cmd = argv[argv.index("heavy") + 1:] if "heavy" in argv else []   # bin/sharedbox-heavy: ... heavy CMD ARGS
+        return "heavy " + os.path.basename((cmd or argv)[0]) if argv else "heavy"
     if not argv:
         return None
     exe = os.path.basename(argv[0])
@@ -504,10 +506,49 @@ def read_state(path=STATE):
         return None
 
 
+TURN_LOOKS, TURN_EVERY = 150, 0.01   # 1.5 s: without the kernel's events the queue finds a new check within a second
+
+
+def wait_turn(pid, read=read_state, status=read_status, pause=None):
+    """Return once the queue has let `pid` (this process) run. The queue pauses a check a moment after it started, so a
+    program that connects somewhere first (systemd-run) can be paused with that connection open. This has none.
+    Counted in looks, not seconds: a paused process makes none. No queue, or one that never lists it: go on."""
+    import time
+    pause = pause or time.sleep
+    family = None
+    for _ in range(TURN_LOOKS):
+        snap = read() or {}
+        if not snap.get("slots") or time.time() - (snap.get("ts") or 0) > 60:
+            return False
+        running = {r.get("pid") for r in snap.get("running") or [] if isinstance(r, dict)}
+        if pid in running:
+            return True
+        if family is None:      # part of a check that already runs: the queue never lists it by itself
+            family, p = set(), pid
+            while len(family) < 32 and (p := (status(p) or {}).get("ppid", 0)) > 1:
+                family.add(p)
+        if family & running:
+            return True
+        pause(TURN_EVERY)
+    return False
+
+
 def main(argv):
     """`sbcheckq.py kind CMD...` prints pure|test|none; `sbcheckq.py full` exits 0 when this machine's queue is
-    full or the machine is overloaded (for bin/sharedbox-heavy)."""
+    full or the machine is overloaded; `sbcheckq.py turn CMD...` waits for a slot and becomes CMD (all three for
+    bin/sharedbox-heavy)."""
     import time
+    if argv[:1] == ["turn"] and argv[1:]:
+        import signal
+        if os.getuid() >= 1000:     # the queue leaves system accounts alone
+            wait_turn(os.getpid())
+        for s in (signal.SIGPIPE, signal.SIGXFSZ):   # Python ignores these, and CMD would inherit that
+            signal.signal(s, signal.SIG_DFL)
+        try:
+            os.execvp(argv[1], argv[1:])
+        except OSError as e:
+            print(f"heavy: {argv[1]}: {e.strerror}", file=sys.stderr)
+            return 127
     if argv[:1] == ["kind"]:
         print(script_kind(argv[1:]) or "none")
         return 0
@@ -518,5 +559,4 @@ def main(argv):
 
 
 if __name__ == "__main__":
-    import sys
     sys.exit(main(sys.argv[1:]))
