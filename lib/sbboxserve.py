@@ -430,11 +430,6 @@ def server_lock(u):
         raise ServerBusy(f"Another change to {u[3:-8]} is still under way, so nothing was changed. Try again in a moment.") from None
 
 
-def rewrite_meta(name, meta):
-    with server_lock(f"sb-{name}.service"):
-        _rewrite_meta(name, meta)
-
-
 def _rewrite_meta(name, meta):
     """Change a server's description / settings in place: its unit file keeps everything else. server_lock is held."""
     path = os.path.join(UNIT_DIR, f"sb-{name}.service")
@@ -969,11 +964,6 @@ def portal_project_keep(name):
                                    f"{CFG['PROJECT_TTL_DAYS']} days."}
 
 
-def serve_op(op, u):
-    with server_lock(u):
-        return _serve_op(op, u)
-
-
 def _serve_op(op, u):
     """server_lock is held. stop = stays off across reboots too; start/restart = on, and back after a reboot (like group servers)."""
     if op == "restart":
@@ -998,9 +988,10 @@ def portal_running_stop(key, force=False):
     it = sbrunning.find(sbrunning.with_meta(sbrunning.running(ME.pw_uid, HOME), HOME), key)
     if not it:
         return {"ok": False, "error": "That isn't running any more (or it can't be stopped from here). Refresh the page."}
+    kept = {"ok": False, "error": f"{it['name']} is marked keep running, so it wasn't stopped. Confirm the stop "
+                                  "again if you really mean it."}
     if it.get("keep") and not force:
-        return {"ok": False, "error": f"{it['name']} is marked keep running, so it wasn't stopped. Confirm the stop "
-                                      "again if you really mean it."}
+        return kept
     if it["stop"] == "t3":
         r = sctl("stop", it.get("unit") or "sb-t3.service", capture=True)
         if r.returncode != 0:
@@ -1031,7 +1022,10 @@ def portal_running_stop(key, force=False):
     unit = it.get("unit") or key[2:]
     if it["stop"] == "server":
         try:
-            r = serve_op("stop", unit)
+            with server_lock(unit):
+                if not force and serve_meta(unit[3:-8]).get("keep"):     # set while this waited for its turn
+                    return kept
+                r = _serve_op("stop", unit)
         except ServerBusy as ex:
             return {"ok": False, "error": str(ex)}
         what = f"Stopped {it['name']}. It stays off, reboots included, until you start it again under Your servers."
