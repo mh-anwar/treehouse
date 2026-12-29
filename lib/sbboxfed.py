@@ -253,7 +253,7 @@ def fed_peer_note(peer, key, ok):
 def portal_peer_login(key, check=False, box=None):
     """Start (or check) a login on each of this person's other machines, or only on `box`. Each machine answers with its
     own sign-in link and code, or done. [{"box", "done", "url", "code", "paste", "error"}]
-    Choosing where to open a sign-in doesn't change the subscription group."""
+    A targeted Claude sign-in is private."""
     peers = sorted(fed_peers())
     if box:
         if box not in peers:
@@ -262,7 +262,8 @@ def portal_peer_login(key, check=False, box=None):
         peers = [box]
     out = []
     for peer in peers:
-        cmd = f"box _portal {'login-check' if check else 'login-start'} {shlex.quote(key)}"
+        local = " local" if key == "claude" and box and not check else ""
+        cmd = f"box _portal {'login-check' if check else 'login-start'} {shlex.quote(key)}{local}"
         r = fed_remote_json(peer, cmd, timeout=90)
         row = {"box": peer, "done": bool(r.get("done"))}
         if r.get("done"):

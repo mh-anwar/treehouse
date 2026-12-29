@@ -75,8 +75,8 @@ def ai_accounts_section(st, logins, btn, tok, base, slot=None):
     multi = bool(peers)
     # which subscription each machine uses, per provider: machines in one group share a sign-in ("" = shared)
     def groups_of(k):
-        fallback = st.get("claude_group") or (here if st.get("claude_own") else "") if k == "claude" else ""
-        out = {here: str((st.get("account_groups") or {}).get(k, fallback))}
+        out = {here: str((st.get("account_groups") or {}).get(k, st.get("claude_group") or "" if k == "claude"
+                                                                 else here))}
         for b, v in peers.items():
             if v.get("ssh"):
                 ag = v.get("account_groups") if isinstance(v.get("account_groups"), dict) else {}
@@ -143,7 +143,7 @@ def ai_accounts_section(st, logins, btn, tok, base, slot=None):
                 f"<div style='margin-top:6px'>{verb}</div>"
                 + (more("Use another machine's", f"Use another machine's {label} on {b}", share)
                    if share and any(kk == k and m != b for kk, m in signed) else
-                   more("Change", f"Change {label} on {b}", share) if share else "") + "</div></td>")
+                   more("Change", f"Change {label} on {b}", share) if share and mates(k, b) else "") + "</div></td>")
 
     trs = []
     trs.append(f"<tr><th scope='row'>{e(here)}<div class='sub'>this machine</div></th>" + "".join(
@@ -160,9 +160,7 @@ def ai_accounts_section(st, logins, btn, tok, base, slot=None):
             for k in keys) + "</tr>")
     foot = []
     if multi:
-        foot.append("Your linked machines share each AI subscription by default. Sign in once on any machine. "
-                    "For a separate sign-in, choose Its own account before signing in. "
-                    "Signing out disconnects only that machine.")
+        foot.append("Machines on the same subscription share one sign-in: sign in on one and the others get it.")
     if (logins.get("antigravity") or {}).get("ok"):
         foot.append("To use Gemini inside T3, turn on Antigravity in T3's Settings, Providers, and sign in there once "
                     "more: T3 keeps its own sign-in.")

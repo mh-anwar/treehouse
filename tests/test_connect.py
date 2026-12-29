@@ -1106,8 +1106,7 @@ class YourBoxes(unittest.TestCase):
         return f"<button data-a='{action}' data-k='{key}'>{label}</button>"
 
     def test_table_names_the_account_on_each_machine(self):
-        st = {"box": "birchbox", "accounts": {"claude": "me@x.io"}, "account_groups": {"codex": "birchbox"},
-              "boxes_checked": 1, "boxes": {
+        st = {"box": "birchbox", "accounts": {"claude": "me@x.io"}, "boxes_checked": 1, "boxes": {
             "oakbox": {"ssh": True, "logins": {"claude": True, "codex": False, "antigravity": True},
                             "accounts": {"claude": "work@y.io", "antigravity": "g@z.io"}, "claude_own": True,
                             "account_groups": {"claude": "oakbox", "codex": "birchbox"}},
@@ -1133,13 +1132,6 @@ class YourBoxes(unittest.TestCase):
         self.assertIn("data-a='peer-logout' data-k='claude'", rows["oakbox"])
         self.assertIn("Not connected yet", rows["elmbox"])
         self.assertIn("<th>ChatGPT</th>", page)
-
-    def test_private_choice_available_before_first_sign_in(self):
-        st = {"boxes": {"oakbox": {"ssh": True, "logins": {"codex": False}, "account_groups": {"codex": ""}}}}
-        page = sbwebaccount.ai_accounts_section(st, {"codex": {"ok": False}}, self.btn, "t", "/_box")
-        self.assertIn("share each AI subscription by default", page)
-        self.assertEqual(page.count("<option value='all' selected>Shared account</option>"), 2)
-        self.assertEqual(page.count("<option value='none'>Its own account</option>"), 2)
 
     def test_single_machine_and_nothing_installed(self):
         self.assertEqual(sbwebaccount.ai_accounts_section({"boxes": {}}, {"gh": {"ok": True}}, self.btn, "t", ""), "")
