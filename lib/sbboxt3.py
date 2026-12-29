@@ -12,6 +12,7 @@ import urllib.parse
 
 import sbcommon as sb
 import sbconnect
+import sbt3guard
 from sbboxcore import (
     BRAND, CFG, HOME, ME, T3_PROXY, T3_UNIT, UNIT_DIR, fed_ssh, fmt_ts, is_friend, me_box, portal_url, ports,
     projects_peers, sctl, sd_escape, user_env)
@@ -306,7 +307,9 @@ def t3_write_units(host, env):
           "Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin:%h/go/bin:%h/.cargo/bin",
           "Environment=T3CODE_TELEMETRY_ENABLED=false"]  # no usage telemetry from a shared box
     t3 += [f"Environment={k}={sd_escape(v)}" for k, v in env.items()]
-    t3 += ["ExecStart=/usr/local/bin/t3 serve",
+    guard = f"/usr/local/bin/box _t3-guard; [ $? != {T3_LOST_EXIT} ]"   # never an empty T3 where it had threads (lib/sbt3guard.py)
+    t3 += [f"ExecStartPre={sb.bash_path()} -c '{sd_escape(guard)}'",
+           "ExecStart=/usr/local/bin/t3 serve",
            f"ExecStartPost={sb.bash_path()} -c '{sd_escape(ready)}'",  # started = answering (first start downloads T3)
            # T3 marks its agent slice CPUWeight=10 (servers get 100): under any contention agents got ~9% of the
            # CPU, ~2% with several busy jobs. Agents are the work here, so they get equal weight.
@@ -347,6 +350,35 @@ def t3_ensure(host, port, env, quiet=False):
         sctl("restart", T3_SOCKET, capture=True)
     sctl("enable", "--now", T3_SOCKET, capture=True)
     sctl("start", "--no-block", T3_UNIT, capture=quiet)
+
+
+T3_LOST = ("T3's threads are gone: {lost}. T3 stays off, so that no empty one takes its place. Find the folder (moved, or on a "
+           "drive that isn't there?) and put it back, or restore it (`box help backups`); T3 then starts by itself. Only when "
+           "the person wants to begin again without their threads: `box t3 start --empty`.")
+
+
+T3_LOST_EXIT = 75   # only this keeps T3 off: a check that breaks doesn't
+
+
+def cmd_t3_guard(a):
+    """Before sb-t3 starts T3. Trouble in the check itself never keeps T3 off."""
+    try:
+        lost = sbt3guard.check(HOME)
+    except Exception as ex:  # noqa: BLE001
+        print(f"couldn't check T3's history: {ex}", file=sys.stderr)
+        return
+    if lost:
+        print(T3_LOST.format(lost=lost), file=sys.stderr)
+        sys.exit(T3_LOST_EXIT)
+
+
+def t3_revive():
+    """T3 was given up on after failing too often, though nobody turned it off (`box t3 stop` disables the socket): try again."""
+    if sctl("is-enabled", T3_SOCKET, capture=True).stdout.strip() != "enabled":
+        return False
+    sctl("reset-failed", T3_UNIT, T3_PROXY, T3_SOCKET, capture=True)
+    sctl("start", T3_SOCKET, capture=True)
+    return sctl("is-active", T3_SOCKET, capture=True).stdout.strip() == "active"
 
 
 def owner_t3():
@@ -414,6 +446,11 @@ def cmd_t3(a):
                   "reports per machine.")
         return
     # start (if needed) + pair
+    if getattr(a, "empty", False):
+        sbt3guard.forget(HOME)
+    lost = "" if t3_up(host, env) else sbt3guard.check(HOME)
+    if lost:
+        sys.exit(T3_LOST.format(lost=lost))
     t3_ensure(host, port, env)
     if not t3_up(host, env):
         print("starting T3 (the first start downloads it, about 1 minute)…", file=sys.stderr)

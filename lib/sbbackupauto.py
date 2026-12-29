@@ -39,6 +39,7 @@ if __name__ == "__main__":   # `python3 -I` leaves this folder out
 import sbcommon as sb  # noqa: E402
 import sbfed  # noqa: E402
 import sbpower  # noqa: E402
+import sbt3guard  # noqa: E402
 
 GB = 1 << 30
 FOLDER = "treehouse-backups"           # made at the top of the chosen drive: own-<this machine>/ and machines/
@@ -730,9 +731,9 @@ def copy_t3(cfg, run=subprocess.run):
     os.chmod(T3_COPIES, 0o711)
     names, out = set(), []
     for name, pw, db in t3_sources(cfg):
+        names.add(name)   # a history that is gone keeps its last copy: it may be the only one
         if not os.path.exists(db):
             continue
-        names.add(name)
         d = os.path.join(T3_COPIES, name)
         if not os.path.isdir(d):
             os.mkdir(d, 0o700)
@@ -759,6 +760,9 @@ def copy_db(src, dst):
             return 0
     if changed(dst) > max(changed(src), changed(src + "-wal")):
         return 0
+    if sbt3guard.threads(src) == 0 and (sbt3guard.threads(dst) or 0) >= sbt3guard.MIN_THREADS:
+        print("it has no threads any more; the copy that has them stays", file=sys.stderr)
+        return 1
     size = sum(os.path.getsize(p) for p in (src, src + "-wal") if os.path.exists(p))
     free, total = free_total(os.path.dirname(dst))
     if free - size < margin(total) // 2:

@@ -10,11 +10,12 @@ import urllib.parse
 
 import sbcommon as sb
 import sbcrash
+import sbt3guard
 from sbboxcore import BRAND, CFG, HOME, ME, T3_PROXY, T3_UNIT, fed_peers, is_friend, sctl, user_env
 from sbboxt3 import (
     T3_AGENTS_SLICE, T3_AGENTS_WEIGHT, T3_BACKUP, T3_MANAGED_MARK, T3_OLD, T3_OLD_DROPIN, T3_OWNER_JSON,
     T3_RETIRED_MARK, T3_SOCKET, T3_TICK_STATE, is_t3_owner, listening, owner_t3_fresh, owner_t3_ports, t3_db_state,
-    t3_ensure, t3_env, t3_old_installed, t3_ports, t3_running_version, t3_runtime_info, t3_up, t3_write_units)
+    t3_ensure, t3_env, t3_old_installed, t3_ports, t3_revive, t3_running_version, t3_runtime_info, t3_up, t3_write_units)
 from sbboxskills import (
     skills_repo_conf, skills_repo_guess, skills_repo_hook_ensure, skills_repo_nudge, skills_repo_paths,
     skills_repo_set, skills_repo_sync)
@@ -329,6 +330,14 @@ def t3_prune_runtimes(keep):
     return freed
 
 
+def t3_lost(now=None):
+    """What is wrong when this account's T3 lost its threads, or the other T3 the public site opens for the owner did, else ""."""
+    homes = [None]
+    if is_t3_owner() and sb.owner_site_t3(CFG)[1]:
+        homes.append(sb.owner_site_t3(CFG)[1])
+    return next((w for w in (sbt3guard.check(HOME, h, now) for h in homes) if w), "")[:400]
+
+
 def t3_tick(plan, now=None):
     """One tick for this account (see the comment above). Returns the record root keeps in t3.json."""
     now = now or time.time()
@@ -345,6 +354,7 @@ def t3_tick(plan, now=None):
         sctl("daemon-reload", capture=True)
         sctl("enable", "--now", T3_SOCKET, capture=True)
         out["action"], out["why"] = "set-up", "the owner T3 runs under box t3 from the start"
+    out["lost"] = t3_lost(now)
     st = sb.read_json(T3_TICK_STATE, {}) or {}
     work, last_work, last_client = t3_db_work(now=now)
     work += t3_proc_work()
@@ -396,15 +406,10 @@ def t3_tick(plan, now=None):
     inner = int(env["T3CODE_PORT"])
     t3_write_units(host, env)  # current unit files (a change applies at T3's next start; nothing restarts here)
     if not t3_up(host, env):
-        socket = sctl("is-active", T3_SOCKET, capture=True).stdout.strip()
-        if socket == "failed" and sctl("is-enabled", T3_SOCKET, capture=True).stdout.strip() == "enabled":
-            # T3 failed to start so often (a full disk, for one) that systemd closed its port for good. Open it again: the next
-            # visit starts T3. `box t3 stop` disables the socket, so one that a person stopped stays stopped.
-            sctl("reset-failed", T3_SOCKET, T3_PROXY, T3_UNIT, capture=True)
-            if sctl("start", T3_SOCKET, capture=True).returncode == 0:
-                socket = "active"
-                out.update(action="woke", why="its port had closed after too many failed starts")
-        wakes = socket == "active"
+        wakes = sctl("is-active", T3_SOCKET, capture=True).stdout.strip() == "active"
+        if not wakes and not out["lost"] and t3_revive():
+            wakes = True
+            out.update(action="revived", why="it had failed too often and was given up on")
         out["state"] = "asleep" if wakes else "off"
         t3_id_renew_pending()
         if wakes and t3_db_state()[1]:  # scheduled tasks: T3 skips a fixed-time run it was down for

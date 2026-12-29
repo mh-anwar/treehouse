@@ -144,7 +144,7 @@ def valid_reply(rep):
 # which accounts' agents used CPU in one shared sample) and records the answers in t3.json and the event log.
 
 T3_EVENTS = {"asleep": "t3_asleep", "restarted": "t3_restarted", "restart-failed": "t3_restart_failed",
-             "woke": "t3_woke", "moved": "t3_moved", "move-failed": "t3_move_failed", "retired": "t3_retired"}
+             "woke": "t3_woke", "moved": "t3_moved", "revived": "t3_revived", "move-failed": "t3_move_failed", "retired": "t3_retired"}
 T3_STATES = ("none", "running", "asleep", "off", "legacy")
 
 
@@ -152,7 +152,7 @@ def valid_t3_reply(r):
     s = lambda v: isinstance(v, str) and len(v) <= 400  # noqa: E731
     return (isinstance(r, dict) and r.get("state") in T3_STATES and s(r.get("version")) and s(r.get("action"))
             and (r["action"] in T3_EVENTS or r["action"] == "") and s(r.get("why")) and _is_int(r.get("clients"))
-            and _is_int(r.get("idle_min")) and isinstance(r.get("busy"), list) and all(s(b) for b in r["busy"])
+            and s(r.get("lost", "")) and _is_int(r.get("idle_min")) and isinstance(r.get("busy"), list) and all(s(b) for b in r["busy"])
             and valid_connect(r.get("connect")))
 
 
@@ -240,6 +240,8 @@ def t3_pass(cfg, users):
         connect = connect_record(rep, prev.get(name, {}).get("connect"), time.time())
         if connect:
             rec["connect"] = connect
+        if rep.get("lost"):
+            rec["lost"] = rep["lost"]
         rec["since"] = prev.get(name, {}).get("since") if prev.get(name, {}).get("state") == rep["state"] \
             else int(time.time())
         if rep["action"]:

@@ -295,6 +295,11 @@ T3 is installed on the machine like the other agents, on one release channel for
   quiet moment, once; if the new one doesn't answer, the old one is put back. Afterwards don't run `t3 up`,
   `t3 update`, `t3 service ...` or `t3 doctor --fix` there: they reinstall `t3code.service`, which is kept off on
   purpose. If T3 says the server was "started by hand", that's expected.
+- T3 never starts empty where it had threads: when its history is gone (its folder moved, a drive isn't there), it stays
+  off and says so in `box t3 logs`, and the problem list gets it. Put the folder back and T3 starts by itself.
+- Moving someone's T3 or home folder: run it as a systemd unit of its own with a lock, so that it can't run twice, and
+  never tie its undo to a sign-in or a start of the account (any SSH connection starts one). Afterwards check that T3
+  answers with the same `environmentId` (`/.well-known/t3/environment`) and as many threads as before.
 
 @@ connect
 The user can connect **their own computer's coding agent** (Claude Code, Codex, ... on their laptop) to this
