@@ -19,6 +19,7 @@ import sbdistro
 import sbfed
 import sbpower
 import sbrunning
+import sbuptime
 import sbwebcore as core
 import sbwebstats
 from sbwebcore import BOX_LIST, CFG, PUBLIC, USER_RE, box_ip, here_name, peers_lock, plain_ip
@@ -557,6 +558,8 @@ def machines_section(owner=False, allowed=None, names=None, links=None, btn=None
     power = sbpower.read_power(os.path.join(sb.STATE_DIR, sbpower.POWER_REL))
     rows.sort(key=lambda r: not machine_trouble(r[0], r[3], r[4], power))  # stable: this machine stays first otherwise
     cards, main_here = [], bool(owner and btn) and is_main()
+    now = time.time()
+    availability = sbuptime.summary(sbwebstats.metrics_tail(86400), now - 86400, now) if owner else {}
     for name, ip, here, d, st in rows:
         off_note = ""
         if st["state"] == "online":
@@ -628,6 +631,10 @@ def machines_section(owner=False, allowed=None, names=None, links=None, btn=None
             extra = "<div class='mf sub'>" + " · ".join(x for x in about if x) + "</div>"
             if d.get("backup"):
                 extra += f"<div class='mf sub'>{e(d['backup'])}</div>"
+            observed = availability.get(name) or (availability.get("local") if here else None)
+            if observed and observed["answered_pct"] is not None:
+                extra += (f"<div class='mf sub'>Dashboard uptime over 24 hours · {observed['answered_pct']:.3f}% "
+                          f"of observed time · {observed['down_s']}s down · {observed['unknown_s']}s unobserved</div>")
             extra += t3_versions_line(d, names)
         body = (f'<div class="ms">{cpu}{mem}{disk}</div>'
                 f'<div class="mw"><span class="sub">Using it now:</span> {who}</div>') if st["state"] == "online" else ""
@@ -653,8 +660,8 @@ def machines_section(owner=False, allowed=None, names=None, links=None, btn=None
         label = {"active": "On", "watch": "Watch only", "off": "Off"}.get(mode, mode)
         succ += (f"<div class='card' style='margin-top:12px'><h3>Successor rule "
                 f"<span class='pill {pill}'>{html.escape(label)}</span></h3>"
-                f"<p class='sub'>Automatic failover of the main role if the main machine stops answering. "
-                f"Chat and project copies are {'on' if copies == 'on' else 'off (chats stay on their own machine)'}.</p></div>")
+                f"<p class='sub'>Watch mode checks when a standby could take over. Automatic takeover is unavailable. "
+                f"T3 history copies are {'enabled' if copies == 'on' else 'off'}. Projects stay on their own machines.</p></div>")
     return ("<div class='blk' id='machines' data-card='machines'><h2>Machines</h2>"
             + (f"<p class='sub' style='margin-top:-4px'>{intro}</p>" if intro else "")
             + ((slot or NO_SLOT)("machines") if owner and btn else "")
