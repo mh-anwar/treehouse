@@ -208,6 +208,19 @@ def emit(res, as_json, text=None):
         sys.exit(1)
 
 
+def stdin_json(cmd, want=dict):
+    """The request another program sends a hidden command on stdin. Nothing, or something that isn't JSON of the
+    expected kind (an ssh connection cut before it arrived), ends the command with a short note and exit 1, which
+    every caller already reads as "no answer": not a traceback, and not a crash of treehouse."""
+    try:
+        v = json.load(sys.stdin)
+    except ValueError:
+        v = None
+    if not isinstance(v, want):
+        sys.exit(f"box {cmd}: no request arrived (it expects JSON on stdin from another treehouse program)")
+    return v
+
+
 def read_secret(prompt):
     """One line from stdin (piped), or typed without echo: secrets never go on the command line."""
     if sys.stdin.isatty():

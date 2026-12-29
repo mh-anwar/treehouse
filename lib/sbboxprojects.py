@@ -11,7 +11,7 @@ import sys
 import time
 
 import sbcommon as sb
-from sbboxcore import CFG, HOME, ME, STATUS_FILE, emit, fed_ssh, me_box, projects_peers, read_secret, user_env
+from sbboxcore import CFG, HOME, ME, STATUS_FILE, emit, fed_ssh, me_box, projects_peers, read_secret, stdin_json, user_env
 from sbboxask import admin_request, shared_request
 from sbboxserve import list_services, portal_project_keep
 from sbboxrules import drop_build_throttle, own_rules_sync, rule_notices, sync_agent_files, sync_hooks
@@ -258,7 +258,7 @@ def me_private_sync(need_all, peers=None):
 
 def cmd_me_private_peer(a):
     """Another of this person's machines sends its list of what is private and gets the merged one."""
-    print(json.dumps(me_marks(json.load(sys.stdin))))
+    print(json.dumps(me_marks(stdin_json("_me-private", list))))
 
 
 def cmd_me_private(a):
@@ -671,18 +671,18 @@ def cmd_projects_here(a):
 def cmd_cache_pass(a):
     """The janitor's pass for the owner accounts: stale caches only (see sbclean.run_cache_pass)."""
     import sbclean
-    json.dump(sbclean.run_cache_pass(json.load(sys.stdin)), sys.stdout)
+    json.dump(sbclean.run_cache_pass(stdin_json("_cache-pass")), sys.stdout)
 
 
 def cmd_scratch_pass(a):
     """The janitor tick (hourly): this account's agent scratch in /tmp nothing changed for hours (sbclean)."""
     import sbclean
-    json.dump(sbclean.run_scratch_pass(json.load(sys.stdin)), sys.stdout)
+    json.dump(sbclean.run_scratch_pass(stdin_json("_scratch-pass")), sys.stdout)
 
 
 def cmd_pass(a):
     import sbclean
-    plan = json.load(sys.stdin)
+    plan = stdin_json("_pass")
     rep = sbclean.run_pass(plan)
     rep["services"] = list_services()
     status = {"measured": int(time.time()), "disk": plan.get("usage"),
