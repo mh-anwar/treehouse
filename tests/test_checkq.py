@@ -184,6 +184,15 @@ class Classify(unittest.TestCase):
             os.environ["TREEHOUSE_CHECKQ"] = f"job:{os.getpid()}"
             run.my_turn()
             self.assertEqual(asked, [os.getpid()])
+            # a queue started again meanwhile doesn't know it: it starts once more to be counted, and only once
+            with mock.patch.object(q, "wait_turn", lambda pid: "unlisted"), \
+                    mock.patch.object(run.os, "execv", side_effect=InterruptedError) as again:
+                with self.assertRaises(InterruptedError):
+                    run.my_turn()
+                self.assertEqual(again.call_args.args[0], os.path.realpath(path))
+                run.my_turn()
+                again.assert_called_once()
+                self.assertNotIn("TREEHOUSE_TURN_AGAIN", os.environ)
 
     def test_slots(self):
         self.assertEqual(q.slots({}, 8), 4)

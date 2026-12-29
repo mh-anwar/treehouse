@@ -1,5 +1,6 @@
 """The dashboard's buttons as commands: `box _portal` (run as the user by sharedbox-admin) and `box login`."""
 
+import functools
 import json
 import os
 import re
@@ -20,7 +21,7 @@ from sbboxagents import PORTAL_LOGINS, git_ident
 from sbboxserve import (
     PORTAL_SERVER_OPS, janitor_keep, janitor_stop, janitor_view, list_services, portal_own_server,
     portal_project_keep, portal_running_ok, portal_running_stop, portal_server_meta, portal_server_name,
-    portal_unit_port, rewrite_meta, running_ok_keys, serve_meta, serve_op)
+    portal_unit_port, running_ok_keys, serve_meta, server_lock, ServerBusy, note_applied, _rewrite_meta, _serve_op)
 from sbboxt3 import (
     is_t3_owner, phone_hours, portal_t3, t3_app_fleet, t3_app_here, t3_app_paired, t3_env, t3_live_env, t3_ports,
     t3_running_version, t3_up)
@@ -212,6 +213,22 @@ def portal_serve_ls():
     return {"ok": True, "servers": sorted(servers, key=lambda s: s["name"])}
 
 
+def server_change(fn):
+    """A dashboard action that changes one of this account's servers: what it reads and what it writes are one step."""
+    @functools.wraps(fn)
+    def change(name, *rest):
+        own = portal_own_server(name)
+        if not own:
+            return {"ok": False, "error": "No such server. Refresh the page."}
+        try:
+            with server_lock(f"sb-{own}.service"):
+                return fn(own, *rest)
+        except ServerBusy as ex:
+            return {"ok": False, "error": str(ex)}
+    return change
+
+
+@server_change
 def portal_serve_set(name, what, value):
     """The dashboard's per-server switches: keep running (on|off), pause during hackathons (pause|keep)."""
     name = portal_own_server(name)
@@ -232,10 +249,11 @@ def portal_serve_set(name, what, value):
                else f"{name} keeps running during hackathons.")
     else:
         return {"ok": False, "error": "unknown action"}
-    rewrite_meta(name, meta)
+    _rewrite_meta(name, meta)
     return {"ok": True, "name": name, "message": msg}
 
 
+@server_change
 def portal_serve_describe(name, req):
     """What a server is for, from the dashboard: the same check and record as `box serve describe`."""
     import sbshared
@@ -249,7 +267,7 @@ def portal_serve_describe(name, req):
     meta["about"] = about
     if req.get("importance") in ("important", "safe-to-stop") and not meta.get("keep"):
         meta["importance"] = req["importance"]
-    rewrite_meta(name, meta)
+    _rewrite_meta(name, meta)
     return {"ok": True, "name": name, "message": f"Saved. {name}: {about}"}
 
 
@@ -266,6 +284,7 @@ def portal_shared_describe(name, text):
     return dict(out, name=name)
 
 
+@server_change
 def portal_serve_ctl(name, op):
     name = portal_own_server(name)
     if not name or op not in PORTAL_SERVER_OPS + ("rm",):
@@ -277,9 +296,10 @@ def portal_serve_ctl(name, op):
             os.unlink(os.path.join(UNIT_DIR, u))
         except FileNotFoundError:
             pass
+        note_applied(u, None)
         sctl("daemon-reload", capture=True)
         return {"ok": True, "name": name, "op": op, "state": "removed", "message": f"{name}: removed"}
-    r = serve_op(op, f"sb-{name}.service")
+    r = _serve_op(op, f"sb-{name}.service")
     if r.returncode != 0:
         return {"ok": False, "error": f"{op} {name} failed: " + (r.stderr or r.stdout or "").strip()[-300:]}
     state = next((s["state"] for s in list_services() if s["name"] == name), "stopped")

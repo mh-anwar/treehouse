@@ -145,6 +145,10 @@ class DeadSignIn(unittest.TestCase):
             self.save(CREDS, json.dumps({"claudeAiOauth": {"accessToken": "a"}}))    # signed in by itself: a choice
             self.assertTrue(box.portal_login_wait("claude", 1)["done"])
             self.save(CREDS, json.dumps({"mcpOAuth": {}}))
+            machines("echo ' ' >> " + box.CLAUDE_TOKEN + "; " + works)      # another sign-in arrives while it is asked
+            self.assertFalse(box.claude_use_machines()["ok"])
+            self.assertFalse(os.path.islink(first))
+            self.save(box.CLAUDE_TOKEN)
             machines(works)
             with open(first, "a") as f:
                 f.write("# my own wrapper\n")
@@ -158,6 +162,7 @@ class DeadSignIn(unittest.TestCase):
             self.assertEqual(os.path.realpath(first), os.path.realpath(shim))
             kept = glob.glob(os.path.join(self.bin, "claude.before-treehouse-*", "claude"))
             self.assertEqual(len(kept), 1)
+            self.assertEqual(box.sign_in_state("claude"), "verified")       # and not refused any more, as it was before
             with open(kept[0]) as f:
                 self.assertIn("my own wrapper", f.read())
             self.assertIn("Nothing to do", box.claude_use_machines()["message"])

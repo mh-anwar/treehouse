@@ -1,6 +1,7 @@
 """`box serve`, `box running`, `box janitor`, `box clean`, `box restore`: what runs and what gets cleaned up."""
 
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -407,10 +408,26 @@ def serve_unit_text(name, wd, port, cmd, meta):
     return "\n".join(body)
 
 
+class ServerBusy(SystemExit):
+    """Another change to this server hasn't ended. A command ends with this text."""
+
+
+SERVER_WAIT = 15      # seconds. A server that calls `box serve` on itself while it is being restarted must not wait for good
+
+
+@contextlib.contextmanager
 def server_lock(u):
     """One change to a server at a time: its unit file, its start and the note of what it was started with belong together."""
     os.makedirs(os.path.dirname(applied_path(u)), mode=0o700, exist_ok=True)
-    return sb.file_lock(applied_path(u) + ".lock")
+    held = False
+    try:
+        with sb.file_lock(applied_path(u) + ".lock", wait=SERVER_WAIT):
+            held = True
+            yield
+    except TimeoutError:
+        if held:
+            raise
+        raise ServerBusy(f"Another change to {u[3:-8]} is still under way, so nothing was changed. Try again in a moment.") from None
 
 
 def rewrite_meta(name, meta):
@@ -1013,7 +1030,10 @@ def portal_running_stop(key, force=False):
                 + ". It stays off, reboots included, until someone starts it again."}
     unit = it.get("unit") or key[2:]
     if it["stop"] == "server":
-        r = serve_op("stop", unit)
+        try:
+            r = serve_op("stop", unit)
+        except ServerBusy as ex:
+            return {"ok": False, "error": str(ex)}
         what = f"Stopped {it['name']}. It stays off, reboots included, until you start it again under Your servers."
     else:
         r = sctl("stop", unit, capture=True)

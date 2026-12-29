@@ -244,6 +244,58 @@ class ServeMeta(unittest.TestCase):
                 t.join(20)
         self.assertEqual(order, ["in a", "out a", "in b", "out b"])
 
+    def test_a_server_that_changes_itself_while_it_stops_gets_an_answer(self):
+        """The restart waits for the server, and the server's own `box serve describe` waited for the restart."""
+        units = tempfile.mkdtemp(dir=TMP)
+        with open(os.path.join(units, "sb-web.service"), "w") as f:
+            f.write(box.serve_unit_text("web", TMP, None, ["/bin/true"], {"about": "Site"}))
+        said = []
+
+        def other():
+            a = argparse.Namespace(action="describe", name="web", cmd=["--about", "Me"])
+            for call in (lambda: box.cmd_serve(a), lambda: box.portal_serve_set("web", "keep", "on")):
+                try:
+                    said.append(call())
+                except SystemExit as ex:
+                    said.append(str(ex))
+        with mock.patch.object(box, "SERVER_WAIT", 0.1), mock.patch.object(box, "UNIT_DIR", units), box.server_lock("sb-web.service"):
+            t = threading.Thread(target=other)
+            t.start()
+            t.join(30)
+        self.assertIn("still under way", said[0])
+        self.assertIn("still under way", said[1]["error"])
+
+    def test_the_dashboard_reads_and_writes_a_server_in_one_step(self):
+        """A pause for hackathons, chosen on the page, undid a keep running that came between."""
+        units, inside, go = tempfile.mkdtemp(dir=TMP), threading.Event(), threading.Event()
+        path = os.path.join(units, "sb-web.service")
+        with open(path, "w") as f:
+            f.write(box.serve_unit_text("web", TMP, None, ["/bin/true"], {"about": "Site"}))
+        real = box.serve_meta
+
+        def slow(name):
+            m = real(name)
+            if threading.current_thread() is page:
+                inside.set()
+                go.wait(5)
+            return m
+        with mock.patch.object(box, "UNIT_DIR", units), mock.patch.object(box, "sctl", lambda *a, **k: subprocess.CompletedProcess(a, 0, "", "")), \
+                mock.patch.object(box, "serve_meta", slow), \
+                mock.patch.object(box.sbrunning, "server_meta", lambda home, n: sbrunning.parse_unit_meta(read(path))), \
+                contextlib.redirect_stdout(io.StringIO()):
+            page = threading.Thread(target=box.portal_serve_set, args=("web", "hackathon", "pause"))
+            page.start()
+            inside.wait(10)
+            cli = threading.Thread(target=box.cmd_serve, args=(argparse.Namespace(name="web", action="keep", cmd=["on"]),))
+            cli.start()
+            cli.join(0.3)
+            go.set()
+            for t in (page, cli):
+                t.join(30)
+        meta = sbrunning.parse_unit_meta(read(path))
+        self.assertTrue(meta.get("keep"), meta)
+        self.assertNotEqual(meta.get("hackathon"), "pause")
+
     def test_running_items_get_their_description(self):
         d = os.path.join(TMP, "h1", ".config", "systemd", "user")
         os.makedirs(d)

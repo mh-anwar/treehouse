@@ -220,17 +220,19 @@ def claude_other_copy():
 def claude_use_machines():
     """`box login claude --fix`: put the machine's Claude Code in the place of the account's own copy. Only on request, and only
     after the machine's one really answered with the shared token. What was there is kept beside it."""
-    if not claude_other_copy():
-        return {"ok": True, "message": "Nothing to do: `claude` here isn't a copy without a sign-in."}
-    dead = claude_token_dead(account_read("claude"), CLAUDE_SHIM)
-    if dead is not False:
-        return {"ok": False, "error": "The machine's own Claude Code " + ("was refused with the shared sign-in, so nothing was "
-                "changed. Sign in again: box login claude" if dead else "didn't answer, so nothing was changed. Try again later.")}
     os.makedirs(os.path.join(HOME, ".sharedbox"), exist_ok=True)
     with sb.file_lock(os.path.join(HOME, ".sharedbox", "claude-fix.lock")):
-        other = claude_other_copy()     # asked again: another one may have done it meanwhile
-        if not other:
-            return {"ok": True, "message": "Already done: `claude` here starts the machine's copy."}
+        if not claude_other_copy():
+            return {"ok": True, "message": "Nothing to do: `claude` here isn't a copy without a sign-in."}
+        version = file_version(CLAUDE_TOKEN)
+        works = ask_tool("claude")      # asks through the machine's copy while another one is in front of it
+        if works is not True:
+            return {"ok": False, "error": "The machine's own Claude Code " + ("didn't answer, so nothing was changed. Try again "
+                    "later." if works is None else "was refused with the shared sign-in, so nothing was changed. Sign in again: "
+                    "box login claude")}
+        other = claude_other_copy()
+        if not other or file_version(CLAUDE_TOKEN) != version:
+            return {"ok": False, "error": "The sign-in changed meanwhile, so nothing was replaced. Try again."}
         kept = tempfile.mkdtemp(prefix="claude.before-treehouse-", dir=os.path.dirname(other))     # a new folder never holds an older one
         moved = os.path.join(kept, "claude")
         try:
