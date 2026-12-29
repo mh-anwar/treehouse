@@ -169,6 +169,37 @@ class AccountGroups(unittest.TestCase):
         self.assertEqual(box.account_read("codex"), new)
         self.assertEqual(os.listdir(folder), before)
 
+    def test_upgrade_keeps_machines_together_that_shared_this_ones_sign_in(self):
+        """`--share-with birchbox` was stored only on the machine that joined; birchbox itself never chose anything."""
+        for seen in (True, False):             # its group is remembered here (a friend), or only it knows (the owner account)
+            with self.subTest(seen=seen):
+                self.setUp()
+                self.write("codex", codex("rt-2", "2026-12-10T00:00:00Z"), 6)
+                f = self.fleet(ashbox={"codex": acct()}, oakbox={"codex": acct("birchbox", 1000, "old")})
+                os.makedirs(os.path.dirname(box.FED_STATE), exist_ok=True)
+                box.sb.write_json(box.FED_STATE, {"peers": {m: dict({"ssh": True}, **({"account_groups": {"codex": f.m[m]["codex"]["group"]}} if seen else {}))
+                                                            for m in f.m}})
+                with mock.patch.object(box.sb, "boxes", return_value=dict.fromkeys(("birchbox", *f.m), "")):
+                    box.account_tick()
+                self.assertIn("rt-2", f.m["oakbox"]["codex"]["text"])
+                self.assertIsNone(f.m["ashbox"]["codex"]["text"])        # never part of it
+                os.unlink(box.FED_STATE)
+                self.assertEqual(box.account_group("codex"), "birchbox")     # written down
+        self.setUp()
+        new = codex("rt-3", "2026-12-11T00:00:00Z")          # and the other way round: that machine renewed it first
+        self.write("codex", codex("rt-2", "2026-12-10T00:00:00Z"), 6)
+        box.account_put({"key": "codex", "group": "birchbox", "age": box._codex_refresh(new), "text": new})
+        self.assertEqual(box.account_read("codex"), new)
+
+    def test_a_renewed_sign_in_reaches_machines_whose_group_isnt_remembered(self):
+        self.write("codex", codex("rt-2", "2026-12-10T00:00:00Z"), 6)
+        f = self.fleet(oakbox={"codex": acct()})
+        os.makedirs(os.path.dirname(box.FED_STATE), exist_ok=True)
+        box.sb.write_json(box.FED_STATE, {"peers": {"oakbox": {"ssh": True}}})
+        with mock.patch.object(box.sb, "boxes", return_value={"birchbox": "", "oakbox": ""}):
+            box.account_tick()
+        self.assertIn("rt-2", f.m["oakbox"]["codex"]["text"])
+
     def test_no_stale_or_rotated_credential_sent_after_ssh_lookup(self):
         self.write("codex", codex("rt-1", "2026-01-01T00:00:00Z"), 1000)
         def rotate(peer):

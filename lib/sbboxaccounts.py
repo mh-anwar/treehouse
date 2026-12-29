@@ -356,7 +356,23 @@ def account_group(key, conf=None):
     if key in groups:
         g = groups[key]
         return g if isinstance(g, str) and (not g or GROUP_RE.fullmatch(g)) else me_box()
-    return me_box() if key == "claude" and os.path.exists(CLAUDE_OWN) else ""
+    if key == "claude":
+        return me_box() if os.path.exists(CLAUDE_OWN) else ""
+    # ChatGPT and Google started private before, in a group named after the machine. One that others joined goes on.
+    peers = (sb.read_json(FED_STATE, {}) or {}).get("peers") or {}
+    joined = any(isinstance(v, dict) and (v.get("account_groups") or {}).get(key) == me_box() for v in peers.values())
+    return me_box() if joined else ""
+
+
+def keep_named_group(key, g):
+    """Another machine is in the group named after this one, and nothing was chosen here: write it down. ACCOUNTS_CONF is locked."""
+    conf = _accounts_conf()
+    if key == "claude" or g != me_box() or key in conf.get("groups", {}):
+        return False
+    conf.setdefault("groups", {})[key] = g
+    os.makedirs(os.path.dirname(ACCOUNTS_CONF), mode=0o700, exist_ok=True)
+    sb.write_json(ACCOUNTS_CONF, conf, mode=0o600)
+    return True
 
 
 def claude_group():
@@ -528,6 +544,7 @@ def _account_put(key, req):
     version = file_version(ACCOUNT_FILES[key])
     age = req["age"]
     current = account_age(key)
+    keep_named_group(key, req.get("group"))
     if req.get("group") != account_group(key) or age <= max(1, current) or age > time.time() + 600:
         return {"ok": True, "kept": True}
     if not account_valid(key, req.get("text")):
@@ -573,10 +590,15 @@ def account_push(peers, notes=None, keys=None, infos=None):
             mine[k] = (text, account_group(k), age, version)
     if not mine:
         return
+    there = {peer: (infos or {}).get(peer) or peer_accounts(peer) or {} for peer in peers}
+    for k in mine:         # before anything is sent: who shares this one's sign-in since before
+        if any(str((v.get(k) or {}).get("group")) == me_box() for v in there.values()):
+            with sb.file_lock(ACCOUNTS_CONF + ".lock"):
+                if keep_named_group(k, me_box()):
+                    mine[k] = (mine[k][0], me_box(), *mine[k][2:])
     for peer in peers:
-        there = (infos or {}).get(peer) or peer_accounts(peer)
         for k, (text, g, age, version) in mine.items():
-            v = (there or {}).get(k)
+            v = there[peer].get(k)
             if not v or str(v.get("group")) != g or int(v.get("age") or 0) >= age:
                 continue
             if account_group(k) != g or file_version(ACCOUNT_FILES[k]) != version:
@@ -688,7 +710,7 @@ def account_tick():
         return
     peers = (sb.read_json(FED_STATE, {}) or {}).get("peers") or {}
     keys = [k for k in ("codex", "antigravity") if account_read(k) and any(  # someone shares it (as last seen)
-        isinstance(v, dict) and (v.get("account_groups") or {}).get(k) == account_group(k) for v in peers.values())]
+        isinstance(v, dict) and (v.get("account_groups") or {}).get(k, "") == account_group(k) for v in peers.values())]
     if keys:
         account_push(sorted(fed_peers()), keys=keys)
 

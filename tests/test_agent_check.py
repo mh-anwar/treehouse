@@ -1,14 +1,19 @@
 """What agents need, tried as each account (lib/sbagentcheck.py): what counts as failed, when it runs, and how a failure
 becomes one problem. The browser and the private screen are tried for real in nix/tests/screen.nix."""
+import importlib.machinery
+import importlib.util
 import os
 import stat
 import sys
 import tempfile
+import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sbtestenv  # noqa: E402,F401
 import sbagentcheck as ac  # noqa: E402
+import sbcommon as sb  # noqa: E402
 import sbproblems  # noqa: E402
 
 
@@ -98,6 +103,20 @@ class Listed(unittest.TestCase):
         one = key(self.lines(ada=[gone])[0])
         self.assertEqual(one, key(self.lines(bob=[ac.item("browser", "failed", "it ended by itself")])[0]))
         self.assertNotEqual(one, key(self.lines(ada=[ac.item("node", "failed", "x")])[0]))
+
+    def test_what_failed_for_an_account_that_is_gone_is_dropped(self):
+        loader = importlib.machinery.SourceFileLoader("sbjan_check", os.path.join(os.path.dirname(ac.__file__), "sharedbox-janitor"))
+        jan = importlib.util.module_from_spec(importlib.util.spec_from_loader("sbjan_check", loader))
+        loader.exec_module(jan)
+        rec = {"version": "1", "ts": time.time(), "results": [ac.item("node", "failed", "x")]}
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(sb, "STATE_DIR", d), \
+                mock.patch.object(sb, "limited_accounts", lambda cfg: {"ada": (1, {}), "bob": (2, {"status": "suspended"})}), \
+                mock.patch.object(ac, "due", lambda *a: []):
+            path = os.path.join(d, ac.STATE)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            sb.write_json(path, {"accounts": {"ada": rec, "bob": rec, "gone": rec}})
+            jan.agent_check_pass({})
+            self.assertEqual(list(sb.read_json(path)["accounts"]), ["ada"])
 
 
 if __name__ == "__main__":

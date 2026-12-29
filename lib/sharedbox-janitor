@@ -407,10 +407,13 @@ def agent_check_pass(cfg):
     st, version, now = sb.read_json(path, {}) or {}, sbreport.version(), time.time()
     accts = {n: uid for n, (uid, rec) in sb.limited_accounts(cfg).items()
              if (rec or {}).get("status", "active") == "active" and os.path.isdir(f"/run/user/{uid}")}
+    known = {n for n, (_, rec) in sb.limited_accounts(cfg).items() if (rec or {}).get("status", "active") == "active"}
+    recs = {n: r for n, r in (st.get("accounts") or {}).items() if n in known}
+    if recs != (st.get("accounts") or {}):       # what failed for an account that is gone is nobody's problem
+        sb.write_json(path, {"accounts": recs}, mode=0o600)
     todo = ac.due(st, accts, version, now)
     if not todo:
         return
-    recs = {n: r for n, r in (st.get("accounts") or {}).items() if n in accts}
     for name in todo:
         if ac.free_memory() < ac.ROOM or sbbusy.reasons(cfg):
             return
