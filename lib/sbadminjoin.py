@@ -1143,4 +1143,3 @@ def cmd_join_start(cfg, a):
     print(res.get("message") or res.get("error"))
     if not res.get("ok"):
         sys.exit(1)
-

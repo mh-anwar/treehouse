@@ -213,7 +213,7 @@ def machines_join(a):
             until = time.strftime("%a %H:%M %Z", time.localtime(res["expires"]))
             print(f"The code for {name}, once, until {until}:\n\n    {res['code']}\n\n"
                   "Start the new computer from the treehouse stick and type it in when it asks for the main machine. A computer that runs "
-                  "NixOS already: treehouse-setup --join-code-file FILE. A stick that asks nothing: usb-auto --join-code-file FILE (box help "
+                  "NixOS already: treehouse-setup --join-code-file FILE. A stick that asks nothing: treehouse-stick plan --join-code-file FILE (box help "
                   "joining). Whoever has the code can add a computer, so show it to nobody else.\n"
                   f"How far it is: box machines joining {name} --follow", flush=True)
         return join_follow(name, a.json) if a.follow else None

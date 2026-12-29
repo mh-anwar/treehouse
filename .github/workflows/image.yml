@@ -90,8 +90,9 @@ jobs:
           python3 .github/release.py image-check "$RUNNER_TEMP/installer" "$SHA256"
           cat "$RUNNER_TEMP"/installer/treehouse-installer.iso{,.part*} > "$RUNNER_TEMP/image.iso" 2>/dev/null || true
           rm "$RUNNER_TEMP"/installer/treehouse-installer.iso*
+          read -r -a vm_args <<< "$ARGS"
           nix shell --inputs-from . nixpkgs#qemu_kvm nixpkgs#openssh -c \
-            python3 nix/tests/install-vm.py --image "$RUNNER_TEMP/image.iso" --sha256 "$SHA256" --source "$SOURCE" --work "$RUNNER_TEMP/vm" $ARGS
+            python3 nix/tests/install-vm.py --image "$RUNNER_TEMP/image.iso" --sha256 "$SHA256" --source "$SOURCE" --work "$RUNNER_TEMP/vm" "${vm_args[@]}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         if: always()
         with:

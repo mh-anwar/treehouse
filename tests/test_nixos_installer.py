@@ -203,6 +203,42 @@ class Unattended(unittest.TestCase):
         # neither the main machine's name nor an address from Tailscale: those come with its answer
         self.assertEqual(ti.linked(a), {"BOX_ROLE": "secondary", "SHARE_SETTINGS": "on", "JOIN_MODE": "closed"})
 
+    def test_unattended_join_needs_a_positive_answer_before_erasing(self):
+        a = {"join": "", "join_code": ti.join_module().new_code("100.64.0.1"), "host": "oakbox",
+             "authkey": "one-use", "password": ""}
+        with mock.patch.object(ti, "partition") as erase, mock.patch.object(ti, "tailscale_key", return_value=True), \
+                mock.patch.object(ti, "try_code", return_value=(None, "offline")):
+            with self.assertRaisesRegex(ti.Failed, "offline"):
+                ti.install(a, "test")
+            erase.assert_not_called()
+
+    def test_join_code_moves_privately_from_the_plan_to_the_installer(self):
+        import json
+        import test_stick
+        stick = test_stick.Plan()
+        stick.setUp()
+        self.addCleanup(stick.doCleanups)
+        code = ti.join_module().new_code("100.64.0.1")
+        secret, key = [os.path.join(stick.d, name) for name in ("join", "ts")]
+        with open(secret, "w") as f:
+            json.dump({"code": code}, f)
+        with open(key, "w") as f:
+            f.write("tskey-" + "auth-kABC1CNTRL-abcDEF123")
+        args = ["--join-code-file", secret, "--authkey-file", key]
+        text = stick.plan(*args)
+        with open(os.path.join(stick.d, "work", "plan.json")) as f:
+            plan = json.load(f)
+        self.assertNotIn(code.replace("-", ""), (text + json.dumps(plan)).replace("-", ""))
+        answers = test_stick.ts.full_answers(plan)
+        with mock.patch.object(ti, "stick_answers", return_value=answers):
+            self.assertEqual(ti.auto_answers()["join_code"], code.replace("-", ""))
+        with open(secret, "w") as f:
+            f.write(ti.join_module().new_code("100.64.0.1"))
+        with self.assertRaises(test_stick.ts.Stop):
+            test_stick.ts.full_answers(plan)
+        with self.assertRaises(test_stick.ts.Stop):
+            stick.plan(*args, "--join", "birchbox")
+
     def test_what_the_main_machine_says_to_a_code(self):
         a = {"join_code": ti.join_module().new_code("100.64.0.1"), "host": "oakbox"}
         me = {"Self": {"TailscaleIPs": ["fd7a::2", "100.64.0.2"]}}
