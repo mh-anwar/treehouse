@@ -137,6 +137,8 @@ EVENT_TEXT = {
     "main_take_failed": "taking over the main role failed; this machine stays a secondary",
     "main_taken": "this machine is the main machine now",
     "successor_mode": "{user} set the Successor rule to {mode}",
+    "standby_copies_enabled": "{user} enabled scheduled T3 history copies on {machine}",
+    "standby_copies_disabled": "{user} stopped scheduled T3 history copies on this machine",
     "successor_forced_takeover": "{user} manually moved the main role here (epoch {epoch})",
     "net_guard": "the network check acted: {action}",
     "power_off": "{user} turned {box} off",
