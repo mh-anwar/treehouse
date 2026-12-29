@@ -34,6 +34,11 @@ def box_feed(n=6, me=None):
 
 
 EVENT_TEXT = {
+    "backup_limit_grown": "the machine made more room for backups",
+    "idle_moved": "treehouse moved or cleared idle temporary files for {user}",
+    "problem_mail_failed": "treehouse could not email a problem alert",
+    "reboot_cancel_failed": "treehouse could not cancel the planned restart",
+    "reboot_cancelled": "treehouse cancelled the restart while work was in progress",
     # kind -> sentence; {user} is the actor (bold), other {fields} come from the event
     "user_created": "{user} joined this machine",
     "t3_relink": "{user} tried {account}'s T3 links again: {result}",
@@ -268,7 +273,7 @@ EVENT_TAB = {"people": "Friends", "settings": "Settings", "servers": "Servers", 
 EVENT_ATTENTION = {"oom_kill", "over_budget", "disk_pressure", "disk_reserve_freed", "janitor_error", "admin_drop_refused",
                    "shared_drop_refused", "backup_failed", "backup_test_failed", "backup_prune_failed",
                    "backup_records_unusable", "backup_odd_snapshots", "treehouse_update_failed", "treehouse_update_rolled_back", "update_start_failed",
-                   "main_take_failed", "main_handover_unconfirmed", "vuln_scan_failed", "request_agent_failed",
+                   "problem_mail_failed", "reboot_cancel_failed", "main_take_failed", "main_handover_unconfirmed", "vuln_scan_failed", "request_agent_failed",
                    "restart_refused", "recovery_setup_failed", "recovery_pin",
                    "recovery_gate_error"}
 
