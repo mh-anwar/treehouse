@@ -80,12 +80,22 @@ def joins_publish(joins=None):
             print(f"joining {n}: {e!r}", file=sys.stderr)
     if sbfed.role(cfg) == "primary":
         view["removed"] = removals_view(cfg)
+        from sbt3refresh import evidence
+        me, boxes = fed_me(cfg), sb.boxes(cfg)
+        for name, doc in fed_state()["docs"].items():
+            if name == me or name not in boxes or not isinstance(doc, dict):
+                continue
+            verified = evidence(cfg, me, doc, now)
+            if verified:
+                view.setdefault("histories", {})[name] = {
+                    "source": me, "ts": doc["ts"], "saved": verified["saved"], "drill": verified.get("drill")}
+
     try:
         gid = grp.getgrnam(cfg["SERVICE_USER"]).gr_gid
     except KeyError:
         gid = None
     old = sb.read_json(JOINS_VIEW, None)
-    if old == json.loads(json.dumps(view)) or old is None and not view["joining"] and not view["removed"]:
+    if old == json.loads(json.dumps(view)) or old is None and not any(view.get(k) for k in ("joining", "removed", "histories")):
         return
     os.makedirs(os.path.dirname(JOINS_VIEW), exist_ok=True)
     sb.write_json(JOINS_VIEW, view, mode=0o640, owner=(0, gid) if gid is not None and os.geteuid() == 0 else None)

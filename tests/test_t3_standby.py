@@ -153,3 +153,34 @@ class Standby(unittest.TestCase):
                 mock.patch.dict(os.environ, SSH_CONNECTION="100.64.0.3 1234 100.64.0.1 22"):
             self.assertFalse(standby.command(cfg, "fetch", "../oak")["ok"])
             self.assertFalse(standby.command(cfg, "export", "oak")["ok"])
+
+    @unittest.skipIf(os.geteuid() == 0, "standby CLI requires an unprivileged account")
+    def test_scheduled_transfer_holds_the_lock_through_the_writable_drill(self):
+        import sbboxcore
+        import sbmulti
+        cfg = {"BOXES": "oak=100.64.0.1 elm=100.64.0.2"}
+        folder = self.home / ".treehouse-standby" / "oak"
+        folder.parent.mkdir(mode=0o700)
+        folder.mkdir(mode=0o700)
+        (folder / "previous.sqlite").write_bytes(b"old unrelated broken copy")
+        restore = standby.recover
+
+        def during_restore(*args, **kw):
+            self.assertTrue(standby.command(cfg, "rehearse", "oak")["busy"])
+            return restore(*args, **kw)
+
+        with mock.patch.object(standby.sb, "owner_account", return_value=self.owner), \
+                mock.patch.object(sbboxcore, "machine_name", return_value="elm"), \
+                mock.patch.object(sbmulti, "ssh_dest", return_value="oak"), \
+                mock.patch.dict(os.environ, SHAREDBOX_REHEARSE_AFTER_FETCH="1"), \
+                mock.patch.object(standby.subprocess, "Popen") as popen, \
+                mock.patch.object(standby, "recover", side_effect=during_restore) as drill:
+            proc = popen.return_value.__enter__.return_value
+            proc.stdout = io.BytesIO(self.wire)
+            proc.wait.return_value = 0
+            self.assertTrue(standby.command(cfg, "fetch", "oak")["rehearsed"])
+            self.assertFalse(list(folder.glob("drill-*")))
+            proc.stdout = io.BytesIO(self.wire[:-10])
+            self.assertFalse(standby.command(cfg, "fetch", "oak")["ok"])
+            drill.assert_called_once()
+            self.assertEqual((folder / "statev2.sqlite").read_bytes(), self.wire.split(b"\n", 1)[1])

@@ -19,6 +19,8 @@ import sbt3snapshot as snapshot
 
 LABEL = "user.treehouse.t3"
 CHUNK = 1 << 20
+BUSY = 75
+DRILL_FAILED = 65
 
 
 class Refused(Exception):
@@ -222,7 +224,10 @@ def run(cfg, op, machine):
     with contextlib.ExitStack() as stack:
         fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         stack.callback(os.close, fd)
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {"ok": False, "busy": True, "error": "Another operation is using this standby history. Try again later."}
         if op == "fetch":
             if core.machine_name() == machine:
                 raise Refused("Choose another machine to copy from.")
@@ -230,6 +235,14 @@ def run(cfg, op, machine):
             result = fetch(folder, machine, dest, age)
             os.fsync(fd)
             message = "Saved and verified the T3 history."
+            # Keep the lock across both steps. A failed fetch must never rehearse a previous generation.
+            if os.environ.get("SHAREDBOX_REHEARSE_AFTER_FETCH") == "1":
+                try:
+                    recover(folder, machine, age, rehearse=True)
+                except (Refused, OSError, sqlite3.Error):
+                    return {"ok": False, "drill_failed": True,
+                            "error": "Saved the T3 history, but its temporary restore failed."}
+                result["rehearsed"] = True
         elif op == "rehearse":
             result = recover(folder, machine, age, rehearse=True)
             message = "Restored and tested a temporary writable history, then removed it. No service was started."

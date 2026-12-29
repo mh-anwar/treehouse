@@ -8,10 +8,12 @@ import time
 
 import sbcommon as sb
 import sbfed
+import sbt3standby
 
 STATE = os.path.join(sb.STATE_DIR, "t3-standby.json")
 LIMIT = 2100
 RETRY = 1200
+DRILL_INTERVAL = 86400
 
 
 def enabled(cfg):
@@ -41,7 +43,8 @@ def _notify(cfg, rec, now):
     if rec.get("notified") and 0 <= now - rec["notified"] < 86400:
         return
     name = rec["standby"]
-    title = f"T3 history on {name} could not be refreshed"
+    title = (f"T3 restore drill failed on {name}" if rec.get("state") == "saved" else
+             f"T3 history on {name} could not be refreshed")
     text = rec["error"] + " The standby will retry. Check box copies status on that machine."
     req = {"id": f"t3-copy:{name}:{now}", "title": title, "text": text, "kind": "decision"}
     try:
@@ -91,16 +94,30 @@ def schedule(cfg):
     _failed(cfg, rec, now, "Could not start the background transfer.")
 
 
-def _owner_command(owner, action, source):
+def _owner_command(owner, action, source, *, drill=False):
     return ["setpriv", f"--reuid={owner.pw_uid}", f"--regid={owner.pw_gid}", "--init-groups",
            "--reset-env", "--no-new-privs", "--", "/usr/bin/env", "SHAREDBOX_PRIMARY_SNAPSHOT=1",
+           *(["SHAREDBOX_REHEARSE_AFTER_FETCH=1"] if drill else []),
            "PATH=/usr/local/bin:/run/current-system/sw/bin:/usr/bin:/bin",
            sys.executable, "-I", os.path.join(sb.LIB_DIR, "box"), "copies", action, source]
 
 
+def confirmed_main(boxes, name, now):
+    """Both setup and each transfer require the pinned, current, undisputed main."""
+    from sbadmincore import fed_state, handover_state
+    docs = {p: d for p, d in fed_state()["docs"].items() if p in boxes and p != name}
+    from sbadminjoin import book_load, main_followed
+    followed, clash = main_followed(docs, now)
+    mains = sbfed.primaries(docs, now)
+    if (len(mains) != 1 or clash or followed != mains[0] or book_load().get("main") != followed
+            or not -300 <= now - int(docs[mains[0]]["ts"]) <= 1800
+            or handover_state().get("pending") or (docs[mains[0]].get("handover") or {}).get("pending")):
+        return ""
+    return mains[0]
+
+
 def refresh(cfg):
     """Recheck the destination locally, then only follow a single fresh signed primary claim."""
-    from sbadmincore import fed_state, handover_state
     name = target(cfg)
     now = int(time.time())
     rec = status(cfg, now)
@@ -109,32 +126,41 @@ def refresh(cfg):
     boxes = sb.boxes(cfg)
     if sb.tailscale_ip4() != boxes[name] or sbfed.role(cfg, me=name) != "secondary":
         return _failed(cfg, rec, now, "Could not confirm this machine is the selected standby.")
-    docs = {p: d for p, d in fed_state()["docs"].items() if p in boxes and p != name}
-    from sbadminjoin import book_load, main_followed
-    followed, clash = main_followed(docs, now)
-    mains = sbfed.primaries(docs, now)
-    if (len(mains) != 1 or clash or followed != mains[0] or book_load().get("main") != followed
-            or not -300 <= now - int(docs[mains[0]]["ts"]) <= 1800
-            or handover_state().get("pending") or (docs[mains[0]].get("handover") or {}).get("pending")):
+    source = confirmed_main(boxes, name, now)
+    if not source:
         return _failed(cfg, rec, now, "No single current main machine could be confirmed.")
-    source = mains[0]
     if rec.get("source") != source:
         rec.pop("saved", None)
+        rec.pop("drill", None)
+        rec.pop("notified", None)
     rec["source"] = source
     owner = sb.owner_account(cfg)
     if not owner or not owner.pw_uid:
         return _failed(cfg, rec, now, "There is no site owner account to receive the history.")
-    cmd = _owner_command(owner, "fetch", source)
+    last = rec.get("drill") or {}
+    due = not (last.get("ok") and type(last.get("capture")) is int and 0 <= now - last["capture"] < DRILL_INTERVAL)
+    cmd = _owner_command(owner, "fetch", source, drill=due)
     try:
-        ok = subprocess.run(cmd, cwd="/", stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL, timeout=1900).returncode == 0
+        code = subprocess.run(cmd, cwd="/", stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=1900).returncode
     except (OSError, subprocess.TimeoutExpired):
-        ok = False
-    if not ok:
+        code = 1
+    if code == sbt3standby.BUSY:
+        rec.update(state="deferred", error="The standby history is in use. Maintenance will retry in at least 20 minutes.")
+        sb.write_json_durable(STATE, rec)
+        return
+    if code and not (due and code == sbt3standby.DRILL_FAILED):
         return _failed(cfg, rec, int(time.time()), f"Could not fetch and verify the history from {source}. "
                        "Check the owner account's SSH link, available space and the source history.")
     rec.update(state="saved", saved=rec["attempt"])
-    rec.pop("notified", None)
+    if due:
+        rec["drill"] = {"capture": rec["saved"], "ok": code == 0}
+    if code == sbt3standby.DRILL_FAILED:
+        rec["error"] = "The transfer succeeded but the temporary restore failed. Check free space and disk health."
+        sb.write_json_durable(STATE, rec)
+        _notify(cfg, rec, int(time.time()))
+    else:
+        rec.pop("notified", None)
     sb.write_json_durable(STATE, rec)
 
 
@@ -149,7 +175,9 @@ def report(cfg, me, now):
             return None
         if not 0 <= now - saved <= 7200 * sb.backup_every(cfg):
             return None
+        drill = rec.get("drill") or {}
         return {"source": source, "saved": saved, "t3": sb.t3_box_version(),
+                **({"drill": {"ok": drill["ok"], "capture": drill["capture"]}} if drill else {}),
                 "free_gb": sb.disk_free()[1] // 10**9, "locked": "BOX_ROLE" in sb.nix_settings()}
     except (KeyError, OSError, TypeError, ValueError):
         return None
@@ -166,7 +194,12 @@ def evidence(cfg, main, doc, now):
             or type(free) is not int or not 0 <= free < 2**53 or type(item.get("locked")) is not bool
             or not isinstance(version, str) or (version and not sb.T3_VERSION_RE.fullmatch(version))):
         return None
-    return {"saved": saved, "free_gb": free, "t3": version, "locked": item["locked"]}
+    result = {"saved": saved, "free_gb": free, "t3": version, "locked": item["locked"]}
+    drill = item.get("drill")
+    if (isinstance(drill, dict) and type(drill.get("capture")) is int and type(drill.get("ok")) is bool
+            and 0 < drill["capture"] <= saved and now - drill["capture"] <= DRILL_INTERVAL + 3600 * sb.backup_every(cfg)):
+        result["drill"] = {"capture": drill["capture"], "ok": drill["ok"]}
+    return result
 
 
 def locally_verified(cfg, me, main, *, rehearse=False):

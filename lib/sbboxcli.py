@@ -335,8 +335,8 @@ def build_parser():
     x.add_argument("--i-switched-it-off", action="store_true",
                    help="take: confirm the old main machine is switched off before manual takeover")
     x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_successor)
-    x = s.add_parser("copies", help="(owner) T3 history on a standby: status, fetch, check, rehearse or recover MACHINE")
-    x.add_argument("op", nargs="?", default="status", choices=["status", "fetch", "check", "rehearse", "recover", "recover-older", "recover-previous", "export"])
+    x = s.add_parser("copies", help="(owner) T3 history on a standby: status, enable MAIN, disable, fetch, check, rehearse or recover MACHINE")
+    x.add_argument("op", nargs="?", default="status", choices=["status", "enable", "disable", "fetch", "check", "rehearse", "recover", "recover-older", "recover-previous", "export"])
     x.add_argument("machine", nargs="?")
     x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_copies)
     x = s.add_parser("telegram", help="your agent and alerts on your phone: status, link, test, notify LEVEL, unlink, pin "

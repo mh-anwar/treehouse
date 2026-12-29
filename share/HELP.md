@@ -609,7 +609,9 @@ as unknown after two minutes. The weekly report includes the longest observed in
 reach the internal dashboard, so a public sign-in or an agent can fail even while it answers.
 
 `box successor test` lists obstacles to a takeover. Automatic promotion is unavailable.
-On a trusted standby, `box copies` shows scheduled transfers. `box copies check NAME` checks the saved T3
+On a trusted secondary, the site owner can run `box copies enable MAIN` to save the main machine's T3
+history here at the backup interval. It needs working owner SSH back to MAIN and a verified host key.
+`box copies disable` stops new transfers and keeps the files. `box copies` shows scheduled transfers. `box copies check NAME` checks the saved T3
 history from NAME. `box copies recover NAME` restores a separate private home even if NAME is offline.
 It leaves running agents, project files and the public site alone. See docs/successor.md for setup.
 

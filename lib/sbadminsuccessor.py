@@ -259,6 +259,12 @@ def successor_test(cfg):
             issues.append(sbt3snapshot.REASONS[snapshot["state"]])
     if st.get("copies") == "on" and not usable:
         issues.append("A separate T3 history on an eligible standby machine has not been verified.")
+    for name in usable:
+        drill = reports[name].get("drill")
+        if not drill:
+            issues.append(f"No recent restore drill was reported by {name}.")
+        elif not drill["ok"]:
+            issues.append(f"The latest restore drill failed on {name}.")
     if st["me"] in usable:
         st["local_standby_verified"] = sbt3refresh.locally_verified(cfg, st["me"], st["main"])
         if not st["local_standby_verified"]:
@@ -285,6 +291,9 @@ def successor_action(cfg, req, by):
         return successor_status(cfg)
     if op == "test":
         return successor_test(cfg)
+    if op in ("copies-enable", "copies-disable"):
+        import sbcopysetup
+        return sbcopysetup.configure(cfg, by, op == "copies-enable", arg)
     if op == "setup":
         return successor_setup(cfg, req, by, me, boxes)
     if op in ("on", "active"):

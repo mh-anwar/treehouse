@@ -72,8 +72,8 @@ pkgs.testers.runNixOSTest {
         for _ in range(2):
             for m in (birchbox, oakbox):
                 m.succeed("sharedbox-admin fed-sync >&2")
-        oakbox.succeed("printf 'SUCCESSOR_COPIES=on\\nSUCCESSOR_STANDBY=oakbox\\n' >> /etc/sharedbox/sharedbox.conf")
-        oakbox.succeed("systemctl start sharedbox-tick.service")
+        oakbox.fail("su - ada -c 'box copies enable oakbox'")
+        oakbox.succeed("su - ada -c 'box copies enable birchbox'")
         oakbox.wait_until_succeeds("test -s /var/lib/sharedbox/t3-standby.json", timeout=30)
         oakbox.wait_until_fails("systemctl is-active sharedbox-t3-standby.service", timeout=90)
         state = json.loads(oakbox.succeed("cat /var/lib/sharedbox/t3-standby.json"))
@@ -81,6 +81,8 @@ pkgs.testers.runNixOSTest {
         oakbox.succeed("su - ada -c 'box copies check birchbox --json'")
         oakbox.succeed("useradd -m dave")
         oakbox.fail("su - dave -c 'box copies check birchbox'")
+        oakbox.fail("su - dave -c 'box copies disable'")
+        oakbox.succeed("su - ada -c 'box copies disable'")
         birchbox.crash()
         result = json.loads(oakbox.succeed("su - ada -c 'box copies recover birchbox --json'"))
         assert result["ok"] and "/.treehouse-standby/birchbox/recovered-" in result["home"], result

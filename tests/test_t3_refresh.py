@@ -135,7 +135,8 @@ class Refresh(unittest.TestCase):
         with mock.patch.object(sb, "disk_free", return_value=(100 * 10**9, 40 * 10**9)), \
                 mock.patch.object(sb, "nix_settings", return_value={}), mock.patch.object(sb, "t3_box_version", return_value="1.2.3"):
             report = r.report(self.cfg, "elm", self.clock())
-            self.assertEqual(report, {"source": "oak", "saved": 100000, "locked": False, "free_gb": 40, "t3": "1.2.3"})
+            self.assertEqual(report, {"source": "oak", "saved": 100000, "locked": False, "free_gb": 40, "t3": "1.2.3",
+                                      "drill": {"capture": 100000, "ok": True}})
             roster = sbfed.build_roster("elm", "secondary", {}, 1, self.clock(), machines={"t3_copy": report})
             self.assertTrue(r.evidence(self.cfg, "oak", roster, self.clock()))
             self.assertFalse(r.evidence(self.cfg, "ash", roster, self.clock()))
@@ -162,3 +163,54 @@ class Refresh(unittest.TestCase):
             local.assert_not_called()
             self.assertIn("failed its file check", str(result["issues"]))
             self.assertFalse(result["ready"])
+
+    def test_existing_standby_runs_one_daily_drill_and_repeats_on_source_change(self):
+        sb.write_json(r.STATE, {"state": "saved", "saved": 90000, "attempt": 90000,
+                                "source": "oak", "standby": "elm"})
+
+        def refresh():
+            self.docs[next(iter(self.docs))]["ts"] = self.clock()
+            r.schedule(self.cfg)
+            r.refresh(self.cfg)
+            return "SHAREDBOX_REHEARSE_AFTER_FETCH=1" in self.run.call_args.args[0]
+
+        self.assertTrue(refresh())
+        self.clock.return_value += 3600
+        self.assertFalse(refresh())
+        self.assertEqual(self.status()["drill"], {"capture": 100000, "ok": True})
+        self.clock.return_value += 23 * 3600
+        self.assertTrue(refresh())
+        self.clock.return_value += 3600
+        self.docs["ash"] = self.docs.pop("oak")
+        self.book.return_value = {"main": "ash"}
+        self.followed.return_value = ("ash", "")
+        self.assertTrue(refresh())
+        self.assertEqual(self.status()["source"], "ash")
+        self.assertEqual(self.status()["drill"]["capture"], self.clock())
+
+    def test_busy_is_deferred_without_alert_or_overwriting_last_capture(self):
+        r.schedule(self.cfg)
+        self.run.return_value.returncode = r.sbt3standby.BUSY
+        r.refresh(self.cfg)
+        self.assertEqual(self.status()["state"], "deferred")
+        self.assertNotIn("drill", self.status())
+        self.assertNotIn("saved", self.status())
+        self.assertEqual(self.run.call_count, 2)
+
+    def test_restore_failure_keeps_transfer_and_retries_at_next_backup(self):
+        r.schedule(self.cfg)
+        self.run.side_effect = [SimpleNamespace(returncode=r.sbt3standby.DRILL_FAILED),
+                                SimpleNamespace(returncode=0)]
+        r.refresh(self.cfg)
+        self.assertEqual(self.status()["saved"], 100000)
+        self.assertEqual(self.status()["drill"], {"capture": 100000, "ok": False})
+        self.assertIn("restore drill failed", self.run.call_args.kwargs["input"])
+        self.run.side_effect = None
+        self.clock.return_value += 3600
+        self.docs["oak"]["ts"] = self.clock()
+        r.schedule(self.cfg)
+        r.refresh(self.cfg)
+        self.assertIn("SHAREDBOX_REHEARSE_AFTER_FETCH=1", self.run.call_args.args[0])
+        self.assertTrue(self.status()["drill"]["ok"])
+        self.assertNotIn("error", self.status())
+        self.assertNotIn("notified", self.status())

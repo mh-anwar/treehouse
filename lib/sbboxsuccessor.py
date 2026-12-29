@@ -75,6 +75,9 @@ def cmd_successor(a):
 def cmd_copies(a):
     """`box copies`: chat/project copies are off by default, separate from the Successor rule."""
     op = getattr(a, "op", "status")
+    if op in ("enable", "disable"):
+        _require_owner()
+        return emit(admin_request({"action": "successor", "op": "copies-" + op, "arg": a.machine or ""}, 60), a.json)
     if op != "status":
         import sbt3standby
         out = sbt3standby.command(CFG, op, a.machine)
@@ -82,6 +85,9 @@ def cmd_copies(a):
             if out:
                 sys.exit(out["error"])
             return
+        if op == "fetch" and (out.get("busy") or out.get("drill_failed")):
+            print(json.dumps(out) if a.json else out["error"], file=sys.stdout if a.json else sys.stderr)
+            sys.exit(sbt3standby.BUSY if out.get("busy") else sbt3standby.DRILL_FAILED)
         return emit(out, a.json)
     import time
     import sbt3refresh
@@ -90,6 +96,8 @@ def cmd_copies(a):
         msg = f"Scheduled T3 history copies on {refresh['standby']}. Local refresh status is {refresh['state']}."
         if refresh.get("source"):
             msg += f" Source is {refresh['source']}."
+        if refresh.get("drill"):
+            msg += " Last restore drill " + ("passed." if refresh["drill"]["ok"] else "failed.")
         if refresh.get("error"):
             msg += " " + refresh["error"]
     elif refresh["state"] == "unnamed":

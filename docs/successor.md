@@ -92,19 +92,23 @@ leaves the previous copy in place. `check` rechecks the saved database, source n
 rechecks the database and removes the temporary home. It never starts T3.
 `recover` performs the same file checks and makes a new private home under
 `~/.treehouse-standby/oak/recovered-*/`, with the database at `.t3/userdata/statev2.sqlite`.
-Each recovery gets its own folder. Neither command accepts a copy older than two local backup intervals.
-The regular backups remain the recovery route for older data.
+Each recovery gets its own folder. The standard check, rehearsal and recovery commands reject a copy
+older than two local backup intervals. Only the explicit older recovery commands waive that age limit.
 
 ### Automatic refresh on one standby
 
-Set both values on the trusted standby in its treehouse configuration. Here its linked name is `elm`.
+On the trusted standby, the owner account's agent uses `box copies enable oak` to select the linked
+main machine and `box copies disable` to stop new transfers. For a machine configured directly,
+set both values on the standby. Here the standby's linked name is `elm`.
 
 ```ini
 SUCCESSOR_COPIES=on
 SUCCESSOR_STANDBY=elm
 ```
 
-The next ten-minute maintenance pass starts a separate low-priority transfer. Only the named secondary
+The command asks for the first transfer immediately if due. Direct configuration takes effect on
+the next ten-minute maintenance pass. The main machine's Machines tab shows recent signed reports
+and the age of the copy used for the last restore test. Only the named secondary
 can pull automatically. It must see a single main machine in the signed records, with a fresh record
 from that machine and no pending handover. The source rechecks its role. Both ends run the database
 and SSH work as their own site owner accounts. Installing, joining or upgrading without these two
@@ -116,10 +120,24 @@ mail or inbox fallback, at most once per day while a failure continues. `box cop
 the standby shows the latest attempt and last successful capture time. Use `box copies check oak` to
 recheck the file itself.
 
+The first successful scheduled transfer also performs a temporary restore drill. This applies to
+existing standby installations after an upgrade. A switch of the main machine starts a new drill.
+After a pass, the next drill runs on the first successful scheduled transfer at least 24 hours later.
+The transfer and drill share one lock. If a manual operation already holds it, the schedule reports
+`deferred` and retries after at least 20 minutes. A failed transfer skips the drill entirely.
+
+A failed drill keeps the verified transfer, sends an alert and retries the drill after the next
+successful scheduled transfer. In `box copies status --json`, `refresh.state` describes the transfer.
+The optional `refresh.drill` has an `ok` boolean and a `capture` time in Unix seconds identifying the
+scheduled copy tested. It can be older than `refresh.saved` when a later transfer has not been drilled.
+Manual rehearsals leave the scheduled report alone.
+
 The signed machine roster includes only the copy source, capture time, installed T3 version, free
-space and whether the role is fixed. Every account that can read the roster can see these details.
+space, whether the role is fixed and the optional drill result. Every account that can read the roster can see these details.
 `box successor test --json` shows recent reports under `status.standby_histories`. Reports expire
 after 30 minutes without a fresh roster, or when the capture exceeds two local backup intervals.
+A missing or failed drill appears in the readiness issues. A drill older than one day plus one local
+backup interval no longer counts as recent.
 On the selected standby the test checks the transferred history as the owner account instead of
 checking the standby's unrelated T3. An old successful transfer can remain usable during a source
 outage, until its age limit. Neither the report nor a passing drill grants permission to serve traffic.
