@@ -281,6 +281,22 @@ class ScheduledChecks(unittest.TestCase):
             want = [3] * 4 if now <= 40 else [0, 4, 4, 4]
             self.assertEqual([accounts.count(uid) for uid in range(4)], want)
 
+    def test_old_backlog_cannot_take_every_slot_from_new_accounts(self):
+        for foreground in (False, True):
+            queue = q.Queue(12, mode="on")
+            for pid in range(180):
+                queue.add(pid, 1, "batch", 0)
+            for now in (60, 120, 180):
+                for pid in list(queue.running):
+                    queue.gone(pid, now)
+            for pid in range(180, 183):
+                queue.add(pid, pid, "check", 200, interactive=foreground)
+            for pid in list(queue.running):
+                queue.gone(pid, 240)
+            for pid in range(180, 183):
+                self.assertIn(pid, queue.running)
+                self.assertEqual(queue.running[pid]["waited"], 40)
+
     def test_overnight_batch_ages_under_continuous_interactive_arrivals(self):
         queue = q.Queue(2, mode="on")
         queue.add(1, 1, "batch", 0)
