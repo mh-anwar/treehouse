@@ -224,6 +224,7 @@ def req_finish(cfg, rid, state, reason="", by=None, installed=None, auto=None):
     r = req_update(upd)
     if not r:
         return None
+    close_question(cfg, r)
     what = req_summary(r)
     msg = {"installed": (f"{' '.join(r.get('packages') or [])} is installed now (your `box request`)"
                          + (f"; {reason}" if reason else "") + "."),
@@ -404,9 +405,10 @@ def req_stuck(cfg, rid, why, about="", summary=""):
     r = req_db()["requests"].get(rid) or {}
     now = int(time.time())
     if about:
-        if ask_the_owner(cfg, r, summary or why):
+        told = ask_the_owner(cfg, r, summary or why)
+        if told:
             req_update(lambda db: db["requests"][rid].update(state="waiting", asked=now, reason=why[:300], mailed=now,
-                                                             updated=now))
+                                                             updated=now, question=told if isinstance(told, str) else ""))
             return
         why = "the owner couldn't be reached"
     n = int(r.get("tries") or 0)
@@ -418,8 +420,21 @@ def req_stuck(cfg, rid, why, about="", summary=""):
                                          "the same", by="agent")
 
 
+def close_question(cfg, r):
+    """The request is answered: the message that asked the owner about it is done, unless it also asks for another one."""
+    import sbmsg
+    q, own = r.get("question"), sb.owner_account(cfg)
+    if q and own and not any(o.get("question") == q and o.get("state") in REQ_OPEN and o.get("id") != r.get("id")
+                             for o in req_db()["requests"].values()):
+        try:
+            sbmsg.mark_done(own.pw_name, [q], as_root=os.geteuid() == 0)
+        except (sbmsg.MsgError, OSError) as e:
+            print(f"request {r.get('id')}: {e!r}", file=sys.stderr)
+
+
 def ask_the_owner(cfg, r, text):
-    """One plain question, where the owner looks: the main machine's inbox, else this machine's."""
+    """One plain question, where the owner looks: the main machine's inbox, else this machine's. The message's id when it's
+    in this machine's, True when another machine took it, False when nobody did."""
     import sbfed
     import sbmsg
     own = sb.owner_account(cfg)
@@ -438,9 +453,8 @@ def ask_the_owner(cfg, r, text):
         except (OSError, subprocess.TimeoutExpired):
             pass
     try:
-        sbmsg.deliver_system(own.pw_name, title, {"context": body, "via": "requests"}, level="high",
-                             as_root=os.geteuid() == 0)
-        return True
+        return sbmsg.deliver_system(own.pw_name, title, {"context": body, "via": "requests"}, level="high",
+                                    as_root=os.geteuid() == 0)["id"]
     except (sbmsg.MsgError, OSError) as e:
         print(f"request {r.get('id')}: {e!r}", file=sys.stderr)
         return False

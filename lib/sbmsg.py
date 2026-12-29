@@ -707,6 +707,16 @@ def cli(a, sb, cfg, user, home, request):
         if a.op in ("reply", "done"):
             m = find(a.id)
             status = "done" if a.op == "done" else a.status
+            if m.get("from") == SYSTEM_SENDER:   # nobody reads an answer to the machine: done only closes it
+                if status not in ("done", "declined"):
+                    fail(f"treehouse sent this one itself and reads no replies; when it's dealt with: box msg done {m['id']}")
+                st = load_state(home)
+                st["read"].setdefault(m["id"], int(now))
+                st["done"][m["id"]] = int(now)
+                save_state(home, st)
+                request({"action": "msg-done", "ids": [m["id"]], "done": True}, 0)
+                print(json.dumps({"ok": True, "id": m["id"]}) if a.json else f"closed {m['id']}")
+                return
             req = {"action": "msg", "reply_to": m["id"], "brief": _brief_arg(a)}
             for k, v in (("title", a.title), ("level", a.level), ("status", status)):
                 if v:
@@ -765,7 +775,8 @@ def cli(a, sb, cfg, user, home, request):
                 print("earlier in this thread:")
                 for x in thread:
                     print(f"  {_ts(x.get('ts'))}  {x['from']} -> {x['to']}  {x.get('status') or ''}  {x.get('title')}")
-            print(f"\nreply: box msg reply {m['id']} --status ack|done|blocked|declined --context \"...\""
+            print(f"\nwhen it's dealt with: box msg done {m['id']}" if m.get("from") == SYSTEM_SENDER else
+                  f"\nreply: box msg reply {m['id']} --status ack|done|blocked|declined --context \"...\""
                   f"   (or: box msg done {m['id']} --context \"what you did\")")
             return
         if a.op == "sent":

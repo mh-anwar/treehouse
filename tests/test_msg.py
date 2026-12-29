@@ -263,6 +263,17 @@ class CliTest(unittest.TestCase):
         code, out = self.box("alice", "send", "nobody", "--title", "hi", "--context", "x")
         self.assertIn("box msg who", out)
 
+    def test_a_message_from_the_machine_is_closed_without_an_answer(self):
+        mid = sbmsg.deliver_system("bob", "disk almost full", {"context": "x"}, as_root=False)["id"]
+        _, out = self.box("bob", "read", mid)
+        self.assertNotIn("msg reply", out)
+        code, out = self.box("bob", "reply", mid, "--status", "ack", "--context", "ok")
+        self.assertEqual(code, 1)
+        self.assertIn("reads no replies", out)
+        code, out = self.box("bob", "done", mid, "--context", "made room")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(sbmsg.unread_count("bob", os.path.join(self.home, "bob")), (0, 0))
+
     def test_archive(self):
         _, out = self.box("alice", "send", "bob", "--title", "fyi", "--context", "x", "--level", "low", "--json")
         mid = json.loads(out)["id"]

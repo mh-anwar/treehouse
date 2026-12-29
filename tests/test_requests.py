@@ -223,6 +223,25 @@ class RequestAgent(RequestLoop):
         self.assertEqual((adm.req_db()["requests"][rid]["state"], turns[-1]["near"]), ("done", "- p7zip: 7-Zip"))
         self.assertEqual((self.owner_mail, self.mails), ([], []))
 
+    def test_the_question_to_the_owner_closes_with_its_last_request(self):
+        import sbmsg
+        closed = []
+        for obj, name, fake in ((adm.sb, "owner_account", lambda cfg: pwd.getpwuid(os.getuid())),
+                                (sbmsg, "deliver_system", lambda *a, **k: {"id": "a2be55d00ba22c"}),
+                                (sbmsg, "mark_done", lambda user, ids, **k: closed.append(ids))):
+            p = mock.patch.object(obj, name, fake)
+            p.start()
+            self.addCleanup(p.stop)
+        rids = [self.put("new", "postgresql")]
+        adm.req_update(lambda db: db["requests"].__setitem__("ada-2", dict(db["requests"][rids[0]], id="ada-2")))
+        with mock.patch("sbfed.role", lambda cfg: "primary"):
+            for rid in (*rids, "ada-2"):
+                adm.req_stuck({}, rid, "costs money", "money", "ada wants a paid tool")
+        adm.request_act({}, rids[0], "decline")
+        self.assertEqual(closed, [], "the other one still waits for an answer")
+        adm.request_act({}, "ada-2", "done")
+        self.assertEqual(closed, [["a2be55d00ba22c"]])
+
     def test_what_waited_under_the_old_rules_is_decided_and_doubles_close(self):
         on = {"PROBLEM_AGENT": "on"}
         for n in (1, 2):
