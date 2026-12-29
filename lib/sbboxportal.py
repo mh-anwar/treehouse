@@ -756,12 +756,12 @@ def cmd_login(a):
                     print(f"  {g or 'shared'}: " + ", ".join(
                         m + (" (saved, not verified)" if groups[m].get("state") == "saved" else
                              "" if groups[m]["signed_in"] else " (not signed in)") for m in ms))
-                for m, v in sorted(groups.items()):
-                    if v.get("waits"):
-                        w = ", ".join(v["waits"])
-                        print(f"Waiting for {w} (never answered since the update): only {'it knows' if len(v['waits']) == 1 else 'they know'} "
-                              f"whether an older private group goes on with {m}. Until then {m} exchanges only the sign-in it already shares.\n"
-                              f"  Turn {w} on, or let {m} share with all: box login {a.key} --share-with all --on {m}")
+                off = sorted({w for v in groups.values() for w in v.get("waits") or []})
+                if off:
+                    print(f"{', '.join(off)} {'has' if len(off) == 1 else 'have'} been off since the update. Turn {'it' if len(off) == 1 else 'them'} on "
+                          "once, so the machines can check who shares with whom.\n"
+                          "  If they should all share, don't wait: " + ", then ".join(
+                              f"box login {a.key} --share-with all --on {m}" for m, v in sorted(groups.items()) if v.get("waits")))
                 print(f"Move one: box login {a.key} --share-with all|none|MACHINE [--on MACHINE]")
             print("Linked machines share AI subscriptions by default. For a private sign-in: box login KEY --share-with none --on MACHINE")
         return
