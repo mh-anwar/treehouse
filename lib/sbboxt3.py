@@ -391,6 +391,10 @@ def owner_t3():
 
 
 def cmd_t3(a):
+    if a.action == "tell":
+        import sbtell
+        from sbboxcore import emit
+        return emit(sbtell.send(sys.stdin), a.json)
     if a.action == "versions":
         return t3_versions(a)
     owner_t3_fresh()

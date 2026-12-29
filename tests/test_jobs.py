@@ -183,7 +183,7 @@ class Heavy(unittest.TestCase):
         """systemd-run replaces ${x} and $$ in a command by itself: `rm -rf "${dir}/x"` became `rm -rf /x`."""
         lib = os.path.join(os.path.dirname(BIN), "lib")
         for f in (os.path.join(BIN, "sharedbox-heavy"), os.path.join(lib, "sbreqagent.py"), os.path.join(lib, "sbboxaccounts.py")):
-            starts = [ln for ln in rd(f).splitlines() if re.search(r'exec .*systemd-run |= \["systemd-run"|\(\["systemd-run"', ln)]
+            starts = [ln for ln in rd(f).splitlines() if re.search(r'exec systemd-run |= \["systemd-run"|\(\["systemd-run"', ln)]
             self.assertTrue(starts, f)
             for ln in starts:
                 self.assertIn("--expand-environment=no", ln, f)

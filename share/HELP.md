@@ -25,6 +25,9 @@ The user's linked machines share AI subscriptions by default. Other people never
   groups; `box login KEY --share-with all|none|MACHINE [--on MACHINE]` moves a machine to the shared one, its own,
   or the same one as MACHINE, and copies that group's sign-in there at once. Signing out on one machine gives it
   its own again.
+- ChatGPT: one machine renews the shared sign-in ahead of time and the others get it at once. "Refresh token was already
+  used" on one machine: `box login codex --check` there takes the newer one from the others; only when that fails, sign in
+  again. To sign out one machine, `box login codex --logout`: `codex logout` ends the sign-in for all of them.
   `box login codex --other-boxes` starts ChatGPT (or the T3 app) on every other machine at once.
 - Antigravity inside T3: T3 keeps its own sign-in; the user turns it on in T3's Settings > Providers > Antigravity
   and signs in there once more.
@@ -344,6 +347,12 @@ T3 is installed on the machine like the other agents, on one release channel for
   when someone opens it (dashboard, app, link). Never during hackathon mode, never with scheduled tasks on.
   Don't wake or restart it yourself to "keep it alive"; it doesn't need that.
 - `box t3 versions [--json]`: every account's T3 version and state on this machine (from the last 10-minute check).
+- A delegate with a private return address can send progress to its parent with `box t3 tell [--json]`.
+  Use the file tool and private temporary file described in the task. Put the six-hour address on the first
+  line, then the update (up to 2,000 characters). Keep both out of shell commands. Remove the file afterwards.
+  A delegate can send six updates per minute and 60 in all. Each parent can receive 12 per minute.
+  Retry with exactly the same text. If delivery stays uncertain, include the update in your final answer.
+  T3 queues updates while the parent is busy.
 - The owner account: T3's own `t3code.service` (from `t3 up` or the desktop app) is moved to `box t3` the first
   quiet moment, once; if the new one doesn't answer, the old one is put back. Afterwards don't run `t3 up`,
   `t3 update`, `t3 service ...` or `t3 doctor --fix` there: they reinstall `t3code.service`, which is kept off on
@@ -656,6 +665,7 @@ a local file, a word like "this machine", a shared checkout) keeps it on {host};
 whether it really has to stay. create_threads can't move, so you may be given the t3_thread_launch calls to make instead. If a moved call
 fails, make it again: it runs here. A moved agent's files are on that machine: its answer names the folder and branch
 to `git fetch`. `box balance` shows where the latest ones went and why; `box balance off` turns it off for your account.
+Delegates that a usage limit stopped, that wait for one or that restart after it: `box paused`.
 Agents without the hook: `box pick` names the machine and its T3 environmentId, to pass as `environmentId`
 (t3_thread_launch) or `target.environmentId` (delegate_task). Subagents inside your own process (the Agent tool,
 spawn_agent) always run here; send their heavy commands elsewhere with `box run`.
@@ -1250,10 +1260,18 @@ to do, what is still open. Not here and it is treehouse's or the machine's fault
 
 **T3 delegates of one provider stay at "starting"**
 - See: no error, no answer, for many minutes; a delegate of another provider starts at once.
-- Check: an earlier delegate of that provider ended with 429 or "usage limit". All of them wait until that limit resets.
-- Do: give the work to another provider or do it yourself, and cancel the waiting ones. Another model of the same provider, a new
-  message or a new delegate doesn't help.
-- Open: T3 keeps the limit for the whole provider, also when it has several accounts behind it (issue 276).
+- Check: `box paused` names the ones that wait, the limit and the time. T3 holds new delegates of a sign-in that hit a usage limit.
+- Do: `task_cancel` the waiting ones and give the work to another provider, or do it yourself. They start by themselves after the
+  reset. Another model of the same sign-in is worth one try when several accounts are behind it: started after two minutes, it works.
+- Open: T3 can hold a whole sign-in although only one of the accounts behind it is empty, and says nothing itself (issue 276).
+
+**A delegate that failed on a usage limit starts again hours later**
+- See: T3 sends it "Continue where you left off." after the reset, also when somebody else did the work meanwhile.
+- Check: `box paused` shows what restarts by itself and when; `box status` counts them.
+- Do: `box paused cancel ID` (its thread or task id). `task_cancel` right when you give the work to somebody else is enough too: treehouse
+  calls the restart off within 10 minutes, also when an identical task finished it or the parent thread is archived. If it only looks taken
+  over, it is shown and left alone. Runs already: `task_cancel` with its task id. To go on when T3 plans nothing: `box paused resume ID`.
+- Open: a reset within those 10 minutes can be faster. On a machine that doesn't answer it is called off once it does.
 
 **A machine still runs an old version of treehouse**
 - See: a fix is released, but this machine behaves as before.

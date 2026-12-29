@@ -4,6 +4,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(__file__))
 import sbtestenv  # noqa: E402,F401
@@ -97,6 +98,15 @@ class Classify(unittest.TestCase):
                                  capture_output=True, text=True, timeout=60)
         self.assertEqual(got.stdout, "moved: run --anywhere -- python3 -m unittest x\n", got.stderr)
 
+    def test_heavy_passes_only_local_ranking_hints(self):
+        import subprocess
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        env = dict(os.environ, TREEHOUSE_CHECKQ="off", TREEHOUSE_HEAVY_PLAIN="1", TREEHOUSE_HEAVY_HERE="1")
+        run = [root + "/bin/sharedbox-heavy", "--frees", "17", "--priority", "urgent", "--", "sh", "-c",
+               'echo "$TREEHOUSE_FREES $TREEHOUSE_PRIORITY"']
+        got = subprocess.run(run, env=env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(got.stdout, "17 urgent\n", got.stderr)
+
     def test_heavys_mark_is_for_one_process(self):
         """Chromium's crash handlers inherit the environment and detach: 22 of them once stood in line on an idle machine."""
         env = {"TREEHOUSE_CHECKQ": "job:41"}
@@ -106,37 +116,83 @@ class Classify(unittest.TestCase):
         self.assertEqual(q.classify(["pytest"], env, 42), "pytest")      # what is a check by itself still is one
 
     def test_a_heavy_job_is_named_after_its_command(self):
-        argv = ["python3", "-I", "/x/sbcheckq.py", "turn", "systemd-run", "--", "/bin/bash", "-c", 'exec "$@"', "heavy", "/usr/bin/npx", "tsc"]
+        argv = ["python3", "-I", "/x/sharedbox-heavy-run", "7G", "/bin/bash", "-c", 'exec "$@"', "heavy", "/usr/bin/npx", "tsc"]
         self.assertEqual(q.classify(argv, {"TREEHOUSE_CHECKQ": "job:41"}, 41), "heavy npx")
 
     def turn(self, snaps, ppid=1):
-        """(did it get its turn, how often it looked) with the queue's state file saying each of `snaps`, the last one for good."""
-        looks = []
+        """What wait_turn says when the queue's state file reads as each of `snaps`, one a second, the last one for good
+        (its queue goes on writing while it has no "ts")."""
+        now = [1000.0]
 
         def read():
-            looks.append(1)
-            snap = snaps[min(len(looks), len(snaps)) - 1]
-            return snap and {"slots": 4, "ts": time.time(), **snap}
-        got = q.wait_turn(41, read, lambda p: {"ppid": ppid if p == 41 else 1}, lambda s: None)
-        return got, len(looks)
+            snap = snaps[min(int(now[0]) - 1000, len(snaps) - 1)]
+            return snap and {"slots": 4, "ts": int(now[0]), **snap}
 
-    def test_heavy_waits_for_its_turn_before_it_connects_to_systemd(self):
+        def pause(s):
+            now[0] += 1
+        got = q.wait_turn(41, read, lambda p: {"ppid": ppid if p == 41 else 1}, pause, lambda: now[0])
+        return got, int(now[0]) - 1000
+
+    def test_heavy_waits_for_its_turn(self):
         mine, other = {"pid": 41}, {"pid": 7}
-        self.assertEqual(self.turn([{"running": [other]}, {"running": [other], "waiting": [mine]}, {"running": [mine]}]), (True, 3))
-        self.assertEqual(self.turn([{"running": [other]}]), (False, q.TURN_LOOKS))      # never listed: it goes on
-        self.assertEqual(self.turn([{"running": [other]}], ppid=7), (True, 1))          # part of a check that runs
-        for off in (None, {"slots": 0}, {"ts": 5}):                                     # no queue here, or a dead one
-            self.assertEqual(self.turn([off]), (False, 1))
+        line = {"running": [other], "waiting": [mine]}
+        self.assertEqual(self.turn([{"running": [other]}, line, {"running": [mine]}]), ("run", 2))
+        self.assertEqual(self.turn([line] * 500 + [{"running": [mine]}]), ("run", 500))     # something else continued it: it stays in line
+        self.assertEqual(self.turn([{"running": [other]}], ppid=7), ("run", 0))             # part of a check that runs
+        for off in (None, {"slots": 0}, {"ts": 5}):                                         # no queue here, or a dead one
+            self.assertEqual(self.turn([off]), ("none", 0))
+        self.assertEqual(self.turn([{"running": [other]}])[0], "unlisted")
 
-    def test_turn_becomes_the_command(self):
-        import subprocess
-        import sys
-        run = [sys.executable, "-I", q.__file__, "turn"]
-        r = subprocess.run([*run, "sh", "-c", "grep SigIgn /proc/self/status; exit 3"], capture_output=True, text=True, timeout=60,
-                           env={**os.environ, "TREEHOUSE_CHECKQ": "off"})
-        self.assertEqual(r.returncode, 3, r.stderr)
-        self.assertFalse(int(r.stdout.split()[1], 16) & 1 << 12, "SIGPIPE is ignored")
-        self.assertEqual(subprocess.run([*run, "/no/such"], capture_output=True, timeout=60).returncode, 127)
+    def test_a_slow_queue_is_not_a_missing_one(self):
+        """It gave up after 1.5 s, and a queue that was late then paused systemd-run after all."""
+        slow = [{"running": [], "ts": 1000}] * 20
+        self.assertEqual(self.turn([*slow, {"running": [], "waiting": [{"pid": 41}]}, {"running": [{"pid": 41}]}]), ("run", 21))
+        self.assertEqual(self.turn([{"running": [], "ts": 1000}]), ("none", q.TURN_STALE + 1))
+
+    def test_the_queue_never_pauses_systemd_run(self):
+        """Paused with its connection to systemd open, it came back to a closed one and the job never ran."""
+        env, rest = {"TREEHOUSE_CHECKQ": "job:41"}, ["/x/sharedbox-heavy-run", "7G", "/bin/bash", "-c", 'exec "$@"', "heavy", "cargo", "build"]
+        self.assertIsNone(q.classify(["systemd-run", "--user", "--scope", "--", *rest], env, 41))
+        self.assertEqual(q.classify(["python3", "-I", *rest], env, 41), "heavy cargo")
+        self.assertEqual(q.classify(rest[2:], env, 41), "heavy cargo")      # without the program behind the job
+
+    def test_a_heavy_job_that_started_something_is_past_its_turn(self):
+        argv = ["python3", "-I", "/x/sharedbox-heavy-run", "7G", "pytest"]
+        with tempfile.TemporaryDirectory() as proc:
+            os.makedirs(proc + "/41/task/41")
+            for kids, want in (("", True), ("99 ", False)):
+                with open(proc + "/41/task/41/children", "w") as f:
+                    f.write(kids)
+                self.assertEqual(q.before_turn(41, argv, proc), want)
+            self.assertFalse(q.before_turn(42, argv, proc))
+            self.assertFalse(q.before_turn(41, ["pytest"], proc))
+
+    def test_a_heavy_job_starts_nothing_before_its_turn(self):
+        import importlib.machinery
+        import importlib.util
+        path = os.path.join(os.path.dirname(q.__file__), "sharedbox-heavy-run")
+        loader = importlib.machinery.SourceFileLoader("heavy_run_turn", path)
+        run = importlib.util.module_from_spec(importlib.util.spec_from_loader("heavy_run_turn", loader))
+        loader.exec_module(run)
+        asked = []
+        with mock.patch.object(q, "wait_turn", asked.append), mock.patch.object(run.os, "getuid", lambda: 1000), \
+                mock.patch.object(run.signal, "signal"), mock.patch.dict(os.environ, TREEHOUSE_CHECKQ="off"):
+            run.my_turn()
+            os.environ["TREEHOUSE_CHECKQ"] = "job:1"        # the mark of the job this one is a part of
+            run.my_turn()
+            self.assertEqual(asked, [])
+            os.environ["TREEHOUSE_CHECKQ"] = f"job:{os.getpid()}"
+            run.my_turn()
+            self.assertEqual(asked, [os.getpid()])
+            # a queue started again meanwhile doesn't know it: it starts once more to be counted, and only once
+            with mock.patch.object(q, "wait_turn", lambda pid: "unlisted"), \
+                    mock.patch.object(run.os, "execv", side_effect=InterruptedError) as again:
+                with self.assertRaises(InterruptedError):
+                    run.my_turn()
+                self.assertEqual(again.call_args.args[0], os.path.realpath(path))
+                run.my_turn()
+                again.assert_called_once()
+                self.assertNotIn("TREEHOUSE_TURN_AGAIN", os.environ)
 
     def test_slots(self):
         self.assertEqual(q.slots({}, 8), 4)
@@ -189,7 +245,72 @@ class QueueOrder(unittest.TestCase):
         Q = q.Queue(1)
         Q.add(1, 1000, "vitest", 0)
         snap = Q.snapshot(3)
-        self.assertEqual(snap["running"], [{"pid": 1, "uid": 1000, "what": "vitest", "for_s": 3}])
+        self.assertEqual(snap["running"], 1)
+        self.assertNotIn("vitest", str(snap))
+        self.assertNotIn("1000", str(snap))
+
+
+class ScheduledChecks(unittest.TestCase):
+    def test_cold_burst_and_lone_account_borrowing(self):
+        for mode in ("off", "report", "on"):
+            queue = q.Queue(12, mode=mode, headroom=True)
+            for pid in range(24):
+                self.assertEqual(queue.add(pid, 1, "batch", 0), "run" if pid < 12 else "wait")
+            for pid in range(24, 27):
+                self.assertEqual(queue.add(pid, pid, "terminal", 1, interactive=True), "wait")
+            for pid in range(12):
+                queue.gone(pid, 60)
+            for pid in range(24, 27):
+                self.assertEqual(queue.running[pid]["waited"], 59)
+                queue.gone(pid, 62)
+            for pid in range(12, 24):
+                self.assertEqual(queue.running[pid]["since"], 60 if pid < 21 else 62)
+                queue.gone(pid, queue.running[pid]["since"] + 60)
+            self.assertFalse(queue.running or queue.waiting)
+
+    def test_four_busy_accounts_get_equal_slots_at_each_refill(self):
+        queue = q.Queue(12, mode="on")
+        for uid in range(4):
+            for pid in range(uid * 24, uid * 24 + 24):
+                queue.add(pid, uid, "check", 0)
+        for now in range(10, 80, 10):
+            for pid in list(queue.running):
+                queue.gone(pid, now)
+            accounts = [r["uid"] for r in queue.running.values()]
+            # The first account borrowed 12 slots at time zero and drains three rounds earlier.
+            want = [3] * 4 if now <= 40 else [0, 4, 4, 4]
+            self.assertEqual([accounts.count(uid) for uid in range(4)], want)
+
+    def test_overnight_batch_ages_under_continuous_interactive_arrivals(self):
+        queue = q.Queue(2, mode="on")
+        queue.add(1, 1, "batch", 0)
+        queue.add(2, 1, "batch", 0)
+        queue.add(3, 1, "build", 1, 2)
+        running = 2
+        for now in range(2, 122):
+            queue.add(10 + now, 2 + now % 4, "terminal", now, interactive=True)
+            admitted = queue.gone(running, now)
+            if not admitted:
+                break
+            running, = admitted
+        self.assertEqual(now, 121)
+        self.assertEqual(queue.gone(1, 122), [3])
+        self.assertEqual(queue.used(122), 2)
+        self.assertTrue(queue.gone(3, 132))
+
+    def test_demand_and_expected_duration_are_both_needed_for_grace(self):
+        for duration in (2, 15):
+            queue = q.Queue(2, mode="on", headroom=True)
+            queue.add(1, 1, "batch", 0)
+            queue.add(2, 2, "terminal", duration - 1, interactive=True)
+            queue.gone(2, duration)
+            queue.gone(1, duration)
+            queue.add(3, 1, "batch", duration)
+            verdict = queue.add(4, 1, "batch", duration)
+            self.assertEqual(verdict, "wait" if duration == 15 else "run")
+            if verdict == "wait":
+                queue.add(5, 2, "terminal", duration + 0.1, interactive=True)
+                self.assertEqual(queue.admit(duration + 0.1), [5])
 
 
 class Weights(unittest.TestCase):
@@ -211,7 +332,7 @@ class Weights(unittest.TestCase):
         self.assertEqual(self.w("cargo build", 8, 0), 1)            # queue off
 
     def test_heavy_weighs_what_it_runs(self):
-        argv = ["systemd-run", "--user", "-p", "MemoryMax=8G", "--", "/bin/bash", "-c", 'exec "$@"', "heavy"]
+        argv = ["python3", "-I", "/x/sharedbox-heavy-run", "8G", "/bin/bash", "-c", 'exec "$@"', "heavy"]
         what = q.classify(argv, {"TREEHOUSE_CHECKQ": "job"})
         self.assertEqual(q.weight(argv + ["cargo", "build"], what, 8, 4), 2)
         self.assertEqual(q.weight(argv + ["python3", "x.py"], what, 8, 4), 1)
@@ -285,6 +406,19 @@ class ProcReaders(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def test_foreground_requires_a_login_scope_and_the_terminal(self):
+        def context(group=8, tty=34, scope="session-3.scope"):
+            with open(f"{self.proc}/42/stat", "w") as f:
+                f.write(f"42 (a) b) R 1 8 8 {tty} {group} " + "0 " * 13 + "1000")
+            with open(f"{self.proc}/42/cgroup", "w") as f:
+                f.write(f"0::/user.slice/user-1002.slice/{scope}\n")
+            return q.session(42, 1002, self.proc)
+        self.assertEqual(context(), (1000, True))
+        self.assertEqual(context(group=9), (1000, False))
+        self.assertEqual(context(tty=0), (1000, False))
+        self.assertEqual(context(scope="user@1002.service/session-3.scope"), (1000, False))
+        self.assertEqual(q.session(99, 1002, self.proc), (None, False))
+
     def test_readers(self):
         self.assertEqual(q.read_argv(42, self.proc), ["node", "/x/node_modules/.bin/vitest", "run"])
         self.assertEqual(q.read_env(42, proc=self.proc), {"TREEHOUSE_CHECKQ": "job"})
@@ -306,6 +440,118 @@ class DaemonResume(unittest.TestCase):
         d = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
         loader.exec_module(d)
         return d, d.Daemon.__new__(d.Daemon)
+
+    def test_default_and_machine_settings(self):
+        d, _ = self.daemon()
+        with mock.patch.object(d, "nix_builders", return_value=set()):
+            for cfg, want in (({}, "report"), ({"CHECK_FAIR": "off"}, "off"), ({"CHECK_FAIR": "on"}, "on")):
+                with mock.patch.object(d.sb, "load_config", return_value={**d.sb.DEFAULTS, **cfg}):
+                    self.assertEqual(d.Daemon().queue.mode, want)
+
+    def test_new_launch_only_and_descendants_share_one_charge(self):
+        d, daemon = self.daemon()
+        daemon.queue = q.Queue(1, mode="on")
+        daemon.queue.add(1, 1001, "check", 0)
+        daemon.observe, daemon.only_test = False, False
+        daemon.builders, daemon.ncpu, daemon.hz = set(), 4, 100
+        daemon.peers_line, daemon.peers_at = "", 0
+        env = {"TREEHOUSE_PRIORITY": "urgent", "TREEHOUSE_FREES": "999", "INTERACTIVE": "1"}
+
+        def status(pid):
+            return {"uid": 1001, "ppid": 2 if pid == 3 else 1, "pending": 0}
+        with mock.patch.object(q, "read_status", side_effect=status), mock.patch.object(q, "read_env", return_value=env), \
+                mock.patch.object(q, "read_argv", return_value=["pytest"]) as argv, \
+                mock.patch.object(q, "in_container", return_value=False), mock.patch.object(d, "log"), \
+                mock.patch.object(q, "session", return_value=(999, False)) as session, \
+                mock.patch.object(d.time, "clock_gettime", return_value=10), mock.patch.object(d.os, "kill") as kill, \
+                mock.patch.object(daemon, "write_state"), mock.patch.object(d, "tell") as tell:
+            daemon.on_exec(2, 10)
+            self.assertIn("slots", tell.call_args.args[1])
+            self.assertFalse(daemon.queue.waiting[2]["interactive"])
+            self.assertEqual(daemon.queue.waiting[2]["frees"], q.fair.MAX_FREES)
+            daemon.on_exec(3, 10)
+            self.assertFalse(daemon.queue.tracked(3))
+            session.return_value = (1, False)
+            daemon.on_exec(4, 10)  # missed a long-running job
+            self.assertIn(4, daemon.queue.running)
+            session.return_value = (999, False)
+            argv.return_value = ["systemd-run"]
+            env["TREEHOUSE_CHECKQ"] = "job:5"
+            daemon.on_exec(5, 10)
+            self.assertFalse(daemon.queue.tracked(5))       # systemd-run is left alone, what it becomes is the check
+            kill.assert_called_once_with(2, d.signal.SIGSTOP)
+            session.return_value = (1, False)               # found late: only safe to pause while it still waits for its turn
+            argv.return_value = ["python3", "-I", "/x/sharedbox-heavy-run", "7G", "pytest"]
+            for pid, waits in ((5, True), (6, False)):
+                env["TREEHOUSE_CHECKQ"] = f"job:{pid}"
+                with mock.patch.object(q, "before_turn", return_value=waits):
+                    daemon.on_exec(pid, 10)
+                self.assertEqual(pid in daemon.queue.waiting, waits)
+            daemon.queue.waiting.pop(5)
+            daemon.release_all()
+            self.assertEqual(kill.call_args.args, (2, d.signal.SIGCONT))
+
+    def test_private_turn_and_public_summary(self):
+        d, _ = self.daemon()
+        uid = os.getuid()
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(d, "nix_builders", return_value=set()), \
+                mock.patch.object(q, "STATE", tmp + "/state"), mock.patch.object(d, "STATE", tmp + "/state"), \
+                mock.patch.object(d.os, "fchown") as owner, mock.patch.object(d, "log") as log:
+            daemon = d.Daemon()
+            queue = daemon.queue
+            queue.slots = 1
+            queue.add(40, uid, "private", 0)
+            queue.add(41, uid, "private", 1)
+            queue.add(42, uid + 1, "another", 2, interactive=True)
+            daemon.write_state(3)
+            self.assertEqual(q.my_state()["running"], [{"pid": 40}])
+            self.assertEqual([r["pid"] for r in q.my_state()["waiting"]], [41])
+            self.assertTrue(q.wait_turn(40))
+            self.assertEqual(owner.call_args.args[1:], (uid + 1, -1))
+            self.assertEqual(os.stat(q.STATE).st_mode & 0o777, 0o600)
+            self.assertEqual(os.stat(f"{q.STATE}.users/{uid}").st_mode & 0o777, 0o400)
+            self.assertEqual(q.read_state()["waiting"], 2)
+            self.assertEqual(q.checks_summary(q.read_state()), {"slots": 1, "holding": 1, "waiting": 2})
+            self.assertEqual(queue.gone(40, 4), [41])
+            daemon.write_state(4)
+            public = q.read_state()
+            self.assertIn("change 1 of 1", q.summary(public, time.time()))
+            self.assertIn("foreground", str(log.call_args))
+            with mock.patch("builtins.print") as output:
+                self.assertEqual(q.main(["summary", "--json"]), 0)
+                self.assertIn('"mine": []', output.call_args.args[0])
+                self.assertNotIn('"pid"', output.call_args.args[0])
+            for value in ("private", "another", "what", "uid", "pid"):
+                self.assertNotIn(value, str(public))
+                self.assertNotIn(value, str(log.call_args))
+            self.assertNotIn("private", str(q.read_state(q.STATE)))
+            queue.gone(41, 5)
+            daemon.write_state(5)
+            self.assertFalse(os.path.exists(f"{q.STATE}.users/{uid}"))
+
+    def test_recovery_accepts_legacy_state_and_checks_new_start_times(self):
+        d, daemon = self.daemon()
+        snap = {"waiting": [{"pid": 3, "uid": 1000}, {"pid": 4, "uid": 1000, "born": 99},
+                            {"pid": 5, "uid": 1000, "born": 42}, {"pid": 6, "uid": 1001}]}
+        with mock.patch.object(q, "read_state", return_value=snap), mock.patch.object(d, "log"), \
+                mock.patch.object(q, "read_status", return_value={"state": "T", "uid": 1000}), \
+                mock.patch.object(q, "session", return_value=(42, False)), mock.patch.object(d.os, "kill") as kill:
+            daemon.recover()
+        self.assertEqual(kill.call_args_list, [mock.call(p, d.signal.SIGCONT) for p in (3, 5)])
+
+    def test_tick_releases_a_cancelled_check_immediately(self):
+        d, daemon = self.daemon()
+        daemon.queue = q.Queue(1, mode="on")
+        daemon.queue.add(10, 1, "batch", 0)
+        daemon.queue.add(11, 1, "batch", 1)
+        daemon.wrote = daemon.measured = 1
+        with mock.patch.object(d.os, "kill") as kill, mock.patch.object(d.os.path, "exists", return_value=True), \
+                mock.patch.object(d, "log"), mock.patch.object(daemon, "write_state") as write, \
+                mock.patch.object(q, "read_status", return_value={"pending": 1 << (d.signal.SIGTERM - 1)}):
+            daemon.tick(2)
+        kill.assert_called_once_with(11, d.signal.SIGCONT)
+        write.assert_called_once_with(2)
+        self.assertFalse(daemon.queue.waiting)
 
     def test_a_slot_freed_by_a_vanished_process_continues_the_next_one(self):
         """gone() admits waiters (still stopped): the daemon must continue them, or a check hangs for good."""
@@ -335,6 +581,7 @@ class DaemonResume(unittest.TestCase):
         daemon.queue.add(1, 1000, "vitest", 0)
         daemon.queue.add(2, 2000, "pytest", 1)
         daemon.wrote = daemon.measured = 10
+        daemon.write_state = mock.Mock()
         sent = []
         with mock.patch.object(d.os, "kill", lambda pid, sig: sent.append((pid, sig))), \
                 mock.patch.object(d.os.path, "exists", lambda p: p != "/proc/1"), \
@@ -366,6 +613,53 @@ class Moving(unittest.TestCase):
         self.assertEqual(q.checks_summary({"ts": 90, "slots": 4, "holding": 3, "waiting": [{}, {}]}, 100),
                          {"slots": 4, "holding": 3, "waiting": 2})
         self.assertIsNone(q.checks_summary({"ts": 10, "slots": 4}, 100))
+
+    def test_overflow_requires_healthy_recent_room_and_a_faster_copy(self):
+        import sbmulti
+        argv = ["cargo", "check"]
+        local = {"name": "birchbox", "ok": True, "score": 0}
+        peer = {"name": "oakbox", "ok": True, "score": 6}
+        def best(data, ok=True, seconds=4):
+            return q.overflow_peer(argv, [local, dict(peer, ok=ok, data=data)], "birchbox", {"oakbox": seconds}, 5)
+        good = {"ncpu": 12, "checks": {"slots": 6, "holding": 3, "waiting": 0}}
+        self.assertEqual(best(good), "oakbox")
+        self.assertFalse(best(good, ok=False))
+        self.assertFalse(best(None))
+        self.assertFalse(best(good, seconds=5))
+        self.assertFalse(best(dict(good, maintenance=True)))
+        self.assertFalse(best(dict(good, checks=dict(good["checks"], holding=4))))
+        self.assertFalse(best(dict(good, checks=dict(good["checks"], waiting=1))))
+        for ts in (1, 101):
+            stale = q.checks_summary({"ts": ts, "slots": 8}, 100)
+            self.assertFalse(best(sbmulti.clean_box(dict(good, v=1, checks=stale))))
+
+    def test_overflow_before_a_wide_job_and_legacy_fallback(self):
+        import sbroute
+        queue = q.Queue(4, mode="on")
+        for pid in range(3):
+            queue.add(pid, 1, "check", 0)
+        self.assertEqual(queue.next_free(2), 0)
+        queue.gone(0, 30)
+        queue.gone(1, 30)
+        queue.gone(2, 30)
+        for pid in range(3):
+            queue.add(pid, 1, "check", 31)
+        snap = dict(queue.snapshot(32), ts=100)
+        self.assertEqual(snap["next_s"], 29)
+        rows = [{"name": "birchbox", "score": 1, "ok": True}, {"name": "oakbox", "ok": True, "score": 4,
+                 "data": {"ncpu": 4, "checks": {"slots": 2, "holding": 1, "waiting": 0}}}]
+        rec = {"machines": {"oakbox": {"at": 99, "s": 10, "clean": True, "around": []}}, "here": [15]}
+        with mock.patch.dict(os.environ, TREEHOUSE_ROUTE="auto"), mock.patch.object(os, "cpu_count", return_value=8), \
+                mock.patch.object(sbroute, "Job") as job, mock.patch.object(sbroute, "Memory") as mem, \
+                mock.patch.object(sbroute, "surroundings", return_value=[]), mock.patch.object(time, "time", return_value=101), \
+                mock.patch.object(sbroute, "rooms", return_value=(rows, "birchbox")):
+            job.return_value.kind = "pure"
+            job.return_value.stay.return_value = ""
+            mem.return_value.command.return_value = rec
+            self.assertEqual(q.overflow(["cargo", "check"], snap, 100), "oakbox")
+            self.assertFalse(q.overflow(["cargo", "build"], snap, 100))
+            self.assertEqual(q.overflow(["cargo", "check"], dict(snap, holding=4, mode="report"), 100), "--anywhere")
+            self.assertFalse(q.overflow(["cargo", "check"], dict(snap, next_s=10), 100))
 
     def test_score_and_prep(self):
         import sbmulti
