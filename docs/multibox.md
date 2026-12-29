@@ -259,9 +259,13 @@ Mirroring (a)'s *result* (same UID, groups, limits, port block) with (d)'s *tran
   that sends it is told "already used", saves nothing, and takes a newer file at its next request without a restart. All
   copies end at the same moment, so without help busy machines renew in the same few minutes. What treehouse does, and
   whenever one of these isn't certain it does nothing and Codex renews by itself:
-  - Who gets it: only machines whose group is certain. A group from before an upgrade may be known only to the machine that
-    joined it, so until every linked machine answered once (or somebody chose with `--share-with`), nothing is copied. A
-    machine with another account keeps it: sign out there to make way for the group's.
+  - Who gets it: only machines of the same group. Up to 3.1 a machine's own group was named after it, and only a machine that
+    joined it knows. So when birchbox and ashbox both say that they share with everyone, a third one's answer can still
+    change that: it may be in a private group with one of them. One answer is enough for good, also from a machine that is
+    off now. While one never answered, two machines go on exchanging a sign-in they already share (one has a copy of what
+    the other has or had, or both come from the same sign-in); only a machine without one, or signed in there by itself, waits.
+    `box login codex --machines` says for whom, and `box login codex --share-with all --on MACHINE` settles it by choice.
+  - A machine with another account keeps it: sign out there to make way for the group's.
   - Newer means issued later by ChatGPT, as the token itself says; never by a machine's clock or a file's date. Equal or
     unknown: nothing is replaced. An older treehouse can't say, so it only gets one when it has none, or has one this
     machine had before.
@@ -271,7 +275,8 @@ Mirroring (a)'s *result* (same UID, groups, limits, port block) with (d)'s *tran
   - The renewal is a systemd unit of the account. Nobody's time limit ends it, and Codex is never killed: it may be saving.
   - At once: another unit notices that `auth.json` changed and copies it to the group. The tick still does that too.
   - A group change, a sign-out and a renewal wait for each other, up to the last delivery. Leaving the group first makes
-    sure that another machine has the newest copy; if none can be reached, it says so and changes nothing.
+    sure that another machine has this very copy or a later one, then compares the file again with Codex's own lock held and
+    removes it before letting go; if none can be reached, it says so and changes nothing.
   - With an old copy (a machine that slept): `codex` starts through treehouse's launcher, which compares the time with
     `~/.sharedbox/codex-due`. With less than 10 minutes left the group's newer one gets 2 seconds to arrive (3 at most in
     all). It is never renewed then: Codex does that itself as it starts.
@@ -282,7 +287,8 @@ Mirroring (a)'s *result* (same UID, groups, limits, port block) with (d)'s *tran
     one machine only: `box login codex --logout`.
   - What stays possible: two machines whose copies run out while they can't reach each other, or that start Codex in the same
     moment then, both renew, and one is refused until the other's arrives. A machine that leaves a group keeps its copy until it signs out; whichever
-    of the two renews first ends the other's. A Codex that crashes between renewing and saving loses the sign-in.
+    of the two renews first ends the other's. A Codex that crashes between renewing and saving loses the sign-in. Codex doesn't show that it is renewing: signing out in those
+    seconds loses the renewed one for the group.
 - A machine that isn't signed in yet: `box boxes setup` lists what's missing, and `box login claude --on
   oakbox` runs the same device login the dashboard uses over the user's SSH and prints the link (for Claude it
   takes the code back with `--code`). The human clicks a link; the agent does the rest.

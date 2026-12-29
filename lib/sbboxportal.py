@@ -738,7 +738,8 @@ def cmd_login(a):
         groups = account_groups(a.key) if a.key and len(sb.boxes(CFG)) > 1 else {}
         if a.json:
             print(json.dumps({"ok": True, "logins": rows,
-                              "machines": {m: {"group": v["group"], "signed_in": v["signed_in"], "state": v.get("state")}
+                              "machines": {m: {"group": v["group"], "signed_in": v["signed_in"], "state": v.get("state"),
+                                               "waits_for": v.get("waits") or []}
                                            for m, v in groups.items()}}))
         else:
             for k, r in rows.items():
@@ -755,6 +756,12 @@ def cmd_login(a):
                     print(f"  {g or 'shared'}: " + ", ".join(
                         m + (" (saved, not verified)" if groups[m].get("state") == "saved" else
                              "" if groups[m]["signed_in"] else " (not signed in)") for m in ms))
+                for m, v in sorted(groups.items()):
+                    if v.get("waits"):
+                        w = ", ".join(v["waits"])
+                        print(f"Waiting for {w} (never answered since the update): only {'it knows' if len(v['waits']) == 1 else 'they know'} "
+                              f"whether an older private group goes on with {m}. Until then {m} exchanges only the sign-in it already shares.\n"
+                              f"  Turn {w} on, or let {m} share with all: box login {a.key} --share-with all --on {m}")
                 print(f"Move one: box login {a.key} --share-with all|none|MACHINE [--on MACHINE]")
             print("Linked machines share AI subscriptions by default. For a private sign-in: box login KEY --share-with none --on MACHINE")
         return

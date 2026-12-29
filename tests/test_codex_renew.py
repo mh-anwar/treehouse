@@ -337,6 +337,92 @@ class Renewing(Fleet):
         self.birch.up = False
         self.assertTrue(self.ash.box.portal_logout("codex")["ok"])   # birchbox has it since
 
+    def test_a_renewal_saved_in_the_last_moment_is_handed_over_too(self):
+        for way, now in (("out", 0), ("move", 0), ("out", int(time.time()))):    # the last: issued in the same second as the old one
+            with self.subTest(way=way, now=now):
+                self.setUp()
+                self.ready(sign_in("rt-0", 0 if now else DAY))
+                real, left = self.ash.box._codex_file, [1]
+
+                def saving():
+                    if left and self.ash.rt:                 # Codex got its lock first
+                        left.clear()
+                        self.ash.renew()
+                    return real()
+                clock = mock.patch.object(time, "time", return_value=now) if now else contextlib.nullcontext()
+                with mock.patch.object(self.ash.box, "_codex_file", saving), clock:
+                    if way == "out":
+                        said = self.ash.box.portal_logout("codex").get("error")
+                    else:
+                        said = self.ash.box.set_account_group("codex", "work")
+                if said:
+                    self.assertEqual(self.ash.rt, "rt-1")    # it can't be told apart from the old one: kept
+                else:
+                    self.assertEqual((self.birch.rt, self.oak.rt), ("rt-1", "rt-1"))
+
+    def test_codex_cannot_save_between_the_last_look_and_the_removal(self):
+        self.ready(sign_in("rt-0", DAY))
+        import fcntl
+        real, seen = self.ash.box._set_account_group, []
+
+        def leaving(key, g):
+            with open(self.ash.box.CODEX_AUTH + ".lock") as f:
+                try:
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    seen.append("free")
+                except BlockingIOError:
+                    seen.append("held")
+            return real(key, g)
+        with mock.patch.object(self.ash.box, "_set_account_group", leaving):
+            self.assertTrue(self.ash.box.portal_logout("codex")["ok"])
+        self.assertEqual((seen, self.ash.rt), (["held"], ""))
+
+    def test_a_third_machine_that_never_answered_holds_up_only_what_depends_on_it(self):
+        self.all_have(sign_in("rt-0", DAY))
+        self.oak.up = False
+        for m in (self.ash, self.birch):
+            m.box.account_tick()
+        self.ash.renew()
+        self.ash.box.codex_changed()
+        self.assertEqual((self.ash.rt, self.birch.rt), ("rt-1", "rt-1"))     # they shared it already
+        self.birch.write(sign_in("rt-2", -5))
+        self.birch.box.codex_changed()
+        self.assertEqual((self.ash.rt, self.birch.rt), ("rt-2", "rt-2"))
+        self.birch.write(sign_in("rt-x", 60))                # the same account, but signed in there by itself
+        os.unlink(self.birch.box.CODEX_NOTES)
+        self.net.put.clear()
+        self.ash.write(sign_in("rt-y"))
+        os.unlink(self.ash.box.CODEX_NOTES)
+        self.ash.box.codex_changed()
+        self.assertEqual(self.net.put, [])                   # oakbox may be in a private group with one of them
+        self.assertEqual(self.ash.box.account_groups("codex")["birchbox"]["waits"], ["oakbox"])
+        self.assertEqual(self.ash.box.account_groups("codex")["ashbox"]["waits"], ["oakbox"])
+        self.oak.up = True
+        for m in (self.birch, self.ash):
+            m.box.account_tick()
+            m.box.codex_changed()
+        self.assertEqual(self.birch.rt, "rt-y")
+        self.assertEqual(self.ash.box.account_groups("codex")["birchbox"]["waits"], [])
+
+    def test_a_new_machine_needs_only_what_was_heard_before(self):
+        self.ready(sign_in("rt-0", DAY))
+        self.oak.up = False
+        for f in (self.birch.box.CODEX_AUTH, self.birch.box.CODEX_NOTES, self.birch.box.ACCOUNTS_CONF):
+            os.unlink(f)                                     # as set up just now; oakbox is off since before
+        self.ash.box.codex_changed()
+        self.assertEqual(self.birch.rt, "rt-0")
+
+    def test_the_same_login_counts_when_nothing_was_noted_yet(self):
+        def login(rt, ago):
+            d = json.loads(sign_in(rt, ago))
+            d["tokens"]["login_owner_id"] = "one"
+            return json.dumps(d)
+        self.birch.write(login("rt-0", DAY))
+        self.ash.write(login("rt-1", 60))                    # renewed right after the update, before its first tick
+        self.oak.up = False
+        self.ash.box.codex_changed()
+        self.assertEqual(self.birch.rt, "rt-1")
+
     def test_clocks_that_are_off_change_nothing(self):
         self.all_have(sign_in("rt-0", 3600))
         good = sign_in("rt-1", 60, clock=-7200)              # renewed by a machine two hours behind
