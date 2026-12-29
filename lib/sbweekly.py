@@ -432,24 +432,24 @@ def _native(home, name, args, rel, dry, reason, est_bytes=0):
     exe, path = sbclean._tool(home, name)
     if not exe or not sbclean._is_real_dir(d) or safe_target(d, home):
         return []
-    if dry:  # uv and pnpm can't say beforehand what a prune frees ("unknown"); a full clean frees the folder's size
+    if dry:  # uv and pnpm can't say beforehand what a prune frees ("unknown"); a full clean frees est_bytes
         return [{"path": f"{name} {' '.join(args)}", "bytes": est_bytes, "reason": reason, "est": 1,
                  **({} if est_bytes else {"unknown": 1})}]
-    before = sbclean.tree_size(d)
+    before = sbclean.freeable_size(d)
     try:
         subprocess.run([exe, *args], cwd=home, env={**os.environ, "PATH": path, "UV_LOCK_TIMEOUT": "30"},
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                        timeout=900, check=False)
     except (OSError, subprocess.TimeoutExpired) as e:
         return [{"path": f"{name} {' '.join(args)}", "bytes": 0, "reason": reason, "error": str(e)[:200]}]
-    return [{"path": f"{name} {' '.join(args)}", "bytes": max(0, before - sbclean.tree_size(d)), "reason": reason}]
+    return [{"path": f"{name} {' '.join(args)}", "bytes": max(0, before - sbclean.freeable_size(d)), "reason": reason}]
 
 
 def native_pruners(home, plan, running, dry):
     rows = []
     uv = os.path.join(home, UV_DIR)
     if "uv" not in running and sbclean._is_real_dir(uv):
-        size = sbclean.tree_size(uv)
+        size = sbclean.freeable_size(uv)  # what projects share stays on the disk, and new installs link to it
         if size > float(plan.get("uv_clean_gb", 10)) * (1 << 30):
             rows += _native(home, "uv", ["cache", "clean"], UV_DIR, dry, "uv cache (over the size cap)", size)
         else:

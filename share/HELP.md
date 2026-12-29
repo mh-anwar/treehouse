@@ -51,7 +51,7 @@ Never ask for passwords or tokens in chat.
 @@ clean
 A safe cleanup runs {clean_when}, in every account, while no agent of that account is mid-turn (a busy
 account is retried a few hours later). It only clears what rebuilds itself:
-- uv cache (`uv cache prune`; cleared when over this machine's cap), npm `_cacache`, Go build cache, sccache, pip and
+- uv cache (`uv cache prune`; cleared when that frees more than this machine's cap), npm `_cacache`, Go build cache, sccache, pip and
   node-gyp caches, Chrome caches and headless Chrome leftovers older than a day, `pnpm store prune`
 - old Playwright builds (the newest of each browser stays)
 - your Docker daemon (only if it's running): build cache unused for 7 days, untagged images, images built over 30

@@ -65,6 +65,25 @@ class Home(unittest.TestCase):
     def picked(self, **kw):
         return {os.path.relpath(p, self.home) for p, _ in sbweekly.select_targets(self.home, **kw)}
 
+    def test_uv_cache_shared_with_projects_is_pruned_not_cleared(self):
+        """Clearing the cache frees nothing of a file that a project's .venv still links to."""
+        uv = os.path.join(self.home, ".cache/uv")
+        shutil.rmtree(uv)
+        big = os.path.join(uv, "archive-v0/pkg/lib.so")
+        touch(big, "x" * (3 << 20))
+        plan = {"uv_clean_gb": 2 / 1024}
+
+        def commands():
+            with mock.patch.object(sbweekly.sbclean, "_tool", return_value=("/bin/true", "/bin")):
+                return [(r["path"], r["bytes"]) for r in sbweekly.native_pruners(self.home, plan, {"pnpm"}, True)]
+        (cmd, freed), = commands()
+        self.assertEqual(cmd, "uv cache clean")
+        self.assertGreaterEqual(freed, 3 << 20)
+        os.link(big, os.path.join(uv, "second-name"))  # both names are in the cache: it still all comes back
+        self.assertEqual(commands()[0][0], "uv cache clean")
+        os.link(big, os.path.join(self.home, "proj", "lib.so"))
+        self.assertEqual(commands(), [("uv cache prune", 0)])
+
     def test_selects_rebuildable_caches(self):
         got = self.picked()
         for rel in (".npm/_cacache/content-v2", ".cache/go-build/00", ".cache/sccache/x", ".cache/pip/http",
