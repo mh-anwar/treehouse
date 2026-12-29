@@ -9,13 +9,11 @@ import fnmatch
 import hashlib
 import json
 import os
-import platform
 import re
 import shutil
 import signal
 import stat
 import subprocess
-import tempfile
 import time
 import tomllib
 
@@ -24,7 +22,7 @@ MAX_FILE = 256 * 1024
 NAME = re.compile(r"[a-z][a-z0-9_-]{0,39}")
 BRANCH = re.compile(r"(?!.*(?:\.\.|//|@\{|\.lock(?:/|$)|/\.|\.$|/$))[A-Za-z0-9_][A-Za-z0-9._/@+-]{0,120}")
 RUNNERS = ("unittest", "pytest", "node", "jest", "vitest", "go", "cargo", "exit-code")
-TOP = {"version", "land", "targets", "required", "wide", "first", "shared", "batch", "budget", "flaky", "toolchain", "checks",
+TOP = {"version", "land", "targets", "required", "wide", "first", "shared", "batch", "budget", "flaky", "checks",
        "paths"}
 CHECK = {"run", "runner", "dir", "timeout"}
 MAX_LOG = 64 << 20
@@ -195,13 +193,9 @@ def parse(data):
             if x not in checks:
                 raise BadMap(f"the path pattern {pattern!r} names the check {x!r}, which isn't there")
         rows.append((pattern, glob(pattern), list(need)))
-    tools = d.get("toolchain", [])
-    if not isinstance(tools, list):
-        raise BadMap("`toolchain` must be a list of commands that print a version")
     return {"land": land, "targets": list(targets), "checks": checks, "required": required, "first": names("first", []),
-            "wide": names("wide", list(checks)), "named_wide": "wide" in d, "shared": [(p, glob(p)) for p in shared],
-            "batch": number("batch", 16, 1, 50), "budget": number("budget", 12, 1, 100), "flaky": flaky, "paths": rows,
-            "toolchain": [argv(t, "each command in `toolchain`") for t in tools]}
+            "wide": names("wide", list(checks)), "shared": [(p, glob(p)) for p in shared],
+            "batch": number("batch", 16, 1, 50), "budget": number("budget", 12, 1, 100), "flaky": flaky, "paths": rows}
 
 
 # ---------- choosing ----------
@@ -249,50 +243,6 @@ def select(conf, changes, wide=()):
                 order.remove(n)
                 why[keep] += f"; also as {n}"
     return {"checks": order, "why": {n: why[n] for n in order}, "wide": wide}
-
-
-def fingerprint(conf, names):
-    """What exactly is run: a green result counts only for the same commands."""
-    return _sum([[n, conf["checks"][n]] for n in names])
-
-
-def versions(conf, tree):
-    """What the project's version commands say, asked in the candidate itself: they may be files of the project. None when one
-    fails, because then nobody knows what a result would be worth later."""
-    rows = []
-    for cmd in conf["toolchain"]:
-        with tempfile.TemporaryFile() as f:
-            try:
-                p = subprocess.Popen(cmd, cwd=tree, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT, env=environment(),
-                                     start_new_session=True)
-            except OSError:
-                return None
-            try:
-                code = p.wait(60)
-            except subprocess.TimeoutExpired:
-                code = -1
-            finally:
-                _end(p.pid)
-                p.wait()
-            f.seek(0)
-            if code:
-                return None
-            rows.append([cmd, hashlib.sha256(f.read(1 << 20)).hexdigest()])
-    return _sum(rows)
-
-
-def toolchain(conf, names, said):
-    """What the checks are run with. Another compiler or interpreter is another result. said: from versions()."""
-    rows = [platform.system(), platform.machine(), said]
-    for n in names:
-        prog = conf["checks"][n]["run"][0]
-        if "/" not in prog and (found := shutil.which(prog)):
-            real = os.path.realpath(found)
-            st = os.stat(real)
-            rows.append([real, st.st_size, st.st_mtime_ns])
-        else:
-            rows.append(prog)
-    return _sum(rows)
 
 
 def _sum(obj):
