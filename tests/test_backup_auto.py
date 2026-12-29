@@ -494,6 +494,15 @@ class HowOften(Base):
         self.assertEqual(rd(sb.CONF_PATH), before)
         self.assertEqual([sb.backup_every({"BACKUP_EVERY_HOURS": v}) for v in ("", "5", "x", "-12", "12")], [1, 1, 1, 1, 12])
 
+    def test_choosing_what_is_kept(self):
+        self.conf(BACKUP_DIR=self.URL)
+        self.assertIn("can't be brought back", auto.set_keep(bk, "newest", "ada"))
+        self.assertTrue(bk.keeps_newest())
+        with self.assertRaises(ValueError):
+            auto.set_keep(bk, "one", "ada")
+        auto.set_keep(bk, "history", "ada")
+        self.assertFalse(bk.keeps_newest())
+
     def test_a_drive_here_is_still_cleaned_up_daily(self):
         # 05:00, when old snapshots are forgotten, isn't one of the hours
         with mock.patch.object(bk, "restic_env", return_value={}), mock.patch.object(bk, "make_pass_file"), \

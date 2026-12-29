@@ -1115,6 +1115,43 @@ class Serve(Base):
         twin = dict(trusted[0], id="e" * 64, claimed=trusted[0]["claimed"] - 60)   # same check as the newest
         self.assertNotIn("e" * 64, bk.plan_forget(trusted + [twin], now + 60, 0))
 
+    def test_newest_only_keeps_one_and_a_good_one_when_the_newest_shrank(self):
+        now = time.time()
+
+        def snap(i, days_ago, files, host="oakbox", tags=("hourly",)):
+            t = now - days_ago * 86400
+            return {"id": f"{i:064x}", "claimed": t, "seen": t, "slot": t, "hostname": host, "tags": list(tags),
+                    "summary": {"total_files_processed": files} if files is not None else None}
+
+        def left(*snaps):
+            gone = set(bk.plan_forget(list(snaps), now, 14, newest=True))
+            return [int(s["id"], 16) for s in snaps if s["id"] not in gone]
+        self.assertEqual(left(snap(1, 0, 1000), snap(2, 1, 1100), snap(3, 9, 900)), [1])
+        self.assertEqual(left(snap(1, 0, 10), snap(2, 1, 20), snap(3, 2, 1000), snap(4, 3, 1000)), [1, 3])     # emptied: the last good one stays
+        self.assertEqual(left(snap(1, 0, 10), snap(2, 40, 1000)), [1])                                       # small for a month: that is its size now
+        self.assertEqual(left(snap(1, 0, None), snap(2, 1, None)), [1])                                      # an older restic says no number
+        self.assertEqual(left(snap(1, 1, 5), snap(2, 2, 5), snap(3, 0, 5, "elmbox"), snap(4, 9, 5, tags=("manual",))), [1, 3, 4])
+        self.assertEqual([bk.keeps_newest({"BACKUP_KEEP": v}) for v in ("newest", "Newest ", "", "history", "nwest")], [True, True, False, False, False])
+
+    @unittest.skipUnless(shutil.which("restic"), "needs restic")
+    def test_newest_only_in_this_machines_own_repository(self):
+        with tempfile.TemporaryDirectory() as d:
+            env = dict(os.environ, RESTIC_REPOSITORY=d + "/repo", RESTIC_PASSWORD="test-only", RESTIC_CACHE_DIR=d + "/cache")
+            data = os.path.join(d, "data")
+            os.makedirs(data)
+
+            def restic(*cmd):
+                return subprocess.run(["restic", *cmd], env=env, check=True, capture_output=True, text=True).stdout
+            restic("init")
+            for i in range(3):
+                with open(os.path.join(data, f"f{i}"), "w") as f:
+                    f.write("x")
+                restic("backup", "--tag", "hourly", "--host", "oakbox", data, *([d + "/repo/config"] if i == 2 else []))   # a folder was added
+            old, why = bk.own_old("restic", env)
+            ids = [s["id"] for s in json.loads(restic("snapshots", "--json"))]
+            self.assertEqual((sorted(old), why), (sorted(ids[:2]), ""))
+            self.assertTrue(bk.own_old("restic", dict(env, RESTIC_PASSWORD="wrong"))[1])
+
     def test_plan_keeps_the_policy_by_claimed_time(self):
         now = time.mktime((2030, 6, 30, 12, 0, 0, 0, 0, -1))
         trusted = [{"id": f"{h:064x}", "claimed": now - h * 3600, "seen": now - h * 3600, "slot": now - h * 3600,

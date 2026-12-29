@@ -541,6 +541,8 @@ def peer_step(bk, cfg, frm, args, by, run=subprocess.run, pick=None):
         return {"message": switch(bk, bool(args.get("on")), by, run)}
     if step == "every":
         return {"message": set_every(bk, args.get("hours"), args.get("at"), by)}
+    if step == "keep":
+        return {"message": set_keep(bk, args.get("what"), by)}
     if step == "cert":
         os.makedirs(KEPT_ETC, mode=0o700, exist_ok=True)
         return {"cert": Seal(KEPT_ETC).cert}
@@ -998,6 +1000,27 @@ def set_every_all(bk, hours, at, by, ask=None):
     for peer in sb.boxes(cfg):
         if peer != me:
             r = (ask or ask_peer)(cfg, peer, "every", hours=hours, at=at)
+            out.append(f"{peer}: {r.get('message') or r.get('error') or 'no answer'}")
+    return "\n".join(out)
+
+
+def set_keep(bk, what, by):
+    """`box backup keep newest|history`: for this machine's own repository and the ones it keeps for others."""
+    if what not in ("newest", "history"):
+        raise ValueError("keep newest (one backup of each machine) or history (days, weeks and months)")
+    sb.set_config({"BACKUP_KEEP": what})
+    sb.log_event("backup_keep", by, what=what)
+    return ("Only the newest backup is kept; older ones go at the next daily cleanup, and can't be brought back." if what == "newest" else
+            "Older backups are kept again from now on: days, weeks and months.")
+
+
+def set_keep_all(bk, what, by, ask=None):
+    me = bk.this_machine()
+    out = [f"{me}: {set_keep(bk, what, by)}"]
+    cfg = sb.load_config(sb.CONF_PATH)
+    for peer in sb.boxes(cfg):
+        if peer != me:
+            r = (ask or ask_peer)(cfg, peer, "keep", what=what)
             out.append(f"{peer}: {r.get('message') or r.get('error') or 'no answer'}")
     return "\n".join(out)
 

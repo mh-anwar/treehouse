@@ -97,6 +97,7 @@ EVENT_TEXT = {
     "backup_auto_on": "{user} turned automatic backups on",
     "backup_auto_set": "automatic backups found a place: {to}",
     "backup_every": "{user} set backups to {often}",
+    "backup_keep": "{user} chose which backups are kept: {what}",
     "backup_failed": "a backup failed",
     "backup_odd_snapshots": "{count} backups from {machine} are dated far from when they arrived",
     "backup_password_kept": "this machine now keeps a copy of {machine}'s backup password",

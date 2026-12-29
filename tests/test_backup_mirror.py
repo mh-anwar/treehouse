@@ -89,3 +89,11 @@ class Mirror(unittest.TestCase):
             data.write_text('new')
             restic(other, 'backup', '--tag', 'hourly', '--host', 'oakbox', str(data))
             self.assertEqual((tidy(other), len(ids(copy))), (0, 3))
+            rule = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'lib/sharedbox-backup'))['newest_only']
+
+            def newest():
+                return mirror['tidy'](str(repo), 'test-only', 'oakbox', folder, 7, rule)
+            self.assertEqual(newest(), 1)                                     # what the original still has stays here too
+            restic(repo, 'forget', *ids(repo)[:-1])
+            self.assertEqual((newest(), len(ids(copy))), (1, 1))
+            self.assertEqual(restic(copy, 'dump', 'latest', str(data)), 'c')

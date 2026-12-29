@@ -246,6 +246,8 @@ DEFAULTS = {
     # how often this machine backs up (BACKUP_EVERY) and the hour one of them starts (0-23, local time)
     "BACKUP_EVERY_HOURS": "1",
     "BACKUP_START_HOUR": "0",
+    # history = days, weeks and months; newest = one backup of each machine (`box backup keep`)
+    "BACKUP_KEEP": "history",
     "UPDATE_FOLLOW": "releases",
     # serve group servers on the public site (/s/NAME/)? Off: any member can edit a group server's code, and on the
     # same site as everyone's T3 Code a malicious script there could act as whoever opens it. Tailnet links only.

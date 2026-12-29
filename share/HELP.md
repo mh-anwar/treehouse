@@ -827,6 +827,11 @@ starts, 0 to 23; `--all`: on every linked machine). `box backup every 12 --at 1`
 or was missed while the machine was off, is tried again within the hour. Fewer backups = more work lost when a drive
 dies: up to that many hours. The alerts go by the chosen hours.
 
+How much is kept: `box backup keep newest` (owner; `--all`: on every linked machine) keeps one backup of each machine instead of days, weeks
+and months; `history` goes back. It counts on the machine that keeps the backups, from its next daily cleanup. Between two cleanups there can be
+more than one. A file deleted or spoiled by mistake is then gone for good after the next backup: say so before turning it on. When the
+newest one holds less than half the files, the last good one stays too, for a month.
+
 Not included, so a restore doesn't bring it back:
 - Docker volumes and images. Data in a container: dump it into the project folder first (`docker exec NAME pg_dump
   ...`); the next backup takes the dump.

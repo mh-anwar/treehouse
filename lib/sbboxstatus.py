@@ -321,6 +321,10 @@ def cmd_backup(a):
                      + ", ".join(map(str, sb.BACKUP_EVERY)) + "; --at: the hour one of them starts, 0 to 23; "
                      "--all: on every linked machine too)")
         req = {"action": "backup", "op": "every", "hours": int(arg), "at": a.at, "all": a.all}
+    elif op == "keep":
+        if arg not in ("newest", "history"):
+            sys.exit("usage: box backup keep newest|history [--all]   (newest: one backup of each machine; --all: on every linked machine too)")
+        req = {"action": "backup", "op": "keep", "what": arg, "all": a.all}
     elif op == "serve" and arg == "off":
         req = {"action": "backup", "op": "serve-off"}
     elif op == "serve" and arg == "reset-records":
@@ -354,7 +358,7 @@ def cmd_backup(a):
     else:
         sys.exit("usage: box backup [status|auto on|off [--all]|every HOURS [--at HOUR] [--all]|serve [off]|allow MACHINE|deny MACHINE|forget MACHINE ID...|"
                  "to MACHINE]")
-    res = admin_request(req, 600 if op in ("auto", "every", "serve", "to", "allow", "forget") else 180, wipe=op == "key")
+    res = admin_request(req, 600 if op in ("auto", "every", "keep", "serve", "to", "allow", "forget") else 180, wipe=op == "key")
     if not res.get("ok"):
         sys.exit(res.get("error", "that didn't work"))
     if op == "key":

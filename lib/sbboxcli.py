@@ -119,9 +119,9 @@ def build_parser():
     x.set_defaults(fn=cmd_hackathon)
     x = s.add_parser("backup", help="this machine's backup: where it goes, how often, the last one, the last "
                      "test restore; (owner) auto on|off, every HOURS, serve, allow MACHINE, to MACHINE (box help backup)")
-    x.add_argument("op", nargs="?", choices=["status", "auto", "every", "serve", "allow", "deny", "forget", "key", "to"])
+    x.add_argument("op", nargs="?", choices=["status", "auto", "every", "keep", "serve", "allow", "deny", "forget", "key", "to"])
     x.add_argument("arg", nargs="?", help="a machine's name (`on`/`off` after auto, the hours after every, `off`/`reset-records` after serve)")
-    x.add_argument("--all", action="store_true", help="auto, every: on every linked machine too")
+    x.add_argument("--all", action="store_true", help="auto, every, keep: on every linked machine too")
     x.add_argument("--at", type=int, help="every: the hour of the day one of them starts (0 to 23, local time)")
     x.add_argument("ids", nargs="*", help="forget: the snapshot IDs")
     x.add_argument("--dir", help="serve: the folder, on this machine's second drive, for other machines' backups")
