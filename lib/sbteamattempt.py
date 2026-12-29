@@ -133,7 +133,7 @@ def _validate(k, e):
                 return "Name the published revision that failed verification."
         elif a["state"] not in ("running", "uncertain") and not (op == "publish" and a["state"] == "failed"):
             return "This attempt has ended."
-        if op == "publish" and a.get("rejected"):
+        if op == "publish" and a.get("rejected") and commit == a["commit"]:
             return "Start a new generation for the correction."
         if op == "publish" and not commit:
             return "Name the published commit."
@@ -169,6 +169,11 @@ def _apply(k, e):
         k.setdefault("attempts", []).append(a)
     if op == "fail" and a["state"] == "published":
         a["rejected"] = True
+    if op == "publish":
+        a.pop("rejected", None)
+        if _matches(LAUNCH, e.get("recovered_launch")):
+            a["recovered_launch"] = e["recovered_launch"]
+            a["recovered_id"] = e["id"]
     if op in ("start", "takeover", "renew"):
         a.update(state="running", until=ts + e.get("ttl", LEASE))
     else:
@@ -281,14 +286,14 @@ def _probe(repo, a, commit=""):
 def _launch(state, k, e, repo):
     stage, gen, who = e.get("stage"), e.get("gen"), _who(e)
     a = current(k, stage)
-    for task in state["tasks"].values():
-        for old in task.get("attempts", ()):
-            if old["launch"] == e.get("launch"):
-                if task is k and old["stage"] == stage:
-                    return old["start_id"]
-                raise ValueError("That launch id belongs to another task or stage.")
     if not _matches(LAUNCH, e.get("launch")):
         raise ValueError("Give a short, stable launch id.")
+    for task in state["tasks"].values():
+        for old in task.get("attempts", ()):
+            if e["launch"] in (old["launch"], old.get("recovered_launch")):
+                if task is k and old["stage"] == stage:
+                    return old["start_id"] if e["launch"] == old["launch"] else old["recovered_id"]
+                raise ValueError("That launch id belongs to another task or stage.")
     if e["op"] == "takeover":
         if not a or not _number(gen) or gen != a["gen"] or not _authorized(k, a, who):
             raise ValueError("Only the current worker, task owner or task creator can replace this generation.")
@@ -303,7 +308,10 @@ def _launch(state, k, e, repo):
                 raise ValueError("The output branch moved. Check the original published commit.")
             if a["state"] == "published":
                 return a["event"]
-            e.update(op="publish", launch=a["launch"], commit=found, recovered=True)
+            # Discard every proposed replacement field. This is the original worker's result.
+            for key in ("base", "worker", "out", "role", "ttl", "child"):
+                e.pop(key, None)
+            e.update(op="publish", recovered_launch=e["launch"], launch=a["launch"], commit=found)
             return
         e.setdefault("base", a["base"])
         e.setdefault("role", a["role"])
@@ -368,7 +376,9 @@ def _status(k, a, repo):
     if state == "published" and found != a["commit"]:
         return "uncertain", "The published commit is missing. Check the branch before continuing.", a["commit"]
     if found and not (a.get("rejected") and found == a["commit"]):
-        return "verify", "Verify this published commit. Do not launch another worker.", found
+        if state == "published":
+            return "verify", "Verify this published commit. Do not launch another worker.", found
+        return "verify", "Record the existing commit with publish, then verify it.", found
     if state == "failed":
         return "retryable", "Take over with a new launch id and the current generation.", ""
     if a["stage"] == "review" and state == "running" and k.get("review"):
@@ -500,6 +510,8 @@ def _decision(a, ctx):
     elif a.op == "redirect":
         e["recipient"] = a.recipient
     thread = os.environ.get("T3CODE_THREAD_ID", "")
+    if thread and thread in (a.recipient or ""):
+        raise ValueError("Use a public label for the recipient.")
     if a.op == "ask":
         if not all(_number(i) for i in (a.id, a.gen, a.decision)):
             raise ValueError("Name the task, generation and decision number.")

@@ -169,7 +169,10 @@ class AttemptTest(unittest.TestCase):
         row, = self.cli("recover")["rows"]
         self.assertEqual((row["commit"], row["status"]), (tip, "verify"))
         self.assertEqual(before, self.board.read_bytes())
-        self.cli("attempt", "takeover", 1, "--gen", 1, "--launch", "retry")
+        retry = ("attempt", "takeover", 1, "--gen", 1, "--launch", "retry")
+        self.cli(*retry, "--out", "/home/ada/private")
+        self.assertNotIn("/home", self.board.read_text())
+        self.assertEqual(self.cli(*retry)["attempt"]["commit"], tip)
         self.assertEqual(attempts.published(self.task()), tip)
         self.assertEqual(len(self.task()["attempts"]), 1)
         self.cli("attempt", "publish", 1, "--gen", 1, "--commit", tip, user="bob")
