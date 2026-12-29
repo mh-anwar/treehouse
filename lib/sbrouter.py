@@ -74,6 +74,17 @@ def model_info(model, table):
     return dict(best[1], family=best[0]) if best else None
 
 
+# Some plans also resell other companies' models from a small quota of their own. The router uses a plan only for its own
+# company's models; Claude and GPT work goes to a Claude or ChatGPT sign-in, or waits for one.
+OWN_MODELS = {"antigravity": ("gemini",)}
+
+
+def serves(driver, model):
+    """Whether the router may use this driver's plan for `model`. No model named: yes, its default is its own."""
+    own, m = OWN_MODELS.get(str(driver or "")), str(model or "").strip().lower()
+    return not own or not m or m.startswith(own)
+
+
 def compatible_models(model, table, role="", plan_mode=False):
     """Families in `table` allowed as a fallback when `model` runs out: same tier (or one lower for research/test),
     never upward, and respecting plan_mode capability. Unknown models return only themselves."""
@@ -109,7 +120,7 @@ def default_model_for_driver(driver, table=None, prefer_families=(), plan_mode=F
             return str(v.get("default_model") or fam)
     candidates = []
     for fam, v in sorted(models.items()):
-        if not isinstance(v, dict) or v.get("provider") != driver:
+        if not isinstance(v, dict) or v.get("provider") != driver or not serves(driver, v.get("default_model") or fam):
             continue
         if plan_mode and not v.get("plan_mode"):
             continue
@@ -407,7 +418,7 @@ def choose(subs, now, model="", eligible_ids=None, a=DEFAULT_AGENT_BURN, starts_
     evals = []
     for s in subs or ():
         sid = str(s.get("id") or "")
-        if allow is not None and sid not in allow:
+        if allow is not None and sid not in allow or not serves(s.get("driver"), model):
             continue
         counted_before = float(s.get("agents_at") or 0.0)
         rs = starts_by_sub.get(sid)

@@ -25,6 +25,7 @@ import calendar
 import fcntl
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import time
@@ -508,6 +509,14 @@ def choose_target(item, router_state, now, table=None, tried=()):
             target_model = cur_model or sbrouter.default_model_for_driver(cur_driver, table=table, plan_mode=plan_mode)
             if target_model:
                 return pick["id"], target_model, pick["label"], pick["why"]
+
+    # A model that ran on a plan that only resells it goes to its own company's sign-in, without the plan's effort suffix
+    if cur_model and not sbrouter.serves(cur_driver, cur_model):
+        home_driver = (sbrouter.model_info(cur_model, table) or {}).get("provider")
+        pick = sbrouter.choose([s for sid, s in subs.items() if sid not in excluded and s.get("driver") == home_driver], now,
+                               model=cur_model, starts_by_sub=starts, allow_api_billing=False, allow_unverified_billing=False)
+        if pick:
+            return pick["id"], re.sub(r"-(?:low|medium|high|xhigh)$", "", cur_model), pick["label"], pick["why"]
 
     # 2. Compatible same-tier model on another provider
     fams = sbrouter.compatible_models(cur_model, table, plan_mode=plan_mode)

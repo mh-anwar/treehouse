@@ -39,6 +39,9 @@ score(s)    = lasts(s, longest_window) / max(time_until_reset_longest, 1 h)
   shortest window lasts longest and logs a warning (still never falling back to a pay-per-token API key).
 - **Named models are respected.** At launch, a model the caller named is never substituted; only the sign-in
   instance (of the same provider) may change.
+- **A plan is used for its own company's models only.** The Antigravity plan also offers Claude and GPT models, from a
+  small separate quota. The router never picks them, at a start or when it rescues a thread: that work goes to a Claude
+  or ChatGPT sign-in. A person can still choose one by hand in T3.
 - **Multiple sign-ins of one provider.** Each T3 provider instance uses its own profile folder (`homePath` /
   `CLAUDE_CONFIG_DIR` / `CODEX_HOME`). The `claude` launcher skips the shared token file whenever
   `CLAUDE_CONFIG_DIR` points at a separate profile folder, and `ready_logins` checks each instance's own folder.
