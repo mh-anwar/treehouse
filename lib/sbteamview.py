@@ -176,21 +176,27 @@ def team(name, tdir, user, now):
                        "by": short(freeze.get("by"), NAME), "ts": when(freeze.get("ts"))} if isinstance(freeze, dict) else None}
 
 
-def checks(snap, uid, now):
-    """Why this account's own check waits: its oldest one, and only totals about the others. None when none waits."""
+def checks(snap, uid, now, own=None):
+    """Why this account's own check waits: its oldest one, and only totals about the others. None when none waits.
+    own: this account's rows, which the queue keeps apart from the public totals (an older queue lists everybody's)."""
     if not isinstance(snap, dict) or now - when(snap.get("ts")) > 60 or not number(snap.get("slots")):
         return None
 
     def rows(key):
         return [r for r in snap.get(key) or [] if isinstance(r, dict)]
-    mine = [r for r in rows("waiting") if r.get("uid") == uid]
+    if isinstance(snap.get("running"), list):
+        mine, running = [r for r in rows("waiting") if r.get("uid") == uid], sum(r.get("uid") == uid for r in rows("running"))
+        total = len(rows("running")), len(rows("waiting"))
+    else:
+        own = own if isinstance(own, dict) else {}
+        mine, running = ([r for r in own.get(k) or [] if isinstance(r, dict)] for k in ("waiting", "running"))
+        running, total = len(running), (int(number(snap.get("running"))), int(number(snap.get("waiting"))))
     if not mine:
         return None
     first = max(mine, key=lambda r: when(r.get("for_s")))
-    running = sum(r.get("uid") == uid for r in rows("running"))
     return {"what": short(first.get("what"), 40), "for_s": int(when(first.get("for_s"))), "mine": len(mine), "running": running,
             "slots": number(snap["slots"]), "holding": number(snap.get("holding")),
-            "others_running": len(rows("running")) - running, "others_waiting": len(rows("waiting")) - len(mine)}
+            "others_running": max(0, total[0] - running), "others_waiting": max(0, total[1] - len(mine))}
 
 
 def placements(log, now):
@@ -222,7 +228,7 @@ def answer(cfg, user, uid, home, now):
             out["teams"].append({"team": n, "error": True})
     import sbcheckq
     import sbplace
-    out["checks"] = checks(sbcheckq.read_state(), uid, now)
+    out["checks"] = checks(sbcheckq.read_state(), uid, now, sbcheckq.my_state())
     out["placements"] = placements(sbplace.read_log(home), now)
     while len(json.dumps(out)) > MAX_BYTES and out["teams"]:
         out["teams"].pop()

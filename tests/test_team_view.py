@@ -197,6 +197,10 @@ class ChecksAndPlacement(Case):
         self.assertIn("2 of the 12 places for checks on this machine are free", wt.checks_line({**c, "holding": 10}))
         for none in (None, [], {**snap, "ts": NOW - 90}, {**snap, "slots": 0}, {**snap, "waiting": snap["waiting"][:1]}):
             self.assertIsNone(v.checks(none, 2000, NOW))
+        apart = {"ts": NOW, "slots": 12, "holding": 12, "running": 6, "waiting": 3}     # totals for all, rows only for their account
+        c = v.checks(apart, 2000, NOW, {"running": [{"what": "tsc"}], "waiting": [{"what": "pytest", "for_s": 130}]})
+        self.assertEqual((c["what"], c["mine"], c["running"], c["others_running"], c["others_waiting"]), ("pytest", 1, 1, 5, 2))
+        self.assertIsNone(v.checks(apart, 2000, NOW, {}))
         self.assertEqual(wt.checks_line(None), "")
 
     def test_placements(self):
