@@ -38,7 +38,7 @@ class World(base.FakeWorld):
         self.mute, self.on_ask = set(), None
         self.reports = {n: {
             "v": 1, "projects": {SHOP: f"p-{n[:3]}"}, "scratch": f"s-{n[:3]}", "clones": {}, "env": self.links.get(n, "e-birch"),
-            "ready": {"claudeAgent": "claudeAgent"}, "billing": {"claudeAgent": "subscription"}, "router": {}, "paused": {},
+            "ready": {"claudeAgent": "claudeAgent"}, "billing": {"claudeAgent": "subscription"}, "router": {}, "paused": [],
             "providers": {"claudeAgent": {"at": 990, "ok": True, "models": ["big-model", "m"]}},
             "tools": {"node": {"installed": True, "version": "22.4.0"}}, "commit": True, "agents": {"claudeAgent": True}}
             for n in self.boxes}
@@ -48,7 +48,7 @@ class World(base.FakeWorld):
     def keep_answers(self, new, now): self.cache.update(json.loads(json.dumps(new)))
     def started(self, name, start): return None if name in self.mute else self.threads.get((name, start), "")
 
-    def check(self, names, q, model=""):
+    def check(self, names, q):
         self.asks.append(sorted(names))
         if self.on_ask:
             self.on_ask(self, names)
@@ -175,7 +175,7 @@ class Start(unittest.TestCase):
 
     def test_a_shell_job_can_use_any_machine_without_a_sign_in(self):
         n = c.needs(tools=["node"], shell=True)
-        for r in ({}, {"ready": {}, "providers": {}}, {"paused": {"claudeAgent": 9e9}}):
+        for r in ({}, {"ready": {}, "providers": {}}, {"paused": [{"instance": "claudeAgent", "until": 9e9}]}):
             got = c.judge(n, {"name": "oakbox", "report": {**World().reports["oakbox"], **r}, "sids": ["claudeAgent"]}, 1000)
             self.assertEqual(got["state"], "ok")
 
@@ -216,6 +216,8 @@ class Start(unittest.TestCase):
             self.assertIn(want, text)
         e, out = self.go(w, text=block(tools="node"))        # it insists
         self.assertEqual((e["to"], out), ("birchbox", None))
+        w.reports["oakbox"]["tools"] = {"node": {"installed": True}}
+        self.assertEqual(self.to(w, now=1003.0, text=block(tools="node")), "oakbox")     # installed since: seen at once
 
     def test_a_call_that_contradicts_its_needs_is_told_once(self):
         for kw, want in ((dict(text=block(project="github.com/ada/other")), "another project"), (dict(text=block(model="m")), "another model"),
@@ -343,7 +345,7 @@ class Start(unittest.TestCase):
 
     def test_a_used_up_plan_rules_out_every_machine_on_it_and_no_other_work(self):
         w = self.plan(World(), birchbox=(0.5, 90000), oakbox=(0.5, 90000), elmbox=(0.9, 50000))
-        w.reports["birchbox"]["paused"] = {"claudeAgent": 5000}
+        w.pauses["claudeAgent"] = {"until": 5000, "why": "private words"}
         for r in w.reports.values():
             r["ready"]["codex"], r["billing"]["codex"], r["agents"]["codex"] = "codex", "subscription", True
             r["providers"]["codex"] = {"at": 990, "ok": True, "models": ["other"]}
@@ -351,6 +353,7 @@ class Start(unittest.TestCase):
         self.assertEqual(e["to"], "elmbox")
         self.assertIn("used up", e["rejected"]["oakbox"])
         self.assertIn("used up", e["rejected"]["birchbox"])
+        self.assertNotIn("private words", json.dumps(e))
         self.assertEqual(self.to(w, text=block(provider="codex"), target={"providerInstanceId": "codex", "model": "other"}), "oakbox")
 
     def test_the_router_may_take_another_sign_in_of_the_same_company(self):
@@ -358,20 +361,53 @@ class Start(unittest.TestCase):
         for r in w.reports.values():
             r["ready"]["second"], r["billing"]["second"] = "claudeAgent", "subscription"
             r["providers"]["second"] = r["providers"]["claudeAgent"]
-        w.reports["oakbox"]["paused"] = {"claudeAgent": 5000}
+        w.reports["oakbox"]["paused"] = [{"instance": "claudeAgent", "scope": "account", "until": 5000, "at": 900, "label": "Plan"}]
         e, out = self.go(w)
         self.assertEqual((e["to"], out["updatedInput"]["target"]["providerInstanceId"]), ("oakbox", "second"))
         e, out = self.go(w, text=block() + "b", target={"providerInstanceId": "claudeAgent"}, now=1050.0)
         self.assertNotEqual(e["to"], "oakbox")               # named by the caller: never another one
 
-    def test_the_part_that_knows_used_up_plans_is_asked_when_it_is_there(self):
-        fake = mock.Mock(paused=lambda home, sid, model, now: {"until": 99, "why": "ada@example.net: limit"} if sid == "a" else None)
-        with mock.patch.dict(sys.modules, sbpause=fake):
-            self.assertEqual(p.paused_here("/x", {"a": "codex", "b": "codex"}, "m", 10), {"a": 99.0})
-            fake.paused = mock.Mock(side_effect=KeyError)
-            self.assertEqual(p.paused_here("/x", {"a": "codex"}, "m", 10), {})
-        with mock.patch.dict(sys.modules, sbpause=None):     # not there: nothing is paused
-            self.assertEqual(p.paused_here("/x", {"a": "codex"}, "m", 10), {})
+    def test_an_odd_report_about_plans_costs_no_start(self):
+        for odd in ("x", [{"instance": "claudeAgent", "until": 5000}], [{"until": "soon"}], 7):
+            self.assertEqual(p.paused_there({"paused": odd}, "claudeAgent", "m", 1000), 0)
+
+    def test_a_known_allowance_id_beats_names_and_readings(self):
+        a, b_ = {"driver": "codex", "allowance": "aa"}, {"driver": "codex", "allowance": "bb"}
+        self.assertTrue(c.same_allowance(("one", a), ("two", a), 1000))
+        self.assertFalse(c.same_allowance(("one", a), ("one", b_), 1000))
+        self.assertTrue(c.same_allowance(("one", a), ("one", {"driver": "codex"}), 1000))
+
+    def test_two_machines_on_one_plan_and_a_third_on_another_while_it_is_used_up(self):
+        """Hosts on allowance A are out, the one on B fills up, and commands run everywhere all the while."""
+        w = World()
+        for n, a in (("birchbox", "A"), ("oakbox", "A"), ("elmbox", "B")):
+            w.reports[n]["allowances"] = {"claudeAgent": a}
+        w.reports["oakbox"]["paused"] = [{"instance": "claudeAgent", "scope": "account", "until": 5000, "at": 900, "label": "Plan"}]
+        w.pauses["claudeAgent"] = {"until": 5000}
+        self.assertEqual(self.to(w), "elmbox")
+        w.data["elmbox"].update(load1=30, load5=30)          # full
+        e, out = self.go(w, text=block() + "b")
+        self.assertEqual((e["to"], out["permissionDecision"]), ("", "deny"))
+        for n in w.reports:
+            self.assertEqual(c.judge(c.needs(shell=True), {"name": n, "report": w.reports[n]}, 1000)["state"], "ok")
+        w.pauses, w.reports["oakbox"]["paused"] = {}, []     # looked again after the reset
+        self.assertEqual(self.to(w, now=1100.0, text=block() + "c"), "oakbox")
+
+    def test_updates_to_the_parent_need_a_way_back(self):
+        w = World()
+        w.th["id"] = "t-parent"
+        w.info["elmbox"].update(tell=True, env="e-elm")
+        with mock.patch("sbtell.note", return_value=" tell-note"):
+            e, out = self.go(w, text=block() + "Send progress with t3_thread_send")
+        self.assertEqual(e["to"], "elmbox")
+        self.assertIn("can't send updates", e["rejected"]["oakbox"])
+        self.assertTrue(out["updatedInput"]["task"].endswith(" tell-note"))
+
+    def test_no_time_left_to_ask_again(self):
+        w = World()
+        self.go(w)
+        with mock.patch.object(p, "ASK_UNTIL", -1):
+            self.assertEqual(self.to(w, now=1100.0, text=block() + "b"), "birchbox")
 
     # ---- the launch tool, the dry run, the report
 
@@ -446,6 +482,12 @@ class Answer(unittest.TestCase):
         self.assertEqual(p.tool_fact("treetool", True, env), {"installed": True, "version": "2.3.4"})
         self.assertEqual(p.tool_fact("treetool", False, env), {"installed": True})
         self.assertEqual(p.tool_fact("treenone", True, env), {"installed": False})
+        shim = os.path.join(self.home, "sharedbox-route-shim")
+        open(shim, "w").close()
+        os.chmod(shim, 0o755)
+        os.symlink(shim, os.path.join(self.bin, "treeshim"))
+        self.assertEqual(p.tool_fact("treeshim", True, env), {"installed": False})      # what it stands for isn't there
+        self.assertEqual(env["PATH"].split(":")[-2:], ["/usr/bin", "/bin"])
         t = time.monotonic()
         with mock.patch.object(p, "TOOL_WAIT", 0.2):
             self.assertEqual(p.tool_fact("treestuck", True, env), {"installed": True, "version": ""})

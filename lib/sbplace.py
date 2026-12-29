@@ -61,6 +61,7 @@ import time
 
 import sbbalance
 import sbcapable
+import sbpause
 import sbprojects
 import sbworkspace
 
@@ -83,6 +84,8 @@ CHECK_WAIT = 2.5          # a task's needs, asked over SSH
 CHECK_FRESH = 600         # an answer about them older than this is no answer
 CHECK_AGAIN = 15          # the chosen machine is asked again right before the start when its answer is older than this
 TOOL_WAIT = 1.5           # one program's --version
+ASK_UNTIL = 5             # seconds into the choice after which no machine is asked again (Codex gives the hook 10)
+NOTE_WAIT = 1.5           # what is said about used-up plans
 SETTLE = 120              # a start that didn't arrive within this long of being sent isn't on its way any more
 LAUNCHES_FOR = 86400
 MAX_TRIES = 2             # machines a refused start is tried on: the first, and one other
@@ -432,20 +435,30 @@ def route_info(home, git=sbprojects.run_git, back=""):
     providers = provider_checks(home, ready, billing)
     return {"v": 1, "projects": {k: p for k, (_, p) in projects.items()}, "scratch": scratch, "clones": clones,
             "env": env_id(t3_base(home)), "envs": sorted(site_env_ids(cfg)),
-            "ready": ready, "billing": billing, "providers": providers,
+            "ready": ready, "billing": billing, "providers": providers, "paused": exported_pauses(home),
             "router": sbrouterusage.summary_for_peer(home, cfg=cfg),
             "back": back, "workspaces": sbworkspace.ready_info(home)}
 
 
 def tool_env(home):
-    """The PATH an agent session has (sbboxcore.user_env)."""
-    return {**os.environ, "PATH": f"{home}/.local/bin:/usr/local/bin:/usr/bin:/bin:{home}/go/bin:{home}/.cargo/bin:"
-            + os.environ.get("PATH", "")}
+    """Where an agent session finds programs. /usr/bin last: on NixOS a name there is whatever the asking program's own PATH has first,
+    treehouse's shims (bin/sharedbox-route-shim) included."""
+    last = ("/usr/bin", "/bin")
+    dirs = [f"{home}/.local/bin", "/usr/local/bin", f"{home}/.nix-profile/bin", f"/etc/profiles/per-user/{os.path.basename(home)}/bin",
+            "/run/current-system/sw/bin", f"{home}/go/bin", f"{home}/.cargo/bin", *os.environ.get("PATH", "").split(":")]
+    dirs = [d for d in dirs if d and d not in last and "/.claude/" not in d and not d.rstrip("/").endswith("/route-bin")]
+    return {**os.environ, "PATH": ":".join([*dict.fromkeys(dirs), *last])}
+
+
+def program(name, env):
+    """The real program, or None: a shim is there also when what it stands for isn't."""
+    path = shutil.which(name, path=env["PATH"])
+    return path if path and os.path.basename(os.path.realpath(path)) != "sharedbox-route-shim" else None
 
 
 def tool_fact(name, version, env):
     """{"installed", "version"} of one program. It only runs when its version matters."""
-    path = shutil.which(name, path=env["PATH"])
+    path = program(name, env)
     if not path or not version:
         return {"installed": bool(path)}
     text = ""
@@ -479,24 +492,22 @@ def started_here(home, start):
     return str(rows[0][0]) if rows else ""
 
 
-def paused_here(home, ready, model, now):
-    """{sign-in: until} for plans that are used up (lib/sbpause.py, where there is one). The reason stays here."""
+def paused_there(info, sid, model, now):
+    """When a used-up plan of another machine is worth another look, or 0. Its report may be odd: then nothing is known."""
     try:
-        import sbpause
-    except ImportError:
-        return {}
-    out = {}
-    for sid in ready:
-        try:
-            p = sbpause.paused(home, sid, model, now)
-            if isinstance(p, dict) and float(p.get("until") or 0) > now:
-                out[sid] = float(p["until"])
-        except Exception:  # noqa: BLE001 - what isn't known pauses nothing
-            continue
-    return out
+        return float((sbpause.paused_in(info.get("paused"), sid, model, now) or {}).get("until") or 0)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return 0
 
 
-def check_report(home, q, model=""):
+def exported_pauses(home):
+    try:
+        return sbpause.export(home)
+    except Exception:  # noqa: BLE001 - an odd T3 database must not cost this machine its whole answer
+        return []
+
+
+def check_report(home, q):
     """This machine's answer about one task's needs. q: sbcapable.clean_question. Nothing about accounts, and no paths."""
     if q["start"]:
         return {"v": 1, "started": started_here(home, q["start"])}
@@ -511,9 +522,9 @@ def check_report(home, q, model=""):
         t.join(TOOL_WAIT + 0.5)
     out.pop("back")
     return {**out, "tools": tools, "commit": has_commit(root, q["commit"]) if root and q["commit"] else None,
-            "agents": {d: bool(shutil.which(p, path=env["PATH"])) for d, (p, _) in sbcapable.PROGRAMS.items()
+            "agents": {d: bool(program(p, env)) for d, (p, _) in sbcapable.PROGRAMS.items()
                        if d in out["ready"].values()},
-            "paused": paused_here(home, out["ready"], model, time.time())}
+            "allowances": {sid: a for sid in out["ready"] if (a := sbpause.allowance(home, sid))}}
 
 
 def repo_key(url):
@@ -588,6 +599,8 @@ def provider_reason(info, sid, model, now, explicit=False):
         return "no saved sign-in"
     if not sbrouter.serves(driver, model):
         return "another provider is needed"
+    if paused_there(info, sid, model, now):
+        return "the plan or model is used up"
     sub = (info.get("router") or {}).get(sid) or {}
     if sub and sbrouter.evaluate(sub, now, model, allow_api_billing=True, allow_unverified_billing=True)["state"] not in ("ok", "unknown"):
         return "the plan or model is unavailable"
@@ -1048,12 +1061,23 @@ class World:
             return None
         return d if isinstance(d, dict) and d.get("v") == 1 else None
 
-    def check(self, names, q, model="", wait=CHECK_WAIT):
+    def paused(self, instance, model, now):
+        return sbpause.paused(self.home, instance, model, now)
+
+    def start_note(self, thread, instance, model, now):
+        """sbpause.start_note, when it's there in time: the start itself never waits for it."""
+        got = []
+        t = threading.Thread(target=lambda: got.append(sbpause.start_note(self.home, thread, instance, model, now)), daemon=True)
+        t.start()
+        t.join(NOTE_WAIT)
+        return got[0] if got else ""
+
+    def check(self, names, q, wait=CHECK_WAIT):
         """{machine: its answer about these needs}, asked now and all at once."""
         got, here = {}, self.here()
 
         def ask(n):
-            d = check_report(self.home, {**q, "start": ""}, model) if n == here else self._ask(n, {**q, "model": model}, wait)
+            d = check_report(self.home, {**q, "start": ""}) if n == here else self._ask(n, q, wait)
             if d and isinstance(d.get("projects"), dict) and isinstance(d.get("ready"), dict):
                 got[n] = d
         ts = [threading.Thread(target=ask, args=(n,), daemon=True) for n in names]
@@ -1296,33 +1320,41 @@ def by_needs(w, store, now, here, c):
     q, dry = sbcapable.question(n), c.get("dry")
     others = [x for x in sorted(at["fit"])]
     cache, answers, links = w.answers(), {}, {}
+    anew = store(lambda s: recent(s, "told", c["key"], now, RETRY_WINDOW))      # its caller was told what is missing and may have put it there
     for x in [here, *others]:
-        a = cache.get(sbcapable.question_key(x, [q, model]))
-        if isinstance(a, dict) and 0 <= now - a.get("ts", 0) < CHECK_FRESH and not c["tried"]:
+        a = cache.get(sbcapable.question_key(x, q))
+        if isinstance(a, dict) and 0 <= now - a.get("ts", 0) < CHECK_FRESH and not c["tried"] and not anew:
             answers[x] = a
 
     def ask(names):
-        got = {x: {**r, "ts": now} for x, r in w.check(names, q, model).items()}
+        got = {x: {**r, "ts": now} for x, r in w.check(names, q).items()}
         answers.update(got)
-        w.keep_answers({sbcapable.question_key(x, [q, model]): r for x, r in got.items()}, now)
+        w.keep_answers({sbcapable.question_key(x, q): r for x, r in got.items()}, now)
         return got
-    env = threading.Thread(target=lambda: links.update(w.envs()), daemon=True)
-    env.start()
+    infos = {}
+    env = [threading.Thread(target=lambda: links.update(w.envs()), daemon=True),
+           threading.Thread(target=lambda: infos.update(w.infos(others)), daemon=True)]      # who can reach this machine
+    for t in env:
+        t.start()
     missing = [x for x in [here, *others] if x not in answers]
     if missing:
         ask(missing)
-    env.join()
+    for t in env:
+        t.join()
     asked = set(missing)
+    tell = {x for x, i in infos.items() if c["parent"] and i.get("tell") is True and i.get("env") and i["env"] == links.get(x)}
     router_on = sbrouterusage.router_enabled(w.cfg, w.home)
     late, start = {}, sbcapable.start_id(c["key"], c["call"], now)
 
     def judge_all(s):
         clones = clones_from_here(w, here, answers, n["project"]) if n["project"] else {}
         mine = answers.get(here) or {}
-        subs = {x: {sid: {"id": sid, "driver": d, **((r.get("router") or {}).get(sid) or {})} for sid, d in (r.get("ready") or {}).items()}
+        subs = {x: {sid: {"id": sid, "driver": d, "allowance": (r.get("allowances") or {}).get(sid) or "",
+                          **((r.get("router") or {}).get(sid) or {})} for sid, d in (r.get("ready") or {}).items()}
                 for x, r in answers.items()}
-        found = {(x, sid): float(t) for x, r in answers.items() for sid, t in (r.get("paused") or {}).items() if isinstance(t, (int, float))}
-        stopped = sbcapable.pauses(found, subs, now)
+        found = {(x, sid): t for x, r in answers.items() for sid in subs[x]
+                 if (t := (w.paused(sid, model, now) or {}).get("until") if x == here else paused_there(r, sid, model, now))}
+        stopped = {k: t for k, t in sbcapable.pauses(found, subs, now).items() if k[0] != here or k in found}    # here it may have worked since
         subs = sbcapable.shared(subs, s.get("sub_sent") or {}, here, now)
         coming = pending(s.get("sent") or [], now)
         room = rooms(at["rows"], at["speeds"], coming, sbmulti.PENDING_CORES)
@@ -1339,7 +1371,7 @@ def by_needs(w, store, now, here, c):
                     "a start was refused there" if any(e["to"] == x for e in c["tried"]) else "") or (
                     "other machines refused this start already" if len(late) + len(c["tried"]) >= MAX_TRIES else "")
             if r:
-                back = x != here and w.known_back(x)
+                back = x != here and (infos.get(x) or {}).get("back")
                 has[x] = "here" if x == here and (facts or c["scratch"]) else r.get("scratch") if c["scratch"] else r["projects"].get(n["project"]) or (
                     clones.get(x) if back else "")
                 clone = x in clones and x != here and not r["projects"].get(n["project"])
@@ -1356,7 +1388,9 @@ def by_needs(w, store, now, here, c):
                 m["subs"], m["paused"] = subs.get(x) or {}, {sid: t for (b, sid), t in stopped.items() if b == x}
                 m["paid"] = {} if x == here else paid_reasons(r, mine, m["sids"], router_on)
                 m["refused_models"] = [sid for sid in m["sids"] if recent(s, "model_bad", f"{x}:{sid}:{model}", now, BAD_FOR)]
-                if c["services"] and x != here:
+                if c["updates"] and x != here and x not in tell:
+                    m["extra"] = [sbcapable.check("updates", "no", "it can't send updates to the session that starts it")]
+                elif c["services"] and x != here:
                     ready_for = ((r.get("workspaces") or {}).get(n["project"]) or {}).get("recipe") == sbworkspace.recipe_id(c["services"])
                     if not ready_for or not sbworkspace.fits(at["data"].get(x) or {}, c["services"]["memory_gb"], coming.get(x, 0)):
                         m["extra"] = [sbcapable.check("services", "no", "it isn't ready to run the project's database and app")]
@@ -1402,10 +1436,18 @@ def by_needs(w, store, now, here, c):
                 and not recent(s, "cant", f"{x}:{n['project']}", now, CANT_FOR) and not recent(s, "prepare", f"{x}:{n['project']}", now, PREPARE_EVERY)]
         return sorted(lack, key=lambda x: -(room.get(x) or 0))[:PREPARE_AT_ONCE]
     prepare = []
+    rows = store(lambda s: judge_all(s)[0])      # a remembered refusal may be mended by now
+    again = [x for x in answers if x not in asked and rows[x]["state"] != "ok" and now - answers[x]["ts"] > CHECK_AGAIN]
+    if again:
+        ask(again)
+        asked.update(again)
     while True:
         got = store(lambda s: {"held": True} if not dry and held(s) else decide(s))
         if isinstance(got, dict):
             break
+        if time.monotonic() - t0 > ASK_UNTIL:
+            late.update({x: "there was no time to ask it again" for x in others})
+            continue
         asked.add(got)      # its answer is a while old: once more, now that it would really go there
         fresh = ask([got])
         rows = store(lambda s: judge_all(s)[0])
@@ -1418,12 +1460,12 @@ def by_needs(w, store, now, here, c):
     log = {"start": start if to else "", "rejected": {x: sbcapable.why_not(r) for x, r in rows.items() if r["state"] == "no"},
            "unknown": {x: sbcapable.why_not(r) for x, r in rows.items() if r["state"] == "unknown"},
            "refused_at_start": sorted(late), "refused_starts": [e["id"] for e in c["tried"]]}
-    back = {x: w.known_back(x) for x in answers if x != here}
+    back = {x: (infos.get(x) or {}).get("back") or "" for x in answers}
     return {"to": to, "why": got["why"], "rows": rows, "start": start, "prepare": prepare, "log": {k: v for k, v in log.items() if v},
             "known": {"envs": links, "infos": {x: {**r, "back": back.get(x, "")} for x, r in answers.items()}, "has": got["has"],
                       "here_only": {x for x in got["clones"] if x in answers and not answers[x]["projects"].get(n["project"])},
                       "has_commit": {x for x, r in answers.items() if r.get("commit") is True},
-                      "sub": rows[to]["sub"] if to else ""}}
+                      "tell": tell, "sub": rows[to]["sub"] if to else ""}}
 
 
 def needs_from(a):
@@ -1463,7 +1505,7 @@ def explain(w, n, cwd):
         if driver else want or th.get("instanceId") or ""
     c = {"needs": n, "facts": facts, "scratch": False, "project": project, "sid": "" if n["shell"] else sid,
          "model": n["model"] or ("" if want else th.get("model") or ""), "explicit": bool(n["model"]), "chosen": want in ready,
-         "services": None, "warm": False, "tried": [], "key": "", "request": "", "call": "", "dry": True, "at": survey(w, store, here, now)}
+         "services": None, "warm": False, "tried": [], "key": "", "request": "", "call": "", "parent": False, "updates": False, "dry": True, "at": survey(w, store, here, now)}
     got = by_needs(w, store, now, here, c)
     return sbcapable.explain({**n, "project": project}, got["rows"], here, got["to"], got["why"])
 
@@ -1474,7 +1516,25 @@ def place(event, w, store, now):
     entry, out, counted = _place(event, w, store, now)
     if entry and entry["to"] and not counted:
         store(lambda s: count(s, entry["to"], now, entry.get("n", 1)))
+    if entry and (out or {}).get("permissionDecision") != "deny":
+        note = limit_note(event, entry, out, w, now)
+        if note:
+            out = {**(out or {}), "additionalContext": " ".join(x for x in ((out or {}).get("additionalContext"), note) if x)}
     return entry, out
+
+
+def limit_note(event, entry, out, w, now):
+    """What the caller should know about used-up plans at this start (lib/sbpause.py), usually nothing."""
+    try:
+        th = w.thread(event.get("session_id")) or {}
+        inp = (out or {}).get("updatedInput") or event["tool_input"]
+        launch = entry["tool"] == "t3_thread_launch"
+        sel = (inp.get("modelSelection") if launch else inp.get("target")) or {}
+        own = th.get("model") or {}
+        sid = sel.get("instanceId" if launch else "providerInstanceId") or own.get("instanceId") or ""
+        return w.start_note(th.get("id") or "", sid if entry["to"] == entry["from"] else "", sel.get("model") or own.get("model") or "", now)
+    except Exception:  # noqa: BLE001 - the start goes ahead without it
+        return ""
 
 
 def _place(event, w, store, now):
@@ -1500,6 +1560,13 @@ def _place(event, w, store, now):
             return None
         rst = sbrouterusage.read_state(w.home)
         local_ready = ready_logins(w.home)
+
+        for sid, sub in (rst.get("subs") or {}).items():
+            asked = (inp.get("modelSelection") if tool == "t3_thread_launch" else inp.get("target")) or {}
+            stop = w.paused(sid, asked.get("model") or ((th_local or {}).get("model") or {}).get("model") or "", now)
+            if stop and isinstance(sub, dict):       # as if it had refused: the router then takes another one
+                refs = sub["refusal_state"] = dict(sub.get("refusal_state") or {})
+                refs["out"] = [*(refs.get("out") or ()), {"scope": "account", "until": stop["until"]}]
 
         def _pick_and_reserve(s):
             picked, pwhy = choose_subscription(tool, inp, th_local, rst, local_ready, now,
@@ -1730,7 +1797,8 @@ def _place(event, w, store, now):
     ask = {"needs": cap or declared or sbcapable.needs(commit=sha), "facts": facts, "scratch": scratch, "project": project,
            "sid": requests[0][0] or "", "model": requests[0][1], "explicit": requests[0][2], "services": needs, "warm": warm,
            "chosen": bool(selections[0].get("instanceId" if launch else "providerInstanceId")), "tried": tried,
-           "key": key, "request": request, "call": call}
+           "key": key, "request": request, "call": call, "parent": bool(th.get("id")),
+           "updates": tool == "delegate_task" and "t3_thread_send" in text}
     if dry and tool != "create_threads":
         entry["compare"] = ask       # run_hook hands it on: the second opinion never delays the start
     if cap:
@@ -2243,7 +2311,7 @@ def add_parsers(s, sb, cfg, user, home, remote):
         q = sbcapable.clean_question(d)
         if not q:
             sys.exit(2)
-        print(json.dumps(check_report(home, q, str(d.get("model") or "")[:128])))
+        print(json.dumps(check_report(home, q)))
     s.add_parser("_route-check").set_defaults(fn=check)
     s.add_parser("_route-compare").set_defaults(fn=lambda a: route_compare(world(), json.loads(sys.stdin.read())))
     s.add_parser("_route-refresh").set_defaults(fn=lambda a: route_refresh(world()))

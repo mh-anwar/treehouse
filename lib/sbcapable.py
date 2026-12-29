@@ -165,9 +165,11 @@ def live_windows(sub, now):
 
 
 def same_allowance(a, b, now):
-    """Whether two machines' sign-ins (sid, sub) draw on one allowance. No account id travels between machines, so: the
-    same resets mean the same one, other resets another; without readings, the same name (sign-ins are copied under it)."""
+    """Whether two machines' sign-ins (sid, sub) draw on one allowance. By its id (a hash, sbpause.allowance) where both say it.
+    Otherwise the same resets mean the same one, other resets another; without readings, the same name (sign-ins are copied under it)."""
     (sa, x), (sb, y) = a, b
+    if x.get("allowance") and y.get("allowance"):
+        return x["allowance"] == y["allowance"]
     if (x.get("driver") or "") != (y.get("driver") or ""):
         return False
     wa, wb = live_windows(x, now), live_windows(y, now)
