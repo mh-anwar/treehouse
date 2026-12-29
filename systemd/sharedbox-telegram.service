@@ -5,6 +5,8 @@ Wants=network-online.target
 ConditionPathExists=/etc/sharedbox/telegram-token
 
 [Service]
+# The condition alone needs to read the root-only decision. The service keeps its sandbox.
+ExecCondition=+/usr/lib/sharedbox/sharedbox-successor may-run --active-only bot
 ExecStart=/usr/lib/sharedbox/sharedbox-admin telegram-bot
 Restart=always
 RestartSec=30

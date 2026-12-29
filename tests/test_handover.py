@@ -469,6 +469,7 @@ class TwoMachines(unittest.TestCase):
                   mock.patch.object(adm, "job_alive", lambda unit: unit in self.here()["running"] or
                                     any(un == unit for un, _ in self.here()["jobs"])),
                   mock.patch.object(adm, "_sleep", lambda s: time.sleep(0.01)),
+                  mock.patch.object(adm, "_sync_sleep", lambda s: None),  # no wall-clock pacing between simulated syncs
                   mock.patch.object(sbshared, "ensure_base", lambda cfg: False),
                   mock.patch.object(sbshared, "_sctl", lambda *a: self.kill_point() or (True, "")),
                   mock.patch.object(sbshared, "listening_ports", lambda: set()),

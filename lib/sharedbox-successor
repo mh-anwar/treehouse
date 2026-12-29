@@ -13,6 +13,7 @@ import argparse
 import glob
 import json
 import os
+import secrets
 import subprocess
 import sys
 import time
@@ -92,6 +93,9 @@ def _load_runtime(node, path=RUNTIME_STATE):
     rt = sb.read_json(path, None)
     if not isinstance(rt, dict) or rt.get("boot_id") != node.boot_id:
         return
+    # A new witness decision may have reached disk just before the daemon died.
+    if int(rt.get("epoch") or 0) < node.highest_epoch_seen:
+        return
     node.epoch = max(node.epoch, int(rt.get("epoch") or 0))
     node.highest_epoch_seen = max(node.highest_epoch_seen, int(rt.get("highest_epoch_seen") or 0))
     node.acting_epoch = max(node.acting_epoch, int(rt.get("acting_epoch") or 0))
@@ -110,7 +114,7 @@ def _user_follows_units():
     out = []
     for udir in glob.glob("/home/*/.config/systemd/user"):
         user = os.path.basename(os.path.dirname(os.path.dirname(os.path.dirname(udir))))
-        for svc in sbfollow.parse_follows_units(udir):
+        for svc in sbfollow.parse_follows_units(udir).values():
             out.append((user, svc["unit"]))
     return out
 
@@ -118,61 +122,75 @@ def _user_follows_units():
 def cmd_may_run(a):
     cfg = sb.load_config()
     mode = str(cfg.get("SUCCESSOR_MODE") or "off").strip().lower()
-    copies_on = str(cfg.get("SUCCESSOR_COPIES") or "off").strip().lower() == "on"
-    lease = sb.read_json(sbsuccessor.LEASE_RUN, None)
-    homes = (lease or {}).get("homes") if isinstance(lease, dict) else sbsuccessor.default_homes("", copies_on)
+    if a.active_only:
+        # The website and Telegram have their own rules on installations without automatic takeover.
+        # In active mode their system units can check the private decision as well as the public lease.
+        sys.exit(0 if mode != "active" or sbfed.role(cfg) == "primary" else 1)
     if mode != "active":
-        # When Successor is off or watch-only, allow role-following units on the primary and non-movable units anywhere.
-        if homes and a.name in homes and not (homes[a.name] or {}).get("movable"):
-            sys.exit(0)
         sys.exit(0 if sbfed.role(cfg) == "primary" else 1)
-    if sbsuccessor.lease_valid(lease, a.name, boottime(), homes=homes):
-        sys.exit(0)
-    sys.exit(1)
+    # A user's role-following service has no access to the private authority. Every such service requires
+    # the local lease, including a user service named "t3" (the T3 application itself never uses this gate).
+    lease = sb.read_json(sbsuccessor.LEASE_RUN, None)
+    me = sbfed.self_name(sb.boxes(cfg), "", os.uname().nodename)
+    sys.exit(0 if sbsuccessor.lease_valid(lease, a.name, boottime()) and lease.get("main") == me else 1)
 
 
 def arm_fence_timer(until_boottime_s):
-    """Arm a suspend-aware transient systemd timer (OnBootSec = CLOCK_BOOTTIME) as a second independent fence.
-
-    Returns True iff the timer was actually armed; callers must NEVER publish a lease if this returns False.
-    """
-    target_boot = max(int(boottime()) + 5, int(until_boottime_s))
-    subprocess.run(["systemctl", "stop", "sharedbox-successor-fence.timer"],
-                   capture_output=True, check=False, timeout=15)
-    subprocess.run(["systemctl", "reset-failed", "sharedbox-successor-fence.timer", "sharedbox-successor-fence.service"],
-                   capture_output=True, check=False, timeout=15)
-    r = subprocess.run(
-        ["systemd-run", "--quiet", "--collect", "--unit=sharedbox-successor-fence",
-         f"--on-boot={target_boot}s", "--timer-property=AccuracySec=1s",
-         "--description=treehouse Successor dead-man fence",
-         sys.executable, "-I", os.path.realpath(__file__), "fence"],
-        capture_output=True, check=False, timeout=15,
-    )
-    return r.returncode == 0
-
-
-def disarm_fence_timer():
-    subprocess.run(["systemctl", "stop", "sharedbox-successor-fence.timer"],
-                   capture_output=True, check=False, timeout=15)
+    """Give each permit an independent deadline. A failed renewal must never cancel the last working timer."""
+    if until_boottime_s <= boottime():
+        return False
+    try:
+        r = subprocess.run(
+            ["systemd-run", "--quiet", "--collect", "--unit=sharedbox-successor-fence-" + secrets.token_hex(8),
+             f"--on-boot={until_boottime_s:.6f}s", "--timer-property=AccuracySec=1s", "--timer-property=WakeSystem=yes",
+             "--description=treehouse Successor permit expiry",
+             sys.executable, "-I", os.path.realpath(__file__), "fence", "--expired"],
+            capture_output=True, check=False, timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return r.returncode == 0 and boottime() < until_boottime_s
 
 
 def cmd_fence(a):
-    """Stop all movable role services (system + user `--follows-main`). With copies off, T3 is NEVER stopped."""
-    clear_lease()
-    for unit in MOVABLE_SYSTEM_UNITS:
-        subprocess.run(["systemctl", "stop", unit], capture_output=True, check=False, timeout=30)
-    for user, unit in _user_follows_units():
-        subprocess.run(["systemctl", f"--machine={user}@.host", "--user", "stop", unit],
-                       capture_output=True, check=False, timeout=30)
-    # Verify movable system units actually stopped within STOP_S
+    """Stop role services together. A later permit supersedes an older timer. Never stop local T3."""
+    with sb.file_lock(sbsuccessor.LEASE_RUN + ".lock", wait=sbsuccessor.STOP_S):
+        if getattr(a, "expired", False):
+            cfg = sb.load_config()
+            if str(cfg.get("SUCCESSOR_MODE") or "off").strip().lower() != "active" or sbfed.role(cfg) == "primary":
+                return
+        stop_role_services()
+
+
+def stop_role_services():
+    """All stop requests and checks share the same deadline, including user services."""
     deadline = boottime() + sbsuccessor.STOP_S
-    while boottime() < deadline:
-        still = [u for u in MOVABLE_SYSTEM_UNITS
-                 if subprocess.run(["systemctl", "is-active", "--quiet", u], check=False).returncode == 0]
-        if not still:
+    clear_lease()
+    targets = [(["systemctl"], u) for u in MOVABLE_SYSTEM_UNITS]
+    targets += [(["systemctl", f"--machine={user}@.host", "--user"], u) for user, u in _user_follows_units()]
+
+    def call(cmd):
+        try:
+            return subprocess.run(cmd, capture_output=True, text=True, timeout=max(0.1, min(5, deadline - boottime())))
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+
+    for manager, unit in targets:
+        call([*manager, "--no-block", "stop", "--", unit])
+    while targets and boottime() < deadline:
+        pending = []
+        for manager, unit in targets:
+            if boottime() >= deadline:
+                raise SystemExit("successor fence: stop deadline reached")
+            result = call([*manager, "show", "-p", "ActiveState", "--value", "--", unit])
+            if not result or result.returncode or result.stdout.strip() not in ("inactive", "failed"):
+                pending.append((manager, unit))
+        if not pending:
             return
+        targets = pending
         time.sleep(1)
-    print("successor fence: movable units failed to stop within bound", file=sys.stderr)
+    # Unknown state counts as a failure. The daemon must not resume as if the fence had succeeded.
+    raise SystemExit("successor fence: could not verify all role services stopped within the deadline")
 
 
 def _promote_movable_services():
@@ -204,9 +222,9 @@ def _rank_extra_wait(cfg, me):
         if me in (st.get("ineligible") or {}):
             return None
         order = st.get("order") or []
-        return (order.index(me) * RANK_STAGGER_S) if me in order else 0.0
+        return (order.index(me) * RANK_STAGGER_S) if me in order else None
     except Exception:
-        return 0.0
+        return None
 
 
 def watch_pass(node, send, seen, clock=None, extra_wait=None, log=_watch_log):
@@ -231,6 +249,26 @@ def watch_pass(node, send, seen, clock=None, extra_wait=None, log=_watch_log):
     return {"ts": int(time.time()), "main": node.main, "silent_s": round(node.observed_wait(clock())), "error": ""}
 
 
+def publish_grant(node, reply, held_permit):
+    """Publishing and an earlier timer's stop must not race. Never cancel an unexpired timer on renewal."""
+    if not arm_fence_timer(node.permit_until_mono):
+        node.permit_until_mono = -1.0
+        cmd_fence(None)
+        _watch_log({"ts": int(time.time()), "event": "fence_arm_failed", "epoch": node.epoch})
+        return False
+    with sb.file_lock(sbsuccessor.LEASE_RUN + ".lock", wait=sbsuccessor.STOP_S):
+        if node.must_fence(boottime()):
+            stop_role_services()
+            return False
+        old = sb.read_json(sbsuccessor.LEASE_RUN, None)
+        resume = not held_permit or not sbsuccessor.lease_valid(old, "role", boottime()) \
+            or old.get("epoch") != node.epoch or old.get("main") != node.name
+        write_lease(node.epoch, node.permit_until_mono, node.name, reply.get("homes"))
+    if resume:
+        _promote_movable_services()
+    return True
+
+
 def cmd_run(a):
     cfg = sb.load_config()
     mode = str(cfg.get("SUCCESSOR_MODE") or "off").strip().lower()
@@ -253,7 +291,12 @@ def cmd_run(a):
     if mode == "active" and isinstance(auth, dict) and auth.get("epoch"):
         node.sync_view(auth, boottime())
     _load_runtime(node)
-    held_permit = node.permit_until_mono > 0
+    if mode == "active":
+        os.makedirs(os.path.dirname(sbsuccessor.LEASE_RUN), mode=0o755, exist_ok=True)
+    held_permit = mode == "active" and (node.permit_until_mono > 0 or os.path.exists(sbsuccessor.LEASE_RUN))
+    if held_permit and node.must_fence(boottime()):
+        cmd_fence(a)
+        held_permit = False
     seen = {}
 
     while True:
@@ -268,15 +311,7 @@ def cmd_run(a):
                     send_m, rep = sbwitness.renew(node, send, boottime)
                     if rep.get("ok") and node.on_witness_grant_or_renew(send_m, rep, boottime()):
                         _save_runtime(node)
-                        # Verified suspend-aware fence timer is a prerequisite for publishing a lease!
-                        if arm_fence_timer(node.permit_until_mono):
-                            held_permit = True
-                            write_lease(node.epoch, node.permit_until_mono, me, rep.get("homes"))
-                        else:
-                            _watch_log({"ts": int(time.time()), "event": "fence_arm_failed", "epoch": node.epoch})
-                            node.permit_until_mono = -1.0
-                            cmd_fence(a)
-                            held_permit = False
+                        held_permit = publish_grant(node, rep, held_permit)
                     elif rep.get("epoch"):
                         prev_ep = node.epoch
                         node.sync_view(rep, boottime())
@@ -300,26 +335,19 @@ def cmd_run(a):
                         }, mode=0o600)
                     extra_wait = _rank_extra_wait(cfg, me)
                     if extra_wait is not None and node.candidate_ready(boottime()) and (
-                            node.observed_wait(boottime()) >= wait_s + extra_wait):
+                            node.observed_wait(boottime()) >= node.wait_s + extra_wait) and probe_control_write():
                         send_m = boottime()
                         rep = send("/takeover", {
                             "expected_epoch": node.epoch, "expected_counter": (node.obs_key or (0, 0))[1],
                             "boot_id": node.boot_id, "observed_wait_s": node.observed_wait(boottime()),
-                            "wait_s": wait_s,
+                            "wait_s": node.wait_s,
                         })
                         if rep.get("ok") and node.on_witness_grant_or_renew(send_m, rep, boottime()):
                             sb.write_json_durable(auth_path, rep, mode=0o600)
                             _save_runtime(node)
-                            if arm_fence_timer(node.permit_until_mono):
-                                held_permit = True
-                                write_lease(node.epoch, node.permit_until_mono, me, rep.get("homes"))
-                                _promote_movable_services()
-                            else:
-                                _watch_log({"ts": int(time.time()), "event": "fence_arm_failed", "epoch": node.epoch})
-                                node.permit_until_mono = -1.0
-                                cmd_fence(a)
-                                held_permit = False
-            except (OSError, ValueError, urllib.error.URLError) as ex:
+                            held_permit = publish_grant(node, rep, False)
+                seen["error"] = ""
+            except (OSError, ValueError, urllib.error.URLError, subprocess.TimeoutExpired) as ex:
                 if seen.get("error") != str(ex)[:160]:      # once per kind, not every 15 seconds
                     _watch_log({"ts": int(time.time()), "event": "witness_error", "error": str(ex)[:160]})
                 seen["error"] = str(ex)[:160]
@@ -328,7 +356,6 @@ def cmd_run(a):
                                               "silent_s": round(node.observed_wait(boottime()))}, mode=0o644)
         if mode == "active" and held_permit and node.must_fence(boottime()):
             cmd_fence(a)
-            disarm_fence_timer()
             held_permit = False
         if getattr(a, "once", False):
             return
@@ -339,9 +366,12 @@ def main():
     ap = argparse.ArgumentParser(prog="sharedbox-successor")
     sub = ap.add_subparsers(dest="cmd", required=True)
     x = sub.add_parser("may-run")
+    x.add_argument("--active-only", action="store_true")
     x.add_argument("name")
     x.set_defaults(fn=cmd_may_run)
-    sub.add_parser("fence").set_defaults(fn=cmd_fence)
+    fence = sub.add_parser("fence")
+    fence.add_argument("--expired", action="store_true")
+    fence.set_defaults(fn=cmd_fence)
     sub.add_parser("probe-write").set_defaults(fn=lambda a: sys.exit(0 if probe_control_write() else 1))
     sub.add_parser("status").set_defaults(fn=lambda a: print(json.dumps({
         "lease": sb.read_json(sbsuccessor.LEASE_RUN, None),

@@ -54,7 +54,7 @@ class Machines(unittest.TestCase):
         self.keys = {}
         for n in ("birchbox", "oakbox", "elmbox"):
             self.keygen(n)
-            self.keys[n] = sbfed.key_id(sbfed.clean_key(open(self.path(n) + ".pub").read()))
+            self.keys[n] = sbfed.key_id(sbfed.clean_key(Path(self.path(n) + ".pub").read_text()))
         self.signers = os.path.join(self.d, "witness_signers")
         self.url = self.start()
 
@@ -74,7 +74,7 @@ class Machines(unittest.TestCase):
 
     def register(self, names=("birchbox", "oakbox"), me="birchbox", **kw):
         return w.setup(self.url, me, {n: self.keys[n] for n in names}, "boot1", self.path(me), signers=self.signers,
-                       token=kw.get("token", self.token), wait=0, sleep=lambda s: None)
+                       token=kw.get("token", self.token), wait_s=kw.get("wait_s"), wait=0, sleep=lambda s: None)
 
     def node(self, name, boot="boot1"):
         return sbsuccessor.NodeState(name, boot, 0.0)
@@ -130,6 +130,18 @@ class Machines(unittest.TestCase):
         self.assertEqual(send("/view", {})["counter"], before)      # asking alone renews nothing
         self.assertTrue(w.renew(n, send, lambda: 2)[1]["ok"])
         self.assertEqual(send("/view", {})["counter"], before + 1)
+
+    def test_wait_is_shared_and_survives_membership_changes(self):
+        self.register(wait_s=900)
+        node, send = self.node("oakbox"), self.sender("oakbox")
+        node.sync_view(send("/view", {}), 700)
+        self.assertEqual(node.wait_s, 900)
+        self.register()  # older machine updating the member list
+        self.assertEqual(send("/view", {})["wait_s"], 900)
+        self.assertFalse(node.candidate_ready(1301))
+        self.assertTrue(node.candidate_ready(1600))
+        self.register(wait_s=500)
+        self.assertEqual(send("/view", {})["wait_s"], 600)
 
     def test_watching(self):
         self.register()

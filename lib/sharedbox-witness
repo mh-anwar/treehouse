@@ -81,11 +81,17 @@ class WitnessServer:
             except ValueError:
                 return 400, {"ok": False, "error": "bad doc"}
 
+            if not isinstance(req, dict):
+                return 400, {"ok": False, "error": "bad request"}
+            try:
+                wait_s = sbsuccessor.witness_wait(req.get("wait_s", sbsuccessor.WAIT_S))
+            except (ValueError, TypeError, OverflowError):
+                return 400, {"ok": False, "error": "invalid wait"}
             if path == "/bootstrap":
                 if self.ws.record:
                     return 200, self._sign_reply({"ok": False, "error": "already initialised"})
                 self.ws = sbsuccessor.WitnessState.bootstrap(
-                    req["main"], req.get("members") or [req["main"]], req.get("boot_id") or "", now)
+                    req["main"], req.get("members") or [req["main"]], req.get("boot_id") or "", now, wait_s=wait_s)
                 self._save()
                 r = self.ws.record
                 return 200, self._sign_reply({"ok": True, "epoch": r["epoch"], "main": r["main"],
@@ -101,7 +107,6 @@ class WitnessServer:
                 self._save()     # also a refusal may have issued a new token
                 return 200, self._sign_reply(rep if ok else {"ok": False, "error": why, **rep})
             if path == "/takeover":
-                wait_s = max(sbsuccessor.WAIT_S, float(req.get("wait_s") or sbsuccessor.WAIT_S))
                 ok, rep, why = self.ws.takeover(sender, req.get("expected_epoch", 0), req.get("expected_counter", 0),
                                                 req.get("boot_id", ""), req.get("observed_wait_s", 0), now,
                                                 wait_s=wait_s, why=req.get("why") or "main silent")
@@ -114,7 +119,8 @@ class WitnessServer:
                     self._save()
                 return 200, self._sign_reply({"ok": ok, **({} if ok else {"error": why})})
             if path == "/members":
-                ok, why = self.ws.set_members(sender, req.get("epoch", 0), req.get("members") or [], now)
+                ok, why = self.ws.set_members(sender, req.get("epoch", 0), req.get("members") or [], now,
+                                              wait_s=wait_s if "wait_s" in req else None)
                 if ok:
                     self._save()
                 return 200, self._sign_reply({"ok": ok, **({"members": self.ws.record["members"]} if ok else {"error": why})})

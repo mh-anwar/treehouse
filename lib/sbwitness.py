@@ -211,7 +211,7 @@ def patient(f, seconds, sleep=time.sleep):
             sleep(3)
 
 
-def setup(url, me, keys, boot_id, key_path, signers=None, token="", wait=90, sleep=time.sleep):
+def setup(url, me, keys, boot_id, key_path, signers=None, token="", wait=90, sleep=time.sleep, wait_s=None):
     """Trust the witness at `url` and register `keys` ({machine: key}) with `me` as the main one, or, when it already has a
     record, bring its list of machines up to date. Safe to run again. Returns the names registered."""
     if not URL_RE.fullmatch(url or ""):
@@ -226,6 +226,9 @@ def setup(url, me, keys, boot_id, key_path, signers=None, token="", wait=90, sle
         write_signers(key, signers)
     ids = {n: member_id(k) for n, k in keys.items()}
     bodies = {"members": sorted(ids.values()), "keys": {ids[n]: k for n, k in keys.items()}}
+
+    if wait_s is not None:
+        bodies["wait_s"] = wait_s
 
     def send(path, payload, headers=None):
         return post(url, path, ids[me], payload, key_path, signers=signers, headers=headers)

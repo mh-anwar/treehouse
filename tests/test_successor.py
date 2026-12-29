@@ -55,10 +55,112 @@ class TimingAndHomes(unittest.TestCase):
             os.makedirs(os.path.join(td, "successor"), exist_ok=True)
             sb.write_json_durable(os.path.join(td, sbsuccessor.AUTHORITY_REL),
                                   {"epoch": 2, "main": "birchbox", "members": ["birchbox", "oakbox"]}, mode=0o600)
-            self.assertEqual(sbsuccessor.effective_role(cfg, td, "birchbox"), "primary")
-            self.assertEqual(sbsuccessor.effective_role(cfg, td, "oakbox"), "secondary")
+            lease = os.path.join(td, "lease")
+            with mock.patch.object(sbsuccessor, "LEASE_RUN", lease), mock.patch.object(sbsuccessor.time, "clock_gettime", return_value=50):
+                self.assertEqual(sbsuccessor.effective_role(cfg, td, "birchbox"), "secondary")
+                for epoch, deadline, role in [(1, 60, "secondary"), (2, 50, "secondary"), (2, 60, "primary"),
+                                              (2, "bad", "secondary"), (2, float("nan"), "secondary")]:
+                    sb.write_json(lease, {"epoch": epoch, "until_mono": deadline, "main": "birchbox"})
+                    self.assertEqual(sbsuccessor.effective_role(cfg, td, "birchbox"), role)
+                    self.assertEqual(sbsuccessor.effective_role(cfg, td, "oakbox"), "secondary")
             # Old code (sbfed.role) only reads BOX_ROLE -> boots safely as secondary!
             self.assertEqual(sbfed.role(cfg), "secondary")
+
+    def test_stale_runtime_cannot_restore_a_former_main(self):
+        daemon = load_script("sharedbox-successor")
+        node = sbsuccessor.NodeState("oakbox", "boot")
+        self.assertEqual(sbsuccessor.wait_params(60)[0], sbsuccessor.PERMIT_S)
+        grant = {"epoch": 1, "main": "oakbox"}
+        self.assertFalse(node.on_witness_grant_or_renew(0, grant, 500))
+        self.assertTrue(node.on_witness_grant_or_renew(500, grant, 501))
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "runtime")
+            daemon._save_runtime(node, path)
+            node.sync_view({"epoch": 2, "main": "birchbox"}, 502)
+            daemon._load_runtime(node, path)
+            self.assertEqual(node.main, "birchbox")
+            self.assertTrue(node.must_fence(503))
+
+
+class RoleServices(unittest.TestCase):
+    def setUp(self):
+        self.daemon = load_script("sharedbox-successor")
+        self.root = self.enterContext(tempfile.TemporaryDirectory())
+        self.lease = os.path.join(self.root, "lease")
+        self.enterContext(mock.patch.object(sbsuccessor, "LEASE_RUN", self.lease))
+        self.enterContext(mock.patch.object(sb, "STATE_DIR", self.root))
+        self.enterContext(mock.patch.object(self.daemon, "boottime", return_value=700))
+
+    def test_site_and_bot_require_matching_authority_only_when_active(self):
+        cfg = {"BOX_ROLE": "secondary", "SUCCESSOR_MODE": "off"}
+        self.enterContext(mock.patch.object(sb, "load_config", return_value=cfg))
+        self.enterContext(mock.patch.object(sbfed, "self_name", return_value="oakbox"))
+        self.enterContext(mock.patch.object(sbsuccessor.time, "clock_gettime", return_value=700))
+
+        def allowed(name):
+            with mock.patch.object(sys, "argv", ["prog", "may-run", "--active-only", name]), self.assertRaises(SystemExit) as cm:
+                self.daemon.main()
+            return cm.exception.code == 0
+
+        self.assertTrue(allowed("site"))
+        cfg["SUCCESSOR_MODE"] = "watch"
+        self.assertTrue(allowed("bot"))
+        cfg["SUCCESSOR_MODE"] = "active"
+        self.assertFalse(allowed("site"))
+        os.mkdir(os.path.join(self.root, "successor"))
+        sb.write_json(os.path.join(self.root, sbsuccessor.AUTHORITY_REL), {"main": "oakbox", "epoch": 2})
+        for epoch, until, ok in [(1, 800, False), (2, 701, True), (2, 700, False)]:
+            self.daemon.write_lease(epoch, until, "oakbox", path=self.lease)
+            self.assertEqual(allowed("bot"), ok)
+            self.assertEqual(allowed("site"), ok)
+
+    def test_renewal_after_fence_resumes_once_and_failure_closes_gate(self):
+        daemon = self.daemon
+        node = sbsuccessor.NodeState("oakbox", "boot")
+        node.sync_view({"epoch": 2, "main": "oakbox"}, 650)
+        node.permit_until_mono = 900
+        write = daemon.write_lease
+        with mock.patch.object(daemon, "arm_fence_timer", side_effect=[True, True, False]), \
+                mock.patch.object(daemon, "write_lease", side_effect=lambda *args: write(*args, path=self.lease)), \
+                mock.patch.object(daemon, "_promote_movable_services") as promote, \
+                mock.patch.object(daemon, "cmd_fence") as fence, mock.patch.object(daemon, "_watch_log"):
+            self.assertTrue(daemon.publish_grant(node, {}, True))  # timer removed the last lease
+            self.assertTrue(daemon.publish_grant(node, {}, True))
+            promote.assert_called_once()
+            self.assertFalse(daemon.publish_grant(node, {}, True))
+            fence.assert_called_once()
+            self.assertTrue(node.must_fence(700))
+
+    def test_stale_timer_cannot_stop_renewed_role(self):
+        daemon = self.daemon
+        with mock.patch.object(sb, "load_config", return_value={"SUCCESSOR_MODE": "active"}), \
+                mock.patch.object(sbfed, "role", side_effect=["primary", "secondary"]), \
+                mock.patch.object(daemon, "stop_role_services") as stop:
+            daemon.cmd_fence(mock.Mock(expired=True))
+            stop.assert_not_called()
+            daemon.cmd_fence(mock.Mock(expired=True))
+            stop.assert_called_once()
+
+    def test_fence_checks_user_services_too(self):
+        daemon = self.daemon
+        with mock.patch.object(daemon.glob, "glob", return_value=["/home/ada/.config/systemd/user"]), \
+                mock.patch.object(sbfollow, "parse_follows_units", return_value={"demo": {"unit": "sb-demo.service"}}), \
+                mock.patch.object(daemon, "clear_lease"), \
+                mock.patch.object(daemon.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "inactive")) as run:
+            daemon.stop_role_services()
+            cmds = [c.args[0] for c in run.call_args_list]
+            self.assertEqual(len(cmds), 2 * (len(daemon.MOVABLE_SYSTEM_UNITS) + 1))
+            self.assertEqual([c[3] for c in cmds if "--machine=ada@.host" in c], ["--no-block", "show"])
+            self.assertNotIn("sb-t3.service", str(cmds))
+
+    def test_independent_timer_keeps_existing_deadline_on_failure(self):
+        daemon = self.daemon
+        with mock.patch.object(daemon.subprocess, "run", side_effect=subprocess.TimeoutExpired("timer", 15)) as run:
+            self.assertFalse(daemon.arm_fence_timer(600))
+            run.assert_not_called()
+            self.assertFalse(daemon.arm_fence_timer(800))
+            run.assert_called_once()
+            self.assertIn("--timer-property=WakeSystem=yes", run.call_args.args[0])
 
 
 class WitnessProtocol(unittest.TestCase):
@@ -96,6 +198,12 @@ class WitnessProtocol(unittest.TestCase):
         self.assertEqual(rep1["main"], "oakbox")
         self.assertFalse(ok2)
         self.assertIn("CAS", why2)
+
+    def test_wait_policy_is_enforced_even_if_candidate_asks_for_less(self):
+        ws = sbsuccessor.WitnessState.bootstrap("birchbox", ["oakbox"], "boot", 0, wait_s=900)
+        self.assertFalse(ws.takeover("oakbox", 1, 1, "boot", 700, 700, wait_s=600)[0])
+        self.assertFalse(ws.takeover("oakbox", 1, 1, "boot", float("nan"), 1000)[0])
+        self.assertTrue(ws.takeover("oakbox", 1, 1, "boot", 900, 900)[0])
 
     def test_standalone_witness_http_handler(self):
         mod = load_script("sharedbox-witness")
@@ -199,6 +307,48 @@ class DynamicRankingAndChainedRehoming(unittest.TestCase):
         issues = sbfollow.fleet_readiness_issues({"ashbox": rep})
         self.assertEqual(len(issues), 1)
         self.assertIn("ashbox", issues[0])
+
+    def test_standby_uses_current_maintenance_and_power_holds(self):
+        import sbadminsuccessor as admin
+        import sbpower
+        now = 100000
+        cfg = dict(sb.DEFAULTS, BOXES="birchbox=100.64.0.1 oakbox=100.64.0.2", BOX_ROLE="primary")
+        mark = {"at": now - 100, "until": now}
+        docs = {"oakbox": {"ts": now, "maintenance": mark}}
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(sb, "STATE_DIR", root), \
+                mock.patch.object(admin, "fed_me", return_value="birchbox"), \
+                mock.patch.object(admin, "fed_state", return_value={"docs": docs}), \
+                mock.patch.object(admin.time, "time", return_value=now), \
+                mock.patch.object(admin, "_load_conf", return_value={}):
+            def reason():
+                return admin.successor_status(cfg)["ineligible"].get("oakbox")
+            self.assertIsNone(reason())
+            mark["until"] += 300
+            self.assertEqual(reason(), "in maintenance")
+            docs["birchbox"] = {"maintenance_for": {"oakbox": {"cleared": now}}}
+            self.assertIsNone(reason())
+            docs.pop("birchbox")
+            os.mkdir(os.path.join(root, "recovery"))
+            os.mkdir(os.path.join(root, "fed"))
+            sb.write_json(os.path.join(root, "recovery", "watch.json"), {"oakbox": {"maint_done": mark["at"]}})
+            self.assertIsNone(reason())
+            sb.write_json(os.path.join(root, sbpower.POWER_REL), {"holds": {"oakbox": {"at": now}}})
+            self.assertEqual(reason(), "turned off on purpose")
+
+    def test_standby_check_reports_a_missing_server_and_the_watch_limit(self):
+        import sbadminsuccessor as admin
+        cfg = dict(sb.DEFAULTS, BOXES="birchbox=100.64.0.1 oakbox=100.64.0.2")
+        state = {"me": "birchbox", "mode": "watch", "watching": {}, "order": ["oakbox"],
+                 "ineligible": {}, "role_locked": False, "witness": "https://example.net"}
+        with mock.patch.object(admin, "successor_status", return_value=state), \
+                mock.patch.object(admin.glob, "glob", return_value=["/home/ada/.config/systemd/user"]), \
+                mock.patch.object(sbfollow, "parse_follows_units", return_value={"demo": {"exec": "/missing/demo"}}):
+            result = admin.successor_test(cfg)
+            self.assertFalse(result["ready"])
+            self.assertIn("demo", str(result["issues"]))
+            self.assertIn("no recent successful check", str(result["issues"]))
+            self.assertFalse(admin.successor_action(dict(cfg, SUCCESSOR_MODE="watch"),
+                                                    {"op": "take", "confirmed_off": True}, "ada")["ok"])
 
     def test_admin_successor_actions_and_manual_take(self):
         adm = sbtestenv.load_admin()

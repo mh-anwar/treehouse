@@ -25,8 +25,10 @@ Pure logic, stdlib only. All I/O lives in sharedbox-successor, sbadminsuccessor.
 
 import hashlib
 import json
+import math
 import os
 import secrets
+import time
 
 PERMIT_S = 420.0          # 7 min from *sending* a renewal
 STOP_S = 90.0             # 90 s max from permit end to verified stop (then forced restart)
@@ -46,12 +48,20 @@ def timing_safe(permit_s=PERMIT_S, stop_s=STOP_S, wait_s=WAIT_S, clock_err=CLOCK
     return (permit_s + stop_s) * (1.0 + clock_err) < wait_s * (1.0 - clock_err)
 
 
+def witness_wait(seconds):
+    """Older witnesses have no stored wait. Their minimum is ten minutes."""
+    value = float(seconds)
+    if not math.isfinite(value):
+        raise ValueError("invalid witness wait")
+    return max(WAIT_S, value)
+
+
 def wait_params(wait_min=10):
     """Compute (permit_s, stop_s, wait_s) from SUCCESSOR_WAIT_MIN (minimum 10 min)."""
-    wm = max(10.0, float(wait_min or 10))
-    wait_s = wm * 60.0
+    wait_s = witness_wait(float(wait_min or 10) * 60)
     stop_s = STOP_S
-    permit_s = round(wait_s * 0.7, 1)
+    # A slower local preference must never extend a permit past the shortest wait a peer can use.
+    permit_s = PERMIT_S
     assert timing_safe(permit_s, stop_s, wait_s), "timing inequality violated"
     return permit_s, stop_s, wait_s
 
@@ -73,7 +83,7 @@ class WitnessState:
         self.record = dict(record) if isinstance(record, dict) else {}
 
     @classmethod
-    def bootstrap(cls, main, members, boot_id, now, homes=None):
+    def bootstrap(cls, main, members, boot_id, now, homes=None, wait_s=WAIT_S):
         mems = sorted(set(members) | {main})
         tok = _reply_token(1, 1, main)
         return cls({
@@ -84,6 +94,7 @@ class WitnessState:
             "counter": 1,
             "boot_id": str(boot_id),
             "reply_token": tok,
+            "wait_s": witness_wait(wait_s),
             "last_seen": float(now),
             "restart_until": 0.0,
             "forced": False,
@@ -132,7 +143,7 @@ class WitnessState:
         r["restart_until"] = min(float(now) + dur, cap)
         return True, ""
 
-    def set_members(self, sender, epoch, members, now):
+    def set_members(self, sender, epoch, members, now, wait_s=None):
         """Only the current main updates the member list (add after counting locally; remove before stopping)."""
         r = self.record
         if not r or sender != r["main"] or int(epoch) != int(r["epoch"]):
@@ -140,6 +151,8 @@ class WitnessState:
         mems = sorted({str(m) for m in members if m})
         if r["main"] not in mems:
             return False, "current main must remain in members"
+        if wait_s is not None:
+            r["wait_s"] = witness_wait(wait_s)
         r["members"] = mems
         return True, ""
 
@@ -155,7 +168,8 @@ class WitnessState:
             return False, self.public_view(), f"{candidate} is already main"
         if int(expected_epoch) != int(r["epoch"]) or int(expected_counter) != int(r["counter"]):
             return False, self.public_view(), "state changed (CAS mismatch)"
-        if float(observed_wait_s) < float(wait_s):
+        wait_s = max(witness_wait(r.get("wait_s", WAIT_S)), witness_wait(wait_s))
+        if not math.isfinite(float(observed_wait_s)) or float(observed_wait_s) < wait_s:
             return False, self.public_view(), "candidate wait shorter than required"
         # Respect bounded restart announcement: takeover waits until max(last_seen, restart_until) + wait_s
         base = max(float(r["last_seen"]), float(r.get("restart_until") or 0.0))
@@ -185,6 +199,7 @@ class WitnessState:
         if not r:
             return {}
         return {"epoch": r["epoch"], "main": r["main"], "members": list(r["members"]),
+                "wait_s": witness_wait(r.get("wait_s", WAIT_S)),
                 "counter": r["counter"], "forced": bool(r.get("forced")), "why": r.get("why") or "",
                 "homes": dict(r.get("homes") or {})}
 
@@ -217,7 +232,7 @@ class NodeState:
         self.boot_mono = float(boot_mono)
         self.permit_s = float(permit_s)
         self.stop_s = float(stop_s)
-        self.wait_s = float(wait_s)
+        self.local_wait_s = self.wait_s = float(wait_s)
         # Durable fields (survive crash/reboot)
         self.highest_epoch_seen = 0
         self.acting_epoch = 0       # epoch in which this node already acted as main
@@ -255,6 +270,8 @@ class NodeState:
             return
         if ep == self.epoch and self.obs_key is not None and ep == self.obs_key[0] and cnt < self.obs_key[1]:
             return
+        if "wait_s" in view:
+            self.wait_s = max(self.local_wait_s, witness_wait(view["wait_s"]))
         if ep > self.highest_epoch_seen:
             self.highest_epoch_seen = ep
             # Learning a newer epoch where someone else is main fences us immediately
@@ -287,7 +304,7 @@ class NodeState:
         if self.main == self.name:
             self.permit_until_mono = float(send_mono) + self.permit_s
             self.required_peers = {m for m in self.members if m != self.name}
-            return True
+            return self.permit_until_mono > now_mono
         return False
 
     def confirm_peer(self, main_name, epoch, now_mono):
@@ -335,7 +352,7 @@ class NodeState:
 
     def must_fence(self, now_mono):
         """True when a former/expired main must stop its movable role services."""
-        return self.main == self.name and float(now_mono) >= self.permit_until_mono
+        return self.main != self.name or self.epoch < self.highest_epoch_seen or float(now_mono) >= self.permit_until_mono
 
     def candidate_ready(self, now_mono):
         """Can this node request takeover from the witness now?"""
@@ -432,10 +449,13 @@ def effective_role(cfg, state_dir, me):
     try:
         with open(path) as f:
             auth = json.load(f)
-    except (OSError, ValueError):
-        return "secondary" if str(cfg.get("BOX_ROLE") or "").strip().lower() == "secondary" else "primary"
-    if isinstance(auth, dict) and auth.get("main"):
-        return "primary" if auth["main"] == me else "secondary"
+        with open(LEASE_RUN) as f:
+            lease = json.load(f)
+        if isinstance(auth, dict) and isinstance(lease, dict) and me and auth.get("main") == lease.get("main") == me \
+                and auth.get("epoch") == lease.get("epoch") and lease_valid(lease, "role", time.clock_gettime(time.CLOCK_BOOTTIME)):
+            return "primary"
+    except (OSError, ValueError, AttributeError):
+        pass
     return "secondary"
 
 
@@ -445,11 +465,9 @@ def lease_valid(lease_doc, service_name, now_mono, homes=None):
         return True  # non-movable local service (e.g. T3 with copies off) is never gated by the main lease
     if not isinstance(lease_doc, dict):
         return False
-    if float(lease_doc.get("until_mono") or 0) <= float(now_mono):
-        return False
-    if int(lease_doc.get("epoch") or 0) <= 0:
-        return False
-    return True
+    until, epoch = lease_doc.get("until_mono"), lease_doc.get("epoch")
+    return (type(epoch) is int and epoch > 0 and type(until) in (int, float)
+            and now_mono < until < math.inf)
 
 
 def takeover_message(old_main, new_main, silent_time, took_time, copies_on=False, copy_gap=""):

@@ -241,6 +241,11 @@ export class SuccessorWitness {
     } catch {
       return new Response("bad doc", { status: 400 });
     }
+    if (!req || typeof req !== "object" || Array.isArray(req)) {
+      return new Response("bad request", { status: 400 });
+    }
+    const requestedMs = Number(req.wait_s ?? 600) * 1000;
+    if (!Number.isFinite(requestedMs)) return new Response("invalid wait", { status: 400 });
     const now = Date.now();
     // Bootstrap allowed only once when no authority exists yet (fails closed if BOOTSTRAP_TOKEN is unset!)
     if (url.pathname === "/bootstrap") {
@@ -266,7 +271,7 @@ export class SuccessorWitness {
       const auth = {
         v: 1, epoch: 1, main, members: [...new Set([...members, main])].sort(),
         counter: 1, boot_id: String(boot_id || ""), reply_token: tok,
-        last_seen_ms: commitNow, restart_until_ms: 0,
+        last_seen_ms: commitNow, restart_until_ms: 0, wait_ms: Math.max(WAIT_MS_DEFAULT, requestedMs),
       };
       this._saveAuth(auth);
       return this._signReply({ ok: true, epoch: auth.epoch, main: auth.main, members: auth.members, counter: auth.counter, reply_token: tok });
@@ -280,7 +285,8 @@ export class SuccessorWitness {
     if (url.pathname === "/view") {
       const auth = this._loadAuth();
       if (!auth) return this._signReply({ ok: false, error: "not initialised" });
-      return this._signReply({ ok: true, epoch: auth.epoch, main: auth.main, counter: auth.counter, members: auth.members });
+      return this._signReply({ ok: true, epoch: auth.epoch, main: auth.main, counter: auth.counter,
+        members: auth.members, wait_s: (auth.wait_ms || WAIT_MS_DEFAULT) / 1000 });
     }
 
     if (url.pathname === "/renew") {
@@ -315,14 +321,14 @@ export class SuccessorWitness {
       const commitNow = Date.now();
       const auth = this._loadAuth();
       if (!auth) return this._signReply({ ok: false, error: "not initialised" });
-      const waitMs = Math.max(WAIT_MS_DEFAULT, Number(req.wait_s || 600) * 1000);
+      const waitMs = Math.max(WAIT_MS_DEFAULT, auth.wait_ms || 0, requestedMs);
       if (!auth.members.includes(sender) || sender === auth.main) {
         return this._signReply({ ok: false, error: "not eligible", epoch: auth.epoch, main: auth.main, counter: auth.counter, members: auth.members });
       }
       if (Number(req.expected_epoch) !== auth.epoch || Number(req.expected_counter) !== auth.counter) {
         return this._signReply({ ok: false, error: "CAS mismatch", epoch: auth.epoch, main: auth.main, counter: auth.counter, members: auth.members });
       }
-      if (Number(req.observed_wait_s || 0) * 1000 < waitMs) {
+      if (!Number.isFinite(req.observed_wait_s) || req.observed_wait_s * 1000 < waitMs) {
         return this._signReply({ ok: false, error: "candidate wait too short", epoch: auth.epoch, main: auth.main, counter: auth.counter, members: auth.members });
       }
       const base = Math.max(auth.last_seen_ms, auth.restart_until_ms || 0);
@@ -360,6 +366,7 @@ export class SuccessorWitness {
       const mems = [...new Set((req.members || []).map(String))].sort();
       if (!mems.includes(auth.main)) return this._signReply({ ok: false, error: "main must stay in members" });
       auth.members = mems;
+      if ("wait_s" in req) auth.wait_ms = Math.max(WAIT_MS_DEFAULT, requestedMs);
       if (req.keys && typeof req.keys === "object") {
         for (const [m, pubB64] of Object.entries(req.keys)) {
           this.sql.exec("INSERT OR REPLACE INTO keys (name, pub_b64) VALUES (?, ?)", m, String(pubB64));
