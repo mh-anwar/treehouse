@@ -22,10 +22,10 @@ FILE = ".treehouse/checks.toml"
 MAX_FILE = 256 * 1024
 NAME = re.compile(r"[a-z][a-z0-9_-]{0,39}")
 BRANCH = re.compile(r"(?!.*(?:\.\.|//|@\{|\.lock(?:/|$)|/\.|\.$|/$))[A-Za-z0-9_][A-Za-z0-9._/@+-]{0,120}")
-RUNNERS = ("unittest", "pytest", "node", "jest", "vitest", "go", "cargo", "plain")
+RUNNERS = ("unittest", "pytest", "node", "jest", "vitest", "go", "cargo", "exit-code")
 TOP = {"version", "land", "targets", "required", "wide", "first", "shared", "batch", "budget", "flaky", "toolchain", "checks",
        "paths"}
-CHECK = {"run", "runner", "dir", "timeout", "portable"}
+CHECK = {"run", "runner", "dir", "timeout"}
 MAX_LOG = 64 << 20
 QUEUE_PATIENCE = 6 * 3600     # waiting for a turn on a full machine is not the check's own time
 
@@ -159,18 +159,16 @@ def parse(data):
             raise BadMap(f"the check {name!r} has a key nobody knows: {extra[0]!r}")
         runner, folder, timeout = c.get("runner"), c.get("dir", "."), c.get("timeout", 3600)
         if runner not in RUNNERS:
-            raise BadMap(f"the check {name!r} must say its `runner`: {', '.join(RUNNERS)}")
+            raise BadMap(f"the check {name!r} must say its `runner`: {', '.join(RUNNERS)} (exit-code: this program's exit code is proof enough)")
         if not isinstance(folder, str) or not folder or "\0" in folder or folder.startswith("/") or ".." in folder.split("/"):
             raise BadMap(f"the check {name!r} has a `dir` outside the project")
         if type(timeout) is not int or not 1 <= timeout <= 86400:
             raise BadMap(f"the check {name!r} needs a `timeout` from 1 to 86400 seconds")
-        if type(c.get("portable", False)) is not bool:
-            raise BadMap(f"the check {name!r}: `portable` is true or false")
         checks[name] = {"run": argv(c.get("run"), f"`run` of the check {name!r}"), "runner": runner,
-                        "dir": os.path.normpath(folder), "timeout": timeout, "portable": c.get("portable", False)}
+                        "dir": os.path.normpath(folder), "timeout": timeout}
     land = d.get("land", False)
-    if land is not False and land not in ("push", "hosted"):
-        raise BadMap('`land` must be "push", "hosted" or false')
+    if land is not False and land != "push":
+        raise BadMap('`land` must be "push" or false')
     targets = d.get("targets", [])
     if not isinstance(targets, list) or not all(isinstance(t, str) and BRANCH.fullmatch(t) for t in targets):
         raise BadMap("`targets` must be a list of branch names")
@@ -283,29 +281,40 @@ def _sum(obj):
 
 # ---------- running ----------
 
-def environment(portable=False):
-    """The caller's environment without what would point git at another repository."""
+def environment():
+    """The caller's environment without what would point git at another repository. A candidate is a private folder of this
+    machine and its toolchain is part of the result, so the check queue may not send its checks to another machine."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    if not portable:     # it said nothing about working elsewhere, so the check queue may not send it to another machine
-        env.update(TREEHOUSE_ROUTE="local", TREEHOUSE_HEAVY_HERE="1")
+    env.update(TREEHOUSE_ROUTE="local", TREEHOUSE_HEAVY_HERE="1")
     return env
 
 
 ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
-COUNTS = {"unittest": r"^Ran (\d+) tests? in ", "node": r"^(?:#|\u2139) tests (\d+)", "cargo": r"^running (\d+) tests?$",
-          "jest": r"^Tests:\s.*?(\d+) total", "vitest": r"^\s*Tests\s.*\((\d+)\)"}
+# How many tests really passed, by the runner's own words. A skipped test shows nothing.
+PASSED = {"pytest": r"^=*\s*(?:\d+ [a-z]+, )*(\d+) passed\b.* in [\d.]+s", "node": r"^(?:#|\u2139) pass (\d+)$",
+          "cargo": r"^test result: \w+\. (\d+) passed;", "jest": r"^Tests:\s.*?\b(\d+) passed", "vitest": r"^\s*Tests\s.*?\b(\d+) passed",
+          "go": r"^\s*--- PASS: ()"}
+
+
+def executed(runner, out):
+    """How many tests passed; None when the output doesn't say."""
+    if runner == "unittest":
+        ran, skipped = re.findall(r"^Ran (\d+) tests? in ", out, re.M), re.findall(r"^(?:OK|FAILED) \(.*?\bskipped=(\d+)", out, re.M)
+        return max(0, sum(map(int, ran)) - sum(map(int, skipped))) if ran else None
+    found = re.findall(PASSED[runner], out, re.M)
+    return sum(int(x or 1) for x in found) if found else None
 
 
 def judge(runner, code, out):
-    """(outcome, why) from a runner's own exit code and output. Outcomes: passed, failed, empty (no test ran), timeout, stopped
-    (the machine ended it, so it says nothing about the change)."""
+    """(outcome, why) from a runner's own exit code and output. Outcomes: passed, failed, empty (nothing shows that a test ran),
+    timeout, stopped (the machine ended it, so it says nothing about the change)."""
     out = ANSI.sub("", out)
     if code and re.search(r"^\[treehouse\] (?:this job was stopped|the machine, or all heavy jobs)", out, re.M):
         return "stopped", "the machine ran out of memory for it"
     if code == 124:
         return "timeout", "it took longer than its time limit"
     none = "it found no tests to run"
-    if runner == "pytest" and code == 5 or runner == "unittest" and code == 5:
+    if code == 5 and runner in ("pytest", "unittest"):
         return "empty", none
     if runner in ("jest", "vitest") and re.search(r"No test(?:s| files) found", out):
         return "empty", none
@@ -317,13 +326,14 @@ def judge(runner, code, out):
         if code < 0 or code > 128:
             what = what or f"it was ended by signal {-code if code < 0 else code - 128}"
         return "failed", what or f"exit code {code}"
-    if runner == "go":
-        ran = [ln for ln in re.findall(r"^ok\s+\S+.*$", out, re.M) if "[no tests to run]" not in ln]
-        return ("passed", "") if ran else ("empty", none)
-    if runner in COUNTS:
-        n = [int(x) for x in re.findall(COUNTS[runner], out, re.M)]
-        return ("passed", "") if sum(n) else ("empty", none if n else "nothing in its output shows that a test ran")
-    return "passed", ""
+    if runner == "exit-code":
+        return "passed", ""
+    n = executed(runner, out)
+    if n:
+        return "passed", ""
+    if n == 0:
+        return "empty", "no test in it ran, they were all skipped or there are none"
+    return "empty", "nothing in its output shows that a test passed" + (" (go test shows it with -v)" if runner == "go" else "")
 
 
 def _end(session):
@@ -368,19 +378,19 @@ def run(name, check, tree, log, keep=()):
     if cwd is None:
         return done("failed", f"the folder {check['dir']} isn't there")
     cmd = list(check["run"])
-    # The time limit starts when the check does, not when it joins the queue, so it goes inside. A portable check stays bare:
-    # the check queue recognises what may move by the command itself.
+    # The time limit starts when the check does, not when it joins the queue, so it goes inside.
     limit = shutil.which("timeout")
-    if limit and not check["portable"]:
-        cmd = [limit, "--kill-after=15", str(check["timeout"]), *cmd]
+    if not limit:
+        return done("stopped", "this machine has no `timeout` program to hold it to its time limit")
+    cmd = [limit, "--kill-after=15", str(check["timeout"]), *cmd]
     heavy = shutil.which("heavy")
     if heavy:
         cmd = [heavy, "--", *cmd]
-    most = check["timeout"] + (30 if limit and not heavy else QUEUE_PATIENCE if heavy else 0)
+    most = check["timeout"] + (QUEUE_PATIENCE if heavy else 30)
     with open(log, "wb") as f:
         try:
             p = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT,
-                                 env=environment(check["portable"]), start_new_session=True, pass_fds=keep)
+                                 env=environment(), start_new_session=True, pass_fds=keep)
         except OSError:
             return done("failed", "its program can't be started", 127)
         ended = ""
