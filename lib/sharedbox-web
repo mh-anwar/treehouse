@@ -11,7 +11,7 @@ the gate verified; the gate passes both, and root re-verifies the token itself b
 This file is the HTTP side: requests in, form actions, answers out. What they show is in the sbweb modules, each on
 the ones before it: sbwebassets (styles, scripts), sbwebcore (config, calls to root), sbwebhtml (page frame, buttons),
 sbwebstats (measurements, charts), sbwebevents (the activity log), then the cards (sbwebmachines, sbwebusage,
-sbwebservers, sbwebpeople, sbwebt3app, sbwebaccount, sbwebowner, sbwebhistory), then sbwebpages (whole pages and their tabs).
+sbwebservers, sbwebpeople, sbwebteam, sbwebt3app, sbwebaccount, sbwebowner, sbwebhistory), then sbwebpages (whole pages and their tabs).
 """
 
 import hmac
