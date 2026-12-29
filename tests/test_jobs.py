@@ -224,6 +224,31 @@ class Heavy(unittest.TestCase):
 
 
 class Note(unittest.TestCase):
+    def test_soft_limit_counts_only_the_account(self):
+        box = sbtestenv.load_box()
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(sb, "slice_path", return_value=d), \
+                mock.patch.object(box, "AUTO_STATE", f"{d}/state.json"), mock.patch.object(box, "log_issue") as log:
+            def sample(total, own):
+                for name, high in (("memory.events", total), ("memory.events.local", own)):
+                    with open(f"{d}/{name}", "w") as f:
+                        f.write(f"high {high}\n")
+                box.auto_issues()
+
+            with open(f"{d}/cpu.stat", "w") as f:
+                f.write("throttled_usec 0\n")
+            sample(0, 0)
+            sample(500, 0)  # only heavy.slice hit its limit
+            log.assert_not_called()
+            with open(f"{d}/memory.high", "w") as f:
+                f.write("1073741824\n")
+            sb.write_json(box.AUTO_STATE, {"counters": {"mem_high": 500}})  # old, inclusive counter
+            sample(900, 200)  # establish a local baseline on upgrade
+            sample(1200, 300)  # exactly 100 local hits: below the reporting threshold
+            log.assert_not_called()
+            sample(1500, 401)
+            log.assert_called_once()
+            self.assertIn("RAM soft limit hit 101 times", log.call_args.args[0])
+
     def test_only_what_nobody_was_told(self):
         box = sbtestenv.load_box()
         said = lambda **d: box.memory_note({"oom_kill": 0, "oom": 0, "oom_own": 0, **d}, "28 GB")  # noqa: E731
