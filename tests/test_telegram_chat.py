@@ -426,7 +426,8 @@ class Chat(unittest.TestCase):
         self.assertEqual(self.calls[0][0], "deleteMessage")
         self.go()
         self.assertEqual(self.sent(), [("make me a site", None)])  # what was typed first isn't lost
-        self.assertNotIn("2468", json.dumps({n: self.store.get(n) for n in ("pins", "pending", "outbox", "chats")}))
+        kept = json.dumps({n: self.store.get(n) for n in ("pins", "pending", "outbox", "chats")})
+        self.assertNotRegex(kept, r"(?<![0-9a-f])2468(?![0-9a-f])")  # those digits inside the random hash are chance
 
     def test_phone_waits_for_the_pin_too(self):
         self.strict = True
