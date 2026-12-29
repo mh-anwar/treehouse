@@ -417,5 +417,73 @@ class RestoreTest(unittest.TestCase):
         self.assertIn("may not be usable", " ".join(auto.notes(cfg, st)))
 
 
+class HowOften(Base):
+    """BACKUP_EVERY_HOURS: the timer looks every hour, a backup runs only when one is due."""
+
+    def at(self, day, hour, minute=2):
+        return time.mktime((2030, 1, day, hour, minute, 0, 0, 0, -1))
+
+    def ran(self, now, **conf):
+        """Did the timer's run at `now` make a backup?"""
+        self.run.calls.clear()
+        cfg = {"BACKUP_DIR": self.URL, "BACKUP_EVERY_HOURS": "12", "BACKUP_START_HOUR": "1", **conf}
+        self.assertEqual(bk.cmd_run(mock.Mock(prune=False, due=True), cfg, run=self.run, now=now), 0)
+        return "backup" in self.run.verbs()
+
+    def test_only_at_the_chosen_hours_and_missed_ones_are_made_up_for(self):
+        self.remote()
+        bk.save({"last_ok": self.at(2, 1), "repo": self.URL, "error": ""})
+        self.assertEqual([h for h in range(2, 24) if self.ran(self.at(2, h))], [13])
+        self.assertTrue(self.ran(self.at(3, 9)))      # off at 01:00: made up for at the first look, then back to the hours
+        self.assertFalse(self.ran(self.at(3, 10)))
+        self.assertTrue(self.ran(self.at(3, 13)))
+        self.assertTrue(self.ran(self.at(3, 14), BACKUP_EVERY_HOURS="1"))
+
+    def test_a_failed_one_and_a_new_place_do_not_wait(self):
+        self.remote()
+        now = self.at(2, 14)
+        for st in ({"error": "drive full"}, {"sent_to": ""}, {"last_ok": 0}):
+            bk.save({"last_ok": now - 1800, "repo": self.URL, "error": "", **st})
+            self.assertTrue(self.ran(now), st)
+
+    def test_alerts_go_by_the_chosen_hours(self):
+        now = self.at(5, 12)
+
+        def said(every, hours_ago, error="x"):
+            st = {"last_ok": now - hours_ago * 3600, "last_try": now, "error": error, "repo": self.URL}
+            with mock.patch.object(health.sb, "read_json", return_value=st):
+                return [t for _l, t in health.backup_problems({"BACKUP_DIR": self.URL, "BACKUP_EVERY_HOURS": every}, now)]
+        self.assertEqual((said("12", 13), said("24", 25), said("12", 23, "")), ([], [], []))
+        self.assertIn("over 14 hours", said("12", 15)[0])
+        self.assertIn("over 3 hours", said("1", 4)[0])
+        for every, ago, limit in (("12", 25, 24), ("24", 49, 48)):
+            text = said(every, ago)[0]
+            self.assertIn(f"no backup for over {limit} hours", text)
+            self.assertTrue(sb.EMERGENCY_RE.search(text))
+
+    def test_choosing(self):
+        self.conf(BACKUP_DIR=self.URL)
+        self.assertIn("every 12 hours (01:00, 13:00)", auto.set_every(bk, 12, 1, "ada"))
+        self.assertIn("once a day (01:00)", auto.set_every(bk, 24, None, "ada"))    # the start hour stays
+        before = rd(sb.CONF_PATH)
+        for hours, at in ((5, None), (0, None), ("12", None), (True, None), (12, 24), (12, -1)):
+            with self.assertRaises(ValueError):
+                auto.set_every(bk, hours, at, "ada")
+        self.assertEqual(rd(sb.CONF_PATH), before)
+        self.assertEqual([sb.backup_every({"BACKUP_EVERY_HOURS": v}) for v in ("", "5", "x", "-12", "12")], [1, 1, 1, 1, 12])
+
+    def test_a_drive_here_is_still_cleaned_up_daily(self):
+        # 05:00, when old snapshots are forgotten, isn't one of the hours
+        with mock.patch.object(bk, "restic_env", return_value={}), mock.patch.object(bk, "make_pass_file"), \
+                mock.patch.object(bk, "PASS_FILE", sb.CONF_PATH), mock.patch.object(bk, "same_drive_as_system", return_value=False):
+            repo = tempfile.mkdtemp(dir=self.d)
+            open(os.path.join(repo, "config"), "w").close()
+            got = []
+            for day, hour in ((2, 1), (2, 13), (3, 1), (3, 13)):
+                self.assertTrue(self.ran(self.at(day, hour), BACKUP_DIR=repo))
+                got.append("forget" in self.run.verbs())
+        self.assertEqual(got, [True, False, True, False])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,9 +1,9 @@
 [Unit]
-Description=sharedbox: hourly backup to a second drive (restic; BACKUP_DIR)
+Description=sharedbox: regular backup of this machine (restic; BACKUP_DIR)
 
 [Service]
 Type=oneshot
-ExecStart=/usr/lib/sharedbox/sharedbox-backup run
+ExecStart=/usr/lib/sharedbox/sharedbox-backup run --due
 # never ahead of people's work
 Nice=19
 IOSchedulingClass=idle

@@ -59,7 +59,7 @@ KINDS = (
     (r"disk/filesystem errors", "disk-errors", "the disk reports errors", True),
     (r"disk \S+ SMART health", "disk-health", "a disk says it is failing", True),
     (r"the backup storage limit", "backup-limit", "the backup storage limit is almost reached", True),
-    (r"backups have stopped|no backup for over 24 hours", "backups", "backups have stopped", False),
+    (r"backups have stopped|no backup for over \d+ hours", "backups", "backups have stopped", False),
     (r"the weekly test restore of the backups failed", "backup-test", "a backup couldn't be restored in its test", True),
     (r"treehouse's (last )?update", "update", "treehouse's update failed", False),
     (r"T3 of \S+ has lost its threads", "t3-lost", "T3 doesn't have its threads any more", True),

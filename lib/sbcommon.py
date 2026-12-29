@@ -239,6 +239,9 @@ DEFAULTS = {
     # automatic backups (lib/sbbackupauto.py). Empty = nobody chose, the same as off: a machine from before this
     # setting keeps what it has. New installs start with "on" (etc/sharedbox.conf)
     "BACKUP_AUTO": "",
+    # how often this machine backs up (BACKUP_EVERY) and the hour one of them starts (0-23, local time)
+    "BACKUP_EVERY_HOURS": "1",
+    "BACKUP_START_HOUR": "0",
     "UPDATE_FOLLOW": "releases",
     # serve group servers on the public site (/s/NAME/)? Off: any member can edit a group server's code, and on the
     # same site as everyone's T3 Code a malicious script there could act as whoever opens it. Tailnet links only.
@@ -312,6 +315,46 @@ DEFAULTS = {
     "ROUTER_SUCCESSOR": "off",
     "ROUTER_HANDOFF": "pickup",
 }
+
+
+BACKUP_EVERY = (1, 2, 3, 4, 6, 8, 12, 24)   # what divides a day, so backups start at the same hours every day
+
+
+def backup_every(cfg):
+    """Hours between two backups; anything that isn't a choice counts as every hour (never fewer backups by a typo)."""
+    v = str(cfg.get("BACKUP_EVERY_HOURS") or "").strip()
+    return int(v) if v in map(str, BACKUP_EVERY) else 1
+
+
+def backup_start(cfg):
+    v = str(cfg.get("BACKUP_START_HOUR") or "").strip()
+    return int(v) if v in map(str, range(24)) else 0
+
+
+def backup_hours(cfg):
+    """The hours of the day (local time) at which a backup starts."""
+    every = backup_every(cfg)
+    return sorted((backup_start(cfg) + i * every) % 24 for i in range(24 // every))
+
+
+def backup_often(cfg):
+    """"every hour", "every 12 hours (01:00, 13:00)", "once a day (01:00)"."""
+    every = backup_every(cfg)
+    if every == 1:
+        return "every hour"
+    return (("once a day" if every == 24 else f"every {every} hours")
+            + " (" + ", ".join(f"{h:02d}:00" for h in backup_hours(cfg)) + ")")
+
+
+def backup_slot(cfg, now):
+    """When the newest backup that should exist by now was due to start. Local hours; when the clocks
+    skip one of them, that backup is left out and the next one runs as usual."""
+    hours = backup_hours(cfg)
+    lt = time.localtime(now)
+    t = now - lt.tm_min * 60 - lt.tm_sec
+    while time.localtime(t).tm_hour not in hours:
+        t -= 3600
+    return int(t)
 
 
 def load_config(path=CONF_PATH):
@@ -1617,7 +1660,7 @@ DIGEST = os.path.join(STATE_DIR, "digest.jsonl")
 # service it restarted, an install for one account) is routine.
 EMERGENCY_RE = re.compile(
     r"disk almost full|filesystem errors|SMART health|exploited right now|Cloudflare usage|"
-    r"no backup for over 24 hours|test restore of the backups|"
+    r"no backup for over \d+ hours|test restore of the backups|"
     r"didn't come back|couldn't recover|can't recover|is unreachable|data loss|needs a person", re.I)
 
 
