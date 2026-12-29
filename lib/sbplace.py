@@ -517,7 +517,10 @@ def check_report(home, q):
           for t in q["tools"]]
     for t in ts:
         t.start()
-    out = route_info(home)
+    try:
+        out = route_info(home)
+    except Exception:  # noqa: BLE001 - no T3 for this account: a command can still run here
+        out = {"v": 1, "projects": {}, "scratch": "", "clones": {}, "ready": ready_logins(home), "back": ""}
     root = project_root(home, out["projects"].get(q["project"]) or "") if q["project"] else ""
     for t in ts:
         t.join(TOOL_WAIT + 0.5)
@@ -1078,7 +1081,10 @@ class World:
         got, here = {}, self.here()
 
         def ask(n):
-            d = check_report(self.home, {**q, "start": ""}) if n == here else self._ask(n, q, wait)
+            try:
+                d = check_report(self.home, {**q, "start": ""}) if n == here else self._ask(n, q, wait)
+            except Exception:  # noqa: BLE001 - no answer is an answer: not known
+                return
             if d and isinstance(d.get("projects"), dict) and isinstance(d.get("ready"), dict):
                 got[n] = d
         ts = [threading.Thread(target=ask, args=(n,), daemon=True) for n in names]
@@ -1316,8 +1322,10 @@ def by_needs(w, store, now, here, c):
     import sbmulti
     import sbrouterusage
     t0 = time.monotonic()
-    n, at, facts, model = {**c["needs"], "project": "" if c["scratch"] else c["project"]}, c["at"], c["facts"] or {}, c["model"]
-    n["commit"] = n["commit"] or facts.get("sha", "")
+    n, at, facts, model = {**c["needs"]}, c["at"], c["facts"] or {}, c["model"]
+    if not n["shell"]:       # `box run` brings the folder along and needs no T3 there
+        n["project"] = "" if c["scratch"] else c["project"]
+    n["commit"] = n["commit"] or facts.get("sha", "") if n["project"] else ""
     q, dry = sbcapable.question(n), c.get("dry")
     others = [x for x in sorted(at["fit"])]
     cache, answers, links = w.answers(), {}, {}
@@ -1367,8 +1375,8 @@ def by_needs(w, store, now, here, c):
             m = {"name": x, "room": room.get(x), "report": r, "model": model, "driver": driver}
             if x != here:
                 m["stop"] = late.get(x) or at["skipped"].get(x) or ("it doesn't answer" if x not in at["data"] else sbbalance.unfit(
-                    w.cfg, at["data"][x], DISK_FREE)) or ("this T3 has no link to it" if not links.get(x) else "") or (
-                    "its T3 link changed" if r and r.get("env") and r["env"] != links[x] else "") or (
+                    w.cfg, at["data"][x], DISK_FREE)) or ("this T3 has no link to it" if not links.get(x) and not n["shell"] else "") or (
+                    "its T3 link changed" if r and r.get("env") and links.get(x) and r["env"] != links[x] else "") or (
                     "a start was refused there" if any(e["to"] == x for e in c["tried"]) else "") or (
                     "other machines refused this start already" if len(late) + len(c["tried"]) >= MAX_TRIES else "")
             if r:
@@ -1513,7 +1521,7 @@ def explain(w, n, cwd):
          "model": n["model"] or ("" if want else th.get("model") or ""), "explicit": bool(n["model"]), "chosen": want in ready,
          "services": None, "warm": False, "tried": [], "key": "", "request": "", "call": "", "parent": "", "updates": False, "dry": True, "at": survey(w, store, here, now)}
     got = by_needs(w, store, now, here, c)
-    return sbcapable.explain({**n, "project": project}, got["rows"], here, got["to"], got["why"])
+    return sbcapable.explain({**n, "project": n["project"] if n["shell"] else project}, got["rows"], here, got["to"], got["why"])
 
 
 def place(event, w, store, now):

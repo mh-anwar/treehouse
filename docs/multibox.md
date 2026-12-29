@@ -437,7 +437,7 @@ turned into don't.
 
 *Seeing it.* `box balance --explain` (with `--json`) says which machines can run a task, which can't and which aren't known, with
 reasons and nothing about who else works there: `--needs FILE` reads a task, or `--project`, `--commit`, `--tool "node >=22"`,
-`--provider`, `--model`. `--shell` is for a command: no sign-in is asked for, and `box run --on NAME` runs it. `box balance --dry-run on`
+`--provider`, `--model`. `--shell` is for a command: it needs no sign-in and no T3 there, and `box run --on NAME` runs it. `box balance --dry-run on`
 leaves every start where it goes today and logs beside it where its needs would have sent it; for a task without the block those are
 its project, commit and model. The second opinion is worked out after the hook has answered. `box balance` counts for the last 7 days how
 long choosing took, starts refused before they began, and those that then started elsewhere. The log holds machines, reasons and names of

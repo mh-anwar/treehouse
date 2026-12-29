@@ -448,6 +448,7 @@ class Start(unittest.TestCase):
         w.data["oakbox"].update(agents=7, person=True)
         with mock.patch.object(p.time, "time", return_value=1000.0), mock.patch.object(p, "ready_logins", return_value={"claudeAgent": "claudeAgent"}):
             d = p.explain(w, c.needs(tools=["node >=22"], provider="claude", model="m"), base.ROOT)
+            w.links, w.reports["oakbox"]["projects"] = {}, {}     # a command needs no T3 there
             shell = p.explain(w, c.needs(shell=True), base.ROOT)
         self.assertEqual({m["name"]: m["state"] for m in d["machines"]}, {"birchbox": "eligible", "oakbox": "refused", "elmbox": "unknown"})
         self.assertEqual((d["to"], d["summary"]), ("birchbox", {"eligible": 1, "refused": 1, "unknown": 1}))
@@ -514,6 +515,8 @@ class Answer(unittest.TestCase):
         q = c.clean_question({"v": 1, "tools": [{"name": "sh"}]})
         with mock.patch.dict(os.environ, {"T3CODE_HOME": t3}):
             self.assertIsNone(p.started_here(self.home, "th-" + "0" * 16))
+            r = p.check_report(self.home, q)                 # no T3 yet: a command can run here all the same
+            self.assertEqual(c.judge(c.needs(tools=["sh"], shell=True), {"name": "oakbox", "report": r}, 1)["state"], "ok")
             con = sqlite3.connect(os.path.join(t3, "userdata", "statev2.sqlite"))
             con.execute("CREATE TABLE projection_projects (project_id, workspace_root, deleted_at, archived_at)")
             con.execute("CREATE TABLE orchestration_v2_projection_messages (thread_id, role, created_at, payload_json)")
