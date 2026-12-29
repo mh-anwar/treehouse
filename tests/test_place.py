@@ -493,6 +493,12 @@ class Place(unittest.TestCase):
         w = FakeWorld(links={"laptop": "e-laptop", "oakbox": "e-oak"})
         self.assertNotIn("e-laptop", {self.go(w, task=str(i))[0]["to"] for i in range(20)})
 
+    def test_live_thread_messages_need_the_calling_environment(self):
+        task = {"role": "review", "task": "Send progress with t3_thread_send"}
+        self.assertIn("message a thread", p.stay_reason("delegate_task", task))
+        task["target"] = {"environmentId": "chosen"}
+        self.assertEqual(p.stay_reason("delegate_task", task), "explicit")
+
     def test_text_that_needs_this_machine(self):
         have = {"/home/ada/data/big.csv", "/home/ada/my notes.txt", "/tmp/shot.png", "/etc/hosts"}
         for text, why in (("Restart the service on oakbox", "names oakbox"), ("What's on this machine?", "this machine"),

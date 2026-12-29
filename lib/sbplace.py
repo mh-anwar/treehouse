@@ -165,6 +165,10 @@ def stay_reason(tool, inp):
         t = inp.get("target") if isinstance(inp.get("target"), dict) else {}
         if t.get("environmentId"):
             return "explicit"
+        # Thread handles belong to the calling T3. A worker can return its final
+        # result normally, but cannot assume a reverse link for live messages.
+        if "t3_thread_send" in str(inp.get("task") or ""):
+            return "it needs to message a thread on this machine"
         if inp.get("isolation") != "worktree" and inp.get("role") not in READ_ROLES:
             return SHARED
     elif tool == "t3_thread_launch":
