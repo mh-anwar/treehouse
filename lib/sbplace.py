@@ -500,7 +500,7 @@ def tool_fact(name, version, env):
     path = program(name, env)
     if not path or not version:
         return {"installed": bool(path)}
-    args = {"go": ["version"], "java": ["-version"]}.get(name, ["--version"])
+    args = {"go": ["version"], "java": ["-version"], "ffmpeg": ["-version"], "ffprobe": ["-version"], "tmux": ["-V"], "ssh": ["-V"]}.get(name, ["--version"])
     return {"installed": True, "version": sbcapable.read_version(name, printed([path, *args], env, TOOL_WAIT))}
 
 
@@ -1309,7 +1309,8 @@ def survey(w, store, here, now):
         store(lambda s: [stamp(s, "down", n, now) for n in lost])
     rows = [r for r in rows if r["data"]]
     return {"rows": rows, "data": {r["name"]: r["data"] for r in rows}, "speeds": w.speeds(), "struggling": w.struggling(),
-            "fit": {r["name"] for r in rows if r["name"] != here and not sbbalance.unfit(w.cfg, r["data"], DISK_FREE)}, "skipped": skipped}
+            "fit": {r["name"] for r in rows if r["name"] != here and not sbbalance.unfit(w.cfg, {**r["data"], "maintenance": False}, DISK_FREE)},
+            "skipped": skipped}
 
 
 def clones_from_here(w, here, infos, project):

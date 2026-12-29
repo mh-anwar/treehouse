@@ -750,7 +750,7 @@ class Answer(unittest.TestCase):
 
     def test_programs(self):
         env = p.tool_env(self.home)
-        for name, body, version in (("treetool", "echo treetool v2.3.4", "2.3.4"), ("treefail", "echo treefail v2.3.4; exit 3", ""),
+        for name, body, version in (("ffmpeg", '[ "$1" = -version ] && echo "ffmpeg version 7.1 Copyright (c) 2000-2024"', "7.1"), ("treetool", "echo treetool v2.3.4", "2.3.4"), ("treefail", "echo treefail v2.3.4; exit 3", ""),
                                     ("treestuck", "sleep 60 & echo 1.2.3; sleep 60", ""), ("treeloud", "echo treeloud 1.2.3; yes", "")):
             self.tool(name, body)
             t = time.monotonic()

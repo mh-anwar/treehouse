@@ -12,6 +12,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -814,6 +815,20 @@ class Hook(unittest.TestCase):
         self.assertEqual(self.run_hook(stdin=self.NEEDS, place=boom), "")
         (row,) = p.sbstarts.Ledger(self.home).read(time.time())
         self.assertEqual((row["to"], row["marked"], row["state"]), ("birchbox", False, "open"))
+
+    def test_the_cleanup_doesnt_wait_for_a_lock(self):
+        import fcntl
+        w = p.World(self.sb, {}, "ada", self.home)
+        w.track, w.at_home = (["task"], "", 1), "birchbox"
+        os.makedirs(os.path.join(self.home, ".sharedbox"))
+        with open(os.path.join(self.home, p.sbstarts.FILE_REL) + ".lock", "w") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            free = threading.Timer(3, fcntl.flock, (f, fcntl.LOCK_UN))       # so that a cleanup that waits fails and doesn't hang
+            free.start()
+            t = time.monotonic()
+            p.started_plainly(w, {}, 1.0)
+            free.cancel()
+        self.assertLess(time.monotonic() - t, 1.5)
 
     def test_time_up_while_an_earlier_start_is_unsettled_holds_the_call(self):
         def stuck(event, w, store, now):

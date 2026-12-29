@@ -394,7 +394,7 @@ says why it couldn't. A copy cloned from the folder on this machine counts as th
 fetches its commit from here, because "origin" means something else there. A provider that isn't signed in there rules the machine out.
 
 **Never in the way.** A start here costs about 0.2-0.3 s, one that moves about the same with a warm cache. The whole
-hook has 12 seconds (an overloaded machine is slow to answer, which is when moving matters most); a machine that doesn't answer in 1.5 s is skipped for a minute. Any error, timeout or missing piece
+hook has 6 seconds, and ends within 7 whatever hangs (an overloaded machine is slow to answer, which is when moving matters most); a machine that doesn't answer in 1.5 s is skipped for a minute. Any error, timeout or missing piece
 runs the call unchanged; what it was waiting for is then read in the background for the next start. T3's links, which take
 seconds to read, are used for up to a day and read again in the background. If a moved start fails, the same call again
 runs here, and that machine gets no new ones for 10 minutes. Claude Code's transcript says whether the first call failed, so
@@ -421,15 +421,18 @@ Every line is optional. The project is the repository's address and the commit i
 proves nothing. The call still decides what starts: where it contradicts the block (another project, model or provider, no
 checkout of its own) it is refused once with what to correct.
 
-*Filtered first, scored after.* Each machine answers `box _route-check` over SSH: its T3 projects, whether it has the commit,
-the programs and their versions, and what `_route-info` says about sign-ins. Each check is yes, no or unknown:
+*Filtered first, scored after.* Each machine answers `box _route-check` over SSH, and says only what was asked: whether its T3 has this
+one project, whether it has the commit, the named programs and their versions, and for the sign-ins that could do the work numbers, yes and
+no. No paths, labels or names of anything else. What comes back is rebuilt from the parts that have the right form (`clean_answer`), and the
+rest counts as not said. Each check is yes, no or unknown:
 
 | Check | Yes | No | Unknown |
 |---|---|---|---|
 | Project | its T3 has that repository | a copy couldn't be made | it can get a copy; made in the background for a later start |
 | Commit | it is there, on the project's origin, or fetchable from this machine | nowhere to fetch it from | this machine doesn't know the commit either |
 | Tool | installed, in that version | missing or another version | the version can't be read |
-| Program, sign-in | installed; saved | not installed; not saved | |
+| Program, sign-in | installed; saved | not installed; not saved | it didn't say |
+| Choice | | the plan is set to get no new work (`never`), unless the call names it | |
 | Provider | T3 confirmed the sign-in and lists the model, within 6 hours | not accepted, or the model was refused in the last 10 minutes | no recent check, or the model isn't listed |
 | Allowance | | used up (lib/sbpause.py), or it would use a paid key | |
 
@@ -438,29 +441,39 @@ lacks something, the task goes to one that doesn't, however much room there is h
 only unknown. No model is called to find any of this out. When no machine qualifies, the call is refused once with
 each machine's reasons; the same call again starts here.
 
-*One allowance counts once.* Sign-ins on several machines are one allowance when their ids agree (a hash, `sbpause.allowance`), else
-when their usage resets at the same moment, else when they have the same name. Such machines share the agents, starts, refusals and
-pauses of all of them. A nearly used up plan is taken only when no other is left. With the router on, another sign-in of the same
-company may take the task, never one other than the caller named.
+*One allowance counts once.* Two sign-ins on different machines are one allowance when their ids agree (a hash, `sbpause.allowance`), and two
+when they differ. Where one has no id it is a guess: the same reset times, else the same name. Sign-ins are always compared two by two, so an
+unnamed one that may be the same as two known ones doesn't join those. Each sees the agents, starts, refusals and pauses of all that may be
+its own. A pause ends early only when the same allowance worked after it. A nearly used up plan is taken only when no other is left. With the
+router on, another sign-in of the same company may take the task, never one other than the caller named.
 
-*At the start.* Answers are kept for 10 minutes. One that refused is asked again at the next start, and the chosen one right before
-its start, unless it answered within 15 seconds. When it refuses then, or doesn't answer, one other is tried, then none.
+*At the start.* Answers are kept for 10 minutes. One that refused is asked again at the next start, and the chosen machine right before its
+start, this one too, unless it answered within 15 seconds. When it refuses then, or doesn't answer, one other is tried, then none. A
+machine without room, or one that refused this very start, gets nothing.
 
-*Never twice.* Each such start gets an id in its text. When the same call comes again, the hook reads in the transcript what T3 said
-about the first. A clear refusal: one other machine is tried. Anything else, or no transcript (Codex): the first machine is asked if
-a thread with that id exists. It does: the call is refused and names the thread. The machine doesn't answer, or the start is less
-than two minutes old: the call is refused until that is clear. A line `attempt: 2` in the block makes it another task. Limits: T3
-offers no way to withdraw a request, so one that arrives more than two minutes after it was sent, once another machine was tried, would
-still start. A thread launched without a first message can't say what it needs. `create_threads` ignores the block; the launches it is
-turned into don't.
+*Never twice* (lib/sbstarts.py). Every start of such a task goes into a ledger (`~/.sharedbox/route-starts.json`) at one place, under its lock,
+right before the hook answers: moved, kept here, sent to a machine the caller chose, or insisted on. The new session's text carries the start's
+id. The same task again, with or without its block, with another title, model or machine, or by another start method, is held until it is known
+what became of the first:
+- T3 said in the transcript that it started: the same request id is held, one more without it is a wish.
+- T3 refused it in its own form, with a code it only uses before it starts anything: one other machine is tried.
+- Anything else, a cut-off transcript or none (Codex) included: the first machine is asked for a thread with that id. There is one: the
+  call is refused and names it. It can't be told, or the start is less than two minutes old: refused until it is known.
+
+A line `attempt: 2` in the block is always a way on, and a start counts for a day. When the ledger can't be read or written, a task with a block
+starts where the call was made and nothing is moved; the file stays as it is for a day. When the hook runs out of time, the call runs as it was
+and the ledger says so, except while it isn't known what became of an earlier start: then it is refused.
+Limits: T3 offers no way to withdraw a request, so one that arrives more than two minutes after it was sent, once another start was allowed, would
+still run. A thread launched without a first message can't say what it needs. `create_threads` ignores the block; the launches it is turned into
+don't.
 
 *Seeing it.* `box balance --explain` (with `--json`) says which machines can run a task, which can't and which aren't known, with
 reasons and nothing about who else works there: `--needs FILE` reads a task, or `--project`, `--commit`, `--tool "node >=22"`,
 `--provider`, `--model`. `--shell` is for a command: it needs no sign-in and no T3 there, and `box run --on NAME` runs it. `box balance --dry-run on`
-leaves every start where it goes today and logs beside it where its needs would have sent it; for a task without the block those are
+leaves every start where it goes today, the block read as plain text, and logs beside it where its needs would have sent it; for a task without the block those are
 its project, commit and model. The second opinion is worked out after the hook has answered. `box balance` counts for the last 7 days how
-long choosing took, starts refused before they began, and those that then started elsewhere. The log holds machines, reasons and names of
-tools: no task text, project or commit.
+long choosing took, starts refused before they began, and those that then started elsewhere. The comparison's log line holds
+machines, reasons and names of tools: no title, task text, project or commit.
 
 **Used-up plans** (lib/sbpause.py). For every start, a machine whose sign-in is known to be used up for that model isn't chosen, and the
 answer to the caller says when T3 may hold the new session, or when an earlier delegate restarts by itself.
