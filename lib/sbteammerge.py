@@ -130,8 +130,6 @@ def fold(state, ev):
                 q["revisions"].setdefault(i, {})[ev["commit"]] = a.get("stage")
     if t == "blocked" and e and e["state"] == BACK:
         e["told"] = True
-    if t == "done" and k and e and e["state"] in (WAITING, PUSHING):       # only its landing finishes a queued task
-        k.update(state="claimed" if k.get("owner") else "open", result=None)
     if t != "merge" or not _whole(ev) or not _time(ts):
         return
     if _refusal(state, ev, ts):
@@ -386,12 +384,6 @@ JUDGED = {}
 
 def check(state, ev):
     """Why this event may not be added now (asked under the board's lock), or None."""
-    if ev.get("type") == "done":
-        e = queue(state)["entries"].get(ev.get("task")) if _id(ev.get("task")) else None
-        if e and e["state"] in (WAITING, PUSHING):
-            return (f"task #{e['task']} is in the merge queue and is done once its change is on {e['target']} "
-                    f"(to finish it another way: box team merge withdraw {e['task']})")
-        return None
     if ev.get("type") != "merge":
         return None
     if not _whole(ev):

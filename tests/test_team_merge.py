@@ -507,16 +507,12 @@ class Landing(Base):
     def test_already_on_the_target(self):
         """Merged by hand: the queue still checks what is there, and pushes nothing."""
         sha = self.worker({"docs/a": "1"})
-        git("push", "-q", self.repo, f"{sha}:refs/heads/main", cwd=self.fetchable(sha))
-        a = self.task(commit=sha)
+        a = self.task(commit=sha, submit=False)
+        git("update-ref", "refs/heads/main", sha, cwd=self.repo)
+        self.box("submit", a)
         r = self.box("land")[1]
         self.assertEqual((r["landed"][0], self.main()), ({"commit": sha, "tasks": [a]}, sha), r)
         self.assertEqual(sorted(self.ran()), ["api", "suite", "ui"])
-
-    def fetchable(self, sha):
-        d = tempfile.mkdtemp(dir=self.tmp)
-        git("clone", "-q", self.repo, d)
-        return d
 
 
 class Failing(Base):
@@ -1146,6 +1142,18 @@ class OnlyANote(Base):
         sbteam.read_events(self.tdir)        # looks into the team's repository
         self.assertEqual(sbteam.fold(events)["tasks"][a]["state"], "done")
 
+    def test_another_account_and_another_repository(self):
+        other = os.path.join(self.tmp, "other.git")
+        git("clone", "-q", "--bare", self.repo, other)
+        a = self.task({"docs/a": "1"}, submit=False)
+        for op in ("submit", "land"):
+            self.assertEqual(self.box(op, a, "--repo", other)[0], 0)
+        self.assertFalse(self.on_main("docs/a"))
+        os.environ["HOME"] = os.path.join(self.tmp, "home-of-bob")
+        self.assertIn("doesn't confirm", self.box("status")[1]["entries"][0]["why"])
+        self.assertEqual(self.box("status", "--repo", other)[1]["entries"][0]["state"], "landed")
+        self.assertEqual(self.state()["tasks"][a]["state"], "done")
+
     def test_done_by_hand_does_not_finish_a_queued_task(self):
         a = self.task({"docs/a": "1"})
         self.line(type="done", task=a)
@@ -1255,7 +1263,7 @@ class TimeLimit(Base):
 
     def test_it_starts_with_the_check_and_not_in_the_queue(self):
         with open(os.path.join(self.tmp, "bin", "heavy"), "w") as f:
-            f.write('#!/bin/sh\nsleep 1.5\nshift\nexec "$@"\n')
+            f.write('#!/bin/sh\nsleep 1.2\nshift\nexec "$@"\n')
         a = self.task({"docs/a": "1"})
         self.assertEqual(self.box("land")[1]["landed"][0]["tasks"], [a])
         b = self.task({"docs/slow": "1"})
