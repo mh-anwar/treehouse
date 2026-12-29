@@ -87,5 +87,12 @@ def replay(slots, jobs, mode="off", headroom=False):
 
 if __name__ == "__main__":
     for name, slots, jobs in scenarios():
-        for mode, grace in (("off", False), ("on", False), ("on", True)):
-            print(name, "grace" if grace else mode, replay(slots, jobs, mode, grace))
+        baseline = replay(slots, jobs)
+        active = replay(slots, jobs, "on")
+        print(name, "off", baseline)
+        print(name, "on", active)
+        print(name, "grace", replay(slots, jobs, "on", headroom=True))
+        assert replay(slots, jobs, "report", headroom=True) == baseline
+        assert active["work"] == baseline["work"]
+        assert active["elapsed"] <= baseline["elapsed"]
+        assert active["use"] >= baseline["use"]
