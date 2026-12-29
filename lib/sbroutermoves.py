@@ -355,17 +355,30 @@ def thread_live_checks(home, thread_id, expected_run_id, worktree, project_id, m
         # Live delegates sharing the same checkout/worktree
         live_delegates = 0
         if worktree or project_id:
+            # Failed children may resume hours later under a new task ID. Read
+            # running work and armed retries in one snapshot across the reset.
             drows = con.execute(
-                f"SELECT t.thread_id, t.payload_json FROM orchestration_v2_projection_threads t "
-                f"JOIN orchestration_v2_projection_runs r ON r.thread_id = t.thread_id "
-                f"WHERE t.thread_id != ? AND r.status IN ({statuses}) AND r.completed_at IS NULL",
-                (thread_id,),
-            ).fetchall()
-            for _dtid, dp in drows:
+                f"""
+                WITH live AS (
+                    SELECT DISTINCT thread_id FROM orchestration_v2_projection_runs
+                    WHERE status IN ({statuses}) AND completed_at IS NULL
+                )
+                SELECT t.payload_json, t.project_id, live.thread_id
+                FROM orchestration_v2_projection_threads t
+                LEFT JOIN live ON live.thread_id = t.thread_id
+                WHERE t.thread_id != ? AND (live.thread_id IS NOT NULL OR (
+                    (t.project_id = ? OR ? = '') AND t.archived_at IS NULL AND t.deleted_at IS NULL
+                    AND json_type(t.payload_json, '$.limitRecovery') = 'object'
+                    AND json_extract(t.payload_json, '$.settledAt') IS NULL
+                ))
+                """, (thread_id, project_id, project_id),
+            )
+            for dp, project, live_id in drows:
                 dd = json.loads(dp) if dp else {}
-                if worktree and dd.get("worktreePath") == worktree:
-                    live_delegates += 1
-                elif not worktree and project_id and dd.get("projectId") == project_id and _parent_thread_id(dd) == thread_id:
+                if live_id is None and not _has_active_limit_recovery(dd, now):
+                    continue
+                if ((worktree and dd.get("worktreePath") == worktree)
+                        or (not worktree and project == project_id and _parent_thread_id(dd) == thread_id)):
                     live_delegates += 1
         marker_found = False
         marker_thread_id = ""
@@ -660,12 +673,11 @@ def move_thread(home, item, router_state, now, t3_exec=_default_t3_exec, check_f
         append_journal(home, {"ts": int(now), "key": key, "thread_id": tid, "origin_thread_id": origin, "run_id": rid,
                               "state": "dropped", "reason": "a newer run already started"})
         return {"action": "dropped", "key": key, "reason": "newer run already started"}
-    if chk.get("limit_recovery_armed") and mode == "pickup":
-        # T3 itself will auto-resume the original thread at resetAt; spawning a pickup thread would cause two agents in one checkout!
+    if chk.get("limit_recovery_armed"):
         return {"action": "wait_t3_limit_recovery", "key": key,
-                "reason": "T3 auto-resume is armed for this thread; skipping pickup to avoid duplicate agents"}
+                "reason": "T3 auto-resume is armed for this thread; skipping continuation to avoid duplicate agents"}
     if chk.get("live_delegates"):
-        return {"action": "wait_delegates", "key": key, "reason": "live delegates still running in checkout"}
+        return {"action": "wait_delegates", "key": key, "reason": "delegates running or scheduled to resume in checkout"}
     if chk.get("pending_requests"):
         append_journal(home, {"ts": int(now), "key": key, "thread_id": tid, "origin_thread_id": origin, "run_id": rid,
                               "state": "dropped", "reason": "waiting for user answer"})
@@ -744,11 +756,12 @@ def move_thread(home, item, router_state, now, t3_exec=_default_t3_exec, check_f
                               "state": "done", "target_provider": target_prov,
                               "reason": "new run already started on target"})
         return {"action": "done", "key": key, "sent": False}
-    if chk2.get("queued_or_active") or chk2.get("pending_requests"):
-        # Held/queued messages or question opened: switch at most, send NOTHING, tell the person!
+    if (chk2.get("queued_or_active") or chk2.get("pending_requests")
+            or chk2.get("live_delegates") or chk2.get("limit_recovery_armed")):
+        # T3 may have armed a retry or started a delegate during configure.
         append_journal(home, {"ts": int(now), "key": key, "thread_id": tid, "origin_thread_id": origin, "run_id": rid,
                               "state": "switched_only_held", "target_provider": target_prov,
-                              "reason": "queued or held messages present; switched provider only"})
+                              "reason": "pending work or retry detected; switched provider only"})
         return {"action": "switched_only_held", "key": key, "target_provider": target_prov, "sent": False}
 
     # Send guarded continuation message

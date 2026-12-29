@@ -44,6 +44,7 @@ if _home is not None:
 # every action the dashboard posts (lib/sharedbox-web's do_POST) -> the `box` command that does the same.
 # A new button without an entry here fails the test below: give it a command (and a line in `box help settings`).
 DASHBOARD = {
+    "machines": "machines",
     "invite": "invite", "hackathon": "hackathon", "boost": "boost", "self-update": "friends",
     "request-approve": "friends", "request-done": "friends", "request-decline": "friends",
     "running-stop": "running", "serve-ctl": "serve", "serve-logs": "serve", "shared-ctl": "shared",

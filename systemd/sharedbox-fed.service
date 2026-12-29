@@ -1,6 +1,8 @@
 [Unit]
 Description=sharedbox federation: publish this box's signed account roster, pull the other boxes', mirror accounts
 After=network-online.target tailscaled.service
+# other machines start it when they have news (it paces itself); the timer must never find it refused
+StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot

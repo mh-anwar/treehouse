@@ -178,6 +178,8 @@ class Room(Base):
         self.assertEqual(why({"room": 5 * GB}, {"sent_to": self.URL}), "")    # there already: only the new files go
         self.assertIn("no room left", why({"room": 0}, {"sent_to": self.URL}))
 
+        self.assertIn("storage limit", why({"room": 0, "limited": True}, {"sent_to": self.URL}))
+
     def test_two_machines_that_ask_together_dont_get_the_same_room(self):
         d = os.path.join(self.d, "drive", "machines")
         os.makedirs(d)

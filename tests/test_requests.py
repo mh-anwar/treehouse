@@ -458,7 +458,25 @@ class Install(unittest.TestCase):
         with mock.patch.object(adm, "run", lambda cmd, **k: calls.append(cmd) or subprocess.CompletedProcess(cmd, 0)):
             self.assertTrue(adm.req_install(["jq"], "ada")[0])
             self.assertFalse(adm.req_install(["jq"], "root")[0])
-        self.assertEqual([(c[:3], c[-1]) for c in calls], [(["runuser", "-u", "ada"], "nixpkgs#jq")])
+        self.assertEqual([(c[:3], c[-1]) for c in calls], [(["runuser", "-u", "ada"], "nixpkgs#jq"),
+                                                           (["runuser", "-u", "ada"], "jq")])
+
+    def test_missing_profile_command(self):
+        with tempfile.TemporaryDirectory() as home:
+            from pathlib import Path
+            tool = Path(home) / "store/bin/tool"
+            tool.parent.mkdir(parents=True)
+            tool.touch(mode=0o755)
+            profile = Path(home) / ".nix-profile/bin"
+            profile.mkdir(parents=True)
+            doc = {"elements": {"different-name": {"attrPath": "legacyPackages.x86_64-linux.tool",
+                                                    "storePaths": [str(tool.parent.parent)]}}}
+            with mock.patch.object(subprocess, "check_output", return_value=json.dumps(doc)), \
+                    mock.patch.object(Path, "home", return_value=Path(home)), mock.patch.object(sys, "argv", ["", "tool"]):
+                with self.assertRaises(SystemExit):
+                    exec(adm.PROFILE_CHECK, {})
+                (profile / "tool").symlink_to(tool)
+                exec(adm.PROFILE_CHECK, {})
 
 
 class PackageNames(unittest.TestCase):

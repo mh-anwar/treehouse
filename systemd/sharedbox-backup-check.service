@@ -10,7 +10,8 @@ ExecStart=/usr/lib/sharedbox/sharedbox-backup serve check
 CapabilityBoundingSet=CAP_DAC_READ_SEARCH
 NoNewPrivileges=yes
 ProtectSystem=strict
-ReadWritePaths=/var/lib/sharedbox
+# The idle keeper can take a larger automatic quota. Its EnvironmentFile is replaced atomically.
+ReadWritePaths=/var/lib/sharedbox -/etc/sharedbox/backup-serve
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes

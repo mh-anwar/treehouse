@@ -829,7 +829,7 @@ class Collector:
         new["journal"] = j
         return events
 
-    BOX_EVENT_KINDS = ("t3_asleep", "t3_restarted", "t3_restart_failed", "t3_moved", "t3_move_failed")
+    BOX_EVENT_KINDS = ("t3_asleep", "t3_restarted", "t3_restart_failed", "t3_moved", "t3_move_failed", "t3_revived")
 
     def _box_events(self, old, new):
         """New lines of events.jsonl since the last sample (by inode + offset) whose kind is in BOX_EVENT_KINDS:

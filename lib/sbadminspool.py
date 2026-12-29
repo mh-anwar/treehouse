@@ -26,6 +26,7 @@ from sbadmintelegram import handle_msg, handle_presence, handle_telegram
 from sbadminpower import POWER_NONCES, power_lock, power_note_hold, power_off_here, power_status_here, power_wake_here
 from sbadminfed import record_here
 from sbadminmain import fed_take_main, main_check_here
+from sbadminjoin import handle_peer_join, sync_here, unlinked_here
 from sbadminowner import FRIENDS_ACTIONS, backup_peer, friends_action
 from sbadminportal import handle_owner_pair, handle_portal, handle_team
 
@@ -243,6 +244,8 @@ def process_spool(cfg):
                     running.add(pool.submit(answer, rid, handle_owner_pair, req))
                 elif req.get("action") == "gh-hook":
                     running.add(pool.submit(answer, rid, handle_gh_hook, req))
+                elif req.get("action") == "peer-join":  # a new machine with a code (lib/sbadminjoin.py)
+                    running.add(pool.submit(answer, rid, handle_peer_join, req))
                 elif req.get("action") == "peer-power":  # another machine's root, signed (lib/sbpower.py)
                     running.add(pool.submit(answer, rid, handle_peer_power, req))
                 else:
@@ -446,6 +449,10 @@ def handle_peer_power(cfg, rid, req):
         return fed_take_main(cfg, frm, args, by)
     if op == "record":
         return record_here()
+    if op == "sync":
+        return sync_here()
+    if op == "unlinked":
+        return unlinked_here(cfg, frm, by)
     if op == "backup":
         return backup_peer(cfg, me, frm, args, by)
     if op == "hold":

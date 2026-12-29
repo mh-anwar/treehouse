@@ -90,8 +90,19 @@ def fetch(url, path, data=None, headers=None, timeout=10):
 
 
 def post(url, path, sender, payload, key_path, timeout=10, signers=None, headers=None):
-    body = json.dumps({"sender": sender, **sbfed.wire(payload, key_path, namespace=NAMESPACE)}).encode()
-    return decode(fetch(url, path, body, headers, timeout), signers)
+    boot = payload.get("boot_id")
+    if boot is None:
+        with open("/proc/sys/kernel/random/boot_id") as f:
+            boot = f.read().strip()
+    if not isinstance(boot, str) or not boot or boot == "unknown":
+        raise ValueError("No boot identity for this witness request")
+    binding = {"id": secrets.token_hex(32), "boot": boot, "path": path, "sender": sender}
+    request = dict(payload, boot_id=boot, binding=binding)
+    body = json.dumps({"sender": sender, **sbfed.wire(request, key_path, namespace=NAMESPACE)}).encode()
+    reply = decode(fetch(url, path, body, headers, timeout), signers)
+    if not isinstance(reply, dict) or reply.pop("binding", None) != binding:
+        raise ValueError("Witness reply does not match this request and boot")
+    return reply
 
 
 def renew(node, send, clock):
@@ -211,7 +222,7 @@ def patient(f, seconds, sleep=time.sleep):
             sleep(3)
 
 
-def setup(url, me, keys, boot_id, key_path, signers=None, token="", wait=90, sleep=time.sleep):
+def setup(url, me, keys, boot_id, key_path, signers=None, token="", wait=90, sleep=time.sleep, wait_s=None):
     """Trust the witness at `url` and register `keys` ({machine: key}) with `me` as the main one, or, when it already has a
     record, bring its list of machines up to date. Safe to run again. Returns the names registered."""
     if not URL_RE.fullmatch(url or ""):
@@ -226,6 +237,9 @@ def setup(url, me, keys, boot_id, key_path, signers=None, token="", wait=90, sle
         write_signers(key, signers)
     ids = {n: member_id(k) for n, k in keys.items()}
     bodies = {"members": sorted(ids.values()), "keys": {ids[n]: k for n, k in keys.items()}}
+
+    if wait_s is not None:
+        bodies["wait_s"] = wait_s
 
     def send(path, payload, headers=None):
         return post(url, path, ids[me], payload, key_path, signers=signers, headers=headers)

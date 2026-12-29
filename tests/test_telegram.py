@@ -43,7 +43,7 @@ class BotTest(unittest.TestCase):
         self.d = tempfile.mkdtemp()
         self.mail = os.path.join(self.d, "mail")
         self.where = os.path.join(self.d, "where.json")
-        self.store = tg.Store(os.path.join(self.d, "tg"))
+        self.store = tg.Store(os.path.join(self.d, "tg"), lambda u: {"alice": 1, "bob": 2, "root": 0}.get(u))
         self.api = Api()
         self.t = 1_800_000_000
         self.delivered = []
@@ -74,7 +74,7 @@ class BotTest(unittest.TestCase):
             "ts_login": "", "email": "alice@example.net"}
 
     def ask_phone(self, text="/phone", chat=11, answer=None):
-        self.bot.phone = lambda user: dict(answer or self.CODE, asked=user)
+        self.bot.phone = lambda user, session: dict(answer or self.CODE, asked=user)
         before = len(self.api.calls)
         self.bot.api = lambda m, p: self.api(m, p) or {"message_id": 77}
         self.text(chat, text)
@@ -127,6 +127,7 @@ class BotTest(unittest.TestCase):
         def as_user(pw, cmd, **kw):
             ran.append(cmd)
             return unittest.mock.Mock(returncode=0, stdout='{"ok": true, "code": "ABC123"}')
+        self.bot.members = lambda: ["root"]
         self.link("root")
         with unittest.mock.patch.object(at, "as_user", as_user), \
              unittest.mock.patch.object(at, "tg_store", lambda: self.store), \
@@ -137,13 +138,41 @@ class BotTest(unittest.TestCase):
             cfg = {"ADMIN_USERS": "root"}
             self.assertEqual([at.needs_pin(cfg, u) for u in ("root", "stranger", "alice")], [True, True, False])
             for user in ("root", "alice"):  # no PIN yet; not connected
-                self.assertIn("error", at.phone_code_here(cfg, user))
+                self.assertIn("error", at.phone_code_here(cfg, user, self.store.session(11)))
                 self.assertIn("error", at.chat_here(cfg, user, '{"op": "send", "text": "x"}'))
             self.assertEqual(ran, [])
-            self.store.put("pins", {"root": {"open": {"chat": 11, "last": at.time.time()}}})
-            self.assertEqual(at.phone_code_here(cfg, "root")["code"], "ABC123")
-            self.assertTrue(at.chat_here(cfg, "root", '{"op": "send", "text": "a secret plan"}')["ok"])
+            self.store.put("pins", {"root": {"uid": 0, "open": {"session": self.store.session(11), "chat": 11, "last": at.time.time()}}})
+            self.assertEqual(at.phone_code_here(cfg, "root", self.store.session(11))["code"], "ABC123")
+            self.assertIn("error", at.chat_here(cfg, "root", '{"op": "send", "session": "old"}'))
+            self.assertIn("error", at.phone_code_here(cfg, "root", "old"))
+            req = {"op": "send", "text": "a secret plan", "session": self.store.session(11)}
+            self.assertTrue(at.chat_here(cfg, "root", tg.json.dumps(req))["ok"])
             self.assertNotIn("secret", str(ran))
+
+    def test_username_reuse_invalidates_links_codes_and_alerts(self):
+        self.link()
+        code = tg.new_code(self.store, "alice", now=self.t)
+        self.store.uid = lambda u: 44
+        self.assertFalse(tg.status(self.store, "alice")["linked"])
+        self.text(12, "/start " + code)
+        self.assertIsNone(tg.user_for_chat(self.store, 12))
+        self.send("bob", "alice", "Private", level="high")
+        self.bot.push_new()
+        self.text(11, "/inbox")
+        self.assertNotIn("Private", "".join(self.api.texts(11)))
+        self.store.put("links", {"alice": {"chat": 11}})
+        self.assertIsNone(tg.user_for_chat(self.store, 11))
+
+    def test_suspension_stops_inbox_notifications_and_pending_codes(self):
+        self.link()
+        code = tg.new_code(self.store, "alice", now=self.t)
+        self.bot.members = lambda: ["bob"]
+        self.send("bob", "alice", "Private", level="high")
+        self.bot.push_new()
+        self.text(11, "/inbox")
+        self.text(12, "/start " + code)
+        self.assertIsNone(tg.user_for_chat(self.store, 12))
+        self.assertNotIn("Private", "".join(self.api.texts(11)))
 
     def test_link_with_code_once(self):
         code = self.link()
@@ -205,6 +234,55 @@ class BotTest(unittest.TestCase):
         self.bot.push_new()
         self.assertEqual(sorted(t.split("<b>")[-1].split("<")[0] for t in self.api.texts(11)),
                          ["Due soon", "Urgent one"])
+
+    def test_delivery_retries_after_newer_messages_and_restart(self):
+        self.link()
+        self.t += 10
+        self.send("bob", "alice", "First", level="critical")
+        with unittest.mock.patch.object(self.bot, "send", side_effect=OSError("network")):
+            self.bot.push_new()
+        self.t += 10
+        self.send("bob", "alice", "Second", level="critical")
+        self.bot.push_new()
+        self.assertIn("Second", self.api.texts()[-1])
+        self.bot.store = tg.Store(self.store.d, self.store.uid)
+        self.t += 25
+        self.bot.push_new()
+        self.bot.push_new()
+        self.assertIn("First", self.api.texts()[-1])
+        self.assertEqual(sum("First" in text for text in self.api.texts()), 1)
+
+    def test_restart_between_dispatch_and_ack_never_runs_an_update_twice(self):
+        offsets = []
+        def poll(method, params):
+            if method == "getMe":
+                return {"id": 77, "username": "bot"}
+            if method == "getUpdates":
+                offsets.append(params["offset"])
+                if len(offsets) > 2:
+                    raise _Stop()
+                return [{"update_id": 81}]
+        with unittest.mock.patch.object(self.bot.chat, "resume"), \
+                unittest.mock.patch.object(self.bot, "handle", side_effect=_Stop) as handle:
+            for _ in range(2):
+                with self.assertRaises(_Stop):
+                    tg.run(self.bot, poll, os.path.join(self.d, "info"), log=lambda m: None)
+            handle.assert_called_once()
+            self.assertEqual(offsets, [None, 82, 82])
+
+    def test_long_poll_failure_still_pushes_alerts(self):
+        self.link()
+        self.send("bob", "alice", "Drive offline", level="critical")
+        def poll(method, params):
+            if method == "getMe":
+                return {"id": 77, "username": "bot"}
+            if method == "getUpdates":
+                raise TimeoutError()
+        def stop(_):
+            raise _Stop()
+        with unittest.mock.patch.object(self.bot.chat, "resume"), self.assertRaises(_Stop):
+            tg.run(self.bot, poll, os.path.join(self.d, "info"), sleep=stop, log=lambda m: None)
+        self.assertIn("Drive offline", self.api.texts(11)[-1])
 
     def test_buttons_done_and_reply(self):
         self.link()

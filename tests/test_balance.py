@@ -141,6 +141,22 @@ class Peers(unittest.TestCase):
         self.assertEqual(b.peer_reasons({}, {**small, "agents": 12}), ["12 agents running"])   # 3 per core of 4
         self.assertEqual(b.peer_reasons({}, {**big, "free_gb": 50, "agents": 12}), [])
 
+    def test_pick_excludes_workers_without_disk_room_or_in_maintenance(self):
+        import sbplace
+        w = mock.Mock(boxes={"birchbox": "", "oakbox": "", "elmbox": ""})
+        w.here.return_value = "birchbox"
+        w.speeds.return_value = {}
+        w.envs.return_value = {"oakbox": "e1", "elmbox": "e2"}
+        w.numbers.return_value = [{"name": "birchbox", "data": {"ncpu": 4}},
+                                  {"name": "oakbox", "data": {"ncpu": 32, "disk_free": 9}},
+                                  {"name": "elmbox", "data": {"ncpu": 32, "maintenance": True}}]
+        with mock.patch.object(b, "sample", return_value=({"struggling": False, "why": []}, CALM, TH)), \
+                mock.patch.object(sbplace, "World", return_value=w), mock.patch.object(sbplace, "sent", return_value=[]):
+            got = b.pick(None, {}, "ada", "/home/ada")
+        self.assertEqual(got["pick"], "birchbox")
+        self.assertIn("disk space", got["peers"][0]["why"])
+        self.assertIn("maintenance", got["peers"][1]["why"])
+
     def test_pick_text(self):
         p = {"here": "birchbox", "struggling": True, "why": ["load 2.5 per core"], "pick": "oakbox", "room": 0.0,
              "environmentId": "e-oak", "signals": {**CALM, "load_per_core": 2.5},

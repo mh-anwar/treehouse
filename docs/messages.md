@@ -13,6 +13,8 @@ happened, what they have to do, and one step. It never has a command, a file nam
 | An agent found that only a person can decide or act: a drive that is dying, signs of a break-in, a full disk where only the owner account's files are left to delete, money, a domain that ran out, who may get in. It asks at once, once a month per problem at most | "The disk in oakbox is failing. It needs a new one, about 60 dollars. Tell any agent: order it." |
 | A request that costs money, gives a friend access, deletes something or is a real risk. Asked once; unanswered for 14 days it closes | "bob asks for something: he wants a paid tool, 5 dollars a month. Tell any agent: yes or no to bob's request." |
 | An emergency no agent solves (the next table says how soon) | "oakbox is almost out of disk space. No agent could start on it. Tell any agent: show me what takes the most space on oakbox. Then say what may go." |
+| A machine's Tailscale sign-in runs out within 21 days, and once more 3 days before. Only a person can switch that off | "oakbox's Tailscale sign-in runs out soon. Then you can't reach it any more, not even its T3. Open https://login.tailscale.com/admin/machines, click the three dots next to oakbox, then Disable key expiry." |
+| It has run out, or was taken back: from the machine itself, with a fresh link to sign in, or from the others, who see that it ran out. Not when somebody signed it out | "oakbox is signed out of Tailscale, so you can't reach it, not even its T3. Open (link) and sign in." |
 | A machine has the same start-up trouble for more than 3 days in a row | "oakbox may not start again after its next restart. Agents tried for 3 days and couldn't fix it. Tell any agent: what does oakbox need from me?" |
 
 When the main machine is dead and a standby is chosen (`box problems standby NAME`), the first and the emergency ones go
@@ -37,7 +39,8 @@ Each case, by example:
 - **A drive that says it is dying:** the agent checks that a recent backup exists and asks for a new drive, within the first
   minutes. The agent runs on another machine, never on that drive.
 - **Signs of a break-in:** the agent only looks, changes nothing, and asks at once unless it can show it's a false alarm.
-- **A full disk:** the agent runs the normal cleanup. If that isn't enough it asks at once which big thing may go.
+- **A full disk:** the few GB held back for this are let go within a minute, so T3 goes on, and the list says what grew. The agent
+  runs the normal cleanup. If that isn't enough it asks at once which big thing may go.
 - **A domain that runs out:** noticed 10 days ahead (registrars renew by themselves before that); the owner renews it where
   they bought it.
 - **A payment or subscription that ended:** treehouse can't see accounts at other companies. It notices the result: agents
@@ -51,7 +54,7 @@ One problem is one message, whoever sends it, until it is over and happens again
 | What | Which agent |
 |---|---|
 | Security findings, one problem per cause, whatever the count | A thread of its own (`lib/sbproblems.py`) |
-| A failed service, one of the owner account's servers that keeps failing, updates that fail, coding agents that don't update, critical holes an update closes, a disk getting full, three restarts by itself in 14 days, three alike `box issue` notes in 14 days | The same |
+| A failed service, one of the owner account's servers that keeps failing, updates that fail, coding agents that don't update, critical holes an update closes, a disk getting full, a data drive that isn't mounted or fills up, a passphrase needed after a restart at night, programs stuck on a drive for over 10 minutes, memory that ran out in 3 different hours of a day, T3 Connect set up but not reachable for an hour, three restarts by itself in 14 days, three alike `box issue` notes in 14 days | The same |
 | The emergencies above, until one of those rows applies | The same, first in line |
 | A machine that started in a fallback mode, wouldn't start again, held its restart, or has a broken recovery path; another machine that is off, in the first 2 hours | The "Machine trouble" thread |
 | An update or a restart for security fixes that has waited for several nights, packages that are weeks old | The same, as findings of the security check |

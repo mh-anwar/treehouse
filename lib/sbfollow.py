@@ -11,6 +11,7 @@ Stdlib only.
 import json
 import os
 import re
+import stat
 
 FOLLOW_META_KEY = "follows_main"
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
@@ -37,7 +38,12 @@ def parse_follows_units(unit_dir):
             continue
         path = os.path.join(unit_dir, fn)
         try:
-            text = open(path).read(16384)
+            # A user-controlled FIFO must never block a fence or the readiness check.
+            fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_NOCTTY)
+            with os.fdopen(fd, "rb", buffering=0) as f:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    continue
+                text = f.read(16384).decode("utf-8", errors="replace")
         except OSError:
             continue
         if re.search(r"^\s*#\s*treehouse:follows-main=1\s*$", text, re.M):

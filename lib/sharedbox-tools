@@ -181,8 +181,13 @@ def modern_install(cfg, dry, update=False):
         if not dry:
             os.makedirs(UV_TOOLS_DIR, mode=0o755, exist_ok=True)
         bins += MODERN_UV_BINS
+        # uv symlinks a venv's interpreter. A routing shell wrapper would discard the venv.
+        interpreter = os.path.realpath(sys.executable)
         for t in MODERN_UV:
-            cmd = [uv or "uv", "tool", "install", "--python", "/usr/bin/python3", "--exclude-newer", cutoff] \
+            old = os.path.join(UV_TOOLS_DIR, t, "bin", "python")
+            repair = os.path.lexists(old) and os.path.realpath(old) != interpreter
+            cmd = [uv or "uv", "tool", "install", "--python", interpreter, "--exclude-newer", cutoff] \
+                + (["--reinstall"] if repair else []) \
                 + (["--upgrade"] if update else []) + [t]
             if run(cmd, dry, env=uv_tool_env(), check=False) != 0:
                 failed.append(t)

@@ -415,7 +415,7 @@ class Web(unittest.TestCase):
             self.assertEqual(code, 200)
 
     def test_private_key_and_garbage(self):
-        code, res = self.post_key("-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----\n")
+        code, res = self.post_key("-----BEGIN OPENSSH PRIVATE " + "KEY-----\nabc\n-----END OPENSSH PRIVATE " + "KEY-----\n")
         self.assertEqual(code, 400)
         self.assertNotIn("abc", res["error"])
         self.assertEqual(self.post_key("hello")[0], 400)
@@ -817,6 +817,21 @@ class Boxes(unittest.TestCase):
         self.servers.append(srv)
         return srv.server_port
 
+    def test_public_uptime_only_on_owner_page_and_no_probe_at_render_time(self):
+        import time
+        cfg = {"PUBLIC_UPTIME": "on", "PUBLIC_MODE": "cloudflare", "PUBLIC_URL": "https://house.example.org", "CF_TEAM_DOMAIN": ""}
+        up = sbwebmachines.sbuptime
+        evidence = {"key": up.public_target(cfg)["key"], "entry": "login", "gate": "down"}
+        with mock.patch.dict(sbwebmachines.CFG, cfg), mock.patch.object(sbwebmachines, "machine_rows", return_value=[]), \
+                mock.patch.object(sbwebmachines.sbwebstats, "metrics_tail", return_value=[
+                    {"ts": time.time() - 60, "public": evidence}]) as samples, mock.patch.object(up, "public_sample") as probe:
+            page = sbwebmachines.machines_section(owner=True)
+            self.assertIn("Public site · sign-in reachable", page)
+            self.assertIn("Public tunnel to Treehouse · unreachable", page)
+            self.assertNotIn("Public tunnel", sbwebmachines.machines_section(owner=False))
+            samples.assert_called_once_with(86400)
+            probe.assert_not_called()
+
     def test_dead_box_never_slows_the_page(self):
         import socket
         import time
@@ -842,8 +857,10 @@ class Boxes(unittest.TestCase):
             time.sleep(0.05)
         self.assertLess(time.time() - t0, 2, "the dead box's fetch didn't time out")
         sbwebmachines.peers_tick()  # the next poll: nothing piles up, the dead box is asked again
-        with mock.patch.object(sbwebmachines, "box_summary", lambda: calm):
+        with mock.patch.object(sbwebmachines, "box_summary", lambda: calm), mock.patch.object(
+                sbwebmachines.sbwebstats, "metrics_tail", return_value=[{"ts": time.time()-60, "dashboards": {"dead": False}}]):
             page = sbwebmachines.machines_section(owner=True)
+        self.assertIn("Dashboard uptime over 24 hours · 0.000% of observed time", page)
         cards = {m.group(1): m.group(0) for m in re.finditer(r'<div class="mach card"><div class="mh"><h3>([a-z]+)</h3>'
                                                               r'.*?(?=<div class="mach card">|<p class=\'sub\'>These numbers)', page, re.S)}
         self.assertEqual(list(cards), ["dead", "here", "good", "old"])  # the one with a problem first

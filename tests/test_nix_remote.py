@@ -18,13 +18,13 @@ from test_federation import NOW, fake_key  # noqa: E402
 FEATS = ["benchmark", "big-parallel", "kvm", "nixos-test"]
 
 
-def drv(env="", out='("out","/nix/store/x-job","","")'):
+def drv(env="", out='("out","/nix/store/7-job","","")'):
     return f'Derive([{out}],[],[],"x86_64-linux","/bin/bash",["-c","x"],[{env}])'
 
 
 def peer(name, ip, feats=FEATS, system="x86_64-linux"):
     return {"ip": ip, "key": nr.sbfed.key_id(fake_key(name)), "host_key": nr.sbfed.key_id(fake_key("h" + name)),
-            "system": system, "features": feats}
+            "system": system, "features": feats, "localBuild": True}
 
 
 PEERS = {"oakbox": peer("oakbox", "100.64.0.2"), "elmbox": peer("elmbox", "100.64.0.3"),
@@ -42,6 +42,29 @@ def place(n, here, rooms, job, system="x86_64-linux", feats=(), jobs=None, lost=
 
 
 class WhatMayMove(unittest.TestCase):
+    def test_no_cycle_even_with_different_rosters_and_offline_peers(self):
+        machines = dict(PEERS, birchbox=peer("birchbox", "100.64.0.1"))
+        directions = set()
+        for i in range(64):
+            text = drv(out=f'("out","/nix/store/{i}-job","","")')
+            # Each host sees a different subset. A local ranking must still exist with no cycle.
+            edges = {n: set(nr.build_targets(text, n, {m: p for m, p in machines.items() if m != n}))
+                     for n in machines}
+            directions.update(n for n, m in (("birchbox", "oakbox"), ("oakbox", "birchbox")) if m in edges[n])
+            for n, targets in edges.items():
+                for m in targets:
+                    self.assertNotIn(n, edges[m])
+                    self.assertTrue(edges[m] < targets)
+                    self.assertEqual(set(nr.build_targets(text, n, {m: machines[m]})), {m})
+        self.assertEqual(directions, {"birchbox", "oakbox"})
+
+    def test_old_receivers_and_unknown_outputs_stay_local(self):
+        old = dict(PEERS["oakbox"])
+        old.pop("localBuild")
+        self.assertEqual(nr.build_targets(drv(), "birchbox", {"oakbox": old}), {})
+        self.assertEqual(nr.build_targets(drv(out='("out","","","")'), "birchbox", PEERS), {})
+        self.assertEqual(nr.build_targets("?", "birchbox", PEERS), {})
+
     def test_vm_tests_and_big_builds(self):
         self.assertEqual(nr.drv_job(drv(), ["kvm", "nixos-test"]), {"cores": 4, "small": False})
         self.assertEqual(nr.drv_job(drv(), ["big-parallel"]), {"cores": 8, "small": False})
@@ -143,6 +166,12 @@ class Trust(unittest.TestCase):
         self.assertEqual(nr.authorized_keys(peers),
                          f'from="100.64.0.2",restrict {nr.sbfed.key_id(fake_key("oakbox"))} oakbox\n')
 
+    def test_only_upgraded_receivers_advertise_local_builds(self):
+        for value in (True, False, "true", 1, None):
+            docs = {"oakbox": self.doc("oakbox", localBuild=value)}
+            peers = nr.peers_from(self.BOXES, "birchbox", docs, NOW)
+            self.assertEqual(bool(nr.build_targets(drv(), "birchbox", peers)), value is True)
+
     def test_a_roster_cannot_smuggle_options(self):
         docs = {"oakbox": self.doc("oakbox", key='command="sh" ' + fake_key("oakbox"))}
         self.assertEqual(nr.peers_from(self.BOXES, "birchbox", docs, NOW), {})
@@ -224,6 +253,15 @@ class Hook(unittest.TestCase):
         self.assertEqual(self.run_hook(rooms={"birchbox": 24, "oakbox": 12})[1], "# decline\n")
         self.assertEqual(self.run_hook(text=drv(out='("out","/x","sha256","a")'))[1], "# decline\n")
         self.assertEqual(self.run_hook(builders="")[1], "# decline-permanently\n")
+
+    def test_ineligible_idle_machine_cannot_take_or_retry_the_build(self):
+        # For 2-job oak is below birch and elm above it. Oak cannot take even an orphan.
+        text = drv(out='("out","/nix/store/2-job","","")')
+        self.assertEqual(self.run_hook(text=text, rooms={"birchbox": 1, "oakbox": 30})[1], "# decline\n")
+        # For 13-job oak can accept but elm is below birch, even after oak dies.
+        rc, out = self.run_hook("dies", text=drv(out='("out","/nix/store/13-job","","")'))
+        self.assertEqual(rc, 1, out)
+        self.assertNotIn("again on", out)
 
     def test_a_machine_that_refuses_is_skipped(self):
         rc, out = self.run_hook(rooms={"birchbox": 1, "fir": 30, "elmbox": 12})

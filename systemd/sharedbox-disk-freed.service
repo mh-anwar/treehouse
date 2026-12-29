@@ -1,0 +1,20 @@
+[Unit]
+Description=sharedbox: the disk was nearly full and its reserve was let go; say what grew, and clean up
+
+[Service]
+Type=oneshot
+# first: a T3 that failed to start on the full disk until systemd gave up on it gets its port back now, not in 10 minutes
+ExecStart=-/bin/sh -c 'systemctl start --no-block sharedbox-tick.service'
+ExecStart=-/usr/lib/sharedbox/sharedbox-health freed
+# the problem is on the list now, not at the next hourly check
+ExecStart=-/bin/sh -c 'systemctl start --no-block sharedbox-health-check.service'
+# the usual cleanups, now instead of at their hour, with their usual rules. The first is started, not run here, so one that is
+# already going isn't doubled
+ExecStart=-/bin/sh -c 'systemctl start sharedbox-janitor.service'
+ExecStart=-/usr/lib/sharedbox/sharedbox-janitor weekly --force
+ExecStart=-/bin/sh -c 'systemctl start --no-block treehouse-nix-gc.service'
+Nice=19
+IOSchedulingClass=idle
+CPUWeight=10
+TimeoutStartSec=3h
+MemoryMax=1G

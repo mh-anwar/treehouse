@@ -597,8 +597,8 @@ TELEMETRY_SCHEMA = """Tables (unix-time `ts`; minute rows kept 14 days, `*_hourl
   samples for value seconds: the machine stalled), container_start, container_stop (value = peak MB), hung_task,
   disk_error, net_guard (network self-recovery: unit = reconfigure, restart, usb_reset, reboot, reboot_blocked,
   recovered, wifi_fix, spare_reset, spare_back, wifi_standby, wifi_resume; value = seconds the network had been down; detail = why and each link),
-  t3_asleep / t3_restarted / t3_moved (+ `_failed`; user's T3 went to sleep, restarted onto the machine's version,
-  moved off t3code.service; detail = version, value = idle minutes).
+  t3_asleep / t3_restarted / t3_moved / t3_revived (+ `_failed`; user's T3 went to sleep, restarted onto the machine's version,
+  moved off t3code.service, came back after failing too often; detail = version, value = idle minutes).
 - Roll-ups: `samples_hourly` (n, avg and `_max` of each gauge, sums of swap_in_mb, swap_out_mb, majfaults,
   oom_kills, throttles; min disk_free_gb), `slices_hourly` (cpu_pct, cpu_pct_max, mem_mb, mem_mb_max, cache_mb,
   swap_mb_max, pids_max, psi_mem, psi_mem_max, psi_mem_full_max, oom_kills, mem_high_events, mem_max_events),
@@ -674,6 +674,19 @@ def cmd_scratch_pass(a):
     """The janitor tick (hourly): this account's agent scratch in /tmp nothing changed for hours (sbclean)."""
     import sbclean
     json.dump(sbclean.run_scratch_pass(stdin_json("_scratch-pass")), sys.stdout)
+
+
+def cmd_drives_pass(a):
+    """sharedbox-drives.timer: this account's idle folders in /tmp, to a second drive and later off it (sbdrives)."""
+    import sbdrives
+    json.dump(sbdrives.idle_pass(json.load(sys.stdin)), sys.stdout)
+
+
+def cmd_drives(a):
+    """`box drives`: every drive of this machine, what it is used for, and why not when it isn't."""
+    import sbdrives
+    state = sb.read_json(sbdrives.STATE, {}) or {}
+    print(sbdrives.dump(state) if a.json else "\n".join(sbdrives.lines(state)))
 
 
 def cmd_pass(a):

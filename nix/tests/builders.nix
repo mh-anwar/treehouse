@@ -36,12 +36,19 @@ let
   # a build that needs no nixpkgs: what it runs, and a tag that makes each one new
   expr = pkgs.writeText "job.nix" ''
     { tag, run ? "echo built > $out", extra ? { } }:
-    derivation ({
-      name = "job-''${tag}"; system = "${pkgs.stdenv.hostPlatform.system}"; src = "x"; inherit tag;
-      builder = builtins.storePath "${pkgs.bash}" + "/bin/bash";
-      PATH = builtins.storePath "${pkgs.busybox}" + "/bin";
-      args = [ "-c" run ];
-    } // extra)
+    # Pick fixtures whose output lock ordering permits birch -> oak. The reverse direction must
+    # decline for those same paths, even if both builders think the other host has more room.
+    let
+      rank = d: host: builtins.hashString "sha256" ((builtins.unsafeDiscardStringContext d.outPath) + ":" + host);
+      pick = salt: let d = derivation ({
+        inherit salt;
+        name = "job-''${tag}"; system = "${pkgs.stdenv.hostPlatform.system}"; src = "x"; inherit tag;
+        builder = builtins.storePath "${pkgs.bash}" + "/bin/bash";
+        PATH = builtins.storePath "${pkgs.busybox}" + "/bin";
+        args = [ "-c" run ];
+      } // extra);
+      in if extra ? outputHash || rank d "birchbox" < rank d "oakbox" then d else pick (salt + 1);
+    in pick 0
   '';
 in
 pkgs.testers.runNixOSTest {
@@ -81,6 +88,14 @@ pkgs.testers.runNixOSTest {
         assert rc == 0, out
         assert birchbox.succeed("cat " + out.strip().splitlines()[-1]).strip() == "built"
         assert "treehouse-nix@100.64.0.2" in out and "building here" not in out, out
+
+    with subtest("simultaneous requests for one output finish on both machines"):
+        cmd = "nix-build --no-out-link ${expr} --argstr tag race --argstr run 'sleep 3; echo built > $out'"
+        for m in both:
+            m.succeed(f"({cmd} > /tmp/result && touch /tmp/finished) >/tmp/race-log 2>&1 & echo started")
+        for m in both:
+            m.wait_until_succeeds("test -e /tmp/finished && test -e $(cat /tmp/result)", timeout=90)
+        assert birchbox.succeed("cat /tmp/result") == oakbox.succeed("cat /tmp/result")
 
     with subtest("a failing build fails with its own message, once"):
         rc, out = build("bad", "--argstr run 'echo went wrong; exit 3'")

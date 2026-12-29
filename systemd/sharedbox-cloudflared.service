@@ -6,6 +6,8 @@ Wants=network-online.target
 ConditionPathExists=/etc/sharedbox/cloudflared.env
 
 [Service]
+# The condition alone needs to read the root-only decision. The service keeps its sandbox.
+ExecCondition=+/usr/lib/sharedbox/sharedbox-successor may-run --active-only site
 # systemd reads the token as root and hands it to cloudflared in its environment (not in argv, not in this file)
 EnvironmentFile=/etc/sharedbox/cloudflared.env
 ExecStart=/usr/bin/cloudflared --no-autoupdate tunnel run

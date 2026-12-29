@@ -281,8 +281,12 @@ def pick(sb, cfg, user, home, now=None, refresh_envs=False):
                          sbmulti.PENDING_CORES)
     for r in rows:
         if r["name"] != here:
+            data = r["data"] or {}
+            why = "doesn't answer" if not data else "in maintenance" if data.get("maintenance") is True else ""
+            if not why and data.get("disk_free") is not None and data["disk_free"] < sbplace.DISK_FREE:
+                why = "too little disk space for a new checkout"
             out["peers"].append({"name": r["name"], "score": room.get(r["name"], 0.0), "env": envs.get(r["name"], ""),
-                                 "why": "" if r["data"] else "doesn't answer",
+                                 "why": why,
                                  "struggling": peer_reasons(cfg, peer_signals(r["data"]))})
     fit = {p["name"] for p in out["peers"] if p["env"] and not p["why"] and not p["struggling"]}
     to = sbplace.choose(here, room, fit, st["struggling"])

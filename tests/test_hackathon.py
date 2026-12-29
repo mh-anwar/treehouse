@@ -58,6 +58,14 @@ class AssessTest(unittest.TestCase):
         self.assertIn("all 3 machines ready", h.summary_line(rows, ["proj"]))
         self.assertEqual(h.fixes(rows), [])
 
+    def test_saved_but_unchecked_is_not_ready(self):
+        p = good_probe("beta")
+        p["unverified"] = ["codex"]
+        rows = h.assess(self.res(beta={"reachable": True, "probe": p}), "alpha", BOXES, [], envs_all())
+        beta = next(r for r in rows if r["machine"] == "beta")
+        self.assertFalse(beta["ok"])
+        self.assertEqual(beta["problems"][0]["next"], "box login codex --check --on beta")
+
     def test_problems_carry_fix_or_next_step(self):
         p = good_probe("beta")
         p["signins"]["codex"] = False

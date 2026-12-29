@@ -132,6 +132,8 @@ DEFAULTS = {
     "JOURNAL_KEEP_DAYS": "40",
     "JOURNAL_MAX_SIZE": "5G",
     "TMP_TTL_DAYS": "2",
+    "SPARE_DRIVES": "auto",       # idle folders in /tmp go to a second drive (lib/sbdrives.py); off = only look
+    "SPARE_DRIVES_SKIP": "",      # mount points to leave alone
     "WARN_DAYS": "3",
     # an expired project is moved to ~/.sharedbox/archive/ (restorable: `box restore NAME`) and deleted this
     # many days later; archives still count toward the disk budget and go first when someone is over it
@@ -142,6 +144,8 @@ DEFAULTS = {
     "OVER_BUDGET_GRACE_HOURS": "24",
     "DISK_LOW_FREE_PCT": "20",
     "DISK_CRITICAL_FREE_PCT": "10",
+    # held back on the system's disk and let go when it is nearly full (lib/sbreserve.py): auto, a size (8G), off
+    "DISK_RESERVE": "auto",
     # when the machine restarts for updates and on SCHEDULED_REBOOT_DAYS
     "REBOOT_TIME": "04:00",
     "SCHEDULED_REBOOT_DAYS": "Wed,Sun",
@@ -206,6 +210,8 @@ DEFAULTS = {
     "TELEMETRY_USER_MAX_MB": "128",
     # public front door (sharedbox-gate behind Cloudflare Tunnel + Access); empty PUBLIC_URL = off
     "PUBLIC_URL": "",
+    "PUBLIC_UPTIME": "off",
+    "PUBLIC_UPTIME_TEAM": "",
     "GATE_PORT": "8091",
     # where friends' T3 Code listens, as seen from the gate: "tailscale" = this box's Tailscale IPv4
     # (that's what `box t3` binds T3 to), or an explicit address
@@ -308,6 +314,7 @@ DEFAULTS = {
     "SUCCESSOR_WITNESS": "",
     # Copying chats and projects between machines is a separate setting and off by default.
     "SUCCESSOR_COPIES": "off",
+    "SUCCESSOR_STANDBY": "",  # only this linked secondary may automatically pull the T3 history for the site owner account
     # Usage-aware subscription router (lib/sbrouter.py) and thread successor (lib/sbroutermoves.py): off by default.
     "ROUTER": "0",
     "ROUTER_SUCCESSOR": "off",

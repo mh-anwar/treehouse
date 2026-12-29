@@ -34,6 +34,11 @@ def box_feed(n=6, me=None):
 
 
 EVENT_TEXT = {
+    "backup_limit_grown": "the machine made more room for backups",
+    "idle_moved": "treehouse moved or cleared idle temporary files for {user}",
+    "problem_mail_failed": "treehouse could not email a problem alert",
+    "reboot_cancel_failed": "treehouse could not cancel the planned restart",
+    "reboot_cancelled": "treehouse cancelled the restart while work was in progress",
     # kind -> sentence; {user} is the actor (bold), other {fields} come from the event
     "user_created": "{user} joined this machine",
     "t3_relink": "{user} tried {account}'s T3 links again: {result}",
@@ -72,6 +77,7 @@ EVENT_TEXT = {
     "over_budget": "{user} went over their disk limit",
     "deleted": "the automatic cleanup removed {user}'s {path}",
     "disk_pressure": "the disk is getting full",
+    "disk_reserve_freed": "the disk was nearly full, so the space kept back for that was let go",
     "janitor_error": "the cleanup job hit an error",
     "cloudflare_setup": "the public site was set up ({host})",
     "cloudflare_ssh": "SSH through Cloudflare was turned on",
@@ -131,9 +137,22 @@ EVENT_TEXT = {
     "main_take_failed": "taking over the main role failed; this machine stays a secondary",
     "main_taken": "this machine is the main machine now",
     "successor_mode": "{user} set the Successor rule to {mode}",
+    "standby_copies_enabled": "{user} enabled scheduled T3 history copies on {machine}",
+    "standby_copies_disabled": "{user} stopped scheduled T3 history copies on this machine",
     "successor_forced_takeover": "{user} manually moved the main role here (epoch {epoch})",
     "net_guard": "the network check acted: {action}",
     "power_off": "{user} turned {box} off",
+    "machine_code": "{user} made a code for a new machine, {machine}",
+    "machine_code_cancelled": "{user} cancelled the code for {machine}",
+    "machine_code_twice": "Two computers used the code for {machine}: {first} joined, {second} was refused",
+    "machine_joined": "{machine} joined the machines, from {address}",
+    "machine_removed": "{user} removed {machine} from the machines",
+    "machine_unlinked": "{main} removed this machine from the linked ones",
+    "machine_list": "The list of machines from {main} changed: {changes}",
+    "machine_follow": "{user} made {main} the machine this one takes its list of machines from",
+    "machine_owner_ssh": "{user} changed whether the owner account can sign in from {machine} on the others",
+    "machine_join_started": "This machine asks {main} to let it join",
+    "machine_join_done": "This machine joined {main}",
     "power_on": "{user} turned {box} on",
     "request_agent": "the request agent looked at {user}'s request",
     "request_agent_failed": "the request agent couldn't decide on {user}'s request; it went to the owner",
@@ -245,7 +264,7 @@ EVENT_PLACE = {"user_created": "people#friends", "user_removed": "people#friends
                "shared_created": "servers#shared", "shared_described": "servers#shared", "shared_set": "servers#shared",
                "shared_start": "servers#shared", "shared_stop": "servers#shared", "shared_restart": "servers#shared",
                "shared_removed": "servers#shared", "oom_kill": "running", "running_stopped": "running",
-               "over_budget": "people#friends", "deleted": "people#friends", "disk_pressure": "machines",
+               "over_budget": "people#friends", "deleted": "people#friends", "disk_pressure": "machines", "disk_reserve_freed": "machines",
                "hackathon_set": "settings#hackathon", "hackathon_on": "settings#hackathon",
                "hackathon_off": "settings#hackathon", "hackathon_paused": "running", "hackathon_resumed": "running",
                "hackathon_resume_failed": "running",
@@ -253,10 +272,10 @@ EVENT_PLACE = {"user_created": "people#friends", "user_removed": "people#friends
                "balance": "machines", "janitor_error": "machines", "boxes_set": "machines"}
 EVENT_TAB = {"people": "Friends", "settings": "Settings", "servers": "Servers", "running": "All running",
              "machines": "Machines"}   # the tabs those are on, as the tab bar names them
-EVENT_ATTENTION = {"oom_kill", "over_budget", "disk_pressure", "janitor_error", "admin_drop_refused",
+EVENT_ATTENTION = {"oom_kill", "over_budget", "disk_pressure", "disk_reserve_freed", "janitor_error", "admin_drop_refused",
                    "shared_drop_refused", "backup_failed", "backup_test_failed", "backup_prune_failed",
                    "backup_records_unusable", "backup_odd_snapshots", "treehouse_update_failed", "treehouse_update_rolled_back", "update_start_failed",
-                   "main_take_failed", "main_handover_unconfirmed", "vuln_scan_failed", "request_agent_failed",
+                   "problem_mail_failed", "reboot_cancel_failed", "main_take_failed", "main_handover_unconfirmed", "vuln_scan_failed", "request_agent_failed",
                    "restart_refused", "recovery_setup_failed", "recovery_pin",
                    "recovery_gate_error"}
 

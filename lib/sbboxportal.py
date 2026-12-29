@@ -13,7 +13,7 @@ import sbcommon as sb
 import sbconnect
 import sbrunning
 from sbboxcore import (
-    BOX, CFG, CLAUDE_TOKEN_RE, FED_STATE, HOME, ME, UNIT_DIR, emit, fed_peers, me_box, projects_peers, read_secret,
+    BOX, CFG, FED_STATE, HOME, ME, UNIT_DIR, emit, fed_peers, me_box, projects_peers, read_secret,
     sctl, user_env)
 from sbboxask import issues_on, set_issues, shared_request
 from sbboxagents import PORTAL_LOGINS, git_ident
@@ -29,12 +29,12 @@ from sbboxskills import (
     skills_repo_conf, skills_repo_hook_msg, skills_repo_nudge, skills_repo_paths, skills_repo_push, skills_repo_set,
     skills_repo_sync)
 from sbboxaccounts import (
-    ACCOUNT_FILES, ACCOUNT_KEYS, ACCOUNT_LABELS, ACCOUNT_MAX, GROUP_RE, account_age, account_group, account_groups,
-    account_push, account_put, account_share, accounts_info, claude_group, claude_own, claude_push,
+    ACCOUNT_FILES, ACCOUNT_KEYS, ACCOUNT_LABELS, ACCOUNT_MAX, GROUP_RE, account_group, account_groups,
+    account_push, account_put, account_share, accounts_info, claude_own, claude_push,
     claude_token_info, gh_finish, login_account, mark_setup_done, portal_logged_in, portal_login_code,
-    portal_login_start, portal_login_wait, portal_logout, save_claude_token, set_account_group, set_claude_group,
-    t3_json)
-from sbboxfed import PEER_LOGINS, portal_peer_code, portal_peer_login, portal_peer_logout, t3_env_id, t3_links_view
+    portal_login_start, portal_login_wait, portal_logout, set_account_group, set_claude_group,
+    sign_in_state, t3_json)
+from sbboxfed import PEER_LOGINS, link_label, portal_peer_code, portal_peer_login, portal_peer_logout, t3_env_id, t3_links_view
 from sbboxcrash import crash_list
 from sbboxproblems import PORTAL_PROBLEMS
 
@@ -498,7 +498,8 @@ def cmd_portal(a):
         elif a.action == "shared-logs":
             out = portal_shared_logs(a.key)
         elif a.action in ("t3-start", "t3-pair"):
-            out = portal_t3(a.action == "t3-pair", app=a.key == "app")
+            peer = str(a.key or "").removeprefix("from-") if str(a.key or "").startswith("from-") else ""   # another machine links itself
+            out = portal_t3(a.action == "t3-pair", app=a.key == "app", label=link_label(peer) if sb.BOX_NAME_RE.fullmatch(peer) else None)
         elif a.action == "t3-app-here":  # another machine's t3_app_fleet asking (JSON on stdin: email, ts_id, login)
             try:
                 ident = json.loads(sys.stdin.read(4096) or "{}")
@@ -516,7 +517,7 @@ def cmd_portal(a):
         elif a.action == "t3-pair-all":  # the dashboard's all-machines setup prompt
             out = t3_app_fleet()
         elif a.action == "login-start" and a.key in PORTAL_LOGINS:
-            if a.key == "claude" and a.arg == "local":  # signed in for this machine only (the per-machine table)
+            if a.key == "claude" and a.arg == "local":  # an older machine explicitly requested a private login
                 claude_own(True)
             out = portal_login_start(a.key, console=a.arg == "console")
         elif a.action == "logout" and a.key in ACCOUNT_KEYS:
@@ -639,17 +640,8 @@ def cmd_portal(a):
                 req = json.loads(sys.stdin.read(4096) or "{}")
             except ValueError:
                 req = {}
-            mt = int(req.get("mtime") or 0) if isinstance(req, dict) else 0
-            have = account_age("claude")
-            if (req.get("group") or "" if isinstance(req, dict) else None) != claude_group():
-                out = {"ok": True, "kept": True}  # another Claude subscription: not for this machine
-            elif not isinstance(req, dict) or not CLAUDE_TOKEN_RE.fullmatch(str(req.get("token") or "")):
-                out = {"ok": False, "error": "bad token"}
-            elif mt <= have or mt > time.time() + 600:
-                out = {"ok": True, "kept": True}
-            else:
-                save_claude_token(req["token"], mtime=mt)
-                out = {"ok": True}
+            out = account_put({"key": "claude", "group": req.get("group") or "", "age": req.get("mtime"),
+                               "text": req.get("token")}) if isinstance(req, dict) else {"ok": False, "error": "bad token"}
         elif a.action == "team":
             try:
                 req = json.loads(sys.stdin.read(16 << 10) or "{}")
@@ -688,15 +680,22 @@ def cmd_login(a):
         rows = {k: {"label": PORTAL_LOGINS[k][0], "ok": bool(portal_logged_in(k))} for k in LOGIN_KEYS
                 if shutil.which(PORTAL_LOGINS[k][1][0])}
         for k, r in rows.items():
+            if k in ("claude", "codex"):
+                r["state"] = sign_in_state(k)
+                r["verified"] = r["state"] == "verified"
             if r["ok"] and k in ACCOUNT_KEYS + ("gh",):
                 r["account"] = login_account(k)
         groups = account_groups(a.key) if a.key and len(sb.boxes(CFG)) > 1 else {}
         if a.json:
             print(json.dumps({"ok": True, "logins": rows,
-                              "machines": {m: {"group": v["group"], "signed_in": v["signed_in"]}
+                              "machines": {m: {"group": v["group"], "signed_in": v["signed_in"], "state": v.get("state")}
                                            for m, v in groups.items()}}))
         else:
             for k, r in rows.items():
+                if k in ("claude", "codex") and not r["verified"]:
+                    hint = f"saved, not verified: box login {k} --check" if r["state"] == "saved" else f"sign in: box login {k}"
+                    print(f"  {k:<12} {r['label']:<22} " + hint)
+                    continue
                 print(f"  {k:<12} {r['label']:<22} " + (("logged in" + (f" as {r['account']}" if r.get("account") else ""))
                                                          if r["ok"] else "not yet: box login " + k))
             if groups:
@@ -704,7 +703,8 @@ def cmd_login(a):
                 for g in dict.fromkeys(v["group"] for v in groups.values()):
                     ms = sorted(m for m, v in groups.items() if v["group"] == g)
                     print(f"  {g or 'shared'}: " + ", ".join(
-                        m + ("" if groups[m]["signed_in"] else " (not signed in)") for m in ms))
+                        m + (" (saved, not verified)" if groups[m].get("state") == "saved" else
+                             "" if groups[m]["signed_in"] else " (not signed in)") for m in ms))
                 print(f"Move one: box login {a.key} --share-with all|none|MACHINE [--on MACHINE]")
             print("Other machines: box login KEY --on MACHINE (each machine can have its own account).")
         return
@@ -741,7 +741,7 @@ def cmd_login(a):
                 sys.exit(r.get("error") or "not signed in there yet")
             return
         if a.key == "claude" and not a.check and not a.code:
-            claude_own(True)  # signed in for this machine only
+            claude_own(True)
     if a.other_boxes:
         if a.key not in PEER_LOGINS:
             sys.exit(f"--other-boxes works for: {', '.join(PEER_LOGINS)} (Claude and GitHub are copied by themselves)")

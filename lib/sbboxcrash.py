@@ -75,6 +75,8 @@ def machine_trouble(now=None):
             continue
         if not isinstance(a, dict) or a.get("id") in sent or a.get("kind") not in TROUBLE_KINDS:
             continue
+        if a.get("handed_over") or now < (a.get("forwarding_until") or 0):
+            continue
         if now - int(a.get("ts") or 0) > 2 * 86400:
             continue
         new.append(a)

@@ -1,11 +1,13 @@
 """`box successor` and `box copies`: view and manage the Successor rule for machines (docs/successor.md)."""
 
 import json
+import subprocess
 import sys
+import time
 
 import sbcommon as sb
 from sbboxask import admin_request
-from sbboxcore import CFG, ME, emit
+from sbboxcore import BOX, CFG, ME, emit
 
 
 def _require_owner():
@@ -17,12 +19,15 @@ def _format_status(d):
     mode = d.get("mode") or "off"
     main = d.get("main") or "unknown"
     order = d.get("order") or []
-    lines = [f"Successor rule: {mode}. {main} is the main machine."]
+    lines = [f"Successor rule: {mode}. " + (f"{main} is the main machine." if d.get("main") else "No current main machine is confirmed.")]
     if order:
-        lines.append(f"If {main} stops answering, takeover order is: " + " -> ".join(order) + ".")
+        lines.append(("Takeover order: " if mode == "active" else "Standby order for a manual takeover: ") + " -> ".join(order) + ".")
     else:
         lines.append("No eligible standby machine is ready to take over right now.")
-    lines.append("Moves: " + ", ".join(d.get("moves") or []) + ".")
+    if mode == "active":
+        lines.append("Moves: " + ", ".join(d.get("moves") or []) + ".")
+    else:
+        lines.append("Nothing moves automatically.")
     if d.get("stays"):
         lines.append("Stays behind: " + ", ".join(d["stays"]) + ".")
     lines.append("Outside witness: " + (d.get("witness") or "none (manual button only).") )
@@ -41,6 +46,52 @@ def _format_status(d):
     return "\n".join(lines)
 
 
+def _check_standby(main, timeout):
+    """Run the regular owner check with its lock, checksum and freshness checks intact."""
+    try:
+        proc = subprocess.run([sys.executable, "-I", BOX, "copies", "check", main, "--json"],
+                              cwd="/", stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+        detail = json.loads(proc.stdout)
+        if isinstance(detail, dict) and detail.get("busy"):
+            return {"state": "busy"}
+        if (not proc.returncode and isinstance(detail, dict) and detail.get("ok") is True
+                and detail.get("state") == "ok" and detail.get("machine") == main):
+            return {"state": "ok", "age_s": detail.get("age_s")}
+    except subprocess.TimeoutExpired:
+        return {"state": "timeout"}
+    except (OSError, ValueError):
+        pass
+    return {"state": "failed"}
+
+
+def _owner_test(req):
+    """Only short requests use the privileged queue. The caller never sends it a claimed success."""
+    import sbt3snapshot as snapshot
+    before = admin_request({"action": "successor", "op": "status"}, 60)
+    if not before.get("ok"):
+        return before
+    started = time.monotonic()
+    target = snapshot.test_target(before)
+    standby = target["capture"] is not None
+    if standby:
+        check = _check_standby(before["main"], snapshot.OWNER_CHECK_SECONDS)
+    else:
+        check = snapshot.owner_copy(CFG, timeout=snapshot.OWNER_CHECK_SECONDS)
+    result = admin_request(dict(req, owner_checks_history=True), 60)
+    if not result.get("history_pending") or not result.get("ok"):
+        return result
+    if snapshot.test_target(result["status"]) != target:
+        check = {"state": "switched"}
+    elif check.get("state") == "ok":
+        # The file check reports its age when opened. Include the scan and second machine request.
+        if type(check.get("age_s")) is not int or check["age_s"] < 0:
+            check = {"state": "unreadable"}
+        else:
+            age = check["age_s"] + int(time.monotonic() - started)
+            check = {"state": "ok" if age <= 7200 * sb.backup_every(CFG) else "stale", "age_s": age}
+    return snapshot.finish_test(result, check, standby=standby)
+
+
 def cmd_successor(a):
     op = getattr(a, "op", None) or "status"
     if op not in ("status", "test"):
@@ -52,7 +103,11 @@ def cmd_successor(a):
         req["confirmed_off"] = bool(getattr(a, "i_switched_it_off", False))
         if not req["confirmed_off"]:
             sys.exit("Manual takeover requires --i-switched-it-off to confirm the old main machine is off.")
-    res = admin_request(req, 300 if op == "setup" else 60)
+    owner = sb.owner_account(CFG) if op == "test" else None
+    if owner and owner.pw_uid == ME.pw_uid and owner.pw_uid:
+        res = _owner_test(req)
+    else:
+        res = admin_request(req, 300 if op == "setup" else 60)
     if a.json:
         print(json.dumps(res, indent=2))
         return
@@ -71,12 +126,34 @@ def cmd_successor(a):
 
 def cmd_copies(a):
     """`box copies`: chat/project copies are off by default, separate from the Successor rule."""
-    state = str(CFG.get("SUCCESSOR_COPIES") or "off").strip().lower()
-    out = {
-        "ok": True,
-        "copies": state,
-        "message": ("Chat and project copies are off (default). If the main machine stops, your chats stay on its "
-                    "disk and return when it comes back online." if state != "on" else
-                    "Chat and project copies are on."),
-    }
-    return emit(out, a.json)
+    op = getattr(a, "op", "status")
+    if op in ("enable", "disable", "refresh"):
+        _require_owner()
+        return emit(admin_request({"action": "successor", "op": "copies-" + op, "arg": a.machine or ""}, 60), a.json)
+    if op != "status":
+        import sbt3standby
+        out = sbt3standby.command(CFG, op, a.machine)
+        if op == "export":
+            if out:
+                sys.exit(out["error"])
+            return
+        if op == "fetch" and (out.get("busy") or out.get("drill_failed")):
+            print(json.dumps(out) if a.json else out["error"], file=sys.stdout if a.json else sys.stderr)
+            sys.exit(sbt3standby.BUSY if out.get("busy") else sbt3standby.DRILL_FAILED)
+        return emit(out, a.json)
+    import sbt3refresh
+    refresh = sbt3refresh.status(CFG, int(time.time()))
+    if refresh.get("standby"):
+        msg = f"Scheduled T3 history copies on {refresh['standby']}. Local refresh status is {refresh['state']}."
+        if refresh.get("source"):
+            msg += f" Source is {refresh['source']}."
+        if refresh.get("drill"):
+            msg += " Last restore drill " + ("passed." if refresh["drill"]["ok"] else "failed.")
+        if refresh.get("error"):
+            msg += " " + refresh["error"]
+    elif refresh["state"] == "unnamed":
+        msg = "No linked standby was selected. Automatic T3 history copies are paused."
+    else:
+        msg = "T3 history copies are manual. Use box copies fetch MACHINE on the standby."
+    return emit({"ok": True, "copies": "on" if sbt3refresh.enabled(CFG) else "off", "refresh": refresh,
+                 "message": msg + " Projects and running agents stay on their machines."}, a.json)

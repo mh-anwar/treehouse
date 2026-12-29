@@ -1,7 +1,7 @@
 # Installing treehouse (instructions for an AI agent)
 
 You are an AI coding agent (Claude Code, Codex, opencode, …) setting up **treehouse** for a person
-(the *owner*) on a Linux machine they want to share with friends. Do every step yourself. The owner
+(the *owner*) on an x86-64 machine. Sharing with friends is optional. Do every step yourself. The owner
 may not be technical. Ask them only what is listed under "Ask first", plus anything needing a password
 or a browser click. Keep your messages short and plain.
 
@@ -31,16 +31,19 @@ Run `hostnamectl; cat /etc/os-release; id; systemctl --version | head -1; python
 - **NixOS** (`ID=nixos` in /etc/os-release): go on with step 1.
 - **A machine that already runs treehouse on Debian/Ubuntu**: it moves to NixOS in place, keeping its files, accounts
   and settings: [docs/nixos.md](docs/nixos.md) section 7. Skip the rest of this file.
-- **Any other system, or an empty drive**: treehouse is a NixOS add-on. Build the USB installer on any machine with Nix
-  (`nix build github:mh-anwar/treehouse#installer`, [docs/nixos.md](docs/nixos.md) section 2.1) and give the owner the
-  image: it installs NixOS and treehouse together and asks its questions on the screen. Tell them it erases the drive
-  they pick there. Afterwards go on with step 1, skipping step 3's setup command.
+- **Any other system, or an empty drive**: treehouse is a NixOS add-on. Make a USB stick from the person's own computer with
+  [docs/usb-stick.md](docs/usb-stick.md): you show one plan, they say go, and the stick installs NixOS and treehouse
+  together. The plan describes which stick and installation drive may be erased. After first boot,
+  apply the access and notification choices from step 3 and continue from step 4.
 
 ## 1. Ask first (one message, all at once)
-1. **Admins:** which accounts on this machine belong to the owner? They are never limited. Suggest the
-   current user (`id -un`).
-2. **Email for alerts** (weekly health report, urgent problems, security alerts). Suggest skipping it
-   for now if they don't have a Gmail address handy.
+1. **Owner and admins.** Confirm which account should run T3 and receive alerts. Suggest the current
+   non-root user (`id -un`). Other admin accounts also get elevated access. Resource limits still apply.
+   For one person, set `SOLO=1` and skip questions 3 and 4 and steps 5 and 7. Keep the machine private
+   to that person in Tailscale until the access settings are verified.
+2. **Email for alerts** is optional. Ask whether they want email and which SMTP service to use.
+   NixOS defaults to quiet notifications, with emergencies and decisions right away, routine news
+   in a digest and the weekly report available on demand.
 3. **How friends connect.** Don't make the owner choose from jargon. Ask one question, "Do you have a
    domain on Cloudflare?" (check yourself first if you can), and recommend the route that fits:
    - **Cloudflare login (most secure, recommended if they have a domain on Cloudflare):** friends open
@@ -73,7 +76,8 @@ sudo nix --extra-experimental-features 'nix-command flakes' run github:mh-anwar/
 It checks the machine, writes `/etc/nixos/{flake.nix,treehouse.nix,treehouse-packages.json}` beside the existing
 configuration, switches, prints a Tailscale sign-in link and restarts once. Run it in the background and send the
 owner **only that link** to open and approve. If `/etc/nixos` already is a flake, it prints the lines to add instead.
-What each step does, and joining a second machine (`--join NAME`): [docs/nixos.md](docs/nixos.md) section 2.
+What each step does, and joining other machines (`box machines add NAME` on the main one, its code in `--join-code-file FILE` here):
+[docs/nixos.md](docs/nixos.md) section 2, [docs/joining.md](docs/joining.md).
 
 Tell the owner what will change in 5-8 plain bullets before you run it. Mention the parts that matter on a machine
 already in use: the janitor archives git projects untouched for 20 days in *friends'* homes, and only once they're
@@ -88,7 +92,8 @@ settings = {
   JOIN_MODE = "closed";              # question 4: "closed" or "open"
   MAIL_TO = "ada@example.net";       # question 2
   TOOLS_PROFILE = "full";            # question 5
-  ADMIN_USERS = "ada";               # question 1, when it's more than the account that ran setup
+  ADMIN_USERS = "ada";               # comma-separated if more than one, owner first
+  # SOLO = "1";                      # one person only, disables invitations too
 };
 ```
 A setting fixed there can't be changed from the dashboard. One the owner may want to change later goes into
@@ -98,7 +103,12 @@ in /etc/nixos end up readable by every account.
 The coding agents and toolchains download in the background for a few minutes after the first start.
 
 ## 4. Email (only if they gave one)
-Gmail needs an **app password**: the owner opens https://myaccount.google.com/apppasswords (2-Step
+Set `MAIL_TO` to the recipient and `SMTP_HOST`, `SMTP_USER`, `MAIL_FROM` and `SMTP_PORT` for their
+provider. Port 465 uses TLS from the start. Other ports use STARTTLS. Store the password only in
+the root-only file named by `SMTP_PASSWORD_FILE` (default `/etc/sharedbox/smtp-password`, mode 0600).
+Use a private input prompt. Run `sudo sharedbox-health test-email` and confirm receipt.
+
+For Gmail, use an **app password**. The owner opens https://myaccount.google.com/apppasswords (2-Step
 Verification must be on), creates one named `treehouse`, and keeps it to type in a moment. Write this
 script and have the owner run it with one line (`sudo bash /tmp/treehouse-email.sh`):
 ```bash
@@ -152,6 +162,9 @@ There's nothing to set up. For each friend, the owner opens the Tailscale admin 
 this machine → **Share…**. `box invite` prints the matching message.
 
 ## 6. Check it works
+- Give the owner the dashboard address printed by setup. Verify access from their other Tailscale
+  device, one provider sign-in and a reply in T3. See [the first login](docs/getting-started.md#check-the-first-login).
+- Check `box backup` and `box drives`. Report a missing destination or untested restore explicitly.
 - `systemctl is-active sharedbox-web sharedbox-tick.timer sharedbox-janitor.timer`
 - `curl -s http://$(tailscale ip -4 | head -1):8090/healthz` prints `ok`. This is the real check: before
   Tailscale is signed in the website restarts every 2 minutes and `is-active` can still say "active".
@@ -169,7 +182,7 @@ would cost them. Never turn off a service yourself. Anything that would help eve
 into treehouse (see "Making boxes efficient" in CLAUDE.md).
 
 ## 7. Invite the first friend
-Run `box invite --note "<who>"` as the owner account (no sudo; it works for every account of question 1) and give the
+Only when the owner wants to invite someone, run `box invite --note "<who>"` as the owner account (no sudo; it works for every account of question 1) and give the
 owner the message it prints, ready to paste to a friend. With the Cloudflare public link, add the friend's email: `box invite --email sam@example.com --note "Sam"`. That email is
 allowed in through Cloudflare Access, and the friend logs in with it from then on. With a public link,
 `box invite` creates the friend's account right away (name from `--username`, else picked per

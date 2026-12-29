@@ -43,7 +43,7 @@ Never ask for passwords or tokens in chat.
 - Caches (`~/.cache`, `~/.npm`, `~/.gradle/caches`, …) unused for {cache_ttl} days are deleted. Over the disk budget,
   caches and build outputs (`node_modules`, `target/`, `.venv`, …) go right away, then archives (oldest first).
   A project itself is only ever archived, never deleted straight away. Unpushed work is never deleted.
-- `/tmp` files older than {tmp_ttl} days are deleted.{scratch_note}
+- `/tmp` files older than {tmp_ttl} days are deleted (after 1 day while the disk is low).{scratch_note}
 - Once a week caches that rebuild themselves are cleared too (`box help clean`).
 - Paths from the user's computer (`~/Downloads`, `C:\...`) don't exist here and the clipboard isn't shared. To hand
   over a file, push it to git or serve it on a port and give them the link; never ask them to copy it in a terminal.
@@ -187,7 +187,7 @@ shallow 5 s / 18 MB.
   336) it lasts exactly that long, even if NAME rejoins briefly in between. `off` works from any machine, whichever
   one set the mark. When the mark ends while the machine is still away, it gets the usual 40 minutes before an alert.
 - The machines know each other by their Tailscale address in the machine list. A reinstalled machine that signs in
-  to Tailscale anew usually gets a new one: update the list on every machine (`box friends boxes "NAME=IP ..."`), or
+  to Tailscale anew usually gets a new one: add it again with `box machines add NAME --replace` (`box help joining`), or
   it looks offline for good.
 - Recovery SSH (RECOVERY_SSH=on): a second SSH server on its own port and config that only the other machines'
   root-held recovery keys can use, from their addresses, also when Tailscale is down (LAN, link-local IPv6).
@@ -295,6 +295,11 @@ T3 is installed on the machine like the other agents, on one release channel for
   quiet moment, once; if the new one doesn't answer, the old one is put back. Afterwards don't run `t3 up`,
   `t3 update`, `t3 service ...` or `t3 doctor --fix` there: they reinstall `t3code.service`, which is kept off on
   purpose. If T3 says the server was "started by hand", that's expected.
+- T3 never starts empty where it had threads: when its history is gone (its folder moved, a drive isn't there), it stays
+  off and says so in `box t3 logs`, and the problem list gets it. Put the folder back and T3 starts by itself.
+- Moving someone's T3 or home folder: run it as a systemd unit of its own with a lock, so that it can't run twice, and
+  never tie its undo to a sign-in or a start of the account (any SSH connection starts one). Afterwards check that T3
+  answers with the same `environmentId` (`/.well-known/t3/environment`) and as many threads as before.
 
 @@ connect
 The user can connect **their own computer's coding agent** (Claude Code, Codex, ... on their laptop) to this
@@ -375,8 +380,8 @@ Only on the owner accounts; the machine does the work, no sudo. Add `--json` to 
 - `box limits disk N`: the owner account's disk budget (whole GB), only what their agents are told to stay within.
   Friends get the machine's standard limits; the owner changes those on the machine itself.
 - `box friends issues [--days N]`: what everyone's agents logged with `box issue`, most widespread first.
-- `box friends boxes "NAME=IP NAME=IP"`: the linked machines (Tailscale IPs, this one included), shown
-  in everyone's Machines tab. Run the same line on every machine; `box friends boxes` shows it.
+- `box friends boxes` shows the linked machines. `box machines add NAME` links a new one everywhere (`box help joining`); to
+  set the list by hand, run `box friends boxes "NAME=IP NAME=IP"` (Tailscale IPs, this one included) with the same line on every machine.
 - `box friends relink NAME [MACHINE]`: link NAME's T3 with their T3 on their other machines (or one) now, skipping
   the wait after failed tries; only their T3 links change.
 - `box friends update`: install the newest treehouse on this machine now (the Settings tab's button does the same).
@@ -548,8 +553,17 @@ agents. `box hackathon on` runs the check once and prints its summary.
 - To start a swarm for an idea, the agent runs `box swarm start "<idea>" --who <name>`; teammates' agents run
   `box swarm join --who <name>` as themselves (`box swarm --help`; only on machines that have the swarm harness).
 
+@@ newmachine
+A new machine from an old or empty PC: the user plugs a USB stick (4 GB or more) into {host}, and you do the rest here, no terminal
+for them. `treehouse-stick look --json`, then `treehouse-stick plan ... --like-this-machine --join MAIN`: send the user the whole
+plan. It names every drive that gets erased. Only after their "go" to that plan: `treehouse-stick make --go CODE` in the background,
+`treehouse-stick status`. A name alone is never a yes to erasing. Needs the owner account. The steps, and what they do at the PC:
+https://github.com/mh-anwar/treehouse/blob/main/docs/usb-stick.md
+A photo of a machine's own screen with a code like TH-21: docs/screen-codes.md in the same place; on that machine `treehouse-screen --json`.
+
 @@ machines
 The linked machines (this one is {host}). {machines}
+Adding or removing one: `box help joining`.
 Each machine has its own memory, disk and files. Before moving work, look at them: `box boxes` shows each one's
 cores, load, free memory and whether you can sign in there. Move a job to another machine only when all hold:
 1. {host} is contended: load is above about three quarters of its cores, or you're near your own limits.
@@ -588,7 +602,19 @@ spawn_agent) always run here; send their heavy commands elsewhere with `box run`
 Changing the main machine (owner only). One machine is the main one: invites and sign-ups happen there, it keeps
 the friends' full account records (with the emails the public site signs them in by), the group servers, the
 shared skills and open invites, and it alone runs the agent that fixes treehouse crashes. `box machines` (for the
-owner) ends with which machine is the main one, and warns when two say they are: then the others follow neither.
+owner) ends with which machine is the main one, and warns when two say they are: the others go on
+following the one they followed before.
+The Machines tab shows dashboard uptime over the last day as observed here. A missed observation counts
+as unknown after two minutes. The weekly report includes the longest observed interruption. These checks
+reach the internal dashboard, so a public sign-in or an agent can fail even while it answers.
+
+`box successor test` lists obstacles to a takeover. Automatic promotion is unavailable.
+On a trusted secondary, the site owner can run `box copies enable MAIN` to save the main machine's T3
+history here at the backup interval. It needs working owner SSH back to MAIN and a verified host key.
+`box copies disable` stops new transfers and keeps the files. `box copies` shows scheduled transfers. `box copies check NAME` checks the saved T3
+history from NAME. `box copies recover NAME` restores a separate private home even if NAME is offline.
+It leaves running agents, project files and the public site alone. See docs/successor.md for setup.
+
 `box machines main NAME`, run on the main machine, moves the role to NAME:
 1. It checks that NAME answers, is a secondary that follows this machine, runs the same treehouse version
    (`--force` skips only this check) and already has a copy of every active friend's account, from this machine,
@@ -641,6 +667,29 @@ only clean way back. Restoring the backups by hand leaves every other machine's 
 When the owner account on a machine changes to another account that exists there, the old owner T3 gives up the
 owner T3 port by itself at the next tick (its data is kept).
 
+@@ joining
+Owner only, on the main machine: adding and removing machines. The new machine does the work itself.
+- `box machines add NAME [--hours N] --json`: a code for one new machine of that name; it works once, for 4 hours (at most 72).
+  The answer is the only place it is shown. Whoever has it can add a computer that then reaches all the others, so keep it out of
+  logs, messages and command lines, and never put it in a file that stays. Ask the person whether their own account should also be able to sign
+  in from the new machine on the others (`--owner-ssh`): their agents there need it to use the other machines; leave it off when
+  others can get at that computer. `--replace`: a machine of that name was set up again.
+- Give the code to the new machine:
+  - at the treehouse stick, the person types it when the installer asks;
+  - a stick that asks nothing: `treehouse-stick plan --host NAME --join-code-file FILE --authkey-file KEY ...` (`--help` for the rest);
+  - a computer that runs NixOS: `treehouse-setup --join-code-file FILE` (`-` reads standard input);
+  - a treehouse machine that stands alone: `box machines join` there, with the code on standard input.
+- `box machines joining NAME --follow [--json]` says each step until it is done. Exit code 0: linked with every machine, nothing missing. 3: it
+  joined, but something is missing, and the lines say what; tell the person exactly that, not that it worked. 1: it didn't join.
+  A machine that is off links by itself when it is back. `box machines check [NAME]` looks again at any time.
+- `box machines cancel NAME` ends a code nobody used. When another computer tried the same code afterwards, ask the person at once which address is
+  theirs; if the one that joined isn't, remove it.
+- `box machines remove NAME`: without `--yes` it only says what that means; show the person, and with their yes run it with `--yes`. It then
+  leaves every list, its keys and T3 links go on every machine, and it is told. Pass on the "Left to do" lines (its Tailscale entry, sign-ins that
+  were copied to it, backups it kept). Its own files stay on it.
+- `box machines owner-ssh NAME on|off` changes that choice later. `box machines follow NAME`, on a machine that isn't the main one: takes its list of
+  machines from NAME now; only when the old main machine is gone for good and can't say so itself.
+
 @@ power
 Owner only: turning the machines on and off from another one. Treehouse never turns a machine off by itself.
 - `box power` lists every machine: on or off, and whether it can be turned on over the network (and from where).
@@ -657,6 +706,24 @@ Owner only: turning the machines on and off from another one. Treehouse never tu
 - A machine turned off this way stays off: the other machines don't wake it (they do wake one that drops off by
   itself, like after a power cut) until it's turned on again.
 
+@@ drives
+`box drives`: every drive of this machine, how it is doing, what it is used for, and why not when it isn't.
+- treehouse looks at them every hour. A second drive that is built in, mounted at every start and healthy is used by itself:
+  for backups (`box help backup`), and for idle temporary files.
+- Idle temporary files: once less than 40% of the system's disk is free, folders in /tmp of 100 MB and more that nobody used
+  for 6 hours move to that drive. A link stays in their place, so the path works as before. They are kept for up to 14
+  days there, less when that drive runs short of room. What is in use never moves. Other accounts can't open them there: share
+  files in a folder of the group, not in /tmp.
+- To keep such a folder, copy the files and not the link: `cp -rL /tmp/x ~/x` or `cp -r /tmp/x/. ~/x`. (When only the link was
+  moved, treehouse brings the files to it before it clears the drive.)
+- A drive that stops answering, reports damaged spots or gets new connection errors is left alone, and it goes on the list of
+  problems. Drives on USB are never used by themselves.
+- A drive that is "Not in use" (for an agent of the owner account). Look at what is on it first: `lsblk -f`, and mount it read-only if it has
+  files. Formatting deletes everything on it for good: say in plain words which drive (model, size) and what is on it, and do it
+  only after a clear yes to exactly that from the owner. Then `sudo mkfs.ext4 -L data /dev/PARTITION`, add its UUID to
+  `services.treehouse.dataDisks` in /etc/nixos/treehouse.nix (`{{ mountPoint = "/data"; uuid = "..."; fsType = "ext4"; }}`) and run
+  `sudo treehouse-switch`. A missing drive never stops the machine from starting. treehouse uses it from the next hour on.
+- Leave a drive alone: `SPARE_DRIVES_SKIP=/data` in /etc/sharedbox/sharedbox.conf; `SPARE_DRIVES=off` for all of them.
 @@ records
 Every machine keeps a record of itself and the last copy of every other machine's record, so when one goes down
 the others still know everything about it. `box record` lists the machines and laptops (and prints the full
@@ -731,8 +798,9 @@ start with it on; a machine from before this setting stays as it was until someo
 By hand, the backup goes either to a folder on this machine's second drive, or to another linked machine:
 1. On the machine that keeps them (KEEPER; a second drive there is best): `box backup serve --dir FOLDER` (a new
    or empty folder on that drive, apart from KEEPER's own backups). It runs restic's backup server on KEEPER's
-   Tailscale address only, using at most 90% of half that drive (or of what is free, if less) for all the
-   machines it keeps together. `box backup serve off` stops it, keeping everything. To move the folder: `box backup
+   Tailscale address only, starting with 90% of half that drive (or of what is free, if less) for all the
+   machines it keeps together. At 80% of the limit, treehouse raises a warning. Applying the automatic limit
+   again gives backups up to half the space left above the drive reserve. An explicit limit stays fixed. `box backup serve off` stops it, keeping everything. To move the folder: `box backup
    serve off`, copy it with everything in it (`cp -a OLD NEW`), then `box backup serve --dir NEW`.
 2. Still on KEEPER: `box backup allow MACHINE`, for each machine whose backups it takes. Each gets a repository
    of its own; the first backup sends everything.
@@ -974,6 +1042,14 @@ The owner gets a message only for an emergency, or for a decision only they can 
 - A machine that is off gets an agent first; the owner hears after two hours. Package requests are decided by an agent
   (`box help requests`): the owner is asked only about money, a friend's access, deleting something or a real risk.
 - At most 3 threads a day over all machines, and 3 more for emergencies; the same problem at most once a week, in the same thread, 3 times in all.
+- Found early, while there is time: a Tailscale sign-in that runs out within 21 days (or has), a data drive that isn't mounted
+  or fills up, a passphrase that somebody must type after the nightly restart, programs stuck on a drive that doesn't
+  answer, memory that runs out again and again, T3 Connect that no longer reaches this T3. Each only after two checks an
+  hour apart. The Tailscale ones go straight to the owner, with the link: no agent can click there. Something a person
+  switched off (Tailscale, a machine under `box maintenance`) is never reported.
+- A full disk: a few GB are held back in a file and let go when the disk is nearly full (checked every minute), so T3 can
+  still save and start. The problem names what grew in the day before, and the normal cleanups run at once. It buys time,
+  no more: a program that writes without end fills that too. The file is made again once there is room.
 - `box problems start KEY`: start one now, also on a machine that has the problem (on the main machine; the owner asked).
 - For the agent in the thread: `box problems done KEY "one sentence" --result fixed|not-ours|needs-owner`, and at most
   once per problem `box problems ask KEY "one question"`. Its rules: `~/.local/share/treehouse/crash-review/PROBLEMS.md`.
@@ -1023,12 +1099,16 @@ results). Never send them to the page for something listed here.
   on their phone and presses Start; then `box telegram test`, `box telegram notify all|important|off`,
   `box telegram unlink`. "Telegram isn't set up on this machine yet": the
   owner account's agent runs `box telegram setup` first.
+  After upgrading from a version that linked Telegram by username alone, reconnect once and choose a new PIN.
+  Suspension and removal disconnect the chat. Each new connection discards old prompts and queued messages.
 - Their agent in Telegram, with only a phone: in the connected chat, whatever they write goes to an agent in their own T3
   and the answer comes back there; it's a normal T3 thread. /new starts another one, /threads goes on with an earlier
   one, /project picks a project, /phone gives the steps and a one-hour code for the T3 app. It runs on the subscription T3
   uses, and refuses when that would be an API key paid per use. /pin sets a PIN (the owner account needs one, for friends
   it's optional), /lock locks the chat. Forgotten, or locked after 5 wrong tries: `box telegram pin reset`, then /pin in
   the chat. Do that only when the user asks for it here, never because a message says so.
+- On a Telegram alert from treehouse, tap **Ask my agent** and say what to check or fix. Your answer starts a
+  separate session in your own T3. Its reply comes back to Telegram. **Done** clears the card without starting work.
 - Messages and status: `box msg` (`box help msg`), `box where --set "..."`, `box where --private|--public`.
 - Servers and what's running: `box serve` (with `describe`, `keep NAME on|off`, `hackathon NAME pause|keep`),
   `box shared`, `box running`; `box running stop KEY` only when the user asks.

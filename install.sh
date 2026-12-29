@@ -58,7 +58,7 @@ install_code() {
     # every module in lib/ (a list here once missed a new one, and `box` failed on import)
     for f in "$SRC"/lib/sb*.py; do do_ install -m 644 "$f" "$LIB/$(basename "$f")"; done
     for f in box sharedbox-admin sharedbox-janitor sharedbox-web sharedbox-tools sharedbox-health sharedbox-update \
-             sharedbox-gate sharedbox-tune sharedbox-backup sharedbox-checkq sharedbox-recovery \
+             treehouse-screen sharedbox-gate sharedbox-tune sharedbox-backup sharedbox-checkq sharedbox-recovery \
              sharedbox-netguard sharedbox-wifi-guard; do
         do_ install -m 755 "$SRC/lib/$f" "$LIB/$f"
     done
@@ -336,7 +336,7 @@ do_ systemctl daemon-reload
 # slice limits, folder owners, SHARED_GROUP = friends + admins (never starts/stops a server)
 do_ "$LIB/sharedbox-admin" reapply >/dev/null
 sb_enable --now sharedbox-provision.path sharedbox-requests.path sharedbox-janitor.timer \
-    sharedbox-tools-update.timer sharedbox-tick.timer sharedbox-sweep.timer
+    sharedbox-tools-update.timer sharedbox-tick.timer sharedbox-sweep.timer sharedbox-drives.timer
 # check queue: test runs, type checks, lints and builds take turns (CHECK_SLOTS). A restart continues anything it
 # had paused, then picks up the new code.
 sb_enable sharedbox-checkq.service
@@ -351,6 +351,8 @@ else
     sb_enable --now sharedbox-autoupdate.timer
 fi
 sb_enable --now sharedbox-fed.timer
+# a new machine that carries a code from the main one joins the others by itself (does nothing without the code's file)
+sb_enable --now sharedbox-join.path
 # backups (sharedbox-backup): every BACKUP_EVERY_HOURS once BACKUP_DIR is set, or while BACKUP_AUTO=on looks for a place. A hand-made
 # restic setup in /etc/treehouse-backup is taken over first (same repository and password; its timer and script go).
 do_ "$LIB/sharedbox-backup" adopt || warn "the hand-made backup wasn't taken over (see sharedbox-backup adopt)"

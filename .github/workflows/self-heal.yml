@@ -1,0 +1,46 @@
+name: Merge signed repairs
+on:
+  workflow_run:
+    workflows: [checks]
+    types: [completed]
+permissions: {}
+jobs:
+  merge:
+    if: >-
+      vars.SELF_HEAL_SIGNER != '' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.id == github.event.repository.id &&
+      github.event.repository.default_branch == 'main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: read
+    outputs:
+      merged: ${{ steps.check.outputs.merged }}
+    steps:
+      # Only main gets a working directory. Git reads the proposed commit as data.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - id: check
+        run: python3 -I .github/self_heal_merge.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SELF_HEAL_SIGNER: ${{ vars.SELF_HEAL_SIGNER }}
+  verify-main:
+    needs: merge
+    if: needs.merge.outputs.merged == 'yes'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions:
+      actions: write
+    steps:
+      # A push made by GITHUB_TOKEN doesn't start the normal checks that nightly waits for.
+      - run: gh workflow run checks.yml --ref main --repo "$GITHUB_REPOSITORY"
+        env:
+          GH_TOKEN: ${{ github.token }}

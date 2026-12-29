@@ -264,6 +264,19 @@ class Asking(unittest.TestCase):
         self.assertTrue(sent[0][0].startswith("The disk in oakbox is failing"))
 
 
+    def test_email_is_additional_and_does_not_repeat_a_question(self):
+        import sbadminproblems as a
+        import sbmail
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(a, "ASKED", os.path.join(d, "asked.json")), \
+                mock.patch.object(sb, "owner_account", return_value=types.SimpleNamespace(pw_name="ada")), \
+                mock.patch.object(sbmsg, "deliver_system") as inbox, mock.patch.object(sbmail, "configured", return_value=True), \
+                mock.patch.object(sbmail, "send", side_effect=OSError("network")) as mail:
+            req = {"key": "ab" * 8, "text": "A drive failed. Can it be replaced?"}
+            for sent in [True, False]:
+                self.assertEqual(a.ask_owner({"PROBLEM_AGENT": "on"}, req)["sent"], sent)
+            mail.assert_called_once()
+            inbox.assert_called_once()
+
     def test_the_owner_is_told_once_per_time_it_happens(self):
         a, sent = importlib.import_module("sbadminproblems"), []
         path = os.path.join(tempfile.mkdtemp(dir=sbtestenv.TMP), "asked.json")

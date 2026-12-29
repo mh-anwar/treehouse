@@ -1,9 +1,11 @@
 """The USB installer's decisions (nix/tools/treehouse-install, docs/nixos.md 2.1): which drives it offers, what it
 writes for the installed system, which release it takes. The install itself is rehearsed in a VM."""
+import base64
 import importlib.machinery
 import importlib.util
 import os
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -23,6 +25,8 @@ def load():
 
 
 ti = load()
+ti.STATE = ti.LOG = os.devnull
+KEY = "ssh-ed25519 " + base64.b64encode(b"\0\0\0\x0bssh-ed25519\0\0\0 " + b"k" * 32).decode() + " ada@laptop"
 
 
 def disk(name, **kw):
@@ -38,7 +42,12 @@ class Drives(unittest.TestCase):
     def test_what_is_on_it(self):
         self.assertEqual(ti.contents(disk("sda")), "empty")
         self.assertEqual(ti.contents(disk("sda", children=[{"name": "sda1"}])), "partitions without files")
-        self.assertIn('ext4 "photos"', ti.contents(disk("sda", children=[{"fstype": "ext4", "label": "photos"}])))
+        full = disk("sda", children=[{"fstype": "ext4", "label": "photos"}], serial="S5Y7NX0R1234")
+        self.assertIn('ext4 "photos"', ti.contents(full))
+        # on a screen that gets photographed: no names people gave, no whole serial number
+        self.assertEqual(ti.contents(full, names=False), "ext4")
+        self.assertIn("1234", ti.drive_short(full))
+        self.assertNotIn("NX0R", ti.drive_short(full))
 
     def test_partition_names(self):
         self.assertEqual(ti.part("sda", 2), "/dev/sda2")
@@ -61,53 +70,118 @@ class Drives(unittest.TestCase):
 
 
 class Unattended(unittest.TestCase):
-    def pick(self, disks, taken=()):
-        d, why = ti.auto_disk(ti.pick_disks({"blockdevices": disks}, set()), lambda d: d["name"] in taken)
+    def pick(self, disks, taken=(), empty=(), want=None):
+        d, why = ti.auto_disk(ti.pick_disks({"blockdevices": disks}, set()), lambda d: d["name"] in taken,
+                              lambda d: d["name"] not in empty, want)
         return d["name"] if d else why
 
-    def test_the_first_drive_full_or_not(self):
-        full = {"children": [{"fstype": "ntfs"}]}
-        nvme, usb = disk("nvme0n1", tran="nvme"), disk("sdc", tran="usb")
-        self.assertEqual(self.pick([nvme, disk("sda", hctl="4:0:0:0"), disk("sdb", hctl="0:0:0:0", **full)]), "sdb")
-        self.assertEqual(self.pick([disk("sda", hctl="10:0:0:0"), disk("sdb", hctl="2:0:0:0")]), "sdb")
-        self.assertEqual(self.pick([usb, nvme]), "nvme0n1")
-        self.assertEqual(self.pick([usb, disk("sdd", size=10**9)]), "no drive")
+    def test_the_only_drive_must_also_be_blank(self):
+        usb, small = disk("sdc", tran="usb"), disk("sdd", size=10**9)
+        sole = [usb, disk("nvme0n1", tran="nvme")]
+        self.assertEqual(self.pick(sole), "which")
+        self.assertEqual(self.pick(sole, empty={"nvme0n1"}), "nvme0n1")
+        self.assertEqual(self.pick([usb, small]), "no drive")
+
+    def test_several_drives_only_an_empty_one(self):
+        a, b, nvme = disk("sda", hctl="4:0:0:0"), disk("sdb", hctl="0:0:0:0"), disk("nvme0n1", tran="nvme")
+        self.assertEqual(self.pick([nvme, a, b]), "which")
+        self.assertEqual(self.pick([nvme, a, b], empty={"nvme0n1"}), "nvme0n1")
+        self.assertEqual(self.pick([nvme, a, b], empty={"nvme0n1", "sda", "sdb"}), "sdb")       # by SATA port
+        # a second drive that is too small, or of a kind that isn't used, still makes "the only drive" a guess
+        self.assertEqual(self.pick([a, disk("sdd", size=10**9)]), "which")
+        self.assertEqual(self.pick([a, disk("mmcblk0", tran="mmc")]), "which")
+
+    def test_the_drive_the_plan_named(self):
+        a, b = disk("sda", serial="S5Y1234", model="Samsung SSD 870"), disk("sdb", serial="WD-9876")
+        self.assertEqual(self.pick([a, b], want={"model": "samsung ssd", "serial_end": "1234"}), "sda")
+        for want in ({"serial_end": "0000"}, {"model": "WDC", "serial_end": "1234"}):
+            self.assertEqual(self.pick([a, b], empty={"sda", "sdb"}, want=want), "not here")
+            self.assertEqual(self.pick([a], want=want), "not here")
+        self.assertEqual(self.pick([a, disk("sdb", serial="X1234")], want={"serial_end": "1234"}), "not here")      # two of them
+        self.assertEqual(self.pick([a, b], taken={"sdb"}, want={"serial_end": "1234"}), "treehouse")
 
     def test_never_a_computer_with_treehouse(self):
-        self.assertEqual(self.pick([disk("sda"), disk("sdb")], taken={"sdb"}), "treehouse")
+        self.assertEqual(self.pick([disk("sda"), disk("sdb")], taken={"sdb"}, empty={"sda"}), "treehouse")
 
-    def alone(self, disks, taken=False, install=None):
-        a = {"host": "oakbox", "owner": "ada", "join": "", "tailscale": False, "net": None}
+    def test_a_drive_without_partitions_can_still_hold_data(self):
+        with tempfile.NamedTemporaryFile() as f:
+            f.truncate(64 << 20)
+            d = disk("x", size=64 << 20)
+            real = open
+            with mock.patch("builtins.open", lambda p, *a: real(f.name if p == "/dev/x" else p, *a)):
+                self.assertFalse(ti.holds_data(d))
+                self.assertTrue(ti.holds_data(dict(d, size=(64 << 20) + 1)))  # short read
+                f.seek((22 << 20) + 137)  # outside the old samples
+                f.write(b"someone's files")
+                f.flush()
+                self.assertTrue(ti.holds_data(d))
+                self.assertNotIn("empty", ti.on_it(d))          # nobody erases it because the screen says so
+        self.assertTrue(ti.holds_data(disk("gone")))            # can't be read
+        with mock.patch.object(ti, "on_drive", return_value="unfinished"):
+            self.assertTrue(ti.holds_data(disk("sda", children=[{"fstype": "ext4"}])))
+
+    def alone(self, disks, taken=False, install=None, notes=None, holds=False, entry="0004", typed=None, esp=True):
+        """(installations, last system command, codes shown)"""
+        a = {"host": "oakbox", "owner": "ada", "join": "", "tailscale": False, "net": None, "zone": "UTC"}
+        codes, order, wrote = [], [], []
         with mock.patch.object(ti, "list_disks", side_effect=disks), mock.patch.object(ti, "install", side_effect=install) as ins, \
                 mock.patch.object(ti, "holds_treehouse", return_value=taken), mock.patch.object(ti, "connect_alone"), \
+                mock.patch.object(ti, "holds_data", return_value=holds), mock.patch.object(ti, "on_it", return_value="ext4"), mock.patch.object(ti, "stick_answers", return_value=notes or {}), \
+                mock.patch.object(ti, "write_answers", side_effect=lambda d: wrote.append(d) or True), \
+                mock.patch.object(ti, "boot_entry", return_value=entry), mock.patch.object(ti, "esp_of", return_value=esp), \
+                mock.patch.dict(os.environ), \
+                mock.patch.object(ti.screen, "show", side_effect=lambda code, **kw: codes.append(code)), \
                 mock.patch.object(ti, "treehouse_source", return_value=("v3", "x")), mock.patch.object(ti.time, "sleep"), \
-                mock.patch.object(ti, "sh"), mock.patch.object(ti, "start_from_drive"), mock.patch("builtins.print"), \
-                mock.patch.object(ti.subprocess, "run") as run, \
-                mock.patch("builtins.input", side_effect=AssertionError("it asked")):
+                mock.patch.object(ti, "sh", side_effect=lambda c, **k: order.append(c) or mock.Mock(returncode=0, stdout="BootOrder: 0001,0004\n")), \
+                mock.patch("builtins.print"), mock.patch.object(ti.subprocess, "run") as run, \
+                mock.patch("builtins.input", side_effect=typed or AssertionError("it asked")):
             try:
                 ti.alone(a)
             except ti.Failed:
-                return ins.call_count, None
-        return ins.call_count, run.call_args[0][0][1]
+                return ins.call_count, None, codes
+        self.boot, self.wrote = [c for c in order if c[0] == "efibootmgr"], wrote
+        return ins.call_count, run.call_args[0][0][1], codes
 
     def test_it_never_asks(self):
         d = [disk("sda", serial="1")]
-        self.assertEqual(self.alone([[], [], d, d]), (1, "reboot"))                                 # a drive that comes late
-        self.assertEqual(self.alone([d], taken=True), (0, "poweroff"))
-        self.assertEqual(self.alone([d] * 4, install=[ti.Failed("x"), None]), (2, "reboot"))
-        self.assertEqual(self.alone([d] * 4, install=ti.Failed("x")), (3, None))
-        self.assertEqual(self.alone([d] + [[disk("sda", serial="2")]] * 3), (0, None))              # another drive: not erased
+        n, did, codes = self.alone([[], [], d, d])                                                  # a drive that comes late
+        self.assertEqual((n, did, codes[0], codes[-1]), (1, "reboot", "TH-13", "TH-23"))
+        self.assertEqual(list(self.wrote[-1]), ["used"])                                            # no secret stays on the stick
+        n, did, codes = self.alone([d] * 4, install=[ti.Failed("x"), None])
+        self.assertEqual((n, did, codes.count("TH-26")), (2, "reboot", 1))
+        self.assertEqual(self.alone([d] * 4, install=ti.Failed("x"))[:2], (3, None))
+        self.assertEqual(self.alone([d] + [[disk("sda", serial="2")]] * 3)[:2], (0, None))          # another drive: not erased
+
+    def test_a_guess_could_erase_the_wrong_drive_so_somebody_picks(self):
+        two = [disk("sda", serial="1"), disk("sdb", serial="2")]
+        n, _did, codes = self.alone([two] * 9, holds=True, typed=["2", "yes", "2", "ERASE"])
+        self.assertEqual((n, codes[0], "TH-15" in codes), (1, "TH-14", False))
+        self.addCleanup(setattr, ti.screen, "photographed", False)
+        with self.assertRaises(EOFError):                                                           # nobody there: nothing happens
+            self.alone([two] * 9, holds=True, typed=EOFError)
+
+    def test_a_finished_machine_is_started_from_its_own_drive(self):
+        d, now = [[disk("sda", serial="1")]] * 3, ti.time.time()
+        self.assertEqual(self.alone(d, taken=True), (0, "reboot", ["TH-24"]))
+        self.assertEqual(self.boot, [["efibootmgr", "-q", "-n", "0004"]])
+        # the firmware came back to the stick: this drive first from now on, then a person is needed
+        self.assertEqual(self.alone(d, taken=True, notes={"handed": [now - 90]}), (0, "reboot", ["TH-24"]))
+        self.assertIn(["efibootmgr", "-q", "-o", "0004,0001"], self.boot)
+        self.assertEqual(self.alone(d, taken=True, notes={"handed": [now - 180, now - 90]})[2], ["TH-25"])
+        self.assertEqual(self.alone(d, taken=True, entry="")[2], ["TH-25"])
+        self.assertEqual(self.alone(d, taken=True, esp=None), (0, "reboot", ["TH-19"]))        # a copy that can't start
+        self.assertEqual(self.alone(d, taken=True, notes={"handed": [now - 9e4, now - 8e4]})[2], ["TH-24"])    # restarts days apart
 
     def test_unidentified_or_duplicate_drive_is_never_erased(self):
         d = disk("sda", serial="duplicate")
         for drives in ([disk("sda")], [d, {**d, "name": "sdb"}]):
-            with mock.patch.object(ti, "list_disks", return_value=drives), self.assertRaises(ti.Failed):
+            with mock.patch.object(ti, "list_disks", return_value=drives), mock.patch.object(ti, "sh"), self.assertRaises(ti.Failed):
                 ti.same_drive_alone({"disk": drives[0]})
 
     def test_join_checks_before_partition_and_never_falls_back_to_primary(self):
         a = {"join": "birchbox", "host": "oakbox", "authkey": "one-use"}
         with mock.patch.object(ti, "partition") as erase, mock.patch.object(ti, "tailscale_key") as signin, \
-                mock.patch.object(ti.setup, "boxes_line") as peers, mock.patch("builtins.print"):
+                mock.patch.object(ti.setup, "boxes_line") as peers, mock.patch("builtins.print"), mock.patch.object(ti.screen, "show"):
             signin.return_value = False
             with self.assertRaises(ti.Failed):
                 ti.install(a, "test")
@@ -119,6 +193,96 @@ class Unattended(unittest.TestCase):
             peers.return_value = ("birchbox=100.64.0.1 oakbox=100.64.0.2", [])
             self.assertEqual(ti.linked(a), {"BOX_ROLE": "secondary", "SHARE_SETTINGS": "on", "JOIN_MODE": "closed",
                                             "BOXES": peers.return_value[0]})
+
+    def test_a_code_is_tried_before_anything_is_erased(self):
+        code = ti.join_module().new_code("100.64.0.1")
+        a = {"join": "", "join_code": code, "host": "oakbox", "authkey": "one-use", "password": ""}
+        with mock.patch.object(ti, "partition") as erase, mock.patch.object(ti, "tailscale_key", return_value=True), \
+                mock.patch.object(ti, "try_code", return_value=(False, "this code has expired")), mock.patch("builtins.print"):
+            with self.assertRaises(ti.Failed) as e:
+                ti.install(a, "test")
+        self.assertIn("this code has expired", str(e.exception))
+        erase.assert_not_called()
+        # neither the main machine's name nor an address from Tailscale: those come with its answer
+        self.assertEqual(ti.linked(a), {"BOX_ROLE": "secondary", "SHARE_SETTINGS": "on", "JOIN_MODE": "closed"})
+
+    def test_blank_check_must_finish_with_a_valid_code(self):
+        a = {"join": "", "join_code": "test", "host": "oakbox", "authkey": "one-use", "password": "",
+             "disk": disk("sda", serial="1234")}
+        with mock.patch.object(ti, "partition") as erase, mock.patch.object(ti, "tailscale_key", return_value=True), \
+                mock.patch.object(ti, "same_drive_alone"), mock.patch.object(ti, "holds_data", return_value=False), \
+                mock.patch.object(ti, "try_code", side_effect=[(True, "oakbox"), (False, "expired")]):
+            with self.assertRaisesRegex(ti.Failed, "expired"):
+                ti.install(a, "test")
+            erase.assert_not_called()
+
+    def test_unattended_join_needs_a_positive_answer_before_erasing(self):
+        a = {"join": "", "join_code": ti.join_module().new_code("100.64.0.1"), "host": "oakbox",
+             "authkey": "one-use", "password": ""}
+        with mock.patch.object(ti, "partition") as erase, mock.patch.object(ti, "tailscale_key", return_value=True), \
+                mock.patch.object(ti, "try_code", return_value=(None, "offline")):
+            with self.assertRaisesRegex(ti.Failed, "offline"):
+                ti.install(a, "test")
+            erase.assert_not_called()
+
+    def test_join_code_moves_privately_from_the_plan_to_the_installer(self):
+        import json
+        import test_stick
+        stick = test_stick.Plan()
+        stick.setUp()
+        self.addCleanup(stick.doCleanups)
+        code = ti.join_module().new_code("100.64.0.1")
+        secret, key = [os.path.join(stick.d, name) for name in ("join", "ts")]
+        with open(secret, "w") as f:
+            json.dump({"code": code}, f)
+        with open(key, "w") as f:
+            f.write("tskey-" + "auth-kABC1CNTRL-abcDEF123")
+        os.chmod(secret, 0o600)
+        os.chmod(key, 0o600)
+        args = ["--join-code-file", secret, "--authkey-file", key]
+        text = stick.plan(*args)
+        with open(os.path.join(stick.d, "work", "plan.json")) as f:
+            plan = json.load(f)
+        self.assertNotIn(code.replace("-", ""), (text + json.dumps(plan)).replace("-", ""))
+        answers = test_stick.ts.full_answers(plan)
+        # The installer checks the image's zone files. CI hosts need not have /etc/zoneinfo.
+        zones = os.path.join(stick.d, "zoneinfo")
+        os.makedirs(os.path.join(zones, "Europe"))
+        with mock.patch.dict(os.environ, TREEHOUSE_ZONEINFO=zones), mock.patch.object(ti, "stick_answers", return_value=answers):
+            with self.assertRaisesRegex(ti.Failed, "time zone"):
+                ti.auto_answers()
+            with open(os.path.join(zones, "Europe", "Berlin"), "xb"):
+                pass
+            self.assertEqual(ti.auto_answers()["join_code"], code.replace("-", ""))
+        with open(secret, "w") as f:
+            f.write(ti.join_module().new_code("100.64.0.1"))
+        with self.assertRaises(test_stick.ts.Stop):
+            test_stick.ts.full_answers(plan)
+        with self.assertRaises(test_stick.ts.Stop):
+            stick.plan(*args, "--join", "birchbox")
+
+    def test_what_the_main_machine_says_to_a_code(self):
+        a = {"join_code": ti.join_module().new_code("100.64.0.1"), "host": "oakbox"}
+        me = {"Self": {"TailscaleIPs": ["fd7a::2", "100.64.0.2"]}}
+        for answer, want in ((({"ok": True, "main": "birchbox"}, ""), (True, "birchbox")),
+                             (({"ok": False, "error": "this code was cancelled"}, ""), (False, "this code was cancelled")),
+                             ((None, "it doesn't accept this code for this machine's name"), (False, "it doesn't accept this code for this machine's name")),
+                             ((None, "it doesn't answer"), (None, "it doesn't answer"))):
+            with mock.patch.object(ti, "tailscale_state", return_value=me), mock.patch.object(ti.join_module(), "ask", return_value=answer) as ask:
+                self.assertEqual(ti.try_code(a), want)
+            self.assertEqual(ask.call_args[0], ("check", a["join_code"], "oakbox", "100.64.0.2"))
+
+    def test_the_code_on_the_drive(self):
+        code = ti.join_module().new_code("100.64.0.1")
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(ti, "MNT", d):
+            ti.write_join({"join_code": "", "host": "oakbox"})
+            self.assertEqual(os.listdir(d), [])
+            ti.write_join({"join_code": code.lower(), "host": "oakbox"})
+            path = os.path.join(d, "etc/sharedbox/fed/join.json")
+            self.assertEqual((os.stat(path).st_mode & 0o777, os.stat(os.path.dirname(path)).st_mode & 0o777), (0o600, 0o700))
+            with open(path) as f:
+                doc = ti.json.load(f)
+        self.assertEqual((doc["name"], doc["code"]), ("oakbox", code.replace("-", "")))
 
     def test_shared_settings_come_along(self):
         a = {"owner": "ada", "keys": [], "nopasswd": True, "wifi": None}
@@ -165,10 +329,12 @@ class Unattended(unittest.TestCase):
         self.assertFalse(self.looked_at([esp, ("ext4", [ti.UNFINISHED, "etc/sharedbox"])]))         # cut off half way
 
     def test_answers_without_a_way_in_are_refused(self):
-        good = {"host": "oakbox", "owner": "ada", "keys": ["ssh-ed25519 AAAA ada"]}
+        good = {"host": "oakbox", "owner": "ada", "keys": [KEY], "zone": "UTC"}
         with mock.patch("builtins.open"), mock.patch.object(ti, "check_zone", return_value=None):
             with mock.patch.object(ti.json, "load", return_value=good):
-                self.assertEqual(ti.auto_answers()["host"], "oakbox")
+                self.assertEqual((ti.auto_answers()["host"], ti.auto_answers()["keys"]), ("oakbox", [KEY]))
+            with mock.patch.object(ti.json, "load", return_value={"used": 1}):      # a stick that did its work asks
+                self.assertIsNone(ti.auto_answers())
             for bad in ({**good, "keys": []}, {**good, "owner": "root"}, {**good, "others": ["a b"]},
                         {**good, "settings": {"X": "1\nADMIN_USERS=eve"}}):
                 with mock.patch.object(ti.json, "load", return_value=bad), self.assertRaises(ti.Failed):
@@ -182,7 +348,13 @@ class Written(unittest.TestCase):
         self.assertIn("ssid=" + 'Ada\'s "net": 5'.encode().hex(), conf)
         self.assertIn('psk="pa"ss\\ word"', conf)      # wpa_supplicant reads up to the last quote, no escapes
         self.assertIn("key_mgmt=NONE", ti.wifi_conf("open", ""))
+        self.assertIn("psk=" + "a1" * 32 + "\n", ti.wifi_conf("x", "a1" * 32))     # the key itself, not a password: no quotes
         self.assertEqual(ti.nmcli_fields(r"a\:b\\c:70"), ["a:b\\c", "70"])
+
+    def test_the_network_of_the_plan_goes_along_at_a_cable_too(self):
+        with mock.patch.object(ti, "online", return_value=True):
+            self.assertIn("psk=", ti.connect_alone({"name": "Home net", "password": "eight888"}))
+            self.assertIsNone(ti.connect_alone(None))
 
     def test_treehouse_nix(self):
         a = {"owner": "ada", "host": "oakbox", "join": "birchbox", "keys": [], "nopasswd": True, "wifi": "x"}
@@ -213,9 +385,31 @@ class Written(unittest.TestCase):
             self.assertTrue(ti.check_owner(bad), bad)
         self.assertTrue(ti.check_zone("../../etc/passwd"))
 
+    def test_a_code_or_a_name(self):
+        code = ti.join_module().new_code("100.64.0.1")
+        self.assertEqual(ti.split_join({"join": code}), {"join": "", "join_code": code})
+        self.assertEqual(ti.split_join({"join": "birchbox"}), {"join": "birchbox"})
+        self.assertIsNone(ti.check_join(code))
+        self.assertIn("typing mistake", ti.check_join(code[:-1]))
+        self.assertTrue(ti.check_join("Birch Box"))
+
     def test_keys(self):
-        good = "ssh-ed25519 AAAAC3Nz+/= ada@laptop"
-        self.assertEqual(ti.parse_keys(f"{good}\nNot Found\nssh-rsa AAAA ${{x}}\n"), [good])
+        self.assertEqual(ti.parse_keys(f"{KEY}\nNot Found\nssh-rsa AAAA ${{x}}\n"), [KEY])
+
+
+class Clock(unittest.TestCase):
+    def test_a_clock_that_is_years_behind_is_not_no_internet(self):
+        answers = [mock.Mock(returncode=60, stdout=""), mock.Mock(returncode=0, stdout="HTTP/1.1 200 OK\r\nDate: Fri, 01 Jan 2027 10:00:00 GMT\r\n"),
+                   mock.Mock(returncode=0, stdout="")]
+        with mock.patch.object(ti, "sh", side_effect=answers) as sh, mock.patch.object(ti.time, "clock_settime") as clock, \
+                mock.patch.object(ti.time, "time", return_value=1.0e9), mock.patch.object(ti, "log"):
+            self.assertTrue(ti.online())
+        clock.assert_called_once_with(ti.time.CLOCK_REALTIME, 1798797600.0)
+        self.assertEqual(sh.call_count, 3)
+        with mock.patch.object(ti.time, "clock_settime") as clock:
+            for bad in ("", "Date: soon", "Date: Thu, 01 Jan 1970 00:00:00 GMT"):
+                self.assertFalse(ti.set_clock(bad))
+            clock.assert_not_called()
 
 
 class Release(unittest.TestCase):

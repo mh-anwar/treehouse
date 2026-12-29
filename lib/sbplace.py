@@ -65,6 +65,7 @@ PEER_TIMEOUT = 1.5        # one machine's numbers
 INFO_WAIT = 2.5           # the first question about its projects, over SSH; later ones come from the cache
 INFO_FRESH = 600          # older than this: used, and read again in the background
 INFO_MAX = 86400
+PROVIDER_MAX = 6 * 3600  # T3 can sleep on an idle worker. Never treat yesterday's model list as current.
 DOWN_FOR = 60             # a machine that didn't answer isn't asked again for this long
 BAD_FOR = 600             # a machine where a start failed gets no new ones for this long
 RETRY_WINDOW = 1800       # the same call again within this: the moved one failed, so it runs here
@@ -164,6 +165,10 @@ def stay_reason(tool, inp):
         t = inp.get("target") if isinstance(inp.get("target"), dict) else {}
         if t.get("environmentId"):
             return "explicit"
+        # Thread handles belong to the calling T3. A worker can return its final
+        # result normally, but cannot assume a reverse link for live messages.
+        if "t3_thread_send" in str(inp.get("task") or ""):
+            return "it needs to message a thread on this machine"
         if inp.get("isolation") != "worktree" and inp.get("role") not in READ_ROLES:
             return SHARED
     elif tool == "t3_thread_launch":
@@ -217,7 +222,7 @@ def fingerprint(session, tool, inp):
 
 
 def call_result(path, call):
-    """What became of an earlier tool call, from Claude Code's transcript: "failed", "ok", "running" (no result yet; the
+    """What became of an earlier tool call, from Claude Code's transcript: "failed", "model", "ok", "running" (no result yet; the
     calls of one message only get there once all their hooks have answered), or "" without a transcript (Codex)."""
     if not path or not call:
         return ""
@@ -234,7 +239,9 @@ def call_result(path, call):
             continue
         for b in blocks if isinstance(blocks, list) else []:
             if isinstance(b, dict) and b.get("type") == "tool_result" and b.get("tool_use_id") == call:
-                return "failed" if b.get("is_error") else "ok"
+                if not b.get("is_error"):
+                    return "ok"
+                return "model" if re.search(r"\bmodel_unavailable\b", str(b.get("content") or ""), re.I) else "failed"
     return "running"
 
 
@@ -374,7 +381,7 @@ def scratch_root(root):
 
 def route_info(home, git=sbprojects.run_git, back=""):
     """What another machine asks for before it starts a session here: this account's T3 projects by repository (never
-    their contents), the agent logins that work, and `back`: how this machine reaches the asking one ("" if it can't). A repository with several folders in T3 answers with its main one."""
+    their contents), stored sign-ins, T3's provider checks, and `back`: how this machine reaches the asking one ("" if it can't). A repository with several folders in T3 answers with its main one."""
     projects, scratch, clones = {}, "", {}
     for pid, root in t3_rows(home, "SELECT project_id, workspace_root FROM projection_projects WHERE deleted_at IS NULL "
                                    "AND archived_at IS NULL"):
@@ -396,9 +403,12 @@ def route_info(home, git=sbprojects.run_git, back=""):
     import sbcommon as sb
     import sbrouterusage
     cfg = sb.load_config()
+    ready = ready_logins(home)
+    billing = sbrouterusage.billing_for_peer(home)
+    providers = provider_checks(home, ready, billing)
     return {"v": 1, "projects": {k: p for k, (_, p) in projects.items()}, "scratch": scratch, "clones": clones,
             "env": env_id(t3_base(home)), "envs": sorted(site_env_ids(cfg)),
-            "ready": ready_logins(home), "billing": sbrouterusage.billing_for_peer(home),
+            "ready": ready, "billing": billing, "providers": providers,
             "router": sbrouterusage.summary_for_peer(home, cfg=cfg),
             "back": back, "workspaces": sbworkspace.ready_info(home)}
 
@@ -437,8 +447,62 @@ def _nonempty_file(path):
         return False
 
 
+def provider_checks(home, ready, billing):
+    """Read T3's account-local checks without starting T3 or contacting a provider. Export only the decision,
+    check time and model identifiers. A reported paid sign-in overrides an apparently flat-rate one on disk."""
+    checks = {}
+    for sid, driver in ready.items():
+        if not sid or os.path.basename(sid) != sid or "\0" in sid:
+            continue
+        try:
+            with open(os.path.join(os.path.dirname(t3_base(home)), "caches", sid + ".json")) as f:
+                d = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(d, dict) or d.get("instanceId", sid) != sid or d.get("driver", driver) != driver:
+            continue
+        auth = d.get("auth") if isinstance(d.get("auth"), dict) else {}
+        if str(auth.get("type")).lower() in ("apikey", "api_key", "bedrock", "vertex", "foundry"):
+            billing[sid] = "api_key"
+        models = set()
+        for m in d["models"] if isinstance(d.get("models"), list) else []:
+            if isinstance(m, dict):
+                aliases = m.get("aliases") if isinstance(m.get("aliases"), list) else []
+                models.update(v for v in [m.get("slug"), *aliases]
+                              if isinstance(v, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:/+-]{0,127}", v))
+        checks[sid] = {"at": sbbalance.iso_time(d.get("checkedAt")),
+                       "ok": d.get("status") == "ready" and auth.get("status") == "authenticated"
+                       and d.get("installed") is not False and d.get("enabled") is not False,
+                       "models": sorted(models)}
+    return checks
+
+
+def provider_reason(info, sid, model, now, explicit=False):
+    """Why this account on one worker can't take the model. Never return an account name or provider message."""
+    import sbrouter
+    driver = (info.get("ready") or {}).get(sid)
+    if not driver:
+        return "no saved sign-in"
+    if not sbrouter.serves(driver, model):
+        return "another provider is needed"
+    sub = (info.get("router") or {}).get(sid) or {}
+    if sub and sbrouter.evaluate(sub, now, model, allow_api_billing=True, allow_unverified_billing=True)["state"] not in ("ok", "unknown"):
+        return "the plan or model is unavailable"
+    if "providers" not in info and not explicit:
+        return ""  # during upgrades an old peer can still take an inherited session
+    check = (info.get("providers") or {}).get(sid) or {}
+    at = check.get("at")
+    if type(at) not in (int, float) or not at or not -60 <= now - at < PROVIDER_MAX:
+        return "no recent sign-in check"
+    if check.get("ok") is not True:
+        return "T3 couldn't confirm the sign-in"
+    if model and (not isinstance(check.get("models"), list) or model not in check["models"]):
+        return "T3 didn't list the requested model"
+    return ""
+
+
 def ready_logins(home, env=None):
-    """T3 provider instances that can run a session here: {instance id: driver}. Reads which settings are filled in,
+    """T3 provider instances with stored credentials here: {instance id: driver}. Reads which settings are filled in,
     never sends or prints a value. Respects each instance's own profile folder (homePath / CLAUDE_CONFIG_DIR /
     CODEX_HOME) so a second sign-in of the same company is checked in its own folder, not the default one."""
     env = os.environ if env is None else env
@@ -472,7 +536,7 @@ def ready_logins(home, env=None):
                     v["driver"] == "antigravity" and _nonempty_file(os.path.join(custom, "antigravity-cli", custom_file))):
                 out[name] = v["driver"]
             continue
-        if any(env.get(k) for k in keys) or any(os.path.exists(os.path.join(home, x)) for x in rels):
+        if any(env.get(k) for k in keys) or any(_nonempty_file(os.path.join(home, x)) for x in rels):
             out[name] = v["driver"]
     return out
 
@@ -565,6 +629,7 @@ def choose_subscription(tool, inp, th, router_state, ready_map, now, sub_sent=No
         # Without an explicit model, stay on the parent thread's driver so inherited model slugs stay valid.
         cur_inst = str(((th or {}).get("model") or {}).get("instanceId") or "")
         req_driver = (ready_map or {}).get(cur_inst) or (subs_map.get(cur_inst) or {}).get("driver") or ""
+    model = named_model or ((th or {}).get("model") or {}).get("model") or ""
     eligible = []
     for sid, s in subs_map.items():
         if not isinstance(s, dict):
@@ -581,7 +646,7 @@ def choose_subscription(tool, inp, th, router_state, ready_map, now, sub_sent=No
         combined = list((router_state.get("starts") or {}).get(sid) or ()) + list((sub_sent or {}).get(sid) or ())
         counted_before = float((s or {}).get("agents_at") or 0.0) if isinstance(s, dict) else 0.0
         starts_by[sid] = sbrouter.recent_starts_weight(combined, now, counted_before=counted_before)
-    pick = sbrouter.choose(eligible, now, model=named_model, starts_by_sub=starts_by,
+    pick = sbrouter.choose(eligible, now, model=model, starts_by_sub=starts_by,
                            allow_api_billing=False, allow_unverified_billing=False)
     if not pick:
         return "", ""
@@ -823,7 +888,7 @@ class World:
         One that was asked in the last DOWN_FOR seconds isn't waited for again: the background read has longer."""
         cache = self.sb.read_json(os.path.join(self.home, PEERS_REL), {}) or {}
         now = time.time()
-        out = {n: cache[n] for n in names if isinstance(cache.get(n), dict) and now - cache[n].get("ts", 0) < INFO_MAX}
+        out = {n: cache[n] for n in names if isinstance(cache.get(n), dict) and 0 <= now - cache[n].get("ts", 0) < INFO_MAX}
         missing, asked = [n for n in names if n not in out], cache.get("asked") or {}
         ask = [n for n in missing if not 0 <= now - asked.get(n, 0) < DOWN_FOR]
         if ask:
@@ -1059,20 +1124,46 @@ def _place(event, w, store, now):
     key, call = fingerprint(entry["session"], tool, inp), str(event.get("tool_use_id") or "")
     before = store(lambda s: (s.get("moved") or {}).get(key) if recent(s, "seen", key, now, RETRY_WINDOW) else None) or []
     before = [[before, ""]] if isinstance(before, str) else before      # [[machine, tool call]]
+    request = fingerprint(event.get("session_id"), tool, {"id": inp["clientRequestId"]}) if inp.get("clientRequestId") else ""
+
+    def repeated(s):
+        # A second copy on a different T3 would bypass the first server's idempotency. Concurrent hooks can
+        # start a fraction of a second apart and acquire the lock in reverse order.
+        last = (s.get("attempts") or {}).get(request)
+        return request and isinstance(last, (int, float)) and -DEADLINE <= now - last < RETRY_WINDOW
+
+    def duplicate():
+        why = "That request was already routed. Check its original task or thread before starting another copy."
+        return {**entry, "to": "", "why": why, "duplicate": True}, {
+            "permissionDecision": "deny", "permissionDecisionReason": why}, True
+
+    if request and store(repeated):
+        return duplicate()
     if before:     # a retry of a start that failed there runs here; one more of the same (three reviewers, say) doesn't
         ends = [call_result("" if codex else event.get("transcript_path"), c) for _, c in before]
-        bad = next((i for i, e in enumerate(ends) if e == "failed"), None)
+        bad = next((i for i, e in enumerate(ends) if e in ("failed", "model")), None)
         if tool == "create_threads" or bad is not None or "" in ends:
             moved_to = before[len(before) - 1 if bad is None else bad][0]
 
+            model_issue = bad is not None and ends[bad] == "model"
+            if model_issue:
+                selection = (inp.get("modelSelection") if tool == "t3_thread_launch" else inp.get("target")) or {}
+                inherited = (w.thread(event.get("session_id")) or {}).get("model") or {}
+                sid = selection.get("instanceId") or selection.get("providerInstanceId") or inherited.get("instanceId")
+                model = selection.get("model") or inherited.get("model")
+
             def failed(s):
-                if tool != "create_threads":
+                if model_issue:
+                    if sid and model:
+                        stamp(s, "model_bad", f"{moved_to}:{sid}:{model}", now)
+                elif tool != "create_threads":
                     stamp(s, "bad", moved_to, now)
                 if bad is not None:
                     s["moved"][key] = [x for x in s["moved"].get(key) or [] if x != before[bad]]
             store(failed)
             w.background("_route-refresh")      # T3 knows by now if it was the link
-            return stay(f"asked again after {moved_to} was tried")
+            if not model_issue:
+                return stay(f"asked again after {moved_to} was tried")
     th = w.thread(event.get("session_id"))
     if not th:
         return stay("the calling thread isn't one of T3's here")
@@ -1152,10 +1243,12 @@ def _place(event, w, store, now):
     at = look()
     rows, data, speeds, struggling, fit = (at[k] for k in ("rows", "data", "speeds", "struggling", "fit"))
     cores = data[here].get("ncpu") or 0
-    login = (target.get("modelSelection") or {}).get("instanceId") if launch else target.get("providerInstanceId")
-    logins = [login or (th["model"] or {}).get("instanceId")]
+    parent = th["model"] or {}
+    selections = [target.get("modelSelection") or {}] if launch else [target]
     if tool == "create_threads":
-        logins = [(t.get("target") or {}).get("providerInstanceId") or logins[0] for t in inp["threads"]]
+        selections = [t.get("target") or {} for t in inp["threads"]]
+    requests = [(sel.get("instanceId" if launch else "providerInstanceId") or parent.get("instanceId"),
+                 sel.get("model") or parent.get("model") or "", bool(sel.get("model"))) for sel in selections]
     project = "scratch" if scratch else repo_key(facts["url"])
     known, clones = {}, {}      # links and projects: only asked for when the work could move
     jobs = []
@@ -1163,6 +1256,8 @@ def _place(event, w, store, now):
     def decide(s):
         """(machine, why) with the starts of this very moment counted in, and this one counted for the next; None when
         it takes `known`. Under the lock: nothing slow in here."""
+        if repeated(s):
+            return "", "duplicate"
         coming = pending(s.get("sent") or [], now)
         room = entry["room"] = rooms(rows, speeds, coming, sbmulti.PENDING_CORES)
         full = needs and not sbworkspace.fits(data[here], needs["memory_gb"], coming.get(here, 0))
@@ -1195,7 +1290,7 @@ def _place(event, w, store, now):
         def peer_billing_ok(n):
             pb_map = infos[n].get("billing") or {}
             prouter = infos[n].get("router") or {}
-            for x in logins:
+            for x, _, _ in requests:
                 if not x:
                     continue
                 pb = pb_map.get(x) or (prouter.get(x) or {}).get("billing")
@@ -1205,11 +1300,36 @@ def _place(event, w, store, now):
                 if router_on and pb not in ("subscription", "proxy"):
                     return False
             return True
-        able = {n for n in linked if n in infos and all(x in (infos[n].get("ready") or {}) for x in logins)
-                and peer_billing_ok(n)}
+        rejected = {}
+        for n in linked:
+            if n not in infos:
+                rejected[n] = "no worker information"
+                continue
+            info = infos[n]
+            if info.get("env") and info["env"] != envs[n]:
+                rejected[n] = "the T3 link changed"
+            elif "ts" in info and not -60 <= now - info["ts"] <= INFO_FRESH:
+                rejected[n] = "worker information is being refreshed"
+            elif not peer_billing_ok(n):
+                rejected[n] = "incompatible billing"
+            else:
+                for sid, model, explicit in requests:
+                    if recent(s, "model_bad", f"{n}:{sid}:{model}", now, BAD_FOR):
+                        rejected[n] = "that model was refused recently"
+                        break
+                    reason = provider_reason(info, sid, model, now, explicit)
+                    if reason:
+                        rejected[n] = reason
+                        break
+        if rejected:
+            entry["rejected"] = rejected
+        able = linked - rejected.keys()
         if best(able) == here:
-            return here_since("the machines with more room didn't say what they have" if not infos else
-                              "its agent isn't signed in on a machine with more room")
+            if not infos:
+                return here_since("the machines with more room didn't say what they have")
+            if rejected and set(rejected.values()) - {"no saved sign-in", "incompatible billing"}:
+                return here_since("no compatible worker with more room: " + "; ".join(sorted(set(rejected.values()))))
+            return here_since("its agent isn't signed in on a machine with more room")
         has = known["has"] = {n: infos[n].get("scratch") if scratch else infos[n]["projects"].get(project) for n in able}
         for n, pid in (clones if sha else {}).items():
             if n in able and not has[n] and infos[n].get("back"):
@@ -1250,6 +1370,8 @@ def _place(event, w, store, now):
         for k in [k for k in moved if k not in s["seen"]]:
             del moved[k]
         if tool != "create_threads":      # its t3_thread_launch calls are counted when they come
+            if request:
+                stamp(s, "attempts", request, now)
             count(s, to, now)
         return to, f"room {room[to]:g} there, {room[here]:g} here" + (", which is struggling" if struggling else "") + note
     got = store(decide)
@@ -1269,6 +1391,8 @@ def _place(event, w, store, now):
                 if folder and w.origin_key(folder) == project:
                     clones[n] = pid
         got = store(decide)
+    if got == ("", "duplicate"):
+        return duplicate()
     if needs and store(lambda s: not recent(s, "prepare", "services:" + project, now, PREPARE_EVERY)
                        and (stamp(s, "prepare", "services:" + project, now) or True)):
         w.background("_workspace-prepare", stdin=json.dumps({"root": root}))      # the next machine, for the next start
@@ -1302,13 +1426,18 @@ def _place(event, w, store, now):
     import sbrouterusage
     if sbrouterusage.router_enabled(w.cfg, w.home) and tool in ("delegate_task", "t3_thread_launch"):
         peer_info = (known.get("infos") or {}).get(to) or {}
-        peer_ready = peer_info.get("ready") or {}
+        _, model, explicit = requests[0]
+        peer_ready = {sid: driver for sid, driver in (peer_info.get("ready") or {}).items()
+                      if not provider_reason(peer_info, sid, model, now, explicit)
+                      and (peer_info.get("billing") or {}).get(sid) in ("subscription", "proxy")}
         peer_subs = peer_info.get("router") or {}
         # Evaluate the target machine's own router/billing summary atomically under lock (never local router.json).
         peer_rst = {"subs": peer_subs, "starts": {}}
 
         def _pick_remote(s):
-            p, w_why = choose_subscription(tool, inp, th, peer_rst, peer_ready, now,
+            allowed = {sid: driver for sid, driver in peer_ready.items()
+                       if not recent(s, "model_bad", f"{to}:{sid}:{model}", now, BAD_FOR)}
+            p, w_why = choose_subscription(tool, inp, th, peer_rst, allowed, now,
                                            sub_sent=s.get("sub_sent") or {}, require_ready=True)
             if p:
                 count_sub(s, p, now)
@@ -1414,7 +1543,7 @@ def week(log, now):
     """The last 7 days in numbers: is this doing anything? {"starts", "moved", "chosen": the caller sent it elsewhere,
     "asked", "kept": stayed although another machine had clearly more room, "why": the commonest reasons for that}."""
     import collections
-    rows = [e for e in log if now - e["ts"] < 7 * 86400 and e.get("tool") in TOOLS and not e.get("asked")]
+    rows = [e for e in log if now - e["ts"] < 7 * 86400 and e.get("tool") in TOOLS and not e.get("asked") and not e.get("duplicate")]
     away = [e for e in rows if e.get("to") and e.get("from") and e["to"] != e["from"]]
     chosen = [e for e in away if e.get("why") == "the caller chose the machine"]
     kept = [e for e in rows if e.get("wanted")]
@@ -1463,10 +1592,14 @@ def report_text(r):
         to, frm = e.get("to"), e.get("from")
         where = ("project copy" if e.get("tool") == "prepare" else f"moved to {to}" if to and to != frm else
                  "asked to move" if str(e.get("why", "")).startswith(("asked to start", "asked if")) else "stayed here")
+        if e.get("duplicate"):
+            where = "repeat held"
         if e.get("why") == "the caller chose the machine":
             where = f"on {to or 'another machine'}"
         lines.append(f"  {sbmulti.ago(e['ts']):<9} {where:<22} {str(e.get('title') or e.get('tool'))[:44]:<44}  {e.get('why', '')}"
                      + (f" ({e['ms']} ms)" if "ms" in e else ""))
+        if e.get("rejected"):
+            lines.append("            Skipped " + "; ".join(f"{n} ({why})" for n, why in sorted(e["rejected"].items())))
     lines.append("Subagents inside an agent's own process (Claude's Agent tool, Codex's spawn_agent) always run where the "
                  "agent runs: only their heavy commands can go elsewhere.")
     return "\n".join(lines)

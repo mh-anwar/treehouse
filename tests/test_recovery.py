@@ -171,6 +171,18 @@ class QuietWatch(unittest.TestCase):
         self.assertEqual([k for k, _ in self.sent], ["down", "back"])
         self.assertTrue(self.sent[1][1]["inbox_only"])
 
+    def test_a_machine_whose_sign_in_ran_out_is_not_off(self):
+        said = []
+        self.tick(1)
+        self.online.discard("oakbox")
+        with mock.patch.object(recovery, "tailscale_peers", lambda bx: {
+                "birchbox": {"online": True}, "oakbox": {"online": False, "expired": True}, "_self": {"online": True}}), \
+                mock.patch.object(recovery, "alert", lambda cfg, kind, title, text, **k: said.append((title, text))):
+            self.tick(60)
+        self.assertEqual([t for t, _ in said], ["oakbox is signed out of Tailscale"])
+        self.assertIn("Temporarily extend key", said[0][1])
+        self.assertNotIn("power button", said[0][1])
+
     def test_planned_maintenance_silences_the_watch_and_the_gates_and_ends_by_itself(self):
         now = self.clock[0]
         self.marks = {"oakbox": rec.clean_mark({"at": now, "until": now + 24 * 3600, "why": "new disk"}, now)}
@@ -437,7 +449,7 @@ class DownAlertDelivery(unittest.TestCase):
         self.assertEqual(self.deliver("oakbox", "birchbox", "birchbox"), {"ask": [], "inbox": 1, "email": 1})
         self.assertEqual(self.deliver("oakbox", "birchbox", "elmbox", relay_ok=False),
                          {"ask": [("birchbox", True)], "inbox": 1, "email": 1})
-        self.assertEqual(self.deliver("birchbox", "birchbox", "oakbox"), {"ask": [], "inbox": 1, "email": 0})
+        self.assertEqual(self.deliver("birchbox", "birchbox", "oakbox"), {"ask": [], "inbox": 1, "email": 1})
 
 
 class RecoverySsh(unittest.TestCase):
@@ -634,6 +646,31 @@ class AlertReallySends(unittest.TestCase):
                 recovery.alert({}, "down", "oakbox is down", "text", about="oakbox", aid="down:oakbox:1", relay=False)
             self.assertIn((os.path.join(d, "down_oakbox_1.json"), 0, 4242), chowned)
             self.assertIn((d, 0, 4242), chowned)
+
+    def test_only_one_machine_picks_up_a_forwarded_alert(self):
+        box = sbtestenv.load_box()
+        for kind in ("agent-down", "down"):
+            for accepts in (True, False, None):
+                with self.subTest(kind=kind, accepts=accepts), tempfile.TemporaryDirectory() as d:
+                    now = 1_800_000_000
+                    def ask(cfg, peer, op, args, timeout):
+                        self.assertNotIn("forwarding_until", args)
+                        self.assertEqual(box.machine_trouble(now=now)["sent"], 0)
+                        if accepts is None:
+                            raise InterruptedError()
+                        return {"ok": accepts}
+                    with mock.patch.multiple(recovery, ALERTS=d, me=lambda cfg: "oakbox", main_machine=lambda cfg: "birchbox",
+                                             owner_pw=lambda cfg: None, event=lambda *a, **kw: None, ask=ask), \
+                            mock.patch.object(recovery.time, "time", return_value=now), \
+                            mock.patch.multiple(box, TROUBLE_ALERTS=d, is_t3_owner=lambda: True, crash_source=lambda: "/src",
+                                                trouble_state_path=lambda: os.path.join(d, "state", "t.json"),
+                                                crash_t3=lambda *a, **kw: [] if a[1] == "list" else {"threadId": "t1"}):
+                        try:
+                            recovery.alert({"PROBLEM_AGENT": "on"}, kind, "warning", "text", about="elmbox", inbox_only=True)
+                        except InterruptedError:
+                            self.assertIsNone(accepts)
+                        self.assertEqual(box.machine_trouble(now=now + 1)["sent"], int(accepts is False))
+                        self.assertEqual(box.machine_trouble(now=now + 121)["sent"], int(accepts is None))
 
     def test_an_unreadable_alert_is_skipped_not_a_crash(self):
         box = sbtestenv.load_box()

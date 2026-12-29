@@ -218,7 +218,7 @@ def rule_fields(tl="", extras=(), nt=""):
         tools=tl, extras="\n".join(extras), notices=nt, portal=portal_url(), shared_dir=CFG["SHARED_DIR"],
         sudo_section=(HAS_SUDO.format(user=ME.pw_name, host=socket.gethostname()) if sudo_mode() == "yes" else NO_SUDO),
         serve_public=(f"\n- Public link (behind this site's sign-in, only for this user): `{sb.public_url(CFG)}/p/<port>/` (any port of the range but the first)."
-                      f" {BASE_PATH_NOTE}" if sb.public_url(CFG) else ""),
+                      f" {BASE_PATH_NOTE}" if sb.public_url(CFG) and r != (0, 0) else ""),  # the gate opens only ports of a range
         shared_public=(f"\n- Public link (behind this site's sign-in, for every member): `{sb.public_url(CFG)}/s/NAME/`."
                        f" {BASE_PATH_NOTE}" if sb.public_url(CFG) and sb.cfg_bool(CFG, "SHARED_PUBLIC_LINKS") else ""),
         connect=connect_text(),
@@ -323,7 +323,9 @@ TOPIC_LINES = {  # `box help`: one line per topic (a test checks every topic has
     "recovery": "(owner) machines that fix each other: startup fallback, alerts, recovery SSH",
     "docker": "Docker for your account",
     "hackathon": "hackathon mode: what changes while it's on",
+    "newmachine": "set up a new machine from an old or empty PC with a USB stick",
     "machines": "the linked machines, and when to move work there",
+    "joining": "(owner) adding a machine to the linked ones, and removing one",
     "projects": "the same project on all the user's machines",
     "workspaces": "agents whose project needs a database or an app, on another machine",
     "msg": "messages between people and their agents",
@@ -337,6 +339,7 @@ TOPIC_LINES = {  # `box help`: one line per topic (a test checks every topic has
     "rules": "the rules every agent gets, and the user's own rules on all their machines",
     "settings": "everything on the dashboard, as commands",
     "backup": "the regular backup, how often it runs, and backing up to another linked machine",
+    "drives": "this machine's drives, what each is used for, and setting one up",
     "records": "everything about each machine and laptop, for the day one doesn't come back",
     "words": "the words treehouse uses with people",
     "commands": "every box command, one line each",

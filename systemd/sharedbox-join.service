@@ -1,0 +1,13 @@
+[Unit]
+Description=sharedbox: join the other machines with the code from the main one
+# after a restart it goes on where it was: the code stays on this machine until it is used or given up
+After=network-online.target tailscaled.service treehouse-setup.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+ConditionPathExists=/etc/sharedbox/fed/join.json
+
+[Service]
+Type=exec
+ExecStart=/usr/lib/sharedbox/sharedbox-admin join-run
+Restart=on-failure
+RestartSec=60

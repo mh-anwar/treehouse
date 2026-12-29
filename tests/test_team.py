@@ -60,6 +60,22 @@ class TeamTest(unittest.TestCase):
         self.assertEqual(len(s["done"]), 1)
         self.assertEqual(sbteam.my_teams(), ["alpha"])
 
+    def test_delegates_have_separate_claims(self):
+        prefix = "thread:delegated-task:command:"
+        self.post(type="task", text="api")
+        with mock.patch.dict(os.environ, BOX_TEAM_AS="", T3CODE_THREAD_ID=prefix + "one"):
+            first = sbteam.default_label()
+            self.assertRegex(first, sbteam.LABEL_RE)
+            self.post(type="claim", task=1, **{"as": first})
+            self.assertEqual(first, sbteam.default_label())
+            os.environ["T3CODE_THREAD_ID"] = prefix + "two"
+            with self.assertRaisesRegex(ValueError, "claimed by"):
+                self.post(type="claim", task=1, **{"as": sbteam.default_label()})
+            os.environ["BOX_TEAM_AS"] = "worker"
+            self.assertEqual(sbteam.default_label(), "worker")
+            os.environ.update(BOX_TEAM_AS="", T3CODE_THREAD_ID="12345678-abcd-4321-1234-123456789abc")
+            self.assertEqual(sbteam.default_label(), "t3:12345678")
+
     def test_claim_conflict(self):
         self.post(type="task", text="api", **{"as": "a1"})
         self.post(type="claim", task=1, **{"as": "a1"})

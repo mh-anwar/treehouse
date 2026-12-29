@@ -14,7 +14,7 @@ from sbboxserve import (
     cmd_boost, cmd_clean, cmd_heavy, cmd_janitor, cmd_ports, cmd_restore, cmd_running, cmd_serve, cmd_vulns,
     cmd_weekly_clean, cmd_worktrees)
 from sbboxpeople import cmd_friends, cmd_invite, cmd_shared, cmd_skills
-from sbboxt3 import cmd_t3, cmd_t3_wake
+from sbboxt3 import cmd_t3, cmd_t3_guard, cmd_t3_wake
 from sbboxskills import cmd_skills_repo
 from sbboxfed import cmd_fed_user
 from sbboxcrash import cmd_crash, cmd_machine_trouble
@@ -25,10 +25,10 @@ from sbboxrules import (
     MAIN_COMMANDS, cmd_help, cmd_init_home, cmd_limits, cmd_rules, cmd_rules_export, cmd_rules_import,
     cmd_sync_rules)
 from sbboxmachines import (
-    cmd_laptop, cmd_maintenance, cmd_power, cmd_record, cmd_shutdown, cmd_tune, cmd_wake, machines_main,
+    cmd_laptop, cmd_maintenance, cmd_power, cmd_record, cmd_shutdown, cmd_tune, cmd_wake, machines_join, machines_main,
     machines_roles)
 from sbboxprojects import (
-    cmd_cache_pass, cmd_me, cmd_me_export, cmd_me_key, cmd_me_move, cmd_me_private_peer,
+    cmd_cache_pass, cmd_drives, cmd_drives_pass, cmd_me, cmd_me_export, cmd_me_key, cmd_me_move, cmd_me_private_peer,
     cmd_me_tick, cmd_pass, cmd_projects, cmd_projects_here,
     cmd_projects_sync, cmd_scratch_pass, cmd_teammates, cmd_telegram, cmd_telemetry, cmd_telemetry_export, projects_remote,
     projects_t3_add)
@@ -128,6 +128,8 @@ def build_parser():
     x.add_argument("--raw", action="store_true", help=argparse.SUPPRESS)  # `key`: only `box backup to` over SSH
     x.add_argument("--json", action="store_true")
     x.set_defaults(fn=cmd_backup)
+    x = s.add_parser("drives", help="every drive of this machine: how it is doing, what it is used for (box help drives)")
+    x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_drives)
     x = s.add_parser("record", help="everything about each machine and laptop, kept on every machine, for the day "
                      "one doesn't come back: hardware, drives, startup, network, how to get in, servers, backups "
                      "(box help records)")
@@ -187,6 +189,7 @@ def build_parser():
                                                     "versions"])
     x.add_argument("--prompt", action="store_true", help="app-link: print the setup steps for an agent on the laptop")
     x.add_argument("--all", action="store_true", help="app-link: a link from every treehouse machine you have an account on")
+    x.add_argument("--empty", action="store_true", help="start: begin again without the threads T3 had, when they are gone for good")
     x.add_argument("--hours", type=int, help="phone: how long the code works (1 to 24, default 24)")
     x.add_argument("--on", metavar="MACHINE", help="phone: your T3 on that machine (default: your home machine)")
     x.add_argument("--json", action="store_true",
@@ -332,7 +335,9 @@ def build_parser():
     x.add_argument("--i-switched-it-off", action="store_true",
                    help="take: confirm the old main machine is switched off before manual takeover")
     x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_successor)
-    x = s.add_parser("copies", help="whether chat and project copies between machines are on or off (off by default)")
+    x = s.add_parser("copies", help="(owner) T3 history on a standby: status, enable MAIN, refresh, disable, fetch, check, rehearse or recover MACHINE")
+    x.add_argument("op", nargs="?", default="status", choices=["status", "enable", "refresh", "disable", "fetch", "check", "rehearse", "recover", "recover-older", "recover-previous", "export"])
+    x.add_argument("machine", nargs="?")
     x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_copies)
     x = s.add_parser("telegram", help="your agent and alerts on your phone: status, link, test, notify LEVEL, unlink, pin "
                                       "reset; (owner) setup, off")
@@ -366,10 +371,12 @@ def build_parser():
     x.add_argument("topic", nargs="?"); x.set_defaults(fn=cmd_help)
     s.add_parser("_pass").set_defaults(fn=cmd_pass)
     s.add_parser("_cache-pass").set_defaults(fn=cmd_cache_pass)
+    s.add_parser("_drives-pass").set_defaults(fn=cmd_drives_pass)   # sharedbox-drives.timer, as each account
     s.add_parser("_scratch-pass").set_defaults(fn=cmd_scratch_pass)  # the janitor tick, as each account
     s.add_parser("_weekly-clean").set_defaults(fn=cmd_weekly_clean)
     s.add_parser("_t3-wake").set_defaults(fn=cmd_t3_wake)  # older janitors, for a T3 that isn't running
     s.add_parser("_busy").set_defaults(fn=cmd_busy)
+    s.add_parser("_t3-guard").set_defaults(fn=cmd_t3_guard)
     s.add_parser("_t3-tick").set_defaults(fn=cmd_t3_tick)
     s.add_parser("_machine-trouble").set_defaults(fn=cmd_machine_trouble)  # root, right after a recovery alert  # the janitor tick, as each account: versions, sleep
     s.add_parser("_sync-rules").set_defaults(fn=cmd_sync_rules)
@@ -381,7 +388,7 @@ def build_parser():
     # ---- multi-box (lib/sbmulti.py): `box boxes`, `box run --anywhere` ----
     import sbmulti  # noqa: E402
     sbmulti.add_parsers(s, sb, CFG, ME.pw_name, HOME, os.path.abspath(sys.argv[0]), main_fn=machines_main,
-                        roles_fn=machines_roles, record_fn=cmd_record)
+                        roles_fn=machines_roles, record_fn=cmd_record, join_fn=machines_join)
     import sbbalance  # noqa: E402  (`box pick`)
     sbbalance.add_parsers(s, sb, CFG, ME.pw_name, HOME)
     import sbplace  # noqa: E402  (`box balance`, the hook that places new sessions)

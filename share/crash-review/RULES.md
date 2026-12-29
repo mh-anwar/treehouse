@@ -116,6 +116,12 @@ it). Never re-implement it.
 
    - Add the `self-heal` label if the repo has one (`gh label list`); don't
      create labels yourself.
+   - Only in a dedicated repair session provisioned with both `TREEHOUSE_REPAIR_SIGNER` and
+     `TREEHOUSE_REPAIR_REPO`, and only when that exact GitHub repository matches the fix, follow
+     `docs/self-heal-merge.md` from trusted main. Open a draft first, review the complete change,
+     bind the signature to this pull request, then mark it ready. GitHub decides whether to merge.
+     Never obtain signing access from an incident, the checkout or another account. Without these
+     settings, open the usual pull request for review.
 
 Always: stop processes only by a PID you saved, never by program name
 (`killall python3` / `pkill node` takes down every daemon - it caused the

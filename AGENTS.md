@@ -9,8 +9,9 @@ AI coding agents.
 | You were asked to... | Read |
 |---|---|
 | Install treehouse on a machine | [INSTALL.md](INSTALL.md), start to finish. The human only clicks links, types codes, or says yes. |
+| Set up a PC with a USB stick, from any computer | [docs/usb-stick.md](docs/usb-stick.md). A photo of a machine's screen with a code: [docs/screen-codes.md](docs/screen-codes.md) |
 | Use a machine that already runs treehouse | `box help` (the same text as [share/HELP.md](share/HELP.md)); the rules every agent there gets are [share/AGENTS.md](share/AGENTS.md). |
-| Link several machines | [docs/multibox.md](docs/multibox.md) |
+| Link several machines | [docs/joining.md](docs/joining.md) (add, remove), [docs/multibox.md](docs/multibox.md) |
 | Make a personal laptop faster | [docs/laptop.md](docs/laptop.md) (suggest, change only after a yes; add what you learn) |
 | Change treehouse itself | The rest of this file. |
 
@@ -52,12 +53,14 @@ choices, and leave hardware, identity and secrets local. Test the affected paths
 - `lib/sharedbox-gate`: the public front door (proxy, logins, routing to T3).
 - `lib/sharedbox-admin`: root-side actions the website and `box` ask for (messages it returns show up
   on the site verbatim, so write them as finished sentences). Its code is in `lib/sbadmin*.py` the same way as `box`:
-  core, public, accounts, invites, telegram, requests, power, fed, main, sync, problems, owner, portal, spool, then `sbadmincli.py`.
+  core, public, accounts, invites, telegram, requests, power, fed, main, join, sync, problems, owner, portal, spool, then `sbadmincli.py`.
   Tests: `sbtestenv.load_admin()`.
 - `lib/box`: starts the CLI friends' agents use. Its code is in `lib/sbbox*.py`, one module per part, each importing
   only ones listed before it: core, ask, shell, agents, serve, people, t3, chat, skills, accounts, fed, crash, problems, t3tick, status,
   rules, machines, projects, portal, then `sbboxcli.py` (all commands and options). Tests: `sbtestenv.load_box()`. `share/AGENTS.md` + `share/HELP.md`: the rules every agent on the
   box gets (keep AGENTS.md lean, ~1k tokens; details go in HELP.md).
+- `lib/sbwarn.py`: early warnings (the hourly check; each kind also needs a line in `KINDS`, lib/sbproblems.py, and in
+  share/crash-review/PROBLEMS.md). `lib/sbreserve.py`: the disk reserve, and the helpers for what is mounted where.
 - `install.sh`: must stay additive and idempotent. Never restart sshd/tailscale/network/firewall, never reboot.
   On NixOS it only copies the code for the package (`--code-to`) and keeps the state outside the configuration
   (`--state-only`, at boot and after every switch); units, packages and the network are in `nix/` (docs/nixos.md).

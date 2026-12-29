@@ -99,6 +99,14 @@ class Fallback(unittest.TestCase):
         send.assert_called_once()
         self.assertEqual(self.inbox(), [])
 
+    def test_emergency_also_reaches_telegram_inbox_when_mail_works(self):
+        with mock.patch.object(health.sbmail, "configured", return_value=True), mock.patch.object(health.sbmail, "send") as send:
+            where, _ = self.run_deliver(NO_MAIL, self.me, kind="emergency", level="high")
+        self.assertEqual(where, "email")
+        self.assertTrue(send.call_args.kwargs["retry"])
+        self.assertEqual(len(self.inbox()), 1)
+        self.assertNotIn("because", self.inbox()[0]["brief"]["context"])
+
     def test_smtp_error_still_reaches_owner(self):
         with mock.patch.object(health.sbmail, "configured", return_value=True), \
                 mock.patch.object(health.sbmail, "send", side_effect=OSError("connection refused")):

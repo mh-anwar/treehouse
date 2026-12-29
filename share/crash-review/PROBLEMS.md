@@ -1,5 +1,5 @@
 ---
-version: 2
+version: 3
 ---
 
 # Problem rules
@@ -59,6 +59,26 @@ You never:
    from the evidence that could hold them. Never merge, never deploy.
 6. Only this machine's setup: repair it, with the undo written down first.
 7. Something in a project of the owner account: don't change the project. Say what is wrong in the report, result `not-ours`.
+8. What some kinds mean, and what helps:
+   - a full disk (`kind: disk-full`): treehouse held a few GB back and let them go when the disk was nearly full, so T3 runs for
+     now. The evidence says how much is new and where. `box clean` on that machine first; what then still has to go is the
+     owner account's to decide, unless a program writes without end because of a bug you can fix.
+   - a data drive that isn't mounted (`kind: drive-missing`): "plugged in" means it is there: `systemctl status` of its mount says
+     why (a damaged filesystem: never repair one without a backup of it; ask). Mount it only when nothing was written into
+     its folder meanwhile, or that would be hidden: say what is there. Not found: ask the owner to check its cable.
+   - a drive that fills up (`kind: drive-full`): find out what grows there and why it isn't cleaned up. Deleting is for the owner.
+   - a drive with trouble (`kind: drive-trouble`): `box drives` on that machine says what. It stopped answering: only a restart, often
+     only switching the power off, brings it back: ask. New connection errors: ask the owner to reseat or change its cable.
+     Damaged spots: say what is only on that drive and ask for a new one. treehouse itself puts nothing on it meanwhile.
+   - a passphrase at every start (`kind: passphrase`): ask at once which one they want. Either the machine unlocks itself with its
+     security chip (whoever carries the whole machine off can then start it; the drive alone stays locked), or it stops
+     restarting at night (updates then wait for a person).
+   - programs stuck on a drive (`kind: stuck`): find the drive (`cat /proc/PID/stack`, the kernel's log, SMART, a network folder whose
+     other side is gone). They can't be killed. A failing drive: ask for a new one. Otherwise a restart is what helps: ask.
+   - memory that runs out again and again (`kind: memory`): `box telemetry` shows what was stopped, when, and what used the memory.
+     Fix the cause (a leak, a pile of parallel jobs that should take turns, a limit that is missing), never by stopping things.
+   - T3 Connect (`kind: t3-connect`): `t3 connect status` as that account says what is wrong and how to fix it. Restart its T3 only
+     when nothing runs in it. A new sign-in or link needs the owner: ask.
 
 ## When only a person can decide: ask at once
 

@@ -295,6 +295,22 @@ def mark_active(mark, now=None):
     return mark.get("at", 0) > mark.get("cleared", 0) and now < mark.get("until", 0)
 
 
+def fleet_marks(bx, name, docs, direct, mine, own, now):
+    """Resolve maintenance for recovery and failover from the same signed records and local changes."""
+    out = {}
+    for peer in bx:
+        doc = docs.get(peer) if isinstance(docs.get(peer), dict) else {}
+        cands = [direct.get(peer), doc.get("maintenance"), mine.get(peer)]
+        if peer == name:
+            cands.append(own)
+        cands += [(d.get("maintenance_for") or {}).get(peer) for q, d in docs.items()
+                  if q != peer and q in bx and isinstance(d, dict) and isinstance(d.get("maintenance_for"), dict)]
+        m = newest_mark(*(clean_mark(c, now) for c in cands))
+        if m:
+            out[peer] = m
+    return out
+
+
 def newest_mark(*marks):
     """Of several copies of one machine's mark (its roster, a direct message), the newest event wins (set or
     cleared)."""

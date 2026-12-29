@@ -161,5 +161,7 @@ in
   environment.systemPackages = with pkgs; [
     rsync zstd pv parted gptfdisk e2fsprogs dosfstools efibootmgr smartmontools tmux pciutils
   ];
+  # into the system on the drive, to change its configuration (perlless.nix leaves the installer's tools out)
+  system.tools.nixos-enter.enable = true;
   documentation.enable = false;
 }

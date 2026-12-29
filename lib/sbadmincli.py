@@ -33,6 +33,8 @@
   sharedbox-admin fed-trust 'NAME namespaces=... ssh-ed25519 ...'   trust another machine's roster (once per box)
   sharedbox-admin fed-sync [--force]              publish this machine's roster, pull the others', mirror accounts
                                                   (secondary), keys, T3 links (sharedbox-fed.timer, 5 min)
+  sharedbox-admin join-start [--name NAME]        this new machine joins the others with the code on stdin
+                                                  (lib/sbadminjoin.py; `box machines add NAME` on the main one makes it)
   sharedbox-admin fed-status                      what each machine's roster says and what was done here
 
 Never touches admin accounts, sshd, tailscaled, networking or the firewall.
@@ -54,6 +56,7 @@ from sbadmintelegram import cmd_telegram, cmd_telegram_bot, cmd_telegram_chat, c
 from sbadminrequests import cmd_requests, process_requests
 from sbadminfed import fed_init, fed_key, fed_trust
 from sbadminmain import cmd_fed_handover, cmd_fed_handover_job, cmd_fed_take_main
+from sbadminjoin import cmd_join_run, cmd_join_start
 from sbadminsync import fed_status, fed_sync
 from sbadminowner import issues_summary
 from sbadminspool import cmd_shared, process_spool
@@ -142,6 +145,8 @@ def main():
     x = s.add_parser("fed-trust"); x.add_argument("line"); x.set_defaults(fn=fed_trust)
     x = s.add_parser("fed-sync"); x.add_argument("--force", action="store_true"); x.set_defaults(fn=fed_sync)
     s.add_parser("fed-status").set_defaults(fn=fed_status)
+    s.add_parser("join-run").set_defaults(fn=cmd_join_run)  # sharedbox-join.service
+    x = s.add_parser("join-start"); x.add_argument("--name"); x.set_defaults(fn=cmd_join_start)
     s.add_parser("fed-take-main").set_defaults(fn=cmd_fed_take_main)  # the job fed_take_main starts
     s.add_parser("fed-handover-job").set_defaults(fn=cmd_fed_handover_job)  # the job machines_main_start starts
     x = s.add_parser("fed-handover", help="hand the main role to another machine (box machines main NAME)")

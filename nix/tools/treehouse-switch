@@ -19,8 +19,8 @@ requests, an agent's edit of /etc/nixos.
   treehouse-switch --system PATH  switch to a system built elsewhere (already in this machine's store)
 
 Healthy means: sshd running and listening on port 22; Tailscale online if it was before, else Tailscale or the
-default gateway answering; if
-treehouse is on, its dashboard service running. A version that fails it is recorded in failed.json, so automatic
+default gateway answering; if treehouse is on, its dashboard service running and a previously responsive
+dashboard still answering. A version that fails it is recorded in failed.json, so automatic
 updates don't try it again.
 """
 import argparse
@@ -129,6 +129,16 @@ def treehouse_ok():
     return not on or run(["systemctl", "is-active", "--quiet", "sharedbox-web.service"]).returncode == 0
 
 
+def dashboard_ok():
+    """Read the installed settings afresh on each side of the switch. Bound even a stuck tailscaled."""
+    try:
+        r = run([sys.executable, "-I", "/usr/lib/sharedbox/sbuptime.py", "--local"],
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=6)
+        return r.returncode == 0 and r.stdout == b"ok\n"
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def containers():
     """How many containers run, of any account's Docker or the system's."""
     return len(glob.glob("/sys/fs/cgroup/**/docker-*.scope", recursive=True))
@@ -177,13 +187,15 @@ def container_risk(new):
     return f"it would restart {', '.join(hit)} and stop {n} running container(s)" if hit else ""
 
 
-def check(timeout, need_confirm, need_tailscale=False):
+def check(timeout, need_confirm, need_tailscale=False, need_dashboard=False):
     """need_tailscale: it was online before the switch. The gateway answering isn't enough then: people and the other
     machines reach this one over Tailscale, and a version that breaks only that would count as healthy."""
     deadline = time.time() + timeout
     last, good = "", 0
     while time.time() < deadline:
         s, n, t = ssh_ok() and firewall_ok(), tailscale_online() or not need_tailscale and gateway_ok(), treehouse_ok()
+        if need_dashboard:
+            t = t and dashboard_ok()
         c = (not need_confirm) or os.path.exists(CONFIRM)
         last = f"ssh={'yes' if s else 'no'} network={'yes' if n else 'no'} treehouse={'yes' if t else 'no'}" + \
             (f" confirmed={'yes' if c else 'no'}" if need_confirm else "")
@@ -220,6 +232,8 @@ def apply(new, prev, timeout, need_confirm):
     rec = {"state": "switching", "new": new, "prev": prev, "started": int(time.time())}
     write_json(LAST, rec)
     had_tailscale = tailscale_online()
+    had_dashboard = dashboard_ok()
+    rec["dashboard_was_reachable"] = had_dashboard
     if need_confirm:
         log(f"needs a confirmation within {timeout} s of the switch, from another machine: treehouse-switch confirm --on {socket.gethostname()}")
     rc = activate(new)
@@ -229,7 +243,7 @@ def apply(new, prev, timeout, need_confirm):
         # is still running, but the profile and maybe the boot menu point at the new one
         ok, why = False, f"switch-to-configuration failed (exit {rc})"
     else:
-        ok, why = check(timeout, need_confirm, had_tailscale)
+        ok, why = check(timeout, need_confirm, had_tailscale, had_dashboard)
     if ok:
         rec.update(state="done", finished=int(time.time()), health=why)
         write_json(LAST, rec)

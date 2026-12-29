@@ -6,6 +6,8 @@
   sharedbox-health report [--send]        weekly report; prints it unless --send
   sharedbox-health check  [--send]        urgent problems only; emails if anything is new (timer, hourly)
   sharedbox-health audit  [--quick]       run the security self-audit and print findings
+  sharedbox-health freed                  the disk was nearly full and its reserve was let go: find out what grew
+                                          (sharedbox-disk-freed.service)
   sharedbox-health test-email             send a test message
 
 Mail settings: MAIL_TO, SMTP_* in sharedbox.conf; password in SMTP_PASSWORD_FILE (chmod 600).
@@ -28,6 +30,8 @@ import sbcommon as sb  # noqa: E402
 import sbagents  # noqa: E402
 import sbaudit  # noqa: E402
 import sbmail  # noqa: E402
+import sbuptime  # noqa: E402
+import sbreserve  # noqa: E402
 from sbtelemetry import boot_reason  # noqa: E402
 
 HDIR = os.path.join(sb.STATE_DIR, "health")
@@ -84,7 +88,37 @@ def max_temp():
     return best
 
 
+def disk_reserve(cfg, now):
+    """First, and before anything here writes: on a full disk the rest of the sample fails (lib/sbreserve.py)."""
+    try:
+        freed = sbreserve.run(sb, cfg, now)
+    except Exception as e:  # noqa: BLE001 - never stops the sample
+        print(f"disk reserve: {e!r}", file=sys.stderr)
+        return
+    if freed:
+        subprocess.run(["systemctl", "start", "--no-block", sbreserve.UNIT], check=False, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL)
+        sb.log_event("disk_reserve_freed", None, disks=freed)
+
+
+def cmd_freed(cfg, a):
+    """What grew on each disk whose reserve was let go in the last hour, for the problem's text."""
+    now = time.time()
+    own = sb.owner_account(cfg)
+    owners = {*sb.admin_users(cfg), *([own.pw_name] if own else [])}
+    homes = {p.pw_dir: p.pw_name for p in pwd.getpwall() if 1000 <= p.pw_uid < 60000 and p.pw_dir.count("/") >= 2}
+    names = {p.pw_uid: p.pw_name for p in pwd.getpwall()}
+    out = sb.read_json(sbreserve.GREW, {}) or {}
+    for point, r in (sb.read_json(sbreserve.STATE, {}) or {}).items():
+        if r.get("state") == "freed" and now - r.get("freed", 0) < 3600:
+            out[point] = {"ts": int(now), "grew": sbreserve.grew(point, homes, owners, lambda u: names.get(u, str(u)), now)}
+    sb.write_json(sbreserve.GREW, out, mode=0o600)
+    for point, g in out.items():
+        print(f"{point}: " + (", ".join(f"{sb.size_text(n)} {what}" for n, what in g["grew"]) or "nothing big is new"))
+
+
 def cmd_sample(cfg, a):
+    disk_reserve(cfg, time.time())
     os.makedirs(HDIR, mode=0o755, exist_ok=True)
     now = time.time()
     total, idle = cpu_times()
@@ -115,19 +149,40 @@ def cmd_sample(cfg, a):
         "psi": [box["psi_cpu"], box["psi_mem"], box["psi_io"]],
         "temp": max_temp(), "users": users, "agents": agent_counts(),
     }
+    try:
+        targets = sb.boxes(cfg)
+        if not targets:
+            bind = cfg.get("WEB_BIND", "tailscale")
+            addr = sb.tailscale_ip4() if bind == "tailscale" else bind
+            if addr:
+                targets = {"local": "127.0.0.1" if addr == "0.0.0.0" else addr}
+        rec["dashboards"] = sbuptime.sample(targets, sb.cfg_int(cfg, "WEB_PORT"))
+    except Exception as e:  # noqa: BLE001 - keep the rest of the sample
+        print(f"dashboard checks: {e!r}", file=sys.stderr)
+    public = sbuptime.public_sample(cfg)
+    if public:
+        rec["public"] = public
     hour = int(now // 3600)
     if st.get("hour") and hour > st["hour"]:
         try:
             roll_hour(st["hour"])
         except Exception as e:  # noqa: BLE001 - a roll-up must never stop sampling
             print(f"hourly roll-up: {e!r}", file=sys.stderr)
-    sb.write_json(SAMPLE_STATE, {"total": total, "idle": idle, "hour": hour}, mode=0o600)
     try:   # `box tune` shows why the box last restarted (read once per boot)
         last_boot_info()
     except Exception as e:  # noqa: BLE001 - never stops sampling
         print(f"last boot: {e!r}", file=sys.stderr)
+    try:
+        import sbwarn
+        sbwarn.stuck_sample(sb, now)
+    except Exception as e:  # noqa: BLE001 - never stops sampling
+        print(f"stuck programs: {e!r}", file=sys.stderr)
     with open(METRICS, "a") as f:
         f.write(json.dumps(rec, separators=(",", ":")) + "\n")
+    state = {"total": total, "idle": idle, "hour": hour}
+    if public:
+        state["outage"] = sbuptime.expedite(cfg, public, st.get("outage"), rec["ts"])
+    sb.write_json(SAMPLE_STATE, state, mode=0o600)
     if os.path.getsize(METRICS) > 24 << 20 or now % 86400 < 60:   # trim about once a day
         keep = jsonl(METRICS, now - KEEP)
         tmp = METRICS + ".tmp"
@@ -136,6 +191,10 @@ def cmd_sample(cfg, a):
                 f.write(json.dumps(r, separators=(",", ":")) + "\n")
         os.replace(tmp, METRICS)
     telemetry(cfg)
+    try:
+        sbmail.retry_due(cfg)
+    except Exception as e:  # noqa: BLE001 - mail must not break sampling
+        print(f"alert mail retry: {type(e).__name__}", file=sys.stderr)
 
 
 def telemetry(cfg, verbose=False):
@@ -268,6 +327,12 @@ def unit_value(text, key):
     return ""
 
 
+def own_maintenance():
+    """`box maintenance on` here: a drive may be out, Tailscale off."""
+    import sbrecovery
+    return sbrecovery.own_mark_active(sb.STATE_DIR)
+
+
 def stopped_box_services():
     """`box serve` units (sb-*.service in each account's ~/.config/systemd/user) that systemd gave up on, or that
     can never start because their folder is gone (exit 200/CHDIR: a deleted worktree or /tmp folder).
@@ -312,6 +377,8 @@ def gather(cfg, since):
     now = time.time()
     m = jsonl(METRICS, since)
     g = {"since": since, "now": now, "samples": len(m)}
+    g["dashboards"] = sbuptime.summary(m, since, now)
+    g["public"] = sbuptime.public_summary(cfg, m, since, now)
     g["cpu"] = stats([r.get("cpu") for r in m])
     g["mem"] = stats([r.get("mem") for r in m])
     g["load"] = stats([r.get("load1") for r in m])
@@ -322,6 +389,7 @@ def gather(cfg, since):
     total, free = sb.disk_free("/")
     g["disk_total"], g["disk_free"] = total, free
     g["disk_free_pct"] = 100 * free / total
+    g["disks"] = system_disks()
     if len(m) > 12:
         span = (m[-1]["ts"] - m[0]["ts"]) / 86400
         grew = m[0]["disk_free_b"] - m[-1]["disk_free_b"]
@@ -379,9 +447,39 @@ def gather(cfg, since):
     g["ssh_accepted"] = {u: sorted(ips) for u, ips in acc.items()}
     g["ssh_failed"] = len(re.findall(r"Failed \S+ for|Invalid user|Connection closed by invalid", sshlog))
 
+    try:
+        import sbwarn
+        g["warnings"] = sbwarn.warnings(sb, cfg, now, own_maintenance())
+    except Exception as e:  # noqa: BLE001
+        g["warnings"] = []
+        print(f"early warnings: {e!r}", file=sys.stderr)
     g["events"] = sb_events(since)
     g["issues"] = sb.read_issues(since)
     return g
+
+
+def system_disks():
+    """[{mount, free_pct, files_pct, freed, grew}] of the disk with the system and the one with the homes, when that is
+    another. files_pct: room for more files (None: this filesystem has no such limit)."""
+    kept, grew = sb.read_json(sbreserve.STATE, {}) or {}, sb.read_json(sbreserve.GREW, {}) or {}
+    out, seen = [], set()
+    table = sbreserve.table()
+    for path in ("/", "/home"):
+        try:
+            v, dev = os.statvfs(path), os.stat(path).st_dev
+        except OSError:
+            continue
+        if dev in seen or not v.f_blocks:
+            continue
+        seen.add(dev)
+        point = (sbreserve.mount_of(path, table) or ("/",))[0]
+        r = kept.get(point) or {}
+        since = r.get("freed", 0) if r.get("state") == "freed" else 0
+        g = grew.get(point) or {}
+        out.append({"mount": point, "free_pct": 100 * v.f_bavail / v.f_blocks,
+                    "files_pct": 100 * v.f_favail / v.f_files if v.f_files else None, "freed": since,
+                    "grew": g.get("grew") or [] if since and g.get("ts", 0) >= since else []})
+    return out
 
 
 def smart_status():
@@ -412,7 +510,8 @@ RESTART_WHY = {"watchdog": "it had frozen and the hardware watchdog reset it",
                "panic": "the kernel crashed (panic) and rebooted",
                "unclean": "it went down without shutting down (a freeze the watchdog caught, a power cut or the "
                           "reset button)"}
-REMIND_WEEKLY = ("`box serve` service", "the box restarted by itself")   # alerts that stay true for days
+REMIND_WEEKLY = ("`box serve` service", "the box restarted by itself", "Tailscale sign-in runs out soon",
+                 "isn't mounted", "type a passphrase")   # alerts that stay true for days
 
 
 BACKUP_GRACE_S = 2 * 3600     # on top of the hours between two backups (BACKUP_EVERY_HOURS): two more tries, an hour apart
@@ -461,11 +560,17 @@ def cleanup_problems(now=None):
     nobody notices until the drive is full."""
     now = now or time.time()
     own = sb.read_json(os.path.join(sb.STATE_DIR, "backup.json"), {}) or {}
-    kept = (sb.read_json(os.path.join(sb.STATE_DIR, "backup-serve.json"), {}) or {}).get("machines") or {}
+    server = sb.read_json(os.path.join(sb.STATE_DIR, "backup-serve.json"), {}) or {}
+    kept = server.get("machines") or {}
     since = {"this machine": own.get("prune_failing") if own.get("prune_error") else 0,
              **{n: (m.get("prune") or {}).get("failing") for n, m in kept.items() if m.get("allowed", True)}}
     names = sorted(n for n, t in since.items() if t and now - float(t) > PRUNE_FAILING_S)
-    return [("yellow", f"old backups of {', '.join(names)} can't be cleaned up, so the drive fills up (box tune says why)")] if names else []
+    alerts = [("yellow", f"old backups of {', '.join(names)} can't be cleaned up, so the drive fills up (box tune says why)")] if names else []
+    cap, used = server.get("max_bytes"), server.get("used_bytes")
+    if server.get("on") and cap and used and used >= cap * 0.8:
+        alerts.append(("red" if used >= cap * 0.95 else "yellow",
+                       "the backup storage limit is almost reached (box tune shows the limit and drive space)"))
+    return alerts
 
 
 def backup_failing(st, last_ok, last_try, now, every=1):
@@ -499,14 +604,35 @@ def spare_problems(st, now):
     return out
 
 
+FULL_DISK = "When it is full, T3 can't save messages or start again, and databases and servers stop"
+FILES_LEFT_PCT = 3
+
+
+def disk_problems(cfg, g):
+    crit, low = float(cfg["DISK_CRITICAL_FREE_PCT"]), float(cfg["DISK_LOW_FREE_PCT"])
+    p = []
+    for d in g.get("disks") or [{"mount": "/", "free_pct": g["disk_free_pct"]}]:
+        on, pct = "" if d["mount"] == "/" else f" on {d['mount']}", d["free_pct"]
+        if d.get("freed"):
+            grew = ", ".join(f"{sb.size_text(n)} {what}" for n, what in d.get("grew") or [])
+            p.append(("red", f"disk almost full: {pct:.0f}% free{on}. The space kept back for this was let go at "
+                             f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(d['freed']))}, so everything runs for now. "
+                             + (f"New in the day before: {grew}. " if grew else "") + "If nobody makes room, that runs out "
+                             "too: then T3 can't save messages or start again, and databases and servers stop"))
+        elif pct < crit:
+            p.append(("red", f"disk almost full: {pct:.0f}% free{on}. {FULL_DISK}"))
+        elif pct < low:
+            p.append(("yellow", f"disk getting full: {pct:.0f}% free{on}"))
+        if d.get("files_pct") is not None and d["files_pct"] < FILES_LEFT_PCT:
+            p.append(("red", f"disk almost full: no room for many more files{on}, however small (it can hold only so many). "
+                             f"{FULL_DISK}. Old node_modules folders hold the most"))
+    return p
+
+
 def problems(cfg, g, findings):
     """(level, message) list; level 'red' or 'yellow'."""
-    p = []
-    crit, low = float(cfg["DISK_CRITICAL_FREE_PCT"]), float(cfg["DISK_LOW_FREE_PCT"])
-    if g["disk_free_pct"] < crit:
-        p.append(("red", f"disk almost full: {g['disk_free_pct']:.0f}% free"))
-    elif g["disk_free_pct"] < low:
-        p.append(("yellow", f"disk getting full: {g['disk_free_pct']:.0f}% free"))
+    p = disk_problems(cfg, g)
+    p += sbuptime.public_problems(g.get("public", {}))
     if g.get("disk_per_day") and g["disk_per_day"] > 0:
         days = g["disk_free"] / g["disk_per_day"]
         if days < 30:
@@ -518,11 +644,15 @@ def problems(cfg, g, findings):
     if others:
         p.append(("yellow", "failed services: " + ", ".join(others[:6])))
     p += spare_problems(sb.read_json(NET_GUARD, {}) or {}, time.time())
+    p += g.get("warnings") or []   # lib/sbwarn.py
     for x in g.get("stopped_services") or []:
         # one message per service: the hourly alert sends each once, then reminds weekly while it stays down
         p.append(("red", f"{x['user']}'s `box serve` service {x['name']} is down and won't restart: {x['why']}"
                          + (" (fix: `box serve rm` it, then `box serve add` it again from a lasting folder)"
                             if x.get("folder_gone") else " (`box serve logs " + x["name"] + "` says why)")))
+    for name, r in sorted(((sb.read_json(sb.T3_STATE, {}) or {}).get("accounts") or {}).items()):
+        if r.get("lost"):
+            p.append(("red", f"T3 of {name} has lost its threads: {r['lost']}"))
     p += backup_problems(cfg, up_days=g.get("uptime_days", 1)) + cleanup_problems()
     up = sb.read_json(os.path.join(sb.STATE_DIR, "update.json"), {}) or {}
     if up.get("state") in ("failed", "rolled_back") and time.time() - float(up.get("finished") or 0) < 2 * 86400:
@@ -635,6 +765,8 @@ def build_report(cfg, g, findings, new_ids, resolved):
                g["last_boot"].get("reason"), RESTART_WHY.get(g["last_boot"].get("reason"), "?")))
           if g.get("last_boot") else "",
           f"Out-of-memory kills: {', '.join(g['oom'][:10]) or 'none'}"]
+    up += list(sbuptime.lines(g.get("dashboards", {})))
+    up += list(sbuptime.public_lines(g.get("public", {})))
     up += [f"  {l}" for l in g["disk_errors"][:5]]
     if (g.get("last_boot") or {}).get("reason") in RESTART_WHY:
         up += ["Last log lines before that restart:"] + [f"  {l}" for l in prev_boot_tail()]
@@ -727,7 +859,7 @@ def plain(subject):
 def deliver(cfg, subject, text, page=None, level="normal", summary="", kind="routine", about=""):
     """Send a report or alert where the owner will see it, and never fail because email isn't set up:
       1. email, when MAIL_TO/SMTP are configured (and sending works)
-      2. otherwise the owner account's inbox (box msg; the Telegram bot pushes it when they linked Telegram), as a message
+      2. for emergencies or email failure, the owner account's inbox (box msg; the Telegram bot pushes it when they linked Telegram), as a message
          from the box itself
       3. otherwise (no owner account, or the inbox refused) only the log (this unit's journal)
     about: the alert this is about, for a message in everyday words (close_messages goes by it).
@@ -738,13 +870,15 @@ def deliver(cfg, subject, text, page=None, level="normal", summary="", kind="rou
     why = "email isn't set up (MAIL_TO, SMTP_HOST and the SMTP password in sharedbox.conf)"
     if sbmail.configured(cfg):
         try:
-            sbmail.send(cfg, subject, text, page)
+            sbmail.send(cfg, subject, text, page, retry=kind == "emergency")
             print(f"sent: {subject}")
-            return "email"
+            if kind != "emergency":
+                return "email"
+            why = ""
         except sbmail.MailNotConfigured as e:
             why = f"email isn't set up: {e}"
         except Exception as e:  # noqa: BLE001 - SMTP trouble: still get the report to the owner
-            why = f"email failed: {str(e)[:200]}"
+            why = f"email failed: {type(e).__name__}"
     owner = sb.owner_account(cfg)
     where = "log"
     if owner:
@@ -754,14 +888,16 @@ def deliver(cfg, subject, text, page=None, level="normal", summary="", kind="rou
             body = text if len(text) <= sbmsg.TEXT_MAX else text[:sbmsg.TEXT_MAX - 40] + "\n... (cut; full text in the log)"
             if about:
                 sbmsg.deliver_system(owner.pw_name, subject, {"context": text, "via": "sharedbox-health", "alert": about}, level)
-                return "inbox"
+                return "email" if not why else "inbox"
             sbmsg.deliver_system(owner.pw_name, f"{host}: {plain(subject)}", {
-                "context": (summary or plain(subject))[:1500] + f"\n\nSent to the inbox because {why}.",
+                "context": (summary or plain(subject))[:1500] + (f"\n\nSent to the inbox because {why}." if why else ""),
                 "report": body, "via": "sharedbox-health",
                 "full_report": "sudo sharedbox-health report (or journalctl -u sharedbox-health-report)"}, level)
             where = "inbox"
         except Exception as e:  # noqa: BLE001 - fall through to the log
             print(f"inbox delivery failed: {e!r}", file=sys.stderr)
+    if not why:
+        return "email"
     told = f"delivered to {owner.pw_name}'s inbox" if where == "inbox" else "written to the log only"
     print(f"{told} ({why}): {subject}\n\n{text}")
     return where
@@ -945,7 +1081,8 @@ REPORT = re.compile(r"weekly health:|daily digest:")   # messages that ask nothi
 
 
 ALONE = 2 * 3600         # nobody read this machine's list for this long: no agent can start, so this check tells the owner
-AGENT_TOO = re.compile(r"disk getting full|a spare Wi-Fi adapter is down|coding agent|no metrics recorded")
+AGENT_TOO = re.compile(r"disk getting full|a spare Wi-Fi adapter is down|coding agent|no metrics recorded|"
+                       r"the memory ran out again and again|T3 Connect is set up but")
 
 
 def for_agent(cfg, g, urgent, probs):
@@ -1047,7 +1184,8 @@ def note_problems(cfg, alerts, g, now, findings=()):
     for m in alerts:
         kind = (sbproblems.classify(m, me, "") or {}).get("kind", "")
         kind = "break-in" if m.startswith("signs of a break-in: ") else kind
-        if kind not in sbproblems.URGENT or not (sb.EMERGENCY_RE.search(m) or kind in ("break-in", "domain")):
+        if kind not in sbproblems.PERSON and (
+                kind not in sbproblems.URGENT or not (sb.EMERGENCY_RE.search(m) or kind in ("break-in", "domain"))):
             continue
         t = told.setdefault(alert_key(m), {"sent": 0, "first": int(now)})
         t["seen"] = int(now)
@@ -1056,7 +1194,7 @@ def note_problems(cfg, alerts, g, now, findings=()):
             t["sent"] = int(now)
             fresh.append((m, kind, t["first"]))
     for m, kind, first in fresh:   # one message each: every one has its own next step
-        title, text = sbproblems.plain(kind, me, "none")
+        title, text = sbproblems.plain(kind, me, "none", *tailscale_links(kind))
         key = sbproblems.key_of("break-in", me, next(f["id"].split(":")[0] for f in findings if f["title"] == m.partition(": ")[2])) \
             if kind == "break-in" else sbproblems.classify(m, me, "")["key"]
         if sbproblems.asked(key, now, first):   # the agent's own question about it is with the owner already
@@ -1073,6 +1211,15 @@ def note_problems(cfg, alerts, g, now, findings=()):
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if own:
         close_messages(own.pw_name, {alert_key(m) for m in alerts} | set(told))
+
+
+def tailscale_links(kind):
+    """What sbproblems.plain needs for a message about this machine's Tailscale sign-in."""
+    import sbproblems
+    if kind not in sbproblems.PERSON:
+        return "", False
+    import sbwarn
+    return sbwarn.sign_in_link(), sbwarn.own_server(sbwarn.tailscale_api("prefs"))
 
 
 def tell_main(cfg, title, text, aid, key, kind="health"):
@@ -1168,6 +1315,7 @@ def main():
     s = p.add_subparsers(dest="cmd", required=True)
     s.add_parser("sample").set_defaults(fn=cmd_sample)
     s.add_parser("telemetry").set_defaults(fn=cmd_telemetry)
+    s.add_parser("freed").set_defaults(fn=cmd_freed)
     x = s.add_parser("report"); x.add_argument("--send", action="store_true"); x.set_defaults(fn=cmd_report)
     x = s.add_parser("check"); x.add_argument("--send", action="store_true"); x.set_defaults(fn=cmd_check)
     x = s.add_parser("audit"); x.add_argument("--quick", action="store_true"); x.set_defaults(fn=cmd_audit)

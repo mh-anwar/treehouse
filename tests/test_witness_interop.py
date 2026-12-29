@@ -54,7 +54,7 @@ class Machines(unittest.TestCase):
         self.keys = {}
         for n in ("birchbox", "oakbox", "elmbox"):
             self.keygen(n)
-            self.keys[n] = sbfed.key_id(sbfed.clean_key(open(self.path(n) + ".pub").read()))
+            self.keys[n] = sbfed.key_id(sbfed.clean_key(Path(self.path(n) + ".pub").read_text()))
         self.signers = os.path.join(self.d, "witness_signers")
         self.url = self.start()
 
@@ -74,7 +74,7 @@ class Machines(unittest.TestCase):
 
     def register(self, names=("birchbox", "oakbox"), me="birchbox", **kw):
         return w.setup(self.url, me, {n: self.keys[n] for n in names}, "boot1", self.path(me), signers=self.signers,
-                       token=kw.get("token", self.token), wait=0, sleep=lambda s: None)
+                       token=kw.get("token", self.token), wait_s=kw.get("wait_s"), wait=0, sleep=lambda s: None)
 
     def node(self, name, boot="boot1"):
         return sbsuccessor.NodeState(name, boot, 0.0)
@@ -119,6 +119,50 @@ class Machines(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no trusted"):
             self.sender("oakbox")("/view", {})
 
+    def test_signed_grant_is_good_only_for_its_request_sender_path_and_boot(self):
+        self.register()
+        send = self.sender("birchbox")
+        node = self.node("birchbox")
+        node.sync_view(send("/view", {}), 0)
+        original, replies = w.fetch, []
+
+        def remember(*args):
+            result = original(*args)
+            replies.append(result)
+            return result
+
+        with mock.patch.object(w, "fetch", side_effect=remember):
+            self.assertTrue(w.renew(node, send, lambda: 1)[1]["ok"])
+        grant = replies[-1]
+        binding = json.loads(grant["doc"])["binding"]
+        with mock.patch.object(w, "fetch", return_value=grant):
+            with self.assertRaisesRegex(ValueError, "does not match"):
+                send("/renew", {"epoch": 1, "boot_id": node.boot_id})
+            # Even a repeated request ID cannot bind another boot, sender or operation.
+            with mock.patch.object(w.secrets, "token_hex", return_value=binding["id"]):
+                for name, path, boot in [("birchbox", "/renew", "newboot"), ("oakbox", "/renew", node.boot_id),
+                                         ("birchbox", "/view", node.boot_id)]:
+                    with self.assertRaisesRegex(ValueError, "does not match"):
+                        self.sender(name)(path, {"epoch": 1, "boot_id": boot})
+
+    def test_wrong_endpoint_and_unbound_clients_cannot_mutate_authority(self):
+        self.register()
+        send = self.sender("birchbox")
+        sender = w.member_id(self.keys["birchbox"])
+        before = send("/view", {})
+        request = {"epoch": 1, "boot_id": "newboot"}
+        for extra in [{}, {"binding": {"sender": sender, "boot": "newboot", "path": "/view", "id": "a" * 64}}]:
+            doc = sbfed.wire(dict(request, **extra), self.path("birchbox"), namespace=w.NAMESPACE)
+            with self.assertRaises(urllib.error.HTTPError) as error:
+                w.fetch(self.url, "/renew", json.dumps({"sender": sender, **doc}).encode())
+            self.assertEqual(error.exception.code, 400)
+            error.exception.close()
+        self.assertEqual(send("/view", {}), before)
+        denied = send("/renew", request)
+        self.assertFalse(denied["ok"])
+        self.assertEqual(send("/view", {})["counter"], before["counter"])
+        self.assertTrue(send("/renew", dict(request, ack_token=denied["challenge"]))["ok"])
+
     def test_a_lost_reply_does_not_lock_the_main_machine_out(self):
         self.register()
         n, send = self.node("birchbox"), self.sender("birchbox")
@@ -130,6 +174,18 @@ class Machines(unittest.TestCase):
         self.assertEqual(send("/view", {})["counter"], before)      # asking alone renews nothing
         self.assertTrue(w.renew(n, send, lambda: 2)[1]["ok"])
         self.assertEqual(send("/view", {})["counter"], before + 1)
+
+    def test_wait_is_shared_and_survives_membership_changes(self):
+        self.register(wait_s=900)
+        node, send = self.node("oakbox"), self.sender("oakbox")
+        node.sync_view(send("/view", {}), 700)
+        self.assertEqual(node.wait_s, 900)
+        self.register()  # older machine updating the member list
+        self.assertEqual(send("/view", {})["wait_s"], 900)
+        self.assertFalse(node.candidate_ready(1301))
+        self.assertTrue(node.candidate_ready(1600))
+        self.register(wait_s=500)
+        self.assertEqual(send("/view", {})["wait_s"], 600)
 
     def test_watching(self):
         self.register()
@@ -160,11 +216,59 @@ class Standalone(Machines):
         self.allowed = os.path.join(self.d, "allowed")
         for n in ("birchbox", "oakbox"):
             self.add_signer(n)
+        self.witness = mod
+        return self.listen()
+
+    def listen(self):
+        mod = self.witness
         srv = ThreadingHTTPServer(("127.0.0.1", 0), mod.make_handler(mod.WitnessServer(self.path("state.json"), self.allowed, self.path("witness"))))
+        self.server = srv
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
         return f"http://127.0.0.1:{srv.server_address[1]}"
+
+    def test_outage_fences_the_writer_and_restart_requires_a_new_full_wait(self):
+        # Real signed HTTP, durable state and dropped connections, with only the elapsed time accelerated.
+        now = [1000.0]
+        self.witness.boottime = lambda: now[0]
+        self.register()
+        main, standby = self.node("birchbox"), self.node("oakbox")
+        send, receive = self.sender(main.name), self.sender(standby.name)
+        main.sync_view(send("/view", {}), now[0])
+        sent, grant = w.renew(main, send, lambda: now[0])
+        self.assertTrue(main.on_witness_grant_or_renew(sent, grant, now[0]))
+        view = receive("/view", {})
+        standby.sync_view(view, now[0])
+        self.server.shutdown()
+        self.server.server_close()
+        now[0] += main.permit_s
+        with self.assertRaises(urllib.error.URLError):
+            w.renew(main, send, lambda: now[0])
+        self.assertTrue(main.must_fence(now[0]))
+        now[0] += standby.wait_s
+        self.assertTrue(standby.candidate_ready(now[0]))
+        self.assertFalse(standby.is_active(now[0]))
+
+        def take():
+            return receive("/takeover", {"expected_epoch": view["epoch"], "expected_counter": view["counter"],
+                                         "boot_id": standby.boot_id, "observed_wait_s": standby.observed_wait(now[0])})
+
+        with self.assertRaises(urllib.error.URLError):
+            take()
+        self.url = self.listen()
+        now[0] += standby.wait_s - 1
+        self.assertFalse(take()["ok"])
+        now[0] += 1
+        granted = take()
+        self.assertTrue(granted["ok"])
+        self.assertTrue(standby.on_witness_grant_or_renew(now[0], granted, now[0]))
+        self.assertTrue(standby.is_active(now[0]))
+        _, refused = w.renew(main, send, lambda: now[0])
+        self.assertFalse(refused["ok"])
+        main.sync_view(refused, now[0])
+        self.assertEqual(main.main, standby.name)
+        self.assertTrue(main.must_fence(now[0]))
 
     def add_signer(self, name):
         with open(self.allowed, "a") as f:

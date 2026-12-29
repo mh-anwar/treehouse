@@ -4,6 +4,7 @@ group for that provider, and `box login KEY --share-with` moves a machine betwee
     python3 -m unittest tests.test_account_groups -v"""
 
 import argparse
+import base64
 import io
 import json
 import os
@@ -29,8 +30,9 @@ OLD = "sk-ant-oat01-" + "b" * 40
 
 
 def codex(rt, refreshed):
+    payload = base64.urlsafe_b64encode(json.dumps({"sub": "member"}).encode()).decode()
     return json.dumps({"auth_mode": "chatgpt", "OPENAI_API_KEY": None, "last_refresh": refreshed,
-                       "tokens": {"id_token": "x", "access_token": "y", "refresh_token": rt, "account_id": "acc"}})
+                       "tokens": {"id_token": "test." + payload + ".fixture", "access_token": "y", "refresh_token": rt, "account_id": "acc"}})
 
 
 class Fleet:
@@ -105,10 +107,86 @@ class AccountGroups(unittest.TestCase):
     def write(self, key, text, age):
         box.account_write(key, text, age)
 
-    def test_defaults_claude_shared_others_own(self):
-        self.assertEqual(box.account_group("claude"), "")
-        self.assertEqual(box.account_group("codex"), "birchbox")
+    def test_peer_rejection_beats_timestamp_and_is_reported_without_tool_output(self):
+        with mock.patch.object(box, "fed_peers", return_value={"oakbox": ""}), \
+                mock.patch.object(box, "peer_accounts", return_value={"codex": {"age": 100, "state": "rejected"}}), \
+                mock.patch.object(box, "fed_remote_json", return_value={"state": "rejected", "error": "private"}), \
+                mock.patch.object(box, "fed_peer_note") as note:
+            self.assertFalse(box.account_groups("codex")["oakbox"]["signed_in"])
+            row = box.portal_peer_login("codex", check=True, box="oakbox")["boxes"][0]
+            self.assertNotIn("private", str(row))
+            self.assertIn("box login codex --on oakbox", row["error"])
+            note.assert_called_once_with("oakbox", "codex", False)
+
+    def test_new_machine_only_shares_claude_by_default(self):
+        self.write("codex", codex("rt-1", "2026-01-01T00:00:00Z"), 1000)
+        self.write("claude", TOK, 2000)
+        self.write("antigravity", json.dumps({"token": {"refresh_token": "google"}}), 2000)
+        f = self.fleet(oakbox={k: acct() for k in box.ACCOUNT_FILES})
+        box.account_push(["oakbox"])
+        for key in box.ACCOUNT_FILES:
+            self.assertEqual(box.account_group(key), "" if key == "claude" else "birchbox")
+            self.assertEqual(f.m["oakbox"][key]["text"], box.account_read(key) if key == "claude" else None)
+
+    def test_upgrade_keeps_legacy_and_explicit_groups_and_rejects_unreadable_choices(self):
+        os.makedirs(os.path.dirname(box.ACCOUNTS_CONF), exist_ok=True)
+        open(box.CLAUDE_OWN, "w").close()
+        box.sb.write_json(box.ACCOUNTS_CONF, {"groups": {"codex": "work"}})
+        self.assertEqual(box.account_group("claude"), "birchbox")
+        self.assertEqual(box.account_group("codex"), "work")
         self.assertEqual(box.account_group("antigravity"), "birchbox")
+        with open(box.ACCOUNTS_CONF, "w") as f:
+            f.write("{")
+        self.assertTrue(all(box.account_group(k) for k in box.ACCOUNT_FILES))
+
+    def test_upgrade_keeps_distinct_accounts_and_accepts_newer_rotations(self):
+        old = codex("rt-1", "2026-01-01T00:00:00Z")
+        self.write("codex", old, 2000)
+        age = box.account_age("codex")
+        new = codex("rt-2", "2026-01-01T03:00:00+02:00")
+        req = {"key": "codex", "age": age + 3600, "group": "birchbox", "text": new}
+        self.assertTrue(box.account_put(dict(req, text=new.replace('"acc"', '"other"')))["kept"])
+        self.assertEqual(box.account_read("codex"), old)
+        with mock.patch.object(box, "_jwt_claims", return_value={}):
+            self.assertTrue(box.account_put(req)["different_account"])
+        self.assertEqual(box.account_put(req), {"ok": True})
+        self.assertEqual(box.account_age("codex"), age + 3600)
+        self.assertTrue(box.account_put(dict(req, text=old, age=age))["kept"])
+        self.assertTrue(box.account_put(dict(req, text=old, age=age + 7200))["kept"])
+        self.assertEqual(box.account_read("codex"), new)
+
+    def test_rotation_during_inbound_copy_wins_without_leaving_an_extra_file(self):
+        self.write("codex", codex("rt-1", "2026-01-01T00:00:00Z"), 1000)
+        expected = box.file_version(box.CODEX_AUTH)
+        new = codex("rt-3", "2026-01-03T00:00:00Z")
+        self.write("codex", new, 3000)
+        folder = os.path.dirname(box.CODEX_AUTH)
+        before = os.listdir(folder)
+        self.assertFalse(box.account_write("codex", codex("rt-2", "2026-01-02T00:00:00Z"), 2000, expected))
+        self.assertEqual(box.account_read("codex"), new)
+        self.assertEqual(os.listdir(folder), before)
+
+    def test_no_stale_or_rotated_credential_sent_after_ssh_lookup(self):
+        self.write("codex", codex("rt-1", "2026-01-01T00:00:00Z"), 1000)
+        def rotate(peer):
+            self.write("codex", codex("rt-2", "2026-01-02T00:00:00Z"), 2000)
+            return {"codex": acct("birchbox")}
+        with mock.patch.object(box, "peer_accounts", side_effect=rotate), mock.patch.object(box, "fed_remote_json") as send:
+            box.account_push(["oakbox"])
+            send.assert_not_called()
+        box.set_account_group("codex", "work")
+        f = self.fleet(oakbox={"codex": acct("work")})
+        box.account_push(["oakbox"])
+        self.assertIsNone(f.m["oakbox"]["codex"]["text"])
+
+    def test_targeted_claude_login_is_private_and_logout_blocks_copies(self):
+        f = self.fleet(oakbox={"claude": acct()})
+        box.portal_peer_login("claude", box="oakbox")
+        self.assertEqual(f.calls, [("oakbox", "box _portal login-start claude local")])
+        for k in ("codex", "antigravity"):
+            box.portal_logout(k)
+            self.assertTrue(box.account_group(k))
+            self.assertTrue(box.account_put({"key": k, "age": 1000, "group": "", "text": ""})["kept"])
 
     def test_claude_push_only_within_the_group(self):
         self.write("claude", TOK, 2000)
@@ -128,7 +206,7 @@ class AccountGroups(unittest.TestCase):
         self.write("codex", codex("rt-1", "2026-12-01T00:00:00Z"), 5)
         f = self.fleet(oakbox={"codex": acct("oakbox", 0)},
                        elmbox={"codex": acct("elmbox", 1_800_000_000, codex("rt-e", "2027-01-15T00:00:00Z"))})
-        # by default nothing is copied: every machine has its own ChatGPT account
+        # both peers explicitly use private accounts
         box.account_push(sorted(f.m))
         self.assertIsNone(f.m["oakbox"]["codex"]["text"])
         # oakbox uses the same subscription as this machine: our sign-in goes there at once

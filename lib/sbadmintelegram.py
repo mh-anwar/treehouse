@@ -148,11 +148,13 @@ def needs_pin(cfg, user):
     return user in sb.admin_users(cfg) or bool(owner) and owner.pw_name == user or user not in sb.friend_users()
 
 
-def telegram_gate(cfg, user):
+def telegram_gate(cfg, user, session, waiting=False):
     """The bot checks this before it asks; here once more, right before something runs as that person. "" = go on."""
     link = tg_store().get("links").get(user)
-    if not link or user not in sbmsg.recipients(sb, cfg):
+    if not link or link["session"] != session or user not in sbmsg.recipients(sb, cfg):
         return "That isn't available for your account."
+    if waiting:
+        return ""  # observation only, delivery still checks the PIN
     return "Your agent is locked here. Send me a message to unlock it." if sbtgchat.gate(
         tg_store(), user, link.get("chat"), needs_pin(cfg, user), time.time()) else ""
 
@@ -166,7 +168,7 @@ def chat_here(cfg, user, text):
     try:
         req = json.loads(text)
         waits = req.get("op") == "wait"  # shows nothing yet: the bot holds the answer back while the chat is locked
-        why = "" if waits and user in sbmsg.recipients(sb, cfg) else telegram_gate(cfg, user)
+        why = telegram_gate(cfg, user, req.pop("session", None), waiting=waits)
         if why:
             return {"ok": False, "error": why}
         pw, owner = pwd.getpwnam(user), sb.owner_account(cfg)
@@ -185,12 +187,12 @@ def chat_here(cfg, user, text):
 
 
 def cmd_telegram_phone(cfg, a):
-    print(json.dumps(phone_code_here(cfg, a.name)))
+    print(json.dumps(phone_code_here(cfg, a.name, sys.stdin.read(128))))
 
 
-def phone_code_here(cfg, user):
+def phone_code_here(cfg, user, session):
     """`box t3 phone --json` run as that person."""
-    why = telegram_gate(cfg, user)
+    why = telegram_gate(cfg, user, session)
     if why:
         return {"error": why}
     try:
@@ -219,7 +221,7 @@ def cmd_telegram_bot(cfg, a):
     def deliver(user, req):
         return handle_msg(user, req, set(members()))
     bot = sbtelegram.Bot(sb, cfg, tg_store(), api, members, deliver, strict=lambda user: needs_pin(cfg, user),
-                         phone=lambda user: outside(cfg, "telegram-phone", user),
+                         phone=lambda user, session: outside(cfg, "telegram-phone", user, session),
                          ask=lambda user, req: outside(cfg, "telegram-chat", user, json.dumps(req), CHAT_S))
     sbtelegram.run(bot, api, sbtelegram.bot_info_path(sb), log=lambda m: print(m, flush=True))
 

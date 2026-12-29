@@ -734,14 +734,23 @@ def cmd_boxes_setup(sb, cfg, user, home, box_bin):
             print(f"  {k} isn't logged in there yet: box boxes login {k} --on {name}")
 
 
-def add_parsers(s, sb, cfg, user, home, box_bin, main_fn=None, roles_fn=None, record_fn=None):
+JOIN_OPS = ("add", "joining", "cancel", "remove", "check", "follow", "owner-ssh", "join")     # sbboxmachines.machines_join
+
+
+def add_parsers(s, sb, cfg, user, home, box_bin, main_fn=None, roles_fn=None, record_fn=None, join_fn=None):
     """The argparse hook lib/box calls: `box boxes` and `box run`. main_fn: `box machines main NAME` (the owner moves
     the main role); roles_fn: the owner account's line about which machine is the main one, after the status."""
     x = s.add_parser("boxes", aliases=["machines"],
                      help="load on each linked machine and the best place for heavy work (also: box machines; "
-                          "owner: main NAME makes NAME the main machine)")
-    x.add_argument("op", nargs="?", default="status", choices=["status", "setup", "login", "main", "record"])
-    x.add_argument("key", nargs="?", help="login: claude | codex | gh; main: the machine; record: a machine (box record)")
+                          "owner: add NAME links a new machine, remove NAME, joining, check; main NAME makes NAME the main machine)")
+    x.add_argument("op", nargs="?", default="status", choices=["status", "setup", "login", "main", "record", *JOIN_OPS])
+    x.add_argument("key", nargs="?", help="login: claude | codex | gh; main: the machine; record: a machine (box record); "
+                                          "add, joining, cancel, remove, check, follow, owner-ssh: the machine")
+    x.add_argument("state", nargs="?", help="owner-ssh: on | off")
+    x.add_argument("--hours", type=float, help="add: how long the code works (4; at most 72)")
+    x.add_argument("--replace", action="store_true", help="add: a machine of that name is linked already and was set up anew")
+    x.add_argument("--owner-ssh", action="store_true", help="add: your own account may sign in from it on the other machines")
+    x.add_argument("--follow", action="store_true", help="add, joining NAME: say each step until it has joined")
     x.add_argument("--yes", action="store_true", help="main: only after the person said yes")
     x.add_argument("--force", action="store_true", help="main: even if the two machines run different versions; with main NAME --abandon: the new machine "
                         "is gone for good (it is still asked; if it took over, this machine steps down then)")
@@ -759,6 +768,8 @@ def add_parsers(s, sb, cfg, user, home, box_bin, main_fn=None, roles_fn=None, re
             return cmd_boxes_setup(sb, cfg, user, home, box_bin)
         if a.op == "main":
             return main_fn(a) if main_fn else sys.exit("box machines main: not available here")
+        if a.op in JOIN_OPS:
+            return join_fn(a) if join_fn else sys.exit(f"box machines {a.op}: not available here")
         if a.op == "record":  # = box record NAME
             a.name = a.key
             return record_fn(a) if record_fn else sys.exit("box machines record: not available here")

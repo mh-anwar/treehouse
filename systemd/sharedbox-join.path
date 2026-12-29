@@ -1,0 +1,8 @@
+[Unit]
+Description=sharedbox: a code for joining the other machines is here
+
+[Path]
+PathExists=/etc/sharedbox/fed/join.json
+
+[Install]
+WantedBy=multi-user.target

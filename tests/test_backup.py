@@ -458,6 +458,62 @@ class Serve(Base):
         self.assertEqual(bk.read_env(os.path.join(bk.SERVE_ETC, "env"))["BACKUP_SERVE_MAX_BYTES"], str(200 << 30))
         self.assertIn(["restart", bk.SERVE_UNIT], self.systemctl())
 
+    def test_idle_check_defers_for_locks_clients_and_unreadable_socket_table(self):
+        locks = os.path.join(self.dir, "oakbox", "locks")
+        os.makedirs(locks)
+        tcp = os.path.join(self.d, "tcp")
+        self.assertFalse(bk.serve_idle(self.dir, 8484, tcp))
+        listener = "header\n0: 02004064:2124 00000000:0000 0A 00000000:00000000\n"
+        bk.write_if_changed(tcp, listener)
+        self.assertTrue(bk.serve_idle(self.dir, 8484, tcp))
+        bk.write_if_changed(os.path.join(locks, "held"), "")
+        self.assertFalse(bk.serve_idle(self.dir, 8484, tcp))
+        os.unlink(os.path.join(locks, "held"))
+        bk.write_if_changed(tcp, listener + "1: 02004064:2124 03004064:4567 01 00000000:00000000\n")
+        self.assertFalse(bk.serve_idle(self.dir, 8484, tcp))
+
+    def test_timer_grows_automatic_limit_only_when_idle_and_rolls_back_on_failure(self):
+        g = 1 << 30
+        bk.save_serve_state({"auto_max_dir": self.dir, "auto_max": 450*g})
+        bk.serve_apply(self.run)
+        self.run.calls.clear()
+        env = os.path.join(bk.SERVE_ETC, "env")
+        original = rd(env)
+        check = mock.Mock(action="check")
+        with mock.patch.object(bk, "folder_bytes", return_value=400*g), mock.patch.object(bk, "serve_idle") as idle:
+            bk.serve_status(True, self.run)  # a status read must not apply a limit
+            idle.assert_not_called()
+            self.conf(BACKUP_SERVE_MAX_GB="450")
+            self.assertEqual(bk.cmd_serve(check, self.run), 0)
+            idle.assert_not_called()
+            self.conf(BACKUP_SERVE_MAX_GB="")
+            idle.side_effect = [False, True, False]  # active initially, then a client arrives during the recount
+            for _ in range(2):
+                self.assertEqual(bk.cmd_serve(check, self.run), 0)
+            self.assertNotIn(["try-restart", bk.SERVE_UNIT], self.systemctl())
+            self.assertEqual(rd(env), original)
+            idle.side_effect = None
+            idle.return_value = True
+
+            def failed(cmd, **kw):
+                if cmd[1] == "try-restart":
+                    return subprocess.CompletedProcess(cmd, 1)
+                return self.run(cmd, **kw)
+
+            self.assertEqual(bk.cmd_serve(check, failed), 1)
+            self.assertEqual(rd(env), original)
+            self.assertEqual(bk.serve_state()["max_bytes"], 450*g)
+            for _ in range(2):
+                self.assertEqual(bk.cmd_serve(check, self.run), 0)
+            self.assertEqual(self.systemctl().count(["try-restart", bk.SERVE_UNIT]), 1)
+            self.assertEqual(bk.read_env(env)["BACKUP_SERVE_MAX_BYTES"], str(600*g))
+            self.assertEqual(bk.serve_state()["max_bytes"], 600*g)
+            self.assertEqual(bk.serve_max_bytes(self.dir), 600*g)
+            self.assertIn("backup_limit_grown", self.events)
+            bk.serve_apply(self.run)
+            self.assertEqual(self.systemctl().count(["try-restart", bk.SERVE_UNIT]), 1)
+            self.assertEqual(bk.serve_state()["max_bytes"], 600*g)
+
     def test_needs_tailscale_and_never_listens_elsewhere(self):
         sb.tailscale_ip4 = lambda: None
         with self.assertRaises(ValueError):
@@ -1152,6 +1208,12 @@ class ServeFolderTakeover(Base):
             self.assertIn("inside each other", json.loads(rd(bk.STATE))["error"])
         self.assertFalse([c for c in self.run.calls if c[0] != "systemctl"])
 
+    def test_quota_growth_keeps_room_for_local_backups_and_the_drive_reserve(self):
+        g = 1 << 30
+        self.assertEqual(bk.grow_limit(450*g, 450*g, 400*g, 1000*g), 600*g)
+        self.assertEqual(bk.grow_limit(450*g, 450*g, 100*g, 1000*g), 450*g)
+        self.assertEqual(bk.grow_limit(450*g, 200*g, 700*g, 1000*g), 450*g)
+
     def test_quota_is_90_percent_of_the_smaller_of_half_the_drive_and_free(self):
         class V:
             f_frsize, f_blocks = 1, 1000 << 30
@@ -1289,8 +1351,8 @@ class ServeFolderAndUnits(unittest.TestCase):
         unit = rd(os.path.join(ROOT, "systemd", "sharedbox-backup-check.service"))
         self.assertIn("OnCalendar=*:0/10", timer)
         self.assertIn("ExecStart=/usr/lib/sharedbox/sharedbox-backup serve check", unit)
-        for line in ("ProtectSystem=strict", "ReadWritePaths=/var/lib/sharedbox", "CapabilityBoundingSet=CAP_DAC_READ_SEARCH",
-                     "RestrictAddressFamilies=AF_UNIX"):
+        for line in ("ProtectSystem=strict", "ReadWritePaths=/var/lib/sharedbox -/etc/sharedbox/backup-serve",
+                     "CapabilityBoundingSet=CAP_DAC_READ_SEARCH", "RestrictAddressFamilies=AF_UNIX"):
             self.assertIn(line, unit)
         self.assertIn("sharedbox-backup-check.timer", rd(os.path.join(ROOT, "install.sh")))
 
@@ -1523,6 +1585,13 @@ class ForgetRequestSize(unittest.TestCase):
 
 
 class BackupAlert(unittest.TestCase):
+    def test_keeper_warns_before_its_limit_stops_backups(self):
+        health = load("sbhealth_keeper", os.path.join(LIB, "sharedbox-health"))
+        with tempfile.TemporaryDirectory() as d, unittest.mock.patch.object(sb, "STATE_DIR", d):
+            for used, expected in ((79, []), (80, ["yellow"]), (95, ["red"])):
+                sb.write_json(os.path.join(d, "backup-serve.json"), {"on": True, "used_bytes": used, "max_bytes": 100})
+                self.assertEqual([level for level, _ in health.cleanup_problems()], expected)
+
     def test_failing_backups_raise_a_red_alert_with_a_stable_text(self):
         health = load("sbhealth_backup", os.path.join(LIB, "sharedbox-health"))
         d = tempfile.mkdtemp()

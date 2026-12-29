@@ -21,9 +21,10 @@ class Picked(unittest.TestCase):
         everything = [*vm.EVAL, *vm.TESTS]
         for paths, want in (
                 (["README.md", "docs/nixos.md", "tests/test_web_tabs.py", "lib/sbwebpages.py"], []),
-                (["lib/sbbackupauto.py"], ["vm-backup"]),
+                (["lib/sbbackupauto.py"], ["vm-backup", "vm-drives"]),
+                (["lib/sbt3standby.py", "lib/sbuptime.py"], ["vm-joining", "vm-standby"]),
                 (["lib/sbnixremote.py", "docs/nixos.md"], ["vm-builders"]),
-                (["lib/sbfed.py"], ["vm-builders", "vm-backup", "vm-emergency"]),
+                (["lib/sbfed.py"], ["vm-builders", "vm-backup", "vm-emergency", "vm-full-disk", "vm-drives", "vm-joining"]),
                 (["nix/tests/default.nix"], vm.EVAL),
                 (["nix/parts/something-new.nix"], everything), (["flake.lock"], everything)):
             self.assertEqual(vm.needed(paths), want, paths)
@@ -58,7 +59,7 @@ class Nightly(unittest.TestCase):
             sh.assert_not_called()
         with open(os.path.join(ROOT, ".github", "workflows", "nightly.yml")) as f:
             text = f.read()
-        self.assertRegex(text, r"needs: \[ plan, test \]")
+        self.assertRegex(text, r"needs: \[ plan, test, image \]")
         self.assertEqual(len(re.findall(r"contents: write", text)), 1)      # only the job that publishes
 
 

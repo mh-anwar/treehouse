@@ -207,8 +207,8 @@ class Text(unittest.TestCase):
         self.assertIn("not heard from since", t)
         self.assertIn("## Bring it back", t)
         self.assertIn("box wake birchbox", t)
-        self.assertIn("DEAD-BEEF", t)  # its startup file waits for a drive that's gone
-        self.assertIn("rd.hostonly=0", t)
+        self.assertIn("root@100.64.0.2", t)      # the rescue system
+        self.assertIn("ssh -p 2222 root@ADDRESS", t)
         self.assertIn("backed up hourly to oakbox", t)
         self.assertIn("main machine", t)
         self.assertIn("Tailscale only", t)
@@ -223,6 +223,23 @@ class Text(unittest.TestCase):
         rec = record(network={"interfaces": []})
         steps = r.recovery(rec, [], True)
         self.assertIn("can't be turned on over the network", steps[0])
+
+    def test_start_steps_fit_the_nixos_boot_chain(self):
+        steps = "\n".join(r.recovery(record(), [], True))
+        for old in ("dracut", "press `e`", "rd.hostonly", "initramfs", "previous kernel"):   # the menu's editor is off
+            self.assertNotIn(old, steps)
+        self.assertIn("fe80::a8bb:ccff:fedd:eeff", steps)
+        self.assertNotIn("waits for a drive", steps)
+        gone = r.fstab("/dev/disk/by-uuid/1111-2222 / ext4 defaults 0 1\n"
+                       "/dev/disk/by-uuid/dead-beef /data ext4 nofail,noatime 0 2\n"
+                       "/dev/disk/by-uuid/feed-f00d /srv/films ext4 defaults 0 2\n/swap.treehouse none swap defaults 0 0\n")
+        steps = "\n".join(r.recovery(record(fstab=gone), [], True))
+        self.assertIn("(for /srv/films)", steps)     # not /data: a start goes on without it
+        boot = {"firmware": "BIOS (legacy)", **r.start_facts({"earlySsh": 0, "rescue": True, "asksAtStart": [{"name": "root"}]})}
+        steps = "\n".join(r.recovery(record(boot=boot), [], True))
+        self.assertNotIn("ssh -p", steps)
+        self.assertNotIn("root@100.64.0.2", steps)   # its Tailscale sign-in is on the locked drive
+        self.assertEqual(r.start_facts(None), {})
 
     def test_no_backup(self):
         steps = r.recovery(record(treehouse={}), [], True)

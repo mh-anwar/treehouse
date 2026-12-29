@@ -39,6 +39,7 @@ if __name__ == "__main__":   # `python3 -I` leaves this folder out
 import sbcommon as sb  # noqa: E402
 import sbfed  # noqa: E402
 import sbpower  # noqa: E402
+import sbt3guard  # noqa: E402
 
 GB = 1 << 30
 FOLDER = "treehouse-backups"           # made at the top of the chosen drive: own-<this machine>/ and machines/
@@ -254,6 +255,8 @@ def no_room(bk, cfg, st, repo, kind, now, ask=None):
         if not isinstance(res.get("room"), int):
             return ""
         room = res["room"]
+        if res.get("limited") and (room <= 0 or need > room):
+            return f"the backup storage limit at {place} leaves {gb(room)} for this backup. Nothing was sent"
     if need > room:
         return (f"not enough room at {place}: the first backup needs up to {gb(need)}, and {gb(room)} can be used there "
                 "(a tenth of the drive always stays free). Nothing was sent")
@@ -531,7 +534,7 @@ def peer_step(bk, cfg, frm, args, by, run=subprocess.run, pick=None):
         if not on(cfg) and frm not in bk.machines():
             return {"auto": False}
         room, _d, why = room_here(bk, cfg, frm, need, run, pick)
-        return {"auto": on(cfg), "room": room, "why": why}
+        return {"auto": on(cfg), "room": room, "why": why, "limited": why == LIMIT_REASON}
     if step == "join":
         return {"sealed": seal(args.get("cert"), take_machine(bk, cfg, frm, need, run, pick))}
     if step == "auto":
@@ -550,6 +553,9 @@ def peer_step(bk, cfg, frm, args, by, run=subprocess.run, pick=None):
 
 
 # ---------- keeping other machines' backups ----------
+
+LIMIT_REASON = "the backup storage limit leaves too little room"
+
 
 def room_here(bk, cfg, frm, need, run=subprocess.run, pick=None):
     """(bytes `frm` can still send here, the folder, why there is none). What was promised to other machines, and to
@@ -577,7 +583,10 @@ def room_here(bk, cfg, frm, need, run=subprocess.run, pick=None):
     beside = 0
     if own.startswith("/") and first_backup(st, own) and not bk.same_drive_as_system(own):
         beside = int(st.get("need") or 0)
-    return max(0, min(free - margin(total) - beside, limit - used) - promised), d, ""
+    available = free - margin(total) - beside
+    room = max(0, min(available, limit - used) - promised)
+    limited = limit - used < available and (room <= 0 or room < need)
+    return room, d, LIMIT_REASON if limited else ""
 
 
 def take_machine(bk, cfg, frm, need, run=subprocess.run, pick=None):
@@ -724,9 +733,9 @@ def copy_t3(cfg, run=subprocess.run):
     os.chmod(T3_COPIES, 0o711)
     names, out = set(), []
     for name, pw, db in t3_sources(cfg):
+        names.add(name)   # a history that is gone keeps its last copy: it may be the only one
         if not os.path.exists(db):
             continue
-        names.add(name)
         d = os.path.join(T3_COPIES, name)
         if not os.path.isdir(d):
             os.mkdir(d, 0o700)
@@ -753,6 +762,9 @@ def copy_db(src, dst):
             return 0
     if changed(dst) > max(changed(src), changed(src + "-wal")):
         return 0
+    if sbt3guard.threads(src) == 0 and (sbt3guard.threads(dst) or 0) >= sbt3guard.MIN_THREADS:
+        print("it has no threads any more; the copy that has them stays", file=sys.stderr)
+        return 1
     size = sum(os.path.getsize(p) for p in (src, src + "-wal") if os.path.exists(p))
     free, total = free_total(os.path.dirname(dst))
     if free - size < margin(total) // 2:

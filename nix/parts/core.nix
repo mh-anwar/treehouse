@@ -30,11 +30,12 @@ let
   alwaysServices = [ "sharedbox-web" "sharedbox-checkq" "sharedbox-tune" "sharedbox-agent-guard" ];
   alwaysTimers = [ "sharedbox-janitor" "sharedbox-tools-update" "sharedbox-tick" "sharedbox-fed"
                    "sharedbox-health-sample" "sharedbox-health-check" "sharedbox-wifi-guard"
+                   "sharedbox-drives"  # idle folders in /tmp go to a second drive (SPARE_DRIVES)
                    "sharedbox-sweep"   # the smart janitor (reports only unless JANITOR_MODE=act)
                    # the other machines: an alert and a wake-up only for one that dropped off unplanned and didn't
                    # come back by itself (planned work: `box maintenance on`)
                    "sharedbox-recovery-watch" ];
-  alwaysPaths = [ "sharedbox-provision" "sharedbox-requests" ];
+  alwaysPaths = [ "sharedbox-provision" "sharedbox-requests" "sharedbox-join" ];
   # Long-running services restart onto new code when the package changes (their unit files point at the
   # stable /usr/lib/sharedbox path, so the files themselves don't change).
   daemons = [ "sharedbox-web" "sharedbox-checkq" "sharedbox-agent-guard" "sharedbox-gate"
@@ -79,6 +80,10 @@ lib.mkIf cfg.enable (lib.mkMerge [ {
   systemd.services = lib.mkMerge [
     (lib.genAttrs alwaysServices (_: { wantedBy = [ "multi-user.target" ]; }))
     (lib.genAttrs daemons (_: { restartTriggers = [ pkg ]; }))
+    # Keep the old listeners available during activation. NixOS still restarts changed units
+    # after the new paths are ready. Never defer a stop when a service is removed.
+    (lib.genAttrs [ "sharedbox-web" "sharedbox-gate" "sharedbox-cloudflared" ]
+      (_: { stopIfChanged = false; }))
     {
       # install.sh --state-only: config file and migrations, state folders, federation key, slice limits,
       # agent launchers, runtime-switched units, backups, tune, agent rules. After every boot and every
