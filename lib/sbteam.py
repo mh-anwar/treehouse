@@ -170,7 +170,8 @@ def read_events(tdir, since=0, offset=0):
 def fold(events):
     """Current state: tasks, locks, last activity per identity, decisions."""
     tasks, locks, seen, decisions, briefs = {}, {}, {}, [], []
-    state = {"tasks": tasks, "locks": locks, "seen": seen, "decisions": decisions, "briefs": briefs}
+    state = {"tasks": tasks, "locks": locks, "seen": seen, "decisions": decisions, "briefs": briefs,
+             "freeze": None}
     for ev in events:
         t, who = ev.get("type"), ident(ev.get("by", "?"), ev.get("as", ""))
         seen[who] = ev.get("ts", 0)
