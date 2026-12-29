@@ -377,6 +377,13 @@ class Chat:
         if not box:
             return False
         user, c = box["user"], self.here(chat, box["user"])
+        if self.bot.user_of(chat) != user or user not in self.bot.members():
+            with self.store.edit("outbox") as queued:
+                if queued.get(str(chat), {}).get("user") == user:
+                    queued.pop(str(chat))
+            return False
+        if gate(self.store, user, chat, self.strict(user), self.now()):
+            return False  # resume only after unlock
         self.mark_sending(chat)
         item = box["texts"][0]
         # Keep the destination with the queued request, even across a restart or a slow previous send.

@@ -122,6 +122,24 @@ class Chat(unittest.TestCase):
         self.go()
         self.assertEqual(self.sent()[-1][1], "t1")
 
+    def test_native_reply_after_restart_and_unlink(self):
+        self.link()
+        m = self.alert()
+        self.bot.push_new()
+        reply = {"message": {"chat": {"id": 11, "type": "private"}, "text": "diagnose",
+                             "reply_to_message": {"message_id": len(self.calls)}}}
+        root = self.bot.mail_root
+        self.new_bot()
+        self.bot.mail_root = root
+        self.bot.handle(reply)
+        self.go()
+        self.assertIn("box msg read " + m["id"], self.sent()[0][0])
+        self.bot.handle(reply)
+        tg.unlink(self.store, "alice")
+        self.go()
+        self.assertEqual(len(self.sent()), 1)
+        self.assertFalse(self.store.get("outbox"))
+
     def test_alert_reply_rejects_stale_or_unrelated_cards(self):
         self.link()
         m = self.alert()

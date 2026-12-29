@@ -291,14 +291,15 @@ class Bot:
             chat = (msg.get("chat") or {}).get("id")
             if chat is None or (msg.get("chat") or {}).get("type") != "private":
                 return None  # groups: never (a group chat isn't one person)
-            return self.on_text(chat, msg.get("from") or {}, str(msg.get("text") or ""), msg.get("message_id"))
+            return self.on_text(chat, msg.get("from") or {}, str(msg.get("text") or ""), msg.get("message_id"),
+                                msg.get("reply_to_message") or {})
         except sbmsg.MsgError as e:
             chat = ((upd.get("message") or {}).get("chat") or {}).get("id") \
                 or (((upd.get("callback_query") or {}).get("message") or {}).get("chat") or {}).get("id")
             if chat is not None:
                 self.send(chat, esc(str(e)))
 
-    def on_text(self, chat, frm, text, message=None):
+    def on_text(self, chat, frm, text, message=None, quoted=None):
         now = self.now()
         cmd, _, arg = text.strip().partition(" ")
         cmd = cmd.split("@")[0].lower()
@@ -326,7 +327,15 @@ class Bot:
         if p and p.get("pin"):
             if text and not text.startswith("/"):
                 return self.chat.on_pin(chat, user, p, text, message)
-        elif p and p.get("alert") and not text.startswith("/"):
+        elif quoted and not text.startswith("/"):
+            key = f"{chat}:{quoted.get('message_id')}"
+            card = self.store.get("cards").get(key)
+            if card:
+                return self.alert_reply(chat, user, card, text)
+            if any(b.get("callback_data", "").startswith("agent:")
+                   for row in (quoted.get("reply_markup") or {}).get("inline_keyboard", []) for b in row):
+                return self.send(chat, "Open /inbox and choose the current alert again.")
+        if p and p.get("alert") and not text.startswith("/"):
             return self.alert_reply(chat, user, p, text)
         elif p and p.get("exp", 0) > now and text and not text.startswith("/"):
             return self.reply(chat, user, p["reply_to"], text)
@@ -508,6 +517,18 @@ class Bot:
             return f"Nobody called {esc(query[:32])} here."
         return "\n".join(esc(sbwhere.describe(u, d.get(u) or {}, now)) for u in hits[:5])
 
+    def send_card(self, chat, user, m, now):
+        sent = self.send(chat, card_text(m, now), card_buttons(m)) or {}
+        if m.get("from") != sbmsg.SYSTEM_SENDER or not sent.get("message_id"):
+            return
+        # Bind a native Telegram reply to the exact alert revision sent in this chat.
+        with self.store.edit("cards") as cards:
+            for key in list(cards):
+                if cards[key]["exp"] <= now:
+                    del cards[key]
+            cards[f"{chat}:{sent['message_id']}"] = {"alert": m["id"], "user": user, "ts": m["ts"],
+                                                      "count": m.get("count"), "exp": int(now + 86400)}
+
     def inbox(self, chat, user):
         now = self.now()
         msgs = sorted(sbmsg.list_dir(os.path.join(self.mail_root, user)), key=lambda m: sbmsg.sort_key(m, now))
@@ -517,7 +538,7 @@ class Bot:
         if not open_:
             return self.send(chat, "Nothing waiting for you.")
         for m in open_:
-            self.send(chat, card_text(m, now), card_buttons(m))
+            self.send_card(chat, user, m, now)
 
     # -- outgoing --
     def push_new(self):
@@ -544,7 +565,7 @@ class Bot:
                         pending[mid] = attempt
                         continue
                     try:
-                        self.send(link["chat"], card_text(m, now), card_buttons(m))
+                        self.send_card(link["chat"], user, m, now)
                     except Exception as e:  # noqa: BLE001 - one blocked chat must not stop the rest
                         delay = min(3600, 2 * attempt.get("delay", 15))
                         pending[mid] = {"after": int(now + delay), "delay": delay}
