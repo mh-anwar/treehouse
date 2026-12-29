@@ -265,6 +265,49 @@ class ReviewTest(Board):
         with self.assertRaisesRegex(ValueError, "revision changed"):
             self.post(**event, text="Too late.")
 
+    def test_attempt_gate_and_recovery(self):
+        self.start()
+        with self.assertRaisesRegex(ValueError, "Wait for"):
+            self.post(type="done")
+        self.publish("build", BUILD)
+        attempt = dict(type="attempt", op="start", stage="test", worker="alice/build")
+        with self.assertRaisesRegex(ValueError, "different agents"):
+            self.post(**attempt, base=BASE)
+        with self.assertRaisesRegex(ValueError, "base"):
+            self.post(**attempt, base=BUILD)
+        self.publish("test", TEST)
+        self.observe()
+        self.cli("fault", "exhausted", "Plan exhausted.", "--stage", "review")
+        self.cli("compare", "passed", "Fine.", error="paused attempt")
+        with self.assertRaisesRegex(ValueError, "paused attempt"):
+            self.post(type="attempt", op="start", stage="review", worker="alice/reader", base=BASE)
+        self.cli("fault", "resume", "Confirmed access.", "--stage", "review")
+        self.compare()
+        self.cli("verdict", "passed", "All checks passed.")
+        self.assertEqual(self.status()["failed_corrections"], 0)
+        self.assertEqual(self.status()["verdict"], "passed")
+
+    def test_infrastructure_retry_preserves_observation(self):
+        self.ready()
+        original = self.observe()
+        self.compare("failed")
+        self.cli("fault", "infrastructure", "Runner unavailable.", "--stage", "review")
+        self.cli("fault", "resume", "Runner restored.", "--stage", "review")
+        self.assertEqual(self.observe()["event"], original["event"])
+        self.compare()
+        self.cli("verdict", "passed", "Checked the boundary again.")
+        self.assertEqual(self.status()["verdict"], "passed")
+        self.assertEqual(self.status()["failed_corrections"], 0)
+
+    def test_new_base_invalidates_results_and_waits_for_new_work(self):
+        self.ready()
+        self.passed()
+        old = self.status()["revision"]
+        self.cli("spec", "--base", "d" * 40, "--why", "The target branch moved.")
+        self.assertEqual(review.verdict(self.task(), BUILD, TEST), "waiting")
+        self.cli("observe", "Fine.", revision=old, error="revision changed")
+        self.cli("observe", "Fine.", error="new build")
+
     def test_hostile_events_cannot_approve(self):
         self.ready()
         self.observe()
@@ -279,6 +322,8 @@ class ReviewTest(Board):
                 self.assertEqual(review.verdict(state["tasks"][1], BUILD, TEST), "waiting", (key, value))
         self.cli("spec", "--base=--output=oops", error="full base")
         self.cli("observe", "two\nlines", error="printable")
+        self.cli("observe", "See /home/alice/check.", error="private")
+        self.cli("observe", "Token=example", error="private")
 
 
 class IndependentTests(Board):
@@ -331,13 +376,16 @@ class IndependentTests(Board):
         self.assertNotEqual(*folders)
         self.git(self.repo, "checkout", "-q", "--detach", build)
         self.assertEqual(self.run_tests(self.repo, "behavior", "existing", "author"), 0)
-        self.git(self.repo, "checkout", test, "--", "independent")
-        self.assertNotEqual(self.run_tests(self.repo, "behavior", "existing", "author", "independent"), 0)
+        self.cli("prompt", "reviewer", "--checkout", error="observation")
         first = self.cli("prompt", "reviewer")
         self.assertIn("n >= 0", first["prompt"])
         for s in (CRITERIA[0], "Private intent", "assert not qualifies(0)"):
             self.assertNotIn(s, json.dumps(first))
         obs = self.observe()
+        check = Path(self.cli("prompt", "reviewer", "--checkout")["checkout"])
+        self.assertEqual(self.run_tests(check, "behavior", "existing", "author"), 0)
+        self.assertNotEqual(self.run_tests(check, "behavior", "existing", "author", "independent"), 0)
+        self.assertFalse((self.repo / "independent").exists())
         second = self.cli("compare", "failed", "Independent test failed at zero.")
         for s in (CRITERIA[0], "Zero qualifies.", "n >= 0", "assert not qualifies(0)", "failed at zero"):
             self.assertIn(s, second["prompt"])
@@ -348,9 +396,9 @@ class IndependentTests(Board):
     def test_mistaken_independent_test_goes_to_its_author(self):
         _, build, test = self.prepare(wrong_test=True)
         self.git(self.repo, "checkout", "-q", "--detach", build)
-        self.git(self.repo, "checkout", test, "--", "independent")
-        self.assertNotEqual(self.run_tests(self.repo, "behavior", "independent"), 0)
         self.cli("observe", "Only numbers above zero qualify.")
+        check = Path(self.cli("prompt", "reviewer", "--checkout")["checkout"])
+        self.assertNotEqual(self.run_tests(check, "behavior", "independent"), 0)
         self.cli("compare", "failed", "The test expects zero to qualify.")
         result = self.cli("verdict", "failed", "Zero is not positive.", "--fault", "test")
         self.assertEqual(result["event"]["to"], "alice/test")
