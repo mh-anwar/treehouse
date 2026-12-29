@@ -1,9 +1,12 @@
 """Optional independent tests and two-step review. See docs/team-review.md."""
 
 import argparse
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
 import shutil
 import subprocess
@@ -17,8 +20,9 @@ FAULTS = {"implementation": "build", "test": "test", "specification": "spec"}
 PAUSES = ("infrastructure", "exhausted")
 COMMIT = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 WHO = re.compile(r"[a-z_][a-z0-9_-]{0,31}(?:/[A-Za-z0-9_.:-]{1,40})?")
-PRIVATE = re.compile(r"(?:/home/|/root/|~/|thread:delegated-task:|\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b"
-                     r"|://[^/\s]+@|\b(?:password|token|secret|authorization)\s*[:=]|\bbearer\s+\S+)", re.I)
+PRIVATE = re.compile(r"(?:/home/|/root/|thread:delegated-task:|\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b"
+                     r"|://[^/\s]+@|\b(?:password|token|secret|authorization)\s*(?:=\s*\S+|:\s*[\w./+-]{16,})"
+                     r"|\bbearer\s+[\w./+-]{16,})", re.I)
 
 
 def needed(k):
@@ -63,9 +67,29 @@ def _spec_ready(k):
     return "spec" in r and not r.get("changed") and _criteria(k) == r["spec"]["accept"]
 
 
+def _workers(k, stage):
+    r = k["review"]
+    people = {a["who"] for a in k.get("attempts", ())
+              if a["stage"] == stage and a["gen"] > r["spec"]["after"][stage]}
+    if stage == "review":
+        people.update(r["observers"])
+    return people
+
+
+def _other_role(k, stage, who):
+    return any(who in _workers(k, other) for other in ROLES.values() if other != stage)
+
+
+def _pair(inputs):
+    return inputs["build"], inputs["test"]
+
+
+def _failed_check(r, inputs):
+    return any(_pair(ev["inputs"]) == _pair(inputs) for ev in r["failed_checks"])
+
+
 def _missing(k, inputs):
     """No output counts until both roles have published against this specification."""
-    authors = []
     for stage in ("build", "test"):
         a = _worker(k, stage)
         if not a or not inputs[stage]:
@@ -76,10 +100,11 @@ def _missing(k, inputs):
             return f"The {stage} attempt needs the same base as the specification."
         if not isinstance(inputs[stage], str) or not COMMIT.fullmatch(inputs[stage]):
             return f"The {stage} attempt needs a full commit."
+        if inputs[stage] == inputs["base"]:
+            return f"The {stage} commit must change the base."
         who = a.get("who")
-        if not isinstance(who, str) or not WHO.fullmatch(who) or who in authors:
+        if not isinstance(who, str) or not WHO.fullmatch(who) or _other_role(k, stage, who):
             return "Use different agents for the build and the independent tests."
-        authors.append(who)
     if inputs["build"] == inputs["test"]:
         return "Publish the independent tests separately."
     return ""
@@ -101,8 +126,12 @@ def _blocked(k, inputs):
         stage = FAULTS[fault["fault"]]
         if stage == "spec":
             return "Ask the specification author to clarify the criteria and start a new version."
-        if inputs[stage] == fault["inputs"][stage]:
+    for rejected in r["rejected"]:
+        stage = FAULTS[rejected["fault"]]
+        if stage != "spec" and inputs[stage] == rejected["inputs"][stage]:
             return f"Waiting for a corrected {stage} commit."
+    if _failed_check(r, inputs) and "compare" not in _round(k, inputs):
+        return "These commits failed comparison. Supply new work or ask a person to decide."
     if r["paused"]:
         return "Reconcile the paused attempt before resuming."
     return _missing(k, inputs)
@@ -117,7 +146,7 @@ def verdict(k, build, test=""):
     inputs = _inputs(k)
     if (build, test) != (inputs["build"], inputs["test"]) or _missing(k, inputs):
         return "waiting"
-    if k["review"].get("failure", {}).get("inputs") == inputs:
+    if _failed_check(k["review"], inputs) or k["review"].get("failure", {}).get("inputs") == inputs:
         return "failed"
     if _blocked(k, inputs):
         return "waiting"
@@ -141,8 +170,10 @@ def _who(ev):
 
 
 def _reviewer(k, who, current):
-    if who in (_worker(k, s)["who"] for s in ("build", "test")):
+    if _other_role(k, "review", who):
         raise ValueError("Ask an agent who wrote neither the build nor the tests to review.")
+    if not current and who in k["review"]["observers"]:
+        raise ValueError("Ask a fresh reviewer who has not seen the intent for this specification.")
     worker = _worker(k, "review")
     if worker:
         if _generation(k, "review") <= k["review"]["spec"]["after"]["review"]:
@@ -171,22 +202,45 @@ def _validate(k, ev):
     if op == "spec":
         if not isinstance(ev.get("base"), str) or not COMMIT.fullmatch(ev["base"]):
             raise ValueError("Give the full base commit.")
+        plan = k.get("plan")
+        criteria = plan.get("accept") if isinstance(plan, dict) else None
+        if isinstance(criteria, list):
+            for index, criterion in enumerate(criteria, 1):
+                if not _sentence(criterion):
+                    reason = ("looks like it includes private details" if isinstance(criterion, str)
+                              and PRIVATE.search(criterion) else "must be a short printable sentence")
+                    raise ValueError(f"Criterion {index} {reason}.")
         if not ev.get("accept") or ev["accept"] != _criteria(k):
             raise ValueError("Set the task's acceptance criteria first, then check them again.")
         prior = r.get("spec", {})
         same = _spec_ready(k) and ev["base"] == prior["base"]
-        if same and (not ev.get("decision") or not r.get("failure")):
+        failed = r.get("failure") or r.get("failed_checks")
+        if same and (not ev.get("decision") or not failed):
             raise _Repeat(prior)
         if ev.get("previous") != prior.get("id") or ev.get("after") != _generations(k):
             raise ValueError("The task changed. Check the specification and attempts again.")
         if (prior or ev.get("why") is not None) and not _sentence(ev.get("why")):
             raise ValueError("Explain why work must start again with --why.")
-        if prior and (same or r.get("failure")) and ev.get("decision") is not True:
+        changed = prior and ev["accept"] != prior["accept"] and r.get("published")
+        if prior and (same or failed or changed) and ev.get("decision") is not True:
             raise ValueError("Record a person's decision to start again with --decision and --why.")
         return
     if not _spec_ready(k):
         raise ValueError("Record the current criteria and base with box team review spec.")
     inputs = _inputs(k)
+    previous = r.get("failure")
+    if (op == "fault" and previous and previous.get("replaces") and _who(previous) == who
+            and all(ev.get(field) == previous[field] for field in ("revision", "fault", "text"))):
+        raise _Repeat(previous)
+    if op == "fault" and ev.get("replaces") is not None:
+        passed = _round(k, inputs).get("verdict", {}).get("result") == "passed"
+        if (not previous or ev["replaces"] != previous["id"] or _who(previous) != who
+                or not _sentence(ev.get("text")) or not all(_pair(previous["inputs"]))
+                or not isinstance(ev.get("fault"), str) or ev["fault"] not in FAULTS
+                or ev["fault"] == previous["fault"] or ev.get("inputs") != previous["inputs"]
+                or ev.get("revision") != previous["revision"] or passed):
+            raise ValueError("Only the original reporter can correct the latest failure for that revision.")
+        return
     if ev.get("inputs") != inputs or ev.get("revision") != _revision(inputs):
         raise ValueError("The revision changed. Read the new prompt before continuing.")
     current = _round(k, inputs)
@@ -257,10 +311,11 @@ def _start_error(k, ev):
     if ev.get("base") != r["spec"]["base"]:
         return "Start from the base in the specification."
     who = ev.get("worker", _who(ev))
-    for other in ("build", "test"):
-        if other != stage and _generation(k, other) > r["spec"]["after"][other] and _worker(k, other)["who"] == who:
-            return "Use different agents for the build, independent tests and review."
+    if _other_role(k, stage, who):
+        return "Use different agents for the build, independent tests and review."
     if stage == "review":
+        if who in r["observers"]:
+            return "Ask a fresh reviewer for this specification."
         return _blocked(k, _inputs(k))
 
 
@@ -295,6 +350,8 @@ def fold(state, ev):
     if ev.get("type") != "review":
         if r and ev.get("type") in ("attempt", "update", "merge", "done") and _timestamp(ev.get("ts")):
             r["last"] = ev["ts"]
+            if "spec" in r and all(_pair(_inputs(k))):
+                r["published"] = True
             if "spec" in r and not _spec_ready(k):
                 r["changed"] = True
             if "round" in r and (r.get("changed") or r["round"]["inputs"] != _inputs(k)):
@@ -310,28 +367,29 @@ def fold(state, ev):
     if op == "want":
         k["review"] = {"want": ev, "failures": 0, "paused": {}, "observations": 0}
     elif op == "spec":
-        r.update(spec=ev, changed=False, failures=0, paused={})
+        r.update(spec=ev, changed=False, failures=0, paused={}, failed_checks=[], observers=[], rejected=[])
         r.pop("round", None)
         r.pop("failure", None)
     elif op == "fault" and ev["fault"] in PAUSES:
         r["paused"][ev["stage"]] = ev
     elif op == "fault" and ev["fault"] == "resume":
-        pause = r["paused"].pop(ev["stage"])
-        current = _round(k, ev["inputs"])
-        # A broken check can be rerun. A completed verdict still needs a correction.
-        if (pause["fault"] == "infrastructure" and pause["inputs"] == ev["inputs"]
-                and "verdict" not in current and current.get("compare", {}).get("result") == "failed"):
-            del current["compare"]
+        del r["paused"][ev["stage"]]
     elif op == "fault" or (op == "verdict" and ev["result"] == "failed"):
         if op == "verdict":
             r["round"]["verdict"] = ev
+        if ev.get("replaces") is not None and op == "fault":
+            r["rejected"].pop()
+        r["rejected"].append(ev)
         r["failure"] = ev
-        r["failures"] += 1
+        r["failures"] = len(r["rejected"])
     elif op == "observe":
+        r["observers"].append(_who(ev))
         r["round"] = {"inputs": ev["inputs"], "observe": ev}
         if not ev["inputs"]["review_gen"]:
             r["observations"] += 1
     else:
+        if op == "compare" and ev["result"] == "failed":
+            r["failed_checks"].append(ev)
         r["round"][op] = ev
     k["review"]["last"] = ev["ts"]
 
@@ -377,7 +435,8 @@ def _status(k):
                 action = "Ask a reviewer to describe the diff."
         if r.get("failure") and result != "passed":
             failure = r["failure"]
-            info.update(fault=failure["fault"], role=FAULTS[failure["fault"]], reason=failure["text"])
+            info.update(fault=failure["fault"], role=FAULTS[failure["fault"]], reason=failure["text"],
+                        failure_revision=failure["revision"])
             lines.append(f"Last failure ({info['role']}) — {info['reason']}")
     for stage, pause in r["paused"].items():
         lines.append(f"Paused {stage} ({pause['fault']}) — {pause['text']}")
@@ -407,38 +466,122 @@ def _git(repo, *args):
         raise ValueError("Check that the team repository has the exact commits.") from None
 
 
-def _checkout(ctx, stage, inputs):
+def _stamp(folder):
+    # Include ignored files, refs, reflogs and loose objects. Even a metadata change keeps the folder.
+    digest = hashlib.sha256()
+    pending = [folder]
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in sorted(entries, key=lambda e: e.name):
+                st = entry.stat(follow_symlinks=False)
+                digest.update(repr((entry.name, st.st_dev, st.st_ino, st.st_ctime_ns, st.st_size)).encode())
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append(entry.path)
+    return digest.hexdigest()
+
+
+@contextlib.contextmanager
+def _workspaces(ctx, task):
+    root = Path(ctx.private(f"review-{task}"))
+    root.mkdir(mode=0o700, exist_ok=True)
+    with (root / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield root
+
+
+def _cleanup(ctx, task):
+    """Only remove untouched copies in this account, never a checkout that may contain work."""
+    with _workspaces(ctx, task) as root:
+        for stamp in root.glob("*.stamp"):
+            folder = stamp.with_suffix("")
+            if not COMMIT.fullmatch(folder.name) or folder.is_symlink() or not folder.is_dir():
+                continue
+            with contextlib.suppress(OSError):
+                expected = stamp.read_bytes()
+                if expected != _stamp(folder).encode():
+                    continue
+                # Retire the path before the final check so a late save cannot race deletion.
+                retired = root / (folder.name + ".retired")
+                if retired.exists():
+                    continue
+                folder.rename(retired)
+                try:
+                    if expected != _stamp(retired).encode():
+                        continue
+                    shutil.rmtree(retired)
+                    stamp.unlink()
+                finally:
+                    if retired.exists() and not folder.exists():
+                        retired.rename(folder)
+
+
+def _checkout(ctx, task, stage, inputs):
+    key = inputs if stage == "review" else {s: inputs[s] for s in ("spec", "base", stage + "_gen")}
+    with _workspaces(ctx, task) as root:
+        folder = root / _revision(key)
+        if folder.is_symlink():
+            raise ValueError("Check the private folder before retrying.")
+        if folder.is_dir():
+            return str(folder)
+        tmp = tempfile.mkdtemp(dir=root)
+        try:
+            _populate(ctx, tmp, stage, inputs)
+            folder.with_suffix(".stamp").write_text(_stamp(tmp))
+            os.rename(tmp, folder)
+        except BaseException:
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise
+        return str(folder)
+
+
+def _populate(ctx, folder, stage, inputs):
     base = inputs["base"]
     outputs = [inputs["build"], inputs["test"]] if stage == "review" else []
     if os.path.islink(ctx.repo):
         raise ValueError("Check the team repository before retrying.")
-    folder = tempfile.mkdtemp(prefix=stage + "-", dir=ctx.private())
-    try:
-        _git(folder, "init", "-q", *(["--object-format=sha256"] if len(base) == 64 else []))
-        _git(folder, "-c", f"safe.directory={ctx.repo}", "fetch", "-q", "--no-tags", "--no-write-fetch-head",
-             ctx.repo, base, *outputs)
-        _git(folder, "checkout", "-q", "--detach", base)
-        if outputs:
-            try:
-                for commit in outputs:
-                    _git(folder, "merge-base", "--is-ancestor", base, commit)
-                tree = _git(folder, "merge-tree", "--write-tree", "--merge-base=" + base, *outputs).strip()
-                _git(folder, "read-tree", "--reset", "-u", tree)
-            except ValueError:
-                raise ValueError("Check for conflicting changes or outputs built on a different base.") from None
-    except ValueError:
-        shutil.rmtree(folder, ignore_errors=True)
-        raise
-    return folder
+    _git(folder, "init", "-q", *(["--object-format=sha256"] if len(base) == 64 else []))
+    _git(folder, "-c", f"safe.directory={ctx.repo}", "fetch", "-q", "--no-tags", "--no-write-fetch-head",
+         ctx.repo, base, *outputs)
+    _git(folder, "checkout", "-q", "--detach", base)
+    if outputs:
+        try:
+            for commit in outputs:
+                _git(folder, "merge-base", "--is-ancestor", base, commit)
+            tree = _git(folder, "merge-tree", "--write-tree", "--merge-base=" + base, *outputs).strip()
+            _git(folder, "read-tree", "--reset", "-u", tree)
+        except ValueError:
+            raise ValueError("Check for conflicting changes or outputs built on a different base.") from None
 
 
 def _diff(ctx, inputs, stage):
-    patch = _git(ctx.repo, "diff", "--no-ext-diff", "--no-textconv", "--no-color",
+    patch = _git(ctx.repo, "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--text",
                  inputs["base"], inputs[stage], "--")
+    if not patch:
+        raise ValueError(f"The {stage} diff is empty. Publish a change from the base.")
     return "".join(c if c.isprintable() or c in "\n\t" else ascii(c)[1:-1] for c in patch)
 
 
-def _prompt(ctx, k, role, checkout):
+def _check_changes(ctx, r, inputs):
+    """An empty commit or a rewritten history can have exactly the same files."""
+    if not r["rejected"] and not r["failed_checks"]:
+        return
+    trees = {}
+
+    def tree(commit):
+        if commit not in trees:
+            trees[commit] = _git(ctx.repo, "rev-parse", "--verify", commit + "^{tree}")
+        return trees[commit]
+
+    for failure in r["rejected"]:
+        stage = FAULTS[failure["fault"]]
+        if stage != "spec" and tree(inputs[stage]) == tree(failure["inputs"][stage]):
+            raise ValueError(f"The {stage} files still match an earlier rejection.")
+    for failure in r["failed_checks"]:
+        if all(tree(inputs[s]) == tree(failure["inputs"][s]) for s in ("build", "test")):
+            raise ValueError("These files failed comparison. Supply new work or ask a person to decide.")
+
+
+def _prompt(ctx, k, role, checkout, comparison=None):
     if not needed(k) or not _spec_ready(k):
         raise ValueError("Turn on review and record the current specification first.")
     r, stage = k["review"], ROLES[role]
@@ -459,7 +602,9 @@ def _prompt(ctx, k, role, checkout):
         if blocked:
             raise ValueError(blocked)
         _reviewer(k, ctx.who, current)
-        data.update(revision=revision, inputs=inputs)
+        data["revision"] = revision
+        if current:
+            data["inputs"] = inputs
         lines.extend([f"Revision {revision}", "Build diff", _diff(ctx, inputs, "build")])
         if not current:
             lines.append("Describe observable behavior and edge cases from this diff alone. "
@@ -468,8 +613,8 @@ def _prompt(ctx, k, role, checkout):
         else:
             lines.extend(["Independent test diff", _diff(ctx, inputs, "test"),
                           "First observation", current["observe"]["text"]])
-            if "compare" in current:
-                result = current["compare"]
+            result = comparison or current.get("compare")
+            if result:
                 lines.extend([f"Checks {result['result']}", result["text"],
                               "Compare the recorded behavior and results with each criterion. "
                               "Give a verdict and point to specific discrepancies and missing cases."])
@@ -477,9 +622,11 @@ def _prompt(ctx, k, role, checkout):
                 lines.append("Compare with the criteria below. Record focused check results with "
                              f"box team review compare {k['id']} --revision {revision} passed|failed \"evidence\".")
     else:
-        other = _worker(k, "test" if stage == "build" else "build")
-        if other and other.get("who") == ctx.who:
-            raise ValueError("Use different agents for the build and the independent tests.")
+        if _other_role(k, stage, ctx.who):
+            raise ValueError("Use different agents for the build, independent tests and review.")
+        failure = r.get("failure")
+        if failure and FAULTS[failure["fault"]] == stage:
+            lines.extend(["What needs correcting", failure["text"]])
         lines.append("Keep existing project tests. Work in a separate checkout at the base above.")
         if role == "builder":
             lines.append("Implement the criteria. Leave the independent tests to the test author.")
@@ -487,7 +634,7 @@ def _prompt(ctx, k, role, checkout):
             lines.append("Derive independent acceptance tests from the criteria, including boundary cases. "
                          "Do not read the implementation or change production code.")
     if checkout:
-        data["checkout"] = _checkout(ctx, stage, inputs)
+        data["checkout"] = _checkout(ctx, k["id"], stage, inputs)
         lines.append(f"Your checkout is {data['checkout']}.")
     if role != "reviewer" or current:
         lines.extend(["Acceptance criteria", *("- " + item for item in r["spec"]["accept"])])
@@ -544,9 +691,13 @@ def _event(a, k):
             ev["fault"] = a.fault
             if a.fault in FAULTS:
                 stage = FAULTS[a.fault]
+                prior = r.get("failure")
+                if a.op == "fault" and prior and prior["revision"] == a.revision and prior["fault"] != a.fault:
+                    ev.update(replaces=prior["id"], inputs=prior["inputs"])
                 who = _who(r["spec"]) if stage == "spec" else (_worker(k, stage) or {}).get("who")
                 if who:
-                    ev["to"] = k["by"] if r["failures"] >= 2 else who
+                    stop = r["failures"] + int("replaces" not in ev) >= 3
+                    ev["to"] = k["by"] if stop else who
             elif a.stage:
                 ev["stage"] = a.stage
                 if a.fault == "resume":
@@ -564,12 +715,24 @@ def run(a, ctx):
         if not k:
             raise ValueError("No such task.")
         if a.op == "status":
+            if needed(k) and k.get("state") == "done":
+                with contextlib.suppress(OSError):
+                    _cleanup(ctx, k["id"])
             ctx.out(*_status(k))
         elif a.op == "prompt":
             ctx.out(*_prompt(ctx, k, a.role, a.checkout))
         else:
             ev = _event(a, k)
             try:
+                if a.op in ("observe", "compare"):
+                    # Preflight outside the lock. append rechecks the inputs and stage under it.
+                    _validate(k, {"by": ctx.user, "as": ctx.label, **ev})
+                    if a.op == "compare":
+                        data, text = _prompt(ctx, k, "reviewer", False, comparison=ev)
+                    else:
+                        _check_changes(ctx, k["review"], ev["inputs"])
+                        for stage in ("build", "test"):
+                            _diff(ctx, ev["inputs"], stage)
                 stored = ctx.append(ev)
                 repeated = False
             except _Repeat as e:
@@ -577,10 +740,7 @@ def run(a, ctx):
             msg = "Already recorded." if repeated else "Recorded."
             if a.op == "spec" and not repeated and stored.get("previous"):
                 msg += " New specification. Start the build, independent tests and review again."
-            if a.op == "compare":
-                data, text = _prompt(ctx, ctx.state()["tasks"][a.id], "reviewer", False)
-                if data["revision"] != a.revision:
-                    raise ValueError("The revision changed. Read the new review prompt.")
+            if a.op == "compare" and not repeated:
                 ctx.out({"ok": True, **data}, text)
             else:
                 ctx.out({"ok": True, "event": stored, "repeated": repeated}, f"#{stored['id']} {msg}")

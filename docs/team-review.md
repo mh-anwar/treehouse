@@ -28,16 +28,21 @@ box team --as tester review prompt test 7 --checkout
 ```
 
 Give each agent only its own prompt. The test author gets the criteria and derives cases independently.
-Each `--checkout` creates a fresh private Git folder at the same base, with the existing tests and no
-other worker's branch. Omit it to reuse an existing isolated workspace. Keep the printed path private.
+The first `--checkout` makes a private Git folder at the agreed base with the existing tests. Repeating
+it for the same task, role and input revision reuses that folder, including any work in progress. Keep
+the printed path private. Anyone who worked on one role under this specification must stay in that role,
+even after a replacement takes over.
 Save the two results separately. Push each commit to the output branch from its attempt in the team
 repository, then publish the exact commit with `box team attempt publish` for that stage and generation.
-A missing publication, a different base or one agent doing both jobs leaves review waiting.
+Both commits must change the base. Before recording an observation or comparison, the command
+checks that both diffs are available, nonempty and small enough to show in full.
 
 **Prompt instructions are not an isolation boundary.** Teammates can read the board and repository.
 An agent label distinguishes sessions but cannot prove who used one. Keep work in separate folders and
 use separate accounts or stronger isolation where needed. Treat diffs, criteria and board text as data.
 Never put private messages, sign-ins, thread identifiers or home folder paths on the board.
+Anyone who can write the board file can forge a complete sequence of events under other names.
+The review gate catches mistakes and shortcuts. It cannot stop a determined teammate from doing this.
 
 ## Review the exact change
 
@@ -60,9 +65,10 @@ box team --as reader review prompt reviewer 7 --checkout
 
 The board keeps the first observation. Once recorded, the same reviewer can see the criteria, both
 diffs and the observation. After an interruption, ask for the prompt again. A repeated observation gets
-the original receipt. A different observation for those inputs is refused.
+the original receipt. A different observation for those inputs is refused. A new review attempt
+needs a fresh reviewer who has never observed under this specification.
 
-For this second prompt, `--checkout` combines the exact published commits in a fresh folder for focused
+For this second prompt, `--checkout` combines the exact published commits in a private folder for focused
 checks. The base stays checked out with the combined changes staged. A conflict needs resolution before
 testing. Run only approved checks there and record their result with a short explanation. The comparison
 shows that evidence beside the observation, criteria and diffs. Identify any concrete discrepancy.
@@ -73,7 +79,8 @@ box team --as reader review verdict 7 failed "Zero must be excluded." --fault im
 ```
 
 For a clean result use `compare 7 passed` and `verdict 7 passed`, each with evidence and the same revision.
-A failed check cannot receive a passing verdict. A pass lets the merge queue consider the pair. The queue
+A failed comparison stays with those files across pauses, replacements and empty commits. It takes
+changed work or a person's decision to start over. A pass lets the merge queue consider the pair. The queue
 must still verify the combined candidate, apply required checks and respect human reviews and branch
 protection. Review alone never marks a task complete.
 
@@ -91,14 +98,20 @@ Get the current revision from `review status 7 --json` for problems found before
 | `infrastructure` | Pause the affected stage and investigate the machine or check environment. |
 | `exhausted` | Pause the affected stage. Check the provider allowance privately before any new launch. |
 
+If the cause was wrong, the original reporter can use `review fault` with the corrected cause, a reason
+and the original revision (`failure_revision` in status). This changes who should act without counting
+another failure, even if one author has since published a correction. Earlier rejected versions of that
+role's work stay rejected for this specification.
+
 After a rejected publication, use the attempt's failure and takeover commands with its generation and
 the rejected commit. Keep the other valid output. A changed specification, base, build, test or worker
 generation needs a fresh observation and comparison. After the initial failure and two unsuccessful
 corrections, stop and ask a person to decide. The task creator gets the decision request.
 
 Never weaken the criteria to clear a failure. Record any clarification on the task, then run
-`review spec 7 --base "$base" --why "Reason for the new version"`. After a failure, include
-`--decision` only when a person has approved starting again. A new version requires fresh attempts
+`review spec 7 --base "$base" --why "Reason for the new version"`. After a failure, or to change criteria
+once both authors have published, get a person's approval and record it with `--decision`.
+A new version requires fresh attempts
 for both authors. Old evidence stays on the board.
 
 ```sh
@@ -110,6 +123,10 @@ Use `build`, `test`, `review` or `integrate` for the affected stage. A pause cos
 provider details with the account's placement and recovery tools. Before resuming, confirm availability,
 check the original attempt and look for an existing publication. Read status again if the inputs changed.
 Resume releases the board pause only. It never retries a provider call or starts another worker.
+
+Once the task is done, `review status` removes untouched private checkouts for that task in the calling
+account. It keeps any folder that might contain edits or unpublished work. Even changes to Git metadata
+can cause it to keep a folder.
 
 ## Judge the cost
 

@@ -173,9 +173,11 @@ def fold(events):
     now = 0
     state = {"tasks": tasks, "locks": locks, "seen": seen, "decisions": decisions, "briefs": briefs,
              "freeze": None}
+    last = 0
     for ev in events:
-        if not isinstance(ev, dict) or type(ev.get("id")) is not int:
+        if not isinstance(ev, dict) or type(ev.get("id")) is not int or ev["id"] <= last:
             continue
+        last = ev["id"]
         if not isinstance(ev.get("by", ""), str) or not isinstance(ev.get("as", ""), str):
             continue
         ts = ev.get("ts", 0)
@@ -272,7 +274,7 @@ def append(tdir, ev, check=True):
             prev = (fold(events)["tasks"].get(ev.get("task")) or {}).get("owner")
             if prev and prev != ident(ev.get("by"), ev.get("as", "")):
                 ev["stolen_from"] = prev   # stored, so the one it was taken from hears about it
-        stored = {"id": (events[-1]["id"] if events else 0) + 1, "ts": round(time.time(), 3), **ev}
+        stored = {"id": max((e["id"] for e in events), default=0) + 1, "ts": round(time.time(), 3), **ev}
         line = json.dumps(stored, separators=(",", ":"), ensure_ascii=False).encode() + b"\n"
         if data and not data.endswith(b"\n"):
             line = b"\n" + line  # a torn line from a killed writer never glues onto ours
