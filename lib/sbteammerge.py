@@ -1425,9 +1425,19 @@ def opted_in(m, tip):
 
 # ---------- commands ----------
 
+def ready():
+    """The queue is built but not released: reviews still found rare ways for a failed check to be forgotten (docs/team-merge.md). Its
+    tests, and whoever works on it, turn it on for themselves."""
+    return os.environ.get("TREEHOUSE_MERGE_QUEUE") == "try"
+
+
+NOT_READY = ("The merge queue isn't ready for use yet. Merge reviewed work the way the project does it now, then close its task: "
+             "box team attempt finish ID (or box team done ID for a task without attempts).")
+
+
 def arguments(sub, commands):
     """Add this part's commands to argparse's subparsers, and its options to the ones in `commands` (task, claim)."""
-    x = sub.add_parser("merge", help="put reviewed changes together, check them once and land them",
+    x = sub.add_parser("merge", **({"help": "put reviewed changes together, check them once and land them"} if ready() else {}),
                        description="Put the published changes of tasks together, check them once and land them. Only for projects that "
                                    f"have a file {checks.FILE} on the target branch. preview changes nothing; check tests and pushes "
                                    "nothing; land pushes, where the project allows it.")
@@ -1449,6 +1459,9 @@ def run(a, ctx):
     """Do the command if it is this part's: its exit code. None: not mine."""
     if a.cmd != "merge":
         return None
+    if not ready():
+        ctx.out({"ok": False, "error": NOT_READY}, NOT_READY)
+        return 1
     old = None
     if threading.current_thread() is threading.main_thread():     # ended from outside: checks stop and the target is freed too
         def leave(*_):

@@ -249,12 +249,14 @@ def settle(rows, work, now, ended, ask):
     return out
 
 
-def add(rows, work, settled, start):
+def add(rows, work, settled, start, last_look=lambda: None):
     """Reserve one start, under the lock: "" when it may go ahead, else the text that refuses it. settled: settle()'s answer; a start it
-    didn't see is another call's, which was first. start: "to", "id", "ts", "call", "marked", "sub", "model"."""
+    didn't see is another call's, which was first. start: "to", "id", "ts", "call", "marked", "sub", "model". last_look(): a start noted only in the state file, or None."""
     for e in rows:
         e["state"] = settled["marks"].get(e["id"], e["state"])
-    if any(e["id"] not in settled["seen"] and e["state"] != "refused" for e in against(rows, work)):
+    def first(found):
+        return any(e["id"] not in settled["seen"] and e["state"] != "refused" for e in against(found, work))
+    if first(rows) or (row := last_look()) and first([row]):
         return f"treehouse: the same work was started a moment ago by another call. Follow that one. {way_on(rows, work)}"
     before = same(rows, work)       # the attempt only goes up, and work that had a block is still known by its text without one
     rows.append({**start, "task": work["tasks"][0] if work["tasks"] else "", "request": work["request"], "state": "open",

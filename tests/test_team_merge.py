@@ -210,6 +210,9 @@ class Base(unittest.TestCase):
     conf = MAP
 
     def setUp(self):
+        on = mock.patch.dict(os.environ, TREEHOUSE_MERGE_QUEUE="try")     # not released yet
+        on.start()
+        self.addCleanup(on.stop)
         self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="merge-"))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         home, bin_ = os.path.join(self.tmp, "home"), os.path.join(self.tmp, "bin")

@@ -9,7 +9,7 @@ a command or pushes unless somebody asked for exactly that.
 |---|---|---|---|
 | `sbteamplan.py` | What is ready, what is blocked, why (#316) | `update`, `freeze`, `unfreeze` | `k["plan"]`, `state["freeze"]` |
 | `sbteamattempt.py` | Versioned claims, recovery, handoff (#314) | `attempt`, `handoff` | `k["attempts"]`, `state["handoffs"]` |
-| `sbteammerge.py` | Merge queue (#315) | `merge` | `state["merge"]` |
+| `sbteammerge.py` | Merge queue (#315), built but not released | `merge` | `state["merge"]` |
 | `sbteamreview.py` | Independent tests, two-step review (#317) | `review` | `k["review"]` |
 
 (`k` is one task in `state["tasks"]`.) A part never imports `sbteam`; it gets a `Context`. It may import the parts above it in
@@ -55,7 +55,7 @@ One event type, `attempt`, with `op` (`start`, `renew`, `uncertain`, `publish`, 
 - `sbteamreview.verdict(k, build, test="")`: `"not-needed"`, `"waiting"`, `"passed"` or `"failed"` for exactly these commits. A
   verdict about other commits counts for nothing.
 
-## Merging (`state["merge"]`)
+## Merging (`state["merge"]`, not released)
 
 Takes a task whose build is `published` and whose verdict is `passed` or `not-needed`, in the order `needs` gives. A task is
 `accepted` and `done` only after the tested commit is on the real remote's target branch.
