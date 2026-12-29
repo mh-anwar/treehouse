@@ -152,7 +152,26 @@ def valid_t3_reply(r):
     s = lambda v: isinstance(v, str) and len(v) <= 400  # noqa: E731
     return (isinstance(r, dict) and r.get("state") in T3_STATES and s(r.get("version")) and s(r.get("action"))
             and (r["action"] in T3_EVENTS or r["action"] == "") and s(r.get("why")) and _is_int(r.get("clients"))
-            and _is_int(r.get("idle_min")) and isinstance(r.get("busy"), list) and all(s(b) for b in r["busy"]))
+            and _is_int(r.get("idle_min")) and isinstance(r.get("busy"), list) and all(s(b) for b in r["busy"])
+            and valid_connect(r.get("connect")))
+
+
+def valid_connect(c):
+    return c is None or isinstance(c, dict) and type(c.get("ok")) is bool and re.fullmatch(r"[a-z_]{0,40}", str(c.get("cause"))) is not None
+
+
+def connect_record(rep, was, now):
+    """Whether T3 Connect reaches this T3, and since when it is that way. Not asked this time: what was known stays (with
+    its time, so an old answer isn't taken for news). No longer linked, or asleep: nothing."""
+    if rep["state"] != "running":
+        return None
+    if "connect" not in rep:
+        return was
+    c = rep["connect"]
+    if c is None:
+        return None
+    same = isinstance(was, dict) and was.get("ok") is c["ok"]
+    return {"ok": c["ok"], "cause": c.get("cause") or "", "ts": int(now), "since": was["since"] if same else int(now)}
 
 
 def t3_accounts(cfg, users):
@@ -218,6 +237,9 @@ def t3_pass(cfg, users):
         rec = {k: rep[k] for k in ("state", "version", "clients", "idle_min")}
         rec["busy"] = rep["busy"][:5]
         rec["owner"] = bool(rep.get("owner"))
+        connect = connect_record(rep, prev.get(name, {}).get("connect"), time.time())
+        if connect:
+            rec["connect"] = connect
         rec["since"] = prev.get(name, {}).get("since") if prev.get(name, {}).get("state") == rep["state"] \
             else int(time.time())
         if rep["action"]:

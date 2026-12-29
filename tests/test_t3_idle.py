@@ -205,7 +205,9 @@ class Tick(unittest.TestCase):
         self.calls.append(args)
         if args[0] == "restart":
             self.st["version"] = "0.1.13"
-        out = "active" if args[0] == "is-active" and args[1] == box.T3_SOCKET and self.st["socket"] == "active" else ""
+        out = self.st["socket"] if args[:2] == ("is-active", box.T3_SOCKET) else ""
+        if args[:2] == ("is-enabled", box.T3_SOCKET):
+            out = self.st.get("enabled", "enabled")
         if args[:2] == ("is-active", box.T3_UNIT):
             out = "active" if self.st["up"] else "inactive"
         return type("R", (), {"returncode": 0, "stdout": out, "stderr": ""})()
@@ -298,6 +300,16 @@ class Tick(unittest.TestCase):
         # just woken (started a minute ago): the idle clock starts then, not at the last work in the database
         self.st["version"], self.st["started"] = "0.1.13", self.now - 60
         self.assertEqual(self.tick()["action"], "")
+
+    def test_a_port_that_systemd_gave_up_on_opens_again_never_one_a_person_closed(self):
+        self.st.update(up=False, socket="failed")
+        out = self.tick()
+        self.assertEqual((out["state"], out["action"]), ("asleep", "woke"))
+        self.assertIn(("start", box.T3_SOCKET), self.calls)
+        for st in ({"socket": "failed", "enabled": "disabled"}, {"socket": "inactive"}):   # `box t3 stop`
+            self.calls.clear()
+            self.st.update(st)
+            self.assertEqual((self.tick()["state"], self.acted("start")), ("off", []), st)
 
     def test_asleep_wakes_only_for_scheduled_tasks(self):
         self.st["up"] = False

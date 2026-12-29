@@ -18,7 +18,11 @@ let
           network.enable = true;
           network.wifi = true;
           settings.MAIL_TO = "ada@example.net";
+          dataDisks = [ { mountPoint = "/data"; uuid = "1111-2222"; } ];
         };
+        # one drive a person has to unlock at every start, one with its key in a file
+        boot.initrd.luks.devices.vault = { device = "/dev/disk/by-uuid/3333"; };
+        boot.initrd.luks.devices.films = { device = "/dev/disk/by-uuid/4444"; keyFile = "/dev/disk/by-id/key"; };
       })
     ];
   };
@@ -79,7 +83,15 @@ let
 in
 {
   # a switch must not restart the network: every machine that is reached over it has agents working on it
-  eval-sample = assert !sample.config.systemd.services.systemd-networkd.restartIfChanged; sample.config.system.build.toplevel;
+  eval-sample = assert !sample.config.systemd.services.systemd-networkd.restartIfChanged;
+    # what the hourly check is told about the configuration (lib/sbwarn.py); a machine that never sleeps
+    assert builtins.fromJSON sample.config.environment.etc."treehouse/machine.json".text == {
+      asksAtStart = [ { name = "vault"; device = "/dev/disk/by-uuid/3333"; } ];
+      dataDisks = [ { mountPoint = "/data"; uuid = "1111-2222"; } ]; drives = [ "/data" ];
+      earlySsh = 2222; rescue = true;
+    };
+    assert !sample.config.systemd.targets.sleep.enable && sample.config.services.logind.settings.Login.HandleLidSwitch == "ignore";
+    sample.config.system.build.toplevel;
   eval-converted-bios = convertedBios.config.system.build.toplevel;
   eval-converted-uefi = assert convertedUefi.config.systemd.services ? treehouse-efi-fallback;
     # the old system's setuid programs, and only them: a mount option would also reach the folders bound from it
@@ -90,4 +102,5 @@ in
   vm-backup = import ./backup.nix { inherit self pkgs lib; };
   vm-emergency = import ./emergency.nix { inherit self pkgs lib; };
   vm-workspaces = import ./workspaces.nix { inherit self pkgs lib; };
+  vm-full-disk = import ./full-disk.nix { inherit self pkgs lib; };
 } // vm // import ./browsers.nix { inherit self pkgs lib; } // import ./converted.nix { inherit self pkgs lib nixpkgs; }

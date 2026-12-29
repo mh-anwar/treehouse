@@ -142,6 +142,8 @@ DEFAULTS = {
     "OVER_BUDGET_GRACE_HOURS": "24",
     "DISK_LOW_FREE_PCT": "20",
     "DISK_CRITICAL_FREE_PCT": "10",
+    # held back on the system's disk and let go when it is nearly full (lib/sbreserve.py): auto, a size (8G), off
+    "DISK_RESERVE": "auto",
     # when the machine restarts for updates and on SCHEDULED_REBOOT_DAYS
     "REBOOT_TIME": "04:00",
     "SCHEDULED_REBOOT_DAYS": "Wed,Sun",

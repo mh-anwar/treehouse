@@ -171,6 +171,18 @@ class QuietWatch(unittest.TestCase):
         self.assertEqual([k for k, _ in self.sent], ["down", "back"])
         self.assertTrue(self.sent[1][1]["inbox_only"])
 
+    def test_a_machine_whose_sign_in_ran_out_is_not_off(self):
+        said = []
+        self.tick(1)
+        self.online.discard("oakbox")
+        with mock.patch.object(recovery, "tailscale_peers", lambda bx: {
+                "birchbox": {"online": True}, "oakbox": {"online": False, "expired": True}, "_self": {"online": True}}), \
+                mock.patch.object(recovery, "alert", lambda cfg, kind, title, text, **k: said.append((title, text))):
+            self.tick(60)
+        self.assertEqual([t for t, _ in said], ["oakbox is signed out of Tailscale"])
+        self.assertIn("Temporarily extend key", said[0][1])
+        self.assertNotIn("power button", said[0][1])
+
     def test_planned_maintenance_silences_the_watch_and_the_gates_and_ends_by_itself(self):
         now = self.clock[0]
         self.marks = {"oakbox": rec.clean_mark({"at": now, "until": now + 24 * 3600, "why": "new disk"}, now)}

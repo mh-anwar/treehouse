@@ -74,6 +74,7 @@ EXCLUDES = [
     "/home/*/.bun/install/cache", "/home/*/.cargo/registry", "/home/*/.rustup", "/home/*/go/pkg/mod",
     "/home/*/.nvm/versions", "/home/*/snap", "/home/*/.t3/runtime",
     "/home/*/.local/share/docker", "/var/lib/docker", "/var/lib/containerd", "/swap.img", "/swap.treehouse",
+    "/home/.treehouse-disk-reserve",
     "node_modules", ".next", ".turbo", ".venv", "__pycache__", "*.sock",
 ]
 # Not "build", "dist" or "target": a pattern without a / matches that name anywhere, and folders with those names
