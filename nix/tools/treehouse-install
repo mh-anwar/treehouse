@@ -278,12 +278,17 @@ def holds_treehouse(d):
 def blank(d):
     """An unnamed disk must read as a single erased pattern from start to end.
     Neither lsblk nor a sample can rule out a lost partition table with intact files."""
-    remaining = int(d["size"])
+    remaining = size = int(d["size"])
+    last = -1
     pattern = None
     chunk = 8 << 20
     try:
         with open(f"/dev/{d['name']}", "rb") as f:
             while remaining > 0:
+                percent = 100 * (size - remaining) // size
+                if screen.photographed and size >= MIN_BYTES and percent != last:
+                    screen.show("TH-27", percent=percent, drives=[drive_short(d)])
+                    last = percent
                 n = min(remaining, chunk)
                 data = f.read(n)
                 if len(data) != n:
@@ -775,8 +780,15 @@ def install(a, url):
     else:
         same_drive(a)
     # A new boot requires fresh consent. Only this invocation can retry its own partitioning.
-    if not (a["password"] or a.get("drive") or a.get("picked") or a.get("partitioning")) and holds_data(a["disk"]):
-        raise Failed("The drive is no longer blank. Nothing was erased.", "TH-33")
+    if not (a["password"] or a.get("drive") or a.get("picked") or a.get("partitioning")):
+        if holds_data(a["disk"]):
+            raise Failed("The drive is no longer blank. Nothing was erased.", "TH-33")
+        # The complete read can take hours. Recheck the code and physical device after it.
+        if a.get("join_code"):
+            ok, text = try_code(a)
+            if not ok:
+                raise Failed(f"The code on this stick isn't accepted: {text}.", "TH-32")
+        same_drive_alone(a)
     screen.erased = drive_short(a["disk"])
     screen.show("TH-20", step=0)
     a["partitioning"] = True

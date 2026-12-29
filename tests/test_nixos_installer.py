@@ -206,6 +206,16 @@ class Unattended(unittest.TestCase):
         # neither the main machine's name nor an address from Tailscale: those come with its answer
         self.assertEqual(ti.linked(a), {"BOX_ROLE": "secondary", "SHARE_SETTINGS": "on", "JOIN_MODE": "closed"})
 
+    def test_blank_check_must_finish_with_a_valid_code(self):
+        a = {"join": "", "join_code": "test", "host": "oakbox", "authkey": "one-use", "password": "",
+             "disk": disk("sda", serial="1234")}
+        with mock.patch.object(ti, "partition") as erase, mock.patch.object(ti, "tailscale_key", return_value=True), \
+                mock.patch.object(ti, "same_drive_alone"), mock.patch.object(ti, "holds_data", return_value=False), \
+                mock.patch.object(ti, "try_code", side_effect=[(True, "oakbox"), (False, "expired")]):
+            with self.assertRaisesRegex(ti.Failed, "expired"):
+                ti.install(a, "test")
+            erase.assert_not_called()
+
     def test_unattended_join_needs_a_positive_answer_before_erasing(self):
         a = {"join": "", "join_code": ti.join_module().new_code("100.64.0.1"), "host": "oakbox",
              "authkey": "one-use", "password": ""}

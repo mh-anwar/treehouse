@@ -423,10 +423,14 @@ def work_dir():
 
 def keep(name, data):
     path = os.path.join(work_dir(), name)
-    fd = os.open(path + ".new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(data if isinstance(data, str) else json.dumps(data, indent=1))
-    os.replace(path + ".new", path)
+    fd, staged = tempfile.mkstemp(dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(data if isinstance(data, str) else json.dumps(data, indent=1))
+        os.replace(staged, path)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(staged)
     return path
 
 
