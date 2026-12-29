@@ -81,7 +81,7 @@ then, except for source files you supplied yourself. Not going on with a plan: `
 ## 5. Check, then hand over
 Use the chosen owner and host in place of the example names. Once it is in Tailscale, check
 `ssh ada@oakbox treehouse-screen --json` until `kind` is `ready` (`partly`: fix what
-`data.missing` names). Apply the owner's access and notification choices from [INSTALL.md](../INSTALL.md)
+`data.missing` names). Apply the chosen access and notification settings from [INSTALL.md](../INSTALL.md)
 step 3, then continue from step 4. For a joining machine, check the main machine's shared settings and
 `box machines check` before applying any local overrides. Tell the person the dashboard's
 address. Keep the stick private until you verify that it erased its answers. A failed write can leave

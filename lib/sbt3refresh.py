@@ -66,7 +66,7 @@ def _failed(cfg, rec, now, why):
 
 
 def schedule(cfg, *, requested=False):
-    """Serialize the maintenance pass and an owner's request before publishing a new attempt."""
+    """Serialize the maintenance pass and a manual request before publishing a new attempt."""
     if not target(cfg):
         return "off"
     try:
