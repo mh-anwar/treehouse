@@ -214,9 +214,9 @@ def fold(events):
             k = tasks[ev["task"]]
             # A managed completion must pass the queue and review gates on replay too.
             guards = (sbteamattempt,) if k.get("attempts") else ()
-            if t == "done" and "resolution" in ev:
-                guards = PARTS
-            if any(part.check(state, ev) for part in guards):
+            if t == "done":
+                guards = PARTS if "resolution" in ev else (*guards, sbteammerge)
+            if _ended(k) and t != "progress" or any(part.check(state, ev) for part in guards):
                 state.setdefault("conflicts", []).append(ev)
                 continue
             k["last"] = ev.get("ts")
@@ -245,6 +245,19 @@ def fold(events):
     return state
 
 
+def _ended(k):
+    """Finished with its result found on the target, or cancelled for good. A line that comes late changes nothing about that."""
+    return k["state"] == "done" and bool(k.get("accepted") or k.get("resolution"))
+
+
+def _happened(state, ev, ids):
+    """Did a line do to one of these tasks what it says? Anybody can write one that the board doesn't count."""
+    if sbteammerge.landed(ev):
+        return any((k := state["tasks"].get(i)) and k["state"] == "done" and k.get("accepted") == ev["commit"]
+                   for i in sbteammerge.finished(ev) if i in ids)
+    return ev.get("type") not in ("done", "blocked", "release", "claim") or all(e["id"] != ev["id"] for e in state.get("conflicts", ()))
+
+
 def _check(state, ev):
     """Error text if the event conflicts with the board (under the lock), else None."""
     t, who = ev["type"], ident(ev["by"], ev.get("as", ""))
@@ -252,6 +265,8 @@ def _check(state, ev):
         k = state["tasks"].get(ev.get("task"))
         if not k:
             return f"no task #{ev.get('task')}"
+        if _ended(k) and t != "progress":
+            return f"task #{k['id']} is already done"
         if t == "claim":
             if k["state"] == "done":
                 return f"task #{k['id']} is already done"
@@ -332,9 +347,9 @@ def relevant(ev, user, label="", mode="me", my_tasks=()):
     t = ev.get("type")
     if mode == "any":
         return True
-    landed = sbteammerge.landed(ev)
-    if landed:
-        return bool(set(landed) & set(my_tasks)) if mode == "me" else mode[5:] in map(str, landed)
+    if sbteammerge.landed(ev):
+        done = sbteammerge.finished(ev)
+        return bool(set(done) & set(my_tasks)) if mode == "me" else mode[5:] in map(str, done)
     if mode.startswith("task:"):
         return t in ("done", "blocked", "release") and str(ev.get("task")) == mode[5:]
     to = ev.get("to")
@@ -417,19 +432,26 @@ def wait_for(tdir, user, label="", mode="me", since=None, timeout=540.0):
         mine = tasks_by(events, user, label)
         deadline = time.monotonic() + timeout
         pending = [e for e in events if e["id"] > since]
+        late = []        # landings the remote hasn't confirmed: looked up again, a repository can be busy for a moment
         while True:
             hits = [e for e in pending if relevant(e, user, label, mode, mine)]
+            if hits and mode != "any":
+                state = fold(events)
+                hits = [e for e in hits if _happened(state, e, {int(mode[5:])} if mode.startswith("task:") else mine)]
             if hits:
                 return hits
             mine |= tasks_by(pending, user, label)
             left = deadline - time.monotonic()
             if left <= 0:
                 return []
-            w.wait(left)
+            late = [e for e in late + pending if sbteammerge.landed(e) and not sbteammerge.confirmed(e)][-20:]
+            w.wait(min(left, 15) if late else left)
             new, off = read_events(tdir, cursor, off)
+            events += new
+            sbteammerge.confirm(tdir, late)
             if new:
                 cursor = new[-1]["id"]
-            pending = [e for e in new if e["id"] > since]
+            pending = [e for e in late if sbteammerge.confirmed(e)] + [e for e in new if e["id"] > since]
     finally:
         w.close()
 
@@ -1150,8 +1172,10 @@ def run_relay(name, tdir, send=None, once=False):
         allev, _ = read_events(tdir)
         events = [e for e in allev if e["id"] > since]
         mine = tasks_by(allev, user, "") | {i for lab in routes for i in tasks_by(allev, user, lab)}
-        by_thread = {}
+        by_thread, state = {}, fold(allev)
         for e in events:
+            if not _happened(state, e, mine):
+                continue
             if e.get("type") == "brief":
                 for thread in briefs:
                     by_thread.setdefault(thread, []).append(e)
@@ -1203,7 +1227,7 @@ def crew_triggers(role, events, since_id, now=None):
         why += [f"{w} posted the same message {n} times (looping?)" for (w, _), n in last.items() if n >= 3]
         why += [f"task #{e['task']} is blocked: {e.get('text', '')}" for e in new if e.get("type") == "blocked"]
     elif role == "comms":
-        n = [e for e in new if e.get("type") in ("done", "decision", "blocked") or sbteammerge.landed(e)]
+        n = [e for e in new if e.get("type") in ("done", "decision", "blocked") or sbteammerge.finished(e)]
         if n:
             why.append(f"{len(n)} finished tasks/decisions/blockers since the last brief")
     elif role == "platform-engineer":
@@ -1472,12 +1496,13 @@ def main(argv, cfg, request=None):
         mode = f"task:{a.task}" if a.task else a.mode
         if a.task:
             evs, _ = read_events(tdir)
-            k = fold(evs)["tasks"].get(a.task)
+            state = fold(evs)
+            k = state["tasks"].get(a.task)
             if not k:
                 sys.exit(f"no task #{a.task}")
             if k["state"] in ("done", "blocked"):  # already happened: no need to block
-                hit = [e for e in evs if e.get("task") == a.task and e["type"] in ("done", "blocked")
-                       or a.task in sbteammerge.landed(e)][-1:]
+                hit = [e for e in evs if (e.get("task") == a.task and e["type"] in ("done", "blocked") or sbteammerge.landed(e))
+                       and _happened(state, e, {a.task})][-1:]
                 out({"ok": True, "events": hit}, "\n".join(fmt_event(e) for e in hit))
                 return 0
         t0 = time.monotonic()
