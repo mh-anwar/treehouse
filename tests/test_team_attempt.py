@@ -698,6 +698,35 @@ class AttemptTest(unittest.TestCase):
         self.cli(*args, thread="other", ok=False)
         self.assertEqual(path.read_bytes(), b"")
 
+    def test_publish_names_actual_branch_tip_and_how_to_fix_a_missing_push(self):
+        self.start(out="page")
+        tip = self.push("page")
+        local = self.commit("not pushed", tip)
+        for _ in range(2):
+            error = self.cli("attempt", "publish", 1, "--gen", 1, "--commit", local, ok=False)["error"]
+            for word in ("page", tip, "push", "publish"):
+                self.assertIn(word, error.lower())
+        self.assertEqual(attempts.current(self.task())["late"], [local])
+        self.git("update-ref", "refs/heads/page", local)
+        self.cli("attempt", "publish", 1, "--gen", 1, "--commit", local)
+        self.assertEqual(attempts.published(self.task()), local)
+        self.assertEqual(self.cli("recover")["late"], [])
+
+    def test_newer_work_does_not_hide_the_published_commit(self):
+        self.start(out="page")
+        tip = self.push("page")
+        self.cli("attempt", "publish", 1, "--gen", 1, "--commit", tip)
+        newer = self.commit("more work", tip)
+        self.git("update-ref", "refs/heads/page", newer)
+        report = self.cli("recover")
+        row = report["rows"][0]
+        self.assertEqual((row["status"], row["commit"]), ("verify", tip))
+        self.assertIn("newer", row["next"].lower())
+        self.assertEqual(report["late"][0]["commit"], newer)
+        result = self.cli("attempt", "takeover", 1, "--gen", 1, "--launch", "retry")
+        self.assertEqual(result["attempt"]["commit"], tip)
+        self.assertEqual(result["attempt"]["gen"], 1)
+
     def test_checkpoint_disagreement_does_not_hide_either_commit(self):
         self.start(out="page")
         tip = self.push("page")

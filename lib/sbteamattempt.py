@@ -195,6 +195,9 @@ def _apply(k, e):
         a["rejected"] = True
     if op == "publish":
         a.pop("rejected", None)
+        # The worker may have pushed a previously reported local commit and retried.
+        if "late" in a:
+            a["late"] = [c for c in a["late"] if c != e["commit"]]
         if _matches(LAUNCH, e.get("recovered_launch")):
             a["recovered_launch"] = e["recovered_launch"]
             a["recovered_id"] = e["id"]
@@ -296,15 +299,25 @@ def _exists(repo, ref):
     return status == 0
 
 
-def _probe(repo, a, commit="", tips=None):
-    """A branch tip wins over a checkpoint. Only search other refs if the branch has no result."""
-    ref = "refs/heads/" + a["out"]
-    tip = tips.get(a["out"], "") if tips is not None else ""
-    if tips is None and _exists(repo, ref):
+def _tip(repo, branch):
+    ref = "refs/heads/" + branch
+    if _exists(repo, ref):
         code, raw = _git(repo, "show-ref", "--verify", "--hash", "--", ref)
         tip = raw.decode("ascii", "replace")
         if code or not _matches(REVS, tip) or _git(repo, "cat-file", "-t", tip) != (0, b"commit"):
-            raise ValueError("Check the output branch before retrying.")
+            raise ValueError("Check the branch before retrying.")
+        return tip
+    return ""
+
+
+def _contains(repo, tip, commit):
+    return tip == commit or _git(repo, "merge-base", "--is-ancestor", commit, tip)[0] == 0
+
+
+def _probe(repo, a, commit="", tip=None):
+    """A branch tip wins over a checkpoint. Only search other refs if the branch has no result."""
+    if tip is None:
+        tip = _tip(repo, a["out"])
     base = a["base"] if a["stage"] == "build" else ""
     if tip and tip != base:
         return tip
@@ -351,7 +364,7 @@ def _launch(state, k, e, repo):
             raise ValueError("Use a full commit id.")
         found = _probe(repo, a, commit)
         if found and not outdated and not (a.get("rejected") and found == a["commit"]):
-            if a["state"] == "published" and found != a["commit"]:
+            if a["state"] == "published" and not _contains(repo, found, a["commit"]):
                 raise ValueError("The output branch moved. Check the original published commit.")
             if a["state"] == "published":
                 return a["event"]
@@ -378,6 +391,14 @@ def _launch(state, k, e, repo):
         if not published(k) or current(k, "test") and not published(k, "test"):
             raise ValueError("Wait for the build and any independent tests to be published.")
         e["inputs"] = {s: published(k, s) for s in ("build", "test") if published(k, s)}
+
+
+def late_error(e):
+    if e.get("branch_tip"):
+        tip = e["branch_tip"]
+        return (f"The branch {e['out']} is at {tip}, not at {e['commit']}. "
+                f"Push your commit and try again, or publish {tip}.")
+    return "The result was already decided or replaced. The late commit is recorded for inspection."
 
 
 def prepare(state, e, repo, now):
@@ -419,13 +440,16 @@ def prepare(state, e, repo, now):
             if op == "publish" and _matches(REVS, e.get("commit")):
                 if stage == "build" and e["commit"] == a["base"]:
                     raise ValueError("The base commit is not a build result.")
-                found = _probe(repo, a, e["commit"])
+                tip = _tip(repo, a["out"])
+                found = _probe(repo, a, e["commit"], tip)
                 if not found:
                     raise ValueError("Push that commit to the team repository before publishing.")
                 if found != e["commit"]:
+                    if found != tip:
+                        raise ValueError("Push that commit to the output branch before publishing.")
+                    e.update(late=True, out=a["out"], branch_tip=tip)
                     if e["commit"] in a.get("late", ()):
-                        raise ValueError("This different commit is already recorded for inspection.")
-                    e["late"] = True
+                        raise ValueError(late_error(e))
     if e["type"] == "attempt":
         e["ts"] = now
 
@@ -437,7 +461,9 @@ def _status(k, a, repo, tips):
     try:
         if tips is None:
             raise ValueError
-        found = _probe(repo, a, tips=tips)
+        found = _probe(repo, a, tip=tips.get(a["out"], ""))
+        if state == "published" and found and found != a["commit"] and _contains(repo, found, a["commit"]):
+            return "verify", "The branch has newer work. Verify the original published commit.", a["commit"]
     except ValueError:
         return "uncertain", "Check the team repository before deciding whether to retry.", ""
     if state == "published" and found != a["commit"]:

@@ -309,7 +309,7 @@ def append(tdir, ev, check=True):
             # Return the exact reply acknowledged under this lock, including its author.
             return next(e for e in events if e["id"] == ev["reply"])
         if ev.get("type") == "attempt" and ev.get("late"):
-            raise ValueError("The result was already decided or replaced. The late commit is recorded for inspection.")
+            raise ValueError(sbteamattempt.late_error(ev))
         return stored
     finally:
         os.close(fd)  # releases the lock
