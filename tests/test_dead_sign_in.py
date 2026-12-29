@@ -22,7 +22,7 @@ if _home is not None:
 
 TOKEN = "sk-ant-oat01-" + "a" * 90
 CREDS = os.path.join(TMP, ".claude", ".credentials.json")
-CODEX = '''while read -r line; do case $line in *'"id": 2'*) echo '{"id":2,%s}';; *'"id": 1'*) echo '{"id":1,"result":{}}';; esac; done'''
+CODEX = '''while read -r line; do case $line in *'"id": 3'*) echo '{"id":3,"result":{"account":{"type":"chatgpt"}}}';; *'"id": 2'*) echo '{"id":2,%s}';; *'"id": 1'*) echo '{"id":1,"result":{}}';; esac; done'''
 GH_401 = "echo '  - Error: HTTP 401: Bad credentials (https://api.github.com/)' >&2; exit 1"
 GH_OFFLINE = "echo '  - The token is invalid. - Error: Get \"https://api.github.com/\": connection refused' >&2; exit 1"
 
@@ -92,6 +92,45 @@ class DeadSignIn(unittest.TestCase):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w") as f:
             f.write(text)
+
+    def test_explicit_checks_confirm_or_reject_only_the_saved_file(self):
+        self.save(box.CODEX_AUTH)
+        self.assertEqual(box.sign_in_state("codex"), "saved")
+        self.fake("codex", codex('"result":{"rateLimits":{}}'))
+        self.assertTrue(box.portal_login_wait("codex", 1)["done"])
+        self.assertEqual(box.sign_in_state("codex"), "verified")
+        for reason in ("401 expired", "refresh_token_reused", "Your refresh token was already used"):
+            self.fake("codex", codex('"error":{"message":"' + reason + '"}'))
+            with mock.patch.dict(os.environ, OPENAI_API_KEY="different", CODEX_API_KEY="other"):
+                self.assertFalse(box.portal_login_wait("codex", 1)["ok"])
+                self.assertFalse(box.portal_logged_in("codex"))
+                self.assertEqual(box.accounts_info()["accounts"]["codex"]["state"], "rejected")
+            self.fake("codex", "exit 1")
+            self.assertFalse(box.portal_login_wait("codex", 1)["ok"])
+            self.assertEqual(box.sign_in_state("codex"), "rejected")
+        self.save(box.CODEX_AUTH, "replacement")
+        self.assertEqual(box.sign_in_state("codex"), "saved")
+        self.fake("codex", """while read -r line; do case $line in *'"refreshToken": false'*)
+            echo '{"id":3,"result":{"account":null,"requiresOpenaiAuth":true}}';; esac; done""")
+        self.assertFalse(box.portal_login_wait("codex", 1)["ok"])
+        self.assertEqual(box.sign_in_state("codex"), "rejected")
+
+    def test_check_racing_a_replacement_stays_unverified(self):
+        self.save(box.CODEX_AUTH)
+        def changed():
+            self.save(box.CODEX_AUTH, "different")
+            return True
+        with mock.patch.object(box, "codex_dead", changed):
+            self.assertFalse(box.portal_login_wait("codex", 1)["ok"])
+            self.assertEqual(box.sign_in_state("codex"), "saved")
+
+    def test_rejected_claude_token_beats_an_old_console_file(self):
+        self.save(box.CLAUDE_TOKEN)
+        self.save(CREDS, json.dumps({"claudeAiOauth": {"accessToken": "a"}}))
+        self.fake("claude", claude_says(is_error=True, result="Not logged in") + "; exit 1")
+        self.assertFalse(box.portal_login_wait("claude", 1)["ok"])
+        self.assertFalse(box.portal_logged_in("claude"))
+        self.assertEqual(box.sign_in_state("claude"), "rejected")
 
     def test_a_dead_one_gets_a_new_sign_in(self):
         for key, (path, dead, works, _) in TOOLS.items():

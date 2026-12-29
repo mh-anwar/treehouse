@@ -1,5 +1,6 @@
 """AI and GitHub sign-ins: which account each one is, sharing them between machines, signing in and out."""
 
+import datetime
 import json
 import os
 import re
@@ -7,6 +8,7 @@ import shlex
 import shutil
 import signal
 import subprocess
+import tempfile
 import threading
 import time
 
@@ -103,24 +105,32 @@ def _answer(out):
 
 def claude_token_dead(token):
     # `claude auth status` calls any token signed in without trying it, so this is one very short real question
-    d = _answer(_ask(["claude", "-p", "Say ok", "--model", "haiku", "--no-session-persistence", "--strict-mcp-config",
-                      "--setting-sources=", "--tools=", "--output-format", "json"],
-                     drop=("CLAUDE", "ANTHROPIC"), CLAUDE_CODE_OAUTH_TOKEN=token))
-    return d.get("api_error_status") == 401 or bool(d.get("is_error")) and "revoked" in str(d.get("result")).lower()
+    out = _ask(["claude", "-p", "Say ok", "--model", "haiku", "--no-session-persistence", "--strict-mcp-config",
+                "--setting-sources=", "--tools=", "--output-format", "json"],
+               drop=("CLAUDE", "ANTHROPIC"), CLAUDE_CODE_OAUTH_TOKEN=token)
+    if out and out[0] and re.search(r"(?im)^\s*not logged in\b", out[1] + "\n" + out[2]):
+        return True
+    d = _answer(out)
+    if d.get("api_error_status") == 401 or d.get("loggedIn") is False or (
+            d.get("is_error") and re.search(r"revoked|not logged in|please log in|sign in again", str(d.get("result")), re.I)):
+        return True
+    return False if d.get("is_error") is False else None
 
 
 def claude_login_dead():
-    return _answer(_ask(["claude", "auth", "status"], drop=("CLAUDE", "ANTHROPIC"))).get("loggedIn") is False
+    status = _answer(_ask(["claude", "auth", "status"], drop=("CLAUDE", "ANTHROPIC"))).get("loggedIn")
+    return not status if isinstance(status, bool) else None
 
 
 def codex_dead():
     """`codex login status` only reads the file. Reading the plan's limits goes to ChatGPT and uses nothing up."""
-    env = {k: v for k, v in user_env().items() if k != "OPENAI_API_KEY"}
+    env = {k: v for k, v in user_env().items() if k not in ("OPENAI_API_KEY", "CODEX_API_KEY")}
+    env["CODEX_HOME"] = os.path.dirname(CODEX_AUTH)
     try:
         p = subprocess.Popen(["codex", "app-server"], env=env, cwd="/", stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              stderr=subprocess.DEVNULL, text=True, errors="replace", start_new_session=True)
     except OSError:
-        return False
+        return None
 
     def stop():  # the whole group: the command is a wrapper around the real program
         try:
@@ -131,21 +141,40 @@ def codex_dead():
     timer.start()
     try:
         for m in ({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "treehouse", "version": "1"}}},
-                  {"method": "initialized"}, {"id": 2, "method": "account/rateLimits/read"}):
+                  {"method": "initialized"}, {"id": 3, "method": "account/read", "params": {"refreshToken": False}}):
             p.stdin.write(json.dumps(m) + "\n")
         p.stdin.flush()
         for line in p.stdout:
             d = _answer((0, line, ""))
-            if d.get("id") == 2:
-                said = str((d.get("error") or {}).get("message") or "")
-                return "401 Unauthorized" in said or "sign in again" in said.lower()
+            if d.get("id") not in (2, 3):
+                continue
+            if d.get("error"):
+                said = str(d["error"])
+                return True if re.search(r"\b401\b|sign in again|not logged in|refresh[_ ]token.*(?:used|expired|revoked)",
+                                         said, re.I) else None
+            result = d.get("result")
+            if not isinstance(result, dict):
+                return None
+            if d["id"] == 3:
+                if "account" in result and result["account"] is None and result.get("requiresOpenaiAuth") is not False:
+                    return True
+                if not isinstance(result.get("account"), dict) or result["account"].get("type") != "chatgpt":
+                    return None  # API key or another provider: this check only verifies subscriptions
+                p.stdin.write(json.dumps({"id": 2, "method": "account/rateLimits/read"}) + "\n")
+                p.stdin.flush()
+            else:
+                return False if isinstance(result.get("rateLimits"), dict) else None
     except OSError:
         pass
     finally:
         timer.cancel()
         stop()
-        p.communicate()
-    return False
+        try:
+            p.communicate(timeout=2)
+        except subprocess.TimeoutExpired:
+            p.stdout.close()
+            p.wait(timeout=2)
+    return None
 
 
 def gh_dead():
@@ -154,37 +183,66 @@ def gh_dead():
     return "HTTP 401" in said or "not logged in" in said
 
 
-def ask_tool(key):
-    """Ask the tool whether its saved sign-in still works, and remember a clear no for that version of the file.
-    When it can't tell (offline, too slow, an answer nobody expected), the file decides, as everywhere else."""
-    token = account_read("claude") if key == "claude" else ""
-    path, dead = {
-        # the claude launcher uses the one-year token whenever there is one, so that is the sign-in to ask about
-        "claude": (CLAUDE_TOKEN, lambda: claude_token_dead(token)) if token else
-                  (os.path.join(HOME, ".claude", ".credentials.json"), claude_login_dead),
-        "codex": (CODEX_AUTH, codex_dead), "gh": (GH_HOSTS, gh_dead),
-    }[key]
-    version = file_version(path)  # before asking: a sign-in that finishes meanwhile is never marked
+def sign_in_path(key):
+    if key == "claude":
+        return CLAUDE_TOKEN if nonempty(CLAUDE_TOKEN) else os.path.join(HOME, ".claude", ".credentials.json")
+    return CODEX_AUTH if key == "codex" else GH_HOSTS
+
+
+def sign_in_state(key):
+    """No provider calls on a status page, SSH poll or placement. A changed file needs a new check."""
+    path = sign_in_path(key)
+    version = file_version(path)
     if not version:
-        return
-    gone = dead()
+        return "missing"
+    if not saved_sign_in(path):
+        return "rejected"
     seen = sb.read_json(SIGNED_OUT, {}) or {}
-    if gone == (seen.get(path) == version):
-        return
-    seen.pop(path, None)
-    if gone:
-        seen[path] = version
+    check = (seen.get("verified") or {}).get(path) or {}
+    if check.get("version") == version and 0 <= time.time() - check.get("at", 0) < 600:
+        return "verified"
+    return "saved"
+
+
+def ask_tool(key):
+    """True for a confirmed sign-in, False for a rejection, None for an inconclusive check.
+    Serialize probes of the same saved credentials. Never mark a newer file with an older answer."""
+    path = sign_in_path(key)
+    version = file_version(path)
+    if not version:
+        return None
     try:
         os.makedirs(os.path.dirname(SIGNED_OUT), exist_ok=True)
-        sb.write_json(SIGNED_OUT, seen, mode=0o600)
+        with sb.file_lock(SIGNED_OUT + ".lock", wait=0):
+            if key == "claude" and path == CLAUDE_TOKEN:
+                token = account_read(key)
+                gone = claude_token_dead(token) if token else True
+            else:
+                gone = {"claude": claude_login_dead, "codex": codex_dead, "gh": gh_dead}[key]()
+            if path != sign_in_path(key) or file_version(path) != version:
+                return None
+            seen = sb.read_json(SIGNED_OUT, {}) or {}
+            verified = seen.setdefault("verified", {})
+            verified.pop(path, None)
+            if gone is True:
+                seen[path] = version
+            elif gone is False:
+                seen.pop(path, None)
+                verified[path] = {"version": version, "at": time.time()}
+            sb.write_json(SIGNED_OUT, seen, mode=0o600)
+            return None if gone is None else not gone
     except OSError:
-        pass
+        return None
 
 
 def portal_logged_in(key, fresh=False):
     """Signed in, by the saved files. fresh=True asks the tool itself first (up to ASK_LIMIT seconds)."""
     if fresh and key in ("claude", "codex", "gh"):
         ask_tool(key)
+    if key in ("claude", "codex"):
+        path = sign_in_path(key)
+        if nonempty(path):
+            return saved_sign_in(path)  # unrelated environment keys cannot hide rejection
     if key == "gh":
         return gh_ok()
     if key == "t3connect":
@@ -212,8 +270,9 @@ def _jwt_claims(tok):
     import base64
     try:
         part = tok.split(".")[1]
-        return json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
-    except (IndexError, ValueError, TypeError):
+        claims = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+        return claims if isinstance(claims, dict) else {}
+    except (AttributeError, IndexError, ValueError, TypeError):
         return {}
 
 
@@ -247,8 +306,13 @@ def login_account(key):
 
 def portal_logout(key):
     """Sign this machine out of one AI account (the per-machine table's "Sign out"), so a different account can sign
-    in here. Claude: this machine also keeps its own account from now on (federation would copy the other
-    machines' sign-in straight back)."""
+    in here. Leave the group before removing the file so a concurrent push cannot sign this machine back in."""
+    with sb.file_lock(ACCOUNTS_CONF + ".lock"):
+        _set_account_group(key, f"{me_box()}-{time.time_ns() % 1000000000}")
+        return _logout_files(key)
+
+
+def _logout_files(key):
     files = {"claude": [os.path.join(HOME, ".claude", ".credentials.json"), CLAUDE_TOKEN],
              "codex": [os.path.join(HOME, ".codex", "auth.json")], "antigravity": [AGY_TOKEN]}[key]
     for f in files:
@@ -256,9 +320,6 @@ def portal_logout(key):
             os.unlink(f)
         except FileNotFoundError:
             pass
-    # a group of its own, with a fresh name: no machine that shared this one copies its sign-in back
-    if account_group(key) != me_box():
-        set_account_group(key, f"{me_box()}-{int(time.time()) % 100000}")
     if key == "antigravity":
         try:
             os.unlink(AGY_CHECK)
@@ -269,9 +330,8 @@ def portal_logout(key):
 
 
 # AI subscriptions per machine (Claude, ChatGPT, Google): machines in the same group for a provider share one sign-in,
-# copied between them (the newest wins); different groups use different subscriptions. Claude starts in one shared
-# group ("") as before; ChatGPT and Google start with a group of their own on each machine (they were never copied,
-# and a machine may be signed in to a different account). "Same as oakbox" puts a machine in oakbox's group.
+# copied between them (the newest wins). Each person's linked machines start in their shared group ("").
+# An explicit choice always wins, including private groups created before the machine was updated.
 # What is copied: Claude's one-year token (`claude setup-token`), Codex's ~/.codex/auth.json, Antigravity's token
 # file. Codex's refresh token rotates when used: the machine that refreshes first gets the new one and the tick copies
 # it to the rest of the group within ~10 minutes (Codex re-reads auth.json when it changes, same account only).
@@ -284,17 +344,19 @@ ACCOUNT_MAX = 64 << 10
 
 
 def _accounts_conf():
-    c = sb.read_json(ACCOUNTS_CONF, {}) or {}
-    return c if isinstance(c, dict) else {}
+    c = sb.read_json(ACCOUNTS_CONF, None)
+    if isinstance(c, dict) and isinstance(c.get("groups", {}), dict):
+        return c
+    # An unreadable choice must never silently opt a private machine back into sharing.
+    return {"groups": dict.fromkeys(ACCOUNT_FILES, me_box())} if os.path.lexists(ACCOUNTS_CONF) else {}
 
 
 def account_group(key, conf=None):
-    g = ((conf or _accounts_conf()).get("groups") or {}).get(key)
-    if isinstance(g, str) and (g == "" or GROUP_RE.fullmatch(g)):
-        return g
-    if key == "claude":
-        return me_box() if os.path.exists(CLAUDE_OWN) else ""
-    return me_box()
+    groups = (_accounts_conf() if conf is None else conf).get("groups", {})
+    if key in groups:
+        g = groups[key]
+        return g if isinstance(g, str) and (not g or GROUP_RE.fullmatch(g)) else me_box()
+    return me_box() if key == "claude" and os.path.exists(CLAUDE_OWN) else ""
 
 
 def claude_group():
@@ -308,6 +370,14 @@ def _file_hash(path):
             return hashlib.sha256(f.read()).hexdigest()
     except OSError:
         return ""
+
+
+def _codex_refresh(text):
+    try:
+        dt = datetime.datetime.fromisoformat(json.loads(text).get("last_refresh"))
+        return int((dt if dt.tzinfo else dt.replace(tzinfo=datetime.timezone.utc)).timestamp())
+    except (TypeError, ValueError, AttributeError, OSError, OverflowError):
+        return None
 
 
 def account_age(key):
@@ -324,16 +394,19 @@ def account_age(key):
     if key == "codex":
         try:
             with open(path) as f:
-                ts = str((json.load(f) or {}).get("last_refresh") or "")
-            import datetime
-            return int(datetime.datetime.fromisoformat(ts[:26].rstrip("Z") + "+00:00").timestamp()) if ts else mt
-        except (OSError, ValueError, AttributeError):
+                return _codex_refresh(f.read(ACCOUNT_MAX + 1)) or mt
+        except OSError:
             return mt
     return mt
 
 
 def set_account_group(key, g):
     """Move this machine to group g ("" = shared) for one provider."""
+    with sb.file_lock(ACCOUNTS_CONF + ".lock"):
+        _set_account_group(key, g)
+
+
+def _set_account_group(key, g):
     conf = _accounts_conf()
     old = account_group(key, conf)
     conf.setdefault("groups", {})[key] = g
@@ -372,7 +445,10 @@ def claude_token_info():
 
 def accounts_info():
     """Every provider's group and how new its sign-in is here (never the sign-in itself)."""
-    return {"ok": True, "accounts": {k: {"group": account_group(k), "age": account_age(k)} for k in ACCOUNT_FILES}}
+    accounts = {k: {"group": account_group(k), "age": account_age(k)} for k in ACCOUNT_FILES}
+    for key in ("claude", "codex"):
+        accounts[key]["state"] = sign_in_state(key)
+    return {"ok": True, "accounts": accounts}
 
 
 def account_read(key):
@@ -396,21 +472,28 @@ def account_valid(key, text):
     except ValueError:
         return False
     if key == "codex":
-        return isinstance(d, dict) and isinstance(d.get("tokens"), dict) and bool(d["tokens"].get("refresh_token"))
+        return (isinstance(d, dict) and not d.get("OPENAI_API_KEY") and d.get("auth_mode") in (None, "chatgpt")
+                and isinstance(d.get("tokens"), dict) and bool(d["tokens"].get("refresh_token")))
     return isinstance(d, dict) and isinstance(d.get("token"), dict)
 
 
-def account_write(key, text, age):
+def account_write(key, text, age, expected=None):
     """Take a sign-in from another machine in the same group (0600, atomically), dated as it was there."""
     if key == "claude":
         return save_claude_token(text.strip(), mtime=age)
     path = ACCOUNT_FILES[key]
     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-    tmp = path + ".treehouse-tmp"
-    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
-        f.write(text)
-    os.utime(tmp, (age, age))
-    os.replace(tmp, path)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        os.utime(tmp, (age, age))
+        if expected is not None and file_version(path) != expected:
+            return False  # the provider refreshed its own file while we were preparing the copy
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
     if key == "antigravity":
         try:
             os.unlink(AGY_CHECK)
@@ -419,18 +502,48 @@ def account_write(key, text, age):
     return True
 
 
+def _same_subscription(key, old, new):
+    a, b = json.loads(old), json.loads(new)
+    if key == "codex":
+        a, b = a["tokens"], b["tokens"]
+        # Members of one workspace can share its account ID. Keep separate user identities apart.
+        first, second = (_jwt_claims(tokens.get("id_token")) for tokens in (a, b))
+        return (bool(a.get("account_id")) and a["account_id"] == b.get("account_id")
+                and first.get("sub") == second.get("sub") and first.get("email") == second.get("email"))
+    return (bool(a.get("id_token_email")) and a["id_token_email"] == b.get("id_token_email")
+            or bool(a["token"].get("refresh_token")) and a["token"]["refresh_token"] == b["token"].get("refresh_token"))
+
+
 def account_put(req):
     """`box _portal account-put`: another machine's newer sign-in for a group this machine is in."""
     key = req.get("key") if isinstance(req, dict) else None
-    if key not in ACCOUNT_FILES:
+    if not isinstance(key, str) or key not in ACCOUNT_FILES or type(req.get("age")) is not int:
         return {"ok": False, "error": "bad request"}
-    age = int(req.get("age") or 0)
-    if str(req.get("group") or "") != account_group(key) or age <= account_age(key) or age > time.time() + 600:
+    with sb.file_lock(ACCOUNTS_CONF + ".lock"):
+        return _account_put(key, req)
+
+
+def _account_put(key, req):
+    version = file_version(ACCOUNT_FILES[key])
+    age = req["age"]
+    current = account_age(key)
+    if req.get("group") != account_group(key) or age <= max(1, current) or age > time.time() + 600:
         return {"ok": True, "kept": True}
     if not account_valid(key, req.get("text")):
         return {"ok": False, "error": "bad sign-in"}
-    account_write(key, req["text"], age)
+    if key == "codex":
+        refreshed = _codex_refresh(req["text"])
+        if refreshed != age and (refreshed is not None or current > 1):
+            return {"ok": True, "kept": True}  # never replace a rotation with a copy dated by its file time
     conf = _accounts_conf()
+    if version and key != "claude" and key not in conf.get("groups", {}):
+        # Upgrades can find a different subscription or an API key already in use here. Only an
+        # explicit group choice may replace it. Compare locally, never publish provider IDs.
+        old = account_read(key)
+        if not old or not _same_subscription(key, old, req["text"]):
+            return {"ok": True, "kept": True, "different_account": True}
+    if not account_write(key, req["text"], age, expected=version):
+        return {"ok": True, "kept": True}
     if (conf.get("stale") or {}).pop(key, None):
         sb.write_json(ACCOUNTS_CONF, conf, mode=0o600)
     return {"ok": True}
@@ -452,24 +565,30 @@ def account_push(peers, notes=None, keys=None, infos=None):
     """Copy this machine's sign-ins to the peers in the same group that have an older one (or none)."""
     mine = {}
     for k in keys or ACCOUNT_FILES:
+        version = file_version(ACCOUNT_FILES[k])
         text = account_read(k)
-        if text:
-            mine[k] = (text, account_group(k), account_age(k))
+        age = account_age(k)
+        if text and age > 1 and saved_sign_in(ACCOUNT_FILES[k]):
+            mine[k] = (text, account_group(k), age, version)
     if not mine:
         return
     for peer in peers:
         there = (infos or {}).get(peer) or peer_accounts(peer)
-        for k, (text, g, age) in mine.items():
+        for k, (text, g, age, version) in mine.items():
             v = (there or {}).get(k)
             if not v or str(v.get("group")) != g or int(v.get("age") or 0) >= age:
                 continue
+            if account_group(k) != g or file_version(ACCOUNT_FILES[k]) != version:
+                continue  # the sign-in changed during SSH discovery, retry on the next pass
             if v.get("old"):  # an older treehouse: its own Claude-only call
                 r = fed_remote_json(peer, "box _portal claude-token-put",
                                     json.dumps({"token": text.strip(), "mtime": age, "group": g}), timeout=60)
             else:
                 r = fed_remote_json(peer, "box _portal account-put",
                                     json.dumps({"key": k, "text": text, "age": age, "group": g}), timeout=60)
-            if r.get("ok") and not r.get("kept") and notes is not None:
+            if notes is not None and r.get("different_account"):
+                notes.append(f"{peer} kept a different {ACCOUNT_LABELS[k]} sign-in. Sign out there and choose Shared account to replace it.")
+            elif r.get("ok") and not r.get("kept") and notes is not None:
                 notes.append(f"{ACCOUNT_LABELS[k]} sign-in copied to {peer}")
 
 
@@ -485,11 +604,18 @@ def account_groups(key):
     here = me_box()
     age = account_age(key)
     out = {here: {"group": account_group(key), "signed_in": portal_logged_in(key), "age": age}}
+    if key in ("claude", "codex"):
+        out[here]["state"] = sign_in_state(key)
     for peer in sorted(fed_peers()):
         v = (peer_accounts(peer) or {}).get(key)
         if v is not None:
             out[peer] = {"group": str(v.get("group") or ""), "signed_in": bool(v.get("age")),
                          "age": int(v.get("age") or 0), "old": bool(v.get("old"))}
+            if key in ("claude", "codex"):
+                state = v.get("state")
+                if state not in ("verified", "saved", "missing", "rejected"):
+                    state = "saved" if v.get("age") else "missing"
+                out[peer].update(state=state, signed_in=state in ("saved", "verified"))
     return out
 
 
@@ -525,7 +651,7 @@ def account_share(key, choice, box=None):
     if groups[box]["group"] != g:
         groups[box]["group"], groups[box]["age"] = g, min(groups[box]["age"], 1)
     # the newest sign-in in that group copies itself to the rest now (here, or by asking the machine that has it)
-    holders = sorted((v["age"], m) for m, v in groups.items() if v["group"] == g and v["age"] > 1)
+    holders = sorted((v["age"], m) for m, v in groups.items() if v["group"] == g and v["age"] > 1 and v.get("state") != "rejected")
     src = holders[-1][1] if holders else ""
     if src == here:
         account_push([m for m in groups if m != here], keys=(key,))
@@ -542,7 +668,10 @@ def account_share(key, choice, box=None):
     mates = sorted(m for m, v in groups.items() if v["group"] == g and m != box)
     msg = f"{box} now uses " + (f"the same {label} subscription as {', '.join(mates)}." if mates else
                                 f"its own {label} subscription." if g else f"the shared {label} subscription.")
-    if src and src != box:
+    if key in ("claude", "codex"):
+        msg = f"{box} is in the {label} sign-in group" + (f" with {', '.join(mates)}." if mates else ".")
+        msg += f" Check that the sign-in works: box login {key} --check" + (f" --on {box}" if box != here else "")
+    elif src and src != box:
         msg += f" Its sign-in was copied from {src}."
     elif not src and groups[box]["signed_in"]:
         msg += f" It keeps the sign-in it has; sign out of {label} on {box} and in again to use another account."
@@ -717,6 +846,13 @@ def login_finished(key):
 
 def portal_login_wait(key, seconds):
     label = PORTAL_LOGINS[key][0]
+    if key in ("claude", "codex") and tmux("has-session", "-t", key).returncode != 0 and file_version(sign_in_path(key)):
+        result = ask_tool(key)
+        if result is False:
+            return {"ok": False, "state": "rejected", "error": f"{label} rejected the saved sign-in. Sign in again: box login {key}"}
+        if result is None:
+            return {"ok": False, "state": "unverified", "error": f"Couldn't verify the saved {label} sign-in. Try again: box login {key} --check"}
+        return {"ok": True, "done": True}
     deadline = time.time() + seconds
     while time.time() < deadline:
         if login_finished(key):

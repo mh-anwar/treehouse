@@ -253,7 +253,7 @@ def fed_peer_note(peer, key, ok):
 def portal_peer_login(key, check=False, box=None):
     """Start (or check) a login on each of this person's other machines, or only on `box`. Each machine answers with its
     own sign-in link and code, or done. [{"box", "done", "url", "code", "paste", "error"}]
-    A Claude sign-in started for one machine makes that machine keep its own Claude account ("local")."""
+    Choosing where to open a sign-in doesn't change the subscription group."""
     peers = sorted(fed_peers())
     if box:
         if box not in peers:
@@ -262,14 +262,18 @@ def portal_peer_login(key, check=False, box=None):
         peers = [box]
     out = []
     for peer in peers:
-        local = " local" if key == "claude" and box and not check else ""
-        cmd = f"box _portal {'login-check' if check else 'login-start'} {shlex.quote(key)}{local}"
+        cmd = f"box _portal {'login-check' if check else 'login-start'} {shlex.quote(key)}"
         r = fed_remote_json(peer, cmd, timeout=90)
         row = {"box": peer, "done": bool(r.get("done"))}
         if r.get("done"):
             fed_peer_note(peer, key, True)
         elif r.get("ok") and r.get("url"):
             row.update(url=str(r["url"]), code=r.get("code") or "", paste=bool(r.get("paste")))
+        elif check and r.get("state") in ("rejected", "unverified"):
+            row["error"] = (f"Sign in again: box login {key} --on {peer}" if r["state"] == "rejected" else
+                            f"Couldn't verify the sign-in. Try again: box login {key} --check --on {peer}")
+            if r["state"] == "rejected":
+                fed_peer_note(peer, key, False)
         elif not check:
             row["error"] = str(r.get("error") or "no answer")[:200]
         out.append(row)

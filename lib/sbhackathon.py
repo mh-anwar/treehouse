@@ -117,9 +117,12 @@ def probe(req):
     rc, so, _ = _run(["box", "login", "--json"], 90)
     logins = (_last_json(so).get("logins") or {}) if rc == 0 else {}
     out["signins_known"] = bool(logins)
+    out["unverified"] = []
     for k in SIGNINS:  # None: that agent isn't installed here
         v = logins.get(k)
         out["signins"][k] = bool(v.get("ok")) if isinstance(v, dict) else None
+        if k in ("claude", "codex") and out["signins"][k] and v.get("verified") is not True:
+            out["unverified"].append(k)
     sock, svc = _unit_exists("sb-t3.socket"), _unit_exists("t3code.service")
     out["t3_kind"] = "socket" if sock else "service" if svc else ""
     if _t3_serving(os.getuid()):
@@ -268,7 +271,11 @@ def assess(res, me, boxes, repos, envs, chosen=(), named_repo=""):
                     absent.append(k)
                 elif not v:
                     missing.append(k)
-            signed = [k for k in SIGNINS if (p.get("signins") or {}).get(k)]
+            unverified = p.get("unverified") or []
+            for k in SIGNINS:
+                if k in unverified:
+                    prob(f"{k} sign-in not verified", None, f"box login {k} --check" + ("" if here else f" --on {n}"))
+            signed = [k for k in SIGNINS if (p.get("signins") or {}).get(k) and k not in unverified]
             if signed:
                 good.append("signed in: " + ", ".join(signed))
             for k in missing:
