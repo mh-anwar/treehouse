@@ -17,6 +17,8 @@ import sbt3refresh as r  # noqa: E402
 class Refresh(unittest.TestCase):
     def setUp(self):
         self.enterContext(mock.patch.dict(sys.modules, sbadmincore=admin))
+        import sbadminjoin
+        self.followed = self.enterContext(mock.patch.object(sbadminjoin, "main_followed", return_value=("oak", "")))
         folder = self.enterContext(tempfile.TemporaryDirectory())
         self.enterContext(mock.patch.object(r, "STATE", str(Path(folder) / "copies.json")))
         self.cfg = {"BOXES": "oak=100.64.0.1 elm=100.64.0.2 ash=100.64.0.3", "BOX_ROLE": "secondary",
@@ -62,6 +64,13 @@ class Refresh(unittest.TestCase):
         self.clock.return_value += 1
         r.schedule(self.cfg)
         self.assertEqual(self.run.call_count, 3)
+
+    def test_single_claim_cannot_replace_the_main_we_follow(self):
+        self.followed.return_value = ("ash", "")
+        r.schedule(self.cfg)
+        r.refresh(self.cfg)
+        self.assertEqual(self.status()["state"], "failed")
+        self.assertFalse(any("fetch" in call.args[0] for call in self.run.call_args_list))
 
     def test_conflicts_expired_rosters_and_handover_never_fetch(self):
         for docs in [{}, {"oak": {"role": "primary", "ts": 97000}},

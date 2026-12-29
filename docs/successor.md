@@ -24,7 +24,10 @@ The rest of this document describes the takeover design and the parts exercised 
    the same clock, starting a fresh wait after a restart. The hosted witness uses its own clock.
    - Main permit: `7 min` (`420 s`) counted from *sending* a renewal.
    - Each permit gets its own suspend-aware systemd timer. An earlier timer leaves a renewed permit alone.
-     The stop check gives all role services together 90 seconds. Failure is reported if any stop cannot be verified.
+     The stop check gives all role services together 90 seconds, including time waiting for the lease lock.
+     The tunnel and Telegram receive stop requests before any user folders are scanned. A separate process
+     gets at most ten seconds for discovery. Failure to enumerate or verify stops fails the check.
+     This deadline cannot guarantee shutdown when the kernel or service manager itself stalls.
    - The witness stores a minimum wait of ten minutes, or the longer wait chosen during setup. A standby may wait
      longer locally. Neither setting lengthens the permit. Both clocks must have seen enough silence.
      Repeating setup updates the shared wait. An older witness record defaults to ten minutes.
@@ -70,6 +73,12 @@ box copies check oak --json
 box copies rehearse oak --json
 box copies recover oak --json
 ```
+
+Each refresh checks the main this standby follows and retains the prior verified generation.
+Missing conversation or message IDs stop replacement, even after intentional pruning.
+For an extended outage the owner can use `box copies recover-older oak` for the latest copy or
+`box copies recover-previous oak` for its predecessor. These allow stale history, report its age
+and keep integrity checks. Inspect the separate restored home before use. Recent work may be absent.
 
 Only `fetch` needs the source online. It asks the site owner account there for a fresh SQLite
 online backup, including committed changes still in the write-ahead log. Both machines must have
@@ -148,8 +157,19 @@ others trust the same one within minutes.
 **What the witness knows:** codes, which code is the main machine, counters and times. `/health` is public and only says whether
 machines are registered; `/view` answers registered machines.
 
-**A lost reply:** a renewal has to echo the last reply. When that reply got lost, the witness refuses once and sends a new token,
-without counting the machine as heard from; echoing that token renews. A machine that can send but not receive never gets it.
+**Upgrade the witness and machines together.** Keep automatic operation disabled. Update the standalone
+witness or redeploy the Worker, retain its signing key and authority record, then update all linked machines.
+An old client cannot send a bound request and a new client refuses an unbound answer. Expect watch errors
+while versions differ. Run `box successor test` on each machine after the watch resumes.
+
+**Request and boot identity.** Every signed operation includes a fresh random request ID, the sender's
+machine code, the endpoint and the boot ID. Both witnesses check these fields and sign them into each
+answer. A client checks the signature and requires the entire identity to match the outstanding request.
+A previously signed grant cannot extend a later request's permit. Public health checks never grant a role.
+
+**A lost reply or reboot.** A renewal has to echo the last reply token. A machine without that token
+gets a fresh challenge and must echo it before the witness extends its permit. Changing the boot ID
+alone never counts as a renewal.
 
 ## Watching first (`box successor watch`)
 

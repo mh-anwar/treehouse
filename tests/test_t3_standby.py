@@ -88,6 +88,26 @@ class Standby(unittest.TestCase):
             self.receive(self.wire)
         self.assertEqual(self.path.stat().st_ino, before)
 
+    def test_equal_count_replacement_and_lost_messages_preserve_both_generations(self):
+        self.receive(self.wire)
+        with contextlib.closing(sqlite3.connect(self.live, isolation_level=None)) as db:
+            def update(sql):
+                db.executescript(sql)
+                out = io.BytesIO()
+                standby.export({}, self.owner, "oak", out)
+                self.receive(out.getvalue())
+            update("INSERT INTO orchestration_v2_projection_messages VALUES ('t', 'assistant')")
+            with self.assertRaisesRegex(standby.Refused, "missing"):
+                update("DELETE FROM orchestration_v2_projection_messages WHERE role='assistant'")
+            with self.assertRaisesRegex(standby.Refused, "missing"):
+                update("UPDATE orchestration_v2_projection_threads SET thread_id='x';"
+                       "UPDATE orchestration_v2_projection_messages SET thread_id='x'")
+        with mock.patch.object(standby.time, "time", return_value=time.time() + 9000):
+            old = standby.recover(self.folder, "oak", float("inf"), previous=True)
+            self.assertEqual((Path(old["home"]) / backup.T3_DB).read_bytes(), self.wire.split(b"\n", 1)[1])
+            self.assertGreater(old["age_s"], 7200)
+        self.assertNotEqual(self.path.read_bytes(), (self.folder / "previous.sqlite").read_bytes())
+
     def test_partial_reset_does_not_replace_a_larger_history(self):
         with contextlib.closing(sqlite3.connect(self.live, isolation_level=None)) as db:
             db.execute("INSERT INTO orchestration_v2_projection_threads VALUES ('second', 'p', NULL)")

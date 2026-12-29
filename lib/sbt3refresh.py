@@ -110,8 +110,11 @@ def refresh(cfg):
     if sb.tailscale_ip4() != boxes[name] or sbfed.role(cfg, me=name) != "secondary":
         return _failed(cfg, rec, now, "Could not confirm this machine is the selected standby.")
     docs = {p: d for p, d in fed_state()["docs"].items() if p in boxes and p != name}
+    from sbadminjoin import main_followed
+    followed, clash = main_followed(docs, now)
     mains = sbfed.primaries(docs, now)
-    if (len(mains) != 1 or not -300 <= now - int(docs[mains[0]]["ts"]) <= 1800
+    if (len(mains) != 1 or clash or followed != mains[0]
+            or not -300 <= now - int(docs[mains[0]]["ts"]) <= 1800
             or handover_state().get("pending") or (docs[mains[0]].get("handover") or {}).get("pending")):
         return _failed(cfg, rec, now, "No single current main machine could be confirmed.")
     source = mains[0]

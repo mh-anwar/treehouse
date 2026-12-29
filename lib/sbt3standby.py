@@ -108,6 +108,26 @@ def _thread_count(path):
         return db.execute("SELECT count(*) FROM orchestration_v2_projection_threads").fetchone()[0]
 
 
+def _continuity(old, new):
+    """An equal row count can hide a reset. Compare identities without reading message bodies."""
+    with contextlib.closing(sqlite3.connect(old.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("ATTACH DATABASE ? AS incoming", (new.as_uri() + "?mode=ro&immutable=1",))
+        db.execute("PRAGMA query_only=ON")
+        messages = "orchestration_v2_projection_messages"
+        ids = any(row[1] == "message_id" for row in db.execute(f"PRAGMA main.table_info({messages})"))
+        for table, columns in [("projection_projects", "project_id"),
+                               ("orchestration_v2_projection_threads", "thread_id"),
+                               (messages, "thread_id, role, message_id" if ids else "thread_id, role")]:
+            if db.execute(f"""SELECT {columns} FROM main.{table}
+                              EXCEPT SELECT {columns} FROM incoming.{table} LIMIT 1""").fetchone():
+                raise Refused("The new copy is missing history. Kept the previous history.")
+        if not ids and db.execute(f"""WITH a AS (SELECT thread_id, role, count(*) n FROM main.{messages} GROUP BY 1,2),
+                                   b AS (SELECT thread_id, role, count(*) n FROM incoming.{messages} GROUP BY 1,2)
+                               SELECT 1 FROM a JOIN b USING(thread_id, role) WHERE b.n < a.n LIMIT 1""").fetchone():
+            raise Refused("The new copy is missing messages. Kept the previous history.")
+
+
 def fetch(folder, machine, dest, age):
     remote = "box copies export " + machine
     if os.environ.get("SHAREDBOX_PRIMARY_SNAPSHOT") == "1":
@@ -135,12 +155,21 @@ def fetch(folder, machine, dest, age):
                 raise Refused("A newer history is already saved here.")
             if _thread_count(path) > _thread_count(staged):
                 raise Refused("The new copy has fewer conversations. Kept the previous history.")
+            _continuity(path, staged)
+            link = Path(tmp) / "previous"
+            os.link(path, link)
+            os.replace(link, folder / "previous.sqlite")
+            fd = os.open(folder, os.O_DIRECTORY | os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
         os.replace(staged, path)
         return result
 
 
-def recover(folder, machine, age, *, rehearse=False):
-    path = folder / "statev2.sqlite"
+def recover(folder, machine, age, *, rehearse=False, previous=False):
+    path = folder / ("previous.sqlite" if previous else "statev2.sqlite")
     result = _checked(path, machine, age)
     _space(folder, path.stat().st_size)
     home = Path(tempfile.mkdtemp(prefix="drill-" if rehearse else "recovered-", dir=folder))
@@ -204,9 +233,10 @@ def run(cfg, op, machine):
         elif op == "rehearse":
             result = recover(folder, machine, age, rehearse=True)
             message = "Restored and tested a temporary writable history, then removed it. No service was started."
-        elif op == "recover":
-            result = recover(folder, machine, age)
-            message = f"Restored the history in a separate home at {result['home']}. No service was started."
+        elif op in ("recover", "recover-older", "recover-previous"):
+            result = recover(folder, machine, age if op == "recover" else float("inf"),
+                             previous=op == "recover-previous")
+            message = f"Restored the history ({result['age_s']} seconds old) in a separate home at {result['home']}. No service was started."
         else:
             result = _checked(folder / "statev2.sqlite", machine, age)
             message = "The saved T3 history passed its checks."
