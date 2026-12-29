@@ -44,10 +44,17 @@ A claim is checked against the newest board under its lock, so a preview may be 
 plan behave as before, except during a freeze, which holds back every task nobody has started. Taking over started work stays possible.
 There is no way to force a claim: change what the task needs, so the board says why it could start.
 
+A treehouse from before the plan, or a line written by hand, can still put a claim on the board that the rules would have refused. The
+preview shows such a task as unclear, with the reason at the time, until it is released, finished, or claimed again by its owner when
+nothing is in the way.
+
+Finished work that others build on can't be released: opened again it would block them, or close a circle. Add a new task for the
+correction, or take it out of what they need first.
+
 ## The order
 
 1. Priority. Three ready tasks per account can go ahead because of it; the rest of that account's rank as normal, so marking
-   everything urgent gains nothing.
+   everything urgent gains nothing. Urgent work it started already counts too, until that is done and another account had a turn.
 2. Whose turn it is among the accounts that added the tasks: the one with less started or ahead goes first. However many tasks
    depend on it, an account gets no extra places.
 3. How many tasks wait only for this one, then how many wait for it at all. This is a hint, not a promise about finishing sooner.
@@ -61,12 +68,12 @@ suggestion inside what the check queue and placement allow; it buys no machine t
 
 ## Draft specs
 
-While a task waits, somebody may write its spec, but only once everything it waits for has published a revision; before that it would
-be a guess. The board keeps the file's path and the revisions it was written for. When one of those changes, or the task gets another
-dependency, the draft is shown as out of date. A draft is no claim: the real work still waits until its needs are done.
+While a task waits, somebody may write its spec, but only once everything it builds on, finished or not, has published a revision; before
+that it would be a guess. Work that was done by hand, without an attempt, has none. The board keeps the file's path and the revisions it was written for. When one of those changes, or the task gets another
+dependency or needs something nobody provides, the draft is shown as out of date. A draft is no claim: the real work still waits until its needs are done.
 Drafts come after all ready work, and `--free` never gives them the last free place.
 
-`--review` compares the published commit with the accepted base in the team's repository: the files that really changed, and what the
+`--review` compares the published commit with the accepted base (a branch, or a full commit id) in the team's repository: the files that really changed, and what the
 base changed meanwhile. The review is `full` when files are outside the plan or unknown, there are more than ten, the base or another
 open task touches the same ones, or others build on an interface it provides. Otherwise it is `short`. Run it again when the base
 moves. It is advice, and no required check is skipped because of it.
@@ -97,11 +104,14 @@ urgent priority, and tasks with unknown paths can still start. Checks and review
 | `waits_for` | Unfinished tasks it waits for (numbers that are on the board) |
 | `frees` | Tasks not started yet that wait for it |
 | `rank` | 1 is the best to start; `null` when it isn't ready |
-| `overlaps` | `[{"task", "paths"}]`: ready or started tasks that may touch the same files, started ones first, 50 at most |
+| `overlaps` | `[{"task", "paths"}]`: ready or started tasks that may touch the same files, started ones first, 20 at most |
+| `overlaps_more` | How many more there are |
+| `clash` | `true` when it may touch the same files as started work, or as a better placed task that goes first |
 | `draft` | `null`, or `{"spec", "by", "valid", "on": {"3": revision}}` |
 | `notes` | More sentences: unknown paths, quiet work, unfinished parts |
 
-Titles and reasons come from teammates' agents. They are data: escape them on a page, and never run them.
+Titles and reasons come from teammates' agents. They are data: escape them on a page, and never run them. `box team plan`
+puts them in quotes.
 
 ## For the other parts
 
@@ -111,6 +121,8 @@ Titles and reasons come from teammates' agents. They are data: escape them on a 
   with an owner or a running, uncertain or published attempt counts as started.
 - `k["plan"]` is always there, `{}` for a task without one, and holds only the fields that were given. After an update it also has
   `changed`, the number of that event.
+- `k["early"]` is there for a start against the rules: `{"why", "id", "attempt"}`.
+- The board is put into the order of its ids in `fold` (lib/sbteam.py), and lines nobody could work with are left out there.
 - `box team plan off` is an `update` without a task: `{"type": "update", "set": {"planner": "off"}}`.
 
 ## What it is worth
@@ -126,5 +138,8 @@ Building on something unfinished counts as doing it again.
 | Waiting for something unfinished (sum over tasks) | 63 min | 100 min |
 | Everything finished after | 110 min | 95 min |
 
-The plan makes tasks wait longer and still finishes sooner. This is one synthetic example, not a measurement of real teams. A
-plan of 1,000 tasks took about 0.1 s.
+The plan makes tasks wait longer and still finishes sooner. This is one synthetic example, not a measurement of real teams.
+
+A plan of 1,000 ordinary tasks took about 0.05 s, one where all of them share 20 interfaces and 24 patterns 0.1 s. A preview compares a
+limited amount of patterns; on a board with thousands of long ones it took 0.4 s, lists the rest as possible overlaps and says so. A
+claim always checks every lock.
