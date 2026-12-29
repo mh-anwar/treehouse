@@ -344,6 +344,15 @@ def age_tree(path, days):
         os.utime(d, (t, t))
 
 
+class Unfit(unittest.TestCase):
+    def test_why_a_machine_takes_nothing_says_nothing_about_who_uses_it(self):
+        ok = {"ncpu": 8, "load1": 1, "load5": 1, "mem_total_b": 64 << 30, "mem_avail_b": 50 << 30, "agents": 1, "disk_free": 50}
+        self.assertEqual(b.unfit({}, ok, 15), "")
+        self.assertIn("maintenance", b.unfit({}, {**ok, "maintenance": True}, 15))
+        self.assertIn("disk space", b.unfit({}, {**ok, "disk_free": 5}, 15))
+        self.assertEqual(b.unfit({}, {**ok, "agents": 99}, 15), "it is busy past its limits")
+
+
 class Mirrors(unittest.TestCase):
     def setUp(self):
         self.home = tempfile.mkdtemp()

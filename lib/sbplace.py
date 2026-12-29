@@ -4,6 +4,10 @@
   box balance on|off                 for this account (BALANCE=0 in sharedbox.conf: the whole machine)
   box _balance-hook                  PreToolUse hook on T3's thread-starting tools (delegate_task, t3_thread_launch,
                                      create_threads); see place()
+  box balance --explain [needs]      which machines can run such a task now, and why the others can't (lib/sbcapable.py)
+  box balance --dry-run on|off       also log where each start would have gone by what its task needs
+  box _route-check                   the same for one task's needs: project, commit, tool versions (request on stdin)
+  box _route-compare                 the dry run's second opinion (background, request on stdin)
   box _route-info                    what another machine needs to know to start a session here (over SSH)
   box _route-refresh                 read _route-info of every machine again (background)
   box _route-prepare NAME            bring a project to machine NAME for the next start (background, request on stdin)
@@ -31,6 +35,11 @@ how the caller put it (its words, a file here, "shared", this machine's own id) 
 refused once with the numbers and what to change (ask_text); the same call again runs here. At most once per session in
 ASK_EVERY. Everyday wording ("other agents work on this machine too") used to pin nearly every start to a full machine.
 
+What a task needs (lib/sbcapable.py): a task that says so in a treehouse-needs block only goes to a machine that has it. Machines
+are filtered by their own answers first and scored after, the chosen one is asked again right before the start, and one that
+refuses then is replaced by one other. A repeated call first finds out what became of the earlier one (settle). A task without
+the block takes none of these steps.
+
 Never in the way: everything slow runs in parallel under DEADLINE, what other machines say about projects is cached and
 refreshed in the background, a machine that didn't answer is skipped for a minute, and any error, timeout or missing
 piece starts the session here. If a rewritten start fails, making the same call again runs it here.
@@ -43,6 +52,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -50,6 +60,7 @@ import threading
 import time
 
 import sbbalance
+import sbcapable
 import sbprojects
 import sbworkspace
 
@@ -57,6 +68,8 @@ LOG_REL = os.path.join(".sharedbox", "placements.jsonl")       # one line per de
 STATE_REL = os.path.join(".sharedbox", "route-state.json")     # {"seen", "down", "prepare", "cant", "bad": times by key, "moved":
 #                                                                {call: [[machine, tool call]]}, "sent": see count()}
 PEERS_REL = os.path.join(".sharedbox", "route-peers.json")     # {machine: its _route-info + "ts", "asked": {machine: when}}
+CHECKS_REL = os.path.join(".sharedbox", "route-checks.json")   # {machine:question: its _route-check + "ts"}
+DRY_REL = os.path.join(".sharedbox", "balance-dry-run")
 OFF_REL = os.path.join(".sharedbox", "balance-off")
 LOG_KEEP = 300
 DEADLINE = 12.0           # the whole hook, normally under a second. Generous: it's slow when this machine is overloaded,
@@ -66,6 +79,13 @@ INFO_WAIT = 2.5           # the first question about its projects, over SSH; lat
 INFO_FRESH = 600          # older than this: used, and read again in the background
 INFO_MAX = 86400
 PROVIDER_MAX = 6 * 3600  # T3 can sleep on an idle worker. Never treat yesterday's model list as current.
+CHECK_WAIT = 2.5          # a task's needs, asked over SSH
+CHECK_FRESH = 600         # an answer about them older than this is no answer
+CHECK_AGAIN = 15          # the chosen machine is asked again right before the start when its answer is older than this
+TOOL_WAIT = 1.5           # one program's --version
+SETTLE = 120              # a start that didn't arrive within this long of being sent isn't on its way any more
+LAUNCHES_FOR = 86400
+MAX_TRIES = 2             # machines a refused start is tried on: the first, and one other
 DOWN_FOR = 60             # a machine that didn't answer isn't asked again for this long
 BAD_FOR = 600             # a machine where a start failed gets no new ones for this long
 RETRY_WINDOW = 1800       # the same call again within this: the moved one failed, so it runs here
@@ -221,17 +241,17 @@ def fingerprint(session, tool, inp):
     return hashlib.sha1(json.dumps([session, tool, d], sort_keys=True).encode()).hexdigest()[:16]
 
 
-def call_result(path, call):
-    """What became of an earlier tool call, from Claude Code's transcript: "failed", "model", "ok", "running" (no result yet; the
-    calls of one message only get there once all their hooks have answered), or "" without a transcript (Codex)."""
+def tool_result(path, call):
+    """An earlier tool call's result block from Claude Code's transcript, "running" (no result yet; the calls of one message only
+    get there once all their hooks have answered), or None without a transcript (Codex)."""
     if not path or not call:
-        return ""
+        return None
     try:
         with open(path, "rb") as f:
             f.seek(max(0, os.fstat(f.fileno()).st_size - (4 << 20)))
             lines = [ln for ln in f.read().split(b"\n") if call.encode() in ln]
     except OSError:
-        return ""
+        return None
     for ln in lines:
         try:
             blocks = json.loads(ln)["message"]["content"]
@@ -239,10 +259,18 @@ def call_result(path, call):
             continue
         for b in blocks if isinstance(blocks, list) else []:
             if isinstance(b, dict) and b.get("type") == "tool_result" and b.get("tool_use_id") == call:
-                if not b.get("is_error"):
-                    return "ok"
-                return "model" if re.search(r"\bmodel_unavailable\b", str(b.get("content") or ""), re.I) else "failed"
+                return b
     return "running"
+
+
+def call_result(path, call):
+    """What became of an earlier tool call: "failed", "model", "ok", "running", or "" when nothing says."""
+    b = tool_result(path, call)
+    if not isinstance(b, dict):
+        return b or ""
+    if not b.get("is_error"):
+        return "ok"
+    return "model" if re.search(r"\bmodel_unavailable\b", str(b.get("content") or ""), re.I) else "failed"
 
 
 # ---------- the checkout ----------
@@ -411,6 +439,85 @@ def route_info(home, git=sbprojects.run_git, back=""):
             "ready": ready, "billing": billing, "providers": providers,
             "router": sbrouterusage.summary_for_peer(home, cfg=cfg),
             "back": back, "workspaces": sbworkspace.ready_info(home)}
+
+
+def tool_env(home):
+    """The PATH an agent session has (sbboxcore.user_env)."""
+    return {**os.environ, "PATH": f"{home}/.local/bin:/usr/local/bin:/usr/bin:/bin:{home}/go/bin:{home}/.cargo/bin:"
+            + os.environ.get("PATH", "")}
+
+
+def tool_fact(name, version, env):
+    """{"installed", "version"} of one program. It only runs when its version matters."""
+    path = shutil.which(name, path=env["PATH"])
+    if not path or not version:
+        return {"installed": bool(path)}
+    text = ""
+    try:
+        p = subprocess.Popen([path, *{"go": ["version"], "java": ["-version"]}.get(name, ["--version"])], cwd="/", env=env,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            text = p.communicate(timeout=TOOL_WAIT)[0][:2000].decode(errors="replace")
+        except subprocess.TimeoutExpired:
+            os.killpg(p.pid, signal.SIGKILL)      # with whatever it started, which would keep the pipe open
+            p.communicate()
+    except OSError:
+        pass
+    return {"installed": True, "version": sbcapable.read_version(text)}
+
+
+def has_commit(root, commit, git=sbprojects.run_git):
+    """True, False, or None when git didn't say. Never downloads it: a clone without old files would."""
+    rc = git(["--no-lazy-fetch", "cat-file", "-e", commit + "^{commit}"], cwd=root, timeout=2)[0]
+    return True if rc == 0 else False if rc in (1, 128) else None
+
+
+def started_here(home, start):
+    """The T3 thread whose first message has this start id, "" when none has, None when T3's records can't be read."""
+    since = time.strftime("%Y-%m-%dT%H:%M", time.gmtime(time.time() - LAUNCHES_FOR - 3600))
+    try:
+        rows = t3_rows(home, "SELECT thread_id FROM orchestration_v2_projection_messages WHERE role = 'user' AND created_at > ? "
+                             "AND instr(payload_json, ?) > 0 ORDER BY created_at LIMIT 1", (since, sbcapable.start_note(start).strip()))
+    except Exception:  # noqa: BLE001 - another T3 version, a locked or missing database: nothing known
+        return None
+    return str(rows[0][0]) if rows else ""
+
+
+def paused_here(home, ready, model, now):
+    """{sign-in: until} for plans that are used up (lib/sbpause.py, where there is one). The reason stays here."""
+    try:
+        import sbpause
+    except ImportError:
+        return {}
+    out = {}
+    for sid in ready:
+        try:
+            p = sbpause.paused(home, sid, model, now)
+            if isinstance(p, dict) and float(p.get("until") or 0) > now:
+                out[sid] = float(p["until"])
+        except Exception:  # noqa: BLE001 - what isn't known pauses nothing
+            continue
+    return out
+
+
+def check_report(home, q, model=""):
+    """This machine's answer about one task's needs. q: sbcapable.clean_question. Nothing about accounts, and no paths."""
+    if q["start"]:
+        return {"v": 1, "started": started_here(home, q["start"])}
+    env, tools = tool_env(home), {}
+    ts = [threading.Thread(target=lambda t=t: tools.update({t["name"]: tool_fact(t["name"], t["version"], env)}), daemon=True)
+          for t in q["tools"]]
+    for t in ts:
+        t.start()
+    out = route_info(home)
+    root = project_root(home, out["projects"].get(q["project"]) or "") if q["project"] else ""
+    for t in ts:
+        t.join(TOOL_WAIT + 0.5)
+    out.pop("back")
+    return {**out, "tools": tools, "commit": has_commit(root, q["commit"]) if root and q["commit"] else None,
+            "agents": {d: bool(shutil.which(p, path=env["PATH"])) for d, (p, _) in sbcapable.PROGRAMS.items()
+                       if d in out["ready"].values()},
+            "paused": paused_here(home, out["ready"], model, time.time())}
 
 
 def repo_key(url):
@@ -665,12 +772,12 @@ def rewrite_subscription(tool, inp, sub_id, th=None):
     return out
 
 
-def count_sub(state, sub_id, now, n=1):
-    """Record a recent subscription start under the same state lock so bursts spread."""
+def count_sub(state, sub_id, now, n=1, on=""):
+    """Record a recent subscription start under the same state lock so bursts spread. on: the machine, where that matters."""
     import sbrouter
     subs = state.setdefault("sub_sent", {})
     kept = [e for e in subs.get(sub_id) or [] if -60 < now - e.get("ts", 0) < sbrouter.START_GONE_S]
-    kept.append({"ts": now, "n": n})
+    kept.append({"ts": now, "n": n, **({"on": on} if on else {})})
     subs[sub_id] = kept[-50:]
 
 
@@ -729,11 +836,14 @@ def launches_instead(inp, plan):
             + "\n".join(calls) + "\nIf they have to run here, make the same create_threads call again.")
 
 
-def told(plan, tool):
+def told(plan, tool, needs=False):
     """One line for the calling agent about a moved start."""
     s = (f"treehouse started this on {plan['to']} ({plan['why']}). Follow it with the ids in the result, as usual. "
          f"If the call failed, make the same call again: it runs here. Only work that needs this machine: say \"on this machine\" "
          f"in the task.")
+    if needs:
+        s = (f"treehouse started this on {plan['to']}, which has what it needs ({plan['why']}). Follow it with the ids in the result, as "
+             f"usual. If the call failed, make the same call again: treehouse first finds out if it started after all.")
     if tool == "delegate_task":
         s += " Its files are there: its answer names the branch and folder to `git fetch` from."
     return s
@@ -804,6 +914,11 @@ def write_log(home, entry):
 
 def is_on(cfg, home):
     return sbbalance.enabled(cfg) and not os.path.exists(os.path.join(home, OFF_REL))
+
+
+def sbmulti_opts():
+    import sbmulti
+    return sbmulti.SSH_OPTS
 
 
 class World:
@@ -924,6 +1039,52 @@ class World:
             sbbalance.locked_store(os.path.join(self.home, PEERS_REL))(lambda c: c.update(got))
         return got
 
+    def dry_run(self):
+        return os.path.exists(os.path.join(self.home, DRY_REL))
+
+    def _ask(self, name, req, wait):
+        """`box _route-check` on machine `name`, or None. An older treehouse there doesn't know it."""
+        try:
+            r = subprocess.run(["ssh", *sbmulti_opts(), "-o", "ConnectTimeout=2", self.dest(name), sbworkspace.BOX + " _route-check"],
+                               input=json.dumps(req), capture_output=True, text=True, timeout=wait)
+            d = json.loads(r.stdout) if r.returncode == 0 else None
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return None
+        return d if isinstance(d, dict) and d.get("v") == 1 else None
+
+    def check(self, names, q, model="", wait=CHECK_WAIT):
+        """{machine: its answer about these needs}, asked now and all at once."""
+        got, here = {}, self.here()
+
+        def ask(n):
+            d = check_report(self.home, {**q, "start": ""}, model) if n == here else self._ask(n, {**q, "model": model}, wait)
+            if d and isinstance(d.get("projects"), dict) and isinstance(d.get("ready"), dict):
+                got[n] = d
+        ts = [threading.Thread(target=ask, args=(n,), daemon=True) for n in names]
+        for t in ts:
+            t.start()
+        end = time.monotonic() + wait + 0.3
+        for t in ts:
+            t.join(max(0, end - time.monotonic()))
+        return dict(got)
+
+    def answers(self):
+        return self.sb.read_json(os.path.join(self.home, CHECKS_REL), {}) or {}
+
+    def keep_answers(self, new, now):
+        def keep(c):
+            for k in [k for k, v in c.items() if not isinstance(v, dict) or not 0 <= now - v.get("ts", 0) < CHECK_FRESH]:
+                del c[k]
+            c.update(new)
+        sbbalance.locked_store(os.path.join(self.home, CHECKS_REL))(keep)
+
+    def started(self, name, start):
+        """The thread start id `start` became on machine `name`: its id, "" for none, None when that can't be found out."""
+        if name == self.here():
+            return started_here(self.home, start)
+        d = self._ask(name, {"v": 1, "start": start}, CHECK_WAIT) if name in self.boxes else None
+        return d.get("started") if d else None
+
     def background(self, *args, stdin=None):
         """`box ARGS` on its own, after the hook has answered."""
         p = subprocess.Popen(["nice", "-n", "10", sbworkspace.BOX, *args], start_new_session=True,
@@ -1007,6 +1168,310 @@ class World:
             return True
 
 
+def survey(w, store, here, now):
+    """The machines' numbers: {"rows", "data", "speeds", "struggling", "fit", "skipped": {machine: why it wasn't asked}}."""
+    skipped = store(lambda s: {n: "a start failed there in the last minutes" if recent(s, "bad", n, now, BAD_FOR) else "it doesn't answer"
+                               for n in w.boxes if recent(s, "down", n, now, DOWN_FOR) or recent(s, "bad", n, now, BAD_FOR)})
+    rows = w.numbers(here, [n for n in skipped if n != here])
+    lost = [r["name"] for r in rows if not r["data"]]
+    if lost:
+        store(lambda s: [stamp(s, "down", n, now) for n in lost])
+    rows = [r for r in rows if r["data"]]
+    return {"rows": rows, "data": {r["name"]: r["data"] for r in rows}, "speeds": w.speeds(), "struggling": w.struggling(),
+            "fit": {r["name"] for r in rows if r["name"] != here and not sbbalance.unfit(w.cfg, r["data"], DISK_FREE)}, "skipped": skipped}
+
+
+def clones_from_here(w, here, infos, project):
+    """{machine: its T3 project} for copies cloned from a folder of this machine that holds `project`."""
+    mine, out = {here, w.boxes.get(here)}, {}
+    for n, i in infos.items():
+        for url, pid in (i.get("clones") or {}).items():
+            folder = clone_of(url, mine)
+            if folder and w.origin_key(folder) == project:
+                out[n] = pid
+    return out
+
+
+# ---------- by what the task needs (lib/sbcapable.py) ----------
+
+def told_once(store, entry, key, now, why, text=""):
+    """The answer that refuses this call once so that its caller can correct it, None when it was told already: then it runs."""
+    def first(s):
+        if recent(s, "told", key, now, RETRY_WINDOW):
+            return False
+        stamp(s, "told", key, now)
+        return True
+    if not store(first):
+        return None
+    text = text or f"treehouse: {why}. Correct it and make the call again. Made again exactly as it was, it starts here as it is."
+    return {**entry, "to": "", "asked": True, "why": f"asked to correct it: {why}"}, {
+        "permissionDecision": "deny", "permissionDecisionReason": text}, True
+
+
+def misfit(c, own_checkout, head, ready):
+    """Where the call contradicts the needs written in its task, or "". The call decides what starts, so nothing is changed silently."""
+    n = c["needs"]
+    if n["project"] and n["project"] != c["project"]:
+        return "the needs name another project than the one the call starts in (projectId says which)"
+    if n["isolation"] == "worktree" and not own_checkout:
+        return "the needs ask for a checkout of its own, but the call doesn't (isolation or workspaceStrategy \"worktree\")"
+    if n["commit"] and not own_checkout and head and head != n["commit"]:
+        return "the needs name another commit than this checkout has, so it needs a checkout of its own (isolation or workspaceStrategy \"worktree\")"
+    if n["model"] and n["model"] != c["model"]:
+        return "the needs name another model than the call would start"
+    if n["provider"] and c["sid"] != n["provider"]:
+        driver = sbcapable.DRIVERS.get(n["provider"].lower())
+        if not driver or ready.get(c["sid"], c["sid"]) != driver:
+            return "the needs name another provider than the call would start"
+    return ""
+
+
+def settle(w, store, here, key, request, now, transcript):
+    """What became of the earlier starts of this very call: ([those that certainly didn't start], None), or (…, (why, text)) when
+    one did, or when that isn't clear: then nothing else may start. Machines are asked, never the provider."""
+    def mine(s):
+        return [dict(e) for e in s.get("launches") or [] if -DEADLINE <= now - e.get("ts", 0) < LAUNCHES_FOR
+                and (e.get("key") == key or request and e.get("request") == request)]
+    tried = []
+    for e in sorted(store(mine), key=lambda e: e["ts"]):
+        same, end = bool(request) and e.get("request") == request, "refused" if e.get("gone") else ""
+        if not end:
+            b = tool_result(transcript, e.get("call"))
+            end = "" if b is None else b if isinstance(b, str) else \
+                sbcapable.failure(str(b.get("content") or "")) if b.get("is_error") else "ok"
+        if end in ("ok", "running"):
+            if same:
+                return [], (f"that request already started on {e['to']}",
+                            f"treehouse: this request already started on {e['to']}. Follow the task or thread of the first call instead of starting it twice.")
+            tried = []        # one more of the same, wanted: three reviewers, say
+            continue
+        if end in ("", "unclear"):
+            there = w.started(e["to"], e["id"])
+            if there:
+                return [], (f"the first request did start on {e['to']}",
+                            f"treehouse: the first call did start, on {e['to']}: T3 thread {there} there. Follow that one instead of starting it twice. "
+                            f"To start another with the same task on purpose, add a line \"attempt: 2\" to its treehouse-needs block.")
+            if there is None or now - e["ts"] < SETTLE:
+                return [], (f"it isn't clear if the first request started on {e['to']}",
+                            f"treehouse: it isn't clear yet if the first call started on {e['to']}" + (
+                                " (that machine doesn't answer)" if there is None else "") +
+                            ", so nothing else starts now. Make the same call again in two minutes. If you know that it isn't running "
+                            "there, add a line \"attempt: 2\" to its treehouse-needs block.")
+        if now - e["ts"] < RETRY_WINDOW:
+            tried.append(e)
+        if not e.get("gone"):
+            def gone(s, e=e, end=end):
+                for x in s.get("launches") or []:
+                    if x.get("id") == e["id"]:
+                        x["gone"] = True
+                if e["to"] == here:
+                    return
+                if end == "model":
+                    stamp(s, "model_bad", f"{e['to']}:{e.get('sub')}:{e.get('model')}", now)
+                else:
+                    stamp(s, "bad", e["to"], now)
+            store(gone)
+    return tried, None
+
+
+def paid_reasons(report, mine, sids, router_on):
+    """{sign-in: why its billing rules it out on another machine}. mine: this machine's own answer."""
+    def bills(r, sid):
+        return (r.get("billing") or {}).get(sid) or ((r.get("router") or {}).get(sid) or {}).get("billing")
+    out = {}
+    for sid in sids:
+        there = bills(report, sid)
+        if there == "api_key" and bills(mine, sid) != "api_key":
+            out[sid] = "it would use a paid key there"
+        elif router_on and there not in ("subscription", "proxy"):
+            out[sid] = "how it is paid for there isn't known"
+    return out
+
+
+def by_needs(w, store, now, here, c):
+    """The machine for a task that says what it needs: {"to" ("" for nowhere), "why", "rows": sbcapable.judge of each, "log", "start",
+    "prepare": machines to bring the project to, "known"}. Filtered first, scored after; the chosen one is asked again right before,
+    and when it refuses then, one other is tried. c: what _place found out about the call. c["dry"]: nothing is kept."""
+    import sbmulti
+    import sbrouterusage
+    t0 = time.monotonic()
+    n, at, facts, model = {**c["needs"], "project": "" if c["scratch"] else c["project"]}, c["at"], c["facts"] or {}, c["model"]
+    n["commit"] = n["commit"] or facts.get("sha", "")
+    q, dry = sbcapable.question(n), c.get("dry")
+    others = [x for x in sorted(at["fit"])]
+    cache, answers, links = w.answers(), {}, {}
+    for x in [here, *others]:
+        a = cache.get(sbcapable.question_key(x, [q, model]))
+        if isinstance(a, dict) and 0 <= now - a.get("ts", 0) < CHECK_FRESH and not c["tried"]:
+            answers[x] = a
+
+    def ask(names):
+        got = {x: {**r, "ts": now} for x, r in w.check(names, q, model).items()}
+        answers.update(got)
+        w.keep_answers({sbcapable.question_key(x, [q, model]): r for x, r in got.items()}, now)
+        return got
+    env = threading.Thread(target=lambda: links.update(w.envs()), daemon=True)
+    env.start()
+    missing = [x for x in [here, *others] if x not in answers]
+    if missing:
+        ask(missing)
+    env.join()
+    asked = set(missing)
+    router_on = sbrouterusage.router_enabled(w.cfg, w.home)
+    late, start = {}, sbcapable.start_id(c["key"], c["call"], now)
+
+    def judge_all(s):
+        clones = clones_from_here(w, here, answers, n["project"]) if n["project"] else {}
+        mine = answers.get(here) or {}
+        subs = {x: {sid: {"id": sid, "driver": d, **((r.get("router") or {}).get(sid) or {})} for sid, d in (r.get("ready") or {}).items()}
+                for x, r in answers.items()}
+        found = {(x, sid): float(t) for x, r in answers.items() for sid, t in (r.get("paused") or {}).items() if isinstance(t, (int, float))}
+        stopped = sbcapable.pauses(found, subs, now)
+        subs = sbcapable.shared(subs, s.get("sub_sent") or {}, here, now)
+        coming = pending(s.get("sent") or [], now)
+        room = rooms(at["rows"], at["speeds"], coming, sbmulti.PENDING_CORES)
+        driver = (mine.get("ready") or {}).get(c["sid"]) or next(
+            (r["ready"][c["sid"]] for r in answers.values() if c["sid"] in (r.get("ready") or {})), "")
+        rows, has = {}, {}
+        for x in [here, *(b for b in w.boxes if b != here)]:
+            r = answers.get(x)
+            m = {"name": x, "room": room.get(x), "report": r, "model": model, "driver": driver}
+            if x != here:
+                m["stop"] = late.get(x) or at["skipped"].get(x) or ("it doesn't answer" if x not in at["data"] else sbbalance.unfit(
+                    w.cfg, at["data"][x], DISK_FREE)) or ("this T3 has no link to it" if not links.get(x) else "") or (
+                    "its T3 link changed" if r and r.get("env") and r["env"] != links[x] else "") or (
+                    "a start was refused there" if any(e["to"] == x for e in c["tried"]) else "") or (
+                    "other machines refused this start already" if len(late) + len(c["tried"]) >= MAX_TRIES else "")
+            if r:
+                back = x != here and w.known_back(x)
+                has[x] = "here" if x == here and (facts or c["scratch"]) else r.get("scratch") if c["scratch"] else r["projects"].get(n["project"]) or (
+                    clones.get(x) if back else "")
+                clone = x in clones and x != here and not r["projects"].get(n["project"])
+                m["project"], m["cant"] = has[x], recent(s, "cant", f"{x}:{n['project']}", now, CANT_FOR)
+                if c["scratch"] and not has[x]:
+                    m["stop"] = m.get("stop") or "its T3 has no folder for work without a project"
+                m["report"] = r = {**r, "commit": True if x == here and facts.get("sha") and not facts.get("elsewhere") else r.get("commit")}
+                m["fetch"] = "the project's origin" if facts.get("branch") and not clone else here if back and not facts.get("elsewhere") else ""
+                m["origin"] = "" if facts and not facts.get("elsewhere") else "unknown"
+                ready = r.get("ready") or {}
+                m["sids"] = [] if n["shell"] or not c["sid"] else [c["sid"]] + (
+                    sorted(sid for sid, d in ready.items() if d == driver and sid != c["sid"] and (r.get("billing") or {}).get(sid)
+                           in ("subscription", "proxy")) if router_on and driver and not c["chosen"] else [])
+                m["subs"], m["paused"] = subs.get(x) or {}, {sid: t for (b, sid), t in stopped.items() if b == x}
+                m["paid"] = {} if x == here else paid_reasons(r, mine, m["sids"], router_on)
+                m["refused_models"] = [sid for sid in m["sids"] if recent(s, "model_bad", f"{x}:{sid}:{model}", now, BAD_FOR)]
+                if c["services"] and x != here:
+                    ready_for = ((r.get("workspaces") or {}).get(n["project"]) or {}).get("recipe") == sbworkspace.recipe_id(c["services"])
+                    if not ready_for or not sbworkspace.fits(at["data"].get(x) or {}, c["services"]["memory_gb"], coming.get(x, 0)):
+                        m["extra"] = [sbcapable.check("services", "no", "it isn't ready to run the project's database and app")]
+            rows[x] = sbcapable.judge(n, m, now, PROVIDER_MAX)
+        return rows, room, has, clones
+
+    def decide(s):
+        rows, room, has, clones = judge_all(s)
+        can = sbcapable.usable(rows, here)
+        if here in can:
+            full = c["services"] and not sbworkspace.fits(at["data"][here], c["services"]["memory_gb"], pending(s.get("sent") or [], now).get(here, 0))
+            to = choose(here, room, can - {here}, at["struggling"] or full, c["warm"], at["data"][here].get("ncpu") or 0)
+        else:
+            to = max(sorted(can), key=lambda x: room.get(x, 0), default="")
+        if to and to != here and to not in asked and now + time.monotonic() - t0 - answers[to]["ts"] > CHECK_AGAIN:
+            return to
+        elsewhere = [x for x, r in rows.items() if x != here and r["state"] == "ok"]
+        if not to:
+            why = "no machine is known to have what it needs"
+        elif to != here:
+            why = f"room {room.get(to, 0):g} there, {room.get(here, 0):g} here" if here in can else \
+                f"{here} can't take it: {sbcapable.why_not(rows[here]) if rows[here]['state'] != 'ok' else 'its plan is nearly used up'}"
+        else:
+            why = "no other machine that can run it has clearly more room" if elsewhere else "no other machine is known to have what it needs"
+        for x in jobs(s, rows, room) if not dry else ():
+            stamp(s, "prepare", f"{x}:{n['project']}", now)
+            prepare.append(x)
+        if to and not dry:
+            count(s, to, now)
+            if rows[to]["sub"]:
+                count_sub(s, rows[to]["sub"], now, on=to)
+            s["launches"] = [e for e in s.get("launches") or [] if -DEADLINE <= now - e.get("ts", 0) < LAUNCHES_FOR][-300:]
+            s["launches"].append({"key": c["key"], "request": c["request"], "to": to, "id": start, "ts": now, "call": c["call"],
+                                  "sub": rows[to]["sub"], "model": model})
+        return {"to": to, "why": why, "rows": rows, "has": has, "clones": clones}
+
+    def held(s):
+        """Another hook took this very request in the meantime."""
+        return c["request"] and any(e.get("request") == c["request"] and not e.get("gone") for e in s.get("launches") or [])
+
+    def jobs(s, rows, room):
+        lack = [x for x, r in rows.items() if x != here and facts.get("url") and [k["what"] for k in r["checks"] if k["state"] != "ok"] == ["project"]
+                and not recent(s, "cant", f"{x}:{n['project']}", now, CANT_FOR) and not recent(s, "prepare", f"{x}:{n['project']}", now, PREPARE_EVERY)]
+        return sorted(lack, key=lambda x: -(room.get(x) or 0))[:PREPARE_AT_ONCE]
+    prepare = []
+    while True:
+        got = store(lambda s: {"held": True} if not dry and held(s) else decide(s))
+        if isinstance(got, dict):
+            break
+        asked.add(got)      # its answer is a while old: once more, now that it would really go there
+        fresh = ask([got])
+        rows = store(lambda s: judge_all(s)[0])
+        if got not in fresh or rows[got]["state"] != "ok":
+            late[got] = "it didn't answer right before the start" if got not in fresh else "right before the start: " + sbcapable.why_not(rows[got])
+            store(lambda s: got not in fresh and stamp(s, "down", got, now))
+    if got.get("held"):
+        return {"held": True}
+    rows, to = got["rows"], got["to"]
+    log = {"start": start if to else "", "rejected": {x: sbcapable.why_not(r) for x, r in rows.items() if r["state"] == "no"},
+           "unknown": {x: sbcapable.why_not(r) for x, r in rows.items() if r["state"] == "unknown"},
+           "refused_at_start": sorted(late), "refused_starts": [e["id"] for e in c["tried"]]}
+    back = {x: w.known_back(x) for x in answers if x != here}
+    return {"to": to, "why": got["why"], "rows": rows, "start": start, "prepare": prepare, "log": {k: v for k, v in log.items() if v},
+            "known": {"envs": links, "infos": {x: {**r, "back": back.get(x, "")} for x, r in answers.items()}, "has": got["has"],
+                      "here_only": {x for x in got["clones"] if x in answers and not answers[x]["projects"].get(n["project"])},
+                      "has_commit": {x for x, r in answers.items() if r.get("commit") is True},
+                      "sub": rows[to]["sub"] if to else ""}}
+
+
+def needs_from(a):
+    """The needs `box balance --explain` was given."""
+    if a.needs:
+        text = sys.stdin.read(1 << 20) if a.needs == "-" else open(a.needs, errors="replace").read()
+        n = sbcapable.parse(text, key=repo_key)
+        if n is None:
+            raise sbcapable.Unclear("there is no treehouse-needs block in it")
+        return {**n, "shell": a.shell and not n["provider"] and not n["model"]}
+    return sbcapable.needs(a.project, a.commit, a.tool, "", a.provider, a.model, a.shell, key=repo_key)
+
+
+def explain(w, n, cwd):
+    """Which machines can run a task with these needs now. Asks them and starts nothing."""
+    now, here = time.time(), w.here()
+    state = with_state(w.home)(lambda s: json.loads(json.dumps(s)))
+
+    def store(fn):
+        return fn(state)
+    facts = None if n["project"] and w.origin_key(cwd) != n["project"] else w.git_facts(cwd, n["commit"] or "HEAD")
+    head = facts or n["commit"] and w.origin_key(cwd) and w.git_facts(cwd, "HEAD")
+    if head and not facts:
+        facts = {**head, "sha": n["commit"], "branch": "", "tip": False, "elsewhere": True}
+    project = n["project"] or (repo_key(facts["url"]) if facts else "")
+    try:
+        th = (w.thread(None) or {}).get("model") or {}
+    except Exception:  # noqa: BLE001 - no T3 here, or another version of it
+        th = {}
+    want, ready = n["provider"], ready_logins(w.home)
+    driver = sbcapable.DRIVERS.get(want.lower(), "")
+    if not want and n["model"]:
+        import sbrouter
+        driver = (sbrouter.model_info(n["model"], sbrouter.load_model_table()) or {}).get("provider") or ""
+    same = ready.get(th.get("instanceId")) == driver
+    sid = want if want in ready else (th["instanceId"] if same else min((s for s, d in ready.items() if d == driver), default=driver)) \
+        if driver else want or th.get("instanceId") or ""
+    c = {"needs": n, "facts": facts, "scratch": False, "project": project, "sid": "" if n["shell"] else sid,
+         "model": n["model"] or ("" if want else th.get("model") or ""), "explicit": bool(n["model"]), "chosen": want in ready,
+         "services": None, "warm": False, "tried": [], "key": "", "request": "", "call": "", "dry": True, "at": survey(w, store, here, now)}
+    got = by_needs(w, store, now, here, c)
+    return sbcapable.explain({**n, "project": project}, got["rows"], here, got["to"], got["why"])
+
+
 def place(event, w, store, now):
     """(entry for the log, hook output or None) for one tool call; (None, None) when it isn't one of ours. None as
     output: the call runs as it was."""
@@ -1072,19 +1537,9 @@ def _place(event, w, store, now):
     seen = {}
 
     def look():
-        """The machines' numbers, once per call: {"rows", "data", "speeds", "struggling", "fit"}."""
+        """survey(), once per call."""
         if not seen:
-            down = store(lambda s: [n for n in w.boxes if recent(s, "down", n, now, DOWN_FOR)
-                                    or recent(s, "bad", n, now, BAD_FOR)])
-            rows = w.numbers(here, [n for n in down if n != here])
-            lost = [r["name"] for r in rows if not r["data"]]
-            if lost:
-                store(lambda s: [stamp(s, "down", n, now) for n in lost])
-            rows = [r for r in rows if r["data"]]
-            seen.update(rows=rows, data={r["name"]: r["data"] for r in rows}, speeds=w.speeds(), struggling=w.struggling(),
-                        fit={r["name"] for r in rows if r["name"] != here
-                             and not sbbalance.peer_reasons(w.cfg, sbbalance.peer_signals(r["data"]))
-                             and (r["data"].get("disk_free") is None or r["data"]["disk_free"] >= DISK_FREE)})
+            seen.update(survey(w, store, here, now))
         return seen
 
     def ask_or_stay(why, kind, **kw):
@@ -1121,8 +1576,17 @@ def _place(event, w, store, now):
         return ask_or_stay(why, "shared", th_local=w.thread(event.get("session_id")))
     if why:
         return stay(why, th_local=w.thread(event.get("session_id")))
+    cap, dry = None, tool != "create_threads" and w.dry_run()
+    if tool != "create_threads":
+        try:
+            cap = sbcapable.parse(call_text(tool, inp), key=repo_key)
+        except sbcapable.Unclear as ex:
+            if not dry:
+                return told_once(store, entry, fingerprint(entry["session"], tool, inp), now,
+                                 f"its treehouse-needs block can't be read: {ex}") or stay("its needs can't be read")
+    declared, cap = cap, None if dry else cap      # a dry run only watches
     key, call = fingerprint(entry["session"], tool, inp), str(event.get("tool_use_id") or "")
-    before = store(lambda s: (s.get("moved") or {}).get(key) if recent(s, "seen", key, now, RETRY_WINDOW) else None) or []
+    before = [] if cap else store(lambda s: (s.get("moved") or {}).get(key) if recent(s, "seen", key, now, RETRY_WINDOW) else None) or []
     before = [[before, ""]] if isinstance(before, str) else before      # [[machine, tool call]]
     request = fingerprint(event.get("session_id"), tool, {"id": inp["clientRequestId"]}) if inp.get("clientRequestId") else ""
 
@@ -1137,7 +1601,13 @@ def _place(event, w, store, now):
         return {**entry, "to": "", "why": why, "duplicate": True}, {
             "permissionDecision": "deny", "permissionDecisionReason": why}, True
 
-    if request and store(repeated):
+    tried = []
+    if cap:
+        tried, held = settle(w, store, here, key, request, now, "" if codex else event.get("transcript_path"))
+        if held:
+            return {**entry, "to": "", "why": held[0], "duplicate": True}, {
+                "permissionDecision": "deny", "permissionDecisionReason": held[1]}, True
+    if request and not cap and store(repeated):
         return duplicate()
     if before:     # a retry of a start that failed there runs here; one more of the same (three reviewers, say) doesn't
         ends = [call_result("" if codex else event.get("transcript_path"), c) for _, c in before]
@@ -1181,7 +1651,7 @@ def _place(event, w, store, now):
     scratch = inp.get("scratch") is True or scratch_root(root)
     tree = root if launch or target.get("projectId") else th["worktree"] or root
     own = [] if scratch else sorted({tree, root}, key=len, reverse=True)
-    text = call_text(tool, inp)
+    text = sbcapable.without_block(call_text(tool, inp))
     names = list(w.boxes)
     why = text_ties(text, names, w.home, own)
     if why and PORT_RE.search(why):
@@ -1190,7 +1660,7 @@ def _place(event, w, store, now):
         return ask_or_stay(why, "files" if "which is on" in why else "words")
     ws = inp.get("workspaceStrategy") if isinstance(inp.get("workspaceStrategy"), dict) else {}
     shared = not launch and inp.get("isolation") != "worktree"
-    facts, sha, warm, on_origin = None, "", False, False
+    facts, sha, warm, on_origin, head = None, "", False, False, ""
     services = None if scratch else w.workspace(tree, root)     # what its database and app need, when another machine can run them
     needs = None
     if services and (word := sbworkspace.stay_word(services, text)):
@@ -1207,7 +1677,12 @@ def _place(event, w, store, now):
                 ref, on_origin = "origin/HEAD", True
             elif ref.startswith("origin/") or ws.get("startFromOrigin") is True:
                 ref, on_origin = "origin/" + ref.removeprefix("origin/"), True
+        if cap and cap["commit"]:
+            now_at = w.git_facts(tree, "HEAD") or {}
+            head, ref, on_origin = now_at.get("sha", ""), cap["commit"], False
         facts = w.git_facts(tree, "refs/remotes/" + ref if on_origin else ref)
+        if not facts and head:      # another machine may have it
+            facts = {**now_at, "sha": ref, "branch": "", "tip": False, "elsewhere": True}
         if not facts:
             return stay("its repository has no origin another machine can use, or not that base" if w.is_dir(tree) else
                         "its checkout isn't here any more")
@@ -1233,11 +1708,17 @@ def _place(event, w, store, now):
         warm = shared and w.warm(tree)
         # T3 starts a linked delegate's checkout from whatever branch the project is on there (its newest commit on the
         # origin), so its commit is always named; a launch names its base itself
-        sha = facts["sha"] if tool == "delegate_task" or not facts["tip"] else ""
+        sha = facts["sha"] if tool == "delegate_task" or not facts["tip"] or cap and cap["commit"] else ""
         if launch and sha and not inp.get("message"):
             return stay("it starts from an older commit and has no task to say so")
     if needs and (tool == "create_threads" or launch and not inp.get("message")):
         return stay("it needs its database, and this way of starting can't bring that")
+    def routed(sid, on):
+        import sbrouterusage
+        if sid:
+            sbrouterusage.record_start(w.home, sid, now)
+            sbrouterusage.append_decision(w.home, {"ts": int(now), "tool": tool, "title": entry["title"], "sub": sid, "label": sid,
+                                                   "machine": on, "why": "the sign-in there that can run it"})
     # the machines
     import sbmulti
     at = look()
@@ -1250,6 +1731,17 @@ def _place(event, w, store, now):
     requests = [(sel.get("instanceId" if launch else "providerInstanceId") or parent.get("instanceId"),
                  sel.get("model") or parent.get("model") or "", bool(sel.get("model"))) for sel in selections]
     project = "scratch" if scratch else repo_key(facts["url"])
+    ask = {"needs": cap or declared or sbcapable.needs(commit=sha), "facts": facts, "scratch": scratch, "project": project,
+           "sid": requests[0][0] or "", "model": requests[0][1], "explicit": requests[0][2], "services": needs, "warm": warm,
+           "chosen": bool(selections[0].get("instanceId" if launch else "providerInstanceId")), "tried": tried,
+           "key": key, "request": request, "call": call}
+    if dry and tool != "create_threads":
+        entry["compare"] = ask       # run_hook hands it on: the second opinion never delays the start
+    if cap:
+        own_checkout = scratch or ws.get("type") == "worktree" if launch else inp.get("isolation") == "worktree"
+        wrong = misfit(ask, own_checkout, head, ready_logins(w.home) if cap["provider"] else {})
+        if wrong:
+            return told_once(store, entry, key, now, wrong) or stay("its needs don't fit the call", th_local=th)
     known, clones = {}, {}      # links and projects: only asked for when the work could move
     jobs = []
 
@@ -1374,7 +1866,21 @@ def _place(event, w, store, now):
                 stamp(s, "attempts", request, now)
             count(s, to, now)
         return to, f"room {room[to]:g} there, {room[here]:g} here" + (", which is struggling" if struggling else "") + note
-    got = store(decide)
+    got = by_needs(w, store, now, here, {**ask, "at": at}) if cap else store(decide)
+    if cap:
+        if got.get("held"):
+            return duplicate()
+        entry.update(got["log"])
+        if not got["to"]:
+            for n in got["prepare"]:
+                w.background("_route-prepare", n, stdin=json.dumps({"url": facts["url"]}))
+            return told_once(store, entry, key, now, "no machine is known to have what it needs",
+                             sbcapable.nowhere_text(got["rows"], here)) or stay("no machine is known to have what it needs", allow_sub=False)
+        jobs, known = got["prepare"], got["known"]
+        field = "message" if launch else "task"
+        pinned = got["to"] == here and own_checkout and head and (launch or sha != head)
+        inp = {**inp, field: inp[field] + ("\n\n" + pin_text(sha) if pinned else "") + sbcapable.start_note(got["start"])}
+        got = (got["to"], got["why"])
     if got is None:
         envs = {}      # both can take seconds the first time: at once
         links = threading.Thread(target=lambda: envs.update(w.envs()), daemon=True)
@@ -1384,12 +1890,7 @@ def _place(event, w, store, now):
         known.update(envs=envs, infos=infos, here_only=set(), billing=w.billing())
         # a machine whose copy was cloned from the folder here has the project, but its origin is this machine's branches:
         # only for work whose exact commit the new session fetches from here
-        mine = {here, w.boxes.get(here)}
-        for n, i in infos.items() if facts and sha else ():
-            for url, pid in (i.get("clones") or {}).items():
-                folder = clone_of(url, mine)
-                if folder and w.origin_key(folder) == project:
-                    clones[n] = pid
+        clones.update(clones_from_here(w, here, infos, project) if facts and sha else {})
         got = store(decide)
     if got == ("", "duplicate"):
         return duplicate()
@@ -1399,10 +1900,15 @@ def _place(event, w, store, now):
     for n in jobs:
         w.background("_route-prepare", n, stdin=json.dumps({"url": facts["url"]}))
     to, why = got
+    cap_sub = known["sub"] if cap and known["sub"] != requests[0][0] else ""
     if to == here:
+        if cap:
+            routed(cap_sub, here)
+            out = {"updatedInput": rewrite_subscription(tool, inp, cap_sub, th) if cap_sub else inp}
+            return {**entry, "why": why, **({"sub": cap_sub} if cap_sub else {})}, {**out, **({"permissionDecision": "allow"} if codex else {})}, True
         return stay(why, counted=True, th_local=th)
     source = "origin"
-    if to in known["here_only"] or facts and not facts["branch"] and not on_origin:
+    if to in known["here_only"] or facts and not facts["branch"] and not on_origin and to not in known.get("has_commit", ()):
         source = shlex.quote(f"{known['infos'][to]['back']}:{tree}") + " " + sha
 
         def offered(s):
@@ -1422,9 +1928,12 @@ def _place(event, w, store, now):
     if needs:
         w.background("_workspace-go", to, stdin=json.dumps({"root": root, "tree": tree, "sha": sha}))
     rewritten = rewrite(tool, inp, plan)
-    picked_sub = ""
+    picked_sub = cap_sub
     import sbrouterusage
-    if sbrouterusage.router_enabled(w.cfg, w.home) and tool in ("delegate_task", "t3_thread_launch"):
+    if cap:
+        routed(cap_sub, to)
+        rewritten = rewrite_subscription(tool, rewritten, cap_sub, th) if cap_sub else rewritten
+    elif sbrouterusage.router_enabled(w.cfg, w.home) and tool in ("delegate_task", "t3_thread_launch"):
         peer_info = (known.get("infos") or {}).get(to) or {}
         _, model, explicit = requests[0]
         peer_ready = {sid: driver for sid, driver in (peer_info.get("ready") or {}).items()
@@ -1451,7 +1960,7 @@ def _place(event, w, store, now):
             sbrouterusage.append_decision(w.home, {"ts": int(now), "tool": tool, "title": entry["title"],
                                                    "sub": picked, "label": (peer_subs.get(picked) or {}).get("label", picked),
                                                    "machine": to, "why": pwhy})
-    out = {"updatedInput": rewritten, "additionalContext": told(plan, tool)}
+    out = {"updatedInput": rewritten, "additionalContext": told(plan, tool, bool(cap))}
     if codex:
         out["permissionDecision"] = "allow"
     return {**entry, "to": to, **({"sub": picked_sub} if picked_sub else {}), "why": why}, out, True
@@ -1463,7 +1972,7 @@ def run_hook(sb, cfg, user, home, stdin):
 
     def late(*_):
         raise Late()
-    event, entry, out, w = {}, None, None, None
+    event, entry, out, w, compare = {}, None, None, None, None
     try:
         event = json.loads(stdin.read() or "{}")
         import sbrouterusage
@@ -1474,6 +1983,7 @@ def run_hook(sb, cfg, user, home, stdin):
         signal.setitimer(signal.ITIMER_REAL, DEADLINE)
         w = World(sb, cfg, user, home)
         entry, out = place(event, w, with_state(home), now)
+        compare = (entry or {}).pop("compare", None)
         signal.setitimer(signal.ITIMER_REAL, 0)
     except (Exception, Late) as ex:  # noqa: BLE001 - a broken hook must never stop an agent from starting a thread
         signal.setitimer(signal.ITIMER_REAL, 0)
@@ -1484,6 +1994,12 @@ def run_hook(sb, cfg, user, home, stdin):
                  "title": str(inp.get("title") or "")[:80],
                  "why": "took too long, started here" if isinstance(ex, Late) else
                  f"started here after an error ({type(ex).__name__})"}
+        call = str(event.get("tool_use_id") or "")
+        if w and call:       # it starts here as it was, whatever was noted for it
+            try:
+                with_state(home)(lambda s: s.update(launches=[e for e in s.get("launches") or [] if e.get("call") != call]))
+            except (OSError, TypeError, AttributeError):
+                pass
         if isinstance(ex, Late) and w:      # what it was waiting for is ready next time
             try:
                 w.background("_route-refresh")
@@ -1494,6 +2010,8 @@ def run_hook(sb, cfg, user, home, stdin):
     try:
         if entry:
             write_log(home, {**entry, "ms": int((time.monotonic() - t0) * 1000)})
+        if compare and w and entry.get("to"):
+            w.background("_route-compare", stdin=json.dumps({"ask": compare, "to": entry["to"], "ts": now, "title": entry.get("title", "")}))
     except OSError:
         pass
 
@@ -1511,6 +2029,21 @@ def route_refresh(w):
         here = w.here()
         sbbalance.t3_envs(w.sb, w.home, refresh=True)
         w.refresh([n for n in w.boxes if n != here], 20)
+
+
+def route_compare(w, req):
+    """The dry run: where a start would have gone by what its task needs, logged beside where it went. Changes nothing."""
+    t0, now = time.monotonic(), time.time()
+    state = with_state(w.home)(lambda s: json.loads(json.dumps(s)))
+    state["sent"] = [e for e in state.get("sent") or [] if e.get("ts", 0) < req["ts"]]      # the start itself was counted already
+    here = w.here()
+
+    def store(fn):
+        return fn(state)
+    got = by_needs(w, store, now, here, {**req["ask"], "at": survey(w, store, here, now), "dry": True})
+    write_log(w.home, {"ts": now, "tool": "compare", "title": str(req.get("title") or "")[:80], "from": here, "to": "", "real": req["to"],
+                       "would": got["to"], "why": got["why"], **got["log"], "ms": int((time.monotonic() - t0) * 1000)})
+    return got["to"]
 
 
 def route_prepare(w, name, req, remote):
@@ -1549,7 +2082,21 @@ def week(log, now):
     kept = [e for e in rows if e.get("wanted")]
     return {"starts": len(rows), "moved": len(away) - len(chosen), "chosen": len(chosen), "kept": len(kept),
             "asked": sum(1 for e in log if e.get("asked") and now - e["ts"] < 7 * 86400),
+            **needs_week(log, rows, now),
             "why": [w for w, _ in collections.Counter(re.sub(r"uses \S+", "uses files", e.get("why", "")) for e in kept).most_common(3)]}
+
+
+def needs_week(log, rows, now):
+    """{"needs": starts whose task said what it needs, "choosing_ms": the middle one's time, "refused": refused before they
+    began, "retried": of those, the ones that then started elsewhere, "compared", "differ": the dry run} of the last 7 days."""
+    mine = [e for e in rows if e.get("start")]
+    times = sorted(e["ms"] for e in mine if isinstance(e.get("ms"), (int, float)))
+    gone = {i for e in log for i in e.get("refused_starts") or () if now - e["ts"] < 7 * 86400}
+    both = [e for e in log if e.get("tool") == "compare" and now - e["ts"] < 7 * 86400]
+    return {"needs": len(mine), "choosing_ms": times[len(times) // 2] if times else 0,
+            "refused": len(gone) + sum(len(e.get("refused_at_start") or ()) for e in mine),
+            "retried": sum(1 for e in mine if (e.get("refused_starts") or e.get("refused_at_start")) and e["start"] not in gone),
+            "compared": len(both), "differ": sum(1 for e in both if e.get("would") != e.get("real"))}
 
 
 def report(w, n=15):
@@ -1562,7 +2109,7 @@ def report(w, n=15):
             "machines": [{"name": r["name"], "room": room.get(r["name"]), "cores": (r["data"] or {}).get("ncpu"),
                           "agents": (r["data"] or {}).get("agents"), "person": (r["data"] or {}).get("person"),
                           "maintenance": (r["data"] or {}).get("maintenance") is True, "recent_starts": round(just.get(r["name"], 0), 1)} for r in rows],
-            "week": week(log, now),
+            "dry_run": w.dry_run(), "week": week(log, now),
             "decisions": log[-n:] if n else []}
 
 
@@ -1587,6 +2134,12 @@ def report_text(r):
         lines.append(f"Last 7 days: {s['starts']} starts, {s['moved']} moved by themselves, {s['chosen']} sent elsewhere by the agent"
                      + (f", {s['kept']} kept here although another machine had more room ({'; '.join(s['why'])})" if s["kept"] else "")
                      + (f". Agents were asked {s['asked']} times if work could move" if s["asked"] else "") + ".")
+    if s.get("needs"):
+        lines.append(f"{s['needs']} starts said what they need: placed in about {s['choosing_ms']} ms, {s['refused']} refused before they began, "
+                     f"{s['retried']} of those started elsewhere.")
+    if r.get("dry_run") or s.get("compared"):
+        lines.append(f"Dry run {'on' if r.get('dry_run') else 'off'}: {s.get('compared', 0)} starts compared, {s.get('differ', 0)} would have gone "
+                     "elsewhere by what they need.")
     lines.append("Latest starts:" if r["decisions"] else "No starts yet.")
     for e in reversed(r["decisions"]):
         to, frm = e.get("to"), e.get("from")
@@ -1594,20 +2147,27 @@ def report_text(r):
                  "asked to move" if str(e.get("why", "")).startswith(("asked to start", "asked if")) else "stayed here")
         if e.get("duplicate"):
             where = "repeat held"
+        if e.get("tool") == "compare":
+            where = "dry run: the same" if e.get("would") == e.get("real") else f"dry run: {e.get('would') or 'nowhere'}"
         if e.get("why") == "the caller chose the machine":
             where = f"on {to or 'another machine'}"
         lines.append(f"  {sbmulti.ago(e['ts']):<9} {where:<22} {str(e.get('title') or e.get('tool'))[:44]:<44}  {e.get('why', '')}"
                      + (f" ({e['ms']} ms)" if "ms" in e else ""))
         if e.get("rejected"):
             lines.append("            Skipped " + "; ".join(f"{n} ({why})" for n, why in sorted(e["rejected"].items())))
+        if e.get("unknown"):
+            lines.append("            Not known: " + "; ".join(f"{n} ({why})" for n, why in sorted(e["unknown"].items())))
     lines.append("Subagents inside an agent's own process (Claude's Agent tool, Codex's spawn_agent) always run where the "
                  "agent runs: only their heavy commands can go elsewhere.")
     return "\n".join(lines)
 
 
 def set_on(home, on):
-    path = os.path.join(home, OFF_REL)
-    if on:
+    set_mark(os.path.join(home, OFF_REL), not on)
+
+
+def set_mark(path, there):
+    if not there:
         try:
             os.remove(path)
         except FileNotFoundError:
@@ -1623,8 +2183,17 @@ def add_parsers(s, sb, cfg, user, home, remote):
         return World(sb, cfg, user, home)
 
     def balance(a):
+        if a.explain:
+            try:
+                d = explain(world(), needs_from(a), os.getcwd())
+            except (sbcapable.Unclear, OSError) as ex:
+                sys.exit(f"The needs can't be read: {ex}")
+            print(json.dumps(d) if a.json else sbcapable.explain_text(d))
+            return
         if a.op:
             set_on(home, a.op == "on")
+        if a.dry_run:
+            set_mark(os.path.join(home, DRY_REL), a.dry_run == "on")
         r = report(world(), a.log)
         print(json.dumps(r) if a.json else report_text(r))
 
@@ -1638,6 +2207,17 @@ def add_parsers(s, sb, cfg, user, home, remote):
     x.add_argument("op", nargs="?", choices=("on", "off"))
     x.add_argument("--json", action="store_true")
     x.add_argument("--log", type=int, default=15, metavar="N", help="how many of the latest starts to show")
+    x.add_argument("--dry-run", choices=("on", "off"), help="also log where each start would have gone by what its task needs, "
+                   "without changing where it goes")
+    x.add_argument("--explain", action="store_true", help="which machines can run a task with these needs now, and why the others can't "
+                   "(a task says the same in a ```treehouse-needs block)")
+    x.add_argument("--needs", metavar="FILE", help="read the needs from a task with that block (- for stdin)")
+    x.add_argument("--project", default="", help="the repository's address (default: the one of this folder)")
+    x.add_argument("--commit", default="", help="the full commit id it starts from")
+    x.add_argument("--tool", action="append", default=[], metavar="\"NAME >=1.2\"", help="a program it needs (repeatable)")
+    x.add_argument("--provider", default="", help="claude, codex, antigravity, or the name of a sign-in in T3")
+    x.add_argument("--model", default="", help="the model it needs")
+    x.add_argument("--shell", action="store_true", help="it only runs a command: no AI sign-in needed (then: box run --on NAME)")
     x.set_defaults(fn=balance)
     s.add_parser("_balance-hook").set_defaults(fn=lambda a: run_hook(sb, cfg, user, home, sys.stdin))
     def info(a):
@@ -1649,6 +2229,17 @@ def add_parsers(s, sb, cfg, user, home, remote):
     x = s.add_parser("_route-info")
     x.add_argument("asker", nargs="?", default="", help="the machine that asks")
     x.set_defaults(fn=info)
+    def check(a):
+        try:
+            d = json.loads(sys.stdin.read(65536) or "{}")
+        except ValueError:
+            d = None
+        q = sbcapable.clean_question(d)
+        if not q:
+            sys.exit(2)
+        print(json.dumps(check_report(home, q, str(d.get("model") or "")[:128])))
+    s.add_parser("_route-check").set_defaults(fn=check)
+    s.add_parser("_route-compare").set_defaults(fn=lambda a: route_compare(world(), json.loads(sys.stdin.read())))
     s.add_parser("_route-refresh").set_defaults(fn=lambda a: route_refresh(world()))
     x = s.add_parser("_route-prepare")
     x.add_argument("name")

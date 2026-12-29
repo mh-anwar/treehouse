@@ -75,6 +75,8 @@ class FakeWorld:
     def is_dir(self, path): return True
     def warm(self, root): return self.is_warm
     def empty(self, path): return True
+    def dry_run(self): return False
+    def known_back(self, name): return (self.info.get(name) or {}).get("back") or ""
 
     def numbers(self, here, skip):
         self.asked.append(skip)
@@ -683,6 +685,24 @@ class Hook(unittest.TestCase):
                 with open(path, "w") as f:
                     json.dump({"ts": time.time() - age, "envs": [e]}, f)
                 self.assertEqual((w.envs(), later.call_count), (want, calls), (age, e))
+
+    def test_an_error_after_the_choice_forgets_the_start_that_never_went(self):
+        p.with_state(self.home)(lambda s: s.update(launches=[{"id": "a", "call": "c1"}, {"id": "b", "call": "c2"}]))
+        def boom(*a):
+            raise RuntimeError("x")
+        self.run_hook(stdin='{"tool_name": "mcp__t3__delegate_task", "tool_use_id": "c2", "tool_input": {}}', place=boom)
+        self.assertEqual([e["id"] for e in p.with_state(self.home)(lambda s: s["launches"])], ["a"])
+
+    def test_the_dry_run_goes_on_after_the_answer(self):
+        w = p.World(self.sb, {}, "ada", self.home)
+        self.assertFalse(w.dry_run())
+        p.set_mark(os.path.join(self.home, p.DRY_REL), True)
+        self.assertTrue(w.dry_run())
+        with mock.patch.object(p.World, "background") as later:
+            self.assertIn("updatedInput", self.run_hook(place=lambda *a: ({"ts": 1, "to": "oakbox", "compare": {"key": "k"}}, {"updatedInput": {}})))
+        self.assertEqual(later.call_args[0], ("_route-compare",))
+        self.assertEqual(json.loads(later.call_args[1]["stdin"])["to"], "oakbox")
+        self.assertNotIn("compare", p.read_log(self.home)[-1])
 
     def test_off_switches(self):
         self.assertEqual(self.run_hook(cfg={"BALANCE": "0"}), "")
