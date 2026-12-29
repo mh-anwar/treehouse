@@ -80,7 +80,8 @@ def gate(store, user, chat, strict, now):
     if rec.get("wrong", 0) >= TRIES:
         return "blocked"
     o = rec.get("open") or {}
-    return "" if o.get("chat") == chat and now - o.get("last", 0) < OPEN_DAYS * 86400 else "enter"
+    return "" if (o.get("chat") == chat and o.get("session") and o["session"] == store.session(chat)
+                  and now - o.get("last", 0) < OPEN_DAYS * 86400) else "enter"
 
 
 def pin_reset(store, user):
@@ -227,7 +228,7 @@ class Chat:
 
     def step(self, chat, step, text, **kw):
         with self.store.edit("pending") as pend:
-            pend[str(chat)] = {"pin": step, "exp": int(self.now() + PIN_TTL), **kw}
+            pend[str(chat)] = {"session": self.store.session(chat), "pin": step, "exp": int(self.now() + PIN_TTL), **kw}
         self.send(chat, text)
 
     def on_pin(self, chat, user, p, text, message):
@@ -237,7 +238,7 @@ class Chat:
         except Exception:  # noqa: BLE001 - the person can still do it
             self.send(chat, "I couldn't delete your message with the PIN. Delete it yourself, please.")
         step, then, pin = p["pin"], p.get("then", ""), text.strip()
-        if p.get("exp", 0) <= self.now():
+        if self.bot.user_of(chat) != user or p.get("session") != self.store.session(chat) or p.get("exp", 0) <= self.now():
             return self.send(chat, "That took too long, so I didn't use it. Start again with /pin, or send your message "
                                    "again.")
         if step in ("enter", "old"):
@@ -247,7 +248,7 @@ class Chat:
                 if rec:
                     rec["wrong"] = 0 if ok else rec.get("wrong", 0) + 1
                     if ok:
-                        rec["open"] = {"chat": chat, "last": int(self.now())}
+                        rec["open"] = {"session": p["session"], "chat": chat, "last": int(self.now())}
                 left = TRIES - rec["wrong"] if rec else 0
             if not rec:
                 return self.send(chat, "There is no PIN any more. Send /pin to choose one.")
@@ -267,8 +268,8 @@ class Chat:
             if not pin_is(p, pin):
                 return self.step(chat, "new", "Those two weren't the same. Choose your PIN again.", then=then)
             with self.store.edit("pins") as pins:
-                pins[user] = {"salt": p["salt"], "hash": p["hash"], "wrong": 0,
-                              "open": {"chat": chat, "last": int(self.now())}}
+                pins[user] = {"uid": self.store.uid(user), "salt": p["salt"], "hash": p["hash"], "wrong": 0,
+                              "open": {"session": p["session"], "chat": chat, "last": int(self.now())}}
             self.bot.sb.log_event("telegram_pin_set", user)
         self.send(chat, ("Your PIN is set." if step == "again" else "Unlocked.")
                   + f" It stays open until you haven't used it for {OPEN_DAYS} days. /lock locks it now.")
@@ -283,7 +284,7 @@ class Chat:
                 return self.send(chat, BLOCKED)
             step = "old" if rec else "new"
             if arg:  # typed along with the command
-                return self.on_pin(chat, user, {"pin": step, "exp": self.now() + 1}, arg, message)
+                return self.on_pin(chat, user, {"session": self.store.session(chat), "pin": step, "exp": self.now() + 1}, arg, message)
             return self.step(chat, step, "First your PIN as it is now." if rec else
                              "Choose a PIN: 4 to 12 digits, or a word. I delete your message right away.")
         if cmd == "/lock":
@@ -297,20 +298,24 @@ class Chat:
         if cmd == "/new":
             self.point(chat, user)
             return self.send(chat, "New agent session. What should your agent do?")
-        return self.run(("menu", chat), self.menu, chat, user, "threads" if cmd == "/threads" else "projects")
+        return self.run(("menu", chat), self.menu, chat, user, self.store.session(chat), "threads" if cmd == "/threads" else "projects")
 
     def point(self, chat, user, **to):
         """The conversation (or project) the chat's next message goes to; nothing = a new one without a project."""
         with self.store.edit("chats") as chats:
             old = chats.get(str(chat)) or {}
-            chats[str(chat)] = {"user": user, "turn": old.get("turn", 0) + 1, **to}
+            chats[str(chat)] = {"session": self.store.session(chat), "user": user, "turn": old.get("turn", 0) + 1, **to}
 
     def here(self, chat, user):
         c = self.store.get("chats").get(str(chat)) or {}
         return c if c.get("user") == user else {}
 
-    def menu(self, chat, user, kind):
-        res = self.ask(user, {"op": kind})
+    def menu(self, chat, user, session, kind):
+        if self.bot.user_of(chat) != user or self.store.session(chat) != session:
+            return False
+        res = self.ask(user, {"session": session, "op": kind})
+        if self.bot.user_of(chat) != user or self.store.session(chat) != session:
+            return False
         if not res.get("ok"):
             return self.send(chat, esc(res.get("error")))
         got = res.get(kind) or []
@@ -318,7 +323,7 @@ class Chat:
             return self.send(chat, "No agent sessions yet. Just write what you need." if kind == "threads" else
                              "No projects in your T3 yet. Just write what you need, or ask your agent to make one.")
         with self.store.edit("chats") as chats:
-            c = chats.setdefault(str(chat), {"user": user, "turn": 0})
+            c = chats.setdefault(str(chat), {"session": self.store.session(chat), "user": user, "turn": 0})
             c["menu"] = {key(r["id"]): r for r in got}
         rows = [[{"text": (r["title"] + (f" ({r['project']})" if r.get("project") else ""))[:60],
                   "callback_data": f"{kind}:{key(r['id'])}"}] for r in got]
@@ -347,11 +352,15 @@ class Chat:
             self.point(chat, user, project=r["id"])
             self.send(chat, f"New agent session in <b>{esc(r['title'])}</b>. What should your agent do?")
         else:
-            self.run(("menu", chat), self.pick, chat, user, r["id"])
+            self.run(("menu", chat), self.pick, chat, user, self.store.session(chat), r["id"])
         return ""
 
-    def pick(self, chat, user, thread):
-        res = self.ask(user, {"op": "open", "thread": thread})
+    def pick(self, chat, user, session, thread):
+        if self.bot.user_of(chat) != user or self.store.session(chat) != session:
+            return False
+        res = self.ask(user, {"session": session, "op": "open", "thread": thread})
+        if self.bot.user_of(chat) != user or self.store.session(chat) != session:
+            return False
         if not res.get("ok"):
             return self.send(chat, esc(res.get("error")))
         self.point(chat, user, thread=thread, project=res["project"])
@@ -360,13 +369,13 @@ class Chat:
                            else " It said last:" if res.get("last") else ""))
         if res.get("run"):
             return self.watch(chat, user, res)
-        return self.post(chat, res.get("last") or "", most=1)
+        return self.post(chat, res.get("last") or "", most=1, session=session)
 
     # -- a message to the agent --
     def say(self, chat, user, text, fresh=False):
         with self.store.edit("outbox") as box:
             if (box.get(str(chat)) or {}).get("user") != user:
-                box[str(chat)] = {"user": user, "texts": [], "sending": False}
+                box[str(chat)] = {"session": self.store.session(chat), "user": user, "texts": [], "sending": False}
             box[str(chat)]["texts"].append({"fresh": text} if fresh else text)
         self.typing(chat)
         return self.run(("out", chat), self.hand_over, chat)
@@ -384,14 +393,15 @@ class Chat:
             return False
         if gate(self.store, user, chat, self.strict(user), self.now()):
             return False  # resume only after unlock
-        self.mark_sending(chat)
+        if not self.mark_sending(chat, box["session"]):
+            return False
         item = box["texts"][0]
         # Keep the destination with the queued request, even across a restart or a slow previous send.
         target = {} if isinstance(item, dict) else c
-        res = self.ask(user, {"op": "send", "text": item["fresh"] if isinstance(item, dict) else item,
+        res = self.ask(user, {"session": box["session"], "op": "send", "text": item["fresh"] if isinstance(item, dict) else item,
                               "thread": target.get("thread"), "project": target.get("project")})
-        self.sent(chat)
-        if self.bot.user_of(chat) != user:
+        self.sent(chat, box["session"])
+        if self.bot.user_of(chat) != user or self.store.session(chat) != box["session"]:
             return False
         if not res.get("ok"):
             self.send(chat, esc(res.get("error") or "That didn't reach your T3. Try again in a minute."))
@@ -403,14 +413,17 @@ class Chat:
             self.send(chat, "Your agent is still busy with the message before this one. Yours is next.")
         return True
 
-    def mark_sending(self, chat):
+    def mark_sending(self, chat, session):
         with self.store.edit("outbox") as box:
+            if (box.get(str(chat)) or {}).get("session") != session:
+                return False
             box[str(chat)]["sending"] = True
+            return True
 
-    def sent(self, chat):
+    def sent(self, chat, session):
         with self.store.edit("outbox") as box:
             rec = box.get(str(chat))
-            if rec:
+            if rec and rec["session"] == session:
                 rec.update(texts=rec["texts"][1:], sending=False)
                 if not rec["texts"]:
                     del box[str(chat)]
@@ -419,7 +432,7 @@ class Chat:
     def watch(self, chat, user, res):
         with self.store.edit("waiting") as wait:
             r = wait.setdefault(res["thread"], {"after": res["after"], "mine": []})
-            r.update(chat=chat, user=user, since=int(self.now()), told=False, open=False)
+            r.update(session=self.store.session(chat), chat=chat, user=user, since=int(self.now()), told=False, open=False)
             if res.get("run") and res["run"] not in r["mine"]:
                 r["mine"].append(res["run"])
         self.run(("wait", res["thread"]), self.follow, res["thread"])
@@ -433,8 +446,10 @@ class Chat:
         chat, user = r["chat"], r["user"]
         if self.bot.user_of(chat) != user or user not in self.bot.members():  # disconnected, or suspended
             return self.forget(thread)
-        res = self.ask(user, {"op": "wait", "thread": thread, "after": r["after"], "mine": r["mine"],
+        res = self.ask(user, {"session": r["session"], "op": "wait", "thread": thread, "after": r["after"], "mine": r["mine"],
                               "asked": r.get("asked")})
+        if self.bot.user_of(chat) != user or self.store.session(chat) != r["session"]:
+            return False
         if not res.get("ok"):
             bad = r.get("bad") or int(self.now())
             if self.now() - bad > UNREACHABLE_S and not r.get("told_bad"):
@@ -456,7 +471,7 @@ class Chat:
             return True
         with self.store.edit("waiting") as wait:
             now = wait.get(thread)
-            if now:
+            if now and now["session"] == r["session"]:
                 now.update(after=max(now["after"], res.get("after", 0)), part=0, bad=0, told_bad=False, held=False,
                            open=bool(now.get("open") and not res.get("run")))
                 if res.get("run") in now["mine"]:
@@ -485,28 +500,37 @@ class Chat:
             self.send(chat, text[:LIMIT], {"inline_keyboard": rows} if rows else None)
         elif res.get("run"):
             if res["status"] == "completed":
-                self.post(chat, res["reply"] or "Done.", other, r.get("part", 0), lambda n: self.keep(thread, part=n))
+                self.post(chat, res["reply"] or "Done.", other, r.get("part", 0), lambda n: self.keep(thread, part=n),
+                          session=r["session"])
             elif res["status"] == "failed":
                 self.send(chat, other + "Your agent stopped with a problem"
                           + (f": {esc(res['error'])}" if res.get("error") else ".") + "\nSend a message to try again.")
             else:
                 self.send(chat, other + "Your agent was stopped before it finished. Send a message to go on.")
 
-    def post(self, chat, text, head="", start=0, done=lambda n: None, most=PARTS):
+    def post(self, chat, text, head="", start=0, done=lambda n: None, most=PARTS, session=None):
+        def allowed():
+            if session is None:
+                return True  # formatting without a live bot
+            user = self.bot.user_of(chat)
+            return user and self.store.session(chat) == session and not gate(self.store, user, chat, self.strict(user), self.now())
+
         parts = split(text)
         for n, part in enumerate(parts[:most]):
             if n < start:  # sent before the network went away
                 continue
+            if not allowed():
+                raise PermissionError("Telegram connection changed")
             first = head if n == 0 else ""
             try:
                 self.send(chat, first + to_html(part))
             except Exception as e:  # noqa: BLE001
-                if "Bad Request" not in str(e):
+                if "Bad Request" not in str(e) or not allowed():
                     raise
                 self.bot.api("sendMessage", {"chat_id": chat, "text": re.sub(r"<[^>]+>", "", first) + part,
                                              "disable_web_page_preview": True})
             done(n + 1)
-        if len(parts) > most:
+        if len(parts) > most and allowed():
             self.send(chat, "There is more. Read the rest in T3.")
 
     def keep(self, thread, **kw):
@@ -556,9 +580,9 @@ class Chat:
     def resume(self, user=None):
         """After a restart (or an unlock): go on with every message and answer that was under way."""
         for chat, box in self.store.get("outbox").items():
-            if user in (None, box["user"]):
+            if user in (None, box["user"]) and self.bot.user_of(int(chat)) == box["user"]:
                 if user is None and box.get("sending"):  # it may have arrived: never run it twice
-                    self.sent(chat)
+                    self.sent(chat, box["session"])
                     self.send(int(chat), "I was restarted just as your last message went to T3. Look at /threads, and send "
                                          "it again if it isn't there.")
                 self.run(("out", int(chat)), self.hand_over, int(chat))
@@ -575,8 +599,10 @@ class Chat:
 
     def pulse(self):
         """Every few seconds while an answer is due: "typing", and once that it takes longer."""
-        due = {int(c): None for c in self.store.get("outbox")}
+        due = {int(c): None for c in self.store.get("outbox") if self.bot.user_of(int(c))}
         for thread, r in self.store.get("waiting").items():
+            if self.bot.user_of(r["chat"]) != r["user"]:
+                continue
             took = self.now() - r.get("since", 0)
             if not r.get("mine") or r.get("open") or r.get("held") or took > TYPING_S:
                 continue

@@ -29,7 +29,7 @@ class Chat(unittest.TestCase):
     """The bot with a T3 that is a list of answers. Its workers run when the test says so (self.go)."""
 
     def setUp(self):
-        self.store = tg.Store(tempfile.mkdtemp())
+        self.store = tg.Store(tempfile.mkdtemp(), lambda u: {"alice": 1, "bob": 2}.get(u))
         self.t, self.calls, self.asked, self.answers, self.refuse = 1_800_000_000, [], [], [], None
         self.started = 0
         self.strict = False
@@ -40,7 +40,7 @@ class Chat(unittest.TestCase):
         self.jobs = {}
         self.bot = tg.Bot(FakeSb, {}, self.store, self.api, lambda: ["alice"], None, mail_root="/nonexistent",
                           now=lambda: self.t, as_root=False, ask=self.t3, strict=lambda user: self.strict,
-                          phone=lambda user: {"code": "ABC123", "address": "https://birchbox.example.net"})
+                          phone=lambda user, session: {"code": "ABC123", "address": "https://birchbox.example.net"})
         self.bot.chat.run = lambda name, step, *args: self.jobs.setdefault(name, (step, args))
         self.bot.chat.sleep = lambda s: None
 
@@ -185,7 +185,7 @@ class Chat(unittest.TestCase):
         self.say("hello", chat=12)
         self.say("hello", kind="group")
         with self.store.edit("pending") as p:  # a reply to somebody's message is a message, not work for the agent
-            p["11"] = {"reply_to": "m1", "exp": self.t + 60}
+            p["11"] = {"session": self.store.session(11), "reply_to": "m1", "exp": self.t + 60}
         self.bot.deliver = lambda user, req: {"ok": True}
         self.say("sounds good")
         self.bot.members = lambda: []  # suspended
@@ -287,7 +287,7 @@ class Chat(unittest.TestCase):
         self.go()
         self.assertEqual(self.sent(), [("not sent", None)])
         self.say("halfway")
-        self.bot.chat.mark_sending(11)  # stopped in the middle of it: it may be there, so never twice
+        self.bot.chat.mark_sending(11, self.store.session(11))  # stopped in the middle of it: it may be there, so never twice
         self.new_bot()
         self.bot.chat.resume()
         self.go()
@@ -326,6 +326,34 @@ class Chat(unittest.TestCase):
         self.go(1)
         self.assertIn("back", self.said())
 
+    def test_relink_during_slow_reply_stops_the_remaining_parts(self):
+        self.link()
+        self.say("job")
+        self.go()
+        self.calls.clear()
+        self.answers = [self.done("first" * 600 + "\n\n" + "second" * 500)]
+        def revoke(method, params):
+            if method == "sendMessage":
+                tg.unlink(self.store, "alice")
+        self.refuse = revoke
+        self.go()
+        self.assertEqual(len(self.said()), 1)
+        self.assertNotIn("second", self.said()[0])
+
+    def test_account_deletion_revokes_pending_link_and_pin(self):
+        self.link()
+        self.pin()
+        self.say("job")
+        code = tg.new_code(self.store, "alice", now=self.t)
+        with unittest.mock.patch.object(tg, "Store", return_value=self.store):
+            tg.revoke_account(FakeSb, "alice", remove=True)
+        self.assertNotIn(code, self.store.get("codes"))
+        self.assertFalse(self.store.get("pins"))
+        self.assertFalse(self.store.get("outbox"))
+        self.assertIsNone(self.bot.user_of(11))
+        self.go()
+        self.assertFalse(self.asked)
+
     def test_disconnected_means_no_answer(self):
         self.link()
         self.say("job")
@@ -354,6 +382,36 @@ class Chat(unittest.TestCase):
     def pin(self, pin="2468", then=None):
         for text in ("/pin", pin, pin):
             self.say(text)
+
+    def test_relink_invalidates_pin_confirmation_and_old_unlock(self):
+        self.bot.members = lambda: ["alice", "bob"]
+        self.link()
+        self.pin("2468")
+        self.say("/start " + tg.new_code(self.store, "bob", now=self.t))
+        self.say("/pin")
+        self.say("4321")
+        self.assertEqual(self.store.get("pending")["11"]["pin"], "again")
+        self.link()
+        self.assertFalse(self.store.get("pending"))
+        self.assertEqual(tc.gate(self.store, "alice", 11, True, self.t), "enter")
+        self.say("4321")
+        self.say("2468")
+        self.assertIn("Unlocked", self.said()[0])
+
+    def test_reconnect_discards_pending_sends_and_waits_even_for_same_user(self):
+        self.link()
+        self.say("one")
+        self.go(1)
+        self.say("two")
+        self.assertTrue(self.store.get("waiting"))
+        self.assertTrue(self.store.get("outbox"))
+        self.link()
+        self.new_bot()
+        self.bot.chat.resume()
+        self.go()
+        self.assertFalse(self.store.get("outbox"))
+        self.assertFalse(self.store.get("waiting"))
+        self.assertEqual(self.sent(), [("one", None)])
 
     def test_the_owner_account_needs_a_pin_first(self):
         self.strict = True

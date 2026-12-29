@@ -192,6 +192,8 @@ def friend_suspend(cfg, name, by="root"):
     stop_everything(name)
     rec["status"] = "suspended"
     save_registry(reg)
+    import sbtelegram
+    sbtelegram.revoke_account(sb, name)
     warnings = []
     if rec.get("email"):
         err = cf_access(cfg, remove=[rec["email"]])  # Cloudflare stops letting them in, too
@@ -267,6 +269,8 @@ def _friend_delete(cfg, name, rec, pw, out, warnings, by):
     if shutil.which("crontab"):  # NixOS has none unless cron is turned on
         run(["crontab", "-r", "-u", name], check=False, stderr=subprocess.DEVNULL)
     kill_stragglers(name)
+    import sbtelegram
+    sbtelegram.revoke_account(sb, name, remove=True)
     r = run(["userdel", "-r", name], check=False, capture_output=True, text=True)
     if r.returncode != 0:
         try:

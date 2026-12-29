@@ -1097,6 +1097,8 @@ results). Never send them to the page for something listed here.
   on their phone and presses Start; then `box telegram test`, `box telegram notify all|important|off`,
   `box telegram unlink`. "Telegram isn't set up on this machine yet": the
   owner account's agent runs `box telegram setup` first.
+  After upgrading from a version that linked Telegram by username alone, reconnect once and choose a new PIN.
+  Suspension and removal disconnect the chat. Each new connection discards old prompts and queued messages.
 - Their agent in Telegram, with only a phone: in the connected chat, whatever they write goes to an agent in their own T3
   and the answer comes back there; it's a normal T3 thread. /new starts another one, /threads goes on with an earlier
   one, /project picks a project, /phone gives the steps and a one-hour code for the T3 app. It runs on the subscription T3
