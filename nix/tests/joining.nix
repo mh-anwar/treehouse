@@ -172,6 +172,11 @@ pkgs.testers.runNixOSTest {
 
     with subtest("removed everywhere"):
         assert "Nothing was removed" in box(birchbox, "machines remove cedarbox 2>&1")[1]
+        # A personal known_hosts entry records a visit. It grants no access and must survive removal.
+        birchbox.succeed("su - ada -c 'echo \"# cedarbox personal note\" >> ~/.ssh/known_hosts'")
+        removed_key = cedarbox.succeed("cut -d' ' -f2 /home/dave/.ssh/id_treehouse.pub").strip()
+        assert len(removed_key) > 30
+        birchbox.succeed(f"grep -Fq '{removed_key}' /home/dave/.ssh/authorized_keys")
         # Simulate a lost local record after the SSH files were installed. Keep the signed rosters.
         for m in (birchbox, cedarbox):
             m.succeed("""python3 - <<'PY'
@@ -190,7 +195,14 @@ pkgs.testers.runNixOSTest {
         for m in before.values():
             m.wait_until_fails("grep -rq cedarbox /etc/sharedbox/fed/allowed_signers", timeout=400)
             m.wait_until_fails("grep -q 'BOXES=.*cedarbox' /etc/sharedbox/sharedbox.conf", timeout=60)
-            m.wait_until_fails("grep -rq cedarbox /home/dave/.ssh /home/ada/.ssh", timeout=400)
+            # Check actual key material even if its label changed. Report paths only, and never
+            # count a read error as proof. A file that was never needed may be absent.
+            m.wait_until_succeeds(
+                "for f in /home/{dave,ada}/.ssh/{authorized_keys,config,treehouse_known_hosts}; do "
+                "test -e \"$f\" || continue; rc=0; "
+                f"grep -Fl -e cedarbox -e 100.64.0.9 -e '{removed_key}' \"$f\" >&2 || rc=$?; "
+                "test $rc -eq 1 || exit 1; done", timeout=400)
+        birchbox.succeed("grep -Fxq '# cedarbox personal note' /home/ada/.ssh/known_hosts")
         cedarbox.wait_until_succeeds("grep -qx 'BOXES=' /etc/sharedbox/sharedbox.conf && grep -qx BOX_ROLE=primary /etc/sharedbox/sharedbox.conf")
         cedarbox.fail("test -s /etc/sharedbox/fed/allowed_signers")
         cedarbox.wait_until_fails("grep -rqE 'birchbox|oakbox|elmbox' /home/dave/.ssh/authorized_keys /home/dave/.ssh/config", timeout=400)
