@@ -882,6 +882,60 @@ class Attacks(Group):
         self.ask("birchbox", "remove", "cedarbox")
         self.pump()
         self.assertEqual(sb.read_json(owners), dict.fromkeys(("elmbox", "oakbox"), "ada"))
+    def fake_users(self, n, **recs):
+        reg = sb.read_json(self.path(n, "users.json"))
+        reg["users"].update({u: dict({"uid": 2000 + i, "status": "active"}, **r) for i, (u, r) in enumerate(sorted(recs.items()), 60)})
+        self.m[n]["passwd"].update({u: r["uid"] for u, r in reg["users"].items()})
+        self.write(n, "users.json", reg)
+
+    def user(self, n, name):
+        return sb.read_json(self.path(n, "users.json"))["users"][name]
+
+    def test_friends_stay_when_an_old_main_machine_is_removed(self):
+        """After an emergency take-over the main machine may still count a friend as a copy from the dead one."""
+        self.join()
+        for n in ("birchbox", "oakbox"):
+            self.fake_users(n, zoe={"home_box": "cedarbox"})
+        with mock.patch.object(adm, "stop_everything", lambda name: None):
+            self.ask("birchbox", "remove", "cedarbox")
+            self.pump()
+        self.assertNotIn("home_box", self.user("birchbox", "zoe"))
+        self.assertEqual((self.user("oakbox", "zoe")["status"], self.user("oakbox", "zoe")["home_box"]), ("active", "birchbox"))
+
+    def test_an_account_somebody_turned_on_again_stays_on(self):
+        self.join()
+        self.fake_users("oakbox", evil={"home_box": "cedarbox"})
+        with mock.patch.object(adm, "stop_everything", lambda name: None):
+            self.ask("birchbox", "remove", "cedarbox")
+            self.pump()
+            self.assertEqual(self.user("oakbox", "evil")["status"], "suspended")
+            reg = sb.read_json(self.path("oakbox", "users.json"))
+            reg["users"]["evil"]["status"] = "active"
+            self.write("oakbox", "users.json", reg)
+            self.sync("oakbox")
+        self.assertEqual(self.user("oakbox", "evil")["status"], "active")
+
+    def test_an_account_a_replaced_machine_brought_in_is_suspended(self):
+        self.join()
+        self.fake_users("oakbox", evil={"home_box": "cedarbox", "created": int(time.time()) - 60})
+        self.ahead += 60
+        code = self.code(replace=True)
+        self.m["mallory"]["down"], self.m["cedarbox"]["down"] = False, True
+        with mock.patch.object(adm, "stop_everything", lambda name: None):
+            self.start(code, "mallory", name="cedarbox")
+            self.run_join("mallory")
+            self.pump()
+        self.assertEqual(self.user("oakbox", "evil")["status"], "suspended")
+
+    def test_removing_names_a_machine_that_missed_the_move(self):
+        self.join()
+        with self.on("birchbox") as cfg:
+            st = adm.fed_state()
+            st["docs"]["oakbox"]["list_from"] = {"main": "cedarbox"}
+            sb.write_json(adm.FED_STATE, st)
+            said = " ".join(adm.removal_preview(cfg, "cedarbox")["warnings"])
+            self.assertIn("oakbox still follows cedarbox", said)
+            self.assertNotIn("elmbox", said)
 
     def test_a_used_code_gives_nothing_back(self):
         """The machine kept its code: from another address, or after a permission was taken away, it changes nothing."""
@@ -917,6 +971,18 @@ class Attacks(Group):
                 self.sync(n)
                 with self.on(n):
                     self.assertIn(adm.fed_state()["applied"]["err:cedarbox"], ("malformed", "a serial from the future"))
+        # text that can't be stored, endless nesting, a hand-over to a list: the others are still read
+        with self.on("cedarbox"):
+            good = f.build_roster("cedarbox", "primary", {}, int(time.time() * 1000) + 5, int(time.time()))
+            odd = f.sign(b"[" * 100000, adm.FED_KEY), f.wire(dict(good, handover={"to": ["x"]}), adm.FED_KEY), f.wire(dict(good, x="\ud800"), adm.FED_KEY)
+        for w in ({"doc": "\ud800", "sig": "x"}, {"doc": "{}", "sig": "\ud800"}, {"doc": "[" * 100000, "sig": odd[0]}, odd[1], odd[2], 5):
+            self.ahead += 1
+            sb.write_json(self.path("cedarbox", "fed/roster.json"), w)
+            self.sync("birchbox")
+            self.sync("oakbox")
+            with self.on("oakbox"):
+                self.assertEqual(adm.fed_state()["docs"]["birchbox"]["serial"],
+                                 json.loads(sb.read_json(self.path("birchbox", "fed/roster.json"))["doc"])["serial"], str(w)[:40])
         for k in f.ROSTER_DICTS:
             doc = f.build_roster("oakbox", "secondary", {}, 1, time.time())
             self.assertFalse(f.check_roster(dict(doc, **{k: "x"}), "oakbox", 0, time.time())[0], k)

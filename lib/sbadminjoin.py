@@ -382,6 +382,7 @@ def join_record(cfg, joins, name):
         book["removed"][sbjoin.short(old)] = {"name": name, "at": int(time.time())}
         forget_note(book["forget"], name, previous["ip"], old)
         forget_state(name)
+        copies_adopt(cfg, name)
     book["removed"].pop(sbjoin.short(j["key"]), None)
     book["removals"].pop(name, None)
     book["machines"][name] = {"ip": j["ip"], "key": j["key"], "host_key": j.get("host_key") or "", "at": j["at"],
@@ -486,6 +487,7 @@ def remove_record(cfg, name):
     if r.get("key"):
         book["removed"][sbjoin.short(r["key"])] = {"name": name, "at": int(r.get("at") or time.time())}
     signers_edit(drop=[name])
+    copies_adopt(cfg, name)
     r["state"] = "removed"
     book_save(book)
 
@@ -624,26 +626,46 @@ def list_follow(cfg, st, my_role, peers, now):
 
 @accounts_locked
 def copies_settle(cfg, st, doc, book):
-    """Accounts copied from a machine that was removed: the main machine's own friend with that number is its copy now; any other is
-    suspended (a member can only have brought it in by calling itself the main machine)."""
-    gone = {r["name"] for r in book["removed"].values()} - set(sb.boxes(sb.load_config()))
+    """Accounts copied from a machine that was removed or replaced. One the main machine lists with that number is its copy now, whatever
+    home it names. Any other is suspended (a member can only have brought it in by calling itself the main machine), once:
+    whoever turns it on again afterwards decided that."""
+    gone, boxes = {r["name"] for r in book["removed"].values()} - {doc["box"]}, sb.boxes(sb.load_config())
     reg, users = sb.registry(), doc.get("users") or {}
     for name, rec in sorted(reg["users"].items()):
-        if not isinstance(rec, dict) or rec.get("home_box") not in gone:
+        home = rec.get("home_box") if isinstance(rec, dict) else None
+        if not home or home not in gone:
+            continue
+        # a new machine has that name: only what came before it did
+        if home in boxes and int(rec.get("created") or 0) >= int((book["machines"].get(home) or {}).get("at") or 0):
             continue
         u = users.get(name) or {}
-        if u.get("uid") == rec.get("uid") and u.get("home") in (None, doc["box"]):
+        if u.get("uid") == rec.get("uid") and (u.get("status") == "active" or u.get("home") in (None, doc["box"])):
             rec["home_box"] = doc["box"]
             save_registry(reg)
             set_comment(name, f"sharedbox copy from {doc['box']}")
             fed_log(st, f"{name} is a copy from {doc['box']} now (the machine it came from was removed)")
-        elif rec.get("status", "active") == "active":
+        elif rec.get("status", "active") == "active" and st["applied"].get("left-behind:" + name) != home:
             try:
                 friend_suspend(cfg, name, by=f"fed:{doc['box']}")
+                st["applied"]["left-behind:" + name] = home
                 fed_log(st, f"suspended {name}: it came from a machine that was removed")
             except (FriendError, OSError) as e:
                 fed_log(st, f"suspending {name} failed: {e}")
             reg = sb.registry()
+
+
+@accounts_locked
+def copies_adopt(cfg, name):
+    """The main machine, when `name` leaves: accounts it still counted as copies from there are its own from now on. Without
+    it the others would take them for accounts nobody keeps any more."""
+    reg = sb.registry()
+    mine = [n for n, r in reg["users"].items() if isinstance(r, dict) and r.get("home_box") == name]
+    for n in mine:
+        reg["users"][n].pop("home_box")
+    if mine:
+        save_registry(reg)
+    for n in mine:
+        set_comment(n, "sharedbox")
 
 
 def list_apply(cfg, st, book, lst, me, frm):
@@ -1178,6 +1200,13 @@ def removal_preview(cfg, name):
     lines = [f"{name} loses its access to the other machines, and they lose theirs to it. Accounts and files on {name} stay there."]
     if keeps:
         lines.append(f"{name} keeps the backups of {', '.join(keeps)}: choose another place for them.")
+    docs = fed_state()["docs"]
+    behind = sorted(n for n in boxes if n not in (name, me) and ((docs.get(n) or {}).get("list_from") or {}).get("main") == name)
+    if behind:       # off since the main role moved: only the old main machine's own word moves them, and that ends here
+        one = len(behind) == 1
+        lines.append(f"{' and '.join(behind)} still {'follows' if one else 'follow'} {name} as the main machine. Turn {'it' if one else 'them'} on "
+                     f"first and wait a few minutes. Otherwise {'it hears' if one else 'they hear'} nothing from {me} until somebody runs "
+                     f"box machines follow {me} there.")
     return {"ok": True, "box": name, "online": name in power_online(cfg, me), "warnings": lines}
 
 

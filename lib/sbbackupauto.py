@@ -610,9 +610,9 @@ def take_machine(bk, cfg, frm, need, run=subprocess.run, pick=None):
             raise
         sb.log_event("backup_serve_on", "treehouse", dir=d)
         rec = bk.machines().get(frm)
-    if rec and not rec.get("allowed"):
+    if rec and not rec.get("allowed") and not rec.get("left"):
         raise ValueError("it was told not to take this machine's backups (box backup allow there)")
-    if not rec:
+    if not rec or not rec.get("allowed"):
         bk.serve_allow(frm, run)
         path = os.path.join(bk.SERVE_ETC, f"{frm}.json")
         bk.write_secret_json(path, dict(bk.read_secret_json(path), need=need))

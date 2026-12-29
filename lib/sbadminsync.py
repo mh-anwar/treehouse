@@ -102,15 +102,20 @@ def fed_pull(cfg, st, boxes, me, now):
     for peer, ip in boxes.items():
         if peer == me:
             continue
-        w, why = sbfed.fetch(ip, port)
-        pdoc = None
-        if w is not None:
-            pdoc, why = sbfed.unwire(w, FED_SIGNERS, peer)
-        if pdoc is not None:
-            ok, why = sbfed.check_roster(pdoc, peer, st["serial"].get(peer, 0), now)
-            if ok:
-                st["serial"][peer] = pdoc["serial"]
-                st["docs"][peer] = pdoc
+        try:
+            w, why = sbfed.fetch(ip, port)
+            pdoc = None
+            if w is not None:
+                pdoc, why = sbfed.unwire(w, FED_SIGNERS, peer)
+            if pdoc is not None:
+                ok, why = sbfed.check_roster(pdoc, peer, st["serial"].get(peer, 0), now)
+                if ok:
+                    if "handover" in pdoc:
+                        pdoc["handover"] = sbfed.clean_handover(pdoc["handover"])
+                    st["serial"][peer] = pdoc["serial"]
+                    st["docs"][peer] = pdoc
+        except Exception as e:  # noqa: BLE001 - one machine's answer must not stop what the others say
+            why = f"its answer can't be used ({type(e).__name__})"
         if why and st["applied"].get("err:" + peer) != why:
             fed_log(st, f"{peer}: {why}")
         st["applied"]["err:" + peer] = why

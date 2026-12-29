@@ -292,6 +292,10 @@ def check_roster(doc, peer, last_serial, now):
         return False, "no users"
     ok = all(isinstance(u, dict) and isinstance(u.get("keys") or [], list) and isinstance(u.get("limits") or {}, dict) for u in doc["users"].values()) \
         and all(isinstance(doc[k], (dict, type(None))) for k in ROSTER_DICTS if k in doc)
+    try:
+        json.dumps(doc, ensure_ascii=False).encode()       # text no file or log here could hold
+    except (ValueError, RecursionError):
+        ok = False
     return (True, "") if ok else (False, "malformed")     # one machine's odd roster must not stop the others' syncs
 
 
@@ -759,14 +763,18 @@ def unwire(w, signers_path, identity, namespace=NAMESPACE, max_bytes=MAX_BYTES):
     a hand-over package: max_bytes=HANDOVER_MAX_BYTES)."""
     if not isinstance(w, dict) or not isinstance(w.get("doc"), str) or not isinstance(w.get("sig"), str):
         return None, "not a signed roster"
-    data = w["doc"].encode()
+    try:
+        data = w["doc"].encode()
+        w["sig"].encode()
+    except UnicodeEncodeError:
+        return None, "not a signed roster"
     if len(data) > max_bytes:
         return None, "too big"
     if not verify(data, w["sig"], signers_path, identity, namespace):
         return None, "bad signature (or this machine doesn't trust that machine's key yet: sharedbox-admin fed-trust)"
     try:
         return json.loads(data), ""
-    except ValueError:
+    except (ValueError, RecursionError):
         return None, "bad JSON"
 
 
