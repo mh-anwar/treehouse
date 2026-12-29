@@ -193,7 +193,7 @@ class Daemon:
                 return True
         return False
 
-    def on_exec(self, pid, now):
+    def on_exec(self, pid, now, *, scanned=False):
         if self.queue.tracked(pid) or not self.queue.slots:
             return
         st = q.read_status(pid)
@@ -216,17 +216,17 @@ class Daemon:
         verdict = self.queue.add(pid, st["uid"], what, now, w, interactive=foreground,
                                  frees=env.get("TREEHOUSE_FREES"), priority=env.get("TREEHOUSE_PRIORITY"))
         if verdict == "wait":
-            # A rescan can find work that has been writing files for minutes. Only a heavy job that still waits for its
-            # turn, and has started nothing, is safe to pause after its first moments.
-            fresh = born is not None and time.clock_gettime(time.CLOCK_BOOTTIME) - born / self.hz < q.FRESH_S
-            if not fresh and not q.before_turn(pid, argv):
-                self.queue.release(pid, now)
-                self.write_state(now)
-                return
+            # A live exec may reuse a long-lived launcher. Only a scan can find an already active check.
+            if scanned:
+                fresh = born is not None and time.clock_gettime(time.CLOCK_BOOTTIME) - born / self.hz < q.FRESH_S
+                if not fresh and not q.before_turn(pid, argv):
+                    self.queue.release(pid, now)
+                    self.write_state(now)
+                    return
             if not self.observe and foreground and self.queue.mode == "on" and self.queue.fits(w, now):
                 admitted = self.queue.admit(now)
                 self.resume([p for p in admitted if p != pid], now)
-                if pid in admitted:
+                if pid not in self.queue.waiting:  # resume can admit more when a waiter has gone
                     self.write_state(now)
                     return
             self.queue.waiting[pid]["born"] = born
@@ -295,7 +295,7 @@ class Daemon:
         """Polling fallback (and resync after dropped events): look at every process once."""
         for d in os.listdir("/proc"):
             if d.isdigit():
-                self.on_exec(int(d), now)
+                self.on_exec(int(d), now, scanned=True)
 
     def write_state(self, now):
         self.wrote = now
@@ -356,12 +356,19 @@ class Daemon:
         s = connector()
         if s:
             s.setblocking(False)
-        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+        # Finish every grant through SIGCONT before shutdown clears the recovery list.
+        stopping = False
+
+        def stop(*_):
+            nonlocal stopping
+            stopping = True
+
+        signal.signal(signal.SIGTERM, stop)
         log(f"{self.queue.slots} slots{' (observe only)' if self.observe else ''}"
             f"{' (test processes only)' if self.only_test else ''}")
         last = 0.0
         try:
-            while True:
+            while not stopping:
                 now = time.monotonic()
                 if s:
                     r, _, _ = select.select([s], [], [], 1.0)

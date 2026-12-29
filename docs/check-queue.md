@@ -18,9 +18,10 @@ job class and slot cost. It cannot predict when a different order would have fin
   both the terminal's foreground process group and a session for that account. A background service,
   an agent with its own terminal outside a sign-in session, or a request with no such evidence gets
   ordinary service. A terminal alone cannot prove a person is present.
-- After 120 seconds the oldest place in line goes first across accounts. A wide check at the front
-  waits for its slots to open together. The queue never takes a slot away from a running check.
-  The time is a threshold for priority. A long check already running can make the wait longer.
+- Once a check has waited 120 seconds, the oldest eligible place in line goes first. Each account can
+  take one such turn every 120 seconds across all projects. The interval starts when the check gets its
+  slots. While it waits for enough slots to open together, a wide check keeps its place. Ordinary turns
+  continue between grants. A running check always keeps its slots, so a wait can exceed 120 seconds.
 - A single account can use every slot. Nix builds, virtual machines and job containers still count by
   measured use, up to half the slots. The existing limit on how long a check holds its slots still applies.
 
@@ -82,6 +83,41 @@ next tick or admission. In the warm replay, including the initial terminal reque
 0/4 seconds. The three newcomers waited 0, 2 and 4 seconds. Total time rose from 132 to 137 seconds,
 use fell to 88.63%, and the longest batch wait rose to 67 seconds. Work per account stayed the same.
 
+### Long queues and background agents
+
+On a machine with 12 slots, one account submits the whole batch at second zero. At second 200
+three other accounts each submit one five-second check. The table compares their longest wait under
+the existing order, the earlier trial with unlimited age priority, and the revised trial. All three
+newcomers waited the same time in each run, so their p50 and p95 equal the longest wait. Elapsed
+time, use, longest batch wait and work below are for the existing and revised orders, which matched.
+Each newcomer completed five slot-seconds of work.
+
+| Batch | Existing | Unlimited | Revised | Elapsed | Use | Longest batch wait | Batch slot-seconds |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 60 × 60 s | 40 | 100 | 40 | 305 | 98.77% | 245 | 3600 |
+| 120 × 60 s | 40 | 400 | 40 | 605 | 99.38% | 545 | 7200 |
+| 180 × 60 s | 40 | 700 | 40 | 905 | 99.59% | 845 | 10800 |
+| 300 × 60 s | 40 | 1300 | 40 | 1505 | 99.75% | 1445 | 18000 |
+| 1200 × 10 s | 10 | 800 | 10 | 1005 | 99.63% | 995 | 12000 |
+
+The separate agent runs give **no terminal priority** to any check. The replay reports p50, p95
+and maximum wait for accounts that first arrive after second zero under `newcomers`. These waits
+are separate from the interactive percentiles.
+
+| Agent workload | Newcomer p50 / p95 / max | Elapsed | Use | Longest batch wait | Work by account |
+|---|---|---:|---:|---:|---|
+| Steady arrivals and a wide build | 0 / 7 / 9 | 182 | 57.69% | 11 | 60, 90, 90, 90, 90 |
+| 180 × 60 s, three newcomers | 40 / 40 / 40 | 905 | 99.59% | 845 | 10800, then 5 each |
+| 120 × 60 s, twelve newcomers | 40 / 45 / 45 | 610 | 99.18% | 550 | 7200, then 5 each |
+| Two slots, one newcomer | 20 / 20 / 20 → 80 / 80 / 80 | 185 | 98.65% | 125 → 120 | 360, 5 |
+
+The steady stream loses the one-second p95 improvement seen with foreground terminals.
+On two slots the revised rule **adds 60 seconds to the newcomer's wait**. The first account starts
+120- and 180-second checks and queues a 60-second check. Another account arrives at second 100
+with a five-second check. At second 120 the queued check wins its age-based turn, so the newcomer
+starts at second 180. Both orders finish at second 185. This trade-off is one reason to keep the
+new rules in report mode.
+
 ## Deployment notes for agents
 
 Fresh installs, newly linked machines and upgrades start in report mode unless machine settings
@@ -98,6 +134,8 @@ services.treehouse.settings = {
 The original recovery file stays at the same path and is now root-only. Recovery accepts old rows,
 and checks process start time when present. The public summary contains totals. Each account's private
 file carries only its own process numbers and wait reasons. The service never uses those files for
-recovery. The queue never pauses `systemd-run`, which holds a connection a pause would break: a heavy job is
-counted and paused where it has become `sharedbox-heavy-run`, and that starts nothing before its turn. A rescan
-counts older checks without pausing them. Cancellation and shutdown release stopped checks.
+recovery. The queue leaves `systemd-run` alone so its connection stays open. The job counts once it
+becomes `sharedbox-heavy-run`, which starts nothing before its turn. A live start always counts as new,
+even when it reuses a launcher process. Only scans check process age. They leave older work running
+unless the heavy job is still waiting to start its first child. Shutdown completes the current round
+of admissions before releasing the remaining waiters.

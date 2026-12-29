@@ -54,6 +54,7 @@ class FakeWorld:
         self.facts = {"url": URL, "sha": SHA, "branch": "main", "tip": True}
         self.env_needs, self.offered, self.services, self.bills = "", [], None, {}
         self.ties, self.is_warm, self.hot, self.jobs, self.asked = "", False, False, [], []
+        self.pauses, self.note = {}, ""
         self.__dict__.update(kw)
 
     def here(self): return "birchbox"
@@ -77,6 +78,9 @@ class FakeWorld:
     def is_dir(self, path): return True
     def warm(self, root): return self.is_warm
     def empty(self, path): return True
+    def dry_run(self): return False
+    def paused(self, instance, model, now): return self.pauses.get(instance)
+    def start_note(self, thread, instance, model, now): return self.note and f"{self.note}:{thread}:{instance}:{model}"
 
     def numbers(self, here, skip):
         self.asked.append(skip)
@@ -146,6 +150,39 @@ class Place(unittest.TestCase):
         self.stays("no compatible worker", w, task="c")
         self.assertIn("link changed", self.log[-1]["rejected"]["oakbox"])
         self.assertIn("refreshed", self.log[-1]["rejected"]["elmbox"])
+
+    def test_a_used_up_plan_on_a_worker_rules_out_only_that_sign_in_and_model(self):
+        w = self.verified()
+        w.info["oakbox"]["paused"] = [{"instance": "claudeAgent", "scope": "model", "model": "big-model", "until": 2000, "at": 900, "label": "Plan"}]
+        e, _ = self.go(w)
+        self.assertEqual((e["to"], e["rejected"]), ("elmbox", {"oakbox": "the plan or model is used up"}))
+        self.assertEqual(self.go(w, task="b", target={"model": "m"})[0]["to"], "oakbox")
+        self.assertEqual(self.go(w, task="c", now=2001.0)[0]["to"], "oakbox")
+
+    def test_every_start_carries_the_note_about_limits(self):
+        w = FakeWorld(note="limit")
+        w.th["id"] = "t-1"
+        e, out = self.go(w)
+        self.assertTrue(out["additionalContext"].endswith("limit:t-1::big-model"))          # there: not this machine's sign-in
+        self.assertIn("oakbox", out["additionalContext"])
+        _, out = self.go(w, task="Run it on this machine")
+        self.assertEqual(out, {"additionalContext": "limit:t-1:claudeAgent:big-model"})
+        _, out = self.go(w, target={"environmentId": "e-elm"})
+        self.assertEqual(out, {"additionalContext": "limit:t-1::big-model"})
+        _, out = self.go(w, tool="create_threads", threads=[{"prompt": "a"}])
+        self.assertNotIn("additionalContext", out)                                          # refused: nothing starts
+        w.start_note = mock.Mock(side_effect=OSError)
+        self.assertIsNone(self.go(w, task="Run it on this machine")[1])
+
+    def test_the_router_here_leaves_a_used_up_plan(self):
+        import sbrouterusage
+        w = FakeWorld(pauses={"claudeAgent": {"until": 9000, "why": "x"}}, home=tempfile.mkdtemp(), cfg={"ROUTER": "1"})
+        subs = {sid: {"id": sid, "driver": "claudeAgent", "billing": "subscription", "windows": [
+            {"kind": "week", "left": left, "resets_at": 90000, "read_at": 990}]} for sid, left in (("claudeAgent", 0.9), ("second", 0.4))}
+        sbrouterusage.save_state(w.home, {"subs": subs})
+        with mock.patch.object(p, "ready_logins", return_value={"claudeAgent": "claudeAgent", "second": "claudeAgent"}):
+            e, out = self.go(w, task="Run it on this machine")
+        self.assertEqual((e["to"], out["updatedInput"]["target"]["providerInstanceId"]), ("birchbox", "second"))
 
     def test_old_peer_can_inherit_but_cannot_verify_an_explicit_model(self):
         self.stays("no recent sign-in check", FakeWorld(), target={"model": "big-model"})
@@ -757,6 +794,29 @@ class Hook(unittest.TestCase):
                 with open(path, "w") as f:
                     json.dump({"ts": time.time() - age, "envs": [e]}, f)
                 self.assertEqual((w.envs(), later.call_count), (want, calls), (age, e))
+
+    def test_an_error_after_the_choice_forgets_the_start_that_never_went(self):
+        p.with_state(self.home)(lambda s: s.update(launches=[{"id": "a", "call": "c1"}, {"id": "b", "call": "c2"}]))
+        def boom(*a):
+            raise RuntimeError("x")
+        self.run_hook(stdin='{"tool_name": "mcp__t3__delegate_task", "tool_use_id": "c2", "tool_input": {}}', place=boom)
+        self.assertEqual([e["id"] for e in p.with_state(self.home)(lambda s: s["launches"])], ["a"])
+
+    def test_the_dry_run_goes_on_after_the_answer(self):
+        w = p.World(self.sb, {}, "ada", self.home)
+        self.assertFalse(w.dry_run())
+        p.set_mark(os.path.join(self.home, p.DRY_REL), True)
+        self.assertTrue(w.dry_run())
+        with mock.patch.object(p.World, "background") as later:
+            self.assertIn("updatedInput", self.run_hook(place=lambda *a: ({"ts": 1, "to": "oakbox", "compare": {"key": "k"}}, {"updatedInput": {}})))
+        self.assertEqual(later.call_args[0], ("_route-compare",))
+        self.assertEqual(json.loads(later.call_args[1]["stdin"])["to"], "oakbox")
+        self.assertNotIn("compare", p.read_log(self.home)[-1])
+
+    def test_a_slow_note_is_left_out(self):
+        w = p.World(self.sb, {}, "ada", self.home)
+        with mock.patch.object(p, "NOTE_WAIT", 0.05), mock.patch.object(p.sbpause, "start_note", side_effect=lambda *a: time.sleep(0.5) or "late"):
+            self.assertEqual(w.start_note("t", "s", "m", 1.0), "")
 
     def test_off_switches(self):
         self.assertEqual(self.run_hook(cfg={"BALANCE": "0"}), "")
