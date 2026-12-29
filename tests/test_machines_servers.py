@@ -276,7 +276,7 @@ class RuleText(unittest.TestCase):
         with mock.patch.dict(box.CFG, BOXES=two), mock.patch.object(box, "tools", lambda: {k: {"label": k, "version": "1"} for k in (
                 "node", "python3", "gh", "xvfb-run")}), \
                 mock.patch.object(box, "sudo_mode", lambda: "yes" if owner else "no"), \
-                mock.patch.object(box.sb, "admin_users", lambda cfg: [me] if owner else ["ada"]), \
+                mock.patch.object(box.sb, "admin_users", lambda cfg: [me if owner else me + "-not"]), \
                 mock.patch.object(sbbalance, "enabled", lambda cfg: True), \
                 mock.patch.object(box, "ports", lambda: None if owner else (20100, 20199)):
             return box.render_rules()
