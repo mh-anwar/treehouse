@@ -566,6 +566,13 @@ class Start(unittest.TestCase):
         self.assertTrue(self.to(World(), text="Fix the cart", clientRequestId="r2"))
         self.assertTrue(self.to(World(), text="Fix the cart"))
 
+    def test_a_plain_repeat_is_known_once_a_block_was_held_for_that_work(self):
+        w = World()
+        e, _ = self.go(w, text="Fix the cart", clientRequestId="r1")
+        w.threads = {("oakbox", e["start"]): "t-9"}
+        self.held(w, "t-9", now=1300.0)
+        self.held(w, "t-9", now=1301.0, text="Fix the cart")
+
     def test_attempts_only_go_up(self):
         no = failure("invalid_request")
         w = World()

@@ -1651,6 +1651,9 @@ def place(event, w, store, now):
         w.work, path = work, "" if codex else event.get("transcript_path")
         settled = sbstarts.settle(rows, work, now, lambda e: sbstarts.result(tool_result(path, e["call"])), lambda e: w.started(e["to"], e["id"]))
         if settled["held"]:
+            if work["block"]:       # from now on this work is known by its text, whoever leaves the block out
+                with contextlib.suppress(sbstarts.Damaged):
+                    book.change(now, lambda rows: [e.update(block=True) for e in sbstarts.same(rows, work)])
             return hold(*settled["held"])
         store(lambda s: [stamp(s, "model_bad", f"{e['to']}:{e['sub']}:{e['model']}", now) if e["how"] == "model" else stamp(s, "bad", e["to"], now)
                          for e in settled["refused"] if e["new"] and e["to"] != here])
