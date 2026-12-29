@@ -17,12 +17,15 @@ def _format_status(d):
     mode = d.get("mode") or "off"
     main = d.get("main") or "unknown"
     order = d.get("order") or []
-    lines = [f"Successor rule: {mode}. {main} is the main machine."]
+    lines = [f"Successor rule: {mode}. " + (f"{main} is the main machine." if d.get("main") else "No current main machine is confirmed.")]
     if order:
-        lines.append(f"If {main} stops answering, takeover order is: " + " -> ".join(order) + ".")
+        lines.append(("Takeover order: " if mode == "active" else "Standby order for a manual takeover: ") + " -> ".join(order) + ".")
     else:
         lines.append("No eligible standby machine is ready to take over right now.")
-    lines.append("Moves: " + ", ".join(d.get("moves") or []) + ".")
+    if mode == "active":
+        lines.append("Moves: " + ", ".join(d.get("moves") or []) + ".")
+    else:
+        lines.append("Nothing moves automatically.")
     if d.get("stays"):
         lines.append("Stays behind: " + ", ".join(d["stays"]) + ".")
     lines.append("Outside witness: " + (d.get("witness") or "none (manual button only).") )
@@ -71,12 +74,27 @@ def cmd_successor(a):
 
 def cmd_copies(a):
     """`box copies`: chat/project copies are off by default, separate from the Successor rule."""
-    state = str(CFG.get("SUCCESSOR_COPIES") or "off").strip().lower()
-    out = {
-        "ok": True,
-        "copies": state,
-        "message": ("Chat and project copies are off (default). If the main machine stops, your chats stay on its "
-                    "disk and return when it comes back online." if state != "on" else
-                    "Chat and project copies are on."),
-    }
-    return emit(out, a.json)
+    op = getattr(a, "op", "status")
+    if op != "status":
+        import sbt3standby
+        out = sbt3standby.command(CFG, op, a.machine)
+        if op == "export":
+            if out:
+                sys.exit(out["error"])
+            return
+        return emit(out, a.json)
+    import time
+    import sbt3refresh
+    refresh = sbt3refresh.status(CFG, int(time.time()))
+    if refresh.get("standby"):
+        msg = f"Scheduled T3 history copies on {refresh['standby']}. Local refresh status is {refresh['state']}."
+        if refresh.get("source"):
+            msg += f" Source is {refresh['source']}."
+        if refresh.get("error"):
+            msg += " " + refresh["error"]
+    elif refresh["state"] == "unnamed":
+        msg = "No linked standby was selected. Automatic T3 history copies are paused."
+    else:
+        msg = "T3 history copies are manual. Use box copies fetch MACHINE on the standby."
+    return emit({"ok": True, "copies": "on" if sbt3refresh.enabled(CFG) else "off", "refresh": refresh,
+                 "message": msg + " Projects and running agents stay on their machines."}, a.json)

@@ -335,7 +335,9 @@ def build_parser():
     x.add_argument("--i-switched-it-off", action="store_true",
                    help="take: confirm the old main machine is switched off before manual takeover")
     x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_successor)
-    x = s.add_parser("copies", help="whether chat and project copies between machines are on or off (off by default)")
+    x = s.add_parser("copies", help="(owner) T3 history on a standby: status, fetch, check or recover MACHINE")
+    x.add_argument("op", nargs="?", default="status", choices=["status", "fetch", "check", "recover", "export"])
+    x.add_argument("machine", nargs="?")
     x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_copies)
     x = s.add_parser("telegram", help="your agent and alerts on your phone: status, link, test, notify LEVEL, unlink, pin "
                                       "reset; (owner) setup, off")
@@ -348,8 +350,8 @@ def build_parser():
     x.add_argument("--check", action="store_true", help="has it finished?")
     x.add_argument("--console", action="store_true", help="claude: an Anthropic Console (API billing) account")
     x.add_argument("--other-boxes", action="store_true", help="codex/t3connect: log in on your other machines too")
-    x.add_argument("--on", metavar="MACHINE", help="claude/codex/antigravity: sign in on that machine only (its own "
-                                                   "account; Claude then stops copying between machines there)")
+    x.add_argument("--on", metavar="MACHINE", help="claude/codex/antigravity: start or check sign-in there, "
+                                                   "keeping its subscription group (shared by default)")
     x.add_argument("--logout", action="store_true", help="claude/codex/antigravity: sign out here (or --on MACHINE), "
                                                          "to sign in with a different account")
     x.add_argument("--share-with", metavar="all|none|MACHINE",

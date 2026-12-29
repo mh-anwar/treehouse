@@ -1,0 +1,124 @@
+"""Exercise the actual SQLite backup, transfer protocol and recovery on temporary homes only."""
+import contextlib
+import io
+import os
+from pathlib import Path
+import sqlite3
+import sys
+import tempfile
+import time
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import sbtestenv  # noqa: E402,F401
+import sbbackupauto as backup  # noqa: E402
+import sbt3standby as standby  # noqa: E402
+
+
+class Standby(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.folder = self.home / "standby"
+        self.folder.mkdir()
+        self.path = self.folder / "statev2.sqlite"
+        self.owner = SimpleNamespace(pw_name="example", pw_dir=str(self.home), pw_uid=os.geteuid())
+        self.space = self.enterContext(mock.patch.object(backup, "free_total", return_value=(80 << 30, 100 << 30)))
+        self.live = self.home / backup.T3_DB
+        self.live.parent.mkdir(parents=True)
+        db = self.enterContext(contextlib.closing(sqlite3.connect(self.live, isolation_level=None)))
+        db.executescript("""
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE projection_projects(project_id, deleted_at);
+            CREATE TABLE orchestration_v2_projection_threads(thread_id, project_id, deleted_at);
+            CREATE TABLE orchestration_v2_projection_messages(thread_id, role);
+            INSERT INTO projection_projects VALUES ('p', NULL);
+            INSERT INTO orchestration_v2_projection_threads VALUES ('t', 'p', NULL);
+            INSERT INTO orchestration_v2_projection_messages VALUES ('t', 'user');
+        """)
+        out = io.BytesIO()
+        standby.export({}, self.owner, "oak", out)
+        self.wire = out.getvalue()
+
+    def receive(self, wire, code=0):
+        with mock.patch.object(standby.subprocess, "Popen") as popen:
+            proc = popen.return_value.__enter__.return_value
+            proc.stdout = io.BytesIO(wire)
+            proc.wait.return_value = code
+            result = standby.fetch(self.folder, "oak", "oak", 7200)
+            self.assertIn("StrictHostKeyChecking=yes", popen.call_args.args[0])
+            return result
+
+    def test_recover_twice_keeps_both_and_live_history_separate(self):
+        self.assertEqual(self.receive(self.wire)["state"], "ok")
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.path.stat().st_mtime_ns, int(self.wire.split(b"\n", 1)[0].split()[3]))
+        first = Path(standby.recover(self.folder, "oak", 7200)["home"]) / backup.T3_DB
+        first.write_bytes(b"local change")
+        second = Path(standby.recover(self.folder, "oak", 7200)["home"]) / backup.T3_DB
+        self.assertEqual(first.read_bytes(), b"local change")
+        self.assertEqual(second.read_bytes(), self.path.read_bytes())
+        self.assertFalse(second.samefile(self.live))
+        self.assertFalse(second.samefile(self.path))
+
+    def test_interrupted_corrupt_wrong_source_or_failed_ssh_preserves_last_success(self):
+        self.receive(self.wire)
+        before = self.path.stat().st_ino
+        for wire, code in [(self.wire[:-1], 0), (self.wire + b"x", 0), (self.wire, 1),
+                           (self.wire.replace(b" oak ", b" elm "), 0),
+                           (self.wire[:-1] + bytes([self.wire[-1] ^ 1]), 0)]:
+            with self.assertRaises(standby.Refused):
+                self.receive(wire, code)
+            self.assertEqual(self.path.stat().st_ino, before)
+            self.assertEqual(list(self.folder.iterdir()), [self.path])
+        self.space.return_value = (100, 100 << 30)
+        with self.assertRaisesRegex(standby.Refused, "free space"):
+            self.receive(self.wire)
+        self.assertEqual(self.path.stat().st_ino, before)
+
+    def test_partial_reset_does_not_replace_a_larger_history(self):
+        with contextlib.closing(sqlite3.connect(self.live, isolation_level=None)) as db:
+            db.execute("INSERT INTO orchestration_v2_projection_threads VALUES ('second', 'p', NULL)")
+            out = io.BytesIO()
+            standby.export({}, self.owner, "oak", out)
+            self.receive(out.getvalue())
+            db.execute("DELETE FROM orchestration_v2_projection_threads WHERE thread_id='second'")
+            out = io.BytesIO()
+            standby.export({}, self.owner, "oak", out)
+            with self.assertRaisesRegex(standby.Refused, "fewer conversations"):
+                self.receive(out.getvalue())
+            self.assertEqual(standby._thread_count(self.path), 2)
+
+    def test_stale_older_and_relabelled_histories_refused(self):
+        self.receive(self.wire)
+        stamp = str(self.path.stat().st_mtime_ns).encode()
+        with self.assertRaisesRegex(standby.Refused, "newer"):
+            self.receive(self.wire.replace(stamp, str(int(stamp) - 1000).encode(), 1))
+        with self.assertRaisesRegex(standby.Refused, "matches"):
+            standby.recover(self.folder, "elm", 7200)
+        with mock.patch.object(standby.time, "time", return_value=time.time() + 9000):
+            with self.assertRaisesRegex(standby.Refused, "intervals"):
+                standby.recover(self.folder, "oak", 7200)
+        self.assertEqual(list(self.folder.iterdir()), [self.path])
+
+    def test_automatic_export_rechecks_the_source_role(self):
+        cfg = {"BOXES": "oak=100.64.0.1 elm=100.64.0.2", "BOX_ROLE": "secondary"}
+        owner = SimpleNamespace(pw_uid=1200)
+        with mock.patch.object(standby.sb, "owner_account", return_value=owner), \
+                mock.patch.object(os, "geteuid", return_value=owner.pw_uid), \
+                mock.patch.dict(os.environ, SSH_CONNECTION="100.64.0.2 1234 100.64.0.1 22",
+                                SHAREDBOX_PRIMARY_SNAPSHOT="1"), mock.patch.object(standby.sys, "stdout") as out:
+            out.isatty.return_value = False
+            result = standby.command(cfg, "export", "oak")
+            self.assertIn("main role", result["error"])
+            out.buffer.write.assert_not_called()
+
+    def test_only_site_owner_and_linked_machines(self):
+        cfg = {"BOXES": "oak=100.64.0.1 elm=100.64.0.2"}
+        with mock.patch.object(standby.sb, "owner_account", return_value=None):
+            self.assertFalse(standby.command(cfg, "fetch", "oak")["ok"])
+        with mock.patch.object(standby.sb, "owner_account", return_value=self.owner), \
+                mock.patch.dict(os.environ, SSH_CONNECTION="100.64.0.3 1234 100.64.0.1 22"):
+            self.assertFalse(standby.command(cfg, "fetch", "../oak")["ok"])
+            self.assertFalse(standby.command(cfg, "export", "oak")["ok"])

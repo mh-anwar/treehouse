@@ -1,12 +1,16 @@
 # Successor rule for machines
 
-**State: watching only.** `box successor on` is refused until the armed mode is finished: services have to start again when a
-permit is renewed after an outage, a returning former main machine has to be fenced, the role has to end with the permit, and all
-machines have to use the wait time the witness stores. What follows describes the design.
+**Watching and manual takeover are available. Automatic takeover stays disabled.** A fresh installation starts
+with Successor off. Joining a group can start the same watch as the main machine. An upgrade leaves those choices
+in place. Running `box successor on` makes no change.
 
-The Successor rule automatically moves the main role to another machine if the main machine stops answering,
-all the way down to the last surviving machine (`birchbox -> oakbox -> elmbox -> ashbox`). It is **off by default**.
-Copying chats and projects between machines (`box copies`) is a separate setting and also **off by default**.
+The watch can measure how long a standby would wait. It cannot move T3 chats, live agent processes or projects.
+A T3 backup is a recovery copy. It does not make another machine ready to take writes. Keep the linked T3
+environments available for work placement. Before moving a single public hub automatically, verify a current
+restorable copy, a single writer, service credentials and routing on the standby, and a fenced return of the
+old hub. A stalled system manager must also be proven unable to keep serving after its deadline.
+
+The rest of this document describes the takeover design and the parts exercised in tests.
 
 ## How authority and safety work (`lib/sbsuccessor.py`)
 
@@ -16,11 +20,14 @@ Copying chats and projects between machines (`box copies`) is a separate setting
      zero user names, zero chats, and zero secrets. Machines are codes made from their roster keys, never names.
    - **Standalone Linux host** (`lib/sharedbox-witness`): stdlib Python HTTP server speaking the exact same signed
      protocol for installs without Cloudflare.
-2. **Timing inequality (all on `CLOCK_BOOTTIME`, never wall-clock):**
+2. **Timing inequality.** Each machine measures elapsed time with `CLOCK_BOOTTIME`. The Linux witness uses
+   the same clock, starting a fresh wait after a restart. The hosted witness uses its own clock.
    - Main permit: `7 min` (`420 s`) counted from *sending* a renewal.
-   - Fence stop bound: `90 s` (`STOP_S`) enforced by both `sharedbox-successor` and an independent systemd transient
-     dead-man timer, alongside systemd's 60 s hardware watchdog.
-   - Takeover wait: `10 min` (`600 s`) measured on both the witness's clock and the candidate's own monotonic clock.
+   - Each permit gets its own suspend-aware systemd timer. An earlier timer leaves a renewed permit alone.
+     The stop check gives all role services together 90 seconds. Failure is reported if any stop cannot be verified.
+   - The witness stores a minimum wait of ten minutes, or the longer wait chosen during setup. A standby may wait
+     longer locally. Neither setting lengthens the permit. Both clocks must have seen enough silence.
+     Repeating setup updates the shared wait. An older witness record defaults to ten minutes.
    - `(420 + 90) * 1.005 = 512.55 s < 600 * 0.995 = 597.0 s` (84 s safety margin).
 3. **Proof of previous reply:** every renewal echoes the witness's previous reply token so a main machine on a
    one-way network partition (can send, cannot receive) cannot keep blocking a takeover.
@@ -31,13 +38,75 @@ Copying chats and projects between machines (`box copies`) is a separate setting
    - **With copies on (opt-in):** only verified copies move; a missing or unplugged copy drive never blocks a role
      takeover.
 5. **Arming fails safe with older system versions:** arming writes `BOX_ROLE=secondary` to `/etc/sharedbox/sharedbox.conf`
-   and keeps the live role in `/var/lib/sharedbox/successor/authority.json`, so booting an older generation always
-   starts safely as secondary.
-6. **Peer-confirmation fallback (when the witness is unreachable):** the main machine may continue while *every*
+   and keeps the last decision in `/var/lib/sharedbox/successor/authority.json`. The website and bot also require
+   an unexpired permit in `/run/sharedbox/main-lease` for the same machine and epoch. A renewal after a stop
+   starts enabled services again. Older generations reading only the static setting start as secondary.
+6. **Peer-confirmation fallback (simulation only).** the main machine may continue while *every*
    other member confirms it, protected by the durable own-promise rule (a machine never acts as main until 10 min
    after last confirming another machine, or after boot unless resuming its own acting epoch).
 7. **Without a witness:** no automatic takeover happens; the owner gets one alert and a manual takeover button
    (`box successor take --i-switched-it-off`), marked as `forced: true` in the record.
+
+## Checking the saved T3 history
+
+`box successor test` checks the local SQLite snapshot prepared for backup by the owner account.
+When the public site uses a separate T3 home, it checks that copy. The check runs as the account,
+opens the file read-only and requires a self-contained database containing at least one conversation
+with a message in an existing project. It rejects a changed file, an incomplete or unreadable database,
+and a copy older than two configured backup intervals. An idle database may be older because the backup
+skips unchanged files. A fresh installation without conversations will report an empty or missing copy.
+
+The result is under `status.t3_snapshot` in the JSON response. It checks only the saved history on
+this machine. It cannot prove the snapshot reached another machine, that the projects are present there,
+or that a standby has the correct history. Ordinary status and the periodic watch do no database scan.
+
+## Saving and recovering the site owner's T3 history on a standby
+
+The owner's agent runs these on the standby. Replace `oak` with the linked main machine's name.
+
+```sh
+box copies fetch oak
+box copies check oak --json
+box copies recover oak --json
+```
+
+Only `fetch` needs the source online. It asks the site owner's account there for a fresh SQLite
+online backup, including committed changes still in the write-ahead log. Both machines must have
+this version of treehouse, each other's Tailscale addresses in `BOXES`, and working SSH with a known
+host key. The standby needs Linux user extended attributes for the saved checksum and capture time.
+The copy is private to the account and can contain sensitive data. Use a trusted standby.
+
+A failed transfer, a checksum mismatch, insufficient space, an older capture or fewer conversations
+leaves the previous copy in place. `check` rechecks the saved database, source name, time and checksum.
+`recover` performs the same checks and makes a new private home under
+`~/.treehouse-standby/oak/recovered-*/`, with the database at `.t3/userdata/statev2.sqlite`.
+Each recovery gets its own folder. Neither command accepts a copy older than two local backup intervals.
+The regular backups remain the recovery route for older data.
+
+### Automatic refresh on one standby
+
+Set both values on the trusted standby in its treehouse configuration. Here its linked name is `elm`.
+
+```ini
+SUCCESSOR_COPIES=on
+SUCCESSOR_STANDBY=elm
+```
+
+The next ten-minute maintenance pass starts a separate low-priority transfer. Only the named secondary
+can pull automatically. It must see a single main machine in the signed records, with a fresh record
+from that machine and no pending handover. The source rechecks its role. Both ends run the database
+and SSH work as their own site owner accounts. Installing, joining or upgrading without these two
+settings leaves the schedule off. Turning copies off stops new transfers and leaves saved files alone.
+
+The standby refreshes at the local backup interval. A failed transfer retries after at least 20 minutes.
+A background job has a 35-minute limit. The standby relays failures to the main machine with a local
+mail or inbox fallback, at most once per day while a failure continues. `box copies status --json` on
+the standby shows the latest attempt and last successful capture time. Use `box copies check oak` to
+recheck the file itself.
+
+Recovery always requires an explicit request. Copies do not change the public site, start T3, transfer
+project files, restore external credentials or move running agents. A database check cannot prove that
+those projects, accounts or services are ready.
 
 ## Dynamic ranking
 
@@ -83,10 +152,9 @@ machines start and stop watching with the main one. Arming (`box successor on`) 
 box successor                              # status, main machine, dynamic takeover order
 box successor setup [--witness URL]        # on the main machine: install or update the witness, register the machines
 box successor watch                        # watch-only mode: logs what it would do, never switches
-box successor on --witness URL             # arm automatic takeover with an outside witness
 box successor off                          # turn off the Successor rule
 box successor prefer|exclude|allow NAME    # shape the takeover order
 box successor test                         # read-only readiness check across machines
-box successor take --i-switched-it-off     # emergency manual takeover without a witness
-box copies                                 # show whether chat/project copying is on or off
+box successor take --i-switched-it-off     # only with Successor off and the old main confirmed off
+box copies                                 # show how to save T3 history on a standby
 ```

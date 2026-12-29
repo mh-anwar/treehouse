@@ -447,6 +447,11 @@ def cmd_tick(cfg, a):
             t3_pass(cfg, users)
         except Exception as e:  # noqa: BLE001 - the rest of the tick must still run
             print(f"t3: {e!r}", file=sys.stderr)
+        try:
+            import sbt3refresh
+            sbt3refresh.schedule(cfg)
+        except Exception as e:  # one failed transfer must not hold up the rest of maintenance
+            print(f"T3 standby: {e!r}", file=sys.stderr)
     if not a.dry_run:
         try:
             import sbdbidle
@@ -1733,6 +1738,8 @@ def main():
     x.add_argument("--user"); x.set_defaults(fn=cmd_run)
     for n in ("tick", "t3-naps"):  # t3-naps: the old name, until install.sh swaps the timer
         x = s.add_parser(n); x.add_argument("--dry-run", action="store_true"); x.set_defaults(fn=cmd_tick)
+    import sbt3refresh
+    s.add_parser("standby-copy").set_defaults(fn=lambda cfg, a: sbt3refresh.refresh(cfg))
     x = s.add_parser("weekly"); x.add_argument("--dry-run", action="store_true"); x.add_argument("--force", action="store_true")
     x.add_argument("--user"); x.set_defaults(fn=cmd_weekly)
     x = s.add_parser("reboot"); x.add_argument("--dry-run", action="store_true")

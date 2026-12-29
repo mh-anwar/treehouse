@@ -312,6 +312,7 @@ DEFAULTS = {
     "SUCCESSOR_WITNESS": "",
     # Copying chats and projects between machines is a separate setting and off by default.
     "SUCCESSOR_COPIES": "off",
+    "SUCCESSOR_STANDBY": "",  # only this linked secondary may automatically pull the site owner’s T3 history
     # Usage-aware subscription router (lib/sbrouter.py) and thread successor (lib/sbroutermoves.py): off by default.
     "ROUTER": "0",
     "ROUTER_SUCCESSOR": "off",
