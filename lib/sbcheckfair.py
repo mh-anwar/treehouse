@@ -23,7 +23,7 @@ def ready_dependents(rows, task):
                             and set(row.get("waits_for") or ()) == {task}}))
 
 
-def choose(waiting, running, now, boosted):
+def choose(waiting, running, now, boosted, aged):
     """Select the account, width and class. Every grant consumes one place in line."""
     cost = Counter()
     for rec in running:
@@ -32,8 +32,11 @@ def choose(waiting, running, now, boosted):
     def priority(rec):
         return rec["interactive"] and now - boosted.get(rec["uid"], -BOOST_INTERVAL) >= BOOST_INTERVAL
 
-    oldest = min(waiting, key=lambda p: waiting[p]["ticket"])
-    if now - waiting[oldest]["ticket"][0] >= MAX_WAIT:
+    # A backlog can claim one turn, even if every check in it arrived together.
+    eligible = (p for p, r in waiting.items() if now - r["ticket"][0] >= MAX_WAIT
+                and now - aged.get(r["uid"], -MAX_WAIT) >= MAX_WAIT)
+    oldest = min(eligible, key=lambda p: waiting[p]["ticket"], default=None)
+    if oldest is not None:
         return oldest, False, "age"
     head = min(waiting, key=lambda p: (cost[waiting[p]["uid"]], not priority(waiting[p]), waiting[p]["ticket"]))
     boost = priority(waiting[head])
@@ -49,7 +52,7 @@ def rank(waiting, head, reason):
     peers = [p for p, r in waiting.items() if same_share(waiting[head], r)]
     oldest = min(peers, key=lambda p: (waiting[p]["since"], p))
     if reason == "age" or waiting[oldest]["skips"] >= MAX_SKIPS:
-        return oldest, "age"
+        return oldest, reason
     pid = min(peers, key=lambda p: (-waiting[p]["frees"], -waiting[p]["priority"], waiting[p]["since"], p))
     return pid, "plan" if pid != oldest else reason
 

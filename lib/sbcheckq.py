@@ -305,7 +305,8 @@ class Queue:
 
         self.mode = mode if mode in ("off", "on") else "report"
         self.headroom = headroom and self.mode != "off"
-        self.boosted, self.recent, self.durations = {}, {}, {}
+        self.boosted, self.aged = {}, {}
+        self.recent, self.durations = {}, {}
         self.comparison = {"decisions": 0, "different": 0}
         self.difference = difference
         self._blocked = None
@@ -386,7 +387,7 @@ class Queue:
             old = min(self.waiting, key=lambda p: (busy.get(self.waiting[p]["uid"], 0), self.waiting[p]["since"], p))
             if self.mode == "off":
                 return old, False, "order", old
-        head, boost, reason = fair.choose(self.waiting, running, now, self.boosted)
+        head, boost, reason = fair.choose(self.waiting, running, now, self.boosted, self.aged)
         if self._hold(self.waiting[head], now):
             pid, reason = None, "headroom"
         else:
@@ -402,7 +403,7 @@ class Queue:
             if before or (after and self._blocked != decision):
                 self._compare(before, after, reason)
             self._blocked = None if before else decision
-            return old, boost and old == pid, "order", old
+            return old, boost and old == pid, reason if old == pid else "order", old
         return pid, boost, reason, head
 
     def admit(self, now):
@@ -420,6 +421,8 @@ class Queue:
                 self.waiting[head]["ticket"] = rec["ticket"]
             if boost:
                 self.boosted[rec["uid"]] = now
+            if reason == "age":
+                self.aged[rec["uid"]] = now
             if reason == "plan":
                 for p, r in self.waiting.items():
                     if fair.same_share(r, rec) and (r["since"], p) < (rec["since"], pid):
