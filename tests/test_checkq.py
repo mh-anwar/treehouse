@@ -1,9 +1,11 @@
 """The check queue (lib/sbcheckq.py): which programs are heavy checks, and who runs next. Pure logic, no root."""
+import contextlib
+import io
 import os
 import sys
 import tempfile
-import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(__file__))
 import sbtestenv  # noqa: E402,F401
@@ -106,37 +108,63 @@ class Classify(unittest.TestCase):
         self.assertEqual(q.classify(["pytest"], env, 42), "pytest")      # what is a check by itself still is one
 
     def test_a_heavy_job_is_named_after_its_command(self):
-        argv = ["python3", "-I", "/x/sbcheckq.py", "turn", "systemd-run", "--", "/bin/bash", "-c", 'exec "$@"', "heavy", "/usr/bin/npx", "tsc"]
+        argv = ["python3", "-I", "/x/sharedbox-heavy-run", "--turn", "systemd-run", "--", "/bin/bash", "-c", 'exec "$@"', "heavy", "/usr/bin/npx", "tsc"]
         self.assertEqual(q.classify(argv, {"TREEHOUSE_CHECKQ": "job:41"}, 41), "heavy npx")
 
     def turn(self, snaps, ppid=1):
-        """(did it get its turn, how often it looked) with the queue's state file saying each of `snaps`, the last one for good."""
-        looks = []
+        """What wait_turn says when the queue's state file reads as each of `snaps`, one a second, the last one for good
+        (its queue goes on writing while it has no "ts")."""
+        now = [1000.0]
 
         def read():
-            looks.append(1)
-            snap = snaps[min(len(looks), len(snaps)) - 1]
-            return snap and {"slots": 4, "ts": time.time(), **snap}
-        got = q.wait_turn(41, read, lambda p: {"ppid": ppid if p == 41 else 1}, lambda s: None)
-        return got, len(looks)
+            snap = snaps[min(int(now[0]) - 1000, len(snaps) - 1)]
+            return snap and {"slots": 4, "ts": int(now[0]), **snap}
+
+        def pause(s):
+            now[0] += 1
+        got = q.wait_turn(41, read, lambda p: {"ppid": ppid if p == 41 else 1}, pause, lambda: now[0])
+        return got, int(now[0]) - 1000
 
     def test_heavy_waits_for_its_turn_before_it_connects_to_systemd(self):
         mine, other = {"pid": 41}, {"pid": 7}
-        self.assertEqual(self.turn([{"running": [other]}, {"running": [other], "waiting": [mine]}, {"running": [mine]}]), (True, 3))
-        self.assertEqual(self.turn([{"running": [other]}]), (False, q.TURN_LOOKS))      # never listed: it goes on
-        self.assertEqual(self.turn([{"running": [other]}], ppid=7), (True, 1))          # part of a check that runs
-        for off in (None, {"slots": 0}, {"ts": 5}):                                     # no queue here, or a dead one
-            self.assertEqual(self.turn([off]), (False, 1))
+        line = {"running": [other], "waiting": [mine]}
+        self.assertEqual(self.turn([{"running": [other]}, line, {"running": [mine]}]), ("run", 2))
+        self.assertEqual(self.turn([line] * 500 + [{"running": [mine]}]), ("run", 500))     # something else continued it: it stays in line
+        self.assertEqual(self.turn([{"running": [other]}], ppid=7), ("run", 0))             # part of a check that runs
+        for off in (None, {"slots": 0}, {"ts": 5}):                                         # no queue here, or a dead one
+            self.assertEqual(self.turn([off]), ("none", 0))
+        self.assertEqual(self.turn([{"running": [other]}])[0], "unlisted")
+
+    def test_a_slow_queue_is_not_a_missing_one(self):
+        """It gave up after 1.5 s, and a queue that was late then paused systemd-run after all."""
+        slow = [{"running": [], "ts": 1000}] * 20
+        self.assertEqual(self.turn([*slow, {"running": [], "waiting": [{"pid": 41}]}, {"running": [{"pid": 41}]}]), ("run", 21))
+        self.assertEqual(self.turn([{"running": [], "ts": 1000}]), ("none", q.TURN_STALE + 1))
+
+    def test_a_queue_that_never_saw_it_is_asked_once_more(self):
+        with mock.patch.object(q, "wait_turn", lambda pid: "unlisted"), mock.patch.object(q.os, "getuid", lambda: 1000), \
+                mock.patch.dict(os.environ), mock.patch.object(q.os, "execv", side_effect=InterruptedError) as again, \
+                mock.patch.object(q.os, "execvp", side_effect=FileNotFoundError(2, "no")) as cmd, mock.patch("signal.signal"), \
+                contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(InterruptedError):
+                q.turn(["x"], ["me", "--turn", "x"])
+            again.assert_called_once_with("me", ["me", "--turn", "x"])
+            self.assertEqual(q.turn(["x"], ["me", "--turn", "x"]), 127)
+            cmd.assert_called_once()
+            self.assertNotIn("TREEHOUSE_TURN_AGAIN", os.environ)
 
     def test_turn_becomes_the_command(self):
         import subprocess
-        import sys
-        run = [sys.executable, "-I", q.__file__, "turn"]
-        r = subprocess.run([*run, "sh", "-c", "grep SigIgn /proc/self/status; exit 3"], capture_output=True, text=True, timeout=60,
-                           env={**os.environ, "TREEHOUSE_CHECKQ": "off"})
+        run = [sys.executable, "-I", os.path.join(os.path.dirname(q.__file__), "sharedbox-heavy-run"), "--turn"]
+        env = {**os.environ, "TREEHOUSE_CHECKQ": "off", "TREEHOUSE_TURN_AGAIN": "1"}
+        with mock.patch.dict(os.environ, env):
+            code = ("import sys; sys.path.insert(0, %r); import sbcheckq as q; q.wait_turn = lambda pid: 'none'; "
+                    "q.turn(['sh', '-c', 'grep SigIgn /proc/self/status; exit 3'], [])" % os.path.dirname(q.__file__))
+            r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 3, r.stderr)
         self.assertFalse(int(r.stdout.split()[1], 16) & 1 << 12, "SIGPIPE is ignored")
-        self.assertEqual(subprocess.run([*run, "/no/such"], capture_output=True, timeout=60).returncode, 127)
+        r = subprocess.run([*run, "/no/such"], capture_output=True, text=True, timeout=120, env=env)
+        self.assertEqual(r.returncode, 127, r.stderr)
 
     def test_slots(self):
         self.assertEqual(q.slots({}, 8), 4)

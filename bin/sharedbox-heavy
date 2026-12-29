@@ -38,10 +38,10 @@ if [ -z "${TREEHOUSE_HEAVY_PLAIN:-}" ] && TREEHOUSE_CHECKQ=off systemd-run --use
   # without --expand-environment=no it would replace ${x} and $$ in CMD itself, mostly by nothing
   # sharedbox-heavy-run stays behind CMD and says so when the job was stopped for its memory
   RUN=(); [ -x "$LIB/sharedbox-heavy-run" ] && RUN=("$LIB/sharedbox-heavy-run" "$MEM")
-  # the wait for a slot happens in `sbcheckq.py turn`, before systemd-run: paused with its connection to systemd already
+  # the wait for a slot happens in sharedbox-heavy-run --turn, before systemd-run: paused with its connection to systemd already
   # open, it came back after a long wait to a closed one and the job never ran ("Transport endpoint is not connected")
-  TURN=(); [ "${TREEHOUSE_CHECKQ:-}" = "job:$$" ] && [ -f "$LIB/sbcheckq.py" ] && command -v python3 >/dev/null \
-    && TURN=(python3 -I "$LIB/sbcheckq.py" turn)
+  TURN=(); [ "${TREEHOUSE_CHECKQ:-}" = "job:$$" ] && [ "${#RUN[@]}" -gt 0 ] && [ -f "$LIB/sbcheckq.py" ] \
+    && TURN=("$LIB/sharedbox-heavy-run" --turn)
   exec "${TURN[@]}" systemd-run --user --scope --quiet --collect --expand-environment=no --slice=heavy.slice -p MemoryMax="$MEM" -p CPUWeight="$W" \
      -- "${RUN[@]}" /bin/bash -c 'echo 900 > /proc/self/oom_score_adj 2>/dev/null; exec "$@"' heavy "$@"
 fi

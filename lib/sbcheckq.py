@@ -506,49 +506,62 @@ def read_state(path=STATE):
         return None
 
 
-TURN_LOOKS, TURN_EVERY = 150, 0.01   # 1.5 s: without the kernel's events the queue finds a new check within a second
+TURN_STALE = 30       # the queue writes its state at least every 5 s; one this old has no queue behind it
 
 
-def wait_turn(pid, read=read_state, status=read_status, pause=None):
+def wait_turn(pid, read=read_state, status=read_status, pause=None, clock=None):
     """Return once the queue has let `pid` (this process) run. The queue pauses a check a moment after it started, so a
     program that connects somewhere first (systemd-run) can be paused with that connection open. This has none.
-    Counted in looks, not seconds: a paused process makes none. No queue, or one that never lists it: go on."""
+    "run": it may. "none": no queue here. "unlisted": the queue wrote its state twice since and doesn't know this process,
+    so it handled the start (events come before the state) without it, or it is a new queue that never saw it."""
     import time
-    pause = pause or time.sleep
-    family = None
-    for _ in range(TURN_LOOKS):
+    pause, clock = pause or time.sleep, clock or time.time
+    family, looks, seen, born = None, 0, set(), int(clock())
+    while True:
         snap = read() or {}
-        if not snap.get("slots") or time.time() - (snap.get("ts") or 0) > 60:
-            return False
-        running = {r.get("pid") for r in snap.get("running") or [] if isinstance(r, dict)}
+        if not snap.get("slots") or clock() - (snap.get("ts") or 0) > TURN_STALE:
+            return "none"
+        running, waiting = ({r.get("pid") for r in snap.get(k) or [] if isinstance(r, dict)} for k in ("running", "waiting"))
         if pid in running:
-            return True
+            return "run"
         if family is None:      # part of a check that already runs: the queue never lists it by itself
             family, p = set(), pid
             while len(family) < 32 and (p := (status(p) or {}).get("ppid", 0)) > 1:
                 family.add(p)
         if family & running:
-            return True
-        pause(TURN_EVERY)
-    return False
+            return "run"
+        if pid in waiting:
+            seen.clear()        # in line, also when something else continued it
+        elif snap["ts"] > born:
+            seen.add(snap["ts"])
+            if len(seen) > 2:
+                return "unlisted"
+        looks += 1
+        pause(0.01 if looks < 100 else 0.2)
+
+
+def turn(cmd, again):
+    """Wait for a slot, then become cmd. again: what to start once more to be seen by a queue that doesn't know this process."""
+    import signal
+    if signal.getsignal(signal.SIGINT) is signal.default_int_handler:
+        signal.signal(signal.SIGINT, signal.SIG_DFL)      # Ctrl-C ends the wait without a traceback
+    second = os.environ.pop("TREEHOUSE_TURN_AGAIN", "")
+    if os.getuid() >= 1000 and wait_turn(os.getpid()) == "unlisted" and not second:     # system accounts: never queued
+        os.environ["TREEHOUSE_TURN_AGAIN"] = "1"
+        os.execv(again[0], again)
+    for s in (signal.SIGPIPE, signal.SIGXFSZ):   # Python ignores these, and cmd would inherit that
+        signal.signal(s, signal.SIG_DFL)
+    try:
+        os.execvp(cmd[0], cmd)
+    except OSError as e:
+        print(f"heavy: {cmd[0]}: {e.strerror}", file=sys.stderr)
+        return 127
 
 
 def main(argv):
     """`sbcheckq.py kind CMD...` prints pure|test|none; `sbcheckq.py full` exits 0 when this machine's queue is
-    full or the machine is overloaded; `sbcheckq.py turn CMD...` waits for a slot and becomes CMD (all three for
-    bin/sharedbox-heavy)."""
+    full or the machine is overloaded (for bin/sharedbox-heavy)."""
     import time
-    if argv[:1] == ["turn"] and argv[1:]:
-        import signal
-        if os.getuid() >= 1000:     # the queue leaves system accounts alone
-            wait_turn(os.getpid())
-        for s in (signal.SIGPIPE, signal.SIGXFSZ):   # Python ignores these, and CMD would inherit that
-            signal.signal(s, signal.SIG_DFL)
-        try:
-            os.execvp(argv[1], argv[1:])
-        except OSError as e:
-            print(f"heavy: {argv[1]}: {e.strerror}", file=sys.stderr)
-            return 127
     if argv[:1] == ["kind"]:
         print(script_kind(argv[1:]) or "none")
         return 0
