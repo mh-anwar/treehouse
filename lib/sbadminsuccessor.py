@@ -9,6 +9,8 @@ import time
 import sbcommon as sb
 import sbfed
 import sbfollow
+import sbpower
+import sbrecovery
 import sbsuccessor
 import sbunits
 import sbwitness
@@ -125,7 +127,8 @@ def successor_setup(cfg, req, by, me, boxes):
             url, token = sbwitness.cf_install(cfg, c), secrets.token_urlsafe(32)
             sbwitness.cf_secret(cfg, c, token)
         try:
-            names = sbwitness.setup(url, me, keys, _boot_id(), FED_KEY, token=token)
+            wait_s = sbsuccessor.wait_params(cfg.get("SUCCESSOR_WAIT_MIN"))[2]
+            names = sbwitness.setup(url, me, keys, _boot_id(), FED_KEY, token=token, wait_s=wait_s)
         finally:
             if c:
                 sbwitness.cf_secret(cfg, c, None)
@@ -156,18 +159,28 @@ def successor_status(cfg):
     main = auth.get("main") if mode == "active" and auth.get("main") else (mains[0] if len(mains) == 1 else "")
 
     docs = fed_state()["docs"]
+
+    def recovery_state(filename):
+        data = sb.read_json(os.path.join(sb.STATE_DIR, "recovery", filename), {})
+        return data if isinstance(data, dict) else {}
+
+    marks = sbrecovery.fleet_marks(boxes, me, docs, recovery_state("maintenance-peers.json"),
+                                  recovery_state("maintenance-others.json"), recovery_state("maintenance.json"), now)
+    watch = recovery_state("watch.json")
+    power = sbpower.read_power(os.path.join(sb.STATE_DIR, sbpower.POWER_REL))
     candidates = []
     for name in sorted(boxes):
         if name == main:
             continue
         d = docs.get(name) or {}
         rec_ts = int(d.get("ts") or 0) if name != me else int(now)
-        maint = bool(d.get("maintenance"))
+        mark = marks.get(name)
+        maint = sbrecovery.mark_active(mark, now) and (watch.get(name) or {}).get("maint_done") != mark["at"]
         candidates.append({
             "name": name,
             "excluded": name in excluded,
             "maintenance": maint,
-            "hold": False,
+            "hold": sbpower.hold_active(power.get("holds"), power.get("machines"), name, now),
             "role_locked": ("BOX_ROLE" in sb.nix_settings()) if name == me else False,
             "handover_busy": bool(handover_state().get("pending")) if name == me else False,
             "version_ok": True,
@@ -214,11 +227,10 @@ def successor_test(cfg):
     for name, why in sorted(st["ineligible"].items()):
         issues.append(f"{name} is not eligible to take over: {why}.")
     # Check local role-following units readiness across user unit directories
-    svcs = []
     for udir in glob.glob("/home/*/.config/systemd/user"):
-        svcs.extend(sbfollow.parse_follows_units(udir))
-    if svcs:
-        issues += sbfollow.fleet_readiness_issues({st["me"]: sbfollow.check_local_readiness(svcs)})
+        svcs = sbfollow.parse_follows_units(udir)
+        if svcs:
+            issues += sbfollow.fleet_readiness_issues({st["me"]: sbfollow.check_local_readiness(svcs)})
     return {"ok": True, "ready": not issues, "issues": issues, "status": st,
             "message": "All Successor checks passed." if not issues else f"Found {len(issues)} issue(s) to fix."}
 
