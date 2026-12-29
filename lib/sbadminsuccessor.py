@@ -225,7 +225,7 @@ def successor_status(cfg):
     }
 
 
-def successor_test(cfg):
+def successor_test(cfg, *, owner_checks_history=False):
     """Read-only readiness check: reports everything that would block a takeover without changing anything."""
     st = successor_status(cfg)
     issues = []
@@ -250,13 +250,6 @@ def successor_test(cfg):
     # Only the explicit test may read a full database. Never let a local copy qualify as a remote replica.
     reports = st.get("standby_histories") or {}
     usable = [name for name in st["order"] if name in reports]
-    # A dedicated standby can have an empty T3 of its own. Check the main's saved history there.
-    snapshot = None
-    if st["me"] not in usable:
-        snapshot = sbt3snapshot.owner_copy(cfg)
-        st["t3_snapshot"] = snapshot
-        if snapshot["state"] != "ok":
-            issues.append(sbt3snapshot.REASONS[snapshot["state"]])
     if st.get("copies") == "on" and not usable:
         issues.append("A separate T3 history on an eligible standby machine has not been verified.")
     for name in usable:
@@ -265,21 +258,22 @@ def successor_test(cfg):
             issues.append(f"No recent restore drill was reported by {name}.")
         elif not drill["ok"]:
             issues.append(f"The latest restore drill failed on {name}.")
-    if st["me"] in usable:
-        st["local_standby_verified"] = sbt3refresh.locally_verified(cfg, st["me"], st["main"])
-        if not st["local_standby_verified"]:
-            issues.append("The local standby history failed its file check.")
     # Check local role-following units readiness across user unit directories
     for udir in glob.glob("/home/*/.config/systemd/user"):
         svcs = sbfollow.parse_follows_units(udir)
         if svcs:
             issues += sbfollow.fleet_readiness_issues({st["me"]: sbfollow.check_local_readiness(svcs)})
-    message = "All Successor checks passed." if not issues else f"Found {len(issues)} issue(s) to fix."
-    if snapshot and snapshot["state"] == "ok":
-        message += " The local T3 history passed its check."
-    if usable:
-        message += " A recent verified transfer was reported by " + ", ".join(usable) + "."
-    return {"ok": True, "ready": not issues, "issues": issues, "status": st, "message": message}
+    result = {"ok": True, "ready": False, "issues": issues, "status": st}
+    if owner_checks_history:
+        # A long database scan belongs outside the admin spool. This response alone never proves readiness.
+        return dict(result, history_pending=True, message="The owner account still needs to check the saved history.")
+    standby = st["me"] in usable
+    if standby:
+        passed = sbt3refresh.locally_verified(cfg, st["me"], st["main"])
+        check = {"state": "ok" if passed else "failed"}
+    else:
+        check = sbt3snapshot.owner_copy(cfg)
+    return sbt3snapshot.finish_test(result, check, standby=standby)
 
 
 def successor_action(cfg, req, by):
@@ -290,7 +284,9 @@ def successor_action(cfg, req, by):
     if op == "status":
         return successor_status(cfg)
     if op == "test":
-        return successor_test(cfg)
+        owner = sb.owner_account(cfg)
+        local = req.get("owner_checks_history") is True and owner and owner.pw_name == by
+        return successor_test(cfg, owner_checks_history=bool(local))
     if op in ("copies-enable", "copies-disable"):
         import sbcopysetup
         return sbcopysetup.configure(cfg, by, op == "copies-enable", arg)

@@ -14,7 +14,11 @@ import sys
 import time
 import urllib.parse
 
+OWNER_CHECK_SECONDS = 900
+
 REASONS = {
+    "busy": "A transfer or restore is using the standby history. Try again after it finishes.",
+    "switched": "The main machine, role or selected history changed during the check. Run the test again.",
     "missing": "There is no saved T3 history on this machine.",
     "stale": "The saved T3 history is more than two backup intervals old.",
     "future": "The saved T3 history has a time in the future. Check this machine's clock.",
@@ -73,7 +77,7 @@ def inspect_copy(path, now, max_age):
         return {"state": "unreadable"}
 
 
-def owner_copy(cfg):
+def owner_copy(cfg, *, timeout=40):
     """Use the same slot as sbbackupauto.copy_t3, including the separate home of a moved site."""
     import sbbackupauto as auto
     import sbcommon as sb
@@ -88,7 +92,7 @@ def owner_copy(cfg):
         cmd = ["setpriv", "--reuid", str(owner.pw_uid), "--regid", str(owner.pw_gid),
                "--clear-groups", "--no-new-privs", "--", *cmd]
     try:
-        result = subprocess.run(cmd, cwd="/", capture_output=True, text=True, timeout=40)
+        result = subprocess.run(cmd, cwd="/", capture_output=True, text=True, timeout=timeout)
         if not result.returncode:
             data = json.loads(result.stdout)
             if isinstance(data, dict) and data.get("state") in (*REASONS, "ok"):
@@ -98,6 +102,37 @@ def owner_copy(cfg):
     except (OSError, ValueError):
         pass
     return {"state": "unreadable"}
+
+
+def test_target(st):
+    """Identify the history to check, independently of unrelated changes in the latest roster."""
+    me = st["me"]
+    copy = (st.get("standby_histories") or {}).get(me) if me in st["order"] else None
+    return {"me": me, "main": st.get("main"), "mode": st.get("mode"), "epoch": st.get("epoch"),
+            "copies": st.get("copies"), "capture": copy.get("saved") if copy else None}
+
+
+def finish_test(result, check, *, standby):
+    """Combine file verification with the current machine checks. Never accept an unchecked result."""
+    st, issues = result["status"], result["issues"]
+    result.pop("history_pending", None)
+    passed = check.get("state") == "ok"
+    if standby:
+        st["local_standby_verified"] = passed
+        st["standby_check"] = check
+    else:
+        st["t3_snapshot"] = check
+    if not passed:
+        issues.append(REASONS.get(check.get("state"), "The local standby history failed its file check."))
+    message = "All Successor checks passed." if not issues else f"Found {len(issues)} issue(s) to fix."
+    if passed:
+        message += " The local standby history passed its check." if standby else " The local T3 history passed its check."
+    reports = st.get("standby_histories") or {}
+    usable = [name for name in st["order"] if name in reports]
+    if usable:
+        message += " A recent verified transfer was reported by " + ", ".join(usable) + "."
+    result.update(ready=not issues, message=message)
+    return result
 
 
 if __name__ == "__main__":

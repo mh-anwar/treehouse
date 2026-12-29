@@ -59,7 +59,18 @@ with a message in an existing project. It rejects a changed file, an incomplete 
 and a copy older than two configured backup intervals. An idle database may be older because the backup
 skips unchanged files. A fresh installation without conversations will report an empty or missing copy.
 
-The result is under `status.t3_snapshot` in the JSON response. It checks only the saved history on
+When the site owner runs `box successor test`, the database scan runs outside the privileged request
+queue and has up to 15 minutes. The command reads machine status again after the scan. A change of main,
+epoch, mode or scheduled capture invalidates the result. The age check includes time spent scanning.
+An interrupted or unfinished check cannot mark the standby ready. Other administrator accounts use the
+shorter privileged check. Neither path changes the lease or takes over a role.
+
+The ordinary backup result is under `status.t3_snapshot` in the JSON response. On a standby with a
+recent transfer, `status.standby_check` describes the local copy of the main machine's history.
+A state of `busy` means another transfer or recovery holds the lock. A state of `timeout` means the
+scan ran out of time. Both require a new check before relying on that copy.
+
+The local backup check covers only the saved history on
 this machine. It cannot prove the snapshot reached another machine, that the projects are present there,
 or that a standby has the correct history. Ordinary status and the periodic watch do no database scan.
 
