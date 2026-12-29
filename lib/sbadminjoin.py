@@ -791,7 +791,7 @@ def forget_gone(st, accounts, keys_gone=False):
         over = {*accounts, "backups", "connections"} <= set(done)
         with join_lock():
             book = book_load()
-            if over or time.time() - float(f.get("at") or 0) > FORGET_TRIES_S:
+            if over or ("connections" in done and time.time() - float(f.get("at") or 0) > FORGET_TRIES_S):
                 book["forget"].pop(k, None)
                 fed_log(st, f"{name} is forgotten: no T3 links or sessions with it are left" if over else
                         f"{name}: T3 of {', '.join(sorted(set(accounts) - set(done)))} couldn't be asked to forget it")
@@ -804,16 +804,21 @@ def fed_alone(cfg, st, friends):
     """The last other machine left: its keys leave the accounts here too (with one machine listed, fed-sync does nothing else)."""
     empty = {"keys": [], "ssh": [], "known_hosts": []}
     owner = sb.owner_account(cfg)
+    removing = forget_waiting()
+    applied = True
     for name in [n for n in friends] + ([owner.pw_name] if owner else []):
-        if "keys:" + name not in st["applied"]:
+        if not removing and "keys:" + name not in st["applied"]:
             continue
         try:
             pw = pwd.getpwnam(name)
         except KeyError:
-            st["applied"].pop("keys:" + name)
+            st["applied"].pop("keys:" + name, None)
             continue
         if user_json(pw, ["apply"], empty, timeout=60).get("ok"):
-            st["applied"].pop("keys:" + name)
+            st["applied"].pop("keys:" + name, None)
+        else:
+            applied = False
+    return applied
 
 
 # ---------- every machine: telling the others that something changed ----------

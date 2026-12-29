@@ -92,9 +92,7 @@ def fed_forget(cfg, st, boxes):
         return
     friends = sb.friend_users()
     forget_gone(st, fed_accounts(cfg, friends))
-    if len(boxes) < 2 and any(k.startswith("keys:") for k in st["applied"]):
-        fed_alone(cfg, st, friends)
-    if len(boxes) < 2:
+    if len(boxes) < 2 and fed_alone(cfg, st, friends):
         forget_gone(st, fed_accounts(cfg, friends), keys_gone=True)
 
 
@@ -124,7 +122,7 @@ def fed_sync_once(cfg, a=None):
     cfg = sb.load_config()
     boxes = sb.boxes(cfg)
     if len(boxes) < 2 or not os.path.exists(FED_KEY):
-        if os.path.exists(FED_STATE):
+        if os.path.exists(FED_STATE) or forget_waiting():
             st = fed_state()
             if st["docs"] or st["applied"] or forget_waiting():      # the last other machine left
                 fed_forget(cfg, st, boxes)
@@ -278,6 +276,9 @@ def fed_sync_once(cfg, a=None):
     known = sb.read_json(MACHINES_BOOK, {}) or {}    # a new machine's host key, until its own roster says it
     host_keys = {n: {"host_key": e.get("host_key")} for n, e in (known.get("machines") or {}).items()}
     kh = sbfed.known_hosts_lines(boxes, {**host_keys, **docs})
+    # A removal can outlive the receipt cache. Confirm every managed update before closing it.
+    removing = forget_waiting()
+    applied = True
     for name, uid in sorted(local_uids.items()):
         try:
             pw = pwd.getpwnam(name)
@@ -287,10 +288,12 @@ def fed_sync_once(cfg, a=None):
                    "known_hosts": kh}
         h = sb.token_hash(json.dumps(payload, sort_keys=True))
         changed = st["applied"].get("keys:" + name) != h
-        if changed or force:
+        if changed or force or removing:
             r = user_json(pw, ["apply"], payload, timeout=60)
             if r.get("ok"):
                 st["applied"]["keys:" + name] = h
+            else:
+                applied = False
         peers = {p: boxes[p] for p in sbfed.present_on(docs, name, uid, now) if p in boxes}
         try:  # a login just finished on this machine (box fed_nudge): copy it to the other machines now, not in 12 h
             nudged = os.path.getmtime(os.path.join(pw.pw_dir, ".sharedbox", "fed-nudge")) > st["linked"].get(name, 0)
@@ -303,14 +306,14 @@ def fed_sync_once(cfg, a=None):
             st["linked"][name] = now
             if r.get("notes"):
                 fed_log(st, f"{name}: " + "; ".join(r["notes"])[:300])
-    keys_left = [n for n in local_uids if "keys:" + n not in st["applied"]]
     # the owner isn't in the registry, and their sign-ins and keys are their own: only the T3 links between the machines
     # are kept working (they end after a month, and new sessions can't move over one that has), and which machines answer
     # is noted (box's fed_peers: without it everything that goes to "the other machines" quietly goes nowhere)
     # ("owner-list": a name of its own, so the first pass that notes it runs at the first sync after an update)
     if owner and owner.pw_name not in local_uids:
-        fed_owner(st, owner, boxes, me, docs, now, force)
-    if forget_waiting() and not keys_left:
+        if not fed_owner(st, owner, boxes, me, docs, now, force, removing):
+            applied = False
+    if removing and applied and sb.boxes(sb.load_config()) == boxes:
         forget_gone(st, fed_accounts(cfg, friends), keys_gone=True)
     sb.write_json(FED_STATE, st, mode=0o600)
     joins_publish()     # how far new machines are, for the website
@@ -344,18 +347,17 @@ def fed_say_links(cfg, st, doc, about, my_role, hs):
         st["applied"]["links-said"] = now_said
 
 
-def fed_owner(st, owner, boxes, me, docs, now, force):
+def fed_owner(st, owner, boxes, me, docs, now, force, removing=False):
     """The owner account's part: with machines that joined with a code, its SSH between them (sbjoin.owner_may); the T3 links."""
     name = owner.pw_name
     payload = owner_access(boxes, me, docs, now)
     h, changed = sb.token_hash(json.dumps(payload, sort_keys=True)), False
-    if any(payload.values()) and st["applied"].get("keys:" + name) != h or not any(payload.values()) and "keys:" + name in st["applied"]:
-        if user_json(owner, ["apply"], payload, timeout=60).get("ok"):
-            changed = True
-            if any(payload.values()):
-                st["applied"]["keys:" + name] = h
-            else:
-                st["applied"].pop("keys:" + name)
+    if removing or force or st["applied"].get("keys:" + name) != h:
+        if not user_json(owner, ["apply"], payload, timeout=60).get("ok"):
+            return False
+        # Cache the empty set too. An absent receipt cannot prove the managed block is empty.
+        changed = any(payload.values()) or "keys:" + name in st["applied"]
+        st["applied"]["keys:" + name] = h
     peers = {p: ip for p, ip in boxes.items() if p != me}
     if changed or force or st["applied"].get("owner-peers") not in (None, peers) \
             or now - st["linked"].get("owner-list:" + name, 0) > sbfed.LINK_EVERY:
@@ -369,6 +371,7 @@ def fed_owner(st, owner, boxes, me, docs, now, force):
         if r.get("notes"):
             fed_log(st, f"{name}: " + "; ".join(r["notes"])[:300])
     st["applied"]["owner-peers"] = peers
+    return True
 
 
 def nix_offer():

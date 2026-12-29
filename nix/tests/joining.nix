@@ -172,6 +172,18 @@ pkgs.testers.runNixOSTest {
 
     with subtest("removed everywhere"):
         assert "Nothing was removed" in box(birchbox, "machines remove cedarbox 2>&1")[1]
+        # Simulate a lost local record after the SSH files were installed. Keep the signed rosters.
+        for m in (birchbox, cedarbox):
+            m.succeed("""python3 - <<'PY'
+    import json, os
+    path = "/var/lib/sharedbox/fed/state.json"
+    with open(path) as f:
+        state = json.load(f)
+    state["applied"].clear()
+    with open(path + ".test", "x", opener=lambda p, flags: os.open(p, flags, 0o600)) as f:
+        json.dump(state, f)
+    os.replace(path + ".test", path)
+    PY""")
         code, out = box(birchbox, "machines remove cedarbox --yes --json")
         print(out)
         assert code == 0 and json.loads(out)["told"], out

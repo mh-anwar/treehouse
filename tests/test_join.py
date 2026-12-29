@@ -1021,6 +1021,37 @@ class Interrupted(Group):
 
 
 class Removing(Group):
+    def test_removal_retries_without_cached_key_receipts(self):
+        self.join(owner_ssh=True)
+        for n in (*self.LINKED, "cedarbox") * 2:
+            self.sync(n)
+        for n in ("birchbox", "cedarbox"):
+            self.assertTrue(self.m[n]["accounts"]["ada"]["applied"]["keys"])
+            state = json.loads(self.read(n, "fed/state.json"))
+            state["applied"].clear()
+            self.write(n, "fed/state.json", state)
+        self.assertTrue(self.ask("birchbox", "remove", "cedarbox")["ok"])
+        def unavailable(pw, args, *a, **kw):
+            if args == ["apply"] and pw.pw_name == "ada":
+                return {"ok": False}
+            return self.user_json(pw, args, *a, **kw)
+        with mock.patch.object(adm, "user_json", unavailable):
+            for n in ("birchbox", "cedarbox"):
+                self.sync(n)
+                with self.on(n):
+                    self.assertTrue(adm.forget_waiting())
+        for n in ("birchbox", "cedarbox"):
+            self.sync(n)
+            with self.on(n):
+                self.assertFalse(adm.forget_waiting())
+            for who in ("ada", "dave"):
+                data = self.m[n]["accounts"][who]["applied"]
+                if n == "cedarbox":
+                    self.assertFalse(any(data.values()))
+                else:
+                    self.assertNotIn("cedarbox", json.dumps(data))
+
+
     def test_every_machine_forgets_it_and_it_stands_alone(self):
         self.join(owner_ssh=True)
         for n in (*self.LINKED, "cedarbox") * 2:
