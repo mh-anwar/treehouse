@@ -125,6 +125,10 @@ class Board(unittest.TestCase):
 
 
 class ReviewTest(Board):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(mock.patch.object(review, "_diff", return_value="patch"))
+
     def test_short_path_and_waiting_for_both(self):
         self.assertFalse(review.needed(self.task()))
         self.assertEqual(review.verdict(self.task(), BUILD), "not-needed")
@@ -138,10 +142,10 @@ class ReviewTest(Board):
         self.assertEqual(review.verdict(self.task(), BUILD, TEST), "waiting")
         self.publish("test", TEST, base="e" * 40)
         self.cli("observe", "No.", error="same base")
-        self.publish("test", TEST, who="alice/build")
-        self.cli("observe", "No.", error="different agents")
         self.publish("test", BUILD)
         self.cli("observe", "No.", error="separately")
+        self.publish("test", TEST, who="alice/build")
+        self.cli("observe", "No.", error="different agents")
 
     def test_replay_preserves_observation_and_reviewer(self):
         self.ready()
@@ -174,8 +178,10 @@ class ReviewTest(Board):
         self.observe()
         self.publish("build", "d" * 40)
         self.cli("compare", "passed", "Fine.", revision=old, error="revision changed")
-        self.cli("compare", "passed", "Fine.", error="observation")
-        self.passed()
+        self.cli("compare", "passed", "Fine.", label="second", error="observation")
+        self.cli("observe", "Fresh look.", label="second")
+        self.cli("compare", "passed", "Checked.", label="second")
+        self.cli("verdict", "passed", "All criteria met.", label="second")
         self.assertEqual(review.verdict(self.task(), "d" * 40, TEST), "passed")
         self.assertEqual(review.verdict(self.task(), "d" * 40), "waiting")
         self.assertEqual(review.verdict(self.task(), BUILD, TEST), "waiting")
@@ -183,7 +189,7 @@ class ReviewTest(Board):
         self.assertEqual(review.verdict(self.task(), "d" * 40, TEST), "waiting")
         self.assertEqual(self.status()["verdict"], "waiting")
         self.publish("test", TEST)
-        self.cli("verdict", "passed", "Fine.", error="observation")
+        self.cli("verdict", "passed", "Fine.", label="third", error="observation")
 
     def test_spec_restarts_and_cannot_hide_previous_failure(self):
         self.start()
@@ -287,17 +293,115 @@ class ReviewTest(Board):
         self.assertEqual(self.status()["failed_corrections"], 0)
         self.assertEqual(self.status()["verdict"], "passed")
 
-    def test_infrastructure_retry_preserves_observation(self):
+    def test_infrastructure_cannot_erase_a_failed_check(self):
         self.ready()
         original = self.observe()
         self.compare("failed")
-        self.cli("fault", "infrastructure", "Runner unavailable.", "--stage", "review")
-        self.cli("fault", "resume", "Runner restored.", "--stage", "review")
-        self.assertEqual(self.observe()["event"], original["event"])
-        self.compare()
-        self.cli("verdict", "passed", "Checked the boundary again.")
-        self.assertEqual(self.status()["verdict"], "passed")
+        for label in ("reader", "build"):
+            self.cli("fault", "infrastructure", "Runner unavailable.", "--stage", "review", label=label)
+            self.cli("fault", "resume", "Runner restored.", "--stage", "review", label=label)
+            self.assertEqual(self.observe()["event"], original["event"])
+            self.cli("compare", "passed", "Looks good.", error="cannot be changed")
+            self.cli("verdict", "passed", "Looks good.", error="failed check")
+            self.assertEqual(self.status()["verdict"], "failed")
+            self.assertEqual(self.status()["failed_corrections"], 0)
+
+    def test_previous_workers_cannot_switch_roles(self):
+        self.ready()
+        self.publish("build", BUILD, who="alice/replacement")
+        self.cli("observe", "Fine.", label="build", error="neither")
+        for stage in ("test", "review"):
+            with self.assertRaisesRegex(ValueError, "different agents"):
+                self.post(type="attempt", op="takeover", stage=stage, base=BASE, worker="alice/build")
+        self.publish("test", TEST, who="alice/build")
+        self.cli("observe", "Fine.", error="different agents")
+
+    def test_criteria_require_decision_even_after_outputs_are_replaced(self):
+        self.ready()
+        self.publish("test", "", state="running")
+        self.post(type="update", set={"accept": ["Everything qualifies."]})
+        self.cli("spec", "--base", BASE, "--why", "Clearer.", error="--decision")
+
+    def test_failed_comparison_persists_across_generations(self):
+        self.ready()
+        self.publish("review", "", state="running", who="alice/reader")
+        self.observe()
+        self.compare("failed")
+        with self.assertRaisesRegex(ValueError, "fresh reviewer"):
+            self.post(type="attempt", op="takeover", stage="review", base=BASE, worker="alice/reader")
+        self.publish("review", "", state="running", who="alice/new")
+        self.publish("build", BUILD)
+        self.publish("test", TEST)
+        self.cli("observe", "Changed.", label="new", error="failed comparison")
+        self.assertEqual(self.status()["verdict"], "failed")
+        self.post(type="update", set={"accept": ["Everything qualifies."]})
+        self.cli("spec", "--base", BASE, "--why", "Clearer.", error="--decision")
+        self.cli("spec", "--base", BASE, "--why", "New scope.", "--decision")
+
+    def test_observer_cannot_restart_or_move_to_another_role(self):
+        self.ready()
+        self.observe()
+        self.publish("review", "", state="running", who="alice/reader")
+        self.cli("observe", "Changed.", error="fresh reviewer")
+        with self.assertRaisesRegex(ValueError, "different agents"):
+            self.post(type="attempt", op="takeover", stage="test", base=BASE, worker="alice/reader")
+
+    def test_reclassify_only_by_reporter_for_original_inputs(self):
+        self.ready()
+        self.observe()
+        self.compare("failed")
+        revision = self.status()["revision"]
+        self.cli("verdict", "failed", "Wrong.", "--fault", "implementation")
+        self.publish("test", "d" * 40)
+        self.cli("fault", "test", "Bad test.", revision=revision, label="build", error="original reporter")
+        result = self.cli("fault", "test", "Bad test.", revision=revision)
+        self.assertEqual(result["event"]["to"], "alice/test")
         self.assertEqual(self.status()["failed_corrections"], 0)
+        self.assertEqual(self.status()["role"], "test")
+        self.assertEqual(self.task()["review"]["failures"], 1)
+        with mock.patch.object(review, "_git", side_effect=lambda *args: args[-1]):
+            self.cli("observe", "Fresh look.", label="second")
+        self.publish("test", TEST)
+        self.cli("observe", "Again.", label="third", error="corrected test")
+
+    def test_cannot_return_to_any_rejected_build(self):
+        self.ready()
+        for candidate in (BUILD, "d" * 40):
+            self.publish("build", candidate)
+            self.cli("fault", "implementation", "Zero qualifies.")
+        self.publish("build", BUILD)
+        self.cli("observe", "Again.", error="corrected build")
+
+    def test_replayed_task_and_out_of_order_events_are_ignored(self):
+        self.ready()
+        events = sbteam.read_events(self.team)[0]
+        with (self.team / sbteam.BOARD).open("a") as f:
+            f.write(json.dumps(events[0]) + "\n")
+            f.write(json.dumps(dict(events[0], id=2)) + "\n")
+        self.assertTrue(review.needed(self.task()))
+        self.assertNotIn(2, sbteam.fold(sbteam.read_events(self.team)[0])["tasks"])
+        self.assertGreater(self.observe()["event"]["id"], events[-1]["id"])
+
+    def test_criteria_examples_and_errors(self):
+        self.cli("want")
+        examples = ["Token: expires after an hour.", "Reads ~/config first.", "A bearer token is refused."]
+        self.post(type="update", set={"accept": examples})
+        self.cli("spec", "--base", BASE)
+        self.assertEqual(self.task()["review"]["spec"]["accept"], examples)
+        self.post(type="update", set={"accept": [examples[0], "See /home/alice/file."]})
+        self.cli("spec", "--base", BASE, error="Criterion 2 looks like it includes private details")
+
+    def test_reviewer_prompts_and_correction_reason(self):
+        self.ready()
+        self.publish("review", "", state="running", who="alice/reader")
+        for role in ("test", "builder"):
+            self.cli("prompt", role, error="different agents")
+        first = self.cli("prompt", "reviewer")
+        self.assertNotIn(TEST, json.dumps(first))
+        self.observe()
+        self.assertIn(TEST, json.dumps(self.cli("prompt", "reviewer")))
+        self.cli("fault", "implementation", "Boundary is inclusive.")
+        self.assertIn("Boundary is inclusive.", self.cli("prompt", "builder", label="build")["prompt"])
 
     def test_new_base_invalidates_results_and_waits_for_new_work(self):
         self.ready()
@@ -404,3 +508,94 @@ class IndependentTests(Board):
         self.assertEqual(result["event"]["to"], "alice/test")
         self.assertEqual(self.status()["role"], "test")
         self.assertEqual(review.verdict(self.task(), build, test), "failed")
+
+    def test_base_or_empty_publication_cannot_be_reviewed(self):
+        base, build, test = self.prepare()
+        self.git(self.repo, "checkout", "-q", "--detach", base)
+        self.git(self.repo, "commit", "--allow-empty", "-qm", "Empty")
+        empty = self.git(self.repo, "rev-parse", "HEAD")
+        for stage, good in (("build", build), ("test", test)):
+            self.publish(stage, base, base)
+            self.cli("observe", "Looks good.", error="must change the base")
+            self.publish(stage, empty, base)
+            self.cli("observe", "Looks good.", error="diff is empty")
+            self.assertNotIn("round", self.task()["review"])
+            self.publish(stage, good, base)
+
+    def test_empty_commit_does_not_correct_a_failure(self):
+        base, build, _ = self.prepare()
+        self.cli("fault", "implementation", "Broken boundary.")
+        self.git(self.repo, "checkout", "-q", "--detach", build)
+        self.git(self.repo, "commit", "--allow-empty", "-qm", "Empty")
+        self.publish("build", self.git(self.repo, "rev-parse", "HEAD"), base)
+        self.cli("observe", "Changed.", error="earlier rejection")
+
+    def test_changed_commit_with_same_files_does_not_clear_failed_comparison(self):
+        base, _, _ = self.prepare()
+        self.observe()
+        self.cli("compare", "failed", "Zero qualifies.")
+        self.git(self.repo, "commit", "--allow-empty", "-qm", "Empty")
+        self.publish("test", self.git(self.repo, "rev-parse", "HEAD"), base)
+        self.cli("observe", "Fine.", label="second", error="files failed comparison")
+
+    def test_render_nul_as_text(self):
+        base, build, _ = self.prepare()
+        self.git(self.repo, "checkout", "-q", "--detach", build)
+        self.publish("build", self.commit(behavior="abc\0hidden behavior"), base)
+        prompt = self.cli("prompt", "reviewer")["prompt"]
+        self.assertIn(r"abc\x00hidden behavior", prompt)
+        self.assertNotIn("\x00", prompt)
+
+    def test_preflight_refuses_large_test_before_observation_or_comparison(self):
+        base, _, _ = self.prepare()
+        self.publish("test", self.commit(independent="x" * (1024 * 1024)), base)
+        last = sbteam.last_id(self.team)
+        self.cli("observe", "Fine.", error="too large")
+        self.assertEqual(sbteam.last_id(self.team), last)
+        # Simulate a board with a prior observation from an older client.
+        status = self.status()
+        self.post(type="review", op="observe", revision=status["revision"], inputs=status["inputs"],
+                  text="Seen.", **{"as": "reader"})
+        self.cli("compare", "passed", "Fine.", error="too large")
+        self.assertNotIn("compare", self.task()["review"]["round"])
+        self.cli("verdict", "passed", "Fine.", error="Compare")
+
+    def test_repository_missing_before_each_step(self):
+        self.prepare()
+        away = self.team / "away"
+        self.repo.rename(away)
+        self.cli("observe", "Fine.", error="repository")
+        self.assertNotIn("round", self.task()["review"])
+        away.rename(self.repo)
+        self.observe()
+        self.repo.rename(away)
+        self.cli("compare", "passed", "Fine.", error="repository")
+        self.assertNotIn("compare", self.task()["review"]["round"])
+
+    def test_checkout_reuse_and_cleanup_preserves_work(self):
+        self.prepare()
+        def checkout(role, label):
+            return Path(self.cli("prompt", role, "--checkout", label=label)["checkout"])
+        build = checkout("builder", "build")
+        self.assertEqual(build, checkout("builder", "build"))
+        (build / "existing").write_text("work in progress")
+        test = checkout("test", "test")
+        self.git(test, "commit", "--allow-empty", "-qm", "Unpushed")
+        self.observe()
+        combined = checkout("reviewer", "reader")
+        self.assertEqual(combined, checkout("reviewer", "reader"))
+        self.cli("compare", "passed", "Checks passed.")
+        self.cli("verdict", "passed", "As specified.")
+        self.post(type="done")
+        self.status()
+        self.assertFalse(combined.exists())
+        self.assertEqual((build / "existing").read_text(), "work in progress")
+        self.assertEqual(self.git(test, "log", "-1", "--format=%s"), "Unpushed")
+
+    def test_interrupted_checkout_never_leaves_a_partial_copy(self):
+        self.prepare()
+        with mock.patch.object(review, "_git", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.cli("prompt", "builder", "--checkout", label="build")
+        private = Path(os.environ["HOME"]) / ".sharedbox" / "team" / "alpha"
+        self.assertFalse([p for p in private.rglob("*") if p.is_dir() and p.name != "review-1"])
