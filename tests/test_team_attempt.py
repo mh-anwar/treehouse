@@ -45,15 +45,18 @@ class AttemptTest(unittest.TestCase):
         self.git("update-ref", "refs/heads/main", self.base)
         self.post(type="task", text="Build a page")
 
-    def git(self, *args):
+    def git(self, *args, data=""):
         return subprocess.run(["git", "-C", self.repo, "-c", "user.name=Alice", "-c", "user.email=alice@example.net",
-                               *args], check=True, capture_output=True, input="", text=True).stdout.strip()
+                               *args], check=True, capture_output=True, input=data, text=True).stdout.strip()
 
     def commit(self, message, parent=None):
         return self.git("commit-tree", self.tree, "-m", message, *(["-p", parent] if parent else []))
 
     def push(self, branch, message="build"):
-        commit = self.commit(message, self.base)
+        blob = self.git("hash-object", "-w", "--stdin", data=message)
+        path = "test.txt" if message == "tests" else "page.txt"
+        tree = self.git("mktree", data=f"100644 blob {blob}\t{path}\n")
+        commit = self.git("commit-tree", tree, "-p", self.base, "-m", message)
         self.git("update-ref", "refs/heads/" + branch, commit)
         return commit
 
@@ -111,13 +114,15 @@ class AttemptTest(unittest.TestCase):
         self.assertEqual(attempts.current(k)["gen"], 2)
         self.assertEqual(attempts.published(k), "")
         before = self.board.read_bytes()
-        self.assertEqual(self.start(winner["launch"]), winner)
-        self.assertEqual(self.post(**self.event("takeover", gen=1, launch=replacement["launch"])), replacement)
+        self.assertEqual(self.start(winner["launch"], worker=old), dict(winner, replayed=True))
+        replay = self.post(**self.event("takeover", gen=1, launch=replacement["launch"], worker="ada"))
+        self.assertEqual(replay, dict(replacement, replayed=True))
         self.assertEqual(self.board.read_bytes(), before)
 
     def test_simultaneous_identical_launch(self):
         request = self.event("start", base=self.base, launch="same")
         first, duplicate = self.race(request, request)
+        self.assertEqual(sum(x.pop("replayed", False) for x in (first, duplicate)), 1)
         self.assertEqual(first, duplicate)
         self.assertEqual(len(self.task()["attempts"]), 1)
         self.assertEqual(team.last_id(self.folder), 2)
@@ -244,7 +249,7 @@ class AttemptTest(unittest.TestCase):
         self.assertEqual(pending["recipient"], "bob/build")
         self.assertNotIn("answer", pending)
         self.assertEqual(self.cli("handoff", "receive", *key, **who)["answer"], "approved")
-        self.cli("handoff", "receive", *key, ok=False, **who)
+        self.assertEqual(self.cli("handoff", "receive", *key, **who)["answered_by"], "alice")
         self.assertFalse(self.cli("recover")["decisions"])
         self.assertNotIn("private-thread", self.board.read_text())
         self.assertFalse(any(team.relevant(e, "bob", "default") for e in team.read_events(self.folder)[0]
@@ -260,7 +265,7 @@ class AttemptTest(unittest.TestCase):
         self.cli("handoff", "ask", *key)
         self.cli("handoff", "ask", *key, "--stage", "test", user="bob")
         self.assertEqual(len(self.cli("recover")["decisions"]), 2)
-        self.cli("handoff", "reply", *key, "--answer", "revise")
+        self.cli("handoff", "reply", *key, "--answer", "revise", user="bob")
         self.cli("handoff", "redirect", *key, "--recipient", "ada/review", user="bob", ok=False)
         self.cli("handoff", "redirect", *key, "--recipient", "ada/review")
         self.cli("handoff", "receive", *key, ok=False)
@@ -290,6 +295,8 @@ class AttemptTest(unittest.TestCase):
                 return [{"task": 2, "why": "Waiting for the interface."}]
             return []
         self.post(type="task", text="Define the interface")
+        self.post(type="update", task=1, set={"needs": [2]})
+
         def check(state, e):
             if e["type"] == "claim" and (state.get("freeze") or blockers(state, state["tasks"][e["task"]])):
                 return "Check dependencies and freeze."
@@ -359,14 +366,14 @@ class AttemptTest(unittest.TestCase):
         self.assertEqual(observation, {"build": build, "test": test})
         self.cli("handoff", "save")
         self.assertEqual(self.cli("attempt", "show", 1, "--stage", "review")["attempt"]["inputs"], observation)
-        self.assertEqual(self.start("first")["gen"], 1)
+        self.assertEqual(self.start("first", worker="bob")["gen"], 1)
         self.assertEqual(len(self.task()["attempts"]), 4)
         self.post(**self.event("fail", by="bob", gen=1, commit=build))
         self.post(**self.event("takeover", gen=1, launch="replace", worker="bob"))
         second = self.push("revised", "revision")
         self.post(**self.event("publish", gen=2, commit=second, by="bob"))
         for stage in ("review", "integrate"):
-            with self.assertRaisesRegex(ValueError, "input revisions"):
+            with self.assertRaisesRegex(ValueError, "late commit"):
                 self.post(**self.event("publish", stage=stage, gen=1, commit=second))
             row, = [r for r in self.cli("recover")["rows"] if r["stage"] == stage]
             self.assertIn("inputs changed", row["next"])
@@ -415,7 +422,7 @@ class AttemptTest(unittest.TestCase):
         self.post(**self.event("takeover", gen=2, launch="correction", worker="bob/new"))
         self.cli("handoff", "receive", *key, user="bob", label="new", ok=False)
         self.cli("handoff", "receive", *key, user="bob", label="page")
-        self.cli("handoff", "receive", *key, user="bob", label="page", ok=False)
+        self.assertEqual(self.cli("handoff", "receive", *key, user="bob", label="page")["answer"], "approved")
         changed = self.push("correction", "correction")
         self.post(**self.event("publish", gen=3, commit=changed, by="bob", **{"as": "new"}))
         self.assertNotEqual(self.cli(*command)["revision"], revision)
@@ -424,11 +431,11 @@ class AttemptTest(unittest.TestCase):
         self.assertEqual(attempts.published(self.task(), "test"), test)
         self.assertEqual(attempts.published(self.task()), changed)
         self.post(**self.event("takeover", stage="review", gen=1, child="failed", launch="review-again",
-                               worker="alice/review"))
+                               worker="alice/fresh"))
         revision = self.cli(*command)["revision"]
         for op, args in (("observe", ["The revised page opens."]), ("compare", ["passed", "The checks passed."]),
                          ("verdict", ["passed", "The page meets the criteria."])):
-            self.cli("review", op, 1, "--revision", revision, *args, label="review")
+            self.cli("review", op, 1, "--revision", revision, *args, label="fresh")
         self.git("update-ref", "refs/heads/main", changed)
         for _ in range(2):
             self.post(**self.event("accept", gen=3, commit=changed))
@@ -461,3 +468,231 @@ class AttemptTest(unittest.TestCase):
         for user in ("alice", "bob", "ada"):
             self.cli("handoff", "receive", *key, user=user, label="page", thread="replacement", ok=False)
         self.assertEqual(self.cli("handoff", "receive", *key, label="page", thread="original")["answer"], "pause")
+
+    def test_tip_beats_an_earlier_checkpoint(self):
+        for i, op in enumerate(("renew", "fail", "renew"), 1):
+            task = self.post(type="task", text="Another build")["id"]
+            out = f"work/{i}"
+            self.start(f"job-{i}", task=task, out=out)
+            partial = self.push(out, f"partial-{i}")
+            self.post(**self.event(op, gen=1, task=task, commit=partial))
+            tip = self.commit("finished", partial)
+            self.git("update-ref", "refs/heads/" + out, tip)
+            row = next(r for r in self.cli("recover")["rows"] if r["task"] == task)
+            self.assertEqual(row["commit"], tip)
+            if i == 3:
+                self.cli("attempt", "takeover", task, "--gen", 1, "--launch", "retry")
+            else:
+                self.cli("attempt", "publish", task, "--gen", 1, "--commit", tip)
+            self.assertEqual(attempts.published(self.state()["tasks"][task]), tip)
+
+    def test_different_result_after_publication_remains_visible(self):
+        self.start(out="result")
+        original = self.push("result")
+        self.post(**self.event("publish", gen=1, commit=original))
+        other = self.push("other", "different")
+        for _ in range(2):
+            with self.assertRaises(ValueError):
+                self.post(**self.event("publish", gen=1, commit=other))
+        self.assertEqual(attempts.current(self.task())["late"], [other])
+        self.assertEqual(attempts.published(self.task()), original)
+        self.assertIn(other, json.dumps(self.cli("recover")["late"]))
+
+    def test_bad_ids_cannot_erase_tasks_or_change_the_next_id(self):
+        self.start()
+        with self.board.open("a") as f:
+            for bad in (str(2**63), "9" * 4300, "true", "-2", "1.5", "0", "1"):
+                f.write('{"type":"task","id":' + bad + ',"text":"duplicate"}\n')
+            f.write('{"id":12,"type":"msg"}\n{"id":8,"type":"task"}\n')
+        self.assertEqual([e["id"] for e in team.read_events(self.folder)[0]], [1, 2, 12])
+        self.assertEqual(self.post(type="task", text="Next", id=1)["id"], 13)
+        with self.assertRaises(ValueError):
+            self.start("second", worker="bob")
+        self.assertEqual(attempts.current(self.task())["gen"], 1)
+        events = team.read_events(self.folder)[0]
+        folded = team.fold([events[1], events[0], dict(events[0], text="other")])
+        self.assertEqual(folded["tasks"][1]["title"], "Build a page")
+        self.assertEqual(attempts.current(folded["tasks"][1])["gen"], 1)
+        with self.board.open("a") as f:
+            f.write(json.dumps(dict(id=2**53 - 1, type="msg")) + "\n")
+        self.assertEqual(self.post(type="msg")["id"], 2**53)
+        with self.assertRaises(ValueError):
+            self.post(type="task")
+
+    def test_reply_between_read_and_receipt_and_interrupted_print(self):
+        self.start()
+        key = (1, "--gen", 1, "--decision", 7)
+        self.cli("handoff", "ask", *key)
+        append = team.Context.append
+
+        def between(ctx, e):
+            self.post(type="handoff", task=1, op="reply", stage="build", gen=1, decision=7, by="bob", answer="pause")
+            return append(ctx, e)
+
+        with mock.patch.object(team.Context, "append", between):
+            first = self.cli("handoff", "receive", *key)
+        before = self.board.read_bytes()
+        self.assertEqual(first["answer"], "pause")
+        self.assertEqual(first["answered_by"], "bob")
+        self.assertEqual(first, self.cli("handoff", "receive", *key))
+        self.cli("handoff", "receive", *key, user="bob", ok=False)
+        self.assertEqual(before, self.board.read_bytes())
+
+    def test_no_existing_ref_and_no_base_as_build_output(self):
+        self.push("team/1/build/1")
+        for out in ("main", "team/1/build/1"):
+            with self.assertRaises(ValueError):
+                self.start(out=out)
+        self.start(out="result")
+        self.git("update-ref", "refs/heads/result", self.base)
+        self.assertNotEqual(self.cli("recover")["rows"][0]["status"], "verify")
+        self.cli("attempt", "publish", 1, "--gen", 1, "--commit", self.base, ok=False)
+        retry = ("attempt", "takeover", 1, "--gen", 1, "--launch", "retry", "--child", "not-started")
+        self.cli(*retry, "--out", "main", ok=False)
+        self.assertEqual(self.cli(*retry)["attempt"]["gen"], 2)
+        self.assertFalse(attempts.published(self.task()))
+
+    def test_authorized_takeover_clears_block_and_allows_new_thread(self):
+        self.start(worker="bob/old")
+        self.post(type="blocked", task=1, by="ada", text="Waiting")
+        self.post(**self.event("fail", gen=1, by="bob", **{"as": "old"}))
+        self.cli("attempt", "takeover", 1, "--gen", 1, "--launch", "retry", label="restart")
+        self.assertEqual(self.task()["state"], "claimed")
+        self.assertNotIn("note", self.task())
+
+    def test_owner_creator_and_explicit_coordinator_can_recover(self):
+        self.start(worker="bob/old")
+        self.post(type="blocked", task=1, by="ada")
+        self.cli("handoff", "unblock", 1, user="ada", ok=False)
+        self.cli("handoff", "unblock", 1, user="bob", label="new")
+        self.assertEqual(self.task()["owner"], "bob/old")
+        self.assertEqual(self.task()["state"], "claimed")
+        self.cli("handoff", "transfer", 1, "--recipient", "ada", user="ada", ok=False)
+        self.cli("handoff", "transfer", 1, "--recipient", "ada", label="new")
+        self.post(type="blocked", task=1, by="bob")
+        self.cli("handoff", "unblock", 1, user="ada", label="other")
+        self.cli("attempt", "takeover", 1, "--gen", 1, "--launch", "new", "--child", "failed", user="ada")
+        self.assertEqual(self.task()["coordinator"], "ada")
+
+    def test_replay_identifies_request_and_flags_repeat(self):
+        args = ("attempt", "start", 1, "--launch", "same", "--base", self.base, "--worker", "bob")
+        self.assertFalse(self.cli(*args)["replayed"])
+        self.assertTrue(self.cli(*args, label="restart")["replayed"])
+        self.cli(*args, user="ada", ok=False)
+        self.cli(*args, "--worker", "ada", ok=False)
+        self.cli(*args, "--base", "a"*40, ok=False)
+        self.assertEqual(team.last_id(self.folder), 2)
+
+    def test_outdated_published_and_accepted_reviews_can_be_replaced(self):
+        self.start()
+        build = self.push("page")
+        self.post(**self.event("publish", gen=1, commit=build))
+        for i in (1, 2):
+            if i == 1:
+                self.start("first-review", stage="review")
+            review = self.push(f"checked-{i}", f"review-{i}")
+            self.post(**self.event("publish", gen=i, stage="review", commit=review))
+            if i == 2:
+                self.post(**self.event("accept", gen=i, stage="review", commit=review))
+            self.post(**self.event("fail", gen=i, commit=build))
+            self.post(**self.event("takeover", gen=i, launch=f"rebuild-{i}"))
+            build = self.push(f"page-{i}", f"candidate-{i}")
+            self.post(**self.event("publish", gen=i + 1, commit=build))
+            self.post(**self.event("takeover", stage="review", gen=i, launch=f"review-{i}"))
+            self.assertEqual(attempts.current(self.task(), "review")["gen"], i + 1)
+
+    def test_interrupted_route_write_does_not_reserve_decision(self):
+        self.start()
+        args = ("handoff", "ask", 1, "--gen", 1, "--decision", 1)
+        with mock.patch.object(json, "dump", side_effect=OSError):
+            self.cli(*args, thread="first", ok=False)
+        self.cli(*args, thread="second")
+        self.cli(*args, thread="first", ok=False)
+
+    def test_no_self_approval_even_after_redirect(self):
+        self.start()
+        key = (1, "--gen", 1, "--decision", 3)
+        self.cli("handoff", "ask", *key)
+        reply = ("handoff", "reply", *key, "--answer", "approved")
+        self.cli(*reply, ok=False)
+        self.cli("handoff", "redirect", *key, "--recipient", "bob/review")
+        self.cli(*reply, label="other", ok=False)
+        self.cli(*reply, user="bob", label="review", ok=False)
+        self.cli(*reply, user="ada", label="lead")
+        receipt = self.cli("handoff", "receive", *key, user="bob", label="review")
+        self.assertEqual(receipt["answered_by"], "ada/lead")
+
+    def test_recovery_lists_superseded_branch_and_late_report(self):
+        self.start(out="old")
+        self.post(**self.event("takeover", gen=1, launch="retry", child="failed"))
+        pushed = self.push("old")
+        other = self.commit("different", self.base)
+        with self.assertRaises(ValueError):
+            self.post(**self.event("publish", gen=1, commit=other))
+        before = self.board.read_bytes()
+        report = self.cli("recover")
+        self.assertEqual({r["commit"] for r in report["late"]}, {pushed, other})
+        self.assertEqual(report["rows"][0]["gen"], 2)
+        self.assertEqual(self.board.read_bytes(), before)
+
+    def test_compact_saves_and_linear_replay(self):
+        with self.board.open("a") as f:
+            for i in range(2, 10000):
+                event = dict(id=i, ts=i, by="bob", type="task" if i <= 1500 else "handoff", op="save", next="wait")
+                f.write(json.dumps(event) + "\n")
+        with mock.patch.object(attempts, "_snapshot", side_effect=AssertionError("Rebuilt a historical save")):
+            self.assertEqual(len(self.state()["handoffs"]), 1)
+        saved = self.post(type="handoff", op="save", next="check")
+        self.assertNotIn("outstanding", saved)
+        self.assertLess(len(json.dumps(saved)), 200)
+        self.assertEqual(len(self.cli("handoff", "show")["saved"]["outstanding"]), 1500)
+
+    def test_coordinator_can_reject_verified_commit_without_child_failure(self):
+        self.start(worker="bob")
+        commit = self.push("built")
+        self.post(**self.event("publish", gen=1, commit=commit, by="bob"))
+        self.cli("attempt", "fail", 1, "--gen", 1, "--commit", commit)
+        self.assertEqual(attempts.current(self.task())["state"], "failed")
+
+    def test_old_clients_conflict_and_malformed_board_display(self):
+        self.start(worker="bob")
+        self.post(type="task", text=[])
+        self.post(type="decision", text=["bad"])
+        self.post(type="msg", text={"bad": 1})
+        self.assertIn("Build a page", team.board_text("alpha", self.folder))
+        for op in ("claim", "done"):
+            team.append(self.folder, dict(type=op, task=1, by="ada", text="branch page"), check=False)
+        conflicts = self.cli("recover")["conflicts"]
+        self.assertEqual([e["type"] for e in conflicts], ["claim", "done"])
+        self.assertEqual(conflicts[-1]["text"], "branch page")
+        self.assertEqual(self.task()["owner"], "bob")
+
+    def test_unborn_default_branch_is_reserved_and_worker_account_can_renew(self):
+        self.git("symbolic-ref", "HEAD", "refs/heads/future")
+        with self.assertRaises(ValueError):
+            self.start(out="future")
+        self.start(worker="bob/page")
+        self.cli("attempt", "renew", 1, "--gen", 1, user="bob", label="restarted")
+        self.cli("attempt", "renew", 1, "--gen", 1, user="ada", label="page", ok=False)
+        self.assertEqual(attempts.current(self.task())["who"], "bob/page")
+
+    def test_old_empty_route_can_be_retried_without_replacing_a_valid_one(self):
+        self.start()
+        ctx = team.Context("alpha", self.folder, "alice", "", {}, None)
+        path = Path(attempts._route(ctx, dict(task=1, stage="build", gen=1, decision=3)))
+        path.touch()
+        args = ("handoff", "ask", 1, "--gen", 1, "--decision", 3)
+        self.cli(*args, thread="original")
+        self.cli(*args, thread="other", ok=False)
+        self.assertEqual(path.read_bytes(), b"")
+
+    def test_checkpoint_disagreement_does_not_hide_either_commit(self):
+        self.start(out="page")
+        tip = self.push("page")
+        other = self.push("different", "another result")
+        self.cli("attempt", "publish", 1, "--gen", 1, "--commit", other, ok=False)
+        report = self.cli("recover")
+        self.assertEqual(report["late"][0]["commit"], other)
+        self.assertEqual(report["rows"][0]["commit"], tip)
+        self.cli("attempt", "publish", 1, "--gen", 1, "--commit", tip)
+        self.assertEqual(attempts.published(self.task()), tip)

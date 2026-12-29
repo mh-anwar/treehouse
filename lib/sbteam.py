@@ -142,17 +142,34 @@ def resolve(name=None, cfg=None):
 
 # ---------- the board ----------
 
+MAX_EVENT_ID = 2**53
+
+
+def _event_id(ev):
+    n = ev.get("id") if isinstance(ev, dict) else None
+    return n if type(n) is int and 1 <= n <= MAX_EVENT_ID else 0
+
+
 def _parse(line):
     try:
         ev = json.loads(line)
     except (ValueError, RecursionError):
         return None
-    return ev if isinstance(ev, dict) and type(ev.get("id")) is int else None
+    return ev if _event_id(ev) else None
+
+
+def _entries(data, since=0):
+    """On disk the log only advances. Ignore duplicates and lines behind its high water mark."""
+    for line in data.splitlines():
+        ev = _parse(line)
+        if _usable(ev) and ev["id"] > since:
+            since = ev["id"]
+            yield ev
 
 
 def _usable(ev):
     """Can everybody who reads the board work with this line? Members can write anything into the file."""
-    return (isinstance(ev, dict) and type(ev.get("id")) is int and 0 < ev["id"] < 2**53
+    return (_event_id(ev) > 0
             and all(isinstance(ev.get(f, ""), str) for f in ("by", "as"))
             and all(ev.get(f) is None or isinstance(ev[f], str) for f in ("text", "to"))
             and type(ev.get("ts", 0)) in (int, float) and 0 <= ev.get("ts", 0) < 2**53)
@@ -160,7 +177,6 @@ def _usable(ev):
 
 def read_events(tdir, since=0, offset=0):
     """(events with id > since, new byte offset). Pass the returned offset back to read only what's new."""
-    out = []
     try:
         with open(os.path.join(tdir, BOARD), "rb") as f:
             f.seek(offset)
@@ -168,10 +184,7 @@ def read_events(tdir, since=0, offset=0):
     except FileNotFoundError:
         return [], offset
     end = data.rfind(b"\n") + 1  # a line still being written (never, under flock; but be safe) waits
-    for line in data[:end].splitlines():
-        ev = _parse(line)
-        if _usable(ev) and ev["id"] > since:
-            out.append(ev)
+    out = list(_entries(data[:end], since))
     sbteammerge.confirm(tdir, out)
     return out, offset + end
 
@@ -198,6 +211,7 @@ def fold(events):
               and type(ev.get("task")) is int and ev["task"] in tasks):
             k = tasks[ev["task"]]
             if k.get("attempts") and sbteamattempt.check(state, ev):
+                state.setdefault("conflicts", []).append(ev)
                 continue
             k["last"] = ev.get("ts")
             if t == "claim":
@@ -264,14 +278,17 @@ def append(tdir, ev, check=True):
         fcntl.flock(fd, fcntl.LOCK_EX)
         with open(path, "rb") as f:
             data = f.read()
-        events = [e for e in map(_parse, data.splitlines()) if _usable(e)]
+        events = list(_entries(data))
         if check:
             state = fold(events)
             now = round(time.time(), 3)
             sbteamattempt.expire(state, now)
             replay = sbteamattempt.prepare(state, ev, os.path.join(tdir, REPO), now)
             if replay is not None:
-                return next(e for e in events if e["id"] == replay)
+                original = next(e for e in events if e["id"] == replay)
+                if ev["type"] == "attempt" and ev.get("op") in ("start", "takeover"):
+                    return dict(original, replayed=True)
+                return original
             err = _check(state, ev)
             if err:
                 raise ValueError(err)
@@ -279,13 +296,19 @@ def append(tdir, ev, check=True):
             prev = (fold(events)["tasks"].get(ev.get("task")) or {}).get("owner")
             if prev and prev != ident(ev.get("by"), ev.get("as", "")):
                 ev["stolen_from"] = prev   # stored, so the one it was taken from hears about it
-        stored = {"id": max((e["id"] for e in events), default=0) + 1, "ts": round(time.time(), 3), **ev}
+        next_id = (events[-1]["id"] if events else 0) + 1
+        if next_id > MAX_EVENT_ID:
+            raise ValueError("The board has reached its last event number. No changes were made.")
+        stored = {"ts": round(time.time(), 3), **ev, "id": next_id}
         line = json.dumps(stored, separators=(",", ":"), ensure_ascii=False).encode() + b"\n"
         if data and not data.endswith(b"\n"):
             line = b"\n" + line  # a torn line from a killed writer never glues onto ours
         os.write(fd, line)
+        if check and ev.get("type") == "handoff" and ev.get("op") == "receive":
+            # Return the exact reply acknowledged under this lock, including its author.
+            return next(e for e in events if e["id"] == ev["reply"])
         if ev.get("type") == "attempt" and ev.get("late"):
-            raise ValueError("This generation was replaced. Its late commit is recorded for inspection.")
+            raise ValueError("The result was already decided or replaced. The late commit is recorded for inspection.")
         return stored
     finally:
         os.close(fd)  # releases the lock
@@ -404,13 +427,16 @@ def wait_for(tdir, user, label="", mode="me", since=None, timeout=540.0):
 # ---------- reading for humans/agents ----------
 
 def ago(ts, now=None):
-    s = int((now or time.time()) - (ts or 0))
+    if type(ts) not in (float, int) or not 0 <= ts < 2**53:
+        return "unknown"
+    s = int((now or time.time()) - ts)
     return f"{s}s" if s < 90 else f"{s // 60}m" if s < 5400 else f"{s // 3600}h"
 
 
 def fmt_event(ev, now=None):
     who = ident(ev.get("by", "?"), ev.get("as", ""))
-    t, txt = ev.get("type"), (ev.get("text") or "").replace("\n", " ")
+    t, txt = ev.get("type"), ev.get("text")
+    txt = txt.replace("\n", " ") if isinstance(txt, str) else ""
     to = f" -> {ev['to']}" if ev.get("to") else ""
     ref = f" #{ev['task']}" if ev.get("task") else f" {ev['path']}" if ev.get("path") else ""
     return f"[{ev['id']}] {ago(ev.get('ts'), now)} {who}{to} {t}{ref}{sbteammerge.note(ev)}: {txt}"[:400]
@@ -459,7 +485,8 @@ def board_text(name, tdir, since=0, recent=12):
     # With everything paused the line above says it once. Suggestions switched off: needs hold nothing back.
     wait = [k for k in opn if rows[k["id"]]["state"] in ("blocked", "clarify", "draft")
             and preview["suggestions"] and not (fr and fr["mode"] == "freeze")]
-    opn = [k for k in opn if k not in wait]
+    waiting = {k["id"] for k in wait}
+    opn = [k for k in opn if k["id"] not in waiting]
     if act:
         out.append("IN PROGRESS:")
         out += [f"  #{k['id']} {k['title'][:90]} — {k['owner']}"
@@ -477,7 +504,7 @@ def board_text(name, tdir, since=0, recent=12):
         out += [f"  {p} — {v['by']}: {v.get('why') or ''}" for p, v in st["locks"].items()]
     if st["decisions"]:
         out.append("DECISIONS:")
-        out += [f"  [{e['id']}] {e.get('text', '')[:160]}" for e in st["decisions"][-5:]]
+        out += [f"  [{e['id']}] {(e.get('text') or '')[:160]}" for e in st["decisions"][-5:]]
     tail = [e for e in events if e["id"] > since][-recent:] if since else events[-recent:]
     if tail:
         out.append("RECENT:" if not since else f"SINCE #{since}:")
@@ -1274,8 +1301,9 @@ class Context:
     def events(self):
         return read_events(self.tdir)[0]
 
-    def state(self):
-        return fold(self.events())
+    def state(self, through=None):
+        events = self.events()
+        return fold(events if through is None else (e for e in events if e["id"] <= through))
 
     def append(self, ev):
         """One event as this caller, under the board's lock. ValueError when a check refuses it."""

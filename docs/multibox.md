@@ -257,23 +257,32 @@ Mirroring (a)'s *result* (same UID, groups, limits, port block) with (d)'s *tran
   0.180.0): it renews in the last 5 minutes before its access token ends, or when ChatGPT answers 401. Just before, it
   reads `auth.json` again and uses a newer one of the same account instead. The refresh token works once; a second machine
   that sends it is told "already used", saves nothing, and takes a newer file at its next request without a restart. All
-  copies end at the same moment, so without help busy machines renew in the same few minutes. What treehouse does:
-  - Before: a day ahead (or a quarter of its life, when that is shorter) one machine of the group has Codex renew it. The
-    first name in the alphabet that has this same sign-in does; the next one takes over after a while when it can't. It says
-    so to the others first, and two that start together step back for each other by name.
-  - At once: a systemd path unit in the account notices that `auth.json` changed and copies it to the group. The tick still
-    does that too, for a machine that didn't answer.
+  copies end at the same moment, so without help busy machines renew in the same few minutes. What treehouse does, and
+  whenever one of these isn't certain it does nothing and Codex renews by itself:
+  - Who gets it: only machines whose group is certain. A group from before an upgrade may be known only to the machine that
+    joined it, so until every linked machine answered once (or somebody chose with `--share-with`), nothing is copied. A
+    machine with another account keeps it: sign out there to make way for the group's.
+  - Newer means issued later by ChatGPT, as the token itself says; never by a machine's clock or a file's date. Equal or
+    unknown: nothing is replaced. An older treehouse can't say, so it only gets one when it has none, or has one this
+    machine had before.
+  - Before: a day ahead (or a quarter of its life, when that is shorter) the first machine by name has Codex renew it. Only
+    when every linked machine answered, all in the group have this version, and each with this account said that it doesn't
+    renew meanwhile. One machine that is off or older switches this off for as long as it is.
+  - The renewal is a systemd unit of the account. Nobody's time limit ends it, and Codex is never killed: it may be saving.
+  - At once: another unit notices that `auth.json` changed and copies it to the group. The tick still does that too.
+  - A group change, a sign-out and a renewal wait for each other, up to the last delivery. Leaving the group first makes
+    sure that another machine has the newest copy; if none can be reached, it says so and changes nothing.
   - With an old copy (a machine that slept): `codex` starts through treehouse's launcher, which compares the time with
-    `~/.sharedbox/codex-due`. With less than 10 minutes left it first takes the group's newer sign-in, or renews it.
+    `~/.sharedbox/codex-due`. With less than 10 minutes left the group's newer one gets 2 seconds to arrive (3 at most in
+    all). It is never renewed then: Codex does that itself as it starts.
   - Refused: before a sign-in is called signed out, the machine asks its group for a newer one and checks again.
-  - Never backwards: a copy is taken only when it is newer, by ChatGPT's own clock where both say it, and it is put in place under
-    Codex's own lock (`auth.json.lock`).
-  - Alone: a machine that reaches nobody in its group leaves renewing to Codex. If two that can't reach each other
-    both renew, one is refused, and has the other's as soon as they are connected again.
-  - An older treehouse takes and sends copies as before and never renews ahead.
-  - Signed out with `codex logout`: copies from before that moment are no longer taken there; a later sign-in is. Codex also
-    ends the sign-in at ChatGPT then, for every machine (`codex login` does the same to the one before). To sign out one
-    machine only: `box login codex --logout`.
+  - Copies are put in place under Codex's own lock (`auth.json.lock`).
+  - Signed out with `codex logout`: the launcher notes which sign-in it was, and only one issued later is taken there again. Codex
+    also ends the sign-in at ChatGPT then, for every machine (`codex login` does the same to the one before). To sign out
+    one machine only: `box login codex --logout`.
+  - What stays possible: two machines whose copies run out while they can't reach each other, or that start Codex in the same
+    moment then, both renew, and one is refused until the other's arrives. A machine that leaves a group keeps its copy until it signs out; whichever
+    of the two renews first ends the other's. A Codex that crashes between renewing and saving loses the sign-in.
 - A machine that isn't signed in yet: `box boxes setup` lists what's missing, and `box login claude --on
   oakbox` runs the same device login the dashboard uses over the user's SSH and prints the link (for Claude it
   takes the code back with `--code`). The human clicks a link; the agent does the rest.

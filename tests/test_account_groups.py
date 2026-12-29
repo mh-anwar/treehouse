@@ -33,9 +33,12 @@ OLD = "sk-ant-oat01-" + "b" * 40
 
 
 def codex(rt, refreshed):
-    payload = base64.urlsafe_b64encode(json.dumps({"sub": "member"}).encode()).decode()
+    def token(**claims):
+        return "test." + base64.urlsafe_b64encode(json.dumps(claims).encode()).decode() + ".fixture"
+    issued = box._codex_refresh(json.dumps({"last_refresh": refreshed})) or 0
     return json.dumps({"auth_mode": "chatgpt", "OPENAI_API_KEY": None, "last_refresh": refreshed,
-                       "tokens": {"id_token": "test." + payload + ".fixture", "access_token": "y", "refresh_token": rt, "account_id": "acc"}})
+                       "tokens": {"id_token": token(sub="member"), "access_token": token(iat=issued, exp=issued + 864000),
+                                  "refresh_token": rt, "account_id": "acc"}})
 
 
 class Fleet:
@@ -54,8 +57,11 @@ class Fleet:
         if act == "accounts-info":
             if p.get("old"):
                 return {"ok": False, "error": "unknown action"}
-            return {"ok": True, "accounts": {k: {"group": v["group"], "age": v["age"]}
-                                             for k, v in p.items() if k != "old"}}
+            out = {k: {"group": v["group"], "age": v["age"], "sure": True} for k, v in p.items() if k != "old"}
+            if "codex" in out:
+                text = p["codex"]["text"] or ""
+                out["codex"].update(issued=box._codex_times(text)[0], who=box._who("codex", text), stale=p["codex"]["age"] == 1)
+            return {"ok": True, "accounts": out}
         if act == "claude-token-info":
             c = p["claude"]
             return {"ok": True, "mtime": c["age"], "own": bool(c["group"])}
@@ -96,7 +102,7 @@ class AccountGroups(unittest.TestCase):
                 os.unlink(f)
         # renewing is tests/test_codex_renew.py: here no Codex starts and this account's units stay as they are
         for p in (mock.patch.object(box, "me_box", return_value="birchbox"), mock.patch.object(box, "fed_nudge"),
-                  mock.patch.object(box, "codex_watch"), mock.patch.object(box, "codex_fresh")):
+                  mock.patch.object(box, "codex_watch"), mock.patch.object(box, "sctl")):
             p.start()
             self.addCleanup(p.stop)
 
@@ -177,7 +183,7 @@ class AccountGroups(unittest.TestCase):
             with self.subTest(seen=seen):
                 self.setUp()
                 self.write("codex", codex("rt-2", "2026-12-10T00:00:00Z"), 6)
-                f = self.fleet(ashbox={"codex": acct()}, oakbox={"codex": acct("birchbox", 1000, "old")})
+                f = self.fleet(ashbox={"codex": acct()}, oakbox={"codex": acct("birchbox", 1000, codex("rt-1", "2026-12-01T00:00:00Z"))})
                 os.makedirs(os.path.dirname(box.FED_STATE), exist_ok=True)
                 box.sb.write_json(box.FED_STATE, {"peers": {m: dict({"ssh": True}, **({"account_groups": {"codex": f.m[m]["codex"]["group"]}} if seen else {}))
                                                             for m in f.m}})
@@ -204,7 +210,7 @@ class AccountGroups(unittest.TestCase):
 
     def test_no_stale_or_rotated_credential_sent_after_ssh_lookup(self):
         self.write("codex", codex("rt-1", "2026-01-01T00:00:00Z"), 1000)
-        def rotate(peer):
+        def rotate(peer, timeout):
             self.write("codex", codex("rt-2", "2026-01-02T00:00:00Z"), 2000)
             return {"codex": acct()}
         with mock.patch.object(box, "peer_accounts", side_effect=rotate), mock.patch.object(box, "fed_send_json") as send:
