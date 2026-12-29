@@ -35,7 +35,9 @@ TESTS = {
                   "systemd/sharedbox-drives.*", *FED, *SETUP],
     "vm-first-start": ["nix/tests/first-start.nix", "nix/parts/first-start.nix", "lib/treehouse-screen", "lib/sbconsole.py"],
     "vm-joining": ["nix/tests/joining.nix", "lib/sbjoin.py", "lib/sbadminjoin.py", "lib/sbadminowner.py", "lib/sbboxfed.py",
+                   "lib/sbuptime.py",
                    "systemd/sharedbox-join.*", "systemd/sharedbox-fed.*", *FED],
+    "vm-standby": ["nix/tests/standby.nix", "lib/sbt3snapshot.py", "lib/sbt3standby.py", "lib/sbt3refresh.py", "lib/sbboxsuccessor.py"],
     "vm-workspaces": ["nix/tests/workspaces.nix", "lib/sbworkspace.py", "lib/sbmulti.py"],
     "vm-container-ports": ["nix/tests/vm.nix", "nix/parts/firewall.nix", "nix/parts/devbox.nix", "nix/rootless-docker.sh"],
 }

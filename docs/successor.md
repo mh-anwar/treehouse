@@ -60,9 +60,9 @@ The result is under `status.t3_snapshot` in the JSON response. It checks only th
 this machine. It cannot prove the snapshot reached another machine, that the projects are present there,
 or that a standby has the correct history. Ordinary status and the periodic watch do no database scan.
 
-## Saving and recovering the site owner's T3 history on a standby
+## Saving and recovering T3 history for the site owner account on a standby
 
-The owner's agent runs these on the standby. Replace `oak` with the linked main machine's name.
+An agent for the owner account runs these on the standby. Replace `oak` with the linked main machine's name.
 
 ```sh
 box copies fetch oak
@@ -70,7 +70,7 @@ box copies check oak --json
 box copies recover oak --json
 ```
 
-Only `fetch` needs the source online. It asks the site owner's account there for a fresh SQLite
+Only `fetch` needs the source online. It asks the site owner account there for a fresh SQLite
 online backup, including committed changes still in the write-ahead log. Both machines must have
 this version of treehouse, each other's Tailscale addresses in `BOXES`, and working SSH with a known
 host key. The standby needs Linux user extended attributes for the saved checksum and capture time.

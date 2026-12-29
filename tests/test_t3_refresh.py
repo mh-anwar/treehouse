@@ -16,6 +16,7 @@ import sbt3refresh as r  # noqa: E402
 
 class Refresh(unittest.TestCase):
     def setUp(self):
+        self.enterContext(mock.patch.dict(sys.modules, sbadmincore=admin))
         folder = self.enterContext(tempfile.TemporaryDirectory())
         self.enterContext(mock.patch.object(r, "STATE", str(Path(folder) / "copies.json")))
         self.cfg = {"BOXES": "oak=100.64.0.1 elm=100.64.0.2 ash=100.64.0.3", "BOX_ROLE": "secondary",

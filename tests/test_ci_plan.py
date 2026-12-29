@@ -22,6 +22,7 @@ class Picked(unittest.TestCase):
         for paths, want in (
                 (["README.md", "docs/nixos.md", "tests/test_web_tabs.py", "lib/sbwebpages.py"], []),
                 (["lib/sbbackupauto.py"], ["vm-backup", "vm-drives"]),
+                (["lib/sbt3standby.py", "lib/sbuptime.py"], ["vm-joining", "vm-standby"]),
                 (["lib/sbnixremote.py", "docs/nixos.md"], ["vm-builders"]),
                 (["lib/sbfed.py"], ["vm-builders", "vm-backup", "vm-emergency", "vm-full-disk", "vm-drives", "vm-joining"]),
                 (["nix/tests/default.nix"], vm.EVAL),

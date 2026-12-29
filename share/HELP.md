@@ -604,6 +604,15 @@ the friends' full account records (with the emails the public site signs them in
 shared skills and open invites, and it alone runs the agent that fixes treehouse crashes. `box machines` (for the
 owner) ends with which machine is the main one, and warns when two say they are: the others go on
 following the one they followed before.
+The Machines tab shows dashboard uptime over the last day as observed here. A missed observation counts
+as unknown after two minutes. The weekly report includes the longest observed interruption. These checks
+reach the internal dashboard, so a public sign-in or an agent can fail even while it answers.
+
+`box successor test` lists obstacles to a takeover. Automatic promotion is unavailable.
+On a trusted standby, `box copies` shows scheduled transfers. `box copies check NAME` checks the saved T3
+history from NAME. `box copies recover NAME` restores a separate private home even if NAME is offline.
+It leaves running agents, project files and the public site alone. See docs/successor.md for setup.
+
 `box machines main NAME`, run on the main machine, moves the role to NAME:
 1. It checks that NAME answers, is a secondary that follows this machine, runs the same treehouse version
    (`--force` skips only this check) and already has a copy of every active friend's account, from this machine,

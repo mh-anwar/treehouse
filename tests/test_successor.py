@@ -84,6 +84,8 @@ class TimingAndHomes(unittest.TestCase):
 
 class RoleServices(unittest.TestCase):
     def setUp(self):
+        # Other fixtures reload the program modules during discovery.
+        self.enterContext(mock.patch.dict(sys.modules, sbcommon=sb, sbfed=sbfed, sbsuccessor=sbsuccessor))
         self.daemon = load_script("sharedbox-successor")
         self.root = self.enterContext(tempfile.TemporaryDirectory())
         self.lease = os.path.join(self.root, "lease")
