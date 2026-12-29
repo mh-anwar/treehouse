@@ -25,10 +25,12 @@ def example():
 
 def scenarios():
     yield "cold", 12, example()
+    yield "warm", 12, ([Job(0, 1, 10), Job(9, 2, 1, interactive=True)] +
+                       [Job(10, 1, 60)] * 24 + [Job(11, a, 2, interactive=True) for a in (2, 3, 4)])
     yield "alone", 12, example()[:24]
     yield "four", 12, [Job(t, a, 10) for t in range(8) for a in range(1, 5) for _ in range(3)]
-    yield "mixed", 8, [Job(0, 1, 10, 4), Job(0, 2, 10), Job(0, 2, 10), Job(0, 3, 5, 2),
-                       Job(1, 1, 5), Job(2, 2, 5)]
+    yield "mixed", 8, [Job(0, 1, 10, 4), Job(0, 2, 10), Job(0, 2, 10), Job(0, 3, 5), Job(0, 4, 6),
+                       Job(1, 1, 4), Job(2, 2, 4)]
     yield "overnight", 4, ([Job(0, 1, 10)] * 4 + [Job(1, 1, 10, 2)] +
                            [Job(t, 2 + t % 4, 2, interactive=True) for t in range(1, 181)])
     yield "graph", 4, ([Job(0, 1, 10)] * 4 + [Job(1, 1, 5), Job(1, 1, 5, frees=300)] +
@@ -39,8 +41,8 @@ def percentile(values, pct):
     return sorted(values)[math.ceil(len(values) * pct / 100) - 1] if values else None
 
 
-def replay(slots, jobs):
-    queue = Queue(slots)
+def replay(slots, jobs, mode="off", headroom=False):
+    queue = Queue(slots, mode=mode, headroom=headroom)
     arrivals = defaultdict(list)
     for pid, job in enumerate(jobs):
         arrivals[job.at].append(pid)
@@ -62,7 +64,7 @@ def replay(slots, jobs):
                 start(other)
         for pid in arrivals[now]:
             job = jobs[pid]
-            if queue.add(pid, job.account, "check", now, job.weight) == "run":
+            if queue.add(pid, job.account, "check", now, job.weight, interactive=job.interactive, frees=job.frees) == "run":
                 start(pid)
         for pid in queue.admit(now):
             start(pid)
@@ -85,4 +87,5 @@ def replay(slots, jobs):
 
 if __name__ == "__main__":
     for name, slots, jobs in scenarios():
-        print(name, replay(slots, jobs))
+        for mode, grace in (("off", False), ("on", False), ("on", True)):
+            print(name, "grace" if grace else mode, replay(slots, jobs, mode, grace))

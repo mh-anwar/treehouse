@@ -192,6 +192,41 @@ class QueueOrder(unittest.TestCase):
         self.assertEqual(snap["running"], [{"pid": 1, "uid": 1000, "what": "vitest", "for_s": 3}])
 
 
+class Replays(unittest.TestCase):
+    def test_clock_driven_workloads(self):
+        from checkq_sim import scenarios, replay
+        for name, slots, jobs in scenarios():
+            with self.subTest(name=name):
+                baseline = replay(slots, jobs)
+                self.assertEqual(replay(slots, jobs, "report", headroom=True), baseline)
+                live = replay(slots, jobs, "on")
+                self.assertLessEqual(live["elapsed"], baseline["elapsed"])
+                self.assertEqual(live["work"], baseline["work"])
+                self.assertGreaterEqual(live["use"], baseline["use"])
+                if name != "mixed":
+                    self.assertLessEqual(live["bulk"], baseline["bulk"])
+                if name == "cold":
+                    self.assertEqual(live, baseline)
+                    self.assertEqual((live["p50"], live["p95"], live["elapsed"]), (59, 59, 122))
+                if name == "warm":
+                    trial = replay(slots, jobs, "on", headroom=True)
+                    self.assertEqual((trial["p95"], trial["elapsed"]), (4, 137))
+                    self.assertEqual(live["elapsed"], 132)
+                if name == "alone":
+                    self.assertEqual(replay(slots, jobs, "on", headroom=True)["use"], 100)
+                if name == "four":
+                    self.assertEqual(list(live["work"].values()), [240] * 4)
+                    self.assertEqual(len(set(live["max_wait"].values())), 1)
+                if name == "mixed":
+                    self.assertEqual((baseline["bulk"], live["bulk"]), (4, 5))
+                    self.assertLess(live["max_wait"][2], baseline["max_wait"][2])
+                if name == "overnight":
+                    self.assertLess(live["p95"], baseline["p95"])
+                if name == "graph":
+                    self.assertEqual(live["max_wait"], baseline["max_wait"])
+                    self.assertEqual((baseline["first_ready"], live["first_ready"]), (17, 15))
+
+
 class Weights(unittest.TestCase):
     def w(self, line, ncpu=8, slots=4):
         argv = line.split()

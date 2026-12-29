@@ -24,6 +24,10 @@ import os
 import re
 import sys
 
+if __name__ == "__main__":  # python -I, including the wait before systemd-run
+    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import sbcheckfair as fair
+
 # argv[0] basenames that run scripts: the script decides what it is
 SCRIPT_RUNNERS = re.compile(r"^(node|nodejs|node\d+|bun|deno)$")
 NODE_OPTS_WITH_VALUE = {"-r", "--require", "--import", "--loader", "--experimental-loader", "-C", "--conditions",
@@ -290,12 +294,19 @@ class Queue:
     """Running and waiting checks. Times are monotonic seconds; pids are ints. The daemon calls add() on exec,
     gone() on exit, tick() every second; each returns the pids to stop / resume."""
 
-    def __init__(self, n_slots, hold_max_s=1800):
+    def __init__(self, n_slots, hold_max_s=1800, *, mode="report", headroom=False, difference=None):
         self.slots = n_slots
         self.hold_max = hold_max_s
         self.running = {}   # pid -> {"uid", "what", "since", "w": slots it takes}
         self.waiting = {}
         self.others = 0     # slots' worth of cores that Nix builds, VMs and job containers use now (measured)
+
+        self.mode = mode if mode in ("off", "on") else "report"
+        self.headroom = headroom and self.mode != "off"
+        self.boosted, self.recent, self.durations = {}, {}, {}
+        self.comparison = {"decisions": 0, "different": 0}
+        self.difference = difference
+        self._blocked = None
 
     def counted(self, now):
         """Running checks that still hold a slot (a check counts for hold_max at most: long builds, misread
@@ -313,19 +324,31 @@ class Queue:
     def tracked(self, pid):
         return pid in self.running or pid in self.waiting
 
-    def add(self, pid, uid, what, now, w=1):
-        """A new check. Returns "run" or "wait" (the caller stops it)."""
+    def add(self, pid, uid, what, now, w=1, *, interactive=False, frees=0, priority="normal"):
+        """Charge a launch on entry, before the command or any workers start."""
         if self.tracked(pid):
             return "run" if pid in self.running else "wait"
-        rec = {"uid": uid, "what": what, "since": now, "w": w}
-        if not self.slots or (self.fits(w, now) and not self.waiting):
+        rec = {"uid": uid, "what": what, "since": now, "w": w, "interactive": interactive,
+               "frees": fair.frees_count(frees), "skips": 0,
+               "priority": {"low": 0, "normal": 1, "high": 2, "urgent": 3}.get(priority, 1)}
+        if interactive and self.headroom:
+            self.recent[uid] = now
+        if not self.slots or (not self.waiting and self.fits(w, now) and not self._hold_new(rec, now)):
             self.running[pid] = rec
             return "run"
         self.waiting[pid] = rec
         return "wait"
 
+    def _hold(self, rec, now):
+        if not self.headroom or not self.counted(now):
+            return False
+        expected = self.durations.get((rec["uid"], rec["w"]), 0)
+        return fair.hold_last(rec, now, self.slots - self.used(now), self.recent, expected)
+
     def gone(self, pid, now):
-        self.running.pop(pid, None)
+        rec = self.running.pop(pid, None)
+        if rec and self.headroom and not rec["interactive"]:
+            self.durations[rec["uid"], rec["w"]] = now - rec["since"]
         self.waiting.pop(pid, None)
         return self.admit(now)
 
@@ -336,19 +359,65 @@ class Queue:
             rec["since"] = now
             self.running[pid] = rec
 
+    def _compare(self, before, after, reason):
+        self.comparison["decisions"] += 1
+        if before is after:
+            return
+        self.comparison["different"] += 1
+        self.comparison[reason] = self.comparison.get(reason, 0) + 1
+        if self.difference:
+            self.difference(reason, before, after)
+
+    def _hold_new(self, rec, now):
+        if not self._hold(rec, now):
+            return False
+        if self.mode == "report":
+            self._compare(rec, None, "headroom")
+        return self.mode == "on"
+
+    def _next(self, now):
+        running = [self.running[p] for p in self.counted(now)]
+        if self.mode != "on":
+            busy = {}
+            for r in running:
+                busy[r["uid"]] = busy.get(r["uid"], 0) + 1
+            old = min(self.waiting, key=lambda p: (busy.get(self.waiting[p]["uid"], 0), self.waiting[p]["since"], p))
+            if self.mode == "off":
+                return old, False, "order"
+        pid, boost, reason = fair.choose(self.waiting, running, now, self.boosted)
+        if self._hold(self.waiting[pid], now):
+            pid, reason = None, "headroom"
+        if self.mode == "report":
+            before, after = self.waiting[old], self.waiting.get(pid)
+            if not self.fits(before["w"], now):
+                before = None
+            if after and not self.fits(after["w"], now):
+                after = None
+            # Count one comparison per actual grant, or once while a wide head blocks.
+            decision = (old, pid)
+            if before or (after and self._blocked != decision):
+                self._compare(before, after, reason)
+            self._blocked = None if before else decision
+            return old, boost and old == pid, "order"
+        return pid, boost, reason
+
     def admit(self, now):
-        """Waiting checks that get a free slot now: the account with the fewest running checks first, then the
-        oldest. The next one in line is never passed by a narrower one behind it. Returns their pids (the caller
-        resumes them)."""
+        """Charge each grant before picking again, including grants awaiting SIGCONT."""
         out = []
         while self.waiting:
-            busy = {}
-            for p in self.counted(now):
-                busy[self.running[p]["uid"]] = busy.get(self.running[p]["uid"], 0) + 1
-            pid = min(self.waiting, key=lambda p: (busy.get(self.waiting[p]["uid"], 0), self.waiting[p]["since"], p))
-            if not self.fits(self.waiting[pid].get("w", 1), now):
+            if self.counted(now) and self.used(now) >= self.slots:
+                break
+            pid, boost, reason = self._next(now)
+            if pid is None or not self.fits(self.waiting[pid]["w"], now):
                 break
             rec = self.waiting.pop(pid)
+            if boost:
+                self.boosted[rec["uid"]] = now
+            if reason == "plan":
+                for p, r in self.waiting.items():
+                    if (r["uid"] == rec["uid"] and r["w"] == rec["w"] and r["interactive"] == rec["interactive"]
+                            and (r["since"], p) < (rec["since"], pid)):
+                        r["skips"] += 1
             rec["waited"] = now - rec["since"]
             rec["since"] = now
             self.running[pid] = rec
