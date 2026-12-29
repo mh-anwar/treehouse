@@ -108,6 +108,62 @@ class Place(unittest.TestCase):
 
     # ---- where
 
+    def verified(self):
+        w = FakeWorld()
+        for n in w.info:
+            w.info[n]["providers"] = {"claudeAgent": {"at": 990, "ok": True, "models": ["big-model", "m"]}}
+            w.info[n]["billing"] = {"claudeAgent": "subscription"}
+        return w
+
+    def test_choose_a_worker_that_can_run_the_model(self):
+        for i, problem in enumerate(({"models": ["m"]}, {"ok": False}, {"at": 1000 - p.PROVIDER_MAX}, {"at": 99999})):
+            self.state.clear()
+            w = self.verified()
+            w.info["oakbox"]["providers"]["claudeAgent"].update(problem)
+            entry, out = self.go(w, target={"model": "big-model"}, task=str(i))
+            self.assertEqual(entry["to"], "elmbox")
+            self.assertEqual(out["updatedInput"]["target"]["model"], "big-model")
+            self.assertEqual(set(entry["rejected"]), {"oakbox"})
+        w = self.verified()
+        self.state.clear()
+        w.info["oakbox"]["providers"]["claudeAgent"]["models"] = ["m"]
+        self.assertEqual(self.go(w, task="inherited")[0]["to"], "elmbox")
+        self.assertEqual(self.go(w, task="other model", target={"model": "m"})[0]["to"], "oakbox")
+
+    def test_worker_links_and_refusals_recover_without_blocking_other_models(self):
+        w = self.verified()
+        w.info["oakbox"]["router"] = {"claudeAgent": {"refusal_state": {"out": [
+            {"scope": "model", "model": "big-model", "until": 1050, "reason": "private reason"}]}}}
+        entry, _ = self.go(w)
+        self.assertEqual(entry["to"], "elmbox")
+        self.assertNotIn("private reason", json.dumps(entry))
+        self.assertEqual(self.go(w, task="a", target={"model": "m"})[0]["to"], "oakbox")
+        self.assertEqual(self.go(w, task="b", now=1060)[0]["to"], "oakbox")
+        w.info["oakbox"]["env"] = "replaced"
+        w.info["elmbox"]["ts"] = 100
+        self.stays("no compatible worker", w, task="c")
+        self.assertIn("link changed", self.log[-1]["rejected"]["oakbox"])
+        self.assertIn("refreshed", self.log[-1]["rejected"]["elmbox"])
+
+    def test_old_peer_can_inherit_but_cannot_verify_an_explicit_model(self):
+        self.stays("no recent sign-in check", FakeWorld(), target={"model": "big-model"})
+        self.assertEqual(self.go(task="another")[0]["to"], "oakbox")
+
+    def test_router_does_not_substitute_an_incompatible_provider(self):
+        w = self.verified()
+        w.home = tempfile.mkdtemp()
+        w.cfg = {"ROUTER": "1"}
+        for info in w.info.values():
+            info["ready"]["second"] = "claudeAgent"
+            info["billing"]["second"] = "subscription"
+            info["providers"]["second"] = {"at": 990, "ok": True, "models": ["m"]}
+            info["router"] = {sid: {"id": sid, "driver": "claudeAgent", "billing": "subscription",
+                                     "windows": [{"kind": "week", "left": left, "resets_at": 5000}]}
+                              for sid, left in (("second", 1.0), ("claudeAgent", 0.4))}
+        e, out = self.go(w)
+        self.assertEqual(e["to"], "oakbox")
+        self.assertNotIn("providerInstanceId", out["updatedInput"]["target"])
+
     def test_two_starts_on_a_calm_small_machine_go_to_the_idle_big_one(self):
         """The incident this exists for: 8 calm cores took both sessions while 24 sat idle."""
         self.assertEqual([self.go(task=f"job {i}")[0]["to"] for i in range(2)], ["oakbox", "oakbox"])
@@ -283,7 +339,7 @@ class Place(unittest.TestCase):
     # ---- the rewritten call
 
     def test_delegate(self):
-        _, out = self.go(title="Cart", target={"model": "big-model"}, task=f"See {TREE}/src/cart.py and {ROOT}/README.md.")
+        _, out = self.go(self.verified(), title="Cart", target={"model": "big-model"}, task=f"See {TREE}/src/cart.py and {ROOT}/README.md.")
         got = out["updatedInput"]
         self.assertEqual(got["target"], {"model": "big-model", "environmentId": "e-oak", "projectId": "p-oak"})
         self.assertEqual((got["isolation"], got["title"]), ("worktree", "Cart"))
@@ -319,7 +375,7 @@ class Place(unittest.TestCase):
                                                  "options": {"effort": "high"}})          # as it would inherit
         self.assertEqual(got["message"], "Fix the cart")                                 # exact base: nothing to add
         # no strategy: the project's checkout here becomes a worktree at the same commit there
-        got = self.go(tool="t3_thread_launch", message="b", modelSelection={"instanceId": "claudeAgent", "model": "m"})[1]
+        got = self.go(self.verified(), tool="t3_thread_launch", message="b", modelSelection={"instanceId": "claudeAgent", "model": "m"})[1]
         self.assertEqual(got["updatedInput"]["workspaceStrategy"],
                          {"type": "worktree", "baseRef": "origin/main", "startFromOrigin": True})
         self.assertEqual(got["updatedInput"]["modelSelection"]["model"], "m")
@@ -481,6 +537,40 @@ class Place(unittest.TestCase):
         w.info["elmbox"]["back"] = ""
         self.stays("only on this machine", w, task="b")
         self.stays("no origin", FakeWorld(facts=None), task="c")
+
+    def test_same_request_id_does_not_start_a_second_copy_here(self):
+        self.go(clientRequestId="attempt1")
+        entry, out = self.go(clientRequestId="attempt1")
+        self.assertTrue(entry["duplicate"])
+        self.assertEqual(out["permissionDecision"], "deny")
+        self.assertEqual(p.week(self.log, 1010)["starts"], 1)
+        self.assertEqual(len(self.state["sent"]), 1)
+
+    def test_concurrent_hub_requests_reserve_a_remote_start_once(self):
+        w = self.verified()
+        info = w.infos
+        def ask(names):
+            self.go(self.verified(), clientRequestId="same", now=1000.01)
+            return info(names)
+        w.infos = ask
+        entry, out = self.go(w, clientRequestId="same")
+        self.assertTrue(entry["duplicate"])
+        self.assertEqual(out["permissionDecision"], "deny")
+        self.assertEqual(len(self.state["sent"]), 1)
+
+    def test_model_rejection_skips_only_that_model_on_that_worker(self):
+        with tempfile.NamedTemporaryFile("w+") as log:
+            self.call = {"transcript_path": log.name, "tool_use_id": "a"}
+            self.assertEqual(self.go(self.verified())[0]["to"], "oakbox")
+            log.write(json.dumps({"message": {"content": [{"type": "tool_result", "tool_use_id": "a",
+                                                           "is_error": True, "content": "model_unavailable private details"}]}}))
+            log.flush()
+            self.call["tool_use_id"] = "b"
+            self.assertEqual(self.go(self.verified())[0]["to"], "elmbox")
+            self.assertNotIn("bad", self.state)
+            self.assertNotIn("private details", json.dumps(self.state))
+            self.assertEqual(self.go(self.verified(), target={"model": "m"})[0]["to"], "oakbox")
+            self.assertEqual(self.go(self.verified(), task="later", now=2000)[0]["to"], "oakbox")
 
     def test_a_failed_start_runs_here_when_asked_again(self):
         self.assertEqual(self.go(clientRequestId="1")[0]["to"], "oakbox")
@@ -761,9 +851,25 @@ class RouteInfo(unittest.TestCase):
                 {"name": "ANTHROPIC_AUTH_TOKEN", "value": "sekret"}]}, "off": {"driver": "codex", "enabled": False}}}, f)
         self.assertEqual(p.ready_logins(self.home, env={}), {"pool": "claudeAgent"})
         os.makedirs(os.path.join(self.home, ".codex"))
-        open(os.path.join(self.home, ".codex", "auth.json"), "w").close()
+        with open(os.path.join(self.home, ".codex", "auth.json"), "w") as f:
+            self.assertNotIn("codex", p.ready_logins(self.home, env={}))
+            f.write("{}")
         self.assertEqual(p.ready_logins(self.home, env={}), {"pool": "claudeAgent", "codex": "codex"})
         self.assertNotIn("sekret", json.dumps(p.route_info(self.home, git=lambda *a, **k: (1, "", ""))))
+
+    def test_worker_advertises_only_model_ids_and_check_result(self):
+        cache = os.path.join(self.home, ".t3", "caches")
+        os.makedirs(cache)
+        with open(os.path.join(cache, "codex.json"), "w") as f:
+            json.dump({"instanceId": "codex", "driver": "codex", "checkedAt": "2026-12-29T07:22:55.000Z",
+                       "status": "ready", "auth": {"status": "authenticated", "type": "apiKey", "email": "private"},
+                       "message": "private", "models": [{"slug": "m", "name": "private", "aliases": ["alias", "a@b"]}]}, f)
+        bills = {"codex": "subscription"}
+        checks = p.provider_checks(self.home, {"codex": "codex"}, bills)
+        self.assertEqual(bills["codex"], "api_key")
+        self.assertEqual(checks, {"codex": {"ok": True, "models": ["alias", "m"],
+                                            "at": p.sbbalance.iso_time("2026-12-29T07:22:55Z")}})
+        self.assertEqual(p.provider_checks(self.home, {"codex": "claudeAgent"}, {}), {})
 
     def test_caller_thread(self):
         self.assertEqual((p.thread_of_session(self.home, "sess-1"), p.thread_of_session(self.home, "x")), ("t1", ""))

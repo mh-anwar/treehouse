@@ -534,6 +534,24 @@ class ThreadSuccessorProtocol(unittest.TestCase):
             self.assertEqual(prov3, "codex-1")
             self.assertIn(".", mdl3)  # e.g. gpt-5.4 or gpt-6.2-sol, not bare "gpt-5"
 
+    def test_failed_child_keeps_checkout_until_t3_clears_retry(self):
+        with tempfile.TemporaryDirectory() as home, unittest.mock.patch.dict(
+            os.environ, {"T3CODE_HOME": os.path.join(home, ".t3")}
+        ):
+            self._make_db(home, {}, delegates=1)
+            con = sqlite3.connect(sbroutermoves.db_path(home))
+            self.addCleanup(con.close)
+            con.execute("UPDATE orchestration_v2_projection_runs SET status='failed', completed_at=requested_at")
+            for armed in (True, False):
+                child = {"lineage": {"parentThreadId": "th1"}, "worktreePath": "/wt/a",
+                         "limitRecovery": {"autoResume": armed, "resetAt": "2030-01-01T00:00:00Z"}}
+                con.execute("UPDATE orchestration_v2_projection_threads SET payload_json=? WHERE thread_id='child1'",
+                            (json.dumps(child),))
+                con.commit()
+                for checkout in ("/wt/a", "/wt/b", ""):
+                    checks = sbroutermoves.thread_live_checks(home, "th1", "r1", checkout, "p1", now=NOW)
+                    self.assertEqual(checks["live_delegates"], int(armed and checkout != "/wt/b"))
+
     def test_live_delegates_in_same_worktree_pause_move(self):
         with tempfile.TemporaryDirectory() as home:
             old = os.environ.get("T3CODE_HOME")
@@ -616,8 +634,18 @@ class ThreadSuccessorProtocol(unittest.TestCase):
             # T3 limitRecovery armed -> wait_t3_limit_recovery (never spawns duplicate agent!)
             chk_lr = lambda *a, **k: {"ok": True, "same_run": True, "pending_requests": 0, "queued_or_active": 0,
                                       "live_delegates": 0, "limit_recovery_armed": True, "marker_found": False}
-            r_lr = sbroutermoves.move_thread(home, item, rst, NOW, check_fn=chk_lr, active=True, mode="pickup")
-            self.assertEqual(r_lr["action"], "wait_t3_limit_recovery")
+            for mode in ("pickup", "same_thread"):
+                r_lr = sbroutermoves.move_thread(home, item, rst, NOW, check_fn=chk_lr, active=True, mode=mode,
+                                                 t3_exec=lambda *a, **kw: self.fail("T3 already owns the retry"))
+                self.assertEqual(r_lr["action"], "wait_t3_limit_recovery")
+            with tempfile.TemporaryDirectory() as race_home:
+                check = unittest.mock.Mock(side_effect=[{"ok": True, "same_run": True}, chk_lr()])
+                cli = unittest.mock.Mock(return_value=(0, {}, ""))
+                res = sbroutermoves.move_thread(race_home, item, rst, NOW, check_fn=check, active=True,
+                                                mode="same_thread", t3_exec=cli)
+                self.assertFalse(res["sent"])
+                cli.assert_called_once()
+                self.assertEqual(cli.call_args.args[0][:2], ["thread", "configure"])
             # Timeout with NO marker appearing on next tick -> marks uncertain_manual and stops retrying!
             chk_ok = lambda *a, **k: {"ok": True, "same_run": True, "pending_requests": 0, "queued_or_active": 0,
                                       "live_delegates": 0, "limit_recovery_armed": False, "marker_found": False}
