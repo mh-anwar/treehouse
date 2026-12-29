@@ -55,7 +55,6 @@ class FakeT3:
             CREATE TABLE orchestration_v2_projection_subagents (subagent_id TEXT PRIMARY KEY, thread_id TEXT, child_thread_id TEXT, origin TEXT,
                 status TEXT, completed_at TEXT, updated_at TEXT, payload_json TEXT);
             CREATE TABLE orchestration_v2_projection_runtime_requests (thread_id TEXT, status TEXT, resolved_at TEXT);
-            CREATE TABLE orchestration_v2_projection_messages (message_id TEXT, thread_id TEXT, payload_json TEXT, search_text TEXT);
         """)
         self.thread("parent")
 
@@ -121,15 +120,7 @@ class FakeT3:
                 old = json.loads(self.one("SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ?", tid)[0])
                 rec = old.get("limitRecovery")
                 self.edit(tid, settledOverride="settled", limitRecovery={**rec, "autoResume": False} if rec else None)
-            if args[1] == "unsettle":
-                self.edit(tid, settledOverride="active")
-            if args[1] == "send":
-                self.sql("INSERT INTO orchestration_v2_projection_messages VALUES ('m',?,'{}',?)", tid, args[3])
-                self.run(tid, "running", NOW + 5 * H, n=2)
         return 0, {}, ""
-
-    def sent(self):
-        return [a for a in self.calls if a[1] == "send"]
 
 
 class Base(unittest.TestCase):
@@ -227,7 +218,7 @@ class CallingOff(Base):
         off = self.machine()
         off.delegate("child", armed=None)
         self.assertEqual(sbpause.overview(off.home, NOW)["restarts"], [])
-        self.assertIn("box paused resume child", sbpause.overview_text(sbpause.overview(off.home, NOW), NOW))
+        self.assertIn("A message in its thread goes on with it: child", sbpause.overview_text(sbpause.overview(off.home, NOW), NOW))
 
     def test_too_late_is_said(self):
         m = self.machine()
@@ -333,57 +324,13 @@ class NotStarted(Base):
         self.assertEqual(sbpause.start_note(m.home, "somebody-else", "codex", "", NOW), "")
 
 
-class GoingOn(Base):
-    def test_a_timeout_is_never_repeated(self):
-        m = self.machine()
-        m.delegate("child", armed=False)
-        sbpause.want(m.home, "child", NOW)
-        late, tries = NOW + 4 * H + 60, []
-
-        def slow(a, timeout=0):
-            if a[1] == "show":
-                return 0, {}, ""
-            tries.append(a)
-            return -1, {}, "TimeoutExpired"
-        self.assertEqual(sbpause.resume_due(m.home, late, slow), [("child", "unsure")])
-        self.assertEqual(sbpause.resume_due(m.home, late + 60, slow), [])
-        self.assertEqual(len(tries), 1)
-        self.assertEqual(sbpause.want(m.home, "child", late + 90)["state"], "unsure")
-
-    def test_what_t3_restarts_is_left_to_t3(self):
-        m = self.machine()
-        m.delegate("child")
-        self.assertEqual(sbpause.want(m.home, "child", NOW)["state"], "t3")
-        self.assertEqual(sbpause.resume_due(m.home, NOW + 5 * H, m.t3), [])
-        self.assertEqual(m.sent(), [])
-
-    def test_work_that_was_taken_over_meanwhile_does_not_go_on(self):
-        m = self.machine()
-        m.delegate("child", armed=False)
-        sbpause.want(m.home, "child", NOW)
-        m.cancel_call("task-child", NOW + 60)
-        self.assertEqual(sbpause.resume_due(m.home, NOW + 5 * H, m.t3), [("child", "off")])
-        self.assertEqual(m.sent(), [])
-        self.assertIn("Asked to go on, but it didn't", sbpause.overview_text(sbpause.overview(m.home, NOW + 5 * H), NOW + 5 * H))
-
-    def test_after_an_unconfirmed_reset_one_goes_first(self):
-        m = self.machine()
-        for n in ("a", "b"):
-            m.delegate(n, armed=False)
-            sbpause.want(m.home, n, NOW)
-        late = NOW + 4 * H + 60
-        self.assertEqual(len(sbpause.resume_due(m.home, late, m.t3)), 1)
-        self.assertEqual(sbpause.resume_due(m.home, late + 60, m.t3), [])
-        m.sql("UPDATE orchestration_v2_projection_runs SET status = 'completed' WHERE run_id = 'a:r2'")
-        self.assertEqual(sbpause.resume_due(m.home, late + H, m.t3), [("b", "sent")])
-
-
 class SharedAllowance(Base):
     """Two machines on allowance A, one on B. A is used up, B is full, two reset notices come at once, one machine is offline."""
 
     def test_one_resume_and_no_start_where_there_is_no_room(self):
         birch, oak, elm = self.machine(account="A"), self.machine(account="A"), self.machine(account="B")
         full = {"elm": True}
+        sbpause.refresh(birch.home, NOW - 2 * H)      # treehouse knew the account before the limit
         birch.delegate("work", armed=False)
 
         # What birch knows reaches oak the way placement reads it; elm has another account.
@@ -402,37 +349,19 @@ class SharedAllowance(Base):
         full["elm"] = False
         self.assertEqual(places(NOW), ["elm"])
 
-        sbpause.want(birch.home, "work", NOW)
-        self.assertEqual(sbpause.resume_due(birch.home, NOW + H, birch.t3), [], "not before the reset")
-        late = NOW + 4 * H + 60
-        self.assertEqual(sbpause.resume_due(birch.home, late, birch.t3, room=lambda: False), [], "no free place, no start")
-        self.assertEqual(birch.calls, [])
-
-        # oak is offline: nothing is asked of it. Both notices reach birch in the same moment.
-        gate, got, sends = threading.Barrier(2), [], []
+        # oak is offline: nothing is asked of it. Two reset notices reach birch in the same moment. Going on is T3's business, or
+        # a message's: treehouse sends nothing, so it can't send anything twice.
+        late, gate = NOW + 4 * H + 60, threading.Barrier(2)
 
         def notice():
             gate.wait()
-            got.extend(sbpause.resume_due(birch.home, late, slow))
-
-        def slow(args, timeout=30):     # T3 takes a moment: the other notice looks while nothing is written yet
-            if args[1] != "send":
-                return 0, {}, ""
-            sends.append(args)
-            time.sleep(0.4)
-            return birch.t3(args, timeout)
+            sbpause.sweep(birch.home, late, birch.t3)
         ts = [threading.Thread(target=notice) for _ in range(2)]
         for t in ts:
             t.start()
         for t in ts:
             t.join()
-        self.assertEqual(len(sends), 1)
-        self.assertEqual([s for _, s in got if s == "sent"], ["sent"] * len(got))
-        self.assertIn(sbpause._marker("work:work:r1"), birch.sent()[0][3])
-        for later in (late + 60, late + H):
-            sbpause.sweep(birch.home, later, birch.t3)
-        self.assertEqual(len(birch.sent()), 1, "a late notice changes nothing")
-        self.assertEqual((oak.calls, elm.calls), ([], []))
+        self.assertEqual((birch.calls, oak.calls, elm.calls), ([], [], []))
         self.assertEqual(places(late), ["birch", "oak", "elm"], "after the reset everybody looks again")
 
 
@@ -456,6 +385,7 @@ class Far:
             self.during()
         opt = dict(a[2:].split("=", 1) for a in args if a.startswith("--") and "=" in a)
         a = argparse.Namespace(op=op, id=args[0], automatic="--automatic" in args, run=opt.get("run", ""), request=opt.get("request", ""))
+        a.run, a.request = opt.get("run"), opt.get("request")
         r = sbpause.command(self.m.home, a, None, NOW, self.m.t3)
         return None if r["state"] == "unavailable" else r
 
@@ -513,15 +443,39 @@ class OnAnotherMachine(Base):
         self.sweep()
         self.assertEqual(self.oak.calls, [])
 
+    def by_hand(self):
+        a = argparse.Namespace(op="cancel", id="task-far", automatic=False, run=None, request=None)
+        return sbpause.command(self.here.home, a, self.far, NOW, self.here.t3)
+
+    def test_by_hand_it_is_bound_to_the_same_run_and_request(self):
+        self.assertEqual(self.by_hand()["state"], "off")
+        self.assertEqual(self.oak.calls, [["thread", "settle", "far-1"]])
+        n = len(self.far.asked)
+        self.sweep()
+        self.assertEqual(len(self.far.asked), n)
+
+    def test_by_hand_newer_work_there_stays(self):
+        self.oak.run("far-1", at=NOW - 60, n=2, reset=NOW + H)          # somebody wrote there, and that turn hit the limit too
+        self.oak.edit("far-1", limitRecovery={"runId": "far-1:r2", "resetAt": iso(NOW + H), "autoResume": True, "requestId": "command:web:1"})
+        self.assertEqual(self.by_hand()["state"], "changed")
+        self.assertEqual(self.oak.calls, [])
+
+    def test_by_hand_a_retry_somebody_asked_for_stays(self):
+        self.oak.restart("far-1", NOW - 60, status="failed", by="command:web:1", reset=NOW + H)
+        self.assertEqual(self.by_hand()["state"], "asked-for")
+        self.assertEqual(self.oak.calls, [])
+
+    def test_by_hand_what_changes_in_between_stays(self):
+        for change in (lambda m: m.run("far-1", at=NOW - 5, n=2, reset=NOW + H),
+                       lambda m: m.edit("far-1", limitRecovery={"runId": "far-1:r1", "resetAt": iso(NOW + 4 * H), "autoResume": True, "requestId": "command:1"})):
+            self.setUp()
+            self.far.during = lambda: change(self.oak)
+            self.assertEqual(self.by_hand()["state"], "changed")
+            self.assertEqual(self.oak.calls, [])
+
     def test_a_request_somebody_made_there_stays(self):
         self.cancelled()
         self.far.during = lambda: self.oak.edit("far-1", limitRecovery={"runId": "far-1:r1", "resetAt": iso(NOW + 4 * H), "autoResume": True, "requestId": "command:web:1"})
-        self.sweep()
-        self.assertEqual(self.oak.calls, [])
-
-    def test_a_resume_asked_for_there_stays(self):
-        self.cancelled()
-        sbpause.want(self.oak.home, "far-1", NOW - 90)
         self.sweep()
         self.assertEqual(self.oak.calls, [])
 
@@ -559,38 +513,28 @@ class NothingByAGuess(Base):
         self.assertEqual(sbpause.sweep(m.home, NOW, t3=t3)["off"], ["a"])
         self.assertEqual(m.calls, [["thread", "settle", "a"]])
 
-    def test_a_settle_that_hit_something_newer_is_taken_back(self):
-        for name, newer, state in (("a run", lambda m: m.run("child", "running", NOW, n=2), "started"),
-                                   ("a request", lambda m: m.edit("child", limitRecovery={"runId": "child:r1", "resetAt": iso(NOW + 4 * H), "autoResume": True,
-                                                                                         "requestId": "command:web:1"}), "wanted"),
-                                   ("a resume", lambda m: sbpause.want(m.home, "child", NOW + 1), "wanted")):
+    def test_a_settle_that_hit_something_newer_is_reported_and_left(self):
+        """Whether the other one wanted it to run or to stop can't be known, so nothing is undone and nothing is sent."""
+        for name, newer in (("a run", lambda m: m.run("child", "running", NOW, n=2)),
+                            ("a failed run with a restart somebody asked for", lambda m: (m.run("child", at=NOW, n=2, reset=NOW + H), m.edit("child", limitRecovery={
+                                "runId": "child:r2", "resetAt": iso(NOW + H), "autoResume": True, "requestId": "command:web:1"}))),
+                            ("a restart switched off", lambda m: m.edit("child", limitRecovery={"runId": "child:r1", "resetAt": iso(NOW + 4 * H), "autoResume": False,
+                                                                                              "requestId": "command:web:2"})),
+                            ("a waiting message", lambda m: m.run("child", "queued", NOW, n=2))):
             with self.subTest(name):
                 m = self.machine()
                 m.delegate("child")
 
                 def t3(args, timeout=30):
-                    if args[1] == "settle":
-                        newer(m)
+                    newer(m)
                     return m.t3(args, timeout)
-                self.assertEqual(sbpause.call_off(m.home, "child", NOW, t3=t3)["state"], state)
-                self.assertEqual([c[1] for c in m.calls], ["settle", "unsettle"])
-                self.assertEqual(sbpause.read_state(m.home)["work"]["child:child:r1"]["state"], state)
-
-    def test_a_settle_whose_process_died_is_finished_later(self):
-        m = self.machine()
-        m.delegate("child")
-
-        class Died(BaseException):
-            pass
-
-        def t3(args, timeout=30):
-            m.run("child", "running", NOW, n=2)
-            m.t3(args, timeout)
-            raise Died
-        with self.assertRaises(Died):
-            sbpause.call_off(m.home, "child", NOW, t3=t3)
-        sbpause.sweep(m.home, NOW + 600, t3=m.t3)
-        self.assertEqual([c[1] for c in m.calls], ["settle", "unsettle"])
+                r = sbpause.call_off(m.home, "child", NOW, t3=t3)
+                self.assertEqual((r["ok"], r["state"]), (False, "conflict"))
+                sbpause.sweep(m.home, NOW + 600, t3=m.t3)
+                self.assertEqual([c[1] for c in m.calls], ["settle"])
+                d = sbpause.overview(m.home, NOW + 600)
+                self.assertEqual([w["thread"] for w in d["conflicts"]], ["child"])
+                self.assertIn("If the work is still wanted, write there: child", sbpause.overview_text(d, NOW + 600))
 
     def test_a_pending_question_is_left_alone(self):
         m = self.machine()
@@ -657,101 +601,45 @@ class NothingByAGuess(Base):
         self.assertEqual(m.calls, [])
         self.assertEqual(ask(m, "child:r1", "limit-arm:x"), "off")
 
+    def test_t3s_rule_for_the_latest_run(self):
+        """Waiting turns, and cancelled ones that never started, aren't the latest run; the one that ended last is."""
+        for name, later in (("cancelled before it started", lambda m: m.run("child", "cancelled", NOW - 60, n=2)),
+                            ("ended before", lambda m: m.run("child", "completed", NOW - 2 * H, n=2))):
+            with self.subTest(name):
+                m = self.machine()
+                m.delegate("child")
+                later(m)
+                self.assertEqual([w["run"] for w in sbpause.overview(m.home, NOW)["restarts"]], ["child:r1"])
+                m.cancel_call("task-child", NOW - 30)
+                self.assertEqual(self.sweep(m)["off"], ["child"])
+        m = self.machine()
+        m.delegate("child")
+        m.run("child", "queued", NOW - 60, n=2)
+        m.cancel_call("task-child", NOW - 30)
+        self.sweep(m)
+        self.assertEqual(sbpause.call_off(m.home, "child", NOW, t3=m.t3)["state"], "queued")
+        self.assertEqual(m.calls, [], "somebody's message waits there")
+        self.assertTrue(sbpause.overview(m.home, NOW)["restarts"][0]["queued"])
+
+    def test_after_a_change_of_provider_t3_restarts_nothing(self):
+        m = self.machine()
+        m.delegate("child")
+        m.edit("child", providerInstanceId="codex", modelSelection={"instanceId": "codex", "model": "gpt-6.3-astra"})
+        d = sbpause.overview(m.home, NOW)
+        self.assertEqual((d["restarts"], [w["thread"] for w in d["stopped"]]), ([], ["child"]))
+        self.assertIn("uses another provider now, so T3 won't restart it", sbpause.overview_text(d, NOW))
+        self.assertEqual(sbpause.start_note(m.home, "parent", "", "", NOW), "")
+        m.edit("child", providerInstanceId="claudeAgent", modelSelection={"instanceId": "claudeAgent", "model": "claude-sonnet-5-5"})
+        self.assertEqual(len(sbpause.overview(m.home, NOW)["restarts"]), 1, "another model of the same provider is restarted")
+
     def test_an_id_has_to_be_whole(self):
         m = self.machine()
         m.delegate("child-1234567")
-        a = argparse.Namespace(op="cancel", id="child-12345", automatic=False, run="", request="")
+        a = argparse.Namespace(op="cancel", id="child-12345", automatic=False, run=None, request=None)
         self.assertEqual(sbpause.command(m.home, a, None, NOW, m.t3)["state"], "unknown")
         self.assertEqual(m.calls, [])
         a.id = "task-child-1234567"
         self.assertTrue(sbpause.command(m.home, a, None, NOW, m.t3)["ok"])
-
-
-class AWishToGoOnWins(Base):
-    def test_archived_parent_and_failed_pickup_dont_drop_it(self):
-        m = self.machine()
-        m.delegate("child", armed=False)
-        m.thread("parent", archived=iso(NOW))
-        sbroutermoves.append_journal(m.home, {"key": "child:child:r1", "state": "done", "new_thread_id": "new"})
-        m.thread("new")
-        m.run("new", at=NOW - 10)
-        sbpause.want(m.home, "child", NOW)
-        self.assertEqual(sbpause.resume_due(m.home, NOW + 5 * H, m.t3), [("child", "sent")])
-
-    def test_newer_than_the_cancellation(self):
-        m = self.machine()
-        m.delegate("child", armed=False)
-        m.cancel_call("task-child", NOW - 60)
-        sbpause.want(m.home, "child", NOW)
-        self.assertEqual(sbpause.resume_due(m.home, NOW + 5 * H, m.t3), [("child", "sent")])
-        m = self.machine()
-        m.delegate("child")
-        m.cancel_call("task-child", NOW - 60)
-        sbpause.want(m.home, "child", NOW)
-        self.assertEqual(sbpause.sweep(m.home, NOW + 1, t3=m.t3)["off"], [])
-        self.assertEqual(m.calls, [])
-
-    def late(self, m, change):
-        """A T3 where something happens between the claim and the send."""
-        def t3(args, timeout=30):
-            if args[1] == "show":
-                change()
-                return 0, {}, ""
-            return m.t3(args, timeout)
-        return t3
-
-    def test_t3_or_a_person_was_faster(self):
-        for change in (lambda m: m.edit("child", limitRecovery={"runId": "child:r1", "resetAt": iso(NOW + 5 * H), "autoResume": True, "requestId": "command:1"}),
-                       lambda m: m.run("child", "running", NOW + 4 * H, n=2),
-                       lambda m: m.sql("INSERT INTO orchestration_v2_projection_runtime_requests VALUES ('child', 'pending', NULL)")):
-            m = self.machine()
-            m.delegate("child", armed=False)
-            sbpause.want(m.home, "child", NOW)
-            sbpause.resume_due(m.home, NOW + 4 * H + 60, self.late(m, lambda: change(m)))
-            self.assertEqual(m.sent(), [])
-
-    def test_an_unclear_error_is_never_repeated(self):
-        m, tries = self.machine(), []
-        m.delegate("child", armed=False)
-        sbpause.want(m.home, "child", NOW)
-
-        def t3(args, timeout=30):
-            if args[1] == "send":
-                tries.append(args)
-                return 1, {}, "socket hang up"
-            return 0, {}, ""
-        self.assertEqual(sbpause.resume_due(m.home, NOW + 5 * H, t3), [("child", "unsure")])
-        for i in range(3):
-            sbpause.resume_due(m.home, NOW + 6 * H + i, t3)
-        self.assertEqual(len(tries), 1)
-
-    def test_t3_asleep_loses_nothing(self):
-        m = self.machine()
-        m.delegate("child", armed=False)
-        sbpause.want(m.home, "child", NOW)
-        self.assertEqual(sbpause.resume_due(m.home, NOW + 5 * H, lambda a, timeout=0: (1, {}, "no server")), [])
-        self.assertEqual(sbpause.resume_due(m.home, NOW + 5 * H, m.t3), [("child", "sent")])
-
-    def test_cancelling_while_it_is_being_sent_is_said_honestly(self):
-        m, got = self.machine(), []
-        m.delegate("child", armed=False)
-        sbpause.want(m.home, "child", NOW)
-
-        def t3(args, timeout=30):
-            if args[1] == "send":
-                got.append(sbpause.call_off(m.home, "child", NOW + 5 * H, t3=m.t3))
-            return m.t3(args, timeout)
-        sbpause.resume_due(m.home, NOW + 5 * H, t3)
-        self.assertEqual((got[0]["ok"], got[0]["state"]), (False, "sending"))
-
-    def test_another_models_success_doesnt_release_them_all(self):
-        m = self.machine()
-        for n in ("a", "b", "c"):
-            m.delegate(n, armed=False)
-            sbpause.want(m.home, n, NOW)
-        m.thread("t2")
-        m.run("t2", "completed", NOW + H, model="claude-sonnet-5-5")
-        self.assertEqual(len(sbpause.resume_due(m.home, NOW + 4 * H + 60, m.t3)), 1)
 
 
 class CouldntLook(Base):
@@ -783,13 +671,6 @@ class CouldntLook(Base):
         self.assertTrue(sbpause.sweep(m.home, NOW + 60, t3=m.t3)["unavailable"])
         self.assertEqual(len(sbpause.refresh(m.home, NOW + 60)), 1)
 
-    def test_a_clock_jump_forgets_no_open_work(self):
-        m = self.machine()
-        m.delegate("child", armed=False)
-        sbpause.want(m.home, "child", NOW)
-        sbpause.sweep(m.home, NOW + 10 * 86400, t3=m.t3, room=lambda: False)
-        self.assertEqual(sbpause.read_state(m.home)["work"]["child:child:r1"]["state"], "wanted")
-
     def test_a_damaged_state_file_is_put_aside(self):
         m = self.machine()
         path = os.path.join(m.home, sbpause.STATE_REL)
@@ -812,6 +693,40 @@ class Readings(Base):
         m.run("t", "completed", NOW - 60)
         self.assertEqual(self.used(m, NOW - 600), [])
         self.assertEqual([p["at"] for p in self.used(m, NOW - 30)], [NOW - 30], "stamped with when it was read")
+
+    def account(self, m, uuid):
+        with open(os.path.join(m.home, ".claude.json"), "w") as f:
+            json.dump({"oauthAccount": {"accountUuid": uuid}}, f)
+
+    def test_a_limit_stays_with_its_account(self):
+        m = self.machine(account="ada")
+        sbpause.refresh(m.home, NOW - 2 * H)
+        m.delegate("child")
+        ada = sbpause.export(m.home, NOW)[0]["allowance"]
+        self.assertEqual(ada, sbpause.allowance(m.home, "claudeAgent"))
+        self.assertIsNotNone(sbpause.paused(m.home, "claudeAgent", "", NOW))
+        self.account(m, "bob")
+        self.assertIsNone(sbpause.paused(m.home, "claudeAgent", "", NOW + 1), "also within the seconds the last look is good for")
+        self.assertEqual(sbpause.export(m.home, NOW + 1), [])
+        self.assertEqual(self.used(m, NOW - 60, NOW + 2), [], "a reading of the old account")
+        m.delegate("second", at=NOW + 60)
+        bob = sbpause.export(m.home, NOW + 120)
+        self.assertEqual(len(bob), 1)
+        self.assertNotIn(bob[0]["allowance"], ("", ada))
+
+    def test_a_limit_from_before_treehouse_knew_the_account_has_no_owner(self):
+        m = self.machine(account="ada")
+        m.delegate("child")
+        self.assertEqual([p["allowance"] for p in sbpause.export(m.home, NOW)], [""])
+        self.assertIsNotNone(sbpause.paused(m.home, "claudeAgent", "", NOW), "here it still counts")
+
+    def test_a_changed_account_counts_even_when_t3_cant_be_read(self):
+        m = self.machine(account="ada")
+        m.delegate("child")
+        sbpause.refresh(m.home, NOW)
+        self.account(m, "bob")
+        os.rename(m.path, m.path + ".away")
+        self.assertIsNone(sbpause.paused(m.home, "claudeAgent", "", NOW + 60))
 
     def test_rows_from_elsewhere_can_be_anything(self):
         good = {"sign_in": sbpause._hash("sign-in", "s"), "scope": "account", "until": NOW + H, "at": NOW}
@@ -879,16 +794,20 @@ class TimeBudget(Base):
             done += r["off"]
         self.assertEqual(sorted(done), [f"c{i:03d}" for i in range(6)])
 
-    def test_a_t3_that_hangs_ends_the_pass_and_everybody_gets_a_turn(self):
-        m, tried = self.crowd(4), []
+    def test_one_that_never_works_keeps_nobody_waiting(self):
+        m, clock = self.crowd(3), [0.0]
 
         def t3(args, timeout=30):
-            tried.append(args[2])
-            return -1, {}, "TimeoutExpired"
-        for i in range(4):
-            r = sbpause.sweep(m.home, NOW + i, t3=t3)
-            self.assertEqual(r["left"], 3)
-        self.assertEqual(sorted(tried), ["c000", "c001", "c002", "c003"])
+            if args[2] == "c000":
+                clock[0] += 30
+                return -1, {}, "TimeoutExpired"
+            return m.t3(args, timeout)
+        self.assertEqual(sbpause.sweep(m.home, NOW, t3=t3, tick=lambda: clock[0])["off"], ["c001", "c002"])
+        for tight in (1, 2):         # with time for one only, the others go before it the next time
+            m, clock = self.crowd(2), [0.0]
+            sbpause.sweep(m.home, NOW, t3=t3, budget=20, tick=lambda: clock[0])
+            clock[0] = 0.0
+            self.assertEqual(sbpause.sweep(m.home, NOW + tight, t3=t3, budget=20, tick=lambda: clock[0])["off"], ["c001"])
 
 
 class T3StaysUntouched(Base):
@@ -901,7 +820,7 @@ class T3StaysUntouched(Base):
         m.delegate("child")
         with unittest.mock.patch("sqlite3.connect", connect):
             sbpause.overview(m.home, NOW)
-            sbpause.Look(m.home, NOW, "child").told("x")
+            sbpause.Look(m.home, NOW, "child")
         self.assertTrue(seen)
         self.assertEqual([p for p in seen if not p.endswith("?mode=ro")], [])
 

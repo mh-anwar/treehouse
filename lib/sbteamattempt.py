@@ -6,6 +6,7 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 import time
 
 import sbteamplan
@@ -21,6 +22,9 @@ LEASE = 900
 
 
 def current(k, stage="build"):
+    if "_history" in k and isinstance(stage, str):
+        history = k["_history"].get(stage)
+        return history[-1] if history else None
     return next((a for a in reversed(k.get("attempts", ())) if a["stage"] == stage), None)
 
 
@@ -58,11 +62,28 @@ def _task(state, e):
     return state["tasks"].get(e["task"]) if _number(e.get("task")) else None
 
 
+def _account(who):
+    return (who or "").partition("/")[0]
+
+
+def _coordinator(k, who):
+    return _account(who) in (_account(k["by"]), _account(k["owner"]), k.get("coordinator"))
+
+
 def _authorized(k, a, who):
-    return who in (k["by"], k["owner"], a["who"])
+    return _coordinator(k, who) or _account(who) == _account(a["who"])
+
+
+def _unblock(k):
+    if k["state"] == "blocked":
+        k["state"] = "claimed" if k["owner"] else "open"
+        k.pop("note", None)
 
 
 def _generation(k, stage, gen):
+    if "_history" in k and isinstance(stage, str):
+        history = k["_history"].get(stage, ())
+        return history[gen - 1] if _number(gen) and gen <= len(history) else None
     return next((a for a in k.get("attempts", ()) if a["stage"] == stage and a["gen"] == gen), None)
 
 
@@ -87,7 +108,7 @@ def _validate(k, e):
     a = current(k, stage)
     if e.get("late"):
         old = _generation(k, stage, gen)
-        if not old or old["state"] != "superseded" or old["who"] != who or not commit:
+        if not old or not _authorized(k, old, who) or not commit:
             return "That result does not belong to a replaced worker."
         return
     if k["state"] == "done":
@@ -100,14 +121,13 @@ def _validate(k, e):
         if op == "takeover":
             if not a or not _authorized(k, a, who):
                 return "Only the worker, task owner or task creator can take over."
-            if a["state"] == "accepted":
-                return "This result was already accepted."
-            if e.get("child") in ("running", "unknown") or (
+            if a["state"] in ("published", "accepted"):
+                if _inputs_match(k, a):
+                    return "This result was already published. Check it before replacing it."
+            elif e.get("child") in ("running", "unknown") or (
                     a["state"] != "failed" and e.get("child") not in ("failed", "not-started")):
                 return "Check the worker first. A missed update does not prove it stopped."
-            if a["state"] == "published":
-                return "Verify the published result first."
-        if stage == "build" and not a and k["owner"] and k["owner"] != who:
+        if stage == "build" and not a and k["owner"] and not _coordinator(k, who):
             return "Ask the task owner to start the build."
         role = ROLES[STAGES.index(stage)]
         if not _matches(LABEL, e.get("worker", who)) or e.get("role", role) != role:
@@ -120,8 +140,8 @@ def _validate(k, e):
     else:
         if not a or a["gen"] != gen or e.get("launch", a["launch"]) != a["launch"]:
             return "This generation is no longer current."
-        if who != a["who"] and not (op in ("fail", "uncertain", "accept", "publish")
-                                    and _authorized(k, a, who)):
+        if _account(who) != _account(a["who"]) and not (op in ("fail", "uncertain", "accept", "publish")
+                                                        and _coordinator(k, who)):
             return "Only the current worker can do that."
         if op in ("publish", "accept") and not _inputs_match(k, a):
             return "The input revisions changed. Start a fresh review or integration."
@@ -135,9 +155,12 @@ def _validate(k, e):
             return "This attempt has ended."
         if op == "publish" and a.get("rejected") and commit == a["commit"]:
             return "Start a new generation for the correction."
+        if op == "publish" and stage == "build" and commit == a["base"]:
+            return "The base commit is not a build result."
         if op == "publish" and not commit:
             return "Name the published commit."
-    if op == "fail" and who != a["who"] and e.get("child") not in ("failed", "not-started"):
+    if (op == "fail" and a["state"] != "published" and _account(who) != _account(a["who"])
+            and e.get("child") not in ("failed", "not-started")):
         return "Confirm that the worker failed or never started."
     if op == "fail" and e.get("child") in ("unknown", "running"):
         return "Keep the claim until the worker has stopped."
@@ -151,22 +174,23 @@ def _apply(k, e):
     a = current(k, stage)
     if e.get("late"):
         old = _generation(k, stage, e["gen"])
-        late = old.setdefault("late", [])
-        if e["commit"] not in late:
-            late.append(e["commit"])
+        old.setdefault("late", []).append(e["commit"])
         return
     if op in ("start", "takeover"):
         if a:
+            _unblock(k)
             a["state"] = "superseded"
         worker = e.get("worker", _who(e))
         if stage == "build" and (not k["owner"] or (a and k["owner"] == a["who"])):
             k.update(owner=worker, state="claimed")
         a = dict(stage=stage, role=e.get("role", ROLES[STAGES.index(stage)]), gen=e["gen"], who=worker,
                  launch=e["launch"], base=e["base"], out=e["out"], inputs=e.get("inputs", {}),
-                 started=ts, commit="", start_id=e["id"])
+                 started=ts, commit="", start_id=e["id"], caller=e["by"])
         if stage in ("review", "integrate"):
             a["generations"] = _generations(k)
         k.setdefault("attempts", []).append(a)
+        # Generations are consecutive within each stage. Index them only while replaying.
+        k.setdefault("_history", {}).setdefault(stage, []).append(a)
     if op == "fail" and a["state"] == "published":
         a["rejected"] = True
     if op == "publish":
@@ -174,11 +198,16 @@ def _apply(k, e):
         if _matches(LAUNCH, e.get("recovered_launch")):
             a["recovered_launch"] = e["recovered_launch"]
             a["recovered_id"] = e["id"]
+            a["recovered_caller"] = e["by"]
+            a["recovered_worker"] = e.get("recovered_worker", _who(e))
+            a["recovered_base"] = e.get("recovered_base", a["base"])
     if op in ("start", "takeover", "renew"):
         a.update(state="running", until=ts + e.get("ttl", LEASE))
     else:
         a["state"] = {"publish": "published", "fail": "failed", "uncertain": "uncertain", "accept": "accepted"}[op]
     if e.get("commit"):
+        if a["commit"] and a["commit"] != e["commit"] and a["commit"] != a["base"]:
+            a.setdefault("late", []).append(a["commit"])
         a["commit"] = e["commit"]
     a.update(last=ts, event=e["id"])
     k["last"] = ts
@@ -187,14 +216,17 @@ def _apply(k, e):
 def expire(state, now):
     """Expiry is a view of the board, never a new claim."""
     for k in state["tasks"].values():
+        k.pop("_history", None)
         for a in k.get("attempts", ()):
+            if "late" in a:
+                a["late"] = list(dict.fromkeys(a["late"]))
             if a["state"] == "running" and a["until"] <= now:
                 a["state"] = "uncertain"
 
 
 def fold(state, ev):
     t = ev.get("type")
-    if t not in TYPES or not _timestamp(ev.get("ts")) or not _number(ev.get("id")):
+    if t not in TYPES or "id" not in ev or not _timestamp(ev.get("ts")):
         return
     k = _task(state, ev)
     if t == "attempt":
@@ -229,15 +261,15 @@ def check(state, ev):
                     return reason
             elif state.get("freeze") or _dependencies(state, k):
                 return "New work is paused or the task still has unmet dependencies."
-            if k["state"] == "blocked":
+            if k["state"] == "blocked" and ev["op"] != "takeover":
                 return "Resolve the blocker before starting."
             for stage, rev in ev.get("inputs", {}).items():
                 if published(k, stage) != rev:
                     return "The inputs changed. Read the board again."
         return
     if t in ("claim", "done", "release") and k and k.get("attempts"):
-        worker = any(a["who"] == _who(ev) for a in k["attempts"])
-        if t in ("done", "release") and (current(k) or "gen" in ev or worker and k["owner"] != _who(ev)):
+        if t in ("done", "release") and (current(k) or "gen" in ev or (
+                k["owner"] != _who(ev) and any(a["who"] == _who(ev) for a in k["attempts"]))):
             return "This task has managed work. Report the result with its stage and generation."
         if t == "claim" and current(k) and k["owner"] != _who(ev):
             return "This build has a worker. Check its attempt before taking over."
@@ -257,20 +289,27 @@ def _git(repo, *args):
     return p.returncode, p.stdout.strip()
 
 
-def _probe(repo, a, commit=""):
-    """A reachable commit, an absent result, or an error. Never treat a broken repository as empty."""
-    ref = "refs/heads/" + a["out"]
+def _exists(repo, ref):
     status, _ = _git(repo, "show-ref", "--exists", ref)
     if status not in (0, 2):
         raise ValueError("The team repository is unavailable. Check it before retrying.")
-    tip = ""
-    if not status:
+    return status == 0
+
+
+def _probe(repo, a, commit="", tips=None):
+    """A branch tip wins over a checkpoint. Only search other refs if the branch has no result."""
+    ref = "refs/heads/" + a["out"]
+    tip = tips.get(a["out"], "") if tips is not None else ""
+    if tips is None and _exists(repo, ref):
         code, raw = _git(repo, "show-ref", "--verify", "--hash", "--", ref)
         tip = raw.decode("ascii", "replace")
         if code or not _matches(REVS, tip) or _git(repo, "cat-file", "-t", tip) != (0, b"commit"):
             raise ValueError("Check the output branch before retrying.")
+    base = a["base"] if a["stage"] == "build" else ""
+    if tip and tip != base:
+        return tip
     for candidate in dict.fromkeys((commit, a.get("commit"))):
-        if not candidate or candidate == tip or (a.get("rejected") and candidate == a["commit"]):
+        if not candidate or candidate == base or (a.get("rejected") and candidate == a["commit"]):
             continue
         status, kind = _git(repo, "cat-file", "-t", candidate)
         if status == 0 and kind == b"commit":
@@ -280,7 +319,7 @@ def _probe(repo, a, commit=""):
                 raise ValueError("The team repository could not confirm the commit.")
             if refs:
                 return candidate
-    return tip
+    return ""
 
 
 def _launch(state, k, e, repo):
@@ -291,24 +330,35 @@ def _launch(state, k, e, repo):
     for task in state["tasks"].values():
         for old in task.get("attempts", ()):
             if e["launch"] in (old["launch"], old.get("recovered_launch")):
-                if task is k and old["stage"] == stage:
-                    return old["start_id"] if e["launch"] == old["launch"] else old["recovered_id"]
-                raise ValueError("That launch id belongs to another task or stage.")
+                recovered = e["launch"] != old["launch"]
+                prefix = "recovered_" if recovered else ""
+                worker = old["recovered_worker"] if recovered else old["who"]
+                requested = ("takeover" if recovered or old["gen"] > 1 else "start")
+                if (task is not k or old["stage"] != stage or e["op"] != requested
+                        or old[prefix + "caller"] != e["by"] or e.get("worker", who) != worker
+                        or e.get("base", old[prefix + "base"]) != old[prefix + "base"]
+                        or (not recovered and e.get("out", old["out"]) != old["out"])):
+                    raise ValueError("That launch id belongs to a different request.")
+                return old["recovered_id"] if recovered else old["start_id"]
     if e["op"] == "takeover":
         if not a or not _number(gen) or gen != a["gen"] or not _authorized(k, a, who):
             raise ValueError("Only the current worker, task owner or task creator can replace this generation.")
-        if a["state"] == "accepted":
+        outdated = a["state"] in ("accepted", "published") and not _inputs_match(k, a)
+        if a["state"] == "accepted" and not outdated:
             raise ValueError("This result was already accepted.")
         commit = e.pop("commit", "")
         if commit and not _matches(REVS, commit):
             raise ValueError("Use a full commit id.")
         found = _probe(repo, a, commit)
-        if found and not (a.get("rejected") and found == a["commit"]):
+        if found and not outdated and not (a.get("rejected") and found == a["commit"]):
             if a["state"] == "published" and found != a["commit"]:
                 raise ValueError("The output branch moved. Check the original published commit.")
             if a["state"] == "published":
                 return a["event"]
-            # Discard every proposed replacement field. This is the original worker's result.
+            if not _matches(LABEL, e.get("worker", who)) or not _matches(REVS, e.get("base", a["base"])):
+                raise ValueError("Check the proposed worker and base commit.")
+            e.update(recovered_worker=e.get("worker", who), recovered_base=e.get("base", a["base"]))
+            # Discard proposed replacement fields. This is the original worker's result.
             for key in ("base", "worker", "out", "role", "ttl", "child"):
                 e.pop(key, None)
             e.update(op="publish", recovered_launch=e["launch"], launch=a["launch"], commit=found)
@@ -317,6 +367,11 @@ def _launch(state, k, e, repo):
         e.setdefault("role", a["role"])
     e["gen"] = a["gen"] + 1 if a else 1
     e.setdefault("out", f"team/{k['id']}/{stage}/{e['gen']}")
+    if not _branch(e["out"]):
+        raise ValueError("Choose a new relative branch name.")
+    ref = "refs/heads/" + e["out"]
+    if _exists(repo, ref) or _git(repo, "symbolic-ref", "--quiet", "HEAD") == (0, ref.encode()):
+        raise ValueError("Choose a new output branch separate from the default branch.")
     if any(old["out"] == e["out"] for task in state["tasks"].values() for old in task.get("attempts", ())):
         raise ValueError("Use a new output branch for each attempt.")
     if stage in ("review", "integrate"):
@@ -341,9 +396,11 @@ def prepare(state, e, repo, now):
         return _launch(state, k, e, repo)
     if a and _number(gen):
         old = _generation(k, stage, gen)
-        if old and old is not a and old["who"] == who and _matches(REVS, e.get("commit")):
+        different = (old is a and op == "publish" and e.get("commit") != a["commit"]
+                     and (a["state"] in ("published", "accepted") or not _inputs_match(k, a)))
+        if old and (old is not a or different) and _authorized(k, old, who) and _matches(REVS, e.get("commit")):
             if e["commit"] in old.get("late", ()):
-                raise ValueError("This generation was replaced. The late commit is already recorded.")
+                raise ValueError("The late commit is already recorded for inspection.")
             commit = e["commit"]
             e.clear()
             user, _, label = who.partition("/")
@@ -359,18 +416,28 @@ def prepare(state, e, repo, now):
                     return a["event"]
                 if op == "fail" and a["state"] == "failed" and e.get("commit", a["commit"]) == a["commit"]:
                     return a["event"]
-            if op == "publish" and _matches(REVS, e.get("commit")) and _probe(repo, a, e["commit"]) != e["commit"]:
-                raise ValueError("Push that commit to the team repository before publishing.")
+            if op == "publish" and _matches(REVS, e.get("commit")):
+                if stage == "build" and e["commit"] == a["base"]:
+                    raise ValueError("The base commit is not a build result.")
+                found = _probe(repo, a, e["commit"])
+                if not found:
+                    raise ValueError("Push that commit to the team repository before publishing.")
+                if found != e["commit"]:
+                    if e["commit"] in a.get("late", ()):
+                        raise ValueError("This different commit is already recorded for inspection.")
+                    e["late"] = True
     if e["type"] == "attempt":
         e["ts"] = now
 
 
-def _status(k, a, repo):
+def _status(k, a, repo, tips):
     state = a["state"]
     if not _inputs_match(k, a):
         return "uncertain", "The inputs changed. Check the worker and repeat this stage on the new revisions.", ""
     try:
-        found = _probe(repo, a)
+        if tips is None:
+            raise ValueError
+        found = _probe(repo, a, tips=tips)
     except ValueError:
         return "uncertain", "Check the team repository before deciding whether to retry.", ""
     if state == "published" and found != a["commit"]:
@@ -388,18 +455,45 @@ def _status(k, a, repo):
     return "uncertain", "Check the worker and its branch. Confirm failure before taking over.", ""
 
 
+def _tips(repo):
+    """Read all output branches in one Git call, including branches of replaced workers."""
+    try:
+        code, data = _git(repo, "for-each-ref", "--format=%(objectname) %(objecttype) %(refname:strip=2)", "refs/heads")
+    except ValueError:
+        return None
+    if code:
+        return None
+    tips = {}
+    for line in data.decode("ascii", "replace").splitlines():
+        fields = line.split(" ", 2)
+        if len(fields) == 3 and fields[1] == "commit" and _matches(REVS, fields[0]):
+            tips[fields[2]] = fields[0]
+    return tips
+
+
 def _report(state, repo):
-    rows = []
+    rows, late = [], []
+    tips = _tips(repo)
     for k in state["tasks"].values():
+        for a in k.get("attempts", ()):
+            commits = dict.fromkeys(a.get("late", ()))
+            tip = tips.get(a["out"]) if tips else None
+            if a["state"] == "superseded" and a["commit"]:
+                commits[a["commit"]] = None
+            if (tip and tip != a["base"] and (a["state"] == "superseded"
+                    or a["state"] in ("accepted", "published") and tip != a["commit"])):
+                commits[tip] = None
+            late.extend(dict(task=k["id"], stage=a["stage"], gen=a["gen"], out=a["out"], commit=c)
+                        for c in commits)
         if k["state"] == "done":
             continue
         for stage in STAGES:
             a = current(k, stage)
-            if a and a["state"] != "accepted":
-                status, action, found = _status(k, a, repo)
+            if a and (a["state"] != "accepted" or not _inputs_match(k, a)):
+                status, action, found = _status(k, a, repo, tips)
                 rows.append(dict(task=k["id"], stage=stage, gen=a["gen"], who=a["who"], launch=a["launch"],
                                  out=a["out"], status=status, next=action, commit=found))
-    return rows
+    return rows, late
 
 
 # Decision ids identify coordination outcomes. Conversations never enter the log.
@@ -415,23 +509,39 @@ def _pending(state):
     return [d for d in state.get("requests", {}).values() if not d.get("received")]
 
 
+def _decisions(state):
+    return [{f: d[f] for f in ("task", "role", "gen", "decision", "recipient")} for d in _pending(state)]
+
+
 def _snapshot(state, action):
-    tasks = []
-    for k in state["tasks"].values():
-        if k["state"] == "done":
-            continue
-        waiting = [b["task"] for b in _dependencies(state, k) if _number(b.get("task"))]
+    tasks, providers = [], {}
+    outstanding = {i: k for i, k in state["tasks"].items() if k["state"] != "done"}
+    for i, k in outstanding.items():
+        for name in k.get("plan", {}).get("provides", ()):
+            providers.setdefault(name, []).append(i)
+    for i, k in outstanding.items():
+        plan = k.get("plan", {})
+        waiting = {j for j in plan.get("needs", ()) if j in outstanding}
+        for name in plan.get("requires", ()):
+            waiting.update(providers.get(name, ()))
+        waiting.discard(i)
         attempts = [{f: a[f] for f in ("stage", "role", "gen", "base", "commit", "state")}
                     for s in STAGES if (a := current(k, s))]
-        tasks.append(dict(task=k["id"], needs=waiting, attempts=attempts))
-    decisions = [{f: d[f] for f in ("task", "role", "gen", "decision", "recipient")} for d in _pending(state)]
-    return dict(outstanding=tasks, decisions=decisions, next=action)
+        tasks.append(dict(task=k["id"], needs=sorted(waiting), attempts=attempts))
+    return dict(outstanding=tasks, decisions=_decisions(state), next=action)
 
 
 def _handoff_error(state, e):
     op, who = e.get("op"), _who(e)
     if not _matches(LABEL, who):
         return "Check the participant."
+    if op in ("transfer", "unblock"):
+        k = _task(state, e)
+        if not k or not _coordinator(k, who):
+            return "Only the task creator, owner or coordinator account can do that."
+        if op == "transfer" and (not _matches(LABEL, e.get("recipient")) or "/" in e["recipient"]):
+            return "Name the new coordinator account."
+        return
     if op == "save":
         if e.get("next") not in ACTIONS:
             return "Choose the next action."
@@ -447,6 +557,8 @@ def _handoff_error(state, e):
     elif not d or d.get("received"):
         return "There is no pending request for this decision."
     elif op == "reply":
+        if _account(who) in (_account(d["asked_by"]), _account(d["recipient"])):
+            return "Ask another account to answer this decision."
         if d.get("answer") or e.get("answer") not in ANSWERS:
             return "Choose one answer for this decision."
     elif who != d["recipient"]:
@@ -461,17 +573,22 @@ def _handoff_error(state, e):
 def _handoff_fold(state, e):
     op = e["op"]
     if op == "save":
-        expire(state, e["ts"])
-        # Rebuild from the prefix so a hand-written snapshot can't introduce arbitrary text.
-        state.setdefault("handoffs", []).append(dict(id=e["id"], **_snapshot(state, e["next"])))
+        state["handoffs"] = [dict(id=e["id"], next=e["next"])]
+        return
+    if op in ("transfer", "unblock"):
+        k = _task(state, e)
+        if op == "transfer":
+            k["coordinator"] = e["recipient"]
+        else:
+            _unblock(k)
         return
     requests = state.setdefault("requests", {})
     key = _key(e)
     if op == "ask":
         requests[key] = dict(task=e["task"], role=e["role"], gen=e["gen"], decision=e["decision"],
-                             recipient=_who(e), request=e["id"])
+                             recipient=_who(e), asked_by=_who(e), request=e["id"])
     elif op == "reply":
-        requests[key].update(answer=e["answer"], reply=e["id"])
+        requests[key].update(answer=e["answer"], answered_by=_who(e), reply=e["id"])
     elif op == "redirect":
         requests[key].update(recipient=e["recipient"], redirected=e["id"])
     else:
@@ -480,8 +597,7 @@ def _handoff_fold(state, e):
 
 def _prepare_handoff(state, e):
     op = e.get("op")
-    if op == "save":
-        e.update(_snapshot(state, e.get("next", "check")))
+    if op in ("save", "transfer", "unblock"):
         return
     if not _number(e.get("task")) or not _number(e.get("gen")) or not _number(e.get("decision")):
         return
@@ -493,14 +609,22 @@ def _prepare_handoff(state, e):
     if d:
         if op == "ask" and d["recipient"] == _who(e) and not d.get("redirected"):
             return d["request"]
-        if op == "reply" and d.get("answer") and d["answer"] == e.get("answer"):
+        if op == "reply" and d.get("answer") == e.get("answer") and d.get("answered_by") == _who(e):
             return d["reply"]
+        if op == "receive" and d["recipient"] == _who(e) and d.get("answer"):
+            if d.get("received"):
+                return d["reply"]
+            e["reply"] = d["reply"]
 
 
 def _route(ctx, e):
     # Only the originating thread may collect as this participant, even if a label is reused.
     key = json.dumps([ctx.who, e["task"], e["stage"], e["gen"], e["decision"]]).encode()
-    return ctx.private("decision-" + hashlib.sha256(key).hexdigest())
+    path = ctx.private("decision-" + hashlib.sha256(key).hexdigest())
+    # An older client could leave an empty file before the request reached the board.
+    if os.path.isfile(path) and os.path.getsize(path) == 0:
+        return path + ".retry"
+    return path
 
 
 def _decision(a, ctx):
@@ -519,13 +643,16 @@ def _decision(a, ctx):
         e["role"] = ROLES[STAGES.index(a.stage)]
         if _key(e) in ctx.state().get("requests", {}) and not os.path.exists(path):
             raise ValueError("Return to the participant who asked for this decision.")
-        try:
-            with open(path, "x") as f:
-                json.dump(thread, f)
-        except FileExistsError:
-            with open(path) as f:
-                if json.load(f) != thread:
-                    raise ValueError("This decision belongs to another thread.") from None
+        # Link a complete file once. A racing thread can neither see half a file nor replace a route.
+        with tempfile.NamedTemporaryFile(mode="w", dir=ctx.private()) as tmp:
+            json.dump(thread, tmp)
+            tmp.flush()
+            try:
+                os.link(tmp.name, path)
+            except FileExistsError:
+                with open(path) as f:
+                    if json.load(f) != thread:
+                        raise ValueError("This decision belongs to another thread.") from None
     if a.op in ("receive", "redirect"):
         state = ctx.state()
         attempt = _generation(_task(state, e) or {}, a.stage, a.gen)
@@ -544,7 +671,9 @@ def _decision(a, ctx):
                 raise ValueError("Return to the account and machine that asked for this decision.") from None
     event = ctx.append(e)
     if a.op == "receive":
-        ctx.out(dict(ok=True, decision=a.decision, answer=d["answer"]), f"Decision {a.decision} was {d['answer']}.")
+        by = _who(event)
+        ctx.out(dict(ok=True, decision=a.decision, answer=event["answer"], answered_by=by),
+                f"Decision {a.decision} was {event['answer']} by {by}.")
     else:
         ctx.out(dict(ok=True, id=event["id"]), f"Decision {a.decision} recorded.")
 
@@ -570,7 +699,7 @@ def arguments(sub, commands):
     p.add_argument("--child", choices=("failed", "not-started", "unknown", "running"))
     parser("recover")
     p = parser("handoff")
-    p.add_argument("op", choices=("save", "show", "ask", "reply", "redirect", "receive"))
+    p.add_argument("op", choices=("save", "show", "transfer", "unblock", "ask", "reply", "redirect", "receive"))
     p.add_argument("id", nargs="?", type=int)
     p.add_argument("--next", choices=ACTIONS, default="check")
     p.add_argument("--stage", choices=STAGES, default="build")
@@ -614,11 +743,15 @@ def _attempt(a, ctx):
     if not attempt:
         raise ValueError("No matching attempt. Check the stage and generation.")
     result = dict(ok=True, task=a.id, attempt=attempt)
+    if a.op in ("start", "takeover"):
+        result["replayed"] = stored.get("replayed", False)
     if a.op == "show":
         result["attempts"] = history
     lines = [f"#{a.id} {a.stage} generation {x['gen']} ({x['who']}) {x['state']} {x['out']} {x['commit']}".strip()
              + "".join(f"\nLate commit {r}" for r in x.get("late", ())) for x in
              (history if a.op == "show" and gen is None else [attempt])]
+    if result.get("replayed"):
+        lines.insert(0, "This launch was already recorded. Do not start a second worker.")
     ctx.out(result, "\n".join(lines))
 
 
@@ -632,19 +765,35 @@ def run(a, ctx):
             _attempt(a, ctx)
         elif a.cmd == "recover":
             state = _read(ctx)
-            rows = _report(state, ctx.repo)
+            rows, late = _report(state, ctx.repo)
+            conflicts = [{f: e[f] for f in ("id", "type", "task", "by", "as", "text") if f in e}
+                         for e in state.get("conflicts", ())]
             pending = _pending(state)
             lines = [f"#{r['task']} {r['stage']} {r['status']}. {r['next']} {r['commit']}".strip() for r in rows]
             lines += [f"#{d['task']} decision {d['decision']} waits for " +
                       (d["recipient"] if d.get("answer") else "an answer") + "." for d in pending]
-            ctx.out(dict(ok=True, rows=rows, decisions=_snapshot(state, "check")["decisions"]),
+            lines += [f"#{r['task']} earlier {r['stage']} result for inspection only. {r['commit']}" for r in late]
+            lines += [f"#{e['task']} conflicting {e['type']} at event {e['id']}. Check the result with the teammate."
+                      for e in conflicts]
+            ctx.out(dict(ok=True, rows=rows, decisions=_decisions(state), late=late, conflicts=conflicts),
                     "\n".join(lines) or "Nothing needs recovery.")
+        elif a.op in ("transfer", "unblock"):
+            ev = dict(type="handoff", op=a.op, task=a.id)
+            if a.op == "transfer":
+                if a.recipient and a.recipient == os.environ.get("T3CODE_THREAD_ID"):
+                    raise ValueError("Use the coordinator account name.")
+                ev["recipient"] = a.recipient
+            stored = ctx.append(ev)
+            ctx.out(dict(ok=True, event=stored), f"Task #{a.id} updated.")
         elif a.op == "save":
             saved = ctx.append(dict(type="handoff", op="save", next=a.next))
+            saved.update(_snapshot(ctx.state(saved["id"]), a.next))
             ctx.out(dict(ok=True, saved=saved), f"Saved the handoff at event {saved['id']}.")
         elif a.op == "show":
             state = _read(ctx)
             saved = (state.get("handoffs") or [None])[-1]
+            if saved:
+                saved.update(_snapshot(ctx.state(saved["id"]), saved["next"]))
             live = _snapshot(state, saved["next"] if saved else "check")
             lines = [f"Next action is {live['next']}. Read the current board before starting work."]
             lines += [f"#{k['task']} waits for {k['needs']}." if k["needs"] else f"#{k['task']} is outstanding."
@@ -653,6 +802,10 @@ def run(a, ctx):
             ctx.out(dict(ok=True, saved=saved, current=live), "\n".join(lines))
         else:
             _decision(a, ctx)
+    except json.JSONDecodeError:
+        msg = "Check the private decision route before collecting this reply."
+        ctx.out(dict(ok=False, error=msg), msg)
+        return 1
     except (ValueError, OSError) as ex:
         msg = str(ex) if isinstance(ex, ValueError) else "Check access to the team and your private folder."
         ctx.out(dict(ok=False, error=msg), msg)

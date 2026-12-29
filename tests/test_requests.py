@@ -461,6 +461,33 @@ class Install(unittest.TestCase):
         self.assertEqual([(c[:3], c[-1]) for c in calls], [(["runuser", "-u", "ada"], "nixpkgs#jq"),
                                                            (["runuser", "-u", "ada"], "jq")])
 
+    def test_a_refusal_says_why(self):
+        """The reason was the last line of Nix's page of advice: a bare "}"."""
+        page = """evaluation warning: 'ide' has been renamed
+error:
+       … while calling the 'warn' builtin
+
+       error: Refusing to evaluate package 'ide-2025.3' in /nix/store/x-source/pkgs/ide.nix:46 because it %s
+
+       Known issues:
+        - It has security vulnerabilities.
+       Consider using `other-ide`.
+
+       You can install it anyway by allowing this package:
+            {
+              nixpkgs.config.permittedInsecurePackages = [ "ide-2025.3" ];
+            }
+"""
+        self.assertEqual(adm.nix_error(page % "is marked as insecure"), "ide-2025.3 has known security problems, so Nix refuses it: "
+                         "It has security vulnerabilities. Consider using `other-ide`.")
+        self.assertIn("isn't free software", adm.nix_error(page % "has an unfree license (‘unfree’)"))
+        self.assertEqual(adm.nix_error("\x1b[31;1merror:\x1b[0m unable to download 'https://x': timeout\n(use --show-trace)\n"),
+                         "unable to download 'https://x': timeout")
+        self.assertEqual(adm.nix_error("odd\n"), "odd")
+        self.assertEqual(adm.nix_error(""), "Nix gave no reason")
+        with mock.patch.object(adm, "run", lambda cmd, **k: subprocess.CompletedProcess(cmd, 1, "", page % "is marked as insecure")):
+            self.assertIn("security problems", adm.req_install(["ide"], "ada")[1])
+
     def test_missing_profile_command(self):
         with tempfile.TemporaryDirectory() as home:
             from pathlib import Path
