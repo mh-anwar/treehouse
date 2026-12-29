@@ -765,8 +765,10 @@ erase the second copy. A remote source uses the network. The first copy can take
 
 `journalctl -u sharedbox-backup-mirror` shows which machines have copies. A listing check is not a test
 restore. For a restore use the same recovery password as the original with the independent repository at
-`/data2/treehouse-mirror/NAME`. Keep recovery credentials on a separate machine. **No automatic removal**:
-monitor free space; a copy won't start below 10% free. The two drives on the same machine do not protect
+`/data2/treehouse-mirror/NAME`. Keep recovery credentials on a separate machine. **Old copies** stay
+until less than a fifth of the drive is free. Then the ones go that are older than the days backups are kept in full
+(`BACKUP_SERVE_KEEP_DAYS`), aren't among 7 daily, 4 weekly and 3 monthly ones, and were thinned out of the original too. An original
+that was emptied, lost or replaced takes nothing with it here. A copy won't start below 10% free. The two drives on the same machine do not protect
 against losing that machine. Keep another copy elsewhere.
 
 ## 10. Known limits

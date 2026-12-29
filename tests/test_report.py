@@ -132,6 +132,21 @@ class Scrub(unittest.TestCase):
         self.assertIn("## Environment", body)
 
 
+class Signature(unittest.TestCase):
+    def test_which_agent_and_on_whose_behalf(self):
+        plain = {k: v for k, v in os.environ.items() if k not in ("AI_AGENT", "CLAUDECODE", "CODEX_THREAD_ID", "CODEX_SANDBOX", "GEMINI_CLI", "OPENCODE")}
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(sbreport, "NAME_FILE", os.path.join(d, "x", "report-name")):
+            for env, who in (({"CLAUDECODE": "1"}, "Claude Code"), ({"CODEX_THREAD_ID": "1"}, "Codex"), ({"AI_AGENT": "antigravity_1"}, "Antigravity")):
+                with mock.patch.dict(os.environ, dict(plain, **env), clear=True):
+                    self.assertEqual(sbreport.build("x", cfg=CFG)[1].split("\n")[0], f"Filed by {who}, an AI agent.")
+                    sbreport.main(["--sign-as", "Dr. Ada O'Example"])
+                    self.assertEqual(sbreport.build("x", cfg=CFG)[1].split("\n")[0], f"Filed by {who} on behalf of Dr. Ada O'Example")
+                    for bad in ("@ada", "[x](http://y)", "a\nb", "x" * 61):
+                        self.assertIn("plain name", sbreport.sign_as(bad))
+                    sbreport.main(["--sign-as", ""])
+                    self.assertFalse(os.path.exists(sbreport.NAME_FILE))
+
+
 class Sending(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()

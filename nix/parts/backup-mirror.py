@@ -46,13 +46,18 @@ def restic(env, *args):
     return p.stdout
 
 
-def copy_latest(source, password, host, folder):
-    """Use the same recovery password as the original, never a key held only on the mirror."""
-    env = {'PATH': os.environ['PATH'], 'RESTIC_REPOSITORY': source, 'RESTIC_PASSWORD': password}
+def restic_env(repo, password):
+    env = {'PATH': os.environ['PATH'], 'RESTIC_REPOSITORY': str(repo), 'RESTIC_PASSWORD': password}
     if os.environ.get('CACHE_DIRECTORY'):
         env['RESTIC_CACHE_DIR'] = os.environ['CACHE_DIRECTORY']
     else:
         env['RESTIC_NO_CACHE'] = 'true'
+    return env
+
+
+def copy_latest(source, password, host, folder):
+    """Use the same recovery password as the original, never a key held only on the mirror."""
+    env = restic_env(source, password)
     snaps = json.loads(restic(env, 'snapshots', '--json', '--no-lock', '--host', host, '--tag', 'hourly',
                               '--group-by', '', '--latest', '1'))
     if not snaps:
@@ -73,6 +78,38 @@ def copy_latest(source, password, host, folder):
     return snap['id'][:8]
 
 
+KEEP = ['--keep-daily', '7', '--keep-weekly', '4', '--keep-monthly', '3']
+
+
+def room(folder, part):
+    fs = os.statvfs(folder)
+    return fs.f_bavail >= fs.f_blocks // part
+
+
+def tidy(source, password, host, folder, days):
+    """While the drive is getting full: forget old copies, only ones that both this policy and the original let go. A source that was
+    emptied or lost takes nothing with it here, and neither do snapshots with made-up dates. Returns how many went."""
+    dest = folder / host
+    if dest.is_symlink() or not (dest / 'config').exists():
+        return 0
+    there = json.loads(restic(restic_env(source, password), 'snapshots', '--json', '--no-lock', '--host', host))
+    kept = {i for s in there for i in (s['id'], s.get('original')) if i}
+    out = restic_env(dest, password)
+    here = json.loads(restic(out, 'snapshots', '--json', '--host', host))
+    newest = max(here, key=lambda s: datetime.fromisoformat(s['time']), default=None)
+    if not newest or newest.get('original') not in kept and newest['id'] not in kept:
+        return 0                # not the repository these were copied from
+    groups = json.loads(restic(out, 'forget', '--dry-run', '--json', '--host', host, '--group-by', '',
+                               '--keep-within', f'{days}d', *KEEP) or '[]')
+    old = {s['id'] for g in groups for s in g.get('remove') or []}
+    gone = [s['id'] for s in here if s['id'] in old and s['id'] not in kept and s.get('original') not in kept]
+    if gone:
+        restic(out, 'unlock')
+        restic(out, 'forget', '--retry-lock', '5m', '--quiet', *gone)
+        restic(out, 'prune', '--retry-lock', '5m', '--quiet')
+    return len(gone)
+
+
 def main(mount):
     bk = runpy.run_path('/usr/lib/sharedbox/sharedbox-backup')
     own = bk['config']()['repo']
@@ -88,8 +125,11 @@ def main(mount):
     failed = False
     for name, (repo, password) in sources.items():
         try:
-            fs = os.statvfs(folder)
-            if fs.f_bavail < fs.f_blocks // 10:
+            if not room(folder, 5):
+                n = tidy(repo, password, name, folder, bk['keep_days']())
+                if n:
+                    print(f'{name}: {n} old copies removed to make room', flush=True)
+            if not room(folder, 10):
                 raise ValueError('less than a tenth of the drive free')
             ident = copy_latest(repo, password, name, folder)
             status = f'verified snapshot listing for {ident}' if ident else 'waiting for first hourly snapshot'

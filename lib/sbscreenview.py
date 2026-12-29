@@ -25,7 +25,7 @@ import sbscreenpage
 import sbscreenrfb as rfb
 
 KEY_FOR = 900
-MAX_CONNS = 32
+MAX_WAITING = 32            # connections that haven't shown a token yet
 MAX_IN = 64 << 10           # one message from the page (a pasted text)
 GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 KINDS = {rfb.RAW: 0, rfb.COPY: 1, rfb.RESIZED: 2}
@@ -39,7 +39,7 @@ class View:
         self.pages = set()          # open connections
         self.servers = {}           # address -> server
         self.port = None
-        self.conns = 0
+        self.waiting = {}           # connections without a token so far, oldest first
 
     async def link(self, address=None, ports=None):
         """A new one-time link's parts. address: also listen there (Tailscale's), for a person's own browser."""
@@ -85,10 +85,11 @@ class View:
     # ---------- the few requests a page makes ----------
 
     async def client(self, r, w):
-        self.conns += 1
+        self.waiting[w] = True
+        if len(self.waiting) > MAX_WAITING:     # any account can open them: the oldest goes, never the person who comes now
+            next(iter(self.waiting)).close()
+            self.waiting.pop(next(iter(self.waiting)))
         try:
-            if self.conns > MAX_CONNS:
-                return
             head = (await asyncio.wait_for(r.readuntil(b"\r\n\r\n"), 10)).decode("latin-1").split("\r\n")
             method, target, _ = head[0].split(" ", 2)
             h = {k.strip().lower(): v.strip() for k, _, v in (ln.partition(":") for ln in head[1:] if ln)}
@@ -108,7 +109,7 @@ class View:
                 asyncio.LimitOverrunError):
             pass
         finally:
-            self.conns -= 1
+            self.waiting.pop(w, None)
             w.close()
 
     @staticmethod
@@ -145,6 +146,7 @@ class View:
             await page.send({"t": "denied"})
             return
         page.token = token
+        self.waiting.pop(w, None)
         await page.run()
 
 

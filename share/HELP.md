@@ -884,6 +884,7 @@ By hand, the backup goes either to a folder on this machine's second drive, or t
   space comes back from a prune that starts at once and can take hours). If KEEPER's notes of when backups
   arrived are lost or damaged, `box tune` says so; after looking, `box backup serve reset-records` starts them
   again (a damaged file is set aside, not deleted).
+- How long everything is kept in full before it is thinned out: `BACKUP_SERVE_KEEP_DAYS` in KEEPER's settings (14).
 - Restoring from KEEPER (on KEEPER, as root; reading only, nothing in the backups changes), with MACHINE, FOLDER
   (`box backup serve`'s folder) and a target folder on a drive with room:
   `sudo sh -c 'jq -r .repo_password /etc/sharedbox/backup-serve/MACHINE.json | restic -r FOLDER/MACHINE --no-lock

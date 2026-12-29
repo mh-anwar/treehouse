@@ -724,6 +724,25 @@ def _drop_acl(path, users):
 
 FRIEND_TEAMS = 5        # teams a friend may have started at once, outside hackathon mode
 INVITE_DAYS = 14        # an invitation nobody answered ends after this
+A_DAY = {"create": 10, "invite": 20}   # what a friend may do a day, also after removing the team: each one costs others something
+
+
+def day_left(cfg, user, what, n):
+    """Count `n` more of `what` for `user` today: "" or why not. Kept beside the teams, so removing one resets nothing."""
+    import sbcommon as sb
+    if not n or adds_directly(cfg, user):
+        return ""
+    path = os.path.join(sb.STATE_DIR, "team-day.json")
+    with sb.file_lock(path + ".lock", wait=20):
+        now, d = time.time(), sb.read_json(path, {}) or {}
+        d = {u: {k: [t for t in ts if now - t < 86400] for k, ts in v.items()} for u, v in d.items()}
+        ts = d.setdefault(user, {}).setdefault(what, [])
+        if len(ts) + n > A_DAY[what]:
+            return ("you started as many teams as one person can in a day; try again tomorrow" if what == "create" else
+                    f"one person can invite {A_DAY[what]} people a day; try the rest tomorrow")
+        ts += [int(now)] * n
+        sb.write_json(path, {u: v for u, v in d.items() if any(v.values())}, mode=0o600)
+    return ""
 
 
 def adds_directly(cfg, user):
@@ -854,6 +873,9 @@ def handle(cfg, user, req):
         members = [m for m in members if m not in others]
         if os.path.lexists(d):
             return {"ok": False, "error": f"team {name} already exists ({d})"}
+        why = day_left(cfg, user, "create", 1) or day_left(cfg, user, "invite", len(others))
+        if why:
+            return {"ok": False, "error": why}
         os.makedirs(base, mode=0o755, exist_ok=True)
         os.chmod(base, 0o755)  # names visible (my_teams lists it); each team dir is members-only
         os.mkdir(d, 0o770)
@@ -885,6 +907,9 @@ def handle(cfg, user, req):
         bad = [m for m in members if not _eligible(cfg, m)]
         return {"ok": False, "error": f"not box users: {', '.join(bad)}" if bad else "who? --members a,b"}
     elif action == "team-add" and not adds_directly(cfg, user):
+        why = day_left(cfg, user, "invite", len([m for m in members if m not in meta["members"] and m not in invited(meta)]))
+        if why:
+            return {"ok": False, "error": why}
         asked = invite(name, meta, user, members)
     elif action in ("team-add", "team-join"):
         if action == "team-join":

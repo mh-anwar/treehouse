@@ -365,6 +365,17 @@ class WhoIsOnATeam(unittest.TestCase):
         self.assertIn("already started", self.ask("ada", "team-create", "onemore")["error"])
         self.assertTrue(self.ask("kai", "team-create", "onemore")["ok"], "each person has their own count")
 
+    def test_removing_teams_doesnt_give_new_messages_to_send(self):
+        for i in range(sbteam.A_DAY["create"]):
+            self.assertTrue(self.ask("ada", "team-create", f"team{i}", "kai", "lin")["ok"])
+            self.assertTrue(self.ask("ada", "team-rm", f"team{i}")["ok"])
+        self.assertEqual(len(self.told), sbteam.A_DAY["invite"])
+        self.assertIn("tomorrow", self.ask("ada", "team-create", "onemore")["error"])
+        self.assertTrue(self.ask("kai", "team-create", "kais")["ok"])
+        self.assertTrue(self.ask("boss", "team-create", "bosss", "ada")["ok"], "the owner has no limit")
+        with mock.patch.object(sbteam.time, "time", lambda now=time.time(): now + 86401):
+            self.assertTrue(self.ask("ada", "team-create", "onemore", "lin")["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

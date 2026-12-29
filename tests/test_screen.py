@@ -211,6 +211,22 @@ class Viewer(unittest.IsolatedAsyncioTestCase):
         self.v.keys = {k: time.monotonic() - 1 for k in self.v.keys}
         self.assertEqual((await http(late["port"], "POST", "/key", late["key"]))[0], 403)
 
+    async def test_connections_that_say_nothing_keep_nobody_out(self):
+        port, token = await self.token()
+        first = await self.page(port, token)
+        await first.next()
+        idle = [await asyncio.open_connection("127.0.0.1", port) for _ in range(sbscreenview.MAX_WAITING + 8)]
+        try:
+            await asyncio.sleep(0.1)
+            self.assertLessEqual(len(self.v.waiting), sbscreenview.MAX_WAITING)
+            self.assertEqual((await http(port, "GET", "/"))[0], 200)
+            p = await self.page(port, token)
+            self.assertEqual((await p.next())["w"], 8)
+            self.assertEqual(self.v.watching(), 2)            # the one from before is still there
+        finally:
+            for _, w in idle:
+                w.close()
+
     async def test_no_way_in_without_a_token_or_from_another_site(self):
         port, token = await self.token()
         p = await self.page(port, "guess")

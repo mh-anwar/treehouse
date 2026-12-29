@@ -1,4 +1,5 @@
 """A second copy is independent, including when the original repository is gone."""
+import json
 import os
 from pathlib import Path
 import runpy
@@ -54,3 +55,37 @@ class Mirror(unittest.TestCase):
             env['RESTIC_REPOSITORY'] = tmp + '/oakbox'
             self.assertEqual(restic('dump', 'latest', str(data)), 'changed')
             self.assertEqual(restic('snapshots', '--json').count('"short_id"'), 2)
+
+    @unittest.skipUnless(shutil.which('restic'), 'needs restic')
+    def test_old_copies_go_only_when_the_original_let_them_go_too(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, CACHE_DIRECTORY=tmp + '/mirror-cache'):
+            d, folder = Path(tmp), Path(tmp) / 'mirror'
+            folder.mkdir()
+            repo, data = d / 'source', d / 'document'
+
+            def restic(where, *cmd):
+                env = dict(os.environ, RESTIC_REPOSITORY=str(where), RESTIC_PASSWORD='test-only', RESTIC_CACHE_DIR=tmp + '/cache')
+                return subprocess.check_output(['restic', *cmd], env=env, text=True)
+
+            def ids(where):
+                return [s['short_id'] for s in json.loads(restic(where, 'snapshots', '--json'))]
+            restic(repo, 'init')
+            # two on one old day, one of today: the policy keeps the later one of that day
+            for text, when in (('a', '2026-01-05 05:00:00'), ('b', '2026-01-05 17:00:00'), ('c', None)):
+                data.write_text(text)
+                restic(repo, 'backup', '--tag', 'hourly', '--host', 'oakbox', *(['--time', when] if when else []), str(data))
+                mirror['copy_latest'](str(repo), 'test-only', 'oakbox', folder)
+            copy = folder / 'oakbox'
+
+            def tidy(source=repo):
+                return mirror['tidy'](str(source), 'test-only', 'oakbox', folder, 7)
+            self.assertEqual((tidy(), len(ids(copy))), (0, 3))                # the original still has all of them
+            restic(repo, 'forget', ids(repo)[0])
+            self.assertEqual((tidy(), len(ids(copy))), (1, 2))
+            restic(copy, 'check')
+            self.assertEqual(restic(copy, 'dump', 'latest', str(data)), 'c')
+            other = d / 'other'                                               # the original was lost and started again
+            restic(other, 'init')
+            data.write_text('new')
+            restic(other, 'backup', '--tag', 'hourly', '--host', 'oakbox', str(data))
+            self.assertEqual((tidy(other), len(ids(copy))), (0, 2))

@@ -287,6 +287,7 @@ def cmd_report_bug(a):
     for flag, val in (("--log", a.log), ("--title", a.title)):
         if val:
             args += [flag, val]
+    args += [f"--sign-as={a.sign_as}"] if a.sign_as is not None else []
     args += ["--dry-run"] if a.dry_run else []
     args += ["--send"] if a.send else []
     sys.exit(subprocess.run(args).returncode)
