@@ -128,9 +128,10 @@ credentials off the board.
 
 Use a positive decision number. A decision belongs to the participant who
 asked, keyed by task, role, generation and decision number. For example,
-the worker asks on its own account, a teammate on another account records
-an outcome and the original worker collects it. Neither the asking account
-nor the recipient account can answer the request.
+the worker asks, another participant records an outcome and the original
+worker collects it. A participant is an account and label together. The
+same account can use different labels for the worker and the person
+answering. The original asker and the current recipient cannot answer.
 
 ```sh
 box team --as page handoff ask 7 --gen 1 --decision 3

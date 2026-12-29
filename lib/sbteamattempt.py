@@ -557,8 +557,8 @@ def _handoff_error(state, e):
     elif not d or d.get("received"):
         return "There is no pending request for this decision."
     elif op == "reply":
-        if _account(who) in (_account(d["asked_by"]), _account(d["recipient"])):
-            return "Ask another account to answer this decision."
+        if who in (d["asked_by"], d["recipient"]):
+            return "Ask another participant to answer this decision."
         if d.get("answer") or e.get("answer") not in ANSWERS:
             return "Choose one answer for this decision."
     elif who != d["recipient"]:

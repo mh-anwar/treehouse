@@ -611,6 +611,16 @@ class AttemptTest(unittest.TestCase):
         self.cli(*args, thread="second")
         self.cli(*args, thread="first", ok=False)
 
+    def test_same_account_can_answer_another_participants_decision(self):
+        self.start(worker="alice/page")
+        key = (1, "--gen", 1, "--decision", 3)
+        self.cli("handoff", "ask", *key, label="page")
+        reply = ("handoff", "reply", *key, "--answer", "approved")
+        self.cli(*reply, label="page", ok=False)
+        self.cli(*reply, label="lead")
+        receipt = self.cli("handoff", "receive", *key, label="page")
+        self.assertEqual(receipt["answered_by"], "alice/lead")
+
     def test_no_self_approval_even_after_redirect(self):
         self.start()
         key = (1, "--gen", 1, "--decision", 3)
@@ -618,7 +628,7 @@ class AttemptTest(unittest.TestCase):
         reply = ("handoff", "reply", *key, "--answer", "approved")
         self.cli(*reply, ok=False)
         self.cli("handoff", "redirect", *key, "--recipient", "bob/review")
-        self.cli(*reply, label="other", ok=False)
+        self.cli(*reply, ok=False)
         self.cli(*reply, user="bob", label="review", ok=False)
         self.cli(*reply, user="ada", label="lead")
         receipt = self.cli("handoff", "receive", *key, user="bob", label="review")
