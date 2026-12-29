@@ -3,11 +3,13 @@ runs on the other machine) asks the tool itself, and only a clear "no" counts. S
 answer the way the real ones do; no network, nobody is signed in or out.
     python3 -m unittest tests.test_dead_sign_in -v"""
 
+import glob
 import json
 import os
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -69,7 +71,8 @@ class DeadSignIn(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
             os.environ.pop(name, None)
-        for name, value in (("gh_finish", lambda: None), ("tmux", self.tmux)):
+        # never this machine's real one
+        for name, value in (("gh_finish", lambda: None), ("tmux", self.tmux), ("CLAUDE_SHIM", os.path.join(TMP, "no-shim"))):
             p = mock.patch.object(box, name, value)
             p.start()
             self.addCleanup(p.stop)
@@ -118,34 +121,45 @@ class DeadSignIn(unittest.TestCase):
     def test_a_copy_that_does_not_know_the_shared_token(self):
         """The token worked, so the check said "signed in", while `claude` started the account's own copy: "Not logged in"."""
         shim, first = os.path.join(TMP, "shim"), os.path.join(self.bin, "claude")
-        self.addCleanup(lambda: [os.unlink(os.path.join(self.bin, n)) for n in os.listdir(self.bin) if n.startswith("claude")])
+        self.addCleanup(lambda: os.path.lexists(first) and os.unlink(first))
 
         def machines(script):
             with open(shim, "w") as f:
                 f.write("#!/bin/sh\n" + script + "\n")
             os.chmod(shim, 0o755)
-        machines("exit 127")
+        works = claude_says(is_error=False, api_error_status=None, result="ok")
+        machines(works)
         self.save(box.CLAUDE_TOKEN)
-        self.fake("claude", claude_says(is_error=False, api_error_status=None, result="ok"))
+        self.fake("claude", "exit 1")       # it doesn't get to judge the token
         with mock.patch.object(box, "CLAUDE_SHIM", shim):
             r = box.portal_login_wait("claude", 1)
             self.assertEqual((r["ok"], r["state"]), (False, "other-copy"))
             self.assertIn("box login claude --fix", r["error"])
             self.assertEqual(box.sign_in_state("claude"), "saved")
             box.account_tick()                                          # never by itself
-            self.assertFalse(box.claude_use_machines()["ok"])           # the machine's own doesn't work: nothing changes
+            for broken in ("exit 127", claude_says(is_error=True, api_error_status=401, result="no") + "; exit 1"):
+                machines(broken)
+                self.assertFalse(box.claude_use_machines()["ok"])       # the machine's own doesn't work: nothing changes
             self.assertFalse(os.path.islink(first))
+            self.fake("claude", works)
             self.save(CREDS, json.dumps({"claudeAiOauth": {"accessToken": "a"}}))    # signed in by itself: a choice
             self.assertTrue(box.portal_login_wait("claude", 1)["done"])
             self.save(CREDS, json.dumps({"mcpOAuth": {}}))
-            machines("echo '{\"loggedIn\": true}'")
-            r = box.claude_use_machines()
-            self.assertTrue(r["ok"], r)
+            machines(works)
+            with open(first, "a") as f:
+                f.write("# my own wrapper\n")
+            said = []
+            both = [threading.Thread(target=lambda: said.append(box.claude_use_machines())) for _ in range(2)]
+            for t in both:
+                t.start()
+            for t in both:
+                t.join(60)
+            self.assertTrue(all(r["ok"] for r in said), said)
             self.assertEqual(os.path.realpath(first), os.path.realpath(shim))
-            kept = [n for n in os.listdir(self.bin) if n.startswith("claude.before-treehouse-")]
+            kept = glob.glob(os.path.join(self.bin, "claude.before-treehouse-*", "claude"))
             self.assertEqual(len(kept), 1)
-            with open(os.path.join(self.bin, kept[0])) as f:
-                self.assertIn("is_error", f.read())
+            with open(kept[0]) as f:
+                self.assertIn("my own wrapper", f.read())
             self.assertIn("Nothing to do", box.claude_use_machines()["message"])
 
     def test_check_racing_a_replacement_stays_unverified(self):
