@@ -150,8 +150,12 @@ def _codex_server(limit):
     timer = threading.Timer(limit, stop)
     timer.start()
     try:
-        send({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "treehouse", "version": "1"}}}, {"method": "initialized"})
-        yield send, (_answer((0, line, "")) for line in p.stdout)
+        up = True
+        try:
+            send({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "treehouse", "version": "1"}}}, {"method": "initialized"})
+        except OSError:     # it ended before it listened
+            up = False
+        yield (send, (_answer((0, line, "")) for line in p.stdout)) if up else None
     except OSError:
         pass
     finally:
