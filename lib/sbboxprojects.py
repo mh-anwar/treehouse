@@ -636,12 +636,8 @@ def cmd_telemetry_export(a):
     path, _ = sbtelemetry.readable_db(sb.STATE_DIR, ME.pw_name)
     if not path:
         return
-    con = sbtelemetry.open_ro(path)
-    try:
-        for line in sbtelemetry.export(con, a.since, a.raw_since):
-            print(line)
-    finally:
-        con.close()
+    for line in sbtelemetry.export_file(path, a.since, a.raw_since):
+        print(line)
 
 
 def telemetry_tick():
