@@ -124,6 +124,13 @@ def advice(g):
         out.append("Your `box serve` service(s) " + ", ".join(f"{x['name']} (folder {x['dir']})" for x in gone)
                    + " can't start: the folder is gone. If one is still needed, `box serve rm NAME`, then `box serve "
                      "add` it again from a lasting folder; tell the user in a line.")
+    try:
+        from sbboxnews import step_line
+        step = step_line()
+    except Exception:  # noqa: BLE001 - session start must never fail over this
+        step = ""
+    if step:
+        out.append(step)
     down = [s_["name"] for s_ in (g.get("janitor") or {}).get("services", [])
             if s_.get("state") == "failed" and s_["name"] not in {x["name"] for x in gone}]
     if down:

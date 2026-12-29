@@ -88,7 +88,7 @@ KINDS = (
 SERVER = re.compile(r"(\S+)'s `box serve` service (\S+) is down")
 LABELS = {k: words for _, k, words, _ in KINDS} | {
     "server": "one of your servers keeps failing", "note": "agents keep running into the same thing",
-    "break-in": "signs that someone broke in", "security": "a security check found something", "health": "a health check failed"}
+    "update-step": "an update needs a step that no program can make", "break-in": "signs that someone broke in", "security": "a security check found something", "health": "a health check failed"}
 URGENT = ("break-in", "disk-errors", "disk-health", "disk-full", "backups", "backup-test", "exploited", "cloudflare",
           "domain", "t3-lost", "public-site")   # first in line, at once
 PERSON = ("sign-in-ends", "signed-out")   # only a person can do it (a click in their own account): no agent, they are asked

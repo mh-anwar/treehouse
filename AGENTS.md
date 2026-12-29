@@ -56,7 +56,7 @@ choices, and leave hardware, identity and secrets local. Test the affected paths
   core, public, accounts, invites, telegram, requests, power, fed, main, join, sync, problems, owner, portal, spool, then `sbadmincli.py`.
   Tests: `sbtestenv.load_admin()`.
 - `lib/box`: starts the CLI friends' agents use. Its code is in `lib/sbbox*.py`, one module per part, each importing
-  only ones listed before it: core, ask, shell, agents, serve, people, t3, chat, skills, accounts, fed, crash, problems, t3tick, status,
+  only ones listed before it: core, ask, shell, agents, serve, people, t3, chat, skills, accounts, fed, crash, problems, news, t3tick, status,
   rules, machines, projects, portal, then `sbboxcli.py` (all commands and options). Tests: `sbtestenv.load_box()`. `share/AGENTS.md` + `share/HELP.md`: the rules every agent on the
   box gets (keep AGENTS.md lean, ~1k tokens; details go in HELP.md).
 - `lib/sbwarn.py`: early warnings (the hourly check; each kind also needs a line in `KINDS`, lib/sbproblems.py, and in
