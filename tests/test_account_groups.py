@@ -82,12 +82,13 @@ class Fleet:
                 v.update(group=g, age=min(v["age"], 1))
             return {"ok": True}
         if act == "account-push":
-            k = parts[3]
+            k, label = parts[3], box.ACCOUNT_LABELS[parts[3]]
             for q, other in self.m.items():
                 o = other.get(k)
                 if q != peer and o and o["group"] == p[k]["group"] and o["age"] < p[k]["age"]:
                     o.update(text=p[k]["text"], age=p[k]["age"])
-            return {"ok": True}
+            here = box.account_group(k) == p[k]["group"] and box.account_age(k) < p[k]["age"]
+            return {"ok": True, "notes": [f"{label} sign-in copied to birchbox"] if here else []}
         return {"ok": False, "error": "unknown action"}
 
 

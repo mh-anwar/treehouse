@@ -23,10 +23,11 @@ The user's linked machines share AI subscriptions by default. Other people never
   between them, newest first). Sign in once. To use a private account, run `box login KEY --share-with none
   [--on MACHINE]` before signing in. `box login KEY --machines` shows the
   groups; `box login KEY --share-with all|none|MACHINE [--on MACHINE]` moves a machine to the shared one, its own,
-  or the same one as MACHINE, and copies that group's sign-in there at once. Signing out on one machine gives it
-  its own again.
+  or the same one as MACHINE. That group's sign-in is copied there at once, unless the machine is already in the group with
+  another account: it keeps that one, and the answer says so. After signing out on one machine it no longer shares, until
+  you choose `box login KEY --share-with all` for it.
 - ChatGPT: when all machines answer and are up to date, one renews the shared sign-in ahead of time; the others get it
-  at once. `box login codex --machines` says when a machine that never answered is being waited for, and what to do. A
+  at once. `box login codex --machines` says when a machine has to be turned on once first. A
   machine signed in to another account keeps that one until you sign out there. Codex says on one machine that the refresh
   token was already used: `box login codex --check` there takes the newer one from the others; only when that fails, sign
   in again. To sign out one machine, `box login codex --logout`: `codex logout` ends it for all of them.

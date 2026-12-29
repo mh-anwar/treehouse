@@ -130,7 +130,7 @@ class Needs(unittest.TestCase):
     def test_an_answer_is_rebuilt_from_what_has_the_right_form(self):
         q = c.question(c.needs(project=SHOP, commit=SHA, tools=["node >=22"]), "claudeAgent", "claudeAgent", "m")
         good = World().said["oakbox"]
-        good["sign_ins"]["claudeAgent"].update(plan=plan(0.5, 5000), paused={"until": 5000, "at": 900})
+        good["sign_ins"]["claudeAgent"].update(plan=plan(0.5, 5000), paused={"until": 5000, "at": 900, "all": True})
         self.assertEqual(c.clean_answer(good, q, 1000)["sign_ins"], good["sign_ins"])
         for odd in (None, [], "x", {}, {"v": True}, {"v": 2}):
             self.assertIsNone(c.clean_answer(odd, q, 1000))
@@ -512,7 +512,7 @@ class Start(unittest.TestCase):
 
     def test_a_damaged_ledger_moves_nothing_and_stays_as_it_is(self):
         good = {"v": 1, "starts": [{"task": "t", "request": "", "to": "x", "id": "i", "call": "c", "state": "open", "sub": "", "model": "", "ts": 1.0,
-                                    "attempt": 1, "marked": True}]}
+                                    "attempt": 1, "marked": True, "block": True}]}
         for raw in ("", "{", "[]", "null", '{"v": 1}', '{"v": 2, "starts": []}', '{"v": 1, "starts": [1]}', '{"v": 1, "starts": [{"ts": 1}]}', "[" * 100000,
                     json.dumps(good).replace('"ts": 1.0', '"ts": NaN'), json.dumps(good).replace('"open"', '"odd"')):
             self.again()
@@ -520,8 +520,15 @@ class Start(unittest.TestCase):
             with open(self.book.path, "w") as f:
                 f.write(raw)
             w = World()
-            e, out = self.go(w)
-            self.assertEqual((e["to"], out), ("birchbox", None), raw[:50])
+            w.home = os.path.dirname(os.path.dirname(self.book.path))
+            self.assertIn("can't be read", self.refused(w), raw[:50])
+            self.assertIn("without clientRequestId", self.refused(w, text=block() + "b", clientRequestId="r1"))
+            for _ in range(3):                               # an id alone: T3 here can tell a repeat itself
+                e, out = self.go(w, text="An ordinary task", clientRequestId="r1")
+                self.assertEqual((e["to"], out), ("birchbox", None))
+            self.state["away"] = {st.request_key("s1", "r2"): 1000.0}
+            p.with_state(w.home)(lambda s: s.update(self.state))
+            self.refused(w, text="An ordinary task", clientRequestId="r2")
             self.assertEqual(self.to(w, text="An ordinary task"), "oakbox")          # placed as it always was
             with open(self.book.path) as f:
                 self.assertEqual(f.read(), raw)
@@ -529,11 +536,172 @@ class Start(unittest.TestCase):
         os.utime(self.book.path, (old, old))                 # nothing it held would still count
         self.assertEqual(self.to(World(), text=block() + "b"), "oakbox")
 
-    def test_a_ledger_that_cant_be_written_moves_nothing(self):
-        w = World()
+    def test_a_start_that_cant_be_written_down_is_refused(self):
         with mock.patch.object(st.Ledger, "_save", side_effect=st.Damaged("full")):
-            e, out = self.go(w)
-        self.assertEqual((e["to"], out, [x["to"] for x in self.state["sent"]]), ("birchbox", None, ["birchbox"]))
+            self.refused(World())
+        self.assertEqual(self.state["sent"], [])
+
+    def test_a_start_that_was_confirmed_isnt_repeated_when_the_ledger_breaks(self):
+        w = World()
+        e, _ = self.go(w)
+        self.assertEqual(e["to"], "oakbox")
+        with open(self.book.path, "w") as f:
+            f.write("{")
+        for kw in ({}, {"transcript": self.answered("call1", "started", error=False)}, {"codex": True}):
+            self.refused(w, now=1300.0, **kw)
+
+    def refused(self, w, **kw):
+        e, out = self.go(w, **kw)
+        self.assertEqual((e["to"], (out or {}).get("permissionDecision")), ("", "deny"), e)
+        return out["permissionDecisionReason"]
+
+    def test_a_request_id_is_tracked_with_and_without_a_block(self):
+        for first, then in ((dict(text="Fix the cart"), {}), ({}, dict(text="Fix the cart")), (dict(text="Fix the cart"), dict(text="Fix the cart")),
+                            ):
+            self.again()
+            w = World()
+            e, out = self.go(w, clientRequestId="r1", **first)
+            self.assertIn("start", e)
+            self.assertIn(e["start"], json.dumps(out["updatedInput"]))
+            w.threads = {(e["to"], e["start"]): "t-9"}
+            self.held(w, "t-9", now=1300.0, clientRequestId="r1", **then)
+            self.assertTrue(self.to(w, now=1300.0, text=block(project=SHOP, attempt=2), clientRequestId="r1"))
+            self.assertIn("away", self.state)
+        self.again()                                         # different ids without a block are different wishes, as ever
+        self.assertTrue(self.to(World(), text="Fix the cart", clientRequestId="r1"))
+        self.assertTrue(self.to(World(), text="Fix the cart", clientRequestId="r2"))
+        self.assertTrue(self.to(World(), text="Fix the cart"))
+
+    def test_a_plain_repeat_is_known_once_a_block_was_held_for_that_work(self):
+        w = World()
+        e, _ = self.go(w, text="Fix the cart", clientRequestId="r1")
+        w.threads = {("oakbox", e["start"]): "t-9"}
+        self.held(w, "t-9", now=1300.0)
+        self.held(w, "t-9", now=1301.0, text="Fix the cart")
+
+    def test_an_id_that_only_went_to_this_t3_goes_there_again_unchanged(self):
+        for kw in (dict(text="Fix the cart on this machine"), dict(tool="create_threads", task=None, message=None, threads=[{"prompt": "on this machine"}]),
+                   dict(text="Fix the cart on this machine", target={"environmentId": "e-birch"})):
+            self.again()
+            w = World()
+            w.started = mock.Mock(side_effect=AssertionError("asked a machine"))
+            e, out = self.go(w, clientRequestId="r1", **kw)
+            self.assertEqual((e["to"], out, len(self.rows())), ("birchbox", None, 1))
+            w = World()                                      # meanwhile the others are much roomier, and T3 said all kinds of things
+            w.started = mock.Mock(side_effect=AssertionError("asked a machine"))
+            for said in (None, "Request timed out", failure("invalid_request")):
+                e, out = self.go(w, now=1300.0, clientRequestId="r1", transcript=said and self.answered("call1", said), **kw)
+                self.assertEqual((e["to"], out, len(self.rows()), w.asks), ("birchbox", None, 1, []))
+        e, out = self.go(World(), text="Fix the cart", clientRequestId="r1")          # the id counts, T3 judges the text
+        self.assertEqual((e["to"], out), ("birchbox", None))
+        self.held(World(), "can't be found out", now=1300.0, text=block(), clientRequestId="r1")       # with a block it is tracked as ever
+
+    def test_a_repeat_here_brings_nothing_back_and_decides_nothing(self):
+        """The router chose another sign-in for the first start. Only the very same call gets that again, and never with a yes to Codex's question."""
+        import sbrouterusage
+        def world(**model):
+            w = World(cfg={"ROUTER": "1"})
+            w.th["model"] = {"instanceId": "work", "model": "big-model", **model}
+            sbrouterusage.save_state(w.home, {"subs": {sid: {"id": sid, "driver": "claudeAgent", "billing": "subscription", "windows": [
+                {"kind": "week", "left": left, "resets_at": 90000, "read_at": 990}]} for sid, left in (("work", 0.2), ("spare", 1.0))}})
+            return w
+        text = "Fix it on this machine"
+        with mock.patch.object(p, "ready_logins", return_value={"work": "claudeAgent", "spare": "claudeAgent"}):
+            for codex in (False, True):
+                self.again()
+                _, out = self.go(world(), text=text, clientRequestId="r1", codex=codex)
+                self.assertEqual(out["updatedInput"]["target"], {"providerInstanceId": "spare"})
+                _, out = self.go(world(), text=" Fix it  on this machine\n", clientRequestId="r1", codex=codex)
+                self.assertEqual(out, None if codex else {"updatedInput": {
+                    "task": " Fix it  on this machine\n", "title": "Cart", "isolation": "worktree", "clientRequestId": "r1", "target": {"providerInstanceId": "spare"}}})
+                for w, kw in ((world(), dict(target={"providerInstanceId": "work"})), (world(), dict(target={"model": "m"})), (world(), dict(title="B")),
+                              (world(instanceId="other"), {})):
+                    e, out = self.go(w, text=text, clientRequestId="r1", codex=codex, **kw)
+                    self.assertEqual((e["to"], out), ("birchbox", None), kw)
+
+    def test_an_id_from_here_isnt_known_on_another_machine(self):
+        for kw in (dict(target={"environmentId": "e-oak"}), dict(target={"environmentId": "e-unknown"})):
+            self.again()
+            self.assertEqual(self.to(World(), text="Fix it on this machine", clientRequestId="r1"), "birchbox")
+            self.held(World(), "attempt: 2", now=1300.0, text="Fix it on this machine", clientRequestId="r1", **kw)
+            w = World()                                      # and without a usable ledger it isn't let through as one that stays here
+            self.again()
+            os.makedirs(os.path.dirname(self.book.path))
+            with open(self.book.path, "w") as f:
+                f.write("{")
+            self.refused(w, text="Fix it on this machine", clientRequestId="r1", **kw)
+        self.again()
+        e, out = self.go(World(), text="Fix it", clientRequestId="r1", target={"environmentId": "e-oak"})
+        self.assertEqual((e["to"], [r["to"] for r in self.rows()]), ("oakbox", ["oakbox"]))
+        self.assertIn(st.note(e["start"]), out["updatedInput"]["task"])
+
+    def test_requests_routed_before_an_update_count_for_their_half_hour(self):
+        for kw in ({}, dict(text=block())):
+            for age, held in ((60, True), (p.RETRY_WINDOW + 60, False)):
+                self.again()
+                self.state["attempts"] = {p.fingerprint("s1", "delegate_task", {"id": "r1"}): 1000.0 - age}
+                call = {"text": "Fix the cart", "clientRequestId": "r1", **kw}
+                if held:
+                    self.held(World(), "already routed", **call)
+                else:
+                    self.assertTrue(self.to(World(), **call))
+        self.again()
+        self.state["attempts"] = {p.fingerprint("s1", "delegate_task", {"id": "r1"}): 1000.0}
+        self.assertTrue(self.to(World(), text="Fix the cart", clientRequestId="r2"))
+        self.assertTrue(self.to(World(), text=block(attempt=2), clientRequestId="r1"))
+
+    def test_a_start_noted_only_in_the_state_file_counts_like_any_other(self):
+        """The ledger was locked when it started here."""
+        w = World()
+        w.home = os.path.dirname(os.path.dirname(self.book.path))
+        store = p.with_state(w.home)
+        def go(w, i, now=1000.0, **inp):
+            w.book, w.home = st.Ledger(home), home
+            return p.place({"session_id": "s1", "tool_name": "mcp__t3__delegate_task", "tool_use_id": f"c{i}", "permission_mode": "bypassPermissions",
+                            "tool_input": {"task": "Fix the cart", "isolation": "worktree", "clientRequestId": "r1", **inp}}, w, store, now)
+        import fcntl
+        home = w.home
+        os.makedirs(os.path.dirname(self.book.path), exist_ok=True)
+        with open(self.book.path + ".lock", "w") as lock, mock.patch.object(p, "LEDGER_WAIT", 0.02):
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertEqual((go(w, 0)[0]["to"], st.Ledger(home).read(1000.0)), ("birchbox", []))
+            self.assertEqual(go(World(), 1)[1], None)
+        for i in range(3):                                   # free again, and the others have far more room
+            e, out = go(World(), 2 + i, now=1300.0)
+            self.assertEqual((e["to"], out), ("birchbox", None))
+        for kw in (dict(task=block()), dict(task=block(), clientRequestId=None), dict(target={"environmentId": "e-oak"})):
+            e, out = go(World(), 9, now=1300.0, **kw)
+            self.assertEqual((e["to"], out["permissionDecision"]), ("", "deny"), kw)
+        self.assertEqual(go(World(), 10, now=1300.0, clientRequestId="r2", task="Fix the shop")[0]["to"], "oakbox")
+
+    def test_two_hooks_with_one_id_both_reach_this_t3(self):
+        w, inner = World(), []
+        w.data["birchbox"] = base.box(64)
+
+        def meanwhile(**kw):
+            w.git_facts = lambda *a, **k: w.facts
+            inner.append(self.go(World(data=w.data), text="Fix the cart", clientRequestId="r1"))
+            return w.facts
+        w.git_facts = lambda *a, **k: meanwhile()
+        e, out = self.go(w, text="Fix the cart", clientRequestId="r1")
+        self.assertEqual([(x[0]["to"], x[1]) for x in (*inner, (e, out))], [("birchbox", None)] * 2)
+        self.assertEqual(len(self.rows()), 1)
+
+    def test_attempts_only_go_up(self):
+        no = failure("invalid_request")
+        w = World()
+        self.go(w)
+        self.go(w, text=block(project=SHOP, attempt=2))
+        self.assertTrue(self.to(w, text=block(project=SHOP, attempt=2), transcript=self.answered("call2", no)))
+        self.book.change(1000.0, lambda rows: rows.pop(0))         # the first one is over; the second was refused, its retry runs
+        self.book.change(1000.0, lambda rows: rows.pop())
+        self.assertTrue(self.to(w, text="Fix the cart", transcript=self.answered("call2", no)))
+        self.assertEqual([r["attempt"] for r in self.rows()], [2, 2])
+        w.threads = {(self.rows()[-1]["to"], self.rows()[-1]["id"]): "t-9"}
+        for text in (block(project=SHOP, attempt=2), block(project=SHOP), "Fix the cart"):
+            self.held(w, "attempt: 3", now=1300.0, text=text)
+        self.assertTrue(self.to(w, now=1300.0, text=block(project=SHOP, attempt=5)))
+        self.held(w, "attempt: 6", now=1301.0, text=block(project=SHOP, attempt=3))
 
     def test_what_isnt_settled_is_never_pushed_out_and_a_day_ends_it(self):
         w = World()
@@ -554,17 +722,19 @@ class Start(unittest.TestCase):
         rnd = random.Random(7)
         for _ in range(150):
             self.again()
-            w, now, running, last, attempt = World(), 1000.0, 0, None, 1
+            w, now, running, last, attempt, block_seen = World(), 1000.0, "", None, 1, False
             for _ in range(8):
                 w.mute = {n for n in w.boxes if rnd.random() < 0.25}
-                text = rnd.choice([block(project=SHOP, attempt=attempt), "Fix the cart"]) if last else block(project=SHOP, attempt=attempt)
-                inp = {"clientRequestId": "r"} if rnd.random() < 0.4 else {}
+                text = rnd.choice([block(project=SHOP, attempt=attempt), "Fix the cart"])
+                block_seen = block_seen or "needs" in text
+                inp = {"clientRequestId": "r"} if not block_seen or rnd.random() < 0.4 else {}       # with neither it would be another wish
                 e, out = self.go(w, now=now, text=text, transcript=last, codex=rnd.random() < 0.3, **inp)
-                self.assertLess(running if e["to"] else 0, 1, "a second one started")
+                if e["to"] and running:      # T3 answers a repeated id itself, on the machine that knows it
+                    self.assertTrue(e.get("duplicate") and e["to"] == running == "birchbox" and inp, "a second one started")
                 if e["to"]:
                     really = rnd.random() < 0.5
                     if really:
-                        running += 1
+                        running = running or e["to"]
                         if "start" in e:
                             w.threads[(e["to"], e["start"])] = "t-1"
                     # T3 says nothing started only when that is so
@@ -605,6 +775,89 @@ class Start(unittest.TestCase):
             signs = {"x": {"s": sign_in(allowance="a" * 16, worked=worked)}, "y": {"s": sign_in(allowance="a" * 16, paused={"until": 5000, "at": 900})}}
             got = c.shared(signs, {}, "x", 1000)
             self.assertEqual({got[("x", "s")]["paused"], got[("y", "s")]["paused"]}, {want}, worked)
+
+    def test_a_pause_is_remembered_while_its_machine_is_silent_or_busy(self):
+        def world(**paused):
+            w = World()
+            for n, a in (("birchbox", "b" * 16), ("oakbox", "a" * 16), ("elmbox", "a" * 16)):
+                w.said[n]["sign_ins"]["claudeAgent"]["allowance"] = a
+            w.said["elmbox"]["sign_ins"]["claudeAgent"]["paused"] = paused or None
+            return w
+        for quiet in ("silent", "busy", "gone"):
+            for scope, model, to in ((True, "m", "birchbox"), (False, "m", "oakbox"), (False, "big-model", "birchbox")):
+                self.again()
+                self.assertEqual(self.to(world(until=5000, at=900, all=scope), text=block() + "a"), "birchbox")
+                w = world()
+                if quiet == "silent":
+                    w.mute = {"elmbox"}
+                elif quiet == "busy":
+                    w.data["elmbox"].update(load1=40, load5=40)
+                else:
+                    w.data["elmbox"] = None
+                self.assertEqual(self.to(w, now=2000.0, text=block() + "b", target={"model": model}), to, (quiet, scope, model))
+                self.assertEqual(self.to(w, now=5001.0, text=block() + "c", target={"model": model}), "oakbox")       # over
+        self.again()
+        self.to(world(until=5000, at=900), text=block() + "a")
+        w = world()                                          # newer proof: it worked there since
+        w.mute = {"elmbox"}
+        w.said["oakbox"]["sign_ins"]["claudeAgent"]["worked"] = 950
+        self.assertEqual(self.to(w, now=1700.0, text=block() + "b"), "oakbox")
+
+    def test_an_older_answer_never_takes_a_newer_pause_back(self):
+        """Read later, but given before the plan was used up."""
+        def world(paused=None):
+            w = World()
+            w.cache = cache
+            for n, a in (("birchbox", "b" * 16), ("oakbox", "a" * 16), ("elmbox", "b" * 16)):
+                w.said[n]["sign_ins"]["claudeAgent"].update(allowance=a, seen={"at": 990, "ok": True, "offers": True})
+            w.said["oakbox"]["sign_ins"]["claudeAgent"]["paused"] = paused
+            w.data["elmbox"] = None
+            return w
+        cache = {}
+        self.assertEqual(self.to(world(), now=1000.0, text=block() + "a"), "oakbox")                      # there is room, and that is kept
+        out = {"until": 5000, "at": 1003, "all": True}
+        self.assertEqual(self.to(world(out), now=1005.0, text=block(tools="node") + "b"), "birchbox")      # another question hears of the pause
+        self.assertEqual(self.to(world(out), now=1010.0, text=block() + "c"), "birchbox")                  # the first answer is read again
+        self.assertEqual(self.to(world(), now=1030.0, text=block(tools="node >=1") + "d"), "oakbox")       # said later: it is over
+        self.assertEqual(self.state["heard"], [])
+
+    def test_a_pause_from_the_background_beats_an_older_answer(self):
+        w, cache = World(), {}
+        for n, a in (("birchbox", "b" * 16), ("oakbox", "a" * 16), ("elmbox", "a" * 16)):
+            w.said[n]["sign_ins"]["claudeAgent"]["allowance"] = a
+        w.cache = cache
+        self.assertEqual(self.to(w, text=block() + "a"), "oakbox")
+        w.info["elmbox"].update(ts=1005.0, paused=[{"sign_in": "x", "allowance": "a" * 16, "scope": "account", "for": "", "until": 5000, "at": 1003}])
+        self.assertEqual(self.to(w, now=1010.0, text=block() + "b"), "birchbox")
+
+    def test_a_pause_a_machine_reported_in_the_background_counts_too(self):
+        w = World()
+        for n, a in (("birchbox", "b" * 16), ("oakbox", "a" * 16)):
+            w.said[n]["sign_ins"]["claudeAgent"]["allowance"] = a
+        w.data["elmbox"] = None
+        w.info["elmbox"]["paused"] = [{"sign_in": "x", "allowance": "a" * 16, "scope": "account", "for": "", "until": 5000, "at": 900}, 7]
+        self.assertEqual(self.to(w), "birchbox")
+
+    def test_a_sign_in_named_in_the_block_is_binding(self):
+        """Also on this machine, and also when the task has to stay here."""
+        import sbrouterusage
+        w = World(cfg={"ROUTER": "1"})
+        w.th["model"] = {"instanceId": "work", "model": "big-model"}
+        w.logins = lambda: {"work": "claudeAgent", "spare": "claudeAgent"}
+        subs = {}
+        for d in w.said.values():
+            d["sign_ins"] = {"work": sign_in(plan=plan(0.2, 90000), allowance="a" * 16), "spare": sign_in(plan=plan(1.0, 90000), allowance="b" * 16)}
+        for sid, left in (("work", 0.2), ("spare", 1.0)):
+            subs[sid] = {"id": sid, "driver": "claudeAgent", "billing": "subscription", "windows": [
+                {"kind": "week", "left": left, "resets_at": 90000, "read_at": 990}]}
+        sbrouterusage.save_state(w.home, {"subs": subs})
+        with mock.patch.object(p, "ready_logins", return_value={"work": "claudeAgent", "spare": "claudeAgent"}):
+            for text, sid in ((block(), "spare"), (block(provider="work"), None), (block(provider="claude"), "spare")):
+                for stays in ("", " Run it on this machine"):
+                    self.again()
+                    _, out = self.go(w, text=text + stays)
+                    want = None if stays and "provider" in text else sid
+                    self.assertEqual((out["updatedInput"].get("target") or {}).get("providerInstanceId"), want, (text, stays))
 
     def test_two_machines_on_one_plan_and_a_third_on_another_while_it_is_used_up(self):
         """Hosts on allowance A are out, the one on B fills up, and commands run everywhere all the while."""

@@ -265,7 +265,9 @@ Mirroring (a)'s *result* (same UID, groups, limits, port block) with (d)'s *tran
     off now. While one never answered, two machines go on exchanging a sign-in they already share (one has a copy of what
     the other has or had, or both come from the same sign-in); only a machine without one, or signed in there by itself, waits.
     `box login codex --machines` says for whom, and `box login codex --share-with all --on MACHINE` settles it by choice.
-  - A machine with another account keeps it: sign out there to make way for the group's.
+  - A machine with another account keeps it: sign out there to make way for the group's. `--share-with` says so in its answer.
+  - A sign-in that a machine brings along into a group gives way to the group's own. When nobody else there has one, it is the
+    group's from then on; when several brought theirs, the first name's is.
   - Newer means issued later by ChatGPT, as the token itself says; never by a machine's clock or a file's date. Equal or
     unknown: nothing is replaced. An older treehouse can't say, so it only gets one when it has none, or has one this
     machine had before.
@@ -276,7 +278,9 @@ Mirroring (a)'s *result* (same UID, groups, limits, port block) with (d)'s *tran
   - At once: another unit notices that `auth.json` changed and copies it to the group. The tick still does that too.
   - A group change, a sign-out and a renewal wait for each other, up to the last delivery. Leaving the group first makes
     sure that another machine has this very copy or a later one, then compares the file again with Codex's own lock held and
-    removes it before letting go; if none can be reached, it says so and changes nothing.
+    removes it before letting go; if none can be reached, it says so and changes nothing. A machine that has none yet
+    gets it too, unless it signed out on purpose. A sign-in that never was
+    on another machine of the group holds nobody up.
   - With an old copy (a machine that slept): `codex` starts through treehouse's launcher, which compares the time with
     `~/.sharedbox/codex-due`. With less than 10 minutes left the group's newer one gets 2 seconds to arrive (3 at most in
     all). It is never renewed then: Codex does that itself as it starts.
@@ -287,7 +291,10 @@ Mirroring (a)'s *result* (same UID, groups, limits, port block) with (d)'s *tran
     one machine only: `box login codex --logout`.
   - What stays possible: two machines whose copies run out while they can't reach each other, or that start Codex in the same
     moment then, both renew, and one is refused until the other's arrives. A machine that leaves a group keeps its copy until it signs out; whichever
-    of the two renews first ends the other's. A Codex that crashes between renewing and saving loses the sign-in. Codex doesn't show that it is renewing: signing out in those
+    of the two renews first ends the other's. After `codex logout` on one machine the
+    others' copies are dead, which shows only when one is used; until then a machine that joins still takes it. A Codex
+    that crashes between renewing and saving loses the sign-in. Codex doesn't show that it is renewing: signing out in
+    those
     seconds loses the renewed one for the group.
 - A machine that isn't signed in yet: `box boxes setup` lists what's missing, and `box login claude --on
   oakbox` runs the same device login the dashboard uses over the user's SSH and prints the link (for Claude it
@@ -409,7 +416,7 @@ says why it couldn't. A copy cloned from the folder on this machine counts as th
 fetches its commit from here, because "origin" means something else there. A provider that isn't signed in there rules the machine out.
 
 **Never in the way.** A start here costs about 0.2-0.3 s, one that moves about the same with a warm cache. The whole
-hook has 6 seconds, and ends within 7 whatever hangs (an overloaded machine is slow to answer, which is when moving matters most); a machine that doesn't answer in 1.5 s is skipped for a minute. Any error, timeout or missing piece
+hook has 5.5 seconds, and ends within 7 whatever hangs (an overloaded machine is slow to answer, which is when moving matters most); a machine that doesn't answer in 1.5 s is skipped for a minute. Any error, timeout or missing piece
 runs the call unchanged; what it was waiting for is then read in the background for the next start. T3's links, which take
 seconds to read, are used for up to a day and read again in the background. If a moved start fails, the same call again
 runs here, and that machine gets no new ones for 10 minutes. Claude Code's transcript says whether the first call failed, so
@@ -459,25 +466,33 @@ each machine's reasons; the same call again starts here.
 *One allowance counts once.* Two sign-ins on different machines are one allowance when their ids agree (a hash, `sbpause.allowance`), and two
 when they differ. Where one has no id it is a guess: the same reset times, else the same name. Sign-ins are always compared two by two, so an
 unnamed one that may be the same as two known ones doesn't join those. Each sees the agents, starts, refusals and pauses of all that may be
-its own. A pause ends early only when the same allowance worked after it. A nearly used up plan is taken only when no other is left. With the
-router on, another sign-in of the same company may take the task, never one other than the caller named.
+its own. A pause ends early only when the same allowance worked after it, and is remembered until
+the machine that reported it says otherwise in a later answer. A nearly used up plan is taken only when no other is left. With the
+router on, another sign-in of the same company may take the task, never one other than the call or the block names (`provider:` with a sign-in's own name).
 
 *At the start.* Answers are kept for 10 minutes. One that refused is asked again at the next start, and the chosen machine right before its
 start, this one too, unless it answered within 15 seconds. When it refuses then, or doesn't answer, one other is tried, then none. A
 machine without room, or one that refused this very start, gets nothing.
 
-*Never twice* (lib/sbstarts.py). Every start of such a task goes into a ledger (`~/.sharedbox/route-starts.json`) at one place, under its lock,
-right before the hook answers: moved, kept here, sent to a machine the caller chose, or insisted on. The new session's text carries the start's
-id. The same task again, with or without its block, with another title, model or machine, or by another start method, is held until it is known
-what became of the first:
+*Never twice* (lib/sbstarts.py). A call with a block or a `clientRequestId` is reserved in a ledger (`~/.sharedbox/route-starts.json`), and there is
+one way to that: `reserve` in lib/sbplace.py, under the ledger's lock, as the last thing before the hook answers, wherever the start goes:
+moved, kept here, sent to a machine the caller chose, or insisted on. Without the reservation a call with a block is refused, also when time runs
+out, something fails, or the ledger can't be read or written. The new session's text carries the start's id. The same work is the same session with the same
+request id, or with the same text when one of the two calls had a block; another title, model, machine or start method doesn't make it other work.
+It is held until it is known what became of the first:
 - T3 said in the transcript that it started: the same request id is held, one more without it is a wish.
 - T3 refused it in its own form, with a code it only uses before it starts anything: one other machine is tried.
 - Anything else, a cut-off transcript or none (Codex) included: the first machine is asked for a thread with that id. There is one: the
   call is refused and names it. It can't be told, or the start is less than two minutes old: refused until it is known.
 
-A line `attempt: 2` in the block is always a way on, and a start counts for a day. When the ledger can't be read or written, a task with a block
-starts where the call was made and nothing is moved; the file stays as it is for a day. When the hook runs out of time, the call runs as it was
-and the ledger says so, except while it isn't known what became of an earlier start: then it is refused.
+A call with a request id and no block that only ever went to this machine's T3 is T3's own matter: T3 answers a repeated id with the first result.
+Its text gets no id, its repeats go there as they came and are never refused, and no other machine is asked. A repeat that names another machine is
+tracked like any other start, because that T3 doesn't know the id. When the ledger can't be used in time,
+it starts here too, unless the ledger, the state file or the log says that this id was moved.
+
+Every refusal says how to go on. A higher `attempt: 2` in the block is a new wish; attempts of one piece of work only go up, and a call without a
+block belongs to the last one. A call with neither block nor request id is never held, unless it repeats the text of one that had a block: that is
+also the way on when the ledger can't be read. A start counts for a day, and a damaged ledger is left as it is for a day.
 Limits: T3 offers no way to withdraw a request, so one that arrives more than two minutes after it was sent, once another start was allowed, would
 still run. A thread launched without a first message can't say what it needs. `create_threads` ignores the block; the launches it is turned into
 don't.
