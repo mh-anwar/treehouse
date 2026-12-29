@@ -39,3 +39,19 @@ def configure(cfg, by, enable, source):
     sbt3refresh.schedule(sb.load_config())
     return {"ok": True, "message": f"{me} will copy T3 history for the site owner account from the confirmed main machine "
             f"every {sb.backup_every(cfg)} hours. Check box copies status for the result. No services will move."}
+
+
+def refresh(cfg, by, arg):
+    """Request an extra transfer and restore drill without changing where copies go."""
+    owner = sb.owner_account(cfg)
+    if not owner or not owner.pw_uid or owner.pw_name != by:
+        return {"ok": False, "error": "Only the site owner account can request a history refresh."}
+    if arg:
+        return {"ok": False, "error": "Run box copies refresh on the selected standby without a machine name."}
+    state = sbt3refresh.schedule(cfg, requested=True)
+    if state == "started":
+        return {"ok": True, "message": "Requested a fresh history copy and restore test. Check box copies status for the result."}
+    reasons = {"off": "Run this on the selected standby with scheduled history copies enabled.",
+               "busy": "A transfer is already starting or running. Check box copies status.",
+               "recent": "The last attempt was less than 20 minutes ago. Check box copies status."}
+    return {"ok": False, "error": reasons.get(state, "Could not start the transfer. Check box copies status.")}

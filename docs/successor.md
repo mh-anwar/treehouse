@@ -125,6 +125,12 @@ from that machine and no pending handover. The source rechecks its role. Both en
 and SSH work as their own site owner accounts. Installing, joining or upgrading without these two
 settings leaves the schedule off. Turning copies off stops new transfers and leaves saved files alone.
 
+Before planned work on the main, the site owner can request an extra copy and restore test
+with `box copies refresh` on the configured standby. It takes no source name. It uses the same
+signed machine list, refuses overlapping work and waits at least 20 minutes between attempts.
+A successful request means the job started. Check `box copies status --json` for a new `saved`
+time and a passing drill with the same capture time before relying on it.
+
 The standby refreshes at the local backup interval. A failed transfer retries after at least 20 minutes.
 A background job has a 35-minute limit. The standby relays failures to the main machine with a local
 mail or inbox fallback, at most once per day while a failure continues. `box copies status --json` on

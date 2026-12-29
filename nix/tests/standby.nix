@@ -81,6 +81,16 @@ pkgs.testers.runNixOSTest {
         oakbox.succeed("su - ada -c 'box copies check birchbox --json'")
         oakbox.succeed("useradd -m dave")
         oakbox.fail("su - dave -c 'box copies check birchbox'")
+        oakbox.fail("su - dave -c 'box copies refresh'")
+        oakbox.fail("su - ada -c 'box copies refresh'")
+        # Advance the retry window on the fixture without expiring the signed machine records.
+        oakbox.succeed("python3 - <<'PY'\nimport json\np='/var/lib/sharedbox/t3-standby.json'\n"
+                       "s=json.load(open(p))\ns['attempt']-=1201\njson.dump(s, open(p,'w'))\nPY")
+        oakbox.succeed("su - ada -c 'box copies refresh'")
+        oakbox.wait_until_fails("systemctl is-active sharedbox-t3-standby.service", timeout=90)
+        latest = json.loads(oakbox.succeed("cat /var/lib/sharedbox/t3-standby.json"))
+        assert latest["state"] == "saved" and latest["saved"] > state["saved"], latest
+        assert latest["drill"] == {"ok": True, "capture": latest["saved"]}, latest
         oakbox.fail("su - dave -c 'box copies disable'")
         oakbox.succeed("su - ada -c 'box copies disable'")
         birchbox.crash()

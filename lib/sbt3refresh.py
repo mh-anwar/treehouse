@@ -65,33 +65,46 @@ def _failed(cfg, rec, now, why):
     sb.write_json_durable(STATE, rec)
 
 
-def schedule(cfg):
-    """Called by the ten-minute janitor. No background job or network check by default."""
+def schedule(cfg, *, requested=False):
+    """Serialize the maintenance pass and an owner's request before publishing a new attempt."""
+    if not target(cfg):
+        return "off"
+    try:
+        with sb.file_lock(STATE + ".lock", wait=0):
+            return _schedule(cfg, requested)
+    except TimeoutError:
+        return "busy"
+
+
+def _schedule(cfg, requested):
     name = target(cfg)
-    if not name:
-        return
     from sbadmincore import fed_me
     if fed_me(cfg) != name or sbfed.role(cfg, me=name) != "secondary":
-        return
+        return "off"
     now = int(time.time())
     rec = status(cfg, now)
     gap = {"running": LIMIT, "saved": 3600 * sb.backup_every(cfg)}.get(rec["state"], RETRY)
+    if requested and rec["state"] == "saved":
+        gap = RETRY
     if rec.get("attempt") and 0 <= now - rec["attempt"] < gap:
-        return
+        return "busy" if rec["state"] == "running" else "recent"
     if rec["state"] == "failed" and not rec.get("notified"):
         _notify(cfg, rec, now)
     rec.update(state="running", attempt=now)
     rec.pop("error", None)
+    if requested:
+        rec["rehearse"] = True
     sb.write_json_durable(STATE, rec)
     try:
         cmd = ["systemd-run", "--quiet", "--collect", "--unit=sharedbox-t3-standby",
                f"--property=RuntimeMaxSec={LIMIT}", "--property=Nice=10", "--property=IOWeight=20",
                "--", sys.executable, "-I", os.path.join(sb.LIB_DIR, "sharedbox-janitor"), "standby-copy"]
         if subprocess.run(cmd, capture_output=True, timeout=15).returncode == 0:
-            return
+            return "started"
     except (OSError, subprocess.TimeoutExpired):
         pass
     _failed(cfg, rec, now, "Could not start the background transfer.")
+    return "failed"
 
 
 def _owner_command(owner, action, source, *, drill=False):
@@ -138,7 +151,7 @@ def refresh(cfg):
     if not owner or not owner.pw_uid:
         return _failed(cfg, rec, now, "There is no site owner account to receive the history.")
     last = rec.get("drill") or {}
-    due = not (last.get("ok") and type(last.get("capture")) is int and 0 <= now - last["capture"] < DRILL_INTERVAL)
+    due = rec.pop("rehearse", False) or not (last.get("ok") and type(last.get("capture")) is int and 0 <= now - last["capture"] < DRILL_INTERVAL)
     cmd = _owner_command(owner, "fetch", source, drill=due)
     try:
         code = subprocess.run(cmd, cwd="/", stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,

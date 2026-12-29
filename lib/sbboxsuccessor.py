@@ -127,7 +127,7 @@ def cmd_successor(a):
 def cmd_copies(a):
     """`box copies`: chat/project copies are off by default, separate from the Successor rule."""
     op = getattr(a, "op", "status")
-    if op in ("enable", "disable"):
+    if op in ("enable", "disable", "refresh"):
         _require_owner()
         return emit(admin_request({"action": "successor", "op": "copies-" + op, "arg": a.machine or ""}, 60), a.json)
     if op != "status":

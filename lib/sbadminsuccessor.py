@@ -287,6 +287,9 @@ def successor_action(cfg, req, by):
         owner = sb.owner_account(cfg)
         local = req.get("owner_checks_history") is True and owner and owner.pw_name == by
         return successor_test(cfg, owner_checks_history=bool(local))
+    if op == "copies-refresh":
+        import sbcopysetup
+        return sbcopysetup.refresh(cfg, by, arg)
     if op in ("copies-enable", "copies-disable"):
         import sbcopysetup
         return sbcopysetup.configure(cfg, by, op == "copies-enable", arg)

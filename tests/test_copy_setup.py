@@ -36,6 +36,16 @@ class CopySetup(unittest.TestCase):
         self.write.assert_not_called()
         self.schedule.assert_not_called()
 
+    def test_refresh_uses_existing_selection_only_and_does_not_change_settings(self):
+        self.assertFalse(setup.refresh(self.cfg, "bob", "")["ok"])
+        self.assertFalse(setup.refresh(self.cfg, "ada", "oak")["ok"])
+        self.schedule.assert_not_called()
+        for state in ("off", "recent", "busy", "failed", "started"):
+            self.schedule.return_value = state
+            self.assertEqual(setup.refresh(self.cfg, "ada", "")["ok"], state == "started")
+            self.schedule.assert_called_with(self.cfg, requested=True)
+        self.write.assert_not_called()
+
     def test_enable_then_disable_while_main_is_down(self):
         self.assertTrue(setup.configure(self.cfg, "ada", True, "oak")["ok"])
         self.assertEqual(setup.sbt3refresh.target(self.cfg), "elm")

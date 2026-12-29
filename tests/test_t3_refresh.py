@@ -188,6 +188,28 @@ class Refresh(unittest.TestCase):
         self.assertEqual(self.status()["source"], "ash")
         self.assertEqual(self.status()["drill"]["capture"], self.clock())
 
+    def test_extra_drill_never_races_scheduled_work_or_bypasses_source_check(self):
+        with sb.file_lock(r.STATE + ".lock", wait=0):
+            self.assertEqual(r.schedule(self.cfg, requested=True), "busy")
+        self.run.assert_not_called()
+        r.schedule(self.cfg)
+        r.refresh(self.cfg)
+        self.assertEqual(r.schedule(self.cfg, requested=True), "recent")
+        self.clock.return_value += 1200
+        self.docs["oak"]["ts"] = self.clock()
+        self.assertEqual(r.schedule(self.cfg, requested=True), "started")
+        self.assertEqual(r.schedule(self.cfg), "busy")
+        self.assertEqual(r.schedule(self.cfg, requested=True), "busy")
+        r.refresh(self.cfg)
+        self.assertIn("SHAREDBOX_REHEARSE_AFTER_FETCH=1", self.run.call_args.args[0])
+        self.assertEqual(self.status()["drill"], {"capture": self.clock(), "ok": True})
+        self.clock.return_value += 1200
+        self.assertEqual(r.schedule(self.cfg, requested=True), "started")
+        self.book.return_value = {}
+        r.refresh(self.cfg)
+        self.assertEqual(self.status()["state"], "failed")
+        self.assertEqual(self.status()["saved"], 101200)
+
     def test_busy_is_deferred_without_alert_or_overwriting_last_capture(self):
         r.schedule(self.cfg)
         self.run.return_value.returncode = r.sbt3standby.BUSY
