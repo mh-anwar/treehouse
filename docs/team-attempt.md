@@ -55,10 +55,42 @@ box team --as page attempt publish 7 --gen 1 --commit "$(git rev-parse HEAD)" --
 
 Publication requires a reachable commit. The output branch tip takes
 precedence over an earlier checkpoint. A build still at its base has no
-result. A repeated report has no additional effect. The merge queue still
-has to verify the tested commit on the real target before the task is done.
-The internal `accept` event checks the
-generation and published commit. There is no command to skip those checks.
+result. If the branch holds a different commit, push the intended commit
+and try again, or publish the commit already there. Once published, that
+revision stays fixed. If more commits follow it, recovery points out the
+newer work and keeps the original revision for verification.
+
+## Finish without the merge queue
+
+The task creator, owner or coordinator account can close a managed task
+with its current build generation. For work in the merge queue, let the
+queue finish it or withdraw it first. Any required independent tests and
+review must pass before either command can close the task.
+
+After integration, use `finish`. It checks that the target branch contains
+the published build commit, even if other changes have landed since.
+By default it checks the team repository's default branch. Use `--target`
+to name another target. The worker's output branch cannot be the target.
+
+```sh
+box team attempt finish 7 --gen 1 --target main
+```
+
+For a project hosted elsewhere, give `--repo` a checkout or remote address.
+For example, from a project checkout, use
+`box team attempt finish 7 --gen 1 --repo . --target main`.
+This checks the checkout's origin. Local commits alone do not count.
+The command fetches into a private copy and never pushes. The board records
+the branch and revisions without the checkout path or remote address.
+
+If the task needs no change, cancel it with a short public reason.
+
+```sh
+box team attempt cancel 7 --gen 1 --reason "Already covered by another change."
+```
+
+Both commands check the generation under the board lock and let dependent
+tasks continue. Cancellation records the reason without accepting a commit.
 
 ## Decide what to resume
 

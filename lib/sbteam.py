@@ -211,7 +211,11 @@ def fold(events):
         elif (t in ("claim", "progress", "done", "release", "blocked")
               and type(ev.get("task")) is int and ev["task"] in tasks):
             k = tasks[ev["task"]]
-            if k.get("attempts") and sbteamattempt.check(state, ev):
+            # A managed completion must pass the queue and review gates on replay too.
+            guards = (sbteamattempt,) if k.get("attempts") else ()
+            if t == "done" and "resolution" in ev:
+                guards = PARTS
+            if any(part.check(state, ev) for part in guards):
                 state.setdefault("conflicts", []).append(ev)
                 continue
             k["last"] = ev.get("ts")
@@ -264,7 +268,7 @@ def _check(state, ev):
     return next((err for part in PARTS if (err := part.check(state, ev))), None)
 
 
-def append(tdir, ev, check=True):
+def append(tdir, ev, check=True, *, project=None):
     """Append one event under an exclusive flock; returns the stored event (with id/ts) or raises ValueError."""
     if ev.get("type") not in TYPES:
         raise ValueError(f"unknown event type {ev.get('type')!r}")
@@ -284,7 +288,7 @@ def append(tdir, ev, check=True):
             state = fold(events)
             now = round(time.time(), 3)
             sbteamattempt.expire(state, now)
-            replay = sbteamattempt.prepare(state, ev, os.path.join(tdir, REPO), now)
+            replay = sbteamattempt.prepare(state, ev, os.path.join(tdir, REPO), now, project)
             if replay is not None:
                 original = next(e for e in events if e["id"] == replay)
                 if ev["type"] == "attempt" and ev.get("op") in ("start", "takeover"):
@@ -1310,9 +1314,21 @@ class Context:
         events = self.events()
         return fold(events if through is None else (e for e in events if e["id"] <= through))
 
-    def append(self, ev):
+    def append(self, ev, *, repo=None):
         """One event as this caller, under the board's lock. ValueError when a check refuses it."""
-        return append(self.tdir, {"by": self.user, "as": self.label, **ev})
+        event = {"by": self.user, "as": self.label, **ev}
+        if repo is None:
+            return append(self.tdir, event)
+        # Fetch before locking the board. Only the branch and verified revisions go on it.
+        if not repo:
+            raise ValueError("Name the project checkout or remote.")
+        try:
+            mirror = sbteammerge.Mirror(self, *sbteammerge.where_is(repo, self))
+            event["target"] = ev.get("target") or mirror.default_target()
+            project = (mirror.git_dir, mirror.fetch(event["target"]))
+        except (sbteammerge.Stop, sbteammerge.GitError) as ex:
+            raise ValueError(str(ex)) from None
+        return append(self.tdir, event, project=project)
 
     def private(self, *parts):
         """A path in this account's own folder for the team: thread ids, paths, anything teammates have no use for."""

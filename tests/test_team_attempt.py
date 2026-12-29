@@ -401,6 +401,10 @@ class AttemptTest(unittest.TestCase):
         build, test = self.push("page"), self.push("tests", "tests")
         self.post(**self.event("publish", gen=2, commit=build, by="bob", **{"as": "page"}))
         self.post(**self.event("publish", gen=1, commit=test, by="ada", stage="test"))
+        self.git("update-ref", "refs/heads/main", build)
+        for op in (("finish", 1), ("cancel", 1, "--reason", "No change needed.")):
+            error = self.cli("attempt", *op, "--gen", 2, ok=False)["error"]
+            self.assertIn("review", error)
         self.start("review", stage="review", worker="alice/review")
         command = ("review", "status", 1)
         revision = self.cli(*command)["revision"]
@@ -440,6 +444,8 @@ class AttemptTest(unittest.TestCase):
         for _ in range(2):
             self.post(**self.event("accept", gen=3, commit=changed))
         self.assertEqual(sum(a["state"] == "accepted" for a in self.task()["attempts"]), 1)
+        self.cli("attempt", "finish", 1, "--gen", 3)
+        self.assertEqual(self.task()["state"], "done")
 
     @unittest.skipUnless("update" in team.TYPES, "Needs the team planner")
     def test_real_dependency_cycle_and_concurrent_stage_gate(self):
@@ -726,6 +732,99 @@ class AttemptTest(unittest.TestCase):
         result = self.cli("attempt", "takeover", 1, "--gen", 1, "--launch", "retry")
         self.assertEqual(result["attempt"]["commit"], tip)
         self.assertEqual(result["attempt"]["gen"], 1)
+
+    def test_finish_requires_current_generation_authority_and_actual_target(self):
+        child = self.post(type="task", text="Next step", needs=[1])["id"]
+        self.start(out="page", worker="bob/page")
+        finish = ("attempt", "finish", 1, "--gen", 1)
+        self.cli(*finish, ok=False)
+        build = self.push("page")
+        self.cli("attempt", "publish", 1, "--gen", 1, "--commit", build)
+        self.cli(*finish, ok=False)
+        self.cli(*finish, "--target", "page", ok=False)
+        self.cli(*finish, "--target", "main~1", ok=False)
+        tip = self.commit("another change", build)
+        self.git("update-ref", "refs/heads/main", tip)
+        self.cli(*finish, user="ada", ok=False)
+        self.cli(*finish, "--commit", tip, ok=False)
+        self.cli("attempt", "finish", 1, "--gen", 2, ok=False)
+        self.cli("attempt", "finish", 1, ok=False)
+        self.cli("attempt", "start", child, "--launch", "next", "--base", tip, ok=False)
+        self.cli(*finish, user="bob", label="lead")
+        self.assertEqual(self.task()["state"], "done")
+        self.assertEqual(self.task()["accepted"], tip)
+        self.assertEqual(attempts.current(self.task())["state"], "accepted")
+        self.assertEqual(self.cli("recover")["rows"], [])
+        self.cli("attempt", "start", child, "--launch", "next", "--base", tip)
+
+    def test_finish_on_project_origin_uses_remote_branch_and_keeps_paths_private(self):
+        self.start(out="page")
+        build = self.push("page")
+        self.cli("attempt", "publish", 1, "--gen", 1, "--commit", build)
+        remote = self.folder / "project.git"
+        checkout = self.folder / "checkout"
+        self.git("clone", "--bare", str(self.repo), str(remote))
+        self.git("clone", str(remote), str(checkout))
+        self.git("-C", str(checkout), "branch", "release", build)
+        finish = ("attempt", "finish", 1, "--gen", 1, "--repo", checkout, "--target", "release")
+        self.cli(*finish, ok=False)
+        self.git("-C", str(remote), "update-ref", "refs/heads/release", build)
+        self.cli(*finish)
+        self.assertEqual(self.task()["accepted"], build)
+        self.assertIn("release", self.task()["result"])
+        self.assertNotIn(str(self.folder), self.board.read_text())
+
+    def test_cancel_requires_reason_and_current_generation_then_frees_dependents(self):
+        child = self.post(type="task", text="Next step", needs=[1])["id"]
+        self.start(out="page", worker="bob")
+        self.cli("attempt", "fail", 1, "--gen", 1, user="bob")
+        self.cli("attempt", "takeover", 1, "--gen", 1, "--launch", "new", "--worker", "bob")
+        cancel = ("attempt", "cancel", 1, "--gen")
+        reason = ("--reason", "Already covered by another change.")
+        self.cli(*cancel, 1, *reason, ok=False)
+        self.cli(*cancel, 2, ok=False)
+        self.cli(*cancel, 2, "--reason", " ", ok=False)
+        self.cli(*cancel, 2, "--reason", "See /home/alice/page", ok=False)
+        self.cli(*cancel, 2, "--reason", "See private-thread", thread="private-thread", ok=False)
+        self.cli(*cancel, 2, *reason, user="ada", ok=False)
+        self.cli("handoff", "transfer", 1, "--recipient", "ada")
+        self.cli(*cancel, 2, *reason, user="ada", label="lead")
+        self.assertEqual(self.task()["state"], "done")
+        self.assertNotIn("accepted", self.task())
+        self.assertIn(reason[1], self.task()["result"])
+        self.assertEqual(self.cli("recover")["rows"], [])
+        self.cli("attempt", "start", child, "--launch", "next", "--base", self.base)
+
+    def test_finish_racing_cancel_has_one_replayable_outcome(self):
+        self.start(out="page")
+        build = self.push("page")
+        self.cli("attempt", "publish", 1, "--gen", 1, "--commit", build)
+        self.git("update-ref", "refs/heads/main", build)
+        close = dict(type="done", by="alice", task=1, gen=1, stage="build")
+        finish = dict(close, resolution="finished")
+        cancel = dict(close, resolution="cancelled", reason="No change needed.")
+        winner, = self.race(finish, cancel)
+        before = self.board.read_bytes()
+        self.assertEqual(self.post(**(finish if winner["resolution"] == "finished" else cancel)), winner)
+        self.assertEqual(self.board.read_bytes(), before)
+        self.assertEqual(self.task()["state"], "done")
+        self.assertEqual(self.task().get("accepted"), build if winner["resolution"] == "finished" else None)
+
+    def test_explicit_completion_respects_queue_and_required_review(self):
+        self.start(out="page")
+        build = self.push("page")
+        self.cli("attempt", "publish", 1, "--gen", 1, "--commit", build)
+        self.git("update-ref", "refs/heads/main", build)
+        self.post(type="merge", op="submit", task=1, repo="team", target="main", commit=build)
+        for op in (("finish", 1), ("cancel", 1, "--reason", "No change needed.")):
+            error = self.cli("attempt", *op, "--gen", 1, ok=False)["error"]
+            self.assertIn("queue", error)
+        team.append(self.folder, dict(type="done", task=1, gen=1, stage="build", by="alice", resolution="finished",
+                                      commit=build, target="main", tip=build), check=False)
+        self.assertNotEqual(self.task()["state"], "done")
+        self.post(type="merge", op="withdraw", task=1)
+        self.cli("attempt", "finish", 1, "--gen", 1)
+        self.assertEqual(self.task()["state"], "done")
 
     def test_checkpoint_disagreement_does_not_hide_either_commit(self):
         self.start(out="page")
