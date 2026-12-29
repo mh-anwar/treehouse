@@ -74,6 +74,25 @@ class NixOS(unittest.TestCase):
             self.assertEqual([f["title"] for f in self.a.findings], [f"new since last audit: {by_hand}"])
             self.assertEqual(list(self.a.new_baseline["watched"]), [by_hand])
 
+    def test_an_empty_preload_file_is_no_finding(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "ld.so.preload")
+            real = os.lstat
+
+            def lstat(p, uid=0, **k):
+                st = real(p, **k)
+                return os.stat_result((*st[:4], uid, *st[5:])) if p == path else st
+            for text, mode, uid, want in (("", 0o644, 0, []), ("/tmp/x.so\n", 0o644, 0, ["watched"]),
+                                          ("", 0o666, 0, ["watched"]), ("", 0o644, 1000, ["watched"])):
+                with open(path, "w") as f:
+                    f.write(text)
+                os.chmod(path, mode)
+                self.a.findings, self.a.baseline = [], {"watched": {}}
+                with mock.patch.object(sbaudit, "WATCHED", [path]), mock.patch.object(sbaudit, "PRELOAD", path), \
+                        mock.patch.object(sbaudit.os, "lstat", lambda p, **k: lstat(p, uid, **k)):
+                    self.a.check_watched()
+                self.assertEqual(self.ids(), want, (text, oct(mode), uid))
+
     def test_what_the_configuration_wrote_is_no_finding(self):
         rule = "ada ALL=(ALL:ALL) NOPASSWD: ALL"
         for static, want in ((rule, []), ("something else", ["nopasswd"])):

@@ -35,7 +35,7 @@ AUDIT_DIR = os.path.join(sb.STATE_DIR, "audit")
 LAST = os.path.join(AUDIT_DIR, "last.json")
 BASELINE = os.path.join(AUDIT_DIR, "baseline.json")
 
-RULES = 2   # raised when a check reports less than before: findings saved under older rules are not looked at again
+RULES = 3   # raised when a check reports less than before: findings saved under older rules are not looked at again
 
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2, "info": 3}
 TAILNET4 = ipaddress.ip_network("100.64.0.0/10")
@@ -45,7 +45,8 @@ PRIV_GROUPS = ("sudo", "admin", "wheel", "docker", "lxd", "incus-admin", "adm", 
 MINERS = re.compile(r"xmrig|kdevtmpfsi|kinsing|minerd|cpuminer|nbminer|t-rex|lolminer|phoenixminer"
                     r"|xmr-stak|ccminer|ethminer|\bsrbminer", re.I)
 SUSPICIOUS_PORTS = {1080, 3333, 4444, 5555, 6666, 6667, 6697, 7777, 9050, 14444, 14433, 45700}
-WATCHED = ["/etc/sudoers", "/etc/sudoers.d/*", "/etc/ld.so.preload", "/etc/pam.d/*",
+PRELOAD = "/etc/ld.so.preload"
+WATCHED = ["/etc/sudoers", "/etc/sudoers.d/*", PRELOAD, "/etc/pam.d/*",
            "/etc/ssh/sshd_config", "/etc/ssh/sshd_config.d/*", "/etc/crontab", "/etc/cron.d/*",
            "/etc/cron.daily/*", "/etc/cron.hourly/*", "/etc/systemd/system/*.service",
            "/etc/systemd/system/*.timer", "/etc/profile.d/*", "/etc/environment",
@@ -67,6 +68,18 @@ def read(path):
             return f.read()
     except OSError:
         return None
+
+
+def empty_preload(path):
+    """An empty /etc/ld.so.preload loads nothing, and treehouse leaves one: systemd makes the file to have something to
+    mount over when a request's sandbox hides it (sbreqagent.sandbox_argv). Only root may be able to write it."""
+    if path != PRELOAD:
+        return False
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and st.st_size == 0 and st.st_uid == 0 and not st.st_mode & 0o022
 
 
 def in_store(path):
@@ -404,7 +417,7 @@ class Audit:
         hashes = {}
         for pat in WATCHED:
             for p in glob.glob(pat):
-                if os.path.isfile(p) and not from_config(p):
+                if os.path.isfile(p) and not from_config(p) and not empty_preload(p):
                     hashes[p] = sha(p)
         prev = self.baseline.get("watched")
         if prev is not None:
