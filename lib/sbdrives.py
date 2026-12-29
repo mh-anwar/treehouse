@@ -226,7 +226,11 @@ def boot_id():
 def plain(path):
     """Only folders, files and links, all this account's, on one filesystem: a socket, a pipe or a mounted folder in it, or
     something of another account, and it stays where it is."""
-    me, top = os.getuid(), os.lstat(path)
+    me = os.getuid()
+    try:
+        top = os.lstat(path)
+    except OSError:  # gone since the idle list was made (its owner cleaned up): nothing to move
+        return False
     if not stat.S_ISDIR(top.st_mode) or top.st_uid != me:
         return False
     stack = [path]

@@ -132,6 +132,22 @@ class Idle(unittest.TestCase):
         self.assertEqual(os.listdir(self.tmp), ["render"])  # nothing left over
         self.assertEqual(self.go()["moved"], 0)
 
+    def test_a_folder_deleted_mid_pass_is_skipped_not_a_crash(self):
+        """The idle list is made first and each folder checked later: one its owner deleted in between crashed the pass."""
+        gone, kept = self.folder("gone"), self.folder("kept")
+        real = sbclean.tree_size
+
+        def size_then_delete(p):
+            n = real(p)
+            if p == gone:
+                shutil.rmtree(gone)
+            return n
+        with mock.patch.object(sbclean, "tree_size", size_then_delete):
+            rep = self.go()
+        self.assertEqual(rep["moved"], 1)
+        self.assertTrue(os.path.islink(kept))
+        self.assertFalse(os.path.lexists(gone))
+
     def test_what_stays(self):
         self.used = {self.folder("server") + "/sub"}
         self.folder("tmux-1000"), self.folder("tiny", 10)
