@@ -8,6 +8,8 @@ import base64
 import io
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -18,6 +20,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "lib"))
 import sbtestenv  # noqa: E402,F401  (first: shared conf/state for the run)
+import sbmulti  # noqa: E402
 
 TMP = tempfile.mkdtemp(prefix="sbaccounts-")
 _home, os.environ["HOME"] = os.environ.get("HOME"), TMP
@@ -97,7 +100,7 @@ class AccountGroups(unittest.TestCase):
 
     def fleet(self, **machines):
         f = Fleet(**machines)
-        for p in (mock.patch.object(box, "fed_remote_json", f),
+        for p in (mock.patch.object(box, "fed_send_json", f),
                   mock.patch.object(box, "fed_peers", return_value={m: "" for m in machines}),
                   mock.patch.object(box, "portal_logged_in", return_value=True)):
             p.start()
@@ -110,7 +113,7 @@ class AccountGroups(unittest.TestCase):
     def test_peer_rejection_beats_timestamp_and_is_reported_without_tool_output(self):
         with mock.patch.object(box, "fed_peers", return_value={"oakbox": ""}), \
                 mock.patch.object(box, "peer_accounts", return_value={"codex": {"age": 100, "state": "rejected"}}), \
-                mock.patch.object(box, "fed_remote_json", return_value={"state": "rejected", "error": "private"}), \
+                mock.patch.object(box, "fed_send_json", return_value={"state": "rejected", "error": "private"}), \
                 mock.patch.object(box, "fed_peer_note") as note:
             self.assertFalse(box.account_groups("codex")["oakbox"]["signed_in"])
             row = box.portal_peer_login("codex", check=True, box="oakbox")["boxes"][0]
@@ -171,7 +174,7 @@ class AccountGroups(unittest.TestCase):
         def rotate(peer):
             self.write("codex", codex("rt-2", "2026-01-02T00:00:00Z"), 2000)
             return {"codex": acct("birchbox")}
-        with mock.patch.object(box, "peer_accounts", side_effect=rotate), mock.patch.object(box, "fed_remote_json") as send:
+        with mock.patch.object(box, "peer_accounts", side_effect=rotate), mock.patch.object(box, "fed_send_json") as send:
             box.account_push(["oakbox"])
             send.assert_not_called()
         box.set_account_group("codex", "work")
@@ -259,6 +262,58 @@ class AccountGroups(unittest.TestCase):
         self.assertTrue(put({"token": TOK, "mtime": 9000})["kept"])  # no group = shared
         self.assertNotIn("kept", put({"token": TOK, "mtime": 9000, "group": "elmbox"}))
         self.assertEqual(box.fed_read(box.CLAUDE_TOKEN).strip(), TOK)
+
+
+class RightMachine(unittest.TestCase):
+    """A sign-in goes to the machine that was meant and to this person's account there, or nowhere (sbboxcore.fed_pinned)."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp(prefix="sbpin-")
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.hosts, self.accounts = os.path.join(self.d, "known_hosts"), os.path.join(self.d, "owner-accounts.json")
+        with open(self.hosts, "w") as f:
+            f.write("oakbox,100.64.0.2 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n")
+        self.owner = None
+        for p in (mock.patch.object(box, "FED_HOSTS", self.hosts), mock.patch.object(box, "FED_ACCOUNTS", self.accounts),
+                  mock.patch.object(box.sb, "boxes", lambda cfg: {"birchbox": "100.64.0.1", "oakbox": "100.64.0.2", "elmbox": "100.64.0.3"}),
+                  mock.patch.object(box.sb, "owner_account", lambda cfg: self.owner)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def goes_to(self, peer):
+        """What ssh itself makes of it, with a config that sends every name somewhere else."""
+        conf = os.path.join(self.d, "config")
+        with open(conf, "w") as f:
+            f.write("Host *\n  HostName 203.0.113.9\n  User mallory\n  ProxyJump 203.0.113.8\n  HostKeyAlias other\n  StrictHostKeyChecking no\n"
+                    "  UserKnownHostsFile /dev/null\n  ControlMaster auto\n  ControlPath /tmp/shared-%r\n  ForwardAgent yes\n")
+        out = subprocess.run(["ssh", "-F", conf, "-G", *box.fed_pinned(peer), *sbmulti.SSH_OPTS, peer], capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return dict(ln.split(" ", 1) for ln in out.stdout.splitlines() if " " in ln)
+
+    def test_a_name_that_points_elsewhere_changes_nothing(self):
+        got = self.goes_to("oakbox")
+        want = {"hostname": "100.64.0.2", "user": box.ME.pw_name, "hostkeyalias": "oakbox", "userknownhostsfile": self.hosts,
+                "forwardagent": "no", "controlmaster": "false"}
+        self.assertEqual({k: got.get(k) for k in want}, want)
+        self.assertIn(got["stricthostkeychecking"], ("true", "yes"))
+        self.assertFalse({"proxyjump", "proxycommand", "controlpath"} & {k for k, v in got.items() if v != "none"})
+
+    def test_the_owner_account_has_another_name_there(self):
+        self.owner = box.ME
+        self.assertIsNone(box.fed_pinned("oakbox"))            # not said yet: nothing is sent
+        box.sb.write_json(self.accounts, {"oakbox": "ada", "elmbox": "-oProxyCommand=x"})
+        self.assertEqual(self.goes_to("oakbox")["user"], "ada")
+        self.assertIsNone(box.fed_pinned("elmbox"))
+
+    def test_nothing_leaves_for_a_machine_that_isnt_known(self):
+        with mock.patch.object(box.subprocess, "run") as run:
+            for peer in ("elmbox", "stranger"):
+                r = box.fed_send_json(peer, "box _portal account-put", "secret")
+                self.assertFalse(r["ok"])
+                self.assertIn("confirmed who it is", r["error"])
+            os.unlink(self.hosts)
+            self.assertFalse(box.fed_send_json("oakbox", "box _portal account-put", "secret")["ok"])
+            run.assert_not_called()
 
 
 if __name__ == "__main__":

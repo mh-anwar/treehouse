@@ -116,6 +116,27 @@ def fed_pull(cfg, st, boxes, me, now):
         st["applied"]["err:" + peer] = why
 
 
+def identities_publish(known_hosts, docs):
+    """What box's fed_pinned checks before a sign-in goes to another machine: each one's host key, and what the owner account is
+    called there. Only from the signed rosters, and only root can change it."""
+    names = {}
+    for p, d in docs.items():
+        own = d.get("owner_ssh") if isinstance(d.get("owner_ssh"), dict) else {}
+        name = d.get("owner_name") or own.get("name")
+        if isinstance(name, str) and sbfed.OWNER_NAME_RE.fullmatch(name):
+            names[p] = name
+    d = os.path.join(sb.STATE_DIR, "fed")
+    for path, text in ((os.path.join(d, "known_hosts"), "".join(ln + "\n" for ln in known_hosts)),
+                       (os.path.join(d, "owner-accounts.json"), json.dumps(names, sort_keys=True))):
+        try:
+            with open(path) as fh:
+                same = fh.read() == text
+        except OSError:
+            same = False
+        if not same:
+            sbfed.write_private(path, text, mode=0o644)
+
+
 def fed_sync_once(cfg, a=None):
     force = bool(getattr(a, "force", False))
     joins_settle(cfg)            # a machine being added or removed when this one stopped: finished first
@@ -197,7 +218,7 @@ def fed_sync_once(cfg, a=None):
         d = sb.read_json(FED_DRIFT, {}) or {}
         return {**list_for_roster(cfg, boxes, me, my_role), "links": sbjoin.links_of(boxes, me, signers_keys(), st["docs"]),
                 "t3_copy": sbt3refresh.report(cfg, me, now) if my_role == "secondary" else None,
-                "owner_ssh": owner_ssh, "differs": sorted(d.get("differs") or {})[:40] if my_role == "secondary" else None}
+                "owner_ssh": owner_ssh, "owner_name": owner.pw_name if owner else None, "differs": sorted(d.get("differs") or {})[:40] if my_role == "secondary" else None}
     doc = sbfed.build_roster(me, my_role, users, time.time_ns() // 1_000_000, now, host_key,
                              power, my_holds, roster_handover(hs), public=public_tunnel(cfg),
                              record=sbrecord.public_copy(my_record),
@@ -276,6 +297,7 @@ def fed_sync_once(cfg, a=None):
     known = sb.read_json(MACHINES_BOOK, {}) or {}    # a new machine's host key, until its own roster says it
     host_keys = {n: {"host_key": e.get("host_key")} for n, e in (known.get("machines") or {}).items()}
     kh = sbfed.known_hosts_lines(boxes, {**host_keys, **docs})
+    identities_publish(kh, docs)
     # A removal can outlive the receipt cache. Confirm every managed update before closing it.
     removing = forget_waiting()
     applied = True

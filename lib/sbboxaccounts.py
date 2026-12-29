@@ -15,7 +15,7 @@ import time
 import sbcommon as sb
 import sbconnect
 from sbboxcore import (
-    CFG, CLAUDE_TOKEN_RE, FED_STATE, HOME, T3_UNIT, fed_nudge, fed_peers, fed_read, fed_remote_json, me_box, sctl,
+    CFG, CLAUDE_TOKEN_RE, FED_STATE, HOME, T3_UNIT, fed_nudge, fed_peers, fed_read, fed_send_json, me_box, sctl,
     tail, user_env)
 from sbboxagents import (
     AGENTS, GH_HOSTS, PORTAL_LOGINS, SIGNED_OUT, file_version, gh_ok, git_ident, logged_in, nonempty, saved_sign_in)
@@ -552,10 +552,10 @@ def _account_put(key, req):
 
 def peer_accounts(peer):
     """{key: {"group", "age"}} on another machine; an older treehouse answers only for Claude."""
-    info = fed_remote_json(peer, "box _portal accounts-info", timeout=60)
+    info = fed_send_json(peer, "box _portal accounts-info", timeout=60)
     if info.get("ok") and isinstance(info.get("accounts"), dict):
         return {k: v for k, v in info["accounts"].items() if k in ACCOUNT_FILES and isinstance(v, dict)}
-    old = fed_remote_json(peer, "box _portal claude-token-info", timeout=60)
+    old = fed_send_json(peer, "box _portal claude-token-info", timeout=60)
     if not old.get("ok"):
         return None
     g = old["group"] if isinstance(old.get("group"), str) else (peer if old.get("own") else "")
@@ -582,10 +582,10 @@ def account_push(peers, notes=None, keys=None, infos=None):
             if account_group(k) != g or file_version(ACCOUNT_FILES[k]) != version:
                 continue  # the sign-in changed during SSH discovery, retry on the next pass
             if v.get("old"):  # an older treehouse: its own Claude-only call
-                r = fed_remote_json(peer, "box _portal claude-token-put",
+                r = fed_send_json(peer, "box _portal claude-token-put",
                                     json.dumps({"token": text.strip(), "mtime": age, "group": g}), timeout=60)
             else:
-                r = fed_remote_json(peer, "box _portal account-put",
+                r = fed_send_json(peer, "box _portal account-put",
                                     json.dumps({"key": k, "text": text, "age": age, "group": g}), timeout=60)
             if notes is not None and r.get("different_account"):
                 notes.append(f"{peer} kept a different {ACCOUNT_LABELS[k]} sign-in. Sign out there and choose Shared account to replace it.")
@@ -644,9 +644,9 @@ def account_share(key, choice, box=None):
     if box == here:
         set_account_group(key, g)
     elif groups[box].get("old"):
-        r = fed_remote_json(box, f"box _portal claude-group-set {shlex.quote(g or '-')}", timeout=60)
+        r = fed_send_json(box, f"box _portal claude-group-set {shlex.quote(g or '-')}", timeout=60)
     else:
-        r = fed_remote_json(box, f"box _portal account-group-set {key} {shlex.quote(g or '-')}", timeout=60)
+        r = fed_send_json(box, f"box _portal account-group-set {key} {shlex.quote(g or '-')}", timeout=60)
     if box != here and not r.get("ok"):
         return {"ok": False, "error": str(r.get("error") or f"{box} didn't answer.")[:300]}
     if groups[box]["group"] != g:
@@ -657,7 +657,7 @@ def account_share(key, choice, box=None):
     if src == here:
         account_push([m for m in groups if m != here], keys=(key,))
     elif src:
-        fed_remote_json(src, f"box _portal account-push {key}", timeout=300)
+        fed_send_json(src, f"box _portal account-push {key}", timeout=300)
     st = sb.read_json(FED_STATE, {}) or {}  # the dashboard shows the new groups now, not after the next link pass
     known = [m for m in groups if m != here and isinstance((st.get("peers") or {}).get(m), dict)]
     for m in known:

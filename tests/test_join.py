@@ -872,6 +872,17 @@ class Attacks(Group):
         users = sb.read_json(self.path("oakbox", "users.json"))["users"]
         self.assertEqual((users["evil"]["status"], users["dave"]["status"], users["dave"]["home_box"]), ("suspended", "active", "birchbox"))
 
+    def test_who_is_who_comes_from_the_signed_rosters(self):
+        """What box's fed_pinned reads before a sign-in goes to another machine."""
+        self.join()
+        self.sync("birchbox")
+        known, owners = self.path("birchbox", "fed/known_hosts"), self.path("birchbox", "fed/owner-accounts.json")
+        self.assertEqual(sb.read_json(owners), dict.fromkeys(("cedarbox", "elmbox", "oakbox"), "ada"))
+        self.assertEqual(os.stat(known).st_mode & 0o777, 0o644)
+        self.ask("birchbox", "remove", "cedarbox")
+        self.pump()
+        self.assertEqual(sb.read_json(owners), dict.fromkeys(("elmbox", "oakbox"), "ada"))
+
     def test_a_used_code_gives_nothing_back(self):
         """The machine kept its code: from another address, or after a permission was taken away, it changes nothing."""
         code = self.code(owner_ssh=True)

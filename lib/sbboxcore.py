@@ -170,6 +170,52 @@ def fed_remote_json(dest, cmd, input_text=None, timeout=120):
         return {"ok": False, "error": "no answer"}
 
 
+FED_HOSTS = os.path.join(sb.STATE_DIR, "fed", "known_hosts")     # root writes both from the signed rosters (fed-sync)
+FED_ACCOUNTS = os.path.join(sb.STATE_DIR, "fed", "owner-accounts.json")
+
+
+def fed_pinned(peer):
+    """ssh arguments that reach exactly the linked machine `peer`, as this person's own account there, whatever a name in
+    ~/.ssh/config points to: its address from BOXES, its host key from its signed roster. None while that isn't known."""
+    ip, owner = sb.boxes(CFG).get(peer), sb.owner_account(CFG)
+    user = (sb.read_json(FED_ACCOUNTS, {}) or {}).get(peer) if owner and owner.pw_uid == ME.pw_uid else ME.pw_name
+    try:
+        with open(FED_HOSTS) as f:
+            known = any(ln.split(" ", 1)[0] == f"{peer},{ip}" for ln in f)
+    except OSError:
+        known = False
+    if not ip or not known or not isinstance(user, str) or not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", user):
+        return None
+    opts = (f"HostName={ip}", f"User={user}", f"HostKeyAlias={peer}", f"UserKnownHostsFile={FED_HOSTS}", "GlobalKnownHostsFile=/dev/null",
+            "KnownHostsCommand=none", "StrictHostKeyChecking=yes", "VerifyHostKeyDNS=no", "UpdateHostKeys=no", "ProxyCommand=none",
+            "ControlMaster=no", "ControlPath=none", "RemoteCommand=none", "PermitLocalCommand=no", "ForwardAgent=no", "ClearAllForwardings=yes")
+    return [x for o in opts for x in ("-o", o)]     # before every other option: ssh takes the first value it sees
+
+
+def fed_send(peer, cmd, input_text=None, timeout=120):
+    """fed_ssh for whatever carries or starts a sign-in. ValueError when it can't be sure which machine answers."""
+    import sbmulti
+    pin = fed_pinned(peer)
+    if pin is None:
+        raise ValueError(f"{peer} hasn't confirmed who it is yet. That happens by itself within a few minutes, once both machines have this version.")
+    return subprocess.run(["ssh", *pin, *sbmulti.SSH_OPTS, peer, cmd], input=input_text, capture_output=True, text=True,
+                          timeout=timeout, stdin=None if input_text is not None else subprocess.DEVNULL)
+
+
+def fed_send_json(peer, cmd, input_text=None, timeout=120):
+    try:
+        r = fed_send(peer, cmd, input_text, timeout)
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+    except (OSError, subprocess.TimeoutExpired):
+        return {"ok": False, "error": "no answer"}
+    try:
+        d = json.loads((r.stdout.strip().splitlines() or ["{}"])[-1])
+        return d if isinstance(d, dict) else {"ok": False, "error": "no answer"}
+    except ValueError:
+        return {"ok": False, "error": "no answer"}
+
+
 def fed_peers():
     """{box: ip} of this person's other machines that answer over SSH (from the last federation link pass)."""
     st = sb.read_json(FED_STATE, {}) or {}

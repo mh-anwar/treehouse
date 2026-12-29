@@ -201,7 +201,7 @@ def build_roster(box, box_role, users, serial, now, host_key="", power=None, hol
     owner_keys: fingerprints of the owner account's SSH keys here (account_key_prints), so the security check on the others
     knows them. They authorize nothing, and no key or comment is in them: every account can read a roster.
     machines: what lib/sbjoin.py needs: the main machine's `list` of machines, or whom this one takes it from (`list_from`); `links`
-    (whose key it trusts, and when it last read their roster); `differs`; `backup_on`; `owner_ssh`. The readers check each."""
+    (whose key it trusts, and when it last read their roster); `differs`; `backup_on`; `owner_ssh`; `owner_name`, what the owner account is called here (its sign-ins go to that account only). The readers check each."""
     out = {}
     for name, u in sorted(users.items()):
         if not NAME_RE.fullmatch(name) or not isinstance(u.get("uid"), int):
@@ -251,7 +251,7 @@ def build_roster(box, box_role, users, serial, now, host_key="", power=None, hol
     prints = [k for k in owner_keys or [] if isinstance(k, str) and PRINT_RE.fullmatch(k)][:MAX_KEYS]
     if prints:
         doc["owner_keys"] = prints
-    for k in ("list", "list_from", "links", "differs", "backup_on", "owner_ssh", "t3_copy"):
+    for k in ("list", "list_from", "links", "differs", "backup_on", "owner_ssh", "owner_name", "t3_copy"):
         if (machines or {}).get(k) is not None:
             doc[k] = machines[k]
     if public:  # the tunnel id it runs (True when it doesn't know it)
@@ -267,6 +267,7 @@ def encode(doc):
     return json.dumps(doc, sort_keys=True, separators=(",", ":")).encode()
 
 
+OWNER_NAME_RE = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
 ROSTER_DICTS = ("handover", "holds", "links", "list", "list_from", "maintenance", "maintenance_for", "nix", "owner_ssh", "power", "record",
                 "recovery", "settings", "witness")
 
