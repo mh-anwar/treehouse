@@ -75,9 +75,11 @@ class Unattended(unittest.TestCase):
                               lambda d: d["name"] not in empty, want)
         return d["name"] if d else why
 
-    def test_the_only_drive_whatever_is_on_it(self):
+    def test_the_only_drive_must_also_be_blank(self):
         usb, small = disk("sdc", tran="usb"), disk("sdd", size=10**9)
-        self.assertEqual(self.pick([usb, disk("nvme0n1", tran="nvme")]), "nvme0n1")
+        sole = [usb, disk("nvme0n1", tran="nvme")]
+        self.assertEqual(self.pick(sole), "which")
+        self.assertEqual(self.pick(sole, empty={"nvme0n1"}), "nvme0n1")
         self.assertEqual(self.pick([usb, small]), "no drive")
 
     def test_several_drives_only_an_empty_one(self):
@@ -108,14 +110,15 @@ class Unattended(unittest.TestCase):
             real = open
             with mock.patch("builtins.open", lambda p, *a: real(f.name if p == "/dev/x" else p, *a)):
                 self.assertFalse(ti.holds_data(d))
-                f.seek((64 << 20) // 201 * 7 // 4096 * 4096)
+                self.assertTrue(ti.holds_data(dict(d, size=(64 << 20) + 1)))  # short read
+                f.seek((22 << 20) + 137)  # outside the old samples
                 f.write(b"someone's files")
                 f.flush()
                 self.assertTrue(ti.holds_data(d))
                 self.assertNotIn("empty", ti.on_it(d))          # nobody erases it because the screen says so
         self.assertTrue(ti.holds_data(disk("gone")))            # can't be read
         with mock.patch.object(ti, "on_drive", return_value="unfinished"):
-            self.assertFalse(ti.holds_data(disk("sda", children=[{"fstype": "ext4"}])))
+            self.assertTrue(ti.holds_data(disk("sda", children=[{"fstype": "ext4"}])))
 
     def alone(self, disks, taken=False, install=None, notes=None, holds=False, entry="0004", typed=None, esp=True):
         """(installations, last system command, codes shown)"""
@@ -224,6 +227,8 @@ class Unattended(unittest.TestCase):
             json.dump({"code": code}, f)
         with open(key, "w") as f:
             f.write("tskey-" + "auth-kABC1CNTRL-abcDEF123")
+        os.chmod(secret, 0o600)
+        os.chmod(key, 0o600)
         args = ["--join-code-file", secret, "--authkey-file", key]
         text = stick.plan(*args)
         with open(os.path.join(stick.d, "work", "plan.json")) as f:

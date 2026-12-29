@@ -154,6 +154,7 @@ def make_stick(a, name, *more):
     out = os.path.join(a.work, f"{name}.img")
     secret = os.path.join(a.work, "wifi")
     with open(secret, "w") as f:
+        os.fchmod(f.fileno(), 0o600)
         f.write(WIFI_PASSWORD)
     subprocess.run([sys.executable, STICK, "--dir", os.path.join(a.work, "maker"), "file", "--image", a.image, "--out", out, "--host", "oakbox",
                     "--owner", "ada", "--keys", a.key + ".pub", "--zone", "America/Toronto", "--passwordless-sudo", "--wifi", "Test net",
@@ -207,7 +208,7 @@ def named(a, drives):
 
 def install(a):
     drive = used_drive(a, "drive.img")
-    stick = make_stick(a, "stick")
+    stick = make_stick(a, "stick", "--drive", "Test Drive:1234")
     with open(stick, "rb") as f:
         check(WIFI_PASSWORD.encode() in f.read(), "the answers are on the stick")
     c = Computer(a.work, "install", stick, [(drive, "raw", "NEWDRIVE1234")], a.clock)

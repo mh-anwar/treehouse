@@ -159,6 +159,8 @@ class Plan(Case):
             f.write("tskey-" + "auth-kABC1CNTRL-abcDEF123")
         with open(os.path.join(self.d, "pw"), "w") as f:
             f.write("correct horse")
+        for name in ("ts", "pw"):
+            os.chmod(os.path.join(self.d, name), 0o600)
         text = self.plan("--wifi", "Home net", "--wifi-password-file", os.path.join(self.d, "pw"), "--authkey-file", os.path.join(self.d, "ts"),
                          "--drive", "Samsung SSD 870:1234", "--passwordless-sudo")
         for want in ("Acme Flash, 32 GB, serial number AB12", 'exfat "PHOTOS"', "Samsung SSD 870", "1234", "ada@laptop", "Home net", "one-time Tailscale key",
@@ -170,6 +172,22 @@ class Plan(Case):
         for secret in ("tskey-auth", "correct horse"):
             self.assertNotIn(secret, text + kept)
         self.assertEqual(os.stat(work).st_mode & 0o77, 0)
+
+    def test_refuses_shared_and_redirected_secrets_even_after_planning(self):
+        path = os.path.join(self.d, "ts")
+        with open(path, "w") as f:
+            f.write("tskey-" + "auth-kABC1CNTRL-abcDEF123")
+        os.chmod(path, 0o600)
+        self.plan("--authkey-file", path)
+        os.chmod(path, 0o640)
+        with self.assertRaisesRegex(ts.Stop, "private file"):
+            ts.full_answers(ts.kept_json("plan.json"))
+        os.chmod(path, 0o600)
+        os.symlink(path, path + ".link")
+        os.mkfifo(path + ".fifo")
+        for bad in (path + ".link", path + ".fifo"):
+            with self.assertRaisesRegex(ts.Stop, "private file"):
+                self.plan("--authkey-file", bad)
 
     def test_what_is_missing_stops_the_plan(self):
         for more in (["--wifi", "Home net"], ["--join", "birchbox"], ["--drive", "12"], ["--zone", "Mars/Base"]):

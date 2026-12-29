@@ -133,9 +133,9 @@ never starts.
 
 **On the computer** `treehouse-install` starts on the screen by itself:
 
-1. **Which drive.** With answers: the one they name (`--drive`); else the only built-in drive; else the first empty
-   one (SATA by port number, then NVMe). Empty means nothing is written on it, not that its partition table is gone.
-   When all of several drives hold data, or the named one isn't there, nothing is erased and the screen says so. It
+1. **Which drive.** With answers the installer takes the one they name (`--drive`), or the first verified blank
+   disk (SATA by port number, then NVMe). It checks the entire unnamed disk, even when there is only one.
+   When no drive qualifies, or the named one isn't there, nothing is erased and the screen says so. It
    shows for a minute what it will erase, compares model, size and serial number again and starts. Without answers it
    asks, all questions first, then the word ERASE. USB drives never count.
 2. **The drive**: GPT, a 2 GB EFI partition, the rest ext4. Old LVM or RAID on that drive is let go first. No other

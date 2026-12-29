@@ -41,7 +41,7 @@ CODES = {
               "This computer has no built-in SATA or NVMe drive of 60 GB or more. Put one in, or check its cables.",
               "USB drives never count. A drive that is there but not listed: check the SATA mode in the firmware (AHCI, not RAID)."),
     "TH-14": (STICK, "act", "Which drive may be erased?",
-              "Every built-in drive holds data, so none is erased without you. Pick one with the keyboard, or make the stick again "
+              "No eligible drive was verified blank, so none is erased without you. Pick one with the keyboard, or make the stick again "
               "for one of the drives below.",
               "Show the person the list, let them choose, then make the stick again with --drive and the end of that drive's "
               "serial number. Never choose for them."),

@@ -6,8 +6,8 @@ Every question comes first, then one confirmation; nothing is written to any dri
 questions: partition, install the newest treehouse release, restart into a treehouse machine.
 
 A stick made with treehouse-stick carries the answers in /iso/treehouse-auto.json: then it goes on by itself. It takes the
-drive the answers name, else the only drive, else the first empty one, shows for a minute what it will erase, installs and
-restarts. When every one of several drives holds data it erases none and asks. What is missing (internet, a drive) it waits
+drive the answers name, else the first verified blank drive, shows for a minute what it will erase, installs and
+restarts. When no drive is verified blank or named it erases none and asks. What is missing (internet, a drive) it waits
 for. A computer that already has treehouse is started from its own drive: a stick that was left in, or put into the wrong
 machine, erases nothing and stops nothing.
 
@@ -276,32 +276,39 @@ def holds_treehouse(d):
 
 
 def blank(d):
-    """Nothing at all is written at the places looked at: the start, the end and 200 more in between. A drive whose partition
-    table is gone, or that is encrypted as a whole, looks empty to lsblk and still holds somebody's data."""
-    size = int(d["size"])
+    """An unnamed disk must read as a single erased pattern from start to end.
+    Neither lsblk nor a sample can rule out a lost partition table with intact files."""
+    remaining = int(d["size"])
+    pattern = None
+    chunk = 8 << 20
     try:
         with open(f"/dev/{d['name']}", "rb") as f:
-            for off in [0, max(0, size - (1 << 20)), *(size // 201 * i for i in range(1, 201))]:
-                f.seek(off // 4096 * 4096)
-                b = f.read(1 << 20 if off in (0, size - (1 << 20)) else 4096)
-                if b.strip(b"\0") and b.strip(b"\xff"):
+            while remaining > 0:
+                n = min(remaining, chunk)
+                data = f.read(n)
+                if len(data) != n:
                     return False
+                if pattern is None:
+                    if data[0] not in (0, 255):
+                        return False
+                    pattern = data[:1] * chunk
+                if data != pattern[:n]:
+                    return False
+                remaining -= n
     except OSError:
         return False
-    return True
+    return pattern is not None
 
 
 def holds_data(d):
-    """Something is on it that isn't this installer's own unfinished work."""
-    if contents(d) == "empty":
-        return not blank(d)
-    return on_drive(d) != "unfinished"
+    """A marker on a single partition cannot authorize erasing the entire disk."""
+    return contents(d) != "empty" or not blank(d)
 
 
 def on_it(d, names=True):
-    """contents() for a person who decides whether to erase it: "empty" only when it really is."""
+    """Describing a drive must not initiate another full read at each countdown tick."""
     what = contents(d, names)
-    return "data, but no partitions (wiped, or encrypted as a whole)" if what == "empty" and not blank(d) else what
+    return "no partitions detected" if what == "empty" else what
 
 
 def is_wanted(d, want):
@@ -311,8 +318,8 @@ def is_wanted(d, want):
 
 
 def auto_disk(disks, taken, holds, want=None):
-    """The drive an unattended installation takes: (drive, "") or (None, why there is none). Never one that holds data while
-    there are other drives, unless the plan named it: nobody is here to say which one was meant."""
+    """The drive an unattended installation takes: (drive, "") or (None, why there is none). Only the plan can
+    authorize erasing a populated disk without a person at the keyboard."""
     if any(taken(d) for d in disks):
         return None, "treehouse"
     inside = [d for d in disks if d.get("tran") != "usb"]
@@ -322,10 +329,10 @@ def auto_disk(disks, taken, holds, want=None):
         return (named[0], "") if len(named) == 1 else (None, "not here")
     if not fits:
         return None, "no drive"
-    if len(inside) == 1:
-        return fits[0], ""
-    free = [d for d in fits if not holds(d)]
-    return (free[0], "") if free else (None, "which")
+    for d in fits:
+        if not holds(d):
+            return d, ""
+    return None, "which"
 
 
 def part(disk, n):
@@ -767,8 +774,12 @@ def install(a, url):
         same_drive_alone(a)
     else:
         same_drive(a)
+    # A new boot requires fresh consent. Only this invocation can retry its own partitioning.
+    if not (a["password"] or a.get("drive") or a.get("picked") or a.get("partitioning")) and holds_data(a["disk"]):
+        raise Failed("The drive is no longer blank. Nothing was erased.", "TH-33")
     screen.erased = drive_short(a["disk"])
     screen.show("TH-20", step=0)
+    a["partitioning"] = True
     partition(a["disk"]["name"])
     screen.show("TH-21", step=1, written=written())
     write_config(a, url, os.environ.get("TREEHOUSE_NIXOS_RELEASE") or setup.nixos_release())
