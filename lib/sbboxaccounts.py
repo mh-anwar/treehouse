@@ -103,11 +103,12 @@ def _answer(out):
     return d if isinstance(d, dict) else {}
 
 
-def claude_token_dead(token):
+def claude_token_dead(token, exe="claude"):
+    """exe: the machine's own Claude Code, which reads the token itself."""
     # `claude auth status` calls any token signed in without trying it, so this is one very short real question
-    out = _ask(["claude", "-p", "Say ok", "--model", "haiku", "--no-session-persistence", "--strict-mcp-config",
+    out = _ask([exe, "-p", "Say ok", "--model", "haiku", "--no-session-persistence", "--strict-mcp-config",
                 "--setting-sources=", "--tools=", "--output-format", "json"],
-               drop=("CLAUDE", "ANTHROPIC"), CLAUDE_CODE_OAUTH_TOKEN=token)
+               drop=("CLAUDE", "ANTHROPIC"), **({"CLAUDE_CODE_OAUTH_TOKEN": token} if exe == "claude" else {}))
     if out and out[0] and re.search(r"(?im)^\s*not logged in\b", out[1] + "\n" + out[2]):
         return True
     d = _answer(out)
@@ -201,19 +202,35 @@ def claude_other_copy():
 
 
 def claude_use_machines():
-    """Let `claude` start the machine's copy again, where Claude Code's own installer put a link to its copy in front of it.
-    Only that link changes, and only when it leads to a copy without a sign-in. True when it did."""
-    versions = os.path.realpath(os.path.join(HOME, ".local", "share", "claude", "versions"))
-    if not claude_other_copy() or not os.path.islink(CLAUDE_FIRST) \
-            or os.path.dirname(os.path.realpath(CLAUDE_FIRST)) != versions:
-        return False
-    tmp = f"{CLAUDE_FIRST}.treehouse-{os.getpid()}"
-    try:
-        os.symlink(CLAUDE_SHIM, tmp)
-        os.replace(tmp, CLAUDE_FIRST)
-    except OSError:
-        return False
-    return True
+    """`box login claude --fix`: put the machine's Claude Code in the place of the account's own copy. Only on request, and only
+    after the machine's one really answered with the shared token. What was there is kept beside it."""
+    if not claude_other_copy():
+        return {"ok": True, "message": "Nothing to do: `claude` here isn't a copy without a sign-in."}
+    dead = claude_token_dead(account_read("claude"), CLAUDE_SHIM)
+    if dead is not False:
+        return {"ok": False, "error": "The machine's own Claude Code " + ("was refused with the shared sign-in, so nothing was "
+                "changed. Sign in again: box login claude" if dead else "didn't answer, so nothing was changed. Try again later.")}
+    os.makedirs(os.path.join(HOME, ".sharedbox"), exist_ok=True)
+    with sb.file_lock(os.path.join(HOME, ".sharedbox", "claude-fix.lock")):
+        other = claude_other_copy()     # asked again: another one may have done it meanwhile
+        if not other:
+            return {"ok": True, "message": "Already done: `claude` here starts the machine's copy."}
+        kept = tempfile.mkdtemp(prefix="claude.before-treehouse-", dir=os.path.dirname(other))     # a new folder never holds an older one
+        moved = os.path.join(kept, "claude")
+        try:
+            os.rename(other, moved)
+            try:
+                os.symlink(CLAUDE_SHIM, other)
+            except OSError:
+                if not os.path.lexists(other):
+                    os.rename(moved, other)
+                raise
+        except OSError as ex:
+            if not os.path.lexists(moved):
+                os.rmdir(kept)
+            return {"ok": False, "error": f"Couldn't replace {other.replace(HOME, '~', 1)}: {ex.strerror}."}
+    return {"ok": True, "message": f"`claude` here starts the machine's copy now, which uses the shared sign-in. The one before "
+                                   f"is kept: {moved.replace(HOME, '~', 1)}"}
 
 
 def sign_in_path(key):
@@ -250,7 +267,8 @@ def ask_tool(key):
         with sb.file_lock(SIGNED_OUT + ".lock", wait=0):
             if key == "claude" and path == CLAUDE_TOKEN:
                 token = account_read(key)
-                gone = claude_token_dead(token) if token else True
+                # a copy that doesn't use the token doesn't get to judge it either
+                gone = claude_token_dead(token, CLAUDE_SHIM if claude_other_copy() else "claude") if token else True
             else:
                 gone = {"claude": claude_login_dead, "codex": codex_dead, "gh": gh_dead}[key]()
             if path != sign_in_path(key) or file_version(path) != version:
@@ -740,7 +758,6 @@ def account_share(key, choice, box=None):
 def account_tick():
     """From the janitor's tick, about every 10 minutes: copy ChatGPT / Google sign-ins to the machines sharing them
     (Codex rotates its refresh token, so the group must get the new one soon). Claude goes with the link pass."""
-    claude_use_machines()
     if len(sb.boxes(CFG)) < 2:
         return
     peers = (sb.read_json(FED_STATE, {}) or {}).get("peers") or {}
@@ -910,10 +927,10 @@ def portal_login_wait(key, seconds):
             return {"ok": False, "state": "rejected", "error": f"{label} rejected the saved sign-in. Sign in again: box login {key}"}
         if result is None:
             return {"ok": False, "state": "unverified", "error": f"Couldn't verify the saved {label} sign-in. Try again: box login {key} --check"}
-        if key == "claude" and not claude_use_machines() and claude_other_copy():
+        if key == "claude" and claude_other_copy():
             return {"ok": False, "state": "other-copy", "error": "The shared Claude sign-in works, but `claude` here starts "
-                    f"another copy of Claude Code ({CLAUDE_FIRST.replace(HOME, '~', 1)}) that doesn't use it. Remove that "
-                    "copy, and the machine's own runs instead."}
+                    f"another copy of Claude Code ({CLAUDE_FIRST.replace(HOME, '~', 1)}) that doesn't use it. To start the "
+                    "machine's own instead: box login claude --fix (the other copy is kept)"}
         return {"ok": True, "done": True}
     deadline = time.time() + seconds
     while time.time() < deadline:

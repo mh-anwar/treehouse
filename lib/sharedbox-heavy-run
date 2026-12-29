@@ -5,7 +5,9 @@ It runs CMD and stays behind it, so that a job stopped for its memory says so. A
 code 143, which reads like a passing problem: one ran the same build five times, each stopped at the same limit. The
 group is gone a moment after its last process, so only a process in it can still read why.
 CMD's output, exit code and signals are as if it ran directly: a signal sent to this process goes to CMD, and what ends
-CMD ends this process the same way."""
+CMD ends this process the same way.
+
+Before it starts CMD it waits for its turn in the check queue (lib/sbcheckq.py, wait_turn): the queue pauses this process."""
 
 import ctypes
 import os
@@ -89,10 +91,24 @@ def wait(pid):
             return status
 
 
+def my_turn():
+    if os.environ.get("TREEHOUSE_CHECKQ") != f"job:{os.getpid()}" or os.getuid() < 1000:
+        return      # not a job of the queue, which leaves system accounts alone
+    if signal.getsignal(signal.SIGINT) is signal.default_int_handler:
+        signal.signal(signal.SIGINT, signal.SIG_DFL)      # Ctrl-C ends the wait without a traceback
+    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+    try:
+        import sbcheckq
+    except ImportError:
+        return
+    sbcheckq.wait_turn(os.getpid())
+
+
 def main(argv):
     if len(argv) < 2:
         sys.exit("usage: sharedbox-heavy-run LIMIT CMD ARGS...   (started by `heavy`)")
     limit, cmd = argv[0], argv[1:]
+    my_turn()
     signal.signal(signal.SIGCHLD, signal.SIG_DFL)
     mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGCHLD, *FORWARD})
     status = wait(start(cmd, mask))

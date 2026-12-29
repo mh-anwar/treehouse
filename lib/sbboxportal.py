@@ -13,7 +13,7 @@ import sbcommon as sb
 import sbconnect
 import sbrunning
 from sbboxcore import (
-    BOX, CFG, FED_STATE, HOME, ME, UNIT_DIR, emit, fed_peers, me_box, projects_peers, read_secret,
+    BOX, CFG, FED_STATE, HOME, ME, UNIT_DIR, emit, fed_peers, fed_send_json, me_box, projects_peers, read_secret,
     sctl, user_env)
 from sbboxask import issues_on, set_issues, shared_request
 from sbboxagents import PORTAL_LOGINS, git_ident
@@ -29,6 +29,7 @@ from sbboxskills import (
     skills_repo_conf, skills_repo_hook_msg, skills_repo_nudge, skills_repo_paths, skills_repo_push, skills_repo_set,
     skills_repo_sync)
 from sbboxaccounts import (
+    claude_use_machines,
     ACCOUNT_FILES, ACCOUNT_KEYS, ACCOUNT_LABELS, ACCOUNT_MAX, GROUP_RE, account_group, account_groups,
     account_push, account_put, account_share, accounts_info, claude_own, claude_push,
     claude_token_info, gh_finish, login_account, mark_setup_done, portal_logged_in, portal_login_code,
@@ -520,6 +521,8 @@ def cmd_portal(a):
             if a.key == "claude" and a.arg == "local":  # an older machine explicitly requested a private login
                 claude_own(True)
             out = portal_login_start(a.key, console=a.arg == "console")
+        elif a.action == "login-fix" and a.key == "claude":
+            out = claude_use_machines()
         elif a.action == "logout" and a.key in ACCOUNT_KEYS:
             out = portal_logout(a.key)
         elif a.action == "login-code" and a.key in PORTAL_LOGINS:
@@ -713,6 +716,14 @@ def cmd_login(a):
         if a.key not in ACCOUNT_FILES:
             sys.exit(f"box login: --share-with is for {', '.join(ACCOUNT_FILES)}")
         return emit(account_share(a.key, a.share_with, a.on), a.json)
+    if getattr(a, "fix", False):
+        if a.key != "claude":
+            sys.exit("box login: --fix is for claude")
+        if a.on and a.on != me_box():
+            if a.on not in fed_peers():
+                sys.exit(f"box login: {a.on} isn't connected to this machine")
+            return emit(fed_send_json(a.on, "box _portal login-fix claude", timeout=120), a.json)
+        return emit(claude_use_machines(), a.json)
     if a.on or a.logout:
         if a.key not in ACCOUNT_KEYS + (PEER_LOGINS if not a.logout else ()):
             sys.exit(f"box login: --on / --logout work for: {', '.join(ACCOUNT_KEYS)}" + ("" if a.logout else ", t3connect"))
