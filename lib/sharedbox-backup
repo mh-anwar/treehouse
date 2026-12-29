@@ -622,7 +622,7 @@ def keep_days(cfg=None):
 
 def serve_max_bytes(d, cfg=None, st=None):
     """rest-server's --max-size: BACKUP_SERVE_MAX_GB, else 90% of the smaller of half the drive the folder is on and
-    what was free on it when serving started (worked out once and kept, so it doesn't shrink as backups arrive).
+    what was free on it when serving started. Reapplying a nearly full automatic limit can lend it more space.
     rest-server counts it for the whole folder (every kept machine together), so no machine can fill the drive."""
     gb = cfg_int("BACKUP_SERVE_MAX_GB", 0, 1, 1 << 20, cfg)
     if gb:
@@ -634,6 +634,12 @@ def serve_max_bytes(d, cfg=None, st=None):
     auto = max(1 << 30, int(min(v.f_blocks * v.f_frsize // 2, v.f_bavail * v.f_frsize) * 0.9))
     st.update(auto_max=auto, auto_max_dir=d)
     return auto
+
+
+def grow_limit(limit, used, free, total):
+    if used < limit * 0.8:
+        return limit
+    return max(limit, used + max(0, free - auto.margin(total)) // 2)
 
 
 def folder_bytes(d):
@@ -938,6 +944,13 @@ def serve_apply(run=subprocess.run, ip=None):
     with serve_lock():
         st = serve_state()
         max_bytes = serve_max_bytes(d, st=st)
+        if not cfg_int("BACKUP_SERVE_MAX_GB", 0, 1, 1 << 20) and (st.get("used_bytes") or 0) >= max_bytes * 0.8:
+            # Only at apply, when the server will actually read the new limit. Leave the drive reserve
+            # and half the remaining room for local backups. Never shrink an existing allowance.
+            used = folder_bytes(d)
+            free, total = auto.free_total(d)
+            max_bytes = grow_limit(max_bytes, used, free, total)
+            st.update(auto_max=max_bytes, used_bytes=used)
         save_serve_state(st)
     env_changed = write_if_changed(os.path.join(SERVE_ETC, "env"),
                                    f"BACKUP_SERVE_DIR={d}\nBACKUP_SERVE_LISTEN={listen}\n"

@@ -1152,6 +1152,12 @@ class ServeFolderTakeover(Base):
             self.assertIn("inside each other", json.loads(rd(bk.STATE))["error"])
         self.assertFalse([c for c in self.run.calls if c[0] != "systemctl"])
 
+    def test_quota_growth_keeps_room_for_local_backups_and_the_drive_reserve(self):
+        g = 1 << 30
+        self.assertEqual(bk.grow_limit(450*g, 450*g, 400*g, 1000*g), 600*g)
+        self.assertEqual(bk.grow_limit(450*g, 450*g, 100*g, 1000*g), 450*g)
+        self.assertEqual(bk.grow_limit(450*g, 200*g, 700*g, 1000*g), 450*g)
+
     def test_quota_is_90_percent_of_the_smaller_of_half_the_drive_and_free(self):
         class V:
             f_frsize, f_blocks = 1, 1000 << 30
@@ -1523,6 +1529,13 @@ class ForgetRequestSize(unittest.TestCase):
 
 
 class BackupAlert(unittest.TestCase):
+    def test_keeper_warns_before_its_limit_stops_backups(self):
+        health = load("sbhealth_keeper", os.path.join(LIB, "sharedbox-health"))
+        with tempfile.TemporaryDirectory() as d, unittest.mock.patch.object(sb, "STATE_DIR", d):
+            for used, expected in ((79, []), (80, ["yellow"]), (95, ["red"])):
+                sb.write_json(os.path.join(d, "backup-serve.json"), {"on": True, "used_bytes": used, "max_bytes": 100})
+                self.assertEqual([level for level, _ in health.cleanup_problems()], expected)
+
     def test_failing_backups_raise_a_red_alert_with_a_stable_text(self):
         health = load("sbhealth_backup", os.path.join(LIB, "sharedbox-health"))
         d = tempfile.mkdtemp()

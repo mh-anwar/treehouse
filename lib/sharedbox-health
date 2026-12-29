@@ -459,11 +459,17 @@ def cleanup_problems(now=None):
     nobody notices until the drive is full."""
     now = now or time.time()
     own = sb.read_json(os.path.join(sb.STATE_DIR, "backup.json"), {}) or {}
-    kept = (sb.read_json(os.path.join(sb.STATE_DIR, "backup-serve.json"), {}) or {}).get("machines") or {}
+    server = sb.read_json(os.path.join(sb.STATE_DIR, "backup-serve.json"), {}) or {}
+    kept = server.get("machines") or {}
     since = {"this machine": own.get("prune_failing") if own.get("prune_error") else 0,
              **{n: (m.get("prune") or {}).get("failing") for n, m in kept.items() if m.get("allowed", True)}}
     names = sorted(n for n, t in since.items() if t and now - float(t) > PRUNE_FAILING_S)
-    return [("yellow", f"old backups of {', '.join(names)} can't be cleaned up, so the drive fills up (box tune says why)")] if names else []
+    alerts = [("yellow", f"old backups of {', '.join(names)} can't be cleaned up, so the drive fills up (box tune says why)")] if names else []
+    cap, used = server.get("max_bytes"), server.get("used_bytes")
+    if server.get("on") and cap and used and used >= cap * 0.8:
+        alerts.append(("red" if used >= cap * 0.95 else "yellow",
+                       "the backup storage limit is almost reached (box tune shows the limit and drive space)"))
+    return alerts
 
 
 def backup_failing(st, last_ok, last_try, now):
