@@ -407,8 +407,19 @@ def serve_unit_text(name, wd, port, cmd, meta):
     return "\n".join(body)
 
 
+def server_lock(u):
+    """One change to a server at a time: its unit file, its start and the note of what it was started with belong together."""
+    os.makedirs(os.path.dirname(applied_path(u)), mode=0o700, exist_ok=True)
+    return sb.file_lock(applied_path(u) + ".lock")
+
+
 def rewrite_meta(name, meta):
-    """Change a server's description / settings in place: its unit file keeps everything else."""
+    with server_lock(f"sb-{name}.service"):
+        _rewrite_meta(name, meta)
+
+
+def _rewrite_meta(name, meta):
+    """Change a server's description / settings in place: its unit file keeps everything else. server_lock is held."""
     path = os.path.join(UNIT_DIR, f"sb-{name}.service")
     with open(path) as f:
         lines = f.read().splitlines()
@@ -539,6 +550,13 @@ def note_applied(u, lines):
 
 
 def cmd_serve(a):
+    if a.name and a.action not in ("ls", "logs"):
+        with server_lock(unit(a.name)):
+            return _cmd_serve(a)
+    return _cmd_serve(a)
+
+
+def _cmd_serve(a):
     act = a.action
     if act == "ls":
         svcs = list_services()
@@ -593,6 +611,9 @@ def cmd_serve(a):
                      f"lists the ones in use) and add it: box serve add {a.name} --port N ...")
         if r and port is None:
             port = next((p for p in range(r[0] + 1, r[1]) if not port_in_use(p)), None)  # first+last: T3
+            if port is None:
+                sys.exit(f"Every port this account may use ({r[0] + 1}-{r[1] - 1}) is taken, so nothing was changed. Stop or remove a "
+                         "server you don't need: box serve ls")
         if r and port in r:
             sys.exit(f"port {port} is reserved for your T3 server; pick one from {r[0] + 1}-{r[1] - 1}")
         if r and port is not None and not (r[0] <= port <= r[1]):
@@ -612,7 +633,7 @@ def cmd_serve(a):
             f.write(serve_unit_text(a.name, wd, port, cmd, meta))
         sctl("daemon-reload")
         changed = unit_run_lines(u) != followed
-        r2 = serve_op("restart" if ran and changed else "start", u)     # start leaves a running one as it is
+        r2 = _serve_op("restart" if ran and changed else "start", u)     # start leaves a running one as it is
         if r2.returncode == 0 and ran and not changed:
             note_applied(u, followed)
         if r2.returncode and r2.stderr:
@@ -668,7 +689,7 @@ def cmd_serve(a):
                          "--no-hackathon-pause] [--project P] [--url URL]")
             if not meta.get("by"):
                 meta.update({k: v for k, v in serve_creator().items() if k != "by" or not meta.get("by")})
-        rewrite_meta(a.name, meta)
+        _rewrite_meta(a.name, meta)
         print(server_line({"name": a.name, "state": next((s["state"] for s in list_services() if s["name"] == a.name),
                                                          "stopped")}, serve_meta(a.name), sb.tailscale_ip4() or ""))
         return
@@ -688,7 +709,7 @@ def cmd_serve(a):
     if act in PORTAL_SERVER_OPS:  # stop keeps it off across reboots; start/restart turn it back on for good
         if act == "stop" and serve_meta(a.name).get("keep") and "--force" not in (a.cmd or []):
             sys.exit(f"{a.name} is marked keep running. Stop it only if its owner asked: box serve stop {a.name} --force")
-        r = serve_op(act, u)
+        r = _serve_op(act, u)
         if r.returncode:
             sys.exit(f"box serve {act} {a.name}: " + (r.stderr or r.stdout or "failed").strip()[-300:])
         print(f"{a.name}: " + {"stop": "stopped (stays off across reboots until `box serve start`)",
@@ -932,7 +953,12 @@ def portal_project_keep(name):
 
 
 def serve_op(op, u):
-    """stop = stays off across reboots too; start/restart = on, and back after a reboot (like group servers)."""
+    with server_lock(u):
+        return _serve_op(op, u)
+
+
+def _serve_op(op, u):
+    """server_lock is held. stop = stays off across reboots too; start/restart = on, and back after a reboot (like group servers)."""
     if op == "restart":
         r = sctl("enable", u, capture=True)
         r = r if r.returncode else sctl("restart", u, capture=True)

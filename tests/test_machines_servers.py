@@ -15,6 +15,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -218,8 +220,29 @@ class ServeMeta(unittest.TestCase):
         state[0], taken[0] = "failed", True           # its port went to something else meanwhile
         with self.assertRaises(AssertionError):
             add("node", "four.js", port=None)
-        ranged[0] = range(42000, 42010)
-        self.assertNotIn("42005", add("node", "four.js", port=None))
+        ranged[0] = (42000, 42010)
+        self.assertIn("on port 42001", add("node", "four.js", port=None))
+        before, state[0], ranged[0] = read(os.path.join(units, "sb-web.service")), "failed", (42004, 42006)
+        with mock.patch.object(box, "portal_unit_port", lambda n: "42005"), self.assertRaisesRegex(AssertionError, "Every port"):
+            add("node", "five.js", port=None)
+        self.assertEqual(read(os.path.join(units, "sb-web.service")), before)
+
+    def test_two_changes_to_one_server_wait_for_each_other(self):
+        order, inside = [], threading.Event()
+
+        def slow(a):
+            order.append("in " + a.cmd)
+            inside.set()
+            time.sleep(0.2)
+            order.append("out " + a.cmd)
+        with mock.patch.object(box, "_cmd_serve", slow):
+            ts = [threading.Thread(target=box.cmd_serve, args=(argparse.Namespace(name="web", action="add", cmd=c),)) for c in "ab"]
+            ts[0].start()
+            inside.wait(10)
+            ts[1].start()
+            for t in ts:
+                t.join(20)
+        self.assertEqual(order, ["in a", "out a", "in b", "out b"])
 
     def test_running_items_get_their_description(self):
         d = os.path.join(TMP, "h1", ".config", "systemd", "user")
