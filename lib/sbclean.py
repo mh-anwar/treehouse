@@ -97,6 +97,33 @@ def tree_size(path):
     return total
 
 
+def freeable_size(path):
+    """Bytes that come back when this tree goes. uv and pnpm link files from their cache into projects: such a file stays
+    on the disk until its last link goes, so it only counts when all its links are in here."""
+    total = 0
+    linked = {}  # (device, inode) -> [links not seen yet, bytes]
+    stack = [path]
+    while stack:
+        d = stack.pop()
+        try:
+            with os.scandir(d) as it:
+                for e in it:
+                    try:
+                        st = e.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if stat.S_ISDIR(st.st_mode):
+                        total += st.st_blocks * 512
+                        stack.append(e.path)
+                    elif st.st_nlink == 1:
+                        total += st.st_blocks * 512
+                    else:
+                        linked.setdefault((st.st_dev, st.st_ino), [st.st_nlink, st.st_blocks * 512])[0] -= 1
+        except OSError:
+            pass
+    return total + sum(size for left, size in linked.values() if left <= 0)
+
+
 def last_used(path):
     """Newest sign of use in a tree: file mtime/atime and directory mtime.
     Directory atime is ignored because merely listing a directory (du, our own scans)
@@ -655,14 +682,14 @@ def clean_caches(plan, home, now, cwds, over, dry):
         exe, path = _tool(home, name)
         if not over or dry or not exe or not _is_real_dir(d) or _tool_running(name):
             continue
-        before = tree_size(d)
+        before = freeable_size(d)
         try:
             subprocess.run([exe, *args], cwd=home, env={**os.environ, "PATH": path, "UV_LOCK_TIMEOUT": "10"}, stdin=subprocess.DEVNULL,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=600, check=False)
         except (OSError, subprocess.TimeoutExpired) as e:
             deleted.append({"path": d, "bytes": 0, "reason": f"{name} prune", "error": str(e)[:200]})
             continue
-        freed = max(0, before - tree_size(d))
+        freed = max(0, before - freeable_size(d))
         if freed:
             deleted.append({"path": d, "bytes": freed, "reason": f"{name} prune (entries nothing uses)"})
 
