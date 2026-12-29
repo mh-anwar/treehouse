@@ -539,6 +539,9 @@ def cmd_status(a):
     from sbboxproblems import status_line
     if status_line():
         lines.append(status_line())
+    import sbpause
+    if waits := sbpause.status_line(HOME):
+        lines.append(waits)
     if a.agent and g["friend"]:
         lines.append("Rules: projects are git repos in ~ (archived after "
                      f"{CFG['PROJECT_TTL_DAYS']} idle days, only if fully pushed), ~/keep is never touched; servers via "

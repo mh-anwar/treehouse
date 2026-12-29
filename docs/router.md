@@ -68,6 +68,27 @@ A background tick scans T3's read-only database for threads whose latest run fai
   journal (`~/.sharedbox/router-moves.jsonl`) and a unique marker checked across all threads prevent duplicate
   pickup threads or duplicate sends after a timeout or crash; a thread chain moves at most 3 times in 24 hours.
 
+## Work that waits for a usage limit (`lib/sbpause.py`)
+
+Works with the router off too. T3's database is only read; the one thing done to T3 is `t3 thread settle` (which switches a
+planned restart off) and, for `box paused resume`, one `t3 thread send`.
+
+- **What is used up.** Every run that ended on a usage limit in the last 8 days, until its reset time. For a direct sign-in the
+  whole account; only the refused model behind a proxy (the model decides which account is asked), when the message names a model, or
+  when another model worked on that sign-in since. A later turn that worked, or a fresh usage reading, ends it; a reading can
+  extend it. Kept in `~/.sharedbox/pauses.json` (0600). `paused(home, instance, model, now)` answers for one start.
+- **The same account on several machines.** `export()` lists the pauses with a short hash of the account, for `_route-info`
+  (`"paused"`); `paused()` reads them from the cached answers. No thread, title, address or message leaves the machine.
+- **Restarts.** Called off only with proof: the parent called `task_cancel` after the failure, an identical task started later and
+  finished, the parent is archived or deleted, treehouse moved the thread, or another part said so (`hand_over()`). And only when T3
+  planned the restart by itself: one that somebody asked for in the thread stays. A similar title, a copy still running or a
+  settled parent is shown, not acted on. A delegate on another machine is called off there, over SSH, and asked again while that
+  machine is silent.
+- **Going on once.** A claim under a lock, then a marker in the message that is looked up in T3 before anything is sent. A timeout
+  without a marker is `unsure` and never repeated. After a reset nobody confirmed, one piece of work per sign-in goes first.
+- **Limits of this.** T3 can't be told to start a delegate it holds, or why it holds it; that is worked out from its runs. The pass
+  runs every 10 minutes. Undoing a call-off means writing in the thread: T3 doesn't plan the restart again.
+
 ## Commands
 
 ```bash
@@ -77,6 +98,8 @@ box router successor on | off [--mode pickup|same-thread]
 box router prefer|reserve|never|default NAME
 box router why THREAD                            # why a thread went to its subscription
 box router continue THREAD [--same-thread]       # start a lean /pickup thread (or switch in place)
+box paused                                       # delegates that wait for a usage limit or restart after it
+box paused cancel ID | resume ID                 # call that restart off; go on after the reset
 ```
 
 ## What is and isn't covered at launch
