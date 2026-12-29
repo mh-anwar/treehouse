@@ -18,6 +18,7 @@ class Refresh(unittest.TestCase):
     def setUp(self):
         self.enterContext(mock.patch.dict(sys.modules, sbadmincore=admin))
         import sbadminjoin
+        self.book = self.enterContext(mock.patch.object(sbadminjoin, "book_load", return_value={"main": "oak"}))
         self.followed = self.enterContext(mock.patch.object(sbadminjoin, "main_followed", return_value=("oak", "")))
         folder = self.enterContext(tempfile.TemporaryDirectory())
         self.enterContext(mock.patch.object(r, "STATE", str(Path(folder) / "copies.json")))
@@ -64,6 +65,13 @@ class Refresh(unittest.TestCase):
         self.clock.return_value += 1
         r.schedule(self.cfg)
         self.assertEqual(self.run.call_count, 3)
+
+    def test_no_automatic_copy_before_roster_has_selected_a_main(self):
+        self.book.return_value = {}
+        r.schedule(self.cfg)
+        r.refresh(self.cfg)
+        self.assertEqual(self.status()["state"], "failed")
+        self.assertFalse(any("fetch" in call.args[0] for call in self.run.call_args_list))
 
     def test_single_claim_cannot_replace_the_main_we_follow(self):
         self.followed.return_value = ("ash", "")
