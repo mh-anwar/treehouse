@@ -1,12 +1,14 @@
 """`box hackathon check` (lib/sbhackathon.py) and the `box swarm` passthrough. Stdlib only, no network:
     python3 -m unittest discover -s tests -v"""
 
+import json
 import os
 import stat
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sbtestenv  # noqa: E402,F401  (first: shared conf/state for the run)
@@ -113,6 +115,33 @@ class AssessTest(unittest.TestCase):
     def test_named_repo_gets_chosen_first(self):
         rows = h.assess(self.res(), "alpha", BOXES, ["proj"], envs_all(), chosen=[], named_repo="proj")
         self.assertEqual(h.fixes(rows)[0], ("here", ["box", "projects", "everywhere", "proj", "on"]))
+
+
+class ProbeTest(unittest.TestCase):
+    def test_a_saved_sign_in_is_tried_not_called_a_problem(self):
+        """An answer counts for ten minutes, so machines where all was well were listed as not ready."""
+        logins = {"claude": {"ok": True, "verified": False}, "codex": {"ok": True, "verified": False}, "antigravity": {"ok": True}}
+        asked = []
+
+        def probe(answers):
+            def run(argv, timeout=60, input_text=None):
+                if argv[:2] != ["box", "login"]:
+                    return -1, "", ""
+                if "--check" not in argv:
+                    return 0, json.dumps({"ok": True, "logins": logins}), ""
+                asked.append(argv[2])
+                return 0, json.dumps(answers[argv[2]]), ""
+            with mock.patch.object(h, "_run", run), mock.patch.object(h, "_t3_serving", lambda uid: True):
+                return h.probe({"peers": {}, "repos": [], "lib": "/nonexistent"})
+        good = {"ok": True, "done": True}
+        out = probe({"claude": good, "codex": good})
+        self.assertEqual((asked, out["unverified"]), (["claude", "codex"], []))
+        out = probe({"claude": {"ok": False, "state": "rejected"}, "codex": {"ok": False, "state": "unverified"}})
+        self.assertEqual((out["signins"]["claude"], out["unverified"]), (False, ["codex"]))
+        logins["claude"]["verified"] = logins["codex"]["verified"] = True
+        asked.clear()
+        probe({})
+        self.assertEqual(asked, [])
 
 
 class GatherTest(unittest.TestCase):

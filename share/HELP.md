@@ -219,6 +219,8 @@ plain words what it was.
 - Existing servers: `box serve describe NAME --about "..." [--important|--safe-to-stop] [--project P] [--url URL]`,
   `box serve keep NAME on|off`, `box serve hackathon NAME pause|keep`. `box serve ls` shows each one's description
   and settings; one that says "No description yet" needs `box serve describe`.
+- Another command or port for one that exists: `box serve add NAME ...` again, in full. It keeps its port and restarts only when
+  something that runs has changed.
 - Manage: `box serve logs NAME`, `box serve restart|stop|start|rm NAME`. A keep-running server only stops with
   `box serve stop NAME --force`, and only when its owner asked.
 - The user also sees and controls these on their page {portal} (Servers tab), with Keep running and hackathon buttons.
@@ -1246,24 +1248,12 @@ to do, what is still open. Not here and it is treehouse's or the machine's fault
   `/etc/nixos` and runs `sudo treehouse-switch`, which goes back by itself when the machine isn't healthy; every other account: `box request`.
 - Open: nothing.
 
-**`duckdb-cli` or another preinstalled Python tool says `ModuleNotFoundError` about itself**
-- See: `No module named 'duckdb_cli'`.
-- Check: `readlink -f /opt/sharedbox/uv-tools/duckdb-cli/bin/python` ends in `sharedbox-route-shim`.
-- Do: `duckdb` is the same program without Python. For another tool: `uv tool install NAME` puts a working copy in your account.
-- Open: the machine's copies are installed with a Python that is a wrapper (issue 239).
-
 **T3 delegates of one provider stay at "starting"**
 - See: no error, no answer, for many minutes; a delegate of another provider starts at once.
 - Check: an earlier delegate of that provider ended with 429 or "usage limit". All of them wait until that limit resets.
 - Do: give the work to another provider or do it yourself, and cancel the waiting ones. Another model of the same provider, a new
   message or a new delegate doesn't help.
 - Open: T3 keeps the limit for the whole provider, also when it has several accounts behind it (issue 276).
-
-**An agent on another machine says "Not logged in" although `box login claude --machines` says it shares your subscription**
-- See: `claude -p` there fails; `box login claude --check` there says it is fine.
-- Check: `ssh MACHINE claude auth status` says `"loggedIn": false`.
-- Do: `box login claude --on MACHINE --logout`, then `box login claude --on MACHINE` and give the user the link.
-- Open: sharing a sign-in reports success without trying it (issue 274).
 
 **A machine still runs an old version of treehouse**
 - See: a fix is released, but this machine behaves as before.
