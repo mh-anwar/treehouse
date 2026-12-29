@@ -69,7 +69,12 @@ def _generation(k, stage, gen):
 def _inputs_match(k, a):
     if a["stage"] not in ("review", "integrate"):
         return True
-    return a.get("inputs") == {s: published(k, s) for s in ("build", "test") if published(k, s)}
+    return (a["inputs"] == {s: published(k, s) for s in ("build", "test") if published(k, s)}
+            and a["generations"] == _generations(k))
+
+
+def _generations(k):
+    return {s: a["gen"] for s in ("build", "test") if (a := current(k, s))}
 
 
 def _validate(k, e):
@@ -104,7 +109,8 @@ def _validate(k, e):
                 return "Verify the published result first."
         if stage == "build" and not a and k["owner"] and k["owner"] != who:
             return "Ask the task owner to start the build."
-        if not _matches(LABEL, e.get("worker", who)) or e.get("role", ROLES[STAGES.index(stage)]) not in ROLES:
+        role = ROLES[STAGES.index(stage)]
+        if not _matches(LABEL, e.get("worker", who)) or e.get("role", role) != role:
             return "Choose a worker and role."
         if not _matches(LAUNCH, e.get("launch")) or not _matches(REVS, e.get("base")) or not _branch(e.get("out")):
             return "Use a short launch id, a full base commit and a relative branch name."
@@ -127,8 +133,14 @@ def _validate(k, e):
                 return "Name the published revision that failed verification."
         elif a["state"] not in ("running", "uncertain") and not (op == "publish" and a["state"] == "failed"):
             return "This attempt has ended."
+        if op == "publish" and a.get("rejected"):
+            return "Start a new generation for the correction."
         if op == "publish" and not commit:
             return "Name the published commit."
+    if op == "fail" and who != a["who"] and e.get("child") not in ("failed", "not-started"):
+        return "Confirm that the worker failed or never started."
+    if op == "fail" and e.get("child") in ("unknown", "running"):
+        return "Keep the claim until the worker has stopped."
     if op in ("start", "takeover", "renew"):
         if not _number(e.get("ttl", LEASE)) or e.get("ttl", LEASE) > 86400:
             return "Choose a lease between 1 and 86400 seconds."
@@ -152,15 +164,17 @@ def _apply(k, e):
         a = dict(stage=stage, role=e.get("role", ROLES[STAGES.index(stage)]), gen=e["gen"], who=worker,
                  launch=e["launch"], base=e["base"], out=e["out"], inputs=e.get("inputs", {}),
                  started=ts, commit="", start_id=e["id"])
+        if stage in ("review", "integrate"):
+            a["generations"] = _generations(k)
         k.setdefault("attempts", []).append(a)
+    if op == "fail" and a["state"] == "published":
+        a["rejected"] = True
     if op in ("start", "takeover", "renew"):
         a.update(state="running", until=ts + e.get("ttl", LEASE))
     else:
         a["state"] = {"publish": "published", "fail": "failed", "uncertain": "uncertain", "accept": "accepted"}[op]
     if e.get("commit"):
         a["commit"] = e["commit"]
-    if op == "fail" and e.get("rejected") is True:
-        a["rejected"] = True
     a.update(last=ts, event=e["id"])
     k["last"] = ts
 
@@ -203,7 +217,12 @@ def check(state, ev):
         if error:
             return error
         if ev["op"] in ("start", "takeover"):
-            if state.get("freeze") or _dependencies(state, k):
+            # Use the same deadline, lock and dependency rules for every stage.
+            if getattr(sbteamplan, "blockers", None):
+                reason = sbteamplan.check(state, dict(ev, type="claim"))
+                if reason:
+                    return reason
+            elif state.get("freeze") or _dependencies(state, k):
                 return "New work is paused or the task still has unmet dependencies."
             if k["state"] == "blocked":
                 return "Resolve the blocker before starting."
@@ -211,8 +230,9 @@ def check(state, ev):
                 if published(k, stage) != rev:
                     return "The inputs changed. Read the board again."
         return
-    if k and k.get("attempts"):
-        if t in ("done", "release") and (current(k) or "gen" in ev):
+    if t in ("claim", "done", "release") and k and k.get("attempts"):
+        worker = any(a["who"] == _who(ev) for a in k["attempts"])
+        if t in ("done", "release") and (current(k) or "gen" in ev or worker and k["owner"] != _who(ev)):
             return "This task has managed work. Report the result with its stage and generation."
         if t == "claim" and current(k) and k["owner"] != _who(ev):
             return "This build has a worker. Check its attempt before taking over."
@@ -235,16 +255,18 @@ def _git(repo, *args):
 def _probe(repo, a, commit=""):
     """A reachable commit, an absent result, or an error. Never treat a broken repository as empty."""
     ref = "refs/heads/" + a["out"]
-    code, raw = _git(repo, "show-ref", "--verify", "--hash", "--", ref)
-    if code:
-        # A missing ref and a broken repository both return 128 without --quiet.
-        status, _ = _git(repo, "show-ref", "--verify", "--quiet", "--", ref)
-        if status != 1:
-            raise ValueError("The team repository is unavailable. Check it before retrying.")
-        raw = b""
-    tip = raw.decode("ascii", "replace")
-    candidate = commit or a.get("commit")
-    if candidate and candidate != tip:
+    status, _ = _git(repo, "show-ref", "--exists", ref)
+    if status not in (0, 2):
+        raise ValueError("The team repository is unavailable. Check it before retrying.")
+    tip = ""
+    if not status:
+        code, raw = _git(repo, "show-ref", "--verify", "--hash", "--", ref)
+        tip = raw.decode("ascii", "replace")
+        if code or not _matches(REVS, tip) or _git(repo, "cat-file", "-t", tip) != (0, b"commit"):
+            raise ValueError("Check the output branch before retrying.")
+    for candidate in dict.fromkeys((commit, a.get("commit"))):
+        if not candidate or candidate == tip or (a.get("rejected") and candidate == a["commit"]):
+            continue
         status, kind = _git(repo, "cat-file", "-t", candidate)
         if status == 0 and kind == b"commit":
             code, refs = _git(repo, "for-each-ref", "--count=1", "--format=%(objectname)",
@@ -253,11 +275,46 @@ def _probe(repo, a, commit=""):
                 raise ValueError("The team repository could not confirm the commit.")
             if refs:
                 return candidate
-    if tip:
-        status, kind = _git(repo, "cat-file", "-t", tip)
-        if status or kind != b"commit" or not _matches(REVS, tip):
-            raise ValueError("Check the output branch before retrying.")
     return tip
+
+
+def _launch(state, k, e, repo):
+    stage, gen, who = e.get("stage"), e.get("gen"), _who(e)
+    a = current(k, stage)
+    for task in state["tasks"].values():
+        for old in task.get("attempts", ()):
+            if old["launch"] == e.get("launch"):
+                if task is k and old["stage"] == stage:
+                    return old["start_id"]
+                raise ValueError("That launch id belongs to another task or stage.")
+    if not _matches(LAUNCH, e.get("launch")):
+        raise ValueError("Give a short, stable launch id.")
+    if e["op"] == "takeover":
+        if not a or not _number(gen) or gen != a["gen"] or not _authorized(k, a, who):
+            raise ValueError("Only the current worker, task owner or task creator can replace this generation.")
+        if a["state"] == "accepted":
+            raise ValueError("This result was already accepted.")
+        commit = e.pop("commit", "")
+        if commit and not _matches(REVS, commit):
+            raise ValueError("Use a full commit id.")
+        found = _probe(repo, a, commit)
+        if found and not (a.get("rejected") and found == a["commit"]):
+            if a["state"] == "published" and found != a["commit"]:
+                raise ValueError("The output branch moved. Check the original published commit.")
+            if a["state"] == "published":
+                return a["event"]
+            e.update(op="publish", launch=a["launch"], commit=found, recovered=True)
+            return
+        e.setdefault("base", a["base"])
+        e.setdefault("role", a["role"])
+    e["gen"] = a["gen"] + 1 if a else 1
+    e.setdefault("out", f"team/{k['id']}/{stage}/{e['gen']}")
+    if any(old["out"] == e["out"] for task in state["tasks"].values() for old in task.get("attempts", ())):
+        raise ValueError("Use a new output branch for each attempt.")
+    if stage in ("review", "integrate"):
+        if not published(k) or current(k, "test") and not published(k, "test"):
+            raise ValueError("Wait for the build and any independent tests to be published.")
+        e["inputs"] = {s: published(k, s) for s in ("build", "test") if published(k, s)}
 
 
 def prepare(state, e, repo, now):
@@ -270,41 +327,11 @@ def prepare(state, e, repo, now):
         return
     stage, op, who = e.get("stage", "build"), e.get("op"), _who(e)
     a = current(k, stage)
-    if e["type"] != "attempt" and not a:
-        return
     gen = e.get("gen")
     if e["type"] == "attempt" and op in ("start", "takeover"):
-        for task in state["tasks"].values():
-            for old in task.get("attempts", ()):
-                if old["launch"] == e.get("launch"):
-                    if task is k and old["stage"] == stage:
-                        return old["start_id"]
-                    raise ValueError("That launch id belongs to another task or stage.")
-        if op == "takeover":
-            if not a or not _number(gen) or gen != a["gen"] or not _authorized(k, a, who):
-                raise ValueError("Only the current worker, task owner or task creator can replace this generation.")
-            if a["state"] == "accepted":
-                raise ValueError("This result was already accepted.")
-            commit = e.pop("commit", "")
-            if commit and not _matches(REVS, commit):
-                raise ValueError("Use a full commit id.")
-            found = _probe(repo, a, commit)
-            if found and not (a.get("rejected") and found == a["commit"]):
-                if a["state"] == "published":
-                    return a["event"]
-                e.update(op="publish", launch=a["launch"], commit=found, recovered=True, ts=now)
-                return
-            e.setdefault("base", a["base"])
-            e.setdefault("role", a["role"])
-        e["gen"] = a["gen"] + 1 if a else 1
-        e.setdefault("out", f"team/{k['id']}/{stage}/{e['gen']}")
-        if any(old["out"] == e["out"] for task in state["tasks"].values() for old in task.get("attempts", ())):
-            raise ValueError("Use a new output branch for each attempt.")
-        if stage in ("review", "integrate"):
-            if not published(k) or current(k, "test") and not published(k, "test"):
-                raise ValueError("Wait for the build and any independent tests to be published.")
-            e["inputs"] = {s: published(k, s) for s in ("build", "test") if published(k, s)}
-    elif a and _number(gen):
+        e["ts"] = now
+        return _launch(state, k, e, repo)
+    if a and _number(gen):
         old = _generation(k, stage, gen)
         if old and old is not a and old["who"] == who and _matches(REVS, e.get("commit")):
             if e["commit"] in old.get("late", ()):
@@ -324,11 +351,6 @@ def prepare(state, e, repo, now):
                     return a["event"]
                 if op == "fail" and a["state"] == "failed" and e.get("commit", a["commit"]) == a["commit"]:
                     return a["event"]
-            if op == "fail":
-                if who != a["who"] and e.get("child") not in ("failed", "not-started"):
-                    raise ValueError("Confirm that the worker failed or never started.")
-                if a["state"] == "published":
-                    e["rejected"] = True
             if op == "publish" and _matches(REVS, e.get("commit")) and _probe(repo, a, e["commit"]) != e["commit"]:
                 raise ValueError("Push that commit to the team repository before publishing.")
     if e["type"] == "attempt":
@@ -343,10 +365,14 @@ def _status(k, a, repo):
         found = _probe(repo, a)
     except ValueError:
         return "uncertain", "Check the team repository before deciding whether to retry.", ""
+    if state == "published" and found != a["commit"]:
+        return "uncertain", "The published commit is missing. Check the branch before continuing.", a["commit"]
     if found and not (a.get("rejected") and found == a["commit"]):
         return "verify", "Verify this published commit. Do not launch another worker.", found
     if state == "failed":
         return "retryable", "Take over with a new launch id and the current generation.", ""
+    if a["stage"] == "review" and state == "running" and k.get("review"):
+        return "waiting", f"Resume the recorded step from box team review status {k['id']}.", ""
     if state == "running":
         return "waiting", "Wait for the worker or renew its claim.", ""
     return "uncertain", "Check the worker and its branch. Confirm failure before taking over.", ""
@@ -372,7 +398,7 @@ ACTIONS = ("check", "verify", "dispatch", "decide", "wait")
 
 
 def _key(e):
-    return (e["task"], e["role"], e["gen"], e["decision"])
+    return f"{e['task']}/{e['role']}/{e['gen']}/{e['decision']}"
 
 
 def _pending(state):
@@ -445,7 +471,6 @@ def _handoff_fold(state, e):
 def _prepare_handoff(state, e):
     op = e.get("op")
     if op == "save":
-        expire(state, e["ts"])
         e.update(_snapshot(state, e.get("next", "check")))
         return
     if not _number(e.get("task")) or not _number(e.get("gen")) or not _number(e.get("decision")):
@@ -479,6 +504,9 @@ def _decision(a, ctx):
         if not all(_number(i) for i in (a.id, a.gen, a.decision)):
             raise ValueError("Name the task, generation and decision number.")
         path = _route(ctx, e)
+        e["role"] = ROLES[STAGES.index(a.stage)]
+        if _key(e) in ctx.state().get("requests", {}) and not os.path.exists(path):
+            raise ValueError("Return to the participant who asked for this decision.")
         try:
             with open(path, "x") as f:
                 json.dump(thread, f)
@@ -554,10 +582,16 @@ def _attempt(a, ctx):
     gen = a.gen
     if a.op != "show":
         ev = dict(type="attempt", op=a.op, task=a.id, stage=a.stage)
-        for key in ("gen", "launch", "base", "commit", "out", "role", "worker", "ttl", "child"):
+        extras = {"start": ("base", "out", "role", "worker", "ttl"),
+                  "takeover": ("base", "out", "role", "worker", "ttl", "child"),
+                  "renew": ("ttl",), "fail": ("child",)}
+        for key in ("gen", "launch", "commit", *extras.get(a.op, ())):
             value = getattr(a, key)
             if value is not None:
                 ev[key] = value
+        thread = os.environ.get("T3CODE_THREAD_ID")
+        if thread and any(thread in ev.get(key, "") for key in ("launch", "out", "worker")):
+            raise ValueError("Use a public label and launch id. Keep the thread id private.")
         stored = ctx.append(ev)
         gen = stored["gen"]
     k = _read(ctx)["tasks"].get(a.id)
@@ -580,6 +614,8 @@ def run(a, ctx):
     if a.cmd not in ("attempt", "handoff", "recover"):
         return
     try:
+        if ctx.label and ctx.label == os.environ.get("T3CODE_THREAD_ID"):
+            raise ValueError("Use a public label for the board.")
         if a.cmd == "attempt":
             _attempt(a, ctx)
         elif a.cmd == "recover":
