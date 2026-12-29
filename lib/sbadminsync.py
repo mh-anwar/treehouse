@@ -352,12 +352,16 @@ def fed_owner(st, owner, boxes, me, docs, now, force, removing=False):
     name = owner.pw_name
     payload = owner_access(boxes, me, docs, now)
     h, changed = sb.token_hash(json.dumps(payload, sort_keys=True)), False
-    if removing or force or st["applied"].get("keys:" + name) != h:
+    # Leave the owner's SSH files alone on legacy groups that never managed them.
+    managed = any(payload.values()) or "keys:" + name in st["applied"]
+    if removing or (managed and (force or st["applied"].get("keys:" + name) != h)):
         if not user_json(owner, ["apply"], payload, timeout=60).get("ok"):
             return False
-        # Cache the empty set too. An absent receipt cannot prove the managed block is empty.
-        changed = any(payload.values()) or "keys:" + name in st["applied"]
-        st["applied"]["keys:" + name] = h
+        changed = True
+        if any(payload.values()):
+            st["applied"]["keys:" + name] = h
+        else:
+            st["applied"].pop("keys:" + name, None)
     peers = {p: ip for p, ip in boxes.items() if p != me}
     if changed or force or st["applied"].get("owner-peers") not in (None, peers) \
             or now - st["linked"].get("owner-list:" + name, 0) > sbfed.LINK_EVERY:
