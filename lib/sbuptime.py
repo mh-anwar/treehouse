@@ -16,7 +16,7 @@ import urllib.parse
 
 def answers(ip, port):
     # Only configured addresses. Never use environment proxies, DNS, cookies or redirects.
-    conn = http.client.HTTPConnection(str(ipaddress.IPv4Address(ip)), port, timeout=2)
+    conn = http.client.HTTPConnection(str(ipaddress.ip_address(ip)), port, timeout=2)
     try:
         conn.request("GET", "/healthz")
         response = conn.getresponse()
@@ -252,5 +252,26 @@ def public_lines(stats):
         yield text
 
 
+def local_dashboard(sb):
+    """Only the local, configured bind address. No peer, public DNS or proxy dependencies."""
+    cfg = sb.load_config()
+    bind = cfg.get("WEB_BIND", "tailscale")
+    if bind == "tailscale":
+        bind = sb.tailscale_ip4()
+    if not bind:
+        return False
+    addr = ipaddress.ip_address(bind)
+    if addr.is_unspecified:
+        addr = ipaddress.ip_address("127.0.0.1" if addr.version == 4 else "::1")
+    return answers(str(addr), sb.cfg_int(cfg, "WEB_PORT"))
+
+
 if __name__ == "__main__":
-    print(json.dumps(public_probe(json.load(sys.stdin))))
+    if sys.argv[1:] == ["--local"]:
+        sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+        import sbcommon
+        if not local_dashboard(sbcommon):
+            sys.exit(1)
+        print("ok")
+    else:
+        print(json.dumps(public_probe(json.load(sys.stdin))))

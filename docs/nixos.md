@@ -458,6 +458,9 @@ must stay readable by the version before, as they already must for the update ro
    unit, so a switch that cuts the SSH session of whoever started it still finishes or rolls back;
 3. switches, then checks for up to 5 minutes: sshd answering on port 22, the firewall still letting SSH in over
    Tailscale (3.3), Tailscale online or the gateway answering, the dashboard service running.
+   When the installed version supports the local probe and answered before the switch, the new
+   dashboard must return `ok` on `/healthz` three times in a row. The probe uses the machine’s
+   configured port and address. A public proxy outage cannot force a rollback.
    With `--confirm` it also waits for `treehouse-switch confirm` from a **new** SSH connection (an agent on
    another machine reconnecting), the proof that the machine is reachable from outside. On that other machine run
    `treehouse-switch confirm --on MACHINE`, best before the switch starts and in the background: it opens a new

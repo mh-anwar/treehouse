@@ -137,3 +137,19 @@ class PublicAvailability(unittest.TestCase):
         for ts in (60, 120, 180, 240):
             state = up.expedite(self.cfg, sample, state, ts, run)
         self.assertEqual(state["requested"], 240)
+
+
+class LocalDashboard(unittest.TestCase):
+    def test_local_check_uses_configured_port_and_never_guesses_a_missing_address(self):
+        sb = mock.Mock()
+        sb.cfg_int.return_value = 9000
+        sb.tailscale_ip4.return_value = "100.64.0.2"
+        for bind, expected in [("tailscale", "100.64.0.2"), ("0.0.0.0", "127.0.0.1"),
+                               ("::", "::1"), ("192.0.2.8", "192.0.2.8")]:
+            sb.load_config.return_value = {"WEB_BIND": bind}
+            with mock.patch.object(up, "answers", return_value=True) as probe:
+                self.assertTrue(up.local_dashboard(sb))
+                probe.assert_called_once_with(expected, 9000)
+        sb.load_config.return_value = {}
+        sb.tailscale_ip4.return_value = ""
+        self.assertFalse(up.local_dashboard(sb))

@@ -693,13 +693,14 @@ class Switch(unittest.TestCase):
         risk = lambda new: switch.restarts_user_docker(os.path.join(d, new), os.path.join(d, "a"))  # noqa: E731
         self.assertEqual([risk("a"), risk("b"), risk("c")], [False, True, False])
 
-    def apply(self, tailscale):
+    def apply(self, tailscale, dashboard=lambda s, t: False):
         """One switch where Tailscale's state is tailscale(system running now)."""
         d = tempfile.mkdtemp(prefix="sbswitch-")
         self.addCleanup(shutil.rmtree, d, True)
         clock, running = [T0], ["old"]
         with mock.patch.multiple(switch, LAST=os.path.join(d, "last"), FAILED=os.path.join(d, "failed"),
                                  CONFIRM=os.path.join(d, "c", "confirm"), ssh_ok=lambda: True, firewall_ok=lambda: True,
+                                 dashboard_ok=lambda: dashboard(running[0], clock[0] - T0),
                                  treehouse_ok=lambda: True, gateway_ok=lambda: True, log=lambda m: None,
                                  tailscale_online=lambda: tailscale(running[0], clock[0] - T0),
                                  activate=lambda s: running.__setitem__(0, s) or 0), \
@@ -707,6 +708,23 @@ class Switch(unittest.TestCase):
                 mock.patch.object(switch.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s)):
             switch.apply("new", "old", 300, False)
             return running[0], switch.read_json(switch.FAILED, {}), switch.read_json(switch.LAST, {}).get("outage", False)
+
+    def test_dashboard_must_still_answer_after_a_switch(self):
+        def online(s, t):
+            return True
+
+        self.assertEqual(self.apply(online, lambda s, t: s == "old")[0], "old")
+        self.assertEqual(self.apply(online, lambda s, t: s == "old" or t > 20)[0], "new")
+        self.assertEqual(self.apply(online, lambda s, t: s == "old" or t % 15 != 10)[0], "old")
+        self.assertEqual(self.apply(online, lambda s, t: False)[0], "new")
+
+    def test_dashboard_probe_is_bounded_and_needs_an_explicit_answer(self):
+        for result, expected in [(subprocess.TimeoutExpired("probe", 6), False),
+                                 (subprocess.CompletedProcess([], 0, b""), False),
+                                 (subprocess.CompletedProcess([], 0, b"ok\n"), True)]:
+            with mock.patch.object(switch, "run", side_effect=[result]) as run:
+                self.assertEqual(switch.dashboard_ok(), expected)
+                self.assertEqual(run.call_args.kwargs["timeout"], 6)
 
     def test_a_version_that_breaks_only_tailscale_is_undone(self):
         self.assertEqual(self.apply(lambda s, t: True)[0], "new")
