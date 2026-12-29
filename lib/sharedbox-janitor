@@ -928,6 +928,10 @@ def warned_restart(cfg, cmd, uids, warn_s=5 * 60):
         busy = sbbusy.reasons(cfg, set(uids), call_off) if time.time() < end - 100 else sbbusy.agents(set(uids), call_off)
         if busy:
             call_off()
+            if off[0].returncode:
+                # The original shutdown may still be pending. Never schedule a second one or tell peers it is safe.
+                sb.log_event("reboot_cancel_failed", None, code=off[0].returncode)
+                raise SystemExit(off[0].returncode)
             return busy
     return rc
 
@@ -996,6 +1000,42 @@ def cmd_reboot(cfg, a):
     if a.dry_run:
         print("would run: " + " ".join(cmd))
         return
+    while True:
+        interrupted = restart_attempt(cfg, a, start, uids, cmd)
+        if not interrupted:
+            return
+        now = time.time()
+        if now >= deadline:
+            return missed_night(cfg, interrupted)
+        # A short gap between turns isn't a quiet machine. Wait for sustained quiet and take a fresh turn
+        # among the linked machines. Neither the deadline nor the package grace starts over.
+        sb.log_event("reboot_cancelled", None, until=int(deadline))
+        print("Restart cancelled. Waiting for agents to finish before trying again.", flush=True)
+        sb.write_json(sb.REBOOT_STATE, {"state": "waiting", "since": int(start), "deadline": int(deadline),
+                                        "users": len({w.split(":", 1)[0] for w in interrupted if ": " in w})}, mode=0o644)
+        try:
+            busy = sbbusy.wait_quiet(cfg, deadline - now, set(uids))
+            if busy or time.time() >= deadline:
+                return missed_night(cfg, busy or interrupted)
+            why_not = after_gate_wait(cfg, start, uids)
+            if why_not or time.time() >= deadline:
+                return missed_night(cfg, interrupted)
+            cfg = sb.load_config()
+            if cfg.get("HACKATHON") == "1" or sb.reboot_hold_until(cfg) or own_maintenance():
+                print("Restart held while waiting for agents.")
+                return
+            if getattr(a, "if_required", False) and (distro.nixos_reboot_required() is None or distro.nixos_start_failed()):
+                return
+        finally:
+            if (sb.read_json(sb.REBOOT_STATE, {}) or {}).get("state") == "waiting":
+                try:
+                    os.remove(sb.REBOOT_STATE)
+                except FileNotFoundError:
+                    pass
+
+
+def restart_attempt(cfg, a, start, uids, cmd):
+    """Return the interrupted work only after the scheduled restart was successfully cancelled."""
     # remote recovery: this machine's turn (one at a time across the machines), a startup chain that will come back,
     # and the others told "back by"; exit 75 = not tonight (sharedbox-recovery told the owner why)
     # Only a definite answer stops the restart: exit 75 = the startup chain would not come back (or another machine
@@ -1045,14 +1085,14 @@ def cmd_reboot(cfg, a):
     sb.log_event("reboot_scheduled", None, waited_min=int((time.time() - start) // 60),
                  why="updates" if getattr(a, "if_required", False) else "schedule")
     rc = warned_restart(cfg, cmd, uids)
-    if isinstance(rc, list):
-        missed_night(cfg, rc)
     if rc != 0 and announced:  # the restart didn't happen: the others stop waiting for it
         try:
             run_gate([gate, "restart-gate", "--why", why, "--phase", "withdraw"])
         except (OSError, subprocess.TimeoutExpired):
             pass
-    sys.exit(0 if isinstance(rc, list) else rc)
+    if isinstance(rc, list):
+        return rc
+    sys.exit(rc)
 
 
 CRASH_UNITS_STATE = os.path.join(sb.STATE_DIR, "crash-units.json")

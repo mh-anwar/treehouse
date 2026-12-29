@@ -324,6 +324,31 @@ def owner_pw(cfg):
         return None
 
 
+def save_alert(path, recd, gid):
+    write_json(path, recd, mode=0o640)
+    try:
+        os.chown(path, 0, gid)
+    except OSError:
+        pass
+
+
+def offer_alert(cfg, recd, main, forward, about, inbox=False):
+    """Only the sender's file records a handoff. A refusal releases it before the local T3 is called."""
+    accepted = False
+    if forward and main and main not in (me(cfg), about):
+        request = dict(recd, inbox_only=True) if inbox else recd
+        accepted = ask(cfg, main, "alert", request, timeout=20).get("ok")
+    if forward and recd.get("id"):
+        path = os.path.join(ALERTS, safe_id(recd["id"]) + ".json")
+        stored = read_json(path)
+        if stored.get("forwarding_until"):
+            stored.pop("forwarding_until")
+            if accepted:
+                stored["handed_over"] = main
+            save_alert(path, stored, alerts_dir(cfg))
+    return accepted
+
+
 def alert(cfg, kind, title, text, level="high", about=None, aid=None, relay=True, frm=None, ts=None, inbox_only=False):
     """Tell the owner, on every channel this machine has, once per alert id: email, the owner account's inbox (Telegram
     pushes it when linked), the "Machine trouble" T3 thread (the owner account's tick on a machine whose T3 has the
@@ -340,11 +365,9 @@ def alert(cfg, kind, title, text, level="high", about=None, aid=None, relay=True
             "level": level if level in ("critical", "high", "normal", "low") else "high",
             "from": frm or name, "about": about, "relayed": not relay}
     gid = alerts_dir(cfg)
-    write_json(path, recd, mode=0o640)
-    try:
-        os.chown(path, 0, gid)
-    except OSError:
-        pass
+    # Reserve the local alert before the network round trip. If this process dies, the tick takes it back.
+    can_forward = relay and (inbox_only or kind in AGENT_KINDS + ("agent-down",) and sb is not None and sb.problem_agent(cfg))
+    save_alert(path, dict(recd, forwarding_until=int(time.time()) + 120) if can_forward else recd, gid)
     event("recovery_alert", what=kind, about=about, title=title[:120], level=recd["level"])
     if for_agents(cfg, recd):
         return agent_alert(cfg, recd, forward=relay, background=bool(frm and frm != name))
@@ -409,7 +432,7 @@ def for_agents(cfg, recd):
 def agent_alert(cfg, recd, forward=True, background=False):
     """To one agent thread: on the main machine when that isn't the one in trouble and it answers, else here."""
     main = main_machine(cfg)
-    if forward and main and main not in (me(cfg), recd["about"]) and ask(cfg, main, "alert", recd, timeout=20).get("ok"):
+    if offer_alert(cfg, recd, main, forward, recd["about"]):
         where = [f"agent:{main}"]
     else:
         pw = owner_pw(cfg)
@@ -436,11 +459,9 @@ def deliver_once(cfg, recd, title, text, about, forward=True, background=False):
     isn't the main one (its inbox may be one nobody opens). Never relayed to every machine."""
     name = me(cfg)
     main = main_machine(cfg)
-    if forward and main and main not in (name, about):
-        r = ask(cfg, main, "alert", dict(recd, inbox_only=True), timeout=20)
-        if r.get("ok"):
-            log(f"alert: {title} -> {main}")
-            return [f"relay:{main}"]
+    if offer_alert(cfg, recd, main, forward, about, inbox=True):
+        log(f"alert: {title} -> {main}")
+        return [f"relay:{main}"]
     if forward and main != name and recd["level"] == "critical":   # the main machine didn't take it
         r = phone(cfg, recd, title, text, about)
         if r.get("ok"):
@@ -1355,18 +1376,7 @@ def all_marks(cfg, now=None):
     docs = read_json(FED_STATE).get("docs") or {}
     bx = boxes(cfg)
     name = me(cfg)
-    out = {}
-    for peer in bx:
-        doc = docs.get(peer) if isinstance(docs.get(peer), dict) else {}
-        cands = [direct.get(peer), doc.get("maintenance"), mine.get(peer)]
-        if peer == name:
-            cands.append(read_json(MAINT_JSON))
-        cands += [(d.get("maintenance_for") or {}).get(peer) for q, d in docs.items()
-                  if q != peer and q in bx and isinstance(d, dict) and isinstance(d.get("maintenance_for"), dict)]
-        m = rec.newest_mark(*(rec.clean_mark(c, now) for c in cands))
-        if m:
-            out[peer] = m
-    return out
+    return rec.fleet_marks(bx, name, docs, direct, mine, read_json(MAINT_JSON), now)
 
 
 def peer_marks(cfg, now=None):

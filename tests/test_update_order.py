@@ -501,6 +501,33 @@ class FailedStart(unittest.TestCase):
             self.assertLess(did.index("-c"), did.index("named"))
             self.assertLess(self.clock, T0 + 300)
 
+    def test_restart_retries_after_a_gap_between_turns(self):
+        self.busy = lambda: T0 + 10 < self.clock < T0 + 90
+        with mock.patch.object(jan, "REBOOT_WAIT_MAX", 600), mock.patch.object(jan, "run_gate", wraps=self.run_gate) as gate:
+            self.night()
+        self.assertEqual([c[1] for c in self.ran if c[0] == "/sbin/shutdown"], ["-r", "-c", "-r"])
+        self.assertEqual([call.args[0][-1] for call in gate.call_args_list],
+                         ["wait", "announce", "withdraw", "wait", "announce"])
+        self.assertEqual(sb.read_json(sb.REBOOT_STATE)["since"], T0)
+
+    def test_repeated_interruptions_keep_the_original_deadline(self):
+        self.busy = lambda: T0 + 10 < self.clock < T0 + 60 or self.clock > T0 + 150
+        with mock.patch.object(jan, "REBOOT_WAIT_MAX", 300):
+            self.night()
+        self.assertEqual([c[1] for c in self.ran if c[0] == "/sbin/shutdown"], ["-r", "-c", "-r", "-c"])
+        self.assertLess(self.clock, T0 + 321)
+        self.assertFalse(os.path.exists(sb.REBOOT_STATE))
+
+    def test_failed_cancel_preserves_restart_announcement(self):
+        self.busy = lambda: self.clock > T0 + 10
+        def run(cmd, **kw):
+            return subprocess.CompletedProcess(cmd, int("-c" in cmd))
+        with mock.patch.object(jan, "REBOOT_WAIT_MAX", 600), mock.patch.object(jan, "run_gate", wraps=self.run_gate) as gate, \
+                mock.patch.object(jan.subprocess, "run", run):
+            self.night()
+        self.assertEqual([call.args[0][-1] for call in gate.call_args_list], ["wait", "announce"])
+        self.assertEqual(sb.read_json(sb.REBOOT_STATE)["state"], "rebooting")
+
     def test_no_restart_while_an_update_runs(self):
         for state, restarts in (("activating", False), ("inactive", True)):
             self.clock, self.updating = T0, state

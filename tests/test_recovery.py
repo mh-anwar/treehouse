@@ -635,6 +635,31 @@ class AlertReallySends(unittest.TestCase):
             self.assertIn((os.path.join(d, "down_oakbox_1.json"), 0, 4242), chowned)
             self.assertIn((d, 0, 4242), chowned)
 
+    def test_only_one_machine_picks_up_a_forwarded_alert(self):
+        box = sbtestenv.load_box()
+        for kind in ("agent-down", "down"):
+            for accepts in (True, False, None):
+                with self.subTest(kind=kind, accepts=accepts), tempfile.TemporaryDirectory() as d:
+                    now = 1_800_000_000
+                    def ask(cfg, peer, op, args, timeout):
+                        self.assertNotIn("forwarding_until", args)
+                        self.assertEqual(box.machine_trouble(now=now)["sent"], 0)
+                        if accepts is None:
+                            raise InterruptedError()
+                        return {"ok": accepts}
+                    with mock.patch.multiple(recovery, ALERTS=d, me=lambda cfg: "oakbox", main_machine=lambda cfg: "birchbox",
+                                             owner_pw=lambda cfg: None, event=lambda *a, **kw: None, ask=ask), \
+                            mock.patch.object(recovery.time, "time", return_value=now), \
+                            mock.patch.multiple(box, TROUBLE_ALERTS=d, is_t3_owner=lambda: True, crash_source=lambda: "/src",
+                                                trouble_state_path=lambda: os.path.join(d, "state", "t.json"),
+                                                crash_t3=lambda *a, **kw: [] if a[1] == "list" else {"threadId": "t1"}):
+                        try:
+                            recovery.alert({"PROBLEM_AGENT": "on"}, kind, "warning", "text", about="elmbox", inbox_only=True)
+                        except InterruptedError:
+                            self.assertIsNone(accepts)
+                        self.assertEqual(box.machine_trouble(now=now + 1)["sent"], int(accepts is False))
+                        self.assertEqual(box.machine_trouble(now=now + 121)["sent"], int(accepts is None))
+
     def test_an_unreadable_alert_is_skipped_not_a_crash(self):
         box = sbtestenv.load_box()
         with tempfile.TemporaryDirectory() as d:
