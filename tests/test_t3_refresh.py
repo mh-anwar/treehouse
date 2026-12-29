@@ -110,3 +110,38 @@ class Refresh(unittest.TestCase):
         r.refresh(self.cfg)
         self.assertEqual(self.status()["state"], "failed")
         self.assertFalse(any("fetch" in call.args[0] for call in self.run.call_args_list))
+
+    def test_only_recent_reports_for_this_main_count_and_local_file_is_rechecked(self):
+        import sbfed
+        r.schedule(self.cfg)
+        r.refresh(self.cfg)
+        with mock.patch.object(sb, "disk_free", return_value=(100 * 10**9, 40 * 10**9)), \
+                mock.patch.object(sb, "nix_settings", return_value={}), mock.patch.object(sb, "t3_box_version", return_value="1.2.3"):
+            report = r.report(self.cfg, "elm", self.clock())
+            self.assertEqual(report, {"source": "oak", "saved": 100000, "locked": False, "free_gb": 40, "t3": "1.2.3"})
+            roster = sbfed.build_roster("elm", "secondary", {}, 1, self.clock(), machines={"t3_copy": report})
+            self.assertTrue(r.evidence(self.cfg, "oak", roster, self.clock()))
+            self.assertFalse(r.evidence(self.cfg, "ash", roster, self.clock()))
+            self.assertFalse(r.evidence(self.cfg, "oak", roster, self.clock() + 1801))
+            for bad in [dict(report, saved=100001), dict(report, saved=1), dict(report, free_gb="oops")]:
+                self.assertFalse(r.evidence(self.cfg, "oak", dict(roster, t3_copy=bad), self.clock()))
+            self.assertFalse(r.locally_verified(self.cfg, "elm", "ash"))
+            self.assertTrue(r.locally_verified(self.cfg, "elm", "oak"))
+            self.assertEqual(self.run.call_args.args[0][-3:], ["copies", "check", "oak"])
+            self.run.return_value.returncode = 1
+            self.assertFalse(r.locally_verified(self.cfg, "elm", "oak"))
+
+    def test_standby_checks_the_hub_history_instead_of_its_empty_local_t3(self):
+        import sbadminsuccessor as successor
+        st = {"me": "elm", "mode": "watch", "main": "oak", "order": ["elm"], "role_locked": False,
+              "witness": "https://example.net", "watching": {"last_s": 4}, "ineligible": {}, "copies": "on",
+              "standby_histories": {"elm": {"saved": self.clock()}}}
+        with mock.patch.object(successor, "successor_status", return_value=st), \
+                mock.patch.object(successor.glob, "glob", return_value=[]), \
+                mock.patch.object(successor.sbt3snapshot, "owner_copy") as local, \
+                mock.patch.object(r, "locally_verified", return_value=False) as check:
+            result = successor.successor_test(self.cfg)
+            check.assert_called_once_with(self.cfg, "elm", "oak")
+            local.assert_not_called()
+            self.assertIn("failed its file check", str(result["issues"]))
+            self.assertFalse(result["ready"])

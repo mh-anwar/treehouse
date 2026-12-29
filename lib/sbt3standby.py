@@ -139,11 +139,12 @@ def fetch(folder, machine, dest, age):
         return result
 
 
-def recover(folder, machine, age):
+def recover(folder, machine, age, *, rehearse=False):
     path = folder / "statev2.sqlite"
     result = _checked(path, machine, age)
     _space(folder, path.stat().st_size)
-    home = Path(tempfile.mkdtemp(prefix="recovered-", dir=folder))
+    home = Path(tempfile.mkdtemp(prefix="drill-" if rehearse else "recovered-", dir=folder))
+    keep = False
     try:
         dst = home / backup.T3_DB
         dst.parent.mkdir(parents=True, mode=0o700)
@@ -151,10 +152,20 @@ def recover(folder, machine, age):
         _checked(dst, machine, age)
         with dst.open("rb") as f:
             os.fsync(f.fileno())
-    except BaseException:
-        shutil.rmtree(home, ignore_errors=True)
-        raise
-    return dict(result, home=str(home))
+        if rehearse:
+            # Exercise SQLite's actual writer and journal in the throwaway home. Never start T3.
+            with contextlib.closing(sqlite3.connect(dst.as_uri() + "?mode=rw", uri=True, timeout=2)) as db:
+                db.execute("PRAGMA trusted_schema=OFF")
+                db.execute("BEGIN IMMEDIATE")
+                db.execute("CREATE TABLE treehouse_restore_probe(value INTEGER)")
+                db.rollback()
+            _checked(dst, machine, age)
+            return dict(result, rehearsed=True)
+        keep = True
+        return dict(result, home=str(home))
+    finally:
+        if not keep:
+            shutil.rmtree(home)
 
 
 def run(cfg, op, machine):
@@ -190,6 +201,9 @@ def run(cfg, op, machine):
             result = fetch(folder, machine, dest, age)
             os.fsync(fd)
             message = "Saved and verified the T3 history."
+        elif op == "rehearse":
+            result = recover(folder, machine, age, rehearse=True)
+            message = "Restored and tested a temporary writable history, then removed it. No service was started."
         elif op == "recover":
             result = recover(folder, machine, age)
             message = f"Restored the history in a separate home at {result['home']}. No service was started."

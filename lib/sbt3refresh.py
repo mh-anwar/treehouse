@@ -91,6 +91,13 @@ def schedule(cfg):
     _failed(cfg, rec, now, "Could not start the background transfer.")
 
 
+def _owner_command(owner, action, source):
+    return ["setpriv", f"--reuid={owner.pw_uid}", f"--regid={owner.pw_gid}", "--init-groups",
+           "--reset-env", "--no-new-privs", "--", "/usr/bin/env", "SHAREDBOX_PRIMARY_SNAPSHOT=1",
+           "PATH=/usr/local/bin:/run/current-system/sw/bin:/usr/bin:/bin",
+           sys.executable, "-I", os.path.join(sb.LIB_DIR, "box"), "copies", action, source]
+
+
 def refresh(cfg):
     """Recheck the destination locally, then only follow a single fresh signed primary claim."""
     from sbadmincore import fed_state, handover_state
@@ -114,10 +121,7 @@ def refresh(cfg):
     owner = sb.owner_account(cfg)
     if not owner or not owner.pw_uid:
         return _failed(cfg, rec, now, "There is no site owner account to receive the history.")
-    cmd = ["setpriv", f"--reuid={owner.pw_uid}", f"--regid={owner.pw_gid}", "--init-groups",
-           "--reset-env", "--no-new-privs", "--", "/usr/bin/env", "SHAREDBOX_PRIMARY_SNAPSHOT=1",
-           "PATH=/usr/local/bin:/run/current-system/sw/bin:/usr/bin:/bin",
-           sys.executable, "-I", os.path.join(sb.LIB_DIR, "box"), "copies", "fetch", source]
+    cmd = _owner_command(owner, "fetch", source)
     try:
         ok = subprocess.run(cmd, cwd="/", stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL, timeout=1900).returncode == 0
@@ -129,3 +133,51 @@ def refresh(cfg):
     rec.update(state="saved", saved=rec["attempt"])
     rec.pop("notified", None)
     sb.write_json_durable(STATE, rec)
+
+
+def report(cfg, me, now):
+    """Public subset of the last successful transfer. Never include account names or error messages."""
+    if target(cfg) != me:
+        return None
+    try:
+        rec = status(cfg, now)
+        source, saved = rec.get("source"), rec.get("saved")
+        if source not in sb.boxes(cfg) or source == me or type(saved) is not int:
+            return None
+        if not 0 <= now - saved <= 7200 * sb.backup_every(cfg):
+            return None
+        return {"source": source, "saved": saved, "t3": sb.t3_box_version(),
+                "free_gb": sb.disk_free()[1] // 10**9, "locked": "BOX_ROLE" in sb.nix_settings()}
+    except (KeyError, OSError, TypeError, ValueError):
+        return None
+
+
+def evidence(cfg, main, doc, now):
+    """A report names the current main and expires independently of its signed roster."""
+    item = doc.get("t3_copy")
+    if not main or doc.get("role") != "secondary" or not isinstance(item, dict) or item.get("source") != main:
+        return None
+    saved, ts, free, version = item.get("saved"), doc.get("ts"), item.get("free_gb"), item.get("t3")
+    if (type(ts) is not int or type(saved) is not int or not -300 <= now - ts <= 1800
+            or not 0 <= now - saved <= 7200 * sb.backup_every(cfg) or saved > ts
+            or type(free) is not int or not 0 <= free < 2**53 or type(item.get("locked")) is not bool
+            or not isinstance(version, str) or (version and not sb.T3_VERSION_RE.fullmatch(version))):
+        return None
+    return {"saved": saved, "free_gb": free, "t3": version, "locked": item["locked"]}
+
+
+def locally_verified(cfg, me, main, *, rehearse=False):
+    """Inspect the actual standby file as its owner before a copy-dependent handoff."""
+    rec = report(cfg, me, int(time.time()))
+    if not rec or rec["source"] != main or rec["locked"] or not rec["t3"]:
+        return False
+    owner = sb.owner_account(cfg)
+    if not owner or not owner.pw_uid:
+        return False
+    try:
+        action = "rehearse" if rehearse else "check"
+        return subprocess.run(_owner_command(owner, action, main), cwd="/", stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              timeout=180 if rehearse else 45).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False

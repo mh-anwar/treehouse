@@ -12,6 +12,7 @@ import sbjoin
 import sbnixremote
 import sbpower
 import sbrecord
+import sbt3refresh
 from sbadmincore import FED_KEY, FED_SIGNERS, FED_STATE, fed_me, fed_state, handover_state, run
 from sbadminpublic import public_tunnel
 from sbadminaccounts import FriendError, friend_record
@@ -197,6 +198,7 @@ def fed_sync_once(cfg, a=None):
         owner_ssh = owner_ssh or owner_offer(owner, boxes)
         d = sb.read_json(FED_DRIFT, {}) or {}
         return {**list_for_roster(cfg, boxes, me, my_role), "links": sbjoin.links_of(boxes, me, signers_keys(), st["docs"]),
+                "t3_copy": sbt3refresh.report(cfg, me, now) if my_role == "secondary" else None,
                 "owner_ssh": owner_ssh, "differs": sorted(d.get("differs") or {})[:40] if my_role == "secondary" else None}
     doc = sbfed.build_roster(me, my_role, users, time.time_ns() // 1_000_000, now, host_key,
                              power, my_holds, roster_handover(hs), public=public_tunnel(cfg),

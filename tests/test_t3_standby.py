@@ -62,6 +62,17 @@ class Standby(unittest.TestCase):
         self.assertFalse(second.samefile(self.live))
         self.assertFalse(second.samefile(self.path))
 
+    def test_disposable_restore_exercises_the_writer_and_cleans_up_after_failure(self):
+        self.receive(self.wire)
+        before = self.path.read_bytes()
+        self.assertTrue(standby.recover(self.folder, "oak", 7200, rehearse=True)["rehearsed"])
+        self.assertEqual(list(self.folder.iterdir()), [self.path])
+        with mock.patch.object(standby.shutil, "copy2", side_effect=OSError("out of space")):
+            with self.assertRaises(OSError):
+                standby.recover(self.folder, "oak", 7200, rehearse=True)
+        self.assertEqual(list(self.folder.iterdir()), [self.path])
+        self.assertEqual(self.path.read_bytes(), before)
+
     def test_interrupted_corrupt_wrong_source_or_failed_ssh_preserves_last_success(self):
         self.receive(self.wire)
         before = self.path.stat().st_ino

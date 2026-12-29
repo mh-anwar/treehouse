@@ -172,11 +172,59 @@ class Standalone(Machines):
         self.allowed = os.path.join(self.d, "allowed")
         for n in ("birchbox", "oakbox"):
             self.add_signer(n)
+        self.witness = mod
+        return self.listen()
+
+    def listen(self):
+        mod = self.witness
         srv = ThreadingHTTPServer(("127.0.0.1", 0), mod.make_handler(mod.WitnessServer(self.path("state.json"), self.allowed, self.path("witness"))))
+        self.server = srv
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
         return f"http://127.0.0.1:{srv.server_address[1]}"
+
+    def test_outage_fences_the_writer_and_restart_requires_a_new_full_wait(self):
+        # Real signed HTTP, durable state and dropped connections, with only the elapsed time accelerated.
+        now = [1000.0]
+        self.witness.boottime = lambda: now[0]
+        self.register()
+        main, standby = self.node("birchbox"), self.node("oakbox")
+        send, receive = self.sender(main.name), self.sender(standby.name)
+        main.sync_view(send("/view", {}), now[0])
+        sent, grant = w.renew(main, send, lambda: now[0])
+        self.assertTrue(main.on_witness_grant_or_renew(sent, grant, now[0]))
+        view = receive("/view", {})
+        standby.sync_view(view, now[0])
+        self.server.shutdown()
+        self.server.server_close()
+        now[0] += main.permit_s
+        with self.assertRaises(urllib.error.URLError):
+            w.renew(main, send, lambda: now[0])
+        self.assertTrue(main.must_fence(now[0]))
+        now[0] += standby.wait_s
+        self.assertTrue(standby.candidate_ready(now[0]))
+        self.assertFalse(standby.is_active(now[0]))
+
+        def take():
+            return receive("/takeover", {"expected_epoch": view["epoch"], "expected_counter": view["counter"],
+                                         "boot_id": standby.boot_id, "observed_wait_s": standby.observed_wait(now[0])})
+
+        with self.assertRaises(urllib.error.URLError):
+            take()
+        self.url = self.listen()
+        now[0] += standby.wait_s - 1
+        self.assertFalse(take()["ok"])
+        now[0] += 1
+        granted = take()
+        self.assertTrue(granted["ok"])
+        self.assertTrue(standby.on_witness_grant_or_renew(now[0], granted, now[0]))
+        self.assertTrue(standby.is_active(now[0]))
+        _, refused = w.renew(main, send, lambda: now[0])
+        self.assertFalse(refused["ok"])
+        main.sync_view(refused, now[0])
+        self.assertEqual(main.main, standby.name)
+        self.assertTrue(main.must_fence(now[0]))
 
     def add_signer(self, name):
         with open(self.allowed, "a") as f:

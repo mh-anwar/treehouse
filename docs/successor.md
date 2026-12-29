@@ -35,8 +35,8 @@ The rest of this document describes the takeover design and the parts exercised 
    - **With copies off (default):** accounts, invites, the website, phone alerts, and `--follows-main` servers move.
      Your T3 chats, projects, and running agents stay on their home machine and are never stopped, fenced, or held
      back when that machine returns.
-   - **With copies on (opt-in):** only verified copies move; a missing or unplugged copy drive never blocks a role
-     takeover.
+   - **With copies on (opt-in)** the experimental handoff requires a successful local restore drill before
+     asking the witness for a new epoch. A failed drill leaves the standby in place.
 5. **Arming fails safe with older system versions:** arming writes `BOX_ROLE=secondary` to `/etc/sharedbox/sharedbox.conf`
    and keeps the last decision in `/var/lib/sharedbox/successor/authority.json`. The website and bot also require
    an unexpired permit in `/run/sharedbox/main-lease` for the same machine and epoch. A renewal after a stop
@@ -67,6 +67,7 @@ An agent for the owner account runs these on the standby. Replace `oak` with the
 ```sh
 box copies fetch oak
 box copies check oak --json
+box copies rehearse oak --json
 box copies recover oak --json
 ```
 
@@ -78,7 +79,9 @@ The copy is private to the account and can contain sensitive data. Use a trusted
 
 A failed transfer, a checksum mismatch, insufficient space, an older capture or fewer conversations
 leaves the previous copy in place. `check` rechecks the saved database, source name, time and checksum.
-`recover` performs the same checks and makes a new private home under
+`rehearse` restores into a disposable private home, tests an SQLite write transaction, rolls it back,
+rechecks the database and removes the temporary home. It never starts T3.
+`recover` performs the same file checks and makes a new private home under
 `~/.treehouse-standby/oak/recovered-*/`, with the database at `.t3/userdata/statev2.sqlite`.
 Each recovery gets its own folder. Neither command accepts a copy older than two local backup intervals.
 The regular backups remain the recovery route for older data.
@@ -103,6 +106,14 @@ A background job has a 35-minute limit. The standby relays failures to the main 
 mail or inbox fallback, at most once per day while a failure continues. `box copies status --json` on
 the standby shows the latest attempt and last successful capture time. Use `box copies check oak` to
 recheck the file itself.
+
+The signed machine roster includes only the copy source, capture time, installed T3 version, free
+space and whether the role is fixed. Every account that can read the roster can see these details.
+`box successor test --json` shows recent reports under `status.standby_histories`. Reports expire
+after 30 minutes without a fresh roster, or when the capture exceeds two local backup intervals.
+On the selected standby the test checks the transferred history as the owner account instead of
+checking the standby's unrelated T3. An old successful transfer can remain usable during a source
+outage, until its age limit. Neither the report nor a passing drill grants permission to serve traffic.
 
 Recovery always requires an explicit request. Copies do not change the public site, start T3, transfer
 project files, restore external credentials or move running agents. A database check cannot prove that

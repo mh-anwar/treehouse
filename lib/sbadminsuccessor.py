@@ -12,6 +12,7 @@ import sbfollow
 import sbpower
 import sbrecovery
 import sbsuccessor
+import sbt3refresh
 import sbt3snapshot
 import sbunits
 import sbwitness
@@ -176,7 +177,8 @@ def successor_status(cfg):
                                   recovery_state("maintenance-others.json"), recovery_state("maintenance.json"), now)
     watch = recovery_state("watch.json")
     power = sbpower.read_power(os.path.join(sb.STATE_DIR, sbpower.POWER_REL))
-    candidates = []
+    candidates, reports = [], {}
+    version = sb.t3_box_version()
     for name in sorted(boxes):
         if name == main:
             continue
@@ -184,24 +186,29 @@ def successor_status(cfg):
         rec_ts = int(d.get("ts") or 0) if name != me else int(now)
         mark = marks.get(name)
         maint = sbrecovery.mark_active(mark, now) and (watch.get(name) or {}).get("maint_done") != mark["at"]
+        roster = d if name != me else {"role": role, "ts": int(now), "t3_copy": sbt3refresh.report(cfg, me, now)}
+        copy = sbt3refresh.evidence(cfg, main, roster, now)
+        if copy:
+            reports[name] = copy
         candidates.append({
             "name": name,
             "excluded": name in excluded,
             "maintenance": maint,
             "hold": sbpower.hold_active(power.get("holds"), power.get("machines"), name, now),
-            "role_locked": ("BOX_ROLE" in sb.nix_settings()) if name == me else False,
+            "role_locked": ("BOX_ROLE" in sb.nix_settings()) if name == me else bool(copy and copy["locked"]),
             "handover_busy": bool(handover_state().get("pending")) if name == me else False,
-            "version_ok": True,
+            "version_ok": not copy or not copies_on or bool(version and version == copy["t3"]),
             "records_complete": bool(rec_ts) or name == me,
             "records_ts": rec_ts,
-            "disk_free_gb": None,
-            "has_copy": False,
+            "disk_free_gb": copy["free_gb"] if copy else None,
+            "has_copy": bool(copy),
         })
     ranked, ineligible = sbsuccessor.rank_candidates(candidates, now, prefer=prefer, copies_on=copies_on)
     return {
         "ok": True,
         "mode": mode,
         "copies": "on" if copies_on else "off",
+        "standby_histories": reports,
         "witness": witness,
         "me": me,
         "main": main,
@@ -241,20 +248,31 @@ def successor_test(cfg):
     for name, why in sorted(st["ineligible"].items()):
         issues.append(f"{name} is not eligible to take over: {why}.")
     # Only the explicit test may read a full database. Never let a local copy qualify as a remote replica.
-    snapshot = sbt3snapshot.owner_copy(cfg)
-    st["t3_snapshot"] = snapshot
-    if snapshot["state"] != "ok":
-        issues.append(sbt3snapshot.REASONS[snapshot["state"]])
-    if st.get("copies") == "on":
-        issues.append("A separate T3 history on a standby machine has not been verified.")
+    reports = st.get("standby_histories") or {}
+    usable = [name for name in st["order"] if name in reports]
+    # A dedicated standby can have an empty T3 of its own. Check the main's saved history there.
+    snapshot = None
+    if st["me"] not in usable:
+        snapshot = sbt3snapshot.owner_copy(cfg)
+        st["t3_snapshot"] = snapshot
+        if snapshot["state"] != "ok":
+            issues.append(sbt3snapshot.REASONS[snapshot["state"]])
+    if st.get("copies") == "on" and not usable:
+        issues.append("A separate T3 history on an eligible standby machine has not been verified.")
+    if st["me"] in usable:
+        st["local_standby_verified"] = sbt3refresh.locally_verified(cfg, st["me"], st["main"])
+        if not st["local_standby_verified"]:
+            issues.append("The local standby history failed its file check.")
     # Check local role-following units readiness across user unit directories
     for udir in glob.glob("/home/*/.config/systemd/user"):
         svcs = sbfollow.parse_follows_units(udir)
         if svcs:
             issues += sbfollow.fleet_readiness_issues({st["me"]: sbfollow.check_local_readiness(svcs)})
     message = "All Successor checks passed." if not issues else f"Found {len(issues)} issue(s) to fix."
-    if snapshot["state"] == "ok":
-        message += " The local T3 history passed its check. A standby copy still needs separate verification."
+    if snapshot and snapshot["state"] == "ok":
+        message += " The local T3 history passed its check."
+    if usable:
+        message += " A recent verified transfer was reported by " + ", ".join(usable) + "."
     return {"ok": True, "ready": not issues, "issues": issues, "status": st, "message": message}
 
 

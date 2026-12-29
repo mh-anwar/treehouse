@@ -26,6 +26,7 @@ import sbfed  # noqa: E402
 import sbfollow  # noqa: E402
 import sbsuccessor  # noqa: E402
 import sbwitness  # noqa: E402
+import sbt3refresh  # noqa: E402
 
 PROBE_FILE = os.path.join(sb.STATE_DIR, "successor", ".write-probe")
 WATCH_LOG = os.path.join(sb.STATE_DIR, "successor", "watch.jsonl")
@@ -298,6 +299,7 @@ def cmd_run(a):
         cmd_fence(a)
         held_permit = False
     seen = {}
+    next_drill = 0.0
 
     while True:
         if witness_url:
@@ -336,6 +338,12 @@ def cmd_run(a):
                     extra_wait = _rank_extra_wait(cfg, me)
                     if extra_wait is not None and node.candidate_ready(boottime()) and (
                             node.observed_wait(boottime()) >= node.wait_s + extra_wait) and probe_control_write():
+                        if sbt3refresh.enabled(cfg):
+                            if boottime() < next_drill:
+                                raise ValueError("Waiting before retrying the standby restore drill")
+                            next_drill = boottime() + 300
+                            if not sbt3refresh.locally_verified(cfg, me, node.main, rehearse=True):
+                                raise ValueError("No verified local history for the current main machine")
                         send_m = boottime()
                         rep = send("/takeover", {
                             "expected_epoch": node.epoch, "expected_counter": (node.obs_key or (0, 0))[1],
