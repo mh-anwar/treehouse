@@ -80,6 +80,10 @@ lib.mkIf cfg.enable (lib.mkMerge [ {
   systemd.services = lib.mkMerge [
     (lib.genAttrs alwaysServices (_: { wantedBy = [ "multi-user.target" ]; }))
     (lib.genAttrs daemons (_: { restartTriggers = [ pkg ]; }))
+    # Keep the old listeners available during activation. NixOS still restarts changed units
+    # after the new paths are ready. Never defer a stop when a service is removed.
+    (lib.genAttrs [ "sharedbox-web" "sharedbox-gate" "sharedbox-cloudflared" ]
+      (_: { stopIfChanged = false; }))
     {
       # install.sh --state-only: config file and migrations, state folders, federation key, slice limits,
       # agent launchers, runtime-switched units, backups, tune, agent rules. After every boot and every

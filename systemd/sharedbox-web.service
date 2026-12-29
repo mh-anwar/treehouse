@@ -8,7 +8,10 @@ User=sharedbox
 Group=sharedbox
 ExecStart=/usr/lib/sharedbox/sharedbox-web
 Restart=always
-RestartSec=10
+# Recover quickly from a single crash. Space out retries if startup keeps failing.
+RestartSec=3s
+RestartSteps=3
+RestartMaxDelaySec=15s
 # hardening: read-only everything except the join spool
 NoNewPrivileges=yes
 ProtectSystem=strict

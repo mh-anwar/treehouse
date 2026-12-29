@@ -8,7 +8,10 @@ User=sharedbox
 Group=sharedbox
 ExecStart=/usr/lib/sharedbox/sharedbox-gate
 Restart=on-failure
-RestartSec=5
+# Recover quickly from a single crash. Space out retries if startup keeps failing.
+RestartSec=3s
+RestartSteps=3
+RestartMaxDelaySec=15s
 # hardening: listens on 127.0.0.1 only; reads the gate records, writes only provisioning requests and
 # t3-seen/<user> timestamps (when each friend last used their T3 Code; "-" = fine if it doesn't exist yet)
 NoNewPrivileges=yes

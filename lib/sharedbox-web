@@ -944,7 +944,7 @@ def main():
     core.SELF_IP = sb.tailscale_ip4()
     if bind == "tailscale":
         # At boot (or while the network is down) tailscaled has no IP yet: wait for it here, two minutes at a time,
-        # instead of exiting every 15 s into RestartSec=10 (a dozen logged failures a minute during an outage).
+        # instead of repeatedly exiting and letting systemd start a new process during an outage.
         deadline = time.monotonic() + 120
         while not core.SELF_IP and time.monotonic() < deadline:
             time.sleep(0.5)
