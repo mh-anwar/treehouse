@@ -28,17 +28,27 @@ consolidating the public entry point. Stopping them removes the destinations the
 ## Updates from a delegate
 
 The parent can ask a running delegate a question through the existing T3 link with `t3_thread_send` and the
-environment and child thread from the start. That link may work in only one direction. For the way back,
-placement adds a private `box t3 tell` example to the task when the worker confirms it can reach the parent.
-A task naming `t3_thread_send` stays local unless a suitable worker supports this. Older workers can still
-take other tasks. A new machine qualifies after the account link is confirmed and placement refreshes its
-worker information. No extra port, service or setup is needed.
+environment and child thread from the start. That link may work in only one direction. To send progress back,
+ask the delegate to “send progress to me with `t3_thread_send`”. Placement adds private `box t3 tell`
+instructions when the worker confirms it can reach the parent. The instructions also work for a machine
+chosen explicitly when the hook can verify the link and rewrite the task without granting permission.
+The choice of machine always stands.
 
-The first line of standard input holds the return address. The rest holds a single update, up to 2,000
-characters. The worker sends both through the confirmed SSH connection as the same account. The parent
-checks the worker address and looks up its own T3 data directory and thread from a random key valid for six
-hours. Each start allows six updates per minute and 60 in all. The private record in `~/.sharedbox/tell`
-keeps hashes of the key and updates. The next start clears expired records.
+Automatic placement keeps tasks naming `t3_thread_send` here when the recipient is unclear, another thread
+is named, or the parent cannot create a return address. Older workers can still take other tasks. A new
+machine qualifies after the account link is confirmed and placement refreshes its worker information.
+No extra port, service or setup is needed.
+
+Use a file tool to write the address on the first line of a private temporary file and the update on the
+following lines. Follow the instructions in the task to send it on standard input and remove the file.
+Shell commands can appear in process listings, so keep both the address and update out of them.
+Each update can have up to 2,000 characters. Text that looks like a credential is masked.
+
+The worker sends the update through the confirmed SSH connection as the same account. The parent checks the
+worker address and looks up its own T3 data directory and thread from a random key valid for six hours.
+Each start allows six updates per minute and 60 in all. Each parent thread allows 12 updates per minute
+across all its delegates. The private record in `~/.sharedbox/tell` keeps hashes of the key and updates.
+Starts clear expired records after the last minute of updates has aged out.
 
 T3 gets quoted delegate text on standard input to `t3 thread send`. A busy thread queues it for the next
 turn. A finished or settled thread gets a new turn. Deleted and archived threads get nothing. The command
@@ -46,9 +56,9 @@ checks for pending questions and approvals before sending because T3 can take a 
 A question that appears between that check and delivery can still race the send.
 
 Retry with identical text. The parent records each update before calling T3. If the connection drops,
-a retry returns the recorded result. A sleeping T3 or a pending question allows another attempt later.
-If T3 might already have accepted the update, the record stays uncertain and the command will not send
-it twice. Put any unconfirmed update in the normal final answer.
+a retry returns the recorded result. A sleeping or missing T3, a T3 version mismatch or a pending question
+allows another attempt later without using the quota. If T3 might already have accepted the update, the record
+stays uncertain and the command will not send it twice. Put any unconfirmed update in the normal final answer.
 
 ## What takeover still needs
 
