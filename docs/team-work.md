@@ -60,6 +60,9 @@ One event type, `attempt`, with `op` (`start`, `renew`, `uncertain`, `publish`, 
 Takes a task whose build is `published` and whose verdict is `passed` or `not-needed`, in the order `needs` gives. A task is
 `accepted` and `done` only after the tested commit is on the real remote's target branch.
 
+The board alone never finishes a queued task: each account looks at the remote itself, so a landing on the board counts only for accounts
+that have seen all its commits on the target (docs/team-merge.md, "What the board proves, and what not").
+
 ## Between machines and accounts
 
 Which machine a task runs on is placement's business (docs/multibox.md), whose turn it is on a full machine the check
