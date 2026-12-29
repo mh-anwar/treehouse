@@ -509,6 +509,7 @@ def _same_subscription(key, old, new):
         # Members of one workspace can share its account ID. Keep separate user identities apart.
         first, second = (_jwt_claims(tokens.get("id_token")) for tokens in (a, b))
         return (bool(a.get("account_id")) and a["account_id"] == b.get("account_id")
+                and isinstance(first.get("sub"), str) and bool(first["sub"])
                 and first.get("sub") == second.get("sub") and first.get("email") == second.get("email"))
     return (bool(a.get("id_token_email")) and a["id_token_email"] == b.get("id_token_email")
             or bool(a["token"].get("refresh_token")) and a["token"]["refresh_token"] == b["token"].get("refresh_token"))

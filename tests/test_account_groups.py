@@ -4,6 +4,7 @@ group for that provider, and `box login KEY --share-with` moves a machine betwee
     python3 -m unittest tests.test_account_groups -v"""
 
 import argparse
+import base64
 import io
 import json
 import os
@@ -29,8 +30,9 @@ OLD = "sk-ant-oat01-" + "b" * 40
 
 
 def codex(rt, refreshed):
+    payload = base64.urlsafe_b64encode(json.dumps({"sub": "member"}).encode()).decode()
     return json.dumps({"auth_mode": "chatgpt", "OPENAI_API_KEY": None, "last_refresh": refreshed,
-                       "tokens": {"id_token": "x", "access_token": "y", "refresh_token": rt, "account_id": "acc"}})
+                       "tokens": {"id_token": "test." + payload + ".fixture", "access_token": "y", "refresh_token": rt, "account_id": "acc"}})
 
 
 class Fleet:
@@ -145,6 +147,8 @@ class AccountGroups(unittest.TestCase):
         req = {"key": "codex", "age": age + 3600, "group": "", "text": new}
         self.assertTrue(box.account_put(dict(req, text=new.replace('"acc"', '"other"')))["kept"])
         self.assertEqual(box.account_read("codex"), old)
+        with mock.patch.object(box, "_jwt_claims", return_value={}):
+            self.assertTrue(box.account_put(req)["different_account"])
         self.assertEqual(box.account_put(req), {"ok": True})
         self.assertEqual(box.account_age("codex"), age + 3600)
         self.assertTrue(box.account_put(dict(req, text=old, age=age))["kept"])
