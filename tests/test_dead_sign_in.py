@@ -115,6 +115,37 @@ class DeadSignIn(unittest.TestCase):
         self.assertFalse(box.portal_login_wait("codex", 1)["ok"])
         self.assertEqual(box.sign_in_state("codex"), "rejected")
 
+    def test_a_copy_that_does_not_know_the_shared_token(self):
+        """The token worked, so the check said "signed in", while `claude` started the account's own copy: "Not logged in"."""
+        shim, versions = os.path.join(TMP, "shim"), os.path.join(TMP, ".local", "share", "claude", "versions")
+        os.makedirs(versions, exist_ok=True)
+        works = "#!/bin/sh\n" + claude_says(is_error=False, api_error_status=None, result="ok") + "\n"
+        for path in (shim, os.path.join(versions, "9.9.9")):
+            with open(path, "w") as f:
+                f.write(works)
+            os.chmod(path, 0o755)
+        first = os.path.join(self.bin, "claude")
+        self.addCleanup(lambda: os.path.lexists(first) and os.unlink(first))
+        self.save(box.CLAUDE_TOKEN)
+        with mock.patch.object(box, "CLAUDE_SHIM", shim):
+            self.fake("claude", works)      # put there by hand: said, never touched
+            r = box.portal_login_wait("claude", 1)
+            self.assertEqual((r["ok"], r["state"]), (False, "other-copy"))
+            self.assertIn("~/.local/bin/claude", r["error"])
+            self.assertEqual(box.sign_in_state("claude"), "saved")
+            self.assertFalse(os.path.islink(first))
+            os.unlink(first)
+            os.symlink(os.path.join(versions, "9.9.9"), first)
+            self.save(CREDS, json.dumps({"claudeAiOauth": {"accessToken": "a"}}))    # signed in by itself: a choice
+            self.assertTrue(box.portal_login_wait("claude", 1)["done"])
+            self.assertNotEqual(os.path.realpath(first), shim)
+            self.save(CREDS, json.dumps({"mcpOAuth": {}}))
+            self.assertTrue(box.portal_login_wait("claude", 1)["done"])     # the installer's link: put right
+            self.assertEqual(os.path.realpath(first), os.path.realpath(shim))
+            self.assertEqual(box.sign_in_state("claude"), "verified")
+            self.assertTrue(os.path.exists(os.path.join(versions, "9.9.9")))
+            self.assertFalse(box.claude_use_machines())
+
     def test_check_racing_a_replacement_stays_unverified(self):
         self.save(box.CODEX_AUTH)
         def changed():

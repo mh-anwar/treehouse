@@ -183,6 +183,39 @@ def gh_dead():
     return "HTTP 401" in said or "not logged in" in said
 
 
+CLAUDE_SHIM = "/usr/local/bin/claude"     # the machine's Claude Code: it hands over the shared token (lib/sharedbox-tools)
+CLAUDE_FIRST = os.path.join(HOME, ".local", "bin", "claude")     # what an account's PATH finds before it
+
+
+def claude_other_copy():
+    """The account's own copy of Claude Code, when it runs instead of the machine's and has no sign-in: it doesn't know the
+    shared token, so it says "Not logged in" while the token works. "" otherwise."""
+    if not nonempty(CLAUDE_TOKEN) or not os.access(CLAUDE_FIRST, os.X_OK) or not os.path.exists(CLAUDE_SHIM) \
+            or os.path.realpath(CLAUDE_FIRST) == os.path.realpath(CLAUDE_SHIM):
+        return ""
+    own = sb.read_json(os.path.join(HOME, ".claude", ".credentials.json"), {}) or {}
+    own = own.get("claudeAiOauth") if isinstance(own, dict) else None
+    if isinstance(own, dict) and (own.get("accessToken") or own.get("refreshToken")):
+        return ""
+    return CLAUDE_FIRST
+
+
+def claude_use_machines():
+    """Let `claude` start the machine's copy again, where Claude Code's own installer put a link to its copy in front of it.
+    Only that link changes, and only when it leads to a copy without a sign-in. True when it did."""
+    versions = os.path.realpath(os.path.join(HOME, ".local", "share", "claude", "versions"))
+    if not claude_other_copy() or not os.path.islink(CLAUDE_FIRST) \
+            or os.path.dirname(os.path.realpath(CLAUDE_FIRST)) != versions:
+        return False
+    tmp = f"{CLAUDE_FIRST}.treehouse-{os.getpid()}"
+    try:
+        os.symlink(CLAUDE_SHIM, tmp)
+        os.replace(tmp, CLAUDE_FIRST)
+    except OSError:
+        return False
+    return True
+
+
 def sign_in_path(key):
     if key == "claude":
         return CLAUDE_TOKEN if nonempty(CLAUDE_TOKEN) else os.path.join(HOME, ".claude", ".credentials.json")
@@ -199,7 +232,8 @@ def sign_in_state(key):
         return "rejected"
     seen = sb.read_json(SIGNED_OUT, {}) or {}
     check = (seen.get("verified") or {}).get(path) or {}
-    if check.get("version") == version and 0 <= time.time() - check.get("at", 0) < 600:
+    if check.get("version") == version and 0 <= time.time() - check.get("at", 0) < 600 \
+            and not (key == "claude" and claude_other_copy()):
         return "verified"
     return "saved"
 
@@ -706,6 +740,7 @@ def account_share(key, choice, box=None):
 def account_tick():
     """From the janitor's tick, about every 10 minutes: copy ChatGPT / Google sign-ins to the machines sharing them
     (Codex rotates its refresh token, so the group must get the new one soon). Claude goes with the link pass."""
+    claude_use_machines()
     if len(sb.boxes(CFG)) < 2:
         return
     peers = (sb.read_json(FED_STATE, {}) or {}).get("peers") or {}
@@ -875,6 +910,10 @@ def portal_login_wait(key, seconds):
             return {"ok": False, "state": "rejected", "error": f"{label} rejected the saved sign-in. Sign in again: box login {key}"}
         if result is None:
             return {"ok": False, "state": "unverified", "error": f"Couldn't verify the saved {label} sign-in. Try again: box login {key} --check"}
+        if key == "claude" and not claude_use_machines() and claude_other_copy():
+            return {"ok": False, "state": "other-copy", "error": "The shared Claude sign-in works, but `claude` here starts "
+                    f"another copy of Claude Code ({CLAUDE_FIRST.replace(HOME, '~', 1)}) that doesn't use it. Remove that "
+                    "copy, and the machine's own runs instead."}
         return {"ok": True, "done": True}
     deadline = time.time() + seconds
     while time.time() < deadline:
