@@ -132,8 +132,20 @@ class Tell(unittest.TestCase):
         with mock.patch.object(tell, "PER_START", tell.PER_MINUTE + 1):
             self.assertEqual(self.receive("One more"), tell.result("full"))
 
+    def test_worker_only_advertises_a_confirmed_path_back(self):
+        parser = self.box.build_parser()
+        cmd = parser.parse_args(["_route-info", "birchbox"])
+        self.enterContext(mock.patch.object(self.box.sb, "boxes", return_value=BOXES))
+        self.enterContext(mock.patch("sbplace.route_info", return_value={"v": 1}))
+        self.enterContext(mock.patch("sbplace.World.dest", return_value="birchbox"))
+        for reachable, pin, expected in ((True, None, False), (False, ["pin"], False), (True, ["pin"], True)):
+            with mock.patch("sbmulti.ssh_ok", return_value=reachable), mock.patch.object(self.box, "fed_pinned", return_value=pin):
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    cmd.fn(cmd)
+                self.assertIs(json.loads(out.getvalue())["tell"], expected)
+
     def test_unconfirmed_links_old_version_and_no_reply(self):
-        for reply, status in (({}, "old"), ({"error": "unknown action"}, "old"),
+        for reply, status in (({}, "offline"), ({"error": "unknown action"}, "old"),
                               ({"error": "no answer"}, "offline"), ({"error": "private detail"}, "link")):
             with mock.patch.object(self.box, "fed_send_json", return_value=reply):
                 self.assertEqual(tell.send(io.StringIO(f"birchbox.{self.key}\nProgress")), tell.result(status))

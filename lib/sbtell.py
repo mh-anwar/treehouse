@@ -92,9 +92,9 @@ def send(stream):
     status = reply.get("status")
     if isinstance(status, str) and status in ANSWERS:
         return result(status)
-    if not reply or reply.get("error") == "unknown action":
+    if reply.get("error") == "unknown action":
         return result("old")
-    return result("offline" if reply.get("error") == "no answer" else "link")
+    return result("offline" if not reply or reply.get("error") == "no answer" else "link")
 
 
 def reserve(db, boxes, key, msg):
