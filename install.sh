@@ -351,7 +351,7 @@ else
     sb_enable --now sharedbox-autoupdate.timer
 fi
 sb_enable --now sharedbox-fed.timer
-# backups (sharedbox-backup): hourly once BACKUP_DIR is set, or while BACKUP_AUTO=on looks for a place. A hand-made
+# backups (sharedbox-backup): every BACKUP_EVERY_HOURS once BACKUP_DIR is set, or while BACKUP_AUTO=on looks for a place. A hand-made
 # restic setup in /etc/treehouse-backup is taken over first (same repository and password; its timer and script go).
 do_ "$LIB/sharedbox-backup" adopt || warn "the hand-made backup wasn't taken over (see sharedbox-backup adopt)"
 if [[ -n $(conf_get BACKUP_DIR) || -n $(conf_get BACKUP_SERVE_DIR) ]] && ! command -v restic >/dev/null; then

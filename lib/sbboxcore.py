@@ -70,13 +70,13 @@ REBOOT_BACK = ("Comes back by itself: `box serve` services, group servers (`box 
 
 
 def backup_note():
-    """The agent rules' line on backups: where this machine's hourly backup goes, if anywhere."""
+    """The agent rules' line on backups: where this machine's backup goes, if anywhere."""
     repo = str(CFG.get("BACKUP_DIR") or "").strip()
     if not repo:
         return "nothing is backed up"
     if repo.startswith("/"):
-        return "the hourly backup to this machine's second drive is no substitute"
-    return "the hourly backup to another machine is no substitute"
+        return "the regular backup to this machine's second drive is no substitute"
+    return "the regular backup to another machine is no substitute"
 
 
 UNIT_DIR = os.path.join(HOME, ".config", "systemd", "user")

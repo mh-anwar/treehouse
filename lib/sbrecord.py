@@ -15,7 +15,7 @@ off: checked signature, sender address, time and nonce; the answer goes only to 
 other machine keeps the last good copy of every full record, including the record of a machine that just went
 down; when the full one can't be had, the friend-level copy from the roster stands in. Then it writes, under
 STATE_DIR/records/:
-  self.json         root 0600: this machine's full record (also in the hourly backup)
+  self.json         root 0600: this machine's full record (also in the regular backup)
   peers.json        root 0600: the other machines' full records as fetched ({name: {"sha", "record", "got"}})
   slow.json         root 0600: the slow facts (drive health, startup files), refreshed hourly or when they change
   heard.json        0644: when each machine was last heard from ({"ts", "machines": {name: ts}}), every 5 minutes
@@ -547,6 +547,13 @@ def size(n):
     return f"{n:.0f} TB"
 
 
+def backup_often(bk):
+    """From a record, which another machine may have written: anything unknown reads as hourly, as before this was kept."""
+    import sbcommon as sb
+    n = bk.get("every")
+    return "once a day" if n == 24 else f"every {n} hours" if n in sb.BACKUP_EVERY[1:] else "hourly"
+
+
 def when(ts):
     try:
         return time.strftime("%Y-%m-%d %H:%M", time.localtime(_num(ts))) if _num(ts) > 0 else "never"
@@ -601,7 +608,7 @@ def recovery(rec, others, stale):
     bk = tr.get("backup") or {}
     if bk.get("where") or bk.get("set"):
         to = f" to {bk['where']}" if bk.get("where") else ""
-        steps.append(f"Its files are backed up hourly{to} (last good one {when(bk.get('last_ok'))}). "
+        steps.append(f"Its files are backed up {backup_often(bk)}{to} (last good one {when(bk.get('last_ok'))}). "
                      "To rebuild it on new hardware: `box help backup`, \"Rebuilding a dead MACHINE\".")
     else:
         steps.append("It has no backup set up: whatever was only on its drives is lost with them.")
@@ -721,7 +728,7 @@ def render(doc, name, now=None, account=""):
         L += ["", "## treehouse", ""]
         bk = tr.get("backup") or {}
         if bk:
-            L.append("- Backups: hourly" + (f" to {bk['where']}" if bk.get("where") else "")
+            L.append(f"- Backups: {backup_often(bk)}" + (f" to {bk['where']}" if bk.get("where") else "")
                      + (f" ({tr['backup_repo']})" if tr.get("backup_repo") and tr["backup_repo"] != bk.get("where") else "")
                      + f", last good {when(bk.get('last_ok'))}" + (f"; last error: {bk['error']}" if bk.get("error") else ""))
         if tr.get("keeps_backups_for"):
@@ -950,6 +957,7 @@ def collect(sb, cfg, me, role, state_dir, extra=None, now=None):
         where = {ip: n for n, ip in sb.boxes(cfg).items()}.get(m.group(1), m.group(1))
     tr = dict(extra.get("treehouse") or {}) if extra else {}
     tr["backup"] = {"where": clean(where, 120), "last_ok": int(bk.get("last_ok") or 0) or None,
+                    "every": sb.backup_every(cfg),
                     "error": clean(bk.get("error"), 200)} if repo else {}
     if repo and not m:
         tr["backup_repo"] = clean(repo, 200)

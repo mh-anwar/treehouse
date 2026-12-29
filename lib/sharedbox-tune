@@ -2012,7 +2012,8 @@ def check_backup(now=None):
     import time
     try:
         import sbcommon as sb
-        repo = str(sb.load_config(sb.CONF_PATH).get("BACKUP_DIR") or "").strip()
+        cfg = sb.load_config(sb.CONF_PATH)
+        repo = str(cfg.get("BACKUP_DIR") or "").strip()
     except Exception:
         return []
     if not repo:
@@ -2024,17 +2025,17 @@ def check_backup(now=None):
         st = {}
     now = now or time.time()
     age = now - st.get("last_ok", 0)
-    ok = age < 3 * 3600 and not st.get("error")
+    ok = age < (sb.backup_every(cfg) + 2) * 3600 and not st.get("error")
     last = time.strftime("%Y-%m-%d %H:%M", time.localtime(st["last_ok"])) if st.get("last_ok") else "never"
     if repo.startswith("/"):
-        where, why = repo, "an hourly copy of homes and settings on the second drive"
+        where, why = repo, "a regular copy of homes and settings on the second drive"
     else:   # rest: (another treehouse machine, `box backup to`) or sftp:
         ip = re.search(r"//([0-9.]+):", repo)
         names = {v: k for k, v in sb.boxes(sb.load_config(sb.CONF_PATH)).items()}
         where = names.get(ip.group(1), repo) if ip else repo
-        why = "an hourly copy of homes and settings on another machine"
+        why = "a regular copy of homes and settings on another machine"
     out = [finding("backups", ok, f"last {last}" + (f"; failing: {st['error']}" if st.get("error") else ""),
-                   f"hourly to {where}", why, "treehouse")]
+                   f"{sb.backup_often(cfg)} to {where}", why, "treehouse")]
     t = st.get("test") or {}
     if t.get("ok") is False and t.get("repo") == st.get("repo"):
         out.append(finding("backup test restore", False, f"failed: {t.get('error')}",
@@ -2121,7 +2122,7 @@ def check_backup_serve(now=None, active=None, ip=None):
         if p.get("untagged"):
             out.append(finding(f"untagged backups of {name}", False,
                                f"{p['untagged']} snapshot(s) without the hourly tag",
-                               "every snapshot made by the hourly backup",
+                               "every snapshot made by the regular backup",
                                "those are never thinned out, so they only grow (and share the quota); if they aren't "
                                f"wanted: box backup forget {name} ID...", "treehouse"))
         if p.get("error"):
@@ -2129,7 +2130,7 @@ def check_backup_serve(now=None, active=None, ip=None):
                                "old snapshots forgotten daily", "its backups only grow until the drive is full",
                                "treehouse"))
         out.append(finding(f"newest backup of {name}", fresh, when,
-                           f"within {BACKUP_SERVE_STALE_HOURS} hours", f"{name} sends one every hour", "treehouse"))
+                           f"within {BACKUP_SERVE_STALE_HOURS} hours", f"{name} sends at least one a day", "treehouse"))
     return out
 
 

@@ -536,6 +536,8 @@ def peer_step(bk, cfg, frm, args, by, run=subprocess.run, pick=None):
         return {"sealed": seal(args.get("cert"), take_machine(bk, cfg, frm, need, run, pick))}
     if step == "auto":
         return {"message": switch(bk, bool(args.get("on")), by, run)}
+    if step == "every":
+        return {"message": set_every(bk, args.get("hours"), args.get("at"), by)}
     if step == "cert":
         os.makedirs(KEPT_ETC, mode=0o700, exist_ok=True)
         return {"cert": Seal(KEPT_ETC).cert}
@@ -959,6 +961,33 @@ def switch(bk, turn_on, by, run=subprocess.run):
     if bk.serve_dir():
         kept += " Machines that already keep their backups here go on doing so (box backup serve off stops that)."
     return "Automatic backups are off." + kept
+
+
+def set_every(bk, hours, at, by):
+    """`box backup every HOURS [--at HOUR]`: how often this machine backs up. at None = the start hour stays."""
+    if hours not in sb.BACKUP_EVERY or isinstance(hours, bool):
+        raise ValueError("backups can run every " + ", ".join(map(str, sb.BACKUP_EVERY[:-1]))
+                         + f" or {sb.BACKUP_EVERY[-1]} hours")
+    if at is not None and (isinstance(at, bool) or at not in range(24)):
+        raise ValueError("the start hour is a number from 0 to 23")
+    sb.set_config({"BACKUP_EVERY_HOURS": str(hours), **({"BACKUP_START_HOUR": str(at)} if at is not None else {})})
+    cfg = sb.load_config(sb.CONF_PATH)
+    often = sb.backup_often(cfg)
+    sb.log_event("backup_every", by, often=often)
+    return (f"Backups now run {often}." if bk.config(cfg)["repo"] else
+            f"Backups will run {often} once they have a place to go (box backup says more).")
+
+
+def set_every_all(bk, hours, at, by, ask=None):
+    """The same on every linked machine, this one first: a wrong number then changes nothing anywhere."""
+    me = bk.this_machine()
+    out = [f"{me}: {set_every(bk, hours, at, by)}"]
+    cfg = sb.load_config(sb.CONF_PATH)
+    for peer in sb.boxes(cfg):
+        if peer != me:
+            r = (ask or ask_peer)(cfg, peer, "every", hours=hours, at=at)
+            out.append(f"{peer}: {r.get('message') or r.get('error') or 'no answer'}")
+    return "\n".join(out)
 
 
 def switch_all(bk, turn_on, by, run=subprocess.run, ask=None):

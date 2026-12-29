@@ -58,7 +58,7 @@ KINDS = (
     (r"disk almost full|disk getting full|at this week's rate the disk fills", "disk-full", "the disk is filling up", True),
     (r"disk/filesystem errors", "disk-errors", "the disk reports errors", True),
     (r"disk \S+ SMART health", "disk-health", "a disk says it is failing", True),
-    (r"backups have stopped|no backup for over 24 hours", "backups", "backups have stopped", False),
+    (r"backups have stopped|no backup for over \d+ hours", "backups", "backups have stopped", False),
     (r"the weekly test restore of the backups failed", "backup-test", "a backup couldn't be restored in its test", True),
     (r"treehouse's (last )?update", "update", "treehouse's update failed", False),
     (r"the box restarted by itself", "restarts", "a machine keeps restarting by itself", False),
