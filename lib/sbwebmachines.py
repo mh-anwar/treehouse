@@ -547,6 +547,34 @@ def power_unconfirmed_card(res, btn):
             + "<a href='?tab=machines#machines' class='cfx'>Cancel</a></div></div>")
 
 
+def history_summary(now):
+    """Use the main machine's signed peer reports, never its local scheduling flag as a fleet summary."""
+    if not is_main():
+        if str(CFG.get("SUCCESSOR_COPIES") or "").lower() == "on" and CFG.get("SUCCESSOR_STANDBY") == here_name():
+            return "This machine is configured to save T3 history. Check the main machine for transfer results."
+        return "Check the main machine for recent T3 history copies."
+    lines = []
+    hours = sb.backup_every(CFG)
+    reports = joins_view().get("histories") or {}
+    for name, _ in BOX_LIST:
+        rec = reports.get(name) if isinstance(reports, dict) else None
+        if not isinstance(rec, dict) or rec.get("source") != here_name():
+            continue
+        ts, saved = rec.get("ts"), rec.get("saved")
+        if (type(ts) is not int or type(saved) is not int or not -300 <= now - ts <= 1800
+                or not 0 <= now - saved <= hours * 7200 or saved > ts):
+            continue
+        drill = rec.get("drill")
+        detail = "no recent restore test"
+        if isinstance(drill, dict) and type(drill.get("capture")) is int and 0 < drill["capture"] <= saved:
+            age = now - drill["capture"]
+            if age <= 86400 + hours * 3600:
+                detail = ("restore test passed" if drill.get("ok") is True else "restore test failed")
+                detail += " for the copy from " + ago_text(drill["capture"])
+        lines.append(f"{name} saved T3 history {ago_text(saved)} ({detail}).")
+    return " ".join(lines) or "No standby has reported a recent T3 history copy."
+
+
 def machines_section(owner=False, allowed=None, names=None, links=None, btn=None, slot=None):
     """The Machines tab: one card per machine this viewer has an account on, ones with a problem first, with live CPU,
     memory (in use, not cache), disk, who is active and how many agent sessions run. The owner also sees the treehouse
@@ -559,7 +587,8 @@ def machines_section(owner=False, allowed=None, names=None, links=None, btn=None
     rows.sort(key=lambda r: not machine_trouble(r[0], r[3], r[4], power))  # stable: this machine stays first otherwise
     cards, main_here = [], bool(owner and btn) and is_main()
     now = time.time()
-    availability = sbuptime.summary(sbwebstats.metrics_tail(86400), now - 86400, now) if owner else {}
+    samples = sbwebstats.metrics_tail(86400) if owner else []
+    availability = sbuptime.summary(samples, now - 86400, now)
     for name, ip, here, d, st in rows:
         off_note = ""
         if st["state"] == "online":
@@ -652,16 +681,19 @@ def machines_section(owner=False, allowed=None, names=None, links=None, btn=None
                      f'{off_note}{body}{extra}{lk}{pw}</div>')
     intro = " ".join(x for x in (
         "" if owner else "The machines your account is on. Your files stay on the machine they're on.", most_room(rows)) if x)
+    if owner and sbuptime.public_target(CFG):
+        public = sbuptime.public_summary(CFG, samples, now - 86400, now)
+        lines = list(sbuptime.public_lines(public)) or ["Public site · waiting for the first check"]
+        intro += "".join(f"<br>{e(line)}" for line in lines) + " · last 24 hours from this machine"
     succ = add_machine_card(btn) if owner and btn else ""
     if owner and len(BOX_LIST) >= 2:
         mode = str(CFG.get("SUCCESSOR_MODE") or "off").strip().lower()
-        copies = str(CFG.get("SUCCESSOR_COPIES") or "off").strip().lower()
         pill = "ok" if mode == "active" else "warn" if mode == "watch" else "mut"
         label = {"active": "On", "watch": "Watch only", "off": "Off"}.get(mode, mode)
         succ += (f"<div class='card' style='margin-top:12px'><h3>Successor rule "
                 f"<span class='pill {pill}'>{html.escape(label)}</span></h3>"
                 f"<p class='sub'>Watch mode checks when a standby could take over. Automatic takeover is unavailable. "
-                f"T3 history copies are {'enabled' if copies == 'on' else 'off'}. Projects stay on their own machines.</p></div>")
+                f"{e(history_summary(now))} Projects stay on their own machines.</p></div>")
     return ("<div class='blk' id='machines' data-card='machines'><h2>Machines</h2>"
             + (f"<p class='sub' style='margin-top:-4px'>{intro}</p>" if intro else "")
             + ((slot or NO_SLOT)("machines") if owner and btn else "")

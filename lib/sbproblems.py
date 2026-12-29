@@ -71,6 +71,7 @@ KINDS = (
     (r"coding agent", "tools", "the coding agents don't update", False),
     (r"security hole being exploited", "exploited", "an installed tool has a security hole being used right now", False),
     (r"critical security holes in installed tools", "holes", "installed tools have known security holes", False),
+    (r"the public (?:site|tunnel) is unreachable", "public-site", "the public site cannot be reached", False),
     (r"the domain \S+ (runs out|has run out)", "domain", "the web address runs out", False),
     (r"this machine's Tailscale sign-in runs out (soon|in a few days)", "sign-in-ends", "a machine's Tailscale sign-in runs out", True),
     (r"this machine is signed out of Tailscale", "signed-out", "a machine is signed out of Tailscale", True),
@@ -89,7 +90,7 @@ LABELS = {k: words for _, k, words, _ in KINDS} | {
     "server": "one of your servers keeps failing", "note": "agents keep running into the same thing",
     "break-in": "signs that someone broke in", "security": "a security check found something", "health": "a health check failed"}
 URGENT = ("break-in", "disk-errors", "disk-health", "disk-full", "backups", "backup-test", "exploited", "cloudflare",
-          "domain", "t3-lost")   # first in line, at once
+          "domain", "t3-lost", "public-site")   # first in line, at once
 PERSON = ("sign-in-ends", "signed-out")   # only a person can do it (a click in their own account): no agent, they are asked
 UNFIT = ("break-in", "disk-errors", "disk-health", "disk-full", "stuck")   # a machine with one of these can't be trusted to run its agent
 BREAK_IN = ("ldpreload", "memfd", "revshell", "miner", "uid0", "suidhome")   # the security check's findings that say so
@@ -462,6 +463,7 @@ def plain(kind, machine, why="still", link="", own_server=False):
                     "back."),
         "cloudflare": ("has almost all free places on the public site in use", "Nothing is charged, but new people can't get in "
                        "once it is full. Tell any agent who may lose access."),
+        "public-site": ("cannot reach the public site", "Check the private dashboard, then the public proxy and tunnel."),
         "domain": ("runs a site whose web address runs out soon", "The site stops when it does. Sign in where you bought the "
                    "address and renew it."),
     }.get(kind, ("has a problem an agent couldn't fix", f"Tell any agent: look at the problem on {machine}."))

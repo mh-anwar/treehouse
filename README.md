@@ -29,6 +29,24 @@ Your agent asks you a few questions (which accounts are yours, an email for aler
 you a Tailscale sign-in link, installs everything and checks that it works. Your own NixOS configuration stays as it
 is; if the machine stops answering after the change, it goes back to how it was by itself. It restarts once at the end.
 
+### Installing on another PC
+
+Use the [USB installer guide](docs/usb-stick.md) for a PC with UEFI. You can prepare the network,
+account and [one-use joining code](docs/joining.md) before booting. A populated drive needs an
+explicit choice in the plan. Without one the installer checks the entire drive for a blank pattern,
+which can take hours. Keep the stick and any private answer files under your control.
+
+### Recovering from an outage
+
+You can start with one machine. The [uptime report](docs/uptime.md) distinguishes a dashboard failure
+from time that nobody observed. To check public sign-in and the tunnel too, opt in on a machine that
+can reach the public site. Set up [emergency alerts](docs/recovery.md) before relying on email or Telegram.
+
+With a second trusted machine, ask your agent to [enable T3 history copies](docs/successor.md#automatic-refresh-on-one-standby)
+there. The Machines tab shows when a standby last saved history and tested a restore. Back up projects
+separately. A restore test does not resume live processes or redirect the public site. Automatic takeover
+remains disabled.
+
 ## What you get
 
 **Zero upkeep.** Every night it updates itself, the agents and the security fixes, and undoes any update

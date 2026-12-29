@@ -817,6 +817,21 @@ class Boxes(unittest.TestCase):
         self.servers.append(srv)
         return srv.server_port
 
+    def test_public_uptime_only_on_owner_page_and_no_probe_at_render_time(self):
+        import time
+        cfg = {"PUBLIC_UPTIME": "on", "PUBLIC_MODE": "cloudflare", "PUBLIC_URL": "https://house.example.org", "CF_TEAM_DOMAIN": ""}
+        up = sbwebmachines.sbuptime
+        evidence = {"key": up.public_target(cfg)["key"], "entry": "login", "gate": "down"}
+        with mock.patch.dict(sbwebmachines.CFG, cfg), mock.patch.object(sbwebmachines, "machine_rows", return_value=[]), \
+                mock.patch.object(sbwebmachines.sbwebstats, "metrics_tail", return_value=[
+                    {"ts": time.time() - 60, "public": evidence}]) as samples, mock.patch.object(up, "public_sample") as probe:
+            page = sbwebmachines.machines_section(owner=True)
+            self.assertIn("Public site · sign-in reachable", page)
+            self.assertIn("Public tunnel to Treehouse · unreachable", page)
+            self.assertNotIn("Public tunnel", sbwebmachines.machines_section(owner=False))
+            samples.assert_called_once_with(86400)
+            probe.assert_not_called()
+
     def test_dead_box_never_slows_the_page(self):
         import socket
         import time
