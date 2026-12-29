@@ -70,24 +70,33 @@ A background tick scans T3's read-only database for threads whose latest run fai
 
 ## Work that waits for a usage limit (`lib/sbpause.py`)
 
-Works with the router off too. T3's database is only read; the one thing done to T3 is `t3 thread settle` (which switches a
-planned restart off) and, for `box paused resume`, one `t3 thread send`.
+Works with the router off too. T3's database is only read. What is done to T3: `t3 thread settle` (switches a planned restart
+off), `t3 thread unsettle` (takes such a settle back) and, for `box paused resume`, one `t3 thread send`. A wrong call-off is far
+worse than a missed one, and the rules follow from that.
 
 - **What is used up.** Every run that ended on a usage limit in the last 8 days, until its reset time. For a direct sign-in the
   whole account; only the refused model behind a proxy (the model decides which account is asked), when the message names a model, or
-  when another model worked on that sign-in since. A later turn that worked, or a fresh usage reading, ends it; a reading can
-  extend it. Kept in `~/.sharedbox/pauses.json` (0600). `paused(home, instance, model, now)` answers for one start.
-- **The same account on several machines.** `export()` lists the pauses with a short hash of the account, for `_route-info`
-  (`"paused"`); `paused()` reads them from the cached answers. No thread, title, address or message leaves the machine.
-- **Restarts.** Called off only with proof: the parent called `task_cancel` after the failure, an identical task started later and
-  finished, the parent is archived or deleted, treehouse moved the thread, or another part said so (`hand_over()`). And only when T3
-  planned the restart by itself: one that somebody asked for in the thread stays. A similar title, a copy still running or a
-  settled parent is shown, not acted on. A delegate on another machine is called off there, over SSH, and asked again while that
-  machine is silent.
-- **Going on once.** A claim under a lock, then a marker in the message that is looked up in T3 before anything is sent. A timeout
-  without a marker is `unsure` and never repeated. After a reset nobody confirmed, one piece of work per sign-in goes first.
-- **Limits of this.** T3 can't be told to start a delegate it holds, or why it holds it; that is worked out from its runs. The pass
-  runs every 10 minutes. Undoing a call-off means writing in the thread: T3 doesn't plan the restart again.
+  when another model worked on that sign-in since. A later turn of the same model that worked ends it. A usage reading counts from
+  the moment it was taken, and a turn that worked after it beats it. Kept in `~/.sharedbox/pauses.json` (0600).
+- **The same account on several machines.** `export()` gives hashes of the sign-in, account and model, and times, for `_route-info`
+  (`"paused"`). No label, model name, thread, title, address or message leaves the machine.
+- **Restarts.** treehouse calls one off by itself only with proof: the parent's own `task_cancel` of exactly this delegate (any task id
+  of its chain of retries), answered by T3, after it stopped; or `hand_over()` for exactly this run. And only a restart whose request id
+  says that T3 made it by itself. The same task text, a similar title, an archived, deleted or settled parent and a thread that
+  treehouse moved are shown with the command, never acted on.
+- **Bound to what was decided.** Run, restart request, proof and open questions are read again right before the settle, also on another
+  machine, which gets the run and the request over SSH. Whatever changed: nothing is done. The settle is noted first and checked
+  afterwards. If something newer came in between, the thread is brought back, and a restart somebody asked for goes on through treehouse.
+- **Asking to go on wins** over every older proof. The claim is made under a lock, everything is checked once more after it, and a send
+  without a clear yes is `unsure` unless its marker is in the thread. Nothing repeats it. After a reset nobody confirmed for that
+  model, one piece of work per sign-in goes first.
+- **Couldn't look isn't "nothing there".** A locked or damaged database, or another version of T3, changes nothing that was known, and
+  another machine that can't look counts as one that didn't answer.
+- **The pass** runs every 10 minutes, reads everything once and ends after 90 seconds or when T3 doesn't answer. The rest is first in
+  line next time.
+- **Limits of this.** T3's command line can't settle or send for one run only, so between the last check and T3 there is a moment (the
+  start of the command). A settle in it is taken back; a "go on" in it reaches a thread that already went on, and says so. T3 can't be
+  told to start a delegate it holds, or why it holds it; that is worked out from its runs.
 
 ## Commands
 
