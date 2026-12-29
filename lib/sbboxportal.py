@@ -508,6 +508,9 @@ def cmd_portal(a):
             ident = ident if isinstance(ident, dict) else {}
             out = t3_app_here({k: str(ident.get(k) or "")[:200] for k in ("email", "ts_id", "login")},
                               phone=phone_hours(ident["phone"]) if ident.get("phone") else 0)
+        elif a.action == "t3-tell":
+            import sbtell
+            out = sbtell.receive(sys.stdin, sb.boxes(CFG))
         elif a.action == "t3-chat":  # agent chat in Telegram (sbboxchat.py; JSON on stdin)
             try:
                 req = json.loads(sys.stdin.read(200000) or "{}")
