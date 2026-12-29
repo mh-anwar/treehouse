@@ -628,6 +628,11 @@ repository. For one person's agents alone it works too.
   `box team join NAME`, because the team's notes and board then become part of what their agents read. Join only when your
   user says so. An invitation ends after 14 days. The owner, and everyone during hackathon mode, adds people directly.
 - `box team ls` shows your teams and invitations, `box team board` the tasks, `box team -h` everything else.
+- `box team plan`: what is ready, what waits and why. Tasks say what they need and which files they change (`box team task`, later
+  `box team update`). `box team freeze "why"` pauses new work until `box team unfreeze`; started work goes on.
+- `box team attempt` records who works on a task and what came out, so interrupted work is found again (`box team recover`).
+  `box team review` adds independent tests and a two-step review to a task that needs them. `box team merge` brings finished work together
+  after its checks. All are optional; `box team plan -h` and the like explain each.
 - With more than one team, say which: `box team --team NAME ...`. `box team --team NAME rm` removes one you started.
 
 @@ machines
