@@ -30,6 +30,7 @@ import sbcommon as sb  # noqa: E402
 import sbagents  # noqa: E402
 import sbaudit  # noqa: E402
 import sbmail  # noqa: E402
+import sbuptime  # noqa: E402
 import sbreserve  # noqa: E402
 from sbtelemetry import boot_reason  # noqa: E402
 
@@ -148,6 +149,16 @@ def cmd_sample(cfg, a):
         "psi": [box["psi_cpu"], box["psi_mem"], box["psi_io"]],
         "temp": max_temp(), "users": users, "agents": agent_counts(),
     }
+    try:
+        targets = sb.boxes(cfg)
+        if not targets:
+            bind = cfg.get("WEB_BIND", "tailscale")
+            addr = sb.tailscale_ip4() if bind == "tailscale" else bind
+            if addr:
+                targets = {"local": "127.0.0.1" if addr == "0.0.0.0" else addr}
+        rec["dashboards"] = sbuptime.sample(targets, sb.cfg_int(cfg, "WEB_PORT"))
+    except Exception as e:  # noqa: BLE001 - keep the rest of the sample
+        print(f"dashboard checks: {e!r}", file=sys.stderr)
     hour = int(now // 3600)
     if st.get("hour") and hour > st["hour"]:
         try:
@@ -356,6 +367,7 @@ def gather(cfg, since):
     now = time.time()
     m = jsonl(METRICS, since)
     g = {"since": since, "now": now, "samples": len(m)}
+    g["dashboards"] = sbuptime.summary(m, since, now)
     g["cpu"] = stats([r.get("cpu") for r in m])
     g["mem"] = stats([r.get("mem") for r in m])
     g["load"] = stats([r.get("load1") for r in m])
@@ -741,6 +753,7 @@ def build_report(cfg, g, findings, new_ids, resolved):
                g["last_boot"].get("reason"), RESTART_WHY.get(g["last_boot"].get("reason"), "?")))
           if g.get("last_boot") else "",
           f"Out-of-memory kills: {', '.join(g['oom'][:10]) or 'none'}"]
+    up += list(sbuptime.lines(g.get("dashboards", {})))
     up += [f"  {l}" for l in g["disk_errors"][:5]]
     if (g.get("last_boot") or {}).get("reason") in RESTART_WHY:
         up += ["Last log lines before that restart:"] + [f"  {l}" for l in prev_boot_tail()]

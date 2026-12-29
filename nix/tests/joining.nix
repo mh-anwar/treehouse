@@ -98,6 +98,17 @@ pkgs.testers.runNixOSTest {
         assert trusted(oakbox) == {"birchbox", "elmbox"}, trusted(oakbox)
         oakbox.succeed("id dave")
 
+    with subtest("a peer observes a dashboard crash and automatic recovery while the network stays up"):
+        def observe():
+            data = birchbox.succeed("/usr/lib/sharedbox/sharedbox-health sample >&2 && tail -1 /var/lib/sharedbox/health/metrics.jsonl")
+            return json.loads(data)["dashboards"]
+        assert observe()["oakbox"]
+        oakbox.succeed("systemctl kill --signal=SIGKILL sharedbox-web.service")
+        seen = observe()
+        assert seen["birchbox"] and not seen["oakbox"], seen
+        birchbox.wait_until_succeeds("curl -fsS --max-time 3 http://100.64.0.2:8090/healthz", timeout=60)
+        assert observe()["oakbox"]
+
     with subtest("nobody can join while no code is waiting"):
         assert stranger.succeed("curl -s -o /dev/null -w %{http_code} -d '{}' http://100.64.0.1:8090/api/peer/join") == "404"
 
