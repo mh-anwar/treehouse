@@ -195,6 +195,9 @@ def _apply(k, e):
         a["rejected"] = True
     if op == "publish":
         a.pop("rejected", None)
+        # The worker may have pushed a previously reported local commit and retried.
+        if "late" in a:
+            a["late"] = [c for c in a["late"] if c != e["commit"]]
         if _matches(LAUNCH, e.get("recovered_launch")):
             a["recovered_launch"] = e["recovered_launch"]
             a["recovered_id"] = e["id"]
@@ -226,6 +229,23 @@ def expire(state, now):
 
 def fold(state, ev):
     t = ev.get("type")
+    if t == "done" and "resolution" in ev:
+        # The board already checked this event before marking the task done.
+        k = _task(state, ev)
+        if not k or k["state"] != "done" or _close_error(k, ev) or not _timestamp(ev.get("ts")) or "id" not in ev:
+            return
+        k["resolution"] = ev
+        build = current(k)
+        if ev["resolution"] == "finished":
+            k["accepted"] = ev["tip"]
+            build.update(state="accepted", last=ev["ts"], event=ev["id"])
+        else:
+            build.update(state="superseded", last=ev["ts"], event=ev["id"])
+        for stage in STAGES[1:]:
+            a = current(k, stage)
+            if a and a["state"] in ("running", "uncertain"):
+                a.update(state="superseded", last=ev["ts"], event=ev["id"])
+        return
     if t not in TYPES or "id" not in ev or not _timestamp(ev.get("ts")):
         return
     k = _task(state, ev)
@@ -242,6 +262,27 @@ def _dependencies(state, k):
         return blockers(state, k)
     return [{"task": i} for i in k.get("plan", {}).get("needs", [])
             if state["tasks"].get(i, {}).get("state") != "done"]
+
+
+def _close_error(k, e):
+    a = current(k) if k else None
+    if not a or not _number(e.get("gen")) or a["gen"] != e["gen"] or e.get("stage") != "build":
+        return "Give the current build generation with --gen."
+    if not _matches(LABEL, _who(e)) or not _coordinator(k, _who(e)):
+        return "Only the task creator, owner or coordinator account can close this task."
+    if e.get("resolution") == "cancelled":
+        import sbmsg
+        reason = e.get("reason")
+        if (not isinstance(reason, str) or not reason.strip() or len(reason) > 300 or not reason.isprintable()
+                or sbmsg.mask(reason)[1] or re.search(r"/home/|/root/|thread:delegated-task:", reason)):
+            return "Give a short public reason for cancelling with --reason."
+    elif e.get("resolution") == "finished":
+        if not published(k) or e.get("commit") != published(k):
+            return "Finish with the published commit of the current build."
+        if not _branch(e.get("target")) or e["target"] == a["out"] or not _matches(REVS, e.get("tip")):
+            return "Check the target branch. It must be separate from the build output."
+    else:
+        return "Finish or cancel the current build."
 
 
 def check(state, ev):
@@ -267,10 +308,16 @@ def check(state, ev):
                 if published(k, stage) != rev:
                     return "The inputs changed. Read the board again."
         return
+    if t == "done" and "resolution" in ev:
+        if k and k["state"] == "done":
+            return "This task is already done."
+        if not _timestamp(ev.get("ts")):
+            return "Check the completion time."
+        return _close_error(k, ev)
     if t in ("claim", "done", "release") and k and k.get("attempts"):
         if t in ("done", "release") and (current(k) or "gen" in ev or (
                 k["owner"] != _who(ev) and any(a["who"] == _who(ev) for a in k["attempts"]))):
-            return "This task has managed work. Report the result with its stage and generation."
+            return "This task has managed work. Use box team attempt finish or cancel with the current build generation."
         if t == "claim" and current(k) and k["owner"] != _who(ev):
             return "This build has a worker. Check its attempt before taking over."
 
@@ -296,15 +343,25 @@ def _exists(repo, ref):
     return status == 0
 
 
-def _probe(repo, a, commit="", tips=None):
-    """A branch tip wins over a checkpoint. Only search other refs if the branch has no result."""
-    ref = "refs/heads/" + a["out"]
-    tip = tips.get(a["out"], "") if tips is not None else ""
-    if tips is None and _exists(repo, ref):
+def _tip(repo, branch):
+    ref = "refs/heads/" + branch
+    if _exists(repo, ref):
         code, raw = _git(repo, "show-ref", "--verify", "--hash", "--", ref)
         tip = raw.decode("ascii", "replace")
         if code or not _matches(REVS, tip) or _git(repo, "cat-file", "-t", tip) != (0, b"commit"):
-            raise ValueError("Check the output branch before retrying.")
+            raise ValueError("Check the branch before retrying.")
+        return tip
+    return ""
+
+
+def _contains(repo, tip, commit):
+    return tip == commit or _git(repo, "merge-base", "--is-ancestor", commit, tip)[0] == 0
+
+
+def _probe(repo, a, commit="", tip=None):
+    """A branch tip wins over a checkpoint. Only search other refs if the branch has no result."""
+    if tip is None:
+        tip = _tip(repo, a["out"])
     base = a["base"] if a["stage"] == "build" else ""
     if tip and tip != base:
         return tip
@@ -351,7 +408,7 @@ def _launch(state, k, e, repo):
             raise ValueError("Use a full commit id.")
         found = _probe(repo, a, commit)
         if found and not outdated and not (a.get("rejected") and found == a["commit"]):
-            if a["state"] == "published" and found != a["commit"]:
+            if a["state"] == "published" and not _contains(repo, found, a["commit"]):
                 raise ValueError("The output branch moved. Check the original published commit.")
             if a["state"] == "published":
                 return a["event"]
@@ -380,7 +437,45 @@ def _launch(state, k, e, repo):
         e["inputs"] = {s: published(k, s) for s in ("build", "test") if published(k, s)}
 
 
-def prepare(state, e, repo, now):
+def late_error(e):
+    if e.get("branch_tip"):
+        tip = e["branch_tip"]
+        return (f"The branch {e['out']} is at {tip}, not at {e['commit']}. "
+                f"Push your commit and try again, or publish {tip}.")
+    return "The result was already decided or replaced. The late commit is recorded for inspection."
+
+
+def _close(k, e, repo, project):
+    if e.get("resolution") == "finished":
+        if not project and not e.get("target"):
+            code, ref = _git(repo, "symbolic-ref", "--quiet", "HEAD")
+            if code or not ref.startswith(b"refs/heads/"):
+                raise ValueError("Name the target branch with --target.")
+            e["target"] = ref.removeprefix(b"refs/heads/").decode("ascii", "replace")
+        target = e.get("target")
+        if not _branch(target):
+            raise ValueError("Check the target branch name.")
+        if project:
+            repo, tip = project
+        else:
+            tip = _tip(repo, target)
+        e.setdefault("commit", published(k))
+        e.update(tip=tip, project=bool(project))
+    error = _close_error(k, e)
+    if error:
+        raise ValueError(error)
+    previous = k.get("resolution")
+    if previous and all(previous.get(key) == e.get(key) for key in ("resolution", "reason", "target", "project")):
+        return previous["id"]
+    if e["resolution"] == "finished":
+        if not _contains(repo, tip, e["commit"]):
+            raise ValueError(f"The published commit is not on {target}. Check the target before finishing.")
+        e["text"] = f"Finished on {target} with {e['commit'][:12]}."
+    else:
+        e["text"] = "Cancelled. " + e["reason"]
+
+
+def prepare(state, e, repo, now, project=None):
     """Under flock, fill in the event or return the id of an event that already counts."""
     k = _task(state, e)
     if e["type"] == "handoff":
@@ -388,6 +483,9 @@ def prepare(state, e, repo, now):
         return _prepare_handoff(state, e)
     if not k or e["type"] not in ("attempt", "done", "release"):
         return
+    if e["type"] == "done" and "resolution" in e:
+        e["ts"] = now
+        return _close(k, e, repo, project)
     stage, op, who = e.get("stage", "build"), e.get("op"), _who(e)
     a = current(k, stage)
     gen = e.get("gen")
@@ -419,13 +517,16 @@ def prepare(state, e, repo, now):
             if op == "publish" and _matches(REVS, e.get("commit")):
                 if stage == "build" and e["commit"] == a["base"]:
                     raise ValueError("The base commit is not a build result.")
-                found = _probe(repo, a, e["commit"])
+                tip = _tip(repo, a["out"])
+                found = _probe(repo, a, e["commit"], tip)
                 if not found:
                     raise ValueError("Push that commit to the team repository before publishing.")
                 if found != e["commit"]:
+                    if found != tip:
+                        raise ValueError("Push that commit to the output branch before publishing.")
+                    e.update(late=True, out=a["out"], branch_tip=tip)
                     if e["commit"] in a.get("late", ()):
-                        raise ValueError("This different commit is already recorded for inspection.")
-                    e["late"] = True
+                        raise ValueError(late_error(e))
     if e["type"] == "attempt":
         e["ts"] = now
 
@@ -437,7 +538,9 @@ def _status(k, a, repo, tips):
     try:
         if tips is None:
             raise ValueError
-        found = _probe(repo, a, tips=tips)
+        found = _probe(repo, a, tip=tips.get(a["out"], ""))
+        if state == "published" and found and found != a["commit"] and _contains(repo, found, a["commit"]):
+            return "verify", "The branch has newer work. Verify the original published commit.", a["commit"]
     except ValueError:
         return "uncertain", "Check the team repository before deciding whether to retry.", ""
     if state == "published" and found != a["commit"]:
@@ -557,8 +660,8 @@ def _handoff_error(state, e):
     elif not d or d.get("received"):
         return "There is no pending request for this decision."
     elif op == "reply":
-        if _account(who) in (_account(d["asked_by"]), _account(d["recipient"])):
-            return "Ask another account to answer this decision."
+        if who in (d["asked_by"], d["recipient"]):
+            return "Ask another participant to answer this decision."
         if d.get("answer") or e.get("answer") not in ANSWERS:
             return "Choose one answer for this decision."
     elif who != d["recipient"]:
@@ -685,7 +788,7 @@ def arguments(sub, commands):
         return p
 
     p = parser("attempt")
-    p.add_argument("op", choices=(*OPS[:-1], "show"))
+    p.add_argument("op", choices=(*OPS[:-1], "show", "finish", "cancel"))
     p.add_argument("id", type=int)
     p.add_argument("--stage", choices=STAGES, default="build")
     p.add_argument("--role", choices=ROLES)
@@ -694,6 +797,9 @@ def arguments(sub, commands):
     p.add_argument("--base")
     p.add_argument("--commit")
     p.add_argument("--out")
+    p.add_argument("--target", help="branch to check before finishing, by default the repository's default branch")
+    p.add_argument("--repo", help="project checkout or remote to check instead of the team repository")
+    p.add_argument("--reason", help="public reason for cancelling")
     p.add_argument("--worker")
     p.add_argument("--ttl", type=int, help="seconds before checking on a quiet worker")
     p.add_argument("--child", choices=("failed", "not-started", "unknown", "running"))
@@ -721,6 +827,22 @@ def _read(ctx):
 
 def _attempt(a, ctx):
     gen = a.gen
+    if a.op in ("finish", "cancel"):
+        ev = dict(type="done", task=a.id, gen=gen, stage=a.stage)
+        if a.op == "finish":
+            if a.target is not None and not _branch(a.target):
+                raise ValueError("Check the target branch name.")
+            ev.update(resolution="finished", target=a.target)
+            if a.commit is not None:
+                ev["commit"] = a.commit
+        else:
+            ev.update(resolution="cancelled", reason=a.reason)
+        thread = os.environ.get("T3CODE_THREAD_ID")
+        if thread and any(thread in (value or "") for value in (a.reason, a.target)):
+            raise ValueError("Keep the thread id private.")
+        stored = ctx.append(ev, repo=a.repo if a.op == "finish" else None)
+        ctx.out(dict(ok=True, event=stored), f"#{a.id} {stored['text']}")
+        return
     if a.op != "show":
         ev = dict(type="attempt", op=a.op, task=a.id, stage=a.stage)
         extras = {"start": ("base", "out", "role", "worker", "ttl"),

@@ -143,6 +143,8 @@ def resolve(name=None, cfg=None):
 # ---------- the board ----------
 
 MAX_EVENT_ID = 2**53
+# Allow holes from damaged lines, but a stray huge id must not exhaust the board.
+MAX_EVENT_GAP = 65536
 
 
 def _event_id(ev):
@@ -162,7 +164,7 @@ def _entries(data, since=0):
     """On disk the log only advances. Ignore duplicates and lines behind its high water mark."""
     for line in data.splitlines():
         ev = _parse(line)
-        if _usable(ev) and ev["id"] > since:
+        if _usable(ev) and since < ev["id"] <= since + MAX_EVENT_GAP:
             since = ev["id"]
             yield ev
 
@@ -184,7 +186,7 @@ def read_events(tdir, since=0, offset=0):
     except FileNotFoundError:
         return [], offset
     end = data.rfind(b"\n") + 1  # a line still being written (never, under flock; but be safe) waits
-    out = list(_entries(data[:end], since))
+    out = [ev for ev in _entries(data[:end], since if offset else 0) if ev["id"] > since]
     sbteammerge.confirm(tdir, out)
     return out, offset + end
 
@@ -198,7 +200,7 @@ def fold(events):
              "freeze": None}
     last = 0
     for ev in sorted(filter(_usable, events), key=lambda e: e["id"]):
-        if ev["id"] == last:
+        if not last < ev["id"] <= last + MAX_EVENT_GAP:
             continue   # an id counts once, the first line that has it
         last, now = ev["id"], ev.get("ts", 0)  # The latest board write wins, including after a clock correction.
         t, who = ev.get("type"), ident(ev.get("by", "?"), ev.get("as", ""))
@@ -210,7 +212,11 @@ def fold(events):
         elif (t in ("claim", "progress", "done", "release", "blocked")
               and type(ev.get("task")) is int and ev["task"] in tasks):
             k = tasks[ev["task"]]
-            if k.get("attempts") and sbteamattempt.check(state, ev):
+            # A managed completion must pass the queue and review gates on replay too.
+            guards = (sbteamattempt,) if k.get("attempts") else ()
+            if t == "done" and "resolution" in ev:
+                guards = PARTS
+            if any(part.check(state, ev) for part in guards):
                 state.setdefault("conflicts", []).append(ev)
                 continue
             k["last"] = ev.get("ts")
@@ -263,7 +269,7 @@ def _check(state, ev):
     return next((err for part in PARTS if (err := part.check(state, ev))), None)
 
 
-def append(tdir, ev, check=True):
+def append(tdir, ev, check=True, *, project=None):
     """Append one event under an exclusive flock; returns the stored event (with id/ts) or raises ValueError."""
     if ev.get("type") not in TYPES:
         raise ValueError(f"unknown event type {ev.get('type')!r}")
@@ -283,7 +289,7 @@ def append(tdir, ev, check=True):
             state = fold(events)
             now = round(time.time(), 3)
             sbteamattempt.expire(state, now)
-            replay = sbteamattempt.prepare(state, ev, os.path.join(tdir, REPO), now)
+            replay = sbteamattempt.prepare(state, ev, os.path.join(tdir, REPO), now, project)
             if replay is not None:
                 original = next(e for e in events if e["id"] == replay)
                 if ev["type"] == "attempt" and ev.get("op") in ("start", "takeover"):
@@ -308,7 +314,7 @@ def append(tdir, ev, check=True):
             # Return the exact reply acknowledged under this lock, including its author.
             return next(e for e in events if e["id"] == ev["reply"])
         if ev.get("type") == "attempt" and ev.get("late"):
-            raise ValueError("The result was already decided or replaced. The late commit is recorded for inspection.")
+            raise ValueError(sbteamattempt.late_error(ev))
         return stored
     finally:
         os.close(fd)  # releases the lock
@@ -405,8 +411,9 @@ def wait_for(tdir, user, label="", mode="me", since=None, timeout=540.0):
     w = Watch(tdir)  # before reading, so nothing slips in between
     try:
         events, off = read_events(tdir)
+        cursor = events[-1]["id"] if events else 0
         if since is None:
-            since = events[-1]["id"] if events else 0
+            since = cursor
         mine = tasks_by(events, user, label)
         deadline = time.monotonic() + timeout
         pending = [e for e in events if e["id"] > since]
@@ -419,7 +426,10 @@ def wait_for(tdir, user, label="", mode="me", since=None, timeout=540.0):
             if left <= 0:
                 return []
             w.wait(left)
-            pending, off = read_events(tdir, since, off)
+            new, off = read_events(tdir, cursor, off)
+            if new:
+                cursor = new[-1]["id"]
+            pending = [e for e in new if e["id"] > since]
     finally:
         w.close()
 
@@ -1305,9 +1315,21 @@ class Context:
         events = self.events()
         return fold(events if through is None else (e for e in events if e["id"] <= through))
 
-    def append(self, ev):
+    def append(self, ev, *, repo=None):
         """One event as this caller, under the board's lock. ValueError when a check refuses it."""
-        return append(self.tdir, {"by": self.user, "as": self.label, **ev})
+        event = {"by": self.user, "as": self.label, **ev}
+        if repo is None:
+            return append(self.tdir, event)
+        # Fetch before locking the board. Only the branch and verified revisions go on it.
+        if not repo:
+            raise ValueError("Name the project checkout or remote.")
+        try:
+            mirror = sbteammerge.Mirror(self, *sbteammerge.where_is(repo, self))
+            event["target"] = ev.get("target") or mirror.default_target()
+            project = (mirror.git_dir, mirror.fetch(event["target"]))
+        except (sbteammerge.Stop, sbteammerge.GitError) as ex:
+            raise ValueError(str(ex)) from None
+        return append(self.tdir, event, project=project)
 
     def private(self, *parts):
         """A path in this account's own folder for the team: thread ids, paths, anything teammates have no use for."""
