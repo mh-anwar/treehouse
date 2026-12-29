@@ -407,6 +407,8 @@ def build_parser():
     sbbalance.add_parsers(s, sb, CFG, ME.pw_name, HOME)
     import sbplace  # noqa: E402  (`box balance`, the hook that places new sessions)
     sbplace.add_parsers(s, sb, CFG, ME.pw_name, HOME, projects_remote)
+    import sbpause  # noqa: E402  (`box paused`: delegates that wait for a usage limit)
+    sbpause.add_parsers(s, sb, CFG, ME.pw_name, HOME)
     import sbworkspace  # noqa: E402  (a project's database and app on another machine)
     sbworkspace.add_parsers(s, sb, CFG, ME.pw_name, HOME, projects_t3_add)
     import sbroute  # noqa: E402
