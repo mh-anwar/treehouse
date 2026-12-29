@@ -222,7 +222,9 @@ def auto_issues():
             ev = dict(l.split() for l in f if l.strip())
         with open(os.path.join(path, "memory.events.local")) as f:
             own = dict(l.split() for l in f if l.strip())
-        cur["mem_high"], cur["oom_kill"] = int(ev.get("high", 0)), int(ev.get("oom_kill", 0))
+        # memory.events includes jobs hitting their own limits even when the account has none.
+        cur["mem_high_own"] = int(own.get("high", 0))
+        cur["oom_kill"] = int(ev.get("oom_kill", 0))
         cur["oom"], cur["oom_own"] = int(ev.get("oom", 0)), int(own.get("oom", 0))
         with open(os.path.join(path, "cpu.stat")) as f:
             cs = dict(l.split() for l in f if l.strip())
@@ -234,7 +236,9 @@ def auto_issues():
     now = time.time()
     if prev:
         cg = sb.read_cgroup(path) or {}
-        d_high = cur["mem_high"] - prev.get("mem_high", 0)
+        high = cur["mem_high_own"]
+        before = prev.get("mem_high_own", high)  # older versions saved only the inclusive count
+        d_high = high - before if high >= before else high  # counter reset on restart
         keys = ("oom_kill", "oom", "oom_own")
         was = prev if "oom" in prev else cur          # counted by an older version: its kills can't be told apart
         if any(cur[k] < was.get(k, 0) for k in keys):  # they count from 0 again after a restart
