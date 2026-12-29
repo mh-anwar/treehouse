@@ -225,6 +225,9 @@ class Release(unittest.TestCase):
                           f"{a}\trefs/tags/nixos-v3.1.0-nightly.20260101.1", f"{a}\trefs/tags/v9.0.0"])
         self.assertEqual(ti.newest_release(text), ("nixos-v3.0.10", c))
         self.assertIsNone(ti.newest_release(""))
+        gone = f"\n{a}\trefs/tags/nixos-v3.0.10-withdrawn\n%s\trefs/tags/nixos-v3.0.10-withdrawn^{{}}"
+        self.assertEqual(ti.newest_release(text + gone % c), ("nixos-v3.0.9", a))
+        self.assertEqual(ti.newest_release(text + gone % b), ("nixos-v3.0.10", c))      # not the release's commit
 
 
 if __name__ == "__main__":

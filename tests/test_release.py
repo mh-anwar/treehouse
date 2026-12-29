@@ -1,7 +1,9 @@
 """Nightly releases and stable-release draft notes (.github/release.py): versions, PR numbers, notes. No network."""
 
 import base64
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import re
@@ -179,6 +181,73 @@ class Security(unittest.TestCase):
                 # a stable release from main must not go back to older packages
                 git("tag", "nixos-v3.0.1", got["sha"])
                 self.assertIn("older packages", rel.older_packages("main"))
+
+
+class Withdraw(unittest.TestCase):
+    """In a real repository: the second tag, what machines will do, and what a security release is then built on."""
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.repo, up, real, self.gh = os.path.join(d.name, "repo"), os.path.join(d.name, "up.git"), subprocess.run, []
+        real(["git", "init", "-q", "--bare", up], check=True)
+        real(["git", "init", "-q", "-b", "main", self.repo], check=True)
+        self.git = lambda *a: real(["git", *a], cwd=self.repo, check=True, capture_output=True, text=True).stdout.strip()
+        for k, v in (("user.name", "t"), ("user.email", "t@example.net"), ("tag.gpgsign", "false"), ("commit.gpgsign", "false")):
+            self.git("config", k, v)
+        self.git("remote", "add", "origin", up)
+        os.makedirs(os.path.join(self.repo, "share"))
+
+        def run(cmd, **kw):
+            if cmd[0] == "gh":
+                self.gh.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            return real(cmd, cwd=self.repo, **kw)
+        what = mock.patch.object(rel.subprocess, "run", run)
+        what.start()
+        self.addCleanup(what.stop)
+        for v, floor in (("3.1.0", "3.1.0"), ("3.1.1", "3.1.0"), ("3.2.0", "3.2.0")):
+            self.release(v, floor)
+
+    def release(self, v, floor):
+        with open(os.path.join(self.repo, "share", "update-floor"), "w") as f:
+            f.write(floor + "\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "--allow-empty", "-m", v)
+        self.git("tag", f"nixos-v{v}")
+
+    def withdraw(self, *a):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            rel.main(["withdraw", *a])
+        return out.getvalue()
+
+    def test_one_with_a_way_back(self):
+        self.git("tag", "-d", "nixos-v3.2.0")
+        why = "Mail that came in at night was lost."
+        self.assertIn("go back to nixos-v3.1.0", self.withdraw("nixos-v3.1.1", why))
+        self.assertEqual((self.git("tag", "--list", "*withdrawn"), self.gh), ("", []))      # only said, nothing made
+        self.withdraw("nixos-v3.1.1", why, "--publish")
+        self.assertEqual(self.git("rev-parse", "nixos-v3.1.1-withdrawn^{commit}"), self.git("rev-parse", "nixos-v3.1.1^{commit}"))
+        self.assertIn("nixos-v3.1.1-withdrawn", self.git("ls-remote", "--tags", "origin"))
+        self.assertIn(why, self.git("cat-file", "tag", "nixos-v3.1.1-withdrawn"))
+        self.assertEqual([c[3] for c in self.gh], ["nixos-v3.1.1", "nixos-v3.1.0"])
+        self.assertEqual(rel.security_from(), ("nixos-v3.1.0", "nixos-v3.1.2"))             # never a number twice
+        with self.assertRaises(SystemExit):
+            self.withdraw("nixos-v3.1.1", why, "--publish")
+
+    def test_one_that_allows_no_older_version(self):
+        self.assertIn("allows no older version", self.withdraw("nixos-v3.2.0", "It loses mail sometimes.", "--publish"))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(rel.security_from(), ("", ""))      # 3.2.1 made from 3.1.1 would take them below it
+        self.release("3.2.1", "3.2.0")
+        self.assertEqual(rel.security_from(), ("nixos-v3.2.1", "nixos-v3.2.2"))
+
+    def test_what_it_refuses(self):
+        self.git("tag", "nixos-v3.1.0-withdrawn", "nixos-v3.2.0")
+        for tag, why in (("nixos-v9.9.9", "It loses mail sometimes."), ("v3.1.1", "It loses mail sometimes."),
+                         ("nixos-v3.1.1", "bad"), ("nixos-v3.1.0", "It loses mail sometimes.")):
+            with self.assertRaises(SystemExit, msg=tag):
+                self.withdraw(tag, why, "--publish")
+        self.assertEqual(self.gh, [])
 
 
 if __name__ == "__main__":

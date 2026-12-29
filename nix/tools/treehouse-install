@@ -408,14 +408,16 @@ def tailscale_signin(host):
 
 
 def newest_release(tags_text):
-    """(tag, commit) of the newest stable release in `git ls-remote --tags` output."""
-    best = {}
+    """(tag, commit) of the newest stable release in `git ls-remote --tags` output that wasn't withdrawn: a tag
+    <release>-withdrawn on the same commit takes it back (sharedbox-update)."""
+    best, gone = {}, {}
     for line in tags_text.splitlines():
-        m = re.fullmatch(r"([0-9a-f]{40})\s+refs/tags/(nixos-v(\d+)\.(\d+)\.(\d+))(\^\{\})?", line.strip())
+        m = re.fullmatch(r"([0-9a-f]{40})\s+refs/tags/(nixos-v(\d+)\.(\d+)\.(\d+))(-withdrawn)?(\^\{\})?", line.strip())
         if m:
-            key = tuple(int(x) for x in m.group(3, 4, 5))
-            if m.group(6) or key not in best:       # an annotated tag's ^{} line names the commit
-                best[key] = (m.group(2), m.group(1))
+            key, into = tuple(int(x) for x in m.group(3, 4, 5)), gone if m.group(6) else best
+            if m.group(7) or key not in into:       # an annotated tag's ^{} line names the commit
+                into[key] = (m.group(2), m.group(1))
+    best = {k: v for k, v in best.items() if gone.get(k) != v}
     return best[max(best)] if best else None
 
 
