@@ -37,6 +37,7 @@ import ctypes.util
 import difflib
 import errno
 import fcntl
+import hashlib
 import json
 import os
 import pwd
@@ -69,12 +70,16 @@ def me():
 
 
 def default_label():
-    """Which agent is speaking: $BOX_TEAM_AS, else the T3 thread it runs in (t3:<first 8 of the id>)."""
+    """Which agent is speaking: $BOX_TEAM_AS, else the T3 thread it runs in (delegated threads share a long prefix)."""
     lab = os.environ.get("BOX_TEAM_AS", "").strip()
     if lab and LABEL_RE.match(lab):
         return lab
     tid = os.environ.get("T3CODE_THREAD_ID", "").strip()
-    return f"t3:{tid[:8]}" if tid else ""
+    if not tid:
+        return ""
+    # Preserve existing short UUID labels. Structured ids start with the same words for every delegate.
+    key = tid[:8] if re.fullmatch(r"[0-9a-fA-F]{8}(?:-.*)?", tid) else hashlib.sha256(os.fsencode(tid)).hexdigest()[:20]
+    return f"t3:{key}"
 
 
 def meta_path(name):
