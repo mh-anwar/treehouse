@@ -71,6 +71,8 @@ mode, a custom reporter) doesn't pass, and one that names a failure never does, 
 
 Checks run on this machine, through the check queue where there is one. The time limit starts when the check does.
 
+What a change needs is worked out for that change by itself. In a batch the needs add up; after a split none is lost.
+
 A long queue or a deadline changes the size of a batch (a deadline halves it), never what is checked.
 
 ## Order
@@ -79,20 +81,27 @@ A task is ready when its build is published, its review passed or isn't needed, 
 `requires`) is done or goes before it in the same batch. Something it needs that landed has to be on the target still. An interface nobody provides and a file somebody else
 has locked hold it too. A `parent` in the plan only groups tasks and holds nothing back.
 
-The history of a change and of its independent tests is looked at, too. With another task's commit in it, declared or not, it lands only
-after or with that task, and only if that task's review lets it. That task's independent tests have to come along, also when two tasks
-published the same build. Tests somebody has started and not published hold a task. With an older or
-returned version of another task in it, it has to be brought up to date. Independent tests from the review are merged and landed with the build they belong to.
+A commit belongs to one task. The history of a change and of its independent tests is looked at: work of another task may be in it only when
+the plan says that this one needs that one, and then it lands with or after it. Otherwise it is held, and `status` says how to go on: say
+the need, cancel one of the two tasks, or publish the change without the other work. Two tasks with the very same commit are always held
+until one is cancelled. Withdrawing alone isn't enough: that task still stands for the commit, perhaps with a review that failed.
+
+What a task needs has to be on the target by its commits, whether it landed here or was closed with `box team attempt finish`, and still
+at the moment of the landing. A need that was cancelled, or that landed in another repository, has to be taken out of the plan. Tests
+somebody has started and not published hold a task; published ones are merged and landed with the build they belong to. A change on an
+older version of what it needs has to be brought up to date.
 
 ## When something fails
 
 - **Conflict:** back to its builder with the files. The rest goes on. A change that only conflicts with one before it in the batch
   gets its turn after that landed.
 - **A check fails:** the same candidate runs that check once more. Fails again: the batch is split until the change is found, within
-  the budget. It goes back with the command and the end of its output (sign-ins and home folders removed). What needs it waits.
-- **Failed, then passed:** held, both results kept, and the same candidate isn't tried again. A new commit, or a target that moved, makes
-  another candidate. That holds for every account: a candidate is known by its base, its files and the commits in it. `flaky = "allow"` lets it through.
-- **The target fails too:** everything is held and nobody is blamed.
+  the budget. It goes back with the command and the end of its output (sign-ins and home folders removed). What needs it waits. Only the commits and
+  the submission that were checked go back: something submitted in the meantime keeps its place.
+- **Failed, then passed:** held, both results kept, and not tried again. `flaky = "allow"` lets it through. Every failure is written down the
+  moment it happens, by the files that were checked and their base. So neither a small budget, nor another account, nor other commits with
+  the same files get a second chance. Other files do, or a target that moved.
+- **The target fails too:** everything is held, nobody is blamed, and the failure doesn't count against the change.
 - **The machine ran out of memory, or the budget is used up:** held, nobody is blamed.
 
 A returned task is `blocked` on the board, so its agent hears of it as usual, and its attempt ends as failed. Where the account that merges
@@ -106,8 +115,8 @@ stays in the private copy under `refs/failed/`, the full output in the folder th
 - The commits of every task, build and tests, are fixed when the candidate is made. A green result counts for this exact commit, base,
   choice of checks and toolchain, only in the account that ran it. The `toolchain` commands run in the candidate; when one fails,
   no earlier result is used.
-- Right before the push the board is asked again, under its lock: the same entries, commits, verdicts, plans and dependencies, also of
-  other tasks whose work comes along. Anything different starts over with a new candidate. So does every landing: what is left is planned
+- Right before the push the board is asked again, under its lock: the same submissions, commits, verdicts, plans and dependencies, and
+  no work of a task that isn't part of it. Anything different starts over with a new candidate. So does every landing: what is left is planned
   again from the target and its list of checks as they are then.
 - From then until the push has ended, the board refuses changes to the attempts, reviews and plans of these tasks, and says how to go on. A
   task is done only if what landed is still its current commit and approved. If not, it goes back with the reason.
