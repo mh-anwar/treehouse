@@ -567,6 +567,16 @@ plan. It names every drive that gets erased. Only after their "go" to that plan:
 https://github.com/mh-anwar/treehouse/blob/main/docs/usb-stick.md
 A photo of a machine's own screen with a code like TH-21: docs/screen-codes.md in the same place; on that machine `treehouse-screen --json`.
 
+@@ team
+A team is a shared folder for people working on one project: a task board, notes everyone's agents read, and a git
+repository. For one person's agents alone it works too.
+- Start one: `box team create NAME`. Nobody has to approve it. `--members a,b` asks others along.
+- Adding someone (`box team add-member NAME`) invites them: they get a message, and are on the team once they run
+  `box team join NAME`, because the team's notes and board then become part of what their agents read. Join only when your
+  user says so. An invitation ends after 14 days. The owner, and everyone during hackathon mode, adds people directly.
+- `box team ls` shows your teams and invitations, `box team board` the tasks, `box team -h` everything else.
+- With more than one team, say which: `box team --team NAME ...`. `box team --team NAME rm` removes one you started.
+
 @@ machines
 The linked machines (this one is {host}). {machines}
 Adding or removing one: `box help joining`.

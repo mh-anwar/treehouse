@@ -311,6 +311,7 @@ TOPIC_LINES = {  # `box help`: one line per topic (a test checks every topic has
     "known": "known problems: what you see, how to check, what to do, what is still open",
     "hackathon": "hackathon mode: what changes while it's on",
     "newmachine": "set up a new machine from an old or empty PC with a USB stick",
+    "team": "a shared task board, notes and code for people working on one project",
     "machines": "the linked machines, and when to move work there",
     "joining": "(owner) adding a machine to the linked ones, and removing one",
     "projects": "the same project on all the user's machines",

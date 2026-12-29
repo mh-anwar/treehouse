@@ -195,7 +195,8 @@ cat of /proc/meminfo, cpuinfo, loadavg, filesystems and modules, box help). Then
   plugdev. A task limit is `/usr/lib/sharedbox/sharedbox-admin limits {rec.get('user')} TASKS_MAX=8192` on its own.
 - decline: it would hurt other people or the machine's security, isn't really a request, or can't be done. Say in
   `reason` how they get the same result themselves: a tool in their home (`npm i -g`, `uv tool install`, `cargo
-  install`), a container, a server of their own with `box serve add`, `box msg` for a message to someone.
+  install`), a container, a server of their own with `box serve add`, a team with a shared task board with `box team
+  create NAME` (`box help team`), `box msg` for a message to someone.
 - ask_owner: only for a decision that needs the owner, one of these four, named in `owner_about`:
   money (it costs something), friends (who gets access, or more access), deleting (something that can't be brought back),
   security (a real risk for the machine or for others, and the asker can't do without it). Not because you're unsure:

@@ -167,6 +167,8 @@ EVENT_TEXT = {
     "self_heal": "the machine restarted {unit} after it failed",
     "skills_hook": "the skills repo {repo} was pulled after a push",
     "team_removed": "{user} removed the team {team}",
+    "team_create": "{user} started the team {team}",
+    "team_join": "{user} joined the team {team}",
     "telegram_setup": "{user} set up the Telegram bot",
     "telegram_unlinked": "{user} disconnected Telegram",
     "telegram_pin_set": "{user} chose a PIN for their agent in Telegram",
