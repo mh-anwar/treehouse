@@ -185,10 +185,6 @@ def stay_reason(tool, inp):
         t = inp.get("target") if isinstance(inp.get("target"), dict) else {}
         if t.get("environmentId"):
             return "explicit"
-        # Thread handles belong to the calling T3. A worker can return its final
-        # result normally, but cannot assume a reverse link for live messages.
-        if "t3_thread_send" in str(inp.get("task") or ""):
-            return "it needs to message a thread on this machine"
         if inp.get("isolation") != "worktree" and inp.get("role") not in READ_ROLES:
             return SHARED
     elif tool == "t3_thread_launch":
@@ -385,14 +381,14 @@ def thread_of_session(home, session):
 
 
 def caller_thread(home, thread_id):
-    """The thread that makes the call: {"project", "root", "worktree", "model", "runtime", "interaction"}, or None."""
+    """The thread that makes the call: {"id", "project", "root", "worktree", "model", "runtime", "interaction"}, or None."""
     if not thread_id:
         return None
     rows = t3_rows(home, "SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ?", (thread_id,))
     d = json.loads(rows[0][0]) if rows else {}
     if not d.get("projectId"):
         return None
-    return {"project": d["projectId"], "root": project_root(home, d["projectId"]), "worktree": d.get("worktreePath") or "",
+    return {"id": thread_id, "project": d["projectId"], "root": project_root(home, d["projectId"]), "worktree": d.get("worktreePath") or "",
             "model": d.get("modelSelection") or {}, "runtime": d.get("runtimeMode") or "",
             "interaction": d.get("interactionMode") or ""}
 
@@ -1802,6 +1798,8 @@ def _place(event, w, store, now):
                 rejected[n] = "the T3 link changed"
             elif "ts" in info and not -60 <= now - info["ts"] <= INFO_FRESH:
                 rejected[n] = "worker information is being refreshed"
+            elif tool == "delegate_task" and "t3_thread_send" in text and n not in known["tell"]:
+                rejected[n] = "it cannot send updates to the parent thread"
             elif not peer_billing_ok(n):
                 rejected[n] = "incompatible billing"
             else:
@@ -1888,6 +1886,8 @@ def _place(event, w, store, now):
         infos = w.infos(sorted(fit))
         links.join()
         known.update(envs=envs, infos=infos, here_only=set(), billing=w.billing())
+        known["tell"] = {n for n, i in infos.items() if th.get("id") and i.get("tell") is True
+                         and i.get("env") and i["env"] == envs.get(n)}
         # a machine whose copy was cloned from the folder here has the project, but its origin is this machine's branches:
         # only for work whose exact commit the new session fetches from here
         clones.update(clones_from_here(w, here, infos, project) if facts and sha else {})
@@ -1928,6 +1928,9 @@ def _place(event, w, store, now):
     if needs:
         w.background("_workspace-go", to, stdin=json.dumps({"root": root, "tree": tree, "sha": sha}))
     rewritten = rewrite(tool, inp, plan)
+    if tool == "delegate_task" and to in known["tell"]:
+        import sbtell
+        rewritten["task"] += sbtell.note(here, to, th["id"], os.path.dirname(t3_base(w.home)))
     picked_sub = cap_sub
     import sbrouterusage
     if cap:
@@ -2222,10 +2225,13 @@ def add_parsers(s, sb, cfg, user, home, remote):
     s.add_parser("_balance-hook").set_defaults(fn=lambda a: run_hook(sb, cfg, user, home, sys.stdin))
     def info(a):
         import sbmulti
+        from sbboxcore import fed_pinned
         w, back = world(), ""
         if a.asker in w.boxes:
             back = w.dest(a.asker) if sbmulti.ssh_ok(w.dest(a.asker)) else ""
-        print(json.dumps(route_info(home, back=back)))
+        report = route_info(home, back=back)
+        report["tell"] = bool(back and fed_pinned(a.asker))
+        print(json.dumps(report))
     x = s.add_parser("_route-info")
     x.add_argument("asker", nargs="?", default="", help="the machine that asks")
     x.set_defaults(fn=info)
