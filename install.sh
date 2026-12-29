@@ -68,7 +68,7 @@ install_code() {
     do_ install -d -m 755 "$SHARE/witness"
     do_ install -m 644 "$SRC/share/witness/worker.js" "$SHARE/witness/worker.js"
     # shell helpers (bin/: not Python, so they stay out of lib/'s lint and compile checks)
-    for f in sharedbox-docker sharedbox-heavy sharedbox-agent-guard sharedbox-route-shim; do
+    for f in sharedbox-docker sharedbox-heavy sharedbox-agent-guard sharedbox-route-shim sharedbox-ssh-share; do
         do_ install -m 755 "$SRC/bin/$f" "$LIB/$f"
     done
     # checks that move by themselves (lib/sbroute.py): the programs agents start them with

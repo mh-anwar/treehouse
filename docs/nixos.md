@@ -248,7 +248,8 @@ the port. Only the first matching `.link` file counts: `networking.interfaces.NA
 port, which then needs these lines too. `box tune` shows what each port really has.
 
 SSH between machines reuses one connection each (`/etc/ssh/ssh_config.d/60-sharedbox-mux.conf`, written from
-`BOXES`; ssh reads that folder first).
+`BOXES`; ssh reads that folder first). The connection runs in a unit of its own (`treehouse-ssh-*`, opened by
+`bin/sharedbox-ssh-share`, closed after 10 idle minutes), so a session that ends doesn't cut off the others.
 
 ### 3.5 Memory (`memory`)
 
