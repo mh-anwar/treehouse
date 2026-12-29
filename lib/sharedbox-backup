@@ -638,7 +638,7 @@ def keep_days(cfg=None):
 
 def serve_max_bytes(d, cfg=None, st=None):
     """rest-server's --max-size: BACKUP_SERVE_MAX_GB, else 90% of the smaller of half the drive the folder is on and
-    what was free on it when serving started. Reapplying a nearly full automatic limit can lend it more space.
+    what was free on it when serving started. The scheduled check can lend a nearly full automatic limit more space.
     rest-server counts it for the whole folder (every kept machine together), so no machine can fill the drive."""
     gb = cfg_int("BACKUP_SERVE_MAX_GB", 0, 1, 1 << 20, cfg)
     if gb:
@@ -656,6 +656,88 @@ def grow_limit(limit, used, free, total):
     if used < limit * 0.8:
         return limit
     return max(limit, used + max(0, free - auto.margin(total)) // 2)
+
+
+def serve_env(d, listen, limit):
+    return (f"BACKUP_SERVE_DIR={d}\nBACKUP_SERVE_LISTEN={listen}\n"
+            f"BACKUP_SERVE_MAX_BYTES={limit}\n")
+
+
+def serve_idle(d, port, tcp="/proc/net/tcp"):
+    """Between requests, a restic transfer still holds its repository lock. Check both
+    the locks and the IPv4 listener (rest-server binds the Tailscale IPv4 address)."""
+    try:
+        with os.scandir(d) as entries:
+            for entry in entries:
+                if entry.name == SERVE_MARK:
+                    continue
+                if not entry.is_dir(follow_symlinks=False):
+                    return False
+                locks = os.path.join(entry.path, "locks")
+                if not stat.S_ISDIR(os.lstat(locks).st_mode):
+                    return False
+                with os.scandir(locks) as files:
+                    if next(files, None) is not None:
+                        return False
+        listening = False
+        with open(tcp) as sockets:
+            next(sockets)
+            for line in sockets:
+                fields = line.split()
+                if int(fields[1].rsplit(":", 1)[1], 16) != port:
+                    continue
+                if fields[3] == "0A" and not int(fields[4].split(":")[1], 16):  # LISTEN, no queued clients
+                    listening = True
+                elif fields[3] != "06":  # TIME_WAIT has already closed
+                    return False
+        return listening
+    except (OSError, StopIteration, IndexError, ValueError):
+        return False
+
+
+def grow_serve_quota(run=subprocess.run):
+    """The timer and reapply may grow an idle keeper. Never apply unrelated changes
+    (including a manual cap), start a stopped keeper or touch repository credentials."""
+    with serve_lock():
+        st = serve_state()
+        cfg = sb.load_config(sb.CONF_PATH)
+        d, limit, listen = serve_dir(cfg), st.get("max_bytes"), st.get("listen")
+        if (not st.get("on") or not d or d != st.get("dir") or d != st.get("auto_max_dir")
+                or not limit or limit != st.get("auto_max") or (st.get("used_bytes") or 0) < limit * 0.8
+                or str(cfg.get("BACKUP_SERVE_MAX_GB") or "").strip() or not serve_mounted()
+                or same_drive_as_system(d) or not listen or not listen.endswith(f":{serve_port(cfg)}")):
+            return
+        path = os.path.join(SERVE_ETC, "env")
+        old = serve_env(d, listen, limit)
+        with open(path) as f:
+            if f.read() != old:
+                return  # a different configuration is being applied
+        if not serve_idle(d, serve_port(cfg)):
+            return
+        # Never combine a stale size from before a prune with free space measured after it.
+        used = folder_bytes(d)
+        free, total = auto.free_total(d)
+        new = grow_limit(limit, used, free, total)
+        if new <= limit or free <= auto.margin(total):
+            return
+        if run(["systemctl", "is-active", "--quiet", SERVE_UNIT], capture_output=True).returncode:
+            return
+        if not serve_idle(d, serve_port(cfg)) or sb.load_config(sb.CONF_PATH) != cfg:
+            return
+        write_if_changed(path, serve_env(d, listen, new))
+        applied = False
+        try:
+            result = run(["systemctl", "try-restart", SERVE_UNIT], capture_output=True)
+            applied = not result.returncode and not run(
+                ["systemctl", "is-active", "--quiet", SERVE_UNIT], capture_output=True).returncode
+            if not applied:
+                raise ValueError("couldn't raise the backup storage limit, will retry at the next check")
+        finally:
+            if not applied:
+                write_if_changed(path, old)
+        st.update(max_bytes=new, auto_max=new, used_bytes=used)
+        save_serve_state(st)
+        sb.log_event("backup_limit_grown", None, previous=limit, limit=new)
 
 
 def folder_bytes(d):
@@ -960,17 +1042,8 @@ def serve_apply(run=subprocess.run, ip=None):
     with serve_lock():
         st = serve_state()
         max_bytes = serve_max_bytes(d, st=st)
-        if not cfg_int("BACKUP_SERVE_MAX_GB", 0, 1, 1 << 20) and (st.get("used_bytes") or 0) >= max_bytes * 0.8:
-            # Only at apply, when the server will actually read the new limit. Leave the drive reserve
-            # and half the remaining room for local backups. Never shrink an existing allowance.
-            used = folder_bytes(d)
-            free, total = auto.free_total(d)
-            max_bytes = grow_limit(max_bytes, used, free, total)
-            st.update(auto_max=max_bytes, used_bytes=used)
         save_serve_state(st)
-    env_changed = write_if_changed(os.path.join(SERVE_ETC, "env"),
-                                   f"BACKUP_SERVE_DIR={d}\nBACKUP_SERVE_LISTEN={listen}\n"
-                                   f"BACKUP_SERVE_MAX_BYTES={max_bytes}\n")
+        env_changed = write_if_changed(os.path.join(SERVE_ETC, "env"), serve_env(d, listen, max_bytes))
     pw_changed = write_if_changed(HTPASSWD, "".join(sha_htpasswd(n, r["password"]) + "\n" for n, r in ms.items()
                                                     if r.get("allowed")), mode=0o640, gid=gid)
     unit_changed = False
@@ -993,8 +1066,12 @@ def serve_apply(run=subprocess.run, ip=None):
         run(["systemctl", "reload", SERVE_UNIT], capture_output=True)   # rest-server rereads htpasswd on SIGHUP
     with serve_lock():
         st = serve_state()
-        st.update(on=True, dir=d, listen=listen, max_bytes=max_bytes)
-        save_serve_state(st)
+        # The timer might have raised the allowance while systemd was being queried.
+        if read_env(os.path.join(SERVE_ETC, "env")).get("BACKUP_SERVE_MAX_BYTES") == str(max_bytes):
+            st.update(on=True, dir=d, listen=listen, max_bytes=max_bytes)
+            save_serve_state(st)
+    if active and not env_changed and not unit_changed:
+        grow_serve_quota(run)
     return {"ok": True, "message": f"This machine keeps other machines' backups in {d}, at {listen} (only over "
                                    "Tailscale). Next: box backup allow MACHINE."}
 
@@ -1663,7 +1740,10 @@ def cmd_serve(a, run=subprocess.run):
             return serve_prune(run)
         elif a.action == "check":
             st = serve_refresh()
-            return 1 if st.get("records_problem") else 0
+            if st.get("records_problem"):
+                return 1
+            grow_serve_quota(run)
+            return 0
         elif a.action == "status":
             print(json.dumps(serve_status(True, run)))
             return 0

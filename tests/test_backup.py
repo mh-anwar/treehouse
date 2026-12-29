@@ -458,6 +458,62 @@ class Serve(Base):
         self.assertEqual(bk.read_env(os.path.join(bk.SERVE_ETC, "env"))["BACKUP_SERVE_MAX_BYTES"], str(200 << 30))
         self.assertIn(["restart", bk.SERVE_UNIT], self.systemctl())
 
+    def test_idle_check_defers_for_locks_clients_and_unreadable_socket_table(self):
+        locks = os.path.join(self.dir, "oakbox", "locks")
+        os.makedirs(locks)
+        tcp = os.path.join(self.d, "tcp")
+        self.assertFalse(bk.serve_idle(self.dir, 8484, tcp))
+        listener = "header\n0: 02004064:2124 00000000:0000 0A 00000000:00000000\n"
+        bk.write_if_changed(tcp, listener)
+        self.assertTrue(bk.serve_idle(self.dir, 8484, tcp))
+        bk.write_if_changed(os.path.join(locks, "held"), "")
+        self.assertFalse(bk.serve_idle(self.dir, 8484, tcp))
+        os.unlink(os.path.join(locks, "held"))
+        bk.write_if_changed(tcp, listener + "1: 02004064:2124 03004064:4567 01 00000000:00000000\n")
+        self.assertFalse(bk.serve_idle(self.dir, 8484, tcp))
+
+    def test_timer_grows_automatic_limit_only_when_idle_and_rolls_back_on_failure(self):
+        g = 1 << 30
+        bk.save_serve_state({"auto_max_dir": self.dir, "auto_max": 450*g})
+        bk.serve_apply(self.run)
+        self.run.calls.clear()
+        env = os.path.join(bk.SERVE_ETC, "env")
+        original = rd(env)
+        check = mock.Mock(action="check")
+        with mock.patch.object(bk, "folder_bytes", return_value=400*g), mock.patch.object(bk, "serve_idle") as idle:
+            bk.serve_status(True, self.run)  # a status read must not apply a limit
+            idle.assert_not_called()
+            self.conf(BACKUP_SERVE_MAX_GB="450")
+            self.assertEqual(bk.cmd_serve(check, self.run), 0)
+            idle.assert_not_called()
+            self.conf(BACKUP_SERVE_MAX_GB="")
+            idle.side_effect = [False, True, False]  # active initially, then a client arrives during the recount
+            for _ in range(2):
+                self.assertEqual(bk.cmd_serve(check, self.run), 0)
+            self.assertNotIn(["try-restart", bk.SERVE_UNIT], self.systemctl())
+            self.assertEqual(rd(env), original)
+            idle.side_effect = None
+            idle.return_value = True
+
+            def failed(cmd, **kw):
+                if cmd[1] == "try-restart":
+                    return subprocess.CompletedProcess(cmd, 1)
+                return self.run(cmd, **kw)
+
+            self.assertEqual(bk.cmd_serve(check, failed), 1)
+            self.assertEqual(rd(env), original)
+            self.assertEqual(bk.serve_state()["max_bytes"], 450*g)
+            for _ in range(2):
+                self.assertEqual(bk.cmd_serve(check, self.run), 0)
+            self.assertEqual(self.systemctl().count(["try-restart", bk.SERVE_UNIT]), 1)
+            self.assertEqual(bk.read_env(env)["BACKUP_SERVE_MAX_BYTES"], str(600*g))
+            self.assertEqual(bk.serve_state()["max_bytes"], 600*g)
+            self.assertEqual(bk.serve_max_bytes(self.dir), 600*g)
+            self.assertIn("backup_limit_grown", self.events)
+            bk.serve_apply(self.run)
+            self.assertEqual(self.systemctl().count(["try-restart", bk.SERVE_UNIT]), 1)
+            self.assertEqual(bk.serve_state()["max_bytes"], 600*g)
+
     def test_needs_tailscale_and_never_listens_elsewhere(self):
         sb.tailscale_ip4 = lambda: None
         with self.assertRaises(ValueError):
@@ -1295,8 +1351,8 @@ class ServeFolderAndUnits(unittest.TestCase):
         unit = rd(os.path.join(ROOT, "systemd", "sharedbox-backup-check.service"))
         self.assertIn("OnCalendar=*:0/10", timer)
         self.assertIn("ExecStart=/usr/lib/sharedbox/sharedbox-backup serve check", unit)
-        for line in ("ProtectSystem=strict", "ReadWritePaths=/var/lib/sharedbox", "CapabilityBoundingSet=CAP_DAC_READ_SEARCH",
-                     "RestrictAddressFamilies=AF_UNIX"):
+        for line in ("ProtectSystem=strict", "ReadWritePaths=/var/lib/sharedbox -/etc/sharedbox/backup-serve",
+                     "CapabilityBoundingSet=CAP_DAC_READ_SEARCH", "RestrictAddressFamilies=AF_UNIX"):
             self.assertIn(line, unit)
         self.assertIn("sharedbox-backup-check.timer", rd(os.path.join(ROOT, "install.sh")))
 
