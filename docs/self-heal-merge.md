@@ -6,7 +6,9 @@ signature and tests before merging. A merge makes no release and changes no runn
 
 ## One-time setup for a maintainer
 
-1. Protect `main`. Require passing checks and an up-to-date branch before merging, including for GitHub Actions.
+1. Apply an active GitHub branch ruleset to `main`. Require both `lint` and `vm` in the same rule and
+   turn on **Require branches to be up to date before merging**. Give GitHub Actions no bypass.
+   The gate reads the effective branch rules. Classic protection alone does not qualify.
    Allow merge commits. Keep review requirements for anything that needs a second person. The workflow has no
    bypass. Strict branch protection covers the interval between the last read of the base and GitHub's merge.
 2. Give only the dedicated repair agent access to a new Ed25519 signing key. Use an isolated account or signing

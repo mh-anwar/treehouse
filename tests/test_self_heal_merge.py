@@ -53,7 +53,7 @@ class Workflow(unittest.TestCase):
         self.head, self.base = "a" * 40, "b" * 40
         self.repo = {"id": 1, "default_branch": "main", "full_name": "ada/treehouse"}
         self.ref = {"number": 7, "head": {"sha": self.head}, "base": {"ref": "main", "sha": self.base}}
-        self.run = {"id": 4, "workflow_id": 5, "run_attempt": 1, "event": "pull_request", "conclusion": "success",
+        self.run = {"id": 4, "workflow_id": 5, "run_number": 11, "status": "completed", "run_attempt": 1, "event": "pull_request", "conclusion": "success",
                     "head_repository": self.repo, "head_sha": self.head, "pull_requests": [self.ref]}
         self.event = {"workflow_run": self.run, "repository": self.repo}
         self.pr = {"state": "open", "draft": False, "mergeable_state": "clean", "commits": 1,
@@ -62,6 +62,10 @@ class Workflow(unittest.TestCase):
                                               {"name": "vm", "conclusion": "success"}]}
         self.data = {"actions/workflows/checks.yml": {"id": 5}, "actions/runs/4": dict(self.run),
                      "actions/runs/4/attempts/1/jobs?per_page=100": self.jobs, "pulls/7": self.pr, "pulls/7/reviews?per_page=100": []}
+        self.rules = {"strict_required_status_checks_policy": True, "required_status_checks": [{"context": "lint"}, {"context": "vm"}]}
+        self.data["rules/branches/main?per_page=100"] = [{"type": "required_status_checks", "parameters": self.rules}]
+        self.runs = {"total_count": 1, "workflow_runs": [dict(self.run)]}
+        self.data[f"actions/workflows/checks.yml/runs?event=pull_request&head_sha={self.head}&per_page=100"] = self.runs
         self.writes = []
 
     def request(self, path, **fields):
@@ -97,3 +101,22 @@ class Workflow(unittest.TestCase):
             with self.subTest(fields=fields), patch.dict(obj, fields):
                 self.assertFalse(self.check())
         self.assertFalse(self.writes)
+
+    def test_strict_rules_and_latest_run_across_workflow_ids(self):
+        for obj, fields in (
+            (self.rules, {"strict_required_status_checks_policy": False}),
+            (self.rules, {"required_status_checks": [{"context": "lint"}]}),
+            (self.runs, {"total_count": 101}),
+            (self.runs["workflow_runs"][0], {"run_attempt": 2}),
+            (self.runs["workflow_runs"][0], {"status": "queued"}),
+        ):
+            with self.subTest(fields=fields), patch.dict(obj, fields):
+                self.assertFalse(self.check())
+        other = dict(self.run, id=9, run_number=12, conclusion="failure")
+        self.runs.update(total_count=2, workflow_runs=[self.run, other])
+        self.assertFalse(self.check())
+        other.update(status="in_progress", conclusion=None)
+        self.assertFalse(self.check())
+        self.assertFalse(self.writes)
+        other.update(pull_requests=[{"number": 8}])
+        self.assertTrue(self.check())

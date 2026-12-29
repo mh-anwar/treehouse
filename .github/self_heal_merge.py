@@ -58,6 +58,37 @@ def api(endpoint, **fields):
     return json.loads(subprocess.check_output(args, input=json.dumps(fields).encode() if fields else None))
 
 
+def strict_main(request):
+    # Effective rules for this branch are visible with metadata read. No admin token in the merge job.
+    rules = request("rules/branches/main?per_page=100")
+    if not isinstance(rules, list) or len(rules) >= 100:
+        return False
+    for rule in rules:
+        params = rule.get("parameters") or {}
+        if rule.get("type") == "required_status_checks" and params.get("strict_required_status_checks_policy") is True:
+            required = {c.get("context") for c in params.get("required_status_checks", [])}
+            if {"lint", "vm"} <= required:
+                return True
+    return False
+
+
+def current_run(request, run, number):
+    # Rerunning one run increments its attempt. Reopening a PR can create a second run with a different ID.
+    listing = request(f"actions/workflows/checks.yml/runs?event=pull_request&head_sha={run['head_sha']}&per_page=100")
+    rows = listing["workflow_runs"]
+    if listing["total_count"] != len(rows):
+        return False
+    found = False
+    for row in rows:
+        if row["id"] == run["id"]:
+            found = (row["run_attempt"] == run["run_attempt"] and row["conclusion"] == "success"
+                     and row["status"] == "completed")
+        elif not row.get("pull_requests") or any(p["number"] == number for p in row["pull_requests"]):
+            if row["run_number"] >= run["run_number"] or row["status"] != "completed":
+                return False
+    return found
+
+
 def merge(event, base, signer, request=api):
     run, repo = event["workflow_run"], event["repository"]
     if (run["event"] != "pull_request" or run["conclusion"] != "success" or not signer
@@ -88,6 +119,8 @@ def merge(event, base, signer, request=api):
     if (pr["state"] != "open" or pr["draft"] or pr["mergeable_state"] != "clean" or pr["commits"] != 1
             or pr["base"]["ref"] != "main" or pr["base"]["sha"] != base or pr["head"]["sha"] != head
             or (pr["head"].get("repo") or {}).get("id") != repo["id"]):
+        return False
+    if not strict_main(request) or not current_run(request, run, ref["number"]):
         return False
     # The API checks the head again under the merge lock. Branch protection enforces an up-to-date base.
     result = request(target + "/merge", sha=head, merge_method="merge")
