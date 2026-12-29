@@ -4,12 +4,15 @@ rules that follow sudo, and the wired-port netplan file. Stdlib only, no root, n
 
 import argparse
 import base64
+import contextlib
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -163,6 +166,41 @@ class ServeMeta(unittest.TestCase):
             box.cmd_serve(a)
         self.assertNotIn("--about \"one plain", str(cm.exception))
         self.assertIn("--safe-to-stop", str(cm.exception))
+
+    def test_adding_a_running_server_again_follows_the_new_command(self):
+        """`enable --now` leaves a running server as it is, so it said "started" and the old command went on."""
+        units, did, state = tempfile.mkdtemp(dir=TMP), [], ["inactive"]
+
+        def sctl(*args, capture=False):
+            if args[0] == "is-active":
+                return subprocess.CompletedProcess(args, 0, state[0] + "\n", "")
+            if args[0] in ("enable", "restart"):
+                did.append(" ".join(x for x in args if not x.endswith(".service")))
+                state[0] = "active"
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        def add(*cmd, about="Site", port="42005"):
+            did.clear()
+            out = io.StringIO()
+            a = argparse.Namespace(action="add", name="web", port=None, follow=False,
+                                   cmd=["--about", about, "--important", *(["--port", port] if port else []), "--", *cmd])
+            with mock.patch.object(box, "UNIT_DIR", units), mock.patch.object(box, "sctl", sctl), \
+                    mock.patch.object(box, "serve_workdir", lambda cwd, c: (TMP, "")), mock.patch.object(box, "ports", lambda: None), \
+                    contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as cm:
+                box.cmd_serve(a)
+            self.assertFalse(cm.exception.code)
+            return out.getvalue()
+        self.assertIn("started web on port 42005", add("sh", "-c", "one $PORT"))
+        self.assertEqual(did, ["enable --now"])
+        said = add("sh", "-c", "two $PORT", port=None)       # keeps its port without being told
+        self.assertIn("restarted web with its new settings on port 42005", said)
+        self.assertEqual(did, ["enable", "restart"])
+        said = add("sh", "-c", "two $PORT", about="Another sentence")
+        self.assertIn("wasn't restarted", said)
+        self.assertEqual(did, ["enable --now"])
+        self.assertIn("Another sentence", read(os.path.join(units, "sb-web.service")))
+        state[0] = "failed"
+        self.assertIn("started web", add("sh", "-c", "three"))
 
     def test_running_items_get_their_description(self):
         d = os.path.join(TMP, "h1", ".config", "systemd", "user")

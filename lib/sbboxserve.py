@@ -512,6 +512,16 @@ def broken_services():
     return out
 
 
+def unit_run_lines(u):
+    """The lines of a server's unit file that decide what runs: a running one needs a restart to follow them. None
+    without the file. Descriptions and restart rules count at once."""
+    try:
+        with open(os.path.join(UNIT_DIR, u)) as f:
+            return [ln for ln in f.read().splitlines() if ln.startswith(("WorkingDirectory=", "Environment=", "ExecCondition=", "ExecStart="))]
+    except OSError:
+        return None
+
+
 def cmd_serve(a):
     act = a.action
     if act == "ls":
@@ -553,7 +563,11 @@ def cmd_serve(a):
         if why:
             print(why, file=sys.stderr)
         r = ports()
-        port = o.port
+        port, before = o.port, unit_run_lines(u)
+        if before and port is None and (r or any("$PORT" in x or "${PORT}" in x for x in cmd)):
+            old = portal_unit_port(a.name)      # a changed server keeps its port: links to it go on working
+            if old.isdigit() and (not r or r[0] < int(old) < r[1]):
+                port = int(old)
         if not r and port is None and any("$PORT" in x or "${PORT}" in x for x in cmd):
             sys.exit("This account has no fixed port range, so there's no $PORT to give: pick a free port (`ss -ltn` "
                      f"lists the ones in use) and add it: box serve add {a.name} --port N ...")
@@ -572,12 +586,20 @@ def cmd_serve(a):
                     importance="important" if o.important or o.keep_running else "safe-to-stop",
                     hackathon="pause" if o.hackathon_pause and not o.keep_running else "")
         os.makedirs(UNIT_DIR, exist_ok=True)
+        ran = bool(before) and sctl("is-active", u, capture=True).stdout.strip() in ("active", "activating", "reloading")
         with open(os.path.join(UNIT_DIR, u), "w") as f:
             f.write(serve_unit_text(a.name, wd, port, cmd, meta))
         sctl("daemon-reload")
-        r2 = sctl("enable", "--now", u)
-        if r2.returncode == 0:
-            print(f"started {a.name}" + (f" on port {port} (also in $PORT)" if port else "")
+        changed = unit_run_lines(u) != before
+        r2 = serve_op("restart" if ran and changed else "start", u)     # start leaves a running one as it is
+        if r2.returncode and r2.stderr:
+            print(r2.stderr.strip()[-300:], file=sys.stderr)
+        if r2.returncode == 0 and ran and not changed:
+            print(f"{a.name} already runs exactly this" + (f" on port {port}" if port else "") + ", so it wasn't restarted; "
+                  f"its description is saved. To start it again: box serve restart {a.name}")
+        elif r2.returncode == 0:
+            print(("restarted" if ran else "started") + f" {a.name}" + (" with its new settings" if ran else "")
+                  + (f" on port {port} (also in $PORT)" if port else "")
                   + (". It's marked keep running: nothing stops it automatically" if meta["keep"] else "")
                   + f". logs: box serve logs {a.name}")
         else:
