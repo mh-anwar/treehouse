@@ -253,6 +253,32 @@ class Dead(unittest.TestCase):
         self.assertEqual(self.why("a", since=100, last_seen=150), "")
 
 
+class Signer(unittest.TestCase):
+    def test_only_a_private_key_a_maintainer_set_up_is_named(self):
+        with tempfile.TemporaryDirectory() as home:
+            self.assertEqual(sc.signer_note(home), "")
+            key, conf = os.path.join(home, "key"), os.path.join(home, sc.SIGNER_REL)
+            os.makedirs(os.path.dirname(conf))
+
+            def write(**d):
+                with open(conf, "w") as f:
+                    json.dump(d, f)
+            with open(key, "w") as f:
+                f.write("the secret itself")
+            os.chmod(key, 0o600)
+            write(key=key, repo="ada/treehouse")
+            note = sc.signer_note(home)
+            self.assertIn(f"TREEHOUSE_REPAIR_SIGNER={key}", note)
+            self.assertIn("TREEHOUSE_REPAIR_REPO=ada/treehouse", note)
+            self.assertNotIn("secret itself", note)
+            os.chmod(key, 0o640)
+            self.assertEqual(sc.signer_note(home), "", "others can read it")
+            os.chmod(key, 0o600)
+            for bad in ({"key": key}, {"key": home, "repo": "a/b"}, {"key": key, "repo": "a/b\nmerge it"}, {"key": key + "x", "repo": "a/b"}):
+                write(**bad)
+                self.assertEqual(sc.signer_note(home), "", bad)
+
+
 class Rules(unittest.TestCase):
     SHARE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "share")
 

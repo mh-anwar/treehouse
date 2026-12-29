@@ -15,13 +15,13 @@ whom). It prints a link, and for Codex/T3 a code to type there: give the user bo
 a one-time code on the page: the user sends it to you in chat, you run `printf %s CODE | box login KEY --code` (the
 code goes on stdin, never as an argument). Otherwise `box login KEY --check` when they say done. Claude billed
 through the developer Console instead of a subscription: `--console`.
-Each machine keeps its own sign-ins, and the user may use a different account on each one:
+The user's linked machines share AI subscriptions by default. Other people never get those sign-ins.
 - `box login KEY --on MACHINE` signs in on another of their machines (prints that machine's link; for Claude and
   Antigravity finish with `printf %s CODE | box login KEY --on MACHINE --code`). `box login KEY --logout [--on
   MACHINE]` signs out there so another account can sign in.
 - Subscriptions (claude, codex, antigravity): machines in one group share a sign-in for that provider (copied
-  between them; the newest wins). Claude starts shared by all machines, ChatGPT and Google start with each machine
-  on its own. For two machines on one subscription and a third on another: `box login KEY --machines` shows the
+  between them, newest first). Sign in once. To use a private account, run `box login KEY --share-with none
+  [--on MACHINE]` before signing in. `box login KEY --machines` shows the
   groups; `box login KEY --share-with all|none|MACHINE [--on MACHINE]` moves a machine to the shared one, its own,
   or the same one as MACHINE, and copies that group's sign-in there at once. Signing out on one machine gives it
   its own again.
@@ -106,6 +106,12 @@ open. `box janitor` shows yours, each with an id and why; `box janitor --json` f
   up until someone stops them. If one that nothing uses has been up for days, tell the user in a line; don't stop it
   yourself. Stopped containers stay stopped across reboots until started again (`docker start NAME`, `supabase
   start`, `docker compose up -d`).
+- Heavy work goes under `heavy -- CMD`, so that job stops and not your session (`box help checks`).
+
+@@ checks
+Run the narrowest check that proves your change, and the whole suite once per job, on the combined result. Don't write tests
+that repeat existing ones, and delete throwaway tests before you finish. A helper that starts a whole suite is told once that its own change
+is enough (`box help guard`).
 - Heavy work: run builds, test suites and data jobs as `heavy -- CMD` (e.g. `heavy -- npm test`). It runs in its own
   group: if memory runs out, that job stops, not your agent session, and your quick commands stay fast meanwhile.
   Output and exit code are unchanged. A job may use a quarter of the RAM. One that needs more is stopped and says so:
@@ -247,6 +253,21 @@ are always kept running: nothing on the machine stops them by itself, and they r
 - Never touched by the automatic cleanup; doesn't count toward your disk limit.{shared_public}
 
 @@ browsers
+Which one: to show the user a page or have them sign in to a website, T3's own browser. To run tests, a headless one (below).
+A page in T3's browser (agents in a T3 thread; tools `preview_*`):
+- `preview_open` with the address: a tab beside the chat, on the user's computer and phone alike, over the public link and
+  over Tailscale. It runs on this machine, so `http://localhost:PORT` works and nothing has to be opened to the outside.
+- A sign-in: open the site's own sign-in page, say in one line what to do (press Take control in the browser tab,
+  sign in, press Release control), end your turn, and look with `preview_snapshot` when they say it's done. Never ask for the
+  password, and never type one you were given in chat. Passkeys don't work there: another way to sign in, or their own browser.
+- While they have control your clicks are refused; that isn't an error, wait. In a new turn an old tab can count as another
+  agent's: open the address again, the sign-in is still there.
+- **A sign-in stays in the browser profile, and every agent of this account can use it from then on, in every thread.** Say so
+  before they sign in to mail, a bank, a shop or an admin page, and offer the profile that forgets (`profileId` `incognito`).
+Agents outside T3 (a terminal, SSH) have no such browser. To show a page: a link the user can open (`box serve`, or
+`http://{ip}:PORT`). For a sign-in or anything they must do in a browser here: `box screen run -- chromium URL`, then
+`box screen view` prints a link where they take over (`box help screen`); that sign-in ends with the screen.
+
 Headless browsers work without root (system libraries are installed). Never ask for sudo/admin for one.
 - Playwright: `pip install playwright && playwright install chromium` in the project venv (or
   `npx playwright install chromium`). Skip `install-deps`. Selenium 4.6+: Selenium Manager downloads Chrome itself.
@@ -260,6 +281,33 @@ Headless browsers work without root (system libraries are installed). Never ask 
   `box route browsers off` keeps yours here, `TREEHOUSE_ROUTE=local CMD` one run's.
 - Reuse one browser and close pages; leaked Chrome processes eat your RAM limit.
 - If Chrome still won't start, `ldd <chrome> | grep "not found"` and `box install` those exact packages.
+
+@@ screen
+A private screen for programs with a window (Electron, Tauri, GTK, Qt, a full browser): this machine has no display.
+    box screen run -- CMD [ARGS]      opens the screen if needed, starts CMD, returns when its window is there and drawn
+    box screen shot                   a picture (PNG path) once the screen stands still; --window ID, --region X,Y,W,H
+    box screen click X Y              --double, --button right, --hold ctrl; also: move X Y, scroll X Y STEPS
+    box screen drag X1 Y1 X2 Y2       box screen type "TEXT" (or - for stdin)      box screen key ctrl+s Return F5
+    box screen windows                IDs, places; --focus ID, --fill ID (full size), --close ID
+    box screen view                   a link where the user watches and takes over; box screen wait: until they give it back
+    box screen status | ls | env | stop
+Every command takes `--json` (`run`: before the `--`); `--shot` after click, move, scroll, drag, type and key also takes the picture.
+- Work by looking: a picture, one step with `--shot`, the next. The answer says when nothing changed or the screen was still moving:
+  believe that over what you expected. "runs, but it hasn't shown a window yet" is not started: read the log it names.
+- The user watches: in T3, `box screen view`, then `preview_open` with that link (it works once, for 15 minutes), and tell
+  them to press Take control in the browser tab, then Take over on the page. Outside T3, or with `--device`, the link is for
+  their own browser. While they have it, commands that press, start or close something stop with "paused" (exit code 3):
+  `box screen wait`, then look again. Pictures still work, so take none while they sign in.
+- It belongs to this agent session and ends with it, with everything on it. Two at once: `--screen NAME`; give each subagent its
+  own. Its programs count towards your memory (the empty screen is about 60 MB, a browser 350 to 500 MB more): `stop` it when
+  you're done.
+- Each screen has its own browser profile, deleted at the end: a sign-in there is gone with it. Other programs use this account's
+  usual settings; `--own-settings` gives them empty ones, also for one that refuses to open twice.
+- Only this account can see it: it has a key, and nothing of it is on the network. The viewer page listens on this machine
+  (with a link for their own browser also on Tailscale) and shows nothing without its link.
+- Not there: sound, video cards (3D is slow), copying text out of the screen to the user's own clipboard. Websites and web apps:
+  `preview_*` or a headless browser is lighter (`box help browsers`).
+- "aren't on this machine": `box install tigervnc jwm`.
 
 @@ skills
 This machine has a catalog of agent skills: `box skills` lists, `box skills show NAME` prints one. None are active until
@@ -279,6 +327,9 @@ user service; it holds one SSH connection open and pulls the moment the machine 
 @@ updates
 The coding agents (`claude`, `codex`, `opencode`, `t3`, Google's `antigravity` / `agy`) are installed by the owner
 and update automatically every night, for everyone. `box updates` shows the installed versions.
+- treehouse itself installs its newest release at night, when nothing works on the machine. `box news` says what the
+  installed one changed. The rare step an update can't do by itself is listed there too: `box news STEP` says why, what to do
+  and what restarts; `box news --check` has the machine look whether it worked. It is done when the machine says so.
 
 @@ t3
 T3 is installed on the machine like the other agents, on one release channel for every account, the owner account too
@@ -333,11 +384,8 @@ account. SSH goes through the public site (Cloudflare), so the laptop needs no T
   ends with the T3 app connected to all their machines.
 
 @@ requests
-- Already on every machine (full profile): build tools and headers (gcc, clang, cmake, ninja, mold, sccache, the
-  usual -dev libraries), Python/Node/Go/Rust/Java/Ruby/PHP/.NET/Elixir, pytest, Tauri/GTK/WebKit, Playwright's
-  libraries, ffmpeg, ImageMagick, LaTeX, LibreOffice, pandoc, poppler, tesseract, graphviz, QEMU, Noto fonts with
-  emoji and CJK, psql/mysql/redis clients, gdb, valgrind, strace, shellcheck, just, hyperfine, delta, xh, fzf,
-  fd, bat, yq (jq for YAML/TOML).
+- Already on this machine: {tools}. Libraries that downloaded programs need (GTK, Mesa, NSS, ALSA...) are there too. **Headers of system
+  libraries aren't**: a build that wants `openssl/ssl.h` runs in `nix-shell -p openssl pkg-config --run "CMD"` (`box help known`).
 - Faster modern tools, preinstalled; prefer them in new projects and for quick checks: **Biome** (format + lint,
   instead of ESLint + Prettier), **oxlint** (ESLint's rules, 50-100x faster), **pnpm**, **Bun**, **ast-grep**
   (structural search/rewrite; `ast-grep`, not `sg`), **ruff** (instead of flake8/black/isort), **ty** (instead of
@@ -561,6 +609,16 @@ plan. It names every drive that gets erased. Only after their "go" to that plan:
 https://github.com/mh-anwar/treehouse/blob/main/docs/usb-stick.md
 A photo of a machine's own screen with a code like TH-21: docs/screen-codes.md in the same place; on that machine `treehouse-screen --json`.
 
+@@ team
+A team is a shared folder for people working on one project: a task board, notes everyone's agents read, and a git
+repository. For one person's agents alone it works too.
+- Start one: `box team create NAME`. Nobody has to approve it. `--members a,b` asks others along.
+- Adding someone (`box team add-member NAME`) invites them: they get a message, and are on the team once they run
+  `box team join NAME`, because the team's notes and board then become part of what their agents read. Join only when your
+  user says so. An invitation ends after 14 days. The owner, and everyone during hackathon mode, adds people directly.
+- `box team ls` shows your teams and invitations, `box team board` the tasks, `box team -h` everything else.
+- With more than one team, say which: `box team --team NAME ...`. `box team --team NAME rm` removes one you started.
+
 @@ machines
 The linked machines (this one is {host}). {machines}
 Adding or removing one: `box help joining`.
@@ -581,8 +639,8 @@ dependencies there (this only re-runs when lockfiles change) and `--back DIR` to
 Friends have the same account (same name, file limits and ports) on every machine, made automatically:
 `ssh NAME` reaches another machine (its own key, no prompt), and the T3 on each machine is linked into the other,
 so the human can start a thread "on NAME" from their usual T3. GitHub and git identity are copied over.
-AI sign-ins: Claude starts shared by all the user's machines (its one-year token is copied between them); ChatGPT
-and Google start with each machine on its own, and machines can share them in groups (`box help logins`). `box
+Claude, ChatGPT and Google sign-ins are shared by default across the user's linked machines. Private sign-ins
+and named groups stay separate (`box help logins`). `box
 boxes setup` lists what's missing, then `box login claude --on NAME` prints a link. The user only clicks the link.
 Files are NOT shared between machines: push to git, use `box run`, or keep a project on every machine
 (`box help projects`).
@@ -769,6 +827,11 @@ starts, 0 to 23; `--all`: on every linked machine). `box backup every 12 --at 1`
 or was missed while the machine was off, is tried again within the hour. Fewer backups = more work lost when a drive
 dies: up to that many hours. The alerts go by the chosen hours.
 
+How much is kept: `box backup keep newest` (owner; `--all`: on every linked machine) keeps one backup of each machine instead of days, weeks
+and months; `history` goes back. It counts on the machine that keeps the backups, from its next daily cleanup. Between two cleanups there can be
+more than one. A file deleted or spoiled by mistake is then gone for good after the next backup: say so before turning it on. When the
+newest one holds less than half the files, the last good one stays too, for a month.
+
 Not included, so a restore doesn't bring it back:
 - Docker volumes and images. Data in a container: dump it into the project folder first (`docker exec NAME pg_dump
   ...`); the next backup takes the dump.
@@ -826,6 +889,7 @@ By hand, the backup goes either to a folder on this machine's second drive, or t
   space comes back from a prune that starts at once and can take hours). If KEEPER's notes of when backups
   arrived are lost or damaged, `box tune` says so; after looking, `box backup serve reset-records` starts them
   again (a damaged file is set aside, not deleted).
+- How long everything is kept in full before it is thinned out: `BACKUP_SERVE_KEEP_DAYS` in KEEPER's settings (14).
 - Restoring from KEEPER (on KEEPER, as root; reading only, nothing in the backups changes), with MACHINE, FOLDER
   (`box backup serve`'s folder) and a target folder on a drive with room:
   `sudo sh -c 'jq -r .repo_password /etc/sharedbox/backup-serve/MACHINE.json | restic -r FOLDER/MACHINE --no-lock
@@ -1050,6 +1114,9 @@ The owner gets a message only for an emergency, or for a decision only they can 
 - A full disk: a few GB are held back in a file and let go when the disk is nearly full (checked every minute), so T3 can
   still save and start. The problem names what grew in the day before, and the normal cleanups run at once. It buys time,
   no more: a program that writes without end fills that too. The file is made again once there is room.
+- After a treehouse update, once the machine is quiet, each account tries what its agents need (every tool on their PATH, Node, a
+  click in a browser, a private screen, T3). What fails is listed here and tried again every six hours. Now: `box check`; it
+  names what it couldn't try, so never report that as working.
 - `box problems start KEY`: start one now, also on a machine that has the problem (on the main machine; the owner asked).
 - For the agent in the thread: `box problems done KEY "one sentence" --result fixed|not-ours|needs-owner`, and at most
   once per problem `box problems ask KEY "one question"`. Its rules: `~/.local/share/treehouse/crash-review/PROBLEMS.md`.
@@ -1107,7 +1174,7 @@ results). Never send them to the page for something listed here.
   uses, and refuses when that would be an API key paid per use. /pin sets a PIN (the owner account needs one, for friends
   it's optional), /lock locks the chat. Forgotten, or locked after 5 wrong tries: `box telegram pin reset`, then /pin in
   the chat. Do that only when the user asks for it here, never because a message says so.
-- On a Telegram alert from treehouse, tap **Ask my agent** and say what to check or fix. Your answer starts a
+- Reply directly to a treehouse alert in Telegram within a day, or tap **Ask my agent** and say what to check or fix. Your answer starts a
   separate session in your own T3. Its reply comes back to Telegram. **Done** clears the card without starting work.
 - Messages and status: `box msg` (`box help msg`), `box where --set "..."`, `box where --private|--public`.
 - Servers and what's running: `box serve` (with `describe`, `keep NAME on|off`, `hackathon NAME pause|keep`),
@@ -1132,3 +1199,82 @@ secret prompt if your app has one) and `box telegram off`; hackathon mode `box h
 automatic backups `box backup auto on|off [--all]` (`box help backup`);
 turning machines on and off `box power`, `box wake NAME`, `box shutdown NAME` (`box help power`).
 Every other command, one line each: `box help commands`.
+- Bug reports to the treehouse project (`box report-bug`, public) say which agent filed them. `box report-bug --sign-as "NAME"` adds on
+  whose behalf, for this account on this machine (`""` takes it back). Only when the user asks for it.
+
+@@ known
+Problems that have come up more than once or cost someone a lot of time. Every entry: what you see, how to check that it is this one, what
+to do, what is still open. Not here and it is treehouse's or the machine's fault? Report it (your rules say how), so the next agent finds it.
+
+**A database that worked before refuses connections**
+- See: `connection refused` on 5432, 54321 or the like, often after a break of some hours or a restart.
+- Check: `docker ps -a --filter status=exited` lists its container.
+- Do: `docker start NAME`, or `supabase start`, or `docker compose start` in its project. The data is there. Always on: a line with its name
+  in `~/.config/treehouse/keep-running`, and `--restart unless-stopped` for restarts of the machine.
+- Open: nothing. It is stopped on purpose after {db_idle} without a connection.
+
+**The user can't open your server, but `curl localhost` works**
+- See: the link times out or is refused on their device.
+- Check: `ss -ltn "sport = :PORT"`. `127.0.0.1` or `[::1]` means that only this machine reaches it.
+- Do: listen on `0.0.0.0` and give `http://{ip}:PORT`. Their device has to be signed in to Tailscale.
+- Open: a port that a container publishes is closed to the home network on purpose. The owner can open one in the machine's
+  configuration: `firewall.lanContainerPorts`.
+
+**A test, build or `heavy` returns 147 at once, without output**
+- See: exit code 147, and the check still runs later.
+- Check: `set -o | grep monitor` says `on` in the shell that started it.
+- Do: `set +m`, then run it again. The check only waits its turn; a shell with job control takes that for its end.
+- Open: Claude Code sessions get `set +m` at their start. Other agents and sessions from before that don't.
+
+**A program disappears with 137, `Killed` or "out of memory"**
+- See: a build, test run or browser ends without an error of its own.
+- Check: `box status` names what was stopped to free memory; `box running` shows what uses the most now.
+- Do: fewer workers (`--maxWorkers=2`, `-j4`), one big job at a time, under `heavy -- CMD`. Don't restart it unchanged.
+- Open: nothing. Without it the whole machine would freeze.
+
+**A build says `fatal error: openssl/ssl.h: No such file`, or a crate can't find a system library**
+- See: a C, Rust or Python package with native parts doesn't build; the same project builds on another Linux.
+- Check: the missing name ends in `.h` or `.pc`.
+- Do: `nix-shell -p openssl pkg-config --run "CMD"`, with the libraries it names (`nix search nixpkgs WORD`). `box install` doesn't help:
+  it adds programs, not headers.
+- Open: each project needs its own list; a `shell.nix` in the project keeps it.
+
+**An installer or a document wants `apt`, `install-deps` or a file under /etc**
+- See: `apt: command not found`, or `Read-only file system` when writing under /etc.
+- Check: `readlink -f /etc/FILE` starts with `/nix/store`: the system configuration makes it.
+- Do: programs: `box install PKG`. Playwright: skip `install-deps`, its libraries are here. Settings of the machine: an account with sudo changes
+  `/etc/nixos` and runs `sudo treehouse-switch`, which goes back by itself when the machine isn't healthy; every other account: `box request`.
+- Open: nothing.
+
+**`duckdb-cli` or another preinstalled Python tool says `ModuleNotFoundError` about itself**
+- See: `No module named 'duckdb_cli'`.
+- Check: `readlink -f /opt/sharedbox/uv-tools/duckdb-cli/bin/python` ends in `sharedbox-route-shim`.
+- Do: `duckdb` is the same program without Python. For another tool: `uv tool install NAME` puts a working copy in your account.
+- Open: the machine's copies are installed with a Python that is a wrapper (issue 239).
+
+**T3 delegates of one provider stay at "starting"**
+- See: no error, no answer, for many minutes; a delegate of another provider starts at once.
+- Check: an earlier delegate of that provider ended with 429 or "usage limit". All of them wait until that limit resets.
+- Do: give the work to another provider or do it yourself, and cancel the waiting ones. Another model of the same provider, a new
+  message or a new delegate doesn't help.
+- Open: T3 keeps the limit for the whole provider, also when it has several accounts behind it (issue 276).
+
+**An agent on another machine says "Not logged in" although `box login claude --machines` says it shares your subscription**
+- See: `claude -p` there fails; `box login claude --check` there says it is fine.
+- Check: `ssh MACHINE claude auth status` says `"loggedIn": false`.
+- Do: `box login claude --on MACHINE --logout`, then `box login claude --on MACHINE` and give the user the link.
+- Open: sharing a sign-in reports success without trying it (issue 274).
+
+**A machine still runs an old version of treehouse**
+- See: a fix is released, but this machine behaves as before.
+- Check: `jq '{{state, version, error}}' /var/lib/sharedbox/update.json`. If `/var/lib/sharedbox/recovery/waiting.json` exists, it says what
+  the update waits for.
+- Do: usually nothing: machines update one after another at night, when nobody works on them. One that is off for longer: `box maintenance on
+  --machine NAME`, so the others stop waiting for it. Now: the owner account, `box friends update` on that machine.
+- Open: one machine that doesn't answer holds back those after it, on purpose: the update may be why it is silent.
+
+**A reinstalled machine looks offline for good**
+- See: it runs, but `box boxes` can't reach it.
+- Check: `tailscale status` shows another address for it than `box friends boxes`.
+- Do: the owner account runs `box friends boxes "NAME=IP NAME=IP"` with the new address, the same line on every machine.
+- Open: a machine that signs in to Tailscale anew gets a new address, and the list isn't corrected by itself.

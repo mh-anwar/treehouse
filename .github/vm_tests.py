@@ -39,6 +39,7 @@ TESTS = {
                    "systemd/sharedbox-join.*", "systemd/sharedbox-fed.*", *FED],
     "vm-standby": ["nix/tests/standby.nix", "lib/sbcopysetup.py", "lib/sbt3snapshot.py", "lib/sbt3standby.py", "lib/sbt3refresh.py", "lib/sbboxsuccessor.py"],
     "vm-workspaces": ["nix/tests/workspaces.nix", "lib/sbworkspace.py", "lib/sbmulti.py"],
+    "vm-screen": ["nix/tests/screen.nix", "lib/sbscreen*.py", "lib/sbagentcheck.py"],
     "vm-container-ports": ["nix/tests/vm.nix", "nix/parts/firewall.nix", "nix/parts/devbox.nix", "nix/rootless-docker.sh"],
 }
 EVALUATED = ["nix/*", "flake.*", "install.sh"]

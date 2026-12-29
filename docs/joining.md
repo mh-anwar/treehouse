@@ -97,7 +97,7 @@ offline, and it needs no cryptography that Python's standard library doesn't hav
 
 | Who, with what | What happens |
 |---|---|
-| A tailnet device that takes the planned name or address | Nothing: without the code's proof every request gets the same "not accepted". While no code is waiting, `/api/peer/join` is a 404. |
+| A tailnet device that takes the planned name or address | Nothing: without the code's proof every request gets the same "not accepted". `/api/peer/join` is a 404 unless a code was made in the last days: it goes on answering for a while after a code was used, so a second computer with the same code is noticed. |
 | Guessing codes, or keeping the door busy | 95 bits. 60 requests in 10 minutes and one at a time per address, 3 at once in all reach root, and only complete ones (10 seconds for the body). Wrong tries are counted and shown. They don't end the code: then anyone could stop a join. |
 | Asking which names are expected | An unknown name and a wrong code get the same answer. |
 | A recorded request, sent again | The address in it must be the sender's, so it fails from anywhere else. From the same address it changes nothing. |

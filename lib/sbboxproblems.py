@@ -145,7 +145,8 @@ def problem_start(req):
     got = crash_t3("thread", "show", old["thread"], "--json") if old else {}
     th = got.get("thread") if isinstance(got, dict) else None
     tid = old["thread"] if isinstance(th, dict) and not archived(th) else ""
-    msg = sbproblems.prompt(p, folder(key), os.path.join(HOME, sbcrash.RULES_REL, sbproblems.RULES), src, bool(tid))
+    msg = sbproblems.prompt(p, folder(key), os.path.join(HOME, sbcrash.RULES_REL, sbproblems.RULES), src, bool(tid)) \
+        + sbcrash.signer_note(HOME)
     if tid:
         got = crash_t3("thread", "send", tid, msg, "--json")
     else:

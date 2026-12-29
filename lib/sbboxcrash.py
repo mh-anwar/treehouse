@@ -239,7 +239,7 @@ def crash_tick(now=None):
     import sblinkfix
     rules = "T3-LINKS.md" if crash_incidents(home)[key].get("mode") == sblinkfix.MODE else "RULES.md"
     msg = (sblinkfix.prompt if rules == "T3-LINKS.md" else sbcrash.prompt)(
-        os.path.join(home, key), src, os.path.join(HOME, sbcrash.RULES_REL, rules))
+        os.path.join(home, key), src, os.path.join(HOME, sbcrash.RULES_REL, rules)) + sbcrash.signer_note(HOME)
     tid = crash_thread(state, src)
     if tid:
         got = crash_t3("thread", "send", tid, msg, "--json")

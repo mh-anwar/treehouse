@@ -91,6 +91,10 @@ in
       earlySsh = 2222; rescue = true;
     };
     assert !sample.config.systemd.targets.sleep.enable && sample.config.services.logind.settings.Login.HandleLidSwitch == "ignore";
+    # what the checks of update steps read: a choice of the configuration, one it never made, and no value for a list
+    assert let o = builtins.fromJSON sample.config.environment.etc."treehouse/options.json".text; in
+      o."network.wifi" == { set = true; value = true; } && o."backupMirror" == { set = false; value = null; }
+      && o.ownerKeys == { set = true; };
     sample.config.system.build.toplevel;
   eval-converted-bios = convertedBios.config.system.build.toplevel;
   eval-converted-uefi = assert convertedUefi.config.systemd.services ? treehouse-efi-fallback;
@@ -107,4 +111,5 @@ in
   vm-workspaces = import ./workspaces.nix { inherit self pkgs lib; };
   vm-full-disk = import ./full-disk.nix { inherit self pkgs lib; };
   vm-drives = import ./drives.nix { inherit self pkgs lib; };
+  vm-screen = import ./screen.nix { inherit self pkgs lib; };
 } // vm // import ./browsers.nix { inherit self pkgs lib; } // import ./converted.nix { inherit self pkgs lib nixpkgs; }

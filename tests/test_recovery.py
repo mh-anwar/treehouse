@@ -696,6 +696,48 @@ class AlertReallySends(unittest.TestCase):
         self.assertEqual(len(sent), 1)
 
 
+class AlertHandover(unittest.TestCase):
+    """An alert handed to the main machine must not open another agent thread from this machine's owner tick."""
+
+    def test_agent_alert_marks_the_stored_alert_as_handed_over(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, recovery.safe_id("agent-down:oakbox:1") + ".json")
+            with open(path, "w") as f:
+                json.dump({"id": "agent-down:oakbox:1", "kind": "agent-down", "title": "oakbox is down",
+                           "forwarding_until": 4_000_000_000}, f)
+            asked = []
+            with mock.patch.object(recovery, "ALERTS", d), \
+                    mock.patch.object(recovery, "me", lambda cfg: "oakbox"), \
+                    mock.patch.object(recovery, "main_machine", lambda cfg: "birchbox"), \
+                    mock.patch.object(recovery, "log", lambda *a, **k: None), \
+                    mock.patch.object(recovery, "ask", lambda cfg, peer, op, args=None, timeout=20:
+                                      asked.append((peer, op)) or {"ok": True}):
+                where = recovery.agent_alert({}, {"id": "agent-down:oakbox:1", "kind": "agent-down",
+                                                  "title": "oakbox is down", "about": "oakbox"})
+            self.assertEqual(where, ["agent:birchbox"])
+            self.assertEqual(asked, [("birchbox", "alert")])
+            with open(path) as f:
+                got = json.load(f)
+            self.assertEqual(got["handed_over"], "birchbox")
+            self.assertEqual(got["kind"], "agent-down")
+
+    def test_machine_trouble_skips_handed_over_alerts(self):
+        box = sbtestenv.load_box()
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "handed.json"), "w") as f:
+                json.dump({"id": "agent-down:oakbox:1", "ts": 1_800_000_000, "kind": "agent-down",
+                           "about": "oakbox", "handed_over": "birchbox"}, f)
+            calls = []
+            with mock.patch.object(box, "TROUBLE_ALERTS", d), \
+                    mock.patch.object(box, "is_t3_owner", lambda: True), \
+                    mock.patch.object(box, "crash_source", lambda: "/src"), \
+                    mock.patch.object(box, "trouble_state_path", lambda: os.path.join(d, "state.json")), \
+                    mock.patch.object(box, "crash_t3", lambda *a, **k: calls.append(a) or []):
+                out = box.machine_trouble(now=1_800_000_100)
+        self.assertEqual(out, {"ok": True, "sent": 0})
+        self.assertEqual(calls, [("thread", "list", "--project", "/src", "--json")])
+
+
 class Wiring(unittest.TestCase):
     def setUp(self):
         import sbdistro

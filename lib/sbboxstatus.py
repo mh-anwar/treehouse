@@ -124,6 +124,13 @@ def advice(g):
         out.append("Your `box serve` service(s) " + ", ".join(f"{x['name']} (folder {x['dir']})" for x in gone)
                    + " can't start: the folder is gone. If one is still needed, `box serve rm NAME`, then `box serve "
                      "add` it again from a lasting folder; tell the user in a line.")
+    try:
+        from sbboxnews import step_line
+        step = step_line()
+    except Exception:  # noqa: BLE001 - session start must never fail over this
+        step = ""
+    if step:
+        out.append(step)
     down = [s_["name"] for s_ in (g.get("janitor") or {}).get("services", [])
             if s_.get("state") == "failed" and s_["name"] not in {x["name"] for x in gone}]
     if down:
@@ -314,6 +321,10 @@ def cmd_backup(a):
                      + ", ".join(map(str, sb.BACKUP_EVERY)) + "; --at: the hour one of them starts, 0 to 23; "
                      "--all: on every linked machine too)")
         req = {"action": "backup", "op": "every", "hours": int(arg), "at": a.at, "all": a.all}
+    elif op == "keep":
+        if arg not in ("newest", "history"):
+            sys.exit("usage: box backup keep newest|history [--all]   (newest: one backup of each machine; --all: on every linked machine too)")
+        req = {"action": "backup", "op": "keep", "what": arg, "all": a.all}
     elif op == "serve" and arg == "off":
         req = {"action": "backup", "op": "serve-off"}
     elif op == "serve" and arg == "reset-records":
@@ -347,7 +358,7 @@ def cmd_backup(a):
     else:
         sys.exit("usage: box backup [status|auto on|off [--all]|every HOURS [--at HOUR] [--all]|serve [off]|allow MACHINE|deny MACHINE|forget MACHINE ID...|"
                  "to MACHINE]")
-    res = admin_request(req, 600 if op in ("auto", "every", "serve", "to", "allow", "forget") else 180, wipe=op == "key")
+    res = admin_request(req, 600 if op in ("auto", "every", "keep", "serve", "to", "allow", "forget") else 180, wipe=op == "key")
     if not res.get("ok"):
         sys.exit(res.get("error", "that didn't work"))
     if op == "key":

@@ -68,6 +68,7 @@ KINDS = (
     (r"a spare Wi-Fi adapter is down: ", "spare-wifi", "a spare Wi-Fi adapter doesn't connect any more", True),
     (r"failed service: ", "unit", "a service of the machine failed", False),
     (r"a regular job has stopped: ", "job", "a regular job stopped running", False),
+    (r"agents can't use ", "agent-view", "something agents need doesn't work", False),
     (r"coding agent", "tools", "the coding agents don't update", False),
     (r"security hole being exploited", "exploited", "an installed tool has a security hole being used right now", False),
     (r"critical security holes in installed tools", "holes", "installed tools have known security holes", False),
@@ -88,7 +89,7 @@ KINDS = (
 SERVER = re.compile(r"(\S+)'s `box serve` service (\S+) is down")
 LABELS = {k: words for _, k, words, _ in KINDS} | {
     "server": "one of your servers keeps failing", "note": "agents keep running into the same thing",
-    "break-in": "signs that someone broke in", "security": "a security check found something", "health": "a health check failed"}
+    "update-step": "an update needs a step that no program can make", "break-in": "signs that someone broke in", "security": "a security check found something", "health": "a health check failed"}
 URGENT = ("break-in", "disk-errors", "disk-health", "disk-full", "backups", "backup-test", "exploited", "cloudflare",
           "domain", "t3-lost", "public-site")   # first in line, at once
 PERSON = ("sign-in-ends", "signed-out")   # only a person can do it (a click in their own account): no agent, they are asked
@@ -175,6 +176,8 @@ def classify(message, machine, owner, names=()):
         about = ""
         if kind == "disk-health":
             about = message.split()[1]
+        elif kind == "agent-view":     # what it is, whichever accounts and whatever the error says today
+            about = message.partition(" (as ")[0]
         elif kind in ("services", "exploited", "holes", "unit", "job"):
             about = " ".join(sorted(words(message, names)))
         elif kind in ("sign-in-ends", "drive-missing", "drive-full", "drive-trouble"):

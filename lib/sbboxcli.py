@@ -19,7 +19,8 @@ from sbboxskills import cmd_skills_repo
 from sbboxfed import cmd_fed_user
 from sbboxcrash import cmd_crash, cmd_machine_trouble
 from sbboxproblems import cmd_problems
-from sbboxt3tick import cmd_busy, cmd_t3_tick
+from sbboxnews import cmd_news
+from sbboxt3tick import cmd_agent_check, cmd_busy, cmd_t3_tick
 from sbboxstatus import cmd_backup, cmd_hackathon, cmd_reboot, cmd_status, cmd_swarm
 from sbboxrules import (
     MAIN_COMMANDS, cmd_help, cmd_init_home, cmd_limits, cmd_rules, cmd_rules_export, cmd_rules_import,
@@ -118,9 +119,9 @@ def build_parser():
     x.set_defaults(fn=cmd_hackathon)
     x = s.add_parser("backup", help="this machine's backup: where it goes, how often, the last one, the last "
                      "test restore; (owner) auto on|off, every HOURS, serve, allow MACHINE, to MACHINE (box help backup)")
-    x.add_argument("op", nargs="?", choices=["status", "auto", "every", "serve", "allow", "deny", "forget", "key", "to"])
+    x.add_argument("op", nargs="?", choices=["status", "auto", "every", "keep", "serve", "allow", "deny", "forget", "key", "to"])
     x.add_argument("arg", nargs="?", help="a machine's name (`on`/`off` after auto, the hours after every, `off`/`reset-records` after serve)")
-    x.add_argument("--all", action="store_true", help="auto, every: on every linked machine too")
+    x.add_argument("--all", action="store_true", help="auto, every, keep: on every linked machine too")
     x.add_argument("--at", type=int, help="every: the hour of the day one of them starts (0 to 23, local time)")
     x.add_argument("ids", nargs="*", help="forget: the snapshot IDs")
     x.add_argument("--dir", help="serve: the folder, on this machine's second drive, for other machines' backups")
@@ -210,8 +211,9 @@ def build_parser():
     x.add_argument("--kind", "-k", default="other", choices=sb.ISSUE_KINDS)
     x.add_argument("text", nargs="+"); x.set_defaults(fn=cmd_issue)
     x = s.add_parser("report-bug", help="a bug in treehouse itself: a public report to the treehouse project (names and keys removed)")
-    x.add_argument("text", nargs="+")
+    x.add_argument("text", nargs="*")
     x.add_argument("--log"); x.add_argument("--title")
+    x.add_argument("--sign-as", metavar="NAME", help="from now on: say on whose behalf reports are filed (public)")
     x.add_argument("--dry-run", action="store_true"); x.add_argument("--send", action="store_true")
     x.set_defaults(fn=cmd_report_bug)
     x = s.add_parser("issues", help="what this account's agents noted with box issue")
@@ -304,6 +306,10 @@ def build_parser():
                                    "PROVIDER MODEL|default, on, off, test")
     x.add_argument("op", nargs="?", default="list", choices=["list", "agent", "on", "off", "test", "rules"])
     x.add_argument("args", nargs="*"); x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_crash)
+    x = s.add_parser("news", help="what the installed version changed, and the steps an update still needs: [STEP] says how")
+    x.add_argument("step", nargs="?", help="a step's name, or the code of its problem")
+    x.add_argument("--check", action="store_true", help="have the machine look again now whether each step is done")
+    x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_news)
     x = s.add_parser("problems", help="(owner) problems on the machines and the agent threads fixing them: list, on, off, "
                                       "start KEY, done KEY, ask KEY, standby [NAME|off]")
     x.add_argument("op", nargs="?", default="list", choices=["list", "on", "off", "start", "done", "ask", "standby"])
@@ -350,8 +356,8 @@ def build_parser():
     x.add_argument("--check", action="store_true", help="has it finished?")
     x.add_argument("--console", action="store_true", help="claude: an Anthropic Console (API billing) account")
     x.add_argument("--other-boxes", action="store_true", help="codex/t3connect: log in on your other machines too")
-    x.add_argument("--on", metavar="MACHINE", help="claude/codex/antigravity: sign in on that machine only (its own "
-                                                   "account; Claude then stops copying between machines there)")
+    x.add_argument("--on", metavar="MACHINE", help="claude/codex/antigravity: start or check sign-in there, "
+                                                   "keeping its subscription group (shared by default)")
     x.add_argument("--logout", action="store_true", help="claude/codex/antigravity: sign out here (or --on MACHINE), "
                                                          "to sign in with a different account")
     x.add_argument("--share-with", metavar="all|none|MACHINE",
@@ -378,6 +384,10 @@ def build_parser():
     s.add_parser("_busy").set_defaults(fn=cmd_busy)
     s.add_parser("_t3-guard").set_defaults(fn=cmd_t3_guard)
     s.add_parser("_t3-tick").set_defaults(fn=cmd_t3_tick)
+    s.add_parser("_agent-check").set_defaults(fn=cmd_agent_check, json=True, quiet=True)  # the janitor, after an update
+    x = s.add_parser("check", help="try what agents need, as this account: every tool, Node, a browser with a click, T3, a "
+                                   "private screen (box help problems)")
+    x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_agent_check, quiet=False)
     s.add_parser("_machine-trouble").set_defaults(fn=cmd_machine_trouble)  # root, right after a recovery alert  # the janitor tick, as each account: versions, sleep
     s.add_parser("_sync-rules").set_defaults(fn=cmd_sync_rules)
     s.add_parser("_auto-issues").set_defaults(fn=lambda a: auto_issues())  # silent; for agent hooks
@@ -385,6 +395,8 @@ def build_parser():
     sbmsg.add_parsers(s, sb, CFG, ME.pw_name, HOME, lambda req, wait=30: shared_request(req, wait))
     import sbwhere  # noqa: E402
     sbwhere.add_parsers(s, sb, CFG, ME.pw_name, lambda req: shared_request(req, 30))
+    import sbscreen  # noqa: E402
+    sbscreen.add_parsers(s, sb, CFG, HOME)
     # ---- multi-box (lib/sbmulti.py): `box boxes`, `box run --anywhere` ----
     import sbmulti  # noqa: E402
     sbmulti.add_parsers(s, sb, CFG, ME.pw_name, HOME, os.path.abspath(sys.argv[0]), main_fn=machines_main,

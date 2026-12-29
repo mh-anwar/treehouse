@@ -12,8 +12,8 @@ import time
 
 import sbcommon as sb
 from sbboxcore import (
-    CFG, FED_KEY, FED_STATE, HOME, ME, T3_UNIT, fed_nudge, fed_peers, fed_read, fed_remote_json, fed_ssh, me_box,
-    sctl, user_env)
+    CFG, FED_KEY, FED_STATE, HOME, ME, T3_UNIT, fed_nudge, fed_peers, fed_read, fed_remote_json, fed_send, fed_send_json,
+    fed_ssh, me_box, sctl, user_env)
 from sbboxagents import gh_ok, git_ident
 from sbboxt3 import t3_env, t3_error_line, t3_ports, t3_running_version, t3_up
 from sbboxskills import skills_repo_conf, skills_repo_push
@@ -40,12 +40,12 @@ def fed_link_peer(peer, ip, home, notes, me="", force=False):
         return out
     out["ssh"] = True
     if home and gh_ok():  # a GitHub OAuth token doesn't rotate: the same one works on both machines
-        st = fed_remote_json(peer, "box _portal status", timeout=60)
-        if not (st.get("logins") or {}).get("gh", {}).get("ok"):
+        st = fed_send_json(peer, "box _portal status", timeout=60)
+        if st.get("logins") and not st["logins"].get("gh", {}).get("ok"):
             tok = subprocess.run(["gh", "auth", "token"], capture_output=True, text=True, timeout=20).stdout.strip()
             if tok:
-                r = fed_ssh(peer, "gh auth login --hostname github.com --git-protocol https --with-token && "
-                                  "gh auth setup-git", input_text=tok + "\n", timeout=60)
+                r = fed_send(peer, "gh auth login --hostname github.com --git-protocol https --with-token && "
+                                   "gh auth setup-git", input_text=tok + "\n", timeout=60)
                 out["gh"] = r.returncode == 0
                 if r.returncode == 0:
                     notes.append(f"GitHub login copied to {peer}")
@@ -253,7 +253,7 @@ def fed_peer_note(peer, key, ok):
 def portal_peer_login(key, check=False, box=None):
     """Start (or check) a login on each of this person's other machines, or only on `box`. Each machine answers with its
     own sign-in link and code, or done. [{"box", "done", "url", "code", "paste", "error"}]
-    A targeted Claude sign-in is private."""
+    Choosing where to open a sign-in doesn't change the subscription group."""
     peers = sorted(fed_peers())
     if box:
         if box not in peers:
@@ -262,9 +262,8 @@ def portal_peer_login(key, check=False, box=None):
         peers = [box]
     out = []
     for peer in peers:
-        local = " local" if key == "claude" and box and not check else ""
-        cmd = f"box _portal {'login-check' if check else 'login-start'} {shlex.quote(key)}{local}"
-        r = fed_remote_json(peer, cmd, timeout=90)
+        cmd = f"box _portal {'login-check' if check else 'login-start'} {shlex.quote(key)}"
+        r = fed_send_json(peer, cmd, timeout=90)
         row = {"box": peer, "done": bool(r.get("done"))}
         if r.get("done"):
             fed_peer_note(peer, key, True)
@@ -285,7 +284,7 @@ def portal_peer_code(key, box, code):
     """The code a Claude / Google sign-in page showed, for a login started on another machine."""
     if box not in fed_peers():
         return {"ok": False, "error": f"{box} isn't connected to this machine yet."}
-    r = fed_remote_json(box, f"box _portal login-code {shlex.quote(key)}", (code or "").strip()[:1000], timeout=90)
+    r = fed_send_json(box, f"box _portal login-code {shlex.quote(key)}", (code or "").strip()[:1000], timeout=90)
     if r.get("done") or (r.get("ok") and r.get("done") is not False and not r.get("error")):
         fed_peer_note(box, key, True)
         return {"ok": True, "done": True, "message": f"Signed in on {box}."}
@@ -295,7 +294,7 @@ def portal_peer_code(key, box, code):
 def portal_peer_logout(key, box):
     if box not in fed_peers():
         return {"ok": False, "error": f"{box} isn't connected to this machine yet."}
-    r = fed_remote_json(box, f"box _portal logout {shlex.quote(key)}", timeout=60)
+    r = fed_send_json(box, f"box _portal logout {shlex.quote(key)}", timeout=60)
     if r.get("ok"):
         fed_peer_note(box, key, False)
         st = sb.read_json(FED_STATE, {}) or {}

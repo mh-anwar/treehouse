@@ -18,6 +18,10 @@ signature and tests before merging. A merge makes no release and changes no runn
    `ssh-ed25519` and the base64 value separated by one space. Omit the comment. Keep the private key out of GitHub.
    Give the repair agent the path to its signing key in `TREEHOUSE_REPAIR_SIGNER` and the exact repository name
    in `TREEHOUSE_REPAIR_REPO` (for example `ada/treehouse`). Other accounts need no setup.
+   For the threads treehouse starts itself (`box problems`, `box crash`), put both in `~/.config/treehouse/repair-signer.json` of the
+   account they run in: `{"key": "/path/to/key", "repo": "ada/treehouse"}`. The key file belongs to that account, mode 0600. Every
+   process of that account can then sign, so do this only where the account's own GitHub sign-in can already merge there; an
+   isolated account is stricter.
 4. To turn this off, remove the variable and cancel any running **Merge signed repairs** jobs. To rotate the key,
    replace the public value and restart the isolated agent with the matching signer. A changed key requires a new
    signature for pending fixes.
@@ -49,8 +53,8 @@ The title, label, user name and trailers alone grant no authority. Changes to Gi
 or top-level agent instructions always stay for a maintainer.
 
 Only the latest successful attempt of `checks.yml` on the exact head and base counts. The lint job includes unit
-tests and the end-to-end gate check. When the trusted test selector requires virtual machines, that job must pass
-too. A draft, fork, review hold, outdated base, missing evidence or failed verification leaves the request open.
+tests and the end-to-end gate check. When the trusted test selector requires virtual machines, exactly
+those jobs and their summary `vm` must pass too. A draft, fork, review hold, outdated base, missing evidence or failed verification leaves the request open.
 The merge request pins the verified head. If a job failed or GitHub hadn't computed mergeability yet, rerun all
 checks on the ready pull request after resolving the cause.
 

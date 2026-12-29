@@ -384,12 +384,14 @@ def cmd_run(a, cfg=None, run=subprocess.run, now=None):
     elif a.prune or time.localtime(now).tm_hour == 5 or (
             5 not in sb.backup_hours(cfg) and now - float(st.get("pruned") or 0) > 20 * 3600):
         run([restic, "unlock"], env=env, capture_output=True, text=True)   # see UNLOCK
-        p = run([restic, "forget", *RETRY_LOCK, "--tag", "hourly", *KEEP, "--prune", "--quiet"], env=env,
-                capture_output=True, text=True)
-        if p.returncode == 0:
+        old, why = own_old(restic, env, run) if keeps_newest(cfg) else ([], "")
+        what = ["--tag", "hourly", *KEEP] if not keeps_newest(cfg) else old
+        p = None if why or not what else run([restic, "forget", *RETRY_LOCK, *what, "--prune", "--quiet"], env=env,
+                                             capture_output=True, text=True)
+        if not why and (p is None or p.returncode == 0):
             st.update(pruned=int(now), prune_error="", prune_failing=0)
         else:
-            why = scrub(p.stderr, env).strip()[-200:] or f"restic forget failed ({p.returncode})"
+            why = why or scrub(p.stderr, env).strip()[-200:] or f"restic forget failed ({p.returncode})"
             if not st.get("prune_error"):
                 sb.log_event("backup_prune_failed", None, why=why)
             st.update(prune_error=why, prune_failing=int(st.get("prune_failing") or now))
@@ -1087,6 +1089,7 @@ def serve_allow(name, run=subprocess.run):
     repo = os.path.join(d, name)
     if rec:
         rec["allowed"] = True
+        rec.pop("left", None)
         write_secret_json(path, rec)
         serve_apply(run)
         return {"ok": True, "message": f"{name} may send its backups here again, into {repo}."}
@@ -1122,11 +1125,13 @@ def serve_allow(name, run=subprocess.run):
 
 
 def serve_deny(name, run=subprocess.run, new_password=False):
-    """new_password: the machine was removed; should another one get its name, the old one's password opens nothing."""
+    """new_password: the machine was removed; should another one get its name, the old one's password opens nothing.
+    "left" tells that apart from a machine the owner said no to: a new one of that name may send backups again."""
     path = os.path.join(SERVE_ETC, f"{name}.json")
     rec = read_secret_json(path) if NAME_RE.fullmatch(name or "") else {}
     if not rec:
         raise ValueError(f"{name} doesn't send backups here")
+    rec["left"] = bool(new_password and (rec.get("allowed") or rec.get("left")))
     rec["allowed"] = False
     if new_password:
         rec["password"] = secrets.token_urlsafe(32)
@@ -1370,10 +1375,54 @@ def judge(snaps, mine, since=None):
     return trusted, odd
 
 
-def plan_forget(trusted, now, days):
+SHRUNK_DAYS = 30
+
+
+def keeps_newest(cfg=None):
+    """BACKUP_KEEP=newest: one backup of each machine instead of a history. Anything else is the history, also a typo."""
+    cfg = sb.load_config(sb.CONF_PATH) if cfg is None else cfg
+    return str(cfg.get("BACKUP_KEEP") or "").strip().lower() == "newest"
+
+
+def newest_only(group):
+    """The IDs to keep of one machine's snapshots, newest first ([{"id", "claimed", "summary"}]): the newest. When it holds less than
+    half the files of an earlier one, the latest good one too, for a month: an emptied or broken machine must not replace its
+    only backup."""
+    def files(s):
+        n = (s.get("summary") or {}).get("total_files_processed") if isinstance(s.get("summary"), dict) else None
+        return n if isinstance(n, int) else 0
+    keep, new = {group[0]["id"]}, group[0]
+    recent = [s for s in group if (new.get("claimed") or 0) - (s.get("claimed") or 0) < SHRUNK_DAYS * 86400]
+    most = max(map(files, recent))
+    if files(new) * 2 < most:
+        keep.add(next(s["id"] for s in recent if files(s) * 2 >= most))
+    return keep
+
+
+def own_old(restic, env, run=subprocess.run):
+    """BACKUP_KEEP=newest, in this machine's own repository: (snapshots to forget, what went wrong)."""
+    p = run([restic, "snapshots", "--json", "--tag", "hourly"], env=env, capture_output=True, text=True)
+    try:
+        snaps = json.loads(p.stdout or "") if p.returncode == 0 else None
+    except ValueError:
+        snaps = None
+    if not isinstance(snaps, list):
+        return [], scrub(p.stderr or "", env).strip()[-200:] or "couldn't list the snapshots"
+    groups = {}
+    for s in snaps:
+        groups.setdefault(str(s.get("hostname") or ""), []).append(dict(s, claimed=parse_time(s.get("time")) or 0))
+    out = []
+    for g in groups.values():
+        g.sort(key=lambda s: s["claimed"], reverse=True)
+        keep = newest_only(g)
+        out += [s["id"] for s in g if s["id"] not in keep]
+    return out, ""
+
+
+def plan_forget(trusted, now, days, newest=False):
     """IDs to forget among trusted snapshots: the newest one (by slot) in each of the last 24 hours, 7 days, 4 weeks
     and 3 months, per machine, is kept, and so is every snapshot without the hourly tag and every one first seen in
-    the last `days` days."""
+    the last `days` days. newest: only what newest_only keeps, whatever its age."""
     groups = {}
     for s in trusted:
         if "hourly" in (s.get("tags") or []):
@@ -1381,6 +1430,10 @@ def plan_forget(trusted, now, days):
     forget = []
     for group in groups.values():
         group.sort(key=lambda s: (s["slot"], s["claimed"]), reverse=True)
+        if newest:
+            keep = newest_only(group)
+            forget += [s["id"] for s in group if s["id"] not in keep]
+            continue
         keep = set()
         for _kind, n, fmt_ in POLICY:
             seen_ = []
@@ -1447,7 +1500,7 @@ def prune_one(name, rec, mine, run, now, wanted=False):
                           + (f" ({fmt(min(times))} to {fmt(max(times))})" if times else "")
                           + f": kept and never counted. {name} may be broken into, or its clock is wrong; have a look "
                             f"(box backup forget {name} ID... removes the ones that aren't wanted)")
-    forget = plan_forget(trusted, now, keep_days())
+    forget = plan_forget(trusted, now, keep_days(), keeps_newest())
     serve_restic(rec, UNLOCK, run)
     for i in range(0, len(forget), 200):
         chunk = forget[i:i + 200]
@@ -1677,6 +1730,9 @@ def admin(req, by=None, run=subprocess.run):
         if op == "every":
             do = auto.set_every_all if req.get("all") else auto.set_every
             return {"ok": True, "message": do(this(), req.get("hours"), req.get("at"), by)}
+        if op == "keep":
+            do = auto.set_keep_all if req.get("all") else auto.set_keep
+            return {"ok": True, "message": do(this(), req.get("what"), by)}
         if op == "serve":
             upd = {}
             if req.get("dir"):

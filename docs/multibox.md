@@ -184,7 +184,7 @@ key, and the remote script, run with local `sh`, including its exit code and kil
 
 **Decision: one source of truth (the primary) publishes a signed roster; every other box mirrors it with the
 same UID; per-user box-to-box SSH keys; T3 linked server-to-server; AI sign-ins shared within groups of
-machines the user chooses (Claude: all machines by default), see "Credentials" below.**
+machines the user chooses (all linked machines by default), see "Credentials" below.**
 Built in `lib/sbfed.py`, `sharedbox-admin fed-*`, `box _fed-user`, `box boxes setup|login`.
 
 ### Options compared
@@ -242,9 +242,13 @@ Mirroring (a)'s *result* (same UID, groups, limits, port block) with (d)'s *tran
 - **GitHub** (`gh`): an OAuth token that doesn't rotate and is meant to be used from many machines. Copied.
 - **AI subscriptions** (Claude, ChatGPT/Codex, Google/Antigravity) are shared within *groups*: the machines in one
   group for a provider use one sign-in, copied between them by the tick (about every 10 minutes; the newest
-  wins); machines in different groups use different subscriptions. Claude starts with every machine in one
-  shared group; ChatGPT and Google start with each machine in a group of its own. `box login KEY --machines`
+  wins). Each person's linked machines start in one shared group for all three providers. Existing private
+  choices and named groups survive upgrades. If an older machine has a different ChatGPT or Google account,
+  sign out there and select the shared account to replace it. `box login KEY --machines`
   shows the groups, `box login KEY --share-with all|none|MACHINE` moves a machine (`none`: a sign-in of its own).
+- Where it goes: a sign-in is copied or started only on the machine whose key is in its signed roster, at its address in BOXES, in this
+  person's own account there. A name in ~/.ssh/config that points elsewhere changes nothing. Root writes what is checked
+  (`fed/known_hosts`, `fed/owner-accounts.json`); while a machine hasn't confirmed who it is, nothing is sent.
 - What is copied, and why it holds up: for Claude, the one-year token from `claude setup-token`, which doesn't
   rotate (not `~/.claude/.credentials.json`, whose rotating refresh token would break the other copies at the
   first refresh). For Codex, `~/.codex/auth.json`: its refresh token does rotate, so the machine that refreshes

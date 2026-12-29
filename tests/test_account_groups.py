@@ -8,6 +8,8 @@ import base64
 import io
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -18,6 +20,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "lib"))
 import sbtestenv  # noqa: E402,F401  (first: shared conf/state for the run)
+import sbmulti  # noqa: E402
 
 TMP = tempfile.mkdtemp(prefix="sbaccounts-")
 _home, os.environ["HOME"] = os.environ.get("HOME"), TMP
@@ -97,7 +100,7 @@ class AccountGroups(unittest.TestCase):
 
     def fleet(self, **machines):
         f = Fleet(**machines)
-        for p in (mock.patch.object(box, "fed_remote_json", f),
+        for p in (mock.patch.object(box, "fed_send_json", f),
                   mock.patch.object(box, "fed_peers", return_value={m: "" for m in machines}),
                   mock.patch.object(box, "portal_logged_in", return_value=True)):
             p.start()
@@ -110,7 +113,7 @@ class AccountGroups(unittest.TestCase):
     def test_peer_rejection_beats_timestamp_and_is_reported_without_tool_output(self):
         with mock.patch.object(box, "fed_peers", return_value={"oakbox": ""}), \
                 mock.patch.object(box, "peer_accounts", return_value={"codex": {"age": 100, "state": "rejected"}}), \
-                mock.patch.object(box, "fed_remote_json", return_value={"state": "rejected", "error": "private"}), \
+                mock.patch.object(box, "fed_send_json", return_value={"state": "rejected", "error": "private"}), \
                 mock.patch.object(box, "fed_peer_note") as note:
             self.assertFalse(box.account_groups("codex")["oakbox"]["signed_in"])
             row = box.portal_peer_login("codex", check=True, box="oakbox")["boxes"][0]
@@ -118,15 +121,15 @@ class AccountGroups(unittest.TestCase):
             self.assertIn("box login codex --on oakbox", row["error"])
             note.assert_called_once_with("oakbox", "codex", False)
 
-    def test_new_machine_only_shares_claude_by_default(self):
+    def test_new_machine_shares_all_three_without_a_setup_step(self):
         self.write("codex", codex("rt-1", "2026-01-01T00:00:00Z"), 1000)
         self.write("claude", TOK, 2000)
         self.write("antigravity", json.dumps({"token": {"refresh_token": "google"}}), 2000)
         f = self.fleet(oakbox={k: acct() for k in box.ACCOUNT_FILES})
         box.account_push(["oakbox"])
         for key in box.ACCOUNT_FILES:
-            self.assertEqual(box.account_group(key), "" if key == "claude" else "birchbox")
-            self.assertEqual(f.m["oakbox"][key]["text"], box.account_read(key) if key == "claude" else None)
+            self.assertEqual(box.account_group(key), "")
+            self.assertEqual(f.m["oakbox"][key]["text"], box.account_read(key))
 
     def test_upgrade_keeps_legacy_and_explicit_groups_and_rejects_unreadable_choices(self):
         os.makedirs(os.path.dirname(box.ACCOUNTS_CONF), exist_ok=True)
@@ -134,7 +137,7 @@ class AccountGroups(unittest.TestCase):
         box.sb.write_json(box.ACCOUNTS_CONF, {"groups": {"codex": "work"}})
         self.assertEqual(box.account_group("claude"), "birchbox")
         self.assertEqual(box.account_group("codex"), "work")
-        self.assertEqual(box.account_group("antigravity"), "birchbox")
+        self.assertEqual(box.account_group("antigravity"), "")
         with open(box.ACCOUNTS_CONF, "w") as f:
             f.write("{")
         self.assertTrue(all(box.account_group(k) for k in box.ACCOUNT_FILES))
@@ -144,7 +147,7 @@ class AccountGroups(unittest.TestCase):
         self.write("codex", old, 2000)
         age = box.account_age("codex")
         new = codex("rt-2", "2026-01-01T03:00:00+02:00")
-        req = {"key": "codex", "age": age + 3600, "group": "birchbox", "text": new}
+        req = {"key": "codex", "age": age + 3600, "group": "", "text": new}
         self.assertTrue(box.account_put(dict(req, text=new.replace('"acc"', '"other"')))["kept"])
         self.assertEqual(box.account_read("codex"), old)
         with mock.patch.object(box, "_jwt_claims", return_value={}):
@@ -166,12 +169,43 @@ class AccountGroups(unittest.TestCase):
         self.assertEqual(box.account_read("codex"), new)
         self.assertEqual(os.listdir(folder), before)
 
+    def test_upgrade_keeps_machines_together_that_shared_this_ones_sign_in(self):
+        """`--share-with birchbox` was stored only on the machine that joined; birchbox itself never chose anything."""
+        for seen in (True, False):             # its group is remembered here (a friend), or only it knows (the owner account)
+            with self.subTest(seen=seen):
+                self.setUp()
+                self.write("codex", codex("rt-2", "2026-12-10T00:00:00Z"), 6)
+                f = self.fleet(ashbox={"codex": acct()}, oakbox={"codex": acct("birchbox", 1000, "old")})
+                os.makedirs(os.path.dirname(box.FED_STATE), exist_ok=True)
+                box.sb.write_json(box.FED_STATE, {"peers": {m: dict({"ssh": True}, **({"account_groups": {"codex": f.m[m]["codex"]["group"]}} if seen else {}))
+                                                            for m in f.m}})
+                with mock.patch.object(box.sb, "boxes", return_value=dict.fromkeys(("birchbox", *f.m), "")):
+                    box.account_tick()
+                self.assertIn("rt-2", f.m["oakbox"]["codex"]["text"])
+                self.assertIsNone(f.m["ashbox"]["codex"]["text"])        # never part of it
+                os.unlink(box.FED_STATE)
+                self.assertEqual(box.account_group("codex"), "birchbox")     # written down
+        self.setUp()
+        new = codex("rt-3", "2026-12-11T00:00:00Z")          # and the other way round: that machine renewed it first
+        self.write("codex", codex("rt-2", "2026-12-10T00:00:00Z"), 6)
+        box.account_put({"key": "codex", "group": "birchbox", "age": box._codex_refresh(new), "text": new})
+        self.assertEqual(box.account_read("codex"), new)
+
+    def test_a_renewed_sign_in_reaches_machines_whose_group_isnt_remembered(self):
+        self.write("codex", codex("rt-2", "2026-12-10T00:00:00Z"), 6)
+        f = self.fleet(oakbox={"codex": acct()})
+        os.makedirs(os.path.dirname(box.FED_STATE), exist_ok=True)
+        box.sb.write_json(box.FED_STATE, {"peers": {"oakbox": {"ssh": True}}})
+        with mock.patch.object(box.sb, "boxes", return_value={"birchbox": "", "oakbox": ""}):
+            box.account_tick()
+        self.assertIn("rt-2", f.m["oakbox"]["codex"]["text"])
+
     def test_no_stale_or_rotated_credential_sent_after_ssh_lookup(self):
         self.write("codex", codex("rt-1", "2026-01-01T00:00:00Z"), 1000)
         def rotate(peer):
             self.write("codex", codex("rt-2", "2026-01-02T00:00:00Z"), 2000)
-            return {"codex": acct("birchbox")}
-        with mock.patch.object(box, "peer_accounts", side_effect=rotate), mock.patch.object(box, "fed_remote_json") as send:
+            return {"codex": acct()}
+        with mock.patch.object(box, "peer_accounts", side_effect=rotate), mock.patch.object(box, "fed_send_json") as send:
             box.account_push(["oakbox"])
             send.assert_not_called()
         box.set_account_group("codex", "work")
@@ -179,10 +213,10 @@ class AccountGroups(unittest.TestCase):
         box.account_push(["oakbox"])
         self.assertIsNone(f.m["oakbox"]["codex"]["text"])
 
-    def test_targeted_claude_login_is_private_and_logout_blocks_copies(self):
+    def test_peer_login_does_not_change_groups_and_logout_blocks_copies(self):
         f = self.fleet(oakbox={"claude": acct()})
         box.portal_peer_login("claude", box="oakbox")
-        self.assertEqual(f.calls, [("oakbox", "box _portal login-start claude local")])
+        self.assertEqual(f.calls, [("oakbox", "box _portal login-start claude")])
         for k in ("codex", "antigravity"):
             box.portal_logout(k)
             self.assertTrue(box.account_group(k))
@@ -214,7 +248,7 @@ class AccountGroups(unittest.TestCase):
         box.sb.write_json(box.FED_STATE, {"peers": {"oakbox": {"ssh": True}, "elmbox": {"ssh": True}}})
         res = box.account_share("codex", "birchbox", "oakbox")
         self.assertTrue(res["ok"], res)
-        self.assertEqual(f.m["oakbox"]["codex"]["group"], "birchbox")
+        self.assertEqual(f.m["oakbox"]["codex"]["group"], "")
         self.assertIn("rt-1", f.m["oakbox"]["codex"]["text"])
         self.assertNotIn("rt-1", f.m["elmbox"]["codex"]["text"])  # elmbox keeps its own
         # this machine refreshes (Codex rotated the refresh token): the tick copies the new one to oakbox
@@ -259,6 +293,58 @@ class AccountGroups(unittest.TestCase):
         self.assertTrue(put({"token": TOK, "mtime": 9000})["kept"])  # no group = shared
         self.assertNotIn("kept", put({"token": TOK, "mtime": 9000, "group": "elmbox"}))
         self.assertEqual(box.fed_read(box.CLAUDE_TOKEN).strip(), TOK)
+
+
+class RightMachine(unittest.TestCase):
+    """A sign-in goes to the machine that was meant and to this person's account there, or nowhere (sbboxcore.fed_pinned)."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp(prefix="sbpin-")
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.hosts, self.accounts = os.path.join(self.d, "known_hosts"), os.path.join(self.d, "owner-accounts.json")
+        with open(self.hosts, "w") as f:
+            f.write("oakbox,100.64.0.2 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n")
+        self.owner = None
+        for p in (mock.patch.object(box, "FED_HOSTS", self.hosts), mock.patch.object(box, "FED_ACCOUNTS", self.accounts),
+                  mock.patch.object(box.sb, "boxes", lambda cfg: {"birchbox": "100.64.0.1", "oakbox": "100.64.0.2", "elmbox": "100.64.0.3"}),
+                  mock.patch.object(box.sb, "owner_account", lambda cfg: self.owner)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def goes_to(self, peer):
+        """What ssh itself makes of it, with a config that sends every name somewhere else."""
+        conf = os.path.join(self.d, "config")
+        with open(conf, "w") as f:
+            f.write("Host *\n  HostName 203.0.113.9\n  User mallory\n  ProxyJump 203.0.113.8\n  HostKeyAlias other\n  StrictHostKeyChecking no\n"
+                    "  UserKnownHostsFile /dev/null\n  ControlMaster auto\n  ControlPath /tmp/shared-%r\n  ForwardAgent yes\n")
+        out = subprocess.run(["ssh", "-F", conf, "-G", *box.fed_pinned(peer), *sbmulti.SSH_OPTS, peer], capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return dict(ln.split(" ", 1) for ln in out.stdout.splitlines() if " " in ln)
+
+    def test_a_name_that_points_elsewhere_changes_nothing(self):
+        got = self.goes_to("oakbox")
+        want = {"hostname": "100.64.0.2", "user": box.ME.pw_name, "hostkeyalias": "oakbox", "userknownhostsfile": self.hosts,
+                "forwardagent": "no", "controlmaster": "false"}
+        self.assertEqual({k: got.get(k) for k in want}, want)
+        self.assertIn(got["stricthostkeychecking"], ("true", "yes"))
+        self.assertFalse({"proxyjump", "proxycommand", "controlpath"} & {k for k, v in got.items() if v != "none"})
+
+    def test_the_owner_account_has_another_name_there(self):
+        self.owner = box.ME
+        self.assertIsNone(box.fed_pinned("oakbox"))            # not said yet: nothing is sent
+        box.sb.write_json(self.accounts, {"oakbox": "ada", "elmbox": "-oProxyCommand=x"})
+        self.assertEqual(self.goes_to("oakbox")["user"], "ada")
+        self.assertIsNone(box.fed_pinned("elmbox"))
+
+    def test_nothing_leaves_for_a_machine_that_isnt_known(self):
+        with mock.patch.object(box.subprocess, "run") as run:
+            for peer in ("elmbox", "stranger"):
+                r = box.fed_send_json(peer, "box _portal account-put", "secret")
+                self.assertFalse(r["ok"])
+                self.assertIn("confirmed who it is", r["error"])
+            os.unlink(self.hosts)
+            self.assertFalse(box.fed_send_json("oakbox", "box _portal account-put", "secret")["ok"])
+            run.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -42,9 +42,9 @@ Then test on a throwaway NixOS VM, and walk through the join page with a second 
 
 ## What GitHub checks
 
-`.github/workflows/checks.yml` runs the quick checks (3 minutes) for every pull request and every push to main. When they
-pass, a pull request also gets the NixOS VM tests its files need (`.github/vm_tests.py` has the rules; add a new test
-there). A draft gets the quick checks only, so keep work in progress a draft and push finished steps, not every edit.
+`.github/workflows/checks.yml` runs the quick checks (about 6 minutes) for every pull request and every push to main. Beside
+them a pull request gets the NixOS VM tests its files need, each on a runner of its own (`.github/vm_tests.py` has the rules; add
+a new test there). The check `vm` passes when all of them did. A draft gets the quick checks only, so keep work in progress a draft and push finished steps, not every edit.
 `gh workflow run checks --ref BRANCH` runs all of them. The nightly runs all of them on main.
 
 ## Releases
@@ -73,14 +73,41 @@ so a stable release is what ships; merging to main alone reaches no machine. Two
   protected against being moved or deleted (repository Settings > Rules).
 - Making a stable one: first bring main's packages up to date (`nix flake update nixpkgs`), since a
   release may not go back to older ones. `python3 .github/release.py notes <nightly tag>` prints every pull request since the last
-  stable as a draft; rewrite it per the next point, then `gh release create vX.Y.Z --target <that nightly's
-  commit> --title "treehouse X.Y.Z" --notes-file NOTES.md`. A pull request body may carry a `## Release note`
-  section in plain words; the draft uses it in place of the title.
+  stable as a draft; rewrite it as `share/whatsnew/X.Y.Z.md` per the next point and merge that. The nightly made after it
+  is what gets released: `python3 .github/release.py ready X.Y.Z <that nightly's commit>` checks it and prints the
+  `gh release create` line. A pull request body may carry a `## Release note` section in plain words; the draft uses it
+  in place of the title.
   The release then gets its installer image by itself (`release-image.yml`): the one of the nightly made of the same commit, or one that
   is built and tested first. Until it is there, new sticks use the release before it.
-- Notes are for people, not agents: what's new with measured numbers first, then what changed or was removed and
-  what to do about it. Plain words, no commit hashes or config keys.
+- `share/whatsnew/X.Y.Z.md` is for people, not agents: every dashboard shows it as "What changed", and `box news` too.
+  `## Heading` lines and `- ` items only, the newest things first, then what changed or was removed. Plain words, no
+  commit hashes, config keys or commands. A security release has none: it only brings newer packages.
 - Never move or delete a published tag; a bad release is fixed by the next patch release.
+
+## When an update needs a step
+
+Updates install themselves at night, and people do nothing. Keep it so. A change that existing machines need as well
+gets there in this order; take the first that works:
+
+1. **A default that is right for them too.** `treehouse.nix` is written once, at setup, and never again: an option that only
+   `treehouse-setup` writes doesn't exist on any machine that is already running. Put the choice in the option's default, or
+   let the code find it out at run time.
+2. **An automatic migration**, in `install.sh --state-only` (it runs at every boot and switch): settings, state files,
+   folders, units. It must be safe to run twice, on a fresh machine, and after a machine went back a version. A machine
+   may run the version before again, so keep what that one reads.
+3. **An update step**, `share/update-steps/NAME.toml`, only when neither can do it: `/etc/nixos` is the owner account's own
+   file and has to change, or it takes a person (a click on another company's site, money, a hand on the machine).
+   Convenience is no reason, and neither is a new feature somebody might like: that belongs in `share/whatsnew/`.
+
+A step says `since` (the release), `title` (one line for people), `why`, `when` (checks that all hold on a machine that
+needs it), `do` (the work, with its undo), `restarts` (what stops for a moment, "Nothing" included), `done` (checks that all
+hold once it worked) and `by`: `"agent"`, or `"person"` with `ask`, the one question in everyday words. The checks are
+in `CHECKS` (lib/sbnews.py). They look at the machine, never at a version, so machines that skipped versions are covered.
+`done` has to become true by the work and by nothing else, also when the machine was changed in another way meanwhile.
+
+Every machine looks once an hour. What is open goes to one agent for all machines (`box problems`), or, with that off, to the
+owner dashboard and the next agent session there. It is done when `done` holds, whatever the agent says. Delete a step's file
+when no machine can come from a version that needs it any more (a year is plenty). `tests/test_news.py` checks every file.
 
 ## Words people read
 
@@ -108,8 +135,9 @@ on their own laptop, does ~all of it; the human only clicks a link or types a co
   Then the smallest possible human step.
 - No screens that ask people to paste tokens, open a terminal, run sudo, or know what SSH is.
 - The website is a dashboard first. Every page needs an obvious next step; no dead ends, no jargon.
-- Agent rules stay lean (`share/AGENTS.md`, ~1k tokens, loaded every session); details go in
-  `share/HELP.md` (`box help <topic>`), read on demand.
+- Agent rules stay lean (`share/AGENTS.md`, loaded every session; a test holds them to 870 words with what lib/sbboxrules.py
+  adds); details go in `share/HELP.md` (`box help <topic>`), read on demand. What keeps going wrong and how to get out of it
+  is the topic `known`.
 - Before shipping, walk the flow as a non-technical friend and as their agent.
 
 ## Install numbers

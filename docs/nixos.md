@@ -494,6 +494,14 @@ Whatever keeps an update or a restart from happening is noted on the machine (`r
 main machine tells the owner, during the day: one message for all machines, with the reason (which account and program
 kept a machine busy, which machine doesn't answer) and the one thing to do, again after a week at the earliest. The dashboard's "Update treehouse" button and `box friends update` run the same.
 
+**What an update can't do.** `treehouse.nix` is written once, at setup; an update moves only the version. A release brings the
+rare change that no program can make as a step (`share/update-steps/`, `lib/sbnews.py`; when one is right: CONTRIBUTING.md).
+Every machine evaluates the steps at its hourly check, with checks that look at the machine itself:
+`/etc/treehouse/options.json` says which `services.treehouse` options its configuration chose. An open step becomes a
+problem for one agent (`box problems`); with that off, the owner dashboard and `box status` say it. The record is
+`/var/lib/sharedbox/update-steps.json`. What each release changed ships with it (`share/whatsnew/`) and is on the dashboard's Update card
+and in `box news`, with every version in between when a machine skipped some.
+
 **Security fixes** reach machines without anyone making a release, once the repository variable `SECURITY_RELEASES` is
 `on` (without it the workflow skips every job) and a first stable release exists. Every night `.github/workflows/security.yml` takes the
 newest stable release, updates only its nixpkgs to the newest NixOS channel, and releases that as the next patch version
@@ -730,6 +738,7 @@ before changing anything.
 | `vm-full-disk` | One account fills the disk: another one's T3 can't save, and can't start; the minute timer lets the reserve go, that T3 is back by itself, the problem list names the folder that grew, nobody's files are deleted, and the reserve comes back with the room. A data drive that isn't mounted, a program stuck on a suspended drive next to a busy one; no sleep, and the power button shuts down cleanly |
 | `vm-drives` | A second drive: idle folders of two accounts move there from `/tmp` once the system's disk has little room, their paths go on working, nobody reads another account's; two weeks later they go, and a link moved into a home gets its files first; a drive that stops answering holds up neither the cleanups nor sign-ins, and is on the problem list |
 | `vm-workspaces` | Two machines, one agent at work on the other with its own service: a power cut there (also half way through a second start and a save) and one at home. Saved work is home before it, saving goes on after it, services come back when asked for, nothing is saved twice |
+| `vm-screen` | Two accounts, each with a private screen, on a machine without Tailscale: the other account can't open the screen, its sockets or its pictures; nothing listens on the network, the viewer page only on the machine itself and its link once; the screen is in its agent's control group and gone with it; `box check` after an update tries tools, a browser click and a screen as each account, and a browser that doesn't start gets on the list of problems and off it again |
 | `vm-accounts` | The owner account's servers run without a login; a friend sets up their own Docker, runs a container and reaches its published port, and all of it is back after a restart; containers are in the limited group, and a switch to a changed Docker unit stops none |
 | `vm-container-ports` | A container that publishes on every address, IPv4 and IPv6: a switch closes it to the home network without restarting Docker or cutting an open connection; this machine, Tailscale, other containers, an account's own Docker and outgoing traffic work as before; a port opened on purpose is reachable |
 | `vm-first-start` | The login screen without internet, with a sign-in waiting, with the coding agents missing (never "ready"), ready; a planned restart shows up and goes away again; signed out later it offers no sign-in |
@@ -756,8 +765,10 @@ erase the second copy. A remote source uses the network. The first copy can take
 
 `journalctl -u sharedbox-backup-mirror` shows which machines have copies. A listing check is not a test
 restore. For a restore use the same recovery password as the original with the independent repository at
-`/data2/treehouse-mirror/NAME`. Keep recovery credentials on a separate machine. **No automatic removal**:
-monitor free space; a copy won't start below 10% free. The two drives on the same machine do not protect
+`/data2/treehouse-mirror/NAME`. Keep recovery credentials on a separate machine. **Old copies** stay
+until less than a fifth of the drive is free. Then the ones go that are older than the days backups are kept in full
+(`BACKUP_SERVE_KEEP_DAYS`), aren't among 7 daily, 4 weekly and 3 monthly ones, and were thinned out of the original too. An original
+that was emptied, lost or replaced takes nothing with it here. A copy won't start below 10% free. The two drives on the same machine do not protect
 against losing that machine. Keep another copy elsewhere.
 
 ## 10. Known limits

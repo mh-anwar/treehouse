@@ -34,6 +34,7 @@ let
     "valgrind" "clang-tools" "gopls" "qemu"
     "just" "hyperfine" "delta" "bat" "fzf" "dust" "sd" "xh" "shfmt" "sccache" "entr" "parallel" "pv" "socat"
     "miller" "jc" "gitleaks" "mkcert" "age" "inotify-tools"
+    "tigervnc" "jwm"    # `box screen` (lib/sbscreen.py): an X server without a display, and a small window manager
   ];
 in
 {

@@ -18,6 +18,7 @@ How it's sent (UPSTREAM_ISSUES in /etc/sharedbox/sharedbox.conf):
   auto (default)  `gh issue create` when the GitHub CLI is signed in; otherwise a prefilled link to open
   ask             print the report and stop; re-run with --send once the human said yes
   off             print the report only (nothing is ever sent)
+A report says which agent filed it. `--sign-as NAME` (once per account; "" takes it back) adds on whose behalf: public too.
 At most 5 reports a day per account, and the same title only once a day.
 """
 
@@ -41,6 +42,7 @@ import urllib.parse
 UPSTREAM_REPO = "mh-anwar/treehouse"
 CONF = os.environ.get("SHAREDBOX_CONF", "/etc/sharedbox/sharedbox.conf")
 STATE = os.path.expanduser("~/.cache/treehouse/upstream-reports.json")
+NAME_FILE = os.path.expanduser("~/.config/treehouse/report-name")   # what the person is called in reports, when they chose that
 MAX_PER_DAY = 5
 LOG_LINES = 80
 URL_MAX = 7000   # GitHub rejects very long prefilled links
@@ -291,12 +293,63 @@ def build(desc, log=None, title=None, cfg=None):
         except OSError as e:
             lines = [f"(couldn't read the log: {e.strerror})"]
     title = scrub(title or desc.split("\n")[0], cfg)[:100]
-    body = ["Filed automatically by an AI agent with `sbreport.py`; personal details were removed before sending.",
-            "", "## What happened", "", scrub(desc, cfg), "", "## Environment", ""]
+    body = [signature(), "", "Personal details were removed before sending.", "", "## What happened", "", scrub(desc, cfg), "", "## Environment", ""]
     body += [f"- {k}: {v}" for k, v in ctx.items()]
     if lines:
         body += ["", f"## Log (last {len(lines)} lines)", "", "```", scrub("\n".join(lines), cfg), "```"]
     return f"[agent report] {title}", "\n".join(body) + "\n"
+
+
+AGENTS = {"claude": "Claude Code", "codex": "Codex", "antigravity": "Antigravity", "gemini": "Gemini", "opencode": "opencode",
+          "cursor": "Cursor", "aider": "Aider", "goose": "Goose", "amp": "Amp"}
+NAME_RE = re.compile(r"[^\W_](?:[\w .,'-]{0,58}[\w.])?")       # no links, mentions or markup
+
+
+def agent():
+    """The coding agent this runs under, as people know it, or ""."""
+    env = os.environ
+    word = env.get("AI_AGENT", "").lower() or ("claude" if env.get("CLAUDECODE") else "codex" if env.get("CODEX_THREAD_ID")
+                                               or env.get("CODEX_SANDBOX") else "gemini" if env.get("GEMINI_CLI") else
+                                               "opencode" if env.get("OPENCODE") else "")
+    pid = os.getppid()
+    for _ in range(12):
+        name = next((v for k, v in AGENTS.items() if word.startswith(k)), "")
+        if name or pid <= 1:
+            return name
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                st = f.read()
+        except OSError:
+            return ""
+        word = st[st.index("(") + 1:st.rindex(")")].replace("agy", "antigravity")
+        pid = int(st[st.rindex(")") + 2:].split()[1])
+    return ""
+
+
+def signature():
+    who, name = agent(), ""
+    try:
+        with open(NAME_FILE) as f:
+            name = f.read(200).strip()
+    except (OSError, ValueError):
+        pass
+    if NAME_RE.fullmatch(name):
+        return f"Filed by {who or 'an AI agent'} on behalf of {name}"
+    return f"Filed by {who}, an AI agent." if who else "Filed by an AI agent."
+
+
+def sign_as(name):
+    name = name.strip()
+    if name and not NAME_RE.fullmatch(name):
+        return "Use a plain name: letters, digits, spaces and . , ' - only, 60 at most."
+    if name:
+        os.makedirs(os.path.dirname(NAME_FILE), mode=0o700, exist_ok=True)
+        with open(NAME_FILE, "w") as f:
+            f.write(name + "\n")
+        return f"Reports from this account say: {signature()}"
+    if os.path.exists(NAME_FILE):
+        os.unlink(NAME_FILE)
+    return f"Reports from this account name nobody: {signature()}"
 
 
 def load_state():
@@ -362,12 +415,19 @@ def send(title, body):
 def main(argv=None):
     p = argparse.ArgumentParser(prog="sbreport", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("text", nargs="+", help="what you ran, what happened, what you expected")
+    p.add_argument("--sign-as", metavar="NAME", help="from now on this account's reports say on whose behalf they are filed")
+    p.add_argument("text", nargs="*", help="what you ran, what happened, what you expected")
     p.add_argument("--log", help="a log file; its last lines are attached (scrubbed)")
     p.add_argument("--title")
     p.add_argument("--dry-run", action="store_true", help="print the scrubbed report, send nothing")
     p.add_argument("--send", action="store_true", help="send even when UPSTREAM_ISSUES=ask (the human said yes)")
     a = p.parse_args(argv)
+    if a.sign_as is not None:
+        print(sign_as(a.sign_as))
+        if not a.text:
+            return 0
+    if not a.text:
+        p.error("say what you ran, what happened and what you expected")
     cfg = conf()
     mode = (cfg.get("UPSTREAM_ISSUES") or "auto").lower()
     title, body = build(" ".join(a.text), a.log, a.title, cfg)

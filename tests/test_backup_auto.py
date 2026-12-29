@@ -195,6 +195,28 @@ class Room(Base):
             with self.assertRaisesRegex(ValueError, "is needed"):
                 auto.take_machine(bk, cfg, "oakbox", 100 * GB, self.run)
 
+    def test_a_machine_set_up_again_may_send_backups_and_a_denied_one_not(self):
+        d = os.path.join(self.d, "drive", "machines")
+        os.makedirs(d)
+        open(os.path.join(d, bk.SERVE_MARK), "w").close()
+        self.conf(BACKUP_AUTO="on", BACKUP_SERVE_DIR=d)
+        cfg = sb.load_config(sb.CONF_PATH)
+        path = os.path.join(bk.SERVE_ETC, "elmbox.json")
+        with mock.patch.object(auto, "room_here", lambda *a: (300 * GB, d, "")), mock.patch.object(bk, "serve_apply", lambda *a: None), \
+                mock.patch.object(bk, "serve_key", lambda n: "key"):
+            for denied_before, ok in ((False, True), (True, False)):
+                bk.write_secret_json(path, {"user": "elmbox", "repo_password": "x", "password": "old", "allowed": True})
+                if denied_before:
+                    bk.serve_deny("elmbox")
+                bk.serve_deny("elmbox", new_password=True)         # the machine was removed or replaced
+                self.assertNotEqual(bk.read_secret_json(path)["password"], "old")
+                if ok:
+                    self.assertEqual(auto.take_machine(bk, cfg, "elmbox", GB, self.run), "key")
+                    self.assertTrue(bk.read_secret_json(path)["allowed"])
+                else:
+                    with self.assertRaisesRegex(ValueError, "told not to"):
+                        auto.take_machine(bk, cfg, "elmbox", GB, self.run)
+
 
 class Finding(Base):
     def setUp(self):
@@ -471,6 +493,15 @@ class HowOften(Base):
                 auto.set_every(bk, hours, at, "ada")
         self.assertEqual(rd(sb.CONF_PATH), before)
         self.assertEqual([sb.backup_every({"BACKUP_EVERY_HOURS": v}) for v in ("", "5", "x", "-12", "12")], [1, 1, 1, 1, 12])
+
+    def test_choosing_what_is_kept(self):
+        self.conf(BACKUP_DIR=self.URL)
+        self.assertIn("can't be brought back", auto.set_keep(bk, "newest", "ada"))
+        self.assertTrue(bk.keeps_newest())
+        with self.assertRaises(ValueError):
+            auto.set_keep(bk, "one", "ada")
+        auto.set_keep(bk, "history", "ada")
+        self.assertFalse(bk.keeps_newest())
 
     def test_a_drive_here_is_still_cleaned_up_daily(self):
         # 05:00, when old snapshots are forgotten, isn't one of the hours

@@ -30,6 +30,9 @@ def problems_action(cfg, by, req):
         return ask_owner(cfg, req)
     if op == "tell":
         return tell_owner(cfg, req)
+    if op == "steps":   # `box news --check`: the hourly look at what the update needs, now
+        import sbnews
+        return {"ok": True, "steps": sbnews.check(cfg)}
     if op == "standby":
         return standby_set(cfg, by, req.get("name"))
     return {"ok": False, "error": "Choose on or off."}

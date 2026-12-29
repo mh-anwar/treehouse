@@ -990,11 +990,15 @@ let
       def as_bob(cmd):
           return machine.succeed(f"su - bob -c 'export XDG_RUNTIME_DIR=/run/user/$(id -u); {cmd}' 2>&1")
       as_bob("dockerd-rootless-setuptool.sh install")
-      as_bob("export DOCKER_HOST=unix://$XDG_RUNTIME_DIR/docker.sock; docker load < ${image}; docker run -d -p 0.0.0.0:8099:80 " + web)
-      machine.wait_until_succeeds("curl -fsS -o /dev/null http://127.0.0.1:8099/echo")
+      # --restart: an account's Docker can be killed once in its first seconds. Its service starts it again, and what is tested
+      # here is who reaches a port, so the containers have to come back with it
+      as_bob("export DOCKER_HOST=unix://$XDG_RUNTIME_DIR/docker.sock; docker load < ${image}; docker run -d --restart unless-stopped -p 0.0.0.0:8099:80 " + web)
+      machine.wait_until_succeeds("curl -fsS -o /dev/null http://127.0.0.1:8099/echo", timeout=180)
+      machine.succeed("systemctl --user -M bob@ kill -s KILL docker.service")
+      machine.wait_until_succeeds("curl -fsS -o /dev/null http://127.0.0.1:8099/echo", timeout=180)
       # what treehouse itself asks Docker, with the janitor's own code: a running database is found, in both kinds of Docker
       machine.succeed("docker run -d --name some-postgres hello:test /bin/sleep 9999")
-      as_bob("export DOCKER_HOST=unix://$XDG_RUNTIME_DIR/docker.sock; docker run -d --name bobs-postgres hello:test /bin/sleep 9999")
+      as_bob("export DOCKER_HOST=unix://$XDG_RUNTIME_DIR/docker.sock; docker run -d --restart unless-stopped --name bobs-postgres hello:test /bin/sleep 9999")
       ask = "import sys; sys.path.insert(0, '/usr/lib/sharedbox'); import sbdbidle as d; print(sorted(d.stacks(d.docker_bin(), sys.argv[1])))"
       for sock, name in (("/var/run/docker.sock", "some-postgres"), ("/run/user/$(id -u bob)/docker.sock", "bobs-postgres")):
           assert name in machine.succeed(f'${pkgs.python3}/bin/python3 -I -c "{ask}" {sock}'), sock

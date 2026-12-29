@@ -60,7 +60,7 @@ LIMIT_KEYS = ("CPU_WEIGHT", "IO_WEIGHT", "MEMORY_LOW", "MEMORY_HIGH", "MEMORY_MA
               "DISK_BUDGET_GB")
 # Settings meant to be the same on every linked machine (docs/multibox.md, "The same settings everywhere"). What belongs to one machine
 # stays out: its role, addresses, sign-ins, memory and folders.
-SHARED_SETTINGS = ("AUTO_UPDATE", "BACKUP_AUTO", "BACKUP_EVERY_HOURS", "BACKUP_START_HOUR", "DISK_BUDGET_GB", "JANITOR_MODE",
+SHARED_SETTINGS = ("AUTO_UPDATE", "BACKUP_AUTO", "BACKUP_EVERY_HOURS", "BACKUP_KEEP", "BACKUP_START_HOUR", "DISK_BUDGET_GB", "JANITOR_MODE",
                    "JOIN_MODE", "NOTIFY", "PROBLEM_AGENT", "REBOOT_TIME", "SCHEDULED_REBOOT_DAYS", "T3_IDLE_STOP_HOURS", "TASKS_MAX", "TUNE_CPU_MITIGATIONS",
                    "UPDATE_REBOOT")
 NIX_ONLY = {"TUNE_CPU_MITIGATIONS": "services.treehouse.machine.cpuMitigations"}     # needs a new system version and a restart
@@ -201,7 +201,7 @@ def build_roster(box, box_role, users, serial, now, host_key="", power=None, hol
     owner_keys: fingerprints of the owner account's SSH keys here (account_key_prints), so the security check on the others
     knows them. They authorize nothing, and no key or comment is in them: every account can read a roster.
     machines: what lib/sbjoin.py needs: the main machine's `list` of machines, or whom this one takes it from (`list_from`); `links`
-    (whose key it trusts, and when it last read their roster); `differs`; `backup_on`; `owner_ssh`. The readers check each."""
+    (whose key it trusts, and when it last read their roster); `differs`; `backup_on`; `owner_ssh`; `owner_name`, what the owner account is called here (its sign-ins go to that account only). The readers check each."""
     out = {}
     for name, u in sorted(users.items()):
         if not NAME_RE.fullmatch(name) or not isinstance(u.get("uid"), int):
@@ -251,7 +251,7 @@ def build_roster(box, box_role, users, serial, now, host_key="", power=None, hol
     prints = [k for k in owner_keys or [] if isinstance(k, str) and PRINT_RE.fullmatch(k)][:MAX_KEYS]
     if prints:
         doc["owner_keys"] = prints
-    for k in ("list", "list_from", "links", "differs", "backup_on", "owner_ssh", "t3_copy"):
+    for k in ("list", "list_from", "links", "differs", "backup_on", "owner_ssh", "owner_name", "t3_copy"):
         if (machines or {}).get(k) is not None:
             doc[k] = machines[k]
     if public:  # the tunnel id it runs (True when it doesn't know it)
@@ -267,6 +267,7 @@ def encode(doc):
     return json.dumps(doc, sort_keys=True, separators=(",", ":")).encode()
 
 
+OWNER_NAME_RE = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
 ROSTER_DICTS = ("handover", "holds", "links", "list", "list_from", "maintenance", "maintenance_for", "nix", "owner_ssh", "power", "record",
                 "recovery", "settings", "witness")
 
@@ -291,6 +292,10 @@ def check_roster(doc, peer, last_serial, now):
         return False, "no users"
     ok = all(isinstance(u, dict) and isinstance(u.get("keys") or [], list) and isinstance(u.get("limits") or {}, dict) for u in doc["users"].values()) \
         and all(isinstance(doc[k], (dict, type(None))) for k in ROSTER_DICTS if k in doc)
+    try:
+        json.dumps(doc, ensure_ascii=False).encode()       # text no file or log here could hold
+    except (ValueError, RecursionError):
+        ok = False
     return (True, "") if ok else (False, "malformed")     # one machine's odd roster must not stop the others' syncs
 
 
@@ -758,14 +763,18 @@ def unwire(w, signers_path, identity, namespace=NAMESPACE, max_bytes=MAX_BYTES):
     a hand-over package: max_bytes=HANDOVER_MAX_BYTES)."""
     if not isinstance(w, dict) or not isinstance(w.get("doc"), str) or not isinstance(w.get("sig"), str):
         return None, "not a signed roster"
-    data = w["doc"].encode()
+    try:
+        data = w["doc"].encode()
+        w["sig"].encode()
+    except UnicodeEncodeError:
+        return None, "not a signed roster"
     if len(data) > max_bytes:
         return None, "too big"
     if not verify(data, w["sig"], signers_path, identity, namespace):
         return None, "bad signature (or this machine doesn't trust that machine's key yet: sharedbox-admin fed-trust)"
     try:
         return json.loads(data), ""
-    except ValueError:
+    except (ValueError, RecursionError):
         return None, "bad JSON"
 
 
