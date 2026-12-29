@@ -32,6 +32,36 @@ def sub(sid, week_left, week_reset_h, agents=0, plan_units=1.0, short_left=1.0, 
             "burn": burn, "preference": pref, "windows": wins}
 
 
+class OwnModelsOnly(unittest.TestCase):
+    """The Antigravity plan resells Claude and GPT models; the router never uses it for them."""
+
+    def test_choose(self):
+        g1, g2 = sub("google-1", 0.9, 98, driver="antigravity"), sub("google-2", 0.9, 98, driver="antigravity")
+        claude = sub("claude-1", 0.2, 98)
+        for model in ("claude-opus-5-5", "claude-sonnet-5-5-high", "gpt-6.3-astra", "Claude-Opus-5-5"):
+            self.assertIsNone(sbrouter.choose([g1, g2], NOW, model=model), model)
+            self.assertEqual(sbrouter.choose([g1, claude, g2], NOW, model=model)["id"], "claude-1", model)
+        for model in ("", "gemini-4-neon-high"):
+            self.assertIn(sbrouter.choose([g1, g2], NOW, model=model)["id"], ("google-1", "google-2"))
+
+    def test_rescue_leaves_the_plan(self):
+        subs = {s["id"]: s for s in (sub("google-1", 0.9, 98, driver="antigravity"), sub("google-2", 0.9, 98, driver="antigravity"),
+                                     sub("claude-1", 0.5, 98))}
+        for model in ("claude-opus-5-5", "claude-opus-5-5-high"):
+            item = {"provider": "google-1", "model": model, "interaction_mode": "default"}
+            self.assertEqual(sbroutermoves.choose_target(item, {"subs": subs}, NOW)[:2], ("claude-1", "claude-opus-5-5"))
+        del subs["claude-1"]       # nobody else has it: a Google sign-in, with a Google model
+        prov, model, *_ = sbroutermoves.choose_target(item, {"subs": subs}, NOW)
+        self.assertEqual(prov, "google-2")
+        self.assertTrue(model.startswith("gemini"), model)
+
+    def test_the_table_never_offers_it(self):
+        for fam, v in sbrouter.load_model_table()["models"].items():
+            self.assertTrue(sbrouter.serves(v["provider"], v["default_model"]), fam)
+        table = {"tiers": ["top"], "models": {"claude-x": {"provider": "antigravity", "tier": "top", "default_model": "claude-x-1"}}}
+        self.assertEqual(sbrouter.default_model_for_driver("antigravity", table=table), "")
+
+
 class RouterFormula(unittest.TestCase):
     def test_fourth_agent_avoids_nearly_empty_subscription(self):
         # 3 active agents on A (12% week left, resets in 10h) -> lasts 0.6h with a 4th -> skipped; B (84%, 98h, idle) wins
