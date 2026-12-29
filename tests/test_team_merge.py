@@ -23,7 +23,6 @@ import sbteam  # noqa: E402
 import sbteamattempt  # noqa: E402
 import sbteamchecks as checks  # noqa: E402
 import sbteammerge as merge  # noqa: E402
-import sbteamplan  # noqa: E402
 import sbteamreview  # noqa: E402
 
 MAP = """
@@ -34,13 +33,13 @@ required = ["suite"]
 
 [checks.suite]
 run = ["fake-check", "suite"]
-runner = "plain"
+runner = "exit-code"
 [checks.ui]
 run = ["fake-check", "ui"]
-runner = "plain"
+runner = "exit-code"
 [checks.api]
 run = ["fake-check", "api"]
-runner = "plain"
+runner = "exit-code"
 
 [paths]
 "ui/*.js" = ["ui"]
@@ -56,6 +55,8 @@ with open(os.environ["RUNLOG"], "a") as f:
     f.write(name + " " + os.getcwd() + "\\n")
 here = {{f for _, _, fs in os.walk(".") for f in fs}}
 print("output of", name, os.getcwd(), "token=" + "ghp_" + "a" * 36)
+if name + "-none" not in here:
+    print("===== 2 passed in 0.01s =====")
 if "slow" in here:
     time.sleep(60)
 if "wait" in here:
@@ -108,7 +109,7 @@ class TheMap(unittest.TestCase):
     def test_anything_unclear_is_an_error_and_never_an_empty_list(self):
         for old, new in (("version = 1", "version = 2"), ("version = 1", "version = true"), ("version = 1", ""), ("version = 1", "version = 1\nnew = 1"),
                          ('["suite"]', "[]"), ('["suite"]', '["nope"]'), ('["suite"]', '"suite"'), ('"push"', '"yes"'), ('"push"', "true"),
-                         ('["main"]', "[]"), ('["main"]', '["../x"]'), ('runner = "plain"', ""), ('runner = "plain"', 'runner = "bash"'),
+                         ('["main"]', "[]"), ('["main"]', '["../x"]'), ('runner = "exit-code"', ""), ('runner = "exit-code"', 'runner = "bash"'),
                          ('["fake-check", "ui"]', '"fake-check ui"'), ('["fake-check", "ui"]', "[]"), ('["fake-check", "ui"]', '["fake-check", 1]'),
                          ('"ui/*.js" = ["ui"]', '"ui/*.js" = ["gui"]'), ('"ui/*.js" = ["ui"]', '"ui/*.js" = "ui"'), ('"ui/*.js"', '"/ui/*.js"'),
                          ("[paths]", "[paths"), ("[checks.ui]", "[checks.suite]"), ("[checks.ui]", "[checks.UI]"),
@@ -150,25 +151,31 @@ class TheMap(unittest.TestCase):
 class Verdicts(unittest.TestCase):
     def test_exit_codes_are_read_per_runner(self):
         for runner, code, out, want in (
-                ("pytest", 0, "3 passed", "passed"), ("pytest", 5, "", "empty"), ("pytest", 1, "", "failed"), ("pytest", 4, "", "failed"),
-                ("plain", 5, "", "failed"), ("plain", 0, "", "passed"), ("plain", 124, "", "timeout"), ("plain", -9, "", "failed"),
+                ("pytest", 0, "3 passed in 0.12s", "passed"), ("pytest", 0, "== 1 failed, 2 passed, 1 skipped in 61.2s (0:01:01) ==", "passed"),
+                ("pytest", 0, "", "empty"), ("pytest", 0, "no tests ran in 0.01s", "empty"), ("pytest", 0, "2 skipped in 0.01s", "empty"), ("pytest", 5, "", "empty"), ("pytest", 1, "", "failed"), ("pytest", 4, "", "failed"),
+                ("exit-code", 5, "", "failed"), ("exit-code", 0, "", "passed"), ("exit-code", 124, "", "timeout"), ("exit-code", -9, "", "failed"),
                 ("unittest", 0, "Ran 3 tests in 0.1s\n\nOK", "passed"), ("unittest", 0, "Ran 0 tests in 0.0s\n\nOK", "empty"),
                 ("unittest", 5, "Ran 0 tests in 0.0s", "empty"), ("unittest", 0, "", "empty"), ("unittest", 1, "Ran 3 tests in 1s", "failed"),
-                ("node", 0, "# tests 4", "passed"), ("node", 0, "\u2139 tests 0", "empty"),
+                ("unittest", 0, "Ran 2 tests in 0.1s\n\nOK (skipped=2)", "empty"), ("unittest", 0, "Ran 0 tests in 0.1s\n\nOK (skipped=1)", "empty"),
+                ("unittest", 0, "Ran 2 tests in 0.1s\n\nOK (skipped=1, expected failures=1)", "passed"),
+                ("node", 0, "# tests 4\n# pass 4", "passed"), ("node", 0, "\u2139 tests 2\n\u2139 pass 0\n\u2139 skipped 2", "empty"),
+                ("jest", 0, "Tests:       2 skipped, 2 total", "empty"), ("vitest", 0, "      Tests  2 skipped (2)", "empty"),
                 ("jest", 0, "No tests found, exiting with code 0", "empty"), ("jest", 1, "No tests found, exiting with code 1", "empty"),
                 ("jest", 0, "Tests:       1 failed, 3 passed, 4 total", "passed"),
                 ("vitest", 0, "\x1b[2m      Tests \x1b[22m \x1b[1m\x1b[32m3 passed\x1b[39m\x1b[22m\x1b[90m (3)\x1b[39m", "passed"),
                 ("vitest", 0, "No test files found, exiting with code 0", "empty"),
-                ("go", 0, "ok  \texample.net/a\t0.01s", "passed"), ("go", 0, "?   \texample.net/a\t[no test files]", "empty"),
+                ("go", 0, "--- PASS: TestA (0.00s)\nok  \texample.net/a\t0.01s", "passed"), ("go", 0, "ok  \texample.net/a\t0.01s", "empty"),
+                ("go", 0, "--- SKIP: TestA (0.00s)\nok  \texample.net/a\t0.01s", "empty"), ("go", 0, "?   \texample.net/a\t[no test files]", "empty"),
                 ("go", 0, "ok  \texample.net/a\t0.01s [no tests to run]", "empty"),
-                ("cargo", 0, "running 0 tests\nrunning 2 tests\n", "passed"), ("cargo", 0, "running 0 tests\n", "empty"), ("cargo", 101, "running 2 tests", "failed"),
-                ("plain", 143, "[treehouse] this job was stopped because it reached its own memory limit (4G).", "stopped")):
+                ("cargo", 0, "test result: ok. 0 passed; 0 failed; 0 ignored\ntest result: ok. 2 passed; 0 failed", "passed"),
+                ("cargo", 0, "test result: ok. 0 passed; 0 failed; 3 ignored", "empty"), ("cargo", 101, "running 2 tests", "failed"),
+                ("exit-code", 143, "[treehouse] this job was stopped because it reached its own memory limit (4G).", "stopped")):
             self.assertEqual(checks.judge(runner, code, out)[0], want, (runner, code, out))
 
     def test_a_time_limit_ends_the_check_and_what_it_started(self):
         limit = shutil.which("timeout")
         with tempfile.TemporaryDirectory() as d, mock.patch.object(checks.shutil, "which", {"timeout": limit}.get):
-            c = {"run": ["sh", "-c", "sleep 300 & echo $! > pid; wait"], "runner": "plain", "dir": ".", "timeout": 1, "portable": False}
+            c = {"run": ["sh", "-c", "sleep 300 & echo $! > pid; wait"], "runner": "exit-code", "dir": ".", "timeout": 1}
             r = checks.run("x", c, d, os.path.join(d, "log"))
             self.assertEqual(r["outcome"], "timeout")
             with open(os.path.join(d, "pid")) as f:
@@ -177,16 +184,17 @@ class Verdicts(unittest.TestCase):
             with contextlib.suppress(OSError), open(f"/proc/{pid}/stat") as f:
                 self.assertIn(") Z", f.read())
 
-    def test_only_a_portable_check_may_run_on_another_machine(self):
+    def test_checks_stay_on_this_machine(self):
         with mock.patch.dict(os.environ, {"GIT_DIR": "/somewhere", "TREEHOUSE_ROUTE": ""}):
-            here, anywhere = checks.environment(), checks.environment(True)
-        self.assertEqual((here["TREEHOUSE_ROUTE"], here["TREEHOUSE_HEAVY_HERE"], anywhere["TREEHOUSE_ROUTE"]), ("local", "1", ""))
-        self.assertNotIn("GIT_DIR", {**here, **anywhere})
+            env = checks.environment()
+        self.assertEqual((env["TREEHOUSE_ROUTE"], env["TREEHOUSE_HEAVY_HERE"], "GIT_DIR" in env), ("local", "1", False))
+        with self.assertRaises(checks.BadMap):
+            checks.parse(MAP.replace("[checks.ui]", "[checks.ui]\nportable = true").encode())
 
     def test_a_folder_that_is_a_link_is_not_followed(self):
         with tempfile.TemporaryDirectory() as d:
             os.symlink("/", os.path.join(d, "ui"))
-            c = {"run": ["true"], "runner": "plain", "dir": "ui", "timeout": 5, "portable": False}
+            c = {"run": ["true"], "runner": "exit-code", "dir": "ui", "timeout": 5}
             self.assertEqual(checks.run("x", c, d, os.path.join(d, "log"))["outcome"], "failed")
             self.assertIsNone(checks.inside(d, "ui/etc"))
 
@@ -224,31 +232,26 @@ class Base(unittest.TestCase):
         git("push", "-q", "origin", "main", cwd=self.live)
         self.write(self.live, {"tracked.txt": "not saved yet\n", "new.txt": "mine\n"})
         self.before = self.snapshot()
-        # stand-ins for the neighbouring parts
-        self.rows, self.plans, self.verdicts = {}, {}, {}
+        self.judge()
 
-        def newest(k, stage="build"):
-            return ([a for a in self.rows.get(k["id"], []) if a["stage"] == stage] or [None])[-1]
-
-        def put(state, ev):
-            for i, k in state["tasks"].items():
-                k["plan"], k["attempts"] = self.plans.get(i, {}), self.rows.get(i, [])
-        def blockers(state, k):
-            return [{"task": i if i in state["tasks"] else None, "why": "waits"} for i in self.plans.get(k["id"], {}).get("needs", ())
-                    if isinstance(i, int) and (state["tasks"].get(i) or {}).get("state") != "done"]
-
-        def managed(state, ev):         # an attempt's task isn't finished by hand
-            if ev["type"] == "done" and self.rows.get(ev.get("task")) and not self.entry(ev["task"]):
-                return "This task has managed work."
-        for mod, name, fn in ((sbteamattempt, "published", lambda k, stage="build": (newest(k, stage) or {}).get("commit", "")),
-                              (sbteamattempt, "current", newest), (sbteamplan, "fold", put),
-                              (sbteamattempt, "fold", lambda state, ev: None), (sbteamattempt, "check", managed), (sbteamplan, "blockers", blockers),
-                              (sbteamplan, "check", lambda state, ev: None), (sbteamreview, "check", lambda state, ev: None),
-                              (sbteamreview, "fold", lambda state, ev: None),
-                              (sbteamreview, "verdict", lambda k, build, test="": self.verdicts.get(k["id"], "not-needed"))):
-            p = mock.patch.object(mod, name, fn, create=True)
+    def judge(self):
+        """The review's verdict is a line on the board here. RealParts goes through the real review."""
+        def fold(state, ev):
+            if ev["type"] == "decision" and ev["text"].startswith("verdict "):
+                _, i, said = ev["text"].split()
+                state["tasks"][int(i)]["said"] = said
+        for name, fn in (("fold", fold), ("check", lambda state, ev: None), ("needed", lambda k: "said" in k),
+                         ("verdict", lambda k, build, test="": k.get("said", "not-needed"))):
+            p = mock.patch.object(sbteamreview, name, fn)
             p.start()
             self.addCleanup(p.stop)
+
+    def verdict(self, i, said):
+        sbteam.append(self.tdir, {"type": "decision", "text": f"verdict {i} {said}"})
+
+    def plan(self, i, **fields):
+        """Also plans the command would refuse: anybody can write the line."""
+        sbteam.append(self.tdir, {"type": "update", "task": i, "set": fields}, check=False)
 
     def snapshot(self):
         return (git("status", "--porcelain=v2", "--branch", cwd=self.live), git("stash", "list", cwd=self.live), git("worktree", "list", cwd=self.live),
@@ -287,17 +290,25 @@ class Base(unittest.TestCase):
     def task(self, files=None, on="origin/main", commit=None, submit=True, plan=None, title="a change", stage="build"):
         i = sbteam.append(self.tdir, {"type": "task", "text": title})["id"]
         sbteam.append(self.tdir, {"type": "claim", "task": i, "as": "worker"})
-        self.plans[i] = plan or {}
+        if plan:
+            self.plan(i, **plan)
         if files is not None or commit:
-            self.publish(i, commit or self.worker(files, on))
+            self.publish(i, commit or self.worker(files, on), stage)
             if submit:
-                self.assertEqual(self.box("submit", i)[0], 0)
+                code, r = self.box("submit", i)
+                self.assertEqual(code, 0, r)
         return i
 
     def publish(self, i, commit, stage="build"):
-        self.rows.setdefault(i, []).append({
-            "stage": stage, "commit": commit, "state": "published", "gen": 1, "who": f"{sbteam.me()}/worker", "launch": "one", "base": "0" * 40,
-            "out": "work", "until": 0, "started": 1, "last": 1, "event": 1})
+        """Through the real attempts. A second commit first ends the one before as failed."""
+        k = self.state()["tasks"][i]
+        a, who = sbteamattempt.current(k, stage), {"build": "worker", "test": "tester"}[stage]
+        ev = {"type": "attempt", "task": i, "stage": stage, "as": who}
+        if not a:
+            sbteam.append(self.tdir, {**ev, "op": "start", "launch": f"{stage}-{i}", "base": self.main()})
+        elif a["state"] == "published":
+            sbteam.append(self.tdir, {**ev, "op": "fail", "gen": a["gen"], "commit": a["commit"]})
+        sbteam.append(self.tdir, {**ev, "op": "publish", "gen": a["gen"] if a else 1, "commit": commit})
 
     def box(self, *args):
         """(exit code, answer) of `box team --json merge ...`."""
@@ -398,9 +409,9 @@ class Landing(Base):
         a = self.task({"bad": "x"})
         c = self.entry(a)["commit"]
         with open(os.path.join(self.tdir, sbteam.BOARD), "a") as f:
-            f.write(json.dumps({"id": 90, "ts": time.time(), "by": "bob", "type": "merge", "op": "result", "repo": "team", "target": "main",
+            f.write(json.dumps({"id": 90, "ts": time.time(), "by": "bob", "type": "merge", "op": "result", "repo": "team:alpha", "target": "main",
                                 "run": "a" * 12, "tasks": [a], "outcome": "passed", "commit": c}) + "\n")
-            f.write(json.dumps({"id": 91, "ts": time.time(), "by": "bob", "type": "merge", "op": "push", "repo": "team", "target": "main",
+            f.write(json.dumps({"id": 91, "ts": time.time(), "by": "bob", "type": "merge", "op": "push", "repo": "team:alpha", "target": "main",
                                 "run": "a" * 12, "commit": self.main(), "base": self.main(), "members": [[a, c, ""]]}) + "\n")
         r = self.box("land")[1]
         self.assertEqual((r["landed"], [b["task"] for b in r["back"]]), ([], [a]), r)
@@ -410,7 +421,7 @@ class Landing(Base):
         second = self.worker({"api/b.py": "2"}, on=first)
         child = self.task(commit=second, submit=False)
         parent = self.task(commit=first, submit=False)
-        self.plans[child] = {"parent": parent}
+        self.plan(child, parent=parent)
         self.assertEqual(self.box("submit", child)[0], 0)
         r = self.box("land")[1]
         self.assertEqual(r["landed"], [])                      # the parent isn't in the queue yet
@@ -437,7 +448,7 @@ class Landing(Base):
         self.assertEqual(r["landed"][0]["tasks"], [parent])
         self.assertEqual(self.entry(child)["state"], "queued")
         self.assertIn("submit it again", r["waiting"][0]["why"])
-        self.assertIn("older version", self.box("land")[1]["waiting"][0]["why"])      # also once the parent is done
+        self.assertIn("older or returned version", self.box("land")[1]["waiting"][0]["why"])      # also once the parent is done
 
     def test_needs_priority_and_a_task_that_only_groups(self):
         group = self.task()
@@ -446,14 +457,15 @@ class Landing(Base):
         c = self.task({"docs/c": "1"}, plan={"needs": [a]})
         d = self.task({"docs/d": "1"}, plan={"needs": [group]})
         e = self.task({"docs/e": "1"})
-        self.plans[e] = {"needs": [d, 999, "x", None]}
+        self.plan(e, needs=[999])
         r = self.box("preview")[1]
         self.assertEqual([x["task"] for x in r["batch"]], [b, a, c])
         self.assertEqual({w["task"] for w in r["waiting"]}, {d, e})
 
     def test_changes_that_wait_for_each_other_are_shown(self):
         a, b = self.task({"docs/a": "1"}), self.task({"docs/b": "1"})
-        self.plans.update({a: {"needs": [b]}, b: {"needs": [a]}})
+        self.plan(a, needs=[b])
+        self.plan(b, needs=[a])
         r = self.box("land")[1]
         self.assertEqual((r["landed"], [w["task"] for w in r["waiting"]]), ([], [a, b]))
         self.assertIn("wait for each other", r["waiting"][0]["why"])
@@ -463,7 +475,7 @@ class Landing(Base):
         r = self.box("preview", a)[1]
         self.assertIn("api/x.py", r["widened"][0])
         self.assertEqual(sorted(c["check"] for c in r["checks"]), ["api", "suite", "ui"])
-        self.plans[a] = {"paths": ["ui", "api/**"]}
+        self.plan(a, paths=["ui", "api/**"])
         self.assertEqual(self.box("preview", a)[1]["widened"], [])
 
     def test_a_rename_and_a_removal_count_with_the_old_path(self):
@@ -474,18 +486,18 @@ class Landing(Base):
     def test_independent_tests_land_with_the_change(self):
         a = self.task({"api/x.py": "1"}, submit=False)
         self.publish(a, self.worker({"api/test_x.py": "1"}), "test")
-        self.verdicts[a] = "waiting"
+        self.verdict(a, "waiting")
         self.assertEqual(self.box("submit", a)[0], 1)
-        self.verdicts[a] = "passed"
+        self.verdict(a, "passed")
         self.box("submit", a)
         self.assertEqual(self.box("land")[0], 0)
         self.assertTrue(self.on_main("api/x.py") and self.on_main("api/test_x.py"))
 
     def test_new_commit_new_tests_or_a_new_verdict_hold_a_queued_change(self):
         a = self.task({"api/x.py": "1"})
-        self.verdicts[a] = "failed"
+        self.verdict(a, "failed")
         self.assertIn("review failed", self.box("land")[1]["waiting"][0]["why"])
-        del self.verdicts[a]
+        self.verdict(a, "passed")
         self.publish(a, self.worker({"api/test_x.py": "1"}), "test")
         self.assertIn("tests changed", self.box("land")[1]["waiting"][0]["why"])
         self.publish(a, self.worker({"api/x.py": "2"}))
@@ -580,9 +592,9 @@ class Failing(Base):
         with mock.patch.object(merge, "queue", wraps=merge.queue):
             state = {**self.state(), "freeze": {"mode": "deadline"}}
         ctx = sbteam.Context("alpha", self.tdir, sbteam.me(), "lead", {}, None)
-        m = merge.Mirror(ctx, self.repo, "team")
-        p = merge.arrange(state, m, checks.parse(self.conf.encode()), "team main", self.main())
-        self.assertEqual((sum(map(len, p["batch"])), len(p["later"])), (8, 8))
+        m = merge.Mirror(ctx, self.repo, "team:alpha")
+        p = merge.arrange(state, m, checks.parse(self.conf.encode()), "team:alpha main", self.main())
+        self.assertEqual((len(p["batch"]), len(p["later"])), (8, 8))
         r = self.box("land")[1]
         self.assertEqual((r["landed"][0]["tasks"], self.ran("suite")), (ids, 1))
 
@@ -624,8 +636,8 @@ class Failing(Base):
 
 
 class NoTests(Base):
-    conf = MAP.replace('run = ["fake-check", "ui"]\nrunner = "plain"', 'run = ["fake-check", "ui"]\nrunner = "pytest"').replace(
-        'run = ["fake-check", "suite"]\nrunner = "plain"', 'run = ["fake-check", "suite"]\nrunner = "pytest"')
+    conf = MAP.replace('run = ["fake-check", "ui"]\nrunner = "exit-code"', 'run = ["fake-check", "ui"]\nrunner = "pytest"').replace(
+        'run = ["fake-check", "suite"]\nrunner = "exit-code"', 'run = ["fake-check", "suite"]\nrunner = "pytest"')
 
     def test_a_chosen_check_without_tests_means_the_wide_one(self):
         self.task({"ui/ui-none": "1", "ui/app.js": "1"}, plan={})
@@ -752,7 +764,7 @@ class Trouble(Base):
         self.assertEqual((code, r["landed"], self.main()), (1, [], start))
         self.assertIn("needs an approval", r["stopped"])
         self.assertEqual((self.entry(a)["state"], self.state()["tasks"][a]["state"]), ("queued", "claimed"))
-        with self.assertRaisesRegex(ValueError, "merge queue"):
+        with self.assertRaisesRegex(ValueError, "managed work|merge queue"):
             sbteam.append(self.tdir, {"type": "done", "task": a})
         self.hook("pre-receive", "exit 0\n")
         self.assertEqual((self.box("land")[0], self.ran("suite")), (0, 1))      # the same commit on the same base
@@ -893,7 +905,7 @@ class Trouble(Base):
         def stolen(*args, **kw):
             r = run(*args, **kw)
             with mock.patch.object(time, "time", lambda now=time.time: now() + merge.LEASE + 5):
-                sbteam.append(self.tdir, {"type": "merge", "op": "claim", "repo": "team", "target": "main", "run": "b" * 12, "by": "bob"})
+                sbteam.append(self.tdir, {"type": "merge", "op": "claim", "repo": "team:alpha", "target": "main", "run": "b" * 12, "by": "bob"})
             return r
         with mock.patch.object(checks, "run", stolen):
             r = self.box("land")[1]
@@ -919,10 +931,10 @@ class Trouble(Base):
     def test_boards_with_anything_on_them_load(self):
         a = self.task({"docs/a": "1"})
         sha = self.entry(a)["commit"]
-        junk = [{"op": None}, {"op": []}, {"op": "submit"}, {"op": "submit", "task": "x"}, {"op": "submit", "task": 99, "commit": sha, "repo": "team", "target": "main"},
+        junk = [{"op": None}, {"op": []}, {"op": "submit"}, {"op": "submit", "task": "x"}, {"op": "submit", "task": 99, "commit": sha, "repo": "team:alpha", "target": "main"},
                 {"op": "later", "task": a}, {"op": "push", "members": [[a]]}, {"op": "landed", "members": "x", "commit": sha, "run": "z"},
-                {"op": "claim", "repo": "team", "target": "main", "run": "c" * 12, "ts": 9e99}, {"op": "claim", "repo": ["x"], "target": {}, "run": 3},
-                {"op": "result", "repo": "team", "target": "main", "run": "c" * 12, "tasks": [a, 98], "tries": 3, "spent": "x", "extra": -4, "why": []},
+                {"op": "claim", "repo": "team:alpha", "target": "main", "run": "c" * 12, "ts": 9e99}, {"op": "claim", "repo": ["x"], "target": {}, "run": 3},
+                {"op": "result", "repo": "team:alpha", "target": "main", "run": "c" * 12, "tasks": [a, 98], "tries": 3, "spent": "x", "extra": -4, "why": []},
                 {"op": "back", "repo": "../x", "target": "--force", "run": "c" * 12, "task": a, "commit": sha}]
         with open(os.path.join(self.tdir, sbteam.BOARD), "a") as f:
             for n, ev in enumerate(junk):
@@ -940,8 +952,8 @@ class Trouble(Base):
 class Addresses(Base):
     def test_which_repository(self):
         ctx = sbteam.Context("alpha", self.tdir, "ada", "", {}, None)
-        self.assertEqual(merge.where_is(None, ctx)[1], "team")
-        self.assertEqual(merge.where_is(self.live, ctx)[1], "team")       # a checkout stands for where it pushes to
+        self.assertEqual(merge.where_is(None, ctx)[1], "team:alpha")
+        self.assertEqual(merge.where_is(self.live, ctx)[1], "team:alpha")       # a checkout stands for where it pushes to
         self.assertEqual(merge.where_is("git@example.net:ada/app.git", ctx)[1], "example.net/ada/app")
         self.assertEqual(merge.where_is("https://example.net/ada/app", ctx)[1], "example.net/ada/app")
         other = os.path.join(self.tmp, "other.git")
@@ -952,77 +964,364 @@ class Addresses(Base):
                 merge.where_is(bad, ctx)
 
 
-GH = """#!{python}
-import json, os, sys
-p = os.environ["RUNLOG"] + ".gh"
-s = json.load(open(p))
-s["calls"].append(sys.argv[1:])
-if sys.argv[1] == "pr":
-    s["pr"]["isInMergeQueue"] = not s.get("refuses")
-    json.dump(s, open(p, "w"))
-    sys.exit(1)       # the answer got lost; what the host shows counts
-json.dump(s, open(p, "w"))
-print(json.dumps({{"data": {{"repository": {{"mergeQueue": s["queue"], "object": {{"associatedPullRequests": {{"nodes": [s["pr"]]}}}}}}}}}}))
-"""
+def during(fn):
+    """Do something once, right after the first check of a run."""
+    run, once = checks.run, []
+
+    def wrapped(*args, **kw):
+        r = run(*args, **kw)
+        if not once:
+            once.append(1)
+            fn()
+        return r
+    return mock.patch.object(checks, "run", wrapped)
 
 
-class HostedQueue(Base):
-    conf = MAP.replace('"push"', '"hosted"')
+class WhatWasJudged(Base):
+    """What lands is what was judged, with everything it brings along."""
 
-    def setUp(self):
-        super().setUp()
-        path = os.path.join(self.tmp, "bin", "gh")
-        with open(path, "w") as f:
-            f.write(GH.format(python=sys.executable))
-        os.chmod(path, 0o755)
-        p = mock.patch.object(merge, "where_is", lambda asked, ctx: (self.repo, "example.net/ada/app"))
-        p.start()
-        self.addCleanup(p.stop)
+    def test_another_commit_submitted_during_the_checks(self):
+        a, old = self.task({"docs/a": "1"}), None
+        old = self.entry(a)["commit"]
+        new = self.worker({"docs/bad": "1"})
 
-    def host(self, **kw):
-        path = self.log + ".gh"
-        s = {"queue": {"id": "q"}, "calls": []}
-        if os.path.exists(path):
-            with open(path) as f:
-                s = json.load(f)
-        s.update(kw)
-        with open(path, "w") as f:
-            json.dump(s, f)
-        return s
+        def replace():
+            self.publish(a, new)
+            self.box("submit", a)
+        with during(replace):
+            r = self.box("land")[1]
+        self.assertEqual((r["landed"], [b["task"] for b in r["back"]]), ([], [a]), r)
+        self.assertFalse(self.on_main("docs/a") or self.on_main("docs/bad"))
+        self.assertNotEqual(self.state()["tasks"][a]["state"], "done")
+        self.assertNotEqual(old, self.entry(a)["commit"])
 
-    def test_it_hands_over_once_and_follows_the_result(self):
-        a = self.task({"docs/a": "1"})
-        sha = self.entry(a)["commit"]
-        pr = {"number": 4, "state": "OPEN", "headRefOid": sha, "baseRefName": "main", "isInMergeQueue": False, "autoMergeRequest": None, "mergeCommit": None}
-        self.host(pr=pr)
+    def test_rejected_work_does_not_come_in_through_another_task(self):
+        no = self.worker({"api/no.py": "1"})
+        rejected = self.task(commit=no, submit=False)
+        self.verdict(rejected, "failed")
+        same = self.task(commit=no)
+        a = self.task({"api/x.py": "1"}, submit=False)
+        self.publish(a, self.worker({"api/test_x.py": "1"}, on=no), "test")
+        self.box("submit", a)
+        r = self.box("land")[1]
+        self.assertEqual(r["landed"], [])
+        self.assertEqual({w["task"]: "its review failed" in w["why"] for w in r["waiting"]}, {same: True, a: True}, r)
+        self.publish(rejected, self.worker({"api/no.py": "2"}))        # replaced, and still in the history of the others
+        self.verdict(rejected, "passed")
+        r = self.box("land")[1]
+        self.assertEqual((r["landed"], ["returned version" in w["why"] for w in r["waiting"]]), ([], [True, True]), r)
+
+    def test_old_tests_bring_no_old_build(self):
+        first = self.worker({"api/x.py": "1"})
+        a = self.task(commit=first, submit=False)
+        self.publish(a, self.worker({"api/x.py": "2"}))
+        self.publish(a, self.worker({"api/test_x.py": "1"}, on=first), "test")
+        self.box("submit", a)
+        self.assertIn("older version of its build", self.box("land")[1]["waiting"][0]["why"])
+
+    def test_a_verdict_on_something_it_brings_along_changes_during_the_checks(self):
+        sha = self.worker({"docs/a": "1"})
+        other, a = self.task(commit=sha, submit=False), self.task(commit=sha)
+        self.verdict(other, "passed")
+        with during(lambda: self.verdict(other, "failed")):
+            r = self.box("land")[1]
+        self.assertEqual((r["landed"], self.on_main("docs/a")), ([], False))
+        self.assertIn("changed while it was being checked", " ".join(r["notes"]))
+        self.assertIn("its review failed", self.entry(a)["why"] or r["waiting"][0]["why"])
+
+    def test_an_interface_nobody_provides_holds(self):
+        a = self.task({"docs/a": "1"}, plan={"requires": ["login"]})
+        r = self.box("land")[1]
+        self.assertEqual((r["landed"], [w["task"] for w in r["waiting"]]), ([], [a]))
+        self.assertIn("login", r["waiting"][0]["why"])
+        p = self.task({"docs/p": "1"}, plan={"provides": ["login"]})
+        self.assertEqual(self.box("land")[1]["landed"][0]["tasks"], [p, a])
+
+    def test_a_dependency_added_during_the_checks(self):
+        a, need = self.task({"docs/a": "1"}), self.task()
+        with during(lambda: self.plan(a, needs=[need])):
+            r = self.box("land")[1]
+        self.assertEqual((r["landed"], self.on_main("docs/a")), ([], False))
+        self.assertIn(f"#{need}", r["waiting"][0]["why"])
+
+    def test_a_prerequisite_that_was_taken_off_the_target_again(self):
         start = self.main()
+        a = self.task({"docs/a": "1"})
         self.box("land")
-        self.assertEqual((self.entry(a)["state"], self.main(), self.ran()), ("hosted", start, []))
+        git("update-ref", "refs/heads/main", start, cwd=self.repo)
+        b = self.task({"docs/b": "1"}, plan={"needs": [a]})
+        r = self.box("land")[1]
+        self.assertEqual((r["landed"], r["waiting"][0]["task"]), ([], b))
+        self.assertIn("isn't on the target any more", r["waiting"][0]["why"])
+
+    def test_after_a_split_the_project_decides_again(self):
+        a = self.task({checks.FILE: MAP.replace('land = "push"', "")})
+        b, c = self.task({"docs/bad": "1"}), self.task({"docs/c": "1"})
+        code, r = self.box("land")
+        self.assertEqual((code, [x["tasks"] for x in r["landed"]], self.on_main("docs/c")), (1, [[a]], False), r)
+        self.assertIn("doesn't let the queue land", r["stopped"])
+        self.assertEqual((self.entry(b)["state"], self.entry(c)["state"]), ("queued", "queued"))
+
+    def test_after_a_split_the_new_checks_count(self):
+        strict = MAP.replace("[checks.suite]\nrun = [\"fake-check\", \"suite\"]", "[checks.suite]\nrun = [\"false\"]")
+        self.assertNotEqual(strict, MAP)
+        self.task({checks.FILE: strict})
+        self.task({"docs/bad": "1"})
+        c = self.task({"docs/c": "1"})
+        r = self.box("land")[1]
+        self.assertEqual((len(r["landed"]), self.on_main("docs/c"), self.entry(c)["state"]), (1, False, "queued"), r)
+        self.assertIn("main itself fails", r["stopped"])
+
+    def test_a_flaky_candidate_is_not_asked_again_until_it_passes(self):
+        a = self.task({"docs/once": "1"})
         self.box("land")
-        calls = [c for c in self.host()["calls"] if c[0] == "pr"]
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0][-2:], ["--match-head-commit", sha])
-        self.host(pr={**pr, "state": "MERGED", "mergeCommit": {"oid": "e" * 40}})
-        self.box("land")
-        self.assertEqual(self.entry(a)["state"], "hosted")          # the host says merged, the target doesn't have it
-        done = self.advance({"docs/a": "1"}, "squashed")
-        self.host(pr={**pr, "state": "MERGED", "mergeCommit": {"oid": done}})
-        self.assertEqual(self.box("land")[1]["landed"], [{"commit": done, "tasks": [a]}])
+        r = self.box("land")[1]
+        self.assertEqual((r["landed"], self.ran("suite"), self.on_main("docs/once")), ([], 2, False))
+        self.assertIn("these exact changes", r["stopped"])
+        self.box("withdraw", a)
+        self.box("submit", a)
+        self.assertEqual((self.box("land")[1]["landed"], self.ran("suite")), ([], 2))
+
+
+class OnlyANote(Base):
+    """The board is what teammates say. The remote is what is."""
+
+    def line(self, **ev):
+        with open(os.path.join(self.tdir, sbteam.BOARD), "a") as f:
+            f.write(json.dumps({"id": sbteam.last_id(self.tdir) + 1, "ts": time.time(), "by": "bob", "type": "merge", "repo": "team:alpha",
+                                "target": "main", "run": "a" * 12, **ev}) + "\n")
+
+    def forge(self, a, commit, test=""):
+        members = [[a, self.entry(a)["commit"], test]]
+        self.line(op="claim")
+        self.line(op="push", commit=commit, base=self.main(), members=members)
+        self.line(op="landed", commit=commit, members=members)
+        return members
+
+    def test_a_landing_somebody_wrote_by_hand(self):
+        a = self.task({"docs/a": "1"})
+        self.forge(a, self.entry(a)["commit"])
+        self.assertNotEqual(self.state()["tasks"][a]["state"], "done")
+        row = self.box("status")[1]["entries"][0]
+        self.assertEqual((row["state"], row["unconfirmed"]), ("pushing", self.entry(a)["commit"]))
+        self.assertIn("doesn't confirm", row["why"])
+        self.assertIn("not confirmed on the remote", sbteam.board_text("alpha", self.tdir))
+        self.line(op="free")
+        r = self.box("land")[1]
+        self.assertEqual((r["landed"][0]["tasks"], self.state()["tasks"][a]["state"]), ([a], "done"))
+
+    def test_a_landing_through_the_command_s_own_door(self):
+        a = self.task({"docs/a": "1"})
+        sha, run = self.entry(a)["commit"], {"type": "merge", "repo": "team:alpha", "target": "main", "run": "a" * 12}
+        sbteam.append(self.tdir, {**run, "op": "claim"})
+        with self.assertRaisesRegex(ValueError, "only the run that built"):
+            sbteam.append(self.tdir, {**run, "op": "push", "commit": sha, "base": self.main(), "members": [[a, sha, ""]]})
+        with self.assertRaisesRegex(ValueError, "nothing with this commit"):
+            sbteam.append(self.tdir, {**run, "op": "landed", "commit": sha, "members": [[a, sha, ""]]})
+        sbteam.append(self.tdir, {**run, "op": "push", "commit": sha, "base": self.main(), "members": [[a, sha, ""]]}, check=False)
+        with self.assertRaisesRegex(ValueError, "real remote"):
+            sbteam.append(self.tdir, {**run, "op": "landed", "commit": sha, "members": [[a, sha, ""]]})
+        self.assertNotEqual(self.state()["tasks"][a]["state"], "done")
+
+    def test_a_landing_without_its_tests(self):
+        a = self.task({"api/x.py": "1"}, submit=False)
+        test = self.worker({"api/test_x.py": "1"})
+        self.publish(a, test, "test")
+        self.box("submit", a)
+        build = self.entry(a)["commit"]
+        git("update-ref", "refs/heads/main", build, cwd=self.repo)
+        self.forge(a, build, test)
+        self.line(op="free")
+        self.assertNotEqual(self.state()["tasks"][a]["state"], "done")
+        r = self.box("land")[1]
+        self.assertTrue(self.on_main("api/test_x.py"), r)
         self.assertEqual(self.state()["tasks"][a]["state"], "done")
 
-    def test_taken_out_by_the_host_or_no_queue_there(self):
+    def test_each_account_looks_for_itself(self):
         a = self.task({"docs/a": "1"})
-        pr = {"number": 4, "state": "OPEN", "headRefOid": self.entry(a)["commit"], "baseRefName": "main", "isInMergeQueue": False,
-              "autoMergeRequest": None, "mergeCommit": None}
-        self.host(pr=pr, queue=None)
-        self.assertIn("has no merge queue", self.box("land")[1]["stopped"])
-        self.assertEqual([c for c in self.host()["calls"] if c[0] == "pr"], [])
-        self.host(queue={"id": "q"}, refuses=True)
-        self.assertIn("didn't take it", self.box("land")[1]["waiting"][0]["why"])
-        self.host(refuses=False)
         self.box("land")
-        self.host(pr=pr)
-        self.assertEqual(self.box("land")[1]["back"][0]["task"], a)
+        os.environ["HOME"] = os.path.join(self.tmp, "home-of-bob")
+        events = [json.loads(ln) for ln in open(os.path.join(self.tdir, sbteam.BOARD))]
+        self.assertNotEqual(sbteam.fold(events)["tasks"][a]["state"], "done")
+        sbteam.read_events(self.tdir)        # looks into the team's repository
+        self.assertEqual(sbteam.fold(events)["tasks"][a]["state"], "done")
+
+    def test_done_by_hand_does_not_finish_a_queued_task(self):
+        a = self.task({"docs/a": "1"})
+        self.line(type="done", task=a)
+        self.assertEqual(self.state()["tasks"][a]["state"], "claimed")
+
+    def test_impossible_times(self):
+        for ts in (float("inf"), float("nan"), 1e308, 10 ** 400, -1, True, "x", None):
+            state = {"tasks": {}, "locks": {}}
+            for op in ("claim", "renew", "free"):
+                merge.fold(state, {"id": 1, "type": "merge", "op": op, "repo": "team:alpha", "target": "main", "run": "a" * 12, "ts": ts})
+            self.assertEqual(merge.queue(state)["claims"], {}, ts)
+
+
+class OneAddress(Base):
+    def test_git_settings_do_not_send_the_push_elsewhere(self):
+        other = os.path.join(self.tmp, "other.git")
+        git("clone", "-q", "--bare", self.repo, other)
+        start = git("rev-parse", "main", cwd=other)
+        with open(os.path.join(self.tmp, "home", ".gitconfig"), "a") as f:
+            f.write(f'[url "{other}"]\n\tpushInsteadOf = {self.repo}\n\tinsteadOf = {self.repo}/\n')
+        who = {f"GIT_{r}_{f}": "bob" for r in ("AUTHOR", "COMMITTER") for f in ("NAME", "EMAIL")}
+        with mock.patch.dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, **who):
+            a = self.task({"docs/a": "1"})
+        self.assertEqual(self.box("land")[1]["landed"][0]["tasks"], [a])
+        self.assertEqual((git("rev-parse", "main", cwd=other), self.on_main("docs/a")), (start, True))
+
+    def test_how_to_sign_in_is_taken_over_and_nothing_else(self):
+        with open(os.path.join(self.tmp, "home", ".gitconfig"), "a") as f:
+            f.write('[credential "https://example.net"]\n\thelper = "!f() { echo \\"x\\"; }; f"\n[http]\n\textraHeader = "Authorization: x"\n'
+                    '\tproxy = http://100.64.0.9:1\n[core]\n\thooksPath = /x\n')
+        ctx = sbteam.Context("alpha", self.tdir, "ada", "", {}, None)
+        m = merge.Mirror(ctx, self.repo, "team:alpha")
+        got = git("config", "--file", m.global_conf, "--list").splitlines()
+        self.assertEqual(sorted(got), ['credential.https://example.net.helper=!f() { echo "x"; }; f', "http.proxy=http://100.64.0.9:1"])
+
+    def test_never_into_a_repository_somebody_works_in(self):
+        ctx = sbteam.Context("alpha", self.tdir, "ada", "", {}, None)
+        work = os.path.join(self.tmp, "work")
+        git("clone", "-q", self.repo, work)
+        git("config", "receive.denyCurrentBranch", "updateInstead", cwd=work)
+        self.assertEqual(merge.where_is(f"file://{work}", ctx), (self.repo, "team:alpha"))     # stands for where it is pushed to
+        second = os.path.join(self.tmp, "second")
+        git("clone", "-q", work, second)
+        alone = os.path.join(self.tmp, "alone")
+        git("init", "-q", alone)
+        bare = os.path.join(self.tmp, "with tree.git")
+        git("clone", "-q", "--bare", self.repo, bare)
+        self.assertEqual(merge.where_is("file://" + bare.replace(" ", "%20"), ctx)[0], bare)
+        git("worktree", "add", "-q", os.path.join(self.tmp, "tree"), "main", cwd=bare)
+        for x in (second, f"file://{second}", alone, f"file://{alone}", os.path.join(alone, ".git"), bare, f"file://{bare}",
+                  os.path.join(self.repo, "objects"), "file://elsewhere/x"):
+            with self.assertRaises(merge.Stop, msg=x):
+                merge.where_is(x, ctx)
+
+
+class AsStored(Base):
+    def test_settings_and_attributes_change_nothing_a_check_sees(self):
+        home = os.path.join(self.tmp, "home")
+        with open(os.path.join(home, ".gitconfig"), "a") as f:
+            f.write('[filter "x"]\n\tsmudge = sed s/ABC/WRONG/\n\tclean = cat\n[core]\n\tautocrlf = true\n')
+        os.makedirs(os.path.join(home, ".config", "git"))
+        with open(os.path.join(home, ".config", "git", "attributes"), "w") as f:
+            f.write("* filter=x\n")
+        with mock.patch.dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, XDG_CONFIG_HOME="/nowhere", GIT_AUTHOR_NAME="bob", GIT_AUTHOR_EMAIL="b@example.net",
+                             GIT_COMMITTER_NAME="bob", GIT_COMMITTER_EMAIL="b@example.net"):
+            self.task({"docs/a": "ABC $Id$\n", "docs/.gitattributes": "* ident eol=crlf\n"})
+        seen = []
+        run = checks.run
+
+        def look(name, check, tree, *args, **kw):
+            with open(os.path.join(tree, "docs/a"), "rb") as f:
+                seen.append(f.read())
+            return run(name, check, tree, *args, **kw)
+        with mock.patch.object(checks, "run", look):
+            self.assertEqual(self.box("land")[0], 0)
+        stored = subprocess.run(["git", "cat-file", "blob", "main:docs/a"], cwd=self.repo, capture_output=True).stdout
+        self.assertEqual(set(seen), {stored})
+        self.assertIn(b"ABC $Id$", stored)
+
+    def test_a_project_with_filters_is_refused(self):
+        lfs = "[attr]big filter=lfs\n*.bin big\n"
+        a = self.task({".gitattributes": lfs, "docs/x.bin": "1"})
+        r = self.box("land")[1]
+        self.assertEqual((r["landed"], r["back"][0]["task"]), ([], a))
+        self.assertIn("Git LFS", r["back"][0]["why"])
+        self.advance({".gitattributes": lfs, "docs/x.bin": "1"})
+        self.assertIn("exactly as they are stored", self.box("check")[1]["error"])
+
+
+class NothingRan(Base):
+    conf = MAP.replace('run = ["fake-check", "suite"]\nrunner = "exit-code"',
+                       f'run = [{json.dumps(sys.executable)}, "-m", "unittest", "discover", "-s", "tests"]\nrunner = "unittest"')
+
+    def test_a_suite_that_only_skips(self):
+        text = "import unittest\n\n\nclass T(unittest.TestCase):\n    {}def test(self):\n        pass\n"
+        a = self.task({"tests/test_a.py": text.format("@unittest.skip('later')\n    ")})
+        r = self.box("land")[1]
+        self.assertEqual(r["landed"], [])
+        self.assertNotEqual(self.state()["tasks"][a]["state"], "done")
+        self.publish(a, self.worker({"tests/test_a.py": text.format("")}))
+        self.box("submit", a)
+        self.assertEqual(self.box("land")[0], 0)
+
+
+class TimeLimit(Base):
+    conf = MAP.replace('[checks.suite]\n', '[checks.suite]\ntimeout = 1\n')
+
+    def test_it_starts_with_the_check_and_not_in_the_queue(self):
+        with open(os.path.join(self.tmp, "bin", "heavy"), "w") as f:
+            f.write('#!/bin/sh\nsleep 1.5\nshift\nexec "$@"\n')
+        a = self.task({"docs/a": "1"})
+        self.assertEqual(self.box("land")[1]["landed"][0]["tasks"], [a])
+        b = self.task({"docs/slow": "1"})
+        r = self.box("land")[1]
+        self.assertEqual((r["landed"], r["back"][0]["task"]), ([], b))
+        self.assertIn("time limit", r["back"][0]["why"])
+
+
+class GettingOut(Base):
+    def test_a_push_that_took_the_list_of_checks_away(self):
+        a = self.task({checks.FILE: None})
+        Trouble.die_at(self, "after the push")
+        self.assertEqual((self.entry(a)["state"], self.box("withdraw", a)[0]), ("pushing", 1))
+        self.box("check")
+        self.assertEqual(self.state()["tasks"][a]["state"], "done")
+
+    def test_a_target_that_is_gone(self):
+        a = self.task({"docs/a": "1"})
+        Trouble.die_at(self, "after push")
+        git("update-ref", "-d", "refs/heads/main", cwd=self.repo)
+        self.assertIn("no branch main", self.box("check", "--target", "main")[1]["stopped"])
+        self.assertEqual((self.entry(a)["state"], self.box("withdraw", a)[0]), ("queued", 0))
+
+    def test_hosted_merging_is_said_to_be_missing(self):
+        with self.assertRaisesRegex(checks.BadMap, "land"):
+            checks.parse(MAP.replace('"push"', '"hosted"').encode())
+
+
+class RealParts(Base):
+    """Every part as it is, through the commands an agent types."""
+
+    def judge(self):
+        pass
+
+    def cli(self, who, *args, ok=True):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = sbteam.main(["--team", "alpha", "--as", who, "--json", *map(str, args)], {})
+        self.assertEqual(code, 0 if ok else 1, out.getvalue())
+        return json.loads(out.getvalue())
+
+    def test_from_task_to_target(self):
+        base = self.main()
+        self.cli("lead", "task", "Greet people", "--accept", "The page says hello.", "--paths", "api/**")
+        self.cli("lead", "review", "want", 1)
+        self.cli("lead", "review", "spec", 1, "--base", base)
+        for who, stage, files in (("worker", "build", {"api/hello.py": "print('hello')\n"}), ("tester", "test", {"api/test_hello.py": "pass\n"})):
+            out = self.cli(who, "attempt", "start", 1, "--stage", stage, "--launch", f"l-{stage}", "--base", base, "--out", f"o-{stage}")
+            self.assertTrue(out)
+            sha = self.worker(files, branch=f"o-{stage}")
+            self.cli(who, "attempt", "publish", 1, "--stage", stage, "--gen", 1, "--commit", sha)
+        self.assertIn("review isn't finished", self.box("submit", 1)[1]["tasks"][0]["error"])
+        revision = self.cli("lead", "review", "status", 1)["revision"]
+        self.cli("reviewer", "review", "observe", 1, "--revision", revision, "It prints hello.")
+        self.cli("reviewer", "review", "compare", 1, "--revision", revision, "passed", "Hello is there.")
+        self.cli("reviewer", "review", "verdict", 1, "--revision", revision, "passed", "It does what was asked.")
+        self.cli("lead", "merge", "submit", 1)
+        self.assertEqual(self.cli("lead", "merge", "check")["passed"][0]["tasks"], [1])
+        self.assertEqual((self.main(), self.state()["tasks"][1]["state"]), (base, "claimed"))
+        landed = self.cli("lead", "merge", "land")["landed"][0]
+        self.assertEqual((landed["tasks"], landed["commit"], self.ran("suite")), ([1], self.main(), 1))
+        self.assertTrue(self.on_main("api/hello.py") and self.on_main("api/test_hello.py"))
+        k = self.state()["tasks"][1]
+        self.assertEqual((k["state"], k["accepted"]), ("done", self.main()))
+        self.assertEqual(self.cli("bob", "wait", "--task", 1, "--timeout", 1)["events"][0]["op"], "landed")
+        self.assertEqual([r["state"] for r in self.cli("bob", "plan")["rows"]], ["done"])
 
 
 if __name__ == "__main__":

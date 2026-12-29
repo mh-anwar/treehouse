@@ -158,7 +158,9 @@ def _merge(m):
 
 
 def team(name, tdir, user, now):
-    state = sbteam.fold(_board(tdir))
+    events = _board(tdir)
+    sbteam.sbteammerge.confirm(tdir, events)
+    state = sbteam.fold(events)
     plan = _part(sbteam.sbteamplan, "plan", state, now)
     plan = plan if isinstance(plan, dict) else {}
     rows = plan.get("rows") if isinstance(plan.get("rows"), list) else []

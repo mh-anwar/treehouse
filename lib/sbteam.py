@@ -172,6 +172,7 @@ def read_events(tdir, since=0, offset=0):
         ev = _parse(line)
         if _usable(ev) and ev["id"] > since:
             out.append(ev)
+    sbteammerge.confirm(tdir, out)
     return out, offset + end
 
 
@@ -412,7 +413,7 @@ def fmt_event(ev, now=None):
     t, txt = ev.get("type"), (ev.get("text") or "").replace("\n", " ")
     to = f" -> {ev['to']}" if ev.get("to") else ""
     ref = f" #{ev['task']}" if ev.get("task") else f" {ev['path']}" if ev.get("path") else ""
-    return f"[{ev['id']}] {ago(ev.get('ts'), now)} {who}{to} {t}{ref}: {txt}"[:400]
+    return f"[{ev['id']}] {ago(ev.get('ts'), now)} {who}{to} {t}{ref}{sbteammerge.note(ev)}: {txt}"[:400]
 
 
 def summary(name, cfg=None, recent=15):
@@ -1375,6 +1376,7 @@ def main(argv, cfg, request=None):
         out(res, res["message"])
         return 0
     ctx = Context(name, tdir, user, label, cfg, out)
+    ctx.events()       # what landed counts once this account has seen it on the remote: before anything is decided
     for part in PARTS:
         code = part.run(a, ctx)
         if code is not None:
