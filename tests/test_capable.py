@@ -51,7 +51,7 @@ class World(base.FakeWorld):
 
     def __init__(self, **kw):
         super().__init__(**kw)
-        self.home = tempfile.mkdtemp()
+        self.home = tempfile.mkdtemp(dir=sbtestenv.TMP)
         self.dry, self.asks, self.cache, self.threads = kw.get("dry", False), [], {}, {}
         self.mute, self.on_ask = set(), None
         self.said = {n: {
@@ -159,7 +159,7 @@ class Needs(unittest.TestCase):
 
 class Start(unittest.TestCase):
     def setUp(self):
-        self.state, self.n, self.book = {}, 0, st.Ledger(tempfile.mkdtemp())
+        self.state, self.n, self.book = {}, 0, st.Ledger(tempfile.mkdtemp(dir=sbtestenv.TMP))
 
     def go(self, w, now=1000.0, tool="delegate_task", text=None, transcript=None, codex=False, **inp):
         self.n += 1
@@ -177,7 +177,7 @@ class Start(unittest.TestCase):
     def again(self):
         """A new day: nothing was started or refused."""
         self.state.clear()
-        self.book = st.Ledger(tempfile.mkdtemp())
+        self.book = st.Ledger(tempfile.mkdtemp(dir=sbtestenv.TMP))
 
     def to(self, w, **kw):
         return self.go(w, **kw)[0]["to"]
@@ -476,7 +476,7 @@ class Start(unittest.TestCase):
                 self.assertEqual(sum(map(len, self.state["sub_sent"].values())), 1)
 
     def test_many_at_once_with_a_real_file(self):
-        home, outs, gate = tempfile.mkdtemp(), [], threading.Barrier(8)
+        home, outs, gate = tempfile.mkdtemp(dir=sbtestenv.TMP), [], threading.Barrier(8)
 
         def one(i):
             w = World()
@@ -655,7 +655,7 @@ class Start(unittest.TestCase):
         for first in ("the one that stays", "the one that leaves"):
             for kw in ({}, {"target": {"environmentId": "e-oak"}}):
                 self.again()
-                home = tempfile.mkdtemp()
+                home = tempfile.mkdtemp(dir=sbtestenv.TMP)
                 w, store, self.book = World(), p.with_state(home), st.Ledger(home)
                 ev = {"session_id": "s1", "tool_name": "mcp__t3__delegate_task", "tool_use_id": "c1", "permission_mode": "bypassPermissions",
                       "tool_input": {"task": "Fix the cart", "isolation": "worktree", "clientRequestId": "r1", **kw}}
@@ -1053,7 +1053,7 @@ class Answer(unittest.TestCase):
     """What a machine says about itself."""
 
     def setUp(self):
-        self.home = tempfile.mkdtemp()
+        self.home = tempfile.mkdtemp(dir=sbtestenv.TMP)
         self.bin = os.path.join(self.home, ".local", "bin")
         os.makedirs(self.bin)
         self.enterContext(mock.patch.dict(os.environ, {"T3CODE_HOME": os.path.join(self.home, ".t3")}))

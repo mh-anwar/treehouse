@@ -56,7 +56,7 @@ class FakeWorld:
         self.env_needs, self.offered, self.services, self.bills = "", [], None, {}
         self.ties, self.is_warm, self.hot, self.jobs, self.asked = "", False, False, [], []
         self.pauses, self.note, self.work, self.start = {}, "", None, ""
-        self.book = p.sbstarts.Ledger(tempfile.mkdtemp())
+        self.book = p.sbstarts.Ledger(tempfile.mkdtemp(dir=sbtestenv.TMP))
         self.__dict__.update(kw)
 
     def here(self): return "birchbox"
@@ -101,7 +101,7 @@ class FakeWorld:
 
 class Place(unittest.TestCase):
     def setUp(self):
-        self.state, self.log, self.call, self.book = {}, [], {}, p.sbstarts.Ledger(tempfile.mkdtemp())
+        self.state, self.log, self.call, self.book = {}, [], {}, p.sbstarts.Ledger(tempfile.mkdtemp(dir=sbtestenv.TMP))
 
     def go(self, w=None, tool="delegate_task", session="s1", now=1000.0, mode="bypassPermissions", **inp):
         if tool == "delegate_task":
@@ -187,7 +187,7 @@ class Place(unittest.TestCase):
 
     def test_the_router_here_leaves_a_used_up_plan(self):
         import sbrouterusage
-        w = FakeWorld(pauses={"claudeAgent": {"until": 9000, "why": "x"}}, home=tempfile.mkdtemp(), cfg={"ROUTER": "1"})
+        w = FakeWorld(pauses={"claudeAgent": {"until": 9000, "why": "x"}}, home=tempfile.mkdtemp(dir=sbtestenv.TMP), cfg={"ROUTER": "1"})
         subs = {sid: {"id": sid, "driver": "claudeAgent", "billing": "subscription", "windows": [
             {"kind": "week", "left": left, "resets_at": 90000, "read_at": 990}]} for sid, left in (("claudeAgent", 0.9), ("second", 0.4))}
         sbrouterusage.save_state(w.home, {"subs": subs})
@@ -201,7 +201,7 @@ class Place(unittest.TestCase):
 
     def test_router_does_not_substitute_an_incompatible_provider(self):
         w = self.verified()
-        w.home = tempfile.mkdtemp()
+        w.home = tempfile.mkdtemp(dir=sbtestenv.TMP)
         w.cfg = {"ROUTER": "1"}
         for info in w.info.values():
             info["ready"]["second"] = "claudeAgent"
@@ -264,7 +264,7 @@ class Place(unittest.TestCase):
 
     def test_starts_at_the_same_moment_see_each_other(self):
         """Twenty hooks at once, each its own process: none may decide on numbers another one has already used."""
-        home, ctx = tempfile.mkdtemp(), multiprocessing.get_context("fork")
+        home, ctx = tempfile.mkdtemp(dir=sbtestenv.TMP), multiprocessing.get_context("fork")
         gate, q = ctx.Barrier(20), ctx.Queue()
 
         def one(i):
@@ -751,7 +751,7 @@ class Hook(unittest.TestCase):
     """The process around place(): always an answer in time, never a blocked start."""
 
     def setUp(self):
-        self.home = tempfile.mkdtemp()
+        self.home = tempfile.mkdtemp(dir=sbtestenv.TMP)
         self.sb = mock.Mock(boxes=lambda cfg: {"birchbox": "100.64.0.1", "oakbox": "100.64.0.2"})
 
     def run_hook(self, stdin='{"tool_name": "mcp__t3__delegate_task", "tool_input": {}}', cfg=None, place=None):
@@ -849,7 +849,7 @@ class Hook(unittest.TestCase):
             w.name = "birchbox"
             raise RuntimeError("x")
         for knows in (ledger, state, log, None):
-            home = tempfile.mkdtemp()
+            home = tempfile.mkdtemp(dir=sbtestenv.TMP)
             if knows:
                 knows(home)
             if knows is not ledger:
@@ -865,7 +865,7 @@ class Hook(unittest.TestCase):
         import fcntl
         ev = {**json.loads(self.NEEDS), "tool_input": {"task": "Fix it", "clientRequestId": "r1"}}
         for age, held in ((60, True), (p.RETRY_WINDOW + 60, False)):
-            home = tempfile.mkdtemp()
+            home = tempfile.mkdtemp(dir=sbtestenv.TMP)
             p.with_state(home)(lambda s: s.update(attempts={p.tracked(ev, False)["old"]: time.time() - age}))
             with open(os.path.join(home, p.STATE_REL) + ".lock", "a") as lock, mock.patch.object(p, "DEADLINE", 0.2), \
                     mock.patch.multiple(p.World, here=lambda w: "birchbox", thread=lambda w, s: None, start_note=lambda *a: "", background=lambda *a, **k: None):
@@ -881,7 +881,7 @@ class Hook(unittest.TestCase):
                                  struggling=lambda w: False, started=mock.Mock(side_effect=AssertionError("asked a machine"))), \
                 mock.patch.object(p, "LEDGER_WAIT", 0.05):
             for state in ("fine", "damaged", "locked"):
-                home = tempfile.mkdtemp()
+                home = tempfile.mkdtemp(dir=sbtestenv.TMP)
                 path = p.sbstarts.Ledger(home).path
                 os.makedirs(os.path.dirname(path))
                 if state == "damaged":
@@ -905,7 +905,7 @@ class Hook(unittest.TestCase):
         with mock.patch.multiple(p.World, here=lambda w: "birchbox", thread=lambda w, s: fake.th, start_note=lambda *a: "", background=lambda *a, **k: None):
             for body in ({"task": "Fix it", "clientRequestId": "r1", "target": {"environmentId": "e-oak"}}, {**json.loads(self.NEEDS)["tool_input"],
                                                                                                            "target": {"environmentId": "e-oak"}}):
-                home = tempfile.mkdtemp()
+                home = tempfile.mkdtemp(dir=sbtestenv.TMP)
                 ev = json.dumps({**json.loads(self.NEEDS), "tool_input": body})
                 outs, slow = [], [True]
 
@@ -1040,7 +1040,7 @@ class Checkout(unittest.TestCase):
     """The git questions, against real repositories."""
 
     def setUp(self):
-        self.d = tempfile.mkdtemp()
+        self.d = tempfile.mkdtemp(dir=sbtestenv.TMP)
         self.origin, self.repo = os.path.join(self.d, "origin.git"), os.path.join(self.d, "repo")
         self.git("init", "-q", "--bare", "-b", "main", self.origin)
         self.git("init", "-q", "-b", "main", self.repo)
@@ -1133,7 +1133,7 @@ class Checkout(unittest.TestCase):
 class RouteInfo(unittest.TestCase):
     def setUp(self):
         import sqlite3
-        self.home = tempfile.mkdtemp()
+        self.home = tempfile.mkdtemp(dir=sbtestenv.TMP)
         base = os.path.join(self.home, ".t3", "userdata")
         os.makedirs(base)
         self.env = mock.patch.dict(os.environ, {"T3CODE_HOME": os.path.join(self.home, ".t3")})
