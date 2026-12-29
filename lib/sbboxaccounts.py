@@ -1046,7 +1046,7 @@ def account_share(key, choice, box=None):
         g = groups[choice]["group"]
         if not g and not groups[choice].get("sure") and any(v["group"] == choice for m, v in groups.items() if m != choice):
             g = choice      # shared since before an upgrade, and only the machine that joined knows it
-        elif not g and groups[choice].get("waits") and choice != here:
+        elif not g and groups[choice].get("waits"):
             return {"ok": False, "error": f"{choice} can't be sure yet which machines share its {label} sign-in: "
                                           f"{', '.join(groups[choice]['waits'])} has been off since the update. Turn it on once, or say all "
                                           f"instead of {choice}."}
