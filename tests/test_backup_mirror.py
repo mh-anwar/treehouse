@@ -44,7 +44,13 @@ class Mirror(unittest.TestCase):
             with mock.patch.dict(os.environ, CACHE_DIRECTORY=tmp + '/mirror-cache'):
                 for _ in range(2):
                     mirror['copy_latest'](str(repo), 'test-only', 'oakbox', d)
+                # another folder is backed up from now on: the copy still follows the newest snapshot
+                data.write_text('changed')
+                more = d / 'more'
+                more.mkdir()
+                restic('backup', '--tag', 'hourly', '--host', 'oakbox', str(data), str(more))
+                mirror['copy_latest'](str(repo), 'test-only', 'oakbox', d)
             repo.rename(d / 'offline')
             env['RESTIC_REPOSITORY'] = tmp + '/oakbox'
-            self.assertEqual(restic('dump', 'latest', str(data)), 'saved')
-            self.assertEqual(restic('snapshots', '--json').count('"short_id"'), 1)
+            self.assertEqual(restic('dump', 'latest', str(data)), 'changed')
+            self.assertEqual(restic('snapshots', '--json').count('"short_id"'), 2)
