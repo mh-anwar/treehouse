@@ -166,8 +166,8 @@ def fold(state, ev):
                           "check": _text(ev.get("check"), 40), "commit": commit, "ts": ts,
                           "tries": ev["tries"][:4] if isinstance(ev.get("tries"), list) else []})
         del q["runs"][:-50]
-        if ev.get("outcome") == "flaky" and _sha(commit):
-            q["held"][commit] = why
+        if ev.get("outcome") == "flaky" and isinstance(ev.get("held"), str) and len(ev["held"]) == 64:
+            q["held"][ev["held"]] = why
         for j in ev["tasks"]:
             if (e := here(j)) and e["state"] == WAITING:
                 e["why"] = "" if ev.get("outcome") == "passed" else why
@@ -177,7 +177,7 @@ def fold(state, ev):
                      out=_text(ev.get("out"), BOARD_OUTPUT), told=False)
     elif op == "push":
         q["pushes"][ev["commit"]] = {"repo": ev["repo"], "target": ev["target"], "base": ev["base"], "commit": ev["commit"],
-                                     "members": ev["members"], "state": "sent", "ts": ts, "reused": ev.get("reused") is True}
+                                     "members": ev["members"], "with": ids_in(ev.get("with"))[:500], "state": "sent", "ts": ts, "reused": ev.get("reused") is True}
         for j, _, _ in ev["members"]:
             if entries[j]["state"] == WAITING:
                 entries[j]["state"] = PUSHING
@@ -191,12 +191,17 @@ def fold(state, ev):
         new = 0
         for j, commit, test in ev["members"]:
             if (e := here(j, commit)) and e["test"] == test and e["state"] != LANDED:
+                k = state["tasks"].get(j)
+                if k and k["state"] != "done" and (why := outdated(k, commit, test)):
+                    e.update(state=BACK, kind="outdated", check="", out="", told=False, said="", landed=ev["commit"],
+                             why=f"an earlier version of it landed as {ev['commit'][:12]}, but {why}")
+                    continue
                 e.update(state=LANDED, why="", landed=ev["commit"], said="")
                 new += 1
                 waited = max(0, ts - e["ts"])
                 c["waited"] += waited
                 c["waited_most"] = max(c["waited_most"], waited)
-                if k := state["tasks"].get(j):      # here and nowhere else a queued task is finished
+                if k and k["state"] != "done":      # here and nowhere else a queued task is finished
                     k.update(state="done", accepted=ev["commit"], last=ts, result=f"Landed on {ev['target']} as {ev['commit'][:12]}")
         c["landed"] += new
         c["batches"] += bool(new)
@@ -249,12 +254,17 @@ def saw(repo, target, commit, members):
 
 
 def landed(ev):
-    """The tasks an event says it finished by landing them. confirmed() tells whether that is so."""
+    """The tasks an event says it finished by landing them. finished() are those it did."""
     return [m[0] for m in ev["members"]] if ev.get("type") == "merge" and ev.get("op") == "landed" and _whole(ev) else []
 
 
 def confirmed(ev):
     return bool(landed(ev)) and _landing(ev["repo"], ev["target"], ev["commit"], ev["members"]) in _seen()
+
+
+def finished(ev):
+    """The tasks of a landing this account has seen on the remote."""
+    return landed(ev) if confirmed(ev) else []
 
 
 def note(ev):
@@ -320,8 +330,18 @@ def not_ready(state, e):
     return unjudged(k)
 
 
+def outdated(k, build, test):
+    """Why these commits aren't what the task stands for now, or ""."""
+    if published(k) != (build, test):
+        return "that isn't its current one"
+    return unjudged(k)
+
+
 def unjudged(k):
-    """Why the review of what a task published doesn't let it through, or ""."""
+    """Why what a task published isn't complete and let through by its review, or ""."""
+    tests = sbteamattempt.current(k, "test")
+    if isinstance(tests, dict) and tests.get("state") not in ("published", "accepted", "superseded"):
+        return "somebody writes independent tests for it, and they aren't published"
     said = sbteamreview.verdict(k, *published(k))
     return "" if said in ("passed", "not-needed") else "its review failed" if said == "failed" else "its review isn't finished"
 
@@ -372,10 +392,16 @@ def situation(state, members, included):
         k = state["tasks"].get(i)
         rows.append([build, test, about(i)] + ([plan_of(k), sorted(waits(state, k)[0]), waits(state, k)[1]] if k else []))
         near |= prerequisites(state, k) if k else set()
-    for i in sorted(state["tasks"]):
-        if i not in ids and (brings := sorted(revisions(state, i).keys() & included) or i in near):
-            rows.append([about(i), brings])
-    return json.dumps(rows, sort_keys=True, default=str)
+    others = [(i, brings) for i in sorted(state["tasks"]) if i not in ids
+              and (brings := sorted(revisions(state, i).keys() & included) or i in near)]
+    rows += [[about(i), brings] for i, brings in others]
+    return json.dumps(rows, sort_keys=True, default=str), [i for i, _ in others]
+
+
+def under_way(state, i):
+    """The push a task is part of that nobody has heard the end of, or None. Tasks whose work it brings along count."""
+    return next((p for p in queue(state)["pushes"].values() if p["state"] == "sent" and (i in p["with"] or i in [m[0] for m in p["members"]])),
+                None)
 
 
 # Candidates this very process built: {commit: (commits it brings, the situation it was judged in)}. A push of any other is refused.
@@ -383,7 +409,17 @@ JUDGED = {}
 
 
 def check(state, ev):
-    """Why this event may not be added now (asked under the board's lock), or None."""
+    """Why this event may not be added now (asked under the board's lock), or None. A `done` is asked about in the replay too."""
+    t, i = ev.get("type"), ev["task"] if _id(ev.get("task")) else 0
+    if t == "done" and (e := queue(state)["entries"].get(i)) and e["state"] in (WAITING, PUSHING):
+        return (f"task #{i} is in the merge queue and is done once its change is on {e['target']}. To finish or cancel it another way, take "
+                f"it out first: box team merge withdraw {i}")
+    # From here on the push can't be taken back, so what it rests on stays as it was. Saying that a worker is alive or that the
+    # result is good changes nothing.
+    if t in ("attempt", "review", "update", "done") and (p := under_way(state, i)) \
+            and not (t == "attempt" and (ev.get("op") in ("accept", "renew") or ev.get("late"))):
+        return (f"task #{i} is part of a push to {p['target']} that is under way. Try again when it has ended; if it was interrupted, "
+                f"`box team merge check --target {p['target']}` finds out how it ended")
     if ev.get("type") != "merge":
         return None
     if not _whole(ev):
@@ -394,7 +430,7 @@ def check(state, ev):
         judged = JUDGED.get(ev["commit"])
         if not judged:
             return "only the run that built and checked a candidate may push it"
-        if situation(state, ev["members"], judged[0]) != judged[1]:
+        if situation(state, ev["members"], judged[0]) != judged[1] or ev.get("with") != judged[1][1]:
             return f"what {numbers(m[0] for m in ev['members'])} build on or bring along changed while it was being checked"
     return None
 
@@ -539,6 +575,18 @@ def _bare(folder, ctx):
     return True
 
 
+def _one_way(folder, url):
+    """A checkout stands for one repository only if it fetches from and pushes to the very same address."""
+    def ask(*args):
+        r = subprocess.run(["git", "-C", folder, *args], capture_output=True, text=True, env=checks.environment(), stdin=subprocess.DEVNULL)
+        return r.stdout.splitlines() if not r.returncode else []
+    elsewhere = [x.split(" ", 1)[-1] for x in ask("config", "--get-regexp", r"^(remote\.pushdefault|branch\..*\.pushremote)$")]
+    if ask("remote", "get-url", "--all", "origin") != [url] or ask("remote", "get-url", "--push", "--all", "origin") != [url] \
+            or any(x != "origin" for x in elsewhere):
+        raise Stop("that folder fetches from one address and pushes to another, or its git settings rewrite them. Say which one is "
+                   "meant: --repo ADDRESS")
+
+
 def where_is(asked, ctx):
     """(the one address everything is fetched from and pushed to, the name the board knows it by). Default: the team's own
     repository. A checkout stands for where it is pushed to; nothing is ever pushed into a repository somebody works in."""
@@ -547,11 +595,13 @@ def where_is(asked, ctx):
         raise Stop("that isn't a repository")
     folder = _local(url, ctx)
     if folder and not _bare(folder, ctx):
-        url = _ask(folder, ctx, "config", "--get", "remote.origin.url")
+        here, url = folder, _ask(folder, ctx, "config", "--get", "remote.origin.url")
+        raw = url
         if not url or url.startswith("-") or not url.isprintable():
             raise Stop("that folder has no remote called origin, and a merge queue needs one")
         if "://" not in url and os.path.isdir(os.path.join(folder, url)):
             url = os.path.join(folder, url)
+        _one_way(here, raw)
         folder = _local(url, ctx)
         if folder and not _bare(folder, ctx):
             raise Stop(IN_USE)
@@ -848,8 +898,7 @@ def arrange(state, m, conf, where, base, only=(), good=()):
             brings = all_.keys() & inside
             if not brings:
                 continue
-            e2, k2 = q["entries"].get(o), tasks[o]
-            now = [e2["commit"], e2["test"]] if e2 and e2["state"] in (WAITING, PUSHING, LANDED) else list(published(k2))
+            k2, now = tasks[o], published(tasks[o])
             if o == i:
                 if e["test"] and any(stage != "test" and not m.within(c, e["commit"]) for c, stage in all_.items() if c in brings):
                     why = "its tests hold an older version of its build: bring them up to date and submit it again"
@@ -859,8 +908,14 @@ def arrange(state, m, conf, where, base, only=(), good=()):
                 why = f"it holds an older or returned version of task #{o}: bring it up to date and submit it again"
             elif said := unjudged(k2) if len(stale) < len(brings) else "":
                 why = f"it holds the work of task #{o}, and {said}"
-            elif k2["state"] != "done" and o not in good and (stale or e["commit"] != now[0]):
-                deps.add(o)
+            elif all(not c or c in inside or m.within(c, base) for c in now):
+                # All of it is in here. The same commit twice needs no order, work on top of other work does.
+                if k2["state"] != "done" and o not in good and e["commit"] != now[0]:
+                    deps.add(o)
+            elif k2["state"] != "done" and o not in good:
+                deps.add(o)            # the rest of its approved pair, or its current version, has to come first
+            elif o not in good:
+                why = f"it holds the work of task #{o} without the tests that go with it"
         if why:
             waiting[i] = why
         else:
@@ -1117,7 +1172,7 @@ class Work:
         if (path := self.m.filtered(c["commit"])):
             return self.finish(c, {**out, "outcome": "failed", "check": "files as stored", "why": f"{say(path, 80)} goes through a filter (such as "
                                    "Git LFS), so what is tested wouldn't be what lands"}, spent0, extra0, secs0)
-        held = queue(state)["held"].get(c["commit"])
+        held = queue(state)["held"].get(self.content(c))
         if held and self.conf["flaky"] == "hold":       # asking again until it passes is no answer
             return {**out, "outcome": "flaky", "why": f"these exact changes were {held or 'held'}. Correct the check or the change, or let the "
                     "project allow such checks"}
@@ -1126,13 +1181,14 @@ class Work:
 
         def key():
             return checks._sum([self.where, c["base"], c["commit"], c["tree"], checks.fingerprint(self.conf, sel["checks"]),
-                                checks.toolchain(self.conf, sel["checks"], self.dir)])
-        if self.green(key()):
-            return {**out, "reused": True}
-        if not self.spend(self.splitting):
-            return {**out, "outcome": "budget", "why": "the limit of test runs is used up"}
+                                checks.toolchain(self.conf, sel["checks"], said)])
         try:
             copy = self.copy(c["commit"])
+            said, copy[2] = checks.versions(self.conf, copy[0]), True
+            if said and self.green(key()):
+                return {**out, "reused": True}
+            if not self.spend(self.splitting):
+                return {**out, "outcome": "budget", "why": "the limit of test runs is used up"}
             while i < len(todo):
                 name = todo[i]
                 i += 1
@@ -1174,19 +1230,23 @@ class Work:
                 self.m.drop(copy[0])
         if out["outcome"] == "passed":
             self.proved |= {(c["commit"], checks.fingerprint(self.conf, [n])) for n, r in done.items() if r["outcome"] == "passed"}
-            if not out["unsteady"]:
+            if said and not out["unsteady"]:
                 self.green(add=key())
         elif out["outcome"] != "budget":      # kept for whoever looks into it
             with contextlib.suppress(GitError):
                 self.m.git("update-ref", f"refs/failed/{self.run}-{self.n}", c["commit"])
         return self.finish(c, out, spent0, extra0, secs0)
 
+    def content(self, c):
+        """What a candidate is, whoever put it together: its base, its files and the commits that went in."""
+        return checks._sum([self.where, c["base"], c["tree"], sorted(x for m in c["members"] for x in m[1:] if x)])
+
     def finish(self, c, out, spent0, extra0, secs0):
         """Tell the board how a candidate went."""
         said = {"passed": "passed", "budget": out["why"], "flaky": f"held: {out['why']}", "stopped": f"held: {out['why']}"}.get(
             out["outcome"], f"{out['check']} failed: {out['why']}")
         out["event"] = self.tell("result", tasks=c["order"], base=c["base"], commit=c["commit"], tree=c["tree"], outcome=out["outcome"],
-                                 check=out["check"], why=say("" if out["outcome"] == "passed" else said, 300), tries=out["tries"],
+                                 held=self.content(c), check=out["check"], why=say("" if out["outcome"] == "passed" else said, 300), tries=out["tries"],
                                  spent=self.spent - spent0, extra=self.extra - extra0, extra_secs=round(self.extra_secs - secs0, 1),
                                  text=say(f"{numbers(c['order'])}: {said}", 300))
         return out
@@ -1228,6 +1288,10 @@ class Work:
             if place(e["repo"], e["target"]) != self.where or not k or k["state"] == "done":
                 continue
             if e["state"] == BACK and not e["told"]:
+                if e.get("kind") == "outdated":
+                    self.quietly({"type": "blocked", "task": i, "text": f"Merging into {e['target']}: {e['why']}. When its current version is "
+                                  f"ready, `box team merge submit {i}` brings that in."})
+                    continue
                 self.attempt("fail", k, "build", e["commit"], child="failed")
                 a = sbteamattempt.current(self.ctx.state()["tasks"][i])
                 text = f"Merging into {e['target']}: {e['why']}. Fix it"
@@ -1274,7 +1338,10 @@ class Work:
             self.tell("landed", commit=commit, members=members, text=f"{numbers(m[0] for m in members)} landed on {self.target} as {commit[:12]}")
         except (Stop, ValueError) as e:
             raise Stop(f"{commit[:12]} is on {self.target}, but this run may not write that down ({e}). The next one will") from None
-        self.landed.append({"commit": commit, "tasks": [m[0] for m in members]})
+        entries = queue(self.ctx.state())["entries"]
+        done = [m[0] for m in members if (e := entries.get(m[0])) and e["state"] == LANDED]
+        self.landed.append({"commit": commit, "tasks": done})
+        self.notes += [f"Task #{m[0]} isn't done: {entries[m[0]]['why']}." for m in members if m[0] in entries and m[0] not in done]
 
     def push(self, c, state, reused):
         """Land a tested candidate: "landed", "moved" or "changed". The board takes the push only if everything is as it was
@@ -1282,9 +1349,9 @@ class Work:
         if self.m.fetch(self.target) != c["base"]:
             return "moved"
         included = self.m.new_commits(c["base"], c["commit"])
-        JUDGED[c["commit"]] = included, situation(state, c["members"], included)
+        JUDGED[c["commit"]] = included, (judged := situation(state, c["members"], included))
         try:
-            self.tell("push", commit=c["commit"], base=c["base"], members=c["members"], reused=bool(reused),
+            self.tell("push", commit=c["commit"], base=c["base"], members=c["members"], reused=bool(reused), **{"with": judged[1]},
                       text=f"pushing {numbers(c['order'])} to {self.target}")
         except ValueError as err:
             self.notes.append(say(str(err)).capitalize() + ".")

@@ -67,7 +67,7 @@ changes a file it didn't announce or provides an interface to others; and when a
 
 A check passes when its runner says so and its output shows that at least one test passed. Skipped tests don't count, and "no tests
 found" is never a pass, whatever the exit code. `go test` shows its tests only with `-v`. A runner whose output shows nothing (a quiet
-mode, a custom reporter) doesn't pass; when its exit code is enough for the project, the file says so with `runner = "exit-code"`.
+mode, a custom reporter) doesn't pass, and one that names a failure never does, whatever its exit code; when its exit code is enough for the project, the file says so with `runner = "exit-code"`.
 
 Checks run on this machine, through the check queue where there is one. The time limit starts when the check does.
 
@@ -80,7 +80,8 @@ A task is ready when its build is published, its review passed or isn't needed, 
 has locked hold it too. A `parent` in the plan only groups tasks and holds nothing back.
 
 The history of a change and of its independent tests is looked at, too. With another task's commit in it, declared or not, it lands only
-after or with that task, and only if that task's review lets it. The same commit under two tasks needs both verdicts. With an older or
+after or with that task, and only if that task's review lets it. That task's independent tests have to come along, also when two tasks
+published the same build. Tests somebody has started and not published hold a task. With an older or
 returned version of another task in it, it has to be brought up to date. Independent tests from the review are merged and landed with the build they belong to.
 
 ## When something fails
@@ -90,7 +91,7 @@ returned version of another task in it, it has to be brought up to date. Indepen
 - **A check fails:** the same candidate runs that check once more. Fails again: the batch is split until the change is found, within
   the budget. It goes back with the command and the end of its output (sign-ins and home folders removed). What needs it waits.
 - **Failed, then passed:** held, both results kept, and the same candidate isn't tried again. A new commit, or a target that moved, makes
-  another candidate. `flaky = "allow"` lets it through.
+  another candidate. That holds for every account: a candidate is known by its base, its files and the commits in it. `flaky = "allow"` lets it through.
 - **The target fails too:** everything is held and nobody is blamed.
 - **The machine ran out of memory, or the budget is used up:** held, nobody is blamed.
 
@@ -103,13 +104,17 @@ stays in the private copy under `refs/failed/`, the full output in the folder th
 - One run per repository and target. It renews its claim while it works; a run that died is noticed at once by the same account, and
   after 15 minutes by others.
 - The commits of every task, build and tests, are fixed when the candidate is made. A green result counts for this exact commit, base,
-  choice of checks and toolchain, only in the account that ran it.
+  choice of checks and toolchain, only in the account that ran it. The `toolchain` commands run in the candidate; when one fails,
+  no earlier result is used.
 - Right before the push the board is asked again, under its lock: the same entries, commits, verdicts, plans and dependencies, also of
   other tasks whose work comes along. Anything different starts over with a new candidate. So does every landing: what is left is planned
   again from the target and its list of checks as they are then.
+- From then until the push has ended, the board refuses changes to the attempts, reviews and plans of these tasks, and says how to go on. A
+  task is done only if what landed is still its current commit and approved. If not, it goes back with the reason.
 - Files are checked out exactly as they are stored. A project that needs a filter such as Git LFS is refused, with the reason.
 - Everything goes to one address, looked up once. Of the account's git settings only how it signs in and connects is used, never one that
-  sends a push elsewhere. A folder with a checkout stands for its `origin`. A repository somebody works in is refused.
+  sends a push elsewhere. A folder with a checkout stands for its `origin`, if it fetches from and pushes to that one address; else
+  `--repo` has to say which is meant. A repository somebody works in is refused.
 - The remote takes the push only while the target is where it was tested. Nothing is ever forced over somebody's work. The queue
   pushes with the account's own rights, and the host's protections and approvals apply.
 - After a lost answer the next `check` or `land` asks the remote first. It needs neither the list of checks nor the branch for that.
@@ -119,7 +124,11 @@ stays in the private copy under `refs/failed/`, the full output in the folder th
 Every teammate can write any line on the board by hand. So a landing on it is only a note. Each account looks at the real remote itself, and
 a task is done for it once every commit of that landing is on the target. For the team's own repository this happens by itself. For
 another one, `box team merge status --repo ADDRESS` does it, and accounts that merged there look again on every `status`. Until then the
-landing shows as unconfirmed, and tasks that need it wait.
+landing shows as unconfirmed, tasks that need it wait, and `box team wait` goes on waiting. What was seen stays: no later line takes a
+landed task back.
+
+While a task is queued or being pushed, nothing else finishes it: `box team done` and `box team attempt finish` or `cancel` are refused
+until `box team merge withdraw`.
 
 Somebody who writes the board by hand **can't**:
 - finish a queued task without its commits being on the target, by a landing or by `done`;
@@ -130,7 +139,7 @@ They **can**:
 - write a verdict or a published commit in somebody else's name. The queue believes the attempts and the review as the board has them, so
   a review is as strong as the trust among those who can write there;
 - hold others up: take the claim, return or withdraw changes, lock files;
-- mark a task done that was never in the queue.
+- mark a task done that isn't in the queue.
 
 Whoever may push to the repository can land without the queue anyway. Protect the branch at its host where that matters.
 

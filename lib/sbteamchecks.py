@@ -15,6 +15,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import tempfile
 import time
 import tomllib
 
@@ -255,9 +256,34 @@ def fingerprint(conf, names):
     return _sum([[n, conf["checks"][n]] for n in names])
 
 
-def toolchain(conf, names, cwd):
-    """What the checks are run with. Another compiler or interpreter is another result."""
-    rows = [platform.system(), platform.machine()]
+def versions(conf, tree):
+    """What the project's version commands say, asked in the candidate itself: they may be files of the project. None when one
+    fails, because then nobody knows what a result would be worth later."""
+    rows = []
+    for cmd in conf["toolchain"]:
+        with tempfile.TemporaryFile() as f:
+            try:
+                p = subprocess.Popen(cmd, cwd=tree, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT, env=environment(),
+                                     start_new_session=True)
+            except OSError:
+                return None
+            try:
+                code = p.wait(60)
+            except subprocess.TimeoutExpired:
+                code = -1
+            finally:
+                _end(p.pid)
+                p.wait()
+            f.seek(0)
+            if code:
+                return None
+            rows.append([cmd, hashlib.sha256(f.read(1 << 20)).hexdigest()])
+    return _sum(rows)
+
+
+def toolchain(conf, names, said):
+    """What the checks are run with. Another compiler or interpreter is another result. said: from versions()."""
+    rows = [platform.system(), platform.machine(), said]
     for n in names:
         prog = conf["checks"][n]["run"][0]
         if "/" not in prog and (found := shutil.which(prog)):
@@ -266,12 +292,6 @@ def toolchain(conf, names, cwd):
             rows.append([real, st.st_size, st.st_mtime_ns])
         else:
             rows.append(prog)
-    for cmd in conf["toolchain"]:
-        try:
-            r = subprocess.run(cmd, cwd=cwd, capture_output=True, stdin=subprocess.DEVNULL, timeout=60, env=environment())
-            rows.append([cmd, r.returncode, hashlib.sha256(r.stdout + r.stderr).hexdigest()])
-        except (OSError, subprocess.TimeoutExpired) as e:
-            rows.append([cmd, type(e).__name__])
     return _sum(rows)
 
 
@@ -296,6 +316,15 @@ PASSED = {"pytest": r"^=*\s*(?:\d+ [a-z]+, )*(\d+) passed\b.* in [\d.]+s", "node
           "go": r"^\s*--- PASS: ()"}
 
 
+# The runner's own word that something failed. It counts whatever the exit code is.
+FAILED = {"unittest": r"^FAILED \(", "pytest": r"^=*\s*(?:\d+ [a-z]+, )*[1-9]\d* (?:failed|errors?)\b.* in [\d.]+s",
+          "node": r"^(?:#|\u2139) fail [1-9]", "jest": r"^(?:Tests|Test Suites):\s.*?\b[1-9]\d* failed", "cargo": r"^test result: FAILED",
+          "vitest": r"^\s*(?:Tests|Test Files)\s.*?\b[1-9]\d* failed", "go": r"^\s*--- FAIL: |^FAIL\b"}
+# The runner's own line for an empty run. Not the same words somewhere in a test's output.
+EMPTY = {"unittest": r"^(?:NO TESTS RAN|Ran 0 tests in .*)$", "pytest": r"^=*\s*(?:no tests ran|\d+ deselected).* in [\d.]+s",
+         "jest": r"^No tests found, exiting with code \d+$", "vitest": r"^No test files found, exiting with code \d+$"}
+
+
 def executed(runner, out):
     """How many tests passed; None when the output doesn't say."""
     if runner == "unittest":
@@ -313,11 +342,10 @@ def judge(runner, code, out):
         return "stopped", "the machine ran out of memory for it"
     if code == 124:
         return "timeout", "it took longer than its time limit"
-    none = "it found no tests to run"
-    if code == 5 and runner in ("pytest", "unittest"):
-        return "empty", none
-    if runner in ("jest", "vitest") and re.search(r"No test(?:s| files) found", out):
-        return "empty", none
+    failed = runner in FAILED and re.search(FAILED[runner], out, re.M)
+    if not failed and code in {"pytest": (5,), "unittest": (5,), "jest": (1,), "vitest": (1,)}.get(runner, ()) \
+            and re.search(EMPTY[runner], out, re.M) and not executed(runner, out):
+        return "empty", "it found no tests to run"
     if code:
         what = {126: "its program can't be run", 127: "its program isn't there"}.get(code)
         if runner == "pytest":
@@ -328,6 +356,8 @@ def judge(runner, code, out):
         return "failed", what or f"exit code {code}"
     if runner == "exit-code":
         return "passed", ""
+    if failed:
+        return "failed", "its output says that something failed, though its exit code doesn't"
     n = executed(runner, out)
     if n:
         return "passed", ""
