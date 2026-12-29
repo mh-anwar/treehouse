@@ -860,6 +860,18 @@ class Hook(unittest.TestCase):
                 out = self.hook_in(home, json.dumps(ev))
             self.assertEqual("deny" in out, bool(knows), knows)
 
+    def test_a_request_routed_before_an_update_isnt_started_here_when_time_is_up(self):
+        """Its record is in the state file, which somebody else holds locked."""
+        import fcntl
+        ev = {**json.loads(self.NEEDS), "tool_input": {"task": "Fix it", "clientRequestId": "r1"}}
+        for age, held in ((60, True), (p.RETRY_WINDOW + 60, False)):
+            home = tempfile.mkdtemp()
+            p.with_state(home)(lambda s: s.update(attempts={p.tracked(ev, False)["old"]: time.time() - age}))
+            with open(os.path.join(home, p.STATE_REL) + ".lock", "a") as lock, mock.patch.object(p, "DEADLINE", 0.2), \
+                    mock.patch.multiple(p.World, here=lambda w: "birchbox", thread=lambda w, s: None, start_note=lambda *a: "", background=lambda *a, **k: None):
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                self.assertEqual("deny" in self.hook_in(home, json.dumps(ev)), held)
+
     def test_an_id_repeated_ten_times_here_is_never_held_whatever_the_ledger(self):
         """As it always was: the call reaches T3 unchanged each time, and T3 answers with the first result."""
         import fcntl

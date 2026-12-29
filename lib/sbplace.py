@@ -1429,8 +1429,9 @@ def by_needs(w, store, now, here, c):
 
     def judge_all(s):
         mine = (answers.get(here) or {}).get("sign_ins") or {}
-        heard = s["heard"] = sbcapable.hear(s.get("heard"), answers, model, now)
-        subs = sbcapable.shared(sbcapable.with_pauses(answers, heard_from(heard, told, answers, model, now)), s.get("sub_sent") or {}, here, now)
+        heard = s["heard"] = sbcapable.newest(s.get("heard"), sbcapable.observations(answers, model, sign_key), now)
+        heard = s["heard"] = sbcapable.newest(heard, [e for x, i in told.items() for e in told_by(x, i, heard, model, now)], now)
+        subs = sbcapable.shared(sbcapable.with_pauses(answers, heard, model, now, sign_key), s.get("sub_sent") or {}, here, now)
         coming = pending(s.get("sent") or [], now)
         room = rooms(at["rows"], at["speeds"], coming, sbmulti.PENDING_CORES)
         rows, has, enough = {}, {}, len(late) + len(refused_by) >= MAX_TRIES
@@ -1534,19 +1535,22 @@ def by_needs(w, store, now, here, c):
                       "tell": tell, "address": address.get("note") or "", "sub": rows[to]["sub"] if to else ""}}
 
 
-def heard_from(heard, told, answers, model, now):
-    """{machine: {sign-in: ...}}: the pauses machines reported, to a question or in their _route-info (told), that no later answer of the same machine
-    took back. Only until they are over: sbcapable.shared weighs them against newer proof."""
-    out = {}
-    for x, info in told.items():
-        rows, seen = info.get("paused"), sbcapable.number(info.get("ts")) or 0
-        for i, r in enumerate(rows if isinstance(rows, list) and (x not in answers or seen > answers[x]["ts"]) else ()):
-            a = sbcapable.word(r.get("allowance"), sbcapable.HASH_RE) if isinstance(r, dict) else ""
-            if a and sbpause.paused_in([r], "", model, now, same=a):
-                out.setdefault(x, {})[f"told {i}"] = sbcapable.only_paused("", a, r["until"], r["at"])
-    for e in heard:
-        if e["model"] in ("", model):
-            out.setdefault(e["machine"], {})[e["sid"]] = sbcapable.only_paused(e["driver"], e["allowance"], e["until"], e["at"])
+def sign_key(sid):
+    """How a _route-info names a sign-in in its pauses."""
+    return sbpause._hash("sign-in", sid)
+
+
+def told_by(machine, info, heard, model, now):
+    """What a machine's _route-info says about pauses, as sbcapable.newest takes it. It lists all of them, so what it leaves out has room."""
+    rows, out = info.get("paused"), []
+    if not isinstance(rows, list):
+        return []
+    rows = [r for r in rows if isinstance(r, dict) and sbcapable.word(r.get("sign_in")) and sbpause.paused_in([{**r, "allowance": "x"}], "", model, now, same="x")]
+    for key in {e["key"] for e in heard if e["machine"] == machine} | {r["sign_in"] for r in rows}:
+        for scope in {"", model}:
+            r = max((r for r in rows if r["sign_in"] == key and (r["scope"] == "account") == (scope == "")), key=lambda r: r["until"], default={})
+            out.append({"machine": machine, "key": key, "sid": "", "driver": "", "allowance": sbcapable.word(r.get("allowance"), sbcapable.HASH_RE), "model": scope,
+                        "until": r.get("until", 0), "at": r.get("at", 0), "seen": sbcapable.number(info.get("ts")) or 0})
     return out
 
 
@@ -1682,14 +1686,17 @@ def place(event, w, store, now):
     if work["old"] and (work["attempt"] or 1) < 2 and store(lambda s: recent(s, "attempts", work["old"], now, RETRY_WINDOW)):
         return hold("that request was already routed", "treehouse: this request was already routed before an update. Check its original task or thread "
                     f"before starting another copy. {sbstarts.way_on([], work)}")
+
+    def known():
+        """The ledger, with a start that is only noted in the state file."""
+        row = w.work and store(lambda s: noted_here(s, work, now, here))
+        return [*book.read(now), *([row] if row else [])]
     try:
-        rows = book.read(now)
+        rows = known()
     except sbstarts.Damaged:
         if w.work:
             return untracked()
         rows = []
-    if w.work and (row := store(lambda s: sbstarts.noted(work, now, here, lambda k: recent(s, "local", k, now, sbstarts.KEEP)))):
-        rows.append(row)
     if not elsewhere and (first := sbstarts.only_here(rows, work, here)):
         return again(first)
     by_id = bool(work["request"]) and not work["block"] and not elsewhere and not any(e["block"] for e in sbstarts.same(rows, work))
@@ -1716,18 +1723,25 @@ def place(event, w, store, now):
         out = {**(out or {}), "additionalContext": " ".join(x for x in ((out or {}).get("additionalContext"), text) if x)}
     if w.work:
         try:
-            out, taken = reserve(event, call, w, now, book, settled, entry["to"], out, who, by_id)
-            first = sbstarts.only_here(book.read(now), work, here) if taken and not elsewhere else None
+            out, taken = reserve(event, call, w, store, now, book, settled, entry["to"], out, who, by_id)
+            first = sbstarts.only_here(known(), work, here) if taken and not elsewhere else None
         except sbstarts.Damaged:
-            store(lambda s: uncount(s, entry["to"], now))
+            store(lambda s: (uncount(s, entry["to"], now), [(s.get("away") or {}).pop(k, None) for k in away_keys(work)]))
             return untracked() if by_id else hold("its start couldn't be reserved", sbstarts.NO_LEDGER[1])
         if taken:
             store(lambda s: uncount(s, entry["to"], now))
             return again(first) if first else hold("the same work is being started by another call", taken)
         entry["start"] = w.start
-        if work["request"] and entry["to"] != here:
-            store(lambda s: stamp(s, "away", work["request"], now))
     return entry, out
+
+
+def noted_here(state, work, now, here):
+    return sbstarts.noted(work, now, here, lambda k: recent(state, "local", k, now, sbstarts.KEEP))
+
+
+def away_keys(work):
+    """What a start on another machine is noted by in the state file: its request, and its text when it had a block."""
+    return [k for k in (work["request"], *(work["tasks"] if work["block"] else ())) if k]
 
 
 def may_run_here(home, here, work, now, call=""):
@@ -1739,26 +1753,25 @@ def may_run_here(home, here, work, now, call=""):
             rows.append({"task": work["tasks"][0] if work["tasks"] else "", "request": work["request"], "attempt": 1, "block": False, "to": here,
                          "id": sbstarts.new_id(), "ts": now, "state": "open", "call": call, "marked": False, "sub": "", "model": ""})
         return not any(e["block"] or here and e["to"] != here for e in live)
-    book = sbstarts.Ledger(home)
-    with contextlib.suppress(sbstarts.Damaged):
-        return book.change(now, look, wait=0.2)
-    state, may = {}, None
+    book, state, may = sbstarts.Ledger(home), {}, None
     with contextlib.suppress(OSError, ValueError, RecursionError):
         with open(os.path.join(home, STATE_REL)) as f:
             state = json.load(f)
     state = state if isinstance(state, dict) else {}
+    if recent(state, "attempts", work["old"], now, RETRY_WINDOW):      # routed before an update
+        return False
+    with contextlib.suppress(sbstarts.Damaged):
+        return book.change(now, look, wait=0.2)
     with contextlib.suppress(sbstarts.Damaged):
         may = look(book.read(now))
     if may is None:
         may = not recent(state, "away", work["request"], now, sbstarts.KEEP) and not in_log(home, work, now)
-    if may and not recent(state, "attempts", work["old"], now, RETRY_WINDOW):
-        note_local(home, work, now)
-        return True
-    return False
+    return may and note_local(home, work, now)
 
 
 def note_local(home, work, now, wait=0.2):
-    """The state file's own note of a start here, when the ledger takes none. As quick as the hook needs it: a lock that isn't free is left."""
+    """The state file's own note of a start here, when the ledger takes none. False when the same work was noted as gone elsewhere: both notes are made
+    under this file's lock, so of two calls at once one sees the other. As quick as the hook needs it: a lock that isn't free is left."""
     import fcntl
     path, end = os.path.join(home, STATE_REL), time.monotonic() + wait
     with contextlib.suppress(OSError):
@@ -1769,7 +1782,7 @@ def note_local(home, work, now, wait=0.2):
                     break
                 except OSError:
                     if time.monotonic() >= end:
-                        return
+                        return True
                     time.sleep(0.01)
             try:
                 with open(path) as f:
@@ -1777,16 +1790,20 @@ def note_local(home, work, now, wait=0.2):
             except (FileNotFoundError, ValueError):
                 state = {}
             state = state if isinstance(state, dict) else {}
-            for key in filter(None, (work["request"], *work["tasks"])):
+            keys = [k for k in (work["request"], *work["tasks"]) if k]
+            if any(recent(state, "away", k, now, sbstarts.KEEP) for k in keys):
+                return False
+            for key in keys:
                 stamp(state, "local", key, now)
             sbbalance.write_json(path, state)
+    return True
 
 
 def in_log(home, work, now):
     return any(e.get("request") == work["request"] and e.get("to") and e["to"] != e.get("from") and now - e["ts"] < sbstarts.KEEP for e in read_log(home))
 
 
-def reserve(event, call, w, now, book, settled, to, out, who, by_id):
+def reserve(event, call, w, store, now, book, settled, to, out, who, by_id):
     """The one way to a start of tracked work: (the output with the start's id in its text, "") once it is in the ledger, or (output, why it may
     not start). by_id: only its request id is tracked; on this machine T3 compares its text, which stays as it is."""
     tool, inp, codex = call
@@ -1795,10 +1812,19 @@ def reserve(event, call, w, now, book, settled, to, out, who, by_id):
     start = w.start = sbstarts.new_id()
     marked = None if asks or by_id and to == w.here() else with_note(tool, final, sbstarts.note(start))      # Codex takes a changed call only with a yes to its own question
     sel = (final.get("modelSelection") if tool == "t3_thread_launch" else final.get("target")) or {}
+
+    def leave(s):
+        """The last look before a start leaves this machine, and its own note, in one step (note_local)."""
+        row = noted_here(s, w.work, now, w.here())
+        if not row or not sbstarts.against([row], w.work):
+            for k in away_keys(w.work):
+                stamp(s, "away", k, now)
+        return row
     taken = book.change(now, lambda rows: sbstarts.add(rows, w.work, settled, {
         "to": to, "id": start, "ts": now, "call": str(event.get("tool_use_id") or "")[:200], "marked": bool(marked),
         "sub": str(who[0] or sel.get("instanceId") or sel.get("providerInstanceId") or "")[:200], "model": str(who[1] or sel.get("model") or "")[:200],
-        "routed": as_first(event, w, inp) if by_id and to == w.here() and "updatedInput" in (out or {}) else ""}),
+        "routed": as_first(event, w, inp) if by_id and to == w.here() and "updatedInput" in (out or {}) else ""},
+        (lambda: store(leave)) if to != w.here() else (lambda: None)),
         wait=LEDGER_WAIT if by_id else None)
     if marked and not taken:
         out = {**(out or {}), "updatedInput": marked, **({"permissionDecision": "allow"} if codex else {})}

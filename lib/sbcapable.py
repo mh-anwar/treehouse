@@ -304,38 +304,54 @@ def only_paused(driver, allowance, until, at):
             "paused": {"until": until, "at": at}}
 
 
-def hear(kept, answers, model, now):
-    """What to remember about used-up allowances: [{"machine", "sid", "driver", "allowance", "model" ("" for every one), "until", "at", "seen"}]. seen:
-    when the machine was asked. Only what the same machine said later takes a pause back: an answer may be read long after it was given."""
-    names = ("machine", "sid", "driver", "allowance", "model")
-    out = [e for e in kept if isinstance(e, dict) and all(isinstance(e.get(k), str) for k in names) and number(e.get("until"), now)
-           and number(e.get("at")) is not None and number(e.get("seen")) is not None and not (
-               e["model"] in ("", model) and e["sid"] in (answers.get(e["machine"]) or {"sign_ins": ()})["sign_ins"]
-               and answers[e["machine"]]["ts"] > max(e["seen"], e["at"]))] if isinstance(kept, list) else []
+def observations(answers, model, key):
+    """What the machines' answers say about used-up allowances, for newest(): that there is room is an observation too. An answer is about one
+    model; it also says whether the sign-in is used up for every model ("")."""
+    out = []
     for n, a in answers.items():
         for sid, x in a["sign_ins"].items():
-            p, r = x["paused"], x["plan"] or {}
-            stops = [(p["until"], p["at"], "" if p["all"] else model)] if p else []
-            if r.get("refused") in ("out", "short"):
-                stops.append((r["until"], a["ts"], model))
-            for until, at, m in stops:
-                e = {"machine": n, "sid": sid, "driver": x["driver"], "allowance": x["allowance"], "model": m, "until": until, "at": at, "seen": a["ts"]}
-                if until > now and e not in out:
-                    out.append(e)
-    return out[-500:]
+            p, plan, said = x["paused"], x["plan"] or {}, {"": (0, 0), model: (0, 0)}
+            if p:
+                said["" if p["all"] else model] = (p["until"], p["at"])
+            if plan.get("refused") in ("out", "short"):
+                said[model] = max(said[model], (plan["until"], a["ts"]))
+            out += [{"machine": n, "key": key(sid), "sid": sid, "driver": x["driver"], "allowance": x["allowance"], "model": m, "until": until, "at": at,
+                     "seen": a["ts"]} for m, (until, at) in said.items()]
+    return out
 
 
-def with_pauses(answers, heard):
-    """{machine: {sid: clean_sign_in}} of the answers, with the pauses that were heard besides."""
-    out = {n: {**heard.get(n, {}), **a["sign_ins"]} for n, a in answers.items()}
-    for n, mine in heard.items():
-        if n not in answers:
-            out[n] = mine
+def newest(kept, new, now):
+    """One observation per machine, sign-in and scope: the last one made, whenever it is read. {"machine", "key" (the sign-in), "sid" (its name, "" when
+    not known), "driver", "allowance", "model" ("" for every one), "until" (0: there is room), "at", "seen" (when it was made)}."""
+    best = {}
+    for e in [*(kept if isinstance(kept, list) else ()), *new]:
+        if not isinstance(e, dict) or any(not isinstance(e.get(k), str) for k in ("machine", "key", "sid", "driver", "allowance", "model")) or any(
+                number(e.get(k)) is None for k in ("until", "at", "seen")) or now - e["seen"] > 86400 and e["until"] <= now:
             continue
-        for sid, x in mine.items():
-            own = out[n][sid]
-            if own is not x and (not own["paused"] or own["paused"]["until"] < x["paused"]["until"]):
-                out[n][sid] = {**own, "paused": x["paused"]}
+        k = e["machine"], e["key"], e["model"]
+        old = best.get(k)
+        if not old or (e["seen"], e["until"]) > (old["seen"], old["until"]):
+            best[k] = {**e, **{f: e[f] or (old or e)[f] for f in ("sid", "driver", "allowance")}}
+    return sorted(best.values(), key=lambda e: e["seen"])[-500:]
+
+
+def with_pauses(answers, heard, model, now, key):
+    """{machine: {sid: clean_sign_in}} of the answers, with the pauses that hold by the newest observations, silent machines' included."""
+    held = {}
+    for e in heard:
+        k = e["machine"], e["key"]
+        if e["until"] > now and e["model"] in ("", model) and e["until"] > held.get(k, {"until": 0})["until"]:
+            held[k] = e
+    out = {}
+    for n, a in answers.items():
+        out[n] = {}
+        for sid, x in a["sign_ins"].items():
+            e, plan = held.pop((n, key(sid)), None), x["plan"]
+            if plan and plan["refused"] in ("out", "short"):      # it is among the observations
+                plan = {**plan, "refused": ""}
+            out[n][sid] = {**x, "plan": plan, "paused": {"until": e["until"], "at": e["at"]} if e else None}
+    for (n, k), e in held.items():
+        out.setdefault(n, {})[e["sid"] or k] = only_paused(e["driver"], e["allowance"], e["until"], e["at"])
     return out
 
 

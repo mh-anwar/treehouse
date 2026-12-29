@@ -650,6 +650,31 @@ class Start(unittest.TestCase):
         self.assertTrue(self.to(World(), text="Fix the cart", clientRequestId="r2"))
         self.assertTrue(self.to(World(), text=block(attempt=2), clientRequestId="r1"))
 
+    def test_two_calls_with_one_id_while_the_ledger_is_busy(self):
+        """One is noted here in the state file after the other has looked for such a note, and before that one leaves."""
+        for first in ("the one that stays", "the one that leaves"):
+            for kw in ({}, {"target": {"environmentId": "e-oak"}}):
+                self.again()
+                home = tempfile.mkdtemp()
+                w, store, self.book = World(), p.with_state(home), st.Ledger(home)
+                ev = {"session_id": "s1", "tool_name": "mcp__t3__delegate_task", "tool_use_id": "c1", "permission_mode": "bypassPermissions",
+                      "tool_input": {"task": "Fix the cart", "isolation": "worktree", "clientRequestId": "r1", **kw}}
+                w.book, w.home, work, here = self.book, home, p.tracked(ev, False), []
+                if first == "the one that stays":
+                    load = w.book._load
+
+                    def busy():                              # inside the lock of the one that leaves
+                        if here == [] and sys._getframe(1).f_code.co_name == "change":
+                            here.append(p.note_local(home, work, 1000.0))
+                        return load()
+                    w.book._load = busy
+                e, out = p.place(ev, w, store, 1000.0)
+                if first == "the one that leaves":
+                    here.append(p.note_local(home, work, 1000.0))
+                self.assertEqual((e["to"] == "oakbox") + (here == [True]), 1, (first, kw, e, here))
+                self.assertEqual(here, [first == "the one that stays"])
+                self.assertEqual((out or {}).get("permissionDecision") == "deny", first == "the one that stays" and bool(kw))
+
     def test_a_start_noted_only_in_the_state_file_counts_like_any_other(self):
         """The ledger was locked when it started here."""
         w = World()
@@ -819,7 +844,46 @@ class Start(unittest.TestCase):
         self.assertEqual(self.to(world(out), now=1005.0, text=block(tools="node") + "b"), "birchbox")      # another question hears of the pause
         self.assertEqual(self.to(world(out), now=1010.0, text=block() + "c"), "birchbox")                  # the first answer is read again
         self.assertEqual(self.to(world(), now=1030.0, text=block(tools="node >=1") + "d"), "oakbox")       # said later: it is over
-        self.assertEqual(self.state["heard"], [])
+        self.assertEqual({e["until"] for e in self.state["heard"]}, {0})
+
+    def test_one_observation_is_kept_and_an_older_one_revives_nothing(self):
+        def seen(at, until, **kw):
+            return {"machine": "oakbox", "key": "k", "sid": "s", "driver": "codex", "allowance": "", "model": "", "until": until, "at": 5, "seen": at, **kw}
+        rnd = random.Random(3)
+        for last in (seen(300, 0), seen(300, 2000), seen(300, 9000)):
+            every = [seen(100, 9000), seen(200, 0), seen(250, 5000), last]
+            for _ in range(10):                              # in whichever order they are read, and read again later
+                rnd.shuffle(every)
+                kept = []
+                for e in [*every, *every]:
+                    kept = c.newest(kept, [e], 1000)
+                self.assertEqual(kept, [last])
+            self.assertEqual(c.newest(kept, every, 3000), [last])        # over by itself: an older, longer one doesn't come back
+        self.assertEqual(len(c.newest([], [seen(1, 0), seen(1, 0, model="m"), seen(1, 0, key="l"), seen(1, 0, machine="elmbox"), {"seen": 1}, 7], 1000)), 4)
+
+    def test_a_later_all_clear_beats_an_older_pause_that_is_read_again(self):
+        def world(paused=None, refused=""):
+            w = World()
+            w.cache = cache
+            w.data["elmbox"] = None
+            w.said["birchbox"]["sign_ins"]["claudeAgent"]["allowance"], w.said["oakbox"]["sign_ins"]["claudeAgent"]["allowance"] = "b" * 16, "a" * 16
+            w.said["oakbox"]["sign_ins"]["claudeAgent"].update(paused=paused, plan=plan(0.9, 90000, refused=refused, until=5000 if refused else 0))
+            return w
+        for kw in (dict(paused={"until": 5000, "at": 900, "all": True}), dict(refused="out")):
+            self.again()
+            cache = {}
+            self.assertEqual(self.to(world(**kw), text=block() + "a"), "birchbox")
+            self.assertEqual(self.to(world(), now=1005.0, text=block(tools="node") + "b"), "oakbox")       # another question: there is room again
+            self.assertEqual(self.to(world(), now=1010.0, text=block() + "c"), "oakbox", kw)              # the first answer, still kept
+        self.again()                                         # a _route-info from before says it as well
+        cache = {}
+        w = world()
+        w.info["oakbox"].update(ts=900.0, paused=[{"sign_in": p.sign_key("claudeAgent"), "allowance": "a" * 16, "scope": "account", "for": "",
+                                                   "until": 5000, "at": 890}])
+        self.assertEqual(self.to(w, text=block() + "a"), "oakbox")
+        w.data["oakbox"], w.data["elmbox"], w.data["birchbox"] = None, base.box(24), base.box(8, load1=8, load5=8)
+        w.said["elmbox"]["sign_ins"]["claudeAgent"]["allowance"] = "a" * 16
+        self.assertEqual(self.to(w, now=1100.0, text=block() + "b"), "elmbox")       # silent now, and still the later word counts
 
     def test_a_pause_from_the_background_beats_an_older_answer(self):
         w, cache = World(), {}
