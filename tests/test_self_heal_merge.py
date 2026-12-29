@@ -58,8 +58,7 @@ class Workflow(unittest.TestCase):
         self.event = {"workflow_run": self.run, "repository": self.repo}
         self.pr = {"state": "open", "draft": False, "mergeable_state": "clean", "commits": 1,
                    "head": {"repo": self.repo, "sha": self.head}, "base": {"ref": "main", "sha": self.base}}
-        self.jobs = {"total_count": 2, "jobs": [{"name": "lint", "conclusion": "success"},
-                                              {"name": "vm", "conclusion": "success"}]}
+        self.jobs = self.passed("lib/sharedbox-backup")
         self.data = {"actions/workflows/checks.yml": {"id": 5}, "actions/runs/4": dict(self.run),
                      "actions/runs/4/attempts/1/jobs?per_page=100": self.jobs, "pulls/7": self.pr, "pulls/7/reviews?per_page=100": []}
         self.rules = {"strict_required_status_checks_policy": True, "required_status_checks": [{"context": "lint"}, {"context": "vm"}]}
@@ -67,6 +66,11 @@ class Workflow(unittest.TestCase):
         self.runs = {"total_count": 1, "workflow_runs": [dict(self.run)]}
         self.data[f"actions/workflows/checks.yml/runs?event=pull_request&head_sha={self.head}&per_page=100"] = self.runs
         self.writes = []
+
+    @staticmethod
+    def passed(*files):
+        names = ["lint", "vm", "plan", *(f"test ({t})" for t in gate.vm_tests.needed(files))]
+        return {"total_count": len(names), "jobs": [{"name": n, "conclusion": "success"} for n in names]}
 
     def request(self, path, **fields):
         if fields:
@@ -83,9 +87,22 @@ class Workflow(unittest.TestCase):
         self.assertFalse(self.check(files=[]))
         self.assertTrue(self.check())
         self.assertEqual(self.writes, [("pulls/7/merge", {"sha": self.head, "merge_method": "merge"})])
-        self.jobs["jobs"][1]["conclusion"] = "skipped"
-        self.assertFalse(self.check())
+        jobs = self.jobs["jobs"]
+        self.assertGreater(len(jobs), 3)
+        for j in jobs:       # each one counts: not passed, or not there
+            for how in ("failure", "skipped", "cancelled", None):
+                with self.subTest(job=j["name"], how=how), patch.dict(j, conclusion=how):
+                    self.assertFalse(self.check())
+            with patch.dict(self.jobs, total_count=len(jobs) - 1, jobs=[x for x in jobs if x is not j]):
+                self.assertFalse(self.check(), j["name"])
+        self.assertFalse(self.check(files=["lib/sbwarn.py"]), "other tests than this change needs")
+        self.assertFalse(self.check(files=["docs/file.md"]))
+        nothing = {"plan": "success", "lint": "success", "test": "skipped", "vm": "skipped"}
+        self.jobs.update(total_count=4, jobs=[{"name": n, "conclusion": c} for n, c in nothing.items()])
         self.assertTrue(self.check(files=["docs/file.md"]))
+        self.assertFalse(self.check())
+        self.jobs["jobs"][1]["conclusion"] = "failure"
+        self.assertFalse(self.check(files=["docs/file.md"]))
 
     def test_no_write_for_untrusted_stale_or_incomplete_checks(self):
         for obj, fields in (

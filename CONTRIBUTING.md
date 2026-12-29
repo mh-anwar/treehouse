@@ -42,9 +42,9 @@ Then test on a throwaway NixOS VM, and walk through the join page with a second 
 
 ## What GitHub checks
 
-`.github/workflows/checks.yml` runs the quick checks (3 minutes) for every pull request and every push to main. When they
-pass, a pull request also gets the NixOS VM tests its files need (`.github/vm_tests.py` has the rules; add a new test
-there). A draft gets the quick checks only, so keep work in progress a draft and push finished steps, not every edit.
+`.github/workflows/checks.yml` runs the quick checks (about 6 minutes) for every pull request and every push to main. Beside
+them a pull request gets the NixOS VM tests its files need, each on a runner of its own (`.github/vm_tests.py` has the rules; add
+a new test there). The check `vm` passes when all of them did. A draft gets the quick checks only, so keep work in progress a draft and push finished steps, not every edit.
 `gh workflow run checks --ref BRANCH` runs all of them. The nightly runs all of them on main.
 
 ## Releases

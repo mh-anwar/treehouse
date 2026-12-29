@@ -108,7 +108,14 @@ def merge(event, base, signer, request=api):
         return False
     jobs = request(f"{path}/attempts/{int(run['run_attempt'])}/jobs?per_page=100")
     results = {j["name"]: j["conclusion"] for j in jobs["jobs"]}
-    if jobs["total_count"] != 2 or results != {"lint": "success", "vm": "success" if vm_tests.needed(paths) else "skipped"}:
+    needed = vm_tests.needed(paths)
+    if jobs["total_count"] != len(results):
+        return False
+    if needed:       # exactly the tests this change needs, each one passed
+        if results != dict.fromkeys(["plan", "lint", "vm", *(f"test ({t})" for t in needed)], "success"):
+            return False
+    elif (results.pop("plan", ""), results.pop("lint", ""), results.pop("vm", "")) != ("success", "success", "skipped") \
+            or set(results.values()) - {"skipped"}:
         return False
     target = f"pulls/{int(ref['number'])}"
     # Honor explicit review holds even on branches where GitHub would allow a merge without approval.

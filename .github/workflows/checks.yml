@@ -1,8 +1,8 @@
 name: checks
-# One workflow for every check. The quick ones (3 minutes) run for each pull request and each push to main; the NixOS VM
-# tests only after they passed, only for a pull request that isn't a draft, and only those its files need
-# (.github/vm_tests.py). All VM tests run on main once a night, before the nightly release (nightly.yml): a merge alone
-# reaches no machine. The long recovery tests run by hand on a machine with KVM (docs/nixos.md section 9).
+# One workflow for every check. The quick ones (lint) run for each pull request and each push to main. The NixOS VM tests run
+# beside them, each on a runner of its own, only for a pull request that isn't a draft, and only those its files need
+# (.github/vm_tests.py). `vm` says whether all of them passed: branch rules and .github/self_heal_merge.py read that name.
+# All VM tests run on main once a night, before the nightly release (nightly.yml): a merge alone reaches no machine. The long recovery tests run by hand on a machine with KVM (docs/nixos.md section 9).
 on:
   push:            # a branch is checked through its pull request, not a second time for the push
     branches: [ main, "release/**" ]
@@ -20,9 +20,9 @@ concurrency:
   group: checks-${{ inputs.ref || github.ref }}
   cancel-in-progress: true
 jobs:
-  lint:
+  plan:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 5
     outputs:
       tests: ${{ steps.pick.outputs.tests }}
     steps:
@@ -30,18 +30,6 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
           fetch-depth: 2    # a pull request's merge commit and its base
-      - name: ruff (syntax + pyflakes)
-        run: pipx run ruff check --select E9,F lib/*.py lib/box lib/sharedbox-* tests/ .github/*.py
-      - name: bash syntax
-        run: bash -n install.sh bin/*
-      - name: shellcheck
-        run: shellcheck -S error install.sh bin/*
-      - name: unit tests (stdlib, no box needed)
-        run: python3 -m unittest discover -s tests
-        timeout-minutes: 12
-      - name: gate end-to-end (real sharedbox-gate on loopback, stdlib, ~1s)
-        run: python3 tests/e2e_gate.py .
-        timeout-minutes: 2
       - name: which VM tests this needs
         id: pick
         env:
@@ -54,12 +42,34 @@ jobs:
           esac
           echo "tests=$tests" >> "$GITHUB_OUTPUT"
           echo "VM tests: $tests" >> "$GITHUB_STEP_SUMMARY"
-  vm:
-    needs: lint
-    if: needs.lint.outputs.tests != '[]' && !github.event.pull_request.draft
+  lint:
     runs-on: ubuntu-24.04
-    # A full serial run can reach the last VM after an hour on a cold runner.
-    timeout-minutes: 90
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+      - name: ruff (syntax + pyflakes)
+        run: pipx run ruff check --select E9,F lib/*.py lib/box lib/sharedbox-* tests/ .github/*.py
+      - name: bash syntax
+        run: bash -n install.sh bin/*
+      - name: shellcheck
+        run: shellcheck -S error install.sh bin/*
+      - name: unit tests (stdlib, no box needed)
+        run: python3 -m unittest discover -s tests
+        timeout-minutes: 12
+      - name: gate end-to-end (real sharedbox-gate on loopback, stdlib, ~1s)
+        run: python3 tests/e2e_gate.py .
+        timeout-minutes: 2
+  test:
+    needs: plan
+    if: needs.plan.outputs.tests != '[]' && !github.event.pull_request.draft
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false       # every failure at once, not one per run
+      matrix:
+        check: ${{ fromJSON(needs.plan.outputs.tests) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -72,17 +82,17 @@ jobs:
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
-      # one job, one after another: each job of its own would download NixOS again
-      - name: NixOS VM tests
+      - run: nix build -L --no-link ".#checks.x86_64-linux.$CHECK"
         env:
-          TESTS: ${{ needs.lint.outputs.tests }}
-        run: |
-          failed=""
-          for t in $(jq -r '.[]' <<< "$TESTS"); do
-            echo "::group::$t"; began=$SECONDS; result=passed
-            nix build -L --no-link ".#checks.x86_64-linux.$t" || { result=FAILED; failed="$failed $t"; }
-            echo "::endgroup::"; echo "$t: $result in $((SECONDS - began)) s" | tee -a "$GITHUB_STEP_SUMMARY"
-            echo >> "$GITHUB_STEP_SUMMARY"
-            [ -z "$failed" ] || break    # the first failure is the one to look at
-          done
-          [ -z "$failed" ] || { echo "::error::failed:$failed"; exit 1; }
+          CHECK: ${{ matrix.check }}
+  vm:
+    needs: [plan, test]
+    # also when the run was cancelled: GitHub takes a skipped check for a passed one
+    if: ${{ always() && needs.plan.outputs.tests != '[]' && !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: every VM test passed
+        run: '[ "$RESULT" = success ]'
+        env:
+          RESULT: ${{ needs.test.result }}

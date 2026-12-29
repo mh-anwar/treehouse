@@ -53,8 +53,8 @@ The title, label, user name and trailers alone grant no authority. Changes to Gi
 or top-level agent instructions always stay for a maintainer.
 
 Only the latest successful attempt of `checks.yml` on the exact head and base counts. The lint job includes unit
-tests and the end-to-end gate check. When the trusted test selector requires virtual machines, that job must pass
-too. A draft, fork, review hold, outdated base, missing evidence or failed verification leaves the request open.
+tests and the end-to-end gate check. When the trusted test selector requires virtual machines, exactly
+those jobs and their summary `vm` must pass too. A draft, fork, review hold, outdated base, missing evidence or failed verification leaves the request open.
 The merge request pins the verified head. If a job failed or GitHub hadn't computed mergeability yet, rerun all
 checks on the ready pull request after resolving the cause.
 
