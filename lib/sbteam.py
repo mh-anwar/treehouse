@@ -274,6 +274,9 @@ def relevant(ev, user, label="", mode="me", my_tasks=()):
     t = ev.get("type")
     if mode == "any":
         return True
+    landed = sbteammerge.landed(ev)
+    if landed:
+        return bool(set(landed) & set(my_tasks)) if mode == "me" else mode[5:] in map(str, landed)
     if mode.startswith("task:"):
         return t in ("done", "blocked", "release") and str(ev.get("task")) == mode[5:]
     to = ev.get("to")
@@ -1118,7 +1121,7 @@ def crew_triggers(role, events, since_id, now=None):
         why += [f"{w} posted the same message {n} times (looping?)" for (w, _), n in last.items() if n >= 3]
         why += [f"task #{e['task']} is blocked: {e.get('text', '')}" for e in new if e.get("type") == "blocked"]
     elif role == "comms":
-        n = [e for e in new if e.get("type") in ("done", "decision", "blocked")]
+        n = [e for e in new if e.get("type") in ("done", "decision", "blocked") or sbteammerge.landed(e)]
         if n:
             why.append(f"{len(n)} finished tasks/decisions/blockers since the last brief")
     elif role == "platform-engineer":
@@ -1377,7 +1380,8 @@ def main(argv, cfg, request=None):
             if not k:
                 sys.exit(f"no task #{a.task}")
             if k["state"] in ("done", "blocked"):  # already happened: no need to block
-                hit = [e for e in evs if e.get("task") == a.task and e["type"] in ("done", "blocked")][-1:]
+                hit = [e for e in evs if e.get("task") == a.task and e["type"] in ("done", "blocked")
+                       or a.task in sbteammerge.landed(e)][-1:]
                 out({"ok": True, "events": hit}, "\n".join(fmt_event(e) for e in hit))
                 return 0
         t0 = time.monotonic()

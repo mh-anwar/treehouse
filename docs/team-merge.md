@@ -74,10 +74,10 @@ A long queue or a deadline changes the size of a batch (a deadline halves it), n
 
 ## Order
 
-A task is ready when its build is published, its review passed or isn't needed, and everything it `needs` is done or goes before it in
-the same batch. A `parent` counts too once somebody builds it; one without any build only groups tasks. Work that contains another
-task's commit waits for that task, also when nobody declared it, and work on an older version of another task has to be brought
-up to date. Independent tests from the review are merged and landed with the build they belong to.
+A task is ready when its build is published, its review passed or isn't needed, and everything the plan says it waits for (`needs`,
+`requires`) is done or goes before it in the same batch. Stacked work is recognised by its history: a change that contains another
+task's commit never lands before that task, declared or not, and one on an older version of it has to be brought up to date.
+A `parent` in the plan only groups tasks and holds nothing back. Independent tests from the review are merged and landed with the build they belong to.
 
 ## When something fails
 
@@ -89,7 +89,8 @@ up to date. Independent tests from the review are merged and landed with the bui
 - **The target fails too:** everything is held and nobody is blamed.
 - **The machine ran out of memory, or the budget is used up:** held, nobody is blamed.
 
-A returned task is `blocked` on the board, so its agent hears of it as usual. After a new commit: `submit` again. The candidate
+A returned task is `blocked` on the board, so its agent hears of it as usual, and its attempt ends as failed. Where the account that merges
+may not end it, the message says how the builder does. After a new commit: `submit` again. The candidate
 stays in the private copy under `refs/failed/`, the full output in the folder the command prints.
 
 ## What makes a landing safe

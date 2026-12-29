@@ -233,9 +233,16 @@ class Base(unittest.TestCase):
         def put(state, ev):
             for i, k in state["tasks"].items():
                 k["plan"], k["attempts"] = self.plans.get(i, {}), self.rows.get(i, [])
+        def blockers(state, k):
+            return [{"task": i if i in state["tasks"] else None, "why": "waits"} for i in self.plans.get(k["id"], {}).get("needs", ())
+                    if isinstance(i, int) and (state["tasks"].get(i) or {}).get("state") != "done"]
+
+        def managed(state, ev):         # an attempt's task isn't finished by hand
+            if ev["type"] == "done" and self.rows.get(ev.get("task")) and not self.entry(ev["task"]):
+                return "This task has managed work."
         for mod, name, fn in ((sbteamattempt, "published", lambda k, stage="build": (newest(k, stage) or {}).get("commit", "")),
                               (sbteamattempt, "current", newest), (sbteamplan, "fold", put),
-                              (sbteamattempt, "fold", lambda state, ev: None), (sbteamattempt, "check", lambda state, ev: None),
+                              (sbteamattempt, "fold", lambda state, ev: None), (sbteamattempt, "check", managed), (sbteamplan, "blockers", blockers),
                               (sbteamplan, "check", lambda state, ev: None), (sbteamreview, "check", lambda state, ev: None),
                               (sbteamreview, "fold", lambda state, ev: None),
                               (sbteamreview, "verdict", lambda k, build, test="": self.verdicts.get(k["id"], "not-needed"))):
@@ -288,7 +295,9 @@ class Base(unittest.TestCase):
         return i
 
     def publish(self, i, commit, stage="build"):
-        self.rows.setdefault(i, []).append({"stage": stage, "commit": commit, "state": "published", "gen": 1})
+        self.rows.setdefault(i, []).append({
+            "stage": stage, "commit": commit, "state": "published", "gen": 1, "who": f"{sbteam.me()}/worker", "launch": "one", "base": "0" * 40,
+            "out": "work", "until": 0, "started": 1, "last": 1, "event": 1})
 
     def box(self, *args):
         """(exit code, answer) of `box team --json merge ...`."""
@@ -349,6 +358,10 @@ class Landing(Base):
         k = self.state()["tasks"]
         self.assertEqual((k[a]["state"], k[b]["state"], k[a]["accepted"]), ("done", "done", self.main()))
         self.assertTrue(os.path.exists(self.log + ".heavy"))
+        event = sbteam.read_events(self.tdir)[0][-2]                 # whoever waits for one of them hears of it
+        self.assertEqual(merge.landed(event), [a, b])
+        self.assertTrue(sbteam.relevant(event, "bob", "", f"task:{b}") and sbteam.relevant(event, "bob", "", "me", {a}))
+        self.assertFalse(sbteam.relevant(event, "bob", "", "task:99") or sbteam.relevant(event, "bob", "", "me", {99}))
         counts = self.box("status")[1]["counts"]
         self.assertEqual((counts["runs"], counts["landed"], counts["runs_avoided"], counts["recovery_runs"]), (1, 2, 1, 0))
         self.assertEqual(self.box("land")[1]["landed"], [])          # nothing left, nothing runs again
@@ -424,6 +437,7 @@ class Landing(Base):
         self.assertEqual(r["landed"][0]["tasks"], [parent])
         self.assertEqual(self.entry(child)["state"], "queued")
         self.assertIn("submit it again", r["waiting"][0]["why"])
+        self.assertIn("older version", self.box("land")[1]["waiting"][0]["why"])      # also once the parent is done
 
     def test_needs_priority_and_a_task_that_only_groups(self):
         group = self.task()
@@ -773,13 +787,13 @@ class Trouble(Base):
 
     def test_a_crash_at_every_step(self):
         for n, when in enumerate(("before claim", "after claim", "before result", "after result", "after push", "after the push", "before landed",
-                                  "after landed", "before done", "after done")):
+                                  "after landed")):
             with self.subTest(when):
                 a = self.task({f"docs/{n}": "1"})
                 self.die_at(when)
                 arrived = self.on_main(f"docs/{n}")
                 self.assertEqual(arrived, n > 4)
-                if when != "after done":
+                if when != "after landed":
                     self.assertNotEqual(self.state()["tasks"][a]["state"], "done")
                 head = self.main()
                 code, r = self.box("land")         # no waiting for the dead one's claim
@@ -787,7 +801,7 @@ class Trouble(Base):
                 self.assertEqual((self.state()["tasks"][a]["state"], self.entry(a)["state"]), ("done", "landed"))
                 if arrived:
                     self.assertEqual(self.main(), head)
-                done = [e for e in sbteam.read_events(self.tdir)[0] if e["type"] == "done" and e["task"] == a]
+                done = [e for e in sbteam.read_events(self.tdir)[0] if a in merge.landed(e)]
                 self.assertEqual(len(done), 1)
 
     def test_an_unreachable_remote_after_the_push_is_said_and_looked_up(self):

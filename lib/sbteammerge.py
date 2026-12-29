@@ -27,6 +27,7 @@ import time
 
 import sbteamattempt
 import sbteamchecks as checks
+import sbteamplan
 import sbteamreview
 
 TYPES = ("merge",)
@@ -127,11 +128,11 @@ def fold(state, ev):
         old = entries.get(ev["task"])
         if old and old["state"] == BACK and k["state"] == "blocked":
             k["state"] = "claimed" if k.get("owner") else "open"
-        parent = ev.get("parent")
         entries[ev["task"]] = {
             "task": ev["task"], "repo": ev["repo"], "target": ev["target"], "commit": ev["commit"],
             "test": ev["test"] if _sha(ev.get("test")) else "", "state": WAITING, "why": "", "ts": ts, "seq": ev["id"],
-            "parent": parent if isinstance(parent, list) and len(parent) == 2 and _id(parent[0]) and _sha(parent[1]) else None}
+            "on": [x for x in ev["on"][:50] if isinstance(x, list) and len(x) == 2 and _id(x[0]) and _sha(x[1])]
+            if isinstance(ev.get("on"), list) else []}
         return
     if op == "withdraw":
         if (e := entries.get(ev["task"])) and e["state"] != LANDED:
@@ -190,13 +191,18 @@ def fold(state, ev):
                 waited = max(0, ts - e["ts"])
                 c["waited"] += waited
                 c["waited_most"] = max(c["waited_most"], waited)
-                if k := state["tasks"].get(i):
-                    k["accepted"] = ev["commit"]
+                if k := state["tasks"].get(i):      # here and nowhere else a queued task is finished
+                    k.update(state="done", accepted=ev["commit"], last=ts, result=f"Landed on {ev['target']} as {ev['commit'][:12]}")
         c["landed"] += new
         c["batches"] += bool(new)
         if p:
             c["reused"] += bool(new and p["reused"])
             p["state"] = "landed"
+
+
+def landed(ev):
+    """The tasks an event finished by landing them: as good as a `done` on each, for whoever waits for one."""
+    return [m[0] for m in ev["members"]] if ev.get("type") == "merge" and ev.get("op") == "landed" and _whole(ev) else []
 
 
 def not_ready(state, e):
@@ -243,7 +249,7 @@ def check(state, ev):
         if e and e["state"] in (PUSHING, HOSTED):
             return f"task #{ev['task']} is landing right now"
         same = ("repo", "target", "commit", "test")
-        if e and e["state"] == WAITING and [e[n] for n in same] == [ev.get(n) or "" for n in same] and e["parent"] == ev.get("parent"):
+        if e and e["state"] == WAITING and [e[n] for n in same] == [ev.get(n) or "" for n in same] and e["on"] == (ev.get("on") or []):
             return f"task #{ev['task']} is already in the queue with this commit"
         new = {"task": ev["task"], "commit": ev["commit"], "test": ev.get("test") or ""}
         why = not_ready(state, new)
@@ -573,17 +579,17 @@ def arrange(state, m, conf, where, base, only=()):
                 why = f"it needs task #{n}, which isn't on the board"
             elif tasks[n]["state"] != "done" and n != i:
                 deps.add(n)
-        parent = plan.get("parent")
-        # A parent somebody builds is work this one is stacked on; one without any build only groups tasks.
-        if _id(parent) and parent in tasks and parent != i and tasks[parent]["state"] != "done" \
-                and (work[parent][0] or tasks[parent].get("attempts")):
-            deps.add(parent)
-        if e["parent"] and e["parent"][0] in work and work[e["parent"][0]][0] not in ("", e["parent"][1]):
-            why = f"task #{e['parent'][0]}, which it builds on, changed since: bring it up to date and submit it again"
+        deps |= {w["task"] for w in sbteamplan.blockers(state, k) if w.get("task") in tasks and w["task"] != i}
+        # A `parent` in the plan only groups tasks. Work stacked on other work shows in the history, declared or not.
+        seen = {}
+        for o, sha in e["on"]:
+            seen.setdefault(o, set()).add(sha)
         inside = m.new_commits(base, e["commit"])
         for o, (now, old) in work.items():
-            if o == i or now == e["commit"] or tasks[o]["state"] == "done":
+            by_hand = tasks[o]["state"] == "done" and (q["entries"].get(o) or {}).get("state") != LANDED
+            if o == i or now == e["commit"] or by_hand:
                 continue
+            old = (old | seen.get(o, set())) - {now}
             if now in inside:
                 deps.add(o)
             elif stale := old & inside:
@@ -958,17 +964,20 @@ class Work:
             if place(e["repo"], e["target"]) != self.where or not k or k["state"] == "done":
                 continue
             if e["state"] == BACK and not e["told"]:
-                text = f"Merging into {e['target']}: {e['why']}. Publish a new commit, then `box team merge submit {i}`."
+                self.attempt("fail", k, "build", e["commit"], child="failed")
+                a = sbteamattempt.current(self.ctx.state()["tasks"][i])
+                text = f"Merging into {e['target']}: {e['why']}. Fix it"
+                if isinstance(a, dict) and a.get("state") == "published" and a.get("commit") == e["commit"]:
+                    text += f", end this attempt (`box team attempt fail {i} --gen {a.get('gen')} --commit {e['commit']}`)"
+                text += f", publish a new commit, then `box team merge submit {i}`."
                 self.quietly({"type": "blocked", "task": i, "text": text + ("\n" + "\n".join(e["out"].splitlines()[-10:]) if e["out"] else "")})
-            elif e["state"] == LANDED:
-                for stage, commit in (("build", e["commit"]), ("test", e["test"])):
-                    a = sbteamattempt.current(k, stage) if commit else None
-                    if isinstance(a, dict) and a.get("state") == "published" and a.get("commit") == commit:
-                        self.quietly({"type": "attempt", "op": "accept", "task": i, "stage": stage, "gen": a.get("gen"),
-                                      "launch": a.get("launch"), "commit": commit})
-                if not self.quietly({"type": "done", "task": i, "text": f"Landed on {e['target']} as {e['landed'][:12]}"}) \
-                        and self.ctx.state()["tasks"][i]["state"] != "done":
-                    self.notes.append(f"Task #{i} landed, but the board didn't take it as done.")
+
+    def attempt(self, op, k, stage, commit, **more):
+        """Tell a managed attempt how its commit did. Where this account may not, its worker does it."""
+        a = sbteamattempt.current(k, stage) if commit else None
+        if isinstance(a, dict) and a.get("state") == "published" and a.get("commit") == commit:
+            self.quietly({"type": "attempt", "op": op, "task": k["id"], "stage": stage, "gen": a.get("gen"), "launch": a.get("launch"),
+                          "commit": commit, **more})
 
     def quietly(self, ev):
         try:
@@ -990,12 +999,16 @@ class Work:
         self.settle()
 
     def record(self, commit, members):
+        """The remote has it: the tasks are done, all at once."""
+        tasks = self.ctx.state()["tasks"]
+        for i, build, test in members:
+            for stage, sha in (("build", build), ("test", test)) if i in tasks else ():
+                self.attempt("accept", tasks[i], stage, sha)
         try:
             self.tell("landed", commit=commit, members=members, text=f"{numbers(m[0] for m in members)} landed on {self.target} as {commit[:12]}")
         except (Stop, ValueError) as e:
             raise Stop(f"{commit[:12]} is on {self.target}, but this run may not write that down ({e}). The next one will") from None
         self.landed.append({"commit": commit, "tasks": [m[0] for m in members]})
-        self.settle()
 
     def push(self, c, reused):
         """Land a tested candidate: "landed", "moved" or "changed". The remote only takes it while the target is still at the
@@ -1301,7 +1314,8 @@ def cmd_submit(a, ctx):
     if not a.ids:
         raise Stop("which tasks? box team merge submit ID ...")
     m, target = _open(a, ctx)
-    opted_in(m, m.fetch(target))
+    tip = m.fetch(target)
+    opted_in(m, tip)
     rows = []
     for i in dict.fromkeys(a.ids):
         state = ctx.state()
@@ -1319,10 +1333,10 @@ def cmd_submit(a, ctx):
         ev = {"type": "merge", "op": "submit", "task": i, "repo": m.key, "target": target, "commit": build, "text": f"for {target}"}
         if test:
             ev["test"] = test
-        parent = plan_of(k).get("parent")
-        base = sbteamattempt.published(state["tasks"][parent]) if _id(parent) and parent in state["tasks"] else ""
-        if _sha(base):
-            ev["parent"] = [parent, base]
+        inside = m.new_commits(tip, build)       # which revision of whose work it stands on
+        on = [[o, sha] for o, other in state["tasks"].items() if o != i and (sha := sbteamattempt.published(other)) in inside and sha != build]
+        if on:
+            ev["on"] = on[:50]
         try:
             ctx.append(ev)
             rows.append({"task": i, "ok": True, "commit": build, "note": f"#{i} is in the queue for {target}"})
