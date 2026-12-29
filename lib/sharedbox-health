@@ -168,7 +168,6 @@ def cmd_sample(cfg, a):
             roll_hour(st["hour"])
         except Exception as e:  # noqa: BLE001 - a roll-up must never stop sampling
             print(f"hourly roll-up: {e!r}", file=sys.stderr)
-    sb.write_json(SAMPLE_STATE, {"total": total, "idle": idle, "hour": hour}, mode=0o600)
     try:   # `box tune` shows why the box last restarted (read once per boot)
         last_boot_info()
     except Exception as e:  # noqa: BLE001 - never stops sampling
@@ -180,6 +179,10 @@ def cmd_sample(cfg, a):
         print(f"stuck programs: {e!r}", file=sys.stderr)
     with open(METRICS, "a") as f:
         f.write(json.dumps(rec, separators=(",", ":")) + "\n")
+    state = {"total": total, "idle": idle, "hour": hour}
+    if public:
+        state["outage"] = sbuptime.expedite(cfg, public, st.get("outage"), rec["ts"])
+    sb.write_json(SAMPLE_STATE, state, mode=0o600)
     if os.path.getsize(METRICS) > 24 << 20 or now % 86400 < 60:   # trim about once a day
         keep = jsonl(METRICS, now - KEEP)
         tmp = METRICS + ".tmp"

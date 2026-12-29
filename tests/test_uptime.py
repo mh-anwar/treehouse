@@ -109,3 +109,31 @@ class PublicAvailability(unittest.TestCase):
                            (240, [{"ts": 120, "public": dict(probe, gate="unknown")}])):
             self.assertEqual(up.public_problems(up.public_summary(self.cfg, rows + extra, 0, now)), [])
         self.assertFalse(up.public_summary(dict(self.cfg, PUBLIC_URL="https://new.example.org"), rows, 0, 240))
+
+    def test_sustained_loss_requests_existing_check_and_recovers(self):
+        sample = dict(key=up.public_target(self.cfg)["key"], entry="login", gate="down")
+        run = mock.Mock()
+        state = None
+        for ts in (60, 120, 300, 360):
+            state = up.expedite(self.cfg, sample, state, ts, run)
+        run.assert_not_called()
+        for ts in range(420, 1320, 60):
+            state = up.expedite(self.cfg, sample, state, ts, run)
+        run.assert_called_once_with(["systemctl", "start", "--no-block", "sharedbox-health-check.service"],
+                                    timeout=5, check=True)
+        self.assertLessEqual(len(state["rows"]), 6)
+        state = up.expedite(self.cfg, sample, state, 1320, run)
+        self.assertEqual(run.call_count, 2)
+        for recovery in (None, dict(sample, gate="ok"), dict(sample, gate="unknown")):
+            self.assertEqual(up.expedite(self.cfg, recovery, state, 1380, run), {})
+        for prior in (state, dict(state, key="old"), dict(state, rows=[{}])):
+            self.assertNotIn("requested", up.expedite(self.cfg, sample, prior, 10, run))
+        self.assertEqual(run.call_count, 2)
+
+    def test_failed_request_retries_on_the_next_sample(self):
+        run = mock.Mock(side_effect=[subprocess.TimeoutExpired("systemctl", 5), None])
+        sample = dict(key=up.public_target(self.cfg)["key"], entry="down")
+        state = {}
+        for ts in (60, 120, 180, 240):
+            state = up.expedite(self.cfg, sample, state, ts, run)
+        self.assertEqual(state["requested"], 240)

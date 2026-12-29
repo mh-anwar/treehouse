@@ -191,7 +191,7 @@ def public_summary(cfg, rows, since, now):
         measured = [{"ts": ts, "dashboards": {k: STATES.get(state)}} for ts, state in samples]
         stats = summary(measured, since, now, explicit_gaps=True).get(k, {})
         last, state = samples[-1]
-        # The hourly health job only alerts on a current uninterrupted series of failures.
+        # The health job only alerts on a current uninterrupted series of failures.
         streak = 0
         previous = now
         for ts, value in reversed(samples):
@@ -202,6 +202,35 @@ def public_summary(cfg, rows, since, now):
         out[k] = dict(stats, state=state if now - last <= 120 else "unknown",
                       failing=streak >= 3 and last - previous >= 120)
     return out
+
+
+def expedite(cfg, sample, previous, now, run=subprocess.run):
+    """Bring the usual health job forward on sustained loss. Keep its reporting and deduplication."""
+    if not sample or "down" not in sample.values():
+        return {}
+    state = previous if isinstance(previous, dict) else {}
+    if state.get("key") != sample["key"]:
+        state = {}
+    # A clock step or a new endpoint must not inherit a failure streak.
+    rows = state.get("rows", [])
+    if not isinstance(rows, list) or any(not isinstance(r, dict) or not isinstance(r.get("ts"), int)
+                                         or r["ts"] >= now for r in rows):
+        rows = []
+    rows = rows[-5:] + [{"ts": now, "public": sample}]
+    result = {"key": sample["key"], "rows": rows}
+    sent = state.get("requested")
+    if isinstance(sent, int) and 0 <= now - sent < 900:
+        return dict(result, requested=sent)
+    if public_problems(public_summary(cfg, rows, now - 600, now)):
+        # The sample is already on disk. Never block the sampler on an audit or network delivery.
+        try:
+            run(["systemctl", "start", "--no-block", "sharedbox-health-check.service"],
+                timeout=5, check=True)
+        except (OSError, subprocess.SubprocessError):
+            print("could not request an early health check", file=sys.stderr)
+        else:
+            result["requested"] = now
+    return result
 
 
 def public_problems(stats):

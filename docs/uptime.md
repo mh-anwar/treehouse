@@ -30,8 +30,10 @@ POST-only GitHub webhook route. No message is submitted. A site that protects th
 show an unconfirmed tunnel. Leave its access policy in place. An unexpected page, an unknown
 redirect or an observer timeout also counts as unconfirmed.
 
-The hourly health check reports a current DNS, connection, TLS or server failure after at least
-three consecutive failed observations spanning two minutes. A recovery, missing observations or
+After three or more consecutive failed observations spanning two minutes, the observer requests
+the usual hourly health check immediately. During continuous failure it requests another check
+at most every 15 minutes. Existing alert and repair settings still apply. The check confirms
+that the DNS, connection, TLS or server failure is current before reporting it. A recovery, missing observations or
 an unconfirmed result breaks the streak. Public observations never trigger a restart or a takeover.
 A single observer can lose its own internet connection. Compare the private dashboard measurements
 and the public entry and tunnel results before diagnosing the cause. None of these checks signs in,
