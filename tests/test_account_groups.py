@@ -121,15 +121,15 @@ class AccountGroups(unittest.TestCase):
             self.assertIn("box login codex --on oakbox", row["error"])
             note.assert_called_once_with("oakbox", "codex", False)
 
-    def test_new_machine_only_shares_claude_by_default(self):
+    def test_new_machine_shares_all_three_without_a_setup_step(self):
         self.write("codex", codex("rt-1", "2026-01-01T00:00:00Z"), 1000)
         self.write("claude", TOK, 2000)
         self.write("antigravity", json.dumps({"token": {"refresh_token": "google"}}), 2000)
         f = self.fleet(oakbox={k: acct() for k in box.ACCOUNT_FILES})
         box.account_push(["oakbox"])
         for key in box.ACCOUNT_FILES:
-            self.assertEqual(box.account_group(key), "" if key == "claude" else "birchbox")
-            self.assertEqual(f.m["oakbox"][key]["text"], box.account_read(key) if key == "claude" else None)
+            self.assertEqual(box.account_group(key), "")
+            self.assertEqual(f.m["oakbox"][key]["text"], box.account_read(key))
 
     def test_upgrade_keeps_legacy_and_explicit_groups_and_rejects_unreadable_choices(self):
         os.makedirs(os.path.dirname(box.ACCOUNTS_CONF), exist_ok=True)
@@ -137,7 +137,7 @@ class AccountGroups(unittest.TestCase):
         box.sb.write_json(box.ACCOUNTS_CONF, {"groups": {"codex": "work"}})
         self.assertEqual(box.account_group("claude"), "birchbox")
         self.assertEqual(box.account_group("codex"), "work")
-        self.assertEqual(box.account_group("antigravity"), "birchbox")
+        self.assertEqual(box.account_group("antigravity"), "")
         with open(box.ACCOUNTS_CONF, "w") as f:
             f.write("{")
         self.assertTrue(all(box.account_group(k) for k in box.ACCOUNT_FILES))
@@ -147,7 +147,7 @@ class AccountGroups(unittest.TestCase):
         self.write("codex", old, 2000)
         age = box.account_age("codex")
         new = codex("rt-2", "2026-01-01T03:00:00+02:00")
-        req = {"key": "codex", "age": age + 3600, "group": "birchbox", "text": new}
+        req = {"key": "codex", "age": age + 3600, "group": "", "text": new}
         self.assertTrue(box.account_put(dict(req, text=new.replace('"acc"', '"other"')))["kept"])
         self.assertEqual(box.account_read("codex"), old)
         with mock.patch.object(box, "_jwt_claims", return_value={}):
@@ -173,7 +173,7 @@ class AccountGroups(unittest.TestCase):
         self.write("codex", codex("rt-1", "2026-01-01T00:00:00Z"), 1000)
         def rotate(peer):
             self.write("codex", codex("rt-2", "2026-01-02T00:00:00Z"), 2000)
-            return {"codex": acct("birchbox")}
+            return {"codex": acct()}
         with mock.patch.object(box, "peer_accounts", side_effect=rotate), mock.patch.object(box, "fed_send_json") as send:
             box.account_push(["oakbox"])
             send.assert_not_called()
@@ -182,10 +182,10 @@ class AccountGroups(unittest.TestCase):
         box.account_push(["oakbox"])
         self.assertIsNone(f.m["oakbox"]["codex"]["text"])
 
-    def test_targeted_claude_login_is_private_and_logout_blocks_copies(self):
+    def test_peer_login_does_not_change_groups_and_logout_blocks_copies(self):
         f = self.fleet(oakbox={"claude": acct()})
         box.portal_peer_login("claude", box="oakbox")
-        self.assertEqual(f.calls, [("oakbox", "box _portal login-start claude local")])
+        self.assertEqual(f.calls, [("oakbox", "box _portal login-start claude")])
         for k in ("codex", "antigravity"):
             box.portal_logout(k)
             self.assertTrue(box.account_group(k))
@@ -217,7 +217,7 @@ class AccountGroups(unittest.TestCase):
         box.sb.write_json(box.FED_STATE, {"peers": {"oakbox": {"ssh": True}, "elmbox": {"ssh": True}}})
         res = box.account_share("codex", "birchbox", "oakbox")
         self.assertTrue(res["ok"], res)
-        self.assertEqual(f.m["oakbox"]["codex"]["group"], "birchbox")
+        self.assertEqual(f.m["oakbox"]["codex"]["group"], "")
         self.assertIn("rt-1", f.m["oakbox"]["codex"]["text"])
         self.assertNotIn("rt-1", f.m["elmbox"]["codex"]["text"])  # elmbox keeps its own
         # this machine refreshes (Codex rotated the refresh token): the tick copies the new one to oakbox

@@ -330,7 +330,7 @@ def _logout_files(key):
 
 
 # AI subscriptions per machine (Claude, ChatGPT, Google): machines in the same group for a provider share one sign-in,
-# copied between them (the newest wins). Only Claude starts shared. Codex and Google require an explicit group.
+# copied between them (the newest wins). Each person's linked machines start in their shared group ("").
 # An explicit choice always wins, including private groups created before the machine was updated.
 # What is copied: Claude's one-year token (`claude setup-token`), Codex's ~/.codex/auth.json, Antigravity's token
 # file. Codex's refresh token rotates when used: the machine that refreshes first gets the new one and the tick copies
@@ -356,7 +356,7 @@ def account_group(key, conf=None):
     if key in groups:
         g = groups[key]
         return g if isinstance(g, str) and (not g or GROUP_RE.fullmatch(g)) else me_box()
-    return "" if key == "claude" and not os.path.exists(CLAUDE_OWN) else me_box()
+    return me_box() if key == "claude" and os.path.exists(CLAUDE_OWN) else ""
 
 
 def claude_group():

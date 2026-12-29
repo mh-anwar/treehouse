@@ -706,7 +706,7 @@ def cmd_login(a):
                         m + (" (saved, not verified)" if groups[m].get("state") == "saved" else
                              "" if groups[m]["signed_in"] else " (not signed in)") for m in ms))
                 print(f"Move one: box login {a.key} --share-with all|none|MACHINE [--on MACHINE]")
-            print("Other machines: box login KEY --on MACHINE (each machine can have its own account).")
+            print("Linked machines share AI subscriptions by default. For a private sign-in: box login KEY --share-with none --on MACHINE")
         return
     a.on, a.logout = getattr(a, "on", None), getattr(a, "logout", False)
     if getattr(a, "share_with", None):
@@ -740,8 +740,6 @@ def cmd_login(a):
             else:
                 sys.exit(r.get("error") or "not signed in there yet")
             return
-        if a.key == "claude" and not a.check and not a.code:
-            claude_own(True)
     if a.other_boxes:
         if a.key not in PEER_LOGINS:
             sys.exit(f"--other-boxes works for: {', '.join(PEER_LOGINS)} (Claude and GitHub are copied by themselves)")

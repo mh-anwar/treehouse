@@ -355,8 +355,8 @@ def build_parser():
     x.add_argument("--check", action="store_true", help="has it finished?")
     x.add_argument("--console", action="store_true", help="claude: an Anthropic Console (API billing) account")
     x.add_argument("--other-boxes", action="store_true", help="codex/t3connect: log in on your other machines too")
-    x.add_argument("--on", metavar="MACHINE", help="claude/codex/antigravity: sign in on that machine only (its own "
-                                                   "account; Claude then stops copying between machines there)")
+    x.add_argument("--on", metavar="MACHINE", help="claude/codex/antigravity: start or check sign-in there, "
+                                                   "keeping its subscription group (shared by default)")
     x.add_argument("--logout", action="store_true", help="claude/codex/antigravity: sign out here (or --on MACHINE), "
                                                          "to sign in with a different account")
     x.add_argument("--share-with", metavar="all|none|MACHINE",
