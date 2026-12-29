@@ -84,6 +84,13 @@ def only_here(rows, work, here):
         e["to"] == here and e["request"] == work["request"] and not e["block"] for e in live) else None
 
 
+def noted(work, now, here, known):
+    """A start that could only be noted in the state file, as a row of the ledger, or None. known(key): whether that request or task is noted."""
+    request, task = work["request"] if work["request"] and known(work["request"]) else "", next(filter(known, work["tasks"]), "")
+    return {"task": task, "request": request, "attempt": 1, "block": False, "to": here, "id": "noted", "ts": now, "state": "open", "call": "",
+            "marked": False, "sub": "", "model": ""} if request or task else None
+
+
 def new_id():
     return "th-" + secrets.token_hex(8)
 
@@ -124,7 +131,8 @@ def _alive(e, now):
 def _good(e):
     return isinstance(e, dict) and all(isinstance(e.get(k), str) and len(e[k]) <= 300 for k in TEXTS) and e["state"] in STATES \
         and type(e.get("ts")) in (int, float) and math.isfinite(e["ts"]) and type(e.get("attempt")) is int \
-        and type(e.get("marked")) is bool and type(e.get("block")) is bool
+        and type(e.get("marked")) is bool and type(e.get("block")) is bool \
+        and isinstance(e.get("routed", ""), str)
 
 
 class Ledger:

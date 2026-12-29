@@ -304,21 +304,39 @@ def only_paused(driver, allowance, until, at):
             "paused": {"until": until, "at": at}}
 
 
-def hear(kept, signs, model, now):
-    """What to remember about used-up allowances: [{"machine", "sid", "driver", "allowance", "model" ("" for every one), "until", "at"}]. A machine that
-    answers replaces what it said before; one that is silent or busy takes nothing back. A pause goes when its time is over."""
-    out = [e for e in kept if isinstance(e, dict) and all(isinstance(e.get(k), str) for k in ("machine", "sid", "driver", "allowance", "model"))
-           and number(e.get("until"), now) and number(e.get("at")) is not None and not (
-               e["sid"] in signs.get(e["machine"], {}) and e["model"] in ("", model))] if isinstance(kept, list) else []
-    for n, mine in signs.items():
-        for sid, x in mine.items():
+def hear(kept, answers, model, now):
+    """What to remember about used-up allowances: [{"machine", "sid", "driver", "allowance", "model" ("" for every one), "until", "at", "seen"}]. seen:
+    when the machine was asked. Only what the same machine said later takes a pause back: an answer may be read long after it was given."""
+    names = ("machine", "sid", "driver", "allowance", "model")
+    out = [e for e in kept if isinstance(e, dict) and all(isinstance(e.get(k), str) for k in names) and number(e.get("until"), now)
+           and number(e.get("at")) is not None and number(e.get("seen")) is not None and not (
+               e["model"] in ("", model) and e["sid"] in (answers.get(e["machine"]) or {"sign_ins": ()})["sign_ins"]
+               and answers[e["machine"]]["ts"] > max(e["seen"], e["at"]))] if isinstance(kept, list) else []
+    for n, a in answers.items():
+        for sid, x in a["sign_ins"].items():
             p, r = x["paused"], x["plan"] or {}
             stops = [(p["until"], p["at"], "" if p["all"] else model)] if p else []
             if r.get("refused") in ("out", "short"):
-                stops.append((r["until"], now, model))
-            out += [{"machine": n, "sid": sid, "driver": x["driver"], "allowance": x["allowance"], "model": m, "until": until, "at": at}
-                    for until, at, m in stops if until > now]
+                stops.append((r["until"], a["ts"], model))
+            for until, at, m in stops:
+                e = {"machine": n, "sid": sid, "driver": x["driver"], "allowance": x["allowance"], "model": m, "until": until, "at": at, "seen": a["ts"]}
+                if until > now and e not in out:
+                    out.append(e)
     return out[-500:]
+
+
+def with_pauses(answers, heard):
+    """{machine: {sid: clean_sign_in}} of the answers, with the pauses that were heard besides."""
+    out = {n: {**heard.get(n, {}), **a["sign_ins"]} for n, a in answers.items()}
+    for n, mine in heard.items():
+        if n not in answers:
+            out[n] = mine
+            continue
+        for sid, x in mine.items():
+            own = out[n][sid]
+            if own is not x and (not own["paused"] or own["paused"]["until"] < x["paused"]["until"]):
+                out[n][sid] = {**own, "paused": x["paused"]}
+    return out
 
 
 def shared(signs, sent, here, now):

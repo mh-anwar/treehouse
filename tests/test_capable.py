@@ -596,15 +596,83 @@ class Start(unittest.TestCase):
         self.assertEqual((e["to"], out), ("birchbox", None))
         self.held(World(), "can't be found out", now=1300.0, text=block(), clientRequestId="r1")       # with a block it is tracked as ever
 
-    def test_a_repeat_here_keeps_the_sign_in_the_first_one_got(self):
+    def test_a_repeat_here_brings_nothing_back_and_decides_nothing(self):
+        """The router chose another sign-in for the first start. Only the very same call gets that again, and never with a yes to Codex's question."""
+        import sbrouterusage
+        def world(**model):
+            w = World(cfg={"ROUTER": "1"})
+            w.th["model"] = {"instanceId": "work", "model": "big-model", **model}
+            sbrouterusage.save_state(w.home, {"subs": {sid: {"id": sid, "driver": "claudeAgent", "billing": "subscription", "windows": [
+                {"kind": "week", "left": left, "resets_at": 90000, "read_at": 990}]} for sid, left in (("work", 0.2), ("spare", 1.0))}})
+            return w
+        text = "Fix it on this machine"
+        with mock.patch.object(p, "ready_logins", return_value={"work": "claudeAgent", "spare": "claudeAgent"}):
+            for codex in (False, True):
+                self.again()
+                _, out = self.go(world(), text=text, clientRequestId="r1", codex=codex)
+                self.assertEqual(out["updatedInput"]["target"], {"providerInstanceId": "spare"})
+                _, out = self.go(world(), text=" Fix it  on this machine\n", clientRequestId="r1", codex=codex)
+                self.assertEqual(out, None if codex else {"updatedInput": {
+                    "task": " Fix it  on this machine\n", "title": "Cart", "isolation": "worktree", "clientRequestId": "r1", "target": {"providerInstanceId": "spare"}}})
+                for w, kw in ((world(), dict(target={"providerInstanceId": "work"})), (world(), dict(target={"model": "m"})), (world(), dict(title="B")),
+                              (world(instanceId="other"), {})):
+                    e, out = self.go(w, text=text, clientRequestId="r1", codex=codex, **kw)
+                    self.assertEqual((e["to"], out), ("birchbox", None), kw)
+
+    def test_an_id_from_here_isnt_known_on_another_machine(self):
+        for kw in (dict(target={"environmentId": "e-oak"}), dict(target={"environmentId": "e-unknown"})):
+            self.again()
+            self.assertEqual(self.to(World(), text="Fix it on this machine", clientRequestId="r1"), "birchbox")
+            self.held(World(), "attempt: 2", now=1300.0, text="Fix it on this machine", clientRequestId="r1", **kw)
+            w = World()                                      # and without a usable ledger it isn't let through as one that stays here
+            self.again()
+            os.makedirs(os.path.dirname(self.book.path))
+            with open(self.book.path, "w") as f:
+                f.write("{")
+            self.refused(w, text="Fix it on this machine", clientRequestId="r1", **kw)
+        self.again()
+        e, out = self.go(World(), text="Fix it", clientRequestId="r1", target={"environmentId": "e-oak"})
+        self.assertEqual((e["to"], [r["to"] for r in self.rows()]), ("oakbox", ["oakbox"]))
+        self.assertIn(st.note(e["start"]), out["updatedInput"]["task"])
+
+    def test_requests_routed_before_an_update_count_for_their_half_hour(self):
+        for kw in ({}, dict(text=block())):
+            for age, held in ((60, True), (p.RETRY_WINDOW + 60, False)):
+                self.again()
+                self.state["attempts"] = {p.fingerprint("s1", "delegate_task", {"id": "r1"}): 1000.0 - age}
+                call = {"text": "Fix the cart", "clientRequestId": "r1", **kw}
+                if held:
+                    self.held(World(), "already routed", **call)
+                else:
+                    self.assertTrue(self.to(World(), **call))
+        self.again()
+        self.state["attempts"] = {p.fingerprint("s1", "delegate_task", {"id": "r1"}): 1000.0}
+        self.assertTrue(self.to(World(), text="Fix the cart", clientRequestId="r2"))
+        self.assertTrue(self.to(World(), text=block(attempt=2), clientRequestId="r1"))
+
+    def test_a_start_noted_only_in_the_state_file_counts_like_any_other(self):
+        """The ledger was locked when it started here."""
         w = World()
-        e, _ = self.go(w, text="On this machine", clientRequestId="r1")
-        self.book.change(1000.0, lambda rows: rows[0].update(sub="second"))
-        _, out = self.go(w, text="On this machine", clientRequestId="r1")
-        self.assertEqual(out, {"updatedInput": {"task": "On this machine", "title": "Cart", "isolation": "worktree", "clientRequestId": "r1",
-                                                "target": {"providerInstanceId": "second"}}})
-        _, out = self.go(w, text="On this machine", clientRequestId="r1", target={"providerInstanceId": "second"})
-        self.assertIsNone(out)
+        w.home = os.path.dirname(os.path.dirname(self.book.path))
+        store = p.with_state(w.home)
+        def go(w, i, now=1000.0, **inp):
+            w.book, w.home = st.Ledger(home), home
+            return p.place({"session_id": "s1", "tool_name": "mcp__t3__delegate_task", "tool_use_id": f"c{i}", "permission_mode": "bypassPermissions",
+                            "tool_input": {"task": "Fix the cart", "isolation": "worktree", "clientRequestId": "r1", **inp}}, w, store, now)
+        import fcntl
+        home = w.home
+        os.makedirs(os.path.dirname(self.book.path), exist_ok=True)
+        with open(self.book.path + ".lock", "w") as lock, mock.patch.object(p, "LEDGER_WAIT", 0.02):
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertEqual((go(w, 0)[0]["to"], st.Ledger(home).read(1000.0)), ("birchbox", []))
+            self.assertEqual(go(World(), 1)[1], None)
+        for i in range(3):                                   # free again, and the others have far more room
+            e, out = go(World(), 2 + i, now=1300.0)
+            self.assertEqual((e["to"], out), ("birchbox", None))
+        for kw in (dict(task=block()), dict(task=block(), clientRequestId=None), dict(target={"environmentId": "e-oak"})):
+            e, out = go(World(), 9, now=1300.0, **kw)
+            self.assertEqual((e["to"], out["permissionDecision"]), ("", "deny"), kw)
+        self.assertEqual(go(World(), 10, now=1300.0, clientRequestId="r2", task="Fix the shop")[0]["to"], "oakbox")
 
     def test_two_hooks_with_one_id_both_reach_this_t3(self):
         w, inner = World(), []
@@ -734,6 +802,33 @@ class Start(unittest.TestCase):
         w.mute = {"elmbox"}
         w.said["oakbox"]["sign_ins"]["claudeAgent"]["worked"] = 950
         self.assertEqual(self.to(w, now=1700.0, text=block() + "b"), "oakbox")
+
+    def test_an_older_answer_never_takes_a_newer_pause_back(self):
+        """Read later, but given before the plan was used up."""
+        def world(paused=None):
+            w = World()
+            w.cache = cache
+            for n, a in (("birchbox", "b" * 16), ("oakbox", "a" * 16), ("elmbox", "b" * 16)):
+                w.said[n]["sign_ins"]["claudeAgent"].update(allowance=a, seen={"at": 990, "ok": True, "offers": True})
+            w.said["oakbox"]["sign_ins"]["claudeAgent"]["paused"] = paused
+            w.data["elmbox"] = None
+            return w
+        cache = {}
+        self.assertEqual(self.to(world(), now=1000.0, text=block() + "a"), "oakbox")                      # there is room, and that is kept
+        out = {"until": 5000, "at": 1003, "all": True}
+        self.assertEqual(self.to(world(out), now=1005.0, text=block(tools="node") + "b"), "birchbox")      # another question hears of the pause
+        self.assertEqual(self.to(world(out), now=1010.0, text=block() + "c"), "birchbox")                  # the first answer is read again
+        self.assertEqual(self.to(world(), now=1030.0, text=block(tools="node >=1") + "d"), "oakbox")       # said later: it is over
+        self.assertEqual(self.state["heard"], [])
+
+    def test_a_pause_from_the_background_beats_an_older_answer(self):
+        w, cache = World(), {}
+        for n, a in (("birchbox", "b" * 16), ("oakbox", "a" * 16), ("elmbox", "a" * 16)):
+            w.said[n]["sign_ins"]["claudeAgent"]["allowance"] = a
+        w.cache = cache
+        self.assertEqual(self.to(w, text=block() + "a"), "oakbox")
+        w.info["elmbox"].update(ts=1005.0, paused=[{"sign_in": "x", "allowance": "a" * 16, "scope": "account", "for": "", "until": 5000, "at": 1003}])
+        self.assertEqual(self.to(w, now=1010.0, text=block() + "b"), "birchbox")
 
     def test_a_pause_a_machine_reported_in_the_background_counts_too(self):
         w = World()

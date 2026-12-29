@@ -466,7 +466,8 @@ each machine's reasons; the same call again starts here.
 *One allowance counts once.* Two sign-ins on different machines are one allowance when their ids agree (a hash, `sbpause.allowance`), and two
 when they differ. Where one has no id it is a guess: the same reset times, else the same name. Sign-ins are always compared two by two, so an
 unnamed one that may be the same as two known ones doesn't join those. Each sees the agents, starts, refusals and pauses of all that may be
-its own. A pause ends early only when the same allowance worked after it, and is remembered while the machine that reported it is silent or busy. A nearly used up plan is taken only when no other is left. With the
+its own. A pause ends early only when the same allowance worked after it, and is remembered until
+the machine that reported it says otherwise in a later answer. A nearly used up plan is taken only when no other is left. With the
 router on, another sign-in of the same company may take the task, never one other than the call or the block names (`provider:` with a sign-in's own name).
 
 *At the start.* Answers are kept for 10 minutes. One that refused is asked again at the next start, and the chosen machine right before its
@@ -485,7 +486,8 @@ It is held until it is known what became of the first:
   call is refused and names it. It can't be told, or the start is less than two minutes old: refused until it is known.
 
 A call with a request id and no block that only ever went to this machine's T3 is T3's own matter: T3 answers a repeated id with the first result.
-Its text gets no id, its repeats go there unchanged and are never refused, and no other machine is asked. When the ledger can't be used in time,
+Its text gets no id, its repeats go there as they came and are never refused, and no other machine is asked. A repeat that names another machine is
+tracked like any other start, because that T3 doesn't know the id. When the ledger can't be used in time,
 it starts here too, unless the ledger, the state file or the log says that this id was moved.
 
 Every refusal says how to go on. A higher `attempt: 2` in the block is a new wish; attempts of one piece of work only go up, and a call without a

@@ -1425,12 +1425,12 @@ def by_needs(w, store, now, here, c):
     tell = {x for x, i in infos.items() if sbtell.supported(i, links.get(x), {"id": c["parent"]})}
     clones = clones_from_here(w, here, infos, n["project"]) if n["project"] else {}
 
-    told = {x: i.get("paused") for x, i in w.infos([b for b in w.boxes if b != here], wait=False).items() if isinstance(i, dict)}
+    told = {x: i for x, i in w.infos([b for b in w.boxes if b != here], wait=False).items() if isinstance(i, dict)}
 
     def judge_all(s):
         mine = (answers.get(here) or {}).get("sign_ins") or {}
-        heard = s["heard"] = sbcapable.hear(s.get("heard"), {x: a["sign_ins"] for x, a in answers.items()}, model, now)
-        subs = sbcapable.shared({**heard_from(heard, told, answers, model, now), **{x: a["sign_ins"] for x, a in answers.items()}}, s.get("sub_sent") or {}, here, now)
+        heard = s["heard"] = sbcapable.hear(s.get("heard"), answers, model, now)
+        subs = sbcapable.shared(sbcapable.with_pauses(answers, heard_from(heard, told, answers, model, now)), s.get("sub_sent") or {}, here, now)
         coming = pending(s.get("sent") or [], now)
         room = rooms(at["rows"], at["speeds"], coming, sbmulti.PENDING_CORES)
         rows, has, enough = {}, {}, len(late) + len(refused_by) >= MAX_TRIES
@@ -1535,16 +1535,17 @@ def by_needs(w, store, now, here, c):
 
 
 def heard_from(heard, told, answers, model, now):
-    """{machine: {sign-in: ...}} for the machines that say nothing now: the pauses they reported before, to a question or in their _route-info
-    (told). Only pauses, and only until they are over: sbcapable.shared weighs them against newer proof."""
+    """{machine: {sign-in: ...}}: the pauses machines reported, to a question or in their _route-info (told), that no later answer of the same machine
+    took back. Only until they are over: sbcapable.shared weighs them against newer proof."""
     out = {}
-    for x, rows in told.items():
-        for i, r in enumerate(rows if isinstance(rows, list) and x not in answers else ()):
+    for x, info in told.items():
+        rows, seen = info.get("paused"), sbcapable.number(info.get("ts")) or 0
+        for i, r in enumerate(rows if isinstance(rows, list) and (x not in answers or seen > answers[x]["ts"]) else ()):
             a = sbcapable.word(r.get("allowance"), sbcapable.HASH_RE) if isinstance(r, dict) else ""
             if a and sbpause.paused_in([r], "", model, now, same=a):
                 out.setdefault(x, {})[f"told {i}"] = sbcapable.only_paused("", a, r["until"], r["at"])
     for e in heard:
-        if e["machine"] not in answers and e["model"] in ("", model):
+        if e["model"] in ("", model):
             out.setdefault(e["machine"], {})[e["sid"]] = sbcapable.only_paused(e["driver"], e["allowance"], e["until"], e["at"])
     return out
 
@@ -1624,7 +1625,24 @@ def work_of(event, tool, inp, said):
         texts = [str(inp.get("task" if tool == "delegate_task" else "message") or "")]
     block = bool(said["needs"] or said["unclear"]) and not said["dry"]
     return {"tasks": [sbstarts.task_key(session, x, sbcapable.without_block(x)) for x in texts if x.strip()], "block": block,
-            "request": sbstarts.request_key(session, inp.get("clientRequestId")), "attempt": (said["needs"] or {}).get("attempt", 1) if block else None}
+            "request": sbstarts.request_key(session, inp.get("clientRequestId")),
+            "old": fingerprint(event.get("session_id"), tool, {"id": inp["clientRequestId"]}) if inp.get("clientRequestId") else "", "attempt": (said["needs"] or {}).get("attempt", 1) if block else None}
+
+
+def names_another(w, inp):
+    """Whether the call goes to another machine's T3, or to one that isn't known: that T3 doesn't know the ids of this one."""
+    ts = inp.get("threads") if isinstance(inp.get("threads"), list) else ()
+    named = {str(x["environmentId"]) for x in (inp, inp.get("target"), *(t.get("target") for t in ts if isinstance(t, dict)))
+             if isinstance(x, dict) and x.get("environmentId")} - (w.here_ids() if w else set())
+    return bool(named) and (not w or any({v: k for k, v in w.envs(wait=False).items()}.get(x) != w.here() for x in named))
+
+
+def as_first(event, w, inp):
+    """What the router's choice for a call was made for: the call, spaces aside, and the model its thread has."""
+    def plain(v):
+        return " ".join(v.split()) if isinstance(v, str) else [*map(plain, v)] if isinstance(v, list) else {k: plain(x) for k, x in v.items()} \
+            if isinstance(v, dict) else v
+    return fingerprint("", "", {"call": plain(inp), "model": (w.thread(event.get("session_id")) or {}).get("model")})
 
 
 def place(event, w, store, now):
@@ -1648,28 +1666,33 @@ def place(event, w, store, now):
 
     def untracked():
         """The ledger is no help. T3 here can tell a repeated id itself, as long as nothing says that it went elsewhere."""
-        if work["block"] or not may_run_here(w.home, here, work, now):
+        if work["block"] or elsewhere or not may_run_here(w.home, here, work, now):
             return hold(*sbstarts.NO_LEDGER)
         store(lambda s: count(s, here, now))
         return {**plain, "to": here, "why": "the record of earlier starts can't be used, so it starts here"}, None
 
     def again(first):
-        """The same request at the same T3, which answers with the first result: as the first call went there."""
+        """The same request at the same T3, which answers with the first result. The call goes on as it came; only the router's own choice
+        is made again, for the very same call. Codex takes no changed call without a yes to its question, so there not even that."""
         out = None
-        sel = (inp.get("modelSelection") if tool == "t3_thread_launch" else inp.get("target")) or {}
-        if first["sub"] and first["sub"] != (sel.get("instanceId") or sel.get("providerInstanceId")):
-            out = {"updatedInput": rewrite_subscription(tool, inp, first["sub"], w.thread(event.get("session_id"))),
-                   **({"permissionDecision": "allow"} if codex else {})}
+        if not codex and first.get("routed") and first["routed"] == as_first(event, w, inp):
+            out = {"updatedInput": rewrite_subscription(tool, inp, first["sub"], w.thread(event.get("session_id")))}
         return {**plain, "to": here, "why": "the same request again: T3 here knows it", "duplicate": True}, out
+    elsewhere = bool(work["request"]) and names_another(w, inp)
+    if work["old"] and (work["attempt"] or 1) < 2 and store(lambda s: recent(s, "attempts", work["old"], now, RETRY_WINDOW)):
+        return hold("that request was already routed", "treehouse: this request was already routed before an update. Check its original task or thread "
+                    f"before starting another copy. {sbstarts.way_on([], work)}")
     try:
         rows = book.read(now)
     except sbstarts.Damaged:
         if w.work:
             return untracked()
         rows = []
-    if first := sbstarts.only_here(rows, work, here):
+    if w.work and (row := store(lambda s: sbstarts.noted(work, now, here, lambda k: recent(s, "local", k, now, sbstarts.KEEP)))):
+        rows.append(row)
+    if not elsewhere and (first := sbstarts.only_here(rows, work, here)):
         return again(first)
-    by_id = bool(work["request"]) and not work["block"] and not any(e["block"] for e in sbstarts.same(rows, work))
+    by_id = bool(work["request"]) and not work["block"] and not elsewhere and not any(e["block"] for e in sbstarts.same(rows, work))
     if sbstarts.against(rows, work):
         w.work, path = work, "" if codex else event.get("transcript_path")
         settled = sbstarts.settle(rows, work, now, lambda e: sbstarts.result(tool_result(path, e["call"])), lambda e: w.started(e["to"], e["id"]))
@@ -1694,7 +1717,7 @@ def place(event, w, store, now):
     if w.work:
         try:
             out, taken = reserve(event, call, w, now, book, settled, entry["to"], out, who, by_id)
-            first = sbstarts.only_here(book.read(now), work, here) if taken else None
+            first = sbstarts.only_here(book.read(now), work, here) if taken and not elsewhere else None
         except sbstarts.Damaged:
             store(lambda s: uncount(s, entry["to"], now))
             return untracked() if by_id else hold("its start couldn't be reserved", sbstarts.NO_LEDGER[1])
@@ -1709,7 +1732,7 @@ def place(event, w, store, now):
 
 def may_run_here(home, here, work, now, call=""):
     """Whether a call with a request id and no block may go to this machine's T3 although it isn't reserved: not when anything says that the id
-    went to another machine: the ledger, the state file or the log. It is written down when that takes no waiting."""
+    went to another machine: the ledger, the state file or the log. It is written down in the ledger, or else in the state file ("local")."""
     def look(rows):
         live = [e for e in sbstarts.against(rows, work) if e["state"] != "refused"]
         if not live and here:
@@ -1717,14 +1740,50 @@ def may_run_here(home, here, work, now, call=""):
                          "id": sbstarts.new_id(), "ts": now, "state": "open", "call": call, "marked": False, "sub": "", "model": ""})
         return not any(e["block"] or here and e["to"] != here for e in live)
     book = sbstarts.Ledger(home)
-    for ask in (lambda: book.change(now, look, wait=0.2), lambda: look(book.read(now))):
-        with contextlib.suppress(sbstarts.Damaged):
-            return ask()
-    with contextlib.suppress(OSError, ValueError, AttributeError, RecursionError):
+    with contextlib.suppress(sbstarts.Damaged):
+        return book.change(now, look, wait=0.2)
+    state, may = {}, None
+    with contextlib.suppress(OSError, ValueError, RecursionError):
         with open(os.path.join(home, STATE_REL)) as f:
-            if recent(json.load(f), "away", work["request"], now, sbstarts.KEEP):
-                return False
-    return not any(e.get("request") == work["request"] and e.get("to") and e["to"] != e.get("from") and now - e["ts"] < sbstarts.KEEP for e in read_log(home))
+            state = json.load(f)
+    state = state if isinstance(state, dict) else {}
+    with contextlib.suppress(sbstarts.Damaged):
+        may = look(book.read(now))
+    if may is None:
+        may = not recent(state, "away", work["request"], now, sbstarts.KEEP) and not in_log(home, work, now)
+    if may and not recent(state, "attempts", work["old"], now, RETRY_WINDOW):
+        note_local(home, work, now)
+        return True
+    return False
+
+
+def note_local(home, work, now, wait=0.2):
+    """The state file's own note of a start here, when the ledger takes none. As quick as the hook needs it: a lock that isn't free is left."""
+    import fcntl
+    path, end = os.path.join(home, STATE_REL), time.monotonic() + wait
+    with contextlib.suppress(OSError):
+        with open(path + ".lock", "a") as lock:
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError:
+                    if time.monotonic() >= end:
+                        return
+                    time.sleep(0.01)
+            try:
+                with open(path) as f:
+                    state = json.load(f)
+            except (FileNotFoundError, ValueError):
+                state = {}
+            state = state if isinstance(state, dict) else {}
+            for key in filter(None, (work["request"], *work["tasks"])):
+                stamp(state, "local", key, now)
+            sbbalance.write_json(path, state)
+
+
+def in_log(home, work, now):
+    return any(e.get("request") == work["request"] and e.get("to") and e["to"] != e.get("from") and now - e["ts"] < sbstarts.KEEP for e in read_log(home))
 
 
 def reserve(event, call, w, now, book, settled, to, out, who, by_id):
@@ -1738,7 +1797,8 @@ def reserve(event, call, w, now, book, settled, to, out, who, by_id):
     sel = (final.get("modelSelection") if tool == "t3_thread_launch" else final.get("target")) or {}
     taken = book.change(now, lambda rows: sbstarts.add(rows, w.work, settled, {
         "to": to, "id": start, "ts": now, "call": str(event.get("tool_use_id") or "")[:200], "marked": bool(marked),
-        "sub": str(who[0] or sel.get("instanceId") or sel.get("providerInstanceId") or "")[:200], "model": str(who[1] or sel.get("model") or "")[:200]}),
+        "sub": str(who[0] or sel.get("instanceId") or sel.get("providerInstanceId") or "")[:200], "model": str(who[1] or sel.get("model") or "")[:200],
+        "routed": as_first(event, w, inp) if by_id and to == w.here() and "updatedInput" in (out or {}) else ""}),
         wait=LEDGER_WAIT if by_id else None)
     if marked and not taken:
         out = {**(out or {}), "updatedInput": marked, **({"permissionDecision": "allow"} if codex else {})}
@@ -2281,7 +2341,7 @@ def run_hook(sb, cfg, user, home, stdin, leave=os._exit):
 
     def held():
         mine = w and w.work or work
-        if not mine or not mine["block"] and mine["request"] and may_run_here(home, w.here() if w else "", mine, now, str(event.get("tool_use_id") or "")[:200]):
+        if not mine or not mine["block"] and mine["request"] and not names_another(w, (call_of(event) or (0, {}))[1]) and may_run_here(home, w.here() if w else "", mine, now, str(event.get("tool_use_id") or "")[:200]):
             return None
         return {"permissionDecision": "deny", "permissionDecisionReason": sbstarts.NO_TIME[1]}
 
