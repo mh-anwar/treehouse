@@ -111,4 +111,5 @@ in
   vm-workspaces = import ./workspaces.nix { inherit self pkgs lib; };
   vm-full-disk = import ./full-disk.nix { inherit self pkgs lib; };
   vm-drives = import ./drives.nix { inherit self pkgs lib; };
+  vm-screen = import ./screen.nix { inherit self pkgs lib; };
 } // vm // import ./browsers.nix { inherit self pkgs lib; } // import ./converted.nix { inherit self pkgs lib nixpkgs; }

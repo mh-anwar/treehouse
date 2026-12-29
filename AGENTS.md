@@ -62,6 +62,8 @@ choices, and leave hardware, identity and secrets local. Test the affected paths
   topic in HELP.md. A problem that came up twice gets an entry in the topic `known` (See, Check, Do, Open), taken out when it is fixed.
 - `lib/sbwarn.py`: early warnings (the hourly check; each kind also needs a line in `KINDS`, lib/sbproblems.py, and in
   share/crash-review/PROBLEMS.md). `lib/sbreserve.py`: the disk reserve, and the helpers for what is mounted where.
+- `box screen` (a private screen for desktop programs): `lib/sbscreen.py` is the command, `sbscreenhost.py` the one program behind
+  a screen, `sbscreenview.py` and `sbscreenpage.py` the page a person takes over in. `box check`: `lib/sbagentcheck.py`.
 - `install.sh`: must stay additive and idempotent. Never restart sshd/tailscale/network/firewall, never reboot.
   On NixOS it only copies the code for the package (`--code-to`) and keeps the state outside the configuration
   (`--state-only`, at boot and after every switch); units, packages and the network are in `nix/` (docs/nixos.md).
