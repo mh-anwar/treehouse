@@ -47,7 +47,8 @@ class Case(unittest.TestCase):
         return self.answer()["teams"][0]
 
     def card(self, work=None):
-        return wt.team_work_card(work or self.answer(), NAMES)
+        with mock.patch("time.time", lambda: NOW):      # "1m ago" also when the tests before this one were slow
+            return wt.team_work_card(work or self.answer(), NAMES)
 
     def parts(self, tasks=None, rows=(), **state):
         """The board as it is once the parts behind it add their fields; tasks: {id: fields}, rows: the plan's."""
