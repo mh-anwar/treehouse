@@ -624,6 +624,32 @@ class Attacks(Group):
         with self.on(frm):
             return j.make_request(op, code, name, kw.pop("ip", IPS[frm]), key=kw.pop("key", self.pub(frm)), key_path=adm.FED_KEY, **kw)
 
+    def test_new_name_cannot_overwrite_a_pin_added_after_issuance(self):
+        code = self.code()
+        with self.on("birchbox"):
+            adm.signers_edit(add={"cedarbox": self.pub("mallory")})
+        self.start(code)
+        self.run_join()
+        self.assertEqual(self.result()["state"], "failed")
+        self.assertEqual(self.pins("birchbox")["cedarbox"], f.key_id(self.pub("mallory")))
+        self.assertNotIn("cedarbox", self.boxes("birchbox"))
+
+    def test_replacement_refuses_a_changed_address_or_key(self):
+        self.join()
+        for field in ("ip", "key"):
+            code = self.code(replace=True)
+            with self.on("birchbox") as cfg:
+                if field == "ip":
+                    adm.boxes_write({**sb.boxes(cfg), "cedarbox": IPS["mallory"]})
+                else:
+                    adm.signers_edit(add={"cedarbox": self.pub("mallory")})
+            before = self.pins("birchbox")
+            with self.on("cedarbox"):
+                answer, _ = j.ask("check", code, "cedarbox", IPS["cedarbox"])
+            self.assertFalse(answer["ok"])
+            self.assertIn("changed", answer["error"])
+            self.assertEqual(self.pins("birchbox"), before)
+
     def test_a_name_and_an_address_are_not_enough(self):
         self.code()
         self.refused("cedarbox", self.request(j.new_code(IPS["birchbox"]), "cedarbox"))     # a guessed code

@@ -56,7 +56,9 @@ there, and keys someone wrote by hand into the owner account's `authorized_keys`
 one that says which keys are its own, and it could name the owner account's laptop.
 
 A machine that was set up again (new drive) has a new key: `box machines add cedarbox --replace`. The old key goes to `removed` when
-the new machine joins, not before.
+the new machine joins. The code is bound to the existing address and trusted key. If either changes before use,
+check which machine now owns that name and issue a new code. Replacement codes issued before this check was
+introduced need to be issued again. An ordinary code for a new machine cannot overwrite an existing key.
 
 ### Interrupted
 

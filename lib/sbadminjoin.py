@@ -180,12 +180,17 @@ def machine_add(cfg, by, req):
     with join_lock():
         joins = joins_load()
         cur = joins.get(name) or {}
+        boxes = sb.boxes(sb.load_config())
+        previous = {"ip": boxes.get(name, ""), "key": signers_keys().get(name, "")}
+        replacing = any(previous.values())
+        if replacing and not req.get("replace"):
+            return {"ok": False, "linked": True, "error": f"{name} is already known. Check its identity before using --replace."}
         if cur.get("state") == "recording":
             return {"ok": False, "error": f"{name} is joining right now."}
         if sum(j.get("state") == "open" and float(j.get("expires") or 0) > now for n, j in joins.items() if n != name) >= JOINS_OPEN:
             return {"ok": False, "error": "Too many codes are waiting already. Cancel one first."}
         joins[name] = {"state": "open", "by": by, "created": now, "expires": now + int(hours * 3600), "main": me,
-                       "verify": sbjoin.verifier(code, name), "replace": bool(req.get("replace") and name in boxes),
+                       "verify": sbjoin.verifier(code, name), "replace": replacing, "previous": previous,
                        "owner_out": bool(req.get("owner_ssh"))}
         joins_save(joins)
     sb.log_event("machine_code", by, machine=name, hours=hours)
@@ -239,6 +244,17 @@ def handle_peer_join(cfg, rid, req):
     return {"ok": True, "answer": sbjoin.make_answer(j["verify"], body, res, FED_KEY if res.get("key") else "")}
 
 
+def join_target_matches(j, name, boxes, pins):
+    """The code authorizes one specific change. A crash may have applied its new pin before its address."""
+    old = j.get("previous") or {}
+    if j.get("replace") and not old:
+        return False  # old replacement codes did not bind the previous identity
+    allowed = {(old.get("ip", ""), old.get("key", ""))}
+    if j.get("state") == "recording":
+        allowed.update(((old.get("ip", ""), j["key"]), (j["ip"], j["key"])))
+    return (boxes.get(name, ""), pins.get(name, "")) in allowed
+
+
 def join_decide(cfg, joins, name, doc, body, ip, say):
     """The answer to a request that proved the code. `final`: asking again won't help."""
     j, now = joins[name], int(time.time())
@@ -273,6 +289,8 @@ def join_decide(cfg, joins, name, doc, body, ip, say):
     why = not_the_main(cfg, "added")
     if why:      # a move of the main role ends within minutes; a machine that isn't the main one any more stays so
         return no(why, final=sbfed.role(cfg) != "primary" or "BOXES" in sb.nix_settings())
+    if j["state"] == "open" and not join_target_matches(j, name, boxes, signers_keys()):
+        return no("the existing machine changed since this code was made. Check it and make a new code")
     if doc["op"] == "check":
         seen = [s for s in j.get("seen") or [] if s.get("ip") != ip][-4:] + [{"ip": ip, "at": now}]
         cap = max(float(j["expires"]), float(j["created"]) + sbjoin.CHECK_MAX_S)
@@ -289,7 +307,8 @@ def join_decide(cfg, joins, name, doc, body, ip, say):
         j.update(state="recording", key=key, ip=ip, at=j.get("at") or now, host_key=sbfed.key_id(host) if host else "",
                  version=str(doc.get("version") or "")[:40])
         joins_save(joins)          # first written down, then done: a crash in between is finished by joins_settle
-        join_record(cfg, joins, name)
+        if not join_record(cfg, joins, name):
+            return no("the existing machine changed during enrollment. Check it and make a new code")
         cfg = sb.load_config()
         fed_sync_soon()
         say.append((f"{name} joined your machines", f"{name} ({ip}) proved its code and is linked with the others now. If that "
@@ -333,17 +352,30 @@ def join_record(cfg, joins, name):
     before the name is listed, so nothing ever sees the name without its key."""
     j = joins[name]
     boxes, me = sb.boxes(cfg), fed_me(cfg)
-    old = signers_keys().get(name)
+
+    def unchanged(text):
+        # signers_edit invokes this with the signers lock held, including after crash recovery.
+        if not join_target_matches(j, name, sb.boxes(sb.load_config()), signers_keys()):
+            raise ValueError("enrollment target changed")
+        return text
+
+    try:
+        signers_edit(add={name: j["key"]}, fn=unchanged)
+    except ValueError:
+        j.update(state="cancelled", ended=int(time.time()))
+        joins_save(joins)
+        return False
+    previous = j.get("previous") or {}
+    old = previous.get("key")
     book = book_load()
     if old and sbfed.key_id(old) != j["key"]:      # --replace: the old machine of this name is out for good
         book["removed"][sbjoin.short(old)] = {"name": name, "at": int(time.time())}
-        forget_note(book["forget"], name, boxes.get(name) or "", old)
+        forget_note(book["forget"], name, previous["ip"], old)
         forget_state(name)
     book["removed"].pop(sbjoin.short(j["key"]), None)
     book["removals"].pop(name, None)
     book["machines"][name] = {"ip": j["ip"], "key": j["key"], "host_key": j.get("host_key") or "", "at": j["at"],
                               "owner_out": bool(j.get("owner_out"))}
-    signers_edit(add={name: j["key"]})
     book_save(book)
     boxes = dict(boxes) if me in boxes else {me: sb.tailscale_ip4(), **boxes}
     boxes[name] = j["ip"]
@@ -351,6 +383,7 @@ def join_record(cfg, joins, name):
     j.update(state="recorded")
     joins_save(joins)
     sb.log_event("machine_joined", j.get("by"), machine=name, address=j["ip"], key=sbjoin.short(j["key"]))
+    return True
 
 
 def forget_state(name):
