@@ -127,52 +127,55 @@ def claude_login_dead():
 
 @contextlib.contextmanager
 def _codex_server(limit):
-    """Codex's own server on the saved sign-in: (send, answers), or None when it doesn't start. Gone after `limit` seconds."""
+    """Codex's own server on the saved sign-in: (send, answers), or None when it doesn't start. After `limit` seconds nobody
+    listens any more, but it is never killed: it may be saving a sign-in it just renewed. It ends by itself once its input is
+    closed, and its answers go to a file, so that it can finish without a reader."""
     env = {k: v for k, v in user_env().items() if k not in ("OPENAI_API_KEY", "CODEX_API_KEY")}
     env.update(CODEX_HOME=os.path.dirname(CODEX_AUTH), TREEHOUSE_CODEX_CHECKED="1")   # its launcher would ask us again
-    try:
-        p = subprocess.Popen(["codex", "app-server"], env=env, cwd="/", stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                             stderr=subprocess.DEVNULL, text=True, errors="replace", start_new_session=True)
-    except OSError:
-        yield None
-        return
-
-    def stop():  # the whole group: the command is a wrapper around the real program
+    until = time.monotonic() + limit
+    with tempfile.TemporaryFile() as out:
         try:
-            os.killpg(p.pid, signal.SIGKILL)
-        except ProcessLookupError:
+            p = subprocess.Popen(["codex", "app-server"], env=env, cwd="/", stdin=subprocess.PIPE, stdout=out,
+                                 stderr=subprocess.DEVNULL, text=True, start_new_session=True)
+        except OSError:
+            yield None
+            return
+
+        def send(*messages):
+            for m in messages:
+                p.stdin.write(json.dumps(m) + "\n")
+            p.stdin.flush()
+
+        def answers():
+            at, part = 0, b""
+            while True:
+                ended = p.poll() is not None    # before the read: what it said last still counts
+                new = os.pread(out.fileno(), 1 << 20, at)
+                at += len(new)
+                *lines, part = (part + new).split(b"\n")
+                yield from (_answer((0, line.decode(errors="replace"), "")) for line in lines)
+                if not new and (ended or time.monotonic() > until):
+                    return
+                time.sleep(0 if new else 0.05)
+        try:
+            up = True
+            try:
+                send({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "treehouse", "version": "1"}}}, {"method": "initialized"})
+            except OSError:     # it ended before it listened
+                up = False
+            yield (send, answers()) if up else None
+        except OSError:
             pass
-
-    def send(*messages):
-        for m in messages:
-            p.stdin.write(json.dumps(m) + "\n")
-        p.stdin.flush()
-    timer = threading.Timer(limit, stop)
-    timer.start()
-    try:
-        up = True
-        try:
-            send({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "treehouse", "version": "1"}}}, {"method": "initialized"})
-        except OSError:     # it ended before it listened
-            up = False
-        yield (send, (_answer((0, line, "")) for line in p.stdout)) if up else None
-    except OSError:
-        pass
-    finally:
-        timer.cancel()
-        stop()
-        try:
-            p.communicate(timeout=2)
-        except subprocess.TimeoutExpired:
-            p.stdout.close()
-            p.wait(timeout=2)
+        finally:
+            with contextlib.suppress(OSError):
+                p.stdin.close()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                p.wait(timeout=2)
 
 
 def codex_dead():
     """`codex login status` only reads the file. Reading the plan's limits goes to ChatGPT and uses nothing up."""
-    end = _codex_times(fed_read(CODEX_AUTH))[1]
-    # near its end Codex renews first: stopping it in the middle would lose the renewed sign-in
-    with _codex_server(RENEW_LIMIT if end and end < time.time() + 600 else ASK_LIMIT) as server:
+    with _codex_server(ASK_LIMIT) as server:
         if not server:
             return None
         send, answers = server
@@ -391,9 +394,16 @@ def login_account(key):
 def portal_logout(key):
     """Sign this machine out of one AI account (the per-machine table's "Sign out"), so a different account can sign
     in here. Leave the group before removing the file so a concurrent push cannot sign this machine back in."""
-    with sb.file_lock(ACCOUNTS_CONF + ".lock"):
-        _set_account_group(key, f"{me_box()}-{time.time_ns() % 1000000000}")
-        return _logout_files(key)
+    with _account_work((key,), wait=WORK_WAIT) as got:
+        version = file_version(ACCOUNT_FILES[key])
+        error = _codex_hand_over() if got and key == "codex" else "" if got else BUSY.format(ACCOUNT_LABELS[key])
+        if error:
+            return {"ok": False, "error": error}
+        with sb.file_lock(ACCOUNTS_CONF + ".lock"):
+            if key == "codex" and file_version(CODEX_AUTH) != version:      # Codex renewed it meanwhile
+                return {"ok": False, "error": BUSY.format(ACCOUNT_LABELS[key])}
+            _set_account_group(key, f"{me_box()}-{time.time_ns() % 1000000000}")
+            return _logout_files(key)
 
 
 def _logout_files(key):
@@ -406,7 +416,8 @@ def _logout_files(key):
             except FileNotFoundError:
                 pass
     if key == "codex":
-        _codex_note(had="", ended=0)
+        _codex_note(had=None, ended=None)
+    _not_stale(key)
     if key == "antigravity":
         try:
             os.unlink(AGY_CHECK)
@@ -450,6 +461,70 @@ def account_group(key, conf=None):
     return me_box() if joined else ""
 
 
+def _linked():
+    """Every machine linked with this one, also one that is off."""
+    return sorted((set(sb.boxes(CFG)) | set(fed_peers())) - {me_box()})
+
+
+def _group_sure(key):
+    """Is account_group certain? A group named after this machine may be known only to the one that joined it, so until every
+    linked machine was asked once, or somebody chose, it isn't."""
+    conf = _accounts_conf()
+    settled = (conf.get("settled") or {}).get(key)
+    return (key == "claude" or key in conf.get("groups", {}) or bool(account_group(key, conf))
+            or set(_linked()) <= set(settled if isinstance(settled, list) else ()))
+
+
+def _settle_groups(infos):
+    """infos: what linked machines said just now. Write down who answered, and that this machine's own group goes on when one is
+    in it. Nobody joins a group named after a machine later on: joining takes the group that machine says it is in."""
+    said = {m: v for m, v in infos.items() if v is not None}
+    for key in ACCOUNT_FILES:
+        if not said or _group_sure(key):
+            continue
+        with sb.file_lock(ACCOUNTS_CONF + ".lock"):
+            if any(str((v.get(key) or {}).get("group")) == me_box() for v in said.values()):
+                keep_named_group(key, me_box())
+                continue
+            conf = _accounts_conf()
+            old = conf.setdefault("settled", {}).get(key)
+            old = old if isinstance(old, list) else []
+            if not set(said) <= set(old):
+                conf["settled"][key] = sorted({*old, *said})
+                os.makedirs(os.path.dirname(ACCOUNTS_CONF), mode=0o700, exist_ok=True)
+                sb.write_json(ACCOUNTS_CONF, conf, mode=0o600)
+
+
+def _peer_sure(key, peer, infos):
+    """Is the group that `peer` says it is in certain? If it can't say so itself, then only when nobody is in a group named after it."""
+    v = infos[peer][key]
+    if key == "claude" or v.get("group") or v.get("sure") is True:
+        return True
+    if any(infos.get(m) is None for m in _linked()):
+        return False
+    return all(str((w.get(key) or {}).get("group")) != peer for w in infos.values()) and account_group(key) != peer
+
+
+WORK_WAIT = 15
+BUSY = "The {} sign-in on this machine is being copied or renewed right now. Try again in a minute."
+
+
+@contextlib.contextmanager
+def _account_work(keys, wait):
+    """Whatever moves a sign-in or its group holds this from its first look to its last delivery: yields the keys it got.
+    Never needed to answer another machine's question or to take its copy, so two machines can't wait for each other."""
+    with contextlib.ExitStack() as stack:
+        got = []
+        os.makedirs(os.path.join(HOME, ".sharedbox"), exist_ok=True)
+        for k in sorted(keys):
+            try:
+                stack.enter_context(sb.file_lock(os.path.join(HOME, ".sharedbox", f"sign-in-{k}.lock"), wait=wait))
+                got.append(k)
+            except TimeoutError:
+                pass
+        yield got
+
+
 def keep_named_group(key, g):
     """Another machine is in the group named after this one, and nothing was chosen here: write it down. ACCOUNTS_CONF is locked."""
     conf = _accounts_conf()
@@ -482,6 +557,37 @@ def _codex_refresh(text):
         return None
 
 
+def _who(key, text):
+    """Which account a sign-in is of, as a digest: for comparing, never the provider's own IDs. "" when it doesn't say."""
+    import hashlib
+    try:
+        d = json.loads(text)
+        if key == "codex":
+            c = _jwt_claims(d["tokens"].get("id_token"))
+            who = [d["tokens"].get("account_id"), c.get("sub"), c.get("email")]
+            who = who if who[0] and who[1] else None
+        else:
+            who = d.get("id_token_email") or d["token"].get("refresh_token")
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return ""
+    return hashlib.sha256(json.dumps([key, who]).encode()).hexdigest()[:24] if who else ""
+
+
+def _is_stale(key, conf=None):
+    """Did this sign-in come along from another group? It stays so when it is renewed: only the new group's own, or a new
+    sign-in here, ends that."""
+    conf = _accounts_conf() if conf is None else conf
+    mark, who = ((conf.get(n) or {}).get(key) for n in ("stale", "stale_who"))
+    return bool(mark and mark == _file_hash(ACCOUNT_FILES[key]) or who and who == _who(key, fed_read(ACCOUNT_FILES[key])))
+
+
+def _not_stale(key):
+    """ACCOUNTS_CONF is locked."""
+    conf = _accounts_conf()
+    if [(conf.get(n) or {}).pop(key, None) for n in ("stale", "stale_who")] != [None, None]:
+        sb.write_json(ACCOUNTS_CONF, conf, mode=0o600)
+
+
 def account_age(key):
     """How new this machine's sign-in is (seconds since the epoch), 0 without one. Right after a machine moves group
     its sign-in counts as the oldest (the group's own wins) until it changes. Codex: its last_refresh."""
@@ -490,8 +596,7 @@ def account_age(key):
         mt = int(os.path.getmtime(path))
     except OSError:
         return 0
-    stale = (_accounts_conf().get("stale") or {}).get(key)
-    if stale and stale == _file_hash(path):
+    if _is_stale(key):
         return 1
     if key == "codex":
         try:
@@ -503,9 +608,31 @@ def account_age(key):
 
 
 def set_account_group(key, g):
-    """Move this machine to group g ("" = shared) for one provider."""
-    with sb.file_lock(ACCOUNTS_CONF + ".lock"):
-        _set_account_group(key, g)
+    """Move this machine to group g ("" = shared) for one provider. Returns why it can't yet, or ""."""
+    with _account_work((key,), wait=WORK_WAIT) as got:
+        if not got:
+            return BUSY.format(ACCOUNT_LABELS[key])
+        version = file_version(ACCOUNT_FILES[key])
+        error = _codex_hand_over() if key == "codex" and g != account_group(key) else ""
+        if not error:
+            with sb.file_lock(ACCOUNTS_CONF + ".lock"):
+                if key == "codex" and file_version(CODEX_AUTH) != version:
+                    return BUSY.format(ACCOUNT_LABELS[key])
+                _set_account_group(key, g)
+            _alone_in_group(key)
+        return error
+
+
+def _alone_in_group(key):
+    """What a machine brought along is its group's own when it is certain that no other machine is in that group."""
+    if key == "claude" or not _is_stale(key):
+        return
+    g = account_group(key)
+    infos = ask_linked(_linked(), 10)
+    if infos and all(v is not None and str((v.get(key) or {}).get("group")) != g for v in infos.values()):
+        with sb.file_lock(ACCOUNTS_CONF + ".lock"):
+            if account_group(key) == g:
+                _not_stale(key)
 
 
 def _set_account_group(key, g):
@@ -514,10 +641,11 @@ def _set_account_group(key, g):
     conf.setdefault("groups", {})[key] = g
     if g != old:
         conf.setdefault("stale", {})[key] = _file_hash(ACCOUNT_FILES[key])
+        conf.setdefault("stale_who", {})[key] = _who(key, fed_read(ACCOUNT_FILES[key])) if key != "claude" else ""
     os.makedirs(os.path.dirname(ACCOUNTS_CONF), mode=0o700, exist_ok=True)
     sb.write_json(ACCOUNTS_CONF, conf, mode=0o600)
     if key == "codex":
-        _codex_note(had="", ended=0, others=[])     # chosen now: whatever was ended or refused before no longer counts
+        _codex_note(had=None, ended=None)   # chosen now: what was ended before no longer counts
     if key == "claude":  # older machines read only this marker
         if g:
             with open(CLAUDE_OWN, "w") as f:
@@ -531,14 +659,13 @@ def _set_account_group(key, g):
 
 
 def set_claude_group(g):
-    set_account_group("claude", g)
+    return set_account_group("claude", g)
 
 
 def claude_own(on):
     """Signed in or out for this machine only: it leaves the shared group (a named group it's in is kept when
     signing in, so a new sign-in there reaches the machines sharing it)."""
-    if on and (not claude_group() or not os.path.exists(CLAUDE_TOKEN)):
-        set_claude_group(me_box())
+    return set_claude_group(me_box()) if on and (not claude_group() or not os.path.exists(CLAUDE_TOKEN)) else ""
 
 
 def claude_token_info():
@@ -552,7 +679,12 @@ def accounts_info():
     accounts = {k: {"group": account_group(k), "age": account_age(k)} for k in ACCOUNT_FILES}
     for key in ("claude", "codex"):
         accounts[key]["state"] = sign_in_state(key)
-    accounts["codex"]["renewing"] = codex_renewing()
+    for key, a in accounts.items():
+        a["sure"] = _group_sure(key)
+    text, notes = account_read("codex"), codex_observe()
+    # issued: when ChatGPT made it, by its clock. "age" goes by a machine's clock and is there for an older treehouse
+    accounts["codex"].update(issued=_codex_times(text)[0], who=_who("codex", text), stale=_is_stale("codex"),
+                             ended=(notes.get("ended") or {}).get("issued"))
     return {"ok": True, "accounts": accounts}
 
 
@@ -634,39 +766,39 @@ def account_put(req):
 
 def _account_put(key, req):
     version = file_version(ACCOUNT_FILES[key])
-    age = req["age"]
+    age, text = req["age"], req.get("text")
     current = account_age(key)
     keep_named_group(key, req.get("group"))
-    if req.get("group") != account_group(key) or age <= max(1, current) or age > time.time() + 600:
-        return {"ok": True, "kept": True}
-    if not account_valid(key, req.get("text")):
+    kept = {"ok": True, "kept": True}
+    if req.get("group") != account_group(key) or not (_group_sure(key) or req.get("sure") is True):
+        return kept
+    if key != "codex" and (age <= max(1, current) or age > time.time() + 600):
+        return kept
+    if not account_valid(key, text):
         return {"ok": False, "error": "bad sign-in"}
-    if key == "codex":
-        refreshed = _codex_refresh(req["text"])
-        if refreshed != age and (refreshed is not None or current > 1):
-            return {"ok": True, "kept": True}  # never replace a rotation with a copy dated by its file time
-        if age <= _codex_ended():
-            return {"ok": True, "kept": True}  # signed out here since: only a later sign-in counts
-    conf = _accounts_conf()
-    if version and key != "claude" and key not in conf.get("groups", {}):
-        # Upgrades can find a different subscription or an API key already in use here. Only an
-        # explicit group choice may replace it. Compare locally, never publish provider IDs.
+    stale = _is_stale(key)
+    if version and key != "claude" and not stale:
+        # Another subscription or an API key is in use here, chosen or from before an upgrade. Only signing out or moving
+        # to the group makes way for the group's own. Compare locally.
         old = account_read(key)
-        if not old or not _same_subscription(key, old, req["text"]):
-            if key == "codex":
-                _codex_note(others=(_codex_notes().get("others") or [])[-7:] + [age])
-            return {"ok": True, "kept": True, "different_account": True}
-    if key == "codex" and current > 1:
-        old = account_read(key)
-        made, new = _codex_times(old)[0], _codex_times(req["text"])[0]
-        if made and new and new < made and _same_subscription(key, old, req["text"]):
-            return {"ok": True, "kept": True}  # ChatGPT's own clock decides when a machine's clock is off
-    if not account_write(key, req["text"], age, expected=version):
-        return {"ok": True, "kept": True}
-    if (conf.get("stale") or {}).pop(key, None):
-        sb.write_json(ACCOUNTS_CONF, conf, mode=0o600)
+        if not old or not _same_subscription(key, old, text):
+            return dict(kept, different_account=True)
     if key == "codex":
-        _codex_note(had=file_version(CODEX_AUTH), ended=0)
+        old, issued = account_read(key), _codex_times(text)[0]
+        ended = codex_observe().get("ended")
+        if version and old and _same_subscription(key, old, text):
+            if not _codex_later(issued, _codex_times(old)[0]):
+                if stale:       # it is the group's own account, and this one may be the good copy
+                    _not_stale(key)
+                return kept
+        elif not version and ended and not _codex_later(issued, ended.get("issued")):
+            return kept         # signed out here since: only a later sign-in counts
+    if not account_write(key, text, age, expected=version):
+        return kept
+    _not_stale(key)
+    if key == "codex":
+        codex_observe()
+        _codex_note(given=_codex_times(text)[0])
         codex_due()
     return {"ok": True}
 
@@ -694,46 +826,71 @@ def _at_once(ask, peers):
         return dict(zip(peers, pool.map(ask, peers)))
 
 
-def account_push(peers, notes=None, keys=None, infos=None):
+def ask_linked(peers, timeout=60):
+    """{machine: peer_accounts, or None without an answer}"""
+    return _at_once(lambda p: peer_accounts(p, timeout=timeout), peers)
+
+
+def account_push(peers, notes=None, keys=None, wait=WORK_WAIT):
     """Copy this machine's sign-ins to the peers in the same group that have an older one (or none)."""
+    with _account_work(keys or ACCOUNT_FILES, wait) as got:
+        return _account_push(peers, notes, got)
+
+
+def _account_push(peers, notes, keys, timeout=60):
+    """account_push while _account_work holds. {(machine, key): its answer} for what was sent."""
     mine = {}
-    for k in keys or ACCOUNT_FILES:
+    for k in keys:
         version = file_version(ACCOUNT_FILES[k])
         text = account_read(k)
         age = account_age(k)
         if text and age > 1 and saved_sign_in(ACCOUNT_FILES[k]):
-            mine[k] = (text, account_group(k), age, version)
+            mine[k] = (text, age, version)
     if not mine:
-        return
-    there = {peer: v or {} for peer, v in _at_once(lambda p: (infos or {}).get(p) or peer_accounts(p), peers).items()}
-    for k in mine:         # before anything is sent: who shares this one's sign-in since before
-        if any(str((v.get(k) or {}).get("group")) == me_box() for v in there.values()):
+        return {}
+    there = ask_linked(peers, timeout)
+    if not all(_group_sure(k) and all(_peer_sure(k, p, there) for p, v in there.items() if v and k in v) for k in mine):
+        # who shares with whom since before an upgrade is known only when all have answered
+        there.update(ask_linked([m for m in _linked() if m not in there], timeout))
+        _settle_groups(there)
+    for k in mine:      # known only from what another machine said before: written down, it stays so
+        if account_group(k) == me_box():
             with sb.file_lock(ACCOUNTS_CONF + ".lock"):
-                if keep_named_group(k, me_box()):
-                    mine[k] = (mine[k][0], me_box(), *mine[k][2:])
+                keep_named_group(k, me_box())
+    sent, was = {}, codex_observe().get("was") or []
 
     def send(peer):
         said = []
-        for k, (text, g, age, version) in mine.items():
-            v = there[peer].get(k)
-            if not v or str(v.get("group")) != g or int(v.get("age") or 0) >= age:
+        for k, (text, age, version) in mine.items():
+            v, g = (there[peer] or {}).get(k), account_group(k)
+            if not v or str(v.get("group")) != g or not _group_sure(k) or not _peer_sure(k, peer, there):
                 continue
-            if account_group(k) != g or file_version(ACCOUNT_FILES[k]) != version:
-                continue  # the sign-in changed during SSH discovery, retry on the next pass
-            if v.get("old"):  # an older treehouse: its own Claude-only call
-                r = fed_send_json(peer, "box _portal claude-token-put",
-                                    json.dumps({"token": text.strip(), "mtime": age, "group": g}), timeout=60)
+            if k == "codex":
+                go = _codex_goes(text, v, was)
             else:
-                r = fed_send_json(peer, "box _portal account-put",
-                                    json.dumps({"key": k, "text": text, "age": age, "group": g}), timeout=60)
+                go = int(v.get("age") or 0) < age
+            r = {"different_account": True} if go is None else {}
+            if go:
+                if file_version(ACCOUNT_FILES[k]) != version:
+                    continue  # the sign-in changed during SSH discovery, retry on the next pass
+                if v.get("old"):  # an older treehouse: its own Claude-only call
+                    r = fed_send_json(peer, "box _portal claude-token-put",
+                                      json.dumps({"token": text.strip(), "mtime": age, "group": g}), timeout=timeout)
+                else:
+                    r = fed_send_json(peer, "box _portal account-put",
+                                      json.dumps({"key": k, "text": text, "age": age, "group": g, "sure": True}), timeout=timeout)
+                sent[peer, k] = r
             if r.get("different_account"):
                 said.append(f"{peer} kept a different {ACCOUNT_LABELS[k]} sign-in. Sign out there and choose Shared account to replace it.")
             elif r.get("ok") and not r.get("kept"):
                 said.append(f"{ACCOUNT_LABELS[k]} sign-in copied to {peer}")
+                if k == "codex":
+                    _codex_note(given=_codex_times(text)[0])
         return said
     for said in _at_once(send, peers).values():
         if notes is not None:
             notes.extend(said)
+    return sent
 
 
 def claude_push(peers, notes=None):
@@ -748,13 +905,15 @@ def account_groups(key):
     here = me_box()
     age = account_age(key)
     out = {here: {"group": account_group(key), "signed_in": portal_logged_in(key), "age": age}}
+    if key == "codex":
+        out[here]["issued"] = _codex_times(account_read(key))[0]
     if key in ("claude", "codex"):
         out[here]["state"] = sign_in_state(key)
     for peer in sorted(fed_peers()):
         v = (peer_accounts(peer) or {}).get(key)
         if v is not None:
             out[peer] = {"group": str(v.get("group") or ""), "signed_in": bool(v.get("age")),
-                         "age": int(v.get("age") or 0), "old": bool(v.get("old"))}
+                         "age": int(v.get("age") or 0), "old": bool(v.get("old")), "sure": v.get("sure"), "issued": v.get("issued")}
             if key in ("claude", "codex"):
                 state = v.get("state")
                 if state not in ("verified", "saved", "missing", "rejected"):
@@ -782,21 +941,28 @@ def account_share(key, choice, box=None):
             f"{box}-{int(time.time()) % 100000}"
     elif choice in groups and choice != box:
         g = groups[choice]["group"]
+        if not g and any(v["group"] == choice for m, v in groups.items() if m != choice):
+            g = choice      # shared since before an upgrade, and only the machine that joined knows it
+        elif groups[choice].get("sure") is False and set(_linked()) - set(groups):
+            return {"ok": False, "error": f"{choice} can't be sure yet which machines share its {label} sign-in: "
+                                          f"{', '.join(sorted(set(_linked()) - set(groups)))} didn't answer. Try again when it does."}
     else:
         return {"ok": False, "error": f"say all, none or the name of another machine ({', '.join(sorted(groups))})"}
     if box == here:
-        set_account_group(key, g)
+        error = set_account_group(key, g)
+        if error:
+            return {"ok": False, "error": error}
     elif groups[box].get("old"):
         r = fed_send_json(box, f"box _portal claude-group-set {shlex.quote(g or '-')}", timeout=60)
     else:
-        r = fed_send_json(box, f"box _portal account-group-set {key} {shlex.quote(g or '-')}", timeout=60)
+        r = fed_send_json(box, f"box _portal account-group-set {key} {shlex.quote(g or '-')}", timeout=90)
     if box != here and not r.get("ok"):
         return {"ok": False, "error": str(r.get("error") or f"{box} didn't answer.")[:300]}
     if groups[box]["group"] != g:
         groups[box]["group"], groups[box]["age"] = g, min(groups[box]["age"], 1)
     # the newest sign-in in that group copies itself to the rest now (here, or by asking the machine that has it)
-    holders = sorted((v["age"], m) for m, v in groups.items() if v["group"] == g and v["age"] > 1 and v.get("state") != "rejected")
-    src = holders[-1][1] if holders else ""
+    holders = sorted((v.get("issued") or 0, v["age"], m) for m, v in groups.items() if v["group"] == g and v["age"] > 1 and v.get("state") != "rejected")
+    src = holders[-1][2] if holders else ""
     if src == here:
         account_push([m for m in groups if m != here], keys=(key,))
     elif src:
@@ -827,17 +993,23 @@ def account_share(key, choice, box=None):
 def account_tick():
     """From the janitor's tick, about every 10 minutes: copy ChatGPT / Google sign-ins to the machines sharing them, for
     whoever missed it when it changed, and renew the ChatGPT one in time. Claude goes with the link pass."""
+    codex_observe()
     if len(sb.boxes(CFG)) < 2:
         return codex_due(off=True)
+    if not all(map(_group_sure, ACCOUNT_FILES)):
+        _settle_groups(ask_linked(_linked(), 20))
+    for key in ("codex", "antigravity"):
+        with _account_work((key,), wait=0) as got:
+            if got:
+                _alone_in_group(key)
     peers = (sb.read_json(FED_STATE, {}) or {}).get("peers") or {}
     keys = [k for k in ("codex", "antigravity") if account_read(k) and any(  # someone shares it (as last seen)
-        isinstance(v, dict) and (v.get("account_groups") or {}).get(k, "") == account_group(k) for v in peers.values())]
-    codex_ended_here()
+        isinstance(v, dict) and (v.get("account_groups") or {}).get(k, account_group(k)) == account_group(k) for v in peers.values())]
     if keys:
         account_push(sorted(fed_peers()), keys=keys)
     if "codex" in keys:
         codex_watch()
-        codex_fresh()
+        codex_tick()
     else:
         codex_due(off=True)
 
@@ -848,19 +1020,21 @@ def account_tick():
 # ChatGPT answers 401. Right before, it reads auth.json again and takes a newer one of the same account instead. The refresh
 # token works once: a second machine that sends it gets "already used", keeps the old sign-in, and takes a newer file at its
 # next request, without a restart. All copies end at the same moment, so every busy machine would renew in the same minutes.
-# Hence: 1. one machine renews long before (codex_fresh), 2. a changed file goes out at once (codex_watch), 3. a start with
-# an old copy, and a rejected sign-in, ask the group first (codex_fresh, codex_fetch). `codex login` and `codex logout` end
-# the old sign-in at ChatGPT, for every machine.
+# Hence: 1. one machine renews long before, when all the others agree (codex_pass), 2. a changed file goes out at once
+# (codex_watch), 3. an old copy or a rejected sign-in asks the group for a newer one (codex_start, codex_fetch). Whenever
+# something isn't certain, nothing happens and Codex renews by itself, as it would without treehouse. `codex login` and
+# `codex logout` end the old sign-in at ChatGPT, for every machine.
 
 RENEW_AHEAD = 86400     # at most this long before the end; a quarter of its life when that is shorter
-RENEW_LIMIT = 60        # Codex itself gives up after 45 s
+RENEW_LIMIT = 600       # how long to listen for the end of a renewal; Codex itself gives up after 45 s
 RENEW_AGAIN = 3600      # after one that didn't work
+PROMISE = 1800          # how long a machine that agreed doesn't renew ahead itself; longer than RENEW_LIMIT and all the asking
 CODEX_LIFE = 8 * 86400  # Codex's own rule for a sign-in that doesn't say when it ends
-START_ROOM = 600        # a start with less than this left asks the group first
-CODEX_NOTES = os.path.join(HOME, ".sharedbox", "codex-sign-in.json")    # had, ended, others, tried; never the sign-in
-CODEX_CLAIM = os.path.join(HOME, ".sharedbox", "codex-renewing")
+START_ROOM = 600        # with less than this left Codex may renew at any moment: only take a newer one, never renew
+START_WAIT = 2          # how long a start of Codex waits for it
+CODEX_NOTES = os.path.join(HOME, ".sharedbox", "codex-sign-in.json")    # never the sign-in itself. had: the last one seen here,
+# was: when older ones of that account were saved, ended: the one signed out here, given: the last one another machine has too
 CODEX_DUE = os.path.join(HOME, ".sharedbox", "codex-due")       # from when a start asks first; codex's launcher reads it
-ASKING, RENEWING = 1, 2
 
 
 def _write(path, text, mode=0o600):
@@ -873,7 +1047,7 @@ def _write(path, text, mode=0o600):
 
 
 def _codex_times(text):
-    """(made, ends) of a saved sign-in by ChatGPT's clock, None for what it doesn't say."""
+    """(issued, ends) of a saved sign-in by ChatGPT's clock, None for what it doesn't say."""
     try:
         claims = _jwt_claims(json.loads(text)["tokens"]["access_token"])
     except (ValueError, KeyError, TypeError):
@@ -881,12 +1055,17 @@ def _codex_times(text):
     return tuple(int(v) if type(v) in (int, float) and 0 < v < 1 << 40 else None for v in (claims.get("iat"), claims.get("exp")))
 
 
+def _codex_later(issued, than):
+    """Was it certainly issued after the other one? Not knowing is no."""
+    return type(issued) is int and type(than) is int and issued > than
+
+
 def _codex_end(text):
     """(when it ends, how long before that the group renews it)"""
-    made, end = _codex_times(text)
+    issued, end = _codex_times(text)
     if not end:
-        return (_codex_refresh(text) or int(time.time())) + CODEX_LIFE, RENEW_AHEAD
-    return end, min(RENEW_AHEAD, max(0, end - made) // 4) if made else RENEW_AHEAD
+        return (_codex_refresh(text) or int(time.time())) + CODEX_LIFE, 0
+    return end, min(RENEW_AHEAD, max(0, end - issued) // 4) if issued else 0
 
 
 def _codex_file():
@@ -900,31 +1079,48 @@ def _codex_notes():
     return d if isinstance(d, dict) else {}
 
 
-def _codex_note(**changes):
+def _codex_note(change=None, **changes):
+    """change: from the notes to what changes in them. Returns the notes."""
     os.makedirs(os.path.dirname(CODEX_NOTES), exist_ok=True)
     with sb.file_lock(CODEX_NOTES + ".lock", wait=5):
         old = _codex_notes()
-        new = {k: v for k, v in dict(old, **changes).items() if v}
+        new = {k: v for k, v in dict(old, **(change(old) if change else changes)).items() if v}
         if new != old:
             sb.write_json(CODEX_NOTES, new, mode=0o600)
+        return new
 
 
-def _codex_ended():
-    """When this machine's sign-in was ended with `codex logout` (or its file removed), 0 when it wasn't."""
-    version, notes = file_version(CODEX_AUTH), _codex_notes()
-    if version:
-        if notes.get("had") != version or notes.get("ended"):
-            _codex_note(had=version, ended=0)
-        return 0
-    if notes.get("had"):
-        _codex_note(had="", ended=int(time.time()))
-        return int(time.time())
-    return notes["ended"] if type(notes.get("ended")) is int else 0
+def codex_observe():
+    """Remember which sign-in is here, or that the last one was ended (`codex logout`, or its file removed). Returns the notes."""
+    def look(old):
+        version, had = file_version(CODEX_AUTH), old.get("had")
+        if not version:
+            return {"had": None, "ended": had} if had else {}
+        if had and had.get("version") == version and not old.get("ended"):
+            return {}
+        text = account_read("codex")
+        if not text:
+            return {"had": None, "ended": None, "was": None}
+        now = {"version": version, "who": _who("codex", text), "issued": _codex_times(text)[0], "saved": _codex_refresh(text)}
+        was = old.get("was") or []
+        if had and had.get("who") != now["who"]:
+            was = []
+        elif had and _codex_later(now["issued"], had.get("issued")) and had.get("saved"):
+            was = [x for x in was if x != had["saved"]][-9:] + [had["saved"]]
+        return {"had": now, "ended": None, "was": [x for x in was if x != now["saved"]]}
+    return _codex_note(look)
 
 
-def codex_ended_here():
-    with sb.file_lock(ACCOUNTS_CONF + ".lock"):     # not while a copy is being put in place
-        return _codex_ended()
+def _codex_goes(text, v, was):
+    """Should this machine's sign-in go to one that says v about its own? None: it has another account's."""
+    issued = _codex_times(text)[0]
+    if "issued" not in v:       # an older treehouse, which takes whatever a machine's clock calls newer. Only when it surely
+        return v.get("age") == 0 or v.get("age") in was         # has none, or one that this machine had before
+    if not v.get("age"):
+        return v.get("ended") is None or _codex_later(issued, v["ended"])
+    if not v.get("who") or v["who"] != _who("codex", text):
+        return True if v.get("stale") else None
+    return _codex_later(issued, v["issued"])
 
 
 def codex_due(at=None, off=False):
@@ -941,92 +1137,103 @@ def codex_due(at=None, off=False):
         pass
 
 
-def codex_renewing():
-    """0, ASKING (about to) or RENEWING, on this machine."""
-    try:
-        if time.time() - os.path.getmtime(CODEX_CLAIM) > 2 * RENEW_LIMIT:
-            return 0  # that program is gone
-        return int(fed_read(CODEX_CLAIM).strip() or 0)
-    except (OSError, ValueError):
-        return 0
-
-
-def codex_mates():
-    """{machine: what it says about its ChatGPT sign-in} for those in this one's group that answer now."""
-    if len(sb.boxes(CFG)) < 2:
-        return {}
-    g, out = account_group("codex"), {}
-    for peer, v in _at_once(lambda p: peer_accounts(p, timeout=15), sorted(fed_peers())).items():
-        v = (v or {}).get("codex")
-        if v and str(v.get("group")) == g:
-            out[peer] = dict(v, age=v["age"] if type(v.get("age")) is int else 0,
-                             renewing=v["renewing"] if type(v.get("renewing")) is int else None)
-    return out
-
-
-def _codex_newer(mates):
-    """Those with a newer sign-in of this account, newest first. One this machine refused as another account isn't."""
-    mine, others = account_age("codex"), _codex_notes().get("others") or []
-    return sorted((m for m, v in mates.items() if v["age"] > max(1, mine) and v["age"] not in others and v.get("state") != "rejected"),
-                  key=lambda m: -mates[m]["age"])
-
-
-def codex_fetch(mates=None):
+def codex_fetch(infos=None):
     """Have a machine of the group with a newer ChatGPT sign-in send it here now. True when this one's changed."""
-    version = file_version(CODEX_AUTH)
-    if not version:
+    version, text = file_version(CODEX_AUTH), account_read("codex")
+    if not text or len(sb.boxes(CFG)) < 2:
         return False    # signed out here: nobody asks for it back
-    for peer in _codex_newer(codex_mates() if mates is None else mates)[:3]:
-        fed_send_json(peer, f"box _portal account-push codex {shlex.quote(me_box())}", timeout=30)
+    g, issued, who, stale = account_group("codex"), _codex_times(text)[0], _who("codex", text), _is_stale("codex")
+    newer = []
+    for m, v in (ask_linked(sorted(fed_peers()), 15) if infos is None else infos).items():
+        v = (v or {}).get("codex") or {}
+        if str(v.get("group")) == g and v.get("who") and v.get("state") != "rejected" and (
+                _codex_later(v.get("issued"), issued) if v["who"] == who else stale):
+            newer.append((v.get("issued") or 0, m))
+    for _, m in sorted(newer, reverse=True)[:3]:
+        fed_send_json(m, f"box _portal account-push codex {shlex.quote(me_box())}", timeout=30)
         if file_version(CODEX_AUTH) != version:
             return True
     return file_version(CODEX_AUTH) != version
 
 
-def _codex_arrives(version, until):
-    """Wait for the sign-in another machine is renewing right now. False once nobody is and none came."""
-    while time.monotonic() < until:
-        for _ in range(4):
-            if file_version(CODEX_AUTH) != version:
-                return True
-            time.sleep(0.5)
-        if not any(v["renewing"] for v in codex_mates().values()):
-            break
-    return file_version(CODEX_AUTH) != version
+def _codex_hand_over():
+    """Before this machine leaves its group: does another one there have this sign-in, or a later one? If not it gets it now.
+    Returns why that isn't certain yet, or "". _account_work holds."""
+    text = account_read("codex")
+    if not text or not _linked() or account_age("codex") <= 1 or not saved_sign_in(CODEX_AUTH):
+        return ""
+    issued, who, saved, g = _codex_times(text)[0], _who("codex", text), _codex_refresh(text), account_group("codex")
+
+    def look():
+        """(another machine has it, those of the group that don't, those that didn't answer)"""
+        infos, need = ask_linked(_linked(), 10), []
+        for m, v in infos.items():
+            v = (v or {}).get("codex") or {}
+            if str(v.get("group")) != g or not v.get("age"):
+                continue
+            if "issued" not in v:
+                if v["age"] == saved:
+                    return True, [], []
+                need.append(m)
+            elif v.get("who") == who:
+                if v["issued"] == issued or _codex_later(v["issued"], issued):
+                    return True, [], []
+                need.append(m)
+        seen = (sb.read_json(FED_STATE, {}) or {}).get("peers") or {}
+        away = [m for m, v in infos.items() if v is None and ((seen.get(m) or {}).get("account_groups") or {}).get("codex", g) == g]
+        return False, need, away
+    done, need, away = look()
+    if need and not done:
+        sent = _account_push(need, None, ("codex",), 15)
+        done = any(r.get("ok") and not r.get("kept") for r in sent.values()) or look()[0]
+    if done or not need and (not away or issued and _codex_notes().get("given") == issued):
+        return ""
+    return ("The other machines that share this ChatGPT sign-in don't have its newest copy yet, and it would be lost for them: "
+            f"{', '.join(need + away)}. Try again when they answer. To end it on all of them, sign out in Codex itself: codex logout")
 
 
-@contextlib.contextmanager
-def _codex_claim():
-    """Say to the group that this machine renews: yields a function that changes how far it is."""
-    def say(phase):
-        _write(CODEX_CLAIM, f"{phase}\n")
-    say(ASKING)
-    try:
-        yield say
-    finally:
-        try:
-            os.unlink(CODEX_CLAIM)
-        except FileNotFoundError:
-            pass
+def codex_promise(req):
+    """Another machine wants to renew this person's ChatGPT sign-in: {"ok": True} when this one doesn't, and won't meanwhile."""
+    no = {"ok": False, "error": "not now"}
+    if not isinstance(req, dict) or type(req.get("issued")) is not int or not sb.BOX_NAME_RE.fullmatch(str(req.get("from"))):
+        return no
+    with _account_work(("codex",), wait=0) as got:
+        text = account_read("codex")
+        if not got or text and _who("codex", text) == req.get("who") and (_codex_times(text)[0] or 1 << 40) > req["issued"]:
+            return no       # busy itself, or it has a later one
+        _codex_note(promised={"to": str(req["from"]), "until": int(time.time()) + PROMISE})
+        return {"ok": True}
 
 
-def _codex_my_turn(me):
-    """This machine says it is about to renew. True when no other one does. Whoever is already renewing goes first, then the
-    first name; one that comes later sees this one and waits, so two never go together."""
-    for _ in range(15):
-        mates = codex_mates()
-        busy = {m: v["renewing"] for m, v in mates.items() if v["renewing"]}
-        if _codex_newer(mates) or any(p == RENEWING or m < me for m, p in busy.items()):
+def _codex_all_agree(text):
+    """True only when every linked machine answered, none of this group has an older treehouse, and all that have this account
+    said that they don't renew it. The first name in the group is the one that does. _account_work holds."""
+    me, g, who, issued = me_box(), account_group("codex"), _who("codex", text), _codex_times(text)[0]
+    infos = ask_linked(_linked(), 15)
+    _settle_groups(infos)
+    if not who or not issued or not infos or any(v is None for v in infos.values()) or not _group_sure("codex") or account_group("codex") != g:
+        return False
+    ask, mates = [], []
+    for m, v in infos.items():
+        v = v.get("codex") or {}
+        same = str(v.get("group")) == g
+        if same and ("issued" not in v or v.get("sure") is not True):
             return False
-        if not busy:
-            return True
-        time.sleep(1)
-    return False
+        if v.get("who") == who:
+            if v.get("issued") is None or v["issued"] > issued:
+                return False
+            ask.append(m)
+            mates += [m] if same else []
+    if not mates or min(mates) < me:
+        return False
+    req = json.dumps({"from": me, "who": who, "issued": issued})
+    said = _at_once(lambda m: fed_send_json(m, "box _portal account-renew-ok codex", req, timeout=20), ask)
+    return all(r.get("ok") is True for r in said.values())
 
 
 @contextlib.contextmanager
 def _unbroken():
-    """Ctrl-C in the terminal that started this must not lose a sign-in that was renewed but not saved yet."""
+    """Stopping the unit (a restart of the machine) must not lose a sign-in that was renewed but not saved yet."""
     if threading.current_thread() is not threading.main_thread():
         yield
         return
@@ -1041,7 +1248,7 @@ def _unbroken():
 def _codex_renew():
     """Codex renews its own sign-in and saves it. True when it did."""
     version = file_version(CODEX_AUTH)
-    with _unbroken(), _codex_server(RENEW_LIMIT) as server:
+    with _codex_server(RENEW_LIMIT) as server:
         if server:
             send, answers = server
             send({"id": 3, "method": "account/read", "params": {"refreshToken": True}})
@@ -1049,82 +1256,88 @@ def _codex_renew():
     return file_version(CODEX_AUTH) != version
 
 
-def codex_fresh(starting=False):
-    """Keep this machine's shared ChatGPT sign-in from running out. From the tick: near the end, one machine of the group
-    renews it for all. starting: Codex starts here with an old copy, so take the group's newer one, or renew it now."""
-    text, now = account_read("codex"), time.time()
-    if not text or account_age("codex") <= 1:       # just moved to another group: that one's sign-in counts
-        return codex_due(off=True)
+def _codex_needs(text):
+    """Is there something for codex_pass to do? (rejected, brought along from another group, or near its end)"""
     end, ahead = _codex_end(text)
-    left, dead = end - now, not saved_sign_in(CODEX_AUTH)
-    if left > ahead and not dead:
-        return codex_due()
-    os.makedirs(os.path.dirname(CODEX_CLAIM), exist_ok=True)
-    try:
-        with sb.file_lock(CODEX_CLAIM + ".lock", wait=20 if starting else 0):
-            version = file_version(CODEX_AUTH)
-            if account_read("codex") == text:
-                urgent, until = starting and left < START_ROOM, time.monotonic() + 45
-                # two that step back for each other try again; without a start to hold up, the next tick is soon enough
-                while _codex_freshen(left, ahead, dead, urgent) == "waits" and urgent:
-                    if _codex_arrives(version, until) or time.monotonic() > until:
-                        break
-    except TimeoutError:
-        return
+    return not saved_sign_in(CODEX_AUTH) or _is_stale("codex") or end - time.time() <= max(ahead, START_ROOM)
+
+
+def codex_tick():
+    """The work itself is a unit of its own: nobody's deadline ends it."""
     text = account_read("codex")
-    # still old (nobody answered): the next start asks again, but not every one within a minute
-    soon = time.time() + 60
-    codex_due(max(_codex_end(text)[0] - START_ROOM, soon) if text and saved_sign_in(CODEX_AUTH) else soon)
+    if not text or not _codex_needs(text):
+        return codex_due()
+    codex_due(None if saved_sign_in(CODEX_AUTH) else time.time())
+    sctl("start", "--no-block", CODEX_UNIT + "-renew.service", capture=True)
 
 
-def _codex_freshen(left, ahead, dead, urgent):
-    """"waits" when another machine is at it."""
-    me, version = me_box(), file_version(CODEX_AUTH)
-    mates = codex_mates()
-    if not mates or codex_fetch(mates) or _codex_newer(mates):
-        return None     # alone, Codex renews by itself; a newer one that didn't arrive yet must not be renewed past
-    if any(v["renewing"] for v in mates.values()):
-        return "waits"
-    tried = _codex_notes().get("tried") or {}
-    if dead or tried.get("version") == version and time.time() - tried.get("at", 0) < (60 if urgent else RENEW_AGAIN):
-        return None
-    # the first name renews; the next one only after a while, when that one can't. An older treehouse never does.
-    turns = sorted([me, *(m for m, v in mates.items() if v["renewing"] is not None and v["age"] == account_age("codex"))])
-    if not urgent and left > ahead - turns.index(me) * ahead / (2 * len(turns)):
-        return None
-    with _codex_claim() as say:
-        if not _codex_my_turn(me):
-            return "waits"
-        say(RENEWING)
-        done = file_version(CODEX_AUTH) != version or _codex_renew()
-        if done:
-            codex_changed()     # before the claim goes: whoever waits for it has it then
-    if not done:
-        _codex_note(tried={"version": version, "at": int(time.time())})
-        ask_tool("codex")       # used up elsewhere, or only no connection: every list says which
-    return None
+def codex_start():
+    """Codex starts here with an old copy: a newer one from the group gets a moment to arrive. Never renews: Codex does that itself."""
+    version = file_version(CODEX_AUTH)
+    until = time.monotonic() + START_WAIT
+    codex_due(time.time() + 60)     # not every start within a minute waits
+    sctl("start", "--no-block", CODEX_UNIT + "-renew.service", capture=True)
+    while file_version(CODEX_AUTH) == version and time.monotonic() < until:
+        time.sleep(0.1)
+
+
+def codex_pass():
+    """The unit: take the group's newer sign-in, or renew this one long before its end, for all."""
+    text = account_read("codex")
+    if not text or not _codex_needs(text):
+        return
+    infos = ask_linked(sorted(fed_peers()), 15)
+    if _is_stale("codex") and any(v and str((v.get("codex") or {}).get("group")) == account_group("codex")
+                                  and v["codex"].get("who") == _who("codex", text) for v in infos.values()):
+        with sb.file_lock(ACCOUNTS_CONF + ".lock"):
+            _not_stale("codex")     # the new group is on this very account: the later one counts, wherever it is
+        account_push(sorted(infos), keys=("codex",))
+    if codex_fetch(infos):
+        return
+    end, ahead = _codex_end(text)
+    version, notes = file_version(CODEX_AUTH), _codex_notes()
+    tried, promised = notes.get("tried") or {}, notes.get("promised") or {}
+    if not START_ROOM < end - time.time() <= ahead or not saved_sign_in(CODEX_AUTH) or _is_stale("codex") \
+            or promised.get("until", 0) > time.time() \
+            or tried.get("version") == version and time.time() - tried.get("at", 0) < RENEW_AGAIN:
+        return
+    with _account_work(("codex",), wait=0) as got, _unbroken():
+        if not got or account_read("codex") != text or not _codex_all_agree(text):
+            return
+        if _codex_renew():
+            codex_observe()
+            _account_push(_linked(), None, ("codex",), 30)
+            return codex_due()
+    _codex_note(tried={"version": version, "at": int(time.time())})
+    ask_tool("codex")       # used up elsewhere, or only no connection: every list says which
 
 
 def codex_changed():
     """auth.json changed: to the group at once, before anyone uses an old copy."""
     for _ in range(3):
         version = file_version(CODEX_AUTH)
-        codex_ended_here()
+        codex_observe()
         if not version:
+            with sb.file_lock(ACCOUNTS_CONF + ".lock"):
+                _not_stale("codex")     # whatever comes next was made here
             return codex_due(off=True)
-        account_push(sorted(fed_peers()), keys=("codex",))
+        account_push(sorted(fed_peers()), keys=("codex",), wait=120)
         if file_version(CODEX_AUTH) == version:
             break
     codex_due()
 
 
 CODEX_UNIT = "treehouse-codex-sign-in"
+_CODEX_SERVICE = ["Type=oneshot", "Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin"]
 CODEX_UNITS = {
     ".path": ["[Unit]", "Description=Sends a renewed ChatGPT sign-in to this person's machines", "",
               "[Path]", "PathChanged=%h/.codex/auth.json", "", "[Install]", "WantedBy=paths.target", ""],
     ".service": ["[Unit]", "Description=Sends a renewed ChatGPT sign-in to this person's machines", "StartLimitIntervalSec=0", "",
-                 "[Service]", "Type=oneshot", "Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin",
-                 "ExecStart=/usr/local/bin/box _portal account-changed codex", "TimeoutStartSec=300", ""]}
+                 "[Service]", *_CODEX_SERVICE, "ExecStart=/usr/local/bin/box _portal account-changed codex", "TimeoutStartSec=300", ""],
+    # nothing stops it halfway: no time limit, and a Codex that is still saving outlives it
+    "-renew.service": ["[Unit]", "Description=Renews the ChatGPT sign-in this person's machines share", "StartLimitIntervalSec=0", "",
+                       "[Service]", *_CODEX_SERVICE, "ExecStart=/usr/local/bin/box _portal account-renew codex",
+                       "TimeoutStartSec=infinity", "TimeoutStopSec=120", "KillMode=process", ""]}
 
 
 def codex_watch():
@@ -1316,6 +1529,9 @@ def portal_login_wait(key, seconds):
             if key == "t3connect":
                 # T3 links "on next start": restart this account's T3 Code so its relay comes up
                 sctl("restart", "--no-block", T3_UNIT, capture=True)
+            if key in ("codex", "antigravity"):
+                with sb.file_lock(ACCOUNTS_CONF + ".lock"):
+                    _not_stale(key)     # made here, not brought along from another group
             if key in ("gh", "t3connect", "codex", "antigravity"):
                 fed_nudge()  # the other machines: copy GitHub, offer the T3 app there too
             tmux("kill-session", "-t", key)

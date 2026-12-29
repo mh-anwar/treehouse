@@ -294,7 +294,7 @@ def portal_peer_code(key, box, code):
 def portal_peer_logout(key, box):
     if box not in fed_peers():
         return {"ok": False, "error": f"{box} isn't connected to this machine yet."}
-    r = fed_send_json(box, f"box _portal logout {shlex.quote(key)}", timeout=60)
+    r = fed_send_json(box, f"box _portal logout {shlex.quote(key)}", timeout=90)
     if r.get("ok"):
         fed_peer_note(box, key, False)
         st = sb.read_json(FED_STATE, {}) or {}
