@@ -123,6 +123,10 @@ def probe(req):
         out["signins"][k] = bool(v.get("ok")) if isinstance(v, dict) else None
         if k in ("claude", "codex") and out["signins"][k] and v.get("verified") is not True:
             # an earlier answer counts for 10 minutes only, so ask now. One after the other: they share a lock
+            if "verified" not in v:     # an older treehouse says "done" for any saved sign-in, without asking the provider
+                out["old_check"] = True
+                out["unverified"].append(k)
+                continue
             said = _last_json(_run(["box", "login", k, "--check", "--json"], 40)[1])
             if said.get("state") == "rejected":
                 out["signins"][k] = False
@@ -278,7 +282,10 @@ def assess(res, me, boxes, repos, envs, chosen=(), named_repo=""):
                     missing.append(k)
             unverified = p.get("unverified") or []
             for k in SIGNINS:
-                if k in unverified:
+                if k in unverified and p.get("old_check"):
+                    prob(f"{k} sign-in can't be checked by the older treehouse there", None,
+                         "box friends update" + ("" if here else f" (on {n})"))
+                elif k in unverified:
                     prob(f"{k} sign-in not verified", None, f"box login {k} --check" + ("" if here else f" --on {n}"))
             signed = [k for k in SIGNINS if (p.get("signins") or {}).get(k) and k not in unverified]
             if signed:
