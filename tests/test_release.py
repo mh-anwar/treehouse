@@ -83,6 +83,56 @@ class NixOSLine(unittest.TestCase):
             self.assertIsNone(old_nightly.match(t))
 
 
+class Image(unittest.TestCase):
+    """The USB installer image: what is attached to a release is exactly the file that was tested."""
+    def files(self, d, size=2500, part=1000):
+        iso, out = os.path.join(d, "x.iso"), os.path.join(d, "out")
+        with open(iso, "wb") as f:
+            f.write(os.urandom(size))
+        with mock.patch.object(rel, "PART_MAX", part), mock.patch.object(rel, "output") as said:
+            rel.image_files(iso, out, "a" * 40)
+        return out, said.call_args[1]["sha256"]
+
+    def test_a_file_github_takes_or_parts_and_the_description_last(self):
+        self.assertLess(rel.PART_MAX, 2 << 30)
+        with tempfile.TemporaryDirectory() as d:
+            out, sha = self.files(d, size=900)
+            self.assertEqual([os.path.basename(x) for x in rel.image_check(out, sha)],
+                             ["treehouse-installer.iso", "treehouse-installer.iso.sha256", "treehouse-stick.py", "treehouse-installer.json"])
+        with tempfile.TemporaryDirectory() as d:
+            out, sha = self.files(d)
+            self.assertEqual(len(rel.image_check(out, sha)), 6)
+            for spoil in (lambda: rel.image_check(out, "b" * 64), lambda: open(os.path.join(out, "treehouse-installer.iso.part2"), "ab").write(b"x")
+                          and rel.image_check(out, sha)):
+                with self.assertRaises(SystemExit):
+                    spoil()
+
+    def test_the_stick_maker_understands_the_description(self):
+        from test_stick import ts
+        with tempfile.TemporaryDirectory() as d:
+            out, sha = self.files(d)
+            with open(os.path.join(out, rel.IMAGE_INFO)) as f:
+                info = ts.check_manifest(json.load(f))
+            self.assertEqual((info["sha256"], ts.MANIFEST), (sha, rel.IMAGE_INFO))
+            self.assertIn("Europe/Berlin", info["zones"])
+
+    def test_a_stable_release_gets_the_nightly_of_the_same_commit(self):
+        rel.use_line("nixos-")
+        def r(tag, image=True):
+            return {"tag_name": tag, "assets": [{"name": rel.IMAGE_INFO}] if image else []}
+        commits = {"nixos-v3.1.0": "a", "nixos-v3.1.0-nightly.20270101.1": "a", "nixos-v3.1.0-nightly.20270102.2": "a", "nixos-v3.1.0-nightly.20270103.3": "b"}
+        rs = [r(t) for t in commits if "nightly" in t]
+        self.assertEqual(rel.same_commit_nightly("nixos-v3.1.0", rs, commits.get), "nixos-v3.1.0-nightly.20270102.2")
+        self.assertEqual(rel.same_commit_nightly("nixos-v3.1.0", [r("nixos-v3.1.0-nightly.20270101.1", False), rs[2]], commits.get), "")
+
+    def test_every_release_waits_for_the_installation_test(self):
+        for name, job in (("nightly.yml", "needs: [ plan, test, image ]"), ("security.yml", "needs: [plan, push, test, image]")):
+            with open(os.path.join(ROOT, ".github", "workflows", name)) as f:
+                text = f.read()
+            self.assertIn(job, text)
+            self.assertIn("IMAGE_SHA256: ${{ needs.image.outputs.sha256 }}", text)
+
+
 class Security(unittest.TestCase):
     """The nightly check for security fixes: the last stable release with newer packages."""
     def setUp(self):

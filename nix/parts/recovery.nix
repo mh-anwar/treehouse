@@ -89,6 +89,11 @@ let
   # Every common wired NIC driver, so early-boot SSH works whatever card the machine has (a few MB).
   nicModules = [ "e1000e" "e1000" "igb" "igc" "ixgbe" "r8169" "tg3" "bnx2" "bnxt_en" "atlantic"
                  "alx" "atl1c" "sky2" "8139cp" "virtio_net" "virtio_pci" "ax88179_178a" "cdc_ether" "r8152" "usbnet" ];
+  # The login screen says why, long enough to be read; a restart never depends on it (at most 20 s, failures ignored).
+  sayWhy = why: "-${pkgs.coreutils}/bin/timeout 20 ${pkgs.writeShellScript "treehouse-say-why" ''
+    export PATH=${lib.makeBinPath [ pkgs.util-linux pkgs.coreutils ]}
+    ${tcfg.package}/lib/sharedbox/treehouse-screen restarting "$1" && sleep 10
+  ''} ${why}";
   watchdogModules = [ "lpc_ich" "i2c_i801" "iTCO_wdt" "sp5100_tco" ];
 in
 {
@@ -323,6 +328,7 @@ in
           Type = "oneshot";
           # the EFI variable stays after blessing; never reboot a boot that has been blessed
           ExecCondition = "${pkgs.bash}/bin/sh -c '! ${pkgs.systemd}/bin/systemctl -q is-active boot-complete.target'";
+          ExecStartPre = sayWhy "health-gate";
           ExecStart = "${pkgs.systemd}/bin/systemctl reboot";
         };
       };
@@ -405,6 +411,7 @@ in
         serviceConfig = {
           Type = "oneshot";
           ExecCondition = "${trial}";
+          ExecStartPre = sayWhy "health-gate";
           ExecStart = "${pkgs.systemd}/bin/systemctl reboot";
         };
       };
@@ -451,6 +458,7 @@ in
             systemctl -q is-active treehouse-boot-ok.service && exit 0
             echo "this boot hasn't come up within ${cfg.gateJobTimeout}: rebooting"
           fi
+          ${lib.removePrefix "-" (sayWhy "deadline")} || true
           systemctl reboot
         '';
       };

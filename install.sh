@@ -58,7 +58,7 @@ install_code() {
     # every module in lib/ (a list here once missed a new one, and `box` failed on import)
     for f in "$SRC"/lib/sb*.py; do do_ install -m 644 "$f" "$LIB/$(basename "$f")"; done
     for f in box sharedbox-admin sharedbox-janitor sharedbox-web sharedbox-tools sharedbox-health sharedbox-update \
-             sharedbox-gate sharedbox-tune sharedbox-backup sharedbox-checkq sharedbox-recovery \
+             treehouse-screen sharedbox-gate sharedbox-tune sharedbox-backup sharedbox-checkq sharedbox-recovery \
              sharedbox-netguard sharedbox-wifi-guard; do
         do_ install -m 755 "$SRC/lib/$f" "$LIB/$f"
     done

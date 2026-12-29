@@ -61,7 +61,8 @@ The numbers at the top are measured before and after. Built for how agents work:
 ## Requirements
 
 A machine with [NixOS](https://nixos.org/download/) on it. Give treehouse to your agent (above) and it sets up the rest. For an
-empty drive, your agent can make a USB stick that installs NixOS and treehouse together.
+empty drive or an old PC, your agent makes a USB stick on your own computer ([docs/usb-stick.md](docs/usb-stick.md)): you say go
+once, start the PC from it, and scan one code.
 
 ## More
 

@@ -1,0 +1,102 @@
+name: image
+# The USB installer image of one commit, and an installation from exactly that file in a virtual computer: once as it is, once with
+# a clock that is years behind (nix/tests/install-vm.py). nightly.yml, security.yml and release-image.yml publish the file only after
+# both passed. A pull request that touches the installer runs it too.
+on:
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        required: true
+    outputs:
+      sha256:
+        description: the tested image; empty when this version has none
+        value: ${{ jobs.build.outputs.sha256 }}
+  pull_request:
+    types: [ opened, synchronize, reopened, ready_for_review ]
+    paths: [ nix/installer-image.nix, nix/tools/treehouse-install, nix/tools/treehouse-setup, nix/tools/treehouse-stick, nix/tests/install-vm.py,
+             nix/parts/first-start.nix, lib/sbconsole.py, lib/treehouse-screen, .github/workflows/image.yml ]
+permissions:
+  contents: read
+concurrency:       # a new push to a pull request replaces its run; a release never loses its own
+  group: image-${{ inputs.ref || github.ref }}
+  cancel-in-progress: ${{ !inputs.ref }}
+jobs:
+  build:
+    if: ${{ inputs.ref || !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      sha256: ${{ steps.files.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - id: has
+        name: does this version have an installer with room for answers?
+        run: '[ ! -e nix/tests/install-vm.py ] || echo "image=yes" >> "$GITHUB_OUTPUT"'
+      - name: room on the disk
+        if: steps.has.outputs.image
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache/CodeQL
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c  # v32.1.1
+        if: steps.has.outputs.image
+      - id: files
+        if: steps.has.outputs.image
+        run: |
+          nix build -L .#installer
+          python3 .github/release.py image-files result/iso/treehouse-installer.iso "$RUNNER_TEMP/installer" "$(git rev-parse HEAD)"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: steps.has.outputs.image
+        with:
+          name: installer
+          path: ${{ runner.temp }}/installer
+          compression-level: 0
+          retention-days: 2
+          if-no-files-found: error
+  install:
+    needs: build
+    if: needs.build.outputs.sha256 != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: right clock, args: "" }
+          - { name: wrong clock, args: "--clock 2019-03-01 --only install" }
+    name: install (${{ matrix.name }})
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: room on the disk, KVM
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache/CodeQL
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c  # v32.1.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: installer
+          path: ${{ runner.temp }}/installer
+      - name: install from it
+        env:
+          SHA256: ${{ needs.build.outputs.sha256 }}
+          SOURCE: github:${{ github.event.pull_request.head.repo.full_name || github.repository }}/${{ inputs.ref || github.event.pull_request.head.sha }}
+          ARGS: ${{ matrix.args }}
+        run: |
+          python3 .github/release.py image-check "$RUNNER_TEMP/installer" "$SHA256"
+          cat "$RUNNER_TEMP"/installer/treehouse-installer.iso{,.part*} > "$RUNNER_TEMP/image.iso" 2>/dev/null || true
+          rm "$RUNNER_TEMP"/installer/treehouse-installer.iso*
+          nix shell --inputs-from . nixpkgs#qemu_kvm nixpkgs#openssh -c \
+            python3 nix/tests/install-vm.py --image "$RUNNER_TEMP/image.iso" --sha256 "$SHA256" --source "$SOURCE" --work "$RUNNER_TEMP/vm" $ARGS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: always()
+        with:
+          name: screens (${{ matrix.name }})
+          path: |
+            ${{ runner.temp }}/vm/*/*.png
+            ${{ runner.temp }}/vm/*/*.log
+          retention-days: 7

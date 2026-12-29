@@ -8,11 +8,18 @@ let
   install = pkgs.runCommand "treehouse-install" { nativeBuildInputs = [ pkgs.makeWrapper ]; buildInputs = [ pkgs.python3 ]; } ''
     install -Dm755 ${./tools/treehouse-install} $out/bin/treehouse-install
     patchShebangs $out/bin
-    # the generated treehouse.nix is setup's own (one place decides what a new machine gets)
+    # the generated treehouse.nix is setup's own (one place decides what a new machine gets), the answers are checked by the
+    # program that puts them on the stick, and the screens are the installed machine's
     wrapProgram $out/bin/treehouse-install --set TREEHOUSE_SETUP_SOURCE ${./tools/treehouse-setup} \
+      --set TREEHOUSE_STICK_SOURCE ${./tools/treehouse-stick} --set TREEHOUSE_LIB ${own.treehouse}/lib/sharedbox \
       --set TREEHOUSE_ZONEINFO ${pkgs.tzdata}/share/zoneinfo \
       --prefix PATH : ${lib.makeBinPath (with pkgs; [ coreutils util-linux gptfdisk dosfstools e2fsprogs lvm2 mdadm
         systemd efibootmgr git curl openssh networkmanager tailscale nixos-install-tools nix iproute2 ])}
+  '';
+  # Room for the answers (treehouse-stick puts them there while it writes the stick): the image itself is the same for
+  # everyone and holds no secret. The size is the format's, checked by treehouse-stick.
+  noAnswers = pkgs.runCommand "treehouse-auto.json" { } ''
+    printf '%-65536s' '{}' > $out
   '';
 in
 {
@@ -21,6 +28,7 @@ in
   networking.hostName = "treehouse-usb";
   image.baseName = lib.mkForce "treehouse-installer";
   isoImage.volumeID = "TREEHOUSE_USB";
+  isoImage.contents = [ { source = noAnswers; target = "/treehouse-auto.json"; } ];
   isoImage.appendToMenuLabel = " (treehouse installer)";
   isoImage.squashfsCompression = "zstd -Xcompression-level 15";
   boot.loader.timeout = lib.mkForce 5;

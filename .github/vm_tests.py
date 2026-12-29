@@ -31,12 +31,13 @@ TESTS = {
                      "lib/sb*problems.py", "lib/sbtelegram.py", *FED],
     "vm-full-disk": ["nix/tests/full-disk.nix", "nix/parts/machine.nix", "lib/sbreserve.py", "lib/sbwarn.py", "lib/sharedbox-health",
                      "systemd/sharedbox-disk-freed.service", "systemd/sharedbox-health*", *SETUP],
+    "vm-first-start": ["nix/tests/first-start.nix", "nix/parts/first-start.nix", "lib/treehouse-screen", "lib/sbconsole.py"],
     "vm-workspaces": ["nix/tests/workspaces.nix", "lib/sbworkspace.py", "lib/sbmulti.py"],
     "vm-container-ports": ["nix/tests/vm.nix", "nix/parts/firewall.nix", "nix/parts/devbox.nix", "nix/rootless-docker.sh"],
 }
 EVALUATED = ["nix/*", "flake.*", "install.sh"]
 KNOWN_NIX = {p for ps in TESTS.values() for p in ps if p.startswith("nix/")} | {"nix/installer-image.nix", "nix/tests/uefi-vm.sh",
-             "nix/tests/fresh-image.nix", "nix/tests/default.nix", "nix/tests/browser*"}
+             "nix/tests/fresh-image.nix", "nix/tests/default.nix", "nix/tests/browser*", "nix/tests/install-vm.py"}
 EVERYTHING = ["flake.*", ".github/vm_tests.py", ".github/workflows/checks.yml"]
 
 
