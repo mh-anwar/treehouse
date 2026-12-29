@@ -52,11 +52,21 @@ import subprocess
 import sys
 import time
 
+import sbteamattempt
+import sbteammerge
+import sbteamplan
+import sbteamreview
+
+# What the board can do beyond tasks, claims and locks, one module each (the contract: docs/team-work.md). Each one has
+# TYPES (its events), fold(state, ev), check(state, ev), arguments(sub, commands) and run(a, ctx); none imports this one.
+PARTS = (sbteamplan, sbteamattempt, sbteammerge, sbteamreview)
+
 NAME_RE = re.compile(r"^[a-z][a-z0-9-]{1,30}$")
 USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 LABEL_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,40}$")
 BOARD, NOTES, STATUS, REPO = "board.jsonl", "NOTES.md", "STATUS.md", "repo.git"
-TYPES = ("msg", "task", "claim", "progress", "done", "release", "blocked", "lock", "unlock", "decision", "brief")
+TYPES = ("msg", "task", "claim", "progress", "done", "release", "blocked", "lock", "unlock", "decision", "brief",
+         *(t for part in PARTS for t in part.TYPES))
 MAX_TEXT = 4000
 CREW_DIR = os.path.join(os.environ.get("SHAREDBOX_SHARE", "/usr/share/sharedbox"), "team", "crew")
 ROLES = ("foreman", "comms", "platform-engineer")
@@ -160,6 +170,7 @@ def read_events(tdir, since=0, offset=0):
 def fold(events):
     """Current state: tasks, locks, last activity per identity, decisions."""
     tasks, locks, seen, decisions, briefs = {}, {}, {}, [], []
+    state = {"tasks": tasks, "locks": locks, "seen": seen, "decisions": decisions, "briefs": briefs}
     for ev in events:
         t, who = ev.get("type"), ident(ev.get("by", "?"), ev.get("as", ""))
         seen[who] = ev.get("ts", 0)
@@ -188,7 +199,9 @@ def fold(events):
             decisions.append(ev)
         elif t == "brief":
             briefs.append(ev)
-    return {"tasks": tasks, "locks": locks, "seen": seen, "decisions": decisions, "briefs": briefs}
+        for part in PARTS:
+            part.fold(state, ev)
+    return state
 
 
 def _check(state, ev):
@@ -212,7 +225,7 @@ def _check(state, ev):
         cur = state["locks"].get(ev.get("path"))
         if cur and cur["by"] != who and not ev.get("steal"):
             return f"{ev.get('path')} is being edited by {cur['by']} ({cur.get('why') or 'no reason given'})"
-    return None
+    return next((err for part in PARTS if (err := part.check(state, ev))), None)
 
 
 def append(tdir, ev, check=True):
@@ -1202,6 +1215,31 @@ def split_names(s):
     return [m for m in re.split(r"[\s,]+", s) if m]
 
 
+class Context:
+    """What a part's run() gets: the team, who asks, and the board. Parts use this and never import sbteam."""
+
+    def __init__(self, name, tdir, user, label, cfg, out):
+        self.name, self.tdir, self.user, self.label, self.cfg, self.out = name, tdir, user, label, cfg, out
+        self.who = ident(user, label)
+        self.repo = os.path.join(tdir, REPO)
+
+    def events(self):
+        return read_events(self.tdir)[0]
+
+    def state(self):
+        return fold(self.events())
+
+    def append(self, ev):
+        """One event as this caller, under the board's lock. ValueError when a check refuses it."""
+        return append(self.tdir, {"by": self.user, "as": self.label, **ev})
+
+    def private(self, *parts):
+        """A path in this account's own folder for the team: thread ids, paths, anything teammates have no use for."""
+        d = os.path.join(_state_dir(), self.name)
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        return os.path.join(d, *parts)
+
+
 def main(argv, cfg, request=None):
     p = argparse.ArgumentParser(prog="box team", description="Team mode: a shared board for a team's agents (handy at a hackathon or on any group project).")
     p.add_argument("--team", "-t", help="team name (default: $BOX_TEAM, the folder you're in, or your only team)")
@@ -1215,8 +1253,8 @@ def main(argv, cfg, request=None):
     s.add_parser("rm")
     s.add_parser("ls")
     x = s.add_parser("post"); x.add_argument("text"); x.add_argument("--to")
-    x = s.add_parser("task"); x.add_argument("text"); x.add_argument("--for", dest="to")
-    x = s.add_parser("claim"); x.add_argument("id", type=int); x.add_argument("--steal", action="store_true")
+    x = task = s.add_parser("task"); x.add_argument("text"); x.add_argument("--for", dest="to")
+    x = claim = s.add_parser("claim"); x.add_argument("id", type=int); x.add_argument("--steal", action="store_true")
     for c in ("progress", "done", "blocked"):
         x = s.add_parser(c); x.add_argument("id", type=int); x.add_argument("text", nargs="?", default="")
     x = s.add_parser("release"); x.add_argument("id", type=int)
@@ -1241,6 +1279,8 @@ def main(argv, cfg, request=None):
     x = s.add_parser("_relay"); x.add_argument("name")
     x = s.add_parser("_crew"); x.add_argument("name"); x.add_argument("role", choices=ROLES)
     x.add_argument("--agent", default="claude"); x.add_argument("--model")
+    for part in PARTS:
+        part.arguments(s, {"task": task, "claim": claim})
     a = p.parse_args(argv)
     user, label = me(), a.label if a.label is not None else default_label()
     if a.label and not LABEL_RE.match(a.label):
@@ -1287,9 +1327,16 @@ def main(argv, cfg, request=None):
                     "members": split_names(getattr(a, "members", ""))})
         out(res, res["message"])
         return 0
+    ctx = Context(name, tdir, user, label, cfg, out)
+    for part in PARTS:
+        code = part.run(a, ctx)
+        if code is not None:
+            return code
     event_type = {"post": "msg", "decide": "decision"}.get(a.cmd, a.cmd)  # the others are named after their event
     if event_type in TYPES:
         ev = {"type": event_type, "by": user, "as": label}
+        for part in PARTS:
+            ev.update(part.fields(a, ctx))
         for k in ("text", "to", "path"):
             if getattr(a, k, None):
                 ev[k] = getattr(a, k)
