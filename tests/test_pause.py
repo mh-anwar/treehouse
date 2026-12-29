@@ -632,6 +632,38 @@ class NothingByAGuess(Base):
         m.edit("child", providerInstanceId="claudeAgent", modelSelection={"instanceId": "claudeAgent", "model": "claude-sonnet-5-5"})
         self.assertEqual(len(sbpause.overview(m.home, NOW)["restarts"]), 1, "another model of the same provider is restarted")
 
+    def by_hand(self, m, ref):
+        return sbpause.command(m.home, argparse.Namespace(op="cancel", id=ref, automatic=False, run=None, request=None), None, NOW, m.t3)
+
+    def test_an_old_task_id_doesnt_reach_newer_work(self):
+        def wrote(m):          # somebody wrote there, and that turn hit the limit too
+            m.run("child", at=NOW - 60, n=2, reset=NOW + H)
+            m.edit("child", limitRecovery={"runId": "child:r2", "resetAt": iso(NOW + H), "autoResume": True, "requestId": "command:web:1"})
+        for state, newer in (("changed", wrote), ("asked-for", lambda m: m.restart("child", NOW - 60, status="failed", by="command:web:1", reset=NOW + H))):
+            with self.subTest(state):
+                m = self.machine()
+                m.delegate("child")
+                newer(m)
+                r = self.by_hand(m, "task-child")
+                self.assertEqual((r["ok"], r["state"], m.calls), (False, state, []))
+                self.assertIn("box paused cancel child", r["message"])
+                self.assertEqual(self.by_hand(m, "child")["state"], "off", "the thread's own id means what it is at now")
+
+    def test_what_changes_between_the_lookup_and_the_action_stays(self):
+        real = sbpause.call_off
+        for ref in ("task-child", "child"):
+            for change in (lambda m: m.run("child", at=NOW - 5, n=2, reset=NOW + H),
+                           lambda m: m.edit("child", limitRecovery={"runId": "child:r1", "resetAt": iso(NOW + 4 * H), "autoResume": True, "requestId": "command:1"})):
+                m = self.machine()
+                m.delegate("child")
+
+                def late(*a, **kw):
+                    change(m)
+                    return real(*a, **kw)
+                with unittest.mock.patch.object(sbpause, "call_off", late):
+                    r = self.by_hand(m, ref)
+                self.assertEqual((r["ok"], r["state"], m.calls), (False, "changed", []))
+
     def test_an_id_has_to_be_whole(self):
         m = self.machine()
         m.delegate("child-1234567")
@@ -808,6 +840,48 @@ class TimeBudget(Base):
             sbpause.sweep(m.home, NOW, t3=t3, budget=20, tick=lambda: clock[0])
             clock[0] = 0.0
             self.assertEqual(sbpause.sweep(m.home, NOW + tight, t3=t3, budget=20, tick=lambda: clock[0])["off"], ["c001"])
+
+
+class SlowMachines(Base):
+    """Slow call-offs on another machine, or here, never keep the next one from its turn."""
+
+    def far_rows(self, m, *names):
+        for n in names:
+            m.sql("INSERT INTO orchestration_v2_projection_subagents VALUES (?,'parent',NULL,'app_owned','failed',?,?,?)", "task-" + n, iso(NOW - H), iso(NOW - H),
+                  json.dumps({"title": n, "prompt": n, "result": LIMIT, "remoteChild": {"environmentId": "env-oak", "threadId": n, "runId": n + ":r1"}}))
+            m.cancel_call("task-" + n, NOW - 60)
+
+    def slow(self, clock, tried):
+        class Slow(Far):
+            def ask(self, name, op, *args, timeout=20):
+                if op == "list":
+                    return {"restarts": [{"thread": n, "run": n + ":r1", "request": "limit-arm:x", "chain": [n + ":r1"], "plan": NOW + H, "pure": True} for n in "abc"]}
+                tried.append(args[0])
+                clock[0] += timeout
+        return Slow()
+
+    def test_only_what_was_tried_goes_behind(self):
+        m, clock, tried = self.machine(), [0.0], []
+        self.far_rows(m, "a", "b", "c")
+        far = self.slow(clock, tried)
+        self.assertEqual(sbpause.sweep(m.home, NOW, t3=m.t3, far=far, tick=lambda: clock[0])["left"], 3)
+        self.assertEqual(tried, ["a", "b"])
+        self.assertNotIn("c:c:r1", sbpause.read_state(m.home)["work"])
+        sbpause.sweep(m.home, NOW + 600, t3=m.t3, far=far, tick=lambda: clock[0])
+        self.assertEqual(tried[2], "c")
+
+    def test_slow_ones_here_leave_time_for_the_other_machines(self):
+        m, clock, tried = self.machine(), [0.0], []
+        for n in ("x", "y", "z", "w"):
+            m.delegate(n)
+            m.cancel_call("task-" + n, NOW - 60)
+        self.far_rows(m, "a")
+
+        def t3(args, timeout=30):
+            clock[0] += timeout
+            return -1, {}, "TimeoutExpired"
+        sbpause.sweep(m.home, NOW, t3=t3, far=self.slow(clock, tried), tick=lambda: clock[0])
+        self.assertEqual(tried, ["a"])
 
 
 class T3StaysUntouched(Base):

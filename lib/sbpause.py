@@ -334,7 +334,9 @@ class Look:
         parent = next((s["parent"] for s in reversed(rows)), "") or self._up(r["thread"])
         lr, sel = _sub(t, "limitRecovery"), _sub(t, "modelSelection")
         on = str(t.get("providerInstanceId") or sel.get("instanceId") or r["instance"])
-        return {"thread": r["thread"], "run": r["run"], "task": task, "tasks": sorted(tasks), "chain": chain, "since": since, "pure": pure,
+        return {"thread": r["thread"], "run": r["run"], "task": task, "tasks": sorted(tasks), "chain": chain,
+                # a run that somebody's message started isn't what the thread's first task asked for
+                "of_task": sorted(named or (tasks if self.runs[chain[-1]]["n"] == 1 else ())), "since": since, "pure": pure,
                 "parent": parent, "title": clean(t.get("title")), "instance": r["instance"], "model": clean(r["model"]), "now_on": on, "queued": r["thread"] in self.queued, "asked": r["asked"], "done": r["done"],
                 "started": r["started"], "status": r["status"], "closed": t["gone"] or t["settled"], "question": r["thread"] in self.questions,
                 "reopened": t.get("settledOverride") == "active", "snooze": _ts(t.get("snoozedUntil")), "recovery": lr, "request": self.request(r["thread"])}
@@ -620,7 +622,7 @@ def call_off(home, thread, now=None, t3=sbroutermoves._default_t3_exec, automati
     t, last, asked = look.threads.get(thread), look.newest.get(thread) or {}, look.request(thread)
     if not t:
         return {"ok": False, "state": "unknown", "message": "This machine's T3 has no thread with that id."}
-    if automatic and not (run and request) or run is not None and last.get("run") != run or request is not None and asked != request:
+    if automatic and not (run and request) or run is not None and (last.get("run") or "") != run or request is not None and asked != request:
         return {"ok": False, "state": "changed", "message": "A newer turn started there or its restart was planned anew, so nothing was changed."}
     if not w:
         if last.get("status") in sbroutermoves.ACTIVE_RUN_STATUSES:
@@ -718,10 +720,13 @@ def _sweep_far(look, far, left, out):
         if w["run"] and look.certain(w):
             todo.setdefault(far.name(w["env"]), []).append(w)
     for name, rows in sorted(todo.items(), key=lambda x: min(map(tried, x[1]))):
-        ans = far.ask(name, "list", "--here", timeout=min(20, left())) if name and left() > 10 else None
+        ans = far.ask(name, "list", "--here", timeout=min(20, left())) if name and left() >= 10 else None
         for w in sorted(rows, key=tried):
             hit, state = _far_hit(ans, w), "none"
-            if ans is None or left() < 10:
+            if left() < 10:             # not tried, so it goes first the next time
+                out["left"] += 1
+                continue
+            if ans is None:
                 state = "far"
             elif hit and hit.get("plan"):
                 try:                # the proof once more, right before the other machine acts on it
@@ -752,11 +757,13 @@ def sweep(home, now=None, t3=sbroutermoves._default_t3_exec, far=None, budget=PA
     def order(w):
         return float((look.state["work"].get(_key(w)) or {}).get("tried") or 0), w["plan"]
     todo = sorted((w for w in look.stopped() if w["plan"] and w["by_itself"] and not w["question"] and not w["queued"] and look.certain(w)), key=order)
+    # Slow ones here must not use up the time of the other machines, pass after pass.
+    stop = end - (budget / 3 if far and any(w["run"] and look.certain(w) for w in _far_open(look)) else 0)
     for i, w in enumerate(todo):
-        if end - tick() < 5:
+        if stop - tick() < 5:
             out["left"] += len(todo) - i
             break
-        r = call_off(home, w["thread"], now, lambda a, timeout=30: t3(a, timeout=max(1, min(timeout, end - tick()))),
+        r = call_off(home, w["thread"], now, lambda a, timeout=30: t3(a, timeout=max(1, min(timeout, stop - tick()))),
                      automatic=True, run=w["run"], request=w["request"])
         if r["state"] != "conflict":
             _put(home, w, r["state"], now, tried=now)
@@ -880,21 +887,24 @@ def start_note(home, thread, instance, model="", now=None):
 
 
 def _find(home, ref, now):
-    """(thread id, the delegate if it ran on another machine, problem) for a whole thread or task id. Never for a part of one."""
+    """(the delegate, problem) for a whole thread or task id, never for a part of one: its thread, and the run and restart request
+    it is at now. "env" when it ran on another machine."""
     try:
         look = Look(home, now)
         rows = {(w["thread"], ""): w for w in look.stopped()}
         rows.update({(w["thread"], w["env"]): w for w in look.far()})
         hit = [k for k, w in rows.items() if ref == w["thread"] or ref in w["tasks"]]
-        known = ref in look.threads or ref in Look(home, now, ref).threads
+        one = Look(home, now, ref)
     except Unavailable:
-        return "", None, dict(NOT_NOW)
+        return None, dict(NOT_NOW)
     if len(hit) == 1:
-        return hit[0][0], rows[hit[0]] if hit[0][1] else None, None
+        return rows[hit[0]], None
     if hit:
-        return "", None, {"ok": False, "state": "unknown", "message": "More than one delegate has that id. Give the thread id."}
-    return (ref, None, None) if known else ("", None, {"ok": False, "state": "unknown", "message": "No delegate that stopped on a usage limit has that id. "
-                                                                                              "Give the whole id (box paused lists them)."})
+        return None, {"ok": False, "state": "unknown", "message": "More than one delegate has that id. Give the thread id."}
+    if ref in one.threads:
+        return {"thread": ref, "run": (one.newest.get(ref) or {}).get("run") or "", "request": one.request(ref)}, None
+    return None, {"ok": False, "state": "unknown", "message": "No delegate that stopped on a usage limit has that id. "
+                                                                                              "Give the whole id (box paused lists them)."}
 
 
 def command(home, a, far, now=None, t3=sbroutermoves._default_t3_exec):
@@ -904,11 +914,18 @@ def command(home, a, far, now=None, t3=sbroutermoves._default_t3_exec):
         return {"ok": False, "state": "unknown", "message": "Which one? box paused cancel ID (box paused lists them)."}
     if a.automatic or a.run is not None:       # another machine asks: it names the run and the request
         return call_off(home, a.id, now, t3, automatic=a.automatic, run=a.run or "", request=a.request or "", far=True)
-    thread, there, err = _find(home, a.id, now)
+    there, err = _find(home, a.id, now)
     if err:
         return err
-    if not there:
-        return call_off(home, thread, now, t3)
+    if "env" not in there:
+        if a.id != there["thread"]:             # the thread's own id means what it is at now; a task id means that task
+            if a.id not in there["of_task"]:
+                return {"ok": False, "state": "changed", "message": "That task's thread went on with something newer, so nothing was changed. If that isn't wanted either: "
+                                                                    f"box paused cancel {_id(there)}"}
+            if not there["pure"]:
+                return {"ok": False, "state": "asked-for", "message": "Somebody asked for that work again since, so nothing was changed. If it is really not wanted: "
+                                                                      f"box paused cancel {_id(there)}"}
+        return call_off(home, there["thread"], now, t3, run=there["run"], request=there["request"])
     name = far.name(there["env"]) if far else ""
     ans = far.ask(name, "list", "--here") if name else None
     silent = {"ok": False, "state": "far", "message": f"{clean(name) or 'That machine'} doesn't answer, so the restart there may still stand. Try again later."}
