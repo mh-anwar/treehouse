@@ -6,7 +6,8 @@
                             planned maintenance or another machine's turn says not tonight
 
 The newest release is a nixos-vX.Y.Z tag on GitHub (UPDATE_FOLLOW=nightly: test releases, nixos-vX.Y.Z-nightly.
-YYYYMMDD.N, count too), and only ever a newer one than installed. The update moves the `treehouse` input of
+YYYYMMDD.N, count too), and only ever a newer one than installed, unless the installed one was withdrawn: a second tag,
+<release>-withdrawn, on the same commit (docs/nixos.md section 6, "A withdrawn release"). The update moves the `treehouse` input of
 /etc/nixos to it and runs treehouse-switch, which builds first, checks the machine after, and goes back to the
 version before if it isn't healthy.
 
@@ -35,6 +36,12 @@ FETCH_TIMEOUT = 180
 QUIET_WAIT_S = 1800     # for agents to finish before an automatic install; the other machines wait meanwhile
 RELEASE_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")   # stable releases: no v2.1.0-rc1, no install-counter
 NIGHTLY_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)-nightly\.(\d{8})\.(\d+)$")   # .github/release.py nightly
+
+
+WITHDRAWN = "-withdrawn"   # nixos-v3.1.1-withdrawn takes nixos-v3.1.1 back (.github/release.py withdraw)
+FLOOR = "update-floor"     # share/: the lowest release a machine that ran this one may go back to
+BACK_PACKAGES_S = 21 * 86400   # nor to system packages older than the installed ones by more than this: security fixes
+HELD_S = 14 * 86400        # held back by withdrawals for this long without a newer release: said like any wait
 
 
 class UpdateError(RuntimeError):
@@ -139,20 +146,86 @@ def nixos_version_key(tag, nightly=False):
 
 
 def remote_release_tags(repo, nightly):
-    """{tag: commit} of the repository's NixOS-line release tags (git ls-remote; no checkout needed)."""
+    """({tag: commit} of the repository's NixOS-line releases, {withdrawn tag: its withdrawal's tag object}), from one
+    `git ls-remote` (no checkout needed): what is withdrawn is never older than what is released, and nothing is remembered
+    from an earlier night. A withdrawal counts only on the very commit its release is on: it can't be made for a release
+    that doesn't exist yet, nor for more than one."""
     r = subprocess.run(["git", "ls-remote", "--tags", f"https://github.com/{repo}.git", f"{NIXOS_PREFIX}v*"],
                        capture_output=True, text=True, timeout=FETCH_TIMEOUT)
     if r.returncode != 0:
         raise UpdateError("couldn't list treehouse's releases: " + (r.stderr or "").strip()[-200:])
-    tags = {}
+    refs = {}
     for line in r.stdout.splitlines():
-        commit, ref = line.split("\t", 1)
-        tag = ref.rsplit("/", 1)[-1]
-        if tag.endswith("^{}"):
-            tags[tag[:-3]] = commit          # the commit an annotated tag points at
-        elif nixos_version_key(tag, nightly):
-            tags.setdefault(tag, commit)
-    return {t: c for t, c in tags.items() if nixos_version_key(t, nightly)}
+        obj, ref = line.split("\t", 1)
+        refs[ref.removeprefix("refs/tags/")] = obj
+    commit = {t: refs.get(t + "^{}", c) for t, c in refs.items() if not t.endswith("^{}")}   # an annotated tag's own commit
+    gone = {t: refs[t + WITHDRAWN] for t, c in commit.items() if nixos_version_key(t, True) and commit.get(t + WITHDRAWN) == c}
+    return {t: c for t, c in commit.items() if nixos_version_key(t, nightly)}, gone
+
+
+def withdrawal_reason(repo, obj):
+    """The sentence its maker wrote (the annotated tag's first line), or "". Only shown, never acted on."""
+    req = urllib.request.Request(f"https://api.github.com/repos/{repo}/git/tags/{obj}",
+                                 headers={"Accept": "application/vnd.github+json", "User-Agent": "treehouse"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            text = str(json.loads(r.read(1 << 20)).get("message") or "")
+    except (OSError, ValueError, AttributeError):
+        return ""
+    return sb.printable((text.strip().splitlines() or [""])[0])[:300]
+
+
+def shown(tag):
+    """A release as people read it: 3.1.1."""
+    return tag.removeprefix(NIXOS_PREFIX).removeprefix("v")
+
+
+def floor_key(st):
+    """The lowest version this machine may go back to: the highest floor of any release that ran here (st: update.json),
+    the installed one's own included. None when the installed one names none: then it never goes back."""
+    try:
+        with open(os.path.join(sb.SHARE_DIR, FLOOR)) as f:
+            here = version_key("v" + f.read().strip())
+    except OSError:
+        here = None
+    before = version_key("v" + str(st.get("floor") or ""))
+    return max(here, before) if here and before else here
+
+
+def keep_floor(st):
+    """On record, because the release a machine went back to has a lower floor of its own."""
+    key = floor_key(st)
+    if key and ".".join(map(str, key[:3])) != st.get("floor"):
+        status(floor=".".join(map(str, key[:3])))
+
+
+def choose(tags, gone, cur_tag, st):
+    """(the release this machine should run, whether that is a step back). The newest that wasn't withdrawn; back only when
+    the installed one was, and never below the floor. ("", False): none fits, so it stays as it is."""
+    key = lambda t: nixos_version_key(t, True)  # noqa: E731
+    fit = [t for t in tags if t not in gone]
+    if cur_tag in gone:
+        floor = floor_key(st)
+        fit = [t for t in fit if key(t) > key(cur_tag) or floor and key(t) >= floor]
+    tag = max(fit, key=key, default="")
+    return tag, bool(tag) and cur_tag in gone and key(tag) < key(cur_tag)
+
+
+def note_withdrawn(st, repo, gone, known, cur_tag, tag):
+    """On record for the dashboard: the newest withdrawn release that this machine runs or would have taken, {} when
+    `tag`, the one it takes, is newer. "since" counts from the first of several in a row: together they are one wait."""
+    key = lambda t: nixos_version_key(t, True)  # noqa: E731
+    cur, old = key(cur_tag) if cur_tag else None, st.get("withdrawn") if isinstance(st.get("withdrawn"), dict) else {}
+    worst = max((t for t in gone if t in known and (not cur or key(t) >= cur)), key=key, default="")
+    if not worst or tag and key(tag) > key(worst):
+        if old:
+            status(withdrawn={})
+        return {}
+    new = {"tag": worst, "why": old.get("tag") == worst and old.get("why") or withdrawal_reason(repo, gone[worst]),
+           "here": cur_tag in gone, "since": old.get("since") or int(time.time())}
+    if new != old:
+        status(withdrawn=new)
+    return new
 
 
 def note_wait(why, fix):
@@ -231,7 +304,7 @@ def nixos_update_locked(cfg, auto, by, flake, lockfile):
     st = sb.read_json(STATUS, {}) or {}
     nightly = follow(cfg) == "nightly"
     try:
-        tags = remote_release_tags(repo, nightly)
+        tags, gone = remote_release_tags(repo, nightly)
     except (UpdateError, subprocess.SubprocessError, OSError) as e:
         status(state="failed", finished=int(time.time()), by=by, error=str(e)[:400])
         sys.exit(1)
@@ -239,28 +312,47 @@ def nixos_update_locked(cfg, auto, by, flake, lockfile):
         status(checked=int(time.time()))
         print("no treehouse release to install yet")
         return
-    tag = max(tags, key=lambda t: nixos_version_key(t, nightly))
-    target = tags[tag]
+    keep_floor(st)
     # by the commit, not by what the last update recorded: someone may have switched to another one by hand since
     cur_tag = next((t for t, c in tags.items() if c == installed), "") or \
         (st.get("version") if st.get("commit_full") == installed else "") or ""
+    tag, back = choose(tags, gone, cur_tag, st)
+    running = running_commit()
+    if tag and installed == tags[tag] and running and not sbrecovery.same_commit(running, installed):
+        print(f"{tag} is in the lock file, but this machine runs {running}: installing it")
+        installed = next((c for c in (st.get("commit_full") or "", *tags.values()) if sbrecovery.same_commit(c, running)), running)
+        cur_tag = next((t for t, c in tags.items() if c == installed), "")
+        tag, back = choose(tags, gone, cur_tag, st)
+    if st.get("failed_commit") in gone:     # nobody waits for it any more, so its failure is over too
+        status(state="done", failed_commit="", error="", broke="")
+        clear_wait()
+    held = note_withdrawn(st, repo, gone, {*tags, cur_tag}, cur_tag, tag)
+    if not tag and not held.get("here"):
+        status(checked=int(time.time()))
+        print("every treehouse release was withdrawn: nothing to install")
+        return
+    if not tag:
+        return hold(f"{shown(cur_tag)}, which runs here, was withdrawn" + (f" ({held['why']})" if held["why"] else "")
+                    + ", and no other release fits this machine", "The next release goes on by itself.")
+    target = tags[tag]
     if sbdistro.nixos_start_failed() and sbrecovery.same_commit(sbdistro.nixos_start_failed(), target):
         status(checked=int(time.time()))
         print(f"{tag} is installed, but it didn't start here: waiting for the next release")
         return
-    running = running_commit()
     if installed == target and (not running or sbrecovery.same_commit(running, target)):
         # also after someone put it right by hand: the machines after this one stop holding back
         status(state="done", checked=int(time.time()), commit=target[:12], commit_full=target, version=tag, broke="",
                failed_commit="", error="")
-        clear_wait()
-        print(f"already on {tag}")
+        if held and time.time() - held["since"] > HELD_S:   # also what somebody who withdraws every release runs into
+            note_wait(f"{shown(held['tag'])} was withdrawn, and for two weeks nothing newer came instead",
+                      "Ask your agent to look why treehouse has no newer release.")
+        else:
+            clear_wait()
+        print(f"already on {tag}" + (f"; {held['tag']} was withdrawn" if held else ""))
         return
-    if installed == target:
-        print(f"{tag} is in the lock file, but this machine runs {running}: installing it")
-        installed = next((c for c in (st.get("commit_full") or "", *tags.values()) if sbrecovery.same_commit(c, running)), running)
-        cur_tag = next((t for t, c in tags.items() if c == installed), "")
-    if cur_tag and nixos_version_key(cur_tag, True) and nixos_version_key(tag, True) <= nixos_version_key(cur_tag, True):
+    if back:
+        print(f"{cur_tag} was withdrawn; going back to {tag}")
+    elif cur_tag and nixos_version_key(cur_tag, True) and nixos_version_key(tag, True) <= nixos_version_key(cur_tag, True):
         status(checked=int(time.time()))
         print(f"{tag} doesn't follow the installed {cur_tag}; not installing it")
         return
@@ -305,7 +397,12 @@ def nixos_update_locked(cfg, auto, by, flake, lockfile):
     got = (nixos_input(new_lock, "treehouse").get("locked") or {}).get("rev", "")
     if got != target:
         fail(f"asked for {tag} ({target[:12]}) and got {got[:12] or 'nothing'}: not installing it")
-    if packages_date(new_lock) < packages_date(lock):
+    if back and packages_date(new_lock) < packages_date(lock) - BACK_PACKAGES_S:
+        restore()
+        status(state="done")
+        return hold(f"{shown(cur_tag)}, which runs here, was withdrawn, but the system packages of {shown(tag)} are too old "
+                    "to go back to", "The next release goes on by itself.")
+    if not back and packages_date(new_lock) < packages_date(lock):
         fail(f"{tag} has older system packages than this machine: not installing it")
     for node in (new_lock.get("nodes") or {}).values():
         lk = node.get("locked") or {}
@@ -321,6 +418,19 @@ def nixos_update_locked(cfg, auto, by, flake, lockfile):
             status(state="done")      # not installing any more: the machines after this one may
             return hold("agents worked all night (" + ", ".join(why[:4]) + ")",
                         "Press Update treehouse on its dashboard when it suits you.")
+        # hours may have passed since the list was read: the turn of other machines, the build, people's work
+        try:
+            late = tag in remote_release_tags(repo, nightly)[1]
+        except (UpdateError, subprocess.SubprocessError, OSError):
+            late = None
+        if late is not False:
+            restore()
+            status(state="done")
+            if late:
+                print(f"{tag} was withdrawn meanwhile: not installing it")
+                return
+            return hold("GitHub didn't answer when the new version was about to go on, so nothing was changed",
+                        "It tries again tomorrow night.")
     # the button is a person's decision: it may also try a version again that was undone before
     env = os.environ if auto else {**os.environ, "TREEHOUSE_SWITCH_RETRY": "1"}
     r = subprocess.run(["treehouse-switch", "--flake", flake, *(["--automatic"] if auto else [])], env=env)
@@ -344,6 +454,10 @@ def nixos_update_locked(cfg, auto, by, flake, lockfile):
            subject=f"treehouse {tag}", broke="", failed_commit="")
     if os.path.exists(before):
         os.remove(before)
+    st = sb.read_json(STATUS, {}) or {}
+    keep_floor(st)          # the new version's
+    if (st.get("withdrawn") or {}).get("here"):
+        status(withdrawn={**st["withdrawn"], "here": False} if back else {})
     clear_wait()
     sb.log_event("treehouse_updated", by, commit=tag)
     print(f"treehouse {tag} is running")

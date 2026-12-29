@@ -229,7 +229,7 @@ class Fleet(unittest.TestCase):
         open(os.path.join(self.tmp, "sharedbox-recovery"), "w").close()
         with mock.patch.multiple(upd, STATUS=os.path.join(self.tmp, "update.json"), NIXOS_FLAKE=flake, nixos=lambda: True,
                                  SWITCH_LAST=os.path.join(self.tmp, "last.json"), under_maintenance=lambda: False,
-                                 remote_release_tags=lambda *a: {"nixos-v3.0.0": OLD, "nixos-v3.0.1": NEW}), \
+                                 remote_release_tags=lambda *a: ({"nixos-v3.0.0": OLD, "nixos-v3.0.1": NEW}, {})), \
                 mock.patch.object(upd.subprocess, "run", run), mock.patch.object(sb, "LIB_DIR", self.tmp), \
                 mock.patch.object(sb, "STATE_DIR", self.tmp), \
                 mock.patch.object(sb, "load_config", lambda *a, **k: {"AUTO_UPDATE": "1"}), \
