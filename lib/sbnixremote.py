@@ -16,6 +16,7 @@ Stdlib only.
 """
 
 import base64
+import hashlib
 import json
 import math
 import os
@@ -55,7 +56,8 @@ def offer(marker=MARKER, key=KEY):
     except OSError:
         return None
     feats = [x for x in m.get("features") or [] if x != "kvm" or os.path.exists("/dev/kvm")]
-    return clean_offer({"key": pub, "system": m.get("system"), "features": feats, "wifi": on_wifi()})
+    return clean_offer({"key": pub, "system": m.get("system"), "features": feats, "wifi": on_wifi(),
+                        "localBuild": m.get("localBuild")})
 
 
 def on_wifi(routes="/proc/net/route", net="/sys/class/net"):
@@ -82,6 +84,8 @@ def clean_offer(d):
     feats = d.get("features")
     feats = [f for f in feats if isinstance(f, str) and FEATURE_RE.fullmatch(f)] if isinstance(feats, list) else []
     out = {"key": sbfed.key_id(key), "system": system, "features": sorted(set(feats))[:20]}
+    if d.get("localBuild") is True:
+        out["localBuild"] = True
     return dict(out, wifi=True) if d.get("wifi") is True else out
 
 
@@ -132,10 +136,35 @@ def read_json(path, default=None):
 
 # ---------- what a derivation is ----------
 
+OUTPUTS = re.compile(r'Derive\(\[((?:\("[^"]*","[^"]*","[^"]*","[^"]*"\),?)+)\]')
+
+
+def build_targets(text, here, peers):
+    """Only send uphill in a fixed ordering for these store outputs, including on retry.
+
+    The daemon locks its outputs before it asks the hook. Two independent invocations can therefore
+    block each other even if incoming work always builds locally. Neither load, peer availability nor
+    the .drv path (which Nix can rewrite on transfer) may influence the ordering. Rotate it per output
+    so both directions stay useful. During upgrades skip peers without the local-only receiver.
+    """
+    match = OUTPUTS.match(text)
+    paths = re.findall(r'\("[^"]*","([^"]*)","[^"]*","[^"]*"\)', match[1]) if match else []
+    if not here or not paths or not all(paths):
+        return {}
+
+    output = min(paths)
+
+    def rank(name):
+        return hashlib.sha256(f"{output}:{name}".encode()).digest()
+
+    mine = rank(here)
+    return {n: p for n, p in peers.items() if p.get("localBuild") is True and rank(n) > mine}
+
+
 def drv_job(text, features=()):
     """What moving this derivation takes, from the text of its .drv: None when it must stay on this machine, else
     {"cores": how many it will keep busy, "small": True for glue (config files, wrappers) that is done sooner here}."""
-    m = re.match(r'Derive\(\[((?:\("[^"]*","[^"]*","[^"]*","[^"]*"\),?)+)\]', text)
+    m = OUTPUTS.match(text)
     if not m:
         return None    # a format this doesn't know (a dynamic or versioned derivation)
     # ("out","/nix/store/...","sha256","<hash>"): fixed-output builds have network access; content-addressed and

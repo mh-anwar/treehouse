@@ -19,6 +19,7 @@ in
     # fed-sync makes this machine's key and exchanges public halves in the signed rosters when this file exists
     environment.etc."treehouse/nix-remote.json".text = builtins.toJSON {
       system = pkgs.stdenv.hostPlatform.system;
+      localBuild = true; # only advertise once incoming jobs stay here
       features = config.nix.settings.system-features;
     };
 
@@ -42,11 +43,13 @@ in
     users.groups.treehouse-nix = { };
 
     # keys come from the signed rosters, each valid only from its machine's Tailscale address (authorized_keys)
+    # Process the request here so the local daemon gets the empty builders setting even on Nix
+    # versions that otherwise proxy stdio straight to the socket. Incoming work must never bounce.
     services.openssh.extraConfig = lib.mkAfter ''
       Match User treehouse-nix
         AuthenticationMethods publickey
         AuthorizedKeysFile /var/lib/treehouse/nix/authorized_keys
-        ForceCommand ${nix}/bin/nix-daemon --stdio
+        ForceCommand ${nix}/bin/nix-daemon --stdio --extra-experimental-features mounted-ssh-store --process-ops --option builders ""
         PermitTTY no
         AllowTcpForwarding no
         AllowStreamLocalForwarding no

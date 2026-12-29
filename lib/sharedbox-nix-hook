@@ -111,14 +111,14 @@ def main():
         conf[k] = wire.string()
     settings = wire.take()
     known = nr.read_json(os.path.join(nr.DIR, "peers.json"), {}) or {}
-    me, peers, builders = known.get("me") or "here", known.get("peers") or {}, conf.get("builders", "").strip()
+    me, peers, builders = known.get("me"), known.get("peers") or {}, conf.get("builders", "").strip()
     if builders not in ("", nr.BUILDERS):      # someone's own builders: Nix's hook, untouched
         r, w = os.pipe()
         p = subprocess.Popen(argv, stdin=r, pass_fds=(4, 5))
         os.close(r)
         pump(w, settings)
         return p.wait()
-    if not builders or not peers:              # `--builders ''`, or no other machine
+    if not builders or not peers or not me:              # `--builders ''`, or no other machine
         say("# decline-permanently")
         return 0
     jobs, rooms, wifi = nr.Jobs(), None, nr.on_wifi()
@@ -134,18 +134,20 @@ def main():
         name = proc = None
         try:
             with open(drv, encoding="utf-8", errors="surrogateescape") as f:
-                job = nr.drv_job(f.read(), features)
-            if job:
+                text = f.read()
+            job = nr.drv_job(text, features)
+            targets = nr.build_targets(text, me, peers) if job else {}
+            if targets:
                 rooms = rooms or Rooms(me, peers)
                 if not (job["small"] and rooms.here() >= nr.SMALL_ROOM):
                     free = rooms.all()
 
-                    def hand_out(st, free=free):
+                    def hand_out(st, free=free, targets=targets):
                         now = time.time()
-                        m = nr.choose(job, me, free, peers, st["jobs"], now, system, features, st["lost"], wifi)
+                        m = nr.choose(job, me, free, targets, st["jobs"], now, system, features, st["lost"], wifi)
                         st["jobs"].append({"m": m or me, "cores": job["cores"], "t": now, "pid": os.getpid() if m else 0})
                         return m
-                    name, proc = place(jobs, hand_out, argv, settings, peers, asked)
+                    name, proc = place(jobs, hand_out, argv, settings, targets, asked)
         except Exception as e:  # noqa: BLE001 - never fail a build over the question where to run it
             note(f"building here ({e!r})")
             proc = None
@@ -170,15 +172,15 @@ def main():
             note(f"lost {name} during this build")
             gone, proc = name, None
 
-            def anywhere(st):
+            def anywhere(st, targets=targets):
                 free, now = dict(rooms.all(), **{me: 0.0}), time.time()
-                m = nr.choose(dict(job, small=False), me, free, peers, st["jobs"], now, system, features, st["lost"], wifi)
+                m = nr.choose(dict(job, small=False), me, free, targets, st["jobs"], now, system, features, st["lost"], wifi)
                 if m:
                     st["jobs"].append({"m": m, "cores": job["cores"], "t": now, "pid": os.getpid()})
                 return m
             with contextlib.suppress(Exception):
                 jobs.update(lambda st: st["lost"].__setitem__(gone, time.time()))
-                name, proc = place(jobs, anywhere, argv, settings, peers, asked)
+                name, proc = place(jobs, anywhere, argv, settings, targets, asked)
             if proc is None:
                 with contextlib.suppress(Exception):    # agents' `nix` runs the command again by itself (route shim)
                     jobs.update(lambda st: st.__setitem__("dropped", int(time.time())))
