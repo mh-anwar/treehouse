@@ -1279,8 +1279,8 @@ to do, what is still open. Not here and it is treehouse's or the machine's fault
 - Check: `box paused` shows what restarts by itself and when; `box status` counts them.
 - Do: `task_cancel` when you give its work to somebody else: treehouse calls the restart off within 10 minutes if T3 didn't. Or
   `box paused cancel ID` (its whole thread or task id). Anything that only looks taken over is shown and left alone: you decide.
-  Runs already: `task_cancel` with the task id `box paused` shows. To go on when T3 plans nothing: `box paused resume ID`; that wins
-  over an earlier cancellation.
+  Runs already: `task_cancel` with the task id `box paused` shows. To go on when T3 plans nothing: a message in its thread after the
+  reset (t3_thread_send); treehouse never continues work by itself.
 - Open: a reset within those 10 minutes can be faster. On a machine that doesn't answer it is called off once it does.
 
 **A machine still runs an old version of treehouse**
