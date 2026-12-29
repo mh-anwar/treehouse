@@ -328,7 +328,7 @@ class Queue:
         """Charge a launch on entry, before the command or any workers start."""
         if self.tracked(pid):
             return "run" if pid in self.running else "wait"
-        rec = {"uid": uid, "what": what, "since": now, "w": w, "interactive": interactive,
+        rec = {"uid": uid, "what": what, "since": now, "w": w, "interactive": interactive, "ticket": (now, pid),
                "frees": fair.frees_count(frees), "skips": 0,
                "priority": {"low": 0, "normal": 1, "high": 2, "urgent": 3}.get(priority, 1)}
         if interactive and self.headroom:
@@ -383,10 +383,12 @@ class Queue:
                 busy[r["uid"]] = busy.get(r["uid"], 0) + 1
             old = min(self.waiting, key=lambda p: (busy.get(self.waiting[p]["uid"], 0), self.waiting[p]["since"], p))
             if self.mode == "off":
-                return old, False, "order"
-        pid, boost, reason = fair.choose(self.waiting, running, now, self.boosted)
-        if self._hold(self.waiting[pid], now):
+                return old, False, "order", old
+        head, boost, reason = fair.choose(self.waiting, running, now, self.boosted)
+        if self._hold(self.waiting[head], now):
             pid, reason = None, "headroom"
+        else:
+            pid, reason = fair.rank(self.waiting, head, reason)
         if self.mode == "report":
             before, after = self.waiting[old], self.waiting.get(pid)
             if not self.fits(before["w"], now):
@@ -398,8 +400,8 @@ class Queue:
             if before or (after and self._blocked != decision):
                 self._compare(before, after, reason)
             self._blocked = None if before else decision
-            return old, boost and old == pid, "order"
-        return pid, boost, reason
+            return old, boost and old == pid, "order", old
+        return pid, boost, reason, head
 
     def admit(self, now):
         """Charge each grant before picking again, including grants awaiting SIGCONT."""
@@ -407,16 +409,18 @@ class Queue:
         while self.waiting:
             if self.counted(now) and self.used(now) >= self.slots:
                 break
-            pid, boost, reason = self._next(now)
+            pid, boost, reason, head = self._next(now)
             if pid is None or not self.fits(self.waiting[pid]["w"], now):
                 break
             rec = self.waiting.pop(pid)
+            if head != pid:
+                # The selected check consumed the earlier place. Keeping it would buy a second turn.
+                self.waiting[head]["ticket"] = rec["ticket"]
             if boost:
                 self.boosted[rec["uid"]] = now
             if reason == "plan":
                 for p, r in self.waiting.items():
-                    if (r["uid"] == rec["uid"] and r["w"] == rec["w"] and r["interactive"] == rec["interactive"]
-                            and (r["since"], p) < (rec["since"], pid)):
+                    if fair.same_share(r, rec) and (r["since"], p) < (rec["since"], pid):
                         r["skips"] += 1
             rec["waited"] = now - rec["since"]
             rec["since"] = now

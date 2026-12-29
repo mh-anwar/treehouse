@@ -13,7 +13,7 @@ GRACE = 1
 def frees_count(value):
     """An optional hint from the plan, never an account priority."""
     if isinstance(value, str) and value.isascii() and value.isdigit():
-        value = int(value[:9]) if len(value) <= 9 else MAX_FREES
+        value = int((value.lstrip("0") or "0")[:9])
     return min(MAX_FREES, max(0, value)) if type(value) is int else 0
 
 
@@ -24,34 +24,37 @@ def ready_dependents(rows, task):
 
 
 def choose(waiting, running, now, boosted):
-    """Return (pid, uses boost, reason). An old job or a wide head gets its turn even under a steady stream."""
+    """Select the account, width and class. Every grant consumes one place in line."""
     cost = Counter()
     for rec in running:
         cost[rec["uid"]] += rec["w"]
 
-    def age(p):
-        return waiting[p]["since"], p
-
     def priority(rec):
         return rec["interactive"] and now - boosted.get(rec["uid"], -BOOST_INTERVAL) >= BOOST_INTERVAL
 
-    oldest = min(waiting, key=age)
-    if now - waiting[oldest]["since"] >= MAX_WAIT:
+    oldest = min(waiting, key=lambda p: waiting[p]["ticket"])
+    if now - waiting[oldest]["ticket"][0] >= MAX_WAIT:
         return oldest, False, "age"
+    head = min(waiting, key=lambda p: (cost[waiting[p]["uid"]], not priority(waiting[p]), waiting[p]["ticket"]))
+    boost = priority(waiting[head])
+    return head, boost, "foreground" if boost else "weight"
 
-    # Establish the account and width without inspecting a single plan hint.
-    head = min(waiting, key=lambda p: (cost[waiting[p]["uid"]], not priority(waiting[p]), age(p)))
-    lead = waiting[head]
-    boost = priority(lead)
-    peers = [p for p, r in waiting.items() if r["uid"] == lead["uid"] and r["w"] == lead["w"]
-             and r["interactive"] == lead["interactive"]]
-    if lead["skips"] >= MAX_SKIPS:
-        return head, boost, "age"
-    pid = min(peers, key=lambda p: (-waiting[p]["frees"], -waiting[p]["priority"], age(p)))
-    return pid, boost, "plan" if pid != head else "foreground" if boost else "weight"
+
+def same_share(a, b):
+    return a["uid"] == b["uid"] and a["w"] == b["w"] and a["interactive"] == b["interactive"]
+
+
+def rank(waiting, head, reason):
+    """Only interchangeable jobs can trade places. Keep actual arrival times for age and deferrals."""
+    peers = [p for p, r in waiting.items() if same_share(waiting[head], r)]
+    oldest = min(peers, key=lambda p: (waiting[p]["since"], p))
+    if reason == "age" or waiting[oldest]["skips"] >= MAX_SKIPS:
+        return oldest, "age"
+    pid = min(peers, key=lambda p: (-waiting[p]["frees"], -waiting[p]["priority"], waiting[p]["since"], p))
+    return pid, "plan" if pid != oldest else reason
 
 
 def hold_last(rec, now, free, recent, expected):
     """Optional one-tick grace for a second foreground request, never a permanent reservation."""
-    return (free == rec["w"] == 1 and not rec["interactive"] and now - rec["since"] < GRACE
+    return (free == rec["w"] == 1 and not rec["interactive"] and now - rec["ticket"][0] < GRACE
             and expected >= 10 and any(uid != rec["uid"] and now - at < RECENT for uid, at in recent.items()))

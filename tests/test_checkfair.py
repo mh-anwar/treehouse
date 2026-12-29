@@ -66,6 +66,20 @@ class Fair(unittest.TestCase):
         self.assertEqual(ranked[0], [15, 12, 13, 14])
         self.assertEqual(plain[1], ranked[1])
 
+    def test_trading_places_consumes_the_earlier_turn(self):
+        queue = Queue(1, mode="on")
+        queue.add(0, 9, "check", 0)
+        queue.add(1, 1, "cosmetic", 1)
+        for uid in (2, 3, 4):
+            queue.add(uid, uid, "independent", 2)
+        queue.add(5, 1, "interface", 3, frees=500)
+        order = []
+        running = 0
+        for now in range(4, 9):
+            running, = queue.gone(running, now)
+            order.append(running)
+        self.assertEqual(order, [5, 2, 3, 4, 1])
+
     def test_dependencies_then_priority_then_age(self):
         rows = [{"id": i, "state": state, "waits_for": needs} for i, state, needs in (
             (1, "blocked", [9, 9]), (1, "blocked", [9]), (2, "blocked", [9, 8]), (3, "done", [9]))]
