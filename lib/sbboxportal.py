@@ -648,6 +648,9 @@ def cmd_portal(a):
             except ValueError:
                 req = None
             out = portal_team(req) if isinstance(req, dict) else {"ok": False, "error": "bad request"}
+        elif a.action == "team-work":  # the dashboard's Team work card: a summary of the boards this account is on
+            import sbteamview
+            out = sbteamview.answer(CFG, ME.pw_name, ME.pw_uid, HOME, time.time())
         elif a.action == "history":  # the dashboard's History tab: only reads ~/me (JSON on stdin)
             import sbhistory
             try:
