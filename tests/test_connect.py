@@ -415,7 +415,7 @@ class Web(unittest.TestCase):
             self.assertEqual(code, 200)
 
     def test_private_key_and_garbage(self):
-        code, res = self.post_key("-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----\n")
+        code, res = self.post_key("-----BEGIN OPENSSH PRIVATE " + "KEY-----\nabc\n-----END OPENSSH PRIVATE " + "KEY-----\n")
         self.assertEqual(code, 400)
         self.assertNotIn("abc", res["error"])
         self.assertEqual(self.post_key("hello")[0], 400)
