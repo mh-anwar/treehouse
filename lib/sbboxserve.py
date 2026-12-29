@@ -15,7 +15,7 @@ import sbcommon as sb
 import sbrunning
 from sbboxcore import (
     BRAND, CFG, HOME, ME, T3_PROXY, T3_UNIT, UNIT_DIR, archive_until_text, emit, fmt_ts, my_limits, ports, sctl,
-    sd_escape, size_text, unit)
+    sd_escape, size_text, stdin_json, unit)
 from sbboxask import admin_request
 
 
@@ -675,7 +675,7 @@ def cmd_clean(a):
 def cmd_weekly_clean(a):
     """The janitor's weekly pass for this account (root runs it as us; plan on stdin, report on stdout)."""
     import sbweekly
-    json.dump(sbweekly.run_user(json.load(sys.stdin)), sys.stdout)
+    json.dump(sbweekly.run_user(stdin_json("_weekly-clean")), sys.stdout)
 
 
 # ---------- restore (archived projects) ----------
