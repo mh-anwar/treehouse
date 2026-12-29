@@ -107,8 +107,7 @@ class WitnessState:
         return json.loads(json.dumps(self.record))
 
     def renew(self, sender, epoch, boot_id, ack_token, now):
-        """Main renews its permit. Requires proof of previous reply (`ack_token`) unless `boot_id` changed
-        (a clean restart of the same main proves the old boot stopped and lets it recover first)."""
+        """A rebooted main must also answer a fresh challenge before it extends the permit."""
         r = self.record
         if not r:
             return False, {}, "witness not initialised"
@@ -116,8 +115,7 @@ class WitnessState:
             return False, self.public_view(), f"{r['main']} is main, not {sender}"
         if int(epoch) != int(r["epoch"]):
             return False, self.public_view(), f"stale epoch {epoch} (current {r['epoch']})"
-        same_boot = str(boot_id) == str(r.get("boot_id") or "")
-        if same_boot and str(ack_token or "") != str(r.get("reply_token") or ""):
+        if not r.get("reply_token") or ack_token != r["reply_token"]:
             # The last reply may have been lost. Echoing this new token proves the main machine hears replies again; until
             # then nothing counts as renewed (counter and last_seen stay).
             r["reply_token"] = _reply_token(r["epoch"], r["counter"], r["main"])

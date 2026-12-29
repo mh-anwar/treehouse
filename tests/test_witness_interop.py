@@ -119,6 +119,50 @@ class Machines(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no trusted"):
             self.sender("oakbox")("/view", {})
 
+    def test_signed_grant_is_good_only_for_its_request_sender_path_and_boot(self):
+        self.register()
+        send = self.sender("birchbox")
+        node = self.node("birchbox")
+        node.sync_view(send("/view", {}), 0)
+        original, replies = w.fetch, []
+
+        def remember(*args):
+            result = original(*args)
+            replies.append(result)
+            return result
+
+        with mock.patch.object(w, "fetch", side_effect=remember):
+            self.assertTrue(w.renew(node, send, lambda: 1)[1]["ok"])
+        grant = replies[-1]
+        binding = json.loads(grant["doc"])["binding"]
+        with mock.patch.object(w, "fetch", return_value=grant):
+            with self.assertRaisesRegex(ValueError, "does not match"):
+                send("/renew", {"epoch": 1, "boot_id": node.boot_id})
+            # Even a repeated request ID cannot bind another boot, sender or operation.
+            with mock.patch.object(w.secrets, "token_hex", return_value=binding["id"]):
+                for name, path, boot in [("birchbox", "/renew", "newboot"), ("oakbox", "/renew", node.boot_id),
+                                         ("birchbox", "/view", node.boot_id)]:
+                    with self.assertRaisesRegex(ValueError, "does not match"):
+                        self.sender(name)(path, {"epoch": 1, "boot_id": boot})
+
+    def test_wrong_endpoint_and_unbound_clients_cannot_mutate_authority(self):
+        self.register()
+        send = self.sender("birchbox")
+        sender = w.member_id(self.keys["birchbox"])
+        before = send("/view", {})
+        request = {"epoch": 1, "boot_id": "newboot"}
+        for extra in [{}, {"binding": {"sender": sender, "boot": "newboot", "path": "/view", "id": "a" * 64}}]:
+            doc = sbfed.wire(dict(request, **extra), self.path("birchbox"), namespace=w.NAMESPACE)
+            with self.assertRaises(urllib.error.HTTPError) as error:
+                w.fetch(self.url, "/renew", json.dumps({"sender": sender, **doc}).encode())
+            self.assertEqual(error.exception.code, 400)
+            error.exception.close()
+        self.assertEqual(send("/view", {}), before)
+        denied = send("/renew", request)
+        self.assertFalse(denied["ok"])
+        self.assertEqual(send("/view", {})["counter"], before["counter"])
+        self.assertTrue(send("/renew", dict(request, ack_token=denied["challenge"]))["ok"])
+
     def test_a_lost_reply_does_not_lock_the_main_machine_out(self):
         self.register()
         n, send = self.node("birchbox"), self.sender("birchbox")

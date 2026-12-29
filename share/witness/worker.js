@@ -244,6 +244,13 @@ export class SuccessorWitness {
     if (!req || typeof req !== "object" || Array.isArray(req)) {
       return new Response("bad request", { status: 400 });
     }
+    const binding = req.binding;
+    if (!binding || typeof binding.id !== "string" || !/^[a-f0-9]{64}$/.test(binding.id)
+        || typeof req.boot_id !== "string" || !req.boot_id || req.boot_id === "unknown" || req.boot_id.length > 128
+        || binding.boot !== req.boot_id || binding.sender !== sender || binding.path !== url.pathname) {
+      return new Response("missing or incorrect request binding", { status: 400 });
+    }
+    const reply = (body) => this._signReply({ ...body, binding });
     const requestedMs = Number(req.wait_s ?? 600) * 1000;
     if (!Number.isFinite(requestedMs)) return new Response("invalid wait", { status: 400 });
     const now = Date.now();
@@ -254,7 +261,7 @@ export class SuccessorWitness {
       }
       const { main, members, keys, boot_id } = req;
       if (!main || !Array.isArray(members) || !keys || typeof keys !== "object") {
-        return this._signReply({ ok: false, error: "invalid bootstrap payload" });
+        return reply({ ok: false, error: "invalid bootstrap payload" });
       }
       // Verify signature and generate reply token BEFORE entering the synchronous check-and-write critical section!
       const senderPub = keys[sender];
@@ -264,7 +271,7 @@ export class SuccessorWitness {
       const tok = await sha256Hex(`1:1:${main}:${crypto.randomUUID()}`);
       const commitNow = Date.now();
       // Atomic synchronous critical section (no awaits between _loadAuth and _saveAuth!)
-      if (this._loadAuth()) return this._signReply({ ok: false, error: "already initialised" });
+      if (this._loadAuth()) return reply({ ok: false, error: "already initialised" });
       for (const [m, pub] of Object.entries(keys)) {
         this.sql.exec("INSERT OR REPLACE INTO keys (name, pub_b64) VALUES (?, ?)", m, String(pub));
       }
@@ -274,7 +281,7 @@ export class SuccessorWitness {
         last_seen_ms: commitNow, restart_until_ms: 0, wait_ms: Math.max(WAIT_MS_DEFAULT, requestedMs),
       };
       this._saveAuth(auth);
-      return this._signReply({ ok: true, epoch: auth.epoch, main: auth.main, members: auth.members, counter: auth.counter, reply_token: tok });
+      return reply({ ok: true, epoch: auth.epoch, main: auth.main, members: auth.members, counter: auth.counter, reply_token: tok });
     }
 
     const pub = this._getKey(sender);
@@ -284,8 +291,8 @@ export class SuccessorWitness {
 
     if (url.pathname === "/view") {
       const auth = this._loadAuth();
-      if (!auth) return this._signReply({ ok: false, error: "not initialised" });
-      return this._signReply({ ok: true, epoch: auth.epoch, main: auth.main, counter: auth.counter,
+      if (!auth) return reply({ ok: false, error: "not initialised" });
+      return reply({ ok: true, epoch: auth.epoch, main: auth.main, counter: auth.counter,
         members: auth.members, wait_s: (auth.wait_ms || WAIT_MS_DEFAULT) / 1000 });
     }
 
@@ -294,17 +301,16 @@ export class SuccessorWitness {
       const nextTok = await sha256Hex(`renew:${sender}:${crypto.randomUUID()}`);
       const commitNow = Date.now();
       const auth = this._loadAuth();
-      if (!auth) return this._signReply({ ok: false, error: "not initialised" });
+      if (!auth) return reply({ ok: false, error: "not initialised" });
       if (sender !== auth.main || Number(req.epoch) !== auth.epoch) {
-        return this._signReply({ ok: false, error: "stale epoch or not main", epoch: auth.epoch, main: auth.main, counter: auth.counter, members: auth.members });
+        return reply({ ok: false, error: "stale epoch or not main", epoch: auth.epoch, main: auth.main, counter: auth.counter, members: auth.members });
       }
-      const sameBoot = String(req.boot_id || "") === String(auth.boot_id || "");
-      if (sameBoot && String(req.ack_token || "") !== String(auth.reply_token || "")) {
+      if (!auth.reply_token || req.ack_token !== auth.reply_token) {
         // The last reply may have been lost. Echoing this new token proves the main machine hears replies again; until
         // then the record doesn't count as renewed (counter and last_seen stay).
         auth.reply_token = nextTok;
         this._saveAuth(auth);
-        return this._signReply({ ok: false, error: "missing proof of previous reply", challenge: nextTok, epoch: auth.epoch, main: auth.main, counter: auth.counter, members: auth.members });
+        return reply({ ok: false, error: "missing proof of previous reply", challenge: nextTok, epoch: auth.epoch, main: auth.main, counter: auth.counter, members: auth.members });
       }
       auth.counter += 1;
       auth.boot_id = String(req.boot_id || "");
@@ -312,7 +318,7 @@ export class SuccessorWitness {
       auth.last_seen_ms = commitNow;
       auth.restart_until_ms = 0;
       this._saveAuth(auth);
-      return this._signReply({ ok: true, epoch: auth.epoch, main: auth.main, members: auth.members, counter: auth.counter, reply_token: auth.reply_token });
+      return reply({ ok: true, epoch: auth.epoch, main: auth.main, members: auth.members, counter: auth.counter, reply_token: auth.reply_token });
     }
 
     if (url.pathname === "/takeover") {
@@ -320,20 +326,20 @@ export class SuccessorWitness {
       const nextTok = await sha256Hex(`takeover:${sender}:${crypto.randomUUID()}`);
       const commitNow = Date.now();
       const auth = this._loadAuth();
-      if (!auth) return this._signReply({ ok: false, error: "not initialised" });
+      if (!auth) return reply({ ok: false, error: "not initialised" });
       const waitMs = Math.max(WAIT_MS_DEFAULT, auth.wait_ms || 0, requestedMs);
       if (!auth.members.includes(sender) || sender === auth.main) {
-        return this._signReply({ ok: false, error: "not eligible", epoch: auth.epoch, main: auth.main, counter: auth.counter, members: auth.members });
+        return reply({ ok: false, error: "not eligible", epoch: auth.epoch, main: auth.main, counter: auth.counter, members: auth.members });
       }
       if (Number(req.expected_epoch) !== auth.epoch || Number(req.expected_counter) !== auth.counter) {
-        return this._signReply({ ok: false, error: "CAS mismatch", epoch: auth.epoch, main: auth.main, counter: auth.counter, members: auth.members });
+        return reply({ ok: false, error: "CAS mismatch", epoch: auth.epoch, main: auth.main, counter: auth.counter, members: auth.members });
       }
       if (!Number.isFinite(req.observed_wait_s) || req.observed_wait_s * 1000 < waitMs) {
-        return this._signReply({ ok: false, error: "candidate wait too short", epoch: auth.epoch, main: auth.main, counter: auth.counter, members: auth.members });
+        return reply({ ok: false, error: "candidate wait too short", epoch: auth.epoch, main: auth.main, counter: auth.counter, members: auth.members });
       }
       const base = Math.max(auth.last_seen_ms, auth.restart_until_ms || 0);
       if (commitNow - base < waitMs) {
-        return this._signReply({ ok: false, error: "silence window not elapsed", epoch: auth.epoch, main: auth.main, counter: auth.counter, members: auth.members });
+        return reply({ ok: false, error: "silence window not elapsed", epoch: auth.epoch, main: auth.main, counter: auth.counter, members: auth.members });
       }
       auth.epoch += 1;
       auth.main = sender;
@@ -343,28 +349,28 @@ export class SuccessorWitness {
       auth.last_seen_ms = commitNow;
       auth.restart_until_ms = 0;
       this._saveAuth(auth);
-      return this._signReply({ ok: true, epoch: auth.epoch, main: auth.main, members: auth.members, counter: auth.counter, reply_token: auth.reply_token });
+      return reply({ ok: true, epoch: auth.epoch, main: auth.main, members: auth.members, counter: auth.counter, reply_token: auth.reply_token });
     }
 
     const auth = this._loadAuth();
-    if (!auth) return this._signReply({ ok: false, error: "not initialised" });
+    if (!auth) return reply({ ok: false, error: "not initialised" });
 
     if (url.pathname === "/restart") {
       if (sender !== auth.main || Number(req.epoch) !== auth.epoch) {
-        return this._signReply({ ok: false, error: "only current main may announce restart" });
+        return reply({ ok: false, error: "only current main may announce restart" });
       }
       const durMs = Math.max(0, Math.min(Number(req.duration_s || 0) * 1000, RESTART_MAX_MS));
       auth.restart_until_ms = Math.min(now + durMs, auth.last_seen_ms + RESTART_MAX_MS);
       this._saveAuth(auth);
-      return this._signReply({ ok: true, restart_until_ms: auth.restart_until_ms });
+      return reply({ ok: true, restart_until_ms: auth.restart_until_ms });
     }
 
     if (url.pathname === "/members") {
       if (sender !== auth.main || Number(req.epoch) !== auth.epoch) {
-        return this._signReply({ ok: false, error: "only current main may update members" });
+        return reply({ ok: false, error: "only current main may update members" });
       }
       const mems = [...new Set((req.members || []).map(String))].sort();
-      if (!mems.includes(auth.main)) return this._signReply({ ok: false, error: "main must stay in members" });
+      if (!mems.includes(auth.main)) return reply({ ok: false, error: "main must stay in members" });
       auth.members = mems;
       if ("wait_s" in req) auth.wait_ms = Math.max(WAIT_MS_DEFAULT, requestedMs);
       if (req.keys && typeof req.keys === "object") {
@@ -373,7 +379,7 @@ export class SuccessorWitness {
         }
       }
       this._saveAuth(auth);
-      return this._signReply({ ok: true, members: auth.members });
+      return reply({ ok: true, members: auth.members });
     }
 
     return new Response("not found", { status: 404 });

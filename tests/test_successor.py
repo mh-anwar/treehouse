@@ -148,12 +148,52 @@ class RoleServices(unittest.TestCase):
         with mock.patch.object(daemon.glob, "glob", return_value=["/home/ada/.config/systemd/user"]), \
                 mock.patch.object(sbfollow, "parse_follows_units", return_value={"demo": {"unit": "sb-demo.service"}}), \
                 mock.patch.object(daemon, "clear_lease"), \
+                mock.patch.object(daemon, "_bounded_users", side_effect=lambda _: daemon._user_follows_units()), \
                 mock.patch.object(daemon.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "inactive")) as run:
             daemon.stop_role_services()
             cmds = [c.args[0] for c in run.call_args_list]
             self.assertEqual(len(cmds), 2 * (len(daemon.MOVABLE_SYSTEM_UNITS) + 1))
             self.assertEqual([c[3] for c in cmds if "--machine=ada@.host" in c], ["--no-block", "show"])
             self.assertNotIn("sb-t3.service", str(cmds))
+
+    def test_system_jobs_go_first_and_failed_discovery_never_counts_as_a_fence(self):
+        daemon = self.daemon
+        calls = []
+
+        def run(cmd, **kw):
+            calls.append(cmd)
+            if cmd[-1] == "list-followers":
+                self.assertEqual(kw["timeout"], 10)
+                raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+            return subprocess.CompletedProcess(cmd, 0, "inactive")
+
+        with mock.patch.object(daemon, "clear_lease"), mock.patch.object(daemon.subprocess, "run", side_effect=run):
+            with self.assertRaisesRegex(SystemExit, "user services"):
+                daemon.stop_role_services()
+        self.assertEqual([c[-1] for c in calls], [*daemon.MOVABLE_SYSTEM_UNITS, "list-followers", *daemon.MOVABLE_SYSTEM_UNITS])
+        self.assertTrue(all("stop" in c for c in calls[:2]))
+        self.assertTrue(all("show" in c for c in calls[-2:]))
+
+    def test_many_unresponsive_managers_cannot_multiply_stop_budget(self):
+        daemon, now = self.daemon, [700.0]
+        daemon.boottime.side_effect = lambda: now[0]
+
+        def hung(cmd, **kwargs):
+            now[0] += kwargs["timeout"]
+            raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+        with mock.patch.object(daemon, "clear_lease"), mock.patch.object(daemon.subprocess, "run", side_effect=hung), \
+                mock.patch.object(daemon, "_bounded_users", return_value=[("ada", "sb-x.service")] * 500):
+            with self.assertRaisesRegex(SystemExit, "deadline"):
+                daemon.stop_role_services()
+        self.assertEqual(now[0], 700 + sbsuccessor.STOP_S)
+
+    def test_special_files_do_not_block_role_enumeration(self):
+        os.mkfifo(os.path.join(self.root, "sb-pipe.service"))
+        with open(os.path.join(self.root, "sb-real.service"), "w") as f:
+            f.write("# treehouse:follows-main=1\n")
+        os.symlink("sb-real.service", os.path.join(self.root, "sb-link.service"))
+        self.assertEqual(list(sbfollow.parse_follows_units(self.root)), ["real"])
 
     def test_independent_timer_keeps_existing_deadline_on_failure(self):
         daemon = self.daemon
@@ -178,8 +218,11 @@ class WitnessProtocol(unittest.TestCase):
         ok, rep, _ = ws.renew("birchbox", 1, "boot-1", refused["challenge"], 130.0)
         self.assertTrue(ok)
         self.assertNotEqual(rep["reply_token"], tok1)
-        # Clean reboot (new boot_id) -> succeeds without old RAM token (gives last main first chance!)
-        ok, rep2, _ = ws.renew("birchbox", 1, "boot-2", "", 160.0)
+        # A reboot needs a fresh challenge. Replaying an older boot cannot extend silence.
+        ok, refused, _ = ws.renew("birchbox", 1, "boot-2", "", 160.0)
+        self.assertFalse(ok)
+        self.assertEqual(ws.record["last_seen"], 130.0)
+        ok, rep2, _ = ws.renew("birchbox", 1, "boot-2", refused["challenge"], 161.0)
         self.assertTrue(ok)
         self.assertEqual(rep2["counter"], 3)
 
@@ -220,8 +263,12 @@ class WitnessProtocol(unittest.TestCase):
                 f.write(sbfed.signer_line("oakbox", fo.read()) + "\n")
             state_path = os.path.join(td, "state.json")
             ws = mod.WitnessServer(state_path, signers, "", now=100.0)
+            def wire(sender, path, payload, key, namespace):
+                binding = {"id": os.urandom(32).hex(), "sender": sender, "path": path, "boot": payload["boot_id"]}
+                return sbfed.wire(dict(payload, binding=binding), key, namespace=namespace)
+
             # Signed bootstrap
-            w1 = sbfed.wire({"main": "birchbox", "members": ["birchbox", "oakbox"], "boot_id": "b1"},
+            w1 = wire("birchbox", "/bootstrap", {"main": "birchbox", "members": ["birchbox", "oakbox"], "boot_id": "b1"},
                             k_birch, namespace=mod.NAMESPACE)
             code, res = ws.handle("/bootstrap", json.dumps({"sender": "birchbox", **w1}), now=100.0)
             self.assertEqual(code, 200)
@@ -234,13 +281,13 @@ class WitnessProtocol(unittest.TestCase):
             self.assertEqual(code, 200)
             self.assertEqual(json.loads(hres["doc"]), {"ok": True, "ready": True})     # public: no machine in it
             # Caller cannot bypass wait_s by sending wait_s=0.001
-            w_fast = sbfed.wire({"expected_epoch": 1, "expected_counter": 1, "boot_id": "o1",
+            w_fast = wire("oakbox", "/takeover", {"expected_epoch": 1, "expected_counter": 1, "boot_id": "o1",
                                  "observed_wait_s": 10, "wait_s": 0.001}, k_oak, namespace=mod.NAMESPACE)
             code, fres = ws.handle("/takeover", json.dumps({"sender": "oakbox", **w_fast}), now=120.0)
             self.assertEqual(code, 200)
             self.assertFalse(json.loads(fres["doc"])["ok"])
             # Takeover after 600s succeeds
-            w2 = sbfed.wire({"expected_epoch": 1, "expected_counter": 1, "boot_id": "o1", "observed_wait_s": 600},
+            w2 = wire("oakbox", "/takeover", {"expected_epoch": 1, "expected_counter": 1, "boot_id": "o1", "observed_wait_s": 600},
                             k_oak, namespace=mod.NAMESPACE)
             code, tres = ws.handle("/takeover", json.dumps({"sender": "oakbox", **w2}), now=710.0)
             self.assertEqual(code, 200)

@@ -90,8 +90,19 @@ def fetch(url, path, data=None, headers=None, timeout=10):
 
 
 def post(url, path, sender, payload, key_path, timeout=10, signers=None, headers=None):
-    body = json.dumps({"sender": sender, **sbfed.wire(payload, key_path, namespace=NAMESPACE)}).encode()
-    return decode(fetch(url, path, body, headers, timeout), signers)
+    boot = payload.get("boot_id")
+    if boot is None:
+        with open("/proc/sys/kernel/random/boot_id") as f:
+            boot = f.read().strip()
+    if not isinstance(boot, str) or not boot or boot == "unknown":
+        raise ValueError("No boot identity for this witness request")
+    binding = {"id": secrets.token_hex(32), "boot": boot, "path": path, "sender": sender}
+    request = dict(payload, boot_id=boot, binding=binding)
+    body = json.dumps({"sender": sender, **sbfed.wire(request, key_path, namespace=NAMESPACE)}).encode()
+    reply = decode(fetch(url, path, body, headers, timeout), signers)
+    if not isinstance(reply, dict) or reply.pop("binding", None) != binding:
+        raise ValueError("Witness reply does not match this request and boot")
+    return reply
 
 
 def renew(node, send, clock):

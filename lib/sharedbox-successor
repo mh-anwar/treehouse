@@ -117,6 +117,8 @@ def _user_follows_units():
         user = os.path.basename(os.path.dirname(os.path.dirname(os.path.dirname(udir))))
         for svc in sbfollow.parse_follows_units(udir).values():
             out.append((user, svc["unit"]))
+            if len(out) > 4096:
+                raise ValueError("Too many user services for one fence")
     return out
 
 
@@ -155,43 +157,72 @@ def arm_fence_timer(until_boottime_s):
 
 def cmd_fence(a):
     """Stop role services together. A later permit supersedes an older timer. Never stop local T3."""
-    with sb.file_lock(sbsuccessor.LEASE_RUN + ".lock", wait=sbsuccessor.STOP_S):
+    deadline = boottime() + sbsuccessor.STOP_S
+    with sb.file_lock(sbsuccessor.LEASE_RUN + ".lock", wait=min(5, sbsuccessor.STOP_S)):
         if getattr(a, "expired", False):
             cfg = sb.load_config()
             if str(cfg.get("SUCCESSOR_MODE") or "off").strip().lower() != "active" or sbfed.role(cfg) == "primary":
                 return
-        stop_role_services()
+        stop_role_services(deadline)
 
 
-def stop_role_services():
-    """All stop requests and checks share the same deadline, including user services."""
-    deadline = boottime() + sbsuccessor.STOP_S
-    clear_lease()
+def _bounded_users(deadline):
+    """Isolate slow or inaccessible home filesystems from the system-service stop path."""
+    remaining = min(10, deadline - boottime())
+    if remaining <= 0:
+        raise TimeoutError("no time for user services")
+    result = subprocess.run([sys.executable, "-I", os.path.realpath(__file__), "list-followers"],
+                            capture_output=True, check=True, timeout=remaining)
+    users = json.loads(result.stdout)
+    if not isinstance(users, list) or not all(isinstance(row, list) and len(row) == 2 and
+                                             all(isinstance(s, str) for s in row) for row in users):
+        raise ValueError("bad user service inventory")
+    return users
+
+
+def stop_role_services(deadline=None):
+    """All stop requests, discovery and checks share one absolute deadline."""
+    if deadline is None:
+        deadline = boottime() + sbsuccessor.STOP_S
+    failure = ""
+    try:
+        clear_lease()
+    except OSError:
+        failure = "could not revoke the local permit"
     targets = [(["systemctl"], u) for u in MOVABLE_SYSTEM_UNITS]
-    targets += [(["systemctl", f"--machine={user}@.host", "--user"], u) for user, u in _user_follows_units()]
 
     def call(cmd):
+        remaining = deadline - boottime()
+        if remaining <= 0:
+            raise SystemExit("successor fence: stop deadline reached")
         try:
-            return subprocess.run(cmd, capture_output=True, text=True, timeout=max(0.1, min(5, deadline - boottime())))
+            return subprocess.run(cmd, capture_output=True, text=True, timeout=min(5, remaining))
         except (OSError, subprocess.TimeoutExpired):
             return None
 
+    # Send both stop jobs before even looking at a user-controlled folder.
     for manager, unit in targets:
         call([*manager, "--no-block", "stop", "--", unit])
-    while targets and boottime() < deadline:
+    try:
+        users = _bounded_users(deadline)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        failure = "could not verify the list of user services"
+        users = []
+    for user, unit in users:
+        manager = ["systemctl", f"--machine={user}@.host", "--user"]
+        call([*manager, "--no-block", "stop", "--", unit])
+        targets.append((manager, unit))
+    while targets:
         pending = []
         for manager, unit in targets:
-            if boottime() >= deadline:
-                raise SystemExit("successor fence: stop deadline reached")
             result = call([*manager, "show", "-p", "ActiveState", "--value", "--", unit])
             if not result or result.returncode or result.stdout.strip() not in ("inactive", "failed"):
                 pending.append((manager, unit))
-        if not pending:
-            return
         targets = pending
-        time.sleep(1)
-    # Unknown state counts as a failure. The daemon must not resume as if the fence had succeeded.
-    raise SystemExit("successor fence: could not verify all role services stopped within the deadline")
+        if targets:
+            time.sleep(max(0, min(1, deadline - boottime())))
+    if failure:
+        raise SystemExit("successor fence: " + failure)
 
 
 def _promote_movable_services():
@@ -380,6 +411,7 @@ def main():
     fence = sub.add_parser("fence")
     fence.add_argument("--expired", action="store_true")
     fence.set_defaults(fn=cmd_fence)
+    sub.add_parser("list-followers").set_defaults(fn=lambda a: print(json.dumps(_user_follows_units())))
     sub.add_parser("probe-write").set_defaults(fn=lambda a: sys.exit(0 if probe_control_write() else 1))
     sub.add_parser("status").set_defaults(fn=lambda a: print(json.dumps({
         "lease": sb.read_json(sbsuccessor.LEASE_RUN, None),
