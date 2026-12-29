@@ -101,7 +101,11 @@ def my_turn():
         import sbcheckq
     except ImportError:
         return
-    sbcheckq.wait_turn(os.getpid())
+    second = os.environ.pop("TREEHOUSE_TURN_AGAIN", "")
+    if sbcheckq.wait_turn(os.getpid()) == "unlisted" and not second:
+        # a queue that was started again while this waited never saw it start: start once more, so it counts this job too
+        os.environ["TREEHOUSE_TURN_AGAIN"] = "1"
+        os.execv(os.path.realpath(__file__), [os.path.realpath(__file__), *sys.argv[1:]])
 
 
 def main(argv):

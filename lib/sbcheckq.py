@@ -514,7 +514,7 @@ TURN_STALE = 30       # the queue writes its state at least every 5 s; one this 
 def wait_turn(pid, read=read_state, status=read_status, pause=None, clock=None):
     """Return once the queue has let `pid` (this process) run. The queue pauses a check a moment after it started, and on a
     busy machine later than that: what the check has started by then would run on. "run": it may. "none": no queue here.
-    "unlisted": the queue wrote its state three times since and doesn't know this process, so it won't pause it."""
+    "unlisted": the queue wrote its state three times since and doesn't know this process: it was started after it."""
     import time
     pause, clock = pause or time.sleep, clock or time.time
     family, looks, seen, born = None, 0, set(), int(clock())
