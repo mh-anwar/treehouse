@@ -22,6 +22,7 @@ Stdlib only; no I/O except the small /proc readers at the bottom, which take the
 
 import os
 import re
+import sys
 
 # argv[0] basenames that run scripts: the script decides what it is
 SCRIPT_RUNNERS = re.compile(r"^(node|nodejs|node\d+|bun|deno)$")
@@ -92,7 +93,10 @@ def classify(argv, env=None, pid=None):
     if mark == "off":
         return None
     if mark == "job" or (pid and mark == f"job:{pid}"):
-        return "heavy " + os.path.basename(argv[0]) if argv else "heavy"
+        if argv and os.path.basename(argv[0]) == "systemd-run":
+            return None     # it holds a connection to systemd that a pause would break; what it becomes is the check
+        cmd = argv[argv.index("heavy") + 1:] if "heavy" in argv else []   # bin/sharedbox-heavy: ... heavy CMD ARGS
+        return "heavy " + os.path.basename((cmd or argv)[0]) if argv else "heavy"
     if not argv:
         return None
     exe = os.path.basename(argv[0])
@@ -504,6 +508,39 @@ def read_state(path=STATE):
         return None
 
 
+TURN_STALE = 30       # the queue writes its state at least every 5 s; one this old has no queue behind it
+
+
+def wait_turn(pid, read=read_state, status=read_status, pause=None, clock=None):
+    """Return once the queue has let `pid` (this process) run. The queue pauses a check a moment after it started, and on a
+    busy machine later than that: what the check has started by then would run on. "run": it may. "none": no queue here.
+    "unlisted": the queue wrote its state three times since and doesn't know this process: it was started after it."""
+    import time
+    pause, clock = pause or time.sleep, clock or time.time
+    family, looks, seen, born = None, 0, set(), int(clock())
+    while True:
+        snap = read() or {}
+        if not snap.get("slots") or clock() - (snap.get("ts") or 0) > TURN_STALE:
+            return "none"
+        running, waiting = ({r.get("pid") for r in snap.get(k) or [] if isinstance(r, dict)} for k in ("running", "waiting"))
+        if pid in running:
+            return "run"
+        if family is None:      # part of a check that already runs: the queue never lists it by itself
+            family, p = set(), pid
+            while len(family) < 32 and (p := (status(p) or {}).get("ppid", 0)) > 1:
+                family.add(p)
+        if family & running:
+            return "run"
+        if pid in waiting:
+            seen.clear()        # in line, also when something else continued it
+        elif snap["ts"] > born:
+            seen.add(snap["ts"])
+            if len(seen) > 2:
+                return "unlisted"
+        looks += 1
+        pause(0.01 if looks < 100 else 0.2)
+
+
 def main(argv):
     """`sbcheckq.py kind CMD...` prints pure|test|none; `sbcheckq.py full` exits 0 when this machine's queue is
     full or the machine is overloaded (for bin/sharedbox-heavy)."""
@@ -518,5 +555,4 @@ def main(argv):
 
 
 if __name__ == "__main__":
-    import sys
     sys.exit(main(sys.argv[1:]))

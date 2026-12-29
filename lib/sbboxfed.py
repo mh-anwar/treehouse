@@ -274,8 +274,8 @@ def portal_peer_login(key, check=False, box=None):
                             f"Couldn't verify the sign-in. Try again: box login {key} --check --on {peer}")
             if r["state"] == "rejected":
                 fed_peer_note(peer, key, False)
-        elif not check:
-            row["error"] = str(r.get("error") or "no answer")[:200]
+        elif not check or r.get("state") == "other-copy":
+            row["error"] = str(r.get("error") or "no answer")[:400].replace("--fix (", f"--fix --on {peer} (")
         out.append(row)
     return {"ok": True, "boxes": out}
 

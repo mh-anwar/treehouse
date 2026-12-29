@@ -103,11 +103,12 @@ def _answer(out):
     return d if isinstance(d, dict) else {}
 
 
-def claude_token_dead(token):
+def claude_token_dead(token, exe="claude"):
+    """exe: the machine's own Claude Code, which reads the token itself."""
     # `claude auth status` calls any token signed in without trying it, so this is one very short real question
-    out = _ask(["claude", "-p", "Say ok", "--model", "haiku", "--no-session-persistence", "--strict-mcp-config",
+    out = _ask([exe, "-p", "Say ok", "--model", "haiku", "--no-session-persistence", "--strict-mcp-config",
                 "--setting-sources=", "--tools=", "--output-format", "json"],
-               drop=("CLAUDE", "ANTHROPIC"), CLAUDE_CODE_OAUTH_TOKEN=token)
+               drop=("CLAUDE", "ANTHROPIC"), **({"CLAUDE_CODE_OAUTH_TOKEN": token} if exe == "claude" else {}))
     if out and out[0] and re.search(r"(?im)^\s*not logged in\b", out[1] + "\n" + out[2]):
         return True
     d = _answer(out)
@@ -183,6 +184,57 @@ def gh_dead():
     return "HTTP 401" in said or "not logged in" in said
 
 
+CLAUDE_SHIM = "/usr/local/bin/claude"     # the machine's Claude Code: it hands over the shared token (lib/sharedbox-tools)
+CLAUDE_FIRST = os.path.join(HOME, ".local", "bin", "claude")     # what an account's PATH finds before it
+
+
+def claude_other_copy():
+    """The account's own copy of Claude Code, when it runs instead of the machine's and has no sign-in: it doesn't know the
+    shared token, so it says "Not logged in" while the token works. "" otherwise."""
+    if not nonempty(CLAUDE_TOKEN) or not os.access(CLAUDE_FIRST, os.X_OK) or not os.path.exists(CLAUDE_SHIM) \
+            or os.path.realpath(CLAUDE_FIRST) == os.path.realpath(CLAUDE_SHIM):
+        return ""
+    own = sb.read_json(os.path.join(HOME, ".claude", ".credentials.json"), {}) or {}
+    own = own.get("claudeAiOauth") if isinstance(own, dict) else None
+    if isinstance(own, dict) and (own.get("accessToken") or own.get("refreshToken")):
+        return ""
+    return CLAUDE_FIRST
+
+
+def claude_use_machines():
+    """`box login claude --fix`: put the machine's Claude Code in the place of the account's own copy. Only on request, and only
+    after the machine's one really answered with the shared token. What was there is kept beside it."""
+    os.makedirs(os.path.join(HOME, ".sharedbox"), exist_ok=True)
+    with sb.file_lock(os.path.join(HOME, ".sharedbox", "claude-fix.lock")):
+        if not claude_other_copy():
+            return {"ok": True, "message": "Nothing to do: `claude` here isn't a copy without a sign-in."}
+        version = file_version(CLAUDE_TOKEN)
+        works = ask_tool("claude")      # asks through the machine's copy while another one is in front of it
+        if works is not True:
+            return {"ok": False, "error": "The machine's own Claude Code " + ("didn't answer, so nothing was changed. Try again "
+                    "later." if works is None else "was refused with the shared sign-in, so nothing was changed. Sign in again: "
+                    "box login claude")}
+        other = claude_other_copy()
+        if not other or file_version(CLAUDE_TOKEN) != version:
+            return {"ok": False, "error": "The sign-in changed meanwhile, so nothing was replaced. Try again."}
+        kept = tempfile.mkdtemp(prefix="claude.before-treehouse-", dir=os.path.dirname(other))     # a new folder never holds an older one
+        moved = os.path.join(kept, "claude")
+        try:
+            os.rename(other, moved)
+            try:
+                os.symlink(CLAUDE_SHIM, other)
+            except OSError:
+                if not os.path.lexists(other):
+                    os.rename(moved, other)
+                raise
+        except OSError as ex:
+            if not os.path.lexists(moved):
+                os.rmdir(kept)
+            return {"ok": False, "error": f"Couldn't replace {other.replace(HOME, '~', 1)}: {ex.strerror}."}
+    return {"ok": True, "message": f"`claude` here starts the machine's copy now, which uses the shared sign-in. The one before "
+                                   f"is kept: {moved.replace(HOME, '~', 1)}"}
+
+
 def sign_in_path(key):
     if key == "claude":
         return CLAUDE_TOKEN if nonempty(CLAUDE_TOKEN) else os.path.join(HOME, ".claude", ".credentials.json")
@@ -199,7 +251,8 @@ def sign_in_state(key):
         return "rejected"
     seen = sb.read_json(SIGNED_OUT, {}) or {}
     check = (seen.get("verified") or {}).get(path) or {}
-    if check.get("version") == version and 0 <= time.time() - check.get("at", 0) < 600:
+    if check.get("version") == version and 0 <= time.time() - check.get("at", 0) < 600 \
+            and not (key == "claude" and claude_other_copy()):
         return "verified"
     return "saved"
 
@@ -216,7 +269,8 @@ def ask_tool(key):
         with sb.file_lock(SIGNED_OUT + ".lock", wait=0):
             if key == "claude" and path == CLAUDE_TOKEN:
                 token = account_read(key)
-                gone = claude_token_dead(token) if token else True
+                # a copy that doesn't use the token doesn't get to judge it either
+                gone = claude_token_dead(token, CLAUDE_SHIM if claude_other_copy() else "claude") if token else True
             else:
                 gone = {"claude": claude_login_dead, "codex": codex_dead, "gh": gh_dead}[key]()
             if path != sign_in_path(key) or file_version(path) != version:
@@ -875,6 +929,10 @@ def portal_login_wait(key, seconds):
             return {"ok": False, "state": "rejected", "error": f"{label} rejected the saved sign-in. Sign in again: box login {key}"}
         if result is None:
             return {"ok": False, "state": "unverified", "error": f"Couldn't verify the saved {label} sign-in. Try again: box login {key} --check"}
+        if key == "claude" and claude_other_copy():
+            return {"ok": False, "state": "other-copy", "error": "The shared Claude sign-in works, but `claude` here starts "
+                    f"another copy of Claude Code ({CLAUDE_FIRST.replace(HOME, '~', 1)}) that doesn't use it. To start the "
+                    "machine's own instead: box login claude --fix (the other copy is kept)"}
         return {"ok": True, "done": True}
     deadline = time.time() + seconds
     while time.time() < deadline:

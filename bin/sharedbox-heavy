@@ -38,6 +38,8 @@ if [ -z "${TREEHOUSE_HEAVY_PLAIN:-}" ] && TREEHOUSE_CHECKQ=off systemd-run --use
   # without --expand-environment=no it would replace ${x} and $$ in CMD itself, mostly by nothing
   # sharedbox-heavy-run stays behind CMD and says so when the job was stopped for its memory
   RUN=(); [ -x "$LIB/sharedbox-heavy-run" ] && RUN=("$LIB/sharedbox-heavy-run" "$MEM")
+  # systemd-run becomes RUN (or bash), still with this process's number: that is where the queue pauses the job. Never
+  # systemd-run itself: paused with its connection to systemd open, it came back to a closed one ("Transport endpoint is not connected")
   exec systemd-run --user --scope --quiet --collect --expand-environment=no --slice=heavy.slice -p MemoryMax="$MEM" -p CPUWeight="$W" \
      -- "${RUN[@]}" /bin/bash -c 'echo 900 > /proc/self/oom_score_adj 2>/dev/null; exec "$@"' heavy "$@"
 fi

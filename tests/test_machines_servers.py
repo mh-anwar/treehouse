@@ -4,14 +4,19 @@ rules that follow sudo, and the wired-port netplan file. Stdlib only, no root, n
 
 import argparse
 import base64
+import contextlib
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -163,6 +168,156 @@ class ServeMeta(unittest.TestCase):
             box.cmd_serve(a)
         self.assertNotIn("--about \"one plain", str(cm.exception))
         self.assertIn("--safe-to-stop", str(cm.exception))
+
+    def test_adding_a_running_server_again_follows_the_new_command(self):
+        """`enable --now` leaves a running server as it is, so it said "started" and the old command went on."""
+        units, did, state, fail, taken, ranged = tempfile.mkdtemp(dir=TMP), [], ["inactive"], [], [False], [None]
+
+        def sctl(*args, capture=False):
+            if args[0] == "is-active":
+                return subprocess.CompletedProcess(args, 0, state[0] + "\n", "")
+            if args[0] in ("enable", "restart"):
+                did.append(" ".join(x for x in args if not x.endswith(".service")))
+                if fail:
+                    return subprocess.CompletedProcess(args, 1, "", "no")
+                state[0] = "active"
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        def add(*cmd, about="Site", port="42005", ok=True):
+            did.clear()
+            out = io.StringIO()
+            a = argparse.Namespace(action="add", name="web", port=None, follow=False,
+                                   cmd=["--about", about, "--important", *(["--port", port] if port else []), "--", *cmd])
+            with mock.patch.object(box, "UNIT_DIR", units), mock.patch.object(box, "sctl", sctl), \
+                    mock.patch.object(box, "serve_workdir", lambda cwd, c: (TMP, "")), mock.patch.object(box, "ports", lambda: ranged[0]), \
+                    mock.patch.object(box, "port_in_use", lambda p: taken[0] and p == 42005), \
+                    mock.patch.object(box.shutil, "which", lambda c, **k: "/bin/" + c), contextlib.redirect_stderr(io.StringIO()), \
+                    contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as cm:
+                box.cmd_serve(a)
+            self.assertEqual(not cm.exception.code, ok, cm.exception.code)
+            return out.getvalue()
+        def forget():
+            shutil.rmtree(os.path.dirname(box.applied_path("x")), ignore_errors=True)
+        forget()
+        self.addCleanup(forget)
+        self.assertIn("started web on port 42005", add("sh", "-c", "one $PORT"))
+        self.assertEqual(did, ["enable --now"])
+        said = add("node", "two.js", port=None)       # keeps its port without being told, whatever the command says
+        self.assertIn("restarted web with its new settings on port 42005", said)
+        self.assertEqual(did, ["enable", "restart"])
+        said = add("node", "two.js", about="Another sentence")
+        self.assertIn("wasn't restarted", said)
+        self.assertEqual(did, ["enable --now"])
+        self.assertIn("Another sentence", read(os.path.join(units, "sb-web.service")))
+        fail.append(1)                                # saved, but the old command went on: a retry has to restart it
+        add("node", "three.js", ok=False)
+        fail.clear()
+        self.assertIn("restarted", add("node", "three.js"))
+        forget()                                      # started before treehouse kept a note
+        self.assertIn("restarted", add("node", "three.js"))
+        state[0] = "failed"
+        self.assertIn("started web on port 42005", add("node", "four.js", port=None))
+        state[0], taken[0] = "failed", True           # its port went to something else meanwhile
+        with self.assertRaises(AssertionError):
+            add("node", "four.js", port=None)
+        ranged[0] = (42000, 42010)
+        self.assertIn("on port 42001", add("node", "four.js", port=None))
+        before, state[0], ranged[0] = read(os.path.join(units, "sb-web.service")), "failed", (42004, 42006)
+        with mock.patch.object(box, "portal_unit_port", lambda n: "42005"), self.assertRaisesRegex(AssertionError, "Every port"):
+            add("node", "five.js", port=None)
+        self.assertEqual(read(os.path.join(units, "sb-web.service")), before)
+
+    def test_two_changes_to_one_server_wait_for_each_other(self):
+        order, inside = [], threading.Event()
+
+        def slow(a):
+            order.append("in " + a.cmd)
+            inside.set()
+            time.sleep(0.2)
+            order.append("out " + a.cmd)
+        with mock.patch.object(box, "_cmd_serve", slow):
+            ts = [threading.Thread(target=box.cmd_serve, args=(argparse.Namespace(name="web", action="add", cmd=c),)) for c in "ab"]
+            ts[0].start()
+            inside.wait(10)
+            ts[1].start()
+            for t in ts:
+                t.join(20)
+        self.assertEqual(order, ["in a", "out a", "in b", "out b"])
+
+    def test_a_server_that_changes_itself_while_it_stops_gets_an_answer(self):
+        """The restart waits for the server, and the server's own `box serve describe` waited for the restart."""
+        units = tempfile.mkdtemp(dir=TMP)
+        with open(os.path.join(units, "sb-web.service"), "w") as f:
+            f.write(box.serve_unit_text("web", TMP, None, ["/bin/true"], {"about": "Site"}))
+        said = []
+
+        def other():
+            a = argparse.Namespace(action="describe", name="web", cmd=["--about", "Me"])
+            for call in (lambda: box.cmd_serve(a), lambda: box.portal_serve_set("web", "keep", "on")):
+                try:
+                    said.append(call())
+                except SystemExit as ex:
+                    said.append(str(ex))
+        with mock.patch.object(box, "SERVER_WAIT", 0.1), mock.patch.object(box, "UNIT_DIR", units), box.server_lock("sb-web.service"):
+            t = threading.Thread(target=other)
+            t.start()
+            t.join(30)
+        self.assertIn("still under way", said[0])
+        self.assertIn("still under way", said[1]["error"])
+
+    def test_a_stop_from_the_page_sees_keep_running_that_was_just_set(self):
+        did, keep = [], [False]
+        item = {"key": "u:sb-web.service", "name": "web", "stop": "server", "unit": "sb-web.service", "keep": False}
+
+        def stop(force=False):
+            return box.portal_running_stop(item["key"], force)
+        with mock.patch.object(box.sbrunning, "running", lambda *a: []), mock.patch.object(box.sbrunning, "with_meta", lambda *a: []), \
+                mock.patch.object(box.sbrunning, "find", lambda *a: item), mock.patch.object(box, "serve_meta", lambda n: {"keep": keep[0]}), \
+                mock.patch.object(box, "_serve_op", lambda op, u: did.append(op) or subprocess.CompletedProcess([], 0, "", "")):
+            said = []
+            t = threading.Thread(target=lambda: said.append(stop()))
+            with box.server_lock("sb-web.service"):
+                t.start()
+                t.join(0.3)
+                keep[0] = True          # `box serve add --keep-running` ends, and the stop gets its turn
+            t.join(30)
+            self.assertIn("marked keep running", said[0]["error"])
+            self.assertEqual(did, [])
+            self.assertTrue(stop(force=True)["ok"])
+            keep[0] = False
+            self.assertTrue(stop()["ok"])
+        self.assertEqual(did, ["stop", "stop"])
+
+    def test_the_dashboard_reads_and_writes_a_server_in_one_step(self):
+        """A pause for hackathons, chosen on the page, undid a keep running that came between."""
+        units, inside, go = tempfile.mkdtemp(dir=TMP), threading.Event(), threading.Event()
+        path = os.path.join(units, "sb-web.service")
+        with open(path, "w") as f:
+            f.write(box.serve_unit_text("web", TMP, None, ["/bin/true"], {"about": "Site"}))
+        real = box.serve_meta
+
+        def slow(name):
+            m = real(name)
+            if threading.current_thread() is page:
+                inside.set()
+                go.wait(5)
+            return m
+        with mock.patch.object(box, "UNIT_DIR", units), mock.patch.object(box, "sctl", lambda *a, **k: subprocess.CompletedProcess(a, 0, "", "")), \
+                mock.patch.object(box, "serve_meta", slow), \
+                mock.patch.object(box.sbrunning, "server_meta", lambda home, n: sbrunning.parse_unit_meta(read(path))), \
+                contextlib.redirect_stdout(io.StringIO()):
+            page = threading.Thread(target=box.portal_serve_set, args=("web", "hackathon", "pause"))
+            page.start()
+            inside.wait(10)
+            cli = threading.Thread(target=box.cmd_serve, args=(argparse.Namespace(name="web", action="keep", cmd=["on"]),))
+            cli.start()
+            cli.join(0.3)
+            go.set()
+            for t in (page, cli):
+                t.join(30)
+        meta = sbrunning.parse_unit_meta(read(path))
+        self.assertTrue(meta.get("keep"), meta)
+        self.assertNotEqual(meta.get("hackathon"), "pause")
 
     def test_running_items_get_their_description(self):
         d = os.path.join(TMP, "h1", ".config", "systemd", "user")

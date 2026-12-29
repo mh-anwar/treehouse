@@ -354,6 +354,8 @@ def build_parser():
     x.add_argument("key", nargs="?", choices=LOGIN_KEYS)
     x.add_argument("--code", action="store_true", help="send the code the sign-in page showed (read from stdin)")
     x.add_argument("--check", action="store_true", help="has it finished?")
+    x.add_argument("--fix", action="store_true", help="claude: when `claude` starts a copy that doesn't use the shared sign-in, "
+                                                      "start the machine's own instead (also with --on MACHINE)")
     x.add_argument("--console", action="store_true", help="claude: an Anthropic Console (API billing) account")
     x.add_argument("--other-boxes", action="store_true", help="codex/t3connect: log in on your other machines too")
     x.add_argument("--on", metavar="MACHINE", help="claude/codex/antigravity: start or check sign-in there, "

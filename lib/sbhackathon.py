@@ -6,8 +6,8 @@ How it works:
 - probe() below runs on every machine as this same person. Here it's called directly; on the others this file's own
   source is sent over SSH to `python3 -` (stdlib only, no treehouse imports needed), so the check works against any
   treehouse version there, including ones that predate this command.
-- Everything a probe asks the machine goes through the person's own tools: `box login --json` (sign-ins: whether
-  credential files exist, never their contents), /proc (is `t3 serve` running), systemd --user (T3's units), T3's
+- Everything a probe asks the machine goes through the person's own tools: `box login --json` (which sign-ins
+  are saved, never their contents) and `box login KEY --check` (whether Claude's and Codex's really work), /proc (is `t3 serve` running), systemd --user (T3's units), T3's
   own database read-only (which folders are projects), plain ssh with BatchMode (no prompts).
 - assess() turns the probes into problems, each with either a safe automatic fix (`--fix` runs it) or the exact
   one-line command an agent should run next. AI sign-ins are shared only within the groups the user set up
@@ -122,7 +122,16 @@ def probe(req):
         v = logins.get(k)
         out["signins"][k] = bool(v.get("ok")) if isinstance(v, dict) else None
         if k in ("claude", "codex") and out["signins"][k] and v.get("verified") is not True:
-            out["unverified"].append(k)
+            # an earlier answer counts for 10 minutes only, so ask now. One after the other: they share a lock
+            if "verified" not in v:     # an older treehouse says "done" for any saved sign-in, without asking the provider
+                out["old_check"] = True
+                out["unverified"].append(k)
+                continue
+            said = _last_json(_run(["box", "login", k, "--check", "--json"], 40)[1])
+            if said.get("state") == "rejected":
+                out["signins"][k] = False
+            elif said.get("done") is not True:
+                out["unverified"].append(k)
     sock, svc = _unit_exists("sb-t3.socket"), _unit_exists("t3code.service")
     out["t3_kind"] = "socket" if sock else "service" if svc else ""
     if _t3_serving(os.getuid()):
@@ -273,7 +282,10 @@ def assess(res, me, boxes, repos, envs, chosen=(), named_repo=""):
                     missing.append(k)
             unverified = p.get("unverified") or []
             for k in SIGNINS:
-                if k in unverified:
+                if k in unverified and p.get("old_check"):
+                    prob(f"{k} sign-in can't be checked by the older treehouse there", None,
+                         "box friends update" + ("" if here else f" (on {n})"))
+                elif k in unverified:
                     prob(f"{k} sign-in not verified", None, f"box login {k} --check" + ("" if here else f" --on {n}"))
             signed = [k for k in SIGNINS if (p.get("signins") or {}).get(k) and k not in unverified]
             if signed:
