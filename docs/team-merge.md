@@ -15,7 +15,11 @@ is [team-work.md](team-work.md); the code is `lib/sbteammerge.py`, and `lib/sbte
 | `box team merge status` | The queue, who is merging now, and what it saved | No |
 
 All take `--json`. `--repo` names another repository than the team's (an address, or a folder whose `origin` it is), `--target`
-another branch than the main one, `--budget` how many test runs one command may use.
+another branch than the main one, `--budget` how many batches one command may test, the parts of a failed one included.
+
+Every command starts from the remote and the board as they are, and `land` runs everything a batch needs right then, also when `check`
+has just done so. When anything moves meanwhile, it starts over. No good result is kept, only failures and pushes: a kept result needs a
+rule for every way it can grow old, and one missing rule lands something nobody checked. That costs runs, and is easy to get right.
 
 ## Turning it on
 
@@ -28,7 +32,6 @@ targets = ["main"]             # the branches changes may land on
 required = ["suite"]           # every candidate runs these, always
 first = ["types"]              # quick ones that run before the others
 shared = ["lib/common/**"]     # a change here is checked widely
-toolchain = [["node", "--version"]]
 
 [checks.suite]
 run = ["python3", "-m", "unittest", "discover", "-s", "tests"]
@@ -50,7 +53,7 @@ dir = "ui"
 "docs/**" = []                 # nothing beyond the required ones
 ```
 
-Also possible: `wide` (what "checked widely" runs; default: every check), `batch` (default 16), `budget` (default 12 test runs),
+Also possible: `wide` (what "checked widely" runs; default: every check), `batch` (default 16), `budget` (default 12),
 `flaky` (`"hold"` or `"allow"`).
 
 - The file is read from the commit the target is at, never from the change. A change to it is checked by the old one, widely.
@@ -63,10 +66,10 @@ Also possible: `wide` (what "checked widely" runs; default: every check), `batch
 
 The paths come from the difference itself; a rename counts as the old and the new path. Everything in `wide` runs as well when a path has
 no pattern, or is a lock file, build configuration, a shared path, a symbolic link, a submodule or the list of checks; when a task
-changes a file it didn't announce or provides an interface to others; and when a chosen check found no tests.
+changes a file it didn't announce or provides an interface to others.
 
 A check passes when its runner says so and its output shows that at least one test passed. Skipped tests don't count, and "no tests
-found" is never a pass, whatever the exit code. `go test` shows its tests only with `-v`. A runner whose output shows nothing (a quiet
+found" is never a pass, whatever the exit code: a path that needs a check without tests is for the project to put right. `go test` shows its tests only with `-v`. A runner whose output shows nothing (a quiet
 mode, a custom reporter) doesn't pass, and one that names a failure never does, whatever its exit code; when its exit code is enough for the project, the file says so with `runner = "exit-code"`.
 
 Checks run on this machine, through the check queue where there is one. The time limit starts when the check does.
@@ -95,13 +98,15 @@ older version of what it needs has to be brought up to date.
 
 - **Conflict:** back to its builder with the files. The rest goes on. A change that only conflicts with one before it in the batch
   gets its turn after that landed.
-- **A check fails:** the same candidate runs that check once more. Fails again: the batch is split until the change is found, within
-  the budget. It goes back with the command and the end of its output (sign-ins and home folders removed). What needs it waits. Only the commits and
+- **A check fails:** it runs once more on the same files. Fails again: the first half of the batch is tried by itself, and so on, until
+  something passes and lands or one change is left. Then everything starts over with what is there. The one that is left goes back with the command and the end of its output (sign-ins and home folders removed). What needs it waits. Only the commits and
   the submission that were checked go back: something submitted in the meantime keeps its place.
-- **Failed, then passed:** held, both results kept, and not tried again. `flaky = "allow"` lets it through. Every failure is written down the
-  moment it happens, by the files that were checked and their base. So neither a small budget, nor another account, nor other commits with
-  the same files get a second chance. Other files do, or a target that moved.
-- **The target fails too:** everything is held, nobody is blamed, and the failure doesn't count against the change.
+- **Failed, then passed:** held, and not tried again. `flaky = "allow"` lets it through, if it passes for the one who lands, in that very run.
+  `box team merge land ID` lands others meanwhile.
+- **What failed isn't forgotten.** Every failure is written down the moment it happens, for exactly the files that were checked. The same files
+  don't get through later: not with another selection of checks, another budget, other commits, another account or another base.
+- **The target fails too:** everything is held, nobody is blamed, and that failure doesn't count against the change. The target
+  has to fail twice as well: once could be chance.
 - **The machine ran out of memory, or the budget is used up:** held, nobody is blamed.
 
 A returned task is `blocked` on the board, so its agent hears of it as usual, and its attempt ends as failed. Where the account that merges
@@ -112,9 +117,7 @@ stays in the private copy under `refs/failed/`, the full output in the folder th
 
 - One run per repository and target. It renews its claim while it works; a run that died is noticed at once by the same account, and
   after 15 minutes by others.
-- The commits of every task, build and tests, are fixed when the candidate is made. A green result counts for this exact commit, base,
-  choice of checks and toolchain, only in the account that ran it. The `toolchain` commands run in the candidate; when one fails,
-  no earlier result is used.
+- The commits of every task, build and tests, are fixed when the candidate is made, and what passed is pushed at once.
 - Right before the push the board is asked again, under its lock: the same submissions, commits, verdicts, plans and dependencies, and
   no work of a task that isn't part of it. Anything different starts over with a new candidate. So does every landing: what is left is planned
   again from the target and its list of checks as they are then.
@@ -141,13 +144,14 @@ until `box team merge withdraw`.
 
 Somebody who writes the board by hand **can't**:
 - finish a queued task without its commits being on the target, by a landing or by `done`;
-- make the queue land something without its own green checks, or make a red result green;
+- make the queue land something that didn't pass every check it needs, in that very run;
 - change what lands after it was judged, or send it to another repository.
 
 They **can**:
 - write a verdict or a published commit in somebody else's name. The queue believes the attempts and the review as the board has them, so
   a review is as strong as the trust among those who can write there;
 - hold others up: take the claim, return or withdraw changes, lock files;
+- take a failure off the board that was written down, so that the same files are checked again;
 - mark a task done that isn't in the queue.
 
 Whoever may push to the repository can land without the queue anyway. Protect the branch at its host where that matters.
