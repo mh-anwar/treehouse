@@ -6,6 +6,7 @@ import io
 import json
 import multiprocessing
 import os
+from pathlib import Path
 import re
 import subprocess
 import sys
@@ -493,9 +494,20 @@ class Place(unittest.TestCase):
         w = FakeWorld(links={"laptop": "e-laptop", "oakbox": "e-oak"})
         self.assertNotIn("e-laptop", {self.go(w, task=str(i))[0]["to"] for i in range(20)})
 
-    def test_live_thread_messages_need_the_calling_environment(self):
+    def test_live_thread_messages_need_a_confirmed_return_path(self):
         task = {"role": "review", "task": "Send progress with t3_thread_send"}
-        self.assertIn("message a thread", p.stay_reason("delegate_task", task))
+        w = FakeWorld()
+        w.th["id"] = "parent-private"
+        self.stays("cannot send updates", w, **task)
+        w.info["elmbox"].update(tell=True, env="e-elm")
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("sbtell.database", return_value=Path(tmp) / "returns.sqlite"):
+            entry, out = self.go(w, **task)
+        self.assertEqual(entry["to"], "elmbox")
+        note = out["updatedInput"]["task"]
+        self.assertIn("box t3 tell", note)
+        self.assertNotIn("parent-private", note)
+        address = re.search(r"birchbox\.[a-f0-9]{48}", note)[0]
+        self.assertNotIn(address, json.dumps(entry) + out["additionalContext"])
         task["target"] = {"environmentId": "chosen"}
         self.assertEqual(p.stay_reason("delegate_task", task), "explicit")
 
@@ -880,6 +892,7 @@ class RouteInfo(unittest.TestCase):
     def test_caller_thread(self):
         self.assertEqual((p.thread_of_session(self.home, "sess-1"), p.thread_of_session(self.home, "x")), ("t1", ""))
         t = p.caller_thread(self.home, "t1")
+        self.assertEqual(t["id"], "t1")
         self.assertEqual((t["root"], t["worktree"], t["model"]), (os.path.join(self.home, "shop-main"), "", {"instanceId": "codex"}))
         self.assertIsNone(p.caller_thread(self.home, "nope"))
         self.assertIsNone(p.caller_thread(self.home, ""))
