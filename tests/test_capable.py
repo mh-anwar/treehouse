@@ -397,11 +397,16 @@ class Start(unittest.TestCase):
         w = World()
         w.th["id"] = "t-parent"
         w.info["elmbox"].update(tell=True, env="e-elm")
+        ask = block() + "Send progress to me with t3_thread_send"
         with mock.patch("sbtell.note", return_value=" tell-note"):
-            e, out = self.go(w, text=block() + "Send progress with t3_thread_send")
+            e, out = self.go(w, text=ask)
         self.assertEqual(e["to"], "elmbox")
         self.assertIn("can't send updates", e["rejected"]["oakbox"])
         self.assertTrue(out["updatedInput"]["task"].endswith(" tell-note"))
+        with mock.patch("sbtell.note", side_effect=OSError):       # no address, no move, and it counts once
+            e, _ = self.go(w, text=ask + " soon")
+        self.assertEqual((e["to"], [x["to"] for x in self.state["sent"]], [x["to"] for x in self.state["launches"]]),
+                         ("birchbox", ["elmbox", "birchbox"], ["elmbox", "birchbox"]))
 
     def test_no_time_left_to_ask_again(self):
         w = World()

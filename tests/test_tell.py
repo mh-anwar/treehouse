@@ -95,6 +95,14 @@ class Tell(unittest.TestCase):
             self.assertEqual(self.receive(bad), tell.result("text"))
         self.run.assert_not_called()
 
+    def test_busy_database_does_not_use_up_the_hook_deadline(self):
+        import time
+        with contextlib.closing(sqlite3.connect(tell.database())) as db:
+            db.execute("BEGIN IMMEDIATE")
+            start = time.monotonic()
+            self.assertEqual(tell.try_note("birchbox", "oakbox", "parent-private", str(self.base)), "")
+            self.assertLess(time.monotonic() - start, 0.5)
+
     def test_definite_refusals_are_retryable_and_cost_no_quota(self):
         sent = self.run.return_value
         self.run.side_effect = [subprocess.CompletedProcess([], 1, "", "ServerOwnsDatabaseError"),

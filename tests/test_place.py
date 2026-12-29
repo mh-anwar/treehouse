@@ -8,6 +8,7 @@ import multiprocessing
 import os
 from pathlib import Path
 import re
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -532,7 +533,7 @@ class Place(unittest.TestCase):
         self.assertNotIn("e-laptop", {self.go(w, task=str(i))[0]["to"] for i in range(20)})
 
     def test_live_thread_messages_need_a_confirmed_return_path(self):
-        task = {"role": "review", "task": "Send progress with t3_thread_send"}
+        task = {"role": "review", "task": "Send progress to the parent thread with t3_thread_send"}
         w = FakeWorld()
         w.th["id"] = "parent-private"
         self.stays("cannot send updates", w, **task)
@@ -547,6 +548,67 @@ class Place(unittest.TestCase):
         self.assertNotIn(address, json.dumps(entry) + out["additionalContext"])
         task["target"] = {"environmentId": "chosen"}
         self.assertEqual(p.stay_reason("delegate_task", task), "explicit")
+
+    def tell_worker(self):
+        w = FakeWorld()
+        w.th["id"] = "parent-private"
+        w.info["oakbox"].update(tell=True, env="e-oak")
+        return w
+
+    def test_only_a_clear_parent_destination_can_move(self):
+        w = self.tell_worker()
+        with mock.patch("sbtell.note", return_value=" return address") as note:
+            for task in ("Send it with t3_thread_send to thread 1111 (the release thread), not to me",
+                         "Report to the parent via t3_thread_send, threadId=other",
+                         "Send progress with t3_thread_send",
+                         "Use t3_thread_send to the release thread",
+                         "Use t3_thread_send to message a reviewer, not the parent",
+                         "Use t3_thread_send to the parent thread 1111",
+                         "Use t3_thread_send to me and to thread 123",
+                         "Use t3_thread_send to me and the reviewer",
+                         "Use t3_thread_send to message the release team. My thread is thread parent-private.",
+                         "Use t3_thread_send to me. See thread 1111 for details.",
+                         "Use t3_thread_send to thread parent-private-other"):
+                self.stays("recipient", w, task=task)
+            note.assert_not_called()
+            for task in ("Send me progress via t3_thread_send", "Use t3_thread_send to thread parent-private",
+                         'Use t3_thread_send with {"threadId":"parent-private"}'):
+                entry, out = self.go(w, task=task)
+                self.assertEqual(entry["to"], "oakbox", entry)
+                self.assertIn("return address", out["updatedInput"]["task"])
+
+    def test_address_failure_only_keeps_required_updates_local_and_counts_once(self):
+        for error in (OSError("full"), sqlite3.OperationalError("locked"), sqlite3.DatabaseError("damaged")):
+            self.state.clear()
+            w = self.tell_worker()
+            with mock.patch("sbtell.note", side_effect=error):
+                self.stays("return address", w, task="Send progress to me with t3_thread_send", clientRequestId="one")
+                self.assertEqual(p.pending(self.state["sent"], 1000), {"birchbox": 1})
+                for field in ("attempts", "seen", "moved"):
+                    self.assertFalse(self.state.get(field))
+                entry, out = self.go(w)
+                self.assertEqual(entry["to"], "oakbox")
+                self.assertNotIn("box t3 tell", out["updatedInput"]["task"])
+                self.assertEqual(p.pending(self.state["sent"], 1000), {"birchbox": 1, "oakbox": 1})
+
+    def test_explicit_worker_keeps_target_and_gets_return_address_when_possible(self):
+        w = self.tell_worker()
+        target = {"environmentId": "e-oak", "projectId": "chosen", "model": "m"}
+        with mock.patch("sbtell.note", return_value=" return address") as note:
+            entry, out = self.go(w, target=target, isolation="shared")
+            self.assertEqual(entry["to"], "oakbox")
+            self.assertEqual(out["updatedInput"], {"task": "Fix the cart return address", "isolation": "shared", "target": target})
+            self.assertNotIn("return address", str(entry))
+            self.call = {"turn_id": "turn"}
+            w.th["runtime"] = "approval-required"
+            self.assertIsNone(self.go(w, target=target, mode="default")[1])
+            w.info["oakbox"]["env"] = "changed"
+            self.assertIsNone(self.go(w, target=target)[1])
+            note.assert_called_once()
+            w.info["oakbox"]["env"] = "e-oak"
+            note.side_effect = OSError("full")
+            entry, out = self.go(w, target=target)
+            self.assertEqual((entry["to"], out), ("oakbox", None))
 
     def test_text_that_needs_this_machine(self):
         have = {"/home/ada/data/big.csv", "/home/ada/my notes.txt", "/tmp/shot.png", "/etc/hosts"}
