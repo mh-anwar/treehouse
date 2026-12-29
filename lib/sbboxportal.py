@@ -31,7 +31,7 @@ from sbboxskills import (
 from sbboxaccounts import (
     claude_use_machines,
     ACCOUNT_FILES, ACCOUNT_KEYS, ACCOUNT_LABELS, ACCOUNT_MAX, GROUP_RE, account_group, account_groups,
-    account_push, account_put, account_share, accounts_info, claude_own, claude_push,
+    account_push, account_put, account_share, accounts_info, claude_own, claude_push, codex_changed, codex_fresh,
     claude_token_info, gh_finish, login_account, mark_setup_done, portal_logged_in, portal_login_code,
     portal_login_start, portal_login_wait, portal_logout, set_account_group, set_claude_group,
     sign_in_state, t3_json)
@@ -631,9 +631,15 @@ def cmd_portal(a):
             set_account_group(a.key, "" if a.arg == "-" else a.arg)  # another machine's account_share
             out = {"ok": True}
         elif a.action == "account-push" and a.key in ACCOUNT_FILES:  # this machine has the group's newest sign-in
-            notes = []
-            account_push(sorted(fed_peers()), notes, keys=(a.key,))
+            notes, peers = [], fed_peers()     # arg: only the machine that asks (an older treehouse sends to all)
+            account_push([a.arg] if a.arg in peers else sorted(peers), notes, keys=(a.key,))
             out = {"ok": True, "notes": notes}
+        elif a.action == "account-changed" and a.key == "codex":  # its file changed (the unit from codex_watch)
+            codex_changed()
+            out = {"ok": True}
+        elif a.action == "account-fresh" and a.key == "codex":  # codex's launcher, when this machine's copy is old
+            codex_fresh(starting=True)
+            out = {"ok": True}
         elif a.action == "claude-push":
             notes = []
             claude_push(sorted(fed_peers()), notes)
