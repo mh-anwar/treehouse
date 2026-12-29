@@ -352,7 +352,7 @@ def fed_owner(st, owner, boxes, me, docs, now, force, removing=False):
     name = owner.pw_name
     payload = owner_access(boxes, me, docs, now)
     h, changed = sb.token_hash(json.dumps(payload, sort_keys=True)), False
-    # Leave the owner's SSH files alone on legacy groups that never managed them.
+    # Leave SSH files alone in groups that never managed them for the owner account.
     managed = any(payload.values()) or "keys:" + name in st["applied"]
     if removing or (managed and (force or st["applied"].get("keys:" + name) != h)):
         if not user_json(owner, ["apply"], payload, timeout=60).get("ok"):
