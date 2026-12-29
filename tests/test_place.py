@@ -995,6 +995,14 @@ class RouteInfo(unittest.TestCase):
             self.assertNotIn("codex", p.ready_logins(self.home, env={}))
             f.write("{}")
         self.assertEqual(p.ready_logins(self.home, env={}), {"pool": "claudeAgent", "codex": "codex"})
+        path = os.path.join(self.home, ".codex", "auth.json")       # refused by the provider: no start goes there until it changes
+        os.makedirs(os.path.join(self.home, ".sharedbox"), exist_ok=True)
+        with open(os.path.join(self.home, ".sharedbox", "signed-out.json"), "w") as f:
+            json.dump({path: f"{os.stat(path).st_mtime_ns}:2"}, f)
+        self.assertEqual(p.ready_logins(self.home, env={}), {"pool": "claudeAgent"})
+        with open(path, "a") as f:
+            f.write(" ")
+        self.assertEqual(p.ready_logins(self.home, env={}), {"pool": "claudeAgent", "codex": "codex"})
         self.assertNotIn("sekret", json.dumps(p.route_info(self.home, git=lambda *a, **k: (1, "", ""))))
 
     def test_worker_advertises_only_model_ids_and_check_result(self):

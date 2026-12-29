@@ -358,7 +358,7 @@ def team_task(i, title, group, ago, **kw):
 
 TEAM_WORK = {  # what `box _portal team-work` says (lib/sbteamview.py); accounts not here are in no team
     "alice": {"ok": True, "more_teams": 0, "teams": [
-        {"team": "tidepool", "merge": {"queued": 2, "checking": 1, "landed": 9},
+        {"team": "tidepool", "merge": {"queued": 2, "pushing": 1, "landed": 9},
          "freeze": {"mode": "freeze", "why": "The demo build is being made, please finish what you have.", "by": "bob/t3:0f3a9c1d", "ts": NOW - 1500},
          "counts": {"need": 2, "active": 2, "blocked": 2, "ready": 7, "done": 12},
          "tasks": [

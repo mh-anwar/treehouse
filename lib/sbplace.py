@@ -558,6 +558,15 @@ def _instance_home(v, env_key):
     return ""
 
 
+def _saved_file(path, dead):
+    """A sign-in file that isn't known to be refused: {file: the version of it that was} (lib/sbboxagents.py, SIGNED_OUT)."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    return st.st_size > 0 and dead.get(path) != f"{st.st_mtime_ns}:{st.st_size}"
+
+
 def _nonempty_file(path):
     try:
         return os.path.getsize(path) > 0
@@ -641,6 +650,12 @@ def ready_logins(home, env=None):
         "antigravity": ((".gemini/antigravity-cli/antigravity-oauth-token",),
                         "antigravity-oauth-token", "ANTIGRAVITY_HOME", ("GEMINI_API_KEY", "GOOGLE_API_KEY")),
     }
+    try:
+        with open(os.path.join(home, ".sharedbox", "signed-out.json")) as f:
+            dead = json.load(f)
+    except (OSError, ValueError):
+        dead = {}
+    dead = dead if isinstance(dead, dict) else {}
     out = {}
     for name, v in inst.items():
         if not isinstance(v, dict) or v.get("enabled") is False or v.get("driver") not in specs:
@@ -656,7 +671,7 @@ def ready_logins(home, env=None):
                     v["driver"] == "antigravity" and _nonempty_file(os.path.join(custom, "antigravity-cli", custom_file))):
                 out[name] = v["driver"]
             continue
-        if any(env.get(k) for k in keys) or any(_nonempty_file(os.path.join(home, x)) for x in rels):
+        if any(env.get(k) for k in keys) or any(_saved_file(os.path.join(home, x), dead) for x in rels):
             out[name] = v["driver"]
     return out
 
